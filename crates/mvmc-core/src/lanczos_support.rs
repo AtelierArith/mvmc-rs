@@ -1,0 +1,792 @@
+//! Support audit of the first Lanczos step (#743).
+//!
+//! C reference: `extern/mVMC-develop/src/mVMC/physcal_lanczos2.c` at `98478590`
+//! (issp-center-dev/mVMC#136): `RecordPowerLanczosSupportSample{Real,Complex}`,
+//! `AnalyzePowerLanczosSupport`, `PowerLanczosSupportStatusName` and the `quality` label
+//! of `WritePowerLanczosSupportDiagnostic`. mVMC 1.4.0 has no counterpart;
+//! `docs/PROJECT_DECISIONS.md`, "Second C reference for the first Lanczos step",
+//! records why Rust follows `develop` here.
+//!
+//! The Lanczos estimate splits `<psi|A B|psi>` into a bra and a ket part. Both splits
+//! agree only if the omitted configurations do not contribute; for a state with nodes
+//! the estimate stays biased with infinitely many samples
+//! (`extern/mVMC-develop/doc/en/source/algorithm.rst`, lines 331-341). The audit
+//! compares `M02 = <F0* F2>` with `M11 = <F1* F1>` (and, for a second step,
+//! `M03` with `M12`) using block standard errors. It checks a necessary condition only.
+//!
+//! Each sample is a row of [`SUPPORT_SAMPLE_WIDTH`] doubles, the layout C gathers over
+//! MPI in rank order. Arithmetic follows C: a real factor scales both parts of a
+//! complex value, complex products are `(ac - bd, ad + bc)`, a complex value divided by
+//! a real one divides both parts, and moduli are `hypot`.
+
+use mvmc_expert_parsers::utils::c_math;
+use num_complex::Complex64;
+
+/// C `POWER_LANCZOS_SUPPORT_SAMPLE_WIDTH`: doubles per recorded sample.
+pub const SUPPORT_SAMPLE_WIDTH: usize = 10;
+/// C `POWER_LANCZOS_SUPPORT_MIN_SAMPLES`: fewer valid samples are inconclusive.
+pub const SUPPORT_MIN_SAMPLES: usize = 32;
+/// C `POWER_LANCZOS_SUPPORT_MAX_BLOCKS`: at most this many blocks of at least 8 samples.
+pub const SUPPORT_MAX_BLOCKS: usize = 16;
+/// C `POWER_LANCZOS_SUPPORT_RELATIVE_TOLERANCE`: the smallest relative difference that
+/// can be a mismatch.
+pub const SUPPORT_RELATIVE_TOLERANCE: f64 = 1.0e-8;
+/// C `POWER_LANCZOS_SUPPORT_SCORE_TOLERANCE`: block standard errors for a mismatch.
+pub const SUPPORT_SCORE_TOLERANCE: f64 = 4.5;
+/// C `POWER_LANCZOS_SUPPORT_UNRESOLVED_RELATIVE_TOLERANCE`: a relative difference this
+/// large that is not significant is inconclusive, not a pass.
+pub const SUPPORT_UNRESOLVED_RELATIVE_TOLERANCE: f64 = 0.5;
+
+const VALID: usize = 0;
+const WEIGHT: usize = 1;
+const M02: usize = 2;
+const M11: usize = 4;
+const M03: usize = 6;
+const M12: usize = 8;
+
+/// One recorded sample: valid flag, weight, then `M02`, `M11`, `M03`, `M12` as
+/// real and imaginary parts. A zero row (zero weight) is not counted.
+pub type SupportSample = [f64; SUPPORT_SAMPLE_WIDTH];
+
+/// Why a sample cannot be recorded (C `Lanczos2SolveStatus`); C stops the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportSampleError {
+    /// Not 3 or 4 powers, or a negative or non-finite weight.
+    InvalidArgument,
+    /// A power or a weighted product is not finite.
+    NonfiniteMoment,
+}
+
+impl SupportSampleError {
+    /// C `Lanczos2SolveError`.
+    pub fn c_message(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "invalid Lanczos2 solver argument",
+            Self::NonfiniteMoment => "Lanczos2 moment or transformed matrix is not finite",
+        }
+    }
+}
+
+impl std::fmt::Display for SupportSampleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.c_message())
+    }
+}
+
+impl std::error::Error for SupportSampleError {}
+
+/// The result of the audit (C `PowerLanczosSupportStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportStatus {
+    /// The compared moments agree within the block errors.
+    Pass,
+    /// A difference of at least `1e-8` relative and 4.5 block standard errors.
+    Mismatch,
+    /// Too few samples, or a large relative difference that is not significant.
+    Inconclusive,
+    /// Invalid or non-finite data.
+    Invalid,
+}
+
+impl SupportStatus {
+    /// C `PowerLanczosSupportStatusName`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Mismatch => "mismatch",
+            Self::Inconclusive => "inconclusive",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    /// C enum value, broadcast from rank 0.
+    pub fn c_code(self) -> i32 {
+        match self {
+            Self::Pass => 0,
+            Self::Mismatch => 1,
+            Self::Inconclusive => 2,
+            Self::Invalid => 3,
+        }
+    }
+}
+
+/// `NLanczosSupportMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportMode {
+    /// `0`, the default: any result other than pass stops the run before the solve.
+    Strict,
+    /// `1`: warn and continue.
+    Experimental,
+}
+
+impl SupportMode {
+    /// The `NLanczosSupportMode` value, or `None` for any value C rejects.
+    pub fn from_modpara(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Strict),
+            1 => Some(Self::Experimental),
+            _ => None,
+        }
+    }
+
+    /// The `mode=` field of `zvo_ls_support_NNN.dat`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Experimental => "experimental",
+        }
+    }
+}
+
+/// The `quality=` field of `zvo_ls_support_NNN.dat`.
+pub fn support_quality(status: SupportStatus, mode: SupportMode) -> &'static str {
+    match (status, mode) {
+        (SupportStatus::Pass, _) => "support-check-passed-not-proof",
+        (_, SupportMode::Experimental) => "biased-diagnostic-only",
+        (_, SupportMode::Strict) => "invalid-biased-estimator",
+    }
+}
+
+/// C `PowerLanczosSupportDiagnostic`: the audit result and the values written to
+/// `zvo_ls_support_NNN.dat`. Fields not reached before an early return keep their
+/// cleared values (zero counts, NaN statistics), as in C.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SupportDiagnostic {
+    /// Result.
+    pub status: SupportStatus,
+    /// Whether the second-step anchors `M03`, `M12` are compared.
+    pub has_third_anchor: bool,
+    /// Valid samples.
+    pub sample_count: usize,
+    /// Blocks used for the standard errors.
+    pub block_count: usize,
+    /// Sum of the valid weights.
+    pub total_weight: f64,
+    /// `(sum w)^2 / sum w^2`.
+    pub effective_sample_count: f64,
+    /// Weighted mean of `F0* F2`.
+    pub m02: Complex64,
+    /// Weighted mean of `F1* F1`.
+    pub m11: Complex64,
+    /// Weighted mean of `F0* F3` (NaN without a third anchor).
+    pub m03: Complex64,
+    /// Weighted mean of `F1* F2` (NaN without a third anchor).
+    pub m12: Complex64,
+    /// `M02 - M11`.
+    pub delta2: Complex64,
+    /// `M03 - M12`.
+    pub delta3: Complex64,
+    /// `|delta2| / max(|M02|, |M11|)`.
+    pub relative_difference2: f64,
+    /// `|delta3| / max(|M03|, |M12|)`.
+    pub relative_difference3: f64,
+    /// Block standard error of `delta2`.
+    pub standard_error2: f64,
+    /// Block standard error of `delta3`.
+    pub standard_error3: f64,
+    /// `|delta2|` in block standard errors (with a rounding floor).
+    pub score2: f64,
+    /// `|delta3|` in block standard errors (with a rounding floor).
+    pub score3: f64,
+}
+
+impl SupportDiagnostic {
+    /// C `ClearSupportDiagnostic`.
+    fn cleared(has_third_anchor: bool) -> Self {
+        let nan = Complex64::new(f64::NAN, f64::NAN);
+        Self {
+            status: SupportStatus::Invalid,
+            has_third_anchor,
+            sample_count: 0,
+            block_count: 0,
+            total_weight: 0.0,
+            effective_sample_count: 0.0,
+            m02: nan,
+            m11: nan,
+            m03: nan,
+            m12: nan,
+            delta2: nan,
+            delta3: nan,
+            relative_difference2: f64::NAN,
+            relative_difference3: f64::NAN,
+            standard_error2: f64::NAN,
+            standard_error3: f64::NAN,
+            score2: f64::NAN,
+            score3: f64::NAN,
+        }
+    }
+}
+
+/// C `!(value > 0.0)`: also true for NaN.
+fn not_positive(value: f64) -> bool {
+    value.is_nan() || value <= 0.0
+}
+
+fn finite(value: Complex64) -> bool {
+    value.re.is_finite() && value.im.is_finite()
+}
+
+/// C `cabs`.
+fn modulus(value: Complex64) -> f64 {
+    c_math::hypot(value.re, value.im)
+}
+
+/// C `weight * conj(value)`: a real factor scales both parts.
+fn weighted_conjugate(weight: f64, value: Complex64) -> Complex64 {
+    Complex64::new(weight * value.re, weight * -value.im)
+}
+
+fn sample_value(sample: &SupportSample, index: usize) -> Complex64 {
+    Complex64::new(sample[index], sample[index + 1])
+}
+
+/// C `RecordPowerLanczosSupportSampleComplex`: the row of one sample with weight
+/// `weight` and local powers `power` (`F0, F1, F2` and, for a second step, `F3`).
+///
+/// A zero weight gives a zero row, which is not counted. For the first Lanczos step
+/// the powers are `lslq[0]`, `lslq[1]` and `lslq[3]` (C `vmccal.c`
+/// `RecordPowerLanczosSupportLSLQSample`).
+pub fn record_support_sample_complex(
+    power: &[Complex64],
+    weight: f64,
+) -> Result<SupportSample, SupportSampleError> {
+    if !(power.len() == 3 || power.len() == 4) || !weight.is_finite() || weight < 0.0 {
+        return Err(SupportSampleError::InvalidArgument);
+    }
+    if weight == 0.0 {
+        return Ok([0.0; SUPPORT_SAMPLE_WIDTH]);
+    }
+    if !power.iter().copied().all(finite) {
+        return Err(SupportSampleError::NonfiniteMoment);
+    }
+    let zero = Complex64::new(0.0, 0.0);
+    let m02 = weighted_conjugate(weight, power[0]) * power[2];
+    let m11 = weighted_conjugate(weight, power[1]) * power[1];
+    let (m03, m12) = if power.len() == 4 {
+        (
+            weighted_conjugate(weight, power[0]) * power[3],
+            weighted_conjugate(weight, power[1]) * power[2],
+        )
+    } else {
+        (zero, zero)
+    };
+    if ![m02, m11, m03, m12].into_iter().all(finite) {
+        return Err(SupportSampleError::NonfiniteMoment);
+    }
+    Ok([
+        1.0, weight, m02.re, m02.im, m11.re, m11.im, m03.re, m03.im, m12.re, m12.im,
+    ])
+}
+
+/// C `RecordPowerLanczosSupportSampleReal`: the real powers as complex values with a
+/// zero imaginary part, then [`record_support_sample_complex`].
+pub fn record_support_sample_real(
+    power: &[f64],
+    weight: f64,
+) -> Result<SupportSample, SupportSampleError> {
+    let mut complex = [Complex64::new(0.0, 0.0); 5];
+    let count = power.len().min(complex.len());
+    for (slot, &value) in complex.iter_mut().zip(power) {
+        *slot = Complex64::new(value, 0.0);
+    }
+    record_support_sample_complex(&complex[..count], weight)
+}
+
+/// C `RelativeResidual`.
+fn relative_residual(numerator: f64, scale: f64) -> f64 {
+    numerator / scale.max(f64::MIN_POSITIVE)
+}
+
+/// C `ComplexBlockStandardError`.
+fn complex_block_standard_error(values: &[Complex64]) -> f64 {
+    let count = values.len();
+    if count < 2 {
+        return f64::NAN;
+    }
+    let mut mean = Complex64::new(0.0, 0.0);
+    for &value in values {
+        mean += value;
+    }
+    mean /= count as f64;
+    let mut sum_squared = 0.0;
+    for &value in values {
+        let residual = modulus(value - mean);
+        sum_squared += residual * residual;
+    }
+    (sum_squared / (count as f64 * (count - 1) as f64)).sqrt()
+}
+
+/// C `AnalyzePowerLanczosSupport` over the gathered rows, in rank-major order.
+///
+/// Valid rows are split, in order, into `min(n / 8, 16)` blocks; row `i` of the `n`
+/// valid ones goes to block `i * blocks / n`. A row flag other than 0 or 1, a
+/// non-finite field or a non-positive weight in a valid row makes the result invalid.
+pub fn analyze_support(samples: &[SupportSample], has_third_anchor: bool) -> SupportDiagnostic {
+    let mut d = SupportDiagnostic::cleared(has_third_anchor);
+    if samples.is_empty() {
+        return d;
+    }
+    let mut valid_count = 0_usize;
+    for sample in samples {
+        if sample[VALID] == 0.0 {
+            continue;
+        }
+        if sample[VALID] != 1.0 {
+            return d;
+        }
+        if !sample[WEIGHT..].iter().all(|value| value.is_finite()) {
+            return d;
+        }
+        if not_positive(sample[WEIGHT]) {
+            return d;
+        }
+        valid_count += 1;
+    }
+    d.sample_count = valid_count;
+    if valid_count < SUPPORT_MIN_SAMPLES {
+        d.status = SupportStatus::Inconclusive;
+        return d;
+    }
+    let block_count = (valid_count / 8).min(SUPPORT_MAX_BLOCKS);
+    if block_count < 4 {
+        d.status = SupportStatus::Inconclusive;
+        return d;
+    }
+    d.block_count = block_count;
+
+    let zero = Complex64::new(0.0, 0.0);
+    let (mut total_m02, mut total_m11, mut total_m03, mut total_m12) = (zero, zero, zero, zero);
+    let mut block_weight = [0.0_f64; SUPPORT_MAX_BLOCKS];
+    let mut block_m02 = [zero; SUPPORT_MAX_BLOCKS];
+    let mut block_m11 = [zero; SUPPORT_MAX_BLOCKS];
+    let mut block_m03 = [zero; SUPPORT_MAX_BLOCKS];
+    let mut block_m12 = [zero; SUPPORT_MAX_BLOCKS];
+    let (mut sum_weight, mut sum_weight_squared) = (0.0_f64, 0.0_f64);
+    let mut valid_index = 0_usize;
+    for sample in samples {
+        if sample[VALID] == 0.0 {
+            continue;
+        }
+        let weight = sample[WEIGHT];
+        let block = (valid_index * block_count / valid_count).min(block_count - 1);
+        sum_weight += weight;
+        sum_weight_squared += weight * weight;
+        total_m02 += sample_value(sample, M02);
+        total_m11 += sample_value(sample, M11);
+        total_m03 += sample_value(sample, M03);
+        total_m12 += sample_value(sample, M12);
+        block_weight[block] += weight;
+        block_m02[block] += sample_value(sample, M02);
+        block_m11[block] += sample_value(sample, M11);
+        block_m03[block] += sample_value(sample, M03);
+        block_m12[block] += sample_value(sample, M12);
+        valid_index += 1;
+    }
+    if !sum_weight.is_finite()
+        || !sum_weight_squared.is_finite()
+        || not_positive(sum_weight)
+        || not_positive(sum_weight_squared)
+        || ![total_m02, total_m11, total_m03, total_m12]
+            .into_iter()
+            .all(finite)
+    {
+        return d;
+    }
+    d.total_weight = sum_weight;
+    d.effective_sample_count = sum_weight * sum_weight / sum_weight_squared;
+    d.m02 = total_m02 / sum_weight;
+    d.m11 = total_m11 / sum_weight;
+    d.m03 = total_m03 / sum_weight;
+    d.m12 = total_m12 / sum_weight;
+    d.delta2 = d.m02 - d.m11;
+    d.delta3 = d.m03 - d.m12;
+    d.relative_difference2 =
+        relative_residual(modulus(d.delta2), modulus(d.m02).max(modulus(d.m11)));
+    d.relative_difference3 =
+        relative_residual(modulus(d.delta3), modulus(d.m03).max(modulus(d.m12)));
+    if !d.effective_sample_count.is_finite()
+        || ![d.m02, d.m11, d.m03, d.m12, d.delta2, d.delta3]
+            .into_iter()
+            .all(finite)
+        || !d.relative_difference2.is_finite()
+        || !d.relative_difference3.is_finite()
+    {
+        return d;
+    }
+
+    let mut block_delta2 = [zero; SUPPORT_MAX_BLOCKS];
+    let mut block_delta3 = [zero; SUPPORT_MAX_BLOCKS];
+    for block in 0..block_count {
+        if not_positive(block_weight[block])
+            || ![
+                block_m02[block],
+                block_m11[block],
+                block_m03[block],
+                block_m12[block],
+            ]
+            .into_iter()
+            .all(finite)
+        {
+            return d;
+        }
+        block_delta2[block] = (block_m02[block] - block_m11[block]) / block_weight[block];
+        block_delta3[block] = (block_m03[block] - block_m12[block]) / block_weight[block];
+    }
+    d.standard_error2 = complex_block_standard_error(&block_delta2[..block_count]);
+    d.standard_error3 = complex_block_standard_error(&block_delta3[..block_count]);
+    if !d.standard_error2.is_finite() || !d.standard_error3.is_finite() {
+        return d;
+    }
+    let scale2 = modulus(d.m02).max(modulus(d.m11));
+    let scale3 = modulus(d.m03).max(modulus(d.m12));
+    let floor2 = 256.0 * f64::EPSILON * scale2.max(1.0);
+    let floor3 = 256.0 * f64::EPSILON * scale3.max(1.0);
+    d.score2 = modulus(d.delta2) / d.standard_error2.max(floor2);
+    d.score3 = modulus(d.delta3) / d.standard_error3.max(floor3);
+    if !d.score2.is_finite() || !d.score3.is_finite() {
+        return d;
+    }
+    let mismatch2 =
+        d.relative_difference2 >= SUPPORT_RELATIVE_TOLERANCE && d.score2 >= SUPPORT_SCORE_TOLERANCE;
+    let mismatch3 = d.has_third_anchor
+        && d.relative_difference3 >= SUPPORT_RELATIVE_TOLERANCE
+        && d.score3 >= SUPPORT_SCORE_TOLERANCE;
+    let unresolved2 = d.relative_difference2 >= SUPPORT_UNRESOLVED_RELATIVE_TOLERANCE
+        && d.score2 < SUPPORT_SCORE_TOLERANCE;
+    let unresolved3 = d.has_third_anchor
+        && d.relative_difference3 >= SUPPORT_UNRESOLVED_RELATIVE_TOLERANCE
+        && d.score3 < SUPPORT_SCORE_TOLERANCE;
+    d.status = if mismatch2 || mismatch3 {
+        SupportStatus::Mismatch
+    } else if unresolved2 || unresolved3 {
+        SupportStatus::Inconclusive
+    } else {
+        SupportStatus::Pass
+    };
+    if !d.has_third_anchor {
+        let nan = Complex64::new(f64::NAN, f64::NAN);
+        d.m03 = nan;
+        d.m12 = nan;
+        d.delta3 = nan;
+        d.relative_difference3 = f64::NAN;
+        d.standard_error3 = f64::NAN;
+        d.score3 = f64::NAN;
+    }
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    //! Cases ported from `TestPowerLanczosSupportDiagnostic` in
+    //! `extern/mVMC-develop/test/lanczos2_solver_unit.c` (`98478590`), with C's
+    //! `1e-15` tolerances, plus the block partition, zero-weight rows and status
+    //! boundaries.
+
+    use super::*;
+    use crate::numerical_comparison::assert_close;
+
+    fn rows_real(n: usize, power: impl Fn(usize) -> Vec<f64>) -> Vec<SupportSample> {
+        (0..n)
+            .map(|i| record_support_sample_real(&power(i), 1.0).expect("finite sample"))
+            .collect()
+    }
+
+    #[test]
+    fn two_state_support_is_a_mismatch() {
+        let rows = rows_real(32, |_| vec![1.0, 0.0, 4.0, 0.0]);
+        let d = analyze_support(&rows, true);
+        assert_eq!(d.status, SupportStatus::Mismatch);
+        assert_close(d.m02.re, 4.0, 1e-15, 0.0, "two-state M02");
+        assert_close(d.m11.re, 0.0, 1e-15, 0.0, "two-state M11");
+        assert_close(
+            d.relative_difference2,
+            1.0,
+            1e-15,
+            0.0,
+            "two-state relative difference",
+        );
+        assert_eq!((d.sample_count, d.block_count), (32, 4));
+    }
+
+    #[test]
+    fn matching_moments_pass() {
+        let rows = rows_real(32, |i| {
+            vec![1.0, if i % 2 == 0 { 0.0 } else { 2.0 }, 2.0, 2.0]
+        });
+        let d = analyze_support(&rows, true);
+        assert_eq!(d.status, SupportStatus::Pass);
+        assert!(modulus(d.delta2) <= 1e-15, "delta2 {:?}", d.delta2);
+        assert!(modulus(d.delta3) <= 1e-15, "delta3 {:?}", d.delta3);
+        assert_eq!(
+            support_quality(d.status, SupportMode::Strict),
+            "support-check-passed-not-proof"
+        );
+    }
+
+    #[test]
+    fn complex_support_mismatch() {
+        let power = [
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.0, 3.0),
+            Complex64::new(0.0, 0.0),
+        ];
+        let rows: Vec<_> = (0..32)
+            .map(|_| record_support_sample_complex(&power, 1.0).unwrap())
+            .collect();
+        let d = analyze_support(&rows, false);
+        assert_eq!(d.status, SupportStatus::Mismatch);
+        assert!(
+            modulus(d.m02 - Complex64::new(0.0, 3.0)) <= 1e-15,
+            "M02 {:?}",
+            d.m02
+        );
+        // Without a third anchor its statistics are NaN in the output.
+        assert!(d.m03.re.is_nan() && d.delta3.im.is_nan() && d.score3.is_nan());
+        assert!(d.relative_difference3.is_nan() && d.standard_error3.is_nan());
+    }
+
+    #[test]
+    fn large_insignificant_difference_is_inconclusive() {
+        let rows = rows_real(32, |i| {
+            vec![1.0, 0.0, if i < 16 { 200.0 } else { -100.0 }, 0.0]
+        });
+        let d = analyze_support(&rows, false);
+        assert_eq!(d.status, SupportStatus::Inconclusive);
+        assert_close(
+            d.relative_difference2,
+            1.0,
+            1e-15,
+            0.0,
+            "unresolved relative difference",
+        );
+        assert!(d.score2 > 0.57 && d.score2 < 0.58, "score {}", d.score2);
+        // Block deltas 200, 200, -100, -100: mean 50, se = sqrt(4 * 150^2 / 12).
+        assert_close(
+            d.standard_error2,
+            7500.0_f64.sqrt(),
+            0.0,
+            4.0 * f64::EPSILON,
+            "block error",
+        );
+        assert_eq!(
+            support_quality(d.status, SupportMode::Experimental),
+            "biased-diagnostic-only"
+        );
+        assert_eq!(
+            support_quality(d.status, SupportMode::Strict),
+            "invalid-biased-estimator"
+        );
+    }
+
+    #[test]
+    fn fewer_than_32_valid_samples_are_inconclusive() {
+        let rows = rows_real(32, |i| {
+            vec![1.0, if i % 2 == 0 { 0.0 } else { 2.0 }, 2.0, 2.0]
+        });
+        let short = analyze_support(&rows[..SUPPORT_MIN_SAMPLES - 1], true);
+        assert_eq!(short.status, SupportStatus::Inconclusive);
+        assert_eq!((short.sample_count, short.block_count), (31, 0));
+        assert!(short.m02.re.is_nan() && short.score2.is_nan());
+        assert_eq!(analyze_support(&rows, true).status, SupportStatus::Pass);
+        // A zero-weight row does not count: 31 valid of 32 rows.
+        let mut with_zero = rows[..31].to_vec();
+        with_zero.insert(
+            5,
+            record_support_sample_real(&[1.0, 2.0, 3.0, 4.0], 0.0).unwrap(),
+        );
+        assert_eq!(
+            analyze_support(&with_zero, true).status,
+            SupportStatus::Inconclusive
+        );
+        assert_eq!(analyze_support(&[], true).status, SupportStatus::Invalid);
+    }
+
+    #[test]
+    fn record_rejects_nonfinite_and_invalid_inputs() {
+        let bad = [1.0, f64::NAN, 0.0, 0.0];
+        assert_eq!(
+            record_support_sample_real(&bad, 1.0),
+            Err(SupportSampleError::NonfiniteMoment)
+        );
+        let zero = record_support_sample_real(&[1.0, 2.0, 3.0, 4.0], 0.0).unwrap();
+        assert_eq!(zero, [0.0; SUPPORT_SAMPLE_WIDTH]);
+        for weight in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                record_support_sample_real(&[1.0, 2.0, 3.0, 4.0], weight),
+                Err(SupportSampleError::InvalidArgument),
+                "weight {weight}"
+            );
+        }
+        for len in [0, 1, 2, 5] {
+            assert_eq!(
+                record_support_sample_real(&vec![1.0; len], 1.0),
+                Err(SupportSampleError::InvalidArgument),
+                "{len} powers"
+            );
+        }
+        // A finite power whose weighted product overflows.
+        assert_eq!(
+            record_support_sample_real(&[1e200, 0.0, 1e200], 1.0),
+            Err(SupportSampleError::NonfiniteMoment)
+        );
+        assert_eq!(
+            SupportSampleError::NonfiniteMoment.to_string(),
+            "Lanczos2 moment or transformed matrix is not finite"
+        );
+    }
+
+    #[test]
+    fn record_stores_weighted_conjugate_products() {
+        let power = [
+            Complex64::new(1.0, 2.0),
+            Complex64::new(3.0, -1.0),
+            Complex64::new(-2.0, 0.5),
+            Complex64::new(0.25, 4.0),
+        ];
+        let row = record_support_sample_complex(&power, 2.0).unwrap();
+        let expect = |a: Complex64, b: Complex64| (a.conj() * 2.0) * b;
+        let m02 = expect(power[0], power[2]);
+        let m11 = expect(power[1], power[1]);
+        let m03 = expect(power[0], power[3]);
+        let m12 = expect(power[1], power[2]);
+        assert_eq!(
+            row,
+            [1.0, 2.0, m02.re, m02.im, m11.re, m11.im, m03.re, m03.im, m12.re, m12.im]
+        );
+        // Three powers: the second-step products are zero.
+        let row = record_support_sample_complex(&power[..3], 2.0).unwrap();
+        assert_eq!(&row[6..], &[0.0; 4]);
+        // The real record is the complex one with zero imaginary parts.
+        let real = record_support_sample_real(&[1.5, -2.0, 0.5], 3.0).unwrap();
+        let as_complex =
+            record_support_sample_complex(&[1.5, -2.0, 0.5].map(|re| Complex64::new(re, 0.0)), 3.0)
+                .unwrap();
+        assert_eq!(real, as_complex);
+        assert_eq!((real[M02], real[M11]), (1.5 * 3.0 * 0.5, -2.0 * 3.0 * -2.0));
+    }
+
+    #[test]
+    fn aggregate_overflow_is_invalid() {
+        let mut row = [0.0; SUPPORT_SAMPLE_WIDTH];
+        row[VALID] = 1.0;
+        row[WEIGHT] = 1.0;
+        row[M02] = f64::MAX / 16.0;
+        row[M11] = f64::MAX / 16.0;
+        let rows = vec![row; 32];
+        let d = analyze_support(&rows, false);
+        assert_eq!(d.status, SupportStatus::Invalid);
+        assert_eq!((d.sample_count, d.block_count), (32, 4));
+    }
+
+    #[test]
+    fn malformed_valid_rows_are_invalid() {
+        let good = rows_real(32, |i| {
+            vec![1.0, if i % 2 == 0 { 0.0 } else { 2.0 }, 2.0, 2.0]
+        });
+        let corruptions: [(usize, f64); 4] = [
+            (VALID, 0.5),
+            (WEIGHT, 0.0),
+            (WEIGHT, -1.0),
+            (M11 + 1, f64::INFINITY),
+        ];
+        for (field, value) in corruptions {
+            let mut rows = good.clone();
+            rows[7][field] = value;
+            let d = analyze_support(&rows, true);
+            assert_eq!(d.status, SupportStatus::Invalid, "field {field} = {value}");
+            assert_eq!(d.sample_count, 0, "field {field} = {value}");
+        }
+    }
+
+    #[test]
+    fn valid_rows_are_blocked_in_order_and_zero_rows_are_skipped() {
+        // Four blocks of 8 with deltas 10, 11, 12, 13: mean 11.5 and
+        // se = sqrt((1.5^2 + 0.5^2 + 0.5^2 + 1.5^2) / 12) = sqrt(5 / 12).
+        let rows = rows_real(32, |i| vec![1.0, 0.0, 10.0 + (i / 8) as f64]);
+        let d = analyze_support(&rows, false);
+        assert_eq!(d.status, SupportStatus::Mismatch);
+        assert_eq!(d.block_count, 4);
+        assert_close(d.m02.re, 11.5, 0.0, 0.0, "mean M02");
+        assert_close(
+            d.standard_error2,
+            (5.0_f64 / 12.0).sqrt(),
+            0.0,
+            4.0 * f64::EPSILON,
+            "se",
+        );
+        assert_close(
+            d.score2,
+            11.5 / (5.0_f64 / 12.0).sqrt(),
+            0.0,
+            8.0 * f64::EPSILON,
+            "score",
+        );
+        assert_close(
+            d.effective_sample_count,
+            32.0,
+            0.0,
+            0.0,
+            "effective samples",
+        );
+        // Zero-weight rows anywhere leave the diagnostic unchanged.
+        let zero = record_support_sample_real(&[1.0, 5.0, -7.0], 0.0).unwrap();
+        let mut padded = rows.clone();
+        for at in [0, 9, 20, 34] {
+            padded.insert(at, zero);
+        }
+        // Compare with the third anchor on: its statistics are then 0, not NaN.
+        let with_third = analyze_support(&rows, true);
+        assert_eq!(with_third.score3, 0.0);
+        assert_eq!(analyze_support(&padded, true), with_third);
+        // 33 valid rows: block i * 4 / 33 puts 9 rows in the first block.
+        let rows = rows_real(33, |i| vec![1.0, 0.0, if i < 9 { 1.0 } else { 0.0 }]);
+        let d = analyze_support(&rows, false);
+        assert_eq!(d.block_count, 4);
+        // Block deltas 1, 0, 0, 0 only if exactly the first 9 rows form block 0.
+        assert_close(
+            d.standard_error2,
+            (0.75_f64 / 12.0).sqrt(),
+            0.0,
+            4.0 * f64::EPSILON,
+            "se 33",
+        );
+        // At most 16 blocks.
+        let rows = rows_real(200, |i| vec![1.0, 0.0, i as f64]);
+        assert_eq!(analyze_support(&rows, false).block_count, 16);
+        assert_eq!(analyze_support(&rows[..135], false).block_count, 16);
+        assert_eq!(analyze_support(&rows[..127], false).block_count, 15);
+    }
+
+    #[test]
+    fn rounding_level_differences_pass() {
+        // A relative difference below 1e-8 passes however significant it is.
+        let rows = rows_real(32, |_| vec![1.0, 1.0, 1.0 + 1e-9]);
+        let d = analyze_support(&rows, false);
+        assert!(d.relative_difference2 < SUPPORT_RELATIVE_TOLERANCE);
+        assert!(d.score2 > SUPPORT_SCORE_TOLERANCE);
+        assert_eq!(d.status, SupportStatus::Pass);
+    }
+
+    #[test]
+    fn status_names_and_modes_follow_c() {
+        let names = [
+            (SupportStatus::Pass, "pass", 0),
+            (SupportStatus::Mismatch, "mismatch", 1),
+            (SupportStatus::Inconclusive, "inconclusive", 2),
+            (SupportStatus::Invalid, "invalid", 3),
+        ];
+        for (status, name, code) in names {
+            assert_eq!((status.name(), status.c_code()), (name, code));
+        }
+        assert_eq!(SupportMode::from_modpara(0), Some(SupportMode::Strict));
+        assert_eq!(
+            SupportMode::from_modpara(1),
+            Some(SupportMode::Experimental)
+        );
+        assert_eq!(SupportMode::from_modpara(2), None);
+        assert_eq!(SupportMode::from_modpara(-1), None);
+        assert_eq!(SupportMode::Strict.name(), "strict");
+        assert_eq!(SupportMode::Experimental.name(), "experimental");
+    }
+}
