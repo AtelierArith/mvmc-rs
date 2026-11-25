@@ -1,0 +1,5 @@
+# name	source	rust_mode	opttrans	stages(;-separated, modpara Key=Value,...)	zqp_perturb	class	variant
+sq_l4_u4_np_lanczos1	tests/fixtures/native_c_lanczos_repair/_sources/pp_L4_U4_NP	real	0	NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20	0	compare	drop=OneBodyG,TwoBodyG
+sq_l4_u4_sp_lanczos1	tests/fixtures/native_c_lanczos_repair/_sources/pp_L4_U4_SP	real	0	NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20	0	compare	drop=OneBodyG,TwoBodyG
+sq_l4_u8_sp_lanczos1	tests/fixtures/native_c_lanczos_repair/_sources/pp_L4_U8_SP	real	0	NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20	0	compare	drop=OneBodyG,TwoBodyG
+sq_l4_u4_sp_lanczos1_mpi2	tests/fixtures/native_c_lanczos_repair/_sources/pp_L4_U4_SP	real	0	NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20	0	compare	drop=OneBodyG,TwoBodyG;ranks=2

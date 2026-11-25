@@ -7,3 +7,6 @@
 [submodule "extern/mVMC-1.4.0"]
 	path = extern/mVMC-1.4.0
 	url = https://github.com/issp-center-dev/mVMC.git
+[submodule "extern/mVMC-develop"]
+	path = extern/mVMC-develop
+	url = https://github.com/issp-center-dev/mVMC.git

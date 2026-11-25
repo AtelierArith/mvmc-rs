@@ -1,0 +1,10 @@
+# Expected end state of each C reference run, by reference and manifest.
+# Scenarios not listed are expected to finish (exit 0 for every plain and probe stage).
+# reference	manifest	scenario	expected	message	reason
+v1.4.0	native_c_physcal_181	heisenberg_fsz_lanczos1	fail		class c_rejected: C 1.4.0 rejects FSZ Lanczos
+v1.4.0	native_c_physcal_181	heisenberg_fsz_lanczos2	fail		class c_rejected: C 1.4.0 rejects FSZ Lanczos
+develop	native_c_physcal_181	heisenberg_fsz_lanczos1	fail		class c_rejected, still rejected at 98478590
+develop	native_c_physcal_181	heisenberg_fsz_lanczos2	fail		class c_rejected, still rejected at 98478590
+develop	native_c_physcal_181	heisenberg_fsz_lanczos1_gauss8	fail	FSZ Lanczos requires input SPGaussLeg <= 1	develop input check; the 1.4.0 defect is now an input error (out of scope)
+develop	native_c_physcal_181	nodal_neel_lanczos1	fail	power-Lanczos support mismatch	support audit issp-center-dev/mVMC#136, strict default
+develop	native_c_physcal_181	nodal_neel_lanczos2	fail	power-Lanczos support mismatch	support audit issp-center-dev/mVMC#136, strict default

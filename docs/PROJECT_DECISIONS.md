@@ -56,6 +56,52 @@ below).
   Jastrow, t-J, `NExUpdatePath=6`, backflow) are tracked separately under the
   C-only features policy below.
 
+## Second C reference for the first Lanczos step (2026-11-25)
+
+**Decision (2026-11-25, #743):** upstream mVMC `develop` at
+`98478590cc5d28778d4f5698096d2910012143cf` (the merge of
+issp-center-dev/mVMC#162) is added as a second C reference,
+`extern/mVMC-develop`. The external square-lattice Hubbard benchmark measures
+its first Lanczos step with this commit on CPU, and the planned GPU first
+Lanczos step is compared against it.
+
+- **Authority:** mVMC 1.4.0 (`extern/mVMC-1.4.0`) stays the C numerical
+  authority. Rust keeps the 1.4.0 formulas and operation order of the
+  first-Lanczos measurement. `extern/mVMC-develop` is the reference only for
+  the three behaviours below. Other `develop` changes (power Lanczos, guide
+  sampling, BackFlow, the real-sampler RBM of issp-center-dev/mVMC#147, grand canonical) are not
+  adopted.
+- **Nested pins:** `src/StdFace` `6fa4ef1f`, `src/blis` `a32257ee` and
+  `src/pfapack` `ebaa11b7`, the same as 1.4.0.
+- **Adopted behaviours:**
+  - A. Selective sampler repair (issp-center-dev/mVMC#162): after an accepted hop or exchange,
+    rebuild the projection components whose normalized Pfaffian grew by more
+    than 1000, with C's log-space acceptance and invalid-current recovery.
+    Automatic only on C's supported path (`NVMCCalMode=1`, `NLanczosMode=1`,
+    real normal orbitals, `NSplitSize=1`, `NExUpdatePath=1`, no BackFlow, RBM
+    or guide). `MVMC_SAMPLER_REPAIR` and `MVMC_SAMPLER_DRIFT_LOG` are read on
+    rank 0 of the definition group (C `comm_parent`), not of the world.
+  - B. Support audit (issp-center-dev/mVMC#136): for every `NLanczosMode > 0` run, compare
+    `M02` with `M11` from per-sample anchors and block errors and write
+    `zvo_ls_support_NNN.dat`. `NLanczosSupportMode=0`, the default when the
+    key is absent, stops before the Lanczos solve on any result other than
+    pass; `1` warns and continues.
+  - C. Lanczos alpha failure (`50b01ea7`): stop when C's `CalculateEne`
+    returns nonzero, that is a negative discriminant or `|dnorm/H1| < 1e-12`.
+    Other Rust `lanczos_energy` errors keep the current NaN output, because C
+    returns zero there.
+- **Default (owner decision):** B and C apply by default, as in `develop`,
+  also when `modpara.def` has no `NLanczosSupportMode` line. 1.4.0 results that
+  B or C now stop (for example nodal inputs) are no longer produced silently.
+  Tests that encode the 1.4.0 behaviour are updated case by case, not by
+  excluding the new output.
+- **Input keys:** `NLanczosStep` (1 only), `NLanczosEstimatorMode` (0 only),
+  `DLanczosGuideEps` (0 only) and `NLanczosSupportMode` (0 or 1) are accepted.
+  Other values are rejected before sampling. Unknown keys stay an error.
+- **Scope:** A changes only the real normal sampler. B and C apply to every
+  first-Lanczos measurement Rust accepts (real and complex, modes 1 and 2).
+  The `NLanczosMode=2` Green-function formulas are unchanged.
+
 ## Julia reference pin
 
 **Decision (2026-11-06, #725):** `extern/Julia-mVMC` moves from `7314015` to
