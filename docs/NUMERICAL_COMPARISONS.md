@@ -534,6 +534,33 @@ Measurement aid:
 `MVMC_RS_REPORT_MAXDIFF=1 cargo nextest run -p mvmc-cli --test issue181_native_c_physcal
 --no-capture` prints the largest absolute and relative difference per output file.
 
+## Metropolis exponent order (#744)
+
+mVMC 1.4.0 forms the Metropolis exponent in two orders. The complex normal
+sampler adds left to right, `exp(2.0*(creal(x+logIpNew-logIpOld)))` with a
+complex `x` (`vmcmake.c:203,287,361`). The real sampler subtracts the log
+amplitudes first, `exp(2.0 * (x + (logIpNew - logIpOld)))`
+(`vmcmake_real.c:185,260,330`), and so does the complex FSZ sampler,
+`exp(2.0*(x+creal(logIpNew-logIpOld)))` (`vmcmake_fsz.c:238,312,374`). Rust
+used Julia's left-to-right sum everywhere. `metropolis_weight` and
+`metropolis_decision` now take an `ExponentOrder`: `REAL_SAMPLER_ORDER` and
+`COMPLEX_FSZ_SAMPLER_ORDER` subtract first, `COMPLEX_SAMPLER_ORDER` and the
+`one_move` scaffolds add left to right. `x` is unchanged in every sampler (the
+projection ratio plus the real part of the RBM ratio where Rust adds it), and
+the real FSZ sampler already used C's order (`fsz_real.rs`). One draw per
+proposal and the rejection of a non-finite weight are unchanged.
+
+The two orders differ by rounding, so they change a decision only when the
+weight is within rounding of the draw. With `x = -0.5` and
+`logIpNew = logIpOld = 1e16`, C's real and FSZ samplers get `exp(-1)` and
+reject a draw of 0.5, while the left-to-right sum gets 1 and accepts it.
+`each_sampler_decides_the_cancelling_input_as_its_c_sampler`
+(`sampling::metropolis`) checks every sampler's order against a transcription
+of its C expression on that input. The native-C PhysCal comparisons
+(`native_c_physcal_181`, including saved configurations, draw counts and SFMT
+state) pass with their bounds unchanged. How often the orders decide
+differently in a production run is not measured.
+
 ## Platform libm instead of Julia's math functions (#457)
 
 C mVMC calls the platform libm (`exp`, `log`, `sin`, `cos`, `cabs`/`hypot`, `atan2`, ...).
@@ -546,7 +573,7 @@ SR prefix tests in #695.
 
 | helper | callers on the parity path | C call site |
 |---|---|---|
-| `exp` | Metropolis weight `sampling/metropolis.rs:48`, FSZ real accept `sampling/fsz_real.rs:452`, projection ratio and Green ratios `observables.rs` (`c_exp`), `observables/fsz_green.rs:353,358`, RBM `cexp` real part `sampling/rbm_math.rs` | `w = exp(2.0*(x + logIpNew - logIpOld))` `vmcmake_real.c:185,260,587,651`, `vmcmake.c:203,287,918,980`, `vmcmake_fsz*.c`; `ProjRatio` `projection.c:56`; `cexp` in `rbm.c` |
+| `exp` | Metropolis weight `sampling/metropolis.rs:85`, FSZ real accept `sampling/fsz_real.rs:456`, projection ratio and Green ratios `observables.rs` (`c_exp`), `observables/fsz_green.rs:353,358`, RBM `cexp` real part `sampling/rbm_math.rs` | `w = exp(2.0 * (x + (logIpNew - logIpOld)))` `vmcmake_real.c:185,260,330,587,651`, `vmcmake.c:918,980` (backflow); `w = exp(2.0*(creal(x+logIpNew-logIpOld)))` with complex `x` `vmcmake.c:203,287,361`; `w = exp(2.0*(x+creal(logIpNew-logIpOld)))` `vmcmake_fsz.c:238,312,374`; `w = exp(2.0*(x+(logIpNew-logIpOld)))` `vmcmake_fsz_real.c:229,303,365` (orders: #744); `ProjRatio` `projection.c:56`; `cexp` in `rbm.c` |
 | `log` | `LogIP` `sampling/driver.rs:72`, `observables.rs:175`, RBM `clog` real part | `log(fabs(ip))`; `clog` in `rbm.c` |
 | `log1p`, `tan`, `atan2`, `sinh` | not on the RBM path (it uses `glibc_complex`, #470) | `clog`, `ctanh` in `rbm.c:345-369` |
 | `sin`, `cos` | `qp_weight.rs` (Gauss-Legendre nodes and `SPGLCos/SPGLSin`), `parameter_init.rs:105-106` | `gauleg.c:42`, `qp.c:67-73`; RBM initialization `cexp(2 I pi u)` `parameter.c:53` |

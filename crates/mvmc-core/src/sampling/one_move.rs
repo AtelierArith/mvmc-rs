@@ -11,7 +11,9 @@
 //! 2. `update_ele_config` (post-hop electron buffers).
 //! 3. `update_proj_cnt` (with post-hop `ele_num`, matching C call order).
 //! 4. Compute `log_proj_ratio`.
-//! 5. `metropolis_decision` (draws one SFMT `genrand_real2`).
+//! 5. `metropolis_decision` (draws one SFMT `genrand_real2`). The exponent is added left to
+//!    right, the order of C's complex normal sampler `VMCMakeSample`, which these scaffolds
+//!    mirror. The production real and FSZ samplers subtract the log amplitudes first (#744).
 //! 6. If accepted, commit projection counters; otherwise `revert_ele_config`.
 //!
 //! Committing `pf_m`, `inv_m`, and `log_ip_old` is deliberately left to
@@ -27,7 +29,7 @@ use crate::sampling::candidate::{
     get_update_type, make_candidate_exchange, make_candidate_hopping, ExchangeCandidate,
     HoppingCandidate, UpdateType,
 };
-use crate::sampling::metropolis::{metropolis_decision, MetropolisDecision};
+use crate::sampling::metropolis::{metropolis_decision, MetropolisDecision, COMPLEX_SAMPLER_ORDER};
 use crate::sampling::projection::{
     log_proj_ratio, revert_ele_config, update_ele_config, update_proj_cnt,
 };
@@ -243,7 +245,14 @@ pub fn attempt_hopping_move(
     );
 
     let log_proj_delta = log_proj_ratio(proj_cnt_new, proj_cnt, data);
-    let decision = metropolis_decision(log_proj_delta, log_rbm_delta, log_ip_new, log_ip_old, rng);
+    let decision = metropolis_decision(
+        COMPLEX_SAMPLER_ORDER,
+        log_proj_delta,
+        log_rbm_delta,
+        log_ip_new,
+        log_ip_old,
+        rng,
+    );
 
     if decision.accepted {
         let n = proj_cnt.len().min(proj_cnt_new.len());
@@ -354,7 +363,14 @@ pub fn attempt_exchange_move(
     );
 
     let log_proj_delta = log_proj_ratio(proj_cnt_new, proj_cnt, data);
-    let decision = metropolis_decision(log_proj_delta, log_rbm_delta, log_ip_new, log_ip_old, rng);
+    let decision = metropolis_decision(
+        COMPLEX_SAMPLER_ORDER,
+        log_proj_delta,
+        log_rbm_delta,
+        log_ip_new,
+        log_ip_old,
+        rng,
+    );
 
     if decision.accepted {
         let n = proj_cnt.len().min(proj_cnt_new.len());

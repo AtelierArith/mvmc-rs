@@ -28,7 +28,9 @@ use crate::sampling::candidate::{
     make_candidate_local_spin_flip_localspin, FszHoppingCandidate, UpdateType,
 };
 use crate::sampling::engine::{BlockCtx, HostEngine, SamplingEngine};
-use crate::sampling::metropolis::metropolis_decision;
+use crate::sampling::metropolis::{
+    metropolis_decision, COMPLEX_FSZ_SAMPLER_ORDER, COMPLEX_SAMPLER_ORDER,
+};
 use crate::sampling::normal_initial::{
     coordinate_normal_setup, make_initial_sample_normal_with_info, preflight_normal_sampler,
     NormalInitializationError,
@@ -705,8 +707,14 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     } else {
                         Complex64::new(0.0, 0.0)
                     };
-                    let decision =
-                        metropolis_decision(log_proj_delta, rbm_delta, log_ip_new, log_ip_old, rng);
+                    let decision = metropolis_decision(
+                        COMPLEX_SAMPLER_ORDER,
+                        log_proj_delta,
+                        rbm_delta,
+                        log_ip_new,
+                        log_ip_old,
+                        rng,
+                    );
                     if decision.accepted {
                         timer.start(63);
                         crate::sampling::updates::update_m_all_complex_flat(
@@ -852,8 +860,14 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     } else {
                         Complex64::new(0.0, 0.0)
                     };
-                    let decision =
-                        metropolis_decision(log_proj_delta, rbm_delta, log_ip_new, log_ip_old, rng);
+                    let decision = metropolis_decision(
+                        COMPLEX_SAMPLER_ORDER,
+                        log_proj_delta,
+                        rbm_delta,
+                        log_ip_new,
+                        log_ip_old,
+                        rng,
+                    );
                     if decision.accepted {
                         timer.start(68);
                         crate::sampling::updates::update_m_all_two_complex_flat(
@@ -1282,8 +1296,14 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                     } else {
                         Complex64::new(0.0, 0.0)
                     };
-                    let decision =
-                        metropolis_decision(log_proj_delta, rbm_delta, log_ip_new, log_ip_old, rng);
+                    let decision = metropolis_decision(
+                        COMPLEX_FSZ_SAMPLER_ORDER,
+                        log_proj_delta,
+                        rbm_delta,
+                        log_ip_new,
+                        log_ip_old,
+                        rng,
+                    );
                     if decision.accepted {
                         timer.start(68);
                         // C `UpdateMAllTwo_fsz(mi, s, mj, t, ri, rj, ...)`
@@ -1400,7 +1420,14 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                     } else {
                         Complex64::new(0.0, 0.0)
                     };
-                    let decision = metropolis_decision(0.0, rbm_delta, log_ip_new, log_ip_old, rng);
+                    let decision = metropolis_decision(
+                        COMPLEX_FSZ_SAMPLER_ORDER,
+                        0.0,
+                        rbm_delta,
+                        log_ip_new,
+                        log_ip_old,
+                        rng,
+                    );
                     if decision.accepted {
                         timer.start(603);
                         crate::sampling::updates::update_m_all_fsz_complex_flat(
@@ -1537,8 +1564,14 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                     } else {
                         Complex64::new(0.0, 0.0)
                     };
-                    let decision =
-                        metropolis_decision(log_proj_delta, rbm_delta, log_ip_new, log_ip_old, rng);
+                    let decision = metropolis_decision(
+                        COMPLEX_FSZ_SAMPLER_ORDER,
+                        log_proj_delta,
+                        rbm_delta,
+                        log_ip_new,
+                        log_ip_old,
+                        rng,
+                    );
                     if decision.accepted {
                         timer.start(63);
                         crate::sampling::updates::update_m_all_fsz_complex_flat(

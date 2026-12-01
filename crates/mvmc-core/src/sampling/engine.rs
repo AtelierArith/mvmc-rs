@@ -20,7 +20,7 @@ use crate::sampling::candidate::{
     get_update_type, make_candidate_exchange, make_candidate_hopping, UpdateType,
 };
 use crate::sampling::driver::sampling_log_ip_real;
-use crate::sampling::metropolis::metropolis_decision;
+use crate::sampling::metropolis::{metropolis_decision, REAL_SAMPLER_ORDER};
 use crate::sampling::projection::{
     log_proj_ratio, revert_ele_config, update_ele_config, update_proj_cnt,
 };
@@ -257,6 +257,7 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                         rbm.propose_hop(candidate.ri, candidate.rj, candidate.spin)
                     });
                     let decision = metropolis_decision(
+                        REAL_SAMPLER_ORDER,
                         log_proj_delta,
                         rbm_delta,
                         Complex64::new(log_ip_new, 0.0),
@@ -389,6 +390,7 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                         rbm.propose_exchange(ri_old, rj_old, candidate.spin, candidate.spin_other)
                     });
                     let decision = metropolis_decision(
+                        REAL_SAMPLER_ORDER,
                         log_proj_delta,
                         rbm_delta,
                         Complex64::new(log_ip_new, 0.0),
