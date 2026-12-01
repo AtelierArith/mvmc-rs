@@ -521,6 +521,13 @@ impl Reducer for MpiGroupContext {
         all_gather_f64(&self.global_communicator, local)
     }
 
+    fn world_rank(&self) -> usize {
+        self.global_communicator
+            .rank()
+            .try_into()
+            .expect("MPI rank is nonnegative")
+    }
+
     fn broadcast_i64(&self, root: usize, values: &mut [i64]) -> Result<(), String> {
         let root =
             i32::try_from(root).map_err(|_| "MPI seed root rank is too large".to_string())?;

@@ -1064,114 +1064,140 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
         |name| std::env::var_os(name),
     )?;
     let iterations = data.modpara.n_data_qty_smp.max(0) as usize;
-    for sample in 0..iterations {
-        // C `SamplerRepairSetBin(ismp)`.
-        repair.set_bin(sample as i64);
-        // C: OutputTime(ismp); FlushFile(0) (always a flush) before sampling.
-        if let Some(files) = run_files.as_mut() {
-            if let Err(error) = files
-                .output_time(sample as i64, &state.electron_config.counter)
-                .and_then(|()| files.flush_file(0))
-            {
-                io_error.get_or_insert(error.to_string());
+    // Every exit from the bins, including an error, writes the drift records first: C
+    // flushes `sampler_drift_rNNNN.dat` before `MPI_Abort` (#743).
+    let logging = repair.logging();
+    let bins = (|| -> Result<(), String> {
+        for sample in 0..iterations {
+            // C `SamplerRepairSetBin(ismp)`.
+            repair.set_bin(sample as i64);
+            // C: OutputTime(ismp); FlushFile(0) (always a flush) before sampling.
+            if let Some(files) = run_files.as_mut() {
+                if let Err(error) = files
+                    .output_time(sample as i64, &state.electron_config.counter)
+                    .and_then(|()| files.flush_file(0))
+                {
+                    io_error.get_or_insert(error.to_string());
+                }
             }
-        }
-        timer.start(3);
-        let sample_result = if use_fsz {
-            if all_complex {
-                crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
+            timer.start(3);
+            let sample_result = if use_fsz {
+                if all_complex {
+                    crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
+                        data, state, rng, timer, reducer,
+                    );
+                    Ok(())
+                } else {
+                    crate::sampling::driver::vmc_make_sample_fsz_real_with_reducer(
+                        data, state, rng, reducer,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                }
+            } else if all_complex {
+                crate::sampling::driver::vmc_make_sample_with_reducer_timed(
                     data, state, rng, timer, reducer,
-                );
-                Ok(())
-            } else {
-                crate::sampling::driver::vmc_make_sample_fsz_real_with_reducer(
-                    data, state, rng, reducer,
                 )
                 .map(|_| ())
                 .map_err(|error| error.to_string())
+            } else {
+                sample_real_c_order(data, state, rng, timer, reducer.reducer_dyn(), &mut repair)
+                    .map(|_| ())
+            };
+            timer.stop(3);
+            let sample_error = sample_result.as_ref().err().cloned();
+            if reducer.any_failure(sample_error.is_some()) {
+                return Err(sample_error
+                    .unwrap_or_else(|| format!("sample {sample} failed on another MPI rank")));
             }
-        } else if all_complex {
-            crate::sampling::driver::vmc_make_sample_with_reducer_timed(
-                data, state, rng, timer, reducer,
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-        } else {
-            sample_real_c_order(data, state, rng, timer, reducer.reducer_dyn(), &mut repair)
-                .map(|_| ())
-        };
-        timer.stop(3);
-        let sample_error = sample_result.as_ref().err().cloned();
-        if reducer.any_failure(sample_error.is_some()) {
-            return Err(sample_error
-                .unwrap_or_else(|| format!("sample {sample} failed on another MPI rank")));
-        }
-        sample_result?;
-        if use_fsz && !all_complex {
-            sync_real_fsz_shadow(state);
-        }
-        PHYSCAL_GREEN_OBSERVER.with(|slot| {
-            let observer = slot.borrow().clone();
-            if let Some(observer) = observer {
-                observer.sample_completed(data, sample, state, rng);
+            sample_result?;
+            if use_fsz && !all_complex {
+                sync_real_fsz_shadow(state);
             }
-        });
-        clear_phys_quantity(state);
-        timer.start(4);
-        with_physcal_green_sample(sample, || {
-            accumulate_observables(data, state, all_complex, use_fsz, timer, reducer);
-        });
-        timer.stop(4);
-        timer.start(21);
-        reduce_accumulators(state, reducer, all_complex);
-        weight_average_we(state);
-        average_physcal_rank_contributions(state, reducer);
-        reduce_counter(state, reducer);
-        timer.stop(21);
-        // C `CheckPowerLanczosSupport(comm_parent)`, the last step of
-        // `WeightAverageWorkSpace` (develop average.c:420), before the bin's output (#743).
-        if data.modpara.lanczos_mode > 0 {
-            check_lanczos_support(data, state, sample, output_dir, reducer)?;
-        }
-        timer.start(22);
-        let output_error = if reducer.is_output_root() {
-            if let Some(output_dir) = output_dir {
-                crate::io::output_phys_data(
+            PHYSCAL_GREEN_OBSERVER.with(|slot| {
+                let observer = slot.borrow().clone();
+                if let Some(observer) = observer {
+                    observer.sample_completed(data, sample, state, rng);
+                }
+            });
+            clear_phys_quantity(state);
+            timer.start(4);
+            with_physcal_green_sample(sample, || {
+                accumulate_observables(
                     data,
                     state,
-                    sample,
-                    Some(output_dir),
-                    options.binary_output,
-                )
-                .err()
-                .map(|error| error.to_string())
+                    all_complex,
+                    use_fsz,
+                    timer,
+                    reducer,
+                    &mut repair,
+                );
+            });
+            timer.stop(4);
+            timer.start(21);
+            reduce_accumulators(state, reducer, all_complex);
+            weight_average_we(state);
+            average_physcal_rank_contributions(state, reducer);
+            reduce_counter(state, reducer);
+            timer.stop(21);
+            // C `CheckPowerLanczosSupport(comm_parent)`, the last step of
+            // `WeightAverageWorkSpace` (develop average.c:420), before the bin's output (#743).
+            if data.modpara.lanczos_mode > 0 {
+                check_lanczos_support(data, state, sample, output_dir, reducer)?;
+            }
+            timer.start(22);
+            let output_error = if reducer.is_output_root() {
+                if let Some(output_dir) = output_dir {
+                    crate::io::output_phys_data(
+                        data,
+                        state,
+                        sample,
+                        Some(output_dir),
+                        options.binary_output,
+                    )
+                    .err()
+                    .map(|error| error.to_string())
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            let output_error = output_error.or_else(|| io_error.take());
+            timer.stop(22);
+            if reducer.any_failure(output_error.is_some()) {
+                return Err(output_error.unwrap_or_else(|| {
+                    format!("output sample {sample} failed on another MPI rank")
+                }));
             }
-        } else {
-            None
-        };
-        let output_error = output_error.or_else(|| io_error.take());
-        timer.stop(22);
-        if reducer.any_failure(output_error.is_some()) {
-            return Err(output_error
-                .unwrap_or_else(|| format!("output sample {sample} failed on another MPI rank")));
-        }
 
-        {
-            let callback_error = callback
-                .as_deref_mut()
-                .and_then(|callback| callback(sample, data, state.energy.etot, 0).err());
-            let any_callback_error = reducer.any_failure(callback_error.is_some());
-            if any_callback_error {
-                return Err(callback_error
-                    .unwrap_or_else(|| "PhysCal callback failed on another rank".into()));
+            {
+                let callback_error = callback
+                    .as_deref_mut()
+                    .and_then(|callback| callback(sample, data, state.energy.etot, 0).err());
+                let any_callback_error = reducer.any_failure(callback_error.is_some());
+                if any_callback_error {
+                    return Err(callback_error
+                        .unwrap_or_else(|| "PhysCal callback failed on another rank".into()));
+                }
             }
         }
-    }
-    // C `SamplerRepairFinalize`. Writing these records to `sampler_drift_rNNNN.dat`, also
-    // when a bin fails, is the next step of #743; until then they are discarded.
-    let _drift_records = repair.finalize();
+        Ok(())
+    })();
+    // C `SamplerRepairFinalize` after the last bin; after a failure, only what C had
+    // flushed (no rows of the failing bin, no `F` row).
+    let records = if bins.is_ok() {
+        repair.finalize()
+    } else {
+        repair.take_records()
+    };
+    let drift = if logging {
+        write_sampler_drift(&records, output_dir, reducer.world_rank())
+    } else {
+        Ok(())
+    };
+    bins?;
+    drift?;
     if let Some(mut files) = run_files.take() {
         files
             .output_time(iterations as i64, &state.electron_config.counter)
@@ -1179,6 +1205,48 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
             .map_err(|error| error.to_string())?;
     }
     Ok(iterations)
+}
+
+/// Write C's `sampler_drift_rNNNN.dat` (develop sampler_repair.c:145-151, #743): the header
+/// and `records` in order. C writes it in its working directory, outside `output/`; Rust
+/// writes it in the parent of the output directory, which is that place when C runs in the
+/// input directory. Without an output directory nothing is written.
+fn write_sampler_drift(
+    records: &[crate::sampling::repair::DriftRecord],
+    output_dir: Option<&std::path::Path>,
+    world_rank: usize,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let Some(output_dir) = output_dir else {
+        return Ok(());
+    };
+    let dir = output_dir.parent().unwrap_or(output_dir);
+    let path = dir.join(crate::sampling::repair::drift_file_name(world_rank));
+    let mut text = String::from(crate::sampling::repair::DRIFT_FILE_HEADER);
+    for record in records {
+        text.push_str(&crate::sampling::repair::format_drift_record(record));
+    }
+    std::fs::File::create(&path)
+        .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.flush()))
+        .map_err(|error| {
+            format!(
+                "Error: sampler repair: cannot write drift summary {}: {error}",
+                path.display()
+            )
+        })
+}
+
+/// C's INFO for a failed measurement refactor (`CalculateMAll_real`): the zero pivot row,
+/// `qp + 1` for a non-finite Pfaffian (C `M_DSKPFA` leaves INFO 0 and the caller reports
+/// the plane), 2 for Rust's all-zero check (upstream `return 2`), -1 otherwise.
+fn calc_m_all_c_info(error: &crate::pfaffian::CalcMAllError) -> i32 {
+    use crate::pfaffian::CalcMAllError;
+    match *error {
+        CalcMAllError::ZeroPivot { info, .. } => i32::try_from(info).unwrap_or(i32::MAX),
+        CalcMAllError::NonFinitePfaffian { qp } => i32::try_from(qp + 1).unwrap_or(i32::MAX),
+        CalcMAllError::AllZero { .. } => 2,
+        CalcMAllError::InputShape { .. } | CalcMAllError::SiteOutOfRange { .. } => -1,
+    }
 }
 
 /// C `CheckPowerLanczosSupport` (develop average.c:41-130) for PhysCal bin `bin` (#743).
@@ -1464,7 +1532,16 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.start(24);
         clear_phys_quantity(state);
         timer.stop(24);
-        accumulate_observables(data, state, all_complex, use_fsz, timer, reducer);
+        // Optimization: C initializes the sampler repair only in VMCPhysCal.
+        accumulate_observables(
+            data,
+            state,
+            all_complex,
+            use_fsz,
+            timer,
+            reducer,
+            &mut crate::sampling::repair::SamplerRepair::disabled(),
+        );
 
         timer.stop(4);
         timer.start(21);
@@ -3040,15 +3117,19 @@ fn accumulate_observables<const TIMED: bool, R: Reducer + ?Sized>(
     use_fsz: bool,
     timer: &mut CTimer<TIMED>,
     reducer: &R,
+    repair: &mut crate::sampling::repair::SamplerRepair,
 ) {
     // Both runner lifecycles clear aggregates/scratch before entering this
     // scope. Samples are processed in their original order into the uniquely
     // owned rank-local buffers, just as in C VMCMainCal. A second cache would
     // duplicate the clear and copy the completed aggregates back into zeros.
-    accumulate_observables_local(data, state, all_complex, use_fsz, timer, reducer);
+    accumulate_observables_local(data, state, all_complex, use_fsz, timer, reducer, repair);
     crate::sr_accumulator::publish_measurement_in_place(&mut state.sr_opt);
 }
 
+/// `repair` receives C's measurement drift records (develop vmccal.c:420-535, #743); pass
+/// [`crate::sampling::repair::SamplerRepair::disabled`] outside PhysCal.
+#[allow(clippy::too_many_arguments)]
 fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
@@ -3056,6 +3137,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     use_fsz: bool,
     timer: &mut CTimer<TIMED>,
     reducer: &R,
+    repair: &mut crate::sampling::repair::SamplerRepair,
 ) {
     let diag = timer.diagnostics.maincal && !use_fsz;
     timer.start_diag(940, diag);
@@ -3157,7 +3239,11 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         0
     };
     let mut calculate_samples = || {
+        // C INFO of a failed measurement refactor, per slot of the chunk (-1 when the stage
+        // backend reports the failure).
+        let mut factor_info = vec![-1_i32; batch_size];
         for chunk in samples.chunks(batch_size) {
+            factor_info.fill(-1);
             if let Some(kind) = stage_kind {
                 // ---- stage A through the stage backend: one batched call per chunk ------------
                 let mut active = Vec::with_capacity(chunk.len());
@@ -3268,7 +3354,8 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         slot,
                         all_complex,
                     );
-                    if info.is_some() {
+                    if let Some(error) = &info {
+                        factor_info[slot] = calc_m_all_c_info(error);
                         batch.status[slot] = SlotStatus::Failed;
                         continue;
                     }
@@ -3281,6 +3368,10 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
             let mut measure_handle = measure_stage.map(crate::stage_backend::acquire_kind);
             for (slot, &sample) in chunk.iter().enumerate() {
                 if batch.status[slot] != SlotStatus::Ready {
+                    // develop vmccal.c:428-432: a failed refactor skips the sample.
+                    if batch.status[slot] == SlotStatus::Failed {
+                        repair.measure_factor_failure(sample, factor_info[slot]);
+                    }
                     continue;
                 }
                 timer.start_diag(940, diag);
@@ -3362,9 +3453,23 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 };
                 timer.stop_diag(944, diag);
                 timer.stop_diag(940, diag);
+                // develop vmccal.c:445-447: the drift of the saved weight.
+                if repair.logging() {
+                    let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
+                    let log_abs_ip = mvmc_expert_parsers::utils::c_math::log(ip.norm());
+                    repair.measure(log_abs_ip, x, repair.stored_log_weight(sample));
+                }
                 timer.start_diag(940, diag);
                 timer.start_diag(945, diag);
                 if ip.norm() < 1.0e-100 {
+                    // Rust's (Julia's) skip of a vanishing amplitude has no C branch; C goes on
+                    // to the energy. It is recorded as C's energy skip (outcome 2).
+                    repair.measure_finish(
+                        sample,
+                        1.0,
+                        f64::NAN,
+                        crate::sampling::repair::MeasureOutcome::SkipEnergy,
+                    );
                     timer.stop_diag(945, diag);
                     timer.stop_diag(940, diag);
                     continue;
@@ -3429,8 +3534,20 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.stop(41);
                 // Julia rejects the sum, including overflow of otherwise finite parts.
                 if !(e.re + e.im).is_finite() {
+                    repair.measure_finish(
+                        sample,
+                        w,
+                        e.re,
+                        crate::sampling::repair::MeasureOutcome::SkipEnergy,
+                    );
                     continue;
                 }
+                repair.measure_finish(
+                    sample,
+                    w,
+                    e.re,
+                    crate::sampling::repair::MeasureOutcome::Accumulate,
+                );
                 timer.start_diag(940, diag);
                 timer.start_diag(946, diag);
                 let sz = crate::observables::calculate_sz(&ele_num, n_site);
@@ -5062,6 +5179,7 @@ mod callback_tests {
                 fsz,
                 &mut timer,
                 &SingleProcessReducer,
+                &mut crate::sampling::repair::SamplerRepair::disabled(),
             );
             assert!(timer.elapsed_ns[45] > 0);
             let samples = data.modpara.nvmc_sample as usize;
@@ -5146,6 +5264,7 @@ mod callback_tests {
                 fsz,
                 &mut CTimer::<false>::new(),
                 &SingleProcessReducer,
+                &mut crate::sampling::repair::SamplerRepair::disabled(),
             );
             assert_eq!(state.energy.wc, Complex64::new(0.0, 0.0), "{case}");
             assert_eq!(state.energy.etot, Complex64::new(0.0, 0.0), "{case}");
@@ -5197,6 +5316,7 @@ mod callback_tests {
                 fsz,
                 &mut timer,
                 &SingleProcessReducer,
+                &mut crate::sampling::repair::SamplerRepair::disabled(),
             );
             assert!(timer.elapsed_ns[45] > 0);
             assert!(state

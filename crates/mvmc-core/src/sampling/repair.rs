@@ -238,6 +238,14 @@ where
         RepairSettings::resolve(path.supported(), repair, drift_log)
     })()
     .map_err(|error| error.to_string())?;
+    // sampler_repair.c:124-128: rank 0 of the group reports the resolved settings.
+    if reducer.rank() == 0 {
+        println!(
+            "Sampler component repair: {}; growth=1000; drift_log={}",
+            if settings.enabled { "on" } else { "off" },
+            i32::from(settings.logging)
+        );
+    }
     SamplerRepair::new(settings, n_qp).map_err(|error| error.to_string())
 }
 
@@ -511,6 +519,84 @@ pub enum DriftRecord {
     },
 }
 
+/// The four header lines of `sampler_drift_rNNNN.dat` (develop sampler_repair.c:148-151).
+pub const DRIFT_FILE_HEADER: &str = "# Z bin proposalZero ratioUnderflow ratioNonfinite \
+currentNonfinite componentZeroPre componentZeroPost measurementZero repairFailed \
+measureWeightZero skipWeight skipEnergy measureFactorFailed detailsTotal suppressedTotal\n\
+# E bin out in move kind qp mask a b c d e f info action; max 4 per kind/rank/run\n\
+# R bin fullRebuild recovered rollback failed\n\
+# Q bin samples nonfinite maxAbsDrift gt1e6 gt1e3 gt1 accepts refreshAccepts components\n";
+
+/// C's drift file name for `MPI_COMM_WORLD` rank `world_rank` (sampler_repair.c:145).
+pub fn drift_file_name(world_rank: usize) -> String {
+    format!("sampler_drift_r{world_rank:04}.dat")
+}
+
+/// The rows of one record in C's format (sampler_repair.c:48-50, :157-175, :416).
+pub fn format_drift_record(record: &DriftRecord) -> String {
+    let e17 = |value: f64| crate::io::format_c_e(value, 17);
+    match record {
+        DriftRecord::Event(event) => {
+            let mut row = format!(
+                "E {} {} {} {} {} {} {}",
+                event.bin,
+                event.position.out_step,
+                event.position.in_step,
+                event.position.move_kind,
+                event.kind.name(),
+                event.qp,
+                event.mask,
+            );
+            for value in event.values {
+                row.push(' ');
+                row.push_str(&e17(value));
+            }
+            row.push_str(&format!(" {} {}\n", event.info, event.action));
+            row
+        }
+        DriftRecord::Bin {
+            bin,
+            q,
+            z,
+            events_written,
+            events_suppressed,
+            r,
+        } => format!(
+            "Q {bin} {} {} {} {} {} {} {} {} {}\n\
+             Z {bin} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n\
+             R {bin} {} {} {} {}\n",
+            q.samples,
+            q.nonfinite,
+            e17(q.max_abs_drift),
+            q.gt1e6,
+            q.gt1e3,
+            q.gt1,
+            q.accepts,
+            q.refresh_accepts,
+            q.components,
+            z.proposal_zero,
+            z.ratio_underflow,
+            z.ratio_nonfinite,
+            z.current_nonfinite,
+            z.component_zero_pre,
+            z.component_zero_post,
+            z.measurement_zero,
+            z.repair_failed,
+            z.measure_weight_zero,
+            z.skip_weight,
+            z.skip_energy,
+            z.measure_factor_failed,
+            events_written,
+            events_suppressed,
+            r.full_rebuild,
+            r.recovered,
+            r.rollback,
+            r.failed,
+        ),
+        DriftRecord::Final { refresh_total } => format!("F refreshTotal {refresh_total}\n"),
+    }
+}
+
 /// A failed component rebuild; C prints it and stops the run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComponentRepairFailure {
@@ -715,6 +801,8 @@ pub struct SamplerRepair {
     measure_stored: f64,
     measure_issue: bool,
     records: Vec<DriftRecord>,
+    /// C `logSqPfFullSlater[sample]` of the saved samples, kept only while logging.
+    stored_log_weight: Vec<f64>,
 }
 
 impl SamplerRepair {
@@ -749,7 +837,29 @@ impl SamplerRepair {
             measure_stored: 0.0,
             measure_issue: false,
             records: Vec::new(),
+            stored_log_weight: Vec::new(),
         })
+    }
+
+    /// C `saveEleConfig` (develop vmcmake.c:571-572): `logSqPfFullSlater[sample] =
+    /// 2 (LogProjVal + creal(logIp))` of a saved sample, read back by [`Self::measure`]'s
+    /// caller. Kept only while logging.
+    pub fn save_log_weight(&mut self, sample: usize, log_weight: f64) {
+        if !self.settings.logging {
+            return;
+        }
+        if self.stored_log_weight.len() <= sample {
+            self.stored_log_weight.resize(sample + 1, f64::NAN);
+        }
+        self.stored_log_weight[sample] = log_weight;
+    }
+
+    /// The saved `logSqPfFullSlater[sample]` (NaN if it was not saved).
+    pub fn stored_log_weight(&self, sample: usize) -> f64 {
+        self.stored_log_weight
+            .get(sample)
+            .copied()
+            .unwrap_or(f64::NAN)
     }
 
     /// A repair that is off and records nothing: every sampler run outside PhysCal,
@@ -825,7 +935,9 @@ impl SamplerRepair {
         &self.records
     }
 
-    /// Hand the records written so far to the drift-file writer.
+    /// Hand the records written so far to the drift-file writer. Without a flush this is
+    /// what C's file holds when the run stops early (C `fflush` and `MPI_Abort`: no
+    /// `Q`/`Z`/`R` rows for the current bin and no `F` row).
     pub fn take_records(&mut self) -> Vec<DriftRecord> {
         std::mem::take(&mut self.records)
     }
@@ -1319,6 +1431,92 @@ mod tests {
     //! numbers, computed in the same order as C.
 
     use super::*;
+
+    /// The rows of each record kind in C's `fprintf` formats (sampler_repair.c:48, :157,
+    /// :164, :173, :416). The values have exact decimal expansions, so `%.17e` is exact.
+    #[test]
+    fn drift_records_use_c_row_formats() {
+        let event = DriftRecord::Event(DriftEvent {
+            bin: 1,
+            position: RepairPosition {
+                out_step: 2,
+                in_step: 3,
+                move_kind: 4,
+            },
+            kind: DriftEventKind::Component,
+            qp: 5,
+            mask: 6,
+            values: [1.5, -0.25, f64::NAN, f64::INFINITY, 0.0, 3.0],
+            info: 0,
+            action: "refresh",
+        });
+        assert_eq!(
+            format_drift_record(&event),
+            "E 1 2 3 4 component 5 6 1.50000000000000000e+00 -2.50000000000000000e-01 nan \
+             inf 0.00000000000000000e+00 3.00000000000000000e+00 0 refresh\n"
+        );
+        let bin = DriftRecord::Bin {
+            bin: 0,
+            q: DriftBinCounts {
+                samples: 100,
+                nonfinite: 1,
+                max_abs_drift: 0.125,
+                gt1e6: 2,
+                gt1e3: 3,
+                gt1: 4,
+                accepts: 50,
+                refresh_accepts: 7,
+                components: 9,
+            },
+            z: DriftZeroCounts {
+                proposal_zero: 1,
+                ratio_underflow: 2,
+                ratio_nonfinite: 3,
+                current_nonfinite: 4,
+                component_zero_pre: 5,
+                component_zero_post: 6,
+                measurement_zero: 7,
+                repair_failed: 8,
+                measure_weight_zero: 9,
+                skip_weight: 10,
+                skip_energy: 11,
+                measure_factor_failed: 12,
+            },
+            events_written: 13,
+            events_suppressed: 14,
+            r: DriftRecoveryCounts {
+                full_rebuild: 1,
+                recovered: 2,
+                rollback: 3,
+                failed: 4,
+            },
+        };
+        assert_eq!(
+            format_drift_record(&bin),
+            "Q 0 100 1 1.25000000000000000e-01 2 3 4 50 7 9\n\
+             Z 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14\n\
+             R 0 1 2 3 4\n"
+        );
+        assert_eq!(
+            format_drift_record(&DriftRecord::Final { refresh_total: 445 }),
+            "F refreshTotal 445\n"
+        );
+        assert_eq!(drift_file_name(3), "sampler_drift_r0003.dat");
+        assert_eq!(DRIFT_FILE_HEADER.lines().count(), 4);
+        assert!(DRIFT_FILE_HEADER.starts_with("# Z bin proposalZero ratioUnderflow "));
+    }
+
+    #[test]
+    fn saved_log_weights_are_kept_only_while_logging() {
+        let mut off = SamplerRepair::new(ON, 2).unwrap();
+        off.save_log_weight(3, 1.5);
+        assert!(off.stored_log_weight(3).is_nan());
+        let mut logged = SamplerRepair::new(ON_LOGGED, 2).unwrap();
+        logged.save_log_weight(3, 1.5);
+        assert_eq!(logged.stored_log_weight(3), 1.5);
+        assert!(logged.stored_log_weight(0).is_nan());
+        assert!(logged.stored_log_weight(9).is_nan());
+    }
 
     const ON: RepairSettings = RepairSettings {
         enabled: true,

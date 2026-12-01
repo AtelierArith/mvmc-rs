@@ -59,6 +59,29 @@ pub fn push_c_double(out: &mut String, value: f64) {
     out.push_str(std::str::from_utf8(&bytes[..len]).expect("ASCII"));
 }
 
+/// C `"%.<precision>e"` as glibc prints it: `nan`/`-nan` (the sign bit), `inf`/`-inf`,
+/// and an exponent of at least two digits. Used by the develop diagnostics (#743).
+pub fn format_c_e(value: f64, precision: usize) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan"
+        } else {
+            "nan"
+        }
+        .to_owned();
+    }
+    if value.is_infinite() {
+        return if value < 0.0 { "-inf" } else { "inf" }.to_owned();
+    }
+    let text = format!("{value:.precision$e}");
+    let (mantissa, exponent) = text.split_once('e').expect("Rust exponent notation");
+    let (sign, digits) = match exponent.strip_prefix('-') {
+        Some(digits) => ('-', digits),
+        None => ('+', exponent),
+    };
+    format!("{mantissa}e{sign}{digits:0>2}")
+}
+
 /// Allocation-free `Display` adapter for [`format_c_double`] (use inside `format!`/`write!`).
 pub struct CDouble(pub f64);
 

@@ -134,6 +134,13 @@ pub trait Reducer {
         0
     }
 
+    /// Rank of this process (or walker) in C's `MPI_COMM_WORLD`, which names per-rank
+    /// files such as `sampler_drift_rNNNN.dat` (#743). Differs from [`Reducer::rank`] when
+    /// the reducer is a sub-communicator or a walker thread.
+    fn world_rank(&self) -> usize {
+        self.rank()
+    }
+
     /// Whether this reducer represents one communicator in grouped MPI mode.
     fn supports_grouped_sampling(&self) -> bool {
         false

@@ -163,24 +163,7 @@ pub fn format_c_space_e18(value: f64) -> String {
 
 /// C `"%.6e"` as glibc prints it (`nan`, `-nan`, `inf`, `-inf`; two exponent digits).
 pub fn format_c_e6(value: f64) -> String {
-    if value.is_nan() {
-        return if value.is_sign_negative() {
-            "-nan"
-        } else {
-            "nan"
-        }
-        .to_owned();
-    }
-    if value.is_infinite() {
-        return if value < 0.0 { "-inf" } else { "inf" }.to_owned();
-    }
-    let text = format!("{value:.6e}");
-    let (mantissa, exponent) = text.split_once('e').expect("Rust exponent notation");
-    let (sign, digits) = match exponent.strip_prefix('-') {
-        Some(digits) => ('-', digits),
-        None => ('+', exponent),
-    };
-    format!("{mantissa}e{sign}{digits:0>2}")
+    crate::io::format_c_e(value, 6)
 }
 
 /// The contents of `zvo_ls_support_NNN.dat` (develop `WritePowerLanczosSupportDiagnostic`,

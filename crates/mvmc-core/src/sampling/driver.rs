@@ -504,6 +504,11 @@ pub fn vmc_make_sample_real_engine<
                     .electron_config
                     .ele_proj_cnt_slice_mut(sample)
                     .copy_from_slice(&tmp_ele_proj_cnt);
+                // C saveEleConfig (develop vmcmake.c:571-572), for the measurement drift.
+                if repair.logging() {
+                    let x = crate::sampling::projection::log_proj_val(&tmp_ele_proj_cnt, data);
+                    repair.save_log_weight(sample, 2.0 * (x + log_ip_old));
+                }
                 saved += 1;
             }
             timer.stop(35);

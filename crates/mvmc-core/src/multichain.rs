@@ -564,6 +564,11 @@ impl Reducer for ThreadReducer {
         }
     }
 
+    fn world_rank(&self) -> usize {
+        // The walker stands in for C rank `group_base + rank` (its seed offset).
+        self.group_base + self.rank
+    }
+
     fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
         let n = local.len();
         let mut rows = vec![0.0; n * self.comm.size];
