@@ -147,6 +147,112 @@ pub fn support_quality(status: SupportStatus, mode: SupportMode) -> &'static str
     }
 }
 
+/// C `"% .18e"` as glibc prints it, including ` nan`/`-nan` (the sign bit of the NaN)
+/// and ` inf`/`-inf`. `crate::io::CDouble` prints a NaN as `NaN`.
+pub fn format_c_space_e18(value: f64) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan"
+        } else {
+            " nan"
+        }
+        .to_owned();
+    }
+    crate::io::format_c_double(value)
+}
+
+/// C `"%.6e"` as glibc prints it (`nan`, `-nan`, `inf`, `-inf`; two exponent digits).
+pub fn format_c_e6(value: f64) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan"
+        } else {
+            "nan"
+        }
+        .to_owned();
+    }
+    if value.is_infinite() {
+        return if value < 0.0 { "-inf" } else { "inf" }.to_owned();
+    }
+    let text = format!("{value:.6e}");
+    let (mantissa, exponent) = text.split_once('e').expect("Rust exponent notation");
+    let (sign, digits) = match exponent.strip_prefix('-') {
+        Some(digits) => ('-', digits),
+        None => ('+', exponent),
+    };
+    format!("{mantissa}e{sign}{digits:0>2}")
+}
+
+/// The contents of `zvo_ls_support_NNN.dat` (develop `WritePowerLanczosSupportDiagnostic`,
+/// physcal_lanczos2.c:356-402): a header with the step, mode, result and quality, the
+/// column names, and one row of values.
+pub fn format_support_diagnostic(step: i64, mode: SupportMode, d: &SupportDiagnostic) -> String {
+    let values = [
+        d.total_weight,
+        d.effective_sample_count,
+        d.m02.re,
+        d.m02.im,
+        d.m11.re,
+        d.m11.im,
+        d.delta2.re,
+        d.delta2.im,
+        d.relative_difference2,
+        d.standard_error2,
+        d.score2,
+        d.m03.re,
+        d.m03.im,
+        d.m12.re,
+        d.m12.im,
+        d.delta3.re,
+        d.delta3.im,
+        d.relative_difference3,
+        d.standard_error3,
+        d.score3,
+    ];
+    let mut out = format!(
+        "# mVMC power_lanczos_support v1 step={step} mode={} result={} quality={} \
+         scope=necessary-not-sufficient\n\
+         # sample_count block_count total_weight effective_sample_count \
+         M02_re M02_im M11_re M11_im delta2_re delta2_im \
+         relative_difference2 standard_error2 score2 \
+         M03_re M03_im M12_re M12_im delta3_re delta3_im \
+         relative_difference3 standard_error3 score3\n\
+         {} {}",
+        mode.name(),
+        d.status.name(),
+        support_quality(d.status, mode),
+        d.sample_count,
+        d.block_count,
+    );
+    for value in values {
+        out.push(' ');
+        out.push_str(&format_c_space_e18(value));
+    }
+    out.push('\n');
+    out
+}
+
+/// The message C prints on rank 0 when the audit does not pass (average.c:107-118),
+/// without the newline: `Error` in strict mode, `Warning` in experimental mode.
+pub fn support_failure_message(mode: SupportMode, d: &SupportDiagnostic) -> String {
+    format!(
+        "{}: power-Lanczos support {}: M02-M11=({},{}), score={}, M03-M12=({},{}), \
+         score={}, samples={}.",
+        match mode {
+            SupportMode::Strict => "Error",
+            SupportMode::Experimental => "Warning",
+        },
+        d.status.name(),
+        format_c_e6(d.delta2.re),
+        format_c_e6(d.delta2.im),
+        format_c_e6(d.score2),
+        format_c_e6(d.delta3.re),
+        format_c_e6(d.delta3.im),
+        format_c_e6(d.score3),
+        d.sample_count,
+    )
+}
+
 /// C `PowerLanczosSupportDiagnostic`: the audit result and the values written to
 /// `zvo_ls_support_NNN.dat`. Fields not reached before an early return keep their
 /// cleared values (zero counts, NaN statistics), as in C.
@@ -484,6 +590,86 @@ mod tests {
 
     use super::*;
     use crate::numerical_comparison::assert_close;
+
+    /// Expected strings from glibc 2.36 `printf` (Debian 12, aarch64) with `"% .18e"` and
+    /// `"%.6e"`, printed on 2026-12-01 by a 9-line C program for these values.
+    #[test]
+    fn c_formats_match_glibc_printf() {
+        let cases = [
+            (1.0, " 1.000000000000000000e+00", "1.000000e+00"),
+            (-0.0, "-0.000000000000000000e+00", "-0.000000e+00"),
+            (12345.678, " 1.234567799999999988e+04", "1.234568e+04"),
+            (1e-300, " 1.000000000000000025e-300", "1.000000e-300"),
+            (2.5e7, " 2.500000000000000000e+07", "2.500000e+07"),
+            (f64::NAN, " nan", "nan"),
+            (-f64::NAN, "-nan", "-nan"),
+            (f64::INFINITY, " inf", "inf"),
+            (f64::NEG_INFINITY, "-inf", "-inf"),
+        ];
+        for (value, e18, e6) in cases {
+            assert_eq!(format_c_space_e18(value), e18, "{value}");
+            assert_eq!(format_c_e6(value), e6, "{value}");
+        }
+    }
+
+    #[test]
+    fn support_file_has_c_header_columns_and_nan_third_anchor() {
+        // 40 identical samples: M02 = M11 = 4, a pass with 5 blocks.
+        let rows = rows_real(40, |_| vec![1.0, 2.0, 4.0]);
+        let d = analyze_support(&rows, false);
+        assert_eq!(d.status, SupportStatus::Pass);
+        let text = format_support_diagnostic(1, SupportMode::Strict, &d);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(text.ends_with('\n'));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "# mVMC power_lanczos_support v1 step=1 mode=strict result=pass \
+             quality=support-check-passed-not-proof scope=necessary-not-sufficient"
+        );
+        assert_eq!(
+            lines[1],
+            "# sample_count block_count total_weight effective_sample_count \
+             M02_re M02_im M11_re M11_im delta2_re delta2_im \
+             relative_difference2 standard_error2 score2 \
+             M03_re M03_im M12_re M12_im delta3_re delta3_im \
+             relative_difference3 standard_error3 score3"
+        );
+        // `%zu %d` then single-space-separated `% .18e` fields.
+        assert!(
+            lines[2].starts_with("40 5  4.000000000000000000e+01  4.000000000000000000e+01 "),
+            "{}",
+            lines[2]
+        );
+        let tokens: Vec<&str> = lines[2].split_whitespace().collect();
+        assert_eq!(tokens.len(), 22);
+        // Without a third anchor every M03/M12 column is NaN (develop writes it so).
+        for token in &tokens[13..] {
+            assert!(*token == "nan" || *token == "-nan", "{}", lines[2]);
+        }
+        let experimental = format_support_diagnostic(1, SupportMode::Experimental, &d);
+        assert!(experimental.starts_with(
+            "# mVMC power_lanczos_support v1 step=1 mode=experimental result=pass \
+             quality=support-check-passed-not-proof"
+        ));
+    }
+
+    #[test]
+    fn failure_message_matches_c_average_c_format() {
+        let d = analyze_support(&[], false);
+        assert_eq!(d.status, SupportStatus::Invalid);
+        assert_eq!(
+            support_failure_message(SupportMode::Strict, &d),
+            "Error: power-Lanczos support invalid: M02-M11=(nan,nan), score=nan, \
+             M03-M12=(nan,nan), score=nan, samples=0."
+        );
+        assert!(support_failure_message(SupportMode::Experimental, &d)
+            .starts_with("Warning: power-Lanczos support invalid: "));
+        let invalid = format_support_diagnostic(1, SupportMode::Strict, &d);
+        assert!(invalid.contains("result=invalid quality=invalid-biased-estimator"));
+        let warned = format_support_diagnostic(1, SupportMode::Experimental, &d);
+        assert!(warned.contains("result=invalid quality=biased-diagnostic-only"));
+    }
 
     fn rows_real(n: usize, power: impl Fn(usize) -> Vec<f64>) -> Vec<SupportSample> {
         (0..n)

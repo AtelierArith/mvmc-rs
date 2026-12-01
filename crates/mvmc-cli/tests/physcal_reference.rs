@@ -165,11 +165,21 @@ fn check_lanczos(model: &str, mode: i32, arithmetic: &str) {
     let mut actual_names = fs::read_dir(&output.0)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.starts_with("zvo_ls_"))
+        .filter(|name| name.starts_with("zvo_ls_") && !name.starts_with("zvo_ls_support_"))
         .collect::<Vec<_>>();
     expected_names.sort();
     actual_names.sort();
     assert_eq!(actual_names, expected_names);
+    // mVMC develop's support audit (#743), absent from the 1.4.0 reference: one file for
+    // the bin, a pass in the default strict mode.
+    let support = fs::read_to_string(output.0.join("zvo_ls_support_001.dat")).unwrap();
+    assert!(
+        support.starts_with(
+            "# mVMC power_lanczos_support v1 step=1 mode=strict result=pass \
+             quality=support-check-passed-not-proof "
+        ),
+        "{support}"
+    );
 }
 
 #[test]

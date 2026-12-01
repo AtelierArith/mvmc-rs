@@ -95,6 +95,29 @@ pub fn validate_supported_modpara(p: &ModParaParameters) -> Result<(), String> {
             p.lanczos_mode
         ));
     }
+    // mVMC develop `98478590` options that Rust does not port (#743). The parser has
+    // already rejected the values develop rejects.
+    if p.lanczos_step != 1 {
+        return Err(format!(
+            "NLanczosStep = {} is not supported: the develop power-Lanczos second step is \
+             not ported; use NLanczosStep 1",
+            p.lanczos_step
+        ));
+    }
+    if p.lanczos_estimator_mode != 0 {
+        return Err(
+            "NLanczosEstimatorMode = 1 is not supported: the develop stabilized estimator is \
+             not ported; use NLanczosEstimatorMode 0"
+                .into(),
+        );
+    }
+    if p.lanczos_guide_eps != 0.0 {
+        return Err(
+            "DLanczosGuideEps > 0 is not supported: the develop near-zero guide sampling is \
+             not ported; use DLanczosGuideEps 0"
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -517,6 +540,47 @@ mod tests {
                 "{env:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod develop_lanczos_scope_tests {
+    use super::validate_supported_modpara;
+
+    fn modpara() -> mvmc_expert_parsers::ModParaParameters {
+        let mut p = mvmc_expert_parsers::ExpertModeData::new().modpara;
+        p.nmp_trans = 1;
+        p
+    }
+
+    /// develop options that the parser accepts but Rust does not port (#743).
+    #[test]
+    fn develop_lanczos_options_rust_does_not_run_are_rejected() {
+        assert!(validate_supported_modpara(&modpara()).is_ok());
+        let mut p = modpara();
+        p.lanczos_support_mode = 1;
+        assert!(validate_supported_modpara(&p).is_ok());
+        let mut p = modpara();
+        p.lanczos_step = 2;
+        let error = validate_supported_modpara(&p).unwrap_err();
+        assert!(
+            error.contains("NLanczosStep = 2 is not supported"),
+            "{error}"
+        );
+        let mut p = modpara();
+        p.lanczos_estimator_mode = 1;
+        let error = validate_supported_modpara(&p).unwrap_err();
+        assert!(
+            error.contains("NLanczosEstimatorMode = 1 is not supported"),
+            "{error}"
+        );
+        let mut p = modpara();
+        p.lanczos_guide_eps = 1e-6;
+        let error = validate_supported_modpara(&p).unwrap_err();
+        assert!(
+            error.contains("DLanczosGuideEps > 0 is not supported"),
+            "{error}"
+        );
     }
 }
 

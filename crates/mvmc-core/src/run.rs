@@ -1128,6 +1128,11 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
         average_physcal_rank_contributions(state, reducer);
         reduce_counter(state, reducer);
         timer.stop(21);
+        // C `CheckPowerLanczosSupport(comm_parent)`, the last step of
+        // `WeightAverageWorkSpace` (develop average.c:420), before the bin's output (#743).
+        if data.modpara.lanczos_mode > 0 {
+            check_lanczos_support(data, state, sample, output_dir, reducer)?;
+        }
         timer.start(22);
         let output_error = if reducer.is_output_root() {
             if let Some(output_dir) = output_dir {
@@ -1174,6 +1179,87 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
             .map_err(|error| error.to_string())?;
     }
     Ok(iterations)
+}
+
+/// C `CheckPowerLanczosSupport` (develop average.c:41-130) for PhysCal bin `bin` (#743).
+///
+/// A sample whose row could not be recorded stops every rank, as C's `MPI_Abort` at that
+/// sample does. Every rank gathers the rows of the definition group in rank order and
+/// analyzes them (C analyzes on rank 0 and broadcasts the status; the data are the same).
+/// The output root writes `zvo_ls_support_NNN.dat`; a failed write makes the result
+/// invalid, as in C. In strict mode (`NLanczosSupportMode=0`) any result other than pass
+/// stops every rank with C's message; in experimental mode the root prints it as a warning.
+fn check_lanczos_support<R: Reducer + ?Sized>(
+    data: &ExpertModeData,
+    state: &mut VmcOptimizationState,
+    bin: usize,
+    output_dir: Option<&std::path::Path>,
+    reducer: &R,
+) -> Result<(), String> {
+    use crate::lanczos_support::{
+        analyze_support, format_support_diagnostic, support_failure_message, SupportMode,
+        SupportSample, SupportStatus, SUPPORT_SAMPLE_WIDTH,
+    };
+    let mode = SupportMode::from_modpara(data.modpara.lanczos_support_mode).ok_or_else(|| {
+        format!(
+            "NLanczosSupportMode must be 0 or 1; got {}",
+            data.modpara.lanczos_support_mode
+        )
+    })?;
+    let Some(phys) = state.phys_quantities.as_mut() else {
+        return Err("the Lanczos support audit needs the PhysCal accumulators".into());
+    };
+    // develop vmccal.c:108-114.
+    let sample_error = phys.lanczos_support_error.take().map(|(sample, error)| {
+        format!(
+            "Error: power-Lanczos support sample failure on rank {}, sample {sample}: {error}.",
+            reducer.rank()
+        )
+    });
+    if reducer.any_failure(sample_error.is_some()) {
+        return Err(sample_error
+            .unwrap_or_else(|| "power-Lanczos support sample failure on another rank".into()));
+    }
+    let local: Vec<f64> = phys.lanczos_support.iter().flatten().copied().collect();
+    let gathered = reducer.gather_f64(&local)?;
+    // Index slicing rather than `as_chunks` (Rust 1.88), for the 1.82 MSRV.
+    let rows: Vec<SupportSample> = (0..gathered.len() / SUPPORT_SAMPLE_WIDTH)
+        .map(|row| {
+            gathered[row * SUPPORT_SAMPLE_WIDTH..(row + 1) * SUPPORT_SAMPLE_WIDTH]
+                .try_into()
+                .expect("row width")
+        })
+        .collect();
+    // `NLanczosStep == 2` compares the third anchor; validation admits only step 1.
+    let mut diagnostic = analyze_support(&rows, data.modpara.lanczos_step == 2);
+    let write_error = match output_dir {
+        Some(dir) if reducer.is_output_root() => crate::io::output_lanczos_support(
+            data,
+            bin,
+            dir,
+            &format_support_diagnostic(data.modpara.lanczos_step, mode, &diagnostic),
+        )
+        .err(),
+        _ => None,
+    };
+    if reducer.any_failure(write_error.is_some()) {
+        if let Some(error) = write_error {
+            eprintln!("Error: power-Lanczos support diagnostic output failed: {error}.");
+        }
+        diagnostic.status = SupportStatus::Invalid;
+    }
+    if diagnostic.status != SupportStatus::Pass {
+        let message = support_failure_message(mode, &diagnostic);
+        match mode {
+            SupportMode::Strict => return Err(message),
+            SupportMode::Experimental => {
+                if reducer.is_output_root() {
+                    eprintln!("{message}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn average_physcal_rank_contributions<R: Reducer + ?Sized>(
@@ -2984,6 +3070,17 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // C setmemory.c:428: SROptO storage exists iff NSRCG == 1 || NStoreO != 0.
     // NSRCG >= 2 with NStore == 0 is rejected by validation (undefined in C).
     let use_store = data.modpara.nstore_o != 0 || data.modpara.nsrcg == 1;
+    // develop vmccal.c:1008-1014 clears the support rows of the bin (#743).
+    if let Some(phys) = state.phys_quantities.as_mut() {
+        phys.lanczos_support.clear();
+        if data.modpara.lanczos_mode > 0 {
+            phys.lanczos_support.resize(
+                n_vmc_sample,
+                [0.0; crate::lanczos_support::SUPPORT_SAMPLE_WIDTH],
+            );
+        }
+        phys.lanczos_support_error = None;
+    }
     state.sr_opt.sr_opt_o_store.fill(Complex64::new(0.0, 0.0));
     state.sr_opt.sr_opt_o_store_real.fill(0.0);
     let n_rbm = data.count_rbm_parameters();
@@ -3359,6 +3456,26 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         all_complex,
                     );
                     if let Some(phys) = state.phys_quantities.as_mut() {
+                        // develop vmccal.c:92-115, :631-:636: the audit row of the
+                        // first-step powers `lslq[0]`, `lslq[1]`, `lslq[3]` = 1, h1, h2
+                        // (real mode passes the real values), before the moments.
+                        let row = if all_complex {
+                            crate::lanczos_support::record_support_sample_complex(
+                                &[Complex64::new(1.0, 0.0), e, h2],
+                                w,
+                            )
+                        } else {
+                            crate::lanczos_support::record_support_sample_real(
+                                &[1.0, e.re, h2.re],
+                                w,
+                            )
+                        };
+                        match row {
+                            Ok(row) => phys.lanczos_support[sample] = row,
+                            Err(error) => {
+                                phys.lanczos_support_error.get_or_insert((sample, error));
+                            }
+                        }
                         let _ = crate::lanczos::accumulate_lanczos_qqqq(
                             &mut phys.phys_lanczos_qqqq,
                             w,

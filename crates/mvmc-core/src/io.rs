@@ -255,6 +255,37 @@ pub fn varbin_para_bytes(parameters: &[Complex64]) -> Vec<u8> {
         .collect()
 }
 
+/// C `physcal_lanczos.c:66` (develop): the message of a failed alpha, after which develop
+/// stops the run (#743).
+pub const LANCZOS_ALPHA_FAILURE: &str =
+    "Error: Lanczos method is failed due to illegal value of alpha.";
+
+/// Write `{CDataFileHead}_ls_support_NNN.dat` of PhysCal bin `sample` (develop
+/// `FileLSSupport`, initfile.c:203-204, #743). `text` is
+/// [`crate::lanczos_support::format_support_diagnostic`].
+pub fn output_lanczos_support(
+    data: &ExpertModeData,
+    sample: usize,
+    output_dir: &Path,
+    text: &str,
+) -> io::Result<()> {
+    let head = if data.modpara.c_data_file_head.is_empty() {
+        "zvo"
+    } else {
+        data.modpara.c_data_file_head.as_str()
+    };
+    let index = i64::try_from(sample)
+        .ok()
+        .and_then(|sample| data.modpara.n_data_idx_start.checked_add(sample))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "PhysCal output index overflow")
+        })?;
+    fs::create_dir_all(output_dir)?;
+    let mut file = File::create(output_dir.join(format!("{head}_ls_support_{index:03}.dat")))?;
+    file.write_all(text.as_bytes())?;
+    file.flush()
+}
+
 /// Write one PhysCal sample using C's indexed, per-sample truncated files.
 pub fn output_phys_data(
     data: &ExpertModeData,
@@ -409,7 +440,8 @@ pub fn output_phys_data(
             if error.is_c_early_return() {
                 // C PhysCalLanczos_* returns -1 ("illegal value of alpha") before
                 // any fprintf: InitFilePhysCal already created every zvo_ls_* file,
-                // so all of them stay empty and the run continues.
+                // so all of them stay empty. mVMC develop then stops the run
+                // (vmcmain.c:1116-1128, `50b01ea7`, #743); 1.4.0 continued.
                 File::create(qqqq_path)?;
                 let mut names = vec!["ls_out"];
                 if data.modpara.lanczos_mode > 1 {
@@ -418,7 +450,7 @@ pub fn output_phys_data(
                 for suffix in names {
                     File::create(path_of(&format!("{head}_{suffix}_{index:03}.dat")))?;
                 }
-                return Ok(());
+                return Err(io::Error::other(LANCZOS_ALPHA_FAILURE));
             }
         }
         let mut qqqq_file = io::BufWriter::new(File::create(qqqq_path)?);

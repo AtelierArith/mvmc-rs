@@ -17,8 +17,24 @@ fn interall_lanczos_preserves_native_c_sampling_and_rng() {
         let temp = std::env::temp_dir().join(format!("mvmc-576-{name}-{}", std::process::id()));
         fs::create_dir(&temp).unwrap();
         let trace = temp.join("trace");
+        // The nodal states fail the first-Lanczos support audit (mismatch, score about 46 in
+        // Rust), which mVMC develop's default strict mode turns into a stop (#743). This
+        // test compares sampling and RNG with C 1.4.0, so it runs them in the warning mode.
+        // (Not yet run with C develop; `nodal_neel_*` in native_c_physcal_181 is the
+        // C-confirmed case.)
+        let inputs = temp.join("inputs");
+        fs::create_dir(&inputs).unwrap();
+        for entry in fs::read_dir(fixture.join("inputs")).unwrap().flatten() {
+            fs::copy(entry.path(), inputs.join(entry.file_name())).unwrap();
+        }
+        if name.starts_with("interall_nodal") {
+            let modpara = inputs.join("modpara.def");
+            let mut text = fs::read_to_string(&modpara).unwrap();
+            text.push_str("NLanczosSupportMode 1\n");
+            fs::write(&modpara, text).unwrap();
+        }
         let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
-            .arg(fixture.join("inputs/namelist.def"))
+            .arg(inputs.join("namelist.def"))
             .arg("--physcal")
             .arg(fixture.join("zqp_opt.dat"))
             .args(["--seed", "1", "--mode", mode, "--out-dir"])

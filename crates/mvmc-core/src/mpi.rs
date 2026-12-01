@@ -18,6 +18,28 @@ use crate::reducer::Reducer;
 /// same boundary is required for QQQQ/Green buffers on larger systems.
 const MPI_REDUCTION_CHUNK_LEN: usize = 1 << 20;
 
+/// `MPI_Allgather` of equal-length rows in rank order. Every rank must pass the same
+/// length; MPI counts are `int`, so the gathered length must fit.
+fn all_gather_f64(
+    comm: &::mpi::topology::SimpleCommunicator,
+    local: &[f64],
+) -> Result<Vec<f64>, String> {
+    let size = comm.size() as usize;
+    let total = local
+        .len()
+        .checked_mul(size)
+        .filter(|&total| i32::try_from(total).is_ok())
+        .ok_or_else(|| {
+            format!(
+                "MPI gather of {} rows x {size} ranks is too large",
+                local.len()
+            )
+        })?;
+    let mut out = vec![0.0; total];
+    comm.all_gather_into(local, &mut out[..]);
+    Ok(out)
+}
+
 /// An initialized MPI world and its root-owned lifecycle token.
 ///
 /// A MultiDef group context ([`MpiContext::split_multi_def`]) borrows the parent's
@@ -335,6 +357,10 @@ impl Reducer for MpiContext {
         Self::broadcast_i64(self, root, values)
     }
 
+    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
+        all_gather_f64(&self.world, local)
+    }
+
     fn broadcast_c64(&self, root: usize, values: &mut [Complex64]) {
         let root = i32::try_from(root).expect("MPI root rank is too large");
         let mut real: Vec<_> = values.iter().map(|value| value.re).collect();
@@ -488,6 +514,11 @@ impl Reducer for MpiGroupContext {
         if self.cross_communicator.rank() == 0 {
             counters[..n].copy_from_slice(&reduced);
         }
+    }
+
+    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
+        // comm0, like the seed and switch broadcasts below.
+        all_gather_f64(&self.global_communicator, local)
     }
 
     fn broadcast_i64(&self, root: usize, values: &mut [i64]) -> Result<(), String> {

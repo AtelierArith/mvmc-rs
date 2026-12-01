@@ -126,23 +126,24 @@ pub struct RepairPath {
 impl RepairPath {
     /// The path of a PhysCal run of `data` (after PhysCal set `NVMCCalMode=1`).
     ///
-    /// The parser rejects `NLanczosStep`, `NLanczosEstimatorMode` and `DLanczosGuideEps`
-    /// as unknown items, so they are C's defaults here (1, 0 and no guide). Rust has no
-    /// BackFlow, grand-canonical or block-update sampler. C sets `FlagRBM` when the
+    /// `NLanczosStep`, `NLanczosEstimatorMode` and `DLanczosGuideEps` come from
+    /// `modpara.def` (C's guide flag is `DLanczosGuideEps > 0`); `mvmc_core::validation`
+    /// accepts only 1, 0 and 0 for a run. Rust has no BackFlow, grand-canonical or
+    /// block-update sampler. C sets `FlagRBM` when the
     /// namelist names an RBM file; Rust counts RBM terms or a declared nonzero width,
     /// so only a listed RBM file with no terms and zero widths is classified differently.
     pub fn physcal(data: &ExpertModeData, all_complex: bool) -> Self {
         Self {
             nvmc_cal_mode: data.modpara.vmc_calc_mode,
             n_lanczos_mode: data.modpara.lanczos_mode,
-            n_lanczos_step: 1,
-            n_lanczos_estimator_mode: 0,
+            n_lanczos_step: data.modpara.lanczos_step,
+            n_lanczos_estimator_mode: data.modpara.lanczos_estimator_mode,
             all_complex,
             orbital_general: data.i_flg_orbital_general != 0,
             backflow: false,
             grand_canonical: false,
             rbm: data.has_rbm_terms() || data.rbm_section_widths.iter().any(|&width| width > 0),
-            lanczos_guide: false,
+            lanczos_guide: data.modpara.lanczos_guide_eps > 0.0,
             n_split_size: data.modpara.nsplit_size,
             n_ex_update_path: data.modpara.nex_update_path,
             block_update: false,

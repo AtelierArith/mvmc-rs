@@ -1123,7 +1123,16 @@ fn duplicate_one_body_with_gex_matches_native_c_canonical_layout_fixture() {
         .unwrap();
         preparation.data.modpara.lanczos_mode = mode;
         let out = output_dir("duplicate-gex-c-layout", &format!("mode-{mode}"));
-        let _result = mvmc_core::vmc_phys_cal_to_dir(preparation, &out).unwrap();
+        match mvmc_core::vmc_phys_cal_to_dir(preparation, &out) {
+            Ok(_) => {}
+            // This exact eigenstate has a negative-discriminant Lanczos step: C leaves every
+            // zvo_ls_* file empty and mVMC develop then stops the run (#743). The ordinary
+            // files of the bin are already written.
+            Err(error) if mode > 0 => {
+                assert_eq!(error.to_string(), mvmc_core::io::LANCZOS_ALPHA_FAILURE)
+            }
+            Err(error) => panic!("mode {mode}: {error}"),
+        }
         for suffix in ["cisajs", "ls_cisajs"] {
             if suffix.starts_with("ls_") && mode == 0 {
                 continue;
@@ -1187,6 +1196,17 @@ fn energy_only_physcal_zero_green_file_sets_follow_native_c_all_lanczos_modes() 
             .collect::<BTreeSet<_>>();
         // C InitFile creates one `_time_` file in PhysCal mode as well.
         assert!(actual.remove("zvo_time_007.dat"));
+        // mVMC develop adds the support audit of each Lanczos bin (#743); the 1.4.0 file
+        // sets have none. A finished strict run has a pass.
+        if mode > 0 {
+            assert!(actual.remove("zvo_ls_support_007.dat"), "mode {mode}");
+            let support = fs::read_to_string(out.join("zvo_ls_support_007.dat")).unwrap();
+            assert!(
+                support
+                    .starts_with("# mVMC power_lanczos_support v1 step=1 mode=strict result=pass "),
+                "{support}"
+            );
+        }
         let expected = fs::read_to_string(fixture.join(format!("mode-{mode}-files.txt")))
             .unwrap()
             .lines()
@@ -1227,7 +1247,7 @@ fn lanczos_interall_matches_native_c_modes_one_and_two() {
         ("interall_nodal2", 2, "real"),
     ] {
         let fixture = root.join(name);
-        let preparation = mvmc_core::prepare_phys_cal_from_namelist(
+        let mut preparation = mvmc_core::prepare_phys_cal_from_namelist(
             fixture.join("inputs/namelist.def"),
             fixture.join("zqp_opt.dat"),
             orbital_mode,
@@ -1235,6 +1255,11 @@ fn lanczos_interall_matches_native_c_modes_one_and_two() {
         )
         .unwrap();
         assert_eq!(preparation.data.modpara.lanczos_mode, mode);
+        if name.starts_with("interall_nodal") {
+            // Nodal states fail the support audit; mVMC develop's default strict mode
+            // stops them (#743). The 1.4.0 comparison runs in the warning mode.
+            preparation.data.modpara.lanczos_support_mode = 1;
+        }
         assert!(!preparation.data.inter_all_terms.is_empty());
         let out = output_dir("interall-lanczos", name);
         mvmc_core::vmc_phys_cal_to_dir(preparation, &out).unwrap();

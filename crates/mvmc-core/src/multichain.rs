@@ -326,6 +326,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thread_gather_returns_every_rank_in_rank_order() {
+        let comm = super::ThreadComm::new(3);
+        let rows: Vec<Vec<f64>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..3)
+                .map(|rank| {
+                    let comm = std::sync::Arc::clone(&comm);
+                    scope.spawn(move || {
+                        let reducer = super::ThreadReducer::new(comm, rank, 0);
+                        let local = [rank as f64, -0.0, 10.0 * rank as f64];
+                        crate::reducer::Reducer::gather_f64(&reducer, &local).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let expected = [0.0, -0.0, 0.0, 1.0, -0.0, 10.0, 2.0, -0.0, 20.0];
+        for gathered in rows {
+            // Copied, not summed: the signs of the zeros survive.
+            assert_eq!(
+                gathered.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|x: &f64| x.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn walker_seed_follows_c_group_offset() {
         assert_eq!(walker_seed(11272, 0, 0).unwrap(), 11272);
         assert_eq!(walker_seed(11272, 3, 2).unwrap(), 11277);
@@ -533,6 +562,23 @@ impl Reducer for ThreadReducer {
                     }
                 });
         }
+    }
+
+    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
+        let n = local.len();
+        let mut rows = vec![0.0; n * self.comm.size];
+        rows[self.rank * n..(self.rank + 1) * n].copy_from_slice(local);
+        if self.comm.size > 1 {
+            // Copy each rank's slot; no arithmetic touches the values.
+            self.comm
+                .collective(self.rank, &mut rows, &self.comm.f64s, |result, all| {
+                    for (rank, contribution) in all.iter().enumerate().skip(1) {
+                        result[rank * n..(rank + 1) * n]
+                            .copy_from_slice(&contribution[rank * n..(rank + 1) * n]);
+                    }
+                });
+        }
+        Ok(rows)
     }
 
     fn broadcast_f64(&self, root: usize, buf: &mut [f64]) -> Result<(), String> {
