@@ -51,7 +51,10 @@ pub use initial::{
     generate_initial_fsz_configuration, make_initial_sample, make_initial_sample_fsz,
     make_initial_sample_fsz_real, make_initial_sample_init_loc_spn,
 };
-pub use metropolis::{metropolis_decision, metropolis_weight, MetropolisDecision};
+pub use metropolis::{
+    metropolis_decision, metropolis_weight, ExponentOrder, MetropolisDecision,
+    COMPLEX_FSZ_SAMPLER_ORDER, COMPLEX_SAMPLER_ORDER, REAL_SAMPLER_ORDER,
+};
 pub use one_move::{
     attempt_exchange_move, attempt_hopping_move, run_generated_hopping_mini_loop,
     run_generated_normal_mini_loop, run_hopping_mini_loop, ExchangeMoveOutcome, ExchangeMoveStatus,
