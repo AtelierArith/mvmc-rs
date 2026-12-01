@@ -5,16 +5,22 @@
 //! authority otherwise, has no counterpart; `docs/PROJECT_DECISIONS.md`, "Second C
 //! reference for the first Lanczos step", records why this behaviour follows `develop`.
 //!
-//! This module is C's static `Sr` state and its decisions without the sampler. The
-//! caller supplies the Pfaffians, the component and full rebuilds and the configuration
-//! rollback, prints the failure messages, stops the run and writes the drift records.
+//! This module is C's static `Sr` state, its decisions and its initialization for one
+//! definition group ([`init_sampler_repair`]), without the sampler. The sampler
+//! ([`crate::sampling::engine::HostEngine`]) supplies the Pfaffians, the component and
+//! full rebuilds and the configuration rollback; PhysCal owns the state for the whole
+//! run, and the caller stops the run and writes the drift records.
 //! Every function keeps C's order of comparisons, its handling of zero and non-finite
 //! values and its counter updates, including the counters that C updates while the
-//! drift log is off.
+//! drift log is off. Where C stops the run, a function records what C records first and
+//! returns a [`RepairStop`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 use mvmc_expert_parsers::utils::c_math;
+use mvmc_expert_parsers::ExpertModeData;
+
+use crate::reducer::Reducer;
 
 /// C `SAMPLER_REPAIR_GROWTH`: the growth factor of all three rebuild rules.
 pub const SAMPLER_REPAIR_GROWTH: f64 = 1000.0;
@@ -118,6 +124,31 @@ pub struct RepairPath {
 }
 
 impl RepairPath {
+    /// The path of a PhysCal run of `data` (after PhysCal set `NVMCCalMode=1`).
+    ///
+    /// The parser rejects `NLanczosStep`, `NLanczosEstimatorMode` and `DLanczosGuideEps`
+    /// as unknown items, so they are C's defaults here (1, 0 and no guide). Rust has no
+    /// BackFlow, grand-canonical or block-update sampler. C sets `FlagRBM` when the
+    /// namelist names an RBM file; Rust counts RBM terms or a declared nonzero width,
+    /// so only a listed RBM file with no terms and zero widths is classified differently.
+    pub fn physcal(data: &ExpertModeData, all_complex: bool) -> Self {
+        Self {
+            nvmc_cal_mode: data.modpara.vmc_calc_mode,
+            n_lanczos_mode: data.modpara.lanczos_mode,
+            n_lanczos_step: 1,
+            n_lanczos_estimator_mode: 0,
+            all_complex,
+            orbital_general: data.i_flg_orbital_general != 0,
+            backflow: false,
+            grand_canonical: false,
+            rbm: data.has_rbm_terms() || data.rbm_section_widths.iter().any(|&width| width > 0),
+            lanczos_guide: false,
+            n_split_size: data.modpara.nsplit_size,
+            n_ex_update_path: data.modpara.nex_update_path,
+            block_update: false,
+        }
+    }
+
     /// C `SamplerRepairSupported`: the only path on which the repair may run.
     pub fn supported(&self) -> bool {
         !self.block_update
@@ -156,6 +187,57 @@ pub fn parse_repair_switch(value: Option<&OsStr>) -> Result<RepairSwitch, Repair
         Some(value) if value == "1" => Ok(RepairSwitch::On),
         Some(_) => Err(RepairSettingsError::InvalidSwitch),
     }
+}
+
+/// One switch as an integer for the broadcast: C's `-1`, `0` and `1`, and `2` for a
+/// value C rejects.
+fn switch_code(value: Result<RepairSwitch, RepairSettingsError>) -> i64 {
+    match value {
+        Ok(RepairSwitch::Unset) => -1,
+        Ok(RepairSwitch::Off) => 0,
+        Ok(RepairSwitch::On) => 1,
+        Err(_) => 2,
+    }
+}
+
+fn switch_from_code(code: i64) -> Result<RepairSwitch, RepairSettingsError> {
+    match code {
+        -1 => Ok(RepairSwitch::Unset),
+        0 => Ok(RepairSwitch::Off),
+        1 => Ok(RepairSwitch::On),
+        _ => Err(RepairSettingsError::InvalidSwitch),
+    }
+}
+
+/// C `SamplerRepairInit` for one definition group (C `comm_parent`).
+///
+/// C reads both switches on rank 0 of the group and broadcasts them in the group. Here
+/// every rank reads `var` and rank 0's values replace them in the broadcast, so a
+/// reducer without a broadcast (one process) keeps its own reading. Every rank then
+/// resolves the same values, so a settings error is returned on every rank. `n_qp` is
+/// `NQPFull`.
+pub fn init_sampler_repair<R, V>(
+    path: RepairPath,
+    n_qp: usize,
+    reducer: &R,
+    var: V,
+) -> Result<SamplerRepair, String>
+where
+    R: Reducer + ?Sized,
+    V: Fn(&str) -> Option<OsString>,
+{
+    let mut switches = [MVMC_SAMPLER_REPAIR, MVMC_SAMPLER_DRIFT_LOG]
+        .map(|name| switch_code(parse_repair_switch(var(name).as_deref())));
+    reducer
+        .broadcast_i64(0, &mut switches)
+        .map_err(|error| format!("sampler repair settings broadcast: {error}"))?;
+    let settings = (|| {
+        let repair = switch_from_code(switches[0])?;
+        let drift_log = switch_from_code(switches[1])?;
+        RepairSettings::resolve(path.supported(), repair, drift_log)
+    })()
+    .map_err(|error| error.to_string())?;
+    SamplerRepair::new(settings, n_qp).map_err(|error| error.to_string())
 }
 
 /// Why C `SamplerRepairInit` stops the run.
@@ -428,15 +510,6 @@ pub enum DriftRecord {
     },
 }
 
-/// The result of one component rebuild (C `calculateMAll_child_real`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ComponentRebuild {
-    /// LAPACK-style status; nonzero is a failure.
-    pub info: i32,
-    /// The component's Pfaffian after the call.
-    pub pf: f64,
-}
-
 /// A failed component rebuild; C prints it and stops the run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComponentRepairFailure {
@@ -481,6 +554,102 @@ impl RecoveryFailure {
     pub const C_MESSAGE: &'static str = "cannot establish a finite current amplitude";
 }
 
+/// Why the sampler repair stops the run (C `SamplerRepairFail` after its detail line).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RepairStop {
+    /// A rebuilt component reported a nonzero status.
+    Component(ComponentRepairFailure),
+    /// No finite current amplitude could be established.
+    Recovery(RecoveryFailure),
+}
+
+impl RepairStop {
+    /// The message C prints after `Error: sampler repair: `.
+    pub fn c_message(&self) -> &'static str {
+        match self {
+            Self::Component(_) => ComponentRepairFailure::C_MESSAGE,
+            Self::Recovery(_) => RecoveryFailure::C_MESSAGE,
+        }
+    }
+}
+
+impl From<ComponentRepairFailure> for RepairStop {
+    fn from(failure: ComponentRepairFailure) -> Self {
+        Self::Component(failure)
+    }
+}
+
+impl From<RecoveryFailure> for RepairStop {
+    fn from(failure: RecoveryFailure) -> Self {
+        Self::Recovery(failure)
+    }
+}
+
+/// C's detail line without the world rank, which the sampler does not know, followed by
+/// the C message. Values use Rust's exponent notation, not C's `%.17e`.
+impl std::fmt::Display for RepairStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Component(c) => write!(
+                f,
+                "sampler repair failure bin={} out={} in={} qp={} info={} pf_before={:e} \
+                 pf_after={:e}; sampler repair: {}",
+                c.bin,
+                c.position.out_step,
+                c.position.in_step,
+                c.qp,
+                c.info,
+                c.pf_before,
+                c.pf_after,
+                self.c_message()
+            ),
+            Self::Recovery(r) => write!(
+                f,
+                "sampler recovery failure bin={} out={} in={} move={} info={} log_before={:e} \
+                 log_after={:e} action={}; sampler repair: {}",
+                r.bin,
+                r.position.out_step,
+                r.position.in_step,
+                r.position.move_kind,
+                r.info,
+                r.log_before,
+                r.log_after,
+                r.action,
+                self.c_message()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RepairStop {}
+
+/// Error of a repair step that calls the Pfaffian backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RepairError {
+    /// The repair stops the run as C does.
+    Stop(RepairStop),
+    /// The backend could not run a rebuild at all. This is a Rust precondition or device
+    /// error, not a C status, and nothing was recorded for it.
+    Backend(String),
+}
+
+impl From<RepairStop> for RepairError {
+    fn from(stop: RepairStop) -> Self {
+        Self::Stop(stop)
+    }
+}
+
+impl std::fmt::Display for RepairError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stop(stop) => stop.fmt(f),
+            Self::Backend(error) => write!(f, "sampler repair backend: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RepairError {}
+
 /// How a measured sample ended (C `SamplerRepairMeasureFinish` outcome).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasureOutcome {
@@ -505,8 +674,9 @@ impl MeasureOutcome {
 
 /// What the sampler provides to [`SamplerRepair::resolve_accepted`].
 pub trait RepairRecovery {
-    /// C `CalculateMAll_real` over the QP range of the walker; returns its `info`.
-    fn rebuild_all(&mut self) -> i32;
+    /// C `CalculateMAll_real` over the QP range of the walker; returns its `info`. An
+    /// `Err` means the backend could not run the rebuild (not a C status).
+    fn rebuild_all(&mut self) -> Result<i32, String>;
     /// C `CalculateLogIP_real` of the current Pfaffians. Called only after a
     /// successful [`Self::rebuild_all`].
     fn log_ip(&mut self) -> f64;
@@ -579,6 +749,12 @@ impl SamplerRepair {
             measure_issue: false,
             records: Vec::new(),
         })
+    }
+
+    /// A repair that is off and records nothing: every sampler run outside PhysCal,
+    /// where C never calls `SamplerRepairInit`.
+    pub fn disabled() -> Self {
+        Self::new(RepairSettings::OFF, 0).expect("an off repair needs no workspace")
     }
 
     /// The resolved switches.
@@ -858,18 +1034,16 @@ impl SamplerRepair {
     /// C `SamplerRepairAcceptPost`: after the accepted hop or exchange update, rebuild
     /// the components selected by the three growth rules.
     ///
-    /// `pf` holds the Pfaffians after the fast update; `rebuild(q)` rebuilds component
-    /// `q` from scratch and returns its status and value, which are stored in `pf[q]`.
+    /// `pf` holds the Pfaffians after the fast update. `rebuild(q, &mut pf[q])` rebuilds
+    /// component `q` from scratch, writes its value into the slot (C leaves the slot
+    /// unchanged when the factorization fails) and returns C's status.
     /// Components are visited in increasing order. Returns whether any component was
-    /// rebuilt; the caller then recomputes the log amplitude. A failed rebuild returns
-    /// at once, after its event and the bin rows are recorded.
-    pub fn accept_post<F>(
-        &mut self,
-        pf: &mut [f64],
-        mut rebuild: F,
-    ) -> Result<bool, ComponentRepairFailure>
+    /// rebuilt; the caller then recomputes the log amplitude. A nonzero status stops at
+    /// once, after its event and the bin rows are recorded. A backend error returns at
+    /// once with nothing recorded.
+    pub fn accept_post<F>(&mut self, pf: &mut [f64], mut rebuild: F) -> Result<bool, RepairError>
     where
-        F: FnMut(usize) -> ComponentRebuild,
+        F: FnMut(usize, &mut f64) -> Result<i32, String>,
     {
         if !self.settings.enabled {
             return Ok(false);
@@ -904,8 +1078,8 @@ impl SamplerRepair {
             }
             let before = pf[q];
             let mask = i32::from(grown) + 2 * i32::from(post) + 4 * i32::from(minimum);
-            let ComponentRebuild { info, pf: after } = rebuild(q);
-            pf[q] = after;
+            let info = rebuild(q, &mut pf[q]).map_err(RepairError::Backend)?;
+            let after = pf[q];
             if self.settings.logging {
                 self.z.component_zero_pre += u64::from(before == 0.0);
                 self.z.component_zero_post += u64::from(info == 0 && after == 0.0);
@@ -946,7 +1120,7 @@ impl SamplerRepair {
                     pf_after: after,
                 };
                 self.flush();
-                return Err(failure);
+                return Err(RepairStop::Component(failure).into());
             }
             any = true;
             self.q.components += 1;
@@ -976,13 +1150,14 @@ impl SamplerRepair {
     /// zero (`-inf`) is rolled back and the old configuration rebuilt, and a failed
     /// factorization, NaN or `+inf` stops the run. A failed factorization is never
     /// taken as a zero amplitude. The caller sets the position first and, after a
-    /// recovery, sets the window's accepted count to zero.
+    /// recovery, sets the window's accepted count to zero. A backend error returns at
+    /// once.
     pub fn resolve_accepted<R>(
         &mut self,
         recovery: &mut R,
         new_log: &mut f64,
         old_log: &mut f64,
-    ) -> Result<bool, RecoveryFailure>
+    ) -> Result<bool, RepairError>
     where
         R: RepairRecovery + ?Sized,
     {
@@ -992,14 +1167,15 @@ impl SamplerRepair {
         let before = *new_log;
         self.z.current_nonfinite += 1;
         self.r.full_rebuild += 1;
-        let info = recovery.rebuild_all();
+        let info = recovery.rebuild_all().map_err(RepairError::Backend)?;
         *new_log = if info == 0 {
             recovery.log_ip()
         } else {
             f64::NAN
         };
         if info != 0 || new_log.is_nan() || *new_log == f64::INFINITY {
-            return Err(self.recovery_failure(before, *new_log, info, "abort-proposal-rebuild"));
+            let failure = self.recovery_failure(before, *new_log, info, "abort-proposal-rebuild");
+            return Err(RepairStop::Recovery(failure).into());
         }
         let nan = f64::NAN;
         if new_log.is_finite() {
@@ -1026,14 +1202,15 @@ impl SamplerRepair {
         recovery.revert_move();
         let before = *old_log;
         self.r.full_rebuild += 1;
-        let info = recovery.rebuild_all();
+        let info = recovery.rebuild_all().map_err(RepairError::Backend)?;
         *old_log = if info == 0 {
             recovery.log_ip()
         } else {
             f64::NAN
         };
         if info != 0 || !old_log.is_finite() {
-            return Err(self.recovery_failure(before, *old_log, info, "abort-rollback"));
+            let failure = self.recovery_failure(before, *old_log, info, "abort-rollback");
+            return Err(RepairStop::Recovery(failure).into());
         }
         self.recompute(recovery.pfaffians());
         self.r.rollback += 1;
@@ -1159,12 +1336,10 @@ mod tests {
         repair.accept_pre(pf, &proposal);
         *pf = proposal;
         repair
-            .accept_post(pf, |q| {
+            .accept_post(pf, |q, slot| {
                 calls.push(q);
-                ComponentRebuild {
-                    info: 0,
-                    pf: REFRESHED,
-                }
+                *slot = REFRESHED;
+                Ok(0)
             })
             .expect("deterministic factorizer succeeds");
         repair.record_accept();
@@ -1288,23 +1463,161 @@ mod tests {
         );
     }
 
+    const SUPPORTED: RepairPath = RepairPath {
+        nvmc_cal_mode: 1,
+        n_lanczos_mode: 1,
+        n_lanczos_step: 1,
+        n_lanczos_estimator_mode: 0,
+        all_complex: false,
+        orbital_general: false,
+        backflow: false,
+        grand_canonical: false,
+        rbm: false,
+        lanczos_guide: false,
+        n_split_size: 1,
+        n_ex_update_path: 1,
+        block_update: false,
+    };
+
+    /// One rank of a definition group: rank 0 keeps its own switches, the others receive
+    /// `root` (C's `MPI_Bcast` on `comm_parent`).
+    struct GroupRank {
+        rank: usize,
+        root: [i64; 2],
+    }
+
+    impl Reducer for GroupRank {
+        fn broadcast_i64(&self, root: usize, buf: &mut [i64]) -> Result<(), String> {
+            assert_eq!(root, 0);
+            if self.rank != 0 {
+                buf.copy_from_slice(&self.root);
+            }
+            Ok(())
+        }
+        fn allreduce_sum_f64(&self, _buf: &mut [f64]) {}
+        fn allreduce_sum_c64(&self, _buf: &mut [num_complex::Complex64]) {}
+        fn allreduce_sum_i64(&self, _buf: &mut [i64]) {}
+        fn rank(&self) -> usize {
+            self.rank
+        }
+    }
+
+    fn switches(
+        repair: Option<&'static str>,
+        drift_log: Option<&'static str>,
+    ) -> impl Fn(&str) -> Option<OsString> {
+        move |name| match name {
+            MVMC_SAMPLER_REPAIR => repair.map(OsString::from),
+            MVMC_SAMPLER_DRIFT_LOG => drift_log.map(OsString::from),
+            other => panic!("unexpected variable {other}"),
+        }
+    }
+
+    #[test]
+    fn init_resolves_the_switches_of_the_group_root() {
+        let serial = crate::reducer::SingleProcessReducer;
+        let unsupported = RepairPath {
+            n_ex_update_path: 0,
+            ..SUPPORTED
+        };
+        let settings = |path, repair, drift_log| {
+            init_sampler_repair(path, 4, &serial, switches(repair, drift_log))
+                .map(|repair| repair.settings())
+        };
+        let on = |enabled, logging| Ok(RepairSettings { enabled, logging });
+        assert_eq!(settings(SUPPORTED, None, None), on(true, true));
+        assert_eq!(settings(SUPPORTED, Some(""), Some("")), on(true, true));
+        assert_eq!(settings(SUPPORTED, Some("1"), Some("0")), on(true, false));
+        assert_eq!(settings(SUPPORTED, Some("0"), None), on(false, false));
+        assert_eq!(settings(SUPPORTED, Some("0"), Some("1")), on(false, true));
+        assert_eq!(settings(unsupported, None, None), on(false, false));
+        assert_eq!(
+            settings(unsupported, Some("0"), Some("0")),
+            on(false, false)
+        );
+        let error = |path, repair, drift_log| settings(path, repair, drift_log).unwrap_err();
+        assert_eq!(
+            error(SUPPORTED, Some("yes"), None),
+            RepairSettingsError::InvalidSwitch.to_string()
+        );
+        assert_eq!(
+            error(SUPPORTED, None, Some("2")),
+            RepairSettingsError::InvalidSwitch.to_string()
+        );
+        assert_eq!(
+            error(unsupported, Some("1"), None),
+            RepairSettingsError::EnabledOutsideSupportedPath.to_string()
+        );
+        assert_eq!(
+            error(unsupported, None, Some("1")),
+            RepairSettingsError::LoggingOutsideSupportedPath.to_string()
+        );
+        // Another rank follows rank 0 of its group whatever it reads itself, including a
+        // value it could not parse; a value rank 0 could not parse fails every rank.
+        let follower = GroupRank {
+            rank: 1,
+            root: [0, 1],
+        };
+        let repair =
+            init_sampler_repair(SUPPORTED, 4, &follower, switches(Some("junk"), None)).unwrap();
+        assert_eq!(
+            repair.settings(),
+            RepairSettings::resolve(true, RepairSwitch::Off, RepairSwitch::On).unwrap()
+        );
+        let follower = GroupRank {
+            rank: 1,
+            root: [2, -1],
+        };
+        assert_eq!(
+            init_sampler_repair(SUPPORTED, 4, &follower, switches(Some("1"), None)).unwrap_err(),
+            RepairSettingsError::InvalidSwitch.to_string()
+        );
+        // The repair on needs at least one component.
+        assert_eq!(
+            init_sampler_repair(SUPPORTED, 0, &serial, switches(None, None)).unwrap_err(),
+            RepairSettingsError::InvalidWorkspace.to_string()
+        );
+    }
+
+    #[test]
+    fn backend_errors_return_with_nothing_recorded() {
+        let mut repair = SamplerRepair::new(ON_LOGGED, 2).unwrap();
+        repair.set_bin(0);
+        repair.recompute(&[1.0, 0.0]);
+        let mut pf = [1.0, 0.5];
+        repair.accept_pre(&pf, &pf);
+        let error = repair
+            .accept_post(&mut pf, |_, _| Err("no device".into()))
+            .unwrap_err();
+        assert_eq!(error, RepairError::Backend("no device".into()));
+        assert!(repair.pending_records().is_empty());
+        assert_eq!(repair.bin_counts(), DriftBinCounts::default());
+        struct Unavailable;
+        impl RepairRecovery for Unavailable {
+            fn rebuild_all(&mut self) -> Result<i32, String> {
+                Err("no device".into())
+            }
+            fn log_ip(&mut self) -> f64 {
+                unreachable!()
+            }
+            fn pfaffians(&self) -> &[f64] {
+                unreachable!()
+            }
+            fn revert_move(&mut self) {
+                unreachable!()
+            }
+        }
+        let (mut new_log, mut old_log) = (f64::NAN, 1.0);
+        let error = repair
+            .resolve_accepted(&mut Unavailable, &mut new_log, &mut old_log)
+            .unwrap_err();
+        assert_eq!(error, RepairError::Backend("no device".into()));
+        assert!(repair.pending_records().is_empty());
+    }
+
     #[test]
     fn supported_path_requires_every_condition() {
-        let base = RepairPath {
-            nvmc_cal_mode: 1,
-            n_lanczos_mode: 1,
-            n_lanczos_step: 1,
-            n_lanczos_estimator_mode: 0,
-            all_complex: false,
-            orbital_general: false,
-            backflow: false,
-            grand_canonical: false,
-            rbm: false,
-            lanczos_guide: false,
-            n_split_size: 1,
-            n_ex_update_path: 1,
-            block_update: false,
-        };
+        let base = SUPPORTED;
         assert!(base.supported());
         let variants = [
             RepairPath {
@@ -1378,7 +1691,7 @@ mod tests {
         repair.accept_pre(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]);
         let mut pf = [0.0, 0.0, 0.0];
         let any = repair
-            .accept_post(&mut pf, |_| panic!("no rebuild while off"))
+            .accept_post(&mut pf, |_, _| panic!("no rebuild while off"))
             .unwrap();
         assert!(!any);
         assert_eq!(
@@ -1455,9 +1768,10 @@ mod tests {
             let mut pf = [1.0, value];
             let mut calls = Vec::new();
             repair
-                .accept_post(&mut pf, |q| {
+                .accept_post(&mut pf, |q, slot| {
                     calls.push(q);
-                    ComponentRebuild { info: 0, pf: value }
+                    *slot = value;
+                    Ok(0)
                 })
                 .unwrap();
             assert_eq!(calls.contains(&1), expected, "reference rule at {value:e}");
@@ -1469,9 +1783,10 @@ mod tests {
             let mut pf = [1.0, 1.0];
             let mut calls = Vec::new();
             repair
-                .accept_post(&mut pf, |q| {
+                .accept_post(&mut pf, |q, slot| {
                     calls.push(q);
-                    ComponentRebuild { info: 0, pf: 1.0 }
+                    *slot = 1.0;
+                    Ok(0)
                 })
                 .unwrap();
             assert_eq!(calls.contains(&1), expected, "one-step rule at {value:e}");
@@ -1487,7 +1802,7 @@ mod tests {
         repair.accept_pre(&[f64::NAN, 1e-9], &[1.0, 1.0]);
         let mut pf = [1.0, 1.0];
         let any = repair
-            .accept_post(&mut pf, |_| panic!("no rule may fire"))
+            .accept_post(&mut pf, |_, _| panic!("no rule may fire"))
             .unwrap();
         assert!(!any);
         // The floor is not lowered by the non-finite proposal's old kappa.
@@ -1511,13 +1826,15 @@ mod tests {
             in_step: 7,
             move_kind: 1,
         });
-        let failure = repair
-            .accept_post(&mut pf, |_| ComponentRebuild { info: 1, pf: 0.5 })
-            .unwrap_err();
+        // C leaves the slot unchanged when the factorization fails.
+        let error = repair.accept_post(&mut pf, |_, _| Ok(1)).unwrap_err();
+        let RepairError::Stop(RepairStop::Component(failure)) = error else {
+            panic!("a nonzero status stops the run: {error:?}");
+        };
         assert_eq!(failure.qp, 1);
         assert_eq!(failure.info, 1);
         assert_eq!(failure.pf_before, 0.1);
-        assert_eq!(failure.pf_after, 0.5);
+        assert_eq!(failure.pf_after, 0.1);
         assert_eq!(failure.bin, 0);
         assert_eq!(failure.position.in_step, 7);
         let records = repair.take_records();
@@ -1678,11 +1995,11 @@ mod tests {
     }
 
     impl RepairRecovery for Recovery {
-        fn rebuild_all(&mut self) -> i32 {
+        fn rebuild_all(&mut self) -> Result<i32, String> {
             assert!(self.calls < 2, "at most a proposal and a rollback rebuild");
             self.calls += 1;
             self.pf = vec![0.125, 0.25, 0.375];
-            self.infos[self.calls - 1]
+            Ok(self.infos[self.calls - 1])
         }
 
         fn log_ip(&mut self) -> f64 {
@@ -1702,7 +2019,7 @@ mod tests {
     fn run_recovery(
         recovery: &mut Recovery,
         new_log: f64,
-    ) -> (Result<bool, RecoveryFailure>, f64, f64, SamplerRepair) {
+    ) -> (Result<bool, RepairError>, f64, f64, SamplerRepair) {
         let mut repair = SamplerRepair::new(ON_LOGGED, 3).unwrap();
         repair.set_bin(0);
         repair.set_position(RepairPosition {
@@ -1818,7 +2135,9 @@ mod tests {
             let mut recovery = Recovery::new(true);
             setup(&mut recovery);
             let (result, _, _, repair) = run_recovery(&mut recovery, f64::NEG_INFINITY);
-            let failure = result.unwrap_err();
+            let Err(RepairError::Stop(RepairStop::Recovery(failure))) = result else {
+                panic!("{name}: the recovery stops the run: {result:?}");
+            };
             assert_eq!((failure.action, failure.info), (action, info), "{name}");
             assert_eq!(failure.bin, 0, "{name}");
             assert_eq!(failure.position.out_step, 5, "{name}");
@@ -1838,7 +2157,10 @@ mod tests {
         let mut recovery = Recovery::new(true);
         recovery.logs[0] = f64::INFINITY;
         let (result, ..) = run_recovery(&mut recovery, f64::NEG_INFINITY);
-        assert_eq!(result.unwrap_err().action, "abort-proposal-rebuild");
+        let Err(RepairError::Stop(RepairStop::Recovery(failure))) = result else {
+            panic!("+inf stops the run: {result:?}");
+        };
+        assert_eq!(failure.action, "abort-proposal-rebuild");
     }
 
     #[test]

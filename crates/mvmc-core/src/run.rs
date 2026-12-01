@@ -38,16 +38,18 @@ use crate::sync::sync_modified_parameter as sync_modified;
 use crate::sync::sync_modified_parameter_local as sync_modified_parameter;
 
 /// The production real, non-FSZ normal-mode sampler of one chain (`VMCMakeSample`): the C-order
-/// driver [`vmc_make_sample_real_with_reducer_timed`](crate::sampling::driver::vmc_make_sample_real_with_reducer_timed).
+/// driver [`vmc_make_sample_real_repair_timed`](crate::sampling::driver::vmc_make_sample_real_repair_timed).
 ///
 /// The driver runs against a fresh internal [`CTimer`] whose per-section counters are merged
-/// into `timing`, and a thread-safe reducer runs it inside the QP region team.
+/// into `timing`, and a thread-safe reducer runs it inside the QP region team. `repair` is
+/// the PhysCal run's sampler repair (#743), and off for optimization.
 fn sample_real_c_order(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
     rng: &mut Sfmt19937Rng,
     timing: &mut dyn crate::stage_backend::MeasurementTiming,
     reducer: &dyn Reducer,
+    repair: &mut crate::sampling::repair::SamplerRepair,
 ) -> Result<crate::sampling::SampleStats, String> {
     fn run<const TIMED: bool>(
         data: &ExpertModeData,
@@ -55,30 +57,31 @@ fn sample_real_c_order(
         rng: &mut Sfmt19937Rng,
         timer: &mut CTimer<TIMED>,
         reducer: &dyn Reducer,
+        repair: &mut crate::sampling::repair::SamplerRepair,
     ) -> Result<crate::sampling::SampleStats, String> {
-        use crate::sampling::driver::vmc_make_sample_real_with_reducer_timed;
+        use crate::sampling::driver::vmc_make_sample_real_repair_timed;
         let result = if let Some(shared) = reducer.host_thread_safe() {
             let width = state.slater_matrix.pf_m_real.len();
             let cost =
                 crate::pfaffian::pfaffian_qp_cost_ns(state.slater_matrix.inv_m_real.n_size());
             crate::threading::with_qp_region_team(width, cost, || {
-                vmc_make_sample_real_with_reducer_timed(data, state, rng, timer, shared)
+                vmc_make_sample_real_repair_timed(data, state, rng, timer, shared, repair)
             })
         } else {
-            vmc_make_sample_real_with_reducer_timed(data, state, rng, timer, reducer)
+            vmc_make_sample_real_repair_timed(data, state, rng, timer, reducer, repair)
         };
         result.map_err(|error| format!("failed: {error}"))
     }
     if timing.enabled() {
         let mut timer = CTimer::<true>::new();
         timer.diagnostics = timing.diagnostics();
-        let result = run(data, state, rng, &mut timer, reducer);
+        let result = run(data, state, rng, &mut timer, reducer, repair);
         timing.merge_elapsed(&timer.elapsed_ns);
         result
     } else {
         let mut timer = CTimer::<false>::new();
         timer.diagnostics = timing.diagnostics();
-        run(data, state, rng, &mut timer, reducer)
+        run(data, state, rng, &mut timer, reducer, repair)
     }
 }
 
@@ -1052,8 +1055,18 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
         update_slater_elm(data, state);
     }
     timer.stop(20);
+    // C `SamplerRepairInit(comm_parent)` (#743): every rank of the definition group
+    // resolves group rank 0's switches; a settings error is returned on every rank.
+    let mut repair = crate::sampling::repair::init_sampler_repair(
+        crate::sampling::repair::RepairPath::physcal(data, all_complex),
+        state.slater_matrix.slater_elm.n_qp_full(),
+        reducer,
+        |name| std::env::var_os(name),
+    )?;
     let iterations = data.modpara.n_data_qty_smp.max(0) as usize;
     for sample in 0..iterations {
+        // C `SamplerRepairSetBin(ismp)`.
+        repair.set_bin(sample as i64);
         // C: OutputTime(ismp); FlushFile(0) (always a flush) before sampling.
         if let Some(files) = run_files.as_mut() {
             if let Err(error) = files
@@ -1084,7 +1097,8 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
             .map(|_| ())
             .map_err(|error| error.to_string())
         } else {
-            sample_real_c_order(data, state, rng, timer, reducer.reducer_dyn()).map(|_| ())
+            sample_real_c_order(data, state, rng, timer, reducer.reducer_dyn(), &mut repair)
+                .map(|_| ())
         };
         timer.stop(3);
         let sample_error = sample_result.as_ref().err().cloned();
@@ -1150,6 +1164,9 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
             }
         }
     }
+    // C `SamplerRepairFinalize`. Writing these records to `sampler_drift_rNNNN.dat`, also
+    // when a bin fails, is the next step of #743; until then they are discarded.
+    let _drift_records = repair.finalize();
     if let Some(mut files) = run_files.take() {
         files
             .output_time(iterations as i64, &state.electron_config.counter)
@@ -1328,7 +1345,15 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
                 .map_err(|error| error.to_string())
             }
         } else if !all_complex {
-            sample_real_c_order(data, state, rng, timer, reducer.reducer_dyn())
+            // C never initializes the sampler repair outside VMCPhysCal.
+            sample_real_c_order(
+                data,
+                state,
+                rng,
+                timer,
+                reducer.reducer_dyn(),
+                &mut crate::sampling::repair::SamplerRepair::disabled(),
+            )
         } else {
             crate::sampling::driver::vmc_make_sample_with_reducer_timed(
                 data, state, rng, timer, reducer,
@@ -2343,7 +2368,7 @@ mod seed_tests {
     }
 }
 
-fn state_from_data(data: &ExpertModeData) -> Result<VmcOptimizationState, String> {
+pub(crate) fn state_from_data(data: &ExpertModeData) -> Result<VmcOptimizationState, String> {
     let n_site = data.modpara.nsite.max(0) as usize;
     let n_elec = data.modpara.nelec.max(0) as usize;
     let n_proj = data.projection_layout().n_proj;

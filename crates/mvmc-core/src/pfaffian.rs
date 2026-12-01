@@ -149,7 +149,7 @@ pub fn calc_m_all_real(
     n_elec: usize,
     pool: &ThreadedPfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
-    calc_m_all_real_with_status::<false>(
+    calc_m_all_real_with_status::<false, true>(
         ele_idx, slater_elm, inv_m, pf_m, qp_start, qp_end, n_site, n_elec, pool,
     )
 }
@@ -187,11 +187,98 @@ pub(crate) fn calc_m_all_real_native_info(
         return Ok(if qp_start < qp_end { -5 } else { 0 });
     }
     native_normal_info(
-        calc_m_all_real_with_status::<true>(
+        calc_m_all_real_with_status::<true, false>(
             ele_idx, slater_elm, inv_m, pf_m, qp_start, qp_end, n_site, n_elec, pool,
         ),
         qp_start,
     )
+}
+
+/// C `CalculateMAll_real` INFO of a full rebuild of the sampler repair (#743).
+///
+/// The planes are computed as [`calc_m_all_real`] computes them, but without its
+/// all-zero guard, which C does not have, and the status is C's: the pivot of a failed
+/// factorization or `qp - qp_start + 1` for a non-finite Pfaffian, of the lowest failing
+/// QP. The parallel path publishes nothing when a plane fails, the serial path the planes
+/// before it; the repair stops the run on any failure.
+pub(crate) fn calc_m_all_real_repair_info(
+    ele_idx: &[i64],
+    slater_elm: &SlaterElmFlat<f64>,
+    inv_m: &mut InvMColMajor<f64>,
+    pf_m: &mut [f64],
+    qp_start: usize,
+    qp_end: usize,
+    n_site: usize,
+    n_elec: usize,
+    pool: &ThreadedPfaPackWorkspace,
+) -> Result<i32, CalcMAllError> {
+    native_normal_preflight(
+        ele_idx.len(),
+        slater_elm.n_site2(),
+        slater_elm.n_qp_full(),
+        inv_m.n_size(),
+        inv_m.n_qp_full(),
+        pf_m.len(),
+        qp_start,
+        qp_end,
+        n_site,
+        n_elec,
+        pool.n_size(),
+    )?;
+    if n_elec == 0 {
+        return Ok(if qp_start < qp_end { -5 } else { 0 });
+    }
+    native_normal_info(
+        calc_m_all_real_with_status::<true, true>(
+            ele_idx, slater_elm, inv_m, pf_m, qp_start, qp_end, n_site, n_elec, pool,
+        ),
+        qp_start,
+    )
+}
+
+/// C `calculateMAll_child_real` of one component `qp` of the owned range
+/// `[qp_start, qp_end)`: rebuilds inverse plane `qp` and writes its Pfaffian into `pf`,
+/// leaving every other plane, the pad slots and `pf` itself (on failure) unchanged.
+/// Returns C's status: the pivot of a failed factorization, or `qp - qp_start + 1` for a
+/// non-finite Pfaffian.
+pub(crate) fn calc_m_all_real_component_info(
+    ele_idx: &[i64],
+    slater_elm: &SlaterElmFlat<f64>,
+    inv_m: &mut InvMColMajor<f64>,
+    pf: &mut f64,
+    qp: usize,
+    qp_start: usize,
+    qp_end: usize,
+    n_site: usize,
+    n_elec: usize,
+    pool: &ThreadedPfaPackWorkspace,
+) -> Result<i32, CalcMAllError> {
+    if qp < qp_start || qp >= qp_end {
+        return Err(CalcMAllError::InputShape {
+            reason: "component outside the owned QP range",
+        });
+    }
+    native_normal_preflight(
+        ele_idx.len(),
+        slater_elm.n_site2(),
+        slater_elm.n_qp_full(),
+        inv_m.n_size(),
+        inv_m.n_qp_full(),
+        qp_end,
+        qp_start,
+        qp_end,
+        n_site,
+        n_elec,
+        pool.n_size(),
+    )?;
+    if n_elec == 0 {
+        return Ok(-5);
+    }
+    let mut ws = pool.take();
+    let result =
+        calc_m_all_child_real::<true>(qp, ele_idx, slater_elm, inv_m, pf, n_site, n_elec, &mut ws);
+    pool.release(ws);
+    native_normal_info(result, qp_start)
 }
 
 /// Estimated serial cost (ns) of one QP plane of `calculate_m_all`: the Pfaffian
@@ -201,7 +288,9 @@ pub(crate) fn pfaffian_qp_cost_ns(n_size: usize) -> usize {
     crate::threading::scaled_cost_ns(n_size, 28 * n_size * n_size + n_size * n_size * n_size / 8)
 }
 
-fn calc_m_all_real_with_status<const NATIVE_STATUS: bool>(
+/// `NATIVE_STATUS` drops the all-zero guard that C does not have; `PARALLEL` allows the
+/// staged parallel path, which publishes nothing when a plane fails.
+fn calc_m_all_real_with_status<const NATIVE_STATUS: bool, const PARALLEL: bool>(
     ele_idx: &[i64],
     slater_elm: &SlaterElmFlat<f64>,
     inv_m: &mut InvMColMajor<f64>,
@@ -221,7 +310,7 @@ fn calc_m_all_real_with_status<const NATIVE_STATUS: bool>(
     debug_assert_eq!(inv_m.n_size(), n_size);
     debug_assert_eq!(slater_elm.n_site2(), 2 * n_site);
 
-    let parallel = !NATIVE_STATUS
+    let parallel = PARALLEL
         && crate::threading::inner_parallel_work_cold(
             qp_end - qp_start,
             pfaffian_qp_cost_ns(n_size),
