@@ -227,6 +227,9 @@ impl RealPfStage for CpuStage {
             g.n_site,
             g.n_elec,
         );
+        // Julia stores the proposal value `-ratio * PfM`; C keeps the update's `PfM * -tmp`
+        // (`pfupdate_real.c:196`). They differ by rounding: a known difference, see
+        // docs/NUMERICAL_COMPARISONS.md "Real accepted hop: stored Pfaffian (#743)".
         t.pf_m.copy_from_slice(pf_new);
         Ok(())
     }

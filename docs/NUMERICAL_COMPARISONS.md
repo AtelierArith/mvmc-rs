@@ -346,6 +346,32 @@ the provider and use the reference fallback. The default size dispatch selects
 faer for real n>=128 and complex n>=64. Reported upstream as
 [Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98).
 
+## Real accepted hop: stored Pfaffian (#743)
+
+After an accepted one-electron move, C `UpdateMAll_real` keeps
+`PfM *= -tmp`, with `tmp = vec1[msa]` from the update's own contraction
+(`pfupdate_real.c:196` in 1.4.0, `:192` in develop `98478590`). Rust
+`CpuStage::accept_hop` (`sampling/stage.rs`) applies the same update and then
+stores the proposal value `pf_new = -ratio * PfM`, as Julia does. `ratio` and
+`tmp` are the same quantity summed in a different order, so the stored
+Pfaffians differ by rounding. An accepted exchange stores the updated value in
+both implementations.
+
+Measured on `pp_L4_U4_SP` of `tests/fixtures/native_c_lanczos_repair`
+(16 sites, 32 QP components) with a temporary test: over 20,000 proposals,
+2,225 accepted hops and 32 components, the relative difference between the
+two values has median `8e-16`, 99th percentile `5e-13` and maximum `1.4e-9`.
+The maximum occurs on components with kappa below `1e-4`. In the same run the
+fast-update Pfaffians differ from a full rebuild by up to `1.0e-8` on the
+smallest component, so neither stored value is the more accurate one.
+
+The difference is kept as a known rounding difference (owner decision,
+2026-12-01). It matters only where a stored Pfaffian meets a threshold: the
+sampler repair's 1000x kappa rules and the next Metropolis decision. A
+repair-enabled comparison with C requires exact `Q` counts only after checking
+that the kappa ratios stay away from the 1000x boundaries, and checks this
+difference before attributing a divergence to the repair.
+
 ## OptTrans optimization flags (#676)
 
 C `GetInfoOptTrans` (1.3.0 and 1.4.0) (`readdef.c:1327-1328, 2799-2816`) writes
