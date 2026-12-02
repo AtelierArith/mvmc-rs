@@ -170,8 +170,9 @@ fn signed_unit_translation_physcal_public_core_remains_accepted() {
         );
         assert!(rng.words_consumed() > 0);
         assert!(parent.0.join("out/zvo_out_001.dat").is_file());
-        // This API preserves the existing negative-count normalization; CLI
-        // parsing separately establishes the actual anti-periodic flag.
-        assert_eq!(data.modpara.nmp_trans, 1);
+        // A negative count is C's APFlag: `translated_site` applies QPTransSgn
+        // only while NMPTrans < 0, so PhysCal keeps the sign (it used to
+        // replace it by the magnitude and drop the antiperiodic signs).
+        assert_eq!(data.modpara.nmp_trans, nmp);
     }
 }

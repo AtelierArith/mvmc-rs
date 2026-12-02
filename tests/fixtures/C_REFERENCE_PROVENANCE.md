@@ -17,7 +17,7 @@ and are not listed. Benchmark results under `benchmark/**/results/` and other
 dated evidence that name `d73d06bd` or `mVMC 1.3.0` without hashes are historical
 1.3.0 records as well.
 
-39 C sources under `src/` changed between the releases. 48 files are historical 1.3.0 and 218 files cite only 1.4.0 hashes.
+39 C sources under `src/` changed between the releases. 48 files are historical 1.3.0 and 219 files cite only 1.4.0 hashes.
 
 ## Historical 1.3.0
 
@@ -249,6 +249,7 @@ dated evidence that name `d73d06bd` or `mVMC 1.3.0` without hashes are historica
 | `tests/fixtures/native_c_physcal_181/hubbard_lanczos1/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |
 | `tests/fixtures/native_c_physcal_181/hubbard_lanczos1_cmp/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |
 | `tests/fixtures/native_c_physcal_181/hubbard_lanczos2_cmp/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |
+| `tests/fixtures/native_c_physcal_181/hubbard_square_ap_sp_lanczos1/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |
 | `tests/fixtures/native_c_physcal_181/idx_negative_start/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |
 | `tests/fixtures/native_c_physcal_181/idx_start1_qty3_lanczos2/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |
 | `tests/fixtures/native_c_physcal_181/idx_start3_qty3/provenance.txt` | `SFMT.c`, `physcal_lanczos.c`, `vmcmain.c`, `vmcmake.c`, `vmcmake_fsz.c` |

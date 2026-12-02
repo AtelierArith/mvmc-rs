@@ -11,3 +11,23 @@ words from the additive probe build, `time-rows/` the deterministic columns of
 `zvo_time_*` and `provenance.txt`. `_sources/` holds hand-written inputs.
 See `docs/reference/c-to-julia/verification/issue-181-physcal-lanczos-matrix.md`.
 Rust tests read these files only; they never build or run C.
+
+`hubbard_square_ap_sp_lanczos1` is the only scenario with antiperiodic
+translation signs: a 4x4 Hubbard model (U/t = 8, half filling, antiperiodic
+along x) with `NMPTrans = -4`, so eight entries of `qptransidx.def` have
+`QPTransSgn = -1`, and spin projection with `NSPGaussLeg = 8`. The other
+scenarios use `NMPTrans = -1` (identity only, every sign +1) and cannot tell
+whether PhysCal keeps C's `APFlag`. Its source `_sources/hubbard_square_ap_sp/`
+is not hand-written: the StdFace definitions and the C-optimized `zqp_opt.dat`
+of the Benchmark_Hubbard first-Lanczos production case
+`sq_l4_u8_half_dwave_bdg_noise1em3_nobf_k0s0proj_ap_p` (mVMC develop
+`98478590`), with the develop-only `NLanczosStep` and `NLanczosSupportMode`
+lines removed because 1.4.0 rejects unknown keywords. The scenario sets
+`RndSeed = 1` (the Rust tests pass `--seed 1`), `NVMCSample = 100`,
+`NVMCWarmUp = 10` and `NDataQtySmp = 1`. It was generated on 2026-12-02 with
+the same 1.4.0 commit and toolchain versions in the Dev Container image
+`0bb08b90ef85` (`mvmc-devcontainer:20261202`), but under x86_64 emulation on an
+Apple Silicon host (OpenBLAS selects its Nehalem kernel), so `vmc.out` has a
+different SHA-256 from the other scenarios; see its `provenance.txt`. The same
+inputs give the same acceptance counts and energy to 1e-15 with mVMC develop
+`98478590` on native aarch64 Linux.

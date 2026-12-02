@@ -879,6 +879,18 @@ pub struct SamplingWalker {
     pub rng: Sfmt19937Rng,
 }
 
+/// PhysCal's `NMPTrans` normalization. A negative value is C's `APFlag`
+/// (antiperiodic translation signs), so it is kept: `translated_site` applies
+/// `QPTransSgn` only while `NMPTrans < 0`, and every plane count reads
+/// `unsigned_abs()`. Replacing it with its magnitude dropped the signs from the
+/// Slater tables of PhysCal (the resident GPU path had the same defect, #735).
+/// Zero, rejected by validation, still maps to the identity sector.
+fn normalize_physcal_nmp_trans(data: &mut ExpertModeData) {
+    if data.modpara.nmp_trans == 0 {
+        data.modpara.nmp_trans = 1;
+    }
+}
+
 /// Run PhysCal's initialization (the C `InitParameter` draw block unless already consumed,
 /// QP weights, state construction, `UpdateSlaterElm`) and stop before the first sample. Real
 /// normal mode only; the following `vmc_make_sample_real` continues exactly as
@@ -897,11 +909,7 @@ pub fn prepare_sampling_walker(mut prep: PhysCalPreparation) -> Result<SamplingW
         let mut init_data = data.clone();
         init_parameter(&mut init_data, &mut prep.rng).map_err(str::to_string)?;
     }
-    if data.modpara.nmp_trans == 0 {
-        data.modpara.nmp_trans = 1;
-    } else if data.modpara.nmp_trans < 0 {
-        data.modpara.nmp_trans = data.modpara.nmp_trans.abs();
-    }
+    normalize_physcal_nmp_trans(data);
     data.modpara.vmc_calc_mode = 1;
     init_qp_weight(data);
     let mut state = state_from_data(data)?;
@@ -1032,11 +1040,7 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
         )?;
         observe_physcal_lifecycle("initialized-clone", &init_data, Some(rng), None);
     }
-    if data.modpara.nmp_trans == 0 {
-        data.modpara.nmp_trans = 1;
-    } else if data.modpara.nmp_trans < 0 {
-        data.modpara.nmp_trans = data.modpara.nmp_trans.abs();
-    }
+    normalize_physcal_nmp_trans(data);
     data.modpara.vmc_calc_mode = 1;
     init_qp_weight(data);
     let use_fsz = data.i_flg_orbital_general != 0;
