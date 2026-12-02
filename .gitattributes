@@ -9,3 +9,5 @@ tests/fixtures/greenr2k/** whitespace=-blank-at-eol
 # Preserve native C inputs and outputs, including their trailing blank lines.
 tests/fixtures/native_c_lanczos_576/** whitespace=-blank-at-eol,-blank-at-eof
 tests/fixtures/native_c_physcal_181/** whitespace=-blank-at-eol,-blank-at-eof
+# Native C references of mVMC develop for the first-Lanczos repair (#743), byte for byte.
+tests/fixtures/native_c_lanczos_repair/** whitespace=-blank-at-eol,-blank-at-eof

@@ -4,8 +4,8 @@
 //!
 //! The input is `sq_l4_u4_sp_lanczos1` of `tests/fixtures/native_c_lanczos_repair`
 //! (P/P 4 x 4 Hubbard U4 with SP, 32 QP components, `NExUpdatePath 1`): the repair is on
-//! by default and fires naturally. Comparing the rows with C's file is stage 4 of #743;
-//! this test checks the file's structure and its own consistency.
+//! by default and fires naturally. `issue743_native_c_lanczos_repair.rs` compares the rows
+//! with C's file; this test checks the file's structure and its own consistency.
 
 use std::{fs, path::Path, process::Command};
 
