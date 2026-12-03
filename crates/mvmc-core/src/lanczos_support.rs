@@ -108,6 +108,18 @@ impl SupportStatus {
             Self::Invalid => 3,
         }
     }
+
+    /// Status of a broadcast [`SupportStatus::c_code`].
+    pub fn from_c_code(code: i64) -> Option<Self> {
+        [
+            Self::Pass,
+            Self::Mismatch,
+            Self::Inconclusive,
+            Self::Invalid,
+        ]
+        .into_iter()
+        .find(|status| i64::from(status.c_code()) == code)
+    }
 }
 
 /// `NLanczosSupportMode`.
@@ -410,13 +422,18 @@ fn complex_block_standard_error(values: &[Complex64]) -> f64 {
 /// Valid rows are split, in order, into `min(n / 8, 16)` blocks; row `i` of the `n`
 /// valid ones goes to block `i * blocks / n`. A row flag other than 0 or 1, a
 /// non-finite field or a non-positive weight in a valid row makes the result invalid.
-pub fn analyze_support(samples: &[SupportSample], has_third_anchor: bool) -> SupportDiagnostic {
+pub fn analyze_support<'a, I>(samples: I, has_third_anchor: bool) -> SupportDiagnostic
+where
+    I: IntoIterator<Item = &'a SupportSample>,
+    I::IntoIter: Clone,
+{
+    let samples = samples.into_iter();
     let mut d = SupportDiagnostic::cleared(has_third_anchor);
-    if samples.is_empty() {
+    if samples.clone().next().is_none() {
         return d;
     }
     let mut valid_count = 0_usize;
-    for sample in samples {
+    for sample in samples.clone() {
         if sample[VALID] == 0.0 {
             continue;
         }
@@ -947,7 +964,10 @@ mod tests {
         ];
         for (status, name, code) in names {
             assert_eq!((status.name(), status.c_code()), (name, code));
+            assert_eq!(SupportStatus::from_c_code(i64::from(code)), Some(status));
         }
+        assert_eq!(SupportStatus::from_c_code(-1), None);
+        assert_eq!(SupportStatus::from_c_code(4), None);
         assert_eq!(SupportMode::from_modpara(0), Some(SupportMode::Strict));
         assert_eq!(
             SupportMode::from_modpara(1),

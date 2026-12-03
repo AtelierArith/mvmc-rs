@@ -75,7 +75,7 @@ $$
 > - C: `VMCMainCal` — `extern/mVMC-1.4.0/src/mVMC/vmccal.c:82`
 > - C: `WeightAverageWE` — `extern/mVMC-1.4.0/src/mVMC/average.c:41`
 > - C: `outputData` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:642`
-> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2900`
+> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:3319`
 > - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1818`
 > - Rust: `weight_average_we` — `crates/mvmc-core/src/average.rs:18`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`

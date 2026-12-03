@@ -147,3 +147,66 @@ fn drift_log_off_writes_no_file() {
     assert!(!work.join(drift_file_name(0)).exists());
     let _ = fs::remove_dir_all(work);
 }
+
+/// MultiDef (`-m 2`) at 3 and 4 ranks: the drift files carry the `MPI_COMM_WORLD` rank, as
+/// native C develop `98478590` does for the same inputs (ranks 0, 2 lead the groups at both
+/// world sizes; it was run by hand, Linux aarch64, Open MPI 4.1.4). C leaves the files of
+/// the other ranks in the launch directory, Rust writes them in the group's directory.
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "requires a live MPI launcher; run explicitly in the MPI verification environment"]
+fn multidef_drift_files_are_named_after_the_world_rank() {
+    for (world, a_ranks) in [(3_usize, 2_usize), (4, 2)] {
+        let work = work_dir(&format!("multidef-{world}"));
+        for dir in ["a", "b"] {
+            prepare(&work.join(dir));
+            // `prepare` writes `<dir>/in`; a group runs in its own directory.
+            for entry in fs::read_dir(work.join(dir).join("in")).unwrap().flatten() {
+                fs::copy(entry.path(), work.join(dir).join(entry.file_name())).unwrap();
+            }
+            fs::copy(
+                fixture().join("zqp_opt.dat"),
+                work.join(dir).join("zqp_opt.dat"),
+            )
+            .unwrap();
+        }
+        fs::write(work.join("dirs.txt"), "a\nb\n").unwrap();
+        let version = Command::new("mpirun").arg("--version").output().unwrap();
+        let open_mpi = String::from_utf8_lossy(&version.stdout).contains("Open MPI")
+            || String::from_utf8_lossy(&version.stdout).contains("OpenRTE");
+        let mut command = Command::new("timeout");
+        command.args(["--kill-after=5s", "120s", "mpirun"]);
+        if open_mpi {
+            command.arg("--oversubscribe");
+        }
+        let output = command
+            .current_dir(&work)
+            .args(["-n", &world.to_string(), env!("CARGO_BIN_EXE_mvmc")])
+            .args(["-m", "2", "dirs.txt", "namelist.def", "zqp_opt.dat"])
+            .env("OMPI_ALLOW_RUN_AS_ROOT", "1")
+            .env("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env_remove("MVMC_SAMPLER_REPAIR")
+            .env_remove("MVMC_SAMPLER_DRIFT_LOG")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{world} ranks: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (dir, ranks) in [("a", 0..a_ranks), ("b", a_ranks..world)] {
+            let mut names: Vec<String> = fs::read_dir(work.join(dir))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("sampler_drift_"))
+                .collect();
+            names.sort();
+            let expected: Vec<String> = ranks.map(drift_file_name).collect();
+            assert_eq!(names, expected, "{world} ranks, group {dir}");
+        }
+        let _ = fs::remove_dir_all(work);
+    }
+}

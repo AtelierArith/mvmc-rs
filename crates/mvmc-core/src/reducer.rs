@@ -157,13 +157,15 @@ pub trait Reducer {
     }
 
     /// Equal-length rows of every rank of the definition group (C `comm_parent`), in rank
-    /// order: C `MPI_Gather` to rank 0, but returned on every rank. Used by the
-    /// first-Lanczos support audit (develop average.c:41-96, #743).
+    /// order, on the group's root only (C `MPI_Gather` to rank 0): `Some` on the rank that
+    /// root 0 of [`Reducer::broadcast_i64`] names, `None` on the others. Used by the
+    /// first-Lanczos support audit (develop average.c:41-96, #743), whose rows grow with
+    /// the sample count and must not be copied to every rank.
     ///
     /// Multi-rank implementations must override this; never return the local rows alone.
-    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
+    fn gather_f64_to_root(&self, local: &[f64]) -> Result<Option<Vec<f64>>, String> {
         if self.world_size() == 1 && self.reduction_size() == 1 {
-            Ok(local.to_vec())
+            Ok(Some(local.to_vec()))
         } else {
             Err("gathering rows across ranks requires a coordinated reducer implementation".into())
         }
@@ -221,8 +223,10 @@ mod tests {
     #[test]
     fn single_process_gather_returns_the_local_rows_and_multi_rank_default_refuses() {
         assert_eq!(
-            SingleProcessReducer.gather_f64(&[1.0, -0.0, 3.0]).unwrap(),
-            vec![1.0, -0.0, 3.0]
+            SingleProcessReducer
+                .gather_f64_to_root(&[1.0, -0.0, 3.0])
+                .unwrap(),
+            Some(vec![1.0, -0.0, 3.0])
         );
         struct TwoRanks;
         impl Reducer for TwoRanks {
@@ -234,7 +238,7 @@ mod tests {
             }
         }
         // Never return the local rows alone for a multi-rank group.
-        assert!(TwoRanks.gather_f64(&[1.0]).is_err());
+        assert!(TwoRanks.gather_f64_to_root(&[1.0]).is_err());
     }
 
     #[test]
