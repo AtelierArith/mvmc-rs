@@ -133,6 +133,102 @@ fn run(name: &str, check_numbers: bool) {
     run_with(name, check_numbers, 1, 1);
 }
 
+/// mVMC develop's default strict audit stops these runs at the first Lanczos bin
+/// (`tests/fixtures/native_c_lanczos_repair/expected-status.tsv`, #743): Rust stops with
+/// C's message, the support file of that bin reports the mismatch, and no Lanczos moments
+/// or estimates are written.
+#[test]
+fn nodal_neel_lanczos_stops_on_support_mismatch_in_strict_mode() {
+    for name in DEVELOP_SUPPORT_MISMATCH {
+        let dir = root().join(name);
+        let work = Work::new(&format!("{name}-strict"));
+        let inputs = work.0.join("in");
+        fs::create_dir(&inputs).unwrap();
+        for entry in fs::read_dir(dir.join("inputs")).unwrap().flatten() {
+            fs::copy(entry.path(), inputs.join(entry.file_name())).unwrap();
+        }
+        let out = work.0.join("out");
+        let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+            .arg(inputs.join("namelist.def"))
+            .arg("--physcal")
+            .arg(dir.join("zqp_opt.dat"))
+            .args(["--seed", "1", "--mode", "real", "--out-dir"])
+            .arg(&out)
+            .env("OMP_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "{name}: the strict audit stops the run"
+        );
+        assert!(
+            stderr.contains("Error: power-Lanczos support mismatch:"),
+            "{name}: {stderr}"
+        );
+        let files: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let support: Vec<&String> = files
+            .iter()
+            .filter(|file| file.starts_with("zvo_ls_support_"))
+            .collect();
+        assert_eq!(support.len(), 1, "{name}: {files:?}");
+        assert_eq!(
+            check_support_file(&out.join(support[0]), "strict"),
+            "mismatch"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.starts_with("zvo_ls_qqqq_") || file.starts_with("zvo_ls_out_")),
+            "{name}: no Lanczos output after the stop: {files:?}"
+        );
+    }
+}
+
+/// Scenarios that mVMC develop `98478590` stops with a support mismatch in its default
+/// strict mode (`tests/fixtures/native_c_lanczos_repair/expected-status.tsv`, #743). Their
+/// 1.4.0 comparison runs with `NLanczosSupportMode 1`, which warns and continues; the
+/// strict stop has its own test.
+const DEVELOP_SUPPORT_MISMATCH: [&str; 2] = ["nodal_neel_lanczos1", "nodal_neel_lanczos2"];
+
+/// Check one `zvo_ls_support_NNN.dat` (develop `WritePowerLanczosSupportDiagnostic`): three
+/// lines, 22 values, and the header fields of the expected mode. Returns the result.
+fn check_support_file(path: &Path, mode: &str) -> String {
+    let text = fs::read_to_string(path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{}: three lines", path.display());
+    let header: std::collections::HashMap<&str, &str> = lines[0]
+        .split_whitespace()
+        .filter_map(|field| field.split_once('='))
+        .collect();
+    assert!(
+        lines[0].starts_with("# mVMC power_lanczos_support v1 step=1 "),
+        "{}: {}",
+        path.display(),
+        lines[0]
+    );
+    assert_eq!(header["mode"], mode, "{}", path.display());
+    assert_eq!(header["scope"], "necessary-not-sufficient");
+    let result = header["result"].to_owned();
+    let quality = match (result.as_str(), mode) {
+        ("pass", _) => "support-check-passed-not-proof",
+        (_, "experimental") => "biased-diagnostic-only",
+        _ => "invalid-biased-estimator",
+    };
+    assert_eq!(header["quality"], quality, "{}", path.display());
+    assert_eq!(
+        lines[2].split_whitespace().count(),
+        22,
+        "{}",
+        path.display()
+    );
+    result
+}
+
 /// `threads` sets `MVMC_RS_INNER_THREADS` (with threshold 1 so the worker pool is used
 /// even for these small ranges); `ranks > 1` launches the binary through `mpiexec`
 /// (set `MVMC_RS_MPIEXEC` to select the launcher). The native-C reference is the same
@@ -173,6 +269,12 @@ fn run_with_env(
                 inputs.join("modpara.def"),
             )
             .unwrap();
+        }
+        if DEVELOP_SUPPORT_MISMATCH.contains(&name) {
+            let modpara = inputs.join("modpara.def");
+            let mut text = fs::read_to_string(&modpara).unwrap();
+            text.push_str("NLanczosSupportMode 1\n");
+            fs::write(&modpara, text).unwrap();
         }
         // `--mode` is a checked label (#347): pass the mode the inputs declare. The
         // scenario table's label never selected an arithmetic path, so a `cmp` label on
@@ -238,6 +340,18 @@ fn run_with_env(
             );
             return;
         }
+        if sc.class == "c_singular" && !result.status.success() {
+            // C's alpha is singular here; whether Rust's moments fall into one of the two
+            // classes for which C returns -1 is roundoff-dependent. mVMC develop stops the
+            // run on those classes (#743), so a stop must name the alpha failure. The
+            // writer and both classes have deterministic tests in mvmc-core.
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains(mvmc_core::io::LANCZOS_ALPHA_FAILURE),
+                "{name} stage {index}: {stderr}"
+            );
+            return;
+        }
         assert!(
             result.status.success(),
             "{name} stage {index}: {}",
@@ -263,7 +377,38 @@ fn run_with_env(
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     actual.sort();
+    // mVMC develop adds one support audit per Lanczos bin (#743); the 1.4.0 fixtures have
+    // none. Check them apart from C's inventory: one per `zvo_ls_qqqq` file, each well
+    // formed, and in strict mode each a pass (a run that finished).
+    let (support, actual): (Vec<String>, Vec<String>) = actual
+        .into_iter()
+        .partition(|file| file.starts_with("zvo_ls_support_"));
     assert_eq!(actual, expected, "{name}: exact C file inventory");
+    let tags = |files: &[String], prefix: &str| -> Vec<String> {
+        files
+            .iter()
+            .filter_map(|file| file.strip_prefix(prefix).map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        tags(&support, "zvo_ls_support_"),
+        tags(&expected, "zvo_ls_qqqq_"),
+        "{name}: one support audit per Lanczos bin"
+    );
+    let support_mode = if DEVELOP_SUPPORT_MISMATCH.contains(&name) {
+        "experimental"
+    } else {
+        "strict"
+    };
+    for (bin, file) in support.iter().enumerate() {
+        let result = check_support_file(&out.join(file), support_mode);
+        if support_mode == "strict" {
+            assert_eq!(result, "pass", "{name}/{file}");
+        } else if bin == 0 {
+            // The bin at which develop's strict audit stops.
+            assert_eq!(result, "mismatch", "{name}/{file}");
+        }
+    }
 
     // zvo_time: everything but the trailing ctime() stamp.
     for file in time_files.iter().filter(|_| sc.class != "c_defect_fsz_rbm") {

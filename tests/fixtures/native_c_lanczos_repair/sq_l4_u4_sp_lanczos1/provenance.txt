@@ -1,0 +1,38 @@
+scenario sq_l4_u4_sp_lanczos1
+source tests/fixtures/native_c_lanczos_repair/_sources/pp_L4_U4_SP
+rust_mode real opttrans_flag 0
+stages NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20
+zqp_perturb 0 class compare variant [drop=OneBodyG,TwoBodyG]
+vmc.out sha256 6ce6aee85e261908554fe27e9938a8ae25c7b2fc69a8b22bfac61ee76a700b40
+probe vmc.out sha256 22e413b279f91713a322fdfef158a80a5c655504cb2f0f66e95745d528d706fe
+extern/mVMC-develop commit 98478590cc5d28778d4f5698096d2910012143cf
+source sha256 mVMC/vmcmain.c 3ed28970d932006bac9c04ec958529b49647037c037208ec161b51ffafea1d69
+source sha256 mVMC/physcal_lanczos.c 3b8a7846fa969f829aa098c9d8086472d9c97141c12c01792e22e71428a54394
+source sha256 mVMC/vmcmake.c b32f265ddbb0a13ea8afda2eb9acc4e36c2c4ee89353698c9db8e64977f22e73
+source sha256 mVMC/vmcmake_fsz.c dbec107cf78845d46e3a8e0d73793936d4c408c75062c8b18a157c302b6e9d3d
+source sha256 sfmt/SFMT.c b61f0f0239193fd4c06f2879e6e8452225bec45b3bca426902c244fd31ad4e3a
+source sha256 mVMC/vmcmake_real.c 0d522665c90cd3082afc11c4bf648a3a9242765109cf413039496d6ffb2ac894
+source sha256 mVMC/vmccal.c ed6089f6e056978e28bdf3d422e77de82e7759d6048d4561f9abd58a83617608
+source sha256 mVMC/average.c 296bd409970c1a2f6a92cb9190afaf394b5f60e6fe7d0d9014401b8c682e4b1e
+source sha256 mVMC/sampler_repair.c 9b031f402c93c2e3c239422306f752695d959e4b211e4d1b563bb04fde5a9e28
+source sha256 mVMC/physcal_lanczos2.c 35aad3ad96d15742c54ee30c42dc2c36cde5e9511f01000b4008d15c30326b14
+host x86_64 Linux-6.12.76-linuxkit-x86_64-with-glibc2.39
+gcc gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+mpiexec /opt/mpich/bin/mpiexec
+mpi 1 rank(s), OMP_NUM_THREADS=1, build Release (CMake default flags), unmodified source
+env MVMC_SAMPLER_REPAIR unset
+env MVMC_SAMPLER_DRIFT_LOG unset
+plain stage 0 overrides [NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20] exit 0
+plain stage 0 c-report Sampler component repair: on; growth=1000; drift_log=1
+dump stage 0 overrides [NLanczosMode=1,NDataQtySmp=2,NVMCSample=100,NVMCWarmUp=20] exit 0
+dump stage 0 c-report Sampler component repair: on; growth=1000; drift_log=1
+probe output identical zvo_ls_out_001.dat True
+probe output identical zvo_ls_out_002.dat True
+probe output identical zvo_ls_qqqq_001.dat True
+probe output identical zvo_ls_qqqq_002.dat True
+probe output identical zvo_ls_support_001.dat True
+probe output identical zvo_ls_support_002.dat True
+probe output identical zvo_out_001.dat True
+probe output identical zvo_out_002.dat True
+probe output identical zvo_var_001.dat True
+probe output identical zvo_var_002.dat True

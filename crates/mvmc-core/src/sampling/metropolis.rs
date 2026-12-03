@@ -117,6 +117,39 @@ pub fn metropolis_decision(
     }
 }
 
+/// The decision of the real sampler while the sampler repair is on (#743; C
+/// `vmcmake_real.c` of `98478590`).
+///
+/// It draws `genrand_real2()` once, as the ordinary decision does, and decides in log
+/// space with C's parentheses ([`repair_log_accept`](crate::sampling::repair::repair_log_accept)).
+/// `projection_ratio` is C's `x`, the projection log ratio plus the real RBM log ratio.
+/// Returns the decision, whose `weight` is clipped to `-1` when non-finite, and C's
+/// unclipped `w` for the drift diagnostics. The trace records the same events as
+/// [`metropolis_decision`], with the log-space result as the accept flag.
+pub fn repair_metropolis_decision(
+    old_log: f64,
+    proposed_log: f64,
+    projection_ratio: f64,
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+) -> (MetropolisDecision, f64) {
+    let ratio =
+        crate::sampling::repair::real_acceptance_ratio(old_log, proposed_log, projection_ratio);
+    let weight = if ratio.is_finite() { ratio } else { -1.0 };
+    let draw = crate::sampling::driver::trace::draw_real2(rng);
+    let accepted =
+        crate::sampling::repair::repair_log_accept(old_log, proposed_log, projection_ratio, draw);
+    crate::sampling::driver::trace::record_decision(weight, draw);
+    crate::sampling::driver::trace::record(7, &[i64::from(accepted), (draw * 4294967296.0) as i64]);
+    (
+        MetropolisDecision {
+            weight,
+            draw,
+            accepted,
+        },
+        ratio,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

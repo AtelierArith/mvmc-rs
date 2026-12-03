@@ -232,6 +232,11 @@ impl Reducer for CallbackReducer {
         // Do not consume any_failure's separate output/callback ordinal.
         Ok(info)
     }
+    fn broadcast_i64(&self, _root: usize, _buf: &mut [i64]) -> Result<(), String> {
+        // Identical simulated peers: the root's payload (the sampler repair switches of
+        // PhysCal) equals the local one. Does not consume a failure ordinal.
+        Ok(())
+    }
     fn allreduce_sum_f64(&self, _: &mut [f64]) {}
     fn allreduce_sum_c64(&self, _: &mut [Complex64]) {}
     fn allreduce_sum_i64(&self, _: &mut [i64]) {}

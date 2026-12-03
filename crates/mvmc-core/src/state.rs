@@ -1174,6 +1174,13 @@ pub struct PhysicalQuantities {
     pub local_cis_ajs_ckt_alt_dc: Vec<Complex64>,
     /// Weighted-average direct 2-body Green function (length `n_cis_ajs_ckt_alt_dc`).
     pub phys_cis_ajs_ckt_alt_dc: Vec<Complex64>,
+    /// Support-audit rows of this rank's samples for the current bin, indexed by sample
+    /// (develop `PowerLanczosSupportSampleData`, `NVMCSample` rows, #743). A sample that
+    /// is not measured keeps a zero row, which the audit does not count.
+    pub lanczos_support: Vec<crate::lanczos_support::SupportSample>,
+    /// The first sample whose support row could not be recorded in this bin (C stops at
+    /// it with `MPI_Abort`; Rust stops before the bin's output).
+    pub lanczos_support_error: Option<(usize, crate::lanczos_support::SupportSampleError)>,
 }
 
 /// Cached immutable metadata for the real Transfer local-energy path.
@@ -1243,6 +1250,8 @@ impl PhysicalQuantities {
             phys_cis_ajs_ckt_alt: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt],
             local_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             phys_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
+            lanczos_support: Vec::new(),
+            lanczos_support_error: None,
         }
     }
 }

@@ -134,6 +134,13 @@ pub trait Reducer {
         0
     }
 
+    /// Rank of this process (or walker) in C's `MPI_COMM_WORLD`, which names per-rank
+    /// files such as `sampler_drift_rNNNN.dat` (#743). Differs from [`Reducer::rank`] when
+    /// the reducer is a sub-communicator or a walker thread.
+    fn world_rank(&self) -> usize {
+        self.rank()
+    }
+
     /// Whether this reducer represents one communicator in grouped MPI mode.
     fn supports_grouped_sampling(&self) -> bool {
         false
@@ -147,6 +154,19 @@ pub trait Reducer {
     /// Whether this rank owns the process-wide output files.
     fn is_output_root(&self) -> bool {
         self.rank() == 0
+    }
+
+    /// Equal-length rows of every rank of the definition group (C `comm_parent`), in rank
+    /// order: C `MPI_Gather` to rank 0, but returned on every rank. Used by the
+    /// first-Lanczos support audit (develop average.c:41-96, #743).
+    ///
+    /// Multi-rank implementations must override this; never return the local rows alone.
+    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
+        if self.world_size() == 1 && self.reduction_size() == 1 {
+            Ok(local.to_vec())
+        } else {
+            Err("gathering rows across ranks requires a coordinated reducer implementation".into())
+        }
     }
 
     /// Return true when any rank reports a failure.
@@ -197,6 +217,25 @@ impl Reducer for SingleProcessReducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_process_gather_returns_the_local_rows_and_multi_rank_default_refuses() {
+        assert_eq!(
+            SingleProcessReducer.gather_f64(&[1.0, -0.0, 3.0]).unwrap(),
+            vec![1.0, -0.0, 3.0]
+        );
+        struct TwoRanks;
+        impl Reducer for TwoRanks {
+            fn allreduce_sum_f64(&self, _buf: &mut [f64]) {}
+            fn allreduce_sum_c64(&self, _buf: &mut [Complex64]) {}
+            fn allreduce_sum_i64(&self, _buf: &mut [i64]) {}
+            fn world_size(&self) -> usize {
+                2
+            }
+        }
+        // Never return the local rows alone for a multi-rank group.
+        assert!(TwoRanks.gather_f64(&[1.0]).is_err());
+    }
 
     #[test]
     fn single_process_reducer_is_a_no_op() {

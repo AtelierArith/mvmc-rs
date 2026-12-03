@@ -143,6 +143,17 @@ pub struct ModParaParameters {
     pub vmc_calc_mode: i64,
     /// `NLanczosMode`.
     pub lanczos_mode: i64,
+    /// `NLanczosStep` (mVMC develop `98478590`, #743). C keeps 1 or 2 and stores any
+    /// other value as the sentinel 0, which the parser rejects. Rust runs only 1.
+    pub lanczos_step: i64,
+    /// `NLanczosEstimatorMode` (develop). C keeps 0 or 1 and stores any other value
+    /// as -1, which the parser rejects. Rust runs only 0.
+    pub lanczos_estimator_mode: i64,
+    /// `DLanczosGuideEps` (develop): the near-zero guide sampling. Rust runs only 0.
+    pub lanczos_guide_eps: f64,
+    /// `NLanczosSupportMode` (develop): 0 stops on a failed support audit (strict,
+    /// the default), 1 warns and continues.
+    pub lanczos_support_mode: i64,
 
     /// `NSROptItrStep`.
     pub nsr_opt_itr_step: i64,
@@ -281,6 +292,10 @@ impl Default for ModParaParameters {
             ncond: -1,
             vmc_calc_mode: 0,
             lanczos_mode: 0,
+            lanczos_step: 1,
+            lanczos_estimator_mode: 0,
+            lanczos_guide_eps: 0.0,
+            lanczos_support_mode: 0,
             nsr_opt_itr_step: 1000,
             // C: bufInt[IdxSROptItrStep] / 10, evaluated before any read.
             nsr_opt_itr_smp: 100,

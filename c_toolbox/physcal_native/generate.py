@@ -21,6 +21,17 @@ as a name inventory (`time-files.txt`), their bodies are not stored.
 import argparse, hashlib, math, os, platform, re, shutil, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+# MPICH of the Dev Container by default; MPIEXEC selects another launcher.
+MPIEXEC = os.environ.get("MPIEXEC", "/opt/mpich/bin/mpiexec")
+# Sources whose hashes go into provenance.txt (those present in the tree).
+# The last five carry the develop behaviours of the first Lanczos step:
+# sampler repair (issp-center-dev/mVMC#162), support audit
+# (issp-center-dev/mVMC#136) and the alpha-failure stop.
+SOURCE_FILES = (
+    "mVMC/vmcmain.c", "mVMC/physcal_lanczos.c", "mVMC/vmcmake.c", "mVMC/vmcmake_fsz.c",
+    "sfmt/SFMT.c", "mVMC/vmcmake_real.c", "mVMC/vmccal.c", "mVMC/average.c",
+    "mVMC/sampler_repair.c", "mVMC/physcal_lanczos2.c",
+)
 
 
 def sha(path):
@@ -62,7 +73,9 @@ def main():
     ap.add_argument("--vmc", required=True)
     ap.add_argument("--vmc-dump", help="probe build (build.sh ... dump); adds native-state/")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--mvmc-commit", default="unknown", help="extern/mVMC-1.4.0 submodule commit (from the host)")
+    ap.add_argument("--mvmc-commit", default="unknown", help="C source submodule commit (from the host)")
+    ap.add_argument("--mvmc-source", default="extern/mVMC-1.4.0",
+                    help="C source tree of the build, relative to the repository root (provenance only)")
     ap.add_argument("--only", nargs="*")
     args = ap.parse_args()
     out_root = os.path.abspath(args.out)
@@ -114,7 +127,7 @@ def main():
                 text = apply_overrides(open(mp).read(), [
                     ("NVMCCalMode", "0"), ("NLanczosMode", "0"), ("NSROptItrStep", "1"), ("NSROptItrSmp", "1")])
                 open(mp, "w").write(text)
-                cmd = ["/opt/mpich/bin/mpiexec", "-n", "1", vmc]
+                cmd = [MPIEXEC, "-n", "1", vmc]
                 if opttrans == "1":
                     cmd.append("-o")
                 cmd += ["namelist.def"]
@@ -151,20 +164,35 @@ def main():
                         open(os.path.join(dest, "inputs", "modpara.def"), "w").write(text)
                     else:
                         open(os.path.join(dest, f"modpara-stage{index}.def"), "w").write(text)
-                cmd = ["/opt/mpich/bin/mpiexec", "-n", str(ranks), binary]
+                cmd = [MPIEXEC, "-n", str(ranks), binary]
                 if opttrans == "1":
                     cmd.append("-o")
                 cmd += ["namelist.def", "zqp_opt.dat"]
                 env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
                 res = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
                 log.append(f"{tag} stage {index} overrides [{stage}] exit {res.returncode}")
+                # Effective settings and support results printed by C develop
+                # (98478590); absent from 1.4.0 output.
+                for line in (res.stdout + res.stderr).splitlines():
+                    if line.startswith("Sampler component repair:") or "power-Lanczos support" in line:
+                        log.append(f"{tag} stage {index} c-report {line.strip()}")
                 if res.returncode != 0:
                     log.append(res.stdout[-2000:] + res.stderr[-2000:])
         work = works["plain"]
+        # Sampler drift logs are written in the working directory, not output/.
+        drift = sorted(e for e in os.listdir(work) if e.startswith("sampler_drift_r"))
+        if drift:
+            os.makedirs(os.path.join(dest, "drift"))
+            for entry in drift:
+                shutil.copy(os.path.join(work, entry), os.path.join(dest, "drift", entry))
         exp = os.path.join(dest, "expected")
         os.makedirs(exp)
         timefiles = []
-        for entry in sorted(os.listdir(os.path.join(work, "output"))):
+        out_dir = os.path.join(work, "output")
+        if not os.path.isdir(out_dir):  # a run rejected before InitFile has no output/
+            log.append("plain output directory absent")
+            os.makedirs(out_dir)
+        for entry in sorted(os.listdir(out_dir)):
             p = os.path.join(work, "output", entry)
             if entry == "zvo_CalcTimer.dat" or entry.startswith("zvo_time_"):
                 timefiles.append(entry)
@@ -178,6 +206,7 @@ def main():
         open(os.path.join(dest, "time-files.txt"), "w").write("\n".join(timefiles) + "\n")
         if "dump" in works:
             # the probe build must reproduce the unmodified build's outputs exactly
+            os.makedirs(os.path.join(works["dump"], "output"), exist_ok=True)
             for entry in sorted(os.listdir(os.path.join(work, "output"))):
                 if entry == "zvo_CalcTimer.dat" or entry.startswith("zvo_time_"):
                     continue
@@ -199,15 +228,21 @@ def main():
             f"zqp_perturb {perturb} class {klass} variant [{variant}]",
             f"vmc.out sha256 {sha(vmc)}",
             f"probe vmc.out sha256 {sha(vmc_dump) if vmc_dump else 'none'}",
-            f"extern/mVMC-1.4.0 commit {args.mvmc_commit}",
-            *[f"source sha256 {rel} {sha(os.path.join(ROOT, 'extern/mVMC-1.4.0/src', rel))}"
-              for rel in ("mVMC/vmcmain.c", "mVMC/physcal_lanczos.c", "mVMC/vmcmake.c", "mVMC/vmcmake_fsz.c", "sfmt/SFMT.c")],
+            f"{args.mvmc_source} commit {args.mvmc_commit}",
+            *[f"source sha256 {rel} {sha(os.path.join(ROOT, args.mvmc_source, 'src', rel))}"
+              for rel in SOURCE_FILES
+              if os.path.isfile(os.path.join(ROOT, args.mvmc_source, "src", rel))],
             f"host {platform.machine()} {platform.platform()}",
             "gcc " + subprocess.run(["gcc", "--version"], capture_output=True, text=True).stdout.splitlines()[0],
-            "mpi one rank, OMP_NUM_THREADS=1, build Release (CMake default flags), unmodified source",
+            f"mpiexec {MPIEXEC}",
+            f"mpi {ranks} rank(s), OMP_NUM_THREADS=1, build Release (CMake default flags), unmodified source",
+            *[f"env {key}={os.environ[key]!r}" if key in os.environ else f"env {key} unset"
+              for key in ("MVMC_SAMPLER_REPAIR", "MVMC_SAMPLER_DRIFT_LOG")],
         ] + log
         open(os.path.join(dest, "provenance.txt"), "w").write("\n".join(prov) + "\n")
-        print(name, "ok" if all("exit 0" in l or "stage" not in l.split(" overrides")[0] for l in log) else "FAILED")
+        exits = [int(m.group(1)) for l in log
+                 for m in [re.match(r"^(?:plain|dump) stage \d+ overrides \[.*\] exit (-?\d+)$", l)] if m]
+        print(name, "ok" if exits and all(code == 0 for code in exits) else "FAILED")
 
 
 if __name__ == "__main__":

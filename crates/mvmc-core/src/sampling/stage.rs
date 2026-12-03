@@ -13,7 +13,9 @@
 //! [`RealPfStage::decide`] is an observational hook with a default that returns the computed
 //! decision; a teacher-forced replay overrides it to follow a reference run.
 
-use crate::pfaffian::calc_m_all_real;
+use crate::pfaffian::{
+    calc_m_all_real, calc_m_all_real_component_info, calc_m_all_real_repair_info,
+};
 use crate::sampling::metropolis::MetropolisDecision;
 use crate::sampling::updates::{
     calculate_new_pf_m2_real_flat, calculate_new_pf_m_two2_real_flat, update_m_all_real_flat,
@@ -49,8 +51,22 @@ pub struct StageTables<'a> {
     pub pool: &'a ThreadedPfaPackWorkspace,
 }
 
+/// Host tables of a single-component rebuild: [`StageTables`] without the Pfaffian vector,
+/// which the sampler repair holds while it rebuilds components (#743).
+pub struct ComponentTables<'a> {
+    /// Slater orbital table `[NQP][2 Nsite][2 Nsite]`.
+    pub slater_elm: &'a SlaterElmFlat<f64>,
+    /// Host inverse table, mVMC convention (`invM = -X^-1`).
+    pub inv_m: &'a mut InvMColMajor<f64>,
+    /// PfaPack workspace of the CPU path.
+    pub pool: &'a ThreadedPfaPackWorkspace,
+}
+
 /// Error of a device stage (the CPU stage never fails).
 pub type StageResult<T> = Result<T, String>;
+
+const REPAIR_UNSUPPORTED: &str =
+    "this Pfaffian stage does not provide the rebuilds of the sampler repair";
 
 /// Backend of the Pfaffian operations of the real normal-mode sampler.
 pub trait RealPfStage {
@@ -125,6 +141,37 @@ pub trait RealPfStage {
     fn decide(&mut self, decision: &MetropolisDecision) -> bool {
         decision.accepted
     }
+
+    /// Whether the stage provides [`Self::recompute_info`] and [`Self::rebuild_component`],
+    /// which the sampler repair (#743) needs. The sampler checks this before its first draw.
+    fn supports_repair(&self) -> bool {
+        false
+    }
+
+    /// [`Self::recompute`] reporting C's `CalculateMAll_real` INFO (0 on success), for the
+    /// sampler repair. On success `t.pf_m` holds the new Pfaffians.
+    fn recompute_info(
+        &mut self,
+        _g: &StageGeom,
+        _t: &mut StageTables<'_>,
+        _ele_idx: &[i64],
+    ) -> StageResult<i32> {
+        Err(REPAIR_UNSUPPORTED.into())
+    }
+
+    /// Rebuild only component `qp` of `ele_idx` from scratch (C `calculateMAll_child_real`):
+    /// inverse plane `qp` and its Pfaffian `pf`. Every other plane, the pad slots and, when the
+    /// factorization fails, `pf` stay unchanged. Returns C's INFO.
+    fn rebuild_component(
+        &mut self,
+        _g: &StageGeom,
+        _t: &mut ComponentTables<'_>,
+        _ele_idx: &[i64],
+        _qp: usize,
+        _pf: &mut f64,
+    ) -> StageResult<i32> {
+        Err(REPAIR_UNSUPPORTED.into())
+    }
 }
 
 /// The in-place CPU kernels (the production path).
@@ -180,6 +227,9 @@ impl RealPfStage for CpuStage {
             g.n_site,
             g.n_elec,
         );
+        // Julia stores the proposal value `-ratio * PfM`; C keeps the update's `PfM * -tmp`
+        // (`pfupdate_real.c:196`). They differ by rounding: a known difference, see
+        // docs/NUMERICAL_COMPARISONS.md "Real accepted hop: stored Pfaffian (#743)".
         t.pf_m.copy_from_slice(pf_new);
         Ok(())
     }
@@ -257,5 +307,52 @@ impl RealPfStage for CpuStage {
             t.pool,
         )
         .is_err())
+    }
+
+    fn supports_repair(&self) -> bool {
+        true
+    }
+
+    fn recompute_info(
+        &mut self,
+        g: &StageGeom,
+        t: &mut StageTables<'_>,
+        ele_idx: &[i64],
+    ) -> StageResult<i32> {
+        calc_m_all_real_repair_info(
+            ele_idx,
+            t.slater_elm,
+            t.inv_m,
+            t.pf_m,
+            g.qp_start,
+            g.qp_end,
+            g.n_site,
+            g.n_elec,
+            t.pool,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn rebuild_component(
+        &mut self,
+        g: &StageGeom,
+        t: &mut ComponentTables<'_>,
+        ele_idx: &[i64],
+        qp: usize,
+        pf: &mut f64,
+    ) -> StageResult<i32> {
+        calc_m_all_real_component_info(
+            ele_idx,
+            t.slater_elm,
+            t.inv_m,
+            pf,
+            qp,
+            g.qp_start,
+            g.qp_end,
+            g.n_site,
+            g.n_elec,
+            t.pool,
+        )
+        .map_err(|error| error.to_string())
     }
 }

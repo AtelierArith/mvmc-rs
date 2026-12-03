@@ -111,9 +111,10 @@ native_lanczos! {
 }
 
 #[test]
-fn lanczos_failure_leaves_every_ls_file_empty_like_c() {
+fn lanczos_failure_leaves_every_ls_file_empty_and_stops_like_c_develop() {
     // C PhysCalLanczos_* returns -1 when CalculateEne fails (negative discriminant)
     // before any fprintf; InitFilePhysCal had already created all zvo_ls_* files.
+    // mVMC develop then stops the run (vmcmain.c:1116-1128, #743); 1.4.0 continued.
     let mut data = mvmc_expert_parsers::ExpertModeData::new();
     data.modpara.nsite = 2;
     data.modpara.lanczos_mode = 2;
@@ -134,7 +135,9 @@ fn lanczos_failure_leaves_every_ls_file_empty_like_c() {
     let out = std::env::temp_dir().join(format!("issue181-lanczos-fail-{}", std::process::id()));
     let _ = fs::remove_dir_all(&out);
     fs::create_dir_all(&out).unwrap();
-    mvmc_core::io::output_phys_data(&data, &state, 0, Some(&out), false).unwrap();
+    let error = mvmc_core::io::output_phys_data(&data, &state, 0, Some(&out), false)
+        .expect_err("develop stops on a failed alpha");
+    assert_eq!(error.to_string(), mvmc_core::io::LANCZOS_ALPHA_FAILURE);
     for file in [
         "zvo_ls_out_007.dat",
         "zvo_ls_qqqq_007.dat",

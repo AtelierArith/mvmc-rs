@@ -27,7 +27,7 @@ use crate::sampling::candidate::{
     make_candidate_hopping_fsz, make_candidate_local_spin_flip_conduction,
     make_candidate_local_spin_flip_localspin, FszHoppingCandidate, UpdateType,
 };
-use crate::sampling::engine::{BlockCtx, HostEngine, SamplingEngine};
+use crate::sampling::engine::{BlockCtx, BlockError, HostEngine, SamplingEngine};
 use crate::sampling::metropolis::{
     metropolis_decision, COMPLEX_FSZ_SAMPLER_ORDER, COMPLEX_SAMPLER_ORDER,
 };
@@ -38,6 +38,7 @@ use crate::sampling::normal_initial::{
 use crate::sampling::projection::{
     init_loc_spn, log_proj_ratio, revert_ele_config, update_ele_config, update_proj_cnt,
 };
+use crate::sampling::repair::{RepairPosition, RepairStop, SamplerRepair};
 use crate::sampling::stage::{CpuStage, RealPfStage, StageGeom, StageTables};
 use crate::state::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 
@@ -167,13 +168,41 @@ pub fn vmc_make_sample_real_staged<const TIMED: bool, R: Reducer + ?Sized, S: Re
     stage: &mut S,
 ) -> Result<SampleStats, NormalInitializationError> {
     let mut engine = HostEngine { stage };
-    vmc_make_sample_real_engine(data, state, rng, timer, reducer, &mut engine)
+    vmc_make_sample_real_engine(
+        data,
+        state,
+        rng,
+        timer,
+        reducer,
+        &mut engine,
+        &mut SamplerRepair::disabled(),
+    )
+}
+
+/// The production real sampler of one PhysCal bin with the run's sampler repair (#743).
+/// `repair` lives for the whole PhysCal run, as C's static `Sr` does; when it is off the
+/// sampler is [`vmc_make_sample_real_with_reducer_timed`].
+pub fn vmc_make_sample_real_repair_timed<const TIMED: bool, R: Reducer + ?Sized>(
+    data: &ExpertModeData,
+    state: &mut VmcOptimizationState,
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+    timer: &mut CTimer<TIMED>,
+    reducer: &R,
+    repair: &mut SamplerRepair,
+) -> Result<SampleStats, NormalInitializationError> {
+    let mut stage = CpuStage;
+    let mut engine = HostEngine { stage: &mut stage };
+    vmc_make_sample_real_engine(data, state, rng, timer, reducer, &mut engine, repair)
 }
 
 /// [`vmc_make_sample_real_staged`] with a pluggable [`SamplingEngine`]: the driver keeps the
 /// loop structure (initialization, burn/restore, block counts, saves, counters) and delegates
 /// the per-block proposal iteration to `engine`. `HostEngine` is the production per-proposal
 /// path; a device engine can select and accept candidates on the accelerator (issue #547).
+///
+/// `repair` is the run's sampler repair (#743). When it is on, the engine must support it,
+/// the walker must own every QP component, and the initial full factorization must succeed
+/// with a finite amplitude; all three are checked before the first proposal.
 pub fn vmc_make_sample_real_engine<
     const TIMED: bool,
     Rng: crate::sampling::rng::SamplingRng,
@@ -186,9 +215,15 @@ pub fn vmc_make_sample_real_engine<
     timer: &mut CTimer<TIMED>,
     reducer: &R,
     engine: &mut E,
+    repair: &mut SamplerRepair,
 ) -> Result<SampleStats, NormalInitializationError> {
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.
     let _hot = crate::threading::hot_scope();
+    if repair.enabled() && !engine.supports_repair() {
+        return Err(NormalInitializationError::Precondition(
+            "the sampling engine does not support the sampler repair".into(),
+        ));
+    }
     timer.start(30);
     // This writes LocSpin workspace before typed preflight; the no-mutation
     // contract on rejection covers electron configuration and RNG, not all state.
@@ -219,6 +254,15 @@ pub fn vmc_make_sample_real_engine<
     let n_ex_path = data.modpara.nex_update_path;
     let i_flg_general = data.i_flg_orbital_general;
     let two_sz = data.modpara.two_sz;
+    // C's repair visits components 0..NQPFull of PfM; the supported path has NSplitSize=1.
+    if repair.enabled() && (qp_start != 0 || qp_end != n_qp_full || repair.n_qp() != n_qp_full) {
+        timer.stop(30);
+        return Err(NormalInitializationError::Precondition(format!(
+            "sampler repair needs every QP component on the walker (owned {qp_start}..{qp_end}, \
+             NQPFull {n_qp_full}, repair {})",
+            repair.n_qp()
+        )));
+    }
 
     let inv_stride = n_size * n_size + 1;
     let geom = StageGeom {
@@ -274,9 +318,9 @@ pub fn vmc_make_sample_real_engine<
                 |info| reducer.sampling_max_info(info),
             )?;
         }
-        // C performs this separate real setup once and ignores numeric INFO.
-        // Invalid Rust/input preconditions are not fabricated native INFO.
-        let _real_info = initialize_real_engine_tables(
+        // C performs this separate real setup once and, without the sampler repair, ignores
+        // numeric INFO. Invalid Rust/input preconditions are not fabricated native INFO.
+        let mut real_info = initialize_real_engine_tables(
             engine,
             &geom,
             &mut StageTables {
@@ -291,6 +335,8 @@ pub fn vmc_make_sample_real_engine<
         )?;
         let mut log_ip = sampling_log_ip_real(&state.slater_matrix.pf_m_real, data, reducer);
         if !log_ip.is_finite() {
+            let before = log_ip;
+            repair.current(RepairPosition::NONE, log_ip, log_ip, "remake-initial");
             make_initial_sample_normal_with_info(
                 &mut tmp_ele_idx,
                 &mut tmp_ele_cfg,
@@ -304,7 +350,7 @@ pub fn vmc_make_sample_real_engine<
                 &pool,
                 |info| reducer.sampling_max_info(info),
             )?;
-            let _real_info = initialize_real_engine_tables(
+            real_info = initialize_real_engine_tables(
                 engine,
                 &geom,
                 &mut StageTables {
@@ -318,12 +364,13 @@ pub fn vmc_make_sample_real_engine<
                 reducer,
             )?;
             log_ip = sampling_log_ip_real(&state.slater_matrix.pf_m_real, data, reducer);
+            repair.current(RepairPosition::NONE, before, log_ip, "check-after-remake");
             burn_flag = false;
         }
-        Ok::<_, NormalInitializationError>(log_ip)
+        Ok::<_, NormalInitializationError>((log_ip, real_info))
     })();
-    let mut log_ip_old = match initialization {
-        Ok(log_ip) => log_ip,
+    let (mut log_ip_old, real_info) = match initialization {
+        Ok(initialized) => initialized,
         Err(error) => {
             // C aborts with the last actual working configuration, not rollback.
             state.electron_config.tmp_ele_idx = tmp_ele_idx;
@@ -335,6 +382,19 @@ pub fn vmc_make_sample_real_engine<
         }
     };
 
+    // C `SamplerRepairRequireCurrent(logIpOld, recomputeInfo, "abort-initial")`: only while
+    // the repair is on.
+    if let Err(failure) = repair.require_current(log_ip_old, real_info, "abort-initial") {
+        state.electron_config.tmp_ele_idx = tmp_ele_idx;
+        state.electron_config.tmp_ele_cfg = tmp_ele_cfg;
+        state.electron_config.tmp_ele_num = tmp_ele_num;
+        state.electron_config.tmp_ele_proj_cnt = tmp_ele_proj_cnt;
+        timer.stop(30);
+        return Err(NormalInitializationError::Repair(RepairStop::Recovery(
+            failure,
+        )));
+    }
+    repair.recompute(&state.slater_matrix.pf_m_real);
     {
         let mut tables = StageTables {
             slater_elm: &state.slater_matrix.slater_elm_real,
@@ -412,10 +472,15 @@ pub fn vmc_make_sample_real_engine<
                 } else {
                     None
                 },
+                repair: &mut *repair,
+                out_step,
             };
             engine
                 .run_block::<TIMED, Rng, R>(&mut ctx, timer, n_in_step)
-                .map_err(NormalInitializationError::Precondition)?;
+                .map_err(|error| match error {
+                    BlockError::Stage(error) => NormalInitializationError::Precondition(error),
+                    BlockError::Repair(stop) => NormalInitializationError::Repair(stop),
+                })?;
         }
 
         // Save samples after warm-up.
@@ -439,6 +504,11 @@ pub fn vmc_make_sample_real_engine<
                     .electron_config
                     .ele_proj_cnt_slice_mut(sample)
                     .copy_from_slice(&tmp_ele_proj_cnt);
+                // C saveEleConfig (develop vmcmake.c:571-572), for the measurement drift.
+                if repair.logging() {
+                    let x = crate::sampling::projection::log_proj_val(&tmp_ele_proj_cnt, data);
+                    repair.save_log_weight(sample, 2.0 * (x + log_ip_old));
+                }
                 saved += 1;
             }
             timer.stop(35);

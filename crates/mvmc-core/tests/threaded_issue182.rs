@@ -1549,6 +1549,11 @@ fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all
             prepared.data.modpara.nvmc_warmup = 2;
             prepared.data.modpara.nvmc_sample = 4;
             prepared.data.modpara.n_data_qty_smp = 2;
+            // Four samples are below the 32 that mVMC develop's first-Lanczos
+            // support audit needs, so strict mode (the default) stops on the
+            // inconclusive result (#743). This matrix compares worker counts,
+            // not physics, so run the audit in warning mode.
+            prepared.data.modpara.lanczos_support_mode = 1;
             if real_fsz {
                 prepared.data.complex_flags = vec![0];
                 for value in &mut prepared.data.slater_params {

@@ -166,7 +166,9 @@ pub struct NormalInitializationInfo {
 }
 
 /// Typed propagation instead of C's process-wide abort or an empty success.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It is the error of the whole real normal sampler, including its blocks.
+#[derive(Debug, Clone, PartialEq)]
 pub enum NormalInitializationError {
     /// Placement cannot satisfy a validated input precondition.
     Placement,
@@ -180,6 +182,8 @@ pub enum NormalInitializationError {
     Coordination(String),
     /// All 101 calls completed; C aborts even if the last INFO is nonpositive.
     RetryLimit(NormalInitializationInfo),
+    /// The sampler repair stopped the run where C aborts (#743).
+    Repair(crate::sampling::repair::RepairStop),
 }
 
 impl std::fmt::Display for NormalInitializationError {
@@ -198,6 +202,7 @@ impl std::fmt::Display for NormalInitializationError {
                 "normal initialization exhausted {} calls (Nsize {}, local INFO {}, comm1 INFO {}); C makeInitialSample: Too many loops; see docs/COMPLEX_UHF.md for the InOrbital initial-orbital workflow",
                 info.attempts, info.n_size, info.local_info, info.comm1_info
             ),
+            Self::Repair(stop) => stop.fmt(f),
         }
     }
 }
