@@ -21,7 +21,7 @@ out=${1:?new scratch directory for gate outputs}
 mkdir -p "$out"
 export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 profile=test-fast
-min_cells=${MVMC_MIN_MPI_GATE_CELLS:-86}
+min_cells=${MVMC_MIN_MPI_GATE_CELLS:-87}
 cargo test --locked -p mvmc-core --features mpi --profile $profile --no-run || exit 2
 target=${CARGO_TARGET_DIR:-target}
 mpiexec=${MPIEXEC:-mpiexec}
@@ -118,6 +118,14 @@ cargo test --locked -p mvmc-cli --features mpi --profile $profile --test issue34
   -- --ignored > "$out/cli-multidef-348.log" 2>&1
 rc=$?
 echo "mvmc-cli issue348_multidef --ignored rc=$rc" | tee -a "$out/cells.txt"
+cells=$((cells + 1))
+[[ $rc -eq 0 ]] || status=1
+
+# MultiDef drift file names (#743): launches mpirun at 3 and 4 ranks itself.
+cargo test --locked -p mvmc-cli --features mpi --profile $profile --test issue743_sampler_drift \
+  -- --ignored > "$out/cli-drift-743.log" 2>&1
+rc=$?
+echo "mvmc-cli issue743_sampler_drift --ignored rc=$rc" | tee -a "$out/cells.txt"
 cells=$((cells + 1))
 [[ $rc -eq 0 ]] || status=1
 

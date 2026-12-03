@@ -326,31 +326,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thread_gather_returns_every_rank_in_rank_order() {
+    fn thread_gather_returns_rank_order_on_the_root_only() {
         let comm = super::ThreadComm::new(3);
-        let rows: Vec<Vec<f64>> = std::thread::scope(|scope| {
+        let rows: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..3)
                 .map(|rank| {
                     let comm = std::sync::Arc::clone(&comm);
                     scope.spawn(move || {
                         let reducer = super::ThreadReducer::new(comm, rank, 0);
                         let local = [rank as f64, -0.0, 10.0 * rank as f64];
-                        crate::reducer::Reducer::gather_f64(&reducer, &local).unwrap()
+                        let first = reducer.gather_f64_to_root(&local).unwrap();
+                        // The buffers serve another collective right after the gather.
+                        let mut sum = [1.0];
+                        reducer.allreduce_sum_f64(&mut sum);
+                        assert_eq!(sum, [3.0]);
+                        // A second, longer gather does not see the first one's rows.
+                        let second = reducer.gather_f64_to_root(&[rank as f64; 5]).unwrap();
+                        (first, second)
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let expected = [0.0, -0.0, 0.0, 1.0, -0.0, 10.0, 2.0, -0.0, 20.0];
-        for gathered in rows {
-            // Copied, not summed: the signs of the zeros survive.
-            assert_eq!(
-                gathered.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                expected
-                    .iter()
-                    .map(|x: &f64| x.to_bits())
-                    .collect::<Vec<_>>()
-            );
+        let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // Copied, not summed: the signs of the zeros survive.
+        assert_eq!(bits(rows[0].0.as_deref().unwrap()), bits(&expected));
+        let second: Vec<f64> = (0..15).map(|index| f64::from(index / 5)).collect();
+        assert_eq!(rows[0].1.as_deref(), Some(&second[..]));
+        for other in &rows[1..] {
+            assert_eq!(*other, (None, None));
         }
     }
 
@@ -495,6 +500,36 @@ impl ThreadComm {
         }
         self.barrier();
     }
+
+    /// Concatenate the ranks' rows in rank order on rank 0; `None` on the others. Only
+    /// rank 0 holds the result. Each rank's staged copy is released as rank 0 reads it.
+    fn gather<T: Clone>(
+        &self,
+        rank: usize,
+        data: &[T],
+        buffers: &CollectiveBuffers<T>,
+    ) -> Option<Vec<T>> {
+        {
+            let mut slot = buffers.contributions[rank]
+                .lock()
+                .expect("contribution lock");
+            slot.clear();
+            slot.extend_from_slice(data);
+        }
+        self.barrier();
+        let gathered = (rank == 0).then(|| {
+            let mut gathered = Vec::with_capacity(data.len() * self.size);
+            for slot in &buffers.contributions {
+                gathered.extend(std::mem::take(
+                    &mut *slot.lock().expect("contribution lock"),
+                ));
+            }
+            gathered
+        });
+        // No rank may stage the next collective before rank 0 has read its slot.
+        self.barrier();
+        gathered
+    }
 }
 
 /// [`Reducer`] over `W` walker threads: the in-process equivalent of an ungrouped
@@ -569,21 +604,8 @@ impl Reducer for ThreadReducer {
         self.group_base + self.rank
     }
 
-    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
-        let n = local.len();
-        let mut rows = vec![0.0; n * self.comm.size];
-        rows[self.rank * n..(self.rank + 1) * n].copy_from_slice(local);
-        if self.comm.size > 1 {
-            // Copy each rank's slot; no arithmetic touches the values.
-            self.comm
-                .collective(self.rank, &mut rows, &self.comm.f64s, |result, all| {
-                    for (rank, contribution) in all.iter().enumerate().skip(1) {
-                        result[rank * n..(rank + 1) * n]
-                            .copy_from_slice(&contribution[rank * n..(rank + 1) * n]);
-                    }
-                });
-        }
-        Ok(rows)
+    fn gather_f64_to_root(&self, local: &[f64]) -> Result<Option<Vec<f64>>, String> {
+        Ok(self.comm.gather(self.rank, local, &self.comm.f64s))
     }
 
     fn broadcast_f64(&self, root: usize, buf: &mut [f64]) -> Result<(), String> {
