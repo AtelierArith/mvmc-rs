@@ -432,6 +432,8 @@ native_scenarios! {
     fsz_two_configurations_match_native_c => "fsz_warm0_sample2",
     fsz_ten_configurations_match_native_c => "fsz_warm0_sample10",
     fsz_fifty_configurations_match_native_c => "fsz_warm10_sample50",
+    // NMPTrans=-4 with QPTransSgn=-1 entries: PhysCal must keep C's APFlag.
+    hubbard_square_antiperiodic_translation_sp_lanczos1_matches_native_c => "hubbard_square_ap_sp_lanczos1",
 }
 
 macro_rules! native_threaded {

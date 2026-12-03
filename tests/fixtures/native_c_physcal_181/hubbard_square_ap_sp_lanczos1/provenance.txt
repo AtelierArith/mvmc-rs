@@ -1,0 +1,22 @@
+scenario hubbard_square_ap_sp_lanczos1
+source tests/fixtures/native_c_physcal_181/_sources/hubbard_square_ap_sp
+rust_mode real opttrans_flag 0
+stages NVMCSample=100,NVMCWarmUp=10,NDataQtySmp=1,RndSeed=1
+zqp_perturb 0 class compare variant []
+vmc.out sha256 5be979fe9c1e35f45fd9ad471a4dc1231b80734716f791ccf3e1413078e25f75
+probe vmc.out sha256 a902a0f340204d5a22d120d6d77a5c2baabcbc319f4a055e97865a56f490a1c6
+extern/mVMC-1.4.0 commit e83aa6cb1e37bfc4876848787ed2f61721a7e972
+source sha256 mVMC/vmcmain.c da14885da14fd5b98feb27f7c53efd6fa229a4a33d27c30fe44848e6514394f0
+source sha256 mVMC/physcal_lanczos.c d0f537e49c25af59140d8a00f1b2532df243f6cc5657f96d41b1f74d44aced15
+source sha256 mVMC/vmcmake.c a9518a622b4c170e0f0d6bca98270425a0042ccbe1c1deb1106c8bbec0a28fc9
+source sha256 mVMC/vmcmake_fsz.c f6322ed48eb186c097074ea9287906fcf58129a44d91b932d0a6750ea9daba66
+source sha256 sfmt/SFMT.c b61f0f0239193fd4c06f2879e6e8452225bec45b3bca426902c244fd31ad4e3a
+host x86_64 Linux-6.12.76-linuxkit-x86_64-with-glibc2.39
+gcc gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+mpi one rank, OMP_NUM_THREADS=1, build Release (CMake default flags), unmodified source
+plain stage 0 overrides [NVMCSample=100,NVMCWarmUp=10,NDataQtySmp=1,RndSeed=1] exit 0
+dump stage 0 overrides [NVMCSample=100,NVMCWarmUp=10,NDataQtySmp=1,RndSeed=1] exit 0
+probe output identical zvo_ls_out_001.dat True
+probe output identical zvo_ls_qqqq_001.dat True
+probe output identical zvo_out_001.dat True
+probe output identical zvo_var_001.dat True
