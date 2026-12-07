@@ -320,6 +320,139 @@ fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_
 }
 
 #[cfg(test)]
+mod support_audit_tests {
+    use super::audit_support_rows;
+    use crate::lanczos_support::{
+        analyze_support, record_support_sample_real, support_failure_message, SupportDiagnostic,
+        SupportMode, SupportSample, SupportStatus,
+    };
+    use crate::multichain::{ThreadComm, ThreadReducer};
+    use crate::reducer::SingleProcessReducer;
+    use std::sync::Mutex;
+
+    const RANKS: usize = 3;
+
+    /// 16 rows per rank, different on every rank: a rank alone has too few samples
+    /// (inconclusive), and the block errors depend on the rank order.
+    fn rows(rank: usize, mismatch: bool) -> Vec<SupportSample> {
+        (0..16)
+            .map(|index| {
+                let h1 = 1.0 + rank as f64 + 0.125 * index as f64;
+                let h2 = h1 * h1 + if mismatch { 4.0 } else { 0.0 };
+                record_support_sample_real(&[1.0, h1, h2], 1.0).unwrap()
+            })
+            .collect()
+    }
+
+    fn all_rows(mismatch: bool) -> Vec<SupportSample> {
+        (0..RANKS).flat_map(|rank| rows(rank, mismatch)).collect()
+    }
+
+    /// Per-rank results and the diagnostics the write callback received, by rank.
+    #[allow(clippy::type_complexity)]
+    fn audit(
+        mismatch: bool,
+        mode: SupportMode,
+        write: Result<(), String>,
+    ) -> (Vec<Result<(), String>>, Vec<(usize, SupportDiagnostic)>) {
+        let comm = ThreadComm::new(RANKS);
+        let written = Mutex::new(Vec::new());
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..RANKS)
+                .map(|rank| {
+                    let reducer = ThreadReducer::new(comm.clone(), rank, 0);
+                    let (written, write) = (&written, write.clone());
+                    scope.spawn(move || {
+                        audit_support_rows(&rows(rank, mismatch), false, mode, &reducer, |d| {
+                            written.lock().unwrap().push((rank, *d));
+                            write
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        (results, written.into_inner().unwrap())
+    }
+
+    /// Bitwise through the printed form, which keeps the NaN third anchor comparable.
+    fn same(a: &SupportDiagnostic, b: &SupportDiagnostic) -> bool {
+        format!("{a:?}") == format!("{b:?}")
+    }
+
+    #[test]
+    fn only_the_root_analyzes_the_rows_of_every_rank_in_rank_order() {
+        let expected = analyze_support(&all_rows(false), false);
+        assert_eq!(expected.status, SupportStatus::Pass);
+        assert_eq!(expected.sample_count, 16 * RANKS);
+        let (results, written) = audit(false, SupportMode::Strict, Ok(()));
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, 0);
+        assert!(same(&written[0].1, &expected), "{:?}", written[0].1);
+    }
+
+    #[test]
+    fn strict_mismatch_stops_every_rank_with_c_message_on_the_root() {
+        let expected = analyze_support(&all_rows(true), false);
+        assert_eq!(expected.status, SupportStatus::Mismatch);
+        let (results, _) = audit(true, SupportMode::Strict, Ok(()));
+        assert_eq!(
+            results[0],
+            Err(support_failure_message(SupportMode::Strict, &expected))
+        );
+        for other in &results[1..] {
+            assert_eq!(
+                other.as_ref().unwrap_err(),
+                "Error: power-Lanczos support mismatch on the root rank."
+            );
+        }
+        let (results, written) = audit(true, SupportMode::Experimental, Ok(()));
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(written.len(), 1);
+    }
+
+    #[test]
+    fn failed_write_on_the_root_is_invalid_on_every_rank() {
+        let (results, _) = audit(false, SupportMode::Strict, Err("no space".into()));
+        let expected = SupportDiagnostic {
+            status: SupportStatus::Invalid,
+            ..analyze_support(&all_rows(false), false)
+        };
+        assert_eq!(
+            results[0],
+            Err(support_failure_message(SupportMode::Strict, &expected))
+        );
+        for other in &results[1..] {
+            assert_eq!(
+                other.as_ref().unwrap_err(),
+                "Error: power-Lanczos support invalid on the root rank."
+            );
+        }
+    }
+
+    #[test]
+    fn one_rank_audits_its_own_rows() {
+        let rows = all_rows(true);
+        let expected = analyze_support(&rows, false);
+        let result = audit_support_rows(
+            &rows,
+            false,
+            SupportMode::Strict,
+            &SingleProcessReducer,
+            |d| {
+                assert!(same(d, &expected));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err(support_failure_message(SupportMode::Strict, &expected))
+        );
+    }
+}
+
+#[cfg(test)]
 mod physcal_normalization_literal_tests {
     use super::*;
     fn close(actual: f64, expected: f64) {
@@ -1211,6 +1344,11 @@ pub fn vmc_phys_cal_in_place_with_options_timed<
 /// and `records` in order. C writes it in its working directory, outside `output/`; Rust
 /// writes it in the parent of the output directory, which is that place when C runs in the
 /// input directory. Without an output directory nothing is written.
+///
+/// In MultiDef mode (`-m N`) the names equal C's, but the place differs on the ranks that
+/// do not lead a group: C changes directory on the leaders only, so their files stay in the
+/// launch directory, while Rust writes every file in its group's directory (see
+/// [`crate::multidef::change_directory`]).
 fn write_sampler_drift(
     records: &[crate::sampling::repair::DriftRecord],
     output_dir: Option<&std::path::Path>,
@@ -1252,11 +1390,11 @@ fn calc_m_all_c_info(error: &crate::pfaffian::CalcMAllError) -> i32 {
 /// C `CheckPowerLanczosSupport` (develop average.c:41-130) for PhysCal bin `bin` (#743).
 ///
 /// A sample whose row could not be recorded stops every rank, as C's `MPI_Abort` at that
-/// sample does. Every rank gathers the rows of the definition group in rank order and
-/// analyzes them (C analyzes on rank 0 and broadcasts the status; the data are the same).
-/// The output root writes `zvo_ls_support_NNN.dat`; a failed write makes the result
-/// invalid, as in C. In strict mode (`NLanczosSupportMode=0`) any result other than pass
-/// stops every rank with C's message; in experimental mode the root prints it as a warning.
+/// sample does. As in C, only the root of the definition group gathers the rows (in rank
+/// order), analyzes them and writes `zvo_ls_support_NNN.dat`, and it broadcasts the status;
+/// a failed write makes the result invalid. In strict mode (`NLanczosSupportMode=0`) any
+/// result other than pass stops every rank, with C's message on the root; in experimental
+/// mode the root prints it as a warning.
 fn check_lanczos_support<R: Reducer + ?Sized>(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
@@ -1264,10 +1402,7 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
     output_dir: Option<&std::path::Path>,
     reducer: &R,
 ) -> Result<(), String> {
-    use crate::lanczos_support::{
-        analyze_support, format_support_diagnostic, support_failure_message, SupportMode,
-        SupportSample, SupportStatus, SUPPORT_SAMPLE_WIDTH,
-    };
+    use crate::lanczos_support::{format_support_diagnostic, SupportMode};
     let mode = SupportMode::from_modpara(data.modpara.lanczos_support_mode).ok_or_else(|| {
         format!(
             "NLanczosSupportMode must be 0 or 1; got {}",
@@ -1288,46 +1423,97 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
         return Err(sample_error
             .unwrap_or_else(|| "power-Lanczos support sample failure on another rank".into()));
     }
-    let local: Vec<f64> = phys.lanczos_support.iter().flatten().copied().collect();
-    let gathered = reducer.gather_f64(&local)?;
-    // Index slicing rather than `as_chunks` (Rust 1.88), for the 1.82 MSRV.
-    let rows: Vec<SupportSample> = (0..gathered.len() / SUPPORT_SAMPLE_WIDTH)
-        .map(|row| {
-            gathered[row * SUPPORT_SAMPLE_WIDTH..(row + 1) * SUPPORT_SAMPLE_WIDTH]
-                .try_into()
-                .expect("row width")
-        })
-        .collect();
     // `NLanczosStep == 2` compares the third anchor; validation admits only step 1.
-    let mut diagnostic = analyze_support(&rows, data.modpara.lanczos_step == 2);
-    let write_error = match output_dir {
-        Some(dir) if reducer.is_output_root() => crate::io::output_lanczos_support(
-            data,
-            bin,
-            dir,
-            &format_support_diagnostic(data.modpara.lanczos_step, mode, &diagnostic),
-        )
-        .err(),
-        _ => None,
+    let third_anchor = data.modpara.lanczos_step == 2;
+    audit_support_rows(
+        &phys.lanczos_support,
+        third_anchor,
+        mode,
+        reducer,
+        |diagnostic| match output_dir {
+            Some(dir) if reducer.is_output_root() => crate::io::output_lanczos_support(
+                data,
+                bin,
+                dir,
+                &format_support_diagnostic(data.modpara.lanczos_step, mode, diagnostic),
+            )
+            .map_err(|error| error.to_string()),
+            _ => Ok(()),
+        },
+    )
+}
+
+/// The collective part of [`check_lanczos_support`]: the root of the definition group
+/// gathers the ranks' rows in rank order, analyzes them, calls `write` and broadcasts the
+/// status. The other ranks hold their own rows only.
+fn audit_support_rows<R: Reducer + ?Sized>(
+    local: &[crate::lanczos_support::SupportSample],
+    third_anchor: bool,
+    mode: crate::lanczos_support::SupportMode,
+    reducer: &R,
+    write: impl FnOnce(&crate::lanczos_support::SupportDiagnostic) -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::lanczos_support::{
+        analyze_support, support_failure_message, SupportDiagnostic, SupportMode, SupportSample,
+        SupportStatus, SUPPORT_SAMPLE_WIDTH,
     };
-    if reducer.any_failure(write_error.is_some()) {
-        if let Some(error) = write_error {
-            eprintln!("Error: power-Lanczos support diagnostic output failed: {error}.");
-        }
-        diagnostic.status = SupportStatus::Invalid;
-    }
-    if diagnostic.status != SupportStatus::Pass {
-        let message = support_failure_message(mode, &diagnostic);
-        match mode {
-            SupportMode::Strict => return Err(message),
-            SupportMode::Experimental => {
-                if reducer.is_output_root() {
-                    eprintln!("{message}");
-                }
+    let diagnostic: Option<SupportDiagnostic> =
+        if reducer.world_size() == 1 && reducer.reduction_size() == 1 {
+            // C analyzes the recorded rows in place on one rank.
+            Some(analyze_support(local, third_anchor))
+        } else {
+            reducer
+                .gather_f64_to_root(local.as_flattened())?
+                .map(|values| {
+                    // Index slicing rather than `as_chunks` (Rust 1.88), for the 1.82 MSRV.
+                    let rows = (0..values.len() / SUPPORT_SAMPLE_WIDTH).map(|row| {
+                        let start = row * SUPPORT_SAMPLE_WIDTH;
+                        <&SupportSample>::try_from(&values[start..start + SUPPORT_SAMPLE_WIDTH])
+                            .expect("row width")
+                    });
+                    analyze_support(rows, third_anchor)
+                })
+        };
+    let mut status = SupportStatus::Invalid;
+    if let Some(diagnostic) = &diagnostic {
+        status = match write(diagnostic) {
+            Ok(()) => diagnostic.status,
+            Err(error) => {
+                eprintln!("Error: power-Lanczos support diagnostic output failed: {error}.");
+                SupportStatus::Invalid
             }
+        };
+    }
+    let mut code = [i64::from(status.c_code())];
+    reducer.broadcast_i64(0, &mut code)?;
+    let status = SupportStatus::from_c_code(code[0])
+        .ok_or_else(|| format!("invalid power-Lanczos support status {}", code[0]))?;
+    if status == SupportStatus::Pass {
+        return Ok(());
+    }
+    let message = diagnostic.map(|diagnostic| {
+        support_failure_message(
+            mode,
+            &SupportDiagnostic {
+                status,
+                ..diagnostic
+            },
+        )
+    });
+    match (mode, message) {
+        (SupportMode::Strict, Some(message)) => Err(message),
+        // The values of C's message are on the root only.
+        (SupportMode::Strict, None) => Err(format!(
+            "Error: power-Lanczos support {} on the root rank.",
+            status.name()
+        )),
+        (SupportMode::Experimental, message) => {
+            if let Some(message) = message {
+                eprintln!("{message}");
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 fn average_physcal_rank_contributions<R: Reducer + ?Sized>(

@@ -217,7 +217,7 @@ Rust はこのステップを厳密な何もしない処理として飛ばしま
 > - C: `OutputOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:94`
 > - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1181`
 > - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1160`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1512`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1936`
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:561`
 > - 整合性: ウィンドウは `step >= NSROptItrStep - NSROptItrSmp` です。Rust は `NSROptItrSmp > NSROptItrStep` を事前に拒否します("nsteps must be >= nsmp; C leaves oversized-window rows unwritten"、`validate_optimization_window`、`run.rs:1306`)。標準偏差の式は、どちらも `creal(data*conj(data))` の `sqrt(var/(n-1))` です。コマンドラインの `--nsteps`/`--nsmp` による上書きは、ウィンドウについて `NSROptItrStep`/`NSROptItrSmp` を変更します。

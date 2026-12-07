@@ -33,5 +33,30 @@ fn issue179_collectives() {
         let mut once = [1_i64];
         reducer.allreduce_sum_i64(&mut once);
         assert_eq!(once, [n as i64]);
+        // Root-only gather in rank order (#743). The second length makes the gather run
+        // in more than one block (2^20 received values) with a partial last block.
+        for length in [0_usize, 3, 700_001] {
+            let local: Vec<f64> = (0..length).map(|i| (rank * length + i) as f64).collect();
+            let gathered = reducer.gather_f64_to_root(&local).unwrap();
+            if rank == 0 {
+                let gathered = gathered.expect("root has the rows");
+                assert_eq!(gathered.len(), n * length);
+                assert!(gathered.iter().enumerate().all(|(i, &v)| v == i as f64));
+            } else {
+                assert!(gathered.is_none());
+            }
+        }
+        // Copied, not summed: the sign of a zero survives.
+        if let Some(zeros) = reducer.gather_f64_to_root(&[-0.0]).unwrap() {
+            assert!(zeros.iter().all(|v| v.to_bits() == (-0.0_f64).to_bits()));
+        }
+        assert_eq!(reducer.world_rank(), rank);
     }
+    // A MultiDef group keeps C's MPI_COMM_WORLD rank (#743); its own ranks restart at 0.
+    let half = world.split_multi_def(2).unwrap();
+    let half_group = half.split_groups(1).unwrap();
+    for reducer in [&half as &dyn Reducer, &half_group as &dyn Reducer] {
+        assert_eq!(reducer.world_rank(), world.rank());
+    }
+    assert_eq!(half.rank(), world.rank() % (world.world_size() / 2));
 }

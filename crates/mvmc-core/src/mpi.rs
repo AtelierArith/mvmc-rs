@@ -18,26 +18,60 @@ use crate::reducer::Reducer;
 /// same boundary is required for QQQQ/Green buffers on larger systems.
 const MPI_REDUCTION_CHUNK_LEN: usize = 1 << 20;
 
-/// `MPI_Allgather` of equal-length rows in rank order. Every rank must pass the same
-/// length; MPI counts are `int`, so the gathered length must fit.
-fn all_gather_f64(
+/// `MPI_Gather` of equal-length rows to rank 0 of `comm`, in rank order: `Some` on rank 0,
+/// `None` elsewhere. Every rank must pass the same length.
+///
+/// Only rank 0 holds the gathered rows. The gather runs in blocks of at most
+/// [`MPI_REDUCTION_CHUNK_LEN`] received values (one value per rank on a larger world), so
+/// the total length is not limited by MPI's `int` counts. A failed allocation on rank 0
+/// fails every rank, before any rank enters the gather.
+fn gather_f64_to_root(
     comm: &::mpi::topology::SimpleCommunicator,
     local: &[f64],
-) -> Result<Vec<f64>, String> {
+) -> Result<Option<Vec<f64>>, String> {
     let size = comm.size() as usize;
-    let total = local
-        .len()
-        .checked_mul(size)
-        .filter(|&total| i32::try_from(total).is_ok())
-        .ok_or_else(|| {
-            format!(
-                "MPI gather of {} rows x {size} ranks is too large",
-                local.len()
-            )
-        })?;
-    let mut out = vec![0.0; total];
-    comm.all_gather_into(local, &mut out[..]);
-    Ok(out)
+    let length = local.len();
+    let root = comm.process_at_rank(0);
+    let is_root = comm.rank() == 0;
+    let mut gathered: Vec<f64> = Vec::new();
+    let mut failed = 0_i32;
+    if is_root {
+        let reserved = length
+            .checked_mul(size)
+            .is_some_and(|total| gathered.try_reserve_exact(total).is_ok());
+        failed = i32::from(!reserved);
+    }
+    root.broadcast_into(&mut failed);
+    if failed != 0 {
+        return Err(format!(
+            "failed to allocate the MPI gather buffer of {length} values x {size} ranks"
+        ));
+    }
+    if is_root {
+        gathered.resize(length * size, 0.0);
+    }
+    let block = (MPI_REDUCTION_CHUNK_LEN / size).max(1);
+    for (index, chunk) in local.chunks(block).enumerate() {
+        if !is_root {
+            root.gather_into(chunk);
+            continue;
+        }
+        let mut received = vec![0.0; chunk.len() * size];
+        root.gather_into_root(chunk, &mut received[..]);
+        for (rank, values) in received.chunks_exact(chunk.len()).enumerate() {
+            let start = rank * length + index * block;
+            gathered[start..start + values.len()].copy_from_slice(values);
+        }
+    }
+    Ok(is_root.then_some(gathered))
+}
+
+/// Rank of this process in `MPI_COMM_WORLD`, whichever communicator a context uses.
+fn process_rank() -> usize {
+    ::mpi::topology::SimpleCommunicator::world()
+        .rank()
+        .try_into()
+        .expect("MPI rank is nonnegative")
 }
 
 /// An initialized MPI world and its root-owned lifecycle token.
@@ -357,8 +391,13 @@ impl Reducer for MpiContext {
         Self::broadcast_i64(self, root, values)
     }
 
-    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
-        all_gather_f64(&self.world, local)
+    fn gather_f64_to_root(&self, local: &[f64]) -> Result<Option<Vec<f64>>, String> {
+        gather_f64_to_root(&self.world, local)
+    }
+
+    fn world_rank(&self) -> usize {
+        // Not `rank()`: `world` is the group communicator after `split_multi_def`.
+        process_rank()
     }
 
     fn broadcast_c64(&self, root: usize, values: &mut [Complex64]) {
@@ -516,16 +555,15 @@ impl Reducer for MpiGroupContext {
         }
     }
 
-    fn gather_f64(&self, local: &[f64]) -> Result<Vec<f64>, String> {
+    fn gather_f64_to_root(&self, local: &[f64]) -> Result<Option<Vec<f64>>, String> {
         // comm0, like the seed and switch broadcasts below.
-        all_gather_f64(&self.global_communicator, local)
+        gather_f64_to_root(&self.global_communicator, local)
     }
 
     fn world_rank(&self) -> usize {
-        self.global_communicator
-            .rank()
-            .try_into()
-            .expect("MPI rank is nonnegative")
+        // Not the comm0 rank: comm0 is a MultiDef group's communicator after
+        // `split_multi_def`.
+        process_rank()
     }
 
     fn broadcast_i64(&self, root: usize, values: &mut [i64]) -> Result<(), String> {
