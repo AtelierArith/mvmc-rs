@@ -656,12 +656,12 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
     // FSZ accumulates both component columns before multiplying by inv(ip).
     // Rotating the normalized column later changes signed zeros.
     let inv_ip = crate::julia_complex::reciprocal(ip);
+    let qp_orbital = scratch.qp_orbital.as_ref().unwrap().host_data().unwrap();
     for orb in 0..n_slater {
         let mut real = Complex64::new(0.0, 0.0);
         let mut imag = Complex64::new(0.0, 0.0);
         for (qp, &weight) in weights.qp_full_weight.iter().take(n_qp_full).enumerate() {
-            let tmp = weight
-                * scratch.qp_orbital.as_ref().unwrap().host_data().unwrap()[qp * n_slater + orb];
+            let tmp = weight * qp_orbital[qp * n_slater + orb];
             real += tmp;
             imag += Complex64::new(-tmp.im, tmp.re);
         }

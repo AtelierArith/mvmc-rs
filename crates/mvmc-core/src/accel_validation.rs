@@ -718,7 +718,7 @@ impl BenchMetadata {
                 std::env::consts::ARCH
             ),
             rustc: env!("MVMC_RS_RUSTC_VERSION").to_string(),
-            tenferro: "0.7.1".to_string(),
+            tenferro: env!("MVMC_RS_TENFERRO_VERSION").to_string(),
             provider: provider.to_string(),
             threads: format!(
                 "RAYON_NUM_THREADS={} OPENBLAS_NUM_THREADS={} OMP_NUM_THREADS={}",

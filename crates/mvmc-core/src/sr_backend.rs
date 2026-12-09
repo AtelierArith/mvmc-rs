@@ -40,7 +40,7 @@ use num_complex::Complex64;
 use tenferro_ad::{EagerRuntime, EagerTensor};
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::EagerSessionLinalgExt;
-use tenferro_tensor::{DotGeneralConfig, Tensor};
+use tenferro_tensor::{DotGeneralConfig, Tensor, TypedTensor};
 
 use crate::stage_backend::{centered, SrSg, StageError};
 
@@ -825,7 +825,16 @@ impl EagerTransfer {
         let typed = host
             .into_typed::<f64>()
             .map_err(|_| err("expected an F64 tensor"))?;
-        Ok(typed.host_data().map_err(err)?.to_vec())
+        into_host_vec(typed)
+    }
+}
+
+/// Take the host vector out of a downloaded tensor, copying only when the tensor cannot
+/// hand its buffer over (a non-compact view).
+fn into_host_vec<T: Clone + 'static>(typed: TypedTensor<T>) -> Result<Vec<T>, StageError> {
+    match typed.into_host_vec() {
+        Ok(data) => Ok(data),
+        Err(failure) => Ok(failure.into_parts().0.host_data().map_err(err)?.to_vec()),
     }
 }
 
@@ -983,7 +992,7 @@ impl SrStages for TenferroSr {
         let typed = host
             .into_typed::<Complex64>()
             .map_err(|_| err("expected a C64 tensor"))?;
-        Ok(typed.host_data().map_err(err)?.to_vec())
+        into_host_vec(typed)
     }
 
     fn assemble_s_g(
@@ -1007,22 +1016,12 @@ impl SrStages for TenferroSr {
             mean[sj] = input.oo.at(pj + input.offset);
             ho_sub[sj] = input.ho.at(pj + input.offset);
         }
-        // Diagonal regularization as a weight matrix W = 1 + delta I (off-diagonal exactly 1,
-        // diagonal `1.0 + sta_del` as in C).
-        let mut weight = vec![1.0; n * n];
-        for i in 0..n {
-            weight[i + i * n] = 1.0 + input.sta_del;
-        }
         let oo = self.upload_real(vec![n, n], oo_sub)?;
-        let w = self.upload_real(vec![n, n], weight)?;
         // m m^T as [n,1] x [1,n] contracting the unit axis: one exact product per entry.
         let m_col = self.upload_real(vec![n, 1], mean.clone())?;
         let m_row = self.upload_real(vec![1, n], mean.clone())?;
         let outer = self.io.run(|s| s.dot_general(&m_col, &m_row, dot(1, 0)))?;
-        let s_t = self.io.run(|s| {
-            let diff = s.sub(&oo, &outer)?;
-            s.mul(&diff, &w)
-        })?;
+        let s_t = self.io.run(|s| s.sub(&oo, &outer))?;
         // g = -2 dt (ho - ho_0 m); each elementwise step is one correctly rounded IEEE
         // operation in the same order as the C expression. Scalars are uploaded as constant
         // vectors: tenferro never creates device tensors implicitly, and a host scalar
@@ -1037,6 +1036,13 @@ impl SrStages for TenferroSr {
             s.mul(&diff, &coef)
         })?;
         s[..n * n].copy_from_slice(&self.download_f64(&s_t)?);
+        // Diagonal regularization as in C: the diagonal of `oo - m m^T` times `1.0 + sta_del`.
+        // The off-diagonal factor is exactly 1, so only the diagonal is multiplied; this is the
+        // same single IEEE product per diagonal entry as the former weight-matrix `mul`.
+        let diag_weight = 1.0 + input.sta_del;
+        for i in 0..n {
+            s[i + i * n] *= diag_weight;
+        }
         g[..n].copy_from_slice(&self.download_f64(&g_t)?);
         Ok(())
     }
