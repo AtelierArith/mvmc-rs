@@ -468,8 +468,8 @@ fn qp_weighted_orbital_sum_einsum(
     backend: &mut tenferro_cpu::CpuEngine,
     weights: &tenferro_tensor::TypedTensor<Complex64>,
     buffer: &tenferro_tensor::TypedTensor<Complex64>,
-) -> tenferro_einsum::Result<tenferro_tensor::TypedTensor<Complex64>> {
-    use tenferro_einsum::TypedTensorEinsumExt;
+) -> tenferro_tensor::Result<tenferro_tensor::TypedTensor<Complex64>> {
+    use tenferro_einsum::EinsumOps;
 
     [buffer, weights].einsum("oq,q->o", backend)
 }
