@@ -1,0 +1,89 @@
+# Memory-layout inventory (issue #754)
+
+This is the inventory step of #754 ("Store every dense numeric array column-major"). It
+lists every buffer with a two-dimensional or higher meaning, its current memory layout and
+its consumers, so that the conversion steps of #754 have a checked-in starting point.
+
+- Snapshot: `main` at `d3806087` (2026-12-09).
+- Method: static reading. A row's layout was decided from the indexing expression in the
+  code, not from the comment next to it. Rows are keyed by path and type or function name,
+  because line numbers go stale.
+- Searches used (no `rg` on the inventory host):
+  - `grep -rniE "row[- ]major|col(umn)?[- ]major|InputLayout::|transpose"` over `crates/`,
+    `gpu/mvmc-gpu-cuda/src` and `gpu/tenferro-ext/src`;
+  - two-index arithmetic, `grep -rnoE "\[[a-z_.0-9]+ \* [a-z_.0-9()]+ \+ [a-z_.0-9]+\]"` and
+    the `a + b * n` form, over `crates/` (tests and examples excluded);
+  - `ndarray` (`Array2`, `Array3`): no production use.
+
+Naming: "row-major `(r, c)`" means element `(r, c)` of an `R x C` matrix sits at `r * C + c`;
+"column-major" means it sits at `r + c * R`. "C order" elsewhere in this repository is the
+operation order of C mVMC, not a memory layout.
+
+## 1. Row-major dense numeric storage (conversion targets)
+
+| Path | Object | Layout today | Consumers / notes |
+|---|---|---|---|
+| `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` (`slater_elm`, `slater_elm_real`) | row-major `[QP][ri+si*Nsite][rj+sj*Nsite]`, index `(qp * n_site2 + row) * n_site2 + col` | `slater_update.rs` (`plane[rsi * n_site2 + rsj]`), `pfaffian.rs` (`calculate_m_all`: reads a row, writes `inv_m`), `sampling/updates.rs` (`slt_vec` rows). Wraps a column-major tenferro host tensor, so the row-major meaning is a newtype convention on top of column-major storage. |
+| `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor`; the two names differ by a transpose, which skew symmetry turns into a sign. The module doc of `updates.rs` still describes a separate "no-pad row-major flat layout"; the active path passes the padded plane window. |
+| `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse `inv` (`[nsize][nsize]`, no pad) and the small skew matrix `mat` | row-major: `inv[msi * nsize + msj]`, `mat[n2 * k + l]` | handed to column-major `DSKPFA`, which sees the transpose (documented as C's own convention). |
+| `crates/mvmc-core/src/pfaffian.rs` | faer rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `InputLayout::RowMajor`; the strict lower triangle then represents `-A`, fixed with `Pf(-A) = (-1)^(n/2) Pf(A)` | `crates/pfapack/src/faer_pfaffian.rs` (`InputLayout::RowMajor => MatRef::from_row_major_slice`). Removing this is an acceptance criterion of #754. |
+| `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | row-major per translation: `[trans][msi * n_size + msj]` | `slater_derivative.rs` (derivative loops), `measurement_backend.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
+| `crates/mvmc-core/src/state.rs` | `DirectProjectionTables::jastrow` | row-major `n_site * n_site` (`jast[a * n_site + b]`) | real Transfer path. Symmetric, so the layout does not change values. |
+| `crates/mvmc-core/src/sampling/projection.rs` | Jastrow index table `jast` | row-major `jast[a * n_site + b]` | projection counts. Symmetric index table. |
+| `crates/mvmc-uhf/src/hf.rs`, `lib.rs`, `linalg.rs` | UHF `2*Nsite` square matrices (`g`, `ham`, eigenvectors) and the `zgemm` wrappers | row-major `m[row * n2 + col]` | `linalg.rs` swaps arguments / transpose flags to call column-major BLAS. |
+| `crates/mvmc-uhf/src/definition.rs` | `OrbitalIdx`, `OrbitalSgn` (`2*Nsite` square) | row-major | UHF output of the orbital parameters. |
+| `crates/mvmc-uhf/src/output.rs` | eigenvector output (`transpose_vectors`) | explicit transpose on output | I/O boundary; keeps the C file format. |
+| `crates/mvmc-core/src/accel_validation.rs` | `pair_index` | row-major upper-triangle order `i * l - i(i+1)/2 + (j-i-1)` | validation only. |
+
+## 2. Nested (`Vec<Vec<_>>`) index tables
+
+These are not flat buffers; their outer index is the row. #754 converts them last.
+
+| Path | Object | Layout today |
+|---|---|---|
+| `crates/mvmc-expert-parsers/src/types.rs` | `jastrow_idx: Vec<Vec<i64>>` (`JastrowIdx[ri][rj]`) | nested, row first (symmetric) |
+| `crates/mvmc-expert-parsers/src/types.rs` | `orbital_idx_matrix: Option<Vec<Vec<i64>>>` (`OrbitalIdx[ri][rj]`) | nested, row first |
+
+## 3. Already column-major (trailing batch)
+
+| Path | Object | Layout |
+|---|---|---|
+| `crates/mvmc-core/src/state.rs` | `InvMColMajor<T>` (`inv_m`, `inv_m_real`) | column-major `[QP][mi+si*Ne][mj+sj*Ne]` plus one pad slot per QP; `qp * (n_size^2 + 1) + row + col * n_size` |
+| `crates/mvmc-core/src/state.rs` | `SamplingWorkspace::{inv_m_real_temp, inv_m_temp}` | `[n_size, n_size, n_qp_full]`; the sampler copies its planes into the row-major flat `inv` above |
+| `crates/mvmc-core/src/state.rs` | `ElectronConfiguration::{ele_idx, ele_cfg, ele_num, ele_spn, ele_proj_cnt}` (and `burn_*`) | `[sample][mi + si * n_elec]`, `[sample][ri + si * n_site]`, `[sample][proj]`: column-major `[n, 2, n_sample]` / `[n_proj, n_sample]` with the walker axis trailing. The doc comment of `vmc_make_sample_real` (`sampling/driver.rs`) and #754 call this "row-major, walker-major"; the indexing is already the trailing-batch column-major layout. |
+| `crates/mvmc-core/src/sampling/initial.rs`, `sampling/projection.rs`, `observables/green_measurements.rs` | per-walker views of the buffers above | `ele_idx[mi + si * n_elec]`, `ele_cfg[ri + si * n_site]`, `ele_num[r + s * n_site]` |
+| `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_o_store, sr_opt_o_store_real}` | column-major `[component, sample]` (`o[i + sample * n]`) |
+| `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_oo, sr_opt_oo_real}` | column-major with leading dimension `lda` (`sr_opt_oo[col * lda + row]`, `sr.rs` tests). `observables.rs` fills the complex one from the column-major Gram with an explicit transpose loop (`sr_opt_oo[i * size_2 + j] = gram[i + j * size_2]`), i.e. it stores `G^T` (`= conj(G)` for the Hermitian Gram). |
+| `crates/mvmc-core/src/slater_derivative.rs` | `qp_orbital_real` / `qp_orbital` buffers | `[n_slater, NQP]` (`buf[qp * n_slater + orb]`) |
+| `crates/mvmc-core/src/slater_derivative.rs`, `measurement_backend.rs` | reads of an `inv_m` plane at `inv_plane[msj + msi * n_size]` | reads element `(msj, msi)` of the column-major plane, the C kernel's index; documented at the read site in `measurement_backend.rs` |
+| `crates/mvmc-core/src/measurement_batch.rs` | `BatchedPlanes` (`planes [n, n, NQP, B]`, `pf [NQP, B]`, `ele_idx [n, B]`) | column-major, batch trailing; CPU slots keep `[n*n + 1, NQP]` per sample |
+| `crates/mvmc-core/src/measurement_backend.rs` | tenferro measurement operands (`[terms, n_qp, n_size]`, `[4, sp_len]`, `[sp_len, n_size, n_size]`, `[b, s] x [s, m, n]`) | column-major |
+| `crates/mvmc-core/src/sr_backend.rs`, `sr_cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
+| `crates/mvmc-core/src/stage_backend.rs`, `tenferro_pfaffian.rs` | Pfaffian/inverse planes `[n, n, planes]` | column-major |
+| `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
+| `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |
+| `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `pfaffian_batched.cu` | resident matrices and Pfaffian planes | column-major `A(r,c) = A[r + c*n]` |
+| `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | cuBLAS GEMM operands | column-major; `push_transposed` builds column-major operands from row-major inputs |
+
+## 4. Documented exceptions (stay as they are)
+
+| Path | Object | Reason |
+|---|---|---|
+| `gpu/mvmc-gpu-cuda/src/pfaffian_inverse_panel.cuh` | `B = L^-1` scratch reusing `A` | row-major inside one kernel for coalesced accesses; not a stored layout |
+| `crates/mvmc-expert-parsers/src/parsers/doublon_holon.rs` | `(definition, site)` seen matrix | already column-major, mirrors Julia's `findfirst` order |
+| `crates/mvmc-greenr2k/src/lib.rs` | `[[f64; 3]; 3]` lattice vectors | fixed-size 3x3 helper, transpose is the mathematics |
+| `crates/sfmt19937`, `threading.rs` (`GAP_COUNTS`), parser `qptrans.rs`, `opt_flag.rs`, `rbm.rs` (`2 * index + 1`) | interleaved real/imag pairs, RNG blocks, counters | not matrices |
+
+## 5. Findings for the conversion steps
+
+1. The walker buffers are already `[.., n_sample]` column-major. Step 3 of #754 therefore
+   reduces to fixing the "row-major" wording in `sampling/driver.rs` and checking the
+   measurement-batch boundary (`ele_idx [n, B]`), not to a data conversion.
+2. The row-major storage that reaches numeric kernels is concentrated in three places:
+   `SlaterElmFlat`, the C-named (`inv[msi * n_size + msj]`) indexing of `InvMColMajor`
+   planes in the sampler updates, and the Lanczos nodal inverse. The second is a naming
+   transpose over column-major bytes, not a separate buffer. The faer
+   `InputLayout::RowMajor` rebuild path exists because of the first two.
+3. `sr_opt_oo` is filled with a transpose copy of the tenferro Gram. Whether that transpose
+   is the C semantics (`SROptOO` as `G^T`) or a layout adapter has to be decided from the C
+   source before #753 removes the host round trip around the Gram.
