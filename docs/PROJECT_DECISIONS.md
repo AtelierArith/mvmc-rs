@@ -241,6 +241,34 @@ To apply it:
 - When a correctness bug and a performance task are both pending, fix the bug
   first.
 
+## Bit identity with C mVMC (2026-12-10, #753)
+
+**Decision:** bit identity of computed floating-point results with C mVMC is not a
+production requirement. It is checked at test time, against C 1.4.0 references,
+with explicit tolerances justified as in `docs/NUMERICAL_COMPARISONS.md`.
+
+To apply it:
+
+- The RNG contract does not change: initialization, state, draw order and draw
+  count stay exact on identical control paths, and tests check them exactly.
+- A backend may reorder floating-point operations (for example a tensor
+  contraction instead of C's sequential sum) when its tests against the C
+  references pass with justified tolerances. A tolerance still must not hide an
+  algorithm or RNG defect; locate the first divergence before choosing it.
+- A stage's default may move from the C-order implementation to tenferro once
+  (1) its tests against C pass with such tolerances, (2) it covers every input
+  the default must accept, without a hard `Unsupported` error, and (3) it is not
+  slower than C order on the recorded benchmark host. The C-order implementation
+  then stays as the test reference.
+- Status on 2026-12-10 (single thread, see `benchmark/tenferro_sr_direct/README.md`):
+  - SR (`MVMC_RS_SR_BACKEND`): Gram 0.8-1.1x, Cholesky faster, S,g assembly
+    equal, CG matvec 1.04-1.27x C order. Not switched: the CG product is still
+    slower (tensor4all/tenferro-rs#3039).
+  - Measurement (`MVMC_RS_MEASURE_BACKEND`): supports real, non-FSZ inputs only,
+    so it fails condition (2). Not switched.
+  - Measurement Pfaffian (`MVMC_RS_MEASURE_PF_BACKEND`): runs the C-order PfaPack
+    kernel; the per-sample `calc-m-all` default is faster. Not switched.
+
 ## CPU threading: Rayon only
 
 **Decision (2026-10-07, #479 / PR #484):** inner CPU threading stays on Rayon.
