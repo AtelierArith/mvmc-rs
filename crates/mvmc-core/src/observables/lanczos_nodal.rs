@@ -668,11 +668,12 @@ impl NodalContext<'_> {
 
 /// C `calculateNewPfMN_real_child` followed by `sgn * pfaff * PfM`: the Pfaffian of the
 /// configuration in which the electrons `msa` have hopped (`ele_idx` already holds their new
-/// sites), from the unhopped inverse `inv` (`[nsize][nsize]`, row-major, no pad slot) and
-/// Pfaffian `pf_m`.
+/// sites), from the unhopped inverse `inv` (one `InvMColMajor` plane window, read with C's
+/// names `inv[msi * nsize + msj]` as C reads its column-major `InvM`) and Pfaffian `pf_m`.
 ///
-/// C fills a row-major matrix and hands it to the column-major `DSKPFA`, which therefore sees the
-/// transpose. The same layout is kept here, so the sign convention of C is preserved.
+/// C fills the small matrix `mat` row-major and hands it to the column-major `DSKPFA`, which
+/// therefore sees the transpose. The same layout is kept here, so the sign convention of C is
+/// preserved.
 fn new_pf_child_real(
     qp: usize,
     msa: &[usize],

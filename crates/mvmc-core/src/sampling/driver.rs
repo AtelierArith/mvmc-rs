@@ -127,7 +127,8 @@ pub fn sampling_log_ip_complex<R: Reducer + ?Sized>(
 ///    incremental Pfaffian updates.
 ///  * The walker buffers in `state.electron_config` (`ele_idx`,
 ///    `ele_cfg`, `ele_num`, `ele_proj_cnt`) hold the final
-///    `n_vmc_sample` walkers in row-major layout.
+///    `n_vmc_sample` walkers, column-major with the walker axis trailing
+///    (`ele_idx[sample][mi + si * n_elec]`, i.e. `[n_elec, 2, n_sample]`).
 pub fn vmc_make_sample_real(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
