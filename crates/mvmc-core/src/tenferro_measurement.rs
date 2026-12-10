@@ -1,12 +1,8 @@
 //! tenferro measurement stage (issue #518 milestone 1): local energy and the
 //! Slater-parameter derivative of one real, non-FSZ sample as tensor contractions.
 //!
-//! The trait ([`MeasurementStages`](crate::stage_backend::MeasurementStages)) lives in
-//! [`crate::stage_backend`] and its C-order oracle
-//! ([`COrderMeasurement`](crate::accel_validation::COrderMeasurement)) in
-//! [`crate::accel_validation`]. This module provides the
-//! tenferro implementation on tenferro's direct (non-AD) API: every contraction runs on borrowed
-//! views of the host buffers under one engine borrow (issue #753).
+//! Every contraction uses tenferro's direct (non-AD) API on borrowed views of the host buffers
+//! under one engine borrow (issue #753).
 //!
 //! # Formulation
 //!
@@ -42,11 +38,9 @@
 //! The tensor contractions re-associate sums that the C-order kernels evaluate as
 //! sequential chains: the QP fold of the Slater derivative and the electron-slot dot
 //! product of `new_ip`. Deviations are bounded by the reordering terms
-//! (`n * eps * sum |a b|`), validated against [`COrderMeasurement`](crate::accel_validation::COrderMeasurement) with explicit
+//! (`n * eps * sum |a b|`), validated against the C-order kernels with explicit
 //! tolerances in `crates/mvmc-core/tests/measurement_tenferro_518.rs`. The C 1.4.0 fixtures stay
 //! the numerical authority; since #778 this stage is the only production measurement.
-
-use std::sync::Arc;
 
 use num_complex::Complex64;
 use tenferro_runtime::CoreOps;
@@ -55,10 +49,8 @@ use tenferro_tensor::{DotGeneralConfig, Engine, TypedTensorView};
 use crate::c_timer::CTimer;
 use crate::observables;
 use crate::slater_derivative;
-use crate::stage_backend::{
-    MeasurementInput, MeasurementOutput, MeasurementStages, MeasurementTiming, StageError,
-};
 use crate::state::VmcOptimizationState;
+use crate::tenferro_engine::{SerialEngine, StageError};
 use mvmc_expert_parsers::ExpertModeData;
 
 /// The interleaved `[re, im, re, im, ...]` `f64` storage of a complex slice.
@@ -68,12 +60,35 @@ fn complex_as_interleaved(values: &[Complex64]) -> &[f64] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f64>(), 2 * values.len()) }
 }
 
-fn err(e: impl std::fmt::Display) -> StageError {
-    StageError::Failed(e.to_string())
+/// Inputs of one saved-sample measurement. The runner's working Slater tables
+/// (already swapped in) hold the sample.
+pub struct MeasurementInput<'a> {
+    /// Immutable physics configuration.
+    pub data: &'a ExpertModeData,
+    /// Mutable optimizer state whose working Slater tables hold this sample.
+    pub state: &'a mut VmcOptimizationState,
+    /// Overlap `<phi|Psi>` of the sample.
+    pub ip: Complex64,
+    /// Electron sites `[2 * Ne]` of the sample.
+    pub ele_idx: &'a [i64],
+    /// Electron-configuration descriptors.
+    pub ele_cfg: &'a [i64],
+    /// Site occupation numbers.
+    pub ele_num: &'a [i64],
+    /// Projection counts.
+    pub ele_proj_cnt: &'a [i64],
+    /// Electron spins `[2 * Ne]` (FSZ mode; empty otherwise).
+    pub ele_spn: &'a [i64],
 }
 
-fn unsupported<T>(reason: impl std::fmt::Display) -> Result<T, StageError> {
-    Err(StageError::Unsupported(reason.to_string()))
+/// Result of [`TenferroMeasurement::measure_sample`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasurementOutput {
+    /// Local energy `<phi|H|Psi>/<phi|Psi>`.
+    pub local_energy: Complex64,
+    /// Slater-parameter derivative block (`2 * n_slater` real/imaginary pairs); empty when the
+    /// runner did not request it.
+    pub slater_diff: Vec<Complex64>,
 }
 
 /// Batched contraction over the trailing axis of `[batch..., k]` operands.
@@ -128,8 +143,7 @@ fn contract_into(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
 /// Measurement stage (local energy + Slater derivative) through tenferro's direct API on one
 /// CPU engine.
 pub struct TenferroMeasurement {
-    engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
-    label: String,
+    engine: SerialEngine,
     /// CalH1 gather operands `[terms, n_qp, n_size]`, kept between samples: a fresh pair per
     /// sample is large enough to be mapped and zero-faulted by the allocator on every call,
     /// which cost more than the contraction (#753).
@@ -138,48 +152,26 @@ pub struct TenferroMeasurement {
     slater_scratch: slater_derivative::SlaterDerivativeScratch,
 }
 
-impl std::fmt::Debug for TenferroMeasurement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TenferroMeasurement")
-            .field("label", &self.label)
-            .finish()
+impl Default for TenferroMeasurement {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl TenferroMeasurement {
-    /// On a new serial CPU engine.
-    pub fn new_cpu() -> Self {
-        Self::with_engine(
-            crate::sr::backend::cpu_engine(),
-            "tenferro-measurement cpu".to_string(),
-        )
-    }
-
-    /// The stage on a shared engine.
-    pub fn with_engine(
-        engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
-        label: String,
-    ) -> Self {
+    /// The stage on a new serial CPU engine.
+    pub fn new() -> Self {
         Self {
-            engine,
-            label,
+            engine: SerialEngine::new(),
             new_ip_operands: Default::default(),
             slater_scratch: slater_derivative::SlaterDerivativeScratch::new(),
         }
     }
 
-    /// Run `f` with the engine borrowed once.
-    fn exec<T>(
-        &self,
-        f: impl FnOnce(&mut dyn Engine) -> tenferro_tensor::Result<T>,
-    ) -> Result<T, StageError> {
-        let mut engine = self.engine.lock().map_err(err)?;
-        let result = f(&mut ***engine).map_err(err);
-        crate::engine_resource::clear_upper_vector_state();
-        result
-    }
-
-    fn run<const TIMED: bool>(
+    /// Compute the local energy and (when `slater_diff_len > 0`) the Slater-parameter
+    /// derivative of one sample. `slater_diff_len` is the number of complex slots the runner
+    /// reserves for the derivative (the truncated length of the `SROptO` Slater block).
+    pub fn measure_sample<const TIMED: bool>(
         &mut self,
         input: &mut MeasurementInput<'_>,
         slater_diff_len: usize,
@@ -302,7 +294,7 @@ impl TenferroMeasurement {
         let pf = &input.state.slater_matrix.pf_m_real[..n_qp];
         let (cube, qp_shape, weight_shape, weight_stride) =
             ([terms, n_qp, n_size], [n_qp], [n_qp], [2_isize]);
-        let new_ip = self.exec(|engine| {
+        let new_ip = self.engine.exec(|engine| {
             let a_t = TypedTensorView::from_col_major(&cube, &a)?;
             let b_t = TypedTensorView::from_col_major(&cube, &b)?;
             let ratio = a_t.dot_general(&b_t, batched_dot(2, 2), engine)?;
@@ -368,7 +360,9 @@ impl TenferroMeasurement {
         // Translation sectors with any QP; sector `trans` owns QPs `trans*n_sp ..`.
         let sectors = tables.n_trans.min(n_qp_full.div_ceil(n_sp));
         if sectors * n_sp > inv.n_qp_full() {
-            return unsupported("the inverse table holds fewer planes than the QP sectors");
+            return Err(StageError(
+                "the inverse table holds fewer planes than the QP sectors".into(),
+            ));
         }
         let active = |trans: usize| complete_maps || trans < tables.n_mp_trans;
         // Column-major [4, n_sp, T]: block = (msi block) * 2 + (msj block) with the C
@@ -401,8 +395,9 @@ impl TenferroMeasurement {
         // The inverse planes in place: element (s, k, trans) of the strided view is entry `k`
         // of the column-major plane `qp = trans * n_sp + s` in the padded `InvMColMajor`
         // storage (plane stride `n*n + 1`). One batched contraction over the QP axis.
-        let a =
-            self.exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, nn, inv.as_slice()))?;
+        let a = self
+            .engine
+            .exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, nn, inv.as_slice()))?;
         // `a` is [4, n*n, T] (batch axis last): element (block, k, trans).
         for trans in (0..sectors).filter(|&t| active(t)) {
             let base = trans * nn;
@@ -432,36 +427,8 @@ impl TenferroMeasurement {
     }
 }
 
-impl MeasurementStages for TenferroMeasurement {
-    fn label(&self) -> String {
-        self.label.clone()
-    }
-    fn provider(&self) -> String {
-        "tenferro direct API (CoreOps) + CpuEngine; tensor ratio tables".to_string()
-    }
-
-    fn measure_sample(
-        &mut self,
-        input: &mut MeasurementInput<'_>,
-        slater_diff_len: usize,
-        timing: &mut dyn MeasurementTiming,
-    ) -> Result<MeasurementOutput, StageError> {
-        if timing.enabled() {
-            let mut timer = CTimer::<true>::new();
-            timer.diagnostics = timing.diagnostics();
-            let out = self.run(input, slater_diff_len, &mut timer)?;
-            timing.merge_elapsed(&timer.elapsed_ns);
-            Ok(out)
-        } else {
-            let mut timer = CTimer::<false>::new();
-            timer.diagnostics = timing.diagnostics();
-            self.run(input, slater_diff_len, &mut timer)
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------
-// Shared host-side classification (tenferro and resident paths)
+// Host-side classification
 // ---------------------------------------------------------------------------------------
 
 /// One transfer term whose Pfaffian ratio must be evaluated by the tensor contraction.
@@ -604,10 +571,12 @@ fn transfer_context(
             .iter()
             .any(|&site| site < 0 || site as usize >= n_site)
     {
-        return unsupported("the measurement stage requires a valid ele_idx");
+        return Err(StageError(
+            "the measurement stage requires a valid ele_idx".into(),
+        ));
     }
     let tables = state.transfer_cache.direct_tables.as_ref().ok_or_else(|| {
-        StageError::Unsupported(
+        StageError(
             "the measurement stage requires the real CalH1 fast path \
                  (real transfer coefficients, no RBM, direct projection tables)"
                 .to_string(),
@@ -632,9 +601,9 @@ fn transfer_context(
             let mj = ele_cfg[src] as usize;
             let msa = mj + spin_annihilate as usize * n_elec;
             if msa >= n_size {
-                return unsupported(
-                    "the measurement stage requires a valid electron configuration",
-                );
+                return Err(StageError(
+                    "the measurement stage requires a valid electron configuration".into(),
+                ));
             }
             let proj_ratio = observables::calh1_direct_projection_ratio_moved(
                 rj,

@@ -513,9 +513,13 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
                 blas_kernel::KernelClass::Reference
             ) && !fallback)
                 .then(|| {
-                    op.solve_with_stages(
+                    let mut c_order = c_order_sr::COrderSr::default();
+                    op.solve_with_product(
                         variant,
-                        &mut c_order_sr::COrderSr::default(),
+                        &mut |m, x, z| {
+                            c_order.cg_local_product(m, x, z);
+                            Ok(())
+                        },
                         &g,
                         1.0 / samples as f64,
                         1e-5,

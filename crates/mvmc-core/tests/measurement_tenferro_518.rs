@@ -2,7 +2,7 @@
 //! derivative of one real, non-FSZ sample) against the C-order oracle.
 //!
 //! (a) On a representative small real non-FSZ Hubbard sample, the tenferro CPU stage
-//!     agrees with `COrderMeasurement` within the documented reordering bound.
+//!     agrees with the C-order kernels (`calculate_local_energy`, `slater_elm_diff`) within the documented reordering bound.
 //! (b) Two-body Green terms are added after the tensor transfer energy with the C-order
 //!     kernel, in C's order, so the stage keeps the same bound (issue #778).
 //!
@@ -12,10 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use mvmc_core::accel_validation::COrderMeasurement;
-use mvmc_core::observables::calculate_ip_real;
+use mvmc_core::observables::{calculate_ip_real, calculate_local_energy, slater_elm_diff};
 use mvmc_core::pfaffian::calc_m_all_real;
-use mvmc_core::stage_backend::{MeasurementInput, MeasurementStages};
+use mvmc_core::tenferro_measurement::{MeasurementInput, MeasurementOutput};
 use mvmc_core::TenferroMeasurement;
 use mvmc_core::{ExpertModeData, SlaterMatrixData, ThreadedPfaPackWorkspace, VmcOptimizationState};
 use mvmc_expert_parsers::utils::qp_weight::init_qp_weight;
@@ -129,31 +128,44 @@ fn hubbard_sample() -> Sample {
     }
 }
 
-fn measure_both(
-    sample: &mut Sample,
-) -> (
-    mvmc_core::stage_backend::MeasurementOutput,
-    mvmc_core::stage_backend::MeasurementOutput,
-) {
+fn measure_both(sample: &mut Sample) -> (MeasurementOutput, MeasurementOutput) {
     let slater_len = 2 * sample.n_slater;
     let mut timing = mvmc_core::c_timer::CTimer::<false>::new();
-    let mut c_order = COrderMeasurement::default();
-    let c_out = {
-        let mut input = MeasurementInput {
-            data: &sample.data,
-            state: &mut sample.state,
-            ip: sample.ip,
-            ele_idx: &sample.ele_idx,
-            ele_cfg: &sample.ele_cfg,
-            ele_num: &sample.ele_num,
-            ele_proj_cnt: &[],
-            ele_spn: &[],
-        };
-        c_order
-            .measure_sample(&mut input, slater_len, &mut timing)
-            .expect("the C-order oracle must run the sample")
+    let local_energy = calculate_local_energy(
+        sample.ip,
+        &sample.data,
+        &mut sample.state,
+        &sample.ele_idx,
+        &sample.ele_cfg,
+        &sample.ele_num,
+        &[],
+    );
+    let mut slater_diff = vec![Complex64::new(0.0, 0.0); slater_len];
+    // The C-order derivative reads the complex copies of the real tables.
+    let matrix = &mut sample.state.slater_matrix;
+    for (out, &value) in matrix.pf_m.iter_mut().zip(&matrix.pf_m_real) {
+        *out = Complex64::new(value, 0.0);
+    }
+    for (out, &value) in matrix
+        .inv_m
+        .as_mut_slice()
+        .iter_mut()
+        .zip(matrix.inv_m_real.as_slice())
+    {
+        *out = Complex64::new(value, 0.0);
+    }
+    slater_elm_diff(
+        &mut slater_diff,
+        sample.ip,
+        &sample.ele_idx,
+        &sample.data,
+        &sample.state,
+    );
+    let c_out = MeasurementOutput {
+        local_energy,
+        slater_diff,
     };
-    let mut tenferro = TenferroMeasurement::new_cpu();
+    let mut tenferro = TenferroMeasurement::new();
     let t_out = {
         let mut input = MeasurementInput {
             data: &sample.data,

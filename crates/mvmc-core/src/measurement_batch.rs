@@ -16,80 +16,40 @@
 //! sample-ordered sums), and no RNG is involved, so every output byte is independent of `B`.
 //! `B = 1` is exactly the former serial order.
 //!
-//! # Layout
+//! # Buffers
 //!
-//! The CPU slots keep the working layout `[n*n + 1, NQP]` per sample, so the consumers read
-//! them in place. [`BatchedPlanes`] is the device-facing batched layout; it is produced from
-//! the slots by [`BatchedPlanes::pack`] (per-plane `memcpy`) and is not on the CPU hot path:
-//! a first version that copied every sample into and out of this layout cost about 2.7 % of
-//! wall time on the L32 Hubbard benchmark, so the CPU path swaps slots instead.
-//!
-//! Column-major with the batch dimension **trailing**, as tenferro expects, so a batch
-//! uploads as one contiguous buffer without a transpose:
-//!
-//! * `planes`: `[n, n, NQP, B]` (no Pfaffian pad slot, unlike the CPU working table
-//!   `[n*n + 1, NQP]`), `n = 2 * Ne`;
-//! * `pf`: `[NQP, B]`;
-//! * `ele_idx`: `[n, B]`.
-//!
-//! Each `[n, n]` plane is a plain copy of the working table's plane, so converting between
-//! the working layout and this layout is a per-plane `memcpy` (no transposition; the batch
-//! axis is last, matching `dot_general` batch placement and `from_vec_col_major` semantics).
-//! Callers must not hand such a buffer to `from_vec_col_major` with a row-major shape.
-//!
-//! # Buffer reuse
-//!
-//! Following the workspace pattern of `AtelierArith/tenferro-decision-rs`
-//! (`crates/tenferro-gated-delta/src/workspace.rs`, `crates/jeff-infer/src/host_opt.rs`):
-//! the workspace is owned by the optimization state, slots grow to the largest batch seen
-//! and are reused across SR steps (a warmed measurement does not allocate batch buffers), and
-//! [`MeasurementBatchWorkspace::retained_bytes`] reports the footprint. No einsum plan is
-//! cached because no einsum runs on this path (the C summation order is preserved).
-//!
-//! # Memory
-//!
-//! The default batch is [`DEFAULT_BATCH`] samples: one extra table set per batch slot, i.e.
-//! about one quarter of the Slater table (`(2 Nsite)^2 * NQP`) per slot at half filling.
+//! The slots keep the working layout `[n*n + 1, NQP]` per sample, so the consumers read them in
+//! place. The workspace is owned by the optimization state; slots grow to the largest batch
+//! seen and are reused across SR steps. A batch costs one extra table set per slot, about one
+//! quarter of the Slater table (`(2 Nsite)^2 * NQP`) at half filling.
 //! `MVMC_RS_MEASURE_BATCH=<B>` overrides the batch size (an explicit value is not capped).
 //!
-//! # Stage A through the unified stage backend (issue #422, #437)
+//! # Stage A (issues #422, #785)
 //!
-//! Real, non-FSZ stage A always (issue #785) assembles the skew-symmetric planes of the whole batch
-//! (`[n, n, NQP * B]`, the batched layout) and makes ONE call to the PfaPack Pfaffian stage
-//! ([`TenferroPfaffian`](crate::tenferro_pfaffian::TenferroPfaffian)), the only Pfaffian
-//! stage since issue #775. The plane assembly is the exact formula of
-//! `assemble_inv_m_real` (`X[msj, msi] = -S[rsi, rsj]`), the stored table is mVMC's
-//! `invM = -X^-1` (the stage returns the true inverse `X^-1`; `calc_m_all_child_real` applies
-//! the same sign flip), and `pf` is stored unchanged. Per-plane failures (zero pivot,
-//! non-finite Pfaffian, all-zero plane, out-of-range site) fail the whole sample exactly as a
-//! failing `calc_m_all_real` does. The stage uses the same PfaPack sequence as
-//! `calc_m_all_real` and is byte-identical to it (tested, issue #613). Complex and FSZ samples,
-//! which the stage does not take, call the C-order `calc_m_all_*` kernels per sample.
+//! Real, non-FSZ stage A assembles the skew-symmetric planes of the whole batch
+//! (`[n, n, NQP * B]`, the exact formula of `assemble_inv_m_real`, `X[msj, msi] = -S[rsi, rsj]`)
+//! and makes one call to [`pfaffian_inverse_in_place`]. The stored table is mVMC's
+//! `invM = -X^-1`, and `pf` is stored unchanged. A failed plane (zero pivot, non-finite
+//! Pfaffian, all-zero plane, out-of-range site) fails the whole sample, as a failing
+//! `calc_m_all_real` does. The PfaPack sequence is that of `calc_m_all_real` and the tables are
+//! byte-identical to it (tested, issue #613). Complex and FSZ samples call the C-order
+//! `calc_m_all_*` kernels per sample.
 //!
 //! # Coverage
 //!
 //! All measurement modes use the batched pipeline: real, complex, FSZ real/complex, with
 //! Doublon-Holon, RBM, OptTrans, PhysCal Green functions and Lanczos. Stage B is per-sample
-//! (local energy, Green functions and the Slater derivative consume mutable shared state); the
-//! real, non-FSZ stage B of issues #519/#518 runs through the selected `MeasurementStages`.
+//! (local energy, Green functions and the Slater derivative consume mutable shared state) and
+//! runs in [`TenferroMeasurement`](crate::TenferroMeasurement).
 
 use num_complex::Complex64;
 use tenferro_tensor::TensorScalar;
 
-use crate::stage_backend::{PfaffianStages, PlaneOutcome, StageError};
+use crate::batched_pfaffian::{pfaffian_inverse_in_place, PlaneOutcome};
 use crate::state::{InvMColMajor, SlaterElmFlat};
 
-/// Default number of samples per batch (see the module docs on memory).
-/// Pure C-order host stages instead use a smaller worker/QP-based default;
-/// explicit `MVMC_RS_MEASURE_BATCH` and test overrides take priority in both.
-///
-/// Issue #519 follow-up: with the pinned/async stage-A transfers and no redundant per-call
-/// host copies, the fixed per-call cost (worker round trip, device allocation, two stream
-/// barriers) dominates small batches. On the production PhysCal L=64 Hubbard chain the
-/// `CalculateMAll [40]` section measured 7.22 s at `B=1`, 3.44 s at `B=4`, 2.49 s at `B=8`,
-/// 2.13 s at `B=16` and 2.11 s at `B=32`; the whole-run `All` section (identical bytes for
-/// every `B`) was best at `B=16` (9.14 s vs 10.4 s at `B=4`). `B=16` is therefore the default.
-pub const DEFAULT_BATCH: usize = 16;
+/// Largest default number of samples per batch (issue #519).
+const MAX_DEFAULT_BATCH: usize = 16;
 
 static OVERRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -98,13 +58,6 @@ static OVERRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// Intended for tests that sweep batch sizes inside one process; zero is treated as `None`.
 pub fn set_measurement_batch_size_override(size: Option<usize>) {
     OVERRIDE.store(size.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Batch size for a chain with `n_samples` saved configurations.
-pub fn resolve_batch_size(n_samples: usize) -> usize {
-    explicit_batch_size()
-        .unwrap_or(DEFAULT_BATCH)
-        .min(n_samples.max(1))
 }
 
 fn explicit_batch_size() -> Option<usize> {
@@ -117,13 +70,12 @@ fn explicit_batch_size() -> Option<usize> {
     }
 }
 
-/// The host Pfaffian stage needs enough independent planes to occupy the workers,
-/// but do not pay the device transfer cost for which DEFAULT_BATCH was chosen.
-/// Keep at least two samples to amortize dispatch, bounded by the existing
-/// batch ceiling. Explicit environment/test overrides retain priority.
-pub(crate) fn resolve_host_batch_size(n_samples: usize, n_qp: usize) -> usize {
+/// Batch size for a chain with `n_samples` saved configurations: enough independent planes to
+/// occupy the workers, and at least two samples to amortize dispatch. Explicit environment and
+/// test overrides have priority. The output does not depend on it.
+pub(crate) fn resolve_batch_size(n_samples: usize, n_qp: usize) -> usize {
     let workers = crate::threading::inner_thread_config().threads;
-    let default = workers.div_ceil(n_qp.max(1)).clamp(2, DEFAULT_BATCH);
+    let default = workers.div_ceil(n_qp.max(1)).clamp(2, MAX_DEFAULT_BATCH);
     explicit_batch_size()
         .unwrap_or(default)
         .min(n_samples.max(1))
@@ -132,97 +84,35 @@ pub(crate) fn resolve_host_batch_size(n_samples: usize, n_qp: usize) -> usize {
 /// Smallest squared plane entry that `calc_m_all_real` accepts (its `MIN_ABS2`).
 const MIN_ABS2: f64 = 1.0e-28;
 
-/// Stage A of the real, non-FSZ measurement through a [`PfaffianStages`] backend.
+/// Stage A of the real, non-FSZ measurement.
 ///
 /// `active` lists the batch slots that need tables (their `ele_idx` rows are filled). One
-/// batched call evaluates all `active.len() * n_qp` planes (`[n, n, NQP * B]` order, plane
-/// `a * n_qp + qp`). On return every active slot is [`SlotStatus::Ready`] with its tables in
-/// the working layout (`invM = -X^-1`, `pf`), or [`SlotStatus::Failed`] when any of its planes
-/// failed, like a failing `calc_m_all_real`.
-///
-/// # Errors
-///
-/// The backend's [`StageError`] (for example `Unsupported`); slot statuses are then
-/// unspecified.
-#[allow(clippy::too_many_arguments)]
+/// batched call evaluates all `active.len() * n_qp` planes (plane `a * n_qp + qp`). On return
+/// every active slot is [`SlotStatus::Ready`] with its tables in the working layout
+/// (`invM = -X^-1`, `pf`), or [`SlotStatus::Failed`] when any of its planes failed, like a
+/// failing `calc_m_all_real`.
 pub fn stage_a_pfaffian(
-    backend: &mut dyn PfaffianStages,
     slater: &SlaterElmFlat<f64>,
     batch: &mut MeasurementBatchWorkspace,
     active: &[usize],
     n_site: usize,
     n_elec: usize,
     n_qp: usize,
-) -> Result<(), StageError> {
+) {
     let n = 2 * n_elec;
-    let n2 = 2 * n_site;
     let nn = n * n;
     if active.is_empty() {
-        return Ok(());
+        return;
     }
     if n == 0 || n_qp == 0 {
         for &slot in active {
             batch.status[slot] = SlotStatus::Failed;
         }
-        return Ok(());
+        return;
     }
-    let planes = active.len() * n_qp;
-    // Grow only: `clear` + `resize` re-zeroed the whole `nn * planes` buffer on every batch even
-    // though every valid plane is overwritten below. Reuse the retained capacity, zero only the
-    // planes of invalid samples (which the backend still reads, exactly as the old zero fill).
-    let x_len = nn * planes;
     let mut x = std::mem::take(&mut batch.stage_x);
-    if x.len() < x_len {
-        x.resize(x_len, 0.0);
-    } else {
-        x.truncate(x_len);
-    }
-    // Each sample/QP plane is independent. Reuse the production real-plane
-    // assembler, including its all-zero threshold, on disjoint output windows.
-    // Invalid electron sites must zero the whole plane before the backend reads
-    // it, matching the former sample-first serial loop (#586).
-    let mut assembled = vec![false; planes];
-    crate::threading::for_each_chunk_pair_mut(
-        &mut x,
-        nn,
-        &mut assembled,
-        1,
-        crate::threading::scaled_cost_ns(n, 4 * nn),
-        |plane_index, plane, valid| {
-            let sample = plane_index / n_qp;
-            let qp = plane_index % n_qp;
-            let slot = active[sample];
-            let ele = &batch.ele_idx[slot * n..(slot + 1) * n];
-            valid[0] = match crate::pfaffian::assemble_inv_m_real_plane(
-                qp, ele, slater, plane, n_site, n_elec, n, n2,
-            ) {
-                Ok(fused_max) => {
-                    let maximum =
-                        fused_max.unwrap_or_else(|| crate::pfaffian::max_abs2_real(plane));
-                    let too_small = maximum < MIN_ABS2;
-                    !too_small
-                }
-                Err(_) => {
-                    plane.fill(0.0);
-                    false
-                }
-            };
-        },
-    );
-    let (result, in_place) = match backend.pfaffian_inverse_batch_in_place(&mut x, n, planes) {
-        Ok(Some(out)) => (
-            Ok(crate::stage_backend::PfInvBatch {
-                pf: out.pf,
-                inv: std::mem::take(&mut x),
-                outcome: out.outcome,
-            }),
-            true,
-        ),
-        Ok(None) => (backend.pfaffian_inverse_batch(&x, n, planes), false),
-        Err(error) => (Err(error), false),
-    };
-    batch.stage_x = x;
-    let out = result?;
+    let assembled = assemble_planes(slater, &batch.ele_idx, active, n_site, n_elec, n_qp, &mut x);
+    let out = pfaffian_inverse_in_place(&mut x, n, assembled.len());
     for (a, &slot) in active.iter().enumerate() {
         let planes_ok = (0..n_qp).all(|qp| {
             let plane = a * n_qp + qp;
@@ -243,7 +133,7 @@ pub fn stage_a_pfaffian(
                 |qp, inverse, pf| {
                     let p = a * n_qp + qp;
                     // mVMC invM = -X^-1; leave each plane's pad slot untouched.
-                    for (dst, &v) in inverse[..nn].iter_mut().zip(&out.inv[p * nn..(p + 1) * nn]) {
+                    for (dst, &v) in inverse[..nn].iter_mut().zip(&x[p * nn..(p + 1) * nn]) {
                         *dst = -v;
                     }
                     pf[0] = out.pf[p];
@@ -252,107 +142,67 @@ pub fn stage_a_pfaffian(
         });
         batch.status[slot] = SlotStatus::Ready;
     }
-    if in_place {
-        batch.stage_x = out.inv;
-    }
-    Ok(())
+    batch.stage_x = x;
 }
 
-/// Contiguous batched Pfaffian/inverse planes, `planes[n, n, NQP, B]` and `pf[NQP, B]`.
-#[derive(Debug, Default, Clone)]
-pub struct BatchedPlanes<T> {
-    n: usize,
+/// Assemble the planes `X[msj, msi] = -S[rsi, rsj]` of the `active` slots into `x`
+/// (`[n, n, NQP * B]`) and report which are usable. A plane with an out-of-range site is
+/// zeroed.
+fn assemble_planes(
+    slater: &SlaterElmFlat<f64>,
+    ele_idx: &[i64],
+    active: &[usize],
+    n_site: usize,
+    n_elec: usize,
     n_qp: usize,
-    capacity: usize,
-    planes: Vec<T>,
-    pf: Vec<T>,
-}
-
-impl<T: TensorScalar + Default + Copy> BatchedPlanes<T> {
-    /// Grow (never shrink) the buffers for `capacity` samples of `n_qp` planes of side `n`.
-    pub fn ensure(&mut self, n: usize, n_qp: usize, capacity: usize) {
-        self.n = n;
-        self.n_qp = n_qp;
-        self.capacity = capacity;
-        let plane_len = n * n * n_qp * capacity;
-        if self.planes.len() < plane_len {
-            self.planes.resize(plane_len, T::default());
-        }
-        let pf_len = n_qp * capacity;
-        if self.pf.len() < pf_len {
-            self.pf.resize(pf_len, T::default());
-        }
+    x: &mut Vec<f64>,
+) -> Vec<bool> {
+    let n = 2 * n_elec;
+    let n2 = 2 * n_site;
+    let nn = n * n;
+    let planes = active.len() * n_qp;
+    // Grow only: `clear` + `resize` re-zeroed the whole `nn * planes` buffer on every batch even
+    // though every valid plane is overwritten below. Reuse the retained capacity, zero only the
+    // planes of invalid samples (which the factorization still reads).
+    let x_len = nn * planes;
+    if x.len() < x_len {
+        x.resize(x_len, 0.0);
+    } else {
+        x.truncate(x_len);
     }
-
-    /// Matrix side `n = 2 * Ne`.
-    pub fn n(&self) -> usize {
-        self.n
-    }
-
-    /// Number of QP planes per sample.
-    pub fn n_qp(&self) -> usize {
-        self.n_qp
-    }
-
-    /// Batch capacity in samples.
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Bytes held by the buffers.
-    pub fn retained_bytes(&self) -> usize {
-        (self.planes.len() + self.pf.len()) * std::mem::size_of::<T>()
-    }
-
-    /// The `[n, n]` plane of QP `qp` for batch slot `slot` (column-major).
-    pub fn plane(&self, slot: usize, qp: usize) -> &[T] {
-        let len = self.n * self.n;
-        let start = (slot * self.n_qp + qp) * len;
-        &self.planes[start..start + len]
-    }
-
-    /// The `[NQP]` Pfaffians of batch slot `slot`.
-    pub fn pf(&self, slot: usize) -> &[T] {
-        &self.pf[slot * self.n_qp..(slot + 1) * self.n_qp]
-    }
-
-    /// Whole `[n, n, NQP, B]` buffer (the first `capacity` slots), for a device upload.
-    pub fn planes_slice(&self) -> &[T] {
-        &self.planes[..self.n * self.n * self.n_qp * self.capacity]
-    }
-
-    /// Copy one sample's working tables into batch slot `slot`.
-    pub fn store(&mut self, slot: usize, inv: &InvMColMajor<T>, pf: &[T]) {
-        debug_assert!(slot < self.capacity);
-        let len = self.n * self.n;
-        for qp in 0..self.n_qp {
-            let start = (slot * self.n_qp + qp) * len;
-            self.planes[start..start + len].copy_from_slice(inv.qp_matrix_slice(qp));
-        }
-        self.pf[slot * self.n_qp..(slot + 1) * self.n_qp].copy_from_slice(&pf[..self.n_qp]);
-    }
-
-    /// Copy batch slot `slot` back into the working tables (matrix planes and Pfaffians only).
-    pub fn load(&self, slot: usize, inv: &mut InvMColMajor<T>, pf: &mut [T]) {
-        debug_assert!(slot < self.capacity);
-        for qp in 0..self.n_qp {
-            inv.qp_matrix_slice_mut(qp)
-                .copy_from_slice(self.plane(slot, qp));
-        }
-        pf[..self.n_qp].copy_from_slice(self.pf(slot));
-    }
-}
-
-impl<T: TensorScalar + Default + Copy> BatchedPlanes<T> {
-    /// Pack the first `sets.len()` slots into the batched layout (device upload staging).
-    pub fn pack(&mut self, sets: &[TableSet<T>]) {
-        if let Some(first) = sets.first() {
-            self.ensure(first.inv.n_size(), first.inv.n_qp_full(), sets.len());
-        }
-        for (slot, set) in sets.iter().enumerate() {
-            self.store(slot, &set.inv, &set.pf);
-        }
-    }
+    // Each sample/QP plane is independent. Reuse the production real-plane
+    // assembler, including its all-zero threshold, on disjoint output windows.
+    // Invalid electron sites must zero the whole plane before the factorization reads
+    // it, matching the former sample-first serial loop (#586).
+    let mut assembled = vec![false; planes];
+    crate::threading::for_each_chunk_pair_mut(
+        x,
+        nn,
+        &mut assembled,
+        1,
+        crate::threading::scaled_cost_ns(n, 4 * nn),
+        |plane_index, plane, valid| {
+            let sample = plane_index / n_qp;
+            let qp = plane_index % n_qp;
+            let slot = active[sample];
+            let ele = &ele_idx[slot * n..(slot + 1) * n];
+            valid[0] = match crate::pfaffian::assemble_inv_m_real_plane(
+                qp, ele, slater, plane, n_site, n_elec, n, n2,
+            ) {
+                Ok(fused_max) => {
+                    let maximum =
+                        fused_max.unwrap_or_else(|| crate::pfaffian::max_abs2_real(plane));
+                    let too_small = maximum < MIN_ABS2;
+                    !too_small
+                }
+                Err(_) => {
+                    plane.fill(0.0);
+                    false
+                }
+            };
+        },
+    );
+    assembled
 }
 
 /// One batch slot: the inverse table and Pfaffians of one saved configuration, in the CPU
@@ -420,7 +270,7 @@ pub struct MeasurementBatchWorkspace {
     pub ele_idx: Vec<i64>,
     /// Stage-A outcome per slot.
     pub status: Vec<SlotStatus>,
-    /// Reusable `[n, n, NQP * B]` plane buffer of the stage-backend path.
+    /// Reusable `[n, n, NQP * B]` plane buffer of stage A.
     pub stage_x: Vec<f64>,
 }
 
@@ -469,44 +319,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn store_load_roundtrip_and_layout_is_trailing_batch() {
-        let (n_elec, n_qp, cap) = (2usize, 3usize, 4usize);
-        let n = 2 * n_elec;
-        let mut ws = BatchedPlanes::<f64>::default();
-        ws.ensure(n, n_qp, cap);
-        let mut sources = Vec::new();
-        for slot in 0..cap {
-            let mut inv = InvMColMajor::<f64>::zeros(n_qp, n_elec);
-            let mut pf = vec![0.0; n_qp];
-            for qp in 0..n_qp {
-                for (k, v) in inv.qp_matrix_slice_mut(qp).iter_mut().enumerate() {
-                    *v = (slot * 1000 + qp * 100 + k) as f64;
-                }
-                pf[qp] = (slot * 10 + qp) as f64 + 0.5;
-            }
-            ws.store(slot, &inv, &pf);
-            sources.push((inv, pf));
-        }
-        // [n, n, NQP, B] column-major: slot is the slowest index.
-        for slot in 0..cap {
-            for qp in 0..n_qp {
-                let start = (slot * n_qp + qp) * n * n;
-                assert_eq!(&ws.planes_slice()[start..start + n * n], ws.plane(slot, qp));
-                assert_eq!(ws.plane(slot, qp), sources[slot].0.qp_matrix_slice(qp));
-            }
-        }
-        for slot in (0..cap).rev() {
-            let mut inv = InvMColMajor::<f64>::zeros(n_qp, n_elec);
-            let mut pf = vec![0.0; n_qp];
-            ws.load(slot, &mut inv, &mut pf);
-            assert_eq!(pf, sources[slot].1);
-            for qp in 0..n_qp {
-                assert_eq!(inv.qp_matrix_slice(qp), sources[slot].0.qp_matrix_slice(qp));
-            }
-        }
-    }
-
-    #[test]
     fn workspace_grows_to_largest_shape_and_reuses_buffers() {
         let mut ws = MeasurementBatchWorkspace::default();
         ws.configure(8, 4, 4, false);
@@ -521,71 +333,12 @@ mod tests {
     }
 
     #[test]
-    fn pack_matches_slot_tables_and_swap_is_lossless() {
-        let (n_elec, n_qp, cap) = (2usize, 3usize, 3usize);
-        let n = 2 * n_elec;
-        let mut sets: Vec<TableSet<f64>> = (0..cap).map(|_| TableSet::new(n_qp, n)).collect();
-        for (slot, set) in sets.iter_mut().enumerate() {
-            for qp in 0..n_qp {
-                for (k, v) in set.inv.qp_matrix_slice_mut(qp).iter_mut().enumerate() {
-                    *v = (slot * 1000 + qp * 100 + k) as f64;
-                }
-                set.pf[qp] = (slot * 10 + qp) as f64;
-            }
-        }
-        let mut packed = BatchedPlanes::<f64>::default();
-        packed.pack(&sets);
-        let mut working = InvMColMajor::<f64>::zeros(n_qp, n_elec);
-        let mut working_pf = vec![0.0; n_qp];
-        sets[1].swap_with(&mut working, &mut working_pf);
-        for qp in 0..n_qp {
-            assert_eq!(packed.plane(1, qp), working.qp_matrix_slice(qp));
-        }
-        assert_eq!(packed.pf(1), &working_pf[..]);
-    }
-
-    #[test]
     fn batch_size_is_clamped_to_sample_count() {
-        assert_eq!(resolve_batch_size(0), 1);
-        assert!(resolve_batch_size(2) <= 2);
-        assert_eq!(resolve_host_batch_size(0, 8), 1);
-        assert!(resolve_host_batch_size(2, 8) <= 2);
+        assert_eq!(resolve_batch_size(0, 8), 1);
+        assert!(resolve_batch_size(2, 8) <= 2);
     }
 
-    use crate::stage_backend::PfInvBatch;
     use crate::state::ThreadedPfaPackWorkspace;
-    use crate::tenferro_pfaffian::TenferroPfaffian;
-
-    /// Wraps the C-order stage: scales every Pfaffian by `1 + rel` and marks the planes in
-    /// `fail` as zero-pivot, to prove the routing and the failure handling.
-    struct Tweaked {
-        rel: f64,
-        fail: Vec<usize>,
-    }
-
-    impl PfaffianStages for Tweaked {
-        fn label(&self) -> String {
-            "tweaked".into()
-        }
-        fn provider(&self) -> String {
-            "test".into()
-        }
-        fn pfaffian_inverse_batch(
-            &mut self,
-            x: &[f64],
-            n: usize,
-            planes: usize,
-        ) -> Result<PfInvBatch, StageError> {
-            let mut out = TenferroPfaffian::default().pfaffian_inverse_batch(x, n, planes)?;
-            for (p, pf) in out.pf.iter_mut().enumerate() {
-                *pf *= 1.0 + self.rel;
-                if self.fail.contains(&p) {
-                    out.outcome[p] = PlaneOutcome::ZeroPivot { row: 1 };
-                }
-            }
-            Ok(out)
-        }
-    }
 
     fn skew_slater(n_qp: usize, n_site: usize) -> SlaterElmFlat<f64> {
         let n2 = 2 * n_site;
@@ -607,19 +360,13 @@ mod tests {
         slater
     }
 
-    fn setup(
-        n_site: usize,
-        n_elec: usize,
-        n_qp: usize,
-        configs: &[Vec<i64>],
-    ) -> MeasurementBatchWorkspace {
+    fn setup(n_elec: usize, n_qp: usize, configs: &[Vec<i64>]) -> MeasurementBatchWorkspace {
         let mut batch = MeasurementBatchWorkspace::default();
         batch.configure(2 * n_elec, n_qp, configs.len(), false);
         for (slot, ele) in configs.iter().enumerate() {
             batch.ele_idx[slot * 2 * n_elec..(slot + 1) * 2 * n_elec].copy_from_slice(ele);
             batch.status[slot] = SlotStatus::Ready;
         }
-        let _ = n_site;
         batch
     }
 
@@ -628,17 +375,8 @@ mod tests {
         let (n_site, n_elec, n_qp) = (4usize, 2usize, 3usize);
         let slater = skew_slater(n_qp, n_site);
         let configs = vec![vec![0, 2, 1, 3], vec![3, 1, 0, 2]];
-        let mut batch = setup(n_site, n_elec, n_qp, &configs);
-        stage_a_pfaffian(
-            &mut TenferroPfaffian::default(),
-            &slater,
-            &mut batch,
-            &[0, 1],
-            n_site,
-            n_elec,
-            n_qp,
-        )
-        .unwrap();
+        let mut batch = setup(n_elec, n_qp, &configs);
+        stage_a_pfaffian(&slater, &mut batch, &[0, 1], n_site, n_elec, n_qp);
         let pool = ThreadedPfaPackWorkspace::new(2 * n_elec, 1);
         for (slot, ele) in configs.iter().enumerate() {
             assert_eq!(batch.status[slot], SlotStatus::Ready);
@@ -659,80 +397,91 @@ mod tests {
         }
     }
 
+    /// A singular plane (row and column 3 of QP 1 are zero, read only by sample 1) fails its
+    /// sample, as `calc_m_all_real` does, and no other.
     #[test]
     fn stage_a_failure_of_one_plane_fails_only_its_sample() {
         let (n_site, n_elec, n_qp) = (4usize, 2usize, 2usize);
-        let slater = skew_slater(n_qp, n_site);
-        let configs = vec![vec![0, 2, 1, 3], vec![3, 1, 0, 2], vec![1, 3, 0, 2]];
-        let mut batch = setup(n_site, n_elec, n_qp, &configs);
-        // plane index = a * n_qp + qp: plane 3 is sample 1, qp 1
-        stage_a_pfaffian(
-            &mut Tweaked {
-                rel: 0.0,
-                fail: vec![3],
-            },
-            &slater,
-            &mut batch,
-            &[0, 1, 2],
-            n_site,
-            n_elec,
-            n_qp,
-        )
-        .unwrap();
+        let mut slater = skew_slater(n_qp, n_site);
+        let n2 = 2 * n_site;
+        let plane = slater.qp_slice_mut(1);
+        for k in 0..n2 {
+            plane[3 * n2 + k] = 0.0;
+            plane[k * n2 + 3] = 0.0;
+        }
+        let configs = vec![vec![0, 2, 1, 3], vec![3, 1, 0, 2], vec![0, 1, 0, 1]];
+        let mut batch = setup(n_elec, n_qp, &configs);
+        stage_a_pfaffian(&slater, &mut batch, &[0, 1, 2], n_site, n_elec, n_qp);
         assert_eq!(
             batch.status[..3],
             [SlotStatus::Ready, SlotStatus::Failed, SlotStatus::Ready]
         );
+        let pool = ThreadedPfaPackWorkspace::new(2 * n_elec, 1);
+        let mut inv = InvMColMajor::<f64>::zeros(n_qp, n_elec);
+        let mut pf = vec![0.0; n_qp];
+        assert!(crate::pfaffian::calc_m_all_real(
+            &configs[1],
+            &slater,
+            &mut inv,
+            &mut pf,
+            0,
+            n_qp,
+            n_site,
+            n_elec,
+            &pool,
+        )
+        .is_err());
     }
 
+    /// Planes are assembled sample by sample, QP by QP, in `active` order, and a plane with an
+    /// invalid site is zeroed.
     #[test]
-    fn stage_a_uses_the_backend_values_and_reports_unsupported() {
-        let (n_site, n_elec, n_qp) = (4usize, 2usize, 2usize);
-        let slater = skew_slater(n_qp, n_site);
-        let configs = vec![vec![0, 2, 1, 3]];
-        let mut exact = setup(n_site, n_elec, n_qp, &configs);
-        stage_a_pfaffian(
-            &mut TenferroPfaffian::default(),
-            &slater,
-            &mut exact,
-            &[0],
-            n_site,
-            n_elec,
-            n_qp,
-        )
-        .unwrap();
-        let mut tweaked = setup(n_site, n_elec, n_qp, &configs);
-        stage_a_pfaffian(
-            &mut Tweaked {
-                rel: 1e-6,
-                fail: vec![],
-            },
-            &slater,
-            &mut tweaked,
-            &[0],
-            n_site,
-            n_elec,
-            n_qp,
-        )
-        .unwrap();
-        for qp in 0..n_qp {
-            let (a, b) = (exact.real[0].pf[qp], tweaked.real[0].pf[qp]);
-            assert!((b - a * (1.0 + 1e-6)).abs() <= 1e-15 * a.abs().max(1.0));
+    fn planes_follow_the_active_order_and_invalid_sites_zero_their_plane() {
+        let mut slater = SlaterElmFlat::<f64>::zeros(3, 4);
+        for qp in 0..3 {
+            for row in 0..8 {
+                for col in row + 1..8 {
+                    let value = (100 * (qp + 1) + 10 * row + col + 1) as f64;
+                    slater.set(qp, row, col, value);
+                    slater.set(qp, col, row, -value);
+                }
+            }
         }
-        let mut unsupported = setup(n_site, n_elec, n_qp, &configs);
-        let err = stage_a_pfaffian(
-            &mut crate::stage_backend::UnsupportedPfaffian::new(
-                "none",
-                "test backend without a Pfaffian",
-            ),
-            &slater,
-            &mut unsupported,
-            &[0],
-            n_site,
-            n_elec,
-            n_qp,
-        )
-        .unwrap_err();
-        assert!(matches!(err, StageError::Unsupported(_)));
+        let ele_idx = [
+            0, 2, 1, 3, // slot 0 -> source indices 0,2,5,7
+            0, 1, 2, 3, // inactive slot 1
+            -1, 1, 0, 2, // invalid slot 2
+            3, 1, 0, 2, // slot 3 -> source indices 3,1,4,6
+        ];
+        // Deliberately non-contiguous and reversed active slots.
+        let mut x = vec![f64::NAN; 7];
+        let usable = assemble_planes(&slater, &ele_idx, &[3, 2, 0], 4, 2, 3, &mut x);
+        assert_eq!(
+            usable,
+            [true, true, true, false, false, false, true, true, true]
+        );
+        // Independently enumerated column-major source submatrices. Each subsequent QP adds
+        // 100 in magnitude.
+        let first: [f64; 16] = [
+            0.0, 114.0, -135.0, -137.0, -114.0, 0.0, -115.0, -117.0, 135.0, 115.0, 0.0, -147.0,
+            137.0, 117.0, 147.0, 0.0,
+        ];
+        let last: [f64; 16] = [
+            0.0, -103.0, -106.0, -108.0, 103.0, 0.0, -126.0, -128.0, 106.0, 126.0, 0.0, -158.0,
+            108.0, 128.0, 158.0, 0.0,
+        ];
+        let mut expected: Vec<f64> = Vec::new();
+        for base in [first, [0.0; 16], last] {
+            for qp in 0..3 {
+                expected.extend(base.map(|v| {
+                    v + if v == 0.0 {
+                        0.0
+                    } else {
+                        v.signum() * 100.0 * qp as f64
+                    }
+                }));
+            }
+        }
+        assert_eq!(x, expected);
     }
 }

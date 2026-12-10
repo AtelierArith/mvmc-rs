@@ -38,51 +38,28 @@ use crate::sync::sync_modified_parameter as sync_modified;
 use crate::sync::sync_modified_parameter_local as sync_modified_parameter;
 
 /// The production real, non-FSZ normal-mode sampler of one chain (`VMCMakeSample`): the C-order
-/// driver [`vmc_make_sample_real_repair_timed`](crate::sampling::driver::vmc_make_sample_real_repair_timed).
-///
-/// The driver runs against a fresh internal [`CTimer`] whose per-section counters are merged
-/// into `timing`, and a thread-safe reducer runs it inside the QP region team. `repair` is
-/// the PhysCal run's sampler repair (#743), and off for optimization.
-fn sample_real_c_order(
+/// driver [`vmc_make_sample_real_repair_timed`](crate::sampling::driver::vmc_make_sample_real_repair_timed),
+/// inside the QP region team when the reducer is thread-safe. `repair` is the PhysCal run's
+/// sampler repair (#743), and off for optimization.
+fn sample_real_c_order<const TIMED: bool>(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
     rng: &mut Sfmt19937Rng,
-    timing: &mut dyn crate::stage_backend::MeasurementTiming,
+    timer: &mut CTimer<TIMED>,
     reducer: &dyn Reducer,
     repair: &mut crate::sampling::repair::SamplerRepair,
 ) -> Result<crate::sampling::SampleStats, String> {
-    fn run<const TIMED: bool>(
-        data: &ExpertModeData,
-        state: &mut VmcOptimizationState,
-        rng: &mut Sfmt19937Rng,
-        timer: &mut CTimer<TIMED>,
-        reducer: &dyn Reducer,
-        repair: &mut crate::sampling::repair::SamplerRepair,
-    ) -> Result<crate::sampling::SampleStats, String> {
-        use crate::sampling::driver::vmc_make_sample_real_repair_timed;
-        let result = if let Some(shared) = reducer.host_thread_safe() {
-            let width = state.slater_matrix.pf_m_real.len();
-            let cost =
-                crate::pfaffian::pfaffian_qp_cost_ns(state.slater_matrix.inv_m_real.n_size());
-            crate::threading::with_qp_region_team(width, cost, || {
-                vmc_make_sample_real_repair_timed(data, state, rng, timer, shared, repair)
-            })
-        } else {
-            vmc_make_sample_real_repair_timed(data, state, rng, timer, reducer, repair)
-        };
-        result.map_err(|error| format!("failed: {error}"))
-    }
-    if timing.enabled() {
-        let mut timer = CTimer::<true>::new();
-        timer.diagnostics = timing.diagnostics();
-        let result = run(data, state, rng, &mut timer, reducer, repair);
-        timing.merge_elapsed(&timer.elapsed_ns);
-        result
+    use crate::sampling::driver::vmc_make_sample_real_repair_timed;
+    let result = if let Some(shared) = reducer.host_thread_safe() {
+        let width = state.slater_matrix.pf_m_real.len();
+        let cost = crate::pfaffian::pfaffian_qp_cost_ns(state.slater_matrix.inv_m_real.n_size());
+        crate::threading::with_qp_region_team(width, cost, || {
+            vmc_make_sample_real_repair_timed(data, state, rng, timer, shared, repair)
+        })
     } else {
-        let mut timer = CTimer::<false>::new();
-        timer.diagnostics = timing.diagnostics();
-        run(data, state, rng, &mut timer, reducer, repair)
-    }
+        vmc_make_sample_real_repair_timed(data, state, rng, timer, reducer, repair)
+    };
+    result.map_err(|error| format!("failed: {error}"))
 }
 
 #[cfg(all(test, feature = "mpi"))]
@@ -325,8 +302,8 @@ mod support_audit_tests {
         analyze_support, record_support_sample_real, support_failure_message, SupportDiagnostic,
         SupportMode, SupportSample, SupportStatus,
     };
-    use crate::multichain::{ThreadComm, ThreadReducer};
     use crate::reducer::SingleProcessReducer;
+    use crate::thread_reducer::{ThreadComm, ThreadReducer};
     use std::sync::Mutex;
 
     const RANKS: usize = 3;
@@ -3370,24 +3347,14 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // keeps the C order. Batch size 1 is the former serial loop. See `measurement_batch`.
     let mut batch = std::mem::take(&mut state.measurement_batch);
     let samples: Vec<usize> = measurement_range.collect();
-    // Stage A (issues #422, #785): real, non-FSZ samples always build their tables in one batched
-    // call of the PfaPack Pfaffian stage per chunk (byte-identical to `calc_m_all_real`, #613);
-    // complex and FSZ samples, which the stage does not take, call the C-order `calc_m_all_*`
-    // per sample. The stage is stateless, so each measurement owns one.
-    let mut pfaffian_stage =
-        (!all_complex && !use_fsz).then(crate::tenferro_pfaffian::TenferroPfaffian::default);
-    let pfaffian_batched = pfaffian_stage.is_some();
-    // Stage B (issues #519, #778): the tenferro measurement stage is the only consumer. It
-    // covers every input: tensor contractions for the real, non-FSZ CalH1 fast path and Slater
-    // fold, the C-order kernels for the remaining components (two-body terms, RBM, complex,
-    // FSZ). Each measurement owns its stage (like the Pfaffian stage above), so concurrent
-    // walkers never serialize on a shared backend.
-    let mut measurement = crate::measurement_backend::TenferroMeasurement::new_cpu();
-    let batch_size = if pfaffian_batched {
-        crate::measurement_batch::resolve_host_batch_size(samples.len(), n_qp_full)
-    } else {
-        crate::measurement_batch::resolve_batch_size(samples.len())
-    };
+    // Stage A (issues #422, #785): real, non-FSZ samples build their tables in one batched call
+    // per chunk (byte-identical to `calc_m_all_real`, #613); complex and FSZ samples call the
+    // C-order `calc_m_all_*` per sample.
+    let pfaffian_batched = !all_complex && !use_fsz;
+    // Stage B (issues #519, #778): the tenferro measurement stage is the only consumer. Each
+    // measurement owns one, so concurrent walkers never serialize on a shared engine.
+    let mut measurement = crate::tenferro_measurement::TenferroMeasurement::new();
+    let batch_size = crate::measurement_batch::resolve_batch_size(samples.len(), n_qp_full);
     batch.configure(n_size, n_qp_full, batch_size, all_complex);
     let slater_offset_stage_b = 2 * (1 + n_proj + if use_fsz { 0 } else { n_rbm });
     let slater_len_stage_b = if data.modpara.vmc_calc_mode == 0
@@ -3399,13 +3366,13 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         0
     };
     let mut calculate_samples = || {
-        // C INFO of a failed measurement refactor, per slot of the chunk (-1 when the stage
-        // backend reports the failure).
+        // C INFO of a failed measurement refactor, per slot of the chunk (-1 when the batched
+        // stage reports the failure).
         let mut factor_info = vec![-1_i32; batch_size];
         for chunk in samples.chunks(batch_size) {
             factor_info.fill(-1);
-            if let Some(pfaffian_stage) = pfaffian_stage.as_mut() {
-                // ---- stage A through the stage backend: one batched call per chunk ------------
+            if pfaffian_batched {
+                // ---- stage A: one batched call per chunk ---------------------------------------
                 let mut active = Vec::with_capacity(chunk.len());
                 for (slot, &sample) in chunk.iter().enumerate() {
                     timer.start_diag(940, diag);
@@ -3423,15 +3390,13 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 }
                 timer.start(40);
                 crate::measurement_batch::stage_a_pfaffian(
-                    pfaffian_stage,
                     &state.slater_matrix.slater_elm_real,
                     &mut batch,
                     &active,
                     n_site,
                     n_elec,
                     n_qp_full,
-                )
-                .unwrap_or_else(|e| panic!("measurement Pfaffian stage failed: {e}"));
+                );
                 timer.stop(40);
             } else {
                 // ---- stage A: tables for every sample of the batch -------------------------------
@@ -3632,7 +3597,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 // The Slater derivative is computed here with the local energy and its
                 // block is stored below, at the same point in the sample order.
                 let e = {
-                    let mut input = crate::stage_backend::MeasurementInput {
+                    let mut input = crate::tenferro_measurement::MeasurementInput {
                         data,
                         state,
                         ip,
@@ -3642,13 +3607,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         ele_proj_cnt: &ele_proj_cnt,
                         ele_spn: &ele_spn,
                     };
-                    let out = crate::stage_backend::MeasurementStages::measure_sample(
-                        &mut measurement,
-                        &mut input,
-                        slater_len_stage_b,
-                        timer,
-                    )
-                    .unwrap_or_else(|error| panic!("measurement stage failed: {error}"));
+                    let out = measurement
+                        .measure_sample(&mut input, slater_len_stage_b, timer)
+                        .unwrap_or_else(|error| panic!("measurement stage failed: {error}"));
                     if !out.slater_diff.is_empty() {
                         slater_diff_buf = Some(out.slater_diff);
                     }
