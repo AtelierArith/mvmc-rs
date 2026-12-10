@@ -4,6 +4,11 @@ This evaluates pulp (Rust) and LoopVectorization `@turbo` (Julia) on the CPU ker
 current Hubbard L128 Opt and PhysCal workloads run. It continues the #503 request on current
 `main` (`b1c0870d`). The #649 hand AVX2 kernels are already in place (PRs #651, #652, #661).
 
+**Frozen tools.** `tools/` sets `MVMC_RS_SR_BACKEND=c-order` and `MVMC_RS_MEASURE_PF_BACKEND=c-order`,
+which current builds no longer accept (#775: the SR selector is gone and an invalid measurement
+value exits with status 2). Run them only against the recorded revision; for a current build use
+`MVMC_RS_MEASURE_PF_BACKEND=tenferro` (the same PfaPack kernel) and drop the SR variable.
+
 **Decision: nothing is adopted.** pulp does not beat the hand AVX2 kernels, and a pulp
 replacement made the whole workload 1.25–3.2 % slower in the recovered A/B run (section 3; a
 replication on a loaded host agrees in direction). LoopVectorization gives Julia 7–14 % on

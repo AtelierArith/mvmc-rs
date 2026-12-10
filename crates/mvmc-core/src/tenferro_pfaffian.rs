@@ -294,15 +294,6 @@ pub struct TenferroPfaffian {
 }
 
 impl TenferroPfaffian {
-    /// The stage (no runtime or engine to build).
-    ///
-    /// # Errors
-    ///
-    /// None today; the signature matches the other stage constructors.
-    pub fn new_cpu() -> Result<Self, StageError> {
-        Ok(Self::default())
-    }
-
     /// Counters since construction.
     pub fn stats(&self) -> TenferroPfaffianStats {
         self.stats
@@ -548,7 +539,7 @@ mod tests {
 
     #[test]
     fn tenferro_pfaffian_matches_the_serial_pfapack_reference() {
-        let mut stage = TenferroPfaffian::new_cpu().unwrap();
+        let mut stage = TenferroPfaffian::default();
         for (n, planes) in [(2, 1), (4, 3), (8, 5), (16, 2), (30, 4), (64, 3)] {
             let x = skew_planes(n, planes, (n * 31 + planes) as u64);
             let want = reference(&x, n, planes);
@@ -569,7 +560,7 @@ mod tests {
 
     #[test]
     fn in_place_batch_matches_the_copying_batch_and_counts_planes() {
-        let mut stage = TenferroPfaffian::new_cpu().unwrap();
+        let mut stage = TenferroPfaffian::default();
         let x = skew_planes(6, 2, 7);
         let want = stage.pfaffian_inverse_batch(&x, 6, 2).unwrap();
         let mut planes = x.clone();
@@ -599,8 +590,7 @@ mod tests {
             *v *= 1e300;
         }
         let want = reference(&x, n, 3);
-        let got = TenferroPfaffian::new_cpu()
-            .unwrap()
+        let got = TenferroPfaffian::default()
             .pfaffian_inverse_batch(&x, n, 3)
             .unwrap();
         assert_eq!(got.outcome, want.outcome);
@@ -616,7 +606,7 @@ mod tests {
 
     #[test]
     fn invalid_shapes_are_typed_errors_and_empty_batches_succeed() {
-        let mut stage = TenferroPfaffian::new_cpu().unwrap();
+        let mut stage = TenferroPfaffian::default();
         assert!(matches!(
             stage.pfaffian_inverse_batch(&[0.0; 9], 3, 1),
             Err(StageError::Unsupported(_))

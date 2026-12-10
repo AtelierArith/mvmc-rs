@@ -67,7 +67,7 @@ fn zero_pivot_plane_is_reported_per_plane() {
 #[test]
 fn tenferro_cpu_composite_provides_the_pfaffian_stage() {
     // Issue #613: the PfaPack extension operation in a prepared tenferro program.
-    let mut b = StageBackend::tenferro_cpu().unwrap();
+    let mut b = StageBackend::tenferro_cpu();
     let x = [0.0, -1.5, 1.5, 0.0];
     let out = b.pfaffian().pfaffian_inverse(&x, 2).unwrap();
     // Pf([[0, a], [-a, 0]]) = a and its inverse is [[0, -1/a], [1/a, 0]] (column-major);

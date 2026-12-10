@@ -159,7 +159,7 @@ fn measure_both(
             .measure_sample(&mut input, slater_len, &mut timing)
             .expect("the C-order oracle must run the sample")
     };
-    let mut tenferro = TenferroMeasurement::new_cpu().unwrap();
+    let mut tenferro = TenferroMeasurement::new_cpu();
     let t_out = {
         let mut input = MeasurementInput {
             data: &sample.data,
@@ -251,7 +251,7 @@ fn tenferro_measurement_reports_unsupported_modes() {
     let mut sample = hubbard_sample();
     let slater_len = 2 * sample.n_slater;
     let mut timing = mvmc_core::c_timer::CTimer::<false>::new();
-    let mut stage = TenferroMeasurement::new_cpu().unwrap();
+    let mut stage = TenferroMeasurement::new_cpu();
 
     // FSZ is outside the real, non-FSZ contract.
     let mut fsz_data = sample.data.clone();

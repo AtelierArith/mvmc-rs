@@ -31,8 +31,8 @@
 //! See `matrix.c:285-387` for the C reference the upstream Julia port
 //! traces back to.
 //!
-//! Explicit `c-order` and `tenferro` measurement stages retain their independent
-//! C-order executors; the default `calc-m-all` measurement path uses this module.
+//! The batched measurement Pfaffian stage (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`) runs the same
+//! PfaPack sequence in `tenferro_pfaffian`; the default `calc-m-all` path uses this module.
 
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 

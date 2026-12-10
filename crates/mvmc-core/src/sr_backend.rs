@@ -452,8 +452,8 @@ impl std::fmt::Debug for TenferroSr {
 
 impl TenferroSr {
     /// SR stages on a new serial CPU engine.
-    pub fn new_cpu() -> Result<Self, StageError> {
-        Ok(Self::with_engine(cpu_engine(), "tenferro cpu".to_string()))
+    pub fn new_cpu() -> Self {
+        Self::with_engine(cpu_engine(), "tenferro cpu".to_string())
     }
 
     /// SR stages on a shared engine.

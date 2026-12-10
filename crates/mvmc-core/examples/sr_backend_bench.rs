@@ -78,7 +78,7 @@ fn run(n: usize, samples: usize) {
     let mut st = 7;
     let store: Vec<f64> = (0..n * samples).map(|_| lcg(&mut st)).collect();
     let mut c = COrderSr::default();
-    let mut t = TenferroSr::new_cpu().expect("tenferro cpu");
+    let mut t = TenferroSr::new_cpu();
 
     let mut oo_c = vec![0.0; n * n];
     let mut oo_t = vec![0.0; n * n];

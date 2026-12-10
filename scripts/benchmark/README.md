@@ -77,8 +77,9 @@ and use visible ordinal 0. This observation is not an exclusive device lock.
   launch is excluded on both sides. C/Rust order alternates by repetition.
   Julia: warm public API including parsing and file output, excluding startup,
   initial JIT, explicit GC and result serialization. These are different scopes.
-- CPU Rust: explicit PF/SR `c-order`, matching the recent performance comparison;
-  these are not measurements of every backend or the default `calc-m-all` path.
+- CPU Rust: the batched measurement Pfaffian (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`, the same
+  PfaPack kernel as the former `c-order`) and tenferro SR (the only SR since #775); these are
+  not measurements of the default `calc-m-all` path.
   All use one BLAS thread, with the configured number of internal workers.
 - GPU: warm public APIs, no per-call output, excluding startup/JIT, repetition
   zero, explicit Julia GC and post-timing serialization. Rust Opt's public API

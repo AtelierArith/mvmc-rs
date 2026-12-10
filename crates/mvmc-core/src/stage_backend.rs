@@ -381,9 +381,9 @@ impl<'a> StageBackend<'a> {
     /// measurement stage (local energy + Slater derivative) through tensor contractions, and
     /// the Pfaffian stage through a prepared tenferro program of the PfaPack extension
     /// operation ([`crate::tenferro_pfaffian`], issue #613).
-    pub fn tenferro_cpu() -> Result<StageBackend<'static>, StageError> {
+    pub fn tenferro_cpu() -> StageBackend<'static> {
         let engine = crate::sr_backend::cpu_engine();
-        Ok(StageBackend::new(
+        StageBackend::new(
             "tenferro-cpu",
             Box::new(TenferroSr::with_engine(
                 engine.clone(),
@@ -394,7 +394,7 @@ impl<'a> StageBackend<'a> {
         .with_measurement(Box::new(TenferroMeasurement::with_engine(
             engine,
             "tenferro-measurement cpu".to_string(),
-        ))))
+        )))
     }
 
     /// Replace the Pfaffian stage (for example by a batched engine), relabelled.
@@ -454,60 +454,20 @@ impl std::fmt::Debug for StageBackend<'_> {
 // Selection
 // ---------------------------------------------------------------------------------------
 
-/// Name used in SR backend errors (SR has no selector: it always runs on tenferro).
-pub const SR_BACKEND_NAME: &str = "tenferro SR backend";
-
-/// Startup preflight of the SR backend: open (and cache) the tenferro CPU backend, so that an
-/// unavailable backend or an invalid `MVMC_RS_TENFERRO_*` setting is reported as an error
-/// before any IO instead of a panic in the first SR step.
-///
-/// # Errors
-///
-/// A message that names [`SR_BACKEND_NAME`].
-pub fn validate_sr_backend() -> Result<(), String> {
-    preflight_stage_backend(SR_BACKEND_NAME)
-}
-
-/// Open (and cache) the shared tenferro CPU backend for a selector or setting named `variable`,
-/// reporting every failure, including a provider panic, as an error message that names it.
-///
-/// # Errors
-///
-/// A message that names `variable`.
-pub fn preflight_stage_backend(variable: &str) -> Result<(), String> {
-    // Report a panic while opening the backend as an error too, with the panic message and
-    // without the default hook's output.
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let opened = std::panic::catch_unwind(|| shared().map(|_| ()));
-    std::panic::set_hook(previous);
-    match opened {
-        Ok(result) => result.map_err(|e| format!("{variable}: {e}")),
-        Err(payload) => {
-            let text = payload
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                .unwrap_or_else(|| "backend initialization panicked".to_string());
-            Err(format!("{variable}: backend unavailable: {text}"))
-        }
-    }
-}
-
 type Shared = &'static Mutex<StageBackend<'static>>;
 
 /// The tenferro backend is built once per process and shared (a CPU Engine is expensive;
 /// eager calls cost tens of microseconds).
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-fn shared() -> Result<Shared, StageError> {
+fn shared() -> Shared {
     let mut registry = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(backend) = *registry {
-        return Ok(backend);
+        return backend;
     }
-    let instance = StageBackend::tenferro_cpu()?;
+    let instance = StageBackend::tenferro_cpu();
     let backend: Shared = Box::leak(Box::new(Mutex::new(instance)));
     *registry = Some(backend);
-    Ok(backend)
+    backend
 }
 
 /// Handle to the selected backend for one SR solve or one stage call.
@@ -527,13 +487,9 @@ impl StageHandle {
     }
 }
 
-/// Acquire the shared production backend (tenferro CPU). An unavailable backend is a hard
-/// error.
+/// Acquire the shared production backend (tenferro CPU on a serial engine).
 pub fn acquire() -> StageHandle {
-    let backend = shared()
-        .unwrap_or_else(|e| panic!("stage backend: {e}"))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let backend = shared().lock().unwrap_or_else(|e| e.into_inner());
     StageHandle { backend }
 }
 

@@ -1046,11 +1046,7 @@ mod tests {
 
     #[test]
     fn tenferro_cpu_sr_and_pfaffian_match_the_oracle() {
-        let rep = replay(
-            &mut StageBackend::tenferro_cpu().unwrap(),
-            &ReplayConfig::default(),
-        )
-        .unwrap();
+        let rep = replay(&mut StageBackend::tenferro_cpu(), &ReplayConfig::default()).unwrap();
         assert!(rep.violations().is_empty(), "{:?}", rep.violations());
         assert!(rep.s.compared > 0 && rep.g.compared > 0);
         // Issue #613: the Pfaffian stage is the PfaPack extension in a tenferro program.
@@ -1106,14 +1102,14 @@ mod tests {
             ..ReplayConfig::default()
         };
         repeatability(reference_backend, &cfg).unwrap();
-        repeatability(|| StageBackend::tenferro_cpu().unwrap(), &cfg).unwrap();
+        repeatability(StageBackend::tenferro_cpu, &cfg).unwrap();
     }
 
     #[test]
     fn rng_trajectory_is_independent_of_the_backend() {
         let cfg = ReplayConfig::default();
         let a = replay(&mut reference_backend(), &cfg).unwrap();
-        let b = replay(&mut StageBackend::tenferro_cpu().unwrap(), &cfg).unwrap();
+        let b = replay(&mut StageBackend::tenferro_cpu(), &cfg).unwrap();
         assert_eq!(a.final_rng, b.final_rng);
         assert_eq!(a.rng_words, b.rng_words);
         assert_eq!(a.final_config, b.final_config);
@@ -1165,7 +1161,7 @@ mod tests {
         let (pf, sr) = bench_stages(&mut backend, &cfg, 1, 3);
         assert!(pf.is_none());
         assert!(sr.is_none(), "the C-order composite has no SR stage (#775)");
-        let (pf, sr) = bench_stages(&mut StageBackend::tenferro_cpu().unwrap(), &cfg, 1, 3);
+        let (pf, sr) = bench_stages(&mut StageBackend::tenferro_cpu(), &cfg, 1, 3);
         assert!(
             pf.is_some(),
             "issue #613: tenferro provides the Pfaffian stage"

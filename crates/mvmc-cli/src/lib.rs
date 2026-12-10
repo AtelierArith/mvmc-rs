@@ -554,8 +554,7 @@ pub fn run_cli() {
             drop(mpi_world);
             process::exit(2);
         }
-        let checked = mvmc_core::stage_backend::validate_sr_backend()
-            .and_then(|_| mvmc_core::measurement_batch::validate_measurement_pfaffian())
+        let checked = mvmc_core::measurement_batch::validate_measurement_pfaffian()
             .and_then(|_| mvmc_core::measurement_batch::validate_measurement_consumer())
             .map(|_| ());
         #[cfg(feature = "mpi")]
