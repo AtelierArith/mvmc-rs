@@ -512,10 +512,23 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
                     // An independent backward-residual check below protects against
                     // a loose forward comparison on this scaled/conditioned system.
                     let budget = 8.0 * (n + samples) as f64 * limit as f64 * f64::EPSILON;
+                    // DiagScale forms the direction from z = r / dq with the clamped
+                    // preconditioner dq = (1 + shift) S_ii (C `precon_diag_eps` 1e-12). An
+                    // absolute residual difference within the budget reaches the direction
+                    // multiplied by 1 / |dq|. Measured with the tenferro product (#775):
+                    // complex DiagScale limit 1, component 31 has |r| 2.4e-2 within 3e-15
+                    // of C, dq 1.0e-3, and a direction error of 2.6e-12 (2.4e-13 relative,
+                    // against a 1.4e-13 budget). The relative budget stays unscaled.
+                    let amplification = if stage == "direction" && variant == CgVariant::DiagScale {
+                        let dq = ((1.0 + 1e-5) * op.diagonal[i]).abs().max(1e-12);
+                        (1.0 / dq).max(1.0)
+                    } else {
+                        1.0
+                    };
                     numerical_comparison::assert_close(
                         a,
                         b,
-                        budget,
+                        budget * amplification,
                         budget,
                         format!("{name} limit {limit} {stage} component {i}"),
                     );

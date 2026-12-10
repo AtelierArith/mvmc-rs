@@ -15,18 +15,19 @@
 //! A [`StageBackend`] is the single object that composes one implementation of every stage
 //! trait. It is what production code acquires ([`acquire`]), what the validation harness of
 //! `accel_validation` drives, so *validated means deployed*: the harness exercises the very
-//! objects (`COrderSr`, `TenferroSr`, the batched Pfaffian engines) that production selects.
+//! objects (`TenferroSr`, the batched Pfaffian engines) that production selects.
 //! A future stage is added as one more stage trait and one more slot of [`StageBackend`]; existing implementations answer [`StageError::Unsupported`] until they
 //! provide it, never a silent CPU result.
 //!
 //! # Selection
 //!
-//! [`StageBackendKind`]: C-order CPU (default, the parity oracle) or tenferro CPU.
-//! `MVMC_RS_SR_BACKEND=c-order|tenferro` selects it for production SR; an invalid value is an
-//! error, never a fallback. The legacy CUDA stage backend was removed (#643); GPU work uses the
-//! device-resident runners of the standalone `gpu/mvmc-gpu-cuda` workspace.
+//! Production SR always runs on the tenferro CPU backend ([`acquire`], issue #775); the former
+//! C-order SR is a test reference (`crates/mvmc-core/tests/support/c_order_sr.rs`). The legacy
+//! CUDA stage backend was removed (#643); GPU work uses the device-resident runners of the
+//! standalone `gpu/mvmc-gpu-cuda` workspace.
 //!
-//! Production routes the SR stages through the selected backend. The measurement
+//! [`StageBackendKind`] (C-order CPU or tenferro CPU) still selects the measurement stages. The
+//! measurement
 //! routes stage A (Pfaffian/inverse tables) through [`PfaffianStages`] and stage B (local
 //! energy and Slater derivative) through [`MeasurementStages`] when the corresponding selector
 //! is non-default (issues #422, #519).
@@ -40,7 +41,7 @@ use pfapack::{dsktf2, utu2inv_real, utu2pfa_real, PivotIndex1Based, SqMat};
 use crate::c_timer::{CTimer, TimerEnv, CTIMER_N};
 use crate::measurement_backend::TenferroMeasurement;
 use crate::slater_derivative::SlaterDerivativeScratch;
-use crate::sr_backend::{COrderSr, SrStages, TenferroSr, TenferroStats};
+use crate::sr_backend::{SrStages, TenferroSr, TenferroStats, UnsupportedSr};
 use crate::state::VmcOptimizationState;
 
 /// Why a stage produced no result.
@@ -639,12 +640,12 @@ impl<'a> StageBackend<'a> {
         }
     }
 
-    /// C-order CPU: BLAS/LAPACK SR stages, the PfaPack Pfaffian and the inline measurement
-    /// kernels (default, parity oracle).
+    /// C-order CPU measurement: the PfaPack Pfaffian and the inline measurement kernels. It has
+    /// no SR stages ([`UnsupportedSr`]); production SR runs on [`StageBackend::tenferro_cpu`].
     pub fn c_order() -> StageBackend<'static> {
         StageBackend::new(
             "c-order-cpu",
-            Box::new(COrderSr::default()),
+            Box::new(UnsupportedSr),
             Box::new(COrderPfaffian),
         )
         .with_measurement(Box::new(COrderMeasurement::default()))
@@ -750,71 +751,37 @@ impl std::fmt::Debug for StageBackend<'_> {
 // Selection
 // ---------------------------------------------------------------------------------------
 
-/// Selectable backends.
+/// Selectable backends of the measurement stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageBackendKind {
-    /// C-order CPU (default, parity oracle).
+    /// C-order CPU (PfaPack Pfaffian, inline measurement kernels).
     COrder,
     /// tenferro eager ops on the CPU backend (`native`).
     TenferroCpu,
 }
 
-/// Environment variable selecting the production backend (`c-order`, `tenferro`).
-pub const SR_BACKEND_VARIABLE: &str = "MVMC_RS_SR_BACKEND";
+/// Name used in SR backend errors (SR has no selector: it always runs on tenferro).
+pub const SR_BACKEND_NAME: &str = "tenferro SR backend";
 
-/// Parse a selector value.
+/// Parse a measurement selector value.
 pub fn parse_stage_backend(value: &str) -> Result<StageBackendKind, String> {
     let v = value.trim().to_ascii_lowercase();
     match v.as_str() {
         "" | "c" | "c-order" | "corder" | "default" => Ok(StageBackendKind::COrder),
         "tenferro" | "tenferro-cpu" => Ok(StageBackendKind::TenferroCpu),
-        other => Err(format!(
-            "{SR_BACKEND_VARIABLE}={other:?} is not one of c-order, tenferro"
-        )),
+        other => Err(format!("{other:?} is not one of c-order, tenferro")),
     }
 }
 
-static OVERRIDE: Mutex<Option<StageBackendKind>> = Mutex::new(None);
-
-/// Process-wide override of the backend choice for tests (`None` restores env/default).
-pub fn set_stage_backend_override(kind: Option<StageBackendKind>) {
-    *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = kind;
-}
-
-/// The backend chosen by the override, then the environment, then the default (C order).
-///
-/// An invalid environment value is an error, never a silent fallback.
-pub fn try_selected_stage_backend() -> Result<StageBackendKind, String> {
-    if let Some(kind) = *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) {
-        return Ok(kind);
-    }
-    match std::env::var(SR_BACKEND_VARIABLE) {
-        Ok(v) => parse_stage_backend(&v),
-        Err(std::env::VarError::NotPresent) => Ok(StageBackendKind::COrder),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(format!("{SR_BACKEND_VARIABLE} is not valid UTF-8"))
-        }
-    }
-}
-
-/// Like [`try_selected_stage_backend`], but panics on an invalid value (library callers that
-/// reached production code without the CLI preflight; the CLI uses
-/// [`validate_selected_stage_backend`] before any IO).
-pub fn selected_stage_backend() -> StageBackendKind {
-    try_selected_stage_backend().unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// Startup preflight: resolve the selected backend and, for a non-default kind, open (and
-/// cache) it, so that an invalid selector or an unavailable backend is reported as an error
-/// before any IO instead of a panic in the first SR step. The default C-order backend needs no opening.
+/// Startup preflight of the SR backend: open (and cache) the tenferro CPU backend, so that an
+/// unavailable backend or an invalid `MVMC_RS_TENFERRO_*` setting is reported as an error
+/// before any IO instead of a panic in the first SR step.
 ///
 /// # Errors
 ///
-/// A message that names [`SR_BACKEND_VARIABLE`].
-pub fn validate_selected_stage_backend() -> Result<StageBackendKind, String> {
-    let kind = try_selected_stage_backend()?;
-    preflight_stage_backend(kind, SR_BACKEND_VARIABLE)?;
-    Ok(kind)
+/// A message that names [`SR_BACKEND_NAME`].
+pub fn validate_sr_backend() -> Result<(), String> {
+    preflight_stage_backend(StageBackendKind::TenferroCpu, SR_BACKEND_NAME)
 }
 
 /// Open (and cache) a non-default backend `kind` selected through `variable`, reporting every
@@ -1016,15 +983,11 @@ impl StageHandle {
     pub fn sr(&mut self) -> &mut dyn SrStages {
         self.backend().sr()
     }
-
-    pub(crate) fn is_owned(&self) -> bool {
-        matches!(self.storage, StageStorage::Owned(_))
-    }
 }
 
-/// Acquire the selected backend. An unavailable backend is a hard error.
+/// Acquire the production SR backend (tenferro CPU). An unavailable backend is a hard error.
 pub fn acquire() -> StageHandle {
-    acquire_kind(selected_stage_backend())
+    acquire_kind(StageBackendKind::TenferroCpu)
 }
 
 /// Acquire a backend of an explicit kind (shared instance for non-C-order kinds).
@@ -1039,7 +1002,7 @@ pub fn acquire_kind(kind: StageBackendKind) -> StageHandle {
                 let backend = m.lock().unwrap_or_else(|e| e.into_inner());
                 let team_lease = if let Some(team) = &backend.transient_cpu {
                     team.acquire()
-                        .unwrap_or_else(|e| panic!("{SR_BACKEND_VARIABLE}: {e}"));
+                        .unwrap_or_else(|e| panic!("stage backend {kind:?}: {e}"));
                     Some(CpuTeamLease(team.clone()))
                 } else {
                     None
@@ -1049,7 +1012,7 @@ pub fn acquire_kind(kind: StageBackendKind) -> StageHandle {
                     _team: team_lease,
                 }
             }
-            Err(e) => panic!("{SR_BACKEND_VARIABLE}: {e}"),
+            Err(e) => panic!("stage backend {kind:?}: {e}"),
         },
     }
 }

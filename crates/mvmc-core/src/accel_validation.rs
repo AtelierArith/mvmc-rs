@@ -21,15 +21,15 @@
 //!   iterations and whether upload/download are included.
 //!
 //! The harness drives the production backend object ([`StageBackend`], issue #437): the same
-//! `COrderSr`/`TenferroSr`/batched-Pfaffian stage objects that `stage_backend::acquire` hands
+//! `TenferroSr`/batched-Pfaffian stage objects that `stage_backend::acquire` hands
 //! to production, so a validated backend is the deployed one. A stage a
 //! backend does not provide returns [`StageError::Unsupported`]; it is listed as
 //! `Unsupported` in the report and never silently replaced by the CPU result. The model is a
 //! synthetic pairing-orbital system (`L` sites, `n` electrons, real skew-symmetric `F`) that
 //! exercises exactly the linear-algebra stages (Pfaffian + inverse, O store from the inverse,
 //! SR `S` and `g`); it is a validation fixture, not an mVMC physics model. The CPU oracle is
-//! `StageBackend::c_order()` (the production PfaPack sequence `dsktf2`, `utu2pfa_real`,
-//! `utu2inv_real` and the scalar SR loops).
+//! `StageBackend::c_order()` for the Pfaffian (the PfaPack sequence `dsktf2`, `utu2pfa_real`,
+//! `utu2inv_real`) and the defining sums of S and g ([`reference_sr_s_g`]).
 //!
 //! RNG contract: one electron draw, one empty-site draw and one acceptance draw per proposal,
 //! always in that order and always the same count (also for rejected proposals); the draw
@@ -39,7 +39,7 @@ use std::time::Instant;
 
 use sfmt19937::Sfmt19937Rng;
 
-use crate::stage_backend::{StageBackend, StageError};
+use crate::stage_backend::{SrSg, StageBackend, StageError};
 
 // ---------------------------------------------------------------------------------------------
 // Tolerances and deviations
@@ -545,7 +545,7 @@ pub fn replay(
     };
     let w = vec![1.0 / ns as f64; ns];
     let o_ref = flatten(&o_oracle.iter().collect::<Vec<_>>());
-    let ref_sg = oracle.sr().sr_s_g(&o_ref, ns, np, &energies, &w)?;
+    let ref_sg = reference_sr_s_g(&o_ref, ns, np, &energies, &w);
     let o_test = if o_backend.iter().all(Option::is_some) {
         flatten(
             &o_backend
@@ -570,6 +570,29 @@ pub fn replay(
     report.final_rng = rng.state_snapshot();
     report.rng_words = rng.words_consumed();
     Ok(report)
+}
+
+/// The SR oracle: `S` and `g` from their defining weighted sums over centered samples, one
+/// sequential sum per entry (`o` is column-major `nsample x npara`, `sum w = 1`).
+pub fn reference_sr_s_g(o: &[f64], ns: usize, np: usize, e: &[f64], w: &[f64]) -> SrSg {
+    let (d, de) = crate::stage_backend::centered(o, ns, np, e, w);
+    let mut s = vec![0.0; np * np];
+    let mut g = vec![0.0; np];
+    for q in 0..np {
+        for p in 0..np {
+            let mut acc = 0.0;
+            for k in 0..ns {
+                acc += w[k] * d[k + p * ns] * d[k + q * ns];
+            }
+            s[p + q * np] = acc;
+        }
+        let mut acc = 0.0;
+        for k in 0..ns {
+            acc += w[k] * d[k + q * ns] * de[k];
+        }
+        g[q] = acc;
+    }
+    SrSg { s, g }
 }
 
 /// Same-implementation repeatability: two fresh runs with the same input and seed must agree
@@ -918,7 +941,10 @@ mod tests {
         assert_eq!(rep.pf.max_abs, 0.0);
         assert_eq!(rep.flips, 0);
         assert!(rep.accepted > 0 && rep.accepted < rep.steps);
-        assert!(rep.pf.compared > 0 && rep.s.compared > 0);
+        assert!(rep.pf.compared > 0);
+        // The C-order composite has no SR stage (#775): reported, never replaced.
+        assert_eq!(rep.s.compared, 0);
+        assert!(rep.unsupported.iter().any(|u| u.starts_with("sr_s_g")));
     }
 
     #[test]
@@ -1041,11 +1067,12 @@ mod tests {
         );
         let (pf, sr) = bench_stages(&mut backend, &cfg, 1, 3);
         assert!(pf.is_none());
-        assert!(sr.is_some());
-        let (pf, _) = bench_stages(&mut StageBackend::tenferro_cpu().unwrap(), &cfg, 1, 3);
+        assert!(sr.is_none(), "the C-order composite has no SR stage (#775)");
+        let (pf, sr) = bench_stages(&mut StageBackend::tenferro_cpu().unwrap(), &cfg, 1, 3);
         assert!(
             pf.is_some(),
             "issue #613: tenferro provides the Pfaffian stage"
         );
+        assert!(sr.is_some());
     }
 }

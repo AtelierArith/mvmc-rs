@@ -287,6 +287,43 @@ To apply it:
   - Measurement Pfaffian (`MVMC_RS_MEASURE_PF_BACKEND`): runs the C-order PfaPack
     kernel; the per-sample `calc-m-all` default is faster. Not switched.
 
+## tenferro stages are the production implementation (2026-12-10, #775)
+
+**Decision (owner):** remove the double implementations. Where a stage has a tenferro
+implementation, that implementation is the single production implementation. The C-based
+(C-order) implementation moves into test code as a reference implementation. Backward
+compatibility of Rust APIs and of the `MVMC_RS_*_BACKEND` switches is not kept. This
+supersedes the three switch conditions of the previous section; the C 1.4.0 fixtures stay
+the numerical authority, with justified tolerances and an exact RNG contract.
+
+To apply it:
+
+- **Order:** SR first, then the measurement Pfaffian stage, then the measurement stage.
+- **Inputs:** a stage switches only when its tenferro implementation covers every input C
+  accepts. "No backward compatibility" covers Rust APIs, not C's input contract. Until
+  then the C-order code stays in production for the inputs tenferro rejects, and the
+  report says so; a hard `Unsupported` error is never the answer for a valid input.
+- **References:** the relocated C-order code is a secondary reference. Acceptance is the
+  C-fixture tests passing through the tenferro stage.
+- **Kernels that stay:** `calculate_local_energy*`, the `green_func*` kernels (Green
+  measurement, Lanczos, FSZ), the sampler and PfaPack in the sampler. They have no tenferro
+  counterpart and are not duplicates.
+
+Status:
+
+- **SR (#775): switched.**
+  - `TenferroSr` is the only production SR and `MVMC_RS_SR_BACKEND` is removed.
+  - `COrderSr` is in `crates/mvmc-core/tests/support/c_order_sr.rs`.
+  - The failure path reports LAPACK's INFO, and the CG DiagScale bound is justified per
+    component (see `docs/design/tenferro-migration.md`).
+  - Default-thread Opt timings (32 hardware threads, engine width 32) are recorded in
+    `docs/manual/12-accelerated-backends.md` section 12.4. L32 is up to 4% slower than
+    C-order SR because the held tenferro team slows the sampling sections; L64 is within
+    1%. The thread default is not tuned yet.
+  - Every production run now creates the tenferro engine's own thread team next to the
+    Rayon pool. How that fits "CPU threading: Rayon only" below is still open.
+- **Measurement Pfaffian and measurement:** not switched yet.
+
 ## CPU threading: Rayon only
 
 **Decision (2026-10-07, #479 / PR #484):** inner CPU threading stays on Rayon.

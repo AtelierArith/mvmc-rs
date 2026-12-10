@@ -20,7 +20,6 @@ pfapack = { workspace = true, features = ["blas-backend"] }
 mvmc-expert-parsers = { workspace = true }
 tenferro-tensor = { workspace = true }
 tenferro-cpu = { workspace = true }
-tenferro-einsum = { workspace = true }
 tenferro-linalg = { workspace = true }
 tenferro-runtime = { version = "0.13.0", default-features = false }
 num-complex = { workspace = true }

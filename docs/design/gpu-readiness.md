@@ -10,7 +10,7 @@ earlier C-order migration plan and its measurements.
 2026-11-04 update (#643): the legacy C-order GPU `StageBackend` route (`gpu-cuda` feature,
 CUDA provider, `MVMC_RS_*_BACKEND=cuda`, the CUDA sampler/measurement/SR stages) was removed.
 GPU work uses only the resident Opt/PhysCal runners. The tenferro CPU stages
-(`MVMC_RS_SR_BACKEND=tenferro`, `MVMC_RS_MEASURE_BACKEND=tenferro`) and the sections that
+(tenferro SR, the only production SR since #775; `MVMC_RS_MEASURE_BACKEND=tenferro`) and the sections that
 describe them stay current; the remaining CUDA text is historical.
 
 Status: design and inventory (issue #417, related to #185, #360, #361). No production
@@ -778,7 +778,7 @@ trait, so the multi-walker run is the unchanged optimizer with `ThreadReducer`, 
 reducer in which `W` walker threads stand in for the MPI communicator (sums, broadcasts, MAX of
 the comm1 INFO, barrier, `rank`/`world_size`/`seed_offset`). No SR code is duplicated, and the
 collective sequence, seeds and draw order are those of the MPI run; the SR assembly can run
-through either backend of #421 (`MVMC_RS_SR_BACKEND`).
+through the SR stages of #421 (tenferro only since #775).
 
 * **Reduction order.** `ThreadReducer` sums in rank order as a left fold,
   `((v0 + v1) + v2) + ...`, identical on every walker and independent of thread scheduling.
@@ -989,7 +989,7 @@ Gaps found while writing both (candidates for upstream requests, none filed here
 ### 11.6 Validation harness (#424) and the invM convention
 
 `mvmc_gpu::stages::BatchedStages` implements `PfaffianStages` on every
-batched backend (section 14; `into_stage_backend()` composes it with the C-order SR stages). CPU variants
+batched backend (section 14; `into_stage_backend()` composes it with the C-order measurement and, since #775, no SR stage). CPU variants
 (`CpuPfapack`, rayon, `ExtensionOp`, tensor-native) run the teacher-forced replay with the flip
 detector in normal CI (`crates/mvmc-gpu/tests/accel_harness.rs`: 0 flips, 0 defects, Pfaffian
 bit-identical for pfapack/`ExtensionOp`, inverse max abs 5.7e-14 for tensor-native, minimum
@@ -1004,15 +1004,15 @@ A production integration must apply that flip when storing into the sampler tabl
 
 ## 12. SR pathfinder through tenferro (issue #421)
 
-Status: implemented; opt-in (`MVMC_RS_SR_BACKEND=tenferro`), C order stays the default and the
-parity oracle. This also starts the stage-level backend trait of section 5.2.
+Status: implemented; the only production SR since #775 (`MVMC_RS_SR_BACKEND` was removed and
+the C-order SR moved to `crates/mvmc-core/tests/support/c_order_sr.rs` as a test reference). This also starts the stage-level backend trait of section 5.2.
 
 ### 12.1 What exists
 
 * `crates/mvmc-core/src/sr_backend.rs`: trait `SrStages` (formerly `SrBackend`, section 14) with the stages `gram_real`,
-  `gram_complex`, `assemble_s_g`, `cholesky_solve`, `cg_local_product`. `COrderSr` is the former
-  inline code moved behind the trait without changing an operation (default outputs are
-  byte-identical, checked by the full fixture suite). `TenferroSr` uses tenferro eager ops:
+  `gram_complex`, `assemble_s_g`, `cholesky_solve`, `cg_local_product`. `COrderSr` was the former
+  inline code moved behind the trait without changing an operation (until #775 its outputs
+  were byte-identical, checked by the full fixture suite; it is now a test reference). `TenferroSr` uses tenferro eager ops:
   `dot_general` (Gram, CG, outer product), elementwise `sub`/`mul` (S and g assembly),
   `cholesky` plus two `triangular_solve` (solve) on the tenferro CPU runtime. (The device
   placement and its CUDA gate were removed in #643.)
@@ -1112,13 +1112,13 @@ objects that production selects ("validated means deployed").
 * `mvmc_core::stage_backend::StageBackend<'a>`: the single backend object composing one
   implementation per stage trait (`sr()`, `pfaffian()`, `label()`, `provider()`). Mixed
   backends are expressed by composition (`with_pfaffian`).
-* Selection, `StageBackendKind`: C-order CPU (default, parity oracle: `COrderSr` +
-  `COrderPfaffian`) and tenferro CPU (`TenferroSr` + unsupported Pfaffian). Production reads
-  `MVMC_RS_SR_BACKEND=c-order|tenferro`; `acquire()` returns a handle to a process-wide shared
-  instance (non-C-order kinds are built once). The CUDA kind was removed in #643; `cuda` is an
+* Selection, `StageBackendKind`: C-order CPU (`COrderPfaffian`, the measurement default) and
+  tenferro CPU. Production SR has no selector since #775: `acquire()` always returns a handle
+  to the process-wide shared tenferro instance (built once). Before #775 production read
+  `MVMC_RS_SR_BACKEND=c-order|tenferro`. The CUDA kind was removed in #643; `cuda` is an
   invalid value like any other.
 * Harness: `accel_validation::{replay, repeatability, bench_stages}` take a `StageBackend`; the
-  oracle is `StageBackend::c_order()`.
+  oracle is `StageBackend::c_order()` for the Pfaffian and `reference_sr_s_g` for S and g.
 
 ### 14.2 Where things went
 
@@ -1127,7 +1127,7 @@ objects that production selects ("validated means deployed").
 | `SrBackend` (#421) | `SrStages` (+ `provider`, `stats`, `sr_s_g`) |
 | `SrBackendKind`, `acquire`, `set_sr_backend_override` | `StageBackendKind`, `stage_backend::acquire`, `set_stage_backend_override` |
 | `AcceleratedStages::{pfaffian_inverse, sr_s_g}` | `PfaffianStages::pfaffian_inverse[_batch]`, `SrStages::sr_s_g` |
-| `CpuOracle` | `COrderPfaffian` + `COrderSr` (`StageBackend::c_order()`) |
+| `CpuOracle` | `COrderPfaffian` (`StageBackend::c_order()`); SR: `accel_validation::reference_sr_s_g` (#775) |
 | `TenferroCpuStages`, `gpu::stages::EagerStages` | `TenferroSr` (host or device placement) |
 | `BatchedStages` (`impl AcceleratedStages`) | `BatchedStages` (`impl PfaffianStages`, `into_stage_backend`) |
 
@@ -1149,7 +1149,7 @@ assembles the planes of a whole batch in the batched layout `[n, n, NQP * B]` (t
 Pfaffian, all-zero plane, out-of-range site) fails its whole sample like `calc_m_all_real`.
 
 * Selection: `MVMC_RS_MEASURE_PF_BACKEND=calc-m-all|c-order|tenferro` (default
-  `calc-m-all`, the unchanged C-order kernels). It is separate from `MVMC_RS_SR_BACKEND`
+  `calc-m-all`, the unchanged C-order kernels). It was separate from the former `MVMC_RS_SR_BACKEND`
   because tenferro 0.7.1 has SR stages but no Pfaffian: a backend without the stage, or a
   complex/FSZ mode, is a hard error, never a fallback.
 * Validation: `c-order` through the stage is the same PfaPack sequence and is byte-identical to

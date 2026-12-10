@@ -1072,15 +1072,21 @@ fn independent_sr_and_copies(size: usize) {
             "analytic complex HO",
         );
     }
+    let complex_diagonal_lengths = [width];
     for diagonal_only in [false, true] {
         let mut final_oo = vec![C::new(88.0, 0.0); width * (width + 2)];
         observed_entry_call(
             if diagonal_only {
                 "vmc_main_cal.jl:3590 complex CG finalizer"
             } else {
-                "vmc_main_cal.jl:3630 complex full Gram"
+                // The full Gram runs as one tenferro `dot_general` (#775), not a Rayon site.
+                "complex full Gram tenferro backend (not Julia @threads site)"
             },
-            &[width],
+            if diagonal_only {
+                &complex_diagonal_lengths
+            } else {
+                &[]
+            },
             || {
                 finalize_oo_store(
                     &mut final_oo,

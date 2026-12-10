@@ -49,6 +49,8 @@ pub mod reducer;
 pub mod run;
 pub mod sampling;
 mod serial_blas;
+#[doc(hidden)]
+pub use serial_blas::initialize as initialize_serial_blas;
 mod slater_derivative;
 pub mod slater_update;
 pub mod sr;

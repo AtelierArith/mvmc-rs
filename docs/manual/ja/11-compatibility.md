@@ -69,7 +69,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 19 | MPIのグリーン関数のリダクション | ランク0への `MPI_Reduce` | all-reduce、ルートが書き出し |
 | 20 | 負の `DSROptStepDt` | `SRFlag` を設定し正の値に変換 | パーサーは同じ処理を行う |
 | 21 | `modpara.def` の電子数キー | `Nelectron`, `Ne` | 同じキーを受理 |
-| 22 | `MVMC_RS_SR_BACKEND=tenferro` または `cuda` での SR ステージ | 該当なし | オプトインの Rust 拡張([第 12 章](12-accelerated-backends.md)): RNG の消費と Metropolis のプロトコルは同じ。SR の Gram、求解、CG 積は C 順序パスと導出された境界内で一致し、バイト単位では一致しない。デフォルトの `c-order` パスは変更なし |
+| 22 | tenferro での SR ステージ | BLAS/LAPACK | 本番の SR は tenferro で実行([第 12 章](12-accelerated-backends.md)、#775): RNG の消費と Metropolis のプロトコルは同じ。SR の Gram、求解、CG 積は導出された境界内で C の参照と一致し、バイト単位では一致しない。C 順序の SR はテスト用の参照実装のみ |
 | 23 | SR-CG の失敗(1.4.0) | 破綻または上限到達で `-(iter+1)` を返す。`NSRCGAbortOnFail 1`(既定)なら `MPI_Abort`。`NSRCGFallback` はもう一方の解法で再試行 | 同じメッセージと `zvo_SRinfo.dat` の状態値。中断は行を書く前のエラー。常駐GPUは中断/続行の規則を移植済みで、フォールバックは未対応 |
 | 24 | 活性パラメータのない SR-CG($n_S=0$) | 1.4.0 は `-(0+1)` を報告し、既定では中断し、`r[0]` を範囲外で読む | 厳密な何もしないステップ(#682) |
 | 25 | 負の `DSROptStepDt` での SR-CG | 1.4.0 は中断 | 出力の前に拒否 |

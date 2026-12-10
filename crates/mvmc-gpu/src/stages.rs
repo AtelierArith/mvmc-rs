@@ -36,8 +36,8 @@ impl<'a> BatchedStages<'a> {
         }
     }
 
-    /// The C-order SR stages (`COrderSr`) composed with this Pfaffian stage in one
-    /// [`StageBackend`] labelled like the stage.
+    /// This Pfaffian stage with the C-order measurement in one [`StageBackend`] labelled like
+    /// the stage. It has no SR stages (production SR runs on tenferro).
     pub fn into_stage_backend(self) -> StageBackend<'a> {
         let label = self.label.clone();
         StageBackend::c_order().with_pfaffian(&label, Box::new(self))

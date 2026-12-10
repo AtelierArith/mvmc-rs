@@ -8,31 +8,28 @@
 //! 3. the Cholesky solve of `S x = g` (`sr.rs`),
 //! 4. the sampled CG matrix-vector product (`sr_cg.rs`).
 //!
-//! Two implementations exist:
+//! [`TenferroSr`] is the production implementation (issue #775). It routes the stages
+//! through tenferro eager ops (`dot_general`, `cholesky`, `triangular_solve`) on one
+//! process-wide CPU engine, built once and reused (eager op calls cost tens of microseconds, so
+//! the engine and the constant CG operands are never rebuilt per call). The S matrix and force
+//! assembly is a gather of the active block with one product and one subtraction per entry; it
+//! runs as the scalar loop [`assemble_s_g_into`] in C order.
 //!
-//! * [`COrderSr`] is the default and the parity oracle. It is the former code moved behind
-//!   the trait without changing a single operation (LAPACK `dpotrf`/`dpotrs`, BLAS `dsyrk` and
-//!   `dgemv`, the sequential complex Gram sum), so default outputs stay byte-identical.
-//! * [`TenferroSr`] routes the same stages through tenferro eager ops (`dot_general`,
-//!   `cholesky`, `triangular_solve`, elementwise `sub`/`mul`) on one process-wide runtime,
-//!   built once and reused (eager op calls cost 26-126 us each, so the runtime and the
-//!   constant operands are never rebuilt per call). It is opt-in
-//!   (`MVMC_RS_SR_BACKEND=tenferro`) and is validated against [`COrderSr`] with explicit
-//!   tolerances (`crates/mvmc-core/tests/sr_backend_421.rs`, `docs/NUMERICAL_COMPARISONS.md`).
+//! The former C-order implementation (BLAS `dgemm`/`dgemv`, LAPACK `dpotrf`/`dpotrs`, the
+//! sequential complex Gram sum) is a test reference only
+//! (`crates/mvmc-core/tests/support/c_order_sr.rs`). Results are compared with the C 1.4.0
+//! fixtures with the tolerances of `docs/NUMERICAL_COMPARISONS.md`; bit identity with C is not
+//! a production requirement (`docs/PROJECT_DECISIONS.md`).
 //!
 //! The CPU engine uses tenferro's `native` provider. The `blas` provider is not selected
 //! or validated by this workspace.
 //!
-//! # Complex Gram sample order
+//! # Gram summation order
 //!
-//! The complex store Gram in the C-order path is a plain sequential sum over samples for
-//! every entry (`observables.rs`, `sr_backend::c_order_gram_complex`). A general GEMM may reassociate the
-//! sample sum and change both the rounding and the sign of exact zeros, which changes the
-//! direct SR input even for an identical RNG trajectory; the default path therefore pins the
-//! order. The tenferro path uses `dot_general` (blocked GEMM) and is allowed to differ by the
-//! reassociation error, bounded by `samples * eps * sum_s |O_is| |O_js|` per entry; the
-//! equivalence test uses exactly that bound with a safety factor. The decision is: C order
-//! stays authoritative and default, the accelerated order is opt-in and tolerance-validated.
+//! `dot_general` (blocked GEMM) may reassociate the sample sum of each Gram entry and change
+//! both the rounding and the sign of exact zeros relative to C's sequential order. The
+//! difference is bounded by `samples * eps * sum_s |O_is| |O_js|` per entry; the reference
+//! tests use that bound with a safety factor.
 
 use std::sync::Arc;
 
@@ -245,7 +242,7 @@ pub trait SrStages: Send {
     /// Solve the symmetric positive-definite system `S x = rhs` in place (`rhs` becomes `x`).
     ///
     /// `Err(())` mirrors C's `info != 0` or a nonfinite solution; `s` may be overwritten.
-    #[allow(clippy::result_unit_err)] // same contract as the C-order `info != 0` result
+    #[allow(clippy::result_unit_err)] // same contract as LAPACK `info != 0`
     fn cholesky_solve(&mut self, s: &mut [f64], rhs: &mut [f64], n: usize) -> Result<(), ()>;
 
     /// Local sampled CG product `z = O_r O_r^T x + O_i O_i^T x` (no mean/diagonal/MPI terms).
@@ -258,7 +255,7 @@ pub trait SrStages: Send {
 
     /// Fused direct SR step: Gram `O O^T`, S/g assembly with the active map and the diagonal
     /// shift, Cholesky solve; returns `x`. Composed from this backend's own stages by default
-    /// (for [`COrderSr`] that is the production sequence and the parity oracle).
+    /// (the production sequence of [`TenferroSr`]).
     fn direct_step(&mut self, input: &DirectStepInput<'_>) -> Result<Vec<f64>, StageError> {
         let (n, nm) = (input.n, input.map.len());
         let mut gram = vec![0.0; n * n];
@@ -294,140 +291,15 @@ pub trait SrStages: Send {
 }
 
 // ---------------------------------------------------------------------------------------
-// C-order implementation (default, parity oracle)
+// S matrix assembly and the unsupported stage
 // ---------------------------------------------------------------------------------------
-
-/// The C-order SR implementation: the former inline code behind the trait, operation for
-/// operation. Holds only the reusable CG intermediate vectors.
-#[derive(Debug, Default)]
-pub struct COrderSr {
-    y_real: Vec<f64>,
-    y_imag: Vec<f64>,
-}
-
-/// Real store Gram `O O^T` as C `calculateOO_Store_real` computes it: one `DGEMM('N', 'T')`
-/// of the `[n, samples]` store with itself (`vmccal.c:714-718`), full matrix, for every size.
-///
-/// Julia selected SYRK for `max(n, samples) >= 4` and a generic `muladd` loop below; neither is
-/// C's call (issue #449). The summation inside DGEMM is the BLAS provider's; the sampled sum per
-/// entry runs over the samples in order.
-pub(crate) fn c_order_gram_real(store: &[f64], n: usize, sample_size: usize, out: &mut [f64]) {
-    let dim = i32::try_from(n).expect("SR Gram dimension must fit BLAS LP64");
-    let samples = i32::try_from(sample_size).expect("sample count must fit BLAS LP64");
-    // SAFETY: O is [n, samples] with leading dimension n; the output has n*n entries.
-    unsafe {
-        blas::dgemm(
-            b'N',
-            b'T',
-            dim,
-            dim,
-            samples,
-            1.0,
-            store,
-            dim,
-            store,
-            dim,
-            0.0,
-            &mut out[..n * n],
-            dim,
-        );
-    }
-}
-
-/// Accumulate `block` (`cols` consecutive output columns starting at `j0`) over all samples.
-///
-/// Every entry `(i, j)` is the sample-ordered sum `0 + p_0 + p_1 + ...` of the separately
-/// rounded products `p_s = raw[i, s] * conj(raw[j, s])` (`(a.re c.re - a.im c.im, a.re c.im +
-/// a.im c.re)` with `c = conj(raw[j, s])`, the `num_complex` product), exactly as the plain
-/// per-entry loop computes it; only the loop nest differs. Plain IEEE multiplies and additions
-/// only (Rust never fuses `a * b + c`), so every compiled instance, scalar, SSE2 or AVX2, gives
-/// bit-identical results. The inner loop works on four rows at a time in arrays of plain `f64`
-/// so that the compiler can vectorize across the rows.
-#[inline(always)]
-#[allow(clippy::chunks_exact_to_as_chunks)]
-fn gram_block(
-    raw: &[Complex64],
-    n: usize,
-    samples: usize,
-    j0: usize,
-    cols: usize,
-    block: &mut [Complex64],
-) {
-    block.fill(Complex64::new(0.0, 0.0));
-    for sample in 0..samples {
-        let o = &raw[sample * n..(sample + 1) * n];
-        for k in 0..cols {
-            let conj_j = o[j0 + k].conj();
-            let (cr, ci) = (conj_j.re, conj_j.im);
-            let column = &mut block[k * n..(k + 1) * n];
-            let mut acc_chunks = column.chunks_exact_mut(4);
-            let mut o_chunks = o.chunks_exact(4);
-            for (acc, os) in (&mut acc_chunks).zip(&mut o_chunks) {
-                let mut pr = [0.0_f64; 4];
-                let mut pi = [0.0_f64; 4];
-                for t in 0..4 {
-                    pr[t] = os[t].re * cr - os[t].im * ci;
-                    pi[t] = os[t].re * ci + os[t].im * cr;
-                }
-                for t in 0..4 {
-                    acc[t].re += pr[t];
-                    acc[t].im += pi[t];
-                }
-            }
-            for (acc, &oi) in acc_chunks
-                .into_remainder()
-                .iter_mut()
-                .zip(o_chunks.remainder())
-            {
-                *acc += oi * conj_j;
-            }
-        }
-    }
-}
-
-/// Complex store Gram with the authoritative sequential sample sum per entry.
-pub(crate) fn c_order_gram_complex(
-    store: &[Complex64],
-    n: usize,
-    samples: usize,
-) -> Vec<Complex64> {
-    let raw = store;
-    let mut gram = vec![Complex64::new(0.0, 0.0); n * n];
-    // One column is `n * samples` complex multiply-adds (about 3 ns each).
-    let parallel = crate::threading::inner_parallel_work(n, 3 * n * samples);
-    let observed =
-        crate::threading::observe_kernel(crate::threading::ObservedWork::Entry, parallel);
-    let _scope = crate::threading::profile_scope(parallel, n);
-    // Four output columns are accumulated side by side while the stored samples are streamed
-    // once: every entry `(i, j)` still receives `raw[i, s] * conj(raw[j, s])` for `s = 0, 1, ...`
-    // in order, one separately rounded product and one addition each, so the result is
-    // bit-identical to the plain per-entry loop over the samples (issue #448; that loop walked
-    // the store with stride `n` and was 16x slower than C's ZGEMM on the FSZ benchmark).
-    const BLOCK: usize = 4;
-    let update = |block_index: usize, block: &mut [Complex64]| {
-        let j0 = block_index * BLOCK;
-        let cols = block.len() / n;
-        for _ in 0..cols {
-            let _entry = observed.enter_item();
-        }
-        gram_block(raw, n, samples, j0, cols, block);
-    };
-    if parallel {
-        crate::threading::par_chunks_mut(&mut gram, BLOCK * n, update);
-    } else if n > 0 {
-        gram.chunks_mut(BLOCK * n)
-            .enumerate()
-            .for_each(|(b, block)| update(b, block));
-    }
-    gram
-}
 
 /// S matrix and force assembly in C order (`stcopt.c:69`): one pass over the active block,
 /// `S[si, sj] = OO[pi, pj] - <O_pi> <O_pj>` times `1 + sta_del` on the diagonal and
-/// `g = -2 dt (HO - HO_0 <O>)`. Both backends use it: the stage is a gather of the active
-/// block with one product and one subtraction per entry, so there is no bulk linear algebra
-/// to hand to tenferro, and separate tensor kernels only added full-size passes (issue #753).
-fn assemble_s_g_c_order(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64]) {
+/// `g = -2 dt (HO - HO_0 <O>)`. The stage is a gather of the active block with one product
+/// and one subtraction per entry, so there is no bulk linear algebra to hand to tenferro, and
+/// separate tensor kernels only added full-size passes (issue #753).
+pub fn assemble_s_g_into(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64]) {
     let n_smat = input.map.len();
     let ratio_diag = 1.0 + input.sta_del;
     // C stcopt.c:69 `omp parallel for` over the S entries; every entry has one
@@ -451,166 +323,84 @@ fn assemble_s_g_c_order(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64
     });
 }
 
-impl SrStages for COrderSr {
-    fn cg_step(&mut self, input: &CgStepInput<'_>) -> Result<CgStepResult, StageError> {
-        cg_step_with(self, input)
-    }
+/// An SR stage that always reports [`StageError::Unsupported`]: the SR slot of a
+/// [`StageBackend`](crate::stage_backend::StageBackend) that only serves the Pfaffian or the
+/// measurement stage.
+#[derive(Debug, Clone, Default)]
+pub struct UnsupportedSr;
 
+impl UnsupportedSr {
+    fn refuse<T>(&self) -> Result<T, StageError> {
+        Err(StageError::Unsupported(
+            "this stage backend provides no SR stages".to_string(),
+        ))
+    }
+}
+
+impl SrStages for UnsupportedSr {
     fn label(&self) -> String {
-        "c-order-cpu".to_string()
+        "unsupported".to_string()
     }
 
     fn provider(&self) -> String {
-        "BLAS/LAPACK (dsyrk, dgemv, dpotrf/dpotrs) + scalar loops".to_string()
+        "unsupported".to_string()
     }
 
     fn sr_s_g(
         &mut self,
-        o: &[f64],
-        ns: usize,
-        np: usize,
-        e: &[f64],
-        w: &[f64],
+        _o: &[f64],
+        _ns: usize,
+        _np: usize,
+        _e: &[f64],
+        _w: &[f64],
     ) -> Result<SrSg, StageError> {
-        let (d, de) = centered(o, ns, np, e, w);
-        let mut s = vec![0.0; np * np];
-        let mut g = vec![0.0; np];
-        for q in 0..np {
-            for p in 0..np {
-                let mut acc = 0.0;
-                for k in 0..ns {
-                    acc += w[k] * d[k + p * ns] * d[k + q * ns];
-                }
-                s[p + q * np] = acc;
-            }
-            let mut acc = 0.0;
-            for k in 0..ns {
-                acc += w[k] * d[k + q * ns] * de[k];
-            }
-            g[q] = acc;
-        }
-        Ok(SrSg { s, g })
+        self.refuse()
     }
 
     fn gram_real(
         &mut self,
-        store: &[f64],
-        n: usize,
-        samples: usize,
-        out: &mut [f64],
+        _store: &[f64],
+        _n: usize,
+        _samples: usize,
+        _out: &mut [f64],
     ) -> Result<(), StageError> {
-        c_order_gram_real(store, n, samples, out);
-        Ok(())
+        self.refuse()
     }
 
     fn gram_complex(
         &mut self,
-        store: &[Complex64],
-        n: usize,
-        samples: usize,
+        _store: &[Complex64],
+        _n: usize,
+        _samples: usize,
     ) -> Result<Vec<Complex64>, StageError> {
-        Ok(c_order_gram_complex(store, n, samples))
+        self.refuse()
     }
 
     fn assemble_s_g(
         &mut self,
-        input: &SrAssembleInput<'_>,
-        s: &mut [f64],
-        g: &mut [f64],
+        _input: &SrAssembleInput<'_>,
+        _s: &mut [f64],
+        _g: &mut [f64],
     ) -> Result<(), StageError> {
-        assemble_s_g_c_order(input, s, g);
-        Ok(())
+        self.refuse()
     }
 
-    fn cholesky_solve(&mut self, s: &mut [f64], rhs: &mut [f64], n: usize) -> Result<(), ()> {
-        crate::sr::cholesky_solve(s, rhs, n)
+    fn cholesky_solve(&mut self, _s: &mut [f64], _rhs: &mut [f64], _n: usize) -> Result<(), ()> {
+        Err(())
     }
 
     fn cg_local_product(
         &mut self,
-        m: &CgSamples<'_>,
-        x: &[f64],
-        z: &mut [f64],
+        _samples: &CgSamples<'_>,
+        _x: &[f64],
+        _z: &mut [f64],
     ) -> Result<(), StageError> {
-        let complex = !m.imag.is_empty();
-        if m.samples == 0 {
-            z.fill(0.0);
-            return Ok(());
-        }
-        self.y_real.resize(m.samples, 0.0);
-        if complex {
-            self.y_imag.resize(m.samples, 0.0);
-        }
-        crate::serial_blas::initialize();
-        let rows = i32::try_from(m.components).expect("CG component count must fit BLAS LP64");
-        let cols = i32::try_from(m.samples).expect("CG sample count must fit BLAS LP64");
-        // SAFETY: matrix buffers have exactly rows*cols entries, leading
-        // dimensions are rows, and every input/output vector has the
-        // required length. Mutable outputs never alias matrix/input views.
-        unsafe {
-            blas::dgemv(
-                b'T',
-                rows,
-                cols,
-                1.0,
-                m.real,
-                rows,
-                x,
-                1,
-                0.0,
-                &mut self.y_real,
-                1,
-            );
-            if complex {
-                blas::dgemv(
-                    b'T',
-                    rows,
-                    cols,
-                    1.0,
-                    m.imag,
-                    rows,
-                    x,
-                    1,
-                    0.0,
-                    &mut self.y_imag,
-                    1,
-                );
-            }
-            blas::dgemv(
-                b'N',
-                rows,
-                cols,
-                1.0,
-                m.real,
-                rows,
-                &self.y_real,
-                1,
-                0.0,
-                z,
-                1,
-            );
-            if complex {
-                blas::dgemv(
-                    b'N',
-                    rows,
-                    cols,
-                    1.0,
-                    m.imag,
-                    rows,
-                    &self.y_imag,
-                    1,
-                    1.0,
-                    z,
-                    1,
-                );
-            }
-        }
-        Ok(())
+        self.refuse()
     }
 }
 
 // ---------------------------------------------------------------------------------------
-// tenferro implementation (opt-in)
+// tenferro implementation (production)
 // ---------------------------------------------------------------------------------------
 
 /// Cached constant CG operand (`[components, samples (+ samples)]`), keyed by version.
@@ -875,6 +665,34 @@ impl TenferroSr {
         self.stats
     }
 
+    /// LAPACK `dpotrf` INFO for a failed factorization: the order of the smallest leading
+    /// principal minor of `s` that is not positive definite (C's DPOSV stops there). tenferro's
+    /// Cholesky reports the failure without the index, so the leading blocks are factored
+    /// again, by bisection, on the same engine. A block fails when its factorization fails or
+    /// gives a nonfinite factor. Only the failure path pays for this.
+    fn first_failing_minor(&self, s: &[f64], n: usize) -> i32 {
+        let fails = |k: usize| -> bool {
+            let shape = [k, k];
+            let factored = self.exec(|engine| {
+                let a = TypedTensorView::from_slice(shape, [1, n as isize], 0, &s[..n * n])?;
+                let l = a.cholesky(engine)?;
+                Ok(l.host_data()?.iter().all(|v| v.is_finite()))
+            });
+            !matches!(factored, Ok(true))
+        };
+        // Smallest failing k in 1..=n; n when no smaller block fails.
+        let (mut lo, mut hi) = (1, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fails(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        i32::try_from(lo).unwrap_or(i32::MAX)
+    }
+
     /// Run `f` with the engine borrowed once for the whole stage.
     fn exec<T>(
         &self,
@@ -957,7 +775,7 @@ impl SrStages for TenferroSr {
             out[..n * n].copy_from_slice(gram.host_data()?);
             Ok(())
         })?;
-        // GEMM does not guarantee exact symmetry; the C-order SYRK copies one triangle.
+        // GEMM does not guarantee exact symmetry; C copies one triangle of the product.
         // Symmetrize the same way so downstream S is exactly symmetric.
         for j in 0..n {
             for i in j + 1..n {
@@ -989,7 +807,7 @@ impl SrStages for TenferroSr {
         s: &mut [f64],
         g: &mut [f64],
     ) -> Result<(), StageError> {
-        assemble_s_g_c_order(input, s, g);
+        assemble_s_g_into(input, s, g);
         Ok(())
     }
 
@@ -1009,13 +827,22 @@ impl SrStages for TenferroSr {
             Ok(x.host_data()?.to_vec())
         });
         match solved {
-            Ok(x) if x.iter().all(|v| v.is_finite()) => {
-                rhs[..n].copy_from_slice(&x);
-                Ok(())
+            Ok(x) => {
+                // LAPACK `dpotrf`/`dpotrs` report INFO 0 on success; C's DPOSV reaches the
+                // substitution only then.
+                crate::sr::observer::lapack_status(true, 0);
+                crate::sr::observer::lapack_status(false, 0);
+                if x.iter().all(|v| v.is_finite()) {
+                    rhs[..n].copy_from_slice(&x);
+                    Ok(())
+                } else {
+                    Err(())
+                }
             }
-            Ok(_) => Err(()),
             Err(e) => {
                 tracing::debug!("{e}");
+                let info = self.first_failing_minor(s, n);
+                crate::sr::observer::lapack_status(true, info);
                 Err(())
             }
         }
@@ -1072,88 +899,6 @@ impl SrStages for TenferroSr {
         })();
         crate::engine_resource::clear_upper_vector_state();
         product.map_err(err)
-    }
-}
-
-#[cfg(test)]
-mod complex_gram_tests {
-    use super::*;
-
-    /// The plain per-entry loop the blocked kernel replaced (issue #448).
-    pub(super) fn plain_for_timing(
-        store: &[Complex64],
-        n: usize,
-        samples: usize,
-    ) -> Vec<Complex64> {
-        plain(store, n, samples)
-    }
-
-    fn plain(store: &[Complex64], n: usize, samples: usize) -> Vec<Complex64> {
-        let mut gram = vec![Complex64::new(0.0, 0.0); n * n];
-        for j in 0..n {
-            for i in 0..n {
-                let mut sum = Complex64::new(0.0, 0.0);
-                for sample in 0..samples {
-                    sum += store[i + sample * n] * store[j + sample * n].conj();
-                }
-                gram[i + j * n] = sum;
-            }
-        }
-        gram
-    }
-
-    #[test]
-    fn blocked_complex_gram_is_bit_identical_to_the_plain_loop() {
-        let mut state = 12345_u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5
-        };
-        for n in [1usize, 2, 3, 4, 5, 7, 8, 11, 16, 17] {
-            for samples in [1usize, 2, 7, 33] {
-                let store: Vec<Complex64> = (0..n * samples)
-                    .map(|_| Complex64::new(next(), next()))
-                    .collect();
-                let expected = plain(&store, n, samples);
-                let actual = c_order_gram_complex(&store, n, samples);
-                for (k, (a, e)) in actual.iter().zip(&expected).enumerate() {
-                    assert_eq!(a.re.to_bits(), e.re.to_bits(), "n={n} s={samples} re {k}");
-                    assert_eq!(a.im.to_bits(), e.im.to_bits(), "n={n} s={samples} im {k}");
-                }
-            }
-        }
-    }
-
-    /// Timing aid for issue #448 (`cargo nextest run --run-ignored only gram_kernel_timing`).
-    #[test]
-    #[ignore = "timing aid"]
-    fn gram_kernel_timing() {
-        let (n, samples) = (160usize, 1000usize);
-        let raw: Vec<Complex64> = (0..n * samples)
-            .map(|i| Complex64::new((i % 17) as f64 * 0.1, (i % 13) as f64 * 0.07))
-            .collect();
-        let time = |label: &str, f: &mut dyn FnMut()| {
-            f();
-            let start = std::time::Instant::now();
-            for _ in 0..5 {
-                f();
-            }
-            eprintln!("{label}: {:.1} ms", start.elapsed().as_secs_f64() * 200.0);
-        };
-        time("plain per-entry (old)", &mut || {
-            std::hint::black_box(super::complex_gram_tests::plain_for_timing(
-                &raw, n, samples,
-            ));
-        });
-        time("blocked (production kernel)", &mut || {
-            let mut out = vec![Complex64::new(0.0, 0.0); n * n];
-            for (b, block) in out.chunks_mut(4 * n).enumerate() {
-                gram_block(&raw, n, samples, b * 4, block.len() / n, block);
-            }
-            std::hint::black_box(out);
-        });
     }
 }
 

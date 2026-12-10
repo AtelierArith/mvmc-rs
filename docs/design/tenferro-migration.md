@@ -2,6 +2,15 @@
 
 The root and standalone CUDA workspaces use the caller-owned tenferro Engine API. The root workspace compiles the tenferro CPU kernels for the dtypes it uses and remains independent of CUDA. The benchmark and CUDA workspaces maintain separate lockfiles; the locks are authoritative for each dependency graph.
 
+## Production SR (issue #775)
+
+Since #775 the tenferro SR stages (`TenferroSr`) are the only production SR, by owner decision (`docs/PROJECT_DECISIONS.md`, "tenferro stages are the production implementation"). `MVMC_RS_SR_BACKEND` was removed. The former C-order SR (`dgemm` Gram, sequential complex Gram, `dpotrf`/`dpotrs`, `dgemv` CG product) lives in `crates/mvmc-core/tests/support/c_order_sr.rs` as a test reference; the C 1.4.0 fixtures stay the authority. Two contracts were added to the tenferro solve before the switch:
+
+- A failed Cholesky reports LAPACK's INFO, the order of the first leading principal minor that is not positive definite, found by factoring the leading blocks again, by bisection, on the failure path only. C's DPOSV skips the substitution in that case, and so does the tenferro solve.
+- The fixed-input CG comparison with C (`sr_cg.rs`) scales the absolute bound of the DiagScale direction by `1 / |dq|`, the clamped preconditioner: a residual difference within the budget reaches the direction multiplied by it (measured: complex DiagScale limit 1, component 31, `dq = 1.0e-3`, direction error 2.6e-12 from a residual error of 3e-15).
+
+The S matrix assembly stays one scalar gather (`assemble_s_g_into`); the measurement stages keep their selectors until the tenferro measurement covers every input.
+
 ## v0.13 (issue #753)
 
 The root workspace, the standalone CUDA workspace (`gpu/mvmc-gpu-cuda`, `gpu/tenferro-ext`) and the standalone `benchmark/pfapack_compare` lock resolve tenferro 0.13.0 (all components). Every lock still resolves only `lru 0.18.5`.

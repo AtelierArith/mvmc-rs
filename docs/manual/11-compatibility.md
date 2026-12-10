@@ -69,7 +69,7 @@ Differences that a user can observe:
 | 19 | MPI Green-function reduction | `MPI_Reduce` to rank 0 | all-reduce, root writes |
 | 20 | Negative `DSROptStepDt` | sets `SRFlag` and negates the value | parser performs the same transformation |
 | 21 | Electron count key in `modpara.def` | `Nelectron`, `Ne` | accepts the same keys |
-| 22 | SR stages with `MVMC_RS_SR_BACKEND=tenferro` or `cuda` | not applicable | opt-in Rust extension ([chapter 12](12-accelerated-backends.md)): same RNG draws and Metropolis protocol; the SR Gram, solve and CG product agree with the C-order path within derived bounds, not byte-identical; the default `c-order` path is unchanged |
+| 22 | SR stages on tenferro | BLAS/LAPACK | production SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775): same RNG draws and Metropolis protocol; the SR Gram, solve and CG product agree with the C references within derived bounds, not byte-identical; the C-order SR is a test reference only |
 | 23 | SR-CG failure (1.4.0) | breakdown or limit returns `-(iter+1)`; `NSRCGAbortOnFail 1` (default) calls `MPI_Abort`; `NSRCGFallback` retries the other variant | same messages and `zvo_SRinfo.dat` status; abort is an error before the row is written; the resident GPU ports the abort/continue policy but not the fallback |
 | 24 | SR-CG with no active parameter ($n_S=0$) | 1.4.0 reports `-(0+1)`, aborts by default and reads `r[0]` out of bounds | the step is an exact no-op (#682) |
 | 25 | SR-CG with a negative `DSROptStepDt` | 1.4.0 aborts | rejected before any output |

@@ -885,7 +885,6 @@ dependencies = [
  "sha2",
  "spindle",
  "tenferro-cpu",
- "tenferro-einsum",
  "tenferro-linalg",
  "tenferro-runtime",
  "tenferro-tensor",
@@ -1082,20 +1081,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "omeco"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8026fd84d4859cfe821e2b85a0b3020a622e48418b243941f8415bb3bb4db0"
-dependencies = [
- "priority-queue",
- "rand",
- "rayon",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1163,17 +1148,6 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "priority-queue"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93980406f12d9f8140ed5abe7155acb10bb1e69ea55c88960b9c2f117445ef96"
-dependencies = [
- "equivalent",
- "indexmap",
- "serde",
 ]
 
 [[package]]
@@ -1451,7 +1425,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]
@@ -1981,26 +1954,6 @@ dependencies = [
  "tenferro-cpu-basic",
  "tenferro-tensor",
  "thiserror 2.0.18",
-]
-
-[[package]]
-name = "tenferro-einsum"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "022976195759b8de8039045a7319320581ea8e341735acf8647b295628a943b5"
-dependencies = [
- "computegraph",
- "cpueinsum",
- "lru",
- "omeco",
- "tenferro-ad",
- "tenferro-cpu",
- "tenferro-gpu",
- "tenferro-internal-extension-macros",
- "tenferro-runtime",
- "tenferro-tensor",
- "thiserror 2.0.18",
- "tinyvec",
 ]
 
 [[package]]
