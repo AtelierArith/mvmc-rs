@@ -1,6 +1,4 @@
 //! Sampled SR operator contracts from Julia test_unit_stochastic_opt.jl.
-#[path = "../../../tests/support/blas_kernel.rs"]
-mod blas_kernel;
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
 use mvmc_core::sr_cg::{sequential_dot, SampledSrOperator};
@@ -483,22 +481,25 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
             // The reference trajectory is a chaotic recurrence (tol = 0 on a 32 x 48
             // operand, 41 iterations without convergence). Bitwise-compatible FMA
             // kernels (OpenBLAS Haswell, the checked-in ARM cores) reproduce it at every
-            // limit. Since #775 the production product is tenferro's `dot_general`, not
-            // OpenBLAS; it reproduced every limit on a Zen 5 host whose OpenBLAS core is
-            // Reference class, so the gate stays keyed on the host class. A kernel with different GEMV rounding differs by one ulp at
+            // limit. Since #775 the production CG product is tenferro's `dot_general`,
+            // whose rounding follows the host's colmat kernel dispatch, not OpenBLAS: it
+            // reproduced every limit on a Zen 5 host but differed on the CI runner at
+            // limit 7 (real, component 27, 1.8e-11 against a 9.9e-13 budget, with
+            // OPENBLAS_CORETYPE=HASWELL). So the product is an unverified kernel on every
+            // host. A kernel with different GEMV rounding differs by one ulp at
             // iteration 2 and grows about 1e4 per two iterations from iteration 5
             // (measured on Sandybridge, Nehalem, Prescott: max |dx|/|x| 2e-16 at limit 5,
             // 1e-15 at 6, 2e-14 at 7, O(1e-2) after 13), so only the first limits are a
-            // meaningful forward comparison there. The explicit-residual (backward error)
-            // check above holds at every limit on every kernel.
+            // meaningful forward comparison. The exact status and the explicit-residual
+            // (backward error) check above hold at every limit on every kernel.
             // DiagScale divides by the clamped S diagonal (down to 1e-12), which
             // multiplies a one-ulp GEMV difference by up to 1/min(diag): on a host
             // that reads the Linux oracle (Apple: 3.5e-12 at limit 1 for complex
             // DiagScale) only the exact status and the backward error are portable.
-            let forward_limit = match blas_kernel::kernel_class() {
-                blas_kernel::KernelClass::Reference if !fallback => usize::MAX,
-                _ if fallback && variant == CgVariant::DiagScale => 0,
-                _ => 5,
+            let forward_limit = if fallback && variant == CgVariant::DiagScale {
+                0
+            } else {
+                5
             };
             if limit > forward_limit {
                 continue;
