@@ -355,8 +355,12 @@ Status:
     the tensor `CalH1` section (tensor4all/tenferro-rs#3039).
   - `calculate_local_energy*` stays in production: Lanczos and the stage's own C-order path
     use it.
-- **Measurement Pfaffian: not switched.** The batched Pfaffian stage accepts only real,
-  non-FSZ inputs, so `calc-m-all` stays the default, which C's input contract requires. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
+- **Measurement Pfaffian (#785): one dispatch.** Real, non-FSZ samples always use the batched
+  PfaPack stage (`TenferroPfaffian`); complex and FSZ samples call the C-order `calc_m_all_*`
+  per sample. `MVMC_RS_MEASURE_PF_BACKEND` is removed. tenferro has no Pfaffian, so both
+  run the same PfaPack sequence and real output is byte-identical. The batched stage was
+  kept because it is not slower (L32 PhysCal: 0.99x / 1.01x / 0.98x the per-sample time at
+  1 / 4 / 8 threads). Proposed in #785, awaiting the owner's review. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
   the same PfaPack kernel as `calc-m-all`.
 
 ## CPU threading: Rayon only

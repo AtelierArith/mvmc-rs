@@ -28,9 +28,8 @@
 //!
 //! There is one production backend, the shared tenferro CPU backend ([`acquire`]). Its
 //! Pfaffian stage ([`crate::tenferro_pfaffian::TenferroPfaffian`]) runs the PfaPack kernel
-//! [`crate::tenferro_pfaffian::pfapack_pfaffian_in_place`]; the measurement routes stage A
-//! (Pfaffian/inverse tables) through it when `MVMC_RS_MEASURE_PF_BACKEND` asks for it
-//! (issues #422, #613). Stage B (local energy and Slater derivative) always runs in a
+//! [`crate::tenferro_pfaffian::pfapack_pfaffian_in_place`]; the measurement routes real,
+//! non-FSZ stage A (Pfaffian/inverse tables) through it (issues #422, #613, #785). Stage B (local energy and Slater derivative) always runs in a
 //! [`MeasurementStages`] implementation, [`TenferroMeasurement`], which each measurement owns
 //! (issue #778). The C-order measurement oracle lives in [`crate::accel_validation`]
 //! (issue #775).

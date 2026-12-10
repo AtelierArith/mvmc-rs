@@ -26,7 +26,6 @@ fn child(role: &str, threads: usize) -> Value {
         .env("SAVED_SAMPLE_RECORD", &record_path)
         .env("MVMC_RS_INNER_THREADS", threads.to_string())
         .env("MVMC_RS_INNER_THRESHOLD", "1")
-        .env("MVMC_RS_MEASURE_PF_BACKEND", "calc-m-all")
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1")
         .stdout(Stdio::null())

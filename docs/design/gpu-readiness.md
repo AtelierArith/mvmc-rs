@@ -1149,10 +1149,9 @@ assembles the planes of a whole batch in the batched layout `[n, n, NQP * B]` (t
 `calc_m_all_child_real`'s `M_DSCAL(.., -1, ..)`). A failing plane (zero pivot, non-finite
 Pfaffian, all-zero plane, out-of-range site) fails its whole sample like `calc_m_all_real`.
 
-* Selection: `MVMC_RS_MEASURE_PF_BACKEND=calc-m-all|tenferro` (default `calc-m-all`, the
-  unchanged C-order kernels; the `c-order` value, the same kernel, was removed in #775). It was separate from the former `MVMC_RS_SR_BACKEND`
-  because tenferro 0.7.1 has SR stages but no Pfaffian: a backend without the stage, or a
-  complex/FSZ mode, is a hard error, never a fallback.
+* Selection: none since #785. Real, non-FSZ stage A always uses the stage; complex and FSZ
+  samples use the C-order `calc_m_all_*` per sample. (Before #785,
+  `MVMC_RS_MEASURE_PF_BACKEND=calc-m-all|tenferro` chose it, default `calc-m-all`.)
 * Validation: the stage is the same PfaPack sequence and is byte-identical to
   the default for batch sizes 1, 3 and all samples (optimization with DH/Gutzwiller/Jastrow and
   PhysCal with Green and Lanczos; `measurement_batch_422.rs`); the table values equal

@@ -54,9 +54,7 @@
 //!
 //! # Stage A through the unified stage backend (issue #422, #437)
 //!
-//! By default stage A calls the C-order kernels (`calc_m_all_*`) per sample. With
-//! `MVMC_RS_MEASURE_PF_BACKEND=tenferro` (or [`set_measurement_backend_override`]) the real,
-//! non-FSZ stage A instead assembles the skew-symmetric planes of the whole batch
+//! Real, non-FSZ stage A always (issue #785) assembles the skew-symmetric planes of the whole batch
 //! (`[n, n, NQP * B]`, the batched layout) and makes ONE call to the PfaPack Pfaffian stage
 //! ([`TenferroPfaffian`](crate::tenferro_pfaffian::TenferroPfaffian)), the only Pfaffian
 //! stage since issue #775. The plane assembly is the exact formula of
@@ -65,9 +63,8 @@
 //! the same sign flip), and `pf` is stored unchanged. Per-plane failures (zero pivot,
 //! non-finite Pfaffian, all-zero plane, out-of-range site) fail the whole sample exactly as a
 //! failing `calc_m_all_real` does. The stage uses the same PfaPack sequence as
-//! `calc_m_all_real` and is byte-identical to it (tested, issue #613). A backend that does not
-//! provide the stage or a complex/FSZ mode is a hard error, never a silent fallback (the CLI
-//! rejects a complex/FSZ input with a stage selector before any output).
+//! `calc_m_all_real` and is byte-identical to it (tested, issue #613). Complex and FSZ samples,
+//! which the stage does not take, call the C-order `calc_m_all_*` kernels per sample.
 //!
 //! # Coverage
 //!
@@ -130,72 +127,6 @@ pub(crate) fn resolve_host_batch_size(n_samples: usize, n_qp: usize) -> usize {
     explicit_batch_size()
         .unwrap_or(default)
         .min(n_samples.max(1))
-}
-
-/// Where stage A gets its Pfaffian/inverse tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeasurementPfaffian {
-    /// The C-order `calc_m_all_*` kernels, per sample (default).
-    CalcMAll,
-    /// One batched call of the PfaPack Pfaffian stage
-    /// ([`TenferroPfaffian`](crate::tenferro_pfaffian::TenferroPfaffian); real, non-FSZ mode
-    /// only).
-    Stage,
-}
-
-/// Environment variable selecting the measurement Pfaffian source (`calc-m-all` (default),
-/// `tenferro`).
-pub const MEASURE_PF_VARIABLE: &str = "MVMC_RS_MEASURE_PF_BACKEND";
-
-/// Parse a [`MEASURE_PF_VARIABLE`] value.
-pub fn parse_measurement_pfaffian(value: &str) -> Result<MeasurementPfaffian, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "calc-m-all" | "default" => Ok(MeasurementPfaffian::CalcMAll),
-        "tenferro" | "tenferro-cpu" => Ok(MeasurementPfaffian::Stage),
-        other => Err(format!(
-            "{MEASURE_PF_VARIABLE}={other:?} is not one of calc-m-all, tenferro"
-        )),
-    }
-}
-
-static MEASURE_OVERRIDE: std::sync::Mutex<Option<MeasurementPfaffian>> =
-    std::sync::Mutex::new(None);
-
-/// Process-wide override for tests (`None` restores the environment/default).
-pub fn set_measurement_backend_override(source: Option<MeasurementPfaffian>) {
-    *MEASURE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = source;
-}
-
-/// The measurement Pfaffian source: override, then environment, then the C-order default.
-/// An invalid environment value is an error.
-pub fn try_selected_measurement_pfaffian() -> Result<MeasurementPfaffian, String> {
-    if let Some(source) = *MEASURE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) {
-        return Ok(source);
-    }
-    match std::env::var(MEASURE_PF_VARIABLE) {
-        Ok(v) => parse_measurement_pfaffian(&v),
-        Err(std::env::VarError::NotPresent) => Ok(MeasurementPfaffian::CalcMAll),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(format!("{MEASURE_PF_VARIABLE} is not valid UTF-8"))
-        }
-    }
-}
-
-/// Like [`try_selected_measurement_pfaffian`] but a hard error (panic) on an invalid value,
-/// for callers that did not run [`validate_measurement_pfaffian`] first.
-pub fn selected_measurement_pfaffian() -> MeasurementPfaffian {
-    try_selected_measurement_pfaffian().unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// Startup preflight (issue #464): resolve [`MEASURE_PF_VARIABLE`], so that an invalid value
-/// is an error before any IO instead of a panic in the first measurement batch. The Pfaffian
-/// stage needs no engine.
-///
-/// # Errors
-///
-/// A message that names [`MEASURE_PF_VARIABLE`].
-pub fn validate_measurement_pfaffian() -> Result<MeasurementPfaffian, String> {
-    try_selected_measurement_pfaffian()
 }
 
 /// Smallest squared plane entry that `calc_m_all_real` accepts (its `MIN_ABS2`).
@@ -803,20 +734,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, StageError::Unsupported(_)));
-    }
-
-    #[test]
-    fn measurement_selector_parses() {
-        assert_eq!(
-            parse_measurement_pfaffian(""),
-            Ok(MeasurementPfaffian::CalcMAll)
-        );
-        assert_eq!(
-            parse_measurement_pfaffian("tenferro"),
-            Ok(MeasurementPfaffian::Stage)
-        );
-        for removed in ["nope", "c-order", "cuda", "cuda:1"] {
-            assert!(parse_measurement_pfaffian(removed).is_err(), "{removed}");
-        }
     }
 }

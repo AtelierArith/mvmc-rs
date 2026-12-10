@@ -38,7 +38,7 @@ def clean_environment():
     env.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
                BLIS_NUM_THREADS='1', VECLIB_MAXIMUM_THREADS='1', JULIA_NUM_GC_THREADS='1',
                MVMC_C_TIMER='1', MVMC_BLAS_PROVIDER='openblas',
-               MVMC_RS_MEASURE_PF_BACKEND='tenferro', JULIA_MVMC_INNER_THREADS='1',
+               JULIA_MVMC_INNER_THREADS='1',
                JULIA_MVMC_PFAPACK_THREADS='1')
     return env
 

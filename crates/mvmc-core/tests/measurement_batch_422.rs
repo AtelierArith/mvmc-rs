@@ -176,9 +176,7 @@ fn batched_measurement_is_byte_identical_for_all_modes() {
     set_measurement_batch_size_override(None);
 }
 
-// ---- stage A through the unified stage backend (issues #422, #437) --------------------------
-
-use mvmc_core::measurement_batch::{set_measurement_backend_override, MeasurementPfaffian};
+// ---- stage A through the batched PfaPack stage (issues #422, #613, #785) ---------------------
 
 fn assert_same_bytes(
     label: &str,
@@ -195,28 +193,27 @@ fn assert_same_bytes(
     }
 }
 
-/// The batched PfaPack Pfaffian stage (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`, one call per
-/// chunk) is the same PfaPack sequence as `calc_m_all_real` with the same plane assembly and
-/// the `invM = -X^-1` flip, so every output file is byte-identical to the default path for
-/// every batch size (real, non-FSZ modes: optimization with Doublon-Holon/Gutzwiller/Jastrow
-/// and PhysCal with Green and Lanczos).
+/// Real, non-FSZ stage A is one batched call of the PfaPack stage per chunk, the same PfaPack
+/// sequence as `calc_m_all_real` with the same plane assembly and the `invM = -X^-1` flip
+/// (plane-level equality: `stage_a_matches_calc_m_all_real_and_applies_the_invm_sign`). Every
+/// output file is therefore byte-identical for every batch size, including batch 1 (one
+/// sample per call): optimization with Doublon-Holon/Gutzwiller/Jastrow and PhysCal with
+/// Green and Lanczos.
 #[test]
-fn batched_pfaffian_stage_is_byte_identical_to_calc_m_all() {
-    for batch in [1usize, 3, 100_000] {
-        for (fixture, opt_trans) in [
-            ("hubbard_chain_real", false),
-            ("hubbard_chain_dh_real", false),
-        ] {
-            set_measurement_backend_override(None);
-            let reference = optimization(fixture, "real", opt_trans, batch);
-            set_measurement_backend_override(Some(MeasurementPfaffian::Stage));
+fn batched_pfaffian_stage_output_does_not_depend_on_the_batch_size() {
+    for (fixture, opt_trans) in [
+        ("hubbard_chain_real", false),
+        ("hubbard_chain_dh_real", false),
+    ] {
+        let reference = optimization(fixture, "real", opt_trans, 1);
+        for batch in [3usize, 100_000] {
             let staged = optimization(fixture, "real", opt_trans, batch);
             assert_same_bytes(&format!("opt:{fixture} batch={batch}"), &reference, &staged);
         }
-        for fixture in ["hubbard_all_terms_lanczos2", "hubbard_chain_real"] {
-            set_measurement_backend_override(None);
-            let reference = physcal(fixture, "real", batch);
-            set_measurement_backend_override(Some(MeasurementPfaffian::Stage));
+    }
+    for fixture in ["hubbard_all_terms_lanczos2", "hubbard_chain_real"] {
+        let reference = physcal(fixture, "real", 1);
+        for batch in [3usize, 100_000] {
             let staged = physcal(fixture, "real", batch);
             assert_same_bytes(
                 &format!("physcal:{fixture} batch={batch}"),
@@ -225,14 +222,5 @@ fn batched_pfaffian_stage_is_byte_identical_to_calc_m_all() {
             );
         }
     }
-    set_measurement_backend_override(None);
     set_measurement_batch_size_override(None);
-}
-
-/// Complex mode has no stage-backend Pfaffian (the stage trait is real `f64`): hard error.
-#[test]
-#[should_panic(expected = "supports only real, non-FSZ mode")]
-fn stage_backend_in_complex_mode_is_a_hard_error() {
-    set_measurement_backend_override(Some(MeasurementPfaffian::Stage));
-    let _ = physcal("heisenberg_chain_cmp", "cmp", 3);
 }

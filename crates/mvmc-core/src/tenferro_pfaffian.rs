@@ -3,8 +3,8 @@
 //! tenferro 0.13 has no skew-symmetric factorization or Pfaffian operation
 //! (tensor4all/colmat-rs#389), so [`TenferroPfaffian`] runs the pure-Rust PfaPack kernel of C
 //! `CalculateMAll` ([`pfapack_pfaffian_in_place`], `dsktf2`/`utu2pfa_real`/`utu2inv_real`) on
-//! the caller's planes in place. It is the only [`PfaffianStages`] implementation, selected by
-//! `MVMC_RS_MEASURE_PF_BACKEND=tenferro`.
+//! the caller's planes in place. It is the only [`PfaffianStages`] implementation and builds
+//! every real, non-FSZ measurement's Pfaffian/inverse tables (issue #785).
 //!
 //! # Contract
 //!
@@ -44,8 +44,7 @@ pub struct TenferroPfaffianStats {
     pub planes: u64,
 }
 
-/// [`PfaffianStages`] behind `MVMC_RS_MEASURE_PF_BACKEND=tenferro`, with the contract of the
-/// module docs.
+/// The measurement [`PfaffianStages`], with the contract of the module docs.
 ///
 /// The stage runs the operation's CPU kernel directly on the caller's planes (issue #753): no
 /// program is compiled or prepared per `(n, planes)` shape, no default input leaf is kept, and

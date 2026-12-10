@@ -474,17 +474,14 @@ pub fn run_cli() {
     #[cfg(all(feature = "mpi", target_os = "linux"))]
     let mut cpu_placement: Option<mvmc_core::mpi::CpuPlacementGuard> = None;
 
-    // Resolve the measurement Pfaffian source selected by `MVMC_RS_MEASURE_PF_BACKEND` once,
-    // before
-    // any file is read or written (issue #464). An invalid value or an unavailable backend is a
-    // usage error (status 2), never a panic in the first SR step; under MPI every rank takes part
-    // in the agreement, so all ranks stop together.
+    // Check the CPU placement request once, before any file is read or written (issue #464). An
+    // invalid value is a usage error (status 2); under MPI every rank takes part in the
+    // agreement, so all ranks stop together.
     {
         #[cfg(feature = "mpi")]
         let control_error = mpi_world.as_ref().and_then(|context| {
-            let measure = std::env::var(mvmc_core::measurement_batch::MEASURE_PF_VARIABLE).ok();
             let placement = std::env::var_os("MVMC_RS_MPI_CPUS_PER_RANK");
-            let value = format!("measure_pf={measure:?};cpu_placement={placement:?}");
+            let value = format!("cpu_placement={placement:?}");
             agree_controls(&value, context).err()
         });
         #[cfg(feature = "mpi")]
@@ -544,21 +541,6 @@ pub fn run_cli() {
         };
         if let Err(message) = placement_checked {
             eprintln!("error: {message}");
-            #[cfg(all(feature = "mpi", target_os = "linux"))]
-            drop(cpu_placement);
-            #[cfg(feature = "mpi")]
-            drop(mpi_world);
-            process::exit(2);
-        }
-        let checked = mvmc_core::measurement_batch::validate_measurement_pfaffian().map(|_| ());
-        #[cfg(feature = "mpi")]
-        let checked = match mpi_world.as_ref() {
-            Some(context) => agree_result(checked, context as &dyn mvmc_core::Reducer, "backend"),
-            None => checked,
-        };
-        if let Err(message) = checked {
-            eprintln!("error: {message}");
-            // `checked` was collectively agreed, so all ranks can finalize before exiting.
             #[cfg(all(feature = "mpi", target_os = "linux"))]
             drop(cpu_placement);
             #[cfg(feature = "mpi")]
@@ -717,37 +699,6 @@ pub fn run_cli() {
             eprintln!("error: {error}");
             process::exit(1);
         });
-    }
-    // The batched measurement Pfaffian stage (`tenferro`) supports only real, non-FSZ
-    // inputs (issue #613). Reject other modes here, after every rank agreed on the mode and the
-    // selector and before any output, instead of panicking in the first measurement.
-    let measure_mode = match mvmc_core::measurement_batch::try_selected_measurement_pfaffian() {
-        Ok(mvmc_core::measurement_batch::MeasurementPfaffian::Stage) if inferred_mode != "real" => {
-            Err(format!(
-                "{}: the stage-backend measurement Pfaffian supports only real, non-FSZ \
-                 calculations; the input files declare a {inferred_mode} calculation \
-                 (unset the variable to use the C-order calc-m-all tables)",
-                mvmc_core::measurement_batch::MEASURE_PF_VARIABLE
-            ))
-        }
-        _ => Ok(()),
-    };
-    #[cfg(feature = "mpi")]
-    let measure_mode = match mpi_context {
-        Some(context) => agree_result(measure_mode, context, "measurement Pfaffian mode"),
-        None => measure_mode,
-    };
-    if let Err(error) = measure_mode {
-        eprintln!("error: {error}");
-        // Collectively agreed: finalize MPI before exiting (see the backend preflight above).
-        #[cfg(all(feature = "mpi", target_os = "linux"))]
-        drop(cpu_placement);
-        #[cfg(feature = "mpi")]
-        {
-            drop(mpi_group);
-            drop(mpi_world);
-        }
-        process::exit(2);
     }
     #[cfg(feature = "mpi")]
     let output_root = mpi_context.is_none_or(|context| context.is_root());
