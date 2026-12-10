@@ -327,7 +327,19 @@ Status:
   - Opt timings on a 32-thread host are in `docs/manual/12-accelerated-backends.md`
     section 12.4. At width 1 the runs are within 1.2% of C-order SR, except L64 CG,
     which is 2% slower. At width 32 the held team slowed sampling by up to 5%.
-- **Measurement Pfaffian and measurement:** not switched yet.
+- **Selection aliases (#775): removed.** `StageBackendKind`, `StageBackend::c_order()`,
+  `COrderPfaffian` and the `c-order` values of `MVMC_RS_MEASURE_PF_BACKEND` and
+  `MVMC_RS_MEASURE_BACKEND` are gone. They selected the same kernels as other values.
+  - `TenferroPfaffian` (the PfaPack kernel) is the only Pfaffian stage.
+  - The measurement consumer defaults to the inline kernels (`direct`), byte-identical to the
+    former default.
+  - `COrderMeasurement` lives in `accel_validation` as the measurement oracle, with
+    `reference_backend()`.
+- **Measurement Pfaffian and measurement: not switched.** Both tenferro paths accept only
+  real, non-FSZ inputs; the measurement stage also excludes RBM and two-body Green terms. So
+  the defaults (`calc-m-all`, `direct`) stay the C-order kernels, which C's input contract
+  requires. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
+  the same PfaPack kernel as `calc-m-all`.
 
 ## CPU threading: Rayon only
 

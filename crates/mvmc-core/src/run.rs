@@ -3373,49 +3373,43 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let mut batch = std::mem::take(&mut state.measurement_batch);
     let samples: Vec<usize> = measurement_range.collect();
     // Stage A source (issue #422/#437): C-order `calc_m_all_*` per sample by default, or one
-    // batched `PfaffianStages` call of the selected stage backend (real, non-FSZ only).
-    let stage_kind = match crate::measurement_batch::selected_measurement_pfaffian() {
+    // batched call of the PfaPack Pfaffian stage per chunk (real, non-FSZ only). The stage is
+    // stateless, so each measurement owns one instead of locking the shared backend.
+    let mut pfaffian_stage = match crate::measurement_batch::selected_measurement_pfaffian() {
         crate::measurement_batch::MeasurementPfaffian::CalcMAll => None,
-        crate::measurement_batch::MeasurementPfaffian::Stage(kind) => {
+        crate::measurement_batch::MeasurementPfaffian::Stage => {
             assert!(
                 !all_complex && !use_fsz,
                 "{}: the stage-backend measurement supports only real, non-FSZ mode",
                 crate::measurement_batch::MEASURE_PF_VARIABLE
             );
-            Some(kind)
+            Some(crate::tenferro_pfaffian::TenferroPfaffian::default())
         }
     };
-    // Stage B consumer (issue #519): the local energy and the Slater derivative of each real,
-    // non-FSZ sample run through the selected backend's measurement stage (default: the
-    // C-order oracle, byte-identical to the inline kernels). Complex and FSZ modes have no
-    // stage implementation: the default C-order consumer keeps the inline kernels, while any
-    // other selected backend is a hard error, never a silent CPU fallback (issue #518).
+    let pfaffian_batched = pfaffian_stage.is_some();
+    // Stage B consumer (issue #519): the inline C-order kernels by default, or the tenferro
+    // measurement stage of the shared backend for real, non-FSZ samples. Complex and FSZ modes
+    // have no tenferro stage: selecting it there is a hard error, never a silent CPU fallback
+    // (issue #518).
     let measure_stage = match crate::measurement_batch::selected_measurement_consumer() {
-        crate::measurement_batch::MeasurementConsumer::Direct => None,
-        crate::measurement_batch::MeasurementConsumer::Stage(kind) => {
-            if !all_complex && !use_fsz {
-                Some(kind)
-            } else {
-                assert!(
-                    kind == crate::stage_backend::StageBackendKind::COrder,
-                    "{}: the stage-backend measurement supports only real, non-FSZ mode",
-                    crate::measurement_batch::MEASURE_CONSUMER_VARIABLE
-                );
-                None
-            }
+        crate::measurement_batch::MeasurementConsumer::Direct => false,
+        crate::measurement_batch::MeasurementConsumer::Tenferro => {
+            assert!(
+                !all_complex && !use_fsz,
+                "{}: the stage-backend measurement supports only real, non-FSZ mode",
+                crate::measurement_batch::MEASURE_CONSUMER_VARIABLE
+            );
+            true
         }
     };
-    let batch_size = if stage_kind == Some(crate::stage_backend::StageBackendKind::COrder)
-        && (measure_stage.is_none()
-            || measure_stage == Some(crate::stage_backend::StageBackendKind::COrder))
-    {
-        crate::measurement_batch::resolve_c_order_host_batch_size(samples.len(), n_qp_full)
+    let batch_size = if pfaffian_batched && !measure_stage {
+        crate::measurement_batch::resolve_host_batch_size(samples.len(), n_qp_full)
     } else {
         crate::measurement_batch::resolve_batch_size(samples.len())
     };
     batch.configure(n_size, n_qp_full, batch_size, all_complex);
     let slater_offset_stage_b = 2 * (1 + n_proj + if use_fsz { 0 } else { n_rbm });
-    let slater_len_stage_b = if measure_stage.is_some()
+    let slater_len_stage_b = if measure_stage
         && data.modpara.vmc_calc_mode == 0
         && n_orb_total > 0
         && slater_offset_stage_b < state.sr_opt.sr_opt_o.len()
@@ -3430,7 +3424,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         let mut factor_info = vec![-1_i32; batch_size];
         for chunk in samples.chunks(batch_size) {
             factor_info.fill(-1);
-            if let Some(kind) = stage_kind {
+            if let Some(pfaffian_stage) = pfaffian_stage.as_mut() {
                 // ---- stage A through the stage backend: one batched call per chunk ------------
                 let mut active = Vec::with_capacity(chunk.len());
                 for (slot, &sample) in chunk.iter().enumerate() {
@@ -3448,9 +3442,8 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.stop_diag(940, diag);
                 }
                 timer.start(40);
-                let mut handle = crate::stage_backend::acquire_kind(kind);
                 crate::measurement_batch::stage_a_pfaffian(
-                    handle.backend().pfaffian(),
+                    pfaffian_stage,
                     &state.slater_matrix.slater_elm_real,
                     &mut batch,
                     &active,
@@ -3465,7 +3458,6 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     )
                 });
                 timer.stop(40);
-                drop(handle);
             } else {
                 // ---- stage A: tables for every sample of the batch -------------------------------
                 for (slot, &sample) in chunk.iter().enumerate() {
@@ -3551,7 +3543,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
             // ---- stage B: per-sample consumers, in sample order -------------------------------
             // One backend handle per chunk for the routed measurement stage (issue #519);
             // `None` keeps the inline C-order calls for this chunk.
-            let mut measure_handle = measure_stage.map(crate::stage_backend::acquire_kind);
+            let mut measure_handle = measure_stage.then(crate::stage_backend::acquire);
             for (slot, &sample) in chunk.iter().enumerate() {
                 if batch.status[slot] != SlotStatus::Ready {
                     // develop vmccal.c:428-432: a failed refactor skips the sample.
@@ -3681,7 +3673,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     // Routed through the selected backend's measurement stage (issue #519).
                     // The Slater derivative is computed here with the local energy and its
                     // block is stored below, at the same point in the sample order as the
-                    // inline call. Byte-identical for the C-order stage.
+                    // inline call.
                     let mut input = crate::stage_backend::MeasurementInput {
                         data,
                         state,
@@ -4009,15 +4001,11 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
             }
         }
     };
-    let host_pfaffian =
-        stage_kind.is_none() || stage_kind == Some(crate::stage_backend::StageBackendKind::COrder);
-    let host_consumer = measure_stage.is_none()
-        || measure_stage == Some(crate::stage_backend::StageBackendKind::COrder);
-    if !all_complex && !use_fsz && host_pfaffian && host_consumer {
+    if !all_complex && !use_fsz && !measure_stage {
         // Batched stage A owns sample/QP planes, not just a single sample's
         // QP width. Retain its workers for the following host consumers too.
         // Device/tenferro consumers keep their own execution lifecycle.
-        let work_width = if stage_kind.is_some() {
+        let work_width = if pfaffian_batched {
             n_qp_full.saturating_mul(batch_size)
         } else {
             n_qp_full

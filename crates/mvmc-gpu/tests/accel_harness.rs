@@ -2,7 +2,8 @@
 //! against the C-order oracle with the decision-flip detector, plus the inverse-sign mapping.
 
 use mvmc_core::accel_validation::{replay, ReplayConfig};
-use mvmc_core::stage_backend::{COrderPfaffian, PfaffianStages};
+use mvmc_core::stage_backend::PfaffianStages;
+use mvmc_core::tenferro_pfaffian::TenferroPfaffian;
 use mvmc_gpu::stages::BatchedStages;
 use mvmc_gpu::Backend;
 
@@ -57,7 +58,9 @@ fn inv_convention_matches_the_oracle() {
     let n = 6;
     let planes = mvmc_gpu::testkit::random_planes::<f64>(n, 1, 3);
     let got = mvmc_gpu::pfaffian_inverse_batched(&Backend::CpuPfapack, &planes, n, 1, 1).unwrap();
-    let want = COrderPfaffian.pfaffian_inverse(&planes, n).unwrap();
+    let want = TenferroPfaffian::default()
+        .pfaffian_inverse(&planes, n)
+        .unwrap();
     assert_eq!(got.pf[0], want.pf);
     assert_eq!(got.inv, want.inv);
     for i in 0..n {

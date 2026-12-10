@@ -3,7 +3,7 @@
 `run.sh` times the three measurement Pfaffian sources on the L32 Hubbard chain:
 
 - `calc-m-all` (default): the per-sample C-order `calc_m_all_real` kernels;
-- `c-order`: one batched `COrderPfaffian` call per measurement batch (stage A through `PfaffianStages`);
+- `c-order`: one batched `COrderPfaffian` call per measurement batch (stage A through `PfaffianStages`). It ran the same kernel as `tenferro` and was removed in #775; current builds reject the value, so `run.sh` times only `calc-m-all` and `tenferro`;
 - `tenferro`: the same batch through `mvmc_core::tenferro_pfaffian::TenferroPfaffian`. At the time of these results it was one run of a prepared tenferro program of the PfaPack extension operation; since #753 the stage runs the same C-order `dsktf2`/`utu2pfa_real`/`utu2inv_real` kernel in place without a program.
 
 ```sh

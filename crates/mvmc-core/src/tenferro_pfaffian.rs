@@ -20,8 +20,8 @@
 //!   non-finite Pfaffian.
 //!
 //! Inverse planes whose status is not `0` are zero-filled; a zero-pivot plane reports
-//! `pf = 0`. The real executor is the production C-order sequence
-//! ([`crate::stage_backend::COrderPfaffian`], `dsktf2`/`utu2pfa_real`/`utu2inv_real`) and the
+//! `pf = 0`. The real executor is the PfaPack sequence of C `CalculateMAll`
+//! ([`pfapack_pfaffian_in_place`], `dsktf2`/`utu2pfa_real`/`utu2inv_real`) and the
 //! complex executor is `zsktf2`/`utu2pfa_complex`/`utu2inv_complex`, so each plane is computed
 //! with the scalar C operation order. Independent planes are distributed over the bounded
 //! inner Rayon pool exactly like the C-order stage; no other thread team is used.
@@ -33,7 +33,10 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use num_complex::Complex64;
-use pfapack::{utu2inv_complex, utu2pfa_complex, zsktf2, PivotIndex1Based, SqMat};
+use pfapack::{
+    dsktf2, utu2inv_complex, utu2inv_real, utu2pfa_complex, utu2pfa_real, zsktf2, PivotIndex1Based,
+    SqMat,
+};
 use tenferro_cpu::CpuEngine;
 use tenferro_runtime::extension::{
     define_extension_runtime, ExtensionAliasDeclaration, ExtensionEffectDeclaration,
@@ -154,8 +157,7 @@ fn execute_reads<B: Engine + ?Sized + 'static>(
         DType::F64 => {
             // The output inverse is a fresh tensor (`AllFresh`): copy, then factorize in place.
             let mut inv = input.as_slice::<f64>()?.to_vec();
-            let out = crate::stage_backend::c_order_pfaffian_in_place(&mut inv, n, planes)
-                .map_err(backend_error)?;
+            let out = pfapack_pfaffian_in_place(&mut inv, n, planes).map_err(backend_error)?;
             let status = encode_status(&out.outcome, &mut inv, n);
             Ok(vec![
                 Tensor::from_vec_col_major(plane_shape.clone(), out.pf)?,
@@ -283,7 +285,9 @@ pub struct TenferroPfaffianStats {
 /// program is compiled or prepared per `(n, planes)` shape, no default input leaf is kept, and
 /// the in-place batch writes each inverse over its input plane without a copy. tenferro 0.13
 /// has no Pfaffian, so the extension program added only compile cost and copies around the
-/// same PfaPack sequence. [`PfaffianInverseOp`] stays defined for `mvmc-gpu`.
+/// same PfaPack sequence. [`PfaffianInverseOp`] stays defined for `mvmc-gpu`. This is the only
+/// Pfaffian stage (issue #775): the measurement, the CPU reference backend of the validation
+/// harness and the batched engines' oracle all use it.
 #[derive(Debug, Default)]
 pub struct TenferroPfaffian {
     stats: TenferroPfaffianStats,
@@ -363,9 +367,9 @@ impl PfaffianStages for TenferroPfaffian {
                 outcome: Vec::new(),
             }));
         }
-        let out = crate::stage_backend::c_order_pfaffian_in_place(x, n, planes)?;
-        // The operation contract zero-fills every failed plane (the C-order stage keeps the
-        // computed inverse of a non-finite plane).
+        let out = pfapack_pfaffian_in_place(x, n, planes)?;
+        // The operation contract zero-fills every failed plane (the kernel keeps the computed
+        // inverse of a non-finite plane; the measurement discards every failed plane).
         encode_status(&out.outcome, x, n);
         self.stats.calls += 1;
         self.stats.planes += planes as u64;
@@ -373,10 +377,130 @@ impl PfaffianStages for TenferroPfaffian {
     }
 }
 
+type PlaneScratch = (Vec<PivotIndex1Based>, Vec<f64>, Vec<f64>);
+thread_local! {
+    // Each worker retains only its pivots and inversion scratch. dsktf2 resets
+    // pivots and utu2inv resets its full workspace before reading it, so failed
+    // planes and changes of matrix size cannot supply numerical input later.
+    static PLANE_SCRATCH: std::cell::RefCell<PlaneScratch> = const {
+        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
+    };
+}
+
+/// The per-plane PfaPack sequence of C `CalculateMAll` (`dsktf2`, `utu2pfa_real`, `utu2inv_real`) over
+/// `planes` column-major `n x n` planes, each replaced by its true inverse `X^-1`. A zero-pivot
+/// plane is zero-filled with `pf = 0`; a non-finite Pfaffian keeps the computed inverse.
+/// Independent planes are distributed over the bounded inner Rayon pool (#586); every plane
+/// keeps the scalar C operation order, so the results do not depend on the thread count.
+pub(crate) fn pfapack_pfaffian_in_place(
+    x: &mut [f64],
+    n: usize,
+    planes: usize,
+) -> Result<PfBatch, StageError> {
+    if x.len() != n * n * planes {
+        return Err(StageError::Failed(format!(
+            "buffer length {} != n*n*planes = {}",
+            x.len(),
+            n * n * planes
+        )));
+    }
+    let plane_len = n * n.max(1);
+    assert_ne!(plane_len, 0, "chunk size must be non-zero");
+    // Each plane has its own factorization, inverse and status. Keep the
+    // scalar PfaPack sequence, but distribute independent planes across the
+    // same bounded inner pool used by calc_m_all (#586). The disjoint output
+    // windows retain input order, including failed/non-finite planes.
+    let mut results = vec![(0.0, PlaneOutcome::Ok); planes];
+    crate::threading::qp_update(
+        &mut results,
+        x,
+        plane_len,
+        plane_len,
+        0,
+        planes,
+        crate::pfaffian::pfaffian_qp_cost_ns(n),
+        || (),
+        |_, _, result_slot, a| {
+            PLANE_SCRATCH.with_borrow_mut(|(pivots, vt, work)| {
+                pivots.resize(n, PivotIndex1Based(0));
+                let result = {
+                    let mut view = SqMat::new(&mut *a, n);
+                    dsktf2(&mut view, pivots).map(|_| utu2pfa_real(&view, pivots))
+                };
+                match result {
+                    Err(info) => {
+                        a.fill(0.0);
+                        *result_slot = (0.0, PlaneOutcome::ZeroPivot { row: info });
+                    }
+                    Ok(value) => {
+                        // Worker-local scratch is reused across batches.
+                        // utu2inv resets its full matrix workspace;
+                        // failed/non-finite planes cannot leak into the next one.
+                        vt.resize(n.saturating_sub(1), 0.0);
+                        work.resize(n * n, 0.0);
+                        {
+                            let mut view = SqMat::new(&mut *a, n);
+                            let mut m_work = SqMat::new(work, n);
+                            utu2inv_real(&mut view, pivots, vt, &mut m_work);
+                        }
+                        // `a` now holds X^-1 (X * invM = I) for the matrix as given
+                        *result_slot = (
+                            value,
+                            if value.is_finite() {
+                                PlaneOutcome::Ok
+                            } else {
+                                PlaneOutcome::NonFinite
+                            },
+                        );
+                    }
+                }
+            })
+        },
+    );
+    let (pf, outcome) = results.into_iter().unzip();
+    Ok(PfBatch { pf, outcome })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage_backend::COrderPfaffian;
+
+    /// The C `CalculateMAll` PfaPack sequence, one plane at a time on the calling thread: the
+    /// test reference of the batched, Rayon-distributed stage. Returns the Pfaffians, the
+    /// true inverses (`X^-1`) and the plane outcomes.
+    fn reference(x: &[f64], n: usize, planes: usize) -> PfInvBatch {
+        let mut inv = x.to_vec();
+        let mut pf = Vec::new();
+        let mut outcome = Vec::new();
+        for a in inv.chunks_mut(n * n).take(planes) {
+            let mut pivots = vec![PivotIndex1Based(0); n];
+            let factored = {
+                let mut view = SqMat::new(&mut *a, n);
+                dsktf2(&mut view, &mut pivots).map(|_| utu2pfa_real(&view, &pivots))
+            };
+            match factored {
+                Err(row) => {
+                    a.fill(0.0);
+                    pf.push(0.0);
+                    outcome.push(PlaneOutcome::ZeroPivot { row });
+                }
+                Ok(value) => {
+                    let mut vt = vec![0.0; n - 1];
+                    let mut work = vec![0.0; n * n];
+                    let mut view = SqMat::new(&mut *a, n);
+                    let mut m_work = SqMat::new(&mut work, n);
+                    utu2inv_real(&mut view, &pivots, &mut vt, &mut m_work);
+                    pf.push(value);
+                    outcome.push(if value.is_finite() {
+                        PlaneOutcome::Ok
+                    } else {
+                        PlaneOutcome::NonFinite
+                    });
+                }
+            }
+        }
+        PfInvBatch { pf, inv, outcome }
+    }
 
     /// Deterministic skew-symmetric planes from a 64-bit LCG (values in `[-1, 1)`).
     fn skew_planes(n: usize, planes: usize, seed: u64) -> Vec<f64> {
@@ -423,13 +547,11 @@ mod tests {
     }
 
     #[test]
-    fn tenferro_pfaffian_matches_the_c_order_stage() {
+    fn tenferro_pfaffian_matches_the_serial_pfapack_reference() {
         let mut stage = TenferroPfaffian::new_cpu().unwrap();
         for (n, planes) in [(2, 1), (4, 3), (8, 5), (16, 2), (30, 4), (64, 3)] {
             let x = skew_planes(n, planes, (n * 31 + planes) as u64);
-            let want = COrderPfaffian
-                .pfaffian_inverse_batch(&x, n, planes)
-                .unwrap();
+            let want = reference(&x, n, planes);
             let got = stage.pfaffian_inverse_batch(&x, n, planes).unwrap();
             assert_eq!(got.outcome, want.outcome, "n={n}");
             assert!(got.outcome.iter().all(|o| *o == PlaneOutcome::Ok));
@@ -476,7 +598,7 @@ mod tests {
         for v in &mut x[2 * n * n..] {
             *v *= 1e300;
         }
-        let want = COrderPfaffian.pfaffian_inverse_batch(&x, n, 3).unwrap();
+        let want = reference(&x, n, 3);
         let got = TenferroPfaffian::new_cpu()
             .unwrap()
             .pfaffian_inverse_batch(&x, n, 3)

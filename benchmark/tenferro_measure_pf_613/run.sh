@@ -13,7 +13,7 @@ export MVMC_RS_INNER_THREADS=1 MVMC_RS_TENFERRO_THREADS=1
 unset MVMC_RS_SR_BACKEND MVMC_RS_MEASURE_BACKEND MVMC_RS_MEASURE_BATCH
 printf 'workload\tsource\trep\twall_s\n' > "$out/timings.tsv"
 for workload in physcal opt; do
-    for source in calc-m-all c-order tenferro; do
+    for source in calc-m-all tenferro; do
         for ((rep = 1; rep <= reps; rep++)); do
             dir="$out/$workload-$source-$rep"
             rm -rf "$dir"

@@ -1,9 +1,10 @@
 //! tenferro measurement stage (issue #518 milestone 1): local energy and the
 //! Slater-parameter derivative of one real, non-FSZ sample as tensor contractions.
 //!
-//! The trait and its C-order oracle live in [`crate::stage_backend`]
-//! ([`MeasurementStages`](crate::stage_backend::MeasurementStages),
-//! [`COrderMeasurement`](crate::stage_backend::COrderMeasurement)). This module provides the
+//! The trait ([`MeasurementStages`](crate::stage_backend::MeasurementStages)) lives in
+//! [`crate::stage_backend`] and its C-order oracle
+//! ([`COrderMeasurement`](crate::accel_validation::COrderMeasurement)) in
+//! [`crate::accel_validation`]. This module provides the
 //! tenferro implementation on tenferro's direct (non-AD) API: every contraction runs on borrowed
 //! views of the host buffers under one engine borrow (issue #753).
 //!
@@ -38,7 +39,7 @@
 //! The tensor contractions re-associate sums that the C-order kernels evaluate as
 //! sequential chains: the QP fold of the Slater derivative and the electron-slot dot
 //! product of `new_ip`. Deviations are bounded by the reordering terms
-//! (`n * eps * sum |a b|`), validated against [`COrderMeasurement`] with explicit
+//! (`n * eps * sum |a b|`), validated against [`COrderMeasurement`](crate::accel_validation::COrderMeasurement) with explicit
 //! tolerances in `crates/mvmc-core/tests/measurement_tenferro_518.rs`. The C order stays
 //! authoritative and default.
 

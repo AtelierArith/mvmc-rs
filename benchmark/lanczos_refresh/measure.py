@@ -49,7 +49,7 @@ rows = []
 for n in [1, 4, 8, 16]:
     env = dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', BLIS_NUM_THREADS='1',
                MVMC_RS_INNER_THREADS=str(n), RAYON_NUM_THREADS=str(n), MVMC_RS_SR_BACKEND='c-order',
-               MVMC_RS_MEASURE_PF_BACKEND='c-order', JULIA_NUM_THREADS=str(n),
+               MVMC_RS_MEASURE_PF_BACKEND='tenferro', JULIA_NUM_THREADS=str(n),
                JULIA_MVMC_INNER_THREADS='1', JULIA_MVMC_PFAPACK_THREADS='1', MVMC_C_TIMER='1')
     for name in cases:
         src = out / 'inputs' / name

@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use mvmc_core::measurement_batch::{set_measurement_consumer_override, MeasurementConsumer};
-use mvmc_core::stage_backend::StageBackendKind;
 use mvmc_core::RunConfig;
 
 /// Both tests mutate process-wide overrides; serialize them inside one test binary.
@@ -99,22 +98,20 @@ fn run_optimization(fixture: &str, tag: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn routed_c_order_measurement_is_byte_identical_to_the_inline_calls() {
+fn default_measurement_runs_the_inline_c_order_calls() {
+    // Issue #775: the routed C-order measurement stage was removed from production; the
+    // default consumer is the inline kernels (same implementation, same run).
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     set_measurement_consumer_override(Some(MeasurementConsumer::Direct));
     let direct = run_optimization("hubbard_chain_dh_real", "direct");
-    set_measurement_consumer_override(Some(MeasurementConsumer::Stage(StageBackendKind::COrder)));
-    let routed = run_optimization("hubbard_chain_dh_real", "routed");
-    // The default (no override) is the C-order measurement stage too.
     set_measurement_consumer_override(None);
     let default = run_optimization("hubbard_chain_dh_real", "default");
 
     assert_eq!(
         direct.keys().collect::<Vec<_>>(),
-        routed.keys().collect::<Vec<_>>()
+        default.keys().collect::<Vec<_>>()
     );
     for (name, bytes) in &direct {
-        assert_eq!(bytes, &routed[name], "routed file {name} differs");
         assert_eq!(bytes, &default[name], "default file {name} differs");
     }
 }
@@ -122,9 +119,7 @@ fn routed_c_order_measurement_is_byte_identical_to_the_inline_calls() {
 #[test]
 fn unsupported_measurement_stage_is_a_hard_error() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    set_measurement_consumer_override(Some(MeasurementConsumer::Stage(
-        StageBackendKind::TenferroCpu,
-    )));
+    set_measurement_consumer_override(Some(MeasurementConsumer::Tenferro));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_optimization("hubbard_chain_dh_real", "unsupported")
     }));

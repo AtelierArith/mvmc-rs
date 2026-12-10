@@ -95,14 +95,14 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **SR has no selector.** Production SR always runs on the tenferro CPU engine (`TenferroSr`, issue #775): the Gram product (`finalize_oo_store_real` and the complex finalizer, `observables.rs`), S/g assembly and the Cholesky solve (`sr.rs`), and the CG product (`sr_cg.rs`). The former C-order implementation (BLAS `dgemm`/`dgemv`, LAPACK `dpotrf`/`dpotrs`, the sequential complex Gram sum) is a test reference only (`crates/mvmc-core/tests/support/c_order_sr.rs`); `MVMC_RS_SR_BACKEND` is no longer read. A failed factorization still follows C's DPOSV contract: no substitution, and LAPACK's INFO (the order of the first leading minor that is not positive definite) in the SR record. The sampler always uses the C-order kernels.
 
-`MVMC_RS_MEASURE_PF_BACKEND` and `MVMC_RS_MEASURE_BACKEND` ([8.5](08-running.md#85-environment-variables)) choose the measurement stage A Pfaffian source and the stage B consumer. They are parsed by `parse_stage_backend`, `parse_measurement_pfaffian` and `parse_measurement_consumer` (`crates/mvmc-core/src/stage_backend.rs`, `crates/mvmc-core/src/measurement_batch.rs`):
+`MVMC_RS_MEASURE_PF_BACKEND` and `MVMC_RS_MEASURE_BACKEND` ([8.5](08-running.md#85-environment-variables)) choose the measurement stage A Pfaffian source and the stage B consumer. They are parsed by `parse_measurement_pfaffian` and `parse_measurement_consumer` (`crates/mvmc-core/src/measurement_batch.rs`):
 
-| Value | Backend | Notes |
-|-------|---------|-------|
-| unset, empty, `c`, `c-order`, `corder`, `default` | C-order CPU (`COrderPfaffian` + `COrderMeasurement`) | the measurement default |
-| `tenferro`, `tenferro-cpu` | tenferro's direct API on the CPU engine (borrowed views, one engine borrow per stage); the Pfaffian slot runs the PfaPack extension operation's CPU kernel in place (`TenferroPfaffian`, #613, #753) | real, non-FSZ inputs only |
+| Variable | Default (unset, empty, `default`) | `tenferro`, `tenferro-cpu` |
+|----------|-----------------------------------|----------------------------|
+| `MVMC_RS_MEASURE_PF_BACKEND` | `calc-m-all`: the per-sample C-order kernels | one batched call per chunk of the PfaPack Pfaffian stage (`TenferroPfaffian`, #613, #753), byte-identical to the default; real, non-FSZ inputs only |
+| `MVMC_RS_MEASURE_BACKEND` | `direct` (alias `inline`): the inline C-order calls | the tenferro measurement stage on the shared CPU engine (borrowed views, one engine borrow per sample); real, non-FSZ inputs without RBM or two-body Green terms |
 
-`MVMC_RS_MEASURE_PF_BACKEND` additionally accepts `calc-m-all` (its default, the per-sample C-order kernels); `MVMC_RS_MEASURE_BACKEND` additionally accepts `direct`/`inline` (the inline C-order calls).
+The former `c-order` values (`c`, `c-order`, `corder`) selected a stage that ran the same kernels as the default or as `tenferro`; they were removed and are now invalid (#775).
 
 Rules:
 
@@ -115,13 +115,13 @@ Rules:
 ### Using the backend from Rust
 
 ```rust
-use mvmc_core::stage_backend::{open_stage_backend, StageBackendKind};
+use mvmc_core::stage_backend::acquire;
 
-let mut backend = open_stage_backend(StageBackendKind::TenferroCpu)?;
-println!("{} via {}", backend.label(), backend.provider());
+let mut handle = acquire();
+println!("{} via {}", handle.backend().label(), handle.backend().provider());
 ```
 
-`StageBackend::c_order()` is the oracle; `with_pfaffian` composes a different Pfaffian implementation with a given SR implementation. The harness opens its backend through the same `open_stage_backend` call that production uses ("validated means deployed", design 14.1).
+`acquire` hands out the shared production backend. The validation oracle is `accel_validation::reference_backend()` (the PfaPack Pfaffian stage and the C-order measurement `COrderMeasurement`) together with `reference_sr_s_g`; `with_pfaffian` composes a different Pfaffian implementation with a given backend. The harness can replay the object `acquire` returns ("validated means deployed", design 14.1).
 
 ## 12.5 Numerical guarantees and what was validated
 

@@ -1,7 +1,7 @@
 //! [`PfaffianStages`] over the batched backends: the Pfaffian slot of the unified
 //! `mvmc_core::stage_backend::StageBackend` (issues #437, #424).
 //!
-//! Convention. The harness oracle (`COrderPfaffian`) returns the true inverse `X^-1`
+//! Convention. The harness oracle (the PfaPack stage `TenferroPfaffian`) returns the true inverse `X^-1`
 //! (`X * inv = I`), the output of `utu2inv` without the final sign flip. This crate's `inv`
 //! has the same convention, so the mapping is the identity. mVMC's `invM` (C
 //! `CalculateMAll`, Rust `calc_m_all_real`) is `-X^-1`: those routines finish with
@@ -36,11 +36,12 @@ impl<'a> BatchedStages<'a> {
         }
     }
 
-    /// This Pfaffian stage with the C-order measurement in one [`StageBackend`] labelled like
-    /// the stage. It has no SR stages (production SR runs on tenferro).
+    /// This Pfaffian stage in the harness reference backend
+    /// (`mvmc_core::accel_validation::reference_backend`: C-order measurement oracle, no SR
+    /// stages), labelled like the stage.
     pub fn into_stage_backend(self) -> StageBackend<'a> {
         let label = self.label.clone();
-        StageBackend::c_order().with_pfaffian(&label, Box::new(self))
+        mvmc_core::accel_validation::reference_backend().with_pfaffian(&label, Box::new(self))
     }
 }
 

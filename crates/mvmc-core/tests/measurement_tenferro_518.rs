@@ -14,12 +14,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use mvmc_core::accel_validation::COrderMeasurement;
 use mvmc_core::measurement_batch::{set_measurement_consumer_override, MeasurementConsumer};
 use mvmc_core::observables::calculate_ip_real;
 use mvmc_core::pfaffian::calc_m_all_real;
-use mvmc_core::stage_backend::{
-    COrderMeasurement, MeasurementInput, MeasurementStages, StageBackendKind, StageError,
-};
+use mvmc_core::stage_backend::{MeasurementInput, MeasurementStages, StageError};
 use mvmc_core::TenferroMeasurement;
 use mvmc_core::{ExpertModeData, SlaterMatrixData, ThreadedPfaPackWorkspace, VmcOptimizationState};
 use mvmc_expert_parsers::utils::qp_weight::init_qp_weight;
@@ -424,14 +423,8 @@ fn optimization(consumer: Option<MeasurementConsumer>, tag: &str) -> BTreeMap<St
 #[test]
 fn tenferro_measurement_selection_matches_c_order_optimization() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let reference = optimization(
-        Some(MeasurementConsumer::Stage(StageBackendKind::COrder)),
-        "ref",
-    );
-    let staged = optimization(
-        Some(MeasurementConsumer::Stage(StageBackendKind::TenferroCpu)),
-        "tenferro",
-    );
+    let reference = optimization(Some(MeasurementConsumer::Direct), "ref");
+    let staged = optimization(Some(MeasurementConsumer::Tenferro), "tenferro");
     set_measurement_consumer_override(None);
     assert_eq!(
         reference.keys().collect::<Vec<_>>(),
@@ -482,9 +475,7 @@ fn tenferro_measurement_selection_matches_c_order_optimization() {
 #[should_panic(expected = "supports only real, non-FSZ mode")]
 fn tenferro_measurement_in_complex_mode_is_a_hard_error() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    set_measurement_consumer_override(Some(MeasurementConsumer::Stage(
-        StageBackendKind::TenferroCpu,
-    )));
+    set_measurement_consumer_override(Some(MeasurementConsumer::Tenferro));
     let source = repo_root().join("tests/fixtures/physcal_181/heisenberg_chain_cmp");
     let root = std::env::temp_dir().join(format!("mvmc-issue518-complex-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

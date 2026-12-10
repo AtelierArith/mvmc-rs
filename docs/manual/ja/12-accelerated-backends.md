@@ -88,14 +88,14 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **SR にセレクタはありません。** 本番の SR は常に tenferro の CPU Engine 上の `TenferroSr` で実行します(#775)。対象は Gram 積(`observables.rs` の `finalize_oo_store_real` と複素版ファイナライザ)、S/g の組み立てと Cholesky 求解(`sr.rs`)、CG 積(`sr_cg.rs`)です。以前の C 順序実装(BLAS `dgemm`/`dgemv`、LAPACK `dpotrf`/`dpotrs`、複素 Gram の逐次和)はテスト用の参照実装としてのみ残っています(`crates/mvmc-core/tests/support/c_order_sr.rs`)。`MVMC_RS_SR_BACKEND` はもう読みません。分解に失敗したときは C の DPOSV と同じく前進・後退代入を行わず、LAPACK の INFO(正定値でない最初の首座小行列の次数)を SR の記録に残します。サンプラは常に C 順序のカーネルを使います。
 
-`MVMC_RS_MEASURE_PF_BACKEND` と `MVMC_RS_MEASURE_BACKEND`([8.5](08-running.md#85-環境変数))は、測定ステージ A の Pfaffian の生成元とステージ B の消費側を選びます。セレクタは `parse_stage_backend`、`parse_measurement_pfaffian`、`parse_measurement_consumer`(`crates/mvmc-core/src/stage_backend.rs`、`crates/mvmc-core/src/measurement_batch.rs`)が解析します。
+`MVMC_RS_MEASURE_PF_BACKEND` と `MVMC_RS_MEASURE_BACKEND`([8.5](08-running.md#85-環境変数))は、測定ステージ A の Pfaffian の生成元とステージ B の消費側を選びます。セレクタは `parse_measurement_pfaffian` と `parse_measurement_consumer`(`crates/mvmc-core/src/measurement_batch.rs`)が解析します。
 
-| 値 | バックエンド | 備考 |
-|-------|---------|-------|
-| 未設定、空、`c`、`c-order`、`corder`、`default` | C 順序 CPU(`COrderPfaffian` + `COrderMeasurement`) | 測定のデフォルト |
-| `tenferro`、`tenferro-cpu` | CPU Engine 上の tenferro 直接 API(借用ビュー、ステージごとに Engine を 1 回借用)。Pfaffian スロットは PfaPack 拡張演算の CPU カーネルをその場で実行(`TenferroPfaffian`、#613、#753) | 実数かつ非 FSZ の入力のみ |
+| 変数 | デフォルト(未設定、空、`default`) | `tenferro`、`tenferro-cpu` |
+|------|-----------------------------------|----------------------------|
+| `MVMC_RS_MEASURE_PF_BACKEND` | `calc-m-all`: サンプルごとの C 順序カーネル | PfaPack の Pfaffian ステージ(`TenferroPfaffian`、#613、#753)をチャンクごとに 1 回呼び出す。出力はデフォルトとバイト単位で同一。実数かつ非 FSZ の入力のみ |
+| `MVMC_RS_MEASURE_BACKEND` | `direct`(別名 `inline`): インラインの C 順序呼び出し | 共有 CPU Engine 上の tenferro 測定ステージ(借用ビュー、サンプルごとに Engine を 1 回借用)。実数かつ非 FSZ で、RBM と二体 Green 項を含まない入力のみ |
 
-`MVMC_RS_MEASURE_PF_BACKEND` はさらに `calc-m-all`(デフォルト、サンプルごとの C 順序カーネル)を、`MVMC_RS_MEASURE_BACKEND` はさらに `direct`/`inline`(インラインの C 順序呼び出し)を受け付けます。
+以前の `c-order` 系の値(`c`、`c-order`、`corder`)は、デフォルトまたは `tenferro` と同じカーネルを実行するステージを選んでいました。これらは削除され、現在は不正な値です(#775)。
 
 規則:
 
@@ -108,13 +108,13 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 ### Rust からバックエンドを使う
 
 ```rust
-use mvmc_core::stage_backend::{open_stage_backend, StageBackendKind};
+use mvmc_core::stage_backend::acquire;
 
-let mut backend = open_stage_backend(StageBackendKind::TenferroCpu)?;
-println!("{} via {}", backend.label(), backend.provider());
+let mut handle = acquire();
+println!("{} via {}", handle.backend().label(), handle.backend().provider());
 ```
 
-`StageBackend::c_order()` がオラクルです。`with_pfaffian` は別の Pfaffian 実装を所与の SR 実装と組み合わせます。ハーネスは本番と同じ `open_stage_backend` 呼び出しでバックエンドを開きます(「検証されたものがそのまま本番で使われる」、設計 14.1)。
+`acquire` は共有の本番バックエンドを返します。検証のオラクルは `accel_validation::reference_backend()`(PfaPack の Pfaffian ステージと C 順序の測定 `COrderMeasurement`)と `reference_sr_s_g` です。`with_pfaffian` は別の Pfaffian 実装を所与のバックエンドと組み合わせます。ハーネスは `acquire` が返すオブジェクトをそのまま再生できます(「検証されたものがそのまま本番で使われる」、設計 14.1)。
 
 ## 12.5 数値的保証と検証内容
 

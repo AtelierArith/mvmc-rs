@@ -214,7 +214,7 @@ def main():
     env.update({name: "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
                "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "JULIA_NUM_THREADS", "MVMC_RS_INNER_THREADS")})
     env.update(MPICC=str(prefix / "bin/mpicc"), MVMC_BLAS_PROVIDER="openblas",
-               JULIA_MVMC_MPI="1", JULIA_MVMC_INNER_THREADS="1", JULIA_MVMC_PFAPACK_THREADS="0", MVMC_RS_TENFERRO_THREADS="1", MVMC_RS_MEASURE_PF_BACKEND="c-order")
+               JULIA_MVMC_MPI="1", JULIA_MVMC_INNER_THREADS="1", JULIA_MVMC_PFAPACK_THREADS="0", MVMC_RS_TENFERRO_THREADS="1", MVMC_RS_MEASURE_PF_BACKEND="tenferro")
     # UCX reads this while libmpi is loaded, before MPI.jl's __init__.
     # Julia uses SIGSEGV internally for threaded GC safepoints.
     env.update(UCX_ERROR_SIGNALS="SIGILL,SIGBUS,SIGFPE", UCX_MEMTYPE_CACHE="no")

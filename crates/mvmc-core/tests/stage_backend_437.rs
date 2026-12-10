@@ -1,31 +1,27 @@
 //! Issue #437: one layered backend object for production and the validation harness.
 
-use mvmc_core::accel_validation::{reference_sr_s_g, replay, ReplayConfig};
-use mvmc_core::stage_backend::{
-    acquire, parse_stage_backend, COrderPfaffian, PfaffianStages, PlaneOutcome, StageBackend,
-    StageBackendKind, StageError,
-};
+use mvmc_core::accel_validation::{reference_backend, reference_sr_s_g, replay, ReplayConfig};
+use mvmc_core::measurement_batch::{parse_measurement_consumer, parse_measurement_pfaffian};
+use mvmc_core::stage_backend::{acquire, PfaffianStages, PlaneOutcome, StageBackend, StageError};
+use mvmc_core::tenferro_pfaffian::TenferroPfaffian;
 
 #[test]
-fn selector_values_parse_and_invalid_values_are_errors() {
-    assert_eq!(parse_stage_backend(""), Ok(StageBackendKind::COrder));
-    assert_eq!(parse_stage_backend("c-order"), Ok(StageBackendKind::COrder));
-    assert_eq!(
-        parse_stage_backend("tenferro"),
-        Ok(StageBackendKind::TenferroCpu)
-    );
-    // The legacy CUDA stage backend was removed (#643): its selector values are invalid.
-    for removed in ["cuda", "CUDA:3", "cuda:x", "gpu"] {
-        let err = parse_stage_backend(removed).unwrap_err();
-        assert!(err.contains("is not one of c-order, tenferro"), "{err}");
+fn removed_c_order_selector_values_are_errors() {
+    // Issue #775: the C-order stages are not selectable; the legacy CUDA stage backend was
+    // removed (#643).
+    for removed in ["c-order", "corder", "c", "cuda", "CUDA:3", "gpu"] {
+        let err = parse_measurement_pfaffian(removed).unwrap_err();
+        assert!(err.contains("is not one of calc-m-all, tenferro"), "{err}");
+        let err = parse_measurement_consumer(removed).unwrap_err();
+        assert!(err.contains("is not one of direct, tenferro"), "{err}");
     }
 }
 
 #[test]
-fn c_order_composite_provides_the_pfaffian_but_no_sr_stage() {
-    let mut b = StageBackend::c_order();
-    assert_eq!(b.label(), "c-order-cpu");
-    assert!(b.provider().contains("pfapack"));
+fn reference_backend_provides_the_pfaffian_but_no_sr_stage() {
+    let mut b = reference_backend();
+    assert_eq!(b.label(), "reference-cpu");
+    assert!(b.provider().contains("pfapack"), "{}", b.provider());
     // 4x4 skew-symmetric: pf = x01 x23 - x02 x13 + x03 x12 = 1*6 - 2*5 + 3*4 = 8
     let (x01, x02, x03, x12, x13, x23) = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
     let mut x = vec![0.0; 16];
@@ -46,7 +42,7 @@ fn c_order_composite_provides_the_pfaffian_but_no_sr_stage() {
     for pf in &out.pf {
         assert!((pf - 8.0).abs() < 1e-12);
     }
-    // Production SR runs on tenferro only (#775): the C-order composite has no SR stage.
+    // Production SR runs on tenferro only (#775): the reference backend has no SR stage.
     let (o, e, w) = ([1.0, -1.0], [2.0, 4.0], [0.5, 0.5]);
     assert!(matches!(
         b.sr().sr_s_g(&o, 2, 1, &e, &w),
@@ -59,7 +55,7 @@ fn c_order_composite_provides_the_pfaffian_but_no_sr_stage() {
 
 #[test]
 fn zero_pivot_plane_is_reported_per_plane() {
-    let mut p = COrderPfaffian;
+    let mut p = TenferroPfaffian::default();
     let out = p.pfaffian_inverse_batch(&[0.0; 16], 4, 1).unwrap();
     assert!(matches!(out.outcome[0], PlaneOutcome::ZeroPivot { .. }));
     assert!(matches!(
