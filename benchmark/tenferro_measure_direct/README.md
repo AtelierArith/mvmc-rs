@@ -82,7 +82,9 @@ took 5.55-5.57 s, `a3358fd4` 5.64-5.68 s and this change 5.40-5.41 s. Opt is unc
 write `terms * n_qp` elements apart) and read each Slater entry through `SlaterElmFlat::get`, which
 re-borrows the host storage per element. The loop now runs the term axis innermost over borrowed
 QP planes; layout, values and contraction are unchanged. Contracting a `[n_size, n_qp, terms]`
-layout over its leading axis instead was tried and was 1.6x slower in tenferro (PhysCal 8.7 s).
+layout over its leading axis instead was tried and was 1.6x slower in tenferro (PhysCal 8.7 s,
+measured before the upper-AVX fix below; tensor4all/tenferro-rs#3039 shows the leading-axis
+slowdown on its own).
 
 before: the buffer-reuse binary above (SHA-256 `94b2955e...`); after: SHA-256 `2941ad49...`.
 3 repetitions, `taskset -c 4`, load about 1. Raw: [`results/timings-gather.tsv`](results/timings-gather.tsv).
