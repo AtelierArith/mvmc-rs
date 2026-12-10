@@ -75,3 +75,58 @@ change, instead of 1-2% slower: in a separate interleaved run of the three binar
 repetitions, `taskset -c 6`, load 1.3-1.7), the pre-direct-API binary (SHA-256 `4e93d519...`)
 took 5.55-5.57 s, `a3358fd4` 5.64-5.68 s and this change 5.40-5.41 s. Opt is unchanged within
 1%. All 4,908 non-timing output files are byte-identical between the two binaries.
+
+## Follow-up: contiguous gather writes (#753)
+
+`transfer_new_ip` wrote its `[terms, n_qp, n_size]` operands with the term axis outermost (every
+write `terms * n_qp` elements apart) and read each Slater entry through `SlaterElmFlat::get`, which
+re-borrows the host storage per element. The loop now runs the term axis innermost over borrowed
+QP planes; layout, values and contraction are unchanged. Contracting a `[n_size, n_qp, terms]`
+layout over its leading axis instead was tried and was 1.6x slower in tenferro (PhysCal 8.7 s).
+
+before: the buffer-reuse binary above (SHA-256 `94b2955e...`); after: SHA-256 `2941ad49...`.
+3 repetitions, `taskset -c 4`, load about 1. Raw: [`results/timings-gather.tsv`](results/timings-gather.tsv).
+
+| workload | stages | before (s) | after (s) |
+|---|---|---|---|
+| physcal | measure-tenferro | 5.40, 5.34, 5.33 | 5.07, 5.04, 5.04 |
+| opt | measure-tenferro | 0.91, 0.91, 0.91 | 0.84, 0.84, 0.84 |
+
+The `pf-tenferro` rows do not move (within 1%). Non-timing outputs are byte-identical.
+
+## Follow-up: upper AVX state (#753)
+
+With the C-compatible timer (`MVMC_C_TIMER=1 MVMC_MAINCAL_DIAG=1`), PhysCal with the tenferro
+measurement stage spent 2.0 s instead of 1.0 s in the Green-function measurement
+(`energy accumulate/check [946]`), which runs after the local energy and does not use tenferro.
+The process has one thread, and the same section returned to 1.0 s when the stage computed the
+local energy with the C-order code, so the stage left something behind. The MXCSR register was
+unchanged, but one `vzeroupper` after the local energy restored 1.0 s: a tenferro kernel returns
+with the upper halves of the AVX registers in use, and the following non-VEX SSE code (the
+whole crate is baseline x86_64) pays for merging into that state.
+
+[`mwe/`](mwe) reproduces it with tenferro alone (`cargo run --release` in `mwe/`, pinned with
+`taskset`). It times an SSE loop after each operation, with and without a `vzeroupper` in
+between. Of `dot_general` with batch axes, broadcast `mul`, `neg` and a matrix-vector
+`dot_general`, only the matrix-vector `dot_general` leaves the state behind. The SSE loop after
+it takes 3.27 ms, against 1.10 ms with the `vzeroupper` (AMD Ryzen 9 9955HX, AVX-512).
+
+mvmc-rs now ends every production engine borrow with `engine_resource::clear_upper_vector_state`
+(one `vzeroupper` when the CPU has AVX). before: the gather binary above (SHA-256
+`2941ad49...`); after: SHA-256 `cda603a7...`. Raw:
+[`results/timings-vzeroupper.tsv`](results/timings-vzeroupper.tsv).
+
+| workload | stages | before (s) | after (s) |
+|---|---|---|---|
+| physcal | pf-tenferro | 3.30, 3.28, 3.30 | 3.28, 3.27, 3.29 |
+| physcal | measure-tenferro | 5.09, 5.05, 5.05 | 3.61, 3.59, 3.58 |
+| opt | pf-tenferro | 0.69, 0.68, 0.69 | 0.68, 0.68, 0.69 |
+| opt | measure-tenferro | 0.84, 0.84, 0.85 | 0.75, 0.74, 0.74 |
+
+Non-timing outputs are byte-identical. With the three follow-ups, the tenferro measurement
+stage is 1.09-1.10x the C-order measurement (`pf-tenferro` rows) instead of 1.6x.
+
+The SR benchmark moves too (`benchmark/tenferro_sr_direct/results/vzeroupper-raw.txt`, 2
+interleaved repetitions): C-order and tenferro S,g assembly, which run in the same process after
+tenferro calls, drop from about 1.0 to 0.66-0.72 ms at NPara 1000 and from 0.15 to 0.09-0.12 ms
+at NPara 388; the Gram, Cholesky and CG columns stay within the run-to-run spread.

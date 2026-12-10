@@ -881,7 +881,9 @@ impl TenferroSr {
         f: impl FnOnce(&mut dyn Engine) -> tenferro_tensor::Result<T>,
     ) -> Result<T, StageError> {
         let mut engine = self.engine.lock().map_err(err)?;
-        f(&mut ***engine).map_err(err)
+        let result = f(&mut ***engine).map_err(err);
+        crate::engine_resource::clear_upper_vector_state();
+        result
     }
 }
 
@@ -1068,6 +1070,7 @@ impl SrStages for TenferroSr {
             z.copy_from_slice(zt.host_data()?);
             Ok::<_, tenferro_tensor::Error>(())
         })();
+        crate::engine_resource::clear_upper_vector_state();
         product.map_err(err)
     }
 }
