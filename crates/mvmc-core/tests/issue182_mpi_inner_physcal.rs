@@ -164,7 +164,7 @@ fn two_frame_public_physcal_keeps_rank_local_rng_and_executes_green_workers() {
         "energy":complex(&[state.energy.wc,state.energy.etot,state.energy.etot2,state.energy.sztot,state.energy.sztot2]),
         "one":phys.map(|p|complex(&p.phys_cis_ajs)),"factored":phys.map(|p|complex(&p.phys_cis_ajs_ckt_alt)),"direct":phys.map(|p|complex(&p.phys_cis_ajs_ckt_alt_dc))});
             let record = json!({"schema":"issue182-mpi-inner-physcal-v1","world":world.world_size(),"rank":world.rank(),"groupWidth":width,"group":group.group(),"groupRank":group.rank(),"seedOffset":group.seed_offset(),"workers":workers.threads,"threshold":32,"frames":2,"originalOne":2,"originalDirect":36,
-        "dimensions":dimensions,"result":match &result { Ok(value) => json!({"Ok":value}), Err(error) => json!({"Err":error}) },"discrete":discrete,"numeric":numeric,
+        "dimensions":dimensions,"result":result.as_ref().copied().map_err(Clone::clone),"discrete":discrete,"numeric":numeric,
         "observation":{"parallelCalls":actual.parallel_calls,"serialCalls":actual.serial_calls,"parallelEntries":actual.parallel_entry_items,"serialEntries":actual.serial_entry_items,"workerEntries":actual.worker_entries,"workerIds":actual.worker_ids},
         "scope":"initial/final rank-local boundaries and two public callbacks; no intermediate raw RNG, no standalone MPI oracle, no timer/performance claim"});
             let path = root.join(format!("rank-{}.json", world.rank()));

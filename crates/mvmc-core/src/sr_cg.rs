@@ -651,11 +651,13 @@ impl SampledSrOperator {
         )
     }
 
-    /// Plain CG on an explicit SR stage implementation (the default `cg_step`
-    /// and the validation of resident implementations use it).
+    /// CG of the given C 1.4.0 variant on an explicit SR stage implementation (the
+    /// default `cg_step`, the C-order test reference and the validation of resident
+    /// implementations use it).
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_stages<R: Reducer + ?Sized>(
         &mut self,
+        variant: CgVariant,
         stages: &mut dyn crate::sr_backend::SrStages,
         gradient: &[f64],
         inv_weight: f64,
@@ -665,7 +667,7 @@ impl SampledSrOperator {
         reducer: &R,
     ) -> Result<CgSolution, String> {
         self.solve_with_product(
-            CgVariant::Plain,
+            variant,
             &mut |samples, x, z| stages.cg_local_product(samples, x, z),
             gradient,
             inv_weight,

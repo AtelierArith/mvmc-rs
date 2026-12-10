@@ -454,6 +454,7 @@ fn cg_difference_is_within_the_conditioning_spread() {
             op.solve(&grad, 1.0 / 60.0, 0.02, 1e-10, n).solution
         } else {
             op.solve_with_stages(
+                mvmc_core::sr_cg::CgVariant::Plain,
                 &mut COrderSr::default(),
                 &grad,
                 1.0 / 60.0,

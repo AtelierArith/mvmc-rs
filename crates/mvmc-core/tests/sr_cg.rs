@@ -1,4 +1,8 @@
 //! Sampled SR operator contracts from Julia test_unit_stochastic_opt.jl.
+#[path = "../../../tests/support/blas_kernel.rs"]
+mod blas_kernel;
+#[path = "support/c_order_sr.rs"]
+mod c_order_sr;
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
 use mvmc_core::sr_cg::{sequential_dot, SampledSrOperator};
@@ -501,40 +505,73 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
             } else {
                 5
             };
-            if limit > forward_limit {
-                continue;
+            // The C-order reference (`support/c_order_sr.rs`, OpenBLAS `dgemv`) keeps the
+            // forward comparison through the 20-step refreshes at every limit on the hosts
+            // whose kernel reproduces the C trajectory.
+            let reference = (matches!(
+                blas_kernel::kernel_class(),
+                blas_kernel::KernelClass::Reference
+            ) && !fallback)
+                .then(|| {
+                    op.solve_with_stages(
+                        variant,
+                        &mut c_order_sr::COrderSr::default(),
+                        &g,
+                        1.0 / samples as f64,
+                        1e-5,
+                        0.0,
+                        limit,
+                        &mvmc_core::SingleProcessReducer,
+                    )
+                    .unwrap()
+                });
+            if let Some(reference) = &reference {
+                assert_eq!(
+                    reference.status, status,
+                    "{name} limit {limit}: C-order reference status"
+                );
             }
-            for (stage, actual, expected) in [
-                ("solution", &result.solution, &expected),
-                ("residual", &result.residual, &expected_residual),
-                ("direction", &result.direction, &expected_direction),
-            ] {
-                assert_eq!(actual.len(), expected.len());
-                for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-                    // Budget grows with actual iteration count and short GEMV lengths.
-                    // An independent backward-residual check below protects against
-                    // a loose forward comparison on this scaled/conditioned system.
-                    let budget = 8.0 * (n + samples) as f64 * limit as f64 * f64::EPSILON;
-                    // DiagScale forms the direction from z = r / dq with the clamped
-                    // preconditioner dq = (1 + shift) S_ii (C `precon_diag_eps` 1e-12). An
-                    // absolute residual difference within the budget reaches the direction
-                    // multiplied by 1 / |dq|. Measured with the tenferro product (#775):
-                    // complex DiagScale limit 1, component 31 has |r| 2.4e-2 within 3e-15
-                    // of C, dq 1.0e-3, and a direction error of 2.6e-12 (2.4e-13 relative,
-                    // against a 1.4e-13 budget). The relative budget stays unscaled.
-                    let amplification = if stage == "direction" && variant == CgVariant::DiagScale {
-                        let dq = ((1.0 + 1e-5) * op.diagonal[i]).abs().max(1e-12);
-                        (1.0 / dq).max(1.0)
-                    } else {
-                        1.0
-                    };
-                    numerical_comparison::assert_close(
-                        a,
-                        b,
-                        budget * amplification,
-                        budget,
-                        format!("{name} limit {limit} {stage} component {i}"),
-                    );
+            let mut compared = Vec::new();
+            if limit <= forward_limit {
+                compared.push(("production", &result));
+            }
+            if let Some(reference) = &reference {
+                compared.push(("c-order reference", reference));
+            }
+            for (implementation, result) in compared {
+                for (stage, actual, expected) in [
+                    ("solution", &result.solution, &expected),
+                    ("residual", &result.residual, &expected_residual),
+                    ("direction", &result.direction, &expected_direction),
+                ] {
+                    assert_eq!(actual.len(), expected.len());
+                    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                        // Budget grows with actual iteration count and short GEMV lengths.
+                        // An independent backward-residual check below protects against
+                        // a loose forward comparison on this scaled/conditioned system.
+                        let budget = 8.0 * (n + samples) as f64 * limit as f64 * f64::EPSILON;
+                        // DiagScale forms the direction from z = r / dq with the clamped
+                        // preconditioner dq = (1 + shift) S_ii (C `precon_diag_eps` 1e-12). An
+                        // absolute residual difference within the budget reaches the direction
+                        // multiplied by 1 / |dq|. Measured with the tenferro product (#775):
+                        // complex DiagScale limit 1, component 31 has |r| 2.4e-2 within 3e-15
+                        // of C, dq 1.0e-3, and a direction error of 2.6e-12 (2.4e-13 relative,
+                        // against a 1.4e-13 budget). The relative budget stays unscaled.
+                        let amplification =
+                            if stage == "direction" && variant == CgVariant::DiagScale {
+                                let dq = ((1.0 + 1e-5) * op.diagonal[i]).abs().max(1e-12);
+                                (1.0 / dq).max(1.0)
+                            } else {
+                                1.0
+                            };
+                        numerical_comparison::assert_close(
+                            a,
+                            b,
+                            budget * amplification,
+                            budget,
+                            format!("{name} limit {limit} {implementation} {stage} component {i}"),
+                        );
+                    }
                 }
             }
         }

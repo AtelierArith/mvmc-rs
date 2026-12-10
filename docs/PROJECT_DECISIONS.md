@@ -320,12 +320,13 @@ Status:
   - `COrderSr` is in `crates/mvmc-core/tests/support/c_order_sr.rs`.
   - The failure path reports LAPACK's INFO, and the CG DiagScale bound is justified per
     component (see `docs/design/tenferro-migration.md`).
-  - Default-thread Opt timings (32 hardware threads, engine width 32) are recorded in
-    `docs/manual/12-accelerated-backends.md` section 12.4. L32 is up to 4% slower than
-    C-order SR because the held tenferro team slows the sampling sections; L64 is within
-    1%. The thread default is not tuned yet.
-  - Every production run now creates the tenferro engine's own thread team next to the
-    Rayon pool. How that fits "CPU threading: Rayon only" below is still open.
+  - The tenferro engine is serial unless `MVMC_RS_TENFERRO_THREADS` is set. This
+    reverses the #767 default (all CPUs divided among the node-local ranks) and keeps SR
+    on one thread, as the C-order BLAS calls were (`serial_blas`). Inner CPU threading
+    therefore stays on Rayon, and a tenferro team is an explicit opt-in.
+  - Opt timings on a 32-thread host are in `docs/manual/12-accelerated-backends.md`
+    section 12.4. At width 1 the runs are within 1.2% of C-order SR, except L64 CG,
+    which is 2% slower. At width 32 the held team slowed sampling by up to 5%.
 - **Measurement Pfaffian and measurement:** not switched yet.
 
 ## CPU threading: Rayon only

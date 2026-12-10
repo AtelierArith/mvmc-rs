@@ -880,6 +880,7 @@ dependencies = [
  "num-complex",
  "pfapack",
  "rayon",
+ "serde",
  "serde_json",
  "sfmt19937",
  "sha2",

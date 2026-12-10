@@ -173,6 +173,7 @@ pub fn cg_step_with(
     }
     let r = op
         .solve_with_stages(
+            crate::sr_cg::CgVariant::Plain,
             stages,
             input.gradient,
             input.inv_weight,
@@ -421,37 +422,16 @@ pub struct TenferroStats {
     pub cg_uploads: u64,
 }
 
-/// MPI ranks sharing this node, for the default engine width (issue #753). The CLI sets it once
-/// after MPI initialization (`1` when each rank already has its own CPU placement).
-static NODE_LOCAL_RANKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-
-/// Record how many MPI ranks share this node, so that a default (unset) tenferro engine width
-/// divides the node's CPUs among them instead of giving every rank all of them. Call before the
-/// first CPU engine is created; zero is treated as one.
-pub fn set_node_local_ranks(ranks: usize) {
-    NODE_LOCAL_RANKS.store(ranks.max(1), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Default engine width: the available CPUs divided among the node-local ranks, at least one.
-fn default_width(available: usize, node_local_ranks: usize) -> usize {
-    (available / node_local_ranks.max(1)).max(1)
-}
-
-/// Select a per-engine budget independently from the Rayon pool when requested.
-fn cpu_thread_count(
-    tenferro: Option<&str>,
-    rayon: Option<&str>,
-    available: usize,
-) -> Result<usize, StageError> {
-    let selected = tenferro
-        .map(|value| ("MVMC_RS_TENFERRO_THREADS", value))
-        .or_else(|| rayon.map(|value| ("RAYON_NUM_THREADS", value)));
-    match selected {
-        Some((name, value)) => value
+/// Engine width: `MVMC_RS_TENFERRO_THREADS` when set, otherwise one thread (issue #775). C-order
+/// SR ran its BLAS calls on one thread by policy (`serial_blas`), and inner CPU threading stays
+/// on Rayon (`docs/PROJECT_DECISIONS.md`); a tenferro thread team is an explicit opt-in.
+fn cpu_thread_count(tenferro: Option<&str>) -> Result<usize, StageError> {
+    match tenferro {
+        Some(value) => value
             .parse::<std::num::NonZeroUsize>()
             .map(std::num::NonZeroUsize::get)
-            .map_err(|_| err(format!("{name} must be a positive integer"))),
-        None => Ok(available),
+            .map_err(|_| err("MVMC_RS_TENFERRO_THREADS must be a positive integer")),
+        None => Ok(1),
     }
 }
 
@@ -470,29 +450,16 @@ mod cpu_thread_count_tests {
     use super::cpu_thread_count;
 
     #[test]
-    fn explicit_tenferro_budget_takes_precedence_over_rayon() {
-        assert_eq!(cpu_thread_count(Some("1"), Some("4"), 8).unwrap(), 1);
-        assert_eq!(cpu_thread_count(Some("3"), Some("invalid"), 8).unwrap(), 3);
-        assert_eq!(cpu_thread_count(None, Some("4"), 8).unwrap(), 4);
-        assert_eq!(cpu_thread_count(None, None, 8).unwrap(), 8);
-    }
-
-    #[test]
-    fn default_width_divides_cpus_among_node_local_ranks() {
-        use super::default_width;
-        assert_eq!(default_width(16, 1), 16);
-        assert_eq!(default_width(16, 4), 4);
-        assert_eq!(default_width(16, 3), 5);
-        // More ranks than CPUs, or an unset (zero) count, still give a serial engine.
-        assert_eq!(default_width(4, 8), 1);
-        assert_eq!(default_width(4, 0), 4);
+    fn engine_is_serial_unless_a_tenferro_budget_is_set() {
+        assert_eq!(cpu_thread_count(None).unwrap(), 1);
+        assert_eq!(cpu_thread_count(Some("1")).unwrap(), 1);
+        assert_eq!(cpu_thread_count(Some("3")).unwrap(), 3);
     }
 
     #[test]
     fn selected_budget_must_be_a_positive_integer() {
         for value in ["0", "", "-1", "invalid"] {
-            assert!(cpu_thread_count(Some(value), Some("4"), 8).is_err());
-            assert!(cpu_thread_count(None, Some(value), 8).is_err());
+            assert!(cpu_thread_count(Some(value)).is_err());
         }
     }
 
@@ -523,21 +490,7 @@ pub(crate) fn cpu_engine_settings() -> Result<CpuEngineSettings, StageError> {
         Err(error) => Err(err(error)),
     };
     let tenferro = read("MVMC_RS_TENFERRO_THREADS")?;
-    // A valid explicit tenferro budget does not depend on the Rayon setting.
-    let rayon = if tenferro.is_none() {
-        read("RAYON_NUM_THREADS")?
-    } else {
-        None
-    };
-    let available = if tenferro.is_none() && rayon.is_none() {
-        default_width(
-            std::thread::available_parallelism().map_err(err)?.get(),
-            NODE_LOCAL_RANKS.load(std::sync::atomic::Ordering::Relaxed),
-        )
-    } else {
-        1
-    };
-    let threads = cpu_thread_count(tenferro.as_deref(), rayon.as_deref(), available)?;
+    let threads = cpu_thread_count(tenferro.as_deref())?;
     let spin = read("MVMC_RS_TENFERRO_SPIN_POLLS")?;
     let spin = cpu_spin_polls(spin.as_deref())?;
     let worker_budget = read("MVMC_RS_TENFERRO_WORKER_BUDGET")?
