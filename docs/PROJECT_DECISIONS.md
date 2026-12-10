@@ -259,8 +259,12 @@ To apply it:
   (1) its tests against C pass with such tolerances, (2) it covers every input
   the default must accept, without a hard `Unsupported` error, and (3) it is not
   slower than C order on the recorded benchmark host. The C-order implementation
-  then stays as the test reference.
-- Status on 2026-12-10 (single thread, see `benchmark/tenferro_sr_direct/README.md`):
+  then stays as the test reference. **Superseded** by "tenferro stages are the
+  production implementation" below (#775): the owner switched without waiting for
+  these conditions.
+- Status on 2026-12-10 before #775 (single thread, see
+  `benchmark/tenferro_sr_direct/README.md`). SR was switched by #775; this list
+  records the state that led to it:
   - SR (`MVMC_RS_SR_BACKEND`): Gram 0.8-1.1x, Cholesky faster, S,g assembly
     equal, CG matvec 1.04-1.27x C order. Not switched: the CG product is still
     slower (tensor4all/tenferro-rs#3039).

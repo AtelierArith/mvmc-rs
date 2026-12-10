@@ -483,7 +483,9 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
             // The reference trajectory is a chaotic recurrence (tol = 0 on a 32 x 48
             // operand, 41 iterations without convergence). Bitwise-compatible FMA
             // kernels (OpenBLAS Haswell, the checked-in ARM cores) reproduce it at every
-            // limit. A kernel with different GEMV rounding differs by one ulp at
+            // limit. Since #775 the production product is tenferro's `dot_general`, not
+            // OpenBLAS; it reproduced every limit on a Zen 5 host whose OpenBLAS core is
+            // Reference class, so the gate stays keyed on the host class. A kernel with different GEMV rounding differs by one ulp at
             // iteration 2 and grows about 1e4 per two iterations from iteration 5
             // (measured on Sandybridge, Nehalem, Prescott: max |dx|/|x| 2e-16 at limit 5,
             // 1e-15 at 6, 2e-14 at 7, O(1e-2) after 13), so only the first limits are a

@@ -31,7 +31,7 @@ for ranks in 2 4; do
             label="$ranks-$selection-$mode"
             set +e
             OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
-            MVMC_RS_INNER_THREADS=1 MVMC_RS_TENFERRO_THREADS=1 MVMC_RS_SR_BACKEND=tenferro \
+            MVMC_RS_INNER_THREADS=1 MVMC_RS_TENFERRO_THREADS=1 \
                 timeout --kill-after=5s 45s "$launcher" -n "$ranks" bash -c '
                     set -euo pipefail
                     selection=$1; mode=$2; binary=$3; root=$4; out=$5; label=$6
@@ -123,7 +123,7 @@ for ranks in 2 4; do
         fi
         set +e
         OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
-        MVMC_RS_INNER_THREADS=1 MVMC_RS_TENFERRO_THREADS=1 MVMC_RS_SR_BACKEND=tenferro \
+        MVMC_RS_INNER_THREADS=1 MVMC_RS_TENFERRO_THREADS=1 \
         MVMC_RS_MEASURE_PF_BACKEND=$selector \
             timeout --kill-after=5s 45s "$launcher" -n "$ranks" "$binary" \
             "${args[@]}" --out-dir "$out/result-$label" > "$out/$label.log" 2>&1

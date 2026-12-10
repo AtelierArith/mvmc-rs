@@ -343,8 +343,10 @@ fn repo_root() -> PathBuf {
 }
 
 /// A four-step CG optimization of `fixture` (the production run captures its CG systems).
-/// Run-level agreement with C is checked against the C 1.4.0 fixtures elsewhere
-/// (`issue181_native_c_physcal`, `c_sr_operands_358`).
+/// Run-level agreement with C 1.4.0 after SR updates is checked elsewhere: ten direct-SR
+/// optimization rows for real, complex and FSZ inputs (`phase4_zvo_gate*`,
+/// `phase5_zvo_gate_hubbard`), the step-one SR operands for direct and CG runs
+/// (`c_sr_operands_358`) and the CG recurrence on fixed C operands (`sr_cg`).
 fn run_cg_optimization(fixture: &str, mode: &str) {
     let source = repo_root().join("tests/fixtures/physcal_181").join(fixture);
     let root = std::env::temp_dir().join(format!("mvmc-issue421-{}-{fixture}", std::process::id()));
