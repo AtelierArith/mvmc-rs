@@ -26,13 +26,16 @@
 //!   planes, the translation sectors `T` as the batch axis) plus the host scatter over the
 //!   orbital index table. The final `acc * reciprocal(ip)` arithmetic is unchanged.
 //!
-//! # Supported class
+//! # Coverage (issue #778)
 //!
-//! Real (not all-complex), non-FSZ, no RBM, no two-body Green terms
-//! (PairHop/Exchange/InterAll), with the real `CalH1` fast path available (direct
-//! projection tables). Everything else is a hard [`StageError::Unsupported`], never a
-//! silent CPU fallback. Complex and FSZ inputs are refused here even if a runner routed
-//! them.
+//! The stage accepts every input C accepts. The tensor class is real (not all-complex),
+//! non-FSZ, no RBM, with the real `CalH1` fast path available (direct projection tables) when
+//! the transfer energy is evaluated. In that class the transfer energy and the Slater fold are
+//! tensor contractions, and the two-body terms (PairHop, Exchange, InterAll) are added with the
+//! C-order kernel after the transfer energy, in C's order. tenferro has no Pfaffian-ratio
+//! operation, so every other sample (complex, FSZ, RBM, indirect projection tables, complex
+//! Slater weights) runs the C-order kernels (`calculate_local_energy*`, `slater_elm_diff*`)
+//! inside the stage, unchanged.
 //!
 //! # Numerical contract
 //!
@@ -131,6 +134,8 @@ pub struct TenferroMeasurement {
     /// sample is large enough to be mapped and zero-faulted by the allocator on every call,
     /// which cost more than the contraction (#753).
     new_ip_operands: (Vec<f64>, Vec<f64>),
+    /// Scratch of the C-order Slater derivative, for the samples outside the tensor class.
+    slater_scratch: slater_derivative::SlaterDerivativeScratch,
 }
 
 impl std::fmt::Debug for TenferroMeasurement {
@@ -159,6 +164,7 @@ impl TenferroMeasurement {
             engine,
             label,
             new_ip_operands: Default::default(),
+            slater_scratch: slater_derivative::SlaterDerivativeScratch::new(),
         }
     }
 
@@ -173,22 +179,24 @@ impl TenferroMeasurement {
         result
     }
 
-    /// A stage-level reason why this input is outside the tensor formulation.
-    fn check_supported(input: &MeasurementInput<'_>) -> Result<(), StageError> {
-        check_measurement_supported(input)
-    }
-
     fn run<const TIMED: bool>(
         &mut self,
         input: &mut MeasurementInput<'_>,
         slater_diff_len: usize,
         timer: &mut CTimer<TIMED>,
     ) -> Result<MeasurementOutput, StageError> {
-        let local_energy = self.local_energy(input, timer)?;
-        let slater_diff = if slater_diff_len > 0 {
+        let tensor = tensor_class(input);
+        let local_energy = if tensor {
+            self.local_energy(input, timer)?
+        } else {
+            c_order_local_energy(input, timer)
+        };
+        let slater_diff = if slater_diff_len == 0 {
+            Vec::new()
+        } else if tensor {
             self.slater_diff(input, slater_diff_len, timer)?
         } else {
-            Vec::new()
+            self.c_order_slater_diff(input, slater_diff_len, timer)
         };
         Ok(MeasurementOutput {
             local_energy,
@@ -209,36 +217,37 @@ impl TenferroMeasurement {
         timer.stop(70);
         timer.start(71);
         let ip = input.ip;
-        if data.transfer_terms.is_empty() || ip.norm() == 0.0 {
-            timer.stop(71);
-            return Ok(e);
+        if !data.transfer_terms.is_empty() && ip.norm() != 0.0 {
+            let transfer_energy = self.transfer_energy(input)?;
+            e += Complex64::new(transfer_energy, 0.0);
         }
-        observables::refresh_transfer_cache(data, input.state);
-        if !observables::calh1_fast_path_available(input.state) {
-            timer.stop(71);
-            return unsupported(
-                "the tenferro measurement stage requires the real CalH1 fast path \
-                 (real transfer coefficients, no RBM, direct projection tables)",
-            );
-        }
-        let ctx = match transfer_context(
+        timer.stop(71);
+        observables::add_two_body_energy(
+            &mut e,
+            ip,
             data,
             input.state,
             input.ele_idx,
             input.ele_cfg,
             input.ele_num,
-        ) {
-            Ok(ctx) => ctx,
-            Err(error) => {
-                timer.stop(71);
-                return Err(error);
-            }
-        };
-        let new_ip = self.transfer_new_ip(input, &ctx)?;
-        let transfer_energy = fold_transfer_energy(input, &ctx, &new_ip);
-        timer.stop(71);
-        e += Complex64::new(transfer_energy, 0.0);
+            input.ele_proj_cnt,
+            timer,
+        );
         Ok(e)
+    }
+
+    /// The real `CalH1` transfer energy through the tensor `new_ip` table (fast-path class).
+    fn transfer_energy(&mut self, input: &mut MeasurementInput<'_>) -> Result<f64, StageError> {
+        let data = input.data;
+        let ctx = transfer_context(
+            data,
+            input.state,
+            input.ele_idx,
+            input.ele_cfg,
+            input.ele_num,
+        )?;
+        let new_ip = self.transfer_new_ip(input, &ctx)?;
+        Ok(fold_transfer_energy(input, &ctx, &new_ip))
     }
 
     /// Batched `new_ip` ratio table: for every active transfer term `t`,
@@ -340,12 +349,10 @@ impl TenferroMeasurement {
         }
         let n_sp_gauss_leg = data.modpara.nsp_gauss_leg.max(1) as usize;
         if !slater_derivative::real_slater_weights(weights, n_qp_full, n_sp_gauss_leg) {
-            return unsupported(
-                "the tenferro measurement stage requires real Slater-derivative weights",
-            );
+            return Ok(self.c_order_slater_diff(input, slater_diff_len, timer));
         }
         if input.state.slater_matrix.pf_m_real.is_empty() {
-            return unsupported("the tenferro measurement stage requires the real Slater tables");
+            return Ok(self.c_order_slater_diff(input, slater_diff_len, timer));
         }
         timer.start_diag(930, timer.diagnostics.slater);
         // The translation/orbital tables are the exact construction of the C-order kernel.
@@ -439,7 +446,6 @@ impl MeasurementStages for TenferroMeasurement {
         slater_diff_len: usize,
         timing: &mut dyn MeasurementTiming,
     ) -> Result<MeasurementOutput, StageError> {
-        Self::check_supported(input)?;
         if timing.enabled() {
             let mut timer = CTimer::<true>::new();
             timer.diagnostics = timing.diagnostics();
@@ -487,28 +493,93 @@ struct TransferContext {
     active: Vec<ActiveTerm>,
 }
 
-/// A stage-level reason why this input is outside the measurement stage's supported class
-/// (real, non-FSZ, no RBM, no two-body Green terms).
-pub fn check_measurement_supported(input: &MeasurementInput<'_>) -> Result<(), StageError> {
-    if input.data.i_flg_orbital_general != 0 {
-        return unsupported("the measurement stage does not provide FSZ mode");
-    }
-    if input.state.all_complex || input.state.slater_matrix.pf_m_real.is_empty() {
-        return unsupported("the measurement stage does not provide complex mode");
-    }
-    if input.data.has_rbm_terms() {
-        return unsupported("the measurement stage does not provide RBM terms");
-    }
-    if !input.data.pair_hop_terms.is_empty()
-        || !input.data.exchange_terms.is_empty()
-        || !input.data.inter_all_terms.is_empty()
+/// Whether a sample is in the class of the tensor formulation: real (not all-complex), non-FSZ,
+/// no RBM, and the real `CalH1` fast path (real transfer coefficients, direct projection
+/// tables) whenever the transfer energy is evaluated. Two-body terms are in the class: the
+/// stage adds them with the C-order kernel after the tensor transfer energy, in C's order.
+fn tensor_class(input: &mut MeasurementInput<'_>) -> bool {
+    let data = input.data;
+    if data.i_flg_orbital_general != 0
+        || input.state.all_complex
+        || input.state.slater_matrix.pf_m_real.is_empty()
+        || data.has_rbm_terms()
     {
-        return unsupported(
-            "the measurement stage does not provide two-body Green terms \
-             (PairHop/Exchange/InterAll)",
-        );
+        return false;
     }
-    Ok(())
+    if data.transfer_terms.is_empty() || input.ip.norm() == 0.0 {
+        return true;
+    }
+    observables::refresh_transfer_cache(data, input.state);
+    observables::calh1_fast_path_available(input.state)
+}
+
+/// The C-order local energy (`calculate_local_energy*`) of a sample outside the tensor class.
+fn c_order_local_energy<const TIMED: bool>(
+    input: &mut MeasurementInput<'_>,
+    timer: &mut CTimer<TIMED>,
+) -> Complex64 {
+    if input.data.i_flg_orbital_general != 0 {
+        observables::calculate_local_energy_fsz_timed(
+            input.ip,
+            input.data,
+            input.state,
+            input.ele_idx,
+            input.ele_cfg,
+            input.ele_num,
+            input.ele_proj_cnt,
+            input.ele_spn,
+            timer,
+        )
+    } else {
+        observables::calculate_local_energy_timed(
+            input.ip,
+            input.data,
+            input.state,
+            input.ele_idx,
+            input.ele_cfg,
+            input.ele_num,
+            input.ele_proj_cnt,
+            timer,
+        )
+    }
+}
+
+impl TenferroMeasurement {
+    /// The C-order Slater derivative (`slater_elm_diff*`) of a sample the tensor fold does
+    /// not cover (FSZ, complex, complex weights).
+    fn c_order_slater_diff<const TIMED: bool>(
+        &mut self,
+        input: &mut MeasurementInput<'_>,
+        slater_diff_len: usize,
+        timer: &mut CTimer<TIMED>,
+    ) -> Vec<Complex64> {
+        let mut out = vec![Complex64::new(0.0, 0.0); slater_diff_len];
+        if input.data.i_flg_orbital_general != 0 {
+            slater_derivative::slater_elm_diff_fsz_with_scratch(
+                &mut out,
+                input.ip,
+                input.ele_idx,
+                input.ele_spn,
+                input.data,
+                &input.state.slater_matrix,
+                &mut self.slater_scratch,
+            );
+        } else {
+            timer.start_diag(930, timer.diagnostics.slater);
+            slater_derivative::slater_elm_diff_with_scratch_timed(
+                &mut out,
+                input.ip,
+                input.ele_idx,
+                input.data,
+                &input.state.slater_matrix,
+                !input.state.all_complex,
+                &mut self.slater_scratch,
+                timer,
+            );
+            timer.stop_diag(930, timer.diagnostics.slater);
+        }
+        out
+    }
 }
 
 /// Classify the transfer terms of one sample in the exact order of `calh1_real_fast`: a term

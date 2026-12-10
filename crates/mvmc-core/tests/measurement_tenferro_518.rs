@@ -3,12 +3,14 @@
 //!
 //! (a) On a representative small real non-FSZ Hubbard sample, the tenferro CPU stage
 //!     agrees with `COrderMeasurement` within the documented reordering bound.
-//! (b) Inputs outside the tensor formulation (complex, FSZ, two-body Green terms) are
-//!     `StageError::Unsupported`, never a silent CPU result.
+//! (b) Two-body Green terms are added after the tensor transfer energy with the C-order
+//!     kernel, in C's order, so the stage keeps the same bound (issue #778).
 //! (c) A short optimization with `MVMC_RS_MEASURE_BACKEND=tenferro` matches the C-order
-//!     run within the propagated bound, so the selection path is exercised end to end.
-//! (d) Selecting the tenferro measurement stage in a complex/FSZ run is a hard error, never
-//!     a silent CPU fallback (the runner guard).
+//!     run within the propagated bound, so the selection path is exercised end to end, with
+//!     and without two-body terms.
+//! (d) The stage covers every input (issue #778): samples outside the tensor class (complex,
+//!     FSZ, RBM, indirect projection tables) run the C-order kernels inside the stage, so
+//!     their optimization output is byte-identical to the inline run.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +20,7 @@ use mvmc_core::accel_validation::COrderMeasurement;
 use mvmc_core::measurement_batch::{set_measurement_consumer_override, MeasurementConsumer};
 use mvmc_core::observables::calculate_ip_real;
 use mvmc_core::pfaffian::calc_m_all_real;
-use mvmc_core::stage_backend::{MeasurementInput, MeasurementStages, StageError};
+use mvmc_core::stage_backend::{MeasurementInput, MeasurementStages};
 use mvmc_core::TenferroMeasurement;
 use mvmc_core::{ExpertModeData, SlaterMatrixData, ThreadedPfaPackWorkspace, VmcOptimizationState};
 use mvmc_expert_parsers::utils::qp_weight::init_qp_weight;
@@ -154,6 +156,7 @@ fn measure_both(
             ele_cfg: &sample.ele_cfg,
             ele_num: &sample.ele_num,
             ele_proj_cnt: &[],
+            ele_spn: &[],
         };
         c_order
             .measure_sample(&mut input, slater_len, &mut timing)
@@ -169,6 +172,7 @@ fn measure_both(
             ele_cfg: &sample.ele_cfg,
             ele_num: &sample.ele_num,
             ele_proj_cnt: &[],
+            ele_spn: &[],
         };
         tenferro
             .measure_sample(&mut input, slater_len, &mut timing)
@@ -246,89 +250,42 @@ fn tenferro_measurement_matches_c_order_on_a_hubbard_sample() {
     );
 }
 
+/// Two-body Green terms (here one PairHop term) are evaluated by the C-order kernel on the
+/// same tables and added after the transfer energy, as `calculate_local_energy` does; only the
+/// tensor transfer energy re-associates, so test (a)'s bounds apply unchanged.
 #[test]
-fn tenferro_measurement_reports_unsupported_modes() {
+fn tenferro_measurement_adds_two_body_terms_in_c_order() {
     let mut sample = hubbard_sample();
-    let slater_len = 2 * sample.n_slater;
-    let mut timing = mvmc_core::c_timer::CTimer::<false>::new();
-    let mut stage = TenferroMeasurement::new_cpu();
-
-    // FSZ is outside the real, non-FSZ contract.
-    let mut fsz_data = sample.data.clone();
-    fsz_data.i_flg_orbital_general = 1;
-    let err = {
-        let mut input = MeasurementInput {
-            data: &fsz_data,
-            state: &mut sample.state,
-            ip: sample.ip,
-            ele_idx: &sample.ele_idx,
-            ele_cfg: &sample.ele_cfg,
-            ele_num: &sample.ele_num,
-            ele_proj_cnt: &[],
-        };
-        stage
-            .measure_sample(&mut input, slater_len, &mut timing)
-            .unwrap_err()
-    };
-    assert!(
-        matches!(err, StageError::Unsupported(ref r) if r.contains("FSZ")),
-        "{err}"
-    );
-
-    // Complex mode: a state allocated for the all-complex layout has no real tables.
-    let err = {
-        let mut complex_state = VmcOptimizationState::zeros(
-            sample.data.modpara.nsite as usize,
-            sample.data.modpara.nelec as usize,
-            0,
-            0,
-            sample.state.slater_matrix.pf_m.len(),
-            1,
-            true,
-            false,
-        );
-        let mut input = MeasurementInput {
-            data: &sample.data,
-            state: &mut complex_state,
-            ip: sample.ip,
-            ele_idx: &sample.ele_idx,
-            ele_cfg: &sample.ele_cfg,
-            ele_num: &sample.ele_num,
-            ele_proj_cnt: &[],
-        };
-        stage
-            .measure_sample(&mut input, slater_len, &mut timing)
-            .unwrap_err()
-    };
-    assert!(
-        matches!(err, StageError::Unsupported(ref r) if r.contains("complex")),
-        "{err}"
-    );
-
-    // Two-body Green terms.
-    let mut two_body_data = sample.data.clone();
-    two_body_data.pair_hop_terms.push(PairHopTerm {
+    sample.data.pair_hop_terms.push(PairHopTerm {
         site1: 0,
         site2: 1,
         value: 0.5,
     });
-    let err = {
-        let mut input = MeasurementInput {
-            data: &two_body_data,
-            state: &mut sample.state,
-            ip: sample.ip,
-            ele_idx: &sample.ele_idx,
-            ele_cfg: &sample.ele_cfg,
-            ele_num: &sample.ele_num,
-            ele_proj_cnt: &[],
-        };
-        stage
-            .measure_sample(&mut input, slater_len, &mut timing)
-            .unwrap_err()
-    };
-    assert!(
-        matches!(err, StageError::Unsupported(ref r) if r.contains("two-body")),
-        "{err}"
+    let (c_out, t_out) = measure_both(&mut sample);
+    println!(
+        "energy with PairHop: c-order {:.17e}, tenferro {:.17e}",
+        c_out.local_energy.re, t_out.local_energy.re
+    );
+    numerical_comparison::assert_close(
+        t_out.local_energy.re,
+        c_out.local_energy.re,
+        1e-13,
+        1e-13,
+        "tenferro local energy with PairHop",
+    );
+    numerical_comparison::assert_close(
+        t_out.local_energy.im,
+        c_out.local_energy.im,
+        0.0,
+        0.0,
+        "tenferro local energy imag with PairHop",
+    );
+    numerical_comparison::assert_values_close(
+        t_out.slater_diff.iter().flat_map(|z| [z.re, z.im]),
+        c_out.slater_diff.iter().flat_map(|z| [z.re, z.im]),
+        1e-13,
+        1e-13,
+        "tenferro Slater derivative with PairHop",
     );
 }
 
@@ -375,9 +332,13 @@ fn rewrite_modpara(inputs: &Path, overrides: &[(&str, &str)]) {
     std::fs::write(inputs.join("modpara.def"), out).unwrap();
 }
 
-fn optimization(consumer: Option<MeasurementConsumer>, tag: &str) -> BTreeMap<String, String> {
+fn optimization(
+    fixture: &str,
+    consumer: Option<MeasurementConsumer>,
+    tag: &str,
+) -> BTreeMap<String, String> {
     set_measurement_consumer_override(consumer);
-    let (root, inputs) = copy_inputs("hubbard_chain_real", tag);
+    let (root, inputs) = copy_inputs(fixture, tag);
     rewrite_modpara(
         &inputs,
         &[
@@ -397,7 +358,7 @@ fn optimization(consumer: Option<MeasurementConsumer>, tag: &str) -> BTreeMap<St
     let mut config = mvmc_core::RunConfig::new(2, "real");
     config.output_dir = Some(output.clone());
     config.seed = Some(1);
-    config.enable_opt_trans = Some(false);
+    config.enable_opt_trans = Some(fixture.contains("opttrans"));
     mvmc_core::run_para_opt_from_namelist(inputs.join("namelist.def"), config)
         .unwrap_or_else(|e| panic!("{tag}: {e}"));
     let mut files = BTreeMap::new();
@@ -422,9 +383,72 @@ fn optimization(consumer: Option<MeasurementConsumer>, tag: &str) -> BTreeMap<St
 /// relative; any layout or sign defect would show up as an O(1) deviation instead.
 #[test]
 fn tenferro_measurement_selection_matches_c_order_optimization() {
+    let (reference, _) = assert_optimization_within_bound("hubbard_chain_real", 1e-12, 1e-11);
+    assert!(!reference.is_empty());
+}
+
+/// Two-body terms (issue #778): `heisenberg_chain_real` has Exchange terms and no Transfer
+/// terms (`NTransfer 0`), so the stage computes the local energy exactly as the inline run
+/// (host diagonal plus the C-order two-body kernel), and the energy before the first SR
+/// update (`zvo_out.dat` row 0) is bit-identical. The first divergence is the tensor fold of
+/// the Slater derivative (per sample at most a few ulps, test (a)). The SR solve amplifies it:
+/// this spin model with 20 samples and `DSROptRedCut 1e-10` keeps nearly singular directions of
+/// S: the measured parameter deviation after the first step is 4.5e-9 absolute (2.5e-9
+/// relative), and the worst over all outputs is 5.7e-9 absolute and 7.3e-9 relative
+/// (`|value| > 1e-6`), an amplification of about 5e6 of the per-sample deviation. Bound `abs 1e-7 / rel 1e-7`: an O(1) defect in a
+/// derivative component would move a parameter by `O(DSROptStepDt) = O(1e-2)` instead.
+#[test]
+fn tenferro_measurement_with_two_body_terms_matches_c_order_optimization() {
+    let (reference, staged) = assert_optimization_within_bound("heisenberg_chain_real", 1e-7, 1e-7);
+    let first_row = |files: &BTreeMap<String, String>| {
+        files["zvo_out.dat"]
+            .lines()
+            .find(|line| !line.trim_start().starts_with('#'))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        first_row(&staged),
+        first_row(&reference),
+        "energy before the first SR step"
+    );
+}
+
+/// Samples outside the tensor class run the C-order kernels inside the stage (issue #778):
+/// complex (`heisenberg_chain_cmp`), FSZ (`heisenberg_chain_fsz`), indirect projection tables
+/// (`hubbard_chain_dh_real`) and RBM (`hubbard_chain_dh_rbm_opttrans`). The optimization output
+/// is byte-identical to the inline run.
+#[test]
+fn tenferro_measurement_runs_the_c_order_kernels_outside_the_tensor_class() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let reference = optimization(Some(MeasurementConsumer::Direct), "ref");
-    let staged = optimization(Some(MeasurementConsumer::Tenferro), "tenferro");
+    for fixture in [
+        "heisenberg_chain_cmp",
+        "heisenberg_chain_fsz",
+        "hubbard_chain_dh_real",
+        "hubbard_chain_dh_rbm_opttrans",
+    ] {
+        let reference = optimization(fixture, Some(MeasurementConsumer::Direct), "ref");
+        let staged = optimization(fixture, Some(MeasurementConsumer::Tenferro), "tenferro");
+        set_measurement_consumer_override(None);
+        assert_eq!(
+            reference.keys().collect::<Vec<_>>(),
+            staged.keys().collect::<Vec<_>>(),
+            "{fixture}: file set"
+        );
+        for (name, expected) in &reference {
+            assert_eq!(&staged[name], expected, "{fixture}: {name} differs");
+        }
+    }
+}
+
+fn assert_optimization_within_bound(
+    fixture: &str,
+    abs: f64,
+    rel: f64,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let reference = optimization(fixture, Some(MeasurementConsumer::Direct), "ref");
+    let staged = optimization(fixture, Some(MeasurementConsumer::Tenferro), "tenferro");
     set_measurement_consumer_override(None);
     assert_eq!(
         reference.keys().collect::<Vec<_>>(),
@@ -453,47 +477,18 @@ fn tenferro_measurement_selection_matches_c_order_optimization() {
                         numerical_comparison::assert_close(
                             x,
                             y,
-                            1e-12,
-                            1e-11,
-                            format!("{name}: row {row} column {column}"),
+                            abs,
+                            rel,
+                            format!("{fixture}: {name}: row {row} column {column}"),
                         );
                     }
-                    _ => assert_eq!(x, y, "{name}: row {row} column {column}"),
+                    _ => assert_eq!(x, y, "{fixture}: {name}: row {row} column {column}"),
                 }
             }
         }
     }
     println!(
-        "end-to-end worst absolute difference {worst_abs:.2e}, worst relative (|value| > 1e-6) {worst_rel_large:.2e}"
+        "{fixture}: end-to-end worst absolute difference {worst_abs:.2e}, worst relative (|value| > 1e-6) {worst_rel_large:.2e}"
     );
-}
-
-/// Selecting the tenferro measurement stage for a complex run is a hard error in the
-/// runner (complex/FSZ have no stage implementation): never a silent fallback to the
-/// inline C-order kernels.
-#[test]
-#[should_panic(expected = "supports only real, non-FSZ mode")]
-fn tenferro_measurement_in_complex_mode_is_a_hard_error() {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    set_measurement_consumer_override(Some(MeasurementConsumer::Tenferro));
-    let source = repo_root().join("tests/fixtures/physcal_181/heisenberg_chain_cmp");
-    let root = std::env::temp_dir().join(format!("mvmc-issue518-complex-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let inputs = root.join("inputs");
-    std::fs::create_dir_all(&inputs).unwrap();
-    for entry in std::fs::read_dir(source.join("inputs")).unwrap() {
-        let entry = entry.unwrap();
-        std::fs::copy(entry.path(), inputs.join(entry.file_name())).unwrap();
-    }
-    std::fs::copy(source.join("zqp_opt.dat"), root.join("zqp_opt.dat")).unwrap();
-    let preparation = mvmc_core::prepare_phys_cal_from_namelist(
-        inputs.join("namelist.def"),
-        root.join("zqp_opt.dat"),
-        "cmp",
-        Some(1),
-    )
-    .unwrap();
-    let output = root.join("output");
-    let _ = mvmc_core::vmc_phys_cal_to_dir(preparation, &output);
-    set_measurement_consumer_override(None);
+    (reference, staged)
 }

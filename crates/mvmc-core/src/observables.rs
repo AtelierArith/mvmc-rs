@@ -3431,7 +3431,6 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
     let mut e = calculate_hamiltonian_diagonal(ele_num, data);
     timer.stop(70);
     timer.start(71);
-    let n_site = data.modpara.nsite as usize;
 
     // Transfer (kinetic hopping) terms: H = Σ T_ij c†_{i,s1} c_{j,s2}.
     // The convention in upstream Julia is `e_local += -T * G1` where G1 is
@@ -3577,8 +3576,38 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
         state.transfer_scratch = green_scratch;
     }
 
-    // Julia accumulates PairHop before Exchange in the two-body section.
     timer.stop(71);
+    add_two_body_energy(
+        &mut e,
+        ip,
+        data,
+        state,
+        ele_idx,
+        ele_cfg,
+        ele_num,
+        ele_proj_cnt,
+        timer,
+    );
+    e
+}
+
+/// The two-body section of [`calculate_local_energy_timed`] (C `calham*.c` section 72):
+/// PairHop, then Exchange, then InterAll, each added to `e` in input order. Shared with the
+/// tenferro measurement stage so both keep C's accumulation order after the transfer energy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_two_body_energy<const TIMED: bool>(
+    e: &mut Complex64,
+    ip: Complex64,
+    data: &ExpertModeData,
+    state: &VmcOptimizationState,
+    ele_idx: &[i64],
+    ele_cfg: &[i64],
+    ele_num: &[i64],
+    ele_proj_cnt: &[i64],
+    timer: &mut CTimer<TIMED>,
+) {
+    let n_site = data.modpara.nsite as usize;
+    // Julia accumulates PairHop before Exchange in the two-body section.
     timer.start(72);
     let pairhop_green = if state.slater_matrix.pf_m_real.is_empty() {
         green_func2_complex
@@ -3604,7 +3633,7 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
                     1,
                     ip,
                     data,
-                    &*state,
+                    state,
                     ele_idx,
                     ele_cfg,
                     ele_num,
@@ -3622,12 +3651,12 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
         |_, index| pair_hop_value(&data.pair_hop_terms[index]),
     ) {
         for value in values.into_iter().flatten() {
-            e += value;
+            *e += value;
         }
     } else {
         for term in &data.pair_hop_terms {
             if let Some(value) = pair_hop_value(term) {
-                e += value;
+                *e += value;
             }
         }
     }
@@ -3647,7 +3676,7 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
                 1,
                 ip,
                 data,
-                &*state,
+                state,
                 ele_idx,
                 ele_cfg,
                 ele_num,
@@ -3662,7 +3691,7 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
                 0,
                 ip,
                 data,
-                &*state,
+                state,
                 ele_idx,
                 ele_cfg,
                 ele_num,
@@ -3677,12 +3706,12 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
             |_, index| exchange_value(&data.exchange_terms[index]),
         ) {
             for value in values.into_iter().flatten() {
-                e += value;
+                *e += value;
             }
         } else {
             for term in &data.exchange_terms {
                 if let Some(value) = exchange_value(term) {
-                    e += value;
+                    *e += value;
                 }
             }
         }
@@ -3718,7 +3747,7 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
                         t,
                         ip.re,
                         data,
-                        &*state,
+                        state,
                         ele_idx,
                         ele_cfg,
                         ele_num,
@@ -3737,7 +3766,7 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
                     t,
                     ip,
                     data,
-                    &*state,
+                    state,
                     ele_idx,
                     ele_cfg,
                     ele_num,
@@ -3759,18 +3788,17 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
         |_, index| inter_all_value(&data.inter_all_terms[index]),
     ) {
         for value in values.into_iter().flatten() {
-            accumulate(&mut e, value);
+            accumulate(e, value);
         }
     } else {
         for term in &data.inter_all_terms {
             if let Some(value) = inter_all_value(term) {
-                accumulate(&mut e, value);
+                accumulate(e, value);
             }
         }
     }
 
     timer.stop(72);
-    e
 }
 
 #[cfg(test)]

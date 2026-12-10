@@ -19,7 +19,7 @@
 |-----------|-------|--------------|---------------------------------|
 | 統一ステージバックエンド | `crates/mvmc-core/src/stage_backend.rs`、`sr_backend.rs`(#421、#437) | `SrStages`(Gram、S/g 組み立て、Cholesky 求解、CG 積)、`PfaffianStages`、`MeasurementStages` を 1 つの `StageBackend` にまとめたもの | SR は常に。測定ステージは `MVMC_RS_MEASURE_PF_BACKEND`、`MVMC_RS_MEASURE_BACKEND` 経由 |
 | tenferro による SR | `sr_backend.rs` の `TenferroSr`(#421) | SR ステージを CPU(`cpu-faer`)上の tenferro `dot_general`/`cholesky`/`triangular_solve` で実行 | はい: 本番の唯一の SR(#775) |
-| tenferro による測定ステージ B | `measurement_backend.rs` の `TenferroMeasurement`(#518) | 局所エネルギーの比テーブルと Slater 微分をテンソル縮約で計算(実数、非 FSZ) | はい: `MVMC_RS_MEASURE_BACKEND=tenferro` |
+| tenferro による測定ステージ B | `measurement_backend.rs` の `TenferroMeasurement`(#518) | 局所エネルギーの比テーブルと Slater 微分をテンソル縮約で計算(実数、非 FSZ の高速経路)。それ以外の入力はステージ内で C 順序カーネルを実行(#778) | はい: `MVMC_RS_MEASURE_BACKEND=tenferro` |
 | バッチ Pfaffian と逆行列 | `crates/mvmc-gpu`(#423) | `[n,n,NQP,B]` 平面の Pfaffian/逆行列の CPU 版、tenferro-native、`ExtensionOp` | いいえ: ライブラリとハーネス |
 | 検証ハーネス | `crates/mvmc-core/src/accel_validation.rs`(#424) | 教師強制リプレイ、判定反転検出器、再現性、ベンチマークメタデータ | テスト用ツール |
 | サンプルバッチ測定 | `crates/mvmc-core/src/measurement_batch.rs`(#422) | 独立なサンプルごとの作業の CPU 上での並べ替え。`MVMC_RS_MEASURE_BATCH` | はい、常時(出力はバッチサイズに依存しない) |
@@ -93,7 +93,7 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 | 変数 | デフォルト(未設定、空、`default`) | `tenferro`、`tenferro-cpu` |
 |------|-----------------------------------|----------------------------|
 | `MVMC_RS_MEASURE_PF_BACKEND` | `calc-m-all`: サンプルごとの C 順序カーネル | PfaPack の Pfaffian ステージ(`TenferroPfaffian`、#613、#753)をチャンクごとに 1 回呼び出す。出力はデフォルトとバイト単位で同一。実数かつ非 FSZ の入力のみ |
-| `MVMC_RS_MEASURE_BACKEND` | `direct`(別名 `inline`): インラインの C 順序呼び出し | 共有 CPU Engine 上の tenferro 測定ステージ(借用ビュー、サンプルごとに Engine を 1 回借用)。実数かつ非 FSZ で、RBM と二体 Green 項を含まない入力のみ |
+| `MVMC_RS_MEASURE_BACKEND` | `direct`(別名 `inline`): インラインの C 順序呼び出し | 共有 CPU Engine 上の tenferro 測定ステージ(借用ビュー、サンプルごとに Engine を 1 回借用)。すべての入力: 実数・非 FSZ の `CalH1` 高速経路と Slater 微分の和はテンソル縮約、二体項と複素・FSZ・RBM・間接射影テーブルの入力は C 順序カーネル(#778) |
 
 以前の `c-order` 系の値(`c`、`c-order`、`corder`)は、デフォルトまたは `tenferro` と同じカーネルを実行するステージを選んでいました。これらは削除され、現在は不正な値です(#775)。
 
@@ -175,7 +175,7 @@ CG はステップごとには**比較しません**。サンプリングされ�
 
 ## 12.8 既知の制限
 
-- **tenferro ステージ**は実数・複素の SR と、実数・非 FSZ の測定ステージ B(RBM と二体 Green 項を除く)を扱います。上流の tenferro には歪対称分解がないため、tenferro の測定 Pfaffian 生成元は純 Rust の PfaPack カーネルを tenferro 拡張演算として登録したものです(`mvmc_core::tenferro_pfaffian`)。#753 以降、測定ステージはこの拡張演算の CPU カーネルを呼び出し側のプレーン上で直接実行し、形状ごとのプログラムのコンパイルは行いません。分解は C 順序の PfaPack 計算列です(#613)。設計が記録しているその他の上流の欠落(決定性の契約なし、argmax なし、`Tensor` が `Clone` でない、`Module` が `Send` でない)は設計 4.7 と 11.5 を参照してください。
+- **tenferro ステージ**は実数・複素の SR と、測定ステージ B のうち実数・非 FSZ の `CalH1` の transfer エネルギーと Slater 微分の和をテンソル縮約で扱います。ステージ B の残り(二体項、複素、FSZ、RBM)には tenferro の演算がなく、ステージ内で C 順序カーネルを実行します(#778)。上流の tenferro には歪対称分解がないため、測定 Pfaffian のバッチステージは純 Rust の PfaPack カーネル(`mvmc_core::tenferro_pfaffian`)を呼び出し側のプレーン上で直接実行します。分解は C 順序の PfaPack 計算列です(#613、#753)。以前の tenferro 拡張演算のラッパーは #779 で削除しました。設計が記録しているその他の上流の欠落(決定性の契約なし、argmax なし、`Tensor` が `Clone` でない、`Module` が `Send` でない)は設計 4.7 と 11.5 を参照してください。
 - **常駐 GPU ランナー**が受け付けるのは、有限な実数パラメータの実数通常軌道、Gutzwiller/Jastrow、DH2/DH4 と実数 RBM 因子、`NExUpdatePath` 0-2 の局所スピン、直接 SR または CG SR(`NSRCG`。PhysCal では無視)、実数の OptTrans 重み(`OptTrans` 定義で有効になり、Opt では最適化される)、逐次実行、`2 Ne <= 1024`(PhysCal はさらに `NLanczosMode = 0`)です。それ以外はデバイス上の作業の前に拒否されます(`gpu/mvmc-gpu-cuda/src/opt/model.rs`)。設計上、C/SFMT の軌道は再現しません。
 - **RTX 3060 の FP64。** 記録された GPU の測定値は、FP64 が FP32 の 1/64 のカードによるものです。データセンター向け GPU では比率が変わると見込まれます。
 - **CI に GPU なし。** CUDA ゲートはセルフホストランナー上のオプションです。設計文書の GPU の数値はローカル実行によるものです。

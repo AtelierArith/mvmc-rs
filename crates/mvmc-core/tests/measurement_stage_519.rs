@@ -3,10 +3,8 @@
 //!
 //! (a) The routed C-order measurement stage is byte-identical to the pre-existing inline
 //!     calls for a representative small real non-FSZ Hubbard input.
-//! (b) A backend whose measurement stage cannot run the model (here the tenferro CPU backend
-//!     on a Doublon-Holon model, which is outside its real `CalH1` fast path) is a hard error,
-//!     never a silent CPU fallback. The tenferro stage itself is validated for plain real
-//!     non-FSZ Hubbard inputs in `measurement_tenferro_518.rs`.
+//! The tenferro stage, which covers every input since #778, is validated in
+//! `measurement_tenferro_518.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -114,25 +112,4 @@ fn default_measurement_runs_the_inline_c_order_calls() {
     for (name, bytes) in &direct {
         assert_eq!(bytes, &default[name], "default file {name} differs");
     }
-}
-
-#[test]
-fn unsupported_measurement_stage_is_a_hard_error() {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    set_measurement_consumer_override(Some(MeasurementConsumer::Tenferro));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_optimization("hubbard_chain_dh_real", "unsupported")
-    }));
-    set_measurement_consumer_override(None);
-
-    let payload = result.expect_err("expected the unsupported measurement stage to fail");
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-        .unwrap_or_default();
-    assert!(
-        message.contains("measurement stage failed"),
-        "panic message did not name the measurement stage: {message}"
-    );
 }
