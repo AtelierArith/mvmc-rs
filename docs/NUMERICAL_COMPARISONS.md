@@ -135,7 +135,7 @@ range reduction, scaling and cache fingerprints is unchanged.
 | Sampled SR OO/HO and derivative stores | `1e-12` absolute and relative; Gram reductions also use sample-count-dependent epsilon budgets |
 | Fixed direct SR | Matrix/factor/solution regression budgets depend on dimension; independently check the solution against the original unfactored covariance/gradient |
 | Fixed CG prefixes | Iteration/GEMV-length epsilon budgets, plus an independently materialized covariance backward-residual check; forced prefix limits and tested termination controls remain exact |
-| tenferro SR backend vs C order (issue #421, `crates/mvmc-core/tests/sr_backend_421.rs`) | Real/complex Gram and CG product: `2 gamma_k sum|terms|` per entry, `gamma_k = k eps/(1-k eps)` (`k = samples`, `+3` complex, `n + samples` for CG; the complex Gram sample order is documented in `sr_backend`). S/g assembly: `2 eps` relative (same IEEE operations as C, measured 0). Cholesky solve: `2 * 8 n eps kappa(S)` with kappa from the construction of S, plus an independent residual bound `8 n eps ||S|| ||x||`. Direct-SR short runs: `abs 1e-10 / rel 1e-8`. CG runs are not compared step by step: a one-ulp change of the samples moves the C-order CG solution by ~1e-4..7e-4 (max-iteration CG on the ill-conditioned sampled S), so the test bounds the backend difference by the measured C-order ulp-perturbation spread. |
+| tenferro SR vs C order (issue #421, `crates/mvmc-core/tests/sr_tenferro_421.rs`) | Real/complex Gram and CG product: `2 gamma_k sum|terms|` per entry, `gamma_k = k eps/(1-k eps)` (`k = samples`, `+3` complex, `n + samples` for CG; the complex Gram sample order is documented in `sr::tenferro`). S/g assembly: `2 eps` relative (same IEEE operations as C, measured 0). Cholesky solve: `2 * 8 n eps kappa(S)` with kappa from the construction of S, plus an independent residual bound `8 n eps ||S|| ||x||`. Direct-SR short runs: `abs 1e-10 / rel 1e-8`. CG runs are not compared step by step: a one-ulp change of the samples moves the C-order CG solution by ~1e-4..7e-4 (max-iteration CG on the ill-conditioned sampled S), so the test bounds the backend difference by the measured C-order ulp-perturbation spread. |
 | Short SR prefixes / long-run repeatability | `1e-11` absolute and relative for computed parameters/energy; short independent checkpoints and long same-implementation discrete/RNG repeatability |
 | Optional CUDA resident SR gates (follow-up #623) | S/g on the same Gram: `abs 0 / rel 2 eps` with FMA disabled, as in the existing assembly contract; direct repeats: `abs 1e-11 / rel 1e-11` plus independent C-order solution and residual checks for both solves. CG repeats: `abs 8 eps / rel 2 * iterations * gamma_(samples+components)`, a fixed-problem regression envelope for two GEMV reductions per iteration, not an arbitrary ill-conditioned forward-error guarantee; exact iteration counts remain separate. The converged CG case checks an independently materialized covariance residual against `tolerance * components` plus an operand-scale roundoff bound. Zero-tolerance fixed prefixes are not assumed converged; C/device residuals are reported rather than compared to a direct-solver convergence bound. |
 | Optional CUDA L128 interval sampler, legacy vs resident (#656, `resident_l128_sampling_transfer_benchmark`) | Configurations and accepted-move windows `aw` exact. Pfaffians per walker plane: `16 (aw+1) n eps kappa_F max(abs(a), abs(b))`, `kappa_F = normF(A) normF(A^-1)` of the final configuration from an independent CPU `calc_m_all_real` refactor, checked for resident vs legacy and each against the CPU values. The two samplers use different factorizations (C-order vs paired Julia) and update orders (immediate vs four queued FMA updates), so a fixed relative bound is not meaningful near singular planes (kappa_F up to 2e10). Measured maxima 5.5 (resident vs CPU, W=320). The first divergence audit found a legacy defect: it published the row-dot proposal Pfaffian but pivoted the inverse with the column contraction, unlike C `UpdateMAll` (`PfM *= -vec1[msa]`), so a near-singular plane left a persistent error (normalized 4222). |
@@ -430,71 +430,23 @@ Evidence and the C run: `tests/fixtures/issue347_varbin/PROVENANCE.md`.
 
 ## Accelerated-backend validation (#424)
 
-An accelerated implementation of a tensor-shaped stage (tenferro on the CPU, a batched
-Pfaffian kernel) changes summation order. It is validated against the C-order CPU path stage by
-stage, never against long Monte Carlo averages, and never bitwise. The harness is
-`mvmc_core::accel_validation` (module docs describe the model); the backend is the production `StageBackend` object (issue #437: stage traits `SrStages` and
-`PfaffianStages` composed into one object, the same one `stage_backend::acquire` returns). The
-CPU oracle is `accel_validation::reference_backend()` (the PfaPack Pfaffian stage and the
-C-order measurement) with `reference_sr_s_g` for S and g (#775).
-Variants: tenferro CPU runs in normal CI (the legacy CUDA stage variant was removed in #643;
-the resident GPU runners follow the Julia GPU contract and are validated against Julia
-fixtures, see `docs/design/gpu-resident-opt.md`). A stage a backend does not implement reports `Unsupported` and is listed as not
-compared; it is never replaced by the CPU result. Today tenferro provides `S` and `g`
-through `dot_general` but no Pfaffian, so the Pfaffian stages are exercised against the PfaPack
-stage `TenferroPfaffian` (checked against a serial per-plane PfaPack reference) and against deliberately perturbed backends that prove the detector works; the batched
-Pfaffian API of #423 plugs in by implementing `PfaffianStages`.
+The tenferro stages change summation order, so they are compared with the C-order kernels
+stage by stage, never against long Monte Carlo averages and never bitwise:
 
-**Teacher-forced replay.** The oracle drives a Metropolis trajectory (its decisions advance the
-configuration and consume the RNG). At each step the backend under test evaluates the same
-candidate and current configurations, so differences never compound through diverging
-trajectories. The report gives, for each of `pf`, `invM`, the acceptance weight
-`(pf_new / pf_old)^2`, the O store, `S` and `g`: the number of entries compared, the maximum
-absolute and relative deviation and the number of entries outside the bound. The bound is
-`|a - b| <= abs + rel * max(|a|, |b|)` per quantity (`Tolerances`; defaults `abs = 1e-12`,
-`rel = 1e-10`, justified by `n = 6` electrons, O(1) entries, a Pfaffian condition number below
-about 1e3 and at most a few hundred summed terms, so reordering errors are O(10) eps with a
-margin of about 1e4 that still catches a layout, sign or dtype defect). Tolerances are chosen
-from the measured first divergence for a new backend and must not be raised to hide a defect.
+- SR: `crates/mvmc-core/tests/sr_tenferro_421.rs` (bounds in the table above);
+- measurement: `crates/mvmc-core/tests/measurement_tenferro_518.rs`
+  (`abs 1e-13 / rel 1e-13` per sample);
+- the batched measurement Pfaffian is the per-sample PfaPack sequence
+  (`crates/mvmc-core/tests/c_order_pfaffian_threading.rs`, `measurement_batch_422.rs`).
 
-**Decision recording and flips.** Each proposal records the oracle weight, the backend weight,
-the draw `u`, both decisions (`u < w`), the margin `|w_oracle - u|` and the weight error
-`|w_backend - w_oracle|`. A flip needs `u` between the two weights, so its margin cannot exceed
-the weight error unless the decision logic itself differs. A flip is a *defect* when its margin
-is larger than the measured weight error or larger than the weight bound the tolerance allows
-(`abs + rel * w`). A flip inside both is a legitimate consequence of reordering and is only
-counted. The report also lists the smallest margin of the run and how many proposals were
-inside the allowed weight bound (a flip was possible). Teacher forcing keeps the trajectory
-identical after a legitimate flip, so no long-run divergence needs to be explained.
-
-**RNG contract.** Each proposal draws the electron, the empty-site index and the acceptance draw
-(always three draws, also for rejected proposals). The draw sequence, the final configuration
-and the final RNG state are independent of the backend under test; a test asserts that a backend
-returning wrong weights does not change RNG consumption. RNG state is exact, as in the rest of
-this document.
-
-**Repeatability.** `repeatability` runs the same backend twice with the same input and seed for
-20 steps by default. Moves, decisions, draw bits, the final configuration and the final RNG
-state agree exactly; weights, `S` and `g` agree within the bounds; the deviation classification
-agrees. This is the same-implementation criterion of the 20-step long-run rule above.
-
-**Benchmark metadata.** Every benchmark or validation result carries a `BenchMetadata` block
-(following tenferro-decision-rs `docs/agents/specs/docs/05_TESTING_BENCHMARKS.md` section 5):
-source revision, CPU model and available threads, GPU and driver/CUDA/cuBLAS/cuSOLVER versions
-(`none` on CPU), OS and architecture, rustc, tenferro version, provider, thread settings
-(`RAYON_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`), dtype, batch size, warm-ups,
-iterations and whether upload and download are timed. The stage benchmark `bench_stages` reports
-the median of 30 iterations after 5 warm-ups (`DEFAULT_ITERATIONS`, `DEFAULT_WARMUPS`) with
-upload and download inside the timed region for device backends, and `None` (not 0) for a stage
-that is unsupported. Use the same thread count on both sides of a comparison.
-
-Reference environment: Linux x86_64, as above. GPU results are labelled with the metadata block
-and are an optional gate; ordinary Rust tests (including the CPU variants of this harness) run
-without a GPU, `c_toolbox/` or any C/Julia oracle program.
+The C 1.4.0 fixture tests run through the same production stages. The RNG contract is exact and
+independent of the stage implementation. The resident GPU runners follow the Julia GPU contract
+and are validated against Julia fixtures (`docs/design/gpu-resident-opt.md`). The teacher-forced
+replay harness that compared replaceable backends was removed with them in #787.
 
 ## Multi-walker optimization reductions (#435)
 
-`run_para_opt_multichain` reproduces the ungrouped (`NSplitSize = 1`) multi-rank C runs of
+The test support of `crates/mvmc-core/tests/multiwalker_sr_435.rs` (`ThreadReducer`) reproduces the ungrouped (`NSplitSize = 1`) multi-rank C runs of
 `tests/fixtures/mpi_matrix_179` with in-process walkers and a `Reducer` that replaces the MPI
 communicator. Per walker the counters, saved configurations and the complete SFMT state are
 compared exactly (the RNG contract is independent of the reduction); the reduced `<HO>`,

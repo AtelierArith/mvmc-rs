@@ -130,7 +130,6 @@ def main():
                MVMC_RS_INNER_THREADS=str(args.threads), JULIA_MVMC_MPI="1",
                JULIA_MVMC_INNER_THREADS="1", JULIA_MVMC_PFAPACK_THREADS="0",
                MPICC=str(prefix / "bin/mpicc"), MVMC_BLAS_PROVIDER="openblas",
-               MVMC_RS_SR_BACKEND="c-order", MVMC_RS_MEASURE_PF_BACKEND="calc-m-all",
                UCX_ERROR_SIGNALS="SIGILL,SIGBUS,SIGFPE", UCX_MEMTYPE_CACHE="no")
     env["LD_LIBRARY_PATH"] = str(prefix / "lib") + ":" + env.get("LD_LIBRARY_PATH", "")
     for key in ("LD_PRELOAD", "MVMC_C_TIMER", "MVMC_TIMER", "MVMC_CALHAM1_DIAG",

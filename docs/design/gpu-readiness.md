@@ -13,6 +13,12 @@ GPU work uses only the resident Opt/PhysCal runners. The tenferro CPU stages
 (tenferro SR, the only production SR since #775; the tenferro measurement stage, the only measurement since #778) and the sections that
 describe them stay current; the remaining CUDA text is historical.
 
+2026-12-10 update (#787): the stage traits, `StageBackend`, `accel_validation`, `multichain` and
+`mvmc_core::tenferro_pfaffian` described below were removed. Production calls `sr::tenferro`,
+`tenferro_measurement` and `batched_pfaffian` directly
+([PROJECT_DECISIONS.md](../PROJECT_DECISIONS.md)). Sections 10.5, 10.6, 10.8, 11.6, 12.1, 13 and
+14 that name the removed modules are historical.
+
 Status: design and inventory (issue #417, related to #185, #360, #361). No production
 code changes in #417. The validation harness of #424 is described in
 `docs/NUMERICAL_COMPARISONS.md` ("Accelerated-backend validation"). Measurements were taken
