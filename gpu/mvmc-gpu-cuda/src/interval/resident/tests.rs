@@ -273,7 +273,7 @@ fn paired_rebuild_matches_cpu_and_preserves_failed_or_masked_walkers() {
         .unwrap();
         { let s: &mut CudaEngine = &mut backend; {
             with_raw_exec(s, "paired.verify", |exec| {
-            let module = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
             let r = &resident.sampler;
             unsafe { exec.upload(exec.ptr(&r.rebuild)?, &[1i32, 0])?; }
             resident.enqueue_rebuild(exec, &module)?;
@@ -374,7 +374,7 @@ fn failed_rebuild_is_latched_and_cannot_publish_results() {
                 // Replace the Slater table by a singular one at the parameter-refresh
                 // boundary, then request a rebuild. Failed factors must not publish zeros.
                 let sampler = &borrowed.sampler;
-                let module = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
                 unsafe {
                     exec.zero_bytes(exec.ptr(&sampler.slater)?, 16 * 8)?;
                     exec.upload(exec.ptr(&sampler.rebuild)?, &[1i32, 1])?;
@@ -1188,7 +1188,7 @@ fn dense_refactor_matches_known_pfaffians_and_inverses() {
         let (inv, pf, valid) = {
             let s: &mut CudaEngine = &mut backend;
             with_raw_exec(s, "dense.probe", |exec| {
-                let module = exec.module(PROBE_MODULE, &["resident_dense_probe"])?;
+                let module = crate::load_module(exec, PROBE_MODULE, &["resident_dense_probe"])?;
                 let t = exec.alloc_bytes(table.len() * 8)?;
                 let inv = exec.alloc_bytes(table.len() * 8)?;
                 let pf = exec.alloc_bytes(count * 8)?;
@@ -1287,7 +1287,7 @@ fn unfinished_schedule_latches_typed_status() {
     let status = {
         let s: &mut CudaEngine = &mut backend;
         with_raw_exec(s, "schedule.status", |exec| {
-            let module = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
             let hop_off = exec.alloc_bytes(3 * 4)?;
             let error = exec.alloc_bytes(4)?;
             let mut out = [0i32; 2];
@@ -1414,7 +1414,7 @@ fn mixed_singular_rebuild_publishes_valid_planes() {
         let (inv, pf, valid, logip, error) = {
             let s: &mut CudaEngine = &mut backend;
             with_raw_exec(s, "mixed.rebuild", |exec| {
-                let module = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
                 let r = &resident.sampler;
                 unsafe {
                     exec.upload(exec.ptr(&r.rebuild)?, &vec![1i32; w])?;

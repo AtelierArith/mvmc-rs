@@ -944,10 +944,10 @@ fn resident_flags_follow_cpu_exact_one_semantics() {
         }
         let model = Model::from_data(data.clone(), base.seed).unwrap();
         assert_eq!(model.flags.len(), model.np, "{label}");
-        for p in 0..model.np {
+        for (p, &flag) in model.flags.iter().enumerate() {
             let cpu = mvmc_core::sr::component_is_optimized(&data, 2 * p);
-            assert!(matches!(model.flags[p], 0 | 1), "{label}");
-            assert_eq!(model.flags[p] == 1, cpu, "{label}: SR activity of {p}");
+            assert!(matches!(flag, 0 | 1), "{label}");
+            assert_eq!(flag == 1, cpu, "{label}: SR activity of {p}");
         }
         assert_eq!(
             (model.shift, model.shift_dh2, model.shift_dh4),

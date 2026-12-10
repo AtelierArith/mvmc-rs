@@ -42,7 +42,7 @@ use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer, Op, RawExec, RawM
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 use tenferro_tensor::Engine;
 
-const SOURCE: &str = concat!(
+pub(crate) const SOURCE: &str = concat!(
     include_str!("resident_status.cuh"),
     "\n",
     include_str!("pfaffian_panel.cuh"),
@@ -61,7 +61,7 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("opt/cg.cu")
 );
-const KERNELS: &[&str] = &[
+pub(crate) const KERNELS: &[&str] = &[
     "opt_fill",
     "opt_initial",
     "opt_initial_commit",
@@ -103,6 +103,7 @@ const KERNELS: &[&str] = &[
     "opt_cofactors_c",
     "opt_energy_c",
     "opt_gauge_c",
+    "fmad_probe",
 ];
 
 thread_local! {
@@ -604,7 +605,7 @@ impl State {
     fn initialize<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
         let w = self.resident.sampler.geom.walkers;
         with_raw_exec(backend, "mvmc.opt.initial_model", |exec| {
-            let module = exec.module(SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
             self.slater(exec, &module)?;
             unsafe {
                 exec.launch(
@@ -623,8 +624,8 @@ impl State {
         .map_err(|e| e.to_string())?;
         for _ in 0..100 {
             let remaining = with_raw_exec(backend, "mvmc.opt.initialize", |exec| {
-                let module = exec.module(SOURCE, KERNELS)?;
-                let interval = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
                 let m = &self.model;
                 let words = w * (2 * m.ne + 2 * m.ns + 16);
                 self.resident
@@ -1302,7 +1303,7 @@ impl State {
                 &[p(&s.rebuild)?, i(1), i(w)],
             )?;
         }
-        let interval = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
         self.resident.enqueue_rebuild(exec, &interval)
     }
 
@@ -1310,7 +1311,7 @@ impl State {
         // One raw scope for the complete warmup/optimization series. No intermediate
         // host reads, transfers, or per-step stream synchronization.
         with_raw_exec(backend, "mvmc.opt.run", |exec| {
-            let module = exec.module(SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
             self.resident.enqueue_random(exec, self.warmup)?;
             for step in 0..self.steps {
                 self.resident.enqueue_random(exec, self.interval)?;

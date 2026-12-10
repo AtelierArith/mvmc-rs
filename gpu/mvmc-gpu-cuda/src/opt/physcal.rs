@@ -25,12 +25,12 @@ mod tests;
 #[cfg(test)]
 mod window_tests;
 
-const PHYS_SOURCE: &str = concat!(
+pub(crate) const PHYS_SOURCE: &str = concat!(
     include_str!("../resident_status.cuh"),
     "\n",
     include_str!("physcal.cu")
 );
-const PHYS_KERNELS: &[&str] = &["physcal_reduce", "physcal_reduce_c"];
+pub(crate) const PHYS_KERNELS: &[&str] = &["physcal_reduce", "physcal_reduce_c", "fmad_probe"];
 
 /// Sampling lengths count proposals per walker; omitted lengths follow modpara.
 #[derive(Clone, Debug, Default)]
@@ -310,7 +310,7 @@ impl Measurement {
         window: usize,
     ) -> tenferro_tensor::Result<()> {
         debug_assert!(window < state.steps);
-        let module = exec.module(SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.counts(exec, &module)?;
         let b = &state.buffers;
         let w = state.resident.sampler.geom.walkers;
@@ -331,7 +331,7 @@ impl Measurement {
         }
         // SAFETY: all dimensions were checked before allocation.
         unsafe {
-            let reduce = exec.module(PHYS_SOURCE, PHYS_KERNELS)?;
+            let reduce = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
             exec.launch(
                 reduce.function(if state.model.complex {
                     "physcal_reduce_c"
