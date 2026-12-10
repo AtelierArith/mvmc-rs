@@ -7,8 +7,8 @@
 mod c_order_sr;
 
 use c_order_sr::COrderSr;
-use mvmc_core::sr_backend::{CgStepInput, DirectStepInput, RealView, SrAssembleInput, SrStages};
-use mvmc_core::sr_cg::SampledSrOperator;
+use mvmc_core::sr::backend::{CgStepInput, DirectStepInput, RealView, SrAssembleInput, SrStages};
+use mvmc_core::sr::cg::SampledSrOperator;
 use mvmc_core::stage_backend::StageBackend;
 
 struct Lcg(u64);

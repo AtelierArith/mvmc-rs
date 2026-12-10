@@ -86,7 +86,6 @@ fn sample_real_c_order(
 }
 
 #[cfg(all(test, feature = "mpi"))]
-#[path = "run_mpi_tests.rs"]
 mod mpi_runtime_tests;
 
 // Every rank must reach this boundary even when its local operation failed.
@@ -322,7 +321,7 @@ fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_
 #[cfg(test)]
 mod support_audit_tests {
     use super::audit_support_rows;
-    use crate::lanczos_support::{
+    use crate::lanczos::support::{
         analyze_support, record_support_sample_real, support_failure_message, SupportDiagnostic,
         SupportMode, SupportSample, SupportStatus,
     };
@@ -1402,7 +1401,7 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
     output_dir: Option<&std::path::Path>,
     reducer: &R,
 ) -> Result<(), String> {
-    use crate::lanczos_support::{format_support_diagnostic, SupportMode};
+    use crate::lanczos::support::{format_support_diagnostic, SupportMode};
     let mode = SupportMode::from_modpara(data.modpara.lanczos_support_mode).ok_or_else(|| {
         format!(
             "NLanczosSupportMode must be 0 or 1; got {}",
@@ -1447,13 +1446,13 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
 /// gathers the ranks' rows in rank order, analyzes them, calls `write` and broadcasts the
 /// status. The other ranks hold their own rows only.
 fn audit_support_rows<R: Reducer + ?Sized>(
-    local: &[crate::lanczos_support::SupportSample],
+    local: &[crate::lanczos::support::SupportSample],
     third_anchor: bool,
-    mode: crate::lanczos_support::SupportMode,
+    mode: crate::lanczos::support::SupportMode,
     reducer: &R,
-    write: impl FnOnce(&crate::lanczos_support::SupportDiagnostic) -> Result<(), String>,
+    write: impl FnOnce(&crate::lanczos::support::SupportDiagnostic) -> Result<(), String>,
 ) -> Result<(), String> {
-    use crate::lanczos_support::{
+    use crate::lanczos::support::{
         analyze_support, support_failure_message, SupportDiagnostic, SupportMode, SupportSample,
         SupportStatus, SUPPORT_SAMPLE_WIDTH,
     };
@@ -1789,7 +1788,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         let before_sr = (reducer.reduction_size() > 1).then(|| data.clone());
         let mut direct_sr_info = None;
         let sr_result = if data.modpara.nsrcg != 0 {
-            crate::sr_cg::stochastic_opt_cg_with_reducer(data, state, run_files.as_mut(), reducer)
+            crate::sr::cg::stochastic_opt_cg_with_reducer(data, state, run_files.as_mut(), reducer)
                 .map_err(|e| e.to_string())
         } else if all_complex {
             Ok(crate::sr::stochastic_opt_complex_with_sr_info_timed(
@@ -3310,7 +3309,7 @@ fn accumulate_observables<const TIMED: bool, R: Reducer + ?Sized>(
     // owned rank-local buffers, just as in C VMCMainCal. A second cache would
     // duplicate the clear and copy the completed aggregates back into zeros.
     accumulate_observables_local(data, state, all_complex, use_fsz, timer, reducer, repair);
-    crate::sr_accumulator::publish_measurement_in_place(&mut state.sr_opt);
+    crate::sr::accumulator::publish_measurement_in_place(&mut state.sr_opt);
 }
 
 /// `repair` receives C's measurement drift records (develop vmccal.c:420-535, #743); pass
@@ -3344,7 +3343,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         if data.modpara.lanczos_mode > 0 {
             phys.lanczos_support.resize(
                 n_vmc_sample,
-                [0.0; crate::lanczos_support::SUPPORT_SAMPLE_WIDTH],
+                [0.0; crate::lanczos::support::SUPPORT_SAMPLE_WIDTH],
             );
         }
         phys.lanczos_support_error = None;
@@ -3755,12 +3754,12 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         // first-step powers `lslq[0]`, `lslq[1]`, `lslq[3]` = 1, h1, h2
                         // (real mode passes the real values), before the moments.
                         let row = if all_complex {
-                            crate::lanczos_support::record_support_sample_complex(
+                            crate::lanczos::support::record_support_sample_complex(
                                 &[Complex64::new(1.0, 0.0), e, h2],
                                 w,
                             )
                         } else {
-                            crate::lanczos_support::record_support_sample_real(
+                            crate::lanczos::support::record_support_sample_real(
                                 &[1.0, e.re, h2.re],
                                 w,
                             )
@@ -5105,7 +5104,7 @@ mod callback_tests {
 
     #[test]
     fn actual_cg_sampling_observer_preserves_configs_rng_count_and_next624() {
-        use crate::sr_cg::{CgObserver, CgProductPhase};
+        use crate::sr::cg::{CgObserver, CgProductPhase};
         use std::{cell::Cell, rc::Rc};
         #[derive(Default)]
         struct CountProducts(Cell<usize>);
@@ -5152,7 +5151,7 @@ mod callback_tests {
                 )
                 .unwrap();
                 let observer = Rc::new(CountProducts::default());
-                let guard = crate::sr_cg::install_cg_observer(observer.clone()).unwrap();
+                let guard = crate::sr::cg::install_cg_observer(observer.clone()).unwrap();
                 let measurements = Rc::new(CountMeasurements::default());
                 let measurement_guard =
                     install_optimization_measurement_observer(measurements.clone()).unwrap();

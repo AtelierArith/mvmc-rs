@@ -43,11 +43,11 @@ PhysCal は `NDataQtySmp` 回、サンプリング(最初の呼び出しには `
 > - C: `GreenFunc1` — `extern/mVMC-1.4.0/src/mVMC/locgrn.c:41`
 > - C: `GreenFunc2` — `extern/mVMC-1.4.0/src/mVMC/locgrn.c:92`
 > - C: `CalculateGreenFunc_fsz` — `extern/mVMC-1.4.0/src/mVMC/calgrn_fsz.c:33`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:908`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:518`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:907`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:517`
 > - Rust: `ordinary_green_values` — `crates/mvmc-core/src/observables/green_measurements.rs:233`
 > - Rust: `accumulate_two_body_gex_sample` — `crates/mvmc-core/src/observables.rs:110`
-> - Rust: `normalize_physcal_green` — `crates/mvmc-core/src/run.rs:250`
+> - Rust: `normalize_physcal_green` — `crates/mvmc-core/src/run.rs:249`
 > - Rust: `calculate_green_func_fsz` — `crates/mvmc-core/src/observables/fsz_measurements.rs:17`
 > - Rust: `output_phys_data` — `crates/mvmc-core/src/io.rs:259`
 > - 整合性: C は `PhysCisAjsCktAlt[idx] += w*LocalCisAjs[idx0]*conj(LocalCisAjs[idx1])` を累積します(`calgrn.c:117`)。Rust の `accumulate_two_body_gex_sample` は同じ順序で `weight * one_body[first] * one_body[second].conj()` を形成します。規格化では、事前に計算した $W$ の逆数を掛けます(`const double complex invW = 1.0/Wc`、`average.c:279`。ランク0での `SafeMpiReduce_fcmp` の後に適用、`average.c:288-291`)。Rust は C99 方式の `c_complex::divide(1, wc)` を使って各値に掛けます(`run.rs:249-278`)。要素ごとの除算は行いません。C では、平均されたグリーン関数はルートランクにのみ存在し(`weightAverageReduce` はランク0へ縮約します)、ファイルを書くのもルートのみです。サンプルごとの結果は*同じ*番号付きファイル一式に出力され、ファイルは `NDataIdxStart + sample` ごとに再作成(`"w"`)されます。
@@ -134,9 +134,9 @@ $$
 > - C: `CalculateEne` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:270`
 > - C: `CalculateEneByAlpha` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:298`
 > - C: `PhysCalLanczos_fcmp` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:149`
-> - Rust: `accumulate_lanczos_qqqq` — `crates/mvmc-core/src/lanczos.rs:44`
-> - Rust: `lanczos_energy` — `crates/mvmc-core/src/lanczos.rs:73`
-> - Rust: `energy_by_alpha` — `crates/mvmc-core/src/lanczos.rs:128`
+> - Rust: `accumulate_lanczos_qqqq` — `crates/mvmc-core/src/lanczos.rs:46`
+> - Rust: `lanczos_energy` — `crates/mvmc-core/src/lanczos.rs:75`
+> - Rust: `energy_by_alpha` — `crates/mvmc-core/src/lanczos.rs:130`
 > - Rust: `calculate_lanczos_h2_transfer` — `crates/mvmc-core/src/observables.rs:2712`
 > - 整合性: 判別式の式、`if (ene_p > ene_m) alpha = alpha_m` という選択、および許容条件 `fabs(dnorm/H1) < pow(10.0,-12)` は文字通りに再現されています(`lanczos.rs:61-114`、`lanczos.rs:117-143`)。`QQQQ` は、`calculateQQQQ` と `calculateQQQQ_real` の違いと同じく、複素の実行(`all_complex`)でのみ*左*因子に共役を使い、実数の実行では共役を使いません。Rust の演算子の適用は Julia の順序に従います(PairHop は down スピンのホップを先に適用し、Exchange は各スピンチャネルを up-down、down-up の順に適用します。テスト `lanczos_pair_hop_applies_down_then_up_like_julia`、`lanczos_exchange_applies_each_spin_channel_in_julia_order`)。**Rust の制限:** 検証でスピンを変える `Trans` と FSZ/一般軌道が拒否されます。スピン保存 `InterAll` はサポートされます(`crates/mvmc-core/src/validation.rs`)。グループ Lanczos (`NSplitSize > 1`) はサポートされます。**失敗時の挙動が異なります:** 2次方程式に許容される根がない場合、C はエラーを出力して `zvo_ls_*` ファイルには何も書きません。Rust は `zvo_ls_qqqq_NNN.dat` を書き出し、`zvo_ls_out_NNN.dat` には `NaN, NaN, NaN` を書き出します(`io.rs:311-316`)。
 

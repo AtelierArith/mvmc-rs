@@ -38,7 +38,7 @@ uv run --no-project scripts/check_manual_citations.py --c-root extern/mVMC-1.4.0
 
 ## A.3 未検証の事項
 
-- MPI を必要とするすべてのもの: `mpi` フィーチャーのビルド、`mpirun` による起動、グループ実行(`NSplitSize > 1`)、集団的なエラー合意。[8.4](08-running.md#84-mpiとグループ実行)の記述は、コードと `crates/mvmc-core/src/run_mpi_tests.rs` のテストに基づきます。
+- MPI を必要とするすべてのもの: `mpi` フィーチャーのビルド、`mpirun` による起動、グループ実行(`NSplitSize > 1`)、集団的なエラー合意。[8.4](08-running.md#84-mpiとグループ実行)の記述は、コードと `crates/mvmc-core/src/run/mpi_runtime_tests.rs` のテストに基づきます。
 - macOS での動作(Homebrew の OpenBLAS パス、FSZ リファレンス経路での Accelerate)。
 - `mvmc-cli` での `simd-backend`(CLI が転送しない `pfapack` のフィーチャーです)。
 - `crates/mvmc-cli/examples` のサンプルプログラム(`extern/Julia-mVMC` サブモジュールの入力が必要です)。

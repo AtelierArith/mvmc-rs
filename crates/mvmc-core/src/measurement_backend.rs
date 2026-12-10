@@ -145,7 +145,7 @@ impl TenferroMeasurement {
     /// On a new serial CPU engine.
     pub fn new_cpu() -> Self {
         Self::with_engine(
-            crate::sr_backend::cpu_engine(),
+            crate::sr::backend::cpu_engine(),
             "tenferro-measurement cpu".to_string(),
         )
     }

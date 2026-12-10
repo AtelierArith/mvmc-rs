@@ -114,8 +114,8 @@ The C manual notes that imaginary components of real-mode parameters are counted
 > - C: `fn_StochasticOptCG` (writes the CG row) — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:81`
 > - C: `StochasticOpt` (writes the direct-solver row) — `extern/mVMC-1.4.0/src/mVMC/stcopt.c:33`
 > - C: `InitFile` (header, opened for every optimization) — `extern/mVMC-1.4.0/src/mVMC/initfile.c:33`
-> - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr_cg.rs:101`
-> - Parity (**difference**): C also writes `zvo_SRinfo.dat` for the *direct* solver (`stcopt.c:157`, columns without the iteration count); Rust writes it only in the CG path (`crates/mvmc-core/src/sr_cg.rs:208-241`, prefix from `CDataFileHead`). A direct-solver run produces no `zvo_SRinfo.dat` **(observed)**. In Rust the header line is written only if the file is new or empty.
+> - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:101`
+> - Parity (**difference**): C also writes `zvo_SRinfo.dat` for the *direct* solver (`stcopt.c:157`, columns without the iteration count); Rust writes it only in the CG path (`crates/mvmc-core/src/sr/cg.rs:208-241`, prefix from `CDataFileHead`). A direct-solver run produces no `zvo_SRinfo.dat` **(observed)**. In Rust the header line is written only if the file is new or empty.
 
 ## 9.5 Timers
 
@@ -185,7 +185,7 @@ For `NLanczosMode > 0` ([6.2](06-theory-observables-lanczos.md#62-the-single-ste
 > **Implementation**
 > - C: `PhysCalLanczos_fcmp` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:149`
 > - Rust: `output_phys_data` — `crates/mvmc-core/src/io.rs:259`
-> - Rust: `lanczos_energy` — `crates/mvmc-core/src/lanczos.rs:73`
+> - Rust: `lanczos_energy` — `crates/mvmc-core/src/lanczos.rs:75`
 > - Parity: the debug-only C files `zvo_ls_qcisajsq_NNN.dat` and `zvo_ls_qcisajscktaltq_NNN.dat` (`#ifdef _DEBUG`) are not produced. On a failed $\alpha$ determination C writes nothing; Rust writes `NaN` ([6.2](06-theory-observables-lanczos.md#62-the-single-step-lanczos-wave-function)).
 
 ## 9.8 C files that Rust does not write

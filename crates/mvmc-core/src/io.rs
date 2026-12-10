@@ -285,7 +285,7 @@ pub const LANCZOS_ALPHA_FAILURE: &str =
 
 /// Write `{CDataFileHead}_ls_support_NNN.dat` of PhysCal bin `sample` (develop
 /// `FileLSSupport`, initfile.c:203-204, #743). `text` is
-/// [`crate::lanczos_support::format_support_diagnostic`].
+/// [`crate::lanczos::support::format_support_diagnostic`].
 pub fn output_lanczos_support(
     data: &ExpertModeData,
     sample: usize,

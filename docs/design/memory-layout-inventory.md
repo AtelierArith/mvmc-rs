@@ -58,7 +58,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 | `crates/mvmc-core/src/slater_derivative.rs`, `measurement_backend.rs` | reads of an `inv_m` plane at `inv_plane[msj + msi * n_size]` | reads element `(msj, msi)` of the column-major plane, the C kernel's index; documented at the read site in `measurement_backend.rs` |
 | `crates/mvmc-core/src/measurement_batch.rs` | `BatchedPlanes` (`planes [n, n, NQP, B]`, `pf [NQP, B]`, `ele_idx [n, B]`) | column-major, batch trailing; CPU slots keep `[n*n + 1, NQP]` per sample |
 | `crates/mvmc-core/src/measurement_backend.rs` | tenferro measurement operands (`[terms, n_qp, n_size]`, `[4, sp_len]`, `[sp_len, n_size, n_size]`, `[b, s] x [s, m, n]`) | column-major |
-| `crates/mvmc-core/src/sr_backend.rs`, `sr_cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
+| `crates/mvmc-core/src/sr/backend.rs`, `sr_cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
 | `crates/mvmc-core/src/stage_backend.rs`, `tenferro_pfaffian.rs` | Pfaffian/inverse planes `[n, n, planes]` | column-major |
 | `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
 | `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |

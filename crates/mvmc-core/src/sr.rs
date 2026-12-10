@@ -3,13 +3,15 @@
 //! Port target: `MVMCOptimizers.jl/src/stochastic_opt.jl`.
 //!
 //! The direct solver factors S with tenferro's Cholesky and solves with two triangular
-//! solves (`sr_backend::TenferroSr::cholesky_solve`), keeping C's DPOSV contract: a failed
+//! solves (`backend::TenferroSr::cholesky_solve`), keeping C's DPOSV contract: a failed
 //! factorization reports LAPACK's INFO and never substitutes. Diagonal stabilization is
 //! applied during matrix construction, before factorisation.
 
 #![allow(clippy::needless_range_loop)]
 
-#[path = "sr_observer.rs"]
+pub mod accumulator;
+pub mod backend;
+pub mod cg;
 pub mod observer;
 
 use mvmc_expert_parsers::utils::parameter_init::n_slater;
@@ -93,9 +95,9 @@ pub fn stochastic_opt_real_with_sr_info_timed<const TIMED: bool>(
         backend
             .sr()
             .assemble_s_g(
-                &crate::sr_backend::SrAssembleInput {
-                    oo: crate::sr_backend::RealView::Real(&state.sr_opt.sr_opt_oo_real),
-                    ho: crate::sr_backend::RealView::Real(&state.sr_opt.sr_opt_ho_real),
+                &crate::sr::backend::SrAssembleInput {
+                    oo: crate::sr::backend::RealView::Real(&state.sr_opt.sr_opt_oo_real),
+                    ho: crate::sr::backend::RealView::Real(&state.sr_opt.sr_opt_ho_real),
                     map: &smat_to_para_idx,
                     ld: sr_opt_size,
                     offset: 1,
@@ -219,9 +221,9 @@ pub fn stochastic_opt_complex_with_sr_info_timed<const TIMED: bool>(
     backend
         .sr()
         .assemble_s_g(
-            &crate::sr_backend::SrAssembleInput {
-                oo: crate::sr_backend::RealView::ReOfComplex(&state.sr_opt.sr_opt_oo),
-                ho: crate::sr_backend::RealView::ReOfComplex(&state.sr_opt.sr_opt_ho),
+            &crate::sr::backend::SrAssembleInput {
+                oo: crate::sr::backend::RealView::ReOfComplex(&state.sr_opt.sr_opt_oo),
+                ho: crate::sr::backend::RealView::ReOfComplex(&state.sr_opt.sr_opt_ho),
                 map: &smat_to_para_idx,
                 ld: lda_oo,
                 offset: 2,
@@ -830,5 +832,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "sr_negative_stepdt_tests.rs"]
 mod negative_stepdt_tests;

@@ -6,7 +6,7 @@
 //! 1. the Gram product `OO = O O^H` of the saved-sample store (`finalize_oo_store*`),
 //! 2. the S matrix / force `g` assembly (`sr.rs`),
 //! 3. the Cholesky solve of `S x = g` (`sr.rs`),
-//! 4. the sampled CG matrix-vector product (`sr_cg.rs`).
+//! 4. the sampled CG matrix-vector product (`sr/cg.rs`).
 //!
 //! [`TenferroSr`] is the production implementation (issue #775). It routes the stages
 //! through tenferro eager ops (`dot_general`, `cholesky`, `triangular_solve`) on one
@@ -164,7 +164,7 @@ pub fn cg_step_with(
     input: &CgStepInput<'_>,
 ) -> Result<CgStepResult, StageError> {
     let mut op =
-        crate::sr_cg::SampledSrOperator::new(input.components, input.samples, input.imag.is_some());
+        super::cg::SampledSrOperator::new(input.components, input.samples, input.imag.is_some());
     op.mean.copy_from_slice(input.mean);
     op.diagonal.copy_from_slice(input.diagonal);
     op.real_samples.copy_from_slice(input.real);
@@ -173,7 +173,7 @@ pub fn cg_step_with(
     }
     let r = op
         .solve_with_stages(
-            crate::sr_cg::CgVariant::Plain,
+            crate::sr::cg::CgVariant::Plain,
             stages,
             input.gradient,
             input.inv_weight,

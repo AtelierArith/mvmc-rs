@@ -526,7 +526,7 @@ fn cg_apply_multiwalker_shared_stage_matches_sum() {
             for rank in 0..size {
                 let reducer = ThreadReducer::new(comm.clone(), rank, 0);
                 scope.spawn(move || {
-                    let mut op = mvmc_core::sr_cg::SampledSrOperator::new(2, 1, false);
+                    let mut op = mvmc_core::sr::cg::SampledSrOperator::new(2, 1, false);
                     op.real_samples.copy_from_slice(&[(rank + 1) as f64, 0.0]);
                     let mut x = if rank == 0 { [2.0, 3.0] } else { [0.0; 2] };
                     let mut out = [0.0; 2];

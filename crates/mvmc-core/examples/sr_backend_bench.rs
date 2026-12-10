@@ -14,7 +14,7 @@ use std::time::Instant;
 mod c_order_sr;
 
 use c_order_sr::COrderSr;
-use mvmc_core::sr_backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
+use mvmc_core::sr::backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
 
 fn lcg(state: &mut u64) -> f64 {
     *state = state

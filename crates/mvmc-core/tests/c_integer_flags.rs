@@ -1,7 +1,7 @@
 //! C-derived component selection exercised through both Rust SR solvers.
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
-use mvmc_core::{sr, sr_cg, VmcOptimizationState};
+use mvmc_core::{sr, VmcOptimizationState};
 use mvmc_expert_parsers::parse_expert_mode_files;
 use num_complex::Complex64;
 use std::fs;
@@ -75,7 +75,7 @@ fn direct_and_cg_sr_update_exactly_the_components_selected_by_c() {
         for cg in [false, true] {
             let mut actual = data.clone();
             let info = if cg {
-                sr_cg::stochastic_opt_cg(&mut actual, &state, None).unwrap()
+                sr::cg::stochastic_opt_cg(&mut actual, &state, None).unwrap()
             } else if complex {
                 sr::stochastic_opt_complex(&mut actual, &mut state)
             } else {

@@ -6,7 +6,7 @@
 //! A *stage trait* describes one family of tensor-shaped work with host-slice inputs and
 //! outputs:
 //!
-//! * [`SrStages`](crate::sr_backend::SrStages): Gram product, S/g assembly, Cholesky solve, CG
+//! * [`SrStages`](crate::sr::backend::SrStages): Gram product, S/g assembly, Cholesky solve, CG
 //!   matrix-vector product and the composite `sr_s_g` stage (issues #421, #424);
 //! * [`PfaffianStages`]: batched Pfaffian and inverse of skew-symmetric planes (issue #423);
 //! * [`MeasurementStages`]: local energy and Slater-parameter derivative of one real, non-FSZ
@@ -40,7 +40,7 @@ use num_complex::Complex64;
 
 use crate::c_timer::{CTimer, TimerEnv, CTIMER_N};
 use crate::measurement_backend::TenferroMeasurement;
-use crate::sr_backend::{SrStages, TenferroSr, TenferroStats};
+use crate::sr::backend::{SrStages, TenferroSr, TenferroStats};
 use crate::state::VmcOptimizationState;
 
 /// Why a stage produced no result.
@@ -382,7 +382,7 @@ impl<'a> StageBackend<'a> {
     /// the Pfaffian stage through a prepared tenferro program of the PfaPack extension
     /// operation ([`crate::tenferro_pfaffian`], issue #613).
     pub fn tenferro_cpu() -> StageBackend<'static> {
-        let engine = crate::sr_backend::cpu_engine();
+        let engine = crate::sr::backend::cpu_engine();
         StageBackend::new(
             "tenferro-cpu",
             Box::new(TenferroSr::with_engine(

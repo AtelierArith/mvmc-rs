@@ -385,7 +385,7 @@ timings.
 
 Julia GPU Opt rejects CG SR (`ext/cuda_runners.jl:27-28`), so this is new
 functionality. C `StochasticOptCG_real` (`stcopt_cg_impl.c`) defines the
-algorithm, and the Rust CPU `mvmc_core::sr_cg::SampledSrOperator` ports it.
+algorithm, and the Rust CPU `mvmc_core::sr::cg::SampledSrOperator` ports it.
 The kernels are in `src/opt/cg.cu`:
 
 - `cg_moments` forms `<O>`, `<OO>_ii`, `<HO>` and `<H>`. One thread per
@@ -540,7 +540,7 @@ to each solve, with these additions:
   (260..772), each with both variants. Two edited inputs cover C's
   data-dependent branches: zero projection derivatives (no rescale) and zero
   Slater derivatives (clamped, `rescaleOO = 1.7e10`).
-- **Complete step.** `mvmc_core::sr_cg::stochastic_opt_cg` runs on the host
+- **Complete step.** `mvmc_core::sr::cg::stochastic_opt_cg` runs on the host
   moments and samples of the same step, covering RescaleSmat, the variant
   and the fallback. Its update equals the oracle's within 2 eps per
   parameter. The device parameters plus increment agree with it within the a
