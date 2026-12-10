@@ -13,7 +13,7 @@
 //!   `2 c n eps kappa(S)` with `c = 8`; kappa is bounded from the construction of S.
 //!   An independent residual check against the tenferro solution also runs.
 //!
-//! The sample order of the complex Gram product is documented in `sr_backend`.
+//! The sample order of the complex Gram product is documented in `sr::backend`.
 
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
@@ -22,7 +22,7 @@ mod numerical_comparison;
 mod c_order_sr;
 
 use c_order_sr::COrderSr;
-use mvmc_core::sr_backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
+use mvmc_core::sr::backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
 use num_complex::Complex64;
 
 const EPS: f64 = f64::EPSILON;
@@ -404,7 +404,7 @@ fn run_cg_optimization(fixture: &str, mode: &str) {
 
 // ---- CG sensitivity: the tolerance of the CG comparison is the measured conditioning --------
 
-use mvmc_core::sr_cg::{install_cg_observer, CgObserver, SampledSrOperator};
+use mvmc_core::sr::cg::{install_cg_observer, CgObserver, SampledSrOperator};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -454,7 +454,7 @@ fn cg_difference_is_within_the_conditioning_spread() {
             op.solve(&grad, 1.0 / 60.0, 0.02, 1e-10, n).solution
         } else {
             op.solve_with_stages(
-                mvmc_core::sr_cg::CgVariant::Plain,
+                mvmc_core::sr::cg::CgVariant::Plain,
                 &mut COrderSr::default(),
                 &grad,
                 1.0 / 60.0,

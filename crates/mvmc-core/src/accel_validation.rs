@@ -51,7 +51,7 @@ use crate::stage_backend::{SrSg, StageBackend, StageError};
 pub fn reference_backend() -> StageBackend<'static> {
     StageBackend::new(
         "reference-cpu",
-        Box::new(crate::sr_backend::UnsupportedSr),
+        Box::new(crate::sr::backend::UnsupportedSr),
         Box::new(crate::tenferro_pfaffian::TenferroPfaffian::default()),
     )
     .with_measurement(Box::new(COrderMeasurement::default()))

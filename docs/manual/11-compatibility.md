@@ -19,7 +19,7 @@ behaviour ([AGENTS.md](../../AGENTS.md)). The implementations correspond as foll
 | `ReadInitParameter` | `read_initial_def!` | `initial_params::read_initial_def` |
 | `ReadInputParameters` | `read_input_parameters!` | `mvmc-expert-parsers` |
 | `CalculateGreenFunc` | `calculate_green_func!` | `observables::ordinary_green_values` |
-| `StochasticOpt`, `StochasticOptCG` | `stochastic_opt!`, CG | `sr::stochastic_opt_*`, `sr_cg::stochastic_opt_cg_with_reducer` |
+| `StochasticOpt`, `StochasticOptCG` | `stochastic_opt!`, CG | `sr::stochastic_opt_*`, `sr::cg::stochastic_opt_cg_with_reducer` |
 | `CalculateMAll_*` | `calculate_m_all.jl` | `pfaffian::calc_m_all_*` |
 
 Chapters 2-6 give the line-level map for every equation.

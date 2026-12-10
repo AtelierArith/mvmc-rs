@@ -704,7 +704,7 @@ The strict bounds are unchanged on `Reference` kernels; the first divergence of 
 **First divergence and classification** (all "tolerance too tight for a legitimate provider
 difference"; no defect was found, the backward-error and invariant checks pass on every kernel):
 
-- `sr_cg::cg_fixed_input_matches_c_through_residual_refresh`. Operands are dyadic, so the first
+- `sr::cg::cg_fixed_input_matches_c_through_residual_refresh`. Operands are dyadic, so the first
   divergence is the GEMV of iteration 2 (limit 2, max |dx|/|x| 3.1e-16, one ulp of the FMA versus
   non-FMA reduction); Haswell reproduces the C fixture with 0 difference at all 41 limits. The
   recurrence then grows the error about 1e4 per two iterations from iteration 5 (limit 5 2e-16,

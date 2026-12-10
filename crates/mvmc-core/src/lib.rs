@@ -28,7 +28,6 @@ pub mod engine_resource;
 pub mod initial_params;
 pub mod io;
 pub mod lanczos;
-pub mod lanczos_support;
 pub mod measurement_backend;
 pub mod measurement_batch;
 #[cfg(feature = "mpi")]
@@ -53,9 +52,6 @@ pub use serial_blas::initialize as initialize_serial_blas;
 mod slater_derivative;
 pub mod slater_update;
 pub mod sr;
-pub mod sr_accumulator;
-pub mod sr_backend;
-pub mod sr_cg;
 pub mod stage_backend;
 pub mod state;
 pub mod sync;

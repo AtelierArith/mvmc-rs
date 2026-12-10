@@ -1,5 +1,7 @@
 //! Lanczos post-processing shared by the PhysCal path.
 
+pub mod support;
+
 use num_complex::Complex64;
 
 /// The selected two-step Lanczos estimate.

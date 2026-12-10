@@ -5,16 +5,16 @@ mod blas_kernel;
 mod c_order_sr;
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
-use mvmc_core::sr_cg::{sequential_dot, SampledSrOperator};
+use mvmc_core::sr::cg::{sequential_dot, SampledSrOperator};
 
 #[derive(Default)]
 struct FixedCgDiagnostic(std::cell::RefCell<String>);
-impl mvmc_core::sr_cg::CgObserver for FixedCgDiagnostic {
-    fn product(&self, phase: mvmc_core::sr_cg::CgProductPhase, x: &[f64], z: &[f64]) {
+impl mvmc_core::sr::cg::CgObserver for FixedCgDiagnostic {
+    fn product(&self, phase: mvmc_core::sr::cg::CgProductPhase, x: &[f64], z: &[f64]) {
         use std::fmt::Write;
         writeln!(self.0.borrow_mut(), "{phase:?} search={x:?} product={z:?}").unwrap();
     }
-    fn iteration(&self, state: mvmc_core::sr_cg::CgIterationView<'_>) {
+    fn iteration(&self, state: mvmc_core::sr::cg::CgIterationView<'_>) {
         use std::fmt::Write;
         writeln!(
             self.0.borrow_mut(),
@@ -59,7 +59,7 @@ fn cg_step_reads_real_store_and_normalizes_by_weight_count() {
     state.sr_opt.sr_opt_o_store_real[1] = 2.0;
     state.sr_opt.sr_opt_o_store_real[3] = 2.0;
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
         0
     );
     numerical_comparison::assert_values_close(
@@ -83,7 +83,7 @@ fn cg_step_reads_real_store_and_normalizes_by_weight_count() {
     .unwrap();
     for _ in 0..2 {
         assert_eq!(
-            mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, Some(&mut files)).unwrap(),
+            mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, Some(&mut files)).unwrap(),
             0
         );
     }
@@ -97,7 +97,7 @@ fn cg_step_reads_real_store_and_normalizes_by_weight_count() {
     data.optimization_flags = vec![0, 0];
     let before = data.slater_params.clone();
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
         0
     );
     assert_eq!(data.slater_params, before);
@@ -106,7 +106,7 @@ fn cg_step_reads_real_store_and_normalizes_by_weight_count() {
     // aborts (stcopt_cg_impl.c:252-262).
     data.optimization_flags = vec![1, 0];
     state.sr_opt.sr_opt_ho_real[1] = f64::NAN;
-    let error = mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, None).unwrap_err();
+    let error = mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap_err();
     assert_eq!(
         error.to_string(),
         "error: SR-CG fallback is disabled. Abort."
@@ -123,7 +123,7 @@ fn cg_step_reads_real_store_and_normalizes_by_weight_count() {
     )
     .unwrap();
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, Some(&mut files)).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, Some(&mut files)).unwrap(),
         0
     );
     files.close().unwrap();
@@ -183,7 +183,7 @@ fn cg_complex_component_flags_and_variance_cut_preserve_fixed_components() {
             state.sr_opt.sr_opt_o_store[4 * s + 3] = C::new(0.0, 4.0);
         }
         assert_eq!(
-            mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
+            mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
             0
         );
         assert!((data.slater_params[data.orbital_terms[0].idx as usize] - expected).norm() < 1e-14);
@@ -249,7 +249,7 @@ fn standard_cg_solves_sampled_spd_matrix() {
 
 #[test]
 fn cg_reports_c_1_4_0_breakdown_and_non_convergence_status() {
-    use mvmc_core::sr_cg::CgVariant;
+    use mvmc_core::sr::cg::CgVariant;
     let mut op = SampledSrOperator::new(2, 2, false);
     // Zero gradient: delta = 0 is below the threshold before any iteration.
     let zero = op.solve(&[0.0, 0.0], 1.0, 0.0, 1e-6, 10);
@@ -298,7 +298,7 @@ fn cg_rejects_tiny_search_products_like_c_1_4_0() {
 #[test]
 fn cg_fixed_input_matches_c_through_residual_refresh() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    use mvmc_core::sr_cg::CgVariant;
+    use mvmc_core::sr::cg::CgVariant;
     for (name, file, variant) in [
         ("real", "real.txt", CgVariant::Plain),
         ("complex", "complex.txt", CgVariant::Plain),
@@ -434,7 +434,7 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
                 .map(|_| std::rc::Rc::new(FixedCgDiagnostic::default()));
             let guard = diagnostic
                 .as_ref()
-                .map(|observer| mvmc_core::sr_cg::install_cg_observer(observer.clone()).unwrap());
+                .map(|observer| mvmc_core::sr::cg::install_cg_observer(observer.clone()).unwrap());
             let result = op.solve_variant(variant, &g, 1.0 / samples as f64, 1e-5, 0.0, limit);
             drop(guard);
             if let Some(diagnostic) = diagnostic {
@@ -645,11 +645,11 @@ fn rescale_smat_reparametrizes_the_slater_block_without_changing_the_update() {
     let mut rescaled = plain.clone();
     rescaled.modpara.rescale_smat = true;
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut plain, &state, None).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut plain, &state, None).unwrap(),
         0
     );
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut rescaled, &state, None).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut rescaled, &state, None).unwrap(),
         0
     );
     // S_proj = 2/3, S_Slater = 25/3 - (7/3)^2 = 26/9.
@@ -694,7 +694,7 @@ fn nsrcg_fallback_retries_with_diag_scale_and_reports_the_first_failure() {
     )
     .unwrap();
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, Some(&mut files)).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, Some(&mut files)).unwrap(),
         0
     );
     files.close().unwrap();
@@ -717,7 +717,7 @@ fn nsrcg_fallback_retries_with_diag_scale_and_reports_the_first_failure() {
     // Without the fallback the default NSRCGAbortOnFail aborts.
     let (mut data, state) = two_parameter_case([1.0, 1.0, 4.0]);
     data.modpara.nsr_opt_cg_max_iter = 1;
-    let error = mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, None).unwrap_err();
+    let error = mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap_err();
     assert_eq!(
         error.to_string(),
         "error: SR-CG fallback is disabled. Abort."
@@ -727,7 +727,7 @@ fn nsrcg_fallback_retries_with_diag_scale_and_reports_the_first_failure() {
     data.modpara.nsr_opt_cg_max_iter = 1;
     data.modpara.use_diag_scale = true;
     assert_eq!(
-        mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
         0
     );
 }

@@ -1,6 +1,6 @@
 //! Original Julia S181 literal contracts, without a reference runtime.
 
-use mvmc_core::sr_accumulator::{clear_sr_store, merge_sr_locals, SrAccumulator};
+use mvmc_core::sr::accumulator::{clear_sr_store, merge_sr_locals, SrAccumulator};
 use mvmc_core::SROptData;
 use num_complex::Complex64;
 

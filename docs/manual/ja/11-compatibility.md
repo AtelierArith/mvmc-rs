@@ -19,7 +19,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | `ReadInitParameter` | `read_initial_def!` | `initial_params::read_initial_def` |
 | `ReadInputParameters` | `read_input_parameters!` | `mvmc-expert-parsers` |
 | `CalculateGreenFunc` | `calculate_green_func!` | `observables::ordinary_green_values` |
-| `StochasticOpt`, `StochasticOptCG` | `stochastic_opt!`, CG | `sr::stochastic_opt_*`, `sr_cg::stochastic_opt_cg_with_reducer` |
+| `StochasticOpt`, `StochasticOptCG` | `stochastic_opt!`, CG | `sr::stochastic_opt_*`, `sr::cg::stochastic_opt_cg_with_reducer` |
 | `CalculateMAll_*` | `calculate_m_all.jl` | `pfaffian::calc_m_all_*` |
 
 第2章から第6章に、すべての式について行単位の対応表があります。

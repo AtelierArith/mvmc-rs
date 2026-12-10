@@ -431,7 +431,7 @@ pub fn finalize_oo_store(
         return;
     }
 
-    // Sample order of the Gram sum: see the module docs of `sr_backend` (`dot_general` may
+    // Sample order of the Gram sum: see the module docs of `sr::backend` (`dot_general` may
     // reassociate C's sequential per-entry sum).
     let mut backend = crate::stage_backend::acquire();
     let gram = backend

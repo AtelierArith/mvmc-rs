@@ -49,8 +49,8 @@ impl CgRecording {
         self.events.borrow_mut().push(event);
     }
 }
-impl mvmc_core::sr_cg::CgObserver for CgRecording {
-    fn prepared(&self, mapping: &[usize], op: &mvmc_core::sr_cg::SampledSrOperator, g: &[f64]) {
+impl mvmc_core::sr::cg::CgObserver for CgRecording {
+    fn prepared(&self, mapping: &[usize], op: &mvmc_core::sr::cg::SampledSrOperator, g: &[f64]) {
         self.event(
             0.0,
             vec![
@@ -66,12 +66,12 @@ impl mvmc_core::sr_cg::CgObserver for CgRecording {
             ],
         );
     }
-    fn product(&self, phase: mvmc_core::sr_cg::CgProductPhase, x: &[f64], z: &[f64]) {
+    fn product(&self, phase: mvmc_core::sr::cg::CgProductPhase, x: &[f64], z: &[f64]) {
         let phase = match phase {
-            mvmc_core::sr_cg::CgProductPhase::RootSearch => 0.0,
-            mvmc_core::sr_cg::CgProductPhase::Local => 1.0,
-            mvmc_core::sr_cg::CgProductPhase::Global => 2.0,
-            mvmc_core::sr_cg::CgProductPhase::Corrected => 3.0,
+            mvmc_core::sr::cg::CgProductPhase::RootSearch => 0.0,
+            mvmc_core::sr::cg::CgProductPhase::Local => 1.0,
+            mvmc_core::sr::cg::CgProductPhase::Global => 2.0,
+            mvmc_core::sr::cg::CgProductPhase::Corrected => 3.0,
         };
         self.event(
             1.0,
@@ -82,7 +82,7 @@ impl mvmc_core::sr_cg::CgObserver for CgRecording {
             ],
         );
     }
-    fn iteration(&self, view: mvmc_core::sr_cg::CgIterationView<'_>) {
+    fn iteration(&self, view: mvmc_core::sr::cg::CgIterationView<'_>) {
         self.event(
             2.0,
             vec![
@@ -95,7 +95,7 @@ impl mvmc_core::sr_cg::CgObserver for CgRecording {
             ],
         );
     }
-    fn finished(&self, result: &mvmc_core::sr_cg::CgSolution) {
+    fn finished(&self, result: &mvmc_core::sr::cg::CgSolution) {
         self.event(
             3.0,
             vec![
@@ -433,7 +433,7 @@ fn issue179_state() {
     };
     let worker_observer = mvmc_core::threading::start_observation();
     let cg_recording = Rc::new(CgRecording::default());
-    let cg_guard = mvmc_core::sr_cg::install_cg_observer(cg_recording.clone()).unwrap();
+    let cg_guard = mvmc_core::sr::cg::install_cg_observer(cg_recording.clone()).unwrap();
     let mut sr_observer = if raw_v2 {
         mvmc_core::sr::observer::capture_with_normalized().unwrap()
     } else {

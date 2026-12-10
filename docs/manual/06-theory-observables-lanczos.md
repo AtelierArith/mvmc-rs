@@ -43,11 +43,11 @@ and write one numbered set of output files (`NDataIdxStart`, `NDataIdxStart+1`, 
 > - C: `GreenFunc1` — `extern/mVMC-1.4.0/src/mVMC/locgrn.c:41`
 > - C: `GreenFunc2` — `extern/mVMC-1.4.0/src/mVMC/locgrn.c:92`
 > - C: `CalculateGreenFunc_fsz` — `extern/mVMC-1.4.0/src/mVMC/calgrn_fsz.c:33`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:908`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:518`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:907`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:517`
 > - Rust: `ordinary_green_values` — `crates/mvmc-core/src/observables/green_measurements.rs:233`
 > - Rust: `accumulate_two_body_gex_sample` — `crates/mvmc-core/src/observables.rs:110`
-> - Rust: `normalize_physcal_green` — `crates/mvmc-core/src/run.rs:250`
+> - Rust: `normalize_physcal_green` — `crates/mvmc-core/src/run.rs:249`
 > - Rust: `calculate_green_func_fsz` — `crates/mvmc-core/src/observables/fsz_measurements.rs:17`
 > - Rust: `output_phys_data` — `crates/mvmc-core/src/io.rs:259`
 > - Parity: C accumulates `PhysCisAjsCktAlt[idx] += w*LocalCisAjs[idx0]*conj(LocalCisAjs[idx1])` (`calgrn.c:117`); Rust `accumulate_two_body_gex_sample` forms `weight * one_body[first] * one_body[second].conj()` in the same order. The normalization multiplies by a precomputed reciprocal of $W$ (`const double complex invW = 1.0/Wc`, `average.c:279`, applied after `SafeMpiReduce_fcmp` on rank 0, `average.c:288-291`), and Rust uses the C99-style `c_complex::divide(1, wc)` and multiplies each value (`run.rs:249-278`), not a per-element division. In C the averaged Green functions exist only on the root rank (`weightAverageReduce` reduces to rank 0) and only the root writes the files. Per-sample results go to the *same* numbered file set; files are re-created (`"w"`) for each `NDataIdxStart + sample`.
@@ -135,9 +135,9 @@ two-body counterparts `calHCACA`.
 > - C: `CalculateEne` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:270`
 > - C: `CalculateEneByAlpha` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:298`
 > - C: `PhysCalLanczos_fcmp` — `extern/mVMC-1.4.0/src/mVMC/physcal_lanczos.c:149`
-> - Rust: `accumulate_lanczos_qqqq` — `crates/mvmc-core/src/lanczos.rs:44`
-> - Rust: `lanczos_energy` — `crates/mvmc-core/src/lanczos.rs:73`
-> - Rust: `energy_by_alpha` — `crates/mvmc-core/src/lanczos.rs:128`
+> - Rust: `accumulate_lanczos_qqqq` — `crates/mvmc-core/src/lanczos.rs:46`
+> - Rust: `lanczos_energy` — `crates/mvmc-core/src/lanczos.rs:75`
+> - Rust: `energy_by_alpha` — `crates/mvmc-core/src/lanczos.rs:130`
 > - Rust: `calculate_lanczos_h2_transfer` — `crates/mvmc-core/src/observables.rs:2712`
 > - Parity: the discriminant expression, the choice `if (ene_p > ene_m) alpha = alpha_m` and the tolerance `fabs(dnorm/H1) < pow(10.0,-12)` are reproduced literally (`lanczos.rs:61-114`, `lanczos.rs:117-143`); `QQQQ` uses the conjugate on the *left* factor for complex runs only (`all_complex`) and no conjugate for real runs, as `calculateQQQQ` vs `calculateQQQQ_real`. The Rust operator application follows Julia's order (PairHop applies its down-spin hop first, Exchange applies each spin channel in the order up-down then down-up; tests `lanczos_pair_hop_applies_down_then_up_like_julia`, `lanczos_exchange_applies_each_spin_channel_in_julia_order`). **Rust restriction:** validation rejects spin-changing `Trans` and FSZ/general orbitals; spin-conserving `InterAll` is supported (`crates/mvmc-core/src/validation.rs`); grouped Lanczos (`NSplitSize > 1`) is supported. **Failure behaviour differs:** when the quadratic has no admissible root C prints an error and writes nothing to the `zvo_ls_*` files; Rust still writes `zvo_ls_qqqq_NNN.dat` and writes `NaN, NaN, NaN` to `zvo_ls_out_NNN.dat` (`io.rs:311-316`).
 

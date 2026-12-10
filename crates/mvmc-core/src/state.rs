@@ -1188,10 +1188,10 @@ pub struct PhysicalQuantities {
     /// Support-audit rows of this rank's samples for the current bin, indexed by sample
     /// (develop `PowerLanczosSupportSampleData`, `NVMCSample` rows, #743). A sample that
     /// is not measured keeps a zero row, which the audit does not count.
-    pub lanczos_support: Vec<crate::lanczos_support::SupportSample>,
+    pub lanczos_support: Vec<crate::lanczos::support::SupportSample>,
     /// The first sample whose support row could not be recorded in this bin (C stops at
     /// it with `MPI_Abort`; Rust stops before the bin's output).
-    pub lanczos_support_error: Option<(usize, crate::lanczos_support::SupportSampleError)>,
+    pub lanczos_support_error: Option<(usize, crate::lanczos::support::SupportSampleError)>,
 }
 
 /// Cached immutable metadata for the real Transfer local-energy path.

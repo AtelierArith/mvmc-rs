@@ -527,7 +527,7 @@ impl CgSolution {
 }
 
 type LocalCgProduct<'a> = dyn FnMut(
-        &crate::sr_backend::CgSamples<'_>,
+        &crate::sr::backend::CgSamples<'_>,
         &[f64],
         &mut [f64],
     ) -> Result<(), crate::stage_backend::StageError>
@@ -656,7 +656,7 @@ impl SampledSrOperator {
     pub fn solve_with_stages<R: Reducer + ?Sized>(
         &mut self,
         variant: CgVariant,
-        stages: &mut dyn crate::sr_backend::SrStages,
+        stages: &mut dyn crate::sr::backend::SrStages,
         gradient: &[f64],
         inv_weight: f64,
         shift: f64,
@@ -946,7 +946,7 @@ impl SampledSrOperator {
             z.fill(0.0);
         } else {
             product(
-                &crate::sr_backend::CgSamples {
+                &crate::sr::backend::CgSamples {
                     real: &self.real_samples,
                     imag: &self.imag_samples,
                     components: n,

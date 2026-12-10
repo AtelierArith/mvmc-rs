@@ -159,9 +159,9 @@ not measured device times.
 | 10 | O vector assembly and store (`set_projection_diff`, `calculate_oo_store[_real]`) | `observables.rs:202`, `:322`, `:426` | writes one column of the `[1+NPara, NS]` store, `ho += w*e*O` | 1.2 / 0.7 / 0.4 (with 11) | G | Low alone; becomes free if 9 writes the store on device |
 | 11 | **SR O^T O (S matrix pre-image)**, real | `observables.rs:347` (`finalize_oo_store_real`, `dsyrk`, `[1+NPara, NS]` to `[1+NPara, 1+NPara]`) | `NPara^2 * NS` flops (symmetric rank-k) | included in 10 | **E (SYRK/GEMM)** | High asymptotically (`NPara >~ 3e3`); <0.5 % in benchmarks |
 | 12 | SR O^T O, complex (deliberately sequential sum, not einsum) | `observables.rs:447` (`finalize_oo_store`), `:508` (`sr_store_gram_julia`, comment on rounding and signed zeros), `:487` (tensor wrapper) | `4 NPara^2 NS` complex flops | not in benchmark | E | High; blocked on the documented-tolerance decision (6.2) because the CPU path pins the sample-sum order |
-| 13 | S matrix and force assembly, diagonal shift | `crates/mvmc-core/src/sr.rs:357` (`collect_active_real`), `:394` (`build_s_g_real`), `:427` (`build_s_g_complex`) | `S_ij = OO_ij - O_i O_j`, `g = -2 dt (HO - E O)`; `n_smat^2` elementwise | 0.1 / 0.1 / 0.1 (`[56]`) | E + G (elementwise on GEMM output) | High asymptotically, trivial now |
+| 13 | S matrix and force assembly, diagonal shift | `crates/mvmc-core/src/sr.rs:359` (`collect_active_real`), `:394` (`build_s_g_real`), `:427` (`build_s_g_complex`) | `S_ij = OO_ij - O_i O_j`, `g = -2 dt (HO - E O)`; `n_smat^2` elementwise | 0.1 / 0.1 / 0.1 (`[56]`) | E + G (elementwise on GEMM output) | High asymptotically, trivial now |
 | 14 | SR direct solve `dpotrf`+`dpotrs` | `sr.rs:856` (`cholesky_solve`) | `n_smat^3/3` | 0.2 / 0.2 / 0.2 (`[57]`) | BF | High at large `NPara`; tenferro `cholesky`/`triangular_solve` exist, cuSOLVER-backed |
-| 15 | SR-CG matvec `z = (O O^H/W) x - mean (mean^T x) + shift*diag*x` | `crates/mvmc-core/src/sr_cg.rs:92` (`stochastic_opt_cg`), `:428` (`apply`, four `dgemv`s), `:264` (`sequential_dot`) | two GEMV per iteration, `2 * NPara * NS` flops each | `NSRCG=1` only (not benchmarked) | E (GEMV) | High at large `NPara*NS`; dots are sequential by contract (C/Julia order) |
+| 15 | SR-CG matvec `z = (O O^H/W) x - mean (mean^T x) + shift*diag*x` | `crates/mvmc-core/src/sr/cg.rs:92` (`stochastic_opt_cg`), `:428` (`apply`, four `dgemv`s), `:264` (`sequential_dot`) | two GEMV per iteration, `2 * NPara * NS` flops each | `NSRCG=1` only (not benchmarked) | E (GEMV) | High at large `NPara*NS`; dots are sequential by contract (C/Julia order) |
 | 16 | accumulation across samples/ranks | `crates/mvmc-core/src/average.rs:18`, `:31`, `:50`; `sr_accumulator.rs:143`, `:161`; `run.rs:1750` (`reduce_accumulators`) | elementwise sums over `[1+NPara]`, `NPara^2` | 0.1 | R | Host/MPI; unchanged |
 | 17 | Slater table refresh per SR step | `crates/mvmc-core/src/slater_update.rs:17` (`update_slater_elm`), `:128` (FSZ) | `[(2Nsite)^2, NQP]` filled from `NOrbital` parameters by index/sign tables | 0.2 | G | Medium; shares the index tables of item 1, so the device copy of `S` must be refreshed once per step |
 | 18 | local-energy diagonal terms | `observables.rs:563` (`calculate_hamiltonian_diagonal`) | `O(Nsite)` per sample | <0.1 (`[70]`) | R | Low |
@@ -491,7 +491,7 @@ of `NQP*NS*B` planes) instead of once per sample.
 Two independent batch axes:
 
 * **Samples inside a chain** (`NS`): the saved configurations of one chain are independent
-  for measurement. The loop in `crates/mvmc-core/src/run.rs:2828` (`accumulate_observables_local`)
+  for measurement. The loop in `crates/mvmc-core/src/run.rs:2827` (`accumulate_observables_local`)
   currently runs `calc_m_all` -> IP -> local energy -> Slater derivative -> O store once per
   sample; it can be restructured into batched stages over `NS` configurations
   (`NQP*NS` planes). This needs no change to RNG or to the sampling trajectory, only to the
@@ -1010,7 +1010,7 @@ the C-order SR moved to `crates/mvmc-core/tests/support/c_order_sr.rs` as a test
 
 ### 12.1 What exists
 
-* `crates/mvmc-core/src/sr_backend.rs`: trait `SrStages` (formerly `SrBackend`, section 14) with the stages `gram_real`,
+* `crates/mvmc-core/src/sr/backend.rs`: trait `SrStages` (formerly `SrBackend`, section 14) with the stages `gram_real`,
   `gram_complex`, `assemble_s_g`, `cholesky_solve`, `cg_local_product`. `COrderSr` was the former
   inline code moved behind the trait without changing an operation (until #775 its outputs
   were byte-identical, checked by the full fixture suite; it is now a test reference). `TenferroSr` uses tenferro eager ops:
@@ -1105,7 +1105,7 @@ objects that production selects ("validated means deployed").
 
 * Stage traits, each with host-slice inputs and outputs and `StageError::Unsupported` for a
   stage a backend cannot run (never a CPU fallback):
-  * `mvmc_core::sr_backend::SrStages`: Gram, S/g assembly, Cholesky solve, CG product and the
+  * `mvmc_core::sr::backend::SrStages`: Gram, S/g assembly, Cholesky solve, CG product and the
     composite `sr_s_g` stage of the harness;
   * `mvmc_core::stage_backend::PfaffianStages`: batched Pfaffian and inverse
     (`pfaffian_inverse_batch` over `planes` planes with a per-plane `PlaneOutcome`, plus a

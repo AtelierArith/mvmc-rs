@@ -1,7 +1,7 @@
 //! Resident SR-CG (`NSRCG != 0`) against the Rust CPU C-order CG (#670, #694, #572).
 //!
 //! Julia GPU Opt rejects CG SR, so the reference is C `StochasticOptCG_real`
-//! (`stcopt_cg_impl.c`) as ported by `mvmc_core::sr_cg`: the plain and
+//! (`stcopt_cg_impl.c`) as ported by `mvmc_core::sr::cg`: the plain and
 //! DiagScale solves of `SampledSrOperator::solve_variant`, the `NSRCGFallback`
 //! rerun and `RescaleSmat` of `stochastic_opt_cg`, applied to the derivatives
 //! and local energies the GPU produced. Integers (active set, rescale decision,
@@ -12,7 +12,7 @@
 use super::dh_tests::worst;
 use super::tests::close;
 use super::*;
-use mvmc_core::sr_cg::{
+use mvmc_core::sr::cg::{
     install_cg_observer, CgIterationView, CgObserver, CgSolution, CgVariant, SampledSrOperator,
 };
 use std::cell::RefCell;
@@ -767,7 +767,7 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
     }
     assert_eq!(g.info, [0, 0], "{name}: info");
 
-    // The complete CPU step, mvmc_core::sr_cg::stochastic_opt_cg (RescaleSmat,
+    // The complete CPU step, mvmc_core::sr::cg::stochastic_opt_cg (RescaleSmat,
     // variant, fallback and update), on the unscaled host moments and samples.
     // Its operands are the oracle's above, so its update equals the oracle's
     // within 2 eps per parameter; the device parameters plus increment agree
@@ -796,7 +796,7 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
             sr.sr_opt_o_store_real[s * size + p + 1] = raw(s, p);
         }
     }
-    let step = mvmc_core::sr_cg::stochastic_opt_cg(&mut data, &cpu_state, None);
+    let step = mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &cpu_state, None);
     assert_eq!(step.unwrap(), 0, "{name}: CPU StochasticOptCG return value");
     let cpu_after = packed(&data);
     let mut oracle: Vec<f64> = (0..np)

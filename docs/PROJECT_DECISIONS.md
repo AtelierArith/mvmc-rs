@@ -279,7 +279,7 @@ To apply it:
         factorization: `Some(0)`, `Some(1)` or `Some(2)` (`sr.rs` tests,
         `mpi_issue178_sr_failure`, `sr_observer`). The tenferro Cholesky solve
         reports a failure without the index.
-      - `sr_cg::cg_fixed_input_matches_c_through_residual_refresh` exceeds its
+      - `sr::cg::cg_fixed_input_matches_c_through_residual_refresh` exceeds its
         bound: the complex DiagScale case, CG limit 1, component 31, has abs
         error 2.6e-12 and relative error 2.4e-13, against 1.4e-13. The bound was
         set for C-order summation, so changing it needs its own justification.

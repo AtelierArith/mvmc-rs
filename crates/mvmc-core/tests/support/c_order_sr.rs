@@ -14,7 +14,7 @@
 #![allow(dead_code)]
 
 use mvmc_core::accel_validation::reference_sr_s_g;
-use mvmc_core::sr_backend::{
+use mvmc_core::sr::backend::{
     assemble_s_g_into, cg_step_with, CgSamples, CgStepInput, CgStepResult, SrAssembleInput,
     SrStages,
 };

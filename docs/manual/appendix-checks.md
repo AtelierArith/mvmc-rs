@@ -38,7 +38,7 @@ The numbers in the tutorial are results of one build and platform; other BLAS pr
 
 ## A.3 Not verified
 
-- Anything that needs MPI: the `mpi` feature build, `mpirun` launches, grouped execution (`NSplitSize > 1`), collective error agreement. The description in [8.4](08-running.md#84-mpi-and-grouped-execution) comes from the code and from the tests in `crates/mvmc-core/src/run_mpi_tests.rs`.
+- Anything that needs MPI: the `mpi` feature build, `mpirun` launches, grouped execution (`NSplitSize > 1`), collective error agreement. The description in [8.4](08-running.md#84-mpi-and-grouped-execution) comes from the code and from the tests in `crates/mvmc-core/src/run/mpi_runtime_tests.rs`.
 - macOS behaviour (Homebrew OpenBLAS path, Accelerate in the FSZ reference path).
 - `simd-backend` for `mvmc-cli` (it is a `pfapack` feature that the CLI does not forward).
 - The example programs in `crates/mvmc-cli/examples` (they need the `extern/Julia-mVMC` submodule inputs).
