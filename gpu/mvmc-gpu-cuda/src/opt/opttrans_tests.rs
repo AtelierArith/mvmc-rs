@@ -154,7 +154,7 @@ struct Measured {
 
 fn measure(backend: &mut CudaEngine, state: &State) -> Measured {
     with_raw_exec(backend, "opttrans.measure", |exec| {
-        let module = exec.module(SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.observe(exec, &module)?;
         let w = state.resident.sampler.geom.walkers;
         let m = &state.model;
@@ -380,7 +380,7 @@ fn assert_opt_stages(name: &str, steps_per_site: usize) {
     // UpdateQPWeight; then the rebuilt state against the new parameters.
     let (before, update, after, energy, derivatives) =
         with_raw_exec(backend, "opttrans.update", |exec| {
-            let module = exec.module(SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
             let m = &state.model;
             let w = state.resident.sampler.geom.walkers;
             state.observe(exec, &module)?;

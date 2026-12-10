@@ -27,6 +27,8 @@ pub use resident::{ResidentFailure, ResidentInterval};
 pub const INTERVAL_MODULE: &str = concat!(
     include_str!("resident_status.cuh"),
     "\n",
+    include_str!("fmad_probe.cuh"),
+    "\n",
     include_str!("pfaffian_panel.cuh"),
     "\n",
     include_str!("resident_dense.cuh"),
@@ -70,6 +72,7 @@ pub const INTERVAL_KERNELS: &[&str] = &[
     "interval_complex_hop_warp",
     "interval_complex_factor",
     "interval_complex_commit",
+    "fmad_probe",
 ];
 
 /// Geometry shared by every interval call of one series.
@@ -435,7 +438,7 @@ impl IntervalSampler {
     pub fn run<B: Engine + ?Sized>(&self, backend: &mut B) -> Result<Vec<(i32, i32, i32)>, String> {
         let g = self.geom;
         with_raw_exec(backend, "mvmc.interval.run", |exec| {
-            let module = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
             let f = module.function("k_interval_hop")?;
             let i = |v: usize| Arg::I(v as i32);
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
@@ -527,7 +530,7 @@ impl IntervalSampler {
         let rec: Vec<i32> = walkers.iter().map(|&w| w as i32).collect();
         let (nt, shared) = crate::pfaffian::launch_geometry(g.n, 8, 1);
         with_raw_exec(backend, "mvmc.interval.rebuild", |exec| {
-            let module = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
             let i = |v: usize| Arg::I(v as i32);
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             // SAFETY: `rec_walker` holds `items` i32.
