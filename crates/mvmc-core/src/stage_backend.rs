@@ -9,8 +9,8 @@
 //! * [`SrStages`](crate::sr::backend::SrStages): Gram product, S/g assembly, Cholesky solve, CG
 //!   matrix-vector product and the composite `sr_s_g` stage (issues #421, #424);
 //! * [`PfaffianStages`]: batched Pfaffian and inverse of skew-symmetric planes (issue #423);
-//! * [`MeasurementStages`]: local energy and Slater-parameter derivative of one real, non-FSZ
-//!   measurement sample (issue #519).
+//! * [`MeasurementStages`]: local energy and Slater-parameter derivative of one measurement
+//!   sample (issue #519; every input since #778).
 //!
 //! A [`StageBackend`] is the single object that composes one implementation of every stage
 //! trait. It is what production code acquires ([`acquire`]), what the validation harness of
@@ -274,6 +274,8 @@ pub struct MeasurementInput<'a> {
     pub ele_num: &'a [i64],
     /// Projection counts.
     pub ele_proj_cnt: &'a [i64],
+    /// Electron spins `[2 * Ne]` (FSZ mode; empty otherwise).
+    pub ele_spn: &'a [i64],
 }
 
 /// Result of [`MeasurementStages::measure_sample`].
@@ -286,7 +288,7 @@ pub struct MeasurementOutput {
     pub slater_diff: Vec<Complex64>,
 }
 
-/// Local energy and Slater-parameter derivative of one real, non-FSZ sample (issue #519).
+/// Local energy and Slater-parameter derivative of one measurement sample (issue #519).
 ///
 /// A backend that cannot run the stage returns [`StageError::Unsupported`]; the runner reports
 /// that as a hard error and never falls back to the inline C-order calls.

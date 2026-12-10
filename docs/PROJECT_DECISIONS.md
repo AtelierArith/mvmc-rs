@@ -344,10 +344,13 @@ Status:
   then mvmc-core has no batched complex PfaPack sequence: `TenferroPfaffian` is real-only, and
   the complex per-plane sequence lives in `crates/mvmc-gpu/src/scalar.rs` (and in
   `tenferro_pfaffian.rs` before commit `9e046f3f`).
-- **Measurement Pfaffian and measurement: not switched.** Both tenferro paths accept only
-  real, non-FSZ inputs; the measurement stage also excludes RBM and two-body Green terms. So
-  the defaults (`calc-m-all`, `direct`) stay the C-order kernels, which C's input contract
-  requires. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
+- **Measurement Pfaffian and measurement: not switched.** The measurement stage covers every
+  input since #778: tensor contractions for the real, non-FSZ `CalH1` transfer energy and
+  Slater fold; the C-order kernels inside the stage for two-body terms and for complex, FSZ,
+  RBM and indirect-projection inputs, which have no tenferro operation. The default stays
+  `direct` until the timing and multi-walker locking are measured (#778). The batched
+  Pfaffian stage still accepts only real, non-FSZ inputs, so `calc-m-all` stays the default,
+  which C's input contract requires. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
   the same PfaPack kernel as `calc-m-all`.
 
 ## CPU threading: Rayon only

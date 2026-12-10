@@ -3387,19 +3387,12 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     };
     let pfaffian_batched = pfaffian_stage.is_some();
     // Stage B consumer (issue #519): the inline C-order kernels by default, or the tenferro
-    // measurement stage of the shared backend for real, non-FSZ samples. Complex and FSZ modes
-    // have no tenferro stage: selecting it there is a hard error, never a silent CPU fallback
-    // (issue #518).
+    // measurement stage of the shared backend. The stage covers every input: tensor
+    // contractions for the real, non-FSZ CalH1 fast path and Slater fold, the C-order kernels
+    // for the remaining components (two-body terms, RBM, complex, FSZ; issue #778).
     let measure_stage = match crate::measurement_batch::selected_measurement_consumer() {
         crate::measurement_batch::MeasurementConsumer::Direct => false,
-        crate::measurement_batch::MeasurementConsumer::Tenferro => {
-            assert!(
-                !all_complex && !use_fsz,
-                "{}: the stage-backend measurement supports only real, non-FSZ mode",
-                crate::measurement_batch::MEASURE_CONSUMER_VARIABLE
-            );
-            true
-        }
+        crate::measurement_batch::MeasurementConsumer::Tenferro => true,
     };
     let batch_size = if pfaffian_batched && !measure_stage {
         crate::measurement_batch::resolve_host_batch_size(samples.len(), n_qp_full)
@@ -3656,19 +3649,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.stop_diag(940, diag);
                 timer.start(41);
                 let mut slater_diff_buf: Option<Vec<Complex64>> = None;
-                let e = if use_fsz {
-                    crate::observables::calculate_local_energy_fsz_timed(
-                        ip,
-                        data,
-                        state,
-                        ele_idx,
-                        &ele_cfg,
-                        &ele_num,
-                        &ele_proj_cnt,
-                        &ele_spn,
-                        timer,
-                    )
-                } else if let Some(handle) = measure_handle.as_mut() {
+                let e = if let Some(handle) = measure_handle.as_mut() {
                     // Routed through the selected backend's measurement stage (issue #519).
                     // The Slater derivative is computed here with the local energy and its
                     // block is stored below, at the same point in the sample order as the
@@ -3681,6 +3662,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         ele_cfg: &ele_cfg,
                         ele_num: &ele_num,
                         ele_proj_cnt: &ele_proj_cnt,
+                        ele_spn: &ele_spn,
                     };
                     let out = handle
                         .backend()
@@ -3696,6 +3678,18 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         slater_diff_buf = Some(out.slater_diff);
                     }
                     out.local_energy
+                } else if use_fsz {
+                    crate::observables::calculate_local_energy_fsz_timed(
+                        ip,
+                        data,
+                        state,
+                        ele_idx,
+                        &ele_cfg,
+                        &ele_num,
+                        &ele_proj_cnt,
+                        &ele_spn,
+                        timer,
+                    )
                 } else {
                     crate::observables::calculate_local_energy_timed(
                         ip,
