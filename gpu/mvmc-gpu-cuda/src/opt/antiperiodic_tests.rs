@@ -191,7 +191,7 @@ fn resident_opt_square_ap_p_matches_cpu_configuration() {
     let mut state = State::prepare(&mut backend, model, &config).unwrap();
     state.initialize(&mut backend).unwrap();
     let (ip, energy, values) = with_raw_exec(&mut backend, "square.ap.opt", |exec| {
-        let module = exec.module(SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.observe(exec, &module)?;
         let error = download::<i32>(exec, &state.resident.error, 1)?;
         assert_eq!(error, [0]);
@@ -361,7 +361,7 @@ fn resident_antiperiodic_observables_match_cpu() {
     state.initialize(&mut backend).unwrap();
     let m = &state.model;
     let (cfgs, overlaps, energy, derivatives) = with_raw_exec(&mut backend, "ap.observe", |exec| {
-        let module = exec.module(SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.observe(exec, &module)?;
         Ok((
             download::<i32>(exec, &state.resident.sampler.ele, 2 * m.ne)?,

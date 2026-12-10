@@ -149,7 +149,7 @@ fn assert_julia_stages(model: Model, config: OptConfig, fixture_text: &str) {
         {
             let state = &mut state;
             with_raw_exec(s, "opt.julia.stages", |exec| {
-                let module = exec.module(SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, SOURCE, KERNELS)?;
                 state.observe(exec, &module)?;
                 let b = &state.buffers;
                 let s = &state.resident.sampler;
@@ -324,7 +324,7 @@ fn resident_opt_rejects_failed_sr() {
                 }
                 matrix[0] = -1.;
                 let b = &state.buffers;
-                let module = exec.module(SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, SOURCE, KERNELS)?;
                 unsafe {
                     exec.upload(exec.ptr(&b.gram)?, &matrix)?;
                     exec.upload(exec.ptr(&b.rhs)?, &vec![1.; n])?;
@@ -422,8 +422,8 @@ fn observe_with(
 ) -> Observed {
     let s: &mut CudaEngine = backend;
     with_raw_exec(s, "opt.observe.check", |exec| {
-        let module = exec.module(SOURCE, KERNELS)?;
-        let interval = exec.module(INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
         let r = &state.resident.sampler;
         let w = r.geom.walkers;
         unsafe {
@@ -873,7 +873,7 @@ fn resident_opt_pipeline() {
             {
                 let state = &mut state;
                 with_raw_exec(s, "opt.diagnostic", |exec| {
-                    let module = exec.module(SOURCE, KERNELS)?;
+                    let module = crate::load_module(exec, SOURCE, KERNELS)?;
                     state.observe(exec, &module)?;
                     let mut text = String::new();
                     let mut floats = |name: &str,

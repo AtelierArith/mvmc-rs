@@ -14,4 +14,5 @@ enum {
   RESIDENT_CG = 7,           // nonfinite SR-CG increment (C StcOpt info=1)
   RESIDENT_CG_FAILED = 8,    // SR-CG solve failed with NSRCGAbortOnFail (C 1.4.0 MPI_Abort)
 };
+
 #endif

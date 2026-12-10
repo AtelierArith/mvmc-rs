@@ -117,7 +117,7 @@ fn solve_once(backend: &mut CudaEngine, state: &State, edit: Option<Edit<'_>>) -
     let m = &state.model;
     let (np, w) = (m.np, state.resident.sampler.geom.walkers);
     with_raw_exec(backend, "cg.solve", |exec| {
-        let module = exec.module(SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.observe(exec, &module)?;
         if let Some(edit) = edit {
             edit(exec, state)?;
@@ -1118,7 +1118,7 @@ fn resident_cg_failed_solve_aborts_by_default() {
         state.initialize(backend).unwrap();
         let np = state.model.np;
         let (before, after, ist, srinfo) = with_raw_exec(backend, "cg.nan", |exec| {
-            let module = exec.module(SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
             state.observe(exec, &module)?;
             let before = download::<f64>(exec, &state.buffers.parameters, np)?;
             // A NaN local energy gives a NaN gradient and a nonfinite initial delta.

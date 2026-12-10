@@ -110,7 +110,7 @@ fn download<T: Copy + Default>(
 
 /// Measure and return (local energies, derivatives) of the current walkers.
 fn measure(state: &State, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<(Vec<f64>, Vec<f64>)> {
-    let module = exec.module(SOURCE, KERNELS)?;
+    let module = crate::load_module(exec, SOURCE, KERNELS)?;
     state.observe(exec, &module)?;
     let w = state.resident.sampler.geom.walkers;
     Ok((
@@ -225,7 +225,7 @@ fn assert_opt_flavor(model_name: &str, fixture_text: &str, exchange: f64) {
         1e-10,
     );
     let (parameters, update, history) = with_raw_exec(backend, "localspin.update", |exec| {
-        let module = exec.module(SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.update(exec, &module, 0)?;
         Ok((
             download(exec, &state.buffers.parameters, state.model.np)?,

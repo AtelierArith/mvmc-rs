@@ -158,11 +158,22 @@ impl std::fmt::Debug for DeviceBuffer {
     }
 }
 
+/// Whether NVRTC may contract a separately written `a * b + c` into one fused
+/// multiply-add. Explicit `fma()` calls always fuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fmad {
+    /// `--fmad=false`: every written product and sum is rounded separately, so
+    /// the result depends only on the operation order in the source.
+    Disabled,
+    /// NVRTC's default: the compiler may fuse products and sums.
+    Enabled,
+}
+
 /// A compiled NVRTC module with its functions by name.
 pub struct RawModule {
     runtime: CudaRuntimeIdentity,
     source: usize,
-    disable_fmad: bool,
+    fmad: Fmad,
     kernels: Vec<&'static str>,
     functions: HashMap<&'static str, Function>,
     module: driver_sys::CUmodule,
@@ -354,60 +365,25 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Compile (once per thread and runtime) and return the module of
     /// `source` with the listed kernels. `source` must be `'static` (its
-    /// address keys the cache).
+    /// address keys the cache). `fmad` states whether NVRTC may contract a
+    /// separately written product and sum into one FMA; every caller chooses.
     pub fn module(
         &self,
         source: &'static str,
         kernels: &[&'static str],
-    ) -> tenferro_tensor::Result<Arc<RawModule>> {
-        self.module_with_options(source, kernels, false, true)
-    }
-
-    /// Compile a module with fused multiply-add disabled for C-order numerical kernels.
-    pub fn module_without_fmad(
-        &self,
-        source: &'static str,
-        kernels: &[&'static str],
-    ) -> tenferro_tensor::Result<Arc<RawModule>> {
-        self.module_with_options(source, kernels, true, true)
-    }
-
-    /// Compile a module with FMA disabled without entering the thread-local cache.
-    /// Callers must retain the returned module until submitted work has completed.
-    pub fn compile_without_fmad(
-        &self,
-        source: &'static str,
-        kernels: &[&'static str],
-    ) -> tenferro_tensor::Result<Arc<RawModule>> {
-        self.module_with_options(source, kernels, true, false)
-    }
-
-    fn module_with_options(
-        &self,
-        source: &'static str,
-        kernels: &[&'static str],
-        disable_fmad: bool,
-        use_cache: bool,
+        fmad: Fmad,
     ) -> tenferro_tensor::Result<Arc<RawModule>> {
         let runtime = self.identity.clone();
         let key = source.as_ptr() as usize;
-        if let Some(module) = use_cache
-            .then(|| {
-                MODULES.with(|cache| {
-                    cache
-                        .borrow()
-                        .iter()
-                        .find(|m| {
-                            m.runtime == runtime
-                                && m.source == key
-                                && m.disable_fmad == disable_fmad
-                                && m.kernels == kernels
-                        })
-                        .cloned()
+        if let Some(module) = MODULES.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|m| {
+                    m.runtime == runtime && m.source == key && m.fmad == fmad && m.kernels == kernels
                 })
-            })
-            .flatten()
-        {
+                .cloned()
+        }) {
             return Ok(module);
         }
         let mut options = cudarc::nvrtc::CompileOptions::default();
@@ -415,7 +391,7 @@ impl<'r, 's> RawExec<'r, 's> {
             .options
             .push(format!("--gpu-architecture={}", self.arch));
         options.options.push("--std=c++14".into());
-        if disable_fmad {
+        if fmad == Fmad::Disabled {
             options.options.push("--fmad=false".into());
         }
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(source, options)
@@ -452,7 +428,7 @@ impl<'r, 's> RawExec<'r, 's> {
         let module = Arc::new(RawModule {
             runtime,
             source: key,
-            disable_fmad,
+            fmad,
             kernels: kernels.to_vec(),
             functions,
             module,
@@ -460,15 +436,13 @@ impl<'r, 's> RawExec<'r, 's> {
             _runtime: self.runtime.clone(),
             estimated_bytes,
         });
-        if use_cache {
-            MODULES.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if cache.len() >= MAX_CACHED_MODULES {
-                    cache.remove(0);
-                }
-                cache.push(module.clone());
-            });
-        }
+        MODULES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= MAX_CACHED_MODULES {
+                cache.remove(0);
+            }
+            cache.push(module.clone());
+        });
         Ok(module)
     }
 

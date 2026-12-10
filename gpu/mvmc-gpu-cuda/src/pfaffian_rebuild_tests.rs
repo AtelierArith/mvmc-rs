@@ -49,7 +49,7 @@ fn check<T: PfScalar + TestScalar>(engine: &mut CudaEngine, kernel: &str) {
         let expected = pfaffian_inverse_batched(&Backend::CpuPfapack, &input, n, count, 1).unwrap();
         let lanes = T::lanes();
         let (actual, pf, status) = with_raw_exec(engine, "pfaffian.rebuild.probe", |exec| {
-            let module = exec.module(SOURCE, &["pfinv_f64", "pfinv_c64"])?;
+            let module = crate::load_module(exec, SOURCE, &["pfinv_f64", "pfinv_c64"])?;
             let a = exec.alloc_f64(input.len() * lanes)?;
             let w = exec.alloc_f64(input.len() * lanes)?;
             let out = exec.alloc_f64(input.len() * lanes)?;
@@ -198,7 +198,8 @@ fn paired_inverse_overflow_restores_reference_input() {
             };
             let (actual, pf, status) =
                 with_raw_exec(&mut engine, "pfaffian.scaled.probe", |exec| {
-                    let module = exec.module(
+                    let module = crate::load_module(
+                        exec,
                         SOURCE,
                         &[
                             "pfinv_f64",

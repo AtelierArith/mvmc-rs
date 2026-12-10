@@ -85,7 +85,7 @@ extern "C" __global__ void pfaffian_panel_probe(const double* input, double* wor
             let lanes = T::lanes();
             let input = T::as_f64_lanes(&input);
             let actual = with_raw_exec(engine, "pfaffian.panel.probe", |exec| {
-                let module = exec.module(PROBE, &["pfaffian_panel_probe"])?;
+                let module = crate::load_module(exec, PROBE, &["pfaffian_panel_probe"])?;
                 let data = exec.alloc_f64(input.len())?;
                 let work = exec.alloc_f64(input.len())?;
                 let out = exec.alloc_f64(count * lanes)?;
