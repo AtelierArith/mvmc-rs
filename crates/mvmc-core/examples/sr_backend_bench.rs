@@ -4,8 +4,8 @@
 //!
 //! Prints the median of 7 runs (after one warm-up) of each stage for `samples = 300` and
 //! `samples = 2 n_para`, plus the maximum relative differences. Use
-//! `OPENBLAS_NUM_THREADS`, `RAYON_NUM_THREADS` to fix threads on both sides; set
-//! `TENFERRO_PROFILE_EAGER_OP_AGG=1` for tenferro's per-op aggregate profile on stderr.
+//! `OPENBLAS_NUM_THREADS`, `RAYON_NUM_THREADS` to fix threads on both sides. The tenferro
+//! column runs the direct (non-AD) API on one CPU engine (issue #753).
 
 use std::time::Instant;
 
@@ -158,7 +158,7 @@ fn run_main() {
     } else {
         sizes
     };
-    println!("ms, median of 7, C-order / tenferro (cpu-faer)");
+    println!("ms, median of 7, C-order / tenferro (direct API, cpu)");
     println!("| NPara | samples | Gram | S,g assembly | Cholesky solve | CG matvec | rel diff gram,asm,solve,cg | scaled residual C / tenferro |");
     println!("|---:|---:|---|---|---|---|---|---|");
     for n in sizes {
