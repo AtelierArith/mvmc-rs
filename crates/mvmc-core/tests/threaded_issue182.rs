@@ -1107,7 +1107,8 @@ fn independent_sr_and_copies(size: usize) {
                     C::new(values[index - width].norm_sqr() * 12.0, 0.0)
                 }
             } else {
-                values[index / width] * values[index % width].conj() * 12.0
+                // C orientation (#759): column-major OO[i + j w] = O_i conj(O_j).
+                values[index % width] * values[index / width].conj() * 12.0
             };
             let z = final_oo[index];
             numerical_comparison::assert_values_close(

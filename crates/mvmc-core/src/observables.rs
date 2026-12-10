@@ -387,6 +387,11 @@ pub fn calculate_oo_store(
 
 /// Complex `finalize_oo_store!` mirror — sums `O * O^H` from the sample
 /// store back into `sr_opt_oo`.
+///
+/// `sr_opt_oo` is column-major with leading dimension `2 * sr_opt_size`, in C's orientation:
+/// `sr_opt_oo[i + j * n] = sum_s O[i,s] conj(O[j,s])`, which is what C's
+/// `calculateOO_Store` (`ZGEMM('N', 'C', ...)`) and the per-sample `calculateOO`
+/// (`srOptOO[i*n+j] += w*O[j]*conj(O[i])`) both store (issue #759).
 pub fn finalize_oo_store(
     sr_opt_oo: &mut [Complex64],
     sr_opt_o_store: &[Complex64],
@@ -439,11 +444,8 @@ pub fn finalize_oo_store(
             sample_size,
         )
         .expect("SR store Gram must run");
-    for j in 0..size_2 {
-        for i in 0..size_2 {
-            sr_opt_oo[i * size_2 + j] = gram[i + j * size_2];
-        }
-    }
+    // The Gram is already column-major `G[i + j n] = sum_s O[i,s] conj(O[j,s])`, C's layout.
+    sr_opt_oo[..size_2 * size_2].copy_from_slice(&gram);
 }
 
 // The authoritative complex finalizer's sequential sample sum lives in
@@ -4206,7 +4208,7 @@ mod tests {
     }
 
     #[test]
-    fn finalize_oo_store_preserves_legacy_flat_order() {
+    fn finalize_oo_store_follows_c_orientation() {
         let mut sr_opt_oo = vec![Complex64::new(0.0, 0.0); 4];
         let sr_opt_o_store = vec![Complex64::new(1.0, 2.0), Complex64::new(-3.0, 4.0)];
 
@@ -4218,9 +4220,11 @@ mod tests {
             StoreFinalization::default(),
         );
 
+        // O = [1+2i, -3+4i]. C (`calculateOO_Store`, ZGEMM 'N','C') stores column-major
+        // OO[i + j n] = O[i] conj(O[j]): OO[1] = (-3+4i)(1-2i) = 5+10i, OO[2] = its conjugate.
         assert_eq!(sr_opt_oo[0], Complex64::new(5.0, 0.0));
-        assert_eq!(sr_opt_oo[1], Complex64::new(5.0, -10.0));
-        assert_eq!(sr_opt_oo[2], Complex64::new(5.0, 10.0));
+        assert_eq!(sr_opt_oo[1], Complex64::new(5.0, 10.0));
+        assert_eq!(sr_opt_oo[2], Complex64::new(5.0, -10.0));
         assert_eq!(sr_opt_oo[3], Complex64::new(25.0, 0.0));
     }
 
