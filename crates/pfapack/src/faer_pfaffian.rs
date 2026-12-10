@@ -70,19 +70,26 @@ impl ComplexPfaffianWorkspace {
     }
 }
 
-/// Layout of the input buffer; the inverse output is always column-major.
+/// Which strict triangle of the compact column-major input defines the skew matrix.
+///
+/// faer reads a strict lower triangle. [`Triangle::Upper`] presents the transposed view to it
+/// (no copy): with `U` the skew matrix defined by the strict upper triangle, faer factors
+/// `U^T = -U`, so the Pfaffian is corrected by `Pf(-U) = (-1)^(n/2) Pf(U)` (an exact sign
+/// flip) and the inverse output is `(-U)^-1 = U^-T = -U^-1`. This is the triangle the
+/// reference PfaPack `UPLO = 'U'` routines (and C mVMC) read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputLayout {
-    /// Strict lower triangle of a column-major matrix.
-    ColumnMajor,
-    /// Strict lower triangle of a row-major matrix.
-    RowMajor,
+pub enum Triangle {
+    /// Strict lower triangle of `A`; outputs `Pf(A)` and `A^-1`.
+    Lower,
+    /// Strict upper triangle of `U`; outputs `Pf(U)` and `U^-T = -U^-1`.
+    Upper,
 }
 
-fn input_matrix<T>(a: &[T], n: usize, layout: InputLayout) -> MatRef<'_, T> {
-    match layout {
-        InputLayout::ColumnMajor => MatRef::from_column_major_slice(a, n, n),
-        InputLayout::RowMajor => MatRef::from_row_major_slice(a, n, n),
+fn input_matrix<T>(a: &[T], n: usize, triangle: Triangle) -> MatRef<'_, T> {
+    let matrix = MatRef::from_column_major_slice(a, n, n);
+    match triangle {
+        Triangle::Lower => matrix,
+        Triangle::Upper => matrix.transpose(),
     }
 }
 
@@ -114,10 +121,10 @@ macro_rules! inverse_workspace {
                 self.n
             }
 
-            /// Compute Pfaffian and true inverse with an explicit input layout.
+            /// Compute the Pfaffian and an inverse from one strict triangle of `a`.
             ///
-            /// The input layout's strict lower triangle defines both outputs.
-            /// The inverse output is compact column-major regardless of input.
+            /// `a` and `out` are compact column-major. The chosen [`Triangle`]
+            /// defines both outputs (see there for the `Upper` inverse sign).
             /// Input is preserved; `out` is unspecified on error. Nonfinite
             /// inverses are errors even when the Pfaffian itself is finite.
             /// Panics unless both slices have exactly `n*n` entries.
@@ -125,17 +132,23 @@ macro_rules! inverse_workspace {
                 &mut self,
                 a: &[$scalar],
                 out: &mut [$scalar],
-                layout: InputLayout,
+                triangle: Triangle,
             ) -> Result<$scalar, PfaffianError> {
                 let n = self.n;
                 assert_eq!(a.len(), n * n);
                 assert_eq!(out.len(), n * n);
-                pfaffian_inverse(
-                    input_matrix(a, n, layout),
+                let value = pfaffian_inverse(
+                    input_matrix(a, n, triangle),
                     MatMut::from_column_major_slice_mut(out, n, n),
                     Par::Seq,
                     MemStack::new(&mut self.memory),
-                )
+                )?;
+                // Pf(-U) = (-1)^(n/2) Pf(U): undo the sign of the transposed view.
+                Ok(if triangle == Triangle::Upper && (n / 2) % 2 == 1 {
+                    -value
+                } else {
+                    value
+                })
             }
         }
 
@@ -195,11 +208,9 @@ mod tests {
             let expected_real =
                 crate::pfaffian_ltl_real(&mut crate::SqMat::new(&mut scalar_real, n));
             for _ in 0..2 {
-                let pf = complex_ws
-                    .compute(&a, &mut inv, InputLayout::ColumnMajor)
-                    .unwrap();
+                let pf = complex_ws.compute(&a, &mut inv, Triangle::Lower).unwrap();
                 let pf_real = real_ws
-                    .compute(&real, &mut inv_real, InputLayout::ColumnMajor)
+                    .compute(&real, &mut inv_real, Triangle::Lower)
                     .unwrap();
                 assert!((pf - expected).norm() <= 1e-12 * expected.norm().max(1.0));
                 assert!((pf_real - expected_real).abs() <= 1e-12 * expected_real.abs().max(1.0));
@@ -228,7 +239,7 @@ mod tests {
         let mut out = [0.0; 16];
         let mut ws = RealPfaffianInverseWorkspace::new(4);
         assert!(matches!(
-            ws.compute(&[0.0; 16], &mut out, InputLayout::ColumnMajor),
+            ws.compute(&[0.0; 16], &mut out, Triangle::Lower),
             Err(PfaffianError::ZeroPivot { .. })
         ));
         let mut a = [0.0; 16];
@@ -237,21 +248,17 @@ mod tests {
         a[11] = -1e-200;
         a[14] = 1e-200;
         assert_eq!(
-            ws.compute(&a, &mut out, InputLayout::ColumnMajor),
+            ws.compute(&a, &mut out, Triangle::Lower),
             Err(PfaffianError::NumericalFailure)
         );
         let mut tiny = RealPfaffianInverseWorkspace::new(2);
         assert_eq!(
-            tiny.compute(
-                &[0.0, -1e-320, 1e-320, 0.0],
-                &mut [0.0; 4],
-                InputLayout::ColumnMajor
-            ),
+            tiny.compute(&[0.0, -1e-320, 1e-320, 0.0], &mut [0.0; 4], Triangle::Lower),
             Err(PfaffianError::NumericalFailure)
         );
         a[1] = f64::NAN;
         assert_eq!(
-            ws.compute(&a, &mut out, InputLayout::ColumnMajor),
+            ws.compute(&a, &mut out, Triangle::Lower),
             Err(PfaffianError::NumericalFailure)
         );
     }
@@ -321,5 +328,36 @@ mod tests {
         let value = RealPfaffianWorkspace::new(n).compute(&input).unwrap();
         // Different panel summation order over 32 elimination steps.
         assert!((value - expected).abs() <= 1e-12 * expected.abs());
+    }
+
+    #[test]
+    fn upper_triangle_gives_pf_and_negated_inverse() {
+        // U defined by its strict upper triangle; the lower half holds unrelated values that
+        // must be ignored. Lower-mode on the full skew U is the independent reference.
+        for n in [2, 4, 6, 26] {
+            let (mut skew, mut upper) = (vec![0.0; n * n], vec![0.0; n * n]);
+            for j in 0..n {
+                for i in 0..j {
+                    let value = if i % 2 == 0 && j == i + 1 {
+                        8.0
+                    } else {
+                        ((i * 17 + j * 31) % 23) as f64 / 23.0 - 0.5
+                    };
+                    skew[i + j * n] = value;
+                    skew[j + i * n] = -value;
+                    upper[i + j * n] = value;
+                    upper[j + i * n] = 1.0e3 + (i + j) as f64;
+                }
+            }
+            let mut ws = RealPfaffianInverseWorkspace::new(n);
+            let (mut inv, mut inv_upper) = (vec![0.0; n * n], vec![0.0; n * n]);
+            let pf = ws.compute(&skew, &mut inv, Triangle::Lower).unwrap();
+            let pf_upper = ws.compute(&upper, &mut inv_upper, Triangle::Upper).unwrap();
+            // Same factorization up to exact negations of every operand.
+            assert!((pf_upper - pf).abs() <= 1e-13 * pf.abs(), "n={n}");
+            for (u, l) in inv_upper.iter().zip(&inv) {
+                assert!((u + l).abs() <= 1e-12 * l.abs().max(1.0), "n={n}");
+            }
+        }
     }
 }

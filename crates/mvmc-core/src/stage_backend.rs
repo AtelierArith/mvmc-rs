@@ -659,8 +659,6 @@ impl<'a> StageBackend<'a> {
     }
 
     fn tenferro_cpu_with_transient(transient: bool) -> Result<StageBackend<'static>, StageError> {
-        let ctx =
-            tenferro_ad::EagerRuntime::new().map_err(|e| StageError::Failed(e.to_string()))?;
         let settings = crate::sr_backend::cpu_engine_settings()?;
         let engine = crate::sr_backend::cpu_engine_with_settings(settings)?;
         let mut backend = StageBackend::new(
@@ -671,10 +669,9 @@ impl<'a> StageBackend<'a> {
             )),
             Box::new(crate::tenferro_pfaffian::TenferroPfaffian::new_cpu()?),
         )
-        .with_measurement(Box::new(TenferroMeasurement::with_runtime(
-            ctx,
+        .with_measurement(Box::new(TenferroMeasurement::with_engine(
             engine.clone(),
-            "tenferro-measurement native".to_string(),
+            "tenferro-measurement cpu".to_string(),
         )));
         if !transient {
             backend.probe_cpu = Some(engine.clone());

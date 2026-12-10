@@ -4,7 +4,7 @@
 
 - `calc-m-all` (default): the per-sample C-order `calc_m_all_real` kernels;
 - `c-order`: one batched `COrderPfaffian` call per measurement batch (stage A through `PfaffianStages`);
-- `tenferro`: the same batch as one run of a prepared tenferro program of the PfaPack extension operation (`mvmc_core::tenferro_pfaffian::TenferroPfaffian`). The executor is the C-order `dsktf2`/`utu2pfa_real`/`utu2inv_real` sequence; tenferro provides the program, its preparation (once per `(n, planes)` shape) and dispatch on a serial `CpuEngine`.
+- `tenferro`: the same batch through `mvmc_core::tenferro_pfaffian::TenferroPfaffian`. At the time of these results it was one run of a prepared tenferro program of the PfaPack extension operation; since #753 the stage runs the same C-order `dsktf2`/`utu2pfa_real`/`utu2inv_real` kernel in place without a program.
 
 ```sh
 cargo build --release -p mvmc-cli

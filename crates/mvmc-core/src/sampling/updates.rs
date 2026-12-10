@@ -6,12 +6,14 @@
 //! `calculate_new_pf_m_two2!`, `calculate_new_pf_m_two_fsz!`, and
 //! the corresponding real variants.
 //!
-//! These helpers intentionally operate on **flat raw `inv_m` slices**
-//! with an explicit `inv_stride` so we can mirror the active upstream
-//! path exactly. The Julia state wrapper copies `inv_m_temp[:,:,qp]`
-//! into `state.slater_matrix.inv_m` using `n_size*n_size` stride even
-//! though the allocation reserves one pad slot per QP. Later update
-//! helpers read that same no-pad row-major flat layout.
+//! These helpers operate on the flat `inv_m` storage of
+//! [`crate::state::InvMColMajor`] with an explicit `inv_stride`: the active
+//! path passes the padded planes (`inv_stride = n_size * n_size + 1`). Inside a
+//! plane they index with C's names, `inv[msi * n_size + msj]`, over the same
+//! bytes as C's `InvM` (`invM_i = invM + msi*Nsize`, column-major per the C
+//! comment in `matrix.c`). Read column-major, that slot is element
+//! `(msj, msi)`, which skew symmetry makes `-(msi, msj)`; no copy or layout
+//! conversion is involved.
 
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 

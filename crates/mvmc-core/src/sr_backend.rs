@@ -37,13 +37,11 @@
 use std::sync::Arc;
 
 use num_complex::Complex64;
-use tenferro_ad::{EagerRuntime, EagerTensor};
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    Conj, DotGeneralConfig, DotGeneralOptions, Engine, Tensor, TensorScalar, TypedTensor,
-    TypedTensorView,
+    Conj, DotGeneralConfig, DotGeneralOptions, Engine, TypedTensor, TypedTensorView,
 };
 
 use crate::stage_backend::{centered, SrSg, StageError};
@@ -424,6 +422,35 @@ pub(crate) fn c_order_gram_complex(
     gram
 }
 
+/// S matrix and force assembly in C order (`stcopt.c:69`): one pass over the active block,
+/// `S[si, sj] = OO[pi, pj] - <O_pi> <O_pj>` times `1 + sta_del` on the diagonal and
+/// `g = -2 dt (HO - HO_0 <O>)`. Both backends use it: the stage is a gather of the active
+/// block with one product and one subtraction per entry, so there is no bulk linear algebra
+/// to hand to tenferro, and separate tensor kernels only added full-size passes (issue #753).
+fn assemble_s_g_c_order(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64]) {
+    let n_smat = input.map.len();
+    let ratio_diag = 1.0 + input.sta_del;
+    // C stcopt.c:69 `omp parallel for` over the S entries; every entry has one
+    // producer, so the columns are filled independently (column `sj` of S).
+    crate::threading::for_each_chunk_mut(s, n_smat, 3 * n_smat, |sj, column| {
+        let pj = input.map[sj];
+        for (si, &pi) in input.map.iter().enumerate() {
+            let tmp = input.oo.at(pi + input.offset);
+            let oo_idx = (pi + input.offset) * input.ld + (pj + input.offset);
+            column[si] = input.oo.at(oo_idx) - tmp * input.oo.at(pj + input.offset);
+            if si == sj {
+                column[si] *= ratio_diag;
+            }
+        }
+    });
+    let ho_0 = input.ho.at(0);
+    crate::threading::for_each_mut(g, 3, |si, value| {
+        let pi = input.map[si];
+        let v = input.ho.at(pi + input.offset) - ho_0 * input.oo.at(pi + input.offset);
+        *value = -2.0 * input.step_dt * v;
+    });
+}
+
 impl SrStages for COrderSr {
     fn cg_step(&mut self, input: &CgStepInput<'_>) -> Result<CgStepResult, StageError> {
         cg_step_with(self, input)
@@ -491,27 +518,7 @@ impl SrStages for COrderSr {
         s: &mut [f64],
         g: &mut [f64],
     ) -> Result<(), StageError> {
-        let n_smat = input.map.len();
-        let ratio_diag = 1.0 + input.sta_del;
-        // C stcopt.c:69 `omp parallel for` over the S entries; every entry has one
-        // producer, so the columns are filled independently (column `sj` of S).
-        crate::threading::for_each_chunk_mut(s, n_smat, 3 * n_smat, |sj, column| {
-            let pj = input.map[sj];
-            for (si, &pi) in input.map.iter().enumerate() {
-                let tmp = input.oo.at(pi + input.offset);
-                let oo_idx = (pi + input.offset) * input.ld + (pj + input.offset);
-                column[si] = input.oo.at(oo_idx) - tmp * input.oo.at(pj + input.offset);
-                if si == sj {
-                    column[si] *= ratio_diag;
-                }
-            }
-        });
-        let ho_0 = input.ho.at(0);
-        crate::threading::for_each_mut(g, 3, |si, value| {
-            let pi = input.map[si];
-            let v = input.ho.at(pi + input.offset) - ho_0 * input.oo.at(pi + input.offset);
-            *value = -2.0 * input.step_dt * v;
-        });
+        assemble_s_g_c_order(input, s, g);
         Ok(())
     }
 
@@ -624,12 +631,20 @@ pub struct TenferroStats {
     pub cg_uploads: u64,
 }
 
-/// Host tensor access for one tenferro CPU eager runtime (issue #421; shared with the
-/// measurement stage of issue #518). The runtime's tensors are host memory, so tensors are
-/// created and read directly.
-pub(crate) struct EagerTransfer {
-    pub(crate) ctx: Arc<EagerRuntime>,
-    pub(crate) engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
+/// MPI ranks sharing this node, for the default engine width (issue #753). The CLI sets it once
+/// after MPI initialization (`1` when each rank already has its own CPU placement).
+static NODE_LOCAL_RANKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Record how many MPI ranks share this node, so that a default (unset) tenferro engine width
+/// divides the node's CPUs among them instead of giving every rank all of them. Call before the
+/// first CPU engine is created; zero is treated as one.
+pub fn set_node_local_ranks(ranks: usize) {
+    NODE_LOCAL_RANKS.store(ranks.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Default engine width: the available CPUs divided among the node-local ranks, at least one.
+fn default_width(available: usize, node_local_ranks: usize) -> usize {
+    (available / node_local_ranks.max(1)).max(1)
 }
 
 /// Select a per-engine budget independently from the Rayon pool when requested.
@@ -670,6 +685,17 @@ mod cpu_thread_count_tests {
         assert_eq!(cpu_thread_count(Some("3"), Some("invalid"), 8).unwrap(), 3);
         assert_eq!(cpu_thread_count(None, Some("4"), 8).unwrap(), 4);
         assert_eq!(cpu_thread_count(None, None, 8).unwrap(), 8);
+    }
+
+    #[test]
+    fn default_width_divides_cpus_among_node_local_ranks() {
+        use super::default_width;
+        assert_eq!(default_width(16, 1), 16);
+        assert_eq!(default_width(16, 4), 4);
+        assert_eq!(default_width(16, 3), 5);
+        // More ranks than CPUs, or an unset (zero) count, still give a serial engine.
+        assert_eq!(default_width(4, 8), 1);
+        assert_eq!(default_width(4, 0), 4);
     }
 
     #[test]
@@ -714,7 +740,10 @@ pub(crate) fn cpu_engine_settings() -> Result<CpuEngineSettings, StageError> {
         None
     };
     let available = if tenferro.is_none() && rayon.is_none() {
-        std::thread::available_parallelism().map_err(err)?.get()
+        default_width(
+            std::thread::available_parallelism().map_err(err)?.get(),
+            NODE_LOCAL_RANKS.load(std::sync::atomic::Ordering::Relaxed),
+        )
     } else {
         1
     };
@@ -759,6 +788,9 @@ pub(crate) fn cpu_engine_with_settings(
     };
     let reservation = budget.as_ref().and_then(|b| b.try_reserve(threads - 1));
     let threads = if budget.is_some() && reservation.is_none() {
+        if threads > 1 {
+            report_refused_reservation(threads);
+        }
         1
     } else {
         threads
@@ -781,57 +813,23 @@ pub(crate) fn cpu_engine_with_settings(
     Ok(Arc::new(std::sync::Mutex::new(resource)))
 }
 
+/// Report, once per process, that the worker budget refused a parallel engine (issue #753):
+/// the engine then runs serially, which used to happen silently.
+fn report_refused_reservation(threads: usize) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        eprintln!(
+            "warning: MVMC_RS_TENFERRO_WORKER_BUDGET had no capacity for {} more workers; \
+             this tenferro CPU engine runs serially (further refusals are not reported)",
+            threads - 1
+        );
+    });
+}
+
 /// Share one caller-owned CPU engine between stages using the configured thread budget.
 pub(crate) fn cpu_engine(
 ) -> Result<Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>, StageError> {
     cpu_engine_with_settings(cpu_engine_settings()?)
-}
-
-impl EagerTransfer {
-    pub(crate) fn new(
-        ctx: Arc<EagerRuntime>,
-        engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
-    ) -> Self {
-        Self { ctx, engine }
-    }
-
-    pub(crate) fn run<T>(
-        &self,
-        f: impl FnOnce(&mut tenferro_ad::EagerSession<'_>) -> tenferro_ad::Result<T>,
-    ) -> Result<T, StageError> {
-        let mut engine = self.engine.lock().map_err(err)?;
-        self.ctx.with_eager_session(&mut ***engine, f).map_err(err)
-    }
-
-    pub(crate) fn upload(&self, host: Tensor) -> Result<EagerTensor, StageError> {
-        let mut engine = self.engine.lock().map_err(err)?;
-        self.ctx
-            .with_eager_session(&mut ***engine, |session| session.constant_from(host))
-            .map_err(err)
-    }
-
-    pub(crate) fn upload_real(
-        &self,
-        shape: Vec<usize>,
-        data: Vec<f64>,
-    ) -> Result<EagerTensor, StageError> {
-        // Column-major on purpose: every buffer in this module is column-major.
-        self.upload(Tensor::from_vec_col_major(shape, data).map_err(err)?)
-    }
-
-    /// Copy a host-resident result out of the eager runtime (one copy, read through the
-    /// retained value; the CPU engine produces compact host results).
-    pub(crate) fn download_vec<T: TensorScalar>(
-        &self,
-        t: &EagerTensor,
-    ) -> Result<Vec<T>, StageError> {
-        let value = t.value().map_err(err)?;
-        Ok(value.as_slice::<T>().map_err(err)?.to_vec())
-    }
-
-    pub(crate) fn download_f64(&self, t: &EagerTensor) -> Result<Vec<f64>, StageError> {
-        self.download_vec::<f64>(t)
-    }
 }
 
 /// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage locks the held
@@ -883,7 +881,9 @@ impl TenferroSr {
         f: impl FnOnce(&mut dyn Engine) -> tenferro_tensor::Result<T>,
     ) -> Result<T, StageError> {
         let mut engine = self.engine.lock().map_err(err)?;
-        f(&mut ***engine).map_err(err)
+        let result = f(&mut ***engine).map_err(err);
+        crate::engine_resource::clear_upper_vector_state();
+        result
     }
 }
 
@@ -989,50 +989,7 @@ impl SrStages for TenferroSr {
         s: &mut [f64],
         g: &mut [f64],
     ) -> Result<(), StageError> {
-        let n = input.map.len();
-        // Gather the active block, the means and the energy derivatives (index tables are
-        // small host data; the gather is the only non-tensor step).
-        let mut oo_sub = vec![0.0; n * n];
-        let mut mean = vec![0.0; n];
-        let mut ho_sub = vec![0.0; n];
-        for (sj, &pj) in input.map.iter().enumerate() {
-            for (si, &pi) in input.map.iter().enumerate() {
-                oo_sub[si + sj * n] = input
-                    .oo
-                    .at((pi + input.offset) * input.ld + pj + input.offset);
-            }
-            mean[sj] = input.oo.at(pj + input.offset);
-            ho_sub[sj] = input.ho.at(pj + input.offset);
-        }
-        // Scalars enter as constant vectors: tenferro never broadcasts a host scalar implicitly.
-        let ho0 = vec![input.ho.at(0); n];
-        let coef = vec![-2.0 * input.step_dt; n];
-        let (square, column, row, vector) = ([n, n], [n, 1], [1, n], [n]);
-        self.exec(|engine| {
-            let oo = TypedTensorView::from_col_major(&square, &oo_sub)?;
-            // m m^T as [n,1] x [1,n] contracting the unit axis: one exact product per entry.
-            let m_col = TypedTensorView::from_col_major(&column, &mean)?;
-            let m_row = TypedTensorView::from_col_major(&row, &mean)?;
-            let outer = m_col.dot_general(&m_row, dot(1, 0), engine)?;
-            let s_t = oo.sub(&outer, engine)?;
-            // g = -2 dt (ho - ho_0 m); each elementwise step is one correctly rounded IEEE
-            // operation in the same order as the C expression.
-            let m = TypedTensorView::from_col_major(&vector, &mean)?;
-            let ho = TypedTensorView::from_col_major(&vector, &ho_sub)?;
-            let product = m.mul(&TypedTensorView::from_col_major(&vector, &ho0)?, engine)?;
-            let diff = ho.sub(&product, engine)?;
-            let g_t = diff.mul(&TypedTensorView::from_col_major(&vector, &coef)?, engine)?;
-            s[..n * n].copy_from_slice(s_t.host_data()?);
-            g[..n].copy_from_slice(g_t.host_data()?);
-            Ok(())
-        })?;
-        // Diagonal regularization as in C: the diagonal of `oo - m m^T` times `1.0 + sta_del`.
-        // The off-diagonal factor is exactly 1, so only the diagonal is multiplied; this is the
-        // same single IEEE product per diagonal entry as the former weight-matrix `mul`.
-        let diag_weight = 1.0 + input.sta_del;
-        for i in 0..n {
-            s[i + i * n] *= diag_weight;
-        }
+        assemble_s_g_c_order(input, s, g);
         Ok(())
     }
 
@@ -1099,18 +1056,21 @@ impl SrStages for TenferroSr {
             });
             self.stats.cg_uploads += 1;
         }
-        let column = [m.components, 1];
+        let vector = [m.components];
         let op = &self.cg.as_ref().expect("operand just cached").tensor;
         let mut engine = self.engine.lock().map_err(err)?;
         let engine: &mut dyn Engine = &mut ***engine;
         let product = (|| {
-            let xt = TypedTensorView::from_col_major(&column, &x[..m.components])?;
-            // y = O^T x -> [cols, 1]; z = O y -> [components, 1]: one engine borrow per product.
-            let y = op.dot_general(&xt, dot(0, 0), engine)?;
+            let xt = TypedTensorView::from_col_major(&vector, &x[..m.components])?;
+            // y = x^T O -> [cols]; z = O y -> [components]: one engine borrow per product.
+            // tenferro 0.13 runs `O^T x` (contracting the leading axis of the matrix operand)
+            // 2-3x slower than the same product with the vector first (issue #753).
+            let y = xt.dot_general(op, dot(0, 0), engine)?;
             let zt = op.dot_general(&y, dot(1, 0), engine)?;
             z.copy_from_slice(zt.host_data()?);
             Ok::<_, tenferro_tensor::Error>(())
         })();
+        crate::engine_resource::clear_upper_vector_state();
         product.map_err(err)
     }
 }

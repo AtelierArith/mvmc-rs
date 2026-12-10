@@ -29,7 +29,6 @@
 //! There is no silent fallback: unsupported dtypes or shapes are typed errors.
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::hash::Hasher;
 use std::sync::Arc;
 
@@ -37,16 +36,13 @@ use num_complex::Complex64;
 use pfapack::{utu2inv_complex, utu2pfa_complex, zsktf2, PivotIndex1Based, SqMat};
 use tenferro_cpu::CpuEngine;
 use tenferro_runtime::extension::{
-    apply, define_extension_runtime, ExtensionAliasDeclaration, ExtensionEffectDeclaration,
+    define_extension_runtime, ExtensionAliasDeclaration, ExtensionEffectDeclaration,
     ExtensionExecutionContext, ExtensionOp, ExtensionShapeContext,
 };
-use tenferro_runtime::{
-    DType, EngineId, ExecutionEngine, GraphCompiler, Prepared, Runtime, SymDim, Tensor,
-    TraceContext,
-};
-use tenferro_tensor::{Engine, TensorRead, TensorView};
+use tenferro_runtime::{DType, EngineId, SymDim, Tensor};
+use tenferro_tensor::{Engine, TensorRead};
 
-use crate::stage_backend::{PfInvBatch, PfaffianStages, PlaneOutcome, StageError};
+use crate::stage_backend::{PfBatch, PfInvBatch, PfaffianStages, PlaneOutcome, StageError};
 
 /// Operation family shared by every executor of [`PfaffianInverseOp`].
 pub const FAMILY: &str = "mvmc.pfaffian-inverse.v1";
@@ -274,61 +270,33 @@ fn stage_error(error: impl std::fmt::Display) -> StageError {
 /// Counters of one [`TenferroPfaffian`] stage.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TenferroPfaffianStats {
-    /// Batched stage calls that ran the program.
+    /// Batched stage calls with at least one plane.
     pub calls: u64,
     /// Planes evaluated by those calls.
     pub planes: u64,
-    /// Programs compiled and prepared (one per distinct `(n, planes)` shape).
-    pub prepared: u64,
 }
 
-/// [`PfaffianStages`] through a prepared tenferro program of [`PfaffianInverseOp`].
+/// [`PfaffianStages`] behind `MVMC_RS_MEASURE_PF_BACKEND=tenferro`, with the operation contract
+/// of [`PfaffianInverseOp`] (module docs).
 ///
-/// The stage owns a serial `CpuEngine` and a `Runtime` with the CPU executor installed. The
-/// engine only dispatches the program; the plane loop runs on the inner Rayon pool, so the
-/// stage reserves no tenferro worker team.
+/// The stage runs the operation's CPU kernel directly on the caller's planes (issue #753): no
+/// program is compiled or prepared per `(n, planes)` shape, no default input leaf is kept, and
+/// the in-place batch writes each inverse over its input plane without a copy. tenferro 0.13
+/// has no Pfaffian, so the extension program added only compile cost and copies around the
+/// same PfaPack sequence. [`PfaffianInverseOp`] stays defined for `mvmc-gpu`.
+#[derive(Debug, Default)]
 pub struct TenferroPfaffian {
-    runtime: Runtime,
-    engine: CpuEngine,
-    prepared: HashMap<(usize, usize), Prepared>,
     stats: TenferroPfaffianStats,
 }
 
-impl std::fmt::Debug for TenferroPfaffian {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TenferroPfaffian")
-            .field("prepared_shapes", &self.prepared.len())
-            .field("stats", &self.stats)
-            .finish()
-    }
-}
-
 impl TenferroPfaffian {
-    /// Build the runtime, register its CPU engine and install the executor.
+    /// The stage (no runtime or engine to build).
     ///
     /// # Errors
     ///
-    /// [`StageError::Failed`] when tenferro rejects the configuration.
+    /// None today; the signature matches the other stage constructors.
     pub fn new_cpu() -> Result<Self, StageError> {
-        let engine = CpuEngine::serial();
-        let engine_id = tenferro_cpu::runtime_engine_id().map_err(stage_error)?;
-        let mut builder = Runtime::builder();
-        builder
-            .register_engine(
-                tenferro_cpu::runtime_engine_registration_with_id(&engine, engine_id.clone())
-                    .map_err(stage_error)?,
-            )
-            .map_err(stage_error)?;
-        builder
-            .install_extension_module(cpu_extension_module(engine_id).map_err(stage_error)?)
-            .map_err(stage_error)?;
-        let runtime = builder.build().map_err(stage_error)?;
-        Ok(Self {
-            runtime,
-            engine,
-            prepared: HashMap::new(),
-            stats: TenferroPfaffianStats::default(),
-        })
+        Ok(Self::default())
     }
 
     /// Counters since construction.
@@ -336,31 +304,22 @@ impl TenferroPfaffian {
         self.stats
     }
 
-    fn prepared_for(&mut self, n: usize, planes: usize) -> Result<&Prepared, StageError> {
-        if !self.prepared.contains_key(&(n, planes)) {
-            let shape = [n, n, planes, 1];
-            // `GraphCompiler::compile_many` (the multi-output entry) needs every input to carry
-            // a default tensor, so the input is a zero leaf of the exact shape. Each run binds
-            // the caller's planes in its place (`Runtime::run` inputs); the default is never
-            // read. It is retained with the prepared program (one plane batch per shape).
-            let leaf = Tensor::from_vec_col_major(shape.to_vec(), vec![0.0_f64; n * n * planes])
-                .map_err(stage_error)?;
-            let input = TraceContext::new()
-                .from_tensor_concrete_shape(leaf)
-                .map_err(stage_error)?;
-            let outputs = apply(Arc::new(PfaffianInverseOp), &[&input]).map_err(stage_error)?;
-            let mut compiler = GraphCompiler::new();
-            let program = compiler
-                .compile_many(&[&outputs[0], &outputs[1], &outputs[2]])
-                .map_err(stage_error)?;
-            let prepared = self
-                .runtime
-                .prepare(&program, &[], &[self.engine.target()])
-                .map_err(stage_error)?;
-            self.prepared.insert((n, planes), prepared);
-            self.stats.prepared += 1;
+    fn validate(len: usize, n: usize, planes: usize) -> Result<(), StageError> {
+        let expected = n
+            .checked_mul(n)
+            .and_then(|nn| nn.checked_mul(planes))
+            .ok_or_else(|| stage_error("n*n*planes overflows"))?;
+        if len != expected {
+            return Err(stage_error(format!(
+                "buffer length {len} != n*n*planes = {expected}"
+            )));
         }
-        Ok(&self.prepared[&(n, planes)])
+        if n < 2 || !n.is_multiple_of(2) {
+            return Err(StageError::Unsupported(format!(
+                "tenferro Pfaffian needs an even matrix side >= 2, got {n}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -370,7 +329,7 @@ impl PfaffianStages for TenferroPfaffian {
     }
 
     fn provider(&self) -> String {
-        format!("tenferro-runtime prepared {FAMILY} extension (pfapack C order, CpuEngine)")
+        format!("{FAMILY} CPU kernel in place (pfapack C order)")
     }
 
     fn pfaffian_inverse_batch(
@@ -379,63 +338,38 @@ impl PfaffianStages for TenferroPfaffian {
         n: usize,
         planes: usize,
     ) -> Result<PfInvBatch, StageError> {
-        let expected = n
-            .checked_mul(n)
-            .and_then(|nn| nn.checked_mul(planes))
-            .ok_or_else(|| stage_error("n*n*planes overflows"))?;
-        if x.len() != expected {
-            return Err(stage_error(format!(
-                "buffer length {} != n*n*planes = {expected}",
-                x.len()
-            )));
-        }
-        if n < 2 || !n.is_multiple_of(2) {
-            return Err(StageError::Unsupported(format!(
-                "tenferro Pfaffian needs an even matrix side >= 2, got {n}"
-            )));
-        }
+        Self::validate(x.len(), n, planes)?;
+        let mut inv = x.to_vec();
+        let out = self
+            .pfaffian_inverse_batch_in_place(&mut inv, n, planes)?
+            .expect("the tenferro Pfaffian stage implements the in-place batch");
+        Ok(PfInvBatch {
+            pf: out.pf,
+            inv,
+            outcome: out.outcome,
+        })
+    }
+
+    fn pfaffian_inverse_batch_in_place(
+        &mut self,
+        x: &mut [f64],
+        n: usize,
+        planes: usize,
+    ) -> Result<Option<PfBatch>, StageError> {
+        Self::validate(x.len(), n, planes)?;
         if planes == 0 {
-            return Ok(PfInvBatch {
+            return Ok(Some(PfBatch {
                 pf: Vec::new(),
-                inv: Vec::new(),
                 outcome: Vec::new(),
-            });
+            }));
         }
-        self.prepared_for(n, planes)?;
-        let prepared = &self.prepared[&(n, planes)];
-        let shape = [n, n, planes, 1];
-        let view = TensorView::f64(&shape, x).map_err(stage_error)?;
-        let engine: &mut dyn ExecutionEngine = &mut self.engine;
-        let outputs = self
-            .runtime
-            .run(
-                &mut [&mut *engine],
-                prepared,
-                &[TensorRead::from_view(view)],
-            )
-            .map_err(stage_error)?;
-        let mut tensors = Vec::with_capacity(3);
-        for output in outputs {
-            tensors.push(output.into_tensor(&mut *engine).map_err(stage_error)?);
-        }
-        let [pf, inv, status] = <[Tensor; 3]>::try_from(tensors)
-            .map_err(|t| stage_error(format!("expected 3 outputs, got {}", t.len())))?;
-        let (_, pf) = pf
-            .into_vec_col_major::<f64>()
-            .map_err(|e| stage_error(format!("{e:?}")))?;
-        let (_, inv) = inv
-            .into_vec_col_major::<f64>()
-            .map_err(|e| stage_error(format!("{e:?}")))?;
-        let outcome = status
-            .as_slice::<i32>()
-            .map_err(stage_error)?
-            .iter()
-            .copied()
-            .map(outcome_from_code)
-            .collect();
+        let out = crate::stage_backend::c_order_pfaffian_in_place(x, n, planes)?;
+        // The operation contract zero-fills every failed plane (the C-order stage keeps the
+        // computed inverse of a non-finite plane).
+        encode_status(&out.outcome, x, n);
         self.stats.calls += 1;
         self.stats.planes += planes as u64;
-        Ok(PfInvBatch { pf, inv, outcome })
+        Ok(Some(out))
     }
 }
 
@@ -469,7 +403,7 @@ mod tests {
         x
     }
 
-    /// Bound of one compared value: the tenferro executor runs the C-order PfaPack sequence
+    /// Bound of one compared value: the stage runs the C-order PfaPack sequence
     /// itself (same scalar operation order), so no roundoff difference is expected; allow two
     /// ulps of the plane's largest reference magnitude so the check does not rely on bitwise
     /// equality of computed floating-point values (#190).
@@ -512,23 +446,24 @@ mod tests {
     }
 
     #[test]
-    fn prepared_program_is_reused_per_shape() {
+    fn in_place_batch_matches_the_copying_batch_and_counts_planes() {
         let mut stage = TenferroPfaffian::new_cpu().unwrap();
         let x = skew_planes(6, 2, 7);
-        for _ in 0..3 {
-            stage.pfaffian_inverse_batch(&x, 6, 2).unwrap();
-        }
-        // The reused program reads each run's input, not the default tensor it was built with.
-        let other = skew_planes(6, 2, 8);
-        let want = COrderPfaffian.pfaffian_inverse_batch(&other, 6, 2).unwrap();
-        let got = stage.pfaffian_inverse_batch(&other, 6, 2).unwrap();
-        assert_close("reused pf", &got.pf, &want.pf);
-        assert_close("reused inv", &got.inv, &want.inv);
+        let want = stage.pfaffian_inverse_batch(&x, 6, 2).unwrap();
+        let mut planes = x.clone();
+        let got = stage
+            .pfaffian_inverse_batch_in_place(&mut planes, 6, 2)
+            .unwrap()
+            .expect("in-place batch is implemented");
+        // Same kernel on the same input: identical by construction, compared with the
+        // C-order bound anyway.
+        assert_eq!(got.outcome, want.outcome);
+        assert_close("in-place pf", &got.pf, &want.pf);
+        assert_close("in-place inv", &planes, &want.inv);
         stage.pfaffian_inverse_batch(&x[..36], 6, 1).unwrap();
         let stats = stage.stats();
-        assert_eq!(stats.prepared, 2);
-        assert_eq!(stats.calls, 5);
-        assert_eq!(stats.planes, 9);
+        assert_eq!(stats.calls, 3);
+        assert_eq!(stats.planes, 5);
     }
 
     #[test]

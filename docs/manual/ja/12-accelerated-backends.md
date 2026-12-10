@@ -39,7 +39,7 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
   -E 'binary(multichain) | binary(multiwalker_sr_435) | binary(stage_backend_437) | binary(sr_backend_421)'
 ```
 
-実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
+実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します（プロセス内で最初にそうなったときに警告を表示します）。tenferro CPU Engine の幅は `MVMC_RS_TENFERRO_THREADS`、`RAYON_NUM_THREADS` の順に決まり、どちらも未設定なら利用可能な CPU 数を同一ノードの MPI ランク数で割った値（最低 1、`MVMC_RS_MPI_CPUS_PER_RANK` 使用時は各ランクに割り当てた CPU 数）です。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
 
 ### 実験的な Linux MPI CPU 割当
 
@@ -91,7 +91,7 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 | 値 | バックエンド | 備考 |
 |-------|---------|-------|
 | 未設定、空、`c`、`c-order`、`corder`、`default` | C 順序 CPU(`COrderSr` + `COrderPfaffian` + `COrderMeasurement`) | デフォルトであり整合性のオラクル。従来のインラインコードとバイト単位で同一 |
-| `tenferro`、`tenferro-cpu` | CPU 上の tenferro eager 演算(`cpu-faer`)。Pfaffian スロットは PfaPack 拡張演算の準備済み tenferro プログラム(`TenferroPfaffian`、#613) | 実現性確認用の経路: 1 スレッドでは OpenBLAS/LAPACK より 1.1〜4 倍**遅い**(SYRK の代わりに faer の GEMM、ステージごとのテンソル生成と読み出し) |
+| `tenferro`、`tenferro-cpu` | CPU Engine 上の tenferro 直接 API(借用ビュー、ステージごとに Engine を 1 回借用)。Pfaffian スロットは PfaPack 拡張演算の CPU カーネルをその場で実行(`TenferroPfaffian`、#613、#753) | 1 スレッドで OpenBLAS/LAPACK 比: Gram 0.8〜1.1 倍、Cholesky は高速、S,g 組立は同等、CG matvec 1.04〜1.27 倍(`benchmark/tenferro_sr_direct/README.md`) |
 
 `MVMC_RS_MEASURE_PF_BACKEND` はさらに `calc-m-all`(デフォルト、サンプルごとの C 順序カーネル)を、`MVMC_RS_MEASURE_BACKEND` はさらに `direct`/`inline`(インラインの C 順序呼び出し)を受け付けます。
 
@@ -173,7 +173,7 @@ CG はステップごとには**比較しません**。サンプリングされ�
 
 ## 12.8 既知の制限
 
-- **tenferro ステージ**は実数・複素の SR と、実数・非 FSZ の測定ステージ B(RBM と二体 Green 項を除く)を扱います。上流の tenferro には歪対称分解がないため、tenferro の測定 Pfaffian 生成元は純 Rust の PfaPack カーネルを tenferro 拡張演算として登録したものです(`mvmc_core::tenferro_pfaffian`)。テンソルプログラム、その準備と実行は tenferro、分解は C 順序の PfaPack 計算列です(#613)。設計が記録しているその他の上流の欠落(決定性の契約なし、argmax なし、`Tensor` が `Clone` でない、`Module` が `Send` でない)は設計 4.7 と 11.5 を参照してください。
+- **tenferro ステージ**は実数・複素の SR と、実数・非 FSZ の測定ステージ B(RBM と二体 Green 項を除く)を扱います。上流の tenferro には歪対称分解がないため、tenferro の測定 Pfaffian 生成元は純 Rust の PfaPack カーネルを tenferro 拡張演算として登録したものです(`mvmc_core::tenferro_pfaffian`)。#753 以降、測定ステージはこの拡張演算の CPU カーネルを呼び出し側のプレーン上で直接実行し、形状ごとのプログラムのコンパイルは行いません。分解は C 順序の PfaPack 計算列です(#613)。設計が記録しているその他の上流の欠落(決定性の契約なし、argmax なし、`Tensor` が `Clone` でない、`Module` が `Send` でない)は設計 4.7 と 11.5 を参照してください。
 - **常駐 GPU ランナー**が受け付けるのは、有限な実数パラメータの実数通常軌道、Gutzwiller/Jastrow、DH2/DH4 と実数 RBM 因子、`NExUpdatePath` 0-2 の局所スピン、直接 SR または CG SR(`NSRCG`。PhysCal では無視)、実数の OptTrans 重み(`OptTrans` 定義で有効になり、Opt では最適化される)、逐次実行、`2 Ne <= 1024`(PhysCal はさらに `NLanczosMode = 0`)です。それ以外はデバイス上の作業の前に拒否されます(`gpu/mvmc-gpu-cuda/src/opt/model.rs`)。設計上、C/SFMT の軌道は再現しません。
 - **RTX 3060 の FP64。** 記録された GPU の測定値は、FP64 が FP32 の 1/64 のカードによるものです。データセンター向け GPU では比率が変わると見込まれます。
 - **CI に GPU なし。** CUDA ゲートはセルフホストランナー上のオプションです。設計文書の GPU の数値はローカル実行によるものです。
