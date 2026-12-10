@@ -1,0 +1,18 @@
+[package]
+name = "pfaffian-rebuild-remeasure"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pfapack = { path = "../../../crates/pfapack", features = ["faer-backend", "blas-backend"] }
+colmat = { version = "=0.34.0", default-features = false, features = ["std", "linalg"] }
+dyn-stack = "0.13.2"
+num-complex = "0.4"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+# Standalone: not a member of the mvmc-rs workspace.
+[workspace]

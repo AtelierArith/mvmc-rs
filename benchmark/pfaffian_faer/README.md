@@ -54,6 +54,12 @@ the slower Pfaffian-plus-independent-LU experiment below.
 
 ## Historical exploratory probes
 
+> Re-measured on 2026-12-10 (#773): see [remeasure-20261210/README.md](remeasure-20261210/README.md).
+> On that host (AMD Ryzen 9 9955HX, colmat 0.34.0), Pfaffian plus an independent LU is faster
+> than PfaPack for real n >= 128 (1.10-1.56x), so the "real rebuilds remain slower" reading
+> below holds only for n <= 64 there. The shared factorization remains 1.20-1.41x (real) and
+> 1.40-1.66x (complex) faster than Pfaffian plus LU.
+
 The following sections retain earlier experiments and their limitations.
 CPU: Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1
 (`58cf8f9c3`, LLVM 23.1.1), system OpenBLAS 0.3.26. GPU: RTX 3060 sm_86,
