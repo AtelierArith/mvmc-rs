@@ -3353,7 +3353,6 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let n_rbm = data.count_rbm_parameters();
     let n_orb_total = n_slater(data);
     let pool = crate::state::ThreadedPfaPackWorkspace::new(n_size, 1);
-    let mut slater_derivative_scratch = crate::slater_derivative::SlaterDerivativeScratch::new();
 
     timer.stop_diag(941, diag);
     timer.stop_diag(940, diag);
@@ -3386,23 +3385,20 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         }
     };
     let pfaffian_batched = pfaffian_stage.is_some();
-    // Stage B consumer (issue #519): the inline C-order kernels by default, or the tenferro
-    // measurement stage of the shared backend. The stage covers every input: tensor
-    // contractions for the real, non-FSZ CalH1 fast path and Slater fold, the C-order kernels
-    // for the remaining components (two-body terms, RBM, complex, FSZ; issue #778).
-    let measure_stage = match crate::measurement_batch::selected_measurement_consumer() {
-        crate::measurement_batch::MeasurementConsumer::Direct => false,
-        crate::measurement_batch::MeasurementConsumer::Tenferro => true,
-    };
-    let batch_size = if pfaffian_batched && !measure_stage {
+    // Stage B (issues #519, #778): the tenferro measurement stage is the only consumer. It
+    // covers every input: tensor contractions for the real, non-FSZ CalH1 fast path and Slater
+    // fold, the C-order kernels for the remaining components (two-body terms, RBM, complex,
+    // FSZ). Each measurement owns its stage (like the Pfaffian stage above), so concurrent
+    // walkers never serialize on a shared backend.
+    let mut measurement = crate::measurement_backend::TenferroMeasurement::new_cpu();
+    let batch_size = if pfaffian_batched {
         crate::measurement_batch::resolve_host_batch_size(samples.len(), n_qp_full)
     } else {
         crate::measurement_batch::resolve_batch_size(samples.len())
     };
     batch.configure(n_size, n_qp_full, batch_size, all_complex);
     let slater_offset_stage_b = 2 * (1 + n_proj + if use_fsz { 0 } else { n_rbm });
-    let slater_len_stage_b = if measure_stage
-        && data.modpara.vmc_calc_mode == 0
+    let slater_len_stage_b = if data.modpara.vmc_calc_mode == 0
         && n_orb_total > 0
         && slater_offset_stage_b < state.sr_opt.sr_opt_o.len()
     {
@@ -3533,9 +3529,6 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 }
             }
             // ---- stage B: per-sample consumers, in sample order -------------------------------
-            // One backend handle per chunk for the routed measurement stage (issue #519);
-            // `None` keeps the inline C-order calls for this chunk.
-            let mut measure_handle = measure_stage.then(crate::stage_backend::acquire);
             for (slot, &sample) in chunk.iter().enumerate() {
                 if batch.status[slot] != SlotStatus::Ready {
                     // develop vmccal.c:428-432: a failed refactor skips the sample.
@@ -3649,11 +3642,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.stop_diag(940, diag);
                 timer.start(41);
                 let mut slater_diff_buf: Option<Vec<Complex64>> = None;
-                let e = if let Some(handle) = measure_handle.as_mut() {
-                    // Routed through the selected backend's measurement stage (issue #519).
-                    // The Slater derivative is computed here with the local energy and its
-                    // block is stored below, at the same point in the sample order as the
-                    // inline call.
+                // The Slater derivative is computed here with the local energy and its
+                // block is stored below, at the same point in the sample order.
+                let e = {
                     let mut input = crate::stage_backend::MeasurementInput {
                         data,
                         state,
@@ -3664,43 +3655,17 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         ele_proj_cnt: &ele_proj_cnt,
                         ele_spn: &ele_spn,
                     };
-                    let out = handle
-                        .backend()
-                        .measurement()
-                        .measure_sample(&mut input, slater_len_stage_b, timer)
-                        .unwrap_or_else(|error| {
-                            panic!(
-                                "{}: measurement stage failed: {error}",
-                                crate::measurement_batch::MEASURE_CONSUMER_VARIABLE
-                            )
-                        });
+                    let out = crate::stage_backend::MeasurementStages::measure_sample(
+                        &mut measurement,
+                        &mut input,
+                        slater_len_stage_b,
+                        timer,
+                    )
+                    .unwrap_or_else(|error| panic!("measurement stage failed: {error}"));
                     if !out.slater_diff.is_empty() {
                         slater_diff_buf = Some(out.slater_diff);
                     }
                     out.local_energy
-                } else if use_fsz {
-                    crate::observables::calculate_local_energy_fsz_timed(
-                        ip,
-                        data,
-                        state,
-                        ele_idx,
-                        &ele_cfg,
-                        &ele_num,
-                        &ele_proj_cnt,
-                        &ele_spn,
-                        timer,
-                    )
-                } else {
-                    crate::observables::calculate_local_energy_timed(
-                        ip,
-                        data,
-                        state,
-                        ele_idx,
-                        &ele_cfg,
-                        &ele_num,
-                        &ele_proj_cnt,
-                        timer,
-                    )
                 };
                 timer.stop(41);
                 // Julia rejects the sum, including overflow of otherwise finite parts.
@@ -3891,33 +3856,11 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                             (2 * n_orb_total).min(state.sr_opt.sr_opt_o.len() - slater_offset);
                         let slater_o =
                             &mut state.sr_opt.sr_opt_o[slater_offset..slater_offset + n_copy];
-                        if let Some(buffer) = slater_diff_buf.take() {
-                            // Computed by the routed measurement stage with the local energy.
-                            slater_o.copy_from_slice(&buffer);
-                        } else if use_fsz {
-                            crate::slater_derivative::slater_elm_diff_fsz_with_scratch(
-                                slater_o,
-                                ip,
-                                ele_idx,
-                                &ele_spn,
-                                data,
-                                &state.slater_matrix,
-                                &mut slater_derivative_scratch,
-                            );
-                        } else {
-                            timer.start_diag(930, timer.diagnostics.slater);
-                            crate::slater_derivative::slater_elm_diff_with_scratch_timed(
-                                slater_o,
-                                ip,
-                                ele_idx,
-                                data,
-                                &state.slater_matrix,
-                                !all_complex,
-                                &mut slater_derivative_scratch,
-                                timer,
-                            );
-                            timer.stop_diag(930, timer.diagnostics.slater);
-                        }
+                        // Computed by the measurement stage with the local energy.
+                        let buffer = slater_diff_buf
+                            .take()
+                            .expect("the measurement stage returns the Slater derivative block");
+                        slater_o.copy_from_slice(&buffer);
                         timer.stop(42);
                     }
                     let n_opt = data.count_opt_trans_parameters();
@@ -3994,7 +3937,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
             }
         }
     };
-    if !all_complex && !use_fsz && !measure_stage {
+    if !all_complex && !use_fsz {
         // Batched stage A owns sample/QP planes, not just a single sample's
         // QP width. Retain its workers for the following host consumers too.
         // Device/tenferro consumers keep their own execution lifecycle.
@@ -4712,23 +4655,40 @@ mod callback_tests {
                 assert!(timer.elapsed_ns[id] > 0, "{case}: missing timer {id}");
             }
             if case == "hubbard_chain_real" {
-                // Serial real Transfer runs Julia's CalH1 fast path (#207): prep, term loop,
-                // combine, direct projection ratio and the fused PfM2+IP kernel.
-                for id in [32, 60, 61, 62, 63, 925, 926, 929, 935, 936] {
+                // Serial real Transfer in the sampler runs Julia's CalH1 fast path (#207): prep,
+                // term loop, combine, direct projection ratio and the fused PfM2+IP kernel.
+                for id in [32, 60, 61, 62, 63] {
                     assert!(timer.elapsed_ns[id] > 0, "{case}: missing timer {id}");
                 }
                 assert_eq!(timer.elapsed_ns[33], 0);
+                // The measurement evaluates this transfer energy as the stage's tensor
+                // contraction, not the C-order CalH1 kernel and its sub-diagnostics (#778).
+                for id in [925, 926, 929, 935, 936] {
+                    assert_eq!(
+                        timer.elapsed_ns[id], 0,
+                        "{case}: C-order CalH1 diagnostic {id}"
+                    );
+                }
             } else {
                 for id in [33, 65, 66, 67, 68] {
                     assert!(timer.elapsed_ns[id] > 0, "{case}: missing timer {id}");
                 }
             }
             if case != "heisenberg_chain_fsz" {
-                for id in [
-                    930, 931, 932, 933, 934, 940, 941, 942, 943, 944, 945, 946, 948,
-                ] {
+                for id in [930, 940, 941, 942, 943, 944, 945, 946, 948] {
                     assert!(timer.elapsed_ns[id] > 0, "{case}: missing diag {id}");
                 }
+            }
+            // Slater-derivative sub-diagnostics 931-934 belong to the C-order kernel, which the
+            // measurement stage runs only outside its tensor class (here the complex case);
+            // the real cases fold the derivative as a tensor contraction (#778).
+            let c_order_slater = case == "heisenberg_chain_cmp";
+            for id in [931, 932, 933, 934] {
+                assert_eq!(
+                    timer.elapsed_ns[id] > 0,
+                    c_order_slater,
+                    "{case}: Slater sub-diagnostic {id}"
+                );
             }
             if case == "heisenberg_chain_fsz" {
                 for id in [

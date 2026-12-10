@@ -47,35 +47,6 @@ fn run_env(inputs: &Path, out: &Path, measure: Option<&str>) -> Output {
 }
 
 #[test]
-fn removed_cuda_measurement_consumer_is_a_usage_error_before_io() {
-    let (root, inputs) = setup("consumer-cuda");
-    let out = root.join("out");
-    let output = Command::new(env!("CARGO_BIN_EXE_mvmc"))
-        .arg(inputs.join("namelist.def"))
-        .arg("--out-dir")
-        .arg(&out)
-        .args(["--nsteps", "2", "--nsmp", "1"])
-        .env_remove("MVMC_RS_MEASURE_PF_BACKEND")
-        .env("MVMC_RS_MEASURE_BACKEND", "cuda")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.starts_with("error: "), "stderr: {stderr}");
-    assert!(
-        stderr.contains("MVMC_RS_MEASURE_BACKEND"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("not one of direct, tenferro"),
-        "stderr: {stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
-    assert!(!out.exists());
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
 fn optimization_runs_on_the_tenferro_sr_backend() {
     let (root, inputs) = setup("tenferro");
     let out = root.join("out");
@@ -129,7 +100,6 @@ fn run_measure(inputs: &Path, out: &Path, measure: Option<&str>, physcal: Option
     cmd.arg(inputs.join("namelist.def"))
         .arg("--out-dir")
         .arg(out)
-        .env_remove("MVMC_RS_MEASURE_BACKEND")
         .env("OPENBLAS_NUM_THREADS", "1");
     match physcal {
         Some(parameters) => cmd.arg("--physcal").arg(parameters),

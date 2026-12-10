@@ -1,5 +1,9 @@
 # tenferro measurement stages on the direct API (issue #753)
 
+> **Frozen (#778).** `MVMC_RS_MEASURE_BACKEND` was removed: the tenferro measurement stage is
+> now the only measurement, and the variable is ignored. `run.sh` reproduces these results
+> only at the recorded revisions.
+
 Before/after timing of the two tenferro measurement stages:
 
 - `pf-tenferro`: `MVMC_RS_MEASURE_PF_BACKEND=tenferro` (measurement Pfaffian batch). Before: one

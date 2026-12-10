@@ -17,9 +17,9 @@ The legacy C-order/SFMT GPU route (`MVMC_RS_SR_BACKEND`/`MVMC_RS_MEASURE_PF_BACK
 
 | Component | Where | What it does | Used by a normal `mvmc` run? |
 |-----------|-------|--------------|------------------------------|
-| Unified stage backend | `crates/mvmc-core/src/stage_backend.rs`, `sr_backend.rs` (#421, #437) | one `StageBackend` object composing `SrStages` (Gram, S/g assembly, Cholesky solve, CG product), `PfaffianStages` and `MeasurementStages` | SR always; the measurement stages through `MVMC_RS_MEASURE_PF_BACKEND`, `MVMC_RS_MEASURE_BACKEND` |
+| Unified stage backend | `crates/mvmc-core/src/stage_backend.rs`, `sr_backend.rs` (#421, #437) | one `StageBackend` object composing `SrStages` (Gram, S/g assembly, Cholesky solve, CG product), `PfaffianStages` and `MeasurementStages` | SR and measurement stage B always (#775, #778); the batched measurement Pfaffian through `MVMC_RS_MEASURE_PF_BACKEND` |
 | SR through tenferro | `TenferroSr` in `sr_backend.rs` (#421) | the SR stages as tenferro `dot_general`/`cholesky`/`triangular_solve` on the CPU (`cpu-faer`) | yes: the only production SR (#775) |
-| Measurement stage B through tenferro | `TenferroMeasurement` in `measurement_backend.rs` (#518) | local energy ratio tables and Slater derivative as tensor contractions (real, non-FSZ fast path); every other input runs the C-order kernels inside the stage (#778) | yes: `MVMC_RS_MEASURE_BACKEND=tenferro` |
+| Measurement stage B through tenferro | `TenferroMeasurement` in `measurement_backend.rs` (#518) | local energy ratio tables and Slater derivative as tensor contractions (real, non-FSZ fast path); every other input runs the C-order kernels inside the stage (#778) | always: the only measurement since #778 |
 | Batched Pfaffian and inverse | `crates/mvmc-gpu` (#423) | CPU variants, tenferro-native and `ExtensionOp` batched Pfaffian/inverse of `[n,n,NQP,B]` planes | no: library and harness |
 | Validation harness | `crates/mvmc-core/src/accel_validation.rs` (#424) | teacher-forced replay, decision-flip detector, repeatability, benchmark metadata | test tool |
 | Sample-batched measurement | `crates/mvmc-core/src/measurement_batch.rs` (#422) | CPU reordering of independent per-sample work; `MVMC_RS_MEASURE_BATCH` | yes, always (output independent of the batch size) |
@@ -89,12 +89,13 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **SR has no selector.** Production SR always runs on the tenferro CPU engine (`TenferroSr`, issue #775): the Gram product (`finalize_oo_store_real` and the complex finalizer, `observables.rs`), S/g assembly and the Cholesky solve (`sr.rs`), and the CG product (`sr_cg.rs`). The former C-order implementation (BLAS `dgemm`/`dgemv`, LAPACK `dpotrf`/`dpotrs`, the sequential complex Gram sum) is a test reference only (`crates/mvmc-core/tests/support/c_order_sr.rs`); `MVMC_RS_SR_BACKEND` is no longer read. A failed factorization still follows C's DPOSV contract: no substitution, and LAPACK's INFO (the order of the first leading minor that is not positive definite) in the SR record. The sampler always uses the C-order kernels.
 
-`MVMC_RS_MEASURE_PF_BACKEND` and `MVMC_RS_MEASURE_BACKEND` ([8.5](08-running.md#85-environment-variables)) choose the measurement stage A Pfaffian source and the stage B consumer. They are parsed by `parse_measurement_pfaffian` and `parse_measurement_consumer` (`crates/mvmc-core/src/measurement_batch.rs`):
+**Measurement stage B has no selector.** Since #778 the local energy and Slater derivative always run in the tenferro measurement stage (`TenferroMeasurement`), owned by each measurement: tensor contractions for the real, non-FSZ `CalH1` fast-path transfer energy and the Slater fold, and the C-order kernels inside the stage for two-body terms and for complex, FSZ, RBM and indirect-projection inputs, which have no tenferro operation. The former inline branch and `MVMC_RS_MEASURE_BACKEND` were removed; the variable is no longer read. On the L32 Hubbard chain the stage takes 1.08-1.10x the former inline time (single thread; issue #778).
+
+`MVMC_RS_MEASURE_PF_BACKEND` ([8.5](08-running.md#85-environment-variables)) chooses the measurement stage A Pfaffian source. It is parsed by `parse_measurement_pfaffian` (`crates/mvmc-core/src/measurement_batch.rs`):
 
 | Variable | Default (unset, empty, `default`) | `tenferro`, `tenferro-cpu` |
 |----------|-----------------------------------|----------------------------|
 | `MVMC_RS_MEASURE_PF_BACKEND` | `calc-m-all`: the per-sample C-order kernels | one batched call per chunk of the PfaPack Pfaffian stage (`TenferroPfaffian`, #613, #753), byte-identical to the default; real, non-FSZ inputs only |
-| `MVMC_RS_MEASURE_BACKEND` | `direct` (alias `inline`): the inline C-order calls | the tenferro measurement stage on the shared CPU engine (borrowed views, one engine borrow per sample); every input: tensor contractions for the real, non-FSZ `CalH1` fast path and Slater fold, the C-order kernels for two-body terms and for complex, FSZ, RBM and indirect-projection inputs (#778) |
 
 The former `c-order` values (`c`, `c-order`, `corder`) selected a stage that ran the same kernels as the default or as `tenferro`; they were removed and are now invalid (#775).
 

@@ -344,13 +344,19 @@ Status:
   then mvmc-core has no batched complex PfaPack sequence: `TenferroPfaffian` is real-only, and
   the complex per-plane sequence lives in `crates/mvmc-gpu/src/scalar.rs` (and in
   `tenferro_pfaffian.rs` before commit `9e046f3f`).
-- **Measurement Pfaffian and measurement: not switched.** The measurement stage covers every
-  input since #778: tensor contractions for the real, non-FSZ `CalH1` transfer energy and
-  Slater fold; the C-order kernels inside the stage for two-body terms and for complex, FSZ,
-  RBM and indirect-projection inputs, which have no tenferro operation. The default stays
-  `direct` until the timing and multi-walker locking are measured (#778). The batched
-  Pfaffian stage still accepts only real, non-FSZ inputs, so `calc-m-all` stays the default,
-  which C's input contract requires. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
+- **Measurement (#778): switched.** `TenferroMeasurement` is the only production measurement
+  and `MVMC_RS_MEASURE_BACKEND` is removed. It covers every input: tensor contractions for the
+  real, non-FSZ `CalH1` transfer energy and Slater fold; the C-order kernels inside the stage
+  for two-body terms and for complex, FSZ, RBM and indirect-projection inputs, which have no
+  tenferro operation. Each measurement owns its stage, so concurrent walkers do not
+  serialize on the shared backend.
+  - Cost, measured before the switch (L32 Hubbard chain, single thread, 5 interleaved
+    repetitions): PhysCal 1.10x and Opt 1.08x the inline C-order measurement. The gap is
+    the tensor `CalH1` section (tensor4all/tenferro-rs#3039).
+  - `calculate_local_energy*` stays in production: Lanczos and the stage's own C-order path
+    use it.
+- **Measurement Pfaffian: not switched.** The batched Pfaffian stage accepts only real,
+  non-FSZ inputs, so `calc-m-all` stays the default, which C's input contract requires. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
   the same PfaPack kernel as `calc-m-all`.
 
 ## CPU threading: Rayon only
