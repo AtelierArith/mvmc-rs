@@ -17,7 +17,7 @@ The legacy C-order/SFMT GPU route (`MVMC_RS_SR_BACKEND`/`MVMC_RS_MEASURE_PF_BACK
 
 | Component | Where | What it does | Used by a normal `mvmc` run? |
 |-----------|-------|--------------|------------------------------|
-| Unified stage backend | `crates/mvmc-core/src/stage_backend.rs`, `sr_backend.rs` (#421, #437) | one `StageBackend` object composing `SrStages` (Gram, S/g assembly, Cholesky solve, CG product), `PfaffianStages` and `MeasurementStages` | SR and measurement stage B always (#775, #778); the batched measurement Pfaffian through `MVMC_RS_MEASURE_PF_BACKEND` |
+| Unified stage backend | `crates/mvmc-core/src/stage_backend.rs`, `sr_backend.rs` (#421, #437) | one `StageBackend` object composing `SrStages` (Gram, S/g assembly, Cholesky solve, CG product), `PfaffianStages` and `MeasurementStages` | SR and both measurement stages always (#775, #778, #785) |
 | SR through tenferro | `TenferroSr` in `sr_backend.rs` (#421) | the SR stages as tenferro `dot_general`/`cholesky`/`triangular_solve` on the CPU (`cpu-faer`) | yes: the only production SR (#775) |
 | Measurement stage B through tenferro | `TenferroMeasurement` in `measurement_backend.rs` (#518) | local energy ratio tables and Slater derivative as tensor contractions (real, non-FSZ fast path); every other input runs the C-order kernels inside the stage (#778) | always: the only measurement since #778 |
 | Batched Pfaffian and inverse | `crates/mvmc-gpu` (#423) | CPU variants, tenferro-native and `ExtensionOp` batched Pfaffian/inverse of `[n,n,NQP,B]` planes | no: library and harness |
@@ -91,21 +91,14 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **Measurement stage B has no selector.** Since #778 the local energy and Slater derivative always run in the tenferro measurement stage (`TenferroMeasurement`), owned by each measurement: tensor contractions for the real, non-FSZ `CalH1` fast-path transfer energy and the Slater fold, and the C-order kernels inside the stage for two-body terms and for complex, FSZ, RBM and indirect-projection inputs, which have no tenferro operation. The former inline branch and `MVMC_RS_MEASURE_BACKEND` were removed; the variable is no longer read. On the L32 Hubbard chain the stage takes 1.08-1.10x the former inline time (single thread; issue #778).
 
-`MVMC_RS_MEASURE_PF_BACKEND` ([8.5](08-running.md#85-environment-variables)) chooses the measurement stage A Pfaffian source. It is parsed by `parse_measurement_pfaffian` (`crates/mvmc-core/src/measurement_batch.rs`):
-
-| Variable | Default (unset, empty, `default`) | `tenferro`, `tenferro-cpu` |
-|----------|-----------------------------------|----------------------------|
-| `MVMC_RS_MEASURE_PF_BACKEND` | `calc-m-all`: the per-sample C-order kernels | one batched call per chunk of the PfaPack Pfaffian stage (`TenferroPfaffian`, #613, #753), byte-identical to the default; real, non-FSZ inputs only |
-
-The former `c-order` values (`c`, `c-order`, `corder`) selected a stage that ran the same kernels as the default or as `tenferro`; they were removed and are now invalid (#775).
+**Measurement stage A has no selector.** Since #785 real, non-FSZ samples always build their Pfaffian/inverse tables with one batched call per chunk of the PfaPack Pfaffian stage (`TenferroPfaffian`, #613, #753). tenferro has no skew-symmetric factorization (tensor4all/colmat-rs#389), so the stage runs the PfaPack kernel of C `CalculateMAll` and its output is byte-identical to the per-sample `calc_m_all_real`. Complex and FSZ samples call the C-order `calc_m_all_*` per sample. `MVMC_RS_MEASURE_PF_BACKEND` was removed and is no longer read. On the L32 Hubbard chain (PhysCal, release) the batched stage took 3.66-3.69 / 2.16-2.19 / 2.00-2.01 s at 1 / 4 / 8 threads, against 3.70-3.73 / 2.15-2.16 / 2.05-2.06 s per sample (issue #785).
 
 Rules:
 
-- **An invalid value is an error, never a fallback.** The CLI validates every measurement selector once at startup, before any file is read or written: an invalid value, including the removed `cuda`/`cuda:N` and `c-order`, prints `error: <NAME>: ...` and exits with the usage-error status `2`, as other option errors do ([8.1](08-running.md#81-the-mvmc-command)); no output directory is created. Under MPI every rank takes part in an agreement, so all ranks stop together. Library callers that reach production code without this preflight panic with the same message. The tenferro backend itself cannot fail to open: its engine is serial and needs no settings.
 - **The tenferro backend is built once per process** and shared (a tenferro engine is expensive); the constant CG operand is cached under an explicit version counter. Its engine is serial.
 - **(observed, 2026-12-10, Ryzen 9 9955HX, 32 hardware threads)** Opt end to end, release build, `benchmark/hubbard_chain/inputs` (300 steps), mean of two runs, C-order SR (the last build with the selector) / tenferro SR at width 32 (the former default, all CPUs) / tenferro SR at width 1 (the default since #775): L32 direct 8.38 / 8.80 / 8.38 s; L32 CG (`NSRCG 1`) 8.84 / 9.08 / 8.95 s; L64 direct 38.11 / 38.94 / 38.46 s; L64 CG 39.26 / 39.42 / 40.07 s. At width 32 the held tenferro team slows the sampling sections (0.3 s on L32); `MVMC_RS_TENFERRO_SPIN_POLLS=0` gives 8.58 s on L32 direct. Widths 1 and 32 give byte-identical outputs. Width 1 is slower than width 32 only on L64 CG (1.6%) and adds no second thread pool, so the engine is now always serial and the width setting was removed (#775).
 - **Results are not byte-identical to C.** The SR matrices and solutions agree with the C 1.4.0 fixtures within the derived bounds of `docs/NUMERICAL_COMPARISONS.md`. **(observed)** Against C-order SR on L64 (same seed), direct SR stays within a relative energy difference of 6e-12 for all 300 steps (largest at step 94, where the energy crosses zero). With `NSRCG 1` every solve stops at its iteration limit without converging; the step-1 energies differ by 7e-10 and the step-50 energies by 6e-9, and the still-descending trajectories then separate (4% at step 300). Two runs with the same inputs and seed are byte-identical.
-- **The state is process-wide.** There is no `mvmc` command-line option for the backends; tests use `set_measurement_backend_override` and `set_measurement_consumer_override`.
+- **There is no backend selection.** There is no `mvmc` command-line option or environment variable for the backends.
 
 ### Using the backend from Rust
 

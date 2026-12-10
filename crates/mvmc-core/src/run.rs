@@ -3370,20 +3370,12 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // keeps the C order. Batch size 1 is the former serial loop. See `measurement_batch`.
     let mut batch = std::mem::take(&mut state.measurement_batch);
     let samples: Vec<usize> = measurement_range.collect();
-    // Stage A source (issue #422/#437): C-order `calc_m_all_*` per sample by default, or one
-    // batched call of the PfaPack Pfaffian stage per chunk (real, non-FSZ only). The stage is
-    // stateless, so each measurement owns one instead of locking the shared backend.
-    let mut pfaffian_stage = match crate::measurement_batch::selected_measurement_pfaffian() {
-        crate::measurement_batch::MeasurementPfaffian::CalcMAll => None,
-        crate::measurement_batch::MeasurementPfaffian::Stage => {
-            assert!(
-                !all_complex && !use_fsz,
-                "{}: the stage-backend measurement supports only real, non-FSZ mode",
-                crate::measurement_batch::MEASURE_PF_VARIABLE
-            );
-            Some(crate::tenferro_pfaffian::TenferroPfaffian::default())
-        }
-    };
+    // Stage A (issues #422, #785): real, non-FSZ samples always build their tables in one batched
+    // call of the PfaPack Pfaffian stage per chunk (byte-identical to `calc_m_all_real`, #613);
+    // complex and FSZ samples, which the stage does not take, call the C-order `calc_m_all_*`
+    // per sample. The stage is stateless, so each measurement owns one.
+    let mut pfaffian_stage =
+        (!all_complex && !use_fsz).then(crate::tenferro_pfaffian::TenferroPfaffian::default);
     let pfaffian_batched = pfaffian_stage.is_some();
     // Stage B (issues #519, #778): the tenferro measurement stage is the only consumer. It
     // covers every input: tensor contractions for the real, non-FSZ CalH1 fast path and Slater
@@ -3439,12 +3431,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     n_elec,
                     n_qp_full,
                 )
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "{}: measurement Pfaffian stage failed: {e}",
-                        crate::measurement_batch::MEASURE_PF_VARIABLE
-                    )
-                });
+                .unwrap_or_else(|e| panic!("measurement Pfaffian stage failed: {e}"));
                 timer.stop(40);
             } else {
                 // ---- stage A: tables for every sample of the batch -------------------------------

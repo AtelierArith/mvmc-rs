@@ -31,8 +31,9 @@
 //! See `matrix.c:285-387` for the C reference the upstream Julia port
 //! traces back to.
 //!
-//! The batched measurement Pfaffian stage (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`) runs the same
-//! PfaPack sequence in `tenferro_pfaffian`; the default `calc-m-all` path uses this module.
+//! The real, non-FSZ measurement builds its tables in `tenferro_pfaffian`, a batched copy of the
+//! same PfaPack sequence (#785); the sampler, Lanczos and the complex/FSZ measurement use
+//! this module.
 
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 

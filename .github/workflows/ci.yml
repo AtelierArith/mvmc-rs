@@ -130,13 +130,13 @@ jobs:
             echo "$stray"
             exit 1
           fi
-      - name: Verify MPI measurement Pfaffian preflight
+      - name: MPI CLI smoke test
         if: matrix.platform.cache == 'linux-x86_64' && matrix.configuration.cache == 'all-features'
         run: |
           set -euo pipefail
           cargo build -p mvmc-cli --features mpi --profile ci --locked
           MVMC_MPI_LAUNCHER="$MVMC_ISSUE234_MPI_PREFIX/bin/mpiexec" \
-            scripts/issue613/mpi-preflight.sh "${CARGO_TARGET_DIR:-target}/ci/mvmc"
+            scripts/mpi_cli_smoke.sh "${CARGO_TARGET_DIR:-target}/ci/mvmc"
       - name: Launch exact-head scalar contracts on worlds2 and4
         if: matrix.platform.cache == 'linux-x86_64' && matrix.configuration.cache == 'all-features'
         run: |

@@ -1,19 +1,8 @@
 //! Issue #437: one layered backend object for production and the validation harness.
 
 use mvmc_core::accel_validation::{reference_backend, reference_sr_s_g, replay, ReplayConfig};
-use mvmc_core::measurement_batch::parse_measurement_pfaffian;
 use mvmc_core::stage_backend::{acquire, PfaffianStages, PlaneOutcome, StageBackend, StageError};
 use mvmc_core::tenferro_pfaffian::TenferroPfaffian;
-
-#[test]
-fn removed_c_order_selector_values_are_errors() {
-    // Issue #775: the C-order stages are not selectable; the legacy CUDA stage backend was
-    // removed (#643).
-    for removed in ["c-order", "corder", "c", "cuda", "CUDA:3", "gpu"] {
-        let err = parse_measurement_pfaffian(removed).unwrap_err();
-        assert!(err.contains("is not one of calc-m-all, tenferro"), "{err}");
-    }
-}
 
 #[test]
 fn reference_backend_provides_the_pfaffian_but_no_sr_stage() {

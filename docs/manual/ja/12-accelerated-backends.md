@@ -17,7 +17,7 @@
 
 | 構成要素 | 場所 | 内容 | 通常の `mvmc` 実行で使われるか |
 |-----------|-------|--------------|---------------------------------|
-| 統一ステージバックエンド | `crates/mvmc-core/src/stage_backend.rs`、`sr_backend.rs`(#421、#437) | `SrStages`(Gram、S/g 組み立て、Cholesky 求解、CG 積)、`PfaffianStages`、`MeasurementStages` を 1 つの `StageBackend` にまとめたもの | SR と測定ステージ B は常に(#775、#778)。測定 Pfaffian のバッチは `MVMC_RS_MEASURE_PF_BACKEND` 経由 |
+| 統一ステージバックエンド | `crates/mvmc-core/src/stage_backend.rs`、`sr_backend.rs`(#421、#437) | `SrStages`(Gram、S/g 組み立て、Cholesky 求解、CG 積)、`PfaffianStages`、`MeasurementStages` を 1 つの `StageBackend` にまとめたもの | SR と両方の測定ステージは常に(#775、#778、#785) |
 | tenferro による SR | `sr_backend.rs` の `TenferroSr`(#421) | SR ステージを CPU(`cpu-faer`)上の tenferro `dot_general`/`cholesky`/`triangular_solve` で実行 | はい: 本番の唯一の SR(#775) |
 | tenferro による測定ステージ B | `measurement_backend.rs` の `TenferroMeasurement`(#518) | 局所エネルギーの比テーブルと Slater 微分をテンソル縮約で計算(実数、非 FSZ の高速経路)。それ以外の入力はステージ内で C 順序カーネルを実行(#778) | 常に: #778 以降、唯一の測定 |
 | バッチ Pfaffian と逆行列 | `crates/mvmc-gpu`(#423) | `[n,n,NQP,B]` 平面の Pfaffian/逆行列の CPU 版、tenferro-native、`ExtensionOp` | いいえ: ライブラリとハーネス |
@@ -90,21 +90,14 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **測定ステージ B にはセレクタがありません。** #778 以降、局所エネルギーと Slater 微分は常に tenferro の測定ステージ(`TenferroMeasurement`、測定ごとに保持)で計算します。実数・非 FSZ の `CalH1` 高速経路の transfer エネルギーと Slater 微分の和はテンソル縮約で、tenferro の演算がない二体項と、複素・FSZ・RBM・間接射影テーブルの入力はステージ内の C 順序カーネルで計算します。以前のインライン分岐と `MVMC_RS_MEASURE_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖では、ステージの時間は以前のインライン実行の 1.08〜1.10 倍です(1 スレッド、issue #778)。
 
-`MVMC_RS_MEASURE_PF_BACKEND`([8.5](08-running.md#85-環境変数))は、測定ステージ A の Pfaffian の生成元を選びます。セレクタは `parse_measurement_pfaffian`(`crates/mvmc-core/src/measurement_batch.rs`)が解析します。
-
-| 変数 | デフォルト(未設定、空、`default`) | `tenferro`、`tenferro-cpu` |
-|------|-----------------------------------|----------------------------|
-| `MVMC_RS_MEASURE_PF_BACKEND` | `calc-m-all`: サンプルごとの C 順序カーネル | PfaPack の Pfaffian ステージ(`TenferroPfaffian`、#613、#753)をチャンクごとに 1 回呼び出す。出力はデフォルトとバイト単位で同一。実数かつ非 FSZ の入力のみ |
-
-以前の `c-order` 系の値(`c`、`c-order`、`corder`)は、デフォルトまたは `tenferro` と同じカーネルを実行するステージを選んでいました。これらは削除され、現在は不正な値です(#775)。
+**測定ステージ A にはセレクタがありません。** #785 以降、実数・非 FSZ のサンプルは常に、PfaPack の Pfaffian ステージ(`TenferroPfaffian`、#613、#753)をチャンクごとに 1 回呼び出して Pfaffian／逆行列テーブルを作ります。tenferro には歪対称分解がないため(tensor4all/colmat-rs#389)、このステージは C の `CalculateMAll` の PfaPack カーネルを実行し、出力はサンプルごとの `calc_m_all_real` とバイト単位で同一です。複素と FSZ のサンプルはサンプルごとに C 順序の `calc_m_all_*` を呼びます。`MVMC_RS_MEASURE_PF_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖(PhysCal、リリースビルド)では、1 / 4 / 8 スレッドでバッチ版が 3.66〜3.69 / 2.16〜2.19 / 2.00〜2.01 秒、サンプルごとの版が 3.70〜3.73 / 2.15〜2.16 / 2.05〜2.06 秒でした(issue #785)。
 
 規則:
 
-- **不正な値はエラーで、フォールバックはしません。** CLI は起動時に、ファイルを読み書きする前に一度だけ測定のセレクタをすべて検証します。削除された `cuda`/`cuda:N` と `c-order` を含む不正な値は `error: <名前>: ...` を表示し、他のオプションエラーと同じく使用法エラーの終了ステータス `2` で終了します([8.1](08-running.md#81-mvmcコマンド))。出力ディレクトリは作られません。MPI では全ランクが合意に参加するので、全ランクがそろって停止します。この事前チェックを経ずに本番コードに到達したライブラリ呼び出しは同じメッセージで panic します。tenferro バックエンド自体は開くのに失敗しません(Engine は逐次で設定を持ちません)。
 - **tenferro バックエンドはプロセスごとに 1 回だけ構築され**共有されます(tenferro の Engine は高価です)。定数の CG オペランドは明示的なバージョンカウンタのもとでキャッシュされます。Engine は逐次です。
 - **(観測、2026-12-10、Ryzen 9 9955HX、32 ハードウェアスレッド)** Opt 全体の時間(リリースビルド、`benchmark/hubbard_chain/inputs`、300 ステップ、2 回の平均)を、C 順序の SR(セレクタがあった最後のビルド)/ 幅 32(以前の既定、全 CPU)の tenferro SR / 幅 1(#775 以降の既定)の tenferro SR の順に示します。L32 直接法 8.38 / 8.80 / 8.38 秒、L32 CG(`NSRCG 1`)8.84 / 9.08 / 8.95 秒、L64 直接法 38.11 / 38.94 / 38.46 秒、L64 CG 39.26 / 39.42 / 40.07 秒。幅 32 では、保持される tenferro のチームがサンプリング区間を遅くします(L32 で 0.3 秒)。`MVMC_RS_TENFERRO_SPIN_POLLS=0` では L32 直接法が 8.58 秒です。幅 1 と幅 32 の出力はバイト単位で同一です。幅 1 が幅 32 より遅いのは L64 CG(1.6%)だけで、2 つ目のスレッドプールも作らないため、Engine は常に逐次とし、幅の設定は削除しました(#775)。
 - **C とはバイト単位で一致しません。** SR の行列と解は、`docs/NUMERICAL_COMPARISONS.md` で導出した許容誤差の範囲で C 1.4.0 のフィクスチャと一致します。**(観測)** L64 で C 順序の SR と比べると(同じシード)、直接法では 300 ステップ全体でエネルギーの相対差が 6e-12 以内です(最大はエネルギーが 0 をまたぐステップ 94)。`NSRCG 1` ではすべての求解が反復の上限で止まって収束しません。ステップ 1 のエネルギーの差は 7e-10、ステップ 50 では 6e-9 で、その後まだ下降中の軌道が離れていきます(ステップ 300 で 4%)。同じ入力とシードの 2 回の実行はバイト単位で同一です。
-- **状態はプロセス全体のものです。** バックエンドを指定する `mvmc` のコマンドラインオプションはありません。テストは `set_measurement_backend_override` と `set_measurement_consumer_override` を使います。
+- **バックエンドの選択はありません。** バックエンドを指定する `mvmc` のコマンドラインオプションや環境変数はありません。
 
 ### Rust からバックエンドを使う
 

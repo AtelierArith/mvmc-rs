@@ -46,7 +46,7 @@ class BenchmarkEntrypoints(unittest.TestCase):
         self.assertNotIn('MVMC_RS_INNER_THRESHOLD', env)
         self.assertNotIn('MVMC_RS_INNER_PROFILE', env)
         self.assertEqual(env['JULIA_MVMC_INNER_THREADS'], '1')
-        self.assertEqual(env['MVMC_RS_MEASURE_PF_BACKEND'], 'tenferro')
+        self.assertNotIn('MVMC_RS_MEASURE_PF_BACKEND', env)
 
     def test_incomplete_duplicate_and_nonfinite_repetitions_are_rejected(self):
         self.assertEqual(len(bench.parse_times('BENCH rep=0 seconds=2\nBENCH rep=1 seconds=1\n', 1)), 2)
