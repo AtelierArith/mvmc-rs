@@ -39,7 +39,7 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
   -E 'binary(multichain) | binary(multiwalker_sr_435) | binary(stage_backend_437) | binary(sr_backend_421)'
 ```
 
-実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
+実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します（プロセス内で最初にそうなったときに警告を表示します）。tenferro CPU Engine の幅は `MVMC_RS_TENFERRO_THREADS`、`RAYON_NUM_THREADS` の順に決まり、どちらも未設定なら利用可能な CPU 数を同一ノードの MPI ランク数で割った値（最低 1、`MVMC_RS_MPI_CPUS_PER_RANK` 使用時は各ランクに割り当てた CPU 数）です。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
 
 ### 実験的な Linux MPI CPU 割当
 

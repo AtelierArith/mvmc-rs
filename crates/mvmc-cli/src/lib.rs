@@ -562,6 +562,17 @@ pub fn run_cli() {
             drop(mpi_world);
             process::exit(2);
         }
+        // Default tenferro engine width (issue #753): divide the node among its ranks, unless
+        // each rank already has its own CPU placement. Collective; every rank runs it.
+        #[cfg(feature = "mpi")]
+        if let Some(context) = mpi_world.as_ref() {
+            #[cfg(target_os = "linux")]
+            let placed = cpu_placement.is_some();
+            #[cfg(not(target_os = "linux"))]
+            let placed = false;
+            let ranks = context.node_local_size();
+            mvmc_core::sr_backend::set_node_local_ranks(if placed { 1 } else { ranks });
+        }
         let checked = mvmc_core::stage_backend::validate_selected_stage_backend()
             .and_then(|_| mvmc_core::measurement_batch::validate_measurement_pfaffian())
             .and_then(|_| mvmc_core::measurement_batch::validate_measurement_consumer())

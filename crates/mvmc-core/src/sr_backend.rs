@@ -631,6 +631,22 @@ pub struct TenferroStats {
     pub cg_uploads: u64,
 }
 
+/// MPI ranks sharing this node, for the default engine width (issue #753). The CLI sets it once
+/// after MPI initialization (`1` when each rank already has its own CPU placement).
+static NODE_LOCAL_RANKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Record how many MPI ranks share this node, so that a default (unset) tenferro engine width
+/// divides the node's CPUs among them instead of giving every rank all of them. Call before the
+/// first CPU engine is created; zero is treated as one.
+pub fn set_node_local_ranks(ranks: usize) {
+    NODE_LOCAL_RANKS.store(ranks.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Default engine width: the available CPUs divided among the node-local ranks, at least one.
+fn default_width(available: usize, node_local_ranks: usize) -> usize {
+    (available / node_local_ranks.max(1)).max(1)
+}
+
 /// Select a per-engine budget independently from the Rayon pool when requested.
 fn cpu_thread_count(
     tenferro: Option<&str>,
@@ -669,6 +685,17 @@ mod cpu_thread_count_tests {
         assert_eq!(cpu_thread_count(Some("3"), Some("invalid"), 8).unwrap(), 3);
         assert_eq!(cpu_thread_count(None, Some("4"), 8).unwrap(), 4);
         assert_eq!(cpu_thread_count(None, None, 8).unwrap(), 8);
+    }
+
+    #[test]
+    fn default_width_divides_cpus_among_node_local_ranks() {
+        use super::default_width;
+        assert_eq!(default_width(16, 1), 16);
+        assert_eq!(default_width(16, 4), 4);
+        assert_eq!(default_width(16, 3), 5);
+        // More ranks than CPUs, or an unset (zero) count, still give a serial engine.
+        assert_eq!(default_width(4, 8), 1);
+        assert_eq!(default_width(4, 0), 4);
     }
 
     #[test]
@@ -713,7 +740,10 @@ pub(crate) fn cpu_engine_settings() -> Result<CpuEngineSettings, StageError> {
         None
     };
     let available = if tenferro.is_none() && rayon.is_none() {
-        std::thread::available_parallelism().map_err(err)?.get()
+        default_width(
+            std::thread::available_parallelism().map_err(err)?.get(),
+            NODE_LOCAL_RANKS.load(std::sync::atomic::Ordering::Relaxed),
+        )
     } else {
         1
     };
@@ -758,6 +788,9 @@ pub(crate) fn cpu_engine_with_settings(
     };
     let reservation = budget.as_ref().and_then(|b| b.try_reserve(threads - 1));
     let threads = if budget.is_some() && reservation.is_none() {
+        if threads > 1 {
+            report_refused_reservation(threads);
+        }
         1
     } else {
         threads
@@ -778,6 +811,19 @@ pub(crate) fn cpu_engine_with_settings(
         None => crate::engine_resource::EngineResource::new(Box::new(engine)),
     };
     Ok(Arc::new(std::sync::Mutex::new(resource)))
+}
+
+/// Report, once per process, that the worker budget refused a parallel engine (issue #753):
+/// the engine then runs serially, which used to happen silently.
+fn report_refused_reservation(threads: usize) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        eprintln!(
+            "warning: MVMC_RS_TENFERRO_WORKER_BUDGET had no capacity for {} more workers; \
+             this tenferro CPU engine runs serially (further refusals are not reported)",
+            threads - 1
+        );
+    });
 }
 
 /// Share one caller-owned CPU engine between stages using the configured thread budget.
