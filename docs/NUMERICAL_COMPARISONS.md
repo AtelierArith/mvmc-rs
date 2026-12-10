@@ -539,7 +539,7 @@ cases, so the contract is "default C build". The archived Julia values
 | `mvmc-stdface/ccomplex.rs` `x2y2m1` | glibc `__x2y2m1` exact error-free sum | none (C emulation) | kept |
 | `mvmc-expert-parsers/utils/julia_{trig,log,exp,hypot}.rs` polynomial `mul_add` | glibc libm | emulation of Julia's libm | replaced by the platform libm in #457 (below); the Julia implementations were removed in #695 |
 | `pfapack` `simd-backend` (`mul_add_c64s`) | none (SIMD) | opt-in feature, not default | kept, documented opt-in |
-| tenferro SR backend (`MVMC_RS_SR_BACKEND=tenferro`) | BLAS/LAPACK | different GEMM/Cholesky order | kept, documented opt-in |
+| tenferro SR (production, #775) | BLAS/LAPACK | different GEMM/Cholesky order | kept; C-order SR is a test reference (`crates/mvmc-core/tests/support/c_order_sr.rs`) |
 
 **Effect on the native-C fixtures.** The 69 PhysCal tests of `native_c_physcal_181` (566 output
 files) pass with the unchanged bounds before and after all three changes. 137 of the 566 files

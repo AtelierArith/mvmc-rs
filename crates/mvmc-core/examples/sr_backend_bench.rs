@@ -1,4 +1,5 @@
-//! SR stage micro-benchmark, C-order versus tenferro (issue #421).
+//! SR stage micro-benchmark: the C-order test reference (`tests/support/c_order_sr.rs`)
+//! versus the production tenferro stages (issues #421, #775).
 //!
 //! `cargo run --release -p mvmc-core --example sr_backend_bench -- [n_para ...]`
 //!
@@ -9,7 +10,11 @@
 
 use std::time::Instant;
 
-use mvmc_core::sr_backend::{COrderSr, CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
+#[path = "../tests/support/c_order_sr.rs"]
+mod c_order_sr;
+
+use c_order_sr::COrderSr;
+use mvmc_core::sr_backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
 
 fn lcg(state: &mut u64) -> f64 {
     *state = state

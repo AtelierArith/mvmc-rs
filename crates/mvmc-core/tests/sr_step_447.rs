@@ -1,11 +1,13 @@
-//! The fused SR steps of `SrStages` (issue #447) on the host backends: the C-order defaults
-//! equal the stage-by-stage composition (they are the oracle of the resident device step), the
-//! tenferro CPU backend agrees within the documented bounds, and the CG default is exactly the
-//! production `SampledSrOperator` solve.
+//! The fused SR steps of `SrStages` (issue #447): the default compositions equal the
+//! stage-by-stage sequence, the production tenferro step agrees with the C-order reference
+//! (`support/c_order_sr.rs`, issue #775) within the documented bounds, and the production CG
+//! step is exactly the production `SampledSrOperator` solve.
 
-use mvmc_core::sr_backend::{
-    COrderSr, CgStepInput, DirectStepInput, RealView, SrAssembleInput, SrStages,
-};
+#[path = "support/c_order_sr.rs"]
+mod c_order_sr;
+
+use c_order_sr::COrderSr;
+use mvmc_core::sr_backend::{CgStepInput, DirectStepInput, RealView, SrAssembleInput, SrStages};
 use mvmc_core::sr_cg::SampledSrOperator;
 use mvmc_core::stage_backend::StageBackend;
 
@@ -107,10 +109,14 @@ fn indefinite_direct_step_fails_with_a_typed_error() {
         step_dt: 0.003,
     };
     assert!(COrderSr::default().direct_step(&input).is_err());
+    assert!(mvmc_core::stage_backend::acquire()
+        .sr()
+        .direct_step(&input)
+        .is_err());
 }
 
 #[test]
-fn c_order_cg_step_is_the_production_operator_solve() {
+fn production_cg_step_is_the_production_operator_solve() {
     let (n, samples) = (30, 120);
     let st = store(n, samples, 7);
     let comp = n - 1;
@@ -141,7 +147,10 @@ fn c_order_cg_step_is_the_production_operator_solve() {
         tolerance: 1e-10,
         max_iterations: comp,
     };
-    let step = COrderSr::default().cg_step(&input).expect("cg step");
+    let step = mvmc_core::stage_backend::acquire()
+        .sr()
+        .cg_step(&input)
+        .expect("cg step");
 
     let mut op = SampledSrOperator::new(comp, samples, false);
     op.mean.copy_from_slice(&mean);

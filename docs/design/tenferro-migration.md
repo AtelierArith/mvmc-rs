@@ -2,6 +2,15 @@
 
 The root and standalone CUDA workspaces use the caller-owned tenferro Engine API. The root workspace compiles the tenferro CPU kernels for the dtypes it uses and remains independent of CUDA. The benchmark and CUDA workspaces maintain separate lockfiles; the locks are authoritative for each dependency graph.
 
+## Production SR (issue #775)
+
+Since #775 the tenferro SR stages (`TenferroSr`) are the only production SR, by owner decision (`docs/PROJECT_DECISIONS.md`, "tenferro stages are the production implementation"). `MVMC_RS_SR_BACKEND` was removed. The former C-order SR (`dgemm` Gram, sequential complex Gram, `dpotrf`/`dpotrs`, `dgemv` CG product) lives in `crates/mvmc-core/tests/support/c_order_sr.rs` as a test reference; the C 1.4.0 fixtures stay the authority. Two contracts were added to the tenferro solve before the switch:
+
+- A failed Cholesky reports LAPACK's INFO, the order of the first leading principal minor that is not positive definite, found by factoring the leading blocks again, by bisection, on the failure path only. C's DPOSV skips the substitution in that case, and so does the tenferro solve.
+- The fixed-input CG comparison with C (`sr_cg.rs`) scales the absolute bound of the DiagScale direction by `1 / |dq|`, the clamped preconditioner: a residual difference within the budget reaches the direction multiplied by it (measured: complex DiagScale limit 1, component 31, `dq = 1.0e-3`, direction error 2.6e-12 from a residual error of 3e-15).
+
+The S matrix assembly stays one scalar gather (`assemble_s_g_into`); the measurement stages keep their selectors until the tenferro measurement covers every input.
+
 ## v0.13 (issue #753)
 
 The root workspace, the standalone CUDA workspace (`gpu/mvmc-gpu-cuda`, `gpu/tenferro-ext`) and the standalone `benchmark/pfapack_compare` lock resolve tenferro 0.13.0 (all components). Every lock still resolves only `lru 0.18.5`.
@@ -39,7 +48,7 @@ The v0.8 migration history follows. Its implementation is #588, with singular/co
 
 ## CPU ownership
 
-The SR and measurement stages in one `StageBackend` share a mutex-protected caller-owned Engine and call tenferro's direct (non-AD) API on borrowed views of their host buffers (#753; they no longer use `tenferro-ad`). The engine is borrowed exclusively for a complete stage operation. CPU construction uses `MVMC_RS_TENFERRO_THREADS` if set, otherwise `RAYON_NUM_THREADS`, falling back to the process's available parallelism divided by the MPI ranks on the node when both are absent (#753); one thread selects a serial Engine and larger values create a `threadteam` pool. The mVMC Rayon pool and the tenferro pool are separate, so callers running multiple walkers must still control their combined thread budget. Parallel utilization, nested pool behavior, and wait policies need measured validation; the existence of multiple threads does not establish a speedup.
+The SR and measurement stages in one `StageBackend` share a mutex-protected caller-owned Engine and call tenferro's direct (non-AD) API on borrowed views of their host buffers (#753; they no longer use `tenferro-ad`). The engine is borrowed exclusively for a complete stage operation. CPU construction uses `MVMC_RS_TENFERRO_THREADS` if set and is serial otherwise (#775; before it, `RAYON_NUM_THREADS` and then the available parallelism divided by the node-local MPI ranks, #753); one thread selects a serial Engine and larger values create a `threadteam` pool. The mVMC Rayon pool and the tenferro pool are separate, so callers running multiple walkers must still control their combined thread budget. Parallel utilization, nested pool behavior, and wait policies need measured validation; the existence of multiple threads does not establish a speedup.
 
 The normal non-C-order stage acquisition uses one process-wide shared stage, so concurrent acquisitions serialize on its mutex. Direct construction of multiple `StageBackend::tenferro_cpu()` instances can create independent pools. MPI processes also have independent pools. `RAYON_NUM_THREADS` is therefore not a global limit on all runnable threads: a Rayon worker, a tenferro team, other walkers and BLAS threads may overlap. Use `MVMC_RS_TENFERRO_THREADS=1` and `OPENBLAS_NUM_THREADS=1` where a single-threaded tenferro stage is required without changing other Rayon users.
 

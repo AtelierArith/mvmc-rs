@@ -47,7 +47,6 @@ tenferro-tensor = { version = "0.13.0", default-features = false }
 # Dtypes actually used: f64 and Complex64 data, Bool masks (mvmc-gpu tenferro_native) and I32
 # status outputs (Pfaffian extension). tenferro compiles no kernel for a dtype left out.
 tenferro-cpu = { version = "0.13.0", default-features = false, features = ["dtype-f64", "dtype-c64", "dtype-bool", "dtype-i32"] }
-tenferro-einsum = { version = "0.13.0", default-features = false, features = ["dtype-f64", "dtype-c64"] }
 # SR pathfinder (#421): cholesky / triangular_solve on the CPU engine (faer, as `colmat`, is a
 # non-optional dependency of tenferro-cpu/-linalg 0.13). The stages use the direct `LinalgOps`
 # API, so neither `tenferro-ad` nor the `autodiff` feature is needed (#753).

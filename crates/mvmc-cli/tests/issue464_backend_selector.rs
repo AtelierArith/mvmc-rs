@@ -1,7 +1,8 @@
-//! Issue #464: `MVMC_RS_SR_BACKEND` is validated once at startup, before any IO. Invalid
+//! Issue #464: the accelerated backends are opened once at startup, before any IO. Invalid
 //! selectors and unavailable backends are usage errors (status 2) with a clear message, never a
-//! panic (status 101); `tenferro` runs and `c-order` is unchanged. Issue #613: the tenferro
-//! measurement Pfaffian runs and reproduces the C-order measurement.
+//! panic (status 101). Production SR always runs on tenferro (issue #775); its preflight
+//! reports an invalid engine setting the same way. Issue #613: the tenferro measurement
+//! Pfaffian runs and reproduces the C-order measurement.
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
 
@@ -29,11 +30,7 @@ fn setup(tag: &str) -> (PathBuf, PathBuf) {
     (root, inputs)
 }
 
-fn run(inputs: &Path, out: &Path, backend: Option<&str>) -> Output {
-    run_env(inputs, out, backend, None)
-}
-
-fn run_env(inputs: &Path, out: &Path, backend: Option<&str>, measure: Option<&str>) -> Output {
+fn run_env(inputs: &Path, out: &Path, threads: Option<&str>, measure: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mvmc"));
     cmd.arg(inputs.join("namelist.def"))
         .arg("--out-dir")
@@ -42,9 +39,9 @@ fn run_env(inputs: &Path, out: &Path, backend: Option<&str>, measure: Option<&st
         .arg("2")
         .arg("--nsmp")
         .arg("1");
-    match backend {
-        Some(v) => cmd.env("MVMC_RS_SR_BACKEND", v),
-        None => cmd.env_remove("MVMC_RS_SR_BACKEND"),
+    match threads {
+        Some(v) => cmd.env("MVMC_RS_TENFERRO_THREADS", v),
+        None => cmd.env_remove("MVMC_RS_TENFERRO_THREADS"),
     };
     match measure {
         Some(v) => cmd.env("MVMC_RS_MEASURE_PF_BACKEND", v),
@@ -53,39 +50,25 @@ fn run_env(inputs: &Path, out: &Path, backend: Option<&str>, measure: Option<&st
     cmd.output().unwrap()
 }
 
-fn assert_usage_error(output: &Output, out: &Path, needle: &str) {
+#[test]
+fn invalid_sr_engine_setting_is_a_usage_error_before_io() {
+    let (root, inputs) = setup("invalid-threads");
+    let out = root.join("out");
+    let output = run_env(&inputs, &out, Some("bogus"), None);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.starts_with("error: "), "stderr: {stderr}");
-    assert!(stderr.contains("MVMC_RS_SR_BACKEND"), "stderr: {stderr}");
-    assert!(stderr.contains(needle), "stderr: {stderr}");
+    assert!(stderr.contains("tenferro SR backend"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("MVMC_RS_TENFERRO_THREADS must be a positive integer"),
+        "stderr: {stderr}"
+    );
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
     assert!(
         !out.exists(),
         "no output directory may be created before the check"
     );
-}
-
-#[test]
-fn invalid_selector_is_a_usage_error_before_io() {
-    let (root, inputs) = setup("invalid");
-    let out = root.join("out");
-    let output = run(&inputs, &out, Some("bogus"));
-    assert_usage_error(&output, &out, "not one of c-order, tenferro");
     let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn removed_cuda_selector_is_a_usage_error_before_io() {
-    // The legacy CUDA stage backend was removed (#643): `cuda[:N]` is an invalid value like any
-    // other, rejected by the preflight before any IO.
-    for value in ["cuda", "cuda:0", "cuda:x"] {
-        let (root, inputs) = setup(&format!("cuda-{}", value.replace(':', "-")));
-        let out = root.join("out");
-        let output = run(&inputs, &out, Some(value));
-        assert_usage_error(&output, &out, "not one of c-order, tenferro");
-        let _ = fs::remove_dir_all(root);
-    }
 }
 
 #[test]
@@ -97,7 +80,6 @@ fn removed_cuda_measurement_consumer_is_a_usage_error_before_io() {
         .arg("--out-dir")
         .arg(&out)
         .args(["--nsteps", "2", "--nsmp", "1"])
-        .env_remove("MVMC_RS_SR_BACKEND")
         .env_remove("MVMC_RS_MEASURE_PF_BACKEND")
         .env("MVMC_RS_MEASURE_BACKEND", "cuda")
         .output()
@@ -119,27 +101,16 @@ fn removed_cuda_measurement_consumer_is_a_usage_error_before_io() {
 }
 
 #[test]
-fn tenferro_runs_and_c_order_is_the_default() {
+fn optimization_runs_on_the_tenferro_sr_backend() {
     let (root, inputs) = setup("tenferro");
-    let out_c = root.join("out_c");
-    let out_t = root.join("out_t");
-    let out_d = root.join("out_d");
-    let c = run(&inputs, &out_c, Some("c-order"));
-    let d = run(&inputs, &out_d, None);
-    let t = run(&inputs, &out_t, Some("tenferro"));
-    for (name, o) in [("c-order", &c), ("default", &d), ("tenferro", &t)] {
-        assert!(
-            o.status.success(),
-            "{name}: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-    }
-    assert_eq!(
-        fs::read(out_c.join("zqp_opt.dat")).unwrap(),
-        fs::read(out_d.join("zqp_opt.dat")).unwrap(),
-        "an unset selector is the C-order backend"
+    let out = root.join("out");
+    let output = run_env(&inputs, &out, None, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(out_t.join("zqp_opt.dat").exists());
+    assert!(out.join("zqp_opt.dat").exists());
     let _ = fs::remove_dir_all(root);
 }
 
@@ -183,7 +154,6 @@ fn run_measure(inputs: &Path, out: &Path, measure: Option<&str>, physcal: Option
     cmd.arg(inputs.join("namelist.def"))
         .arg("--out-dir")
         .arg(out)
-        .env_remove("MVMC_RS_SR_BACKEND")
         .env_remove("MVMC_RS_MEASURE_BACKEND")
         .env("MVMC_RS_TENFERRO_THREADS", "1")
         .env("OPENBLAS_NUM_THREADS", "1");

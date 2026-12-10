@@ -41,7 +41,7 @@ pub fn configured_threads() -> i32 {
 ///
 /// [`BLAS_THREADS_VARIABLE`] overrides the count (benchmark policy); the default remains the
 /// deterministic serial `1`.
-pub(crate) fn initialize() {
+pub fn initialize() {
     static INITIALIZE: Once = Once::new();
     INITIALIZE.call_once(|| {
         let threads = configured_threads();

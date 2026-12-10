@@ -631,31 +631,14 @@ impl SampledSrOperator {
         reducer: &R,
     ) -> Result<CgSolution, String> {
         // One operand version per solve (issue #421) identifies its constant sampled
-        // matrices. Shared backends are acquired for each product so collective waits
-        // cannot block other walkers from accessing the same stage.
-        let kind = crate::stage_backend::selected_stage_backend();
+        // matrices. The shared tenferro stage is acquired for each product, never held
+        // across the solve, so a collective wait cannot block other walkers from it.
+        let kind = crate::stage_backend::StageBackendKind::TenferroCpu;
         let _team = crate::stage_backend::retain_cpu_team(kind).map_err(|e| e.to_string())?;
-        let mut backend = crate::stage_backend::acquire_kind(kind);
-        if backend.is_owned() {
-            return self.solve_with_product(
-                variant,
-                &mut |samples, x, z| backend.sr().cg_local_product(samples, x, z),
-                gradient,
-                inv_weight,
-                shift,
-                tolerance,
-                max_iterations,
-                reducer,
-            );
-        }
-        // A shared stage must not be held while another walker enters a
-        // collective. Lock it only around the local product, retaining the
-        // solve's operand version for the backend's cache.
-        drop(backend);
         self.solve_with_product(
             variant,
             &mut |samples, x, z| {
-                crate::stage_backend::acquire_kind(kind)
+                crate::stage_backend::acquire()
                     .sr()
                     .cg_local_product(samples, x, z)
             },
@@ -668,11 +651,13 @@ impl SampledSrOperator {
         )
     }
 
-    /// Plain CG on an explicit SR stage implementation (the default `cg_step`
-    /// and the validation of resident implementations use it).
+    /// CG of the given C 1.4.0 variant on an explicit SR stage implementation (the
+    /// default `cg_step`, the C-order test reference and the validation of resident
+    /// implementations use it).
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_stages<R: Reducer + ?Sized>(
         &mut self,
+        variant: CgVariant,
         stages: &mut dyn crate::sr_backend::SrStages,
         gradient: &[f64],
         inv_weight: f64,
@@ -682,7 +667,7 @@ impl SampledSrOperator {
         reducer: &R,
     ) -> Result<CgSolution, String> {
         self.solve_with_product(
-            CgVariant::Plain,
+            variant,
             &mut |samples, x, z| stages.cg_local_product(samples, x, z),
             gradient,
             inv_weight,
@@ -917,24 +902,10 @@ impl SampledSrOperator {
         shift: f64,
         reducer: &R,
     ) -> Result<(), String> {
-        let kind = crate::stage_backend::selected_stage_backend();
-        let mut backend = crate::stage_backend::acquire_kind(kind);
         let version = crate::stage_backend::next_operand_version();
-        if backend.is_owned() {
-            return self.apply_with_product(
-                &mut |samples, x, z| backend.sr().cg_local_product(samples, x, z),
-                version,
-                z,
-                x,
-                inv_weight,
-                shift,
-                reducer,
-            );
-        }
-        drop(backend);
         self.apply_with_product(
             &mut |samples, x, z| {
-                crate::stage_backend::acquire_kind(kind)
+                crate::stage_backend::acquire()
                     .sr()
                     .cg_local_product(samples, x, z)
             },

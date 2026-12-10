@@ -474,21 +474,20 @@ pub fn run_cli() {
     #[cfg(all(feature = "mpi", target_os = "linux"))]
     let mut cpu_placement: Option<mvmc_core::mpi::CpuPlacementGuard> = None;
 
-    // Resolve and open the accelerated backends selected by `MVMC_RS_SR_BACKEND` and
-    // `MVMC_RS_MEASURE_PF_BACKEND` once, before
+    // Open the tenferro SR backend and resolve the measurement backends selected by
+    // `MVMC_RS_MEASURE_PF_BACKEND` and `MVMC_RS_MEASURE_BACKEND` once, before
     // any file is read or written (issue #464). An invalid value or an unavailable backend is a
     // usage error (status 2), never a panic in the first SR step; under MPI every rank takes part
     // in the agreement, so all ranks stop together.
     {
         #[cfg(feature = "mpi")]
         let control_error = mpi_world.as_ref().and_then(|context| {
-            let backend = std::env::var(mvmc_core::stage_backend::SR_BACKEND_VARIABLE).ok();
             let measure = std::env::var(mvmc_core::measurement_batch::MEASURE_PF_VARIABLE).ok();
             let consumer =
                 std::env::var(mvmc_core::measurement_batch::MEASURE_CONSUMER_VARIABLE).ok();
             let placement = std::env::var_os("MVMC_RS_MPI_CPUS_PER_RANK");
             let value = format!(
-                "sr_backend={backend:?};measure_pf={measure:?};measure_consumer={consumer:?};cpu_placement={placement:?}"
+                "measure_pf={measure:?};measure_consumer={consumer:?};cpu_placement={placement:?}"
             );
             agree_controls(&value, context).err()
         });
@@ -562,18 +561,7 @@ pub fn run_cli() {
             drop(mpi_world);
             process::exit(2);
         }
-        // Default tenferro engine width (issue #753): divide the node among its ranks, unless
-        // each rank already has its own CPU placement. Collective; every rank runs it.
-        #[cfg(feature = "mpi")]
-        if let Some(context) = mpi_world.as_ref() {
-            #[cfg(target_os = "linux")]
-            let placed = cpu_placement.is_some();
-            #[cfg(not(target_os = "linux"))]
-            let placed = false;
-            let ranks = context.node_local_size();
-            mvmc_core::sr_backend::set_node_local_ranks(if placed { 1 } else { ranks });
-        }
-        let checked = mvmc_core::stage_backend::validate_selected_stage_backend()
+        let checked = mvmc_core::stage_backend::validate_sr_backend()
             .and_then(|_| mvmc_core::measurement_batch::validate_measurement_pfaffian())
             .and_then(|_| mvmc_core::measurement_batch::validate_measurement_consumer())
             .map(|_| ());

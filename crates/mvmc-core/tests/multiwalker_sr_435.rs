@@ -498,7 +498,6 @@ fn tenferro_cg_multiwalker_oracles_complete_without_shared_stage_deadlock() {
     ] {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
-            .env("MVMC_RS_SR_BACKEND", "tenferro")
             .env("MVMC_RS_TENFERRO_THREADS", "1")
             .env("RAYON_NUM_THREADS", "4")
             .env("OPENBLAS_NUM_THREADS", "1")
@@ -740,10 +739,8 @@ fn thread_reducer_collectives_follow_the_mpi_contract() {
 /// path equals the serial tenferro run byte for byte.
 #[test]
 fn multi_walker_optimization_runs_through_the_tenferro_sr_backend() {
-    use mvmc_core::stage_backend::{set_stage_backend_override, StageBackendKind};
     let _guard = lock();
-    set_stage_backend_override(Some(StageBackendKind::TenferroCpu));
-    let result = std::panic::catch_unwind(|| {
+    {
         let all = cells();
         for cell in all
             .iter()
@@ -773,9 +770,5 @@ fn multi_walker_optimization_runs_through_the_tenferro_sr_backend() {
         let b = multi(&setup(base, &scratch("tf-b"), Some((4, 2, 40))), 2).unwrap();
         assert_eq!(a[0].state.energy.etot, b[0].state.energy.etot);
         assert_eq!(a[1].rng.state_snapshot(), b[1].rng.state_snapshot());
-    });
-    set_stage_backend_override(None);
-    if let Err(e) = result {
-        std::panic::resume_unwind(e);
     }
 }

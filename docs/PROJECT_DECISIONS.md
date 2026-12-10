@@ -259,8 +259,12 @@ To apply it:
   (1) its tests against C pass with such tolerances, (2) it covers every input
   the default must accept, without a hard `Unsupported` error, and (3) it is not
   slower than C order on the recorded benchmark host. The C-order implementation
-  then stays as the test reference.
-- Status on 2026-12-10 (single thread, see `benchmark/tenferro_sr_direct/README.md`):
+  then stays as the test reference. **Superseded** by "tenferro stages are the
+  production implementation" below (#775): the owner switched without waiting for
+  these conditions.
+- Status on 2026-12-10 before #775 (single thread, see
+  `benchmark/tenferro_sr_direct/README.md`). SR was switched by #775; this list
+  records the state that led to it:
   - SR (`MVMC_RS_SR_BACKEND`): Gram 0.8-1.1x, Cholesky faster, S,g assembly
     equal, CG matvec 1.04-1.27x C order. Not switched: the CG product is still
     slower (tensor4all/tenferro-rs#3039).
@@ -286,6 +290,44 @@ To apply it:
     so it fails condition (2). Not switched.
   - Measurement Pfaffian (`MVMC_RS_MEASURE_PF_BACKEND`): runs the C-order PfaPack
     kernel; the per-sample `calc-m-all` default is faster. Not switched.
+
+## tenferro stages are the production implementation (2026-12-10, #775)
+
+**Decision (owner):** remove the double implementations. Where a stage has a tenferro
+implementation, that implementation is the single production implementation. The C-based
+(C-order) implementation moves into test code as a reference implementation. Backward
+compatibility of Rust APIs and of the `MVMC_RS_*_BACKEND` switches is not kept. This
+supersedes the three switch conditions of the previous section; the C 1.4.0 fixtures stay
+the numerical authority, with justified tolerances and an exact RNG contract.
+
+To apply it:
+
+- **Order:** SR first, then the measurement Pfaffian stage, then the measurement stage.
+- **Inputs:** a stage switches only when its tenferro implementation covers every input C
+  accepts. "No backward compatibility" covers Rust APIs, not C's input contract. Until
+  then the C-order code stays in production for the inputs tenferro rejects, and the
+  report says so; a hard `Unsupported` error is never the answer for a valid input.
+- **References:** the relocated C-order code is a secondary reference. Acceptance is the
+  C-fixture tests passing through the tenferro stage.
+- **Kernels that stay:** `calculate_local_energy*`, the `green_func*` kernels (Green
+  measurement, Lanczos, FSZ), the sampler and PfaPack in the sampler. They have no tenferro
+  counterpart and are not duplicates.
+
+Status:
+
+- **SR (#775): switched.**
+  - `TenferroSr` is the only production SR and `MVMC_RS_SR_BACKEND` is removed.
+  - `COrderSr` is in `crates/mvmc-core/tests/support/c_order_sr.rs`.
+  - The failure path reports LAPACK's INFO, and the CG DiagScale bound is justified per
+    component (see `docs/design/tenferro-migration.md`).
+  - The tenferro engine is serial unless `MVMC_RS_TENFERRO_THREADS` is set. This
+    reverses the #767 default (all CPUs divided among the node-local ranks) and keeps SR
+    on one thread, as the C-order BLAS calls were (`serial_blas`). Inner CPU threading
+    therefore stays on Rayon, and a tenferro team is an explicit opt-in.
+  - Opt timings on a 32-thread host are in `docs/manual/12-accelerated-backends.md`
+    section 12.4. At width 1 the runs are within 1.2% of C-order SR, except L64 CG,
+    which is 2% slower. At width 32 the held team slowed sampling by up to 5%.
+- **Measurement Pfaffian and measurement:** not switched yet.
 
 ## CPU threading: Rayon only
 

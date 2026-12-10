@@ -2,10 +2,10 @@
 //!
 //! Port target: `MVMCOptimizers.jl/src/stochastic_opt.jl`.
 //!
-//! Implementation note (do NOT collapse): the direct solver uses the
-//! two-step `dpotrf` -> `dpotrs` form rather than `dposv`. The two-step
-//! form mirrors the upstream call sequence. Diagonal stabilization is applied
-//! during matrix construction, before factorisation.
+//! The direct solver factors S with tenferro's Cholesky and solves with two triangular
+//! solves (`sr_backend::TenferroSr::cholesky_solve`), keeping C's DPOSV contract: a failed
+//! factorization reports LAPACK's INFO and never substitutes. Diagonal stabilization is
+//! applied during matrix construction, before factorisation.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -24,29 +24,6 @@ use crate::state::VmcOptimizationState;
 /// carry their own real-component flags (#676); no remapping happens here.
 pub fn component_is_optimized(data: &ExpertModeData, component: usize) -> bool {
     data.optimization_flags.get(component).copied() == Some(1)
-}
-
-// Fortran LAPACK symbols provided by the system LAPACK library linked via
-// `build.rs`.  The Fortran calling convention passes scalars by pointer and
-// appends a trailing underscore to the routine name.
-extern "C" {
-    fn dpotrf_(
-        uplo: *const u8, // b"U" → upper triangle, b"L" → lower triangle
-        n: *const i32,
-        a: *mut f64, // n×n SPD matrix; overwritten with Cholesky factor
-        lda: *const i32,
-        info: *mut i32, // 0 on success, >0 if not positive-definite
-    );
-    fn dpotrs_(
-        uplo: *const u8, // must match the uplo used in dpotrf_
-        n: *const i32,
-        nrhs: *const i32,
-        a: *const f64, // Cholesky factor from dpotrf_ (read-only)
-        lda: *const i32,
-        b: *mut f64, // RHS on entry, solution on exit
-        ldb: *const i32,
-        info: *mut i32,
-    );
 }
 
 /// Apply one Stochastic Reconfiguration step in real mode.
@@ -518,61 +495,6 @@ mod original_parameter_delta_tests {
     }
 }
 
-/// LAPACK `dpotrf('U')` + `dpotrs('U')` Cholesky factorisation and solve.
-///
-/// `s` is a column-major `n×n` symmetric positive-definite matrix.
-/// On entry only the **upper** triangle is referenced; `dpotrf_` overwrites
-/// it with the Cholesky factor U (A = Uᵀ U).  `dpotrs_` then solves
-/// Uᵀ U x = rhs, overwriting `rhs` with the solution vector.
-///
-/// Julia's `potrf!('U', S)` → `potrs!('U', S, g)` sequence. Exact numerical
-/// agreement also requires matching input construction and BLAS kernels;
-/// fixed sampled-input and end-to-end gates check those separately.
-///
-/// Returns `Err(())` on failed factorization/substitution or nonfinite update,
-/// before parameter mutation. C's stcopt_dposv.c uses DPOSV, which does not
-/// substitute when POTRF returns positive INFO (a non-positive-definite matrix).
-pub(crate) fn cholesky_solve(s: &mut [f64], rhs: &mut [f64], n: usize) -> Result<(), ()> {
-    if n == 0 {
-        return Ok(());
-    }
-    crate::serial_blas::initialize();
-    let n_i32 = n as i32;
-    let lda = n_i32;
-    let mut info = 0_i32;
-    // potrf!('U', S) — upper-triangular Cholesky factorisation in-place.
-    unsafe {
-        dpotrf_(b"U".as_ptr(), &n_i32, s.as_mut_ptr(), &lda, &mut info);
-    }
-    observer::lapack_status(true, info);
-    if info != 0 {
-        return Err(());
-    }
-    let nrhs = 1_i32;
-    // potrs!('U', S, g) — solve Uᵀ U x = g using the factor in the upper
-    // triangle of s (which dpotrf_ just wrote).
-    unsafe {
-        dpotrs_(
-            b"U".as_ptr(),
-            &n_i32,
-            &nrhs,
-            s.as_ptr(),
-            &lda,
-            rhs.as_mut_ptr(),
-            &lda,
-            &mut info,
-        );
-    }
-    observer::lapack_status(false, info);
-    if info != 0 {
-        return Err(());
-    }
-    if rhs.iter().any(|value| !value.is_finite()) {
-        return Err(());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,7 +732,10 @@ mod tests {
         // Symmetric positive-definite 2x2 matrix.
         let mut s = vec![4.0, 1.0, 1.0, 3.0]; // column-major
         let mut b = vec![5.0, 6.0];
-        cholesky_solve(&mut s, &mut b, 2).unwrap();
+        crate::stage_backend::acquire()
+            .sr()
+            .cholesky_solve(&mut s, &mut b, 2)
+            .unwrap();
         // A * x = [4 1; 1 3] * x = [5; 6] -> x = [9/11; 19/11].
         assert!((b[0] - 9.0 / 11.0).abs() < 1e-12);
         assert!((b[1] - 19.0 / 11.0).abs() < 1e-12);
@@ -823,7 +748,10 @@ mod tests {
         let mut matrix = [1.0, 0.0, 0.0, -1.0];
         let mut rhs = [3.25_f64, -7.5_f64];
         let before = rhs.map(f64::to_bits);
-        assert_eq!(cholesky_solve(&mut matrix, &mut rhs, 2), Err(()));
+        let result = crate::stage_backend::acquire()
+            .sr()
+            .cholesky_solve(&mut matrix, &mut rhs, 2);
+        assert_eq!(result, Err(()));
         assert_eq!(rhs.map(f64::to_bits), before);
     }
 

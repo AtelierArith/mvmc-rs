@@ -140,11 +140,6 @@ impl MpiContext {
         })
     }
 
-    /// Number of world ranks on this rank's shared-memory node (collective over the world).
-    pub fn node_local_size(&self) -> usize {
-        self.world.split_shared(self.world.rank()).size() as usize
-    }
-
     /// Zero-based rank in `MPI_COMM_WORLD`.
     pub fn rank(&self) -> usize {
         self.world

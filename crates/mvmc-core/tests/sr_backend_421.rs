@@ -1,4 +1,5 @@
-//! Issue #421: the tenferro SR backend against the C-order oracle.
+//! Issues #421, #775: the production tenferro SR stages against the C-order reference
+//! (`support/c_order_sr.rs`, the former production implementation).
 //!
 //! Every bound below is derived from the operation, not tuned:
 //!
@@ -17,7 +18,11 @@
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
 
-use mvmc_core::sr_backend::{COrderSr, CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
+#[path = "support/c_order_sr.rs"]
+mod c_order_sr;
+
+use c_order_sr::COrderSr;
+use mvmc_core::sr_backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
 use num_complex::Complex64;
 
 const EPS: f64 = f64::EPSILON;
@@ -328,28 +333,23 @@ fn cg_product_matches_c_order_and_caches_constant_operand() {
     cg_case(true);
 }
 
-// ---- end to end: short optimization runs with both backends -------------------------------
+// ---- the captured CG system of a short optimization run ----------------------------------
 
-use mvmc_core::stage_backend::{set_stage_backend_override, tenferro_stats, StageBackendKind};
+use mvmc_core::stage_backend::tenferro_stats;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn run_optimization(
-    fixture: &str,
-    mode: &str,
-    cg: bool,
-    kind: StageBackendKind,
-) -> std::collections::BTreeMap<String, String> {
-    set_stage_backend_override(Some(kind));
+/// A four-step CG optimization of `fixture` (the production run captures its CG systems).
+/// Run-level agreement with C 1.4.0 after SR updates is checked elsewhere: ten direct-SR
+/// optimization rows for real, complex and FSZ inputs (`phase4_zvo_gate*`,
+/// `phase5_zvo_gate_hubbard`), the step-one SR operands for direct and CG runs
+/// (`c_sr_operands_358`) and the CG recurrence on fixed C operands (`sr_cg`).
+fn run_cg_optimization(fixture: &str, mode: &str) {
     let source = repo_root().join("tests/fixtures/physcal_181").join(fixture);
-    let root = std::env::temp_dir().join(format!(
-        "mvmc-issue421-{}-{fixture}-{}-{kind:?}",
-        std::process::id(),
-        u8::from(cg)
-    ));
+    let root = std::env::temp_dir().join(format!("mvmc-issue421-{}-{fixture}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let inputs = root.join("inputs");
     std::fs::create_dir_all(&inputs).unwrap();
@@ -364,7 +364,7 @@ fn run_optimization(
         ("NSROptItrSmp", "4"),
         ("NVMCSample", "60"),
         ("NVMCWarmUp", "10"),
-        ("NSRCG", if cg { "1" } else { "0" }),
+        ("NSRCG", "1"),
         // C 1.4.0 aborts a CG solve that reaches its limit; these short runs
         // continue like the 1.3.0 reference (#682).
         ("NSRCGAbortOnFail", "0"),
@@ -394,114 +394,12 @@ fn run_optimization(
         }
     }
     std::fs::write(inputs.join("modpara.def"), out).unwrap();
-    let output = root.join("output");
     let mut config = mvmc_core::RunConfig::new(4, mode);
-    config.output_dir = Some(output.clone());
+    config.output_dir = Some(root.join("output"));
     config.seed = Some(1);
     mvmc_core::run_para_opt_from_namelist(inputs.join("namelist.def"), config)
-        .unwrap_or_else(|e| panic!("{fixture} {kind:?}: {e}"));
-    let mut files = std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(&output).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        if name.contains("Timer") || name.starts_with("zvo_time") {
-            continue;
-        }
-        files.insert(
-            name.clone(),
-            std::fs::read_to_string(output.join(&name)).unwrap(),
-        );
-    }
-    if std::env::var("KEEP421").is_ok() {
-        eprintln!("kept {}", root.display());
-    } else {
-        let _ = std::fs::remove_dir_all(&root);
-    }
-    files
-}
-
-/// Direct SR is well conditioned on these fixtures: the whole run (energies and optimized
-/// parameters of 4 steps) must agree to `abs 1e-10 / rel 1e-8`. The first measured worst
-/// relative difference is recorded in the assertion message.
-#[test]
-fn direct_sr_run_with_tenferro_tracks_the_c_order_run() {
-    for (fixture, mode) in [
-        ("hubbard_chain_dh_real", "real"),
-        ("heisenberg_chain_cmp", "cmp"),
-    ] {
-        let reference = run_optimization(fixture, mode, false, StageBackendKind::COrder);
-        let accelerated = run_optimization(fixture, mode, false, StageBackendKind::TenferroCpu);
-        assert_eq!(
-            reference.keys().collect::<Vec<_>>(),
-            accelerated.keys().collect::<Vec<_>>()
-        );
-        for (name, text) in &reference {
-            compare_numeric(
-                &format!("{fixture} direct {name}"),
-                text,
-                &accelerated[name],
-                1e-10,
-                1e-8,
-            );
-        }
-    }
-    set_stage_backend_override(None);
-    assert!(tenferro_stats().is_some(), "tenferro backend never used");
-}
-
-fn compare_numeric(label: &str, expected: &str, actual: &str, abs: f64, rel: f64) {
-    let (a, b): (Vec<&str>, Vec<&str>) = (
-        expected.split_whitespace().collect(),
-        actual.split_whitespace().collect(),
-    );
-    assert_eq!(a.len(), b.len(), "{label}: token count");
-    for (x, y) in a.iter().zip(&b) {
-        match (x.parse::<f64>(), y.parse::<f64>()) {
-            (Ok(x), Ok(y)) => numerical_comparison::assert_close(y, x, abs, rel, label),
-            _ => assert_eq!(x, y, "{label}: non-numeric token"),
-        }
-    }
-}
-
-/// CG runs are not compared step by step: with `max_iterations = n` on the ill-conditioned
-/// sampled S, a one-ulp change of the samples moves the C-order solution itself by up to
-/// ~7e-4 (see `cg_difference_is_within_the_conditioning_spread`), and that perturbs every
-/// later step. What must hold exactly is everything that does not depend on that
-/// sensitivity: the file set, the first (pre-update) energy row, and the S structure columns
-/// of the SR info rows (sizes and cuts, the only part that is a discrete contract).
-#[test]
-fn cg_run_with_tenferro_keeps_structure_and_the_pre_update_energy() {
-    for (fixture, mode) in [
-        ("hubbard_chain_dh_real", "real"),
-        ("heisenberg_chain_cmp", "cmp"),
-    ] {
-        let reference = run_optimization(fixture, mode, true, StageBackendKind::COrder);
-        let accelerated = run_optimization(fixture, mode, true, StageBackendKind::TenferroCpu);
-        assert_eq!(
-            reference.keys().collect::<Vec<_>>(),
-            accelerated.keys().collect::<Vec<_>>()
-        );
-        let first = |text: &str| text.lines().next().unwrap_or("").to_owned();
-        compare_numeric(
-            &format!("{fixture} cg first energy row"),
-            &first(&reference["zvo_out.dat"]),
-            &first(&accelerated["zvo_out.dat"]),
-            1e-10,
-            1e-8,
-        );
-        for (r, a) in reference["zvo_SRinfo.dat"]
-            .lines()
-            .zip(accelerated["zvo_SRinfo.dat"].lines())
-            .skip(1)
-        {
-            // Npara Msize optCut diagCut sDiagMax sDiagMin: independent of the solver.
-            let head = |l: &str| l.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
-            assert_eq!(
-                head(r).split(' ').take(4).collect::<Vec<_>>(),
-                head(a).split(' ').take(4).collect::<Vec<_>>()
-            );
-        }
-    }
-    set_stage_backend_override(None);
+        .unwrap_or_else(|e| panic!("{fixture}: {e}"));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ---- CG sensitivity: the tolerance of the CG comparison is the measured conditioning --------
@@ -529,27 +427,21 @@ impl CgObserver for Grab {
 }
 
 /// The first CG system of a real fixture run, solved with `max_iterations = n` as the
-/// runner does. The tenferro-vs-C-order solution difference must not exceed the spread that
-/// C order itself shows when its samples are perturbed by a few ulp (the backend difference
-/// is rounding of the same kind). This is the justification for not comparing CG runs
-/// step by step.
+/// runner does. The production (tenferro) solution may differ from the C-order reference by
+/// no more than the spread that C order itself shows when its samples are perturbed by a few
+/// ulp (the difference is rounding of the same kind). This is why CG runs are compared with
+/// C through their structure and backward error, not step by step.
 #[test]
 fn cg_difference_is_within_the_conditioning_spread() {
     let grab = Rc::new(Grab::default());
     {
         let _guard = install_cg_observer(grab.clone()).unwrap();
-        let _ = run_optimization(
-            "hubbard_chain_dh_real",
-            "real",
-            true,
-            StageBackendKind::COrder,
-        );
+        run_cg_optimization("hubbard_chain_dh_real", "real");
     }
     let (mean, diag, real, grad) = grab.0.borrow().clone().expect("a CG system was prepared");
     let n = mean.len();
     let samples = real.len() / n;
-    let solve = |kind, noise: f64, seed: u64| {
-        set_stage_backend_override(Some(kind));
+    let solve = |production: bool, noise: f64, seed: u64| {
         let mut op = SampledSrOperator::new(n, samples, false);
         op.mean = mean.clone();
         op.diagonal = diag.clone();
@@ -558,7 +450,22 @@ fn cg_difference_is_within_the_conditioning_spread() {
             .iter()
             .map(|v| v * (1.0 + noise * lcg(&mut state)))
             .collect();
-        op.solve(&grad, 1.0 / 60.0, 0.02, 1e-10, n).solution
+        if production {
+            op.solve(&grad, 1.0 / 60.0, 0.02, 1e-10, n).solution
+        } else {
+            op.solve_with_stages(
+                mvmc_core::sr_cg::CgVariant::Plain,
+                &mut COrderSr::default(),
+                &grad,
+                1.0 / 60.0,
+                0.02,
+                1e-10,
+                n,
+                &mvmc_core::SingleProcessReducer,
+            )
+            .unwrap()
+            .solution
+        }
     };
     let relative = |a: &[f64], b: &[f64]| {
         let scale = b.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
@@ -567,7 +474,7 @@ fn cg_difference_is_within_the_conditioning_spread() {
             .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()))
             / scale
     };
-    let base = solve(StageBackendKind::COrder, 0.0, 1);
+    let base = solve(false, 0.0, 1);
     // Perturbations from 1e-16 to 3e-15 relative (about 1 to 14 ulp): the range of the
     // reordering error of a sum of `samples` terms, which is what a different GEMM/summation
     // order does. Sixteen draws instead of three make the maximum independent of which
@@ -576,10 +483,13 @@ fn cg_difference_is_within_the_conditioning_spread() {
     let spread = [1e-16, 3e-16, 1e-15, 3e-15]
         .iter()
         .flat_map(|&noise| (0..4u64).map(move |k| (noise, 2 + k)))
-        .map(|(noise, seed)| relative(&solve(StageBackendKind::COrder, noise, seed), &base))
+        .map(|(noise, seed)| relative(&solve(false, noise, seed), &base))
         .fold(0.0_f64, f64::max);
-    let backend_difference = relative(&solve(StageBackendKind::TenferroCpu, 0.0, 1), &base);
-    set_stage_backend_override(None);
+    let backend_difference = relative(&solve(true, 0.0, 1), &base);
+    assert!(
+        tenferro_stats().is_some(),
+        "the production solve never used tenferro"
+    );
     assert!(
         spread > 1e-6,
         "fixture must be ill conditioned enough to need this argument (spread {spread:e})"

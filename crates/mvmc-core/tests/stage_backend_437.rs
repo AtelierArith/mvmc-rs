@@ -1,9 +1,9 @@
 //! Issue #437: one layered backend object for production and the validation harness.
 
-use mvmc_core::accel_validation::{replay, ReplayConfig};
+use mvmc_core::accel_validation::{reference_sr_s_g, replay, ReplayConfig};
 use mvmc_core::stage_backend::{
-    acquire, parse_stage_backend, set_stage_backend_override, COrderPfaffian, PfaffianStages,
-    PlaneOutcome, StageBackend, StageBackendKind, StageError,
+    acquire, parse_stage_backend, COrderPfaffian, PfaffianStages, PlaneOutcome, StageBackend,
+    StageBackendKind, StageError,
 };
 
 #[test]
@@ -22,7 +22,7 @@ fn selector_values_parse_and_invalid_values_are_errors() {
 }
 
 #[test]
-fn c_order_composite_provides_every_stage() {
+fn c_order_composite_provides_the_pfaffian_but_no_sr_stage() {
     let mut b = StageBackend::c_order();
     assert_eq!(b.label(), "c-order-cpu");
     assert!(b.provider().contains("pfapack"));
@@ -46,11 +46,14 @@ fn c_order_composite_provides_every_stage() {
     for pf in &out.pf {
         assert!((pf - 8.0).abs() < 1e-12);
     }
-    // the SR slot answers too (S and g of a one-parameter system)
-    let sg = b
-        .sr()
-        .sr_s_g(&[1.0, -1.0], 2, 1, &[2.0, 4.0], &[0.5, 0.5])
-        .unwrap();
+    // Production SR runs on tenferro only (#775): the C-order composite has no SR stage.
+    let (o, e, w) = ([1.0, -1.0], [2.0, 4.0], [0.5, 0.5]);
+    assert!(matches!(
+        b.sr().sr_s_g(&o, 2, 1, &e, &w),
+        Err(StageError::Unsupported(_))
+    ));
+    // The harness oracle: S and g of a one-parameter system from their defining sums.
+    let sg = reference_sr_s_g(&o, 2, 1, &e, &w);
     assert!((sg.s[0] - 1.0).abs() < 1e-15 && (sg.g[0] + 1.0).abs() < 1e-15);
 }
 
@@ -90,11 +93,10 @@ fn tenferro_cpu_composite_provides_the_pfaffian_stage() {
     );
 }
 
-/// Validated means deployed: the object production acquires for the selected kind is the
-/// object the harness replays, and a replay through it matches the oracle.
+/// Validated means deployed: the object production acquires is the object the harness
+/// replays, and a replay through it matches the oracle.
 #[test]
 fn the_harness_drives_the_object_production_acquires() {
-    set_stage_backend_override(Some(StageBackendKind::TenferroCpu));
     let label = {
         let mut handle = acquire();
         let label = handle.backend().label();
@@ -107,6 +109,4 @@ fn the_harness_drives_the_object_production_acquires() {
     };
     assert_eq!(label, "tenferro-cpu");
     assert!(mvmc_core::stage_backend::tenferro_stats().is_some());
-    set_stage_backend_override(None);
-    assert_eq!(acquire().backend().label(), "c-order-cpu");
 }

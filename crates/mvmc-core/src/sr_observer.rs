@@ -288,7 +288,7 @@ pub(super) fn not_solved(data: &ExpertModeData, mode: DirectMode, reason: NotSol
 }
 
 #[inline]
-pub(super) fn lapack_status(factorization: bool, info: i32) {
+pub(crate) fn lapack_status(factorization: bool, info: i32) {
     if !ENABLED.with(Cell::get) {
         return;
     }

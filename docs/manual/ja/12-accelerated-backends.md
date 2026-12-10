@@ -17,8 +17,8 @@
 
 | 構成要素 | 場所 | 内容 | 通常の `mvmc` 実行で使われるか |
 |-----------|-------|--------------|---------------------------------|
-| 統一ステージバックエンド | `crates/mvmc-core/src/stage_backend.rs`、`sr_backend.rs`(#421、#437) | `SrStages`(Gram、S/g 組み立て、Cholesky 求解、CG 積)、`PfaffianStages`、`MeasurementStages` を 1 つの `StageBackend` にまとめたもの | はい: `MVMC_RS_SR_BACKEND`、`MVMC_RS_MEASURE_PF_BACKEND`、`MVMC_RS_MEASURE_BACKEND` 経由 |
-| tenferro による SR | `sr_backend.rs` の `TenferroSr`(#421) | SR ステージを CPU(`cpu-faer`)上の tenferro `dot_general`/`cholesky`/`triangular_solve` で実行 | はい: `MVMC_RS_SR_BACKEND=tenferro` |
+| 統一ステージバックエンド | `crates/mvmc-core/src/stage_backend.rs`、`sr_backend.rs`(#421、#437) | `SrStages`(Gram、S/g 組み立て、Cholesky 求解、CG 積)、`PfaffianStages`、`MeasurementStages` を 1 つの `StageBackend` にまとめたもの | SR は常に。測定ステージは `MVMC_RS_MEASURE_PF_BACKEND`、`MVMC_RS_MEASURE_BACKEND` 経由 |
+| tenferro による SR | `sr_backend.rs` の `TenferroSr`(#421) | SR ステージを CPU(`cpu-faer`)上の tenferro `dot_general`/`cholesky`/`triangular_solve` で実行 | はい: 本番の唯一の SR(#775) |
 | tenferro による測定ステージ B | `measurement_backend.rs` の `TenferroMeasurement`(#518) | 局所エネルギーの比テーブルと Slater 微分をテンソル縮約で計算(実数、非 FSZ) | はい: `MVMC_RS_MEASURE_BACKEND=tenferro` |
 | バッチ Pfaffian と逆行列 | `crates/mvmc-gpu`(#423) | `[n,n,NQP,B]` 平面の Pfaffian/逆行列の CPU 版、tenferro-native、`ExtensionOp` | いいえ: ライブラリとハーネス |
 | 検証ハーネス | `crates/mvmc-core/src/accel_validation.rs`(#424) | 教師強制リプレイ、判定反転検出器、再現性、ベンチマークメタデータ | テスト用ツール |
@@ -39,7 +39,7 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
   -E 'binary(multichain) | binary(multiwalker_sr_435) | binary(stage_backend_437) | binary(sr_backend_421)'
 ```
 
-実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します（プロセス内で最初にそうなったときに警告を表示します）。tenferro CPU Engine の幅は `MVMC_RS_TENFERRO_THREADS`、`RAYON_NUM_THREADS` の順に決まり、どちらも未設定なら利用可能な CPU 数を同一ノードの MPI ランク数で割った値（最低 1、`MVMC_RS_MPI_CPUS_PER_RANK` 使用時は各ランクに割り当てた CPU 数）です。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
+実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します（プロセス内で最初にそうなったときに警告を表示します）。tenferro CPU Engine の幅は `MVMC_RS_TENFERRO_THREADS` で決まり、未設定なら 1 スレッドです(#775。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は Rayon に統一しています)。`RAYON_NUM_THREADS` は幅に影響しません。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
 
 ### 実験的な Linux MPI CPU 割当
 
@@ -86,22 +86,24 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 ## 12.4 バックエンドの選択
 
-`MVMC_RS_SR_BACKEND`([8.5](08-running.md#85-環境変数))は本番が SR ステージに使うバックエンドを、`MVMC_RS_MEASURE_PF_BACKEND` と `MVMC_RS_MEASURE_BACKEND` は測定ステージ A の Pfaffian の生成元とステージ B の消費側を選びます。セレクタは `parse_stage_backend`、`parse_measurement_pfaffian`、`parse_measurement_consumer`(`crates/mvmc-core/src/stage_backend.rs`、`crates/mvmc-core/src/measurement_batch.rs`)が解析します。
+**SR にセレクタはありません。** 本番の SR は常に tenferro の CPU Engine 上の `TenferroSr` で実行します(#775)。対象は Gram 積(`observables.rs` の `finalize_oo_store_real` と複素版ファイナライザ)、S/g の組み立てと Cholesky 求解(`sr.rs`)、CG 積(`sr_cg.rs`)です。以前の C 順序実装(BLAS `dgemm`/`dgemv`、LAPACK `dpotrf`/`dpotrs`、複素 Gram の逐次和)はテスト用の参照実装としてのみ残っています(`crates/mvmc-core/tests/support/c_order_sr.rs`)。`MVMC_RS_SR_BACKEND` はもう読みません。分解に失敗したときは C の DPOSV と同じく前進・後退代入を行わず、LAPACK の INFO(正定値でない最初の首座小行列の次数)を SR の記録に残します。サンプラは常に C 順序のカーネルを使います。
+
+`MVMC_RS_MEASURE_PF_BACKEND` と `MVMC_RS_MEASURE_BACKEND`([8.5](08-running.md#85-環境変数))は、測定ステージ A の Pfaffian の生成元とステージ B の消費側を選びます。セレクタは `parse_stage_backend`、`parse_measurement_pfaffian`、`parse_measurement_consumer`(`crates/mvmc-core/src/stage_backend.rs`、`crates/mvmc-core/src/measurement_batch.rs`)が解析します。
 
 | 値 | バックエンド | 備考 |
 |-------|---------|-------|
-| 未設定、空、`c`、`c-order`、`corder`、`default` | C 順序 CPU(`COrderSr` + `COrderPfaffian` + `COrderMeasurement`) | デフォルトであり整合性のオラクル。従来のインラインコードとバイト単位で同一 |
-| `tenferro`、`tenferro-cpu` | CPU Engine 上の tenferro 直接 API(借用ビュー、ステージごとに Engine を 1 回借用)。Pfaffian スロットは PfaPack 拡張演算の CPU カーネルをその場で実行(`TenferroPfaffian`、#613、#753) | 1 スレッドで OpenBLAS/LAPACK 比: Gram 0.8〜1.1 倍、Cholesky は高速、S,g 組立は同等、CG matvec 1.04〜1.27 倍(`benchmark/tenferro_sr_direct/README.md`) |
+| 未設定、空、`c`、`c-order`、`corder`、`default` | C 順序 CPU(`COrderPfaffian` + `COrderMeasurement`) | 測定のデフォルト |
+| `tenferro`、`tenferro-cpu` | CPU Engine 上の tenferro 直接 API(借用ビュー、ステージごとに Engine を 1 回借用)。Pfaffian スロットは PfaPack 拡張演算の CPU カーネルをその場で実行(`TenferroPfaffian`、#613、#753) | 実数かつ非 FSZ の入力のみ |
 
 `MVMC_RS_MEASURE_PF_BACKEND` はさらに `calc-m-all`(デフォルト、サンプルごとの C 順序カーネル)を、`MVMC_RS_MEASURE_BACKEND` はさらに `direct`/`inline`(インラインの C 順序呼び出し)を受け付けます。
 
 規則:
 
-- **不正な値はエラーで、フォールバックはしません。** CLI は起動時に、ファイルを読み書きする前に一度だけ全セレクタを検証します。削除された `cuda`/`cuda:N` を含む不正な値(`MVMC_RS_SR_BACKEND="cuda" is not one of c-order, tenferro`)や利用できないバックエンドは `error: <変数名>: ...` を表示し、他のオプションエラーと同じく使用法エラーの終了ステータス `2` で終了します([8.1](08-running.md#81-mvmcコマンド))。出力ディレクトリは作られません。MPI では全ランクが合意に参加するので、全ランクがそろって停止します。この事前チェックを経ずに本番コードに到達したライブラリ呼び出し(`selected_stage_backend`、`acquire`)は同じメッセージで panic します。
-- **ルーティングされる範囲。** `MVMC_RS_SR_BACKEND` がルーティングするのは SR ステージのみです。Gram 積(`observables.rs` の `finalize_oo_store_real` と複素版ファイナライザ)、S/g の組み立てと Cholesky 求解(`sr.rs`)、CG 積(`sr_cg.rs`)。サンプラは常に C 順序のカーネルを使います。
-- **デフォルト以外のバックエンドはプロセスごとに 1 回だけ構築され**共有されます(tenferro ランタイムは高価です)。定数の CG オペランドは明示的なバージョンカウンタのもとでキャッシュされます。
-- **(観測)** デフォルト feature のリリースビルド(Linux x86_64)で `benchmark/hubbard_chain/inputs/hubbard_chain_L16`、`--nsteps 3 --nsmp 2` を実行すると、`tenferro` は `c-order` と同じファイル群(`zqp_opt.dat`、`zqp_*_opt.dat`、`zvo_out.dat`、`zvo_var.dat`、`zvo_SRinfo.dat`、`zvo_time_001.dat`)を書きます。`zvo_out.dat` の最初の 2 ステップは同一で、3 ステップ目は最後の桁が異なり、`zqp_opt.dat` の差は絶対値で最大 `5.7e-14` です。`tenferro` の 2 回の実行はバイト単位で同一です。出力はデフォルトとバイト単位では**一致しない**ため、オプトインで、許容誤差に対して確認します。この短い実行は例示であり、検証ではありません。
-- **状態はプロセス全体のものです。** バックエンドを指定する `mvmc` のコマンドラインオプションはありません。テストは `set_stage_backend_override` を使います。
+- **不正な値はエラーで、フォールバックはしません。** CLI は起動時に、ファイルを読み書きする前に一度だけ tenferro の SR バックエンドを開き、測定のセレクタをすべて検証します。削除された `cuda`/`cuda:N` を含む不正な値、Engine の不正な設定(例: `MVMC_RS_TENFERRO_THREADS=0`。`error: tenferro SR backend: ...` と表示)、利用できないバックエンドは `error: <名前>: ...` を表示し、他のオプションエラーと同じく使用法エラーの終了ステータス `2` で終了します([8.1](08-running.md#81-mvmcコマンド))。出力ディレクトリは作られません。MPI では全ランクが合意に参加するので、全ランクがそろって停止します。この事前チェックを経ずに本番コードに到達したライブラリ呼び出し(`acquire`)は同じメッセージで panic します。
+- **tenferro バックエンドはプロセスごとに 1 回だけ構築され**共有されます(tenferro の Engine は高価です)。定数の CG オペランドは明示的なバージョンカウンタのもとでキャッシュされます。幅は `MVMC_RS_TENFERRO_THREADS`、なければ 1 スレッドです。
+- **(観測、2026-12-10、Ryzen 9 9955HX、32 ハードウェアスレッド)** Opt 全体の時間(リリースビルド、`benchmark/hubbard_chain/inputs`、300 ステップ、2 回の平均)を、C 順序の SR(セレクタがあった最後のビルド)/ 幅 32(以前の既定、全 CPU)の tenferro SR / 幅 1(#775 以降の既定)の tenferro SR の順に示します。L32 直接法 8.38 / 8.80 / 8.38 秒、L32 CG(`NSRCG 1`)8.84 / 9.08 / 8.95 秒、L64 直接法 38.11 / 38.94 / 38.46 秒、L64 CG 39.26 / 39.42 / 40.07 秒。幅 32 では、保持される tenferro のチームがサンプリング区間を遅くします(L32 で 0.3 秒)。`MVMC_RS_TENFERRO_SPIN_POLLS=0` では L32 直接法が 8.58 秒です。幅 1 と幅 32 の出力はバイト単位で同一です。既定は幅 1 です。幅 32 より遅いのは L64 CG(1.6%)だけで、2 つ目のスレッドプールも作りません。
+- **C とはバイト単位で一致しません。** SR の行列と解は、`docs/NUMERICAL_COMPARISONS.md` で導出した許容誤差の範囲で C 1.4.0 のフィクスチャと一致します。**(観測)** L64 で C 順序の SR と比べると(同じシード)、直接法では 300 ステップ全体でエネルギーの相対差が 6e-12 以内です(最大はエネルギーが 0 をまたぐステップ 94)。`NSRCG 1` ではすべての求解が反復の上限で止まって収束しません。ステップ 1 のエネルギーの差は 7e-10、ステップ 50 では 6e-9 で、その後まだ下降中の軌道が離れていきます(ステップ 300 で 4%)。同じ入力とシードの 2 回の実行はバイト単位で同一です。
+- **状態はプロセス全体のものです。** バックエンドを指定する `mvmc` のコマンドラインオプションはありません。テストは `set_measurement_backend_override` と `set_measurement_consumer_override` を使います。
 
 ### Rust からバックエンドを使う
 

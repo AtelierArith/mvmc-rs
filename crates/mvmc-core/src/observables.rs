@@ -356,8 +356,7 @@ pub fn finalize_oo_store_real(
     }
     let active =
         &sr_opt_o_store[options.sample_start * n..(options.sample_start + sample_size) * n];
-    // The Gram product runs through the selected SR backend (issue #421): the default C-order
-    // backend is the former inline SYRK / muladd code, unchanged.
+    // The Gram product runs on the tenferro SR backend (issues #421, #775).
     let mut backend = crate::stage_backend::acquire();
     backend
         .sr()
@@ -432,8 +431,8 @@ pub fn finalize_oo_store(
         return;
     }
 
-    // Sample order of the Gram sum: see the module docs of `sr_backend` (the default C-order
-    // backend pins the sequential per-entry sum; the tenferro backend is opt-in).
+    // Sample order of the Gram sum: see the module docs of `sr_backend` (`dot_general` may
+    // reassociate C's sequential per-entry sum).
     let mut backend = crate::stage_backend::acquire();
     let gram = backend
         .sr()
@@ -446,34 +445,6 @@ pub fn finalize_oo_store(
         .expect("SR store Gram must run");
     // The Gram is already column-major `G[i + j n] = sum_s O[i,s] conj(O[j,s])`, C's layout.
     sr_opt_oo[..size_2 * size_2].copy_from_slice(&gram);
-}
-
-// The authoritative complex finalizer's sequential sample sum lives in
-// `sr_backend::c_order_gram_complex`; a general einsum/GEMM backend can change rounding and
-// signed zeros, which changes the direct SR input even when the RNG trajectory is identical.
-#[cfg(test)]
-fn sr_store_gram_julia(
-    store: &tenferro_tensor::TypedTensor<Complex64>,
-) -> tenferro_tensor::Result<tenferro_tensor::TypedTensor<Complex64>> {
-    let shape = store.shape();
-    assert_eq!(shape.len(), 2, "SR store must be [component, sample]");
-    let (n, samples) = (shape[0], shape[1]);
-    let gram = crate::sr_backend::c_order_gram_complex(store.host_data()?, n, samples);
-    tenferro_tensor::TypedTensor::from_vec_col_major(vec![n, n], gram)
-}
-
-// The current Slater derivative buffers are still Vec-backed and live in a
-// per-sample hot path. Keep the tensor einsum contract tested here, but do not
-// pay a Vec -> tensor conversion for every sample until the store is tensor-backed.
-#[allow(dead_code)]
-fn qp_weighted_orbital_sum_einsum(
-    backend: &mut tenferro_cpu::CpuEngine,
-    weights: &tenferro_tensor::TypedTensor<Complex64>,
-    buffer: &tenferro_tensor::TypedTensor<Complex64>,
-) -> tenferro_tensor::Result<tenferro_tensor::TypedTensor<Complex64>> {
-    use tenferro_einsum::EinsumOps;
-
-    [buffer, weights].einsum("oq,q->o", backend)
 }
 
 /// Diagonal-only Hamiltonian terms (no off-diagonal Green-function calls).
@@ -4226,96 +4197,6 @@ mod tests {
         assert_eq!(sr_opt_oo[1], Complex64::new(5.0, 10.0));
         assert_eq!(sr_opt_oo[2], Complex64::new(5.0, -10.0));
         assert_eq!(sr_opt_oo[3], Complex64::new(25.0, 0.0));
-    }
-
-    #[test]
-    fn sr_store_gram_julia_matches_manual_complex_reference() {
-        let store = tenferro_tensor::TypedTensor::<Complex64>::from_vec_col_major(
-            vec![2, 3],
-            vec![
-                Complex64::new(1.0, 1.0),
-                Complex64::new(2.0, -1.0),
-                Complex64::new(-3.0, 0.5),
-                Complex64::new(4.0, 2.0),
-                Complex64::new(-1.5, 3.0),
-                Complex64::new(0.25, -0.75),
-            ],
-        )
-        .expect("typed tensor");
-
-        let gram = sr_store_gram_julia(&store).expect("source-ordered Gram");
-        let gram_data = gram.host_data().expect("host data");
-
-        let mut expected = [Complex64::new(0.0, 0.0); 4];
-        let store_data = store.host_data().expect("host data");
-        for i in 0..2 {
-            for j in 0..2 {
-                let mut acc = Complex64::new(0.0, 0.0);
-                for s in 0..3 {
-                    let a = store_data[i + s * 2];
-                    let b = store_data[j + s * 2];
-                    acc += a * b.conj();
-                }
-                expected[i + j * 2] = acc;
-            }
-        }
-
-        crate::numerical_comparison::assert_values_close(
-            gram_data.iter().flat_map(|z| [z.re, z.im]),
-            expected.iter().flat_map(|z| [z.re, z.im]),
-            24.0 * f64::EPSILON,
-            24.0 * f64::EPSILON,
-            "three-sample manual Gram",
-        );
-    }
-
-    #[test]
-    fn qp_weighted_orbital_sum_einsum_matches_manual_complex_reference() {
-        let mut backend = tenferro_cpu::CpuEngine::serial();
-        let buffer = tenferro_tensor::TypedTensor::<Complex64>::from_vec_col_major(
-            vec![2, 3],
-            vec![
-                Complex64::new(1.0, 0.0),
-                Complex64::new(2.0, 1.0),
-                Complex64::new(-1.0, 0.5),
-                Complex64::new(0.0, -2.0),
-                Complex64::new(3.0, 1.5),
-                Complex64::new(-4.0, 0.25),
-            ],
-        )
-        .expect("typed tensor");
-        let weights = tenferro_tensor::TypedTensor::<Complex64>::from_vec_col_major(
-            vec![3],
-            vec![
-                Complex64::new(0.5, 0.0),
-                Complex64::new(-1.0, 1.0),
-                Complex64::new(2.0, -0.5),
-            ],
-        )
-        .expect("typed tensor");
-
-        let weighted =
-            qp_weighted_orbital_sum_einsum(&mut backend, &weights, &buffer).expect("einsum result");
-        let weighted_data = weighted.host_data().expect("host data");
-
-        let buffer_data = buffer.host_data().expect("host data");
-        let weights_data = weights.host_data().expect("host data");
-        let mut expected = [Complex64::new(0.0, 0.0); 2];
-        for o in 0..2 {
-            let mut acc = Complex64::new(0.0, 0.0);
-            for q in 0..3 {
-                acc += buffer_data[o + q * 2] * weights_data[q];
-            }
-            expected[o] = acc;
-        }
-
-        crate::numerical_comparison::assert_values_close(
-            weighted_data.iter().flat_map(|z| [z.re, z.im]),
-            expected.iter().flat_map(|z| [z.re, z.im]),
-            24.0 * f64::EPSILON,
-            24.0 * f64::EPSILON,
-            "three-QP weighted orbital sum",
-        );
     }
 
     #[test]
