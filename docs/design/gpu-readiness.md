@@ -10,7 +10,7 @@ earlier C-order migration plan and its measurements.
 2026-11-04 update (#643): the legacy C-order GPU `StageBackend` route (`gpu-cuda` feature,
 CUDA provider, `MVMC_RS_*_BACKEND=cuda`, the CUDA sampler/measurement/SR stages) was removed.
 GPU work uses only the resident Opt/PhysCal runners. The tenferro CPU stages
-(tenferro SR, the only production SR since #775; `MVMC_RS_MEASURE_BACKEND=tenferro`) and the sections that
+(tenferro SR, the only production SR since #775; the tenferro measurement stage, the only measurement since #778) and the sections that
 describe them stay current; the remaining CUDA text is historical.
 
 Status: design and inventory (issue #417, related to #185, #360, #361). No production

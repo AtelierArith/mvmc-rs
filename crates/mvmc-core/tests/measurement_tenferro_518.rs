@@ -5,19 +5,14 @@
 //!     agrees with `COrderMeasurement` within the documented reordering bound.
 //! (b) Two-body Green terms are added after the tensor transfer energy with the C-order
 //!     kernel, in C's order, so the stage keeps the same bound (issue #778).
-//! (c) A short optimization with `MVMC_RS_MEASURE_BACKEND=tenferro` matches the C-order
-//!     run within the propagated bound, so the selection path is exercised end to end, with
-//!     and without two-body terms.
-//! (d) The stage covers every input (issue #778): samples outside the tensor class (complex,
-//!     FSZ, RBM, indirect projection tables) run the C-order kernels inside the stage, so
-//!     their optimization output is byte-identical to the inline run.
+//!
+//! The stage is the only production measurement since #778, so every runner test against the
+//! C 1.4.0 fixtures exercises it end to end (complex, FSZ, RBM and indirect-projection inputs
+//! run the C-order kernels inside the stage).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use mvmc_core::accel_validation::COrderMeasurement;
-use mvmc_core::measurement_batch::{set_measurement_consumer_override, MeasurementConsumer};
 use mvmc_core::observables::calculate_ip_real;
 use mvmc_core::pfaffian::calc_m_all_real;
 use mvmc_core::stage_backend::{MeasurementInput, MeasurementStages};
@@ -29,10 +24,6 @@ use num_complex::Complex64;
 
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
-
-/// The selection override is process-wide; serialize the tests that set it (nextest runs
-/// each test in its own process, but `cargo test` shares threads).
-static SERIAL: Mutex<()> = Mutex::new(());
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -287,208 +278,4 @@ fn tenferro_measurement_adds_two_body_terms_in_c_order() {
         1e-13,
         "tenferro Slater derivative with PairHop",
     );
-}
-
-// ---- end-to-end selection path ---------------------------------------------------------
-
-fn copy_inputs(fixture: &str, tag: &str) -> (PathBuf, PathBuf) {
-    let source = repo_root().join("tests/fixtures/physcal_181").join(fixture);
-    let root = std::env::temp_dir().join(format!(
-        "mvmc-issue518-{}-{fixture}-{tag}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    let inputs = root.join("inputs");
-    std::fs::create_dir_all(&inputs).unwrap();
-    for entry in std::fs::read_dir(source.join("inputs")).unwrap() {
-        let entry = entry.unwrap();
-        std::fs::copy(entry.path(), inputs.join(entry.file_name())).unwrap();
-    }
-    (root, inputs)
-}
-
-fn rewrite_modpara(inputs: &Path, overrides: &[(&str, &str)]) {
-    let modpara = std::fs::read_to_string(inputs.join("modpara.def")).unwrap();
-    let mut out = String::new();
-    let mut seen = Vec::new();
-    for line in modpara.lines() {
-        let key = line.split_whitespace().next().unwrap_or("");
-        match overrides.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-            Some((k, v)) => {
-                seen.push(*k);
-                out.push_str(&format!("{k} {v}\n"));
-            }
-            None => {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-    }
-    for (k, v) in overrides {
-        if !seen.contains(k) {
-            out.push_str(&format!("{k} {v}\n"));
-        }
-    }
-    std::fs::write(inputs.join("modpara.def"), out).unwrap();
-}
-
-fn optimization(
-    fixture: &str,
-    consumer: Option<MeasurementConsumer>,
-    tag: &str,
-) -> BTreeMap<String, String> {
-    set_measurement_consumer_override(consumer);
-    let (root, inputs) = copy_inputs(fixture, tag);
-    rewrite_modpara(
-        &inputs,
-        &[
-            ("NVMCCalMode", "0"),
-            ("NSROptItrStep", "2"),
-            ("NSROptItrSmp", "2"),
-            ("NVMCSample", "20"),
-            ("NVMCWarmUp", "5"),
-            ("NSRCG", "0"),
-            ("NStore", "1"),
-            ("NDataIdxStart", "1"),
-            ("NDataQtySmp", "1"),
-            ("NLanczosMode", "0"),
-        ],
-    );
-    let output = root.join("output");
-    let mut config = mvmc_core::RunConfig::new(2, "real");
-    config.output_dir = Some(output.clone());
-    config.seed = Some(1);
-    config.enable_opt_trans = Some(fixture.contains("opttrans"));
-    mvmc_core::run_para_opt_from_namelist(inputs.join("namelist.def"), config)
-        .unwrap_or_else(|e| panic!("{tag}: {e}"));
-    let mut files = BTreeMap::new();
-    for entry in std::fs::read_dir(&output).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        if name.contains("Timer") || name.starts_with("zvo_time") {
-            continue;
-        }
-        files.insert(
-            name.clone(),
-            std::fs::read_to_string(output.join(&name)).unwrap(),
-        );
-    }
-    let _ = std::fs::remove_dir_all(&root);
-    files
-}
-
-/// The selected tenferro measurement stage runs in production and every numeric output
-/// token matches the C-order run within the propagated bound (the stage changes only the
-/// last bits of each sample's energy/derivative, then two SR steps amplify them). Bound
-/// `abs 1e-12 / rel 1e-11` against a measured worst 1.49e-13 absolute and 2.60e-13
-/// relative; any layout or sign defect would show up as an O(1) deviation instead.
-#[test]
-fn tenferro_measurement_selection_matches_c_order_optimization() {
-    let (reference, _) = assert_optimization_within_bound("hubbard_chain_real", 1e-12, 1e-11);
-    assert!(!reference.is_empty());
-}
-
-/// Two-body terms (issue #778): `heisenberg_chain_real` has Exchange terms and no Transfer
-/// terms (`NTransfer 0`), so the stage computes the local energy exactly as the inline run
-/// (host diagonal plus the C-order two-body kernel), and the energy before the first SR
-/// update (`zvo_out.dat` row 0) is bit-identical. The first divergence is the tensor fold of
-/// the Slater derivative (per sample at most a few ulps, test (a)). The SR solve amplifies it:
-/// this spin model with 20 samples and `DSROptRedCut 1e-10` keeps nearly singular directions of
-/// S: the measured parameter deviation after the first step is 4.5e-9 absolute (2.5e-9
-/// relative), and the worst over all outputs is 5.7e-9 absolute and 7.3e-9 relative
-/// (`|value| > 1e-6`), an amplification of about 5e6 of the per-sample deviation. Bound `abs 1e-7 / rel 1e-7`: an O(1) defect in a
-/// derivative component would move a parameter by `O(DSROptStepDt) = O(1e-2)` instead.
-#[test]
-fn tenferro_measurement_with_two_body_terms_matches_c_order_optimization() {
-    let (reference, staged) = assert_optimization_within_bound("heisenberg_chain_real", 1e-7, 1e-7);
-    let first_row = |files: &BTreeMap<String, String>| {
-        files["zvo_out.dat"]
-            .lines()
-            .find(|line| !line.trim_start().starts_with('#'))
-            .unwrap()
-            .to_string()
-    };
-    assert_eq!(
-        first_row(&staged),
-        first_row(&reference),
-        "energy before the first SR step"
-    );
-}
-
-/// Samples outside the tensor class run the C-order kernels inside the stage (issue #778):
-/// complex (`heisenberg_chain_cmp`), FSZ (`heisenberg_chain_fsz`), indirect projection tables
-/// (`hubbard_chain_dh_real`) and RBM (`hubbard_chain_dh_rbm_opttrans`). The optimization output
-/// is byte-identical to the inline run.
-#[test]
-fn tenferro_measurement_runs_the_c_order_kernels_outside_the_tensor_class() {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for fixture in [
-        "heisenberg_chain_cmp",
-        "heisenberg_chain_fsz",
-        "hubbard_chain_dh_real",
-        "hubbard_chain_dh_rbm_opttrans",
-    ] {
-        let reference = optimization(fixture, Some(MeasurementConsumer::Direct), "ref");
-        let staged = optimization(fixture, Some(MeasurementConsumer::Tenferro), "tenferro");
-        set_measurement_consumer_override(None);
-        assert_eq!(
-            reference.keys().collect::<Vec<_>>(),
-            staged.keys().collect::<Vec<_>>(),
-            "{fixture}: file set"
-        );
-        for (name, expected) in &reference {
-            assert_eq!(&staged[name], expected, "{fixture}: {name} differs");
-        }
-    }
-}
-
-fn assert_optimization_within_bound(
-    fixture: &str,
-    abs: f64,
-    rel: f64,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let reference = optimization(fixture, Some(MeasurementConsumer::Direct), "ref");
-    let staged = optimization(fixture, Some(MeasurementConsumer::Tenferro), "tenferro");
-    set_measurement_consumer_override(None);
-    assert_eq!(
-        reference.keys().collect::<Vec<_>>(),
-        staged.keys().collect::<Vec<_>>(),
-        "file set"
-    );
-    let mut worst_abs = 0.0_f64;
-    let mut worst_rel_large = 0.0_f64;
-    for (name, expected) in &reference {
-        for (row, (a, e)) in staged[name].lines().zip(expected.lines()).enumerate() {
-            if e.trim_start().starts_with('#') {
-                continue;
-            }
-            let a: Vec<&str> = a.split_whitespace().collect();
-            let e: Vec<&str> = e.split_whitespace().collect();
-            assert_eq!(a.len(), e.len(), "{name}: row {row} column count");
-            for (column, (x, y)) in a.iter().zip(&e).enumerate() {
-                match (x.parse::<f64>(), y.parse::<f64>()) {
-                    (Ok(x), Ok(y)) => {
-                        let scale = x.abs().max(y.abs()).max(1e-300);
-                        let difference = (x - y).abs();
-                        worst_abs = worst_abs.max(difference);
-                        if scale > 1e-6 {
-                            worst_rel_large = worst_rel_large.max(difference / scale);
-                        }
-                        numerical_comparison::assert_close(
-                            x,
-                            y,
-                            abs,
-                            rel,
-                            format!("{fixture}: {name}: row {row} column {column}"),
-                        );
-                    }
-                    _ => assert_eq!(x, y, "{fixture}: {name}: row {row} column {column}"),
-                }
-            }
-        }
-    }
-    println!(
-        "{fixture}: end-to-end worst absolute difference {worst_abs:.2e}, worst relative (|value| > 1e-6) {worst_rel_large:.2e}"
-    );
-    (reference, staged)
 }

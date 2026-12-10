@@ -154,10 +154,11 @@ fn optimization_with_rbm_and_opttrans_is_worker_invariant() {
 fn all_hamiltonian_terms_are_worker_invariant() {
     assert_worker_invariant(
         "opt:hubbard_all_terms_lanczos1:0",
+        // The measurement's transfer energy is the stage's tensor contraction (#778), so the
+        // pooled Transfer term path is not used in Opt.
         &[
             "parallel_qp_items",
             "parallel_entry_items",
-            "parallel_term_items",
             "parallel_region_items",
         ],
     );
@@ -167,10 +168,11 @@ fn all_hamiltonian_terms_are_worker_invariant() {
 fn interall_energy_is_worker_invariant_in_optimization() {
     assert_worker_invariant(
         "opt-interall:hubbard_all_terms_lanczos1:0",
+        // The measurement's transfer energy is the stage's tensor contraction (#778), so the
+        // pooled Transfer term path is not used in Opt.
         &[
             "parallel_qp_items",
             "parallel_entry_items",
-            "parallel_term_items",
             "parallel_region_items",
         ],
     );

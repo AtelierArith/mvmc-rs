@@ -474,8 +474,8 @@ pub fn run_cli() {
     #[cfg(all(feature = "mpi", target_os = "linux"))]
     let mut cpu_placement: Option<mvmc_core::mpi::CpuPlacementGuard> = None;
 
-    // Open the tenferro SR backend and resolve the measurement backends selected by
-    // `MVMC_RS_MEASURE_PF_BACKEND` and `MVMC_RS_MEASURE_BACKEND` once, before
+    // Resolve the measurement Pfaffian source selected by `MVMC_RS_MEASURE_PF_BACKEND` once,
+    // before
     // any file is read or written (issue #464). An invalid value or an unavailable backend is a
     // usage error (status 2), never a panic in the first SR step; under MPI every rank takes part
     // in the agreement, so all ranks stop together.
@@ -483,12 +483,8 @@ pub fn run_cli() {
         #[cfg(feature = "mpi")]
         let control_error = mpi_world.as_ref().and_then(|context| {
             let measure = std::env::var(mvmc_core::measurement_batch::MEASURE_PF_VARIABLE).ok();
-            let consumer =
-                std::env::var(mvmc_core::measurement_batch::MEASURE_CONSUMER_VARIABLE).ok();
             let placement = std::env::var_os("MVMC_RS_MPI_CPUS_PER_RANK");
-            let value = format!(
-                "measure_pf={measure:?};measure_consumer={consumer:?};cpu_placement={placement:?}"
-            );
+            let value = format!("measure_pf={measure:?};cpu_placement={placement:?}");
             agree_controls(&value, context).err()
         });
         #[cfg(feature = "mpi")]
@@ -554,9 +550,7 @@ pub fn run_cli() {
             drop(mpi_world);
             process::exit(2);
         }
-        let checked = mvmc_core::measurement_batch::validate_measurement_pfaffian()
-            .and_then(|_| mvmc_core::measurement_batch::validate_measurement_consumer())
-            .map(|_| ());
+        let checked = mvmc_core::measurement_batch::validate_measurement_pfaffian().map(|_| ());
         #[cfg(feature = "mpi")]
         let checked = match mpi_world.as_ref() {
             Some(context) => agree_result(checked, context as &dyn mvmc_core::Reducer, "backend"),

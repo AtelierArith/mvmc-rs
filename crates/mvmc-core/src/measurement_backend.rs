@@ -43,8 +43,8 @@
 //! sequential chains: the QP fold of the Slater derivative and the electron-slot dot
 //! product of `new_ip`. Deviations are bounded by the reordering terms
 //! (`n * eps * sum |a b|`), validated against [`COrderMeasurement`](crate::accel_validation::COrderMeasurement) with explicit
-//! tolerances in `crates/mvmc-core/tests/measurement_tenferro_518.rs`. The C order stays
-//! authoritative and default.
+//! tolerances in `crates/mvmc-core/tests/measurement_tenferro_518.rs`. The C 1.4.0 fixtures stay
+//! the numerical authority; since #778 this stage is the only production measurement.
 
 use std::sync::Arc;
 
