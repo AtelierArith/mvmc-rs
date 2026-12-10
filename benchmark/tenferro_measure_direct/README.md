@@ -47,6 +47,31 @@ after (informational; the tests compare with explicit bounds).
   writes the inverses without a copy.
 - With the tenferro measurement stage, Opt is 6-7% faster. PhysCal is 1-2% **slower** in every
   repetition. That run measures many more samples of the same fixed parameters, so the
-  per-sample cost of the measurement contractions dominates. One candidate is the strided
-  zero-copy view of the inverse planes, which the engine may gather before the contraction.
-  It has not been profiled.
+  per-sample cost of the measurement contractions dominates. The follow-up below found the
+  cause.
+
+## Follow-up: CalH1 gather buffers (#753)
+
+Timers around `transfer_new_ip` (30,000 calls, mean 46.6 active terms) showed the contraction
+itself was not slower; the element gather in front of it was, by 0.18 s, with unchanged code:
+0.57 s before, 0.75 s after. Its two `[terms, n_qp, n_size]` operands (about 95 KiB each) were
+allocated fresh per sample. Once the eager runtime no longer held tensors between calls, the
+allocator returned them and mapped new zeroed pages on every call. The operands are now kept in
+`TenferroMeasurement` and overwritten in place.
+
+Same method, 3 repetitions, load average 1.0-1.1 (pinned with `taskset -c 4`). before: `main` at
+`a3358fd4` (SHA-256 `629282a1...`, the "after" binary above); after: this change (SHA-256
+`94b2955e...`). Raw: [`results/timings-buffer-reuse.tsv`](results/timings-buffer-reuse.tsv).
+
+| workload | stages | before (s) | after (s) | after / before (paired, per rep) |
+|---|---|---|---|---|
+| physcal | pf-tenferro | 3.31, 3.33, 3.31 | 3.28, 3.30, 3.30 | 0.99, 0.99, 1.00 |
+| physcal | measure-tenferro | 5.59, 5.61, 5.57 | 5.36, 5.38, 5.36 | 0.96, 0.96, 0.96 |
+| opt | pf-tenferro | 0.69, 0.69, 0.68 | 0.69, 0.68, 0.69 | 0.99, 0.99, 1.01 |
+| opt | measure-tenferro | 0.90, 0.90, 0.90 | 0.91, 0.91, 0.91 | 1.01, 1.01, 1.01 |
+
+PhysCal with the tenferro measurement stage is now about 3% faster than before the direct-API
+change, instead of 1-2% slower: in a separate interleaved run of the three binaries (5
+repetitions, `taskset -c 6`, load 1.3-1.7), the pre-direct-API binary (SHA-256 `4e93d519...`)
+took 5.55-5.57 s, `a3358fd4` 5.64-5.68 s and this change 5.40-5.41 s. Opt is unchanged within
+1%. All 4,908 non-timing output files are byte-identical between the two binaries.
