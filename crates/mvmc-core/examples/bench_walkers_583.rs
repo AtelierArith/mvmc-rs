@@ -79,7 +79,4 @@ fn main() {
         }
         _ => panic!("expected opt or phys"),
     }
-    let (attempts, successes, busy, unavailable, participants) =
-        mvmc_core::stage_backend::probe_cpu_snapshot();
-    eprintln!("shared-team-probe attempts={attempts} successes={successes} busy={busy} unavailable={unavailable} participants={participants}");
 }

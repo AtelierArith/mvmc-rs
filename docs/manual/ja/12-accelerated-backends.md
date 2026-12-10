@@ -39,18 +39,18 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
   -E 'binary(multichain) | binary(multiwalker_sr_435) | binary(stage_backend_437) | binary(sr_backend_421)'
 ```
 
-実験設定 `MVMC_RS_TENFERRO_WORKER_BUDGET=N` は、同一プロセス内で mvmc-rs が生成する CPU Engine の追加ワーカー予約数を制限します。参加数 `T` の Engine は `T - 1` 個を予約し、空きがなければ待機せず逐次 Engine を使用します（プロセス内で最初にそうなったときに警告を表示します）。tenferro CPU Engine の幅は `MVMC_RS_TENFERRO_THREADS` で決まり、未設定なら 1 スレッドです(#775。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は Rayon に統一しています)。`RAYON_NUM_THREADS` は幅に影響しません。予約は共有所有者がすべて解放されて Engine が破棄された後に戻ります。スコープ付きチームの交換にも適用します。`0` は逐次実行のみを許可します。最初の CPU Engine 生成前に設定し、その後の変更・設定・解除はエラーです。未設定時は従来の割当方式を使用します。walker の呼び出しスレッド、内部 Rayon、BLAS、外部から渡した Engine、別 MPI ランクはこの上限に含まれません。それらの CPU 使用量を別途考慮してください。予約の取得順によって並列・逐次の選択が変わるため、検証用の設定として扱い、一般的な高速化はまだ保証しません。
+tenferro の CPU ステージは、プロセスごとに 1 つの逐次 tenferro CPU Engine 上で実行します(#775)。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は mVMC の Rayon プール(`MVMC_RS_INNER_THREADS`)に統一しています。以前の tenferro スレッドチームの設定(`MVMC_RS_TENFERRO_THREADS`、`MVMC_RS_TENFERRO_WORKER_BUDGET`、`MVMC_RS_TENFERRO_SPIN_POLLS`、`MVMC_RS_TENFERRO_TEAM_LIFETIME`、`MVMC_EXPERIMENT_SHARED_CPU_TEAM`)は削除し、もう読みません。BLAS のスレッド数は `OPENBLAS_NUM_THREADS=1` などで明示してください。
 
 ### 実験的な Linux MPI CPU 割当
 
-[所有権の評価と設定方針](../../../benchmark/tenferro_thread_budget/ownership-evaluation-20261102/README.md)に、予算の数え方と測定結果を記録しています。CLI の単一ランクでは、driver を含む内部参加数と Engine の追加ワーカー予約数を数えます。ライブラリの複数 walker では独立した呼び出しスレッドも必要で、内部1スレッド・最適化 walker 数 `W`・追加ワーカー上限 `E` なら計算参加数は `W + E` です。collective のため全 optimizer 呼び出しスレッドを実行可能に保ってください。BLAS は1スレッドとし、ランタイム補助スレッド・外部プール・物理コアの割当・quota は別途考慮します。既定の Rayon と作業量の閾値を維持し、shared team は実測で確認したワークロードと割当で選ぶ実験設定として扱います。
+CLI の単一ランクでは、driver を含む内部参加数を数えます。tenferro の Engine は逐次でワーカーを追加しません。ライブラリの複数 walker では独立した呼び出しスレッドも数えます。collective のため全 optimizer 呼び出しスレッドを実行可能に保ってください。BLAS は 1 スレッドとし、ランタイム補助スレッド・外部プール・物理コアの割当・quota は別途考慮します。
 
-`MVMC_RS_MPI_CPUS_PER_RANK=N` は、各ランクの初期 affinity の範囲内で、同一ノードのランク間で重複しない `N` 個の論理 CPU を割り当てます。Linux の MPI ビルドを複数ランクで起動し、`MVMC_RS_TENFERRO_WORKER_BUDGET` を明示してください。内部並列の参加数と Engine の追加ワーカー上限の合計が `N` 以下である必要があります。
+`MVMC_RS_MPI_CPUS_PER_RANK=N` は、各ランクの初期 affinity の範囲内で、同一ノードのランク間で重複しない `N` 個の論理 CPU を割り当てます。Linux の MPI ビルドを複数ランクで起動してください。内部並列の参加数が `N` 以下である必要があります。
 
 ```bash
 cargo build --release -p mvmc-cli --features mpi
 MVMC_RS_MPI_CPUS_PER_RANK=2 MVMC_RS_INNER_THREADS=1 \
-MVMC_RS_TENFERRO_WORKER_BUDGET=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 mpirun -n 4 target/release/mvmc namelist.def
 ```
 
@@ -99,9 +99,9 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 規則:
 
-- **不正な値はエラーで、フォールバックはしません。** CLI は起動時に、ファイルを読み書きする前に一度だけ tenferro の SR バックエンドを開き、測定のセレクタをすべて検証します。削除された `cuda`/`cuda:N` を含む不正な値、Engine の不正な設定(例: `MVMC_RS_TENFERRO_THREADS=0`。`error: tenferro SR backend: ...` と表示)、利用できないバックエンドは `error: <名前>: ...` を表示し、他のオプションエラーと同じく使用法エラーの終了ステータス `2` で終了します([8.1](08-running.md#81-mvmcコマンド))。出力ディレクトリは作られません。MPI では全ランクが合意に参加するので、全ランクがそろって停止します。この事前チェックを経ずに本番コードに到達したライブラリ呼び出し(`acquire`)は同じメッセージで panic します。
-- **tenferro バックエンドはプロセスごとに 1 回だけ構築され**共有されます(tenferro の Engine は高価です)。定数の CG オペランドは明示的なバージョンカウンタのもとでキャッシュされます。幅は `MVMC_RS_TENFERRO_THREADS`、なければ 1 スレッドです。
-- **(観測、2026-12-10、Ryzen 9 9955HX、32 ハードウェアスレッド)** Opt 全体の時間(リリースビルド、`benchmark/hubbard_chain/inputs`、300 ステップ、2 回の平均)を、C 順序の SR(セレクタがあった最後のビルド)/ 幅 32(以前の既定、全 CPU)の tenferro SR / 幅 1(#775 以降の既定)の tenferro SR の順に示します。L32 直接法 8.38 / 8.80 / 8.38 秒、L32 CG(`NSRCG 1`)8.84 / 9.08 / 8.95 秒、L64 直接法 38.11 / 38.94 / 38.46 秒、L64 CG 39.26 / 39.42 / 40.07 秒。幅 32 では、保持される tenferro のチームがサンプリング区間を遅くします(L32 で 0.3 秒)。`MVMC_RS_TENFERRO_SPIN_POLLS=0` では L32 直接法が 8.58 秒です。幅 1 と幅 32 の出力はバイト単位で同一です。既定は幅 1 です。幅 32 より遅いのは L64 CG(1.6%)だけで、2 つ目のスレッドプールも作りません。
+- **不正な値はエラーで、フォールバックはしません。** CLI は起動時に、ファイルを読み書きする前に一度だけ tenferro の SR バックエンドを開き、測定のセレクタをすべて検証します。削除された `cuda`/`cuda:N` を含む不正な値、利用できないバックエンドは `error: <名前>: ...` を表示し、他のオプションエラーと同じく使用法エラーの終了ステータス `2` で終了します([8.1](08-running.md#81-mvmcコマンド))。出力ディレクトリは作られません。MPI では全ランクが合意に参加するので、全ランクがそろって停止します。この事前チェックを経ずに本番コードに到達したライブラリ呼び出し(`acquire`)は同じメッセージで panic します。
+- **tenferro バックエンドはプロセスごとに 1 回だけ構築され**共有されます(tenferro の Engine は高価です)。定数の CG オペランドは明示的なバージョンカウンタのもとでキャッシュされます。Engine は逐次です。
+- **(観測、2026-12-10、Ryzen 9 9955HX、32 ハードウェアスレッド)** Opt 全体の時間(リリースビルド、`benchmark/hubbard_chain/inputs`、300 ステップ、2 回の平均)を、C 順序の SR(セレクタがあった最後のビルド)/ 幅 32(以前の既定、全 CPU)の tenferro SR / 幅 1(#775 以降の既定)の tenferro SR の順に示します。L32 直接法 8.38 / 8.80 / 8.38 秒、L32 CG(`NSRCG 1`)8.84 / 9.08 / 8.95 秒、L64 直接法 38.11 / 38.94 / 38.46 秒、L64 CG 39.26 / 39.42 / 40.07 秒。幅 32 では、保持される tenferro のチームがサンプリング区間を遅くします(L32 で 0.3 秒)。`MVMC_RS_TENFERRO_SPIN_POLLS=0` では L32 直接法が 8.58 秒です。幅 1 と幅 32 の出力はバイト単位で同一です。幅 1 が幅 32 より遅いのは L64 CG(1.6%)だけで、2 つ目のスレッドプールも作らないため、Engine は常に逐次とし、幅の設定は削除しました(#775)。
 - **C とはバイト単位で一致しません。** SR の行列と解は、`docs/NUMERICAL_COMPARISONS.md` で導出した許容誤差の範囲で C 1.4.0 のフィクスチャと一致します。**(観測)** L64 で C 順序の SR と比べると(同じシード)、直接法では 300 ステップ全体でエネルギーの相対差が 6e-12 以内です(最大はエネルギーが 0 をまたぐステップ 94)。`NSRCG 1` ではすべての求解が反復の上限で止まって収束しません。ステップ 1 のエネルギーの差は 7e-10、ステップ 50 では 6e-9 で、その後まだ下降中の軌道が離れていきます(ステップ 300 で 4%)。同じ入力とシードの 2 回の実行はバイト単位で同一です。
 - **状態はプロセス全体のものです。** バックエンドを指定する `mvmc` のコマンドラインオプションはありません。テストは `set_measurement_backend_override` と `set_measurement_consumer_override` を使います。
 

@@ -422,157 +422,13 @@ pub struct TenferroStats {
     pub cg_uploads: u64,
 }
 
-/// Engine width: `MVMC_RS_TENFERRO_THREADS` when set, otherwise one thread (issue #775). C-order
-/// SR ran its BLAS calls on one thread by policy (`serial_blas`), and inner CPU threading stays
-/// on Rayon (`docs/PROJECT_DECISIONS.md`); a tenferro thread team is an explicit opt-in.
-fn cpu_thread_count(tenferro: Option<&str>) -> Result<usize, StageError> {
-    match tenferro {
-        Some(value) => value
-            .parse::<std::num::NonZeroUsize>()
-            .map(std::num::NonZeroUsize::get)
-            .map_err(|_| err("MVMC_RS_TENFERRO_THREADS must be a positive integer")),
-        None => Ok(1),
-    }
-}
-
-fn cpu_spin_polls(value: Option<&str>) -> Result<Option<u32>, StageError> {
-    value
-        .map(|value| {
-            value
-                .parse::<u32>()
-                .map_err(|_| err("MVMC_RS_TENFERRO_SPIN_POLLS must be a nonnegative integer"))
-        })
-        .transpose()
-}
-
-#[cfg(test)]
-mod cpu_thread_count_tests {
-    use super::cpu_thread_count;
-
-    #[test]
-    fn engine_is_serial_unless_a_tenferro_budget_is_set() {
-        assert_eq!(cpu_thread_count(None).unwrap(), 1);
-        assert_eq!(cpu_thread_count(Some("1")).unwrap(), 1);
-        assert_eq!(cpu_thread_count(Some("3")).unwrap(), 3);
-    }
-
-    #[test]
-    fn selected_budget_must_be_a_positive_integer() {
-        for value in ["0", "", "-1", "invalid"] {
-            assert!(cpu_thread_count(Some(value)).is_err());
-        }
-    }
-
-    #[test]
-    fn spin_budget_accepts_zero_and_rejects_invalid_values() {
-        use super::cpu_spin_polls;
-
-        assert_eq!(cpu_spin_polls(None).unwrap(), None);
-        assert_eq!(cpu_spin_polls(Some("0")).unwrap(), Some(0));
-        assert_eq!(cpu_spin_polls(Some("4096")).unwrap(), Some(4096));
-        for value in ["", "-1", "invalid", "4294967296"] {
-            assert!(cpu_spin_polls(Some(value)).is_err());
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct CpuEngineSettings {
-    threads: usize,
-    spin: Option<u32>,
-    worker_budget: Option<usize>,
-}
-
-pub(crate) fn cpu_engine_settings() -> Result<CpuEngineSettings, StageError> {
-    let read = |name| match std::env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(err(error)),
-    };
-    let tenferro = read("MVMC_RS_TENFERRO_THREADS")?;
-    let threads = cpu_thread_count(tenferro.as_deref())?;
-    let spin = read("MVMC_RS_TENFERRO_SPIN_POLLS")?;
-    let spin = cpu_spin_polls(spin.as_deref())?;
-    let worker_budget = read("MVMC_RS_TENFERRO_WORKER_BUDGET")?
-        .map(|value| {
-            value
-                .parse::<usize>()
-                .map_err(|_| err("MVMC_RS_TENFERRO_WORKER_BUDGET must be a nonnegative integer"))
-        })
-        .transpose()?;
-    Ok(CpuEngineSettings {
-        threads,
-        spin,
-        worker_budget,
-    })
-}
-
-pub(crate) fn cpu_engine_with_settings(
-    CpuEngineSettings {
-        threads,
-        spin,
-        worker_budget,
-    }: CpuEngineSettings,
-) -> Result<Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>, StageError> {
-    use crate::cpu_worker_budget::CpuWorkerBudget;
-    static BUDGET: std::sync::OnceLock<Option<(usize, Arc<CpuWorkerBudget>)>> =
-        std::sync::OnceLock::new();
-    let current = BUDGET.get_or_init(|| worker_budget.map(|n| (n, CpuWorkerBudget::new(n))));
-    let budget = match (current, worker_budget) {
-        (Some((capacity, budget)), Some(requested)) if *capacity == requested => {
-            Some(budget.clone())
-        }
-        (None, None) => None,
-        _ => {
-            return Err(err(
-                "CPU worker budget cannot change after Engine initialization",
-            ))
-        }
-    };
-    let reservation = budget.as_ref().and_then(|b| b.try_reserve(threads - 1));
-    let threads = if budget.is_some() && reservation.is_none() {
-        if threads > 1 {
-            report_refused_reservation(threads);
-        }
-        1
-    } else {
-        threads
-    };
-    let engine = if threads == 1 {
-        CpuEngine::serial()
-    } else {
-        let mut builder = tenferro_cpu::Pool::builder().threads(threads);
-        if let Some(polls) = spin {
-            builder = builder.spin_polls(polls);
-        }
-        CpuEngine::new(builder.build().map_err(err)?)
-    };
-    let resource = match reservation {
-        Some(reservation) => {
-            crate::engine_resource::EngineResource::reserved(Box::new(engine), reservation)
-        }
-        None => crate::engine_resource::EngineResource::new(Box::new(engine)),
-    };
-    Ok(Arc::new(std::sync::Mutex::new(resource)))
-}
-
-/// Report, once per process, that the worker budget refused a parallel engine (issue #753):
-/// the engine then runs serially, which used to happen silently.
-fn report_refused_reservation(threads: usize) {
-    static REPORTED: std::sync::Once = std::sync::Once::new();
-    REPORTED.call_once(|| {
-        eprintln!(
-            "warning: MVMC_RS_TENFERRO_WORKER_BUDGET had no capacity for {} more workers; \
-             this tenferro CPU engine runs serially (further refusals are not reported)",
-            threads - 1
-        );
-    });
-}
-
-/// Share one caller-owned CPU engine between stages using the configured thread budget.
-pub(crate) fn cpu_engine(
-) -> Result<Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>, StageError> {
-    cpu_engine_with_settings(cpu_engine_settings()?)
+/// The CPU engine shared by the tenferro stages. It is serial (issue #775): C-order SR ran its
+/// BLAS calls on one thread (`serial_blas`), and inner CPU threading stays on Rayon
+/// (`docs/PROJECT_DECISIONS.md`, "CPU threading: Rayon only").
+pub(crate) fn cpu_engine() -> Arc<std::sync::Mutex<crate::engine_resource::EngineResource>> {
+    Arc::new(std::sync::Mutex::new(
+        crate::engine_resource::EngineResource::new(Box::new(CpuEngine::serial())),
+    ))
 }
 
 /// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage locks the held
@@ -595,9 +451,9 @@ impl std::fmt::Debug for TenferroSr {
 }
 
 impl TenferroSr {
-    /// SR stages on a new CPU engine with the configured thread budget.
+    /// SR stages on a new serial CPU engine.
     pub fn new_cpu() -> Result<Self, StageError> {
-        Ok(Self::with_engine(cpu_engine()?, "tenferro cpu".to_string()))
+        Ok(Self::with_engine(cpu_engine(), "tenferro cpu".to_string()))
     }
 
     /// SR stages on a shared engine.
@@ -852,54 +708,5 @@ impl SrStages for TenferroSr {
         })();
         crate::engine_resource::clear_upper_vector_state();
         product.map_err(err)
-    }
-}
-
-#[cfg(test)]
-mod worker_budget_tests {
-    use super::*;
-
-    #[test]
-    fn engine_budget_is_shared_until_last_owner_drops() {
-        const CHILD: &str = "MVMC_TEST_ENGINE_BUDGET_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            for budget in ["0", "3"] {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "sr_backend::worker_budget_tests::engine_budget_is_shared_until_last_owner_drops", "--nocapture"])
-                    .env(CHILD, "1")
-                    .env("MVMC_RS_TENFERRO_THREADS", "4")
-                    .env("MVMC_RS_TENFERRO_WORKER_BUDGET", budget)
-                    .output().unwrap();
-                assert!(
-                    output.status.success(),
-                    "budget {budget}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        }
-        let count = |engine: &Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>| {
-            let mut locked = engine.lock().unwrap();
-            tenferro_cpu::with_cpu_engine(&mut ***locked, |cpu| cpu.num_threads()).unwrap()
-        };
-        let expected = if std::env::var("MVMC_RS_TENFERRO_WORKER_BUDGET").unwrap() == "0" {
-            1
-        } else {
-            4
-        };
-        let first = cpu_engine().unwrap();
-        assert_eq!(count(&first), expected);
-        let second = cpu_engine().unwrap();
-        assert_eq!(count(&second), 1);
-        let retained = first.clone();
-        drop(first);
-        assert_eq!(count(&cpu_engine().unwrap()), 1);
-        drop(retained);
-        assert_eq!(count(&cpu_engine().unwrap()), expected);
-        std::env::remove_var("MVMC_RS_TENFERRO_WORKER_BUDGET");
-        assert!(
-            cpu_engine().is_err(),
-            "changing a captured budget must fail"
-        );
     }
 }

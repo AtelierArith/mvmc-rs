@@ -515,21 +515,14 @@ pub fn run_cli() {
                 let context = mpi_world
                     .as_ref()
                     .ok_or("CPU placement requires a multi-rank MPI launch")?;
-                let budget_checked = (|| -> Result<(), String> {
-                    let inner = mvmc_core::threading::inner_thread_config().threads;
-                    let budget = std::env::var("MVMC_RS_TENFERRO_WORKER_BUDGET")
-                        .map_err(|_| {
-                            "CPU placement requires an explicit MVMC_RS_TENFERRO_WORKER_BUDGET"
-                        })?
-                        .parse::<usize>()
-                        .map_err(|_| "invalid MVMC_RS_TENFERRO_WORKER_BUDGET")?;
-                    if inner > requested || budget > requested - inner {
-                        return Err(
-                            "inner workers plus Engine worker budget exceed assigned CPUs".into(),
-                        );
-                    }
+                // The tenferro engine is serial, so the inner Rayon workers are the only
+                // threads that need the assigned CPUs.
+                let inner = mvmc_core::threading::inner_thread_config().threads;
+                let budget_checked = if inner > requested {
+                    Err("inner workers exceed assigned CPUs".to_string())
+                } else {
                     Ok(())
-                })();
+                };
                 agree_result(
                     budget_checked,
                     context as &dyn mvmc_core::Reducer,

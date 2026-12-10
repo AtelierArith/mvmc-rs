@@ -395,19 +395,6 @@ fn issue182_child() {
             );
         }
     }
-    if std::env::var("MVMC_EXPERIMENT_ASSERT_SHARED").as_deref() == Ok("1")
-        && config.threads > 1
-        && matches!(job.as_str(), "runners" | "runners-observed")
-    {
-        let (attempts, successes, busy, unavailable, participants) =
-            mvmc_core::stage_backend::probe_cpu_snapshot();
-        assert_eq!(attempts, successes + busy + unavailable);
-        assert!(
-            attempts > 0 && successes > 0 && participants >= 2,
-            "shared team was not exercised: {attempts}/{successes}/{participants}"
-        );
-        eprintln!("shared team probe attempts={attempts}, successes={successes}, busy={busy}, unavailable={unavailable}, participants={participants}");
-    }
     case_observation::finish_child();
 }
 
