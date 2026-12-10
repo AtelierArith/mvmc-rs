@@ -1,5 +1,6 @@
 //! #586: independent batched planes retain scalar arithmetic and status ordering.
-use mvmc_core::stage_backend::{COrderPfaffian, PfInvBatch, PfaffianStages, PlaneOutcome};
+use mvmc_core::stage_backend::{PfInvBatch, PfaffianStages, PlaneOutcome};
+use mvmc_core::tenferro_pfaffian::TenferroPfaffian;
 use mvmc_core::threading;
 use std::process::Command;
 
@@ -62,17 +63,17 @@ fn c_order_plane_child() {
         for in_place in [false, true] {
             let output = if in_place {
                 let mut inv = input.clone();
-                let out = COrderPfaffian
+                let out = TenferroPfaffian::default()
                     .pfaffian_inverse_batch_in_place(&mut inv, N, PLANES)
                     .unwrap()
-                    .expect("C-order supports caller-owned storage");
+                    .expect("the PfaPack stage supports caller-owned storage");
                 PfInvBatch {
                     pf: out.pf,
                     inv,
                     outcome: out.outcome,
                 }
             } else {
-                COrderPfaffian
+                TenferroPfaffian::default()
                     .pfaffian_inverse_batch(&input, N, PLANES)
                     .unwrap()
             };
@@ -124,7 +125,7 @@ fn c_order_plane_child() {
         }
         check_plane_preparation();
         check_scratch_reuse_across_sizes_and_failures();
-        let mut stage = COrderPfaffian;
+        let mut stage = TenferroPfaffian::default();
         let empty = stage.pfaffian_inverse_batch(&[], N, 0).unwrap();
         assert!(empty.pf.is_empty() && empty.inv.is_empty() && empty.outcome.is_empty());
         assert!(stage
@@ -134,7 +135,7 @@ fn c_order_plane_child() {
 }
 
 fn check_scratch_reuse_across_sizes_and_failures() {
-    let mut stage = COrderPfaffian;
+    let mut stage = TenferroPfaffian::default();
     for (turn, n) in [6, 2, 8, 4, 6].into_iter().enumerate() {
         let valid = turn % 3;
         let nonfinite = (turn + 1) % 3;

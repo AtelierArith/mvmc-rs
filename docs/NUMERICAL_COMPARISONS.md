@@ -435,13 +435,14 @@ Pfaffian kernel) changes summation order. It is validated against the C-order CP
 stage, never against long Monte Carlo averages, and never bitwise. The harness is
 `mvmc_core::accel_validation` (module docs describe the model); the backend is the production `StageBackend` object (issue #437: stage traits `SrStages` and
 `PfaffianStages` composed into one object, the same one `stage_backend::acquire` returns). The
-C-order oracle is `StageBackend::c_order()` (the production PfaPack sequence and scalar loops).
+CPU oracle is `accel_validation::reference_backend()` (the PfaPack Pfaffian stage and the
+C-order measurement) with `reference_sr_s_g` for S and g (#775).
 Variants: tenferro CPU runs in normal CI (the legacy CUDA stage variant was removed in #643;
 the resident GPU runners follow the Julia GPU contract and are validated against Julia
 fixtures, see `docs/design/gpu-resident-opt.md`). A stage a backend does not implement reports `Unsupported` and is listed as not
 compared; it is never replaced by the CPU result. Today tenferro provides `S` and `g`
-through `dot_general` but no Pfaffian, so the Pfaffian stages are exercised against `COrderPfaffian`
-and against deliberately perturbed backends that prove the detector works; the batched
+through `dot_general` but no Pfaffian, so the Pfaffian stages are exercised against the PfaPack
+stage `TenferroPfaffian` (checked against a serial per-plane PfaPack reference) and against deliberately perturbed backends that prove the detector works; the batched
 Pfaffian API of #423 plugs in by implementing `PfaffianStages`.
 
 **Teacher-forced replay.** The oracle drives a Metropolis trajectory (its decisions advance the

@@ -28,7 +28,7 @@
 //! synthetic pairing-orbital system (`L` sites, `n` electrons, real skew-symmetric `F`) that
 //! exercises exactly the linear-algebra stages (Pfaffian + inverse, O store from the inverse,
 //! SR `S` and `g`); it is a validation fixture, not an mVMC physics model. The CPU oracle is
-//! `StageBackend::c_order()` for the Pfaffian (the PfaPack sequence `dsktf2`, `utu2pfa_real`,
+//! `reference_backend()` for the Pfaffian (the PfaPack sequence `dsktf2`, `utu2pfa_real`,
 //! `utu2inv_real`) and the defining sums of S and g ([`reference_sr_s_g`]).
 //!
 //! RNG contract: one electron draw, one empty-site draw and one acceptance draw per proposal,
@@ -40,6 +40,102 @@ use std::time::Instant;
 use sfmt19937::Sfmt19937Rng;
 
 use crate::stage_backend::{SrSg, StageBackend, StageError};
+
+// ---------------------------------------------------------------------------------------------
+// Reference (oracle) stages
+// ---------------------------------------------------------------------------------------------
+
+/// The CPU reference backend of the harness (issue #775): the production PfaPack Pfaffian
+/// stage, the C-order measurement oracle [`COrderMeasurement`] and no SR stages (the SR
+/// oracle is [`reference_sr_s_g`]).
+pub fn reference_backend() -> StageBackend<'static> {
+    StageBackend::new(
+        "reference-cpu",
+        Box::new(crate::sr_backend::UnsupportedSr),
+        Box::new(crate::tenferro_pfaffian::TenferroPfaffian::default()),
+    )
+    .with_measurement(Box::new(COrderMeasurement::default()))
+}
+
+/// C-order CPU measurement stage: the production `calculate_local_energy` and
+/// `slater_elm_diff` kernels, operation for operation. It is the measurement oracle of the
+/// harness and of the tenferro measurement stage; production calls the kernels inline
+/// (issue #775).
+#[derive(Default)]
+pub struct COrderMeasurement {
+    scratch: crate::slater_derivative::SlaterDerivativeScratch,
+}
+
+impl COrderMeasurement {
+    fn run<const TIMED: bool>(
+        &mut self,
+        input: &mut crate::stage_backend::MeasurementInput<'_>,
+        slater_diff_len: usize,
+        timer: &mut crate::c_timer::CTimer<TIMED>,
+    ) -> crate::stage_backend::MeasurementOutput {
+        let local_energy = crate::observables::calculate_local_energy_timed::<TIMED>(
+            input.ip,
+            input.data,
+            input.state,
+            input.ele_idx,
+            input.ele_cfg,
+            input.ele_num,
+            input.ele_proj_cnt,
+            timer,
+        );
+        let mut slater_diff = Vec::new();
+        if slater_diff_len > 0 {
+            slater_diff.resize(slater_diff_len, num_complex::Complex64::new(0.0, 0.0));
+            // Section 930 is the runner's Slater-derivative wrapper around the inline call;
+            // record it here too so the routed path keeps the timing report.
+            timer.start_diag(930, timer.diagnostics.slater);
+            crate::slater_derivative::slater_elm_diff_with_scratch_timed::<TIMED>(
+                &mut slater_diff,
+                input.ip,
+                input.ele_idx,
+                input.data,
+                &input.state.slater_matrix,
+                true,
+                &mut self.scratch,
+                timer,
+            );
+            timer.stop_diag(930, timer.diagnostics.slater);
+        }
+        crate::stage_backend::MeasurementOutput {
+            local_energy,
+            slater_diff,
+        }
+    }
+}
+
+impl crate::stage_backend::MeasurementStages for COrderMeasurement {
+    fn label(&self) -> String {
+        "c-order-cpu".to_string()
+    }
+
+    fn provider(&self) -> String {
+        "observables calculate_local_energy + slater_elm_diff (C order)".to_string()
+    }
+
+    fn measure_sample(
+        &mut self,
+        input: &mut crate::stage_backend::MeasurementInput<'_>,
+        slater_diff_len: usize,
+        timing: &mut dyn crate::stage_backend::MeasurementTiming,
+    ) -> Result<crate::stage_backend::MeasurementOutput, StageError> {
+        if timing.enabled() {
+            let mut timer = crate::c_timer::CTimer::<true>::new();
+            timer.diagnostics = timing.diagnostics();
+            let out = self.run(input, slater_diff_len, &mut timer);
+            timing.merge_elapsed(&timer.elapsed_ns);
+            Ok(out)
+        } else {
+            let mut timer = crate::c_timer::CTimer::<false>::new();
+            timer.diagnostics = timing.diagnostics();
+            Ok(self.run(input, slater_diff_len, &mut timer))
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Tolerances and deviations
@@ -385,7 +481,7 @@ pub fn replay(
 ) -> Result<ReplayReport, StageError> {
     assert!(cfg.electrons.is_multiple_of(2) && cfg.electrons < cfg.sites);
     let (l, n) = (cfg.sites, cfg.electrons);
-    let mut oracle = StageBackend::c_order();
+    let mut oracle = reference_backend();
     let mut rng = Sfmt19937Rng::new(cfg.seed);
     let f = build_orbitals(&mut rng, l);
     let mut config = initial_config(&mut rng, l, n);
@@ -844,12 +940,13 @@ pub fn bench_stages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage_backend::{COrderPfaffian, PfInvBatch, PfaffianStages};
+    use crate::stage_backend::{PfInvBatch, PfaffianStages};
+    use crate::tenferro_pfaffian::TenferroPfaffian;
 
     /// A Pfaffian stage that perturbs the oracle result; used to prove the harness detects
     /// defects.
     struct Perturbed {
-        inner: COrderPfaffian,
+        inner: TenferroPfaffian,
         pf_rel: f64,
         flip_all_weights: bool,
         calls: usize,
@@ -857,10 +954,10 @@ mod tests {
 
     impl Perturbed {
         fn backend(pf_rel: f64, flip_all_weights: bool) -> StageBackend<'static> {
-            StageBackend::c_order().with_pfaffian(
+            reference_backend().with_pfaffian(
                 "perturbed",
                 Box::new(Perturbed {
-                    inner: COrderPfaffian,
+                    inner: TenferroPfaffian::default(),
                     pf_rel,
                     flip_all_weights,
                     calls: 0,
@@ -904,7 +1001,7 @@ mod tests {
         let f = build_orbitals(&mut rng, l);
         let config = vec![1usize, 3, 6, 8];
         let x = slater_matrix(&f, l, &config);
-        let r = COrderPfaffian.pfaffian_inverse(&x, n).unwrap();
+        let r = TenferroPfaffian::default().pfaffian_inverse(&x, n).unwrap();
         // X * invM = I
         for i in 0..n {
             for j in 0..n {
@@ -936,7 +1033,7 @@ mod tests {
 
     #[test]
     fn oracle_against_itself_has_zero_deviation_and_no_flip() {
-        let rep = replay(&mut StageBackend::c_order(), &ReplayConfig::default()).unwrap();
+        let rep = replay(&mut reference_backend(), &ReplayConfig::default()).unwrap();
         assert!(rep.violations().is_empty(), "{:?}", rep.violations());
         assert_eq!(rep.pf.max_abs, 0.0);
         assert_eq!(rep.flips, 0);
@@ -1008,14 +1105,14 @@ mod tests {
             steps: 20,
             ..ReplayConfig::default()
         };
-        repeatability(StageBackend::c_order, &cfg).unwrap();
+        repeatability(reference_backend, &cfg).unwrap();
         repeatability(|| StageBackend::tenferro_cpu().unwrap(), &cfg).unwrap();
     }
 
     #[test]
     fn rng_trajectory_is_independent_of_the_backend() {
         let cfg = ReplayConfig::default();
-        let a = replay(&mut StageBackend::c_order(), &cfg).unwrap();
+        let a = replay(&mut reference_backend(), &cfg).unwrap();
         let b = replay(&mut StageBackend::tenferro_cpu().unwrap(), &cfg).unwrap();
         assert_eq!(a.final_rng, b.final_rng);
         assert_eq!(a.rng_words, b.rng_words);
@@ -1058,7 +1155,7 @@ mod tests {
             steps: 20,
             ..ReplayConfig::default()
         };
-        let mut backend = StageBackend::c_order().with_pfaffian(
+        let mut backend = reference_backend().with_pfaffian(
             "no-pfaffian",
             Box::new(crate::stage_backend::UnsupportedPfaffian::new(
                 "none",

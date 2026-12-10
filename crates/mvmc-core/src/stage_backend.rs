@@ -26,22 +26,21 @@
 //! CUDA stage backend was removed (#643); GPU work uses the device-resident runners of the
 //! standalone `gpu/mvmc-gpu-cuda` workspace.
 //!
-//! [`StageBackendKind`] (C-order CPU or tenferro CPU) still selects the measurement stages. The
-//! measurement
-//! routes stage A (Pfaffian/inverse tables) through [`PfaffianStages`] and stage B (local
-//! energy and Slater derivative) through [`MeasurementStages`] when the corresponding selector
-//! is non-default (issues #422, #519).
+//! There is one production backend, the shared tenferro CPU backend ([`acquire`]). Its
+//! Pfaffian stage ([`crate::tenferro_pfaffian::TenferroPfaffian`]) runs the PfaPack kernel
+//! [`crate::tenferro_pfaffian::pfapack_pfaffian_in_place`]; the measurement routes stage A (Pfaffian/inverse tables)
+//! through it and stage B (local energy and Slater derivative) through [`MeasurementStages`]
+//! when the corresponding selector asks for it (issues #422, #519). The C-order measurement
+//! oracle lives in [`crate::accel_validation`] (issue #775).
 
 use std::sync::{Mutex, MutexGuard};
 
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
-use pfapack::{dsktf2, utu2inv_real, utu2pfa_real, PivotIndex1Based, SqMat};
 
 use crate::c_timer::{CTimer, TimerEnv, CTIMER_N};
 use crate::measurement_backend::TenferroMeasurement;
-use crate::slater_derivative::SlaterDerivativeScratch;
-use crate::sr_backend::{SrStages, TenferroSr, TenferroStats, UnsupportedSr};
+use crate::sr_backend::{SrStages, TenferroSr, TenferroStats};
 use crate::state::VmcOptimizationState;
 
 /// Why a stage produced no result.
@@ -184,131 +183,6 @@ pub fn centered(o: &[f64], ns: usize, np: usize, e: &[f64], w: &[f64]) -> (Vec<f
     (d, de)
 }
 
-/// C-order CPU Pfaffian stage: the production PfaPack sequence (`dsktf2`, `utu2pfa_real`,
-/// `utu2inv_real`) per plane. This is the oracle of the validation harness.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct COrderPfaffian;
-
-type COrderPlaneScratch = (Vec<PivotIndex1Based>, Vec<f64>, Vec<f64>);
-thread_local! {
-    // Each worker retains only its pivots and inversion scratch. dsktf2 resets
-    // pivots and utu2inv resets its full workspace before reading it, so failed
-    // planes and changes of matrix size cannot supply numerical input later.
-    static C_ORDER_PLANE_SCRATCH: std::cell::RefCell<COrderPlaneScratch> = const {
-        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
-    };
-}
-
-impl PfaffianStages for COrderPfaffian {
-    fn label(&self) -> String {
-        "c-order-cpu".to_string()
-    }
-
-    fn provider(&self) -> String {
-        "pfapack dsktf2/utu2pfa_real/utu2inv_real".to_string()
-    }
-
-    fn pfaffian_inverse_batch(
-        &mut self,
-        x: &[f64],
-        n: usize,
-        planes: usize,
-    ) -> Result<PfInvBatch, StageError> {
-        let mut inv = x.to_vec();
-        let out = self
-            .pfaffian_inverse_batch_in_place(&mut inv, n, planes)?
-            .expect("C-order implements the in-place batch method");
-        Ok(PfInvBatch {
-            pf: out.pf,
-            inv,
-            outcome: out.outcome,
-        })
-    }
-
-    fn pfaffian_inverse_batch_in_place(
-        &mut self,
-        x: &mut [f64],
-        n: usize,
-        planes: usize,
-    ) -> Result<Option<PfBatch>, StageError> {
-        c_order_pfaffian_in_place(x, n, planes).map(Some)
-    }
-}
-
-/// The C-order per-plane PfaPack sequence (`dsktf2`, `utu2pfa_real`, `utu2inv_real`) over
-/// `planes` column-major `n x n` planes, each replaced by its true inverse `X^-1`. A zero-pivot
-/// plane is zero-filled with `pf = 0`; a non-finite Pfaffian keeps the computed inverse.
-/// Independent planes are distributed over the bounded inner Rayon pool (#586); every plane
-/// keeps the scalar C operation order, so the results do not depend on the thread count.
-pub(crate) fn c_order_pfaffian_in_place(
-    x: &mut [f64],
-    n: usize,
-    planes: usize,
-) -> Result<PfBatch, StageError> {
-    if x.len() != n * n * planes {
-        return Err(StageError::Failed(format!(
-            "buffer length {} != n*n*planes = {}",
-            x.len(),
-            n * n * planes
-        )));
-    }
-    let plane_len = n * n.max(1);
-    assert_ne!(plane_len, 0, "chunk size must be non-zero");
-    // Each plane has its own factorization, inverse and status. Keep the
-    // scalar PfaPack sequence, but distribute independent planes across the
-    // same bounded inner pool used by calc_m_all (#586). The disjoint output
-    // windows retain input order, including failed/non-finite planes.
-    let mut results = vec![(0.0, PlaneOutcome::Ok); planes];
-    crate::threading::qp_update(
-        &mut results,
-        x,
-        plane_len,
-        plane_len,
-        0,
-        planes,
-        crate::pfaffian::pfaffian_qp_cost_ns(n),
-        || (),
-        |_, _, result_slot, a| {
-            C_ORDER_PLANE_SCRATCH.with_borrow_mut(|(pivots, vt, work)| {
-                pivots.resize(n, PivotIndex1Based(0));
-                let result = {
-                    let mut view = SqMat::new(&mut *a, n);
-                    dsktf2(&mut view, pivots).map(|_| utu2pfa_real(&view, pivots))
-                };
-                match result {
-                    Err(info) => {
-                        a.fill(0.0);
-                        *result_slot = (0.0, PlaneOutcome::ZeroPivot { row: info });
-                    }
-                    Ok(value) => {
-                        // Worker-local scratch is reused across batches.
-                        // utu2inv resets its full matrix workspace;
-                        // failed/non-finite planes cannot leak into the next one.
-                        vt.resize(n.saturating_sub(1), 0.0);
-                        work.resize(n * n, 0.0);
-                        {
-                            let mut view = SqMat::new(&mut *a, n);
-                            let mut m_work = SqMat::new(work, n);
-                            utu2inv_real(&mut view, pivots, vt, &mut m_work);
-                        }
-                        // `a` now holds X^-1 (X * invM = I) for the matrix as given
-                        *result_slot = (
-                            value,
-                            if value.is_finite() {
-                                PlaneOutcome::Ok
-                            } else {
-                                PlaneOutcome::NonFinite
-                            },
-                        );
-                    }
-                }
-            })
-        },
-    );
-    let (pf, outcome) = results.into_iter().unzip();
-    Ok(PfBatch { pf, outcome })
-}
-
 /// A Pfaffian stage that always reports [`StageError::Unsupported`] with the stated reason.
 #[derive(Debug, Clone)]
 pub struct UnsupportedPfaffian {
@@ -438,84 +312,6 @@ pub trait MeasurementStages: Send {
     }
 }
 
-/// C-order CPU measurement stage: the production `calculate_local_energy` and
-/// `slater_elm_diff` kernels, operation for operation. This is the oracle.
-#[derive(Default)]
-pub struct COrderMeasurement {
-    scratch: SlaterDerivativeScratch,
-}
-
-impl COrderMeasurement {
-    fn run<const TIMED: bool>(
-        &mut self,
-        input: &mut MeasurementInput<'_>,
-        slater_diff_len: usize,
-        timer: &mut CTimer<TIMED>,
-    ) -> MeasurementOutput {
-        let local_energy = crate::observables::calculate_local_energy_timed::<TIMED>(
-            input.ip,
-            input.data,
-            input.state,
-            input.ele_idx,
-            input.ele_cfg,
-            input.ele_num,
-            input.ele_proj_cnt,
-            timer,
-        );
-        let mut slater_diff = Vec::new();
-        if slater_diff_len > 0 {
-            slater_diff.resize(slater_diff_len, Complex64::new(0.0, 0.0));
-            // Section 930 is the runner's Slater-derivative wrapper around the inline call;
-            // record it here too so the routed path keeps the timing report.
-            timer.start_diag(930, timer.diagnostics.slater);
-            crate::slater_derivative::slater_elm_diff_with_scratch_timed::<TIMED>(
-                &mut slater_diff,
-                input.ip,
-                input.ele_idx,
-                input.data,
-                &input.state.slater_matrix,
-                true,
-                &mut self.scratch,
-                timer,
-            );
-            timer.stop_diag(930, timer.diagnostics.slater);
-        }
-        MeasurementOutput {
-            local_energy,
-            slater_diff,
-        }
-    }
-}
-
-impl MeasurementStages for COrderMeasurement {
-    fn label(&self) -> String {
-        "c-order-cpu".to_string()
-    }
-
-    fn provider(&self) -> String {
-        "observables calculate_local_energy + slater_elm_diff (C order)".to_string()
-    }
-
-    fn measure_sample(
-        &mut self,
-        input: &mut MeasurementInput<'_>,
-        slater_diff_len: usize,
-        timing: &mut dyn MeasurementTiming,
-    ) -> Result<MeasurementOutput, StageError> {
-        if timing.enabled() {
-            let mut timer = CTimer::<true>::new();
-            timer.diagnostics = timing.diagnostics();
-            let out = self.run(input, slater_diff_len, &mut timer);
-            timing.merge_elapsed(&timer.elapsed_ns);
-            Ok(out)
-        } else {
-            let mut timer = CTimer::<false>::new();
-            timer.diagnostics = timing.diagnostics();
-            Ok(self.run(input, slater_diff_len, &mut timer))
-        }
-    }
-}
-
 /// A measurement stage that always reports [`StageError::Unsupported`] with the stated reason
 /// (a backend without a device or host measurement implementation).
 #[derive(Debug, Clone)]
@@ -640,17 +436,6 @@ impl<'a> StageBackend<'a> {
         }
     }
 
-    /// C-order CPU measurement: the PfaPack Pfaffian and the inline measurement kernels. It has
-    /// no SR stages ([`UnsupportedSr`]); production SR runs on [`StageBackend::tenferro_cpu`].
-    pub fn c_order() -> StageBackend<'static> {
-        StageBackend::new(
-            "c-order-cpu",
-            Box::new(UnsupportedSr),
-            Box::new(COrderPfaffian),
-        )
-        .with_measurement(Box::new(COrderMeasurement::default()))
-    }
-
     /// tenferro CPU (`native`): SR stages through eager ops, the real, non-FSZ
     /// measurement stage (local energy + Slater derivative) through tensor contractions, and
     /// the Pfaffian stage through a prepared tenferro program of the PfaPack extension
@@ -751,27 +536,8 @@ impl std::fmt::Debug for StageBackend<'_> {
 // Selection
 // ---------------------------------------------------------------------------------------
 
-/// Selectable backends of the measurement stages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StageBackendKind {
-    /// C-order CPU (PfaPack Pfaffian, inline measurement kernels).
-    COrder,
-    /// tenferro eager ops on the CPU backend (`native`).
-    TenferroCpu,
-}
-
 /// Name used in SR backend errors (SR has no selector: it always runs on tenferro).
 pub const SR_BACKEND_NAME: &str = "tenferro SR backend";
-
-/// Parse a measurement selector value.
-pub fn parse_stage_backend(value: &str) -> Result<StageBackendKind, String> {
-    let v = value.trim().to_ascii_lowercase();
-    match v.as_str() {
-        "" | "c" | "c-order" | "corder" | "default" => Ok(StageBackendKind::COrder),
-        "tenferro" | "tenferro-cpu" => Ok(StageBackendKind::TenferroCpu),
-        other => Err(format!("{other:?} is not one of c-order, tenferro")),
-    }
-}
 
 /// Startup preflight of the SR backend: open (and cache) the tenferro CPU backend, so that an
 /// unavailable backend or an invalid `MVMC_RS_TENFERRO_*` setting is reported as an error
@@ -781,53 +547,40 @@ pub fn parse_stage_backend(value: &str) -> Result<StageBackendKind, String> {
 ///
 /// A message that names [`SR_BACKEND_NAME`].
 pub fn validate_sr_backend() -> Result<(), String> {
-    preflight_stage_backend(StageBackendKind::TenferroCpu, SR_BACKEND_NAME)
+    preflight_stage_backend(SR_BACKEND_NAME)
 }
 
-/// Open (and cache) a non-default backend `kind` selected through `variable`, reporting every
-/// failure, including a provider panic, as an error message that names the variable. The
-/// C-order backend needs no opening. Used by the startup preflight of every selector that
-/// resolves to a [`StageBackendKind`].
+/// Open (and cache) the shared tenferro CPU backend for a selector or setting named `variable`,
+/// reporting every failure, including a provider panic, as an error message that names it.
 ///
 /// # Errors
 ///
 /// A message that names `variable`.
-pub fn preflight_stage_backend(kind: StageBackendKind, variable: &str) -> Result<(), String> {
-    if kind != StageBackendKind::COrder {
-        // Report a panic while opening the backend as an error too, with the panic message and
-        // without the default hook's output.
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let opened = std::panic::catch_unwind(|| shared(kind).map(|_| ()));
-        std::panic::set_hook(previous);
-        match opened {
-            Ok(result) => result.map_err(|e| format!("{variable}: {e}"))?,
-            Err(payload) => {
-                let text = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                    .unwrap_or_else(|| "backend initialization panicked".to_string());
-                return Err(format!("{variable}: backend unavailable: {text}"));
-            }
+pub fn preflight_stage_backend(variable: &str) -> Result<(), String> {
+    // Report a panic while opening the backend as an error too, with the panic message and
+    // without the default hook's output.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let opened = std::panic::catch_unwind(|| shared().map(|_| ()));
+    std::panic::set_hook(previous);
+    match opened {
+        Ok(result) => result.map_err(|e| format!("{variable}: {e}")),
+        Err(payload) => {
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_else(|| "backend initialization panicked".to_string());
+            Err(format!("{variable}: backend unavailable: {text}"))
         }
-    }
-    Ok(())
-}
-
-/// Construct a fresh backend of the given kind.
-pub fn open_stage_backend(kind: StageBackendKind) -> Result<StageBackend<'static>, StageError> {
-    match kind {
-        StageBackendKind::COrder => Ok(StageBackend::c_order()),
-        StageBackendKind::TenferroCpu => StageBackend::tenferro_cpu(),
     }
 }
 
 type Shared = &'static Mutex<StageBackend<'static>>;
 
-/// Backends other than C order are built once per process and shared (a tenferro runtime or a
-/// CPU Engine is expensive; eager calls cost tens of microseconds).
-static SHARED: Mutex<Vec<(StageBackendKind, Shared)>> = Mutex::new(Vec::new());
+/// The tenferro backend is built once per process and shared (a CPU Engine is expensive;
+/// eager calls cost tens of microseconds).
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 static PROBE_CPU_ENGINE: std::sync::OnceLock<CpuEngineHandle> = std::sync::OnceLock::new();
 #[cfg(test)]
 static PROBE_CPU_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -939,33 +692,23 @@ fn scoped_cpu_team() -> Result<bool, StageError> {
     }
 }
 
-fn shared(kind: StageBackendKind) -> Result<Shared, StageError> {
+fn shared() -> Result<Shared, StageError> {
     let mut registry = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, backend)) = registry.iter().find(|(k, _)| *k == kind) {
+    if let Some(backend) = *registry {
         return Ok(backend);
     }
-    let instance = if kind == StageBackendKind::TenferroCpu {
-        let transient = scoped_cpu_team()?;
-        StageBackend::tenferro_cpu_with_transient(transient)?
-    } else {
-        open_stage_backend(kind)?
-    };
+    let instance = StageBackend::tenferro_cpu_with_transient(scoped_cpu_team()?)?;
     if let Some(engine) = &instance.probe_cpu {
         let _ = PROBE_CPU_ENGINE.set(engine.clone());
     }
     let backend: Shared = Box::leak(Box::new(Mutex::new(instance)));
-    registry.push((kind, backend));
+    *registry = Some(backend);
     Ok(backend)
-}
-
-enum StageStorage {
-    Owned(StageBackend<'static>),
-    Shared(MutexGuard<'static, StageBackend<'static>>),
 }
 
 /// Handle to the selected backend for one SR solve or one stage call.
 pub struct StageHandle {
-    storage: StageStorage,
+    backend: MutexGuard<'static, StageBackend<'static>>,
     // Keep the acquired team independent of later replacement of the stage object.
     _team: Option<CpuTeamLease>,
 }
@@ -973,10 +716,7 @@ pub struct StageHandle {
 impl StageHandle {
     /// The backend object.
     pub fn backend(&mut self) -> &mut StageBackend<'static> {
-        match &mut self.storage {
-            StageStorage::Owned(b) => b,
-            StageStorage::Shared(b) => b,
-        }
+        &mut self.backend
     }
 
     /// Shorthand for `backend().sr()`.
@@ -985,44 +725,27 @@ impl StageHandle {
     }
 }
 
-/// Acquire the production SR backend (tenferro CPU). An unavailable backend is a hard error.
+/// Acquire the shared production backend (tenferro CPU). An unavailable backend is a hard
+/// error.
 pub fn acquire() -> StageHandle {
-    acquire_kind(StageBackendKind::TenferroCpu)
-}
-
-/// Acquire a backend of an explicit kind (shared instance for non-C-order kinds).
-pub fn acquire_kind(kind: StageBackendKind) -> StageHandle {
-    match kind {
-        StageBackendKind::COrder => StageHandle {
-            storage: StageStorage::Owned(StageBackend::c_order()),
-            _team: None,
-        },
-        kind => match shared(kind) {
-            Ok(m) => {
-                let backend = m.lock().unwrap_or_else(|e| e.into_inner());
-                let team_lease = if let Some(team) = &backend.transient_cpu {
-                    team.acquire()
-                        .unwrap_or_else(|e| panic!("stage backend {kind:?}: {e}"));
-                    Some(CpuTeamLease(team.clone()))
-                } else {
-                    None
-                };
-                StageHandle {
-                    storage: StageStorage::Shared(backend),
-                    _team: team_lease,
-                }
-            }
-            Err(e) => panic!("stage backend {kind:?}: {e}"),
-        },
+    let backend = shared()
+        .unwrap_or_else(|e| panic!("stage backend: {e}"))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let team = backend.transient_cpu.as_ref().map(|team| {
+        team.acquire()
+            .unwrap_or_else(|e| panic!("stage backend: {e}"));
+        CpuTeamLease(team.clone())
+    });
+    StageHandle {
+        backend,
+        _team: team,
     }
 }
 
 // The returned guard owns only a team lease, not a stage mutex guard.
-pub(crate) fn retain_cpu_team(kind: StageBackendKind) -> Result<Option<CpuTeamLease>, StageError> {
-    if kind != StageBackendKind::TenferroCpu {
-        return Ok(None);
-    }
-    let stage = shared(kind)?;
+pub(crate) fn retain_cpu_team() -> Result<Option<CpuTeamLease>, StageError> {
+    let stage = shared()?;
     let stage = stage.lock().unwrap_or_else(|e| e.into_inner());
     let Some(team) = &stage.transient_cpu else {
         return Ok(None);
@@ -1040,9 +763,7 @@ pub fn next_operand_version() -> u64 {
 /// Counters of the shared tenferro CPU backend, `None` if it was never built.
 pub fn tenferro_stats() -> Option<TenferroStats> {
     let registry = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let (_, backend) = registry
-        .iter()
-        .find(|(k, _)| *k == StageBackendKind::TenferroCpu)?;
+    let backend = (*registry)?;
     let stats = backend
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1100,7 +821,7 @@ mod transient_probe_tests {
         });
         assert!(rayon_entries.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(initial.iter().enumerate().all(|(i, value)| *value == i + 1));
-        shared(StageBackendKind::TenferroCpu).unwrap();
+        shared().unwrap();
         let mut values = [0usize; 64];
         let before = PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         crate::threading::for_each_mut(&mut values, 1, |i, value| *value = i + 1);
@@ -1182,7 +903,7 @@ mod transient_probe_tests {
             assert!(status.success());
             return;
         }
-        let error = match shared(StageBackendKind::TenferroCpu) {
+        let error = match shared() {
             Ok(_) => panic!("invalid team lifetime accepted"),
             Err(error) => error,
         };
@@ -1240,19 +961,15 @@ mod transient_probe_tests {
             .unwrap()
             .transient_cpu
             .is_none());
-        let registered = shared(StageBackendKind::TenferroCpu).unwrap();
+        let registered = shared().unwrap();
         assert_eq!(threads(&mut registered.lock().unwrap()), 1);
         // Reacquisition uses the validated startup settings, not later environment changes.
         std::env::set_var("MVMC_RS_TENFERRO_THREADS", "1");
-        let lease = retain_cpu_team(StageBackendKind::TenferroCpu)
-            .unwrap()
-            .unwrap();
-        let second_lease = retain_cpu_team(StageBackendKind::TenferroCpu)
-            .unwrap()
-            .unwrap();
+        let lease = retain_cpu_team().unwrap().unwrap();
+        let second_lease = retain_cpu_team().unwrap().unwrap();
         assert_eq!(threads(&mut registered.lock().unwrap()), 2);
         {
-            let mut handle = acquire_kind(StageBackendKind::TenferroCpu);
+            let mut handle = acquire();
             assert_eq!(threads(handle.backend()), 2);
         }
         assert_eq!(threads(&mut registered.lock().unwrap()), 2);
@@ -1265,11 +982,9 @@ mod transient_probe_tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..8 {
-                        let lease = retain_cpu_team(StageBackendKind::TenferroCpu)
-                            .unwrap()
-                            .unwrap();
+                        let lease = retain_cpu_team().unwrap().unwrap();
                         barrier.wait();
-                        let mut handle = acquire_kind(StageBackendKind::TenferroCpu);
+                        let mut handle = acquire();
                         assert_eq!(threads(handle.backend()), 2);
                         drop(handle);
                         barrier.wait();
@@ -1280,7 +995,7 @@ mod transient_probe_tests {
         });
         assert_eq!(threads(&mut registered.lock().unwrap()), 1);
         for _ in 0..2 {
-            let mut handle = acquire_kind(StageBackendKind::TenferroCpu);
+            let mut handle = acquire();
             assert_eq!(threads(handle.backend()), 2);
             drop(handle);
             assert_eq!(threads(&mut registered.lock().unwrap()), 1);
@@ -1293,7 +1008,7 @@ mod transient_probe_tests {
             version: 42,
         };
         for _ in 0..3 {
-            let mut handle = acquire_kind(StageBackendKind::TenferroCpu);
+            let mut handle = acquire();
             let mut z = [0.0; 2];
             handle
                 .sr()
@@ -1306,7 +1021,7 @@ mod transient_probe_tests {
         assert_eq!(stats.cg_products, 3);
         assert_eq!(stats.cg_uploads, 1);
         let panic = std::panic::catch_unwind(|| {
-            let _handle = acquire_kind(StageBackendKind::TenferroCpu);
+            let _handle = acquire();
             panic!("exercise cleanup");
         });
         assert!(panic.is_err());
@@ -1314,9 +1029,16 @@ mod transient_probe_tests {
             threads(&mut registered.lock().unwrap_or_else(|e| e.into_inner())),
             1
         );
-        let mut handle = acquire_kind(StageBackendKind::TenferroCpu);
+        let mut handle = acquire();
         assert_eq!(threads(handle.backend()), 2);
-        let mut original = std::mem::replace(handle.backend(), StageBackend::c_order());
+        let mut original = std::mem::replace(
+            handle.backend(),
+            StageBackend::new(
+                "placeholder",
+                Box::new(crate::sr_backend::UnsupportedSr),
+                Box::new(UnsupportedPfaffian::new("placeholder", "test")),
+            ),
+        );
         drop(handle);
         assert_eq!(threads(&mut original), 1);
     }

@@ -179,7 +179,6 @@ fn batched_measurement_is_byte_identical_for_all_modes() {
 // ---- stage A through the unified stage backend (issues #422, #437) --------------------------
 
 use mvmc_core::measurement_batch::{set_measurement_backend_override, MeasurementPfaffian};
-use mvmc_core::stage_backend::StageBackendKind;
 
 fn assert_same_bytes(
     label: &str,
@@ -196,13 +195,13 @@ fn assert_same_bytes(
     }
 }
 
-/// The C-order `PfaffianStages` routed through one batched call per chunk is the same PfaPack
-/// sequence as `calc_m_all_real` with the same plane assembly and the `invM = -X^-1` flip, so
-/// every output file is byte-identical to the default path for every batch size (real,
-/// non-FSZ modes: optimization with Doublon-Holon/Gutzwiller/Jastrow and PhysCal with Green
-/// and Lanczos).
+/// The batched PfaPack Pfaffian stage (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`, one call per
+/// chunk) is the same PfaPack sequence as `calc_m_all_real` with the same plane assembly and
+/// the `invM = -X^-1` flip, so every output file is byte-identical to the default path for
+/// every batch size (real, non-FSZ modes: optimization with Doublon-Holon/Gutzwiller/Jastrow
+/// and PhysCal with Green and Lanczos).
 #[test]
-fn stage_backend_c_order_measurement_is_byte_identical_to_calc_m_all() {
+fn batched_pfaffian_stage_is_byte_identical_to_calc_m_all() {
     for batch in [1usize, 3, 100_000] {
         for (fixture, opt_trans) in [
             ("hubbard_chain_real", false),
@@ -210,77 +209,16 @@ fn stage_backend_c_order_measurement_is_byte_identical_to_calc_m_all() {
         ] {
             set_measurement_backend_override(None);
             let reference = optimization(fixture, "real", opt_trans, batch);
-            set_measurement_backend_override(Some(MeasurementPfaffian::Stage(
-                StageBackendKind::COrder,
-            )));
+            set_measurement_backend_override(Some(MeasurementPfaffian::Stage));
             let staged = optimization(fixture, "real", opt_trans, batch);
             assert_same_bytes(&format!("opt:{fixture} batch={batch}"), &reference, &staged);
         }
         for fixture in ["hubbard_all_terms_lanczos2", "hubbard_chain_real"] {
             set_measurement_backend_override(None);
             let reference = physcal(fixture, "real", batch);
-            set_measurement_backend_override(Some(MeasurementPfaffian::Stage(
-                StageBackendKind::COrder,
-            )));
+            set_measurement_backend_override(Some(MeasurementPfaffian::Stage));
             let staged = physcal(fixture, "real", batch);
             assert_same_bytes(
-                &format!("physcal:{fixture} batch={batch}"),
-                &reference,
-                &staged,
-            );
-        }
-    }
-    set_measurement_backend_override(None);
-    set_measurement_batch_size_override(None);
-}
-
-/// Issue #613: the tenferro measurement Pfaffian (a prepared tenferro program of the PfaPack
-/// extension operation) reproduces the default `calc_m_all_real` path for every batch size in
-/// optimization and PhysCal. Its executor is the C-order PfaPack sequence, so no roundoff
-/// difference is expected (none was observed); the bound `1e-14` absolute, `1e-13` relative
-/// only avoids a bitwise assertion of computed values (#190), and integer/text tokens (sample
-/// counts, acceptance counters) are compared exactly.
-#[test]
-fn stage_backend_tenferro_measurement_matches_calc_m_all() {
-    let compare =
-        |label: &str, reference: &BTreeMap<String, Vec<u8>>, other: &BTreeMap<String, Vec<u8>>| {
-            assert_eq!(
-                reference.keys().collect::<Vec<_>>(),
-                other.keys().collect::<Vec<_>>(),
-                "{label}: file set differs"
-            );
-            for (name, bytes) in reference {
-                numerical_comparison::assert_numeric_text(
-                    String::from_utf8_lossy(&other[name]).trim_end(),
-                    String::from_utf8_lossy(bytes).trim_end(),
-                    1e-14,
-                    1e-13,
-                    &[],
-                    format!("{label}/{name}"),
-                );
-            }
-        };
-    for batch in [1usize, 3, 100_000] {
-        for (fixture, opt_trans) in [
-            ("hubbard_chain_real", false),
-            ("hubbard_chain_dh_real", false),
-        ] {
-            set_measurement_backend_override(None);
-            let reference = optimization(fixture, "real", opt_trans, batch);
-            set_measurement_backend_override(Some(MeasurementPfaffian::Stage(
-                StageBackendKind::TenferroCpu,
-            )));
-            let staged = optimization(fixture, "real", opt_trans, batch);
-            compare(&format!("opt:{fixture} batch={batch}"), &reference, &staged);
-        }
-        for fixture in ["hubbard_all_terms_lanczos2", "hubbard_chain_real"] {
-            set_measurement_backend_override(None);
-            let reference = physcal(fixture, "real", batch);
-            set_measurement_backend_override(Some(MeasurementPfaffian::Stage(
-                StageBackendKind::TenferroCpu,
-            )));
-            let staged = physcal(fixture, "real", batch);
-            compare(
                 &format!("physcal:{fixture} batch={batch}"),
                 &reference,
                 &staged,
@@ -295,6 +233,6 @@ fn stage_backend_tenferro_measurement_matches_calc_m_all() {
 #[test]
 #[should_panic(expected = "supports only real, non-FSZ mode")]
 fn stage_backend_in_complex_mode_is_a_hard_error() {
-    set_measurement_backend_override(Some(MeasurementPfaffian::Stage(StageBackendKind::COrder)));
+    set_measurement_backend_override(Some(MeasurementPfaffian::Stage));
     let _ = physcal("heisenberg_chain_cmp", "cmp", 3);
 }

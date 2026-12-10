@@ -92,7 +92,7 @@ fn removed_cuda_measurement_consumer_is_a_usage_error_before_io() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("not one of direct, c-order, tenferro"),
+        stderr.contains("not one of direct, tenferro"),
         "stderr: {stderr}"
     );
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
@@ -140,7 +140,7 @@ fn invalid_measurement_pfaffian_selector_is_a_usage_error_before_io() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("not one of calc-m-all, c-order, tenferro"),
+        stderr.contains("not one of calc-m-all, tenferro"),
         "stderr: {stderr}"
     );
     assert!(!out.exists());
@@ -248,7 +248,7 @@ fn stage_measurement_pfaffian_rejects_complex_inputs_before_output() {
     let root = std::env::temp_dir().join(format!("issue464-measure-cmp-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    for alias in ["tenferro", "c-order"] {
+    for alias in ["tenferro", "tenferro-cpu"] {
         let out = root.join(format!("out-{alias}"));
         let output = run_measure(
             &scenario.join("inputs"),

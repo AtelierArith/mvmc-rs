@@ -732,13 +732,11 @@ pub fn run_cli() {
             process::exit(1);
         });
     }
-    // The stage-backend measurement Pfaffian (`c-order`, `tenferro`) supports only real, non-FSZ
+    // The batched measurement Pfaffian stage (`tenferro`) supports only real, non-FSZ
     // inputs (issue #613). Reject other modes here, after every rank agreed on the mode and the
     // selector and before any output, instead of panicking in the first measurement.
     let measure_mode = match mvmc_core::measurement_batch::try_selected_measurement_pfaffian() {
-        Ok(mvmc_core::measurement_batch::MeasurementPfaffian::Stage(_))
-            if inferred_mode != "real" =>
-        {
+        Ok(mvmc_core::measurement_batch::MeasurementPfaffian::Stage) if inferred_mode != "real" => {
             Err(format!(
                 "{}: the stage-backend measurement Pfaffian supports only real, non-FSZ \
                  calculations; the input files declare a {inferred_mode} calculation \

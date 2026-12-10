@@ -55,11 +55,11 @@
 //! # Stage A through the unified stage backend (issue #422, #437)
 //!
 //! By default stage A calls the C-order kernels (`calc_m_all_*`) per sample. With
-//! `MVMC_RS_MEASURE_PF_BACKEND=c-order|tenferro` (or
-//! [`set_measurement_backend_override`]) the real, non-FSZ stage A instead assembles the
-//! skew-symmetric planes of the whole batch (`[n, n, NQP * B]`, the batched layout) and
-//! makes ONE call to `PfaffianStages::pfaffian_inverse_batch` of the selected
-//! `StageBackend` (see `stage_backend`). The plane assembly is the exact formula of
+//! `MVMC_RS_MEASURE_PF_BACKEND=tenferro` (or [`set_measurement_backend_override`]) the real,
+//! non-FSZ stage A instead assembles the skew-symmetric planes of the whole batch
+//! (`[n, n, NQP * B]`, the batched layout) and makes ONE call to the PfaPack Pfaffian stage
+//! ([`TenferroPfaffian`](crate::tenferro_pfaffian::TenferroPfaffian)), the only Pfaffian
+//! stage since issue #775. The plane assembly is the exact formula of
 //! `assemble_inv_m_real` (`X[msj, msi] = -S[rsi, rsj]`), the stored table is mVMC's
 //! `invM = -X^-1` (the stage returns the true inverse `X^-1`; `calc_m_all_child_real` applies
 //! the same sign flip), and `pf` is stored unchanged. Per-plane failures (zero pivot,
@@ -81,7 +81,7 @@
 use num_complex::Complex64;
 use tenferro_tensor::TensorScalar;
 
-use crate::stage_backend::{PfaffianStages, PlaneOutcome, StageBackendKind, StageError};
+use crate::stage_backend::{PfaffianStages, PlaneOutcome, StageError};
 use crate::state::{InvMColMajor, SlaterElmFlat};
 
 /// Default number of samples per batch (see the module docs on memory).
@@ -122,11 +122,11 @@ fn explicit_batch_size() -> Option<usize> {
     }
 }
 
-/// Host C-order stages need enough independent planes to occupy the workers,
+/// The host Pfaffian stage needs enough independent planes to occupy the workers,
 /// but do not pay the device transfer cost for which DEFAULT_BATCH was chosen.
 /// Keep at least two samples to amortize dispatch, bounded by the existing
 /// batch ceiling. Explicit environment/test overrides retain priority.
-pub(crate) fn resolve_c_order_host_batch_size(n_samples: usize, n_qp: usize) -> usize {
+pub(crate) fn resolve_host_batch_size(n_samples: usize, n_qp: usize) -> usize {
     let workers = crate::threading::inner_thread_config().threads;
     let default = workers.div_ceil(n_qp.max(1)).clamp(2, DEFAULT_BATCH);
     explicit_batch_size()
@@ -139,25 +139,24 @@ pub(crate) fn resolve_c_order_host_batch_size(n_samples: usize, n_qp: usize) -> 
 pub enum MeasurementPfaffian {
     /// The C-order `calc_m_all_*` kernels, per sample (default).
     CalcMAll,
-    /// One batched `PfaffianStages` call of the selected backend (real, non-FSZ mode only).
-    Stage(StageBackendKind),
+    /// One batched call of the PfaPack Pfaffian stage
+    /// ([`TenferroPfaffian`](crate::tenferro_pfaffian::TenferroPfaffian); real, non-FSZ mode
+    /// only).
+    Stage,
 }
 
 /// Environment variable selecting the measurement Pfaffian source (`calc-m-all` (default),
-/// `c-order`, `tenferro`).
+/// `tenferro`).
 pub const MEASURE_PF_VARIABLE: &str = "MVMC_RS_MEASURE_PF_BACKEND";
 
 /// Parse a [`MEASURE_PF_VARIABLE`] value.
 pub fn parse_measurement_pfaffian(value: &str) -> Result<MeasurementPfaffian, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "calc-m-all" | "default" => Ok(MeasurementPfaffian::CalcMAll),
-        other => crate::stage_backend::parse_stage_backend(other)
-            .map(MeasurementPfaffian::Stage)
-            .map_err(|_| {
-                format!(
-                    "{MEASURE_PF_VARIABLE}={other:?} is not one of calc-m-all, c-order, tenferro"
-                )
-            }),
+        "tenferro" | "tenferro-cpu" => Ok(MeasurementPfaffian::Stage),
+        other => Err(format!(
+            "{MEASURE_PF_VARIABLE}={other:?} is not one of calc-m-all, tenferro"
+        )),
     }
 }
 
@@ -190,50 +189,40 @@ pub fn selected_measurement_pfaffian() -> MeasurementPfaffian {
     try_selected_measurement_pfaffian().unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Startup preflight (issue #464): resolve [`MEASURE_PF_VARIABLE`] and, for a backend other
-/// than the C-order kernels, open it, so that an invalid value or an unavailable backend is an
-/// error before any IO instead of a panic in the first measurement batch.
+/// Startup preflight (issue #464): resolve [`MEASURE_PF_VARIABLE`], so that an invalid value
+/// is an error before any IO instead of a panic in the first measurement batch. The Pfaffian
+/// stage needs no engine.
 ///
 /// # Errors
 ///
 /// A message that names [`MEASURE_PF_VARIABLE`].
 pub fn validate_measurement_pfaffian() -> Result<MeasurementPfaffian, String> {
-    let source = try_selected_measurement_pfaffian()?;
-    if let MeasurementPfaffian::Stage(kind) = source {
-        crate::stage_backend::preflight_stage_backend(kind, MEASURE_PF_VARIABLE)?;
-    }
-    Ok(source)
+    try_selected_measurement_pfaffian()
 }
 
 /// Where stage B (local energy and Slater derivative) of the real, non-FSZ measurement runs
 /// (issue #519).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasurementConsumer {
-    /// The inline C-order calls of the measurement loop (the pre-routing behavior).
+    /// The inline C-order calls of the measurement loop (default).
     Direct,
-    /// The [`MeasurementStages`](crate::stage_backend::MeasurementStages) of the selected
-    /// backend.
-    Stage(StageBackendKind),
+    /// The tenferro [`MeasurementStages`](crate::stage_backend::MeasurementStages) of the
+    /// shared backend (real, non-FSZ inputs without RBM or two-body Green terms).
+    Tenferro,
 }
 
-/// Environment variable selecting the stage B measurement consumer (`c-order` (default),
-/// `direct`, `tenferro`).
+/// Environment variable selecting the stage B measurement consumer (`direct` (default),
+/// `tenferro`).
 pub const MEASURE_CONSUMER_VARIABLE: &str = "MVMC_RS_MEASURE_BACKEND";
 
 /// Parse a [`MEASURE_CONSUMER_VARIABLE`] value.
 pub fn parse_measurement_consumer(value: &str) -> Result<MeasurementConsumer, String> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "" | "c" | "c-order" | "corder" | "default" => {
-            Ok(MeasurementConsumer::Stage(StageBackendKind::COrder))
-        }
-        "direct" | "inline" => Ok(MeasurementConsumer::Direct),
-        other => crate::stage_backend::parse_stage_backend(other)
-            .map(MeasurementConsumer::Stage)
-            .map_err(|_| {
-                format!(
-                    "{MEASURE_CONSUMER_VARIABLE}={other:?} is not one of direct, c-order, tenferro"
-                )
-            }),
+        "" | "direct" | "inline" | "default" => Ok(MeasurementConsumer::Direct),
+        "tenferro" | "tenferro-cpu" => Ok(MeasurementConsumer::Tenferro),
+        other => Err(format!(
+            "{MEASURE_CONSUMER_VARIABLE}={other:?} is not one of direct, tenferro"
+        )),
     }
 }
 
@@ -245,7 +234,7 @@ pub fn set_measurement_consumer_override(consumer: Option<MeasurementConsumer>) 
     *CONSUMER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = consumer;
 }
 
-/// The stage B measurement consumer: override, then environment, then the C-order default.
+/// The stage B measurement consumer: override, then environment, then the inline default.
 /// An invalid environment value is an error.
 pub fn try_selected_measurement_consumer() -> Result<MeasurementConsumer, String> {
     if let Some(consumer) = *CONSUMER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -253,9 +242,7 @@ pub fn try_selected_measurement_consumer() -> Result<MeasurementConsumer, String
     }
     match std::env::var(MEASURE_CONSUMER_VARIABLE) {
         Ok(v) => parse_measurement_consumer(&v),
-        Err(std::env::VarError::NotPresent) => {
-            Ok(MeasurementConsumer::Stage(StageBackendKind::COrder))
-        }
+        Err(std::env::VarError::NotPresent) => Ok(MeasurementConsumer::Direct),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(format!("{MEASURE_CONSUMER_VARIABLE} is not valid UTF-8"))
         }
@@ -268,8 +255,8 @@ pub fn selected_measurement_consumer() -> MeasurementConsumer {
     try_selected_measurement_consumer().unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Startup preflight (issue #519): resolve [`MEASURE_CONSUMER_VARIABLE`] and, for a backend
-/// other than C order, open it, so that an invalid value or an unavailable backend is an error
+/// Startup preflight (issue #519): resolve [`MEASURE_CONSUMER_VARIABLE`] and, for the tenferro
+/// stage, open the shared backend, so that an invalid value or an unavailable backend is an error
 /// before any IO instead of a panic in the first measurement sample.
 ///
 /// # Errors
@@ -277,8 +264,8 @@ pub fn selected_measurement_consumer() -> MeasurementConsumer {
 /// A message that names [`MEASURE_CONSUMER_VARIABLE`].
 pub fn validate_measurement_consumer() -> Result<MeasurementConsumer, String> {
     let consumer = try_selected_measurement_consumer()?;
-    if let MeasurementConsumer::Stage(kind) = consumer {
-        crate::stage_backend::preflight_stage_backend(kind, MEASURE_CONSUMER_VARIABLE)?;
+    if consumer == MeasurementConsumer::Tenferro {
+        crate::stage_backend::preflight_stage_backend(MEASURE_CONSUMER_VARIABLE)?;
     }
     Ok(consumer)
 }
@@ -702,12 +689,13 @@ mod tests {
     fn batch_size_is_clamped_to_sample_count() {
         assert_eq!(resolve_batch_size(0), 1);
         assert!(resolve_batch_size(2) <= 2);
-        assert_eq!(resolve_c_order_host_batch_size(0, 8), 1);
-        assert!(resolve_c_order_host_batch_size(2, 8) <= 2);
+        assert_eq!(resolve_host_batch_size(0, 8), 1);
+        assert!(resolve_host_batch_size(2, 8) <= 2);
     }
 
-    use crate::stage_backend::{COrderPfaffian, PfInvBatch};
+    use crate::stage_backend::PfInvBatch;
     use crate::state::ThreadedPfaPackWorkspace;
+    use crate::tenferro_pfaffian::TenferroPfaffian;
 
     /// Wraps the C-order stage: scales every Pfaffian by `1 + rel` and marks the planes in
     /// `fail` as zero-pivot, to prove the routing and the failure handling.
@@ -729,7 +717,7 @@ mod tests {
             n: usize,
             planes: usize,
         ) -> Result<PfInvBatch, StageError> {
-            let mut out = COrderPfaffian.pfaffian_inverse_batch(x, n, planes)?;
+            let mut out = TenferroPfaffian::default().pfaffian_inverse_batch(x, n, planes)?;
             for (p, pf) in out.pf.iter_mut().enumerate() {
                 *pf *= 1.0 + self.rel;
                 if self.fail.contains(&p) {
@@ -783,7 +771,7 @@ mod tests {
         let configs = vec![vec![0, 2, 1, 3], vec![3, 1, 0, 2]];
         let mut batch = setup(n_site, n_elec, n_qp, &configs);
         stage_a_pfaffian(
-            &mut COrderPfaffian,
+            &mut TenferroPfaffian::default(),
             &slater,
             &mut batch,
             &[0, 1],
@@ -845,7 +833,7 @@ mod tests {
         let configs = vec![vec![0, 2, 1, 3]];
         let mut exact = setup(n_site, n_elec, n_qp, &configs);
         stage_a_pfaffian(
-            &mut COrderPfaffian,
+            &mut TenferroPfaffian::default(),
             &slater,
             &mut exact,
             &[0],
@@ -896,24 +884,19 @@ mod tests {
             Ok(MeasurementPfaffian::CalcMAll)
         );
         assert_eq!(
-            parse_measurement_pfaffian("c-order"),
-            Ok(MeasurementPfaffian::Stage(StageBackendKind::COrder))
+            parse_measurement_pfaffian("tenferro"),
+            Ok(MeasurementPfaffian::Stage)
         );
-        for removed in ["nope", "cuda", "cuda:1"] {
+        for removed in ["nope", "c-order", "cuda", "cuda:1"] {
             assert!(parse_measurement_pfaffian(removed).is_err(), "{removed}");
         }
     }
 
     #[test]
     fn measurement_consumer_selector_parses() {
-        // Default is the C-order measurement stage (byte-identical to the inline calls).
         assert_eq!(
             parse_measurement_consumer(""),
-            Ok(MeasurementConsumer::Stage(StageBackendKind::COrder))
-        );
-        assert_eq!(
-            parse_measurement_consumer("c-order"),
-            Ok(MeasurementConsumer::Stage(StageBackendKind::COrder))
+            Ok(MeasurementConsumer::Direct)
         );
         assert_eq!(
             parse_measurement_consumer("direct"),
@@ -921,9 +904,9 @@ mod tests {
         );
         assert_eq!(
             parse_measurement_consumer("tenferro"),
-            Ok(MeasurementConsumer::Stage(StageBackendKind::TenferroCpu))
+            Ok(MeasurementConsumer::Tenferro)
         );
-        for removed in ["nope", "cuda", "cuda:1"] {
+        for removed in ["nope", "c-order", "cuda", "cuda:1"] {
             assert!(parse_measurement_consumer(removed).is_err(), "{removed}");
         }
     }
