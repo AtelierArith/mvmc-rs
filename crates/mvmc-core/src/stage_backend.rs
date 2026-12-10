@@ -665,10 +665,9 @@ impl<'a> StageBackend<'a> {
         let engine = crate::sr_backend::cpu_engine_with_settings(settings)?;
         let mut backend = StageBackend::new(
             "tenferro-cpu",
-            Box::new(TenferroSr::with_runtime(
-                ctx.clone(),
+            Box::new(TenferroSr::with_engine(
                 engine.clone(),
-                "tenferro native".to_string(),
+                "tenferro cpu".to_string(),
             )),
             Box::new(crate::tenferro_pfaffian::TenferroPfaffian::new_cpu()?),
         )
