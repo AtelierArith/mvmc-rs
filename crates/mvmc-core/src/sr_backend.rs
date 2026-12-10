@@ -37,13 +37,11 @@
 use std::sync::Arc;
 
 use num_complex::Complex64;
-use tenferro_ad::{EagerRuntime, EagerTensor};
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    Conj, DotGeneralConfig, DotGeneralOptions, Engine, Tensor, TensorScalar, TypedTensor,
-    TypedTensorView,
+    Conj, DotGeneralConfig, DotGeneralOptions, Engine, TypedTensor, TypedTensorView,
 };
 
 use crate::stage_backend::{centered, SrSg, StageError};
@@ -633,14 +631,6 @@ pub struct TenferroStats {
     pub cg_uploads: u64,
 }
 
-/// Host tensor access for one tenferro CPU eager runtime (issue #421; shared with the
-/// measurement stage of issue #518). The runtime's tensors are host memory, so tensors are
-/// created and read directly.
-pub(crate) struct EagerTransfer {
-    pub(crate) ctx: Arc<EagerRuntime>,
-    pub(crate) engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
-}
-
 /// Select a per-engine budget independently from the Rayon pool when requested.
 fn cpu_thread_count(
     tenferro: Option<&str>,
@@ -794,53 +784,6 @@ pub(crate) fn cpu_engine_with_settings(
 pub(crate) fn cpu_engine(
 ) -> Result<Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>, StageError> {
     cpu_engine_with_settings(cpu_engine_settings()?)
-}
-
-impl EagerTransfer {
-    pub(crate) fn new(
-        ctx: Arc<EagerRuntime>,
-        engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
-    ) -> Self {
-        Self { ctx, engine }
-    }
-
-    pub(crate) fn run<T>(
-        &self,
-        f: impl FnOnce(&mut tenferro_ad::EagerSession<'_>) -> tenferro_ad::Result<T>,
-    ) -> Result<T, StageError> {
-        let mut engine = self.engine.lock().map_err(err)?;
-        self.ctx.with_eager_session(&mut ***engine, f).map_err(err)
-    }
-
-    pub(crate) fn upload(&self, host: Tensor) -> Result<EagerTensor, StageError> {
-        let mut engine = self.engine.lock().map_err(err)?;
-        self.ctx
-            .with_eager_session(&mut ***engine, |session| session.constant_from(host))
-            .map_err(err)
-    }
-
-    pub(crate) fn upload_real(
-        &self,
-        shape: Vec<usize>,
-        data: Vec<f64>,
-    ) -> Result<EagerTensor, StageError> {
-        // Column-major on purpose: every buffer in this module is column-major.
-        self.upload(Tensor::from_vec_col_major(shape, data).map_err(err)?)
-    }
-
-    /// Copy a host-resident result out of the eager runtime (one copy, read through the
-    /// retained value; the CPU engine produces compact host results).
-    pub(crate) fn download_vec<T: TensorScalar>(
-        &self,
-        t: &EagerTensor,
-    ) -> Result<Vec<T>, StageError> {
-        let value = t.value().map_err(err)?;
-        Ok(value.as_slice::<T>().map_err(err)?.to_vec())
-    }
-
-    pub(crate) fn download_f64(&self, t: &EagerTensor) -> Result<Vec<f64>, StageError> {
-        self.download_vec::<f64>(t)
-    }
 }
 
 /// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage locks the held

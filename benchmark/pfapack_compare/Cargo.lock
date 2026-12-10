@@ -544,7 +544,6 @@ dependencies = [
  "rayon",
  "sfmt19937",
  "spindle",
- "tenferro-ad",
  "tenferro-cpu",
  "tenferro-einsum",
  "tenferro-linalg",
@@ -1507,7 +1506,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bcd7b6cf4369a353b092e154ed0f8cd894ab570767d49d59191b4a338f03a581"
 dependencies = [
  "colmat",
- "computegraph",
  "num-complex",
  "num-traits",
  "strided-view",
