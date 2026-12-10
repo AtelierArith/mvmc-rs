@@ -1066,8 +1066,9 @@ speed-up; the benefit is the device run below. `TENFERRO_PROFILE_EAGER_OP_AGG=1`
 
 The table above predates tenferro 0.13 and the direct-API stages. Since issue #753 the stages run
 tenferro's direct (non-AD) API on borrowed views with one engine borrow per stage, with no eager
-upload or download; the current single-thread measurement and the remaining gaps (S,g assembly
-about 2.3x and CG matvec about 1.8x of C order at NPara 3000) are in
+upload or download, the CG product uses the vector-first contraction and the assembly is the
+C-order single pass; the current single-thread measurements (CG matvec 1.04-1.27x C order,
+assembly at C order) are in
 [`benchmark/tenferro_sr_direct/README.md`](../../benchmark/tenferro_sr_direct/README.md).
 
 Historical CUDA measurement of the removed device placement (2x RTX 3060, FP64 at 1/64 of FP32 rate, driver 580.178.04, CUDA 13.0 driver API, NVRTC
