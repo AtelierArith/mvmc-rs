@@ -452,10 +452,8 @@ fn check_walkers(cell: &Cell, walkers: &[ParaOptWalker], all_complex: bool) -> R
             if name == "o" && walker.walker != 0 {
                 continue;
             }
-            let mut actual = as_complex(state, all_complex, name);
-            if name == "oo" && all_complex && cell.solver == "d1" {
-                actual.iter_mut().for_each(|v| *v = v.conj());
-            }
+            // The store path (`d1`) now stores OO in C's orientation, so no conjugation (#759).
+            let actual = as_complex(state, all_complex, name);
             compare_operand(cell, name, &actual, &c_operands[name], size)
                 .map_err(|e| format!("walker {}: {e}", walker.walker))?;
         }

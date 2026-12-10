@@ -53,7 +53,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 | `crates/mvmc-core/src/state.rs` | `ElectronConfiguration::{ele_idx, ele_cfg, ele_num, ele_spn, ele_proj_cnt}` (and `burn_*`) | `[sample][mi + si * n_elec]`, `[sample][ri + si * n_site]`, `[sample][proj]`: column-major `[n, 2, n_sample]` / `[n_proj, n_sample]` with the walker axis trailing. The doc comment of `vmc_make_sample_real` (`sampling/driver.rs`) and #754 call this "row-major, walker-major"; the indexing is already the trailing-batch column-major layout. |
 | `crates/mvmc-core/src/sampling/initial.rs`, `sampling/projection.rs`, `observables/green_measurements.rs` | per-walker views of the buffers above | `ele_idx[mi + si * n_elec]`, `ele_cfg[ri + si * n_site]`, `ele_num[r + s * n_site]` |
 | `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_o_store, sr_opt_o_store_real}` | column-major `[component, sample]` (`o[i + sample * n]`) |
-| `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_oo, sr_opt_oo_real}` | column-major with leading dimension `lda` (`sr_opt_oo[col * lda + row]`, `sr.rs` tests). `observables.rs` fills the complex one from the column-major Gram with an explicit transpose loop (`sr_opt_oo[i * size_2 + j] = gram[i + j * size_2]`), i.e. it stores `G^T` (`= conj(G)` for the Hermitian Gram). |
+| `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_oo, sr_opt_oo_real}` | column-major with leading dimension `lda` (`sr_opt_oo[col * lda + row]`, `sr.rs` tests), in C's orientation `OO[i + j n] = sum_s O[i,s] conj(O[j,s])`. `observables::finalize_oo_store` copies the column-major Gram as is (#759; it used to store the transpose). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `qp_orbital_real` / `qp_orbital` buffers | `[n_slater, NQP]` (`buf[qp * n_slater + orb]`) |
 | `crates/mvmc-core/src/slater_derivative.rs`, `measurement_backend.rs` | reads of an `inv_m` plane at `inv_plane[msj + msi * n_size]` | reads element `(msj, msi)` of the column-major plane, the C kernel's index; documented at the read site in `measurement_backend.rs` |
 | `crates/mvmc-core/src/measurement_batch.rs` | `BatchedPlanes` (`planes [n, n, NQP, B]`, `pf [NQP, B]`, `ele_idx [n, B]`) | column-major, batch trailing; CPU slots keep `[n*n + 1, NQP]` per sample |
@@ -84,6 +84,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
    planes in the sampler updates, and the Lanczos nodal inverse. The second is a naming
    transpose over column-major bytes, not a separate buffer. The faer
    `InputLayout::RowMajor` rebuild path exists because of the first two.
-3. `sr_opt_oo` is filled with a transpose copy of the tenferro Gram. Whether that transpose
-   is the C semantics (`SROptOO` as `G^T`) or a layout adapter has to be decided from the C
-   source before #753 removes the host round trip around the Gram.
+3. `sr_opt_oo` was filled with a transpose copy of the Gram, i.e. `conj(G)`, while C
+   (`calculateOO_Store`, `ZGEMM('N', 'C', ...)`, and the per-sample `calculateOO`) and the
+   Rust non-store path store `G`. Every consumer reads only the real part, so no result
+   changed; #759 made the store path a plain copy in C's orientation.

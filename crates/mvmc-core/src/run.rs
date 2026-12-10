@@ -5737,10 +5737,9 @@ mod callback_tests {
                 .iter()
                 .zip(&stored_state.sr_opt.sr_opt_oo)
             {
-                // Julia's direct complex OO uses conj(O_i)*O_j; the store
-                // finalizer uses O_i*conj(O_j), including the mean row.
+                // The direct and the store finalizer both use C's orientation (#759).
                 assert!(
-                    (left.conj() - *right).norm() < 1e-12,
+                    (*left - *right).norm() < 1e-12,
                     "{case}: complex OO mismatch"
                 );
             }

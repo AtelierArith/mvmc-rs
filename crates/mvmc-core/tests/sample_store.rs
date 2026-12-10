@@ -105,7 +105,7 @@ fn real_gram_uses_active_sample_range_and_preserves_extra_slots() {
 }
 
 #[test]
-fn complex_gram_honors_sample_start_and_legacy_flat_order() {
+fn complex_gram_honors_sample_start_and_c_orientation() {
     let store = [
         C::new(99.0, 0.0),
         C::new(99.0, 0.0),
@@ -128,9 +128,10 @@ fn complex_gram_honors_sample_start_and_legacy_flat_order() {
     numerical_comparison::assert_values_close(
         oo[..4].iter().flat_map(|z| [z.re, z.im]),
         ([
+            // C's column-major OO[i + j n] = O_i conj(O_j) (#759).
             C::new(5.0, 0.0),
-            C::new(5.0, -10.0),
             C::new(5.0, 10.0),
+            C::new(5.0, -10.0),
             C::new(25.0, 0.0),
         ])
         .iter()
