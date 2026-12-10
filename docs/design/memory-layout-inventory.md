@@ -23,10 +23,10 @@ operation order of C mVMC, not a memory layout.
 
 | Path | Object | Layout today | Consumers / notes |
 |---|---|---|---|
-| `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` (`slater_elm`, `slater_elm_real`) | row-major `[QP][ri+si*Nsite][rj+sj*Nsite]`, index `(qp * n_site2 + row) * n_site2 + col` | `slater_update.rs` (`plane[rsi * n_site2 + rsj]`), `pfaffian.rs` (`calculate_m_all`: reads a row, writes `inv_m`), `sampling/updates.rs` (`slt_vec` rows). Wraps a column-major tenferro host tensor, so the row-major meaning is a newtype convention on top of column-major storage. |
+| `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` (`slater_elm`, `slater_elm_real`) | row-major `[QP][ri+si*Nsite][rj+sj*Nsite]`, index `(qp * n_site2 + row) * n_site2 + col` | `slater_update.rs` (`plane[rsi * n_site2 + rsj]`), `pfaffian.rs` (`calculate_m_all`: reads a row, writes `inv_m`), `sampling/updates.rs` (`slt_vec` rows). Wraps a column-major tenferro host tensor, so the row-major meaning is a newtype convention on top of column-major storage. Byte-identical to C's `sltE[rsi*Nsite2+rsj]`; kept row-major (finding 4). |
 | `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor`; the two names differ by a transpose, which skew symmetry turns into a sign. The module doc of `updates.rs` still describes a separate "no-pad row-major flat layout"; the active path passes the padded plane window. |
 | `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse `inv` (`[nsize][nsize]`, no pad) and the small skew matrix `mat` | row-major: `inv[msi * nsize + msj]`, `mat[n2 * k + l]` | handed to column-major `DSKPFA`, which sees the transpose (documented as C's own convention). |
-| `crates/mvmc-core/src/pfaffian.rs` | faer rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `InputLayout::RowMajor`; the strict lower triangle then represents `-A`, fixed with `Pf(-A) = (-1)^(n/2) Pf(A)` | `crates/pfapack/src/faer_pfaffian.rs` (`InputLayout::RowMajor => MatRef::from_row_major_slice`). Removing this is an acceptance criterion of #754. |
+| `crates/mvmc-core/src/pfaffian.rs` | faer rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `InputLayout::RowMajor`; the strict lower triangle then represents `-A`, fixed with `Pf(-A) = (-1)^(n/2) Pf(A)` | `crates/pfapack/src/faer_pfaffian.rs` (`InputLayout::RowMajor => MatRef::from_row_major_slice`). The input is the M plane built by `calculate_m_all` (C's `invM`), not the Slater table; the row-major view makes faer's strict lower triangle C's authoritative upper triangle (finding 4). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | row-major per translation: `[trans][msi * n_size + msj]` | `slater_derivative.rs` (derivative loops), `measurement_backend.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
 | `crates/mvmc-core/src/state.rs` | `DirectProjectionTables::jastrow` | row-major `n_site * n_site` (`jast[a * n_site + b]`) | real Transfer path. Symmetric, so the layout does not change values. |
 | `crates/mvmc-core/src/sampling/projection.rs` | Jastrow index table `jast` | row-major `jast[a * n_site + b]` | projection counts. Symmetric index table. |
@@ -82,9 +82,23 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 2. The row-major storage that reaches numeric kernels is concentrated in three places:
    `SlaterElmFlat`, the C-named (`inv[msi * n_size + msj]`) indexing of `InvMColMajor`
    planes in the sampler updates, and the Lanczos nodal inverse. The second is a naming
-   transpose over column-major bytes, not a separate buffer. The faer
-   `InputLayout::RowMajor` rebuild path exists because of the first two.
+   transpose over column-major bytes, not a separate buffer. (An earlier version of this
+   finding said the faer `InputLayout::RowMajor` path exists because of the first two; finding
+   4 corrects that.)
 3. `sr_opt_oo` was filled with a transpose copy of the Gram, i.e. `conj(G)`, while C
    (`calculateOO_Store`, `ZGEMM('N', 'C', ...)`, and the per-sample `calculateOO`) and the
    Rust non-store path store `G`. Every consumer reads only the real part, so no result
    changed; #759 made the store path a plain copy in C's orientation.
+4. `SlaterElmFlat` is not converted (checked for the second step of #754). Its bytes are
+   C's `SlaterElm` (`sltE[rsi*Nsite2+rsj]`, `slater.c`), and C and Rust read it by contiguous
+   rows (`sltE_i = sltE + rsi*Nsite2` in `matrix.c`, `calculate_m_all`, the sampler's
+   `slt_vec`). Moving the bytes to column-major keeps every value but makes those row sweeps
+   strided; reading a column of the antisymmetric table and negating it instead changes
+   signed zeros against C. No consumer pays a copy or sign fix for the row-major order: the
+   tenferro measurement stage gathers single entries with `get` into its own column-major
+   operands, and the CUDA workspace rebuilds its tables on the device. The faer
+   `InputLayout::RowMajor` rebuild is independent of this table: its input is the M plane that
+   `calculate_m_all` writes as C does (`invM[msj][msi] = -sltE[rsi][rsj]`, column-major), and
+   the row-major view is how faer's lower-triangle reader sees C's upper triangle
+   (`Pf(-A) = (-1)^(n/2) Pf(A)`). Removing it needs an upper-triangle input mode in
+   `pfapack::faer_pfaffian`, not a different Slater-table layout.

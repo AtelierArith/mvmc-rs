@@ -37,8 +37,14 @@ use tenferro_tensor::{TensorScalar, TypedTensor};
 // ---------------------------------------------------------------------------
 
 /// Slater-element table, **row-major** in `(ri + si * Nsite, rj + sj * Nsite)`
-/// inside one QP plane. Upstream sizes it as `Vector{T}` of length
-/// `n_qp_full * (2*n_site)^2`; we keep the same layout.
+/// inside one QP plane, `n_qp_full * (2*n_site)^2` entries.
+///
+/// This is C's `SlaterElm` byte for byte (`sltE[rsi*Nsite2+rsj]`, `slater.c`), and the
+/// consumers sweep it by contiguous rows `sltE + rsi*Nsite2` as C does (`calculate_m_all`,
+/// the sampler's `slt_vec`). It stays row-major on purpose (issue #754): a column-major copy
+/// would make those sweeps strided, or turn them into negated column reads (the table is
+/// antisymmetric) whose signed zeros differ from C's. The faer rebuild's
+/// `InputLayout::RowMajor` reads the M/inverse planes, not this table.
 pub struct SlaterElmFlat<T> {
     data: TypedTensor<T>,
     n_qp_full: usize,
@@ -115,7 +121,7 @@ impl<T: TensorScalar> SlaterElmFlat<T> {
     }
 
     /// Row-major linear index, **0-based**. `row = ri + si * n_site`,
-    /// `col = rj + sj * n_site` (same as upstream).
+    /// `col = rj + sj * n_site` (C's `rsi * Nsite2 + rsj`).
     #[inline]
     fn idx(&self, qp: usize, row: usize, col: usize) -> usize {
         debug_assert!(qp < self.n_qp_full);
