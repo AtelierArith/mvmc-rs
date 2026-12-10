@@ -78,7 +78,6 @@ MVMC_BLAS_PROVIDER=accelerate cargo build --release -p mvmc-cli
 | フィーチャー | 対象 | 意味 |
 |---------|-------|---------|
 | `blas-backend` | `pfapack` | パフィアンカーネルに BLAS/LAPACK ルーチン(`dger`, `zgeru`, `dtrtri`, `dtrmm`, `dscal`, ...)を使用します。**`mvmc-core` は常にこれを有効にします**(`crates/mvmc-core/Cargo.toml` の `pfapack = { features = ["blas-backend"] }`)。そのため、オプティマイザーは常に BLAS/LAPACK バックエンドを使います。単体の `pfapack` クレートは、デフォルトではスカラーのリファレンスバックエンドを使います。 |
-| `simd-backend` | `pfapack` | 単体の `pfapack` クレートで SIMD(`pulp`)カーネルを有効にします。`mvmc-core` や `mvmc-cli` からは**転送されません**(`crates/mvmc-cli/Cargo.toml` が定義するのは `mpi` のみです)。PfaPack のテストとベンチマークに使用します: `cargo nextest run -p pfapack --features 'simd-backend blas-backend'`。 |
 | `mpi` | `mvmc-core`, `mvmc-cli` | MPI サポート(`MpiContext`, `MpiGroupContext`)をコンパイルします。これがない場合、ランチャーが検出したマルチランク実行は、`--features mpi` で再ビルドするよう求めるエラーで拒否されます。 |
 
 ## 1.6 ビルドとスモークテスト

@@ -42,7 +42,6 @@ mvmc-expert-parsers = { workspace = true }
 mvmc-uhf = { workspace = true }
 mvmc-stdface = { workspace = true }
 sfmt19937 = { workspace = true }
-tracing = { workspace = true }
 
 [features]
 default = ["faer-pfaffian"]

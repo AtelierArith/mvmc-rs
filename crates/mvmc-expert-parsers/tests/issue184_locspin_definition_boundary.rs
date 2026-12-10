@@ -1,8 +1,6 @@
 //! #267 native complete-buffer parsing, not sampling/model acceptance.
 use mvmc_expert_parsers::{
-    parse_expert_mode_files,
-    parsers::locspin::{parse_locspin_content, parse_locspin_definition},
-    ParseError,
+    parse_expert_mode_files, parsers::locspin::parse_locspin_definition, ParseError,
 };
 use std::{
     fs, io,
@@ -145,15 +143,4 @@ fn public_locspin_loader_rejects_advertised_missing_or_incomplete_definition() {
         parse_expert_mode_files(&path),
         Err(ParseError::InvalidInput { .. })
     ));
-}
-#[test]
-fn locspin_permissive_content_helper_remains_separate() {
-    let content = "===\nNlocalSpin 0\n===\nsite scalar\n===\n0 -1\n1 2\ninvalid\n";
-    assert_eq!(
-        parse_locspin_content(content)
-            .iter()
-            .map(|t| (t.site, t.spin_value))
-            .collect::<Vec<_>>(),
-        [(1, 2)]
-    );
 }

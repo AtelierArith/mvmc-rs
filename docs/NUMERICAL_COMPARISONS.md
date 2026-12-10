@@ -491,7 +491,6 @@ cases, so the contract is "default C build". The archived Julia values
 | `c_complex.rs` `divide` (`mul_add` on macOS aarch64) | native ARM compiler-rt contraction | C behaviour on that target | kept (it is the C-faithful emulation) |
 | `mvmc-stdface/ccomplex.rs` `x2y2m1` | glibc `__x2y2m1` exact error-free sum | none (C emulation) | kept |
 | `mvmc-expert-parsers/utils/julia_{trig,log,exp,hypot}.rs` polynomial `mul_add` | glibc libm | emulation of Julia's libm | replaced by the platform libm in #457 (below); the Julia implementations were removed in #695 |
-| `pfapack` `simd-backend` (`mul_add_c64s`) | none (SIMD) | opt-in feature, not default | kept, documented opt-in |
 | tenferro SR (production, #775) | BLAS/LAPACK | different GEMM/Cholesky order | kept; C-order SR is a test reference (`crates/mvmc-core/tests/support/c_order_sr.rs`) |
 
 **Effect on the native-C fixtures.** The 69 PhysCal tests of `native_c_physcal_181` (566 output

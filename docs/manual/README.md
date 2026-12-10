@@ -17,7 +17,7 @@ The manual is written in plain GitHub-rendered Markdown. Equations use
 
 | # | Chapter | Content |
 |---|---------|---------|
-| 1 | [Overview and installation](01-overview-install.md) | What the workspace contains, authority of the C code, requirements, Cargo features (`blas-backend`, `simd-backend`, `mpi`), build and smoke test |
+| 1 | [Overview and installation](01-overview-install.md) | What the workspace contains, authority of the C code, requirements, Cargo features (`blas-backend`, `mpi`), build and smoke test |
 | 2 | [Theory I: VMC and the Hamiltonian](02-theory-vmc-hamiltonian.md) | Variational Monte Carlo estimator, local energy, supported Hamiltonian terms, one- and two-body Green function ratios |
 | 3 | [Theory II: the variational wave function](03-theory-wavefunction.md) | Pfaffian pair-product part (normal, parallel, general/FSZ orbitals; real and complex), Gutzwiller, Jastrow, doublon-holon, RBM, quantum-number projection, parameter layout and synchronization |
 | 4 | [Theory III: Markov-chain sampling](04-theory-sampling.md) | Configurations, initial sample, hopping/exchange/local-spin-flip updates, acceptance, Pfaffian and inverse updates, burn-in |

@@ -9,7 +9,7 @@ This repository is a Rust port of mVMC organized as a Cargo workspace. Core crat
 - `cargo check --workspace`: type-check the full workspace.
 - `cargo nextest run -p <crate> -E 'test(<name>)'`: run short targeted development tests.
 - `cargo nextest run --workspace --cargo-profile test-fast`: run all Rust unit and integration tests with optimized kernels and development checks.
-- `cargo nextest run -p pfapack --features 'simd-backend blas-backend'`: test optimized PfaPack backends.
+- `cargo nextest run -p pfapack --features 'faer-backend blas-backend'`: test optimized PfaPack backends.
 - `cargo test --workspace --doc`: run documentation tests separately.
 - `cargo clippy --workspace --all-targets -- -D warnings`: lint all workspace targets.
 - `cargo fmt --all --check`: verify formatting.
@@ -81,7 +81,7 @@ Julia-side verification may accept numerical calculation error with explicit, ju
 
 Create an issue describing the problem, scope and acceptance criteria before starting new implementation work. If the related issue is already closed but work remains, create a follow-up issue and link the earlier issue. Implement and validate against that open issue, then reference it in the pull request.
 
-Recent history uses short imperative commit subjects such as `Optimize utu2 inverse slice access` and `Add SIMD plus BLAS benchmark variant`. Keep commits focused and avoid mixing generated benchmark artifacts with code changes unless the report is requested. Pull requests should describe the numerical behavior changed, list commands run, mention enabled features such as `simd-backend` or `blas-backend`, and link related issues. Every pull request body must explicitly identify the related issue with `Closes #...` when it completes the issue or `Related to #...` when the issue remains open. Include benchmark report paths when performance claims are made.
+Recent history uses short imperative commit subjects such as `Optimize utu2 inverse slice access` and `Add SIMD plus BLAS benchmark variant`. Keep commits focused and avoid mixing generated benchmark artifacts with code changes unless the report is requested. Pull requests should describe the numerical behavior changed, list commands run, mention enabled features such as `blas-backend` or `faer-backend`, and link related issues. Every pull request body must explicitly identify the related issue with `Closes #...` when it completes the issue or `Related to #...` when the issue remains open. Include benchmark report paths when performance claims are made.
 
 For the issue #56 implementation work, commit each validated implementation milestone, create a pull request, and merge it into `main` before starting the next milestone on a new branch. This workflow is authorized by the user; do not ask for confirmation at each commit, pull request, or merge. Keep issues open until their full acceptance criteria have been implemented and verified.
 

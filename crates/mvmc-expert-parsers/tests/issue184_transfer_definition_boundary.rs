@@ -7,7 +7,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mvmc_expert_parsers::parsers::trans::{parse_trans_content, parse_trans_definition};
+use mvmc_expert_parsers::parsers::trans::parse_trans_definition;
 use mvmc_expert_parsers::{parse_expert_mode_files, ParseError};
 use num_complex::Complex64;
 
@@ -169,11 +169,4 @@ fn transfer_zero_count_short_header_is_defined_body_ignore_not_stale_data() {
         parse_trans_definition(path, 2).unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
-}
-
-#[test]
-fn headerless_julia_helper_remains_distinct_from_c_definition_validation() {
-    let terms = parse_trans_content("0 0 1 1 1.25 -0.5\ninvalid\n");
-    assert_eq!(terms.len(), 1);
-    assert_eq!(terms[0].value, Complex64::new(1.25, -0.5));
 }

@@ -16,7 +16,7 @@ Rust 関数との対応を示します。後半の章は利用リファレンス
 
 | # | 章 | 内容 |
 |---|----|------|
-| 1 | [概要とインストール](01-overview-install.md) | ワークスペースの構成、C コードが基準であること、動作要件、Cargo フィーチャー(`blas-backend`、`simd-backend`、`mpi`)、ビルドとスモークテスト |
+| 1 | [概要とインストール](01-overview-install.md) | ワークスペースの構成、C コードが基準であること、動作要件、Cargo フィーチャー(`blas-backend`、`mpi`)、ビルドとスモークテスト |
 | 2 | [理論 I: VMC とハミルトニアン](02-theory-vmc-hamiltonian.md) | 変分モンテカルロ法の推定量、ローカルエネルギー、サポートされるハミルトニアンの項、1体・2体グリーン関数の比 |
 | 3 | [理論 II: 変分波動関数](03-theory-wavefunction.md) | パフィアンペア積部分(normal、parallel、general/FSZ 軌道、実数・複素数)、Gutzwiller、Jastrow、ダブロン-ホロン、RBM、量子数射影、パラメータ配置と同期 |
 | 4 | [理論 III: マルコフ連鎖サンプリング](04-theory-sampling.md) | 配置、初期サンプル、ホッピング/交換/局所スピン反転の更新、採択、パフィアンと逆行列の更新、バーンイン |

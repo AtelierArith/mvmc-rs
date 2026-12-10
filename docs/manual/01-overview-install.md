@@ -104,7 +104,6 @@ kernels use the conditioning-aware checks described there.
 | Feature | Where | Meaning |
 |---------|-------|---------|
 | `blas-backend` | `pfapack` | Use BLAS/LAPACK routines (`dger`, `zgeru`, `dtrtri`, `dtrmm`, `dscal`, ...) for the Pfaffian kernels. **`mvmc-core` always enables it** (`pfapack = { features = ["blas-backend"] }` in `crates/mvmc-core/Cargo.toml`), so the optimizer always uses the BLAS/LAPACK backend. The standalone `pfapack` crate defaults to its scalar reference backend. |
-| `simd-backend` | `pfapack` | Enable SIMD (`pulp`) kernels in the standalone `pfapack` crate. It is **not forwarded** by `mvmc-core` or `mvmc-cli` (`crates/mvmc-cli/Cargo.toml` defines only `mpi`). Use it for the PfaPack tests and benchmarks: `cargo nextest run -p pfapack --features 'simd-backend blas-backend'`. |
 | `mpi` | `mvmc-core`, `mvmc-cli` | Compile MPI support (`MpiContext`, `MpiGroupContext`). Without it a launcher-detected multi-rank run is rejected with an error asking to rebuild with `--features mpi`. |
 
 ## 1.6 Build and smoke test

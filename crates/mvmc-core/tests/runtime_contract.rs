@@ -394,13 +394,14 @@ fn real_fsz_pairhop_is_not_rejected_by_issue_43_gate() {
     std::fs::remove_dir_all(&directory).unwrap();
     let mut model = model.unwrap();
     assert!(model.pair_hop_terms.is_empty());
-    let component =
-        mvmc_expert_parsers::parsers::pairhop::parse_pairhop_def(root.join("parser_cases.def"))
-            .unwrap();
-    assert!(component.is_success());
-    model.pair_hop_terms = component.terms;
-    // Retain the original metadata branch as well as the archived payload;
-    // this does not send its unsupported definition back through the loader.
+    model.pair_hop_terms = [(0, 1), (1, 0)]
+        .map(|(site1, site2)| mvmc_expert_parsers::PairHopTerm {
+            site1,
+            site2,
+            value: 0.25,
+        })
+        .to_vec();
+    // The namelist keeps its PairHop entry, which selects the metadata branch.
     model.namelist = mvmc_expert_parsers::utils::file::parse_namelist_content(
         &std::fs::read_to_string(root.join("namelist.def")).unwrap(),
     );

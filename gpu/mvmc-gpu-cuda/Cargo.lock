@@ -532,7 +532,6 @@ dependencies = [
  "tenferro-linalg",
  "tenferro-runtime",
  "tenferro-tensor",
- "thiserror 1.0.69",
  "tracing",
 ]
 

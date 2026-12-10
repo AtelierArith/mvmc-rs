@@ -38,10 +38,9 @@ pub use types::{
     DoublonHolon4SiteDefinition, DoublonHolon4SiteIndex, ExchangeTerm, ExpertModeData,
     GeneralRBMHiddenLayerTerm, GeneralRBMPhysHiddenTerm, GeneralRBMPhysLayerTerm, GreenOneTerm,
     GreenTwoExTerm, GreenTwoTerm, GutzwillerTerm, HundTerm, InterAllTerm, JastrowTerm, LocSpinTerm,
-    ModParaParameters, OrbitalTerm, PairHopTerm, ParsingContext, ParsingDiagnostic,
-    ProjectionLayout, QPTransEntry, QPTransInverseError, QuantumProjectionWeights, RbmParameter,
-    Spin, SpinRBMHiddenLayerTerm, SpinRBMPhysHiddenTerm, SpinRBMPhysLayerTerm, TransferTerm,
-    ValidationResult,
+    ModParaParameters, OrbitalTerm, PairHopTerm, ProjectionLayout, QPTransEntry,
+    QPTransInverseError, QuantumProjectionWeights, RbmParameter, Spin, SpinRBMHiddenLayerTerm,
+    SpinRBMPhysHiddenTerm, SpinRBMPhysLayerTerm, TransferTerm, ValidationResult,
 };
 
 pub use utils::validation::{
@@ -857,12 +856,6 @@ pub mod c_const {
 
     /// Gauss–Legendre Newton–Raphson convergence threshold.
     pub const GAUSSLEG_EPS: f64 = 5.0e-14;
-
-    /// Real RBM initial-value scale (`RBM[i] = 0.01 * (genrand_real2() - 0.5) / Nneuron`).
-    pub const RBM_INIT_REAL_SCALE: f64 = 0.01;
-
-    /// Complex RBM initial-value scale (`RBM[i] = 1e-2 * genrand_real2() * cexp(...)`).
-    pub const RBM_INIT_COMPLEX_SCALE: f64 = 1.0e-2;
 }
 
 #[cfg(test)]

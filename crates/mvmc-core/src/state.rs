@@ -314,18 +314,6 @@ impl<T: TensorScalar> InvMColMajor<T> {
         let k = qp * stride + self.n_size * self.n_size;
         self.raw_mut()[k] = value;
     }
-
-    /// Borrow one QP plane as a column-major matrix view.
-    pub fn qp_matrix(&self, qp: usize) -> InvMPlane<'_, T> {
-        let n = self.n_size;
-        InvMPlane::new(self.qp_matrix_slice(qp), n)
-    }
-
-    /// Mutably borrow one QP plane as a column-major matrix view.
-    pub fn qp_matrix_mut(&mut self, qp: usize) -> InvMPlaneMut<'_, T> {
-        let n = self.n_size;
-        InvMPlaneMut::new(self.qp_matrix_slice_mut(qp), n)
-    }
 }
 
 impl<T: TensorScalar + Copy> InvMColMajor<T> {
@@ -360,71 +348,6 @@ impl<T: TensorScalar + PartialEq> PartialEq for InvMColMajor<T> {
         self.n_qp_full == other.n_qp_full
             && self.n_size == other.n_size
             && self.host_storage() == other.host_storage()
-    }
-}
-
-/// One `inv_m[qp]` plane borrowed as a contiguous column-major slice.
-#[derive(Debug, Clone, Copy)]
-pub struct InvMPlane<'a, T> {
-    data: &'a [T],
-    n: usize,
-}
-
-impl<'a, T> InvMPlane<'a, T> {
-    /// Wrap a borrowed QP plane with its side length.
-    pub fn new(data: &'a [T], n: usize) -> Self {
-        Self { data, n }
-    }
-}
-
-impl<T: Copy> InvMPlane<'_, T> {
-    /// Read one matrix entry from the borrowed plane.
-    #[inline]
-    pub fn get(&self, row: usize, col: usize) -> T {
-        self.data[row + col * self.n]
-    }
-
-    /// Return the underlying column-major slice.
-    pub fn as_slice(&self) -> &[T] {
-        self.data
-    }
-}
-
-/// Mutable `inv_m[qp]` plane borrowed as a contiguous column-major slice.
-#[derive(Debug)]
-pub struct InvMPlaneMut<'a, T> {
-    data: &'a mut [T],
-    n: usize,
-}
-
-impl<'a, T> InvMPlaneMut<'a, T> {
-    /// Wrap a mutably borrowed QP plane with its side length.
-    pub fn new(data: &'a mut [T], n: usize) -> Self {
-        Self { data, n }
-    }
-}
-
-impl<T: Copy> InvMPlaneMut<'_, T> {
-    /// Read one matrix entry from the borrowed plane.
-    #[inline]
-    pub fn get(&self, row: usize, col: usize) -> T {
-        self.data[row + col * self.n]
-    }
-
-    /// Write one matrix entry in the borrowed plane.
-    #[inline]
-    pub fn set(&mut self, row: usize, col: usize, value: T) {
-        self.data[row + col * self.n] = value;
-    }
-
-    /// Return the underlying column-major slice.
-    pub fn as_slice(&self) -> &[T] {
-        self.data
-    }
-
-    /// Return the underlying mutable column-major slice.
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.data
     }
 }
 

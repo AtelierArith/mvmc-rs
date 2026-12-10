@@ -1,10 +1,8 @@
 //! Authoritative C Gutzwiller headers, complete site mappings and raw flags.
 use crate::types::GutzwillerTerm;
-use crate::utils::file::read_def_file;
 use num_complex::Complex64;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::Path;
 
 /// Declared coefficients and C site-index/flag assignments.
 #[derive(Debug, Clone, Default)]
@@ -21,11 +19,6 @@ pub struct GutzwillerSection {
     pub site_idx_map: HashMap<i64, i64>,
     /// Raw flags assigned by pair order, ignoring printed labels.
     pub opt_flags: BTreeMap<i64, i64>,
-}
-
-/// Read a complete C Gutzwiller definition for the supplied geometry.
-pub fn parse_gutzwiller_def<P: AsRef<Path>>(path: P, nsite: i64) -> io::Result<GutzwillerSection> {
-    parse_gutzwiller_content(&read_def_file(path)?, nsite)
 }
 
 /// Parse five physical header lines, Nsite mapping pairs and declared flag pairs.

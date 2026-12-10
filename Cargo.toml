@@ -39,7 +39,6 @@ mvmc-stdface = { path = "crates/mvmc-stdface", version = "0.0.0" }
 # --- numerics / data ---
 num-complex = "0.4"
 rand_core = "0.6"
-pulp = { version = "0.22.2", default-features = false, features = ["std"] }
 tenferro-tensor = { version = "0.13.0", default-features = false }
 # Dtypes actually used: f64 and Complex64 data, Bool masks (mvmc-gpu tenferro_native) and I32
 # status outputs (Pfaffian extension). tenferro compiles no kernel for a dtype left out.
@@ -67,7 +66,6 @@ mpi = "0.8"
 
 # --- dev / test ---
 approx = "0.5"
-proptest = "1"
 
 # Keep normal edits cheap and avoid large debug/symbol artifacts.
 [profile.dev]

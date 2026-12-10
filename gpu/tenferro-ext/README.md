@@ -36,8 +36,7 @@ Only `src/raw_exec.rs` and its `rng` module (via `src/lib.rs`). They provide:
 
 The upstream decision-engine extension ops (`erf`, GELU, `linear`/`gemm_bias`,
 LayerNorm, GeGLU, gated SiLU, RMSNorm, the Laya/Jeff attention blocks, the fused CUDA
-scope and `device.rs`) are preserved under `upstream/` for reference. They depend on the
-origin workspace's `cpu-kernels` / `tenferro-infer` crates and are not built here.
+scope and `device.rs`) are not vendored; see the origin commit above.
 
 ## Local modifications
 

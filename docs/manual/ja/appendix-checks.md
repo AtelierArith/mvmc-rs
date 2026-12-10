@@ -40,7 +40,6 @@ uv run --no-project scripts/check_manual_citations.py --c-root extern/mVMC-1.4.0
 
 - MPI を必要とするすべてのもの: `mpi` フィーチャーのビルド、`mpirun` による起動、グループ実行(`NSplitSize > 1`)、集団的なエラー合意。[8.4](08-running.md#84-mpiとグループ実行)の記述は、コードと `crates/mvmc-core/src/run/mpi_runtime_tests.rs` のテストに基づきます。
 - macOS での動作(Homebrew の OpenBLAS パス、FSZ リファレンス経路での Accelerate)。
-- `mvmc-cli` での `simd-backend`(CLI が転送しない `pfapack` のフィーチャーです)。
 - `crates/mvmc-cli/examples` のサンプルプログラム(`extern/Julia-mVMC` サブモジュールの入力が必要です)。
 - FSZ/一般軌道、複素波動関数、RBM、OptTrans(`-o`)、`InterAll`、局在スピン、0 以外の `NExUpdatePath`、および 5 ステップのデモンストレーションを超える `NSRCG = 1` を用いた実行。
 - C または Julia との数値の整合性に関するすべての実行。チュートリアルはリファレンスとの比較を一切行っていません。
