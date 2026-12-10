@@ -126,6 +126,10 @@ fn contract_into(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
 pub struct TenferroMeasurement {
     engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
     label: String,
+    /// CalH1 gather operands `[terms, n_qp, n_size]`, kept between samples: a fresh pair per
+    /// sample is large enough to be mapped and zero-faulted by the allocator on every call,
+    /// which cost more than the contraction (#753).
+    new_ip_operands: (Vec<f64>, Vec<f64>),
 }
 
 impl std::fmt::Debug for TenferroMeasurement {
@@ -150,7 +154,11 @@ impl TenferroMeasurement {
         engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
         label: String,
     ) -> Self {
-        Self { engine, label }
+        Self {
+            engine,
+            label,
+            new_ip_operands: Default::default(),
+        }
     }
 
     /// Run `f` with the engine borrowed once.
@@ -245,9 +253,13 @@ impl TenferroMeasurement {
         }
         let (terms, n_qp, n_size, n_elec, n_site) =
             (active.len(), ctx.n_qp, ctx.n_size, ctx.n_elec, ctx.n_site);
-        // Column-major [terms, n_qp, n_size]: index = t + terms * (qp + n_qp * msj).
-        let mut a = vec![0.0; terms * n_qp * n_size];
-        let mut b = vec![0.0; terms * n_qp * n_size];
+        // Column-major [terms, n_qp, n_size]: index = t + terms * (qp + n_qp * msj). Every
+        // element is written below, so the reused buffers need no clearing.
+        let (mut a, mut b) = std::mem::take(&mut self.new_ip_operands);
+        a.resize(terms * n_qp * n_size, 0.0);
+        b.resize(terms * n_qp * n_size, 0.0);
+        a.truncate(terms * n_qp * n_size);
+        b.truncate(terms * n_qp * n_size);
         let slater = &input.state.slater_matrix.slater_elm_real;
         let inv = &input.state.slater_matrix.inv_m_real;
         for (t, act) in active.iter().enumerate() {
@@ -275,7 +287,7 @@ impl TenferroMeasurement {
         let pf = &input.state.slater_matrix.pf_m_real[..n_qp];
         let (cube, qp_shape, weight_shape, weight_stride) =
             ([terms, n_qp, n_size], [n_qp], [n_qp], [2_isize]);
-        self.exec(|engine| {
+        let new_ip = self.exec(|engine| {
             let a_t = TypedTensorView::from_col_major(&cube, &a)?;
             let b_t = TypedTensorView::from_col_major(&cube, &b)?;
             let ratio = a_t.dot_general(&b_t, batched_dot(2, 2), engine)?;
@@ -288,7 +300,9 @@ impl TenferroMeasurement {
             let new_pf = ratio.mul(&pf_t, engine)?.neg(engine)?;
             let new_ip = new_pf.dot_general(&w_t, contract_into(1, 0), engine)?;
             Ok(new_ip.host_data()?.to_vec())
-        })
+        });
+        self.new_ip_operands = (a, b);
+        new_ip
     }
 
     /// Slater-parameter derivative vector (the real QP-folded `SlaterElmDiff`).
