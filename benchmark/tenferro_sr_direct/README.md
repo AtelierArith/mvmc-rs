@@ -74,3 +74,48 @@ of the inputs into tensors (C1, C3, C5 of #752).
 - The Gram is 0.8-1.0x of C order everywhere except NPara 3000 / 300 (1.08x); C order
   uses DGEMM like tenferro, so there is no SYRK flop advantage on either side.
 - Values below 0.05 ms are at timer resolution; the NPara 64 rows show no meaningful change.
+
+## Follow-up: CG product orientation and fused assembly
+
+The direct-API run above left two gaps: CG matvec 1.6-2.3x and S,g assembly 1.7-2.3x C order.
+
+- **CG matvec.** A probe of single products (`[c, s]` operand, 1 thread, median of 21) showed
+  that the whole gap was one orientation: `O^T x` written as `O.dot_general(x)` contracting
+  the matrix's leading axis ran 2.1-3.3x slower than DGEMV('T'), while `O y` was at DGEMV('N')
+  speed and the same `O^T x` written vector-first (`x.dot_general(O)`) ran at 1.0-1.27x of
+  DGEMV('T'). For `c = 3000, s = 6000`: DGEMV('T') 2.93-3.08 ms, `O^T x` 7.25-7.37 ms,
+  vector-first 3.63-3.71 ms. The stage now uses the vector-first form. This is a tenferro
+  kernel-selection issue, not a call-pattern one.
+- **S,g assembly.** The stage is a gather of the active block with one product and one
+  subtraction per entry. Both backends now run the C-order single pass (bit-identical S and g);
+  the separate outer-product and subtraction kernels only added full-size passes.
+
+Same method as above (3 interleaved repetitions, `taskset -c 4`, 1 thread), before = main at
+`fabe094c`, after = this change. The host was busier than in the first run (1-min load average
+4.3-7.9), and the C-order assembly column moved by up to 1.7x between runs at NPara 1000, so
+read ratios against C order below 1 as noise. Raw output:
+[`results/cg-assembly-raw.txt`](results/cg-assembly-raw.txt). Binary SHA-256: before
+`34abb2867fd032adcf858ac16528b9fcd9b989f773024425ac9d0ada96d38b1a`, after
+`8ee39fee73e181f9f639656bbc4ef3276ff940e71c1001e0093cf9415d01ab56`.
+
+| NPara | samples | stage | C order | tenferro before | tenferro after | after / before | after / C order |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 64 | 128 | S,g assembly | 0.00 | 0.01 | 0.00 | 0.00 | - |
+| 64 | 128 | CG matvec | 0.001 | 0.003 | 0.003 | 1.00 | 3.00 |
+| 64 | 300 | S,g assembly | 0.00 | 0.01 | 0.00 | 0.00 | - |
+| 64 | 300 | CG matvec | 0.003 | 0.005 | 0.004 | 0.80 | 1.33 |
+| 388 | 300 | S,g assembly | 0.15 | 0.16 | 0.15 | 0.94 | 1.00 |
+| 388 | 300 | CG matvec | 0.014 | 0.031 | 0.017 | 0.55 | 1.17 |
+| 388 | 776 | S,g assembly | 0.16 | 0.16 | 0.15 | 0.94 | 0.94 |
+| 388 | 776 | CG matvec | 0.046 | 0.070 | 0.051 | 0.73 | 1.10 |
+| 1000 | 300 | S,g assembly | 1.75 | 2.27 | 1.06 | 0.47 | 0.61 |
+| 1000 | 300 | CG matvec | 0.036 | 0.071 | 0.045 | 0.63 | 1.27 |
+| 1000 | 2000 | S,g assembly | 1.53 | 1.85 | 1.09 | 0.59 | 0.71 |
+| 1000 | 2000 | CG matvec | 0.307 | 0.683 | 0.319 | 0.47 | 1.04 |
+| 3000 | 300 | S,g assembly | 27.96 | 58.76 | 27.08 | 0.46 | 0.97 |
+| 3000 | 300 | CG matvec | 0.117 | 0.203 | 0.135 | 0.67 | 1.15 |
+| 3000 | 6000 | S,g assembly | 27.84 | 58.60 | 28.17 | 0.48 | 1.01 |
+| 3000 | 6000 | CG matvec | 6.356 | 11.860 | 7.190 | 0.61 | 1.13 |
+
+The CG matvec is now 1.04-1.27x C order at NPara >= 388 (from 1.6-2.3x); the assembly matches C
+order. The NPara 64 rows are at timer resolution.

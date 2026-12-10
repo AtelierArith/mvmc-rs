@@ -424,6 +424,35 @@ pub(crate) fn c_order_gram_complex(
     gram
 }
 
+/// S matrix and force assembly in C order (`stcopt.c:69`): one pass over the active block,
+/// `S[si, sj] = OO[pi, pj] - <O_pi> <O_pj>` times `1 + sta_del` on the diagonal and
+/// `g = -2 dt (HO - HO_0 <O>)`. Both backends use it: the stage is a gather of the active
+/// block with one product and one subtraction per entry, so there is no bulk linear algebra
+/// to hand to tenferro, and separate tensor kernels only added full-size passes (issue #753).
+fn assemble_s_g_c_order(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64]) {
+    let n_smat = input.map.len();
+    let ratio_diag = 1.0 + input.sta_del;
+    // C stcopt.c:69 `omp parallel for` over the S entries; every entry has one
+    // producer, so the columns are filled independently (column `sj` of S).
+    crate::threading::for_each_chunk_mut(s, n_smat, 3 * n_smat, |sj, column| {
+        let pj = input.map[sj];
+        for (si, &pi) in input.map.iter().enumerate() {
+            let tmp = input.oo.at(pi + input.offset);
+            let oo_idx = (pi + input.offset) * input.ld + (pj + input.offset);
+            column[si] = input.oo.at(oo_idx) - tmp * input.oo.at(pj + input.offset);
+            if si == sj {
+                column[si] *= ratio_diag;
+            }
+        }
+    });
+    let ho_0 = input.ho.at(0);
+    crate::threading::for_each_mut(g, 3, |si, value| {
+        let pi = input.map[si];
+        let v = input.ho.at(pi + input.offset) - ho_0 * input.oo.at(pi + input.offset);
+        *value = -2.0 * input.step_dt * v;
+    });
+}
+
 impl SrStages for COrderSr {
     fn cg_step(&mut self, input: &CgStepInput<'_>) -> Result<CgStepResult, StageError> {
         cg_step_with(self, input)
@@ -491,27 +520,7 @@ impl SrStages for COrderSr {
         s: &mut [f64],
         g: &mut [f64],
     ) -> Result<(), StageError> {
-        let n_smat = input.map.len();
-        let ratio_diag = 1.0 + input.sta_del;
-        // C stcopt.c:69 `omp parallel for` over the S entries; every entry has one
-        // producer, so the columns are filled independently (column `sj` of S).
-        crate::threading::for_each_chunk_mut(s, n_smat, 3 * n_smat, |sj, column| {
-            let pj = input.map[sj];
-            for (si, &pi) in input.map.iter().enumerate() {
-                let tmp = input.oo.at(pi + input.offset);
-                let oo_idx = (pi + input.offset) * input.ld + (pj + input.offset);
-                column[si] = input.oo.at(oo_idx) - tmp * input.oo.at(pj + input.offset);
-                if si == sj {
-                    column[si] *= ratio_diag;
-                }
-            }
-        });
-        let ho_0 = input.ho.at(0);
-        crate::threading::for_each_mut(g, 3, |si, value| {
-            let pi = input.map[si];
-            let v = input.ho.at(pi + input.offset) - ho_0 * input.oo.at(pi + input.offset);
-            *value = -2.0 * input.step_dt * v;
-        });
+        assemble_s_g_c_order(input, s, g);
         Ok(())
     }
 
@@ -989,50 +998,7 @@ impl SrStages for TenferroSr {
         s: &mut [f64],
         g: &mut [f64],
     ) -> Result<(), StageError> {
-        let n = input.map.len();
-        // Gather the active block, the means and the energy derivatives (index tables are
-        // small host data; the gather is the only non-tensor step).
-        let mut oo_sub = vec![0.0; n * n];
-        let mut mean = vec![0.0; n];
-        let mut ho_sub = vec![0.0; n];
-        for (sj, &pj) in input.map.iter().enumerate() {
-            for (si, &pi) in input.map.iter().enumerate() {
-                oo_sub[si + sj * n] = input
-                    .oo
-                    .at((pi + input.offset) * input.ld + pj + input.offset);
-            }
-            mean[sj] = input.oo.at(pj + input.offset);
-            ho_sub[sj] = input.ho.at(pj + input.offset);
-        }
-        // Scalars enter as constant vectors: tenferro never broadcasts a host scalar implicitly.
-        let ho0 = vec![input.ho.at(0); n];
-        let coef = vec![-2.0 * input.step_dt; n];
-        let (square, column, row, vector) = ([n, n], [n, 1], [1, n], [n]);
-        self.exec(|engine| {
-            let oo = TypedTensorView::from_col_major(&square, &oo_sub)?;
-            // m m^T as [n,1] x [1,n] contracting the unit axis: one exact product per entry.
-            let m_col = TypedTensorView::from_col_major(&column, &mean)?;
-            let m_row = TypedTensorView::from_col_major(&row, &mean)?;
-            let outer = m_col.dot_general(&m_row, dot(1, 0), engine)?;
-            let s_t = oo.sub(&outer, engine)?;
-            // g = -2 dt (ho - ho_0 m); each elementwise step is one correctly rounded IEEE
-            // operation in the same order as the C expression.
-            let m = TypedTensorView::from_col_major(&vector, &mean)?;
-            let ho = TypedTensorView::from_col_major(&vector, &ho_sub)?;
-            let product = m.mul(&TypedTensorView::from_col_major(&vector, &ho0)?, engine)?;
-            let diff = ho.sub(&product, engine)?;
-            let g_t = diff.mul(&TypedTensorView::from_col_major(&vector, &coef)?, engine)?;
-            s[..n * n].copy_from_slice(s_t.host_data()?);
-            g[..n].copy_from_slice(g_t.host_data()?);
-            Ok(())
-        })?;
-        // Diagonal regularization as in C: the diagonal of `oo - m m^T` times `1.0 + sta_del`.
-        // The off-diagonal factor is exactly 1, so only the diagonal is multiplied; this is the
-        // same single IEEE product per diagonal entry as the former weight-matrix `mul`.
-        let diag_weight = 1.0 + input.sta_del;
-        for i in 0..n {
-            s[i + i * n] *= diag_weight;
-        }
+        assemble_s_g_c_order(input, s, g);
         Ok(())
     }
 
@@ -1099,14 +1065,16 @@ impl SrStages for TenferroSr {
             });
             self.stats.cg_uploads += 1;
         }
-        let column = [m.components, 1];
+        let vector = [m.components];
         let op = &self.cg.as_ref().expect("operand just cached").tensor;
         let mut engine = self.engine.lock().map_err(err)?;
         let engine: &mut dyn Engine = &mut ***engine;
         let product = (|| {
-            let xt = TypedTensorView::from_col_major(&column, &x[..m.components])?;
-            // y = O^T x -> [cols, 1]; z = O y -> [components, 1]: one engine borrow per product.
-            let y = op.dot_general(&xt, dot(0, 0), engine)?;
+            let xt = TypedTensorView::from_col_major(&vector, &x[..m.components])?;
+            // y = x^T O -> [cols]; z = O y -> [components]: one engine borrow per product.
+            // tenferro 0.13 runs `O^T x` (contracting the leading axis of the matrix operand)
+            // 2-3x slower than the same product with the vector first (issue #753).
+            let y = xt.dot_general(op, dot(0, 0), engine)?;
             let zt = op.dot_general(&y, dot(1, 0), engine)?;
             z.copy_from_slice(zt.host_data()?);
             Ok::<_, tenferro_tensor::Error>(())
