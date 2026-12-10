@@ -111,8 +111,15 @@ between. Of `dot_general` with batch axes, broadcast `mul`, `neg` and a matrix-v
 `dot_general`, only the matrix-vector `dot_general` leaves the state behind. The SSE loop after
 it takes 3.27 ms, against 1.10 ms with the `vzeroupper` (AMD Ryzen 9 9955HX, AVX-512).
 
-mvmc-rs now ends every production engine borrow with `engine_resource::clear_upper_vector_state`
-(one `vzeroupper` when the CPU has AVX). before: the gather binary above (SHA-256
+Built with `RUSTFLAGS="-C target-feature=+avx,+avx2,+fma"`, the same program shows no slowdown
+(1.12 ms in every row), which fits the explanation that the cost comes from non-VEX SSE
+instructions meeting the dirty state. That explanation is inferred; the slowdown and its removal by
+`vzeroupper` are what was measured. The leading-axis slowdown reported in
+tensor4all/tenferro-rs#3039 is unrelated: its reproduction gives the same 2.1-3.0x ratios with a
+`vzeroupper` after every timed call and in the AVX build.
+
+mvmc-rs now ends every engine borrow of the production stages in `mvmc-core` with
+`engine_resource::clear_upper_vector_state` (one `vzeroupper` when the CPU has AVX). before: the gather binary above (SHA-256
 `2941ad49...`); after: SHA-256 `cda603a7...`. Raw:
 [`results/timings-vzeroupper.tsv`](results/timings-vzeroupper.tsv).
 
@@ -122,6 +129,10 @@ mvmc-rs now ends every production engine borrow with `engine_resource::clear_upp
 | physcal | measure-tenferro | 5.09, 5.05, 5.05 | 3.61, 3.59, 3.58 |
 | opt | pf-tenferro | 0.69, 0.68, 0.69 | 0.68, 0.68, 0.69 |
 | opt | measure-tenferro | 0.84, 0.84, 0.85 | 0.75, 0.74, 0.74 |
+
+With the C-compatible timer, `CalculateMAll [40]` (1.50 s) and the Green-function section
+`[946]` (1.00-1.01 s) now match the C-order measurement; the remaining gap is CalH1 `[71]`, 0.55 s
+against 0.23 s.
 
 Non-timing outputs are byte-identical. With the three follow-ups, the tenferro measurement
 stage is 1.09-1.10x the C-order measurement (`pf-tenferro` rows) instead of 1.6x.
