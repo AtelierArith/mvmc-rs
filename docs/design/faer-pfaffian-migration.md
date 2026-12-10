@@ -10,7 +10,12 @@ Its source `14462105` is the base of t4a-faer 0.32.0. A Pfaffian-only replacemen
 does not accelerate mVMC's complete rebuild: Pfaffian and inverse originally
 share one C-order LTL factorization. Pairing the released faer Pfaffian with a
 second LU factorization regressed real rebuilds, so that experiment was replaced.
-Historical measurements remain labelled in the report.
+Historical measurements remain labelled in the report. A 2026-12-10 re-measurement on another
+host with colmat 0.34.0 (#773, `benchmark/pfaffian_faer/remeasure-20261210/`) found that
+regression only at n <= 64. Pfaffian plus LU was 1.10-1.56x faster than PfaPack at real
+n >= 128, but still 1.20-1.41x (real) and 1.40-1.66x (complex) slower than the shared
+factorization, which is why the fork stays pinned (upstream request:
+tensor4all/colmat-rs#389).
 
 ## CPU implementation
 
