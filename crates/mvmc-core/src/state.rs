@@ -43,8 +43,8 @@ use tenferro_tensor::{TensorScalar, TypedTensor};
 /// consumers sweep it by contiguous rows `sltE + rsi*Nsite2` as C does (`calculate_m_all`,
 /// the sampler's `slt_vec`). It stays row-major on purpose (issue #754): a column-major copy
 /// would make those sweeps strided, or turn them into negated column reads (the table is
-/// antisymmetric) whose signed zeros differ from C's. The faer rebuild's
-/// `InputLayout::RowMajor` reads the M/inverse planes, not this table.
+/// antisymmetric) whose signed zeros differ from C's. The faer rebuild reads the M/inverse
+/// planes (upper triangle, as C), not this table.
 pub struct SlaterElmFlat<T> {
     data: TypedTensor<T>,
     n_qp_full: usize,
@@ -210,6 +210,11 @@ impl<T: TensorScalar + PartialEq> PartialEq for SlaterElmFlat<T> {
 /// Inverse-matrix table, **column-major** in `(mi + si * Ne, mj + sj * Ne)`
 /// inside one QP plane, with the upstream `+1` pad slot per QP that
 /// `vmc_sampling.jl:3236` reserves for the Pfaffian buffer.
+///
+/// Sign meaning (issue #754): with `A` the skew matrix that `calculate_m_all` writes into a
+/// plane before the rebuild (C's `invM`, upper triangle authoritative), the rebuilt plane holds
+/// `-A^-1` column-major, so `A * plane = -I`. This is C's `InvM`: C and the sampler read it with
+/// the row names `inv[msi * n_size + msj]`, which by skew symmetry is `A^-1[msi, msj]`.
 #[derive(Debug)]
 pub struct InvMColMajor<T> {
     data: TypedTensor<T>,

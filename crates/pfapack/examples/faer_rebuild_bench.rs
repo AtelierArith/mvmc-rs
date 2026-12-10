@@ -6,7 +6,7 @@
 fn main() {
     use num_complex::Complex64;
     use pfapack::faer_pfaffian::{
-        ComplexPfaffianInverseWorkspace, InputLayout, RealPfaffianInverseWorkspace,
+        ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace, Triangle,
     };
     use pfapack::{PivotIndex1Based, SqMat};
     use std::hint::black_box;
@@ -56,10 +56,7 @@ fn main() {
                 let mut ws = <$ws>::new(n);
                 let mut out = vec![zero; n * n];
                 let candidate = timing(|| {
-                    black_box(
-                        ws.compute(&input, &mut out, InputLayout::ColumnMajor)
-                            .unwrap(),
-                    );
+                    black_box(ws.compute(&input, &mut out, Triangle::Lower).unwrap());
                     black_box(&out);
                 });
                 println!(

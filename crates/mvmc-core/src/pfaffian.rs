@@ -1370,10 +1370,10 @@ fn max_abs2_complex(plane: &[Complex64]) -> f64 {
 // Preserve the C boundary on provider errors: INFO's row, partially published
 // factor storage, zero-product underflow, and FSZ's zero-Pfaffian behavior all
 // depend on the reference factorization. The original plane is restored before
-// taking that path. C reads the original upper triangle; presenting the buffer
-// row-major makes that faer's strict lower triangle and represents -A. Its true
-// inverse is already the sampler's -A^-1. Pf(-A)=(-1)^(n/2) Pf(A). This also
-// preserves C's upper authority for buffers whose ignored half is not skew.
+// taking that path. C reads the original upper triangle, so does `Triangle::Upper`;
+// its inverse output `-A^-1` is already the sampler's convention and the Pfaffian
+// comes back as Pf(A). This also preserves C's upper authority for buffers whose
+// ignored half is not skew.
 // Nonsingular full-factor INFO separators are the documented #731 exception.
 #[cfg(feature = "faer-pfaffian")]
 fn faer_rebuild_real(plane: &mut [f64], n: usize, ws: &mut PfaPackWorkspace) -> Option<f64> {
@@ -1390,13 +1390,9 @@ fn faer_rebuild_real(plane: &mut [f64], n: usize, ws: &mut PfaPackWorkspace) -> 
     match ws.faer_real.as_mut().unwrap().compute(
         input,
         plane,
-        pfapack::faer_pfaffian::InputLayout::RowMajor,
+        pfapack::faer_pfaffian::Triangle::Upper,
     ) {
-        Ok(value) => Some(if (n / 2).is_multiple_of(2) {
-            value
-        } else {
-            -value
-        }),
+        Ok(value) => Some(value),
         Err(_) => {
             plane.copy_from_slice(input);
             None
@@ -1422,13 +1418,9 @@ fn faer_rebuild_complex(
     match ws.faer_complex.as_mut().unwrap().compute(
         input,
         plane,
-        pfapack::faer_pfaffian::InputLayout::RowMajor,
+        pfapack::faer_pfaffian::Triangle::Upper,
     ) {
-        Ok(value) => Some(if (n / 2).is_multiple_of(2) {
-            value
-        } else {
-            -value
-        }),
+        Ok(value) => Some(value),
         Err(_) => {
             plane.copy_from_slice(input);
             None
