@@ -86,7 +86,7 @@ for ranks in 2 4; do
                     ! rg -q '^error' "$out/$label-rank$rank.log" || fail
                 elif [[ "$selection" = invalid ]]; then
                     [[ "$rank_status" = 2 ]] || fail
-                    rg -q 'error: MVMC_RS_MEASURE_PF_BACKEND="bogus" is not one of calc-m-all, c-order, tenferro' "$out/$label-rank$rank.log" || fail
+                    rg -q 'error: MVMC_RS_MEASURE_PF_BACKEND="bogus" is not one of calc-m-all, tenferro' "$out/$label-rank$rank.log" || fail
                 else
                     [[ "$rank_status" = 1 ]] || fail
                     rg -q 'CLI (control agreement failed|run controls differ)' "$out/$label-rank$rank.log" || fail
