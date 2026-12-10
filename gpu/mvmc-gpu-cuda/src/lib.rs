@@ -23,7 +23,7 @@ use tenferro_ext::raw_exec::{Fmad, RawExec, RawModule};
 /// Pfaffian keeps pfapack's rank-2 update order `(c + x t1) - y t2`, the complex helpers and
 /// C-order syncs state "no FMA contraction", and the Julia GPU fused arithmetic is written as
 /// explicit `fma()` (which `--fmad=false` keeps). So every module is compiled with
-/// [`Fmad::Disabled`] (#763); `fmad_probe` in `resident_status.cuh` checks it on the device.
+/// [`Fmad::Disabled`] (#763); `fmad_probe` (`fmad_probe.cuh`) checks it on the device.
 pub(crate) fn load_module(
     exec: &RawExec<'_, '_>,
     source: &'static str,

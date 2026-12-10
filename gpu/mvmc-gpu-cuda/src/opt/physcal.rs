@@ -28,6 +28,8 @@ mod window_tests;
 pub(crate) const PHYS_SOURCE: &str = concat!(
     include_str!("../resident_status.cuh"),
     "\n",
+    include_str!("../fmad_probe.cuh"),
+    "\n",
     include_str!("physcal.cu")
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &["physcal_reduce", "physcal_reduce_c", "fmad_probe"];
