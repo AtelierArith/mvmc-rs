@@ -264,6 +264,24 @@ To apply it:
   - SR (`MVMC_RS_SR_BACKEND`): Gram 0.8-1.1x, Cholesky faster, S,g assembly
     equal, CG matvec 1.04-1.27x C order. Not switched: the CG product is still
     slower (tensor4all/tenferro-rs#3039).
+    - Re-checked after #771 (upper AVX state cleared). End to end, `Opt` with
+      `MVMC_RS_SR_BACKEND=tenferro` takes the same time as C order: L32 Hubbard
+      chain, 50 steps, 1.67-1.68 s against 1.69-1.70 s; L64 8.1-8.3 s against
+      7.9-8.5 s; single thread, 2 interleaved repetitions. Condition (3) is
+      therefore met on these inputs.
+    - Conditions (1) and (2) are not met. The workspace suite with
+      `MVMC_RS_SR_BACKEND=tenferro` (`main` `34f21ddf`) has 9 failures of 1536:
+      - Five failure-path tests expect C's LAPACK `info` from a failed
+        factorization: `Some(0)`, `Some(1)` or `Some(2)` (`sr.rs` tests,
+        `mpi_issue178_sr_failure`, `sr_observer`). The tenferro Cholesky solve
+        reports a failure without the index.
+      - `sr_cg::cg_fixed_input_matches_c_through_residual_refresh` exceeds its
+        bound: the complex DiagScale case, CG limit 1, component 31, has abs
+        error 2.6e-12 and relative error 2.4e-13, against 1.4e-13. The bound was
+        set for C-order summation, so changing it needs its own justification.
+      - Three tests pin C order as the production operator by design
+        (`stage_backend_437`, `sr_step_447`, `threaded_issue182`). They would
+        change with a switch.
   - Measurement (`MVMC_RS_MEASURE_BACKEND`): supports real, non-FSZ inputs only,
     so it fails condition (2). Not switched.
   - Measurement Pfaffian (`MVMC_RS_MEASURE_PF_BACKEND`): runs the C-order PfaPack
