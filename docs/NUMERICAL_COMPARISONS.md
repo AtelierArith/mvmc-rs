@@ -439,7 +439,7 @@ C-order oracle is `StageBackend::c_order()` (the production PfaPack sequence and
 Variants: tenferro CPU runs in normal CI (the legacy CUDA stage variant was removed in #643;
 the resident GPU runners follow the Julia GPU contract and are validated against Julia
 fixtures, see `docs/design/gpu-resident-opt.md`). A stage a backend does not implement reports `Unsupported` and is listed as not
-compared; it is never replaced by the CPU result. Today tenferro 0.7.1 provides `S` and `g`
+compared; it is never replaced by the CPU result. Today tenferro provides `S` and `g`
 through `dot_general` but no Pfaffian, so the Pfaffian stages are exercised against `COrderPfaffian`
 and against deliberately perturbed backends that prove the detector works; the batched
 Pfaffian API of #423 plugs in by implementing `PfaffianStages`.
