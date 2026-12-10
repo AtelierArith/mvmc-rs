@@ -66,8 +66,8 @@ fn zero_pivot_plane_is_reported_per_plane() {
 
 #[test]
 fn tenferro_cpu_composite_provides_the_pfaffian_stage() {
-    // Issue #613: the PfaPack extension operation in a prepared tenferro program.
-    let mut b = StageBackend::tenferro_cpu().unwrap();
+    // Issue #613/#775: the PfaPack Pfaffian stage.
+    let mut b = StageBackend::tenferro_cpu();
     let x = [0.0, -1.5, 1.5, 0.0];
     let out = b.pfaffian().pfaffian_inverse(&x, 2).unwrap();
     // Pf([[0, a], [-a, 0]]) = a and its inverse is [[0, -1/a], [1/a, 0]] (column-major);
@@ -82,11 +82,7 @@ fn tenferro_cpu_composite_provides_the_pfaffian_stage() {
         b.pfaffian().pfaffian_inverse(&[0.0; 4], 2),
         Err(StageError::Failed(_))
     ));
-    assert!(
-        b.provider().contains("mvmc.pfaffian-inverse.v1"),
-        "{}",
-        b.provider()
-    );
+    assert!(b.provider().contains("pfapack"), "{}", b.provider());
 }
 
 /// Validated means deployed: the object production acquires is the object the harness

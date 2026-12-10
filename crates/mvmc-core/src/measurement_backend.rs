@@ -142,12 +142,12 @@ impl std::fmt::Debug for TenferroMeasurement {
 }
 
 impl TenferroMeasurement {
-    /// A new CPU engine with the configured thread budget.
-    pub fn new_cpu() -> Result<Self, StageError> {
-        Ok(Self::with_engine(
-            crate::sr_backend::cpu_engine()?,
+    /// On a new serial CPU engine.
+    pub fn new_cpu() -> Self {
+        Self::with_engine(
+            crate::sr_backend::cpu_engine(),
             "tenferro-measurement cpu".to_string(),
-        ))
+        )
     }
 
     /// The stage on a shared engine.

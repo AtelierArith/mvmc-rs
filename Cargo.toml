@@ -26,7 +26,6 @@ edition = "2021"
 # `rust-toolchain.toml`, which always tracks the latest `stable`.
 authors = ["ManyVariableVariationalMonteCarlo.jl contributors"]
 repository = "https://github.com/atelierarith/ManyVariableVariationalMonteCarlo.jl"
-homepage = "https://github.com/atelierarith/ManyVariableVariationalMonteCarlo.jl"
 
 [workspace.dependencies]
 # --- internal crates (path-resolved) ---
@@ -36,11 +35,9 @@ mvmc-expert-parsers = { path = "crates/mvmc-expert-parsers", version = "0.0.0" }
 mvmc-core = { path = "crates/mvmc-core", version = "0.0.0", default-features = false }
 mvmc-uhf = { path = "crates/mvmc-uhf", version = "0.0.0" }
 mvmc-stdface = { path = "crates/mvmc-stdface", version = "0.0.0" }
-mvmc-gpu = { path = "crates/mvmc-gpu", version = "0.0.0" }
 
 # --- numerics / data ---
 num-complex = "0.4"
-ndarray = "0.16"
 rand_core = "0.6"
 pulp = { version = "0.22.2", default-features = false, features = ["std"] }
 tenferro-tensor = { version = "0.13.0", default-features = false }

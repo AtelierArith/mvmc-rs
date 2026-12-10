@@ -1,5 +1,10 @@
 # tenferro CPU thread-budget probe (#585)
 
+> **Frozen (#779).** The tenferro CPU engine is always serial since #779: `MVMC_RS_TENFERRO_THREADS`,
+> `MVMC_RS_TENFERRO_SPIN_POLLS`, `MVMC_EXPERIMENT_SHARED_CPU_TEAM`, the worker budget and the probe
+> examples were removed, and the removed variables are ignored. These scripts reproduce the
+> recorded results only at their recorded revisions.
+
 This short synthetic SR-stage experiment compares independent processes, not real MPI ranks or mVMC walkers. Four processes contend on the same four logical CPUs, not four disjoint CPU sets. Each process runs `sr_backend_bench 256` (C-order and tenferro Gram, S/g assembly, solve and CG, with deterministic inputs and two sample counts; one warmup and seven repetitions per stage). Process-group elapsed time includes program startup and all those calls. It does not isolate tenferro-only utilization. Each group was repeated three times. The individual reports include `/usr/bin/time -v` user/system CPU times and numerical differences to C-order.
 
 Linux x86_64 6.8.0-147, Xeon E5-2699 v3; `taskset -c 0-3`, OpenBLAS and OMP each 1 thread, no CPU frequency control. `RAYON_NUM_THREADS` was 1 or 4. Baseline binary was built from `e4240834b0b1ef0271e197931da0b77221662fb6`, SHA-256 `be58a4ab47ed403aaf43afe1dfabce10387e1dd8e188702c3717c725ca86b31b`. The override binary was built from `1c34ad2ca323efef1ac27595dc3d7a3db5f9abd8` plus this change, SHA-256 `d2ae15ed7e06b0b874629fc5f13aa9b3aa429a7ed71cb1c340005d8d9ee94ab5`. Both use `test-fast`, not release. The override run set `MVMC_RS_TENFERRO_THREADS=1`; baseline left it unset. Conditions were sequential, not interleaved; total groups last well below a second, so frequency and scheduling variation matter.

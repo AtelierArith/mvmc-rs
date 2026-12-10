@@ -24,7 +24,6 @@ pub mod counter;
 mod cpu_affinity;
 #[cfg(any(test, all(feature = "mpi", target_os = "linux")))]
 mod cpu_placement;
-mod cpu_worker_budget;
 pub mod engine_resource;
 pub mod initial_params;
 pub mod io;

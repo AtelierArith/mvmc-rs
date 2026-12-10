@@ -23,7 +23,6 @@ tenferro-cpu = { workspace = true }
 tenferro-linalg = { workspace = true }
 tenferro-runtime = { version = "0.13.0", default-features = false }
 num-complex = { workspace = true }
-ndarray = { workspace = true }
 blas = { workspace = true }
 lapack = { workspace = true }
 thiserror = { workspace = true }

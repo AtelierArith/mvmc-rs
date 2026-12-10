@@ -633,7 +633,6 @@ impl SampledSrOperator {
         // One operand version per solve (issue #421) identifies its constant sampled
         // matrices. The shared tenferro stage is acquired for each product, never held
         // across the solve, so a collective wait cannot block other walkers from it.
-        let _team = crate::stage_backend::retain_cpu_team().map_err(|e| e.to_string())?;
         self.solve_with_product(
             variant,
             &mut |samples, x, z| {

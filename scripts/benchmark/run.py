@@ -37,7 +37,7 @@ def clean_environment():
            if not k.startswith(('MVMC_', 'JULIA_MVMC_'))}
     env.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
                BLIS_NUM_THREADS='1', VECLIB_MAXIMUM_THREADS='1', JULIA_NUM_GC_THREADS='1',
-               MVMC_C_TIMER='1', MVMC_BLAS_PROVIDER='openblas', MVMC_RS_TENFERRO_THREADS='1',
+               MVMC_C_TIMER='1', MVMC_BLAS_PROVIDER='openblas',
                MVMC_RS_MEASURE_PF_BACKEND='tenferro', JULIA_MVMC_INNER_THREADS='1',
                JULIA_MVMC_PFAPACK_THREADS='1')
     return env
@@ -259,7 +259,7 @@ def write_report(args, out, rows):
              'CPU: C/Rust process wall (C includes mpirun, Docker launch excluded); '
              'Julia warm API including input/output, JIT and explicit GC excluded. '
              'GPU: both warm public APIs; setup/JIT/rep0/explicit GC/serialization excluded.', '',
-             'CPU uses c-order PF/SR, physical cores, BLAS=1. GPU Opt and PhysCal use '
+             'CPU uses the batched PfaPack measurement Pfaffian and tenferro SR, physical cores, BLAS=1. GPU Opt and PhysCal use '
              'resident XORWOW ensembles with 128 warmup and 128 interval proposals per '
              'walker. CPU uses a single SFMT chain. Common definitions and '
              'fixed parameters do not imply identical sampling work or kernel speedup.', '']

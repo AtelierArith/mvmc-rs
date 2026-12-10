@@ -1,5 +1,10 @@
 # L32 inner dispatch work gate (#581)
 
+> **Frozen (#779).** The tenferro CPU engine is always serial since #779: `MVMC_RS_TENFERRO_THREADS`,
+> `MVMC_RS_TENFERRO_SPIN_POLLS`, `MVMC_EXPERIMENT_SHARED_CPU_TEAM`, the worker budget and the probe
+> examples were removed, and the removed variables are ignored. These scripts reproduce the
+> recorded results only at their recorded revisions.
+
 This is a diagnostic of a single-process Rust CPU path, not a C/Julia or GPU comparison. One release binary at revision `f5324073b756b2491182fa605ea851ac25e30ee2` (SHA-256 `bc98b9ddcbafdcdd7f4e7d32b5f06979a07fcf63ba72570e47e69bda027d9a62`) runs L32 Opt and fixed-parameter PhysCal, with identical inputs within each workload. `MVMC_RS_INNER_THREADS=4`, `RAYON_NUM_THREADS=4`, `MVMC_RS_TENFERRO_THREADS=4`, tenferro SR, and single-thread OpenBLAS are fixed. The two conditions differ only in `MVMC_RS_INNER_MIN_WORK_NS`: unset (current hoisted default) versus `1000000000000`. In separate instrumented diagnostic runs the latter reported no pool-mode inner dispatch calls for either workload; this does not establish that other pools or operations were serial. [Profiles and input hashes](results/l32-threshold/).
 
 Opt runs 20 SR steps with 300 samples and warmup 10; PhysCal loads the fixed parameter file and records 20 windows. Each workload and gate has one warmup followed by four timed repetitions, with gate order alternating. Bash `time` is run inside the container and includes the CLI, initialization, calculation and output, but excludes container startup. The host was shared, frequency was not controlled, and measurements are short. User and system CPU time samples are in the raw logs. No general scaling or causal claim follows.

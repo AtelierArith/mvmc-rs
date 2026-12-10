@@ -45,7 +45,7 @@ fn gamma(k: usize) -> f64 {
 }
 
 fn tenferro() -> TenferroSr {
-    TenferroSr::new_cpu().expect("tenferro cpu runtime")
+    TenferroSr::new_cpu()
 }
 
 #[test]

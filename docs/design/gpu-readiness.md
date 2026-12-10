@@ -664,7 +664,8 @@ benchmark metadata block. It drives the unified `StageBackend` object of section
 that is not implemented reports `Unsupported`, never a CPU fallback). The CPU tenferro variant
 runs in normal CI; the CUDA variant is the second ignored test of the CUDA gate (CUDA RTX 3060
 run: S and g match the oracle, 0 flips, 0 defects, Pfaffian stage unsupported). The batched
-Pfaffian backends of #423 plug in through `mvmc_gpu::stages::BatchedStages` (section 11.6). The policy text is
+Pfaffian backends of #423 are validated against pfapack in section 11.6 (the `BatchedStages`
+adapter was removed in #775). The policy text is
 in `docs/NUMERICAL_COMPARISONS.md`.
 
 ### 10.6 Multi-chain walker runner and device break-even (issue #425)
@@ -844,13 +845,12 @@ fallback: an unavailable backend is a typed `Error`.
 
 | backend | where | what |
 | --- | --- | --- |
-| `CpuPfapack`, `CpuPfapackRayon` | `crates/mvmc-gpu` (main workspace, normal CI) | pfapack per plane (`dsktf2`/`zsktf2`, `utu2pfa`, `utu2inv`), one workspace per task; bit-identical to calling pfapack |
-| `TenferroExtension` | `crates/mvmc-gpu` | the same per-plane kernel as a tenferro `ExtensionOp` (`define_extension_runtime!`, `execute_reads`, zero-copy `as_slice` input, per-`(dtype, n)` workspace in the runtime's `ExtensionCacheStore`) run in a tenferro `Runtime` on `CpuBackend`; bit-identical to pfapack |
+| `CpuPfapack` | `crates/mvmc-gpu` (main workspace, normal CI) | pfapack per plane (`dsktf2`/`zsktf2`, `utu2pfa`, `utu2inv`), one workspace; bit-identical to calling pfapack |
 | `TenferroNative` | `crates/mvmc-gpu` | batched Parlett-Reid / LTL^T written with tenferro tensors only (11.5) |
 
-`mvmc-gpu` has no CUDA dependency; an external engine plugs in through its `BatchedEngine`
-trait and `Backend::Engine`. The root `Cargo.lock` gains only the `mvmc-gpu` package entry (no
-new external dependency). `gpu/mvmc-gpu-cuda` uses `mvmc-gpu` only as the CPU reference of its
+`mvmc-gpu` has no CUDA dependency. The rayon variant, the tenferro `ExtensionOp` variant and the
+external-engine hook (`BatchedEngine`, `Backend::Engine`) were removed in #775: they duplicated the
+pfapack reference and had no consumer. `gpu/mvmc-gpu-cuda` uses `mvmc-gpu` only as the CPU reference of its
 resident interval tests (the former `Engine(&CudaEngine)` backend was removed in #643).
 
 ### 11.2 CUDA kernel design
@@ -988,17 +988,17 @@ Gaps found while writing both (candidates for upstream requests, none filed here
 
 ### 11.6 Validation harness (#424) and the invM convention
 
-`mvmc_gpu::stages::BatchedStages` implements `PfaffianStages` on every
-batched backend (section 14; `into_stage_backend()` composes it with the C-order measurement and, since #775, no SR stage). CPU variants
-(`CpuPfapack`, rayon, `ExtensionOp`, tensor-native) run the teacher-forced replay with the flip
-detector in normal CI (`crates/mvmc-gpu/tests/accel_harness.rs`: 0 flips, 0 defects, Pfaffian
-bit-identical for pfapack/`ExtensionOp`, inverse max abs 5.7e-14 for tensor-native, minimum
-decision margin 5.1e-3).
+Until #775, `mvmc_gpu::stages::BatchedStages` implemented `PfaffianStages` on every batched
+backend and `crates/mvmc-gpu/tests/accel_harness.rs` ran the teacher-forced replay with the flip
+detector on the CPU variants (0 flips, 0 defects, Pfaffian bit-identical for pfapack/`ExtensionOp`,
+inverse max abs 5.7e-14 for tensor-native, minimum decision margin 5.1e-3). #775 removed the
+adapter and that harness with the duplicate backends; the remaining `TenferroNative` is checked
+against `CpuPfapack` directly (`crates/mvmc-gpu/tests/tenferro_native.rs`, `cpu_backends.rs`).
 
 Sign convention: the harness oracle returns the true inverse `X^-1` (`X * inv = I`), and so does
 `pfaffian_inverse_batched` (`utu2inv` output, no flip), so the mapping to the harness is the
-identity (`inv_convention_matches_the_oracle` checks it bitwise against `COrderPfaffian`, since
-#775 the PfaPack stage `TenferroPfaffian`). mVMC's
+identity (the former `inv_convention_matches_the_oracle` checked it bitwise against the PfaPack
+stage). mVMC's
 `invM` is the negative: `calc_m_all_real` / C `CalculateMAll` end with
 `M_DSCAL(&nsq, &minus_one, invM, &one)`, hence `invM = -inv` while `pf` is unchanged.
 A production integration must apply that flip when storing into the sampler tables.
@@ -1130,7 +1130,7 @@ objects that production selects ("validated means deployed").
 | `AcceleratedStages::{pfaffian_inverse, sr_s_g}` | `PfaffianStages::pfaffian_inverse[_batch]`, `SrStages::sr_s_g` |
 | `CpuOracle` | `accel_validation::reference_backend()` (`TenferroPfaffian`, `COrderMeasurement`); SR: `accel_validation::reference_sr_s_g` (#775) |
 | `TenferroCpuStages`, `gpu::stages::EagerStages` | `TenferroSr` (host or device placement) |
-| `BatchedStages` (`impl AcceleratedStages`) | `BatchedStages` (`impl PfaffianStages`, `into_stage_backend`) |
+| `BatchedStages` (`impl AcceleratedStages`) | removed in #775 (no consumer) |
 
 ### 14.3 Adding a stage
 

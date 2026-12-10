@@ -14,7 +14,6 @@ fn placement_requires_valid_request_and_multi_rank_linux_mpi() {
             .args(["--out-dir"])
             .arg(&out)
             .env("MVMC_RS_MPI_CPUS_PER_RANK", value)
-            .env("MVMC_RS_TENFERRO_WORKER_BUDGET", "0")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

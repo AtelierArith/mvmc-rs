@@ -16,28 +16,19 @@
 //!
 //! Backends ([`Backend`]):
 //!
-//! * [`Backend::CpuPfapack`] / [`Backend::CpuPfapackRayon`]: loop over `pfapack` per plane.
-//!   This is the reference; the results are bit-identical to calling pfapack directly.
+//! * [`Backend::CpuPfapack`]: a loop over `pfapack` per plane. This is the reference; the
+//!   results are bit-identical to calling pfapack directly. The CUDA kernel of the standalone
+//!   workspace `gpu/mvmc-gpu-cuda` is validated against it.
 //! * [`Backend::TenferroNative`]: the same algorithm expressed as batched tenferro tensor
 //!   operations on `CpuEngine` (reference for a device-portable formulation).
-//! * [`Backend::TenferroExtension`]: the pfapack per-plane kernel wrapped as a tenferro
-//!   `ExtensionOp`, run in a tenferro runtime on `CpuEngine` (bit-identical to pfapack).
-//! * [`Backend::Engine`]: an external [`BatchedEngine`]; the CUDA engine (one thread block per
-//!   plane, NVRTC kernel launched through tenferro's raw session) lives in the standalone
-//!   workspace `gpu/mvmc-gpu-cuda` so this crate and `Cargo.lock` stay GPU-free.
 //!
 //! Nothing here is wired into the production sampler.
 
 #![warn(missing_docs)]
 
-use num_complex::Complex64;
-
 mod cpu;
 mod scalar;
-pub mod tenferro_ext;
 mod tenferro_native;
-
-pub mod stages;
 
 #[doc(hidden)]
 pub mod testkit;
@@ -86,9 +77,6 @@ pub enum Error {
     /// The matrix side or the buffer length is not usable.
     #[error("invalid shape: {0}")]
     InvalidShape(String),
-    /// The requested backend is not compiled in or no device is available.
-    #[error("backend unavailable: {0}")]
-    BackendUnavailable(String),
     /// A backend failed at run time.
     #[error("backend failure: {0}")]
     Backend(String),
@@ -97,49 +85,13 @@ pub enum Error {
 /// Result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// An externally provided batched engine (for example the CUDA kernel).
-///
-/// Implementations report numerical failures per plane in the returned statuses and
-/// infrastructure failures as [`Error`]; they must not fall back to another backend.
-pub trait BatchedEngine: Send + Sync {
-    /// Short label for reports.
-    fn name(&self) -> String;
-    /// `f64` planes, `n x n` each, `count` planes.
-    fn run_f64(&self, planes: &[f64], n: usize, count: usize) -> Result<BatchOutput<f64>>;
-    /// `Complex64` planes.
-    fn run_c64(
-        &self,
-        planes: &[Complex64],
-        n: usize,
-        count: usize,
-    ) -> Result<BatchOutput<Complex64>>;
-}
-
 /// Execution backend of [`pfaffian_inverse_batched`].
-#[derive(Clone, Copy)]
-pub enum Backend<'a> {
+#[derive(Debug, Clone, Copy)]
+pub enum Backend {
     /// pfapack per plane, one thread.
     CpuPfapack,
-    /// pfapack per plane, rayon over planes (one workspace per rayon task).
-    CpuPfapackRayon,
     /// Batched tenferro tensor operations on `CpuEngine` (faer provider).
     TenferroNative,
-    /// pfapack wrapped as a tenferro `ExtensionOp` in a tenferro runtime on `CpuEngine`.
-    TenferroExtension,
-    /// An external engine, for example the CUDA kernel of `gpu/mvmc-gpu-cuda`.
-    Engine(&'a dyn BatchedEngine),
-}
-
-impl std::fmt::Debug for Backend<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CpuPfapack => f.write_str("CpuPfapack"),
-            Self::CpuPfapackRayon => f.write_str("CpuPfapackRayon"),
-            Self::TenferroNative => f.write_str("TenferroNative"),
-            Self::TenferroExtension => f.write_str("TenferroExtension"),
-            Self::Engine(e) => write!(f, "Engine({})", e.name()),
-        }
-    }
 }
 
 /// Output of [`pfaffian_inverse_batched`]. All buffers use the plane order `p = q + NQP * b`.
@@ -197,11 +149,10 @@ fn validate(len: usize, n: usize, nqp: usize, batch: usize) -> Result<usize> {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidShape`] for an unusable shape, [`Error::BackendUnavailable`] when the CUDA
-/// feature or device is missing, [`Error::Backend`] for run-time failures. Numerical failures
+/// [`Error::InvalidShape`] for an unusable shape, [`Error::Backend`] for run-time failures. Numerical failures
 /// of a plane are reported in [`BatchedPfaffian::status`], not as an error.
 pub fn pfaffian_inverse_batched<T: PfScalar>(
-    backend: &Backend<'_>,
+    backend: &Backend,
     planes: &[T],
     n: usize,
     nqp: usize,
@@ -209,11 +160,8 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
 ) -> Result<BatchedPfaffian<T>> {
     let count = validate(planes.len(), n, nqp, batch)?;
     let (pf, inv, status) = match backend {
-        Backend::CpuPfapack => cpu::run(planes, n, count, false),
-        Backend::CpuPfapackRayon => cpu::run(planes, n, count, true),
+        Backend::CpuPfapack => cpu::run(planes, n, count),
         Backend::TenferroNative => tenferro_native::run(planes, n, count)?,
-        Backend::TenferroExtension => tenferro_ext::run(planes, n, count)?,
-        Backend::Engine(engine) => T::run_engine(*engine, planes, n, count)?,
     };
     Ok(BatchedPfaffian {
         n,

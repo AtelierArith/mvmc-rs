@@ -1,5 +1,10 @@
 # tenferro team wait-policy experiment (#583)
 
+> **Frozen (#779).** The tenferro CPU engine is always serial since #779: `MVMC_RS_TENFERRO_THREADS`,
+> `MVMC_RS_TENFERRO_SPIN_POLLS`, `MVMC_EXPERIMENT_SHARED_CPU_TEAM`, the worker budget and the probe
+> examples were removed, and the removed variables are ignored. These scripts reproduce the
+> recorded results only at their recorded revisions.
+
 `MVMC_RS_TENFERRO_SPIN_POLLS` is an opt-in per-pool wait-spin count. Unset preserves threadteam's default; `0` skips spin polls and yields before sleeping. This does not reduce the thread budget. tenferro-cpu 0.8.1 uses threadteam 0.2.0; its x86-64 default is 300,000 polls, but the library can cap the effective count under oversubscription/descheduling. This experiment does not observe that effective count. The value is not a time duration.
 
 ## Four ranks × four inner threads, L=32

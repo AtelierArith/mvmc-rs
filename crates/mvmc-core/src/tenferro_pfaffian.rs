@@ -1,267 +1,33 @@
-//! The tenferro measurement Pfaffian stage (issue #613).
+//! The batched measurement Pfaffian stage (issues #613, #775).
 //!
-//! tenferro 0.13 has no skew-symmetric factorization or Pfaffian operation. This module
-//! supplies one as a tenferro *extension operation*: [`PfaffianInverseOp`] is a multi-output
-//! node of a tenferro program whose CPU executor runs the pure-Rust PfaPack kernel with the C
-//! operation order. [`TenferroPfaffian`] is the [`PfaffianStages`] implementation selected by
-//! `MVMC_RS_MEASURE_PF_BACKEND=tenferro`: it compiles and prepares the program once per
-//! `(n, planes)` shape on its own tenferro `Runtime`/`CpuEngine`, binds the caller's planes
-//! zero-copy as the program input and returns the program outputs.
+//! tenferro 0.13 has no skew-symmetric factorization or Pfaffian operation
+//! (tensor4all/colmat-rs#389), so [`TenferroPfaffian`] runs the pure-Rust PfaPack kernel of C
+//! `CalculateMAll` ([`pfapack_pfaffian_in_place`], `dsktf2`/`utu2pfa_real`/`utu2inv_real`) on
+//! the caller's planes in place. It is the only [`PfaffianStages`] implementation, selected by
+//! `MVMC_RS_MEASURE_PF_BACKEND=tenferro`.
 //!
-//! # Operation contract
+//! # Contract
 //!
-//! The input is a compact column-major `[n, n, NQP, B]` tensor of skew-symmetric planes
-//! (`f64` or `Complex64`, `n` even and at least 2; like PfaPack, only the strict upper triangle
-//! is read). The three outputs are
+//! The input is a compact column-major `[n, n, NQP, B]` batch of real skew-symmetric planes
+//! (`n` even and at least 2; like PfaPack, only the strict upper triangle is read). For each
+//! plane the stage returns the Pfaffian, the true inverse `X^-1` (mVMC's stored `invM` is its
+//! negation) and a [`PlaneOutcome`]. Inverse planes whose outcome is not `Ok` are
+//! zero-filled; a zero-pivot plane reports `pf = 0`. Each plane keeps the scalar C operation
+//! order; independent planes are distributed over the bounded inner Rayon pool.
 //!
-//! * `pf [NQP, B]`: the Pfaffian of each plane,
-//! * `inv [n, n, NQP, B]`: the true inverse `X^-1` (mVMC's stored `invM` is its negation),
-//! * `status [NQP, B]` (`i32`): `0` success, `k > 0` zero pivot at one-based row `k`, `-1`
-//!   non-finite Pfaffian.
-//!
-//! Inverse planes whose status is not `0` are zero-filled; a zero-pivot plane reports
-//! `pf = 0`. The real executor is the PfaPack sequence of C `CalculateMAll`
-//! ([`pfapack_pfaffian_in_place`], `dsktf2`/`utu2pfa_real`/`utu2inv_real`) and the
-//! complex executor is `zsktf2`/`utu2pfa_complex`/`utu2inv_complex`, so each plane is computed
-//! with the scalar C operation order. Independent planes are distributed over the bounded
-//! inner Rayon pool exactly like the C-order stage; no other thread team is used.
-//!
-//! There is no silent fallback: unsupported dtypes or shapes are typed errors.
+//! There is no silent fallback: unsupported shapes are typed errors.
 
-use std::any::Any;
-use std::hash::Hasher;
-use std::sync::Arc;
-
-use num_complex::Complex64;
-use pfapack::{
-    dsktf2, utu2inv_complex, utu2inv_real, utu2pfa_complex, utu2pfa_real, zsktf2, PivotIndex1Based,
-    SqMat,
-};
-use tenferro_cpu::CpuEngine;
-use tenferro_runtime::extension::{
-    define_extension_runtime, ExtensionAliasDeclaration, ExtensionEffectDeclaration,
-    ExtensionExecutionContext, ExtensionOp, ExtensionShapeContext,
-};
-use tenferro_runtime::{DType, EngineId, SymDim, Tensor};
-use tenferro_tensor::{Engine, TensorRead};
+use pfapack::{dsktf2, utu2inv_real, utu2pfa_real, PivotIndex1Based, SqMat};
 
 use crate::stage_backend::{PfBatch, PfInvBatch, PfaffianStages, PlaneOutcome, StageError};
 
-/// Operation family shared by every executor of [`PfaffianInverseOp`].
-pub const FAMILY: &str = "mvmc.pfaffian-inverse.v1";
-
-/// Batched Pfaffian and true inverse with per-plane `i32` status (see the module docs).
-#[derive(Clone, Debug)]
-pub struct PfaffianInverseOp;
-
-impl ExtensionOp for PfaffianInverseOp {
-    fn family_id(&self) -> &'static str {
-        FAMILY
-    }
-    fn payload_hash(&self, hasher: &mut dyn Hasher) {
-        hasher.write_u8(0);
-    }
-    fn payload_eq(&self, other: &dyn ExtensionOp) -> bool {
-        other.as_any().is::<Self>()
-    }
-    fn clone_arc(&self) -> Arc<dyn ExtensionOp> {
-        Arc::new(self.clone())
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn input_count(&self) -> usize {
-        1
-    }
-    fn output_count(&self) -> usize {
-        3
-    }
-    fn semantic_effects(&self) -> ExtensionEffectDeclaration<'_> {
-        ExtensionEffectDeclaration::Declared(&[])
-    }
-    fn semantic_aliases(&self) -> ExtensionAliasDeclaration<'_> {
-        ExtensionAliasDeclaration::AllFresh
-    }
-    fn infer_output_meta(
-        &self,
-        ctx: &mut ExtensionShapeContext<'_>,
-    ) -> tenferro_tensor::Result<Vec<(DType, Vec<SymDim>)>> {
-        let dtype = ctx.input_dtype(0)?;
-        let shape = ctx.input_shape(0)?.to_vec();
-        if shape.len() != 4 {
-            return Err(invalid("shape", "expected [n,n,NQP,B]"));
-        }
-        if let (Some(rows), Some(cols)) = (shape[0].constant_value(), shape[1].constant_value()) {
-            if rows != cols || rows < 2 || !rows.is_multiple_of(2) {
-                return Err(invalid("shape", "expected an even square matrix side >= 2"));
-            }
-        }
-        if !matches!(dtype, DType::F64 | DType::C64) {
-            return Err(invalid("dtype", "expected f64 or complex f64"));
-        }
-        let planes = shape[2..].to_vec();
-        Ok(vec![
-            (dtype, planes.clone()),
-            (dtype, shape),
-            (DType::I32, planes),
-        ])
-    }
-}
-
-fn invalid(field: &'static str, message: &'static str) -> tenferro_tensor::Error {
-    tenferro_tensor::Error::invalid_argument(FAMILY, field, message)
-}
-
-/// The CPU executor of [`PfaffianInverseOp`], for installation on a runtime builder whose CPU
-/// Engine was registered with `engine_id`.
-///
-/// # Errors
-///
-/// The tenferro configuration error of the module definition.
-pub fn cpu_extension_module(
-    engine_id: EngineId,
-) -> Result<Arc<dyn tenferro_runtime::ExtensionModule>, tenferro_runtime::RuntimeConfigError> {
-    runtime_impl::extension_module::<CpuEngine>(engine_id)
-}
-
-mod runtime_impl {
-    use super::*;
-
-    define_extension_runtime! {
-        runtime = PfaffianInverseRuntime,
-        family_id = FAMILY,
-        op_type = PfaffianInverseOp,
-        execute_reads = execute_reads,
-    }
-}
-
-fn execute_reads<B: Engine + ?Sized + 'static>(
-    _op: &PfaffianInverseOp,
-    inputs: &[TensorRead<'_>],
-    _ctx: &mut ExtensionExecutionContext<'_, B>,
-) -> tenferro_tensor::Result<Vec<Tensor>> {
-    let input = &inputs[0];
-    let shape = input.shape().to_vec();
-    if shape.len() != 4 || shape[0] != shape[1] || shape[0] < 2 || !shape[0].is_multiple_of(2) {
-        return Err(invalid("shape", "expected even square [n,n,NQP,B]"));
-    }
-    let n = shape[0];
-    let planes = shape[2]
-        .checked_mul(shape[3])
-        .ok_or_else(|| invalid("shape", "plane count overflows"))?;
-    n.checked_mul(n)
-        .and_then(|nn| nn.checked_mul(planes))
-        .ok_or_else(|| invalid("shape", "tensor size overflows"))?;
-    let plane_shape = shape[2..].to_vec();
-    match input.dtype() {
-        DType::F64 => {
-            // The output inverse is a fresh tensor (`AllFresh`): copy, then factorize in place.
-            let mut inv = input.as_slice::<f64>()?.to_vec();
-            let out = pfapack_pfaffian_in_place(&mut inv, n, planes).map_err(backend_error)?;
-            let status = encode_status(&out.outcome, &mut inv, n);
-            Ok(vec![
-                Tensor::from_vec_col_major(plane_shape.clone(), out.pf)?,
-                Tensor::from_vec_col_major(shape, inv)?,
-                Tensor::from_vec_col_major(plane_shape, status)?,
-            ])
-        }
-        DType::C64 => {
-            let mut inv = input.as_slice::<Complex64>()?.to_vec();
-            let (pf, outcome) = complex_planes_in_place(&mut inv, n, planes);
-            let status = encode_status(&outcome, &mut inv, n);
-            Ok(vec![
-                Tensor::from_vec_col_major(plane_shape.clone(), pf)?,
-                Tensor::from_vec_col_major(shape, inv)?,
-                Tensor::from_vec_col_major(plane_shape, status)?,
-            ])
-        }
-        other => Err(backend_error(format!("unsupported dtype {other:?}"))),
-    }
-}
-
-fn backend_error(error: impl std::fmt::Display) -> tenferro_tensor::Error {
-    tenferro_tensor::Error::backend_source(FAMILY, std::io::Error::other(error.to_string()))
-}
-
-/// Status codes of the operation; zero-fills the inverse of every failed plane.
-fn encode_status<T: Copy + Default>(outcome: &[PlaneOutcome], inv: &mut [T], n: usize) -> Vec<i32> {
+/// Zero-fill the inverse of every failed plane.
+fn zero_failed_planes(outcome: &[PlaneOutcome], inv: &mut [f64], n: usize) {
     let nn = n * n;
-    outcome
-        .iter()
-        .enumerate()
-        .map(|(p, outcome)| match *outcome {
-            PlaneOutcome::Ok => 0,
-            PlaneOutcome::ZeroPivot { row } => {
-                inv[p * nn..(p + 1) * nn].fill(T::default());
-                i32::try_from(row).unwrap_or(i32::MAX)
-            }
-            PlaneOutcome::NonFinite => {
-                inv[p * nn..(p + 1) * nn].fill(T::default());
-                -1
-            }
-        })
-        .collect()
-}
-
-type ComplexPlaneScratch = (Vec<PivotIndex1Based>, Vec<Complex64>, Vec<Complex64>);
-thread_local! {
-    static COMPLEX_PLANE_SCRATCH: std::cell::RefCell<ComplexPlaneScratch> = const {
-        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
-    };
-}
-
-/// `zsktf2`, `utu2pfa_complex`, `utu2inv_complex` per plane (the complex PfaPack sequence).
-fn complex_planes_in_place(
-    x: &mut [Complex64],
-    n: usize,
-    planes: usize,
-) -> (Vec<Complex64>, Vec<PlaneOutcome>) {
-    let nn = n * n;
-    let zero = Complex64::new(0.0, 0.0);
-    let mut results = vec![(zero, PlaneOutcome::Ok); planes];
-    crate::threading::qp_update(
-        &mut results,
-        x,
-        nn,
-        nn,
-        0,
-        planes,
-        // Complex arithmetic is roughly four real multiply-adds per element operation.
-        4 * crate::pfaffian::pfaffian_qp_cost_ns(n),
-        || (),
-        |_, _, slot, a| {
-            COMPLEX_PLANE_SCRATCH.with_borrow_mut(|(pivots, vt, work)| {
-                pivots.resize(n, PivotIndex1Based(0));
-                let result = {
-                    let mut view = SqMat::new(&mut *a, n);
-                    zsktf2(&mut view, pivots).map(|_| utu2pfa_complex(&view, pivots))
-                };
-                *slot = match result {
-                    Err(row) => (zero, PlaneOutcome::ZeroPivot { row }),
-                    Ok(value) if !(value.re.is_finite() && value.im.is_finite()) => {
-                        (value, PlaneOutcome::NonFinite)
-                    }
-                    Ok(value) => {
-                        vt.resize(n - 1, zero);
-                        work.resize(nn, zero);
-                        let mut view = SqMat::new(&mut *a, n);
-                        let mut m_work = SqMat::new(work, n);
-                        utu2inv_complex(&mut view, pivots, vt, &mut m_work);
-                        (value, PlaneOutcome::Ok)
-                    }
-                };
-            })
-        },
-    );
-    results.into_iter().unzip()
-}
-
-/// Decode a status code of the operation.
-pub fn outcome_from_code(code: i32) -> PlaneOutcome {
-    match code {
-        0 => PlaneOutcome::Ok,
-        c if c > 0 => PlaneOutcome::ZeroPivot { row: c as usize },
-        _ => PlaneOutcome::NonFinite,
+    for (p, outcome) in outcome.iter().enumerate() {
+        if *outcome != PlaneOutcome::Ok {
+            inv[p * nn..(p + 1) * nn].fill(0.0);
+        }
     }
 }
 
@@ -278,14 +44,14 @@ pub struct TenferroPfaffianStats {
     pub planes: u64,
 }
 
-/// [`PfaffianStages`] behind `MVMC_RS_MEASURE_PF_BACKEND=tenferro`, with the operation contract
-/// of [`PfaffianInverseOp`] (module docs).
+/// [`PfaffianStages`] behind `MVMC_RS_MEASURE_PF_BACKEND=tenferro`, with the contract of the
+/// module docs.
 ///
 /// The stage runs the operation's CPU kernel directly on the caller's planes (issue #753): no
 /// program is compiled or prepared per `(n, planes)` shape, no default input leaf is kept, and
 /// the in-place batch writes each inverse over its input plane without a copy. tenferro 0.13
-/// has no Pfaffian, so the extension program added only compile cost and copies around the
-/// same PfaPack sequence. [`PfaffianInverseOp`] stays defined for `mvmc-gpu`. This is the only
+/// has no Pfaffian, so the former extension program added only compile cost and copies around
+/// the same PfaPack sequence; #775 removed it. This is the only
 /// Pfaffian stage (issue #775): the measurement, the CPU reference backend of the validation
 /// harness and the batched engines' oracle all use it.
 #[derive(Debug, Default)]
@@ -294,15 +60,6 @@ pub struct TenferroPfaffian {
 }
 
 impl TenferroPfaffian {
-    /// The stage (no runtime or engine to build).
-    ///
-    /// # Errors
-    ///
-    /// None today; the signature matches the other stage constructors.
-    pub fn new_cpu() -> Result<Self, StageError> {
-        Ok(Self::default())
-    }
-
     /// Counters since construction.
     pub fn stats(&self) -> TenferroPfaffianStats {
         self.stats
@@ -333,7 +90,7 @@ impl PfaffianStages for TenferroPfaffian {
     }
 
     fn provider(&self) -> String {
-        format!("{FAMILY} CPU kernel in place (pfapack C order)")
+        "pfapack dsktf2/utu2pfa_real/utu2inv_real in place (C order)".to_string()
     }
 
     fn pfaffian_inverse_batch(
@@ -370,7 +127,7 @@ impl PfaffianStages for TenferroPfaffian {
         let out = pfapack_pfaffian_in_place(x, n, planes)?;
         // The operation contract zero-fills every failed plane (the kernel keeps the computed
         // inverse of a non-finite plane; the measurement discards every failed plane).
-        encode_status(&out.outcome, x, n);
+        zero_failed_planes(&out.outcome, x, n);
         self.stats.calls += 1;
         self.stats.planes += planes as u64;
         Ok(Some(out))
@@ -548,7 +305,7 @@ mod tests {
 
     #[test]
     fn tenferro_pfaffian_matches_the_serial_pfapack_reference() {
-        let mut stage = TenferroPfaffian::new_cpu().unwrap();
+        let mut stage = TenferroPfaffian::default();
         for (n, planes) in [(2, 1), (4, 3), (8, 5), (16, 2), (30, 4), (64, 3)] {
             let x = skew_planes(n, planes, (n * 31 + planes) as u64);
             let want = reference(&x, n, planes);
@@ -569,7 +326,7 @@ mod tests {
 
     #[test]
     fn in_place_batch_matches_the_copying_batch_and_counts_planes() {
-        let mut stage = TenferroPfaffian::new_cpu().unwrap();
+        let mut stage = TenferroPfaffian::default();
         let x = skew_planes(6, 2, 7);
         let want = stage.pfaffian_inverse_batch(&x, 6, 2).unwrap();
         let mut planes = x.clone();
@@ -599,8 +356,7 @@ mod tests {
             *v *= 1e300;
         }
         let want = reference(&x, n, 3);
-        let got = TenferroPfaffian::new_cpu()
-            .unwrap()
+        let got = TenferroPfaffian::default()
             .pfaffian_inverse_batch(&x, n, 3)
             .unwrap();
         assert_eq!(got.outcome, want.outcome);
@@ -616,7 +372,7 @@ mod tests {
 
     #[test]
     fn invalid_shapes_are_typed_errors_and_empty_batches_succeed() {
-        let mut stage = TenferroPfaffian::new_cpu().unwrap();
+        let mut stage = TenferroPfaffian::default();
         assert!(matches!(
             stage.pfaffian_inverse_batch(&[0.0; 9], 3, 1),
             Err(StageError::Unsupported(_))

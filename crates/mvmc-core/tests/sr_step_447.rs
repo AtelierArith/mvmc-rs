@@ -80,7 +80,7 @@ fn c_order_direct_step_is_the_stage_composition_and_tenferro_agrees() {
     assert!(x.iter().zip(&g).all(|(a, b)| a.to_bits() == b.to_bits()));
 
     // tenferro CPU: same fused step through its own stages, within solve-level bounds
-    let mut t = StageBackend::tenferro_cpu().expect("tenferro cpu");
+    let mut t = StageBackend::tenferro_cpu();
     let xt = t.sr().direct_step(&input).expect("tenferro direct step");
     let num: f64 = x
         .iter()

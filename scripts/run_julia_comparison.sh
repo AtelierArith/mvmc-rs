@@ -37,7 +37,6 @@ if [[ "$output_dir" != /* ]]; then
 fi
 
 export MVMC_RS_INNER_THREADS=1
-export MVMC_RS_TENFERRO_THREADS=1
 export MVMC_RS_MEASURE_PF_BACKEND=tenferro
 export MVMC_BLAS_PROVIDER=openblas
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -48,7 +47,7 @@ run_bench() {
     local name=$1
     shift
     if ((dry_run)); then
-        printf 'MVMC_RS_INNER_THREADS=1 MVMC_RS_TENFERRO_THREADS=1 MVMC_BLAS_PROVIDER=openblas '
+        printf 'MVMC_RS_INNER_THREADS=1 MVMC_BLAS_PROVIDER=openblas '
         printf '%q ' "$@"
         printf '\n'
     else

@@ -498,7 +498,6 @@ fn tenferro_cg_multiwalker_oracles_complete_without_shared_stage_deadlock() {
     ] {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
-            .env("MVMC_RS_TENFERRO_THREADS", "1")
             .env("RAYON_NUM_THREADS", "4")
             .env("OPENBLAS_NUM_THREADS", "1")
             .spawn()

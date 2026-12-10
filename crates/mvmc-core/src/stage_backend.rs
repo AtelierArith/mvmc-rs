@@ -349,69 +349,12 @@ impl MeasurementStages for UnsupportedMeasurement {
     }
 }
 
-type CpuEngineHandle = std::sync::Arc<Mutex<crate::engine_resource::EngineResource>>;
-
-// Count stage handles and solve leases separately from the stage mutex. A solve lease may
-// span MPI collectives, but it never carries the stage mutex across those collectives.
-// Concurrent walkers share the team until the last lease ends.
-struct ScopedCpuTeam {
-    engine: CpuEngineHandle,
-    leases: Mutex<usize>,
-    settings: crate::sr_backend::CpuEngineSettings,
-}
-
-impl ScopedCpuTeam {
-    fn acquire(&self) -> Result<(), StageError> {
-        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-        if *leases == 0 {
-            let fresh = crate::sr_backend::cpu_engine_with_settings(self.settings)?;
-            let replacement = std::mem::replace(
-                &mut *fresh.lock().unwrap_or_else(|e| e.into_inner()),
-                crate::engine_resource::EngineResource::new(Box::new(
-                    tenferro_cpu::CpuEngine::serial(),
-                )),
-            );
-            let old = std::mem::replace(
-                &mut *self.engine.lock().unwrap_or_else(|e| e.into_inner()),
-                replacement,
-            );
-            drop(old);
-        }
-        *leases += 1;
-        Ok(())
-    }
-
-    fn release(&self) {
-        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-        *leases -= 1;
-        if *leases == 0 {
-            let old = std::mem::replace(
-                &mut *self.engine.lock().unwrap_or_else(|e| e.into_inner()),
-                crate::engine_resource::EngineResource::new(Box::new(
-                    tenferro_cpu::CpuEngine::serial(),
-                )),
-            );
-            drop(old);
-        }
-    }
-}
-
-pub(crate) struct CpuTeamLease(std::sync::Arc<ScopedCpuTeam>);
-
-impl Drop for CpuTeamLease {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
 /// The single backend object: one implementation of every stage trait.
 pub struct StageBackend<'a> {
     label: String,
     sr: Box<dyn SrStages + 'a>,
     pfaffian: Box<dyn PfaffianStages + 'a>,
     measurement: Box<dyn MeasurementStages + 'a>,
-    transient_cpu: Option<std::sync::Arc<ScopedCpuTeam>>,
-    probe_cpu: Option<CpuEngineHandle>,
 }
 
 impl<'a> StageBackend<'a> {
@@ -427,8 +370,6 @@ impl<'a> StageBackend<'a> {
             label: label.to_string(),
             sr,
             pfaffian,
-            transient_cpu: None,
-            probe_cpu: None,
             measurement: Box::new(UnsupportedMeasurement::new(
                 label,
                 "this backend provides no measurement stage",
@@ -440,43 +381,20 @@ impl<'a> StageBackend<'a> {
     /// measurement stage (local energy + Slater derivative) through tensor contractions, and
     /// the Pfaffian stage through a prepared tenferro program of the PfaPack extension
     /// operation ([`crate::tenferro_pfaffian`], issue #613).
-    pub fn tenferro_cpu() -> Result<StageBackend<'static>, StageError> {
-        Self::tenferro_cpu_with_transient(false)
-    }
-
-    fn tenferro_cpu_with_transient(transient: bool) -> Result<StageBackend<'static>, StageError> {
-        let settings = crate::sr_backend::cpu_engine_settings()?;
-        let engine = crate::sr_backend::cpu_engine_with_settings(settings)?;
-        let mut backend = StageBackend::new(
+    pub fn tenferro_cpu() -> StageBackend<'static> {
+        let engine = crate::sr_backend::cpu_engine();
+        StageBackend::new(
             "tenferro-cpu",
             Box::new(TenferroSr::with_engine(
                 engine.clone(),
                 "tenferro cpu".to_string(),
             )),
-            Box::new(crate::tenferro_pfaffian::TenferroPfaffian::new_cpu()?),
+            Box::new(crate::tenferro_pfaffian::TenferroPfaffian::default()),
         )
         .with_measurement(Box::new(TenferroMeasurement::with_engine(
-            engine.clone(),
+            engine,
             "tenferro-measurement cpu".to_string(),
-        )));
-        if !transient {
-            backend.probe_cpu = Some(engine.clone());
-        }
-        if transient {
-            let old = std::mem::replace(
-                &mut *engine.lock().unwrap_or_else(|e| e.into_inner()),
-                crate::engine_resource::EngineResource::new(Box::new(
-                    tenferro_cpu::CpuEngine::serial(),
-                )),
-            );
-            drop(old);
-            backend.transient_cpu = Some(std::sync::Arc::new(ScopedCpuTeam {
-                engine,
-                leases: Mutex::new(0),
-                settings,
-            }));
-        }
-        Ok(backend)
+        )))
     }
 
     /// Replace the Pfaffian stage (for example by a batched engine), relabelled.
@@ -536,181 +454,25 @@ impl std::fmt::Debug for StageBackend<'_> {
 // Selection
 // ---------------------------------------------------------------------------------------
 
-/// Name used in SR backend errors (SR has no selector: it always runs on tenferro).
-pub const SR_BACKEND_NAME: &str = "tenferro SR backend";
-
-/// Startup preflight of the SR backend: open (and cache) the tenferro CPU backend, so that an
-/// unavailable backend or an invalid `MVMC_RS_TENFERRO_*` setting is reported as an error
-/// before any IO instead of a panic in the first SR step.
-///
-/// # Errors
-///
-/// A message that names [`SR_BACKEND_NAME`].
-pub fn validate_sr_backend() -> Result<(), String> {
-    preflight_stage_backend(SR_BACKEND_NAME)
-}
-
-/// Open (and cache) the shared tenferro CPU backend for a selector or setting named `variable`,
-/// reporting every failure, including a provider panic, as an error message that names it.
-///
-/// # Errors
-///
-/// A message that names `variable`.
-pub fn preflight_stage_backend(variable: &str) -> Result<(), String> {
-    // Report a panic while opening the backend as an error too, with the panic message and
-    // without the default hook's output.
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let opened = std::panic::catch_unwind(|| shared().map(|_| ()));
-    std::panic::set_hook(previous);
-    match opened {
-        Ok(result) => result.map_err(|e| format!("{variable}: {e}")),
-        Err(payload) => {
-            let text = payload
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                .unwrap_or_else(|| "backend initialization panicked".to_string());
-            Err(format!("{variable}: backend unavailable: {text}"))
-        }
-    }
-}
-
 type Shared = &'static Mutex<StageBackend<'static>>;
 
 /// The tenferro backend is built once per process and shared (a CPU Engine is expensive;
 /// eager calls cost tens of microseconds).
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-static PROBE_CPU_ENGINE: std::sync::OnceLock<CpuEngineHandle> = std::sync::OnceLock::new();
-#[cfg(test)]
-static PROBE_CPU_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PROBE_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PROBE_SUCCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PROBE_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PROBE_UNAVAILABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PROBE_PARTICIPANTS: std::sync::OnceLock<
-    Mutex<std::collections::HashSet<std::thread::ThreadId>>,
-> = std::sync::OnceLock::new();
-
-fn probe_profile() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("MVMC_EXPERIMENT_SHARED_CPU_TEAM_PROFILE").as_deref() == Ok("1")
-    })
-}
-
-#[doc(hidden)]
-pub fn probe_cpu_snapshot() -> (usize, usize, usize, usize, usize) {
-    use std::sync::atomic::Ordering;
-    let participants = PROBE_PARTICIPANTS
-        .get()
-        .map_or(0, |ids| ids.lock().unwrap().len());
-    (
-        PROBE_ATTEMPTS.load(Ordering::Relaxed),
-        PROBE_SUCCESSES.load(Ordering::Relaxed),
-        PROBE_BUSY.load(Ordering::Relaxed),
-        PROBE_UNAVAILABLE.load(Ordering::Relaxed),
-        participants,
-    )
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ProbeCpuDispatch {
-    Complete,
-    Unavailable,
-    Busy,
-}
-
-fn probe_outcome(outcome: ProbeCpuDispatch, profile: bool) -> ProbeCpuDispatch {
-    if profile {
-        let counter = match outcome {
-            ProbeCpuDispatch::Complete => &PROBE_SUCCESSES,
-            ProbeCpuDispatch::Busy => &PROBE_BUSY,
-            ProbeCpuDispatch::Unavailable => &PROBE_UNAVAILABLE,
-        };
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    outcome
-}
-
-pub(crate) fn try_probe_cpu_blocks(blocks: usize, body: impl Fn(usize) + Sync) -> ProbeCpuDispatch {
-    let profile = probe_profile();
-    if profile {
-        PROBE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    let Some(engine) = PROBE_CPU_ENGINE.get() else {
-        return probe_outcome(ProbeCpuDispatch::Unavailable, profile);
-    };
-    let mut engine = match engine.try_lock() {
-        Ok(engine) => engine,
-        Err(std::sync::TryLockError::WouldBlock | std::sync::TryLockError::Poisoned(_)) => {
-            return probe_outcome(ProbeCpuDispatch::Busy, profile);
-        }
-    };
-    let outcome = tenferro_cpu::with_cpu_engine(&mut ***engine, |cpu| {
-        if !cpu.has_team() {
-            return ProbeCpuDispatch::Unavailable;
-        }
-        // `with_exec` runs the blocks as an Engine operation: a panic marks the
-        // Engine broken, and a broken Engine refuses the call without running it.
-        let dispatched = cpu.with_exec(|exec| {
-            exec.token()
-                .for_ranges(blocks, std::num::NonZeroUsize::MIN, |range| {
-                    if profile {
-                        PROBE_PARTICIPANTS
-                            .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-                            .lock()
-                            .unwrap()
-                            .insert(std::thread::current().id());
-                    }
-                    for block in range {
-                        body(block);
-                    }
-                });
-        });
-        if dispatched.is_err() {
-            return ProbeCpuDispatch::Busy;
-        }
-        #[cfg(test)]
-        PROBE_CPU_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ProbeCpuDispatch::Complete
-    })
-    .unwrap_or(ProbeCpuDispatch::Unavailable);
-    probe_outcome(outcome, profile)
-}
-
-fn scoped_cpu_team() -> Result<bool, StageError> {
-    const VARIABLE: &str = "MVMC_RS_TENFERRO_TEAM_LIFETIME";
-    match std::env::var(VARIABLE) {
-        Ok(value) if value == "held" => Ok(false),
-        Ok(value) if value == "stage" => Ok(true),
-        Ok(_) => Err(StageError::Failed(format!(
-            "{VARIABLE} must be held or stage"
-        ))),
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        Err(error) => Err(StageError::Failed(format!("{VARIABLE}: {error}"))),
-    }
-}
-
-fn shared() -> Result<Shared, StageError> {
+fn shared() -> Shared {
     let mut registry = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(backend) = *registry {
-        return Ok(backend);
+        return backend;
     }
-    let instance = StageBackend::tenferro_cpu_with_transient(scoped_cpu_team()?)?;
-    if let Some(engine) = &instance.probe_cpu {
-        let _ = PROBE_CPU_ENGINE.set(engine.clone());
-    }
+    let instance = StageBackend::tenferro_cpu();
     let backend: Shared = Box::leak(Box::new(Mutex::new(instance)));
     *registry = Some(backend);
-    Ok(backend)
+    backend
 }
 
 /// Handle to the selected backend for one SR solve or one stage call.
 pub struct StageHandle {
     backend: MutexGuard<'static, StageBackend<'static>>,
-    // Keep the acquired team independent of later replacement of the stage object.
-    _team: Option<CpuTeamLease>,
 }
 
 impl StageHandle {
@@ -725,33 +487,10 @@ impl StageHandle {
     }
 }
 
-/// Acquire the shared production backend (tenferro CPU). An unavailable backend is a hard
-/// error.
+/// Acquire the shared production backend (tenferro CPU on a serial engine).
 pub fn acquire() -> StageHandle {
-    let backend = shared()
-        .unwrap_or_else(|e| panic!("stage backend: {e}"))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let team = backend.transient_cpu.as_ref().map(|team| {
-        team.acquire()
-            .unwrap_or_else(|e| panic!("stage backend: {e}"));
-        CpuTeamLease(team.clone())
-    });
-    StageHandle {
-        backend,
-        _team: team,
-    }
-}
-
-// The returned guard owns only a team lease, not a stage mutex guard.
-pub(crate) fn retain_cpu_team() -> Result<Option<CpuTeamLease>, StageError> {
-    let stage = shared()?;
-    let stage = stage.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(team) = &stage.transient_cpu else {
-        return Ok(None);
-    };
-    team.acquire()?;
-    Ok(Some(CpuTeamLease(team.clone())))
+    let backend = shared().lock().unwrap_or_else(|e| e.into_inner());
+    StageHandle { backend }
 }
 
 /// Fresh operand version for the constant-operand cache.
@@ -770,276 +509,4 @@ pub fn tenferro_stats() -> Option<TenferroStats> {
         .sr()
         .stats();
     stats
-}
-
-#[cfg(test)]
-mod transient_probe_tests {
-    use super::*;
-
-    #[test]
-    fn shared_cpu_team_probe_dispatches_fixed_blocks_and_falls_back_when_busy() {
-        if std::env::var("MVMC_SHARED_TEAM_TEST_CHILD").as_deref() != Ok("1") {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "stage_backend::transient_probe_tests::shared_cpu_team_probe_dispatches_fixed_blocks_and_falls_back_when_busy",
-                ])
-                .env("MVMC_SHARED_TEAM_TEST_CHILD", "1")
-                .env("MVMC_EXPERIMENT_SHARED_CPU_TEAM", "1")
-                .env("MVMC_EXPERIMENT_SHARED_CPU_TEAM_PROFILE", "1")
-                .env("MVMC_RS_TENFERRO_TEAM_LIFETIME", "held")
-                .env("MVMC_RS_TENFERRO_THREADS", "4")
-                .env("MVMC_RS_INNER_THREADS", "4")
-                .env("MVMC_RS_INNER_THRESHOLD", "1")
-                .spawn()
-                .unwrap();
-            let start = std::time::Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success());
-                    return;
-                }
-                if start.elapsed() >= std::time::Duration::from_secs(30) {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!("shared team probe did not complete");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        assert!(matches!(
-            try_probe_cpu_blocks(4, |_| panic!("unavailable team cannot execute")),
-            ProbeCpuDispatch::Unavailable
-        ));
-        let mut initial = [0usize; 32];
-        let rayon_entries = std::sync::atomic::AtomicUsize::new(0);
-        crate::threading::for_each_mut(&mut initial, 1, |i, value| {
-            if rayon::current_thread_index().is_some() {
-                rayon_entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            *value = i + 1;
-        });
-        assert!(rayon_entries.load(std::sync::atomic::Ordering::Relaxed) > 0);
-        assert!(initial.iter().enumerate().all(|(i, value)| *value == i + 1));
-        shared().unwrap();
-        let mut values = [0usize; 64];
-        let before = PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        crate::threading::for_each_mut(&mut values, 1, |i, value| *value = i + 1);
-        assert_eq!(
-            PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            before + 1
-        );
-        assert!(values.iter().enumerate().all(|(i, value)| *value == i + 1));
-        let participants = Mutex::new(std::collections::HashSet::new());
-        assert!(matches!(
-            try_probe_cpu_blocks(4, |_| {
-                participants
-                    .lock()
-                    .unwrap()
-                    .insert(std::thread::current().id());
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }),
-            ProbeCpuDispatch::Complete
-        ));
-        assert!(participants.lock().unwrap().len() >= 2);
-        let before_nested = PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        crate::threading::for_each_mut(&mut values, 1, |i, value| {
-            let mut nested = [0usize; 4];
-            crate::threading::for_each_mut(&mut nested, 1, |j, entry| *entry = i + j);
-            assert_eq!(nested, [i, i + 1, i + 2, i + 3]);
-            *value = i;
-        });
-        assert_eq!(
-            PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            before_nested + 1
-        );
-        let before_bounded = PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        crate::threading::install(|| {
-            crate::threading::with_qp_region_team(2, usize::MAX, || {
-                assert_eq!(spindle::max_num_threads(), 2);
-                crate::threading::for_each_mut(&mut values, 1, |i, value| *value = i + 3);
-            });
-        });
-        assert_eq!(
-            PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            before_bounded,
-            "a bounded saved-sample team must not enter the separate CPU Engine team"
-        );
-        assert!(values.iter().enumerate().all(|(i, value)| *value == i + 3));
-        let engine = PROBE_CPU_ENGINE.get().unwrap();
-        let _busy = engine.lock().unwrap();
-        assert!(matches!(
-            try_probe_cpu_blocks(4, |_| panic!("busy engine must fall back")),
-            ProbeCpuDispatch::Busy
-        ));
-        let before_busy = PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-        let caller = std::thread::current().id();
-        crate::threading::for_each_mut(&mut values, 1, |i, value| {
-            assert_eq!(std::thread::current().id(), caller);
-            *value = i * 2;
-        });
-        assert_eq!(
-            PROBE_CPU_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            before_busy
-        );
-        assert!(values.iter().enumerate().all(|(i, value)| *value == i * 2));
-        let (attempts, successes, busy, unavailable, participants) = probe_cpu_snapshot();
-        assert_eq!(attempts, successes + busy + unavailable);
-        assert!(successes > 0 && busy >= 2 && unavailable >= 1 && participants >= 2);
-    }
-
-    #[test]
-    fn invalid_team_lifetime_is_rejected() {
-        if std::env::var("MVMC_TEAM_INVALID_CHILD").as_deref() != Ok("1") {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "stage_backend::transient_probe_tests::invalid_team_lifetime_is_rejected",
-                ])
-                .env("MVMC_TEAM_INVALID_CHILD", "1")
-                .env("MVMC_RS_TENFERRO_TEAM_LIFETIME", "invalid")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let error = match shared() {
-            Ok(_) => panic!("invalid team lifetime accepted"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("MVMC_RS_TENFERRO_TEAM_LIFETIME"));
-    }
-
-    fn threads(backend: &mut StageBackend<'_>) -> usize {
-        let mut engine = backend
-            .transient_cpu
-            .as_ref()
-            .unwrap()
-            .engine
-            .lock()
-            .unwrap();
-        tenferro_cpu::with_cpu_engine(&mut ***engine, |cpu| cpu.num_threads()).unwrap()
-    }
-
-    #[test]
-    fn transient_stage_releases_and_reacquires_team() {
-        if std::env::var("MVMC_TRANSIENT_TEST_CHILD").as_deref() != Ok("1") {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "stage_backend::transient_probe_tests::transient_stage_releases_and_reacquires_team",
-                ])
-                .env("MVMC_TRANSIENT_TEST_CHILD", "1")
-                .env("MVMC_RS_TENFERRO_TEAM_LIFETIME", "stage")
-                .env("MVMC_RS_TENFERRO_THREADS", "2")
-                .spawn()
-                .unwrap();
-            let start = std::time::Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success());
-                    break;
-                }
-                if start.elapsed() >= std::time::Duration::from_secs(30) {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!("concurrent team leases did not complete");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            return;
-        }
-        assert_eq!(
-            std::env::var("MVMC_RS_TENFERRO_TEAM_LIFETIME").as_deref(),
-            Ok("stage")
-        );
-        assert_eq!(
-            std::env::var("MVMC_RS_TENFERRO_THREADS").as_deref(),
-            Ok("2")
-        );
-        assert!(StageBackend::tenferro_cpu()
-            .unwrap()
-            .transient_cpu
-            .is_none());
-        let registered = shared().unwrap();
-        assert_eq!(threads(&mut registered.lock().unwrap()), 1);
-        // Reacquisition uses the validated startup settings, not later environment changes.
-        std::env::set_var("MVMC_RS_TENFERRO_THREADS", "1");
-        let lease = retain_cpu_team().unwrap().unwrap();
-        let second_lease = retain_cpu_team().unwrap().unwrap();
-        assert_eq!(threads(&mut registered.lock().unwrap()), 2);
-        {
-            let mut handle = acquire();
-            assert_eq!(threads(handle.backend()), 2);
-        }
-        assert_eq!(threads(&mut registered.lock().unwrap()), 2);
-        drop(lease);
-        assert_eq!(threads(&mut registered.lock().unwrap()), 2);
-        drop(second_lease);
-        assert_eq!(threads(&mut registered.lock().unwrap()), 1);
-        let barrier = std::sync::Barrier::new(4);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..8 {
-                        let lease = retain_cpu_team().unwrap().unwrap();
-                        barrier.wait();
-                        let mut handle = acquire();
-                        assert_eq!(threads(handle.backend()), 2);
-                        drop(handle);
-                        barrier.wait();
-                        drop(lease);
-                    }
-                });
-            }
-        });
-        assert_eq!(threads(&mut registered.lock().unwrap()), 1);
-        for _ in 0..2 {
-            let mut handle = acquire();
-            assert_eq!(threads(handle.backend()), 2);
-            drop(handle);
-            assert_eq!(threads(&mut registered.lock().unwrap()), 1);
-        }
-        let samples = crate::sr_backend::CgSamples {
-            real: &[1.0, 2.0, 3.0, 4.0],
-            imag: &[],
-            components: 2,
-            samples: 2,
-            version: 42,
-        };
-        for _ in 0..3 {
-            let mut handle = acquire();
-            let mut z = [0.0; 2];
-            handle
-                .sr()
-                .cg_local_product(&samples, &[5.0, 6.0], &mut z)
-                .unwrap();
-            assert!((z[0] - 134.0).abs() < 1e-12);
-            assert!((z[1] - 190.0).abs() < 1e-12);
-        }
-        let stats = tenferro_stats().unwrap();
-        assert_eq!(stats.cg_products, 3);
-        assert_eq!(stats.cg_uploads, 1);
-        let panic = std::panic::catch_unwind(|| {
-            let _handle = acquire();
-            panic!("exercise cleanup");
-        });
-        assert!(panic.is_err());
-        assert_eq!(
-            threads(&mut registered.lock().unwrap_or_else(|e| e.into_inner())),
-            1
-        );
-        let mut handle = acquire();
-        assert_eq!(threads(handle.backend()), 2);
-        let mut original = std::mem::replace(
-            handle.backend(),
-            StageBackend::new(
-                "placeholder",
-                Box::new(crate::sr_backend::UnsupportedSr),
-                Box::new(UnsupportedPfaffian::new("placeholder", "test")),
-            ),
-        );
-        drop(handle);
-        assert_eq!(threads(&mut original), 1);
-    }
 }

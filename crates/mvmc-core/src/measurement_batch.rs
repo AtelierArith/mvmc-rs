@@ -64,10 +64,8 @@
 //! `invM = -X^-1` (the stage returns the true inverse `X^-1`; `calc_m_all_child_real` applies
 //! the same sign flip), and `pf` is stored unchanged. Per-plane failures (zero pivot,
 //! non-finite Pfaffian, all-zero plane, out-of-range site) fail the whole sample exactly as a
-//! failing `calc_m_all_real` does. `c-order` through the stage trait uses the same PfaPack
-//! sequence as `calc_m_all_real` and is byte-identical to it (tested); other backends are
-//! validated with bounds. `tenferro` runs the batch as a prepared tenferro program of the PfaPack
-//! extension operation ([`crate::tenferro_pfaffian`], issue #613). A backend that does not
+//! failing `calc_m_all_real` does. The stage uses the same PfaPack sequence as
+//! `calc_m_all_real` and is byte-identical to it (tested, issue #613). A backend that does not
 //! provide the stage or a complex/FSZ mode is a hard error, never a silent fallback (the CLI
 //! rejects a complex/FSZ input with a stage selector before any output).
 //!
@@ -255,19 +253,14 @@ pub fn selected_measurement_consumer() -> MeasurementConsumer {
     try_selected_measurement_consumer().unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Startup preflight (issue #519): resolve [`MEASURE_CONSUMER_VARIABLE`] and, for the tenferro
-/// stage, open the shared backend, so that an invalid value or an unavailable backend is an error
-/// before any IO instead of a panic in the first measurement sample.
+/// Startup preflight (issue #519): resolve [`MEASURE_CONSUMER_VARIABLE`], so that an invalid
+/// value is an error before any IO instead of a panic in the first measurement sample.
 ///
 /// # Errors
 ///
 /// A message that names [`MEASURE_CONSUMER_VARIABLE`].
 pub fn validate_measurement_consumer() -> Result<MeasurementConsumer, String> {
-    let consumer = try_selected_measurement_consumer()?;
-    if consumer == MeasurementConsumer::Tenferro {
-        crate::stage_backend::preflight_stage_backend(MEASURE_CONSUMER_VARIABLE)?;
-    }
-    Ok(consumer)
+    try_selected_measurement_consumer()
 }
 
 /// Smallest squared plane entry that `calc_m_all_real` accepts (its `MIN_ABS2`).

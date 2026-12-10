@@ -30,7 +30,7 @@ fn setup(tag: &str) -> (PathBuf, PathBuf) {
     (root, inputs)
 }
 
-fn run_env(inputs: &Path, out: &Path, threads: Option<&str>, measure: Option<&str>) -> Output {
+fn run_env(inputs: &Path, out: &Path, measure: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mvmc"));
     cmd.arg(inputs.join("namelist.def"))
         .arg("--out-dir")
@@ -39,36 +39,11 @@ fn run_env(inputs: &Path, out: &Path, threads: Option<&str>, measure: Option<&st
         .arg("2")
         .arg("--nsmp")
         .arg("1");
-    match threads {
-        Some(v) => cmd.env("MVMC_RS_TENFERRO_THREADS", v),
-        None => cmd.env_remove("MVMC_RS_TENFERRO_THREADS"),
-    };
     match measure {
         Some(v) => cmd.env("MVMC_RS_MEASURE_PF_BACKEND", v),
         None => cmd.env_remove("MVMC_RS_MEASURE_PF_BACKEND"),
     };
     cmd.output().unwrap()
-}
-
-#[test]
-fn invalid_sr_engine_setting_is_a_usage_error_before_io() {
-    let (root, inputs) = setup("invalid-threads");
-    let out = root.join("out");
-    let output = run_env(&inputs, &out, Some("bogus"), None);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.starts_with("error: "), "stderr: {stderr}");
-    assert!(stderr.contains("tenferro SR backend"), "stderr: {stderr}");
-    assert!(
-        stderr.contains("MVMC_RS_TENFERRO_THREADS must be a positive integer"),
-        "stderr: {stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
-    assert!(
-        !out.exists(),
-        "no output directory may be created before the check"
-    );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -104,7 +79,7 @@ fn removed_cuda_measurement_consumer_is_a_usage_error_before_io() {
 fn optimization_runs_on_the_tenferro_sr_backend() {
     let (root, inputs) = setup("tenferro");
     let out = root.join("out");
-    let output = run_env(&inputs, &out, None, None);
+    let output = run_env(&inputs, &out, None);
     assert!(
         output.status.success(),
         "{}",
@@ -118,7 +93,7 @@ fn optimization_runs_on_the_tenferro_sr_backend() {
 fn invalid_measurement_pfaffian_selector_is_a_usage_error_before_io() {
     let (root, inputs) = setup("measure");
     let out = root.join("out");
-    let output = run_env(&inputs, &out, None, Some("bogus"));
+    let output = run_env(&inputs, &out, Some("bogus"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.starts_with("error: "), "stderr: {stderr}");
@@ -132,7 +107,7 @@ fn invalid_measurement_pfaffian_selector_is_a_usage_error_before_io() {
 
     let (root, inputs) = setup("measure-cuda");
     let out = root.join("out");
-    let output = run_env(&inputs, &out, None, Some("cuda"));
+    let output = run_env(&inputs, &out, Some("cuda"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(
@@ -155,7 +130,6 @@ fn run_measure(inputs: &Path, out: &Path, measure: Option<&str>, physcal: Option
         .arg("--out-dir")
         .arg(out)
         .env_remove("MVMC_RS_MEASURE_BACKEND")
-        .env("MVMC_RS_TENFERRO_THREADS", "1")
         .env("OPENBLAS_NUM_THREADS", "1");
     match physcal {
         Some(parameters) => cmd.arg("--physcal").arg(parameters),

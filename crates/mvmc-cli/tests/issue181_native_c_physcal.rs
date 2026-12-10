@@ -609,16 +609,13 @@ native_threaded! {
     fsz_dh_opttrans_workers4_match_native_c => ("fsz_dh24_opttrans_physcal", 4),
 }
 
-/// Issue #613: the tenferro measurement Pfaffian (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`, a
-/// prepared tenferro program of the PfaPack extension operation) against the same native-C
+/// Issue #613: the batched measurement Pfaffian stage (`MVMC_RS_MEASURE_PF_BACKEND=tenferro`, the
+/// PfaPack kernel) against the same native-C
 /// references, bounds and exact RNG/state checks as the default C-order `calc-m-all` tables.
 /// The stage supports real, non-FSZ inputs, so these are the real scenarios. Its executor runs
 /// the C-order PfaPack sequence, so the native-C bounds above (justified by the C-to-Rust
 /// first-divergence analysis) apply unchanged; no bound is widened.
-const TENFERRO_PF: &[(&str, &str)] = &[
-    ("MVMC_RS_MEASURE_PF_BACKEND", "tenferro"),
-    ("MVMC_RS_TENFERRO_THREADS", "1"),
-];
+const TENFERRO_PF: &[(&str, &str)] = &[("MVMC_RS_MEASURE_PF_BACKEND", "tenferro")];
 
 macro_rules! native_tenferro_pf {
     ($($test:ident => ($name:literal, $threads:literal)),* $(,)?) => {$(
