@@ -167,7 +167,9 @@ impl TenferroMeasurement {
         f: impl FnOnce(&mut dyn Engine) -> tenferro_tensor::Result<T>,
     ) -> Result<T, StageError> {
         let mut engine = self.engine.lock().map_err(err)?;
-        f(&mut ***engine).map_err(err)
+        let result = f(&mut ***engine).map_err(err);
+        crate::engine_resource::clear_upper_vector_state();
+        result
     }
 
     /// A stage-level reason why this input is outside the tensor formulation.
@@ -262,19 +264,22 @@ impl TenferroMeasurement {
         b.truncate(terms * n_qp * n_size);
         let slater = &input.state.slater_matrix.slater_elm_real;
         let inv = &input.state.slater_matrix.inv_m_real;
-        for (t, act) in active.iter().enumerate() {
-            let (msa, rsa, ri) = (act.msa, act.rsa, act.ri);
+        let n_site2 = slater.n_site2();
+        // Planes borrowed once (each `get` would re-borrow the host storage), and the term
+        // axis innermost so the writes are contiguous.
+        let inv_planes: Vec<&[f64]> = (0..n_qp).map(|qp| inv.qp_matrix_slice(qp)).collect();
+        let slater_planes: Vec<&[f64]> = (0..n_qp).map(|qp| slater.qp_slice(qp)).collect();
+        for msj in 0..n_size {
+            let spin_offset = if msj < n_elec { 0 } else { n_site };
+            let occupied = input.ele_idx[msj] as usize;
             for qp in 0..n_qp {
-                let inv_plane = inv.qp_matrix_slice(qp);
-                for msj in 0..n_size {
-                    let site = if msj == msa {
-                        ri
-                    } else {
-                        input.ele_idx[msj] as usize
-                    };
-                    let rsj = site + if msj < n_elec { 0 } else { n_site };
-                    a[t + terms * (qp + n_qp * msj)] = inv_plane[msa * n_size + msj];
-                    b[t + terms * (qp + n_qp * msj)] = slater.get(qp, rsa, rsj);
+                let (inv_plane, slater_plane) = (inv_planes[qp], slater_planes[qp]);
+                let start = terms * (qp + n_qp * msj);
+                let (a_col, b_col) = (&mut a[start..start + terms], &mut b[start..start + terms]);
+                for ((a_t, b_t), act) in a_col.iter_mut().zip(b_col.iter_mut()).zip(active) {
+                    let site = if msj == act.msa { act.ri } else { occupied };
+                    *a_t = inv_plane[act.msa * n_size + msj];
+                    *b_t = slater_plane[act.rsa * n_site2 + site + spin_offset];
                 }
             }
         }

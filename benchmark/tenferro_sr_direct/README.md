@@ -119,3 +119,12 @@ read ratios against C order below 1 as noise. Raw output:
 
 The CG matvec is now 1.04-1.27x C order at NPara >= 388 (from 1.6-2.3x); the assembly matches C
 order. The NPara 64 rows are at timer resolution.
+
+## Note: upper AVX state (#753)
+
+Until the follow-up in `benchmark/tenferro_measure_direct` ("upper AVX state"), every tenferro
+matrix-vector call left the upper halves of the AVX registers in use, which slowed the SSE code
+that ran after it in the same process. Here that affects the S,g assembly columns of both
+backends above (NPara 1000: about 1.0 ms, against 0.66-0.72 ms after the fix). The Gram, Cholesky
+and CG columns stay within the spread. Raw rerun:
+[`results/vzeroupper-raw.txt`](results/vzeroupper-raw.txt).
