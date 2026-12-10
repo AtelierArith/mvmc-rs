@@ -98,7 +98,7 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 | Value | Backend | Notes |
 |-------|---------|-------|
 | unset, empty, `c`, `c-order`, `corder`, `default` | C-order CPU (`COrderSr` + `COrderPfaffian` + `COrderMeasurement`) | the default and the parity oracle; byte-identical to the former inline code |
-| `tenferro`, `tenferro-cpu` | tenferro eager ops on the CPU (`cpu-faer`); the Pfaffian slot is a prepared tenferro program of the PfaPack extension operation (`TenferroPfaffian`, #613) | feasibility path: 1.1-4x **slower** than OpenBLAS/LAPACK on one thread (faer GEMM instead of SYRK, tensor creation and read-back per stage) |
+| `tenferro`, `tenferro-cpu` | tenferro's direct API on the CPU engine (borrowed views, one engine borrow per stage); the Pfaffian slot runs the PfaPack extension operation's CPU kernel in place (`TenferroPfaffian`, #613, #753) | single thread: Gram 0.8-1.1x, Cholesky faster, S,g assembly equal, CG matvec 1.04-1.27x OpenBLAS/LAPACK (`benchmark/tenferro_sr_direct/README.md`) |
 
 `MVMC_RS_MEASURE_PF_BACKEND` additionally accepts `calc-m-all` (its default, the per-sample C-order kernels); `MVMC_RS_MEASURE_BACKEND` additionally accepts `direct`/`inline` (the inline C-order calls).
 
@@ -180,7 +180,7 @@ A single Markov chain cannot profit from a GPU (one attempted hop costs 2-13 mic
 
 ## 12.8 Known limits
 
-- **tenferro stages** cover real and complex SR and the real, non-FSZ measurement stage B (no RBM, no two-body Green terms); tenferro has no skew-symmetric factorization upstream, so the tenferro measurement Pfaffian source is the pure-Rust PfaPack kernel registered as a tenferro extension operation (`mvmc_core::tenferro_pfaffian`): the tensor program, its preparation and dispatch are tenferro, the factorization is the C-order PfaPack sequence (#613). Other upstream gaps recorded by the design (no determinism contract, no argmax, `Tensor` not `Clone`, `Module` not `Send`): design 4.7 and 11.5.
+- **tenferro stages** cover real and complex SR and the real, non-FSZ measurement stage B (no RBM, no two-body Green terms); tenferro has no skew-symmetric factorization upstream, so the tenferro measurement Pfaffian source is the pure-Rust PfaPack kernel registered as a tenferro extension operation (`mvmc_core::tenferro_pfaffian`). Since #753 the measurement stage calls that operation's CPU kernel directly on the caller's planes, without compiling a program per shape; the factorization is the C-order PfaPack sequence (#613). Other upstream gaps recorded by the design (no determinism contract, no argmax, `Tensor` not `Clone`, `Module` not `Send`): design 4.7 and 11.5.
 - **Resident GPU runners** accept real normal orbitals with finite real parameters, Gutzwiller/Jastrow, DH2/DH4 and real RBM factors, local spins with `NExUpdatePath` 0-2, direct or CG SR (`NSRCG`; PhysCal ignores it), real OptTrans weights (an `OptTrans` definition activates them; Opt optimizes them), serial execution and `2 Ne <= 1024` (PhysCal also `NLanczosMode = 0`); anything else is rejected before any device work (`gpu/mvmc-gpu-cuda/src/opt/model.rs`). They do not reproduce C/SFMT trajectories by design.
 - **RTX 3060 FP64.** The recorded GPU measurements come from a card that runs FP64 at 1/64 of FP32; a data-center GPU is expected to shift the ratios.
 - **No GPU in CI.** The CUDA gate is optional on a self-hosted runner; the GPU numbers in the design documents come from local runs.
