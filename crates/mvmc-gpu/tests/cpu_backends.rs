@@ -1,5 +1,5 @@
-//! CPU backends: pfapack loop (serial/rayon) and the tenferro `ExtensionOp` must be
-//! bit-identical to calling pfapack per plane; the invariants hold; statuses are correct.
+//! CPU backends: the pfapack loop must be bit-identical to calling pfapack per plane; the
+//! invariants hold for it and for the tenferro tensor-native formulation; statuses are correct.
 
 use mvmc_gpu::testkit::*;
 use mvmc_gpu::{pfaffian_inverse_batched, Backend, BatchedPfaffian, Error, PfScalar, PlaneStatus};
@@ -77,7 +77,6 @@ fn assert_bit_identical<T: Direct>(backend: Backend, n: usize, nqp: usize, batch
 fn cpu_batched_matches_pfapack_bitwise_real() {
     for n in [2usize, 4, 16, 32] {
         assert_bit_identical::<f64>(Backend::CpuPfapack, n, 3, 2);
-        assert_bit_identical::<f64>(Backend::CpuPfapackRayon, n, 3, 2);
     }
 }
 
@@ -85,15 +84,6 @@ fn cpu_batched_matches_pfapack_bitwise_real() {
 fn cpu_batched_matches_pfapack_bitwise_complex() {
     for n in [2usize, 4, 16, 32] {
         assert_bit_identical::<Complex64>(Backend::CpuPfapack, n, 3, 2);
-        assert_bit_identical::<Complex64>(Backend::CpuPfapackRayon, n, 3, 2);
-    }
-}
-
-#[test]
-fn tenferro_extension_matches_pfapack_bitwise() {
-    for n in [2usize, 4, 16, 32] {
-        assert_bit_identical::<f64>(Backend::TenferroExtension, n, 3, 2);
-        assert_bit_identical::<Complex64>(Backend::TenferroExtension, n, 3, 2);
     }
 }
 
@@ -121,11 +111,7 @@ fn check_invariants<T: TestScalar>(backend: Backend, n: usize) {
 
 #[test]
 fn cpu_backends_satisfy_pf_squared_det_and_identity_residual() {
-    for backend in [
-        Backend::CpuPfapack,
-        Backend::CpuPfapackRayon,
-        Backend::TenferroExtension,
-    ] {
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
         for n in [2usize, 8, 32] {
             check_invariants::<f64>(backend, n);
             check_invariants::<Complex64>(backend, n);
@@ -142,7 +128,7 @@ fn pfaffian_of_2x2_has_the_sign_of_the_upper_entry() {
         p[1] = -3.0;
         p
     };
-    for backend in [Backend::CpuPfapack, Backend::TenferroExtension] {
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
         let out = pfaffian_inverse_batched(&backend, &planes, 2, 1, 1).unwrap();
         assert_eq!(out.pf, vec![3.0]);
         assert_eq!(out.status, vec![PlaneStatus::Ok]);
@@ -161,11 +147,7 @@ fn statuses<T: TestScalar>(backend: Backend) -> BatchedPfaffian<T> {
 
 #[test]
 fn zero_and_nan_planes_report_status_and_isolate_failures() {
-    for backend in [
-        Backend::CpuPfapack,
-        Backend::CpuPfapackRayon,
-        Backend::TenferroExtension,
-    ] {
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
         let out = statuses::<f64>(backend);
         assert_eq!(out.status[0], PlaneStatus::Ok);
         assert_eq!(
@@ -202,41 +184,4 @@ fn invalid_shapes_are_typed_errors() {
         pfaffian_inverse_batched(&Backend::CpuPfapack, &data[..0], 0, 1, 1),
         Err(Error::InvalidShape(_))
     ));
-}
-
-#[test]
-fn owned_stage_releases_its_engine_on_drop() {
-    use mvmc_gpu::{BatchOutput, BatchedEngine};
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    struct Tracked(Arc<AtomicBool>);
-    impl Drop for Tracked {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-    impl BatchedEngine for Tracked {
-        fn name(&self) -> String {
-            "tracked".to_string()
-        }
-        fn run_f64(&self, _: &[f64], _: usize, _: usize) -> mvmc_gpu::Result<BatchOutput<f64>> {
-            unreachable!()
-        }
-        fn run_c64(
-            &self,
-            _: &[Complex64],
-            _: usize,
-            _: usize,
-        ) -> mvmc_gpu::Result<BatchOutput<Complex64>> {
-            unreachable!()
-        }
-    }
-    let dropped = Arc::new(AtomicBool::new(false));
-    let stage =
-        mvmc_gpu::stages::BatchedStages::with_owned_engine(Tracked(dropped.clone()), "tracked");
-    assert!(!dropped.load(Ordering::SeqCst));
-    drop(stage);
-    assert!(dropped.load(Ordering::SeqCst));
 }

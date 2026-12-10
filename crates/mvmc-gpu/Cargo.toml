@@ -1,7 +1,7 @@
 [package]
 name = "mvmc-gpu"
 version = "0.0.0"
-description = "Batched Pfaffian and inverse over [n,n,NQP,B] skew-symmetric planes: API, CPU references and tenferro backends (the CUDA kernel lives in gpu/mvmc-gpu-cuda)"
+description = "Batched Pfaffian and inverse over [n,n,NQP,B] skew-symmetric planes: the pfapack reference and the tenferro tensor-native formulation (the CUDA kernel lives in gpu/mvmc-gpu-cuda)"
 license = "GPL-3.0-or-later"
 edition.workspace = true
 authors.workspace = true
@@ -11,9 +11,7 @@ publish = false
 [dependencies]
 pfapack = { workspace = true }
 num-complex = { workspace = true }
-rayon = { workspace = true }
 thiserror = { workspace = true }
 tenferro-tensor = { workspace = true }
 tenferro-cpu = { workspace = true }
 tenferro-runtime = { version = "0.13.0", default-features = false }
-mvmc-core = { workspace = true }

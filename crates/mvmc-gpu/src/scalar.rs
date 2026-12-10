@@ -31,12 +31,6 @@ pub(crate) mod private {
         fn from_parts(re: f64, im: f64) -> Self;
         fn re(self) -> f64;
         fn im(self) -> f64;
-        fn run_engine(
-            engine: &dyn crate::BatchedEngine,
-            planes: &[Self],
-            n: usize,
-            count: usize,
-        ) -> crate::Result<crate::BatchOutput<Self>>;
     }
 }
 
@@ -106,14 +100,6 @@ impl Impl for f64 {
     }
     fn im(self) -> f64 {
         0.0
-    }
-    fn run_engine(
-        engine: &dyn crate::BatchedEngine,
-        planes: &[f64],
-        n: usize,
-        count: usize,
-    ) -> crate::Result<crate::BatchOutput<f64>> {
-        engine.run_f64(planes, n, count)
     }
 }
 
@@ -185,14 +171,6 @@ impl Impl for Complex64 {
     }
     fn im(self) -> f64 {
         self.im
-    }
-    fn run_engine(
-        engine: &dyn crate::BatchedEngine,
-        planes: &[Complex64],
-        n: usize,
-        count: usize,
-    ) -> crate::Result<crate::BatchOutput<Complex64>> {
-        engine.run_c64(planes, n, count)
     }
 }
 
