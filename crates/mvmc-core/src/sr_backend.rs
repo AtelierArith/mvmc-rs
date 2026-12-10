@@ -39,8 +39,12 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use tenferro_ad::{EagerRuntime, EagerTensor};
 use tenferro_cpu::CpuEngine;
-use tenferro_linalg::{EagerLinalgOps, MatOp, TriangularSolveOptions};
-use tenferro_tensor::{Conj, DotGeneralConfig, DotGeneralOptions, Tensor, TensorScalar};
+use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
+use tenferro_runtime::CoreOps;
+use tenferro_tensor::{
+    Conj, DotGeneralConfig, DotGeneralOptions, Engine, Tensor, TensorScalar, TypedTensor,
+    TypedTensorView,
+};
 
 use crate::stage_backend::{centered, SrSg, StageError};
 
@@ -608,7 +612,7 @@ struct CgOperand {
     components: usize,
     samples: usize,
     complex: bool,
-    tensor: EagerTensor,
+    tensor: TypedTensor<f64>,
 }
 
 /// Counters for profiling and tests (calls per stage, uploads of cached operands).
@@ -830,9 +834,11 @@ impl EagerTransfer {
     }
 }
 
-/// SR stages through tenferro eager ops.
+/// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage locks the held
+/// engine once and runs on borrowed views of the caller's host buffers (no copy into a tensor,
+/// no eager runtime, no upload or download); only results are copied out of their tensors.
 pub struct TenferroSr {
-    io: EagerTransfer,
+    engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
     label: String,
     cg: Option<CgOperand>,
     stats: TenferroStats,
@@ -848,24 +854,18 @@ impl std::fmt::Debug for TenferroSr {
 }
 
 impl TenferroSr {
-    /// CPU runtime with the `native` provider (built once; see [`acquire`]).
+    /// SR stages on a new CPU engine with the configured thread budget.
     pub fn new_cpu() -> Result<Self, StageError> {
-        let ctx = EagerRuntime::new().map_err(err)?;
-        Ok(Self::with_runtime(
-            ctx,
-            cpu_engine()?,
-            "tenferro native".to_string(),
-        ))
+        Ok(Self::with_engine(cpu_engine()?, "tenferro cpu".to_string()))
     }
 
-    /// A CPU eager runtime on a shared engine.
-    pub fn with_runtime(
-        ctx: Arc<EagerRuntime>,
+    /// SR stages on a shared engine.
+    pub fn with_engine(
         engine: Arc<std::sync::Mutex<crate::engine_resource::EngineResource>>,
         label: String,
     ) -> Self {
         Self {
-            io: EagerTransfer::new(ctx, engine),
+            engine,
             label,
             cg: None,
             stats: TenferroStats::default(),
@@ -877,16 +877,13 @@ impl TenferroSr {
         self.stats
     }
 
-    fn upload(&self, host: Tensor) -> Result<EagerTensor, StageError> {
-        self.io.upload(host)
-    }
-
-    fn upload_real(&self, shape: Vec<usize>, data: Vec<f64>) -> Result<EagerTensor, StageError> {
-        self.io.upload_real(shape, data)
-    }
-
-    fn download_f64(&self, t: &EagerTensor) -> Result<Vec<f64>, StageError> {
-        self.io.download_f64(t)
+    /// Run `f` with the engine borrowed once for the whole stage.
+    fn exec<T>(
+        &self,
+        f: impl FnOnce(&mut dyn Engine) -> tenferro_tensor::Result<T>,
+    ) -> Result<T, StageError> {
+        let mut engine = self.engine.lock().map_err(err)?;
+        f(&mut ***engine).map_err(err)
     }
 }
 
@@ -909,7 +906,7 @@ impl SrStages for TenferroSr {
     }
 
     fn provider(&self) -> String {
-        "tenferro-ad EagerRuntime + CpuEngine (native)".to_string()
+        "tenferro direct API (CoreOps/LinalgOps) + CpuEngine".to_string()
     }
 
     fn stats(&self) -> Option<TenferroStats> {
@@ -931,14 +928,17 @@ impl SrStages for TenferroSr {
                 dw[k + p * ns] *= w[k];
             }
         }
-        let dt = self.upload_real(vec![ns, np], d)?;
-        let dwt = self.upload_real(vec![ns, np], dw)?;
-        let det = self.upload_real(vec![ns], de)?;
-        let st = self.io.run(|s| s.dot_general(&dwt, &dt, dot(0, 0)))?;
-        let gt = self.io.run(|s| s.dot_general(&dwt, &det, dot(0, 0)))?;
-        Ok(SrSg {
-            s: self.download_f64(&st)?,
-            g: self.download_f64(&gt)?,
+        let (matrix, vector) = ([ns, np], [ns]);
+        self.exec(|engine| {
+            let dt = TypedTensorView::from_col_major(&matrix, &d)?;
+            let dwt = TypedTensorView::from_col_major(&matrix, &dw)?;
+            let det = TypedTensorView::from_col_major(&vector, &de)?;
+            let st = dwt.dot_general(&dt, dot(0, 0), engine)?;
+            let gt = dwt.dot_general(&det, dot(0, 0), engine)?;
+            Ok(SrSg {
+                s: st.host_data()?.to_vec(),
+                g: gt.host_data()?.to_vec(),
+            })
         })
     }
 
@@ -949,11 +949,14 @@ impl SrStages for TenferroSr {
         samples: usize,
         out: &mut [f64],
     ) -> Result<(), StageError> {
-        let o = self.upload_real(vec![n, samples], store.to_vec())?;
-        // OO[i,j] = sum_s O[i,s] O[j,s]: contract the sample axis of both operands.
-        let gram = self.io.run(|s| s.dot_general(&o, &o, dot(1, 1)))?;
-        let host = self.download_f64(&gram)?;
-        out[..n * n].copy_from_slice(&host);
+        let shape = [n, samples];
+        self.exec(|engine| {
+            // OO[i,j] = sum_s O[i,s] O[j,s]: contract the sample axis of both operands.
+            let o = TypedTensorView::from_col_major(&shape, &store[..n * samples])?;
+            let gram = o.dot_general(&o, dot(1, 1), engine)?;
+            out[..n * n].copy_from_slice(gram.host_data()?);
+            Ok(())
+        })?;
         // GEMM does not guarantee exact symmetry; the C-order SYRK copies one triangle.
         // Symmetrize the same way so downstream S is exactly symmetric.
         for j in 0..n {
@@ -970,14 +973,14 @@ impl SrStages for TenferroSr {
         n: usize,
         samples: usize,
     ) -> Result<Vec<Complex64>, StageError> {
-        let host = Tensor::from_vec_col_major(vec![n, samples], store.to_vec()).map_err(err)?;
-        let o = self.upload(host)?;
-        // G[i,j] = sum_s O[i,s] conj(O[j,s]).
-        let conj_rhs = DotGeneralOptions::default().rhs(Conj::Yes);
-        let gram = self
-            .io
-            .run(|s| s.dot_general_with(&o, &o, dot(1, 1), &conj_rhs))?;
-        self.io.download_vec::<Complex64>(&gram)
+        let shape = [n, samples];
+        self.exec(|engine| {
+            // G[i,j] = sum_s O[i,s] conj(O[j,s]).
+            let o = TypedTensorView::from_col_major(&shape, &store[..n * samples])?;
+            let conj_rhs = DotGeneralOptions::default().rhs(Conj::Yes);
+            let gram = o.dot_general_with(&o, dot(1, 1), &conj_rhs, engine)?;
+            Ok(gram.host_data()?.to_vec())
+        })
     }
 
     fn assemble_s_g(
@@ -1001,26 +1004,28 @@ impl SrStages for TenferroSr {
             mean[sj] = input.oo.at(pj + input.offset);
             ho_sub[sj] = input.ho.at(pj + input.offset);
         }
-        let oo = self.upload_real(vec![n, n], oo_sub)?;
-        // m m^T as [n,1] x [1,n] contracting the unit axis: one exact product per entry.
-        let m_col = self.upload_real(vec![n, 1], mean.clone())?;
-        let m_row = self.upload_real(vec![1, n], mean.clone())?;
-        let outer = self.io.run(|s| s.dot_general(&m_col, &m_row, dot(1, 0)))?;
-        let s_t = self.io.run(|s| s.sub(&oo, &outer))?;
-        // g = -2 dt (ho - ho_0 m); each elementwise step is one correctly rounded IEEE
-        // operation in the same order as the C expression. Scalars are uploaded as constant
-        // vectors: tenferro never creates device tensors implicitly, and a host scalar
-        // operand fails on CUDA.
-        let m = self.upload_real(vec![n], mean)?;
-        let ho = self.upload_real(vec![n], ho_sub)?;
-        let ho0 = self.upload_real(vec![n], vec![input.ho.at(0); n])?;
-        let coef = self.upload_real(vec![n], vec![-2.0 * input.step_dt; n])?;
-        let g_t = self.io.run(|s| {
-            let product = s.mul(&m, &ho0)?;
-            let diff = s.sub(&ho, &product)?;
-            s.mul(&diff, &coef)
+        // Scalars enter as constant vectors: tenferro never broadcasts a host scalar implicitly.
+        let ho0 = vec![input.ho.at(0); n];
+        let coef = vec![-2.0 * input.step_dt; n];
+        let (square, column, row, vector) = ([n, n], [n, 1], [1, n], [n]);
+        self.exec(|engine| {
+            let oo = TypedTensorView::from_col_major(&square, &oo_sub)?;
+            // m m^T as [n,1] x [1,n] contracting the unit axis: one exact product per entry.
+            let m_col = TypedTensorView::from_col_major(&column, &mean)?;
+            let m_row = TypedTensorView::from_col_major(&row, &mean)?;
+            let outer = m_col.dot_general(&m_row, dot(1, 0), engine)?;
+            let s_t = oo.sub(&outer, engine)?;
+            // g = -2 dt (ho - ho_0 m); each elementwise step is one correctly rounded IEEE
+            // operation in the same order as the C expression.
+            let m = TypedTensorView::from_col_major(&vector, &mean)?;
+            let ho = TypedTensorView::from_col_major(&vector, &ho_sub)?;
+            let product = m.mul(&TypedTensorView::from_col_major(&vector, &ho0)?, engine)?;
+            let diff = ho.sub(&product, engine)?;
+            let g_t = diff.mul(&TypedTensorView::from_col_major(&vector, &coef)?, engine)?;
+            s[..n * n].copy_from_slice(s_t.host_data()?);
+            g[..n].copy_from_slice(g_t.host_data()?);
+            Ok(())
         })?;
-        s[..n * n].copy_from_slice(&self.download_f64(&s_t)?);
         // Diagonal regularization as in C: the diagonal of `oo - m m^T` times `1.0 + sta_del`.
         // The off-diagonal factor is exactly 1, so only the diagonal is multiplied; this is the
         // same single IEEE product per diagonal entry as the former weight-matrix `mul`.
@@ -1028,7 +1033,6 @@ impl SrStages for TenferroSr {
         for i in 0..n {
             s[i + i * n] *= diag_weight;
         }
-        g[..n].copy_from_slice(&self.download_f64(&g_t)?);
         Ok(())
     }
 
@@ -1036,19 +1040,18 @@ impl SrStages for TenferroSr {
         if n == 0 {
             return Ok(());
         }
-        let run = || -> Result<Vec<f64>, StageError> {
-            let a = self.upload_real(vec![n, n], s[..n * n].to_vec())?;
-            let b = self.upload_real(vec![n, 1], rhs[..n].to_vec())?;
+        let (square, column) = ([n, n], [n, 1]);
+        let solved = self.exec(|engine| {
+            let a = TypedTensorView::from_col_major(&square, &s[..n * n])?;
+            let b = TypedTensorView::from_col_major(&column, &rhs[..n])?;
             // S = L L^T with lower L; solve L y = b, then L^T x = y.
-            let x = self.io.run(|s| {
-                let l = s.cholesky(&a)?;
-                let y = s.triangular_solve(&l, &b)?;
-                let transposed = TriangularSolveOptions::default().op(MatOp::Transpose);
-                s.triangular_solve_with(&l, &y, &transposed)
-            })?;
-            self.download_f64(&x)
-        };
-        match run() {
+            let l = a.cholesky(engine)?;
+            let y = l.triangular_solve(&b, engine)?;
+            let transposed = TriangularSolveOptions::default().op(MatOp::Transpose);
+            let x = l.triangular_solve_with(&y, &transposed, engine)?;
+            Ok(x.host_data()?.to_vec())
+        });
+        match solved {
             Ok(x) if x.iter().all(|v| v.is_finite()) => {
                 rhs[..n].copy_from_slice(&x);
                 Ok(())
@@ -1081,11 +1084,12 @@ impl SrStages for TenferroSr {
         });
         if stale {
             // Constant operand: [real | imag] side by side, so one pair of products gives
-            // O_r O_r^T x + O_i O_i^T x. Uploaded once per solve (version counter).
+            // O_r O_r^T x + O_i O_i^T x. Built once per solve (version counter).
             let mut data = m.real.to_vec();
             data.extend_from_slice(m.imag);
             let cols = if complex { 2 * m.samples } else { m.samples };
-            let tensor = self.upload_real(vec![m.components, cols], data)?;
+            let tensor =
+                TypedTensor::from_vec_col_major(vec![m.components, cols], data).map_err(err)?;
             self.cg = Some(CgOperand {
                 version: m.version,
                 components: m.components,
@@ -1095,13 +1099,19 @@ impl SrStages for TenferroSr {
             });
             self.stats.cg_uploads += 1;
         }
-        let xt = self.upload_real(vec![m.components, 1], x.to_vec())?;
-        let op = self.cg.as_ref().expect("operand just cached");
-        // y = O^T x  -> [cols, 1];  z = O y -> [components, 1].
-        let y = self.io.run(|s| s.dot_general(&op.tensor, &xt, dot(0, 0)))?;
-        let zt = self.io.run(|s| s.dot_general(&op.tensor, &y, dot(1, 0)))?;
-        z.copy_from_slice(&self.download_f64(&zt)?);
-        Ok(())
+        let column = [m.components, 1];
+        let op = &self.cg.as_ref().expect("operand just cached").tensor;
+        let mut engine = self.engine.lock().map_err(err)?;
+        let engine: &mut dyn Engine = &mut ***engine;
+        let product = (|| {
+            let xt = TypedTensorView::from_col_major(&column, &x[..m.components])?;
+            // y = O^T x -> [cols, 1]; z = O y -> [components, 1]: one engine borrow per product.
+            let y = op.dot_general(&xt, dot(0, 0), engine)?;
+            let zt = op.dot_general(&y, dot(1, 0), engine)?;
+            z.copy_from_slice(zt.host_data()?);
+            Ok::<_, tenferro_tensor::Error>(())
+        })();
+        product.map_err(err)
     }
 }
 
