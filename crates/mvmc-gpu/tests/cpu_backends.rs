@@ -128,9 +128,19 @@ fn pfaffian_of_2x2_has_the_sign_of_the_upper_entry() {
         p[1] = -3.0;
         p
     };
-    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+    // pfapack computes pf = A[0,1] with no arithmetic, so it is exact. The tensor-native path
+    // computes the same value through tenferro ops; allow a few ulps of |pf| = 3.
+    for (backend, tol) in [
+        (Backend::CpuPfapack, 0.0),
+        (Backend::TenferroNative, 4.0 * f64::EPSILON * 3.0),
+    ] {
         let out = pfaffian_inverse_batched(&backend, &planes, 2, 1, 1).unwrap();
-        assert_eq!(out.pf, vec![3.0]);
+        assert_eq!(out.pf.len(), 1);
+        assert!(
+            (out.pf[0] - 3.0).abs() <= tol,
+            "{backend:?}: pf = {}",
+            out.pf[0]
+        );
         assert_eq!(out.status, vec![PlaneStatus::Ok]);
     }
 }

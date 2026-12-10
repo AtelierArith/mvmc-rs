@@ -336,6 +336,14 @@ Status:
     former default.
   - `COrderMeasurement` lives in `accel_validation` as the measurement oracle, with
     `reference_backend()`.
+- **Batched Pfaffian backends (#779): reduced to the reference and the tensor-native form.**
+  `mvmc-gpu` keeps `CpuPfapack` (the oracle of the CUDA kernel in `gpu/mvmc-gpu-cuda`) and
+  `TenferroNative`. The rayon copy of the pfapack loop, `TenferroExtension`, the
+  external-engine hook (`BatchedEngine`, `Backend::Engine`), the `BatchedStages` adapter and
+  `mvmc_core::tenferro_pfaffian::PfaffianInverseOp` had no consumer and were removed. Since
+  then mvmc-core has no batched complex PfaPack sequence: `TenferroPfaffian` is real-only, and
+  the complex per-plane sequence lives in `crates/mvmc-gpu/src/scalar.rs` (and in
+  `tenferro_pfaffian.rs` before commit `9e046f3f`).
 - **Measurement Pfaffian and measurement: not switched.** Both tenferro paths accept only
   real, non-FSZ inputs; the measurement stage also excludes RBM and two-body Green terms. So
   the defaults (`calc-m-all`, `direct`) stay the C-order kernels, which C's input contract

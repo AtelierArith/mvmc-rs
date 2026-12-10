@@ -1,5 +1,10 @@
 # L32 Green-only serial probe (#581)
 
+> **Frozen (#779).** The tenferro CPU engine is always serial since #779: `MVMC_RS_TENFERRO_THREADS`,
+> `MVMC_RS_TENFERRO_SPIN_POLLS`, `MVMC_EXPERIMENT_SHARED_CPU_TEAM`, the worker budget and the probe
+> examples were removed, and the removed variables are ignored. These scripts reproduce the
+> recorded results only at their recorded revisions.
+
 The high-gate experiment in [L32 threshold](l32-threshold.md) changed many sites simultaneously. This follow-up changes only the two `ordinary_green_values` dispatch arguments to `false` using the accompanying [candidate patch](l32-green-serial.patch), leaving sample validation, other inner regions, tenferro settings and all production code unchanged. This is an experimental patch, not a proposed default. It is based on `ccb1fca4` (Rust sources equivalent to `f5324073b756b2491182fa605ea851ac25e30ee2` plus documentation); patch SHA-256 `3bb1013870034de36f29f6426df6dc5d5afb40ce5992882766e21c123d7af505`. Baseline binary SHA-256 `bc98b9ddcbafdcdd7f4e7d32b5f06979a07fcf63ba72570e47e69bda027d9a62`; candidate `eb2289c4debeaa2886482ac2dd830cff9fa2ae99da6732a09def9a0e284ae650`. Both were built with the Linux devcontainer release profile, MPI feature and locked dependencies, in separate target volumes.
 
 Same L32 inputs, fixed PhysCal parameters, CPU placement, host, and environment as the threshold report; one process with 4 inner and 4 tenferro threads, single-thread OpenBLAS. Opt is an additional workload control; the changed routine is a PhysCal Green measurement path. Each mode/version had one warmup followed by four measured runs, alternating version order. The timer inside the container includes the CLI, initialization, computation and output, not Docker startup. [Raw logs and input hashes](results/l32-green-serial/) include wall, user and system CPU time.
