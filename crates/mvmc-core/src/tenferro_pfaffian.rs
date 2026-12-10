@@ -1,6 +1,6 @@
 //! The tenferro measurement Pfaffian stage (issue #613).
 //!
-//! tenferro 0.9 has no skew-symmetric factorization or Pfaffian operation. This module
+//! tenferro 0.13 has no skew-symmetric factorization or Pfaffian operation. This module
 //! supplies one as a tenferro *extension operation*: [`PfaffianInverseOp`] is a multi-output
 //! node of a tenferro program whose CPU executor runs the pure-Rust PfaPack kernel with the C
 //! operation order. [`TenferroPfaffian`] is the [`PfaffianStages`] implementation selected by
@@ -42,7 +42,7 @@ use tenferro_runtime::extension::{
 };
 use tenferro_runtime::{
     DType, EngineId, ExecutionEngine, GraphCompiler, Prepared, Runtime, SymDim, Tensor,
-    TracedTensor,
+    TraceContext,
 };
 use tenferro_tensor::{Engine, TensorRead, TensorView};
 
@@ -345,7 +345,9 @@ impl TenferroPfaffian {
             // read. It is retained with the prepared program (one plane batch per shape).
             let leaf = Tensor::from_vec_col_major(shape.to_vec(), vec![0.0_f64; n * n * planes])
                 .map_err(stage_error)?;
-            let input = TracedTensor::from_tensor_concrete_shape(leaf).map_err(stage_error)?;
+            let input = TraceContext::new()
+                .from_tensor_concrete_shape(leaf)
+                .map_err(stage_error)?;
             let outputs = apply(Arc::new(PfaffianInverseOp), &[&input]).map_err(stage_error)?;
             let mut compiler = GraphCompiler::new();
             let program = compiler

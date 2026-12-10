@@ -29,7 +29,7 @@
 use std::marker::PhantomData;
 
 use tenferro_cpu::CpuEngine;
-use tenferro_runtime::TensorSessionOpsExt;
+use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
     CompareDir, DType, DotGeneralConfig, Engine, PadConfig, SliceConfig, Tensor, TypedTensor,
 };

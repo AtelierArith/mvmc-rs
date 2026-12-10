@@ -1,6 +1,27 @@
-# tenferro migration (v0.8 to v0.9)
+# tenferro migration (v0.8 to v0.13)
 
-The root and standalone CUDA workspaces use the caller-owned tenferro Engine API. The root workspace selects the `native` CPU provider and remains independent of CUDA. The benchmark and CUDA workspaces maintain separate lockfiles; the locks are authoritative for each dependency graph.
+The root and standalone CUDA workspaces use the caller-owned tenferro Engine API. The root workspace compiles the tenferro CPU kernels for the dtypes it uses and remains independent of CUDA. The benchmark and CUDA workspaces maintain separate lockfiles; the locks are authoritative for each dependency graph.
+
+## v0.13 (issue #753)
+
+The root workspace, the standalone CUDA workspace (`gpu/mvmc-gpu-cuda`, `gpu/tenferro-ext`) and the standalone `benchmark/pfapack_compare` lock resolve tenferro 0.13.0 (all components). Every lock still resolves only `lru 0.18.5`.
+
+Features. tenferro 0.13 removed the `native` provider feature: faer (renamed `colmat`) is a non-optional dependency of tenferro-cpu and tenferro-linalg, and kernels are compiled per dtype (`dtype-*`). The root workspace enables `dtype-f64` and `dtype-c64` everywhere, plus `dtype-bool` (masks of `mvmc-gpu`'s `tenferro_native`) and `dtype-i32` (status output of the Pfaffian extension) on tenferro-cpu. A dtype that is left out has no kernel and fails at run time with `Unsupported`; it never falls back or casts. The optional `fused`, `nn` and `simd-math` features stay off, as nothing in mvmc-rs needs them. The CUDA workspace keeps tenferro-gpu's default features. pfapack's own `t4a-faer` git pin is a separate package from tenferro's `colmat` and is unchanged, so the C-order path's dependency graph does not move.
+
+API changes absorbed (no behavior change intended):
+
+| 0.9 | 0.13 |
+|---|---|
+| `tenferro_linalg::EagerSessionLinalgExt`, `triangular_solve(l, b, left, lower, transpose, unit)` | `tenferro_linalg::EagerLinalgOps`, `triangular_solve(l, b)` and `triangular_solve_with(l, b, &TriangularSolveOptions::default().op(MatOp::Transpose))` (defaults: left side, lower, non-unit) |
+| `EagerSession::dot_general_with_conj(a, b, cfg, false, true)` | `EagerSession::dot_general_with(a, b, cfg, &DotGeneralOptions::default().rhs(Conj::Yes))` |
+| `EagerTensor::to_tensor(engine)` then `host_data().to_vec()` | `EagerTensor::value()?.as_slice::<T>()?.to_vec()` (one copy) |
+| `TracedTensor::from_tensor_concrete_shape(t)` | `TraceContext::new().from_tensor_concrete_shape(t)` |
+| `tenferro_runtime::TensorSessionOpsExt` | `tenferro_runtime::CoreOps` (same method names and argument order for the ops used) |
+| `tenferro_einsum::TypedTensorEinsumExt` | `tenferro_einsum::EinsumOps` |
+
+Numerical check. CPU C-order outputs and RNG are unchanged (the C-order path does not use tenferro). For the opt-in tenferro SR stages, `TenferroSr::{assemble_s_g, gram_real, gram_complex, cholesky_solve}` were dumped as bit patterns under 0.9.0 and 0.13.0 for three shapes (active sizes 5, 39 and 3 with 7 samples): all 5403 values are identical. All workspace tests pass unchanged (`cargo nextest run --workspace --cargo-profile test-fast`: 1534 passed, 47 skipped), with no tolerance changed.
+
+Not verified: the CUDA workspace compiles (`cargo check --all-targets` in `gpu/mvmc-gpu-cuda`) but its tests need a GPU and were not run for this bump. The audit in #752 notes that tenferro's raw CUDA window changed after 0.9 (a launch no longer drains the stream; not re-checked against the 0.13.0 sources here), so the CUDA gate (`scripts/run_cuda_gate.sh`) must be run on a GPU host before the resident path is relied on.
 
 ## v0.9 (issue #644)
 

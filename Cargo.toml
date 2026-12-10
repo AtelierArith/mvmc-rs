@@ -43,13 +43,16 @@ num-complex = "0.4"
 ndarray = "0.16"
 rand_core = "0.6"
 pulp = { version = "0.22.2", default-features = false, features = ["std"] }
-tenferro-tensor = { version = "0.9.0", default-features = false }
-tenferro-cpu = { version = "0.9.0", default-features = false, features = ["native"] }
-tenferro-einsum = { version = "0.9.0", default-features = false, features = ["native"] }
-tenferro-ad = { version = "0.9.0", default-features = false, features = ["native"] }
-# SR pathfinder (#421): cholesky / triangular_solve using the native CPU provider;
-# `autodiff` is required for EagerTensorLinalgExt.
-tenferro-linalg = { version = "0.9.0", default-features = false, features = ["native", "autodiff"] }
+tenferro-tensor = { version = "0.13.0", default-features = false }
+# Dtypes actually used: f64 and Complex64 data, Bool masks (mvmc-gpu tenferro_native) and I32
+# status outputs (Pfaffian extension). tenferro compiles no kernel for a dtype left out.
+tenferro-cpu = { version = "0.13.0", default-features = false, features = ["dtype-f64", "dtype-c64", "dtype-bool", "dtype-i32"] }
+tenferro-einsum = { version = "0.13.0", default-features = false, features = ["dtype-f64", "dtype-c64"] }
+tenferro-ad = { version = "0.13.0", default-features = false, features = ["dtype-f64", "dtype-c64"] }
+# SR pathfinder (#421): cholesky / triangular_solve on the CPU engine (faer, as `colmat`, is a
+# non-optional dependency of tenferro-cpu/-linalg 0.13); `autodiff` is required for the eager
+# `EagerLinalgOps` session methods.
+tenferro-linalg = { version = "0.13.0", default-features = false, features = ["dtype-f64", "dtype-c64", "autodiff"] }
 
 # --- BLAS / LAPACK plumbing.
 #

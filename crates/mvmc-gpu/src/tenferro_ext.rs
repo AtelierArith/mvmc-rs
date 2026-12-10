@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use tenferro_cpu::CpuEngine;
 use tenferro_runtime::extension::apply;
-use tenferro_runtime::{EngineId, ExecutionEngine, GraphCompiler, Runtime, Tensor, TracedTensor};
+use tenferro_runtime::{EngineId, ExecutionEngine, GraphCompiler, Runtime, Tensor, TraceContext};
 
 pub use mvmc_core::tenferro_pfaffian::{cpu_extension_module, PfaffianInverseOp, FAMILY};
 
@@ -42,7 +42,9 @@ pub(crate) fn run<T: PfScalar>(
     // `compile_with_input_specs` takes one output only (no multi-output variant), so the
     // plane tensor is attached to the graph as a concrete leaf (one extra input copy).
     let tensor = T::make_tensor(vec![n, n, count, 1], planes.to_vec()).map_err(backend_err)?;
-    let input = TracedTensor::from_tensor_concrete_shape(tensor).map_err(backend_err)?;
+    let input = TraceContext::new()
+        .from_tensor_concrete_shape(tensor)
+        .map_err(backend_err)?;
     let outputs = apply(Arc::new(PfaffianInverseOp), &[&input]).map_err(backend_err)?;
     let mut compiler = GraphCompiler::new();
     let program = compiler

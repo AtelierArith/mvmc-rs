@@ -39,8 +39,8 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use tenferro_ad::{EagerRuntime, EagerTensor};
 use tenferro_cpu::CpuEngine;
-use tenferro_linalg::EagerSessionLinalgExt;
-use tenferro_tensor::{DotGeneralConfig, Tensor, TypedTensor};
+use tenferro_linalg::{EagerLinalgOps, MatOp, TriangularSolveOptions};
+use tenferro_tensor::{Conj, DotGeneralConfig, DotGeneralOptions, Tensor, TensorScalar};
 
 use crate::stage_backend::{centered, SrSg, StageError};
 
@@ -815,26 +815,18 @@ impl EagerTransfer {
         self.upload(Tensor::from_vec_col_major(shape, data).map_err(err)?)
     }
 
-    pub(crate) fn download(&self, t: &EagerTensor) -> Result<Tensor, StageError> {
-        let mut engine = self.engine.lock().map_err(err)?;
-        t.to_tensor(&mut ***engine).map_err(err)
+    /// Copy a host-resident result out of the eager runtime (one copy, read through the
+    /// retained value; the CPU engine produces compact host results).
+    pub(crate) fn download_vec<T: TensorScalar>(
+        &self,
+        t: &EagerTensor,
+    ) -> Result<Vec<T>, StageError> {
+        let value = t.value().map_err(err)?;
+        Ok(value.as_slice::<T>().map_err(err)?.to_vec())
     }
 
     pub(crate) fn download_f64(&self, t: &EagerTensor) -> Result<Vec<f64>, StageError> {
-        let host = self.download(t)?;
-        let typed = host
-            .into_typed::<f64>()
-            .map_err(|_| err("expected an F64 tensor"))?;
-        into_host_vec(typed)
-    }
-}
-
-/// Take the host vector out of a downloaded tensor, copying only when the tensor cannot
-/// hand its buffer over (a non-compact view).
-fn into_host_vec<T: Clone + 'static>(typed: TypedTensor<T>) -> Result<Vec<T>, StageError> {
-    match typed.into_host_vec() {
-        Ok(data) => Ok(data),
-        Err(failure) => Ok(failure.into_parts().0.host_data().map_err(err)?.to_vec()),
+        self.download_vec::<f64>(t)
     }
 }
 
@@ -891,10 +883,6 @@ impl TenferroSr {
 
     fn upload_real(&self, shape: Vec<usize>, data: Vec<f64>) -> Result<EagerTensor, StageError> {
         self.io.upload_real(shape, data)
-    }
-
-    fn download(&self, t: &EagerTensor) -> Result<Tensor, StageError> {
-        self.io.download(t)
     }
 
     fn download_f64(&self, t: &EagerTensor) -> Result<Vec<f64>, StageError> {
@@ -985,14 +973,11 @@ impl SrStages for TenferroSr {
         let host = Tensor::from_vec_col_major(vec![n, samples], store.to_vec()).map_err(err)?;
         let o = self.upload(host)?;
         // G[i,j] = sum_s O[i,s] conj(O[j,s]).
+        let conj_rhs = DotGeneralOptions::default().rhs(Conj::Yes);
         let gram = self
             .io
-            .run(|s| s.dot_general_with_conj(&o, &o, dot(1, 1), false, true))?;
-        let host = self.download(&gram)?;
-        let typed = host
-            .into_typed::<Complex64>()
-            .map_err(|_| err("expected a C64 tensor"))?;
-        into_host_vec(typed)
+            .run(|s| s.dot_general_with(&o, &o, dot(1, 1), &conj_rhs))?;
+        self.io.download_vec::<Complex64>(&gram)
     }
 
     fn assemble_s_g(
@@ -1057,8 +1042,9 @@ impl SrStages for TenferroSr {
             // S = L L^T with lower L; solve L y = b, then L^T x = y.
             let x = self.io.run(|s| {
                 let l = s.cholesky(&a)?;
-                let y = s.triangular_solve(&l, &b, true, true, false, false)?;
-                s.triangular_solve(&l, &y, true, true, true, false)
+                let y = s.triangular_solve(&l, &b)?;
+                let transposed = TriangularSolveOptions::default().op(MatOp::Transpose);
+                s.triangular_solve_with(&l, &y, &transposed)
             })?;
             self.download_f64(&x)
         };
