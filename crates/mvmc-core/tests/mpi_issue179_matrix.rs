@@ -450,23 +450,14 @@ mod mpi_matrix {
             if name == "o" && world.rank() != 0 {
                 continue;
             }
-            let mut actual = as_complex(&state, all_complex, name);
-            if name == "oo" && all_complex && cell.solver == "d1" {
-                // Rust's complex stored <OO> keeps the conjugate-transposed memory
-                // layout of C's ZGEMM('N','C') result; the real parts, the only
-                // part SR uses, agree (serial d0 and d1 trajectories are bit-identical).
-                actual.iter_mut().for_each(|v| *v = v.conj());
-            }
+            let actual = as_complex(&state, all_complex, name);
             compare_operand(cell, name, &actual, &c_operands[name], size)?;
         }
         if let Some(((state0, _), _)) = control {
             // Rust grouped stored <OO> equals Rust grouped direct <OO> (the C
             // value is wrong; vmccal.c:323-327).
             let direct = find(all, cell, "d0", cell.width).unwrap();
-            let mut a = as_complex(&state, all_complex, "oo");
-            if all_complex {
-                a.iter_mut().for_each(|v| *v = v.conj());
-            }
+            let a = as_complex(&state, all_complex, "oo");
             let b = as_complex(&state0, all_complex, "oo");
             let pairs: Vec<_> = a.iter().map(|x| (x.re, x.im)).collect();
             let reference: Vec<_> = b.iter().map(|x| (x.re, x.im)).collect();

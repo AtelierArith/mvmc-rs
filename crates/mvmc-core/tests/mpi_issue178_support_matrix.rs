@@ -359,8 +359,10 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
                 ("fsz-phys", "heisenberg_chain_fsz", true, 0, 0),
                 ("opttrans-opt", "hubbard_chain_dh_opttrans", false, 0, 0),
                 ("opttrans-phys", "hubbard_chain_dh_opttrans", true, 0, 0),
-                ("lanczos1-phys", "heisenberg_chain_real", true, 0, 1),
-                ("lanczos2-phys", "heisenberg_chain_real", true, 0, 2),
+                // Not the Heisenberg chain: its parameters give an exact eigenstate, so the
+                // Lanczos alpha is roundoff and the run may stop (#743).
+                ("lanczos1-phys", "hubbard_chain_real", true, 0, 1),
+                ("lanczos2-phys", "hubbard_chain_real", true, 0, 2),
             ]);
             if width == 1 {
                 positives.push((
@@ -377,6 +379,8 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
                 data.modpara.nsrcg = cg;
                 data.modpara.nsrcg_abort_on_fail = false; // short CG solves may hit their limit (NSRCGAbortOnFail 0)
                 data.modpara.lanczos_mode = lanczos;
+                // The support audit needs 32 samples (#743) and these runs have fewer: warn only.
+                data.modpara.lanczos_support_mode = 1;
                 let mut state = state(&data);
                 let mut rng = Sfmt19937Rng::new(11272 + group.seed_offset() as u32);
                 let out = local.join(format!("positive-{trial}-{width}-{case}"));

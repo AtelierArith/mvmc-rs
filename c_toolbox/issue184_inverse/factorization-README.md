@@ -118,9 +118,8 @@ Exact ordinary crate command, independently executed with each feature flag:
 
 ```sh
 cargo nextest run -p pfapack --cargo-profile test-fast --locked --no-fail-fast --retries 0
-# Separately add --features simd-backend, --features blas-backend,
-# or --features 'simd-backend blas-backend'.
-cargo clippy -p pfapack --all-targets --features 'simd-backend blas-backend' --locked -- -D warnings
+# Separately add --features blas-backend.
+cargo clippy -p pfapack --all-targets --features blas-backend --locked -- -D warnings
 ```
 
 | Feature | Run UUID | Terminal result |

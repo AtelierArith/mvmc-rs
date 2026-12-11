@@ -383,7 +383,8 @@ Removed elsewhere:
 - `pfapack` `simd-backend` (and `pulp`): an opt-in complex rank-2 update that no production build
   enabled and that its own comment described as slower at mVMC sizes;
 - the headerless Julia-style parsers (`parse_*_def`, `parse_*_content` for Coulomb, Exchange,
-  Hund, LocSpin, PairHop and Trans). The C-definition readers are the only parsers of those files;
+  Hund, LocSpin, PairHop and Trans). The C-definition readers are the only parsers of those files. This and the next item
+  retire #184 audit rows (M0229-M0253, M0587, A093, A201);
 - `parallel_scalar`, `parameter_diagnostics` and other functions without a production caller;
 - the uncompiled `gpu/tenferro-ext/upstream/` sources, and developer scripts that compared with
   Julia CPU outputs.

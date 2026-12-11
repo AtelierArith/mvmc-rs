@@ -19,7 +19,8 @@ set -uo pipefail
 out=${1:?new scratch directory for gate outputs}
 [[ ! -e $out ]] || { echo "refusing to reuse $out" >&2; exit 2; }
 mkdir -p "$out"
-export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
 profile=test-fast
 min_cells=${MVMC_MIN_MPI_GATE_CELLS:-85}
 # Cargo names each test binary on stderr; its path inside the target directory is not stable.
