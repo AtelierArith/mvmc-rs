@@ -356,12 +356,10 @@ pub fn finalize_oo_store_real(
     }
     let active =
         &sr_opt_o_store[options.sample_start * n..(options.sample_start + sample_size) * n];
-    // The Gram product runs on the tenferro SR backend (issues #421, #775).
-    let mut backend = crate::stage_backend::acquire();
-    backend
-        .sr()
+    // The Gram product runs on the tenferro SR stage (issues #421, #775).
+    crate::sr::tenferro::shared()
         .gram_real(active, n, sample_size, &mut sr_opt_oo[..n * n])
-        .expect("SR Gram backend failed");
+        .expect("SR Gram failed");
 }
 
 /// Complex `calculate_oo_store!` mirror (stores `sqrt(w) * O`).
@@ -431,11 +429,9 @@ pub fn finalize_oo_store(
         return;
     }
 
-    // Sample order of the Gram sum: see the module docs of `sr::backend` (`dot_general` may
+    // Sample order of the Gram sum: see the module docs of `sr::tenferro` (`dot_general` may
     // reassociate C's sequential per-entry sum).
-    let mut backend = crate::stage_backend::acquire();
-    let gram = backend
-        .sr()
+    let gram = crate::sr::tenferro::shared()
         .gram_complex(
             &sr_opt_o_store
                 [options.sample_start * size_2..(options.sample_start + sample_size) * size_2],

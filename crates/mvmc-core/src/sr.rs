@@ -3,16 +3,16 @@
 //! Port target: `MVMCOptimizers.jl/src/stochastic_opt.jl`.
 //!
 //! The direct solver factors S with tenferro's Cholesky and solves with two triangular
-//! solves (`backend::TenferroSr::cholesky_solve`), keeping C's DPOSV contract: a failed
+//! solves (`tenferro::TenferroSr::cholesky_solve`), keeping C's DPOSV contract: a failed
 //! factorization reports LAPACK's INFO and never substitutes. Diagonal stabilization is
 //! applied during matrix construction, before factorisation.
 
 #![allow(clippy::needless_range_loop)]
 
 pub mod accumulator;
-pub mod backend;
 pub mod cg;
 pub mod observer;
+pub mod tenferro;
 
 use mvmc_expert_parsers::utils::parameter_init::n_slater;
 use mvmc_expert_parsers::ExpertModeData;
@@ -90,29 +90,24 @@ pub fn stochastic_opt_real_with_sr_info_timed<const TIMED: bool>(
         timer.start(56);
         let mut s = vec![0.0_f64; n_smat * n_smat];
         let mut g = vec![0.0_f64; n_smat];
-        // One backend handle per SR solve (issue #421): C order by default.
-        let mut backend = crate::stage_backend::acquire();
-        backend
-            .sr()
-            .assemble_s_g(
-                &crate::sr::backend::SrAssembleInput {
-                    oo: crate::sr::backend::RealView::Real(&state.sr_opt.sr_opt_oo_real),
-                    ho: crate::sr::backend::RealView::Real(&state.sr_opt.sr_opt_ho_real),
-                    map: &smat_to_para_idx,
-                    ld: sr_opt_size,
-                    offset: 1,
-                    sta_del: data.modpara.dsr_opt_sta_del,
-                    step_dt: data.modpara.dsr_opt_step_dt,
-                },
-                &mut s,
-                &mut g,
-            )
-            .expect("SR S/g assembly backend failed");
+        tenferro::assemble_s_g(
+            &tenferro::SrAssembleInput {
+                oo: tenferro::RealView::Real(&state.sr_opt.sr_opt_oo_real),
+                ho: tenferro::RealView::Real(&state.sr_opt.sr_opt_ho_real),
+                map: &smat_to_para_idx,
+                ld: sr_opt_size,
+                offset: 1,
+                sta_del: data.modpara.dsr_opt_sta_del,
+                step_dt: data.modpara.dsr_opt_step_dt,
+            },
+            &mut s,
+            &mut g,
+        );
         timer.stop(56);
         timer.start(57);
         let observation =
             observer::before_solve(data, &s, &g, &smat_to_para_idx, observer::DirectMode::Real);
-        let result = backend.sr().cholesky_solve(&mut s, &mut g, n_smat);
+        let result = tenferro::shared().cholesky_solve(&s, &mut g, n_smat);
         observer::after_solve(observation, &g, &result);
         timer.stop(57);
         timer.stop(51);
@@ -217,23 +212,19 @@ pub fn stochastic_opt_complex_with_sr_info_timed<const TIMED: bool>(
     timer.start(56);
     let mut s = vec![0.0_f64; n_smat * n_smat];
     let mut g = vec![0.0_f64; n_smat];
-    let mut backend = crate::stage_backend::acquire();
-    backend
-        .sr()
-        .assemble_s_g(
-            &crate::sr::backend::SrAssembleInput {
-                oo: crate::sr::backend::RealView::ReOfComplex(&state.sr_opt.sr_opt_oo),
-                ho: crate::sr::backend::RealView::ReOfComplex(&state.sr_opt.sr_opt_ho),
-                map: &smat_to_para_idx,
-                ld: lda_oo,
-                offset: 2,
-                sta_del: data.modpara.dsr_opt_sta_del,
-                step_dt: data.modpara.dsr_opt_step_dt,
-            },
-            &mut s,
-            &mut g,
-        )
-        .expect("SR S/g assembly backend failed");
+    tenferro::assemble_s_g(
+        &tenferro::SrAssembleInput {
+            oo: tenferro::RealView::ReOfComplex(&state.sr_opt.sr_opt_oo),
+            ho: tenferro::RealView::ReOfComplex(&state.sr_opt.sr_opt_ho),
+            map: &smat_to_para_idx,
+            ld: lda_oo,
+            offset: 2,
+            sta_del: data.modpara.dsr_opt_sta_del,
+            step_dt: data.modpara.dsr_opt_step_dt,
+        },
+        &mut s,
+        &mut g,
+    );
 
     timer.stop(56);
     timer.start(57);
@@ -244,7 +235,7 @@ pub fn stochastic_opt_complex_with_sr_info_timed<const TIMED: bool>(
         &smat_to_para_idx,
         observer::DirectMode::Complex,
     );
-    let result = backend.sr().cholesky_solve(&mut s, &mut g, n_smat);
+    let result = tenferro::shared().cholesky_solve(&s, &mut g, n_smat);
     observer::after_solve(observation, &g, &result);
     timer.stop(57);
     timer.stop(51);
@@ -732,12 +723,9 @@ mod tests {
     #[test]
     fn cholesky_solve_matches_direct_inverse() {
         // Symmetric positive-definite 2x2 matrix.
-        let mut s = vec![4.0, 1.0, 1.0, 3.0]; // column-major
+        let s = vec![4.0, 1.0, 1.0, 3.0]; // column-major
         let mut b = vec![5.0, 6.0];
-        crate::stage_backend::acquire()
-            .sr()
-            .cholesky_solve(&mut s, &mut b, 2)
-            .unwrap();
+        tenferro::shared().cholesky_solve(&s, &mut b, 2).unwrap();
         // A * x = [4 1; 1 3] * x = [5; 6] -> x = [9/11; 19/11].
         assert!((b[0] - 9.0 / 11.0).abs() < 1e-12);
         assert!((b[1] - 19.0 / 11.0).abs() < 1e-12);
@@ -747,12 +735,10 @@ mod tests {
     fn non_positive_definite_factorization_preserves_nonzero_rhs() {
         // diag(1,-1): the second leading principal minor is not positive.
         // Independent DPOSV contract: INFO=2, with no substitution of b.
-        let mut matrix = [1.0, 0.0, 0.0, -1.0];
+        let matrix = [1.0, 0.0, 0.0, -1.0];
         let mut rhs = [3.25_f64, -7.5_f64];
         let before = rhs.map(f64::to_bits);
-        let result = crate::stage_backend::acquire()
-            .sr()
-            .cholesky_solve(&mut matrix, &mut rhs, 2);
+        let result = tenferro::shared().cholesky_solve(&matrix, &mut rhs, 2);
         assert_eq!(result, Err(()));
         assert_eq!(rhs.map(f64::to_bits), before);
     }

@@ -1,6 +1,5 @@
 //! #586: independent batched planes retain scalar arithmetic and status ordering.
-use mvmc_core::stage_backend::{PfInvBatch, PfaffianStages, PlaneOutcome};
-use mvmc_core::tenferro_pfaffian::TenferroPfaffian;
+use mvmc_core::batched_pfaffian::{pfaffian_inverse_in_place, PlaneOutcome};
 use mvmc_core::threading;
 use std::process::Command;
 
@@ -60,82 +59,58 @@ fn c_order_plane_child() {
     input[3 * N * N..4 * N * N].fill(f64::NAN);
     threading::install(|| {
         let observer = threading::start_observation();
-        for in_place in [false, true] {
-            let output = if in_place {
-                let mut inv = input.clone();
-                let out = TenferroPfaffian::default()
-                    .pfaffian_inverse_batch_in_place(&mut inv, N, PLANES)
-                    .unwrap()
-                    .expect("the PfaPack stage supports caller-owned storage");
-                PfInvBatch {
-                    pf: out.pf,
-                    inv,
-                    outcome: out.outcome,
-                }
-            } else {
-                TenferroPfaffian::default()
-                    .pfaffian_inverse_batch(&input, N, PLANES)
-                    .unwrap()
-            };
-            assert_eq!(output.pf.len(), PLANES);
-            assert_eq!(output.inv.len(), input.len());
-            assert_eq!(output.outcome.len(), PLANES);
-            for (plane, &pf) in expected_pf.iter().enumerate() {
-                if plane == 3 {
-                    assert_eq!(output.outcome[plane], PlaneOutcome::NonFinite);
-                    assert!(!output.pf[plane].is_finite());
-                    continue;
-                }
-                assert_eq!(
-                    output.outcome[plane],
-                    if plane == 1 || plane == 5 {
-                        PlaneOutcome::ZeroPivot { row: N - 1 }
-                    } else {
-                        PlaneOutcome::Ok
-                    },
-                    "plane {plane}"
-                );
-                // Four-dimensional dense input: a small, explicit
-                // roundoff envelope for products, divisions and permutations.
-                numerical::assert_values_close(
-                    [output.pf[plane]],
-                    [pf],
-                    128.0 * f64::EPSILON,
-                    128.0 * f64::EPSILON,
-                    "analytic dense Pfaffian",
-                );
-                let range = plane * N * N..(plane + 1) * N * N;
-                numerical::assert_values_close(
-                    output.inv[range.clone()].iter().copied(),
-                    expected_inverse[range].iter().copied(),
-                    128.0 * f64::EPSILON,
-                    128.0 * f64::EPSILON,
-                    "analytic dense inverse / failed-plane zero fill",
-                );
+        let mut inverse = input.clone();
+        let output = pfaffian_inverse_in_place(&mut inverse, N, PLANES);
+        assert_eq!(output.pf.len(), PLANES);
+        assert_eq!(output.outcome.len(), PLANES);
+        for (plane, &pf) in expected_pf.iter().enumerate() {
+            if plane == 3 {
+                assert_eq!(output.outcome[plane], PlaneOutcome::NonFinite);
+                assert!(!output.pf[plane].is_finite());
+                continue;
             }
+            assert_eq!(
+                output.outcome[plane],
+                if plane == 1 || plane == 5 {
+                    PlaneOutcome::ZeroPivot { row: N - 1 }
+                } else {
+                    PlaneOutcome::Ok
+                },
+                "plane {plane}"
+            );
+            // Four-dimensional dense input: a small, explicit
+            // roundoff envelope for products, divisions and permutations.
+            numerical::assert_values_close(
+                [output.pf[plane]],
+                [pf],
+                128.0 * f64::EPSILON,
+                128.0 * f64::EPSILON,
+                "analytic dense Pfaffian",
+            );
+            let range = plane * N * N..(plane + 1) * N * N;
+            numerical::assert_values_close(
+                inverse[range.clone()].iter().copied(),
+                expected_inverse[range].iter().copied(),
+                128.0 * f64::EPSILON,
+                128.0 * f64::EPSILON,
+                "analytic dense inverse / failed-plane zero fill",
+            );
         }
         let observed = observer.finish();
         if threading::inner_thread_config().threads > 1 {
-            assert!(observed.parallel_calls >= 2, "{observed:?}");
-            assert_eq!(observed.parallel_qp_items, 2 * PLANES);
+            assert!(observed.parallel_calls >= 1, "{observed:?}");
+            assert_eq!(observed.parallel_qp_items, PLANES);
             assert!(observed.distinct_workers >= 2, "{observed:?}");
         } else {
             assert_eq!(observed.parallel_calls, 0);
-            assert_eq!(observed.serial_qp_items, 2 * PLANES);
+            assert_eq!(observed.serial_qp_items, PLANES);
         }
-        check_plane_preparation();
+        check_stage_a();
         check_scratch_reuse_across_sizes_and_failures();
-        let mut stage = TenferroPfaffian::default();
-        let empty = stage.pfaffian_inverse_batch(&[], N, 0).unwrap();
-        assert!(empty.pf.is_empty() && empty.inv.is_empty() && empty.outcome.is_empty());
-        assert!(stage
-            .pfaffian_inverse_batch(&input[..input.len() - 1], N, PLANES)
-            .is_err());
     });
 }
 
 fn check_scratch_reuse_across_sizes_and_failures() {
-    let mut stage = TenferroPfaffian::default();
     for (turn, n) in [6, 2, 8, 4, 6].into_iter().enumerate() {
         let valid = turn % 3;
         let nonfinite = (turn + 1) % 3;
@@ -175,7 +150,7 @@ fn check_scratch_reuse_across_sizes_and_failures() {
             }
         }
         input[nonfinite * n * n..(nonfinite + 1) * n * n].fill(f64::NAN);
-        let result = stage.pfaffian_inverse_batch(&input, n, 3).unwrap();
+        let result = pfaffian_inverse_in_place(&mut input, n, 3);
         assert_eq!(result.outcome[valid], PlaneOutcome::Ok);
         assert_eq!(result.outcome[nonfinite], PlaneOutcome::NonFinite);
         assert_eq!(
@@ -190,9 +165,7 @@ fn check_scratch_reuse_across_sizes_and_failures() {
             "analytic congruence Pfaffian after scratch resize/failure",
         );
         numerical::assert_values_close(
-            result.inv[valid * n * n..(valid + 1) * n * n]
-                .iter()
-                .copied(),
+            input[valid * n * n..(valid + 1) * n * n].iter().copied(),
             inverse.iter().copied(),
             128.0 * f64::EPSILON,
             128.0 * f64::EPSILON,
@@ -201,34 +174,10 @@ fn check_scratch_reuse_across_sizes_and_failures() {
     }
 }
 
-#[derive(Default)]
-struct RecordingPlanes {
-    input: Vec<f64>,
-}
-impl PfaffianStages for RecordingPlanes {
-    fn label(&self) -> String {
-        "record-input-only".into()
-    }
-    fn provider(&self) -> String {
-        "layout test double, not a numerical oracle".into()
-    }
-    fn pfaffian_inverse_batch(
-        &mut self,
-        input: &[f64],
-        _n: usize,
-        planes: usize,
-    ) -> Result<mvmc_core::stage_backend::PfInvBatch, mvmc_core::stage_backend::StageError> {
-        self.input = input.to_vec();
-        Ok(mvmc_core::stage_backend::PfInvBatch {
-            pf: (1..=planes).map(|value| value as f64).collect(),
-            inv: vec![1.0; input.len()],
-            outcome: vec![PlaneOutcome::Ok; planes],
-        })
-    }
-}
-
-fn check_plane_preparation() {
+/// Stage A publishes each active slot and leaves skipped and invalid slots untouched.
+fn check_stage_a() {
     use mvmc_core::measurement_batch::{stage_a_pfaffian, MeasurementBatchWorkspace, SlotStatus};
+    use mvmc_core::state::{InvMColMajor, ThreadedPfaPackWorkspace};
     use mvmc_core::SlaterElmFlat;
     let mut slater = SlaterElmFlat::<f64>::zeros(3, 4);
     for qp in 0..3 {
@@ -253,36 +202,10 @@ fn check_plane_preparation() {
     batch.real[2].pf.fill(99.0);
     batch.real[1].inv.as_mut_slice().fill(77.0);
     batch.real[2].inv.as_mut_slice().fill(99.0);
-    let mut recorder = RecordingPlanes::default();
     let observer = threading::start_observation();
     // Deliberately non-contiguous and reversed active slots.
-    stage_a_pfaffian(&mut recorder, &slater, &mut batch, &[3, 2, 0], 4, 2, 3).unwrap();
+    stage_a_pfaffian(&slater, &mut batch, &[3, 2, 0], 4, 2, 3);
     let observed = observer.finish();
-    // Independently enumerated column-major source submatrices, before the
-    // adapter's inverse sign flip. Each subsequent QP adds 100 in magnitude.
-    let first: [f64; 16] = [
-        0.0, 114.0, -135.0, -137.0, -114.0, 0.0, -115.0, -117.0, 135.0, 115.0, 0.0, -147.0, 137.0,
-        117.0, 147.0, 0.0,
-    ];
-    let last: [f64; 16] = [
-        0.0, -103.0, -106.0, -108.0, 103.0, 0.0, -126.0, -128.0, 106.0, 126.0, 0.0, -158.0, 108.0,
-        128.0, 158.0, 0.0,
-    ];
-    let mut expected = Vec::new();
-    for base in [Some(first), None, Some(last)] {
-        for qp in 0..3 {
-            expected.extend(base.unwrap_or([0.0; 16]).map(|value| {
-                value + value.signum() * if value == 0.0 { 0.0 } else { 100.0 * qp as f64 }
-            }));
-        }
-    }
-    numerical::assert_values_close(
-        recorder.input,
-        expected,
-        128.0 * f64::EPSILON,
-        128.0 * f64::EPSILON,
-        "sample/QP order and invalid-plane zero fill",
-    );
     assert_eq!(
         batch.status,
         vec![
@@ -292,19 +215,38 @@ fn check_plane_preparation() {
             SlotStatus::Ready
         ]
     );
-    for (slot, expected) in [
-        (0, [7.0, 8.0, 9.0]),
-        (1, [77.0; 3]),
-        (2, [99.0; 3]),
-        (3, [1.0, 2.0, 3.0]),
-    ] {
-        numerical::assert_values_close(
-            batch.real[slot].pf.iter().copied(),
-            expected,
-            128.0 * f64::EPSILON,
-            128.0 * f64::EPSILON,
-            "slot publication",
-        );
+    // Both run the same scalar PfaPack sequence; the bound allows its roundoff only.
+    let pool = ThreadedPfaPackWorkspace::new(4, 1);
+    for slot in [0, 3] {
+        let mut inv = InvMColMajor::<f64>::zeros(3, 2);
+        let mut pf = vec![0.0; 3];
+        mvmc_core::calc_m_all_real(
+            batch.ele_idx(slot, 4),
+            &slater,
+            &mut inv,
+            &mut pf,
+            0,
+            3,
+            4,
+            2,
+            &pool,
+        )
+        .unwrap();
+        for (label, actual, expected) in [
+            ("Pfaffians", &batch.real[slot].pf[..], &pf[..]),
+            ("inverses", batch.real[slot].inv.as_slice(), inv.as_slice()),
+        ] {
+            numerical::assert_values_close(
+                actual.iter().copied(),
+                expected.iter().copied(),
+                128.0 * f64::EPSILON,
+                128.0 * f64::EPSILON,
+                label,
+            );
+        }
+    }
+    for (slot, value) in [(1, 77.0), (2, 99.0)] {
+        assert!(batch.real[slot].pf.iter().all(|&pf| pf == value));
     }
     for (slot, value) in [(1, 77.0), (2, 99.0)] {
         let actual = batch.real[slot].inv.as_slice();

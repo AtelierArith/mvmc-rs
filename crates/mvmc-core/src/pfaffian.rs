@@ -31,7 +31,7 @@
 //! See `matrix.c:285-387` for the C reference the upstream Julia port
 //! traces back to.
 //!
-//! The real, non-FSZ measurement builds its tables in `tenferro_pfaffian`, a batched copy of the
+//! The real, non-FSZ measurement builds its tables in `batched_pfaffian`, a batched copy of the
 //! same PfaPack sequence (#785); the sampler, Lanczos and the complex/FSZ measurement use
 //! this module.
 

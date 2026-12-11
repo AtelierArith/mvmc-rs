@@ -13,8 +13,8 @@
 
 #![warn(missing_docs)]
 
-pub mod accel_validation;
 pub mod average;
+pub mod batched_pfaffian;
 mod c_complex;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod c_complex_gnu;
@@ -24,15 +24,12 @@ pub mod counter;
 mod cpu_affinity;
 #[cfg(any(test, all(feature = "mpi", target_os = "linux")))]
 mod cpu_placement;
-pub mod engine_resource;
 pub mod initial_params;
 pub mod io;
 pub mod lanczos;
-pub mod measurement_backend;
 pub mod measurement_batch;
 #[cfg(feature = "mpi")]
 pub mod mpi;
-pub mod multichain;
 pub mod multidef;
 pub use pfapack::julia_complex;
 pub mod observables;
@@ -52,15 +49,14 @@ pub use serial_blas::initialize as initialize_serial_blas;
 mod slater_derivative;
 pub mod slater_update;
 pub mod sr;
-pub mod stage_backend;
 pub mod state;
 pub mod sync;
-pub mod tenferro_pfaffian;
+mod tenferro_engine;
+pub mod tenferro_measurement;
 pub mod threading;
 pub mod validation;
 
 pub use initial_params::{read_initial_def, read_opt_para_file};
-pub use measurement_backend::TenferroMeasurement;
 pub use mvmc_expert_parsers::ExpertModeData;
 pub use parameters::{
     get_parameter_value, pack_parameters, set_parameter_value, unpack_parameters,
@@ -90,6 +86,8 @@ pub use state::{
     PhysicalQuantities, SROptData, SamplingWorkspace, SlaterElmFlat, SlaterMatrixData,
     ThreadedPfaPackWorkspace, VmcOptimizationState,
 };
+pub use tenferro_engine::StageError;
+pub use tenferro_measurement::TenferroMeasurement;
 #[cfg(test)]
 #[path = "../../../tests/support/c_general_fsz.rs"]
 mod c_general_fsz;
@@ -99,3 +97,8 @@ mod historical_orbital_model;
 #[cfg(test)]
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
+#[cfg(test)]
+extern crate self as mvmc_core;
+#[cfg(test)]
+#[path = "../tests/support/thread_reducer.rs"]
+mod thread_reducer;

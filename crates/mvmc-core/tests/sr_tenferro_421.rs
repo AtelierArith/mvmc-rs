@@ -7,13 +7,11 @@
 //!   `gamma_k * sum |terms|` with `gamma_k = k eps / (1 - k eps)` (Higham, Lemma 3.1); two
 //!   implementations that both obey it differ by at most `2 gamma_k * sum |terms|`. The complex
 //!   Gram uses `k + 3` because each complex product adds up to three roundings.
-//! * S and g assembly is elementwise: the same IEEE operation sequence as C, so the bound is
-//!   two roundings per entry.
 //! * Cholesky solve: both are backward stable, so the relative solution difference is at most
 //!   `2 c n eps kappa(S)` with `c = 8`; kappa is bounded from the construction of S.
 //!   An independent residual check against the tenferro solution also runs.
 //!
-//! The sample order of the complex Gram product is documented in `sr::backend`.
+//! The sample order of the complex Gram product is documented in `sr::tenferro`.
 
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
@@ -21,8 +19,8 @@ mod numerical_comparison;
 #[path = "support/c_order_sr.rs"]
 mod c_order_sr;
 
-use c_order_sr::COrderSr;
-use mvmc_core::sr::backend::{CgSamples, RealView, SrAssembleInput, SrStages, TenferroSr};
+use c_order_sr::{c_order_cholesky_solve, c_order_gram_complex, c_order_gram_real, COrderSr};
+use mvmc_core::sr::tenferro::{CgSamples, TenferroSr};
 use num_complex::Complex64;
 
 const EPS: f64 = f64::EPSILON;
@@ -45,7 +43,7 @@ fn gamma(k: usize) -> f64 {
 }
 
 fn tenferro() -> TenferroSr {
-    TenferroSr::new_cpu()
+    TenferroSr::new()
 }
 
 #[test]
@@ -54,9 +52,7 @@ fn real_gram_matches_c_order_within_dot_product_bound() {
         let store = random(n * samples, 17 + n as u64);
         let mut expected = vec![0.0; n * n];
         let mut actual = vec![0.0; n * n];
-        COrderSr::default()
-            .gram_real(&store, n, samples, &mut expected)
-            .unwrap();
+        c_order_gram_real(&store, n, samples, &mut expected);
         tenferro()
             .gram_real(&store, n, samples, &mut actual)
             .unwrap();
@@ -88,9 +84,7 @@ fn complex_gram_matches_sequential_c_order_within_dot_product_bound() {
             .zip(&im)
             .map(|(&a, &b)| Complex64::new(a, b))
             .collect();
-        let expected = COrderSr::default()
-            .gram_complex(&store, n, samples)
-            .unwrap();
+        let expected = c_order_gram_complex(&store, n, samples);
         let actual = tenferro().gram_complex(&store, n, samples).unwrap();
         for j in 0..n {
             for i in 0..n {
@@ -104,89 +98,6 @@ fn complex_gram_matches_sequential_c_order_within_dot_product_bound() {
             }
         }
     }
-}
-
-fn assemble(
-    backend: &mut dyn SrStages,
-    oo: RealView<'_>,
-    ho: RealView<'_>,
-    map: &[usize],
-    ld: usize,
-    offset: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    let n = map.len();
-    let (mut s, mut g) = (vec![0.0; n * n], vec![0.0; n]);
-    backend
-        .assemble_s_g(
-            &SrAssembleInput {
-                oo,
-                ho,
-                map,
-                ld,
-                offset,
-                sta_del: 0.02,
-                step_dt: 0.05,
-            },
-            &mut s,
-            &mut g,
-        )
-        .unwrap();
-    (s, g)
-}
-
-#[test]
-fn s_and_g_assembly_matches_c_order_for_real_and_complex_layouts() {
-    let size = 14; // 1 + NPara
-    let map = [0usize, 2, 3, 7, 11];
-    let oo = random(size * size, 5);
-    let ho = random(size, 6);
-    let (s0, g0) = assemble(
-        &mut COrderSr::default(),
-        RealView::Real(&oo),
-        RealView::Real(&ho),
-        &map,
-        size,
-        1,
-    );
-    let (s1, g1) = assemble(
-        &mut tenferro(),
-        RealView::Real(&oo),
-        RealView::Real(&ho),
-        &map,
-        size,
-        1,
-    );
-    // Same IEEE operations in the same order; at most two roundings per entry.
-    let bound = 2.0 * EPS;
-    numerical_comparison::assert_values_close(s1, s0, 0.0, bound, "real S");
-    numerical_comparison::assert_values_close(g1, g0, 0.0, bound, "real g");
-
-    let co: Vec<Complex64> = random(4 * size * size, 8)
-        .chunks(2)
-        .map(|c| Complex64::new(c[0], c[1]))
-        .collect();
-    let ch: Vec<Complex64> = random(4 * size, 9)
-        .chunks(2)
-        .map(|c| Complex64::new(c[0], c[1]))
-        .collect();
-    let (s0, g0) = assemble(
-        &mut COrderSr::default(),
-        RealView::ReOfComplex(&co),
-        RealView::ReOfComplex(&ch),
-        &map,
-        2 * size,
-        2,
-    );
-    let (s1, g1) = assemble(
-        &mut tenferro(),
-        RealView::ReOfComplex(&co),
-        RealView::ReOfComplex(&ch),
-        &map,
-        2 * size,
-        2,
-    );
-    numerical_comparison::assert_values_close(s1, s0, 0.0, bound, "complex-layout S");
-    numerical_comparison::assert_values_close(g1, g0, 0.0, bound, "complex-layout g");
 }
 
 /// `S = A^T A + shift I` (column-major) and a bound on its condition number.
@@ -210,11 +121,9 @@ fn cholesky_solve_matches_c_order_and_has_small_residual() {
         let (s, kappa) = spd(n, shift);
         let rhs = random(n, 77);
         let (mut s0, mut x0) = (s.clone(), rhs.clone());
-        COrderSr::default()
-            .cholesky_solve(&mut s0, &mut x0, n)
-            .unwrap();
-        let (mut s1, mut x1) = (s.clone(), rhs.clone());
-        tenferro().cholesky_solve(&mut s1, &mut x1, n).unwrap();
+        c_order_cholesky_solve(&mut s0, &mut x0, n).unwrap();
+        let mut x1 = rhs.clone();
+        tenferro().cholesky_solve(&s, &mut x1, n).unwrap();
         let norm = x0.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let bound = 2.0 * 8.0 * n as f64 * EPS * kappa * norm;
         for i in 0..n {
@@ -237,12 +146,10 @@ fn cholesky_solve_matches_c_order_and_has_small_residual() {
 #[test]
 fn non_positive_definite_fails_like_c_order() {
     let n = 3;
-    let mut s = vec![1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0]; // eigenvalue -1
+    let s = vec![1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0]; // eigenvalue -1
     let mut x = vec![1.0, 1.0, 1.0];
-    assert!(COrderSr::default()
-        .cholesky_solve(&mut s.clone(), &mut x.clone(), n)
-        .is_err());
-    assert!(tenferro().cholesky_solve(&mut s, &mut x, n).is_err());
+    assert!(c_order_cholesky_solve(&mut s.clone(), &mut x.clone(), n).is_err());
+    assert!(tenferro().cholesky_solve(&s, &mut x, n).is_err());
 }
 
 #[test]
@@ -250,13 +157,10 @@ fn singular_cholesky_is_reported_instead_of_returning_a_solution() {
     for matrix in [[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]] {
         let mut reference_matrix = matrix;
         let mut reference_rhs = [1.0, 1.0];
-        let mut tenferro_matrix = matrix;
         let mut tenferro_rhs = [1.0, 1.0];
-        assert!(COrderSr::default()
-            .cholesky_solve(&mut reference_matrix, &mut reference_rhs, 2)
-            .is_err());
+        assert!(c_order_cholesky_solve(&mut reference_matrix, &mut reference_rhs, 2).is_err());
         assert!(tenferro()
-            .cholesky_solve(&mut tenferro_matrix, &mut tenferro_rhs, 2)
+            .cholesky_solve(&matrix, &mut tenferro_rhs, 2)
             .is_err());
     }
 }
@@ -278,9 +182,7 @@ fn cg_case(complex: bool) {
         version,
     };
     let mut expected = vec![0.0; n];
-    COrderSr::default()
-        .cg_local_product(&samples_view(1), &x, &mut expected)
-        .unwrap();
+    COrderSr::default().cg_local_product(&samples_view(1), &x, &mut expected);
     let mut backend = tenferro();
     let mut actual = vec![0.0; n];
     backend
@@ -335,7 +237,6 @@ fn cg_product_matches_c_order_and_caches_constant_operand() {
 
 // ---- the captured CG system of a short optimization run ----------------------------------
 
-use mvmc_core::stage_backend::tenferro_stats;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
@@ -453,9 +354,13 @@ fn cg_difference_is_within_the_conditioning_spread() {
         if production {
             op.solve(&grad, 1.0 / 60.0, 0.02, 1e-10, n).solution
         } else {
-            op.solve_with_stages(
+            let mut c_order = COrderSr::default();
+            op.solve_with_product(
                 mvmc_core::sr::cg::CgVariant::Plain,
-                &mut COrderSr::default(),
+                &mut |m, x, z| {
+                    c_order.cg_local_product(m, x, z);
+                    Ok(())
+                },
                 &grad,
                 1.0 / 60.0,
                 0.02,
@@ -486,10 +391,6 @@ fn cg_difference_is_within_the_conditioning_spread() {
         .map(|(noise, seed)| relative(&solve(false, noise, seed), &base))
         .fold(0.0_f64, f64::max);
     let backend_difference = relative(&solve(true, 0.0, 1), &base);
-    assert!(
-        tenferro_stats().is_some(),
-        "the production solve never used tenferro"
-    );
     assert!(
         spread > 1e-6,
         "fixture must be ill conditioned enough to need this argument (spread {spread:e})"

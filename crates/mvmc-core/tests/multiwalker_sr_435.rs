@@ -20,11 +20,133 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mvmc_core::multichain::{
-    run_para_opt_multichain, ParaOptMultiChainConfig, ParaOptWalker, ThreadComm, ThreadReducer,
-};
-use mvmc_core::{InitialDef, Reducer, RunConfig, VmcOptimizationState};
+#[path = "support/thread_reducer.rs"]
+mod thread_reducer;
+
+use mvmc_core::run::run_para_opt_from_namelist_observed;
+use mvmc_core::{InitialDef, Reducer, RunConfig, RunSummary, VmcOptimizationState};
 use num_complex::Complex64;
+use sfmt19937::Sfmt19937Rng;
+use thread_reducer::{ThreadComm, ThreadReducer};
+
+/// Configuration of a multi-walker optimization.
+#[derive(Debug, Clone)]
+struct ParaOptMultiChainConfig {
+    /// `namelist.def` (shared by all walkers).
+    namelist: PathBuf,
+    /// Optimization run configuration (steps, mode, seed override, output directory, ...).
+    /// Only walker 0 (the output root) writes the output files.
+    run: RunConfig,
+    /// Group index of the first walker; walker `w` uses the seed offset `group_base + w`.
+    group_base: usize,
+    /// Number of walkers `W >= 1`.
+    walkers: usize,
+}
+
+/// Outcome of one walker of a multi-walker optimization.
+#[derive(Debug)]
+struct ParaOptWalker {
+    /// Walker index (MPI rank in the equivalent ungrouped C run).
+    walker: usize,
+    /// Run summary. Only walker 0 (the output root) reads the output files back; the other
+    /// walkers return metadata with empty rows and `final_energy_per_site = NaN`, as the
+    /// non-output ranks of the Julia/MPI run.
+    summary: RunSummary,
+    /// Final sampler/SR state of this walker (`SROptO` is walker-local, as in C).
+    state: VmcOptimizationState,
+    /// Final RNG stream of this walker.
+    rng: Sfmt19937Rng,
+}
+
+/// Run the optimization on `cfg.walkers` walkers with C-compatible cross-walker reductions.
+///
+/// `W = 1` is the serial optimization. All walkers must run concurrently (they synchronize in
+/// every reduction), so one thread per walker is used; a bounded worker pool would deadlock in
+/// the collectives. Each walker keeps BLAS single-threaded, but more than OpenBLAS's
+/// `MAX_THREADS` distinct walker threads make OpenBLAS print `precompiled NUM_THREADS exceeded`
+/// and allocate auxiliary thread metadata; this is a warning, not a failure (issue #642: 320
+/// walkers on OpenBLAS 0.3.26 `MAX_THREADS=64` completed repeatedly). If any walker fails, every walker
+/// reports the failure through the collective failure agreement of the optimizer (no
+/// deadlock); the first failing walker's error is returned.
+///
+/// # Errors
+///
+/// Returns the optimizer's error text or a configuration error.
+fn run_para_opt_multichain(cfg: &ParaOptMultiChainConfig) -> Result<Vec<ParaOptWalker>, String> {
+    if cfg.walkers == 0 {
+        return Err("multi-walker optimization needs at least one walker".to_string());
+    }
+    mvmc_core::initialize_serial_blas();
+    let comm = ThreadComm::new(cfg.walkers);
+    let results: Vec<Result<ParaOptWalker, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..cfg.walkers)
+            .map(|w| {
+                let reducer = ThreadReducer::new(comm.clone(), w, cfg.group_base);
+                let namelist = cfg.namelist.clone();
+                let run = cfg.run.clone();
+                std::thread::Builder::new()
+                    .name(format!("mvmc-walker-{w}"))
+                    .spawn_scoped(scope, move || {
+                        let (summary, state, rng) =
+                            run_para_opt_from_namelist_observed(namelist, run, &reducer)?;
+                        Ok(ParaOptWalker {
+                            walker: w,
+                            summary,
+                            state,
+                            rng,
+                        })
+                    })
+                    .expect("spawn walker thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("walker thread panicked".to_string()))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(cfg.walkers);
+    for r in results {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+#[test]
+fn thread_gather_returns_rank_order_on_the_root_only() {
+    let comm = ThreadComm::new(3);
+    let rows: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..3)
+            .map(|rank| {
+                let comm = std::sync::Arc::clone(&comm);
+                scope.spawn(move || {
+                    let reducer = ThreadReducer::new(comm, rank, 0);
+                    let local = [rank as f64, -0.0, 10.0 * rank as f64];
+                    let first = reducer.gather_f64_to_root(&local).unwrap();
+                    // The buffers serve another collective right after the gather.
+                    let mut sum = [1.0];
+                    reducer.allreduce_sum_f64(&mut sum);
+                    assert_eq!(sum, [3.0]);
+                    // A second, longer gather does not see the first one's rows.
+                    let second = reducer.gather_f64_to_root(&[rank as f64; 5]).unwrap();
+                    (first, second)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let expected = [0.0, -0.0, 0.0, 1.0, -0.0, 10.0, 2.0, -0.0, 20.0];
+    let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    // Copied, not summed: the signs of the zeros survive.
+    assert_eq!(bits(rows[0].0.as_deref().unwrap()), bits(&expected));
+    let second: Vec<f64> = (0..15).map(|index| f64::from(index / 5)).collect();
+    assert_eq!(rows[0].1.as_deref(), Some(&second[..]));
+    for other in &rows[1..] {
+        assert_eq!(*other, (None, None));
+    }
+}
 
 #[test]
 fn collectives_keep_rank_order_across_types_roots_and_generations() {

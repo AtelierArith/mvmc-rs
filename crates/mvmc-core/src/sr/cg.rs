@@ -526,11 +526,13 @@ impl CgSolution {
     }
 }
 
-type LocalCgProduct<'a> = dyn FnMut(
-        &crate::sr::backend::CgSamples<'_>,
+/// The sampled product `(samples, x, z)` of one CG solve, see
+/// [`TenferroSr::cg_local_product`](crate::sr::tenferro::TenferroSr::cg_local_product).
+pub type LocalCgProduct<'a> = dyn FnMut(
+        &crate::sr::tenferro::CgSamples<'_>,
         &[f64],
         &mut [f64],
-    ) -> Result<(), crate::stage_backend::StageError>
+    ) -> Result<(), crate::tenferro_engine::StageError>
     + 'a;
 
 /// Apply the covariance matrix from saved samples without materializing S.
@@ -597,27 +599,6 @@ impl SampledSrOperator {
         .expect("serial CG communication cannot fail")
     }
 
-    /// Plain CG using global sampled products.
-    pub fn solve_with_reducer<R: Reducer + ?Sized>(
-        &mut self,
-        gradient: &[f64],
-        inv_weight: f64,
-        shift: f64,
-        tolerance: f64,
-        max_iterations: usize,
-        reducer: &R,
-    ) -> Result<CgSolution, String> {
-        self.solve_variant_with_reducer(
-            CgVariant::Plain,
-            gradient,
-            inv_weight,
-            shift,
-            tolerance,
-            max_iterations,
-            reducer,
-        )
-    }
-
     /// Solve using global sampled products, including periodic residual refresh.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_variant_with_reducer<R: Reducer + ?Sized>(
@@ -635,38 +616,7 @@ impl SampledSrOperator {
         // across the solve, so a collective wait cannot block other walkers from it.
         self.solve_with_product(
             variant,
-            &mut |samples, x, z| {
-                crate::stage_backend::acquire()
-                    .sr()
-                    .cg_local_product(samples, x, z)
-            },
-            gradient,
-            inv_weight,
-            shift,
-            tolerance,
-            max_iterations,
-            reducer,
-        )
-    }
-
-    /// CG of the given C 1.4.0 variant on an explicit SR stage implementation (the
-    /// default `cg_step`, the C-order test reference and the validation of resident
-    /// implementations use it).
-    #[allow(clippy::too_many_arguments)]
-    pub fn solve_with_stages<R: Reducer + ?Sized>(
-        &mut self,
-        variant: CgVariant,
-        stages: &mut dyn crate::sr::backend::SrStages,
-        gradient: &[f64],
-        inv_weight: f64,
-        shift: f64,
-        tolerance: f64,
-        max_iterations: usize,
-        reducer: &R,
-    ) -> Result<CgSolution, String> {
-        self.solve_with_product(
-            variant,
-            &mut |samples, x, z| stages.cg_local_product(samples, x, z),
+            &mut |samples, x, z| crate::sr::tenferro::shared().cg_local_product(samples, x, z),
             gradient,
             inv_weight,
             shift,
@@ -678,9 +628,10 @@ impl SampledSrOperator {
 
     /// C `StochasticOptCG_Main` (stcopt_cg_impl.c:484-591) and
     /// `StochasticOptPreconCG_DiagScale_Main` (:352-480), in C operation order.
-    /// `x` starts at zero; DiagScale forms `r = g - S x` with an operator call.
+    /// `x` starts at zero; DiagScale forms `r = g - S x` with an operator call. Production
+    /// uses the tenferro product; the test reference passes the C-order one.
     #[allow(clippy::too_many_arguments)]
-    fn solve_with_product<R: Reducer + ?Sized>(
+    pub fn solve_with_product<R: Reducer + ?Sized>(
         &mut self,
         variant: CgVariant,
         local_product: &mut LocalCgProduct<'_>,
@@ -693,7 +644,7 @@ impl SampledSrOperator {
     ) -> Result<CgSolution, String> {
         let n = self.components;
         assert_eq!(gradient.len(), n);
-        let version = crate::stage_backend::next_operand_version();
+        let version = crate::sr::tenferro::next_operand_version();
         let diag_scale = variant == CgVariant::DiagScale;
         // stcopt_cg_impl.c:492 evaluates these four factors left to right.
         let threshold = tolerance * tolerance * n as f64 * n as f64;
@@ -900,13 +851,9 @@ impl SampledSrOperator {
         shift: f64,
         reducer: &R,
     ) -> Result<(), String> {
-        let version = crate::stage_backend::next_operand_version();
+        let version = crate::sr::tenferro::next_operand_version();
         self.apply_with_product(
-            &mut |samples, x, z| {
-                crate::stage_backend::acquire()
-                    .sr()
-                    .cg_local_product(samples, x, z)
-            },
+            &mut |samples, x, z| crate::sr::tenferro::shared().cg_local_product(samples, x, z),
             version,
             z,
             x,
@@ -946,7 +893,7 @@ impl SampledSrOperator {
             z.fill(0.0);
         } else {
             product(
-                &crate::sr::backend::CgSamples {
+                &crate::sr::tenferro::CgSamples {
                     real: &self.real_samples,
                     imag: &self.imag_samples,
                     components: n,

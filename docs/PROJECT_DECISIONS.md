@@ -360,8 +360,30 @@ Status:
   per sample. `MVMC_RS_MEASURE_PF_BACKEND` is removed. tenferro has no Pfaffian, so both
   run the same PfaPack sequence and real output is byte-identical. The batched stage was
   kept because it is not slower (L32 PhysCal: 0.99x / 1.01x / 0.98x the per-sample time at
-  1 / 4 / 8 threads). Proposed in #785, awaiting the owner's review. The Pfaffian has no tenferro operation (colmat-rs#389), and its batched stage runs
-  the same PfaPack kernel as `calc-m-all`.
+  1 / 4 / 8 threads). Merged in #786.
+
+## One concrete implementation per stage (2026-12-10, #787)
+
+**Decision (owner):** remove technical debt, double implementations and over-engineering; keep
+the tenferro implementations; ignore backward compatibility.
+
+Removed from `mvmc-core`:
+
+- the stage layer (`stage_backend`: a trait per stage, `Unsupported*`, the composed object and
+  `acquire`). Production calls `sr::tenferro::TenferroSr`, `TenferroMeasurement` and
+  `batched_pfaffian::pfaffian_inverse_in_place` directly;
+- `accel_validation`, the replay and benchmark harness for replaceable backends. The C-order
+  references are in test support only, as #775 decided;
+- `multichain`, the in-process walker runner without a CLI entry point. Its reducer is
+  `tests/support/thread_reducer.rs`, for the C comparisons of `multiwalker_sr_435`. MPI is the
+  production way to run several walkers.
+
+Kept, because tenferro has no counterpart or the pair has distinct roles:
+
+- `calculate_local_energy*`, `green_func*`, the sampler and `calc_m_all_*`;
+- PfaPack (scalar and BLAS) and the faer size dispatch (colmat-rs#389);
+- `mvmc-gpu` `CpuPfapack` and `TenferroNative` (#779);
+- dated benchmark records.
 
 ## CPU threading: Rayon only
 

@@ -253,7 +253,7 @@ Other tools in `extern/mVMC-1.4.0/tool/` are not ported; they are independent of
 
 ## 9.10 Files of the accelerated-backend tools
 
-SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775) and writes the **same set of files with the same formats** as C; only the low-order digits of the SR-dependent values can differ ([12.4](12-accelerated-backends.md#124-selecting-a-backend)). The multi-walker runner (`run_para_opt_multichain`, library API) writes the output files from walker 0 only, as the output root of the equivalent MPI run ([12.7](12-accelerated-backends.md#127-multi-walker-runs)). The GPU gate and benchmarks write their own reports, none of which is read back by `mvmc` (the dated `benchmark/*/results/` directories of the removed legacy GPU route are historical records):
+SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775) and writes the **same set of files with the same formats** as C; only the low-order digits of the SR-dependent values can differ ([12.4](12-accelerated-backends.md#124-selecting-a-backend)). The GPU gate and benchmarks write their own reports, none of which is read back by `mvmc` (the dated `benchmark/*/results/` directories of the removed legacy GPU route are historical records):
 
 | File | Written by | Content |
 |------|-----------|---------|

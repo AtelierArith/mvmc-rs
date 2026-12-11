@@ -1,0 +1,369 @@
+//! The Stochastic Reconfiguration (SR) tensor work on tenferro (issues #421, #775; design:
+//! `docs/design/gpu-readiness.md`, sections 5.2 and 5.3).
+//!
+//! The SR step has four stages:
+//!
+//! 1. the Gram product `OO = O O^H` of the saved-sample store (`finalize_oo_store*`),
+//! 2. the S matrix / force `g` assembly (`sr.rs`),
+//! 3. the Cholesky solve of `S x = g` (`sr.rs`),
+//! 4. the sampled CG matrix-vector product (`sr/cg.rs`).
+//!
+//! [`TenferroSr`] runs 1, 3 and 4 through tenferro's direct API (`dot_general`, `cholesky`,
+//! `triangular_solve`) on one process-wide CPU engine ([`shared`]), so the engine and the
+//! constant CG operands are never rebuilt per call. Stage 2 is a gather of the active block with
+//! one product and one subtraction per entry; it runs as the scalar loop [`assemble_s_g`] in C
+//! order.
+//!
+//! The former C-order implementation (BLAS `dgemm`/`dgemv`, LAPACK `dpotrf`/`dpotrs`, the
+//! sequential complex Gram sum) is a test reference only
+//! (`crates/mvmc-core/tests/support/c_order_sr.rs`). Results are compared with the C 1.4.0
+//! fixtures with the tolerances of `docs/NUMERICAL_COMPARISONS.md`; bit identity with C is not
+//! a production requirement (`docs/PROJECT_DECISIONS.md`).
+//!
+//! The CPU engine uses tenferro's `native` provider. The `blas` provider is not selected
+//! or validated by this workspace.
+//!
+//! # Gram summation order
+//!
+//! `dot_general` (blocked GEMM) may reassociate the sample sum of each Gram entry and change
+//! both the rounding and the sign of exact zeros relative to C's sequential order. The
+//! difference is bounded by `samples * eps * sum_s |O_is| |O_js|` per entry; the reference
+//! tests use that bound with a safety factor.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use num_complex::Complex64;
+use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
+use tenferro_runtime::CoreOps;
+use tenferro_tensor::{Conj, DotGeneralConfig, DotGeneralOptions, TypedTensor, TypedTensorView};
+
+use crate::tenferro_engine::{SerialEngine, StageError};
+
+/// A strided view of real values: a real array or the real parts of a complex array.
+#[derive(Clone, Copy)]
+pub enum RealView<'a> {
+    /// `f64` values.
+    Real(&'a [f64]),
+    /// Real parts of complex values.
+    ReOfComplex(&'a [Complex64]),
+}
+
+impl RealView<'_> {
+    /// Element `index` (real part for complex data).
+    #[inline]
+    pub fn at(&self, index: usize) -> f64 {
+        match self {
+            Self::Real(v) => v[index],
+            Self::ReOfComplex(v) => v[index].re,
+        }
+    }
+}
+
+/// Inputs of the S matrix and force assembly (`stcopt.c:69`, `sr.rs`).
+///
+/// Component `p` of the active set sits at `oo[(p + offset) * ld + (q + offset)]` for the pair
+/// `(p, q)`, at `oo[p + offset]` for the mean and at `ho[p + offset]` for the energy
+/// derivative; `ho[0]` and `oo[0]` hold the energy-like constant.
+pub struct SrAssembleInput<'a> {
+    /// `OO` matrix (leading dimension `ld`).
+    pub oo: RealView<'a>,
+    /// `HO` vector.
+    pub ho: RealView<'a>,
+    /// Active components in S order.
+    pub map: &'a [usize],
+    /// Leading dimension of `oo` (`sr_opt_size` real, `2 * sr_opt_size` complex).
+    pub ld: usize,
+    /// Index offset of the first parameter (1 real, 2 complex).
+    pub offset: usize,
+    /// Diagonal regularization `DSROptStaDel`.
+    pub sta_del: f64,
+    /// Step size `DSROptStepDt`.
+    pub step_dt: f64,
+}
+
+/// Saved-sample matrices of one CG solve, `[component, sample]` column-major.
+pub struct CgSamples<'a> {
+    /// Real parts.
+    pub real: &'a [f64],
+    /// Imaginary parts (empty for a real layout).
+    pub imag: &'a [f64],
+    /// Active components.
+    pub components: usize,
+    /// Samples.
+    pub samples: usize,
+    /// Operand version: equal versions mean identical sample data (constant-operand cache key).
+    pub version: u64,
+}
+
+// ---------------------------------------------------------------------------------------
+// S matrix assembly
+// ---------------------------------------------------------------------------------------
+
+/// S matrix and force assembly in C order (`stcopt.c:69`): one pass over the active block,
+/// `S[si, sj] = OO[pi, pj] - <O_pi> <O_pj>` times `1 + sta_del` on the diagonal and
+/// `g = -2 dt (HO - HO_0 <O>)`. The stage is a gather of the active block with one product
+/// and one subtraction per entry, so there is no bulk linear algebra to hand to tenferro, and
+/// separate tensor kernels only added full-size passes (issue #753).
+pub fn assemble_s_g(input: &SrAssembleInput<'_>, s: &mut [f64], g: &mut [f64]) {
+    let n_smat = input.map.len();
+    let ratio_diag = 1.0 + input.sta_del;
+    // C stcopt.c:69 `omp parallel for` over the S entries; every entry has one
+    // producer, so the columns are filled independently (column `sj` of S).
+    crate::threading::for_each_chunk_mut(s, n_smat, 3 * n_smat, |sj, column| {
+        let pj = input.map[sj];
+        for (si, &pi) in input.map.iter().enumerate() {
+            let tmp = input.oo.at(pi + input.offset);
+            let oo_idx = (pi + input.offset) * input.ld + (pj + input.offset);
+            column[si] = input.oo.at(oo_idx) - tmp * input.oo.at(pj + input.offset);
+            if si == sj {
+                column[si] *= ratio_diag;
+            }
+        }
+    });
+    let ho_0 = input.ho.at(0);
+    crate::threading::for_each_mut(g, 3, |si, value| {
+        let pi = input.map[si];
+        let v = input.ho.at(pi + input.offset) - ho_0 * input.oo.at(pi + input.offset);
+        *value = -2.0 * input.step_dt * v;
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// tenferro implementation
+// ---------------------------------------------------------------------------------------
+
+/// Cached constant CG operand (`[components, samples (+ samples)]`), keyed by version.
+struct CgOperand {
+    version: u64,
+    components: usize,
+    samples: usize,
+    complex: bool,
+    tensor: TypedTensor<f64>,
+}
+
+/// Counters for profiling and tests (calls per stage, uploads of cached operands).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TenferroStats {
+    /// `cg_local_product` calls.
+    pub cg_products: u64,
+    /// Constant CG operand uploads (cache misses).
+    pub cg_uploads: u64,
+}
+
+fn dot(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
+    DotGeneralConfig {
+        lhs_contracting_dims: [contract_l].into_iter().collect(),
+        rhs_contracting_dims: [contract_r].into_iter().collect(),
+        lhs_batch_dims: [].into_iter().collect(),
+        rhs_batch_dims: [].into_iter().collect(),
+    }
+}
+
+/// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage borrows the engine
+/// once and runs on borrowed views of the caller's host buffers; only results are copied out of
+/// their tensors.
+pub struct TenferroSr {
+    engine: SerialEngine,
+    cg: Option<CgOperand>,
+    stats: TenferroStats,
+}
+
+/// The process-wide SR stages (one engine, one cached CG operand).
+pub(crate) fn shared() -> MutexGuard<'static, TenferroSr> {
+    static SHARED: OnceLock<Mutex<TenferroSr>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| Mutex::new(TenferroSr::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Fresh version for the constant-operand cache ([`CgSamples::version`]).
+pub(crate) fn next_operand_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Default for TenferroSr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TenferroSr {
+    /// SR stages on a new serial CPU engine.
+    pub fn new() -> Self {
+        Self {
+            engine: SerialEngine::new(),
+            cg: None,
+            stats: TenferroStats::default(),
+        }
+    }
+
+    /// Profiling counters.
+    pub fn stats(&self) -> TenferroStats {
+        self.stats
+    }
+
+    /// LAPACK `dpotrf` INFO for a failed factorization: the order of the smallest leading
+    /// principal minor of `s` that is not positive definite (C's DPOSV stops there). tenferro's
+    /// Cholesky reports the failure without the index, so the leading blocks are factored
+    /// again, by bisection, on the same engine. A block fails when its factorization fails or
+    /// gives a nonfinite factor. Only the failure path pays for this.
+    fn first_failing_minor(&mut self, s: &[f64], n: usize) -> i32 {
+        let mut fails = |k: usize| -> bool {
+            let shape = [k, k];
+            let factored = self.engine.exec(|engine| {
+                let a = TypedTensorView::from_slice(shape, [1, n as isize], 0, &s[..n * n])?;
+                let l = a.cholesky(engine)?;
+                Ok(l.host_data()?.iter().all(|v| v.is_finite()))
+            });
+            !matches!(factored, Ok(true))
+        };
+        // Smallest failing k in 1..=n; n when no smaller block fails.
+        let (mut lo, mut hi) = (1, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fails(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        i32::try_from(lo).unwrap_or(i32::MAX)
+    }
+
+    /// Real Gram `out = O O^T` for the `[n, samples]` store; `out` is the full symmetric
+    /// `n x n` column-major matrix.
+    pub fn gram_real(
+        &mut self,
+        store: &[f64],
+        n: usize,
+        samples: usize,
+        out: &mut [f64],
+    ) -> Result<(), StageError> {
+        let shape = [n, samples];
+        self.engine.exec(|engine| {
+            // OO[i,j] = sum_s O[i,s] O[j,s]: contract the sample axis of both operands.
+            let o = TypedTensorView::from_col_major(&shape, &store[..n * samples])?;
+            let gram = o.dot_general(&o, dot(1, 1), engine)?;
+            out[..n * n].copy_from_slice(gram.host_data()?);
+            Ok(())
+        })?;
+        // GEMM does not guarantee exact symmetry; C copies one triangle of the product.
+        // Symmetrize the same way so downstream S is exactly symmetric.
+        for j in 0..n {
+            for i in j + 1..n {
+                out[i + j * n] = out[j + i * n];
+            }
+        }
+        Ok(())
+    }
+
+    /// Complex Gram `G[i + j n] = sum_s O[i,s] conj(O[j,s])`, column-major `n x n`.
+    pub fn gram_complex(
+        &mut self,
+        store: &[Complex64],
+        n: usize,
+        samples: usize,
+    ) -> Result<Vec<Complex64>, StageError> {
+        let shape = [n, samples];
+        self.engine.exec(|engine| {
+            // G[i,j] = sum_s O[i,s] conj(O[j,s]).
+            let o = TypedTensorView::from_col_major(&shape, &store[..n * samples])?;
+            let conj_rhs = DotGeneralOptions::default().rhs(Conj::Yes);
+            let gram = o.dot_general_with(&o, dot(1, 1), &conj_rhs, engine)?;
+            Ok(gram.host_data()?.to_vec())
+        })
+    }
+
+    /// Solve the symmetric positive-definite system `S x = rhs` in place (`rhs` becomes `x`).
+    ///
+    /// `Err(())` mirrors C's `info != 0` or a nonfinite solution; `rhs` is then unchanged.
+    #[allow(clippy::result_unit_err)] // same contract as LAPACK `info != 0`
+    pub fn cholesky_solve(&mut self, s: &[f64], rhs: &mut [f64], n: usize) -> Result<(), ()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (square, column) = ([n, n], [n, 1]);
+        let solved = self.engine.exec(|engine| {
+            let a = TypedTensorView::from_col_major(&square, &s[..n * n])?;
+            let b = TypedTensorView::from_col_major(&column, &rhs[..n])?;
+            // S = L L^T with lower L; solve L y = b, then L^T x = y.
+            let l = a.cholesky(engine)?;
+            let y = l.triangular_solve(&b, engine)?;
+            let transposed = TriangularSolveOptions::default().op(MatOp::Transpose);
+            let x = l.triangular_solve_with(&y, &transposed, engine)?;
+            Ok(x.host_data()?.to_vec())
+        });
+        match solved {
+            Ok(x) => {
+                // LAPACK `dpotrf`/`dpotrs` report INFO 0 on success; C's DPOSV reaches the
+                // substitution only then.
+                crate::sr::observer::lapack_status(true, 0);
+                crate::sr::observer::lapack_status(false, 0);
+                if x.iter().all(|v| v.is_finite()) {
+                    rhs[..n].copy_from_slice(&x);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            Err(e) => {
+                tracing::debug!("{e}");
+                let info = self.first_failing_minor(s, n);
+                crate::sr::observer::lapack_status(true, info);
+                Err(())
+            }
+        }
+    }
+
+    /// Local sampled CG product `z = O_r O_r^T x + O_i O_i^T x` (no mean/diagonal/MPI terms).
+    pub fn cg_local_product(
+        &mut self,
+        m: &CgSamples<'_>,
+        x: &[f64],
+        z: &mut [f64],
+    ) -> Result<(), StageError> {
+        self.stats.cg_products += 1;
+        if m.samples == 0 || m.components == 0 {
+            z.fill(0.0);
+            return Ok(());
+        }
+        let complex = !m.imag.is_empty();
+        let stale = self.cg.as_ref().is_none_or(|c| {
+            c.version != m.version
+                || c.components != m.components
+                || c.samples != m.samples
+                || c.complex != complex
+        });
+        if stale {
+            // Constant operand: [real | imag] side by side, so one pair of products gives
+            // O_r O_r^T x + O_i O_i^T x. Built once per solve (version counter).
+            let mut data = m.real.to_vec();
+            data.extend_from_slice(m.imag);
+            let cols = if complex { 2 * m.samples } else { m.samples };
+            let tensor = TypedTensor::from_vec_col_major(vec![m.components, cols], data)?;
+            self.cg = Some(CgOperand {
+                version: m.version,
+                components: m.components,
+                samples: m.samples,
+                complex,
+                tensor,
+            });
+            self.stats.cg_uploads += 1;
+        }
+        let vector = [m.components];
+        let op = &self.cg.as_ref().expect("operand just cached").tensor;
+        self.engine.exec(|engine| {
+            let xt = TypedTensorView::from_col_major(&vector, &x[..m.components])?;
+            // y = x^T O -> [cols]; z = O y -> [components]: one engine borrow per product.
+            // tenferro 0.13 runs `O^T x` (contracting the leading axis of the matrix operand)
+            // 2-3x slower than the same product with the vector first (issue #753).
+            let y = xt.dot_general(op, dot(0, 0), engine)?;
+            let zt = op.dot_general(&y, dot(1, 0), engine)?;
+            z.copy_from_slice(zt.host_data()?);
+            Ok(())
+        })
+    }
+}
