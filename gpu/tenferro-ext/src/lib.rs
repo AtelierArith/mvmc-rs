@@ -7,7 +7,6 @@
 //! mvmc-rs' own device-resident work (issue #547).
 //!
 //! See `README.md` for provenance and the list of local modifications. The upstream
-//! decision-engine extension ops are kept under `upstream/` for reference and are not
-//! part of this build.
+//! decision-engine extension ops are not vendored.
 
 pub mod raw_exec;

@@ -184,11 +184,3 @@ fn public_pair_loaders_reject_missing_and_invalid_required_files() {
         ));
     }
 }
-
-#[test]
-fn headerless_pair_helpers_remain_separate_convenience_apis() {
-    let h = hund::parse_hund_content("0 1 0.5\n");
-    let e = exchange::parse_exchange_content("0 1 0.5\n");
-    assert_eq!((h[0].site1, h[0].site2, h[0].value), (0, 1, 0.5));
-    assert_eq!((e[0].site1, e[0].site2, e[0].value), (0, 1, 0.5));
-}

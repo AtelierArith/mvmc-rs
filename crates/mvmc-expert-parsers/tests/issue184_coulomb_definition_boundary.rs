@@ -3,8 +3,7 @@
 //! 9e1f2c635bffb2acdf3210613ab7330c5b28967fae928b303f3b151dfa1b7ef3.
 //! Independent literal values; no native/oracle/runtime dependency.
 use mvmc_expert_parsers::parsers::coulomb::{
-    parse_coulomb_inter_content, parse_coulomb_inter_definition, parse_coulomb_intra_content,
-    parse_coulomb_intra_definition,
+    parse_coulomb_inter_definition, parse_coulomb_intra_definition,
 };
 use mvmc_expert_parsers::{parse_expert_mode_files, ParseError};
 use std::{
@@ -210,14 +209,4 @@ fn public_coulomb_loader_rejects_missing_and_mismatched_declared_counts() {
             Err(ParseError::InvalidInput { .. })
         ));
     }
-}
-
-#[test]
-fn headerless_coulomb_helpers_are_separate_julia_architecture() {
-    let mut context = mvmc_expert_parsers::ParsingContext::new("historical-payload");
-    assert_eq!(
-        parse_coulomb_intra_content("0 4.0\n", &mut context)[0].value,
-        4.0
-    );
-    assert_eq!(parse_coulomb_inter_content("0 1 1.0\n")[0].value, 1.0);
 }

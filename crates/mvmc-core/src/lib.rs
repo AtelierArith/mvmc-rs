@@ -35,8 +35,6 @@ pub use pfapack::julia_complex;
 pub mod observables;
 pub mod output_files;
 pub mod parallel;
-pub mod parallel_scalar;
-pub mod parameter_diagnostics;
 pub mod parameters;
 pub mod pfaffian;
 pub mod qp;

@@ -5,10 +5,8 @@
 use std::io;
 use std::path::Path;
 
-use crate::types::{CoulombInterTerm, CoulombIntraTerm, ParsingContext, ParsingDiagnostic};
-use crate::utils::file::{
-    c_parse_float, clean_line, read_def_file, safe_parse_float, safe_parse_int, split_def_line,
-};
+use crate::types::{CoulombInterTerm, CoulombIntraTerm};
+use crate::utils::file::{c_parse_float, read_def_file};
 
 /// Read C-declared CoulombIntra records with supplied site bounds.
 /// A zero count ignores the body; omitted scalar fields retain the native
@@ -27,8 +25,7 @@ pub fn parse_coulomb_intra_definition<P: AsRef<Path>>(
 }
 
 /// Read C-declared CoulombInter records, preserving row and coordinate order.
-/// This is not the permissive headerless Julia content helper. Native
-/// `ReadPairDValue` accepts diagonal pairs; no invented off-diagonal rule applies.
+/// Native `ReadPairDValue` accepts diagonal pairs; no invented off-diagonal rule applies.
 pub fn parse_coulomb_inter_definition<P: AsRef<Path>>(
     path: P,
     nsite: i64,
@@ -94,94 +91,4 @@ fn read_definition(
         return Err(invalid("Coulomb: row count differs from declaration"));
     }
     Ok(rows)
-}
-
-/// Read a permissive Julia-helper CoulombIntra payload without C count/bounds checks.
-pub fn parse_coulomb_intra_def<P: AsRef<Path>>(
-    path: P,
-) -> io::Result<(Vec<CoulombIntraTerm>, ParsingContext)> {
-    let content = read_def_file(path.as_ref())?;
-    let mut context = ParsingContext::new(path.as_ref());
-    let terms = parse_coulomb_intra_content(&content, &mut context);
-    Ok((terms, context))
-}
-
-/// Parse a `coulombintra.def` payload from memory.
-/// Starts a new observation in `context`, retaining its filename but clearing
-/// previous diagnostics. Like Julia's split, an empty input and a trailing
-/// newline each include an empty physical line. Negative sites are warning-only
-/// skipped rows; malformed coefficients retain the existing safe zero default.
-/// This helper does not apply C declared-count or Nsite admission checks.
-pub fn parse_coulomb_intra_content(
-    content: &str,
-    context: &mut ParsingContext,
-) -> Vec<CoulombIntraTerm> {
-    context.line_number = 0;
-    context.errors.clear();
-    context.warnings.clear();
-    let mut out = Vec::new();
-    for (index, line) in content.split('\n').enumerate() {
-        context.line_number = index + 1;
-        let tokens = split_def_line(line);
-        if tokens.len() < 2 {
-            continue;
-        }
-        // Header lines like "NCoulombIntra 8" -- skip silently.
-        let site = match tokens[0].parse::<i64>() {
-            Ok(v) if v >= 0 => v,
-            Ok(v) => {
-                context.warnings.push(ParsingDiagnostic {
-                    line_number: context.line_number,
-                    message: format!("Negative site index: {v}"),
-                });
-                continue;
-            }
-            _ => continue,
-        };
-        let value = safe_parse_float(tokens[1], 0.0);
-        out.push(CoulombIntraTerm { site, value });
-    }
-    out
-}
-
-/// Read a permissive Julia-helper CoulombInter payload without C count/bounds checks.
-pub fn parse_coulomb_inter_def<P: AsRef<Path>>(path: P) -> io::Result<Vec<CoulombInterTerm>> {
-    let content = read_def_file(path)?;
-    Ok(parse_coulomb_inter_content(&content))
-}
-
-/// Parse a `coulombinter.def` payload from memory.
-pub fn parse_coulomb_inter_content(content: &str) -> Vec<CoulombInterTerm> {
-    let mut out = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
-
-    let mut start_line = 0usize;
-    if lines.len() > 5 {
-        let first_data = clean_line(lines[5]);
-        if !first_data.is_empty() {
-            let tokens = split_def_line(first_data);
-            if tokens.len() >= 3 {
-                start_line = 5;
-            }
-        }
-    }
-
-    for line in &lines[start_line..] {
-        let tokens = split_def_line(line);
-        if tokens.len() < 3 {
-            continue;
-        }
-        let site1 = safe_parse_int(tokens[0], -1);
-        let site2 = safe_parse_int(tokens[1], -1);
-        if site1 < 0 || site2 < 0 {
-            continue;
-        }
-        let value = safe_parse_float(tokens[2], 0.0);
-        out.push(CoulombInterTerm {
-            site1,
-            site2,
-            value,
-        });
-    }
-    out
 }

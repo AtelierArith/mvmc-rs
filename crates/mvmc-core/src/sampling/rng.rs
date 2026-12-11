@@ -59,10 +59,6 @@ impl XorwowRng {
             consumed: 0,
         }
     }
-    /// Resume raw `[x, y, z, w, v, d]` state with a fresh consumed counter.
-    pub fn from_state(state: [u32; 6]) -> Self {
-        Self { state, consumed: 0 }
-    }
     /// Raw `[x, y, z, w, v, d]` state.
     pub fn state(&self) -> [u32; 6] {
         self.state

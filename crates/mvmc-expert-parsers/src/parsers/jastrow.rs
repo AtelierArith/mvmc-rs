@@ -1,10 +1,8 @@
 //! Authoritative C 1.4.0 Jastrow headers, complete symmetric mappings and ordered raw flags.
 use crate::types::JastrowTerm;
-use crate::utils::file::read_def_file;
 use num_complex::Complex64;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 
 /// Declared coefficients, directional site indices and flag assignments.
 #[derive(Debug, Clone, Default)]
@@ -21,11 +19,6 @@ pub struct JastrowSection {
     pub opt_flags: BTreeMap<i64, i64>,
     /// Symmetric site-to-parameter table (mVMC 1.4.0); the diagonal is -1.
     pub idx_matrix: Vec<Vec<i64>>,
-}
-
-/// Read a complete C Jastrow definition for the supplied geometry.
-pub fn parse_jastrow_def<P: AsRef<Path>>(path: P, nsite: i64) -> io::Result<JastrowSection> {
-    parse_jastrow_content(&read_def_file(path)?, nsite)
 }
 
 /// Parse five physical headers, Nsite*(Nsite-1) directed triples and flag pairs.

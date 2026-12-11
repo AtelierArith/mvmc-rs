@@ -115,7 +115,6 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 |-------|----------------------------|----------|-------|
 | バッチ Pfaffian、CPU 版(通常の CI) | pfapack と同一、または `n = 16` の tensor-native で `1e-12`(Pfaffian)と `1e-11`(逆行列) | tensor-native の逆行列の相対誤差は 7e-18〜1.4e-15(実数) | 設計 11.3、11.6 |
 | tenferro SR と C 順序(Gram、CG 積) | 要素ごとに `2 gamma_k sum abs(terms)`、`gamma_k = k eps/(1-k eps)`(`k` はサンプル数、複素では `+3`、CG では `n + samples`) | 相対 1e-15〜1.5e-13 | `NUMERICAL_COMPARISONS.md` の行「tenferro SR vs C order」、設計 12.3 |
-| S と g の組み立て | 相対 `2 eps`(C と同じ IEEE 演算) | 完全に一致 | 同上 |
 | Cholesky 求解 | `2 * 8 n eps kappa(S)` と残差 `8 n eps norm(S) norm(x)` | 境界内 | 同上 |
 | 直接法 SR の短い実行 | `abs 1e-10 / rel 1e-8` | 境界内 | 同上 |
 | tenferro 測定ステージ B と C 順序カーネル | サンプルごとに `abs 1e-13 / rel 1e-13`、エンドツーエンドで `abs 1e-11 / rel 1e-8` | 相対 6.8e-16(局所エネルギー)、絶対 8.9e-16(Slater 微分) | 設計 14.5、`measurement_tenferro_518.rs` |

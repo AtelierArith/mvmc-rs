@@ -9,7 +9,7 @@
 //! Indexing is **0-based on the Rust side**. The Julia source comments
 //! reproduced in `ltl.rs` / `pfaffian.rs` / `utu2.rs` use 1-based indices
 //! to stay readable next to the upstream code; the `(i, j)` arguments to
-//! [`SqMat::get`] / [`SqMat::set`] / [`SqMat::swap_entries`] use 0-based.
+//! [`SqMat::get`] / [`SqMat::set`] use 0-based.
 
 use core::ops::{Index, IndexMut};
 
@@ -86,21 +86,6 @@ impl<'a, T: Copy> SqMat<'a, T> {
     pub fn set(&mut self, i: usize, j: usize, v: T) {
         let k = self.idx(i, j);
         self.data[k] = v;
-    }
-
-    /// `(A[i1, j1], A[i2, j2]) = (A[i2, j2], A[i1, j1])` (0-based).
-    #[inline]
-    pub fn swap_entries(&mut self, (i1, j1): (usize, usize), (i2, j2): (usize, usize)) {
-        let a = self.idx(i1, j1);
-        let b = self.idx(i2, j2);
-        self.data.swap(a, b);
-    }
-
-    /// Read-only iterator over `(i, j, value)` of the strict upper
-    /// triangle (`i < j`). Used by debug / Pfaffian-reconstruction
-    /// helpers in the test suite.
-    pub fn strict_upper(&self) -> impl Iterator<Item = (usize, usize, T)> + '_ {
-        (0..self.n).flat_map(move |j| (0..j).map(move |i| (i, j, self.get(i, j))))
     }
 
     /// Borrow the entire backing slice. Used by the BLAS backend to

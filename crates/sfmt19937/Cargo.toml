@@ -12,4 +12,3 @@ publish = false
 rand_core = { workspace = true }
 
 [dev-dependencies]
-approx = { workspace = true }

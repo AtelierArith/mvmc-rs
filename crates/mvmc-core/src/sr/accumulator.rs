@@ -44,11 +44,6 @@ impl SrAccumulator {
         }
     }
 
-    /// Take ownership of completed local measurements without copying them.
-    pub fn from_buffers(buffers: SROptData) -> Self {
-        Self { buffers }
-    }
-
     /// Clear all eight local buffers, including scratch and stores.
     pub fn clear(&mut self) {
         let b = &mut self.buffers;
@@ -68,16 +63,6 @@ impl SrAccumulator {
         ] {
             values.fill(0.0);
         }
-    }
-
-    /// Add aggregate/store values, leaving destination per-sample scratch intact.
-    ///
-    /// The caller owns sample-column assignment: this does not redistribute or
-    /// sum sample stores across MPI ranks. Source buffers remain unchanged.
-    pub fn merge_into(&self, destination: &mut SROptData) -> Result<(), SrAccumulatorShapeError> {
-        check_shape(destination, &self.buffers)?;
-        add_buffers(destination, &self.buffers);
-        Ok(())
     }
 }
 

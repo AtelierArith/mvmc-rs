@@ -121,5 +121,5 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 
 ## 11.6 本マニュアルで検証しなかったこと
 
-MPIでの実行(ランチャーが利用できませんでした)、macOSでの挙動、`mvmc-cli` の `simd-backend` ビルド、`crates/mvmc-cli/examples` 配下のサンプルプログラム、OptTrans(`-o`)の実行、
+MPIでの実行(ランチャーが利用できませんでした)、macOSでの挙動、`crates/mvmc-cli/examples` 配下のサンプルプログラム、OptTrans(`-o`)の実行、
 FSZ/一般軌道の実行、RBMの実行、複素数モードの実行、および上記のいずれについてもCやJuliaとの数値的な整合性。[付録](appendix-checks.md)を参照してください。

@@ -2,9 +2,7 @@
 //! C 1.4.0 readdef.c SHA256 9e1f2c635bffb2acdf3210613ab7330c5b28967fae928b303f3b151dfa1b7ef3.
 //! Ordinary independent literals; no oracle or toolbox dependency.
 use mvmc_expert_parsers::{
-    parse_expert_mode_files,
-    parsers::pairhop::{parse_pairhop_content, parse_pairhop_definition},
-    ParseError,
+    parse_expert_mode_files, parsers::pairhop::parse_pairhop_definition, ParseError,
 };
 use std::{
     fs, io,
@@ -167,19 +165,4 @@ fn public_pairhop_loader_rejects_missing_and_invalid_required_definition() {
             Err(ParseError::InvalidInput { .. })
         ));
     }
-}
-
-#[test]
-fn pairhop_headerless_helper_keeps_separate_partial_error_collection() {
-    let section = parse_pairhop_content("0 1 0.5\ninvalid\n");
-    assert!(!section.is_success());
-    assert_eq!(
-        section
-            .terms
-            .iter()
-            .map(|t| (t.site1, t.site2, t.value))
-            .collect::<Vec<_>>(),
-        [(0, 1, 0.5), (1, 0, 0.5)]
-    );
-    assert_eq!(section.errors.len(), 1);
 }

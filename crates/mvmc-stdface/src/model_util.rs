@@ -276,26 +276,6 @@ pub fn print_val_d(o: &mut Out, valname: &str, val: &mut f64, val0: f64) {
     }
 }
 
-/// `StdFace_PrintVal_dd`.
-pub fn print_val_dd(o: &mut Out, valname: &str, val: &mut f64, val0: f64, val1: f64) {
-    if val.is_nan() {
-        *val = if val0.is_nan() { val1 } else { val0 };
-        outf!(
-            o,
-            "  {} = {}{DEFAULT_TAG}\n",
-            cfmt::s(valname, 15),
-            cfmt::f_left(*val, 10, 5)
-        );
-    } else {
-        outf!(
-            o,
-            "  {} = {}\n",
-            cfmt::s(valname, 15),
-            cfmt::f_left(*val, 10, 5)
-        );
-    }
-}
-
 /// `StdFace_PrintVal_c`.
 pub fn print_val_c(o: &mut Out, valname: &str, val: &mut C64, val0: C64) {
     if val.re.is_nan() {

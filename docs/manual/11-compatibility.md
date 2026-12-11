@@ -121,5 +121,5 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 
 ## 11.6 What this manual did not verify
 
-MPI execution (no launcher was available), macOS behaviour, the `simd-backend` build of `mvmc-cli`, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,
+MPI execution (no launcher was available), macOS behaviour, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,
 FSZ/general-orbital runs, RBM runs, complex-mode runs, and numerical parity of any of the above with C or Julia. See [the appendix](appendix-checks.md).

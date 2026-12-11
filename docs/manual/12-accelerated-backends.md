@@ -116,7 +116,6 @@ The resident GPU runners follow the Julia GPU contract instead: initialization, 
 |-------|----------------------------|----------|-------|
 | Batched Pfaffian, CPU variants (normal CI) | pfapack-identical, or `1e-12` (Pfaffian) and `1e-11` (inverse) for tensor-native at `n = 16` | tensor-native inverse relative error 7e-18..1.4e-15 (real) | design 11.3, 11.6 |
 | tenferro SR vs C order (Gram, CG product) | `2 gamma_k sum abs(terms)` per entry, `gamma_k = k eps/(1-k eps)` (`k` = samples, `+3` complex, `n + samples` for CG) | 1e-15..1.5e-13 relative | `NUMERICAL_COMPARISONS.md` row "tenferro SR vs C order"; design 12.3 |
-| S and g assembly | `2 eps` relative (same IEEE operations as C) | exactly equal | same |
 | Cholesky solve | `2 * 8 n eps kappa(S)` plus residual `8 n eps norm(S) norm(x)` | within bound | same |
 | Direct-SR short runs | `abs 1e-10 / rel 1e-8` | within bound | same |
 | tenferro measurement stage B vs the C-order kernels | `abs 1e-13 / rel 1e-13` per sample; `abs 1e-11 / rel 1e-8` end to end | 6.8e-16 relative (local energy), 8.9e-16 absolute (Slater derivative) | design 14.5, `measurement_tenferro_518.rs` |

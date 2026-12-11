@@ -67,10 +67,9 @@ No numeric bound changed to repair the defect. Commands for each feature row:
 
 ```sh
 cargo nextest run -p pfapack --cargo-profile test-fast --locked --no-fail-fast --retries 0
-# Independently add --features simd-backend, --features blas-backend,
-# or --features 'simd-backend blas-backend'.
+# Independently add --features blas-backend.
 # Run the existing ignored large fixtures separately with --run-ignored only.
-cargo clippy -p pfapack --all-targets --features 'simd-backend blas-backend' --locked -- -D warnings
+cargo clippy -p pfapack --all-targets --features blas-backend --locked -- -D warnings
 ```
 
 | Feature configuration | Ordinary tests, exit0 | Separate ignored large tests, exit0 |

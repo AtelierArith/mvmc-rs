@@ -19,11 +19,13 @@ set -uo pipefail
 out=${1:?new scratch directory for gate outputs}
 [[ ! -e $out ]] || { echo "refusing to reuse $out" >&2; exit 2; }
 mkdir -p "$out"
-export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
 profile=test-fast
-min_cells=${MVMC_MIN_MPI_GATE_CELLS:-87}
-cargo test --locked -p mvmc-core --features mpi --profile $profile --no-run || exit 2
-target=${CARGO_TARGET_DIR:-target}
+min_cells=${MVMC_MIN_MPI_GATE_CELLS:-85}
+# Cargo names each test binary on stderr; its path inside the target directory is not stable.
+cargo test --locked -p mvmc-core --features mpi --profile $profile --no-run --color never \
+  2>&1 | tee "$out/build.log" || exit 2
 mpiexec=${MPIEXEC:-mpiexec}
 inputs=extern/Julia-mVMC/examples/inputs/heisenberg_chain_real/namelist.def
 status=0
@@ -46,7 +48,12 @@ run() {
   local name=$1 n=$2
   shift 2
   local bin tests t base rc
-  bin=$(ls -S "$target/$profile/deps/$name"-* | grep -v '\.d$' | head -1)
+  bin=$(sed -n "s|^ *Executable tests/$name\.rs (\(.*\))\$|\1|p" "$out/build.log")
+  if [[ ! -x $bin ]]; then
+    echo "$name n=$n $* rc=NO-BINARY" | tee -a "$out/cells.txt"
+    status=1
+    return
+  fi
   tests=$("$bin" --ignored --list 2>/dev/null | sed -n 's/: test$//p')
   if [[ -z $tests ]]; then
     echo "$name n=$n $* rc=NO-TESTS" | tee -a "$out/cells.txt"
@@ -76,7 +83,7 @@ run() {
 for n in 2 4; do
   for name in mpi_issue178_support_matrix mpi_issue178_preparation_contract \
     mpi_issue178_sr_failure mpi_issue179_collectives mpi_issue179_mapping mpi_issue196_world \
-    mpi_issue184_parallel_scalar_contracts mpi_issue234_summary mpi_issue274_normal_initialization \
+    mpi_issue234_summary mpi_issue274_normal_initialization \
     mpi_issue177_seed_lifecycle mpi_physcal_callback_contract mpi_physcal grouped_nsplit_349 \
     mpi_issue179_matrix; do
     run $name $n
