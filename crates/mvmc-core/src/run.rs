@@ -390,13 +390,20 @@ pub struct ExpertInput {
 impl ExpertInput {
     /// Read the definitions once, retaining the base path for later parameter loads.
     pub fn parse(path: impl AsRef<Path>, enable_opt_trans: bool) -> Result<Self, String> {
-        let namelist_path = path.as_ref().to_owned();
+        Self::parse_selection(path.as_ref(), Some(enable_opt_trans))
+    }
+
+    // The namelist-only API reads OptTrans when declared. An explicit -o
+    // also selects it in the absence of an OptTrans file.
+    fn parse_selection(path: &Path, selection: Option<bool>) -> Result<Self, String> {
+        let namelist_path = path.to_owned();
         let start = TimerEnv::from_env().enabled().then(std::time::Instant::now);
         let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
             &namelist_path,
-            enable_opt_trans,
+            selection.unwrap_or(true),
         )
         .map_err(|error| error.to_string())?;
+        let enable_opt_trans = selection.unwrap_or_else(|| data.count_opt_trans_parameters() > 0);
         // C checks FlagOptTrans independently of the number of parameter
         // rows. An explicit -o must not bypass these guards via a missing file.
         if enable_opt_trans {
@@ -493,13 +500,13 @@ pub fn prepare_phys_cal_from_namelist_with_reducer<R: Reducer + ?Sized>(
     seed: Option<i64>,
     reducer: &R,
 ) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal(
-        namelist_path,
+    prepare_selected_phys_cal(
+        namelist_path.as_ref(),
         Some(opt_para_path.as_ref()),
         mode,
         seed,
         reducer,
-        true,
+        None,
     )
 }
 
@@ -512,8 +519,26 @@ pub fn prepare_phys_cal<R: Reducer + ?Sized>(
     reducer: &R,
     enable_opt_trans: bool,
 ) -> Result<PhysCalPreparation, String> {
+    prepare_selected_phys_cal(
+        namelist_path.as_ref(),
+        opt_para_path,
+        mode,
+        seed,
+        reducer,
+        Some(enable_opt_trans),
+    )
+}
+
+fn prepare_selected_phys_cal<R: Reducer + ?Sized>(
+    namelist_path: &Path,
+    opt_para_path: Option<&Path>,
+    mode: &str,
+    seed: Option<i64>,
+    reducer: &R,
+    selection: Option<bool>,
+) -> Result<PhysCalPreparation, String> {
     let input = if matches!(mode, "real" | "cmp" | "fsz") {
-        ExpertInput::parse(namelist_path, enable_opt_trans)
+        ExpertInput::parse_selection(namelist_path, selection)
     } else {
         Err(format!("mode must be :real, :cmp, or :fsz; got :{mode}"))
     };
