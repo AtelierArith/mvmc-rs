@@ -1,0 +1,95 @@
+use super::*;
+
+#[derive(Debug)]
+struct ScalingReducer {
+    world: usize,
+    rank: usize,
+}
+
+impl Reducer for ScalingReducer {
+    fn allreduce_sum_f64(&self, values: &mut [f64]) {
+        for value in values {
+            *value *= self.world as f64;
+        }
+    }
+
+    fn allreduce_sum_c64(&self, values: &mut [Complex64]) {
+        for value in values {
+            *value *= self.world as f64;
+        }
+    }
+
+    fn allreduce_sum_i64(&self, values: &mut [i64]) {
+        for value in values {
+            *value *= self.world as i64;
+        }
+    }
+
+    fn world_size(&self) -> usize {
+        self.world
+    }
+
+    fn rank(&self) -> usize {
+        self.rank
+    }
+}
+
+#[test]
+fn sample_parallel_reduction_sums_energy_and_sr_buffers() {
+    let mut state = VmcOptimizationState::zeros(2, 2, 0, 1, 1, 2, true, false);
+    state.energy.wc = Complex64::new(3.0, 0.0);
+    state.sr_opt.sr_opt_oo[0] = Complex64::new(4.0, -1.0);
+    state.sr_opt.sr_opt_ho[0] = Complex64::new(-2.0, 0.5);
+    reduce_accumulators(&mut state, &ScalingReducer { world: 2, rank: 1 }, true);
+    assert_eq!(state.energy.wc, Complex64::new(6.0, 0.0));
+    assert_eq!(state.sr_opt.sr_opt_oo[0], Complex64::new(8.0, -2.0));
+    assert_eq!(state.sr_opt.sr_opt_ho[0], Complex64::new(-4.0, 1.0));
+}
+
+#[test]
+fn accumulator_reduction_selects_only_active_sr_branch_in_exact_order() {
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct RecordingReducer(RefCell<Vec<(&'static str, usize)>>);
+    impl Reducer for RecordingReducer {
+        fn allreduce_sum_f64(&self, values: &mut [f64]) {
+            self.0.borrow_mut().push(("real", values.len()));
+            values.iter_mut().for_each(|value| *value *= 2.0);
+        }
+        fn allreduce_sum_c64(&self, values: &mut [Complex64]) {
+            self.0.borrow_mut().push(("complex", values.len()));
+            values.iter_mut().for_each(|value| *value *= 2.0);
+        }
+        fn allreduce_sum_i64(&self, _: &mut [i64]) {
+            panic!("no integer accumulator reduction");
+        }
+    }
+    for all_complex in [false, true] {
+        let mut state = VmcOptimizationState::zeros(2, 2, 0, 1, 1, 2, true, false);
+        state.sr_opt.sr_opt_oo.fill(Complex64::new(3.0, -4.0));
+        state.sr_opt.sr_opt_ho.fill(Complex64::new(-5.0, 6.0));
+        state.sr_opt.sr_opt_oo_real.fill(7.0);
+        state.sr_opt.sr_opt_ho_real.fill(-8.0);
+        let before = state.sr_opt.clone();
+        let reducer = RecordingReducer::default();
+        reduce_accumulators(&mut state, &reducer, all_complex);
+        let expected = if all_complex {
+            assert_eq!(state.sr_opt.sr_opt_oo_real, before.sr_opt_oo_real);
+            assert_eq!(state.sr_opt.sr_opt_ho_real, before.sr_opt_ho_real);
+            vec![
+                ("complex", 5),
+                ("complex", before.sr_opt_oo.len()),
+                ("complex", before.sr_opt_ho.len()),
+            ]
+        } else {
+            assert_eq!(state.sr_opt.sr_opt_oo, before.sr_opt_oo);
+            assert_eq!(state.sr_opt.sr_opt_ho, before.sr_opt_ho);
+            vec![
+                ("complex", 5),
+                ("real", before.sr_opt_oo_real.len()),
+                ("real", before.sr_opt_ho_real.len()),
+            ]
+        };
+        assert_eq!(*reducer.0.borrow(), expected);
+    }
+}

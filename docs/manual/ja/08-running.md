@@ -99,7 +99,7 @@ C との相違(いずれも C 側の欠陥または未定義動作): `N <= 0` �
 > - Rust: `run_physcal_with_selected_backend` — `crates/mvmc-cli/src/lib.rs:985`
 > - Rust: `prepare_physcal` — `crates/mvmc-cli/src/lib.rs:1154`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1935`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1626`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
 > - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:847`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
@@ -147,10 +147,10 @@ mvmc namelist.def zqp_opt.dat --out-dir phys    # --physcal zqp_opt.dat と同�
 > **実装**
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:517`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:907`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:381`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:782`
 > - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
-> - 整合性: `vmc_phys_cal_in_place_timed` は、C の PhysCal 分岐が暗黙に行うとおり、作業用コピー上で `vmc_calc_mode = 1` を強制します(`run.rs:811`)。
+> - 整合性: `vmc_phys_cal_in_place_timed` は、C の PhysCal 分岐が暗黙に行うとおり、作業用コピー上で `vmc_calc_mode = 1` を強制します(`run.rs:870`)。
 
 ## 8.3 スレッドとBLAS
 
@@ -223,7 +223,7 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 
 すべての出力ファイルは**ワールドランク 0 のみ**が書き出します(`Reducer::is_output_root`, `crates/mvmc-core/src/reducer.rs:134`。グループ化されたコミュニケータでは
 グループ 0 のローカルランク 0 で、同じプロセスです)。他のランクは計算とリダクションには参加しますが、書き出しは行いません。明示的な `--out-dir` は
-ルートだけがアクセスするため、ランクごとにローカルでもかまいません(`RunConfig` のドキュメント, `run.rs:1206`)。コンソール出力とタイマーファイルも同様です。
+ルートだけがアクセスするため、ランクごとにローカルでもかまいません(`RunConfig` のドキュメント, `run.rs:1593`)。コンソール出力とタイマーファイルも同様です。
 失敗は集団的に合意されるため、いずれかのランクが失敗すると、ハングせずにすべてのランクが停止します。
 
 > **実装**
@@ -234,8 +234,8 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
-> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1948`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1817`
+> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1639`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1931`
 > - 整合性: コミュニケータの幅は `vmcmain.c:239-256` に従います(`NSplitSize` はコミュニケータの*幅*であり、連鎖の本数ではありません)。サンプルの範囲は `SplitLoop` に従います。C のグリーン関数のリダクションはランク 0 のみに集約されますが、Rust は累積量を all-reduce でリダクションしてルートが書き出すため、ファイルの内容は同じになります。
 
 ## 8.5 環境変数
