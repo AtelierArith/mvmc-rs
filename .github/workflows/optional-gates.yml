@@ -21,8 +21,8 @@ name: Explicit bounded optional gates
         type: string
       explicit_mpi_gates:
         description: >-
-          Run the FULL set of explicit MPI gates (every ignored test of the mpi feature,
-          2 and 4 ranks, including the rank-wise native-C matrix of #179) with provenance.
+          Run the explicit core and CLI MPI regression matrix (including the
+          rank-wise native-C matrix of #179) with provenance.
           Outside the bounded-family ledger: its own job status is the verdict (NotRun when
           not selected; fails closed on any failing or missing cell). Use family=none to
           dispatch only this job.
@@ -202,7 +202,7 @@ jobs:
   mpi-explicit:
     # Outside the bounded-family aggregate ledger (like ctest-long): the job status is
     # the verdict. Skipped (NotRun) unless explicitly selected. Fails closed.
-    name: Explicit full MPI gate set, 2 and 4 ranks (Linux x86_64)
+    name: Explicit MPI regression matrix (Linux x86_64)
     if: inputs.explicit_mpi_gates
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -222,14 +222,17 @@ jobs:
           tools: nextest
       - name: Match MPI PMI1 and Hydra before compiling
         run: |
-          sudo apt-get install -y libucx-dev gfortran build-essential
+          sudo apt-get install -y jq libucx-dev gfortran build-essential
           bash scripts/issue234/native/install-pmi1-mpich.sh "$GITHUB_WORKSPACE" \
             "$RUNNER_TEMP/explicit-mpich-$RUN_ID-$ATTEMPT" \
             "$RUNNER_TEMP/explicit-mpi-provider-$RUN_ID-$ATTEMPT"
-      - name: Run every explicit MPI gate (fails closed)
+      - name: Run the explicit MPI regression matrix
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/optional-mpi-explicit
-        run: scripts/run_explicit_mpi_gates.sh "$RUNNER_TEMP/explicit-mpi-gates-$RUN_ID-$ATTEMPT"
+          UCX_TLS: self,sm,tcp
+        run: |
+          MPIEXEC="$MVMC_ISSUE234_MPI_PREFIX/bin/mpiexec" \
+            scripts/run_explicit_mpi_gates.sh "$RUNNER_TEMP/explicit-mpi-gates-$RUN_ID-$ATTEMPT"
       - name: Report status (NotRun/Unverified are not Pass)
         if: always()
         run: |
@@ -246,6 +249,7 @@ jobs:
           name: optional-mpi-explicit-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/explicit-mpi-gates-${{ github.run_id }}-${{ github.run_attempt }}/provenance.txt
+            ${{ runner.temp }}/explicit-mpi-gates-${{ github.run_id }}-${{ github.run_attempt }}/inventory.json
             ${{ runner.temp }}/explicit-mpi-gates-${{ github.run_id }}-${{ github.run_attempt }}/cells.txt
             ${{ runner.temp }}/explicit-mpi-gates-${{ github.run_id }}-${{ github.run_attempt }}/summary.md
             ${{ runner.temp }}/explicit-mpi-gates-${{ github.run_id }}-${{ github.run_attempt }}/*.log

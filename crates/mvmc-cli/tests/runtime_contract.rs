@@ -51,30 +51,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(feature = "mpi")]
-fn mpi_cli_command() -> Command {
-    let version = Command::new("mpirun").arg("--version").output().unwrap();
-    assert!(version.status.success(), "cannot identify MPI launcher");
-    let metadata = format!(
-        "{}{}",
-        String::from_utf8_lossy(&version.stdout),
-        String::from_utf8_lossy(&version.stderr)
-    );
-    let mut command = Command::new("timeout");
-    command.args(["--kill-after=5s", "45s", "mpirun"]);
-    if metadata.contains("Open MPI") || metadata.contains("OpenRTE") {
-        command.arg("--oversubscribe");
-    } else {
-        assert!(
-            metadata.contains("HYDRA build details"),
-            "unsupported MPI launcher metadata: {metadata}"
-        );
-        // Wait for each rank's own exit status after collective CLI errors,
-        // rather than requesting Hydra's automatic peer cleanup.
-        // The outer timeout still detects deadlocks and forces termination.
-        command.arg("-disable-auto-cleanup");
-    }
-    command
-}
+#[path = "support/mpi.rs"]
+mod mpi;
 
 struct TestDir(PathBuf);
 
@@ -239,7 +217,7 @@ fn grouped_normal_physcal_cli_succeeds_on_two_and_four_ranks() {
     fs::write(modpara, text).unwrap();
     for ranks in [2, 4] {
         let out_dir = dir.0.join(format!("out-{ranks}"));
-        let output = mpi_cli_command()
+        let output = mpi::cli_command("45s")
             .arg("-n")
             .arg(ranks.to_string())
             .arg(env!("CARGO_BIN_EXE_mvmc"))
@@ -248,10 +226,6 @@ fn grouped_normal_physcal_cli_succeeds_on_two_and_four_ranks() {
             .arg(&fixed)
             .args(["--seed", "1", "--mode", "real", "--out-dir"])
             .arg(&out_dir)
-            .env("OMPI_ALLOW_RUN_AS_ROOT", "1")
-            .env("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
-            .env("OPENBLAS_NUM_THREADS", "1")
-            .env("OMP_NUM_THREADS", "1")
             .output()
             .unwrap();
         assert!(
@@ -332,7 +306,7 @@ fn asymmetric_physcal_cli_errors_are_collective_before_output() {
         if fault == "setup" {
             fs::write(&blocked, "not a directory").unwrap();
         }
-        let mut command = mpi_cli_command();
+        let mut command = mpi::cli_command("45s");
         for rank in 0..2 {
             if rank != 0 {
                 command.arg(":");
@@ -358,13 +332,7 @@ fn asymmetric_physcal_cli_errors_are_collective_before_output() {
                     &output_dir
                 });
         }
-        let output = command
-            .env("OMPI_ALLOW_RUN_AS_ROOT", "1")
-            .env("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
-            .env("OPENBLAS_NUM_THREADS", "1")
-            .env("OMP_NUM_THREADS", "1")
-            .output()
-            .unwrap();
+        let output = command.output().unwrap();
         assert!(
             !output.status.success(),
             "{fault} unexpectedly succeeded: stdout={} stderr={}",
@@ -413,7 +381,7 @@ fn mismatched_valid_cli_controls_fail_collectively_before_output() {
         .join("../../extern/Julia-mVMC/examples/inputs/heisenberg_chain_real/namelist.def");
     for fault in ["nsteps", "run-kind", "mode", "sample-count"] {
         let output_dir = dir.0.join(format!("out-{fault}"));
-        let mut command = mpi_cli_command();
+        let mut command = mpi::cli_command("45s");
         for rank in 0..2 {
             if rank != 0 {
                 command.arg(":");
@@ -447,13 +415,7 @@ fn mismatched_valid_cli_controls_fail_collectively_before_output() {
             ]);
             command.args(["--seed", "1", "--out-dir"]).arg(&output_dir);
         }
-        let output = command
-            .env("OMPI_ALLOW_RUN_AS_ROOT", "1")
-            .env("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
-            .env("OPENBLAS_NUM_THREADS", "1")
-            .env("OMP_NUM_THREADS", "1")
-            .output()
-            .unwrap();
+        let output = command.output().unwrap();
         assert!(
             !output.status.success(),
             "{fault} unexpectedly succeeded: stdout={} stderr={}",

@@ -11,6 +11,10 @@ use std::{fs, path::Path, process::Command};
 
 use mvmc_core::sampling::repair::{drift_file_name, DRIFT_FILE_HEADER};
 
+#[cfg(feature = "mpi")]
+#[path = "support/mpi.rs"]
+mod mpi;
+
 fn fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/native_c_lanczos_repair/_sources/pp_L4_U4_SP")
@@ -171,22 +175,10 @@ fn multidef_drift_files_are_named_after_the_world_rank() {
             .unwrap();
         }
         fs::write(work.join("dirs.txt"), "a\nb\n").unwrap();
-        let version = Command::new("mpirun").arg("--version").output().unwrap();
-        let open_mpi = String::from_utf8_lossy(&version.stdout).contains("Open MPI")
-            || String::from_utf8_lossy(&version.stdout).contains("OpenRTE");
-        let mut command = Command::new("timeout");
-        command.args(["--kill-after=5s", "120s", "mpirun"]);
-        if open_mpi {
-            command.arg("--oversubscribe");
-        }
-        let output = command
+        let output = mpi::cli_command("120s")
             .current_dir(&work)
             .args(["-n", &world.to_string(), env!("CARGO_BIN_EXE_mvmc")])
             .args(["-m", "2", "dirs.txt", "namelist.def", "zqp_opt.dat"])
-            .env("OMPI_ALLOW_RUN_AS_ROOT", "1")
-            .env("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
-            .env("OMP_NUM_THREADS", "1")
-            .env("OPENBLAS_NUM_THREADS", "1")
             .env_remove("MVMC_SAMPLER_REPAIR")
             .env_remove("MVMC_SAMPLER_DRIFT_LOG")
             .output()

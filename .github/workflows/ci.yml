@@ -34,6 +34,8 @@ jobs:
           sh -n .devcontainer/build-jobs.sh
           bash -n scripts/issue234/native/install-pmi1-mpich.sh
           bash .devcontainer/test-build-parallelism.sh
+      - name: Reject missing and empty explicit MPI test inventories
+        run: bash scripts/test_explicit_mpi_gate_inventory.sh
 
   tests:
     name: Tests (${{ matrix.platform.name }}, ${{ matrix.configuration.name }})
