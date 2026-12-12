@@ -267,13 +267,14 @@ cargo run --release -p mvmc-cli --example heisenberg_chain_real
 cargo run -p xtask -- bench-julia --steps 50 --reps 3 --warmups 1 --threads 1
 ```
 
-## Out of scope
+## Supported modes and limitations
 
 The authoritative list of rejected inputs is [the supported/rejected matrix in the manual](docs/manual/07-input-files.md#75-supported-and-rejected-inputs) (`crates/mvmc-core/src/validation.rs`).
 
-- CPU Expert mode supports [BackFlow and N-body operators](docs/BACKFLOW.md) for normal and general orbitals using C 1.5.0. This includes complex SR, antiperiodic translations and first-step BackFlow Lanczos for normal orbitals.
+- CPU Expert mode supports [BackFlow and N-body operators](docs/BACKFLOW.md) for normal and general orbitals using C 1.5.0. This includes complex SR, antiperiodic translations and first-step BackFlow Lanczos with diagonal and transfer terms.
 - `SpinJastrow` is rejected. The mVMC 1.4.0 SR-CG options `useDiagScale` (or `NSRCG 2`), `NSRCGFallback` and `RescaleSmat` follow C on the CPU (#682) and in resident real GPU Opt (#694). `NSRCG >= 2` selects CG with `NStore != 0`; `NStore = 0` is rejected because C leaves its storage undefined.
-- Lanczos corrections for FSZ/general orbitals (also rejected by C), or with spin-changing `Trans` (rejected). The single-step Lanczos correction itself (`NLanczosMode` 1/2) is implemented.
+- General orbitals support first-step Lanczos energy with diagonal and transfer terms, including spin changes in free-spin runs. Normal orbitals also support a [second step](tests/fixtures/lanczos2_809/README.md) and a separate [near-zero guide](tests/fixtures/guide_809/README.md). The stabilized estimator is unsupported.
+- [Grand-canonical CPU sampling](tests/fixtures/gc_811/README.md) supports complex general and anti-parallel pairing, anomalous observables and dense SR. It excludes BackFlow and Lanczos.
 - The `cimpl_utu2inv!` ccall path and `fimpl_zsktf2_/_dsktf2_` Fortran wrappers from `PfaPack.jl` — the optimizer's hot path uses the pure-Julia routines, so we port those directly and drop the FFI surface entirely (no `gfortran` / `g++` required).
 
 ## License

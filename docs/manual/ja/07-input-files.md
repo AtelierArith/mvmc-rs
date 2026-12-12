@@ -146,7 +146,7 @@ BF bf.def
 BFRange rangebf.def
 ```
 
-`NLocalSpin=0`、`NSPGaussLeg=1`、`NExUpdatePath=0` または `1` を使います。RBM と OptTrans は無効にしてください。`BFRange` では各サイトに自分自身と相互に結ばれた近傍を指定します。反周期境界（`NMPTrans < 0`）では第 4 列に境界位相（+1 または −1）が必要です。
+`NLocalSpin=0`、`NSPGaussLeg=1`、`NExUpdatePath=0` または `1` を使います。RBM を無効にしてください。通常軌道では OptTrans も無効にします。`BFRange` では各サイトに自分自身と相互に結ばれた近傍を指定します。反周期境界（`NMPTrans < 0`）では第 4 列に境界位相（+1 または −1）が必要です。
 
 一般軌道では `NExUpdatePath=0` と `reweight=0` が必要です。対角項と移動項のみの PhysCal で第 1 段 Lanczos が使えます。`NLanczosMode=0` なら OptTrans を 1 成分指定できます。スピンを変える演算子には `2Sz=-1` を指定します。
 

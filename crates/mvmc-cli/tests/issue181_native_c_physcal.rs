@@ -282,10 +282,13 @@ fn run_with_env(
         let parsed = mvmc_expert_parsers::parse_expert_mode_files(inputs.join("namelist.def"));
         let declared = if name == "heisenberg_fsz_lanczos1_gauss8" {
             // v1.5.0 readdef.c:1463 rejects this before resetting NSPGaussLeg.
-            assert!(parsed.unwrap_err().to_string().contains("FSZ Lanczos requires NSPGaussLeg"));
+            assert!(parsed
+                .unwrap_err()
+                .to_string()
+                .contains("FSZ Lanczos requires NSPGaussLeg"));
             "fsz"
         } else {
-            let parsed=parsed.unwrap();
+            let parsed = parsed.unwrap();
             if parsed.i_flg_orbital_general != 0 {
                 "fsz"
             } else if mvmc_core::get_all_complex_flag(&parsed).unwrap() {

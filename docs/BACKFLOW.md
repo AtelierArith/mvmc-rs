@@ -76,3 +76,15 @@ General BackFlow allows a single active OptTrans component outside Lanczos. RBM 
 
 See the [input manual](manual/07-input-files.md), [output manual](manual/09-output-files.md)
 and [C reference generation instructions](../tests/fixtures/backflow_805/README.md).
+
+## Additional 1.5.0 inputs
+
+The [general-orbital Lanczos checks](../tests/fixtures/fsz_lanczos_809/README.md)
+include complex spin-changing transfers without BackFlow. The
+[OptTrans case](../tests/fixtures/backflow_opttrans_809/README.md)
+checks a single active sector with BackFlow under antiperiodic boundaries.
+The [grand-canonical fixtures](../tests/fixtures/gc_811/README.md)
+exercise number fluctuations, ordered pair operators and spin projection.
+
+The stabilized first-step estimator, high-precision refinement and
+Lanczos with t-J or doublon-only updates remain outside this coverage.
