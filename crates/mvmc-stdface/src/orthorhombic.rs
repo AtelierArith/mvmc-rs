@@ -51,6 +51,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     mu::print_val_d(o, "Gamma", &mut s.Gamma, 0.0);
     mu::print_val_d(o, "Gamma_y", &mut s.Gamma_y, 0.0);
 
+    crate::lattice3d::reject_directional_third(o, s)?;
     if s.model == "spin" {
         mu::print_val_i(o, "2S", &mut s.S2, 1);
         mu::print_val_d(o, "D", &mut s.D[2][2], 0.0);
@@ -107,9 +108,6 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::not_used_j(o, "J0'", s.J0pAll, &s.J0p)?;
         mu::not_used_j(o, "J1'", s.J1pAll, &s.J1p)?;
         mu::not_used_j(o, "J2'", s.J2pAll, &s.J2p)?;
-        mu::not_used_j(o, "J0''", s.J0ppAll, &s.J0pp)?;
-        mu::not_used_j(o, "J1''", s.J1ppAll, &s.J1pp)?;
-        mu::not_used_j(o, "J2''", s.J2ppAll, &s.J2pp)?;
         // Not reproduced from C: J' and J'' are the keys the spin model uses.
         mu::not_used_j(o, "J'", s.JpAll, &s.Jp)?;
         mu::not_used_j(o, "J''", s.JppAll, &s.Jpp)?;

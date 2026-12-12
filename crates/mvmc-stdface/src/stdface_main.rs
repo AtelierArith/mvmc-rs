@@ -1218,7 +1218,12 @@ fn check_mod_para(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     if s.NVMCCalMode == 1 {
         mu::not_used_i(o, "NSROptItrSmp", s.NSROptItrSmp)?;
     }
-    mu::print_val_i(o, "NSROptItrSmp", &mut s.NSROptItrSmp, s.NSROptItrStep / 10);
+    mu::print_val_i(
+        o,
+        "NSROptItrSmp",
+        &mut s.NSROptItrSmp,
+        (s.NSROptItrStep / 10).max(1),
+    );
 
     mu::print_val_i(o, "NVMCWarmUp", &mut s.NVMCWarmUp, 10);
     mu::print_val_i(o, "NVMCInterval", &mut s.NVMCInterval, 1);

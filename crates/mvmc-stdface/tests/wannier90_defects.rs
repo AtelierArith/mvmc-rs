@@ -1,5 +1,5 @@
-//! Wannier90 behaviour where the C program reads uninitialised memory (#357); the Rust port
-//! defines it. These inputs have no deterministic C output, so there is no C fixture.
+//! Wannier90 files with missing interactions. C v1.5.0 validates both ends of each
+//! superexchange bond and skips absent optional files.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ fn out_dir(name: &str) -> PathBuf {
 #[test]
 fn spin_model_without_onsite_u_reports_an_error_instead_of_reading_garbage() {
     // `wannier_square_hubbard_no_ur` ships hopping data but no `zvo_ur.dat`: the spin
-    // super-exchange needs the on-site U of every orbital (C: uninitialised `Uspin`).
+    // superexchange needs the on-site U of every participating orbital.
     let out = out_dir("nou");
     let input = b"model = \"Spin\"\nlattice = \"wannier90\"\nW = 2\nL = 2\n2Sz = 0\n";
     let result = stdface_main_bytes_in(
@@ -32,15 +32,15 @@ fn spin_model_without_onsite_u_reports_an_error_instead_of_reading_garbage() {
     );
     let failure = result.expect_err("must fail");
     assert_eq!(failure.error, StdFaceError::Exit(-1));
-    assert!(failure
-        .stderr
-        .contains("the on-site Coulomb U of a Wannier orbital is not found"));
+    assert!(failure.stderr.contains(
+        "Wannier90 superexchange requires finite, nonzero on-site U for orbitals 1 and 1"
+    ));
     let _ = fs::remove_dir_all(out);
 }
 
 #[test]
 fn missing_hopping_ur_and_jr_files_are_skipped_without_terms() {
-    // C frees uninitialised pointers when a file is skipped (crash); the port keeps the message
+    // C 1.5.0 initializes missing file pointers and keeps the message
     // and produces no terms.
     let out = out_dir("skip");
     let dir = out_dir("skip-data");

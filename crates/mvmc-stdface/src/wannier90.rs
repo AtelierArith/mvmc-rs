@@ -12,7 +12,7 @@ use crate::cfmt;
 use crate::model_util as mu;
 use crate::out::{exit, Out, Res};
 use crate::outf;
-use crate::scanner::{Scanner, EOF};
+mod reader;
 use crate::vals::{StdIntList, NAN_I};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,12 +60,6 @@ fn check_in_box(rvec: &[i32; 3], inv: &[[f64; 3]; 3]) -> bool {
     judge[0].abs() <= 1.0 && judge[1].abs() <= 1.0 && judge[2].abs() <= 1.0
 }
 
-fn tau_at(s: &StdIntList, wan: usize, k: usize) -> f64 {
-    // C defect: indexes `tau` with the band index of the file, which is out of bounds when the
-    // file has more bands than Wannier centres; such terms read 0 here.
-    s.tau.get(wan).map_or(0.0, |t| t[k])
-}
-
 /// `geometry_W90`: `<CDataFileHead>_geom.dat`.
 fn geometry_w90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     let filename = format!("{}_geom.dat", s.CDataFileHead);
@@ -76,26 +70,11 @@ fn geometry_w90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         ));
         return exit(-1);
     };
-    let mut sc = Scanner::new(&data);
-    let mut ierr = 0;
-    for ii in 0..3 {
-        let mut row = [s.direct[ii][0], s.direct[ii][1], s.direct[ii][2]];
-        ierr = sc.scan_doubles(&mut row);
-        s.direct[ii] = row;
-    }
-    if ierr == EOF {
-        o.print(&format!("{ierr}\n"));
-    }
-    let mut nsite_uc = s.NsiteUC;
-    sc.scan_int(&mut nsite_uc);
-    s.NsiteUC = nsite_uc;
+    s.tau = reader::read(o, &filename, &data, |reader| {
+        reader.geometry(s.NCell, &mut s.direct)
+    })?;
+    s.NsiteUC = s.tau.len() as i32;
     outf!(o, "    Number of Correlated Sites = {}\n", s.NsiteUC);
-    s.tau = vec![[0.0; 3]; s.NsiteUC.max(0) as usize];
-    for isite in 0..s.tau.len() {
-        let mut row = [0.0; 3];
-        sc.scan_doubles(&mut row);
-        s.tau[isite] = row;
-    }
     o.print("    Direct lattice vectors:\n");
     for ii in 0..3 {
         outf!(
@@ -133,55 +112,33 @@ fn read_w90(
     cutoff_rvec: &[[f64; 3]; 3],
     cutoff_length: f64,
     lambda: f64,
-) -> Terms {
+) -> Res<Terms> {
     let Ok(data) = std::fs::read(o.data_dir.join(filename)) else {
         outf!(o, "\n  Skip to read the file {filename}. \n\n");
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let nsite_uc = s.NsiteUC.max(0) as usize;
     let flg_vec = cutoff_rvec[0][0] != NAN_I as f64;
-    let mut sc = Scanner::new(&data);
-    sc.fgets();
-    let (mut n_wan, mut n_wsc) = (0i32, 0i32);
-    sc.scan_int(&mut n_wan);
-    sc.scan_int(&mut n_wsc);
-    let (n_wan, n_wsc) = (n_wan.max(0) as usize, n_wsc.max(0) as usize);
-    for _ in 0..n_wsc {
-        let mut ii = 0;
-        sc.scan_int(&mut ii);
-    }
-    let mut mat_tot =
-        vec![vec![vec![C64::real(0.0); n_wan.max(nsite_uc)]; n_wan.max(nsite_uc)]; n_wsc];
-    let mut indx_tot = vec![[0i32; 3]; n_wsc];
+    let (indx_tot, mut mat_tot) =
+        reader::read(o, filename, &data, |reader| reader.matrix(nsite_uc))?;
+    let n_wsc = indx_tot.len();
     let inverse_rvec = if flg_vec {
         calc_inverse_matrix(cutoff_rvec)
     } else {
         [[0.0; 3]; 3]
     };
 
-    let (mut iwan0, mut jwan0) = (0i32, 0i32);
-    let mut dtmp = [0.0f64; 2];
     for iwsc in 0..n_wsc {
-        for iwan in 0..n_wan {
-            for jwan in 0..n_wan {
-                let mut ints = [
-                    indx_tot[iwsc][0],
-                    indx_tot[iwsc][1],
-                    indx_tot[iwsc][2],
-                    iwan0,
-                    jwan0,
-                ];
-                sc.scan_row(&mut ints, &mut dtmp);
-                indx_tot[iwsc] = [ints[0], ints[1], ints[2]];
-                iwan0 = ints[3];
-                jwan0 = ints[4];
+        for iwan in 0..nsite_uc {
+            for jwan in 0..nsite_uc {
+                let z = mat_tot[iwsc][iwan][jwan];
+                let mut dtmp = [z.re, z.im];
                 // Euclid length
                 let mut d_r = [0.0f64; 3];
                 for ii in 0..3 {
                     for jj in 0..3 {
                         d_r[ii] += s.direct[jj][ii]
-                            * (tau_at(s, jwan, jj) - tau_at(s, iwan, jj)
-                                + indx_tot[iwsc][jj] as f64);
+                            * (s.tau[jwan][jj] - s.tau[iwan][jj] + indx_tot[iwsc][jj] as f64);
                     }
                 }
                 let length = (d_r[0] * d_r[0] + d_r[1] * d_r[1] + d_r[2] * d_r[2]).sqrt();
@@ -198,11 +155,8 @@ fn read_w90(
                 {
                     dtmp = [0.0, 0.0];
                 }
-                if iwan0 <= s.NsiteUC && jwan0 <= s.NsiteUC && iwan0 >= 1 && jwan0 >= 1 {
-                    // lambda * (dtmp[0] + I * dtmp[1])
-                    mat_tot[iwsc][iwan0 as usize - 1][jwan0 as usize - 1] =
-                        C64::real_plus(dtmp[0], C64::I.scale(dtmp[1])).scale(lambda);
-                }
+                mat_tot[iwsc][iwan][jwan] =
+                    C64::real_plus(dtmp[0], C64::I.scale(dtmp[1])).scale(lambda);
             }
         }
         // (1) Apply inversion symmetry and delete duplication
@@ -292,38 +246,19 @@ fn read_w90(
         "      Total number of EFFECTIVE term = {}\n",
         values.len()
     );
-    (indices, values)
+    Ok((indices, values))
 }
 
-/// Density matrix `D[R][i][j]` on the box `Rmin..=Rmax` (`read_density_matrix`).
-struct DenMat {
-    rmin: [i32; 3],
-    rmax: [i32; 3],
-    n: usize,
-    data: Vec<C64>,
-}
+/// Unlisted R vectors have zero density. Store only listed blocks so a
+/// sparse file with widely separated translations needs no dense box.
+#[derive(Default)]
+struct DenMat(std::collections::HashMap<[i32; 3], reader::Block>);
 
 impl DenMat {
-    fn slot(&self, r: [i32; 3], i: usize, j: usize) -> Option<usize> {
-        for ii in 0..3 {
-            if r[ii] < self.rmin[ii] || r[ii] > self.rmax[ii] {
-                return None;
-            }
-        }
-        if i >= self.n || j >= self.n {
-            return None;
-        }
-        let nr = |k: usize| (self.rmax[k] - self.rmin[k] + 1) as usize;
-        let ix = |k: usize| (r[k] - self.rmin[k]) as usize;
-        Some((((ix(0) * nr(1) + ix(1)) * nr(2) + ix(2)) * self.n + i) * self.n + j)
-    }
-
-    /// `D[R][i][j]`; an index outside the stored range is out of bounds in C, here 0.
     fn get(&self, r: [i32; 3], i: i32, j: i32) -> C64 {
-        match self.slot(r, i as usize, j as usize) {
-            Some(k) => self.data[k],
-            None => C64::real(0.0),
-        }
+        self.0
+            .get(&r)
+            .map_or(C64::real(0.), |b| b[i as usize][j as usize])
     }
 }
 
@@ -334,80 +269,34 @@ fn read_density_matrix(o: &mut Out, s: &StdIntList, filename: &str) -> Res<DenMa
         ));
         return exit(-1);
     };
-    let nsite_uc = s.NsiteUC.max(0) as usize;
-    let mut sc = Scanner::new(&data);
-    sc.fgets();
-    let (mut n_wan, mut n_wsc) = (0i32, 0i32);
-    let ierr = sc.scan_int(&mut n_wan);
-    if ierr == EOF {
-        o.print(&format!("{ierr} \n"));
-    }
-    sc.scan_int(&mut n_wsc);
-    let (n_wan, n_wsc) = (n_wan.max(0) as usize, n_wsc.max(0) as usize);
-    for _ in 0..n_wsc {
-        let mut ii = 0;
-        sc.scan_int(&mut ii);
-    }
-    let dim = n_wan.max(nsite_uc);
-    let mut mat_tot = vec![vec![vec![C64::real(0.0); dim]; dim]; n_wsc];
-    let mut indx_tot = vec![[0i32; 3]; n_wsc];
-    let (mut rmin, mut rmax) = ([0i32; 3], [0i32; 3]);
-    let (mut iwan0, mut jwan0) = (0i32, 0i32);
-    let mut dtmp = [0.0f64; 2];
-    for iwsc in 0..n_wsc {
-        for _iwan in 0..n_wan {
-            for _jwan in 0..n_wan {
-                let mut ints = [
-                    indx_tot[iwsc][0],
-                    indx_tot[iwsc][1],
-                    indx_tot[iwsc][2],
-                    iwan0,
-                    jwan0,
-                ];
-                sc.scan_row(&mut ints, &mut dtmp);
-                indx_tot[iwsc] = [ints[0], ints[1], ints[2]];
-                iwan0 = ints[3];
-                jwan0 = ints[4];
-                if iwan0 <= s.NsiteUC && jwan0 <= s.NsiteUC && iwan0 >= 1 && jwan0 >= 1 {
-                    mat_tot[iwsc][iwan0 as usize - 1][jwan0 as usize - 1] =
-                        C64::real_plus(dtmp[0], C64::I.scale(dtmp[1]));
-                }
-                for ii in 0..3 {
-                    if indx_tot[iwsc][ii] < rmin[ii] {
-                        rmin[ii] = indx_tot[iwsc][ii];
-                    }
-                    if indx_tot[iwsc][ii] > rmax[ii] {
-                        rmax[ii] = indx_tot[iwsc][ii];
-                    }
-                }
+    let n = s.NsiteUC as usize;
+    let mut rmin = [0; 3];
+    let mut rmax = [0; 3];
+    let mut nr = [0; 3];
+    let den = reader::read(o, filename, &data, |reader| {
+        let (indices, blocks) = reader.matrix(n)?;
+        for r in &indices {
+            for k in 0..3 {
+                rmin[k] = rmin[k].min(r[k]);
+                rmax[k] = rmax[k].max(r[k]);
             }
         }
-    }
-    let nr = [
-        rmax[0] - rmin[0] + 1,
-        rmax[1] - rmin[1] + 1,
-        rmax[2] - rmin[2] + 1,
-    ];
+        // Preserve the v1.5.0 dense dimension contract even with sparse storage.
+        let mut bytes = n * n * std::mem::size_of::<C64>();
+        for k in 0..3 {
+            nr[k] = rmax[k]
+                .checked_sub(rmin[k])
+                .and_then(|v| v.checked_add(1))
+                .ok_or("density R extent is too large")?;
+            bytes = bytes
+                .checked_mul(nr[k] as usize)
+                .ok_or("dimensions are too large")?;
+        }
+        Ok(DenMat(indices.into_iter().zip(blocks).collect()))
+    })?;
     outf!(o, "      Minimum R : {} {} {}\n", rmin[0], rmin[1], rmin[2]);
     outf!(o, "      Maximum R : {} {} {}\n", rmax[0], rmax[1], rmax[2]);
     outf!(o, "      Numver of R : {} {} {}\n", nr[0], nr[1], nr[2]);
-    let mut den = DenMat {
-        rmin,
-        rmax,
-        n: nsite_uc,
-        data: vec![C64::real(0.0); (nr[0] * nr[1] * nr[2]).max(0) as usize * nsite_uc * nsite_uc],
-    };
-    for iwsc in 0..n_wsc {
-        // C defect: copies `nWan x nWan` into `NsiteUC x NsiteUC` arrays (heap overflow when the
-        // file has more bands than Wannier centres); only the first NsiteUC bands are kept.
-        for iwan in 0..nsite_uc.min(n_wan) {
-            for jwan in 0..nsite_uc.min(n_wan) {
-                if let Some(k) = den.slot(indx_tot[iwsc], iwan, jwan) {
-                    den.data[k] = mat_tot[iwsc][iwan][jwan];
-                }
-            }
-        }
-    }
     Ok(den)
 }
 
@@ -534,6 +423,9 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     }
     for i in 0..3 {
         for j in 0..3 {
+            if s.box_[i][j] == NAN_I {
+                continue;
+            }
             let name = format!("cutoff_tVec[{i}][{j}]");
             mu::print_val_d(
                 o,
@@ -553,7 +445,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         &s.cutoff_tVec,
         s.cutoff_length_t,
         1.0,
-    );
+    )?;
 
     // Read Coulomb
     o.print("\n  @ Wannier90 Coulomb \n\n");
@@ -564,6 +456,9 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     mu::print_val_i(o, "cutoff_UR[2]", &mut s.cutoff_UR[2], 0);
     for i in 0..3 {
         for j in 0..3 {
+            if s.box_[i][j] == NAN_I {
+                continue;
+            }
             let name = format!("cutoff_UVec[{i}][{j}]");
             mu::print_val_d(
                 o,
@@ -583,7 +478,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         &s.cutoff_UVec,
         s.cutoff_length_U,
         s.lambda_U,
-    );
+    )?;
 
     // Read Hund
     o.print("\n  @ Wannier90 Hund \n\n");
@@ -594,6 +489,9 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     mu::print_val_i(o, "cutoff_JR[2]", &mut s.cutoff_JR[2], 0);
     for i in 0..3 {
         for j in 0..3 {
+            if s.box_[i][j] == NAN_I {
+                continue;
+            }
             let name = format!("cutoff_JVec[{i}][{j}]");
             mu::print_val_d(
                 o,
@@ -613,7 +511,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         &s.cutoff_JVec,
         s.cutoff_length_J,
         s.lambda_J,
-    );
+    )?;
     let tuj_indx = [t_indx, u_indx, j_indx];
 
     // Read Density matrix
@@ -656,12 +554,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
             }
         }
     }
-    let zero_den = DenMat {
-        rmin: [0; 3],
-        rmax: [0; 3],
-        n: 0,
-        data: Vec::new(),
-    };
+    let zero_den = DenMat::default();
     let den = den_mat.as_ref().unwrap_or(&zero_den);
     let (t_val, u_val, j_val) = (&t_val, &u_val, &j_val);
     let mut jtmp = [[0.0f64; 3]; 3];
@@ -692,12 +585,9 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 let pair = mu::find_site(s, iw, il, ih, t[0], t[1], t[2], t[3], t[4]);
                 if spin {
                     let (ua, ub) = (uspin[t[3] as usize], uspin[t[4] as usize]);
-                    let (Some(ua), Some(ub)) = (ua, ub) else {
-                        // C defect: reads uninitialised memory when an orbital has no
-                        // on-site U in the `_ur` file.
-                        o.eprint(
-                            "\n  Error: the on-site Coulomb U of a Wannier orbital is not found, but the spin model needs it for the super exchange. \n\n",
-                        );
+                    let valid = |u: &f64| u.is_finite() && *u != 0.;
+                    let (Some(ua), Some(ub)) = (ua.filter(valid), ub.filter(valid)) else {
+                        o.eprint(&format!("\n  Error: Wannier90 superexchange requires finite, nonzero on-site U for orbitals {} and {}.\n",t[3]+1,t[4]+1));
                         return exit(-1);
                     };
                     for ii in 0..3 {
