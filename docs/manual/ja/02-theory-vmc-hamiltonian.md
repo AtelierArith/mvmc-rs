@@ -44,7 +44,7 @@ $$
 \rho(x)=\frac{|\langle x|\psi\rangle|^2}{\langle\psi|\psi\rangle}.
 $$
 
-です。[第 4 章](04-theory-sampling.md)のマルコフ連鎖は $x\sim\rho(x)$ をサンプリングするので、すべてのサンプルが同じ重みを持ちます。C コードはこれを明示しており(`w = 1.0`, `vmccal.c:160`。1.4.0 の `reweight 1` 分岐 `vmccal.c:153-158` は移植しておらず、このキーワードは拒否されます)、Rust への移植でも重み変数を 1 に保っています。ローカル推定量
+です。[第 4 章](04-theory-sampling.md)のマルコフ連鎖は通常 $x\sim\rho(x)$ をサンプリングし、重みは全サンプルで 1 です。CPU 版の BackFlow では `reweight 1` で再重み付けを選べます。ローカル推定量
 
 $$
 F(x,A)=\frac{\langle\psi|A|x\rangle}{\langle\psi|x\rangle},

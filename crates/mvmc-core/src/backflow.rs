@@ -1,0 +1,575 @@
+//! Configuration-dependent pairing for C mVMC 1.5.0 normal-orbital BackFlow.
+//!
+//! `BFValidateSettings` restricts this path to NSPGaussLeg=1 and no OptTrans.
+//! Thus only opposite-spin blocks survive in `MakeSlaterElmBF_fcmp_qp_to`.
+//! Keep both directions in C summation order even if roundoff makes the
+//! resulting blocks slightly different from exact negative transposes.
+
+use crate::pfaffian::CalcMAllError;
+use mvmc_expert_parsers::{Backflow, ExpertModeData};
+use num_complex::Complex64;
+
+use crate::state::SlaterMatrixData;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    site: usize,
+    coordinate: usize,
+    phase: i64,
+}
+
+/// Sparse groups 0 and 1 of C's MakeProjBFCnt. For either spin the four
+/// channels are self, doublon-hole, opposite singles, and the two mixed cases.
+/// Group by channel while preserving the BFRange file order inside each group.
+struct Counts {
+    entries: Vec<Entry>,
+    offsets: Vec<usize>,
+}
+
+impl Counts {
+    fn new(bf: &Backflow, ele_num: &[i64]) -> Self {
+        let n = bf.ranges.len();
+        let mut entries = Vec::new();
+        let mut offsets = Vec::with_capacity(8 * n + 1);
+        for (i, bonds) in bf.ranges.iter().enumerate() {
+            for s in 0..2 {
+                let occupancy = |r: usize| (ele_num[s * n + r], ele_num[(1 - s) * n + r]);
+                let center = occupancy(i);
+                for channel in 0..4 {
+                    offsets.push(entries.len());
+                    for bond in bonds {
+                        let active = match (center, occupancy(bond.site)) {
+                            ((1, 1), (0, 0)) => 1,
+                            ((1, 0), (0, 1)) => 2,
+                            ((1, 1), (0, 1)) | ((1, 0), (0, 0)) => 3,
+                            _ if i == bond.site => 0,
+                            _ => continue,
+                        };
+                        if active == channel {
+                            entries.push(Entry {
+                                site: bond.site,
+                                coordinate: 3 * bond.shell.saturating_sub(1) + channel,
+                                phase: bond.phase,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        offsets.push(entries.len());
+        Self { entries, offsets }
+    }
+
+    fn group(&self, i: usize, spin: usize, channel: usize) -> &[Entry] {
+        let pos = 8 * i + 4 * spin + channel;
+        &self.entries[self.offsets[pos]..self.offsets[pos + 1]]
+    }
+}
+
+/// BFSetupIndex numbers the upper triangle in row order.
+fn parameter_index(size: usize, left: usize, right: usize) -> usize {
+    let (a, b) = (left.min(right), left.max(right));
+    a * size - a * (a + 1) / 2 + b
+}
+
+struct Pairing<'a> {
+    data: &'a ExpertModeData,
+    bf: &'a Backflow,
+    counts: Counts,
+    translated: Vec<(usize, i64)>,
+}
+
+impl<'a> Pairing<'a> {
+    fn new(data: &'a ExpertModeData, ele_num: &[i64]) -> Self {
+        let bf = data.backflow.as_ref().expect("validated BackFlow");
+        Self {
+            data,
+            bf,
+            counts: Counts::new(bf, ele_num),
+            translated: vec![(0, 0); bf.ranges.len()],
+        }
+    }
+
+    fn project(&mut self, qp: usize) {
+        for (i, mapped) in self.translated.iter_mut().enumerate() {
+            *mapped = crate::qp::translated_site(self.data, i, 0, qp, true);
+        }
+    }
+
+    /// Visit signed products of an orbital and one BackFlow parameter.
+    /// None denotes a constant coefficient of one on the bare orbital.
+    fn terms(
+        &self,
+        i: usize,
+        j: usize,
+        spin: usize,
+        mut visit: impl FnMut(usize, Option<usize>, f64),
+    ) {
+        let indices = self.data.orbital_idx_matrix.as_ref().unwrap();
+        let signs = self.data.orbital_sgn_matrix.as_ref().unwrap();
+        let mut emit = |left: Entry, right: Entry, parameter, scale: i64| {
+            let (k, sk) = self.translated[left.site];
+            let (l, sl) = self.translated[right.site];
+            let (u, v) = if spin == 0 { (k, l) } else { (l, k) };
+            // BFValidateSeamTransforms guarantees phase(Ti,Tk)=si*sk*phase(i,k).
+            // Both center signs cancel against the QP endpoint signs.
+            let sign = scale * left.phase * right.phase * sk * sl * signs[u][v];
+            visit(indices[u][v] as usize, parameter, sign as f64);
+        };
+        for xn in 0..4 {
+            let left = self.counts.group(i, spin, xn);
+            if left.is_empty() {
+                continue;
+            }
+            for xm in usize::from(xn == 0)..4 {
+                let right = self.counts.group(j, 1 - spin, xm);
+                for &k in left {
+                    for &l in right {
+                        let p = parameter_index(self.bf.n_range_idx, k.coordinate, l.coordinate);
+                        emit(k, l, Some(p), -1);
+                    }
+                }
+            }
+        }
+        let eta = !self.counts.group(i, 0, 1).is_empty() || !self.counts.group(j, 0, 1).is_empty();
+        emit(
+            self.counts.group(i, spin, 0)[0],
+            self.counts.group(j, 1 - spin, 0)[0],
+            eta.then_some(0),
+            1,
+        );
+    }
+
+    fn coefficient(&self, p: Option<usize>) -> Complex64 {
+        match p {
+            None => Complex64::ONE,
+            Some(0) => self.bf.params[0].re.into(),
+            Some(k) => self.bf.params[k],
+        }
+    }
+
+    fn value(&self, i: usize, j: usize, spin: usize) -> Complex64 {
+        let mut value = Complex64::ZERO;
+        self.terms(i, j, spin, |orb, p, sign| {
+            value += self.coefficient(p) * sign * self.data.slater_params[orb];
+        });
+        if spin == 0 {
+            value
+        } else {
+            -value
+        }
+    }
+}
+
+/// Rebuild both Slater tables for the current sample or candidate.
+pub(crate) fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrixData) {
+    let mut pairing = Pairing::new(data, ele_num);
+    let n = pairing.bf.ranges.len();
+    let slater = matrix.slater_elm.as_mut_slice();
+    slater.fill(Complex64::ZERO);
+    for (qp, plane) in slater.chunks_exact_mut(4 * n * n).enumerate() {
+        pairing.project(qp);
+        for i in 0..n {
+            for j in 0..n {
+                plane[i * (2 * n) + n + j] = pairing.value(i, j, 0);
+                plane[(i + n) * (2 * n) + j] = pairing.value(i, j, 1);
+            }
+        }
+    }
+    for (out, z) in matrix.slater_elm_real.as_mut_slice().iter_mut().zip(slater) {
+        *out = z.re;
+    }
+}
+
+/// C backflow_stable.c BFStableFactor_{real,fcmp}. For A=[0 F; -F^T 0]
+/// the Pfaffian is (-1)^(Ne*(Ne-1)/2) det F. Factor the authoritative
+/// down-up Slater block once, using the workspace's existing LP64 LAPACK.
+/// When requested, replace F by its inverse for a nonsingular block.
+fn factor(
+    f: &mut [Complex64],
+    pivot: &mut [i32],
+    complex: bool,
+    invert: bool,
+    qp: usize,
+) -> Result<Complex64, CalcMAllError> {
+    let n = pivot.len();
+    assert_eq!(f.len(), n * n);
+    if n == 0 {
+        return Err(CalcMAllError::InputShape {
+            reason: "BackFlow requires at least one pair",
+        });
+    }
+    if f.iter().any(|z| !z.is_finite()) {
+        return Err(CalcMAllError::NonFinitePfaffian { qp });
+    }
+    let dim = i32::try_from(n).expect("validated Ne fits C int");
+    let mut real: Vec<f64> = if complex {
+        vec![]
+    } else {
+        f.iter().map(|z| z.re).collect()
+    };
+    let mut info = 0;
+    // SAFETY: n positive, both active matrices have n*n column-major
+    // entries, leading dimension n, and pivot has exactly n slots.
+    unsafe {
+        if complex {
+            lapack::zgetrf(dim, dim, f, dim, pivot, &mut info);
+        } else {
+            lapack::dgetrf(dim, dim, &mut real, dim, pivot, &mut info);
+        }
+    }
+    assert!(info >= 0);
+    if info > 0 {
+        return if invert {
+            Err(CalcMAllError::ZeroPivot {
+                qp,
+                info: info as usize,
+            })
+        } else {
+            Ok(Complex64::ZERO)
+        };
+    }
+    let mut pf = if n & 2 == 0 {
+        Complex64::ONE
+    } else {
+        -Complex64::ONE
+    };
+    for (i, &p) in pivot.iter().enumerate() {
+        if p as usize != i + 1 {
+            pf = -pf;
+        }
+        let k = i * n + i;
+        if complex {
+            pf *= f[k];
+        } else {
+            pf.re *= real[k];
+        }
+    }
+    if !pf.is_finite() {
+        return Err(CalcMAllError::NonFinitePfaffian { qp });
+    }
+    if invert {
+        // SAFETY: same dimensions and successful GETRF pivots as above,
+        // plus the GETRI minimum workspace of n elements.
+        unsafe {
+            if complex {
+                let mut work = vec![Complex64::ZERO; n];
+                lapack::zgetri(dim, f, dim, pivot, &mut work, dim, &mut info);
+            } else {
+                let mut work = vec![0.0; n];
+                lapack::dgetri(dim, &mut real, dim, pivot, &mut work, dim, &mut info);
+                for (z, value) in f.iter_mut().zip(real) {
+                    *z = value.into();
+                }
+            }
+        }
+        if info != 0 || f.iter().any(|z| !z.is_finite()) {
+            return Err(CalcMAllError::NonFinitePfaffian { qp });
+        }
+    }
+    Ok(pf)
+}
+
+/// A virtual move can change every pairing entry. Factor only the occupied
+/// submatrix, without building inverses or mutating the current sample.
+pub(crate) fn overlap(
+    data: &ExpertModeData,
+    ele_idx: &[i64],
+    ele_num: &[i64],
+    all_complex: bool,
+) -> Complex64 {
+    occupied_overlap(data, ele_idx, ele_num, all_complex, false)
+        .unwrap_or(Complex64::new(f64::NAN, 0.0))
+}
+
+/// Require an invertible block in each sector for committed and Lanczos states.
+pub(crate) fn occupied_overlap(
+    data: &ExpertModeData,
+    ele_idx: &[i64],
+    ele_num: &[i64],
+    all_complex: bool,
+    require_inverse: bool,
+) -> Result<Complex64, CalcMAllError> {
+    let mut pairing = Pairing::new(data, ele_num);
+    let ne = ele_idx.len() / 2;
+    let mut f = vec![Complex64::ZERO; ne * ne];
+    let mut pivots = vec![0; ne];
+    let mut ip = Complex64::ZERO;
+    for (qp, &weight) in data
+        .qp_weights
+        .as_ref()
+        .unwrap()
+        .qp_full_weight
+        .iter()
+        .enumerate()
+    {
+        pairing.project(qp);
+        for (j, &down) in ele_idx[ne..].iter().enumerate() {
+            for (i, &up) in ele_idx[..ne].iter().enumerate() {
+                f[j * ne + i] = -pairing.value(down as usize, up as usize, 1);
+            }
+        }
+        let pf = factor(&mut f, &mut pivots, all_complex, require_inverse, qp)?;
+        if all_complex {
+            ip += weight * pf;
+        } else {
+            ip.re += weight.re * pf.re;
+        }
+    }
+    Ok(ip)
+}
+
+/// Committed samples require every sector's inverse, including sectors
+/// whose weight in the projected sum vanishes (C BFStableFactor).
+pub(crate) fn refresh(
+    data: &ExpertModeData,
+    ele_idx: &[i64],
+    ele_num: &[i64],
+    matrix: &mut SlaterMatrixData,
+) -> Result<(), CalcMAllError> {
+    rebuild(data, ele_num, matrix);
+    let n = data.modpara.nsite as usize;
+    let ne = ele_idx.len() / 2;
+    let complex = matrix.pf_m_real.is_empty();
+    let mut f = vec![Complex64::ZERO; ne * ne];
+    let mut pivots = vec![0; ne];
+    for qp in 0..matrix.pf_m.len() {
+        for (j, &down) in ele_idx[ne..].iter().enumerate() {
+            for (i, &up) in ele_idx[..ne].iter().enumerate() {
+                f[j * ne + i] = -matrix.slater_elm.get(qp, n + down as usize, up as usize);
+            }
+        }
+        let pf = factor(&mut f, &mut pivots, complex, true, qp)?;
+        matrix.pf_m[qp] = pf;
+        let inv = matrix.inv_m.qp_matrix_slice_mut(qp);
+        inv.fill(Complex64::ZERO);
+        for j in 0..ne {
+            for i in 0..ne {
+                let z = f[j * ne + i];
+                inv[(ne + i) * 2 * ne + j] = z;
+                inv[j * 2 * ne + ne + i] = -z;
+            }
+        }
+        if !complex {
+            matrix.pf_m_real[qp] = pf.re;
+            for (slot, z) in matrix
+                .inv_m_real
+                .qp_matrix_slice_mut(qp)
+                .iter_mut()
+                .zip(inv)
+            {
+                *slot = z.re;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Log derivatives in C's interleaved real/imaginary SR slots. Collect all
+/// terms using the same parameter before contracting each occupied pair, as
+/// in BFCanonicalDirectedDerivativeCoefficients and BackFlowDiffCanonical_fcmp.
+pub(crate) fn derivatives(
+    data: &ExpertModeData,
+    ele_idx: &[i64],
+    ele_num: &[i64],
+    matrix: &SlaterMatrixData,
+    ip: Complex64,
+    orbital_out: &mut [Complex64],
+    bf_out: &mut [Complex64],
+) {
+    let mut pairing = Pairing::new(data, ele_num);
+    let mut coeff = vec![Complex64::ZERO; data.slater_params.len() + pairing.bf.params.len()];
+    let ne = ele_idx.len() / 2;
+    let real = !matrix.pf_m_real.is_empty();
+    orbital_out.fill(Complex64::ZERO);
+    bf_out.fill(Complex64::ZERO);
+    for (qp, &weight) in data
+        .qp_weights
+        .as_ref()
+        .unwrap()
+        .qp_full_weight
+        .iter()
+        .enumerate()
+    {
+        pairing.project(qp);
+        let pf = if real {
+            matrix.pf_m_real[qp].into()
+        } else {
+            matrix.pf_m[qp]
+        };
+        let factor = crate::c_complex::divide(-0.5 * weight * pf, ip);
+        for (i, &ri) in ele_idx.iter().enumerate() {
+            let spin = i / ne;
+            let offset = (1 - spin) * ne;
+            for (j, &rj) in ele_idx.iter().enumerate().skip(offset).take(ne) {
+                let inv = if real {
+                    matrix.inv_m_real.get(qp, j, i).into()
+                } else {
+                    matrix.inv_m.get(qp, j, i)
+                };
+                let contraction = factor * inv;
+                coeff.fill(Complex64::ZERO);
+                let (orbital, bf) = coeff.split_at_mut(data.slater_params.len());
+                pairing.terms(ri as usize, rj as usize, spin, |orb, p, sign| {
+                    let sign = if spin == 0 { sign } else { -sign };
+                    orbital[orb] += pairing.coefficient(p) * sign;
+                    if let Some(k) = p {
+                        bf[k] += sign * data.slater_params[orb];
+                    }
+                });
+                for (out, &z) in orbital_out.iter_mut().step_by(2).zip(orbital.iter()) {
+                    *out += contraction * z;
+                }
+                for (out, &z) in bf_out.iter_mut().step_by(2).zip(bf.iter()) {
+                    *out += contraction * z;
+                }
+            }
+        }
+    }
+    // eta depends on Re(ProjBF[0]) only. All other coefficients are holomorphic.
+    for slots in orbital_out
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .chain(bf_out.as_chunks_mut::<2>().0.iter_mut().skip(1))
+    {
+        slots[1] = Complex64::I * slots[0];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mvmc_expert_parsers::{BackflowBond, QPTransEntry};
+
+    // Four-site APBC ring: doublon, up, down, hole.
+    const IDX: &[i64] = &[0, 1, 0, 2];
+    const NUM: &[i64] = &[1, 1, 0, 0, 1, 0, 1, 0];
+
+    fn ring() -> ExpertModeData {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 4;
+        data.modpara.nelec = 2;
+        data.modpara.nsp_gauss_leg = 1;
+        data.modpara.nmp_trans = -2;
+        data.modpara.n_orbital_idx = 16;
+        data.orbital_idx_matrix = Some((0..4).map(|i| (4 * i..4 * i + 4).collect()).collect());
+        data.orbital_sgn_matrix = Some(vec![vec![1; 4]; 4]);
+        data.slater_params = (0..16)
+            .map(|k| Complex64::new(((k * 7 + 1) % 11) as f64, k as f64 / 8.0))
+            .collect();
+        data.para_qp_trans = vec![Complex64::ONE; 2];
+        data.qp_trans_entries = vec![
+            QPTransEntry {
+                weight: Complex64::ONE,
+                site_map: vec![0, 1, 2, 3],
+                site_sign: vec![1; 4],
+            },
+            QPTransEntry {
+                weight: Complex64::ONE,
+                site_map: vec![1, 2, 3, 0],
+                site_sign: vec![1, 1, 1, -1],
+            },
+        ];
+        crate::qp::init_qp_weight(&mut data);
+        data.backflow = Some(Backflow {
+            ranges: (0..4usize)
+                .map(|i| {
+                    [i, (i + 1) % 4, (i + 3) % 4]
+                        .map(|site| BackflowBond {
+                            site,
+                            shell: usize::from(site != i),
+                            phase: if site.abs_diff(i) == 3 { -1 } else { 1 },
+                        })
+                        .to_vec()
+                })
+                .collect(),
+            n_range_idx: 4,
+            params: (0..10)
+                .map(|p| Complex64::new((1 + p) as f64 / 16.0, p as f64 / 64.0))
+                .collect(),
+            opt_flags: vec![0; 20],
+        });
+        data
+    }
+
+    #[test]
+    fn translated_seam_and_doublon_hole_factor() {
+        let data = ring();
+        let mut matrix = SlaterMatrixData::zeros(2, 4, 2, true);
+        rebuild(&data, NUM, &mut matrix);
+        let p = &data.backflow.as_ref().unwrap().params;
+        let f = &data.slater_params;
+        // At the doublon, both spins see the hole across the seam, and
+        // down can also couple to the up single. The translation moves the
+        // hole to site zero, so the two single-seam terms change sign.
+        let bare =
+            p[0].re * f[0] + p[1] * (f[3] + f[12]) - p[3] * f[1] - p[4] * f[15] + p[6] * f[13];
+        let shifted =
+            p[0].re * f[5] - p[1] * (f[4] + f[1]) - p[3] * f[6] - p[4] * f[0] - p[6] * f[2];
+        for (q, expected) in [bare, shifted].into_iter().enumerate() {
+            assert!((matrix.slater_elm.get(q, 0, 4) - expected).norm() < 1e-13);
+            assert!((matrix.slater_elm.get(q, 4, 0) + expected).norm() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn zero_component_allows_proposal_but_cannot_supply_a_committed_inverse() {
+        let mut data = ring();
+        let params = &mut data.backflow.as_mut().unwrap().params;
+        params.fill(Complex64::ZERO);
+        params[0] = Complex64::ONE;
+        data.slater_params.fill(Complex64::ZERO);
+        data.slater_params[0] = 2.0.into();
+        data.slater_params[5] = 3.0.into();
+        data.slater_params[11] = 4.0.into();
+        // F0=diag(2,0), F1=diag(3,4). Pf=-det(F). See C runtest_bf_failure.py.
+        for complex in [false, true] {
+            let mut matrix = SlaterMatrixData::zeros(2, 4, 2, complex);
+            let ip = overlap(&data, IDX, NUM, complex);
+            assert!((ip + 12.0).norm() < 1e-13);
+            assert!(matches!(
+                refresh(&data, IDX, NUM, &mut matrix),
+                Err(CalcMAllError::ZeroPivot { qp: 0, info: 2 })
+            ));
+        }
+    }
+
+    #[test]
+    fn complex_orbital_and_backflow_log_derivatives_match_centered_differences() {
+        let mut data = ring();
+        let mut matrix = SlaterMatrixData::zeros(2, 4, 2, true);
+        refresh(&data, IDX, NUM, &mut matrix).unwrap();
+        let ip = overlap(&data, IDX, NUM, true);
+        let mut orb = [Complex64::ZERO; 32];
+        let mut bf = [Complex64::ZERO; 20];
+        derivatives(&data, IDX, NUM, &matrix, ip, &mut orb, &mut bf);
+        // These two-pair Pfaffians are quadratic in each coordinate, so
+        // centered differences have no truncation error. The binary step
+        // makes cancellation cost at most ~12 bits at this scale.
+        let h = 1.0 / 4096.0;
+        for (k, &analytic) in orb.iter().chain(&bf).enumerate() {
+            let mut eval = |step: f64| {
+                let mut all = data
+                    .slater_params
+                    .iter_mut()
+                    .chain(&mut data.backflow.as_mut().unwrap().params);
+                let p = all.nth(k / 2).unwrap();
+                if k.is_multiple_of(2) {
+                    p.re += step;
+                } else {
+                    p.im += step;
+                }
+                overlap(&data, IDX, NUM, true)
+            };
+            let plus = eval(h);
+            let minus = eval(-2.0 * h);
+            eval(h);
+            let numeric = (plus - minus) / (2.0 * h * ip);
+            assert!(
+                (numeric - analytic).norm() < 1e-10 * (1.0 + analytic.norm()),
+                "slot {k}: {analytic} vs {numeric}"
+            );
+        }
+    }
+}

@@ -32,7 +32,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | MPIの検出 | `JULIA_MVMC_MPI=1` とランチャーの変数 | ランチャーの変数のみ(`LaunchContext::from_env`)。`JULIA_MVMC_MPI` はテストのヘルパーにのみ現れます |
 | デバッグダンプ | `MVMC_DEBUG_*` | 未実装 |
 | タイマー出力 | `MVMC_C_TIMER=1` | 同じ変数、同じファイル `zvo_CalcTimer.dat`、加えて `MVMC_*_DIAG` 系列 |
-| 対応外・条件付き入力 | Julia と C の入力規約は異なります | BackFlow、SpinJastrow、FSZ Lanczos と、C で未定義のグループ化 CG を拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
+| 対応外・条件付き入力 | Julia と C の入力規約は異なります | SpinJastrow、FSZ Lanczos と、C で未定義のグループ化 CG を拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
 | 高水準ランナー | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `RunConfig` を伴う `run::run_para_opt_from_namelist`(同じ引数)。CLIはこれをラップします |
 | `1e-14` のスレーター振幅カットオフ | 従来のJuliaのテーブル構築で適用 | 適用**しません**(Cは宣言された値を読み込みます、`slater_update.rs:46`) |
 | 最適化中の出力名 | `zvo_out.dat`, `zvo_var.dat` | 同じ(Cとは異なります、[9.1](09-output-files.md#91-ステップごとのエネルギー-zvo_outdat-opt-と-zvo_out_nnndat-phys)) |
@@ -59,7 +59,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 9 | `NSROptItrSmp > NSROptItrStep` | 行が書き出されないまま残る | 拒否 |
 | 10 | Lanczos法 | Cがサポートする任意の軌道/項の組(`InterAll` を含む) | FSZなし(Cも拒否)、スピンを変える `Trans` なし。スピン保存 `InterAll` はサポート。`NSplitSize>1` はCと同様にサポート。$\alpha$ が失敗すると `NaN` を書き出す |
 | 11 | 最適化における `TwoBodyGEx` | 読み込まれ、オプティマイザでは無視される | 読み込まれ無視される(`validate_para_opt` は PhysCal と同様に受理) |
-| 12 | BackFlow (`BF`, `BFRange`) | C は拒否(`_NOTBACKFLOW`) | 最適化と PhysCal の両方で拒否 |
+| 12 | [BackFlow](../../BACKFLOW.md) (`BF`, `BFRange`) | C 1.4.0 では無効、1.5.0 で利用可能 | 通常軌道で CPU 版の最適化と PhysCal に対応。PhysCal の `NLanczosMode=1` は対角項とスピン保存の `Trans` に限定し、N 体項は使えません。 |
 | 13 | `NSRCG`、`useDiagScale`、`RescaleSmat`、`NSRCGFallback`、`NSRCGAbortOnFail` | 1.4.0: `NSRCG 2` は `NSRCG 1` の DiagScale CG。その他の非ゼロ値は通常の CG で、`NSRCG=1` 以外では `NStore=0` のストレージが未定義。`RescaleSmat` には `NSRCG 1` が必要 | 同じ正規化、remark、エラー([5.4](05-theory-sr.md#54-共役勾配法ソルバーnsrcg--1))。未定義のストレージは拒否。常駐GPUは実数 Opt でこれらすべてに対応(複素数と FSZ の常駐 Opt は直接法 SR のみ) |
 | 14 | `exp`, `cosh`, `hypot`, `sin/cos` | libm / C99の複素数 | Julia互換の移植(最下位ビットの差が生じうる) |
 | 15 | ローカルエネルギーと `NProj` の和におけるOpenMPのリダクション順序 | スレッド依存 | 固定された逐次順序 |
@@ -73,7 +73,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 23 | SR-CG の失敗(1.4.0) | 破綻または上限到達で `-(iter+1)` を返す。`NSRCGAbortOnFail 1`(既定)なら `MPI_Abort`。`NSRCGFallback` はもう一方の解法で再試行 | 同じメッセージと `zvo_SRinfo.dat` の状態値。中断は行を書く前のエラー。常駐GPUは中断/続行の規則を移植済みで、フォールバックは未対応 |
 | 24 | 活性パラメータのない SR-CG($n_S=0$) | 1.4.0 は `-(0+1)` を報告し、既定では中断し、`r[0]` を範囲外で読む | 厳密な何もしないステップ(#682) |
 | 25 | 負の `DSROptStepDt` での SR-CG | 1.4.0 は中断 | 出力の前に拒否 |
-| 26 | `reweight 1` | 1.4.0 はサンプルを $\lvert\psi\rvert^2/\lvert\mathrm{Pf}\rvert^2$ で重み付け | 拒否(再重み付けは未移植)。他の値は受け付け $w=1$ のまま |
+| 26 | `reweight 1` | 1.4.0 はサンプルを $\lvert\psi\rvert^2/\lvert\mathrm{Pf}\rvert^2$ で重み付け | CPU 版の BackFlow で対応。他の値では $w=1$ |
 | 27 | Jastrow のリーダー | 1.4.0 はすべての有向ペアがちょうど1回、$(i,j)$ と $(j,i)$ が同じクラスであることを要求し、対称化する | 同じ検査。保存する表は対称 |
 | 28 | `zvo_CalcTimer.dat`(PhysCal) | 1.4.0 は `addPhysTwist [54]` を追加 | 同じ行(ツイスト演算子は未移植のため常に 0) |
 

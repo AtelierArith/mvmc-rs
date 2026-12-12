@@ -36,7 +36,17 @@ pub struct QPTransSection {
 /// before publishing a section; C itself does not diagnose all of these cases.
 pub fn parse_qptrans_def<P: AsRef<Path>>(path: P, nsite: i64) -> io::Result<QPTransSection> {
     let content = read_def_file(path)?;
-    read_definition(&content, nsite)
+    read_definition(&content, nsite, None)
+}
+
+// The v1.5.0 projection reader requires complete rows. In particular an AP
+// sign can no longer be inherited from the preceding mapping.
+pub(crate) fn parse_backflow_qptrans_def(
+    path: &Path,
+    nsite: i64,
+    ap: bool,
+) -> io::Result<QPTransSection> {
+    read_definition(&read_def_file(path)?, nsite, Some(ap))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -56,7 +66,11 @@ fn allocated<T: Clone>(length: usize, value: T) -> io::Result<Vec<T>> {
     Ok(result)
 }
 
-fn read_definition(content: &str, nsite: i64) -> io::Result<QPTransSection> {
+fn read_definition(
+    content: &str,
+    nsite: i64,
+    strict_ap: Option<bool>,
+) -> io::Result<QPTransSection> {
     // Unlike split_def_line, this preserves blank/comment physical records.
     // Reject long records rather than emulate native fgets chunking/stale EOF.
     let lines: Vec<_> = content.split_terminator('\n').collect();
@@ -120,22 +134,27 @@ fn read_definition(content: &str, nsite: i64) -> io::Result<QPTransSection> {
     let mut previous_target = 0;
     for line in &body[..count] {
         // GetInfoTransSym resets all three fields before each sscanf.
-        let (mut index, mut real, mut imaginary) = (0, 0.0, 0.0);
+        let (mut index, mut real, mut imaginary) = (0, None, 0.0);
         let mut scan = Scan::new(line.as_bytes());
         if let Some(value) = integer(&mut scan)? {
             index = value;
             if let Some(value) = scan.float() {
-                real = value;
+                real = Some(value);
                 if let Some(value) = scan.float() {
                     imaginary = value;
                 }
             }
         }
+        if strict_ap.is_some()
+            && (!real.is_some_and(f64::is_finite) || !imaginary.is_finite() || scan.word())
+        {
+            return Err(invalid("malformed BackFlow projection weight"));
+        }
         let index = usize::try_from(index)
             .ok()
             .filter(|&index| index < count)
             .ok_or_else(|| invalid("weight index out of range"))?;
-        entries[index].weight = Complex64::new(real, imaginary);
+        entries[index].weight = Complex64::new(real.unwrap_or_default(), imaginary);
         weights_written[index] = true;
         previous_target = index as i32;
     }
@@ -149,11 +168,18 @@ fn read_definition(content: &str, nsite: i64) -> io::Result<QPTransSection> {
     let mut targets_written = allocated(map_count, false)?;
     for line in &body[count..] {
         let mut scan = Scan::new(line.as_bytes());
-        for field in &mut fields {
+        for (column, field) in fields.iter_mut().enumerate() {
             match integer(&mut scan)? {
                 Some(value) => *field = value,
+                None if strict_ap == Some(false) && column == 3 => *field = 1,
+                None if strict_ap.is_some() => {
+                    return Err(invalid("incomplete BackFlow translation"))
+                }
                 None => break,
             }
+        }
+        if strict_ap.is_some() && (scan.word() || !matches!(fields[3], -1 | 1)) {
+            return Err(invalid("invalid BackFlow translation sign or extra field"));
         }
         let translation = usize::try_from(fields[0])
             .ok()

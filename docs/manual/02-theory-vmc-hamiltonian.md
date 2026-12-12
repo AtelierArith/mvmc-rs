@@ -54,9 +54,9 @@ $$
 $$
 
 The Markov chain of [chapter 4](04-theory-sampling.md) samples $x\sim\rho(x)$, so
-every sample carries the same weight. The C code states this explicitly
-(`w = 1.0`, `vmccal.c:160`; the 1.4.0 `reweight 1` branch at `vmccal.c:153-158` is not ported, and the keyword is rejected) and
-the Rust port keeps a weight variable equal to 1. With the local estimator
+every sample carries the same weight by default (`w = 1.0`, `vmccal.c:160`).
+CPU BackFlow also supports sample reweighting via `reweight 1`.
+With the local estimator
 
 $$
 F(x,A)=\frac{\langle\psi|A|x\rangle}{\langle\psi|x\rangle},

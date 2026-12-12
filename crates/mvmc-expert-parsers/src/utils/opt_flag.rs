@@ -68,7 +68,7 @@ pub fn set_orbital_opt_flags(data: &mut ExpertModeData, flags: &BTreeMap<i64, i6
     if flags.is_empty() {
         return;
     }
-    let n_proj = data.projection_layout().n_proj + data.count_rbm_parameters();
+    let n_proj = data.slater_offset();
     // readdef.c: only a positive sum is normalized to one; negatives remain raw.
     let raw = raw_orbital_complex_header(data)
         .unwrap_or_else(|| i64::from(data.orbital_terms.iter().any(|term| term.is_complex)));
@@ -140,7 +140,7 @@ pub fn set_dh_opt_flags(data: &mut ExpertModeData) {
 
 /// Component index for the real part of a zero-based Slater parameter.
 pub fn get_slater_opt_flag_index(data: &ExpertModeData, slater_idx: usize) -> usize {
-    2 * (data.projection_layout().n_proj + data.count_rbm_parameters() + slater_idx)
+    2 * (data.slater_offset() + slater_idx)
 }
 
 /// Write real-component optimization status without changing parameters or flags.
@@ -200,7 +200,10 @@ pub fn write_optimization_status<W: Write + ?Sized>(
         .iter()
         .try_fold(0usize, |n, &w| n.checked_add(w))
         .ok_or_else(invalid)?;
-    let slater_offset = projection.checked_add(rbm).ok_or_else(invalid)?;
+    let slater_offset = projection
+        .checked_add(rbm)
+        .and_then(|n| n.checked_add(data.count_backflow_parameters()))
+        .ok_or_else(invalid)?;
     let slater = usize::try_from(data.modpara.n_orbital_idx).map_err(|_| invalid())?;
     slater_offset
         .checked_add(slater)
@@ -332,10 +335,7 @@ pub fn set_rbm_opt_flags(
     if flags.is_empty() {
         return;
     }
-    let n_para = data.projection_layout().n_proj
-        + data.count_rbm_parameters()
-        + n_slater(data)
-        + data.count_opt_trans_parameters();
+    let n_para = data.count_variational_parameters();
     ensure_optimization_flags_size(data, 2 * n_para);
     for (&idx, &flag) in flags {
         let Ok(idx) = usize::try_from(idx) else {
@@ -358,7 +358,7 @@ pub fn set_opt_trans_opt_flags(data: &mut ExpertModeData) {
     if count == 0 {
         return;
     }
-    let offset = data.projection_layout().n_proj + data.count_rbm_parameters() + n_slater(data);
+    let offset = data.slater_offset() + n_slater(data);
     ensure_optimization_flags_size(data, 2 * (offset + count));
     for idx in offset..offset + count {
         data.optimization_flags[2 * idx] = 1;

@@ -19,7 +19,7 @@ otherwise generate Expert-mode files with the C tools, or use the committed exam
 
 Each non-comment line is `Keyword filename`; keywords may appear in any order, lines starting
 with `#` are skipped, and keyword matching is ASCII case-insensitive (`CheckWords`).
-The C keyword list is `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`):
+Rust extends the C 1.4.0 keyword list `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) with `NBodyG` and `NBodyInterAll` from 1.5.0.
 
 ```text
 ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow DH2 DH4
@@ -27,7 +27,7 @@ ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller
 Orbital OrbitalAntiParallel OrbitalParallel OrbitalGeneral TransSym
 InGutzwiller InJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
 InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
-OneBodyG TwoBodyG TwoBodyGEx InterAll OptTrans InOptTrans BF BFRange
+OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange
 ```
 
 The Rust parser (`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:320`) uses the same
@@ -84,14 +84,14 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `NSplitSize` | MPI group width ([8.4](08-running.md#84-mpi-and-grouped-execution)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM hidden neurons and block size | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
 | `useDiagScale`, `RescaleSmat`, `NSRCGFallback`, `NSRCGAbortOnFail` | mVMC 1.4.0 SR-CG switches ([5.4](05-theory-sr.md#54-conjugate-gradient-solver-nsrcg--1)) | 0, 0, 0, 1 | same; `NSRCG 2` means DiagScale CG |
-| `reweight` | mVMC 1.4.0 sample reweighting | 0 | `1` is rejected (not ported) |
+| `reweight` | sample reweighting | 0 | `1` requires CPU BackFlow |
 
 `NOrbitalIdx` is not a `modpara.def` key; the number of orbital parameters is derived from the orbital file.
 `NSROptFixSmp`, `NFileFlushInterval`, `ComplexType` and `NOneBodyG` are not ModPara keys and are rejected if supplied.
 
 ## 7.3 Definition files
 
-All definition files have the same skeleton: a 5-line header whose second line carries the count
+Most definitions start with a 5-line header whose second line carries the count
 (`NTransfer 64`), optionally a type line (`ComplexType 0`), then a table of rows. In the C manual
 the formats are:
 
@@ -129,6 +129,27 @@ Notes:
 - The optimization flag of a parameter (`optflag`) is 1 to optimize, 0 to keep fixed. A fixed parameter whose
   initial value is not supplied is set to 0 and consumes no random number ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchronization)).
 
+### Variable-order correlations and interactions (C 1.5.0)
+
+`NBodyG` and `NBodyInterAll` support normal orbitals on CPU. Put `NNBodyG` or `NNBodyInterAll` followed by the term count on line 2 of a five-line header. Write one term per line. Empty lines and whole-line `#` comments are ignored.
+
+Start each term with a positive order `N`, followed by `N` creation and annihilation pairs `i s j s` in product order. Each pair must conserve spin. For example, `3 0 0 0 0 1 1 1 1 2 0 2 0` measures a product of three site densities. For `NBodyInterAll`, append the real and imaginary parts of the coefficient in that order. `NBodyInterAll` and BackFlow `NBodyG` require complex variational parameters and `NLanczosMode=0`.
+
+### BackFlow inputs (C 1.5.0)
+
+For real or complex normal orbitals on CPU, add both lines to `namelist.def`.
+
+```text
+BF bf.def
+BFRange rangebf.def
+```
+
+Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`. Disable RBM and OptTrans. In `BFRange`, each site must list itself and all bonds must be mutual. Antiperiodic boundaries (`NMPTrans < 0`) require a fourth column for the seam phase (+1 or −1).
+
+Use `NLanczosMode=0` for optimization and ordinary PhysCal. PhysCal (`NVMCCalMode=1`) also supports `NLanczosMode=1` with diagonal terms and spin-conserving `Trans` only. Omit `PairHop`, `Exchange`, `InterAll`, `NBodyInterAll` and `NBodyG` in this mode.
+
+Both definitions have two consecutive five-line headers. The `BF` file takes `NBackFlowIdx 1` and either `BFCompact 1` or the explicit table of bond pairs. The first coefficient η starts at 1 and the others at zero, consuming no random draws. The imaginary component of η is always fixed. See [BackFlow](../BACKFLOW.md) for examples and limitations.
+
 ## 7.4 Initial parameter values
 
 Initial values come from three sources, applied in this order (C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`;
@@ -138,15 +159,15 @@ Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/m
 2. An **initial parameter file** in the format of `zqp_opt.dat` (a header of 6 floats and 3 floats per parameter; the last
    complete record wins). C passes it as the second positional argument of the driver
    (`vmcmain.c`, `ReadInitParameter`, `parameter.c:95`); Rust reads it with `read_initial_def`
-   (`crates/mvmc-core/src/initial_params.rs:117`) and the CLI option `--initial-def auto|none|PATH`
+   (`crates/mvmc-core/src/initial_params.rs:78`) and the CLI option `--initial-def auto|none|PATH`
    (`auto` loads a neighbouring `initial.def` if present). The number of floats must match
-   $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm Slater}+N_{\rm OptTrans})$ (`load_para_triples`).
+   $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ (`load_para_triples`).
 3. The **`In*` files** (`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): a header
    and rows `idx Re Im` — the same format as the per-block files `zqp_*_opt.dat` written by a run
    ([9.3](09-output-files.md#93-optimized-parameters)), so a run's output can be fed back directly.
 
 For a fixed-parameter PhysCal run the parameter file given to `--physcal` is read with `read_opt_para_file`
-(`crates/mvmc-core/src/initial_params.rs:141`).
+(`crates/mvmc-core/src/initial_params.rs:102`).
 
 ## 7.5 Supported and rejected inputs
 
@@ -162,7 +183,10 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 | `TwoBodyGEx` | accepted and ignored | accepted and used in PhysCal |
 | any other `In…` keyword | rejected ("unsupported namelist section") | rejected |
 | `SpinJastrow` | rejected ("projection layout would be wrong") | rejected |
-| `BF`, `BFRange` (BackFlow) and any unknown keyword | rejected ("unsupported namelist section …") | rejected |
+| `NBodyG` | parsed without measurement | measured for normal orbitals |
+| `NBodyInterAll` | contributes to energy for normal orbitals | same |
+| `BF` and `BFRange` | supply both for normal orbitals on CPU | same |
+| unknown keywords | rejected | rejected |
 
 Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cli/tests/issue366_physcal_admission.rs` for PhysCal rejection tests.
 
@@ -176,7 +200,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 | `NSRCG >= 3` (or negative), `NStore = 0` | rejected because C leaves O storage undefined; `NStore != 0` selects plain CG (`NSRCG 2` is DiagScale CG with `NSRCG 1`) |
 | `RescaleSmat 1` without `NSRCG 1` | rejected with the C 1.4.0 error |
 | SR-CG with a negative `DSROptStepDt` | rejected with the C 1.4.0 error (no diagonalization mode for CG) |
-| `reweight 1` | rejected: the mVMC 1.4.0 reweighting is not ported |
+| `reweight 1` | accepted for CPU BackFlow only |
 
 ### Parameter optimization (`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
 
@@ -218,9 +242,9 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 ### Behaviour of the C program that Rust does not provide
 
-Back-flow (`BF`) is not available (see [11.3](11-compatibility.md#113-known-differences-from-the-c-reference)).
+BackFlow with FSZ, `NLanczosMode=2` or the resident GPU backend is unsupported.
 
-The C-source rationale for rejecting BackFlow, `SpinJastrow` and grouped CG is in the [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md).
+The C-source rationale for rejecting `SpinJastrow` and grouped CG is in the [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md).
 
 ## 7.6 Standard mode (StdFace)
 

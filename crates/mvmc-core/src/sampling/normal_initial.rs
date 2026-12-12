@@ -184,6 +184,8 @@ pub enum NormalInitializationError {
     RetryLimit(NormalInitializationInfo),
     /// The sampler repair stopped the run where C aborts (#743).
     Repair(crate::sampling::repair::RepairStop),
+    /// BackFlow configuration or factorization failed.
+    Backflow(String),
 }
 
 impl std::fmt::Display for NormalInitializationError {
@@ -202,6 +204,7 @@ impl std::fmt::Display for NormalInitializationError {
                 "normal initialization exhausted {} calls (Nsize {}, local INFO {}, comm1 INFO {}); C makeInitialSample: Too many loops; see docs/COMPLEX_UHF.md for the InOrbital initial-orbital workflow",
                 info.attempts, info.n_size, info.local_info, info.comm1_info
             ),
+            Self::Backflow(error) => f.write_str(error),
             Self::Repair(stop) => stop.fmt(f),
         }
     }

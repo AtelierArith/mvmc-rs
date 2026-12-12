@@ -11,7 +11,7 @@ C パッケージの Standard モードのフロントエンド(`vmcdry`/StdFace
 ## 7.1 `namelist.def`
 
 コメントでない各行は `Keyword filename` の形式です。キーワードは任意の順序で現れてよく、`#` で始まる行はスキップされ、キーワードの照合は ASCII の大文字小文字を区別しません(`CheckWords`)。
-C のキーワードリストは `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`)です。
+Rust は C 1.4.0 のキーワード一覧 `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) に 1.5.0 の `NBodyG` と `NBodyInterAll` を加えています。
 
 ```text
 ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow DH2 DH4
@@ -19,7 +19,7 @@ ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller
 Orbital OrbitalAntiParallel OrbitalParallel OrbitalGeneral TransSym
 InGutzwiller InJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
 InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
-OneBodyG TwoBodyG TwoBodyGEx InterAll OptTrans InOptTrans BF BFRange
+OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange
 ```
 
 Rust のパーサ(`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:320`)は同じテーブルを同じ順序で使います。さらに、エイリアス `DoublonHolon2Site`, `DoublonHolon4Site`(`DH2`, `DH4` に対応)および `QPTrans`(`TransSym` に対応)を受け付けます。これらは Rust/Julia の拡張であり、C の綴りではありません。
@@ -72,14 +72,14 @@ TransSym qptransidx.def
 | `NSplitSize` | MPI グループの幅([8.4](08-running.md#84-mpiとグループ実行)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM の隠れニューロンとブロックサイズ | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
 | `useDiagScale`、`RescaleSmat`、`NSRCGFallback`、`NSRCGAbortOnFail` | mVMC 1.4.0 の SR-CG スイッチ([5.4](05-theory-sr.md#54-共役勾配法ソルバーnsrcg--1)) | 0, 0, 0, 1 | 同じ。`NSRCG 2` は DiagScale CG |
-| `reweight` | mVMC 1.4.0 のサンプル再重み付け | 0 | `1` は拒否(未移植) |
+| `reweight` | サンプルの再重み付け | 0 | `1` は CPU 版の BackFlow のみ |
 
 `NOrbitalIdx` は `modpara.def` のキーではありません。軌道パラメータの個数は軌道ファイルから導出されます。
 `NSROptFixSmp`、`NFileFlushInterval`、`ComplexType`、`NOneBodyG` などは ModPara のキーではなく、指定すると拒否されます。
 
 ## 7.3 定義ファイル
 
-すべての定義ファイルは同じ骨格を持ちます。2 行目に個数(`NTransfer 64`)を持つ 5 行のヘッダ、オプションの型の行(`ComplexType 0`)、そして行のテーブルです。C マニュアルでの形式は次のとおりです。
+大半の定義ファイルは同じ骨格を持ちます。2 行目に個数(`NTransfer 64`)を持つ 5 行のヘッダ、オプションの型の行(`ComplexType 0`)、そして行のテーブルです。C マニュアルでの形式は次のとおりです。
 
 | キーワード | 行の形式 | Cマニュアル |
 |---------|-----------|----------|
@@ -110,6 +110,27 @@ TransSym qptransidx.def
 - インデックスファイルの `ComplexType` 行は、そのブロックのパラメータが実数(0)か複素数(1)かを選択し、それにより実数/複素数の実行モードも決まります([3.3](03-theory-wavefunction.md#33-実数モードと複素数モード))。
 - パラメータの最適化フラグ(`optflag`)は、1 で最適化、0 で固定です。初期値が与えられていない固定パラメータは 0 に設定され、乱数を消費しません([3.7](03-theory-wavefunction.md#37-初期値と同期))。
 
+### 可変次数の相関関数と相互作用（C 1.5.0）
+
+`NBodyG` と `NBodyInterAll` は CPU 版の通常軌道で使えます。5 行のヘッダの 2 行目に `NNBodyG` または `NNBodyInterAll` と項数を記します。空行と `#` で始まるコメント行を除き、1 行に 1 項を書きます。
+
+各項は正の次数 `N` に続けて、生成・消滅演算子の対 `i s j s` を積の順に `N` 組書きます。各対でスピンを保存します。例えば `3 0 0 0 0 1 1 1 1 2 0 2 0` は 3 サイトの密度の積です。`NBodyInterAll` ではさらに係数の実部と虚部をこの順に付けます。`NBodyInterAll` と BackFlow 使用時の `NBodyG` には複素変分パラメータと `NLanczosMode=0` が必要です。
+
+### BackFlow の指定（C 1.5.0）
+
+通常軌道の実数・複素数 CPU 計算で、`namelist.def` に次の 2 行を追加します。
+
+```text
+BF bf.def
+BFRange rangebf.def
+```
+
+`NLocalSpin=0`、`NSPGaussLeg=1`、`NExUpdatePath=0` または `1` を使います。RBM と OptTrans は無効にしてください。`BFRange` では各サイトに自分自身と相互に結ばれた近傍を指定します。反周期境界（`NMPTrans < 0`）では第 4 列に境界位相（+1 または −1）が必要です。
+
+最適化と通常の PhysCal では `NLanczosMode=0` を使います。PhysCal（`NVMCCalMode=1`）では、ハミルトニアンが対角項とスピンを保存する `Trans` のみで構成される場合に `NLanczosMode=1` も選べます。この場合は `PairHop`、`Exchange`、`InterAll`、`NBodyInterAll`、`NBodyG` を指定しないでください。
+
+両ファイルとも冒頭に 5 行のヘッダを 2 回並べます。`BF` は `NBackFlowIdx 1` で、`BFCompact 1` と全結合対を列挙する形式の両方を受け付けます。初期値は先頭の η が 1、残りは 0 で、乱数は消費しません。η の虚部は常に固定です。定義例と制限は [BackFlow](../../BACKFLOW.md) を参照してください。
+
 ## 7.4 初期パラメータ値
 
 初期値は 3 つの供給源から、この順序で適用されます(C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`。
@@ -118,15 +139,15 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 1. 最適化される RBM および Slater パラメータの**ランダム初期化**([3.7](03-theory-wavefunction.md#37-初期値と同期))。
 2. `zqp_opt.dat` の形式の**初期パラメータファイル**(6 個の浮動小数点数のヘッダと、パラメータあたり 3 個の浮動小数点数。最後の完全なレコードが優先されます)。C はこれをドライバの 2 番目の位置引数として渡します
    (`vmcmain.c`, `ReadInitParameter`, `parameter.c:95`)。Rust は `read_initial_def`
-   (`crates/mvmc-core/src/initial_params.rs:117`)と CLI オプション `--initial-def auto|none|PATH`
+   (`crates/mvmc-core/src/initial_params.rs:78`)と CLI オプション `--initial-def auto|none|PATH`
    で読み込みます(`auto` は隣接する `initial.def` があれば読み込みます)。浮動小数点数の個数は
-   $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm Slater}+N_{\rm OptTrans})$ と一致しなければなりません(`load_para_triples`)。
+   $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ と一致しなければなりません(`load_para_triples`)。
 3. **`In*` ファイル**(`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): ヘッダと
    行 `idx Re Im` — 実行によって書き出されるブロックごとのファイル `zqp_*_opt.dat`
    ([9.3](09-output-files.md#93-最適化されたパラメータ))と同じ形式なので、実行の出力をそのまま入力に戻すことができます。
 
 固定パラメータの PhysCal 実行では、`--physcal` に与えられたパラメータファイルが `read_opt_para_file`
-(`crates/mvmc-core/src/initial_params.rs:141`)で読み込まれます。
+(`crates/mvmc-core/src/initial_params.rs:102`)で読み込まれます。
 
 ## 7.5 サポートされる入力と拒否される入力
 
@@ -141,7 +162,10 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `TwoBodyGEx` | 受理され無視される | 受理し、PhysCal で使用 |
 | その他の `In…` キーワード | 拒否("unsupported namelist section") | 拒否 |
 | `SpinJastrow` | 拒否("projection layout would be wrong") | 拒否 |
-| `BF`, `BFRange` (BackFlow) および未知のキーワード | 拒否("unsupported namelist section …") | 拒否 |
+| `NBodyG` | 受理、測定なし | 通常軌道で測定 |
+| `NBodyInterAll` | 通常軌道でエネルギーに加算 | 同左 |
+| `BF` と `BFRange` | CPU 版の通常軌道で両方指定 | 同左 |
+| 未知のキーワード | 拒否 | 拒否 |
 
 最適化と PhysCal は共通のネームリスト検証を使います。PhysCal の拒否テストは `crates/mvmc-cli/tests/issue366_physcal_admission.rs` を参照してください。
 
@@ -155,7 +179,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `NSRCG >= 3`(または負)、`NStore = 0` | C で O ストレージが未定義のため拒否。`NStore != 0` なら通常の CG(`NSRCG 2` は `NSRCG 1` の DiagScale CG) |
 | `NSRCG 1` なしの `RescaleSmat 1` | C 1.4.0 のエラーで拒否 |
 | 負の `DSROptStepDt` での SR-CG | C 1.4.0 のエラーで拒否(CG に対角化モードはない) |
-| `reweight 1` | 拒否: mVMC 1.4.0 の再重み付けは未移植 |
+| `reweight 1` | CPU 版の BackFlow で受理 |
 
 ### パラメータ最適化(`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
 
@@ -197,9 +221,9 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 ### C プログラムの動作のうち Rust が提供しないもの
 
-バックフロー(`BF`)は利用できません([11.3](11-compatibility.md#113-cリファレンスとの既知の相違)を参照)。
+BackFlow と FSZ、`NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
 
-BackFlow、`SpinJastrow`、グループ CG を拒否する C ソース上の根拠は [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)に記録しています。
+`SpinJastrow`、グループ CG を拒否する C ソース上の根拠は [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)に記録しています。
 
 ## 7.6 Standard モード(StdFace)
 

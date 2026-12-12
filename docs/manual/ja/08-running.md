@@ -147,7 +147,7 @@ mvmc namelist.def zqp_opt.dat --out-dir phys    # --physcal zqp_opt.dat と同�
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
 > - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:451`
 > - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:710`
-> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
+> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:102`
 > - 整合性: `vmc_phys_cal_in_place_timed` は、C の PhysCal 分岐が暗黙に行うとおり、作業用コピー上で `vmc_calc_mode = 1` を強制します(`run.rs:763`)。
 
 ## 8.3 スレッドとBLAS

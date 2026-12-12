@@ -442,13 +442,16 @@ pub(crate) fn update_parameter_value(
     } else if para_idx < n_proj + data.count_rbm_parameters() {
         let index = para_idx - n_proj;
         data.set_rbm_parameter(index, data.rbm_params[index] + delta);
-    } else if para_idx < n_proj + data.count_rbm_parameters() + n_slater(data) {
-        let orbital_idx = para_idx - n_proj - data.count_rbm_parameters();
+    } else if para_idx < data.slater_offset() {
+        let index = para_idx - n_proj - data.count_rbm_parameters();
+        data.backflow.as_mut().unwrap().params[index] += delta;
+    } else if para_idx < data.slater_offset() + n_slater(data) {
+        let orbital_idx = para_idx - data.slater_offset();
         if let Some(value) = data.slater_params.get_mut(orbital_idx) {
             *value += delta;
         }
     } else {
-        let offset = n_proj + data.count_rbm_parameters() + n_slater(data);
+        let offset = data.slater_offset() + n_slater(data);
         if let Some(value) = data.opt_trans.get_mut(para_idx - offset) {
             *value += delta;
             crate::qp::update_qp_weight_for(data);

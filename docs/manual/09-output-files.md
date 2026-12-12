@@ -24,6 +24,7 @@ Summary of what is written ("opt" = parameter optimization, "phys" = PhysCal):
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` has entries |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` has entries |
 | `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` has entries |
+| `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` has entries |
 | `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | timer environment variables ([8.5](08-running.md#85-environment-variables)) |
@@ -59,7 +60,7 @@ columns 5 and 6 (`vmcmain.c:642`); Rust reproduces it byte for byte. Example (fi
 
 One line per step. It starts with $\operatorname{Re}\langle H\rangle,\ \operatorname{Im}\langle H\rangle,\ 0.0,\ \operatorname{Re}\langle H^2\rangle,\ \operatorname{Im}\langle H^2\rangle,\ 0.0$ followed by one triple
 `Re Im 0.0` for **every** entry of the parameter vector in the layout of
-[3.1](03-theory-wavefunction.md#parameter-layout) (projection, RBM, Slater, OptTrans; unmapped and reserved slots are written too). A line therefore has
+[3.1](03-theory-wavefunction.md#parameter-layout) (projection, RBM, BackFlow, Slater and OptTrans, including unmapped and reserved slots). A line therefore has
 $6+3N_{\rm para}$ numbers (306 for the 100-parameter tutorial model). The parameters in line $t$ are those *used* for the samples of step $t$, before the SR update.
 The line format is `"% .18e % .18e 0.0 ..."` (`vmcmain.c:657-659`).
 
@@ -67,10 +68,10 @@ The line format is `"% .18e % .18e 0.0 ..."` (`vmcmain.c:657-659`).
 
 **`zqp_opt.dat`** is written once at the end of an optimization (`OutputOptData`) and is the input of PhysCal. It is a single line of
 triples. For $\texttt{NSROptItrSmp}>1$, for the quantities $\langle H\rangle$, $\langle H^2\rangle$ and each parameter in parameter-vector order:
-the window mean (real, imaginary) and the window standard deviation (real). For `NSROptItrSmp = 1` it holds pairs (value, `0.0`) and no per-block files are written.
+the window mean (real, imaginary) and the window standard deviation (real). For `NSROptItrSmp = 1`, BackFlow writes triples (real, imaginary, `0.0`) and other runs write pairs (real, `0.0`). Neither writes per-block files.
 
 **Per-block files** `zqp_gutzwiller_opt.dat`, `zqp_jastrow_opt.dat`, `zqp_doublonHolon2site_opt.dat`, `zqp_doublonHolon4site_opt.dat`,
-`zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`, `zqp_orbital_opt.dat` (normal orbitals) or
+`zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`, `zqp_bf_opt.dat` (BackFlow), `zqp_orbital_opt.dat` (normal orbitals) or
 `zqp_orbitalAntiParallel_opt.dat` + `zqp_orbitalParallel_opt.dat` or `zqp_orbital_general_opt.dat` (FSZ), and `zqp_trans_opt.dat` (OptTrans) have the layout
 
 ```text
@@ -94,7 +95,7 @@ of the DH blocks is the number of patterns, while the row count is $6\times$ (DH
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:561`
 > - Rust: `output_parameter_block` — `crates/mvmc-core/src/io.rs:700`
-> - Parity: block order, file names (`RBM_OUTPUT_BLOCKS`), header text and the "pairs, no auxiliary files" rule for `NSROptItrSmp = 1` follow `OutputOptData` literally. The window statistic is $\sqrt{\sum|x-\bar x|^2/(n-1)}$ in both.
+> - Parity: block order, file names (`RBM_OUTPUT_BLOCKS`), header text and the single-sample rule outside BackFlow follow `OutputOptData` literally. The window statistic is $\sqrt{\sum|x-\bar x|^2/(n-1)}$ in both.
 
 ## 9.4 Solver information: `zvo_SRinfo.dat`
 
@@ -155,6 +156,8 @@ Written once per PhysCal sample, files are re-created (`"w"`) for each index:
 - **`zvo_cisajscktalt_NNN.dat`** — one row per `TwoBodyG` entry: `i s j s' k t l t' Re Im` (`"%d ... % .18e % .18e\n"`), followed by an empty line.
   The value is $\langle c^\dagger_{is}c_{js'}c^\dagger_{kt}c_{lt'}\rangle$.
 - **`zvo_cisajscktaltex_NNN.dat`** — a **single line** holding `Re  Im ` for each `TwoBodyGEx` entry in order (the factored product, [6.1](06-theory-observables-lanczos.md#61-green-functions)), terminated by one newline.
+
+- **`zvo_NBodyG_NNN.dat`** records each `NBodyG` term’s order and all operator pairs in input order, followed by the real and imaginary parts of its expectation value. `NBodyInterAll` contributes to the ordinary energy output.
 
 Examples (tutorial run, `NVMCSample = 3000`):
 

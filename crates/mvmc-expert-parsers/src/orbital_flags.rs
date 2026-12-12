@@ -90,7 +90,7 @@ fn prefix(data: &ExpertModeData) -> io::Result<usize> {
     for section in data.rbm_section_widths {
         count = add(count, section)?;
     }
-    Ok(count)
+    add(count, data.count_backflow_parameters())
 }
 
 /// Refresh only selected orbital optimization components, atomically and without resize.

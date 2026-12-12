@@ -1,6 +1,6 @@
 //! Public, zero-based access to C-declared variational coefficient storage.
 //!
-//! Order is projection (Gutz/Jast/DH2/DH4), nine RBM sections, declared
+//! Order is projection (Gutz/Jast/DH2/DH4), nine RBM sections, BackFlow, declared
 //! Slater slots, then OptTrans. Access does not normalize or draw random numbers.
 use crate::ExpertModeData;
 use mvmc_expert_parsers::utils::parameter_init::all_complex_flag;
@@ -81,12 +81,21 @@ fn checked_count(data: &ExpertModeData) -> Result<usize, ParameterAccessError> {
                 .ok_or(InvalidStorage("RBM width overflow"))
         })?;
     let slater = data.modpara.n_orbital_idx as usize;
-    let count = [gutz, jast, dh2, dh4, rbm, slater, data.opt_trans.len()]
-        .into_iter()
-        .try_fold(0usize, |n, width| {
-            n.checked_add(width)
-                .ok_or(InvalidStorage("total width overflow"))
-        })?;
+    let count = [
+        gutz,
+        jast,
+        dh2,
+        dh4,
+        rbm,
+        data.count_backflow_parameters(),
+        slater,
+        data.opt_trans.len(),
+    ]
+    .into_iter()
+    .try_fold(0usize, |n, width| {
+        n.checked_add(width)
+            .ok_or(InvalidStorage("total width overflow"))
+    })?;
     if data.gutzwiller_terms.len() != gutz
         || data.jastrow_terms.len() != jast
         || data.doublon_holon_2site_params.len() != dh2
@@ -199,7 +208,7 @@ pub fn set_parameter_value(
     }
     let layout = data.projection_layout();
     let rbm_end = layout.n_proj + data.count_rbm_parameters();
-    let slater_end = rbm_end + data.slater_params.len();
+    let slater_end = data.slater_offset() + data.slater_params.len();
     if index < layout.jastrow_offset {
         data.gutzwiller_terms[index].value = value;
     } else if index < layout.dh2_offset {
@@ -210,8 +219,10 @@ pub fn set_parameter_value(
         data.doublon_holon_4site_params[index - layout.dh4_offset] = value;
     } else if index < rbm_end {
         data.set_rbm_parameter(index - layout.n_proj, value);
+    } else if index < data.slater_offset() {
+        data.backflow.as_mut().unwrap().params[index - rbm_end] = value;
     } else if index < slater_end {
-        let local = index - rbm_end;
+        let local = index - data.slater_offset();
         data.slater_params[local] = value;
     } else {
         data.opt_trans[index - slater_end] = value;

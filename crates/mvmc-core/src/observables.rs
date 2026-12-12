@@ -42,6 +42,7 @@ pub use fsz_measurements::{
     calculate_green_func_fsz, calculate_green_func_fsz_timed, weight_average_green_func_fsz,
 };
 pub(crate) use green_measurements::ordinary_green_values;
+pub(crate) use lanczos_nodal::NodalContext;
 
 /// Complete Julia's projection ratio with the RBM ratio for an operator move.
 /// Counters are rebuilt from occupations and current parameters, including saved walkers.
@@ -99,6 +100,7 @@ pub fn clear_phys_quantity(state: &mut VmcOptimizationState) {
         phys.phys_cis_ajs.fill(Complex64::new(0.0, 0.0));
         phys.phys_cis_ajs_ckt_alt.fill(Complex64::new(0.0, 0.0));
         phys.local_cis_ajs_ckt_alt_dc.fill(Complex64::new(0.0, 0.0));
+        phys.phys_n_body_g.fill(Complex64::ZERO);
         phys.phys_cis_ajs_ckt_alt_dc.fill(Complex64::new(0.0, 0.0));
     }
 }
@@ -780,6 +782,10 @@ fn green_func2_impl<const C_KERNEL: bool>(
         with_rbm_ratio(c_exp(log_proj_delta), &my_ele_num, ele_num, data)
     };
 
+    if data.backflow.is_some() {
+        let new_ip = crate::backflow::overlap(data, &my_ele_idx, &my_ele_num, state.all_complex);
+        return crate::c_complex::divide(proj_ratio * new_ip, ip).conj();
+    }
     // Fast path: rank-2 Woodbury Pfaffian update for real mode.
     //
     // Port of `calculate_new_pf_m_two2_real!` from upstream
@@ -1978,6 +1984,11 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
     // mode. Without RBM terms this is the plain projection ratio.
     let proj_ratio = with_rbm_ratio(proj_ratio, &scratch.ele_num, ele_num, data);
     timer.stop_diag(922, diag);
+    if data.backflow.is_some() {
+        let new_ip =
+            crate::backflow::overlap(data, &scratch.ele_idx, &scratch.ele_num, state.all_complex);
+        return crate::c_complex::divide(proj_ratio * new_ip, ip).conj();
+    }
     // The main-calculation state keeps one pad slot per QP; Julia's
     // wrapper compacts the same inverse planes before its Green helper.
     let inv_stride = (2 * n_elec).pow(2) + 1;
@@ -2947,6 +2958,63 @@ pub(crate) fn calculate_lanczos_h2_transfer(
     all_complex: bool,
 ) -> Complex64 {
     let mut h2 = h1 * calculate_hamiltonian_diagonal(ele_num, data);
+    if data.backflow.is_some() {
+        // C LSLocalQBF. Green functions rebuild the occupied BackFlow
+        // block from their arguments, so the original tables stay intact.
+        let identity = data.modpara.nmp_trans.unsigned_abs() == 1
+            && (0..data.modpara.nsite as usize)
+                .all(|i| crate::qp::translated_site(data, i, 0, 0, true) == (i, 1));
+        for term in &data.transfer_terms {
+            let (i, j, spin) = (
+                term.site1 as usize,
+                term.site2 as usize,
+                term.spin1.as_code(),
+            );
+            let Some((idx, cfg, num, proj)) =
+                lanczos_apply_one_body(ele_idx, ele_cfg, ele_num, ele_proj_cnt, i, j, spin, data)
+            else {
+                continue;
+            };
+            let outer = if i == j {
+                h1
+            } else if identity
+                && crate::c_complex::divide(
+                    crate::backflow::overlap(data, &idx, &num, all_complex),
+                    ip,
+                )
+                .norm()
+                    <= lanczos_nodal::NODAL_THRESHOLD
+            {
+                NodalContext {
+                    data,
+                    state,
+                    ele_idx,
+                    ele_cfg,
+                    ele_num,
+                    ele_proj_cnt,
+                    ip,
+                }
+                .cal_hca2(i, j, spin)
+            } else {
+                let Ok(moved_ip) =
+                    crate::backflow::occupied_overlap(data, &idx, &num, all_complex, true)
+                else {
+                    // C LSLANCZOS_NUMERIC_REJECT discards the entire sample.
+                    return Complex64::new(f64::NAN, 0.0);
+                };
+                let ratio =
+                    crate::sampling::projection::log_proj_ratio(&proj, ele_proj_cnt, data).exp();
+                let energy = calculate_local_energy(moved_ip, data, state, &idx, &cfg, &num, &proj);
+                if all_complex {
+                    energy * crate::c_complex::divide(ratio * moved_ip, ip).conj()
+                } else {
+                    Complex64::new(energy.re * ratio * moved_ip.re / ip.re, 0.0)
+                }
+            };
+            h2 -= term.value * outer;
+        }
+        return h2;
+    }
     let original_slater = state.slater_matrix.clone();
     let n_site = data.modpara.nsite.max(0) as usize;
     let n_elec = data.modpara.nelec.max(0) as usize;
@@ -3455,7 +3523,7 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
             parallel_transfer,
         );
         // Serial real path: Julia's CalH1 fast path (no per-term scratch copies).
-        let fast_transfer = calh1_fast_path_available(state);
+        let fast_transfer = data.backflow.is_none() && calh1_fast_path_available(state);
         if parallel_transfer && fast_transfer {
             green_scratch
                 .values
@@ -3794,6 +3862,20 @@ pub(crate) fn add_two_body_energy<const TIMED: bool>(
         }
     }
 
+    if !data.n_body_inter_all.is_empty() {
+        let context = NodalContext {
+            data,
+            state,
+            ele_idx,
+            ele_cfg,
+            ele_num,
+            ele_proj_cnt,
+            ip,
+        };
+        for (factors, coefficient) in &data.n_body_inter_all {
+            *e += *coefficient * context.n_body(factors);
+        }
+    }
     timer.stop(72);
 }
 

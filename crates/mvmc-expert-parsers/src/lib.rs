@@ -6,8 +6,7 @@
 //! round-trip the four upstream `examples/inputs/*` namelists are
 //! implemented, including strict DH2/DH4 definitions and their parameter layout.
 //! Nine RBM index sections and initialization follow the canonical layout.
-//! OptTrans input contracts are implemented; its production integration and
-//! backflow remain pending.
+//! BackFlow inputs follow the C v1.5.0 single-group definition.
 //!
 //! License: GPL-3.0-or-later (inherits from upstream).
 
@@ -30,17 +29,19 @@ pub use orbital_flags::{
 pub use orbital_mode::{
     judge_orbital_mode, NativeOrbitalModeStatus, OrbitalModeReport, OrbitalModeWarning,
 };
+pub use parsers::backflow::validate_backflow;
 pub use rbm_flags::{refresh_rbm_optimization_flags, RbmDefinitionKey, RbmOptimizationSource};
 
 pub use types::{
-    ChargeRBMHiddenLayerTerm, ChargeRBMPhysHiddenTerm, ChargeRBMPhysLayerTerm, CoulombInterTerm,
-    CoulombIntraTerm, DoublonHolon2SiteDefinition, DoublonHolon2SiteIndex,
-    DoublonHolon4SiteDefinition, DoublonHolon4SiteIndex, ExchangeTerm, ExpertModeData,
-    GeneralRBMHiddenLayerTerm, GeneralRBMPhysHiddenTerm, GeneralRBMPhysLayerTerm, GreenOneTerm,
-    GreenTwoExTerm, GreenTwoTerm, GutzwillerTerm, HundTerm, InterAllTerm, JastrowTerm, LocSpinTerm,
-    ModParaParameters, OrbitalTerm, PairHopTerm, ProjectionLayout, QPTransEntry,
-    QPTransInverseError, QuantumProjectionWeights, RbmParameter, Spin, SpinRBMHiddenLayerTerm,
-    SpinRBMPhysHiddenTerm, SpinRBMPhysLayerTerm, TransferTerm, ValidationResult,
+    Backflow, BackflowBond, ChargeRBMHiddenLayerTerm, ChargeRBMPhysHiddenTerm,
+    ChargeRBMPhysLayerTerm, CoulombInterTerm, CoulombIntraTerm, DoublonHolon2SiteDefinition,
+    DoublonHolon2SiteIndex, DoublonHolon4SiteDefinition, DoublonHolon4SiteIndex, ExchangeTerm,
+    ExpertModeData, GeneralRBMHiddenLayerTerm, GeneralRBMPhysHiddenTerm, GeneralRBMPhysLayerTerm,
+    GreenOneTerm, GreenTwoExTerm, GreenTwoTerm, GutzwillerTerm, HundTerm, InterAllTerm,
+    JastrowTerm, LocSpinTerm, ModParaParameters, OrbitalTerm, PairHopTerm, ProjectionLayout,
+    QPTransEntry, QPTransInverseError, QuantumProjectionWeights, RbmParameter, Spin,
+    SpinRBMHiddenLayerTerm, SpinRBMPhysHiddenTerm, SpinRBMPhysLayerTerm, TransferTerm,
+    ValidationResult,
 };
 
 pub use utils::validation::{
@@ -149,6 +150,10 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     let mut definitions: Vec<_> = canonical_files.iter().collect();
     definitions.sort_by_key(|(kind, _)| definition_order(kind));
     for (file_type, file_name) in definitions {
+        if matches!(file_type.as_str(), "BF" | "BFRange") {
+            // BF rows reference BFRange and need all complex declarations.
+            continue;
+        }
         if !enable_opt_trans && matches!(file_type.as_str(), "OptTrans" | "InOptTrans") {
             continue;
         }
@@ -172,6 +177,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "OneBodyG"
                     | "TwoBodyG"
                     | "TwoBodyGEx"
+                    | "NBodyG"
+                    | "NBodyInterAll"
             ) {
                 return Err(ParseError::InvalidInput {
                     message: format!(
@@ -220,6 +227,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "OneBodyG"
                     | "TwoBodyG"
                     | "TwoBodyGEx"
+                    | "NBodyG"
+                    | "NBodyInterAll"
             ) {
                 return Err(ParseError::InvalidInput {
                     message: format!(
@@ -263,6 +272,25 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         }
         data.native_complex_declarations
             .insert("Orbitals".to_string(), raw != 0);
+    }
+    if seen.contains("BF") || seen.contains("BFRange") {
+        let path = |name| {
+            canonical_files
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, file)| base_dir.join(file))
+                .ok_or_else(|| ParseError::InvalidInput {
+                    message: "BackFlow requires both BF and BFRange definition files".into(),
+                })
+        };
+        let bf = parsers::backflow::parse(&data, &path("BF")?, &path("BFRange")?)
+            .map_err(|message| ParseError::InvalidInput { message })?;
+        let start = 2 * offset;
+        let end = start + bf.opt_flags.len();
+        ensure_optimization_flags_size(&mut data, end);
+        data.optimization_flags[start..end].copy_from_slice(&bf.opt_flags);
+        data.backflow = Some(bf);
+        validate_backflow(&data).map_err(|message| ParseError::InvalidInput { message })?;
     }
     set_orbital_opt_flags(&mut data, &orbital_flags);
     // C `GetInfoOptTrans` (1.3.0 and 1.4.0) writes undoubled flags at `NProj + NSlater + i`
@@ -364,7 +392,9 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "OneBodyG",
     "TwoBodyG",
     "TwoBodyGEx",
+    "NBodyG",
     "InterAll",
+    "NBodyInterAll",
     "OptTrans",
     "InOptTrans",
     "BF",
@@ -776,6 +806,9 @@ fn parse_file_by_type(
             }
             rbm_flags.insert(file_type.to_owned(), (section.opt_flags, complex));
         }
+        "NBodyG" | "NBodyInterAll" => {
+            parsers::nbody::read(data, path, file_type)?;
+        }
         "OneBodyG" => {
             let count = validate_green_definition(path, file_type, data.modpara.nsite, 4)?;
             data.green_one_terms = if count == 0 {
@@ -801,7 +834,19 @@ fn parse_file_by_type(
             };
         }
         "TransSym" | "QPTrans" => {
-            let section = qptrans::parse_qptrans_def(path, data.modpara.nsite)?;
+            let section = if data
+                .namelist
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("BF"))
+            {
+                qptrans::parse_backflow_qptrans_def(
+                    path,
+                    data.modpara.nsite,
+                    data.modpara.nmp_trans < 0,
+                )?
+            } else {
+                qptrans::parse_qptrans_def(path, data.modpara.nsite)?
+            };
             data.n_qp_trans = section.n_qp_trans;
             data.qp_trans_entries = section.entries;
             data.para_qp_trans = data.qp_trans_entries.iter().map(|e| e.weight).collect();
@@ -861,7 +906,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 51);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 53);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(

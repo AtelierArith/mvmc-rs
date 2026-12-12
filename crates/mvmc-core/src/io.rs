@@ -19,13 +19,7 @@ use crate::state::{OptDataPoint, VmcOptimizationState};
 /// Slater coefficients follow C's declared index order, including unmapped
 /// slots. Gaps in the zero-based sample index are empty snapshots.
 pub fn store_opt_data(data: &ExpertModeData, state: &mut VmcOptimizationState, sample_idx: usize) {
-    let parameters = data
-        .projection_parameters()
-        .into_iter()
-        .chain(data.rbm_parameters())
-        .chain(data.slater_params.iter().copied())
-        .chain(data.opt_trans.iter().copied())
-        .collect();
+    let parameters = all_parameters(data);
     if state.opt_data.len() <= sample_idx {
         state.opt_data.resize_with(sample_idx + 1, || OptDataPoint {
             energy: num_complex::Complex64::new(0.0, 0.0),
@@ -243,14 +237,7 @@ pub fn output_data(
 }
 
 /// Every C `Para[0..NPara]` slot in declared order.
-fn all_parameters(data: &ExpertModeData) -> Vec<Complex64> {
-    data.projection_parameters()
-        .into_iter()
-        .chain(data.rbm_parameters())
-        .chain(data.slater_params.iter().copied())
-        .chain(data.opt_trans.iter().copied())
-        .collect()
-}
+use crate::sync::pack_variational_parameters as all_parameters;
 
 /// C `-b` header (`initfile.c:68-69`, `:88-89`): native-endian `int NPara`
 /// then `int NSROptItrStep` (PhysCal writes 1).
@@ -431,6 +418,23 @@ pub fn output_phys_data(
     // C vmcmain.c:673–677 emits pairs in term order, newline after the loop.
     if !ex_pairs.is_empty() {
         write_rows("cisajscktaltex", vec![ex_pairs.concat()], false)?;
+    }
+    if !data.n_body_g.is_empty() {
+        let rows = data
+            .n_body_g
+            .iter()
+            .zip(&phys.phys_n_body_g)
+            .map(|(factors, z)| {
+                use std::fmt::Write;
+                let mut row = factors.len().to_string();
+                for [i, s, j, t] in factors {
+                    write!(row, " {i} {s} {j} {t}").unwrap();
+                }
+                write!(row, " {}  {}", CDouble(z.re), CDouble(z.im)).unwrap();
+                row
+            })
+            .collect();
+        write_rows("NBodyG", rows, true)?;
     }
     let direct_rows = data
         .green_two_terms
@@ -639,14 +643,15 @@ pub fn output_opt_data(
         _ => point.parameters[index - 2],
     };
     if window.len() == 1 {
-        // Upstream deliberately emits real/zero PAIRS, not triples, and no auxiliary files.
+        // v1.5.0 BackFlow restarts require the imaginary part even for
+        // a single record. Existing v1.4.0 calculations use real/zero pairs.
         for index in 0..width + 2 {
-            write!(
-                f,
-                "{} {} ",
-                format_c_double(value(&window[0], index).re),
-                format_c_double(0.0)
-            )?;
+            let z = value(&window[0], index);
+            write!(f, "{} ", format_c_double(z.re))?;
+            if data.backflow.is_some() {
+                write!(f, "{} ", format_c_double(z.im))?;
+            }
+            write!(f, "{} ", format_c_double(0.0))?;
         }
         writeln!(f)?;
         return Ok(());
@@ -702,6 +707,8 @@ pub fn output_opt_data(
         let (suffix, label) = RBM_OUTPUT_BLOCKS[section];
         blocks.push((suffix, label, width, width));
     }
+    let bf = data.count_backflow_parameters();
+    blocks.push(("bf", "NProjBF", bf, bf));
     let slater = data.slater_params.len();
     if data.i_flg_orbital_general == 0 {
         blocks.push(("orbital", "NOrbitalIdx", slater, slater));

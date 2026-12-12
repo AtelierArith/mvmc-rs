@@ -515,6 +515,8 @@ pub struct ElectronConfiguration {
     pub ele_num: Vec<i64>,
     /// `[sample][proj]`.
     pub ele_proj_cnt: Vec<i64>,
+    /// Saved log |Psi|² for BackFlow reweighting, empty when disabled.
+    pub(crate) sampled_log_weight: Vec<f64>,
     /// `[sample][mi + si * n_elec]`, only for FSZ mode.
     pub ele_spn: Vec<i64>,
 
@@ -580,6 +582,7 @@ impl ElectronConfiguration {
             ele_cfg: vec![0; n_sample * n_site2],
             ele_num: vec![0; n_sample * n_site2],
             ele_proj_cnt: vec![0; n_sample * n_proj],
+            sampled_log_weight: Vec::new(),
             ele_spn,
             tmp_ele_idx: vec![0; n_size],
             tmp_ele_cfg: vec![0; n_site2],
@@ -1071,6 +1074,8 @@ pub struct PhysicalQuantities {
     pub local_cis_ajs_ckt_alt_dc: Vec<Complex64>,
     /// Weighted-average direct 2-body Green function (length `n_cis_ajs_ckt_alt_dc`).
     pub phys_cis_ajs_ckt_alt_dc: Vec<Complex64>,
+    /// NBodyG averages in Expert input order.
+    pub phys_n_body_g: Vec<Complex64>,
     /// Support-audit rows of this rank's samples for the current bin, indexed by sample
     /// (develop `PowerLanczosSupportSampleData`, `NVMCSample` rows, #743). A sample that
     /// is not measured keeps a zero row, which the audit does not count.
@@ -1146,6 +1151,7 @@ impl PhysicalQuantities {
             phys_cis_ajs: vec![Complex64::new(0.0, 0.0); n_cis_ajs],
             phys_cis_ajs_ckt_alt: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt],
             local_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
+            phys_n_body_g: Vec::new(),
             phys_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             lanczos_support: Vec::new(),
             lanczos_support_error: None,

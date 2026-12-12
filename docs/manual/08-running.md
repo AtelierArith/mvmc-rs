@@ -147,7 +147,7 @@ configuration arrays (`ele_idx.txt`, `ele_cfg.txt`, `ele_num.txt`, `ele_proj_cnt
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
 > - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:451`
 > - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:710`
-> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
+> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:102`
 > - Parity: `vmc_phys_cal_in_place_timed` forces `vmc_calc_mode = 1` on its working copy (`run.rs:763`), as C's PhysCal branch implies.
 
 ## 8.3 Threads and BLAS

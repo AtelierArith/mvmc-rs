@@ -30,7 +30,7 @@ use super::*;
 pub(super) const NODAL_THRESHOLD: f64 = 1.0e-12;
 
 /// The unhopped configuration and tables the Green functions of one sample read.
-pub(super) struct NodalContext<'a> {
+pub(crate) struct NodalContext<'a> {
     pub data: &'a ExpertModeData,
     pub state: &'a VmcOptimizationState,
     pub ele_idx: &'a [i64],
@@ -216,71 +216,90 @@ impl NodalContext<'_> {
         ])
     }
 
+    pub(crate) fn n_body(&self, factors: &[[usize; 4]]) -> Complex64 {
+        let ns = self.n_site();
+        let (mut create, mut annihilate) = factors
+            .iter()
+            .map(|&[i, s, j, t]| (i + s * ns, j + t * ns))
+            .unzip();
+        self.green_n(&mut create, &mut annihilate)
+    }
+
     /// C `GreenFuncN`: `<phi| c1 a1 c2 a2 ... cn an |x>/<phi|x>` for creation/annihilation
     /// spin-orbital indices `rsi[k]`/`rsj[k]`.
     fn green_n(&self, rsi: &mut Vec<usize>, rsj: &mut Vec<usize>) -> Complex64 {
         let n_site = self.n_site();
         let zero = Complex64::new(0.0, 0.0);
-        let n = rsi.len();
-        for k in 0..n {
-            if rsi[k] / n_site != rsj[k] / n_site {
-                return zero;
-            }
-        }
-        match n {
-            0 => return zero,
-            1 => return self.green1(rsi[0] % n_site, rsj[0] % n_site, (rsi[0] / n_site) as u8),
-            2 => {
-                return self.green2(
-                    rsi[0] % n_site,
-                    rsj[0] % n_site,
-                    rsi[1] % n_site,
-                    rsj[1] % n_site,
-                    (rsi[0] / n_site) as u8,
-                    (rsi[1] / n_site) as u8,
-                )
-            }
-            _ => {}
-        }
-        // Reduction.
-        for k in (0..n).rev() {
-            let mut rsk = rsj[k];
-            for l in (k + 1)..n {
-                if rsk == rsi[l] {
-                    rsj[k] = rsj[l];
-                    rsi.remove(l);
-                    rsj.remove(l);
-                    return self.green_n(rsi, rsj);
-                }
-                if rsk == rsj[l] {
+        // Expert inputs can contain arbitrarily long products. Reduce
+        // iteratively so repeated number operators do not grow the stack.
+        let mut sign = 1.0;
+        'reduce: loop {
+            let n = rsi.len();
+            for k in 0..n {
+                if rsi[k] / n_site != rsj[k] / n_site {
                     return zero;
                 }
             }
-            if self.ele_num[rsk] == 0 {
-                return zero;
+            match n {
+                0 => return zero,
+                1 => {
+                    return sign
+                        * self.green1(rsi[0] % n_site, rsj[0] % n_site, (rsi[0] / n_site) as u8)
+                }
+                2 => {
+                    return sign
+                        * self.green2(
+                            rsi[0] % n_site,
+                            rsj[0] % n_site,
+                            rsi[1] % n_site,
+                            rsj[1] % n_site,
+                            (rsi[0] / n_site) as u8,
+                            (rsi[1] / n_site) as u8,
+                        )
+                }
+                _ => {}
             }
-            rsk = rsi[k];
-            if rsk == rsj[k] {
-                rsi.remove(k);
-                rsj.remove(k);
-                return self.green_n(rsi, rsj);
-            }
-            for l in (k + 1)..n {
-                if rsk == rsi[l] {
+            // Reduction.
+            for k in (0..n).rev() {
+                let mut rsk = rsj[k];
+                for l in (k + 1)..n {
+                    if rsk == rsi[l] {
+                        rsj[k] = rsj[l];
+                        rsi.remove(l);
+                        rsj.remove(l);
+                        continue 'reduce;
+                    }
+                    if rsk == rsj[l] {
+                        return zero;
+                    }
+                }
+                if self.ele_num[rsk] == 0 {
                     return zero;
                 }
-                if rsk == rsj[l] {
-                    rsi[k] = rsi[l];
-                    rsi.remove(l);
-                    rsj.remove(l);
-                    return -self.green_n(rsi, rsj);
+                rsk = rsi[k];
+                if rsk == rsj[k] {
+                    rsi.remove(k);
+                    rsj.remove(k);
+                    continue 'reduce;
+                }
+                for l in (k + 1)..n {
+                    if rsk == rsi[l] {
+                        return zero;
+                    }
+                    if rsk == rsj[l] {
+                        rsi[k] = rsi[l];
+                        rsi.remove(l);
+                        rsj.remove(l);
+                        sign = -sign;
+                        continue 'reduce;
+                    }
+                }
+                if self.ele_num[rsk] == 1 {
+                    return zero;
                 }
             }
-            if self.ele_num[rsk] == 1 {
-                return zero;
-            }
+            return sign * self.green_n_hopped(rsi, rsj);
         }
-        self.green_n_hopped(rsi, rsj)
     }
 
     /// The tail of `GreenFuncN` after the reductions: all `n` hops at once and the
@@ -311,7 +330,11 @@ impl NodalContext<'_> {
         let log_ratio =
             crate::sampling::projection::log_proj_ratio(&proj_new, self.ele_proj_cnt, self.data);
         let real = self.is_real();
-        let x = if real {
+        if self.data.backflow.is_some() {
+            let z = crate::backflow::overlap(self.data, &new_idx, &new_num, !real);
+            return crate::c_complex::divide(log_ratio.exp() * z, self.ip).conj();
+        }
+        let x = if real && !self.data.has_rbm_terms() {
             Complex64::new(log_ratio.exp(), 0.0)
         } else {
             with_rbm_ratio(log_ratio.exp(), &new_num, self.ele_num, self.data)

@@ -26,11 +26,12 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
     let n_orbital = n_slater(data);
     let n_rbm = data.count_rbm_parameters();
     let n_opt_trans = data.count_opt_trans_parameters();
-    let n_parameters = layout.n_proj + n_rbm + n_orbital + n_opt_trans;
+    let n_bf = data.count_backflow_parameters();
+    let n_parameters = data.slater_offset() + n_orbital + n_opt_trans;
     let expected = 6 + 3 * n_parameters;
     if values.len() < expected {
         return Err(format!(
-            "too short: got {} floats, expected {expected} (6 + 3*(NProj={} + NRBM={n_rbm} + NSlater={n_orbital} + NOptTrans={n_opt_trans}))",
+            "too short: got {} floats, expected {expected} (6 + 3*(NProj={} + NRBM={n_rbm} + NProjBF={n_bf} + NSlater={n_orbital} + NOptTrans={n_opt_trans}))",
             values.len(), layout.n_proj
         ));
     }
@@ -60,49 +61,9 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
         // components directly. Preserve signed zeros and 0*infinity's NaN.
         Complex64::new(real + 0.0 * imag, imag)
     };
-    for (index, term) in data
-        .gutzwiller_terms
-        .iter_mut()
-        .take(layout.n_gutzwiller)
-        .enumerate()
-    {
-        term.value = parameter(index);
-    }
-    for (index, term) in data
-        .jastrow_terms
-        .iter_mut()
-        .take(layout.n_jastrow)
-        .enumerate()
-    {
-        term.value = parameter(layout.jastrow_offset + index);
-    }
-    for (index, value) in data
-        .doublon_holon_2site_params
-        .iter_mut()
-        .take(6 * layout.n_dh2)
-        .enumerate()
-    {
-        *value = parameter(layout.dh2_offset + index);
-    }
-    for (index, value) in data
-        .doublon_holon_4site_params
-        .iter_mut()
-        .take(10 * layout.n_dh4)
-        .enumerate()
-    {
-        *value = parameter(layout.dh4_offset + index);
-    }
-    data.set_rbm_parameters(
-        (0..n_rbm)
-            .map(|index| parameter(layout.n_proj + index))
-            .collect(),
-    );
-    data.slater_params = (0..n_orbital)
-        .map(|index| parameter(layout.n_proj + n_rbm + index))
-        .collect();
-    for (index, value) in data.opt_trans.iter_mut().enumerate() {
-        *value = parameter(layout.n_proj + n_rbm + n_orbital + index);
-    }
+    let coefficients: Vec<_> = (0..n_parameters).map(parameter).collect();
+    data.slater_params.resize(n_orbital, Complex64::ZERO);
+    crate::sync::unpack_variational_parameters(data, &coefficients);
     Ok(n_parameters)
 }
 

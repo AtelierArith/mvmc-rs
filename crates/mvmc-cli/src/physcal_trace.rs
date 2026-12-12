@@ -59,13 +59,7 @@ impl Trace {
         let directory = self.root.join(stage);
         fs::create_dir(&directory).map_err(|e| e.to_string())?;
         let mut parameters = String::new();
-        for value in data
-            .projection_parameters()
-            .into_iter()
-            .chain(data.rbm_parameters())
-            .chain(data.slater_params.iter().copied())
-            .chain(data.opt_trans.iter().copied())
-        {
+        for value in mvmc_core::parameters::pack_parameters(data).map_err(|e| e.to_string())? {
             parameters.push_str(&format!("{:.17e} {:.17e}\n", value.re, value.im));
         }
         fs::write(directory.join("parameters.txt"), parameters).map_err(|e| e.to_string())?;

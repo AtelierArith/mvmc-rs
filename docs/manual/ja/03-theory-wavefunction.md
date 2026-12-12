@@ -43,7 +43,7 @@ $\ln|\psi|$ の差だけなので、コードは $\ln\mathrm{IP}$ (`logIp`) と�
 `pack_parameters` で詰められたもの) に、次の順で格納されます。
 
 $$
-\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
+\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\text{BF}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
 $$
 
 最初のグループは $N_{\rm proj}=N_G+N_J+6N_{\rm DH2}+10N_{\rm DH4}$ 個の要素
@@ -58,8 +58,10 @@ $$
 
 SR ベクトル $O$ ([第5章](05-theory-sr.md)) は同じ順序を使い、パラメータごとに
 2 スロット (実部、虚部の微分) を持ち、先頭に恒等成分用の組が追加されます:
-$[1,\ \text{proj}\ (2N_{\rm proj}),\ \text{RBM}\ (2N_{\rm RBM}),\ \text{Slater}\ (2N_{\rm Slater}),\ \text{OptTrans}]$
+$[1,\ \text{proj}\ (2N_{\rm proj}),\ \text{RBM}\ (2N_{\rm RBM}),\ \text{BF}\ (2N_{\rm BF}),\ \text{Slater}\ (2N_{\rm Slater}),\ \text{OptTrans}]$
 (`VMCMainCal`, `vmccal.c:206-224`)。
+
+[BackFlow](../../BACKFLOW.md) を有効にすると、電子配置に応じてペア軌道が変化します。ホッピングや交換によって、移動していない電子の行列要素も変わり得ます。`NProjBF` 個の係数を Slater ブロックの直前に置きます。RBM との併用はできません。
 
 > **実装**
 > - C: `ReadInputParameters` — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
@@ -375,7 +377,7 @@ SR 更新のたびに行われます):
 > - Rust: `sync_modified_parameter` — `crates/mvmc-expert-parsers/src/utils/parameter_init.rs:167`
 > - Rust: `sync_modified_parameter` (reducer-aware wrapper) — `crates/mvmc-core/src/sync.rs:18`
 > - Rust: `sync_modified_parameter_local` — `crates/mvmc-core/src/sync.rs:87`
-> - Rust: `read_initial_def` — `crates/mvmc-core/src/initial_params.rs:117`
-> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
+> - Rust: `read_initial_def` — `crates/mvmc-core/src/initial_params.rs:78`
+> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:102`
 > - 整合性: 乱数の**引き数と順序** (RBM ブロックが先で正規のセクション/インデックス順、次に Slater。実数: 有効なパラメータごとに `genrand_real2` を 1 回、複素数: 半径、次に位相 / 実部、次に虚部) は保存されなければなりません。これは厳密であり、許容誤差の対象ではありません ([11.4](11-compatibility.md#114-数値比較ポリシー))。複素数の Slater 値は 2 回の乱数の後に `sqrt(2.0)` で割られます。Rust の複素数 RBM の位相は Julia 互換の `sin`/`cos` (`julia_trig`) を使います。Rust の Slater 振幅の上限処理は $|f|$ に `julia_hypot::hypot` を使い (`parameter_init.rs:252`)、C は `cabs` を使います。また `sync_modified_parameter_local` の OptTrans 振幅も `hypot` を使います (`sync.rs:91`)。C は `cabs` に対して `1.0/xmax` で正規化します。DH4 のシフト後の累積順序は、ビン順に和を取ってから 5 で割ります (`parameter_init.rs:197-207`)。
 > - 整合性: `sync_modified_parameter_local(data, shift_correlations)` における相関のシフトは、呼び出し側が無効にできます (Julia のライフサイクル)。CLI は常にデフォルトを渡します。

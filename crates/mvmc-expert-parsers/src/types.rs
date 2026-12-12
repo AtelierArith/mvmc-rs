@@ -4,7 +4,7 @@
 //!
 //! Phase 3 status: the round-trip subset is implemented (`ModPara`, the
 //! simple term structs, DH2/DH4 definitions, nine RBM mappings and
-//! `ExpertModeData`). The upstream backflow tree remains pending.
+//! `ExpertModeData`), plus C v1.5.0 BackFlow.
 
 use num_complex::Complex64;
 
@@ -171,7 +171,7 @@ pub struct ModParaParameters {
     /// operands before the solve (`Rescale4SRCG`); requires `NSRCG == 1`.
     pub rescale_smat: bool,
     /// C 1.4.0 `reweight` (raw `(int)` value). Only 1 enables reweighting in
-    /// C; Rust does not port reweighting and rejects that value at run time.
+    /// C. Rust implements this estimator for normal-orbital BackFlow.
     pub reweight: i64,
     /// Lines C 1.4.0 `ReadDefFileNInt` prints on rank 0 stdout for the SR-CG
     /// switches (readdef.c:936-956), in C order.
@@ -570,8 +570,7 @@ impl QPTransEntry {
     ///
     /// This allocates in O(n) time and space on every query, so mutations of the
     /// public forward map cannot leave a cached inverse stale. Weights and signs
-    /// are neither read nor changed. This does not validate the input reader or
-    /// implement BackFlow; it exposes the inverse relation used by C/Julia.
+    /// are neither read nor changed.
     pub fn inverse_site_map(&self) -> Result<Vec<usize>, QPTransInverseError> {
         let nsite = self.site_map.len();
         if nsite == 0 {
@@ -917,6 +916,39 @@ impl RbmParameter for GeneralRBMPhysHiddenTerm {
     }
 }
 
+/// One directed BFRange row in a center's original input order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackflowBond {
+    /// Zero-based neighboring site, including the center itself.
+    pub site: usize,
+    /// Shell index. Only the center has shell zero.
+    pub shell: usize,
+    /// Seam phase. Always +1 at periodic boundaries.
+    pub phase: i64,
+}
+
+/// C v1.5.0 single-group BackFlow definition and coefficients.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Backflow {
+    /// BFRange bonds indexed by center, preserving per-center input order.
+    pub ranges: Vec<Vec<BackflowBond>>,
+    /// C NrangeIdx, one plus three channels per shell.
+    pub n_range_idx: usize,
+    /// Upper-triangular parameter block in C BFSetupIndex order, beginning with eta.
+    pub params: Vec<Complex64>,
+    /// Local interleaved real and imaginary component flags from the BF file.
+    pub opt_flags: Vec<i64>,
+}
+
+impl Backflow {
+    pub(crate) fn init_parameters(&mut self) {
+        self.params.fill(Complex64::default());
+        if let Some(eta) = self.params.first_mut() {
+            eta.re = 1.0;
+        }
+    }
+}
+
 /// Owned container for all parsed Expert-mode `.def` data.
 #[derive(Debug, Clone)]
 pub struct ExpertModeData {
@@ -943,6 +975,9 @@ pub struct ExpertModeData {
     pub pair_hop_terms: Vec<PairHopTerm>,
     /// General four-fermion interactions, in file order without deduplication.
     pub inter_all_terms: Vec<InterAllTerm>,
+    /// Ordered NBodyInterAll factors and complex coefficients. Each factor
+    /// stores [creation site, creation spin, annihilation site, annihilation spin].
+    pub n_body_inter_all: Vec<(Vec<[usize; 4]>, Complex64)>,
 
     /// Local-spin specifiers.
     pub locspin_terms: Vec<LocSpinTerm>,
@@ -1002,6 +1037,9 @@ pub struct ExpertModeData {
     /// General RBM PhysHidden indexed mappings.
     pub general_rbm_phys_hidden_terms: Vec<GeneralRBMPhysHiddenTerm>,
 
+    /// Optional paired BF and BFRange definitions.
+    pub backflow: Option<Backflow>,
+
     /// Orbital (site1, site2, idx, sign) entries.
     pub orbital_terms: Vec<OrbitalTerm>,
     /// C Slater parameter array in declared index order, including slots
@@ -1021,6 +1059,8 @@ pub struct ExpertModeData {
     pub green_one_terms: Vec<GreenOneTerm>,
     /// Green-function measurements (two body).
     pub green_two_terms: Vec<GreenTwoTerm>,
+    /// NBodyG products, preserving input order with the same factors as NBodyInterAll.
+    pub n_body_g: Vec<Vec<[usize; 4]>>,
     /// Factored two-body Green measurements, in canonical C pair order.
     pub green_two_ex_terms: Vec<GreenTwoExTerm>,
     /// Indices of the two one-body factors for each TwoBodyGEx term.
@@ -1091,6 +1131,7 @@ impl Default for ExpertModeData {
             exchange_terms: Default::default(),
             pair_hop_terms: Default::default(),
             inter_all_terms: Default::default(),
+            n_body_inter_all: Vec::new(),
             locspin_terms: Default::default(),
             gutzwiller_terms: Default::default(),
             n_gutzwiller_idx: Default::default(),
@@ -1108,6 +1149,7 @@ impl Default for ExpertModeData {
             doublon_holon_4site_complex: Default::default(),
             rbm_section_widths: [0; 9],
             rbm_params: Default::default(),
+            backflow: None,
             charge_rbm_phys_layer_terms: Default::default(),
             spin_rbm_phys_layer_terms: Default::default(),
             general_rbm_phys_layer_terms: Default::default(),
@@ -1125,6 +1167,7 @@ impl Default for ExpertModeData {
             n_orbital_anti_parallel: Default::default(),
             green_one_terms: Default::default(),
             green_two_terms: Default::default(),
+            n_body_g: Vec::new(),
             green_two_ex_terms: Default::default(),
             green_two_ex_indices: Default::default(),
             qp_trans_entries: Default::default(),
@@ -1199,10 +1242,21 @@ impl ExpertModeData {
         self.opt_trans.len()
     }
 
-    /// Total active width in projection, RBM, Slater and OptTrans order.
-    pub fn count_variational_parameters(&self) -> usize {
+    /// C NProjBF, independent of the ordinary projection width.
+    pub fn count_backflow_parameters(&self) -> usize {
+        self.backflow.as_ref().map_or(0, |bf| bf.params.len())
+    }
+
+    /// Slater parameter offset after the projection, RBM and BackFlow blocks.
+    pub fn slater_offset(&self) -> usize {
         self.projection_layout().n_proj
             + self.count_rbm_parameters()
+            + self.count_backflow_parameters()
+    }
+
+    /// Total active width in projection, RBM, BackFlow, Slater and OptTrans order.
+    pub fn count_variational_parameters(&self) -> usize {
+        self.slater_offset()
             + crate::utils::parameter_init::n_slater(self)
             + self.count_opt_trans_parameters()
     }
