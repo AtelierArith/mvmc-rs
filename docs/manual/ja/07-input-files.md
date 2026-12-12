@@ -22,7 +22,7 @@ InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
 OneBodyG TwoBodyG TwoBodyGEx InterAll OptTrans InOptTrans BF BFRange
 ```
 
-Rust のパーサ(`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:322`)は同じテーブルを同じ順序で使います。さらに、エイリアス `DoublonHolon2Site`, `DoublonHolon4Site`(`DH2`, `DH4` に対応)および `QPTrans`(`TransSym` に対応)を受け付けます。これらは Rust/Julia の拡張であり、C の綴りではありません。
+Rust のパーサ(`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:320`)は同じテーブルを同じ順序で使います。さらに、エイリアス `DoublonHolon2Site`, `DoublonHolon4Site`(`DH2`, `DH4` に対応)および `QPTrans`(`TransSym` に対応)を受け付けます。これらは Rust/Julia の拡張であり、C の綴りではありません。
 
 例(`benchmark/hubbard_chain/inputs/hubbard_chain_L16/namelist.def`):
 
@@ -113,7 +113,7 @@ TransSym qptransidx.def
 ## 7.4 初期パラメータ値
 
 初期値は 3 つの供給源から、この順序で適用されます(C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`。
-Rust: `crates/mvmc-core/src/run.rs:1761` に記された "init → initial.def → In\*.def → sync" の順序)。
+Rust: `crates/mvmc-core/src/run.rs:1647` に記された "init → initial.def → In\*.def → sync" の順序)。
 
 1. 最適化される RBM および Slater パラメータの**ランダム初期化**([3.7](03-theory-wavefunction.md#37-初期値と同期))。
 2. `zqp_opt.dat` の形式の**初期パラメータファイル**(6 個の浮動小数点数のヘッダと、パラメータあたり 3 個の浮動小数点数。最後の完全なレコードが優先されます)。C はこれをドライバの 2 番目の位置引数として渡します
@@ -162,7 +162,7 @@ Rust: `crates/mvmc-core/src/run.rs:1761` に記された "init → initial.def �
 | 条件 | 結果 |
 |-----------|--------|
 | `NLanczosMode > 0` | 拒否("use PhysCal") |
-| `NVMCCalMode != 0` | 最適化のエントリポイントでは拒否("cannot run parameter optimization; use fixed-parameter PhysCal")。PhysCal は `--physcal` と `NVMCCalMode 1` で選択します([8.1](08-running.md#計算の選択)) |
+| `NVMCCalMode != 0` | 最適化のエントリポイントでは拒否("cannot run parameter optimization; use fixed-parameter PhysCal")。`NVMCCalMode 1` で PhysCal を選択します。パラメータファイルは省略できます([8.1](08-running.md#計算の選択)) |
 | 通常軌道(一般軌道でない)で `2Sz != 0`(ModPara に `2Sz` がないときの既定値 -1 を含む)、または一般軌道で -1 以外の奇数の `2Sz`(C `readdef.c:691-699`) | 拒否(PhysCal でも) |
 | `InterAll` のサイトが $0\ldots N_s-1$ の範囲外、スピンが {0,1} にない、または(通常軌道または固定 `2Sz`)でスピンを変えるペア($\sigma_1\ne\sigma_2$ または $\sigma_3\ne\sigma_4$)がある | 拒否 |
 | `NSite`, `NElec`, `NVMCWarmUp`, `NSROptItrStep` が負。`NVMCSample` または `NVMCInterval` が $\le0$ | 拒否 |
@@ -190,9 +190,9 @@ Rust: `crates/mvmc-core/src/run.rs:1761` に記された "init → initial.def �
 
 | 条件 | 結果 |
 |-----------|--------|
-| `NVMCCalMode = 0` での `--physcal`、`--physcal` なしでの `NVMCCalMode = 1`、または 0/1 以外の `NVMCCalMode` | パース直後、初期化や出力より前に `select_calculation` (`crates/mvmc-cli/src/lib.rs:429`)で拒否 |
+| `NVMCCalMode = 0` での `--physcal`、または 0/1 以外の `NVMCCalMode` | パース直後、初期化や出力より前に `select_calculation` (`crates/mvmc-cli/src/lib.rs:1087`)で拒否 |
 | `--nsteps <= 0` で PhysCal でない(`NSROptItrStep = 0` も含む) | 拒否("nothing to run") |
-| ウィンドウ `nsmp > nsteps` | 拒否(`validate_optimization_window`, `run.rs:1716`) |
+| ウィンドウ `nsmp > nsteps` | 拒否(`validate_optimization_window`, `run.rs:1601`) |
 | シリアルの `--physcal` 実行でない `--physcal-trace` | 拒否 |
 
 ### C プログラムの動作のうち Rust が提供しないもの

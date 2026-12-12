@@ -189,7 +189,7 @@ impl<R: Reducer> ReducerAsDyn for R {
     }
 }
 
-impl ReducerAsDyn for dyn Reducer {
+impl ReducerAsDyn for dyn Reducer + '_ {
     fn reducer_dyn(&self) -> &dyn Reducer {
         self
     }

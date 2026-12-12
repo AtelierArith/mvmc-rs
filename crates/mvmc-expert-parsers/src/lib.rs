@@ -113,13 +113,6 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     namelist_path: P,
     enable_opt_trans: bool,
 ) -> Result<ExpertModeData, ParseError> {
-    parse_expert_mode_files_mode(namelist_path, enable_opt_trans)
-}
-
-fn parse_expert_mode_files_mode<P: AsRef<Path>>(
-    namelist_path: P,
-    enable_opt_trans: bool,
-) -> Result<ExpertModeData, ParseError> {
     let namelist_path = namelist_path.as_ref();
     let base_dir = namelist_path
         .parent()
@@ -149,7 +142,7 @@ fn parse_expert_mode_files_mode<P: AsRef<Path>>(
     }
 
     let mut data = ExpertModeData::new();
-    data.namelist = file_list.clone();
+    data.namelist = file_list;
     let mut orbital_flags = BTreeMap::new();
     let mut rbm_flags = BTreeMap::new();
 

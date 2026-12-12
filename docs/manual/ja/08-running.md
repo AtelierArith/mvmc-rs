@@ -84,24 +84,22 @@ C との相違(いずれも C 側の欠陥または未定義動作): `N <= 0` �
 | 0 | `--physcal` 指定 | エラー: "`--physcal` requires NVMCCalMode=1 in ModPara" |
 | その他 | – | エラー: "unsupported NVMCCalMode=… the CLI supports 0 (optimization) and 1 (PhysCal)" |
 
-この振り分け規則は PR #340(`select_calculation`, `crates/mvmc-cli/src/lib.rs`)で導入されました。CLI は振り分けの*前に*入力を解析・
-検証するため、`NVMCCalMode=1` の入力でのパラメータ最適化の実行は `select_calculation` のメッセージで拒否されます。検証メッセージ "cannot run parameter optimization; use fixed-parameter PhysCal"
-(`validate_para_opt`)は、ライブラリレベルでの対応物です。
+CLI は各 MPI ランクで Expert 入力を一度だけ解析します。計算モードの検証、通信グループの選択、実行には同じ定義を使います。初期化時には解析済みの `In*` の指定に従ってパラメータファイルを読み込みます。
 
 > **実装**
 > - C: `main` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:46`
 > - C: `VMCParaOpt` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:333`
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
-> - Rust: `main` — `crates/mvmc-cli/src/lib.rs:201`
+> - Rust: `run_cli` — `crates/mvmc-cli/src/lib.rs:177`
 > - Rust: `parse_c_int` — `crates/mvmc-cli/src/lib.rs:149`
-> - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:969`
-> - Rust: `run_with_selected_backend` — `crates/mvmc-cli/src/lib.rs:1201`
-> - Rust: `run_physcal_with_selected_backend` — `crates/mvmc-cli/src/lib.rs:985`
-> - Rust: `prepare_physcal` — `crates/mvmc-cli/src/lib.rs:1154`
+> - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1087`
+> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:431`
+> - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1102`
+> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:421`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1625`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1513`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
-> - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:847`
+> - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:994`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
 > - Rust: `split_multi_def` — `crates/mvmc-core/src/mpi.rs:137`
 > - 整合性: `main` の「定義ファイルの読み込み → メモリ設定 → パラメータ初期化(RNG は `RndSeed + group` でシード) → `InitFile` → 実行 → タイマーの書き出し」という順序は `run_para_opt_from_namelist` に踏襲されています。C ドライバーの `-m` オプションは [MultiDef モード](#multidef-モード-m) として移植されています(#348)。
@@ -147,10 +145,10 @@ mvmc namelist.def zqp_opt.dat --out-dir phys    # --physcal zqp_opt.dat と同�
 > **実装**
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:381`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:782`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:446`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:705`
 > - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
-> - 整合性: `vmc_phys_cal_in_place_timed` は、C の PhysCal 分岐が暗黙に行うとおり、作業用コピー上で `vmc_calc_mode = 1` を強制します(`run.rs:870`)。
+> - 整合性: `vmc_phys_cal_in_place_timed` は、C の PhysCal 分岐が暗黙に行うとおり、作業用コピー上で `vmc_calc_mode = 1` を強制します(`run.rs:758`)。
 
 ## 8.3 スレッドとBLAS
 
@@ -223,7 +221,7 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 
 すべての出力ファイルは**ワールドランク 0 のみ**が書き出します(`Reducer::is_output_root`, `crates/mvmc-core/src/reducer.rs:134`。グループ化されたコミュニケータでは
 グループ 0 のローカルランク 0 で、同じプロセスです)。他のランクは計算とリダクションには参加しますが、書き出しは行いません。明示的な `--out-dir` は
-ルートだけがアクセスするため、ランクごとにローカルでもかまいません(`RunConfig` のドキュメント, `run.rs:1593`)。コンソール出力とタイマーファイルも同様です。
+ルートだけがアクセスするため、ランクごとにローカルでもかまいません(`RunConfig` のドキュメント, `run.rs:1481`)。コンソール出力とタイマーファイルも同様です。
 失敗は集団的に合意されるため、いずれかのランクが失敗すると、ハングせずにすべてのランクが停止します。
 
 > **実装**
@@ -234,8 +232,8 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
-> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1638`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1921`
+> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1526`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1806`
 > - 整合性: コミュニケータの幅は `vmcmain.c:239-256` に従います(`NSplitSize` はコミュニケータの*幅*であり、連鎖の本数ではありません)。サンプルの範囲は `SplitLoop` に従います。C のグリーン関数のリダクションはランク 0 のみに集約されますが、Rust は累積量を all-reduce でリダクションしてルートが書き出すため、ファイルの内容は同じになります。
 
 ## 8.5 環境変数

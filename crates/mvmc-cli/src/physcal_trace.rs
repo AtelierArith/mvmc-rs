@@ -232,9 +232,9 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/physcal_181/hubbard_chain_dh_overlays");
         let run = |out: &Path| {
-            let preparation = mvmc_core::prepare_phys_cal_from_namelist_with_reducer_and_opt_trans(
+            let preparation = mvmc_core::prepare_phys_cal(
                 root.join("inputs/namelist.def"),
-                root.join("zqp_opt.dat"),
+                Some(&root.join("zqp_opt.dat")),
                 "real",
                 Some(1),
                 &mvmc_core::SingleProcessReducer,

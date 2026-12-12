@@ -448,18 +448,16 @@ pub fn run_cli() {
         process::exit(run_stdface(&namelist, &gen_dir));
     }
 
-    if physcal_trace_dir.is_some()
-        && mvmc_core::parallel::LaunchContext::from_env(|key| std::env::var(key).ok())
-            .is_some_and(|context| context.world_size > 1)
-    {
+    let multi_rank = mvmc_core::parallel::LaunchContext::from_env(|key| std::env::var(key).ok())
+        .is_some_and(|context| context.world_size > 1);
+    if physcal_trace_dir.is_some() && multi_rank {
         eprintln!("error: --physcal-trace requires serial --physcal execution");
         process::exit(2);
     }
 
     #[cfg(feature = "mpi")]
     let mpi_world = {
-        let launched = mvmc_core::parallel::LaunchContext::from_env(|key| std::env::var(key).ok());
-        if launched.is_some_and(|context| context.world_size > 1) {
+        if multi_rank {
             Some(
                 mvmc_core::mpi::MpiContext::initialize().unwrap_or_else(|error| {
                     eprintln!("error: {error}");
@@ -626,35 +624,37 @@ pub fn run_cli() {
     let out_dir: PathBuf =
         out_dir_arg.unwrap_or_else(|| namelist.parent().unwrap_or(Path::new(".")).join("output"));
 
-    // ── peek at modpara to determine defaults and show model info ─────────────
-    let peek = (|| match mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
-        &namelist,
-        opt_trans_arg,
-    ) {
-        Ok(data) => {
-            // C vmcmain.c dispatches on NVMCCalMode: 0 optimizes, 1 runs fixed-parameter
-            // PhysCal. Make the CLI selection explicit and reject any disagreement
-            // between ModPara and the supplied options before initialization or IO.
-            select_calculation(data.modpara.vmc_calc_mode, physcal_flag.is_some())?;
-            let validation = if data.modpara.vmc_calc_mode == 1 {
-                mvmc_core::validation::validate_phys_cal(&data)
-            } else {
-                mvmc_core::validation::validate_para_opt(&data)
-            };
-            validation?;
-            Ok(data)
+    // Validate the definitions that will determine both the communicator and the run.
+    let input = (|| {
+        let input = mvmc_core::ExpertInput::parse(&namelist, opt_trans_arg)
+            .map_err(|error| format!("could not parse Expert input: {error}"))?;
+        let data = input.data();
+        select_calculation(data.modpara.vmc_calc_mode, physcal_flag.is_some())?;
+        if data.modpara.vmc_calc_mode == 1 {
+            mvmc_core::validation::validate_phys_cal(data)?;
+            if let Some(path) = &parameter_file {
+                if !path.is_file() {
+                    return Err(format!(
+                        "fixed parameter file not found: {}",
+                        path.display()
+                    ));
+                }
+            }
+        } else {
+            mvmc_core::validation::validate_para_opt(data)?;
         }
-        Err(e) => Err(format!("could not parse Expert input: {e}")),
+        Ok(input)
     })();
     #[cfg(feature = "mpi")]
-    let peek = match mpi_context {
-        Some(context) => agree_result(peek, context, "CLI parse/validation"),
-        None => peek,
+    let input = match mpi_context {
+        Some(context) => agree_result(input, context, "CLI parse/validation"),
+        None => input,
     };
-    let data = peek.unwrap_or_else(|error| {
+    let input = input.unwrap_or_else(|error| {
         eprintln!("error: {error}");
         process::exit(1);
     });
+    let data = input.data();
     let p = &data.modpara;
     let is_physcal = p.vmc_calc_mode == 1;
     // The trace observes the fixed-file lifecycle stages, so it needs the explicit file.
@@ -665,7 +665,7 @@ pub fn run_cli() {
     let nsteps = nsteps_override.unwrap_or(p.nsr_opt_itr_step);
     let inferred_mode = if data.i_flg_orbital_general != 0 {
         "fsz"
-    } else if mvmc_core::get_all_complex_flag(&data).unwrap_or_else(|error| {
+    } else if mvmc_core::get_all_complex_flag(data).unwrap_or_else(|error| {
         eprintln!("error: {error}");
         process::exit(1);
     }) {
@@ -764,6 +764,37 @@ pub fn run_cli() {
     }
 
     // ── run ───────────────────────────────────────────────────────────────────
+    #[cfg(feature = "mpi")]
+    let group;
+    #[cfg(feature = "mpi")]
+    let reducer: &dyn mvmc_core::Reducer = match mpi_context {
+        Some(context) => {
+            agree_split_size(p.nsplit_size, context).unwrap_or_else(|error| {
+                eprintln!("error: {error}");
+                process::exit(1);
+            });
+            if p.nsplit_size > 1 {
+                group = context
+                    .split_groups(p.nsplit_size as usize)
+                    .unwrap_or_else(|error| {
+                        eprintln!("error: {error}");
+                        process::exit(1);
+                    });
+                &group
+            } else {
+                context
+            }
+        }
+        None => &mvmc_core::SingleProcessReducer,
+    };
+    #[cfg(not(feature = "mpi"))]
+    let reducer = {
+        if multi_rank {
+            eprintln!("error: MPI launcher detected; rebuild mvmc-cli with --features mpi to enable MPI execution");
+            process::exit(1);
+        }
+        &mvmc_core::SingleProcessReducer
+    };
     let t0 = Instant::now();
 
     if is_physcal {
@@ -789,17 +820,29 @@ pub fn run_cli() {
                 process::exit(1);
             })
         });
-        match run_physcal_with_selected_backend(
-            &namelist,
-            parameter_file.as_deref(),
-            seed_arg,
-            &out_dir,
-            mode_arg.as_deref().unwrap_or(inferred_mode),
-            opt_trans_arg,
-            binary_arg,
-            #[cfg(feature = "mpi")]
-            mpi_context,
-        ) {
+        let flags = mvmc_core::c_timer::TimerEnv::from_env();
+        let result = if flags.enabled() {
+            run_physcal::<true>(
+                input,
+                parameter_file.as_deref(),
+                seed_arg,
+                &out_dir,
+                binary_arg,
+                reducer,
+                flags,
+            )
+        } else {
+            run_physcal::<false>(
+                input,
+                parameter_file.as_deref(),
+                seed_arg,
+                &out_dir,
+                binary_arg,
+                reducer,
+                flags,
+            )
+        };
+        match result {
             Ok(result) => {
                 if let Some(trace) = &trace {
                     trace.finish(result.iterations).unwrap_or_else(|error| {
@@ -838,12 +881,7 @@ pub fn run_cli() {
             file_flush_interval: flush_interval_arg,
             ..mvmc_core::RunConfig::new(nsteps, mode_arg.as_deref().unwrap_or(inferred_mode))
         };
-        match run_with_selected_backend(
-            &namelist,
-            config,
-            #[cfg(feature = "mpi")]
-            mpi_context,
-        ) {
+        match input.run_para_opt(config, reducer) {
             Ok(summary) => {
                 if output_root {
                     println!();
@@ -1061,203 +1099,33 @@ fn select_calculation(vmc_calc_mode: i64, has_physcal_flag: bool) -> Result<(), 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_physcal_with_selected_backend(
-    namelist: &Path,
+fn run_physcal<const TIMED: bool>(
+    input: mvmc_core::ExpertInput,
     fixed_params: Option<&Path>,
     seed: Option<i64>,
     output_dir: &Path,
-    mode: &str,
-    enable_opt_trans: bool,
     binary_output: bool,
-    #[cfg(feature = "mpi")] mpi_context: Option<&mvmc_core::mpi::MpiContext>,
-) -> Result<mvmc_core::PhysCalResult, String> {
-    let flags = mvmc_core::c_timer::TimerEnv::from_env();
-    if flags.enabled() {
-        run_physcal_with_selected_backend_timed::<true>(
-            namelist,
-            fixed_params,
-            seed,
-            output_dir,
-            mode,
-            enable_opt_trans,
-            binary_output,
-            #[cfg(feature = "mpi")]
-            mpi_context,
-            &mut mvmc_core::c_timer::CTimer::<true>::new(),
-            flags,
-        )
-    } else {
-        run_physcal_with_selected_backend_timed::<false>(
-            namelist,
-            fixed_params,
-            seed,
-            output_dir,
-            mode,
-            enable_opt_trans,
-            binary_output,
-            #[cfg(feature = "mpi")]
-            mpi_context,
-            &mut mvmc_core::c_timer::CTimer::<false>::new(),
-            flags,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_physcal_with_selected_backend_timed<const TIMED: bool>(
-    namelist: &Path,
-    fixed_params: Option<&Path>,
-    seed: Option<i64>,
-    output_dir: &Path,
-    mode: &str,
-    enable_opt_trans: bool,
-    binary_output: bool,
-    #[cfg(feature = "mpi")] mpi_context: Option<&mvmc_core::mpi::MpiContext>,
-    timer: &mut mvmc_core::c_timer::CTimer<TIMED>,
+    reducer: &dyn mvmc_core::Reducer,
     flags: mvmc_core::c_timer::TimerEnv,
 ) -> Result<mvmc_core::PhysCalResult, String> {
-    // [0] All / [1] Initialization / [11] ReadDefFile bracket the CLI-side
-    // parse. The in-place core records [20]/[3]/[4]/[21]/[22]; [2] VMCPhysCal
-    // wraps the measurement call below. Mirrors run_para_opt_from_namelist.
-    timer.reset();
+    let mut timer = mvmc_core::c_timer::CTimer::<TIMED>::new();
     timer.diagnostics = flags;
-    timer.start(0);
-    timer.start(1);
-    timer.start(11);
-    let parsed = (|| {
-        let parsed =
-            mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(namelist, enable_opt_trans)
-                .map_err(|error| error.to_string())?;
-        mvmc_core::validation::validate_phys_cal(&parsed)?;
-        if let Some(fixed_params) = fixed_params {
-            if !fixed_params.is_file() {
-                return Err(format!(
-                    "fixed parameter file not found: {}",
-                    fixed_params.display()
-                ));
-            }
-        }
-        Ok(parsed)
-    })();
-    timer.stop(11);
-    #[cfg(feature = "mpi")]
-    let parsed = match mpi_context {
-        Some(context) => agree_result(parsed, context, "CLI PhysCal parse/load/validation"),
-        None => parsed,
-    };
-    let parsed = parsed?;
-
-    let launched = mvmc_core::parallel::LaunchContext::from_env(|key| std::env::var(key).ok());
-    if launched.is_some_and(|context| context.world_size > 1) {
-        #[cfg(feature = "mpi")]
-        {
-            let context = mpi_context.ok_or("MPI context missing")?;
-            agree_split_size(parsed.modpara.nsplit_size, context)?;
-            let group;
-            let reducer: &dyn mvmc_core::Reducer = if parsed.modpara.nsplit_size > 1 {
-                group = context.split_groups(parsed.modpara.nsplit_size as usize)?;
-                &group
-            } else {
-                context
-            };
-            // [13] InitParameter: fixed load + overlays + sync.
-            timer.start(13);
-            let mut preparation = prepare_physcal(
-                namelist,
-                fixed_params,
-                mode,
-                seed,
-                reducer,
-                enable_opt_trans,
-            )?;
-            preparation.binary_output = binary_output;
-            timer.stop(13);
-            timer.stop(1);
-            timer.start(2);
-            let result = mvmc_core::vmc_phys_cal_with_reducer_timed::<TIMED, _>(
-                preparation,
-                Some(output_dir),
-                reducer,
-                timer,
-            )?;
-            timer.stop(2);
-            timer.stop(0);
-            write_physcal_timer::<TIMED, _>(timer, output_dir, reducer, flags)?;
-            return Ok(result);
-        }
-        #[cfg(not(feature = "mpi"))]
-        {
-            return Err(
-                "MPI launcher detected; rebuild mvmc-cli with --features mpi to enable MPI execution"
-                    .into(),
-            );
-        }
-    }
-
-    mvmc_core::validation::validate_reducer_rank(&parsed, &mvmc_core::SingleProcessReducer)?;
-    // [13] InitParameter: fixed load + overlays + sync.
+    input.start_timer(&mut timer);
     timer.start(13);
-    let mut preparation = prepare_physcal(
-        namelist,
-        fixed_params,
-        mode,
-        seed,
-        &mvmc_core::SingleProcessReducer,
-        enable_opt_trans,
-    )?;
+    let mut preparation = input.prepare_phys_cal(fixed_params, seed, reducer)?;
     preparation.binary_output = binary_output;
     timer.stop(13);
     timer.stop(1);
     timer.start(2);
-    let result = mvmc_core::vmc_phys_cal_with_reducer_timed::<TIMED, _>(
+    let result = mvmc_core::vmc_phys_cal_with_reducer_and_callback_timed(
         preparation,
         Some(output_dir),
-        &mvmc_core::SingleProcessReducer,
-        timer,
+        reducer,
+        None,
+        &mut timer,
     )?;
     timer.stop(2);
     timer.stop(0);
-    write_physcal_timer::<TIMED, _>(timer, output_dir, &mvmc_core::SingleProcessReducer, flags)?;
-    Ok(result)
-}
-
-/// C `InitParameter` + optional `ReadInitParameter(fileInitPara)` for NVMCCalMode=1:
-/// a given file fixes the parameters, otherwise the initialization draws are used.
-fn prepare_physcal<R: mvmc_core::Reducer + ?Sized>(
-    namelist: &Path,
-    fixed_params: Option<&Path>,
-    mode: &str,
-    seed: Option<i64>,
-    reducer: &R,
-    enable_opt_trans: bool,
-) -> Result<mvmc_core::PhysCalPreparation, String> {
-    match fixed_params {
-        Some(path) => mvmc_core::prepare_phys_cal_from_namelist_with_reducer_and_opt_trans(
-            namelist,
-            path,
-            mode,
-            seed,
-            reducer,
-            enable_opt_trans,
-        ),
-        None => mvmc_core::prepare_phys_cal_without_parameter_file_with_reducer_and_opt_trans(
-            namelist,
-            mode,
-            seed,
-            reducer,
-            enable_opt_trans,
-        ),
-    }
-}
-
-/// Write the C-compatible PhysCal timer report(s) on the output root.
-fn write_physcal_timer<const TIMED: bool, R: mvmc_core::Reducer + ?Sized>(
-    timer: &mvmc_core::c_timer::CTimer<TIMED>,
-    output_dir: &Path,
-    reducer: &R,
-    flags: mvmc_core::c_timer::TimerEnv,
-) -> Result<(), String> {
     if TIMED && reducer.is_output_root() {
         timer
             .write_phys_cal(output_dir, "zvo")
@@ -1268,46 +1136,7 @@ fn write_physcal_timer<const TIMED: bool, R: mvmc_core::Reducer + ?Sized>(
                 .map_err(|error| error.to_string())?;
         }
     }
-    Ok(())
-}
-
-fn run_with_selected_backend(
-    namelist: &Path,
-    config: mvmc_core::RunConfig,
-    #[cfg(feature = "mpi")] mpi_context: Option<&mvmc_core::mpi::MpiContext>,
-) -> Result<mvmc_core::RunSummary, String> {
-    let launched = mvmc_core::parallel::LaunchContext::from_env(|key| std::env::var(key).ok());
-    if launched.is_some_and(|context| context.world_size > 1) {
-        #[cfg(feature = "mpi")]
-        {
-            let context = mpi_context.ok_or("MPI context missing")?;
-            let parsed = agree_result(
-                mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
-                    namelist,
-                    config.enable_opt_trans,
-                )
-                .map_err(|error| error.to_string()),
-                context,
-                "CLI optimization parse",
-            )?;
-            agree_split_size(parsed.modpara.nsplit_size, context)?;
-            if parsed.modpara.nsplit_size > 1 {
-                let group = context.split_groups(parsed.modpara.nsplit_size as usize)?;
-                return mvmc_core::run_para_opt_from_namelist_with_reducer(
-                    namelist, config, &group,
-                );
-            }
-            return mvmc_core::run_para_opt_from_namelist_with_reducer(namelist, config, context);
-        }
-        #[cfg(not(feature = "mpi"))]
-        {
-            return Err(
-                "MPI launcher detected; rebuild mvmc-cli with --features mpi to enable MPI execution"
-                    .into(),
-            );
-        }
-    }
-    mvmc_core::run_para_opt_from_namelist(namelist, config)
+    Ok(result)
 }
 
 #[cfg(feature = "mpi")]

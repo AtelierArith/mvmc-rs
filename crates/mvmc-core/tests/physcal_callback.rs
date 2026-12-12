@@ -104,9 +104,13 @@ fn callback_is_called_for_each_sample_after_average_without_changing_run() {
         assert_eq!(data.slater_params, fixed_parameters);
         Ok(())
     };
-    let observed =
-        mvmc_core::vmc_phys_cal_to_dir_with_callback(preparation(3), &callback_dir, &mut callback)
-            .unwrap();
+    let observed = mvmc_core::vmc_phys_cal_with_reducer_and_callback(
+        preparation(3),
+        Some(&callback_dir),
+        &mvmc_core::SingleProcessReducer,
+        Some(&mut callback),
+    )
+    .unwrap();
 
     assert_eq!(observations.len(), 3);
     assert_eq!(
@@ -214,7 +218,13 @@ fn callback_error_stops_after_the_failed_sample_and_is_returned() {
             Ok(())
         }
     };
-    let error = mvmc_core::vmc_phys_cal_with_callback(preparation(3), &mut callback).unwrap_err();
+    let error = mvmc_core::vmc_phys_cal_with_reducer_and_callback(
+        preparation(3),
+        None,
+        &mvmc_core::SingleProcessReducer,
+        Some(&mut callback),
+    )
+    .unwrap_err();
     assert_eq!(error, "physcal callback failed");
     assert_eq!(seen, vec![0, 1]);
 }

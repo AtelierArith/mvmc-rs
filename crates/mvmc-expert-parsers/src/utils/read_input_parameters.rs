@@ -209,26 +209,52 @@ pub fn read_input_parameters(
     namelist_path: impl AsRef<Path>,
 ) -> Result<(), String> {
     let namelist_path = namelist_path.as_ref();
-    let base_dir = namelist_path.parent().unwrap_or_else(|| Path::new("."));
     let content = read_def_file(namelist_path).map_err(|error| error.to_string())?;
+    let entries = parse_namelist_content(&content);
+    apply_overlays(data, namelist_path, overlay_plan(&entries, namelist_path)?)
+}
+
+/// Apply the In* entries from the original parse without reopening the namelist.
+pub fn apply_input_parameters(
+    data: &mut ExpertModeData,
+    namelist_path: &Path,
+) -> Result<(), String> {
+    let plan = overlay_plan(&data.namelist, namelist_path)?;
+    apply_overlays(data, namelist_path, plan)
+}
+
+type OverlayPlan = Vec<(usize, String, String)>;
+
+fn overlay_plan(entries: &[(String, String)], namelist_path: &Path) -> Result<OverlayPlan, String> {
     let mut overlays = Vec::new();
     let mut seen = HashSet::new();
-    for (kind, filename) in parse_namelist_content(&content) {
-        let kind = crate::canonical_namelist_keyword(&kind)
-            .unwrap_or(&kind)
-            .to_owned();
+    for (kind, filename) in entries {
+        let kind = crate::canonical_namelist_keyword(kind).unwrap_or(kind);
         if !kind.starts_with("In") {
             continue;
         }
-        if overlay_order(&kind).is_some() && !seen.insert(kind.clone()) {
+        if overlay_order(kind).is_some() && !seen.insert(kind) {
             return Err(format!(
                 "duplicate keyword {kind} in {}",
                 namelist_path.display()
             ));
         }
-        overlays.push((overlay_order(&kind).unwrap_or(usize::MAX), kind, filename));
+        overlays.push((
+            overlay_order(kind).unwrap_or(usize::MAX),
+            kind.to_owned(),
+            filename.clone(),
+        ));
     }
     overlays.sort_by_key(|(order, _, _)| *order);
+    Ok(overlays)
+}
+
+fn apply_overlays(
+    data: &mut ExpertModeData,
+    namelist_path: &Path,
+    overlays: OverlayPlan,
+) -> Result<(), String> {
+    let base_dir = namelist_path.parent().unwrap_or_else(|| Path::new("."));
     for (_, kind, filename) in overlays {
         let path = base_dir.join(filename);
         if !path.is_file() {
