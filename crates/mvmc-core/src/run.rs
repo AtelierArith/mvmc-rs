@@ -826,6 +826,18 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     // Every exit from the bins, including an error, writes the drift records first: C
     // flushes `sampler_drift_rNNNN.dat` before `MPI_Abort` (#743).
     let logging = repair.logging();
+    let mut notify =
+        |sample: usize, data: &ExpertModeData, energy: Complex64| -> Result<(), String> {
+            let callback_error = callback
+                .as_deref_mut()
+                .and_then(|callback| callback(sample, data, energy, 0).err());
+            let any_callback_error = reducer.any_failure(callback_error.is_some());
+            if any_callback_error {
+                return Err(callback_error
+                    .unwrap_or_else(|| "PhysCal callback failed on another rank".into()));
+            }
+            Ok(())
+        };
     let bins = (|| -> Result<(), String> {
         for sample in 0..iterations {
             // C `SamplerRepairSetBin(ismp)`.
@@ -840,7 +852,20 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 }
             }
             if data.modpara.lanczos_mode == 1 && data.modpara.lanczos_estimator_mode == 1 {
-                crate::lanczos::stabilized::run(data, state, sample, output_dir, reducer)?;
+                collective_result(
+                    io_error.take().map_or(Ok(()), Err),
+                    reducer,
+                    "Lanczos time file",
+                )?;
+                let moments =
+                    crate::lanczos::stabilized::run(data, state, sample, output_dir, reducer)?;
+                state.energy.etot = moments.energy;
+                state.energy.etot2 = moments.second;
+                state.energy.wc = moments.weight.into();
+                if let Some(number) = moments.number {
+                    state.gc.number = number;
+                }
+                notify(sample, data, state.energy.etot)?;
                 continue;
             }
             timer.start(3);
@@ -968,16 +993,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 }));
             }
 
-            {
-                let callback_error = callback
-                    .as_deref_mut()
-                    .and_then(|callback| callback(sample, data, state.energy.etot, 0).err());
-                let any_callback_error = reducer.any_failure(callback_error.is_some());
-                if any_callback_error {
-                    return Err(callback_error
-                        .unwrap_or_else(|| "PhysCal callback failed on another rank".into()));
-                }
-            }
+            notify(sample, data, state.energy.etot)?;
         }
         Ok(())
     })();

@@ -380,6 +380,10 @@ impl Numbers {
         r.allreduce_sum_f64(self.blocks.as_flattened_mut());
     }
 
+    pub(crate) fn moments(&self, total: usize) -> [f64; 2] {
+        [1, 2].map(|k| self.blocks.iter().map(|b| b[k]).sum::<f64>() / total as f64)
+    }
+
     pub(crate) fn write(
         &self,
         path: &Path,
@@ -398,8 +402,9 @@ impl Numbers {
         {
             return Err("invalid GC Lanczos number block counts".into());
         }
+        let means = self.moments(total);
         let moment = |k: usize| {
-            let mean = self.blocks.iter().map(|b| b[k]).sum::<f64>() / total as f64;
+            let mean = means[k - 1];
             let ss = self
                 .blocks
                 .iter()

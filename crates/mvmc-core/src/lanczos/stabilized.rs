@@ -333,13 +333,20 @@ impl Schedule {
     }
 }
 
+pub(crate) struct Moments {
+    pub energy: C,
+    pub second: C,
+    pub weight: f64,
+    pub number: Option<[f64; 2]>,
+}
+
 pub(crate) fn run(
     data: &ExpertModeData,
     state: &VmcOptimizationState,
     sample: usize,
     dir: Option<&Path>,
     r: &(impl Reducer + ?Sized),
-) -> Result<(), String> {
+) -> Result<Moments, String> {
     let p = &data.modpara;
     let idx = p
         .n_data_idx_start
@@ -528,7 +535,13 @@ pub(crate) fn run(
         }
         Ok(())
     })();
-    collective_result(output, r, "Lanczos output")
+    collective_result(output, r, "Lanczos output")?;
+    Ok(Moments {
+        energy,
+        second: fit.second,
+        weight: total as f64,
+        number: numbers.map(|x| x.moments(total)),
+    })
 }
 
 #[cfg(test)]
@@ -554,7 +567,31 @@ fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
     .unwrap();
     prepared.data.modpara.lanczos_estimator_mode = 1;
     TRACE.with_borrow_mut(Vec::clear);
-    crate::vmc_phys_cal(prepared).unwrap();
+    let mut observed = Vec::new();
+    let result = crate::run::vmc_phys_cal_with_reducer_and_callback(
+        prepared,
+        None,
+        &crate::SingleProcessReducer,
+        Some(&mut |i, _, energy, _| {
+            observed.push((i, energy));
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let output = std::fs::read_to_string(root.join("stabilized_809/real2.dat")).unwrap();
+    let reference: Vec<f64> = output
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
+    let e = result.state.energy;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].0, 0);
+    assert!((observed[0].1.re - reference[0]).abs() < 2e-12);
+    assert!((e.etot.re - reference[0]).abs() < 2e-12);
+    assert!((e.etot2.re - e.etot.re.powi(2) - reference[2]).abs() < 2e-12);
     let expected = std::fs::read_to_string(root.join("stabilized_809/state.txt")).unwrap();
     TRACE.with_borrow(|rows| {
         assert_eq!(rows.len(), 512);

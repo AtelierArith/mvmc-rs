@@ -80,6 +80,16 @@ pub(super) fn solve(m: &[C], n: usize) -> Result<Solution, String> {
         .map(|(k, z)| *z * scale[k % n] * scale[k / n])
         .collect();
     let ev = eig(&mut u, n)?;
+    let mut squared: Vec<_> = h2
+        .iter()
+        .enumerate()
+        .map(|(k, z)| *z * scale[k % n] * scale[k / n])
+        .collect();
+    let spectrum = eig(&mut squared, n)?;
+    let magnitude = spectrum.iter().map(|x| x.abs()).fold(0., f64::max);
+    if spectrum[0] < -1e-10 * magnitude {
+        return Err("indefinite Lanczos Hamiltonian-squared matrix".into());
+    }
     let top = ev[n - 1];
     if top <= 0. || ev[0] < -1e-10 * top {
         return Err("indefinite Lanczos overlap".into());
