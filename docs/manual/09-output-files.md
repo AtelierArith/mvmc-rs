@@ -230,12 +230,22 @@ For each displacement $\mathbf R$, average over its equivalent nearest images. T
 
 The mVMC 1.5.0 tool reads a file name on the same line as the keyword. Paths can contain `/`. Quote names that contain spaces and double any embedded matching quote. Each decoded name fits in 256 bytes. Missing files and incomplete Green-function indices cause a nonzero exit. FullDiag reads the first line of `<OutputDir>/CHECK_Memory.dat` and requires `MAX DIMENSION idim_max=N` with a positive integer $N$.
 
-Other tools in `extern/mVMC-1.4.0/tool/` are not ported; they are independent of the Rust binaries and are used unchanged with Rust outputs:
+Run `respack2wan90 [seed]` in the RESPACK directory. Build the binary with
+`cargo build -p mvmc-greenr2k --bin respack2wan90`. The default seed is
+`zvo`. The converter reads `dir-wan/dat.h_mat_r`, `dir-intW/dat.Wmat` and
+`dir-intJ/dat.Jmat` and writes `<seed>_hr.dat`, `<seed>_ur.dat` and
+`<seed>_jr.dat` in Wannier90 order. As in [mVMC 1.5.0](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/respack2wan90.py),
+blank lines separate translations and the last block ends at EOF even
+without a trailing newline. Each block must contain a complete square
+matrix with one entry per orbital pair. The converter also reads
+`dir-wfn/dat.lattice` and `dir-wan/dat.wan-center` and writes lattice
+vectors in angstroms and fractional centers to `<seed>_geom.dat`.
+
+Two shell tools remain available in `extern/mVMC-1.4.0/tool/`.
 
 | Tool | Decision |
 |------|----------|
 | `wout2geom.sh` | Shell/`bc` converter from a Wannier90 `.wout` file to the lattice part of `geometry.dat` (Wannier90 mode). Not ported: it does not read any mVMC output and its result is an input of C StdFace and `greenr2k`. Use as `wout2geom.sh seed.wout > geometry.dat`. |
-| `respack2wan90.py` | Python/numpy converter from RESPACK output (`dir-wan`, `dir-intW`, `dir-intJ`) to the Wannier90-mode files `seed_hr.dat`, `seed_ur.dat`, `seed_jr.dat`, `seed_geom.dat`. Not ported: pre-processing for C StdFace. Use `uv run --with numpy extern/mVMC-1.4.0/tool/respack2wan90.py [seed]` in the RESPACK directory. |
 | `gen_frmsf.sh` | `awk` script that cuts FermiSurfer files out of a momentum-distribution table. Not ported: it only post-processes text columns (and expects a different column layout than the current `greenr2k` output; `greenr2k` already writes `.frmsf` files itself). |
 
 > **Implementation**

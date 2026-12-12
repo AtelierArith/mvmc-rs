@@ -229,12 +229,22 @@ NameList のあるディレクトリで実行してください。すべての�
 
 mVMC 1.5.0 では、ファイル名はキーワードと同じ行に記述します。パスには `/` を使えます。空白を含む名前は引用符で囲み、同じ引用符を名前に含める場合は2個続けて書きます。ファイル名の上限は引用符の処理後に256バイトです。必要なファイルやグリーン関数のインデックスが欠けていると、終了ステータスは非ゼロになります。FullDiag では `<OutputDir>/CHECK_Memory.dat` の先頭行に `MAX DIMENSION idim_max=N` と書き、$N$ に正の整数を指定してください。
 
-`extern/mVMC-1.4.0/tool/` の他のツールは移植していません。これらは Rust のバイナリとは独立で、Rust の出力に対してそのまま使えます。
+RESPACK の計算ディレクトリで `respack2wan90 [seed]` を実行します。
+ビルドには `cargo build -p mvmc-greenr2k --bin respack2wan90` を使います。
+`seed` を省略すると `zvo` になります。`dir-wan/dat.h_mat_r`、
+`dir-intW/dat.Wmat`、`dir-intJ/dat.Jmat` の行列を読み込み、Wannier90 の
+順序で `<seed>_hr.dat`、`<seed>_ur.dat`、`<seed>_jr.dat` に出力します。
+[mVMC 1.5.0](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/respack2wan90.py)
+と同様、並進ごとのブロックを空行で区切り、末尾に改行がなくても最後の
+ブロックを読み込みます。各ブロックには全軌道対を一度ずつ含む正方行列が
+必要です。また、`dir-wfn/dat.lattice` と `dir-wan/dat.wan-center` から
+格子ベクトル（Å）と中心の分率座標を求め、`<seed>_geom.dat` に出力します。
+
+次の二つのシェルスクリプトは `extern/mVMC-1.4.0/tool/` にあります。
 
 | ツール | 判断 |
 |------|----------|
 | `wout2geom.sh` | Wannier90 の `.wout` ファイルから `geometry.dat` の格子部分への変換を行うシェル/`bc` スクリプト(Wannier90 モード)。移植しない: mVMC の出力を読まず、結果は C StdFace と `greenr2k` の入力になります。`wout2geom.sh seed.wout > geometry.dat` のように使います。 |
-| `respack2wan90.py` | RESPACK の出力(`dir-wan`、`dir-intW`、`dir-intJ`)を Wannier90 モードのファイル `seed_hr.dat`、`seed_ur.dat`、`seed_jr.dat`、`seed_geom.dat` に変換する Python/numpy スクリプト。移植しない: C StdFace の前処理です。RESPACK のディレクトリで `uv run --with numpy extern/mVMC-1.4.0/tool/respack2wan90.py [seed]` のように使います。 |
 | `gen_frmsf.sh` | 運動量分布の表から FermiSurfer ファイルを切り出す `awk` スクリプト。移植しない: テキストの列を処理するだけで(現在の `greenr2k` の出力とは列の並びが異なる前提です)、`greenr2k` 自身がすでに `.frmsf` を出力します。 |
 
 > - [mVMC 1.5.0, `greenr2k.F90`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/greenr2k.F90#L211-L955)

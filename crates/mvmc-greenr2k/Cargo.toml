@@ -1,7 +1,8 @@
 [package]
 name = "mvmc-greenr2k"
+default-run = "greenr2k"
 version = "0.0.0"
-description = "Pure-Rust port of mVMC tool/greenr2k.F90 (Fourier transform of correlation functions)"
+description = "mVMC correlation Fourier transform and RESPACK to Wannier90 converter"
 license = "GPL-3.0-or-later"
 edition.workspace = true
 authors.workspace = true
