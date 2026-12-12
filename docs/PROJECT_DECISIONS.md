@@ -522,3 +522,13 @@ Use mVMC 1.5.0 fbe4d1da as the numerical reference for these two independent Phy
 ## Grand-canonical CPU sampling (#811)
 
 Follow mVMC 1.5.0 fbe4d1da for the even-parity chain, ordered pair operators, and absolute orbital scale. Scaling the pair function changes relative sector weights. Preserve electron-slot order for the Markov chain and use a sorted Fock basis for operator signs in measurements. Keep the C filename `zvo_gc.dat` inside the selected output directory so independent runs in a shared working directory stay separate.
+
+### Stabilized power Lanczos (C 1.5.0, #809)
+
+The first-step develop restrictions above are historical. C fbe4d1da governs
+the new estimator, including the domain-separated SplitMix64 streams,
+positive pilot guide, overlap cutoff, block jackknife and final-chain energy.
+The ordinary SFMT sampler remains separate. The independent operator uses
+the basis Psi and H-prime Psi and measures the physical H. The optional
+gc-refinement feature uses Rust rational arithmetic and bounds for the
+exponential in place of C's MPFR dependency. See [the release comparison](BACKFLOW.md).

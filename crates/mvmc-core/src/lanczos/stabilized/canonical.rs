@@ -4,12 +4,29 @@ use crate::observables::{calculate_hamiltonian_diagonal, spin_code};
 use crate::sampling::projection::{log_proj_val, make_proj_cnt};
 
 pub(super) struct Canonical<'a> {
+    // Each bin has immutable orbitals and coefficients. Bound the memoized
+    // powers by both the number of entries and the size of a Fock key.
+    pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<C>>>,
     pub data: &'a ExpertModeData,
     pub state: &'a VmcOptimizationState,
 }
 
 impl Canonical<'_> {
     fn powers(&self, x: &[usize], order: usize) -> Vec<C> {
+        if let Some(values) = self.cache.borrow().get(x) {
+            if values.len() > order {
+                return values[..=order].to_vec();
+            }
+        }
+        let result = self.compute(x, order);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= 4 * 1024 * 1024 / (128 + 8 * x.len()) {
+            cache.clear();
+        }
+        cache.insert(x.to_vec(), result.clone());
+        result
+    }
+    fn compute(&self, x: &[usize], order: usize) -> Vec<C> {
         let data = self.data;
         let n = data.modpara.nsite as usize;
         let mut num = vec![0; 2 * n];

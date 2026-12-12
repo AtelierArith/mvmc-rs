@@ -10,7 +10,7 @@ use std::path::Path;
 
 const EPS: f64 = 1. / (1u64 << 40) as f64;
 const GAMMA: u64 = 0x9e3779b97f4a7c15;
-pub(crate) struct Rng(u64);
+pub(crate) struct Rng(u64, #[cfg(test)] u64);
 fn mix(x: u64) -> u64 {
     let x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
@@ -19,10 +19,18 @@ fn mix(x: u64) -> u64 {
 impl Rng {
     fn new(seed: u64, chain: usize, domain: u64) -> Self {
         let value = seed ^ domain ^ (chain as u64).wrapping_mul(GAMMA);
-        Self(mix(value.wrapping_add(GAMMA)).max(1) ^ mix(domain.wrapping_add(GAMMA)))
+        Self(
+            mix(value.wrapping_add(GAMMA)).max(1) ^ mix(domain.wrapping_add(GAMMA)),
+            #[cfg(test)]
+            0,
+        )
     }
     pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(GAMMA);
+        #[cfg(test)]
+        {
+            self.1 += 1;
+        }
         mix(self.0)
     }
     pub(crate) fn bounded(&mut self, n: usize) -> usize {
@@ -255,6 +263,8 @@ impl Schedule {
             if !self.leader {
                 continue;
             }
+            #[cfg(test)]
+            trace(&chain.x, &chain.rng);
             let v = &chain.values;
             let (h, t) = model.image(&chain.x, v);
             terms += t as i64;
@@ -293,6 +303,8 @@ impl Schedule {
                 sums[b] += state.energy;
                 series.push(state.energy.re);
                 record(b, state.x.len());
+                #[cfg(test)]
+                trace(&state.x, &rng);
             }
         }
         Ok((sums, if self.leader { effective(&series) } else { 0. }))
@@ -319,6 +331,9 @@ pub(crate) fn run(
         } else {
             0x504c534c494d5631
         };
+    if p.nvmc_warmup < 0 || p.nvmc_interval <= 0 || p.nvmc_sample < 8 {
+        return Err("invalid stabilized Lanczos controls, require NVMCSample >= 8".into());
+    }
     let samples = p.nvmc_sample as usize;
     let chains = r.reduction_size().div_ceil(p.nsplit_size as usize);
     let total = samples
@@ -349,7 +364,11 @@ pub(crate) fn run(
         seed: seed.max(1),
     };
     let gc;
-    let canonical = canonical::Canonical { data, state };
+    let canonical = canonical::Canonical {
+        data,
+        state,
+        cache: Default::default(),
+    };
     let model: &dyn Model = if p.grand_canonical {
         gc = collective_result(
             crate::gc::stabilized::model(data, state),
@@ -468,4 +487,42 @@ pub(crate) fn run(
         Ok(())
     })();
     collective_result(output, r, "Lanczos output")
+}
+
+#[cfg(test)]
+thread_local! {static TRACE:std::cell::RefCell<Vec<[u64;3]>>=const{std::cell::RefCell::new(Vec::new())};}
+#[cfg(test)]
+fn trace(x: &[usize], rng: &Rng) {
+    let mask = x
+        .iter()
+        .filter(|&&i| i < 64)
+        .fold(0u64, |a, i| a | (1 << i));
+    TRACE.with_borrow_mut(|rows| rows.push([mask, rng.0, rng.1]));
+}
+#[test]
+fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let base = root.join("lanczos2_809/real");
+    let mut prepared = crate::prepare_phys_cal_from_namelist(
+        base.join("namelist.def"),
+        base.join("zqp_opt.dat"),
+        "real",
+        None,
+    )
+    .unwrap();
+    prepared.data.modpara.lanczos_estimator_mode = 1;
+    TRACE.with_borrow_mut(Vec::clear);
+    crate::vmc_phys_cal(prepared).unwrap();
+    let expected = std::fs::read_to_string(root.join("stabilized_809/state.txt")).unwrap();
+    TRACE.with_borrow(|rows| {
+        assert_eq!(rows.len(), 512);
+        assert_eq!(rows.len(), expected.lines().count());
+        for (i, (row, line)) in rows.iter().zip(expected.lines()).enumerate() {
+            let values: Vec<u64> = line
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            assert_eq!(row.as_slice(), values, "sample {i}");
+        }
+    });
 }

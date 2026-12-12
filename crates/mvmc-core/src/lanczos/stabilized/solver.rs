@@ -123,6 +123,27 @@ pub(super) fn solve(m: &[C], n: usize) -> Result<Solution, String> {
     let denom = dot(&coeff, &sc);
     let energy = (dot(&coeff, &hc) / denom).re;
     let second = dot(&coeff, &apply(h2, &coeff)) / denom;
+    // Bound cancellation in c*H²c - E² as in finalize_result.
+    let scale_form = |a: &[C]| {
+        a.iter()
+            .enumerate()
+            .map(|(k, z)| coeff[k % n].norm() * (z.norm() / denom.re) * coeff[k / n].norm())
+            .sum::<f64>()
+    };
+    let ops = (16 * n * n + 16) as f64 * f64::EPSILON;
+    let gamma = ops / (1. - ops);
+    let sn = scale_form(s);
+    let roundoff = gamma
+        * (scale_form(h2)
+            + 2. * energy.abs() * scale_form(&h)
+            + (second.re.abs() + 2. * energy * energy) * sn)
+        / (1. - gamma * sn);
+    let variance = second.re - energy * energy;
+    if variance < -1e-10 * second.re.abs().max(energy * energy)
+        && (gamma * sn >= 0.25 || variance < -roundoff)
+    {
+        return Err("negative Lanczos coefficient variance".into());
+    }
     let r: Vec<_> = hc.iter().zip(sc).map(|(x, y)| *x - energy * y).collect();
     let residual =
         norm(&r) / ((norm(&h) + energy.abs() * norm(s)) * norm(&coeff)).max(f64::MIN_POSITIVE);

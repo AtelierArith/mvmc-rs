@@ -69,6 +69,7 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `NVMCCalMode` | 0: optimize, 1: physical quantities (the CLI requires it to agree with `--physcal`, [8.1](08-running.md#selecting-the-calculation)) | 0 | 0 |
 | `NLanczosMode` | 0 none, 1 energy, 2 energy + Green functions (PhysCal only) | 0 | 0 |
 | `NLanczosStep` | 1 for one step, 2 for the electronic or pure-spin second step (PhysCal mode 1 only) | 1 | 1 |
+| `NLanczosEstimatorMode` | 0 ordinary, 1 stabilized energy and variance in PhysCal mode 1 | 0 | 0 |
 | `DLanczosGuideEps` | Positive for the near-zero guide, restricted to real normal orbitals in first-step mode 1 | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | numbering of output files; number of PhysCal samples | 0, 1 | 0, 1 |
 | `Nsite` | sites | 16 | 16 |
@@ -372,3 +373,19 @@ copy of the C source with `c_toolbox/stdface/3d_defects.patch` applied (`tests/f
 Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0`. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
 
 Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the specified order and type 0 annihilates it. Append the real and imaginary coupling components for `AnomalousTerm`. See the [anti-parallel example](../../tests/fixtures/gc_811/ap/namelist.def).
+
+### Stabilized Lanczos
+
+Set `NVMCCalMode=1`, `NLanczosMode=1`, `NLanczosEstimatorMode=1` and use
+a multiple of 16 samples per chain. At least 8 samples are required with
+4 to 16 equal blocks of at least two samples. The output is `zvo_pl_out_001.dat`.
+Normal electronic or pure-spin models support steps 1 and 2. For a real
+first-step run with path 0, supply `LsTrans` or `LsInterAll` in the same format
+as `Trans` and `InterAll` to generate the basis using a separate operator.
+Both operators must be nonempty, Hermitian, real and spin conserving.
+Omit native couplings and Green functions.
+
+Grand-canonical PhysCal also accepts this first step with spin-conserving
+transfers and diagonal terms. Omit Green functions and anomalous terms.
+Number statistics are in `zvo_gc_pl_number_001.dat`. Build with
+`--features gc-refinement` to refine ambiguous final proposals.

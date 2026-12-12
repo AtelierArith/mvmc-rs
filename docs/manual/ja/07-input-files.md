@@ -57,6 +57,7 @@ TransSym qptransidx.def
 | `NVMCCalMode` | 0: 最適化、1: 物理量(CLI では `--physcal` と一致している必要があります。[8.1](08-running.md#計算の選択)) | 0 | 0 |
 | `NLanczosMode` | 0 なし、1 エネルギー、2 エネルギー + グリーン関数(PhysCal のみ) | 0 | 0 |
 | `NLanczosStep` | 1 は従来の 1 段、2 は電子系または純スピン系の 2 段法。2 は PhysCal の `NLanczosMode=1` 専用 | 1 | 1 |
+| `NLanczosEstimatorMode` | 0 通常、1 安定化推定（PhysCal モード 1 のエネルギーと分散） | 0 | 0 |
 | `DLanczosGuideEps` | 正の値で節近傍のガイド分布を指定。実数の通常軌道、1 段、モード 1 のみ | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | 出力ファイルの番号付け。PhysCal のサンプル数 | 0, 1 | 0, 1 |
 | `Nsite` | サイト数 | 16 | 16 |
@@ -342,3 +343,20 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
 `NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、`NLanczosMode=0` を指定してください。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight、常駐 GPU は併用できません。
 
 `AnomalousG` の行は `type i s j t` です。1 は指定順の対生成、0 は対消滅です。`AnomalousTerm` には係数の実部と虚部を続けます。入力例は [反平行軌道](../../../tests/fixtures/gc_811/ap/namelist.def) を参照してください。
+
+### 安定化 Lanczos
+
+`NVMCCalMode=1`、`NLanczosMode=1`、`NLanczosEstimatorMode=1` を指定します。
+各系列の標本数は 8 以上で、各 2 標本以上の 4～16 等分が必要です。
+16 の倍数を推奨します。結果は `zvo_pl_out_001.dat` に出力します。
+通常の電子系と純スピン系は第 1・2 段に対応します。
+実数・更新経路 0 の第 1 段では、`Trans`、`InterAll` と同じ形式の
+`LsTrans` または `LsInterAll` で基底を生成する演算子を別に指定できます。
+両演算子は空でない実エルミート演算子とし、スピンを保存してください。
+他の相互作用ファイルとグリーン関数は指定できません。
+
+粒子数可変の PhysCal でも、スピン保存の移動項と対角項だけを使う場合は
+安定化第 1 段を選べます。グリーン関数と異常項は指定できません。
+粒子数統計は `zvo_gc_pl_number_001.dat` に出力します。
+最終系列で数値的に曖昧な遷移を高精度で判定するには
+`--features gc-refinement` を付けてビルドします。

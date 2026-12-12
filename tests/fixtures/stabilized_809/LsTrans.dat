@@ -1,0 +1,3 @@
+# independent_power_lanczos version=2 basis={Psi,HprimePsi} chains=1 samples_per_chain=256 coefficient_samples=256 final_samples=256 blocks=16
+# energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual streamed_row_terms
+-2.665997590670713180e+00 1.007633714750983400e-01 1.839338360246522974e+00 9.316179846156869004e-01 0.000000000000000000e+00 0.000000000000000000e+00 6.096293751356509638e-01 2.099636356458680098e+02 2 1.664375001110382968e+01 4.080536839028118326e-17 3864

@@ -10,7 +10,7 @@ The blis and pfapack pins stayed unchanged.
 | --- | --- |
 | BackFlow enabled for Expert runs | CPU normal and general orbitals, real and complex, optimization and PhysCal (#805, #809) |
 | N-body measurements and interactions | CPU normal and general orbitals, including complex BackFlow (#806) |
-| Power-Lanczos | First step for normal and general BackFlow with diagonal and Transfer terms (#807). Normal orbitals support the second step and real first-step near-zero guide in separate modes (#809). The stabilized estimator remains open. |
+| Power-Lanczos | First step for normal and general BackFlow with diagonal and Transfer terms (#807). Normal orbitals support the second step and real first-step near-zero guide in separate modes (#809). The stabilized estimator supports both orders and a separate first-step operator. |
 | Grand-canonical VMC and anomalous terms | CPU even-particle sampling, complex general and anti-parallel orbitals, anomalous Green functions and dense SR (#811) |
 | Restart and input changes | Every window writes restart triples. Explicit empty restarts fail. Trans and InterAll require imaginary columns. Expert runs accept OutputDir. |
 | Boundary phases in greenr2k | Twisted boundaries, relabelled origins, OutputDir and FullDiag checks follow C 1.5.0. |
@@ -97,5 +97,14 @@ checks a single active sector with BackFlow under antiperiodic boundaries.
 The [grand-canonical fixtures](../tests/fixtures/gc_811/README.md)
 exercise number fluctuations, ordered pair operators and spin projection.
 
-The stabilized first-step estimator, high-precision refinement and
-Lanczos with t-J or doublon-only updates remain outside this coverage.
+The [projected paths](../tests/fixtures/projected_update_809/README.md)
+cover t-J hopping (4), t-J hopping and exchange (5), and paired motion (6).
+These include first-step Lanczos. The [stabilized estimator](../tests/fixtures/stabilized_809/README.md)
+uses separate coefficient and measurement chains with SplitMix64 streams.
+For fixed particle number it supports both steps and, at step one, a separate
+operator supplied by LsTrans or LsInterAll. The grand-canonical first step
+supports optional exact rational refinement with the gc-refinement feature.
+The ordinary evaluation materializes binary64 amplitudes. Extreme projection
+exponents can overflow or underflow sooner than in the scaled C calculation.
+Each inner group contributes one chain. Stabilized estimation currently
+repeats the full projection on each member of a group.
