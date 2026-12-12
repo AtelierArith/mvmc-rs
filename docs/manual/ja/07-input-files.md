@@ -70,7 +70,7 @@ TransSym qptransidx.def
 | `NSRCG`, `DSROptCGTol`, `NSROptCGMaxIter` | CG の切り替え、許容誤差、最大反復回数 | 0, 1e-10, 0 | 0, 1e-10, 0 |
 | `NStore` | サンプルごとの $O$ を保存する(0/1) | 1 | 1 |
 | `NVMCWarmUp`, `NVMCInterval`, `NVMCSample` | バーンイン、間隔、サンプル数 | 10, 1, 10 | 1000, 1, 10000 |
-| `NExUpdatePath` | 0 ホッピング、1 ホッピング+交換、2 交換(スピン)、3 近藤 | 0 | 1 |
+| `NExUpdatePath` | 0 ホッピング、1 ホッピング+交換、2 交換(スピン)、3 近藤、4/5 t-J、6 ダブロンのみ | 0 | 1 |
 | `RndSeed` | SFMT のシード。ランク/グループ $g$ のシードは `RndSeed + g`。負の値 = 時計 | 11272 | 11272 |
 | `NSplitSize` | MPI グループの幅([8.4](08-running.md#84-mpiとグループ実行)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM の隠れニューロンとブロックサイズ | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
@@ -120,6 +120,12 @@ TransSym qptransidx.def
 `NBodyG` と `NBodyInterAll` は CPU 版の通常軌道と一般軌道で使えます。5 行のヘッダの 2 行目に `NNBodyG` または `NNBodyInterAll` と項数を記します。空行と `#` で始まるコメント行を除き、1 行に 1 項を書きます。
 
 各項は正の次数 `N` に続けて、生成・消滅演算子の対 `i s j s` を積の順に `N` 組書きます。一般軌道では各対のスピンを別々に指定できます。通常軌道では各対でスピンを保存します。例えば `3 0 0 0 0 1 1 1 1 2 0 2 0` は 3 サイトの密度の積です。`NBodyInterAll` ではさらに係数の実部と虚部をこの順に付けます。`NBodyInterAll` と BackFlow 使用時の `NBodyG` には複素変分パラメータと `NLanczosMode=0` が必要です。
+
+### t-J とダブロンのみの更新（CPU）
+
+`NExUpdatePath=4` では二重占有を禁止し、空きサイトへ電子を移します（`0 < Ncond < Nsite`）。`5` は交換も許すため、`Ncond=Nsite` でも使えます。一般軌道で `2Sz=-1` の場合は伝導電子のスピン反転も提案します。`6` では上下の電子が対で移動します。通常軌道を使い、電子対数は `0 < Ne < Nsite` に設定してください。
+
+いずれも `NLocalSpin=0` とし、RBM と BackFlow は無効にします。通常軌道では 1 段 Lanczos も使えます。交換やペアホッピングでは、2 回の移動が完了した時点で占有条件を判定します。
 
 ### 局在スピンの更新比率（C 1.5.0）
 

@@ -354,6 +354,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         p.nelec = (total / 2) as i64;
     }
 
+    validate_projected_updates(&data).map_err(|message| ParseError::InvalidInput { message })?;
     validate_update_weights(&data).map_err(|message| ParseError::InvalidInput { message })?;
     data.canonicalize_green_two_ex();
     // BFValidateFszDefinitionDetails includes one-body factors derived from
@@ -361,6 +362,43 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     validate_backflow(&data).map_err(|message| ParseError::InvalidInput { message })?;
 
     Ok(data)
+}
+
+/// C 1.5.0 readdef.c rejects incompatible sectors before sampling.
+/// `nelec` is a pair count, including in the FSZ representation.
+pub fn validate_projected_updates(data: &ExpertModeData) -> Result<(), String> {
+    let p = &data.modpara;
+    let path = p.nex_update_path;
+    if !matches!(path, 4..=6) {
+        return Ok(());
+    }
+    let reason = if p.nlocspin != 0 || data.locspin_terms.iter().any(|term| term.spin_value != 0) {
+        "requires NLocalSpin=0"
+    } else if data.backflow.is_some() {
+        "does not support BackFlow"
+    } else if data.has_rbm_terms()
+        || data.rbm_section_sizes().iter().any(|&n| n != 0)
+        || data.namelist.iter().any(|(key, _)| {
+            parsers::rbm::SECTION_NAMES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+        })
+    {
+        "does not support RBM"
+    } else if p.nelec <= 0 {
+        "requires Ne > 0"
+    } else if path == 4 && 2 * i128::from(p.nelec) >= i128::from(p.nsite) {
+        "requires 2*Ne < Nsite"
+    } else if path == 5 && 2 * i128::from(p.nelec) > i128::from(p.nsite) {
+        "requires 2*Ne <= Nsite"
+    } else if path == 6 && data.i_flg_orbital_general != 0 {
+        "does not support OrbitalGeneral (FSZ)"
+    } else if path == 6 && p.nelec >= p.nsite {
+        "requires Ne < Nsite"
+    } else {
+        return Ok(());
+    };
+    Err(format!("NExUpdatePath={path} {reason}"))
 }
 
 /// C's filename-keyword slots in native enum order (readdef.h).

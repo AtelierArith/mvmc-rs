@@ -140,8 +140,17 @@ pub(crate) fn sample(
                 let sz = data.modpara.two_sz;
                 if sz != -1 || trace::draw_real2(rng) < 0.5 {
                     c.counter[0] += 1;
-                    let h =
-                        make_candidate_hopping_fsz(&idx, &cfg, &spins, loc, ns, 2 * ne, sz, rng);
+                    let h = make_candidate_hopping_fsz(
+                        false,
+                        &idx,
+                        &cfg,
+                        &spins,
+                        loc,
+                        ns,
+                        2 * ne,
+                        sz,
+                        rng,
+                    );
                     if h.reject {
                         continue;
                     }
@@ -166,7 +175,7 @@ pub(crate) fn sample(
                 match get_update_type(data.modpara.nex_update_path, 0, 0, rng) {
                     UpdateType::Hopping => {
                         c.counter[0] += 1;
-                        let h = make_candidate_hopping(&idx, &cfg, ns, ne, loc, rng);
+                        let h = make_candidate_hopping(false, &idx, &cfg, ns, ne, loc, rng);
                         if h.reject {
                             continue;
                         }

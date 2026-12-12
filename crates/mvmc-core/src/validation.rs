@@ -134,31 +134,14 @@ pub fn validate_orbital_two_sz(data: &ExpertModeData) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject `NExUpdatePath` values outside the ported update paths 0-3.
-///
-/// mVMC `getUpdateType` (`vmcmake.c:797-826`) returns `NONE` for any value it does not
-/// define and `readdef.c:714-724` checks `NExUpdatePath` only when local spins are
-/// present, so C starts such a run, never proposes a move and saves the
-/// initial configuration as every sample. That is a C defect, not an input
-/// contract (#681). mVMC 1.4.0 assigns 4/5 to the t-J spin-hopping updates
-/// and 6 to doublon-only pair hopping (upstream #94, #97, #98); those update
-/// paths are not ported, so they are rejected with an explicit message.
+/// C getUpdateType silently returns NONE for other values. Reject frozen walks (#681).
 pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
-    match path {
-        0..=3 => Ok(()),
-        4..=6 => Err(format!(
-            "NExUpdatePath = {path} is not supported: the mVMC 1.4.0 {} update is not ported; \
-             use 0, 1, 2 or 3 (the ported update paths)",
-            if path == 6 {
-                "doublon-only pair-hopping"
-            } else {
-                "t-J spin-hopping"
-            }
-        )),
-        _ => Err(format!(
-            "NExUpdatePath = {path} is not supported; use 0, 1, 2 or 3 (mVMC \
-             getUpdateType has no move for other values, so the sampler would never move)"
-        )),
+    if (0..=6).contains(&path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "NExUpdatePath = {path} is not supported; use a path from 0 to 6"
+        ))
     }
 }
 
@@ -406,6 +389,7 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
     validate_modpara(p, data.backflow.is_some())?;
+    mvmc_expert_parsers::validate_projected_updates(data)?;
     validate_orbital_two_sz(data)?;
     validate_sr_storage_contract(p)?;
     validate_grouped_runtime(data, RuntimeEntryPoint::ParaOpt)?;
@@ -527,6 +511,7 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
         ));
     }
     validate_modpara(p, data.backflow.is_some())?;
+    mvmc_expert_parsers::validate_projected_updates(data)?;
     if p.lanczos_guide_eps > 0.0 && (complex || data.i_flg_orbital_general != 0 || has_rbm(data)) {
         return Err("DLanczosGuideEps > 0 requires real normal orbitals without RBM".into());
     }

@@ -346,6 +346,9 @@ impl NodalContext<'_> {
             new_num[rsj[k]] = 0;
             new_num[rsi[k]] = 1;
         }
+        if !super::sector_allowed(self.data, &new_num) {
+            return Complex64::ZERO;
+        }
         let mut proj_new = vec![0_i64; self.ele_proj_cnt.len()];
         crate::sampling::projection::make_proj_cnt(&mut proj_new, &new_num, self.data);
         let log_ratio =
@@ -542,12 +545,27 @@ impl NodalContext<'_> {
         if rsi == rsj || self.ele_num[rsj] == 0 || self.ele_num[rsi] == 1 {
             return None;
         }
+        if !super::sector_allows_hop(self.data, self.ele_num, rsi, rsj) {
+            return Some(Complex64::ZERO);
+        }
         // C v1.5.0 also uses the direct contraction for step two with
         // projection. A nonzero sum can hide a singular moved component.
         let projected =
             self.data.modpara.lanczos_step == 2 && self.state.slater_matrix.pf_m.len() > 1;
         (projected || self.check_gf1(ri, rj, s) <= NODAL_THRESHOLD)
             .then(|| self.cal_hca2(ri, rj, s))
+    }
+
+    fn allows_two(&self, i: usize, j: usize, k: usize, l: usize) -> bool {
+        if !matches!(self.data.modpara.nex_update_path, 4..=6) {
+            return true;
+        }
+        let mut num = self.ele_num.to_vec();
+        num[l] = 0;
+        num[k] = 1;
+        num[j] = 0;
+        num[i] = 1;
+        super::sector_allowed(self.data, &num)
     }
 
     /// C `calHCACA`'s dispatch with the same convention as [`Self::nodal_hca`].
@@ -601,6 +619,9 @@ impl NodalContext<'_> {
         }
         if !occupied(rsl) || occupied(rsk) || !occupied(rsj) || occupied(rsi) {
             return None;
+        }
+        if !self.allows_two(rsi, rsj, rsk, rsl) {
+            return Some(Complex64::ZERO);
         }
         (self.check_gf2(ri, rj, rk, rl, si, sk) <= NODAL_THRESHOLD)
             .then(|| self.cal_hcaca2(ri, rj, rk, rl, si, sk))
@@ -657,6 +678,9 @@ impl NodalContext<'_> {
             };
         }
         if self.ele_num[rsj] == 0 || self.ele_num[rsi] == 1 {
+            return Reduced::Zero;
+        }
+        if !super::sector_allows_hop(self.data, self.ele_num, rsi, rsj) {
             return Reduced::Zero;
         }
         Reduced::Hop {
@@ -717,6 +741,9 @@ impl NodalContext<'_> {
             };
         }
         if !occupied(rsl) || occupied(rsk) || !occupied(rsj) || occupied(rsi) {
+            return Reduced::Zero;
+        }
+        if !self.allows_two(rsi, rsj, rsk, rsl) {
             return Reduced::Zero;
         }
         Reduced::General

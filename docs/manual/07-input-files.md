@@ -82,7 +82,7 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `NSRCG`, `DSROptCGTol`, `NSROptCGMaxIter` | CG switch, tolerance, max. iterations | 0, 1e-10, 0 | 0, 1e-10, 0 |
 | `NStore` | store per-sample $O$ (0/1) | 1 | 1 |
 | `NVMCWarmUp`, `NVMCInterval`, `NVMCSample` | burn-in, interval, samples. Interval and sample count must be positive integers | 10, 1, 10 | 1000, 1, 10000 |
-| `NExUpdatePath` | 0 hop, 1 hop+exchange, 2 exchange (spin), 3 Kondo | 0 | 1 |
+| `NExUpdatePath` | 0 hop, 1 hop+exchange, 2 exchange (spin), 3 Kondo, 4/5 t-J, 6 doublon only | 0 | 1 |
 | `RndSeed` | SFMT seed; the seed of rank/group $g$ is `RndSeed + g`; negative = clock | 11272 | 11272 |
 | `NSplitSize` | MPI group width ([8.4](08-running.md#84-mpi-and-grouped-execution)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM hidden neurons and block size | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
@@ -140,6 +140,12 @@ Notes:
 `NBodyG` and `NBodyInterAll` support normal and general orbitals on CPU. Put `NNBodyG` or `NNBodyInterAll` followed by the term count on line 2 of a five-line header. Write one term per line. Empty lines and whole-line `#` comments are ignored.
 
 Start each term with a positive order `N`, followed by `N` creation and annihilation pairs `i s j s` in product order. General orbitals allow different spins in a pair. Normal orbitals require equal spins. For example, `3 0 0 0 0 1 1 1 1 2 0 2 0` measures a product of three site densities. For `NBodyInterAll`, append the real and imaginary parts of the coefficient in that order. `NBodyInterAll` and BackFlow `NBodyG` require complex variational parameters and `NLanczosMode=0`.
+
+### t-J and doublon-only updates (CPU)
+
+`NExUpdatePath=4` forbids double occupancy and moves electrons to empty sites. Use `0 < Ncond < Nsite`. Path 5 adds exchange and allows `Ncond=Nsite`. Both paths also propose conduction spin flips for general orbitals with `2Sz=-1`. Path 6 moves up and down electrons together. Use normal orbitals with `0 < Ne < Nsite` electron pairs.
+
+All three paths require `NLocalSpin=0` and exclude RBM and BackFlow. Normal orbitals also support first-step Lanczos. Exchange and pair hopping are projected after both electrons have moved.
 
 ### Local-spin update weights (C 1.5.0)
 

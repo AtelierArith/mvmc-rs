@@ -170,6 +170,14 @@ fn place_electrons(
         return Err(());
     }
     let fsz = ele_spn.is_some();
+    let no_double = matches!(data.modpara.nex_update_path, 4 | 5);
+    let pairs = data.modpara.nex_update_path == 6;
+    if (no_double && 2 * ne > n_site)
+        || (pairs && fsz)
+        || ((no_double || pairs) && loc_spn.contains(&1))
+    {
+        return Err(());
+    }
     let up = place_local_spins(
         ele_idx,
         ele_cfg,
@@ -179,17 +187,24 @@ fn place_electrons(
         rng,
         100,
     )?;
-    for (msi, position) in ele_idx.iter_mut().enumerate() {
-        if *position != -1 {
+    for msi in 0..ele_idx.len() {
+        if ele_idx[msi] != -1 {
             continue;
         }
         let spin = usize::from(msi >= up);
         loop {
             let site = trace::draw_mod(rng, n_site as u32) as usize;
+            if no_double && ele_cfg[site + (1 - spin) * n_site] != -1 {
+                continue;
+            }
             let slot = &mut ele_cfg[site + spin * n_site];
             if *slot == -1 && loc_spn[site] != 1 {
                 *slot = if fsz { msi } else { msi % ne } as i64;
-                *position = site as i64;
+                ele_idx[msi] = site as i64;
+                if pairs {
+                    ele_idx[msi + ne] = site as i64;
+                    ele_cfg[site + n_site] = msi as i64;
+                }
                 break;
             }
         }
