@@ -800,7 +800,9 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 }
             }
             timer.start(3);
-            let sample_result = if use_fsz {
+            let sample_result = if use_fsz && data.backflow.is_some() {
+                crate::sampling::backflow::sample(data, state, rng).map(|_| ())
+            } else if use_fsz {
                 if all_complex {
                     crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
                         data, state, rng, timer, reducer,
@@ -1258,35 +1260,38 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.stop(20);
         timer.start(3);
         // 2. Sampler.
-        let sample_result: Result<crate::sampling::SampleStats, String> = if use_fsz {
-            if all_complex {
-                Ok(
-                    crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
-                        data, state, rng, timer, reducer,
-                    ),
+        let sample_result: Result<crate::sampling::SampleStats, String> =
+            if use_fsz && data.backflow.is_some() {
+                crate::sampling::backflow::sample(data, state, rng)
+            } else if use_fsz {
+                if all_complex {
+                    Ok(
+                        crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
+                            data, state, rng, timer, reducer,
+                        ),
+                    )
+                } else {
+                    crate::sampling::driver::vmc_make_sample_fsz_real_with_reducer(
+                        data, state, rng, reducer,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            } else if !all_complex {
+                // C never initializes the sampler repair outside VMCPhysCal.
+                sample_real_c_order(
+                    data,
+                    state,
+                    rng,
+                    timer,
+                    reducer.reducer_dyn(),
+                    &mut crate::sampling::repair::SamplerRepair::disabled(),
                 )
             } else {
-                crate::sampling::driver::vmc_make_sample_fsz_real_with_reducer(
-                    data, state, rng, reducer,
+                crate::sampling::driver::vmc_make_sample_with_reducer_timed(
+                    data, state, rng, timer, reducer,
                 )
                 .map_err(|error| error.to_string())
-            }
-        } else if !all_complex {
-            // C never initializes the sampler repair outside VMCPhysCal.
-            sample_real_c_order(
-                data,
-                state,
-                rng,
-                timer,
-                reducer.reducer_dyn(),
-                &mut crate::sampling::repair::SamplerRepair::disabled(),
-            )
-        } else {
-            crate::sampling::driver::vmc_make_sample_with_reducer_timed(
-                data, state, rng, timer, reducer,
-            )
-            .map_err(|error| error.to_string())
-        };
+            };
         let sample_error = sample_result.as_ref().err().cloned();
         if reducer.any_failure(sample_error.is_some()) {
             return Err(sample_error
@@ -1644,9 +1649,7 @@ fn validate_optimization_window(nsteps: i64, nsmp: i64) -> Result<(), String> {
         return Err(format!("effective nsmp must be positive; got {nsmp}"));
     }
     if nsteps < nsmp {
-        return Err(format!(
-            "nsteps ({nsteps}) must be >= nsmp ({nsmp}); C leaves oversized-window rows unwritten"
-        ));
+        return Err(format!("nsteps ({nsteps}) must be >= nsmp ({nsmp})"));
     }
     Ok(())
 }
@@ -2271,7 +2274,17 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start(40);
                     // Refresh Pfaffian for the saved walker.
                     let ele_idx = &batch.ele_idx[slot * n_size..(slot + 1) * n_size];
-                    let info = if data.backflow.is_some() {
+                    let info = if data.backflow.is_some() && use_fsz {
+                        crate::backflow::fsz::evaluate(
+                            data,
+                            ele_idx,
+                            state.electron_config.ele_num_slice(sample),
+                            state.electron_config.ele_spn_slice(sample),
+                            true,
+                            Some(&mut state.slater_matrix),
+                        )
+                        .err()
+                    } else if data.backflow.is_some() {
                         crate::backflow::refresh(
                             data,
                             ele_idx,
@@ -2372,10 +2385,12 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 if !all_complex {
                     // The real Slater derivative reads the real inverse; refresh the complex
                     // inverse planes only for consumers that still need them.
-                    // PhysCal without SR (no SlaterElmDiff) and without Lanczos reads only
-                    // the real tables, so skip the full real->complex inverse copy there.
-                    let physcal_without_sr =
-                        data.modpara.vmc_calc_mode != 0 && data.modpara.lanczos_mode == 0;
+                    // Normal PhysCal without SR or Lanczos only reads the real tables.
+                    // FSZ Green functions read the complex inverse, which must track
+                    // this slot even when the batch was filled with real tables.
+                    let physcal_without_sr = !use_fsz
+                        && data.modpara.vmc_calc_mode != 0
+                        && data.modpara.lanczos_mode == 0;
                     if !physcal_without_sr
                         && (use_fsz
                             || data.modpara.vmc_calc_mode != 0
@@ -2402,7 +2417,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.stop_diag(940, diag);
                 timer.start_diag(940, diag);
                 timer.start_diag(944, diag);
-                let ip = if all_complex {
+                let ip = if all_complex || (use_fsz && data.backflow.is_some()) {
                     crate::observables::calculate_ip_complex(
                         &state.slater_matrix.pf_m,
                         0,
@@ -2610,7 +2625,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     let n_body: Vec<_> = data
                         .n_body_g
                         .iter()
-                        .map(|factors| context.n_body(factors))
+                        .map(|factors| context.n_body(factors, None))
                         .collect();
                     let phys = state.phys_quantities.as_mut().expect("checked above");
                     for (dst, src) in phys.phys_n_body_g.iter_mut().zip(n_body) {
@@ -2692,6 +2707,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         crate::backflow::derivatives(
                             data,
                             ele_idx,
+                            use_fsz.then_some(ele_spn.as_slice()),
                             &ele_num,
                             &state.slater_matrix,
                             ip,

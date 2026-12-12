@@ -100,10 +100,12 @@ reader (`crates/mvmc-uhf/src/definition.rs`) that mirrors `readdef.c`.
 
 Notable C input rules that are kept:
 
-* `Ncond` (default 0) determines the electron number: with an orbital file
-  `Ne = (NLocalSpin + Ncond)/2` (overriding any `Ne`) and `Nsize = 2*Ne`,
-  otherwise `Nsize = NLocalSpin + Ncond`. The documentation lists `Ne`, but
-  the code does not use it for `Nsize`.
+* In [v1.5.0](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/ComplexUHF/readdef.c#L421-L447),
+  `Ncond` sets `Nsize = NLocalSpin + Ncond`. If absent or set to -1, the reader
+  uses `Nsize = 2*Ne`. Pair orbitals require even `Nsize` and use `Ne = Nsize/2`.
+  In all cases `NLocalSpin <= Nsize` and `0 < Nsize < 2*Nsite`.
+  Each `LocSpin` record must supply a unique site and a binary flag.
+  The number of flags equal to one must match the header.
 * `2Sz` defaults to the sentinel `-1`; with an orbital file and no General
   orbital, C requires an explicit `2Sz 0`.
 * `PairHop` records are stored twice (`(i,j)` and `(j,i)`); orbital maps are
@@ -123,7 +125,7 @@ reported with the PR for issue #350.
 | `readdef.c:979` (`GetFileName`) | an unknown namelist keyword leaves `itmpKWidx` at `-1` (or stale) and then writes `cFileNameList[itmpKWidx]`: heap underflow / overwritten previous keyword | warning, keyword ignored |
 | 1.3.0 `ReadDefFileError` (fixed in 1.4.0, `readdef.c:70-74`) | returned 0, so every `info = ReadDefFileError(...)` record-count mismatch is only printed and never fails; a short file runs with zero-filled terms. Upstream issp-center-dev/mVMC#81 (v1.4.0) returns 1 and aborts | see the record-count contract below (#680) |
 | `readdef.c:608` and the index uses in `readdef.c`, `initial.c`, `makeham.c` | the AP-only `Orbital` reader writes `OrbitalIdx` before `CheckPairSite`; `LocSpn[x0]`, `Initial`, Transfer, InterAll and orbital indices are never range checked | range errors for sites, spins and orbital indices |
-| `readdef.c:356-366`, `output.c` gap | `Ncond` not set (`Ne` only, as documented), or `Nsize = 2*Nsite`, gives `Nsize = 0` or no gap index: `EigenValues[-1]`/`[2*Nsite]` is read | error requiring `0 < Nsize < 2*Nsite` |
+| 1.4.0 `readdef.c:356-366`, `output.c` gap (fixed in 1.5.0) | `Ncond` not set (`Ne` only, as documented), or `Nsize = 2*Nsite`, gives `Nsize = 0` or no gap index: `EigenValues[-1]`/`[2*Nsite]` is read | error requiring `0 < Nsize < 2*Nsite` |
 | `matrixlapack.c:235-275` `ZHEEVall` | a non-zero LAPACK `info` returns 0 and the caller keeps stale arrays | error |
 | orbital readers | a short line reuses stale `i`, `j` and index variables | error |
 
@@ -147,7 +149,7 @@ file:
   `Nsite*(2*Nsite-1)` for `OrbitalGeneral`) is an error. Rust prints the C
   `Error: ... (Broken file or Not exist)` line, returns
   `UhfError::Definition` naming the file and both counts, and writes no output.
-* More records than declared are dropped with a `Warning:` line, as C 1.4.0
+* Excess `LocSpin` records are rejected. For other files extra records are dropped with a `Warning:` line, as C 1.4.0
   does for `Initial`. C 1.3.0 writes past its heap arrays here, and C 1.4.0
   aborts for the other files. The orbital readers stop at the expected count,
   as in C.

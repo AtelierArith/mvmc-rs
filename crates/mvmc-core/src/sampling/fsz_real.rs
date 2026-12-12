@@ -2,9 +2,8 @@
 use mvmc_expert_parsers::ExpertModeData;
 
 use super::candidate::{
-    get_update_type, make_candidate_exchange_fsz, make_candidate_hopping_fsz,
-    make_candidate_local_spin_flip_conduction, make_candidate_local_spin_flip_localspin,
-    UpdateType,
+    make_candidate_hopping_fsz, make_candidate_local_spin_flip_conduction,
+    make_candidate_local_spin_flip_localspin, select_update, two_fsz_moves, UpdateType,
 };
 use super::driver::sampling_log_ip_real;
 use super::driver::{revert_ele_config_fsz, update_ele_config_fsz, SampleStats};
@@ -22,7 +21,7 @@ use crate::reducer::{Reducer, SingleProcessReducer};
 use crate::state::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 
 /// Run one real FSZ sampling sweep, including burn restoration, real move
-/// updates, Julia's proposal/Metropolis draws and six attempt/accept counters.
+/// updates and C proposal/acceptance counters including optional pair flips.
 /// Initial Pfaffian failures propagate before saved samples are published.
 pub fn vmc_make_sample_fsz_real(
     data: &ExpertModeData,
@@ -133,50 +132,56 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
     let mut saved = 0;
     for out_step in 0..n_out_step {
         for _ in 0..n_in_step {
-            let kind = get_update_type(
+            let kind = select_update(
                 data.modpara.nex_update_path,
                 data.i_flg_orbital_general,
                 data.modpara.two_sz,
+                data.update_weights,
                 rng,
             );
-            if kind == UpdateType::Exchange {
-                config.counter[2] += 1;
-                let cand = make_candidate_exchange_fsz(
-                    &ele_idx, &ele_cfg, &ele_num, &ele_spn, n_site, n_size, rng,
-                );
-                if cand.reject {
+            if matches!(kind, UpdateType::Exchange | UpdateType::PairSpinFlip) {
+                let flip = kind == UpdateType::PairSpinFlip;
+                let counter = if flip { 6 } else { 2 };
+                config.counter[counter] += 1;
+
+                let moves =
+                    two_fsz_moves(flip, &ele_idx, &ele_cfg, &ele_num, &ele_spn, n_site, rng);
+
+                let Some([(mi, ri, di, s, u), (mj, rj, dj, t, v)]) = moves else {
                     continue;
-                }
-                let (mi, ri, rj, s) = (cand.mi, cand.ri, cand.rj, cand.spin);
-                let t = 1 - s;
-                let mj = ele_cfg[rj + t as usize * n_site] as usize;
+                };
+
                 update_ele_config_fsz(
                     mi,
                     ri,
-                    rj,
+                    di,
                     s,
-                    s,
+                    u,
                     &mut ele_idx,
                     &mut ele_cfg,
                     &mut ele_num,
                     &mut ele_spn,
                     n_site,
                 );
-                update_proj_cnt(
-                    ri as i64,
-                    rj as i64,
-                    s,
-                    &mut proj_cnt_new,
-                    &ele_proj_cnt,
-                    &ele_num,
-                    data,
-                );
+                if flip {
+                    proj_cnt_new.copy_from_slice(&ele_proj_cnt);
+                } else {
+                    update_proj_cnt(
+                        ri as i64,
+                        rj as i64,
+                        s,
+                        &mut proj_cnt_new,
+                        &ele_proj_cnt,
+                        &ele_num,
+                        data,
+                    );
+                }
                 update_ele_config_fsz(
                     mj,
                     rj,
-                    ri,
+                    dj,
                     t,
-                    t,
+                    v,
                     &mut ele_idx,
                     &mut ele_cfg,
                     &mut ele_num,
@@ -184,21 +189,23 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                     n_site,
                 );
                 let mid = proj_cnt_new.clone();
-                update_proj_cnt(
-                    rj as i64,
-                    ri as i64,
-                    t,
-                    &mut proj_cnt_new,
-                    &mid,
-                    &ele_num,
-                    data,
-                );
+                if !flip {
+                    update_proj_cnt(
+                        rj as i64,
+                        ri as i64,
+                        t,
+                        &mut proj_cnt_new,
+                        &mid,
+                        &ele_num,
+                        data,
+                    );
+                }
                 let matrix = &mut state.slater_matrix;
                 calculate_new_pf_m_two_fsz_real_flat(
                     mi,
-                    s,
+                    u,
                     mj,
-                    t,
+                    v,
                     &mut pf_m_new,
                     &ele_idx,
                     &ele_spn,
@@ -240,14 +247,14 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                     log_ip_old = log_ip_new;
                     accepted += 1;
                     window_accepted += 1;
-                    config.counter[3] += 1;
+                    config.counter[counter + 1] += 1;
                 } else {
                     revert_ele_config_fsz(
                         mj,
                         rj,
-                        ri,
+                        dj,
                         t,
-                        t,
+                        v,
                         &mut ele_idx,
                         &mut ele_cfg,
                         &mut ele_num,
@@ -257,9 +264,9 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                     revert_ele_config_fsz(
                         mi,
                         ri,
-                        rj,
+                        di,
                         s,
-                        s,
+                        u,
                         &mut ele_idx,
                         &mut ele_cfg,
                         &mut ele_num,

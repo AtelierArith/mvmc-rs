@@ -18,11 +18,12 @@ amplitudes (the *local energy* and the *Green function ratios*).
 | $\psi(x)=\langle x\vert\psi\rangle$ | amplitude of the trial state | `ip`, `logIp` |
 | $\alpha_k$ | the $k$-th variational parameter (complex) | `Para[k]` |
 
-`Ne` is read from `modpara.def` either directly (`Nelec`/`Nelectron`) or derived
-from `Ncond`: if `Ncond` is given, $N_e=(N_{\rm locspin}+N_{\rm cond})/2$, and
-`Ncond` must be even (`readdef.c`, *CalcNCond*, lines 589-595; Rust
-`crates/mvmc-expert-parsers/src/lib.rs:305-312`). Localized spins count as
-electrons: a Heisenberg model has `NLocSpin = Nsite`, `Ncond = 0`.
+`Ne` (alias `Nelectron`) in `modpara.def` counts electron pairs.
+When `Ncond` is supplied, localized spins count as electrons and
+$N_e=(N_{\rm locspin}+N_{\rm cond})/2$. The sum must be even, as in
+`CalcNCond` in mVMC v1.5.0. A Kondo model with three localized spins
+and three conduction electrons has $N_e=3$. A Heisenberg model uses
+`NLocSpin = Nsite` and `Ncond = 0`.
 
 The configuration $x$ is the basis state
 

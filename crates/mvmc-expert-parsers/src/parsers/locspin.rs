@@ -1,6 +1,6 @@
 //! `locspn.def` parser.
 //!
-//! Port of `MVMCExpertModeParsers.jl/src/parsers/locspin_parser.jl`.
+//! Follows `GetLocSpinInfo` in mVMC v1.5.0.
 
 use std::io;
 use std::path::Path;
@@ -14,14 +14,14 @@ pub const IGNORE_LINES_IN_DEF: usize = 5;
 /// Complete native LocSpin definition.
 #[derive(Debug)]
 pub struct LocSpinDefinition {
-    /// Informational local-spin integer read from the second header line.
+    /// Number of localized spins declared on the second header line.
     pub nlocal_spin: i64,
-    /// Complete site-indexed values; negative/nonbinary integers are retained.
+    /// Complete site-indexed binary flags.
     pub terms: Vec<LocSpinTerm>,
 }
 
 // Native %d consumes a signed decimal prefix, leaving the remainder for the
-// next conversion. Failed conversions preserve prior initialized variables.
+// next conversion.
 // Reject C-int overflow safely rather than copy scanf overflow behavior.
 fn c_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
@@ -45,12 +45,6 @@ fn scan_int(input: &str) -> io::Result<Option<(i32, &str)>> {
 }
 
 /// Read the native header and NSite physical rows before publishing any data.
-///
-/// C initialized/prior site/scalar carry and decimal-prefix conversions are
-/// preserved whenever the resulting table is complete and in range. Duplicate
-/// holes are rejected because native malloc leaves them indeterminate, not
-/// because C enforces uniqueness. This does not approve a runnable model or
-/// require the header to equal the number of values equal to one.
 pub fn parse_locspin_definition<P: AsRef<Path>>(
     path: P,
     nsite: i64,
@@ -67,6 +61,9 @@ pub fn parse_locspin_definition<P: AsRef<Path>>(
         .ok_or_else(|| invalid("LocSpin: missing header integer"))?
         .0;
     let nsite = usize::try_from(nsite).map_err(|_| invalid("LocSpin: invalid NSite"))?;
+    if nsite == 0 || nlocal_spin < 0 || nlocal_spin as usize > nsite {
+        return Err(invalid("LocSpin: invalid dimensions"));
+    }
     if lines.len() < IGNORE_LINES_IN_DEF || lines.len() - IGNORE_LINES_IN_DEF != nsite {
         return Err(invalid("LocSpin: physical body count must equal NSite"));
     }
@@ -75,29 +72,30 @@ pub fn parse_locspin_definition<P: AsRef<Path>>(
         .try_reserve_exact(nsite)
         .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, format!("LocSpin: {error}")))?;
     values.resize(nsite, None);
-    let mut site = 0_i32;
-    let mut scalar = 0_i32;
+    let mut count = 0;
     for line in &lines[IGNORE_LINES_IN_DEF..] {
         // Native fgets has a 256-byte buffer. Oversized records are an explicit
         // bounded-reader safety boundary, not a claim about C chunk splitting.
         if line.len() >= 255 {
             return Err(invalid("LocSpin: oversized native record"));
         }
-        if let Some((parsed_site, remainder)) = scan_int(line)? {
-            site = parsed_site;
-            if let Some((parsed_scalar, _)) = scan_int(remainder)? {
-                scalar = parsed_scalar;
-            }
+        let (site, remainder) = scan_int(line)?.ok_or_else(|| invalid("LocSpin: missing site"))?;
+        let (scalar, _) = scan_int(remainder)?.ok_or_else(|| invalid("LocSpin: missing flag"))?;
+        if !matches!(scalar, 0 | 1) {
+            return Err(invalid("LocSpin: flag must be 0 or 1"));
         }
         let index = usize::try_from(site).map_err(|_| invalid("LocSpin: site out of range"))?;
         let value = values
             .get_mut(index)
             .ok_or_else(|| invalid("LocSpin: site out of range"))?;
-        *value = Some(scalar);
+        if value.replace(scalar).is_some() {
+            return Err(invalid("LocSpin: duplicate site index"));
+        }
+        count += scalar;
     }
-    if values.iter().any(Option::is_none) {
+    if count != nlocal_spin {
         return Err(invalid(
-            "LocSpin: incomplete table leaves native malloc holes",
+            "NLocalSpin header does not match LocSpin flag count",
         ));
     }
     let terms = values
@@ -105,7 +103,7 @@ pub fn parse_locspin_definition<P: AsRef<Path>>(
         .enumerate()
         .map(|(site, value)| LocSpinTerm {
             site: site as i64,
-            spin_value: i64::from(value.expect("complete table checked")),
+            spin_value: i64::from(value.expect("NSite distinct in-range sites")),
         })
         .collect();
     Ok(LocSpinDefinition {

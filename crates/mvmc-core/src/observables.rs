@@ -34,6 +34,7 @@ use mvmc_expert_parsers::utils::c_math::exp as c_exp;
 
 mod fsz_energy;
 mod fsz_green;
+mod fsz_nbody;
 pub use fsz_green::{green_func2_fsz, green_func2_fsz_complex, green_func2_fsz_real};
 mod fsz_measurements;
 mod green_measurements;
@@ -1100,6 +1101,11 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
         }
     };
 
+    if data.backflow.is_some() {
+        // GreenFunc1BF_fsz2 changes the pairing of spectators as well.
+        let z = crate::backflow::fsz::overlap(data, &my_ele_idx, &my_ele_num, &my_ele_spn);
+        return crate::c_complex::divide(proj_ratio * z, ip).conj();
+    }
     let n_size = 2 * n_elec;
     if C_REAL {
         let mut new_pf = vec![0.0; n_qp_full];
@@ -1191,7 +1197,9 @@ pub fn calculate_local_energy_fsz_timed<const TIMED: bool>(
     timer: &mut CTimer<TIMED>,
 ) -> Complex64 {
     if !data.has_rbm_terms() {
-        return if state.all_complex {
+        // VMC_BF_MainCal_fsz uses CalculateHamiltonianBF_fsz and complex
+        // Pfaffians even for real-valued parameters.
+        return if state.all_complex || data.backflow.is_some() {
             fsz_energy::native_energy::<false, TIMED>(
                 ip,
                 data,
@@ -1354,6 +1362,16 @@ pub fn calculate_local_energy_fsz_timed<const TIMED: bool>(
                 ele_spn,
             );
     }
+    NodalContext {
+        data,
+        state,
+        ele_idx,
+        ele_cfg,
+        ele_num,
+        ele_proj_cnt,
+        ip,
+    }
+    .add_n_body_energy(&mut e, Some(ele_spn));
     timer.stop(72);
     e
 }
@@ -3872,9 +3890,7 @@ pub(crate) fn add_two_body_energy<const TIMED: bool>(
             ele_proj_cnt,
             ip,
         };
-        for (factors, coefficient) in &data.n_body_inter_all {
-            *e += *coefficient * context.n_body(factors);
-        }
+        context.add_n_body_energy(e, None);
     }
     timer.stop(72);
 }

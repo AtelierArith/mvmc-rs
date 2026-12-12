@@ -14,7 +14,11 @@ Add new decisions here, not in private notes.
 For #805, #806 and #807, use [mVMC v1.5.0](https://github.com/issp-center-dev/mVMC/tree/fbe4d1daeb152874e498d52a53259f3c6c0b290c)
 as the numerical and input reference for BackFlow, N-body operators and
 BackFlow first-step Lanczos. This includes the three-column BackFlow
-restart format for a single sample. Existing 1.4.0 and develop comparisons
+restart format for a single sample. Issue #809 extends the same authority to
+all single-sample restarts, explicit restart validation, Trans and InterAll
+records, OutputDir, explicit `2Sz=-1`, weighted spin updates, general-orbital
+N-body terms, general-orbital BackFlow, Kondo placement, Pfaffian recovery,
+positive sampling counts and greenr2k. Existing 1.4.0 and develop comparisons
 retain their original references. The [coverage summary](BACKFLOW.md)
 records the release differences and remaining gaps.
 
@@ -214,7 +218,7 @@ Recorded instances:
 
 | C defect | mvmc-rs | Upstream report | Rust behaviour |
 |---|---|---|---|
-| Full `SKTRF` INFO flags an even-index tridiagonal separator although the skew matrix is invertible; `matrix.c:264-265` treats it as a failed plane | #731 (default faer size dispatch) | [Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98) | paired rebuild accepts nonsingular blocks; genuinely singular inputs still fail |
+| Full `SKTRF` INFO flags an even-index tridiagonal separator although the skew matrix is invertible; `matrix.c:264-265` treats it as a failed plane | #731 (default faer size dispatch) | [Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98) | C 1.5.0 fixed this. #809 checks paired pivots in real and complex normal and FSZ paths, including batched real calculations. Singular inputs still fail. |
 | Real-mode `calculateOptTransDiff` writes through a complex pointer, dropping derivative 1 (`vmccal.c`) | #370 | Julia-mVMC#55 | correct real-mode slots |
 | `-b` varbin writes only half of the complex parameters | (2026-10-06) | — | all parameters, with the C header shape |
 | Real-mode samplers and Hamiltonian omit the RBM factor; `RBMDiff` reads an unfilled `RBMCnt` (`vmcmake_real.c`, `calham_real.c`, `vmccal.c:120,214`) | #669, PR #671 | Julia-mVMC#59 | RBM factor in sampling and every Green kernel, following the complex path |

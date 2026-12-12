@@ -183,3 +183,48 @@ fn antiperiodic_seams_must_be_symmetric_and_covariant_only_under_active_translat
     data.qp_trans_entries[1].site_sign[3] = -1;
     validate_backflow(&data).unwrap();
 }
+
+#[test]
+fn fsz_backflow_checks_sampler_controls_active_flags_and_fixed_spin_factors() {
+    let data = parse_expert_mode_files(
+        inputs().join("../../backflow_fsz_809/namelist_complex_fixed_opt.def"),
+    )
+    .unwrap();
+    assert_eq!(data.count_variational_parameters(), 38);
+    assert_ne!(data.i_flg_orbital_general, 0);
+    for (name, edit) in [
+        ("NExUpdatePath", (1, 0, 0)),
+        ("reweight", (0, 1, 0)),
+        ("NLanczosMode", (0, 0, 1)),
+    ] {
+        let mut bad = data.clone();
+        (
+            bad.modpara.nex_update_path,
+            bad.modpara.reweight,
+            bad.modpara.lanczos_mode,
+        ) = edit;
+        assert!(validate_backflow(&bad).unwrap_err().contains(name));
+    }
+    let mut frozen = data.clone();
+    frozen.optimization_flags.fill(0);
+    assert!(validate_backflow(&frozen)
+        .unwrap_err()
+        .contains("optimized"));
+    frozen.modpara.vmc_calc_mode = 1;
+    validate_backflow(&frozen).unwrap();
+    let check = |name: &str, mutate: fn(&mut ExpertModeData)| {
+        let mut test = data.clone();
+        mutate(&mut test);
+        assert!(validate_backflow(&test).unwrap_err().contains(name));
+        test.modpara.two_sz = -1;
+        validate_backflow(&test).unwrap();
+    };
+    use mvmc_expert_parsers::Spin;
+    check("Trans", |d| d.transfer_terms[0].spin2 = Spin::Down);
+    check("OneBodyG", |d| d.green_one_terms[0].spin2 = Spin::Down);
+    check("TwoBodyG", |d| d.green_two_terms[0].spin4 = Spin::Up);
+    check("NBodyG", |d| d.n_body_g.push(vec![[0, 0, 1, 1]]));
+    check("NBodyInterAll", |d| {
+        d.n_body_inter_all.push((vec![[0, 0, 1, 1]], 1.0.into()))
+    });
+}

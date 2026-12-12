@@ -72,6 +72,39 @@ impl<'a> Scan<'a> {
         self.position += end;
         parse_complete(std::str::from_utf8(&self.text[start..self.position]).ok()?)
     }
+
+    /// Linux sscanf("%lf") boundaries observed in the v1.5.0 Hamiltonian
+    /// reader. It stops after "nan" even with a payload, but consumes an
+    /// incomplete exponent marker/sign following a valid mantissa.
+    pub(crate) fn sscanf_float(&mut self) -> Option<f64> {
+        self.skip_space();
+        let start = self.position;
+        let unsigned = start + usize::from(matches!(self.text.get(start), Some(b'+' | b'-')));
+        let tail = &self.text[unsigned..];
+        if tail
+            .get(..3)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"nan"))
+        {
+            self.position = unsigned + 3;
+            return Some(f64::NAN);
+        }
+        let value = self.float()?;
+        let hex = tail.get(..2).is_some_and(|s| s.eq_ignore_ascii_case(b"0x"));
+        let exponent = if hex { b'p' } else { b'e' };
+        let consumed = &self.text[unsigned..self.position];
+        if self
+            .text
+            .get(self.position)
+            .is_some_and(|b| b.to_ascii_lowercase() == exponent)
+            && !consumed.iter().any(|b| b.to_ascii_lowercase() == exponent)
+        {
+            self.position += 1;
+            if matches!(self.text.get(self.position), Some(b'+' | b'-')) {
+                self.position += 1;
+            }
+        }
+        Some(value)
+    }
 }
 
 fn float_prefix(text: &[u8]) -> Option<usize> {
@@ -259,4 +292,20 @@ fn hex_float(text: &str, sign: u64) -> f64 {
         return f64::from_bits(sign | 0x7ff0000000000000);
     }
     f64::from_bits(sign | ((exponent + 1023) as u64) << 52 | (significand & 0x000fffffffffffff))
+}
+/// C fgets records retain the line feed, leaving one byte for NUL.
+pub(crate) fn fgets_chunks(mut text: &[u8], size: usize) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let capacity = text.len().min(size - 1);
+        let count = text[..capacity]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(capacity, |index| index + 1);
+        let (chunk, rest) = text.split_at(count);
+        text = rest;
+        Some(chunk)
+    })
 }

@@ -1,6 +1,6 @@
 //! `modpara.def` parser.
 //!
-//! Pure-Rust port of C mVMC 1.4.0 `SetDefaultValuesModPara` and
+//! Pure-Rust port of C mVMC 1.5.0 `SetDefaultValuesModPara` and
 //! `GetInfoFromModPara` (`readdef.c`), including the NBlockSize_RBMRatio
 //! adjustment and the SR-CG normalization that `ReadDefFileNInt` applies after
 //! the read. Julia's `modpara_parser.jl` is the architectural reference only;
@@ -14,16 +14,17 @@
 //!   are skipped, line 2 is scanned and ignored, line 6 supplies
 //!   `CDataFileHead` and line 7 `CParaFileHead` (second word, positional).
 //! * Later lines are skipped when they begin with `\n` or `-`; otherwise
-//!   `sscanf("%s %lf")` is applied. As in C, a failed `%s` or `%lf` leaves the
-//!   previous keyword/value in place (so a stale value can be re-applied).
+//!   both tokens in `sscanf("%255s %255s")` are required. The second is read
+//!   with `strtod`. NVMCInterval and NVMCSample require a complete token
+//!   representing a positive integer in the C int range.
 //! * Keywords match ASCII case-insensitively and in full (`CheckWords`); an
-//!   unknown keyword is an error naming it. `2Sz -1` is rejected.
-//! * Values are `%lf` doubles converted with a C `(int)` cast, which truncates
+//!   unknown keyword is an error naming it. C 1.5.0 permits explicit `2Sz -1` for general orbitals.
+//! * Integer fields use a C `(int)` cast, which truncates
 //!   toward zero (`1.0e2` is 100, `2.9` is 2). Out-of-range or NaN casts are
 //!   undefined in C; Rust uses the saturating `as i32`.
 //! * C replaces `RndSeed < 0` by `time(NULL)` here. Rust keeps the raw negative
 //!   value and resolves it once, in `mvmc_core::resolve_rnd_seed`.
-//! * The `output/` prefix C puts on both file heads is the Rust output
+//! * The `OutputDir` prefix C puts on both file heads is the Rust output
 //!   directory (default `<namelist dir>/output`, overridden by `--out-dir`), so
 //!   the heads are stored without it; see
 //!   `ModParaParameters::c_data_file_path_head`.
@@ -103,10 +104,7 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
     };
     p.c_data_file_head = second_word(it.next().ok_or_else(incomplete)?);
     p.c_para_file_head = second_word(it.next().ok_or_else(incomplete)?);
-    // Line 8 is skipped but remains in C's `ctmp` keyword buffer.
-    let mut keyword: Vec<u8> = it.next().ok_or_else(incomplete)?.to_vec();
-    // C's `dtmp` is uninitialized until the first successful `%lf`.
-    let mut value = 0.0_f64;
+    it.next().ok_or_else(incomplete)?;
     // C 1.4.0 `int` globals set by SetDefaultValuesModPara (readdef.c:2132-2136).
     let (mut nsrcg_fallback, mut nsrcg_abort_on_fail) = (0_i32, 1_i32);
     let (mut rescale_smat, mut use_diag_scale) = (0_i32, 0_i32);
@@ -116,16 +114,42 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
             continue;
         }
         let mut scan = Scan::new(line);
-        if let Some(word) = scan.token() {
-            keyword = word.to_vec();
-            if let Some(number) = scan.float() {
-                value = number;
+        let (Some(k), Some(raw)) = (scan.token(), scan.token()) else {
+            return Err(invalid(format!(
+                "malformed ModPara line: {}",
+                String::from_utf8_lossy(line)
+            )));
+        };
+        if check_words(k, "OutputDir") {
+            if scan.token().is_some() {
+                return Err(invalid(
+                    "OutputDir must be a single path without whitespace".into(),
+                ));
             }
+            p.output_dir = std::str::from_utf8(raw)
+                .map_err(|_| invalid("invalid UTF-8 in OutputDir".into()))?
+                .to_owned();
+            continue;
         }
+        let value = if check_words(k, "NVMCInterval") || check_words(k, "NVMCSample") {
+            std::str::from_utf8(raw)
+                .ok()
+                .and_then(crate::utils::file::c_parse_float)
+                .filter(|d| (1.0..=f64::from(i32::MAX)).contains(d) && d.fract() == 0.0)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{} must be a positive integer in int range (got {}).",
+                        String::from_utf8_lossy(k),
+                        String::from_utf8_lossy(raw)
+                    ))
+                })?
+        } else {
+            // strtod returns zero when no conversion was possible.
+            Scan::new(raw).float().unwrap_or(0.0)
+        };
         // `(int) dtmp`: truncation toward zero (saturating, see module docs).
         let int = value as i32;
         let int64 = i64::from(int);
-        let k = keyword.as_slice();
         if check_words(k, "NVMCCalMode") {
             p.vmc_calc_mode = int64;
         } else if check_words(k, "NLanczosMode") {
@@ -165,11 +189,6 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
             p.ncond = int64;
         } else if check_words(k, "2Sz") {
             p.two_sz = int64;
-            if int == -1 {
-                return Err(invalid(
-                    "2Sz must be even number (2Sz = -1 is rejected)".into(),
-                ));
-            }
         } else if check_words(k, "NSPGaussLeg") {
             p.nsp_gauss_leg = int64;
         } else if check_words(k, "NSPStot") {

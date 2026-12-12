@@ -18,9 +18,8 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
             .ok_or_else(|| format!("non-numeric token '{token}' at field {}", index + 1))?;
         values.push(value);
     }
-    // C's EOF loop applies no values for an empty file.
     if values.is_empty() {
-        return Ok(0);
+        return Err("empty restart file".into());
     }
     let layout = data.projection_layout();
     let n_orbital = n_slater(data);
@@ -69,11 +68,8 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
 
 /// Load an optional initial.def overlay without changing parameters on rejection.
 ///
-/// Missing files and invalid records emit a warning and return `Ok(false)`,
-/// Complete records follow C: the final record wins, empty files leave data
-/// unchanged, and numeric range/nonfinite values are loaded as C does. Rust
-/// rejects malformed records before mutation; C's unchecked scans do not define
-/// a useful malformed-input contract. No RNG draws or normalization occur.
+/// Missing, empty and malformed files emit a warning and return `Ok(false)`.
+/// The final complete record wins. No RNG draws or normalization occur.
 /// DH2/DH4 follow Jastrow, then the nine RBM sections, Slater and OptTrans.
 pub fn read_initial_def(data: &mut ExpertModeData, path: impl AsRef<Path>) -> io::Result<bool> {
     let path = path.as_ref();
@@ -96,7 +92,7 @@ pub fn read_initial_def(data: &mut ExpertModeData, path: impl AsRef<Path>) -> io
 /// Strictly load optimized parameters, returning the number of consumed slots.
 ///
 /// Rejects missing files, malformed tokens and incomplete records. Complete
-/// records follow C conversion and last-record precedence. Empty files and
+/// records follow C conversion and last-record precedence. Only complete
 /// parameterless records return zero; rejected records leave data unchanged.
 /// The layout is six diagnostics followed by projection/RBM/Slater/OptTrans triples.
 pub fn read_opt_para_file(

@@ -6,7 +6,7 @@
 //! planes. Each plane keeps the scalar C operation order; independent planes are distributed
 //! over the bounded inner Rayon pool (#586), so the results do not depend on the thread count.
 
-use pfapack::{dsktf2, utu2inv_real, utu2pfa_real, PivotIndex1Based, SqMat};
+use pfapack::{utu2inv_real, PivotIndex1Based, SqMat};
 
 /// Outcome of one plane (pfapack semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,14 +75,14 @@ pub fn pfaffian_inverse_in_place(x: &mut [f64], n: usize, planes: usize) -> PfBa
                 pivots.resize(n, PivotIndex1Based(0));
                 let result = {
                     let mut view = SqMat::new(&mut *a, n);
-                    dsktf2(&mut view, pivots).map(|_| utu2pfa_real(&view, pivots))
+                    crate::pfaffian::factor_real(&mut view, pivots)
                 };
                 match result {
                     Err(info) => {
                         a.fill(0.0);
                         *result_slot = (0.0, PlaneOutcome::ZeroPivot { row: info });
                     }
-                    Ok(value) => {
+                    Ok((value, recovered)) => {
                         // Worker-local scratch is reused across batches.
                         // utu2inv resets its full matrix workspace;
                         // failed/non-finite planes cannot leak into the next one.
@@ -94,7 +94,9 @@ pub fn pfaffian_inverse_in_place(x: &mut [f64], n: usize, planes: usize) -> PfBa
                             utu2inv_real(&mut view, pivots, vt, &mut m_work);
                         }
                         // `a` now holds X^-1 (X * invM = I) for the matrix as given
-                        let outcome = if value.is_finite() {
+                        let outcome = if value.is_finite()
+                            && (!recovered || a.iter().all(|x| x.is_finite()))
+                        {
                             PlaneOutcome::Ok
                         } else {
                             a.fill(0.0);
@@ -113,6 +115,7 @@ pub fn pfaffian_inverse_in_place(x: &mut [f64], n: usize, planes: usize) -> PfBa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pfapack::{dsktf2, utu2pfa_real};
 
     /// The C `CalculateMAll` PfaPack sequence, one plane at a time on the calling thread: the
     /// test reference of the batched, Rayon-distributed stage. Returns the Pfaffians, the

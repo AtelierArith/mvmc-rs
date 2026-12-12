@@ -97,13 +97,13 @@ fn enabled_opttrans_optimization_moves_the_real_weights() {
             "step {step}: OptTrans increments {increments:?}"
         );
     }
-    // With a one-step window `zqp_opt.dat` holds (real part, 0) pairs of the
+    // With a one-step window `zqp_opt.dat` holds (real, imaginary, 0) triples of the
     // energy, its square and every parameter; the last three parameters are
     // the OptTrans weights. Each step rescales them to unit maximum modulus,
     // so compare ratios with the `InOptTrans` input (0.25, -0.75, 0.5).
     let row = values(&directory.join("output/zqp_opt.dat"));
     std::fs::remove_dir_all(&directory).unwrap();
-    let weights: Vec<f64> = row[row.len() - 6..].chunks(2).map(|v| v[0]).collect();
+    let weights: Vec<f64> = row[row.len() - 9..].chunks(3).map(|v| v[0]).collect();
     let max = weights.iter().fold(0.0_f64, |m, w| m.max(w.abs()));
     assert!((max - 1.0).abs() < 1e-12, "normalized weights {weights:?}");
     for (k, initial) in [(0, 0.25 / -0.75), (2, 0.5 / -0.75)] {

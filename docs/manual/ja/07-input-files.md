@@ -11,7 +11,7 @@ C パッケージの Standard モードのフロントエンド(`vmcdry`/StdFace
 ## 7.1 `namelist.def`
 
 コメントでない各行は `Keyword filename` の形式です。キーワードは任意の順序で現れてよく、`#` で始まる行はスキップされ、キーワードの照合は ASCII の大文字小文字を区別しません(`CheckWords`)。
-Rust は C 1.4.0 のキーワード一覧 `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) に 1.5.0 の `NBodyG` と `NBodyInterAll` を加えています。
+Rust は C 1.4.0 のキーワード一覧 `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) に 1.5.0 の `InUpdateWeight`、`NBodyG` と `NBodyInterAll` を加えています。
 
 ```text
 ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow DH2 DH4
@@ -19,7 +19,7 @@ ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller
 Orbital OrbitalAntiParallel OrbitalParallel OrbitalGeneral TransSym
 InGutzwiller InJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
 InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
-OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange
+OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange InUpdateWeight
 ```
 
 Rust のパーサ(`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:320`)は同じテーブルを同じ順序で使います。さらに、エイリアス `DoublonHolon2Site`, `DoublonHolon4Site`(`DH2`, `DH4` に対応)および `QPTrans`(`TransSym` に対応)を受け付けます。これらは Rust/Julia の拡張であり、C の綴りではありません。
@@ -53,12 +53,13 @@ TransSym qptransidx.def
 | キー | 意味 | C のデフォルト | Rust のデフォルト |
 |-----|---------|-----------|--------------|
 | `CDataFileHead`, `CParaFileHead` | データ(`zvo`)/パラメータ(`zqp`)出力ファイルの接頭辞 | –(必須の行) | `zvo`, `zqp` |
+| `OutputDir` | namelist を基準とする出力先。絶対パスも可。空白は不可。`--out-dir` を優先 | `output` | `output` |
 | `NVMCCalMode` | 0: 最適化、1: 物理量(CLI では `--physcal` と一致している必要があります。[8.1](08-running.md#計算の選択)) | 0 | 0 |
 | `NLanczosMode` | 0 なし、1 エネルギー、2 エネルギー + グリーン関数(PhysCal のみ) | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | 出力ファイルの番号付け。PhysCal のサンプル数 | 0, 1 | 0, 1 |
-| `Nsite` | サイト数 | 16 | 0 |
-| C: `Nelectron` または `Ne`; Rust: `NElec` または `Nelec` | スピンあたりの電子数($N_e$)。**2 つの綴りは互いに素です**。Rust は `Nelectron`/`Ne` を黙って無視し(観測: $N_e=0$ となり、その後に無関係な後発のエラーが出ます)、C は `NElec`/`Nelec` を読みません。両者が読む `Ncond` を推奨します | 8 | 0 |
-| `Ncond` | 伝導電子数。設定された場合は $N_e=(N_{\rm locspin}+N_{\rm cond})/2$ | -1 | -1 |
+| `Nsite` | サイト数 | 16 | 16 |
+| `Nelectron` または `Ne` | 電子対の数。1 以上が必要です。 | 8 | 8 |
+| `Ncond` | 伝導電子数。指定時は `NLocalSpin + Ncond` が偶数で、その半分が `Ne` になります。上限は `2*(Nsite-NLocalSpin)` です。 | -1 | -1 |
 | `2Sz` | $2S_z$。-1 は「固定しない」を意味します(一般軌道が必要) | -1 | -1 |
 | `NSPGaussLeg`, `NSPStot` | スピン射影のメッシュと $S$ | 1, 0 | 1, 0 |
 | `NMPTrans` | $\lvert N_{\rm MP}\rvert$ 個の並進。負の値 = 反周期的。**ゼロ以外でなければなりません**(1 = なし) | 0 | 0 |
@@ -104,6 +105,8 @@ TransSym qptransidx.def
 注記:
 
 - スピンインデックスは 0(アップ)と 1(ダウン)です。サイトインデックスは 0 から始まります。`idx optflag` テーブルのパラメータインデックスは 0 から始まり、$0\ldots N-1$ をカバーしていなければなりません。
+- C 1.5.0 では `Trans` の各行に 6 項目、`InterAll` の各行に 10 項目が必要です。係数は実部と虚部の両方を指定し、実数の場合も虚部に `0` と書きます。
+  ヘッダーの件数が 0 の場合も含め、データ行数は宣言した件数と一致させてください。空行やコメントだけの行はエラーになります。
 - `Trans`, `Hund`, `Exchange`, `CoulombInter`, `CoulombIntra`, `PairHop` は、`crates/mvmc-expert-parsers/src/parsers/`(`coulomb.rs`, `hund.rs`, `exchange.rs`, `pairhop.rs`, `trans.rs`)の型付きローダでパースされます。C のリーダは `GetTransferInfo` (`readdef.c:2304`)、`ReadPairHopValue` (`readdef.c:2369`)、`ReadPairDValue`
   (`readdef.c:2394`)、`GetInfoInterAll` (`readdef.c:2834`)です。`load_hamiltonian_definition` API
   (`crates/mvmc-expert-parsers/src/definition.rs`)は、これらの族のひとつを `ExpertModeData` に読み込みます。
@@ -112,13 +115,29 @@ TransSym qptransidx.def
 
 ### 可変次数の相関関数と相互作用（C 1.5.0）
 
-`NBodyG` と `NBodyInterAll` は CPU 版の通常軌道で使えます。5 行のヘッダの 2 行目に `NNBodyG` または `NNBodyInterAll` と項数を記します。空行と `#` で始まるコメント行を除き、1 行に 1 項を書きます。
+`NBodyG` と `NBodyInterAll` は CPU 版の通常軌道と一般軌道で使えます。5 行のヘッダの 2 行目に `NNBodyG` または `NNBodyInterAll` と項数を記します。空行と `#` で始まるコメント行を除き、1 行に 1 項を書きます。
 
-各項は正の次数 `N` に続けて、生成・消滅演算子の対 `i s j s` を積の順に `N` 組書きます。各対でスピンを保存します。例えば `3 0 0 0 0 1 1 1 1 2 0 2 0` は 3 サイトの密度の積です。`NBodyInterAll` ではさらに係数の実部と虚部をこの順に付けます。`NBodyInterAll` と BackFlow 使用時の `NBodyG` には複素変分パラメータと `NLanczosMode=0` が必要です。
+各項は正の次数 `N` に続けて、生成・消滅演算子の対 `i s j s` を積の順に `N` 組書きます。一般軌道では各対のスピンを別々に指定できます。通常軌道では各対でスピンを保存します。例えば `3 0 0 0 0 1 1 1 1 2 0 2 0` は 3 サイトの密度の積です。`NBodyInterAll` ではさらに係数の実部と虚部をこの順に付けます。`NBodyInterAll` と BackFlow 使用時の `NBodyG` には複素変分パラメータと `NLanczosMode=0` が必要です。
+
+### 局在スピンの更新比率（C 1.5.0）
+
+`NExUpdatePath=2` では namelist に `InUpdateWeight updateweight.def` を指定できます。
+5 行のヘッダーの 2 行目に `NUpdateWeight 3`、6 行目以降に次のように記します。
+
+```text
+Exchange 2
+LocalSpinFlip 1
+PairSpinFlip 1
+```
+
+この例の選択確率は順に 1/2、1/4、1/4 です。省略した行は重み 0 となり、行数の指定も減らします。
+反転には `OrbitalGeneral` と `2Sz=-1` が必要です。2 スピン同時反転にはさらに
+全サイトが局在スピンで `Nsite>=2`、`Ncond=0` が必要です。異なる向きの対は棄却します。
+指定時は時間ログに `acc_psf` と `n_psf` が加わります。
 
 ### BackFlow の指定（C 1.5.0）
 
-通常軌道の実数・複素数 CPU 計算で、`namelist.def` に次の 2 行を追加します。
+通常軌道と一般軌道の実数・複素数 CPU 計算で、`namelist.def` に次の 2 行を追加します。
 
 ```text
 BF bf.def
@@ -127,7 +146,9 @@ BFRange rangebf.def
 
 `NLocalSpin=0`、`NSPGaussLeg=1`、`NExUpdatePath=0` または `1` を使います。RBM と OptTrans は無効にしてください。`BFRange` では各サイトに自分自身と相互に結ばれた近傍を指定します。反周期境界（`NMPTrans < 0`）では第 4 列に境界位相（+1 または −1）が必要です。
 
-最適化と通常の PhysCal では `NLanczosMode=0` を使います。PhysCal（`NVMCCalMode=1`）では、ハミルトニアンが対角項とスピンを保存する `Trans` のみで構成される場合に `NLanczosMode=1` も選べます。この場合は `PairHop`、`Exchange`、`InterAll`、`NBodyInterAll`、`NBodyG` を指定しないでください。
+一般軌道では `NExUpdatePath=0`、`reweight=0`、`NLanczosMode=0` が必要です。スピンを変える演算子には `2Sz=-1` を指定します。
+
+通常軌道の最適化と通常の PhysCal では `NLanczosMode=0` を使います。PhysCal（`NVMCCalMode=1`）では、ハミルトニアンが対角項とスピンを保存する `Trans` のみで構成される場合に `NLanczosMode=1` も選べます。この場合は `PairHop`、`Exchange`、`InterAll`、`NBodyInterAll`、`NBodyG` を指定しないでください。
 
 両ファイルとも冒頭に 5 行のヘッダを 2 回並べます。`BF` は `NBackFlowIdx 1` で、`BFCompact 1` と全結合対を列挙する形式の両方を受け付けます。初期値は先頭の η が 1、残りは 0 で、乱数は消費しません。η の虚部は常に固定です。定義例と制限は [BackFlow](../../BACKFLOW.md) を参照してください。
 
@@ -162,9 +183,9 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `TwoBodyGEx` | 受理され無視される | 受理し、PhysCal で使用 |
 | その他の `In…` キーワード | 拒否("unsupported namelist section") | 拒否 |
 | `SpinJastrow` | 拒否("projection layout would be wrong") | 拒否 |
-| `NBodyG` | 受理、測定なし | 通常軌道で測定 |
-| `NBodyInterAll` | 通常軌道でエネルギーに加算 | 同左 |
-| `BF` と `BFRange` | CPU 版の通常軌道で両方指定 | 同左 |
+| `NBodyG` | 受理、測定なし | 通常・一般軌道で測定 |
+| `NBodyInterAll` | 通常・一般軌道でエネルギーに加算 | 同左 |
+| `BF` と `BFRange` | CPU 版の通常軌道と一般軌道で両方指定 | 同左 |
 | 未知のキーワード | 拒否 | 拒否 |
 
 最適化と PhysCal は共通のネームリスト検証を使います。PhysCal の拒否テストは `crates/mvmc-cli/tests/issue366_physcal_admission.rs` を参照してください。
@@ -179,7 +200,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `NSRCG >= 3`(または負)、`NStore = 0` | C で O ストレージが未定義のため拒否。`NStore != 0` なら通常の CG(`NSRCG 2` は `NSRCG 1` の DiagScale CG) |
 | `NSRCG 1` なしの `RescaleSmat 1` | C 1.4.0 のエラーで拒否 |
 | 負の `DSROptStepDt` での SR-CG | C 1.4.0 のエラーで拒否(CG に対角化モードはない) |
-| `reweight 1` | CPU 版の BackFlow で受理 |
+| `reweight 1` | CPU 版の通常軌道 BackFlow で受理 |
 
 ### パラメータ最適化(`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
 
@@ -221,7 +242,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 ### C プログラムの動作のうち Rust が提供しないもの
 
-BackFlow と FSZ、`NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
+BackFlow と FSZ Lanczos、`NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
 
 `SpinJastrow`、グループ CG を拒否する C ソース上の根拠は [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)に記録しています。
 

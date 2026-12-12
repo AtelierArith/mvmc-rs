@@ -34,10 +34,11 @@ pub fn validate_modpara_params(p: &ModParaParameters) -> ValidationResult {
         }
     }
     if p.ncond != -1 {
-        if p.ncond % 2 != 0 {
-            errors.push("NCond must be even".into());
+        let total = i128::from(p.nlocspin) + i128::from(p.ncond);
+        if p.ncond >= 0 && total % 2 != 0 {
+            errors.push("NLocalSpin + NCond must be even".into());
         }
-        let expected = p.nlocspin.wrapping_add(p.ncond) / 2;
+        let expected = (total / 2) as i64;
         if p.nelec != expected {
             warnings.push(format!(
                 "NElec ({}) differs from expected value ({expected}) based on NCond",

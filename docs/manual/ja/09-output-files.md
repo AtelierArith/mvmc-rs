@@ -67,7 +67,7 @@ $6+3N_{\rm para}$ 個の数値からなります(パラメータ100個のチュ�
 ## 9.3 最適化されたパラメータ
 
 **`zqp_opt.dat`** は最適化の最後に1度だけ書き出され(`OutputOptData`)、PhysCal の入力となります。3つ組が並ぶ1行です。$\texttt{NSROptItrSmp}>1$ の場合、$\langle H\rangle$、$\langle H^2\rangle$ および各パラメータ(パラメータベクトルの順)について、
-ウィンドウ平均(実部、虚部)とウィンドウ標準偏差(実部)が並びます。`NSROptItrSmp = 1` では BackFlow は (実部、虚部、`0.0`) の3つ組、それ以外は (実部、`0.0`) のペアを出力します。どちらもブロックごとのファイルは書き出しません。
+ウィンドウ平均(実部、虚部)とウィンドウ標準偏差(実部)が並びます。`NSROptItrSmp = 1` では (実部、虚部、`0.0`) の3つ組を出力し、ブロックごとのファイルは書き出しません。
 
 **ブロックごとのファイル** `zqp_gutzwiller_opt.dat`、`zqp_jastrow_opt.dat`、`zqp_doublonHolon2site_opt.dat`、`zqp_doublonHolon4site_opt.dat`、
 `zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`、`zqp_bf_opt.dat`(BackFlow)、`zqp_orbital_opt.dat`(通常の軌道)、
@@ -94,7 +94,7 @@ NGutzwillerIdx  4
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:561`
 > - Rust: `output_parameter_block` — `crates/mvmc-core/src/io.rs:700`
-> - 整合性: ブロックの順序、ファイル名(`RBM_OUTPUT_BLOCKS`)、ヘッダーのテキスト、および BackFlow 以外の `NSROptItrSmp = 1` に対する「ペアで補助ファイルなし」の規則は、`OutputOptData` をそのまま踏襲しています。ウィンドウ統計量は両者とも $\sqrt{\sum|x-\bar x|^2/(n-1)}$ です。
+> - 整合性: ブロックの順序、ファイル名(`RBM_OUTPUT_BLOCKS`)、ヘッダーのテキスト、および  `NSROptItrSmp = 1` に対する「3つ組で補助ファイルなし」の規則は、C 1.5.0 の `OutputOptData` をそのまま踏襲しています。ウィンドウ統計量は両者とも $\sqrt{\sum|x-\bar x|^2/(n-1)}$ です。
 
 ## 9.4 ソルバー情報: `zvo_SRinfo.dat`
 
@@ -208,7 +208,7 @@ C には Fortran ユーティリティ `tool/greenr2k.F90`(`bin/greenr2k` とし
 cargo run --release -p mvmc-greenr2k -- namelist.def geometry.dat   # または: greenr2k namelist.def geometry.dat
 ```
 
-Fortran 版と同様に**カレントディレクトリ**で動作します。引数は `namelist.def` と `geometry.dat` の2つで、相関関数ファイルは `output/` から読み込まれます(`mvmc` の既定の `--out-dir` は `<NameList のディレクトリ>/output` なので、NameList のあるディレクトリで `greenr2k` を実行してください)。引数が足りない場合は使い方を表示して終了ステータス 2 で終了します。
+NameList のあるディレクトリで実行してください。すべての相対パスはカレントディレクトリを基準に解決します。相関関数を読み込み、結果を書き出すディレクトリは ModPara の `OutputDir` で指定します。以下では既定値の `output/` を使用します。`kpath.gp` は常にカレントディレクトリに出力します。引数が足りない場合は使い方を表示し、終了ステータス 2 で終了します。
 
 入力:
 
@@ -225,14 +225,9 @@ Fortran 版と同様に**カレントディレクトリ**で動作します。�
 | `kpath.gp` | k ノードの gnuplot `xtics` ラベル |
 | 標準出力 | Fortran 版と同じ進行メッセージ |
 
-フーリエ変換の規約は Fortran 版と同じです: $\tilde C(\mathbf k)=\frac1{N_R}\sum_{\mathbf R}\big(\frac1{n_R}\sum e^{-i\mathbf k\cdot\mathbf R+i\phi}\big)C(\mathbf R)$。内側の和はスーパーセルベクトル $\mathbf R$ の $n_R$ 個の等価な最近接像についてとり、$\phi$ は境界位相です。1体の部分(up-up、down-down)は $N_R$ で割りません。mVMC では $S^+S^-$ の項を、`greenr2k.F90` に記された演算子の入れ替えを用いて2体のエントリから再構成します。
+各変位 $\mathbf R$ について、等価な最近接像の平均を取ります。1体の相関には、境界位相 $\phi$ を含む $e^{-i\mathbf k\cdot\mathbf R+i\phi}$ を使います。密度相関とスピン相関では各局所演算子の中で位相が打ち消し合うため、$e^{-i\mathbf k\cdot\mathbf R}$ を使い、変位に関する和を $N_R$ で割ります。mVMC の横スピン相関では、サイトの並び順にかかわらず $\mathbf R=0$ にオンサイト補正を加えます。
 
-Fortran 版との違い(Fortran 側の挙動は欠陥またはコンパイラの制限であり、再現していません):
-
-- `/` を含む引用符なしのファイル名(例: `./modpara.def`)は全体を読み込みます。gfortran のリスト指向入力は `/` で止まり `.` を読みます。
-- エラー "Missing indices for the Green function."(欠けているインデックスの一覧の後に出力)の後、Rust 版は終了ステータス 1 で終了します。Fortran の `STOP "..."` は終了ステータス 0 です。
-- `CalcType 2`(FullDiag): gfortran は入力書式 `("  MAX DIMENSION idim_max=1", i16)`(入力書式中の定数文字列)を実行できません。Rust 版は他のコンパイラと同様にその文字列の 26 文字を読み飛ばし、続く 16 桁を読んで、以降は LOBCG と同じ動作をします。この分岐には Fortran の参照結果がありません。
-- コンソール出力の逆格子ベクトルの符号付きゼロ(LAPACK 由来の `-0.0000000000`)は再現しません。
+mVMC 1.5.0 では、ファイル名はキーワードと同じ行に記述します。パスには `/` を使えます。空白を含む名前は引用符で囲み、同じ引用符を名前に含める場合は2個続けて書きます。ファイル名の上限は引用符の処理後に256バイトです。必要なファイルやグリーン関数のインデックスが欠けていると、終了ステータスは非ゼロになります。FullDiag では `<OutputDir>/CHECK_Memory.dat` の先頭行に `MAX DIMENSION idim_max=N` と書き、$N$ に正の整数を指定してください。
 
 `extern/mVMC-1.4.0/tool/` の他のツールは移植していません。これらは Rust のバイナリとは独立で、Rust の出力に対してそのまま使えます。
 
@@ -242,13 +237,9 @@ Fortran 版との違い(Fortran 側の挙動は欠陥またはコンパイラの
 | `respack2wan90.py` | RESPACK の出力(`dir-wan`、`dir-intW`、`dir-intJ`)を Wannier90 モードのファイル `seed_hr.dat`、`seed_ur.dat`、`seed_jr.dat`、`seed_geom.dat` に変換する Python/numpy スクリプト。移植しない: C StdFace の前処理です。RESPACK のディレクトリで `uv run --with numpy extern/mVMC-1.4.0/tool/respack2wan90.py [seed]` のように使います。 |
 | `gen_frmsf.sh` | 運動量分布の表から FermiSurfer ファイルを切り出す `awk` スクリプト。移植しない: テキストの列を処理するだけで(現在の `greenr2k` の出力とは列の並びが異なる前提です)、`greenr2k` 自身がすでに `.frmsf` を出力します。 |
 
-> - C: `read_filename` — `extern/mVMC-1.4.0/tool/greenr2k.F90:95`
-> - C: `read_geometry` — `extern/mVMC-1.4.0/tool/greenr2k.F90:294`
-> - C: `read_corrindx` — `extern/mVMC-1.4.0/tool/greenr2k.F90:467`
-> - C: `fourier_cor` — `extern/mVMC-1.4.0/tool/greenr2k.F90:782`
-> - C: `output_cor` — `extern/mVMC-1.4.0/tool/greenr2k.F90:819`
-> - Rust: `run` — `crates/mvmc-greenr2k/src/lib.rs:1339`
-> - Rust: `fourier_cor` — `crates/mvmc-greenr2k/src/lib.rs:998`
+> - [mVMC 1.5.0, `greenr2k.F90`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/greenr2k.F90#L211-L955)
+> - Rust: `run` — `crates/mvmc-greenr2k/src/lib.rs:1335`
+> - Rust: `fourier_cor` — `crates/mvmc-greenr2k/src/lib.rs:992`
 > - Rust: `list_real` — `crates/mvmc-greenr2k/src/fortran_fmt.rs:142`
 > - 整合性: コンパイルした Fortran ツールから作成したフィクスチャ(`tests/fixtures/greenr2k/PROVENANCE.md`)。テキストのレイアウトは完全一致、数値は出力桁の1単位と `1e-13` の下限の範囲内です([NUMERICAL_COMPARISONS.md](../../NUMERICAL_COMPARISONS.md))。
 

@@ -620,10 +620,6 @@ pub fn run_cli() {
         });
     }
 
-    // Default output dir: namelist's parent directory.
-    let out_dir: PathBuf =
-        out_dir_arg.unwrap_or_else(|| namelist.parent().unwrap_or(Path::new(".")).join("output"));
-
     // Validate the definitions that will determine both the communicator and the run.
     let input = (|| {
         let input = mvmc_core::ExpertInput::parse(&namelist, opt_trans_arg)
@@ -641,6 +637,20 @@ pub fn run_cli() {
                 }
             }
         } else {
+            // C 1.5.0 ReadDefFileNInt checks the final averaging window for
+            // optimization only. Apply the CLI overrides before checking it.
+            let steps = nsteps_override.unwrap_or(data.modpara.nsr_opt_itr_step);
+            let samples = nsmp_arg.unwrap_or(data.modpara.nsr_opt_itr_smp);
+            if steps < 1 {
+                return Err(format!(
+                    "NSROptItrStep (= {steps}) must be a positive integer when NVMCCalMode=0."
+                ));
+            }
+            if !(1..=steps).contains(&samples) {
+                return Err(format!(
+                    "NSROptItrSmp (= {samples}) must satisfy 1 <= NSROptItrSmp <= NSROptItrStep (= {steps}) when NVMCCalMode=0."
+                ));
+            }
             mvmc_core::validation::validate_para_opt(data)?;
         }
         Ok(input)
@@ -656,6 +666,12 @@ pub fn run_cli() {
     });
     let data = input.data();
     let p = &data.modpara;
+    let out_dir = out_dir_arg.unwrap_or_else(|| {
+        namelist
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(&p.output_dir)
+    });
     let is_physcal = p.vmc_calc_mode == 1;
     // The trace observes the fixed-file lifecycle stages, so it needs the explicit file.
     if physcal_trace_dir.is_some() && !(is_physcal && parameter_file.is_some()) {
@@ -746,21 +762,6 @@ pub fn run_cli() {
             println!("seed     : {s} (override)");
         }
         println!();
-    }
-
-    let step_validation = if !is_physcal && nsteps <= 0 {
-        Err("NSROptItrStep is 0 — nothing to run. Use --nsteps <N>.".to_owned())
-    } else {
-        Ok(())
-    };
-    #[cfg(feature = "mpi")]
-    let step_validation = match mpi_context {
-        Some(context) => agree_result(step_validation, context, "CLI step validation"),
-        None => step_validation,
-    };
-    if let Err(error) = step_validation {
-        eprintln!("error: {error}");
-        process::exit(1);
     }
 
     // ── run ───────────────────────────────────────────────────────────────────

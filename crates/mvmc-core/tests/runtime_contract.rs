@@ -31,8 +31,15 @@ fn rejects_modpara_solver_controls_instead_of_discarding_them() {
         // orbitals need 2Sz = 0 (C readdef.c:691-696).
         // C modpara files carry an eight-line positional header.
         let header = "-\nModel_Parameters 0\n-\nVMC_Cal_Parameters\n-\nCDataFileHead zvo\nCParaFileHead zqp\n-\n";
-        data.modpara =
-            parse_modpara_content(&format!("{header}NMPTrans 1\n2Sz 0\n{text}")).unwrap();
+        let base = format!("{header}NMPTrans 1\n2Sz 0\n");
+        if text == "NVMCSample -1" {
+            // File input rejects this at parse time in 1.5.0. Exercise the
+            // independent runtime check for programmatic callers.
+            data.modpara = parse_modpara_content(&base).unwrap();
+            data.modpara.nvmc_sample = -1;
+        } else {
+            data.modpara = parse_modpara_content(&format!("{base}{text}")).unwrap();
+        }
         let before = data.clone();
         let mut rng = Sfmt19937Rng::new(1);
         let mut probe = Sfmt19937Rng::new(1);
@@ -241,8 +248,8 @@ fn normal_interall_passes_runtime_validation_in_real_and_complex_modes() {
                 spin2: 0,
                 site3: 0,
                 spin3: 0,
-                value: num_complex::Complex64::new(0.25, -0.375),
-                is_complex: true,
+                value: num_complex::Complex64::new(0.25, if complex { -0.375 } else { 0. }),
+                is_complex: complex,
             });
         mvmc_core::validation::validate_para_opt(&data).unwrap();
     }

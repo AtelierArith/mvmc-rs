@@ -856,8 +856,8 @@ pub fn update_m_all_two_fsz_real_flat(
     let n_size = 2 * n_elec;
     let msa = ma;
     let msb = mb;
-    let rsa = ele_idx[msa] as usize + (spin as usize) * n_site;
-    let rsb = ele_idx[msb] as usize + (spin_other as usize) * n_site;
+    let rsa = ele_idx[msa] as usize + (ele_spn[msa] as usize) * n_site;
+    let rsb = ele_idx[msb] as usize + (ele_spn[msb] as usize) * n_site;
     let rsa_old = ra_old + (spin as usize) * n_site;
     let rsb_old = rb_old + (spin_other as usize) * n_site;
     crate::threading::qp_update(
@@ -927,8 +927,8 @@ pub fn update_m_all_two_fsz_complex_flat(
     let n_size = 2 * n_elec;
     let msa = ma;
     let msb = mb;
-    let rsa = ele_idx[msa] as usize + (spin as usize) * n_site;
-    let rsb = ele_idx[msb] as usize + (spin_other as usize) * n_site;
+    let rsa = ele_idx[msa] as usize + (ele_spn[msa] as usize) * n_site;
+    let rsb = ele_idx[msb] as usize + (ele_spn[msb] as usize) * n_site;
     let rsa_old = ra_old + (spin as usize) * n_site;
     let rsb_old = rb_old + (spin_other as usize) * n_site;
     crate::threading::qp_update(

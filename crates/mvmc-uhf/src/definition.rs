@@ -122,7 +122,7 @@ pub struct UhfDefinition {
     pub nsite: usize,
     /// `Ne` after the `Ncond` rule (see [`read_definition`]).
     pub ne: i32,
-    /// `Ncond` (default 0).
+    /// Conduction-electron count, derived from `Ne` when `Ncond` is absent.
     pub ncond: i32,
     /// `2Sz` (default -1 sentinel).
     pub two_sz: i32,
@@ -361,8 +361,8 @@ pub fn read_definition(namelist: &Path, base: &Path) -> Result<UhfDefinition, Uh
 
     let mut def = UhfDefinition {
         nsite: 0,
-        ne: 0,
-        ncond: 0,
+        ne: -1,
+        ncond: -1,
         two_sz: -1,
         mix: 0.5,
         eps_int: 10,
@@ -485,19 +485,46 @@ pub fn read_definition(namelist: &Path, base: &Path) -> Result<UhfDefinition, Uh
         def.orbital_mode = Some(judge_orbital_mode(&mut orbital_general, flag_ap, flag_p)?);
     }
 
-    // CalcNCond
-    if def.ncond != -1 {
-        if def.orbital_flag {
-            if def.ncond % 2 != 0 {
-                return Err(definition_error(
-                    "NCond (in modpara.def) must be even number.",
-                ));
-            }
-            def.ne = (def.n_loc_spn + def.ncond) / 2;
-            def.nsize = usize::try_from(2 * def.ne).unwrap_or(0);
-        } else {
-            def.nsize = usize::try_from(def.n_loc_spn + def.ncond).unwrap_or(0);
+    if nsite_raw <= 0 {
+        return Err(definition_error(
+            "Nsite must be a positive integer in ModPara.",
+        ));
+    }
+    def.nsite = nsite_raw as usize;
+    // ComplexUHF v1.5.0 CalcNCond. Ne counts pairs, Ncond counts only
+    // itinerant electrons. A density-only calculation may have odd Nsize.
+    let local = i64::from(def.n_loc_spn);
+    if !(0..=nsite_raw).contains(&def.n_loc_spn) {
+        return Err(definition_error("Invalid NLocalSpin count."));
+    }
+    let total = match def.ncond {
+        -1 if def.ne >= 0 => 2 * i64::from(def.ne),
+        -1 => {
+            return Err(definition_error(
+                "Ne or a non-negative NCond must be given in modpara.def.",
+            ))
         }
+        0.. => local + i64::from(def.ncond),
+        _ => return Err(definition_error("NCond must be non-negative.")),
+    };
+    if total < local
+        || total <= 0
+        || total >= 2 * i64::from(nsite_raw)
+        || total > i64::from(i32::MAX)
+    {
+        return Err(definition_error(format!(
+            "Invalid Nsize={total} from Ne or Ncond and LocSpin. Require NLocalSpin <= Nsize and 0 < Nsize < 2*Nsite."
+        )));
+    }
+    if def.orbital_flag && total % 2 != 0 {
+        return Err(definition_error(
+            "NLocalSpin + NCond must be even for pair orbitals.",
+        ));
+    }
+    def.nsize = total as usize;
+    def.ncond = (total - local) as i32;
+    if def.orbital_flag || def.ne == -1 {
+        def.ne = (total / 2) as i32;
     }
 
     // CheckGeneral Orbital
@@ -514,21 +541,6 @@ pub fn read_definition(namelist: &Path, base: &Path) -> Result<UhfDefinition, Uh
         }
     }
 
-    if nsite_raw <= 0 {
-        return Err(definition_error(
-            "Nsite must be a positive integer in ModPara.",
-        ));
-    }
-    def.nsite = nsite_raw as usize;
-    if def.nsize == 0 || def.nsize >= 2 * def.nsite {
-        return Err(definition_error(format!(
-            "Nsize={} (from Ncond and LocSpin) must satisfy 0 < Nsize < 2*Nsite={} \
-             because the C tool reads EigenValues[Nsize-1] and EigenValues[Nsize] for the gap \
-             (set Ncond in ModPara; Ne is only used when no orbital file is declared).",
-            def.nsize,
-            2 * def.nsite
-        )));
-    }
     def.n_orbital_ap = usize::try_from(n_orbital_ap_raw).unwrap_or(0);
     def.n_orbital_p = usize::try_from(n_orbital_p_raw).unwrap_or(0);
     def.n_orbital_idx = usize::try_from(n_orbital_idx_raw).unwrap_or(0);
@@ -735,22 +747,37 @@ fn read_idx_para(
         let body: String = body_lines.concat();
         match kw {
             KW_LOCSPIN => {
-                let mut idx = 0_i64;
+                if body_lines.len() > nsite {
+                    return Err(definition_error(format!("{name}: excess LocSpin records.")));
+                }
+                check_record_count(name, body_lines.len(), nsite)?;
+                let mut seen = vec![false; nsite];
+                let mut local = 0;
                 for line in body_lines {
                     let mut scan = Scan::new(line);
-                    let x0 = scan.int().unwrap_or(0);
-                    if !site_ok(x0, nsite) {
+                    let (Some(site), Some(flag)) = (scan.int(), scan.int()) else {
                         return Err(definition_error(format!(
-                            "{name}: LocSpin site {x0} outside Nsite={nsite}."
+                            "{name}: malformed LocSpin record."
+                        )));
+                    };
+                    if !site_ok(site, nsite) {
+                        return Err(definition_error(format!(
+                            "{name}: LocSpin site {site} outside Nsite={nsite}."
                         )));
                     }
-                    idx += 1;
+                    if seen[site as usize] || !matches!(flag, 0 | 1) {
+                        return Err(definition_error(format!(
+                            "{name}: duplicate LocSpin site or invalid flag."
+                        )));
+                    }
+                    seen[site as usize] = true;
+                    local += flag;
                 }
-                if i64::from(2 * def.ne) < i64::from(def.n_loc_spn) {
-                    eprintln!("Error: 2*Ne must be (2*Ne >= NLocalSpin).");
-                    return Err(definition_error("2*Ne must be (2*Ne >= NLocalSpin)."));
+                if local != def.n_loc_spn {
+                    return Err(definition_error(format!(
+                        "{name}: NLocalSpin does not match LocSpin flags."
+                    )));
                 }
-                check_record_count(name, idx as usize, nsite)?;
             }
             KW_TRANS | KW_INITIAL => {
                 let declared = if kw == KW_TRANS {

@@ -17,10 +17,8 @@
 //! `myValue`, then `val += v`).
 //!
 //! Real wavefunctions use the real kernels (no RBM, real quotient); complex ones use C's complex
-//! conventions (`GreenFunc*` return `conj(z/ip)`). C's complex `GreenFuncN` hands `&n` instead of
-//! the matrix order `2n` and an uninitialised `lda` to `M_ZSKPFA` (its source comment says
-//! "ignore GreenFuncN: to be added"), which is undefined behaviour; the complex port here uses
-//! the mathematically intended `2n` Pfaffian.
+//! conventions (`GreenFunc*` return `conj(z/ip)`). C 1.5.0 uses the same
+//! `2n` Pfaffian for normal and explicit-spin N-body updates.
 
 use num_complex::Complex64;
 
@@ -216,18 +214,29 @@ impl NodalContext<'_> {
         ])
     }
 
-    pub(crate) fn n_body(&self, factors: &[[usize; 4]]) -> Complex64 {
+    pub(super) fn add_n_body_energy(&self, energy: &mut Complex64, spins: Option<&[i64]>) {
+        for (factors, coefficient) in &self.data.n_body_inter_all {
+            *energy += *coefficient * self.n_body(factors, spins);
+        }
+    }
+
+    pub(crate) fn n_body(&self, factors: &[[usize; 4]], spins: Option<&[i64]>) -> Complex64 {
         let ns = self.n_site();
         let (mut create, mut annihilate) = factors
             .iter()
             .map(|&[i, s, j, t]| (i + s * ns, j + t * ns))
             .unzip();
-        self.green_n(&mut create, &mut annihilate)
+        self.green_n(&mut create, &mut annihilate, spins)
     }
 
     /// C `GreenFuncN`: `<phi| c1 a1 c2 a2 ... cn an |x>/<phi|x>` for creation/annihilation
     /// spin-orbital indices `rsi[k]`/`rsj[k]`.
-    fn green_n(&self, rsi: &mut Vec<usize>, rsj: &mut Vec<usize>) -> Complex64 {
+    fn green_n(
+        &self,
+        rsi: &mut Vec<usize>,
+        rsj: &mut Vec<usize>,
+        spins: Option<&[i64]>,
+    ) -> Complex64 {
         let n_site = self.n_site();
         let zero = Complex64::new(0.0, 0.0);
         // Expert inputs can contain arbitrarily long products. Reduce
@@ -236,8 +245,13 @@ impl NodalContext<'_> {
         'reduce: loop {
             let n = rsi.len();
             for k in 0..n {
-                if rsi[k] / n_site != rsj[k] / n_site {
+                if spins.is_none() && rsi[k] / n_site != rsj[k] / n_site {
                     return zero;
+                }
+            }
+            if let Some(spins) = spins {
+                if n <= 2 {
+                    return sign * self.fsz_reduced(rsi, rsj, spins);
                 }
             }
             match n {
@@ -298,19 +312,20 @@ impl NodalContext<'_> {
                     return zero;
                 }
             }
-            return sign * self.green_n_hopped(rsi, rsj);
+            return sign * self.green_n_hopped(rsi, rsj, spins);
         }
     }
 
     /// The tail of `GreenFuncN` after the reductions: all `n` hops at once and the
     /// `calculateNewPfMN` Pfaffian of every QP.
-    fn green_n_hopped(&self, rsi: &[usize], rsj: &[usize]) -> Complex64 {
+    fn green_n_hopped(&self, rsi: &[usize], rsj: &[usize], spins: Option<&[i64]>) -> Complex64 {
         let n_site = self.n_site();
         let n_elec = self.n_elec();
         let n = rsi.len();
         let n_qp = self.state.slater_matrix.pf_m.len();
         let mut new_idx = self.ele_idx.to_vec();
         let mut new_num = self.ele_num.to_vec();
+        let mut new_spins = spins.map(<[i64]>::to_vec);
         let mut msj = Vec::with_capacity(n);
         for k in 0..n {
             let ri = rsi[k] % n_site;
@@ -319,7 +334,13 @@ impl NodalContext<'_> {
             if mj < 0 {
                 return Complex64::new(0.0, 0.0);
             }
-            let slot = mj as usize + sj * n_elec;
+            let slot = if let Some(spins) = &mut new_spins {
+                // C GreenFuncN_fsz stores an absolute electron index in EleCfg.
+                spins[mj as usize] = (rsi[k] / n_site) as i64;
+                mj as usize
+            } else {
+                mj as usize + sj * n_elec
+            };
             msj.push(slot);
             new_idx[slot] = ri as i64;
             new_num[rsj[k]] = 0;
@@ -329,9 +350,14 @@ impl NodalContext<'_> {
         crate::sampling::projection::make_proj_cnt(&mut proj_new, &new_num, self.data);
         let log_ratio =
             crate::sampling::projection::log_proj_ratio(&proj_new, self.ele_proj_cnt, self.data);
-        let real = self.is_real();
+        // FSZ NBodyG always reads the complex measurement shadow (calgrn_fsz.c).
+        let real = spins.is_none() && self.is_real();
         if self.data.backflow.is_some() {
-            let z = crate::backflow::overlap(self.data, &new_idx, &new_num, !real);
+            let z = if let Some(spins) = &new_spins {
+                crate::backflow::fsz::overlap(self.data, &new_idx, &new_num, spins)
+            } else {
+                crate::backflow::overlap(self.data, &new_idx, &new_num, !real)
+            };
             return crate::c_complex::divide(log_ratio.exp() * z, self.ip).conj();
         }
         let x = if real && !self.data.has_rbm_terms() {
@@ -362,9 +388,13 @@ impl NodalContext<'_> {
                 new_pf_child_complex(
                     qp,
                     &msj,
-                    &new_idx,
-                    n_site,
-                    n_elec,
+                    n_size,
+                    |slot| {
+                        let spin = new_spins
+                            .as_ref()
+                            .map_or_else(|| slot / n_elec, |s| s[slot] as usize);
+                        new_idx[slot] as usize + spin * n_site
+                    },
                     &slater.slater_elm,
                     &slater.inv_m.as_slice()[qp * stride..qp * stride + n_size * n_size],
                     slater.pf_m[qp],
@@ -411,7 +441,7 @@ impl NodalContext<'_> {
             let mut rsj: Vec<usize> = first_j.to_vec();
             rsi.extend_from_slice(extra_i);
             rsj.extend_from_slice(extra_j);
-            self.green_n(&mut rsi, &mut rsj)
+            self.green_n(&mut rsi, &mut rsj, None)
         };
         // Transfer. With one extra operator pair C calls `GreenFunc2` directly with the term
         // first (`rk, rl, ri, rj`); `green_n` reaches the same function for n == 2.
@@ -766,9 +796,8 @@ fn new_pf_child_real(
 fn new_pf_child_complex(
     qp: usize,
     msa: &[usize],
-    ele_idx: &[i64],
-    n_site: usize,
-    n_elec: usize,
+    nsize: usize,
+    rs_of: impl Fn(usize) -> usize,
     slater: &crate::state::SlaterElmFlat<Complex64>,
     inv: &[Complex64],
     pf_m: Complex64,
@@ -776,8 +805,6 @@ fn new_pf_child_complex(
     let zero = Complex64::new(0.0, 0.0);
     let n = msa.len();
     let n2 = 2 * n;
-    let nsize = 2 * n_elec;
-    let rs_of = |slot: usize| ele_idx[slot] as usize + (slot / n_elec) * n_site;
     let vec: Vec<Vec<Complex64>> = (0..n)
         .map(|k| {
             let rsk = rs_of(msa[k]);

@@ -1,10 +1,4 @@
-//! Phase 4.3.7 — initial-sample generator.
-//!
-//! Port target: `make_initial_sample!` in
-//! `MVMCOptimizers.jl/src/vmc_sampling.jl` (~line 1199). The RNG draw
-//! order matches upstream: for every local-spin site we draw
-//! `(gen_rand_mod(n_elec), spin_coin)`; for itinerant electrons we
-//! draw `gen_rand_mod(n_site)` until a free non-local site is found.
+//! C v1.5.0 initial sample placement for normal and FSZ orbitals.
 
 #![allow(
     clippy::result_unit_err,
@@ -19,6 +13,7 @@ use mvmc_expert_parsers::ExpertModeData;
 use sfmt19937::Sfmt19937Rng;
 
 use crate::pfaffian::{calc_m_all_fsz_complex, calc_m_all_fsz_real, CalcMAllError};
+use crate::sampling::driver::trace;
 use crate::sampling::projection::{init_loc_spn, make_proj_cnt};
 use crate::state::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 
@@ -70,9 +65,144 @@ fn serial_error(error: SamplingInitializationError) -> CalcMAllError {
     }
 }
 
+/// Match v1.5.0 InitialSamplePlaceLocalSpinTry, including draws discarded
+/// when a local orientation leaves too few free sites for one spin.
+fn place_local_spins(
+    ele_idx: &mut [i64],
+    ele_cfg: &mut [i64],
+    ele_spn: Option<&mut [i64]>,
+    loc_spn: &[i64],
+    two_sz: i64,
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+    max_tries: usize,
+) -> Result<usize, ()> {
+    let fsz = ele_spn.is_some();
+    let n_site = loc_spn.len();
+    let n_size = ele_idx.len();
+    let ne = n_size / 2;
+    let sz = if fsz && two_sz != -1 { two_sz / 2 } else { 0 };
+    let up = ne.checked_add_signed(sz as isize).ok_or(())?;
+    let down = n_size.checked_sub(up).ok_or(())?;
+    let local = loc_spn.iter().filter(|&&flag| flag == 1).count();
+    let free = n_site - local;
+    // Require 0 <= total[spin] - local[spin] <= free in both sectors.
+    let min_up = local.saturating_sub(down).max(up.saturating_sub(free));
+    let max_up = local.min(up).min(n_site.checked_sub(down).ok_or(())?);
+    if min_up > max_up {
+        return Err(());
+    }
+    if let Some(spin) = ele_spn {
+        spin[..up].fill(0);
+        spin[up..].fill(1);
+    }
+    for attempt in 0..=max_tries {
+        ele_idx.fill(-1);
+        ele_cfg.fill(-1);
+        let mut placed_up = 0;
+        // After 100 unsuccessful draws C chooses a feasible up count
+        // and samples the remaining local spins without replacement.
+        let mut remaining = local;
+        let mut remaining_up = if attempt == max_tries {
+            min_up + trace::draw_mod(rng, (max_up - min_up + 1) as u32) as usize
+        } else {
+            0
+        };
+        for (site, &flag) in loc_spn.iter().enumerate() {
+            if flag != 1 {
+                continue;
+            }
+            let sector = if attempt == max_tries {
+                let is_up = trace::draw_real2(rng) * (remaining as f64) < remaining_up as f64;
+                remaining_up -= usize::from(is_up);
+                remaining -= 1;
+                Some(if is_up { (0, up) } else { (up, down) })
+            } else {
+                None
+            };
+            let msi = loop {
+                let candidate = if let Some((offset, count)) = sector {
+                    offset + trace::draw_mod(rng, count as u32) as usize
+                } else if fsz {
+                    trace::draw_mod(rng, n_size as u32) as usize
+                } else {
+                    let mi = trace::draw_mod(rng, ne as u32) as usize;
+                    mi + usize::from(trace::draw_real2(rng) >= 0.5) * ne
+                };
+                if ele_idx[candidate] == -1 {
+                    break candidate;
+                }
+            };
+            let spin = usize::from(msi >= up);
+            placed_up += usize::from(spin == 0);
+            ele_idx[msi] = site as i64;
+            ele_cfg[site + spin * n_site] = if fsz { msi } else { msi % ne } as i64;
+        }
+        if (min_up..=max_up).contains(&placed_up) {
+            return Ok(up);
+        }
+    }
+    unreachable!("the restricted draw always fits")
+}
+
+fn place_electrons(
+    ele_idx: &mut [i64],
+    ele_cfg: &mut [i64],
+    ele_num: &mut [i64],
+    ele_proj_cnt: &mut [i64],
+    ele_spn: Option<&mut [i64]>,
+    data: &ExpertModeData,
+    loc_spn: &[i64],
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+) -> Result<(), ()> {
+    let n_site = loc_spn.len();
+    let ne = ele_idx.len() / 2;
+    if ne == 0
+        || ne > n_site
+        || n_site > u32::MAX as usize / 2
+        || data.modpara.nsite != n_site as i64
+        || data.modpara.nelec != ne as i64
+        || ele_idx.len() != 2 * ne
+        || ele_cfg.len() != 2 * n_site
+        || ele_num.len() != 2 * n_site
+        || ele_spn.as_ref().is_some_and(|spin| spin.len() != 2 * ne)
+    {
+        return Err(());
+    }
+    let fsz = ele_spn.is_some();
+    let up = place_local_spins(
+        ele_idx,
+        ele_cfg,
+        ele_spn,
+        loc_spn,
+        data.modpara.two_sz,
+        rng,
+        100,
+    )?;
+    for (msi, position) in ele_idx.iter_mut().enumerate() {
+        if *position != -1 {
+            continue;
+        }
+        let spin = usize::from(msi >= up);
+        loop {
+            let site = trace::draw_mod(rng, n_site as u32) as usize;
+            let slot = &mut ele_cfg[site + spin * n_site];
+            if *slot == -1 && loc_spn[site] != 1 {
+                *slot = if fsz { msi } else { msi % ne } as i64;
+                *position = site as i64;
+                break;
+            }
+        }
+    }
+    for (num, &idx) in ele_num.iter_mut().zip(ele_cfg.iter()) {
+        *num = i64::from(idx >= 0);
+    }
+    make_proj_cnt(ele_proj_cnt, ele_num, data);
+    Ok(())
+}
+
 /// Draw one normal placement and its projection counters.
 ///
-/// This helper does not factorize or retry. Shared C-style validation belongs
+/// This helper does not factorize or retry singular matrices. Shared C-style validation belongs
 /// to [`super::normal_initial::make_initial_sample_normal_with_info`].
 pub fn make_initial_sample(
     ele_idx: &mut [i64],
@@ -83,59 +213,16 @@ pub fn make_initial_sample(
     loc_spn: &[i64],
     rng: &mut impl crate::sampling::rng::SamplingRng,
 ) -> Result<(), ()> {
-    let n_site = data.modpara.nsite.max(0) as usize;
-    let n_elec = data.modpara.nelec.max(0) as usize;
-    let n_site2 = 2 * n_site;
-
-    for slot in ele_idx.iter_mut() {
-        *slot = -1;
-    }
-    for slot in ele_cfg.iter_mut() {
-        *slot = -1;
-    }
-
-    // Local spin sites.
-    for ri in 0..n_site {
-        if loc_spn.get(ri).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-        loop {
-            let mi = crate::sampling::driver::trace::draw_mod(rng, n_elec as u32) as usize;
-            let r = crate::sampling::driver::trace::draw_real2(rng);
-            let si = if r < 0.5 { 0 } else { 1 };
-            if ele_idx[mi + si * n_elec] == -1 {
-                ele_cfg[ri + si * n_site] = mi as i64;
-                ele_idx[mi + si * n_elec] = ri as i64;
-                break;
-            }
-        }
-    }
-
-    // Itinerant electrons.
-    for si in 0..2 {
-        for mi in 0..n_elec {
-            if ele_idx[mi + si * n_elec] != -1 {
-                continue;
-            }
-            loop {
-                let ri = crate::sampling::driver::trace::draw_mod(rng, n_site as u32) as usize;
-                if ele_cfg[ri + si * n_site] == -1 && loc_spn.get(ri).copied().unwrap_or(0) != 1 {
-                    ele_cfg[ri + si * n_site] = mi as i64;
-                    ele_idx[mi + si * n_elec] = ri as i64;
-                    break;
-                }
-            }
-        }
-    }
-
-    // Electron-number array.
-    for rsi in 0..n_site2 {
-        ele_num[rsi] = if ele_cfg[rsi] < 0 { 0 } else { 1 };
-    }
-    // Projection counts.
-    make_proj_cnt(ele_proj_cnt, ele_num, data);
-    // Placement only; this is not a native factorization INFO or retry result.
-    Ok(())
+    place_electrons(
+        ele_idx,
+        ele_cfg,
+        ele_num,
+        ele_proj_cnt,
+        None,
+        data,
+        loc_spn,
+        rng,
+    )
 }
 
 /// Convenience wrapper that initialises `loc_spn` from `data.locspin_terms`
@@ -156,6 +243,121 @@ pub fn make_initial_sample_init_loc_spn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kondo_initial_local_spins_match_c150_retries_and_restricted_draws() {
+        // c_toolbox/initial_809.c calls the pinned C function directly.
+        let loc = [1, 0, 1, 0, 1, 0, 1, 0];
+        for line in include_str!("../../../../tests/fixtures/initial_809.txt").lines() {
+            let row: Vec<i64> = line
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            let [seed, fsz, ne, sz, tries, draws, next, ref expected @ ..] = row[..] else {
+                panic!()
+            };
+            let mut rng = Sfmt19937Rng::new(seed as u32);
+            let size = 2 * ne as usize;
+            let mut idx = vec![0; size];
+            let mut spin = vec![0; size];
+            let mut cfg = [0; 16];
+            place_local_spins(
+                &mut idx,
+                &mut cfg,
+                (fsz != 0).then_some(spin.as_mut_slice()),
+                &loc,
+                sz,
+                &mut rng,
+                tries as usize,
+            )
+            .unwrap();
+            assert_eq!(idx, expected[..size]);
+            assert_eq!(cfg, expected[size..]);
+            assert_eq!(rng.words_consumed(), draws as u128);
+            assert_eq!(rng.gen_rand32(), next as u32);
+        }
+    }
+
+    #[test]
+    fn kondo_initial_placement_fills_free_sites_for_both_spin_conventions() {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 8;
+        data.modpara.two_sz = -1;
+        let loc = [1, 0, 1, 0, 1, 0, 1, 0];
+        for ne in [5, 6] {
+            data.modpara.nelec = ne as i64;
+            for seed in 21..=40 {
+                for fsz in [false, true] {
+                    let mut rng = Sfmt19937Rng::new(seed);
+                    let mut idx = vec![0; 2 * ne];
+                    let mut spin = vec![0; 2 * ne];
+                    let mut cfg = [0; 16];
+                    let mut num = [0; 16];
+                    if fsz {
+                        generate_initial_fsz_configuration(
+                            &mut idx,
+                            &mut cfg,
+                            &mut num,
+                            &mut [],
+                            &mut spin,
+                            &data,
+                            &loc,
+                            &mut rng,
+                        )
+                        .unwrap();
+                    } else {
+                        make_initial_sample(
+                            &mut idx,
+                            &mut cfg,
+                            &mut num,
+                            &mut [],
+                            &data,
+                            &loc,
+                            &mut rng,
+                        )
+                        .unwrap();
+                    }
+                    for (msi, &site) in idx.iter().enumerate() {
+                        let s = msi / ne;
+                        let slot = site as usize + s * 8;
+                        if fsz {
+                            assert_eq!(spin[msi], s as i64);
+                        }
+                        assert_eq!(cfg[slot], if fsz { msi } else { msi % ne } as i64);
+                        assert_eq!(num[slot], 1);
+                    }
+                    for site in (0..8).step_by(2) {
+                        assert_eq!(num[site] + num[site + 8], 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn impossible_initial_spin_counts_fail_without_drawing() {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 4;
+        let mut rng = Sfmt19937Rng::new(21);
+        for (ne, sz, local) in [(1, 0, 3), (3, 0, 3), (3, 4, 1), (3, -4, 1)] {
+            data.modpara.nelec = ne as i64;
+            data.modpara.two_sz = sz;
+            let mut loc = [0; 4];
+            loc[..local].fill(1);
+            assert!(generate_initial_fsz_configuration(
+                &mut vec![0; 2 * ne],
+                &mut [0; 8],
+                &mut [0; 8],
+                &mut [],
+                &mut vec![0; 2 * ne],
+                &data,
+                &loc,
+                &mut rng
+            )
+            .is_err());
+            assert_eq!(rng.words_consumed(), 0);
+        }
+    }
 
     #[test]
     fn make_initial_sample_respects_n_elec_and_loc_spn() {
@@ -206,67 +408,16 @@ pub fn generate_initial_fsz_configuration(
     loc_spn: &[i64],
     rng: &mut impl crate::sampling::rng::SamplingRng,
 ) -> Result<(), ()> {
-    let n_site = data.modpara.nsite.max(0) as usize;
-    let n_elec = data.modpara.nelec.max(0) as usize;
-    let n_size = 2 * n_elec;
-    let n_site2 = 2 * n_site;
-    let tmp_two_sz = if data.modpara.two_sz == -1 {
-        0
-    } else {
-        data.modpara.two_sz / 2
-    };
-
-    for slot in ele_idx.iter_mut() {
-        *slot = -1;
-    }
-    for slot in ele_spn.iter_mut() {
-        *slot = -1;
-    }
-    for slot in ele_cfg.iter_mut() {
-        *slot = -1;
-    }
-
-    for mi in 0..n_size {
-        ele_spn[mi] = if (mi as i64) < data.modpara.nelec + tmp_two_sz {
-            0
-        } else {
-            1
-        };
-    }
-
-    for ri in 0..n_site {
-        if loc_spn.get(ri).copied().unwrap_or(0) == 1 {
-            loop {
-                let mi = crate::sampling::driver::trace::draw_mod(rng, n_size as u32) as usize;
-                if ele_idx[mi] == -1 {
-                    let si = ele_spn[mi] as usize;
-                    ele_cfg[ri + si * n_site] = mi as i64;
-                    ele_idx[mi] = ri as i64;
-                    break;
-                }
-            }
-        }
-    }
-
-    for mi in 0..n_size {
-        if ele_idx[mi] == -1 {
-            let si = ele_spn[mi] as usize;
-            loop {
-                let ri = crate::sampling::driver::trace::draw_mod(rng, n_site as u32) as usize;
-                if ele_cfg[ri + si * n_site] == -1 && loc_spn.get(ri).copied().unwrap_or(0) == 0 {
-                    ele_cfg[ri + si * n_site] = mi as i64;
-                    ele_idx[mi] = ri as i64;
-                    break;
-                }
-            }
-        }
-    }
-
-    for rsi in 0..n_site2 {
-        ele_num[rsi] = if ele_cfg[rsi] == -1 { 0 } else { 1 };
-    }
-    make_proj_cnt(ele_proj_cnt, ele_num, data);
-    Ok(())
+    place_electrons(
+        ele_idx,
+        ele_cfg,
+        ele_num,
+        ele_proj_cnt,
+        Some(ele_spn),
+        data,
+        loc_spn,
+        rng,
+    )
 }
 
 /// Julia's complex FSZ initializer, including all 101 Pfaffian-validation attempts.
@@ -316,7 +467,9 @@ pub fn make_initial_sample_fsz_with_reducer<R: Reducer + ?Sized>(
             &state.workspace.loc_spn,
             rng,
         )
-        .expect("FSZ configuration generation does not fail");
+        .map_err(|()| CalcMAllError::InputShape {
+            reason: "initial FSZ configuration cannot accommodate the requested electron counts",
+        })?;
         let mat = &mut state.slater_matrix;
         let result = calc_m_all_fsz_complex(
             &c.tmp_ele_idx,
@@ -393,7 +546,9 @@ pub fn make_initial_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
             &state.workspace.loc_spn,
             rng,
         )
-        .expect("FSZ configuration generation does not fail");
+        .map_err(|()| CalcMAllError::InputShape {
+            reason: "initial FSZ configuration cannot accommodate the requested electron counts",
+        })?;
         let result = calc_m_all_fsz_real(
             &c.tmp_ele_idx,
             &c.tmp_ele_spn,

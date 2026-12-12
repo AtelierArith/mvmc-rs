@@ -15,7 +15,12 @@
 | $\psi(x)=\langle x\vert\psi\rangle$ | 試行状態の振幅 | `ip`, `logIp` |
 | $\alpha_k$ | $k$ 番目の変分パラメータ(複素数) | `Para[k]` |
 
-`Ne` は `modpara.def` から、直接(`Nelec`/`Nelectron`)読み込まれるか、`Ncond` から導出されます。`Ncond` が与えられた場合、$N_e=(N_{\rm locspin}+N_{\rm cond})/2$ であり、`Ncond` は偶数でなければなりません(`readdef.c`, *CalcNCond*, 589-595 行。Rust は `crates/mvmc-expert-parsers/src/lib.rs:305-312`)。局在スピンは電子として数えられます。ハイゼンベルク模型では `NLocSpin = Nsite`, `Ncond = 0` となります。
+`modpara.def` の `Ne`（別名 `Nelectron`）は電子対の数です。
+`Ncond` を指定すると、局在スピンも電子として数え、
+$N_e=(N_{\rm locspin}+N_{\rm cond})/2$ を用います。
+mVMC v1.5.0 の `CalcNCond` はこの和が偶数であることを要求します。
+例えば近藤模型で局在スピンが3個、伝導電子が3個なら $N_e=3$ です。
+ハイゼンベルク模型では `NLocSpin = Nsite`、`Ncond = 0` です。
 
 配置 $x$ は基底状態
 

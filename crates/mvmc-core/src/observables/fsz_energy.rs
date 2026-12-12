@@ -121,6 +121,16 @@ pub(super) fn native_energy<const REAL: bool, const TIMED: bool>(
             e += term.value * g;
         }
     }
+    super::NodalContext {
+        data,
+        state,
+        ele_idx: idx,
+        ele_cfg: cfg,
+        ele_num: num,
+        ele_proj_cnt: cnt,
+        ip,
+    }
+    .add_n_body_energy(&mut e, Some(spins));
     timer.stop(72);
     // The serial C body adds its private accumulator to a zero reduction sum.
     Complex64::new(0.0, 0.0) + e

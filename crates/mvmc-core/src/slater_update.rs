@@ -131,6 +131,9 @@ pub fn update_slater_elm(data: &mut ExpertModeData, state: &mut VmcOptimizationS
 /// Direct callers must first use `state.validate_declared_mode(data)`.
 pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizationState) {
     data.ensure_orbital_idx_matrix();
+    if data.backflow.is_some() {
+        return;
+    }
     let n_site = data.modpara.nsite.max(0) as usize;
     if n_site == 0 {
         return;

@@ -63,3 +63,32 @@ rows of the existing `scenarios.tsv` format, and run
 `uv run --no-project python c_toolbox/physcal_native/generate.py --vmc <vmc.out> --vmc-dump <probe-vmc.out> --mvmc-commit <C-commit> --out <output>`.
 The generator records executable and selected source hashes. Rust tests consume
 only the checked-in fixture and never execute C.
+
+## C v1.5.0 input verification for #809
+
+The real kernels of C 1.4.0 ignored the imaginary part of each coupling.
+C v1.5.0 rejects these inputs with real orbitals. Both Rust regressions
+now run temporary copies prepared by `tests/support/lanczos_interall.rs`.
+Only the real and nodal cases set column 10 of every InterAll row to zero.
+The two nodal cases also set `NLanczosSupportMode 1` to report the support
+mismatch as a warning. The historical inputs, complex cases and expected
+records remain unchanged.
+
+To reproduce the verification, build both C v1.5.0 executables as described
+in [the BackFlow fixture](../backflow_805/README.md) at the same pinned revision,
+`fbe4d1daeb152874e498d52a53259f3c6c0b290c`. Run each binary from a fresh copy of
+each real or nodal input directory after applying the edits above, with its
+`zqp_opt.dat` in the parent directory and an empty `output` directory.
+
+```sh
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$VMC" namelist.def ../zqp_opt.dat
+```
+
+On Linux x86_64 with GCC 13.3.0 and OpenBLAS 0.3.26, the unmodified
+executable (SHA-256 `fb33acf6c0bfadb6a5f4145a29307149d7313d029dd5a14955d1ac25ba0a5558`)
+and the probe (`31addcf8d4c5ca1abda9a143ae9e495888b1e684825e3ea1a33a9b255571260f`)
+produced the same physical outputs. All four probe state dumps matched
+the original fixtures byte for byte. Relative to the stored C 1.4.0
+values the largest absolute changes were 8.42e-12 in `zvo_ls_out`,
+3.98e-13 in `zvo_ls_qqqq` and less than 7e-15 elsewhere, within the existing
+comparison bounds. Both nodal output sets were unchanged.

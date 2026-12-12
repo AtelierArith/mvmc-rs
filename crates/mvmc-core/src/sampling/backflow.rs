@@ -1,8 +1,9 @@
-//! Normal-orbital BackFlow sampler (C 1.5.0 backflow_vmc.c).
+//! BackFlow sampler (C 1.5.0 backflow_vmc.c).
 //! A proposal changes the pairing of unmoved electrons too. Evaluate the
 //! occupied matrix on the proposed configuration before committing any part.
 use super::candidate::{
-    get_update_type, make_candidate_exchange, make_candidate_hopping, UpdateType,
+    get_update_type, make_candidate_exchange, make_candidate_hopping, make_candidate_hopping_fsz,
+    make_candidate_local_spin_flip_conduction, UpdateType,
 };
 use super::driver::{trace, SampleStats};
 use super::initial::make_initial_sample;
@@ -39,6 +40,15 @@ pub(crate) fn sample(
     let mut cfg = c.tmp_ele_cfg.clone();
     let mut num = c.tmp_ele_num.clone();
     let mut proj = c.tmp_ele_proj_cnt.clone();
+    let fsz = data.i_flg_orbital_general != 0;
+    let mut spins = c.tmp_ele_spn.clone();
+    let checked_overlap = |idx: &[i64], num: &[i64], spins: &[i64]| {
+        if fsz {
+            crate::backflow::fsz::evaluate(data, idx, num, spins, true, None)
+        } else {
+            crate::backflow::occupied_overlap(data, idx, num, state.all_complex, true)
+        }
+    };
     let mut attempts = 0;
     let mut old = loop {
         if !burn {
@@ -46,11 +56,16 @@ pub(crate) fn sample(
                 return Err("BackFlow initialization failed after 100 attempts".into());
             }
             attempts += 1;
-            make_initial_sample(&mut idx, &mut cfg, &mut num, &mut proj, data, loc, rng)
-                .map_err(|_| "BackFlow electron placement failed")?;
+            if fsz {
+                super::initial::generate_initial_fsz_configuration(
+                    &mut idx, &mut cfg, &mut num, &mut proj, &mut spins, data, loc, rng,
+                )
+            } else {
+                make_initial_sample(&mut idx, &mut cfg, &mut num, &mut proj, data, loc, rng)
+            }
+            .map_err(|_| "BackFlow electron placement failed")?;
         }
-        if let Ok(z) = crate::backflow::occupied_overlap(data, &idx, &num, state.all_complex, true)
-        {
+        if let Ok(z) = checked_overlap(&idx, &num, &spins) {
             let log = z.norm().ln();
             if log.is_finite() {
                 break log;
@@ -69,7 +84,33 @@ pub(crate) fn sample(
     c.counter.fill(0);
     for step in 0..steps {
         for _ in 0..shape.n_in_step {
-            let (counter, mi, ri, rj, spin, second) =
+            let (counter, mi, ri, rj, spin, to, second) = if fsz {
+                let sz = data.modpara.two_sz;
+                if sz != -1 || trace::draw_real2(rng) < 0.5 {
+                    c.counter[0] += 1;
+                    let h =
+                        make_candidate_hopping_fsz(&idx, &cfg, &spins, loc, ns, 2 * ne, sz, rng);
+                    if h.reject {
+                        continue;
+                    }
+                    (0, h.mi, h.ri, h.rj, h.spin, h.spin_to, None)
+                } else {
+                    c.counter[4] += 1;
+                    let h = make_candidate_local_spin_flip_conduction(
+                        &idx,
+                        &cfg,
+                        &spins,
+                        loc,
+                        ns,
+                        2 * ne,
+                        rng,
+                    );
+                    if h.reject {
+                        continue;
+                    }
+                    (4, h.mi, h.ri, h.rj, h.spin, h.spin_to, None)
+                }
+            } else {
                 match get_update_type(data.modpara.nex_update_path, 0, 0, rng) {
                     UpdateType::Hopping => {
                         c.counter[0] += 1;
@@ -77,7 +118,7 @@ pub(crate) fn sample(
                         if h.reject {
                             continue;
                         }
-                        (0, h.mi, h.ri, h.rj, h.spin, None)
+                        (0, h.mi, h.ri, h.rj, h.spin, h.spin, None)
                     }
                     UpdateType::Exchange => {
                         c.counter[2] += 1;
@@ -85,10 +126,19 @@ pub(crate) fn sample(
                         if h.reject {
                             continue;
                         }
-                        (2, h.mi, h.ri, h.rj, h.spin, Some((h.mj, h.spin_other)))
+                        (
+                            2,
+                            h.mi,
+                            h.ri,
+                            h.rj,
+                            h.spin,
+                            h.spin,
+                            Some((h.mj, h.spin_other)),
+                        )
                     }
                     _ => return Err("invalid BackFlow update path".into()),
-                };
+                }
+            };
             let (pi, pc, pn, pp) = (
                 &mut c.tmp_ele_idx,
                 &mut c.tmp_ele_cfg,
@@ -98,12 +148,24 @@ pub(crate) fn sample(
             pi.copy_from_slice(&idx);
             pc.copy_from_slice(&cfg);
             pn.copy_from_slice(&num);
-            update_ele_config(mi, ri, rj, spin, pi, pc, pn, ns, ne);
+            let ps = &mut c.tmp_ele_spn;
+            if fsz {
+                ps.copy_from_slice(&spins);
+                super::driver::update_ele_config_fsz(mi, ri, rj, spin, to, pi, pc, pn, ps, ns);
+            } else {
+                update_ele_config(mi, ri, rj, spin, pi, pc, pn, ns, ne);
+            }
             if let Some((mj, t)) = second {
                 update_ele_config(mj, rj, ri, t, pi, pc, pn, ns, ne);
             }
             make_proj_cnt(pp, pn, data);
-            let new = overlap(data, pi, pn, state.all_complex).norm().ln();
+            let new = if fsz {
+                crate::backflow::fsz::overlap(data, pi, pn, ps)
+            } else {
+                overlap(data, pi, pn, state.all_complex)
+            }
+            .norm()
+            .ln();
             let delta = log_proj_ratio(pp, &proj, data);
             // BFLogAcceptance consumes a draw even for a node.
             let u = trace::draw_real2(rng);
@@ -113,9 +175,10 @@ pub(crate) fn sample(
             if new.is_finite() && u.ln() < (2.0 * (delta + (new - old))).min(0.0) {
                 // A nonzero projected sum can conceal a singular component.
                 // Only commit after all sector inverses have been prepared.
-                crate::backflow::occupied_overlap(data, pi, pn, state.all_complex, true).map_err(
-                    |err| format!("BackFlow accepted proposal factorization failed: {err:?}"),
-                )?;
+                checked_overlap(pi, pn, ps).map_err(|err| {
+                    format!("BackFlow accepted proposal factorization failed: {err:?}")
+                })?;
+                std::mem::swap(&mut spins, ps);
                 std::mem::swap(&mut idx, pi);
                 std::mem::swap(&mut cfg, pc);
                 std::mem::swap(&mut num, pn);
@@ -130,19 +193,23 @@ pub(crate) fn sample(
                 c.sampled_log_weight[s] =
                     2.0 * (super::projection::log_proj_val(&proj, data) + old);
             }
+            if fsz {
+                c.ele_spn_slice_mut(s).copy_from_slice(&spins);
+            }
             c.ele_idx_slice_mut(s).copy_from_slice(&idx);
             c.ele_cfg_slice_mut(s).copy_from_slice(&cfg);
             c.ele_num_slice_mut(s).copy_from_slice(&num);
             c.ele_proj_cnt_slice_mut(s).copy_from_slice(&proj);
         }
     }
+    c.tmp_ele_spn = spins;
     c.tmp_ele_idx = idx;
     c.tmp_ele_cfg = cfg;
     c.tmp_ele_num = num;
     c.tmp_ele_proj_cnt = proj;
     c.save_burn();
     c.counter[9] = 1;
-    let accepted = (c.counter[1] + c.counter[3]) as usize;
+    let accepted = (c.counter[1] + c.counter[3] + c.counter[5]) as usize;
     trace::checkpoint(state, rng);
     Ok(SampleStats {
         accepted,

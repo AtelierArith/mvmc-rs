@@ -1,5 +1,5 @@
-//! F039/F041 Transfer boundary; C 1.4.0 readdef.c 2304-2332 (unchanged from 1.3.0), SHA256
-//! 9e1f2c635bffb2acdf3210613ab7330c5b28967fae928b303f3b151dfa1b7ef3.
+//! F039/F041 Transfer boundary, C 1.5.0 readdef.c 3955-3990, SHA256
+//! 13d6c20d98613d6d6ee9177e06cfa759fa3013b437d5090b668ce5b2ad6f81e6.
 //! Independent literals only: no toolbox/reference program is read or invoked.
 
 use std::fs;
@@ -68,14 +68,17 @@ fn transfer_definition_reads_c_hexadecimal_coefficients_not_zero_fallbacks() {
 }
 
 #[test]
-fn transfer_zero_count_ignores_body_and_positive_count_is_exact() {
+fn transfer_requires_exact_row_count_including_zero() {
     let fixture = Fixture::new();
-    assert!(
-        parse_trans_definition(fixture.write(0, "not a record\n"), 2)
-            .unwrap()
-            .is_empty()
-    );
-    for (count, body) in [(2, "0 0 1 0 1 0\n"), (1, "0 0 1 0 1 0\n1 0 0 0 1 0\n")] {
+    assert!(parse_trans_definition(fixture.write(0, ""), 2)
+        .unwrap()
+        .is_empty());
+    for (count, body) in [
+        (0, "not a record\n"),
+        (0, "\n"),
+        (2, "0 0 1 0 1 0\n"),
+        (1, "0 0 1 0 1 0\n1 0 0 0 1 0\n"),
+    ] {
         assert_eq!(
             parse_trans_definition(fixture.write(count, body), 2)
                 .unwrap_err()
@@ -104,23 +107,16 @@ fn transfer_consumed_invalid_row_cannot_publish_partial_payload() {
 }
 
 #[test]
-fn native_five_field_rows_retain_initialized_or_previous_imaginary_value() {
-    // Native dImValue is initialized once at1977, outside the fgets loop;
-    // sscanf1979-1981 leaves it unchanged after five successful conversions.
+fn missing_imaginary_column_fails_on_first_or_later_row() {
     let fixture = Fixture::new();
-    let path = fixture.write(
-        4,
-        "0 0 1 0 1.25\n1 0 0 0 -0.75 -0.5\n0 1 1 1 0.125\n1 1 0 1 0x1p-1\n",
-    );
-    let terms = parse_trans_definition(path, 2).unwrap();
-    assert_eq!(terms.len(), 4);
-    for (term, expected) in terms.iter().zip([
-        Complex64::new(1.25, 0.0),
-        Complex64::new(-0.75, -0.5),
-        Complex64::new(0.125, -0.5),
-        Complex64::new(0.5, -0.5),
-    ]) {
-        assert_eq!(term.value, expected);
+    for (count, body) in [
+        (1, "0 0 1 0 1.25\n"),
+        (2, "1 0 0 0 -0.75 -0.5\n0 1 1 1 0.125\n"),
+    ] {
+        let error = parse_trans_definition(fixture.write(count, body), 2).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(&format!("malformed data row {count}")));
     }
 }
 
@@ -155,11 +151,9 @@ fn public_loader_missing_transfer_is_required_not_an_incomplete_success() {
 }
 
 #[test]
-fn transfer_zero_count_short_header_is_defined_body_ignore_not_stale_data() {
-    // C ReadBuffInt118-124 reads the count from line2. The later five fgets
-    // calls874 ignore EOF; GetTransferInfo1978 returns before using the buffer
-    // when count0. Thus no five-line completeness check is native authority
-    // for this zero-count case; no uninitialized or stale field is observed.
+fn transfer_zero_count_accepts_short_header_at_eof() {
+    // ReadBuffInt needs two lines. The subsequent five header skips ignore
+    // EOF, and CheckDefinitionEnd observes no extra bytes for this case.
     let fixture = Fixture::new();
     let path = fixture.0.join("trans.def");
     fs::write(&path, "===\nNTransfer 0\n").unwrap();

@@ -19,7 +19,7 @@ otherwise generate Expert-mode files with the C tools, or use the committed exam
 
 Each non-comment line is `Keyword filename`; keywords may appear in any order, lines starting
 with `#` are skipped, and keyword matching is ASCII case-insensitive (`CheckWords`).
-Rust extends the C 1.4.0 keyword list `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) with `NBodyG` and `NBodyInterAll` from 1.5.0.
+Rust extends the C 1.4.0 keyword list `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) with `InUpdateWeight`, `NBodyG` and `NBodyInterAll` from 1.5.0.
 
 ```text
 ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow DH2 DH4
@@ -27,7 +27,7 @@ ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller
 Orbital OrbitalAntiParallel OrbitalParallel OrbitalGeneral TransSym
 InGutzwiller InJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
 InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
-OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange
+OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange InUpdateWeight
 ```
 
 The Rust parser (`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:320`) uses the same
@@ -65,12 +65,13 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | Key | Meaning | C default | Rust default |
 |-----|---------|-----------|--------------|
 | `CDataFileHead`, `CParaFileHead` | prefix of data (`zvo`) / parameter (`zqp`) output files | – (required line) | `zvo`, `zqp` |
+| `OutputDir` | Output path relative to the namelist or absolute, without whitespace. `--out-dir` takes precedence. | `output` | `output` |
 | `NVMCCalMode` | 0: optimize, 1: physical quantities (the CLI requires it to agree with `--physcal`, [8.1](08-running.md#selecting-the-calculation)) | 0 | 0 |
 | `NLanczosMode` | 0 none, 1 energy, 2 energy + Green functions (PhysCal only) | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | numbering of output files; number of PhysCal samples | 0, 1 | 0, 1 |
-| `Nsite` | sites | 16 | 0 |
-| C: `Nelectron` or `Ne`; Rust: `NElec` or `Nelec` | electrons per spin ($N_e$). **The two spellings are disjoint**: Rust silently ignores `Nelectron`/`Ne` (observed: $N_e=0$, then a late, unrelated error); C does not read `NElec`/`Nelec`. Prefer `Ncond`, which both read | 8 | 0 |
-| `Ncond` | conduction electrons; if set, $N_e=(N_{\rm locspin}+N_{\rm cond})/2$ | -1 | -1 |
+| `Nsite` | sites | 16 | 16 |
+| `Nelectron` or `Ne` | number of electron pairs, at least 1 | 8 | 8 |
+| `Ncond` | conduction electrons, at most `2*(Nsite-NLocalSpin)`. When set, `NLocalSpin + Ncond` must be even and half the sum determines `Ne`. | -1 | -1 |
 | `2Sz` | $2S_z$; -1 means "not fixed" (requires general orbitals) | -1 | -1 |
 | `NSPGaussLeg`, `NSPStot` | spin projection mesh and $S$ | 1, 0 | 1, 0 |
 | `NMPTrans` | $\lvert N_{\rm MP}\rvert$ translations; negative = anti-periodic; **must be nonzero** (1 = none) | 0 | 0 |
@@ -78,7 +79,7 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `DSROptRedCut`, `DSROptStaDel`, `DSROptStepDt` | SR cutoff, diagonal shift, time step | 0.001, 0.02, 0.02 | 1e-6, 0.0, 0.01 |
 | `NSRCG`, `DSROptCGTol`, `NSROptCGMaxIter` | CG switch, tolerance, max. iterations | 0, 1e-10, 0 | 0, 1e-10, 0 |
 | `NStore` | store per-sample $O$ (0/1) | 1 | 1 |
-| `NVMCWarmUp`, `NVMCInterval`, `NVMCSample` | burn-in, interval, samples | 10, 1, 10 | 1000, 1, 10000 |
+| `NVMCWarmUp`, `NVMCInterval`, `NVMCSample` | burn-in, interval, samples. Interval and sample count must be positive integers | 10, 1, 10 | 1000, 1, 10000 |
 | `NExUpdatePath` | 0 hop, 1 hop+exchange, 2 exchange (spin), 3 Kondo | 0 | 1 |
 | `RndSeed` | SFMT seed; the seed of rank/group $g$ is `RndSeed + g`; negative = clock | 11272 | 11272 |
 | `NSplitSize` | MPI group width ([8.4](08-running.md#84-mpi-and-grouped-execution)) | 1 | 1 |
@@ -119,6 +120,9 @@ Notes:
 
 - Spin indices are 0 (up) and 1 (down). Site indices start at 0. Parameter indices in the `idx optflag` tables
   start at 0 and must cover $0\ldots N-1$.
+- C 1.5.0 requires six fields per `Trans` row and ten per `InterAll` row. Supply both real and imaginary
+  parts of the coefficient, writing `0` for the imaginary part of a real coefficient. The number of data rows
+  must equal the header count, including when it is zero. Blank and comment-only rows are invalid.
 - `Trans`, `Hund`, `Exchange`, `CoulombInter`, `CoulombIntra` and `PairHop` are parsed by the typed loaders in
   `crates/mvmc-expert-parsers/src/parsers/` (`coulomb.rs`, `hund.rs`, `exchange.rs`, `pairhop.rs`, `trans.rs`); the C
   readers are `GetTransferInfo` (`readdef.c:2304`), `ReadPairHopValue` (`readdef.c:2369`), `ReadPairDValue`
@@ -131,13 +135,30 @@ Notes:
 
 ### Variable-order correlations and interactions (C 1.5.0)
 
-`NBodyG` and `NBodyInterAll` support normal orbitals on CPU. Put `NNBodyG` or `NNBodyInterAll` followed by the term count on line 2 of a five-line header. Write one term per line. Empty lines and whole-line `#` comments are ignored.
+`NBodyG` and `NBodyInterAll` support normal and general orbitals on CPU. Put `NNBodyG` or `NNBodyInterAll` followed by the term count on line 2 of a five-line header. Write one term per line. Empty lines and whole-line `#` comments are ignored.
 
-Start each term with a positive order `N`, followed by `N` creation and annihilation pairs `i s j s` in product order. Each pair must conserve spin. For example, `3 0 0 0 0 1 1 1 1 2 0 2 0` measures a product of three site densities. For `NBodyInterAll`, append the real and imaginary parts of the coefficient in that order. `NBodyInterAll` and BackFlow `NBodyG` require complex variational parameters and `NLanczosMode=0`.
+Start each term with a positive order `N`, followed by `N` creation and annihilation pairs `i s j s` in product order. General orbitals allow different spins in a pair. Normal orbitals require equal spins. For example, `3 0 0 0 0 1 1 1 1 2 0 2 0` measures a product of three site densities. For `NBodyInterAll`, append the real and imaginary parts of the coefficient in that order. `NBodyInterAll` and BackFlow `NBodyG` require complex variational parameters and `NLanczosMode=0`.
+
+### Local-spin update weights (C 1.5.0)
+
+For `NExUpdatePath=2`, add `InUpdateWeight updateweight.def` to the namelist.
+Put `NUpdateWeight 3` on line 2 of a five-line header, then add these rows.
+
+```text
+Exchange 2
+LocalSpinFlip 1
+PairSpinFlip 1
+```
+
+This selects the three kernels with probabilities 1/2, 1/4 and 1/4.
+Omitted rows have zero weight. Adjust the row count accordingly.
+Spin flips require `OrbitalGeneral` with `2Sz=-1`. Pair flips also require
+one local spin per site, `Nsite>=2` and `Ncond=0`. Opposite-spin pairs
+are rejected. The time log adds `acc_psf` and `n_psf` for explicit weights.
 
 ### BackFlow inputs (C 1.5.0)
 
-For real or complex normal orbitals on CPU, add both lines to `namelist.def`.
+For real or complex normal and general orbitals on CPU, add both lines to `namelist.def`.
 
 ```text
 BF bf.def
@@ -146,7 +167,9 @@ BFRange rangebf.def
 
 Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`. Disable RBM and OptTrans. In `BFRange`, each site must list itself and all bonds must be mutual. Antiperiodic boundaries (`NMPTrans < 0`) require a fourth column for the seam phase (+1 or −1).
 
-Use `NLanczosMode=0` for optimization and ordinary PhysCal. PhysCal (`NVMCCalMode=1`) also supports `NLanczosMode=1` with diagonal terms and spin-conserving `Trans` only. Omit `PairHop`, `Exchange`, `InterAll`, `NBodyInterAll` and `NBodyG` in this mode.
+General orbitals require `NExUpdatePath=0`, `reweight=0` and `NLanczosMode=0`. Use `2Sz=-1` for spin-changing operators.
+
+For normal orbitals, use `NLanczosMode=0` for optimization and ordinary PhysCal. PhysCal (`NVMCCalMode=1`) also supports `NLanczosMode=1` with diagonal terms and spin-conserving `Trans` only. Omit `PairHop`, `Exchange`, `InterAll`, `NBodyInterAll` and `NBodyG` in this mode.
 
 Both definitions have two consecutive five-line headers. The `BF` file takes `NBackFlowIdx 1` and either `BFCompact 1` or the explicit table of bond pairs. The first coefficient η starts at 1 and the others at zero, consuming no random draws. The imaginary component of η is always fixed. See [BackFlow](../BACKFLOW.md) for examples and limitations.
 
@@ -183,9 +206,9 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 | `TwoBodyGEx` | accepted and ignored | accepted and used in PhysCal |
 | any other `In…` keyword | rejected ("unsupported namelist section") | rejected |
 | `SpinJastrow` | rejected ("projection layout would be wrong") | rejected |
-| `NBodyG` | parsed without measurement | measured for normal orbitals |
-| `NBodyInterAll` | contributes to energy for normal orbitals | same |
-| `BF` and `BFRange` | supply both for normal orbitals on CPU | same |
+| `NBodyG` | parsed without measurement | measured for normal and general orbitals |
+| `NBodyInterAll` | contributes to energy for normal and general orbitals | same |
+| `BF` and `BFRange` | supply both for normal and general orbitals on CPU | same |
 | unknown keywords | rejected | rejected |
 
 Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cli/tests/issue366_physcal_admission.rs` for PhysCal rejection tests.
@@ -200,7 +223,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 | `NSRCG >= 3` (or negative), `NStore = 0` | rejected because C leaves O storage undefined; `NStore != 0` selects plain CG (`NSRCG 2` is DiagScale CG with `NSRCG 1`) |
 | `RescaleSmat 1` without `NSRCG 1` | rejected with the C 1.4.0 error |
 | SR-CG with a negative `DSROptStepDt` | rejected with the C 1.4.0 error (no diagonalization mode for CG) |
-| `reweight 1` | accepted for CPU BackFlow only |
+| `reweight 1` | accepted for normal CPU BackFlow only |
 
 ### Parameter optimization (`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
 
@@ -242,7 +265,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 ### Behaviour of the C program that Rust does not provide
 
-BackFlow with FSZ, `NLanczosMode=2` or the resident GPU backend is unsupported.
+BackFlow with FSZ Lanczos, `NLanczosMode=2` or the resident GPU backend is unsupported.
 
 The C-source rationale for rejecting `SpinJastrow` and grouped CG is in the [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md).
 

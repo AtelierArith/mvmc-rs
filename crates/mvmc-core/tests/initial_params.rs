@@ -81,6 +81,7 @@ fn strict_loader_consumes_unique_parameters_verbatim_and_is_idempotent() {
 fn incomplete_or_non_numeric_records_are_rejected_before_mutation() {
     let tokens: Vec<_> = RECORD.split_whitespace().collect();
     let mut cases = vec![
+        " \t\n".into(),
         tokens[..20].join(" "),
         format!("{RECORD} 0.123"),
         format!("{RECORD} 1 2 3"),

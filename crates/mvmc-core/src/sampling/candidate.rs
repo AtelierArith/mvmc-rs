@@ -21,6 +21,8 @@ pub enum UpdateType {
     Exchange,
     /// FSZ local-spin flip update.
     LocalSpinFlip,
+    /// Flip two distinct equal-spin local moments.
+    PairSpinFlip,
     /// No update.
     None,
 }
@@ -323,12 +325,44 @@ pub fn get_update_type(
     two_sz: i64,
     rng: &mut impl crate::sampling::rng::SamplingRng,
 ) -> UpdateType {
-    let update = get_update_type_inner(n_ex_update_path, i_flg_orbital_general, two_sz, rng);
+    select_update(n_ex_update_path, i_flg_orbital_general, two_sz, None, rng)
+}
+
+pub(super) fn select_update(
+    path: i64,
+    general: i64,
+    two_sz: i64,
+    weights: Option<[f64; 3]>,
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+) -> UpdateType {
+    let update = if let Some(weights) = weights {
+        // C SelectUpdateWeight draws even if only one kernel is enabled.
+        let draw = crate::sampling::driver::trace::draw_real2(rng);
+        let mut cumulative = 0.;
+        let mut selected = UpdateType::None;
+        for (weight, kind) in weights.into_iter().zip([
+            UpdateType::Exchange,
+            UpdateType::LocalSpinFlip,
+            UpdateType::PairSpinFlip,
+        ]) {
+            cumulative += weight;
+            if weight > 0. {
+                selected = kind;
+            }
+            if draw < cumulative {
+                break;
+            }
+        }
+        selected
+    } else {
+        get_update_type_inner(path, general, two_sz, rng)
+    };
     let code = match update {
         UpdateType::Hopping => 0,
         UpdateType::Exchange => 1,
         UpdateType::LocalSpinFlip => 2,
         UpdateType::None => 3,
+        UpdateType::PairSpinFlip => 4,
     };
     crate::sampling::driver::trace::record(0, &[code]);
     update
@@ -720,6 +754,42 @@ fn make_candidate_exchange_fsz_inner(
         rj,
         spin,
         reject: false,
+    }
+}
+
+/// (particle, original site, destination site, original spin, destination spin)
+pub(super) type FszMove = (usize, usize, usize, u8, u8);
+
+pub(super) fn two_fsz_moves(
+    flip: bool,
+    idx: &[i64],
+    cfg: &[i64],
+    num: &[i64],
+    spins: &[i64],
+    n_site: usize,
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+) -> Option<[FszMove; 2]> {
+    if flip {
+        // v1.5.0 vmcmake_fsz.c draws particle labels without replacement.
+        // Validation guarantees one local particle per site.
+        let i = rng_mod(rng, idx.len());
+        let mut j = rng_mod(rng, idx.len());
+        while j == i {
+            j = rng_mod(rng, idx.len());
+        }
+        if spins[i] != spins[j] {
+            return None;
+        }
+        let s = spins[i] as u8;
+        Some([i, j].map(|k| (k, idx[k] as usize, idx[k] as usize, s, 1 - s)))
+    } else {
+        let c = make_candidate_exchange_fsz(idx, cfg, num, spins, n_site, idx.len(), rng);
+        if c.reject {
+            return None;
+        }
+        let t = 1 - c.spin;
+        let j = cfg[c.rj + t as usize * n_site] as usize;
+        Some([(c.mi, c.ri, c.rj, c.spin, c.spin), (j, c.rj, c.ri, t, t)])
     }
 }
 

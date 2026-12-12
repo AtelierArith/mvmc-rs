@@ -217,7 +217,7 @@ Rust skips the step as an exact no-op ([11.3](11-compatibility.md#113-known-diff
 
 After the last step `OutputOptData` writes `zqp_opt.dat`: for each of $\langle H\rangle$, $\langle H^2\rangle$ and every parameter the window
 mean (real, imaginary) and the sample standard deviation $\sqrt{\sum|x_s-\bar x|^2/(n-1)}$ (three numbers per quantity); then one file per parameter block with the window means
-only. If `NSROptItrSmp = 1` only the last values are written, as (value, 0) pairs, and no per-block files. The optimized parameters in `zqp_opt.dat` are
+only. If `NSROptItrSmp = 1` only the last values are written, as (real, imaginary, 0) triples, and no per-block files. The optimized parameters in `zqp_opt.dat` are
 the input of a later PhysCal run ([chapter 6](06-theory-observables-lanczos.md), [8.2](08-running.md#82-physical-quantities-with-fixed-parameters)).
 
 > **Implementation**
@@ -229,4 +229,4 @@ the input of a later PhysCal run ([chapter 6](06-theory-observables-lanczos.md),
 > - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:616`
-> - Parity: the window is `step >= NSROptItrStep - NSROptItrSmp`; Rust rejects `NSROptItrSmp > NSROptItrStep` up front ("nsteps must be >= nsmp; C leaves oversized-window rows unwritten", `validate_optimization_window`, `run.rs:1638`). The standard-deviation formula is `sqrt(var/(n-1))` of `creal(data*conj(data))` in both. The `--nsteps`/`--nsmp` command-line overrides change `NSROptItrStep`/`NSROptItrSmp` for the window.
+> - Parity: the window is `step >= NSROptItrStep - NSROptItrSmp`; Rust rejects `NSROptItrSmp > NSROptItrStep` up front ("nsteps must be >= nsmp", `validate_optimization_window`, `run.rs:1638`). The standard-deviation formula is `sqrt(var/(n-1))` of `creal(data*conj(data))` in both. The `--nsteps`/`--nsmp` command-line overrides change `NSROptItrStep`/`NSROptItrSmp` for the window.

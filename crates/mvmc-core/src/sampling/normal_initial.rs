@@ -67,7 +67,12 @@ pub(crate) fn preflight_normal_sampler(
             || config.tmp_ele_cfg.len() != site2
             || config.tmp_ele_num.len() != site2
             || config.tmp_ele_proj_cnt.len() != data.projection_layout().n_proj
-            || !config.tmp_ele_spn.is_empty()
+            || config.tmp_ele_spn.len()
+                != if data.backflow.is_some() && data.i_flg_orbital_general != 0 {
+                    size
+                } else {
+                    0
+                }
             || loc_spn.len() != n_site
             || loc_spn.iter().any(|&value| value != 0 && value != 1)
             || loc_spn.iter().filter(|&&value| value == 1).count() > size
