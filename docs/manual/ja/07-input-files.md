@@ -113,7 +113,7 @@ TransSym qptransidx.def
 ## 7.4 初期パラメータ値
 
 初期値は 3 つの供給源から、この順序で適用されます(C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`。
-Rust: `crates/mvmc-core/src/run.rs:1760` に記された "init → initial.def → In\*.def → sync" の順序)。
+Rust: `crates/mvmc-core/src/run.rs:1761` に記された "init → initial.def → In\*.def → sync" の順序)。
 
 1. 最適化される RBM および Slater パラメータの**ランダム初期化**([3.7](03-theory-wavefunction.md#37-初期値と同期))。
 2. `zqp_opt.dat` の形式の**初期パラメータファイル**(6 個の浮動小数点数のヘッダと、パラメータあたり 3 個の浮動小数点数。最後の完全なレコードが優先されます)。C はこれをドライバの 2 番目の位置引数として渡します

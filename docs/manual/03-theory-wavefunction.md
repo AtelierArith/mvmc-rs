@@ -65,8 +65,8 @@ the identity: $[1,\ \text{proj}\ (2N_{\rm proj}),\ \text{RBM}\ (2N_{\rm RBM}),\ 
 > **Implementation**
 > - C: `ReadInputParameters` — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
 > - Rust: `projection_layout` — `crates/mvmc-expert-parsers/src/types.rs:1317`
-> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2225`
-> - Parity: Rust reserves the *declared* widths for each block even when the definition file lists fewer rows (the "sparse projection" rule, `ProjectionLayout` docs). The FSZ main-calculation places the Slater derivatives immediately after the projection block (no RBM slot), the normal path reserves all RBM slots first (`run.rs:2715-2735`).
+> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2226`
+> - Parity: Rust reserves the *declared* widths for each block even when the definition file lists fewer rows (the "sparse projection" rule, `ProjectionLayout` docs). The FSZ main-calculation places the Slater derivatives immediately after the projection block (no RBM slot), the normal path reserves all RBM slots first (`run.rs:2716-2736`).
 
 ## 3.2 The Pfaffian pair-product part
 
@@ -166,7 +166,7 @@ where each flag is the `ComplexType` header value of the corresponding index
 file (`readdef.c:766-767`), and all-zero selects the real kernels. The RBM
 files do not contribute to this sum. C 1.4.0 also adds `iComplexFlgSpinJastrow`; the
 SpinJastrow file is not ported (it is rejected), so that term is always 0 in Rust. Rust mirrors this with
-`get_all_complex_flag` (`crates/mvmc-core/src/run.rs:2024`) and
+`get_all_complex_flag` (`crates/mvmc-core/src/run.rs:2025`) and
 `all_complex_flag` (`crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`), which
 take the same header declarations; an imaginary value loaded from an
 `In*` file does not change the mode, and a loaded declaration that is modified
@@ -179,7 +179,7 @@ real and imaginary parts are $2N_{\rm para}$ independent real variables
 
 > **Implementation**
 > - C: `ReadInputParameters` (sets `AllComplexFlag`) — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
-> - Rust: `get_all_complex_flag` — `crates/mvmc-core/src/run.rs:2024`
+> - Rust: `get_all_complex_flag` — `crates/mvmc-core/src/run.rs:2025`
 > - Rust: `all_complex_flag` — `crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`
 > - Parity: real-mode runs hold `SlaterElm_real`/`InvM_real`/`PfM_real` copies in C; Rust keeps real buffers (`pf_m_real`, `sr_opt_oo_real`, ...) and a complex shadow where the shared code needs it.
 
