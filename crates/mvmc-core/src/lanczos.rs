@@ -2,6 +2,7 @@
 
 pub(crate) mod guide;
 pub(crate) mod second;
+pub(crate) mod stabilized;
 pub mod support;
 
 use num_complex::Complex64;

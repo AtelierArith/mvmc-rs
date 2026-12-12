@@ -972,6 +972,10 @@ pub struct ExpertModeData {
 
     /// Transfer (hopping) terms.
     pub transfer_terms: Vec<TransferTerm>,
+    /// Independent operator for the first stabilized Lanczos step.
+    pub ls_transfer_terms: Vec<TransferTerm>,
+    /// Ordered CACA terms of the independent Lanczos operator.
+    pub ls_inter_all_terms: Vec<InterAllTerm>,
     /// On-site Coulomb terms.
     pub coulomb_intra_terms: Vec<CoulombIntraTerm>,
     /// Inter-site Coulomb terms.
@@ -1141,6 +1145,8 @@ impl Default for ExpertModeData {
             namelist: Default::default(),
             input_errors: Default::default(),
             transfer_terms: Default::default(),
+            ls_transfer_terms: Vec::new(),
+            ls_inter_all_terms: Vec::new(),
             coulomb_intra_terms: Default::default(),
             coulomb_inter_terms: Default::default(),
             hund_terms: Default::default(),
@@ -1209,6 +1215,15 @@ impl Default for ExpertModeData {
 }
 
 impl ExpertModeData {
+    /// An explicit, even empty, H-prime file selects the independent estimator.
+    pub fn independent_lanczos(&self) -> bool {
+        !self.ls_transfer_terms.is_empty()
+            || !self.ls_inter_all_terms.is_empty()
+            || self
+                .namelist
+                .iter()
+                .any(|(k, _)| matches!(k.as_str(), "LsTrans" | "LsInterAll"))
+    }
     /// Stable-deduplicate OneBodyG when TwoBodyGEx enables C's indirect reader,
     /// append missing constituents in TwoBodyGEx order, and retain
     /// references into the resulting canonical one-body list.

@@ -49,3 +49,4 @@ mvmc-expert-parsers = { workspace = true }
 default = ["faer-pfaffian"]
 faer-pfaffian = ["mvmc-core/faer-pfaffian"]
 mpi = ["mvmc-core/mpi"]
+gc-refinement = ["mvmc-core/gc-refinement"]

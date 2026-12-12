@@ -178,6 +178,10 @@ pub(crate) fn validate(data: &ExpertModeData) -> Result<(), String> {
             || p.lanczos_estimator_mode != 1
             || p.vmc_calc_mode != 1
             || p.reweight != 0
+            || data
+                .namelist
+                .iter()
+                .any(|(k, _)| matches!(k.as_str(), "LsTrans" | "LsInterAll" | "Twist"))
             || !data.green_one_terms.is_empty()
             || !data.green_two_terms.is_empty()
             || !data.green_two_ex_terms.is_empty()

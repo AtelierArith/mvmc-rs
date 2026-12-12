@@ -94,12 +94,8 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
             p.lanczos_mode
         ));
     }
-    if p.lanczos_estimator_mode != 0 {
-        return Err(
-            "NLanczosEstimatorMode = 1 is not supported: the develop stabilized estimator is \
-             not ported; use NLanczosEstimatorMode 0"
-                .into(),
-        );
+    if p.lanczos_estimator_mode == 1 && p.lanczos_mode > 1 {
+        return Err("NLanczosEstimatorMode=1 requires NLanczosMode=1".into());
     }
     if p.lanczos_guide_eps > 0.0 && (backflow || p.reweight != 0) {
         return Err("DLanczosGuideEps > 0 does not support BackFlow or reweight".into());
@@ -279,6 +275,8 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             | "NBodyInterAll"
             | "PairHop"
             | "InterAll"
+            | "LsTrans"
+            | "LsInterAll"
             | "DH2"
             | "DoublonHolon2Site"
             | "InDH2"
@@ -402,6 +400,9 @@ fn validate_hamiltonian_mode(data: &ExpertModeData) -> Result<(), String> {
 
 /// Validate parameter-optimization entry points before initialization or IO.
 pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
+    if data.independent_lanczos() {
+        return Err("LsTrans and LsInterAll require PhysCal".into());
+    }
     crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
     validate_modpara(p, data.backflow.is_some())?;
@@ -529,7 +530,44 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
     if p.lanczos_guide_eps > 0.0 && (complex || data.i_flg_orbital_general != 0 || has_rbm(data)) {
         return Err("DLanczosGuideEps > 0 requires real normal orbitals without RBM".into());
     }
-    if p.lanczos_step == 2 {
+    let stabilized = p.lanczos_mode == 1 && p.lanczos_estimator_mode == 1;
+    if stabilized && !data.green_two_ex_terms.is_empty() {
+        return Err("stabilized Lanczos excludes TwoBodyGEx".into());
+    }
+    if data.independent_lanczos() {
+        if !stabilized
+            || p.lanczos_step != 1
+            || p.vmc_calc_mode != 1
+            || complex
+            || p.grand_canonical
+            || data.i_flg_orbital_general != 0
+            || data.backflow.is_some()
+            || has_rbm(data)
+            || p.reweight != 0
+            || p.nex_update_path != 0
+            || !data.coulomb_intra_terms.is_empty()
+            || !data.coulomb_inter_terms.is_empty()
+            || !data.hund_terms.is_empty()
+            || !data.exchange_terms.is_empty()
+            || !data.pair_hop_terms.is_empty()
+            || !data.green_one_terms.is_empty()
+            || !data.green_two_terms.is_empty()
+            || !data.n_body_g.is_empty()
+            || !data.n_body_inter_all.is_empty()
+            || (data.transfer_terms.is_empty() && data.inter_all_terms.is_empty())
+            || (data.ls_transfer_terms.is_empty() && data.ls_inter_all_terms.is_empty())
+            || data
+                .ls_transfer_terms
+                .iter()
+                .any(|t| t.spin1 != t.spin2 || t.value.im != 0. || !t.value.is_finite())
+            || data
+                .ls_inter_all_terms
+                .iter()
+                .any(|t| t.value.im != 0. || !t.value.is_finite())
+        {
+            return Err("LsTrans/LsInterAll require first-step stabilized real PhysCal with nonempty spin-conserving Trans/InterAll operators and no Green functions".into());
+        }
+    } else if p.lanczos_step == 2 || (stabilized && !p.grand_canonical) {
         validate_lanczos2_model(data)?;
     }
     validate_namelist_sections(data)?;
@@ -810,16 +848,19 @@ mod lanczos_scope_tests {
 
     /// The near-zero guide and stabilized estimator are separate switches.
     #[test]
-    fn first_step_accepts_the_guide_but_rejects_the_stabilized_estimator() {
+    fn first_step_accepts_separate_guide_and_stabilized_estimator() {
         assert!(validate_supported_modpara(&modpara()).is_ok());
         let mut p = modpara();
         p.lanczos_support_mode = 1;
         assert!(validate_supported_modpara(&p).is_ok());
         let mut p = modpara();
         p.lanczos_estimator_mode = 1;
+        p.lanczos_mode = 1;
+        validate_supported_modpara(&p).unwrap();
+        p.lanczos_mode = 2;
         let error = validate_supported_modpara(&p).unwrap_err();
         assert!(
-            error.contains("NLanczosEstimatorMode = 1 is not supported"),
+            error.contains("NLanczosEstimatorMode=1 requires"),
             "{error}"
         );
         let mut p = modpara();

@@ -172,6 +172,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "PairHop"
                     | "LocSpin"
                     | "Trans"
+                    | "LsTrans"
+                    | "LsInterAll"
                     | "InterAll"
                     | "InUpdateWeight"
                     | "TransSym"
@@ -366,6 +368,8 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "ModPara",
     "LocSpin",
     "Trans",
+    "LsTrans",
+    "LsInterAll",
     "CoulombIntra",
     "CoulombInter",
     "Hund",
@@ -538,6 +542,13 @@ fn parse_file_by_type(
             let definition = locspin::parse_locspin_definition(path, data.modpara.nsite)?;
             data.modpara.nlocspin = definition.nlocal_spin;
             data.locspin_terms = definition.terms;
+        }
+        "LsTrans" => {
+            data.ls_transfer_terms =
+                parsers::trans::parse_trans_definition(path, data.modpara.nsite)?;
+        }
+        "LsInterAll" => {
+            data.ls_inter_all_terms = interall::parse_interall_def(path, data.modpara.nsite, 0)?;
         }
         "Trans" => {
             load_hamiltonian_definition(data, HamiltonianDefinitionKind::Transfer, path)?;

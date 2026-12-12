@@ -70,7 +70,7 @@ fn sample_real_c_order<const TIMED: bool>(
 mod mpi_runtime_tests;
 
 // Every rank must reach this boundary even when its local operation failed.
-fn collective_result<T, R: Reducer + ?Sized>(
+pub(crate) fn collective_result<T, R: Reducer + ?Sized>(
     result: Result<T, String>,
     reducer: &R,
     operation: &str,
@@ -838,6 +838,10 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 {
                     io_error.get_or_insert(error.to_string());
                 }
+            }
+            if data.modpara.lanczos_mode == 1 && data.modpara.lanczos_estimator_mode == 1 {
+                crate::lanczos::stabilized::run(data, state, sample, output_dir, reducer)?;
+                continue;
             }
             timer.start(3);
             let sample_result = if data.modpara.grand_canonical {

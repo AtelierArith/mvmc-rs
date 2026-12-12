@@ -1,0 +1,440 @@
+//! Even-parity Fock proposals and number statistics for the stabilized
+//! first-step estimator (mVMC 1.5.0 gc_krylov_proposal.c, vmcmain.c).
+use super::{
+    counts, observables,
+    sampling::{occupancy, ordered, Chain},
+    ExpertModeData, Reducer, VmcOptimizationState, Wave, C,
+};
+use crate::{
+    lanczos::stabilized::{Model, Rng},
+    sampling::projection::log_proj_val,
+};
+use std::{cell::Cell, collections::BTreeMap, fmt::Write, path::Path};
+
+#[cfg(feature = "gc-refinement")]
+mod refinement;
+
+/// A cancellation in a sum is distinct from a structural node. Carry
+/// mvmc_scaled_complex_sum_ordered's 32-epsilon disk through each row.
+#[derive(Clone, Copy, Default)]
+struct Estimate {
+    value: C,
+    error: f64,
+}
+
+impl Estimate {
+    fn add(&mut self, factor: C, child: Self) {
+        let term = factor * child.value;
+        self.value += term;
+        self.error += factor.norm() * child.error + 32. * f64::EPSILON * term.norm();
+    }
+
+    fn unresolved(self) -> bool {
+        self.error > 0. && self.value.norm() <= self.error
+    }
+}
+
+struct Grand<'a> {
+    data: &'a ExpertModeData,
+    wave: Wave<'a>,
+    chain: Chain,
+    sectors: Vec<usize>,
+    // The final bootstrap reuses the successful initial sector.
+    selected: Cell<usize>,
+}
+
+pub(crate) fn model<'a>(
+    data: &'a ExpertModeData,
+    state: &'a VmcOptimizationState,
+) -> Result<impl Model + 'a, String> {
+    let chain = Chain::new(data)?;
+    let wave = Wave::new(data, &state.slater_matrix)?;
+    let sectors = chain.sectors(None, &|x| wave.log_abs(x))?;
+    Ok(Grand {
+        data,
+        wave,
+        chain,
+        selected: Cell::new(sectors[0]),
+        sectors,
+    })
+}
+
+fn distinct(rng: &mut Rng, n: usize) -> (usize, usize) {
+    let a = rng.bounded(n);
+    let b = rng.bounded(n - 1);
+    (a, b + usize::from(b >= a))
+}
+
+impl Grand<'_> {
+    /// Uniform over all N. In the balanced sector choose L positions
+    /// among the L up particles and L down holes.
+    fn uniform(&self, rng: &mut Rng) -> Vec<usize> {
+        let n = self.chain.sites;
+        let mut x = Vec::new();
+        if self.chain.anti {
+            let mut remaining = n;
+            for i in 0..2 * n {
+                let selected = rng.bounded(2 * n - i) < remaining;
+                remaining -= usize::from(selected);
+                if selected == (i < n) {
+                    x.push(i);
+                }
+            }
+        } else {
+            for i in 0..2 * n - 1 {
+                if rng.bounded(2) != 0 {
+                    x.push(i);
+                }
+            }
+            if x.len() % 2 != 0 {
+                x.push(2 * n - 1);
+            }
+        }
+        x
+    }
+
+    fn start(&self, count: usize, rng: &mut Rng) -> Vec<usize> {
+        let n = self.chain.sites;
+        if let Some(s) = self.chain.spin.filter(|&s| s > 0) {
+            let mut mask = vec![false; 2 * n];
+            let low = count.saturating_sub(n);
+            let high = count / 2 - s;
+            let doubles = if high == low {
+                low
+            } else {
+                low + rng.bounded(high - low + 1)
+            };
+            let singles = count / 2 - doubles;
+            // Select disjoint sets. Forced choices consume no random word.
+            for (mut k, up, down) in [
+                (doubles, true, true),
+                (singles, true, false),
+                (singles, false, true),
+            ] {
+                let mut remaining = (0..n).filter(|&i| !mask[i] && !mask[i + n]).count();
+                for i in 0..n {
+                    if k == 0 {
+                        break;
+                    }
+                    if mask[i] || mask[i + n] {
+                        continue;
+                    }
+                    if k == remaining || rng.bounded(remaining) < k {
+                        mask[i] = up;
+                        mask[i + n] = down;
+                        k -= 1;
+                    }
+                    remaining -= 1;
+                }
+            }
+            return ordered(&mask);
+        }
+        let mut x = Vec::with_capacity(count);
+        let groups = if self.chain.anti { 2 } else { 1 };
+        let width = 2 * n / groups;
+        for spin in 0..groups {
+            let mut remaining = count / groups;
+            for i in 0..width {
+                // The unrestricted start draws even for a forced choice.
+                if rng.bounded(width - i) < remaining {
+                    x.push(i + spin * width);
+                    remaining -= 1;
+                }
+            }
+        }
+        x
+    }
+
+    /// H[x,y] = conj(H[y,x]). A hop removes an occupied j, then inserts i
+    /// into the reduced sorted list. Fermionic phases count both crossings.
+    fn transfers(&self, x: &[usize], num: &[i64], mut apply: impl FnMut(Vec<usize>, C)) {
+        let n = self.chain.sites;
+        for t in &self.data.transfer_terms {
+            let i = t.site1 as usize + n * t.spin1.as_code() as usize;
+            let j = t.site2 as usize + n * t.spin2.as_code() as usize;
+            if num[j] == 0 || (i != j && num[i] != 0) {
+                continue;
+            }
+            let mut y = x.to_vec();
+            let a = y.partition_point(|&k| k < j);
+            y.remove(a);
+            let b = y.partition_point(|&k| k < i);
+            y.insert(b, i);
+            let sign = if (a + b).is_multiple_of(2) { -1. } else { 1. };
+            apply(y, sign * t.value.conj());
+        }
+    }
+
+    fn base(&self, x: &[usize], cnt: &[i64]) -> Estimate {
+        let mut psi = Estimate::default();
+        if self.wave.forbidden(x) {
+            return psi;
+        }
+        for (qp, &w) in self
+            .data
+            .qp_weights
+            .as_ref()
+            .unwrap()
+            .qp_full_weight
+            .iter()
+            .enumerate()
+        {
+            let mut a = self.wave.occupied(qp, x);
+            let value = super::wave::factor(&mut a, x.len()).0;
+            psi.add(w, Estimate { value, error: 0. });
+        }
+        let proj = log_proj_val(cnt, self.data).exp();
+        psi.value *= proj;
+        psi.error *= proj;
+        psi
+    }
+
+    // Compute absolute amplitudes, never divide by an intermediate overlap.
+    // Cache for one walk through a Hamiltonian row only.
+    fn powers(
+        &self,
+        x: &[usize],
+        order: usize,
+        cache: &mut BTreeMap<Vec<usize>, Vec<Estimate>>,
+    ) -> Result<Vec<Estimate>, String> {
+        if let Some(v) = cache.get(x).filter(|v| v.len() > order) {
+            return Ok(v[..=order].to_vec());
+        }
+        let (num, cnt) = counts(self.data, x);
+        let mut values = cache
+            .get(x)
+            .cloned()
+            .unwrap_or_else(|| vec![self.base(x, &cnt)]);
+        if values.len() <= order {
+            let first = values.len();
+            values.resize(order + 1, Estimate::default());
+            let mut row = BTreeMap::new();
+            row.insert(
+                x.to_vec(),
+                observables::calculate_hamiltonian_diagonal(&num, self.data),
+            );
+            self.transfers(x, &num, |y, h| *row.entry(y).or_default() += h);
+            for (y, h) in row {
+                if h == C::ZERO {
+                    continue;
+                }
+                let child = self.powers(&y, order - 1, cache)?;
+                for k in first..=order {
+                    values[k].add(h, child[k - 1]);
+                }
+            }
+        }
+        if values
+            .iter()
+            .any(|v| !v.value.is_finite() || !v.error.is_finite())
+        {
+            return Err("nonfinite GC Krylov amplitude".into());
+        }
+        for v in &mut values {
+            if v.unresolved() {
+                v.error += v.value.norm();
+                v.value = C::ZERO;
+            }
+        }
+        cache.insert(x.to_vec(), values.clone());
+        values.truncate(order + 1);
+        Ok(values)
+    }
+}
+
+impl Model for Grand<'_> {
+    fn initial(&self, rng: &mut Rng) -> Result<Vec<usize>, String> {
+        if self.chain.spin.unwrap_or(0) == 0 {
+            return Ok(self.start(self.sectors[0], rng));
+        }
+        for &n in &self.sectors {
+            for _ in 0..100 {
+                let x = self.start(n, rng);
+                if self.evaluate(&x, 0)?[0] != C::ZERO {
+                    self.selected.set(n);
+                    return Ok(x);
+                }
+            }
+        }
+        Err("GC Lanczos initialization exhausted all permitted spin sectors".into())
+    }
+
+    fn bootstrap(&self, attempt: usize, rng: &mut Rng) -> Result<Vec<usize>, String> {
+        Ok(if attempt.is_multiple_of(2) {
+            self.start(self.selected.get(), rng)
+        } else {
+            self.uniform(rng)
+        })
+    }
+
+    fn propose(&self, x: &[usize], rng: &mut Rng) -> Result<Vec<usize>, String> {
+        let n = self.chain.sites;
+        let finite = self.chain.spin.unwrap_or(0) > 0;
+        let kind = rng.bounded(16);
+        if kind == 0 {
+            return Ok(self.uniform(rng));
+        }
+        let mut mask = occupancy(x, n);
+        if (finite || self.chain.triplet) && kind <= 8 {
+            if n >= 2 {
+                let (a, b) = distinct(rng, n);
+                let (c, d) = distinct(rng, n);
+                let four = [a, b, c + n, d + n];
+                if four.iter().all(|&i| mask[i] == mask[a]) {
+                    for i in four {
+                        mask[i] ^= true;
+                    }
+                }
+            }
+        } else if finite && kind <= 10 {
+            let up: Vec<_> = (0..n).filter(|&i| mask[i] && !mask[i + n]).collect();
+            let down: Vec<_> = (0..n).filter(|&i| mask[i + n] && !mask[i]).collect();
+            if !up.is_empty() && !down.is_empty() {
+                let a = up[rng.bounded(up.len())];
+                let b = down[rng.bounded(down.len())];
+                for i in [a, b, a + n, b + n] {
+                    mask[i] ^= true;
+                }
+            }
+        } else if !self.chain.anti {
+            let (a, b) = distinct(rng, 2 * n);
+            mask[a] ^= true;
+            mask[b] ^= true;
+        } else if rng.bounded(2) == 0 {
+            let a = rng.bounded(n);
+            let b = rng.bounded(n) + n;
+            if mask[a] == mask[b] {
+                mask[a] ^= true;
+                mask[b] ^= true;
+            }
+        } else {
+            let offset = rng.bounded(2) * n;
+            if n >= 2 {
+                let (a, b) = distinct(rng, n);
+                mask.swap(offset + a, offset + b);
+            }
+        }
+        Ok(ordered(&mask))
+    }
+
+    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<C>, String> {
+        Ok(self
+            .powers(x, order, &mut BTreeMap::new())?
+            .into_iter()
+            .map(|v| v.value)
+            .collect())
+    }
+
+    fn final_evaluate(&self, x: &[usize], coeff: &[C]) -> Result<Vec<C>, String> {
+        let basis = self.powers(x, coeff.len(), &mut BTreeMap::new())?;
+        let combination = |from: usize| {
+            let mut z = Estimate::default();
+            for (&c, &v) in coeff.iter().zip(&basis[from..]) {
+                z.add(c, v);
+            }
+            z
+        };
+        let amplitude = combination(0);
+        if amplitude.unresolved() || (amplitude.value != C::ZERO && combination(1).unresolved()) {
+            return Err("GC numeric zero".into());
+        }
+        Ok(basis.into_iter().map(|v| v.value).collect())
+    }
+
+    #[cfg(feature = "gc-refinement")]
+    fn refine(
+        &self,
+        current: &[usize],
+        proposal: &[usize],
+        coeff: &[C],
+        uniform: f64,
+    ) -> Result<Option<(bool, C, C)>, String> {
+        refinement::decide(self, current, proposal, coeff, uniform).map(Some)
+    }
+}
+
+/// Number moments on the final chain conditional on its fixed coefficients.
+pub(crate) struct Numbers {
+    hist: Vec<i64>,
+    blocks: Vec<[f64; 3]>,
+}
+
+impl Numbers {
+    pub(crate) fn new(nsite: usize, blocks: usize) -> Self {
+        Self {
+            hist: vec![0; 2 * nsite + 1],
+            blocks: vec![[0.; 3]; blocks],
+        }
+    }
+
+    pub(crate) fn record(&mut self, block: usize, n: usize) {
+        self.hist[n] += 1;
+        let n = n as f64;
+        self.blocks[block][0] += 1.;
+        self.blocks[block][1] += n;
+        self.blocks[block][2] += n * n;
+    }
+
+    pub(crate) fn reduce(&mut self, r: &(impl Reducer + ?Sized)) {
+        r.allreduce_sum_i64(&mut self.hist);
+        r.allreduce_sum_f64(self.blocks.as_flattened_mut());
+    }
+
+    pub(crate) fn write(
+        &self,
+        path: &Path,
+        chains: usize,
+        samples_per_chain: usize,
+        coeff: &[C],
+    ) -> Result<(), String> {
+        let sites = self.hist.len() / 2;
+        let total = chains * samples_per_chain;
+        let blocks = self.blocks.len();
+        if blocks < 2
+            || total == 0
+            || coeff.len() != 2
+            || self.hist.iter().sum::<i64>() != total as i64
+            || self.blocks.iter().any(|b| b[0] != (total / blocks) as f64)
+        {
+            return Err("invalid GC Lanczos number block counts".into());
+        }
+        let moment = |k: usize| {
+            let mean = self.blocks.iter().map(|b| b[k]).sum::<f64>() / total as f64;
+            let ss = self
+                .blocks
+                .iter()
+                .map(|b| (b[k] / b[0] - mean).powi(2))
+                .sum::<f64>();
+            (mean, (ss / (blocks * (blocks - 1)) as f64).sqrt())
+        };
+        let (mean, se) = moment(1);
+        let (square, se2) = moment(2);
+        let variance = square - mean * mean;
+        if variance < -64. * f64::EPSILON * square.max(mean * mean).max(1.) {
+            return Err("negative GC Lanczos number variance".into());
+        }
+        let mut s=format!("# gc_power_lanczos_number source=final error=conditional_fixed_coefficients sites={sites} chains={chains} samples_per_chain={samples_per_chain} final_samples={total} blocks={blocks}\n");
+        writeln!(
+            s,
+            "# c0_re={:.18e} c0_im={:.18e} c1_re={:.18e} c1_im={:.18e}",
+            coeff[0].re, coeff[0].im, coeff[1].re, coeff[1].im
+        )
+        .unwrap();
+        writeln!(s, "# summary N_mean N_se N2_mean N2_se N_var total_samples").unwrap();
+        writeln!(
+            s,
+            "summary {mean:.18e} {se:.18e} {square:.18e} {se2:.18e} {:.18e} {total}",
+            variance.max(0.)
+        )
+        .unwrap();
+        writeln!(s, "# hist N count").unwrap();
+        for (n, count) in self.hist.iter().enumerate() {
+            writeln!(s, "hist {n} {count}").unwrap();
+        }
+        writeln!(s, "# block global_block_id count sum_N sum_N2").unwrap();
+        for (id, [count, sum, sq]) in self.blocks.iter().enumerate() {
+            writeln!(s, "block {id} {count:.0} {sum:.18e} {sq:.18e}").unwrap();
+        }
+        std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}

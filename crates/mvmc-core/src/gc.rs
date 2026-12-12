@@ -1,6 +1,7 @@
 //! Grand-canonical sampling, observables and dense SR (mVMC 1.5.0).
 mod sampling;
-mod wave;
+pub(crate) mod stabilized;
+pub(crate) mod wave;
 
 use crate::{
     observables,
