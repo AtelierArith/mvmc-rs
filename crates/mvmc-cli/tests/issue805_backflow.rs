@@ -3,7 +3,6 @@
 mod numerical_comparison;
 
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -17,34 +16,8 @@ impl Drop for Work {
     }
 }
 
-fn check_samples(trace: &Path, expected: &Path) {
-    let dump = fs::read_to_string(expected.join("state.txt")).unwrap();
-    let fields: HashMap<_, Vec<_>> = dump
-        .lines()
-        .map(|line| {
-            let mut words = line.split_whitespace();
-            (words.next().unwrap(), words.collect())
-        })
-        .collect();
-    for key in [
-        "ele_idx",
-        "ele_cfg",
-        "ele_num",
-        "ele_proj_cnt",
-        "ele_spn",
-        "counter",
-        "draws",
-        "next624",
-    ] {
-        let file = if key == "draws" { "draw-count" } else { key };
-        let text = fs::read_to_string(trace.join(format!("sample-0/{file}.txt"))).unwrap();
-        let mut actual: Vec<_> = text.split_whitespace().collect();
-        if key == "counter" {
-            actual.truncate(6); // C Counter_max excludes two reserved slots.
-        }
-        assert_eq!(actual, fields[key], "{key}");
-    }
-}
+#[path = "../../../tests/support/c_sampler_state.rs"]
+mod c_sampler_state;
 
 fn check(suffix: &str, parameters: &str, physcal: bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805");
@@ -80,7 +53,7 @@ fn check(suffix: &str, parameters: &str, physcal: bool) {
         String::from_utf8_lossy(&result.stderr)
     );
     if physcal {
-        check_samples(&trace, &base);
+        c_sampler_state::check_samples(&trace, &base.join("state.txt"));
     }
     let time = fs::read_to_string(output.join("zvo_time_001.dat")).unwrap();
     let counters = fs::read_to_string(base.join("time.txt")).unwrap();
@@ -181,4 +154,65 @@ fn real_backflow_lanczos_inconclusive_diagnostic_matches_c() {
 #[test]
 fn complex_backflow_reweighted_lanczos_matches_c() {
     check("_ls_complex", "complex.dat", true);
+}
+
+// See tests/fixtures/nbody_fsz_809/README.md for the independent v1.5.0 runs.
+#[test]
+fn fsz_nbody_functions_and_energy_match_c_at_both_batch_sizes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/nbody_fsz_809");
+    for kind in ["real", "complex", "backflow"] {
+        let expected = root.join(format!("expected_{kind}"));
+        let (parameters, state) = if kind == "backflow" {
+            let bf = root.join("../backflow_fsz_809");
+            (
+                bf.join("initial_complex.dat"),
+                bf.join("expected_complex_free/state.txt"),
+            )
+        } else {
+            (
+                root.join(format!("initial_{kind}.dat")),
+                expected.join("state.txt"),
+            )
+        };
+        for batch in ["1", "16"] {
+            let work = Work(
+                std::env::temp_dir()
+                    .join(format!("mvmc-809-{kind}-{batch}-{}", std::process::id())),
+            );
+            fs::create_dir(&work.0).unwrap();
+            let output = work.0.join("output");
+            let trace = work.0.join("trace");
+            let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+                .current_dir(&root)
+                .arg("-e")
+                .arg(format!("namelist_{kind}.def"))
+                .arg(&parameters)
+                .arg("--out-dir")
+                .arg(&output)
+                .arg("--physcal-trace")
+                .arg(&trace)
+                .env("OPENBLAS_NUM_THREADS", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .env("MVMC_RS_MEASURE_BATCH", batch)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            c_sampler_state::check_samples(&trace, &state);
+            for file in ["zvo_out_001.dat", "zvo_NBodyG_001.dat"] {
+                // Four-electron Pfaffian ratios accumulated over 64 samples.
+                numerical_comparison::assert_numeric_text(
+                    fs::read_to_string(output.join(file)).unwrap().trim(),
+                    fs::read_to_string(expected.join(file)).unwrap().trim(),
+                    1e-13,
+                    1e-12,
+                    &[],
+                    format!("{kind} batch {batch} {file}"),
+                );
+            }
+        }
+    }
 }

@@ -84,15 +84,19 @@ fn invalid_counts_produce_ordered_errors_and_warnings() {
 }
 
 #[test]
-fn odd_cond_and_inconsistent_electron_counts_keep_upstream_severity() {
+fn pair_orbitals_require_even_total_and_warn_on_inconsistent_electron_counts() {
     let mut p = valid_params();
     p.ncond = 3;
     let result = validate_modpara_params(&p);
-    assert_eq!(result.errors, ["NCond must be even"]);
+    assert_eq!(result.errors, ["NLocalSpin + NCond must be even"]);
     assert_eq!(
         result.warnings[0],
         "NElec (2) differs from expected value (1) based on NCond"
     );
+    p.nlocspin = 1;
+    p.nex_update_path = 1;
+    assert!(validate_modpara_params(&p).is_valid);
+    p.nlocspin = 0;
     p.ncond = 2;
     let result = validate_modpara_params(&p);
     assert!(result.is_valid, "electron inconsistency alone is a warning");

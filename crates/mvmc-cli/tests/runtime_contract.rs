@@ -280,7 +280,7 @@ fn unsupported_projection_fails_before_creating_output_directory() {
     let out_dir = dir.0.join("out");
     let output = Command::new(env!("CARGO_BIN_EXE_mvmc"))
         .arg(namelist)
-        .args(["--nsteps", "1", "--out-dir"])
+        .args(["--nsteps", "1", "--nsmp", "1", "--out-dir"])
         .arg(&out_dir)
         .output()
         .unwrap();
@@ -833,10 +833,10 @@ fn normal_interall_scientific_coefficients_and_c_counts_agree_in_cli_and_library
     namelist.push_str("InterAll interall.def\n");
     fs::write(dir.0.join("namelist.def"), namelist).unwrap();
     let valid = "===\nNInterAll 1\nIgnored 99\n===\n===\n0 0 0 0 0 1 0 1 1e-3 -2e-3\n";
-    fs::write(dir.0.join("interall.def"), valid).unwrap();
     let orbital =
         fs::read_to_string(root.join("c_orbital_inputs/ap_hubbard_six_flag2.def")).unwrap();
     for complex in [false, true] {
+        fs::write(dir.0.join("interall.def"), valid).unwrap();
         let mut orbital_lines: Vec<_> = orbital.lines().map(str::to_owned).collect();
         orbital_lines[2] = format!("ComplexType {}", i64::from(complex));
         fs::write(dir.0.join("orbital.def"), orbital_lines.join("\n") + "\n").unwrap();
@@ -852,6 +852,12 @@ fn normal_interall_scientific_coefficients_and_c_counts_agree_in_cli_and_library
             [1e-3, -2e-3]
         );
         assert_eq!(mvmc_core::get_all_complex_flag(&parsed).unwrap(), complex);
+        if !complex {
+            assert!(mvmc_core::validation::validate_para_opt(&parsed)
+                .unwrap_err()
+                .contains("InterAll row 0"));
+            fs::write(dir.0.join("interall.def"), valid.replace("-2e-3", "0e-3")).unwrap();
+        }
         check_cli_and_library_model(
             &dir,
             if complex {
@@ -943,16 +949,16 @@ fn positive_nonunit_flags_initialize_but_stay_fixed_through_cli_sr_steps() {
         );
         let text = fs::read_to_string(out.join("zqp_opt.dat")).unwrap();
         let fields: Vec<_> = text.split_whitespace().collect();
-        // C's one-record window begins with measured Etot/Etot2 pairs;
+        // C's one-record window begins with measured Etot/Etot2 triples;
         // these change with the sampled frame even when every Para is fixed.
-        // Compare only the declared post-SR parameter pairs for this flag test.
+        // Compare only the declared post-SR parameter triples for this flag test.
         let parsed =
             mvmc_expert_parsers::parse_expert_mode_files(dir.0.join("namelist.def")).unwrap();
         assert_eq!(
             fields.len(),
-            2 * (2 + parsed.count_variational_parameters())
+            3 * (2 + parsed.count_variational_parameters())
         );
-        fields[4..].join(" ") + "\n"
+        fields[6..].join(" ") + "\n"
     };
     // Actual C InitParameter accepts >0; its SR filter requires exactly 1.
     // The complete AP flag-2 input is separately accepted by the native reader.

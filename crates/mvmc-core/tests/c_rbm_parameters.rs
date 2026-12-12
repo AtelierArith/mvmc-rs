@@ -80,8 +80,9 @@ fn all_declared_rbm_slots_and_following_slater_values_match_native_c_and_rng() {
         init_parameter(&mut data, &mut rng).unwrap();
         if mode != "init" {
             fs::write(dir.0.join("initial.def"), record[2].replace('|', "\n")).unwrap();
-            assert!(
+            assert_eq!(
                 mvmc_core::read_initial_def(&mut data, dir.0.join("initial.def")).unwrap(),
+                !record[2].is_empty(),
                 "{}",
                 header[0]
             );

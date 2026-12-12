@@ -152,7 +152,24 @@ pub fn calculate_green_func_fsz_timed<const TIMED: bool>(
             )
         },
     );
+    let context = super::NodalContext {
+        data,
+        state: sample_state,
+        ele_idx: idx,
+        ele_cfg: cfg,
+        ele_num: num,
+        ele_proj_cnt: cnt,
+        ip,
+    };
+    let n_body: Vec<_> = data
+        .n_body_g
+        .iter()
+        .map(|factors| context.n_body(factors, Some(spins)))
+        .collect();
     let phys = state.phys_quantities.as_mut().expect("checked above");
+    for (slot, value) in phys.phys_n_body_g.iter_mut().zip(n_body) {
+        *slot += weight * value;
+    }
     for (index, value) in direct.into_iter().enumerate() {
         phys.local_cis_ajs_ckt_alt_dc[index] = value;
         phys.phys_cis_ajs_ckt_alt_dc[index] += weight * value;
@@ -189,6 +206,7 @@ pub fn weight_average_green_func_fsz(state: &mut VmcOptimizationState) {
             &mut phys.phys_cis_ajs,
             &mut phys.phys_cis_ajs_ckt_alt,
             &mut phys.phys_cis_ajs_ckt_alt_dc,
+            &mut phys.phys_n_body_g,
         ] {
             for value in values {
                 *value *= inverse_weight;

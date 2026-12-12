@@ -306,6 +306,9 @@ impl Model {
         if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
             return Err("resident GPU does not support NBodyG or NBodyInterAll".into());
         }
+        if data.update_weights.is_some() {
+            return Err("resident GPU does not support InUpdateWeight".into());
+        }
         if data.backflow.is_some() {
             return Err("resident GPU does not support BackFlow".into());
         }

@@ -153,9 +153,8 @@ fn dh_slots<const K: usize>(
 /// Initialise `loc_spn[ri] = 1` for sites flagged as local-spin in
 /// `data.locspin_terms` (mirrors `init_loc_spn!`).
 ///
-/// Raw integer definitions are not restricted to binary values. Only exactly
-/// `spin_value == 1` selects a local spin, matching C's placement predicate;
-/// the resulting internal flags are binary even for nonbinary public input.
+/// Expert files require binary flags. Programmatically constructed terms
+/// select a local spin only when `spin_value == 1`, as in C placement.
 pub fn init_loc_spn(loc_spn: &mut [i64], data: &ExpertModeData) {
     for slot in loc_spn.iter_mut() {
         *slot = 0;
@@ -582,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn init_loc_spn_accepts_nonbinary_definition_values() {
+    fn init_loc_spn_projects_manually_constructed_nonbinary_values() {
         let mut data = small_data();
         data.locspin_terms = vec![
             LocSpinTerm {

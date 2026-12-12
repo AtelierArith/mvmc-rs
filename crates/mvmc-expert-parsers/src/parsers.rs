@@ -6,6 +6,7 @@
 //! RBM and OptTrans index sections are implemented.
 
 pub(crate) mod backflow;
+mod complex_hamiltonian;
 pub mod coulomb;
 pub mod exchange;
 pub mod green;
@@ -21,6 +22,7 @@ pub mod orbital;
 pub mod pairhop;
 pub mod qptrans;
 pub mod trans;
+pub(crate) mod update_weight;
 
 /// Strict DH2/DH4 neighbor-table parsers.
 pub mod doublon_holon;

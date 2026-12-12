@@ -1,0 +1,6 @@
+ModPara modpara.def
+LocSpin locspn.def
+OrbitalGeneral ../nbody_fsz_809/orbital_complex.def
+TransSym ../nbody_fsz_809/qptransidx.def
+NBodyG ../nbody_fsz_809/nbodyg.def
+InUpdateWeight updateweight.def

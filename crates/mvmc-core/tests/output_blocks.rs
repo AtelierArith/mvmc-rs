@@ -289,7 +289,7 @@ fn rbm_blocks_follow_c_declared_section_order() {
 }
 
 #[test]
-fn single_record_uses_c_real_zero_pairs_and_incomplete_windows_create_no_files() {
+fn single_record_uses_c_restart_triples_and_incomplete_windows_create_no_files() {
     let dir = test_output_dir("single-window");
     let mut data = ExpertModeData::new();
     data.modpara.n_orbital_idx = 1;
@@ -299,11 +299,12 @@ fn single_record_uses_c_real_zero_pairs_and_incomplete_windows_create_no_files()
     state.opt_data[0].energy = Complex64::new(-3.0, 7.0);
     state.opt_data[0].energy_squared = Complex64::new(9.0, -8.0);
     output_opt_data(&data, &state, Some(&dir)).unwrap();
-    // avevar.c:106–109 ignores imaginary components and emits one terminal
-    // newline, not a legacy Green-file blank line. Stored post-SR Para wins
-    // over the current data snapshot (99+99i).
-    assert_eq!(fs::read(dir.join("zqp_opt.dat")).unwrap(),
-        b"-3.000000000000000000e+00  0.000000000000000000e+00  9.000000000000000000e+00  0.000000000000000000e+00  1.500000000000000000e+00  0.000000000000000000e+00 \n");
+    // C v1.5.0 avevar.c writes the stored post-SR parameters.
+    let path = dir.join("zqp_opt.dat");
+    assert_eq!(fs::read(&path).unwrap(),
+        b"-3.000000000000000000e+00  7.000000000000000000e+00  0.000000000000000000e+00  9.000000000000000000e+00 -8.000000000000000000e+00  0.000000000000000000e+00  1.500000000000000000e+00 -2.000000000000000000e+00  0.000000000000000000e+00 \n");
+    assert_eq!(mvmc_core::read_opt_para_file(&mut data, path).unwrap(), 1);
+    assert!((data.slater_params[0] - Complex64::new(1.5, -2.0)).norm() < 1e-15);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     let before = fs::read(dir.join("zqp_opt.dat")).unwrap();
     state.opt_data[0].parameters.clear();

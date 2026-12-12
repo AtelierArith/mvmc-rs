@@ -1,0 +1,67 @@
+
+ #####  Read HPhi/mVMC Input Files  #####
+
+   Read from namelist.def
+     OneBodyG file : greenone.def
+     TwoBodyG file : greentwo.def
+     ModPara file : modpara.def
+     CalcMod file : 
+   Read from modpara.def
+     FileHead : zvo
+     OutputDir : output
+     Number of site :            4
+     Method : mVMC
+     Start Index :            1
+     Number of States :            1
+
+ #####  Read Geometry Input File  #####
+
+   Read from geometry.dat
+     Direct LATTICE VECTOR :
+       1.0000000000   0.0000000000   0.0000000000
+       0.0000000000   1.0000000000   0.0000000000
+       0.0000000000   0.0000000000   1.0000000000
+     Boundary phase[degree] : 
+       0.0000000000  70.0000000000   0.0000000000
+     Supercell Index :
+       1       0       0
+       0       4       0
+       0       0       1
+     Number of orbitals :           1
+     Number of k-node, and k-points along lines :           2           2
+       k-node :
+      G   0.00000   0.00000   0.00000
+      Y   0.00000   0.50000   0.00000
+k-grid for momentum distribution :  1  4  1
+     Reciplocal lattice vector :
+       1.0000000000   0.0000000000   0.0000000000
+      -0.0000000000   1.0000000000   0.0000000000
+      -0.0000000000  -0.0000000000   1.0000000000
+     Number of R-vector :           4
+    0   -1    0  -1.22, 
+    0    0    0   0.00, 
+    0    1    0   0.00, 
+    0   -2    0  -1.22,     0    2    0   0.00, 
+      Number of k :            7
+
+ #####  Read Correlation Index File  #####
+
+   Read from greenone.def
+     Number of Correlation Function (One body) :            8
+     Number of Up-Up Index :            4
+     Number of Down-Down Index :            4
+   Read from greentwo.def
+     Number of Correlation Function (Two body) :           22
+     Number of UpUpUpUp         Index :            4
+     Number of UpUpDownDown     Index :            4
+     Number of DownDownUpUp     Index :            4
+     Number of DownDownDownDown Index :            4
+     Number of Plus-Minus       Index :            4
+     Number of Minus-Plus       Index :            4
+
+ #####  Output Files  #####
+
+   Correlation in k-space : output/zvo_corr*.dat
+
+ #####  Done  #####
+

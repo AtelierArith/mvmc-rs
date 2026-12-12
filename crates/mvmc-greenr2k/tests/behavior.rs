@@ -46,24 +46,25 @@ fn missing_two_body_index_lists_it_and_stops() {
     assert!(!dir.join("kpath.gp").exists());
 }
 
-/// Fortran `STOP "msg"` exits with status 0 (also after the missing-index error,
-/// see `chain6_missing_index/expected/exit_code.txt`); the Rust tool reports the
-/// failure with a non-zero status instead.
 #[test]
-fn missing_index_exit_status_is_nonzero_unlike_fortran() {
-    let fortran_status =
-        fs::read_to_string(fixtures().join("chain6_missing_index/expected/exit_code.txt")).unwrap();
-    assert_eq!(fortran_status.trim(), "0");
+fn missing_index_exit_status_and_diagnostic_match_fortran() {
+    let expected = fixtures().join("chain6_missing_index/expected");
+    let status: i32 = fs::read_to_string(expected.join("exit_code.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(status, 0);
     let dir = work_dir("chain6_missing_index", "cli");
     let out = Command::new(env!("CARGO_BIN_EXE_greenr2k"))
         .args(["namelist.def", "geometry.dat"])
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(status));
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
-        "STOP Missing indices for the Green function.\n"
+        fs::read_to_string(expected.join("stderr.txt")).unwrap()
     );
 }
 
@@ -94,71 +95,117 @@ fn usage_error_without_arguments() {
     assert!(String::from_utf8(out.stderr).unwrap().starts_with("Usage:"));
 }
 
-/// CalcType 2 (FullDiag) cannot run under gfortran (`Constant string in input
-/// format`), so there is no Fortran reference. The Rust tool skips the 26
-/// characters of the format's constant string as other compilers do and must then
-/// behave exactly like LOBCG with the same number of states.
 #[test]
-fn fulldiag_matches_lobcg_with_the_same_state_count() {
-    let lobcg = work_dir("chain6_lobcg", "lobcg");
-    let mut sink = Vec::new();
-    mvmc_greenr2k::run("namelist.def", "geometry.dat", &lobcg, &mut sink).unwrap();
+fn file_names_with_slashes_quotes_and_long_records_are_decoded_before_length_checks() {
+    let dir = work_dir("chain6_mvmc", "long-record");
+    fs::create_dir(dir.join("subdir")).unwrap();
+    let long = format!("subdir/{}.def", "x".repeat(245));
+    fs::rename(dir.join("greenone.def"), dir.join(&long)).unwrap();
+    fs::rename(dir.join("greentwo.def"), dir.join("two's body.def")).unwrap();
+    let pad = " ".repeat(600);
+    let namelist = format!(
+        "{pad}ModPara\t\"./modpara.def\"\nOneBodyG {long}\n{pad}TwoBodyG\t'two''s body.def'\n"
+    );
+    fs::write(dir.join("namelist.def"), namelist).unwrap();
+    mvmc_greenr2k::run("namelist.def", "geometry.dat", &dir, &mut Vec::new()).unwrap();
+    assert!(dir.join("output/zvo_corr.dat").is_file());
+}
 
-    let full = work_dir("chain6_lobcg", "fulldiag");
-    fs::write(full.join("calcmod.def"), "CalcType 2\n").unwrap();
+#[test]
+fn output_dir_applies_to_full_diag_header_correlations_and_results() {
+    let dir = work_dir("chain6_lobcg", "outputdir");
+    let output = dir.join("path,one/data");
+    fs::create_dir(dir.join("path,one")).unwrap();
+    fs::rename(dir.join("output"), &output).unwrap();
+    fs::write(dir.join("calcmod.def"), "CalcType 2\n").unwrap();
     fs::write(
-        full.join("output/CHECK_Memory.dat"),
-        format!("  MAX DIMENSION idim_max=1{:16}\n", 2),
+        dir.join("modpara.def"),
+        "Nsite\n6\nOutputDir path,one/data\nCDataFileHead zvo\n",
     )
     .unwrap();
-    let mut sink = Vec::new();
-    mvmc_greenr2k::run("namelist.def", "geometry.dat", &full, &mut sink).unwrap();
-    assert!(String::from_utf8(sink)
+    fs::write(
+        output.join("CHECK_Memory.dat"),
+        "\tMAX  DIMENSION\tidim_max = +002\t\n",
+    )
+    .unwrap();
+    mvmc_greenr2k::run("namelist.def", "geometry.dat", &dir, &mut Vec::new()).unwrap();
+    assert!(output.join("zvo_corr_eigen0.dat").is_file());
+    assert!(output.join("zvo_corr_eigen1.dat.frmsf").is_file());
+    assert!(dir.join("kpath.gp").is_file());
+    assert!(!dir.join("output").exists());
+}
+
+fn assert_rejected(dir: &Path, message: &str) {
+    let err = mvmc_greenr2k::run("namelist.def", "geometry.dat", dir, &mut Vec::new()).unwrap_err();
+    assert!(err.to_string().contains(message), "{err}");
+    assert!(!dir.join("kpath.gp").exists());
+    assert!(!fs::read_dir(dir.join("output")).unwrap().any(|e| e
         .unwrap()
-        .contains("Method : Full Diagonalization"));
-    for name in [
-        "output/zvo_corr_eigen0.dat",
-        "output/zvo_corr_eigen1.dat",
-        "output/zvo_corr_eigen0.dat.frmsf",
-        "output/zvo_corr_eigen1.dat.frmsf",
-        "kpath.gp",
+        .file_name()
+        .to_string_lossy()
+        .starts_with("zvo_corr")));
+}
+
+#[test]
+fn file_names_require_a_complete_value_on_the_same_record() {
+    let dir = work_dir("chain6_mvmc", "bad-path");
+    for (record, reason) in [
+        ("OneBodyG\n greenone.def", "Missing value for file name."),
+        ("OneBodyG 'greenone.def", "Invalid quoted file name."),
+        ("OneBodyG 'greenone.def'junk", "Invalid quoted file name."),
+        ("OneBodyG \"\"", "name of the OneBodyG file is empty"),
     ] {
-        assert_eq!(
-            fs::read_to_string(full.join(name)).unwrap(),
-            fs::read_to_string(lobcg.join(name)).unwrap(),
-            "{name}"
-        );
+        fs::write(
+            dir.join("namelist.def"),
+            format!("ModPara modpara.def\n{record}\nTwoBodyG greentwo.def\n"),
+        )
+        .unwrap();
+        assert_rejected(&dir, reason);
+    }
+    let long = format!("subdir/{}", "x".repeat(250));
+    for value in [long.clone(), format!("\"{long}\"")] {
+        fs::write(dir.join("namelist.def"), format!("OneBodyG {value}\n")).unwrap();
+        assert_rejected(&dir, "File name too long.");
     }
 }
 
-/// gfortran reads the unquoted item `./modpara.def` as `.` because `/` ends
-/// list-directed input; the Rust tool keeps path separators in file names.
 #[test]
-fn file_names_with_slashes_are_read_whole() {
-    let dir = work_dir("chain6_mvmc", "slash");
-    let namelist = fs::read_to_string(dir.join("namelist.def"))
-        .unwrap()
-        .replace("modpara.def", "./modpara.def");
-    fs::write(dir.join("namelist.def"), namelist).unwrap();
-    let mut stdout = Vec::new();
-    mvmc_greenr2k::run("namelist.def", "geometry.dat", &dir, &mut stdout).unwrap();
-    assert!(String::from_utf8(stdout)
-        .unwrap()
-        .contains("ModPara file : ./modpara.def"));
+fn missing_inputs_are_reported_without_creating_them() {
+    let dir = work_dir("chain6_mvmc", "missing");
+    let path = dir.join("greenone.def");
+    fs::remove_file(&path).unwrap();
+    assert_rejected(&dir, "Cannot open the OneBodyG file");
+    assert!(!path.exists());
 }
 
-/// A keyword whose value is on the next record is still found (list-directed
-/// input continues on the following record), and blank records are skipped.
 #[test]
-fn values_may_continue_on_the_next_record() {
-    let dir = work_dir("chain6_mvmc", "continue");
-    let namelist = fs::read_to_string(dir.join("namelist.def"))
-        .unwrap()
-        .replace("OneBodyG  greenone.def", "\n\nOneBodyG\n   greenone.def");
-    fs::write(dir.join("namelist.def"), namelist).unwrap();
-    let mut stdout = Vec::new();
-    mvmc_greenr2k::run("namelist.def", "geometry.dat", &dir, &mut stdout).unwrap();
-    assert!(String::from_utf8(stdout)
-        .unwrap()
-        .contains("OneBodyG file : greenone.def"));
+fn full_diag_requires_one_positive_integer_on_the_first_record() {
+    let dir = work_dir("chain6_lobcg", "bad-dimension");
+    fs::write(dir.join("calcmod.def"), "CalcType 2\n").unwrap();
+    let path = dir.join("output/CHECK_Memory.dat");
+    for record in [
+        "",
+        "other=1",
+        "MAX DIMENSION idim_max",
+        "\nMAX DIMENSION idim_max=2",
+    ] {
+        fs::write(&path, record).unwrap();
+        assert_rejected(&dir, "Cannot read idim_max");
+    }
+    for value in [
+        "",
+        "0",
+        "-1",
+        "/",
+        ",",
+        "+",
+        "abc",
+        "1.5",
+        "1 2",
+        "2147483648",
+        &format!("1{}junk", " ".repeat(512)),
+    ] {
+        fs::write(&path, format!("MAX DIMENSION idim_max={value}\n")).unwrap();
+        assert_rejected(&dir, "Cannot read idim_max");
+    }
 }

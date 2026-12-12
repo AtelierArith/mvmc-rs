@@ -57,9 +57,32 @@ fn unknown_modpara_keyword_exits_nonzero_naming_the_keyword() {
 }
 
 #[test]
-fn explicit_two_sz_minus_one_is_rejected_like_c() {
-    let (output, out_dir, _dir) = run_with_modpara("sz", "2Sz -1\n");
+fn explicit_two_sz_minus_one_needs_general_orbitals_after_parsing() {
+    let (output, out_dir, _dir) = run_with_modpara("sz", "NMPTrans 1\n2Sz -1\n");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("2Sz"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("2Sz") && stderr.contains("OrbitalGeneral"),
+        "{stderr}"
+    );
     assert!(!out_dir.exists());
+}
+
+#[test]
+fn invalid_optimization_windows_fail_before_creating_output() {
+    for (steps, samples, expected) in [
+        (0, 1, "must be a positive integer"),
+        (-1, 1, "must be a positive integer"),
+        (2, 0, "1 <= NSROptItrSmp <= NSROptItrStep"),
+        (2, 3, "1 <= NSROptItrSmp <= NSROptItrStep"),
+    ] {
+        let body = format!(
+            "NMPTrans 1\n2Sz 0\nNVMCCalMode 0\nNSROptItrStep {steps}\nNSROptItrSmp {samples}\n"
+        );
+        let (output, out_dir, _dir) = run_with_modpara("window", &body);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(expected), "{body}: {stderr}");
+        assert!(!out_dir.exists());
+    }
 }

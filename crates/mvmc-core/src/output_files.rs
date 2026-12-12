@@ -107,8 +107,15 @@ pub fn format_sr_info_row(row: &SrInfoRow) -> String {
 /// `counter` is C's `Counter[]`; slots 0..6 are hop/exchange/LSF attempts and
 /// acceptances. Step 0 is the column-title line, as in C.
 pub fn format_time_line(step: i64, counter: &[i64], ctime: &str) -> String {
+    time_line(step, counter, ctime, false)
+}
+
+fn time_line(step: i64, counter: &[i64], ctime: &str, weighted: bool) -> String {
     if step == 0 {
-        return format!("{step:05}  acc_hop acc_ex  acc_lsf n_hop    n_ex      n_lsf   : {ctime}");
+        let pair = if weighted { "acc_psf n_psf   " } else { "" };
+        return format!(
+            "{step:05}  acc_hop acc_ex  acc_lsf n_hop    n_ex      n_lsf   {pair}: {ctime}"
+        );
     }
     let ratio = |all: i64, accepted: i64| {
         if all == 0 {
@@ -120,9 +127,18 @@ pub fn format_time_line(step: i64, counter: &[i64], ctime: &str) -> String {
     let p_hop = ratio(counter[0], counter[1]);
     let p_ex = ratio(counter[2], counter[3]);
     let p_lsf = ratio(counter[4], counter[5]);
+    let pair = if weighted {
+        format!(
+            " {:.5} {:<8}",
+            ratio(counter[6], counter[7]),
+            counter[6] as i32
+        )
+    } else {
+        String::new()
+    };
     // C passes int counters to %-8d; truncate like the C int conversion.
     format!(
-        "{step:05}  {p_hop:.5} {p_ex:.5} {p_lsf:.5} {:<8} {:<8}  {:<8}: {ctime}",
+        "{step:05}  {p_hop:.5} {p_ex:.5} {p_lsf:.5} {:<8} {:<8}  {:<8}{pair}: {ctime}",
         counter[0] as i32, counter[2] as i32, counter[4] as i32
     )
 }
@@ -185,6 +201,7 @@ pub fn c_ctime_now() -> String {
 /// Open run-log files of one rank-0 process (C `FileTime` and `FileSRinfo`).
 pub struct RunFiles {
     time: BufWriter<File>,
+    weighted: bool,
     sr_info: Option<BufWriter<File>>,
     flush_interval: i64,
     flush_count: u64,
@@ -229,6 +246,7 @@ impl RunFiles {
         };
         Ok(Self {
             time: BufWriter::new(time),
+            weighted: data.update_weights.is_some(),
             sr_info,
             flush_interval,
             flush_count: 0,
@@ -238,7 +256,7 @@ impl RunFiles {
     /// C `OutputTime(step)`.
     pub fn output_time(&mut self, step: i64, counter: &[i64]) -> io::Result<()> {
         self.time
-            .write_all(format_time_line(step, counter, &c_ctime_now()).as_bytes())
+            .write_all(time_line(step, counter, &c_ctime_now(), self.weighted).as_bytes())
     }
 
     /// Append one SRinfo row (no-op outside parameter optimization).

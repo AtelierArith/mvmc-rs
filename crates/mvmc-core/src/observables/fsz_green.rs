@@ -199,7 +199,9 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
             ele_spn,
         )
     };
-    if C_KERNEL && s == t && u == v {
+    // BackFlow always dispatches to GreenFunc2BF_fsz2, including for
+    // spin-conserving pairs. Its reductions use spin-orbital indices.
+    if C_KERNEL && data.backflow.is_none() && s == t && u == v {
         // GreenFunc2_fsz has its own reductions. Their order also preserves
         // the native signs of zero for blocked coincident-index branches.
         if s == u {
@@ -330,6 +332,10 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     num[xi] = 1;
     update_proj_cnt(rj as i64, ri as i64, s, &mut final_cnt, &mid, &num, data);
     let log_ratio = log_proj_ratio(&final_cnt, ele_proj_cnt, data);
+    if data.backflow.is_some() {
+        let z = crate::backflow::fsz::overlap(data, &idx, &num, &spins);
+        return crate::c_complex::divide(log_ratio.exp() * z, ip).conj();
+    }
     if C_REAL {
         let mut pf = vec![0.0; nq];
         calculate_new_pf_m_two_fsz_real_flat(

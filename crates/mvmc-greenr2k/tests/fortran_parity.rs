@@ -131,15 +131,19 @@ fn assert_text_close(actual: &str, expected: &str, bounds: &Bounds, context: &st
 
 fn run_case(case: &str) {
     let dir = work_dir(case);
+    check_results(case, &dir, "stdout.txt");
+}
+
+fn check_results(case: &str, dir: &Path, stdout_file: &str) {
     let mut stdout = Vec::new();
-    mvmc_greenr2k::run("namelist.def", "geometry.dat", &dir, &mut stdout).unwrap();
+    mvmc_greenr2k::run("namelist.def", "geometry.dat", dir, &mut stdout).unwrap();
     let expected_dir = fixtures().join(case).join("expected");
     // Console output: only the rounded geometry numbers may differ, by one unit of
     // the last printed digit (the reciprocal vectors come from a 3x3 inverse that
     // is not LAPACK's).
     assert_text_close(
         &String::from_utf8(stdout).unwrap(),
-        &fs::read_to_string(expected_dir.join("stdout.txt")).unwrap(),
+        &fs::read_to_string(expected_dir.join(stdout_file)).unwrap(),
         &Bounds { floor: 0.0 },
         &format!("{case} stdout"),
     );
@@ -152,7 +156,7 @@ fn run_case(case: &str) {
         ));
     }
     assert_eq!(
-        list_outputs(&dir),
+        list_outputs(dir),
         expected_files,
         "{case}: set of output files"
     );
@@ -191,4 +195,23 @@ fn chain6_tpq_matches_fortran() {
 #[test]
 fn chain6_lobcg_matches_fortran() {
     run_case("chain6_lobcg");
+}
+
+#[test]
+fn relabelled_chain_twists_single_fermions_but_preserves_spin_correlations() {
+    run_case("chain4_twist");
+}
+
+#[test]
+fn fulldiag_matches_fortran() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("greenr2k-fulldiag");
+    let _ = fs::remove_dir_all(&dir);
+    copy_dir(&fixtures().join("chain6_lobcg/inputs"), &dir);
+    fs::write(dir.join("calcmod.def"), "CalcType 2\n").unwrap();
+    fs::write(
+        dir.join("output/CHECK_Memory.dat"),
+        "  MAX DIMENSION idim_max=2\n",
+    )
+    .unwrap();
+    check_results("chain6_lobcg", &dir, "stdout_fulldiag.txt");
 }

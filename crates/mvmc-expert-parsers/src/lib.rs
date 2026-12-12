@@ -30,6 +30,7 @@ pub use orbital_mode::{
     judge_orbital_mode, NativeOrbitalModeStatus, OrbitalModeReport, OrbitalModeWarning,
 };
 pub use parsers::backflow::validate_backflow;
+pub use parsers::update_weight::validate_update_weights;
 pub use rbm_flags::{refresh_rbm_optimization_flags, RbmDefinitionKey, RbmOptimizationSource};
 
 pub use types::{
@@ -169,6 +170,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "PairHop"
                     | "LocSpin"
                     | "Trans"
+                    | "InterAll"
+                    | "InUpdateWeight"
                     | "TransSym"
                     | "QPTrans"
                     | "DoublonHolon2Site"
@@ -189,8 +192,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
             }
             // Julia's parameter overlays are optional, including referenced
             // files that are absent. Their reader handles them after seeding.
-            // InterAll is a Hamiltonian definition, not a parameter overlay.
-            if file_type.starts_with("In") && file_type != "InterAll" {
+            if file_type.starts_with("In") {
                 continue;
             }
             tracing::warn!("File not found: {}", full_path.display());
@@ -219,6 +221,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "PairHop"
                     | "LocSpin"
                     | "Trans"
+                    | "InterAll"
+                    | "InUpdateWeight"
                     | "TransSym"
                     | "QPTrans"
                     | "DoublonHolon2Site"
@@ -290,7 +294,6 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         ensure_optimization_flags_size(&mut data, end);
         data.optimization_flags[start..end].copy_from_slice(&bf.opt_flags);
         data.backflow = Some(bf);
-        validate_backflow(&data).map_err(|message| ParseError::InvalidInput { message })?;
     }
     set_orbital_opt_flags(&mut data, &orbital_flags);
     // C `GetInfoOptTrans` (1.3.0 and 1.4.0) writes undoubled flags at `NProj + NSlater + i`
@@ -330,16 +333,23 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         data.ensure_orbital_idx_matrix();
     }
 
-    // `ncond` propagation (matches `readdef.c:661`): Ne = (Nlocspin + Ncond) / 2.
-    if data.modpara.ncond != -1 {
-        if data.modpara.ncond % 2 != 0 {
-            tracing::warn!("NCond must be even, got {}", data.modpara.ncond);
-        } else {
-            data.modpara.nelec = (data.modpara.nlocspin + data.modpara.ncond) / 2;
+    // C v1.5.0 CalcNCond counts localized spins as particles in a pair orbital.
+    let p = &mut data.modpara;
+    if p.ncond != -1 {
+        let total = i128::from(p.nlocspin) + i128::from(p.ncond);
+        if p.ncond < 0 || total % 2 != 0 {
+            return Err(ParseError::InvalidInput {
+                message: "NCond must be nonnegative and NLocalSpin + NCond must be even.".into(),
+            });
         }
+        p.nelec = (total / 2) as i64;
     }
 
+    validate_update_weights(&data).map_err(|message| ParseError::InvalidInput { message })?;
     data.canonicalize_green_two_ex();
+    // BFValidateFszDefinitionDetails includes one-body factors derived from
+    // TwoBodyGEx and needs the resolved orbital mode and optimization flags.
+    validate_backflow(&data).map_err(|message| ParseError::InvalidInput { message })?;
 
     Ok(data)
 }
@@ -372,6 +382,7 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "OrbitalParallel",
     "OrbitalGeneral",
     "TransSym",
+    "InUpdateWeight",
     "InGutzwiller",
     "InJastrow",
     "InDH2",
@@ -520,6 +531,9 @@ fn parse_file_by_type(
         }
         "Trans" => {
             load_hamiltonian_definition(data, HamiltonianDefinitionKind::Transfer, path)?;
+        }
+        "InUpdateWeight" => {
+            data.update_weights = Some(parsers::update_weight::read(path)?);
         }
         "CoulombIntra" => {
             load_hamiltonian_definition(data, HamiltonianDefinitionKind::CoulombIntra, path)?;
@@ -906,7 +920,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 53);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 54);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(

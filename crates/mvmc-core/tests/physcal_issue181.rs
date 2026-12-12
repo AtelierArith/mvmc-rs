@@ -402,7 +402,7 @@ fn original_io134_loader_c_eof_nonfinite_and_atomic_tail_contracts() {
     }
     let before = format!("{data:?}");
     fs::write(&path, "").unwrap();
-    assert_eq!(mvmc_core::read_opt_para_file(&mut data, &path).unwrap(), 0);
+    assert!(mvmc_core::read_opt_para_file(&mut data, &path).is_err());
     assert_eq!(format!("{data:?}"), before);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1234,6 +1234,9 @@ fn energy_only_physcal_zero_green_file_sets_follow_native_c_all_lanczos_modes() 
     }
 }
 
+#[path = "../../../tests/support/lanczos_interall.rs"]
+mod lanczos_interall;
+
 #[test]
 fn lanczos_interall_matches_native_c_modes_one_and_two() {
     let root =
@@ -1247,21 +1250,22 @@ fn lanczos_interall_matches_native_c_modes_one_and_two() {
         ("interall_nodal2", 2, "real"),
     ] {
         let fixture = root.join(name);
-        let mut preparation = mvmc_core::prepare_phys_cal_from_namelist(
-            fixture.join("inputs/namelist.def"),
+        let out = output_dir("interall-lanczos", name);
+        let namelist = lanczos_interall::prepare(
+            &fixture,
+            &out,
+            orbital_mode == "real",
+            name.starts_with("interall_nodal"),
+        );
+        let preparation = mvmc_core::prepare_phys_cal_from_namelist(
+            namelist,
             fixture.join("zqp_opt.dat"),
             orbital_mode,
             Some(1),
         )
         .unwrap();
         assert_eq!(preparation.data.modpara.lanczos_mode, mode);
-        if name.starts_with("interall_nodal") {
-            // Nodal states fail the support audit; mVMC develop's default strict mode
-            // stops them (#743). The 1.4.0 comparison runs in the warning mode.
-            preparation.data.modpara.lanczos_support_mode = 1;
-        }
         assert!(!preparation.data.inter_all_terms.is_empty());
-        let out = output_dir("interall-lanczos", name);
         mvmc_core::vmc_phys_cal_to_dir(preparation, &out).unwrap();
         for entry in fs::read_dir(fixture.join("expected")).unwrap() {
             let path = entry.unwrap().path();

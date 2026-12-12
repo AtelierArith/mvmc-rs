@@ -8,12 +8,13 @@ The blis and pfapack pins stayed unchanged.
 
 | Change since 1.4.0 | Rust coverage |
 | --- | --- |
-| BackFlow enabled for Expert runs | CPU normal orbitals, real and complex, optimization and PhysCal (#805) |
-| N-body measurements and interactions | Normal orbitals on CPU, including complex BackFlow (#806) |
+| BackFlow enabled for Expert runs | CPU normal and general orbitals, real and complex, optimization and PhysCal (#805, #809) |
+| N-body measurements and interactions | CPU normal and general orbitals, including complex BackFlow (#806) |
 | Power-Lanczos | First step for BackFlow with diagonal and spin-conserving Transfer terms (#807). The new estimator and second step remain open work. |
 | Grand-canonical VMC and anomalous terms | Fixed particle numbers only |
-| Restart and input changes | BackFlow writes restart triples for any window. Other runs retain the 1.4.0 single-record format. The general migration to mandatory imaginary columns in Trans and InterAll remains pending. |
-| Boundary phases in greenr2k | The separate Fourier tool still targets 1.4.0. The BackFlow seam phases described below apply within the VMC solver. |
+| Restart and input changes | Every window writes restart triples. Explicit empty restarts fail. Trans and InterAll require imaginary columns. Expert runs accept OutputDir. |
+| Boundary phases in greenr2k | Twisted boundaries, relabelled origins, OutputDir and FullDiag checks follow C 1.5.0. |
+| Weighted local-spin updates | CPU `InUpdateWeight` includes `PairSpinFlip` with exact C sampling and RNG comparisons for real and complex four-site models. |
 
 ## Run a four-site example
 
@@ -54,7 +55,7 @@ retains the real and imaginary parts and writes zero uncertainty.
 A hop or exchange can change the pairing between two unmoved particles.
 Rust rebuilds the occupied pairing block for each proposal and virtual
 operator move. Every sector must admit an inverse before a move is committed.
-Rust uses LU for both the trial overlap and the committed block. C can use
+For normal orbitals Rust uses LU for both the trial overlap and the committed block. C can use
 a full skew Pfaffian for the trial and extended precision for the acceptance
 comparison. Rounding near a node or an acceptance threshold can therefore
 differ. Each rank computes all sectors of its chain. This implementation
@@ -63,8 +64,15 @@ prioritizes correctness over incremental updates.
 Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`.
 Normal BackFlow excludes RBM and active OptTrans. The CPU supports
 `reweight=1`. The first Lanczos step requires PhysCal and excludes N-body
-operators and off-diagonal two-body terms. General-orbital BackFlow, FSZ
-N-body terms and resident CUDA execution of these features remain unsupported.
+operators and off-diagonal two-body terms.
+
+For `OrbitalGeneral`, set `NExUpdatePath=0`, `reweight=0` and `NLanczosMode=0`.
+Specify `2Sz=-1` for a fluctuating spin sector. Fixed sectors require
+spin-conserving terms. The occupied matrix now includes same-spin pairs.
+Rust evaluates its skew Pfaffian and uses complex LU for the inverse.
+The [general-orbital cases](../tests/fixtures/backflow_fsz_809/README.md)
+cover both spin choices, both scalar types and a full SR update.
+Active OptTrans, RBM and resident CUDA execution remain unsupported for BackFlow.
 
 See the [input manual](manual/07-input-files.md), [output manual](manual/09-output-files.md)
 and [C reference generation instructions](../tests/fixtures/backflow_805/README.md).

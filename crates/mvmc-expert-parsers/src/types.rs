@@ -195,6 +195,8 @@ pub struct ModParaParameters {
     pub n_data_idx_start: i64,
     /// `NDataQtySmp`.
     pub n_data_qty_smp: i64,
+    /// Expert output directory, relative to the namelist unless absolute.
+    pub output_dir: String,
     /// `CDataFileHead`.
     pub c_data_file_head: String,
     /// `CParaFileHead`.
@@ -229,17 +231,17 @@ pub struct ModParaParameters {
 }
 
 impl ModParaParameters {
-    /// C `CDataFileHead` after `GetInfoFromModPara`: `output/<head>`.
+    /// C `CDataFileHead` after `GetInfoFromModPara`: `<OutputDir>/<head>`.
     ///
     /// Rust stores the head without the prefix and writes below the output
-    /// directory (`output` next to the namelist, or `--out-dir`).
+    /// directory (`OutputDir` next to the namelist, or `--out-dir`).
     pub fn c_data_file_path_head(&self) -> String {
-        format!("output/{}", self.c_data_file_head)
+        format!("{}/{}", self.output_dir, self.c_data_file_head)
     }
 
-    /// C `CParaFileHead` after `GetInfoFromModPara`: `output/<head>`.
+    /// C `CParaFileHead` after `GetInfoFromModPara`: `<OutputDir>/<head>`.
     pub fn c_para_file_path_head(&self) -> String {
-        format!("output/{}", self.c_para_file_head)
+        format!("{}/{}", self.output_dir, self.c_para_file_head)
     }
 }
 
@@ -290,6 +292,7 @@ impl Default for ModParaParameters {
             two_sz: -1,
             n_data_idx_start: 0,
             n_data_qty_smp: 1,
+            output_dir: String::from("output"),
             c_data_file_head: String::from("zvo"),
             c_para_file_head: String::from("zqp"),
             complex_flag: 0,
@@ -1039,6 +1042,9 @@ pub struct ExpertModeData {
 
     /// Optional paired BF and BFRange definitions.
     pub backflow: Option<Backflow>,
+    /// Normalized Exchange, LocalSpinFlip and PairSpinFlip probabilities
+    /// from an explicit InUpdateWeight file.
+    pub update_weights: Option<[f64; 3]>,
 
     /// Orbital (site1, site2, idx, sign) entries.
     pub orbital_terms: Vec<OrbitalTerm>,
@@ -1150,6 +1156,7 @@ impl Default for ExpertModeData {
             rbm_section_widths: [0; 9],
             rbm_params: Default::default(),
             backflow: None,
+            update_weights: None,
             charge_rbm_phys_layer_terms: Default::default(),
             spin_rbm_phys_layer_terms: Default::default(),
             general_rbm_phys_layer_terms: Default::default(),

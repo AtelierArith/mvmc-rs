@@ -128,6 +128,31 @@ fn modpara_reader_matches_c_oracle_for_accepted_and_rejected_inputs() {
     for (name, case) in &cases {
         let path = fixture_dir().join("inputs").join(format!("{name}.def"));
         let parsed = parse_modpara_def(&path);
+        // readdef.c:3735 (1.5.0) requires two tokens for every body line.
+        if matches!(
+            name.as_str(),
+            "stale_value_missing_number" | "stale_keyword_whitespace_line"
+        ) {
+            assert_eq!(case.status, 0);
+            assert!(parsed
+                .unwrap_err()
+                .to_string()
+                .contains("malformed ModPara"));
+            rejected += 1;
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "reject_sz_minus_one" | "reject_sz_minus_one_fraction"
+        ) {
+            // The archived 1.4.0 reader rejected -1 after conversion. The
+            // canonical v1.5.0 reader stores (int)dtmp (readdef.c:3768-3792,
+            // 3892-3905), then checks orbital compatibility separately.
+            assert_eq!(case.status, -1);
+            assert_eq!(parsed.unwrap().two_sz, -1, "{name}");
+            accepted += 1;
+            continue;
+        }
         if case.status != 0 {
             rejected += 1;
             let error = parsed.expect_err(name);
@@ -150,6 +175,16 @@ fn modpara_reader_matches_c_oracle_for_accepted_and_rejected_inputs() {
         assert_eq!(p.sr_cg_remarks, case.remarks, "{name}: remarks");
         // Integer contract: exact.
         for (key, value) in rust_ints(&p) {
+            if key == "Nsite"
+                && matches!(
+                    name.as_str(),
+                    "stale_value_equals_syntax" | "stale_value_non_numeric"
+                )
+            {
+                // 1.5.0 uses strtod on "=" or "abc", both of which yield zero.
+                assert_eq!(value, 0, "{name}");
+                continue;
+            }
             assert_eq!(value, case.ints[key], "{name}: {key}");
         }
         // RndSeed < 0 is replaced by time(NULL) in C (sentinel in the oracle).
@@ -189,6 +224,47 @@ fn modpara_reader_matches_c_oracle_for_accepted_and_rejected_inputs() {
         accepted >= 20 && rejected >= 15,
         "{accepted} accepted, {rejected} rejected"
     );
+}
+
+#[test]
+fn sampler_counts_require_a_complete_positive_integer_in_c_int_range() {
+    let header = "-\nModel_Parameters 0\n-\nVMC_Cal_Parameters\n-\nCDataFileHead zvo\nCParaFileHead zqp\n-\n";
+    for keyword in ["NVMCInterval", "NVMCSample"] {
+        for raw in [
+            "",
+            "0",
+            "-1",
+            "1.1",
+            "NaN",
+            "inf",
+            "1e309",
+            "2147483648",
+            "1x",
+            "1e",
+        ] {
+            let error = parse_modpara_content(&format!("{header}{keyword} {raw}\n{keyword} 5\n"))
+                .unwrap_err();
+            assert!(error.to_string().contains(keyword), "{raw}: {error}");
+        }
+        for (raw, expected) in [
+            ("+1", 1),
+            ("2.0", 2),
+            ("1e3", 1000),
+            ("0x1p2", 4),
+            ("2147483647", 2147483647),
+        ] {
+            let p = parse_modpara_content(&format!("{header}{keyword} {raw} # trailing text\n"))
+                .unwrap();
+            assert_eq!(
+                if keyword == "NVMCInterval" {
+                    p.nvmc_interval
+                } else {
+                    p.nvmc_sample
+                },
+                expected
+            );
+        }
+    }
 }
 
 #[test]

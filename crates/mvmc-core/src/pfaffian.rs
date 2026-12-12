@@ -88,7 +88,7 @@ pub enum CalcMAllError {
         /// 1-based pivot row.
         info: usize,
     },
-    /// The computed Pfaffian was `NaN` or `±∞`.
+    /// The Pfaffian or a recovered inverse entry was `NaN` or `±∞`.
     NonFinitePfaffian {
         /// QP plane that hit the error.
         qp: usize,
@@ -902,38 +902,7 @@ fn calc_m_all_child_fsz_real(
             );
         }
     }
-    ensure_workspace_real(ws, n_size);
-    #[cfg(feature = "faer-pfaffian")]
-    if let Some(value) = faer_rebuild_real(inv_m.qp_matrix_slice_mut(qp), n_size, ws) {
-        *pf_slot = value;
-        return Ok(());
-    }
-    let pf_value = {
-        let qp_buf = inv_m.qp_matrix_slice_mut(qp);
-        let mut a = SqMat::new(qp_buf, n_size);
-        dsktf2(&mut a, &mut ws.pivots[..n_size])
-            .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
-        utu2pfa_real(&a, &ws.pivots[..n_size])
-    };
-    if !pf_value.is_finite() {
-        return Err(CalcMAllError::NonFinitePfaffian { qp });
-    }
-    *pf_slot = pf_value;
-    {
-        let qp_buf = inv_m.qp_matrix_slice_mut(qp);
-        let mut a = SqMat::new(qp_buf, n_size);
-        let mut m_work = SqMat::new(&mut ws.m_work_real[..n_size * n_size], n_size);
-        utu2inv_real(
-            &mut a,
-            &ws.pivots[..n_size],
-            &mut ws.v_t_real[..n_size - 1],
-            &mut m_work,
-        );
-    }
-    for x in inv_m.qp_matrix_slice_mut(qp) {
-        *x = -*x;
-    }
-    Ok(())
+    invert_real(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
 }
 
 // ---------------------------------------------------------------------------
@@ -981,22 +950,54 @@ fn calc_m_all_plane_real<const NATIVE_STATUS: bool>(
         }
     }
 
+    invert_real(qp, plane, n_size, pf_slot, ws)
+}
+
+// C v1.5.0 matrix.c fullSkewPairedPivots*. Full SKTRF can report a zero
+// separator between invertible blocks. INFO names only the first zero.
+// Check *all* divisors of utu2inv before recovering, even after a separator.
+fn recover_separator<T: Copy>(
+    status: Result<(), usize>,
+    a: &SqMat<'_, T>,
+    usable: impl Fn(T) -> bool,
+) -> Result<bool, usize> {
+    status.map(|_| false).or_else(|info| {
+        let n = a.n();
+        if n > 0 && n.is_multiple_of(2) && (0..n).step_by(2).all(|i| usable(a.get(i, i + 1))) {
+            Ok(true)
+        } else {
+            Err(info)
+        }
+    })
+}
+
+pub(crate) fn factor_real(
+    a: &mut SqMat<'_, f64>,
+    pivots: &mut [pfapack::PivotIndex1Based],
+) -> Result<(f64, bool), usize> {
+    let recovered = recover_separator(dsktf2(a, pivots), a, |x| x.is_finite() && x != 0.0)?;
+    Ok((utu2pfa_real(a, pivots), recovered))
+}
+
+fn invert_real(
+    qp: usize,
+    plane: &mut [f64],
+    n_size: usize,
+    pf_slot: &mut f64,
+    ws: &mut PfaPackWorkspace,
+) -> Result<(), CalcMAllError> {
     ensure_workspace_real(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
     if let Some(value) = faer_rebuild_real(plane, n_size, ws) {
         *pf_slot = value;
         return Ok(());
     }
-    let pf_value = {
-        let mut a = SqMat::new(&mut *plane, n_size);
-        dsktf2(&mut a, &mut ws.pivots[..n_size])
+    let (pf_value, recovered) =
+        factor_real(&mut SqMat::new(plane, n_size), &mut ws.pivots[..n_size])
             .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
-        utu2pfa_real(&a, &ws.pivots[..n_size])
-    };
     if !pf_value.is_finite() {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
-    *pf_slot = pf_value;
 
     {
         let mut a = SqMat::new(&mut *plane, n_size);
@@ -1013,6 +1014,10 @@ fn calc_m_all_plane_real<const NATIVE_STATUS: bool>(
     for x in plane.iter_mut() {
         *x = -*x;
     }
+    if recovered && !plane.iter().all(|x| x.is_finite()) {
+        return Err(CalcMAllError::NonFinitePfaffian { qp });
+    }
+    *pf_slot = pf_value;
     Ok(())
 }
 
@@ -1053,6 +1058,16 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
         return Err(CalcMAllError::AllZero { qp });
     }
 
+    invert_complex::<C_COMPAT, NATIVE_STATUS, false>(qp, plane, n_size, pf_slot, ws)
+}
+
+fn invert_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool, const FSZ: bool>(
+    qp: usize,
+    plane: &mut [Complex64],
+    n_size: usize,
+    pf_slot: &mut Complex64,
+    ws: &mut PfaPackWorkspace,
+) -> Result<(), CalcMAllError> {
     ensure_workspace_complex(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
     if let Some(value) = faer_rebuild_complex(plane, n_size, ws) {
@@ -1063,40 +1078,47 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
         }
         plane.copy_from_slice(&ws.buf_m_complex[..n_size * n_size]);
     }
-    let pf_value = {
+    let (pf_value, recovered) = {
         let mut a = SqMat::new(&mut *plane, n_size);
-        let result = if C_COMPAT {
+        let result = if FSZ {
+            zsktf2(&mut a, &mut ws.pivots[..n_size])
+        } else if C_COMPAT {
             zsktf2_c_compat(&mut a, &mut ws.pivots[..n_size])
         } else {
             zsktf2_turbo(&mut a, &mut ws.pivots[..n_size])
         };
-        result.map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
-        utu2pfa_complex(&a, &ws.pivots[..n_size])
+        let recovered = recover_separator(result, &a, |x| x.is_finite() && x != Complex64::ZERO)
+            .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
+        (utu2pfa_complex(&a, &ws.pivots[..n_size]), recovered)
     };
-    if if NATIVE_STATUS {
+    if if NATIVE_STATUS && !recovered {
         !(pf_value.re + pf_value.im).is_finite()
     } else {
         !pf_value.re.is_finite() || !pf_value.im.is_finite()
     } {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
-    *pf_slot = pf_value;
 
     {
         let mut a = SqMat::new(&mut *plane, n_size);
         let mut m_work = SqMat::new(&mut ws.m_work_complex[..n_size * n_size], n_size);
-        utu2inv_complex(
-            &mut a,
-            &ws.pivots[..n_size],
-            &mut ws.v_t_complex[..n_size - 1],
-            &mut m_work,
-        );
+        let pivots = &ws.pivots[..n_size];
+        let v_t = &mut ws.v_t_complex[..n_size - 1];
+        if FSZ {
+            utu2inv_complex_fsz(&mut a, pivots, v_t, &mut m_work, fsz_inverse_divide);
+        } else {
+            utu2inv_complex(&mut a, pivots, v_t, &mut m_work);
+        }
     }
 
     // `M_ZSCAL(&nsq, &minus_one, invM, &one)` -- final sign flip.
     for z in plane.iter_mut() {
         *z = -*z;
     }
+    if recovered && !plane.iter().all(|x| x.is_finite()) {
+        return Err(CalcMAllError::NonFinitePfaffian { qp });
+    }
+    *pf_slot = pf_value;
     Ok(())
 }
 
@@ -1117,43 +1139,7 @@ fn calc_m_all_child_fsz_complex(
     assemble_inv_m_fsz_complex(
         qp, ele_idx, ele_spn, slater_elm, inv_m, n_size, n_site, n_site2,
     )?;
-    ensure_workspace_complex(ws, n_size);
-    #[cfg(feature = "faer-pfaffian")]
-    if let Some(value) = faer_rebuild_complex(inv_m.qp_matrix_slice_mut(qp), n_size, ws) {
-        *pf_slot = value;
-        return Ok(());
-    }
-    let pf_value = {
-        let qp_buf = inv_m.qp_matrix_slice_mut(qp);
-        let mut a = SqMat::new(qp_buf, n_size);
-        // The authoritative FSZ path ignores the factorization's zero-pivot
-        // status and checks only whether the resulting Pfaffian is finite.
-        // This includes a zero Pfaffian with a nonfinite inverse.
-        let _ = zsktf2(&mut a, &mut ws.pivots[..n_size]);
-        utu2pfa_complex(&a, &ws.pivots[..n_size])
-    };
-    if !pf_value.re.is_finite() || !pf_value.im.is_finite() {
-        return Err(CalcMAllError::NonFinitePfaffian { qp });
-    }
-    *pf_slot = pf_value;
-
-    {
-        let qp_buf = inv_m.qp_matrix_slice_mut(qp);
-        let mut a = SqMat::new(qp_buf, n_size);
-        let mut m_work = SqMat::new(&mut ws.m_work_complex[..n_size * n_size], n_size);
-        utu2inv_complex_fsz(
-            &mut a,
-            &ws.pivots[..n_size],
-            &mut ws.v_t_complex[..n_size - 1],
-            &mut m_work,
-            fsz_inverse_divide,
-        );
-    }
-
-    for z in inv_m.qp_matrix_slice_mut(qp) {
-        *z = -*z;
-    }
-    Ok(())
+    invert_complex::<false, true, true>(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
 }
 
 // Julia's FSZ native C++ inverse uses the platform complex division runtime.
@@ -1369,13 +1355,12 @@ fn max_abs2_complex(plane: &[Complex64]) -> f64 {
 // ---------------------------------------------------------------------------
 
 // Preserve the C boundary on provider errors: INFO's row, partially published
-// factor storage, zero-product underflow, and FSZ's zero-Pfaffian behavior all
+// factor storage, and zero-product underflow all
 // depend on the reference factorization. The original plane is restored before
 // taking that path. C reads the original upper triangle, so does `Triangle::Upper`;
 // its inverse output `-A^-1` is already the sampler's convention and the Pfaffian
 // comes back as Pf(A). This also preserves C's upper authority for buffers whose
 // ignored half is not skew.
-// Nonsingular full-factor INFO separators are the documented #731 exception.
 #[cfg(feature = "faer-pfaffian")]
 fn faer_rebuild_real(plane: &mut [f64], n: usize, ws: &mut PfaPackWorkspace) -> Option<f64> {
     // Shared-factor probes gain 1.26/1.48/1.49x at n=128/256/512; n=64 is
@@ -1466,6 +1451,58 @@ fn ensure_workspace_complex(ws: &mut PfaPackWorkspace, n_size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_skew_checks_every_paired_pivot_after_a_zero_separator() {
+        // C v1.5.0 test/full_skew_recovery_unit.c. The separator between
+        // blocks 2 and 3 gives the same first INFO=4 in all three cases.
+        let mut ws = PfaPackWorkspace::new(6, PfaPackMode::Both);
+        for first in [1.5, 0.0, 1.0e-310] {
+            let mut real = [0.0; 36];
+            for (i, x) in [(0, first), (2, 2.5), (4, 3.5)] {
+                real[i + 6 * (i + 1)] = x;
+                real[i + 1 + 6 * i] = -x;
+            }
+            let input = real;
+            let mut pf = -42.0;
+            let result = invert_real(0, &mut real, 6, &mut pf, &mut ws);
+            let expected = if first == 0.0 {
+                Err(CalcMAllError::ZeroPivot { qp: 0, info: 4 })
+            } else if first < 1.0 {
+                Err(CalcMAllError::NonFinitePfaffian { qp: 0 })
+            } else {
+                Ok(())
+            };
+            assert_eq!(result, expected);
+            let expected_pf = if result.is_ok() {
+                1.5 * 2.5 * 3.5
+            } else {
+                -42.0
+            };
+            assert!((pf - expected_pf).abs() < 1e-14);
+            for fsz in [false, true] {
+                let mut z = input.map(Complex64::from);
+                let mut zpf = Complex64::from(-42.0);
+                let status = if fsz {
+                    invert_complex::<false, true, true>(0, &mut z, 6, &mut zpf, &mut ws)
+                } else {
+                    invert_complex::<true, true, false>(0, &mut z, 6, &mut zpf, &mut ws)
+                };
+                assert_eq!(status, expected);
+                assert!((zpf - expected_pf).norm() < 1e-14);
+                if result.is_ok() {
+                    for j in 0..6 {
+                        for i in 0..6 {
+                            let k = i ^ 1;
+                            let identity = f64::from(i == j);
+                            assert!((input[i + k * 6] * real[k + j * 6] + identity).abs() < 1e-14);
+                            assert!((input[i + k * 6] * z[k + j * 6] + identity).norm() < 1e-14);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "faer-pfaffian")]
     #[test]

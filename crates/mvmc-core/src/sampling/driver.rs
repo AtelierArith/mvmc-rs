@@ -23,9 +23,9 @@ use crate::observables::{calculate_ip_complex, calculate_ip_real};
 use crate::pfaffian::{calc_m_all_complex_native_info, calc_m_all_real_native_info};
 use crate::reducer::{Reducer, SingleProcessReducer};
 use crate::sampling::candidate::{
-    get_update_type, make_candidate_exchange, make_candidate_exchange_fsz, make_candidate_hopping,
-    make_candidate_hopping_fsz, make_candidate_local_spin_flip_conduction,
-    make_candidate_local_spin_flip_localspin, FszHoppingCandidate, UpdateType,
+    make_candidate_exchange, make_candidate_hopping, make_candidate_hopping_fsz,
+    make_candidate_local_spin_flip_conduction, make_candidate_local_spin_flip_localspin,
+    select_update, two_fsz_moves, FszHoppingCandidate, UpdateType,
 };
 use crate::sampling::engine::{BlockCtx, BlockError, HostEngine, SamplingEngine};
 use crate::sampling::metropolis::{
@@ -713,7 +713,8 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
     timer.stop(30);
     for out_step in 0..n_out_step {
         for _in_step in 0..n_in_step {
-            let update_type = get_update_type(n_ex_path, i_flg_general, two_sz, rng);
+            let update_type =
+                select_update(n_ex_path, i_flg_general, two_sz, data.update_weights, rng);
             match update_type {
                 UpdateType::Hopping => {
                     state.electron_config.counter[0] += 1;
@@ -1275,60 +1276,60 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
     state.electron_config.counter.fill(0);
     for out_step in 0..n_out_step {
         for _ in 0..n_in_step {
-            let update_type = get_update_type(n_ex_path, i_flg_general, two_sz, rng);
+            let update_type =
+                select_update(n_ex_path, i_flg_general, two_sz, data.update_weights, rng);
             match update_type {
-                UpdateType::Exchange => {
-                    state.electron_config.counter[2] += 1;
+                UpdateType::Exchange | UpdateType::PairSpinFlip => {
+                    let flip = update_type == UpdateType::PairSpinFlip;
+                    let counter = if flip { 6 } else { 2 };
+                    state.electron_config.counter[counter] += 1;
                     timer.start(31);
-                    let cand = make_candidate_exchange_fsz(
+                    let moves = two_fsz_moves(
+                        flip,
                         &tmp_ele_idx,
                         &tmp_ele_cfg,
                         &tmp_ele_num,
                         &tmp_ele_spn,
                         n_site,
-                        n_size,
                         rng,
                     );
                     timer.stop(31);
-                    if cand.reject {
+                    let Some([(mi, ri, di, s, u), (mj, rj, dj, t, v)]) = moves else {
                         continue;
-                    }
+                    };
                     timer.start(33);
-                    let s = cand.spin;
-                    let t = 1 - s;
-                    let mi = cand.mi;
-                    let ri = cand.ri;
-                    let rj = cand.rj;
-                    let mj = tmp_ele_cfg[rj + t as usize * n_site] as usize;
-
                     timer.start(65);
                     update_ele_config_fsz(
                         mi,
                         ri,
-                        rj,
+                        di,
                         s,
-                        s,
+                        u,
                         &mut tmp_ele_idx,
                         &mut tmp_ele_cfg,
                         &mut tmp_ele_num,
                         &mut tmp_ele_spn,
                         n_site,
                     );
-                    update_proj_cnt(
-                        ri as i64,
-                        rj as i64,
-                        s,
-                        &mut proj_cnt_new,
-                        &tmp_ele_proj_cnt,
-                        &tmp_ele_num,
-                        data,
-                    );
+                    if flip {
+                        proj_cnt_new.copy_from_slice(&tmp_ele_proj_cnt);
+                    } else {
+                        update_proj_cnt(
+                            ri as i64,
+                            rj as i64,
+                            s,
+                            &mut proj_cnt_new,
+                            &tmp_ele_proj_cnt,
+                            &tmp_ele_num,
+                            data,
+                        );
+                    }
                     update_ele_config_fsz(
                         mj,
                         rj,
-                        ri,
+                        dj,
                         t,
-                        t,
+                        v,
                         &mut tmp_ele_idx,
                         &mut tmp_ele_cfg,
                         &mut tmp_ele_num,
@@ -1336,22 +1337,24 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         n_site,
                     );
                     let mid = proj_cnt_new.clone();
-                    update_proj_cnt(
-                        rj as i64,
-                        ri as i64,
-                        t,
-                        &mut proj_cnt_new,
-                        &mid,
-                        &tmp_ele_num,
-                        data,
-                    );
+                    if !flip {
+                        update_proj_cnt(
+                            rj as i64,
+                            ri as i64,
+                            t,
+                            &mut proj_cnt_new,
+                            &mid,
+                            &tmp_ele_num,
+                            data,
+                        );
+                    }
                     timer.stop(65);
                     timer.start(66);
                     crate::sampling::updates::calculate_new_pf_m_two_fsz_complex_flat(
                         mi,
-                        s,
+                        u,
                         mj,
-                        t,
+                        v,
                         &mut pf_m_new,
                         &tmp_ele_idx,
                         &tmp_ele_spn,
@@ -1412,16 +1415,16 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         if use_rbm {
                             rbm_cnt_old.clone_from(&rbm_cnt_new);
                         }
-                        state.electron_config.counter[3] += 1;
+                        state.electron_config.counter[counter + 1] += 1;
                         accepted_total += 1;
                         n_accept_window += 1;
                     } else {
                         revert_ele_config_fsz(
                             mj,
                             rj,
-                            ri,
+                            dj,
                             t,
-                            t,
+                            v,
                             &mut tmp_ele_idx,
                             &mut tmp_ele_cfg,
                             &mut tmp_ele_num,
@@ -1431,9 +1434,9 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         revert_ele_config_fsz(
                             mi,
                             ri,
-                            rj,
+                            di,
                             s,
-                            s,
+                            u,
                             &mut tmp_ele_idx,
                             &mut tmp_ele_cfg,
                             &mut tmp_ele_num,

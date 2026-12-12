@@ -1,7 +1,8 @@
-//! Configuration-dependent pairing for C mVMC 1.5.0 normal-orbital BackFlow.
+//! Configuration-dependent pairing for C mVMC 1.5.0 BackFlow.
 //!
-//! `BFValidateSettings` restricts this path to NSPGaussLeg=1 and no OptTrans.
-//! Thus only opposite-spin blocks survive in `MakeSlaterElmBF_fcmp_qp_to`.
+//! Normal orbitals use NSPGaussLeg=1 and no OptTrans, so only opposite-spin
+//! blocks survive in `MakeSlaterElmBF_fcmp_qp_to`. FSZ antisymmetrizes
+//! directed entries for all four spin blocks in `MakeSlaterElmBF_fsz_qp`.
 //! Keep both directions in C summation order even if roundoff makes the
 //! resulting blocks slightly different from exact negative transposes.
 
@@ -10,6 +11,8 @@ use mvmc_expert_parsers::{Backflow, ExpertModeData};
 use num_complex::Complex64;
 
 use crate::state::SlaterMatrixData;
+
+pub(crate) mod fsz;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -72,7 +75,7 @@ fn parameter_index(size: usize, left: usize, right: usize) -> usize {
     a * size - a * (a + 1) / 2 + b
 }
 
-struct Pairing<'a> {
+pub(super) struct Pairing<'a> {
     data: &'a ExpertModeData,
     bf: &'a Backflow,
     counts: Counts,
@@ -80,7 +83,7 @@ struct Pairing<'a> {
 }
 
 impl<'a> Pairing<'a> {
-    fn new(data: &'a ExpertModeData, ele_num: &[i64]) -> Self {
+    pub(super) fn new(data: &'a ExpertModeData, ele_num: &[i64]) -> Self {
         let bf = data.backflow.as_ref().expect("validated BackFlow");
         Self {
             data,
@@ -90,7 +93,7 @@ impl<'a> Pairing<'a> {
         }
     }
 
-    fn project(&mut self, qp: usize) {
+    pub(super) fn project(&mut self, qp: usize) {
         for (i, mapped) in self.translated.iter_mut().enumerate() {
             *mapped = crate::qp::translated_site(self.data, i, 0, qp, true);
         }
@@ -103,14 +106,21 @@ impl<'a> Pairing<'a> {
         i: usize,
         j: usize,
         spin: usize,
+        fsz_spin: Option<usize>,
         mut visit: impl FnMut(usize, Option<usize>, f64),
     ) {
+        let n = self.bf.ranges.len();
+        let other = fsz_spin.unwrap_or(1 - spin);
         let indices = self.data.orbital_idx_matrix.as_ref().unwrap();
         let signs = self.data.orbital_sgn_matrix.as_ref().unwrap();
         let mut emit = |left: Entry, right: Entry, parameter, scale: i64| {
             let (k, sk) = self.translated[left.site];
             let (l, sl) = self.translated[right.site];
-            let (u, v) = if spin == 0 { (k, l) } else { (l, k) };
+            let (u, v) = match fsz_spin {
+                Some(t) => (k + spin * n, l + t * n),
+                None if spin == 0 => (k, l),
+                None => (l, k),
+            };
             // BFValidateSeamTransforms guarantees phase(Ti,Tk)=si*sk*phase(i,k).
             // Both center signs cancel against the QP endpoint signs.
             let sign = scale * left.phase * right.phase * sk * sl * signs[u][v];
@@ -122,7 +132,7 @@ impl<'a> Pairing<'a> {
                 continue;
             }
             for xm in usize::from(xn == 0)..4 {
-                let right = self.counts.group(j, 1 - spin, xm);
+                let right = self.counts.group(j, other, xm);
                 for &k in left {
                     for &l in right {
                         let p = parameter_index(self.bf.n_range_idx, k.coordinate, l.coordinate);
@@ -131,10 +141,11 @@ impl<'a> Pairing<'a> {
                 }
             }
         }
-        let eta = !self.counts.group(i, 0, 1).is_empty() || !self.counts.group(j, 0, 1).is_empty();
+        let eta =
+            !self.counts.group(i, spin, 1).is_empty() || !self.counts.group(j, other, 1).is_empty();
         emit(
             self.counts.group(i, spin, 0)[0],
-            self.counts.group(j, 1 - spin, 0)[0],
+            self.counts.group(j, other, 0)[0],
             eta.then_some(0),
             1,
         );
@@ -148,15 +159,84 @@ impl<'a> Pairing<'a> {
         }
     }
 
-    fn value(&self, i: usize, j: usize, spin: usize) -> Complex64 {
+    fn oriented(&self, i: usize, j: usize, spin: usize, fsz_spin: Option<usize>) -> Complex64 {
         let mut value = Complex64::ZERO;
-        self.terms(i, j, spin, |orb, p, sign| {
+        self.terms(i, j, spin, fsz_spin, |orb, p, sign| {
             value += self.coefficient(p) * sign * self.data.slater_params[orb];
         });
+        value
+    }
+
+    fn value(&self, i: usize, j: usize, spin: usize) -> Complex64 {
+        let value = self.oriented(i, j, spin, None);
         if spin == 0 {
             value
         } else {
             -value
+        }
+    }
+
+    pub(super) fn value_fsz(&self, i: usize, j: usize, s: usize, t: usize) -> Complex64 {
+        self.oriented(i, j, s, Some(t)) - self.oriented(j, i, t, Some(s))
+    }
+
+    /// C SlaterElmBFDiff_fsz and BackFlowDiff_fsz contract each directed
+    /// entry with the skew inverse. Both orientations are visited, so
+    /// antisymmetrization cancels the Pfaffian derivative's factor 1/2.
+    fn derivatives_fsz(
+        &mut self,
+        idx: &[i64],
+        spins: &[i64],
+        matrix: &SlaterMatrixData,
+        ip: Complex64,
+        orbital_out: &mut [Complex64],
+        bf_out: &mut [Complex64],
+    ) {
+        let inv_ip = crate::c_complex::divide(Complex64::ONE, ip);
+        let mut orbital = vec![Complex64::ZERO; self.data.slater_params.len()];
+        let mut bf = vec![Complex64::ZERO; 2 * self.bf.params.len()];
+        orbital_out.fill(Complex64::ZERO);
+        bf_out.fill(Complex64::ZERO);
+        let weights = &self.data.qp_weights.as_ref().unwrap().qp_full_weight;
+        for (qp, &weight) in weights.iter().enumerate() {
+            self.project(qp);
+            orbital.fill(Complex64::ZERO);
+            bf.fill(Complex64::ZERO);
+            for (i, &ri) in idx.iter().enumerate() {
+                for (j, &rj) in idx.iter().enumerate() {
+                    let pref = -matrix.inv_m.get(qp, j, i) * matrix.pf_m[qp];
+                    self.terms(
+                        ri as usize,
+                        rj as usize,
+                        spins[i] as usize,
+                        Some(spins[j] as usize),
+                        |orb, p, sign| {
+                            orbital[orb] += pref * (self.coefficient(p) * sign);
+                            if let Some(k) = p {
+                                let term = pref * (sign * self.data.slater_params[orb]);
+                                bf[2 * k] += term;
+                                // Eta only depends on Re(ProjBF[0]).
+                                if k != 0 {
+                                    bf[2 * k + 1] += term * Complex64::I;
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            // C applies 1/ip inside the QP reduction for BackFlow,
+            // and after the reduction for Slater parameters.
+            for (out, &z) in orbital_out.as_chunks_mut::<2>().0.iter_mut().zip(&orbital) {
+                out[0] += weight * z;
+                out[1] += weight * z * Complex64::I;
+            }
+            let scale = weight * inv_ip;
+            for (out, &z) in bf_out.iter_mut().zip(&bf) {
+                *out += scale * z;
+            }
+        }
+        for out in orbital_out {
+            *out *= inv_ip;
         }
     }
 }
@@ -169,6 +249,16 @@ pub(crate) fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut Slate
     slater.fill(Complex64::ZERO);
     for (qp, plane) in slater.chunks_exact_mut(4 * n * n).enumerate() {
         pairing.project(qp);
+        if data.i_flg_orbital_general != 0 {
+            for a in 0..2 * n {
+                for b in a + 1..2 * n {
+                    let z = pairing.value_fsz(a % n, b % n, a / n, b / n);
+                    plane[a * (2 * n) + b] = z;
+                    plane[b * (2 * n) + a] = -z;
+                }
+            }
+            continue;
+        }
         for i in 0..n {
             for j in 0..n {
                 plane[i * (2 * n) + n + j] = pairing.value(i, j, 0);
@@ -368,9 +458,11 @@ pub(crate) fn refresh(
 /// Log derivatives in C's interleaved real/imaginary SR slots. Collect all
 /// terms using the same parameter before contracting each occupied pair, as
 /// in BFCanonicalDirectedDerivativeCoefficients and BackFlowDiffCanonical_fcmp.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn derivatives(
     data: &ExpertModeData,
     ele_idx: &[i64],
+    ele_spn: Option<&[i64]>,
     ele_num: &[i64],
     matrix: &SlaterMatrixData,
     ip: Complex64,
@@ -378,6 +470,10 @@ pub(crate) fn derivatives(
     bf_out: &mut [Complex64],
 ) {
     let mut pairing = Pairing::new(data, ele_num);
+    if let Some(spins) = ele_spn {
+        pairing.derivatives_fsz(ele_idx, spins, matrix, ip, orbital_out, bf_out);
+        return;
+    }
     let mut coeff = vec![Complex64::ZERO; data.slater_params.len() + pairing.bf.params.len()];
     let ne = ele_idx.len() / 2;
     let real = !matrix.pf_m_real.is_empty();
@@ -410,7 +506,7 @@ pub(crate) fn derivatives(
                 let contraction = factor * inv;
                 coeff.fill(Complex64::ZERO);
                 let (orbital, bf) = coeff.split_at_mut(data.slater_params.len());
-                pairing.terms(ri as usize, rj as usize, spin, |orb, p, sign| {
+                pairing.terms(ri as usize, rj as usize, spin, None, |orb, p, sign| {
                     let sign = if spin == 0 { sign } else { -sign };
                     orbital[orb] += pairing.coefficient(p) * sign;
                     if let Some(k) = p {
@@ -543,12 +639,96 @@ mod tests {
         let ip = overlap(&data, IDX, NUM, true);
         let mut orb = [Complex64::ZERO; 32];
         let mut bf = [Complex64::ZERO; 20];
-        derivatives(&data, IDX, NUM, &matrix, ip, &mut orb, &mut bf);
+        derivatives(&data, IDX, None, NUM, &matrix, ip, &mut orb, &mut bf);
+        check_derivatives(&mut data, ip, &orb, &bf, |data| {
+            overlap(data, IDX, NUM, true)
+        });
+    }
+
+    #[test]
+    fn fsz_directed_orbital_and_backflow_derivatives_match_centered_differences() {
+        // Interleave spin slots so their spin cannot be inferred from i/ne.
+        let idx = [0, 0, 2, 1];
+        let spins = [1, 0, 1, 0];
+        let mut data = ring();
+        data.i_flg_orbital_general = 1;
+        data.modpara.n_orbital_idx = 28;
+        let mut indices = vec![vec![0; 8]; 8];
+        let mut signs = vec![vec![0; 8]; 8];
+        let mut k = 0;
+        for i in 0..8 {
+            for j in i + 1..8 {
+                indices[i][j] = k;
+                indices[j][i] = k;
+                signs[i][j] = 1;
+                signs[j][i] = -1;
+                k += 1;
+            }
+        }
+        data.orbital_idx_matrix = Some(indices);
+        data.orbital_sgn_matrix = Some(signs);
+        data.slater_params = (0..28)
+            .map(|k| Complex64::new(((k * 7 + 1) % 11) as f64, k as f64 / 8.0))
+            .collect();
+        let mut matrix = SlaterMatrixData::zeros(2, 4, 2, true);
+        rebuild(&data, NUM, &mut matrix);
+        crate::pfaffian::calc_m_all_fsz_complex(
+            &idx,
+            &spins,
+            &matrix.slater_elm,
+            &mut matrix.inv_m,
+            &mut matrix.pf_m,
+            0,
+            2,
+            4,
+            2,
+            &crate::state::ThreadedPfaPackWorkspace::new(4, 1),
+        )
+        .unwrap();
+        let ip = crate::observables::calculate_ip_complex(&matrix.pf_m, 0, 2, &data);
+        let mut orb = [Complex64::ZERO; 56];
+        let mut bf = [Complex64::ZERO; 20];
+        derivatives(
+            &data,
+            &idx,
+            Some(&spins),
+            NUM,
+            &matrix,
+            ip,
+            &mut orb,
+            &mut bf,
+        );
+        check_derivatives(&mut data, ip, &orb, &bf, |data| {
+            rebuild(data, NUM, &mut matrix);
+            let mut ip = Complex64::ZERO;
+            for (qp, &weight) in data
+                .qp_weights
+                .as_ref()
+                .unwrap()
+                .qp_full_weight
+                .iter()
+                .enumerate()
+            {
+                // Pf of the occupied 4x4 matrix, expanded along row 0.
+                let a = |i: usize, j: usize| matrix.slater_elm.get(qp, i, j);
+                ip += weight * (a(4, 0) * a(6, 1) - a(4, 6) * a(0, 1) + a(4, 1) * a(0, 6));
+            }
+            ip
+        });
+    }
+
+    fn check_derivatives(
+        data: &mut ExpertModeData,
+        ip: Complex64,
+        orb: &[Complex64],
+        bf: &[Complex64],
+        mut overlap_at: impl FnMut(&ExpertModeData) -> Complex64,
+    ) {
         // These two-pair Pfaffians are quadratic in each coordinate, so
         // centered differences have no truncation error. The binary step
         // makes cancellation cost at most ~12 bits at this scale.
         let h = 1.0 / 4096.0;
-        for (k, &analytic) in orb.iter().chain(&bf).enumerate() {
+        for (k, &analytic) in orb.iter().chain(bf).enumerate() {
             let mut eval = |step: f64| {
                 let mut all = data
                     .slater_params
@@ -560,7 +740,7 @@ mod tests {
                 } else {
                     p.im += step;
                 }
-                overlap(&data, IDX, NUM, true)
+                overlap_at(data)
             };
             let plus = eval(h);
             let minus = eval(-2.0 * h);

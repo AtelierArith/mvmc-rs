@@ -23,7 +23,7 @@ use num_complex::Complex64;
 use crate::c_timer::CTimer;
 use crate::reducer::Reducer;
 use crate::sampling::candidate::{
-    get_update_type, make_candidate_exchange, make_candidate_hopping, UpdateType,
+    make_candidate_exchange, make_candidate_hopping, select_update, UpdateType,
 };
 use crate::sampling::driver::sampling_log_ip_real;
 use crate::sampling::metropolis::{
@@ -495,8 +495,13 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
     ) -> Result<(), BlockError> {
         let out_step = ctx.out_step as i64;
         for in_step in 0..n_in_step {
-            let update_type =
-                get_update_type(ctx.n_ex_path, ctx.i_flg_general, ctx.two_sz, ctx.rng);
+            let update_type = select_update(
+                ctx.n_ex_path,
+                ctx.i_flg_general,
+                ctx.two_sz,
+                ctx.data.update_weights,
+                ctx.rng,
+            );
             let position = move |move_kind| RepairPosition {
                 out_step,
                 in_step: in_step as i64,

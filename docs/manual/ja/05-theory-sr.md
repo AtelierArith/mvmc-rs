@@ -208,7 +208,7 @@ Rust はこのステップを厳密な何もしない処理として飛ばしま
 
 最後のステップの後、`OutputOptData` が `zqp_opt.dat` を書き出します。$\langle H\rangle$、$\langle H^2\rangle$ および各パラメータについて、ウィンドウの
 平均(実部、虚部)と標本標準偏差 $\sqrt{\sum|x_s-\bar x|^2/(n-1)}$(1量あたり3つの数)を書き、続いてパラメータブロックごとに、ウィンドウ平均のみを含む1ファイルを書きます。
-`NSROptItrSmp = 1` の場合は最後の値だけが(値, 0)の組として書かれ、ブロックごとのファイルは書かれません。`zqp_opt.dat` の最適化されたパラメータは、
+`NSROptItrSmp = 1` の場合は最後の値だけが(実部, 虚部, 0)の3つ組として書かれ、ブロックごとのファイルは書かれません。`zqp_opt.dat` の最適化されたパラメータは、
 後の PhysCal 実行の入力になります([第6章](06-theory-observables-lanczos.md)、[8.2](08-running.md#82-固定パラメータでの物理量計算))。
 
 > **実装**
@@ -220,4 +220,4 @@ Rust はこのステップを厳密な何もしない処理として飛ばしま
 > - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:616`
-> - 整合性: ウィンドウは `step >= NSROptItrStep - NSROptItrSmp` です。Rust は `NSROptItrSmp > NSROptItrStep` を事前に拒否します("nsteps must be >= nsmp; C leaves oversized-window rows unwritten"、`validate_optimization_window`、`run.rs:1638`)。標準偏差の式は、どちらも `creal(data*conj(data))` の `sqrt(var/(n-1))` です。コマンドラインの `--nsteps`/`--nsmp` による上書きは、ウィンドウについて `NSROptItrStep`/`NSROptItrSmp` を変更します。
+> - 整合性: ウィンドウは `step >= NSROptItrStep - NSROptItrSmp` です。Rust は `NSROptItrSmp > NSROptItrStep` を事前に拒否します("nsteps must be >= nsmp"、`validate_optimization_window`、`run.rs:1638`)。標準偏差の式は、どちらも `creal(data*conj(data))` の `sqrt(var/(n-1))` です。コマンドラインの `--nsteps`/`--nsmp` による上書きは、ウィンドウについて `NSROptItrStep`/`NSROptItrSmp` を変更します。

@@ -119,11 +119,11 @@ fn defaults_and_modpara_keys_follow_c() {
 
 #[test]
 fn ncond_rule_and_orbital_mode_judgement_follow_c() {
-    // Ne (documented) is not enough: with an orbital file Ne=(NLocSpn+Ncond)/2.
+    // Ne 4 fills both sectors and leaves no gap index.
     let text = message(definition(&base("no-ncond", "Ne 4\n2Sz 0\n", "")));
     assert!(text.contains("Ncond"), "{text}");
     assert!(message(definition(&base("odd", "Ncond 3\n2Sz 0\n", "")))
-        .contains("NCond (in modpara.def) must be even"));
+        .contains("NLocalSpin + NCond must be even"));
     // 2Sz is -1 unless given, which C rejects for AP-only orbitals.
     assert!(message(definition(&base("sz", "Ncond 4\n", ""))).contains("2Sz=-1"));
     assert!(
@@ -352,4 +352,40 @@ fn c_number_formats() {
         expected *= 0.1;
     }
     assert_eq!(convergence_threshold(10).to_bits(), expected.to_bits());
+}
+
+#[test]
+fn kondo_pair_orbitals_count_local_spins_and_accept_ne_without_ncond() {
+    let dir = base("kondo", "Ne 2\n2Sz 0\n", "");
+    dir.write(
+        "locspn.def",
+        &(header("NlocalSpin", 1) + "1 0\n0 1\n2 0\n3 0\n"),
+    );
+    for count in ["Ne 2", "Ncond 3", "Ne 9\nNcond 3"] {
+        dir.write("modpara.def", &modpara(&format!("{count}\n2Sz 0\n")));
+        let def = definition(&dir).unwrap();
+        assert_eq!((def.ncond, def.ne, def.nsize), (3, 2, 4));
+    }
+    for count in ["Ncond 2", "Ncond -3", "Ne 2147483647", "Ne 0", ""] {
+        dir.write("modpara.def", &modpara(&format!("{count}\n2Sz 0\n")));
+        assert!(definition(&dir).is_err(), "{count}");
+    }
+    dir.write(
+        "namelist.def",
+        "ModPara modpara.def\nLocSpin locspn.def\nTrans trans.def\n",
+    );
+    dir.write("modpara.def", &modpara("Ncond 2\n2Sz 0\n"));
+    assert_eq!(definition(&dir).unwrap().nsize, 3);
+}
+
+#[test]
+fn kondo_locspin_rejects_malformed_duplicate_and_miscounted_flags() {
+    let dir = base("kondo-invalid", "Ne 2\n2Sz 0\n", "");
+    for body in ["0 0\n1 0", "0 1\n0 0", "0 2\n1 0", "0 1\n1"] {
+        dir.write(
+            "locspn.def",
+            &(header("NlocalSpin", 1) + body + "\n2 0\n3 0\n"),
+        );
+        assert!(message(definition(&dir)).contains("LocSpin"));
+    }
 }

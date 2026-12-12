@@ -643,14 +643,11 @@ pub fn output_opt_data(
         _ => point.parameters[index - 2],
     };
     if window.len() == 1 {
-        // v1.5.0 BackFlow restarts require the imaginary part even for
-        // a single record. Existing v1.4.0 calculations use real/zero pairs.
+        // C v1.5.0 avevar.c keeps the restart width independent of the window.
         for index in 0..width + 2 {
             let z = value(&window[0], index);
             write!(f, "{} ", format_c_double(z.re))?;
-            if data.backflow.is_some() {
-                write!(f, "{} ", format_c_double(z.im))?;
-            }
+            write!(f, "{} ", format_c_double(z.im))?;
             write!(f, "{} ", format_c_double(0.0))?;
         }
         writeln!(f)?;

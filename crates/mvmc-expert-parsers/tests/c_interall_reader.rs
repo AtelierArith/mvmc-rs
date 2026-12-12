@@ -1,4 +1,4 @@
-//! Actual-C InterAll acceptance, scan carry and coefficient-bit expectations.
+//! Canonical C v1.5.0 InterAll acceptance and coefficient expectations.
 use mvmc_expert_parsers::parse_expert_mode_files;
 use mvmc_expert_parsers::parsers::interall::parse_interall_content;
 use std::fs;
@@ -9,6 +9,13 @@ mod numerical_comparison;
 #[test]
 fn interall_headers_counts_sites_spins_and_scan_values_match_native_c() {
     let fixture = include_str!("../../../tests/fixtures/interall/c_reader.txt");
+    // Reuse the original payloads and apply only changes observed in the
+    // Linux v1.5.0 C reader. See c_reader_150.md for reproduction.
+    let mut delta: std::collections::HashMap<_, _> =
+        include_str!("../../../tests/fixtures/interall/c_reader_150_delta.txt")
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .collect();
     let rows: Vec<_> = fixture
         .lines()
         .filter(|row| !row.starts_with('#'))
@@ -21,7 +28,12 @@ fn interall_headers_counts_sites_spins_and_scan_values_match_native_c() {
     for record in rows.as_chunks::<3>().0 {
         let header: Vec<_> = record[0].split_whitespace().collect();
         let name = header[0];
-        let expected = header[3] == "1";
+        let reference = delta.remove(name).unwrap_or(if header[3] == "1" {
+            record[2]
+        } else {
+            "reject"
+        });
+        let expected = reference != "reject";
         accepted += usize::from(expected);
         let payload: Vec<_> = record[1]
             .as_bytes()
@@ -36,8 +48,7 @@ fn interall_headers_counts_sites_spins_and_scan_values_match_native_c() {
             format!(
                 "--------------------\nModel_Parameters 0\n--------------------\nVMC_Cal_Parameters\n--------------------\nCDataFileHead zvo\nCParaFileHead zqp\n--------------------\nNsite {}\nNe 1\nNMPTrans 1\n{}",
                 header[1],
-                // C modpara rejects an explicit `2Sz -1`; FSZ (-1) is the default.
-                if header[2] == "-1" { String::new() } else { format!("2Sz {}\n", header[2]) }
+                format_args!("2Sz {}\n", header[2])
             ),
         )
         .unwrap();
@@ -46,19 +57,20 @@ fn interall_headers_counts_sites_spins_and_scan_values_match_native_c() {
             "ModPara modpara.def\nInterAll interall.def\n",
         )
         .unwrap();
-        let data = parse_expert_mode_files(directory.join("namelist.def")).unwrap();
-        let actual = data.input_errors.is_empty();
+        let data = parse_expert_mode_files(directory.join("namelist.def"));
+        let actual = data.is_ok();
         if actual != expected {
             failures.push(format!(
                 "{name}: Rust acceptance={actual}, C={expected}; {:?}",
-                data.input_errors
+                data.err()
             ));
             continue;
         }
         if !expected {
             continue;
         }
-        let expected_terms: Vec<_> = record[2].split('|').filter(|row| !row.is_empty()).collect();
+        let data = data.unwrap();
+        let expected_terms: Vec<_> = reference.split('|').filter(|row| !row.is_empty()).collect();
         if data.inter_all_terms.len() != expected_terms.len() {
             failures.push(format!(
                 "{name}: Rust terms={}, C={}",
@@ -104,7 +116,8 @@ fn interall_headers_counts_sites_spins_and_scan_values_match_native_c() {
     }
     fs::remove_dir_all(directory).unwrap();
     assert_eq!(rows.len(), 463 * 3);
-    assert_eq!(accepted, 411);
+    assert!(delta.is_empty());
+    assert_eq!(accepted, 309);
     assert!(
         failures.is_empty(),
         "{} mismatches:\n{}",
@@ -188,10 +201,15 @@ fn generic_loader_rejects_duplicate_keyword_and_reports_single_entry_errors() {
         "InterAll bad.def\nModPara modpara.def\n",
     )
     .unwrap();
-    let invalid = parse_expert_mode_files(directory.join("namelist.def")).unwrap();
-    assert!(invalid.inter_all_terms.is_empty());
-    assert_eq!(invalid.input_errors.len(), 1);
-    assert!(invalid.input_errors[0].contains("InterAll"));
-    assert!(invalid.input_errors[0].contains("row count"));
+    let invalid = parse_expert_mode_files(directory.join("namelist.def"))
+        .unwrap_err()
+        .to_string();
+    assert!(invalid.contains("InterAll"));
+    assert!(invalid.contains("row count"));
+    fs::remove_file(directory.join("bad.def")).unwrap();
+    let missing = parse_expert_mode_files(directory.join("namelist.def"))
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("Required InterAll file not found"));
     fs::remove_dir_all(directory).unwrap();
 }

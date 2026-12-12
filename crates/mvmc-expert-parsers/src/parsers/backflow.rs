@@ -170,6 +170,49 @@ pub(crate) fn parse(
     Ok(bf)
 }
 
+fn validate_fsz(data: &ExpertModeData) -> Result<(), String> {
+    let p = &data.modpara;
+    if p.nex_update_path != 0 || p.reweight != 0 || p.lanczos_mode != 0 {
+        return Err("FSZ BackFlow requires NExUpdatePath=0, reweight=0 and NLanczosMode=0".into());
+    }
+    if p.vmc_calc_mode == 0 && !data.optimization_flags.contains(&1) {
+        return Err(
+            "FSZ BackFlow optimization requires at least one optimized variational parameter"
+                .into(),
+        );
+    }
+    if p.two_sz == -1 {
+        return Ok(());
+    }
+    // C BFValidateFszDefinitionDetails checks each factor independently.
+    let invalid = |name| format!("FSZ BackFlow spin-changing {name} terms require 2Sz=-1");
+    if data.transfer_terms.iter().any(|t| t.spin1 != t.spin2) {
+        return Err(invalid("Trans"));
+    }
+    if data.green_one_terms.iter().any(|t| t.spin1 != t.spin2) {
+        return Err(invalid("OneBodyG"));
+    }
+    if data
+        .green_two_terms
+        .iter()
+        .any(|t| t.spin1 != t.spin2 || t.spin3 != t.spin4)
+    {
+        return Err(invalid("TwoBodyG"));
+    }
+    if data.n_body_g.iter().flatten().any(|f| f[1] != f[3]) {
+        return Err(invalid("NBodyG"));
+    }
+    if data
+        .n_body_inter_all
+        .iter()
+        .flat_map(|(f, _)| f)
+        .any(|f| f[1] != f[3])
+    {
+        return Err(invalid("NBodyInterAll"));
+    }
+    Ok(())
+}
+
 /// Validate BackFlow geometry and active symmetry operations, including after
 /// programmatic edits. Unused TransSym rows impose no seam constraints.
 pub fn validate_backflow(data: &ExpertModeData) -> Result<(), String> {
@@ -184,11 +227,11 @@ pub fn validate_backflow(data: &ExpertModeData) -> Result<(), String> {
         return Ok(());
     };
     let p = &data.modpara;
-    if data.i_flg_orbital_general != 0 || data.i_flg_orbital_parallel != 0 {
-        return Err("BackFlow currently requires normal orbitals".into());
+    if data.i_flg_orbital_general != 0 {
+        validate_fsz(data)?;
     }
     if p.n_orbital_idx <= 0 || data.orbital_terms.is_empty() {
-        return Err("BackFlow requires Orbital or OrbitalAntiParallel".into());
+        return Err("BackFlow requires orbital parameters".into());
     }
     if p.nmp_trans < 0
         && data

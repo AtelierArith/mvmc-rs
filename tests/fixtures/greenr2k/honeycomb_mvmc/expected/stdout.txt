@@ -8,6 +8,7 @@
      CalcMod file : 
    Read from modpara.def
      FileHead : zvo
+     OutputDir : output
      Number of site :            8
      Method : mVMC
      Start Index :            3

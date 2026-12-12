@@ -240,9 +240,16 @@ fn every_family_failed_io_and_consumed_record_preserves_all_caller_data() {
 }
 
 #[test]
-fn zero_count_clears_only_selected_family_and_ignores_original_body() {
-    let input = Input::new(0, "ignored malformed body\n");
+fn zero_count_clears_only_selected_family() {
     for kind in kinds() {
+        let input = Input::new(
+            0,
+            if kind == Kind::Transfer {
+                ""
+            } else {
+                "ignored malformed body\n"
+            },
+        );
         let mut data = data();
         let before = unrelated(&data, kind);
         load_hamiltonian_definition(&mut data, kind, &input.0).unwrap();
@@ -260,9 +267,13 @@ fn zero_count_clears_only_selected_family_and_ignores_original_body() {
 }
 
 #[test]
-fn typed_transfer_omitted_imaginary_field_carries_initialized_then_previous_value() {
-    let input = Input::new(3, "0 0 1 1 0.5\n2 1 0 0 -2 0.25\n1 0 3 1 4\n");
+fn typed_transfer_requires_explicit_imaginary_fields_before_publishing() {
     let mut data = data();
+    let incomplete = Input::new(2, "2 1 0 0 -2 0.25\n1 0 3 1 4\n");
+    let original = data.transfer_terms.clone();
+    assert!(load_hamiltonian_definition(&mut data, Kind::Transfer, &incomplete.0).is_err());
+    assert_eq!(data.transfer_terms, original);
+    let input = Input::new(3, "0 0 1 1 0.5 0\n2 1 0 0 -2 0.25\n1 0 3 1 4 0.25\n");
     load_hamiltonian_definition(&mut data, Kind::Transfer, &input.0).unwrap();
     assert_eq!(
         data.transfer_terms

@@ -204,7 +204,30 @@ pub fn validate_sr_storage_contract(p: &ModParaParameters) -> Result<(), String>
 /// `NVMCCalMode` selects a calculation. `TwoBodyGEx` is read in every mode
 /// and only consumed by PhysCal, so optimization accepts and ignores it.
 fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
+    let p = &data.modpara;
+    if p.nelec <= 0 {
+        return Err(format!("NElec must be positive, got {}", p.nelec));
+    }
+    let local = i128::from(p.nlocspin);
+    let conduction = 2 * i128::from(p.nelec) - local;
+    let capacity = 2 * (i128::from(p.nsite) - local);
+    if conduction < 0 || conduction > capacity {
+        return Err(format!(
+            "conduction electron count {conduction} must be between 0 and 2*(Nsite-NLocalSpin) = {capacity}"
+        ));
+    }
+    // The FSZ sampler starts at Sz=0 for the unconstrained sentinel -1.
+    // Reject impossible fixed spin populations before initializing any rank.
+    let sz = i128::from(p.two_sz / 2).abs();
+    let pairs = i128::from(p.nelec);
+    if data.i_flg_orbital_general != 0 && (sz > pairs || pairs + sz > i128::from(p.nsite)) {
+        return Err(format!(
+            "2Sz={} cannot fit Ne={} on {} sites",
+            p.two_sz, p.nelec, p.nsite
+        ));
+    }
     mvmc_expert_parsers::validate_backflow(data)?;
+    mvmc_expert_parsers::validate_update_weights(data)?;
     if data.backflow.is_some()
         && (data.slater_params.is_empty()
             || data
@@ -215,9 +238,7 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
         return Err("BackFlow requires valid orbital coefficients".into());
     }
     if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
-        if data.i_flg_orbital_general != 0 {
-            return Err("NBodyG and NBodyInterAll currently require normal orbitals".into());
-        }
+        let explicit_spins = data.i_flg_orbital_general != 0;
         if (!data.n_body_inter_all.is_empty() || data.backflow.is_some())
             && (!crate::run::get_all_complex_flag(data)? || data.modpara.lanczos_mode != 0)
         {
@@ -233,11 +254,11 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             .chain(data.n_body_inter_all.iter().map(|(f, _)| f))
         {
             if factors.is_empty()
-                || factors
-                    .iter()
-                    .any(|&[i, s, j, t]| i >= ns || j >= ns || s > 1 || s != t)
+                || factors.iter().any(|&[i, s, j, t]| {
+                    i >= ns || j >= ns || s > 1 || t > 1 || (!explicit_spins && s != t)
+                })
             {
-                return Err("invalid N-body factors for normal orbitals".into());
+                return Err("invalid N-body factor site or spin for this orbital mode".into());
             }
         }
         if data.n_body_inter_all.iter().any(|(_, z)| !z.is_finite()) {
@@ -263,6 +284,7 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             // C reads TwoBodyGEx in every mode and only uses it for PhysCal.
             "BF"
             | "BFRange"
+            | "InUpdateWeight"
             | "NBodyG"
             | "NBodyInterAll"
             | "PairHop"
@@ -354,6 +376,39 @@ fn validate_inter_all(data: &ExpertModeData) -> Result<(), String> {
     Ok(())
 }
 
+/// The real local-energy kernel cannot retain the imaginary contribution
+/// to the second moment. Mirror C v1.5.0 readdef.c before sampling.
+fn validate_hamiltonian_mode(data: &ExpertModeData) -> Result<(), String> {
+    if crate::run::get_all_complex_flag(data)?
+        || (data.backflow.is_some()
+            && data.i_flg_orbital_general != 0
+            && data.modpara.lanczos_mode == 0)
+    {
+        return Ok(());
+    }
+    for (name, index) in [
+        (
+            "Trans",
+            data.transfer_terms
+                .iter()
+                .position(|term| term.value.im != 0.0),
+        ),
+        (
+            "InterAll",
+            data.inter_all_terms
+                .iter()
+                .position(|term| term.value.im != 0.0),
+        ),
+    ] {
+        if let Some(row) = index {
+            return Err(format!(
+                "{name} row {row} has an imaginary coefficient. Use ComplexType 1 for the orbital."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate parameter-optimization entry points before initialization or IO.
 pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     crate::run::get_all_complex_flag(data)?;
@@ -374,6 +429,7 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
         ));
     }
     validate_inter_all(data)?;
+    validate_hamiltonian_mode(data)?;
     validate_namelist_sections(data)?;
     if !data.input_errors.is_empty() {
         return Err(format!(
@@ -384,7 +440,6 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     // Avoid silently clamping malformed dimensions in the current runner.
     for (name, value) in [
         ("Nsite", p.nsite),
-        ("NElec", p.nelec),
         ("NVMCWarmUp", p.nvmc_warmup),
         ("NSROptItrStep", p.nsr_opt_itr_step),
     ] {
@@ -417,6 +472,7 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
     validate_modpara(p, data.backflow.is_some())?;
     validate_orbital_two_sz(data)?;
     validate_inter_all(data)?;
+    validate_hamiltonian_mode(data)?;
     validate_grouped_runtime(data, RuntimeEntryPoint::PhysCal)?;
     if p.lanczos_mode > 0 {
         // C reaches this error through an `else if` after the NSPGaussLeg
@@ -472,6 +528,84 @@ fn mpi_requested(get: impl Fn(&str) -> Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mpi_requested;
+
+    #[test]
+    fn kondo_particle_counts_must_fit_the_itinerant_sites() {
+        let mut data = mvmc_expert_parsers::ExpertModeData::new();
+        data.modpara.nsite = 8;
+        data.modpara.nlocspin = 4;
+        data.modpara.nmp_trans = 1;
+        data.modpara.two_sz = 0;
+        for ne in [0, 1, 7] {
+            data.modpara.nelec = ne;
+            for error in [
+                super::validate_phys_cal(&data),
+                super::validate_para_opt(&data),
+            ] {
+                let error = error.unwrap_err();
+                assert!(
+                    error.contains(if ne == 0 {
+                        "NElec"
+                    } else {
+                        "conduction electron"
+                    }),
+                    "{error}"
+                );
+            }
+        }
+        for ne in [2, 6] {
+            data.modpara.nelec = ne;
+            super::validate_namelist_sections(&data).unwrap();
+        }
+        data.i_flg_orbital_general = 1;
+        for sz in [-6, 6] {
+            data.modpara.two_sz = sz;
+            assert!(super::validate_namelist_sections(&data)
+                .unwrap_err()
+                .contains("2Sz"));
+        }
+    }
+
+    #[test]
+    fn real_wavefunction_rejects_imaginary_hamiltonian_terms_before_sampling() {
+        use mvmc_expert_parsers::{ExpertModeData, InterAllTerm, Spin, TransferTerm};
+        use num_complex::Complex64;
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        data.modpara.nmp_trans = 1;
+        data.modpara.two_sz = 0;
+        data.transfer_terms.push(TransferTerm {
+            site1: 0,
+            spin1: Spin::Up,
+            site2: 1,
+            spin2: Spin::Up,
+            value: Complex64::I,
+        });
+        data.inter_all_terms.push(InterAllTerm {
+            site0: 0,
+            spin0: 0,
+            site1: 1,
+            spin1: 0,
+            site2: 0,
+            spin2: 1,
+            site3: 1,
+            spin3: 1,
+            is_complex: true,
+            value: Complex64::I,
+        });
+        for name in ["Trans row 0", "InterAll row 0"] {
+            for result in [
+                super::validate_para_opt(&data),
+                super::validate_phys_cal(&data),
+            ] {
+                assert!(result.unwrap_err().contains(name));
+            }
+            data.transfer_terms.clear();
+        }
+        data.complex_flags = vec![1];
+        super::validate_hamiltonian_mode(&data).unwrap();
+    }
 
     #[test]
     fn grouped_matrix_rejects_only_the_c_undefined_sr_cg_combination() {

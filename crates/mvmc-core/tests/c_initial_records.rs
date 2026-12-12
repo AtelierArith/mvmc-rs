@@ -180,17 +180,18 @@ fn complete_c_records_and_scalar_conversions_preserve_final_values_and_rng() {
             let mut rng = Sfmt19937Rng::new(1);
             let mappings = data.orbital_terms.clone();
             if optional {
-                assert!(
+                assert_eq!(
                     read_initial_def(&mut data, &path).unwrap(),
+                    !record[1].is_empty(),
                     "{} optional",
                     record[0]
                 );
+            } else if record[1].is_empty() {
+                // C 1.5.0 rejects empty files. The old fixture still verifies
+                // that rejection leaves all parameters and RNG state intact.
+                assert!(read_opt_para_file(&mut data, &path).is_err());
             } else {
-                let consumed = if record[1].is_empty() {
-                    0
-                } else {
-                    dims.iter().sum()
-                };
+                let consumed: usize = dims.iter().sum();
                 assert_eq!(
                     read_opt_para_file(&mut data, &path).unwrap(),
                     consumed,
