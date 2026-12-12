@@ -94,7 +94,7 @@ fn both_writers_use_original_prefix_and_propagate_directory_errors() {
 }
 
 #[test]
-fn every_diagnostic_environment_value_and_legacy_precedence_are_explicit() {
+fn every_diagnostic_environment_value_is_explicit() {
     for key in [
         "MVMC_CALHAM1_DIAG",
         "MVMC_SLATER_DIAG",
@@ -115,17 +115,6 @@ fn every_diagnostic_environment_value_and_legacy_precedence_are_explicit() {
             let expected = value.is_some_and(|value| value != "0");
             assert_eq!(flags.any_diag(), expected);
             assert_eq!(flags.enabled(), expected);
-        }
-    }
-    for primary in [false, true] {
-        for legacy in [false, true] {
-            let flags = TimerEnv::from_lookup(|name| match name {
-                "MVMC_C_TIMER" if primary => Some("1".into()),
-                "MVMC_TIMER" if legacy => Some("1".into()),
-                _ => None,
-            });
-            assert_eq!(flags.enabled(), primary || legacy);
-            assert_eq!(flags.legacy_warning(), legacy && !primary);
         }
     }
 }
@@ -194,8 +183,7 @@ fn environment_semantics_enable_every_value_except_literal_zero() {
         assert!(flags.any_diag());
     }
     let flags = TimerEnv::from_lookup(|key| (key == "MVMC_TIMER").then(|| "1".to_owned()));
-    assert!(flags.enabled());
-    assert!(flags.legacy_warning());
+    assert!(!flags.enabled());
 }
 #[test]
 fn reports_match_c_zero_fixture_and_respect_prefix() {

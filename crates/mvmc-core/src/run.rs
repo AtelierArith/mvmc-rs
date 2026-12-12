@@ -1647,9 +1647,6 @@ pub fn run_para_opt_from_namelist_with_reducer<R: Reducer + ReducerAsDyn + ?Size
         "optimization configuration",
     )?;
     let flags = TimerEnv::from_env();
-    if flags.legacy_warning() {
-        eprintln!("warning: MVMC_TIMER is deprecated; use MVMC_C_TIMER=1 for the C-compatible zvo_CalcTimer.dat timer.");
-    }
     if flags.enabled() {
         run_para_opt_timed(
             namelist_path,

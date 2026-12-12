@@ -242,7 +242,7 @@ Failures are agreed collectively, so a failing rank makes all ranks stop rather 
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
 > - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1639`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1931`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1928`
 > - Parity: communicator widths follow `vmcmain.c:239-256` (`NSplitSize` is the communicator *width*, not the number of chains); sample ranges follow `SplitLoop`; the C Green-function reduction goes to rank 0 only whereas Rust reduces the accumulators with an all-reduce and lets the root write, which yields the same file contents.
 
 ## 8.5 Environment variables
@@ -251,7 +251,6 @@ Failures are agreed collectively, so a failing rank makes all ranks stop rather 
 |----------|---------|--------|
 | `MVMC_NSTEPS` | CLI, examples | same as `--nsteps` (the flag takes precedence) |
 | `MVMC_C_TIMER` | CLI/core (`TimerEnv`, `crates/mvmc-core/src/c_timer.rs:174`) | any value other than `0` enables the C-compatible section timers; writes `zvo_CalcTimer.dat` ([9.5](09-output-files.md#95-timers)) |
-| `MVMC_TIMER` | same | deprecated alias; if set without `MVMC_C_TIMER` a warning recommends `MVMC_C_TIMER=1` |
 | `MVMC_CALHAM1_DIAG`, `MVMC_SLATER_DIAG`, `MVMC_MAINCAL_DIAG`, `MVMC_WEIGHTAVG_DIAG` | same | enable the corresponding diagnostic timer family (IDs up to 966); any of them also enables the main timer and writes `zvo_CalcTimerDiag.dat` |
 | `MVMC_RS_INNER_THREADS` | `inner_thread_config` (`crates/mvmc-core/src/threading.rs:260`) | number of worker threads for independent inner work items; default 1 (sequential); invalid or 0 falls back to 1. Read once per process. |
 | `MVMC_RS_MEASURE_BATCH` | `measurement_batch::resolve_batch_size` | samples per measurement batch (stage A tables for B samples, then per-sample consumers in order); default 4; output bytes do not depend on it. |

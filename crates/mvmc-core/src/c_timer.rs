@@ -154,8 +154,6 @@ impl<const ENABLED: bool> CTimer<ENABLED> {
 pub struct TimerEnv {
     /// Primary MVMC_C_TIMER switch.
     pub primary: bool,
-    /// Deprecated MVMC_TIMER alias.
-    pub legacy: bool,
     /// MVMC_CALHAM1_DIAG.
     pub calham1: bool,
     /// MVMC_SLATER_DIAG.
@@ -175,7 +173,6 @@ impl TimerEnv {
         let mut enabled = |key| get(key).is_some_and(|value| value != "0");
         Self {
             primary: enabled("MVMC_C_TIMER"),
-            legacy: enabled("MVMC_TIMER"),
             calham1: enabled("MVMC_CALHAM1_DIAG"),
             slater: enabled("MVMC_SLATER_DIAG"),
             maincal: enabled("MVMC_MAINCAL_DIAG"),
@@ -184,15 +181,11 @@ impl TimerEnv {
     }
     /// A diagnostic flag enables the parent timer even without the main switch.
     pub fn enabled(&self) -> bool {
-        self.primary || self.legacy || self.any_diag()
+        self.primary || self.any_diag()
     }
     /// Whether a diagnostic report is requested.
     pub fn any_diag(&self) -> bool {
         self.calham1 || self.slater || self.maincal || self.weightavg
-    }
-    /// Julia warns only when the deprecated alias is used without the main switch.
-    pub fn legacy_warning(&self) -> bool {
-        self.legacy && !self.primary
     }
 }
 

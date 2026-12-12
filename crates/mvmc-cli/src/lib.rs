@@ -1073,11 +1073,6 @@ fn run_physcal_with_selected_backend(
     #[cfg(feature = "mpi")] mpi_context: Option<&mvmc_core::mpi::MpiContext>,
 ) -> Result<mvmc_core::PhysCalResult, String> {
     let flags = mvmc_core::c_timer::TimerEnv::from_env();
-    if flags.legacy_warning() {
-        eprintln!(
-            "warning: MVMC_TIMER is deprecated; use MVMC_C_TIMER=1 for the C-compatible zvo_CalcTimer.dat timer."
-        );
-    }
     if flags.enabled() {
         run_physcal_with_selected_backend_timed::<true>(
             namelist,
