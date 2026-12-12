@@ -4,7 +4,7 @@ set -uo pipefail
 binary=$1; cell=$2; trial=$3; width=$4; case_name=$5; phys=$6; opt_trans=$7; initial=$8
 rank=${PMI_RANK:?Hydra PMI_RANK is required}
 world=${PMI_SIZE:?Hydra PMI_SIZE is required}
-unset MVMC_C_TIMER MVMC_TIMER MVMC_NSTEPS
+unset MVMC_C_TIMER MVMC_NSTEPS
 [[ $rank =~ ^(0|[1-9][0-9]*)$ && $world =~ ^(2|4)$ ]] || exit 2
 [[ $trial =~ ^(0|1)$ && $width =~ ^(1|2)$ && $case_name =~ ^[a-z][a-z0-9-]*$ ]] || exit 2
 [[ $phys =~ ^(0|1)$ && $opt_trans =~ ^(0|1)$ ]] || exit 2

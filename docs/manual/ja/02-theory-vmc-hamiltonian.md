@@ -75,11 +75,11 @@ $$
 > - C: `VMCMainCal` — `extern/mVMC-1.4.0/src/mVMC/vmccal.c:82`
 > - C: `WeightAverageWE` — `extern/mVMC-1.4.0/src/mVMC/average.c:41`
 > - C: `outputData` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:642`
-> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2236`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1931`
+> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2233`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1928`
 > - Rust: `weight_average_we` — `crates/mvmc-core/src/average.rs:18`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
-> - 整合性: `Etot2 += w * conj(e) * e` (`vmccal.c:200`) は `run.rs:2582` の `etot2 += Complex64::new(w, 0.0) * e.conj() * e` に対応し、積の順序は同じです。`output_data` では、相対分散は $|\langle H\rangle|>10^{-14}$ のときにのみ計算され、それ以外は `0.0` として書き出されます(Julia のガード)。C は無条件に割ります。最適化出力の複素数除算には `julia_complex::divide` を使い、PhysCal 出力(`output_phys_data`, `io.rs:161`)には C99 方式の `c_complex::divide` を使います。
+> - 整合性: `Etot2 += w * conj(e) * e` (`vmccal.c:200`) は `run.rs:2579` の `etot2 += Complex64::new(w, 0.0) * e.conj() * e` に対応し、積の順序は同じです。`output_data` では、相対分散は $|\langle H\rangle|>10^{-14}$ のときにのみ計算され、それ以外は `0.0` として書き出されます(Julia のガード)。C は無条件に割ります。最適化出力の複素数除算には `julia_complex::divide` を使い、PhysCal 出力(`output_phys_data`, `io.rs:161`)には C99 方式の `c_complex::divide` を使います。
 > - 整合性: パフィアンのセットアップに失敗したサンプルや、エネルギーが有限でないサンプルは、どちらの実装でもスキップされます(C は警告を出力して `continue` し、Rust は `continue` します)。
 
 ## 2.3 ハミルトニアンの項

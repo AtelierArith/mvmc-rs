@@ -495,3 +495,9 @@ Git pin does not claim a registry release or adoption into tensor4all/faer main.
 - **Backward compatibility (2026-11-04):** it may be ignored, and technical debt
   should be removed actively, including obsolete compatibility paths and dead
   vendored code.
+
+## Timer environment variables (2026-12-12, #793)
+
+Rust uses `MVMC_C_TIMER` as the timer switch. The four diagnostic switches
+also enable timing and select their detail reports. The deprecated Julia
+compatibility alias `MVMC_TIMER` has been removed from Opt and PhysCal.

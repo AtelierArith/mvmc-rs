@@ -38,7 +38,7 @@ finish(){
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-unset MVMC_C_TIMER MVMC_TIMER MVMC_NSTEPS MVMC_CALHAM1_DIAG MVMC_SLATER_DIAG MVMC_MAINCAL_DIAG MVMC_WEIGHTAVG_DIAG
+unset MVMC_C_TIMER MVMC_NSTEPS MVMC_CALHAM1_DIAG MVMC_SLATER_DIAG MVMC_MAINCAL_DIAG MVMC_WEIGHTAVG_DIAG
 git status --porcelain --untracked-files=all > "$out/status.before.txt"
 test ! -s "$out/status.before.txt"
 source_inventory > "$out/full-source.before.sha256"

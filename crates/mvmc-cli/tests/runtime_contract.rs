@@ -607,13 +607,13 @@ fn timer_environment_controls_reports_without_changing_numerical_output() {
     assert!(enabled.join("zvo_CalcTimer.dat").is_file());
     assert!(!enabled.join("zvo_CalcTimerDiag.dat").exists());
     let legacy = run("legacy", "0", Some("MVMC_TIMER"));
-    assert!(legacy.join("zvo_CalcTimer.dat").is_file());
+    assert!(!legacy.join("zvo_CalcTimer.dat").exists());
     assert!(!legacy.join("zvo_CalcTimerDiag.dat").exists());
     assert_numeric_output(
         &fs::read_to_string(legacy.join("zvo_out.dat")).unwrap(),
         &fs::read_to_string(baseline.join("zvo_out.dat")).unwrap(),
         false,
-        "legacy observation output",
+        "obsolete timer variable",
     );
     let golden = include_str!("../../../tests/fixtures/timers/c_para_opt_zero.dat");
     let report = fs::read_to_string(enabled.join("zvo_CalcTimer.dat")).unwrap();
@@ -695,6 +695,9 @@ fn physcal_timer_environment_controls_report_without_changing_output() {
     let enabled = run("enabled", "false", None); // Literal "false" enables C's switch.
     assert!(enabled.join("zvo_CalcTimer.dat").is_file());
     assert!(!enabled.join("zvo_CalcTimerDiag.dat").exists());
+    let legacy = run("legacy", "0", Some("MVMC_TIMER"));
+    assert!(!legacy.join("zvo_CalcTimer.dat").exists());
+    assert!(!legacy.join("zvo_CalcTimerDiag.dat").exists());
 
     // The timer is additive: every non-timer output must be byte-identical.
     let outputs = |path: &std::path::Path| {
