@@ -55,7 +55,9 @@ All ranks must use the same placement setting. Impossible assignments or inconsi
 
 ### The standalone GPU workspace
 
-The CUDA dependency tree (`tenferro-gpu` with `cuda`, cudarc and the vendored `gpu/tenferro-ext` raw-execution helper) lives in the standalone workspace `gpu/mvmc-gpu-cuda` (own `[workspace]`, own `Cargo.lock`, excluded from the root workspace). Keeping it out of the root lock file is deliberate: an optional `tenferro-gpu` dependency added about 2000 lines to the lock file and to the audit surface of every default build. The workspace uses `mvmc-core` only for input parsing, validation and parameter I/O.
+The CUDA dependency tree (`tenferro-gpu` with `cuda`, cudarc and the vendored `gpu/tenferro-ext` raw-execution helper) lives in the standalone workspace `gpu/mvmc-gpu-cuda` (own `[workspace]`, own `Cargo.lock`, excluded from the root workspace). Keeping it out of the root lock file is deliberate: an optional `tenferro-gpu` dependency added about 2000 lines to the lock file and to the audit surface of every default build. Both runners use `ExpertInput` and `InitialDef` from `mvmc-core` for input definitions and initial parameter files.
+
+CPU and resident CUDA direct SR share the shape and tenferro `DotGeneralConfig` of the Gram product (`SrProduct::gram`, #801). The CPU calls `dot_general` on column-major views. CUDA maps the contraction axes to cuBLAS operations on the current tenferro stream, so the derivative store and result stay on the device. Complex CPU inputs use a conjugated right operand. CUDA stacks the real and imaginary sample columns in its real system. The CPU and GPU sampling streams remain SFMT and XORWOW, respectively.
 
 - Build **from `gpu/mvmc-gpu-cuda`** (`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`).
 - **`mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]`** runs the resident optimizer and writes C-layout final parameters (`zqp_opt.dat`), per-step energy (`zvo_out.dat`), CG information (`zvo_SRinfo.dat`) and resolved settings (`sampling.txt`). See [resident Opt CLI](../design/gpu-resident-opt.md#command-line-optimization).

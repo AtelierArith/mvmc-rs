@@ -1425,3 +1425,13 @@ fn resident_scope_accepts_complex_fsz() {
         }
     }
 }
+
+#[test]
+fn resident_opt_uses_the_cli_definitions_after_namelist_removal() {
+    let path = edited("parsed-input", &[]);
+    let input = mvmc_core::ExpertInput::parse(&path, true).unwrap();
+    fs::remove_file(&path).unwrap();
+    let model = Model::prepare_input(input, &cfg(), false, None).unwrap();
+    assert_eq!((model.ns, model.ne, model.nq), (6, 3, 8));
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

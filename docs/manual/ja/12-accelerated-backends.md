@@ -55,7 +55,9 @@ mpirun -n 4 target/release/mvmc namelist.def
 
 ### 単体 GPU ワークスペース
 
-CUDA の依存ツリー(`cuda` 付きの `tenferro-gpu`、cudarc、取り込んだ raw 実行ヘルパ `gpu/tenferro-ext`)は単体ワークスペース `gpu/mvmc-gpu-cuda`(独自の `[workspace]` と `Cargo.lock` を持ち、ルートのワークスペースから除外)にあります。ルートのロックファイルに入れないのは意図的です。オプション依存として `tenferro-gpu` を追加すると、ロックファイルと、すべてのデフォルトビルドの監査対象が約 2000 行増えました。このワークスペースが `mvmc-core` を使うのは、入力の解析、検証、パラメータの入出力だけです。
+CUDA の依存ツリー(`cuda` 付きの `tenferro-gpu`、cudarc、取り込んだ raw 実行ヘルパ `gpu/tenferro-ext`)は単体ワークスペース `gpu/mvmc-gpu-cuda`(独自の `[workspace]` と `Cargo.lock` を持ち、ルートのワークスペースから除外)にあります。ルートのロックファイルに入れないのは意図的です。オプション依存として `tenferro-gpu` を追加すると、ロックファイルと、すべてのデフォルトビルドの監査対象が約 2000 行増えました。CPU 版と CUDA 版は、入力定義と初期パラメータファイルの読み込みに `mvmc-core` の `ExpertInput` と `InitialDef` を使います。
+
+直接法の SR ではグラム行列の形状と tenferro の縮約設定 `DotGeneralConfig` を共通化しています（`SrProduct::gram`、#801）。CPU は列優先のビューに対して `dot_general` を呼び出します。CUDA は縮約軸を cuBLAS の演算に変換し、tenferro の現在のストリームで実行するため、微分データと結果は GPU 上に残ります。複素数の場合、CPU は右辺の複素共役を取り、CUDA は実部と虚部のサンプル列を並べた実数系を使います。サンプリングの乱数生成器は CPU が SFMT、GPU が XORWOW です。
 
 - **`gpu/mvmc-gpu-cuda` から**ビルドします(`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`)。
 - **`mvmc-cuda`**(`gpu/mvmc-gpu-cuda/src/bin/mvmc-cuda.rs`)は常駐サブコマンド `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR` だけを実行し、`energy.dat`、`green_one.dat`、`green_two.dat`、`green_two_ex.dat`、`sampling.txt` を書き出します。それ以外の呼び出しはエラーです。CPU ランナーは `mvmc` です。

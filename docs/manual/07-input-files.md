@@ -132,7 +132,7 @@ Notes:
 ## 7.4 Initial parameter values
 
 Initial values come from three sources, applied in this order (C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`;
-Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/mvmc-core/src/run.rs:1647`):
+Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/mvmc-core/src/run.rs:1682`):
 
 1. **Random initialization** of the optimized RBM and Slater parameters ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchronization)).
 2. An **initial parameter file** in the format of `zqp_opt.dat` (a header of 6 floats and 3 floats per parameter; the last
@@ -213,7 +213,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 |-----------|--------|
 | `--physcal` with `NVMCCalMode = 0`, or `NVMCCalMode` other than 0/1 | rejected by `select_calculation` (`crates/mvmc-cli/src/lib.rs:1087`) right after parsing, before any initialization or output |
 | `--nsteps <= 0` and not PhysCal (also `NSROptItrStep = 0`) | rejected ("nothing to run") |
-| window `nsmp > nsteps` | rejected (`validate_optimization_window`, `run.rs:1601`) |
+| window `nsmp > nsteps` | rejected (`validate_optimization_window`, `run.rs:1636`) |
 | `--physcal-trace` without a serial `--physcal` run | rejected |
 
 ### Behaviour of the C program that Rust does not provide

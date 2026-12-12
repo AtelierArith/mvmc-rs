@@ -1,5 +1,5 @@
 //! Setup-only host model. No walker optimizer state is allocated here.
-use mvmc_core::{ExpertModeData, InitialDef, SingleProcessReducer};
+use mvmc_core::{ExpertInput, ExpertModeData, SingleProcessReducer};
 use mvmc_expert_parsers::utils::{
     parameter_init::init_parameter, read_input_parameters::apply_input_parameters,
 };
@@ -193,8 +193,9 @@ impl Model {
         self.lanes() * self.np
     }
 
+    #[cfg(test)]
     pub fn prepare(path: &Path, config: &OptConfig) -> Result<Self, String> {
-        Self::prepare_input(path, config, false, None)
+        Self::prepare_input(ExpertInput::parse(path, true)?, config, false, None)
     }
 
     pub fn prepare_physcal(
@@ -202,17 +203,16 @@ impl Model {
         config: &OptConfig,
         opt_para: Option<&Path>,
     ) -> Result<Self, String> {
-        Self::prepare_input(path, config, true, opt_para)
+        Self::prepare_input(ExpertInput::parse(path, true)?, config, true, opt_para)
     }
 
-    fn prepare_input(
-        path: &Path,
+    pub(super) fn prepare_input(
+        input: ExpertInput,
         config: &OptConfig,
         physcal: bool,
         opt_para: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut data =
-            mvmc_expert_parsers::parse_expert_mode_files(path).map_err(|e| e.to_string())?;
+        let (mut data, path) = input.into_parts();
         if physcal {
             mvmc_core::validation::validate_phys_cal(&data)?;
             if data.modpara.lanczos_mode != 0 {
@@ -271,22 +271,7 @@ impl Model {
             u32::try_from(seed).map_err(|_| "parameter initialization seed must fit UInt32")?;
         let mut rng = sfmt19937::Sfmt19937Rng::new(seed32);
         init_parameter(&mut data, &mut rng).map_err(str::to_string)?;
-        let initial = match &config.initial_def {
-            InitialDef::Auto => {
-                let p = path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("initial.def");
-                p.is_file().then_some(p)
-            }
-            InitialDef::None => None,
-            InitialDef::Path(p) => Some(p.clone()),
-        };
-        if let Some(initial) = initial {
-            if !mvmc_core::read_initial_def(&mut data, initial).map_err(|e| e.to_string())? {
-                return Err("initial parameter file could not be loaded".into());
-            }
-        }
+        config.initial_def.load(&mut data, &path)?;
         if let Some(opt_para) = opt_para {
             let loaded = mvmc_core::read_opt_para_file(&mut data, opt_para)?;
             if loaded
@@ -299,7 +284,7 @@ impl Model {
         }
         // C PhysCal loads fixed parameters before applying explicit In*.def overlays.
         // Opt has no fixed parameter file, so its existing initialization order is unchanged.
-        apply_input_parameters(&mut data, path)?;
+        apply_input_parameters(&mut data, &path)?;
         mvmc_core::sync::sync_modified_parameter_local(&mut data, !physcal);
         mvmc_core::qp::init_qp_weight(&mut data);
         if physcal {

@@ -1022,3 +1022,40 @@ pub(super) fn sr_backward_error(
     }
     residual / (norm_a * update.iter().map(|v| v.abs()).fold(0f64, f64::max) + norm_b)
 }
+
+#[test]
+#[ignore = "requires CUDA; compares the same tenferro SR product on CPU and CUDA"]
+fn resident_sr_products_match_cpu_without_intermediate_transfers() {
+    use mvmc_core::sr::tenferro::{SrProduct, TenferroSr};
+    let derivatives = [1_f64, 2., 3., -1., 0., 4.];
+    let energy = [2_f64, -1., 3.];
+    let mut cpu = [0.; 4];
+    TenferroSr::new()
+        .gram_real(&derivatives, 2, 3, &mut cpu)
+        .unwrap();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut gram = [0_f64; 4];
+    let mut ho = [0_f64; 2];
+    with_raw_exec(&mut engine, "test.sr.products", |exec| {
+        let o = upload(exec, &derivatives)?;
+        let e = upload(exec, &energy)?;
+        let g = exec.alloc_f64(gram.len())?;
+        let h = exec.alloc_f64(ho.len())?;
+        let before = raw_exec_counters();
+        sr_product(exec, SrProduct::gram(2, 3), &o, &o, &g)?;
+        sr_product(exec, SrProduct::energy(2, 3), &o, &e, &h)?;
+        assert_eq!(raw_exec_counters(), before);
+        // SAFETY: both downloads have matching FP64 allocations and finish before drop.
+        unsafe {
+            exec.download(&mut gram, exec.ptr(&g)?)?;
+            exec.download(&mut ho, exec.ptr(&h)?)?;
+        }
+        exec.synchronize()
+    })
+    .unwrap();
+    // Three products per entry, absolute product sum at most 21.
+    let atol = 3. * 21. * f64::EPSILON;
+    close("CPU Gram", &cpu, &[10., -1., -1., 21.], atol, 0.);
+    close("CUDA Gram", &gram, &cpu, atol, 0.);
+    close("CUDA HO", &ho, &[-1., 17.], atol, 0.);
+}
