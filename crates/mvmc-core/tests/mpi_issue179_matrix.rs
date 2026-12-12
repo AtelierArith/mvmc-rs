@@ -388,7 +388,7 @@ mod mpi_matrix {
         if cg_grouped {
             // C is undefined here (stored O read from unwritten memory): rejected.
             let error = outcome.err().ok_or("grouped SR-CG must be rejected")?;
-            return if error.contains("undefined in mVMC C") {
+            return if error.contains("NSplitSize > 1 cannot be combined") {
                 Ok(())
             } else {
                 Err(format!("wrong rejection: {error}"))

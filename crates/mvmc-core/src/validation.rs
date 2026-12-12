@@ -6,39 +6,17 @@
 
 use mvmc_expert_parsers::{ExpertModeData, ModParaParameters};
 
-/// Runtime entry point whose grouped support rules are being checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeEntryPoint {
-    /// Parameter optimization (`VMCParaOpt`).
-    ParaOpt,
-    /// Fixed-parameter physical-quantity calculation (`VMCPhysCal`).
-    PhysCal,
-}
-
-/// Validate the combinations that depend on grouped execution.
-///
-/// Keep this separate from the reducer check: the input contract must be
-/// rejected before initialization, while reducer availability is checked by
-/// the caller that owns the communicator.
-pub fn validate_grouped_runtime(
-    data: &ExpertModeData,
-    entry_point: RuntimeEntryPoint,
-) -> Result<(), String> {
-    if data.modpara.nsplit_size <= 1 {
-        return Ok(());
+/// C 1.5.0 readdef.c:1922-1960 checks these before dispatch.
+/// ModPara has already translated file value 2 to CG with diagonal scaling.
+pub fn validate_sr_controls(p: &ModParaParameters) -> Result<(), String> {
+    if !matches!(p.nsrcg, 0 | 1) {
+        return Err(format!(
+            "NSRCG={} is invalid in mVMC C 1.5.0. Use 0, 1 or 2 in ModPara.",
+            p.nsrcg
+        ));
     }
-
-    // C defines every other grouped combination (verified against native
-    // MPI runs; see tests/fixtures/grouped_nsplit_349/README.md). SR-CG needs
-    // stored O for all of a rank's samples, which C does not provide.
-    if entry_point == RuntimeEntryPoint::ParaOpt && data.modpara.nsrcg != 0 {
-        return Err(
-            "NSplitSize > 1 with NSRCG != 0 is undefined in mVMC C: VMCMainCal writes \
-             SROptO_Store at the global sample slot (vmccal.c:250,257) but reads it back from \
-             column 0 with the local sample count (calculateOO_Store, vmccal.c:323-327), so ranks \
-             after the first read unwritten malloc memory (setmemory.c:455-457); use NSRCG = 0"
-                .into(),
-        );
+    if p.nsplit_size > 1 && p.nsrcg != 0 {
+        return Err("NSplitSize > 1 cannot be combined with NSRCG != 0 in mVMC C 1.5.0".into());
     }
     Ok(())
 }
@@ -84,6 +62,7 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
     }
     mvmc_expert_parsers::parsers::modpara::validate_lanczos_keys(p)
         .map_err(|error| error.to_string())?;
+    validate_sr_controls(p)?;
     validate_ex_update_path(p.nex_update_path)?;
     if p.reweight == 1 && !backflow {
         return Err("reweight = 1 is not supported without BackFlow".into());
@@ -143,27 +122,6 @@ pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
             "NExUpdatePath = {path} is not supported; use a path from 0 to 6"
         ))
     }
-}
-
-/// Reject the SR-CG storage combination that is undefined in C.
-///
-/// C selects the CG solver for any `NSRCG != 0` (vmcmain.c:463,487;
-/// vmccal.c:591,602) but allocates `SROptO_Store` only when
-/// `NSRCG == 1 || NStoreO != 0` (setmemory.c:428-452). mVMC 1.4.0 turns the file
-/// value `NSRCG 2` into DiagScale CG with `NSRCG = 1` before allocation
-/// (readdef.c:927-930, applied by the ModPara parser), so any other nonzero
-/// `NSRCG` with `NStore == 0` leaves the CG solver without its O storage, which
-/// is undefined behavior in C; Rust rejects it instead of imitating that.
-pub fn validate_sr_storage_contract(p: &ModParaParameters) -> Result<(), String> {
-    if p.nsrcg != 0 && p.nsrcg != 1 && p.nstore_o == 0 {
-        return Err(format!(
-            "NSRCG={} with NStore=0 is undefined in mVMC C: any nonzero NSRCG selects the CG solver, \
-             but the SROptO storage it reads is allocated only when NSRCG == 1 or NStore != 0 \
-             (setmemory.c); use NStore != 0, NSRCG = 1 or NSRCG = 2",
-            p.nsrcg
-        ));
-    }
-    Ok(())
 }
 
 /// Mode-independent namelist admission shared by optimization and PhysCal.
@@ -391,8 +349,6 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     validate_modpara(p, data.backflow.is_some())?;
     mvmc_expert_parsers::validate_projected_updates(data)?;
     validate_orbital_two_sz(data)?;
-    validate_sr_storage_contract(p)?;
-    validate_grouped_runtime(data, RuntimeEntryPoint::ParaOpt)?;
     if p.lanczos_mode > 0 {
         return Err(
             "NLanczosMode > 0 is not supported for parameter optimization; use PhysCal".into(),
@@ -559,7 +515,6 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
     validate_orbital_two_sz(data)?;
     validate_inter_all(data)?;
     validate_hamiltonian_mode(data)?;
-    validate_grouped_runtime(data, RuntimeEntryPoint::PhysCal)?;
     if p.lanczos_mode > 0 {
         if data.i_flg_orbital_general != 0 {
             // C 1.5.0 readdef.c:1463 and 1881. Both spin channels are explicit.
@@ -702,15 +657,14 @@ mod tests {
 
     #[test]
     fn grouped_matrix_rejects_only_the_c_undefined_sr_cg_combination() {
-        use super::{validate_grouped_runtime, RuntimeEntryPoint};
+        use super::validate_sr_controls;
         let mut data = mvmc_expert_parsers::ExpertModeData::new();
         data.modpara.nsplit_size = 2;
         data.modpara.nmp_trans = 1;
-        data.modpara.nsrcg = 1; // SR controls do not affect PhysCal.
-        validate_grouped_runtime(&data, RuntimeEntryPoint::PhysCal).unwrap();
-        let error = validate_grouped_runtime(&data, RuntimeEntryPoint::ParaOpt).unwrap_err();
-        assert!(error.contains("undefined in mVMC C"), "{error}");
-        assert!(error.contains("vmccal.c"), "{error}");
+        data.modpara.nsrcg = 1;
+        assert!(validate_sr_controls(&data.modpara)
+            .unwrap_err()
+            .contains("NSplitSize"));
         data.modpara.nsrcg = 0;
         // FSZ with multiple QP points, Lanczos and OptTrans are defined in C.
         data.i_flg_orbital_general = 1;
@@ -719,13 +673,11 @@ mod tests {
         for (gauss, trans) in [(1, 1), (2, 1), (1, 2), (1, -2)] {
             data.modpara.nsp_gauss_leg = gauss;
             data.modpara.nmp_trans = trans;
-            for entry in [RuntimeEntryPoint::ParaOpt, RuntimeEntryPoint::PhysCal] {
-                validate_grouped_runtime(&data, entry).unwrap();
-            }
+            validate_sr_controls(&data.modpara).unwrap();
         }
         data.modpara.nsplit_size = 1;
         data.modpara.nsrcg = 1;
-        validate_grouped_runtime(&data, RuntimeEntryPoint::ParaOpt).unwrap();
+        validate_sr_controls(&data.modpara).unwrap();
     }
 
     #[test]
@@ -858,7 +810,7 @@ mod lanczos_scope_tests {
 
 #[cfg(test)]
 mod nsrcg_contract_tests {
-    use super::{validate_sr_storage_contract, validate_supported_modpara};
+    use super::{validate_sr_controls, validate_supported_modpara};
 
     fn modpara(nsrcg: i64, nstore: i64) -> mvmc_expert_parsers::ModParaParameters {
         let mut p = mvmc_expert_parsers::ExpertModeData::new().modpara;
@@ -870,10 +822,10 @@ mod nsrcg_contract_tests {
 
     #[test]
     fn nonzero_nsrcg_is_accepted_when_c_allocates_o_storage() {
-        for (cg, store) in [(0, 0), (0, 1), (1, 0), (1, 1), (3, 1), (-1, 1), (3, -1)] {
+        for (cg, store) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             let p = modpara(cg, store);
             assert_eq!(validate_supported_modpara(&p), Ok(()), "{cg},{store}");
-            assert_eq!(validate_sr_storage_contract(&p), Ok(()), "{cg},{store}");
+            assert_eq!(validate_sr_controls(&p), Ok(()), "{cg},{store}");
         }
     }
 
@@ -892,11 +844,11 @@ mod nsrcg_contract_tests {
     }
 
     #[test]
-    fn cg_other_than_nsrcg_one_without_store_is_rejected_as_c_undefined() {
+    fn invalid_cg_is_rejected_for_every_storage_mode() {
         // The parser has already turned the file value NSRCG 2 into NSRCG 1.
-        for cg in [3, 100, -1] {
-            let error = validate_sr_storage_contract(&modpara(cg, 0)).unwrap_err();
-            assert!(error.contains("undefined in mVMC C"), "{error}");
+        for (cg, store) in [(3, 0), (100, 0), (-1, 0), (3, 1), (-1, 1), (3, -1)] {
+            let error = validate_sr_controls(&modpara(cg, store)).unwrap_err();
+            assert!(error.contains("invalid in mVMC C"), "{error}");
             assert!(error.contains(&format!("NSRCG={cg}")), "{error}");
         }
     }

@@ -199,14 +199,14 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 最適化と PhysCal は共通のネームリスト検証を使います。PhysCal の拒否テストは `crates/mvmc-cli/tests/issue366_physcal_admission.rs` を参照してください。
 
-### ModPara の値(`validate_supported_modpara`, `validate_sr_storage_contract`。両方のエントリポイント)
+### ModPara の値(`validate_supported_modpara`, `validate_sr_controls`。両方のエントリポイント)
 
 | 条件 | 結果 |
 |-----------|--------|
 | `NMPTrans == 0` | 拒否(「並進射影なし」には 1 を使います。C の規約) |
 | `NSplitSize < 1` | 拒否 |
 | `NLanczosMode` が 0..2 にない | 拒否 |
-| `NSRCG >= 3`(または負)、`NStore = 0` | C で O ストレージが未定義のため拒否。`NStore != 0` なら通常の CG(`NSRCG 2` は `NSRCG 1` の DiagScale CG) |
+| `NSRCG` が 0、1、2 以外 | C 1.5.0 と Rust は `NStore` の値を問わず拒否 |
 | `NSRCG 1` なしの `RescaleSmat 1` | C 1.4.0 のエラーで拒否 |
 | 負の `DSROptStepDt` での SR-CG | C 1.4.0 のエラーで拒否(CG に対角化モードはない) |
 | `reweight 1` | CPU 版の通常軌道 BackFlow で受理 |
@@ -230,11 +230,11 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | スピンを変える `Trans` 行がある場合の `NLanczosMode > 0` | 一般軌道が必要 |
 | `TwoBodyGEx` がなく `OneBodyG` のエントリが重複している場合の `NLanczosMode = 2` | 拒否 |
 
-### グループ実行(`validate_grouped_runtime`, `crates/mvmc-core/src/validation.rs:23-44`。`NSplitSize > 1` のとき適用)
+### グループ実行(`validate_sr_controls`, `crates/mvmc-core/src/validation.rs:9-22`。`NSplitSize > 1` のとき適用)
 
 | 条件 | 結果 |
 |-----------|--------|
-| `NSRCG != 0`(CG)での最適化 | 拒否: C で未定義(`vmccal.c:250,257` は保存した `O` をグローバルなサンプル位置に書くが、`vmccal.c:323-327` は先頭列からローカル数だけ読む) |
+| `NSRCG != 0` の最適化または PhysCal | C 1.5.0 と Rust は拒否 |
 | 一般(FSZ)軌道での PhysCal/最適化(任意の `NQPFull`) | 受理(C が定義。#349 でネイティブ C の 2/4 ランクと照合) |
 | `NLanczosMode > 0` の PhysCal | 受理(C が定義) |
 | `NQPOptTrans > 1` / `OptTrans` | 受理(C が定義) |

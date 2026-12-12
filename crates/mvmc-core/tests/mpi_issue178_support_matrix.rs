@@ -1,5 +1,5 @@
 //! Public supported/rejected combinations and actual callback/filesystem errors.
-//! Only the grouped combination that is undefined in mVMC C (SR-CG, #349) is
+//! Only the grouped combination that is invalid in mVMC C (SR-CG, #349) is
 //! rejected; FSZ, OptTrans and Lanczos grouped runs are accepted as in C.
 use mvmc_core::{
     read_opt_para_file, vmc_para_opt, vmc_phys_cal_in_place, ExpertModeData, OptimizationOptions,
@@ -128,7 +128,7 @@ fn rejected_case(case: &str, phys: bool, width: usize) -> (ExpertModeData, &'sta
         "cg" => {
             data.modpara.nsrcg = 1;
             data.modpara.nsrcg_abort_on_fail = false; // short CG solves may hit their limit (NSRCGAbortOnFail 0)
-            "NSRCG != 0 is undefined in mVMC C"
+            "NSplitSize > 1 cannot be combined with NSRCG != 0"
         }
         "zero-trans" => {
             data.modpara.nmp_trans = 0;
@@ -143,12 +143,9 @@ fn rejected_case(case: &str, phys: bool, width: usize) -> (ExpertModeData, &'sta
             "NLanczosMode must be"
         }
         "invalid-cg" => {
-            // NSRCG >= 3 selects plain CG in C; without O storage it is undefined
-            // there (1.4.0 turns NSRCG 2 into NSRCG 1). PhysCal never runs SR, so
-            // the case is only a ParaOpt rejection.
             data.modpara.nsrcg = 3;
             data.modpara.nstore_o = 0;
-            "undefined in mVMC C"
+            "invalid in mVMC C"
         }
         other => panic!("unknown case {other}"),
     };
@@ -302,10 +299,7 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
                         "invalid-lanczos",
                         "invalid-cg",
                     ];
-                    if phys {
-                        cases.retain(|case| *case != "invalid-cg");
-                    }
-                    if width == 2 && !phys {
+                    if width == 2 {
                         cases.push("cg");
                     }
                     for case in cases {
@@ -342,14 +336,14 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
                 }
             }
             // Positive normal multi-QP paths are real public calculations, not
-            // validate_grouped_runtime(Ok) substituted for runner coverage.
+            // a successful validation substituted for runner coverage.
             let mut positives = vec![
                 ("normal-opt", "heisenberg_chain_real", false, 0, 0),
                 (
-                    "normal-phys-cg-metadata",
+                    "normal-phys",
                     "heisenberg_chain_real",
                     true,
-                    1,
+                    i64::from(width == 1),
                     0,
                 ),
                 ("fsz-opt", "heisenberg_chain_fsz", false, 0, 0),

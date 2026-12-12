@@ -1279,20 +1279,17 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     // would otherwise keep its default pool busy-waiting for the whole run (issue #517).
     crate::serial_blas::initialize();
     let all_complex = collective_result(
-        crate::validation::validate_grouped_runtime(
-            data,
-            crate::validation::RuntimeEntryPoint::ParaOpt,
-        )
-        .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
-        .and_then(|()| crate::validation::validate_para_opt(data))
-        .and_then(|()| {
-            validate_optimization_window(
-                data.modpara.nsr_opt_itr_step,
-                data.modpara.nsr_opt_itr_smp,
-            )
-        })
-        .and_then(|()| state.validate_declared_mode(data))
-        .and_then(|()| get_all_complex_flag(data)),
+        crate::validation::validate_sr_controls(&data.modpara)
+            .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
+            .and_then(|()| crate::validation::validate_para_opt(data))
+            .and_then(|()| {
+                validate_optimization_window(
+                    data.modpara.nsr_opt_itr_step,
+                    data.modpara.nsr_opt_itr_smp,
+                )
+            })
+            .and_then(|()| state.validate_declared_mode(data))
+            .and_then(|()| get_all_complex_flag(data)),
         reducer,
         "optimization validation",
     )?;

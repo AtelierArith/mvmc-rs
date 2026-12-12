@@ -148,7 +148,7 @@ fn s200_paraopt_split_three_cg_one_rejects_before_output_state_and_rng() {
             d.modpara.nsplit_size = 3;
             d.modpara.nsrcg = 1;
         },
-        "NSRCG != 0 is undefined in mVMC C",
+        "NSplitSize > 1 cannot be combined with NSRCG != 0",
     );
 }
 #[test]
@@ -170,7 +170,7 @@ fn s205_paraopt_cg_three_without_store_rejects_before_output_state_and_rng() {
             d.modpara.nsrcg = 3;
             d.modpara.nstore_o = 0;
         },
-        "undefined in mVMC C",
+        "invalid in mVMC C",
     );
 }
 #[test]

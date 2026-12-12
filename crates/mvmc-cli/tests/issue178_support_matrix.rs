@@ -116,7 +116,7 @@ fn grouped_matrix_rejections_reach_actual_cli_before_output_creation() {
             false,
             false,
             vec![("NSplitSize", 2), ("NSRCG", 1)],
-            "undefined in mVMC C",
+            "NSplitSize > 1 cannot be combined",
         ),
         (
             "heisenberg_chain_fsz",

@@ -222,14 +222,14 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 
 Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cli/tests/issue366_physcal_admission.rs` for PhysCal rejection tests.
 
-### ModPara values (`validate_supported_modpara`, `validate_sr_storage_contract`; both entry points)
+### ModPara values (`validate_supported_modpara`, `validate_sr_controls`; both entry points)
 
 | Condition | Result |
 |-----------|--------|
 | `NMPTrans == 0` | rejected (use 1 for "no translation projection", the C contract) |
 | `NSplitSize < 1` | rejected |
 | `NLanczosMode` not in 0..2 | rejected |
-| `NSRCG >= 3` (or negative), `NStore = 0` | rejected because C leaves O storage undefined; `NStore != 0` selects plain CG (`NSRCG 2` is DiagScale CG with `NSRCG 1`) |
+| `NSRCG` outside 0, 1, 2 | rejected for any `NStore` by C 1.5.0 and Rust |
 | `RescaleSmat 1` without `NSRCG 1` | rejected with the C 1.4.0 error |
 | SR-CG with a negative `DSROptStepDt` | rejected with the C 1.4.0 error (no diagonalization mode for CG) |
 | `reweight 1` | accepted for normal CPU BackFlow only |
@@ -253,11 +253,11 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 | `NLanczosMode > 0` with a spin-changing `Trans` row | requires general orbitals |
 | `NLanczosMode = 2` without `TwoBodyGEx` and with duplicate `OneBodyG` entries | rejected |
 
-### Grouped execution (`validate_grouped_runtime`, `crates/mvmc-core/src/validation.rs:23-44`; applies when `NSplitSize > 1`)
+### Grouped execution (`validate_sr_controls`, `crates/mvmc-core/src/validation.rs:9-22`; applies when `NSplitSize > 1`)
 
 | Condition | Result |
 |-----------|--------|
-| Optimization with `NSRCG != 0` (CG) | rejected: undefined in C (`vmccal.c:250,257` writes the stored `O` at the global sample slot, `vmccal.c:323-327` reads it from column 0 with the local count) |
+| Optimization or PhysCal with `NSRCG != 0` | rejected by C 1.5.0 and Rust |
 | PhysCal / optimization with general (FSZ) orbitals, any `NQPFull` | accepted (C defines it; checked against native C at 2 and 4 ranks, #349) |
 | `NLanczosMode > 0` PhysCal | accepted (C defines it) |
 | `NQPOptTrans > 1` / `OptTrans` | accepted (C defines it) |

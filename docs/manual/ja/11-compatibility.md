@@ -60,7 +60,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 10 | Lanczos法 | Cがサポートする任意の軌道/項の組(`InterAll` を含む) | FSZ は対角項と移動項での第 1 段のエネルギーに対応。スピン保存 `InterAll` はサポート。`NSplitSize>1` はCと同様にサポート。$\alpha$ が失敗すると `NaN` を書き出す |
 | 11 | 最適化における `TwoBodyGEx` | 読み込まれ、オプティマイザでは無視される | 読み込まれ無視される(`validate_para_opt` は PhysCal と同様に受理) |
 | 12 | [BackFlow](../../BACKFLOW.md) (`BF`, `BFRange`) | C 1.4.0 では無効、1.5.0 で利用可能 | 通常軌道と一般軌道で CPU 版の最適化と PhysCal に対応。PhysCal の `NLanczosMode=1` は対角項とスピン保存の `Trans` に限定し、N 体項は使えません。 |
-| 13 | `NSRCG`、`useDiagScale`、`RescaleSmat`、`NSRCGFallback`、`NSRCGAbortOnFail` | 1.4.0: `NSRCG 2` は `NSRCG 1` の DiagScale CG。その他の非ゼロ値は通常の CG で、`NSRCG=1` 以外では `NStore=0` のストレージが未定義。`RescaleSmat` には `NSRCG 1` が必要 | 同じ正規化、remark、エラー([5.4](05-theory-sr.md#54-共役勾配法ソルバーnsrcg--1))。未定義のストレージは拒否。常駐GPUは実数 Opt でこれらすべてに対応(複素数と FSZ の常駐 Opt は直接法 SR のみ) |
+| 13 | `NSRCG`、`useDiagScale`、`RescaleSmat`、`NSRCGFallback`、`NSRCGAbortOnFail` | 1.4.0: `NSRCG 2` は `NSRCG 1` の DiagScale CG。その他の非ゼロ値は通常の CG で、`NSRCG=1` 以外では `NStore=0` のストレージが未定義。`RescaleSmat` には `NSRCG 1` が必要 | 同じ正規化、remark、エラー([5.4](05-theory-sr.md#54-共役勾配法ソルバーnsrcg--1))。1.5.0 に合わせて 0、1、2 以外の値と分割 CG は拒否。常駐GPUは実数 Opt でこれらすべてに対応(複素数と FSZ の常駐 Opt は直接法 SR のみ) |
 | 14 | `exp`, `cosh`, `hypot`, `sin/cos` | libm / C99の複素数 | Julia互換の移植(最下位ビットの差が生じうる) |
 | 15 | ローカルエネルギーと `NProj` の和におけるOpenMPのリダクション順序 | スレッド依存 | 固定された逐次順序 |
 | 16 | $\lvert\langle H\rangle\rvert\le10^{-14}$ のときの分散の列 | $\pm\infty$/NaN | `0.0`(最適化の出力のみ) |

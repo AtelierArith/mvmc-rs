@@ -532,3 +532,10 @@ The ordinary SFMT sampler remains separate. The independent operator uses
 the basis Psi and H-prime Psi and measures the physical H. The optional
 gc-refinement feature uses Rust rational arithmetic and bounds for the
 exponential in place of C's MPFR dependency. See [the release comparison](BACKFLOW.md).
+
+### SR controls and build identification (#813)
+
+Adopt C 1.5.0 readdef.c lines 1922–1960 for both PhysCal and optimization.
+Only NSRCG 0, 1 and 2 are defined, regardless of NStore. File value 2
+normalizes to 1 with diagonal scaling. Inner MPI splitting requires 0.
+The CLI reports the Rust revision when Git is available during the build.

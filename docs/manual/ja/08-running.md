@@ -25,7 +25,7 @@ mvmc [options] <namelist.def> [initpara]
 | `-b` | バイナリのパラメータ出力: `zvo_var` テキストファイルの代わりに `zvo_varbin_NNN.dat` を書き出します([バイナリ出力](#バイナリ出力-b)) | off |
 | `-F <N>`, `--flush-interval <N>` | `_time_`/`_SRinfo` ファイルを `N` ステップごとにフラッシュします。`N < 1` はエラーです([9.5](09-output-files.md)) | 1 |
 | `-e`, `--expert` | Expert モード(既定)。受理されますが何もしません | on |
-| `-v`, `--version` | `mvmc-rs version <crate version> (follows C mVMC 1.4.0)` を標準出力に出して終了ステータス `0` で終了します | |
+| `-v`, `--version` | `mvmc-rs version <crate version> (<revision>, C mVMC 1.4.0 baseline and 1.5.0 features)` を標準出力に出して終了ステータス `0` で終了します | |
 | `-h`, `--help` | 使用法(C のオプション一覧と Rust 拡張)を C と同じく標準エラー出力に表示し、終了ステータス `0` で終了します | |
 | `-s`, `--standard` | Standard モード: StdFace 入力から Expert ファイルを `--out-dir`(既定はカレントディレクトリ)に生成し、続けて `namelist.def` を実行します([7.6](07-input-files.md#76-standard-モードstdface)) | オフ |
 | `--dry-run` | StdFace 入力から Expert ファイルを生成して停止します(C の `vmcdry.out`) | オフ |
@@ -208,7 +208,7 @@ $\mathrm{IP}$ はグループ内でリダクションされます。したがっ
 
 ### 制約
 
-Rust が初期化の前に拒否するのは、C で未定義の唯一のグループ組合せだけです(`validate_grouped_runtime`, [7.5](07-input-files.md#75-サポートされる入力と拒否される入力))。
+Rust が初期化の前に拒否するのは、C で未定義の唯一のグループ組合せだけです(`validate_sr_controls`, [7.5](07-input-files.md#75-サポートされる入力と拒否される入力))。
 
 - CG ソルバー(`NSRCG != 0`)での `NSplitSize > 1`。`VMCMainCal` は `sqrt(w) O` をグローバルなサンプル位置に保存しますが(`vmccal.c:250,257`)、
   `calculateOO_Store` は基底ポインタから先頭の `sampleEnd - sampleStart` 列を読むため(`vmccal.c:323-327`)、最初以外のランクは未書き込みの `malloc` メモリを読みます(`setmemory.c:455-457`)。
@@ -231,7 +231,7 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 > - Rust: `MpiContext::initialize` — `crates/mvmc-core/src/mpi.rs:70`
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
-> - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
+> - Rust: `validate_sr_controls` — `crates/mvmc-core/src/validation.rs:11`
 > - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
 > - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
 > - 整合性: コミュニケータの幅は `vmcmain.c:239-256` に従います(`NSplitSize` はコミュニケータの*幅*であり、連鎖の本数ではありません)。サンプルの範囲は `SplitLoop` に従います。C のグリーン関数のリダクションはランク 0 のみに集約されますが、Rust は累積量を all-reduce でリダクションしてルートが書き出すため、ファイルの内容は同じになります。
