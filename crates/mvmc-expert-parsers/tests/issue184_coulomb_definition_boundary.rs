@@ -1,3 +1,4 @@
+//! C 1.5.0 requires all fields and exactly the declared rows (upstream #226).
 //! F034/F041: original Coulomb helper conditions plus separate C file boundaries.
 //! C 1.4.0 readdef.c 2348-2368/2395-2415 (unchanged from 1.3.0) SHA256
 //! 9e1f2c635bffb2acdf3210613ab7330c5b28967fae928b303f3b151dfa1b7ef3.
@@ -87,27 +88,14 @@ fn coulomb_native_hex_coefficients_do_not_use_zero_fallback() {
 }
 
 #[test]
-fn coulomb_omitted_scalar_retains_initialized_then_prior_value() {
+fn coulomb_requires_values_and_exact_record_count_including_zero() {
     let input = Input::new();
-    let intra = parse_coulomb_intra_definition(input.definition(3, "0\n1 -0.5\n2\n"), 4).unwrap();
-    assert_eq!(
-        intra.iter().map(|t| t.value).collect::<Vec<_>>(),
-        [0.0, -0.5, -0.5]
-    );
-    let inter =
-        parse_coulomb_inter_definition(input.definition(3, "0 1\n1 2 1.25\n2 3\n"), 4).unwrap();
-    assert_eq!(
-        inter.iter().map(|t| t.value).collect::<Vec<_>>(),
-        [0.0, 1.25, 1.25]
-    );
-}
-
-#[test]
-fn coulomb_zero_count_ignores_body_and_diagonal_inter_is_not_rejected() {
-    let input = Input::new();
-    let path = input.definition(0, "not a row\n");
-    assert!(parse_coulomb_intra_definition(&path, 4).unwrap().is_empty());
-    assert!(parse_coulomb_inter_definition(&path, 4).unwrap().is_empty());
+    for (n, rows) in [(3, "0\n1 -0.5\n2\n"), (0, "0 1\n")] {
+        assert!(parse_coulomb_intra_definition(input.definition(n, rows), 4).is_err());
+    }
+    for (n, rows) in [(3, "0 1\n1 2 1.25\n2 3\n"), (0, "0 1 2\n")] {
+        assert!(parse_coulomb_inter_definition(input.definition(n, rows), 4).is_err());
+    }
     let terms = parse_coulomb_inter_definition(input.definition(1, "2 2 -1.0\n"), 4).unwrap();
     assert_eq!(
         (terms[0].site1, terms[0].site2, terms[0].value),

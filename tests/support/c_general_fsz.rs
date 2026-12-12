@@ -38,8 +38,7 @@ fn six_column_general_slater_and_derivatives_match_actual_c_fsz_kernels() {
         fs::write(
             dir.join("modpara.def"),
             format!(
-                "--------------------\nModel_Parameters 0\n--------------------\nVMC_Cal_Parameters\n--------------------\nCDataFileHead zvo\nCParaFileHead zqp\n--------------------\nNsite {nsite}\nNe 2\nNSPGaussLeg 1\nNMPTrans {}2\n",
-                if anti { "-" } else { "" }
+                "--------------------\nModel_Parameters 0\n--------------------\nVMC_Cal_Parameters\n--------------------\nCDataFileHead zvo\nCParaFileHead zqp\n--------------------\nNsite {nsite}\nNe 2\nNSPGaussLeg 1\nNMPTrans 2\n"
             ),
         )
         .unwrap();
@@ -48,7 +47,15 @@ fn six_column_general_slater_and_derivatives_match_actual_c_fsz_kernels() {
             "ModPara modpara.def\nOrbitalGeneral general.def\n",
         )
         .unwrap();
+        // Keep all 104 historical kernel comparisons, including the AP
+        // inputs no longer admitted by the 1.5.0 namelist reader. Their
+        // numerical matrices can still be built from the six-column rows.
         let mut data = parse_expert_mode_files(dir.join("namelist.def")).unwrap();
+        if anti {
+            data.modpara.nmp_trans = -2;
+            data.orbital_sgn_matrix = None;
+            data.ensure_orbital_idx_matrix();
+        }
         assert!(
             data.input_errors.is_empty(),
             "{} {:?}",

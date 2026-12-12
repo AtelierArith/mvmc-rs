@@ -235,7 +235,12 @@ pub fn refresh_orbital_optimization_flags(
     let mut staged = data.optimization_flags.clone();
     for source in sources {
         let declaration = declared[&source.key];
-        let section = parse_orbital_def(source.path, data.modpara.nsite, source.key.kind())?;
+        let kind = if data.modpara.nmp_trans < 0 && source.key.kind() == OrbitalKind::General {
+            OrbitalKind::GeneralAntiperiodic
+        } else {
+            source.key.kind()
+        };
+        let section = parse_orbital_def(source.path, data.modpara.nsite, kind)?;
         if section.complex_type != declaration.complex_header
             || usize::try_from(section.n_orbital_idx).ok() != Some(declaration.parameter_count)
         {

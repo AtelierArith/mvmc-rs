@@ -1,7 +1,5 @@
 //! Julia test_read_input_parameters.jl cases for currently supported factors.
-use mvmc_expert_parsers::utils::read_input_parameters::{
-    parse_input_parameter_file, read_input_parameters,
-};
+use mvmc_expert_parsers::utils::read_input_parameters::read_input_parameters;
 use mvmc_expert_parsers::{ExpertModeData, OrbitalTerm};
 use num_complex::Complex64;
 use std::fs;
@@ -33,24 +31,21 @@ fn data() -> ExpertModeData {
     d
 }
 #[test]
-fn permissive_parser_preserves_julia_fallback_and_last_duplicate() {
-    let dir = directory("permissive");
-    let path = dir.join("in.def");
-    fs::write(
-        &path,
-        definition(
-            3,
-            "0 1 2\n-1 9 9\nbad 3 4\n1 broken 5\n0 6 7 # overwrite\n2 8\n",
-        ),
-    )
-    .unwrap();
-    let params = parse_input_parameter_file(&path).unwrap();
-    assert_eq!(params.len(), 2);
-    assert_eq!(params[&0], Complex64::new(6.0, 7.0));
-    assert_eq!(params[&1], Complex64::new(0.0, 5.0));
-    assert!(parse_input_parameter_file(dir.join("missing.def"))
-        .unwrap()
-        .is_empty());
+fn orbital_overlays_reject_wrong_counts_before_writing() {
+    let dir = directory("counts");
+    fs::write(dir.join("namelist.def"), "InOrbital full.def\n").unwrap();
+    let mut d = data();
+    let old = d.slater_params.clone();
+    for count in ["-1", "0", "1", "5.0", "6", "2147483648"] {
+        fs::write(
+            dir.join("full.def"),
+            format!("===\nNOrbitalIdx {count}\n===\n===\n===\n0 2 0\n"),
+        )
+        .unwrap();
+        let error = read_input_parameters(&mut d, dir.join("namelist.def")).unwrap_err();
+        assert!(error.contains("count"), "{error}");
+        assert_eq!(d.slater_params, old);
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 #[test]
@@ -62,7 +57,11 @@ fn overlays_follow_c_keyword_order_and_exact_declared_parallel_offset() {
     )
     .unwrap();
     fs::write(dir.join("p.def"), definition(2, "1 20 0.2\n0 10 0.1\n")).unwrap();
-    fs::write(dir.join("g.def"), definition(1, "3 30 0.3\n")).unwrap();
+    fs::write(
+        dir.join("g.def"),
+        definition(5, "0 7 0\n1 7 0\n2 7 0\n3 30 0.3\n4 20 0.2\n"),
+    )
+    .unwrap();
     let mut d = data();
     read_input_parameters(&mut d, dir.join("namelist.def")).unwrap();
     let vals: Vec<_> = d

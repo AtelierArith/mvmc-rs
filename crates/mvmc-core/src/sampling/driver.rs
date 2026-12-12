@@ -23,9 +23,9 @@ use crate::observables::{calculate_ip_complex, calculate_ip_real};
 use crate::pfaffian::{calc_m_all_complex_native_info, calc_m_all_real_native_info};
 use crate::reducer::{Reducer, SingleProcessReducer};
 use crate::sampling::candidate::{
-    make_candidate_exchange, make_candidate_hopping, make_candidate_hopping_fsz,
-    make_candidate_local_spin_flip_conduction, make_candidate_local_spin_flip_localspin,
-    select_update, two_fsz_moves, FszHoppingCandidate, UpdateType,
+    make_candidate_hopping, make_candidate_hopping_fsz, make_candidate_local_spin_flip_conduction,
+    make_candidate_local_spin_flip_localspin, select_update, two_electron_candidate, two_fsz_moves,
+    FszHoppingCandidate, UpdateType,
 };
 use crate::sampling::engine::{BlockCtx, BlockError, HostEngine, SamplingEngine};
 use crate::sampling::metropolis::{
@@ -224,7 +224,7 @@ pub fn vmc_make_sample_real_engine<
     repair: &mut SamplerRepair,
 ) -> Result<SampleStats, NormalInitializationError> {
     if data.backflow.is_some() {
-        return super::backflow::sample(data, state, rng)
+        return super::backflow::sample(data, state, rng, reducer)
             .map_err(NormalInitializationError::Backflow);
     }
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.
@@ -582,7 +582,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
     reducer: &R,
 ) -> Result<SampleStats, NormalInitializationError> {
     if data.backflow.is_some() {
-        return super::backflow::sample(data, state, rng)
+        return super::backflow::sample(data, state, rng, reducer)
             .map_err(NormalInitializationError::Backflow);
     }
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.
@@ -733,10 +733,11 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
             let update_type =
                 select_update(n_ex_path, i_flg_general, two_sz, data.update_weights, rng);
             match update_type {
-                UpdateType::Hopping => {
+                UpdateType::Hopping | UpdateType::SpinHopping => {
                     state.electron_config.counter[0] += 1;
                     timer.start(31);
                     let candidate = make_candidate_hopping(
+                        update_type == UpdateType::SpinHopping,
                         &tmp_ele_idx,
                         &tmp_ele_cfg,
                         n_site,
@@ -852,10 +853,11 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     }
                     timer.stop(32);
                 }
-                UpdateType::Exchange => {
+                UpdateType::Exchange | UpdateType::PairHopping => {
                     state.electron_config.counter[2] += 1;
                     timer.start(31);
-                    let candidate = make_candidate_exchange(
+                    let candidate = two_electron_candidate(
+                        update_type,
                         &tmp_ele_idx,
                         &tmp_ele_cfg,
                         n_site,
@@ -870,6 +872,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     timer.start(33);
                     let ri_old = candidate.ri;
                     let rj_old = candidate.rj;
+                    let (second_src, second_dst) = candidate.second_hop();
                     timer.start(65);
                     update_ele_config(
                         candidate.mi,
@@ -893,8 +896,8 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     );
                     update_ele_config(
                         candidate.mj,
-                        rj_old,
-                        ri_old,
+                        second_src,
+                        second_dst,
                         candidate.spin_other,
                         &mut tmp_ele_idx,
                         &mut tmp_ele_cfg,
@@ -904,8 +907,8 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     );
                     let mid = proj_cnt_new.clone();
                     update_proj_cnt(
-                        rj_old as i64,
-                        ri_old as i64,
+                        second_src as i64,
+                        second_dst as i64,
                         candidate.spin_other,
                         &mut proj_cnt_new,
                         &mid,
@@ -948,8 +951,8 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                         crate::sampling::rbm::update_rbm_cnt_hopping(
                             &mut rbm_cnt_new,
                             &mid,
-                            rj_old as i64,
-                            ri_old as i64,
+                            second_src as i64,
+                            second_dst as i64,
                             candidate.spin_other,
                             &rbm_cfg,
                         );
@@ -973,7 +976,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                             candidate.mj,
                             candidate.spin_other,
                             ri_old,
-                            rj_old,
+                            second_src,
                             &tmp_ele_idx,
                             &state.slater_matrix.slater_elm,
                             state.slater_matrix.inv_m.as_mut_slice(),
@@ -996,8 +999,8 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     } else {
                         revert_ele_config(
                             candidate.mj,
-                            rj_old,
-                            ri_old,
+                            second_src,
+                            second_dst,
                             candidate.spin_other,
                             &mut tmp_ele_idx,
                             &mut tmp_ele_cfg,
@@ -1567,7 +1570,7 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                     }
                     timer.stop(36);
                 }
-                UpdateType::Hopping => {
+                UpdateType::Hopping | UpdateType::SpinHopping => {
                     timer.start(31);
                     // C vmcmake_fsz.c: with TwoSz == -1 half of the proposals are
                     // conduction spin flips (Counter[4]/[5]); with TwoSz fixed every
@@ -1579,6 +1582,7 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                     let cand = if flag_hop {
                         state.electron_config.counter[0] += 1;
                         make_candidate_hopping_fsz(
+                            update_type == UpdateType::SpinHopping,
                             &tmp_ele_idx,
                             &tmp_ele_cfg,
                             &tmp_ele_spn,

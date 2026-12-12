@@ -242,7 +242,15 @@ mod tests {
         use sfmt19937::Sfmt19937Rng;
         fn run(rng: &mut Sfmt19937Rng) {
             get_update_type(0, 0, 0, rng);
-            make_candidate_hopping(&[0, 2], &[0, -1, -1, -1, -1, -1, 0, -1], 4, 1, &[0; 4], rng);
+            make_candidate_hopping(
+                false,
+                &[0, 2],
+                &[0, -1, -1, -1, -1, -1, 0, -1],
+                4,
+                1,
+                &[0; 4],
+                rng,
+            );
             metropolis_decision(
                 ExponentOrder::LeftToRight,
                 0.0,

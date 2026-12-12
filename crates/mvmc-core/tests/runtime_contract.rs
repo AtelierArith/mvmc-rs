@@ -15,14 +15,10 @@ fn rejects_modpara_solver_controls_instead_of_discarding_them() {
         ("NLanczosMode 3", "NLanczosMode must be"),
         ("NLanczosMode -1", "NLanczosMode must be"),
         ("NLanczosMode 1", "parameter optimization"),
-        ("NSRCG 3\nNStore 0", "undefined in mVMC C"),
+        ("NSRCG 3\nNStore 0", "invalid in mVMC C"),
         ("NVMCCalMode 1", "PhysCal"),
         ("NSplitSize 2", "MPI group communicator"),
         ("NVMCSample -1", "NVMCSample must be positive"),
-        // #681: the 1.4.0 t-J/pair-hopping paths are not ported.
-        ("NExUpdatePath 4", "NExUpdatePath = 4 is not supported"),
-        ("NExUpdatePath 5", "NExUpdatePath = 5 is not supported"),
-        ("NExUpdatePath 6", "NExUpdatePath = 6 is not supported"),
         ("NExUpdatePath -1", "NExUpdatePath = -1 is not supported"),
     ] {
         let mut data = ExpertModeData::new();
@@ -541,16 +537,17 @@ fn grouped_runtime_matrix_rejects_only_c_undefined_sr_cg() {
     data.modpara.nsplit_size = 2;
     data.modpara.nmp_trans = 1;
 
-    // PhysCal never runs SR, so NSRCG metadata does not matter to it.
+    // C checks the split before dispatching either mode.
     mvmc_core::validation::validate_phys_cal(&data).unwrap();
     data.modpara.nsrcg = 1;
-    mvmc_core::validation::validate_phys_cal(&data).unwrap();
+    assert!(mvmc_core::validation::validate_phys_cal(&data)
+        .unwrap_err()
+        .contains("NSplitSize"));
     let error = mvmc_core::validation::validate_para_opt(&data).unwrap_err();
     assert!(
-        error.contains("NSRCG != 0 is undefined in mVMC C"),
+        error.contains("NSplitSize > 1 cannot be combined with NSRCG != 0"),
         "{error}"
     );
-    assert!(error.contains("vmccal.c"), "{error}");
 
     // C defines grouped FSZ (any NQPFull), OptTrans and Lanczos PhysCal.
     data.modpara.nsrcg = 0;
@@ -618,9 +615,7 @@ fn grouped_invalid_rank_rejects_before_rng_use() {
 
 #[test]
 fn ex_update_path_validator_accepts_only_ported_paths() {
-    // #681: 0-3 are the ported update paths; 4/5/6 are mVMC 1.4.0 t-J and
-    // pair-hopping updates that are not ported; anything else has no move.
-    for path in 0..=3 {
+    for path in 0..=6 {
         let mut data = ExpertModeData::new();
         // Normal orbitals need 2Sz = 0 (C readdef.c:691-696).
         data.modpara.two_sz = 0;
@@ -631,7 +626,7 @@ fn ex_update_path_validator_accepts_only_ported_paths() {
             Ok(())
         );
     }
-    for path in [4, 5, 6, -1, 7, i64::MAX] {
+    for path in [-1, 7, i64::MAX] {
         let mut data = ExpertModeData::new();
         // Normal orbitals need 2Sz = 0 (C readdef.c:691-696).
         data.modpara.two_sz = 0;
@@ -645,11 +640,6 @@ fn ex_update_path_validator_accepts_only_ported_paths() {
             assert!(
                 error.starts_with(&format!("NExUpdatePath = {path} is not supported")),
                 "{path}: {error}"
-            );
-            assert_eq!(
-                (4..=6).contains(&path),
-                error.contains("mVMC 1.4.0"),
-                "{error}"
             );
         }
     }

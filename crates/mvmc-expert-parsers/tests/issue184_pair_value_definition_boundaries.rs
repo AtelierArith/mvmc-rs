@@ -1,3 +1,4 @@
+//! C 1.5.0 requires all fields and exactly the declared rows (upstream #226).
 //! #262: Hund/Exchange use native ReadPairDValue, not Julia's diagonal rejection.
 //! C 1.4.0 readdef.c SHA256 9e1f2c635bffb2acdf3210613ab7330c5b28967fae928b303f3b151dfa1b7ef3.
 //! Independent literals only; no reference runtime or toolbox dependency.
@@ -93,19 +94,11 @@ fn pair_hex_coefficients_are_not_zero_fallbacks() {
 }
 
 #[test]
-fn pair_omitted_scalar_retains_initialized_then_prior_value() {
-    for rows in Input::new().rows(3, "0 1\n1 2 -0.5\n2 3\n") {
-        assert_eq!(rows, [(0, 1, 0.0), (1, 2, -0.5), (2, 3, -0.5)]);
-    }
+fn pair_requires_values_and_exact_record_count_including_zero() {
+    let input = Input::new();
+    input.reject(3, "0 1\n1 2 -0.5\n2 3\n");
+    input.reject(0, "not a valid row\n");
 }
-
-#[test]
-fn pair_zero_count_ignores_body() {
-    for rows in Input::new().rows(0, "not a valid row\n") {
-        assert!(rows.is_empty());
-    }
-}
-
 #[test]
 fn pair_short_zero_header_is_supported_but_positive_header_is_incomplete() {
     let input = Input::new();

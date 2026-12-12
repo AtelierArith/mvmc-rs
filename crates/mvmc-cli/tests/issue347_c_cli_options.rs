@@ -160,6 +160,10 @@ fn version_flag_prints_crate_and_c_reference_version_without_files() {
         let text = stdout(&output);
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
         assert!(text.contains("C mVMC 1.4.0"), "{text}");
+        assert!(text.contains("1.5.0"), "{text}");
+        if let Some(hash) = option_env!("MVMC_RS_REVISION") {
+            assert!(text.contains(hash), "{text}");
+        }
         assert!(entries(&work.0).is_empty());
     }
 }

@@ -8,19 +8,6 @@ use mvmc_expert_parsers::{
 use num_complex::Complex64;
 
 fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, String> {
-    let mut values = Vec::new();
-    for (index, token) in text
-        .split([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
-        .filter(|token| !token.is_empty())
-        .enumerate()
-    {
-        let value = c_parse_float(token)
-            .ok_or_else(|| format!("non-numeric token '{token}' at field {}", index + 1))?;
-        values.push(value);
-    }
-    if values.is_empty() {
-        return Err("empty restart file".into());
-    }
     let layout = data.projection_layout();
     let n_orbital = n_slater(data);
     let n_rbm = data.count_rbm_parameters();
@@ -28,6 +15,26 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
     let n_bf = data.count_backflow_parameters();
     let n_parameters = data.slater_offset() + n_orbital + n_opt_trans;
     let expected = 6 + 3 * n_parameters;
+    let mut values = Vec::new();
+    let mut line_overrun = false;
+    // C 1.5 allows wrapped records but a new record must begin on a fresh line.
+    for line in text.split('\n') {
+        let offset = values.len() % expected;
+        let start = values.len();
+        for token in line
+            .split([' ', '\t', '\r', '\x0b', '\x0c'])
+            .filter(|token| !token.is_empty())
+        {
+            let value = c_parse_float(token).ok_or_else(|| {
+                format!("non-numeric token '{token}' at field {}", values.len() + 1)
+            })?;
+            values.push(value);
+        }
+        line_overrun |= values.len() - start + offset > expected;
+    }
+    if values.is_empty() {
+        return Err("empty restart file".into());
+    }
     if values.len() < expected {
         return Err(format!(
             "too short: got {} floats, expected {expected} (6 + 3*(NProj={} + NRBM={n_rbm} + NProjBF={n_bf} + NSlater={n_orbital} + NOptTrans={n_opt_trans}))",
@@ -50,6 +57,22 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
         });
     }
 
+    if line_overrun {
+        return Err("extra fields after a complete restart record".into());
+    }
+    for row in values.chunks_exact(expected) {
+        for (index, triplet) in row[6..].as_chunks::<3>().0.iter().enumerate() {
+            if !triplet[0].is_finite() || !triplet[1].is_finite() {
+                return Err(format!("nonfinite value for parameter {index}"));
+            }
+            if index < layout.n_gutzwiller + layout.n_jastrow && triplet[1] != 0.0 {
+                return Err(format!(
+                    "Gutzwiller or Jastrow parameter {index} requires a zero imaginary part"
+                ));
+            }
+        }
+    }
+
     // C applies each complete record; only the last one remains. Parse the
     // complete file before mutation so malformed inputs have bounded errors.
     let values = &values[values.len() - expected..];
@@ -57,7 +80,7 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
         let real = values[6 + 3 * index];
         let imag = values[7 + 3 * index];
         // C constructs tmp_real + tmp_comp*I, rather than assigning its two
-        // components directly. Preserve signed zeros and 0*infinity's NaN.
+        // components directly. Preserve signed zeros.
         Complex64::new(real + 0.0 * imag, imag)
     };
     let coefficients: Vec<_> = (0..n_parameters).map(parameter).collect();

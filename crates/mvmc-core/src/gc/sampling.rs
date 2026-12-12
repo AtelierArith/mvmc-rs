@@ -66,7 +66,7 @@ fn distinct(rng: &mut impl SamplingRng, n: usize, anti: bool) -> (usize, usize) 
     (a.min(b), a.max(b))
 }
 
-fn occupancy(labels: &[usize], n: usize) -> Vec<bool> {
+pub(super) fn occupancy(labels: &[usize], n: usize) -> Vec<bool> {
     let mut mask = vec![false; 2 * n];
     for &x in labels {
         mask[x] = true;
@@ -74,7 +74,7 @@ fn occupancy(labels: &[usize], n: usize) -> Vec<bool> {
     mask
 }
 
-fn ordered(mask: &[bool]) -> Vec<usize> {
+pub(super) fn ordered(mask: &[bool]) -> Vec<usize> {
     mask.iter()
         .enumerate()
         .filter_map(|(i, &x)| x.then_some(i))
@@ -91,16 +91,16 @@ fn kth(mask: &[bool], occupied: bool, spin: Option<usize>, k: usize) -> usize {
         .expect("valid GC candidate rank")
 }
 
-struct Chain {
-    sites: usize,
-    anti: bool,
-    spin: Option<usize>,
-    triplet: bool,
+pub(super) struct Chain {
+    pub(super) sites: usize,
+    pub(super) anti: bool,
+    pub(super) spin: Option<usize>,
+    pub(super) triplet: bool,
     requested: Option<usize>,
 }
 
 impl Chain {
-    fn new(data: &ExpertModeData) -> Result<Self, String> {
+    pub(super) fn new(data: &ExpertModeData) -> Result<Self, String> {
         let p = &data.modpara;
         if !(1..=i64::from(i32::MAX) / 2).contains(&p.nsite)
             || !(-1..=2 * p.nsite).contains(&p.gc_init_nelec)
@@ -142,7 +142,7 @@ impl Chain {
     /// Finite-spin starts require at least 2S singly occupied sites. An
     /// explicit first sector is binding. On restart try the saved N first,
     /// then the requested N, then sectors by distance (smaller N wins ties).
-    fn sectors(
+    pub(super) fn sectors(
         &self,
         restart: Option<usize>,
         amplitude: &impl Fn(&[usize]) -> f64,

@@ -595,6 +595,7 @@ fn transfer_context(
             || ele_num[dst] == 1
             || ele_num[src] == 0
             || ele_cfg[src] < 0
+            || !observables::sector_allows_hop(data, ele_num, dst, src)
         {
             outcomes.push(TermOutcome::Immediate(0.0));
         } else {

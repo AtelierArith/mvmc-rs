@@ -53,10 +53,11 @@ TransSym qptransidx.def
 | キー | 意味 | C のデフォルト | Rust のデフォルト |
 |-----|---------|-----------|--------------|
 | `CDataFileHead`, `CParaFileHead` | データ(`zvo`)/パラメータ(`zqp`)出力ファイルの接頭辞 | –(必須の行) | `zvo`, `zqp` |
-| `OutputDir` | namelist を基準とする出力先。絶対パスも可。空白は不可。`--out-dir` を優先 | `output` | `output` |
+| `OutputDir` | namelist を基準とする出力先。絶対パスも可。空白は不可。各ファイル接頭辞と区切りの `/` を含めて 191 バイト以内。`--out-dir` を優先 | `output` | `output` |
 | `NVMCCalMode` | 0: 最適化、1: 物理量(CLI では `--physcal` と一致している必要があります。[8.1](08-running.md#計算の選択)) | 0 | 0 |
 | `NLanczosMode` | 0 なし、1 エネルギー、2 エネルギー + グリーン関数(PhysCal のみ) | 0 | 0 |
 | `NLanczosStep` | 1 は従来の 1 段、2 は電子系または純スピン系の 2 段法。2 は PhysCal の `NLanczosMode=1` 専用 | 1 | 1 |
+| `NLanczosEstimatorMode` | 0 通常、1 安定化推定（PhysCal モード 1 のエネルギーと分散） | 0 | 0 |
 | `DLanczosGuideEps` | 正の値で節近傍のガイド分布を指定。実数の通常軌道、1 段、モード 1 のみ | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | 出力ファイルの番号付け。PhysCal のサンプル数 | 0, 1 | 0, 1 |
 | `Nsite` | サイト数 | 16 | 16 |
@@ -70,7 +71,7 @@ TransSym qptransidx.def
 | `NSRCG`, `DSROptCGTol`, `NSROptCGMaxIter` | CG の切り替え、許容誤差、最大反復回数 | 0, 1e-10, 0 | 0, 1e-10, 0 |
 | `NStore` | サンプルごとの $O$ を保存する(0/1) | 1 | 1 |
 | `NVMCWarmUp`, `NVMCInterval`, `NVMCSample` | バーンイン、間隔、サンプル数 | 10, 1, 10 | 1000, 1, 10000 |
-| `NExUpdatePath` | 0 ホッピング、1 ホッピング+交換、2 交換(スピン)、3 近藤 | 0 | 1 |
+| `NExUpdatePath` | 0 ホッピング、1 ホッピング+交換、2 交換(スピン)、3 近藤、4/5 t-J、6 ダブロンのみ | 0 | 1 |
 | `RndSeed` | SFMT のシード。ランク/グループ $g$ のシードは `RndSeed + g`。負の値 = 時計 | 11272 | 11272 |
 | `NSplitSize` | MPI グループの幅([8.4](08-running.md#84-mpiとグループ実行)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM の隠れニューロンとブロックサイズ | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
@@ -97,7 +98,7 @@ TransSym qptransidx.def
 | `DH2`, `DH4` | パートナーサイトのテーブルと `idx optflag` | `expert.rst:1608`, `1744` |
 | `*RBM_*` | インデックステーブルと `idx optflag` | `expert.rst:1885-2285` |
 | `Orbital`/`OrbitalAntiParallel` | $N_s^2$ 行の `i j idx`(符号の規約はマニュアルを参照)、続いて `idx optflag` | `expert.rst:2285` |
-| `OrbitalParallel`, `OrbitalGeneral` | スピン分解版 | `expert.rst:2420`, `2557` |
+| `OrbitalParallel`, `OrbitalGeneral` | スピン分解版。`NMPTrans < 0` での `OrbitalGeneral` は上三角の全ペアに `i spin_i j spin_j idx sign` (符号は ±1) を 1 行ずつ指定し、その後に各添字について `idx optflag` (0 または 1) を 1 行ずつ指定 | `expert.rst:2420`, `2557` |
 | `TransSym` | `NQPTrans` 行の `idx Re(weight) Im(weight)`、続いて `idx site mapped_site sign` の行 | `expert.rst:2705` |
 | `OneBodyG` | `i σ j σ'` | `expert.rst:2921` |
 | `TwoBodyG` | `i σ j σ' k τ l τ'` | `expert.rst:3019` |
@@ -120,6 +121,12 @@ TransSym qptransidx.def
 `NBodyG` と `NBodyInterAll` は CPU 版の通常軌道と一般軌道で使えます。5 行のヘッダの 2 行目に `NNBodyG` または `NNBodyInterAll` と項数を記します。空行と `#` で始まるコメント行を除き、1 行に 1 項を書きます。
 
 各項は正の次数 `N` に続けて、生成・消滅演算子の対 `i s j s` を積の順に `N` 組書きます。一般軌道では各対のスピンを別々に指定できます。通常軌道では各対でスピンを保存します。例えば `3 0 0 0 0 1 1 1 1 2 0 2 0` は 3 サイトの密度の積です。`NBodyInterAll` ではさらに係数の実部と虚部をこの順に付けます。`NBodyInterAll` と BackFlow 使用時の `NBodyG` には複素変分パラメータと `NLanczosMode=0` が必要です。
+
+### t-J とダブロンのみの更新（CPU）
+
+`NExUpdatePath=4` では二重占有を禁止し、空きサイトへ電子を移します（`0 < Ncond < Nsite`）。`5` は交換も許すため、`Ncond=Nsite` でも使えます。一般軌道で `2Sz=-1` の場合は伝導電子のスピン反転も提案します。`6` では上下の電子が対で移動します。通常軌道を使い、電子対数は `0 < Ne < Nsite` に設定してください。
+
+いずれも `NLocalSpin=0` とし、RBM と BackFlow は無効にします。通常軌道では 1 段 Lanczos も使えます。交換やペアホッピングでは、2 回の移動が完了した時点で占有条件を判定します。
 
 ### 局在スピンの更新比率（C 1.5.0）
 
@@ -163,11 +170,16 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 2. `zqp_opt.dat` の形式の**初期パラメータファイル**(6 個の浮動小数点数のヘッダと、パラメータあたり 3 個の浮動小数点数。最後の完全なレコードが優先されます)。C はこれをドライバの 2 番目の位置引数として渡します
    (`vmcmain.c`, `ReadInitParameter`, `parameter.c:95`)。Rust は `read_initial_def`
    (`crates/mvmc-core/src/initial_params.rs:78`)と CLI オプション `--initial-def auto|none|PATH`
-   で読み込みます(`auto` は隣接する `initial.def` があれば読み込みます)。浮動小数点数の個数は
+   で読み込みます(`auto` は隣接する `initial.def` があれば読み込みます)。各レコードの浮動小数点数の個数は
    $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ と一致しなければなりません(`load_para_triples`)。
 3. **`In*` ファイル**(`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): ヘッダと
    行 `idx Re Im` — 実行によって書き出されるブロックごとのファイル `zqp_*_opt.dat`
    ([9.3](09-output-files.md#93-最適化されたパラメータ))と同じ形式なので、実行の出力をそのまま入力に戻すことができます。
+
+レコードの途中で改行できます。次のレコードは新しい行から始めます。
+全レコードのパラメータの実部と虚部には有限値を指定してください。
+`Gutzwiller` と `Jastrow` には `ComplexType 0` を指定し、初期値の虚部はゼロにします。
+`In*` のヘッダの個数は対応する定義と一致させます。`InGutzwiller` と `InJastrow` は各添字を 1 回ずつ指定します。
 
 固定パラメータの PhysCal 実行では、`--physcal` に与えられたパラメータファイルが `read_opt_para_file`
 (`crates/mvmc-core/src/initial_params.rs:102`)で読み込まれます。
@@ -192,14 +204,14 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 最適化と PhysCal は共通のネームリスト検証を使います。PhysCal の拒否テストは `crates/mvmc-cli/tests/issue366_physcal_admission.rs` を参照してください。
 
-### ModPara の値(`validate_supported_modpara`, `validate_sr_storage_contract`。両方のエントリポイント)
+### ModPara の値(`validate_supported_modpara`, `validate_sr_controls`。両方のエントリポイント)
 
 | 条件 | 結果 |
 |-----------|--------|
 | `NMPTrans == 0` | 拒否(「並進射影なし」には 1 を使います。C の規約) |
 | `NSplitSize < 1` | 拒否 |
 | `NLanczosMode` が 0..2 にない | 拒否 |
-| `NSRCG >= 3`(または負)、`NStore = 0` | C で O ストレージが未定義のため拒否。`NStore != 0` なら通常の CG(`NSRCG 2` は `NSRCG 1` の DiagScale CG) |
+| `NSRCG` が 0、1、2 以外 | C 1.5.0 と Rust は `NStore` の値を問わず拒否 |
 | `NSRCG 1` なしの `RescaleSmat 1` | C 1.4.0 のエラーで拒否 |
 | 負の `DSROptStepDt` での SR-CG | C 1.4.0 のエラーで拒否(CG に対角化モードはない) |
 | `reweight 1` | CPU 版の通常軌道 BackFlow で受理 |
@@ -223,11 +235,11 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | スピンを変える `Trans` 行がある場合の `NLanczosMode > 0` | 一般軌道が必要 |
 | `TwoBodyGEx` がなく `OneBodyG` のエントリが重複している場合の `NLanczosMode = 2` | 拒否 |
 
-### グループ実行(`validate_grouped_runtime`, `crates/mvmc-core/src/validation.rs:23-44`。`NSplitSize > 1` のとき適用)
+### グループ実行(`validate_sr_controls`, `crates/mvmc-core/src/validation.rs:9-22`。`NSplitSize > 1` のとき適用)
 
 | 条件 | 結果 |
 |-----------|--------|
-| `NSRCG != 0`(CG)での最適化 | 拒否: C で未定義(`vmccal.c:250,257` は保存した `O` をグローバルなサンプル位置に書くが、`vmccal.c:323-327` は先頭列からローカル数だけ読む) |
+| `NSRCG != 0` の最適化または PhysCal | C 1.5.0 と Rust は拒否 |
 | 一般(FSZ)軌道での PhysCal/最適化(任意の `NQPFull`) | 受理(C が定義。#349 でネイティブ C の 2/4 ランクと照合) |
 | `NLanczosMode > 0` の PhysCal | 受理(C が定義) |
 | `NQPOptTrans > 1` / `OptTrans` | 受理(C が定義) |
@@ -333,6 +345,23 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
 
 ## 大正準集団の計算 (1.5.0)
 
-`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、`NLanczosMode=0` を指定してください。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight、常駐 GPU は併用できません。
+`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、通常のサンプリングでは `NLanczosMode=0` を指定してください。安定化 PhysCal は後述します。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight、常駐 GPU は併用できません。
 
 `AnomalousG` の行は `type i s j t` です。1 は指定順の対生成、0 は対消滅です。`AnomalousTerm` には係数の実部と虚部を続けます。入力例は [反平行軌道](../../../tests/fixtures/gc_811/ap/namelist.def) を参照してください。
+
+### 安定化 Lanczos
+
+`NVMCCalMode=1`、`NLanczosMode=1`、`NLanczosEstimatorMode=1` を指定します。
+各系列の標本数は 8 以上で、各 2 標本以上の 4～16 等分が必要です。
+16 の倍数を推奨します。結果は `zvo_pl_out_001.dat` に出力します。
+通常の電子系と純スピン系は第 1・2 段に対応します。
+実数・更新経路 0 の第 1 段では、`Trans`、`InterAll` と同じ形式の
+`LsTrans` または `LsInterAll` で基底を生成する演算子を別に指定できます。
+両演算子は空でない実エルミート演算子とし、スピンを保存してください。
+他の相互作用ファイルとグリーン関数は指定できません。
+
+粒子数可変の PhysCal でも、スピン保存の移動項と対角項だけを使う場合は
+安定化第 1 段を選べます。グリーン関数と異常項は指定できません。
+粒子数統計は `zvo_gc_pl_number_001.dat` に出力します。
+最終系列で数値的に曖昧な遷移を高精度で判定するには
+`--features gc-refinement` を付けてビルドします。

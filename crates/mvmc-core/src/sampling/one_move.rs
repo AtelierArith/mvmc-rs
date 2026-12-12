@@ -26,7 +26,7 @@ use num_complex::Complex64;
 use sfmt19937::Sfmt19937Rng;
 
 use crate::sampling::candidate::{
-    get_update_type, make_candidate_exchange, make_candidate_hopping, ExchangeCandidate,
+    get_update_type, make_candidate_hopping, two_electron_candidate, ExchangeCandidate,
     HoppingCandidate, UpdateType,
 };
 use crate::sampling::metropolis::{metropolis_decision, MetropolisDecision, COMPLEX_SAMPLER_ORDER};
@@ -340,10 +340,11 @@ pub fn attempt_exchange_move(
         data,
     );
 
+    let (second_src, second_dst) = candidate.second_hop();
     update_ele_config(
         candidate.mj,
-        candidate.rj,
-        candidate.ri,
+        second_src,
+        second_dst,
         candidate.spin_other,
         ele_idx,
         ele_cfg,
@@ -353,8 +354,8 @@ pub fn attempt_exchange_move(
     );
     let proj_mid = proj_cnt_new.to_vec();
     update_proj_cnt(
-        candidate.rj as i64,
-        candidate.ri as i64,
+        second_src as i64,
+        second_dst as i64,
         candidate.spin_other,
         proj_cnt_new,
         &proj_mid,
@@ -383,8 +384,8 @@ pub fn attempt_exchange_move(
     } else {
         revert_ele_config(
             candidate.mj,
-            candidate.rj,
-            candidate.ri,
+            second_src,
+            second_dst,
             candidate.spin_other,
             ele_idx,
             ele_cfg,
@@ -493,7 +494,15 @@ pub fn run_generated_hopping_mini_loop(
     let mut accepted_count = 0usize;
 
     for step in steps {
-        let candidate = make_candidate_hopping(ele_idx, ele_cfg, n_site, n_elec, loc_spn, rng);
+        let candidate = make_candidate_hopping(
+            matches!(data.modpara.nex_update_path, 4 | 5),
+            ele_idx,
+            ele_cfg,
+            n_site,
+            n_elec,
+            loc_spn,
+            rng,
+        );
         let outcome = attempt_hopping_move(
             candidate,
             ele_idx,
@@ -550,8 +559,16 @@ pub fn run_generated_normal_mini_loop(
     for step in steps {
         let update_type = get_update_type(n_ex_update_path, i_flg_orbital_general, two_sz, rng);
         let (candidate, outcome, accepted) = match update_type {
-            UpdateType::Hopping => {
-                let c = make_candidate_hopping(ele_idx, ele_cfg, n_site, n_elec, loc_spn, rng);
+            UpdateType::Hopping | UpdateType::SpinHopping => {
+                let c = make_candidate_hopping(
+                    update_type == UpdateType::SpinHopping,
+                    ele_idx,
+                    ele_cfg,
+                    n_site,
+                    n_elec,
+                    loc_spn,
+                    rng,
+                );
                 let out = attempt_hopping_move(
                     c,
                     ele_idx,
@@ -574,8 +591,16 @@ pub fn run_generated_normal_mini_loop(
                     accepted,
                 )
             }
-            UpdateType::Exchange => {
-                let c = make_candidate_exchange(ele_idx, ele_cfg, n_site, n_elec, ele_num, rng);
+            UpdateType::Exchange | UpdateType::PairHopping => {
+                let c = two_electron_candidate(
+                    update_type,
+                    ele_idx,
+                    ele_cfg,
+                    n_site,
+                    n_elec,
+                    ele_num,
+                    rng,
+                );
                 let out = attempt_exchange_move(
                     c,
                     ele_idx,

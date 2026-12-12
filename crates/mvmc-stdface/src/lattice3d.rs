@@ -68,3 +68,29 @@ pub(crate) fn set_sites_and_flags(s: &mut StdIntList) {
         }
     }
 }
+
+/// StdFace 1.1.0-dev has no directional third-neighbour bonds on
+/// Orthorhombic, Pyrochlore or FCOrtho. Explicit zero still counts as input.
+pub(crate) fn reject_directional_third(o: &mut Out, s: &StdIntList) -> Res<()> {
+    reject_third_hopping(o, s)?;
+    reject_third_coulomb(o, s)?;
+    reject_third_spin(o, s)
+}
+
+pub(crate) fn reject_third_hopping(o: &mut Out, s: &StdIntList) -> Res<()> {
+    mu::not_used_c(o, "t0''", s.t0pp)?;
+    mu::not_used_c(o, "t1''", s.t1pp)?;
+    mu::not_used_c(o, "t2''", s.t2pp)
+}
+
+pub(crate) fn reject_third_coulomb(o: &mut Out, s: &StdIntList) -> Res<()> {
+    mu::not_used_d(o, "V0''", s.V0pp)?;
+    mu::not_used_d(o, "V1''", s.V1pp)?;
+    mu::not_used_d(o, "V2''", s.V2pp)
+}
+
+pub(crate) fn reject_third_spin(o: &mut Out, s: &StdIntList) -> Res<()> {
+    mu::not_used_j(o, "J0''", s.J0ppAll, &s.J0pp)?;
+    mu::not_used_j(o, "J1''", s.J1ppAll, &s.J1pp)?;
+    mu::not_used_j(o, "J2''", s.J2ppAll, &s.J2pp)
+}

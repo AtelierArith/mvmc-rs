@@ -380,26 +380,93 @@ pub(crate) fn occupied_overlap(
     all_complex: bool,
     require_inverse: bool,
 ) -> Result<Complex64, CalcMAllError> {
+    let sectors = data.qp_weights.as_ref().unwrap().qp_full_weight.len();
+    let mode = if require_inverse {
+        Evaluation::Prepare
+    } else {
+        trial_mode(data)
+    };
+    occupied_range(data, ele_idx, ele_num, all_complex, mode, 0..sectors)
+}
+
+/// C BFComputeCanonicalNonFszPath. Only the positive identity uses the
+/// determinant directly for proposals. Recovery always uses the skew form.
+pub(crate) fn trial_mode(data: &ExpertModeData) -> Evaluation {
+    if data.modpara.nmp_trans.unsigned_abs() == 1
+        && (0..data.modpara.nsite as usize)
+            .all(|i| crate::qp::translated_site(data, i, 0, 0, true) == (i, 1))
+    {
+        Evaluation::Determinant
+    } else {
+        Evaluation::Skew
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Evaluation {
+    Determinant,
+    Skew,
+    Prepare,
+}
+
+/// C CalculatePfM_BF_from_workspace calls complex ZSKPFA('U','P'), even
+/// for real parameters. A zero paired pivot means a zero contribution.
+fn skew_pfaffian(f: &mut [Complex64], pivots: &mut [pfapack::PivotIndex1Based]) -> Complex64 {
+    let mut mat = pfapack::SqMat::new(f, pivots.len());
+    if pfapack::ltl::zsktf2_partial(&mut mat, pivots).is_err() {
+        Complex64::ZERO
+    } else {
+        pfapack::utu2pfa_complex(&mat, pivots)
+    }
+}
+
+pub(crate) fn occupied_range(
+    data: &ExpertModeData,
+    ele_idx: &[i64],
+    ele_num: &[i64],
+    all_complex: bool,
+    mode: Evaluation,
+    sectors: std::ops::Range<usize>,
+) -> Result<Complex64, CalcMAllError> {
+    if sectors.is_empty() {
+        return Ok(Complex64::ZERO);
+    }
     let mut pairing = Pairing::new(data, ele_num);
     let ne = ele_idx.len() / 2;
-    let mut f = vec![Complex64::ZERO; ne * ne];
-    let mut pivots = vec![0; ne];
+    let skew = mode == Evaluation::Skew;
+    let n = if skew { 2 * ne } else { ne };
+    let mut f = vec![Complex64::ZERO; n * n];
+    let mut pivots = vec![0; if skew { 0 } else { ne }];
+    let mut skew_pivots = vec![pfapack::PivotIndex1Based(0); if skew { n } else { 0 }];
     let mut ip = Complex64::ZERO;
-    for (qp, &weight) in data
-        .qp_weights
-        .as_ref()
-        .unwrap()
-        .qp_full_weight
-        .iter()
-        .enumerate()
-    {
+    for qp in sectors {
+        let weight = data.qp_weights.as_ref().unwrap().qp_full_weight[qp];
         pairing.project(qp);
+        if skew {
+            f.fill(Complex64::ZERO);
+        }
         for (j, &down) in ele_idx[ne..].iter().enumerate() {
             for (i, &up) in ele_idx[..ne].iter().enumerate() {
-                f[j * ne + i] = -pairing.value(down as usize, up as usize, 1);
+                // C stores -Slater[down][up] in column Ne+j, row i.
+                // ZSKPFA reads only the upper triangle.
+                f[(n - ne + j) * n + i] = -pairing.value(down as usize, up as usize, 1);
             }
         }
-        let pf = factor(&mut f, &mut pivots, all_complex, require_inverse, qp)?;
+        let pf = if skew {
+            let pf = skew_pfaffian(&mut f, &mut skew_pivots);
+            if !pf.is_finite() || (!all_complex && pf.im.abs() > 1e-12 * (1. + pf.re.abs())) {
+                return Err(CalcMAllError::NonFinitePfaffian { qp });
+            }
+            pf
+        } else {
+            factor(
+                &mut f,
+                &mut pivots,
+                all_complex,
+                mode == Evaluation::Prepare,
+                qp,
+            )?
+        };
         if all_complex {
             ip += weight * pf;
         } else {
@@ -607,6 +674,50 @@ mod tests {
             assert!((matrix.slater_elm.get(q, 0, 4) - expected).norm() < 1e-13);
             assert!((matrix.slater_elm.get(q, 4, 0) + expected).norm() < 1e-13);
         }
+    }
+
+    #[test]
+    fn canonical_trial_uses_skew_pivots_before_lu_preparation() {
+        let mut data = ring();
+        let params = &mut data.backflow.as_mut().unwrap().params;
+        params.fill(Complex64::ZERO);
+        params[0] = Complex64::ONE;
+        data.slater_params.fill(Complex64::ZERO);
+        for i in [0, 2, 4] {
+            data.slater_params[i] = 3.0.into();
+        }
+        data.slater_params[6] = 3.0_f64.next_up().into();
+        assert_eq!(trial_mode(&data), Evaluation::Skew);
+        let logs = include_str!("../../../tests/fixtures/backflow_nodes_809/decisions.txt")
+            .lines()
+            .map(|row| {
+                row.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            });
+        for (mode, log) in [Evaluation::Skew, Evaluation::Prepare]
+            .into_iter()
+            .zip(logs)
+        {
+            let pf = occupied_range(&data, IDX, NUM, false, mode, 0..1).unwrap();
+            // C's two logs differ by ln(2). Allow four ulps of roundoff in log.
+            assert!(
+                pf.re < 0. && (pf.norm().ln() - log).abs() < 3e-14,
+                "{mode:?}: {pf:?}"
+            );
+            assert!(
+                occupied_range(&data, IDX, NUM, false, mode, 1..1)
+                    .unwrap()
+                    .norm()
+                    < f64::MIN_POSITIVE
+            );
+        }
+        data.modpara.nmp_trans = -1;
+        assert_eq!(trial_mode(&data), Evaluation::Determinant);
+        data.qp_trans_entries[0].site_sign[1] = -1;
+        assert_eq!(trial_mode(&data), Evaluation::Skew);
     }
 
     #[test]

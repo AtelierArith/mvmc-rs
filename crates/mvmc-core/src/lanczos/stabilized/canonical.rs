@@ -1,0 +1,199 @@
+//! Fixed-sector proposals and absolute H^k amplitudes on sorted Fock states.
+use super::*;
+use crate::observables::{calculate_hamiltonian_diagonal, spin_code};
+use crate::sampling::projection::{log_proj_val, make_proj_cnt};
+
+pub(super) struct Canonical<'a> {
+    // Each bin has immutable orbitals and coefficients. Bound the memoized
+    // powers by both the number of entries and the size of a Fock key.
+    pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<C>>>,
+    pub data: &'a ExpertModeData,
+    pub state: &'a VmcOptimizationState,
+}
+
+impl Canonical<'_> {
+    fn powers(&self, x: &[usize], order: usize) -> Vec<C> {
+        if let Some(values) = self.cache.borrow().get(x) {
+            if values.len() > order {
+                return values[..=order].to_vec();
+            }
+        }
+        let result = self.compute(x, order);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= 4 * 1024 * 1024 / (128 + 8 * x.len()) {
+            cache.clear();
+        }
+        cache.insert(x.to_vec(), result.clone());
+        result
+    }
+    fn compute(&self, x: &[usize], order: usize) -> Vec<C> {
+        let data = self.data;
+        let n = data.modpara.nsite as usize;
+        let mut num = vec![0; 2 * n];
+        for &i in x {
+            num[i] = 1;
+        }
+        let mut counts = vec![0; data.projection_layout().n_proj];
+        make_proj_cnt(&mut counts, &num, data);
+        let mut result = vec![C::ZERO; order + 1];
+        let table = &self.state.slater_matrix.slater_elm;
+        let mut m = Vec::with_capacity(x.len() * x.len());
+        for (qp, w) in data
+            .qp_weights
+            .as_ref()
+            .unwrap()
+            .qp_full_weight
+            .iter()
+            .enumerate()
+        {
+            m.clear();
+            for &j in x {
+                for &i in x {
+                    m.push(-table.get(qp, i, j));
+                }
+            }
+            result[0] += *w * crate::gc::wave::factor(&mut m, x.len()).0;
+        }
+        result[0] *= log_proj_val(&counts, data).exp();
+        if order == 0 {
+            return result;
+        }
+        let diag = calculate_hamiltonian_diagonal(&num, data);
+        self.row(x, false, |y, weight| {
+            for (z, v) in result[1..].iter_mut().zip(self.powers(y, order - 1)) {
+                *z += weight * v;
+            }
+        });
+        for k in 1..=order {
+            let v = diag * result[k - 1];
+            result[k] += v;
+        }
+        result
+    }
+
+    // Stream one physical row. The same fermion convention applies to H and H'.
+    fn row(&self, x: &[usize], prime: bool, mut apply: impl FnMut(&[usize], C)) -> usize {
+        let data = self.data;
+        let n = data.modpara.nsite as usize;
+        let mut terms = 0;
+        let mut visit = |ops: &[(usize, usize)], mut weight: C| {
+            let mut y = x.to_vec();
+            // Apply the adjoint string to the bra, counting each crossing.
+            for &(a, b) in ops {
+                let Ok(i) = y.binary_search(&a) else { return };
+                y.remove(i);
+                let Err(j) = y.binary_search(&b) else { return };
+                y.insert(j, b);
+                if (i + j) % 2 != 0 {
+                    weight = -weight;
+                }
+            }
+            if weight != C::ZERO {
+                terms += 1;
+                apply(&y, weight);
+            }
+        };
+        let (transfer, inter) = if prime {
+            (&data.ls_transfer_terms, &data.ls_inter_all_terms)
+        } else {
+            (&data.transfer_terms, &data.inter_all_terms)
+        };
+        for t in transfer {
+            let off = n * spin_code(t.spin1) as usize;
+            visit(
+                &[(off + t.site1 as usize, off + t.site2 as usize)],
+                -t.value,
+            );
+        }
+
+        let site = |i: i64, s: i64| i as usize + n * s as usize;
+        for t in inter {
+            visit(
+                &[
+                    (site(t.site0, t.spin0), site(t.site1, t.spin1)),
+                    (site(t.site2, t.spin2), site(t.site3, t.spin3)),
+                ],
+                t.value,
+            );
+        }
+        for t in &data.exchange_terms {
+            let (i, j) = (t.site1 as usize, t.site2 as usize);
+            for (a, b) in [(i, j), (j, i)] {
+                visit(&[(a, b), (b + n, a + n)], C::from(t.value));
+            }
+        }
+        terms
+    }
+    fn basis(&self, x: &[usize]) -> [C; 2] {
+        let mut q = [self.powers(x, 0)[0], C::ZERO];
+        self.row(x, true, |y, w| q[1] += w * self.powers(y, 0)[0]);
+        q
+    }
+}
+impl Model for Canonical<'_> {
+    fn initial(&self, rng: &mut Rng) -> Result<Vec<usize>, String> {
+        let p = &self.data.modpara;
+        let n = p.nsite as usize;
+        let mut x = Vec::new();
+        for s in 0..2 {
+            let mut need = p.nelec as usize;
+            for i in 0..n {
+                if s == 1 && p.nex_update_path == 2 {
+                    if x.binary_search(&i).is_err() {
+                        x.push(n + i);
+                    }
+                } else if need > 0 && (need == n - i || rng.bounded(n - i) < need) {
+                    x.push(s * n + i);
+                    need -= 1;
+                }
+            }
+        }
+        Ok(x)
+    }
+    fn propose(&self, x: &[usize], rng: &mut Rng) -> Result<Vec<usize>, String> {
+        let p = &self.data.modpara;
+        let n = p.nsite as usize;
+        let ne = p.nelec as usize;
+        let spin = p.nex_update_path == 2;
+        let choices = ne * (n - ne) * if spin { 1 } else { 2 };
+        if choices == 0 {
+            return Err("empty Lanczos proposal neighborhood".into());
+        }
+        if rng.bounded(16) == 0 {
+            return self.initial(rng);
+        }
+        let k = rng.bounded(choices);
+        let idx = k / (n - ne);
+        let src = x[idx];
+        let offset = src / n * n;
+        let dst = (offset..offset + n)
+            .filter(|i| x.binary_search(i).is_err())
+            .nth(k % (n - ne))
+            .unwrap();
+        let mut y = x.to_vec();
+        y[idx] = dst;
+        if spin {
+            y[x.binary_search(&(dst + n)).unwrap()] = src + n;
+        }
+        y.sort_unstable();
+        Ok(y)
+    }
+    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<C>, String> {
+        if self.data.independent_lanczos() {
+            return Ok(self.basis(x).to_vec());
+        }
+        Ok(self.powers(x, order))
+    }
+    fn image(&self, x: &[usize], v: &[C]) -> (Vec<C>, usize) {
+        if !self.data.independent_lanczos() {
+            return (v[1..].to_vec(), 0);
+        }
+        let mut h = vec![C::ZERO; 2];
+        let count = self.row(x, false, |y, w| {
+            for (a, b) in h.iter_mut().zip(self.basis(y)) {
+                *a += w * b;
+            }
+        });
+        (h, 2 * count)
+    }
+}

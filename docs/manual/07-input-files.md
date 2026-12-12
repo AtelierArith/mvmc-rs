@@ -65,10 +65,11 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | Key | Meaning | C default | Rust default |
 |-----|---------|-----------|--------------|
 | `CDataFileHead`, `CParaFileHead` | prefix of data (`zvo`) / parameter (`zqp`) output files | – (required line) | `zvo`, `zqp` |
-| `OutputDir` | Output path relative to the namelist or absolute, without whitespace. `--out-dir` takes precedence. | `output` | `output` |
+| `OutputDir` | Output path relative to the namelist or absolute, without whitespace. Each combined prefix (directory, slash and file head) must fit in 191 bytes. `--out-dir` takes precedence. | `output` | `output` |
 | `NVMCCalMode` | 0: optimize, 1: physical quantities (the CLI requires it to agree with `--physcal`, [8.1](08-running.md#selecting-the-calculation)) | 0 | 0 |
 | `NLanczosMode` | 0 none, 1 energy, 2 energy + Green functions (PhysCal only) | 0 | 0 |
 | `NLanczosStep` | 1 for one step, 2 for the electronic or pure-spin second step (PhysCal mode 1 only) | 1 | 1 |
+| `NLanczosEstimatorMode` | 0 ordinary, 1 stabilized energy and variance in PhysCal mode 1 | 0 | 0 |
 | `DLanczosGuideEps` | Positive for the near-zero guide, restricted to real normal orbitals in first-step mode 1 | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | numbering of output files; number of PhysCal samples | 0, 1 | 0, 1 |
 | `Nsite` | sites | 16 | 16 |
@@ -82,7 +83,7 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `NSRCG`, `DSROptCGTol`, `NSROptCGMaxIter` | CG switch, tolerance, max. iterations | 0, 1e-10, 0 | 0, 1e-10, 0 |
 | `NStore` | store per-sample $O$ (0/1) | 1 | 1 |
 | `NVMCWarmUp`, `NVMCInterval`, `NVMCSample` | burn-in, interval, samples. Interval and sample count must be positive integers | 10, 1, 10 | 1000, 1, 10000 |
-| `NExUpdatePath` | 0 hop, 1 hop+exchange, 2 exchange (spin), 3 Kondo | 0 | 1 |
+| `NExUpdatePath` | 0 hop, 1 hop+exchange, 2 exchange (spin), 3 Kondo, 4/5 t-J, 6 doublon only | 0 | 1 |
 | `RndSeed` | SFMT seed; the seed of rank/group $g$ is `RndSeed + g`; negative = clock | 11272 | 11272 |
 | `NSplitSize` | MPI group width ([8.4](08-running.md#84-mpi-and-grouped-execution)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM hidden neurons and block size | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
@@ -111,7 +112,7 @@ the formats are:
 | `DH2`, `DH4` | partner-site tables and `idx optflag` | `expert.rst:1608`, `1744` |
 | `*RBM_*` | index tables and `idx optflag` | `expert.rst:1885-2285` |
 | `Orbital`/`OrbitalAntiParallel` | $N_s^2$ rows `i j idx` (sign convention in the manual), then `idx optflag` | `expert.rst:2285` |
-| `OrbitalParallel`, `OrbitalGeneral` | spin-resolved variants | `expert.rst:2420`, `2557` |
+| `OrbitalParallel`, `OrbitalGeneral` | spin-resolved variants. With `NMPTrans < 0`, `OrbitalGeneral` requires one `i spin_i j spin_j idx sign` row per upper-triangle pair (sign ±1), then one `idx optflag` row per index (flag 0 or 1) | `expert.rst:2420`, `2557` |
 | `TransSym` | `NQPTrans` lines `idx Re(weight) Im(weight)`, then `idx site mapped_site sign` rows | `expert.rst:2705` |
 | `OneBodyG` | `i σ j σ'` | `expert.rst:2921` |
 | `TwoBodyG` | `i σ j σ' k τ l τ'` | `expert.rst:3019` |
@@ -140,6 +141,12 @@ Notes:
 `NBodyG` and `NBodyInterAll` support normal and general orbitals on CPU. Put `NNBodyG` or `NNBodyInterAll` followed by the term count on line 2 of a five-line header. Write one term per line. Empty lines and whole-line `#` comments are ignored.
 
 Start each term with a positive order `N`, followed by `N` creation and annihilation pairs `i s j s` in product order. General orbitals allow different spins in a pair. Normal orbitals require equal spins. For example, `3 0 0 0 0 1 1 1 1 2 0 2 0` measures a product of three site densities. For `NBodyInterAll`, append the real and imaginary parts of the coefficient in that order. `NBodyInterAll` and BackFlow `NBodyG` require complex variational parameters and `NLanczosMode=0`.
+
+### t-J and doublon-only updates (CPU)
+
+`NExUpdatePath=4` forbids double occupancy and moves electrons to empty sites. Use `0 < Ncond < Nsite`. Path 5 adds exchange and allows `Ncond=Nsite`. Both paths also propose conduction spin flips for general orbitals with `2Sz=-1`. Path 6 moves up and down electrons together. Use normal orbitals with `0 < Ne < Nsite` electron pairs.
+
+All three paths require `NLocalSpin=0` and exclude RBM and BackFlow. Normal orbitals also support first-step Lanczos. Exchange and pair hopping are projected after both electrons have moved.
 
 ### Local-spin update weights (C 1.5.0)
 
@@ -185,11 +192,16 @@ Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/m
    complete record wins). C passes it as the second positional argument of the driver
    (`vmcmain.c`, `ReadInitParameter`, `parameter.c:95`); Rust reads it with `read_initial_def`
    (`crates/mvmc-core/src/initial_params.rs:78`) and the CLI option `--initial-def auto|none|PATH`
-   (`auto` loads a neighbouring `initial.def` if present). The number of floats must match
+   (`auto` loads a neighbouring `initial.def` if present). The number of floats per record must match
    $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ (`load_para_triples`).
 3. The **`In*` files** (`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): a header
    and rows `idx Re Im` — the same format as the per-block files `zqp_*_opt.dat` written by a run
    ([9.3](09-output-files.md#93-optimized-parameters)), so a run's output can be fed back directly.
+
+Records may wrap across lines. Start each new record on a fresh line.
+Every parameter in every record must have finite real and imaginary parts.
+Use `ComplexType 0` for `Gutzwiller` and `Jastrow` and set the imaginary parts of their initial values to zero.
+Each `In*` header count must match its definition. Supply each index once in `InGutzwiller` and `InJastrow`.
 
 For a fixed-parameter PhysCal run the parameter file given to `--physcal` is read with `read_opt_para_file`
 (`crates/mvmc-core/src/initial_params.rs:102`).
@@ -215,14 +227,14 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 
 Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cli/tests/issue366_physcal_admission.rs` for PhysCal rejection tests.
 
-### ModPara values (`validate_supported_modpara`, `validate_sr_storage_contract`; both entry points)
+### ModPara values (`validate_supported_modpara`, `validate_sr_controls`; both entry points)
 
 | Condition | Result |
 |-----------|--------|
 | `NMPTrans == 0` | rejected (use 1 for "no translation projection", the C contract) |
 | `NSplitSize < 1` | rejected |
 | `NLanczosMode` not in 0..2 | rejected |
-| `NSRCG >= 3` (or negative), `NStore = 0` | rejected because C leaves O storage undefined; `NStore != 0` selects plain CG (`NSRCG 2` is DiagScale CG with `NSRCG 1`) |
+| `NSRCG` outside 0, 1, 2 | rejected for any `NStore` by C 1.5.0 and Rust |
 | `RescaleSmat 1` without `NSRCG 1` | rejected with the C 1.4.0 error |
 | SR-CG with a negative `DSROptStepDt` | rejected with the C 1.4.0 error (no diagonalization mode for CG) |
 | `reweight 1` | accepted for normal CPU BackFlow only |
@@ -246,11 +258,11 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 | `NLanczosMode > 0` with a spin-changing `Trans` row | requires general orbitals |
 | `NLanczosMode = 2` without `TwoBodyGEx` and with duplicate `OneBodyG` entries | rejected |
 
-### Grouped execution (`validate_grouped_runtime`, `crates/mvmc-core/src/validation.rs:23-44`; applies when `NSplitSize > 1`)
+### Grouped execution (`validate_sr_controls`, `crates/mvmc-core/src/validation.rs:9-22`; applies when `NSplitSize > 1`)
 
 | Condition | Result |
 |-----------|--------|
-| Optimization with `NSRCG != 0` (CG) | rejected: undefined in C (`vmccal.c:250,257` writes the stored `O` at the global sample slot, `vmccal.c:323-327` reads it from column 0 with the local count) |
+| Optimization or PhysCal with `NSRCG != 0` | rejected by C 1.5.0 and Rust |
 | PhysCal / optimization with general (FSZ) orbitals, any `NQPFull` | accepted (C defines it; checked against native C at 2 and 4 ranks, #349) |
 | `NLanczosMode > 0` PhysCal | accepted (C defines it) |
 | `NQPOptTrans > 1` / `OptTrans` | accepted (C defines it) |
@@ -363,6 +375,22 @@ copy of the C source with `c_toolbox/stdface/3d_defects.patch` applied (`tests/f
 
 ## Grand-canonical sampling (1.5.0)
 
-Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0`. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
+Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0` for ordinary sampling. For stabilized PhysCal see below. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
 
 Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the specified order and type 0 annihilates it. Append the real and imaginary coupling components for `AnomalousTerm`. See the [anti-parallel example](../../tests/fixtures/gc_811/ap/namelist.def).
+
+### Stabilized Lanczos
+
+Set `NVMCCalMode=1`, `NLanczosMode=1`, `NLanczosEstimatorMode=1` and use
+a multiple of 16 samples per chain. At least 8 samples are required with
+4 to 16 equal blocks of at least two samples. The output is `zvo_pl_out_001.dat`.
+Normal electronic or pure-spin models support steps 1 and 2. For a real
+first-step run with path 0, supply `LsTrans` or `LsInterAll` in the same format
+as `Trans` and `InterAll` to generate the basis using a separate operator.
+Both operators must be nonempty, Hermitian, real and spin conserving.
+Omit native couplings and Green functions.
+
+Grand-canonical PhysCal also accepts this first step with spin-conserving
+transfers and diagonal terms. Omit Green functions and anomalous terms.
+Number statistics are in `zvo_gc_pl_number_001.dat`. Build with
+`--features gc-refinement` to refine ambiguous final proposals.

@@ -14,13 +14,29 @@ pub(crate) fn evaluate(
     num: &[i64],
     spins: &[i64],
     invert: bool,
+    output: Option<&mut SlaterMatrixData>,
+) -> Result<Complex64, CalcMAllError> {
+    let sectors = data.qp_weights.as_ref().unwrap().qp_full_weight.len();
+    evaluate_range(data, idx, num, spins, invert, output, 0..sectors)
+}
+
+pub(crate) fn evaluate_range(
+    data: &ExpertModeData,
+    idx: &[i64],
+    num: &[i64],
+    spins: &[i64],
+    invert: bool,
     mut output: Option<&mut SlaterMatrixData>,
+    sectors: std::ops::Range<usize>,
 ) -> Result<Complex64, CalcMAllError> {
     let n = idx.len();
     if n == 0 || n != spins.len() || !n.is_multiple_of(2) {
         return Err(CalcMAllError::InputShape {
             reason: "invalid FSZ BackFlow particle count",
         });
+    }
+    if sectors.is_empty() {
+        return Ok(Complex64::ZERO);
     }
     let dim = i32::try_from(n).expect("validated particle count");
     let mut pairing = Pairing::new(data, num);
@@ -29,14 +45,9 @@ pub(crate) fn evaluate(
     let mut pivot = vec![0; n];
     let mut work = vec![Complex64::ZERO; n];
     let mut ip = Complex64::ZERO;
-    for (qp, &weight) in data
-        .qp_weights
-        .as_ref()
-        .unwrap()
-        .qp_full_weight
-        .iter()
-        .enumerate()
-    {
+    let mut pf_pivots = vec![pfapack::PivotIndex1Based(0); n];
+    for qp in sectors {
+        let weight = data.qp_weights.as_ref().unwrap().qp_full_weight[qp];
         pairing.project(qp);
         f.fill(Complex64::ZERO);
         for j in 0..n {
@@ -54,7 +65,7 @@ pub(crate) fn evaluate(
         if invert {
             inv.copy_from_slice(&f);
         }
-        let pf = pfapack::pfaffian_ltl_complex(&mut pfapack::SqMat::new(&mut f, n));
+        let pf = super::skew_pfaffian(&mut f, &mut pf_pivots);
         if !pf.is_finite() {
             return Err(CalcMAllError::NonFinitePfaffian { qp });
         }

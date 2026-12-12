@@ -6,39 +6,17 @@
 
 use mvmc_expert_parsers::{ExpertModeData, ModParaParameters};
 
-/// Runtime entry point whose grouped support rules are being checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeEntryPoint {
-    /// Parameter optimization (`VMCParaOpt`).
-    ParaOpt,
-    /// Fixed-parameter physical-quantity calculation (`VMCPhysCal`).
-    PhysCal,
-}
-
-/// Validate the combinations that depend on grouped execution.
-///
-/// Keep this separate from the reducer check: the input contract must be
-/// rejected before initialization, while reducer availability is checked by
-/// the caller that owns the communicator.
-pub fn validate_grouped_runtime(
-    data: &ExpertModeData,
-    entry_point: RuntimeEntryPoint,
-) -> Result<(), String> {
-    if data.modpara.nsplit_size <= 1 {
-        return Ok(());
+/// C 1.5.0 readdef.c:1922-1960 checks these before dispatch.
+/// ModPara has already translated file value 2 to CG with diagonal scaling.
+pub fn validate_sr_controls(p: &ModParaParameters) -> Result<(), String> {
+    if !matches!(p.nsrcg, 0 | 1) {
+        return Err(format!(
+            "NSRCG={} is invalid in mVMC C 1.5.0. Use 0, 1 or 2 in ModPara.",
+            p.nsrcg
+        ));
     }
-
-    // C defines every other grouped combination (verified against native
-    // MPI runs; see tests/fixtures/grouped_nsplit_349/README.md). SR-CG needs
-    // stored O for all of a rank's samples, which C does not provide.
-    if entry_point == RuntimeEntryPoint::ParaOpt && data.modpara.nsrcg != 0 {
-        return Err(
-            "NSplitSize > 1 with NSRCG != 0 is undefined in mVMC C: VMCMainCal writes \
-             SROptO_Store at the global sample slot (vmccal.c:250,257) but reads it back from \
-             column 0 with the local sample count (calculateOO_Store, vmccal.c:323-327), so ranks \
-             after the first read unwritten malloc memory (setmemory.c:455-457); use NSRCG = 0"
-                .into(),
-        );
+    if p.nsplit_size > 1 && p.nsrcg != 0 {
+        return Err("NSplitSize > 1 cannot be combined with NSRCG != 0 in mVMC C 1.5.0".into());
     }
     Ok(())
 }
@@ -84,6 +62,7 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
     }
     mvmc_expert_parsers::parsers::modpara::validate_lanczos_keys(p)
         .map_err(|error| error.to_string())?;
+    validate_sr_controls(p)?;
     validate_ex_update_path(p.nex_update_path)?;
     if p.reweight == 1 && !backflow {
         return Err("reweight = 1 is not supported without BackFlow".into());
@@ -94,12 +73,8 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
             p.lanczos_mode
         ));
     }
-    if p.lanczos_estimator_mode != 0 {
-        return Err(
-            "NLanczosEstimatorMode = 1 is not supported: the develop stabilized estimator is \
-             not ported; use NLanczosEstimatorMode 0"
-                .into(),
-        );
+    if p.lanczos_estimator_mode == 1 && p.lanczos_mode > 1 {
+        return Err("NLanczosEstimatorMode=1 requires NLanczosMode=1".into());
     }
     if p.lanczos_guide_eps > 0.0 && (backflow || p.reweight != 0) {
         return Err("DLanczosGuideEps > 0 does not support BackFlow or reweight".into());
@@ -138,53 +113,15 @@ pub fn validate_orbital_two_sz(data: &ExpertModeData) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject `NExUpdatePath` values outside the ported update paths 0-3.
-///
-/// mVMC `getUpdateType` (`vmcmake.c:797-826`) returns `NONE` for any value it does not
-/// define and `readdef.c:714-724` checks `NExUpdatePath` only when local spins are
-/// present, so C starts such a run, never proposes a move and saves the
-/// initial configuration as every sample. That is a C defect, not an input
-/// contract (#681). mVMC 1.4.0 assigns 4/5 to the t-J spin-hopping updates
-/// and 6 to doublon-only pair hopping (upstream #94, #97, #98); those update
-/// paths are not ported, so they are rejected with an explicit message.
+/// C getUpdateType silently returns NONE for other values. Reject frozen walks (#681).
 pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
-    match path {
-        0..=3 => Ok(()),
-        4..=6 => Err(format!(
-            "NExUpdatePath = {path} is not supported: the mVMC 1.4.0 {} update is not ported; \
-             use 0, 1, 2 or 3 (the ported update paths)",
-            if path == 6 {
-                "doublon-only pair-hopping"
-            } else {
-                "t-J spin-hopping"
-            }
-        )),
-        _ => Err(format!(
-            "NExUpdatePath = {path} is not supported; use 0, 1, 2 or 3 (mVMC \
-             getUpdateType has no move for other values, so the sampler would never move)"
-        )),
+    if (0..=6).contains(&path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "NExUpdatePath = {path} is not supported; use a path from 0 to 6"
+        ))
     }
-}
-
-/// Reject the SR-CG storage combination that is undefined in C.
-///
-/// C selects the CG solver for any `NSRCG != 0` (vmcmain.c:463,487;
-/// vmccal.c:591,602) but allocates `SROptO_Store` only when
-/// `NSRCG == 1 || NStoreO != 0` (setmemory.c:428-452). mVMC 1.4.0 turns the file
-/// value `NSRCG 2` into DiagScale CG with `NSRCG = 1` before allocation
-/// (readdef.c:927-930, applied by the ModPara parser), so any other nonzero
-/// `NSRCG` with `NStore == 0` leaves the CG solver without its O storage, which
-/// is undefined behavior in C; Rust rejects it instead of imitating that.
-pub fn validate_sr_storage_contract(p: &ModParaParameters) -> Result<(), String> {
-    if p.nsrcg != 0 && p.nsrcg != 1 && p.nstore_o == 0 {
-        return Err(format!(
-            "NSRCG={} with NStore=0 is undefined in mVMC C: any nonzero NSRCG selects the CG solver, \
-             but the SROptO storage it reads is allocated only when NSRCG == 1 or NStore != 0 \
-             (setmemory.c); use NStore != 0, NSRCG = 1 or NSRCG = 2",
-            p.nsrcg
-        ));
-    }
-    Ok(())
 }
 
 /// Mode-independent namelist admission shared by optimization and PhysCal.
@@ -214,6 +151,15 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             "2Sz={} cannot fit Ne={} on {} sites",
             p.two_sz, p.nelec, p.nsite
         ));
+    }
+    for factor in ["Gutzwiller", "Jastrow"] {
+        if data
+            .native_complex_headers
+            .get(factor)
+            .is_some_and(|&flag| flag != 0)
+        {
+            return Err(format!("{factor} requires ComplexType 0"));
+        }
     }
     mvmc_expert_parsers::validate_backflow(data)?;
     mvmc_expert_parsers::validate_update_weights(data)?;
@@ -279,6 +225,8 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             | "NBodyInterAll"
             | "PairHop"
             | "InterAll"
+            | "LsTrans"
+            | "LsInterAll"
             | "DH2"
             | "DoublonHolon2Site"
             | "InDH2"
@@ -402,12 +350,15 @@ fn validate_hamiltonian_mode(data: &ExpertModeData) -> Result<(), String> {
 
 /// Validate parameter-optimization entry points before initialization or IO.
 pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
+    if data.independent_lanczos() {
+        return Err("LsTrans and LsInterAll require PhysCal".into());
+    }
     crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
     validate_modpara(p, data.backflow.is_some())?;
+    mvmc_expert_parsers::validate_projected_updates(data)?;
+    mvmc_expert_parsers::validate_grand_canonical(data)?;
     validate_orbital_two_sz(data)?;
-    validate_sr_storage_contract(p)?;
-    validate_grouped_runtime(data, RuntimeEntryPoint::ParaOpt)?;
     if p.lanczos_mode > 0 {
         return Err(
             "NLanczosMode > 0 is not supported for parameter optimization; use PhysCal".into(),
@@ -459,32 +410,41 @@ fn has_rbm(data: &ExpertModeData) -> bool {
         })
 }
 
-/// The model-dependent part of C 1.5.0 ValidateLanczos2Contract. ModPara
-/// validation establishes that the update path is either electronic (0)
-/// or pure localized spin (2).
-fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
+/// C 1.5.0 ValidateLanczos2Contract and power_lanczos_classic_bridge.c.
+fn validate_krylov_model(data: &ExpertModeData) -> Result<(), String> {
     let p = &data.modpara;
+    let second = p.lanczos_step == 2;
+    let mode = if second {
+        "NLanczosStep=2"
+    } else {
+        "NLanczosEstimatorMode=1"
+    };
     let pure_spin = p.nex_update_path == 2;
     if data.i_flg_orbital_general != 0 {
-        return Err("NLanczosStep=2 does not support orbital-general (FSZ) mode".into());
+        return Err(format!(
+            "{mode} does not support orbital-general (FSZ) mode"
+        ));
     }
     if data.backflow.is_some() {
-        return Err("NLanczosStep=2 does not support BackFlow".into());
+        return Err(format!("{mode} does not support BackFlow"));
     }
     if has_rbm(data) {
-        return Err("NLanczosStep=2 does not support RBM".into());
+        return Err(format!("{mode} does not support RBM"));
     }
     if pure_spin {
         if !(1..=i64::from(i32::MAX / 2)).contains(&p.nelec)
             || p.nlocspin != p.nsite
             || p.nlocspin != 2 * p.nelec
         {
-            return Err(
-                "NLanczosStep=2 with NExUpdatePath=2 requires NLocalSpin=Nsite=2*Ne".into(),
-            );
+            return Err(format!(
+                "{mode} with NExUpdatePath=2 requires NLocalSpin=Nsite=2*Ne"
+            ));
+        }
+        if p.lanczos_estimator_mode == 1 && !data.coulomb_intra_terms.is_empty() {
+            return Err("stabilized pure-spin mode excludes CoulombIntra".into());
         }
         if !data.transfer_terms.is_empty() {
-            return Err("NLanczosStep=2 pure-spin mode requires NTransfer=0".into());
+            return Err(format!("{mode} pure-spin mode requires NTransfer=0"));
         }
     }
     for (present, name) in [
@@ -495,7 +455,7 @@ fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
         (!data.n_body_g.is_empty(), "NBodyG"),
     ] {
         if present {
-            return Err(format!("NLanczosStep=2 does not support {name}"));
+            return Err(format!("{mode} does not support {name}"));
         }
     }
     if data
@@ -503,14 +463,19 @@ fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
         .iter()
         .any(|term| term.spin1 != term.spin2)
     {
-        return Err("NLanczosStep=2 supports only spin-conserving Transfer terms".into());
+        return Err(format!(
+            "{mode} supports only spin-conserving Transfer terms"
+        ));
     }
     // C computes NQPFull = NSPGaussLeg * abs(NMPTrans) * NQPOptTrans.
     // Checking each factor for unity avoids overflow and preserves AP signs.
-    if pure_spin
+    if second
+        && pure_spin
         && (p.nsp_gauss_leg != 1 || p.nmp_trans.unsigned_abs() != 1 || data.n_qp_opt_trans != 1)
     {
-        return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
+        return Err(format!(
+            "{mode} pure-spin mode currently requires NQPFull=1"
+        ));
     }
     Ok(())
 }
@@ -526,17 +491,64 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
         ));
     }
     validate_modpara(p, data.backflow.is_some())?;
+    mvmc_expert_parsers::validate_projected_updates(data)?;
+    mvmc_expert_parsers::validate_grand_canonical(data)?;
     if p.lanczos_guide_eps > 0.0 && (complex || data.i_flg_orbital_general != 0 || has_rbm(data)) {
         return Err("DLanczosGuideEps > 0 requires real normal orbitals without RBM".into());
     }
-    if p.lanczos_step == 2 {
-        validate_lanczos2_model(data)?;
+    let stabilized = p.lanczos_mode == 1 && p.lanczos_estimator_mode == 1;
+    if stabilized && !data.green_two_ex_terms.is_empty() {
+        return Err("stabilized Lanczos excludes TwoBodyGEx".into());
+    }
+    if data.independent_lanczos() {
+        if !stabilized
+            || p.lanczos_step != 1
+            || p.vmc_calc_mode != 1
+            || complex
+            || p.grand_canonical
+            || data.i_flg_orbital_general != 0
+            || data.backflow.is_some()
+            || has_rbm(data)
+            || p.reweight != 0
+            || p.nex_update_path != 0
+            || !data.coulomb_intra_terms.is_empty()
+            || !data.coulomb_inter_terms.is_empty()
+            || !data.hund_terms.is_empty()
+            || !data.exchange_terms.is_empty()
+            || !data.pair_hop_terms.is_empty()
+            || !data.green_one_terms.is_empty()
+            || !data.green_two_terms.is_empty()
+            || !data.n_body_g.is_empty()
+            || !data.n_body_inter_all.is_empty()
+            || (data.transfer_terms.is_empty() && data.inter_all_terms.is_empty())
+            || (data.ls_transfer_terms.is_empty() && data.ls_inter_all_terms.is_empty())
+            || data.ls_transfer_terms.iter().any(|t| {
+                t.spin1 != t.spin2
+                    || t.value.im != 0.
+                    || !t.value.is_finite()
+                    || [t.site1, t.site2].iter().any(|i| !(0..p.nsite).contains(i))
+            })
+            || data.ls_inter_all_terms.iter().any(|t| {
+                t.value.im != 0.
+                    || !t.value.is_finite()
+                    || [t.site0, t.site1, t.site2, t.site3]
+                        .iter()
+                        .any(|i| !(0..p.nsite).contains(i))
+                    || t.spin0 != t.spin1
+                    || t.spin2 != t.spin3
+                    || !matches!(t.spin0, 0 | 1)
+                    || !matches!(t.spin2, 0 | 1)
+            })
+        {
+            return Err("LsTrans/LsInterAll require first-step stabilized real PhysCal with nonempty spin-conserving Trans/InterAll operators and no Green functions".into());
+        }
+    } else if p.lanczos_step == 2 || (stabilized && !p.grand_canonical) {
+        validate_krylov_model(data)?;
     }
     validate_namelist_sections(data)?;
     validate_orbital_two_sz(data)?;
     validate_inter_all(data)?;
     validate_hamiltonian_mode(data)?;
-    validate_grouped_runtime(data, RuntimeEntryPoint::PhysCal)?;
     if p.lanczos_mode > 0 {
         if data.i_flg_orbital_general != 0 {
             // C 1.5.0 readdef.c:1463 and 1881. Both spin channels are explicit.
@@ -598,6 +610,22 @@ fn mpi_requested(get: impl Fn(&str) -> Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mpi_requested;
+
+    #[test]
+    fn real_factor_headers_reject_nonzero_complex_type_before_sampling() {
+        let mut data = mvmc_expert_parsers::ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        for factor in ["Gutzwiller", "Jastrow"] {
+            for flag in [-1, 1] {
+                data.native_complex_headers.insert(factor.into(), flag);
+                let error = super::validate_namelist_sections(&data).unwrap_err();
+                assert_eq!(error, format!("{factor} requires ComplexType 0"));
+            }
+            data.native_complex_headers.insert(factor.into(), 0);
+            super::validate_namelist_sections(&data).unwrap();
+        }
+    }
 
     #[test]
     fn kondo_particle_counts_must_fit_the_itinerant_sites() {
@@ -679,15 +707,14 @@ mod tests {
 
     #[test]
     fn grouped_matrix_rejects_only_the_c_undefined_sr_cg_combination() {
-        use super::{validate_grouped_runtime, RuntimeEntryPoint};
+        use super::validate_sr_controls;
         let mut data = mvmc_expert_parsers::ExpertModeData::new();
         data.modpara.nsplit_size = 2;
         data.modpara.nmp_trans = 1;
-        data.modpara.nsrcg = 1; // SR controls do not affect PhysCal.
-        validate_grouped_runtime(&data, RuntimeEntryPoint::PhysCal).unwrap();
-        let error = validate_grouped_runtime(&data, RuntimeEntryPoint::ParaOpt).unwrap_err();
-        assert!(error.contains("undefined in mVMC C"), "{error}");
-        assert!(error.contains("vmccal.c"), "{error}");
+        data.modpara.nsrcg = 1;
+        assert!(validate_sr_controls(&data.modpara)
+            .unwrap_err()
+            .contains("NSplitSize"));
         data.modpara.nsrcg = 0;
         // FSZ with multiple QP points, Lanczos and OptTrans are defined in C.
         data.i_flg_orbital_general = 1;
@@ -696,13 +723,11 @@ mod tests {
         for (gauss, trans) in [(1, 1), (2, 1), (1, 2), (1, -2)] {
             data.modpara.nsp_gauss_leg = gauss;
             data.modpara.nmp_trans = trans;
-            for entry in [RuntimeEntryPoint::ParaOpt, RuntimeEntryPoint::PhysCal] {
-                validate_grouped_runtime(&data, entry).unwrap();
-            }
+            validate_sr_controls(&data.modpara).unwrap();
         }
         data.modpara.nsplit_size = 1;
         data.modpara.nsrcg = 1;
-        validate_grouped_runtime(&data, RuntimeEntryPoint::ParaOpt).unwrap();
+        validate_sr_controls(&data.modpara).unwrap();
     }
 
     #[test]
@@ -810,16 +835,19 @@ mod lanczos_scope_tests {
 
     /// The near-zero guide and stabilized estimator are separate switches.
     #[test]
-    fn first_step_accepts_the_guide_but_rejects_the_stabilized_estimator() {
+    fn first_step_accepts_separate_guide_and_stabilized_estimator() {
         assert!(validate_supported_modpara(&modpara()).is_ok());
         let mut p = modpara();
         p.lanczos_support_mode = 1;
         assert!(validate_supported_modpara(&p).is_ok());
         let mut p = modpara();
         p.lanczos_estimator_mode = 1;
+        p.lanczos_mode = 1;
+        validate_supported_modpara(&p).unwrap();
+        p.lanczos_mode = 2;
         let error = validate_supported_modpara(&p).unwrap_err();
         assert!(
-            error.contains("NLanczosEstimatorMode = 1 is not supported"),
+            error.contains("NLanczosEstimatorMode=1 requires"),
             "{error}"
         );
         let mut p = modpara();
@@ -832,7 +860,7 @@ mod lanczos_scope_tests {
 
 #[cfg(test)]
 mod nsrcg_contract_tests {
-    use super::{validate_sr_storage_contract, validate_supported_modpara};
+    use super::{validate_sr_controls, validate_supported_modpara};
 
     fn modpara(nsrcg: i64, nstore: i64) -> mvmc_expert_parsers::ModParaParameters {
         let mut p = mvmc_expert_parsers::ExpertModeData::new().modpara;
@@ -844,10 +872,10 @@ mod nsrcg_contract_tests {
 
     #[test]
     fn nonzero_nsrcg_is_accepted_when_c_allocates_o_storage() {
-        for (cg, store) in [(0, 0), (0, 1), (1, 0), (1, 1), (3, 1), (-1, 1), (3, -1)] {
+        for (cg, store) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             let p = modpara(cg, store);
             assert_eq!(validate_supported_modpara(&p), Ok(()), "{cg},{store}");
-            assert_eq!(validate_sr_storage_contract(&p), Ok(()), "{cg},{store}");
+            assert_eq!(validate_sr_controls(&p), Ok(()), "{cg},{store}");
         }
     }
 
@@ -866,11 +894,11 @@ mod nsrcg_contract_tests {
     }
 
     #[test]
-    fn cg_other_than_nsrcg_one_without_store_is_rejected_as_c_undefined() {
+    fn invalid_cg_is_rejected_for_every_storage_mode() {
         // The parser has already turned the file value NSRCG 2 into NSRCG 1.
-        for cg in [3, 100, -1] {
-            let error = validate_sr_storage_contract(&modpara(cg, 0)).unwrap_err();
-            assert!(error.contains("undefined in mVMC C"), "{error}");
+        for (cg, store) in [(3, 0), (100, 0), (-1, 0), (3, 1), (-1, 1), (3, -1)] {
+            let error = validate_sr_controls(&modpara(cg, store)).unwrap_err();
+            assert!(error.contains("invalid in mVMC C"), "{error}");
             assert!(error.contains(&format!("NSRCG={cg}")), "{error}");
         }
     }

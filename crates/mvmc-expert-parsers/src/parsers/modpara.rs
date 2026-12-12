@@ -347,6 +347,13 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
         // Dimension the shared electron buffers for the entire Fock space.
         p.nelec = p.nsite;
     }
+    // C 1.5.0 GetInfoFromModPara reserves 64 suffix bytes plus NUL.
+    // Both heads include a slash even if OutputDir ends in one.
+    if p.output_dir.len() + 1 + p.c_data_file_head.len().max(p.c_para_file_head.len()) > 191 {
+        return Err(invalid(
+            "OutputDir and each file head, including the slash, must fit in 191 bytes".into(),
+        ));
+    }
     validate_lanczos_keys(&p)?;
     Ok(p)
 }

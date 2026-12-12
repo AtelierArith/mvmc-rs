@@ -378,7 +378,7 @@ fn original_io134_loader_c_eof_nonfinite_and_atomic_tail_contracts() {
     let path = dir.join("zqp_opt.dat");
     // C's complete-record EOF loop retains the final record. Historical Julia
     // rejects extra records; that stricter policy is not C parity.
-    fs::write(&path, "1 2 3 4 5 6 0.4 -0.1 9.9 1 2 3 4 5 6 0.5 -0.2 9.9").unwrap();
+    fs::write(&path, "1 2 3 4 5 6 0.4 -0.1 9.9\n1 2 3 4 5 6 0.5 -0.2 9.9").unwrap();
     assert_eq!(mvmc_core::read_opt_para_file(&mut data, &path).unwrap(), 1);
     assert_eq!(data.slater_params, [Complex64::new(0.5, -0.2)]);
     // Malformed tails are bounded Rust diagnostics: C unchecked fscanf does
@@ -393,12 +393,11 @@ fn original_io134_loader_c_eof_nonfinite_and_atomic_tail_contracts() {
         assert!(mvmc_core::read_opt_para_file(&mut data, &path).is_err());
         assert_eq!(format!("{data:?}"), before);
     }
-    // S157 expands NaN/Inf/-Inf separately. C accepts their fscanf spelling;
-    // Julia's nonfinite rejection is an intentional stricter loader contract.
+    // C 1.5.0 rejects nonfinite coefficients even if strtod succeeds.
     for token in ["NaN", "Inf", "-Inf"] {
         fs::write(&path, format!("1 2 3 4 5 6 {token} 0 9.9")).unwrap();
-        assert_eq!(mvmc_core::read_opt_para_file(&mut data, &path).unwrap(), 1);
-        assert!(!data.slater_params[0].re.is_finite());
+        assert!(mvmc_core::read_opt_para_file(&mut data, &path).is_err());
+        assert_eq!(data.slater_params, [Complex64::new(0.5, -0.2)]);
     }
     let before = format!("{data:?}");
     fs::write(&path, "").unwrap();

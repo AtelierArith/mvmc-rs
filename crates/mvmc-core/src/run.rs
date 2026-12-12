@@ -70,7 +70,7 @@ fn sample_real_c_order<const TIMED: bool>(
 mod mpi_runtime_tests;
 
 // Every rank must reach this boundary even when its local operation failed.
-fn collective_result<T, R: Reducer + ?Sized>(
+pub(crate) fn collective_result<T, R: Reducer + ?Sized>(
     result: Result<T, String>,
     reducer: &R,
     operation: &str,
@@ -826,6 +826,18 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     // Every exit from the bins, including an error, writes the drift records first: C
     // flushes `sampler_drift_rNNNN.dat` before `MPI_Abort` (#743).
     let logging = repair.logging();
+    let mut notify =
+        |sample: usize, data: &ExpertModeData, energy: Complex64| -> Result<(), String> {
+            let callback_error = callback
+                .as_deref_mut()
+                .and_then(|callback| callback(sample, data, energy, 0).err());
+            let any_callback_error = reducer.any_failure(callback_error.is_some());
+            if any_callback_error {
+                return Err(callback_error
+                    .unwrap_or_else(|| "PhysCal callback failed on another rank".into()));
+            }
+            Ok(())
+        };
     let bins = (|| -> Result<(), String> {
         for sample in 0..iterations {
             // C `SamplerRepairSetBin(ismp)`.
@@ -839,11 +851,28 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                     io_error.get_or_insert(error.to_string());
                 }
             }
+            if data.modpara.lanczos_mode == 1 && data.modpara.lanczos_estimator_mode == 1 {
+                collective_result(
+                    io_error.take().map_or(Ok(()), Err),
+                    reducer,
+                    "Lanczos time file",
+                )?;
+                let moments =
+                    crate::lanczos::stabilized::run(data, state, sample, output_dir, reducer)?;
+                state.energy.etot = moments.energy;
+                state.energy.etot2 = moments.second;
+                state.energy.wc = moments.weight.into();
+                if let Some(number) = moments.number {
+                    state.gc.number = number;
+                }
+                notify(sample, data, state.energy.etot)?;
+                continue;
+            }
             timer.start(3);
             let sample_result = if data.modpara.grand_canonical {
                 crate::gc::sample(data, state, rng).map(|_| ())
             } else if use_fsz && data.backflow.is_some() {
-                crate::sampling::backflow::sample(data, state, rng).map(|_| ())
+                crate::sampling::backflow::sample(data, state, rng, reducer).map(|_| ())
             } else if use_fsz {
                 if all_complex {
                     crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
@@ -964,16 +993,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 }));
             }
 
-            {
-                let callback_error = callback
-                    .as_deref_mut()
-                    .and_then(|callback| callback(sample, data, state.energy.etot, 0).err());
-                let any_callback_error = reducer.any_failure(callback_error.is_some());
-                if any_callback_error {
-                    return Err(callback_error
-                        .unwrap_or_else(|| "PhysCal callback failed on another rank".into()));
-                }
-            }
+            notify(sample, data, state.energy.etot)?;
         }
         Ok(())
     })();
@@ -1275,20 +1295,17 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     // would otherwise keep its default pool busy-waiting for the whole run (issue #517).
     crate::serial_blas::initialize();
     let all_complex = collective_result(
-        crate::validation::validate_grouped_runtime(
-            data,
-            crate::validation::RuntimeEntryPoint::ParaOpt,
-        )
-        .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
-        .and_then(|()| crate::validation::validate_para_opt(data))
-        .and_then(|()| {
-            validate_optimization_window(
-                data.modpara.nsr_opt_itr_step,
-                data.modpara.nsr_opt_itr_smp,
-            )
-        })
-        .and_then(|()| state.validate_declared_mode(data))
-        .and_then(|()| get_all_complex_flag(data)),
+        crate::validation::validate_sr_controls(&data.modpara)
+            .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
+            .and_then(|()| crate::validation::validate_para_opt(data))
+            .and_then(|()| {
+                validate_optimization_window(
+                    data.modpara.nsr_opt_itr_step,
+                    data.modpara.nsr_opt_itr_smp,
+                )
+            })
+            .and_then(|()| state.validate_declared_mode(data))
+            .and_then(|()| get_all_complex_flag(data)),
         reducer,
         "optimization validation",
     )?;
@@ -1352,7 +1369,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
             if data.modpara.grand_canonical {
                 crate::gc::sample(data, state, rng)
             } else if use_fsz && data.backflow.is_some() {
-                crate::sampling::backflow::sample(data, state, rng)
+                crate::sampling::backflow::sample(data, state, rng, reducer)
             } else if use_fsz {
                 if all_complex {
                     Ok(

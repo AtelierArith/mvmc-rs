@@ -634,6 +634,31 @@ pub fn green_func2_complex(
     )
 }
 
+/// C 1.5.0 sector_projection.h. Project after each complete operator,
+/// never between the two hops of a pair or exchange.
+fn sector_allowed(data: &ExpertModeData, num: &[i64]) -> bool {
+    let ns = data.modpara.nsite as usize;
+    match data.modpara.nex_update_path {
+        4 | 5 => (0..ns).all(|r| num[r] + num[r + ns] <= 1),
+        6 => num[..ns] == num[ns..2 * ns],
+        _ => true,
+    }
+}
+
+pub(crate) fn sector_allows_hop(
+    data: &ExpertModeData,
+    num: &[i64],
+    dst: usize,
+    src: usize,
+) -> bool {
+    let ns = data.modpara.nsite as usize;
+    match data.modpara.nex_update_path {
+        4 | 5 => dst % ns == src % ns || num[(dst + ns) % (2 * ns)] == 0,
+        6 => dst == src,
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn green_func2_impl<const C_KERNEL: bool>(
     ri: usize,
@@ -764,6 +789,9 @@ fn green_func2_impl<const C_KERNEL: bool>(
     my_ele_idx[msj] = ri as i64;
     my_ele_num[rj + spin as usize * n_site] = 0;
     my_ele_num[ri + spin as usize * n_site] = 1;
+    if !sector_allowed(data, &my_ele_num) {
+        return zero;
+    }
     update_proj_cnt(
         rj as i64,
         ri as i64,
@@ -1064,7 +1092,7 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY:
     if spin_create == spin_annihilate && ri == rj {
         return Complex64::new(ele_num[dst] as f64, 0.0);
     }
-    if ele_num[dst] == 1 || ele_num[src] == 0 {
+    if ele_num[dst] == 1 || ele_num[src] == 0 || !sector_allows_hop(data, ele_num, dst, src) {
         return Complex64::new(0.0, 0.0);
     }
     let mj = ele_cfg[src];
@@ -1710,6 +1738,7 @@ fn calh1_real_fast<const TIMED: bool>(
             || ele_num[dst] == 1
             || ele_num[src] == 0
             || ele_cfg[src] < 0
+            || !sector_allows_hop(data, ele_num, dst, src)
         {
             0.0
         } else {
@@ -1782,7 +1811,11 @@ fn calh1_real_fast_green(
     if spin_create == spin_annihilate && ri == rj {
         return ele_num[src] as f64;
     }
-    if spin_create != spin_annihilate || ele_num[dst] == 1 || ele_num[src] == 0 || ele_cfg[src] < 0
+    if spin_create != spin_annihilate
+        || ele_num[dst] == 1
+        || ele_num[src] == 0
+        || ele_cfg[src] < 0
+        || !sector_allows_hop(data, ele_num, dst, src)
     {
         return 0.0;
     }
@@ -1927,7 +1960,7 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
     }
 
     // Destination must be empty; source must be occupied.
-    if ele_num[dst] == 1 || ele_num[src] == 0 {
+    if ele_num[dst] == 1 || ele_num[src] == 0 || !sector_allows_hop(data, ele_num, dst, src) {
         timer.stop_diag(927, diag);
         return Complex64::new(0.0, 0.0);
     }
@@ -2595,6 +2628,9 @@ fn lanczos_evaluate_moved(
     n_qp_full: usize,
     pool: &crate::state::ThreadedPfaPackWorkspace,
 ) -> Option<Complex64> {
+    if !sector_allowed(data, moved_num) {
+        return None;
+    }
     let moved = lanczos_move_tables(
         state,
         ele_idx,

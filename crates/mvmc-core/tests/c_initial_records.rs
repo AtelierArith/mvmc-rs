@@ -6,6 +6,8 @@ use sfmt19937::Sfmt19937Rng;
 
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
+#[path = "../../../tests/support/restart_150.rs"]
+mod restart_150;
 
 fn model(dims: &[usize]) -> ExpertModeData {
     let mut data = ExpertModeData::new();
@@ -160,10 +162,7 @@ fn complete_c_records_and_scalar_conversions_preserve_final_values_and_rng() {
     for record in rows.as_chunks::<4>().0.iter() {
         let fields: Vec<_> = record[0].split_whitespace().collect();
         let dims: Vec<usize> = fields[1..].iter().map(|s| s.parse().unwrap()).collect();
-        let expected: Vec<u64> = record[2]
-            .split_whitespace()
-            .map(|s| u64::from_str_radix(s, 16).unwrap())
-            .collect();
+        let (payload, coefficient_bits) = restart_150::record(fields[0]);
         let words: Vec<u32> = record[3]
             .split_whitespace()
             .map(|s| s.parse().unwrap())
@@ -174,21 +173,23 @@ fn complete_c_records_and_scalar_conversions_preserve_final_values_and_rng() {
             std::process::id(),
             fields[0]
         ));
-        std::fs::write(&path, record[1]).unwrap();
+        std::fs::write(&path, payload).unwrap();
         for optional in [false, true] {
             let mut data = model(&dims);
+            // The Rust loaders reject the entire file before mutating data.
+            let expected = coefficient_bits
+                .clone()
+                .unwrap_or_else(|| parameter_bits(&data));
             let mut rng = Sfmt19937Rng::new(1);
             let mappings = data.orbital_terms.clone();
             if optional {
                 assert_eq!(
                     read_initial_def(&mut data, &path).unwrap(),
-                    !record[1].is_empty(),
+                    coefficient_bits.is_some(),
                     "{} optional",
                     record[0]
                 );
-            } else if record[1].is_empty() {
-                // C 1.5.0 rejects empty files. The old fixture still verifies
-                // that rejection leaves all parameters and RNG state intact.
+            } else if coefficient_bits.is_none() {
                 assert!(read_opt_para_file(&mut data, &path).is_err());
             } else {
                 let consumed: usize = dims.iter().sum();

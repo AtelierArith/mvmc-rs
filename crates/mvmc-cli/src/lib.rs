@@ -138,8 +138,17 @@ fn run_stdface(input: &Path, gen_dir: &Path) -> i32 {
 /// C `printVersion` analogue. The Rust port reports its own crate version and the
 /// authoritative C release it follows.
 fn print_version() {
+    // Version queries precede MPI initialization. Read the launcher rank.
+    if ["OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok()?.parse::<usize>().ok())
+        .is_some_and(|rank| rank != 0)
+    {
+        return;
+    }
+    let revision = option_env!("MVMC_RS_REVISION").unwrap_or("source archive");
     println!(
-        "mvmc-rs version {} (follows C mVMC 1.4.0)",
+        "mvmc-rs version {} ({revision}, C mVMC 1.4.0 baseline and 1.5.0 features)",
         env!("CARGO_PKG_VERSION")
     );
 }

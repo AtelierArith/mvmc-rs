@@ -23,7 +23,7 @@ use num_complex::Complex64;
 use crate::c_timer::CTimer;
 use crate::reducer::Reducer;
 use crate::sampling::candidate::{
-    make_candidate_exchange, make_candidate_hopping, select_update, UpdateType,
+    make_candidate_hopping, select_update, two_electron_candidate, UpdateType,
 };
 use crate::sampling::driver::sampling_log_ip_real;
 use crate::sampling::metropolis::{
@@ -155,6 +155,8 @@ enum MoveUndo {
     Exchange {
         mi: usize,
         mj: usize,
+        second_src: usize,
+        second_dst: usize,
         ri: usize,
         rj: usize,
         spin: u8,
@@ -186,13 +188,16 @@ impl MoveUndo {
             Self::Exchange {
                 mi,
                 mj,
+                second_src,
+                second_dst,
                 ri,
                 rj,
                 spin,
                 spin_other,
             } => {
                 revert_ele_config(
-                    mj, rj, ri, spin_other, ele_idx, ele_cfg, ele_num, n_site, n_elec,
+                    mj, second_src, second_dst, spin_other, ele_idx, ele_cfg, ele_num, n_site,
+                    n_elec,
                 );
                 revert_ele_config(mi, ri, rj, spin, ele_idx, ele_cfg, ele_num, n_site, n_elec);
             }
@@ -508,10 +513,11 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                 move_kind,
             };
             match update_type {
-                UpdateType::Hopping => {
+                UpdateType::Hopping | UpdateType::SpinHopping => {
                     ctx.counter[0] += 1;
                     timer.start(31);
                     let candidate = make_candidate_hopping(
+                        update_type == UpdateType::SpinHopping,
                         ctx.ele_idx,
                         ctx.ele_cfg,
                         ctx.n_site,
@@ -609,10 +615,11 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                     }
                     timer.stop(32);
                 }
-                UpdateType::Exchange => {
+                UpdateType::Exchange | UpdateType::PairHopping => {
                     ctx.counter[2] += 1;
                     timer.start(31);
-                    let candidate = make_candidate_exchange(
+                    let candidate = two_electron_candidate(
+                        update_type,
                         ctx.ele_idx,
                         ctx.ele_cfg,
                         ctx.n_site,
@@ -627,6 +634,7 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                     timer.start(33);
                     let ri_old = candidate.ri;
                     let rj_old = candidate.rj;
+                    let (second_src, second_dst) = candidate.second_hop();
                     timer.start(65);
                     update_ele_config(
                         candidate.mi,
@@ -650,8 +658,8 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                     );
                     update_ele_config(
                         candidate.mj,
-                        rj_old,
-                        ri_old,
+                        second_src,
+                        second_dst,
                         candidate.spin_other,
                         ctx.ele_idx,
                         ctx.ele_cfg,
@@ -661,8 +669,8 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                     );
                     let mid = ctx.proj_cnt_new.to_vec();
                     update_proj_cnt(
-                        rj_old as i64,
-                        ri_old as i64,
+                        second_src as i64,
+                        second_dst as i64,
                         candidate.spin_other,
                         ctx.proj_cnt_new,
                         &mid,
@@ -698,6 +706,8 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                     let undo = MoveUndo::Exchange {
                         mi: candidate.mi,
                         mj: candidate.mj,
+                        second_src,
+                        second_dst,
                         ri: ri_old,
                         rj: rj_old,
                         spin: candidate.spin,
@@ -720,7 +730,7 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                                 (candidate.mi, candidate.spin),
                                 (candidate.mj, candidate.spin_other),
                             ],
-                            [ri_old, rj_old],
+                            [ri_old, second_src],
                         )?;
                         timer.stop(68);
                         if let Some((log_ip, rebuilt)) =

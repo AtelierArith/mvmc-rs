@@ -1460,84 +1460,27 @@ fn nstore_preserves_three_step_optimization_trajectory() {
 }
 
 #[test]
-fn nsrcg_three_with_store_follows_nsrcg_one_control_path() {
-    // C treats every nonzero NSRCG as CG (vmcmain.c:463,487; vmccal.c:591,602)
-    // and allocates SROptO storage for NSRCG==1 || NStoreO!=0 (setmemory.c:428),
-    // so NSRCG=3,NStore=1 and NSRCG=1,NStore=1 execute identical code in C
-    // (1.4.0 maps only NSRCG=2 to DiagScale CG, readdef.c:927-930).
-    // This is a same-implementation equivalence, not a C numerical reference.
+fn nsrcg_three_with_store_fails_before_sampling() {
     for case in [
         "heisenberg_chain_real",
         "heisenberg_chain_cmp",
         "hubbard_chain_real",
     ] {
-        let mut runs = Vec::new();
-        for cg in [1, 3] {
-            let (mut data, mut state, mut rng) = prepared_case(3, case);
-            data.modpara.nsrcg = cg;
-            data.modpara.nsrcg_abort_on_fail = false; // short CG solves may hit their limit (NSRCGAbortOnFail 0)
-            data.modpara.nstore_o = 1;
-            let dir = fresh_output_directory().unwrap();
-            vmc_para_opt(
-                &mut data,
-                &mut state,
-                &mut rng,
-                Some(&dir),
-                &SingleProcessReducer,
-                OptimizationOptions::default(),
-            )
-            .unwrap();
-            runs.push((data, state, rng, dir));
-        }
-        let (a, b) = runs.split_at_mut(1);
-        let (da, sa, ra, dira) = &mut a[0];
-        let (db, sb, rb, dirb) = &mut b[0];
-        assert_eq!(da.slater_params, db.slater_params, "{case}");
-        assert_eq!(da.optimization_flags, db.optimization_flags, "{case}");
-        assert_eq!(sa.energy, sb.energy, "{case}");
-        assert_eq!(sa.sr_opt, sb.sr_opt, "{case}");
-        assert_eq!(sa.electron_config, sb.electron_config, "{case}");
-        assert_eq!(ra.words_consumed(), rb.words_consumed(), "{case}");
-        for _ in 0..624 {
-            assert_eq!(ra.gen_rand32(), rb.gen_rand32(), "{case}");
-        }
-        let names = |d: &Path| {
-            let mut v: Vec<_> = fs::read_dir(d)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect();
-            v.sort();
-            v
-        };
-        let files = names(dira);
-        assert_eq!(files, names(dirb), "{case}");
-        // `_time_` rows end in a wall-clock ctime string (": Mon Oct  5 14:18:39 2026"),
-        // which differs between two runs that straddle a second boundary; compare the rest.
-        let strip_ctime = |bytes: Vec<u8>, name: &std::ffi::OsStr| -> Vec<u8> {
-            if !name.to_string_lossy().contains("_time_") {
-                return bytes;
-            }
-            String::from_utf8(bytes)
-                .unwrap()
-                .lines()
-                .map(|line| line.rsplit_once(": ").map_or(line, |(body, _)| body))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into_bytes()
-        };
-        for f in files {
-            // Wall-clock timer files differ between any two runs.
-            if f.to_string_lossy().contains("_time_") {
-                continue;
-            }
-            assert_eq!(
-                strip_ctime(fs::read(dira.join(&f)).unwrap(), &f),
-                strip_ctime(fs::read(dirb.join(&f)).unwrap(), &f),
-                "{case}: {f:?}"
-            );
-        }
-        fs::remove_dir_all(dira).unwrap();
-        fs::remove_dir_all(dirb).unwrap();
+        let (mut data, mut state, mut rng) = prepared_case(3, case);
+        data.modpara.nsrcg = 3;
+        data.modpara.nstore_o = 1;
+        let before = rng.state_snapshot();
+        let error = vmc_para_opt(
+            &mut data,
+            &mut state,
+            &mut rng,
+            None,
+            &SingleProcessReducer,
+            OptimizationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("NSRCG=3"));
+        assert_eq!(before, rng.state_snapshot());
     }
 }
 

@@ -274,7 +274,10 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                         n_site,
                     );
                 }
-            } else if matches!(kind, UpdateType::Hopping | UpdateType::LocalSpinFlip) {
+            } else if matches!(
+                kind,
+                UpdateType::Hopping | UpdateType::SpinHopping | UpdateType::LocalSpinFlip
+            ) {
                 let (mi, ri, rj, s, t, reject, hop) = if kind == UpdateType::LocalSpinFlip {
                     config.counter[4] += 1;
                     let cand = make_candidate_local_spin_flip_localspin(
@@ -294,6 +297,7 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                 {
                     config.counter[0] += 1;
                     let cand = make_candidate_hopping_fsz(
+                        kind == UpdateType::SpinHopping,
                         &ele_idx,
                         &ele_cfg,
                         &ele_spn,

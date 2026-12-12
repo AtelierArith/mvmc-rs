@@ -10,14 +10,17 @@ use super::initial::make_initial_sample;
 use super::normal_initial::preflight_normal_sampler;
 use super::projection::{init_loc_spn, log_proj_ratio, make_proj_cnt, update_ele_config};
 use super::rng::SamplingRng;
-use crate::backflow::overlap;
+use crate::backflow::{self, Evaluation};
+use crate::reducer::Reducer;
 use crate::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;
+use qd::Quad;
 
 pub(crate) fn sample(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
     rng: &mut impl SamplingRng,
+    reducer: &(impl Reducer + ?Sized),
 ) -> Result<SampleStats, String> {
     if data.orbital_idx_matrix.is_none()
         || data.orbital_sgn_matrix.is_none()
@@ -27,9 +30,15 @@ pub(crate) fn sample(
     }
     init_loc_spn(&mut state.workspace.loc_spn, data);
     let loc = &state.workspace.loc_spn;
-    // Each rank computes every sector. Ranks sharing a chain use the same RNG.
-    let shape = preflight_normal_sampler(data, state, loc, |n| 0..n, !state.all_complex, Ok)
-        .map_err(|e| e.to_string())?;
+    let shape = preflight_normal_sampler(
+        data,
+        state,
+        loc,
+        |n| reducer.sampling_qp_range(n),
+        !state.all_complex,
+        |info| reducer.sampling_max_info(info),
+    )
+    .map_err(|e| e.to_string())?;
     let (ns, ne) = (shape.n_site, shape.n_elec);
     let c = &mut state.electron_config;
     let mut burn = c.counter[9] != 0;
@@ -42,19 +51,50 @@ pub(crate) fn sample(
     let mut proj = c.tmp_ele_proj_cnt.clone();
     let fsz = data.i_flg_orbital_general != 0;
     let mut spins = c.tmp_ele_spn.clone();
-    let checked_overlap = |idx: &[i64], num: &[i64], spins: &[i64]| {
-        if fsz {
-            crate::backflow::fsz::evaluate(data, idx, num, spins, true, None)
+    let trial = backflow::trial_mode(data);
+    let evaluate = |idx: &[i64], num: &[i64], spins: &[i64], mode| {
+        let sectors = shape.qp_range.clone();
+        let local = if fsz {
+            backflow::fsz::evaluate_range(
+                data,
+                idx,
+                num,
+                spins,
+                mode == Evaluation::Prepare,
+                None,
+                sectors,
+            )
         } else {
-            crate::backflow::occupied_overlap(data, idx, num, state.all_complex, true)
+            backflow::occupied_range(data, idx, num, state.all_complex, mode, sectors)
+        };
+        // Agree on factorization status before reducing amplitudes, even
+        // when this rank has no sectors or the failure is on a peer.
+        if reducer.sampling_any_failure(local.is_err()) {
+            return Err(match local {
+                Err(err) => format!("BackFlow {mode:?} factorization failed: {err:?}"),
+                Ok(_) => format!("BackFlow {mode:?} factorization failed on another rank"),
+            });
+        }
+        let mut ip = local.expect("collective status agreed");
+        if state.all_complex || fsz {
+            let mut values = [ip.re, ip.im];
+            reducer.sampling_sum_f64(&mut values);
+            ip = num_complex::Complex64::new(values[0], values[1]);
+        } else {
+            reducer.sampling_sum_f64(std::slice::from_mut(&mut ip.re));
+        }
+        // C clog keeps a finite log when both components are finite but
+        // their Euclidean norm exceeds DBL_MAX.
+        let magnitude = ip.norm();
+        if magnitude.is_infinite() && ip.is_finite() {
+            Ok((ip * 0.5).norm().ln() + std::f64::consts::LN_2)
+        } else {
+            Ok(magnitude.ln())
         }
     };
     let mut attempts = 0;
     let mut old = loop {
         if !burn {
-            if attempts == 100 {
-                return Err("BackFlow initialization failed after 100 attempts".into());
-            }
             attempts += 1;
             if fsz {
                 super::initial::generate_initial_fsz_configuration(
@@ -65,13 +105,25 @@ pub(crate) fn sample(
             }
             .map_err(|_| "BackFlow electron placement failed")?;
         }
-        if let Ok(z) = checked_overlap(&idx, &num, &spins) {
-            let log = z.norm().ln();
-            if log.is_finite() {
-                break log;
-            }
+        let initial = evaluate(&idx, &num, &spins, Evaluation::Prepare);
+        // C checks exhaustion after the 101st completed placement, before INFO.
+        if attempts > 100 {
+            return Err("BackFlow initialization failed after 101 attempts".into());
         }
-        burn = false;
+        match initial {
+            Ok(log) if log.is_finite() => break log,
+            Err(_) if !burn => continue,
+            _ if fsz => burn = false,
+            // A burn state is already committed. Retry the same state once.
+            Err(_) => {
+                let log = evaluate(&idx, &num, &spins, Evaluation::Prepare)?;
+                if log.is_finite() {
+                    break log;
+                }
+                return Err("invalid BackFlow burn amplitude".into());
+            }
+            Ok(_) => return Err("invalid BackFlow initial amplitude".into()),
+        }
     };
     let steps = if burn {
         shape.n_out_burn
@@ -88,8 +140,17 @@ pub(crate) fn sample(
                 let sz = data.modpara.two_sz;
                 if sz != -1 || trace::draw_real2(rng) < 0.5 {
                     c.counter[0] += 1;
-                    let h =
-                        make_candidate_hopping_fsz(&idx, &cfg, &spins, loc, ns, 2 * ne, sz, rng);
+                    let h = make_candidate_hopping_fsz(
+                        false,
+                        &idx,
+                        &cfg,
+                        &spins,
+                        loc,
+                        ns,
+                        2 * ne,
+                        sz,
+                        rng,
+                    );
                     if h.reject {
                         continue;
                     }
@@ -114,7 +175,7 @@ pub(crate) fn sample(
                 match get_update_type(data.modpara.nex_update_path, 0, 0, rng) {
                     UpdateType::Hopping => {
                         c.counter[0] += 1;
-                        let h = make_candidate_hopping(&idx, &cfg, ns, ne, loc, rng);
+                        let h = make_candidate_hopping(false, &idx, &cfg, ns, ne, loc, rng);
                         if h.reject {
                             continue;
                         }
@@ -159,22 +220,24 @@ pub(crate) fn sample(
                 update_ele_config(mj, rj, ri, t, pi, pc, pn, ns, ne);
             }
             make_proj_cnt(pp, pn, data);
-            let new = if fsz {
-                crate::backflow::fsz::overlap(data, pi, pn, ps)
-            } else {
-                overlap(data, pi, pn, state.all_complex)
-            }
-            .norm()
-            .ln();
             let delta = log_proj_ratio(pp, &proj, data);
-            // BFLogAcceptance consumes a draw even for a node.
-            let u = trace::draw_real2(rng);
-            if log_acceptance(delta, new, old, u)? {
-                // A nonzero projected sum can conceal a singular component.
-                // Only commit after all sector inverses have been prepared.
-                checked_overlap(pi, pn, ps).map_err(|err| {
-                    format!("BackFlow accepted proposal factorization failed: {err:?}")
-                })?;
+            let candidate = |mode| evaluate(pi, pn, ps, mode);
+            let accepted = if fsz {
+                // vmcmake_fsz.c rejects a failed proposal or a non-finite
+                // exponential but consumes the acceptance draw in either case.
+                let log = candidate(Evaluation::Skew).unwrap_or(f64::NAN);
+                let w = (2.0 * (delta + (log - old))).exp();
+                let u = trace::draw_real2(rng);
+                if w.is_finite() && w > u {
+                    candidate(Evaluation::Prepare)?;
+                    Some(log)
+                } else {
+                    None
+                }
+            } else {
+                transaction(trial, candidate, delta, old, || trace::draw_real2(rng))?
+            };
+            if let Some(new) = accepted {
                 std::mem::swap(&mut spins, ps);
                 std::mem::swap(&mut idx, pi);
                 std::mem::swap(&mut cfg, pc);
@@ -214,9 +277,54 @@ pub(crate) fn sample(
     })
 }
 
-// C v1.5.0 BFLogAcceptance uses long double. Keep the rounding residual of
-// the first addition when old nearly cancels the sum. Scaling by a power of
-// two leaves room for three finite values even near DBL_MAX.
+/// Normal BackFlow, C BFTransactionProposal and BFTransactionAccept.
+/// No provisional state or counter escapes before the prepared LU value
+/// passes the final decision with the same draw.
+fn transaction(
+    trial: Evaluation,
+    mut evaluate: impl FnMut(Evaluation) -> Result<f64, String>,
+    projection: f64,
+    old: f64,
+    draw: impl FnOnce() -> f64,
+) -> Result<Option<f64>, String> {
+    use Evaluation::{Prepare, Skew};
+    let mut log = evaluate(trial).or_else(|_| evaluate(Skew))?;
+    if !log.is_finite() && log != f64::NEG_INFINITY {
+        log = evaluate(Skew)?;
+        if !log.is_finite() && log != f64::NEG_INFINITY {
+            return Err("non-finite recovered BackFlow log amplitude".into());
+        }
+    }
+    let u = draw();
+    if !log_acceptance(projection, log, old, u)? {
+        return Ok(None);
+    }
+    let prepared = match evaluate(Prepare) {
+        Ok(value) => value,
+        Err(_) => {
+            let recovered = evaluate(Skew)?;
+            if !log_acceptance(projection, recovered, old, u)? {
+                return Ok(None);
+            }
+            evaluate(Prepare)?
+        }
+    };
+    Ok(log_acceptance(projection, prepared, old, u)?.then_some(prepared))
+}
+
+/// Round a normalized high/low pair to the Linux x86_64 C reference's
+/// 64 significant bits. Below an exact power of two the spacing halves.
+fn extended(Quad(hi, lo): Quad) -> Quad {
+    let bits = hi.abs().to_bits();
+    let boundary = bits & ((1 << 52) - 1) == 0 && hi.is_sign_positive() != lo.is_sign_positive();
+    let exponent = (bits >> 52).saturating_sub(63 + u64::from(boundary));
+    if exponent == 0 {
+        return Quad(hi, lo);
+    }
+    let spacing = f64::from_bits(exponent << 52);
+    Quad::from_f64(hi) + Quad::from_f64((lo / spacing).round_ties_even() * spacing)
+}
+
 fn log_acceptance(projection: f64, new: f64, old: f64, u: f64) -> Result<bool, String> {
     if !projection.is_finite()
         || !old.is_finite()
@@ -231,12 +339,17 @@ fn log_acceptance(projection: f64, new: f64, old: f64, u: f64) -> Result<bool, S
     if u == 0.0 {
         return Ok(true);
     }
-    let a = projection * 0.25;
-    let b = new * 0.25;
-    let sum = a + b;
-    let part = sum - a;
-    let residual = (a - (sum - part)) + (b - part);
-    Ok(u.ln() * 0.125 < (sum - old * 0.25) + residual)
+    // C evaluates 2L*(projection + new - old) in that order.
+    // Scale both sides by 1/8 to keep even three DBL_MAX terms finite.
+    let q = |x| Quad::from_f64(x * 0.25);
+    let ratio = extended(extended(q(projection).add_accurate(q(new))).sub_accurate(q(old)));
+    // The 32-bit SFMT uniform is either zero (handled above) or >= 2^-32.
+    // Compute the extra log digits only within rounding distance of a tie.
+    let log = u.ln() * 0.125;
+    if (log - ratio.0).abs() > 2.0 * f64::EPSILON * log.abs() {
+        return Ok(log < ratio.0);
+    }
+    Ok(extended(Quad::from_f64(u).ln() * Quad::from_f64(0.125)) < ratio)
 }
 
 #[test]
@@ -266,5 +379,108 @@ fn backflow_log_acceptance_matches_c_boundaries() {
         (0., 0., 0., 1.),
     ] {
         assert!(log_acceptance(p, n, o, u).is_err());
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
+    use Evaluation::*;
+
+    #[test]
+    fn prepared_log_reverses_a_near_node_decision_with_the_original_draw() {
+        let rows: Vec<_> =
+            include_str!("../../../../tests/fixtures/backflow_nodes_809/decisions.txt")
+                .lines()
+                .map(|line| {
+                    let mut cols = line.split_whitespace();
+                    let [p, n, o, u] =
+                        std::array::from_fn(|_| cols.next().unwrap().parse::<f64>().unwrap());
+                    let accepted = cols.next().unwrap() == "1";
+                    assert_eq!(log_acceptance(p, n, o, u), Ok(accepted), "{line}");
+                    (p, n, o, u)
+                })
+                .collect();
+        assert_eq!(rows.len(), 6);
+        let (projection, trial, old, u) = rows[0];
+        let mut stages = vec![];
+        let result = transaction(
+            Skew,
+            |mode| {
+                stages.push(mode);
+                Ok(if mode == Skew { trial } else { rows[1].1 })
+            },
+            projection,
+            old,
+            || u,
+        );
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(stages, [Skew, Prepare]);
+    }
+
+    #[test]
+    fn retries_do_not_resample_and_unresolved_states_fail() {
+        // Exercise C runtest_bf_failure.py proposal, accept_reject,
+        // accept_lu,full_inverse and proposal,full_pf transactions.
+        let run = |outcomes: &[(Evaluation, Option<f64>)], expected_draws| {
+            let mut calls = outcomes.iter();
+            let mut draws = 0;
+            let result = transaction(
+                Determinant,
+                |mode| {
+                    let (expected, result) = calls.next().unwrap();
+                    assert_eq!(*expected, mode);
+                    result.ok_or_else(|| "factorization failed".into())
+                },
+                0.,
+                0.,
+                || {
+                    draws += 1;
+                    0.5
+                },
+            );
+            assert_eq!(draws, expected_draws);
+            assert!(calls.next().is_none());
+            result
+        };
+        let ok = Some(0.);
+        let bad = Some(f64::NAN);
+        let zero = Some(f64::NEG_INFINITY);
+        assert!(matches!(
+            run(&[(Determinant, None), (Skew, ok), (Prepare, ok)], 1),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            run(&[(Determinant, bad), (Skew, zero)], 1),
+            Ok(None)
+        ));
+        assert!(run(&[(Determinant, bad), (Skew, bad)], 0).is_err());
+        assert!(run(&[(Determinant, None), (Skew, None)], 0).is_err());
+        assert!(matches!(
+            run(&[(Determinant, ok), (Prepare, None), (Skew, Some(-1.))], 1),
+            Ok(None)
+        ));
+        assert!(run(
+            &[
+                (Determinant, ok),
+                (Prepare, None),
+                (Skew, ok),
+                (Prepare, None)
+            ],
+            1
+        )
+        .is_err());
+        assert!(matches!(
+            run(
+                &[
+                    (Determinant, ok),
+                    (Prepare, None),
+                    (Skew, ok),
+                    (Prepare, ok)
+                ],
+                1
+            ),
+            Ok(Some(_))
+        ));
     }
 }

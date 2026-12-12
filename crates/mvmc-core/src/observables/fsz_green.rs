@@ -330,6 +330,9 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     spins[mj] = s as i64;
     num[xj] = 0;
     num[xi] = 1;
+    if !super::sector_allowed(data, &num) {
+        return zero;
+    }
     update_proj_cnt(rj as i64, ri as i64, s, &mut final_cnt, &mid, &num, data);
     let log_ratio = log_proj_ratio(&final_cnt, ele_proj_cnt, data);
     if data.backflow.is_some() {

@@ -16,6 +16,8 @@ pub enum OrbitalKind {
     Parallel,
     /// Six-column General mappings, converted to combined spin-site coordinates.
     General,
+    /// NMPTrans < 0 requires explicit seam signs and indexed OptFlag rows.
+    GeneralAntiperiodic,
 }
 
 /// Output of [`parse_orbital_content`].
@@ -78,7 +80,7 @@ pub fn parse_orbital_content(
     let n_mapping = match kind {
         OrbitalKind::Parallel => nsite.checked_mul(nsite - 1).map(|count| count / 2),
         OrbitalKind::AntiParallel => nsite.checked_mul(nsite),
-        OrbitalKind::General => nsite
+        OrbitalKind::General | OrbitalKind::GeneralAntiperiodic => nsite
             .checked_mul(nsite)
             .and_then(|count| count.checked_mul(2))
             .and_then(|count| count.checked_sub(nsite)),
@@ -88,6 +90,12 @@ pub fn parse_orbital_content(
     if body.len() < n_mapping {
         return Err(invalid("incomplete orbital mapping section"));
     }
+    let ap = kind == OrbitalKind::GeneralAntiperiodic;
+    let general = matches!(
+        kind,
+        OrbitalKind::General | OrbitalKind::GeneralAntiperiodic
+    );
+    let mut pairs = std::collections::HashSet::new();
     let mut terms = Vec::new();
     // sscanf retains initialized/preceding optional values: AP/P sign, and
     // General's index/sign following the four required coordinate fields.
@@ -95,6 +103,9 @@ pub fn parse_orbital_content(
     let mut general_idx = 0;
     for line in &body[..n_mapping] {
         let fields: Vec<_> = c_fields(line).collect();
+        if ap && (fields.len() != 6 || line.len() >= 199) {
+            return Err(invalid("anti-periodic OrbitalGeneral requires six integer fields per pair within 198 bytes"));
+        }
         let integer = |position: usize| {
             fields
                 .get(position)
@@ -102,7 +113,7 @@ pub fn parse_orbital_content(
                 .map(i64::from)
                 .ok_or_else(|| invalid("invalid integer in orbital mapping section"))
         };
-        let (mut site1, mut site2, idx) = if kind == OrbitalKind::General {
+        let (mut site1, mut site2, idx) = if general {
             if fields.len() >= 5 {
                 general_idx = integer(4)?;
             }
@@ -116,7 +127,7 @@ pub fn parse_orbital_content(
         if kind == OrbitalKind::Parallel && site1 >= site2 {
             return Err(invalid("parallel orbital mappings require site1 < site2"));
         }
-        if kind == OrbitalKind::General {
+        if general {
             let spin1 = integer(1)?;
             let spin2 = integer(3)?;
             if !(0..=1).contains(&spin1) || !(0..=1).contains(&spin2) {
@@ -132,13 +143,18 @@ pub fn parse_orbital_content(
             if fields.len() >= 6 {
                 sign = integer(5)?;
             }
+            if ap && (!matches!(sign, -1 | 1) || !pairs.insert((site1, site2))) {
+                return Err(invalid(
+                    "anti-periodic OrbitalGeneral requires distinct pairs with sign +1 or -1",
+                ));
+            }
         }
         if idx < 0 || idx >= n_orbital_idx {
             return Err(invalid(
                 "orbital parameter index is outside the declared width",
             ));
         }
-        if kind != OrbitalKind::General && fields.len() >= 4 {
+        if !general && fields.len() >= 4 {
             sign = integer(3)?;
         }
         terms.push(OrbitalTerm {
@@ -149,25 +165,55 @@ pub fn parse_orbital_content(
             is_complex,
         });
     }
-    // GetInfoOpt scans whitespace-separated pairs to EOF, independent of line
-    // breaks. Printed indices are consumed but flags are assigned by row order.
-    let flags_text = body[n_mapping..].join("\n");
-    let fields: Vec<_> = c_fields(&flags_text).collect();
-    if fields.len() != 2 * n_orbital_idx as usize {
-        return Err(invalid(
-            "orbital flag section must contain exactly the declared number of pairs",
-        ));
-    }
-    let mut opt_flags = BTreeMap::new();
-    for (index, pair) in fields.as_chunks::<2>().0.iter().enumerate() {
-        let _printed_index = pair[0]
-            .parse::<i32>()
-            .map_err(|_| invalid("invalid printed integer in orbital flag section"))?;
-        let flag = pair[1]
-            .parse::<i32>()
-            .map_err(|_| invalid("invalid integer in orbital flag section"))?;
-        opt_flags.insert(index as i64, i64::from(flag));
-    }
+    let opt_flags = if ap {
+        // GetInfoOrbitalGeneralAPOpt consumes one physical line per
+        // parameter. The printed index controls the destination slot.
+        let mut flags = BTreeMap::new();
+        let mut rows = body[n_mapping..].iter();
+        for _ in 0..n_orbital_idx {
+            let line = rows
+                .next()
+                .ok_or_else(|| invalid("missing OrbitalGeneral OptFlag row"))?;
+            let mut fields = c_fields(line);
+            let mut integer = || fields.next().and_then(|s| s.parse::<i64>().ok());
+            let (Some(index), Some(flag)) = (integer(), integer()) else {
+                return Err(invalid("malformed OrbitalGeneral OptFlag row"));
+            };
+            if line.len() >= 199
+                || fields.next().is_some()
+                || !(0..n_orbital_idx).contains(&index)
+                || !matches!(flag, 0 | 1)
+                || flags.insert(index, flag).is_some()
+            {
+                return Err(invalid("invalid or duplicate OrbitalGeneral OptFlag"));
+            }
+        }
+        if rows.any(|line| c_fields(line).next().is_some()) {
+            return Err(invalid("extra rows after OrbitalGeneral OptFlag block"));
+        }
+        flags
+    } else {
+        // GetInfoOpt scans whitespace-separated pairs to EOF, independent of line
+        // breaks. Printed indices are consumed but flags are assigned by row order.
+        let flags_text = body[n_mapping..].join("\n");
+        let fields: Vec<_> = c_fields(&flags_text).collect();
+        if fields.len() != 2 * n_orbital_idx as usize {
+            return Err(invalid(
+                "orbital flag section must contain exactly the declared number of pairs",
+            ));
+        }
+        let mut opt_flags = BTreeMap::new();
+        for (index, pair) in fields.as_chunks::<2>().0.iter().enumerate() {
+            let _printed_index = pair[0]
+                .parse::<i32>()
+                .map_err(|_| invalid("invalid printed integer in orbital flag section"))?;
+            let flag = pair[1]
+                .parse::<i32>()
+                .map_err(|_| invalid("invalid integer in orbital flag section"))?;
+            opt_flags.insert(index as i64, i64::from(flag));
+        }
+        opt_flags
+    };
     Ok(OrbitalSection {
         complex_type,
         terms,

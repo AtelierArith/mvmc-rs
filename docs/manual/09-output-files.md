@@ -20,12 +20,14 @@ Summary of what is written ("opt" = parameter optimization, "phys" = PhysCal):
 | `zqp_opt.dat` | yes | – | always (at the end) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` and the block is not empty |
 | `zvo_SRinfo.dat` | CG only | – | `NSRCG != 0` |
-| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | always |
+| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosEstimatorMode=0` |
+| `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
+| `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` has entries |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` has entries |
 | `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` has entries |
 | `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` has entries |
-| `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0` |
+| `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | timer environment variables ([8.5](08-running.md#85-environment-variables)) |
 
@@ -178,7 +180,7 @@ A file is not created when its count is zero (the tutorial has no `TwoBodyGEx`, 
 
 ## 9.7 Lanczos files
 
-For `NLanczosMode > 0` ([6.2](06-theory-observables-lanczos.md#62-the-single-step-lanczos-wave-function)):
+For `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` ([6.2](06-theory-observables-lanczos.md#62-the-single-step-lanczos-wave-function)):
 
 - **`zvo_ls_out_NNN.dat`** — three numbers $E_{\rm LS},\ \sigma^2_{\rm LS}/E^2_{\rm LS},\ \alpha$ with format `"% .18e  "` each and **no trailing newline** (as in C). Example: `-8.893351117533208949e+00   6.611265253057749952e-03   3.885060397405710741e-01`.
 - **`zvo_ls_qqqq_NNN.dat`** — the 16 real parts of `QQQQ` (`"% .18e  "` each) and a newline.
@@ -230,12 +232,22 @@ For each displacement $\mathbf R$, average over its equivalent nearest images. T
 
 The mVMC 1.5.0 tool reads a file name on the same line as the keyword. Paths can contain `/`. Quote names that contain spaces and double any embedded matching quote. Each decoded name fits in 256 bytes. Missing files and incomplete Green-function indices cause a nonzero exit. FullDiag reads the first line of `<OutputDir>/CHECK_Memory.dat` and requires `MAX DIMENSION idim_max=N` with a positive integer $N$.
 
-Other tools in `extern/mVMC-1.4.0/tool/` are not ported; they are independent of the Rust binaries and are used unchanged with Rust outputs:
+Run `respack2wan90 [seed]` in the RESPACK directory. Build the binary with
+`cargo build -p mvmc-greenr2k --bin respack2wan90`. The default seed is
+`zvo`. The converter reads `dir-wan/dat.h_mat_r`, `dir-intW/dat.Wmat` and
+`dir-intJ/dat.Jmat` and writes `<seed>_hr.dat`, `<seed>_ur.dat` and
+`<seed>_jr.dat` in Wannier90 order. As in [mVMC 1.5.0](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/respack2wan90.py),
+blank lines separate translations and the last block ends at EOF even
+without a trailing newline. Each block must contain a complete square
+matrix with one entry per orbital pair. The converter also reads
+`dir-wfn/dat.lattice` and `dir-wan/dat.wan-center` and writes lattice
+vectors in angstroms and fractional centers to `<seed>_geom.dat`.
+
+Two shell tools remain available in `extern/mVMC-1.4.0/tool/`.
 
 | Tool | Decision |
 |------|----------|
 | `wout2geom.sh` | Shell/`bc` converter from a Wannier90 `.wout` file to the lattice part of `geometry.dat` (Wannier90 mode). Not ported: it does not read any mVMC output and its result is an input of C StdFace and `greenr2k`. Use as `wout2geom.sh seed.wout > geometry.dat`. |
-| `respack2wan90.py` | Python/numpy converter from RESPACK output (`dir-wan`, `dir-intW`, `dir-intJ`) to the Wannier90-mode files `seed_hr.dat`, `seed_ur.dat`, `seed_jr.dat`, `seed_geom.dat`. Not ported: pre-processing for C StdFace. Use `uv run --with numpy extern/mVMC-1.4.0/tool/respack2wan90.py [seed]` in the RESPACK directory. |
 | `gen_frmsf.sh` | `awk` script that cuts FermiSurfer files out of a momentum-distribution table. Not ported: it only post-processes text columns (and expects a different column layout than the current `greenr2k` output; `greenr2k` already writes `.frmsf` files itself). |
 
 > **Implementation**
@@ -256,10 +268,21 @@ SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775) and writes 
 
 ## Lanczos diagnostics in 1.5.0
 
-With `NLanczosStep=2`, `zvo_ls2_moment_NNN.dat` records the moment matrix and `zvo_ls2_out_NNN.dat` records the generalized eigensolve. Use spin-conserving transfers with `NExUpdatePath=0` or pure spins with exchange, one projection component and `NExUpdatePath=2`. This mode excludes BackFlow, general orbitals, RBM, reweighting, PairHop, InterAll and N-body operators.
+With `NLanczosStep=2, NLanczosEstimatorMode=0`, `zvo_ls2_moment_NNN.dat` records the moment matrix and `zvo_ls2_out_NNN.dat` records the generalized eigensolve. Use spin-conserving transfers with `NExUpdatePath=0` or pure spins with exchange, one projection component and `NExUpdatePath=2`. This mode excludes BackFlow, general orbitals, RBM, reweighting, PairHop, InterAll and N-body operators.
 
 With `DLanczosGuideEps>0`, `zvo_nzguide_NNN.dat` records floor counts and weight statistics. This mode excludes BackFlow, RBM and reweighting.
 
 ## Grand-canonical output
 
 Each row of `zvo_gc.dat` gives the mean particle count, its second raw moment and its variance. PhysCal writes each requested pair's five integer fields and the real and imaginary correlation to `zvo_anomalousg_NNN.dat`.
+
+### Stabilized estimates
+
+Stabilized Lanczos omits the ordinary energy, parameter and Green files.
+The first two lines of `zvo_pl_out_NNN.dat` give the chain, sample and block counts and column names.
+The single data row gives energy and its standard error, variance and its standard error,
+the imaginary parts of energy and variance, integrated autocorrelation time, effective
+sample count, retained rank, condition estimate and relative generalized eigenproblem residual.
+An independent operator adds the number of applied physical Hamiltonian terms.
+Grand-canonical runs also write the coefficients, number moments, block statistics and
+particle histogram to `zvo_gc_pl_number_NNN.dat`.

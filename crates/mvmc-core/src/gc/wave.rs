@@ -93,7 +93,7 @@ impl<'a> Wave<'a> {
         })
     }
 
-    fn forbidden(&self, labels: &[usize]) -> bool {
+    pub(super) fn forbidden(&self, labels: &[usize]) -> bool {
         let n = self.sites;
         if self.empty_zero && (labels.is_empty() || labels.len() == 2 * n) {
             return true;
@@ -122,7 +122,7 @@ impl<'a> Wave<'a> {
 
     /// Column-major X = -SlaterElm[labels, labels]. C converts Pf(X)
     /// back to Pf(SlaterElm) by (-1)^(N/2). Label order stays unchanged.
-    fn occupied(&self, qp: usize, labels: &[usize]) -> Vec<C> {
+    pub(super) fn occupied(&self, qp: usize, labels: &[usize]) -> Vec<C> {
         let mut x = Vec::with_capacity(labels.len() * labels.len());
         for &j in labels {
             for &i in labels {
@@ -247,7 +247,7 @@ impl<'a> Wave<'a> {
 
 /// Partial ZSKTRF is enough for a Pfaffian. Its smallest scaled pivot
 /// determines whether to attempt an inverse for a derivative.
-fn factor(x: &mut [C], n: usize) -> (C, bool) {
+pub(crate) fn factor(x: &mut [C], n: usize) -> (C, bool) {
     if n == 0 {
         return (C::ONE, false);
     }

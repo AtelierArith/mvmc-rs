@@ -224,7 +224,7 @@ Recorded instances:
 | Real-mode samplers and Hamiltonian omit the RBM factor; `RBMDiff` reads an unfilled `RBMCnt` (`vmcmake_real.c`, `calham_real.c`, `vmccal.c:120,214`) | #669, PR #671 | Julia-mVMC#59 | RBM factor in sampling and every Green kernel, following the complex path |
 | `GetInfoOptTrans` writes `OptFlag[NProj + NOrbitalIdx + i]`: undoubled index, no RBM offset (`readdef.c:1327-1328, 2814`), so OptTrans weights are never optimized | #676 (replaces the #100 emulation) | Julia-mVMC#94 | OptTrans real components optimized; no stray flags |
 | ComplexUHF 1.3.0 ignores `ReadDefFileError` on short definition files (fixed upstream in 1.4.0 #81, which Rust follows; no longer a deviation under 1.4.0) | #680 | — | error before running |
-| `getUpdateType` returns `NONE` for `NExUpdatePath` outside the defined paths, so the sampler never moves (`vmcmake.c:797-826`; 1.4.0 defines 4-6, other values still no-op) | #681 | — | values other than 0-3 rejected before any output |
+| `getUpdateType` returns `NONE` for `NExUpdatePath` outside the defined paths, so the sampler never moves (`vmcmake.c:797-826`; 1.4.0 defines 4-6, other values still no-op) | #681 | — | values other than 0-6 rejected before any output. CPU paths 4-6 use C 1.5.0 sector projection for ordinary and first-step Lanczos measurements (#809) |
 
 Other C defects reported upstream are Julia-mVMC#56 (NSRCG≥2 with NStore=0
 undefined behaviour), #57 (Ne=0 admitted), and #58–#63.
@@ -522,3 +522,20 @@ Use mVMC 1.5.0 fbe4d1da as the numerical reference for these two independent Phy
 ## Grand-canonical CPU sampling (#811)
 
 Follow mVMC 1.5.0 fbe4d1da for the even-parity chain, ordered pair operators, and absolute orbital scale. Scaling the pair function changes relative sector weights. Preserve electron-slot order for the Markov chain and use a sorted Fock basis for operator signs in measurements. Keep the C filename `zvo_gc.dat` inside the selected output directory so independent runs in a shared working directory stay separate.
+
+### Stabilized power Lanczos (C 1.5.0, #809)
+
+The first-step develop restrictions above are historical. C fbe4d1da governs
+the new estimator, including the domain-separated SplitMix64 streams,
+positive pilot guide, overlap cutoff, block jackknife and final-chain energy.
+The ordinary SFMT sampler remains separate. The independent operator uses
+the basis Psi and H-prime Psi and measures the physical H. The optional
+gc-refinement feature uses Rust rational arithmetic and bounds for the
+exponential in place of C's MPFR dependency. See [the release comparison](BACKFLOW.md).
+
+### SR controls and build identification (#813)
+
+Adopt C 1.5.0 readdef.c lines 1922–1960 for both PhysCal and optimization.
+Only NSRCG 0, 1 and 2 are defined, regardless of NStore. File value 2
+normalizes to 1 with diagonal scaling. Inner MPI splitting requires 0.
+The CLI reports the Rust revision when Git is available during the build.

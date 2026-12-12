@@ -20,12 +20,14 @@
 | `zqp_opt.dat` | yes | – | 常に(最後に) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` かつブロックが空でない |
 | `zvo_SRinfo.dat` | CG のみ | – | `NSRCG != 0` |
-| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | 常に |
+| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosEstimatorMode=0` |
+| `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
+| `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` にエントリがある |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` にエントリがある |
 | `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` にエントリがある |
 | `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` にエントリがある |
-| `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0` |
+| `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | タイマー用環境変数 ([8.5](08-running.md#85-環境変数)) |
 
@@ -177,7 +179,7 @@ PhysCal のサンプルごとに1度書き出され、ファイルはインデ�
 
 ## 9.7 Lanczos ファイル
 
-`NLanczosMode > 0` の場合([6.2](06-theory-observables-lanczos.md#62-1ステップ-lanczos-波動関数)):
+`NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` の場合([6.2](06-theory-observables-lanczos.md#62-1ステップ-lanczos-波動関数)):
 
 - **`zvo_ls_out_NNN.dat`** — 3つの数値 $E_{\rm LS},\ \sigma^2_{\rm LS}/E^2_{\rm LS},\ \alpha$。それぞれ書式 `"% .18e  "` で、**末尾の改行なし**です(C と同じ)。例: `-8.893351117533208949e+00   6.611265253057749952e-03   3.885060397405710741e-01`。
 - **`zvo_ls_qqqq_NNN.dat`** — `QQQQ` の16個の実部(それぞれ `"% .18e  "`)と改行。
@@ -229,12 +231,22 @@ NameList のあるディレクトリで実行してください。すべての�
 
 mVMC 1.5.0 では、ファイル名はキーワードと同じ行に記述します。パスには `/` を使えます。空白を含む名前は引用符で囲み、同じ引用符を名前に含める場合は2個続けて書きます。ファイル名の上限は引用符の処理後に256バイトです。必要なファイルやグリーン関数のインデックスが欠けていると、終了ステータスは非ゼロになります。FullDiag では `<OutputDir>/CHECK_Memory.dat` の先頭行に `MAX DIMENSION idim_max=N` と書き、$N$ に正の整数を指定してください。
 
-`extern/mVMC-1.4.0/tool/` の他のツールは移植していません。これらは Rust のバイナリとは独立で、Rust の出力に対してそのまま使えます。
+RESPACK の計算ディレクトリで `respack2wan90 [seed]` を実行します。
+ビルドには `cargo build -p mvmc-greenr2k --bin respack2wan90` を使います。
+`seed` を省略すると `zvo` になります。`dir-wan/dat.h_mat_r`、
+`dir-intW/dat.Wmat`、`dir-intJ/dat.Jmat` の行列を読み込み、Wannier90 の
+順序で `<seed>_hr.dat`、`<seed>_ur.dat`、`<seed>_jr.dat` に出力します。
+[mVMC 1.5.0](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/respack2wan90.py)
+と同様、並進ごとのブロックを空行で区切り、末尾に改行がなくても最後の
+ブロックを読み込みます。各ブロックには全軌道対を一度ずつ含む正方行列が
+必要です。また、`dir-wfn/dat.lattice` と `dir-wan/dat.wan-center` から
+格子ベクトル（Å）と中心の分率座標を求め、`<seed>_geom.dat` に出力します。
+
+次の二つのシェルスクリプトは `extern/mVMC-1.4.0/tool/` にあります。
 
 | ツール | 判断 |
 |------|----------|
 | `wout2geom.sh` | Wannier90 の `.wout` ファイルから `geometry.dat` の格子部分への変換を行うシェル/`bc` スクリプト(Wannier90 モード)。移植しない: mVMC の出力を読まず、結果は C StdFace と `greenr2k` の入力になります。`wout2geom.sh seed.wout > geometry.dat` のように使います。 |
-| `respack2wan90.py` | RESPACK の出力(`dir-wan`、`dir-intW`、`dir-intJ`)を Wannier90 モードのファイル `seed_hr.dat`、`seed_ur.dat`、`seed_jr.dat`、`seed_geom.dat` に変換する Python/numpy スクリプト。移植しない: C StdFace の前処理です。RESPACK のディレクトリで `uv run --with numpy extern/mVMC-1.4.0/tool/respack2wan90.py [seed]` のように使います。 |
 | `gen_frmsf.sh` | 運動量分布の表から FermiSurfer ファイルを切り出す `awk` スクリプト。移植しない: テキストの列を処理するだけで(現在の `greenr2k` の出力とは列の並びが異なる前提です)、`greenr2k` 自身がすでに `.frmsf` を出力します。 |
 
 > - [mVMC 1.5.0, `greenr2k.F90`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/greenr2k.F90#L211-L955)
@@ -254,10 +266,19 @@ SR は tenferro で実行し([第 12 章](12-accelerated-backends.md)、#775)、
 
 ## 1.5.0 の Lanczos 診断
 
-`NLanczosStep=2` では `zvo_ls2_moment_NNN.dat` にモーメント、`zvo_ls2_out_NNN.dat` に一般化固有値問題の結果を書きます。電子系では `NExUpdatePath=0` とスピンを保存する移動項、純スピン系では `NExUpdatePath=2` と単一の射影成分での交換項に対応します。BackFlow、一般軌道、RBM、再重み付け、PairHop、InterAll、多体項との併用はできません。
+`NLanczosStep=2, NLanczosEstimatorMode=0` では `zvo_ls2_moment_NNN.dat` にモーメント、`zvo_ls2_out_NNN.dat` に一般化固有値問題の結果を書きます。電子系では `NExUpdatePath=0` とスピンを保存する移動項、純スピン系では `NExUpdatePath=2` と単一の射影成分での交換項に対応します。BackFlow、一般軌道、RBM、再重み付け、PairHop、InterAll、多体項との併用はできません。
 
 `DLanczosGuideEps>0` の場合は `zvo_nzguide_NNN.dat` に下限の適用回数と重みの統計を記録します。BackFlow、RBM、再重み付けとの併用はできません。
 
 ## 大正準集団
 
 出力先の `zvo_gc.dat` に粒子数の平均、二乗平均、分散を順に出力します。PhysCal の `zvo_anomalousg_NNN.dat` は指定した 5 個の整数と相関の実部・虚部を記録します。
+
+### 安定化推定の出力
+
+安定化 Lanczos では通常のエネルギー、パラメータ、グリーン関数の各ファイルを出力しません。
+`zvo_pl_out_NNN.dat` の先頭 2 行に系列数・標本数・ブロック数と列名を記録します。
+続く 1 行にエネルギーと標準誤差、分散と標準誤差、エネルギーと分散の虚部、
+積分自己相関時間、有効標本数、採用したランク、条件数、一般化固有値問題の相対残差を出力します。
+独立演算子を指定すると、物理ハミルトニアンの適用項数が末尾に加わります。
+粒子数可変では `zvo_gc_pl_number_NNN.dat` に係数、粒子数の統計量、ブロック別集計、ヒストグラムも出力します。

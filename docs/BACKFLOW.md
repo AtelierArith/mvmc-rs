@@ -10,11 +10,13 @@ The blis and pfapack pins stayed unchanged.
 | --- | --- |
 | BackFlow enabled for Expert runs | CPU normal and general orbitals, real and complex, optimization and PhysCal (#805, #809) |
 | N-body measurements and interactions | CPU normal and general orbitals, including complex BackFlow (#806) |
-| Power-Lanczos | First step for normal and general BackFlow with diagonal and Transfer terms (#807). Normal orbitals support the second step and real first-step near-zero guide in separate modes (#809). The stabilized estimator remains open. |
+| Power-Lanczos | First step for normal and general BackFlow with diagonal and Transfer terms (#807). Normal orbitals support the second step and real first-step near-zero guide in separate modes (#809). The stabilized estimator supports both orders and a separate first-step operator. |
 | Grand-canonical VMC and anomalous terms | CPU even-particle sampling, complex general and anti-parallel orbitals, anomalous Green functions and dense SR (#811) |
 | Restart and input changes | Every window writes restart triples. Explicit empty restarts fail. Trans and InterAll require imaginary columns. Expert runs accept OutputDir. |
 | Boundary phases in greenr2k | Twisted boundaries, relabelled origins, OutputDir and FullDiag checks follow C 1.5.0. |
 | Weighted local-spin updates | CPU `InUpdateWeight` includes `PairSpinFlip` with exact C sampling and RNG comparisons for real and complex four-site models. |
+| Standard input and conversion | [StdFace b6ce424a checks](../tests/fixtures/stdface_813/README.md), Wannier90 matrix validation and the Rust `respack2wan90` converter (#813) |
+| Projected updates | t-J paths 4 and 5 and doublon-only path 6 including first-step Lanczos (#809) |
 
 ## Run a four-site example
 
@@ -55,11 +57,22 @@ retains the real and imaginary parts and writes zero uncertainty.
 A hop or exchange can change the pairing between two unmoved particles.
 Rust rebuilds the occupied pairing block for each proposal and virtual
 operator move. Every sector must admit an inverse before a move is committed.
-For normal orbitals Rust uses LU for both the trial overlap and the committed block. C can use
-a full skew Pfaffian for the trial and extended precision for the acceptance
-comparison. Rounding near a node or an acceptance threshold can therefore
-differ. Each rank computes all sectors of its chain. This implementation
-prioritizes correctness over incremental updates.
+A single positive identity transformation uses LU for the normal trial
+overlap. Other transformations and numerical recovery use the complex
+upper-triangle partial skew factorization from C's `ZSKPFA`. An accepted
+trial must also pass the test with its prepared LU value. Both tests and
+any recovery reuse one SFMT draw. A failed inverse preparation triggers
+one skew reevaluation and, if still accepted, one more inverse attempt.
+An unresolved failure stops the run before committing the move.
+
+The normal log test rounds the high and low parts of each addition to the
+64 significant bits of x86 Linux C `long double`. It evaluates close logarithms
+in extra precision. Differences in platform logarithms and BLAS operations
+can still affect cases arbitrarily close to a threshold. General orbitals
+use the C FSZ exponential test. Ranks in each sampling group share a chain,
+evaluate disjoint projection sectors and agree on factorization status
+before summing the overlap. Measurements still use every sector for each
+owned sample. See the [near-node probe and MPI profile](../tests/fixtures/backflow_nodes_809/README.md).
 
 Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`.
 Normal BackFlow excludes RBM and active OptTrans. The CPU supports
@@ -86,5 +99,14 @@ checks a single active sector with BackFlow under antiperiodic boundaries.
 The [grand-canonical fixtures](../tests/fixtures/gc_811/README.md)
 exercise number fluctuations, ordered pair operators and spin projection.
 
-The stabilized first-step estimator, high-precision refinement and
-Lanczos with t-J or doublon-only updates remain outside this coverage.
+The [projected paths](../tests/fixtures/projected_update_809/README.md)
+cover t-J hopping (4), t-J hopping and exchange (5), and paired motion (6).
+These include first-step Lanczos. The [stabilized estimator](../tests/fixtures/stabilized_809/README.md)
+uses separate coefficient and measurement chains with SplitMix64 streams.
+For fixed particle number it supports both steps and, at step one, a separate
+operator supplied by LsTrans or LsInterAll. The grand-canonical first step
+supports optional exact rational refinement with the gc-refinement feature.
+The ordinary evaluation materializes binary64 amplitudes. Extreme projection
+exponents can overflow or underflow sooner than in the scaled C calculation.
+Each inner group contributes one chain. Stabilized estimation currently
+repeats the full projection on each member of a group.

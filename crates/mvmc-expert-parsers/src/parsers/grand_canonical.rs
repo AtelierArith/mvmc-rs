@@ -125,7 +125,8 @@ fn validate_ap(data: &ExpertModeData) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate(data: &ExpertModeData) -> Result<(), String> {
+/// Validate grand-canonical restrictions for file and programmatic inputs.
+pub fn validate(data: &ExpertModeData) -> Result<(), String> {
     let p = &data.modpara;
     if !p.grand_canonical {
         return Ok(());
@@ -154,10 +155,10 @@ pub(crate) fn validate(data: &ExpertModeData) -> Result<(), String> {
     if data.orbital_terms.is_empty() || !crate::utils::parameter_init::all_complex_flag(data)? {
         return Err("NGrandCanonical=1 requires complex variational parameters".into());
     }
-    let translations = p.nmp_trans.abs();
+    let translations = i128::from(p.nmp_trans).abs();
     if translations == 0
         || p.nsp_gauss_leg <= 0
-        || p.nsp_gauss_leg > i64::from(i32::MAX) / (2 * translations + 5)
+        || i128::from(p.nsp_gauss_leg) > i128::from(i32::MAX) / (2 * translations + 5)
     {
         return Err("invalid GC NSPGaussLeg or NMPTrans workspace".into());
     }
@@ -178,6 +179,10 @@ pub(crate) fn validate(data: &ExpertModeData) -> Result<(), String> {
             || p.lanczos_estimator_mode != 1
             || p.vmc_calc_mode != 1
             || p.reweight != 0
+            || data
+                .namelist
+                .iter()
+                .any(|(k, _)| matches!(k.as_str(), "LsTrans" | "LsInterAll" | "Twist"))
             || !data.green_one_terms.is_empty()
             || !data.green_two_terms.is_empty()
             || !data.green_two_ex_terms.is_empty()

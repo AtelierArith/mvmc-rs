@@ -1,7 +1,6 @@
 //! Issue #681: `NExUpdatePath` values outside 0-6 have no update in mVMC
 //! (`getUpdateType` returns `NONE`), so the sampler would never move and every
-//! sample would be the initial configuration; 4-6 are 1.4.0 updates that are
-//! not ported. The CLI must reject them, for
+//! sample would be the initial configuration. The CLI must reject them, for
 //! optimization and PhysCal, before any output is created.
 use std::{
     fs,
@@ -93,16 +92,14 @@ fn assert_rejected(output: &Output, out: &Path, path: &str, context: &str) {
         stderr.contains(&format!("NExUpdatePath = {path} is not supported")),
         "{context}: stderr was {stderr}"
     );
-    if matches!(path, "4" | "5" | "6") {
-        assert!(stderr.contains("mVMC 1.4.0"), "{context}: {stderr}");
-    }
+
     assert!(!out.exists(), "{context}: output directory was created");
 }
 
 #[test]
 fn optimization_rejects_unported_update_paths_before_output() {
     let source = repo().join("extern/Julia-mVMC/examples/inputs/hubbard_chain_real");
-    for path in ["4", "5", "6", "-1", "7"] {
+    for path in ["-1", "7"] {
         let work = Work::new();
         let namelist = inputs(&work, &source, path);
         let out = work.0.join("out");
@@ -114,7 +111,7 @@ fn optimization_rejects_unported_update_paths_before_output() {
 #[test]
 fn physcal_rejects_unported_update_paths_before_output() {
     let model = repo().join("tests/fixtures/physcal_181/two-samples/heisenberg_chain_real");
-    for path in ["4", "5", "6", "-1"] {
+    for path in ["-1", "7"] {
         let work = Work::new();
         let namelist = inputs(&work, &model.join("inputs"), path);
         let out = work.0.join("out");

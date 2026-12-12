@@ -153,3 +153,46 @@ fn near_zero_guide_requires_first_step_real_normal_orbitals() {
     reject(|d| d.rbm_section_widths[0] = 1);
     reject(add_backflow);
 }
+
+#[test]
+fn independent_operator_has_a_separate_real_first_step_contract() {
+    let mut d = second_step(0);
+    d.modpara.lanczos_step = 1;
+    d.modpara.lanczos_estimator_mode = 1;
+    d.transfer_terms.push(hop());
+    d.namelist.push(("LsTrans".into(), "ls.def".into()));
+    assert!(validate_phys_cal(&d).unwrap_err().contains("LsTrans"));
+    d.ls_transfer_terms.push(hop());
+    validate_phys_cal(&d).unwrap();
+    for invalid in [
+        TransferTerm { site1: 4, ..hop() },
+        TransferTerm {
+            spin1: Spin::Down,
+            ..hop()
+        },
+        TransferTerm {
+            value: num_complex::Complex64::I,
+            ..hop()
+        },
+    ] {
+        d.ls_transfer_terms[0] = invalid;
+        assert!(validate_phys_cal(&d).unwrap_err().contains("LsTrans"));
+    }
+    d.ls_transfer_terms[0] = hop();
+    d.modpara.lanczos_step = 2;
+    assert!(validate_phys_cal(&d).unwrap_err().contains("LsTrans"));
+}
+
+#[test]
+fn stabilized_first_step_allows_multiple_pure_spin_projection_sectors() {
+    let mut d = second_step(2);
+    d.modpara.lanczos_step = 1;
+    d.modpara.lanczos_estimator_mode = 1;
+    d.modpara.nmp_trans = 2;
+    d.exchange_terms.push(exchange());
+    validate_phys_cal(&d).unwrap();
+    d.transfer_terms.push(hop());
+    assert!(validate_phys_cal(&d)
+        .unwrap_err()
+        .contains("NLanczosEstimatorMode=1"));
+}

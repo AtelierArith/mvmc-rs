@@ -23,6 +23,10 @@ pub enum UpdateType {
     LocalSpinFlip,
     /// Flip two distinct equal-spin local moments.
     PairSpinFlip,
+    /// t-J hop to a site vacant in both spin sectors.
+    SpinHopping,
+    /// Move both spins from a doublon to an empty site.
+    PairHopping,
     /// No update.
     None,
 }
@@ -45,6 +49,8 @@ pub struct HoppingCandidate {
 /// Result of [`make_candidate_exchange`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExchangeCandidate {
+    /// If true, the down electron follows the up electron to an empty site.
+    pub pair_hop: bool,
     /// First electron index (`mi`) in spin sector `spin`.
     pub mi: usize,
     /// First site (`ri`).
@@ -137,6 +143,7 @@ fn rng_spin(rng: &mut impl crate::sampling::rng::SamplingRng) -> u8 {
 /// * `loc_spn[ri] = 1` marks local-spin sites disallowed for itinerant
 ///   hopping.
 pub fn make_candidate_hopping(
+    no_double: bool,
     ele_idx: &[i64],
     ele_cfg: &[i64],
     n_site: usize,
@@ -144,7 +151,7 @@ pub fn make_candidate_hopping(
     loc_spn: &[i64],
     rng: &mut impl crate::sampling::rng::SamplingRng,
 ) -> HoppingCandidate {
-    let c = make_candidate_hopping_inner(ele_idx, ele_cfg, n_site, n_elec, loc_spn, rng);
+    let c = make_candidate_hopping_inner(no_double, ele_idx, ele_cfg, n_site, n_elec, loc_spn, rng);
     crate::sampling::driver::trace::record(
         1,
         &[
@@ -159,6 +166,7 @@ pub fn make_candidate_hopping(
 }
 
 fn make_candidate_hopping_inner(
+    no_double: bool,
     ele_idx: &[i64],
     ele_cfg: &[i64],
     n_site: usize,
@@ -220,7 +228,10 @@ fn make_candidate_hopping_inner(
             .copied()
             .unwrap_or(0)
             != -1;
-        if !occupied && !is_local(candidate.rj) {
+        if !occupied
+            && !is_local(candidate.rj)
+            && (!no_double || ele_cfg[candidate.rj + (1 - candidate.spin as usize) * n_site] == -1)
+        {
             break;
         }
     }
@@ -273,6 +284,7 @@ fn make_candidate_exchange_inner(
     }
     if !has_single {
         return ExchangeCandidate {
+            pair_hop: false,
             mi: 0,
             ri: 0,
             mj: 0,
@@ -308,6 +320,7 @@ fn make_candidate_exchange_inner(
     }
 
     ExchangeCandidate {
+        pair_hop: false,
         mi,
         ri,
         mj,
@@ -316,6 +329,72 @@ fn make_candidate_exchange_inner(
         spin_other,
         reject: false,
     }
+}
+
+/// Both moves use a two-row Pfaffian update. Their second hops
+/// differ in direction, including during rejection rollback.
+impl ExchangeCandidate {
+    pub(super) fn second_hop(self) -> (usize, usize) {
+        if self.pair_hop {
+            (self.ri, self.rj)
+        } else {
+            (self.rj, self.ri)
+        }
+    }
+}
+
+pub(super) fn two_electron_candidate(
+    kind: UpdateType,
+    ele_idx: &[i64],
+    ele_cfg: &[i64],
+    n_site: usize,
+    n_elec: usize,
+    ele_num: &[i64],
+    rng: &mut impl crate::sampling::rng::SamplingRng,
+) -> ExchangeCandidate {
+    if kind != UpdateType::PairHopping {
+        return make_candidate_exchange(ele_idx, ele_cfg, n_site, n_elec, ele_num, rng);
+    }
+    // C makeCandidate_pairhopping draws the up index and looks up
+    // its down partner. No spin coin or independent down draw.
+    let mi = rng_mod(rng, n_elec);
+    let ri = ele_idx[mi] as usize;
+    let partner = ele_cfg[ri + n_site];
+    let mut c = ExchangeCandidate {
+        pair_hop: true,
+        mi,
+        ri,
+        mj: partner.max(0) as usize,
+        rj: 0,
+        spin: 0,
+        spin_other: 1,
+        reject: true,
+    };
+    if partner >= 0 && c.mj < n_elec {
+        for attempt in 0..=n_site * n_site + 1 {
+            c.rj = rng_mod(rng, n_site);
+            if attempt > n_site * n_site {
+                break;
+            }
+            if ele_cfg[c.rj] == -1 && ele_cfg[c.rj + n_site] == -1 {
+                c.reject = false;
+                break;
+            }
+        }
+    }
+    crate::sampling::driver::trace::record(
+        2,
+        &[
+            mi as i64,
+            ri as i64,
+            c.rj as i64,
+            0,
+            partner,
+            1,
+            i64::from(c.reject),
+        ],
+    );
+    c
 }
 
 /// Port of `get_update_type`.
@@ -363,6 +442,8 @@ pub(super) fn select_update(
         UpdateType::LocalSpinFlip => 2,
         UpdateType::None => 3,
         UpdateType::PairSpinFlip => 4,
+        UpdateType::SpinHopping => 5,
+        UpdateType::PairHopping => 6,
     };
     crate::sampling::driver::trace::record(0, &[code]);
     update
@@ -405,6 +486,15 @@ fn get_update_type_inner(
                 UpdateType::LocalSpinFlip
             }
         }
+        4 => UpdateType::SpinHopping,
+        5 => {
+            if crate::sampling::driver::trace::draw_real2(rng) < 0.5 {
+                UpdateType::Exchange
+            } else {
+                UpdateType::SpinHopping
+            }
+        }
+        6 => UpdateType::PairHopping,
         _ => UpdateType::None,
     }
 }
@@ -419,6 +509,7 @@ fn get_update_type_inner(
 ///   hopping.
 #[allow(clippy::too_many_arguments)]
 pub fn make_candidate_hopping_fsz(
+    no_double: bool,
     ele_idx: &[i64],
     ele_cfg: &[i64],
     ele_spn: &[i64],
@@ -430,6 +521,7 @@ pub fn make_candidate_hopping_fsz(
 ) -> FszHoppingCandidate {
     let c = make_candidate_hopping_fsz_inner(
         FszHoppingInput {
+            no_double,
             ele_idx,
             ele_cfg,
             ele_spn,
@@ -455,6 +547,7 @@ pub fn make_candidate_hopping_fsz(
 }
 
 struct FszHoppingInput<'a> {
+    no_double: bool,
     ele_idx: &'a [i64],
     ele_cfg: &'a [i64],
     ele_spn: &'a [i64],
@@ -469,6 +562,7 @@ fn make_candidate_hopping_fsz_inner(
     rng: &mut impl crate::sampling::rng::SamplingRng,
 ) -> FszHoppingCandidate {
     let FszHoppingInput {
+        no_double,
         ele_idx,
         ele_cfg,
         ele_spn,
@@ -508,6 +602,7 @@ fn make_candidate_hopping_fsz_inner(
             .copied()
             .unwrap_or(0)
             == -1
+            && (!no_double || ele_cfg[rj + (1 - spin_to as usize) * n_site] == -1)
             && loc_spn.get(rj).copied().unwrap_or(1) == 0
         {
             break;
@@ -815,7 +910,7 @@ mod tests {
     fn hopping_candidate_is_in_bounds() {
         let (ele_idx, ele_cfg, _ele_num, loc_spn) = normal_state();
         let mut rng = Sfmt19937Rng::new(11272);
-        let c = make_candidate_hopping(&ele_idx, &ele_cfg, 6, 3, &loc_spn, &mut rng);
+        let c = make_candidate_hopping(false, &ele_idx, &ele_cfg, 6, 3, &loc_spn, &mut rng);
         assert!(!c.reject);
         assert!(c.mi < 3);
         assert!(c.ri < 6);
@@ -840,8 +935,9 @@ mod tests {
         let ele_cfg = vec![0, -1, 2, -1, 4, -1, -1, 1, -1, 3, -1, 5];
         let loc_spn = vec![0, 0, 1, 0, 1, 0];
         let mut rng = Sfmt19937Rng::new(11272);
-        let c =
-            make_candidate_hopping_fsz(&ele_idx, &ele_cfg, &ele_spn, &loc_spn, 6, 6, -1, &mut rng);
+        let c = make_candidate_hopping_fsz(
+            false, &ele_idx, &ele_cfg, &ele_spn, &loc_spn, 6, 6, -1, &mut rng,
+        );
         assert!(c.mi < 6);
         assert!(c.ri < 6);
         assert!(c.rj < 6);

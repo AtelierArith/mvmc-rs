@@ -102,15 +102,15 @@ fn candidate_retry_loops_match_c_fixture() {
         let (mi, ri, rj, s, t, reject) = match c.kind.as_str() {
             "hopping" => {
                 let h = make_candidate_hopping(
-                    &c.ele_idx, &c.ele_cfg, c.nsite, c.nelec, &c.loc_spn, &mut rng,
+                    false, &c.ele_idx, &c.ele_cfg, c.nsite, c.nelec, &c.loc_spn, &mut rng,
                 );
                 (h.mi, h.ri, h.rj, h.spin, h.spin, h.reject)
             }
             "hopping_fsz" | "hopping_csz" => {
                 let two_sz = if c.kind == "hopping_fsz" { -1 } else { 0 };
                 let h = make_candidate_hopping_fsz(
-                    &c.ele_idx, &c.ele_cfg, &c.ele_spn, &c.loc_spn, c.nsite, c.nelec, two_sz,
-                    &mut rng,
+                    false, &c.ele_idx, &c.ele_cfg, &c.ele_spn, &c.loc_spn, c.nsite, c.nelec,
+                    two_sz, &mut rng,
                 );
                 (h.mi, h.ri, h.rj, h.spin, h.spin_to, h.reject)
             }
@@ -152,7 +152,7 @@ fn hopping_without_itinerant_electron_rejects_after_guard() {
         words: vec![0; 2 * (n_site * n_site + 1)],
         cursor: 0,
     };
-    let c = make_candidate_hopping(&ele_idx, &ele_cfg, n_site, 1, &loc_spn, &mut rng);
+    let c = make_candidate_hopping(false, &ele_idx, &ele_cfg, n_site, 1, &loc_spn, &mut rng);
     assert!(c.reject);
     assert_eq!(rng.words_consumed(), 2 * (n_site * n_site + 1) as u128);
 }

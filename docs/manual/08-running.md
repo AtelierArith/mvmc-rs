@@ -25,7 +25,7 @@ The synopsis is the C driver's `vmc.out [option] NameListFile [OptParaFile]` (`v
 | `-b` | binary parameter output: `zvo_varbin_NNN.dat` replaces the `zvo_var` text file ([binary output](#binary-output--b)) | off |
 | `-F <N>`, `--flush-interval <N>` | flush the `_time_`/`_SRinfo` files every `N` steps; `N < 1` is an error ([9.5](09-output-files.md)) | 1 |
 | `-e`, `--expert` | Expert mode (default); accepted, a no-op | on |
-| `-v`, `--version` | print `mvmc-rs version <crate version> (follows C mVMC 1.4.0)` to stdout and exit `0` | |
+| `-v`, `--version` | print `mvmc-rs version <crate version> (<revision>, C mVMC 1.4.0 baseline and 1.5.0 features)` to stdout and exit `0` | |
 | `-h`, `--help` | print usage (C option list plus the Rust extensions) to stderr and exit `0`, as C does | |
 | `-s`, `--standard` | Standard mode: generate the Expert files from the StdFace input into `--out-dir` (default: current directory), then run `namelist.def` ([7.6](07-input-files.md#76-standard-mode-stdface)) | off |
 | `--dry-run` | generate the Expert files from the StdFace input and stop (C `vmcdry.out`) | off |
@@ -214,7 +214,7 @@ measurement; $\mathrm{IP}$ is reduced inside the group. Grouped runs are therefo
 
 ### Restrictions
 
-Rust rejects only the one grouped combination that is undefined in C, before initialization (`validate_grouped_runtime`, [7.5](07-input-files.md#75-supported-and-rejected-inputs)):
+C 1.5.0 and Rust check both optimization and PhysCal before initialization (`validate_sr_controls`, [7.5](07-input-files.md#75-supported-and-rejected-inputs)):
 
 - `NSplitSize > 1` with the CG solver (`NSRCG != 0`). `VMCMainCal` stores `sqrt(w) O` at the global sample slot (`vmccal.c:250,257`) but
   `calculateOO_Store` reads the first `sampleEnd - sampleStart` columns from the base pointer (`vmccal.c:323-327`), so every rank after the first reads
@@ -237,7 +237,7 @@ Failures are agreed collectively, so a failing rank makes all ranks stop rather 
 > - Rust: `MpiContext::initialize` — `crates/mvmc-core/src/mpi.rs:70`
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
-> - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
+> - Rust: `validate_sr_controls` — `crates/mvmc-core/src/validation.rs:11`
 > - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
 > - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
 > - Parity: communicator widths follow `vmcmain.c:239-256` (`NSplitSize` is the communicator *width*, not the number of chains); sample ranges follow `SplitLoop`; the C Green-function reduction goes to rank 0 only whereas Rust reduces the accumulators with an all-reduce and lets the root write, which yields the same file contents.

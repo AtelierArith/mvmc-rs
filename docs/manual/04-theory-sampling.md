@@ -84,6 +84,9 @@ Every inner step first selects an **update type** from `NExUpdatePath`
 | 2, general orbital with `2Sz = -1` (not fixed) | one `genrand_real2` | exchange ($<0.5$) or local spin flip |
 | 2, general orbital with `2Sz` fixed | none | exchange |
 | 3 (Kondo-type) | one, and a second if the first $\ge0.5$ | hopping ($<0.5$), else exchange or local spin flip by the second draw |
+| 4 (t-J) | none | hop to a hole |
+| 5 (t-J) | one `genrand_real2` | exchange ($<0.5$), else hop to a hole |
+| 6 | none | move a doublon to an empty site |
 | other | none | no move in C; Rust rejects the input before any output (#681) |
 
 The C manual's rule of thumb: `0` hopping only, `1` hopping + exchange for

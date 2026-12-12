@@ -15,10 +15,23 @@ fn complete_six_column_general_rows_flags_and_matrices_match_c() {
     fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
     let mut accepted = 0;
+    // 1.5.0 changed AP admission and flag ordering. The unchanged
+    // periodic cases and accepted index/sign matrices retain the 1.4.0 oracle.
+    let mut ap = include_str!("../../../tests/fixtures/orbital_general/ap_150.txt").lines();
+
     for record in records.as_chunks::<5>().0.iter() {
         let header: Vec<_> = record[0].split_whitespace().collect();
         let nsite: usize = header[1].parse().unwrap();
-        let expected = header[3] == "1" && header[6] == "0";
+        let status = if header[2] == "1" {
+            let (name, status) = ap.next().unwrap().split_once(' ').unwrap();
+            assert_eq!(name, header[0]);
+            Some(status)
+        } else {
+            None
+        };
+        let expected = status.map_or(header[3] == "1" && header[6] == "0", |value| {
+            value != "rejected"
+        });
         accepted += usize::from(expected);
         fs::write(dir.join("general.def"), record[1].replace('|', "\n")).unwrap();
         fs::write(
@@ -70,7 +83,11 @@ fn complete_six_column_general_rows_flags_and_matrices_match_c() {
         let flags: Vec<_> = data.optimization_flags.iter().step_by(2).copied().collect();
         if indices != integers(record[2])
             || signs != integers(record[3])
-            || flags != integers(record[4])
+            || flags
+                != status.map_or_else(
+                    || integers(record[4]),
+                    |value| value.bytes().map(|b| i64::from(b - b'0')).collect(),
+                )
         {
             failures.push(format!(
                 "{}: C index/sign/row-order flags differ",
@@ -87,7 +104,8 @@ fn complete_six_column_general_rows_flags_and_matrices_match_c() {
         assert_eq!(data.orbital_terms.len(), 2 * nsite * nsite - nsite);
     }
     fs::remove_dir_all(dir).unwrap();
-    assert_eq!(accepted, 104);
+    assert!(ap.next().is_none());
+    assert_eq!(accepted, 72);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

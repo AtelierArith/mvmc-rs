@@ -32,7 +32,6 @@ pub mod model_util;
 pub mod orthorhombic;
 pub mod out;
 pub mod pyrochlore;
-pub mod scanner;
 pub mod square_lattice;
 pub mod stdface_main;
 pub mod triangular_lattice;

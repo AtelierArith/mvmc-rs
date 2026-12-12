@@ -61,10 +61,8 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::input_spin_nn(o, &s.Jp, s.JpAll, &mut s.J1p, s.J1pAll, "J1'")?;
         mu::input_spin_nn(o, &s.Jp, s.JpAll, &mut s.J2p, s.J2pAll, "J2'")?;
         // Not reproduced from C: there is no third neighbour bond (C read and dropped J'').
-        mu::not_used_j(o, "J0''", s.J0ppAll, &s.J0pp)?;
-        mu::not_used_j(o, "J1''", s.J1ppAll, &s.J1pp)?;
-        mu::not_used_j(o, "J2''", s.J2ppAll, &s.J2pp)?;
         mu::not_used_j(o, "J''", s.JppAll, &s.Jpp)?;
+        crate::lattice3d::reject_third_spin(o, s)?;
 
         mu::not_used_d(o, "mu", s.mu)?;
         mu::not_used_d(o, "U", s.U)?;
@@ -77,6 +75,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::not_used_c(o, "t1'", s.t1p)?;
         mu::not_used_c(o, "t2'", s.t2p)?;
         mu::not_used_c(o, "t''", s.tpp)?;
+        crate::lattice3d::reject_third_hopping(o, s)?;
         mu::not_used_d(o, "V", s.V)?;
         mu::not_used_d(o, "V0", s.V0)?;
         mu::not_used_d(o, "V1", s.V1)?;
@@ -87,6 +86,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::not_used_d(o, "V1'", s.V1p)?;
         mu::not_used_d(o, "V2'", s.V2p)?;
         mu::not_used_d(o, "V''", s.Vpp)?;
+        crate::lattice3d::reject_third_coulomb(o, s)?;
     } else {
         mu::print_val_d(o, "mu", &mut s.mu, 0.0);
         mu::print_val_d(o, "U", &mut s.U, 0.0);
@@ -104,7 +104,9 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::input_coulomb_v(o, s.Vp, &mut s.V2p, "V2'")?;
         // Not reproduced from C: no third neighbour bond on this lattice.
         mu::not_used_c(o, "t''", s.tpp)?;
+        crate::lattice3d::reject_third_hopping(o, s)?;
         mu::not_used_d(o, "V''", s.Vpp)?;
+        crate::lattice3d::reject_third_coulomb(o, s)?;
 
         mu::not_used_j(o, "J0", s.J0All, &s.J0)?;
         mu::not_used_j(o, "J1", s.J1All, &s.J1)?;
@@ -112,10 +114,9 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::not_used_j(o, "J0'", s.J0pAll, &s.J0p)?;
         mu::not_used_j(o, "J1'", s.J1pAll, &s.J1p)?;
         mu::not_used_j(o, "J2'", s.J2pAll, &s.J2p)?;
+        mu::not_used_j(o, "J'", s.JpAll, &s.Jp)?;
         mu::not_used_j(o, "J''", s.JppAll, &s.Jpp)?;
-        mu::not_used_j(o, "J0''", s.J0ppAll, &s.J0pp)?;
-        mu::not_used_j(o, "J1''", s.J1ppAll, &s.J1pp)?;
-        mu::not_used_j(o, "J2''", s.J2ppAll, &s.J2pp)?;
+        crate::lattice3d::reject_third_spin(o, s)?;
         mu::not_used_d(o, "D", s.D[2][2])?;
 
         if s.model == "hubbard" {

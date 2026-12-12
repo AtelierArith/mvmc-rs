@@ -33,6 +33,7 @@ pub use parsers::backflow::validate_backflow;
 pub use parsers::update_weight::validate_update_weights;
 pub use rbm_flags::{refresh_rbm_optimization_flags, RbmDefinitionKey, RbmOptimizationSource};
 
+pub use parsers::grand_canonical::validate as validate_grand_canonical;
 pub use types::{
     Backflow, BackflowBond, ChargeRBMHiddenLayerTerm, ChargeRBMPhysHiddenTerm,
     ChargeRBMPhysLayerTerm, CoulombInterTerm, CoulombIntraTerm, DoublonHolon2SiteDefinition,
@@ -162,6 +163,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         }
         let full_path = base_dir.join(file_name);
         let required = (data.modpara.grand_canonical && file_type.starts_with("Orbital"))
+            || (file_type == "OrbitalGeneral" && data.modpara.nmp_trans < 0)
             || matches!(
                 file_type.as_str(),
                 "DH2"
@@ -172,6 +174,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "PairHop"
                     | "LocSpin"
                     | "Trans"
+                    | "LsTrans"
+                    | "LsInterAll"
                     | "InterAll"
                     | "InUpdateWeight"
                     | "TransSym"
@@ -352,6 +356,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         p.nelec = (total / 2) as i64;
     }
 
+    validate_projected_updates(&data).map_err(|message| ParseError::InvalidInput { message })?;
     validate_update_weights(&data).map_err(|message| ParseError::InvalidInput { message })?;
     data.canonicalize_green_two_ex();
     // BFValidateFszDefinitionDetails includes one-body factors derived from
@@ -361,7 +366,44 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     Ok(data)
 }
 
-/// C's filename-keyword slots in native enum order (readdef.h).
+/// C 1.5.0 readdef.c rejects incompatible sectors before sampling.
+/// `nelec` is a pair count, including in the FSZ representation.
+pub fn validate_projected_updates(data: &ExpertModeData) -> Result<(), String> {
+    let p = &data.modpara;
+    let path = p.nex_update_path;
+    if !matches!(path, 4..=6) {
+        return Ok(());
+    }
+    let reason = if p.nlocspin != 0 || data.locspin_terms.iter().any(|term| term.spin_value != 0) {
+        "requires NLocalSpin=0"
+    } else if data.backflow.is_some() {
+        "does not support BackFlow"
+    } else if data.has_rbm_terms()
+        || data.rbm_section_sizes().iter().any(|&n| n != 0)
+        || data.namelist.iter().any(|(key, _)| {
+            parsers::rbm::SECTION_NAMES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+        })
+    {
+        "does not support RBM"
+    } else if p.nelec <= 0 {
+        "requires Ne > 0"
+    } else if path == 4 && 2 * i128::from(p.nelec) >= i128::from(p.nsite) {
+        "requires 2*Ne < Nsite"
+    } else if path == 5 && 2 * i128::from(p.nelec) > i128::from(p.nsite) {
+        "requires 2*Ne <= Nsite"
+    } else if path == 6 && data.i_flg_orbital_general != 0 {
+        "does not support OrbitalGeneral (FSZ)"
+    } else if path == 6 && p.nelec >= p.nsite {
+        "requires Ne < Nsite"
+    } else {
+        return Ok(());
+    };
+    Err(format!("NExUpdatePath={path} {reason}"))
+}
+
+/// Supported C filename-keyword slots in native enum order (readdef.h).
 const C_NAMELIST_KEYWORDS: &[&str] = &[
     "ModPara",
     "LocSpin",
@@ -413,12 +455,14 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "NBodyG",
     "InterAll",
     "NBodyInterAll",
-    "AnomalousTerm",
-    "AnomalousG",
     "OptTrans",
     "InOptTrans",
+    "LsTrans",
+    "LsInterAll",
     "BF",
     "BFRange",
+    "AnomalousTerm",
+    "AnomalousG",
 ];
 
 /// ModPara precedes dimensions; AP precedes P regardless of namelist order.
@@ -465,18 +509,15 @@ fn validate_green_definition(
     let count = lines
         .get(1)
         .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| invalid(format!("{family}: missing or invalid declared row count")))?;
-    // Original C readers return immediately for NArray==0, ignoring body rows.
-    if count == 0 {
+    if count == 0 && lines.len() <= 5 {
         return Ok(0);
     }
     let mut actual = 0;
     for (index, line) in lines.iter().enumerate().skip(5) {
         let cleaned = utils::file::clean_line(line);
-        if cleaned.is_empty() {
-            continue;
-        }
         let tokens = utils::file::split_def_line(cleaned);
         if tokens.len() < fields {
             return Err(invalid(format!(
@@ -538,6 +579,13 @@ fn parse_file_by_type(
             let definition = locspin::parse_locspin_definition(path, data.modpara.nsite)?;
             data.modpara.nlocspin = definition.nlocal_spin;
             data.locspin_terms = definition.terms;
+        }
+        "LsTrans" => {
+            data.ls_transfer_terms =
+                parsers::trans::parse_trans_definition(path, data.modpara.nsite)?;
+        }
+        "LsInterAll" => {
+            data.ls_inter_all_terms = interall::parse_interall_def(path, data.modpara.nsite, 0)?;
         }
         "Trans" => {
             load_hamiltonian_definition(data, HamiltonianDefinitionKind::Transfer, path)?;
@@ -706,7 +754,11 @@ fn parse_file_by_type(
             let section = orbital::parse_orbital_def(
                 path,
                 data.modpara.nsite,
-                orbital::OrbitalKind::General,
+                if data.modpara.nmp_trans < 0 {
+                    orbital::OrbitalKind::GeneralAntiperiodic
+                } else {
+                    orbital::OrbitalKind::General
+                },
             )?;
             complex_header = Some((file_type, section.complex_type));
             data.modpara.n_orbital_idx = section.n_orbital_idx;
@@ -950,7 +1002,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 56);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 58);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(
