@@ -1,35 +1,51 @@
-# greenr2k fixtures (issue #351)
+# greenr2k fixtures (#351, #809)
 
-Expected values of `crates/mvmc-greenr2k` come from the **authoritative Fortran
-tool `extern/mVMC-1.3.0/tool/greenr2k.F90`** (mVMC v1.3.0), never from Rust.
+All `expected/` files were regenerated with the unmodified [mVMC 1.5.0
+Fortran tool](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/tool/greenr2k.F90).
+The inputs for the six original cases are unchanged. The Rust tests read only
+the checked-in files.
 
 | Item | Value |
 | --- | --- |
-| Source | `extern/mVMC-1.3.0/tool/greenr2k.F90`, SHA-256 `cd00c3902002b755cc6434e2f37ba3aa8a8b70099ae50f0316b08daf77570f78` |
-| Compiler | GNU Fortran 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.1), `gfortran -O2 greenr2k.F90 -llapack -lblas` |
-| LAPACK/BLAS | Ubuntu `libopenblas0-pthread` 0.3.26 (`liblapack.so.3`, `libblas.so.3` alternatives) |
-| Platform | Linux 6.8 x86_64 (native Linux reference environment) |
-| StdFace driver | `extern/mVMC-1.3.0/src/StdFace/src/dry.c` (SHA-256 `4993120b81953cfc155dd1ac6338e8a39af2739991f04ac047bfb17c03809941`) plus the StdFace sources, `gcc -O2 -D_mVMC -DMEXP=19937` (GCC 13.3.0) |
-| Generator | `c_toolbox/greenr2k/generate_fixtures.py` (SHA-256 `9e2bb6127305bb97cf4496e0828525784ce378d0cef60e2a25e75edbd7d7b3ff`) |
+| Source | `tool/greenr2k.F90` at `fbe4d1daeb152874e498d52a53259f3c6c0b290c`, SHA-256 `f72317f42d6f5449e6d82b0fb3625083d7d09801942466688388f369eab6a9fb` |
+| Compiler | GNU Fortran 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.2), `gfortran -O2 greenr2k.F90 -llapack -lblas` |
+| LAPACK/BLAS | Ubuntu OpenBLAS 0.3.26, one thread |
+| Platform | Linux x86_64 dev container |
+| Generator | `c_toolbox/greenr2k/generate_fixtures.py` (SHA-256 `da0c961218ccd4bad8dfaea33ee65821f9273030f3c9c4d078b9ecebea1db3b7`) |
 | Format probe | `c_toolbox/greenr2k/format_probe.f90` (SHA-256 `127144bfda1f30a8520eb0e10640d29bd8d2071f77c619c083423584cdc58ecd`), inputs `c_toolbox/greenr2k/probe_values.txt` (SHA-256 `67bc766054926913ea6e2aff694019368229880923d511b293657a6d75533ad5`) |
 
 ## Reproduction
 
 ```bash
-c_toolbox/greenr2k/build.sh /tmp/greenr2k-bin
-uv run --no-project c_toolbox/greenr2k/generate_fixtures.py /tmp/greenr2k-bin tests/fixtures/greenr2k
+git clone --branch v1.5.0 https://github.com/issp-center-dev/mVMC.git /tmp/c150
+c_toolbox/greenr2k/build.sh /tmp/greenr2k-bin /tmp/c150
+OPENBLAS_NUM_THREADS=1 uv run --no-project c_toolbox/greenr2k/generate_fixtures.py /tmp/greenr2k-bin tests/fixtures/greenr2k
 gfortran -O2 c_toolbox/greenr2k/format_probe.f90 -o /tmp/greenr2k-bin/probe
 /tmp/greenr2k-bin/probe < c_toolbox/greenr2k/probe_values.txt > tests/fixtures/greenr2k/format_probe.txt
 ```
 
-Normal Rust tests only read the checked-in files; they never build or run C, Fortran or
-Python.
+## Input provenance
 
-## Cases (`<case>/inputs` are the files in the working directory, `<case>/expected` the
-Fortran results: `stdout.txt`, `kpath.gp`, `output/zvo_corr*`)
+The original #351 inputs were prepared by the [historical generator](https://github.com/AtelierArith/mvmc-rs/blob/11587170db08ae401e1366aa9e87c0545f673c18/c_toolbox/greenr2k/generate_fixtures.py)
+(SHA-256 `9e2bb6127305bb97cf4496e0828525784ce378d0cef60e2a25e75edbd7d7b3ff`).
+That generator used mVMC 1.3.0 StdFace `dry.c` (SHA-256
+`4993120b81953cfc155dd1ac6338e8a39af2739991f04ac047bfb17c03809941`,
+GCC 13.3.0, `-O2 -D_mVMC -DMEXP=19937`). Its historical correlation values
+serve as input data for a Fourier transform. The numerical reference for
+that transform comes entirely from 1.5.0.
+
+For `chain4_twist`, the 1.5.0 test helper
+[`runtest_greenr2k_twist.py`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/test/python/runtest_greenr2k_twist.py)
+(SHA-256 `113dffa6d250cc87042e24f717a01d3e9a82423467a74c383bc7bf7402297f22`)
+generated and independently checked the data using
+`check(green, directory, False, 70, [3, 0, 1, 2], probe=True)`.
+The inputs are the resulting `*.def`, `geometry.dat` and `output/zvo_cis*.dat`.
+
+## Cases
 
 | Case | Mode | Geometry / indices | Correlation values |
 | --- | --- | --- | --- |
+| `chain4_twist` | mVMC | relabelled four-site chain, origin at site 1, 70 degree twist | staggered spin mixture with an up-spin one-body probe of 0.125 across the boundary |
 | `chain6_mvmc` | mVMC, `NDataIdxStart 7`, `NDataQtySmp 2` (average and standard error over two samples) | 6-site Hubbard chain: geometry from C StdFace; `namelist.def`, `modpara.def`, `greenone.def`, `greentwo.def` from `tests/fixtures/physcal_181/two-samples/hubbard_chain_dh_real/inputs` | `zvo_cisajs_00[78].dat`, `zvo_cisajscktalt_00[78].dat` copied from that fixture's `expected/` (independent Julia PhysCal values) |
 | `honeycomb_mvmc` | mVMC, three samples, two orbitals, four R vectors, boundary phases 30/45 degrees, `nreq > 1` | C StdFace honeycomb 2x2 (`a0W=2, a1L=2`, `phase0=30`, `phase1=45`): `geometry.dat`, `greenone.def`, `greentwo.def`, `namelist.def` | synthetic (seeded `random.Random(351)`) |
 | `honeycomb_lanczos` | HPhi style, `CalcType 0` | same geometry; HPhi-style index files written by the generator | synthetic (seed 7) |
@@ -37,14 +53,13 @@ Fortran results: `stdout.txt`, `kpath.gp`, `output/zvo_corr*`)
 | `chain6_lobcg` | `CalcType 3`, `Exct 2` | chain geometry, HPhi-style indices | synthetic (seed 17) |
 | `chain6_missing_index` | mVMC, last `TwoBodyG` entry removed: Fortran prints the missing index and stops | as `chain6_mvmc` | as `chain6_mvmc` |
 
-`greenr2k` is a linear post-processing tool, so synthetic correlation values exercise
-the same code paths; only the file contracts matter. `CalcType 2` (FullDiag) cannot be
-generated: gfortran rejects the format `("  MAX DIMENSION idim_max=1", i16)`
-(`Fortran runtime error: Constant string in input format`), see
-`crates/mvmc-greenr2k/tests/behavior.rs`.
+The FullDiag case reuses the LOBCG input with `CalcType 2` and
+`MAX DIMENSION idim_max=2` on the first line of `output/CHECK_Memory.dat`.
+The generator records `stdout_fulldiag.txt` and checks that all data files
+are identical between these two runs of the Fortran program.
 
-`chain6_missing_index/expected/exit_code.txt` records that the Fortran program exits
-with **status 0** after `STOP "Missing indices for the Green function."`.
+`chain6_missing_index` records exit status 1 from `ERROR STOP` and the first
+stderr line. The gfortran backtrace contains process-specific addresses.
 
 ## Tolerances
 

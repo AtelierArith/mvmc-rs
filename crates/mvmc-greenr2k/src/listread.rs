@@ -6,9 +6,7 @@
 //! record holds too few items, and the remainder of the last record read is
 //! discarded. Quoted character items may contain separators.
 //!
-//! Deliberate difference from gfortran: an unquoted character item containing
-//! `/` is read as a whole. gfortran treats `/` as a terminator, which turns the
-//! file name `./modpara.def` into `.`.
+//! Path values have their own single-record grammar in mVMC 1.5.0.
 
 use std::fs;
 use std::path::Path;
@@ -62,9 +60,15 @@ fn tokenize(line: &str) -> Vec<String> {
 }
 
 impl Records {
-    pub fn open(path: &Path) -> Result<Self, Error> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| Error::Io(format!("cannot open '{}': {e}", path.display())))?;
+    pub(crate) fn open(cwd: &Path, name: &str, description: &str) -> Result<Self, Error> {
+        if name.is_empty() {
+            return Err(Error::Io(format!(
+                "The name of the {description} is empty."
+            )));
+        }
+        let path = cwd.join(name);
+        let text = fs::read_to_string(&path)
+            .map_err(|e| Error::Io(format!("Cannot open the {description} : {name} ({e})")))?;
         Ok(Self::from_text(&path.display().to_string(), &text))
     }
 
@@ -110,8 +114,72 @@ impl Records {
         Ok(items)
     }
 
-    pub fn read_strs(&mut self, n: usize) -> Result<Vec<String>, Error> {
-        self.read(n)
+    /// The 1.5.0 tool reads the entire physical record and decodes doubled
+    /// quotes before checking the length of the CHARACTER(256) field.
+    pub(crate) fn read_path(&mut self) -> Result<String, Error> {
+        let line = self
+            .lines
+            .get(self.pos)
+            .ok_or_else(|| Error::Io(format!("end of file in '{}'", self.name)))?;
+        self.pos += 1;
+        let space = [' ', '\t'];
+        let (_, value) = line
+            .trim_start_matches(space)
+            .split_once(space)
+            .ok_or_else(|| Error::Parse("Missing value for file name.".into()))?;
+        let value = value.trim_start_matches(space);
+        let mut chars = value.chars().peekable();
+        let mut name = match chars.next() {
+            None => return Err(Error::Parse("Missing value for file name.".into())),
+            Some(quote @ ('\'' | '"')) => {
+                let mut name = String::new();
+                loop {
+                    let c = chars
+                        .next()
+                        .ok_or_else(|| Error::Parse("Invalid quoted file name.".into()))?;
+                    if c == quote && chars.next_if_eq(&quote).is_none() {
+                        if !matches!(chars.peek(), None | Some(' ' | '\t' | ',' | '/')) {
+                            return Err(Error::Parse("Invalid quoted file name.".into()));
+                        }
+                        break;
+                    }
+                    name.push(c);
+                }
+                name
+            }
+            Some(_) => value.split(space).next().unwrap().to_owned(),
+        };
+        name.truncate(name.trim_end_matches(' ').len());
+        if name.len() > 256 {
+            return Err(Error::Parse("File name too long.".into()));
+        }
+        Ok(name)
+    }
+
+    /// HPhi FullDiag, first physical record only. A list-directed read would
+    /// accept null fields, trailing text and slash termination.
+    pub(crate) fn fulldiag_dimension(&self) -> Result<i64, Error> {
+        let invalid = || Error::Parse(format!("Cannot read idim_max from {}", self.name));
+        let (label, number) = self
+            .lines
+            .first()
+            .and_then(|line| line.split_once('='))
+            .ok_or_else(invalid)?;
+        if !label
+            .split([' ', '\t'])
+            .filter(|w| !w.is_empty())
+            .eq(["MAX", "DIMENSION", "idim_max"])
+        {
+            return Err(invalid());
+        }
+        let n = number
+            .trim_matches([' ', '\t'])
+            .parse::<i32>()
+            .map_err(|_| invalid())?;
+        if n <= 0 {
+            return Err(invalid());
+        }
+        Ok(i64::from(n))
     }
 
     pub fn name(&self) -> &str {

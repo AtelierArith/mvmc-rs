@@ -8,6 +8,7 @@
      CalcMod file : calcmod.def
    Read from modpara.def
      FileHead : zvo
+     OutputDir : output
      Number of site :            6
    Read from calcmod.def
      CalcType :            3

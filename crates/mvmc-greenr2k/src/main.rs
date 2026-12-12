@@ -21,7 +21,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(mvmc_greenr2k::Error::MissingIndices) => {
-            eprintln!("STOP Missing indices for the Green function.");
+            eprintln!("ERROR STOP Missing indices for the Green function.");
             ExitCode::from(1)
         }
         Err(e) => {

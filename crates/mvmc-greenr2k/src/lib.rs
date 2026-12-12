@@ -26,12 +26,12 @@ use std::path::Path;
 use fortran_fmt::{fmt_e, fmt_f, fmt_i, fmt_i_min, ListRecord, RealKind};
 use listread::{parse_int, parse_real, Records};
 
-/// Errors; the binary exits with status 2 (the gfortran runtime-error status).
+/// The binary exits with status 1 for missing indices and 2 for other errors.
 #[derive(Debug)]
 pub enum Error {
     Io(String),
     Parse(String),
-    /// Fortran `STOP "Missing indices for the Green function."` after the list of
+    /// Fortran `ERROR STOP "Missing indices for the Green function."` after the list of
     /// missing indices was printed to stdout.
     MissingIndices,
     Other(String),
@@ -144,6 +144,7 @@ fn read_filename(cwd: &Path, namelist_arg: &str, con: &mut Console) -> Result<Pa
     let mut p = Params::default();
     let mut modpara = String::new();
     let mut calcmod = String::new();
+    let mut outputdir = String::from("output");
     let mut lanczos_max: i64 = 0;
     let mut idx_start: i64 = 0;
     con.blank()?;
@@ -152,13 +153,13 @@ fn read_filename(cwd: &Path, namelist_arg: &str, con: &mut Console) -> Result<Pa
     })?;
     con.blank()?;
     //
-    let mut rec = Records::open(&resolve(cwd, namelist_arg))?;
+    let mut rec = Records::open(cwd, namelist_arg, "NameList file")?;
     while let Some(key) = rec.peek_key() {
         match lower(&key).as_str() {
-            "onebodyg" => p.file_one = rec.read(2)?.remove(1),
-            "twobodyg" => p.file_two = rec.read(2)?.remove(1),
-            "modpara" => modpara = rec.read(2)?.remove(1),
-            "calcmod" => calcmod = rec.read(2)?.remove(1),
+            "onebodyg" => p.file_one = rec.read_path()?,
+            "twobodyg" => p.file_two = rec.read_path()?,
+            "modpara" => modpara = rec.read_path()?,
+            "calcmod" => calcmod = rec.read_path()?,
             _ => {
                 rec.read(1)?;
             }
@@ -180,12 +181,13 @@ fn read_filename(cwd: &Path, namelist_arg: &str, con: &mut Console) -> Result<Pa
         r.str("    CalcMod file : ").str(&calcmod);
     })?;
     //
-    let mut rec = Records::open(&resolve(cwd, &modpara))?;
+    let mut rec = Records::open(cwd, &modpara, "ModPara file")?;
     while let Some(key) = rec.peek_key() {
         let name = rec.name().to_string();
         match lower(&key).as_str() {
             "nsite" => p.nsite = parse_int(&rec.read(2)?[1], &name)?,
-            "cdatafilehead" => p.filehead = rec.read(2)?.remove(1),
+            "cdatafilehead" => p.filehead = rec.read_path()?.trim_start_matches(' ').to_owned(),
+            "outputdir" => outputdir = rec.read_path()?,
             "numave" => p.numave = parse_int(&rec.read(2)?[1], &name)?,
             "lanczos_max" => lanczos_max = parse_int(&rec.read(2)?[1], &name)?,
             "expecinterval" => p.interval = parse_int(&rec.read(2)?[1], &name)?,
@@ -204,14 +206,17 @@ fn read_filename(cwd: &Path, namelist_arg: &str, con: &mut Console) -> Result<Pa
         r.str("    FileHead : ").str(&p.filehead);
     })?;
     con.list(|r| {
+        r.str("    OutputDir : ").str(&outputdir);
+    })?;
+    con.list(|r| {
         r.str("    Number of site : ").int(p.nsite);
     })?;
-    p.filehead = format!("output/{}", p.filehead);
+    p.filehead = format!("{outputdir}/{}", p.filehead);
     //
     if calcmod.is_empty() {
         p.calctype = 4;
     } else {
-        let mut rec = Records::open(&resolve(cwd, &calcmod))?;
+        let mut rec = Records::open(cwd, &calcmod, "CalcMod file")?;
         while let Some(key) = rec.peek_key() {
             let name = rec.name().to_string();
             if lower(&key) == "calctype" {
@@ -262,20 +267,9 @@ fn read_filename(cwd: &Path, namelist_arg: &str, con: &mut Console) -> Result<Pa
             })?;
         }
         2 => {
-            // READ(fi, '("  MAX DIMENSION idim_max=1", i16)') nwfc: the constant string
-            // in an input format is a gfortran runtime error; other compilers
-            // skip as many characters as the string holds. Follow the latter.
-            let path = resolve(cwd, "output/CHECK_Memory.dat");
-            let text = fs::read_to_string(&path)
-                .map_err(|e| Error::Io(format!("cannot open '{}': {e}", path.display())))?;
-            let line = text.lines().next().unwrap_or("");
-            let field: String = line.chars().skip(26).take(16).collect();
-            let field = field.replace(' ', "");
-            p.nwfc = if field.is_empty() {
-                0
-            } else {
-                parse_int(&field, "output/CHECK_Memory.dat")?
-            };
+            let filename = format!("{outputdir}/CHECK_Memory.dat");
+            p.nwfc =
+                Records::open(cwd, &filename, "CHECK_Memory.dat file")?.fulldiag_dimension()?;
             for iwfc in 0..p.nwfc {
                 p.filetail.push(format!("_eigen{iwfc}.dat"));
             }
@@ -392,7 +386,7 @@ fn read_geometry(
     con.list(|r| {
         r.str("  Read from ").str(geometry_arg);
     })?;
-    let mut rec = Records::open(&resolve(cwd, geometry_arg))?;
+    let mut rec = Records::open(cwd, geometry_arg, "Geometry file")?;
     let name = rec.name().to_string();
     let reals = |rec: &mut Records, n: usize| -> Result<Vec<f64>, Error> {
         rec.read(n)?.iter().map(|t| parse_real(t, &name)).collect()
@@ -705,7 +699,7 @@ fn read_corrindx(
     };
     let not_r0 = |s: usize| g.irv[g.rindx[s]][0] != [0, 0, 0];
     //
-    let mut rec = Records::open(&resolve(cwd, &p.file_one))?;
+    let mut rec = Records::open(cwd, &p.file_one, "OneBodyG file")?;
     con.list(|r| {
         r.str("  Read from ").str(&p.file_one);
     })?;
@@ -747,7 +741,7 @@ fn read_corrindx(
             .int(indx.count(1..2) as i64);
     })?;
     //
-    let mut rec = Records::open(&resolve(cwd, &p.file_two))?;
+    let mut rec = Records::open(cwd, &p.file_two, "TwoBodyG file")?;
     con.list(|r| {
         r.str("  Read from ").str(&p.file_two);
     })?;
@@ -900,7 +894,7 @@ fn read_corrfile(
     for iwfc in 0..nwfc {
         // One-body correlation function.
         let filename = format!("{}_cisajs{}", p.filehead, p.filetail[iwfc]);
-        let mut rec = Records::open(&resolve(cwd, &filename))?;
+        let mut rec = Records::open(cwd, &filename, "one-body correlation file")?;
         let name = rec.name().to_string();
         for icor in 1..=ncor1 {
             let t = rec.read(6)?;
@@ -921,7 +915,7 @@ fn read_corrfile(
         }
         // Two-body correlation function.
         let filename = format!("{}_cisajscktalt{}", p.filehead, p.filetail[iwfc]);
-        let mut rec = Records::open(&resolve(cwd, &filename))?;
+        let mut rec = Records::open(cwd, &filename, "two-body correlation file")?;
         let name = rec.name().to_string();
         for icor in 1..=ncor2 {
             let t = rec.read(10)?;
@@ -972,8 +966,8 @@ fn read_corrfile(
             }
             for iorb in 0..norb {
                 for k in 0..2 {
-                    let src = cor.data[cor.idx(0, k, iorb, iorb, iwfc)];
-                    let i = cor.idx(0, 4 + k, iorb, iorb, iwfc);
+                    let src = cor.data[cor.idx(ir0, k, iorb, iorb, iwfc)];
+                    let i = cor.idx(ir0, 4 + k, iorb, iorb, iwfc);
                     cor.data[i] = cor.data[i].add(src);
                 }
             }
@@ -999,40 +993,42 @@ fn fourier_cor(g: &Geometry, kvec: &[[f64; 3]], nwfc: usize, cor: &Cor) -> Vec<C
     let nk = kvec.len();
     let nr = g.nr;
     let tpi = 2.0 * std::f64::consts::PI;
-    // fmat[ik + nk*ir] = (1/nreq) sum_ireq exp(-i k.R + i phase)
-    let mut fmat = vec![C::ZERO; nk * nr];
-    for ik in 0..nk {
-        for ir in 0..nr {
-            let mut f = C::ZERO;
+    // A single fermion picks up the twist of its nearest image. The phases
+    // cancel within a local spin or density operator, including transverse spin.
+    let mut charged = vec![C::ZERO; nk * nr];
+    let mut neutral = vec![C::ZERO; nk * nr];
+    for ir in 0..nr {
+        for ik in 0..nk {
+            let mut single = C::ZERO;
+            let mut pair = C::ZERO;
             for ireq in 0..g.nreq[ir] {
                 let r = g.irv[ir][ireq];
                 let dot = kvec[ik][0] * r[0] as f64
                     + kvec[ik][1] * r[1] as f64
                     + kvec[ik][2] * r[2] as f64;
-                let theta = -tpi * dot + g.phase[ir][ireq];
-                f = f.add(C::new(theta.cos(), theta.sin()));
+                let theta = -tpi * dot;
+                let twisted = theta + g.phase[ir][ireq];
+                single = single.add(C::new(twisted.cos(), twisted.sin()));
+                pair = pair.add(C::new(theta.cos(), theta.sin()));
             }
-            fmat[ik + nk * ir] = f.div_real(g.nreq[ir] as f64);
+            charged[ik + nk * ir] = single.div_real(g.nreq[ir] as f64);
+            neutral[ik + nk * ir] = pair.div_real(g.nreq[ir] as f64);
         }
     }
     let ncol = 6 * g.norb * g.norb * nwfc;
     let mut cor_k = vec![C::ZERO; nk * ncol];
     for col in 0..ncol {
+        let (fmat, scale) = if col % 6 < 2 {
+            (&charged, 1.0)
+        } else {
+            (&neutral, 1.0 / nr as f64)
+        };
         for ik in 0..nk {
             let mut acc = C::ZERO;
             for ir in 0..nr {
                 acc = acc.add(fmat[ik + nk * ir].mul(cor.data[ir + nr * col]));
             }
-            cor_k[ik + nk * col] = acc;
-        }
-    }
-    // cor_k(:,3:6) /= nr; the one-body parts (1:2) are not divided.
-    for col in 0..ncol {
-        if col % 6 >= 2 {
-            for ik in 0..nk {
-                let i = ik + nk * col;
-                cor_k[i] = cor_k[i].div_real(nr as f64);
-            }
+            cor_k[ik + nk * col] = acc.scale(scale);
         }
     }
     cor_k
