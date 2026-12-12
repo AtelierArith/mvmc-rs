@@ -397,6 +397,19 @@ impl ExpertInput {
             enable_opt_trans,
         )
         .map_err(|error| error.to_string())?;
+        // C checks FlagOptTrans independently of the number of parameter
+        // rows. An explicit -o must not bypass these guards via a missing file.
+        if enable_opt_trans {
+            if data.modpara.grand_canonical {
+                return Err("NGrandCanonical=1 excludes OptTrans (-o)".into());
+            }
+            if data.backflow.is_some() && data.i_flg_orbital_general == 0 {
+                return Err("normal BackFlow excludes OptTrans (-o)".into());
+            }
+            if data.i_flg_orbital_general != 0 && data.modpara.lanczos_mode != 0 {
+                return Err("FSZ Lanczos excludes OptTrans (-o)".into());
+            }
+        }
         let parse_ns = start.map_or(0, |time| time.elapsed().as_nanos() as u64);
         Ok(Self {
             data,

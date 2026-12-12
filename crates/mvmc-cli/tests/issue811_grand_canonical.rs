@@ -106,3 +106,20 @@ fn gc_spin_one_projection_matches_c() {
 fn gc_spin_one_dense_sr_matches_c() {
     run("s1", true);
 }
+
+#[test]
+fn explicit_opttrans_is_rejected_even_without_a_definition_file() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for (path, reason) in [
+        ("gc_811/general/namelist.def", "NGrandCanonical=1"),
+        ("backflow_805/inputs/namelist.def", "normal BackFlow"),
+        ("backflow_fsz_809/namelist_real_fixed_ls.def", "FSZ Lanczos"),
+    ] {
+        let path = root.join(path);
+        mvmc_core::ExpertInput::parse(&path, false).unwrap();
+        let err = mvmc_core::ExpertInput::parse(&path, true)
+            .err()
+            .expect("-o must be rejected");
+        assert!(err.contains(reason) && err.contains("OptTrans"), "{err}");
+    }
+}

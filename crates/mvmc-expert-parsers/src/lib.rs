@@ -289,6 +289,22 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         num_complex::Complex64::new(0.0, 0.0),
     );
 
+    if data.modpara.grand_canonical {
+        if !seen.contains("LocSpin") {
+            return Err(ParseError::InvalidInput {
+                message: "NGrandCanonical requires LocSpin even when NLocalSpin=0".into(),
+            });
+        }
+        // C JudgeOrbitalMode accepts a General table or an AP table
+        // optionally extended by a Parallel table.
+        let ap = seen.contains("Orbital") || seen.contains("OrbitalAntiParallel");
+        let general = seen.contains("OrbitalGeneral");
+        if general == ap || (general && seen.contains("OrbitalParallel")) {
+            return Err(ParseError::InvalidInput {
+                message: "inconsistent grand-canonical orbital definitions".into(),
+            });
+        }
+    }
     // Mirror the post-parse pass from upstream:
     //   - If only `OrbitalAntiParallel` is parsed, the orbital mode stays
     //     at 0; if both AP and P appear, switch to general mode.

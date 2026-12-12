@@ -186,3 +186,24 @@ fn gc_ap_accepts_net_zero_spin_flip_products_and_observables_outside_the_sector(
         assert_eq!(result.is_ok(), valid, "{coefficient}");
     }
 }
+
+#[test]
+fn gc_requires_locspin_and_consistent_pairing_tables() {
+    let missing = changed("general", "namelist.def", |s| {
+        s.lines()
+            .filter(|l| !l.contains("LocSpin"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+    .unwrap_err();
+    assert!(missing.to_string().contains("LocSpin"));
+    for kind in ["OrbitalParallel", "OrbitalAntiParallel"] {
+        assert!(changed("general", "namelist.def", |s| format!(
+            "{s}\n{kind} orbitalidxgen.def\n"
+        ))
+        .is_err());
+    }
+    assert!(changed("ap", "namelist.def", |s| s
+        .replace("OrbitalAntiParallel", "OrbitalParallel"))
+    .is_err());
+}
