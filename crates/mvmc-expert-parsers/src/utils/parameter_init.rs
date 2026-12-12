@@ -169,6 +169,10 @@ pub fn init_parameter(
 /// Synchronize DH2/DH4/Gutzwiller/Jastrow real gauges when enabled, then rescale
 /// Slater to `D_AMP_MAX`. Correlation shifts can be disabled as in Julia.
 pub fn sync_modified_parameter(data: &mut ExpertModeData, shift_correlations: bool) {
+    // In GC, a common scale changes the relative weights of N sectors.
+    if data.modpara.grand_canonical {
+        return;
+    }
     let layout = data.projection_layout();
     let real_flag = |i: usize| data.optimization_flags.get(2 * i).copied().unwrap_or(0) == 1;
     let all_gutz = layout.n_gutzwiller > 0 && (0..layout.n_gutzwiller).all(real_flag);

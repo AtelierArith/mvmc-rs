@@ -172,8 +172,13 @@ pub(crate) fn parse(
 
 fn validate_fsz(data: &ExpertModeData) -> Result<(), String> {
     let p = &data.modpara;
-    if p.nex_update_path != 0 || p.reweight != 0 || p.lanczos_mode != 0 {
-        return Err("FSZ BackFlow requires NExUpdatePath=0, reweight=0 and NLanczosMode=0".into());
+    if p.nex_update_path != 0 || p.reweight != 0 || !(0..=1).contains(&p.lanczos_mode) {
+        return Err(
+            "FSZ BackFlow requires NExUpdatePath=0, reweight=0 and NLanczosMode=0 or 1".into(),
+        );
+    }
+    if p.lanczos_mode == 1 && p.vmc_calc_mode != 1 {
+        return Err("FSZ BackFlow NLanczosMode=1 requires NVMCCalMode=1".into());
     }
     if p.vmc_calc_mode == 0 && !data.optimization_flags.contains(&1) {
         return Err(
@@ -246,15 +251,21 @@ pub fn validate_backflow(data: &ExpertModeData) -> Result<(), String> {
             "BackFlow requires NLocalSpin=0, NSPGaussLeg=1 and NExUpdatePath=0 or 1".into(),
         );
     }
-    if data.count_opt_trans_parameters() > 0
-        || data.count_rbm_parameters() > 0
+    let optimized = data.count_opt_trans_parameters() > 0;
+    if data.n_qp_opt_trans != 1 || data.count_opt_trans_parameters() > 1 {
+        return Err("BackFlow requires NQPOptTrans=1".into());
+    }
+    if optimized && (data.i_flg_orbital_general == 0 || p.lanczos_mode != 0) {
+        return Err("BackFlow OptTrans requires FSZ and NLanczosMode=0".into());
+    }
+    if data.count_rbm_parameters() > 0
         || data.namelist.iter().any(|(k, _)| {
             super::rbm::SECTION_NAMES
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(k))
         })
     {
-        return Err("BackFlow does not support RBM or OptTrans".into());
+        return Err("BackFlow does not support RBM".into());
     }
     let active =
         usize::try_from(p.nmp_trans.unsigned_abs()).map_err(|_| "BackFlow NMPTrans overflow")?;
@@ -297,6 +308,26 @@ pub fn validate_backflow(data: &ExpertModeData) -> Result<(), String> {
             return Err(format!("incomplete BFRange at site {i}"));
         }
     }
+    // BFValidateSeamTransforms checks the composition MP ∘ Opt. Neither
+    // operation needs to preserve the shell and seam on its own.
+    let opt = if optimized {
+        let ([map], [signs]) = (&data.qp_opt_trans[..], &data.qp_opt_trans_sgn[..]) else {
+            return Err("missing BackFlow OptTrans mapping".into());
+        };
+        let mut seen = HashSet::new();
+        if map.len() != sites
+            || signs.len() != sites
+            || map
+                .iter()
+                .any(|&i| !(0..p.nsite).contains(&i) || !seen.insert(i))
+            || signs.iter().any(|&s| s != 1 && !(ap && s == -1))
+        {
+            return Err("invalid BackFlow OptTrans mapping".into());
+        }
+        Some((map, signs))
+    } else {
+        None
+    };
     for qp in &data.qp_trans_entries[..active] {
         if qp.site_map.len() != sites
             || qp.inverse_site_map().is_err()
@@ -304,11 +335,19 @@ pub fn validate_backflow(data: &ExpertModeData) -> Result<(), String> {
         {
             return Err("incomplete BackFlow translation".into());
         }
+        let transform = |site: usize| {
+            let (origin, sign) =
+                opt.map_or((site, 1), |(map, signs)| (map[site] as usize, signs[site]));
+            (
+                qp.site_map[origin] as usize,
+                sign * qp.boundary_sign(origin, ap),
+            )
+        };
         for (i, bonds) in bf.ranges.iter().enumerate() {
+            let (ui, si) = transform(i);
             for b in bonds {
-                let mapped = bond(bf, qp.site_map[i] as usize, qp.site_map[b.site] as usize);
-                let si = qp.boundary_sign(i, ap);
-                let sk = qp.boundary_sign(b.site, ap);
+                let (uk, sk) = transform(b.site);
+                let mapped = bond(bf, ui, uk);
                 if !matches!(si, -1 | 1)
                     || !matches!(sk, -1 | 1)
                     || mapped.map(|m| (m.shell, m.phase)) != Some((b.shell, b.phase * si * sk))

@@ -39,6 +39,8 @@ use crate::state::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 use crate::sync::sync_modified_parameter as sync_modified;
 use crate::sync::sync_modified_parameter_local as sync_modified_parameter;
 
+mod fsz_lanczos;
+
 /// The production real, non-FSZ normal-mode sampler of one chain (`VMCMakeSample`): the C-order
 /// driver [`vmc_make_sample_real_repair_timed`](crate::sampling::driver::vmc_make_sample_real_repair_timed),
 /// inside the QP region team when the reducer is thread-safe. `repair` is the PhysCal run's
@@ -388,13 +390,33 @@ pub struct ExpertInput {
 impl ExpertInput {
     /// Read the definitions once, retaining the base path for later parameter loads.
     pub fn parse(path: impl AsRef<Path>, enable_opt_trans: bool) -> Result<Self, String> {
-        let namelist_path = path.as_ref().to_owned();
+        Self::parse_selection(path.as_ref(), Some(enable_opt_trans))
+    }
+
+    // The namelist-only API reads OptTrans when declared. An explicit -o
+    // also selects it in the absence of an OptTrans file.
+    fn parse_selection(path: &Path, selection: Option<bool>) -> Result<Self, String> {
+        let namelist_path = path.to_owned();
         let start = TimerEnv::from_env().enabled().then(std::time::Instant::now);
         let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
             &namelist_path,
-            enable_opt_trans,
+            selection.unwrap_or(true),
         )
         .map_err(|error| error.to_string())?;
+        let enable_opt_trans = selection.unwrap_or_else(|| data.count_opt_trans_parameters() > 0);
+        // C checks FlagOptTrans independently of the number of parameter
+        // rows. An explicit -o must not bypass these guards via a missing file.
+        if enable_opt_trans {
+            if data.modpara.grand_canonical {
+                return Err("NGrandCanonical=1 excludes OptTrans (-o)".into());
+            }
+            if data.backflow.is_some() && data.i_flg_orbital_general == 0 {
+                return Err("normal BackFlow excludes OptTrans (-o)".into());
+            }
+            if data.i_flg_orbital_general != 0 && data.modpara.lanczos_mode != 0 {
+                return Err("FSZ Lanczos excludes OptTrans (-o)".into());
+            }
+        }
         let parse_ns = start.map_or(0, |time| time.elapsed().as_nanos() as u64);
         Ok(Self {
             data,
@@ -478,13 +500,13 @@ pub fn prepare_phys_cal_from_namelist_with_reducer<R: Reducer + ?Sized>(
     seed: Option<i64>,
     reducer: &R,
 ) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal(
-        namelist_path,
+    prepare_selected_phys_cal(
+        namelist_path.as_ref(),
         Some(opt_para_path.as_ref()),
         mode,
         seed,
         reducer,
-        true,
+        None,
     )
 }
 
@@ -497,8 +519,26 @@ pub fn prepare_phys_cal<R: Reducer + ?Sized>(
     reducer: &R,
     enable_opt_trans: bool,
 ) -> Result<PhysCalPreparation, String> {
+    prepare_selected_phys_cal(
+        namelist_path.as_ref(),
+        opt_para_path,
+        mode,
+        seed,
+        reducer,
+        Some(enable_opt_trans),
+    )
+}
+
+fn prepare_selected_phys_cal<R: Reducer + ?Sized>(
+    namelist_path: &Path,
+    opt_para_path: Option<&Path>,
+    mode: &str,
+    seed: Option<i64>,
+    reducer: &R,
+    selection: Option<bool>,
+) -> Result<PhysCalPreparation, String> {
     let input = if matches!(mode, "real" | "cmp" | "fsz") {
-        ExpertInput::parse(namelist_path, enable_opt_trans)
+        ExpertInput::parse_selection(namelist_path, selection)
     } else {
         Err(format!("mode must be :real, :cmp, or :fsz; got :{mode}"))
     };
@@ -800,7 +840,9 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 }
             }
             timer.start(3);
-            let sample_result = if use_fsz && data.backflow.is_some() {
+            let sample_result = if data.modpara.grand_canonical {
+                crate::gc::sample(data, state, rng).map(|_| ())
+            } else if use_fsz && data.backflow.is_some() {
                 crate::sampling::backflow::sample(data, state, rng).map(|_| ())
             } else if use_fsz {
                 if all_complex {
@@ -843,28 +885,58 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             });
             clear_phys_quantity(state);
             timer.start(4);
-            with_physcal_green_sample(sample, || {
-                accumulate_observables(
-                    data,
-                    state,
-                    all_complex,
-                    use_fsz,
-                    timer,
+            if data.modpara.grand_canonical {
+                collective_result(
+                    crate::gc::measure(data, state, reducer),
                     reducer,
-                    &mut repair,
-                );
-            });
+                    "GC measurement",
+                )?;
+            } else {
+                with_physcal_green_sample(sample, || {
+                    accumulate_observables(
+                        data,
+                        state,
+                        all_complex,
+                        use_fsz,
+                        timer,
+                        reducer,
+                        &mut repair,
+                    );
+                });
+            }
             timer.stop(4);
             timer.start(21);
+            let fsz_lanczos = use_fsz && data.modpara.lanczos_mode == 1;
+            if fsz_lanczos {
+                state
+                    .phys_quantities
+                    .as_mut()
+                    .expect("PhysCal state")
+                    .fsz_lanczos
+                    .finish(reducer)?;
+            }
             reduce_accumulators(state, reducer, all_complex);
             weight_average_we(state);
-            average_physcal_rank_contributions(state, reducer);
+            if data.modpara.lanczos_guide_eps > 0.0 || fsz_lanczos {
+                // Guide weights and FSZ rejections can leave ranks with unequal
+                // weights. C average.c divides the reduced sums by global Wc.
+                normalize_physcal_green(state, use_fsz, all_complex);
+            } else if !data.modpara.grand_canonical {
+                average_physcal_rank_contributions(state, reducer);
+            }
             reduce_counter(state, reducer);
             timer.stop(21);
             // C `CheckPowerLanczosSupport(comm_parent)`, the last step of
             // `WeightAverageWorkSpace` (develop average.c:420), before the bin's output (#743).
             if data.modpara.lanczos_mode > 0 {
                 check_lanczos_support(data, state, sample, output_dir, reducer)?;
+            }
+            if let Some(guide) = state
+                .phys_quantities
+                .as_mut()
+                .and_then(|phys| phys.guide.as_mut())
+            {
+                guide.reduce(reducer)?;
             }
             timer.start(22);
             let output_error = if reducer.is_output_root() {
@@ -1011,8 +1083,24 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
         return Err(sample_error
             .unwrap_or_else(|| "power-Lanczos support sample failure on another rank".into()));
     }
-    // `NLanczosStep == 2` compares the third anchor; validation admits only step 1.
     let third_anchor = data.modpara.lanczos_step == 2;
+    if third_anchor {
+        // Every rank has the same reduced Etot and Wc. Only now can the
+        // sample powers be shifted, before reducing the 4x4 moment matrix.
+        let local = crate::lanczos::second::moments(
+            &phys.lanczos2_samples,
+            state.energy.etot.re,
+            !state.all_complex,
+        );
+        let mut moment = collective_result(local, reducer, "Lanczos2 shifted moments")?;
+        reducer.allreduce_sum_c64(&mut moment);
+        let wc = state.energy.wc.re;
+        if !wc.is_finite() || wc <= 0.0 {
+            return Err("Lanczos2 requires a positive total weight".into());
+        }
+        let inverse = 1.0 / wc;
+        phys.lanczos2_moment = moment.map(|z| z * inverse);
+    }
     audit_support_rows(
         &phys.lanczos_support,
         third_anchor,
@@ -1261,7 +1349,9 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.start(3);
         // 2. Sampler.
         let sample_result: Result<crate::sampling::SampleStats, String> =
-            if use_fsz && data.backflow.is_some() {
+            if data.modpara.grand_canonical {
+                crate::gc::sample(data, state, rng)
+            } else if use_fsz && data.backflow.is_some() {
                 crate::sampling::backflow::sample(data, state, rng)
             } else if use_fsz {
                 if all_complex {
@@ -1310,16 +1400,24 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.start(24);
         clear_phys_quantity(state);
         timer.stop(24);
-        // Optimization: C initializes the sampler repair only in VMCPhysCal.
-        accumulate_observables(
-            data,
-            state,
-            all_complex,
-            use_fsz,
-            timer,
-            reducer,
-            &mut crate::sampling::repair::SamplerRepair::disabled(),
-        );
+        if data.modpara.grand_canonical {
+            collective_result(
+                crate::gc::measure(data, state, reducer),
+                reducer,
+                "GC measurement",
+            )?;
+        } else {
+            // Optimization: C initializes the sampler repair only in VMCPhysCal.
+            accumulate_observables(
+                data,
+                state,
+                all_complex,
+                use_fsz,
+                timer,
+                reducer,
+                &mut crate::sampling::repair::SamplerRepair::disabled(),
+            );
+        }
 
         timer.stop(4);
         timer.start(21);
@@ -1838,6 +1936,9 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
         state.energy.sztot2,
     ];
     reducer.allreduce_sum_c64(&mut energy);
+    if !state.gc.samples.is_empty() {
+        crate::gc::reduce(state, reducer, energy[0].re);
+    }
     [
         &mut state.energy.wc,
         &mut state.energy.etot,
@@ -2155,12 +2256,18 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let n_vmc_sample = data.modpara.nvmc_sample.max(0) as usize;
     let n_proj = data.projection_layout().n_proj;
     let sr_opt_size = state.sr_opt.sr_opt_size;
+    let eps = data.modpara.lanczos_guide_eps;
+    let mut guide = (eps > 0.0).then(crate::lanczos::guide::GuideStats::default);
+    let fsz_lanczos = use_fsz && data.modpara.vmc_calc_mode == 1 && data.modpara.lanczos_mode == 1;
+    let mut accounting = crate::state::FszLanczos::default();
+    let rank = reducer.rank();
     // C setmemory.c:428: SROptO storage exists iff NSRCG == 1 || NStoreO != 0.
     // NSRCG >= 2 with NStore == 0 is rejected by validation (undefined in C).
     let use_store = data.modpara.nstore_o != 0 || data.modpara.nsrcg == 1;
     // develop vmccal.c:1008-1014 clears the support rows of the bin (#743).
     if let Some(phys) = state.phys_quantities.as_mut() {
         phys.lanczos_support.clear();
+        phys.lanczos2_samples.clear();
         if data.modpara.lanczos_mode > 0 {
             phys.lanczos_support.resize(
                 n_vmc_sample,
@@ -2210,6 +2317,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     } else {
         0
     };
+    // One pair can legitimately occupy site zero with both spins. Only
+    // multiple pairs at that site would violate the Pauli principle.
+    let skip_zero_placeholder = n_elec != 1 && data.backflow.is_none();
     let mut calculate_samples = || {
         // C INFO of a failed measurement refactor, per slot of the chunk (-1 when the batched
         // stage reports the failure).
@@ -2223,7 +2333,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start_diag(940, diag);
                     timer.start_diag(942, diag);
                     let ele_idx = state.electron_config.ele_idx_slice(sample);
-                    if (data.backflow.is_none() && ele_idx.iter().all(|&v| v == 0))
+                    if (skip_zero_placeholder && ele_idx.iter().all(|&v| v == 0))
                         || ele_idx.iter().all(|&v| v < 0)
                     {
                         batch.status[slot] = SlotStatus::Skipped;
@@ -2251,7 +2361,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start_diag(940, diag);
                     timer.start_diag(942, diag);
                     let ele_idx = state.electron_config.ele_idx_slice(sample);
-                    if (data.backflow.is_none() && ele_idx.iter().all(|&v| v == 0))
+                    if (skip_zero_placeholder && ele_idx.iter().all(|&v| v == 0))
                         || ele_idx.iter().all(|&v| v < 0)
                     {
                         batch.status[slot] = SlotStatus::Skipped;
@@ -2349,6 +2459,12 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
             }
             // ---- stage B: per-sample consumers, in sample order -------------------------------
             for (slot, &sample) in chunk.iter().enumerate() {
+                if let Some(stats) = &mut guide {
+                    stats.samples += 1.0;
+                    if batch.status[slot] != SlotStatus::Ready {
+                        stats.skipped += 1.0;
+                    }
+                }
                 if batch.status[slot] != SlotStatus::Ready {
                     // develop vmccal.c:428-432: a failed refactor skips the sample.
                     if batch.status[slot] == SlotStatus::Failed {
@@ -2437,6 +2553,10 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 };
                 timer.stop_diag(944, diag);
                 timer.stop_diag(940, diag);
+                if fsz_lanczos && data.backflow.is_some() && !ip.is_finite() {
+                    // VMC_BF_MainCal_fsz skips this before even the energy check.
+                    continue;
+                }
                 // develop vmccal.c:445-447: the drift of the saved weight.
                 if repair.logging() {
                     let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
@@ -2445,7 +2565,11 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 }
                 timer.start_diag(940, diag);
                 timer.start_diag(945, diag);
-                if data.backflow.is_none() && ip.norm() < 1.0e-100 {
+                if !fsz_lanczos
+                    && guide.is_none()
+                    && data.backflow.is_none()
+                    && ip.norm() < 1.0e-100
+                {
                     // Rust's (Julia's) skip of a vanishing amplitude has no C branch; C goes on
                     // to the energy. It is recorded as C's energy skip (outcome 2).
                     repair.measure_finish(
@@ -2458,7 +2582,22 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.stop_diag(940, diag);
                     continue;
                 }
-                let w = if data.modpara.reweight == 1 {
+                let w = if let Some(stats) = &mut guide {
+                    let sums = crate::lanczos::guide::sums(
+                        data,
+                        &state.slater_matrix.pf_m_real,
+                        0..n_qp_full,
+                    );
+                    let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
+                    stats
+                        .weight(
+                            sums,
+                            eps,
+                            x,
+                            state.electron_config.sampled_log_weight[sample],
+                        )
+                        .unwrap_or(0.0)
+                } else if data.modpara.reweight == 1 {
                     let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
                     (2.0 * (ip.norm().ln() + x) - state.electron_config.sampled_log_weight[sample])
                         .exp()
@@ -2467,7 +2606,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 };
                 timer.stop_diag(945, diag);
                 timer.stop_diag(940, diag);
-                if !w.is_finite() {
+                if !w.is_finite() || (guide.is_some() && w == 0.0) {
                     continue;
                 }
                 timer.start(41);
@@ -2496,6 +2635,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.stop(41);
                 // Julia rejects the sum, including overflow of otherwise finite parts.
                 if !(e.re + e.im).is_finite() {
+                    if let Some(stats) = &mut guide {
+                        stats.skipped += 1.0;
+                    }
                     repair.measure_finish(
                         sample,
                         w,
@@ -2505,8 +2647,32 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     continue;
                 }
                 // The Lanczos path evaluates H on each moved configuration.
-                // General-orbital/FSZ configurations remain gated.
-                let second_moment = if data.modpara.lanczos_mode > 0 && !use_fsz {
+                let second_moment = if fsz_lanczos {
+                    // Check the entire local vector before committing even the
+                    // ordinary energy, weight, Green functions or support row.
+                    let context = crate::observables::NodalContext {
+                        data,
+                        state,
+                        ele_idx,
+                        ele_cfg: &ele_cfg,
+                        ele_num: &ele_num,
+                        ele_proj_cnt: &ele_proj_cnt,
+                        ip,
+                    };
+                    let mode = match (all_complex, data.backflow.is_some()) {
+                        (true, false) => fsz_lanczos::Mode::Complex,
+                        (true, true) => fsz_lanczos::Mode::BackflowComplex,
+                        (false, false) => fsz_lanczos::Mode::Real,
+                        (false, true) => fsz_lanczos::Mode::BackflowReal,
+                    };
+                    let h2 =
+                        accounting.check(sample, rank, mode, ip, e, || context.fsz_h2(e, &ele_spn));
+                    match h2 {
+                        Some(value) => Some(value),
+                        None if accounting.fatal.is_some() => return,
+                        None => continue,
+                    }
+                } else if data.modpara.lanczos_mode > 0 && !use_fsz {
                     let h2 = crate::observables::calculate_lanczos_h2_transfer(
                         e,
                         ip,
@@ -2521,7 +2687,15 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     if data.backflow.is_some() && !h2.is_finite() {
                         continue;
                     }
-                    Some(h2)
+                    // C vmccal.c checks the guided LSLQ after measuring
+                    // the ordinary energy and Green functions. Only omit
+                    // this sample's QQQQ and support row on failure.
+                    if let Some(stats) = guide.as_mut().filter(|_| !h2.re.is_finite()) {
+                        stats.skipped += 1.0;
+                        None
+                    } else {
+                        Some(h2)
+                    }
                 } else {
                     None
                 };
@@ -2542,18 +2716,30 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 state.energy.sztot2 += Complex64::new(w * sz * sz, 0.0);
 
                 if let Some(h2) = second_moment {
+                    let step2 = data.modpara.lanczos_step == 2;
+                    let mut power = [Complex64::ONE, e, h2, Complex64::ZERO];
+                    if step2 {
+                        power[3] = crate::observables::NodalContext {
+                            data,
+                            state,
+                            ele_idx,
+                            ele_cfg: &ele_cfg,
+                            ele_num: &ele_num,
+                            ele_proj_cnt: &ele_proj_cnt,
+                            ip,
+                        }
+                        .third_power(e, h2);
+                    }
                     if let Some(phys) = state.phys_quantities.as_mut() {
-                        // develop vmccal.c:92-115, :631-:636: the audit row of the
-                        // first-step powers `lslq[0]`, `lslq[1]`, `lslq[3]` = 1, h1, h2
-                        // (real mode passes the real values), before the moments.
+                        let width = if step2 { 4 } else { 3 };
                         let row = if all_complex {
                             crate::lanczos::support::record_support_sample_complex(
-                                &[Complex64::new(1.0, 0.0), e, h2],
+                                &power[..width],
                                 w,
                             )
                         } else {
                             crate::lanczos::support::record_support_sample_real(
-                                &[1.0, e.re, h2.re],
+                                &power.map(|z| z.re)[..width],
                                 w,
                             )
                         };
@@ -2563,13 +2749,21 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                                 phys.lanczos_support_error.get_or_insert((sample, error));
                             }
                         }
-                        let _ = crate::lanczos::accumulate_lanczos_qqqq(
-                            &mut phys.phys_lanczos_qqqq,
-                            w,
-                            e,
-                            h2,
-                            all_complex,
-                        );
+                        if step2 {
+                            phys.lanczos2_samples.push((power, w));
+                        } else {
+                            let _ = crate::lanczos::accumulate_lanczos_qqqq(
+                                &mut phys.phys_lanczos_qqqq,
+                                w,
+                                if fsz_lanczos && !all_complex {
+                                    Complex64::from(e.re)
+                                } else {
+                                    e
+                                },
+                                h2,
+                                all_complex,
+                            );
+                        }
                     }
                 }
 
@@ -2819,8 +3013,14 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         calculate_samples();
     }
     state.measurement_batch = batch;
+    if let Some(phys) = &mut state.phys_quantities {
+        phys.guide = guide;
+        phys.fsz_lanczos = accounting;
+    }
     observe_physcal_green(data, state, use_fsz);
-    normalize_physcal_green(state, use_fsz, all_complex);
+    if eps == 0.0 && !fsz_lanczos {
+        normalize_physcal_green(state, use_fsz, all_complex);
+    }
     // C finalizes the stored OO only for NVMCCalMode==0 (`vmccal.c:318`).
     if use_store && data.modpara.vmc_calc_mode == 0 {
         timer.start(45);
@@ -2873,7 +3073,7 @@ fn swap_batch_tables(
 /// Rebuild the saved-walker Pfaffian using the mode selected by C's
 /// `AllComplexFlag`. Real-FSZ must refresh its real shadows before the shared
 /// observable kernels consume them.
-fn refresh_fsz_observation_matrix(
+pub(crate) fn refresh_fsz_observation_matrix(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
     all_complex: bool,

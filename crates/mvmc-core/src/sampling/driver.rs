@@ -99,6 +99,11 @@ pub fn sampling_log_ip_real<R: Reducer + ?Sized>(
     reducer: &R,
 ) -> f64 {
     let range = reducer.sampling_qp_range(pf.len());
+    if data.modpara.lanczos_guide_eps > 0.0 {
+        let mut sums = crate::lanczos::guide::sums(data, pf, range);
+        reducer.sampling_sum_f64(&mut sums);
+        return crate::lanczos::guide::log_guide(sums, data.modpara.lanczos_guide_eps);
+    }
     let mut ip = [calculate_ip_real(pf, range.start, range.end, data)];
     reducer.sampling_sum_f64(&mut ip);
     // C qp_real.c returns clog(ip) from a double function: retain its real
@@ -256,6 +261,13 @@ pub fn vmc_make_sample_real_engine<
     let qp_start = shape.qp_range.start;
     let qp_end = shape.qp_range.end;
     let n_vmc_sample = shape.n_vmc_sample;
+    let guided = data.modpara.lanczos_guide_eps > 0.0;
+    if guided {
+        state
+            .electron_config
+            .sampled_log_weight
+            .resize(n_vmc_sample, 0.0);
+    }
     let n_ex_path = data.modpara.nex_update_path;
     let i_flg_general = data.i_flg_orbital_general;
     let two_sz = data.modpara.two_sz;
@@ -510,9 +522,14 @@ pub fn vmc_make_sample_real_engine<
                     .ele_proj_cnt_slice_mut(sample)
                     .copy_from_slice(&tmp_ele_proj_cnt);
                 // C saveEleConfig (develop vmcmake.c:571-572), for the measurement drift.
-                if repair.logging() {
+                if guided || repair.logging() {
                     let x = crate::sampling::projection::log_proj_val(&tmp_ele_proj_cnt, data);
-                    repair.save_log_weight(sample, 2.0 * (x + log_ip_old));
+                    let log_weight = 2.0 * (x + log_ip_old);
+                    if guided {
+                        state.electron_config.sampled_log_weight[sample] = log_weight;
+                    } else {
+                        repair.save_log_weight(sample, log_weight);
+                    }
                 }
                 saved += 1;
             }

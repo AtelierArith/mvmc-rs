@@ -542,8 +542,12 @@ impl NodalContext<'_> {
         if rsi == rsj || self.ele_num[rsj] == 0 || self.ele_num[rsi] == 1 {
             return None;
         }
-        let g = self.check_gf1(ri, rj, s);
-        (g <= NODAL_THRESHOLD).then(|| self.cal_hca2(ri, rj, s))
+        // C v1.5.0 also uses the direct contraction for step two with
+        // projection. A nonzero sum can hide a singular moved component.
+        let projected =
+            self.data.modpara.lanczos_step == 2 && self.state.slater_matrix.pf_m.len() > 1;
+        (projected || self.check_gf1(ri, rj, s) <= NODAL_THRESHOLD)
+            .then(|| self.cal_hca2(ri, rj, s))
     }
 
     /// C `calHCACA`'s dispatch with the same convention as [`Self::nodal_hca`].

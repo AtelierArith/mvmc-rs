@@ -181,3 +181,67 @@ fn c_fields(text: &str) -> impl Iterator<Item = &str> {
     text.split([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
         .filter(|field| !field.is_empty())
 }
+
+/// GCAntiReadHeader and GCAntiReadOrbitals add uniqueness checks and assign
+/// flags by printed index. AP+P still uses the ordinary General reader.
+pub(crate) fn parse_gc_anti(
+    path: &Path,
+    nsite: i64,
+    antiperiodic: bool,
+) -> io::Result<OrbitalSection> {
+    let content = read_def_file(path)?;
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    if !(1..=23170).contains(&nsite) || content.lines().any(|line| line.len() >= 4095) {
+        // The square of 2*Nsite must fit in a C int.
+        return Err(invalid("GC anti-parallel lattice or input line too large"));
+    }
+    let mut section = parse_orbital_content(&content, nsite, OrbitalKind::AntiParallel)?;
+    let mut lines = content.lines();
+    if lines
+        .by_ref()
+        .skip(1)
+        .take(2)
+        .any(|line| c_fields(line).count() != 2)
+        || !matches!(section.complex_type, 0 | 1)
+        || section.n_orbital_idx > i64::from(i32::MAX) / 2
+    {
+        return Err(invalid("invalid GC anti-parallel orbital header"));
+    }
+    let mut lines = lines.skip(2);
+    let mut seen = vec![false; section.terms.len()];
+    for term in &mut section.terms {
+        let width = c_fields(lines.next().unwrap()).count();
+        if !matches!(width, 3 | 4) || (antiperiodic && (width != 4 || !matches!(term.sign, -1 | 1)))
+        {
+            return Err(invalid(
+                "invalid GC anti-parallel pair columns or boundary sign",
+            ));
+        }
+        if !antiperiodic {
+            term.sign = 1;
+        }
+        if std::mem::replace(&mut seen[(term.site1 * nsite + term.site2) as usize], true) {
+            return Err(invalid("duplicate GC anti-parallel orbital pair"));
+        }
+    }
+    section.opt_flags.clear();
+    for _ in 0..section.n_orbital_idx {
+        let mut fields = c_fields(
+            lines
+                .next()
+                .ok_or_else(|| invalid("missing GC orbital flag row"))?,
+        );
+        let mut integer = || fields.next().and_then(|v| v.parse::<i64>().ok());
+        let (Some(index), Some(flag)) = (integer(), integer()) else {
+            return Err(invalid("malformed GC orbital flag row"));
+        };
+        if fields.next().is_some()
+            || !(0..section.n_orbital_idx).contains(&index)
+            || !matches!(flag, 0 | 1)
+            || section.opt_flags.insert(index, flag).is_some()
+        {
+            return Err(invalid("invalid or duplicate GC orbital flag"));
+        }
+    }
+    Ok(section)
+}

@@ -24,7 +24,7 @@ fn check(kind: &str, spin: &str, mode: &str) {
         .arg(&output)
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1");
-    if mode == "phys" {
+    if mode != "opt" {
         command.arg("--physcal-trace").arg(&trace);
     }
     let result = command.output().unwrap();
@@ -33,7 +33,7 @@ fn check(kind: &str, spin: &str, mode: &str) {
         "{tag}: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    if mode == "phys" {
+    if mode != "opt" {
         c_sampler_state::check_samples(&trace, &expected.join("state.txt"));
     }
     let time = fs::read_to_string(output.join("zvo_time_001.dat")).unwrap();
@@ -62,12 +62,19 @@ fn check(kind: &str, spin: &str, mode: &str) {
     };
     // Same four-particle Pfaffian ratios and 64-sample accumulation as #805.
     compare("zvo_out_001.dat", 1e-13, 1e-12);
-    if mode == "phys" {
+    if mode != "opt" {
         compare("zvo_cisajs_001.dat", 1e-13, 1e-12);
         compare("zvo_cisajscktalt_001.dat", 1e-13, 1e-12);
     } else {
         // One SR solve with 1% diagonal shift and orbital normalization.
         compare("zqp_opt.dat", 1e-12, 1e-11);
+    }
+    if mode == "ls" {
+        // First-step moments on the same chain. The generalized roots
+        // propagate the accumulated roundoff in the four local products.
+        for part in ["support", "qqqq", "out"] {
+            compare(&format!("zvo_ls_{part}_001.dat"), 1e-12, 1e-11);
+        }
     }
     fs::remove_dir_all(work).unwrap();
 }
@@ -110,4 +117,24 @@ fn complex_fixed_opt_matches_c() {
 #[test]
 fn complex_fixed_phys_matches_c() {
     check("complex", "fixed", "phys");
+}
+
+#[test]
+fn real_fixed_lanczos_matches_c() {
+    check("real", "fixed", "ls");
+}
+
+#[test]
+fn real_free_lanczos_matches_c() {
+    check("real", "free", "ls");
+}
+
+#[test]
+fn complex_fixed_lanczos_matches_c() {
+    check("complex", "fixed", "ls");
+}
+
+#[test]
+fn complex_free_lanczos_matches_c() {
+    check("complex", "free", "ls");
 }

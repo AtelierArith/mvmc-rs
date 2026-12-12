@@ -56,6 +56,8 @@ TransSym qptransidx.def
 | `OutputDir` | namelist を基準とする出力先。絶対パスも可。空白は不可。`--out-dir` を優先 | `output` | `output` |
 | `NVMCCalMode` | 0: 最適化、1: 物理量(CLI では `--physcal` と一致している必要があります。[8.1](08-running.md#計算の選択)) | 0 | 0 |
 | `NLanczosMode` | 0 なし、1 エネルギー、2 エネルギー + グリーン関数(PhysCal のみ) | 0 | 0 |
+| `NLanczosStep` | 1 は従来の 1 段、2 は電子系または純スピン系の 2 段法。2 は PhysCal の `NLanczosMode=1` 専用 | 1 | 1 |
+| `DLanczosGuideEps` | 正の値で節近傍のガイド分布を指定。実数の通常軌道、1 段、モード 1 のみ | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | 出力ファイルの番号付け。PhysCal のサンプル数 | 0, 1 | 0, 1 |
 | `Nsite` | サイト数 | 16 | 16 |
 | `Nelectron` または `Ne` | 電子対の数。1 以上が必要です。 | 8 | 8 |
@@ -144,9 +146,9 @@ BF bf.def
 BFRange rangebf.def
 ```
 
-`NLocalSpin=0`、`NSPGaussLeg=1`、`NExUpdatePath=0` または `1` を使います。RBM と OptTrans は無効にしてください。`BFRange` では各サイトに自分自身と相互に結ばれた近傍を指定します。反周期境界（`NMPTrans < 0`）では第 4 列に境界位相（+1 または −1）が必要です。
+`NLocalSpin=0`、`NSPGaussLeg=1`、`NExUpdatePath=0` または `1` を使います。RBM を無効にしてください。通常軌道では OptTrans も無効にします。`BFRange` では各サイトに自分自身と相互に結ばれた近傍を指定します。反周期境界（`NMPTrans < 0`）では第 4 列に境界位相（+1 または −1）が必要です。
 
-一般軌道では `NExUpdatePath=0`、`reweight=0`、`NLanczosMode=0` が必要です。スピンを変える演算子には `2Sz=-1` を指定します。
+一般軌道では `NExUpdatePath=0` と `reweight=0` が必要です。対角項と移動項のみの PhysCal で第 1 段 Lanczos が使えます。`NLanczosMode=0` なら OptTrans を 1 成分指定できます。スピンを変える演算子には `2Sz=-1` を指定します。
 
 通常軌道の最適化と通常の PhysCal では `NLanczosMode=0` を使います。PhysCal（`NVMCCalMode=1`）では、ハミルトニアンが対角項とスピンを保存する `Trans` のみで構成される場合に `NLanczosMode=1` も選べます。この場合は `PairHop`、`Exchange`、`InterAll`、`NBodyInterAll`、`NBodyG` を指定しないでください。
 
@@ -217,8 +219,8 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 | 条件 | 結果 |
 |-----------|--------|
-| 一般(FSZ)軌道での `NLanczosMode > 0` | 拒否 |
-| スピンを変える `Trans` 行がある場合の `NLanczosMode > 0` | 拒否 |
+| 一般(FSZ)軌道での `NLanczosMode > 0` | モード 1 の第 1 段のみ。更新経路 0、対角項・移動項のみ。OptTrans、RBM、再重み付け不可 |
+| スピンを変える `Trans` 行がある場合の `NLanczosMode > 0` | 一般軌道が必要 |
 | `TwoBodyGEx` がなく `OneBodyG` のエントリが重複している場合の `NLanczosMode = 2` | 拒否 |
 
 ### グループ実行(`validate_grouped_runtime`, `crates/mvmc-core/src/validation.rs:23-44`。`NSplitSize > 1` のとき適用)
@@ -242,7 +244,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 ### C プログラムの動作のうち Rust が提供しないもの
 
-BackFlow と FSZ Lanczos、`NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
+BackFlow と `NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
 
 `SpinJastrow`、グループ CG を拒否する C ソース上の根拠は [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)に記録しています。
 
@@ -328,3 +330,9 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
   `J''`、`J0''`..`J2''`)、pyrochlore の `t'`、`t''`、`V'`、`V''`、`J'`(スピン模型では `J'`、`J''`)。
 * `ntransMax` が遍歴電子の局所項の `Gamma_y` 項を数えていません(1 サイト 6 項に対し 4 項)。C はヒープをあふれさせます(`Gamma` と `Gamma_y` を
   指定した pyrochlore は SIGSEGV で終了)。Rust 版は固定の上限を必要としません。
+
+## 大正準集団の計算 (1.5.0)
+
+`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、`NLanczosMode=0` を指定してください。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight、常駐 GPU は併用できません。
+
+`AnomalousG` の行は `type i s j t` です。1 は指定順の対生成、0 は対消滅です。`AnomalousTerm` には係数の実部と虚部を続けます。入力例は [反平行軌道](../../../tests/fixtures/gc_811/ap/namelist.def) を参照してください。

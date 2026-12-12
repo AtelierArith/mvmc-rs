@@ -1,11 +1,8 @@
-//! Support audit of the first Lanczos step (#743).
+//! Support audit of the first and second Lanczos steps (#743, #809).
 //!
-//! C reference: `extern/mVMC-develop/src/mVMC/physcal_lanczos2.c` at `98478590`
-//! (issp-center-dev/mVMC#136): `RecordPowerLanczosSupportSample{Real,Complex}`,
-//! `AnalyzePowerLanczosSupport`, `PowerLanczosSupportStatusName` and the `quality` label
-//! of `WritePowerLanczosSupportDiagnostic`. mVMC 1.4.0 has no counterpart;
-//! `docs/PROJECT_DECISIONS.md`, "Second C reference for the first Lanczos step",
-//! records why Rust follows `develop` here.
+//! C mVMC 1.5.0 `physcal_lanczos2.c:61-402` provides the same recording,
+//! analysis and diagnostic format for both steps. Step two additionally
+//! requires the third-power anchor and its block error.
 //!
 //! The Lanczos estimate splits `<psi|A B|psi>` into a bra and a ket part. Both splits
 //! agree only if the omitted configurations do not contribute; for a state with nodes
@@ -675,6 +672,55 @@ mod tests {
         (0..n)
             .map(|i| record_support_sample_real(&power(i), 1.0).expect("finite sample"))
             .collect()
+    }
+
+    #[test]
+    fn second_step_checks_complex_third_anchor_even_when_second_moments_match() {
+        // F1=i, F2=1, F3=i gives M02=M11=1 but M03=i and M12=-i.
+        let power = [1.0.into(), Complex64::i(), 1.0.into(), Complex64::i()];
+        let sample = record_support_sample_complex(&power, 2.0).unwrap();
+        let rows = [sample; 32];
+        assert_eq!(analyze_support(&rows, false).status, SupportStatus::Pass);
+        let d = analyze_support(&rows, true);
+        assert_eq!(d.status, SupportStatus::Mismatch);
+        let text = format_support_diagnostic(2, SupportMode::Experimental, &d);
+        assert!(text.starts_with("# mVMC power_lanczos_support v1 step=2 mode=experimental result=mismatch quality=biased-diagnostic-only "));
+        let row: Vec<f64> = text
+            .lines()
+            .nth(2)
+            .unwrap()
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        // Only powers of two enter these means and the 256-epsilon score floor.
+        let expected = [
+            0.0,
+            1.0,
+            0.0,
+            -1.0,
+            0.0,
+            2.0,
+            2.0,
+            0.0,
+            2.0 / (256.0 * f64::EPSILON),
+        ];
+        crate::numerical_comparison::assert_values_close(
+            row[13..].iter().copied(),
+            expected,
+            1e-15,
+            1e-15,
+            "step two diagnostic columns",
+        );
+    }
+
+    #[test]
+    fn unresolved_third_anchor_is_inconclusive_only_for_step_two() {
+        let rows = rows_real(32, |i| vec![1.0, 0.0, 0.0, if i < 16 { 2.0 } else { -1.0 }]);
+        assert_eq!(analyze_support(&rows, false).status, SupportStatus::Pass);
+        let d = analyze_support(&rows, true);
+        assert_eq!(d.status, SupportStatus::Inconclusive);
+        assert_close(d.relative_difference3, 1.0, 1e-15, 0.0, "third anchor");
+        assert!(d.score3 < SUPPORT_SCORE_TOLERANCE);
     }
 
     #[test]

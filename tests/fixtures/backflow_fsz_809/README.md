@@ -60,3 +60,11 @@ for kind in real complex; do
   done
 done
 ```
+
+## First-step Lanczos
+
+For each of the four PhysCal inputs, repeat the unmodified C invocation
+above with `namelist_${tag}_ls.def` and the same initial parameters.
+Only NLanczosMode changes to 1. Copy the three `output/zvo_ls_*` files
+into the corresponding expected directory, removing trailing whitespace.
+The ordinary energy, Green functions and saved trajectory are unchanged.

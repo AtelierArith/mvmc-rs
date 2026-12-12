@@ -25,7 +25,7 @@ pub fn validate_modpara_params(p: &ModParaParameters) -> ValidationResult {
         (p.nelec < 0, "NElec must be non-negative"),
         (p.nlocspin < 0, "NLocSpin must be non-negative"),
         (
-            p.ncond != -1 && p.ncond < 0,
+            !p.grand_canonical && p.ncond != -1 && p.ncond < 0,
             "NCond must be non-negative or -1",
         ),
     ] {
@@ -33,7 +33,7 @@ pub fn validate_modpara_params(p: &ModParaParameters) -> ValidationResult {
             errors.push(message.to_owned());
         }
     }
-    if p.ncond != -1 {
+    if !p.grand_canonical && p.ncond != -1 {
         let total = i128::from(p.nlocspin) + i128::from(p.ncond);
         if p.ncond >= 0 && total % 2 != 0 {
             errors.push("NLocalSpin + NCond must be even".into());

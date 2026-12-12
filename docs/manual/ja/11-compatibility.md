@@ -32,7 +32,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | MPIの検出 | `JULIA_MVMC_MPI=1` とランチャーの変数 | ランチャーの変数のみ(`LaunchContext::from_env`)。`JULIA_MVMC_MPI` はテストのヘルパーにのみ現れます |
 | デバッグダンプ | `MVMC_DEBUG_*` | 未実装 |
 | タイマー出力 | `MVMC_C_TIMER=1` | 同じ変数、同じファイル `zvo_CalcTimer.dat`、加えて `MVMC_*_DIAG` 系列 |
-| 対応外・条件付き入力 | Julia と C の入力規約は異なります | SpinJastrow、FSZ Lanczos と、C で未定義のグループ化 CG を拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
+| 対応外・条件付き入力 | Julia と C の入力規約は異なります | SpinJastrow と、C で未定義のグループ化 CG を拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
 | 高水準ランナー | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `RunConfig` を伴う `run::run_para_opt_from_namelist`(同じ引数)。CLIはこれをラップします |
 | `1e-14` のスレーター振幅カットオフ | 従来のJuliaのテーブル構築で適用 | 適用**しません**(Cは宣言された値を読み込みます、`slater_update.rs:46`) |
 | 最適化中の出力名 | `zvo_out.dat`, `zvo_var.dat` | 同じ(Cとは異なります、[9.1](09-output-files.md#91-ステップごとのエネルギー-zvo_outdat-opt-と-zvo_out_nnndat-phys)) |
@@ -57,9 +57,9 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 7 | `modpara.def` のパーサーの既定値 | `SetDefaultValuesModPara` | `ModParaParameters::default`([7.2](07-input-files.md#72-modparadef)) |
 | 8 | `NMPTrans = 0` | リーダーでは拒否されない(既定値0で `NQPFix = 0` となる、`readdef.c:1016`) | 拒否 |
 | 9 | `NSROptItrSmp > NSROptItrStep` | 行が書き出されないまま残る | 拒否 |
-| 10 | Lanczos法 | Cがサポートする任意の軌道/項の組(`InterAll` を含む) | FSZなし(Cも拒否)、スピンを変える `Trans` なし。スピン保存 `InterAll` はサポート。`NSplitSize>1` はCと同様にサポート。$\alpha$ が失敗すると `NaN` を書き出す |
+| 10 | Lanczos法 | Cがサポートする任意の軌道/項の組(`InterAll` を含む) | FSZ は対角項と移動項での第 1 段のエネルギーに対応。スピン保存 `InterAll` はサポート。`NSplitSize>1` はCと同様にサポート。$\alpha$ が失敗すると `NaN` を書き出す |
 | 11 | 最適化における `TwoBodyGEx` | 読み込まれ、オプティマイザでは無視される | 読み込まれ無視される(`validate_para_opt` は PhysCal と同様に受理) |
-| 12 | [BackFlow](../../BACKFLOW.md) (`BF`, `BFRange`) | C 1.4.0 では無効、1.5.0 で利用可能 | 通常軌道で CPU 版の最適化と PhysCal に対応。PhysCal の `NLanczosMode=1` は対角項とスピン保存の `Trans` に限定し、N 体項は使えません。 |
+| 12 | [BackFlow](../../BACKFLOW.md) (`BF`, `BFRange`) | C 1.4.0 では無効、1.5.0 で利用可能 | 通常軌道と一般軌道で CPU 版の最適化と PhysCal に対応。PhysCal の `NLanczosMode=1` は対角項とスピン保存の `Trans` に限定し、N 体項は使えません。 |
 | 13 | `NSRCG`、`useDiagScale`、`RescaleSmat`、`NSRCGFallback`、`NSRCGAbortOnFail` | 1.4.0: `NSRCG 2` は `NSRCG 1` の DiagScale CG。その他の非ゼロ値は通常の CG で、`NSRCG=1` 以外では `NStore=0` のストレージが未定義。`RescaleSmat` には `NSRCG 1` が必要 | 同じ正規化、remark、エラー([5.4](05-theory-sr.md#54-共役勾配法ソルバーnsrcg--1))。未定義のストレージは拒否。常駐GPUは実数 Opt でこれらすべてに対応(複素数と FSZ の常駐 Opt は直接法 SR のみ) |
 | 14 | `exp`, `cosh`, `hypot`, `sin/cos` | libm / C99の複素数 | Julia互換の移植(最下位ビットの差が生じうる) |
 | 15 | ローカルエネルギーと `NProj` の和におけるOpenMPのリダクション順序 | スレッド依存 | 固定された逐次順序 |

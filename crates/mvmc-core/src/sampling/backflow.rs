@@ -169,10 +169,7 @@ pub(crate) fn sample(
             let delta = log_proj_ratio(pp, &proj, data);
             // BFLogAcceptance consumes a draw even for a node.
             let u = trace::draw_real2(rng);
-            if !delta.is_finite() || !(new.is_finite() || new == f64::NEG_INFINITY) {
-                return Err("non-finite BackFlow proposal".into());
-            }
-            if new.is_finite() && u.ln() < (2.0 * (delta + (new - old))).min(0.0) {
+            if log_acceptance(delta, new, old, u)? {
                 // A nonzero projected sum can conceal a singular component.
                 // Only commit after all sector inverses have been prepared.
                 checked_overlap(pi, pn, ps).map_err(|err| {
@@ -215,4 +212,59 @@ pub(crate) fn sample(
         accepted,
         saved: shape.n_vmc_sample,
     })
+}
+
+// C v1.5.0 BFLogAcceptance uses long double. Keep the rounding residual of
+// the first addition when old nearly cancels the sum. Scaling by a power of
+// two leaves room for three finite values even near DBL_MAX.
+fn log_acceptance(projection: f64, new: f64, old: f64, u: f64) -> Result<bool, String> {
+    if !projection.is_finite()
+        || !old.is_finite()
+        || !(0.0..1.0).contains(&u)
+        || !(new.is_finite() || new == f64::NEG_INFINITY)
+    {
+        return Err("non-finite BackFlow proposal or invalid acceptance draw".into());
+    }
+    if new == f64::NEG_INFINITY {
+        return Ok(false);
+    }
+    if u == 0.0 {
+        return Ok(true);
+    }
+    let a = projection * 0.25;
+    let b = new * 0.25;
+    let sum = a + b;
+    let part = sum - a;
+    let residual = (a - (sum - part)) + (b - part);
+    Ok(u.ln() * 0.125 < (sum - old * 0.25) + residual)
+}
+
+#[test]
+fn backflow_log_acceptance_matches_c_boundaries() {
+    // Upstream test/backflow_acceptance_unit.c, v1.5.0.
+    let m = f64::MAX;
+    for (p, n, o, u, accept) in [
+        (0., 500., 0., 0.999, true),
+        (0., -500., 0., 0.001, false),
+        (0., -500., 0., 0., true),
+        (0., f64::NEG_INFINITY, 0., 0., false),
+        (0., 0., 0., 0.999, true),
+        (0., -0.5, 0., 0.1, true),
+        (0., -0.5, 0., 0.9, false),
+        (m, m, -m, 0.5, true),
+        (-m, -m, m, 0.5, false),
+    ] {
+        assert_eq!(log_acceptance(p, n, o, u), Ok(accept));
+    }
+    for (p, n, o, u) in [
+        (f64::NAN, 0., 0., 0.5),
+        (0., f64::NAN, 0., 0.5),
+        (0., f64::INFINITY, 0., 0.5),
+        (0., 0., f64::NEG_INFINITY, 0.5),
+        (0., 0., 0., f64::NAN),
+        (0., 0., 0., -0.1),
+        (0., 0., 0., 1.),
+    ] {
+        assert!(log_acceptance(p, n, o, u).is_err());
+    }
 }

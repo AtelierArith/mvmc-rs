@@ -251,3 +251,13 @@ SR は tenferro で実行し([第 12 章](12-accelerated-backends.md)、#775)、
 |------|-----------|---------|
 | `gpu/mvmc-gpu-cuda/results/cuda-gate.log` | `scripts/run_cuda_gate.sh`(パスは `MVMC_RS_CUDA_GATE_OUT` で変更可能)。このディレクトリはバージョン管理の対象外 | 常駐 GPU Opt/PhysCal とインターバルのテストのログ |
 | 指定した出力ディレクトリの `report.md`、`timings.json` とメタデータ | `scripts/benchmark_gpu.sh` | 常駐 Rust Opt/PhysCal と Julia GPU の時間([12.3](12-accelerated-backends.md#エンドツーエンドの-gpu-ベンチマーク)) |
+
+## 1.5.0 の Lanczos 診断
+
+`NLanczosStep=2` では `zvo_ls2_moment_NNN.dat` にモーメント、`zvo_ls2_out_NNN.dat` に一般化固有値問題の結果を書きます。電子系では `NExUpdatePath=0` とスピンを保存する移動項、純スピン系では `NExUpdatePath=2` と単一の射影成分での交換項に対応します。BackFlow、一般軌道、RBM、再重み付け、PairHop、InterAll、多体項との併用はできません。
+
+`DLanczosGuideEps>0` の場合は `zvo_nzguide_NNN.dat` に下限の適用回数と重みの統計を記録します。BackFlow、RBM、再重み付けとの併用はできません。
+
+## 大正準集団
+
+出力先の `zvo_gc.dat` に粒子数の平均、二乗平均、分散を順に出力します。PhysCal の `zvo_anomalousg_NNN.dat` は指定した 5 個の整数と相関の実部・虚部を記録します。

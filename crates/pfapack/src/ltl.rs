@@ -32,13 +32,13 @@ use crate::PivotIndex1Based;
 /// `extern/mVMC-1.4.0/src/pfapack/fortran/dskr2.f` (Julia's
 /// `A += (X*t1 - Y*t2)` grouping is intentionally not used).
 pub fn dsktf2(a: &mut SqMat<'_, f64>, pivots: &mut [PivotIndex1Based]) -> Result<(), usize> {
-    sktf2_generic::<f64, _>(a, pivots, |x| x.abs(), false, true)
+    sktf2_generic::<f64, _, false>(a, pivots, |x| x.abs(), false, true)
 }
 
 /// LTL decomposition for complex skew-symmetric matrices (`zsktf2`).
 pub fn zsktf2(a: &mut SqMat<'_, Complex64>, pivots: &mut [PivotIndex1Based]) -> Result<(), usize> {
     // IZAMAX uses |Re| + |Im|, the BLAS 1-norm. We mirror it exactly.
-    sktf2_generic::<Complex64, _>(a, pivots, |z| z.re.abs() + z.im.abs(), false, false)
+    sktf2_generic::<Complex64, _, false>(a, pivots, |z| z.re.abs() + z.im.abs(), false, false)
 }
 
 /// Complex LTL decomposition matching Julia's StructArray/@turbo production path.
@@ -46,7 +46,7 @@ pub fn zsktf2_turbo(
     a: &mut SqMat<'_, Complex64>,
     pivots: &mut [PivotIndex1Based],
 ) -> Result<(), usize> {
-    sktf2_generic::<Complex64, _>(a, pivots, |z| z.re.abs() + z.im.abs(), true, false)
+    sktf2_generic::<Complex64, _, false>(a, pivots, |z| z.re.abs() + z.im.abs(), true, false)
 }
 
 /// Complex LTL decomposition with C's standard complex division and ZSKR2
@@ -55,10 +55,23 @@ pub fn zsktf2_c_compat(
     a: &mut SqMat<'_, Complex64>,
     pivots: &mut [PivotIndex1Based],
 ) -> Result<(), usize> {
-    sktf2_generic::<Complex64, _>(a, pivots, |z| z.re.abs() + z.im.abs(), true, true)
+    sktf2_generic::<Complex64, _, false>(a, pivots, |z| z.re.abs() + z.im.abs(), true, true)
 }
 
-fn sktf2_generic<T, Mag>(
+/// Upper ZSKTF2 in Pfaffian mode (MODE=P), eliminating even columns only
+/// in Fortran numbering. Its factors can supply a Pfaffian, but not utu2inv.
+pub fn zsktf2_partial(
+    a: &mut SqMat<'_, Complex64>,
+    pivots: &mut [PivotIndex1Based],
+) -> Result<(), usize> {
+    assert!(
+        a.n().is_multiple_of(2),
+        "partial factorization requires even order"
+    );
+    sktf2_generic::<Complex64, _, true>(a, pivots, |z| z.re.abs() + z.im.abs(), true, true)
+}
+
+fn sktf2_generic<T, Mag, const PARTIAL: bool>(
     a: &mut SqMat<'_, T>,
     pivots: &mut [PivotIndex1Based],
     mag: Mag,
@@ -89,6 +102,9 @@ where
     let mut k0 = n; // sentinel; we decrement at the top of the loop
     while k0 > 1 {
         k0 -= 1;
+        if PARTIAL && k0.is_multiple_of(2) {
+            continue;
+        }
         let kk0 = k0 - 1; // Julia's kk = k - 1, 0-based
 
         // Pivot search: argmax_{j in 0..kk0+1} |A[j, k0]| via the
@@ -619,6 +635,38 @@ mod tests {
     use crate::pfaffian::pfaffian_ltl_real;
     use crate::utu2::utu2pfa_real;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn partial_factorization_skips_only_unpaired_zero_columns() {
+        let mut data = [Complex64::ZERO; 36];
+        let mut piv = [PivotIndex1Based(0); 6];
+        let blocks = [
+            Complex64::new(2., 1.),
+            Complex64::I,
+            Complex64::new(3., -1.),
+        ];
+        for (k, value) in blocks.into_iter().enumerate() {
+            let i = 2 * k;
+            data[i + (i + 1) * 6] = value;
+            data[i + 1 + i * 6] = -value;
+        }
+        // Full tridiagonalization reports the gap separating two blocks.
+        assert_eq!(
+            zsktf2_c_compat(&mut SqMat::new(&mut data.clone(), 6), &mut piv),
+            Err(4)
+        );
+        let mut m = SqMat::new(&mut data, 6);
+        zsktf2_partial(&mut m, &mut piv).unwrap();
+        let pf = crate::utu2pfa_complex(&m, &piv);
+        assert!((pf - blocks.into_iter().product::<Complex64>()).norm() < 1e-14);
+        // The first pair itself is now zero and must return INFO.
+        data[1] = Complex64::ZERO;
+        data[6] = Complex64::ZERO;
+        assert_eq!(
+            zsktf2_partial(&mut SqMat::new(&mut data, 6), &mut piv),
+            Err(1)
+        );
+    }
 
     /// The paired-column AVX2 rank-2 update applies the scalar `(a + x*t1) - y*t2`
     /// to the same elements (even/odd column counts, every tail length), so the

@@ -309,6 +309,9 @@ impl Model {
         if data.update_weights.is_some() {
             return Err("resident GPU does not support InUpdateWeight".into());
         }
+        if data.modpara.grand_canonical {
+            return Err("resident GPU does not support grand canonical sampling".into());
+        }
         if data.backflow.is_some() {
             return Err("resident GPU does not support BackFlow".into());
         }
