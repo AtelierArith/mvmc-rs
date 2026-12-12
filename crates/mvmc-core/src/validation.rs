@@ -348,6 +348,7 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     let p = &data.modpara;
     validate_modpara(p, data.backflow.is_some())?;
     mvmc_expert_parsers::validate_projected_updates(data)?;
+    mvmc_expert_parsers::validate_grand_canonical(data)?;
     validate_orbital_two_sz(data)?;
     if p.lanczos_mode > 0 {
         return Err(
@@ -400,32 +401,41 @@ fn has_rbm(data: &ExpertModeData) -> bool {
         })
 }
 
-/// The model-dependent part of C 1.5.0 ValidateLanczos2Contract. ModPara
-/// validation establishes that the update path is either electronic (0)
-/// or pure localized spin (2).
-fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
+/// C 1.5.0 ValidateLanczos2Contract and power_lanczos_classic_bridge.c.
+fn validate_krylov_model(data: &ExpertModeData) -> Result<(), String> {
     let p = &data.modpara;
+    let second = p.lanczos_step == 2;
+    let mode = if second {
+        "NLanczosStep=2"
+    } else {
+        "NLanczosEstimatorMode=1"
+    };
     let pure_spin = p.nex_update_path == 2;
     if data.i_flg_orbital_general != 0 {
-        return Err("NLanczosStep=2 does not support orbital-general (FSZ) mode".into());
+        return Err(format!(
+            "{mode} does not support orbital-general (FSZ) mode"
+        ));
     }
     if data.backflow.is_some() {
-        return Err("NLanczosStep=2 does not support BackFlow".into());
+        return Err(format!("{mode} does not support BackFlow"));
     }
     if has_rbm(data) {
-        return Err("NLanczosStep=2 does not support RBM".into());
+        return Err(format!("{mode} does not support RBM"));
     }
     if pure_spin {
         if !(1..=i64::from(i32::MAX / 2)).contains(&p.nelec)
             || p.nlocspin != p.nsite
             || p.nlocspin != 2 * p.nelec
         {
-            return Err(
-                "NLanczosStep=2 with NExUpdatePath=2 requires NLocalSpin=Nsite=2*Ne".into(),
-            );
+            return Err(format!(
+                "{mode} with NExUpdatePath=2 requires NLocalSpin=Nsite=2*Ne"
+            ));
+        }
+        if p.lanczos_estimator_mode == 1 && !data.coulomb_intra_terms.is_empty() {
+            return Err("stabilized pure-spin mode excludes CoulombIntra".into());
         }
         if !data.transfer_terms.is_empty() {
-            return Err("NLanczosStep=2 pure-spin mode requires NTransfer=0".into());
+            return Err(format!("{mode} pure-spin mode requires NTransfer=0"));
         }
     }
     for (present, name) in [
@@ -436,7 +446,7 @@ fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
         (!data.n_body_g.is_empty(), "NBodyG"),
     ] {
         if present {
-            return Err(format!("NLanczosStep=2 does not support {name}"));
+            return Err(format!("{mode} does not support {name}"));
         }
     }
     if data
@@ -444,14 +454,19 @@ fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
         .iter()
         .any(|term| term.spin1 != term.spin2)
     {
-        return Err("NLanczosStep=2 supports only spin-conserving Transfer terms".into());
+        return Err(format!(
+            "{mode} supports only spin-conserving Transfer terms"
+        ));
     }
     // C computes NQPFull = NSPGaussLeg * abs(NMPTrans) * NQPOptTrans.
     // Checking each factor for unity avoids overflow and preserves AP signs.
-    if pure_spin
+    if second
+        && pure_spin
         && (p.nsp_gauss_leg != 1 || p.nmp_trans.unsigned_abs() != 1 || data.n_qp_opt_trans != 1)
     {
-        return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
+        return Err(format!(
+            "{mode} pure-spin mode currently requires NQPFull=1"
+        ));
     }
     Ok(())
 }
@@ -468,6 +483,7 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
     }
     validate_modpara(p, data.backflow.is_some())?;
     mvmc_expert_parsers::validate_projected_updates(data)?;
+    mvmc_expert_parsers::validate_grand_canonical(data)?;
     if p.lanczos_guide_eps > 0.0 && (complex || data.i_flg_orbital_general != 0 || has_rbm(data)) {
         return Err("DLanczosGuideEps > 0 requires real normal orbitals without RBM".into());
     }
@@ -497,19 +513,28 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
             || !data.n_body_inter_all.is_empty()
             || (data.transfer_terms.is_empty() && data.inter_all_terms.is_empty())
             || (data.ls_transfer_terms.is_empty() && data.ls_inter_all_terms.is_empty())
-            || data
-                .ls_transfer_terms
-                .iter()
-                .any(|t| t.spin1 != t.spin2 || t.value.im != 0. || !t.value.is_finite())
-            || data
-                .ls_inter_all_terms
-                .iter()
-                .any(|t| t.value.im != 0. || !t.value.is_finite())
+            || data.ls_transfer_terms.iter().any(|t| {
+                t.spin1 != t.spin2
+                    || t.value.im != 0.
+                    || !t.value.is_finite()
+                    || [t.site1, t.site2].iter().any(|i| !(0..p.nsite).contains(i))
+            })
+            || data.ls_inter_all_terms.iter().any(|t| {
+                t.value.im != 0.
+                    || !t.value.is_finite()
+                    || [t.site0, t.site1, t.site2, t.site3]
+                        .iter()
+                        .any(|i| !(0..p.nsite).contains(i))
+                    || t.spin0 != t.spin1
+                    || t.spin2 != t.spin3
+                    || !matches!(t.spin0, 0 | 1)
+                    || !matches!(t.spin2, 0 | 1)
+            })
         {
             return Err("LsTrans/LsInterAll require first-step stabilized real PhysCal with nonempty spin-conserving Trans/InterAll operators and no Green functions".into());
         }
     } else if p.lanczos_step == 2 || (stabilized && !p.grand_canonical) {
-        validate_lanczos2_model(data)?;
+        validate_krylov_model(data)?;
     }
     validate_namelist_sections(data)?;
     validate_orbital_two_sz(data)?;

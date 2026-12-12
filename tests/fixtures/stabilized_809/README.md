@@ -40,3 +40,20 @@ cd "$real2"
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$work/gcc/src/mVMC/vmc.out" namelist.def zqp_opt.dat 2> log
 grep '^trace ' log | cut -d' ' -f2- >state.txt
 ```
+
+## MPI comparison
+
+For the optional two-rank checks, build C with MPI enabled and GC
+refinement disabled. Use the same MPI implementation and ABI for both
+executables. From the Rust root with uv and GNU timeout available, run
+
+```sh
+cargo build -p mvmc-cli --profile test-fast --features mpi --locked
+c_toolbox/stabilized_809/compare_mpi.sh "$c_mpi_vmc" "${CARGO_TARGET_DIR:-target}/test-fast/mvmc"
+```
+
+This compares 26 runs with NSplitSize 1 and 2, including the three
+grand-canonical inputs with refinement off. Linux x86_64 with MPICH 4.2.0
+gave maximum absolute differences of 7.78e-15 for energy and 2.51e-12
+for the effective sample count. Ranks, applied term counts and particle
+histograms matched exactly.

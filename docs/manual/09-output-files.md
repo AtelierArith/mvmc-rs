@@ -20,12 +20,14 @@ Summary of what is written ("opt" = parameter optimization, "phys" = PhysCal):
 | `zqp_opt.dat` | yes | – | always (at the end) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` and the block is not empty |
 | `zvo_SRinfo.dat` | CG only | – | `NSRCG != 0` |
-| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | always |
+| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosEstimatorMode=0` |
+| `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
+| `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` has entries |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` has entries |
 | `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` has entries |
 | `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` has entries |
-| `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0` |
+| `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | timer environment variables ([8.5](08-running.md#85-environment-variables)) |
 
@@ -178,7 +180,7 @@ A file is not created when its count is zero (the tutorial has no `TwoBodyGEx`, 
 
 ## 9.7 Lanczos files
 
-For `NLanczosMode > 0` ([6.2](06-theory-observables-lanczos.md#62-the-single-step-lanczos-wave-function)):
+For `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` ([6.2](06-theory-observables-lanczos.md#62-the-single-step-lanczos-wave-function)):
 
 - **`zvo_ls_out_NNN.dat`** — three numbers $E_{\rm LS},\ \sigma^2_{\rm LS}/E^2_{\rm LS},\ \alpha$ with format `"% .18e  "` each and **no trailing newline** (as in C). Example: `-8.893351117533208949e+00   6.611265253057749952e-03   3.885060397405710741e-01`.
 - **`zvo_ls_qqqq_NNN.dat`** — the 16 real parts of `QQQQ` (`"% .18e  "` each) and a newline.
@@ -266,10 +268,21 @@ SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775) and writes 
 
 ## Lanczos diagnostics in 1.5.0
 
-With `NLanczosStep=2`, `zvo_ls2_moment_NNN.dat` records the moment matrix and `zvo_ls2_out_NNN.dat` records the generalized eigensolve. Use spin-conserving transfers with `NExUpdatePath=0` or pure spins with exchange, one projection component and `NExUpdatePath=2`. This mode excludes BackFlow, general orbitals, RBM, reweighting, PairHop, InterAll and N-body operators.
+With `NLanczosStep=2, NLanczosEstimatorMode=0`, `zvo_ls2_moment_NNN.dat` records the moment matrix and `zvo_ls2_out_NNN.dat` records the generalized eigensolve. Use spin-conserving transfers with `NExUpdatePath=0` or pure spins with exchange, one projection component and `NExUpdatePath=2`. This mode excludes BackFlow, general orbitals, RBM, reweighting, PairHop, InterAll and N-body operators.
 
 With `DLanczosGuideEps>0`, `zvo_nzguide_NNN.dat` records floor counts and weight statistics. This mode excludes BackFlow, RBM and reweighting.
 
 ## Grand-canonical output
 
 Each row of `zvo_gc.dat` gives the mean particle count, its second raw moment and its variance. PhysCal writes each requested pair's five integer fields and the real and imaginary correlation to `zvo_anomalousg_NNN.dat`.
+
+### Stabilized estimates
+
+Stabilized Lanczos omits the ordinary energy, parameter and Green files.
+The first two lines of `zvo_pl_out_NNN.dat` give the chain, sample and block counts and column names.
+The single data row gives energy and its standard error, variance and its standard error,
+the imaginary parts of energy and variance, integrated autocorrelation time, effective
+sample count, retained rank, condition estimate and relative generalized eigenproblem residual.
+An independent operator adds the number of applied physical Hamiltonian terms.
+Grand-canonical runs also write the coefficients, number moments, block statistics and
+particle histogram to `zvo_gc_pl_number_NNN.dat`.

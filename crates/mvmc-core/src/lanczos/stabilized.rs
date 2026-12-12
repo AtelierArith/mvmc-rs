@@ -75,14 +75,30 @@ struct Chain {
     values: Vec<C>,
     rng: Rng,
 }
-fn guide(values: &[C], scale: &[f64], floor: f64) -> Result<f64, String> {
+// Include zero amplitudes without ever forming their reciprocal or squaring
+// an unscaled value. A common scale cancels in each weighted matrix sample.
+fn log_add(a: f64, b: f64) -> f64 {
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    a.max(b) + (-(a - b).abs()).exp().ln_1p()
+}
+fn rescale(z: C, log_factor: f64) -> C {
+    let mag = z.norm();
+    if mag == 0. {
+        C::ZERO
+    } else {
+        (z / mag) * (mag.ln() + log_factor).exp()
+    }
+}
+fn guide(values: &[C], log_scale: &[f64], floor: f64) -> Result<f64, String> {
     let mut g = floor.ln();
-    for (v, s) in values.iter().zip(scale) {
+    for (v, s) in values.iter().zip(log_scale) {
         if !v.is_finite() {
             return Err("nonfinite Krylov amplitude".into());
         }
-        let t = 2. * (v.norm().ln() + s.ln());
-        g = g.max(t) + (-(g - t).abs()).exp().ln_1p();
+        let t = 2. * (v.norm().ln() + s);
+        g = log_add(g, t);
     }
     Ok(g)
 }
@@ -90,16 +106,16 @@ impl Chain {
     fn advance(
         &mut self,
         model: &dyn Model,
-        scale: &[f64],
+        log_scale: &[f64],
         floor: f64,
         steps: usize,
     ) -> Result<f64, String> {
-        let mut log = guide(&self.values, scale, floor)?;
+        let mut log = guide(&self.values, log_scale, floor)?;
         for _ in 0..steps {
             let y = model.propose(&self.x, &mut self.rng)?;
             let u = self.rng.uniform();
-            let v = model.evaluate(&y, scale.len() - 1)?;
-            let next = guide(&v, scale, floor)?;
+            let v = model.evaluate(&y, log_scale.len() - 1)?;
+            let next = guide(&v, log_scale, floor)?;
             if u.ln() < next - log {
                 self.x = y;
                 self.values = v;
@@ -223,7 +239,7 @@ impl Schedule {
                     values,
                     rng: self.stream(0x494e44434f454631),
                 },
-                vec![1.; 2],
+                vec![0.; 2],
             ));
         }
         let x = model.initial(&mut self.stream(0x504c424f4f545354))?;
@@ -233,15 +249,15 @@ impl Schedule {
             values,
             rng: self.stream(0x504c434f45464631),
         };
-        let mut scale = vec![1.; self.n + 1];
-        scale[0] = EPS.sqrt();
-        chain.advance(model, &scale, EPS, self.warm.min(256))?;
-        let mut sums = vec![0.; self.n + 1];
+        let mut log_scale = vec![0.; self.n + 1];
+        log_scale[0] = 0.5 * EPS.ln();
+        chain.advance(model, &log_scale, EPS, self.warm.min(256))?;
+        let mut sums = vec![f64::NEG_INFINITY; self.n + 1];
         for _ in 0..self.samples.min(256) {
-            chain.advance(model, &scale, EPS, 1)?;
+            chain.advance(model, &log_scale, EPS, 1)?;
             if self.leader {
                 for (s, z) in sums.iter_mut().zip(&chain.values) {
-                    *s += z.norm_sqr();
+                    *s = log_add(*s, 2. * z.norm().ln());
                 }
             }
         }
@@ -251,15 +267,15 @@ impl Schedule {
         &self,
         model: &dyn Model,
         mut chain: Chain,
-        scale: &[f64],
+        log_scale: &[f64],
     ) -> Result<(Vec<C>, i64), String> {
         let mut terms = 0;
         let n = self.n;
         let floor = EPS * if self.independent { 1. } else { (n + 1) as f64 };
-        chain.advance(model, scale, floor, self.warm)?;
+        chain.advance(model, log_scale, floor, self.warm)?;
         let mut m = vec![C::ZERO; self.blocks * 3 * n * n];
         for i in 0..self.samples {
-            let log = chain.advance(model, scale, floor, self.interval)?;
+            let log = chain.advance(model, log_scale, floor, self.interval)?;
             if !self.leader {
                 continue;
             }
@@ -268,14 +284,20 @@ impl Schedule {
             let v = &chain.values;
             let (h, t) = model.image(&chain.x, v);
             terms += t as i64;
+            let mut basis = [C::ZERO; 3];
+            let mut image = [C::ZERO; 3];
+            for k in 0..n {
+                let factor = log_scale[k] - 0.5 * log;
+                basis[k] = rescale(v[k], factor);
+                image[k] = rescale(h[k], factor);
+            }
             let start = self.block(i) * 3 * n * n;
             for j in 0..n {
                 for k in 0..n {
-                    let w = scale[j] * scale[k] * (-log).exp();
                     let idx = start + j + k * n;
-                    m[idx] += v[j].conj() * v[k] * w;
-                    m[idx + n * n] += v[j].conj() * h[k] * w;
-                    m[idx + 2 * n * n] += h[j].conj() * h[k] * w;
+                    m[idx] += basis[j].conj() * basis[k];
+                    m[idx + n * n] += basis[j].conj() * image[k];
+                    m[idx + 2 * n * n] += image[j].conj() * image[k];
                 }
             }
         }
@@ -382,19 +404,29 @@ pub(crate) fn run(
     let mut numbers = p
         .grand_canonical
         .then(|| crate::gc::stabilized::Numbers::new(p.nsite as usize, blocks));
-    let (chain, mut scale) = collective_result(schedule.pilot(model), r, "Lanczos pilot")?;
+    let (chain, mut log_scale) = collective_result(schedule.pilot(model), r, "Lanczos pilot")?;
     if !independent {
-        r.allreduce_sum_f64(&mut scale);
-        for x in &mut scale {
-            *x = if *x == 0. {
-                1.
-            } else {
-                ((samples.min(256) * chains) as f64 / *x).sqrt()
-            };
+        // Gather at most four log sums per rank. Followers contributed log(0).
+        if let Some(rows) = r.gather_f64_to_root(&log_scale)? {
+            log_scale.fill(f64::NEG_INFINITY);
+            for row in rows.chunks_exact(n + 1) {
+                for (s, v) in log_scale.iter_mut().zip(row) {
+                    *s = log_add(*s, *v);
+                }
+            }
+            let log_count = ((samples.min(256) * chains) as f64).ln();
+            for x in &mut log_scale {
+                *x = if *x == f64::NEG_INFINITY {
+                    0.
+                } else {
+                    0.5 * (log_count - *x)
+                };
+            }
         }
+        r.broadcast_f64(0, &mut log_scale)?;
     }
     let (mut matrices, mut terms) = collective_result(
-        schedule.matrices(model, chain, &scale),
+        schedule.matrices(model, chain, &log_scale),
         r,
         "Lanczos coefficient chain",
     )?;
@@ -422,10 +454,20 @@ pub(crate) fn run(
     let mean = leave.iter().sum::<f64>() / count;
     let second_se =
         ((count - 1.) / count * leave.iter().map(|x| (x - mean).powi(2)).sum::<f64>()).sqrt();
-    let mut coeff: Vec<_> = fit.coeff.iter().zip(scale).map(|(z, s)| z * s).collect();
-    let max = coeff.iter().map(|c| c.norm()).fold(0., f64::max);
-    for c in &mut coeff {
-        *c /= max;
+    let mut coeff = fit.coeff;
+    if !independent {
+        let max = coeff
+            .iter()
+            .zip(&log_scale)
+            .map(|(c, s)| c.norm().ln() + s)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (c, s) in coeff.iter_mut().zip(log_scale) {
+            let updated = rescale(*c, s - max);
+            if *c != C::ZERO && updated == C::ZERO {
+                return Err("Lanczos coefficient underflow".into());
+            }
+            *c = updated;
+        }
     }
     let (mut energies, mut ess) = collective_result(
         schedule.measure(model, &coeff, |b, n| {
@@ -525,4 +567,17 @@ fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
             assert_eq!(row.as_slice(), values, "sample {i}");
         }
     });
+}
+
+#[test]
+fn log_guide_survives_squares_outside_the_binary64_range() {
+    let values = [C::from(1e200), C::new(0., 1e-200), C::ZERO];
+    let log_scale = [-1e200_f64.ln(), -1e-200_f64.ln(), 0.];
+    let weight = guide(&values, &log_scale, EPS).unwrap();
+    // The scaled nonzero values have unit magnitude. Allow log and exp roundoff.
+    assert!((weight - (2. + EPS).ln()).abs() < 8. * f64::EPSILON);
+    for (z, s) in values.iter().zip(log_scale).take(2) {
+        let v = rescale(*z, s - 0.5 * weight);
+        assert!((v.norm_sqr() - 1. / (2. + EPS)).abs() < 2. * f64::EPSILON * s.abs());
+    }
 }

@@ -214,7 +214,7 @@ measurement; $\mathrm{IP}$ is reduced inside the group. Grouped runs are therefo
 
 ### Restrictions
 
-Rust rejects only the one grouped combination that is undefined in C, before initialization (`validate_sr_controls`, [7.5](07-input-files.md#75-supported-and-rejected-inputs)):
+C 1.5.0 and Rust check both optimization and PhysCal before initialization (`validate_sr_controls`, [7.5](07-input-files.md#75-supported-and-rejected-inputs)):
 
 - `NSplitSize > 1` with the CG solver (`NSRCG != 0`). `VMCMainCal` stores `sqrt(w) O` at the global sample slot (`vmccal.c:250,257`) but
   `calculateOO_Store` reads the first `sampleEnd - sampleStart` columns from the base pointer (`vmccal.c:323-327`), so every rank after the first reads

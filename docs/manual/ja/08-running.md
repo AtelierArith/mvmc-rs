@@ -208,7 +208,7 @@ $\mathrm{IP}$ はグループ内でリダクションされます。したがっ
 
 ### 制約
 
-Rust が初期化の前に拒否するのは、C で未定義の唯一のグループ組合せだけです(`validate_sr_controls`, [7.5](07-input-files.md#75-サポートされる入力と拒否される入力))。
+C 1.5.0 と Rust は最適化と PhysCal の両方で初期化前に検査します(`validate_sr_controls`, [7.5](07-input-files.md#75-サポートされる入力と拒否される入力))。
 
 - CG ソルバー(`NSRCG != 0`)での `NSplitSize > 1`。`VMCMainCal` は `sqrt(w) O` をグローバルなサンプル位置に保存しますが(`vmccal.c:250,257`)、
   `calculateOO_Store` は基底ポインタから先頭の `sampleEnd - sampleStart` 列を読むため(`vmccal.c:323-327`)、最初以外のランクは未書き込みの `malloc` メモリを読みます(`setmemory.c:455-457`)。

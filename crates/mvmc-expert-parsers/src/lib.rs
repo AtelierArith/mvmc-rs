@@ -33,6 +33,7 @@ pub use parsers::backflow::validate_backflow;
 pub use parsers::update_weight::validate_update_weights;
 pub use rbm_flags::{refresh_rbm_optimization_flags, RbmDefinitionKey, RbmOptimizationSource};
 
+pub use parsers::grand_canonical::validate as validate_grand_canonical;
 pub use types::{
     Backflow, BackflowBond, ChargeRBMHiddenLayerTerm, ChargeRBMPhysHiddenTerm,
     ChargeRBMPhysLayerTerm, CoulombInterTerm, CoulombIntraTerm, DoublonHolon2SiteDefinition,
