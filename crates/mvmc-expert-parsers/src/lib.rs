@@ -147,6 +147,9 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     let mut orbital_flags = BTreeMap::new();
     let mut rbm_flags = BTreeMap::new();
 
+    let anti_only = (seen.contains("Orbital") || seen.contains("OrbitalAntiParallel"))
+        && !seen.contains("OrbitalGeneral")
+        && !seen.contains("OrbitalParallel");
     let mut definitions: Vec<_> = canonical_files.iter().collect();
     definitions.sort_by_key(|(kind, _)| definition_order(kind));
     for (file_type, file_name) in definitions {
@@ -158,8 +161,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
             continue;
         }
         let full_path = base_dir.join(file_name);
-        if !full_path.is_file() {
-            if matches!(
+        let required = (data.modpara.grand_canonical && file_type.starts_with("Orbital"))
+            || matches!(
                 file_type.as_str(),
                 "DH2"
                     | "CoulombIntra"
@@ -182,7 +185,11 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "TwoBodyGEx"
                     | "NBodyG"
                     | "NBodyInterAll"
-            ) {
+                    | "AnomalousTerm"
+                    | "AnomalousG"
+            );
+        if !full_path.is_file() {
+            if required {
                 return Err(ParseError::InvalidInput {
                     message: format!(
                         "Required {file_type} file not found: {}",
@@ -208,33 +215,10 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
             &full_path,
             &mut orbital_flags,
             &mut rbm_flags,
+            anti_only,
         ) {
             // C aborts when GetInfoFromModPara fails (readdef.c:379-384).
-            if matches!(
-                file_type.as_str(),
-                "ModPara"
-                    | "DH2"
-                    | "CoulombIntra"
-                    | "CoulombInter"
-                    | "Hund"
-                    | "Exchange"
-                    | "PairHop"
-                    | "LocSpin"
-                    | "Trans"
-                    | "InterAll"
-                    | "InUpdateWeight"
-                    | "TransSym"
-                    | "OptTrans"
-                    | "QPTrans"
-                    | "DoublonHolon2Site"
-                    | "DH4"
-                    | "DoublonHolon4Site"
-                    | "OneBodyG"
-                    | "TwoBodyG"
-                    | "TwoBodyGEx"
-                    | "NBodyG"
-                    | "NBodyInterAll"
-            ) {
+            if required || file_type == "ModPara" {
                 return Err(ParseError::InvalidInput {
                     message: format!(
                         "Error parsing required {file_type} file {}: {e}",
@@ -297,10 +281,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         data.backflow = Some(bf);
     }
     set_orbital_opt_flags(&mut data, &orbital_flags);
-    // C `GetInfoOptTrans` (1.3.0 and 1.4.0) writes undoubled flags at `NProj + NSlater + i`
-    // (no RBM term), which freezes the weights and activates unrelated
-    // projection/Slater components. That is a C defect (#676,
-    // tmisawa/Julia-mVMC#94); Rust optimizes the real weight components.
+    // C v1.5.0 GetInfoOptTrans activates each real component after all
+    // orbital parameters, fixing the old undoubled offsets (#676).
     set_opt_trans_opt_flags(&mut data);
     data.slater_params.resize(
         data.modpara.n_orbital_idx.max(0) as usize,
@@ -316,6 +298,9 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     {
         data.i_flg_orbital_general = 1;
     }
+
+    parsers::grand_canonical::validate(&data)
+        .map_err(|message| ParseError::InvalidInput { message })?;
 
     // C readdef.c:703-707: general orbitals have no spin projection, so C
     // replaces NSPGaussLeg > 1 by 1 with a warning before allocating the
@@ -341,7 +326,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
 
     // C v1.5.0 CalcNCond counts localized spins as particles in a pair orbital.
     let p = &mut data.modpara;
-    if p.ncond != -1 {
+    if !p.grand_canonical && p.ncond != -1 {
         let total = i128::from(p.nlocspin) + i128::from(p.ncond);
         if p.ncond < 0 || total % 2 != 0 {
             return Err(ParseError::InvalidInput {
@@ -412,6 +397,8 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "NBodyG",
     "InterAll",
     "NBodyInterAll",
+    "AnomalousTerm",
+    "AnomalousG",
     "OptTrans",
     "InOptTrans",
     "BF",
@@ -522,6 +509,7 @@ fn parse_file_by_type(
     path: &Path,
     orbital_flags: &mut BTreeMap<i64, i64>,
     rbm_flags: &mut RbmFlags,
+    anti_only: bool,
 ) -> io::Result<()> {
     // Capture only the header returned by the same successful family reader.
     // No second path read and no fallback0 for malformed consumed values.
@@ -557,8 +545,15 @@ fn parse_file_by_type(
             load_hamiltonian_definition(data, HamiltonianDefinitionKind::PairHop, path)?;
         }
         "InterAll" => {
+            // The GC anti-parallel reader validates Sz over the whole
+            // interaction, including canceling spin-flip bilinears.
+            let pair_constraint = if data.modpara.grand_canonical {
+                -1
+            } else {
+                data.modpara.two_sz
+            };
             data.inter_all_terms =
-                interall::parse_interall_def(path, data.modpara.nsite, data.modpara.two_sz)?;
+                interall::parse_interall_def(path, data.modpara.nsite, pair_constraint)?;
         }
         "DH2" | "DoublonHolon2Site" => {
             let section = doublon_holon::parse_doublon_holon_2site_def(path, data.modpara.nsite)?;
@@ -640,11 +635,21 @@ fn parse_file_by_type(
             data.jastrow_idx = section.idx_matrix;
         }
         "Orbital" | "OrbitalAntiParallel" => {
-            let section = orbital::parse_orbital_def(
-                path,
-                data.modpara.nsite,
-                orbital::OrbitalKind::AntiParallel,
-            )?;
+            let section = if data.modpara.grand_canonical && anti_only {
+                if data.i_flg_orbital_anti_parallel != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "GC anti-parallel orbital aliases must not be duplicated",
+                    ));
+                }
+                orbital::parse_gc_anti(path, data.modpara.nsite, data.modpara.nmp_trans < 0)?
+            } else {
+                orbital::parse_orbital_def(
+                    path,
+                    data.modpara.nsite,
+                    orbital::OrbitalKind::AntiParallel,
+                )?
+            };
             // Native Orbital and OrbitalAntiParallel are distinct KW indices.
             complex_header = Some((file_type, section.complex_type));
             data.orbital_terms = section.terms.clone();
@@ -826,6 +831,9 @@ fn parse_file_by_type(
             }
             rbm_flags.insert(file_type.to_owned(), (section.opt_flags, complex));
         }
+        "AnomalousTerm" | "AnomalousG" => {
+            parsers::grand_canonical::read(data, path, file_type)?;
+        }
         "NBodyG" | "NBodyInterAll" => {
             parsers::nbody::read(data, path, file_type)?;
         }
@@ -926,7 +934,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 54);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 56);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(

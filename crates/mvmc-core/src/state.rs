@@ -1189,6 +1189,8 @@ impl PhysicalQuantities {
 /// and gets populated for `NVMCCalMode=1` (physics calc).
 #[derive(Debug)]
 pub struct VmcOptimizationState {
+    /// Variable-length chain and particle-number observables.
+    pub gc: crate::gc::GrandCanonical,
     /// Declared mode used to allocate this state's real/complex buffers.
     /// Numerical kernels use this already-resolved mode, not fallible parsing.
     pub(crate) all_complex: bool,
@@ -1260,6 +1262,7 @@ impl VmcOptimizationState {
             transfer_cache: TransferKernelCache::default(),
             transfer_scratch: TransferGreenScratch::default(),
             measurement_batch: Default::default(),
+            gc: Default::default(),
         }
     }
 }

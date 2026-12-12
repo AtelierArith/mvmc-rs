@@ -9,6 +9,7 @@ pub(crate) mod backflow;
 mod complex_hamiltonian;
 pub mod coulomb;
 pub mod exchange;
+pub(crate) mod grand_canonical;
 pub mod green;
 pub mod gutzwiller;
 pub mod hund;

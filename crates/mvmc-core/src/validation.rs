@@ -227,7 +227,7 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
         return Err("BackFlow requires valid orbital coefficients".into());
     }
     if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
-        let explicit_spins = data.i_flg_orbital_general != 0;
+        let explicit_spins = p.grand_canonical || data.i_flg_orbital_general != 0;
         if (!data.n_body_inter_all.is_empty() || data.backflow.is_some())
             && (!crate::run::get_all_complex_flag(data)? || data.modpara.lanczos_mode != 0)
         {
@@ -271,6 +271,7 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
                 return Err("SpinJastrow inputs are not supported by Julia-mVMC; projection layout would be wrong".into());
             }
             // C reads TwoBodyGEx in every mode and only uses it for PhysCal.
+            "AnomalousG" | "AnomalousTerm" if p.grand_canonical => {}
             "BF"
             | "BFRange"
             | "InUpdateWeight"
@@ -353,7 +354,8 @@ fn validate_inter_all(data: &ExpertModeData) -> Result<(), String> {
             // C GetInfoInterAll requires each pair to conserve spin when
             // TwoSz is fixed. The normal Slater layout also requires this
             // when the input leaves TwoSz at its -1 default.
-            if (data.i_flg_orbital_general == 0 || p.two_sz != -1)
+            if !p.grand_canonical
+                && (data.i_flg_orbital_general == 0 || p.two_sz != -1)
                 && (term.spin0 != term.spin1 || term.spin2 != term.spin3)
             {
                 return Err(format!(
@@ -550,7 +552,7 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
                 || !data.inter_all_terms.is_empty()
                 || !data.n_body_inter_all.is_empty()
             {
-                return Err("FSZ/general orbitals require first-step Lanczos PhysCal mode 1, NSPGaussLeg <= 1, path 0, diagonal and Transfer terms without RBM, OptTrans or reweight".into());
+                return Err("FSZ/general orbitals require first-step Lanczos PhysCal mode 1, NSPGaussLeg <= 1, path 0, diagonal and Transfer terms without RBM, OptTrans or reweight (C 1.5.0 readdef.c:1881)".into());
             }
         } else if data
             .transfer_terms

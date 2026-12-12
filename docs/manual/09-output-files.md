@@ -259,3 +259,7 @@ SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775) and writes 
 With `NLanczosStep=2`, `zvo_ls2_moment_NNN.dat` records the moment matrix and `zvo_ls2_out_NNN.dat` records the generalized eigensolve. Use spin-conserving transfers with `NExUpdatePath=0` or pure spins with exchange, one projection component and `NExUpdatePath=2`. This mode excludes BackFlow, general orbitals, RBM, reweighting, PairHop, InterAll and N-body operators.
 
 With `DLanczosGuideEps>0`, `zvo_nzguide_NNN.dat` records floor counts and weight statistics. This mode excludes BackFlow, RBM and reweighting.
+
+## Grand-canonical output
+
+Each row of `zvo_gc.dat` gives the mean particle count, its second raw moment and its variance. PhysCal writes each requested pair's five integer fields and the real and imaginary correlation to `zvo_anomalousg_NNN.dat`.

@@ -150,6 +150,18 @@ pub fn output_path(filename: &str, output_dir: Option<&Path>) -> io::Result<Path
     }
 }
 
+fn output_gc(state: &VmcOptimizationState, dir: Option<&Path>, first: bool) -> io::Result<()> {
+    let mut f = open_step_file(&output_path("zvo_gc.dat", dir)?, first)?;
+    let [n, n2] = state.gc.number;
+    writeln!(
+        f,
+        "{} {} {}",
+        format_c_double(n),
+        format_c_double(n2),
+        format_c_double(n2 - n * n)
+    )
+}
+
 /// Append (or overwrite, when `step == 0`) one `zvo_out.dat` row.
 /// Mirrors `output_data!(data, state, step; output_dir=...)`.
 ///
@@ -180,6 +192,9 @@ pub fn output_data(
     let sztot2 = state.energy.sztot2.re;
 
     let mode_first = step == 0;
+    if data.modpara.grand_canonical {
+        output_gc(state, output_dir, mode_first)?;
+    }
 
     let out_path = output_path(&format!("{head}_out.dat"), output_dir)?;
     let mut out_file = open_step_file(&out_path, mode_first)?;
@@ -326,6 +341,22 @@ pub fn output_phys_data(
     // Create the directory once (not once per file); file names resolve against it.
     if let Some(dir) = output_dir {
         fs::create_dir_all(dir)?;
+    }
+    if data.modpara.grand_canonical {
+        output_gc(state, output_dir, sample == 0)?;
+        if !data.anomalous_g.is_empty() {
+            let path = output_path(&format!("{head}_anomalousg_{index:03}.dat"), output_dir)?;
+            let mut f = open_step_file(&path, true)?;
+            for (&[k, i, s, j, t], z) in data.anomalous_g.iter().zip(&state.gc.anomalous) {
+                writeln!(
+                    f,
+                    "{k} {i} {s} {j} {t} {} {}",
+                    format_c_double(z.re),
+                    format_c_double(z.im)
+                )?;
+            }
+            writeln!(f)?;
+        }
     }
     let path_of = |name: &str| -> PathBuf {
         output_dir.map_or_else(|| PathBuf::from(name), |dir| dir.join(name))

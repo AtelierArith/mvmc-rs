@@ -802,7 +802,9 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 }
             }
             timer.start(3);
-            let sample_result = if use_fsz && data.backflow.is_some() {
+            let sample_result = if data.modpara.grand_canonical {
+                crate::gc::sample(data, state, rng).map(|_| ())
+            } else if use_fsz && data.backflow.is_some() {
                 crate::sampling::backflow::sample(data, state, rng).map(|_| ())
             } else if use_fsz {
                 if all_complex {
@@ -845,17 +847,25 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             });
             clear_phys_quantity(state);
             timer.start(4);
-            with_physcal_green_sample(sample, || {
-                accumulate_observables(
-                    data,
-                    state,
-                    all_complex,
-                    use_fsz,
-                    timer,
+            if data.modpara.grand_canonical {
+                collective_result(
+                    crate::gc::measure(data, state, reducer),
                     reducer,
-                    &mut repair,
-                );
-            });
+                    "GC measurement",
+                )?;
+            } else {
+                with_physcal_green_sample(sample, || {
+                    accumulate_observables(
+                        data,
+                        state,
+                        all_complex,
+                        use_fsz,
+                        timer,
+                        reducer,
+                        &mut repair,
+                    );
+                });
+            }
             timer.stop(4);
             timer.start(21);
             let fsz_lanczos = use_fsz && data.modpara.lanczos_mode == 1;
@@ -873,7 +883,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                 // Guide weights and FSZ rejections can leave ranks with unequal
                 // weights. C average.c divides the reduced sums by global Wc.
                 normalize_physcal_green(state, use_fsz, all_complex);
-            } else {
+            } else if !data.modpara.grand_canonical {
                 average_physcal_rank_contributions(state, reducer);
             }
             reduce_counter(state, reducer);
@@ -1301,7 +1311,9 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.start(3);
         // 2. Sampler.
         let sample_result: Result<crate::sampling::SampleStats, String> =
-            if use_fsz && data.backflow.is_some() {
+            if data.modpara.grand_canonical {
+                crate::gc::sample(data, state, rng)
+            } else if use_fsz && data.backflow.is_some() {
                 crate::sampling::backflow::sample(data, state, rng)
             } else if use_fsz {
                 if all_complex {
@@ -1350,16 +1362,24 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.start(24);
         clear_phys_quantity(state);
         timer.stop(24);
-        // Optimization: C initializes the sampler repair only in VMCPhysCal.
-        accumulate_observables(
-            data,
-            state,
-            all_complex,
-            use_fsz,
-            timer,
-            reducer,
-            &mut crate::sampling::repair::SamplerRepair::disabled(),
-        );
+        if data.modpara.grand_canonical {
+            collective_result(
+                crate::gc::measure(data, state, reducer),
+                reducer,
+                "GC measurement",
+            )?;
+        } else {
+            // Optimization: C initializes the sampler repair only in VMCPhysCal.
+            accumulate_observables(
+                data,
+                state,
+                all_complex,
+                use_fsz,
+                timer,
+                reducer,
+                &mut crate::sampling::repair::SamplerRepair::disabled(),
+            );
+        }
 
         timer.stop(4);
         timer.start(21);
@@ -1878,6 +1898,9 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
         state.energy.sztot2,
     ];
     reducer.allreduce_sum_c64(&mut energy);
+    if !state.gc.samples.is_empty() {
+        crate::gc::reduce(state, reducer, energy[0].re);
+    }
     [
         &mut state.energy.wc,
         &mut state.energy.etot,

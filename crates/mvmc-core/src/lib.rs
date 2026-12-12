@@ -90,6 +90,7 @@ mod historical_orbital_model;
 mod numerical_comparison;
 #[cfg(test)]
 extern crate self as mvmc_core;
+pub mod gc;
 #[cfg(test)]
 #[path = "../tests/support/thread_reducer.rs"]
 mod thread_reducer;

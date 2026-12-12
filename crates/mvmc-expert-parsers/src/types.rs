@@ -103,6 +103,10 @@ pub struct ModParaParameters {
     pub nlocspin: i64,
     /// `NCond` (-1 sentinel).
     pub ncond: i64,
+    /// NGrandCanonical enables sampling at fluctuating particle number.
+    pub grand_canonical: bool,
+    /// NGCInitNelec. The sampler rounds the initial count down to even (-1 selects Nsite).
+    pub gc_init_nelec: i64,
 
     /// `NVMCCalMode`.
     pub vmc_calc_mode: i64,
@@ -257,6 +261,8 @@ impl Default for ModParaParameters {
             nelec: 8,
             nlocspin: 0,
             ncond: -1,
+            grand_canonical: false,
+            gc_init_nelec: -1,
             vmc_calc_mode: 0,
             lanczos_mode: 0,
             lanczos_step: 1,
@@ -978,6 +984,10 @@ pub struct ExpertModeData {
     pub pair_hop_terms: Vec<PairHopTerm>,
     /// General four-fermion interactions, in file order without deduplication.
     pub inter_all_terms: Vec<InterAllTerm>,
+    /// Ordered GC pair couplings ([type, site1, spin1, site2, spin2], coefficient).
+    pub anomalous_terms: Vec<([usize; 5], Complex64)>,
+    /// GC pair measurements in the same index order as AnomalousTerm.
+    pub anomalous_g: Vec<[usize; 5]>,
     /// Ordered NBodyInterAll factors and complex coefficients. Each factor
     /// stores [creation site, creation spin, annihilation site, annihilation spin].
     pub n_body_inter_all: Vec<(Vec<[usize; 4]>, Complex64)>,
@@ -1137,6 +1147,8 @@ impl Default for ExpertModeData {
             exchange_terms: Default::default(),
             pair_hop_terms: Default::default(),
             inter_all_terms: Default::default(),
+            anomalous_terms: Vec::new(),
+            anomalous_g: Vec::new(),
             n_body_inter_all: Vec::new(),
             locspin_terms: Default::default(),
             gutzwiller_terms: Default::default(),

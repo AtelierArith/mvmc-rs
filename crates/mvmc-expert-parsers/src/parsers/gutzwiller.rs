@@ -35,10 +35,15 @@ pub fn parse_gutzwiller_content(content: &str, nsite: i64) -> io::Result<Gutzwil
         .filter(|&width| width > 0)
         .ok_or_else(|| invalid("Gutzwiller declaration on line 2 must have a positive width"))?
         as i64;
-    let complex_type = c_fields(lines[2])
-        .nth(1)
-        .and_then(|field| field.parse::<i32>().ok())
-        .ok_or_else(|| invalid("Gutzwiller ComplexType must be a C integer"))?;
+    // A separator in line 3 leaves ReadRealCorrelationHeader's default 0.
+    let complex_type = if lines[2].trim().bytes().all(|c| matches!(c, b'=' | b'-')) {
+        0
+    } else {
+        c_fields(lines[2])
+            .nth(1)
+            .and_then(|field| field.parse::<i32>().ok())
+            .ok_or_else(|| invalid("Gutzwiller ComplexType must be a C integer"))?
+    };
     let is_complex = complex_type > 0;
     let nsite = usize::try_from(nsite)
         .ok()

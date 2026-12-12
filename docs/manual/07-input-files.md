@@ -360,3 +360,9 @@ copy of the C source with `c_toolbox/stdface/3d_defects.patch` applied (`tests/f
   the face-centered lattice; `t'`, `t''`, `V'`, `V''`, `J'` (and in the spin model `J'`, `J''`) on the pyrochlore lattice;
 * `ntransMax` omits the `Gamma_y` terms of the itinerant-electron local term (six per site, four counted):
   C overflows the heap (pyrochlore with `Gamma` and `Gamma_y` exits with SIGSEGV); the port needs no fixed bound.
+
+## Grand-canonical sampling (1.5.0)
+
+Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0`. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
+
+Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the specified order and type 0 annihilates it. Append the real and imaginary coupling components for `AnomalousTerm`. See the [anti-parallel example](../../tests/fixtures/gc_811/ap/namelist.def).

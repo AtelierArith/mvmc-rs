@@ -63,7 +63,7 @@ pub(crate) fn read(data: &mut ExpertModeData, path: &Path, family: &str) -> io::
             if i >= sites || j >= sites || s > 1 || t > 1 {
                 return Err(invalid("factor site or spin out of bounds"));
             }
-            if !general && s != t {
+            if !general && !data.modpara.grand_canonical && s != t {
                 return Err(invalid(
                     "spin-changing factor requires orbital-general mode",
                 ));

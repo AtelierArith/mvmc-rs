@@ -892,9 +892,7 @@ pub(crate) fn spin_code(spin: Spin) -> u8 {
 
 /// OptTrans derivative components in sector order, using fixed QP weights.
 /// Each sector writes the (value, i*value) pair of its real/imaginary
-/// components. C `calculateOptTransDiff` writes one value per sector into
-/// consecutive slots instead (`vmccal.c:652`), a defect kept out of Rust
-/// (#370, tmisawa/Julia-mVMC#55; flags #676, tmisawa/Julia-mVMC#94).
+/// components, as in C v1.5.0 `calculateOptTransDiff` after the #370 fix.
 pub fn opt_trans_diff(
     sr_opt_o: &mut [Complex64],
     ip: Complex64,

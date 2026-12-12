@@ -106,6 +106,7 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
     let (mut nsrcg_fallback, mut nsrcg_abort_on_fail) = (0_i32, 1_i32);
     let (mut rescale_smat, mut use_diag_scale) = (0_i32, 0_i32);
 
+    let mut invalid_gc_integer = None;
     for line in it {
         if line.first() == Some(&b'\n') || line.first() == Some(&b'-') {
             continue;
@@ -147,7 +148,25 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
         // `(int) dtmp`: truncation toward zero (saturating, see module docs).
         let int = value as i32;
         let int64 = i64::from(int);
-        if check_words(k, "NVMCCalMode") {
+        if ["2Sz", "NSPGaussLeg", "NSPStot", "NMPTrans"]
+            .iter()
+            .any(|name| check_words(k, name))
+        {
+            let exact = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok());
+            if exact.is_none() || scan.token().is_some() {
+                invalid_gc_integer = Some(String::from_utf8_lossy(k).into_owned());
+            }
+        }
+        if check_words(k, "NGrandCanonical") {
+            if !matches!(int, 0 | 1) {
+                return Err(invalid("NGrandCanonical must be 0 or 1".into()));
+            }
+            p.grand_canonical = int == 1;
+        } else if check_words(k, "NGCInitNelec") {
+            p.gc_init_nelec = int64;
+        } else if check_words(k, "NVMCCalMode") {
             p.vmc_calc_mode = int64;
         } else if check_words(k, "NLanczosMode") {
             p.lanczos_mode = int64;
@@ -308,6 +327,25 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
              or DSROptStepDt < 0 with NSRCG=0.",
             p.nsrcg
         )));
+    }
+    if p.grand_canonical {
+        if let Some(name) = invalid_gc_integer {
+            return Err(invalid(format!(
+                "GC {name} must be an exact integer in int range."
+            )));
+        }
+        if p.nsite <= 0 || p.nsite > i64::from(i32::MAX) / 2 {
+            return Err(invalid(
+                "GC Nsite must be positive and 2*Nsite must fit in int".into(),
+            ));
+        }
+        if !(-1..=2 * p.nsite).contains(&p.gc_init_nelec) {
+            return Err(invalid(
+                "NGCInitNelec must satisfy 0 <= NGCInitNelec <= 2*Nsite or -1".into(),
+            ));
+        }
+        // Dimension the shared electron buffers for the entire Fock space.
+        p.nelec = p.nsite;
     }
     validate_lanczos_keys(&p)?;
     Ok(p)
