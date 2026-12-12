@@ -496,6 +496,7 @@ dependencies = [
  "mvmc-expert-parsers",
  "num-complex",
  "pfapack",
+ "qd",
  "rayon",
  "sfmt19937",
  "spindle",

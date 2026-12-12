@@ -847,7 +847,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             let sample_result = if data.modpara.grand_canonical {
                 crate::gc::sample(data, state, rng).map(|_| ())
             } else if use_fsz && data.backflow.is_some() {
-                crate::sampling::backflow::sample(data, state, rng).map(|_| ())
+                crate::sampling::backflow::sample(data, state, rng, reducer).map(|_| ())
             } else if use_fsz {
                 if all_complex {
                     crate::sampling::driver::vmc_make_sample_fsz_with_reducer_timed(
@@ -1356,7 +1356,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
             if data.modpara.grand_canonical {
                 crate::gc::sample(data, state, rng)
             } else if use_fsz && data.backflow.is_some() {
-                crate::sampling::backflow::sample(data, state, rng)
+                crate::sampling::backflow::sample(data, state, rng, reducer)
             } else if use_fsz {
                 if all_complex {
                     Ok(

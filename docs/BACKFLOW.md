@@ -55,11 +55,22 @@ retains the real and imaginary parts and writes zero uncertainty.
 A hop or exchange can change the pairing between two unmoved particles.
 Rust rebuilds the occupied pairing block for each proposal and virtual
 operator move. Every sector must admit an inverse before a move is committed.
-For normal orbitals Rust uses LU for both the trial overlap and the committed block. C can use
-a full skew Pfaffian for the trial and extended precision for the acceptance
-comparison. Rounding near a node or an acceptance threshold can therefore
-differ. Each rank computes all sectors of its chain. This implementation
-prioritizes correctness over incremental updates.
+A single positive identity transformation uses LU for the normal trial
+overlap. Other transformations and numerical recovery use the complex
+upper-triangle partial skew factorization from C's `ZSKPFA`. An accepted
+trial must also pass the test with its prepared LU value. Both tests and
+any recovery reuse one SFMT draw. A failed inverse preparation triggers
+one skew reevaluation and, if still accepted, one more inverse attempt.
+An unresolved failure stops the run before committing the move.
+
+The normal log test rounds the high and low parts of each addition to the
+64 significant bits of x86 Linux C `long double`. It evaluates close logarithms
+in extra precision. Differences in platform logarithms and BLAS operations
+can still affect cases arbitrarily close to a threshold. General orbitals
+use the C FSZ exponential test. Ranks in each sampling group share a chain,
+evaluate disjoint projection sectors and agree on factorization status
+before summing the overlap. Measurements still use every sector for each
+owned sample. See the [near-node probe and MPI profile](../tests/fixtures/backflow_nodes_809/README.md).
 
 Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`.
 Normal BackFlow excludes RBM and active OptTrans. The CPU supports

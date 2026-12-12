@@ -303,3 +303,78 @@ mod mpi_run {
         }
     }
 }
+
+/// #809. One chain per world, including ranks with empty QP ranges for
+/// identity projection. Every rank must end with the serial C v1.5.0 samples
+/// and SFMT state even when the projection spans multiple MPI ranks.
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "explicit 2/4-rank MPI launch with timeout"]
+fn grouped_backflow_matches_c_sampler_and_rng_on_each_rank() {
+    use mvmc_core::{prepare_phys_cal, vmc_phys_cal_with_reducer};
+    let world = mvmc_core::mpi::MpiContext::initialize().unwrap();
+    let width = world.world_size();
+    assert!(matches!(width, 2 | 4));
+    let group = world.split_groups(width).unwrap();
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for (mode, input, parameters, reference) in [
+        (
+            "real",
+            "backflow_805/inputs/namelist.def",
+            "init.dat",
+            "backflow_805/expected",
+        ),
+        (
+            "cmp",
+            "backflow_805/inputs/namelist_ap_complex.def",
+            "complex.dat",
+            "backflow_805/expected_ap_complex",
+        ),
+        (
+            "fsz",
+            "backflow_fsz_809/namelist_complex_free_phys.def",
+            "initial_complex.dat",
+            "backflow_fsz_809/expected_complex_free",
+        ),
+    ] {
+        let namelist = base.join(input);
+        let params = namelist.with_file_name(parameters);
+        let mut prep =
+            prepare_phys_cal(&namelist, Some(&params), mode, None, &group, false).unwrap();
+        prep.data.modpara.nsplit_size = width as i64;
+        let result = vmc_phys_cal_with_reducer(prep, None, &group).unwrap();
+        let c = result.state.electron_config;
+        let mut words = [0; 624];
+        result.final_rng.dump_rand32(&mut words);
+        let reference = fs::read_to_string(base.join(reference).join("state.txt")).unwrap();
+        let expected = |field: &str| {
+            reference
+                .lines()
+                .find_map(|line| {
+                    let mut tokens = line.split_whitespace();
+                    (tokens.next() == Some(field)).then(|| {
+                        tokens
+                            .map(|s| s.parse::<i64>().unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .unwrap()
+        };
+        assert_eq!(c.ele_idx, expected("ele_idx"), "{input}");
+        assert_eq!(c.ele_num, expected("ele_num"), "{input}");
+        assert_eq!(c.ele_cfg, expected("ele_cfg"), "{input}");
+        assert_eq!(c.ele_spn, expected("ele_spn"), "{input}");
+        assert_eq!(c.ele_proj_cnt, expected("ele_proj_cnt"), "{input}");
+        assert_eq!(&c.counter[..6], expected("counter"), "{input}");
+        assert_eq!(
+            result.final_rng.words_consumed() as i64,
+            expected("draws")[0],
+            "{input}"
+        );
+        assert_eq!(
+            words.map(i64::from).as_slice(),
+            expected("next624"),
+            "{input}"
+        );
+    }
+}

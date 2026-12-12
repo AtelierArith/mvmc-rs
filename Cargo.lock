@@ -713,6 +713,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "pfapack",
+ "qd",
  "rayon",
  "serde",
  "serde_json",

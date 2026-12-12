@@ -224,7 +224,7 @@ pub fn vmc_make_sample_real_engine<
     repair: &mut SamplerRepair,
 ) -> Result<SampleStats, NormalInitializationError> {
     if data.backflow.is_some() {
-        return super::backflow::sample(data, state, rng)
+        return super::backflow::sample(data, state, rng, reducer)
             .map_err(NormalInitializationError::Backflow);
     }
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.
@@ -582,7 +582,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
     reducer: &R,
 ) -> Result<SampleStats, NormalInitializationError> {
     if data.backflow.is_some() {
-        return super::backflow::sample(data, state, rng)
+        return super::backflow::sample(data, state, rng, reducer)
             .map_err(NormalInitializationError::Backflow);
     }
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.

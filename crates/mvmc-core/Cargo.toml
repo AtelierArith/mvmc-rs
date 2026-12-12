@@ -26,6 +26,7 @@ tenferro-runtime = { version = "0.13.0", default-features = false }
 num-complex = { workspace = true }
 num-rational = { version = "0.4", optional = true }
 num-traits = { version = "0.2", optional = true }
+qd = { version = "0.8", default-features = false }
 blas = { workspace = true }
 lapack = { workspace = true }
 tracing = { workspace = true }
