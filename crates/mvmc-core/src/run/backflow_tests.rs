@@ -18,7 +18,7 @@ fn single_step_restart_preserves_both_complex_parameter_blocks() {
         .map(|s| s.parse::<f64>().unwrap())
         .collect::<Vec<_>>();
     let packed = crate::pack_parameters(&data).unwrap();
-    for (i, triple) in values[6..].chunks_exact(3).enumerate() {
+    for (i, triple) in values[6..].as_chunks::<3>().0.iter().enumerate() {
         let z = Complex64::new(triple[0], triple[1]);
         assert!((packed[i] - z).norm() <= f64::EPSILON);
     }
