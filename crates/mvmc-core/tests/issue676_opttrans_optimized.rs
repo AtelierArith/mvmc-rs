@@ -72,7 +72,7 @@ fn enabled_opttrans_optimization_moves_the_real_weights() {
     let mut config = RunConfig::new(steps, "real");
     config.nsmp = Some(1);
     config.initial_def = InitialDef::None;
-    config.enable_opt_trans = Some(true);
+    config.enable_opt_trans = true;
     config.output_dir = Some(directory.join("output"));
     let capture = mvmc_core::sr::observer::capture().unwrap();
     mvmc_core::run::run_para_opt_from_namelist_observed(

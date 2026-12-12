@@ -433,7 +433,7 @@ fn setup(cell: &Cell, dest: &Path, steps_override: Option<(i64, i64, i64)>) -> P
     let mut run = RunConfig::new(steps, mode);
     run.initial_def = InitialDef::None;
     run.output_dir = Some(dest.join("out"));
-    run.enable_opt_trans = Some(cell.opttrans);
+    run.enable_opt_trans = cell.opttrans;
     Prepared {
         namelist,
         run,

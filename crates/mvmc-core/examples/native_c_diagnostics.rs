@@ -11,7 +11,7 @@ fn main() {
     let mut config = RunConfig::new(1, "cmp");
     config.nsmp = Some(1);
     config.initial_def = InitialDef::None;
-    config.enable_opt_trans = Some(opt_trans);
+    config.enable_opt_trans = opt_trans;
     config.output_dir = Some(out.join("output"));
     let mut capture = mvmc_core::sr::observer::capture_with_normalized().unwrap();
     let (_, state, rng) = mvmc_core::run::run_para_opt_from_namelist_observed(

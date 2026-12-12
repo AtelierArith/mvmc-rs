@@ -783,17 +783,14 @@ fn check_cli_and_library_model(
         "{case}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let summary = mvmc_core::run_para_opt_from_namelist(
-        namelist,
-        mvmc_core::RunConfig {
-            nsmp: Some(1),
-            seed: Some(1),
-            enable_opt_trans: Some(opt_trans),
-            output_dir: Some(dir.0.join(format!("library-{case}-{suffix}"))),
-            ..mvmc_core::RunConfig::new(1, mode)
-        },
-    )
-    .unwrap();
+    let mut config = mvmc_core::RunConfig::new(1, mode);
+    config.nsmp = Some(1);
+    config.seed = Some(1);
+    config.output_dir = Some(dir.0.join(format!("library-{case}-{suffix}")));
+    if opt_trans {
+        config.enable_opt_trans = true;
+    }
+    let summary = mvmc_core::run_para_opt_from_namelist(namelist, config).unwrap();
     assert_eq!(summary.status, 0);
     for name in [
         "zvo_out.dat",

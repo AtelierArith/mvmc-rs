@@ -84,7 +84,7 @@ fn check(case: &str, cg: bool, store: i64) {
     let mut config = RunConfig::new(1, "real");
     config.initial_def = InitialDef::None;
     config.output_dir = Some(work.join("output"));
-    config.enable_opt_trans = Some(case == "opt_real");
+    config.enable_opt_trans = case == "opt_real";
     let (_, state, _) =
         run_para_opt_from_namelist_observed(&namelist, config, &SingleProcessReducer).unwrap();
     fs::remove_dir_all(&work).unwrap();

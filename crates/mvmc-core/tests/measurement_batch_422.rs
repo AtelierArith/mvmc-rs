@@ -104,7 +104,7 @@ fn optimization(
     let mut config = RunConfig::new(3, mode);
     config.output_dir = Some(output.clone());
     config.seed = Some(1);
-    config.enable_opt_trans = Some(opt_trans);
+    config.enable_opt_trans = opt_trans;
     mvmc_core::run_para_opt_from_namelist(inputs.join("namelist.def"), config)
         .unwrap_or_else(|e| panic!("{fixture} batch={batch}: {e}"));
     let files = snapshot(&output);

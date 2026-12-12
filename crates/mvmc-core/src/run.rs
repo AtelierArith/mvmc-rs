@@ -1596,9 +1596,8 @@ pub struct RunConfig {
     pub seed: Option<i64>,
     /// Initial parameter file selection.
     pub initial_def: InitialDef,
-    /// C-style OptTrans activation. `None` preserves the library's Julia
-    /// definition-file default; `Some(false)` ignores OptTrans definitions.
-    pub enable_opt_trans: Option<bool>,
+    /// C-style OptTrans activation, disabled unless explicitly requested.
+    pub enable_opt_trans: bool,
     /// C `-F` / `NFileFlushInterval`; `None` is C's default of 1.
     pub file_flush_interval: Option<i64>,
     /// C `-b` (`FlagBinary`): write `_varbin_` files instead of `_var` text files.
@@ -1606,7 +1605,7 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    /// Construct a configuration with Julia's optional argument defaults.
+    /// Construct the default optimization configuration for the given run length and mode.
     pub fn new(nsteps: i64, mode: impl Into<String>) -> Self {
         Self {
             nsteps,
@@ -1615,7 +1614,7 @@ impl RunConfig {
             output_dir: None,
             seed: None,
             initial_def: InitialDef::Auto,
-            enable_opt_trans: None,
+            enable_opt_trans: false,
             file_flush_interval: None,
             binary_output: false,
         }
@@ -1739,16 +1738,10 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
     timer.start(1);
     timer.start(11);
     let parsed = (|| {
-        let data = match config.enable_opt_trans {
-            Some(enabled) => {
-                mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&namelist_path, enabled)
-            }
-            // The production runner follows C's FlagOptTrans contract: a
-            // definition file alone does not activate optimized translation.
-            None => {
-                mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&namelist_path, false)
-            }
-        }
+        let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            &namelist_path,
+            config.enable_opt_trans,
+        )
         .map_err(|e| e.to_string())?;
         timer.stop(11);
         crate::validation::validate_para_opt(&data)?;
