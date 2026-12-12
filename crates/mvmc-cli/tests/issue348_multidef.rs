@@ -260,32 +260,8 @@ fn m_requires_a_directory_list_and_a_namelist() {
 }
 
 #[cfg(feature = "mpi")]
-fn mpi_cli_command() -> Command {
-    let version = Command::new("mpirun").arg("--version").output().unwrap();
-    assert!(version.status.success(), "cannot identify MPI launcher");
-    let metadata = format!(
-        "{}{}",
-        String::from_utf8_lossy(&version.stdout),
-        String::from_utf8_lossy(&version.stderr)
-    );
-    let mut command = Command::new("timeout");
-    command.args(["--kill-after=5s", "120s", "mpirun"]);
-    if metadata.contains("Open MPI") || metadata.contains("OpenRTE") {
-        command.arg("--oversubscribe");
-    } else {
-        assert!(
-            metadata.contains("HYDRA build details"),
-            "unsupported MPI launcher metadata: {metadata}"
-        );
-        command.arg("-disable-auto-cleanup");
-    }
-    command
-        .env("OMPI_ALLOW_RUN_AS_ROOT", "1")
-        .env("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
-        .env("OPENBLAS_NUM_THREADS", "1")
-        .env("OMP_NUM_THREADS", "1");
-    command
-}
+#[path = "support/mpi.rs"]
+mod mpi;
 
 /// Copy `source` (inputs and `zqp_opt.dat`) to a fresh directory next to it.
 #[cfg(feature = "mpi")]
@@ -308,7 +284,7 @@ fn multidef_groups_match_own_single_runs_and_c_fixture() {
     for world in [2_usize, 3, 4] {
         let dir = TestDir::new(&format!("mpi-{world}"));
         setup(&dir.0);
-        let output = mpi_cli_command()
+        let output = mpi::cli_command("120s")
             .current_dir(&dir.0)
             .arg("-n")
             .arg(world.to_string())
@@ -338,7 +314,7 @@ fn multidef_groups_match_own_single_runs_and_c_fixture() {
             let mut command = if width == 1 {
                 mvmc()
             } else {
-                let mut command = mpi_cli_command();
+                let mut command = mpi::cli_command("120s");
                 command
                     .arg("-n")
                     .arg(width.to_string())
@@ -384,7 +360,7 @@ fn bad_group_directory_and_small_world_fail_collectively() {
     let dir = TestDir::new("mpi-bad");
     setup(&dir.0);
     fs::write(dir.0.join("bad.txt"), "a\nnope\n").unwrap();
-    let output = mpi_cli_command()
+    let output = mpi::cli_command("120s")
         .current_dir(&dir.0)
         .args(["-n", "2"])
         .arg(env!("CARGO_BIN_EXE_mvmc"))
@@ -399,7 +375,7 @@ fn bad_group_directory_and_small_world_fail_collectively() {
     );
     assert!(!dir.0.join("a/output").exists());
 
-    let output = mpi_cli_command()
+    let output = mpi::cli_command("120s")
         .current_dir(&dir.0)
         .args(["-n", "2"])
         .arg(env!("CARGO_BIN_EXE_mvmc"))

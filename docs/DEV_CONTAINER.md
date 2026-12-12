@@ -292,10 +292,11 @@ workers and separately supports an explicit item threshold for pooled runs.
 
 ## Explicit MPI gates (#392)
 
-The `#[ignore]`d MPI tests are invisible to ordinary CI. Run all of them (2 and 4
-ranks, every parameter cell they need, plus the `mvmc-cli` MPI tests) inside the
-container with `scripts/run_explicit_mpi_gates.sh /tmp/new-scratch-dir`; every line
-must end in `rc=0`. Run it after changing validation, initialization, run-log output
-files or the grouped (`NSplitSize`) paths.
+Run the explicit core and CLI MPI regression matrix inside the container with
+`scripts/run_explicit_mpi_gates.sh /tmp/new-scratch-dir`. The script discovers
+its selected ignored tests and executable paths with nextest and `jq`. Set
+`MPIEXEC` to select the launcher for both sets of tests. Each line in
+`cells.txt` should end in `rc=0`. Run the matrix after changing validation,
+initialization, run-log output files or the grouped (`NSplitSize`) paths.
 
 2026-10-10 hybrid measurements and Julia optimization: [report](../benchmark/mpi_comparison/results/linux-x86_64-hybrid-20261010.md).

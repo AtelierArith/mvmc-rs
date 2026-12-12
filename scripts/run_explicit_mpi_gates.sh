@@ -1,9 +1,10 @@
 #!/bin/bash
-# Run every explicit MPI gate (ignored tests of the `mpi` feature) at 2 and 4 ranks.
+# Run the explicit MPI regression matrix for the core and CLI at 2 and 4 ranks.
 #
 # Explicit developer / dispatched-CI command (#392, #179); never invoked by Cargo or
-# normal tests. Run from the repository root with an MPICH `mpiexec` on PATH (the Dev
-# Container, or the PMI1/Hydra provider of optional-gates.yml):
+# normal tests. Run from the repository root with nextest, jq and an MPICH
+# `mpiexec` on PATH (the Dev Container, or the PMI1/Hydra provider of optional-gates.yml).
+# Set MPIEXEC to select a launcher for both the core and CLI tests:
 #
 #   scripts/run_explicit_mpi_gates.sh /tmp/mvmc-mpi-gates
 #
@@ -13,9 +14,10 @@
 # fails closed: a nonzero exit if any cell fails, if fewer cells than the expected
 # minimum ran, or if provenance cannot be recorded. It writes into <dir>:
 #   provenance.txt   revision, toolchain, launcher, binary digests
+#   inventory.json   test names and executable paths reported by nextest
 #   cells.txt        one line per executed cell with its exit status
 #   summary.md       Pass/Fail table (status vocabulary of the optional-gates ledger)
-set -uo pipefail
+set -euo pipefail
 out=${1:?new scratch directory for gate outputs}
 [[ ! -e $out ]] || { echo "refusing to reuse $out" >&2; exit 2; }
 mkdir -p "$out"
@@ -23,47 +25,83 @@ export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-HASWELL} OMP_NUM_THREADS=1 OPENBLA
   MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
 profile=test-fast
 min_cells=${MVMC_MIN_MPI_GATE_CELLS:-85}
-# Cargo names each test binary on stderr; its path inside the target directory is not stable.
-cargo test --locked -p mvmc-core --features mpi --profile $profile --no-run --color never \
-  2>&1 | tee "$out/build.log" || exit 2
-mpiexec=${MPIEXEC:-mpiexec}
+launcher=$(command -v "${MPIEXEC:-mpiexec}") || { echo 'MPI launcher not found' >&2; exit 2; }
+# CLI tests set their own working directories before launching MPI.
+export MVMC_MPI_LAUNCHER
+MVMC_MPI_LAUNCHER=$(realpath -s -- "$launcher")
+launcher_version=$("$MVMC_MPI_LAUNCHER" --version 2>&1)
 inputs=extern/Julia-mVMC/examples/inputs/heisenberg_chain_real/namelist.def
 status=0
 cells=0
+: > "$out/cells.txt"
 
 {
   echo "revision=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "uname=$(uname -srm)"
   echo "rustc=$(rustc -V)"
-  echo "launcher=$("$mpiexec" --version 2>&1 | head -2 | tr '\n' ' ')"
-  echo "mpichversion=$(mpichversion 2>/dev/null | head -1 | tr -s ' ')"
-  echo "threads=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OPENBLAS_CORETYPE=$OPENBLAS_CORETYPE"
+  printf 'launcher=%s\nlauncher_version:\n%s\n' "$MVMC_MPI_LAUNCHER" "$launcher_version"
+  echo "threads=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 OPENBLAS_CORETYPE=$OPENBLAS_CORETYPE"
   echo "profile=$profile features=mpi"
   echo "min_cells=$min_cells"
 } > "$out/provenance.txt" || exit 2
 
-# run <binary-name> <ranks> <extra env...>: every ignored test of the binary.
+rank_suites=(
+  mpi_issue178_support_matrix mpi_issue178_preparation_contract
+  mpi_issue178_sr_failure mpi_issue179_collectives mpi_issue179_mapping mpi_issue196_world
+  mpi_issue234_summary mpi_issue274_normal_initialization
+  mpi_issue177_seed_lifecycle mpi_physcal_callback_contract mpi_physcal grouped_nsplit_349
+  mpi_issue179_matrix
+)
+core_suites=(
+  "${rank_suites[@]}"
+  mpi_issue179_physcal_singleton issue182_mpi_inner_physcal mpi_issue178_preflight
+  mpi_issue178_sampling_failure mpi_issue179_state mpi_issue179_literal_operator
+  issue283_mode_preflight mpi_issue179_parallel_literals
+)
+cli_suites=(runtime_contract issue348_multidef issue743_sampler_drift)
+test_targets=()
+for name in "${core_suites[@]}" "${cli_suites[@]}"; do
+  test_targets+=(--test "$name")
+done
+
+if ! cargo nextest list --locked -p mvmc-core -p mvmc-cli --features mpi \
+  --cargo-profile "$profile" "${test_targets[@]}" --run-ignored only --message-format json \
+  > "$out/inventory.json" 2> "$out/build.log"; then
+  cat "$out/build.log" >&2
+  exit 2
+fi
+
+declare -A binaries ignored_tests
+load_suite() {
+  local package=$1 name=$2 entry bin digest
+  entry=$(jq -er --arg package "$package" --arg name "$name" '
+    [."rust-suites"[] | select(."package-name" == $package and ."binary-name" == $name and .kind == "test")]
+    | if length != 1 then error("missing or ambiguous test binary: " + $package + "::" + $name)
+      else .[0] end
+    | [(.testcases // {}) | to_entries[] | select(.value.ignored) | .key] as $tests
+    | if ($tests | length) == 0 then error("no ignored tests: " + $package + "::" + $name)
+      else ."binary-path", $tests[] end
+  ' "$out/inventory.json") || exit 2
+  bin=${entry%%$'\n'*}
+  [[ -x $bin ]] || { printf 'test binary is not executable: %s\n' "$bin" >&2; exit 2; }
+  digest=$(sha256sum < "$bin")
+  printf 'binary_sha256 %s %s %s\n' "$name" "${digest%% *}" "$bin" >> "$out/provenance.txt"
+  binaries[$name]=$bin
+  ignored_tests[$name]=${entry#*$'\n'}
+}
+for name in "${core_suites[@]}"; do load_suite mvmc-core "$name"; done
+for name in "${cli_suites[@]}"; do load_suite mvmc-cli "$name"; done
+
+# run <binary-name> <ranks> <extra env...>: every ignored test of the selected suite.
 run() {
   local name=$1 n=$2
   shift 2
-  local bin tests t base rc
-  bin=$(sed -n "s|^ *Executable tests/$name\.rs (\(.*\))\$|\1|p" "$out/build.log")
-  if [[ ! -x $bin ]]; then
-    echo "$name n=$n $* rc=NO-BINARY" | tee -a "$out/cells.txt"
-    status=1
-    return
-  fi
-  tests=$("$bin" --ignored --list 2>/dev/null | sed -n 's/: test$//p')
-  if [[ -z $tests ]]; then
-    echo "$name n=$n $* rc=NO-TESTS" | tee -a "$out/cells.txt"
-    status=1
-    return
-  fi
-  echo "binary_sha256 $name $(sha256sum "$bin" | cut -d' ' -f1)" >> "$out/provenance.txt"
-  for t in $tests; do
+  local t base rc
+  while IFS= read -r t <&3; do
     base=$out/$name-$n-$(echo "$t$*" | md5sum | cut -c1-8)
     mkdir -p "$base"
+    rc=0
     env "MPI_ISSUE178_MATRIX_OUTPUT=$base/o" "MPI_ISSUE178_PREPARATION_OUTPUT=$base/o" \
       "MPI_ISSUE178_SR_OUTPUT=$base/o" "MPI_ISSUE178_OUTPUT=$base/o" \
       "MPI179_SINGLETON_OUTPUT=$base/o" "MPI_PHYSCAL_CALLBACK_OUTPUT=$base/o" \
@@ -71,22 +109,17 @@ run() {
       "MPI_ISSUE234_SUMMARY_OUTPUT=$base/o" "MPI_ISSUE349_OUTPUT=$base/o" \
       "MPI_ISSUE179_MATRIX_OUTPUT=$base/o" \
       "MPI179_EXPECT_RANKS=$n" "MPI196_EXPECT_RANKS=$n" MVMC_RS_MPI_PHYSICAL=1 "$@" \
-      timeout 300 "$mpiexec" -n "$n" "$bin" --ignored --exact "$t" --nocapture \
-      > "$base.log" 2>&1
-    rc=$?
+      timeout --kill-after=5s 300s "$MVMC_MPI_LAUNCHER" -n "$n" "${binaries[$name]}" \
+      --ignored --exact "$t" --nocapture > "$base.log" 2>&1 || rc=$?
     echo "$name $t n=$n $* rc=$rc" | tee -a "$out/cells.txt"
     cells=$((cells + 1))
     [[ $rc -eq 0 ]] || status=1
-  done
+  done 3<<< "${ignored_tests[$name]}"
 }
 
 for n in 2 4; do
-  for name in mpi_issue178_support_matrix mpi_issue178_preparation_contract \
-    mpi_issue178_sr_failure mpi_issue179_collectives mpi_issue179_mapping mpi_issue196_world \
-    mpi_issue234_summary mpi_issue274_normal_initialization \
-    mpi_issue177_seed_lifecycle mpi_physcal_callback_contract mpi_physcal grouped_nsplit_349 \
-    mpi_issue179_matrix; do
-    run $name $n
+  for name in "${rank_suites[@]}"; do
+    run "$name" "$n"
   done
   for th in 1 2 4; do run mpi_issue179_physcal_singleton $n MVMC_RS_INNER_THREADS=$th; done
   for w in 1 2; do
@@ -112,29 +145,14 @@ done
 run mpi_issue179_literal_operator 2
 run issue283_mode_preflight 2
 run mpi_issue179_parallel_literals 4
-# CLI gates launch mpirun themselves.
-cargo test --locked -p mvmc-cli --features mpi --profile $profile --test runtime_contract \
-  -- --ignored > "$out/cli-runtime-contract.log" 2>&1
-rc=$?
-echo "mvmc-cli runtime_contract --ignored rc=$rc" | tee -a "$out/cells.txt"
-cells=$((cells + 1))
-[[ $rc -eq 0 ]] || status=1
-
-# MultiDef mode (`-m N`, #348): launches mpirun at 2, 3 and 4 ranks itself.
-cargo test --locked -p mvmc-cli --features mpi --profile $profile --test issue348_multidef \
-  -- --ignored > "$out/cli-multidef-348.log" 2>&1
-rc=$?
-echo "mvmc-cli issue348_multidef --ignored rc=$rc" | tee -a "$out/cells.txt"
-cells=$((cells + 1))
-[[ $rc -eq 0 ]] || status=1
-
-# MultiDef drift file names (#743): launches mpirun at 3 and 4 ranks itself.
-cargo test --locked -p mvmc-cli --features mpi --profile $profile --test issue743_sampler_drift \
-  -- --ignored > "$out/cli-drift-743.log" 2>&1
-rc=$?
-echo "mvmc-cli issue743_sampler_drift --ignored rc=$rc" | tee -a "$out/cells.txt"
-cells=$((cells + 1))
-[[ $rc -eq 0 ]] || status=1
+# CLI tests launch MPI themselves. Match Cargo's test working directory.
+for name in "${cli_suites[@]}"; do
+  rc=0
+  (cd crates/mvmc-cli && "${binaries[$name]}" --ignored) > "$out/cli-$name.log" 2>&1 || rc=$?
+  echo "mvmc-cli $name --ignored rc=$rc" | tee -a "$out/cells.txt"
+  cells=$((cells + 1))
+  [[ $rc -eq 0 ]] || status=1
+done
 
 if [[ $cells -lt $min_cells ]]; then
   echo "only $cells cells ran (expected at least $min_cells): failing closed" >&2
