@@ -163,6 +163,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
         }
         let full_path = base_dir.join(file_name);
         let required = (data.modpara.grand_canonical && file_type.starts_with("Orbital"))
+            || (file_type == "OrbitalGeneral" && data.modpara.nmp_trans < 0)
             || matches!(
                 file_type.as_str(),
                 "DH2"
@@ -508,18 +509,15 @@ fn validate_green_definition(
     let count = lines
         .get(1)
         .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| invalid(format!("{family}: missing or invalid declared row count")))?;
-    // Original C readers return immediately for NArray==0, ignoring body rows.
-    if count == 0 {
+    if count == 0 && lines.len() <= 5 {
         return Ok(0);
     }
     let mut actual = 0;
     for (index, line) in lines.iter().enumerate().skip(5) {
         let cleaned = utils::file::clean_line(line);
-        if cleaned.is_empty() {
-            continue;
-        }
         let tokens = utils::file::split_def_line(cleaned);
         if tokens.len() < fields {
             return Err(invalid(format!(
@@ -756,7 +754,11 @@ fn parse_file_by_type(
             let section = orbital::parse_orbital_def(
                 path,
                 data.modpara.nsite,
-                orbital::OrbitalKind::General,
+                if data.modpara.nmp_trans < 0 {
+                    orbital::OrbitalKind::GeneralAntiperiodic
+                } else {
+                    orbital::OrbitalKind::General
+                },
             )?;
             complex_header = Some((file_type, section.complex_type));
             data.modpara.n_orbital_idx = section.n_orbital_idx;

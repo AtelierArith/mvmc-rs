@@ -65,7 +65,7 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | Key | Meaning | C default | Rust default |
 |-----|---------|-----------|--------------|
 | `CDataFileHead`, `CParaFileHead` | prefix of data (`zvo`) / parameter (`zqp`) output files | – (required line) | `zvo`, `zqp` |
-| `OutputDir` | Output path relative to the namelist or absolute, without whitespace. `--out-dir` takes precedence. | `output` | `output` |
+| `OutputDir` | Output path relative to the namelist or absolute, without whitespace. Each combined prefix (directory, slash and file head) must fit in 191 bytes. `--out-dir` takes precedence. | `output` | `output` |
 | `NVMCCalMode` | 0: optimize, 1: physical quantities (the CLI requires it to agree with `--physcal`, [8.1](08-running.md#selecting-the-calculation)) | 0 | 0 |
 | `NLanczosMode` | 0 none, 1 energy, 2 energy + Green functions (PhysCal only) | 0 | 0 |
 | `NLanczosStep` | 1 for one step, 2 for the electronic or pure-spin second step (PhysCal mode 1 only) | 1 | 1 |
@@ -112,7 +112,7 @@ the formats are:
 | `DH2`, `DH4` | partner-site tables and `idx optflag` | `expert.rst:1608`, `1744` |
 | `*RBM_*` | index tables and `idx optflag` | `expert.rst:1885-2285` |
 | `Orbital`/`OrbitalAntiParallel` | $N_s^2$ rows `i j idx` (sign convention in the manual), then `idx optflag` | `expert.rst:2285` |
-| `OrbitalParallel`, `OrbitalGeneral` | spin-resolved variants | `expert.rst:2420`, `2557` |
+| `OrbitalParallel`, `OrbitalGeneral` | spin-resolved variants. With `NMPTrans < 0`, `OrbitalGeneral` requires one `i spin_i j spin_j idx sign` row per upper-triangle pair (sign ±1), then one `idx optflag` row per index (flag 0 or 1) | `expert.rst:2420`, `2557` |
 | `TransSym` | `NQPTrans` lines `idx Re(weight) Im(weight)`, then `idx site mapped_site sign` rows | `expert.rst:2705` |
 | `OneBodyG` | `i σ j σ'` | `expert.rst:2921` |
 | `TwoBodyG` | `i σ j σ' k τ l τ'` | `expert.rst:3019` |
@@ -192,11 +192,16 @@ Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/m
    complete record wins). C passes it as the second positional argument of the driver
    (`vmcmain.c`, `ReadInitParameter`, `parameter.c:95`); Rust reads it with `read_initial_def`
    (`crates/mvmc-core/src/initial_params.rs:78`) and the CLI option `--initial-def auto|none|PATH`
-   (`auto` loads a neighbouring `initial.def` if present). The number of floats must match
+   (`auto` loads a neighbouring `initial.def` if present). The number of floats per record must match
    $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ (`load_para_triples`).
 3. The **`In*` files** (`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): a header
    and rows `idx Re Im` — the same format as the per-block files `zqp_*_opt.dat` written by a run
    ([9.3](09-output-files.md#93-optimized-parameters)), so a run's output can be fed back directly.
+
+Records may wrap across lines. Start each new record on a fresh line.
+Every parameter in every record must have finite real and imaginary parts.
+Use `ComplexType 0` for `Gutzwiller` and `Jastrow` and set the imaginary parts of their initial values to zero.
+Each `In*` header count must match its definition. Supply each index once in `InGutzwiller` and `InJastrow`.
 
 For a fixed-parameter PhysCal run the parameter file given to `--physcal` is read with `read_opt_para_file`
 (`crates/mvmc-core/src/initial_params.rs:102`).

@@ -196,3 +196,18 @@ of every declared slot; parameter, energy and sampling/RNG golden values stay
 unchanged. Output formatting and the treatment of other factors retain their
 existing contracts and are not claimed as full C I/O parity.
 
+
+## C 1.5.0 anti-periodic declarations (#813)
+
+`ap_150.txt` records the v1.5.0 AP reader's rejection or indexed flags for
+the 92 anti-periodic inputs in `c_general_reader.txt`. The original reader
+fixture remains the reference for periodic mode and the accepted matrices.
+The AP probe uses GCC 13.3.0, Linux x86_64, `-std=c11 -O0`. It only exercises
+the reader, with no Rust, BLAS, Julia or MPI dependency. The script verifies
+the SHA-256 digest of `readdef.c` at fbe4d1da and extracts lines 154–163,
+the complete ReadBuffIntCmpFlg definition and lines 5677–5965.
+
+```sh
+c_toolbox/orbital_general_813/generate.sh /tmp/mvmc150 > tests/fixtures/orbital_general/ap_150.txt
+cargo nextest run -p mvmc-expert-parsers --test c_general_orbital
+```

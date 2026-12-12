@@ -41,7 +41,7 @@ fn record(header: &str, count: usize, rows: &str) -> String {
 }
 
 #[test]
-fn original_complex_gutzwiller_overlay_preserves_both_components() {
+fn original_complex_gutzwiller_overlay_is_invalid_since_c150() {
     let bundle = Bundle::new(
         "--------------------\nModel_Parameters 0\n--------------------\nVMC_Cal_Parameters\n--------------------\nCDataFileHead zvo\nCParaFileHead zqp\n--------------------\nNsite 2\nNe 1\n",
         "Gutzwiller g.def\nInGutzwiller in.def\n",
@@ -52,8 +52,8 @@ fn original_complex_gutzwiller_overlay_preserves_both_components() {
     );
     let mut data = parse_expert_mode_files(bundle.0.join("namelist.def")).unwrap();
     assert!(data.input_errors.is_empty());
-    read_input_parameters(&mut data, bundle.0.join("namelist.def")).unwrap();
-    assert_eq!(data.gutzwiller_terms[0].value, C::new(0.5, 0.3));
+    let error = read_input_parameters(&mut data, bundle.0.join("namelist.def")).unwrap_err();
+    assert!(error.contains("zero imaginary part"));
 }
 
 #[test]

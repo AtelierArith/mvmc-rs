@@ -1,59 +1,12 @@
 //! Julia-compatible optional parameter overlays, applied in namelist order.
 use super::file::{
     clean_line, julia_parse_float, julia_parse_int, parse_namelist_content, read_def_file,
-    safe_parse_float, safe_parse_int, split_def_line,
+    split_def_line,
 };
 use super::parameter_init::n_slater;
 use crate::types::ExpertModeData;
 use num_complex::Complex64;
-use std::{
-    collections::{BTreeMap, HashSet},
-    io,
-    path::Path,
-};
-
-/// Parse a permissive In*.def record, retaining Julia's numeric fallbacks.
-/// Missing files produce an empty map; duplicate indices keep the last value.
-pub fn parse_input_parameter_file(path: impl AsRef<Path>) -> io::Result<BTreeMap<i64, Complex64>> {
-    let path = path.as_ref();
-    if !path.is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let content = read_def_file(path)?;
-    let lines: Vec<_> = content.split('\n').collect();
-    let mut params = BTreeMap::new();
-    if lines.len() < 6 {
-        return Ok(params);
-    }
-    let header = split_def_line(lines[1]);
-    let expected = header
-        .get(1)
-        .map(|token| safe_parse_int(token, 0))
-        .unwrap_or(0);
-    for line in &lines[5..] {
-        let tokens = split_def_line(line);
-        if tokens.len() >= 3 {
-            let index = safe_parse_int(tokens[0], -1);
-            if index >= 0 {
-                params.insert(
-                    index,
-                    Complex64::new(
-                        safe_parse_float(tokens[1], 0.0),
-                        safe_parse_float(tokens[2], 0.0),
-                    ),
-                );
-            }
-        }
-    }
-    if expected > 0 && params.len() != expected as usize {
-        eprintln!(
-            "warning: Parameter count mismatch in {}: expected {expected}, got {}",
-            path.display(),
-            params.len()
-        );
-    }
-    Ok(params)
-}
+use std::{collections::HashSet, path::Path};
 
 /// Validate a complete indexed overlay before returning any parameter values.
 /// Header counts, indices, duplicates, row width and finite values are strict.
@@ -74,8 +27,9 @@ pub fn parse_indexed_input_parameter_file_strict(
     let count = header
         .get(1)
         .ok_or_else(|| format!("{label}: {location}:2 missing count header"))?;
-    let count =
-        julia_parse_int(count).ok_or_else(|| format!("{location}:2: invalid count '{count}'"))?;
+    let count = count
+        .parse::<i32>()
+        .map_err(|_| format!("{location}:2: invalid count '{count}'"))?;
     if count < 0 || count as usize != expected_header_count {
         return Err(format!("{label}: header count mismatch in {location}: got {count}, expected {expected_header_count}"));
     }
@@ -150,7 +104,7 @@ fn parse_scatter_records(
     }
     let count = split_def_line(lines[1])
         .get(1)
-        .and_then(|token| julia_parse_int(token))
+        .and_then(|token| token.parse::<i32>().ok())
         .ok_or_else(|| format!("{label}: invalid count header in {}", path.display()))?;
     if count < 0 || count as usize != header_count {
         return Err(format!(
@@ -274,6 +228,16 @@ fn apply_overlays(
                     ));
                 }
                 let records = parse_scatter_records(&path, width, width, &kind, false)?;
+                let mut seen = vec![false; width];
+                for &(index, value) in &records {
+                    if seen[index] {
+                        return Err(format!("{kind}: duplicated index {index}"));
+                    }
+                    if value.im != 0.0 {
+                        return Err(format!("{kind}[{index}] requires a zero imaginary part"));
+                    }
+                    seen[index] = true;
+                }
                 for (index, value) in records {
                     if kind == "InGutzwiller" {
                         data.gutzwiller_terms[index].value = value;
@@ -283,12 +247,18 @@ fn apply_overlays(
                 }
             }
             "InOrbital" | "InOrbitalAntiParallel" | "InOrbitalGeneral" => {
-                let params =
-                    parse_input_parameter_file(&path).map_err(|error| error.to_string())?;
-                for (index, value) in params {
-                    if let Some(slot) = data.slater_params.get_mut(index as usize) {
-                        *slot = value;
-                    }
+                let total = n_slater(data);
+                let width = if kind == "InOrbitalGeneral" || data.i_flg_orbital_general == 0 {
+                    total
+                } else {
+                    usize::try_from(data.n_orbital_anti_parallel)
+                        .map_err(|_| format!("{kind}: invalid anti-parallel width"))?
+                };
+                if width > data.slater_params.len() {
+                    return Err(format!("{kind}: target parameter length mismatch"));
+                }
+                for (index, value) in parse_scatter_records(&path, width, width, &kind, true)? {
+                    data.slater_params[index] = value;
                 }
             }
             "InOrbitalParallel" => {

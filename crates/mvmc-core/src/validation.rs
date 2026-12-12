@@ -152,6 +152,15 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             p.two_sz, p.nelec, p.nsite
         ));
     }
+    for factor in ["Gutzwiller", "Jastrow"] {
+        if data
+            .native_complex_headers
+            .get(factor)
+            .is_some_and(|&flag| flag != 0)
+        {
+            return Err(format!("{factor} requires ComplexType 0"));
+        }
+    }
     mvmc_expert_parsers::validate_backflow(data)?;
     mvmc_expert_parsers::validate_update_weights(data)?;
     if data.backflow.is_some()
@@ -601,6 +610,22 @@ fn mpi_requested(get: impl Fn(&str) -> Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mpi_requested;
+
+    #[test]
+    fn real_factor_headers_reject_nonzero_complex_type_before_sampling() {
+        let mut data = mvmc_expert_parsers::ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        for factor in ["Gutzwiller", "Jastrow"] {
+            for flag in [-1, 1] {
+                data.native_complex_headers.insert(factor.into(), flag);
+                let error = super::validate_namelist_sections(&data).unwrap_err();
+                assert_eq!(error, format!("{factor} requires ComplexType 0"));
+            }
+            data.native_complex_headers.insert(factor.into(), 0);
+            super::validate_namelist_sections(&data).unwrap();
+        }
+    }
 
     #[test]
     fn kondo_particle_counts_must_fit_the_itinerant_sites() {

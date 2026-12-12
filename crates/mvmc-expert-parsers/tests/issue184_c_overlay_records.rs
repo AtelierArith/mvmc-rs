@@ -42,16 +42,27 @@ fn model() -> (Bundle, ExpertModeData) {
     (bundle, data)
 }
 #[test]
-fn valid_repeated_overlay_index_keeps_last_write_and_initialized_unwritten_slot() {
-    let (bundle, mut data) = model();
-    fs::write(
-        bundle.0.join("overlay.def"),
-        definition(2, "0 1 2\n0 3 4\n"),
-    )
-    .unwrap();
-    read_input_parameters(&mut data, bundle.0.join("namelist.def")).unwrap();
-    assert_eq!(data.gutzwiller_terms[0].value, C::new(3.0, 4.0));
-    assert_eq!(data.gutzwiller_terms[1].value, C::new(101.0, 201.0));
+fn real_factors_require_distinct_indices_and_zero_imaginary_parts() {
+    let (bundle, _) = model();
+    for key in ["InGutzwiller", "InJastrow"] {
+        fs::write(
+            bundle.0.join("namelist.def"),
+            format!("{key} overlay.def\n"),
+        )
+        .unwrap();
+        for (rows, cause) in [
+            ("0 1 0\n0 3 0\n", "duplicated index"),
+            ("0 1 0\n1 3 4\n", "zero imaginary part"),
+        ] {
+            let mut data = seeded_projection();
+            let before = data.projection_parameters();
+            fs::write(bundle.0.join("overlay.def"), definition(2, rows)).unwrap();
+            let error =
+                read_input_parameters(&mut data, bundle.0.join("namelist.def")).unwrap_err();
+            assert!(error.contains(cause), "{key} {error}");
+            assert_eq!(data.projection_parameters(), before);
+        }
+    }
 }
 #[test]
 fn wrong_declared_overlay_count_fails_before_parameter_writes() {
@@ -208,14 +219,9 @@ fn seeded_projection() -> ExpertModeData {
 }
 
 #[test]
-fn projection_four_families_keep_duplicate_holes_and_c_block_offsets() {
+fn dh_families_keep_duplicate_holes_and_c_block_offsets() {
     let (bundle, _) = model();
-    for (name, header, width, offset) in [
-        ("InGutzwiller", 2, 2, 0),
-        ("InJastrow", 2, 2, 2),
-        ("InDH2", 1, 6, 4),
-        ("InDH4", 1, 10, 10),
-    ] {
+    for (name, header, width, offset) in [("InDH2", 1, 6, 4), ("InDH4", 1, 10, 10)] {
         let mut data = seeded_projection();
         let before = data.projection_parameters();
         fs::write(
@@ -255,10 +261,11 @@ fn later_dh_failure_keeps_successful_gutz_section_and_rejects_bad_index_atomical
             "InDH2 bad.def\nInGutzwiller good.def\n",
         )
         .unwrap();
-        fs::write(bundle.0.join("good.def"), definition(2, "0 1 2\n0 3 4\n")).unwrap();
+        fs::write(bundle.0.join("good.def"), definition(2, "1 1 0\n0 3 0\n")).unwrap();
         fs::write(bundle.0.join("bad.def"), definition(1, invalid)).unwrap();
         assert!(read_input_parameters(&mut data, bundle.0.join("namelist.def")).is_err());
-        expected[0] = C::new(3.0, 4.0);
+        expected[0] = C::new(3.0, 0.0);
+        expected[1] = C::new(1.0, 0.0);
         assert_eq!(data.projection_parameters(), expected);
     }
 }
@@ -281,11 +288,14 @@ fn declared_prefix_ignores_valid_and_invalid_trailing_input_for_all_projection_f
             )
             .unwrap();
             // Prefix whitespace permits blank lines, same-line and split fields.
-            for record in ["0 3 4 ", "0\n3\n4\n"] {
-                let rows = format!("\n{}\n{trailing}", record.repeat(width));
+            for separator in [" ", "\n"] {
+                let record = (0..width)
+                    .map(|index| format!("{index}{separator}3{separator}0{separator}"))
+                    .collect::<String>();
+                let rows = format!("\n{record}\n{trailing}");
                 fs::write(bundle.0.join("overlay.def"), definition(header, &rows)).unwrap();
                 read_input_parameters(&mut data, bundle.0.join("namelist.def")).unwrap();
-                expected[offset] = C::new(3.0, 4.0);
+                expected[offset..offset + width].fill(C::new(3.0, 0.0));
                 assert_eq!(
                     data.projection_parameters(),
                     expected,
@@ -326,11 +336,13 @@ fn declared_gutz_and_jastrow_active_prefix_keeps_surplus_term_storage_untouched(
     )
     .unwrap();
     for name in ["gutz.def", "jast.def"] {
-        fs::write(bundle.0.join(name), definition(2, "0 1 2\n0 3 4\n")).unwrap();
+        fs::write(bundle.0.join(name), definition(2, "1 1 0\n0 3 0\n")).unwrap();
     }
     read_input_parameters(&mut data, bundle.0.join("namelist.def")).unwrap();
-    expected[0] = C::new(3.0, 4.0);
-    expected[2] = C::new(3.0, 4.0);
+    expected[0] = C::new(3.0, 0.0);
+    expected[1] = C::new(1.0, 0.0);
+    expected[2] = C::new(3.0, 0.0);
+    expected[3] = C::new(1.0, 0.0);
     assert_eq!(data.projection_parameters(), expected);
     assert_eq!(data.gutzwiller_terms[2].value, gutz_tail.value);
     assert_eq!(data.jastrow_terms[2].value, jastrow_tail.value);

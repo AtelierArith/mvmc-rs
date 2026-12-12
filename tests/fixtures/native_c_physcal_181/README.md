@@ -31,3 +31,10 @@ Apple Silicon host (OpenBLAS selects its Nehalem kernel), so `vmc.out` has a
 different SHA-256 from the other scenarios; see its `provenance.txt`. The same
 inputs give the same acceptance counts and energy to 1e-15 with mVMC develop
 `98478590` on native aarch64 Linux.
+
+## Real correlations in complex Lanczos restarts (#813)
+
+For the two complex Lanczos cases with perturbed correlation factors, the
+C 1.5.0 restart inputs and regenerated `zvo_var_*.dat` supersede the older
+provenance for those files. See [restart verification](../initial_records/README.md#complex-lanczos-fixtures)
+for commands, hashes and the comparison with the original C state dumps.

@@ -1,6 +1,8 @@
 //! Complete C RBM initialization/loading arrays and next 624 native SFMT words.
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
+#[path = "../../../tests/support/restart_150.rs"]
+mod restart_150;
 use mvmc_expert_parsers::utils::parameter_init::init_parameter;
 use mvmc_expert_parsers::{parse_expert_mode_files, parsers::rbm::SECTION_NAMES};
 use sfmt19937::Sfmt19937Rng;
@@ -78,19 +80,24 @@ fn all_declared_rbm_slots_and_following_slater_values_match_native_c_and_rng() {
         assert_eq!(data.optimization_flags, flags, "{}", header[0]);
         let mut rng = Sfmt19937Rng::new(seed);
         init_parameter(&mut data, &mut rng).unwrap();
-        if mode != "init" {
-            fs::write(dir.0.join("initial.def"), record[2].replace('|', "\n")).unwrap();
-            assert_eq!(
-                mvmc_core::read_initial_def(&mut data, dir.0.join("initial.def")).unwrap(),
-                !record[2].is_empty(),
-                "{}",
-                header[0]
-            );
-        }
-        let expected: Vec<u64> = record[4]
+        let mut expected: Vec<u64> = record[4]
             .split_whitespace()
             .map(|v| u64::from_str_radix(v, 16).unwrap())
             .collect();
+        if mode != "init" {
+            let (payload, coefficient_bits) = restart_150::record(header[0]);
+            fs::write(dir.0.join("initial.def"), payload).unwrap();
+            assert_eq!(
+                mvmc_core::read_initial_def(&mut data, dir.0.join("initial.def")).unwrap(),
+                coefficient_bits.is_some(),
+                "{}",
+                header[0]
+            );
+            // Empty files leave the C initialization coefficients intact.
+            if let Some(bits) = coefficient_bits {
+                expected = bits;
+            }
+        }
         let actual: Vec<f64> = data
             .projection_parameters()
             .into_iter()

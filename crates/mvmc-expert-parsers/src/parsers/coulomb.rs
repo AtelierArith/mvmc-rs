@@ -6,11 +6,11 @@ use std::io;
 use std::path::Path;
 
 use crate::types::{CoulombInterTerm, CoulombIntraTerm};
-use crate::utils::file::{c_parse_float, read_def_file};
+use crate::utils::c_numeric::{fgets_chunks, Scan};
+use crate::utils::file::read_def_file;
 
 /// Read C-declared CoulombIntra records with supplied site bounds.
-/// A zero count ignores the body; omitted scalar fields retain the native
-/// initialized/prior value. Malformed rows are safely rejected before publication.
+/// C 1.5.0 requires a coefficient on every row and EOF after the declared count.
 pub fn parse_coulomb_intra_definition<P: AsRef<Path>>(
     path: P,
     nsite: i64,
@@ -46,46 +46,42 @@ fn read_definition(
     site_fields: usize,
 ) -> io::Result<Vec<([i64; 2], f64)>> {
     let content = read_def_file(path)?;
-    let lines: Vec<_> = content.lines().collect();
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
-    let count = lines
-        .get(1)
-        .and_then(|line| line.split_ascii_whitespace().nth(1))
-        .and_then(|field| field.parse::<usize>().ok())
+    let mut records = fgets_chunks(content.as_bytes(), 256);
+    let mut header = Scan::new(
+        records
+            .nth(1)
+            .ok_or_else(|| invalid("Coulomb: missing count header"))?,
+    );
+    header.word();
+    let count = header
+        .token()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .and_then(|count| usize::try_from(count).ok())
         .ok_or_else(|| invalid("Coulomb: missing or invalid declared count"))?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    if lines.len() < 5 {
-        return Err(invalid("Coulomb: incomplete positive-count header"));
-    }
     let mut rows = Vec::new();
-    let mut previous_value = 0.0;
-    for line in &lines[5..] {
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        if fields.len() < site_fields {
-            return Err(invalid("Coulomb: missing site coordinates"));
+    for line in records.skip(3) {
+        if rows.len() == count {
+            return Err(invalid("Coulomb: excess records"));
         }
+        let mut scan = Scan::new(line);
         let mut sites = [0; 2];
-        for (site, field) in sites[..site_fields].iter_mut().zip(&fields[..site_fields]) {
-            *site = field
-                .parse::<i64>()
-                .map_err(|_| invalid("Coulomb: invalid integer coordinate"))?;
-            if *site < 0 || *site >= nsite {
+        for site in &mut sites[..site_fields] {
+            *site = i64::from(
+                scan.integer()
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| invalid("Coulomb: invalid integer coordinate"))?,
+            );
+            if !(0..nsite).contains(site) {
                 return Err(invalid("Coulomb: site coordinate out of range"));
             }
         }
-        let value = match fields.get(site_fields) {
-            Some(field) => {
-                c_parse_float(field).ok_or_else(|| invalid("Coulomb: invalid coefficient"))?
-            }
-            None => previous_value,
-        };
-        previous_value = value;
+        let value = scan
+            .sscanf_float()
+            .ok_or_else(|| invalid("Coulomb: missing or invalid coefficient"))?;
         rows.push((sites, value));
-        if rows.len() > count {
-            return Err(invalid("Coulomb: excess records"));
-        }
     }
     if rows.len() != count {
         return Err(invalid("Coulomb: row count differs from declaration"));

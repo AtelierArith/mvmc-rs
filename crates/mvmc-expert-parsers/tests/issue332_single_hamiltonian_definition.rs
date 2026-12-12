@@ -242,14 +242,7 @@ fn every_family_failed_io_and_consumed_record_preserves_all_caller_data() {
 #[test]
 fn zero_count_clears_only_selected_family() {
     for kind in kinds() {
-        let input = Input::new(
-            0,
-            if kind == Kind::Transfer {
-                ""
-            } else {
-                "ignored malformed body\n"
-            },
-        );
+        let input = Input::new(0, "");
         let mut data = data();
         let before = unrelated(&data, kind);
         load_hamiltonian_definition(&mut data, kind, &input.0).unwrap();

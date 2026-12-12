@@ -88,7 +88,15 @@ fn check_initial_and_fixed_loaders_apply_dh_triples_between_reserved_jastrow_and
     let text = format!(
         "0 0 0 0 0 0 {}",
         (0..n)
-            .map(|i| format!("{} {} 99", i as f64 / 8.0, -(i as f64) / 16.0))
+            .map(|i| format!(
+                "{} {} 99",
+                i as f64 / 8.0,
+                if i < d.projection_layout().dh2_offset {
+                    0.0
+                } else {
+                    -(i as f64) / 16.0
+                }
+            ))
             .collect::<Vec<_>>()
             .join(" ")
     );

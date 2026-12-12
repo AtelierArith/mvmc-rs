@@ -23,9 +23,10 @@ fn parse_counted_definition<T>(
     let count = lines
         .get(1)
         .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| invalid("Green definition: missing or invalid count"))?;
-    if count == 0 {
+    if count == 0 && lines.len() <= 5 {
         return Ok(Vec::new());
     }
     if lines.len() < IGNORE_LINES_IN_DEF {
@@ -36,9 +37,6 @@ fn parse_counted_definition<T>(
     let mut terms = Vec::new();
     for line in lines.iter().skip(IGNORE_LINES_IN_DEF) {
         let cleaned = clean_line(line);
-        if cleaned.is_empty() {
-            continue;
-        }
         let tokens = split_def_line(cleaned);
         if tokens.len() < fields {
             return Err(invalid("Green definition: incomplete integer row"));
@@ -192,17 +190,15 @@ pub fn parse_green_two_ex_content(content: &str) -> Result<Vec<GreenTwoExTerm>, 
         .unwrap_or_default();
     let count = header
         .get(1)
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| {
             "greentwoex.def: missing or invalid header count on line 2 (expected `<keyword> <count>`)".to_owned()
         })?;
-    let mut terms = Vec::with_capacity(count);
+    let mut terms = Vec::new();
     let mut errors = Vec::new();
     for (line_index, line) in lines.iter().enumerate().skip(5) {
         let cleaned = clean_line(line);
-        if cleaned.is_empty() {
-            continue;
-        }
         let tokens = split_def_line(cleaned);
         if tokens.len() != 8 {
             errors.push(format!(

@@ -11,8 +11,8 @@ use crate::types::ExchangeTerm;
 ///
 /// C uses the same `ReadPairDValue` routine as CoulombInter. Coordinates,
 /// scalar values and row order are retained without sign or symmetry changes.
-/// Diagonal pairs are allowed; omitted scalar fields retain initialized/prior
-/// values. Nonfinite values are parser results, not runnable-model approval.
+/// Diagonal pairs are allowed. Coefficients are mandatory.
+/// Nonfinite values are parser results, not runnable-model approval.
 pub fn parse_exchange_definition<P: AsRef<Path>>(
     path: P,
     nsite: i64,

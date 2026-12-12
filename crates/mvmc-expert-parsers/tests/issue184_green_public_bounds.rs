@@ -114,7 +114,7 @@ fn public_green_loaders_check_each_site_and_preserve_valid_spin_labels() {
 }
 
 #[test]
-fn public_green_loader_failures_are_atomic_and_zero_count_uses_c_early_return() {
+fn public_green_loader_failures_are_atomic_and_zero_count_requires_eof() {
     let input = InputDirectory::new();
     for family in ["OneBodyG", "TwoBodyG", "TwoBodyGEx"] {
         let row = if family == "OneBodyG" {
@@ -138,6 +138,8 @@ fn public_green_loader_failures_are_atomic_and_zero_count_uses_c_early_return() 
         fs::remove_file(input.0.join(format!("{family}.def"))).unwrap();
         assert!(input.parse().unwrap_err().to_string().contains("Required"));
         input.definition(family, 0, "5 9 -1 9\n");
+        assert!(input.parse().is_err());
+        input.definition(family, 0, "");
         let data = input.parse().unwrap();
         assert!(
             data.green_one_terms.is_empty()

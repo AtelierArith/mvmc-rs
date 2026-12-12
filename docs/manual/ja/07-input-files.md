@@ -53,7 +53,7 @@ TransSym qptransidx.def
 | キー | 意味 | C のデフォルト | Rust のデフォルト |
 |-----|---------|-----------|--------------|
 | `CDataFileHead`, `CParaFileHead` | データ(`zvo`)/パラメータ(`zqp`)出力ファイルの接頭辞 | –(必須の行) | `zvo`, `zqp` |
-| `OutputDir` | namelist を基準とする出力先。絶対パスも可。空白は不可。`--out-dir` を優先 | `output` | `output` |
+| `OutputDir` | namelist を基準とする出力先。絶対パスも可。空白は不可。各ファイル接頭辞と区切りの `/` を含めて 191 バイト以内。`--out-dir` を優先 | `output` | `output` |
 | `NVMCCalMode` | 0: 最適化、1: 物理量(CLI では `--physcal` と一致している必要があります。[8.1](08-running.md#計算の選択)) | 0 | 0 |
 | `NLanczosMode` | 0 なし、1 エネルギー、2 エネルギー + グリーン関数(PhysCal のみ) | 0 | 0 |
 | `NLanczosStep` | 1 は従来の 1 段、2 は電子系または純スピン系の 2 段法。2 は PhysCal の `NLanczosMode=1` 専用 | 1 | 1 |
@@ -98,7 +98,7 @@ TransSym qptransidx.def
 | `DH2`, `DH4` | パートナーサイトのテーブルと `idx optflag` | `expert.rst:1608`, `1744` |
 | `*RBM_*` | インデックステーブルと `idx optflag` | `expert.rst:1885-2285` |
 | `Orbital`/`OrbitalAntiParallel` | $N_s^2$ 行の `i j idx`(符号の規約はマニュアルを参照)、続いて `idx optflag` | `expert.rst:2285` |
-| `OrbitalParallel`, `OrbitalGeneral` | スピン分解版 | `expert.rst:2420`, `2557` |
+| `OrbitalParallel`, `OrbitalGeneral` | スピン分解版。`NMPTrans < 0` での `OrbitalGeneral` は上三角の全ペアに `i spin_i j spin_j idx sign` (符号は ±1) を 1 行ずつ指定し、その後に各添字について `idx optflag` (0 または 1) を 1 行ずつ指定 | `expert.rst:2420`, `2557` |
 | `TransSym` | `NQPTrans` 行の `idx Re(weight) Im(weight)`、続いて `idx site mapped_site sign` の行 | `expert.rst:2705` |
 | `OneBodyG` | `i σ j σ'` | `expert.rst:2921` |
 | `TwoBodyG` | `i σ j σ' k τ l τ'` | `expert.rst:3019` |
@@ -170,11 +170,16 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 2. `zqp_opt.dat` の形式の**初期パラメータファイル**(6 個の浮動小数点数のヘッダと、パラメータあたり 3 個の浮動小数点数。最後の完全なレコードが優先されます)。C はこれをドライバの 2 番目の位置引数として渡します
    (`vmcmain.c`, `ReadInitParameter`, `parameter.c:95`)。Rust は `read_initial_def`
    (`crates/mvmc-core/src/initial_params.rs:78`)と CLI オプション `--initial-def auto|none|PATH`
-   で読み込みます(`auto` は隣接する `initial.def` があれば読み込みます)。浮動小数点数の個数は
+   で読み込みます(`auto` は隣接する `initial.def` があれば読み込みます)。各レコードの浮動小数点数の個数は
    $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ と一致しなければなりません(`load_para_triples`)。
 3. **`In*` ファイル**(`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): ヘッダと
    行 `idx Re Im` — 実行によって書き出されるブロックごとのファイル `zqp_*_opt.dat`
    ([9.3](09-output-files.md#93-最適化されたパラメータ))と同じ形式なので、実行の出力をそのまま入力に戻すことができます。
+
+レコードの途中で改行できます。次のレコードは新しい行から始めます。
+全レコードのパラメータの実部と虚部には有限値を指定してください。
+`Gutzwiller` と `Jastrow` には `ComplexType 0` を指定し、初期値の虚部はゼロにします。
+`In*` のヘッダの個数は対応する定義と一致させます。`InGutzwiller` と `InJastrow` は各添字を 1 回ずつ指定します。
 
 固定パラメータの PhysCal 実行では、`--physcal` に与えられたパラメータファイルが `read_opt_para_file`
 (`crates/mvmc-core/src/initial_params.rs:102`)で読み込まれます。

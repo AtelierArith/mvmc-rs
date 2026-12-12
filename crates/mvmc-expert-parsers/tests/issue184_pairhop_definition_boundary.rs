@@ -1,3 +1,4 @@
+//! C 1.5.0 requires all fields and exactly the declared rows (upstream #226).
 //! #264: native ReadPairHopValue input-count and ordered expansion boundaries.
 //! C 1.4.0 readdef.c SHA256 9e1f2c635bffb2acdf3210613ab7330c5b28967fae928b303f3b151dfa1b7ef3.
 //! Ordinary independent literals; no oracle or toolbox dependency.
@@ -72,24 +73,16 @@ fn pairhop_hex_and_signed_zero_are_preserved_in_both_directions() {
 }
 
 #[test]
-fn pairhop_omitted_scalar_retains_initialized_then_prior_value() {
-    assert_eq!(
-        Input::new().rows(3, "0 1\n1 2 -0.5\n2 3\n"),
-        [
-            (0, 1, 0.0),
-            (1, 0, 0.0),
-            (1, 2, -0.5),
-            (2, 1, -0.5),
-            (2, 3, -0.5),
-            (3, 2, -0.5)
-        ]
-    );
+fn pairhop_rejects_missing_values_and_undeclared_rows() {
+    let input = Input::new();
+    for (n, rows) in [(3, "0 1\n1 2 -0.5\n2 3\n"), (0, "invalid body\n")] {
+        assert!(parse_pairhop_definition(input.definition(n, rows), 4).is_err());
+    }
 }
 
 #[test]
-fn pairhop_zero_and_short_zero_headers_ignore_body_positive_requires_header() {
+fn pairhop_short_zero_header_is_supported() {
     let input = Input::new();
-    assert!(input.rows(0, "invalid body\n").is_empty());
     let path = input.0.join("pairhop.def");
     fs::write(&path, "===\nNPairHopp 0\n").unwrap();
     assert!(parse_pairhop_definition(&path, 4).unwrap().is_empty());

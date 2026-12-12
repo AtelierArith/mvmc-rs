@@ -122,7 +122,7 @@ fn case_insensitive_overlay_dispatch_uses_the_same_canonical_identity() {
     .unwrap();
     fs::write(
         input.0.join("in.def"),
-        "===\nNGutzwillerIdx 1\nComplexType 1\n===\n===\n0 0.5 0.3\n",
+        "===\nNGutzwillerIdx 1\nComplexType 1\n===\n===\n0 0.5 0.0\n",
     )
     .unwrap();
     for entry in 0..3 {
@@ -134,7 +134,7 @@ fn case_insensitive_overlay_dispatch_uses_the_same_canonical_identity() {
         )
         .unwrap();
         assert_eq!(data.gutzwiller_terms[0].value.re, 0.5);
-        assert_eq!(data.gutzwiller_terms[0].value.im, 0.3);
+        assert_eq!(data.gutzwiller_terms[0].value.im, 0.0);
     }
 }
 

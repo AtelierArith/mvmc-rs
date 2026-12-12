@@ -129,16 +129,20 @@ fn declared_sparse_blocks_and_reserved_orbitals_keep_their_offsets() {
     d.modpara.n_orbital_idx = 4;
     let mut record = "1 2 3 4 5 6".to_owned();
     for slot in 0..9 {
-        record.push_str(&format!(" {} {} 99", slot + 10, -(slot + 10)));
+        record.push_str(&format!(
+            " {} {} 99",
+            slot + 10,
+            if slot < 5 { 0 } else { -(slot + 10) }
+        ));
     }
     let path = file("sparse", &record);
     assert_eq!(read_opt_para_file(&mut d, &path).unwrap(), 9);
     assert_eq!(
         values(&d),
         [
-            Complex64::new(10.0, -10.0),
-            Complex64::new(11.0, -11.0),
-            Complex64::new(13.0, -13.0),
+            Complex64::new(10.0, 0.0),
+            Complex64::new(11.0, 0.0),
+            Complex64::new(13.0, 0.0),
             Complex64::new(15.0, -15.0),
             Complex64::new(16.0, -16.0),
             Complex64::new(15.0, -15.0)
@@ -261,4 +265,29 @@ fn full_declared_slater_load_and_sync_match_c_without_consuming_rng() {
         }
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn c150_checks_all_restart_records_including_overwritten_values() {
+    for (bad, reason) in [
+        (RECORD.replace("0.10 0", "0.10 1"), "zero imaginary"),
+        (RECORD.replace("0.30 0", "0.30 1"), "zero imaginary"),
+        (RECORD.replace("0.50", "inf"), "nonfinite"),
+        (RECORD.replace("-0.20", "NaN"), "nonfinite"),
+        (format!("{RECORD} {RECORD}"), "extra fields"),
+    ] {
+        let path = file("invalid-restart", &format!("{bad}\n{RECORD}"));
+        let mut d = data();
+        let before = values(&d);
+        let error = read_opt_para_file(&mut d, &path).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(values(&d), before);
+        fs::remove_file(path).unwrap();
+    }
+    let wrapped = RECORD.replace("0.40", "\n0.40").replace("0.10", "1.5");
+    let path = file("wrapped", &format!("{RECORD}\n{wrapped}"));
+    let mut d = data();
+    read_opt_para_file(&mut d, &path).unwrap();
+    assert_eq!(d.gutzwiller_terms[0].value, Complex64::new(1.5, 0.0));
+    fs::remove_file(path).unwrap();
 }

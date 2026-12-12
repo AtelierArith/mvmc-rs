@@ -92,3 +92,10 @@ the original fixtures byte for byte. Relative to the stored C 1.4.0
 values the largest absolute changes were 8.42e-12 in `zvo_ls_out`,
 3.98e-13 in `zvo_ls_qqqq` and less than 7e-15 elsewhere, within the existing
 comparison bounds. Both nodal output sets were unchanged.
+
+## Real correlations in complex Lanczos restarts (#813)
+
+For the two complex Lanczos cases with perturbed correlation factors, the
+C 1.5.0 restart inputs and regenerated `zvo_var_*.dat` supersede the older
+provenance for those files. See [restart verification](../initial_records/README.md#complex-lanczos-fixtures)
+for commands, hashes and the comparison with the original C state dumps.
