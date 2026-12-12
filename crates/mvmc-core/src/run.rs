@@ -401,6 +401,11 @@ impl ExpertInput {
         })
     }
 
+    /// Hand the parsed data and its source path to a resident backend for initialization.
+    pub fn into_parts(self) -> (ExpertModeData, std::path::PathBuf) {
+        (self.data, self.namelist_path)
+    }
+
     /// Inspect the same definitions that the runner will consume.
     pub fn data(&self) -> &ExpertModeData {
         &self.data
@@ -1468,6 +1473,36 @@ pub enum InitialDef {
     Path(std::path::PathBuf),
 }
 
+impl InitialDef {
+    /// Load initial parameters after the initialization draws and before In* overrides.
+    pub fn load(&self, data: &mut ExpertModeData, namelist_path: &Path) -> Result<(), String> {
+        let (initial_path, auto) = match self {
+            InitialDef::Auto => {
+                let path = namelist_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("initial.def");
+                (path.is_file().then_some(path), true)
+            }
+            InitialDef::None => (None, false),
+            InitialDef::Path(path) => (Some(path.clone()), false),
+        };
+        if let Some(path) = initial_path {
+            if !read_initial_def(data, &path).map_err(|error| error.to_string())? {
+                return Err(if auto {
+                    format!("read_initial_def! failed on auto-detected initial.def at {}; pass initial_def=None to skip explicitly", path.display())
+                } else {
+                    format!(
+                        "read_initial_def! failed for explicitly requested path: {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for the namelist runner. Actual numerical mode comes from inputs.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -1658,30 +1693,8 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
         reducer,
         "optimization complex declaration/initialization",
     )?;
-    let (initial_path, auto) = match config.initial_def {
-        InitialDef::Auto => {
-            let path = namelist_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("initial.def");
-            (path.is_file().then_some(path), true)
-        }
-        InitialDef::None => (None, false),
-        InitialDef::Path(path) => (Some(path), false),
-    };
     let loaded = (|| {
-        if let Some(path) = initial_path {
-            if !read_initial_def(&mut data, &path).map_err(|error| error.to_string())? {
-                return Err(if auto {
-                    format!("read_initial_def! failed on auto-detected initial.def at {}; pass initial_def=None to skip explicitly", path.display())
-                } else {
-                    format!(
-                        "read_initial_def! failed for explicitly requested path: {}",
-                        path.display()
-                    )
-                });
-            }
-        }
+        config.initial_def.load(&mut data, &namelist_path)?;
         apply_input_parameters(&mut data, &namelist_path)?;
         Ok(())
     })();

@@ -1,7 +1,7 @@
 //! Opt CLI: resolve input controls outside the timed library API, then export
 //! final parameters in C's six-diagnostic / parameter-triple record layout.
 use mvmc_core::{io::CDouble, InitialDef};
-use mvmc_gpu_cuda::opt::{run_gpu_para_opt_from_namelist, OptConfig, OptResult};
+use mvmc_gpu_cuda::opt::{run_gpu_para_opt, OptConfig, OptResult};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -15,7 +15,7 @@ warmup = NVMCWarmUp * NVMCInterval * Nsite, interval = NVMCInterval * Nsite.
 Outputs: zqp_opt.dat, zvo_out.dat, zvo_SRinfo.dat, sampling.txt.";
 
 struct Command {
-    input: PathBuf,
+    input: mvmc_core::ExpertInput,
     output: PathBuf,
     config: OptConfig,
 }
@@ -57,9 +57,8 @@ impl Command {
         if paths[1].exists() {
             return Err(format!("output already exists: {}", paths[1].display()));
         }
-        let data =
-            mvmc_expert_parsers::parse_expert_mode_files(&paths[0]).map_err(|e| e.to_string())?;
-        let m = &data.modpara;
+        let input = mvmc_core::ExpertInput::parse(&paths[0], true)?;
+        let m = &input.data().modpara;
         let length = |x: i64| usize::try_from(x).map_err(|_| "negative run length".to_string());
         let interval = length(m.nvmc_interval)?
             .checked_mul(length(m.nsite)?)
@@ -100,7 +99,7 @@ impl Command {
             return Err("walkers and steps must be positive".into());
         }
         Ok(Self {
-            input: paths[0].clone(),
+            input,
             output: paths[1].clone(),
             config,
         })
@@ -113,7 +112,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return Ok(());
     }
     let cmd = Command::parse(args)?;
-    let result = run_gpu_para_opt_from_namelist(&cmd.input, cmd.config.clone())?;
+    let result = run_gpu_para_opt(cmd.input, cmd.config.clone())?;
     write_result(&cmd.output, &cmd.config, &result).map_err(|e| e.to_string())?;
     println!(
         "Completed resident Opt: {} walkers, {} steps; energy={:.17e}",
@@ -345,7 +344,9 @@ mod tests {
             "0".into(),
         ];
         let cmd = Command::parse(&args).unwrap();
-        let expected = run_gpu_para_opt_from_namelist(&cmd.input, cmd.config.clone()).unwrap();
+        let expected =
+            mvmc_gpu_cuda::opt::run_gpu_para_opt_from_namelist(input(), cmd.config.clone())
+                .unwrap();
         run(&args).unwrap();
         let mut data = mvmc_expert_parsers::parse_expert_mode_files(input()).unwrap();
         let params = output.join("zqp_opt.dat");

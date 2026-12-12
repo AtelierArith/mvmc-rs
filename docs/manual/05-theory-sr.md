@@ -96,7 +96,7 @@ are synchronized ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchron
 > - Rust: `assemble_s_g` (S and g assembly, real and complex layouts) — `crates/mvmc-core/src/sr/tenferro.rs:108`
 > - Rust: `collect_active_real` — `crates/mvmc-core/src/sr.rs:340`
 > - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:27`
-> - Rust: `cholesky_solve` (`TenferroSr`, LAPACK INFO on failure) — `crates/mvmc-core/src/sr/tenferro.rs:284`
+> - Rust: `cholesky_solve` (`TenferroSr`, LAPACK INFO on failure) — `crates/mvmc-core/src/sr/tenferro.rs:317`
 > - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:418`
 > - Parity: `S[idx] = OO[(pi+2)*(2*size)+(pj+2)].re - OO[pi+2].re*OO[pj+2].re` and `S[ii] *= 1+DSROptStaDel` (`stcopt_dposv.c:69-74`); `g[si] = -DSROptStepDt*2.0*(HO[pi+2].re - HO[0].re*OO[pi+2].re)` (`stcopt_dposv.c:81`) — Rust `build_s_g_complex` evaluates the same expressions in the same order (real mode uses index offset 1 instead of 2). In real mode C embeds the real matrices into the complex layout with zero imaginary entries, so $S_{\max}$ includes the zero imaginary variances; Rust's `collect_active_real` folds from `0.0` for the same reason. Rust solves with LAPACK `dpotrf_`/`dpotrs_` (Cholesky of the upper triangle, declared in `sr.rs:45-52`), C with `dposv('U')`. A non-positive-definite $S$ rejects the update in Rust (`cholesky_solve` returns `Err`) and C returns the `dposv` `info`. The $\texttt{zvo\_SRinfo.dat}$ line that C writes for the direct solver (`stcopt.c:157`) is **not** written by Rust ([9](09-output-files.md)).
 
@@ -125,7 +125,7 @@ are summed and divided by the total weight $W$ (`WeightAverageSROpt`).
 > - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:394`
 > - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:31`
 > - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:50`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1806`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1819`
 > - Parity: C scales stored samples by `sqrt(w)` (`SROptO_Store[...] = sqrtw*SROptO[...]`, `vmccal.c:250,257`); the Gram product is formed once per step. For the real stored matrix Rust follows Julia's SYRK dispatch and upper-triangle copy; the complex stored product preserves a sequential sample sum (`sr_store_gram_julia`, `observables.rs:497`; tests `stored_direct_sr_gram_matches_sampled_julia_values`, `real_gram_matches_julia_generic_and_syrk_dispatch_boundary`). These floating-point summation orders differ between BLAS providers and are compared with tolerances. Only the active branch (real or complex) is reduced over MPI, exactly as `vmcmain.c` selects one `WeightAverageSROpt` branch.
 
 ## 5.4 Conjugate-gradient solver (`NSRCG = 1`)
@@ -224,9 +224,9 @@ the input of a later PhysCal run ([chapter 6](06-theory-observables-lanczos.md),
 > - C: `VMCParaOpt` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:333`
 > - C: `StoreOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:82`
 > - C: `OutputOptData` — `extern/mVMC-1.4.0/src/mVMC/avevar.c:94`
-> - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1165`
-> - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1144`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1513`
+> - Rust: `vmc_para_opt_timed` — `crates/mvmc-core/src/run.rs:1170`
+> - Rust: `vmc_para_opt` — `crates/mvmc-core/src/run.rs:1149`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:616`
-> - Parity: the window is `step >= NSROptItrStep - NSROptItrSmp`; Rust rejects `NSROptItrSmp > NSROptItrStep` up front ("nsteps must be >= nsmp; C leaves oversized-window rows unwritten", `validate_optimization_window`, `run.rs:1601`). The standard-deviation formula is `sqrt(var/(n-1))` of `creal(data*conj(data))` in both. The `--nsteps`/`--nsmp` command-line overrides change `NSROptItrStep`/`NSROptItrSmp` for the window.
+> - Parity: the window is `step >= NSROptItrStep - NSROptItrSmp`; Rust rejects `NSROptItrSmp > NSROptItrStep` up front ("nsteps must be >= nsmp; C leaves oversized-window rows unwritten", `validate_optimization_window`, `run.rs:1636`). The standard-deviation formula is `sqrt(var/(n-1))` of `creal(data*conj(data))` in both. The `--nsteps`/`--nsmp` command-line overrides change `NSROptItrStep`/`NSROptItrSmp` for the window.

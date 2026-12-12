@@ -160,6 +160,39 @@ fn dot(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
     }
 }
 
+/// Column-major SR product on a derivative store shaped [components, sample columns].
+/// The resident complex solver stacks its real and imaginary sample columns before
+/// constructing this plan. The CPU complex solver conjugates the right operand.
+pub struct SrProduct {
+    /// Derivative matrix.
+    pub lhs: [usize; 2],
+    /// Derivatives for the Gram matrix or a column of local energies.
+    pub rhs: [usize; 2],
+    /// tenferro contraction shared by CPU tensor views and resident CUDA execution.
+    pub dot: DotGeneralConfig,
+}
+
+impl SrProduct {
+    /// Contract the sample axes to form O O^T (or O O^H with conjugation).
+    pub fn gram(components: usize, columns: usize) -> Self {
+        let shape = [components, columns];
+        Self {
+            lhs: shape,
+            rhs: shape,
+            dot: dot(1, 1),
+        }
+    }
+
+    /// Contract the same sample columns with the energy vector.
+    pub fn energy(components: usize, columns: usize) -> Self {
+        Self {
+            lhs: [components, columns],
+            rhs: [columns, 1],
+            dot: dot(1, 0),
+        }
+    }
+}
+
 /// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage borrows the engine
 /// once and runs on borrowed views of the caller's host buffers; only results are copied out of
 /// their tensors.
@@ -242,11 +275,11 @@ impl TenferroSr {
         samples: usize,
         out: &mut [f64],
     ) -> Result<(), StageError> {
-        let shape = [n, samples];
+        let product = SrProduct::gram(n, samples);
         self.engine.exec(|engine| {
             // OO[i,j] = sum_s O[i,s] O[j,s]: contract the sample axis of both operands.
-            let o = TypedTensorView::from_col_major(&shape, &store[..n * samples])?;
-            let gram = o.dot_general(&o, dot(1, 1), engine)?;
+            let o = TypedTensorView::from_col_major(&product.lhs, &store[..n * samples])?;
+            let gram = o.dot_general(&o, product.dot, engine)?;
             out[..n * n].copy_from_slice(gram.host_data()?);
             Ok(())
         })?;
@@ -267,12 +300,12 @@ impl TenferroSr {
         n: usize,
         samples: usize,
     ) -> Result<Vec<Complex64>, StageError> {
-        let shape = [n, samples];
+        let product = SrProduct::gram(n, samples);
         self.engine.exec(|engine| {
             // G[i,j] = sum_s O[i,s] conj(O[j,s]).
-            let o = TypedTensorView::from_col_major(&shape, &store[..n * samples])?;
+            let o = TypedTensorView::from_col_major(&product.lhs, &store[..n * samples])?;
             let conj_rhs = DotGeneralOptions::default().rhs(Conj::Yes);
-            let gram = o.dot_general_with(&o, dot(1, 1), &conj_rhs, engine)?;
+            let gram = o.dot_general_with(&o, product.dot, &conj_rhs, engine)?;
             Ok(gram.host_data()?.to_vec())
         })
     }

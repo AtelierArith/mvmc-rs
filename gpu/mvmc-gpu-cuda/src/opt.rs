@@ -193,7 +193,15 @@ pub fn run_gpu_para_opt_from_namelist(
     path: impl AsRef<Path>,
     config: OptConfig,
 ) -> Result<OptResult, String> {
-    let model = Model::prepare(path.as_ref(), &config)?;
+    run_gpu_para_opt(mvmc_core::ExpertInput::parse(path, true)?, config)
+}
+
+/// Optimize an already parsed input without rereading the CLI definitions.
+pub fn run_gpu_para_opt(
+    input: mvmc_core::ExpertInput,
+    config: OptConfig,
+) -> Result<OptResult, String> {
+    let model = Model::prepare_input(input, &config, false, None)?;
     with_runtime(config.device, |engine| {
         let mut state = State::prepare(engine, model, &config)?;
         state.initialize(engine)?;
@@ -266,6 +274,61 @@ fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> tenferro_tensor::Res
         exec.upload(exec.ptr(&b)?, values)?;
     }
     Ok(b)
+}
+
+// Lower the shared tenferro dot configuration on the active CUDA stream. Calling
+// back into the engine here would leave the raw scope and synchronize the device.
+fn sr_product(
+    exec: &RawExec<'_, '_>,
+    product: mvmc_core::sr::tenferro::SrProduct,
+    lhs: &DeviceBuffer,
+    rhs: &DeviceBuffer,
+    out: &DeviceBuffer,
+) -> tenferro_tensor::Result<()> {
+    let mvmc_core::sr::tenferro::SrProduct {
+        lhs: a,
+        rhs: b,
+        dot,
+    } = product;
+    let shape = tenferro_tensor::backend::dot_general_output_shape(&a, &b, &dot, "SR product")?;
+    let ([1], [axis @ (0 | 1)], [m, n]) = (
+        dot.lhs_contracting_dims.as_slice(),
+        dot.rhs_contracting_dims.as_slice(),
+        shape.as_slice(),
+    ) else {
+        return Err(gpu_error("unsupported SR contraction"));
+    };
+    let fits = |buffer: &DeviceBuffer, [rows, cols]: [usize; 2]| {
+        rows.checked_mul(cols)
+            .is_some_and(|len| len <= buffer.byte_len() / size_of::<f64>())
+    };
+    if !fits(lhs, a)
+        || !fits(rhs, b)
+        || !fits(out, [*m, *n])
+        || std::ptr::eq(out, lhs)
+        || std::ptr::eq(out, rhs)
+    {
+        return Err(gpu_error("invalid resident SR buffers"));
+    }
+    let op = if *axis == 1 { Op::T } else { Op::N };
+    // SAFETY: the checked FP64 spans belong to the resident state for the entire scope.
+    unsafe {
+        exec.dgemm(
+            Op::N,
+            op,
+            *m,
+            *n,
+            a[1],
+            1.,
+            exec.ptr(lhs)?,
+            a[0],
+            exec.ptr(rhs)?,
+            b[0],
+            0.,
+            exec.ptr(out)?,
+            *m,
+        )
+    }
 }
 
 impl State {
@@ -1133,35 +1196,20 @@ impl State {
                     i(w),
                 ],
             )?;
-            exec.dgemm(
-                Op::N,
-                Op::T,
-                np,
-                np,
-                rows,
-                1.,
-                exec.ptr(&b.derivatives)?,
-                np,
-                exec.ptr(&b.derivatives)?,
-                np,
-                0.,
-                exec.ptr(&b.gram)?,
-                np,
+            use mvmc_core::sr::tenferro::SrProduct;
+            sr_product(
+                exec,
+                SrProduct::gram(np, rows),
+                &b.derivatives,
+                &b.derivatives,
+                &b.gram,
             )?;
-            exec.dgemm(
-                Op::N,
-                Op::N,
-                np,
-                1,
-                rows,
-                1.,
-                exec.ptr(&b.derivatives)?,
-                np,
-                exec.ptr(&b.local_energy)?,
-                rows,
-                0.,
-                exec.ptr(&b.ho)?,
-                np,
+            sr_product(
+                exec,
+                SrProduct::energy(np, rows),
+                &b.derivatives,
+                &b.local_energy,
+                &b.ho,
             )?;
             exec.launch(
                 module.function("opt_variance")?,

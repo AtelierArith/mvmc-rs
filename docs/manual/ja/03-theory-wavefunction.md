@@ -64,8 +64,8 @@ $[1,\ \text{proj}\ (2N_{\rm proj}),\ \text{RBM}\ (2N_{\rm RBM}),\ \text{Slater}\
 > **実装**
 > - C: `ReadInputParameters` — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
 > - Rust: `projection_layout` — `crates/mvmc-expert-parsers/src/types.rs:1317`
-> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2111`
-> - 整合性: Rust は、定義ファイルの行数が宣言より少ない場合でも、各ブロックに*宣言された*幅を確保します (「スパース射影」規則、`ProjectionLayout` のドキュメント)。FSZ のメイン計算では Slater の微分が射影ブロックの直後に置かれます (RBM スロットなし)。通常のパスでは先にすべての RBM スロットを確保します (`run.rs:2601-2621`)。
+> - Rust: `accumulate_observables_local` — `crates/mvmc-core/src/run.rs:2124`
+> - 整合性: Rust は、定義ファイルの行数が宣言より少ない場合でも、各ブロックに*宣言された*幅を確保します (「スパース射影」規則、`ProjectionLayout` のドキュメント)。FSZ のメイン計算では Slater の微分が射影ブロックの直後に置かれます (RBM スロットなし)。通常のパスでは先にすべての RBM スロットを確保します (`run.rs:2614-2634`)。
 
 ## 3.2 パフィアンペア積部分
 
@@ -162,7 +162,7 @@ $$
 (`readdef.c:766-767`)。すべて 0 なら実数カーネルが選択されます。RBM の
 ファイルはこの和に寄与しません。C 1.4.0 は `iComplexFlgSpinJastrow` も加えますが、SpinJastrow
 ファイルは移植しておらず(拒否されます)、Rust ではこの項は常に 0 です。Rust は
-`get_all_complex_flag` (`crates/mvmc-core/src/run.rs:1910`) と
+`get_all_complex_flag` (`crates/mvmc-core/src/run.rs:1923`) と
 `all_complex_flag` (`crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`) でこれを再現しており、
 どちらも同じヘッダ宣言を受け取ります。`In*` ファイルから読み込んだ虚数値はモードを
 変更せず、格納されたヘッダを消去せずに変更された読み込み宣言はエラーになります。
@@ -174,7 +174,7 @@ $$
 
 > **実装**
 > - C: `ReadInputParameters` (`AllComplexFlag` を設定) — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
-> - Rust: `get_all_complex_flag` — `crates/mvmc-core/src/run.rs:1910`
+> - Rust: `get_all_complex_flag` — `crates/mvmc-core/src/run.rs:1923`
 > - Rust: `all_complex_flag` — `crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`
 > - 整合性: 実数モードの実行では、C は `SlaterElm_real`/`InvM_real`/`PfM_real` のコピーを保持します。Rust は実数バッファ (`pf_m_real`, `sr_opt_oo_real`, ...) を保持し、共有コードが必要とする箇所では複素数のシャドウも保持します。
 
@@ -329,7 +329,7 @@ $$
 > - Rust: `log_rbm_ratio` — `crates/mvmc-core/src/sampling/rbm.rs:460`
 > - Rust: `log_rbm_val` — `crates/mvmc-core/src/sampling/rbm.rs:553`
 > - Rust: `log_cosh_stable` — `crates/mvmc-core/src/sampling/rbm.rs:454`
-> - 整合性: C は隠れニューロンごとに `clog(ccosh(theta))` と `cexp` を評価します (`rbm.c:30-60`)。Rust は数値的に安定な `log_cosh_stable` を使うため、$|\operatorname{Re}\theta|$ が大きい場合は `clog(ccosh)` と丸め誤差レベルで異なることがあります。メトロポリスの指数は、RBM の項を左結合の順序 `(proj + rbm.re + ip_new.re) - ip_old.re` で加えます (`metropolis.rs:41`、テスト `rbm_acceptance_preserves_julia_left_associative_log_additions`)。RBM ブロックのパーサーは、出力の前に「アーカイブされたスパース」RBM 定義を拒否します (`crates/mvmc-core/src/run.rs:1633`、テスト `public_runner_rejects_archived_sparse_rbm_definitions_before_output`)。
+> - 整合性: C は隠れニューロンごとに `clog(ccosh(theta))` と `cexp` を評価します (`rbm.c:30-60`)。Rust は数値的に安定な `log_cosh_stable` を使うため、$|\operatorname{Re}\theta|$ が大きい場合は `clog(ccosh)` と丸め誤差レベルで異なることがあります。メトロポリスの指数は、RBM の項を左結合の順序 `(proj + rbm.re + ip_new.re) - ip_old.re` で加えます (`metropolis.rs:41`、テスト `rbm_acceptance_preserves_julia_left_associative_log_additions`)。RBM ブロックのパーサーは、出力の前に「アーカイブされたスパース」RBM 定義を拒否します (`crates/mvmc-core/src/run.rs:1668`、テスト `public_runner_rejects_archived_sparse_rbm_definitions_before_output`)。
 
 ## 3.7 初期値と同期
 

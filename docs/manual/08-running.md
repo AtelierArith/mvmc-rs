@@ -93,11 +93,11 @@ The CLI parses the Expert input once per rank. Mode validation, communicator sel
 > - Rust: `run_cli` — `crates/mvmc-cli/src/lib.rs:177`
 > - Rust: `parse_c_int` — `crates/mvmc-cli/src/lib.rs:149`
 > - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1087`
-> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:431`
+> - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:436`
 > - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1102`
-> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:421`
+> - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:426`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
-> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1513`
+> - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
 > - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:994`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
@@ -145,10 +145,10 @@ configuration arrays (`ele_idx.txt`, `ele_cfg.txt`, `ele_num.txt`, `ele_proj_cnt
 > **Implementation**
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - C: `InitFilePhysCal` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:77`
-> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:446`
-> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:705`
+> - Rust: `prepare_phys_cal_from_namelist` — `crates/mvmc-core/src/run.rs:451`
+> - Rust: `vmc_phys_cal_in_place_timed` — `crates/mvmc-core/src/run.rs:710`
 > - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
-> - Parity: `vmc_phys_cal_in_place_timed` forces `vmc_calc_mode = 1` on its working copy (`run.rs:758`), as C's PhysCal branch implies.
+> - Parity: `vmc_phys_cal_in_place_timed` forces `vmc_calc_mode = 1` on its working copy (`run.rs:763`), as C's PhysCal branch implies.
 
 ## 8.3 Threads and BLAS
 
@@ -227,7 +227,7 @@ PhysCal and optimization with sz-conserved, FSZ/general orbitals and any `NQPFul
 
 Every output file is written by **world rank 0 only** (`Reducer::is_output_root`, `crates/mvmc-core/src/reducer.rs:134`; for the grouped communicator it is
 group 0, local rank 0 — the same process). Other ranks compute and take part in the reductions but never write; an explicit `--out-dir` may be
-rank-local because only the root touches it (`RunConfig` documentation, `run.rs:1481`). The same holds for the console output and for the timer files.
+rank-local because only the root touches it (`RunConfig` documentation, `run.rs:1516`). The same holds for the console output and for the timer files.
 Failures are agreed collectively, so a failing rank makes all ranks stop rather than hang.
 
 > **Implementation**
@@ -238,8 +238,8 @@ Failures are agreed collectively, so a failing rank makes all ranks stop rather 
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
-> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1526`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1806`
+> - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1819`
 > - Parity: communicator widths follow `vmcmain.c:239-256` (`NSplitSize` is the communicator *width*, not the number of chains); sample ranges follow `SplitLoop`; the C Green-function reduction goes to rank 0 only whereas Rust reduces the accumulators with an all-reduce and lets the root write, which yields the same file contents.
 
 ## 8.5 Environment variables
