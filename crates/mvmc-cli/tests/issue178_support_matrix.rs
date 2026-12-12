@@ -204,6 +204,24 @@ fn grouped_matrix_rejections_reach_actual_cli_before_output_creation() {
     }
 }
 #[test]
+fn serial_physcal_rejects_grouped_input_before_trace_and_parameter_loading() {
+    let root = Owned::new();
+    let (input, fixed) = input(&root.0, "heisenberg_chain_real", true, &[("NSplitSize", 2)]);
+    let output = root.0.join("output");
+    let trace = root.0.join("trace");
+    // A malformed record would mask the communicator error if loaded first.
+    fs::write(&fixed, "0 0 invalid 0 0 0").unwrap();
+    let result = command(&input, &fixed, &output, true, false)
+        .arg("--physcal-trace")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    failure(result, "MPI group communicator");
+    assert!(!trace.exists());
+    assert!(!output.exists());
+}
+
+#[test]
 fn signed_projection_physcal_with_cg_metadata_is_not_overrejected_by_cli() {
     for nmp in [1, -1] {
         let root = Owned::new();

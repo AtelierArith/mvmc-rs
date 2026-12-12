@@ -438,7 +438,7 @@ impl ExpertInput {
         config: RunConfig,
         reducer: &R,
     ) -> Result<RunSummary, String> {
-        run_para_opt_input(Ok(self), config, reducer)
+        run_para_opt_input(|_| Ok(self), config, reducer)
     }
 }
 
@@ -1563,12 +1563,12 @@ pub fn run_para_opt_from_namelist_with_reducer<R: Reducer + ReducerAsDyn + ?Size
     config: RunConfig,
     reducer: &R,
 ) -> Result<RunSummary, String> {
-    let input = ExpertInput::parse(namelist_path, config.enable_opt_trans);
-    run_para_opt_input(input, config, reducer)
+    let parse = |enable_opt_trans| ExpertInput::parse(namelist_path, enable_opt_trans);
+    run_para_opt_input(parse, config, reducer)
 }
 
 fn run_para_opt_input<R: Reducer + ReducerAsDyn + ?Sized>(
-    input: Result<ExpertInput, String>,
+    load: impl FnOnce(bool) -> Result<ExpertInput, String>,
     config: RunConfig,
     reducer: &R,
 ) -> Result<RunSummary, String> {
@@ -1577,6 +1577,8 @@ fn run_para_opt_input<R: Reducer + ReducerAsDyn + ?Sized>(
         reducer,
         "optimization configuration",
     )?;
+    // No rank should wait for input when another has rejected the run options.
+    let input = load(config.enable_opt_trans);
     let flags = TimerEnv::from_env();
     if flags.enabled() {
         run_para_opt_timed(input, config, reducer, &mut CTimer::<true>::new(), flags)

@@ -92,14 +92,14 @@ CLI は各 MPI ランクで Expert 入力を一度だけ解析します。計算
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - Rust: `run_cli` — `crates/mvmc-cli/src/lib.rs:177`
 > - Rust: `parse_c_int` — `crates/mvmc-cli/src/lib.rs:149`
-> - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1087`
+> - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1094`
 > - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:436`
-> - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1102`
+> - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1109`
 > - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:426`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
 > - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
-> - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:994`
+> - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:1001`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
 > - Rust: `split_multi_def` — `crates/mvmc-core/src/mpi.rs:137`
 > - 整合性: `main` の「定義ファイルの読み込み → メモリ設定 → パラメータ初期化(RNG は `RndSeed + group` でシード) → `InitFile` → 実行 → タイマーの書き出し」という順序は `run_para_opt_from_namelist` に踏襲されています。C ドライバーの `-m` オプションは [MultiDef モード](#multidef-モード-m) として移植されています(#348)。
@@ -233,7 +233,7 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
 > - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1819`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
 > - 整合性: コミュニケータの幅は `vmcmain.c:239-256` に従います(`NSplitSize` はコミュニケータの*幅*であり、連鎖の本数ではありません)。サンプルの範囲は `SplitLoop` に従います。C のグリーン関数のリダクションはランク 0 のみに集約されますが、Rust は累積量を all-reduce でリダクションしてルートが書き出すため、ファイルの内容は同じになります。
 
 ## 8.5 環境変数

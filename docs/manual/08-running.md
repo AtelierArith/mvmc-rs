@@ -92,14 +92,14 @@ The CLI parses the Expert input once per rank. Mode validation, communicator sel
 > - C: `VMCPhysCal` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:533`
 > - Rust: `run_cli` — `crates/mvmc-cli/src/lib.rs:177`
 > - Rust: `parse_c_int` — `crates/mvmc-cli/src/lib.rs:149`
-> - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1087`
+> - Rust: `select_calculation` — `crates/mvmc-cli/src/lib.rs:1094`
 > - Rust: `run_para_opt` — `crates/mvmc-core/src/run.rs:436`
-> - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1102`
+> - Rust: `run_physcal` — `crates/mvmc-cli/src/lib.rs:1109`
 > - Rust: `prepare_phys_cal` — `crates/mvmc-core/src/run.rs:426`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
 > - Rust: `run_para_opt_from_namelist` — `crates/mvmc-core/src/run.rs:1548`
 > - C: `initMultiDefMode` — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:737`
-> - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:994`
+> - Rust: `init_multi_def` — `crates/mvmc-cli/src/lib.rs:1001`
 > - Rust: `group_of_rank` — `crates/mvmc-core/src/multidef.rs:16`
 > - Rust: `split_multi_def` — `crates/mvmc-core/src/mpi.rs:137`
 > - Parity: the order "read definition files → set memory → initialize parameters (RNG seeded with `RndSeed + group`) → `InitFile` → run → write timers" of `main` is followed by `run_para_opt_from_namelist`; the C driver's `-m` option is ported as [MultiDef mode](#multidef-mode--m) (#348).
@@ -239,7 +239,7 @@ Failures are agreed collectively, so a failing rank makes all ranks stop rather 
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_grouped_runtime` — `crates/mvmc-core/src/validation.rs:23`
 > - Rust: `run_para_opt_from_namelist_with_reducer` — `crates/mvmc-core/src/run.rs:1561`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1819`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
 > - Parity: communicator widths follow `vmcmain.c:239-256` (`NSplitSize` is the communicator *width*, not the number of chains); sample ranges follow `SplitLoop`; the C Green-function reduction goes to rank 0 only whereas Rust reduces the accumulators with an all-reduce and lets the root write, which yields the same file contents.
 
 ## 8.5 Environment variables
