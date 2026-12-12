@@ -38,11 +38,8 @@
 //!   it is an error (readdef.c:967-975).
 //! * `NFileFlushInterval` is not a C modpara keyword and is rejected (flush
 //!   semantics are tracked separately in #346).
-//! * The first-Lanczos keys of mVMC develop `98478590` (#743) are read as develop
-//!   reads them: `NLanczosStep`, `NLanczosEstimatorMode`, `DLanczosGuideEps` and
-//!   `NLanczosSupportMode`, with develop's defaults (1, 0, 0, 0) and value checks.
-//!   1.4.0 has no such keys; `docs/PROJECT_DECISIONS.md` records why Rust follows
-//!   develop for the first Lanczos step.
+//! * mVMC 1.5.0 defaults `NLanczosStep`, `NLanczosEstimatorMode`, `DLanczosGuideEps`
+//!   and `NLanczosSupportMode` to 1, 0, 0 and 0 respectively.
 
 use std::io;
 use std::path::Path;
@@ -155,14 +152,14 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
         } else if check_words(k, "NLanczosMode") {
             p.lanczos_mode = int64;
         } else if check_words(k, "NLanczosStep") {
-            // develop readdef.c:3271-3278: a fractional or other value becomes 0.
+            // C 1.5.0 readdef.c:3744-3751 stores 0 for invalid and fractional values.
             p.lanczos_step = if value == 1.0 || value == 2.0 {
                 int64
             } else {
                 0
             };
         } else if check_words(k, "NLanczosEstimatorMode") {
-            // develop readdef.c:3279-3281.
+            // C 1.5.0 readdef.c:3752-3754.
             p.lanczos_estimator_mode = if value == 0.0 || value == 1.0 {
                 int64
             } else {
@@ -171,7 +168,7 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
         } else if check_words(k, "DLanczosGuideEps") {
             p.lanczos_guide_eps = value;
         } else if check_words(k, "NLanczosSupportMode") {
-            // develop readdef.c:3357-3359.
+            // C 1.5.0 readdef.c:3871-3873.
             p.lanczos_support_mode = if value == 0.0 || value == 1.0 {
                 int64
             } else {
@@ -312,14 +309,13 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
             p.nsrcg
         )));
     }
-    validate_develop_lanczos_keys(&p)?;
+    validate_lanczos_keys(&p)?;
     Ok(p)
 }
 
-/// The first-Lanczos keys of mVMC develop `98478590` (#743): readdef.c:1189-1215 and
-/// :1414-1417, and lanczos2_contract.c:97-108 for `NLanczosStep`. Values C accepts but
-/// Rust does not run are rejected later, by `mvmc_core::validation`.
-fn validate_develop_lanczos_keys(p: &ModParaParameters) -> io::Result<()> {
+/// mVMC 1.5.0 readdef.c and lanczos2_contract.c checks that depend only on
+/// ModPara. The model and Hamiltonian are checked by `mvmc_core::validation`.
+pub fn validate_lanczos_keys(p: &ModParaParameters) -> io::Result<()> {
     if p.lanczos_step != 1 && p.lanczos_step != 2 {
         return Err(invalid("NLanczosStep must be 1 or 2".into()));
     }
@@ -350,6 +346,23 @@ fn validate_develop_lanczos_keys(p: &ModParaParameters) -> io::Result<()> {
     }
     if p.lanczos_support_mode != 0 && p.lanczos_support_mode != 1 {
         return Err(invalid("NLanczosSupportMode must be 0 or 1.".into()));
+    }
+    if p.lanczos_step == 2 {
+        if p.lanczos_mode != 1 {
+            return Err(invalid("NLanczosStep=2 requires NLanczosMode=1".into()));
+        }
+        if p.vmc_calc_mode != 1 {
+            return Err(invalid("NLanczosStep=2 requires NVMCCalMode=1".into()));
+        }
+        if p.reweight != 0 {
+            return Err(invalid("NLanczosStep=2 does not support reweight=1".into()));
+        }
+        if !matches!(p.nex_update_path, 0 | 2) {
+            return Err(invalid(
+                "NLanczosStep=2 supports NExUpdatePath=0, or NExUpdatePath=2 for pure-spin mode"
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }

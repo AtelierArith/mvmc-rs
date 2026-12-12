@@ -515,7 +515,7 @@ pub struct ElectronConfiguration {
     pub ele_num: Vec<i64>,
     /// `[sample][proj]`.
     pub ele_proj_cnt: Vec<i64>,
-    /// Saved log |Psi|² for BackFlow reweighting, empty when disabled.
+    /// Saved log sampling weight for BackFlow or near-zero guide reweighting, empty when disabled.
     pub(crate) sampled_log_weight: Vec<f64>,
     /// `[sample][mi + si * n_elec]`, only for FSZ mode.
     pub ele_spn: Vec<i64>,
@@ -1047,6 +1047,14 @@ impl SamplingWorkspace {
 // Physical-quantities accumulator
 // ---------------------------------------------------------------------------
 
+/// FSZ Lanczos diagnostics of a single bin, reduced before any output.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FszLanczos {
+    pub checked: i64,
+    pub rejected: i64,
+    pub fatal: Option<String>,
+}
+
 /// Physical-observable accumulators for `NVMCCalMode=1` (`PhysicalQuantities`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalQuantities {
@@ -1080,6 +1088,13 @@ pub struct PhysicalQuantities {
     /// (develop `PowerLanczosSupportSampleData`, `NVMCSample` rows, #743). A sample that
     /// is not measured keeps a zero row, which the audit does not count.
     pub lanczos_support: Vec<crate::lanczos::support::SupportSample>,
+    /// Near-zero guide diagnostics for the current PhysCal bin.
+    pub(crate) guide: Option<crate::lanczos::guide::GuideStats>,
+    pub(crate) fsz_lanczos: FszLanczos,
+    /// Local powers 1, H, H², H³ and weights, pending the global energy shift.
+    pub lanczos2_samples: Vec<([Complex64; 4], f64)>,
+    /// Shifted 4x4 moment matrix, normalized over the definition group.
+    pub lanczos2_moment: [Complex64; 16],
     /// The first sample whose support row could not be recorded in this bin (C stops at
     /// it with `MPI_Abort`; Rust stops before the bin's output).
     pub lanczos_support_error: Option<(usize, crate::lanczos::support::SupportSampleError)>,
@@ -1154,6 +1169,10 @@ impl PhysicalQuantities {
             phys_n_body_g: Vec::new(),
             phys_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             lanczos_support: Vec::new(),
+            fsz_lanczos: FszLanczos::default(),
+            guide: None,
+            lanczos2_samples: Vec::new(),
+            lanczos2_moment: [Complex64::ZERO; 16],
             lanczos_support_error: None,
         }
     }

@@ -460,7 +460,25 @@ pub fn output_phys_data(
         write_rows("cisajscktalt", direct_rows, true)?;
     }
 
-    if data.modpara.lanczos_mode > 0 {
+    if data.modpara.lanczos_step == 2 && data.modpara.lanczos_mode > 0 {
+        let (result, moment) = crate::lanczos::second::output(
+            &phys.lanczos2_moment,
+            state.energy.etot.re,
+            !state.all_complex,
+        )
+        .map_err(io::Error::other)?;
+        fs::write(path_of(&format!("{head}_ls2_out_{index:03}.dat")), result)?;
+        fs::write(
+            path_of(&format!("{head}_ls2_moment_{index:03}.dat")),
+            moment,
+        )?;
+    } else if data.modpara.lanczos_mode > 0 {
+        if let Some(guide) = phys.guide {
+            fs::write(
+                path_of(&format!("{head}_nzguide_{index:03}.dat")),
+                guide.diagnostic(data.modpara.lanczos_guide_eps),
+            )?;
+        }
         let qqqq_path = path_of(&format!("{head}_ls_qqqq_{index:03}.dat"));
         let lanczos = crate::lanczos::lanczos_energy(&phys.phys_lanczos_qqqq);
         if let Err(error) = lanczos {

@@ -253,3 +253,9 @@ SR runs on tenferro ([chapter 12](12-accelerated-backends.md), #775) and writes 
 |------|-----------|---------|
 | `gpu/mvmc-gpu-cuda/results/cuda-gate.log` | `scripts/run_cuda_gate.sh` (path overridable with `MVMC_RS_CUDA_GATE_OUT`); the directory is ignored by version control | test log of the resident GPU Opt/PhysCal and interval tests |
 | `report.md`, `timings.json` and metadata in the chosen output directory | `scripts/benchmark_gpu.sh` | resident Rust Opt/PhysCal against Julia GPU timings ([12.3](12-accelerated-backends.md#end-to-end-gpu-benchmark)) |
+
+## Lanczos diagnostics in 1.5.0
+
+With `NLanczosStep=2`, `zvo_ls2_moment_NNN.dat` records the moment matrix and `zvo_ls2_out_NNN.dat` records the generalized eigensolve. Use spin-conserving transfers with `NExUpdatePath=0` or pure spins with exchange, one projection component and `NExUpdatePath=2`. This mode excludes BackFlow, general orbitals, RBM, reweighting, PairHop, InterAll and N-body operators.
+
+With `DLanczosGuideEps>0`, `zvo_nzguide_NNN.dat` records floor counts and weight statistics. This mode excludes BackFlow, RBM and reweighting.

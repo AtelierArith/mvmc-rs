@@ -34,11 +34,13 @@ use mvmc_expert_parsers::utils::c_math::exp as c_exp;
 
 mod fsz_energy;
 mod fsz_green;
+mod fsz_lanczos;
 mod fsz_nbody;
 pub use fsz_green::{green_func2_fsz, green_func2_fsz_complex, green_func2_fsz_real};
 mod fsz_measurements;
 mod green_measurements;
 mod lanczos_nodal;
+mod third_power;
 pub use fsz_measurements::{
     calculate_green_func_fsz, calculate_green_func_fsz_timed, weight_average_green_func_fsz,
 };
@@ -938,7 +940,7 @@ pub fn green_func1_fsz(
     ele_proj_cnt: &[i64],
     ele_spn: &[i64],
 ) -> Complex64 {
-    green_func1_fsz_impl::<false, false>(
+    green_func1_fsz_impl::<false, false, false>(
         ri,
         rj,
         spin_create,
@@ -978,7 +980,7 @@ pub fn green_func1_fsz_complex(
         !data.has_rbm_terms(),
         "native C FSZ Green kernel does not support RBM"
     );
-    green_func1_fsz_impl::<true, false>(
+    green_func1_fsz_impl::<true, false, false>(
         ri,
         rj,
         spin_create,
@@ -1017,7 +1019,7 @@ pub fn green_func1_fsz_real(
         !data.has_rbm_terms(),
         "native C FSZ Green kernel does not support RBM"
     );
-    green_func1_fsz_impl::<true, true>(
+    green_func1_fsz_impl::<true, true, false>(
         ri,
         rj,
         spin_create,
@@ -1035,7 +1037,7 @@ pub fn green_func1_fsz_real(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
+fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY: bool>(
     ri: usize,
     rj: usize,
     spin_create: u8,
@@ -1081,7 +1083,7 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     my_ele_num[src] = 0;
     my_ele_num[dst] = 1;
 
-    let proj_ratio = if !C_KERNEL && ri == rj {
+    let proj_ratio = if PF_ONLY || (!C_KERNEL && ri == rj) {
         1.0
     } else {
         update_proj_cnt(
@@ -3083,6 +3085,11 @@ pub(crate) fn calculate_lanczos_h2_transfer(
             || spin_create != spin_annihilate
         {
             return None;
+        }
+        if ri == rj {
+            return Some(
+                -term.value * h1 * ele_num[ri as usize + spin_create as usize * n_site] as f64,
+            );
         }
         // C `calHCA`: the `calHCA2` expansion when the hopped Pfaffian ratio vanishes.
         if let Some(hca) = (lanczos_nodal::NodalContext {

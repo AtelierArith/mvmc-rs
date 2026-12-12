@@ -514,3 +514,7 @@ Git pin does not claim a registry release or adoption into tensor4all/faer main.
 Rust uses `MVMC_C_TIMER` as the timer switch. The four diagnostic switches
 also enable timing and select their detail reports. The deprecated Julia
 compatibility alias `MVMC_TIMER` has been removed from Opt and PhysCal.
+
+## Second Lanczos step and near-zero guide (#809)
+
+Use mVMC 1.5.0 fbe4d1da as the numerical reference for these two independent PhysCal modes. Keep the one-step estimator as the default. The second step evaluates third powers even across singular intermediate components and solves the shifted generalized eigenproblem. A failed strict support audit stops the run. Diagnostic output in warning mode can be biased. See [the four C cases](../tests/fixtures/lanczos2_809/README.md) and [the near-zero guide](../tests/fixtures/guide_809/README.md).

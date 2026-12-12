@@ -68,6 +68,8 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `OutputDir` | Output path relative to the namelist or absolute, without whitespace. `--out-dir` takes precedence. | `output` | `output` |
 | `NVMCCalMode` | 0: optimize, 1: physical quantities (the CLI requires it to agree with `--physcal`, [8.1](08-running.md#selecting-the-calculation)) | 0 | 0 |
 | `NLanczosMode` | 0 none, 1 energy, 2 energy + Green functions (PhysCal only) | 0 | 0 |
+| `NLanczosStep` | 1 for one step, 2 for the electronic or pure-spin second step (PhysCal mode 1 only) | 1 | 1 |
+| `DLanczosGuideEps` | Positive for the near-zero guide, restricted to real normal orbitals in first-step mode 1 | 0 | 0 |
 | `NDataIdxStart`, `NDataQtySmp` | numbering of output files; number of PhysCal samples | 0, 1 | 0, 1 |
 | `Nsite` | sites | 16 | 16 |
 | `Nelectron` or `Ne` | number of electron pairs, at least 1 | 8 | 8 |
@@ -165,9 +167,9 @@ BF bf.def
 BFRange rangebf.def
 ```
 
-Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`. Disable RBM and OptTrans. In `BFRange`, each site must list itself and all bonds must be mutual. Antiperiodic boundaries (`NMPTrans < 0`) require a fourth column for the seam phase (+1 or −1).
+Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`. Disable RBM. Normal orbitals also exclude OptTrans. In `BFRange`, each site must list itself and all bonds must be mutual. Antiperiodic boundaries (`NMPTrans < 0`) require a fourth column for the seam phase (+1 or −1).
 
-General orbitals require `NExUpdatePath=0`, `reweight=0` and `NLanczosMode=0`. Use `2Sz=-1` for spin-changing operators.
+General orbitals require `NExUpdatePath=0` and `reweight=0`. PhysCal accepts first-step Lanczos with diagonal and Transfer terms. One OptTrans component is allowed with `NLanczosMode=0`. Use `2Sz=-1` for spin-changing operators.
 
 For normal orbitals, use `NLanczosMode=0` for optimization and ordinary PhysCal. PhysCal (`NVMCCalMode=1`) also supports `NLanczosMode=1` with diagonal terms and spin-conserving `Trans` only. Omit `PairHop`, `Exchange`, `InterAll`, `NBodyInterAll` and `NBodyG` in this mode.
 
@@ -240,8 +242,8 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 | Condition | Result |
 |-----------|--------|
-| `NLanczosMode > 0` with general (FSZ) orbitals | rejected |
-| `NLanczosMode > 0` with a spin-changing `Trans` row | rejected |
+| `NLanczosMode > 0` with general (FSZ) orbitals | mode 1, step 1 only, path 0 with diagonal and Transfer terms, no OptTrans, RBM or reweighting |
+| `NLanczosMode > 0` with a spin-changing `Trans` row | requires general orbitals |
 | `NLanczosMode = 2` without `TwoBodyGEx` and with duplicate `OneBodyG` entries | rejected |
 
 ### Grouped execution (`validate_grouped_runtime`, `crates/mvmc-core/src/validation.rs:23-44`; applies when `NSplitSize > 1`)
@@ -265,7 +267,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 ### Behaviour of the C program that Rust does not provide
 
-BackFlow with FSZ Lanczos, `NLanczosMode=2` or the resident GPU backend is unsupported.
+BackFlow with `NLanczosMode=2` or the resident GPU backend is unsupported.
 
 The C-source rationale for rejecting `SpinJastrow` and grouped CG is in the [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md).
 

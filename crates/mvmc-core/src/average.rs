@@ -14,13 +14,22 @@ use crate::state::VmcOptimizationState;
 
 /// `weight_average_we!(state)` mirror — divides the per-step energy
 /// accumulators (`etot`, `etot2`, `sztot`, `sztot2`) by `wc`. No-op if
-/// `wc` is numerically zero.
+/// `wc` is numerically zero outside guided PhysCal. Guide weights can
+/// all be tiny, so mVMC 1.5.0 divides by every positive guided total.
 pub fn weight_average_we(state: &mut VmcOptimizationState) {
     let wc = state.energy.wc;
-    if wc.norm() < 1.0e-15 {
-        return;
-    }
-    let inv = Complex64::new(1.0, 0.0) / wc;
+    let guided = state
+        .phys_quantities
+        .as_ref()
+        .is_some_and(|phys| phys.guide.is_some());
+    let inv = if guided {
+        crate::c_complex::divide(Complex64::ONE, wc)
+    } else {
+        if wc.norm() < 1.0e-15 {
+            return;
+        }
+        Complex64::ONE / wc
+    };
     state.energy.etot *= inv;
     state.energy.etot2 *= inv;
     state.energy.sztot *= inv;

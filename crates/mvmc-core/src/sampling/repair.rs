@@ -128,7 +128,7 @@ impl RepairPath {
     ///
     /// `NLanczosStep`, `NLanczosEstimatorMode` and `DLanczosGuideEps` come from
     /// `modpara.def` (C's guide flag is `DLanczosGuideEps > 0`); `mvmc_core::validation`
-    /// accepts only 1, 0 and 0 for a run. Rust has no grand-canonical or
+    /// limits sampler repair to the unguided first step. Rust has no grand-canonical or
     /// block-update sampler. C sets `FlagRBM` when the
     /// namelist names an RBM file; Rust counts RBM terms or a declared nonzero width,
     /// so only a listed RBM file with no terms and zero widths is classified differently.

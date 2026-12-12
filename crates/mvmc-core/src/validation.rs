@@ -82,6 +82,8 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
     if p.nsplit_size < 1 {
         return Err(format!("NSplitSize must be >= 1; got {}", p.nsplit_size));
     }
+    mvmc_expert_parsers::parsers::modpara::validate_lanczos_keys(p)
+        .map_err(|error| error.to_string())?;
     validate_ex_update_path(p.nex_update_path)?;
     if p.reweight == 1 && !backflow {
         return Err("reweight = 1 is not supported without BackFlow".into());
@@ -92,15 +94,6 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
             p.lanczos_mode
         ));
     }
-    // mVMC develop `98478590` options that Rust does not port (#743). The parser has
-    // already rejected the values develop rejects.
-    if p.lanczos_step != 1 {
-        return Err(format!(
-            "NLanczosStep = {} is not supported: the develop power-Lanczos second step is \
-             not ported; use NLanczosStep 1",
-            p.lanczos_step
-        ));
-    }
     if p.lanczos_estimator_mode != 0 {
         return Err(
             "NLanczosEstimatorMode = 1 is not supported: the develop stabilized estimator is \
@@ -108,12 +101,8 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
                 .into(),
         );
     }
-    if p.lanczos_guide_eps != 0.0 {
-        return Err(
-            "DLanczosGuideEps > 0 is not supported: the develop near-zero guide sampling is \
-             not ported; use DLanczosGuideEps 0"
-                .into(),
-        );
+    if p.lanczos_guide_eps > 0.0 && (backflow || p.reweight != 0) {
+        return Err("DLanczosGuideEps > 0 does not support BackFlow or reweight".into());
     }
     Ok(())
 }
@@ -458,9 +447,75 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     Ok(())
 }
 
+fn has_rbm(data: &ExpertModeData) -> bool {
+    data.has_rbm_terms()
+        || data.rbm_section_sizes().iter().any(|&n| n != 0)
+        || data.namelist.iter().any(|(key, _)| {
+            mvmc_expert_parsers::parsers::rbm::SECTION_NAMES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+        })
+}
+
+/// The model-dependent part of C 1.5.0 ValidateLanczos2Contract. ModPara
+/// validation establishes that the update path is either electronic (0)
+/// or pure localized spin (2).
+fn validate_lanczos2_model(data: &ExpertModeData) -> Result<(), String> {
+    let p = &data.modpara;
+    let pure_spin = p.nex_update_path == 2;
+    if data.i_flg_orbital_general != 0 {
+        return Err("NLanczosStep=2 does not support orbital-general (FSZ) mode".into());
+    }
+    if data.backflow.is_some() {
+        return Err("NLanczosStep=2 does not support BackFlow".into());
+    }
+    if has_rbm(data) {
+        return Err("NLanczosStep=2 does not support RBM".into());
+    }
+    if pure_spin {
+        if !(1..=i64::from(i32::MAX / 2)).contains(&p.nelec)
+            || p.nlocspin != p.nsite
+            || p.nlocspin != 2 * p.nelec
+        {
+            return Err(
+                "NLanczosStep=2 with NExUpdatePath=2 requires NLocalSpin=Nsite=2*Ne".into(),
+            );
+        }
+        if !data.transfer_terms.is_empty() {
+            return Err("NLanczosStep=2 pure-spin mode requires NTransfer=0".into());
+        }
+    }
+    for (present, name) in [
+        (!data.pair_hop_terms.is_empty(), "PairHopping"),
+        (!pure_spin && !data.exchange_terms.is_empty(), "Exchange"),
+        (!data.inter_all_terms.is_empty(), "InterAll"),
+        (!data.n_body_inter_all.is_empty(), "NBodyInterAll"),
+        (!data.n_body_g.is_empty(), "NBodyG"),
+    ] {
+        if present {
+            return Err(format!("NLanczosStep=2 does not support {name}"));
+        }
+    }
+    if data
+        .transfer_terms
+        .iter()
+        .any(|term| term.spin1 != term.spin2)
+    {
+        return Err("NLanczosStep=2 supports only spin-conserving Transfer terms".into());
+    }
+    // C computes NQPFull = NSPGaussLeg * abs(NMPTrans) * NQPOptTrans.
+    // Checking each factor for unity avoids overflow and preserves AP signs.
+    if pure_spin
+        && (p.nsp_gauss_leg != 1 || p.nmp_trans.unsigned_abs() != 1 || data.n_qp_opt_trans != 1)
+    {
+        return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
+    }
+    Ok(())
+}
+
 /// Validate PhysCal input combinations that are independent of the reducer.
 pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
-    crate::run::get_all_complex_flag(data)?;
+    let complex = crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
     if !data.input_errors.is_empty() {
         return Err(format!(
@@ -468,23 +523,36 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
             data.input_errors.join("; ")
         ));
     }
-    validate_namelist_sections(data)?;
     validate_modpara(p, data.backflow.is_some())?;
+    if p.lanczos_guide_eps > 0.0 && (complex || data.i_flg_orbital_general != 0 || has_rbm(data)) {
+        return Err("DLanczosGuideEps > 0 requires real normal orbitals without RBM".into());
+    }
+    if p.lanczos_step == 2 {
+        validate_lanczos2_model(data)?;
+    }
+    validate_namelist_sections(data)?;
     validate_orbital_two_sz(data)?;
     validate_inter_all(data)?;
     validate_hamiltonian_mode(data)?;
     validate_grouped_runtime(data, RuntimeEntryPoint::PhysCal)?;
     if p.lanczos_mode > 0 {
-        // C reaches this error through an `else if` after the NSPGaussLeg
-        // reset, so it skips it when the input had NSPGaussLeg > 1. The message
-        // states that general-orbital Lanczos is unsupported; Rust always rejects.
         if data.i_flg_orbital_general != 0 {
-            return Err(
-                "NLanczosMode > 0 is not supported for FSZ/general orbitals (mVMC C readdef.c:708-710)"
-                    .into(),
-            );
-        }
-        if data
+            // C 1.5.0 readdef.c:1463 and 1881. Both spin channels are explicit.
+            if p.lanczos_mode != 1
+                || p.vmc_calc_mode != 1
+                || p.nsp_gauss_leg > 1
+                || p.nex_update_path != 0
+                || p.reweight != 0
+                || has_rbm(data)
+                || data.count_opt_trans_parameters() > 0
+                || !data.pair_hop_terms.is_empty()
+                || !data.exchange_terms.is_empty()
+                || !data.inter_all_terms.is_empty()
+                || !data.n_body_inter_all.is_empty()
+            {
+                return Err("FSZ/general orbitals require first-step Lanczos PhysCal mode 1, NSPGaussLeg <= 1, path 0, diagonal and Transfer terms without RBM, OptTrans or reweight".into());
+            }
+        } else if data
             .transfer_terms
             .iter()
             .any(|term| term.spin1 != term.spin2)
@@ -729,7 +797,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod develop_lanczos_scope_tests {
+mod lanczos_scope_tests {
     use super::validate_supported_modpara;
 
     fn modpara() -> mvmc_expert_parsers::ModParaParameters {
@@ -738,20 +806,13 @@ mod develop_lanczos_scope_tests {
         p
     }
 
-    /// develop options that the parser accepts but Rust does not port (#743).
+    /// The near-zero guide and stabilized estimator are separate switches.
     #[test]
-    fn develop_lanczos_options_rust_does_not_run_are_rejected() {
+    fn first_step_accepts_the_guide_but_rejects_the_stabilized_estimator() {
         assert!(validate_supported_modpara(&modpara()).is_ok());
         let mut p = modpara();
         p.lanczos_support_mode = 1;
         assert!(validate_supported_modpara(&p).is_ok());
-        let mut p = modpara();
-        p.lanczos_step = 2;
-        let error = validate_supported_modpara(&p).unwrap_err();
-        assert!(
-            error.contains("NLanczosStep = 2 is not supported"),
-            "{error}"
-        );
         let mut p = modpara();
         p.lanczos_estimator_mode = 1;
         let error = validate_supported_modpara(&p).unwrap_err();
@@ -760,12 +821,10 @@ mod develop_lanczos_scope_tests {
             "{error}"
         );
         let mut p = modpara();
+        p.vmc_calc_mode = 1;
+        p.lanczos_mode = 1;
         p.lanczos_guide_eps = 1e-6;
-        let error = validate_supported_modpara(&p).unwrap_err();
-        assert!(
-            error.contains("DLanczosGuideEps > 0 is not supported"),
-            "{error}"
-        );
+        validate_supported_modpara(&p).unwrap();
     }
 }
 

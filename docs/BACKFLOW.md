@@ -10,7 +10,7 @@ The blis and pfapack pins stayed unchanged.
 | --- | --- |
 | BackFlow enabled for Expert runs | CPU normal and general orbitals, real and complex, optimization and PhysCal (#805, #809) |
 | N-body measurements and interactions | CPU normal and general orbitals, including complex BackFlow (#806) |
-| Power-Lanczos | First step for BackFlow with diagonal and spin-conserving Transfer terms (#807). The new estimator and second step remain open work. |
+| Power-Lanczos | First step for normal and general BackFlow with diagonal and Transfer terms (#807). Normal orbitals support the second step and real first-step near-zero guide in separate modes (#809). The stabilized estimator remains open. |
 | Grand-canonical VMC and anomalous terms | Fixed particle numbers only |
 | Restart and input changes | Every window writes restart triples. Explicit empty restarts fail. Trans and InterAll require imaginary columns. Expert runs accept OutputDir. |
 | Boundary phases in greenr2k | Twisted boundaries, relabelled origins, OutputDir and FullDiag checks follow C 1.5.0. |
@@ -66,13 +66,13 @@ Normal BackFlow excludes RBM and active OptTrans. The CPU supports
 `reweight=1`. The first Lanczos step requires PhysCal and excludes N-body
 operators and off-diagonal two-body terms.
 
-For `OrbitalGeneral`, set `NExUpdatePath=0`, `reweight=0` and `NLanczosMode=0`.
+For `OrbitalGeneral`, set `NExUpdatePath=0` and `reweight=0`. PhysCal also supports the first Lanczos step with diagonal and Transfer terms.
 Specify `2Sz=-1` for a fluctuating spin sector. Fixed sectors require
 spin-conserving terms. The occupied matrix now includes same-spin pairs.
 Rust evaluates its skew Pfaffian and uses complex LU for the inverse.
 The [general-orbital cases](../tests/fixtures/backflow_fsz_809/README.md)
 cover both spin choices, both scalar types and a full SR update.
-Active OptTrans, RBM and resident CUDA execution remain unsupported for BackFlow.
+General BackFlow allows a single active OptTrans component outside Lanczos. RBM and resident CUDA execution remain unsupported.
 
 See the [input manual](manual/07-input-files.md), [output manual](manual/09-output-files.md)
 and [C reference generation instructions](../tests/fixtures/backflow_805/README.md).

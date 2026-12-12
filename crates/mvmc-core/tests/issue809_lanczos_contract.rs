@@ -1,0 +1,155 @@
+//! C 1.5.0 lanczos2_contract.c and readdef.c near-zero guide admission.
+use mvmc_core::validation::validate_phys_cal;
+use mvmc_expert_parsers::{
+    Backflow, ExchangeTerm, ExpertModeData, InterAllTerm, PairHopTerm, Spin, TransferTerm,
+};
+
+fn second_step(path: i64) -> ExpertModeData {
+    let mut data = ExpertModeData::new();
+    let p = &mut data.modpara;
+    p.vmc_calc_mode = 1;
+    p.lanczos_mode = 1;
+    p.lanczos_step = 2;
+    p.nex_update_path = path;
+    p.nsite = 4;
+    p.nelec = 2;
+    p.nlocspin = if path == 2 { 4 } else { 0 };
+    p.two_sz = 0;
+    p.nmp_trans = 1;
+    data
+}
+
+fn hop() -> TransferTerm {
+    TransferTerm {
+        site1: 0,
+        site2: 1,
+        spin1: Spin::Up,
+        spin2: Spin::Up,
+        value: 1.0.into(),
+    }
+}
+
+fn exchange() -> ExchangeTerm {
+    ExchangeTerm {
+        site1: 0,
+        site2: 1,
+        value: 1.0,
+    }
+}
+
+fn add_backflow(d: &mut ExpertModeData) {
+    d.backflow = Some(Backflow {
+        ranges: Vec::new(),
+        n_range_idx: 1,
+        params: vec![1.0.into()],
+        opt_flags: vec![1, 0],
+    });
+}
+
+#[test]
+fn second_step_accepts_projected_hopping_and_single_sector_spin_models() {
+    let mut electronic = second_step(0);
+    electronic.modpara.nmp_trans = -2;
+    electronic.modpara.nsp_gauss_leg = 4;
+    electronic.transfer_terms.push(hop());
+    validate_phys_cal(&electronic).unwrap();
+    let mut spin = second_step(2);
+    spin.modpara.nmp_trans = -1;
+    validate_phys_cal(&spin).unwrap();
+    spin.exchange_terms.push(exchange());
+    validate_phys_cal(&spin).unwrap();
+    spin.modpara.lanczos_step = 1;
+    spin.modpara.nmp_trans = 2;
+    validate_phys_cal(&spin).unwrap();
+}
+
+#[test]
+fn second_step_rejects_mixed_spin_transfer_and_extra_projection_sectors() {
+    let reject = |expected: &str, change: fn(&mut ExpertModeData)| {
+        let mut data = second_step(2);
+        change(&mut data);
+        let error = validate_phys_cal(&data).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    };
+    reject("NLocalSpin=Nsite=2*Ne", |d| d.modpara.nlocspin = 3);
+    reject("NLocalSpin=Nsite=2*Ne", |d| d.modpara.nsite = 5);
+    reject("NLocalSpin=Nsite=2*Ne", |d| d.modpara.nelec = i64::MAX);
+    reject("NTransfer=0", |d| d.transfer_terms.push(hop()));
+    reject("NQPFull=1", |d| d.modpara.nmp_trans = -2);
+    reject("NQPFull=1", |d| d.modpara.nsp_gauss_leg = 2);
+    reject("NQPFull=1", |d| d.n_qp_opt_trans = 2);
+}
+
+#[test]
+fn second_step_checks_every_capability_for_programmatic_inputs() {
+    let reject = |expected: &str, change: fn(&mut ExpertModeData)| {
+        let mut data = second_step(0);
+        change(&mut data);
+        let error = validate_phys_cal(&data).unwrap_err();
+        assert!(
+            error.contains("NLanczosStep") && error.contains(expected),
+            "{error}"
+        );
+    };
+    reject("must be 1 or 2", |d| d.modpara.lanczos_step = 3);
+    reject("NLanczosMode=1", |d| d.modpara.lanczos_mode = 2);
+    reject("NVMCCalMode=1", |d| d.modpara.vmc_calc_mode = 0);
+    reject("reweight", |d| d.modpara.reweight = 2);
+    reject("NExUpdatePath", |d| d.modpara.nex_update_path = 1);
+    reject("orbital-general", |d| d.i_flg_orbital_general = 1);
+    reject("BackFlow", add_backflow);
+    reject("RBM", |d| d.rbm_section_widths[0] = 1);
+    reject("PairHopping", |d| {
+        d.pair_hop_terms.push(PairHopTerm {
+            site1: 0,
+            site2: 1,
+            value: 1.0,
+        })
+    });
+    reject("Exchange", |d| d.exchange_terms.push(exchange()));
+    reject("InterAll", |d| {
+        d.inter_all_terms.push(InterAllTerm {
+            site0: 0,
+            spin0: 0,
+            site1: 0,
+            spin1: 0,
+            site2: 1,
+            spin2: 1,
+            site3: 1,
+            spin3: 1,
+            value: 1.0.into(),
+            is_complex: false,
+        })
+    });
+    reject("NBodyInterAll", |d| {
+        d.n_body_inter_all.push((vec![[0; 4]], 1.0.into()))
+    });
+    reject("NBodyG", |d| d.n_body_g.push(vec![[0; 4]]));
+    reject("spin-conserving Transfer", |d| {
+        d.transfer_terms.push(TransferTerm {
+            spin2: Spin::Down,
+            ..hop()
+        })
+    });
+}
+
+#[test]
+fn near_zero_guide_requires_first_step_real_normal_orbitals() {
+    let mut base = second_step(0);
+    base.modpara.lanczos_step = 1;
+    base.modpara.lanczos_guide_eps = 0.125;
+    validate_phys_cal(&base).unwrap();
+    let reject = |change: fn(&mut ExpertModeData)| {
+        let mut data = base.clone();
+        change(&mut data);
+        let error = validate_phys_cal(&data).unwrap_err();
+        assert!(error.contains("DLanczosGuideEps"), "{error}");
+    };
+    reject(|d| d.modpara.lanczos_step = 2);
+    reject(|d| d.modpara.lanczos_estimator_mode = 1);
+    reject(|d| d.modpara.reweight = 2);
+    reject(|d| d.i_flg_orbital_general = 1);
+    reject(|d| d.complex_flags = vec![1]);
+    reject(|d| d.rbm_section_widths[0] = 1);
+    reject(add_backflow);
+}

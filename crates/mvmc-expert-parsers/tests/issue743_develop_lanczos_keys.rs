@@ -51,6 +51,27 @@ fn accepted_values_are_stored() {
 }
 
 #[test]
+fn second_step_requires_energy_physcal_and_the_two_supported_update_paths() {
+    let base = "NVMCCalMode 1\nNLanczosMode 1\nNLanczosStep 2\n";
+    for path in [0, 2] {
+        let p = parse(&format!("{base}NExUpdatePath {path}\n")).unwrap();
+        assert_eq!((p.lanczos_step, p.nex_update_path), (2, path));
+    }
+    for (change, message) in [
+        ("NLanczosMode 0", "requires NLanczosMode=1"),
+        ("NLanczosMode 2", "requires NLanczosMode=1"),
+        ("NVMCCalMode 0", "requires NVMCCalMode=1"),
+        ("NExUpdatePath 1", "supports NExUpdatePath=0"),
+        ("NExUpdatePath 3", "supports NExUpdatePath=0"),
+        ("reweight 1", "does not support reweight"),
+        ("DLanczosGuideEps 1e-6", "NLanczosStep=1"),
+    ] {
+        let error = parse(&format!("{base}{change}\n")).unwrap_err().to_string();
+        assert!(error.contains(message), "{change}: {error}");
+    }
+}
+
+#[test]
 fn values_develop_rejects_are_errors() {
     for (lines, message) in [
         // develop stores any value but 1 and 2 as 0 (fractions are not truncated).

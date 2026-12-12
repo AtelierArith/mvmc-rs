@@ -36,7 +36,7 @@ pub struct QPTransSection {
 /// before publishing a section; C itself does not diagnose all of these cases.
 pub fn parse_qptrans_def<P: AsRef<Path>>(path: P, nsite: i64) -> io::Result<QPTransSection> {
     let content = read_def_file(path)?;
-    read_definition(&content, nsite, None)
+    read_definition(&content, nsite, None, false)
 }
 
 // The v1.5.0 projection reader requires complete rows. In particular an AP
@@ -46,7 +46,7 @@ pub(crate) fn parse_backflow_qptrans_def(
     nsite: i64,
     ap: bool,
 ) -> io::Result<QPTransSection> {
-    read_definition(&read_def_file(path)?, nsite, Some(ap))
+    read_definition(&read_def_file(path)?, nsite, Some(ap), false)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -66,10 +66,11 @@ fn allocated<T: Clone>(length: usize, value: T) -> io::Result<Vec<T>> {
     Ok(result)
 }
 
-fn read_definition(
+pub(super) fn read_definition(
     content: &str,
     nsite: i64,
     strict_ap: Option<bool>,
+    opt_trans: bool,
 ) -> io::Result<QPTransSection> {
     // Unlike split_def_line, this preserves blank/comment physical records.
     // Reject long records rather than emulate native fgets chunking/stale EOF.
@@ -80,10 +81,19 @@ fn read_definition(
         ));
     }
     let mut header = Scan::new(lines[1].as_bytes());
-    if !header.word() {
-        return Err(invalid("missing count header token"));
-    }
+    let name = header
+        .token()
+        .ok_or_else(|| invalid("missing count header token"))?;
     let count = integer(&mut header)?.ok_or_else(|| invalid("missing declared count"))?;
+    // ReadPositiveProjectionCount validates the exact keyword and token count.
+    if strict_ap.is_some() {
+        let keyword = if opt_trans { "NQPOptTrans" } else { "NQPTrans" };
+        if name != keyword.as_bytes() || count <= 0 || header.word() {
+            return Err(invalid(&format!(
+                "expected {keyword} followed by a positive integer"
+            )));
+        }
+    }
     let count = usize::try_from(count).map_err(|_| invalid("negative declared count"))?;
     if count == 0 {
         // C reads the count from two lines. Its remaining header skips may hit
@@ -140,15 +150,17 @@ fn read_definition(
             index = value;
             if let Some(value) = scan.float() {
                 real = Some(value);
-                if let Some(value) = scan.float() {
-                    imaginary = value;
+                if !opt_trans {
+                    if let Some(value) = scan.float() {
+                        imaginary = value;
+                    }
                 }
             }
         }
         if strict_ap.is_some()
             && (!real.is_some_and(f64::is_finite) || !imaginary.is_finite() || scan.word())
         {
-            return Err(invalid("malformed BackFlow projection weight"));
+            return Err(invalid("malformed projection weight"));
         }
         let index = usize::try_from(index)
             .ok()
@@ -173,13 +185,13 @@ fn read_definition(
                 Some(value) => *field = value,
                 None if strict_ap == Some(false) && column == 3 => *field = 1,
                 None if strict_ap.is_some() => {
-                    return Err(invalid("incomplete BackFlow translation"))
+                    return Err(invalid("incomplete projection mapping"))
                 }
                 None => break,
             }
         }
         if strict_ap.is_some() && (scan.word() || !matches!(fields[3], -1 | 1)) {
-            return Err(invalid("invalid BackFlow translation sign or extra field"));
+            return Err(invalid("invalid projection mapping sign or extra field"));
         }
         let translation = usize::try_from(fields[0])
             .ok()

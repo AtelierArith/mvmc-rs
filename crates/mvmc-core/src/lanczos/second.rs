@@ -1,0 +1,562 @@
+//! Second-step power Lanczos estimator (mVMC v1.5.0 physcal_lanczos2.c).
+//! Center local powers before accumulating the 4x4 Gram matrix. The resulting
+//! 3x3 generalized eigenproblem has its own residual shift and diagonal scaling.
+
+use super::support::format_c_space_e18 as e18;
+use num_complex::Complex64 as C;
+use std::fmt::Write;
+
+type Moment = [C; 16];
+type Matrix = [C; 9];
+type Vector = [C; 3];
+const INVALID: &str = "invalid Lanczos2 solver argument";
+const NONFINITE: &str = "Lanczos2 moment or transformed matrix is not finite";
+const INVALID_M00: &str = "Lanczos2 M[0,0] or energy shift is invalid";
+const NONPOSITIVE: &str = "Lanczos2 shifted overlap has a non-positive diagonal";
+const LAPACK_FAILURE: &str = "Lanczos2 generalized eigensolver failed";
+const NORM_FAILURE: &str = "Lanczos2 coefficient has non-positive overlap norm";
+
+#[derive(Debug)]
+struct SolveFailure(&'static str, i32);
+
+impl From<&'static str> for SolveFailure {
+    fn from(reason: &'static str) -> Self {
+        Self(reason, 0)
+    }
+}
+
+/// Row k of the binomial transform expands (H - shift)^k in powers of H.
+fn transform(shift: f64) -> [f64; 16] {
+    let mut t = [
+        1., 0., 0., 0., 1., 1., 0., 0., 1., 2., 1., 0., 1., 3., 3., 1.,
+    ];
+    for k in 0..4 {
+        for j in 0..=k {
+            t[4 * k + j] *= (-shift).powf((k - j) as f64);
+        }
+    }
+    t
+}
+
+/// Unnormalized sums over valid local samples. Every MPI rank uses the same
+/// external shift, even ranks that contributed no valid samples.
+pub(crate) fn moments(samples: &[([C; 4], f64)], shift: f64, real: bool) -> Result<Moment, String> {
+    if !shift.is_finite() {
+        return Err(NONFINITE.into());
+    }
+    let t = transform(shift);
+    let mut sums = [C::ZERO; 16];
+    for (powers, weight) in samples {
+        let mut shifted = [C::ZERO; 4];
+        for (k, z) in shifted.iter_mut().enumerate() {
+            for j in 0..=k {
+                let c = t[k * 4 + j];
+                z.re = c.mul_add(powers[j].re, z.re);
+                if !real {
+                    z.im = c.mul_add(powers[j].im, z.im);
+                }
+            }
+            if !z.is_finite() {
+                return Err(NONFINITE.into());
+            }
+        }
+        if !weight.is_finite() {
+            return Err(INVALID.into());
+        }
+        for a in 0..4 {
+            for b in 0..4 {
+                let term = if real {
+                    C::from(*weight * shifted[a].re * shifted[b].re)
+                } else {
+                    *weight * shifted[a].conj() * shifted[b]
+                };
+                sums[4 * a + b] += term;
+                if !sums[4 * a + b].is_finite() {
+                    return Err(NONFINITE.into());
+                }
+            }
+        }
+    }
+    Ok(sums)
+}
+
+fn project(m: &Moment) -> Result<(Moment, f64), SolveFailure> {
+    let mut maximum = 0.0f64;
+    let mut scale = f64::MIN_POSITIVE;
+    let mut projected = [C::ZERO; 16];
+    for (i, &z) in m.iter().enumerate() {
+        if !z.is_finite() {
+            return Err(NONFINITE.into());
+        }
+        let other = m[4 * (i % 4) + i / 4].conj();
+        maximum = maximum.max((z - other).norm());
+        scale = scale.max(z.norm());
+        projected[i] = 0.5 * (z + other);
+    }
+    Ok((projected, maximum / scale))
+}
+
+/// Normalize each antidiagonal separately so large higher moments cannot
+/// conceal a disagreement between lower powers.
+fn hankel_residual(m: &Moment) -> f64 {
+    let mut residual = 0.0f64;
+    for order in 0usize..=6 {
+        let rows = order.saturating_sub(3)..=order.min(3);
+        let mut maximum = 0.0f64;
+        let mut scale = f64::MIN_POSITIVE;
+        for a in rows.clone() {
+            let b = order - a;
+            let z = m[4 * a + b];
+            scale = scale
+                .max((m[5 * a].norm() * m[5 * b].norm()).sqrt())
+                .max(z.norm());
+            for c in rows.clone() {
+                maximum = maximum.max((z - m[4 * c + order - c]).norm());
+            }
+        }
+        residual = residual.max(maximum / scale);
+    }
+    residual
+}
+
+fn shift_moment(t: &[f64; 16], m: &Moment) -> Moment {
+    std::array::from_fn(|i| {
+        let (a, b) = (i / 4, i % 4);
+        let mut value = C::ZERO;
+        for j in 0..4 {
+            for k in 0..4 {
+                value += t[a * 4 + j] * m[j * 4 + k] * t[b * 4 + k];
+            }
+        }
+        value
+    })
+}
+
+/// Row-major overlap, Hamiltonian and H² in the basis 1, H, H².
+fn matrices(m: &Moment) -> [Matrix; 3] {
+    let mut matrices = [[C::ZERO; 9]; 3];
+    for a in 0..3 {
+        for b in 0..3 {
+            let i = a * 4 + b;
+            matrices[0][a * 3 + b] = m[i];
+            matrices[1][a * 3 + b] = 0.5 * (m[i + 1] + m[i + 4]);
+            matrices[2][a * 3 + b] = m[i + 5];
+        }
+    }
+    for matrix in &mut matrices {
+        for a in 0..3 {
+            matrix[4 * a].im = 0.;
+            for b in a + 1..3 {
+                let z = 0.5 * (matrix[3 * a + b] + matrix[3 * b + a].conj());
+                matrix[3 * a + b] = z;
+                matrix[3 * b + a] = z.conj();
+            }
+        }
+    }
+    matrices
+}
+
+fn lowest_eigenpair(
+    h: &Matrix,
+    s: &Matrix,
+    epsilon: f64,
+    real: bool,
+) -> Result<(f64, Vector), i32> {
+    let transpose = |m: &Matrix| -> Matrix { std::array::from_fn(|i| m[3 * (i % 3) + i / 3]) };
+    let mut a = transpose(h);
+    let mut b = transpose(s);
+    for i in 0..3 {
+        b[4 * i] += epsilon;
+    }
+    let mut values = [0.; 3];
+    let mut info = 0;
+    // SAFETY: both pencils use 3x3 column-major matrices with leading
+    // dimension 3. The three eigenvalues, 64 work entries and 3*n-2
+    // real scratch entries match the C SYGV/HEGV calls.
+    unsafe {
+        if real {
+            let mut x = a.map(|z| z.re);
+            let mut y = b.map(|z| z.re);
+            lapack::dsygv(
+                &[1],
+                b'V',
+                b'U',
+                3,
+                &mut x,
+                3,
+                &mut y,
+                3,
+                &mut values,
+                &mut [0.; 64],
+                64,
+                &mut info,
+            );
+            a = x.map(C::from);
+        } else {
+            lapack::zhegv(
+                &[1],
+                b'V',
+                b'U',
+                3,
+                &mut a,
+                3,
+                &mut b,
+                3,
+                &mut values,
+                &mut [C::ZERO; 64],
+                64,
+                &mut [0.; 7],
+                &mut info,
+            );
+        }
+    }
+    if info != 0 {
+        return Err(info);
+    }
+    Ok((values[0], [a[0], a[1], a[2]]))
+}
+
+/// Undo a change of polynomial basis, in the same triangular sum order as C.
+fn restore_basis(t: &[f64; 16], c: &Vector) -> Vector {
+    std::array::from_fn(|j| {
+        let mut z = C::ZERO;
+        for a in j..3 {
+            z += t[4 * a + j] * c[a];
+        }
+        z
+    })
+}
+
+fn quadratic(c: &Vector, m: &Matrix) -> C {
+    let mut sum = C::ZERO;
+    for a in 0..3 {
+        for b in 0..3 {
+            sum += c[a].conj() * m[3 * a + b] * c[b];
+        }
+    }
+    sum
+}
+
+/// Rotate the first largest coefficient to the positive real axis.
+fn orient(c: &mut Vector) -> Result<f64, SolveFailure> {
+    let mut maximum = 0.;
+    let mut largest = C::ZERO;
+    for &z in c.iter() {
+        if !z.is_finite() {
+            return Err(NONFINITE.into());
+        }
+        if z.norm() > maximum {
+            maximum = z.norm();
+            largest = z;
+        }
+    }
+    if maximum <= 0. || !maximum.is_finite() {
+        return Err(NORM_FAILURE.into());
+    }
+    let phase = largest.conj() / maximum;
+    for z in c {
+        *z *= phase;
+    }
+    Ok(maximum)
+}
+
+struct Estimate {
+    energy: f64,
+    variance_ratio: f64,
+    coefficients: Vector,
+    alpha: [C; 2],
+    flags: u8,
+    epsilon: f64,
+    shift: f64,
+    antihermitian: f64,
+    hankel: f64,
+}
+
+fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFailure> {
+    if !basis_shift.is_finite() {
+        return Err(INVALID.into());
+    }
+    let (projected, antihermitian) = project(m)?;
+    let hankel = hankel_residual(&projected);
+    let shift = projected[1].re / projected[0].re;
+    if projected[0].re <= 0. || !projected[0].re.is_finite() || !shift.is_finite() {
+        return Err(INVALID_M00.into());
+    }
+    let t = transform(shift);
+    let [mut s, mut h, _] = matrices(&shift_moment(&t, &projected));
+    let mut scale = [0.; 3];
+    for a in 0..3 {
+        let diagonal = s[4 * a].re;
+        if diagonal <= 0. || !diagonal.is_finite() {
+            return Err(NONPOSITIVE.into());
+        }
+        scale[a] = 1. / diagonal.sqrt();
+    }
+    let mut maximum_diagonal = 1.0f64;
+    for a in 0..3 {
+        for b in 0..3 {
+            for m in [&mut s, &mut h] {
+                let z = &mut m[3 * a + b];
+                *z = scale[a] * *z * scale[b];
+                if !z.is_finite() {
+                    return Err(NONFINITE.into());
+                }
+            }
+        }
+        maximum_diagonal = maximum_diagonal.max(s[4 * a].re);
+    }
+    let mut epsilon = 0.;
+    let mut flags = 0;
+    let mut eigen = lowest_eigenpair(&h, &s, epsilon, real);
+    // INFO > n means the overlap Cholesky failed. Only this status
+    // permits the single diagonal regularization retry in mVMC.
+    if matches!(eigen, Err(info) if info > 3) {
+        epsilon = maximum_diagonal * 1e-12;
+        flags |= 1;
+        eigen = lowest_eigenpair(&h, &s, epsilon, real);
+    }
+    let (lambda, mut c) = eigen.map_err(|info| SolveFailure(LAPACK_FAILURE, info))?;
+    for a in 0..3 {
+        c[a] *= scale[a];
+    }
+    c = restore_basis(&t, &c);
+    let [overlap, hamiltonian, h2] = matrices(&projected);
+    let norm = quadratic(&c, &overlap);
+    if !norm.is_finite() || norm.re <= 0. {
+        return Err(NORM_FAILURE.into());
+    }
+    let length = norm.re.sqrt();
+    for z in &mut c {
+        *z /= length;
+    }
+    orient(&mut c)?;
+    let energy = quadratic(&c, &hamiltonian).re;
+    let second = quadratic(&c, &h2).re;
+    if !lambda.is_finite() || !energy.is_finite() || !second.is_finite() {
+        return Err(NONFINITE.into());
+    }
+    let square = energy * energy;
+    let mut variance = second - square;
+    if variance < 0. && variance.abs() <= 128. * f64::EPSILON * second.abs().max(square).max(1.) {
+        variance = 0.;
+    }
+    if !variance.is_finite() {
+        return Err(NONFINITE.into());
+    }
+
+    // RestoreExternalShift always uses complex arithmetic, including for
+    // real runs. Its undefined-alpha slots are zero and carry flag 2.
+    c = restore_basis(&transform(basis_shift), &c);
+    let maximum = orient(&mut c)?;
+    let energy = energy + basis_shift;
+    let shift = shift + basis_shift;
+    if !energy.is_finite() || !shift.is_finite() {
+        return Err(NONFINITE.into());
+    }
+    let variance_ratio = if energy * energy > f64::MIN_POSITIVE {
+        variance / (energy * energy)
+    } else {
+        f64::NAN
+    };
+    let mut alpha = [C::ZERO; 2];
+    if c[0].norm() > 64. * f64::EPSILON * maximum.max(f64::MIN_POSITIVE) {
+        alpha = [
+            crate::c_complex::divide(c[1], c[0]),
+            crate::c_complex::divide(c[2], c[0]),
+        ];
+    } else {
+        flags |= 2;
+    }
+    Ok(Estimate {
+        energy,
+        variance_ratio,
+        coefficients: c,
+        alpha,
+        flags,
+        epsilon,
+        shift,
+        antihermitian,
+        hankel,
+    })
+}
+
+pub(crate) fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String, String), String> {
+    let m = if real {
+        moment.map(|z| C::from(z.re))
+    } else {
+        *moment
+    };
+    let result = solve(&m, shift, real).map_err(|SolveFailure(reason, info)| {
+        format!("Error: Lanczos2 output failed: {reason} (LAPACK info={info}).")
+    })?;
+    let mut out = String::from(concat!(
+        "# mVMC ls2_out v1 E sigma2_over_E2 c0_re c0_im c1_re c1_im c2_re c2_im ",
+        "alpha1_re alpha1_im alpha2_re alpha2_im solve_flag epsilon shift ",
+        "antihermitian_residual hankel_residual\n"
+    ));
+    write!(out, "{} {}", e18(result.energy), e18(result.variance_ratio)).unwrap();
+    for z in result.coefficients.into_iter().chain(result.alpha) {
+        write!(out, " {} {}", e18(z.re), e18(z.im)).unwrap();
+    }
+    writeln!(
+        out,
+        " {} {} {} {} {}",
+        result.flags,
+        e18(result.epsilon),
+        e18(result.shift),
+        e18(result.antihermitian),
+        e18(result.hankel)
+    )
+    .unwrap();
+    let mut table = format!("# mVMC ls2_moment v2 basis_shift={}", e18(shift));
+    for i in 0..16 {
+        write!(table, " M{}{}_re M{}{}_im", i / 4, i % 4, i / 4, i % 4).unwrap();
+    }
+    table.push('\n');
+    for (i, z) in m.iter().enumerate() {
+        if i != 0 {
+            table.push(' ');
+        }
+        write!(table, "{} {}", e18(z.re), e18(z.im)).unwrap();
+    }
+    table.push('\n');
+    Ok((out, table))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Analytic spectra and tolerances from v1.5.0 test/lanczos2_solver_unit.c.
+    fn eigenstate((x, w): (f64, f64)) -> ([C; 4], f64) {
+        ([1., x, x * x, x * x * x].map(C::from), w)
+    }
+
+    #[test]
+    fn solve_c_moment_tables_independently_of_sampling() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lanczos2_809");
+        for kind in ["real", "complex"] {
+            let dir = root.join(kind).join("expected");
+            let read = |name| std::fs::read_to_string(dir.join(name)).unwrap();
+            let table = read("zvo_ls2_moment_001.dat");
+            let reference = read("zvo_ls2_out_001.dat");
+            let shift = table
+                .split_once("basis_shift=")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let values = |s: &str| {
+                s.lines()
+                    .nth(1)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|v| v.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let raw = values(&table);
+            let m = std::array::from_fn(|i| C::new(raw[2 * i], raw[2 * i + 1]));
+            let (actual, header) = output(&m, shift, kind == "real").unwrap();
+            assert_eq!(header.lines().next(), table.lines().next());
+            assert_eq!(actual.lines().next(), reference.lines().next());
+            let got = values(&actual);
+            let want = values(&reference);
+            assert_eq!(got.len(), want.len());
+            // Three-dimensional LAPACK eigenvectors and quadratic forms
+            // on the same input, using the C exact-spectrum tolerance.
+            for (i, (x, y)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    (x - y).abs() <= 2e-13 * y.abs().max(1.),
+                    "{kind} column {i}: {x} vs {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_three_state_polynomial_and_file_layout() {
+        let samples = [(-2., 0.2), (1., 0.3), (4., 0.5)].map(eigenstate);
+        for real in [true, false] {
+            let m = moments(&samples, 1.9, real).unwrap();
+            let r = solve(&m, 1.9, real).unwrap();
+            assert_eq!(r.flags, 0);
+            assert!((r.shift - 1.9).abs() < 2e-14);
+            assert!((r.energy + 2.).abs() < 2e-13);
+            assert!(r.variance_ratio.abs() < 5e-14);
+            // Roots 1 and 4 eliminate the two excited states.
+            assert!((r.alpha[0] + 1.25).norm() < 2.5e-13);
+            assert!((r.alpha[1] - 0.25).norm() < 2e-13);
+            assert!(r.coefficients[1].re > 0.);
+            let (out, table) = output(&m, 1.9, real).unwrap();
+            assert!(out.starts_with("# mVMC ls2_out v1 E sigma2_over_E2 "));
+            assert!(table.starts_with("# mVMC ls2_moment v2 basis_shift= "));
+            assert_eq!(out.lines().nth(1).unwrap().split_whitespace().count(), 17);
+            assert_eq!(table.lines().nth(1).unwrap().split_whitespace().count(), 32);
+        }
+    }
+
+    #[test]
+    fn shifted_complex_gram_conjugates_the_bra() {
+        let x = [C::ONE, C::new(1., 2.), C::new(-3., 0.5), C::new(2., -1.)];
+        let m = moments(&[(x, 0.5)], 1., false).unwrap();
+        // Shifted powers are 1, 2i, -4-3.5i, 13+3.5i.
+        assert!((m[6] - C::new(-3.5, 4.)).norm() < 1e-15);
+        assert!((m[9] - m[6].conj()).norm() < 1e-15);
+        assert!((m[3] - C::new(6.5, 1.75)).norm() < 1e-15);
+    }
+
+    #[test]
+    fn rank_two_spectrum_requires_one_regularization_retry() {
+        let samples = [(-2., 0.5), (4., 0.5)].map(eigenstate);
+        let m = moments(&samples, 0., true).unwrap();
+        let result = solve(&m, 0., true).unwrap();
+        assert_eq!(result.flags & 1, 1);
+        assert!((result.epsilon - 1e-12).abs() < 1e-26);
+        assert!((result.energy + 2.).abs() < 4e-11);
+    }
+
+    #[test]
+    fn undefined_alpha_uses_restored_zero_slots() {
+        // The ground-state polynomial vanishes at 0 and 1, so c0 = 0
+        // in the original basis despite being nonzero in the shifted one.
+        let samples = [(-1., 0.25), (0., 0.5), (1., 0.25)].map(eigenstate);
+        let m = moments(&samples, 0.5, true).unwrap();
+        let r = solve(&m, 0.5, true).unwrap();
+        assert_eq!(r.flags, 2);
+        assert!(r.alpha.iter().all(|z| z.norm() < f64::EPSILON));
+    }
+
+    #[test]
+    fn solver_rejects_invalid_moments_and_nonpositive_norm() {
+        let rho = 1. + 5e-13;
+        let m = [
+            1., 0., rho, 2., 0., 1., 0., -1., rho, 0., 1., 0., 2., -1., 0., 1.,
+        ]
+        .map(C::from);
+        for (input, reason) in [
+            (m, NORM_FAILURE),
+            ([C::ZERO; 16], INVALID_M00),
+            ([C::ONE; 16], NONPOSITIVE),
+        ] {
+            assert_eq!(
+                output(&input, 0., true).unwrap_err(),
+                format!("Error: Lanczos2 output failed: {reason} (LAPACK info=0).")
+            );
+        }
+        let mut indefinite = m;
+        indefinite[2] = C::from(2.);
+        indefinite[8] = C::from(2.);
+        assert_eq!(
+            output(&indefinite, 0., false).unwrap_err(),
+            format!("Error: Lanczos2 output failed: {LAPACK_FAILURE} (LAPACK info=6).")
+        );
+        for real in [true, false] {
+            let bad = [C::from(f64::MAX); 4];
+            assert_eq!(moments(&[(bad, 2.)], 0., real).unwrap_err(), NONFINITE);
+        }
+    }
+}

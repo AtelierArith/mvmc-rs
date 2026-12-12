@@ -1,5 +1,7 @@
 //! Lanczos post-processing shared by the PhysCal path.
 
+pub(crate) mod guide;
+pub(crate) mod second;
 pub mod support;
 
 use num_complex::Complex64;

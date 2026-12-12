@@ -109,8 +109,7 @@ pub fn parse_expert_mode_files<P: AsRef<Path>>(
 /// C only reads and activates an `OptTrans` definition when `FlagOptTrans` is
 /// enabled by the caller. The default parser preserves Julia's definition-file
 /// behavior; C-facing runners should pass `false` unless their `-o` mode is on.
-/// When enabled, the real component of every OptTrans weight is optimized
-/// (#676); C's `GetInfoOptTrans` flag writes are a defect and not reproduced.
+/// When enabled, C v1.5.0 optimizes only the real component of each weight.
 pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     namelist_path: P,
     enable_opt_trans: bool,
@@ -173,6 +172,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "InterAll"
                     | "InUpdateWeight"
                     | "TransSym"
+                    | "OptTrans"
                     | "QPTrans"
                     | "DoublonHolon2Site"
                     | "DH4"
@@ -224,6 +224,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "InterAll"
                     | "InUpdateWeight"
                     | "TransSym"
+                    | "OptTrans"
                     | "QPTrans"
                     | "DoublonHolon2Site"
                     | "DH4"
@@ -320,6 +321,11 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
     // replaces NSPGaussLeg > 1 by 1 with a warning before allocating the
     // quantum-projection weights.
     if data.i_flg_orbital_general == 1 && data.modpara.nsp_gauss_leg > 1 {
+        if data.modpara.lanczos_mode > 0 {
+            return Err(ParseError::InvalidInput {
+                message: "FSZ Lanczos requires NSPGaussLeg <= 1".into(),
+            });
+        }
         tracing::warn!(
             "NSPGaussLeg ({}) must be 0 or 1 when orbital is general; NSPGaussLeg set as 1",
             data.modpara.nsp_gauss_leg

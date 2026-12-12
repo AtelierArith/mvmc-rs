@@ -184,7 +184,7 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     let xl = rl + v as usize * ns;
     let zero = Complex64::new(0.0, 0.0);
     let one = |i, j, a, b, state: &VmcOptimizationState| {
-        green_func1_fsz_impl::<C_KERNEL, C_REAL>(
+        green_func1_fsz_impl::<C_KERNEL, C_REAL, false>(
             i,
             j,
             a,
