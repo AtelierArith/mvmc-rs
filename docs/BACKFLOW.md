@@ -15,6 +15,8 @@ The blis and pfapack pins stayed unchanged.
 | Restart and input changes | Every window writes restart triples. Explicit empty restarts fail. Trans and InterAll require imaginary columns. Expert runs accept OutputDir. |
 | Boundary phases in greenr2k | Twisted boundaries, relabelled origins, OutputDir and FullDiag checks follow C 1.5.0. |
 | Weighted local-spin updates | CPU `InUpdateWeight` includes `PairSpinFlip` with exact C sampling and RNG comparisons for real and complex four-site models. |
+| Standard input and conversion | [StdFace b6ce424a checks](../tests/fixtures/stdface_813/README.md), Wannier90 matrix validation and the Rust `respack2wan90` converter (#813) |
+| Projected updates | t-J paths 4 and 5 and doublon-only path 6 including first-step Lanczos (#809) |
 
 ## Run a four-site example
 

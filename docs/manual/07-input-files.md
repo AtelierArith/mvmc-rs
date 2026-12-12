@@ -370,7 +370,7 @@ copy of the C source with `c_toolbox/stdface/3d_defects.patch` applied (`tests/f
 
 ## Grand-canonical sampling (1.5.0)
 
-Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0`. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
+Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0` for ordinary sampling. For stabilized PhysCal see below. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
 
 Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the specified order and type 0 annihilates it. Append the real and imaginary coupling components for `AnomalousTerm`. See the [anti-parallel example](../../tests/fixtures/gc_811/ap/namelist.def).
 

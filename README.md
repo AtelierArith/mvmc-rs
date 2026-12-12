@@ -28,7 +28,7 @@ A user manual that starts from the theory (variational Monte Carlo, the Pfaffian
 | [`crates/mvmc-expert-parsers`](crates/mvmc-expert-parsers) | GPL-3.0-or-later | `MVMCExpertModeParsers.jl/src` |
 | [`crates/mvmc-core`](crates/mvmc-core) | GPL-3.0-or-later | `MVMCOptimizers.jl/src` |
 | [`crates/mvmc-cli`](crates/mvmc-cli) | GPL-3.0-or-later | `examples/*.jl` + CLI binary |
-| [`crates/mvmc-greenr2k`](crates/mvmc-greenr2k) | GPL-3.0-or-later | `extern/mVMC-1.4.0/tool/greenr2k.F90` (`greenr2k` binary) |
+| [`crates/mvmc-greenr2k`](crates/mvmc-greenr2k) | GPL-3.0-or-later | mVMC 1.5.0 `greenr2k` and `respack2wan90` tools |
 | [`xtask`](xtask) | GPL-3.0-or-later | build / regression driver |
 
 ## Quick start
@@ -272,9 +272,10 @@ cargo run -p xtask -- bench-julia --steps 50 --reps 3 --warmups 1 --threads 1
 The authoritative list of rejected inputs is [the supported/rejected matrix in the manual](docs/manual/07-input-files.md#75-supported-and-rejected-inputs) (`crates/mvmc-core/src/validation.rs`).
 
 - CPU Expert mode supports [BackFlow and N-body operators](docs/BACKFLOW.md) for normal and general orbitals using C 1.5.0. This includes complex SR, antiperiodic translations and first-step BackFlow Lanczos with diagonal and transfer terms.
-- `SpinJastrow` is rejected. The mVMC 1.4.0 SR-CG options `useDiagScale` (or `NSRCG 2`), `NSRCGFallback` and `RescaleSmat` follow C on the CPU (#682) and in resident real GPU Opt (#694). `NSRCG >= 2` selects CG with `NStore != 0`; `NStore = 0` is rejected because C leaves its storage undefined.
-- General orbitals support first-step Lanczos energy with diagonal and transfer terms, including spin changes in free-spin runs. Normal orbitals also support a [second step](tests/fixtures/lanczos2_809/README.md) and a separate [near-zero guide](tests/fixtures/guide_809/README.md). The stabilized estimator is unsupported.
-- [Grand-canonical CPU sampling](tests/fixtures/gc_811/README.md) supports complex general and anti-parallel pairing, anomalous observables and dense SR. It excludes BackFlow and Lanczos.
+- `SpinJastrow` is rejected. The mVMC 1.4.0 SR-CG options `useDiagScale` (or `NSRCG 2`), `NSRCGFallback` and `RescaleSmat` follow C on the CPU (#682) and in resident real GPU Opt (#694). C 1.5.0 and Rust accept only 0, 1 and 2. CG requires `NSplitSize=1`.
+- General orbitals support first-step Lanczos energy with diagonal and transfer terms, including spin changes in free-spin runs. Normal orbitals also support a [second step](tests/fixtures/lanczos2_809/README.md) and a separate [near-zero guide](tests/fixtures/guide_809/README.md). The [stabilized estimator](tests/fixtures/stabilized_809/README.md) supports both steps and independent first-step operators.
+- [Grand-canonical CPU sampling](tests/fixtures/gc_811/README.md) supports complex general and anti-parallel pairing, anomalous observables and dense SR. The stabilized first step supports energy and number statistics, with optional `gc-refinement`. BackFlow is excluded.
+- [Projected CPU updates](tests/fixtures/projected_update_809/README.md) support t-J hopping and exchange and doublon-only motion, including first-step Lanczos.
 - The `cimpl_utu2inv!` ccall path and `fimpl_zsktf2_/_dsktf2_` Fortran wrappers from `PfaPack.jl` — the optimizer's hot path uses the pure-Julia routines, so we port those directly and drop the FFI surface entirely (no `gfortran` / `g++` required).
 
 ## License
