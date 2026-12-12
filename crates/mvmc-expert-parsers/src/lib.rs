@@ -401,13 +401,11 @@ pub fn validate_projected_updates(data: &ExpertModeData) -> Result<(), String> {
     Err(format!("NExUpdatePath={path} {reason}"))
 }
 
-/// C's filename-keyword slots in native enum order (readdef.h).
+/// Supported C filename-keyword slots in native enum order (readdef.h).
 const C_NAMELIST_KEYWORDS: &[&str] = &[
     "ModPara",
     "LocSpin",
     "Trans",
-    "LsTrans",
-    "LsInterAll",
     "CoulombIntra",
     "CoulombInter",
     "Hund",
@@ -455,12 +453,14 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "NBodyG",
     "InterAll",
     "NBodyInterAll",
-    "AnomalousTerm",
-    "AnomalousG",
     "OptTrans",
     "InOptTrans",
+    "LsTrans",
+    "LsInterAll",
     "BF",
     "BFRange",
+    "AnomalousTerm",
+    "AnomalousG",
 ];
 
 /// ModPara precedes dimensions; AP precedes P regardless of namelist order.
@@ -999,7 +999,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 56);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 58);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(
