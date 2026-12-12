@@ -316,7 +316,7 @@ fn optimization(fixture: &str, cg: bool, interall: bool) {
     let mut config = RunConfig::new(3, "real");
     config.output_dir = Some(output.clone());
     config.seed = Some(1);
-    config.enable_opt_trans = Some(fixture.contains("opttrans"));
+    config.enable_opt_trans = fixture.contains("opttrans");
     config.mode = if fixture.contains("rbm") {
         "cmp"
     } else {

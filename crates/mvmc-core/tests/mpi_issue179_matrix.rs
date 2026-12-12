@@ -318,7 +318,7 @@ mod mpi_matrix {
         let mut config = RunConfig::new(steps, mode);
         config.initial_def = InitialDef::None;
         config.output_dir = Some(dest.join("out"));
-        config.enable_opt_trans = Some(cell.opttrans);
+        config.enable_opt_trans = cell.opttrans;
         let (_, state, rng) = run_para_opt_from_namelist_observed(&namelist, config, reducer)?;
         Ok(((state, rng), all_complex))
     }

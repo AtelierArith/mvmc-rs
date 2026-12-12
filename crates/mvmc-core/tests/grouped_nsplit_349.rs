@@ -213,7 +213,7 @@ mod mpi_run {
             let mut config = RunConfig::new(data.modpara.nsr_opt_itr_step, mode);
             config.initial_def = InitialDef::Path(fixed);
             config.output_dir = Some(out.clone());
-            config.enable_opt_trans = Some(case.opt_trans);
+            config.enable_opt_trans = case.opt_trans;
             run_para_opt_from_namelist_with_reducer(&namelist, config, reducer).unwrap();
         }
         out

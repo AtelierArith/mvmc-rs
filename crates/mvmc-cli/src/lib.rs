@@ -834,7 +834,7 @@ pub fn run_cli() {
             seed: seed_arg,
             output_dir: Some(out_dir),
             initial_def,
-            enable_opt_trans: Some(opt_trans_arg),
+            enable_opt_trans: opt_trans_arg,
             file_flush_interval: flush_interval_arg,
             ..mvmc_core::RunConfig::new(nsteps, mode_arg.as_deref().unwrap_or(inferred_mode))
         };
@@ -1284,7 +1284,7 @@ fn run_with_selected_backend(
             let parsed = agree_result(
                 mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
                     namelist,
-                    config.enable_opt_trans.unwrap_or(false),
+                    config.enable_opt_trans,
                 )
                 .map_err(|error| error.to_string()),
                 context,

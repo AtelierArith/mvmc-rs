@@ -32,7 +32,7 @@ fn native_rbm_sr_operands_active_components_and_rng_match_c_capture() {
     let mut config = RunConfig::new(1, "cmp");
     config.nsmp = Some(1);
     config.initial_def = InitialDef::None;
-    config.enable_opt_trans = Some(true);
+    config.enable_opt_trans = true;
     config.output_dir = Some(directory.join("output"));
     let capture = mvmc_core::sr::observer::capture().unwrap();
     let (_, state, rng) = mvmc_core::run::run_para_opt_from_namelist_observed(
