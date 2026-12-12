@@ -156,8 +156,9 @@ fn place_electrons(
 ) -> Result<(), ()> {
     let n_site = loc_spn.len();
     let ne = ele_idx.len() / 2;
-    if ne == 0
-        || ne > n_site
+    // Public runners require positive Ne. The low-level empty placement
+    // still reaches the native negative-INFO path without drawing (#342).
+    if ne > n_site
         || n_site > u32::MAX as usize / 2
         || data.modpara.nsite != n_site as i64
         || data.modpara.nelec != ne as i64
