@@ -67,6 +67,10 @@ pub fn validate_reducer_rank<R: crate::reducer::Reducer + ?Sized>(
 
 /// Validate globally unsupported ModPara settings without mutating data.
 pub fn validate_supported_modpara(p: &ModParaParameters) -> Result<(), String> {
+    validate_modpara(p, false)
+}
+
+fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String> {
     // C's Expert manual requires one for no projection. Zero is not an
     // identity sector; reject it consistently before initialization or IO.
     if p.nmp_trans == 0 {
@@ -79,15 +83,8 @@ pub fn validate_supported_modpara(p: &ModParaParameters) -> Result<(), String> {
         return Err(format!("NSplitSize must be >= 1; got {}", p.nsplit_size));
     }
     validate_ex_update_path(p.nex_update_path)?;
-    // mVMC 1.4.0 `reweight 1` weights every sample by |psi|^2/|Slater|^2
-    // (vmccal.c:153-158, calculateOO_Store*); other values leave w = 1.
-    // Reweighting is a 1.4.0 feature that is not ported (#682).
-    if p.reweight == 1 {
-        return Err(
-            "reweight = 1 is not supported: the mVMC 1.4.0 reweighting is not ported; \
-                    use reweight 0"
-                .into(),
-        );
+    if p.reweight == 1 && !backflow {
+        return Err("reweight = 1 is not supported without BackFlow".into());
     }
     if !(0..=2).contains(&p.lanczos_mode) {
         return Err(format!(
@@ -203,18 +200,72 @@ pub fn validate_sr_storage_contract(p: &ModParaParameters) -> Result<(), String>
 
 /// Mode-independent namelist admission shared by optimization and PhysCal.
 ///
-/// C readdef.c rejects unsupported sections (BF/BFRange, "Back Flow is not
-/// supported") and unknown keywords while reading the namelist, before
+/// C readdef.c rejects unsupported sections and unknown keywords before
 /// `NVMCCalMode` selects a calculation. `TwoBodyGEx` is read in every mode
 /// and only consumed by PhysCal, so optimization accepts and ignores it.
 fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
+    mvmc_expert_parsers::validate_backflow(data)?;
+    if data.backflow.is_some()
+        && (data.slater_params.is_empty()
+            || data
+                .orbital_terms
+                .iter()
+                .any(|t| t.idx < 0 || t.idx as usize >= data.slater_params.len()))
+    {
+        return Err("BackFlow requires valid orbital coefficients".into());
+    }
+    if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
+        if data.i_flg_orbital_general != 0 {
+            return Err("NBodyG and NBodyInterAll currently require normal orbitals".into());
+        }
+        if (!data.n_body_inter_all.is_empty() || data.backflow.is_some())
+            && (!crate::run::get_all_complex_flag(data)? || data.modpara.lanczos_mode != 0)
+        {
+            return Err(
+                "NBodyInterAll and BackFlow NBodyG require complex parameters and NLanczosMode=0"
+                    .into(),
+            );
+        }
+        let ns = usize::try_from(data.modpara.nsite).map_err(|_| "invalid Nsite")?;
+        for factors in data
+            .n_body_g
+            .iter()
+            .chain(data.n_body_inter_all.iter().map(|(f, _)| f))
+        {
+            if factors.is_empty()
+                || factors
+                    .iter()
+                    .any(|&[i, s, j, t]| i >= ns || j >= ns || s > 1 || s != t)
+            {
+                return Err("invalid N-body factors for normal orbitals".into());
+            }
+        }
+        if data.n_body_inter_all.iter().any(|(_, z)| !z.is_finite()) {
+            return Err("nonfinite NBodyInterAll coefficient".into());
+        }
+    }
+    if data.backflow.is_some()
+        && data.modpara.lanczos_mode != 0
+        && (data.modpara.lanczos_mode != 1
+            || !data.pair_hop_terms.is_empty()
+            || !data.exchange_terms.is_empty()
+            || !data.inter_all_terms.is_empty())
+    {
+        return Err(
+            "BackFlow Lanczos requires NLanczosMode=1 and only diagonal and Transfer terms".into(),
+        );
+    }
     for (kind, _) in &data.namelist {
         match kind.as_str() {
             "SpinJastrow" => {
                 return Err("SpinJastrow inputs are not supported by Julia-mVMC; projection layout would be wrong".into());
             }
             // C reads TwoBodyGEx in every mode and only uses it for PhysCal.
-            "PairHop"
+            "BF"
+            | "BFRange"
+            | "NBodyG"
+            | "NBodyInterAll"
+            | "PairHop"
             | "InterAll"
             | "DH2"
             | "DoublonHolon2Site"
@@ -307,7 +358,7 @@ fn validate_inter_all(data: &ExpertModeData) -> Result<(), String> {
 pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
-    validate_supported_modpara(p)?;
+    validate_modpara(p, data.backflow.is_some())?;
     validate_orbital_two_sz(data)?;
     validate_sr_storage_contract(p)?;
     validate_grouped_runtime(data, RuntimeEntryPoint::ParaOpt)?;
@@ -363,7 +414,7 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
         ));
     }
     validate_namelist_sections(data)?;
-    validate_supported_modpara(p)?;
+    validate_modpara(p, data.backflow.is_some())?;
     validate_orbital_two_sz(data)?;
     validate_inter_all(data)?;
     validate_grouped_runtime(data, RuntimeEntryPoint::PhysCal)?;

@@ -163,7 +163,7 @@ fn slater_rescale(
     let n_proj = data.projection_layout().n_proj;
     let n_slater = mvmc_expert_parsers::utils::parameter_init::n_slater(data);
     // Para = Proj | RBM | ProjBF (always empty here) | Slater | OptTrans.
-    let slt_start = n_proj + data.count_rbm_parameters();
+    let slt_start = data.slater_offset();
     let slt_end = slt_start + n_slater;
     if n_proj == 0 || n_proj >= n_para || n_slater == 0 {
         return None;

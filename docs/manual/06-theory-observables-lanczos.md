@@ -27,7 +27,7 @@ $$
 \langle G_{\rm ex}\rangle=\frac{1}{W}\sum_xw\,G^{(1)}_a(x)\,\overline{G^{(1)}_b(x)}
 $$
 
-(with $w=1$). The factored (`TwoBodyGEx`) quantity is the product-form estimator
+(with $w=1$ by default). The factored (`TwoBodyGEx`) quantity is the product-form estimator
 $\langle F^\dagger(x,A)F(x,B)\rangle$ of the C manual ([*Power Lanczos method*](../../extern/mVMC-1.4.0/doc/en/source/algorithm.rst)):
 it is built from the **one-body** local values of the *same* sample (each `TwoBodyGEx` row stores the two positions in the one-body list: `CisAjsCktAltIdx[idx][0..1]` in C and `green_two_ex_indices` in Rust), so it needs no two-electron
 amplitude. All local values are first stored per

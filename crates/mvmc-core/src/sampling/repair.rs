@@ -128,7 +128,7 @@ impl RepairPath {
     ///
     /// `NLanczosStep`, `NLanczosEstimatorMode` and `DLanczosGuideEps` come from
     /// `modpara.def` (C's guide flag is `DLanczosGuideEps > 0`); `mvmc_core::validation`
-    /// accepts only 1, 0 and 0 for a run. Rust has no BackFlow, grand-canonical or
+    /// accepts only 1, 0 and 0 for a run. Rust has no grand-canonical or
     /// block-update sampler. C sets `FlagRBM` when the
     /// namelist names an RBM file; Rust counts RBM terms or a declared nonzero width,
     /// so only a listed RBM file with no terms and zero widths is classified differently.
@@ -140,7 +140,7 @@ impl RepairPath {
             n_lanczos_estimator_mode: data.modpara.lanczos_estimator_mode,
             all_complex,
             orbital_general: data.i_flg_orbital_general != 0,
-            backflow: false,
+            backflow: data.backflow.is_some(),
             grand_canonical: false,
             rbm: data.has_rbm_terms() || data.rbm_section_widths.iter().any(|&width| width > 0),
             lanczos_guide: data.modpara.lanczos_guide_eps > 0.0,

@@ -25,6 +25,9 @@ pub fn sync_modified_parameter<R: Reducer + ?Sized>(data: &mut ExpertModeData, r
 pub(crate) fn pack_variational_parameters(data: &ExpertModeData) -> Vec<Complex64> {
     let mut values = data.projection_parameters();
     values.extend(data.rbm_parameters());
+    if let Some(bf) = &data.backflow {
+        values.extend_from_slice(&bf.params);
+    }
     values.extend(data.slater_params.iter().copied());
     values.extend(data.opt_trans.iter().copied());
     values
@@ -35,7 +38,7 @@ pub(crate) fn unpack_variational_parameters(data: &mut ExpertModeData, values: &
     let rbm_len = data.count_rbm_parameters();
     let slater_len = data.slater_params.len();
     let opt_trans_len = data.opt_trans.len();
-    let expected = projection_len + rbm_len + slater_len + opt_trans_len;
+    let expected = data.slater_offset() + slater_len + opt_trans_len;
     assert_eq!(
         values.len(),
         expected,
@@ -75,6 +78,11 @@ pub(crate) fn unpack_variational_parameters(data: &mut ExpertModeData, values: &
 
     data.set_rbm_parameters(values[offset..offset + rbm_len].to_vec());
     offset += rbm_len;
+    if let Some(bf) = &mut data.backflow {
+        let end = offset + bf.params.len();
+        bf.params.copy_from_slice(&values[offset..end]);
+        offset = end;
+    }
     data.slater_params
         .copy_from_slice(&values[offset..offset + slater_len]);
     offset += slater_len;

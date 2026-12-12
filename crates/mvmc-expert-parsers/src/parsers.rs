@@ -5,6 +5,7 @@
 //! FSZ, Hubbard chain real), and the InterAll/PairHop/DH2/DH4 input contracts. The remaining
 //! RBM and OptTrans index sections are implemented.
 
+pub(crate) mod backflow;
 pub mod coulomb;
 pub mod exchange;
 pub mod green;
@@ -14,6 +15,7 @@ pub mod interall;
 pub mod jastrow;
 pub mod locspin;
 pub mod modpara;
+pub(crate) mod nbody;
 pub mod opttrans;
 pub mod orbital;
 pub mod pairhop;

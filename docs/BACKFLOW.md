@@ -1,0 +1,70 @@
+# BackFlow and the C mVMC 1.5.0 changes
+
+The [upstream release](https://github.com/issp-center-dev/mVMC/releases/tag/v1.5.0)
+and [source comparison](https://github.com/issp-center-dev/mVMC/compare/v1.4.0...v1.5.0)
+cover 1,111 files, including 221 under `src/`. The comparison uses `e83aa6cb`
+and `fbe4d1da`. The StdFace pin moved from `6fa4ef1f` to `b6ce424a`.
+The blis and pfapack pins stayed unchanged.
+
+| Change since 1.4.0 | Rust coverage |
+| --- | --- |
+| BackFlow enabled for Expert runs | CPU normal orbitals, real and complex, optimization and PhysCal (#805) |
+| N-body measurements and interactions | Normal orbitals on CPU, including complex BackFlow (#806) |
+| Power-Lanczos | First step for BackFlow with diagonal and spin-conserving Transfer terms (#807). The new estimator and second step remain open work. |
+| Grand-canonical VMC and anomalous terms | Fixed particle numbers only |
+| Restart and input changes | BackFlow writes restart triples for any window. Other runs retain the 1.4.0 single-record format. The general migration to mandatory imaginary columns in Trans and InterAll remains pending. |
+| Boundary phases in greenr2k | The separate Fourier tool still targets 1.4.0. The BackFlow seam phases described below apply within the VMC solver. |
+
+## Run a four-site example
+
+From the repository root, use a fresh output directory for each run.
+
+```sh
+input=tests/fixtures/backflow_805/inputs
+work=$(mktemp -d)
+cargo run -p mvmc-cli -- -e "$input/namelist_opt_complex.def" "$input/complex.dat" --out-dir "$work/opt"
+cargo run -p mvmc-cli -- -e "$input/namelist_complex.def" "$work/opt/zqp_opt.dat" --out-dir "$work/phys"
+```
+
+The first command optimizes ten BackFlow parameters and sixteen orbital
+coefficients. The second uses the resulting complex coefficients to measure
+the energy and Green functions. The [reference inputs](../tests/fixtures/backflow_805/inputs)
+also include antiperiodic translation, N-body and Lanczos examples.
+
+## Input and numerical contract
+
+Add both lines to the Expert namelist.
+
+```text
+BFRange rangebf.def
+BF bf.def
+```
+
+Each file has two consecutive five-line headers. In the example, `Nrange 3 2`
+means one self entry and two neighbors per site. A negative `NMPTrans` requires
+a fourth column giving the seam phase of each directed bond. Translations must
+preserve the bond shells and transform the phases consistently. The compact
+`BFCompact 1` and explicit bond-pair tables describe the same single group.
+
+The initial η is one. All other BackFlow parameters start at zero. Their
+initialization consumes no SFMT draws. The coefficients follow the ordinary
+projection block and precede the orbitals. A single-step BackFlow restart
+retains the real and imaginary parts and writes zero uncertainty.
+
+A hop or exchange can change the pairing between two unmoved particles.
+Rust rebuilds the occupied pairing block for each proposal and virtual
+operator move. Every sector must admit an inverse before a move is committed.
+Rust uses LU for both the trial overlap and the committed block. C can use
+a full skew Pfaffian for the trial and extended precision for the acceptance
+comparison. Rounding near a node or an acceptance threshold can therefore
+differ. Each rank computes all sectors of its chain. This implementation
+prioritizes correctness over incremental updates.
+
+Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`.
+Normal BackFlow excludes RBM and active OptTrans. The CPU supports
+`reweight=1`. The first Lanczos step requires PhysCal and excludes N-body
+operators and off-diagonal two-body terms. General-orbital BackFlow, FSZ
+N-body terms and resident CUDA execution of these features remain unsupported.
+
+See the [input manual](manual/07-input-files.md), [output manual](manual/09-output-files.md)
+and [C reference generation instructions](../tests/fixtures/backflow_805/README.md).

@@ -24,6 +24,7 @@
 //! * 4.3.4 — Sherman-Morrison Pfaffian updates and the `vmc_make_sample!`
 //!   driver. Pending.
 
+pub(crate) mod backflow;
 pub mod candidate;
 pub mod driver;
 pub mod engine;

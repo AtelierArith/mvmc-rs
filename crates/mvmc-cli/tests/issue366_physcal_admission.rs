@@ -1,5 +1,4 @@
-//! Issue #366: C readdef.c rejects unsupported namelist sections (BF/BFRange
-//! "Back Flow is not supported") and unknown keywords while reading the
+//! Issue #366: Reject incomplete BF/BFRange pairs and unknown keywords in the
 //! namelist, independent of NVMCCalMode. PhysCal must apply the same
 //! admission checks as optimization, before any output is created.
 use std::{

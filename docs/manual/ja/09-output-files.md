@@ -24,6 +24,7 @@
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` にエントリがある |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` にエントリがある |
 | `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` にエントリがある |
+| `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` にエントリがある |
 | `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | タイマー用環境変数 ([8.5](08-running.md#85-環境変数)) |
@@ -58,7 +59,7 @@ C の書式は `"% .18e % .18e  % .18e % .18e %.18e %.18e\n"` で、3列目の�
 ## 9.2 ステップごとのパラメータ: `zvo_var.dat` と `zvo_var_NNN.dat`
 
 1ステップにつき1行です。行は $\operatorname{Re}\langle H\rangle,\ \operatorname{Im}\langle H\rangle,\ 0.0,\ \operatorname{Re}\langle H^2\rangle,\ \operatorname{Im}\langle H^2\rangle,\ 0.0$ で始まり、続いて
-[3.1](03-theory-wavefunction.md#パラメータのレイアウト)のレイアウト(射影、RBM、Slater、OptTrans。未割り当てスロットと予約スロットも書き出されます)に従うパラメータベクトルの**すべての**エントリについて、3つ組
+[3.1](03-theory-wavefunction.md#パラメータのレイアウト)のレイアウト(射影、RBM、BackFlow、Slater、OptTrans。未割り当てスロットと予約スロットも書き出されます)に従うパラメータベクトルの**すべての**エントリについて、3つ組
 `Re Im 0.0` が並びます。したがって1行は
 $6+3N_{\rm para}$ 個の数値からなります(パラメータ100個のチュートリアルモデルでは306個)。行 $t$ のパラメータは、ステップ $t$ のサンプルに*使用された*もの、すなわち SR 更新の前の値です。
 行の書式は `"% .18e % .18e 0.0 ..."` です(`vmcmain.c:657-659`)。
@@ -66,10 +67,10 @@ $6+3N_{\rm para}$ 個の数値からなります(パラメータ100個のチュ�
 ## 9.3 最適化されたパラメータ
 
 **`zqp_opt.dat`** は最適化の最後に1度だけ書き出され(`OutputOptData`)、PhysCal の入力となります。3つ組が並ぶ1行です。$\texttt{NSROptItrSmp}>1$ の場合、$\langle H\rangle$、$\langle H^2\rangle$ および各パラメータ(パラメータベクトルの順)について、
-ウィンドウ平均(実部、虚部)とウィンドウ標準偏差(実部)が並びます。`NSROptItrSmp = 1` の場合は(値、`0.0`)のペアが並び、ブロックごとのファイルは書き出されません。
+ウィンドウ平均(実部、虚部)とウィンドウ標準偏差(実部)が並びます。`NSROptItrSmp = 1` では BackFlow は (実部、虚部、`0.0`) の3つ組、それ以外は (実部、`0.0`) のペアを出力します。どちらもブロックごとのファイルは書き出しません。
 
 **ブロックごとのファイル** `zqp_gutzwiller_opt.dat`、`zqp_jastrow_opt.dat`、`zqp_doublonHolon2site_opt.dat`、`zqp_doublonHolon4site_opt.dat`、
-`zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`、`zqp_orbital_opt.dat`(通常の軌道)、
+`zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`、`zqp_bf_opt.dat`(BackFlow)、`zqp_orbital_opt.dat`(通常の軌道)、
 `zqp_orbitalAntiParallel_opt.dat` + `zqp_orbitalParallel_opt.dat`、または `zqp_orbital_general_opt.dat`(FSZ)、そして `zqp_trans_opt.dat`(OptTrans)は、次のレイアウトを持ちます。
 
 ```text
@@ -93,7 +94,7 @@ NGutzwillerIdx  4
 > - Rust: `store_opt_data` — `crates/mvmc-core/src/io.rs:21`
 > - Rust: `output_opt_data` — `crates/mvmc-core/src/io.rs:561`
 > - Rust: `output_parameter_block` — `crates/mvmc-core/src/io.rs:700`
-> - 整合性: ブロックの順序、ファイル名(`RBM_OUTPUT_BLOCKS`)、ヘッダーのテキスト、および `NSROptItrSmp = 1` に対する「ペアで補助ファイルなし」の規則は、`OutputOptData` をそのまま踏襲しています。ウィンドウ統計量は両者とも $\sqrt{\sum|x-\bar x|^2/(n-1)}$ です。
+> - 整合性: ブロックの順序、ファイル名(`RBM_OUTPUT_BLOCKS`)、ヘッダーのテキスト、および BackFlow 以外の `NSROptItrSmp = 1` に対する「ペアで補助ファイルなし」の規則は、`OutputOptData` をそのまま踏襲しています。ウィンドウ統計量は両者とも $\sqrt{\sum|x-\bar x|^2/(n-1)}$ です。
 
 ## 9.4 ソルバー情報: `zvo_SRinfo.dat`
 
@@ -154,6 +155,8 @@ PhysCal のサンプルごとに1度書き出され、ファイルはインデ�
 - **`zvo_cisajscktalt_NNN.dat`** — `TwoBodyG` のエントリごとに1行: `i s j s' k t l t' Re Im`(`"%d ... % .18e % .18e\n"`)で、最後に空行が続きます。
   値は $\langle c^\dagger_{is}c_{js'}c^\dagger_{kt}c_{lt'}\rangle$ です。
 - **`zvo_cisajscktaltex_NNN.dat`** — 各 `TwoBodyGEx` エントリについて順に `Re  Im ` を並べた**1行**(因数分解された積、[6.1](06-theory-observables-lanczos.md#61-グリーン関数))で、改行1つで終わります。
+
+- **`zvo_NBodyG_NNN.dat`** は `NBodyG` の各項の次数と全演算子対を入力順に書き、その後に期待値の実部と虚部を出力します。`NBodyInterAll` の寄与は通常のエネルギー出力に含まれます。
 
 例(チュートリアル実行、`NVMCSample = 3000`):
 

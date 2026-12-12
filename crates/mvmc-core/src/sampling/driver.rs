@@ -7,8 +7,8 @@
 //! into the full mini-loop that produces `n_vmc_sample` saved walkers.
 //!
 //! The driver covers the real and complex `i_flg_orbital_general == 0`
-//! paths exercised by the upstream `examples/inputs/*` cases. FSZ /
-//! BackFlow drivers are deferred to Phase 7.
+//! paths exercised by the upstream `examples/inputs/*` cases. The BackFlow
+//! sampler separately rebuilds the occupied matrix for each proposal.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -218,6 +218,10 @@ pub fn vmc_make_sample_real_engine<
     engine: &mut E,
     repair: &mut SamplerRepair,
 ) -> Result<SampleStats, NormalInitializationError> {
+    if data.backflow.is_some() {
+        return super::backflow::sample(data, state, rng)
+            .map_err(NormalInitializationError::Backflow);
+    }
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.
     let _hot = crate::threading::hot_scope();
     if repair.enabled() && !engine.supports_repair() {
@@ -560,6 +564,10 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
     timer: &mut CTimer<TIMED>,
     reducer: &R,
 ) -> Result<SampleStats, NormalInitializationError> {
+    if data.backflow.is_some() {
+        return super::backflow::sample(data, state, rng)
+            .map_err(NormalInitializationError::Backflow);
+    }
     // Regions inside the sampler loop follow each other every few us: hot dispatch gate.
     let _hot = crate::threading::hot_scope();
     timer.start(30);

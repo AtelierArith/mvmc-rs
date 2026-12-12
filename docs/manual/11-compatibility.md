@@ -32,7 +32,7 @@ Chapters 2-6 give the line-level map for every equation.
 | MPI detection | `JULIA_MVMC_MPI=1` and launcher variables | launcher variables only (`LaunchContext::from_env`); `JULIA_MVMC_MPI` appears only in a test helper |
 | Debug dumps | `MVMC_DEBUG_*` | not implemented |
 | Timer output | `MVMC_C_TIMER=1` | same variable, same file `zvo_CalcTimer.dat`, plus `MVMC_*_DIAG` families |
-| Unsupported or conditional inputs | Julia and C have different input contracts | BackFlow, SpinJastrow, FSZ Lanczos and C-undefined grouped CG are rejected; see [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
+| Unsupported or conditional inputs | Julia and C have different input contracts | SpinJastrow, FSZ Lanczos and C-undefined grouped CG are rejected; see [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
 | High-level runner | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `run::run_para_opt_from_namelist` with `RunConfig` (same arguments); CLI wraps it |
 | `1e-14` Slater amplitude cutoff | applied in the historical Julia table build | **not** applied (C reads the declared value, `slater_update.rs:46`) |
 | Output names during optimization | `zvo_out.dat`, `zvo_var.dat` | same (differs from C, [9.1](09-output-files.md#91-energy-per-step-zvo_outdat-opt-and-zvo_out_nnndat-phys)) |
@@ -59,7 +59,7 @@ Differences that a user can observe:
 | 9 | `NSROptItrSmp > NSROptItrStep` | leaves rows unwritten | rejected |
 | 10 | Lanczos | any of the supported orbital/term sets of C (incl. `InterAll`) | no FSZ (C also rejects it), no spin-changing `Trans`; spin-conserving `InterAll` is supported; `NSplitSize>1` is supported as in C; a failed $\alpha$ writes `NaN` |
 | 11 | `TwoBodyGEx` in optimization | read and ignored by the optimizer | read and ignored (accepted by `validate_para_opt`, as by PhysCal) |
-| 12 | BackFlow (`BF`, `BFRange`) | C rejects it (`_NOTBACKFLOW`) | rejected in both optimization and PhysCal |
+| 12 | [BackFlow](../BACKFLOW.md) (`BF`, `BFRange`) | disabled in C 1.4.0, available in 1.5.0 | CPU optimization and PhysCal for normal orbitals. PhysCal supports `NLanczosMode=1` for diagonal terms and spin-conserving `Trans` without N-body terms. |
 | 13 | `NSRCG`, `useDiagScale`, `RescaleSmat`, `NSRCGFallback`, `NSRCGAbortOnFail` | 1.4.0: `NSRCG 2` is DiagScale CG with `NSRCG 1`; other nonzero values are plain CG, with storage undefined for `NStore=0` unless `NSRCG=1`; `RescaleSmat` needs `NSRCG 1` | same normalization, remarks and errors ([5.4](05-theory-sr.md#54-conjugate-gradient-solver-nsrcg--1)); undefined storage is rejected; the resident GPU runs all of them for real Opt (complex and FSZ resident Opt use direct SR) |
 | 14 | `exp`, `cosh`, `hypot`, `sin/cos` | libm / C99 complex | Julia-compatible ports (last-bit differences possible) |
 | 15 | OpenMP reduction order in the local energy and `NProj` sums | thread-dependent | fixed sequential order |
@@ -73,7 +73,7 @@ Differences that a user can observe:
 | 23 | SR-CG failure (1.4.0) | breakdown or limit returns `-(iter+1)`; `NSRCGAbortOnFail 1` (default) calls `MPI_Abort`; `NSRCGFallback` retries the other variant | same messages and `zvo_SRinfo.dat` status; abort is an error before the row is written; the resident GPU ports the abort/continue policy but not the fallback |
 | 24 | SR-CG with no active parameter ($n_S=0$) | 1.4.0 reports `-(0+1)`, aborts by default and reads `r[0]` out of bounds | the step is an exact no-op (#682) |
 | 25 | SR-CG with a negative `DSROptStepDt` | 1.4.0 aborts | rejected before any output |
-| 26 | `reweight 1` | 1.4.0 reweights samples by $\lvert\psi\rvert^2/\lvert\mathrm{Pf}\rvert^2$ | rejected (reweighting is not ported); other values are accepted and leave $w=1$ |
+| 26 | `reweight 1` | 1.4.0 reweights samples by $\lvert\psi\rvert^2/\lvert\mathrm{Pf}\rvert^2$ | CPU BackFlow supports reweighting. Other values leave $w=1$ |
 | 27 | Jastrow reader | 1.4.0 requires every directed pair once and the same class for $(i,j)$ and $(j,i)$, then symmetrises | same checks; the stored table is symmetric |
 | 28 | `zvo_CalcTimer.dat` (PhysCal) | 1.4.0 adds `addPhysTwist [54]` | same line (always 0; twist operators are not ported) |
 

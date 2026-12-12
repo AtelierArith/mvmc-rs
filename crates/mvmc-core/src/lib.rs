@@ -2,18 +2,15 @@
 //!
 //! Port target: `extern/Julia-mVMC/MVMCOptimizers.jl/src/`.
 //!
-//! Phase 4 status: Phase 4 closes here. Sub-steps 4.1–4.8 are now
-//! ported (state + storage-order newtypes, Pfaffian setup, sampling
-//! drivers, observables, SR, sync/qp/average/counter/io, run
-//! entrypoints + initial.def loader). The QPTrans-aware
-//! `slater_elm_diff` and FSZ / BackFlow paths remain stretch goals
-//! for Phase 7.
+//! Normal-orbital BackFlow sampling, measurement and optimization
+//! follow mVMC v1.5.0. See docs/BACKFLOW.md for the supported input set.
 //!
 //! License: GPL-3.0-or-later.
 
 #![warn(missing_docs)]
 
 pub mod average;
+mod backflow;
 pub mod batched_pfaffian;
 mod c_complex;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

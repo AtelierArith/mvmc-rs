@@ -44,7 +44,7 @@ All variational parameters live in one complex vector (`Para` in C, packed by
 `pack_parameters` in Rust) in this order:
 
 $$
-\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
+\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\text{BF}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
 $$
 
 The first group has $N_{\rm proj}=N_G+N_J+6N_{\rm DH2}+10N_{\rm DH4}$ entries
@@ -59,8 +59,10 @@ parameter component is optimized only if its flag equals 1.
 
 The SR vector $O$ ([chapter 5](05-theory-sr.md)) uses the same order with two
 slots (real, imaginary derivative) per parameter and an extra leading pair for
-the identity: $[1,\ \text{proj}\ (2N_{\rm proj}),\ \text{RBM}\ (2N_{\rm RBM}),\ \text{Slater}\ (2N_{\rm Slater}),\ \text{OptTrans}]$
+the identity: $[1,\ \text{proj}\ (2N_{\rm proj}),\ \text{RBM}\ (2N_{\rm RBM}),\ \text{BF}\ (2N_{\rm BF}),\ \text{Slater}\ (2N_{\rm Slater}),\ \text{OptTrans}]$
 (`VMCMainCal`, `vmccal.c:206-224`).
+
+With [BackFlow](../BACKFLOW.md), the pairing orbitals depend on the electron configuration. A hop or exchange can change matrix elements even for electrons that stay in place. The `NProjBF` coefficients immediately precede Slater. The RBM block must be empty.
 
 > **Implementation**
 > - C: `ReadInputParameters` — `extern/mVMC-1.4.0/src/mVMC/readdef.c:1443`
@@ -374,7 +376,7 @@ every SR update):
 > - Rust: `sync_modified_parameter` — `crates/mvmc-expert-parsers/src/utils/parameter_init.rs:167`
 > - Rust: `sync_modified_parameter` (reducer-aware wrapper) — `crates/mvmc-core/src/sync.rs:18`
 > - Rust: `sync_modified_parameter_local` — `crates/mvmc-core/src/sync.rs:87`
-> - Rust: `read_initial_def` — `crates/mvmc-core/src/initial_params.rs:117`
-> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:141`
+> - Rust: `read_initial_def` — `crates/mvmc-core/src/initial_params.rs:78`
+> - Rust: `read_opt_para_file` — `crates/mvmc-core/src/initial_params.rs:102`
 > - Parity: the RNG **draw count and order** (RBM block first in canonical section/index order, then Slater; real: one `genrand_real2` per active parameter, complex: radius then phase / real then imaginary) must be preserved; this is exact, not toleranced ([11.4](11-compatibility.md#114-numerical-comparison-policy)). Complex Slater values are divided by `sqrt(2.0)` after both draws. The Rust complex RBM phase uses Julia-compatible `sin`/`cos` (`julia_trig`). Rust's Slater amplitude cap uses `julia_hypot::hypot` for $|f|$ (`parameter_init.rs:252`) where C uses `cabs`, and OptTrans amplitudes in `sync_modified_parameter_local` also use `hypot` (`sync.rs:91`). C normalizes by `1.0/xmax` over `cabs`; the shifted-DH accumulation order of DH4 is summed in bin order then divided by 5 (`parameter_init.rs:197-207`).
 > - Parity: the correlation shifts in `sync_modified_parameter_local(data, shift_correlations)` can be switched off by the caller (Julia lifecycle); the CLI always passes the default.

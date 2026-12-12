@@ -111,13 +111,17 @@ pub fn init_parameter(
         }
     }
     data.set_rbm_parameters(rbm_values);
+    if let Some(bf) = &mut data.backflow {
+        bf.init_parameters();
+    }
+    let slater_offset = data.slater_offset();
     // C initializes every declared active slot, including unmapped slots.
     let n_s = n_slater(data);
     let mut slater_values = vec![Complex64::new(0.0, 0.0); n_s];
 
     if !all_complex {
         for (i, slot) in slater_values.iter_mut().enumerate() {
-            let opt_flag_idx = 2 * i + 2 * n_proj + 2 * n_rbm;
+            let opt_flag_idx = 2 * (slater_offset + i);
             let should_optimize = data
                 .optimization_flags
                 .get(opt_flag_idx)
@@ -133,7 +137,7 @@ pub fn init_parameter(
         }
     } else {
         for (i, slot) in slater_values.iter_mut().enumerate() {
-            let opt_flag_idx = 2 * i + 2 * n_proj + 2 * n_rbm;
+            let opt_flag_idx = 2 * (slater_offset + i);
             let should_optimize = data
                 .optimization_flags
                 .get(opt_flag_idx)

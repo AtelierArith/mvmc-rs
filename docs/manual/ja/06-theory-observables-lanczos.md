@@ -27,7 +27,7 @@ $$
 \langle G_{\rm ex}\rangle=\frac{1}{W}\sum_xw\,G^{(1)}_a(x)\,\overline{G^{(1)}_b(x)}
 $$
 
-($w=1$)。因子化された(`TwoBodyGEx`)量は、積形式の推定量
+(既定値は $w=1$)。因子化された(`TwoBodyGEx`)量は、積形式の推定量
 $\langle F^\dagger(x,A)F(x,B)\rangle$ です(C マニュアル([*Power Lanczos method*](../../../extern/mVMC-1.4.0/doc/en/source/algorithm.rst)))。
 これは*同じ*サンプルの**1体**局所値から構築されるため(各 `TwoBodyGEx` の行は1体リスト内の2つの位置を保持します。C では `CisAjsCktAltIdx[idx][0..1]`、Rust では `green_two_ex_indices`)、2電子
 振幅を必要としません。すべての局所値はまずサンプルごとに保存され

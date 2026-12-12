@@ -9,6 +9,15 @@ history.
 
 Add new decisions here, not in private notes.
 
+## C 1.5.0 Expert features (2026-12-12)
+
+For #805, #806 and #807, use [mVMC v1.5.0](https://github.com/issp-center-dev/mVMC/tree/fbe4d1daeb152874e498d52a53259f3c6c0b290c)
+as the numerical and input reference for BackFlow, N-body operators and
+BackFlow first-step Lanczos. This includes the three-column BackFlow
+restart format for a single sample. Existing 1.4.0 and develop comparisons
+retain their original references. The [coverage summary](BACKFLOW.md)
+records the release differences and remaining gaps.
+
 ## C reference version
 
 **Decision (2026-11-05):** the C numerical authority moves from mVMC 1.3.0

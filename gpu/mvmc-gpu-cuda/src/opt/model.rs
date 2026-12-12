@@ -303,6 +303,12 @@ impl Model {
         seed: u64,
         derivatives: bool,
     ) -> Result<Self, String> {
+        if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
+            return Err("resident GPU does not support NBodyG or NBodyInterAll".into());
+        }
+        if data.backflow.is_some() {
+            return Err("resident GPU does not support BackFlow".into());
+        }
         let (ns, ne) = (data.modpara.nsite as usize, data.modpara.nelec as usize);
         if ne == 0 || ne > ns || 2 * ne > crate::pfaffian::MAX_N {
             return Err("unsupported electron geometry".into());

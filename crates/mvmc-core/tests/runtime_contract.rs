@@ -136,7 +136,7 @@ fn unported_sections_cannot_silently_change_the_model() {
 
 #[test]
 fn physcal_applies_the_same_namelist_admission_as_optimization() {
-    // C readdef.c rejects BF/BFRange and unknown keywords regardless of NVMCCalMode.
+    // C readdef.c rejects incomplete BF/BFRange pairs and unknown keywords regardless of NVMCCalMode.
     for kind in ["BF", "BFRange", "SpinJastrow", "BogusSection", "InBogus"] {
         let mut data = ExpertModeData::new();
         // Normal orbitals need 2Sz = 0 (C readdef.c:691-696).

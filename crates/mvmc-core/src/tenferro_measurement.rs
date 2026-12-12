@@ -177,7 +177,7 @@ impl TenferroMeasurement {
         slater_diff_len: usize,
         timer: &mut CTimer<TIMED>,
     ) -> Result<MeasurementOutput, StageError> {
-        let tensor = tensor_class(input);
+        let tensor = input.data.backflow.is_none() && tensor_class(input);
         let local_energy = if tensor {
             self.local_energy(input, timer)?
         } else {

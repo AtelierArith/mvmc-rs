@@ -284,6 +284,7 @@ fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_
                     &mut phys.phys_cis_ajs,
                     &mut phys.phys_cis_ajs_ckt_alt,
                     &mut phys.phys_cis_ajs_ckt_alt_dc,
+                    &mut phys.phys_n_body_g,
                 ] {
                     for value in values {
                         *value *= inverse;
@@ -297,6 +298,8 @@ fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_
     }
 }
 
+#[cfg(test)]
+mod backflow_tests;
 #[cfg(test)]
 mod support_audit_tests;
 
@@ -1115,6 +1118,7 @@ fn average_physcal_rank_contributions<R: Reducer + ?Sized>(
         &mut phys.phys_cis_ajs,
         &mut phys.phys_cis_ajs_ckt_alt,
         &mut phys.phys_cis_ajs_ckt_alt_dc,
+        &mut phys.phys_n_body_g,
         &mut phys.phys_lanczos_qqqq,
         &mut phys.phys_lanczos_qcisajsq,
         &mut phys.phys_lanczos_qcisajscktaltq,
@@ -1855,6 +1859,9 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
         reducer.allreduce_sum_c64(&mut phys.phys_cis_ajs);
         reducer.allreduce_sum_c64(&mut phys.phys_cis_ajs_ckt_alt);
         reducer.allreduce_sum_c64(&mut phys.phys_cis_ajs_ckt_alt_dc);
+        if !phys.phys_n_body_g.is_empty() {
+            reducer.allreduce_sum_c64(&mut phys.phys_n_body_g);
+        }
         reducer.allreduce_sum_c64(&mut phys.phys_lanczos_qqqq);
         reducer.allreduce_sum_c64(&mut phys.phys_lanczos_qcisajsq);
         reducer.allreduce_sum_c64(&mut phys.phys_lanczos_qcisajscktaltq);
@@ -2052,11 +2059,14 @@ pub(crate) fn state_from_data(data: &ExpertModeData) -> Result<VmcOptimizationSt
         data.i_flg_orbital_general != 0,
     );
     if data.modpara.vmc_calc_mode != 0 {
-        state.phys_quantities = Some(crate::state::PhysicalQuantities::zeros(
+        let mut phys = crate::state::PhysicalQuantities::zeros(
             data.green_one_terms.len(),
             data.green_two_ex_terms.len(),
             data.green_two_terms.len(),
-        ));
+        );
+        phys.phys_n_body_g
+            .resize(data.n_body_g.len(), Complex64::ZERO);
+        state.phys_quantities = Some(phys);
     }
     Ok(state)
 }
@@ -2181,14 +2191,15 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // Stage A (issues #422, #785): real, non-FSZ samples build their tables in one batched call
     // per chunk (byte-identical to `calc_m_all_real`, #613); complex and FSZ samples call the
     // C-order `calc_m_all_*` per sample.
-    let pfaffian_batched = !all_complex && !use_fsz;
+    let pfaffian_batched = !all_complex && !use_fsz && data.backflow.is_none();
     // Stage B (issues #519, #778): the tenferro measurement stage is the only consumer. Each
     // measurement owns one, so concurrent walkers never serialize on a shared engine.
     let mut measurement = crate::tenferro_measurement::TenferroMeasurement::new();
     let batch_size = crate::measurement_batch::resolve_batch_size(samples.len(), n_qp_full);
     batch.configure(n_size, n_qp_full, batch_size, all_complex);
     let slater_offset_stage_b = 2 * (1 + n_proj + if use_fsz { 0 } else { n_rbm });
-    let slater_len_stage_b = if data.modpara.vmc_calc_mode == 0
+    let slater_len_stage_b = if data.backflow.is_none()
+        && data.modpara.vmc_calc_mode == 0
         && n_orb_total > 0
         && slater_offset_stage_b < state.sr_opt.sr_opt_o.len()
     {
@@ -2209,7 +2220,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start_diag(940, diag);
                     timer.start_diag(942, diag);
                     let ele_idx = state.electron_config.ele_idx_slice(sample);
-                    if ele_idx.iter().all(|&v| v == 0) || ele_idx.iter().all(|&v| v < 0) {
+                    if (data.backflow.is_none() && ele_idx.iter().all(|&v| v == 0))
+                        || ele_idx.iter().all(|&v| v < 0)
+                    {
                         batch.status[slot] = SlotStatus::Skipped;
                     } else {
                         batch.ele_idx[slot * n_size..(slot + 1) * n_size].copy_from_slice(ele_idx);
@@ -2235,7 +2248,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start_diag(940, diag);
                     timer.start_diag(942, diag);
                     let ele_idx = state.electron_config.ele_idx_slice(sample);
-                    if ele_idx.iter().all(|&v| v == 0) || ele_idx.iter().all(|&v| v < 0) {
+                    if (data.backflow.is_none() && ele_idx.iter().all(|&v| v == 0))
+                        || ele_idx.iter().all(|&v| v < 0)
+                    {
                         batch.status[slot] = SlotStatus::Skipped;
                         timer.stop_diag(942, diag);
                         timer.stop_diag(940, diag);
@@ -2256,7 +2271,15 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.start(40);
                     // Refresh Pfaffian for the saved walker.
                     let ele_idx = &batch.ele_idx[slot * n_size..(slot + 1) * n_size];
-                    let info = if use_fsz {
+                    let info = if data.backflow.is_some() {
+                        crate::backflow::refresh(
+                            data,
+                            ele_idx,
+                            state.electron_config.ele_num_slice(sample),
+                            &mut state.slater_matrix,
+                        )
+                        .err()
+                    } else if use_fsz {
                         let ele_spn = state.electron_config.ele_spn_slice(sample).to_vec();
                         refresh_fsz_observation_matrix(
                             data,
@@ -2407,7 +2430,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 }
                 timer.start_diag(940, diag);
                 timer.start_diag(945, diag);
-                if ip.norm() < 1.0e-100 {
+                if data.backflow.is_none() && ip.norm() < 1.0e-100 {
                     // Rust's (Julia's) skip of a vanishing amplitude has no C branch; C goes on
                     // to the energy. It is recorded as C's energy skip (outcome 2).
                     repair.measure_finish(
@@ -2420,9 +2443,18 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     timer.stop_diag(940, diag);
                     continue;
                 }
-                let w = 1.0;
+                let w = if data.modpara.reweight == 1 {
+                    let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
+                    (2.0 * (ip.norm().ln() + x) - state.electron_config.sampled_log_weight[sample])
+                        .exp()
+                } else {
+                    1.0
+                };
                 timer.stop_diag(945, diag);
                 timer.stop_diag(940, diag);
+                if !w.is_finite() {
+                    continue;
+                }
                 timer.start(41);
                 let mut slater_diff_buf: Option<Vec<Complex64>> = None;
                 // The Slater derivative is computed here with the local energy and its
@@ -2457,6 +2489,27 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     );
                     continue;
                 }
+                // The Lanczos path evaluates H on each moved configuration.
+                // General-orbital/FSZ configurations remain gated.
+                let second_moment = if data.modpara.lanczos_mode > 0 && !use_fsz {
+                    let h2 = crate::observables::calculate_lanczos_h2_transfer(
+                        e,
+                        ip,
+                        data,
+                        state,
+                        ele_idx,
+                        &ele_cfg,
+                        &ele_num,
+                        &ele_proj_cnt,
+                        all_complex,
+                    );
+                    if data.backflow.is_some() && !h2.is_finite() {
+                        continue;
+                    }
+                    Some(h2)
+                } else {
+                    None
+                };
                 repair.measure_finish(
                     sample,
                     w,
@@ -2473,20 +2526,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 state.energy.sztot += Complex64::new(w * sz, 0.0);
                 state.energy.sztot2 += Complex64::new(w * sz * sz, 0.0);
 
-                // The Lanczos path evaluates H on each moved configuration.
-                // General-orbital/FSZ configurations remain gated.
-                if data.modpara.lanczos_mode > 0 && !use_fsz {
-                    let h2 = crate::observables::calculate_lanczos_h2_transfer(
-                        e,
-                        ip,
-                        data,
-                        state,
-                        ele_idx,
-                        &ele_cfg,
-                        &ele_num,
-                        &ele_proj_cnt,
-                        all_complex,
-                    );
+                if let Some(h2) = second_moment {
                     if let Some(phys) = state.phys_quantities.as_mut() {
                         // develop vmccal.c:92-115, :631-:636: the audit row of the
                         // first-step powers `lslq[0]`, `lslq[1]`, `lslq[3]` = 1, h1, h2
@@ -2558,10 +2598,27 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     } else {
                         None
                     };
+                    let context = crate::observables::NodalContext {
+                        data,
+                        state,
+                        ele_idx,
+                        ele_cfg: &ele_cfg,
+                        ele_num: &ele_num,
+                        ele_proj_cnt: &ele_proj_cnt,
+                        ip,
+                    };
+                    let n_body: Vec<_> = data
+                        .n_body_g
+                        .iter()
+                        .map(|factors| context.n_body(factors))
+                        .collect();
                     let phys = state.phys_quantities.as_mut().expect("checked above");
+                    for (dst, src) in phys.phys_n_body_g.iter_mut().zip(n_body) {
+                        *dst += w * src;
+                    }
                     for (index, value) in one_body.iter().copied().enumerate() {
                         phys.local_cis_ajs[index] = value;
-                        phys.phys_cis_ajs[index] += value;
+                        phys.phys_cis_ajs[index] += w * value;
                     }
                     crate::observables::accumulate_two_body_gex_sample(
                         &mut phys.phys_cis_ajs_ckt_alt,
@@ -2571,7 +2628,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     );
                     for (index, value) in direct.into_iter().enumerate() {
                         phys.local_cis_ajs_ckt_alt_dc[index] = value;
-                        phys.phys_cis_ajs_ckt_alt_dc[index] += value;
+                        phys.phys_cis_ajs_ckt_alt_dc[index] += w * value;
                     }
                     if let Some(values) = lanczos_green {
                         for (dst, src) in phys.phys_lanczos_qcisajsq.iter_mut().zip(values.one_body)
@@ -2626,10 +2683,22 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                             &cfg,
                         );
                     }
-                    let slater_offset = 2 * (1 + n_proj + if use_fsz { 0 } else { n_rbm });
+                    let slater_offset =
+                        slater_offset_stage_b + 2 * data.count_backflow_parameters();
                     timer.stop_diag(948, diag);
                     timer.stop_diag(940, diag);
-                    if n_orb_total > 0 && slater_offset < state.sr_opt.sr_opt_o.len() {
+                    if data.backflow.is_some() {
+                        let (before, orbitals) = state.sr_opt.sr_opt_o.split_at_mut(slater_offset);
+                        crate::backflow::derivatives(
+                            data,
+                            ele_idx,
+                            &ele_num,
+                            &state.slater_matrix,
+                            ip,
+                            &mut orbitals[..2 * n_orb_total],
+                            &mut before[slater_offset_stage_b..],
+                        );
+                    } else if n_orb_total > 0 && slater_offset < state.sr_opt.sr_opt_o.len() {
                         timer.start(42);
                         let n_copy =
                             (2 * n_orb_total).min(state.sr_opt.sr_opt_o.len() - slater_offset);

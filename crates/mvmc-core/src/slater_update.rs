@@ -16,6 +16,10 @@ use crate::state::VmcOptimizationState;
 /// a declaration requires matching newly allocated state buffers.
 pub fn update_slater_elm(data: &mut ExpertModeData, state: &mut VmcOptimizationState) {
     data.ensure_orbital_idx_matrix();
+    // BackFlow has no configuration-independent Slater table.
+    if data.backflow.is_some() {
+        return;
+    }
     let n_site = data.modpara.nsite.max(0) as usize;
     let weights = match data.qp_weights.as_ref() {
         Some(w) => w,
