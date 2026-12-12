@@ -798,6 +798,13 @@ pub fn run_cli() {
     let t0 = Instant::now();
 
     if is_physcal {
+        // Reject grouped input on a serial launch before trace creation or parameter loading.
+        if !multi_rank {
+            mvmc_core::validation::validate_reducer_rank(data, reducer).unwrap_or_else(|error| {
+                eprintln!("error: {error}");
+                process::exit(1);
+            });
+        }
         let trace = physcal_trace_dir
             .as_ref()
             .map(|directory| {

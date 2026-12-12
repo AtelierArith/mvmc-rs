@@ -11,6 +11,14 @@ fn fixture() -> PathBuf {
 
 #[test]
 fn invalid_options_fail_before_opening_inputs() {
+    // A missing file can hide an eager parse if the runner discards its error.
+    struct UnreachableNamelist;
+    impl AsRef<std::path::Path> for UnreachableNamelist {
+        fn as_ref(&self) -> &std::path::Path {
+            panic!("invalid run options must be rejected before accessing the namelist");
+        }
+    }
+
     for (steps, mode, nsmp, reason) in [
         (0, "real", None, "nsteps must be positive"),
         (-1, "real", None, "nsteps must be positive"),
@@ -20,7 +28,7 @@ fn invalid_options_fail_before_opening_inputs() {
     ] {
         let mut config = RunConfig::new(steps, mode);
         config.nsmp = nsmp;
-        assert!(run_para_opt_from_namelist("absent.def", config)
+        assert!(run_para_opt_from_namelist(UnreachableNamelist, config)
             .unwrap_err()
             .contains(reason));
     }

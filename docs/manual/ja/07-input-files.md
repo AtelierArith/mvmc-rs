@@ -113,7 +113,7 @@ TransSym qptransidx.def
 ## 7.4 初期パラメータ値
 
 初期値は 3 つの供給源から、この順序で適用されます(C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`。
-Rust: `crates/mvmc-core/src/run.rs:1682` に記された "init → initial.def → In\*.def → sync" の順序)。
+Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def → In\*.def → sync" の順序)。
 
 1. 最適化される RBM および Slater パラメータの**ランダム初期化**([3.7](03-theory-wavefunction.md#37-初期値と同期))。
 2. `zqp_opt.dat` の形式の**初期パラメータファイル**(6 個の浮動小数点数のヘッダと、パラメータあたり 3 個の浮動小数点数。最後の完全なレコードが優先されます)。C はこれをドライバの 2 番目の位置引数として渡します
@@ -190,9 +190,9 @@ Rust: `crates/mvmc-core/src/run.rs:1682` に記された "init → initial.def �
 
 | 条件 | 結果 |
 |-----------|--------|
-| `NVMCCalMode = 0` での `--physcal`、または 0/1 以外の `NVMCCalMode` | パース直後、初期化や出力より前に `select_calculation` (`crates/mvmc-cli/src/lib.rs:1087`)で拒否 |
+| `NVMCCalMode = 0` での `--physcal`、または 0/1 以外の `NVMCCalMode` | パース直後、初期化や出力より前に `select_calculation` (`crates/mvmc-cli/src/lib.rs:1094`)で拒否 |
 | `--nsteps <= 0` で PhysCal でない(`NSROptItrStep = 0` も含む) | 拒否("nothing to run") |
-| ウィンドウ `nsmp > nsteps` | 拒否(`validate_optimization_window`, `run.rs:1636`) |
+| ウィンドウ `nsmp > nsteps` | 拒否(`validate_optimization_window`, `run.rs:1638`) |
 | シリアルの `--physcal` 実行でない `--physcal-trace` | 拒否 |
 
 ### C プログラムの動作のうち Rust が提供しないもの
