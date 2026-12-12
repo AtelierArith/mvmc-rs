@@ -38,10 +38,12 @@ path = "examples/hubbard_chain.rs"
 
 [dependencies]
 mvmc-core = { workspace = true }
-mvmc-expert-parsers = { workspace = true }
 mvmc-uhf = { workspace = true }
 mvmc-stdface = { workspace = true }
 sfmt19937 = { workspace = true }
+
+[dev-dependencies]
+mvmc-expert-parsers = { workspace = true }
 
 [features]
 default = ["faer-pfaffian"]

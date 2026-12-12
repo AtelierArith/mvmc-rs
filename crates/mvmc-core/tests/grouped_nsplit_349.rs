@@ -147,9 +147,8 @@ fn c_grouped_fixtures_equal_c_ungrouped_chains() {
 mod mpi_run {
     use super::*;
     use mvmc_core::{
-        prepare_phys_cal_from_namelist_with_reducer_and_opt_trans,
-        run_para_opt_from_namelist_with_reducer, vmc_phys_cal_with_reducer, InitialDef, Reducer,
-        RunConfig, SingleProcessReducer,
+        prepare_phys_cal, run_para_opt_from_namelist_with_reducer, vmc_phys_cal_with_reducer,
+        InitialDef, Reducer, RunConfig, SingleProcessReducer,
     };
 
     /// Copy the case inputs and apply its overrides plus `NSplitSize`.
@@ -199,15 +198,9 @@ mod mpi_run {
         };
         let out = dest.join("out");
         if case.phys {
-            let preparation = prepare_phys_cal_from_namelist_with_reducer_and_opt_trans(
-                &namelist,
-                &fixed,
-                mode,
-                None,
-                reducer,
-                case.opt_trans,
-            )
-            .unwrap();
+            let preparation =
+                prepare_phys_cal(&namelist, Some(&fixed), mode, None, reducer, case.opt_trans)
+                    .unwrap();
             vmc_phys_cal_with_reducer(preparation, Some(&out), reducer).unwrap();
         } else {
             let mut config = RunConfig::new(data.modpara.nsr_opt_itr_step, mode);

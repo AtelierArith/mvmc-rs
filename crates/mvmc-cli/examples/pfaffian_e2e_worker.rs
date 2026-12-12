@@ -49,8 +49,9 @@ fn main() {
             (state, rng)
         } else {
             assert_eq!(args[1], "phys");
-            let prep = run::prepare_phys_cal_without_parameter_file_with_reducer_and_opt_trans(
+            let prep = run::prepare_phys_cal(
                 &args[2],
+                None,
                 &args[5],
                 Some(79),
                 &SingleProcessReducer,

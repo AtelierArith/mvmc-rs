@@ -30,7 +30,7 @@ InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
 OneBodyG TwoBodyG TwoBodyGEx InterAll OptTrans InOptTrans BF BFRange
 ```
 
-The Rust parser (`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:322`) uses the same
+The Rust parser (`C_NAMELIST_KEYWORDS`, `crates/mvmc-expert-parsers/src/lib.rs:320`) uses the same
 table and order. It additionally accepts the aliases `DoublonHolon2Site`, `DoublonHolon4Site`
 (for `DH2`, `DH4`) and `QPTrans` (for `TransSym`); these are Rust/Julia extensions, not C spellings.
 
@@ -132,7 +132,7 @@ Notes:
 ## 7.4 Initial parameter values
 
 Initial values come from three sources, applied in this order (C: `InitParameter`, `ReadInitParameter`, `ReadInputParameters`;
-Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/mvmc-core/src/run.rs:1761`):
+Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/mvmc-core/src/run.rs:1647`):
 
 1. **Random initialization** of the optimized RBM and Slater parameters ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchronization)).
 2. An **initial parameter file** in the format of `zqp_opt.dat` (a header of 6 floats and 3 floats per parameter; the last
@@ -183,7 +183,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 | Condition | Result |
 |-----------|--------|
 | `NLanczosMode > 0` | rejected ("use PhysCal") |
-| `NVMCCalMode != 0` | rejected for the optimization entry point ("cannot run parameter optimization; use fixed-parameter PhysCal"); PhysCal is selected with `--physcal` and `NVMCCalMode 1` ([8.1](08-running.md#selecting-the-calculation)) |
+| `NVMCCalMode != 0` | rejected for the optimization entry point ("cannot run parameter optimization; use fixed-parameter PhysCal"); `NVMCCalMode 1` selects PhysCal with an optional parameter file ([8.1](08-running.md#selecting-the-calculation)) |
 | normal (not general) orbitals with `2Sz != 0`, including the -1 default of a ModPara without `2Sz`; general orbitals with an odd `2Sz` other than -1 (C `readdef.c:691-699`) | rejected (also in PhysCal) |
 | `InterAll` site outside $0\ldots N_s-1$, spin not in {0,1}, or (normal orbitals or fixed `2Sz`) with a spin-changing pair ($\sigma_1\ne\sigma_2$ or $\sigma_3\ne\sigma_4$) | rejected |
 | `NSite`, `NElec`, `NVMCWarmUp`, `NSROptItrStep` negative; `NVMCSample` or `NVMCInterval` $\le0$ | rejected |
@@ -211,9 +211,9 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 | Condition | Result |
 |-----------|--------|
-| `--physcal` with `NVMCCalMode = 0`, `NVMCCalMode = 1` without `--physcal`, or `NVMCCalMode` other than 0/1 | rejected by `select_calculation` (`crates/mvmc-cli/src/lib.rs:429`) right after parsing, before any initialization or output |
+| `--physcal` with `NVMCCalMode = 0`, or `NVMCCalMode` other than 0/1 | rejected by `select_calculation` (`crates/mvmc-cli/src/lib.rs:1087`) right after parsing, before any initialization or output |
 | `--nsteps <= 0` and not PhysCal (also `NSROptItrStep = 0`) | rejected ("nothing to run") |
-| window `nsmp > nsteps` | rejected (`validate_optimization_window`, `run.rs:1716`) |
+| window `nsmp > nsteps` | rejected (`validate_optimization_window`, `run.rs:1601`) |
 | `--physcal-trace` without a serial `--physcal` run | rejected |
 
 ### Behaviour of the C program that Rust does not provide

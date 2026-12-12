@@ -278,3 +278,37 @@ fn real_rbm_optimized_parameter_files_include_rbm_rows() {
         .unwrap();
     assert_eq!(row[1], expected);
 }
+
+#[test]
+fn both_runners_keep_the_validated_definitions_and_overlay_entries() {
+    let dir = prepare(false, Rbm::Real);
+    let namelist = dir.join("namelist.def");
+    let opt = mvmc_core::ExpertInput::parse(&namelist, false).unwrap();
+    let modpara = dir.join("modpara.def");
+    let text = fs::read_to_string(&modpara).unwrap();
+    fs::write(
+        &modpara,
+        text.replace("NVMCCalMode    0", "NVMCCalMode    1"),
+    )
+    .unwrap();
+    let phys = mvmc_core::ExpertInput::parse(&namelist, false).unwrap();
+    assert_eq!(phys.data().modpara.vmc_calc_mode, 1);
+    fs::remove_file(namelist).unwrap();
+    fs::remove_file(modpara).unwrap();
+
+    let reducer = mvmc_core::SingleProcessReducer;
+    let prep = phys.prepare_phys_cal(None, Some(1), &reducer).unwrap();
+    // C parameter.c scales InOrbital by 4 / max(abs), here 4 / 0.875.
+    // Allow rounding in the division and multiplication at scale 4.
+    let tolerance = 2.0 * 4.0 * f64::EPSILON;
+    assert!((prep.data.slater_params[0].re - 4.0).abs() <= tolerance);
+    assert!((prep.data.slater_params[1].re + 16.0 / 7.0).abs() <= tolerance);
+    let mut config = RunConfig::new(1, "real");
+    config.nsmp = Some(1);
+    config.output_dir = Some(dir.join("output"));
+    assert_eq!(
+        opt.run_para_opt(config, &reducer).unwrap().effective_nsteps,
+        1
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -19,6 +19,8 @@ use std::path::Path;
 use mvmc_expert_parsers::parse_expert_mode_files;
 use mvmc_expert_parsers::utils::parameter_init::{init_parameter, n_slater};
 use mvmc_expert_parsers::utils::qp_weight::init_qp_weight;
+use mvmc_expert_parsers::utils::read_input_parameters::apply_input_parameters;
+#[cfg(test)]
 use mvmc_expert_parsers::utils::read_input_parameters::read_input_parameters;
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
@@ -372,6 +374,69 @@ pub struct PhysCalResult {
     pub iterations: usize,
 }
 
+/// Parsed Expert definitions shared by CLI validation, communicator selection and execution.
+pub struct ExpertInput {
+    data: ExpertModeData,
+    namelist_path: std::path::PathBuf,
+    enable_opt_trans: bool,
+    parse_ns: u64,
+}
+
+impl ExpertInput {
+    /// Read the definitions once, retaining the base path for later parameter loads.
+    pub fn parse(path: impl AsRef<Path>, enable_opt_trans: bool) -> Result<Self, String> {
+        let namelist_path = path.as_ref().to_owned();
+        let start = TimerEnv::from_env().enabled().then(std::time::Instant::now);
+        let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            &namelist_path,
+            enable_opt_trans,
+        )
+        .map_err(|error| error.to_string())?;
+        let parse_ns = start.map_or(0, |time| time.elapsed().as_nanos() as u64);
+        Ok(Self {
+            data,
+            namelist_path,
+            enable_opt_trans,
+            parse_ns,
+        })
+    }
+
+    /// Inspect the same definitions that the runner will consume.
+    pub fn data(&self) -> &ExpertModeData {
+        &self.data
+    }
+
+    /// Include parsing in All, Initialization and ReadDefFile, excluding CLI dispatch time.
+    pub fn start_timer<const TIMED: bool>(&self, timer: &mut CTimer<TIMED>) {
+        if TIMED {
+            for section in [0, 1, 11] {
+                timer.elapsed_ns[section] = self.parse_ns;
+            }
+            timer.start(0);
+            timer.start(1);
+        }
+    }
+
+    /// Prepare PhysCal using fixed parameters or C initialization draws.
+    pub fn prepare_phys_cal<R: Reducer + ?Sized>(
+        self,
+        fixed: Option<&Path>,
+        seed: Option<i64>,
+        reducer: &R,
+    ) -> Result<PhysCalPreparation, String> {
+        prepare_phys_cal_input(Ok(self), fixed, seed, reducer)
+    }
+
+    /// Optimize the inspected definitions with the chosen communicator.
+    pub fn run_para_opt<R: Reducer + ReducerAsDyn + ?Sized>(
+        self,
+        config: RunConfig,
+        reducer: &R,
+    ) -> Result<RunSummary, String> {
+        run_para_opt_input(Ok(self), config, reducer)
+    }
+}
+
 /// Prepare a fixed-parameter PhysCal run using Julia's phase order.
 ///
 /// The function deliberately does not call `init_parameter` or
@@ -384,34 +449,11 @@ pub fn prepare_phys_cal_from_namelist(
     mode: &str,
     seed: Option<i64>,
 ) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal_from_namelist_with_seed_offset(
-        namelist_path,
-        Some(opt_para_path.as_ref()),
-        mode,
-        seed,
-        true,
-        0,
-        &SingleProcessReducer,
-    )
-}
-
-/// Prepare one PhysCal walker with an explicit seed offset (`RndSeed + offset`, C
-/// `init_gen_rand(RndSeed + group1)`), single-process. Used by the multi-chain runner (#425).
-pub fn prepare_phys_cal_with_seed_offset(
-    namelist_path: impl AsRef<Path>,
-    opt_para_path: Option<&Path>,
-    mode: &str,
-    seed: Option<i64>,
-    enable_opt_trans: bool,
-    seed_offset: usize,
-) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal_from_namelist_with_seed_offset(
+    prepare_phys_cal_from_namelist_with_reducer(
         namelist_path,
         opt_para_path,
         mode,
         seed,
-        enable_opt_trans,
-        seed_offset,
         &SingleProcessReducer,
     )
 }
@@ -428,87 +470,52 @@ pub fn prepare_phys_cal_from_namelist_with_reducer<R: Reducer + ?Sized>(
     seed: Option<i64>,
     reducer: &R,
 ) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal_from_namelist_with_seed_offset(
+    prepare_phys_cal(
         namelist_path,
         Some(opt_para_path.as_ref()),
         mode,
         seed,
+        reducer,
         true,
-        reducer.seed_offset(),
-        reducer,
     )
 }
 
-/// Prepare PhysCal with an explicit C-compatible OptTrans selection.
-pub fn prepare_phys_cal_from_namelist_with_reducer_and_opt_trans<R: Reducer + ?Sized>(
-    namelist_path: impl AsRef<Path>,
-    opt_para_path: impl AsRef<Path>,
-    mode: &str,
-    seed: Option<i64>,
-    reducer: &R,
-    enable_opt_trans: bool,
-) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal_from_namelist_with_seed_offset(
-        namelist_path,
-        Some(opt_para_path.as_ref()),
-        mode,
-        seed,
-        enable_opt_trans,
-        reducer.seed_offset(),
-        reducer,
-    )
-}
-
-/// Prepare PhysCal without a fixed parameter file, as C `vmc.out namelist.def`
-/// does for `NVMCCalMode=1` (`vmcmain.c:260-268`): `InitParameter` draws, then
-/// the `In*` overlays and `SyncModifiedParameter`. The draw block is consumed
-/// here and recorded in [`PhysCalPreparation::initialization_consumed`].
-pub fn prepare_phys_cal_without_parameter_file_with_reducer_and_opt_trans<R: Reducer + ?Sized>(
-    namelist_path: impl AsRef<Path>,
-    mode: &str,
-    seed: Option<i64>,
-    reducer: &R,
-    enable_opt_trans: bool,
-) -> Result<PhysCalPreparation, String> {
-    prepare_phys_cal_from_namelist_with_seed_offset(
-        namelist_path,
-        None,
-        mode,
-        seed,
-        enable_opt_trans,
-        reducer.seed_offset(),
-        reducer,
-    )
-}
-
-fn prepare_phys_cal_from_namelist_with_seed_offset<R: Reducer + ?Sized>(
+/// Prepare fixed-file or initialization-only PhysCal with explicit OptTrans selection.
+pub fn prepare_phys_cal<R: Reducer + ?Sized>(
     namelist_path: impl AsRef<Path>,
     opt_para_path: Option<&Path>,
     mode: &str,
     seed: Option<i64>,
+    reducer: &R,
     enable_opt_trans: bool,
-    seed_offset: usize,
+) -> Result<PhysCalPreparation, String> {
+    let input = if matches!(mode, "real" | "cmp" | "fsz") {
+        ExpertInput::parse(namelist_path, enable_opt_trans)
+    } else {
+        Err(format!("mode must be :real, :cmp, or :fsz; got :{mode}"))
+    };
+    prepare_phys_cal_input(input, opt_para_path, seed, reducer)
+}
+
+fn prepare_phys_cal_input<R: Reducer + ?Sized>(
+    input: Result<ExpertInput, String>,
+    opt_para_path: Option<&Path>,
+    seed: Option<i64>,
     reducer: &R,
 ) -> Result<PhysCalPreparation, String> {
+    let seed_offset = reducer.seed_offset();
     let Some(opt_para_path) = opt_para_path else {
-        // C order: seed -> InitParameter -> (no ReadInitParameter) -> ReadInputParameters
-        // -> SyncModifiedParameter. The draws are real, not a discarded clone.
-        let parsed = (|| {
-            if !matches!(mode, "real" | "cmp" | "fsz") {
-                return Err(format!("mode must be :real, :cmp, or :fsz; got :{mode}"));
-            }
-            mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
-                namelist_path.as_ref(),
-                enable_opt_trans,
-            )
-            .map_err(|error| error.to_string())
-        })();
-        let mut data = collective_result(parsed, reducer, "PhysCal parse")?;
+        // Without a fixed file, consume InitParameter before overlays on the actual RNG.
+        let ExpertInput {
+            mut data,
+            namelist_path,
+            ..
+        } = collective_result(input, reducer, "PhysCal parse")?;
         let actual_seed = resolve_rnd_seed(data.modpara.rnd_seed, seed, seed_offset, reducer)?;
         let mut rng = seeded_rng_with_reducer(actual_seed, reducer)?;
         let loaded = (|| {
             init_parameter(&mut data, &mut rng).map_err(str::to_string)?;
-            read_input_parameters(&mut data, namelist_path.as_ref())?;
+            apply_input_parameters(&mut data, &namelist_path)?;
             sync_modified_parameter(&mut data, false);
             crate::validation::validate_phys_cal(&data)?;
             crate::validation::validate_reducer_rank(&data, reducer)
@@ -523,18 +530,14 @@ fn prepare_phys_cal_from_namelist_with_seed_offset<R: Reducer + ?Sized>(
         });
     };
     let loaded = (|| {
-        if !matches!(mode, "real" | "cmp" | "fsz") {
-            return Err(format!("mode must be :real, :cmp, or :fsz; got :{mode}"));
-        }
-        let namelist_path = namelist_path.as_ref();
-        let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+        let ExpertInput {
+            mut data,
             namelist_path,
-            enable_opt_trans,
-        )
-        .map_err(|error| error.to_string())?;
+            ..
+        } = input?;
         let n_para_consumed = read_opt_para_file(&mut data, opt_para_path)?;
         observe_physcal_lifecycle("fixed-loaded", &data, None, Some(n_para_consumed));
-        read_input_parameters(&mut data, namelist_path)?;
+        apply_input_parameters(&mut data, &namelist_path)?;
         observe_physcal_lifecycle("overlaid", &data, None, Some(n_para_consumed));
         sync_modified_parameter(&mut data, false);
         observe_physcal_lifecycle("synchronized", &data, None, Some(n_para_consumed));
@@ -565,14 +568,6 @@ pub fn vmc_phys_cal(preparation: PhysCalPreparation) -> Result<PhysCalResult, St
     vmc_phys_cal_with_reducer(preparation, None, &SingleProcessReducer)
 }
 
-/// Run serial PhysCal and invoke `callback` once per completed sample.
-pub fn vmc_phys_cal_with_callback(
-    preparation: PhysCalPreparation,
-    callback: &mut PhysCalCallback<'_>,
-) -> Result<PhysCalResult, String> {
-    vmc_phys_cal_with_reducer_and_callback(preparation, None, &SingleProcessReducer, Some(callback))
-}
-
 /// Run PhysCal and write indexed Green files under `output_dir`.
 pub fn vmc_phys_cal_to_dir(
     preparation: PhysCalPreparation,
@@ -580,22 +575,6 @@ pub fn vmc_phys_cal_to_dir(
 ) -> Result<PhysCalResult, String> {
     let output_dir = output_dir.as_ref();
     vmc_phys_cal_with_reducer(preparation, Some(output_dir), &SingleProcessReducer)
-}
-
-/// Run serial PhysCal, write indexed Green files, and invoke `callback` once
-/// per completed sample.
-pub fn vmc_phys_cal_to_dir_with_callback(
-    preparation: PhysCalPreparation,
-    output_dir: impl AsRef<Path>,
-    callback: &mut PhysCalCallback<'_>,
-) -> Result<PhysCalResult, String> {
-    let output_dir = output_dir.as_ref();
-    vmc_phys_cal_with_reducer_and_callback(
-        preparation,
-        Some(output_dir),
-        &SingleProcessReducer,
-        Some(callback),
-    )
 }
 
 /// Run PhysCal with a caller-provided reducer.
@@ -611,27 +590,6 @@ pub fn vmc_phys_cal_with_reducer<R: Reducer + ReducerAsDyn + ?Sized>(
     reducer: &R,
 ) -> Result<PhysCalResult, String> {
     vmc_phys_cal_with_reducer_and_callback(preparation, output_dir, reducer, None)
-}
-
-/// Run PhysCal with a caller-provided reducer and C-compatible section timer.
-///
-/// `[20]` UpdateSlaterElm, `[3]` VMCMakeSample, `[4]` VMCMainCal,
-/// `[21]` WeightAverage and `[22]` outputData are started/stopped inside; the
-/// caller owns `[0]`/`[1]`/`[2]` and report writing. A disabled timer is a
-/// no-op (the const generic erases the clock reads).
-pub fn vmc_phys_cal_with_reducer_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
-    preparation: PhysCalPreparation,
-    output_dir: Option<&Path>,
-    reducer: &R,
-    timer: &mut CTimer<TIMED>,
-) -> Result<PhysCalResult, String> {
-    vmc_phys_cal_with_reducer_and_callback_timed::<TIMED, R>(
-        preparation,
-        output_dir,
-        reducer,
-        None,
-        timer,
-    )
 }
 
 /// Run PhysCal with a caller-provided reducer and per-sample callback.
@@ -672,7 +630,7 @@ pub fn vmc_phys_cal_with_reducer_and_callback_timed<
     // The in-place core allocates the correctly sized state after validation
     // and QP setup. Avoid allocating a second full saved chain here.
     let mut state = VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, false, false);
-    let iterations = vmc_phys_cal_in_place_with_options_timed::<TIMED, R>(
+    let iterations = vmc_phys_cal_in_place_timed::<TIMED, R>(
         &mut preparation.data,
         &mut state,
         &mut preparation.rng,
@@ -693,18 +651,6 @@ pub fn vmc_phys_cal_with_reducer_and_callback_timed<
     })
 }
 
-/// A walker ready for the sampling stage: data, initialized state and the RNG positioned as
-/// `vmc_phys_cal` leaves it immediately before the first `vmc_make_sample` (issue #434).
-#[derive(Debug)]
-pub struct SamplingWalker {
-    /// Expert data after PhysCal's QP-weight setup.
-    pub data: ExpertModeData,
-    /// State with the Slater table filled.
-    pub state: VmcOptimizationState,
-    /// Host SFMT stream.
-    pub rng: Sfmt19937Rng,
-}
-
 /// PhysCal's `NMPTrans` normalization. A negative value is C's `APFlag`
 /// (antiperiodic translation signs), so it is kept: `translated_site` applies
 /// `QPTransSgn` only while `NMPTrans < 0`, and every plane count reads
@@ -715,36 +661,6 @@ fn normalize_physcal_nmp_trans(data: &mut ExpertModeData) {
     if data.modpara.nmp_trans == 0 {
         data.modpara.nmp_trans = 1;
     }
-}
-
-/// Run PhysCal's initialization (the C `InitParameter` draw block unless already consumed,
-/// QP weights, state construction, `UpdateSlaterElm`) and stop before the first sample. Real
-/// normal mode only; the following `vmc_make_sample_real` continues exactly as
-/// `vmc_phys_cal` would.
-///
-/// # Errors
-///
-/// Validation errors, or `Err` for complex/FSZ inputs.
-pub fn prepare_sampling_walker(mut prep: PhysCalPreparation) -> Result<SamplingWalker, String> {
-    let data = &mut prep.data;
-    crate::validation::validate_phys_cal(data)?;
-    if get_all_complex_flag(data)? || data.i_flg_orbital_general != 0 {
-        return Err("device sampler supports real normal mode only".to_string());
-    }
-    if !prep.initialization_consumed {
-        let mut init_data = data.clone();
-        init_parameter(&mut init_data, &mut prep.rng).map_err(str::to_string)?;
-    }
-    normalize_physcal_nmp_trans(data);
-    data.modpara.vmc_calc_mode = 1;
-    init_qp_weight(data);
-    let mut state = state_from_data(data)?;
-    update_slater_elm(data, &mut state);
-    Ok(SamplingWalker {
-        data: prep.data,
-        state,
-        rng: prep.rng,
-    })
 }
 
 /// Run fixed-parameter PhysCal using caller-owned data, state and RNG.
@@ -771,31 +687,6 @@ pub fn vmc_phys_cal_in_place<R: Reducer + ReducerAsDyn + ?Sized>(
         reducer,
         callback,
         &mut CTimer::<false>::new(),
-    )
-}
-
-/// Run fixed-parameter PhysCal with a caller-provided section timer.
-///
-/// Records `[20]` UpdateSlaterElm, `[3]` VMCMakeSample, `[4]` VMCMainCal,
-/// `[21]` WeightAverage and `[22]` outputData (the caller owns
-/// `[0]`/`[1]`/`[2]`).
-pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
-    data: &mut ExpertModeData,
-    state: &mut VmcOptimizationState,
-    rng: &mut Sfmt19937Rng,
-    output_dir: Option<&Path>,
-    reducer: &R,
-    callback: Option<&mut PhysCalCallback<'_>>,
-    timer: &mut CTimer<TIMED>,
-) -> Result<usize, String> {
-    vmc_phys_cal_in_place_with_options_timed::<TIMED, R>(
-        data,
-        state,
-        rng,
-        output_dir,
-        reducer,
-        callback,
-        timer,
         PhysCalRunOptions::default(),
     )
 }
@@ -809,12 +700,9 @@ pub struct PhysCalRunOptions {
     pub initialization_consumed: bool,
 }
 
-/// [`vmc_phys_cal_in_place_timed`] with explicit [`PhysCalRunOptions`].
+/// Run PhysCal in place with explicit initialization, output and section timing controls.
 #[allow(clippy::too_many_arguments)]
-pub fn vmc_phys_cal_in_place_with_options_timed<
-    const TIMED: bool,
-    R: Reducer + ReducerAsDyn + ?Sized,
->(
+pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
     data: &mut ExpertModeData,
     state: &mut VmcOptimizationState,
     rng: &mut Sfmt19937Rng,
@@ -1640,6 +1528,15 @@ pub fn run_para_opt_from_namelist_with_reducer<R: Reducer + ReducerAsDyn + ?Size
     config: RunConfig,
     reducer: &R,
 ) -> Result<RunSummary, String> {
+    let input = ExpertInput::parse(namelist_path, config.enable_opt_trans);
+    run_para_opt_input(input, config, reducer)
+}
+
+fn run_para_opt_input<R: Reducer + ReducerAsDyn + ?Sized>(
+    input: Result<ExpertInput, String>,
+    config: RunConfig,
+    reducer: &R,
+) -> Result<RunSummary, String> {
     collective_result(
         validate_run_options(&config),
         reducer,
@@ -1647,21 +1544,9 @@ pub fn run_para_opt_from_namelist_with_reducer<R: Reducer + ReducerAsDyn + ?Size
     )?;
     let flags = TimerEnv::from_env();
     if flags.enabled() {
-        run_para_opt_timed(
-            namelist_path,
-            config,
-            reducer,
-            &mut CTimer::<true>::new(),
-            flags,
-        )
+        run_para_opt_timed(input, config, reducer, &mut CTimer::<true>::new(), flags)
     } else {
-        run_para_opt_timed(
-            namelist_path,
-            config,
-            reducer,
-            &mut CTimer::<false>::new(),
-            flags,
-        )
+        run_para_opt_timed(input, config, reducer, &mut CTimer::<false>::new(), flags)
     }
     .map(|(summary, _, _)| summary)
 }
@@ -1680,7 +1565,7 @@ pub fn run_para_opt_from_namelist_observed<R: Reducer + ReducerAsDyn + ?Sized>(
         "optimization configuration",
     )?;
     run_para_opt_timed(
-        namelist_path,
+        ExpertInput::parse(namelist_path, config.enable_opt_trans),
         config,
         reducer,
         &mut CTimer::<false>::new(),
@@ -1726,7 +1611,7 @@ fn validate_optimization_window(nsteps: i64, nsmp: i64) -> Result<(), String> {
 }
 
 fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
-    namelist_path: impl AsRef<Path>,
+    input: Result<ExpertInput, String>,
     config: RunConfig,
     reducer: &R,
     timer: &mut CTimer<TIMED>,
@@ -1734,16 +1619,17 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
 ) -> Result<(RunSummary, VmcOptimizationState, Sfmt19937Rng), String> {
     timer.reset();
     timer.diagnostics = flags;
-    timer.start(0);
-    timer.start(1);
-    timer.start(11);
     let parsed = (|| {
-        let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
-            &namelist_path,
-            config.enable_opt_trans,
-        )
-        .map_err(|e| e.to_string())?;
-        timer.stop(11);
+        let input = input?;
+        if input.enable_opt_trans != config.enable_opt_trans {
+            return Err("OptTrans configuration differs from parsed input".into());
+        }
+        input.start_timer(timer);
+        let ExpertInput {
+            data,
+            namelist_path,
+            ..
+        } = input;
         crate::validation::validate_para_opt(&data)?;
         crate::validation::validate_reducer_rank(&data, reducer)?;
         let effective_nsmp = config.nsmp.unwrap_or(data.modpara.nsr_opt_itr_smp);
@@ -1753,9 +1639,9 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
             ));
         }
         validate_optimization_window(config.nsteps, effective_nsmp)?;
-        Ok((data, effective_nsmp))
+        Ok((data, effective_nsmp, namelist_path))
     })();
-    let (mut data, effective_nsmp) =
+    let (mut data, effective_nsmp, namelist_path) =
         collective_result(parsed, reducer, "optimization parse/validation")?;
 
     // Preserve Julia's init -> initial.def -> In*.def -> sync -> QP phase order.
@@ -1775,7 +1661,6 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
     let (initial_path, auto) = match config.initial_def {
         InitialDef::Auto => {
             let path = namelist_path
-                .as_ref()
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("initial.def");
@@ -1797,7 +1682,7 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
                 });
             }
         }
-        read_input_parameters(&mut data, &namelist_path)?;
+        apply_input_parameters(&mut data, &namelist_path)?;
         Ok(())
     })();
     collective_result(loaded, reducer, "optimization parameter load")?;

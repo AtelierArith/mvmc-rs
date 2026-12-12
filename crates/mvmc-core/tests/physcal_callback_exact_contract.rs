@@ -160,9 +160,13 @@ fn serial_callback_preserves_raw_rng_fixed_bits_and_all_weight_buffers() {
         calls.push(sample);
         Ok(())
     };
-    let observed =
-        mvmc_core::vmc_phys_cal_to_dir_with_callback(prepared, &observed_output.0, &mut callback)
-            .unwrap();
+    let observed = mvmc_core::vmc_phys_cal_with_reducer_and_callback(
+        prepared,
+        Some(&observed_output.0),
+        &mvmc_core::SingleProcessReducer,
+        Some(&mut callback),
+    )
+    .unwrap();
     assert_eq!(calls, [0, 1]);
     assert_eq!(observed.iterations, baseline.iterations);
     assert_eq!(fixed(&observed.data), original_fixed);

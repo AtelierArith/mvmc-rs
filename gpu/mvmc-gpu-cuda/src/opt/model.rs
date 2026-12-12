@@ -1,7 +1,7 @@
 //! Setup-only host model. No walker optimizer state is allocated here.
 use mvmc_core::{ExpertModeData, InitialDef, SingleProcessReducer};
 use mvmc_expert_parsers::utils::{
-    parameter_init::init_parameter, read_input_parameters::read_input_parameters,
+    parameter_init::init_parameter, read_input_parameters::apply_input_parameters,
 };
 use std::path::Path;
 
@@ -299,7 +299,7 @@ impl Model {
         }
         // C PhysCal loads fixed parameters before applying explicit In*.def overlays.
         // Opt has no fixed parameter file, so its existing initialization order is unchanged.
-        read_input_parameters(&mut data, path)?;
+        apply_input_parameters(&mut data, path)?;
         mvmc_core::sync::sync_modified_parameter_local(&mut data, !physcal);
         mvmc_core::qp::init_qp_weight(&mut data);
         if physcal {
