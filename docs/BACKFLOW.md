@@ -56,7 +56,9 @@ retains the real and imaginary parts and writes zero uncertainty.
 
 A hop or exchange can change the pairing between two unmoved particles.
 Rust rebuilds the occupied pairing block for each proposal and virtual
-operator move. Every sector must admit an inverse before a move is committed.
+operator move. The sampler retains each local sector's unfactored block
+through trial evaluation, inverse preparation and recovery. Every sector
+must admit an inverse before a move is committed.
 A single positive identity transformation uses LU for the normal trial
 overlap. Other transformations and numerical recovery use the complex
 upper-triangle partial skew factorization from C's `ZSKPFA`. An accepted
@@ -70,9 +72,11 @@ The normal log test rounds the high and low parts of each addition to the
 in extra precision. Differences in platform logarithms and BLAS operations
 can still affect cases arbitrarily close to a threshold. General orbitals
 use the C FSZ exponential test. Ranks in each sampling group share a chain,
-evaluate disjoint projection sectors and agree on factorization status
-before summing the overlap. Measurements still use every sector for each
-owned sample. See the [near-node probe and MPI profile](../tests/fixtures/backflow_nodes_809/README.md).
+evaluate disjoint projection sectors and reduce factorization status and
+overlap in a single collective. Any sector failure takes precedence over
+the sum. Measurements still use every sector for each owned sample. See
+the [near-node probe](../tests/fixtures/backflow_nodes_809/README.md) and
+the [stage profile and MPI benchmark](../c_toolbox/backflow_816/README.md).
 
 Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`.
 Normal BackFlow excludes RBM and active OptTrans. The CPU supports

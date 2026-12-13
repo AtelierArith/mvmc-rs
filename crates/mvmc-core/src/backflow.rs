@@ -32,30 +32,30 @@ struct Counts {
 impl Counts {
     fn new(bf: &Backflow, ele_num: &[i64]) -> Self {
         let n = bf.ranges.len();
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(2 * n);
         let mut offsets = Vec::with_capacity(8 * n + 1);
+        let mut groups: [Vec<Entry>; 4] = std::array::from_fn(|_| Vec::new());
         for (i, bonds) in bf.ranges.iter().enumerate() {
             for s in 0..2 {
                 let occupancy = |r: usize| (ele_num[s * n + r], ele_num[(1 - s) * n + r]);
                 let center = occupancy(i);
-                for channel in 0..4 {
+                for bond in bonds {
+                    let channel = match (center, occupancy(bond.site)) {
+                        ((1, 1), (0, 0)) => 1,
+                        ((1, 0), (0, 1)) => 2,
+                        ((1, 1), (0, 1)) | ((1, 0), (0, 0)) => 3,
+                        _ if i == bond.site => 0,
+                        _ => continue,
+                    };
+                    groups[channel].push(Entry {
+                        site: bond.site,
+                        coordinate: 3 * bond.shell.saturating_sub(1) + channel,
+                        phase: bond.phase,
+                    });
+                }
+                for group in &mut groups {
                     offsets.push(entries.len());
-                    for bond in bonds {
-                        let active = match (center, occupancy(bond.site)) {
-                            ((1, 1), (0, 0)) => 1,
-                            ((1, 0), (0, 1)) => 2,
-                            ((1, 1), (0, 1)) | ((1, 0), (0, 0)) => 3,
-                            _ if i == bond.site => 0,
-                            _ => continue,
-                        };
-                        if active == channel {
-                            entries.push(Entry {
-                                site: bond.site,
-                                coordinate: 3 * bond.shell.saturating_sub(1) + channel,
-                                phase: bond.phase,
-                            });
-                        }
-                    }
+                    entries.append(group);
                 }
             }
         }
@@ -178,6 +178,32 @@ impl<'a> Pairing<'a> {
 
     pub(super) fn value_fsz(&self, i: usize, j: usize, s: usize, t: usize) -> Complex64 {
         self.oriented(i, j, s, Some(t)) - self.oriented(j, i, t, Some(s))
+    }
+
+    fn write_normal_block(&self, idx: &[i64], n: usize, f: &mut [Complex64]) {
+        let ne = idx.len() / 2;
+        for (column, &down) in f.chunks_exact_mut(n).zip(&idx[ne..]) {
+            for (entry, &up) in column.iter_mut().zip(&idx[..ne]) {
+                *entry = -self.value(down as usize, up as usize, 1);
+            }
+        }
+    }
+
+    fn write_general_block(&self, idx: &[i64], spins: &[i64], f: &mut [Complex64]) {
+        let n = idx.len();
+        for j in 0..n {
+            f[j * n + j] = Complex64::ZERO;
+            for i in 0..j {
+                let z = self.value_fsz(
+                    idx[i] as usize,
+                    idx[j] as usize,
+                    spins[i] as usize,
+                    spins[j] as usize,
+                );
+                f[j * n + i] = z;
+                f[i * n + j] = -z;
+            }
+        }
     }
 
     /// C SlaterElmBFDiff_fsz and BackFlowDiff_fsz contract each directed
@@ -386,7 +412,7 @@ pub(crate) fn occupied_overlap(
     } else {
         trial_mode(data)
     };
-    occupied_range(data, ele_idx, ele_num, all_complex, mode, 0..sectors)
+    occupied_range(data, ele_idx, ele_num, all_complex, mode, 0..sectors, None)
 }
 
 /// C BFComputeCanonicalNonFszPath. Only the positive identity uses the
@@ -409,6 +435,54 @@ pub(crate) enum Evaluation {
     Prepare,
 }
 
+/// Unfactored occupied blocks retained for a single proposal. All trial,
+/// inverse preparation and recovery stages use the same candidate. A new move
+/// rebuilds every block, including pairings between particles that did not move.
+#[derive(Default)]
+pub(crate) struct ProposalBlocks {
+    values: Vec<Complex64>,
+    first_qp: usize,
+    block_len: usize,
+}
+
+impl ProposalBlocks {
+    pub(crate) fn rebuild(
+        &mut self,
+        data: &ExpertModeData,
+        idx: &[i64],
+        num: &[i64],
+        spins: Option<&[i64]>,
+        sectors: std::ops::Range<usize>,
+    ) {
+        self.first_qp = sectors.start;
+        let n = if spins.is_some() {
+            idx.len()
+        } else {
+            idx.len() / 2
+        };
+        self.block_len = n * n;
+        self.values
+            .resize(sectors.len() * self.block_len, Complex64::ZERO);
+        if sectors.is_empty() {
+            return;
+        }
+        let mut pairing = Pairing::new(data, num);
+        for (qp, block) in sectors.zip(self.values.chunks_exact_mut(self.block_len)) {
+            pairing.project(qp);
+            if let Some(spins) = spins {
+                pairing.write_general_block(idx, spins, block);
+            } else {
+                pairing.write_normal_block(idx, n, block);
+            }
+        }
+    }
+
+    fn block(&self, qp: usize) -> &[Complex64] {
+        let first = (qp - self.first_qp) * self.block_len;
+        &self.values[first..first + self.block_len]
+    }
+}
+
 /// C CalculatePfM_BF_from_workspace calls complex ZSKPFA('U','P'), even
 /// for real parameters. A zero paired pivot means a zero contribution.
 fn skew_pfaffian(f: &mut [Complex64], pivots: &mut [pfapack::PivotIndex1Based]) -> Complex64 {
@@ -427,11 +501,12 @@ pub(crate) fn occupied_range(
     all_complex: bool,
     mode: Evaluation,
     sectors: std::ops::Range<usize>,
+    blocks: Option<&ProposalBlocks>,
 ) -> Result<Complex64, CalcMAllError> {
     if sectors.is_empty() {
         return Ok(Complex64::ZERO);
     }
-    let mut pairing = Pairing::new(data, ele_num);
+    let mut pairing = blocks.is_none().then(|| Pairing::new(data, ele_num));
     let ne = ele_idx.len() / 2;
     let skew = mode == Evaluation::Skew;
     let n = if skew { 2 * ne } else { ne };
@@ -441,16 +516,22 @@ pub(crate) fn occupied_range(
     let mut ip = Complex64::ZERO;
     for qp in sectors {
         let weight = data.qp_weights.as_ref().unwrap().qp_full_weight[qp];
-        pairing.project(qp);
         if skew {
             f.fill(Complex64::ZERO);
         }
-        for (j, &down) in ele_idx[ne..].iter().enumerate() {
-            for (i, &up) in ele_idx[..ne].iter().enumerate() {
-                // C stores -Slater[down][up] in column Ne+j, row i.
-                // ZSKPFA reads only the upper triangle.
-                f[(n - ne + j) * n + i] = -pairing.value(down as usize, up as usize, 1);
+        // C stores -Slater[down][up] in column Ne+j, row i in the
+        // skew representation. ZSKPFA reads only the upper triangle.
+        let columns = &mut f[(n - ne) * n..];
+        if let Some(blocks) = blocks {
+            for (dst, src) in columns
+                .chunks_exact_mut(n)
+                .zip(blocks.block(qp).chunks_exact(ne))
+            {
+                dst[..ne].copy_from_slice(src);
             }
+        } else if let Some(pairing) = &mut pairing {
+            pairing.project(qp);
+            pairing.write_normal_block(ele_idx, n, columns);
         }
         let pf = if skew {
             let pf = skew_pfaffian(&mut f, &mut skew_pivots);
@@ -697,18 +778,22 @@ mod tests {
                     .parse::<f64>()
                     .unwrap()
             });
+        let mut blocks = ProposalBlocks::default();
+        blocks.rebuild(&data, IDX, NUM, None, 0..1);
         for (mode, log) in [Evaluation::Skew, Evaluation::Prepare]
             .into_iter()
             .zip(logs)
         {
-            let pf = occupied_range(&data, IDX, NUM, false, mode, 0..1).unwrap();
-            // C's two logs differ by ln(2). Allow four ulps of roundoff in log.
+            for cache in [None, Some(&blocks)] {
+                let pf = occupied_range(&data, IDX, NUM, false, mode, 0..1, cache).unwrap();
+                // C's two logs differ by ln(2). Allow four ulps of roundoff in log.
+                assert!(
+                    pf.re < 0. && (pf.norm().ln() - log).abs() < 3e-14,
+                    "{mode:?}: {pf:?}"
+                );
+            }
             assert!(
-                pf.re < 0. && (pf.norm().ln() - log).abs() < 3e-14,
-                "{mode:?}: {pf:?}"
-            );
-            assert!(
-                occupied_range(&data, IDX, NUM, false, mode, 1..1)
+                occupied_range(&data, IDX, NUM, false, mode, 1..1, None)
                     .unwrap()
                     .norm()
                     < f64::MIN_POSITIVE

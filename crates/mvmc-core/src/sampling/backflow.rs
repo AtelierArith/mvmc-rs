@@ -10,7 +10,7 @@ use super::initial::make_initial_sample;
 use super::normal_initial::preflight_normal_sampler;
 use super::projection::{init_loc_spn, log_proj_ratio, make_proj_cnt, update_ele_config};
 use super::rng::SamplingRng;
-use crate::backflow::{self, Evaluation};
+use crate::backflow::{self, Evaluation, ProposalBlocks};
 use crate::reducer::Reducer;
 use crate::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;
@@ -52,46 +52,47 @@ pub(crate) fn sample(
     let fsz = data.i_flg_orbital_general != 0;
     let mut spins = c.tmp_ele_spn.clone();
     let trial = backflow::trial_mode(data);
-    let evaluate = |idx: &[i64], num: &[i64], spins: &[i64], mode| {
-        let sectors = shape.qp_range.clone();
-        let local = if fsz {
-            backflow::fsz::evaluate_range(
-                data,
-                idx,
-                num,
-                spins,
-                mode == Evaluation::Prepare,
-                None,
-                sectors,
-            )
-        } else {
-            backflow::occupied_range(data, idx, num, state.all_complex, mode, sectors)
+    let evaluate =
+        |idx: &[i64], num: &[i64], spins: &[i64], mode, blocks: Option<&ProposalBlocks>| {
+            let sectors = shape.qp_range.clone();
+            let local = if fsz {
+                backflow::fsz::evaluate_range(
+                    data,
+                    idx,
+                    num,
+                    spins,
+                    mode == Evaluation::Prepare,
+                    None,
+                    sectors,
+                    blocks,
+                )
+            } else {
+                backflow::occupied_range(data, idx, num, state.all_complex, mode, sectors, blocks)
+            };
+            // A failed rank contributes only its status. The status still takes
+            // precedence over the overlap on every rank, including empty ranks.
+            let mut values = match local {
+                Ok(ip) => [0., ip.re, ip.im],
+                Err(_) => [1., 0., 0.],
+            };
+            let len = if state.all_complex || fsz { 3 } else { 2 };
+            reducer.sampling_sum_f64(&mut values[..len]);
+            if values[0] != 0. {
+                return Err(match local {
+                    Err(err) => format!("BackFlow {mode:?} factorization failed: {err:?}"),
+                    Ok(_) => format!("BackFlow {mode:?} factorization failed on another rank"),
+                });
+            }
+            let ip = num_complex::Complex64::new(values[1], values[2]);
+            // C clog keeps a finite log when both components are finite but
+            // their Euclidean norm exceeds DBL_MAX.
+            let magnitude = ip.norm();
+            if magnitude.is_infinite() && ip.is_finite() {
+                Ok((ip * 0.5).norm().ln() + std::f64::consts::LN_2)
+            } else {
+                Ok(magnitude.ln())
+            }
         };
-        // Agree on factorization status before reducing amplitudes, even
-        // when this rank has no sectors or the failure is on a peer.
-        if reducer.sampling_any_failure(local.is_err()) {
-            return Err(match local {
-                Err(err) => format!("BackFlow {mode:?} factorization failed: {err:?}"),
-                Ok(_) => format!("BackFlow {mode:?} factorization failed on another rank"),
-            });
-        }
-        let mut ip = local.expect("collective status agreed");
-        if state.all_complex || fsz {
-            let mut values = [ip.re, ip.im];
-            reducer.sampling_sum_f64(&mut values);
-            ip = num_complex::Complex64::new(values[0], values[1]);
-        } else {
-            reducer.sampling_sum_f64(std::slice::from_mut(&mut ip.re));
-        }
-        // C clog keeps a finite log when both components are finite but
-        // their Euclidean norm exceeds DBL_MAX.
-        let magnitude = ip.norm();
-        if magnitude.is_infinite() && ip.is_finite() {
-            Ok((ip * 0.5).norm().ln() + std::f64::consts::LN_2)
-        } else {
-            Ok(magnitude.ln())
-        }
-    };
     let mut attempts = 0;
     let mut old = loop {
         if !burn {
@@ -105,7 +106,7 @@ pub(crate) fn sample(
             }
             .map_err(|_| "BackFlow electron placement failed")?;
         }
-        let initial = evaluate(&idx, &num, &spins, Evaluation::Prepare);
+        let initial = evaluate(&idx, &num, &spins, Evaluation::Prepare, None);
         // C checks exhaustion after the 101st completed placement, before INFO.
         if attempts > 100 {
             return Err("BackFlow initialization failed after 101 attempts".into());
@@ -116,7 +117,7 @@ pub(crate) fn sample(
             _ if fsz => burn = false,
             // A burn state is already committed. Retry the same state once.
             Err(_) => {
-                let log = evaluate(&idx, &num, &spins, Evaluation::Prepare)?;
+                let log = evaluate(&idx, &num, &spins, Evaluation::Prepare, None)?;
                 if log.is_finite() {
                     break log;
                 }
@@ -134,6 +135,7 @@ pub(crate) fn sample(
         c.sampled_log_weight.resize(shape.n_vmc_sample, 0.0);
     }
     c.counter.fill(0);
+    let mut blocks = ProposalBlocks::default();
     for step in 0..steps {
         for _ in 0..shape.n_in_step {
             let (counter, mi, ri, rj, spin, to, second) = if fsz {
@@ -221,7 +223,14 @@ pub(crate) fn sample(
             }
             make_proj_cnt(pp, pn, data);
             let delta = log_proj_ratio(pp, &proj, data);
-            let candidate = |mode| evaluate(pi, pn, ps, mode);
+            blocks.rebuild(
+                data,
+                pi,
+                pn,
+                fsz.then_some(ps.as_slice()),
+                shape.qp_range.clone(),
+            );
+            let candidate = |mode| evaluate(pi, pn, ps, mode, Some(&blocks));
             let accepted = if fsz {
                 // vmcmake_fsz.c rejects a failed proposal or a non-finite
                 // exponential but consumes the acceptance draw in either case.

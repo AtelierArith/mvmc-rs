@@ -1,6 +1,6 @@
 //! General orbitals require the full skew pairing matrix, including same-spin
 //! entries. See C v1.5.0 matrix.c calculateMAll_BF_fsz_child_from.
-use super::{CalcMAllError, Complex64, ExpertModeData, Pairing, SlaterMatrixData};
+use super::{CalcMAllError, Complex64, ExpertModeData, Pairing, ProposalBlocks, SlaterMatrixData};
 
 pub(crate) fn overlap(data: &ExpertModeData, idx: &[i64], num: &[i64], spins: &[i64]) -> Complex64 {
     evaluate(data, idx, num, spins, false, None).unwrap_or(Complex64::new(f64::NAN, 0.))
@@ -17,9 +17,10 @@ pub(crate) fn evaluate(
     output: Option<&mut SlaterMatrixData>,
 ) -> Result<Complex64, CalcMAllError> {
     let sectors = data.qp_weights.as_ref().unwrap().qp_full_weight.len();
-    evaluate_range(data, idx, num, spins, invert, output, 0..sectors)
+    evaluate_range(data, idx, num, spins, invert, output, 0..sectors, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_range(
     data: &ExpertModeData,
     idx: &[i64],
@@ -28,6 +29,7 @@ pub(crate) fn evaluate_range(
     invert: bool,
     mut output: Option<&mut SlaterMatrixData>,
     sectors: std::ops::Range<usize>,
+    blocks: Option<&ProposalBlocks>,
 ) -> Result<Complex64, CalcMAllError> {
     let n = idx.len();
     if n == 0 || n != spins.len() || !n.is_multiple_of(2) {
@@ -39,7 +41,7 @@ pub(crate) fn evaluate_range(
         return Ok(Complex64::ZERO);
     }
     let dim = i32::try_from(n).expect("validated particle count");
-    let mut pairing = Pairing::new(data, num);
+    let mut pairing = blocks.is_none().then(|| Pairing::new(data, num));
     let mut f = vec![Complex64::ZERO; n * n];
     let mut inv = if invert { f.clone() } else { Vec::new() };
     let mut pivot = vec![0; n];
@@ -48,19 +50,11 @@ pub(crate) fn evaluate_range(
     let mut pf_pivots = vec![pfapack::PivotIndex1Based(0); n];
     for qp in sectors {
         let weight = data.qp_weights.as_ref().unwrap().qp_full_weight[qp];
-        pairing.project(qp);
-        f.fill(Complex64::ZERO);
-        for j in 0..n {
-            for i in 0..j {
-                let z = pairing.value_fsz(
-                    idx[i] as usize,
-                    idx[j] as usize,
-                    spins[i] as usize,
-                    spins[j] as usize,
-                );
-                f[j * n + i] = z;
-                f[i * n + j] = -z;
-            }
+        if let Some(blocks) = blocks {
+            f.copy_from_slice(blocks.block(qp));
+        } else if let Some(pairing) = &mut pairing {
+            pairing.project(qp);
+            pairing.write_general_block(idx, spins, &mut f);
         }
         if invert {
             inv.copy_from_slice(&f);
