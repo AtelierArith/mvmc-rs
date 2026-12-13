@@ -268,16 +268,9 @@ fn scale_physcal_lanczos(value: &mut Complex64, inverse_weight: Complex64, all_c
 }
 
 fn warn_twist_lattice_dimensions(data: &ExpertModeData, reducer: &(impl Reducer + ?Sized)) {
-    if data.twist.is_empty() || reducer.rank() != 0 {
-        return;
-    }
-    if let Some(lattice) = &data.lattice {
-        let sites: i128 = lattice.dimensions.into_iter().map(i128::from).product();
-        if sites != i128::from(data.modpara.nsite) {
-            eprintln!(
-                "warning: lattice dimensions Nx*Ny*Nz*Norb = {sites} do not match Nsite = {}. The run will continue.",
-                data.modpara.nsite
-            );
+    if reducer.rank() == 0 {
+        if let Some(warning) = data.twist_lattice_warning() {
+            eprintln!("{warning}");
         }
     }
 }

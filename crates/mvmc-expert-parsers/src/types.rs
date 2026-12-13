@@ -1229,6 +1229,14 @@ impl Default for ExpertModeData {
 }
 
 impl ExpertModeData {
+    /// Compatibility warning when a Twist lattice uses a bounding box with a different size from the site table.
+    pub fn twist_lattice_warning(&self) -> Option<String> {
+        let lattice = self.lattice.as_ref().filter(|_| !self.twist.is_empty())?;
+        let sites: i128 = lattice.dimensions.into_iter().map(i128::from).product();
+        (sites != i128::from(self.modpara.nsite)).then(|| {
+            format!("warning: lattice dimensions Nx*Ny*Nz*Norb = {sites} do not match Nsite = {}. The run will continue.", self.modpara.nsite)
+        })
+    }
     /// An explicit, even empty, H-prime file selects the independent estimator.
     pub fn independent_lanczos(&self) -> bool {
         !self.ls_transfer_terms.is_empty()
