@@ -1128,7 +1128,8 @@ pub(crate) struct TransferKernelCache {
 pub(crate) struct DirectProjectionTables {
     pub(crate) n_site: usize,
     pub(crate) gutzwiller: Vec<f64>,
-    /// Row-major `n_site * n_site`, zero diagonal.
+    /// Column-major `row + n_site * col`, with a zero diagonal.
+    /// Symmetry lets Transfer read contiguous columns for either site.
     pub(crate) jastrow: Vec<f64>,
 }
 
