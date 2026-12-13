@@ -2,7 +2,7 @@
 enum Move { Hop, Add, Remove };
 
 __device__ double uniform(unsigned word) {
-  return (double)word * 0x1p-32;
+  return (double)word * (1.0 / 4294967296.0);
 }
 
 __device__ double class_probability(Move move, int n, int orbitals) {
