@@ -1059,3 +1059,89 @@ fn resident_sr_products_match_cpu_without_intermediate_transfers() {
     close("CUDA Gram", &gram, &cpu, atol, 0.);
     close("CUDA HO", &ho, &[-1., 17.], atol, 0.);
 }
+
+#[test]
+#[ignore = "requires CUDA and cuTENSOR for stream-ordered resident direct SR"]
+fn resident_tenferro_products_preserve_opt_results_and_device_status() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    if !tenferro_products_available(&mut engine).unwrap() {
+        assert!(
+            std::env::var_os("TENFERRO_CUTENSOR_PATH").is_none(),
+            "explicit cuTENSOR could not load"
+        );
+        eprintln!("skipped: cuTENSOR is unavailable");
+        return;
+    }
+    let config = OptConfig {
+        nsteps: 2,
+        walkers: Some(16),
+        warmup: Some(4),
+        interval: Some(4),
+        seed: Some(79),
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    for (tag, path) in [
+        (
+            "real",
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../benchmark/hubbard_chain/inputs/hubbard_chain_L16/namelist.def"),
+        ),
+        (
+            "complex",
+            super::complex_tests::input("hubbard_complex_L16"),
+        ),
+    ] {
+        let mut run = |tenferro: bool, fail: bool| {
+            let mut model = Model::prepare(&path, &config).unwrap();
+            if fail {
+                // The regularized active diagonal is negative, inducing a
+                // device factorization failure before any parameter update.
+                model.data.modpara.dsr_opt_sta_del = -2.0;
+            }
+            let mut state = State::prepare(&mut engine, model, &config).unwrap();
+            assert!(state.tenferro_products);
+            state.tenferro_products = tenferro;
+            state.initialize(&mut engine).unwrap();
+            let before = raw_exec_counters();
+            let start = std::time::Instant::now();
+            state.run(&mut engine).unwrap();
+            let elapsed = start.elapsed();
+            let traffic = raw_exec_counters() - before;
+            assert_eq!(state.tenferro_products, tenferro);
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (0, 0, 1)
+            );
+            eprintln!("{tag} tenferro={tenferro} fail={fail}, 16 walkers and 2 updates: {elapsed:?}, {traffic:?}");
+            state.result(&mut engine)
+        };
+        // Warm both paths before recording the compared resident updates.
+        run(true, false).unwrap();
+        run(false, false).unwrap();
+        let public = run(true, false).unwrap();
+        let raw = run(false, false).unwrap();
+        // Same FP64 operation with different GEMM blocking. The existing
+        // direct-SR C/Julia stage tests bound the underlying solver.
+        close(tag, &public.energies, &raw.energies, 1e-12, 1e-10);
+        close(tag, &public.parameters, &raw.parameters, 1e-12, 1e-10);
+        close(
+            tag,
+            &public.parameters_imag,
+            &raw.parameters_imag,
+            1e-12,
+            1e-10,
+        );
+        let public_error = run(true, true).unwrap_err();
+        let raw_error = run(false, true).unwrap_err();
+        assert_eq!(public_error, raw_error);
+        assert!(
+            public_error.contains("SR: Cholesky solve failed"),
+            "{public_error}"
+        );
+    }
+}
