@@ -33,7 +33,7 @@ pub(super) struct CgBuffers {
     pub trace: DeviceBuffer,
     /// C 1.4.0 SR-CG info of each step (the last `zqp_SRinfo.dat` column):
     /// the iteration count, or `-(iter+1)` after a breakdown or
-    /// non-convergence of the first solve.
+    /// non-convergence of the first solve. `NO_ACTIVE` marks a skipped step.
     pub iterations: DeviceBuffer,
     /// Status of the `NSRCGFallback` solve of each step, `i32::MIN` when it did
     /// not run.
@@ -43,6 +43,8 @@ pub(super) struct CgBuffers {
 }
 
 const BLOCK: u32 = 1024;
+// cg.cu uses the same marker. iteration_limit excludes this value.
+pub(super) const NO_ACTIVE: i32 = i32::MAX;
 
 /// Enqueued iteration bound: C's `max_iter` when given, else `NPara >= nSmat`.
 pub(super) fn iteration_limit(max_iter: i64, np: usize) -> Result<usize, String> {

@@ -261,6 +261,8 @@ BackFlow と `NLanczosMode=2` の組み合わせには未対応です。常駐 C
 [CPU と CUDA の対応表](../../BACKFLOW.md#cpu-and-resident-cuda-coverage)
 に示す条件で、通常の BackFlow 最適化と PhysCal に対応します。
 
+複素一般軌道 (FSZ) と RBM の併用は Rust 独自の拡張です。C mVMC 1.5.0 ではこの組み合わせを拒否します。CPU 版 CLI は実行ごとに一度警告を出し、FSZ でも RBM の重みを計算に含めます。
+
 SpinJastrow はサイト磁化 `(n_up - n_down)` の積を使います。再開ファイルでは
 Jastrow の直後に置きます。グランドカノニカルで併用するには `NSPGaussLeg=1`
 が必要です。常駐 CUDA では粒子数固定の最適化と PhysCal で利用できます。実数・複素数の通常軌道と一般軌道に対応します。

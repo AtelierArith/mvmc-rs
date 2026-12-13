@@ -905,7 +905,9 @@ pub fn slater_elm_diff(
         false,
         &mut scratch,
         &mut timer,
-    );
+        None,
+    )
+    .expect("scalar Slater derivative requires no tensor backend");
 }
 
 pub(crate) fn spin_code(spin: Spin) -> u8 {
@@ -3957,7 +3959,9 @@ pub fn slater_elm_diff_fsz(
         data,
         &state.slater_matrix,
         &mut scratch,
-    );
+        None,
+    )
+    .expect("scalar FSZ derivative requires no tensor backend");
 }
 
 /// Accumulate the occupation-diagonal polarization observable in definition row order.

@@ -58,3 +58,35 @@ gave maximum absolute differences of 7.78e-15 for energy and 2.51e-12
 for the effective sample count. Ranks, applied term counts and particle
 histograms matched exactly. The script also runs the eight
 [extreme-range comparisons](../stabilized_range_817/README.md#mpi-comparison).
+
+## CUDA canonical chain replay (#824)
+
+`real2_log_weights.txt` supplies the pilot (0), coefficient (1) and final (2)
+log densities at all 36 balanced four-site configurations. The second field
+is the low occupation word. The test evaluator indexes these C densities
+on the GPU, independently of the 512 expected states in `state.txt`. It
+tests proposals, decisions and stream consumption. It does not validate
+amplitude evaluation, matrix construction or fitting.
+
+Use the unmodified C 1.5.0 translation unit and SHA-256 above. In a private
+source copy, replace only the returns from `coefficient_step` and
+`final_step` using the diagnostic script below. Rebuild with the same CMake
+configuration, flags and libraries as the RNG trace. Run the real2 case
+with a fresh output directory. The Linux x86_64 run used GCC 13.3, OpenBLAS
+0.3.26 and one thread. The resulting report matched `real2.dat`. The CUDA
+test used Rust 1.99.1 and an RTX 3060.
+
+```sh
+sed -f "$repo/c_toolbox/stabilized_809/weights.sed" "$original" > "$src/src/mVMC/power_lanczos_stabilized.c"
+cmake --build "$build" --target vmc.out
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$build/src/mVMC/vmc.out" namelist.def zqp_opt.dat 2> trace
+grep -E '^(guide|final) ' trace | awk '{
+  phase = NR <= 384 ? 0 : (NR <= 1536 ? 1 : 2)
+  print phase, $3, $4
+  print phase, $5, $6
+}' | LC_ALL=C sort -u | sort -n -k1,1 -k2,2 > real2_log_weights.txt
+test "$(wc -l <real2_log_weights.txt)" -eq 108
+```
+
+The pilot uses 128 warm-up transitions and 256 single transitions.
+Both measurement chains use 128 warm-up transitions and four per sample.
