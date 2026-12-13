@@ -1,11 +1,15 @@
-//! BLAS/LAPACK wrappers matching `ComplexUHF/matrixlapack.c`.
+//! Linear algebra matching `ComplexUHF/matrixlapack.c`.
 //!
 //! The C tool calls LAPACK `zheev_` (`jobz='V'`, `uplo='U'`, `lwork=4*N`) and
-//! BLAS `zgemm_`. The same routines are called here through the workspace
-//! `lapack`/`blas` crates; the provider is whatever the final link supplies
+//! BLAS `zgemm_`. Rust uses tenferro for the product and the workspace
+//! `lapack` crate for eigenpairs. The LAPACK provider is selected at link time
 //! (OpenBLAS on Linux, Accelerate or Homebrew OpenBLAS on macOS).
 
 use num_complex::Complex64;
+use tenferro_cpu::CpuEngine;
+use tenferro_tensor::{
+    DotGeneralConfig, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+};
 
 use crate::UhfError;
 
@@ -45,30 +49,30 @@ pub fn zheev_all(n: usize, a: &[Complex64]) -> Result<(Vec<f64>, Vec<Complex64>)
     Ok((w, column_major))
 }
 
-/// `cmp_MMProd`: `C = A * B` with `A` of shape `ns x ne`, `B` of shape
-/// `ne x ns` (column-major in and out), through `zgemm('N','N')`.
-pub fn zgemm_nn(ns: usize, ne: usize, a: &[Complex64], b: &[Complex64]) -> Vec<Complex64> {
-    assert_eq!(a.len(), ns * ne);
-    assert_eq!(b.len(), ne * ns);
-    let zero = Complex64::new(0.0, 0.0);
-    let mut c_col = vec![zero; ns * ns];
-    // SAFETY: leading dimensions and lengths follow the column-major layout above.
-    unsafe {
-        blas::zgemm(
-            b'N',
-            b'N',
-            ns as i32,
-            ns as i32,
-            ne as i32,
-            Complex64::new(1.0, 0.0),
-            a,
-            ns as i32,
-            b,
-            ne as i32,
-            Complex64::new(0.0, 0.0),
-            &mut c_col,
-            ns as i32,
-        );
-    }
-    c_col
+/// Compute `G = R * L` over the occupied orbital axis and write into `out`.
+/// All three buffers use column-major storage. `R` already stores the
+/// conjugated occupied eigenvectors.
+pub(crate) fn green_product(
+    engine: &mut CpuEngine,
+    rows: usize,
+    occupied: usize,
+    r: &[Complex64],
+    l: &[Complex64],
+    out: &mut [Complex64],
+) -> tenferro_tensor::Result<()> {
+    let r = TypedTensorView::from_col_major(&[rows, occupied], r)?.into_tensor_read()?;
+    let l = TypedTensorView::from_col_major(&[occupied, rows], l)?.into_tensor_read()?;
+    let out = TypedTensorViewMut::from_col_major(&[rows, rows], out)?;
+    let contract = DotGeneralConfig {
+        lhs_contracting_dims: [1].into_iter().collect(),
+        rhs_contracting_dims: [0].into_iter().collect(),
+        lhs_batch_dims: Default::default(),
+        rhs_batch_dims: Default::default(),
+    };
+    engine.dot_general_read_into(
+        r,
+        l,
+        &contract,
+        TensorWrite::from_view(TensorViewMut::C64(out)),
+    )
 }

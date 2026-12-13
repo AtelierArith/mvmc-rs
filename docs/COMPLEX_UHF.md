@@ -25,7 +25,8 @@ written, C `return -1`) and 1 for input errors.
 2. Loop `step = 0 .. IterationMax-1`: `makeham` (Transfer, CoulombIntra,
    CoulombInter, Hund, Exchange, PairHop, InterAll Hartree-Fock decoupling),
    `diag` (LAPACK `zheev('V','U')`, `lwork = 4*N`), `green`
-   (`zgemm('N','N')` of the conjugated occupied eigenvectors), `cal_energy`
+   (a serial tenferro contraction of `R_SLT` and `L_SLT`, with the conjugation
+   already stored in `R_SLT` as in C), `cal_energy`
    (energy from the un-mixed new `G`, residual
    `sqrt(sum|G_old-G|^2)/(2 Nsite^2)`, particle number, then linear mixing with
    `Mix`). Stop when `rest < 0.1^EPS` (`EPS` successive multiplications by
@@ -39,6 +40,11 @@ written, C `return -1`) and 1 for input errors.
 
 The `*_opt.dat` files are read by the Rust optimizer through the
 `InOrbital` namelist key, as in `samples/tutorial_1.3/run_uhf.sh`.
+
+Each run reuses its tenferro engine and both Green buffers. The contraction may
+sum over occupied orbitals in a different order from C's `zgemm`. The complex
+Green function, per-step energy and residual, and convergence step are checked
+against the existing independent C fixtures.
 
 ## Large normal Slater matrices and initialization retries (#526)
 
