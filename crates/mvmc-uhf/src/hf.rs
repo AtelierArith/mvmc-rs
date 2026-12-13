@@ -229,11 +229,15 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
     }
 }
 
-/// `diag()`: diagonalise `Ham` (upper triangle) with `zheev` and store the
+/// `diag()`: diagonalise `Ham` (upper triangle) and store the
 /// occupied eigenvectors as `R_SLT = U^*` and `L_SLT = U^T`.
-pub fn diag(def: &UhfDefinition, state: &mut HfState) -> Result<(), UhfError> {
+pub fn diag(
+    def: &UhfDefinition,
+    state: &mut HfState,
+    engine: &mut CpuEngine,
+) -> Result<(), UhfError> {
     let n2 = state.n2;
-    let (values, vectors) = linalg::zheev_all(n2, &state.ham)?;
+    let (values, vectors) = linalg::eigh_upper(engine, n2, &state.ham)?;
     state.eigen_values.copy_from_slice(&values);
     for k in 0..def.nsize {
         for l in 0..n2 {

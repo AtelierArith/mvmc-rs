@@ -1,52 +1,49 @@
 //! Linear algebra matching `ComplexUHF/matrixlapack.c`.
 //!
-//! The C tool calls LAPACK `zheev_` (`jobz='V'`, `uplo='U'`, `lwork=4*N`) and
-//! BLAS `zgemm_`. Rust uses tenferro for the product and the workspace
-//! `lapack` crate for eigenpairs. The LAPACK provider is selected at link time
-//! (OpenBLAS on Linux, Accelerate or Homebrew OpenBLAS on macOS).
+//! tenferro uses column-major Hermitian eigendecomposition and contraction.
 
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
+use tenferro_linalg::{EighOptions, LinalgOps, Uplo};
 use tenferro_tensor::{
     DotGeneralConfig, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::UhfError;
 
-/// `ZHEEVall`: all eigenpairs of the Hermitian matrix whose upper triangle is
-/// given by the column-major `a` (`a[i + n*j] = A[i][j]`).
-///
-/// Returns ascending eigenvalues and column-major eigenvectors.
-/// `vectors[l + n*k]` is component `l` of eigenvector `k` (the C `vec[k][l]`).
-/// A non-zero LAPACK `info` is an error (C silently keeps stale zeros).
-pub fn zheev_all(n: usize, a: &[Complex64]) -> Result<(Vec<f64>, Vec<Complex64>), UhfError> {
-    assert_eq!(a.len(), n * n);
-    let n_i = n as i32;
-    let lwork = 4 * n_i;
-    let mut column_major = a.to_vec();
-    let mut w = vec![0.0_f64; n];
-    let mut work = vec![Complex64::new(0.0, 0.0); lwork as usize];
-    let mut rwork = vec![0.0_f64; lwork as usize];
-    let mut info = 0_i32;
-    // SAFETY: all buffers are sized as LAPACK requires (n*n, n, 4n, 4n >= 3n-2).
-    unsafe {
-        lapack::zheev(
-            b'V',
-            b'U',
-            n_i,
-            &mut column_major,
-            n_i,
-            &mut w,
-            &mut work,
-            lwork,
-            &mut rwork,
-            &mut info,
-        );
+/// C `ZHEEVall` uses the upper triangle and returns ascending eigenvalues.
+/// The columns of the returned vector matrix use the provider's raw gauge.
+pub fn eigh_upper(
+    engine: &mut CpuEngine,
+    n: usize,
+    a: &[Complex64],
+) -> Result<(Vec<f64>, Vec<Complex64>), UhfError> {
+    let matrix = TypedTensorView::from_col_major(&[n, n], a).map_err(UhfError::Eigensolve)?;
+    for col in 0..n {
+        let column = &a[col * n..][..=col];
+        // Hermitian eigensolvers ignore the imaginary part of the diagonal.
+        if !column[col].re.is_finite() || column[..col].iter().any(|z| !z.is_finite()) {
+            return Err(UhfError::Eigensolve(
+                tenferro_tensor::Error::invalid_argument(
+                    "eigh_upper",
+                    "a",
+                    "nonfinite entry in the authoritative triangle",
+                ),
+            ));
+        }
     }
-    if info != 0 {
-        return Err(UhfError::Lapack(format!("zheev returned info={info}")));
-    }
-    Ok((w, column_major))
+    let result = matrix
+        .eigh_with(&EighOptions::default().uplo(Uplo::Upper), engine)
+        .map_err(UhfError::Eigensolve)?;
+    let values = result
+        .values
+        .into_host_vec()
+        .map_err(|failure| UhfError::Eigensolve(failure.into_parts().1))?;
+    let vectors = result
+        .vectors
+        .into_host_vec()
+        .map_err(|failure| UhfError::Eigensolve(failure.into_parts().1))?;
+    Ok((values, vectors))
 }
 
 /// Compute `G = R * L` over the occupied orbital axis and write into `out`.
@@ -75,4 +72,56 @@ pub(crate) fn green_product(
         &contract,
         TensorWrite::from_view(TensorViewMut::C64(out)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upper_hermitian_eigensolve_preserves_singular_eigenspace() {
+        // H = uu† for u = (1, i, 0). The singular, degenerate eigenspace
+        // has projector I - H/2 regardless of the provider's eigenvector phases.
+        let h = [
+            Complex64::ONE,
+            Complex64::I,
+            Complex64::ZERO,
+            -Complex64::I,
+            Complex64::ONE,
+            Complex64::ZERO,
+            Complex64::ZERO,
+            Complex64::ZERO,
+            Complex64::ZERO,
+        ];
+        let mut upper = h;
+        for at in [1, 2, 5] {
+            upper[at] = Complex64::new(f64::NAN, f64::NAN);
+        }
+        let mut engine = CpuEngine::serial();
+        let (values, vectors) = eigh_upper(&mut engine, 3, &upper).unwrap();
+        // The entries and eigenvalues have scale <= 2, and the nonzero
+        // eigenvalue is separated from the repeated zero by a gap of 2.
+        let atol = 64.0 * f64::EPSILON;
+        for (actual, expected) in values.into_iter().zip([0.0, 0.0, 2.0]) {
+            assert!((actual - expected).abs() < atol);
+        }
+        for col in 0..3 {
+            for row in 0..3 {
+                let projector: Complex64 = (0..2)
+                    .map(|k| vectors[row + 3 * k] * vectors[col + 3 * k].conj())
+                    .sum();
+                let expected = Complex64::new(f64::from(row == col), 0.0) - h[row + 3 * col] / 2.0;
+                assert!((projector - expected).norm() < atol);
+            }
+        }
+        assert!(matches!(
+            eigh_upper(&mut engine, 3, &upper[..8]),
+            Err(UhfError::Eigensolve(_))
+        ));
+        upper[3].im = f64::INFINITY;
+        assert!(matches!(
+            eigh_upper(&mut engine, 3, &upper),
+            Err(UhfError::Eigensolve(_))
+        ));
+    }
 }
