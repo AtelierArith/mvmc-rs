@@ -52,6 +52,15 @@ phases returned by the tenferro CPU backend. The occupied-space Green function
 and the orbital projector comparisons account for phase and basis freedom within
 a wholly occupied degenerate eigenspace. Solver errors are returned with their provider source.
 
+On a Linux x86_64 Xeon E5-2699 v3 with Rust 1.99.1 and OpenBLAS, a single-CPU
+run of 20 Hartree–Fock iterations took 0.48 s with LAPACK and 0.34 s with
+tenferro at 64 sites. At 128 sites it took 3.26 s and 1.65 s respectively.
+These are median process CPU times from three interleaved runs of each
+`test-fast` binary after warmup, using half-filled periodic Hubbard rings with
+directed hoppings `1 ± 0.125i`, on-site coupling 4, mixing 0.5 and seed 1.
+Both builds produced the same final energy and particle number at output
+precision for these inputs.
+
 ## Large normal Slater matrices and initialization retries (#526)
 
 Normal sampling validates each initial electron placement using the complex
