@@ -137,7 +137,7 @@ fn general_gc_replay_preserves_xorwow_and_particle_moments() {
             assert_eq!(raw_exec_counters(), before);
             let current = download::<i32>(exec, random.current())?;
             assert_eq!(current, download::<i32>(exec, replay.current())?);
-            for row in current.chunks_exact(STRIDE) {
+            for row in current.as_chunks::<STRIDE>().0 {
                 let n = row[0];
                 assert!((0..=ORBITALS as i32).contains(&n) && n % 2 == 0);
                 assert_eq!(n, row[1 + ORBITALS..].iter().sum());
