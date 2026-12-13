@@ -49,6 +49,7 @@ fn window_green_layout_preserves_operator_order_and_complex_components() {
         n_energy: 0,
         n_one: 1,
         n_two: 2,
+        n_body: 0,
         n_ex: 1,
     };
     let g = GreenWindow::from_flat(&[1., 11., 2., 12., 3., 13., 4., 14.], &ops, 2);
@@ -239,6 +240,8 @@ fn check_windows(input: PathBuf) {
         / n;
     assert!((second - result.energy_second_moment).abs() <= 8. * n * f64::EPSILON * second.max(1.));
     let overall = GreenWindow {
+        green_n_body: result.green_n_body.clone(),
+        green_n_body_imag: result.green_n_body_imag.clone(),
         green_one: result.green_one.clone(),
         green_two: result.green_two.clone(),
         green_two_ex: result.green_two_ex.clone(),

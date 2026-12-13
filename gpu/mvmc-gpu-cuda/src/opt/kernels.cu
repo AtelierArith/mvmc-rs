@@ -403,7 +403,8 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
   if(index>=terms*batch || *error) return;
   int t=index%terms,w=index/terms,n=2*ne,n2=2*ns;
   if(!opt_all_valid(valid,w,nq)) return;
-  const int* op=ops+(size_t)7*t; const int* map=lookup+w*n2; const int* e=cfg+w*n;
+  const int* op=ops+(size_t)7*t;
+  if (op[6]<0) return; const int* map=lookup+w*n2; const int* e=cfg+w*n;
   // FSZ slots hold rs: no spin offset (split = n).
   const int split=fsz?n:ne;
   int a,k,da,dk;
@@ -452,9 +453,11 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
     const double* weights,const int* valid,double* fac,
     int ns,int ne,int nq,int ng,int nj,int terms,int batch,const int* error,
     const int* dh,int n2dh,int n4dh,const int* rbm,const double* rbmw,const double* theta,int nh,
-    int fsz,int projected_path) {
+    int fsz,int projected_path, int has_nbody) {
   int w=blockIdx.x,tid=threadIdx.x,n=2*ne,n2=2*ns,split=fsz?n:ne;
-  if(w>=batch || *error || opt_all_valid(valid,w,nq)) return;
+  if (w>=batch || *error) return;
+  const bool fast=opt_all_valid(valid,w,nq);
+  if (fast && !has_nbody) return;
   extern __shared__ char fallback_mem[];
   int* rs=reinterpret_cast<int*>(fallback_mem);
   double* vec=reinterpret_cast<double*>(rs+((n+1)&~1));
@@ -464,27 +467,43 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
   const int* map=lookup+w*n2; const int* e=cfg+w*n;
   for(int t=0;t<terms;++t) {
     const int* op=ops+(size_t)7*t;
-    if(!tid) {
-      int a,k,da,dk;
-      s_resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_path);
-      s_a=a;s_k=k;s_da=da;s_dk=dk;s_ip=0;
-    }
-    __syncthreads();
-    const int resolved=s_resolved;
-    if(resolved) {
-      if(!tid) values[(size_t)w*terms+t]=resolved>0?1:0;
+    if (fast && op[6]>=0) continue;
+    if (op[6]<0) {
+      if (!tid) {
+        s_ip=0;
+        s_resolved=opt_nbody(op,ops+7*(size_t)terms,rs,e,n,split,occ+w*n2,
+            ns,ng,nj,gutz,jast,params,s_delta,
+            projected_path,dh,n2dh,n4dh,rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh) ? 0 : -1;
+      }
       __syncthreads();
-      continue;
+      if (s_resolved) {
+        if (!tid) values[(size_t)w*terms+t]=0;
+        __syncthreads();
+        continue;
+      }
+    } else {
+      if(!tid) {
+        int a,k,da,dk;
+        s_resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_path);
+        s_a=a;s_k=k;s_da=da;s_dk=dk;s_ip=0;
+      }
+      __syncthreads();
+      const int resolved=s_resolved;
+      if(resolved) {
+        if(!tid) values[(size_t)w*terms+t]=resolved>0?1:0;
+        __syncthreads();
+        continue;
+      }
+      if(tid<32) {
+        double d=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid)
+            :opt_delta(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid,dh,n2dh,n4dh,
+            rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh);
+        if(!tid) s_delta=d;
+      }
+      for(int i=tid;i<n;i+=blockDim.x)
+        rs[i]=opt_site(e,i,s_a,s_k,s_da,s_dk)+(i>=split?ns:0);
+      __syncthreads();
     }
-    if(tid<32) {
-      double d=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid)
-          :opt_delta(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid,dh,n2dh,n4dh,
-          rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh);
-      if(!tid) s_delta=d;
-    }
-    for(int i=tid;i<n;i+=blockDim.x)
-      rs[i]=opt_site(e,i,s_a,s_k,s_da,s_dk)+(i>=split?ns:0);
-    __syncthreads();
     for(int q=0;q<nq;++q) {
       resident_gather(A,rs,n,-1,-1,slater,q,n2);
       const double p=resident_block_pfaffian(A,n,vec,vec+n);

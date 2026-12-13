@@ -75,9 +75,11 @@ pub struct EnergyWindow {
 pub struct GreenWindow {
     pub green_one: Vec<f64>,
     pub green_two: Vec<f64>,
+    pub green_n_body: Vec<f64>,
     pub green_two_ex: Vec<f64>,
     pub green_one_imag: Vec<f64>,
     pub green_two_imag: Vec<f64>,
+    pub green_n_body_imag: Vec<f64>,
     pub green_two_ex_imag: Vec<f64>,
 }
 
@@ -85,6 +87,7 @@ impl GreenWindow {
     fn from_flat(values: &[f64], ops: &Operators, lanes: usize) -> Self {
         let one = ops.n_one * lanes;
         let two = one + ops.n_two * lanes;
+        let body = two + ops.n_body * lanes;
         let re = |s: &[f64]| s.chunks_exact(lanes).map(|x| x[0]).collect();
         let im = |s: &[f64]| {
             s.chunks_exact(lanes)
@@ -94,10 +97,12 @@ impl GreenWindow {
         Self {
             green_one: re(&values[..one]),
             green_two: re(&values[one..two]),
-            green_two_ex: re(&values[two..]),
+            green_n_body: re(&values[two..body]),
+            green_two_ex: re(&values[body..]),
             green_one_imag: im(&values[..one]),
             green_two_imag: im(&values[one..two]),
-            green_two_ex_imag: im(&values[two..]),
+            green_n_body_imag: im(&values[two..body]),
+            green_two_ex_imag: im(&values[body..]),
         }
     }
 }
@@ -111,10 +116,12 @@ pub struct PhysCalResult {
     pub energy: f64,
     pub green_one: Vec<f64>,
     pub green_two: Vec<f64>,
+    pub green_n_body: Vec<f64>,
     pub green_two_ex: Vec<f64>,
     pub energy_imag: f64,
     pub green_one_imag: Vec<f64>,
     pub green_two_imag: Vec<f64>,
+    pub green_n_body_imag: Vec<f64>,
     pub green_two_ex_imag: Vec<f64>,
     pub seed: u64,
     pub walkers: usize,
@@ -171,6 +178,7 @@ struct Operators {
     n_energy: usize,
     n_one: usize,
     n_two: usize,
+    n_body: usize,
     n_ex: usize,
 }
 
@@ -243,7 +251,15 @@ impl Operators {
             add(one, "TwoBodyGEx")?;
             add(two, "TwoBodyGEx")?;
         }
+        let mut payload = model.nbody.clone();
+        let ex = ops.split_off(ops.len() - 14 * data.green_two_ex_terms.len());
+        for factors in &data.n_body_g {
+            super::model::append_nbody(&mut ops, &mut payload, model.ns, factors)?;
+        }
+        ops.extend(ex);
+        ops.extend(payload);
         Ok(Self {
+            n_body: data.n_body_g.len(),
             ops,
             n_energy: model.energies.len() / model.lanes(),
             n_one: data.green_one_terms.len(),
@@ -253,11 +269,11 @@ impl Operators {
     }
 
     fn terms(&self) -> usize {
-        self.ops.len() / 7
+        self.n_energy + self.n_one + self.n_two + self.n_body + 2 * self.n_ex
     }
 
     fn rows(&self) -> usize {
-        1 + self.n_one + self.n_two + self.n_ex
+        1 + self.n_one + self.n_two + self.n_body + self.n_ex
     }
 }
 
@@ -405,7 +421,7 @@ impl Measurement {
                     p(&self.values)?,
                     p(&b.energies)?,
                     i(self.operators.n_energy),
-                    i(self.operators.n_one + self.operators.n_two),
+                    i(self.operators.n_one + self.operators.n_two + self.operators.n_body),
                     i(self.operators.n_ex),
                     i(terms),
                     i(w),
@@ -480,7 +496,9 @@ impl Measurement {
             let mean_len = self.operators.rows() * lanes;
             let (ordinary, twist) = output.split_at_mut(self.twist_offset);
             let twist = twist
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| Complex64::new(pair[0], pair[1]) / state.steps as f64)
                 .collect();
             let (means, windows) = ordinary.split_at_mut(mean_len);
@@ -524,6 +542,8 @@ impl Measurement {
                 energy_imag: if lanes == 2 { means[1] } else { 0. },
                 green_one: greens.green_one,
                 green_two: greens.green_two,
+                green_n_body: greens.green_n_body,
+                green_n_body_imag: greens.green_n_body_imag,
                 green_two_ex: greens.green_two_ex,
                 green_one_imag: greens.green_one_imag,
                 green_two_imag: greens.green_two_imag,

@@ -33,14 +33,13 @@ fn resident_backflow_rejects_unimplemented_combinations() {
     let mut reweighted = model.data.clone();
     reweighted.modpara.reweight = 1;
     assert!(Model::from_data(reweighted, model.seed).is_ok());
-    let error = Model::prepare_physcal(
+    let nbody = Model::prepare_physcal(
         &base.join("namelist_nbody_complex.def"),
         &config,
         Some(&base.join("complex.dat")),
     )
-    .err()
-    .expect("accepted resident N-body input");
-    assert!(error.contains("NBody"), "{error}");
+    .unwrap();
+    assert!(!nbody.nbody.is_empty());
 }
 
 #[test]

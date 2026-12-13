@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
-green_one.dat, green_two.dat, green_two_ex.dat, sampling.txt, and twist.dat when requested.
+green_one.dat, green_two.dat, green_two_ex.dat, optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -63,6 +63,13 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
         }
         file.flush()?;
     }
+    if !result.green_n_body.is_empty() {
+        let mut file = BufWriter::new(File::create(output.join("green_n_body.dat"))?);
+        for (re, im) in result.green_n_body.iter().zip(&result.green_n_body_imag) {
+            writeln!(file, "{re:.17e} {im:.17e}")?;
+        }
+        file.flush()?;
+    }
     if !result.twist.is_empty() {
         let mut file = BufWriter::new(File::create(output.join("twist.dat"))?);
         for value in &result.twist {
@@ -84,11 +91,12 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
     }
     file.flush()?;
     if let Some(windows) = &result.green_windows {
-        for kind in 0..3 {
+        for kind in 0..(3 + usize::from(!result.green_n_body.is_empty())) {
             let name = [
                 "green_one_windows.dat",
                 "green_two_windows.dat",
                 "green_two_ex_windows.dat",
+                "green_n_body_windows.dat",
             ][kind];
             let mut file = BufWriter::new(File::create(output.join(name))?);
             writeln!(file, "# window operator real imaginary")?;
@@ -97,6 +105,7 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
                     (&g.green_one, &g.green_one_imag),
                     (&g.green_two, &g.green_two_imag),
                     (&g.green_two_ex, &g.green_two_ex_imag),
+                    (&g.green_n_body, &g.green_n_body_imag),
                 ][kind];
                 for (row, (&re, &im)) in re.iter().zip(im).enumerate() {
                     writeln!(file, "{window} {row} {re:.17e} {im:.17e}")?;
@@ -132,6 +141,8 @@ mod tests {
             energy_second_moment: 2.5,
             green_one: vec![0.3],
             green_two: vec![],
+            green_n_body: vec![],
+            green_n_body_imag: vec![],
             green_two_ex: vec![],
             green_one_imag: vec![0.],
             green_two_imag: vec![],
