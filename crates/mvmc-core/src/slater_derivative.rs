@@ -1,8 +1,11 @@
 //! Slater-parameter derivative scratch and QP-weighted reductions.
 
+use crate::tenferro_engine::{SerialEngine, StageError};
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
-use tenferro_tensor::TypedTensor;
+use tenferro_tensor::{
+    DotGeneralConfig, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
+};
 
 use crate::c_timer::CTimer;
 use crate::state::SlaterMatrixData;
@@ -122,12 +125,13 @@ impl SlaterDerivativeScratch {
 
     pub(crate) fn reduce_qp_weighted_julia_into(
         &mut self,
+        engine: Option<&mut SerialEngine>,
         weights: &[Complex64],
         ip: Complex64,
         sr_opt_o: &mut [Complex64],
-    ) {
+    ) -> Result<(), StageError> {
         if self.n_slater == 0 || self.n_qp_full == 0 || ip.norm() == 0.0 {
-            return;
+            return Ok(());
         }
         assert!(
             sr_opt_o.len() >= 2 * self.n_slater,
@@ -141,15 +145,39 @@ impl SlaterDerivativeScratch {
             .unwrap()
             .host_data_mut()
             .unwrap();
-        // Julia _store_slater_sr_opt_o_fast! folds QP terms in order. A GEMM
-        // contraction can reassociate/fuse this sum; a single ulp then changes
-        // the truncated CG solution. Keep tensor storage and fold explicitly.
-        for (orbidx, value) in weighted.iter_mut().enumerate() {
-            let mut acc = Complex64::new(0.0, 0.0);
-            for (qpidx, &weight) in weights.iter().enumerate() {
-                acc += weight * buffer[qpidx * self.n_slater + orbidx];
+        if let Some(engine) = engine {
+            // C SlaterElmDiff uses the QP phase directly, without conjugation.
+            // Keep the ordered orbital scatter and write into reusable scratch.
+            engine.exec(|e| {
+                let a = TypedTensorView::from_col_major(&[self.n_slater, self.n_qp_full], buffer)?
+                    .into_tensor_read()?;
+                let w = TypedTensorView::from_col_major(&[self.n_qp_full], weights)?
+                    .into_tensor_read()?;
+                let out = TypedTensorViewMut::from_col_major(&[self.n_slater], weighted)?;
+                let config = DotGeneralConfig {
+                    lhs_contracting_dims: [1].into_iter().collect(),
+                    rhs_contracting_dims: [0].into_iter().collect(),
+                    lhs_batch_dims: Default::default(),
+                    rhs_batch_dims: Default::default(),
+                };
+                e.dot_general_read_into(
+                    a,
+                    w,
+                    &config,
+                    TensorWrite::from_view(TensorViewMut::C64(out)),
+                )
+            })?;
+        } else {
+            // Julia _store_slater_sr_opt_o_fast! folds QP terms in order. A GEMM
+            // contraction can reassociate/fuse this sum; a single ulp then changes
+            // the truncated CG solution. Keep tensor storage and fold explicitly.
+            for (orbidx, value) in weighted.iter_mut().enumerate() {
+                let mut acc = Complex64::new(0.0, 0.0);
+                for (qpidx, &weight) in weights.iter().enumerate() {
+                    acc += weight * buffer[qpidx * self.n_slater + orbidx];
+                }
+                *value = acc;
             }
-            *value = acc;
         }
         let weighted_data = self
             .weighted_orbital
@@ -163,6 +191,7 @@ impl SlaterDerivativeScratch {
             sr_opt_o[2 * orbidx] = acc;
             sr_opt_o[2 * orbidx + 1] = acc * Complex64::new(0.0, 1.0);
         }
+        Ok(())
     }
 }
 
@@ -295,23 +324,24 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
     use_real: bool,
     scratch: &mut SlaterDerivativeScratch,
     timer: &mut CTimer<TIMED>,
-) {
+    engine: Option<&mut SerialEngine>,
+) -> Result<(), StageError> {
     let n_site = data.modpara.nsite.max(0) as usize;
     let n_elec = data.modpara.nelec.max(0) as usize;
     let n_size = 2 * n_elec;
     if n_site == 0 || n_elec == 0 || ip.norm() == 0.0 {
-        return;
+        return Ok(());
     }
     let weights = match data.qp_weights.as_ref() {
         Some(weights) => weights,
-        None => return,
+        None => return Ok(()),
     };
     let n_qp_full = weights.qp_full_weight.len().min(slater_matrix.pf_m.len());
     let n_sp_gauss_leg = data.modpara.nsp_gauss_leg.max(1) as usize;
     let n_mp_trans = data.modpara.nmp_trans.unsigned_abs() as usize;
     let n_slater = mvmc_expert_parsers::utils::parameter_init::n_slater(data);
     if n_qp_full == 0 || n_slater == 0 || sr_opt_o.len() < 2 * n_slater {
-        return;
+        return Ok(());
     }
 
     let diag = timer.diagnostics.slater;
@@ -352,7 +382,7 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
         timer.start_diag(934, diag);
         scratch.reduce_qp_weighted_real_into(&weights.qp_full_weight[..n_qp_full], ip, sr_opt_o);
         timer.stop_diag(934, diag);
-        return;
+        return Ok(());
     }
     for qpidx in 0..n_qp_full {
         let trans_idx = qpidx / n_sp_gauss_leg;
@@ -423,8 +453,14 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
 
     timer.stop_diag(933, diag);
     timer.start_diag(934, diag);
-    scratch.reduce_qp_weighted_julia_into(&weights.qp_full_weight[..n_qp_full], ip, sr_opt_o);
+    scratch.reduce_qp_weighted_julia_into(
+        engine,
+        &weights.qp_full_weight[..n_qp_full],
+        ip,
+        sr_opt_o,
+    )?;
     timer.stop_diag(934, diag);
+    Ok(())
 }
 
 /// Whether the real main calculation can run the Slater derivative on the real inverse
@@ -731,7 +767,9 @@ mod tests {
                 use_real,
                 &mut scratch,
                 &mut timer,
-            );
+                None,
+            )
+            .unwrap();
         }
         assert!(complex_out.iter().any(|z| z.re != 0.0));
         for (k, (a, b)) in complex_out.iter().zip(&real_out).enumerate() {
@@ -778,7 +816,14 @@ mod tests {
         let ip = Complex64::new(2.0, 0.0);
         let mut sr_opt_o = vec![Complex64::new(0.0, 0.0); 4];
 
-        scratch.reduce_qp_weighted_julia_into(&weights, ip, &mut sr_opt_o);
+        scratch
+            .reduce_qp_weighted_julia_into(
+                Some(&mut SerialEngine::new()),
+                &weights,
+                ip,
+                &mut sr_opt_o,
+            )
+            .unwrap();
 
         let mut expected = [Complex64::new(0.0, 0.0); 4];
         for o in 0..2 {
