@@ -1084,6 +1084,8 @@ pub struct PhysicalQuantities {
     pub phys_cis_ajs_ckt_alt_dc: Vec<Complex64>,
     /// NBodyG averages in Expert input order.
     pub phys_n_body_g: Vec<Complex64>,
+    /// Complex polarization averages in Twist index order.
+    pub phys_twist: Vec<Complex64>,
     /// Support-audit rows of this rank's samples for the current bin, indexed by sample
     /// (develop `PowerLanczosSupportSampleData`, `NVMCSample` rows, #743). A sample that
     /// is not measured keeps a zero row, which the audit does not count.
@@ -1168,6 +1170,7 @@ impl PhysicalQuantities {
             phys_cis_ajs_ckt_alt: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt],
             local_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             phys_n_body_g: Vec::new(),
+            phys_twist: Vec::new(),
             phys_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             lanczos_support: Vec::new(),
             fsz_lanczos: FszLanczos::default(),

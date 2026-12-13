@@ -313,6 +313,9 @@ impl Model {
         seed: u64,
         derivatives: bool,
     ) -> Result<Self, String> {
+        if !data.twist.is_empty() {
+            return Err("resident GPU does not support Twist".into());
+        }
         if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
             return Err("resident GPU does not support NBodyG or NBodyInterAll".into());
         }

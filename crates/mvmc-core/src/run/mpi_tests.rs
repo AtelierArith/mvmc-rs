@@ -40,7 +40,17 @@ fn sample_parallel_reduction_sums_energy_and_sr_buffers() {
     state.energy.wc = Complex64::new(3.0, 0.0);
     state.sr_opt.sr_opt_oo[0] = Complex64::new(4.0, -1.0);
     state.sr_opt.sr_opt_ho[0] = Complex64::new(-2.0, 0.5);
-    reduce_accumulators(&mut state, &ScalingReducer { world: 2, rank: 1 }, true);
+    let mut physical = crate::state::PhysicalQuantities::zeros(0, 0, 0);
+    let twist = Complex64::new(0.5, -0.25);
+    physical.phys_twist.push(twist);
+    state.phys_quantities = Some(physical);
+    let reducer = ScalingReducer { world: 2, rank: 1 };
+    reduce_accumulators(&mut state, &reducer, true);
+    let reduced = state.phys_quantities.as_ref().unwrap().phys_twist[0];
+    assert!((reduced - 2.0 * twist).norm() <= f64::EPSILON);
+    average_physcal_rank_contributions(&mut state, &reducer);
+    let normalized = state.phys_quantities.as_ref().unwrap().phys_twist[0];
+    assert!((normalized - twist).norm() <= f64::EPSILON);
     assert_eq!(state.energy.wc, Complex64::new(6.0, 0.0));
     assert_eq!(state.sr_opt.sr_opt_oo[0], Complex64::new(8.0, -2.0));
     assert_eq!(state.sr_opt.sr_opt_ho[0], Complex64::new(-4.0, 1.0));

@@ -974,6 +974,10 @@ pub struct ExpertModeData {
     pub transfer_terms: Vec<TransferTerm>,
     /// Independent operator for the first stabilized Lanczos step.
     pub ls_transfer_terms: Vec<TransferTerm>,
+    /// Optional lattice coordinate table.
+    pub lattice: Option<crate::LatticeDefinition>,
+    /// Twist operators in index order, each with rows in file order.
+    pub twist: Vec<Vec<crate::TwistTerm>>,
     /// Ordered CACA terms of the independent Lanczos operator.
     pub ls_inter_all_terms: Vec<InterAllTerm>,
     /// On-site Coulomb terms.
@@ -1150,6 +1154,8 @@ impl Default for ExpertModeData {
             input_errors: Default::default(),
             transfer_terms: Default::default(),
             ls_transfer_terms: Vec::new(),
+            lattice: None,
+            twist: Vec::new(),
             ls_inter_all_terms: Vec::new(),
             coulomb_intra_terms: Default::default(),
             coulomb_inter_terms: Default::default(),

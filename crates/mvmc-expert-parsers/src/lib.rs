@@ -14,6 +14,8 @@
 
 pub mod constants;
 pub mod definition;
+mod lattice_twist;
+pub use lattice_twist::{LatticeDefinition, TwistTerm};
 pub mod orbital_flags;
 pub mod orbital_mode;
 pub mod parsers;
@@ -189,6 +191,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     | "TwoBodyG"
                     | "TwoBodyGEx"
                     | "NBodyG"
+                    | "Lattice"
+                    | "Twist"
                     | "NBodyInterAll"
                     | "AnomalousTerm"
                     | "AnomalousG"
@@ -456,6 +460,8 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "TwoBodyG",
     "TwoBodyGEx",
     "NBodyG",
+    "Lattice",
+    "Twist",
     "InterAll",
     "NBodyInterAll",
     "OptTrans",
@@ -582,6 +588,24 @@ fn parse_file_by_type(
             let definition = locspin::parse_locspin_definition(path, data.modpara.nsite)?;
             data.modpara.nlocspin = definition.nlocal_spin;
             data.locspin_terms = definition.terms;
+        }
+        "Lattice" => {
+            data.lattice = Some(lattice_twist::parse_lattice(
+                &read_def_file(path)?,
+                data.modpara.nsite.max(0) as usize,
+            )?);
+        }
+        "Twist" => {
+            data.twist = lattice_twist::parse_twist(
+                &read_def_file(path)?,
+                data.modpara.nsite.max(0) as usize,
+            )?;
+            if !data.twist.is_empty() && data.lattice.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Twist requires a Lattice definition",
+                ));
+            }
         }
         "LsTrans" => {
             data.ls_transfer_terms =
