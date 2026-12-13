@@ -214,9 +214,9 @@ fn noise(
             let (i, j): (usize, usize) = (w[0].parse().unwrap(), w[1].parse().unwrap());
             let value = Complex64::new(w[2].parse().unwrap(), w[3].parse().unwrap());
             let (row, col) = (i, j + shift);
-            let idx = def.orbital_idx[row * n2 + col];
+            let idx = def.orbital_idx[row + n2 * col];
             if idx != -1 {
-                let sign = f64::from(def.orbital_sgn[row * n2 + col]);
+                let sign = f64::from(def.orbital_sgn[row + n2 * col]);
                 sums[idx as usize] += value * sign;
                 counts[idx as usize] += 1.0;
             }

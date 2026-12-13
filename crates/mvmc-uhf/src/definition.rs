@@ -173,9 +173,9 @@ pub struct UhfDefinition {
     pub n_orbital_p: usize,
     /// `NOrbitalIdx`.
     pub n_orbital_idx: usize,
-    /// `OrbitalIdx[2*Nsite][2*Nsite]` row-major (`-1` = not output).
+    /// `OrbitalIdx[2*Nsite][2*Nsite]` column-major (`-1` = not output).
     pub orbital_idx: Vec<i32>,
-    /// `OrbitalSgn[2*Nsite][2*Nsite]` row-major.
+    /// `OrbitalSgn[2*Nsite][2*Nsite]` column-major.
     pub orbital_sgn: Vec<i32>,
 }
 
@@ -680,8 +680,8 @@ fn read_idx_para(
         let limit = if orbital_general { two_n } else { nsite };
         for i in 0..limit {
             for j in 0..limit {
-                def.orbital_idx[i * two_n + j] = -1;
-                def.orbital_sgn[i * two_n + j] = 0;
+                def.orbital_idx[i + two_n * j] = -1;
+                def.orbital_sgn[i + two_n * j] = 0;
             }
         }
     }
@@ -885,12 +885,12 @@ fn read_orbital_ap(
         }
         check_orbital_index(name, orbital, def.n_orbital_ap.min(def.n_orbital_idx))?;
         let (i, j) = (i as usize, j as usize);
-        def.orbital_idx[i * two_n + (j + nsite)] = orbital;
-        def.orbital_sgn[i * two_n + (j + nsite)] = sign;
+        def.orbital_idx[i + two_n * (j + nsite)] = orbital;
+        def.orbital_sgn[i + two_n * (j + nsite)] = sign;
         if general {
             // Note F_IJ = -F_JI
-            def.orbital_idx[(j + nsite) * two_n + i] = orbital;
-            def.orbital_sgn[(j + nsite) * two_n + i] = -sign;
+            def.orbital_idx[j + nsite + two_n * i] = orbital;
+            def.orbital_sgn[j + nsite + two_n * i] = -sign;
         }
         idx += 1;
         if idx == nsite * nsite {
@@ -933,10 +933,10 @@ fn read_orbital_parallel(
                 )));
             }
             let fij = fij as i32;
-            def.orbital_idx[all_i * two_n + all_j] = fij;
-            def.orbital_sgn[all_i * two_n + all_j] = sign;
-            def.orbital_idx[all_j * two_n + all_i] = fij;
-            def.orbital_sgn[all_j * two_n + all_i] = -sign;
+            def.orbital_idx[all_i + two_n * all_j] = fij;
+            def.orbital_sgn[all_i + two_n * all_j] = sign;
+            def.orbital_idx[all_j + two_n * all_i] = fij;
+            def.orbital_sgn[all_j + two_n * all_i] = -sign;
         }
         if idx == nsite * (nsite - 1) {
             break;
@@ -964,8 +964,8 @@ fn read_orbital_general(
         let row = spin_site(values[0], values[1], nsite, name)?;
         let col = spin_site(values[2], values[3], nsite, name)?;
         check_orbital_index(name, values[4], def.n_orbital_idx)?;
-        def.orbital_idx[row * two_n + col] = values[4];
-        def.orbital_sgn[row * two_n + col] = sign;
+        def.orbital_idx[row + two_n * col] = values[4];
+        def.orbital_sgn[row + two_n * col] = sign;
         idx += 1;
         if idx == nsite * (2 * nsite - 1) {
             break;
