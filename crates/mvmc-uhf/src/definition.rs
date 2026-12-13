@@ -1056,9 +1056,7 @@ fn read_orbital_general(
         let sign = if values.len() == 5 { 1 } else { values[5] };
         let row = spin_site(values[0], values[1], nsite, name)?;
         let col = spin_site(values[2], values[3], nsite, name)?;
-        if values[4] != -1 {
-            check_orbital_index(name, values[4], def.n_orbital_idx)?;
-        }
+        check_orbital_index(name, values[4], def.n_orbital_idx)?;
         def.orbital_idx[row * two_n + col] = values[4];
         def.orbital_sgn[row * two_n + col] = sign;
         idx += 1;

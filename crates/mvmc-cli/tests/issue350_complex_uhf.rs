@@ -63,17 +63,20 @@ fn result_values(text: &str) -> (f64, f64) {
 }
 
 #[test]
-fn uhf_enforces_antiparallel_and_parallel_orbital_index_ranges() {
-    // The C fixture declares 6 AP coefficients and 5 parallel coefficients.
-    // Exercise the lower and upper boundaries before spin and block offsets.
-    for (file, upper) in [("orbitalap.def", 6), ("orbitalp.def", 5)] {
+fn uhf_enforces_orbital_index_ranges() {
+    // Each C fixture has a declared range independent of any orbital offset.
+    for (case, file, column, upper) in [
+        ("ring_ap_parallel", "orbitalap.def", 2, 6),
+        ("ring_ap_parallel", "orbitalp.def", 2, 5),
+        ("ring_general_mixed", "orbitalgeneral.def", 4, 33),
+    ] {
         for index in [-1, upper] {
-            let dir = TestDir::new(&format!("{file}-{index}"), "ring_ap_parallel");
+            let dir = TestDir::new(&format!("{file}-{index}"), case);
             let path = dir.0.join(file);
             let text = fs::read_to_string(&path).unwrap();
             let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
             let mut record: Vec<_> = lines[5].split_whitespace().map(str::to_owned).collect();
-            record[2] = index.to_string();
+            record[column] = index.to_string();
             lines[5] = record.join(" ");
             fs::write(path, lines.join("\n") + "\n").unwrap();
 
