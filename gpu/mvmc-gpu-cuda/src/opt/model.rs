@@ -65,8 +65,8 @@ pub(super) struct Model {
     pub localspins: Vec<i32>,
     /// Julia GPU exchange probability: 0 / 0.5 / 1 for NExUpdatePath 0 / 1 / 2.
     pub exchange: f64,
-    /// C 1.5.0 t-J path 4: hops and measured operators preserve no double occupancy.
-    pub projected_hops: bool,
+    /// C 1.5.0 projected update path (4-6), or zero for ordinary sampling.
+    pub projected_path: i32,
     /// C `AllComplexFlag != 0` (#678): `parameters`, `weights` and `energies`
     /// hold interleaved (re, im) pairs and `flags` the `2*np` real/imaginary
     /// component flags (C `OptFlag`). Projection factors use the real parts.
@@ -252,12 +252,12 @@ impl Model {
         let fsz = data.i_flg_orbital_general != 0;
         // NExUpdatePath=3 (KondoGC local spin flips) needs general orbitals.
         let paths = if fsz { 0..=3 } else { 0..=2 };
-        if !(paths.contains(&m.nex_update_path) || m.nex_update_path == 4)
+        if !(paths.contains(&m.nex_update_path) || (4..=6).contains(&m.nex_update_path))
             || m.nsplit_size != 1
             || (!fsz && m.two_sz != 0)
         {
             return Err(
-                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4 with real normal orbitals), serial \
+                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with real normal orbitals), serial \
                  execution, and general orbitals for 2Sz != 0"
                     .into(),
             );
@@ -333,7 +333,12 @@ impl Model {
             return Err("unsupported electron geometry".into());
         }
         let fsz = data.i_flg_orbital_general != 0;
-        let projected_hops = data.modpara.nex_update_path == 4;
+        let path = data.modpara.nex_update_path;
+        let projected_path = if (4..=6).contains(&path) {
+            path as i32
+        } else {
+            0
+        };
         let two_sz = data.modpara.two_sz;
         let spin_free = fsz && two_sz == -1;
         // C makeInitialSample_fsz: Ne + 2Sz/2 up spins (Ne for 2Sz = -1).
@@ -351,12 +356,12 @@ impl Model {
         // exchange, or for FSZ with 2Sz=-1 exchange or local spin flip; path 3
         // (KondoGC) hop 1/2, exchange 1/4, local spin flip 1/4.
         let (exchange, flip) = match (data.modpara.nex_update_path, fsz, spin_free) {
-            (0 | 4, _, _) => (0.0, 0.0),
+            (0 | 4 | 5 | 6, _, _) => (0.0, 0.0),
             (1, _, _) => (0.5, 0.0),
             (2, true, true) => (0.5, 0.5),
             (2, _, _) => (1.0, 0.0),
             (3, true, _) => (0.25, 0.25),
-            _ => return Err("resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4 with real normal orbitals)".into()),
+            _ => return Err("resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4-6 with real normal orbitals)".into()),
         };
         let mut loc = vec![0i64; ns];
         mvmc_core::sampling::init_loc_spn(&mut loc, &data);
@@ -368,7 +373,16 @@ impl Model {
         }
         let input_complex = mvmc_core::get_all_complex_flag(&data)?;
         let complex = input_complex || data.backflow.is_some();
-        if projected_hops && (complex || fsz || nlocal != 0 || 2 * ne >= ns) {
+        if projected_path != 0 && (complex || fsz || nlocal != 0) {
+            return Err(
+                "resident GPU NExUpdatePath=4-6 requires real normal orbitals and no local spins"
+                    .into(),
+            );
+        }
+        if matches!(projected_path, 4 | 5) && 2 * ne > ns {
+            return Err("resident GPU NExUpdatePath=4-5 requires real normal orbitals, no local spins and at most one electron per site".into());
+        }
+        if projected_path == 4 && 2 * ne == ns {
             return Err("resident GPU NExUpdatePath=4 requires real normal orbitals, no local spins and a nonempty hole sector".into());
         }
         // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
@@ -901,7 +915,7 @@ impl Model {
             energies,
             localspins,
             exchange,
-            projected_hops,
+            projected_path,
             complex,
             fsz,
             nup,

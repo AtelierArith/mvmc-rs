@@ -65,7 +65,7 @@ the host, with no device context or allocation. The order is:
    (Opt) or `validate_phys_cal` (PhysCal), at `model.rs:61-68`.
 2. The PhysCal Lanczos check, at `model.rs:63-66`.
 3. A single resident-scope predicate in `prepare_input`. It returns
-   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4 with real normal orbitals),
+   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with real normal orbitals),
    serial execution, and general orbitals for 2Sz != 0"`. Complex Opt with
    `NSRCG≠0` is rejected next (#678), then FSZ Opt with `NSRCG≠0` (#714).
    The shared validator already rejects an odd `2Sz`, and the parser resets
@@ -207,7 +207,7 @@ fallbacks or the in-kernel refactor, and state with a test how it propagates
 the status. The zero-pivot and status semantics that milestone 1 depends on
 are now fixed.
 
-## Projected t-J path 4
+## Projected update paths 4–6
 
 Resident Opt and PhysCal support real normal orbitals with `NExUpdatePath=4`,
 `NLocalSpin=0`, and `0 < Ncond < Nsite`. The initialization draws one set
@@ -223,3 +223,15 @@ following a valid destination. An exhausted proposal uses no Metropolis
 word. Unused packet words are skipped when moving to the next proposal.
 The device reuses the tape in chunks when an interval's tape exceeds 64 MiB.
 See the [C path-4 fixtures](../../tests/fixtures/projected_update_809/README.md).
+
+Path 5 uses the same no-doublon sector and permits full filling. Its extra
+packet word chooses an opposite-spin exchange for the lower half of the
+uniform range or a projected hop for the upper half. Exchanges at full
+filling still run when the hopping proposals exhaust their destination limit.
+
+Path 6 initializes each occupied site with both spins and moves them together
+to an empty site. The sampler uses the two-row Pfaffian update and evaluates
+the combined projection change. Measurements apply the complete operator
+before checking whether the final occupation remains all pairs and holes.
+Both additional paths support the real normal-orbital, no-local-spin runners.
+They reserve `Nsite² + 6` (path 5) or `Nsite² + 4` (path 6) words per move.
