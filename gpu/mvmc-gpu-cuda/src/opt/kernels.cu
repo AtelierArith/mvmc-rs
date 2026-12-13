@@ -152,7 +152,7 @@ extern "C" __global__ void opt_counts(const int* cfg, int* occ, int* lookup,
   for (int r=tid;r<ns;r+=blockDim.x) {
     if (gutz[r]>=0) atomicAdd(cnt+gutz[r],o[r]*o[r+ns]);
     if (nj) for (int s=r+1;s<ns;++s) {
-      int p=jast[r*ns+s];
+      int p=jast[r+ns*s];
       if (p>=0) atomicAdd(cnt+ng+p,(o[r]+o[r+ns]-1)*(o[s]+o[s+ns]-1));
     }
   }
@@ -247,12 +247,12 @@ __device__ double opt_delta_moves(const int* occ,const int* gutz,const int* jast
     if(t<count) continue;
     int charge=occ[r]+occ[r+ns]-1;
     for(int i=0;i<count;++i) {
-      int lo=r<s[i]?r:s[i],hi=r<s[i]?s[i]:r,p=jast[lo*ns+hi];
+      int lo=r<s[i]?r:s[i],hi=r<s[i]?s[i]:r,p=jast[lo+ns*hi];
       if(p>=0) result+=params[ng+p]*(du[i]+dd[i])*charge;
     }
   }
   if(nj && !lane) for(int i=0;i<count;++i) for(int j=i+1;j<count;++j) {
-    int lo=s[i]<s[j]?s[i]:s[j],hi=s[i]<s[j]?s[j]:s[i],p=jast[lo*ns+hi];
+    int lo=s[i]<s[j]?s[i]:s[j],hi=s[i]<s[j]?s[j]:s[i],p=jast[lo+ns*hi];
     int a=occ[s[i]]+occ[s[i]+ns]-1,b=occ[s[j]]+occ[s[j]+ns]-1;
     if(p>=0) result+=params[ng+p]*((a+du[i]+dd[i])*(b+du[j]+dd[j])-a*b);
   }

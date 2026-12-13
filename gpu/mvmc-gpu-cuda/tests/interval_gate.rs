@@ -124,4 +124,36 @@ fn interval_kernel_runs_and_keeps_finite_state() {
     // With 4 empty sites and a nonzero acceptance weight, at least one hop should move an
     // electron somewhere in 64 proposals over a fresh tape (sanity, not a trajectory check).
     assert_ne!(ele_out, ele_i32, "expected at least one accepted hop");
+
+    // Force the spin-up hop 0 -> 2. Its pair count for (0,2) decreases by
+    // one. With site 4 empty, the counts for (0,4) and (2,4) increase and
+    // decrease respectively. Only one upper-triangle entry is populated per run
+    // so each of the three device lookups must read the intended column.
+    let run_hop = |backend: &mut CudaEngine, jast: &[i32], parameter: f64| {
+        let host = IntervalHost {
+            jast,
+            params: &[parameter],
+            ..host
+        };
+        let sampler = IntervalSampler::prepare(backend, geom, &host, 1, 0.0).expect("prepare hop");
+        sampler
+            .upload_tape(backend, &[0, 0, 0, 0, 1])
+            .expect("hop tape");
+        let (done, _, accepted) = sampler.run(backend).expect("run hop")[0];
+        assert_eq!(done, 1);
+        (
+            accepted,
+            sampler.download_ele(backend, 0).expect("download hop"),
+        )
+    };
+    assert_eq!(run_hop(&mut backend, &jast, 0.0), (1, vec![2, 1, 2, 3]));
+    for (a, b, parameter) in [(0, 2, 40.0), (0, 4, -40.0), (2, 4, 40.0)] {
+        let mut jast = jast.clone();
+        jast[a + nsite * b] = 0;
+        assert_eq!(
+            run_hop(&mut backend, &jast, parameter),
+            (0, ele_i32.clone()),
+            "Jastrow class at ({a}, {b}) must suppress the hop"
+        );
+    }
 }

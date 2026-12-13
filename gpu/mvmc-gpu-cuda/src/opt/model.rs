@@ -42,6 +42,7 @@ pub(super) struct Model {
     /// without OptTrans, whose full weights never change.
     pub fix: Vec<f64>,
     pub gutz: Vec<i32>,
+    /// Jastrow class at `row + ns*col` (`-1` = none).
     pub jast: Vec<i32>,
     pub weights: Vec<f64>,
     pub pa: Vec<i32>,
@@ -707,9 +708,11 @@ impl Model {
         let jast = if nj == 0 {
             vec![-1; ns * ns]
         } else {
-            data.jastrow_idx
-                .iter()
-                .flatten()
+            if data.jastrow_idx.len() != ns || data.jastrow_idx.iter().any(|row| row.len() != ns) {
+                return Err("projection index dimensions mismatch".into());
+            }
+            (0..ns)
+                .flat_map(|col| data.jastrow_idx.iter().map(move |row| &row[col]))
                 .map(|&i| i32::try_from(i).map_err(|_| "Jastrow index out of range"))
                 .collect::<Result<Vec<_>, _>>()?
         };

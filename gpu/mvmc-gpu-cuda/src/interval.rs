@@ -152,7 +152,7 @@ pub struct IntervalHost<'a> {
     pub weights: &'a [f64],
     /// Gutzwiller parameter index per site `[nsite]` (`-1` = none).
     pub gutz: &'a [i32],
-    /// Jastrow parameter index per (a, b) upper-triangle pair `[nsite*nsite]` (`-1` = none).
+    /// Jastrow parameter index at `a + nsite*b` for `a <= b` (`-1` = none).
     pub jast: &'a [i32],
     /// Projection parameter values `[nproj]`.
     pub params: &'a [f64],

@@ -20,7 +20,9 @@ Naming: "row-major `(r, c)`" means element `(r, c)` of an `R x C` matrix sits at
 "column-major" means it sits at `r + c * R`. "C order" elsewhere in this repository is the
 operation order of C mVMC, not a memory layout.
 
-## 1. Row-major dense numeric storage (conversion targets)
+## 1. Row-major dense storage at the initial audit
+
+Section 3 records the current layout for any buffer that also appears there.
 
 | Path | Object | Layout today | Consumers / notes |
 |---|---|---|---|
@@ -55,6 +57,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 | `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_oo, sr_opt_oo_real}` | column-major with leading dimension `lda` (`sr_opt_oo[col * lda + row]`, `sr.rs` tests), in C's orientation `OO[i + j n] = sum_s O[i,s] conj(O[j,s])`. `observables::finalize_oo_store` copies the column-major Gram as is (#759; it used to store the transpose). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `qp_orbital_real` / `qp_orbital` buffers | `[n_slater, NQP]` (`buf[qp * n_slater + orb]`) |
 | `crates/mvmc-core/src/slater_derivative.rs`, `tenferro_measurement.rs` | reads of an `inv_m` plane at `inv_plane[msj + msi * n_size]` | reads element `(msj, msi)` of the column-major plane, the C kernel's index; documented at the read site in `tenferro_measurement.rs` |
+| `crates/mvmc-core/src/sampling/projection.rs`, `gpu/mvmc-gpu-cuda/src/{interval.rs,interval_kernels.cu,opt/model.rs,opt/kernels.cu}` | packed charge Jastrow class maps | column-major `a + b*Nsite`. Interval packs the canonical upper triangle and resident consumers use the same triangle. |
 | `crates/mvmc-core/src/measurement_batch.rs`, `batched_pfaffian.rs` | per-sample CPU slots `[n*n + 1, NQP]`; Pfaffian/inverse planes `[n, n, planes]` | column-major, batch trailing |
 | `crates/mvmc-core/src/tenferro_measurement.rs` | tenferro measurement operands (`[terms, n_qp, n_size]`, `[4, sp_len]`, `[sp_len, n_size, n_size]`, `[b, s] x [s, m, n]`) | column-major |
 | `crates/mvmc-core/src/sr/tenferro.rs`, `sr/cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
