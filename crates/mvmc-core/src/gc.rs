@@ -237,6 +237,7 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
                     ],
                 ]);
             }
+            observables::accumulate_twist(&mut p.phys_twist, data, &num, 1.0);
             for (dst, f) in p.phys_n_body_g.iter_mut().zip(&data.n_body_g) {
                 *dst += g.normal(f);
             }
@@ -297,6 +298,7 @@ pub(crate) fn reduce<R: Reducer + ?Sized>(state: &mut VmcOptimizationState, redu
             &mut p.phys_cis_ajs_ckt_alt,
             &mut p.phys_cis_ajs_ckt_alt_dc,
             &mut p.phys_n_body_g,
+            &mut p.phys_twist,
         ] {
             for x in values {
                 *x /= w;

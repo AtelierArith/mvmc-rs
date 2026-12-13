@@ -76,6 +76,40 @@ Resident CUDA storage belongs to tenferro tensors (#753). The raw buffer adapter
 
 Resident SR calls cuSOLVER in its raw session. In tenferro-linalg 0.13, GPU Cholesky factors the lower triangle and calls `raw.download_tensor::<i32>(&info, OP)` before it returns (`src/gpu/linalg.rs:1588–1615`). Using that API would add a four-byte status download and a host wait per resident factorization. The resident path factors the upper triangle and leaves both the factorization and solve status words on the device for the parameter-update kernel. Its matrix, right-hand side, workspace and status words use tenferro-owned storage.
 
+### Resident direct SR products (#858)
+
+When the public tenferro CUDA contraction provider is available, resident
+direct SR uses `TensorDot::dot_general_read_into` for the Gram matrix
+and energy product. Both outputs and their shaped FP64 input owners remain
+on the same device. The raw proposal, derivative and solve launches are
+queued on the same stream around the contractions, with one terminal wait.
+An unavailable provider or unsupported contraction uses the existing
+cuBLAS implementation. SR-CG keeps its sampled matvec path.
+
+On witch (RTX 3060, driver 580.196.07, CUDA 12.9.1 and cuTENSOR 2.9.0),
+the focused regression compared real and complex L16 runs with 16 walkers,
+four warmup proposals and four proposals per update. Two warmed updates
+took 1.642 ms with tenferro and 1.641 ms with raw cuBLAS on the real input,
+and 9.131 ms and 9.148 ms on the complex input. These are individual paired
+measurements over the complete resident loop. Both paths recorded zero
+explicit transfers and one stream synchronization per run. The test
+compares energies, real and imaginary parameters, and the device error
+reported by a deliberately nonpositive SR system.
+
+To repeat with a private cuTENSOR installation and the usual CUDA runtime
+libraries available:
+
+```sh
+scratch=$(mktemp -d)
+uv venv "$scratch/venv"
+uv pip install --python "$scratch/venv/bin/python" cutensor-cu12==2.9.0
+export TENFERRO_CUTENSOR_PATH=$(rg --files --hidden --no-ignore "$scratch/venv" -g libcutensor.so.2)
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cargo nextest run \
+  --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --lib \
+  --run-ignored all --success-output final \
+  -E 'test(resident_tenferro_products_preserve_opt_results_and_device_status)'
+```
+
 The production Pfaffian stage owns its persistent CUDA worker instead of leaking it. Dropping the stage closes the work channel and joins the worker. This changes resource lifetime; GPU tests must exercise repeated creation, use and destruction before merge.
 
 ## Numerical and security boundaries

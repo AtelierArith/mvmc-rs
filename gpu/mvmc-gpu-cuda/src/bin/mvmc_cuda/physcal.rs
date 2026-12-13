@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
-green_one.dat, green_two.dat, green_two_ex.dat, optional green_n_body.dat (real imaginary), sampling.txt.
+green_one.dat, green_two.dat, green_two_ex.dat, optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -67,6 +67,13 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
         let mut file = BufWriter::new(File::create(output.join("green_n_body.dat"))?);
         for (re, im) in result.green_n_body.iter().zip(&result.green_n_body_imag) {
             writeln!(file, "{re:.17e} {im:.17e}")?;
+        }
+        file.flush()?;
+    }
+    if !result.twist.is_empty() {
+        let mut file = BufWriter::new(File::create(output.join("twist.dat"))?);
+        for value in &result.twist {
+            writeln!(file, "{}", mvmc_core::io::format_twist_row(*value))?;
         }
         file.flush()?;
     }
@@ -158,8 +165,22 @@ mod tests {
                 },
             ],
             green_windows: None,
+            twist: vec![num_complex::Complex64::new(0., 0.25)],
         };
         write_result(&output, &result).unwrap();
+        let twist: Vec<f64> = fs::read_to_string(output.join("twist.dat"))
+            .unwrap()
+            .split_whitespace()
+            .map(|column| column.parse().unwrap())
+            .collect();
+        assert_eq!(twist.len(), 4);
+        for (actual, expected) in
+            twist
+                .into_iter()
+                .zip([0., 0.25, 0.25, std::f64::consts::FRAC_PI_2])
+        {
+            assert!((actual - expected).abs() <= f64::EPSILON);
+        }
         let text = fs::read_to_string(output.join("energy_windows.dat")).unwrap();
         let rows: Vec<Vec<f64>> = text
             .lines()

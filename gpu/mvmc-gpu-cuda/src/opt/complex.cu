@@ -96,11 +96,12 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const int* columns, const int* xyz, const double* coeff, const rcx* inv, const rcx* pf,
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
-    const int* cfg, const int* occ, int fsz) {
+    const int* cfg, const int* occ, int fsz, const double* sample_weights) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
   int w = index % batch, p = index / batch, n = 2 * ne;
+  if (sample_weights && sample_weights[w] == 0.0) return;
   const size_t width = 2 * (size_t)np;
   double* re = D + (size_t)w * width + 2 * p;
   double* im = D + ((size_t)batch + w) * width + 2 * p;
@@ -223,9 +224,9 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const int* valid, rcx* fac,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz,
-    const int* bf_data, const rcx* bf_params, int has_nbody) {
+    const int* bf_data, const rcx* bf_params, int has_nbody, const double* sample_weights) {
   int w = blockIdx.x, tid = threadIdx.x, n = 2 * ne, n2 = 2 * ns, split = fsz ? n : ne;
-  if (w>=batch || *error) return;
+  if (w>=batch || *error || (sample_weights && sample_weights[w]==0.0)) return;
   const bool fast=!bf_data && opt_all_valid(valid,w,nq);
   if (fast && !has_nbody) return;
   extern __shared__ char fallback_mem[];
@@ -315,9 +316,9 @@ extern "C" __global__ void opt_cofactors_c(rcx* inv, const int* valid, const int
 // Complex local energy e = sum_t coefficient_t value_t (C calham.c), stored
 // as the SR vector E = [Re e; -Im e] of length 2*batch.
 extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
-    const rcx* coefficients, int terms, int batch, int* error) {
+    const rcx* coefficients, int terms, int batch, int* error, const double* sample_weights) {
   int w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w >= batch || *error) return;
+  if (w >= batch || *error || (sample_weights && sample_weights[w] == 0.0)) return;
   rcx e = rc(0.0, 0.0);
   for (int t = 0; t < terms; ++t)
     e = rc_add(e, rc_mul(coefficients[t], values[(size_t)w * terms + t]));
