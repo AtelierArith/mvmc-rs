@@ -182,6 +182,7 @@ pub fn write_optimization_status<W: Write + ?Sized>(
     }
     let projection = g
         .checked_add(j)
+        .and_then(|n| n.checked_add(data.spinjastrow_params.len()))
         .and_then(|n| {
             data.doublon_holon_2site_indices
                 .len()
@@ -257,6 +258,20 @@ pub fn write_optimization_status<W: Write + ?Sized>(
             term.site2,
             status(optimized(g, row))
         )?;
+    }
+    if !data.spinjastrow_params.is_empty() {
+        writeln!(
+            writer,
+            "SpinJastrow parameters={}",
+            data.spinjastrow_params.len()
+        )?;
+        for idx in 0..data.spinjastrow_params.len() {
+            writeln!(
+                writer,
+                "  parameter={idx} {}",
+                status(optimized(g + j, idx))
+            )?;
+        }
     }
     let active = (0..slater)
         .filter(|&idx| optimized(slater_offset, idx))

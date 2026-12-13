@@ -12,6 +12,7 @@ The blis and pfapack pins stayed unchanged.
 | N-body measurements and interactions | CPU normal and general orbitals, including complex BackFlow (#806) |
 | Power-Lanczos | First step for normal and general BackFlow with diagonal and Transfer terms (#807). Normal orbitals support the second step and real first-step near-zero guide in separate modes (#809). The stabilized estimator supports both orders and a separate first-step operator. |
 | Grand-canonical VMC and anomalous terms | CPU even-particle sampling, complex general and anti-parallel orbitals, anomalous Green functions and dense SR (#811) |
+| SpinJastrow | CPU normal and general orbitals, including GC without total-spin projection. The restart block follows Jastrow and precedes DH2/DH4 (#820). |
 | Restart and input changes | Every window writes restart triples. Explicit empty restarts fail. Trans and InterAll require imaginary columns. Expert runs accept OutputDir. |
 | Boundary phases in greenr2k | Twisted boundaries, relabelled origins, OutputDir and FullDiag checks follow C 1.5.0. |
 | Weighted local-spin updates | CPU `InUpdateWeight` includes `PairSpinFlip` with exact C sampling and RNG comparisons for real and complex four-site models. |

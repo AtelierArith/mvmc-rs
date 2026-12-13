@@ -270,11 +270,11 @@ fn grouped_normal_physcal_cli_succeeds_on_two_and_four_ranks() {
 }
 
 #[test]
-fn unsupported_projection_fails_before_creating_output_directory() {
+fn missing_spinjastrow_definition_fails_before_creating_output_directory() {
     let dir = TestDir::new("spin-jastrow");
     let namelist = dir.0.join("namelist.def");
     // Do not let the unrelated zero-valued Rust ModPara default mask the
-    // unsupported-section boundary. C's no-projection setting is explicitly 1.
+    // missing-definition diagnostic. C's no-projection setting is explicitly 1.
     fs::write(dir.0.join("modpara.def"), concat!("--------------------\nModel_Parameters 0\n--------------------\nVMC_Cal_Parameters\n--------------------\nCDataFileHead zvo\nCParaFileHead zqp\n--------------------\n", "NMPTrans 1\n2Sz 0\n")).unwrap();
     fs::write(&namelist, "ModPara modpara.def\nSpinJastrow missing.def\n").unwrap();
     let out_dir = dir.0.join("out");

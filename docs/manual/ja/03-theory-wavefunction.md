@@ -16,9 +16,9 @@ $$
 | 因子 | 定義 | 節 |
 |--------|------------|---------|
 | $\lvert\phi_{\rm pair}\rangle$ | パフィアンペア積 $\big[\sum_{ij\sigma\sigma'}f_{i\sigma j\sigma'}c^\dagger_{i\sigma}c^\dagger_{j\sigma'}\big]^{N/2}\lvert0\rangle$ | [3.2](#32-パフィアンペア積部分) |
-| $\mathcal P_G$ | $\exp\big[\sum_i g_i\,n_{i\uparrow}n_{i\downarrow}\big]$ | [3.5](#35-gutzwiller因子jastrow因子ダブロン-ホロン相関因子) |
-| $\mathcal P_J$ | $\exp\big[\tfrac12\sum_{i\ne j}v_{ij}(n_i-1)(n_j-1)\big]$ | [3.5](#35-gutzwiller因子jastrow因子ダブロン-ホロン相関因子) |
-| $\mathcal P^{(2)}_{d\text{-}h}$, $\mathcal P^{(4)}_{d\text{-}h}$ | 2サイトおよび4サイトのダブロン-ホロン相関因子 | [3.5](#35-gutzwiller因子jastrow因子ダブロン-ホロン相関因子) |
+| $\mathcal P_G$ | $\exp\big[\sum_i g_i\,n_{i\uparrow}n_{i\downarrow}\big]$ | [3.5](#35-gutzwiller因子jastrow因子spinjastrow因子ダブロン-ホロン相関因子) |
+| $\mathcal P_J$ | $\exp\big[\tfrac12\sum_{i\ne j}v_{ij}(n_i-1)(n_j-1)\big]$ | [3.5](#35-gutzwiller因子jastrow因子spinjastrow因子ダブロン-ホロン相関因子) |
+| $\mathcal P^{(2)}_{d\text{-}h}$, $\mathcal P^{(4)}_{d\text{-}h}$ | 2サイトおよび4サイトのダブロン-ホロン相関因子 | [3.5](#35-gutzwiller因子jastrow因子spinjastrow因子ダブロン-ホロン相関因子) |
 | $\mathcal N_{\rm RBM}$ | 制限ボルツマンマシン因子 | [3.6](#36-制限ボルツマンマシン因子) |
 | $\mathcal L^S,\mathcal L^K,\mathcal L^P$ | スピン射影、運動量射影、格子対称性射影 | [3.4](#34-量子数射影) |
 
@@ -43,13 +43,13 @@ $\ln|\psi|$ の差だけなので、コードは $\ln\mathrm{IP}$ (`logIp`) と�
 `pack_parameters` で詰められたもの) に、次の順で格納されます。
 
 $$
-\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\text{BF}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
+\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{v^{\rm s}_{ij}}_{N_{\rm SJ}}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\text{BF}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
 $$
 
-最初のグループは $N_{\rm proj}=N_G+N_J+6N_{\rm DH2}+10N_{\rm DH4}$ 個の要素
+最初のグループは $N_{\rm proj}=N_G+N_J+N_{\rm SJ}+6N_{\rm DH2}+10N_{\rm DH4}$ 個の要素
 (`NProj`) を持ちます。C の読み込み側のオフセットは `ReadInputParameters` で確認できます
-(DH2 は `NGutzwillerIdx + NJastrowIdx` から、DH4 は
-`NGutzwillerIdx + NJastrowIdx + 2*3*NDoublonHolon2siteIdx` から始まります。`readdef.c`)。Rust のレイアウトは
+(DH2 は `NGutzwillerIdx + NJastrowIdx + NSpinJastrowIdx` から、DH4 は
+`NGutzwillerIdx + NJastrowIdx + NSpinJastrowIdx + 2*3*NDoublonHolon2siteIdx` から始まります。`readdef.c`)。Rust のレイアウトは
 `ProjectionLayout` (`projection_layout`,
 `crates/mvmc-expert-parsers/src/types.rs:1311`) で、`dh2_offset`、
 `dh4_offset`、`n_proj` を持ちます。各パラメータには 2 つの*最適化フラグ* (実部、
@@ -157,17 +157,12 @@ mVMC には実数用と複素数用のカーネルが別々にあります (`*_r
 数値から推定**されません**。C は次のように設定します。
 
 $$
-\texttt{AllComplexFlag}=\texttt{iComplexFlgGutzwiller}+\texttt{iComplexFlgJastrow}+\texttt{iComplexFlgDH2}+\texttt{iComplexFlgDH4}+\texttt{iComplexFlgOrbital},
+\texttt{AllComplexFlag}=\texttt{iComplexFlgDH2}+\texttt{iComplexFlgDH4}+\texttt{iComplexFlgOrbital}+\sum_{r=1}^{9}\texttt{ComplexType}_{\mathrm{RBM},r},
 $$
 
-ここで各フラグは対応するインデックスファイルの `ComplexType` ヘッダ値です
-(`readdef.c:766-767`)。すべて 0 なら実数カーネルが選択されます。RBM の
-ファイルはこの和に寄与しません。C 1.4.0 は `iComplexFlgSpinJastrow` も加えますが、SpinJastrow
-ファイルは移植しておらず(拒否されます)、Rust ではこの項は常に 0 です。Rust は
-`get_all_complex_flag` (`crates/mvmc-core/src/run.rs:1925`) と
-`all_complex_flag` (`crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`) でこれを再現しており、
-どちらも同じヘッダ宣言を受け取ります。`In*` ファイルから読み込んだ虚数値はモードを
-変更せず、格納されたヘッダを消去せずに変更された読み込み宣言はエラーになります。
+ここで各項は C 1.5.0 のインデックス定義の `ComplexType` ヘッダ値です。
+合計が 0 のとき実数カーネルが選択されます。Gutzwiller、Jastrow、SpinJastrow の
+ヘッダ値は 0 が必要です。`In*` から読み込む係数値はこの選択に影響しません。
 
 実数モードでは各パラメータの実部だけが最適化され、SR
 行列は $N_{\rm para}\times N_{\rm para}$ の実行列になります。複素数モードでは
@@ -256,9 +251,9 @@ $$
 > - 整合性: C は `w = 0.5*sin(beta[i])*weight[i]*LegendrePoly(cos(beta[i]), NSPStot)` と `QPFixWeight[i + j*NSPGaussLeg] = w*ParaQPTrans[j]` を評価し (`qp.c:73-77`)、`FlagOptTrans > 0` のときは `QPFullWeight = OptTrans[i]*QPFixWeight` とします (`qp.c:129-146`)。和 `ip += QPFullWeight[q]*pfM[q]` は `CalculateIP_fcmp` でセクター順に累積され、`CalculateLogIP_fcmp` は `clog(ip)` を返します。Rust も同じ順序に従います。Slater テーブルは、Julia の歴史的な $10^{-14}$ の振幅カットオフなしに、*宣言された*係数から再構築されます (`slater_update.rs:46`)。並進の符号 (反周期モード) は `NMPTrans < 0` のときにだけ適用されます (`qp.rs:67`)。
 > - 整合性: `-o` を指定すると、Rust は各 OptTrans 重みの実部成分を最適化対象にし、虚部成分は固定します (`set_opt_trans_opt_flags`)。これは Julia と同じです。C(1.3.0 と 1.4.0)の `GetInfoOptTrans` (`readdef.c:2799-2816`) は、二重化されていないインデックス `NProj + NSlater + i`(RBM 項なし)にフラグを書くため、重みは一度も最適化されず、無関係な射影/Slater 成分にフラグが立ちます。この C の欠陥は再現しません (#676、tmisawa/Julia-mVMC#94。[11.5](11-compatibility.md#115-未解決の観測事項) を参照)。C の `calculateOptTransDiff` (`vmccal.c:652`) は微分を連続した複素数インデックスに書き込みます (C のコメントでは「this part will not be used」)。一方 Rust の `opt_trans_diff` (`observables.rs`) は Julia と同様に (value, i·value) の組を書き込みます (#370)。OptTrans は `tests/fixtures/opttrans` のフィクスチャでカバーされています。
 
-## 3.5 Gutzwiller因子、Jastrow因子、ダブロン-ホロン相関因子
+## 3.5 Gutzwiller因子、Jastrow因子、SpinJastrow因子、ダブロン-ホロン相関因子
 
-4 つの因子はすべて、*整数カウンタ*と (実数の) 係数の積の指数関数です。
+これらの因子はすべて、*整数カウンタ*と (実数の) 係数の積の指数関数です。
 
 $$
 \ln P(x)=\sum_{k=1}^{N_{\rm proj}}\operatorname{Re}\alpha_k\;c_k(x).
@@ -269,6 +264,7 @@ C は $\operatorname{Re}\,\texttt{Proj}[k]$ だけを取ります (`LogProjVal`,
 
 - **Gutzwiller** (インデックス写像 $\texttt{GutzwillerIdx}[i]$): $c_{\rm idx(i)}\mathrel{+}=n_{i\uparrow}n_{i\downarrow}$、すなわち $\mathcal P_G=\exp[\sum_ig_{{\rm idx}(i)}n_{i\uparrow}n_{i\downarrow}]$。
 - **Jastrow** (インデックス写像 $\texttt{JastrowIdx}[i][j]$): $i<j$ について $c_{{\rm idx}(i,j)}\mathrel{+}=(n_i-1)(n_j-1)$、すなわち $\mathcal P_J=\exp[\sum_{i<j}v_{{\rm idx}(i,j)}(n_i-1)(n_j-1)]$、ここで $n_i=n_{i\uparrow}+n_{i\downarrow}$。インデックス写像が対称なら、これはマニュアルの $\tfrac12\sum_{i\ne j}$ に等しくなります。$n_i=1$ のサイトは何も寄与しません。
+- **SpinJastrow**: $i<j$ について $m_i m_j$ を対応する整数カウンタに加えます。ここで $m_i=n_{i\uparrow}-n_{i\downarrow}$ です。
 - **2サイトのダブロン-ホロン** (`DH2`、インデックステーブル $\texttt{DoublonHolon2siteIdx}[t][2i..2i+1]$ = パターン $t$ におけるサイト $i$ の 2 つのパートナーサイト $r_0,r_1$): $n_i\ne1$ のすべてのサイトについて、$\xi=n_i/2\in\{0\ (\text{holon}),1\ (\text{doublon})\}$ とし、$m$ をパートナーのうち*反対の*欠陥の数 (サイト $i$ がホロンならダブロン、ダブロンならホロン)、$m=0,1,2$ とします。このとき $c_{\,{\rm offset}+t+(\xi+2m)N_{\rm DH2}}\mathrel{+}=1$ となり、パターンごとに $2\times3=6$ 個の係数が得られます。
 - **4サイトのダブロン-ホロン** (`DH4`): パートナーサイトが 4 つになる以外は同様で、$m=0\ldots4$、パターンごとに $2\times5=10$ 個の係数です。
 

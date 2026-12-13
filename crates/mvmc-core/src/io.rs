@@ -737,6 +737,12 @@ pub fn output_opt_data(
         ),
         ("jastrow", "NJastrowIdx", layout.n_jastrow, layout.n_jastrow),
         (
+            "spinjastrow",
+            "NSpinJastrowIdx",
+            layout.n_spinjastrow,
+            layout.n_spinjastrow,
+        ),
+        (
             "doublonHolon2site",
             "NDoublonHolon2siteIdx",
             layout.n_dh2,

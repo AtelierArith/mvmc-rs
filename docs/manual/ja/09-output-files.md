@@ -71,7 +71,7 @@ $6+3N_{\rm para}$ 個の数値からなります(パラメータ100個のチュ�
 **`zqp_opt.dat`** は最適化の最後に1度だけ書き出され(`OutputOptData`)、PhysCal の入力となります。3つ組が並ぶ1行です。$\texttt{NSROptItrSmp}>1$ の場合、$\langle H\rangle$、$\langle H^2\rangle$ および各パラメータ(パラメータベクトルの順)について、
 ウィンドウ平均(実部、虚部)とウィンドウ標準偏差(実部)が並びます。`NSROptItrSmp = 1` では (実部、虚部、`0.0`) の3つ組を出力し、ブロックごとのファイルは書き出しません。
 
-**ブロックごとのファイル** `zqp_gutzwiller_opt.dat`、`zqp_jastrow_opt.dat`、`zqp_doublonHolon2site_opt.dat`、`zqp_doublonHolon4site_opt.dat`、
+**ブロックごとのファイル** `zqp_gutzwiller_opt.dat`、`zqp_jastrow_opt.dat`、`zqp_spinjastrow_opt.dat`、`zqp_doublonHolon2site_opt.dat`、`zqp_doublonHolon4site_opt.dat`、
 `zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`、`zqp_bf_opt.dat`(BackFlow)、`zqp_orbital_opt.dat`(通常の軌道)、
 `zqp_orbitalAntiParallel_opt.dat` + `zqp_orbitalParallel_opt.dat`、または `zqp_orbital_general_opt.dat`(FSZ)、そして `zqp_trans_opt.dat`(OptTrans)は、次のレイアウトを持ちます。
 

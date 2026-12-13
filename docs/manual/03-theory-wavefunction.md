@@ -16,9 +16,9 @@ $$
 | Factor | Definition | Section |
 |--------|------------|---------|
 | $\lvert\phi_{\rm pair}\rangle$ | Pfaffian pair product $\big[\sum_{ij\sigma\sigma'}f_{i\sigma j\sigma'}c^\dagger_{i\sigma}c^\dagger_{j\sigma'}\big]^{N/2}\lvert0\rangle$ | [3.2](#32-the-pfaffian-pair-product-part) |
-| $\mathcal P_G$ | $\exp\big[\sum_i g_i\,n_{i\uparrow}n_{i\downarrow}\big]$ | [3.5](#35-gutzwiller-jastrow-and-doublon-holon-factors) |
-| $\mathcal P_J$ | $\exp\big[\tfrac12\sum_{i\ne j}v_{ij}(n_i-1)(n_j-1)\big]$ | [3.5](#35-gutzwiller-jastrow-and-doublon-holon-factors) |
-| $\mathcal P^{(2)}_{d\text{-}h}$, $\mathcal P^{(4)}_{d\text{-}h}$ | 2- and 4-site doublon-holon correlation factors | [3.5](#35-gutzwiller-jastrow-and-doublon-holon-factors) |
+| $\mathcal P_G$ | $\exp\big[\sum_i g_i\,n_{i\uparrow}n_{i\downarrow}\big]$ | [3.5](#35-gutzwiller-jastrow-spinjastrow-and-doublon-holon-factors) |
+| $\mathcal P_J$ | $\exp\big[\tfrac12\sum_{i\ne j}v_{ij}(n_i-1)(n_j-1)\big]$ | [3.5](#35-gutzwiller-jastrow-spinjastrow-and-doublon-holon-factors) |
+| $\mathcal P^{(2)}_{d\text{-}h}$, $\mathcal P^{(4)}_{d\text{-}h}$ | 2- and 4-site doublon-holon correlation factors | [3.5](#35-gutzwiller-jastrow-spinjastrow-and-doublon-holon-factors) |
 | $\mathcal N_{\rm RBM}$ | restricted Boltzmann machine factor | [3.6](#36-restricted-boltzmann-machine-factor) |
 | $\mathcal L^S,\mathcal L^K,\mathcal L^P$ | spin, momentum and lattice-symmetry projections | [3.4](#34-quantum-number-projection) |
 
@@ -44,13 +44,13 @@ All variational parameters live in one complex vector (`Para` in C, packed by
 `pack_parameters` in Rust) in this order:
 
 $$
-\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\text{BF}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
+\texttt{Para}=\big[\underbrace{g_i}_{N_G}\;\underbrace{v_{ij}}_{N_J}\;\underbrace{v^{\rm s}_{ij}}_{N_{\rm SJ}}\;\underbrace{\alpha^{(2)}}_{6N_{\rm DH2}}\;\underbrace{\alpha^{(4)}}_{10N_{\rm DH4}}\;\big|\;\text{RBM}\;\big|\;\text{BF}\;\big|\;\underbrace{f}_{N_{\rm Slater}}\;\big|\;\underbrace{p^{\rm opt}}_{N_{\rm OptTrans}}\big].
 $$
 
-The first group has $N_{\rm proj}=N_G+N_J+6N_{\rm DH2}+10N_{\rm DH4}$ entries
+The first group has $N_{\rm proj}=N_G+N_J+N_{\rm SJ}+6N_{\rm DH2}+10N_{\rm DH4}$ entries
 (`NProj`). The offsets in the C reader are visible in `ReadInputParameters`
-(DH2 starts at `NGutzwillerIdx + NJastrowIdx`, DH4 at
-`NGutzwillerIdx + NJastrowIdx + 2*3*NDoublonHolon2siteIdx`, `readdef.c`); the
+(DH2 starts at `NGutzwillerIdx + NJastrowIdx + NSpinJastrowIdx`, DH4 at
+`NGutzwillerIdx + NJastrowIdx + NSpinJastrowIdx + 2*3*NDoublonHolon2siteIdx`, `readdef.c`); the
 Rust layout is `ProjectionLayout` (`projection_layout`,
 `crates/mvmc-expert-parsers/src/types.rs:1311`) with `dh2_offset`,
 `dh4_offset`, `n_proj`. Every parameter has two *optimization flags* (real part,
@@ -161,18 +161,12 @@ mVMC has separate real and complex kernels (`*_real`, `*_fcmp`). The mode is
 **not** inferred from the numerical values: C sets
 
 $$
-\texttt{AllComplexFlag}=\texttt{iComplexFlgGutzwiller}+\texttt{iComplexFlgJastrow}+\texttt{iComplexFlgDH2}+\texttt{iComplexFlgDH4}+\texttt{iComplexFlgOrbital},
+\texttt{AllComplexFlag}=\texttt{iComplexFlgDH2}+\texttt{iComplexFlgDH4}+\texttt{iComplexFlgOrbital}+\sum_{r=1}^{9}\texttt{ComplexType}_{\mathrm{RBM},r},
 $$
 
-where each flag is the `ComplexType` header value of the corresponding index
-file (`readdef.c:766-767`), and all-zero selects the real kernels. The RBM
-files do not contribute to this sum. C 1.4.0 also adds `iComplexFlgSpinJastrow`; the
-SpinJastrow file is not ported (it is rejected), so that term is always 0 in Rust. Rust mirrors this with
-`get_all_complex_flag` (`crates/mvmc-core/src/run.rs:1925`) and
-`all_complex_flag` (`crates/mvmc-expert-parsers/src/utils/parameter_init.rs:23`), which
-take the same header declarations; an imaginary value loaded from an
-`In*` file does not change the mode, and a loaded declaration that is modified
-without clearing its stored header is an error.
+Each term is the declared index-file header value in C 1.5.0.
+A zero sum selects the real kernel. Gutzwiller, Jastrow and SpinJastrow
+require `ComplexType 0`. The values loaded from `In*` files do not change the mode.
 
 In the real mode only the real part of every parameter is optimized and the SR
 matrix is the $N_{\rm para}\times N_{\rm para}$ real matrix; in the complex mode
@@ -257,9 +251,9 @@ $$
 > - Parity: C evaluates `w = 0.5*sin(beta[i])*weight[i]*LegendrePoly(cos(beta[i]), NSPStot)` and `QPFixWeight[i + j*NSPGaussLeg] = w*ParaQPTrans[j]` (`qp.c:73-77`); `QPFullWeight = OptTrans[i]*QPFixWeight` when `FlagOptTrans > 0` (`qp.c:129-146`). The sum `ip += QPFullWeight[q]*pfM[q]` is accumulated in sector order in `CalculateIP_fcmp`; `CalculateLogIP_fcmp` returns `clog(ip)`. Rust follows the same order; the Slater table is rebuilt from the *declared* coefficient without Julia's historical $10^{-14}$ amplitude cutoff (`slater_update.rs:46`). The translation sign (anti-periodic mode) is applied only when `NMPTrans < 0` (`qp.rs:67`).
 > - Parity: with `-o`, Rust activates the real component of every OptTrans weight and leaves the imaginary component fixed (`set_opt_trans_opt_flags`), as Julia does. C `GetInfoOptTrans` (1.3.0 and 1.4.0) (`readdef.c:2799-2816`) instead writes undoubled flags at `NProj + NSlater + i` without the RBM term, so the weights are never optimized and unrelated projection/Slater components are flagged; this C defect is not reproduced (#676, tmisawa/Julia-mVMC#94; see [11.5](11-compatibility.md#115-open-observations)). C's `calculateOptTransDiff` (`vmccal.c:652`) writes the derivative at consecutive complex indices ("this part will not be used" in the C comment), while Rust's `opt_trans_diff` (`observables.rs`) writes (value, i·value) pairs like Julia (#370). OptTrans is covered by fixtures in `tests/fixtures/opttrans`.
 
-## 3.5 Gutzwiller, Jastrow and doublon-holon factors
+## 3.5 Gutzwiller, Jastrow, SpinJastrow and doublon-holon factors
 
-All four factors are exponentials of *integer counters* times (real) coefficients,
+These factors are exponentials of *integer counters* times (real) coefficients,
 
 $$
 \ln P(x)=\sum_{k=1}^{N_{\rm proj}}\operatorname{Re}\alpha_k\;c_k(x).
@@ -270,6 +264,7 @@ C takes only $\operatorname{Re}\,\texttt{Proj}[k]$ (`LogProjVal`, `LogProjRatio`
 
 - **Gutzwiller** (index map $\texttt{GutzwillerIdx}[i]$): $c_{\rm idx(i)}\mathrel{+}=n_{i\uparrow}n_{i\downarrow}$, i.e. $\mathcal P_G=\exp[\sum_ig_{{\rm idx}(i)}n_{i\uparrow}n_{i\downarrow}]$.
 - **Jastrow** (index map $\texttt{JastrowIdx}[i][j]$): for $i<j$, $c_{{\rm idx}(i,j)}\mathrel{+}=(n_i-1)(n_j-1)$, i.e. $\mathcal P_J=\exp[\sum_{i<j}v_{{\rm idx}(i,j)}(n_i-1)(n_j-1)]$ with $n_i=n_{i\uparrow}+n_{i\downarrow}$. This equals the manual's $\tfrac12\sum_{i\ne j}$ when the index map is symmetric. Sites with $n_i=1$ contribute nothing.
+- **SpinJastrow**: for $i<j$, add $m_i m_j$ to the coefficient's integer counter, where $m_i=n_{i\uparrow}-n_{i\downarrow}$.
 - **2-site doublon–holon** (`DH2`, index table $\texttt{DoublonHolon2siteIdx}[t][2i..2i+1]$ = the two partner sites $r_0,r_1$ of site $i$ in pattern $t$): for every site with $n_i\ne1$ let $\xi=n_i/2\in\{0\ (\text{holon}),1\ (\text{doublon})\}$ and let $m$ be the number of *opposite* defects among the partners (doublons if site $i$ is a holon, holons if it is a doublon), $m=0,1,2$. Then $c_{\,{\rm offset}+t+(\xi+2m)N_{\rm DH2}}\mathrel{+}=1$, giving $2\times3=6$ coefficients per pattern.
 - **4-site doublon–holon** (`DH4`): same with four partner sites, $m=0\ldots4$, $2\times5=10$ coefficients per pattern.
 

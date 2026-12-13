@@ -556,3 +556,9 @@ Adopt C 1.5.0 readdef.c lines 1922–1960 for both PhysCal and optimization.
 Only NSRCG 0, 1 and 2 are defined, regardless of NStore. File value 2
 normalizes to 1 with diagonal scaling. Inner MPI splitting requires 0.
 The CLI reports the Rust revision when Git is available during the build.
+
+## CPU SpinJastrow projection (#820)
+
+Issue #820 adopts C 1.5.0's real SpinJastrow projection, which was absent in
+the reference used for #577. Keep the signed magnetization counts, the
+separate coefficient block and the GC total-spin-projection restriction.

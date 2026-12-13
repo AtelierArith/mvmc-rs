@@ -63,7 +63,7 @@ fn run_physcal(namelist: &Path, out: &Path) -> Output {
 }
 
 #[test]
-fn physcal_rejects_unsupported_sections_before_output() {
+fn physcal_rejects_invalid_sections_before_output() {
     for kind in ["BF", "BFRange", "SpinJastrow", "BogusSection", "InBogus"] {
         let work = Work::new();
         let namelist = inputs(&work, &format!("{kind} extra.def\n"));

@@ -64,6 +64,8 @@ pub(crate) fn unpack_variational_parameters(data: &mut ExpertModeData, values: &
     {
         term.value = *value;
     }
+    data.spinjastrow_params
+        .copy_from_slice(&projection[layout.spinjastrow_offset..layout.dh2_offset]);
     data.doublon_holon_2site_params
         .iter_mut()
         .take(6 * layout.n_dh2)

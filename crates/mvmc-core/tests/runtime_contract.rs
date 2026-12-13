@@ -119,7 +119,7 @@ fn rejects_duplicate_mode2_one_body_entries_without_factored_green() {
 #[test]
 fn unported_sections_cannot_silently_change_the_model() {
     // C reads TwoBodyGEx but never uses it during optimization, so it is
-    // accepted there; SpinJastrow would change the projection layout.
+    // accepted there. SpinJastrow requires its declared coefficient block.
     let mut data = ExpertModeData::new();
     // Normal orbitals need 2Sz = 0 (C readdef.c:691-696).
     data.modpara.two_sz = 0;

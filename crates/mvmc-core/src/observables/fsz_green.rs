@@ -5,7 +5,7 @@ use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
 
 use super::{calculate_ip_complex, calculate_ip_real, green_func1_fsz_impl};
-use crate::sampling::projection::{log_proj_ratio, update_proj_cnt};
+use crate::sampling::projection::{log_proj_ratio, update_proj_cnt_fsz};
 use crate::sampling::updates::{
     calculate_new_pf_m_two_fsz_complex_flat, calculate_new_pf_m_two_fsz_real_flat,
 };
@@ -323,9 +323,16 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     spins[ml] = u as i64;
     num[xl] = 0;
     num[xk] = 1;
-    // The supported Gutzwiller/Jastrow source update depends on site charges,
-    // so update_proj_cnt_fsz and update_proj_cnt have identical integer work.
-    update_proj_cnt(rl as i64, rk as i64, u, &mut mid, ele_proj_cnt, &num, data);
+    update_proj_cnt_fsz(
+        rl as i64,
+        rk as i64,
+        v,
+        u,
+        &mut mid,
+        ele_proj_cnt,
+        &num,
+        data,
+    );
     idx[mj] = ri as i64;
     spins[mj] = s as i64;
     num[xj] = 0;
@@ -333,7 +340,7 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     if !super::sector_allowed(data, &num) {
         return zero;
     }
-    update_proj_cnt(rj as i64, ri as i64, s, &mut final_cnt, &mid, &num, data);
+    update_proj_cnt_fsz(rj as i64, ri as i64, t, s, &mut final_cnt, &mid, &num, data);
     let log_ratio = log_proj_ratio(&final_cnt, ele_proj_cnt, data);
     if data.backflow.is_some() {
         let z = crate::backflow::fsz::overlap(data, &idx, &num, &spins);
