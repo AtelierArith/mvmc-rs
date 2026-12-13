@@ -43,6 +43,34 @@ fn resident_backflow_rejects_unimplemented_combinations() {
     assert!(error.contains("NBody"), "{error}");
 }
 
+fn assert_tape_hops(
+    name: &str,
+    state: &mut State,
+    backend: &mut CudaEngine,
+    tape: &[u32],
+    mut replay: impl FnMut(&Model, &[i32], &[u32]) -> (Vec<i32>, Vec<i32>),
+) {
+    let walkers = state.resident.sampler.geom.walkers;
+    let mut configuration = state.resident.snapshot(backend).unwrap().ele;
+    let mut total_accepts = 0;
+    let full_interval = std::mem::replace(&mut state.resident.sampler.total_hops, 1);
+    for (hop, words) in tape.chunks_exact(5 * walkers).enumerate() {
+        let (expected, accepts) = replay(&state.model, &configuration, words);
+        state.resident.advance_with_tape(backend, words).unwrap();
+        let actual = state.resident.snapshot(backend).unwrap().ele;
+        assert_eq!(actual, expected, "{name} hop {hop}: configurations");
+        assert_eq!(
+            state.resident.accepted(backend).unwrap(),
+            accepts,
+            "{name} hop {hop}: per-walker acceptance increment"
+        );
+        configuration = expected;
+        total_accepts += accepts.iter().sum::<i32>();
+    }
+    state.resident.sampler.total_hops = full_interval;
+    assert!(total_accepts > 0, "{name}: tape accepted no moves");
+}
+
 #[test]
 #[ignore = "requires CUDA for resident BackFlow Opt and fixed-tape replay"]
 fn resident_backflow_normal_and_general_match_cpu() {
@@ -90,47 +118,28 @@ fn resident_backflow_normal_and_general_match_cpu() {
         }
         let mut state = State::prepare(&mut backend, model, &config).unwrap();
         state.initialize(&mut backend).unwrap();
-        let initial = state.resident.snapshot(&mut backend).unwrap();
         let tape = tape(walkers, hops);
         let m = &state.model;
         if m.fsz {
             let mut cpu = ComplexFszCpu::new(m, &m.parameters);
             assert_stage(name, "initial", &mut cpu, &state, &mut backend);
-            let host = super::fsz_tests::replay(&mut cpu, m, &initial.ele, &tape, walkers, hops);
-            state
-                .resident
-                .advance_with_tape(&mut backend, &tape)
-                .unwrap();
-            assert_eq!(state.resident.snapshot(&mut backend).unwrap().ele, host.cfg);
-            assert_eq!(
-                state.resident.accepted(&mut backend).unwrap(),
-                host.accepted
-            );
+            assert_tape_hops(name, &mut state, &mut backend, &tape, |m, cfg, words| {
+                let host = super::fsz_tests::replay(&mut cpu, m, cfg, words, walkers, 1);
+                (host.cfg, host.accepted)
+            });
             assert_stage(name, "after tape", &mut cpu, &state, &mut backend);
         } else {
             let mut cpu = Cpu::new(m, &m.parameters);
             let mut plain = Cpu::real_weights(m, &m.parameters);
             assert_stage(name, "initial", &mut cpu, &state, &mut backend);
-            let host = super::complex_tests::replay(
-                &mut cpu,
-                &mut plain,
-                m,
-                &initial.ele,
-                &tape,
-                walkers,
-                hops,
-            );
-            state
-                .resident
-                .advance_with_tape(&mut backend, &tape)
-                .unwrap();
-            assert_eq!(state.resident.snapshot(&mut backend).unwrap().ele, host.cfg);
-            assert_eq!(
-                state.resident.accepted(&mut backend).unwrap(),
-                host.accepted
-            );
+            assert_tape_hops(name, &mut state, &mut backend, &tape, |m, cfg, words| {
+                let host =
+                    super::complex_tests::replay(&mut cpu, &mut plain, m, cfg, words, walkers, 1);
+                (host.cfg, host.accepted)
+            });
             assert_stage(name, "after tape", &mut cpu, &state, &mut backend);
         }
+        let m = &state.model;
         let (update, energy, derivatives, after) =
             with_raw_exec(&mut backend, "backflow.sr", |exec| {
                 let module = crate::load_module(exec, SOURCE, KERNELS)?;
