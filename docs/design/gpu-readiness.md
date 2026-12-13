@@ -943,9 +943,8 @@ replaces the sequential kernels by whole-batch operations: the pivot search by `
 masks and `reduce_sum`, the skew rank-2 update by broadcast elementwise operations with the
 block re-skewed through `transpose` and `select`, the unit upper-triangular inverse by
 a single batched `triangular_solve_with` using `Uplo::Upper` and `Diag::Unit` (#914),
-the skew-tridiagonal solve by row
-recurrences over `[n, P]` slices, and the pivot permutations by batched one-hot permutation
-matrices applied with `dot_general`.
+the skew-tridiagonal solve by row recurrences over `[n, P]` slices, and the final
+pivot permutations by plane-indexed `gather` or batched one-hot `dot_general`.
 
 Stability (issue #466). The first version expanded the unit upper-triangular inverse as
 `(I+N)^-1 = prod_j (I + (-N)^(2^j))` (repeated squaring of the multiplier matrix). That is exact
@@ -979,6 +978,40 @@ The resident CUDA sampler does not use this reference backend.
 | 128 | 2 | f64 | 14624 → 13488 | 431.36 → 424.10 |
 | 128 | 2 | c64 | 15386 → 14250 | 642.20 → 618.30 |
 
+The final symmetric permutation (#918) takes six session operations with
+indexed gathers and eight with dense one-hot products. Two gathers cost
+O(n² P) and reuse the same `[2,n,P]` source-index and plane pairs. They
+require the CPU `dtype-i64` feature even for i32 inputs because tenferro
+0.13 normalizes indices to i64. The general gather kernel costs more per
+element than a small matrix product. The reference selects gathers from
+n = 512 for real planes and n = 256 for complex planes, based on these
+measurements. Both routes use public tenferro operations.
+
+The table isolates the permutation, including construction of the index
+pairs or dense matrix. It uses the #914 host and CPU timing protocol with
+two planes and `idx[i,k] = (i + k + 3) % n`. Each method ran once to warm
+up, then the indicated number of times. The reported time is the median
+of three runs, in milliseconds per permutation of both planes. The crossover
+can vary with the host and load.
+
+| n | repetitions | f64 dense | f64 gather | c64 dense | c64 gather |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 100 | 0.31 | 0.99 | 0.66 | 0.99 |
+| 128 | 40 | 1.40 | 3.75 | 4.47 | 3.73 |
+| 256 | 12 | 10.00 | 14.39 | 31.12 | 14.78 |
+| 384 | 5 | 31.40 | 30.08 | 102.89 | 32.59 |
+| 512 | 3 | 77.45 | 57.21 | 240.88 | 55.59 |
+| 768 | 1 | 262.30 | 125.41 | 819.74 | 129.97 |
+
+The relative order varied across repetitions at c64 n = 128 and f64
+n = 384. The thresholds use the next measured sizes where all three
+runs favored gathers.
+
+We also checked full `Backend::TenferroNative` calls at each threshold with
+two random planes, seed `11 + n`, and the existing #466 bounds. The largest
+identity residuals were 8.76e-14 (c64, 256) and 1.77e-13 (f64, 512).
+The corresponding full session counts were 28,584 and 54,190.
+
 Historical cost before #914 was about 100 session operations per elimination step
 (137 / 568 / 1631 / 2482 operations for
 `n = 2 / 6 / 16 / 24`; `MVMC_GPU_NATIVE_OPCOUNT=1` prints the count); 10 to 15 us per operation
@@ -995,7 +1028,7 @@ Gaps found while writing both (candidates for upstream requests, none filed here
 
 * no argmax / first-index-of-max operation; worked around with four operations
   (tensor4all/tenferro-rs#1976);
-* no per-matrix row/column gather or swap with batch-varying indices (StableHLO `gather` here
+* no in-place row/column swap with batch-varying indices (StableHLO `gather` here
   has no operand batching dims); worked around with one-hot masks, `select` and `reduce_sum`, an
   `O(n^2 P)` pass per step instead of `O(n P)` (tensor4all/tenferro-rs#2008);
 * `Tensor` is not `Clone` (only a deep `duplicate`), so reusing an intermediate in two places

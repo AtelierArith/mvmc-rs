@@ -2,7 +2,7 @@
 //!
 //! The LTL factorization keeps pfapack's elementwise operation order, so the real Pfaffian
 //! is expected to be bit-identical; the inverse uses a different operation order
-//! (back-substitution triangular inverse, `dot_general` permutations) and is compared with
+//! (batched triangular solve, indexed permutations) and is compared with
 //! an explicit tolerance derived from `n * eps * cond`.
 
 use mvmc_gpu::testkit::*;
@@ -174,6 +174,39 @@ fn native_uses_unit_diagonal_for_shifted_skew_entries() {
         // At most two divisions and a product in each row recurrence,
         // allowing for both real components of complex arithmetic.
         assert!(identity_residual(&planes[..16], &out.inv[..16], 4) <= 8.0 * f64::EPSILON);
+    }
+    check::<f64>();
+    check::<Complex64>();
+}
+
+#[test]
+fn native_applies_distinct_row_and_column_permutations_per_plane() {
+    fn check<T: TestScalar>() {
+        // Relabel the same four-site chain so the first pivot is at row
+        // 2, 0 or 1. Leave plane 2 singular between nonsingular neighbours.
+        let mut planes = [T::zero(); 64];
+        for (plane, order) in [(0, [0, 1, 2, 3]), (1, [1, 2, 0, 3]), (3, [2, 0, 1, 3])] {
+            let a = &mut planes[16 * plane..][..16];
+            for (edge, pair) in order.windows(2).enumerate() {
+                let value = T::from_pair((edge + 1) as f64, 0.5);
+                a[pair[0] + 4 * pair[1]] = value;
+                a[pair[1] + 4 * pair[0]] = -value;
+            }
+        }
+        let reference = pfaffian_inverse_batched(&Backend::CpuPfapack, &planes, 4, 2, 2).unwrap();
+        let out = pfaffian_inverse_batched(&Backend::TenferroNative, &planes, 4, 2, 2).unwrap();
+        assert_eq!(out.status, reference.status);
+        assert_eq!(out.status[2], PlaneStatus::ZeroPivot { row: 3 });
+        for plane in [0, 1, 3] {
+            assert_eq!(out.status[plane], PlaneStatus::Ok);
+            let a = &planes[16 * plane..][..16];
+            let inv = &out.inv[16 * plane..][..16];
+            let expected = &reference.inv[16 * plane..][..16];
+            assert!(inv.iter().all(|v| v.modulus().is_finite()));
+            // Apply the existing condition-scaled inverse residual bound
+            // from issue #466.
+            assert!(identity_residual(a, inv, 4) <= 4.0 * f64::EPSILON * fro(a) * fro(expected));
+        }
     }
     check::<f64>();
     check::<Complex64>();
