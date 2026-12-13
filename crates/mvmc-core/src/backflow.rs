@@ -297,18 +297,31 @@ pub fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrix
     }
 }
 
-/// C backflow_stable.c BFStableFactor_{real,fcmp}. For A=[0 F; -F^T 0]
-/// the Pfaffian is (-1)^(Ne*(Ne-1)/2) det F. Factor the authoritative
-/// down-up Slater block once, using the workspace's existing LP64 LAPACK.
-/// When requested, replace F by its inverse for a nonsingular block.
+// C BFStableFactor uses (-1)^(Ne*(Ne-1)/2) det F for the normal block.
+// tenferro returns F = P L U, so the inverse solves L Y = P^T, U X = Y.
+// Keep one serial engine on each worker across proposal and commit calls.
+thread_local! {
+    static ENGINE: std::cell::RefCell<crate::tenferro_engine::SerialEngine> =
+        std::cell::RefCell::new(crate::tenferro_engine::SerialEngine::new());
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FactorMode {
+    Proposal,
+    Committed,
+    GeneralInverse,
+}
+
 fn factor(
     f: &mut [Complex64],
-    pivot: &mut [i32],
+    n: usize,
     complex: bool,
-    invert: bool,
+    mode: FactorMode,
     qp: usize,
 ) -> Result<Complex64, CalcMAllError> {
-    let n = pivot.len();
+    use tenferro_linalg::{LinalgOps, TriangularSolveOptions, Uplo};
+    use tenferro_tensor::TypedTensorView;
+    let invert = mode != FactorMode::Proposal;
     assert_eq!(f.len(), n * n);
     if n == 0 {
         return Err(CalcMAllError::InputShape {
@@ -318,70 +331,62 @@ fn factor(
     if f.iter().any(|z| !z.is_finite()) {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
-    let dim = i32::try_from(n).expect("validated Ne fits C int");
-    let mut real: Vec<f64> = if complex {
-        vec![]
-    } else {
-        f.iter().map(|z| z.re).collect()
-    };
-    let mut info = 0;
-    // SAFETY: n positive, both active matrices have n*n column-major
-    // entries, leading dimension n, and pivot has exactly n slots.
-    unsafe {
-        if complex {
-            lapack::zgetrf(dim, dim, f, dim, pivot, &mut info);
-        } else {
-            lapack::dgetrf(dim, dim, &mut real, dim, pivot, &mut info);
-        }
-    }
-    assert!(info >= 0);
-    if info > 0 {
-        return if invert {
-            Err(CalcMAllError::ZeroPivot {
-                qp,
-                info: info as usize,
+    // Instantiate the same operations for the two concrete tensor dtypes.
+    macro_rules! factor_typed {
+        ($block:expr) => {{
+            ENGINE.with_borrow_mut(|engine| {
+                engine.exec(|e| {
+                    let shape = [n, n];
+                    let a = TypedTensorView::from_col_major(&shape, $block)?;
+                    let lu = a.lu(e)?;
+                    let u = lu.u.host_data()?;
+                    let mut det = Complex64::from(lu.parity.host_data()?[0]);
+                    for i in 0..n {
+                        let diag = Complex64::from(u[i * (n + 1)]);
+                        if diag == Complex64::ZERO {
+                            return Ok(if invert {
+                                Err(CalcMAllError::ZeroPivot { qp, info: i + 1 })
+                            } else {
+                                Ok(Complex64::ZERO)
+                            });
+                        }
+                        if mode != FactorMode::GeneralInverse {
+                            det *= diag;
+                        }
+                    }
+                    if n & 2 != 0 {
+                        det = -det;
+                    }
+                    if invert {
+                        let pt = TypedTensorView::from_slice(
+                            shape,
+                            [n as isize, 1],
+                            0,
+                            lu.p.host_data()?,
+                        )?;
+                        let y = lu.l.triangular_solve(&pt, e)?;
+                        let upper = TriangularSolveOptions::default().uplo(Uplo::Upper);
+                        let x = lu.u.triangular_solve_with(&y, &upper, e)?;
+                        for (dst, &src) in f.iter_mut().zip(x.host_data()?) {
+                            *dst = src.into();
+                        }
+                    }
+                    Ok(Ok(det))
+                })
             })
-        } else {
-            Ok(Complex64::ZERO)
-        };
+        }};
     }
-    let mut pf = if n & 2 == 0 {
-        Complex64::ONE
+    let pf = if complex {
+        factor_typed!(&*f)
     } else {
-        -Complex64::ONE
-    };
-    for (i, &p) in pivot.iter().enumerate() {
-        if p as usize != i + 1 {
-            pf = -pf;
-        }
-        let k = i * n + i;
-        if complex {
-            pf *= f[k];
-        } else {
-            pf.re *= real[k];
-        }
+        let real: Vec<_> = f.iter().map(|z| z.re).collect();
+        factor_typed!(&real)
     }
-    if !pf.is_finite() {
+    .map_err(|_| CalcMAllError::InputShape {
+        reason: "tenferro BackFlow block factorization failed",
+    })??;
+    if !pf.is_finite() || (invert && f.iter().any(|z| !z.is_finite())) {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
-    }
-    if invert {
-        // SAFETY: same dimensions and successful GETRF pivots as above,
-        // plus the GETRI minimum workspace of n elements.
-        unsafe {
-            if complex {
-                let mut work = vec![Complex64::ZERO; n];
-                lapack::zgetri(dim, f, dim, pivot, &mut work, dim, &mut info);
-            } else {
-                let mut work = vec![0.0; n];
-                lapack::dgetri(dim, &mut real, dim, pivot, &mut work, dim, &mut info);
-                for (z, value) in f.iter_mut().zip(real) {
-                    *z = value.into();
-                }
-            }
-        }
-        if info != 0 || f.iter().any(|z| !z.is_finite()) {
-            return Err(CalcMAllError::NonFinitePfaffian { qp });
-        }
     }
     Ok(pf)
 }
@@ -511,7 +516,6 @@ pub(crate) fn occupied_range(
     let skew = mode == Evaluation::Skew;
     let n = if skew { 2 * ne } else { ne };
     let mut f = vec![Complex64::ZERO; n * n];
-    let mut pivots = vec![0; if skew { 0 } else { ne }];
     let mut skew_pivots = vec![pfapack::PivotIndex1Based(0); if skew { n } else { 0 }];
     let mut ip = Complex64::ZERO;
     for qp in sectors {
@@ -542,9 +546,13 @@ pub(crate) fn occupied_range(
         } else {
             factor(
                 &mut f,
-                &mut pivots,
+                ne,
                 all_complex,
-                mode == Evaluation::Prepare,
+                if mode == Evaluation::Prepare {
+                    FactorMode::Committed
+                } else {
+                    FactorMode::Proposal
+                },
                 qp,
             )?
         };
@@ -570,14 +578,13 @@ pub(crate) fn refresh(
     let ne = ele_idx.len() / 2;
     let complex = matrix.pf_m_real.is_empty();
     let mut f = vec![Complex64::ZERO; ne * ne];
-    let mut pivots = vec![0; ne];
     for qp in 0..matrix.pf_m.len() {
         for (j, &down) in ele_idx[ne..].iter().enumerate() {
             for (i, &up) in ele_idx[..ne].iter().enumerate() {
                 f[j * ne + i] = -matrix.slater_elm.get(qp, n + down as usize, up as usize);
             }
         }
-        let pf = factor(&mut f, &mut pivots, complex, true, qp)?;
+        let pf = factor(&mut f, ne, complex, FactorMode::Committed, qp)?;
         matrix.pf_m[qp] = pf;
         let inv = matrix.inv_m.qp_matrix_slice_mut(qp);
         inv.fill(Complex64::ZERO);
@@ -735,6 +742,32 @@ mod tests {
             opt_flags: vec![0; 20],
         });
         data
+    }
+
+    #[test]
+    fn occupied_lu_tracks_permutation_sign_and_inverse_orientation() {
+        // Three-cycle pivot permutation P != P^T and the negative n=3
+        // skew-block sign. Complex entries exercise transpose vs adjoint.
+        for complex in [false, true] {
+            let z = Complex64::new(2., f64::from(complex));
+            let mut f = [Complex64::ZERO; 9];
+            f[1] = z;
+            f[5] = 3.0.into();
+            f[6] = 4.0.into();
+            let original = f;
+            let pf = factor(&mut f, 3, complex, FactorMode::Committed, 0).unwrap();
+            assert!((pf + 12. * z).norm() < 64. * f64::EPSILON);
+            for j in 0..3 {
+                for i in 0..3 {
+                    let product: Complex64 =
+                        (0..3).map(|k| original[i + 3 * k] * f[k + 3 * j]).sum();
+                    assert!((product - f64::from(i == j)).norm() < 16. * f64::EPSILON);
+                }
+            }
+            let mut swap = [Complex64::ZERO, z, Complex64::ONE, Complex64::ZERO];
+            let pf = factor(&mut swap, 2, complex, FactorMode::Proposal, 0).unwrap();
+            assert!((pf - z).norm() < 8. * f64::EPSILON);
+        }
     }
 
     #[test]
