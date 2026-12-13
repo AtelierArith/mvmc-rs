@@ -259,13 +259,16 @@ pub fn make_proj_cnt(proj_cnt: &mut [i64], ele_num: &[i64], data: &ExpertModeDat
             }
         }
     }
-    if layout.n_spinjastrow != 0 {
-        for (ri, row) in data.spinjastrow_idx.iter().take(n_site).enumerate() {
+    if layout.n_spinjastrow != 0 && !data.spinjastrow_idx.is_empty() {
+        for ri in 0..n_site {
             let mi = n0[ri] - n1[ri];
             if mi == 0 {
                 continue;
             }
-            for (rj, &class) in row.iter().take(n_site).enumerate().skip(ri + 1) {
+            for rj in (ri + 1)..n_site {
+                let Some(&class) = data.spinjastrow_idx.get(ri + n_site * rj) else {
+                    continue;
+                };
                 if let Some(class) = usize::try_from(class)
                     .ok()
                     .filter(|&i| i < layout.n_spinjastrow)
@@ -356,11 +359,7 @@ pub fn update_proj_cnt_fsz(
         let dt = 1 - 2 * i64::from(spin_to);
         let m = |site| n0[site] - n1[site];
         let mut add_pair = |a: usize, b: usize, increment| {
-            if let Some(&class) = data
-                .spinjastrow_idx
-                .get(a.min(b))
-                .and_then(|row| row.get(a.max(b)))
-            {
+            if let Some(&class) = data.spinjastrow_idx.get(a.min(b) + n_site * a.max(b)) {
                 if let Some(class) = usize::try_from(class)
                     .ok()
                     .filter(|&i| i < layout.n_spinjastrow)
@@ -749,17 +748,17 @@ mod tests {
     fn spinjastrow_hops_and_spin_flips_match_integer_rebuild() {
         let mut data = small_data();
         data.spinjastrow_params = vec![Complex64::ZERO; 2];
+        // Only the upper triangle is canonical. Mask the other half so a
+        // transposed lookup would produce the wrong projection counts.
         data.spinjastrow_idx = (0..4)
-            .map(|i| {
-                (0..4)
-                    .map(|j| if i == j { -1 } else { (i + j) % 2 })
-                    .collect()
-            })
+            .flat_map(|j| (0..4).map(move |i| if i < j { (i + j) % 2 } else { -1 }))
             .collect();
         let n_proj = data.projection_layout().n_proj;
         let mut old = vec![0; n_proj];
         let mut delta = vec![0; n_proj];
         let mut rebuilt = vec![0; n_proj];
+        make_proj_cnt(&mut old, &[1, 1, 1, 1, 0, 0, 0, 0], &data);
+        assert_eq!(&old[data.projection_layout().spinjastrow_offset..], &[2, 4]);
         for bits in 0..256 {
             let mut occupancy: [i64; 8] = std::array::from_fn(|i| i64::from(bits >> i & 1));
             make_proj_cnt(&mut old, &occupancy, &data);

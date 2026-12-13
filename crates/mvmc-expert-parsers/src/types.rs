@@ -1014,8 +1014,8 @@ pub struct ExpertModeData {
     pub jastrow_idx: Vec<Vec<i64>>,
     /// SpinJastrow coefficients in declared class order.
     pub spinjastrow_params: Vec<Complex64>,
-    /// SpinJastrow site-pair to class lookup.
-    pub spinjastrow_idx: Vec<Vec<i64>>,
+    /// SpinJastrow site-pair to class lookup, column-major (`i + Nsite*j`).
+    pub spinjastrow_idx: Vec<i64>,
 
     /// DH2 tables in definition-index order; neighbor site IDs are zero-based.
     pub doublon_holon_2site_indices: Vec<DoublonHolon2SiteIndex>,
