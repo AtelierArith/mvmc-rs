@@ -27,6 +27,7 @@ use std::io::Write;
 use std::ops::{Add, Mul, Neg, Sub};
 use std::path::Path;
 use tenferro_cpu::CpuEngine;
+use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{
     DotGeneralConfig, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
 };
@@ -295,58 +296,25 @@ struct Geometry {
     nkg: [i64; 3],
 }
 
-fn invert3(a: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], Error> {
-    // LU factorisation with partial pivoting (dgetrf) and inverse (dgetri).
-    let mut lu = a;
-    let mut piv = [0usize; 3];
-    for k in 0..3 {
-        let mut p = k;
-        for i in k + 1..3 {
-            if lu[i][k].abs() > lu[p][k].abs() {
-                p = i;
-            }
-        }
-        piv[k] = p;
-        if lu[p][k] == 0.0 {
-            return Err(Error::Other(
-                "singular lattice vectors in geometry file".to_string(),
-            ));
-        }
-        lu.swap(k, p);
-        for i in k + 1..3 {
-            lu[i][k] /= lu[k][k];
-            for j in k + 1..3 {
-                lu[i][j] -= lu[i][k] * lu[k][j];
-            }
-        }
+fn reciprocal(engine: &mut CpuEngine, direct: &[[f64; 3]; 3]) -> Result<[[f64; 3]; 3], Error> {
+    // The columns of transpose(direct) are the three contiguous Rust rows.
+    let error = || Error::Other("singular lattice vectors in geometry file".to_string());
+    let view = TypedTensorView::from_col_major(&[3, 3], direct.as_flattened())
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let inverse = view.inv(engine).map_err(|_| error())?;
+    let data = inverse
+        .host_data()
+        .map_err(|e| Error::Other(e.to_string()))?;
+    if !data.iter().all(|x| x.is_finite()) {
+        return Err(error());
     }
-    let mut inv = [[0.0f64; 3]; 3];
-    for col in 0..3 {
-        let mut b = [0.0f64; 3];
-        b[col] = 1.0;
-        // Apply the row interchanges in order.
-        for k in 0..3 {
-            b.swap(k, piv[k]);
-        }
-        for i in 0..3 {
-            for j in 0..i {
-                b[i] -= lu[i][j] * b[j];
-            }
-        }
-        for i in (0..3).rev() {
-            for j in i + 1..3 {
-                b[i] -= lu[i][j] * b[j];
-            }
-            b[i] /= lu[i][i];
-        }
-        for i in 0..3 {
-            inv[i][col] = b[i];
-        }
-    }
-    Ok(inv)
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| data[i + 3 * j])
+    }))
 }
 
 fn read_geometry(
+    engine: &mut CpuEngine,
     cwd: &Path,
     geometry_arg: &str,
     nsite: i64,
@@ -488,14 +456,7 @@ fn read_geometry(
         fmt_i(3, nkg[1]),
         fmt_i(3, nkg[2])
     ))?;
-    // Reciprocal lattice vector: inverse of transpose(direct).
-    let mut transposed = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            transposed[i][j] = direct[j][i];
-        }
-    }
-    let recipr = invert3(transposed)?;
+    let recipr = reciprocal(engine, &direct)?;
     con.list(|r| {
         r.str("    Reciplocal lattice vector :");
     })?;
@@ -964,6 +925,7 @@ fn read_corrfile(
 
 /// Fourier transformation: `cor_k(ik, 6, norb, norb, nwfc)` flattened with `ik` fastest.
 fn fourier_cor(
+    engine: &mut CpuEngine,
     g: &Geometry,
     kvec: &[[f64; 3]],
     nwfc: usize,
@@ -1001,7 +963,6 @@ fn fourier_cor(
     if nk == 0 || groups == 0 {
         return Ok(cor_k);
     }
-    let mut engine = CpuEngine::serial();
     let contract = DotGeneralConfig {
         lhs_contracting_dims: [1].into_iter().collect(),
         rhs_contracting_dims: [0].into_iter().collect(),
@@ -1345,11 +1306,12 @@ pub fn run(
 ) -> Result<(), Error> {
     let mut con = Console { out: stdout };
     let params = read_filename(cwd, namelist, &mut con)?;
-    let geo = read_geometry(cwd, geometry, params.nsite, &mut con)?;
+    let mut engine = CpuEngine::serial();
+    let geo = read_geometry(&mut engine, cwd, geometry, params.nsite, &mut con)?;
     let (kvec, ikk) = set_kpoints(&geo, &mut con)?;
     let (indx, ncor1, ncor2) = read_corrindx(cwd, &params, &geo, &mut con)?;
     let cor = read_corrfile(cwd, &params, &geo, &indx, ncor1, ncor2)?;
-    let cor_k = fourier_cor(&geo, &kvec, params.filetail.len(), &cor)
+    let cor_k = fourier_cor(&mut engine, &geo, &kvec, params.filetail.len(), &cor)
         .map_err(|e| Error::Other(format!("Fourier contraction failed: {e}")))?;
     output_cor(cwd, &params, &geo, &kvec, ikk, &cor_k, &mut con)?;
     con.blank()?;
@@ -1363,6 +1325,21 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_pivots_and_rejects_degenerate_cells() {
+        let mut engine = CpuEngine::serial();
+        let a = [[0., 2., 0.], [0., 1., 4.], [3., 0., 0.]];
+        let b = reciprocal(&mut engine, &a).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                let dot = a[i].iter().zip(b[j]).map(|(x, y)| x * y).sum::<f64>();
+                assert!((dot - f64::from(i == j)).abs() <= 8. * f64::EPSILON);
+            }
+        }
+        let e = reciprocal(&mut engine, &[a[0], a[1], a[0]]).unwrap_err();
+        assert_eq!(e.to_string(), "singular lattice vectors in geometry file");
+    }
 
     #[test]
     fn fourier_channels_preserve_orbitals_and_wave_functions() {
@@ -1390,7 +1367,14 @@ mod tests {
                 .map(|i| C::new(i as f64 + 1., 3. - i as f64))
                 .collect(),
         };
-        let result = fourier_cor(&geo, &[[0.; 3], [0.5, 0., 0.]], 3, &cor).unwrap();
+        let result = fourier_cor(
+            &mut CpuEngine::serial(),
+            &geo,
+            &[[0.; 3], [0.5, 0., 0.]],
+            3,
+            &cor,
+        )
+        .unwrap();
         for (col, &[x, y]) in cor.data.as_chunks::<2>().0.iter().enumerate() {
             for (k, sign) in [1., -1.].into_iter().enumerate() {
                 let expected = if col % 6 < 2 {

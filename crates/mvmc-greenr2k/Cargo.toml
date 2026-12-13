@@ -21,3 +21,4 @@ path = "src/main.rs"
 num-complex = { workspace = true }
 tenferro-tensor = { workspace = true }
 tenferro-cpu = { workspace = true }
+tenferro-linalg = { workspace = true }
