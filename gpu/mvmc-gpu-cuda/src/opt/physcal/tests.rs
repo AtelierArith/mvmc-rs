@@ -71,11 +71,12 @@ fn physcal_explicit_input_parameters_override_fixed_parameters() {
         "===\nNGutzwillerIdx 4\nComplexType 0\n===\n===\n0 0.625 0\n1 0.75 0\n2 0.875 0\n3 1 0\n",
     )
     .unwrap();
-    fs::write(
-        dir.join("orbital-input.def"),
-        "===\nNOrbitalIdx 1\nComplexType 0\n===\n===\n0 0.875 0\n",
-    )
-    .unwrap();
+    let orbitals = baseline.data.slater_params.len();
+    let mut orbital_input = format!("===\nNOrbitalIdx {orbitals}\nComplexType 0\n===\n===\n");
+    // The C reader consumes one record per declared orbital and permits repeated indices.
+    orbital_input.push_str(&"0 0.375 0\n".repeat(orbitals - 1));
+    orbital_input.push_str("0 0.875 0\n");
+    fs::write(dir.join("orbital-input.def"), orbital_input).unwrap();
     let overlaid = Model::prepare_physcal(
         &namelist,
         &OptConfig::default(),

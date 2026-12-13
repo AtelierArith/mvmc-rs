@@ -263,10 +263,19 @@ mod tests {
     fn output_is_c_parameter_record_and_roundtrips_loaded_values() {
         let mut data = mvmc_expert_parsers::parse_expert_mode_files(input()).unwrap();
         let n = data.count_variational_parameters();
+        let real_projection_width = data.projection_layout().dh2_offset;
         let result = OptResult {
             energies: vec![-12.25, -12.5],
             parameters: (0..n).map(|k| 0.125 + k as f64 / 17.).collect(),
-            parameters_imag: (0..n).map(|k| -0.0625 - k as f64 / 31.).collect(),
+            parameters_imag: (0..n)
+                .map(|k| {
+                    if k < real_projection_width {
+                        0.0
+                    } else {
+                        -0.0625 - k as f64 / 31.
+                    }
+                })
+                .collect(),
             seed: 79,
             walkers: 8,
             cg_iterations: vec![7, -3],

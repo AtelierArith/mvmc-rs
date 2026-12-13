@@ -535,9 +535,9 @@ fn resident_scope_accepts_rbm_factors() {
     fs::remove_dir_all(minimal.parent().unwrap()).unwrap();
 }
 
-/// Complex RBM coefficients are rejected before CUDA, as other complex parameters.
+/// A complex RBM definition is rejected before CUDA.
 #[test]
-fn resident_scope_rejects_complex_rbm_coefficients() {
+fn resident_scope_rejects_a_complex_rbm_definition() {
     let input = edited(
         "rbm-complex",
         &[
@@ -562,7 +562,10 @@ fn resident_scope_rejects_complex_rbm_coefficients() {
         Model::prepare_physcal(&input, &cfg(), None).map(|_| ()),
     ] {
         let error = result.expect_err("complex RBM accepted");
-        assert!(error.contains("finite and real"), "{error}");
+        assert!(
+            error.contains("complex mode does not support RBM"),
+            "{error}"
+        );
     }
     fs::remove_dir_all(input.parent().unwrap()).unwrap();
 }
