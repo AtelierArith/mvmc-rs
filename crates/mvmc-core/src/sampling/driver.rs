@@ -429,8 +429,7 @@ pub fn vmc_make_sample_real_engine<
     }
     let mut pf_m_new = vec![0.0_f64; n_qp_full];
     let mut proj_cnt_new = vec![0_i64; tmp_ele_proj_cnt.len()];
-    // Issue #669: C's real sampler omits the RBM factor (a C defect); follow the complex
-    // sampler's counters from the initial or restored configuration (C `MakeRBMCnt`).
+    // C 1.5.0 MakeRBMCnt starts from the initial or restored configuration.
     let rbm_cfg = crate::sampling::rbm::RbmConfig::from(data);
     let use_rbm = data.has_rbm_terms();
     let mut rbm_cnt_old = if use_rbm {

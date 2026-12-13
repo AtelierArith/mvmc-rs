@@ -779,7 +779,8 @@ fn parse_file_by_type(
             let section =
                 rbm::parse_rbm_content(&read_def_file(path)?, index, data.modpara.nsite, hidden)?;
             data.rbm_section_widths[index] = section.width;
-            let complex = section.is_complex;
+            let complex = section.complex_type > 0;
+            complex_header = Some((kind, section.complex_type));
             let zero = num_complex::Complex64::new(0.0, 0.0);
             match index {
                 0 => {
@@ -969,6 +970,7 @@ fn parse_file_by_type(
             "DH4" => (key, data.doublon_holon_4site_complex),
             "Gutzwiller" => (key, data.gutzwiller_terms.iter().any(|t| t.is_complex)),
             "Jastrow" => (key, data.jastrow_terms.iter().any(|t| t.is_complex)),
+            k if rbm::SECTION_NAMES.contains(&k) => (key, header > 0),
             _ => ("Orbitals", data.orbital_terms.iter().any(|t| t.is_complex)),
         };
         data.native_complex_declarations

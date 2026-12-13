@@ -7,7 +7,7 @@
 //! Computed declared Slater values use explicit numerical bounds against C. The
 //! caller MUST seed the SFMT RNG before calling `init_parameter`.
 //!
-//! Real/complex Slater initialization includes Gutzwiller/Jastrow/DH2/DH4 declarations.
+//! Global dispatch includes the nine RBM headers since mVMC 1.5.0.
 //! RBM coefficients consume draws in canonical section/index order before Slater.
 
 use num_complex::Complex64;
@@ -22,7 +22,32 @@ use crate::types::ExpertModeData;
 /// declarations programmatically, clear both native metadata maps first.
 pub fn all_complex_flag(data: &ExpertModeData) -> Result<bool, &'static str> {
     let mut sum = 0_i64;
-    for (key, declaration) in [
+    let rbm_declarations = [
+        data.charge_rbm_phys_layer_terms
+            .iter()
+            .any(|t| t.is_complex),
+        data.spin_rbm_phys_layer_terms.iter().any(|t| t.is_complex),
+        data.general_rbm_phys_layer_terms
+            .iter()
+            .any(|t| t.is_complex),
+        data.charge_rbm_hidden_layer_terms
+            .iter()
+            .any(|t| t.is_complex),
+        data.spin_rbm_hidden_layer_terms
+            .iter()
+            .any(|t| t.is_complex),
+        data.general_rbm_hidden_layer_terms
+            .iter()
+            .any(|t| t.is_complex),
+        data.charge_rbm_phys_hidden_terms
+            .iter()
+            .any(|t| t.is_complex),
+        data.spin_rbm_phys_hidden_terms.iter().any(|t| t.is_complex),
+        data.general_rbm_phys_hidden_terms
+            .iter()
+            .any(|t| t.is_complex),
+    ];
+    let projection_declarations = [
         (
             "Gutzwiller",
             data.gutzwiller_terms.iter().any(|t| t.is_complex),
@@ -30,7 +55,11 @@ pub fn all_complex_flag(data: &ExpertModeData) -> Result<bool, &'static str> {
         ("Jastrow", data.jastrow_terms.iter().any(|t| t.is_complex)),
         ("DH2", data.doublon_holon_2site_complex),
         ("DH4", data.doublon_holon_4site_complex),
-    ] {
+    ];
+    let rbm_declarations = crate::parsers::rbm::SECTION_NAMES
+        .into_iter()
+        .zip(rbm_declarations);
+    for (key, declaration) in projection_declarations.into_iter().chain(rbm_declarations) {
         if let Some(&header) = data.native_complex_headers.get(key) {
             if data.native_complex_declarations.get(key) != Some(&declaration) {
                 return Err("loaded complex declaration changed without clearing native metadata");

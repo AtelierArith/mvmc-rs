@@ -27,6 +27,11 @@ positive sampling counts and greenr2k. Existing 1.4.0 and develop comparisons
 retain their original references. The [coverage summary](BACKFLOW.md)
 records the release differences and remaining gaps.
 
+Issue #818 uses C 1.5.0 for the nine RBM declarations, real normal-orbital
+sampling and the real RBM restrictions on Lanczos and update path 2. The
+existing FSZ + RBM extension from #403 retains its independent
+full-recomputation tests.
+
 ## C reference version
 
 **Decision (2026-11-05):** the C numerical authority moves from mVMC 1.3.0

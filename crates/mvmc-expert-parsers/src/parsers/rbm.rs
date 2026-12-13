@@ -19,8 +19,8 @@ pub const SECTION_NAMES: [&str; 9] = [
 pub struct RbmSection {
     /// Positive width read from the second physical header line.
     pub width: usize,
-    /// Positive local complex flag enables imaginary optimization flags.
-    pub is_complex: bool,
+    /// Raw C header. Positive values enable imaginary optimization flags.
+    pub complex_type: i32,
     /// Raw flags in pair order; printed labels do not choose slots.
     pub opt_flags: BTreeMap<i64, i64>,
     /// Final coordinate rows followed by their coefficient index.
@@ -53,11 +53,10 @@ pub fn parse_rbm_content(
         .filter(|&v| v > 0)
         .ok_or_else(|| invalid("RBM declaration requires a positive width"))?
         as usize;
-    let is_complex = fields(lines[2])
+    let complex_type = fields(lines[2])
         .nth(1)
         .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(0)
-        > 0;
+        .unwrap_or(0);
     let dimension = |value| {
         usize::try_from(value)
             .ok()
@@ -141,7 +140,7 @@ pub fn parse_rbm_content(
     }
     Ok(RbmSection {
         width,
-        is_complex,
+        complex_type,
         opt_flags,
         mappings,
     })

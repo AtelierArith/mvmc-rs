@@ -257,10 +257,9 @@ impl<S: RealPfStage, R: Reducer + ?Sized> RepairRecovery for EngineRecovery<'_, 
 
 /// RBM counters of one walker (C `TmpRBMCnt` and its candidate `rbmCntNew`).
 ///
-/// C's real sampler (`vmcmake_real.c`) has no RBM code, a C defect (issue #669,
-/// tmisawa/Julia-mVMC#59). Rust follows C's complex normal sampler (`vmcmake.c`): every
-/// proposal adds `LogRBMRatio` of the `UpdateRBMCnt` counters to the Metropolis exponent, and
-/// an accepted move keeps the candidate counters.
+/// C 1.5.0's real and complex normal samplers add `LogRBMRatio` of the
+/// `UpdateRBMCnt` counters to the Metropolis exponent. An accepted move keeps
+/// the candidate counters.
 pub struct RbmCounters<'a> {
     /// RBM tables and coefficients.
     pub cfg: &'a RbmConfig<'a>,

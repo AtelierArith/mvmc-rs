@@ -165,7 +165,7 @@ pub fn refresh_rbm_optimization_flags(
                 .get_mut(component..end)
                 .ok_or_else(|| invalid("selected RBM flags exceed existing capacity"))?;
             pair[0] = flag;
-            pair[1] = if section.is_complex { flag } else { 0 };
+            pair[1] = if section.complex_type > 0 { flag } else { 0 };
         }
     }
     data.optimization_flags = staged;
