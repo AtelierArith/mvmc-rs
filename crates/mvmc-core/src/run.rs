@@ -488,7 +488,18 @@ impl ExpertInput {
         config: RunConfig,
         reducer: &R,
     ) -> Result<RunSummary, String> {
-        run_para_opt_input(|_| Ok(self), config, reducer)
+        self.run_para_opt_with_preflight(config, reducer, None)
+    }
+
+    /// Optionally agree on input preparation across independent MPI runs before sampling.
+    /// Parameter initialization and sampling still use the calculation's own reducer.
+    pub fn run_para_opt_with_preflight<R: Reducer + ReducerAsDyn + ?Sized>(
+        self,
+        config: RunConfig,
+        reducer: &R,
+        preflight: Option<&dyn Reducer>,
+    ) -> Result<RunSummary, String> {
+        run_para_opt_input(|_| Ok(self), config, reducer, preflight)
     }
 }
 
@@ -1720,26 +1731,41 @@ pub fn run_para_opt_from_namelist_with_reducer<R: Reducer + ReducerAsDyn + ?Size
     reducer: &R,
 ) -> Result<RunSummary, String> {
     let parse = |enable_opt_trans| ExpertInput::parse(namelist_path, enable_opt_trans);
-    run_para_opt_input(parse, config, reducer)
+    run_para_opt_input(parse, config, reducer, None)
 }
 
 fn run_para_opt_input<R: Reducer + ReducerAsDyn + ?Sized>(
     load: impl FnOnce(bool) -> Result<ExpertInput, String>,
     config: RunConfig,
     reducer: &R,
+    preflight: Option<&dyn Reducer>,
 ) -> Result<RunSummary, String> {
-    collective_result(
+    // No rank should wait for input when another has rejected the run options.
+    let input = collective_result(
         validate_run_options(&config),
         reducer,
         "optimization configuration",
-    )?;
-    // No rank should wait for input when another has rejected the run options.
-    let input = load(config.enable_opt_trans);
+    )
+    .and_then(|()| load(config.enable_opt_trans));
     let flags = TimerEnv::from_env();
     if flags.enabled() {
-        run_para_opt_timed(input, config, reducer, &mut CTimer::<true>::new(), flags)
+        run_para_opt_timed(
+            input,
+            config,
+            reducer,
+            preflight,
+            &mut CTimer::<true>::new(),
+            flags,
+        )
     } else {
-        run_para_opt_timed(input, config, reducer, &mut CTimer::<false>::new(), flags)
+        run_para_opt_timed(
+            input,
+            config,
+            reducer,
+            preflight,
+            &mut CTimer::<false>::new(),
+            flags,
+        )
     }
     .map(|(summary, _, _)| summary)
 }
@@ -1761,6 +1787,7 @@ pub fn run_para_opt_from_namelist_observed<R: Reducer + ReducerAsDyn + ?Sized>(
         ExpertInput::parse(namelist_path, config.enable_opt_trans),
         config,
         reducer,
+        None,
         &mut CTimer::<false>::new(),
         TimerEnv::from_env(),
     )
@@ -1801,15 +1828,12 @@ fn validate_optimization_window(nsteps: i64, nsmp: i64) -> Result<(), String> {
     Ok(())
 }
 
-fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
+fn prepare_para_opt<const TIMED: bool, R: Reducer + ?Sized>(
     input: Result<ExpertInput, String>,
-    config: RunConfig,
+    config: &RunConfig,
     reducer: &R,
     timer: &mut CTimer<TIMED>,
-    flags: TimerEnv,
-) -> Result<(RunSummary, VmcOptimizationState, Sfmt19937Rng), String> {
-    timer.reset();
-    timer.diagnostics = flags;
+) -> Result<(ExpertModeData, i64, Sfmt19937Rng), String> {
     let parsed = (|| {
         let input = input?;
         if input.enable_opt_trans != config.enable_opt_trans {
@@ -1855,6 +1879,24 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
         Ok(())
     })();
     collective_result(loaded, reducer, "optimization parameter load")?;
+    Ok((data, effective_nsmp, rng))
+}
+
+fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
+    input: Result<ExpertInput, String>,
+    config: RunConfig,
+    reducer: &R,
+    preflight: Option<&dyn Reducer>,
+    timer: &mut CTimer<TIMED>,
+    flags: TimerEnv,
+) -> Result<(RunSummary, VmcOptimizationState, Sfmt19937Rng), String> {
+    timer.reset();
+    timer.diagnostics = flags;
+    let prepared = prepare_para_opt(input, &config, reducer, timer);
+    let (mut data, effective_nsmp, mut rng) = match preflight {
+        Some(world) => collective_result(prepared, world, "MultiDef parameter preparation"),
+        None => prepared,
+    }?;
     // C SyncModifiedParameter(comm0): publish root parameters before local gauge fixing.
     sync_modified(&mut data, reducer);
     timer.stop(13);

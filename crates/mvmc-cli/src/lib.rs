@@ -184,6 +184,13 @@ fn parse_c_int(option: char, text: &str) -> Result<i64, String> {
 /// Entry point of the `mvmc` driver (the `mvmc` binary calls it). Parses
 /// `std::env::args`, runs, and exits the process with the C-compatible status.
 pub fn run_cli() {
+    let status = run_cli_status();
+    if status != 0 {
+        process::exit(status);
+    }
+}
+
+fn run_cli_status() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let program = args.first().map(String::as_str).unwrap_or("mvmc");
 
@@ -566,6 +573,14 @@ pub fn run_cli() {
     #[cfg(feature = "mpi")]
     let mpi_context: Option<&mvmc_core::mpi::MpiContext> =
         mpi_group.as_ref().or(mpi_world.as_ref());
+    // Independent groups share input failure and final exit status on MPI_COMM_WORLD.
+    #[cfg(feature = "mpi")]
+    let job = mpi_group
+        .as_ref()
+        .and(mpi_world.as_ref())
+        .map(|context| context as &dyn mvmc_core::Reducer);
+    #[cfg(not(feature = "mpi"))]
+    let job: Option<&dyn mvmc_core::Reducer> = None;
     #[cfg(not(feature = "mpi"))]
     if let (Some(n), Some(list)) = (multi_def, &dir_list) {
         init_multi_def(n, list);
@@ -623,10 +638,14 @@ pub fn run_cli() {
                 mvmc_core::InitialDef::Path(_) => "path",
             }
         );
-        agree_controls(&controls, context).unwrap_or_else(|error| {
+        if let Err(error) = agree_preflight(
+            agree_controls(&controls, context),
+            job,
+            "MultiDef CLI controls",
+        ) {
             eprintln!("error: {error}");
-            process::exit(1);
-        });
+            return job_status(job, 1);
+        }
     }
 
     // Validate the definitions that will determine both the communicator and the run.
@@ -635,6 +654,13 @@ pub fn run_cli() {
             .map_err(|error| format!("could not parse Expert input: {error}"))?;
         let data = input.data();
         select_calculation(data.modpara.vmc_calc_mode, physcal_flag.is_some())?;
+        let inferred = if data.i_flg_orbital_general != 0 {
+            "fsz"
+        } else if mvmc_core::get_all_complex_flag(data)? {
+            "cmp"
+        } else {
+            "real"
+        };
         if data.modpara.vmc_calc_mode == 1 {
             mvmc_core::validation::validate_phys_cal(data)?;
             if let Some(path) = &parameter_file {
@@ -662,33 +688,46 @@ pub fn run_cli() {
             }
             mvmc_core::validation::validate_para_opt(data)?;
         }
-        Ok(input)
+        Ok((input, inferred))
     })();
     #[cfg(feature = "mpi")]
-    let input = match mpi_context {
+    let input = match mpi_world.as_ref() {
         Some(context) => agree_result(input, context, "CLI parse/validation"),
         None => input,
     };
-    let mut input = input.unwrap_or_else(|error| {
+    let (mut input, inferred_mode) = match input {
+        Ok(input) => input,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return job_status(job, 1);
+        }
+    };
+    let mode_check = match mode_arg.as_deref() {
+        Some(requested) if requested != inferred_mode => Err(format!(
+            "--mode {requested} contradicts the input files, which declare a \
+             {inferred_mode} calculation; fix --mode or the definition files"
+        )),
+        _ => Ok(()),
+    };
+    if let Err(error) = agree_preflight(mode_check, job, "MultiDef calculation mode") {
         eprintln!("error: {error}");
-        process::exit(1);
-    });
+        return job_status(job, 2);
+    }
     #[cfg(feature = "mpi")]
     let output_root = mpi_context.is_none_or(|context| context.is_root());
     #[cfg(not(feature = "mpi"))]
     let output_root = true;
-    #[cfg(feature = "mpi")]
-    if let Some(context) = mpi_context {
-        agree_controls(
-            &format!("backflow={}", input.data().backflow.is_some()),
-            context,
-        )
-        .unwrap_or_else(|error| {
-            eprintln!("error: {error}");
-            process::exit(1);
-        });
-    }
-    if input.data().backflow.is_some() {
+    let backflow = (|| {
+        #[cfg(feature = "mpi")]
+        if let Some(context) = mpi_context {
+            agree_controls(
+                &format!("backflow={}", input.data().backflow.is_some()),
+                context,
+            )?;
+        }
+        if input.data().backflow.is_none() {
+            return Ok(());
+        }
         let raw = std::env::var_os("MVMC_BF_FORCE_CANONICAL_NONFSZ").unwrap_or_default();
         let flag = match raw.to_str() {
             Some("" | "0") => 0,
@@ -698,25 +737,24 @@ pub fn run_cli() {
         #[cfg(feature = "mpi")]
         let flag = if let Some(context) = mpi_context {
             let mut value = [flag];
-            context
-                .broadcast_i64(0, &mut value)
-                .unwrap_or_else(|error| {
-                    eprintln!("error: {error}");
-                    process::exit(1);
-                });
+            context.broadcast_i64(0, &mut value)?;
             value[0]
         } else {
             flag
         };
         if flag < 0 {
-            eprintln!("Error: BackFlow path flags require 0 or 1.");
-            process::exit(1);
+            return Err("BackFlow path flags require 0 or 1.".into());
         }
         if let Some(message) = input.configure_backflow_path(flag == 1) {
             if output_root {
                 println!("{message}");
             }
         }
+        Ok(())
+    })();
+    if let Err(error) = agree_preflight(backflow, job, "MultiDef BackFlow configuration") {
+        eprintln!("error: {error}");
+        return job_status(job, 1);
     }
     let data = input.data();
     let p = &data.modpara;
@@ -733,25 +771,6 @@ pub fn run_cli() {
         process::exit(2);
     }
     let nsteps = nsteps_override.unwrap_or(p.nsr_opt_itr_step);
-    let inferred_mode = if data.i_flg_orbital_general != 0 {
-        "fsz"
-    } else if mvmc_core::get_all_complex_flag(data).unwrap_or_else(|error| {
-        eprintln!("error: {error}");
-        process::exit(1);
-    }) {
-        "cmp"
-    } else {
-        "real"
-    };
-    if let Some(requested) = mode_arg.as_deref() {
-        if requested != inferred_mode {
-            eprintln!(
-                "error: --mode {requested} contradicts the input files, which declare a \
-                 {inferred_mode} calculation; fix --mode or the definition files"
-            );
-            process::exit(2);
-        }
-    }
     #[cfg(feature = "mpi")]
     if let Some(context) = mpi_context {
         // ModPara determines loop counts and collective buffer shapes. Agree it
@@ -765,10 +784,14 @@ pub fn run_cli() {
             data.n_qp_opt_trans,
             (data.green_one_terms.len(), data.green_two_terms.len(), data.green_two_ex_terms.len()),
         );
-        agree_controls(&controls, context).unwrap_or_else(|error| {
+        if let Err(error) = agree_preflight(
+            agree_controls(&controls, context),
+            job,
+            "MultiDef run controls",
+        ) {
             eprintln!("error: {error}");
-            process::exit(1);
-        });
+            return job_status(job, 1);
+        }
     }
     if output_root && mvmc_core::validation::uses_fsz_rbm_extension(data) {
         eprintln!("warning: FSZ + RBM is a Rust extension. C mVMC 1.5.0 rejects this combination.");
@@ -819,28 +842,31 @@ pub fn run_cli() {
 
     // ── run ───────────────────────────────────────────────────────────────────
     #[cfg(feature = "mpi")]
-    let group;
-    #[cfg(feature = "mpi")]
-    let reducer: &dyn mvmc_core::Reducer = match mpi_context {
-        Some(context) => {
-            agree_split_size(p.nsplit_size, context).unwrap_or_else(|error| {
-                eprintln!("error: {error}");
-                process::exit(1);
-            });
+    let group = {
+        let group = (|| {
+            let Some(context) = mpi_context else {
+                return Ok(None);
+            };
+            agree_split_size(p.nsplit_size, context)?;
             if p.nsplit_size > 1 {
-                group = context
-                    .split_groups(p.nsplit_size as usize)
-                    .unwrap_or_else(|error| {
-                        eprintln!("error: {error}");
-                        process::exit(1);
-                    });
-                &group
-            } else {
-                context
+                return context.split_groups(p.nsplit_size as usize).map(Some);
+            }
+            Ok(None)
+        })();
+        match agree_preflight(group, job, "MultiDef communicator selection") {
+            Ok(group) => group,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return job_status(job, 1);
             }
         }
-        None => &mvmc_core::SingleProcessReducer,
     };
+    #[cfg(feature = "mpi")]
+    let reducer: &dyn mvmc_core::Reducer = group
+        .as_ref()
+        .map(|context| context as &dyn mvmc_core::Reducer)
+        .or(mpi_context.map(|context| context as &dyn mvmc_core::Reducer))
+        .unwrap_or(&mvmc_core::SingleProcessReducer);
     #[cfg(not(feature = "mpi"))]
     let reducer = {
         if multi_rank {
@@ -851,6 +877,7 @@ pub fn run_cli() {
     };
     let t0 = Instant::now();
 
+    let mut failed = false;
     if is_physcal {
         // Reject grouped input on a serial launch before trace creation or parameter loading.
         if !multi_rank {
@@ -889,7 +916,7 @@ pub fn run_cli() {
                 seed_arg,
                 &out_dir,
                 binary_arg,
-                reducer,
+                (reducer, job),
                 flags,
             )
         } else {
@@ -899,7 +926,7 @@ pub fn run_cli() {
                 seed_arg,
                 &out_dir,
                 binary_arg,
-                reducer,
+                (reducer, job),
                 flags,
             )
         };
@@ -923,7 +950,7 @@ pub fn run_cli() {
             }
             Err(e) => {
                 eprintln!("error: PhysCal failed: {e}");
-                process::exit(1);
+                failed = true;
             }
         }
         report_inner_profile();
@@ -942,7 +969,7 @@ pub fn run_cli() {
             file_flush_interval: flush_interval_arg,
             ..mvmc_core::RunConfig::new(nsteps, mode_arg.as_deref().unwrap_or(inferred_mode))
         };
-        match input.run_para_opt(config, reducer) {
+        match input.run_para_opt_with_preflight(config, reducer, job) {
             Ok(summary) => {
                 if output_root {
                     println!();
@@ -961,11 +988,13 @@ pub fn run_cli() {
             }
             Err(e) => {
                 eprintln!("error: run failed: {e}");
-                process::exit(1);
+                failed = true;
             }
         }
         report_inner_profile();
     }
+    let failed = job.map_or(failed, |world| world.any_failure(failed));
+    job_status(job, i32::from(failed))
 }
 
 /// `MVMC_RS_INNER_PROFILE=1`: print per-call-site inner-kernel counts and time.
@@ -1166,14 +1195,16 @@ fn run_physcal<const TIMED: bool>(
     seed: Option<i64>,
     output_dir: &Path,
     binary_output: bool,
-    reducer: &dyn mvmc_core::Reducer,
+    reducers: (&dyn mvmc_core::Reducer, Option<&dyn mvmc_core::Reducer>),
     flags: mvmc_core::c_timer::TimerEnv,
 ) -> Result<mvmc_core::PhysCalResult, String> {
+    let (reducer, job) = reducers;
     let mut timer = mvmc_core::c_timer::CTimer::<TIMED>::new();
     timer.diagnostics = flags;
     input.start_timer(&mut timer);
     timer.start(13);
-    let mut preparation = input.prepare_phys_cal(fixed_params, seed, reducer)?;
+    let preparation = input.prepare_phys_cal(fixed_params, seed, reducer);
+    let mut preparation = agree_preflight(preparation, job, "MultiDef parameter preparation")?;
     preparation.binary_output = binary_output;
     timer.stop(13);
     timer.stop(1);
@@ -1200,7 +1231,25 @@ fn run_physcal<const TIMED: bool>(
     Ok(result)
 }
 
-#[cfg(feature = "mpi")]
+fn job_status(job: Option<&dyn mvmc_core::Reducer>, code: i32) -> i32 {
+    if job.is_none_or(|world| world.is_output_root()) {
+        code
+    } else {
+        0
+    }
+}
+
+fn agree_preflight<T>(
+    result: Result<T, String>,
+    job: Option<&dyn mvmc_core::Reducer>,
+    operation: &str,
+) -> Result<T, String> {
+    match job {
+        Some(world) => agree_result(result, world, operation),
+        None => result,
+    }
+}
+
 fn agree_result<T>(
     result: Result<T, String>,
     reducer: &dyn mvmc_core::Reducer,
