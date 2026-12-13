@@ -118,10 +118,6 @@ fn cal_cisajs(def: &UhfDefinition, state: &HfState, base: &Path) -> Result<(), U
     Ok(())
 }
 
-fn cm(a: Complex64, b: Complex64) -> Complex64 {
-    Complex64::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
-}
-
 /// `Child_OutputOptData`: five header lines then `index re im` records.
 fn child_output_opt_data(
     path: &Path,
@@ -161,6 +157,7 @@ fn make_orbital_file(
     let Some(mode) = def.orbital_mode else {
         return Ok(());
     };
+    let occupied = def.ne.max(0) as usize;
     if mode == OrbitalOutputMode::AntiParallel {
         // for anti-parallel, re-diagonalise each spin block
         let block = |row0: usize, col0: usize| -> Vec<Complex64> {
@@ -174,44 +171,12 @@ fn make_orbital_file(
         };
         let (_, slt_u) = linalg::eigh_upper(engine, ns, &block(0, 0))?;
         let (_, slt_d) = linalg::eigh_upper(engine, ns, &block(ns, ns))?;
-        let mut ap_fij = vec![Complex64::new(0.0, 0.0); ns * ns];
-        for i in 0..ns {
-            for j in 0..ns {
-                let mut tmp = Complex64::new(0.0, 0.0);
-                for n in 0..def.ne.max(0) as usize {
-                    tmp += cm(slt_u[i + ns * n], slt_d[j + ns * n]);
-                }
-                ap_fij[i + ns * j] = tmp;
-            }
-        }
+        let ap_fij = linalg::orbital_pair_product(engine, ns, occupied, &slt_u, &slt_d)
+            .map_err(UhfError::OrbitalPairProduct)?;
         output_anti_parallel(def, &ap_fij, ns, false, rng, base, "fij")?;
     } else {
-        let mut fij = vec![Complex64::new(0.0, 0.0); n2 * n2];
-        for ispin in 0..2 {
-            for jspin in 0..2 {
-                for i in 0..ns {
-                    for j in 0..ns {
-                        let isite = i + ispin * ns;
-                        let jsite = j + jspin * ns;
-                        let mut value = Complex64::new(0.0, 0.0);
-                        let mut n = 0;
-                        while n < 2 * def.ne.max(0) as usize {
-                            let a = cm(
-                                state.r_slt[isite + n2 * n].conj(),
-                                state.r_slt[jsite + n2 * (n + 1)].conj(),
-                            );
-                            let b = cm(
-                                state.r_slt[isite + n2 * (n + 1)].conj(),
-                                state.r_slt[jsite + n2 * n].conj(),
-                            );
-                            value += a - b;
-                            n += 2;
-                        }
-                        fij[isite + n2 * jsite] = value;
-                    }
-                }
-            }
-        }
+        let fij = linalg::antisymmetric_orbital_pair_product(engine, n2, occupied, &state.r_slt)
+            .map_err(UhfError::OrbitalPairProduct)?;
         if mode == OrbitalOutputMode::AntiParallelAndParallel {
             output_anti_parallel(def, &fij, n2, true, rng, base, "Fij")?;
             output_parallel(def, &fij, rng, base)?;
