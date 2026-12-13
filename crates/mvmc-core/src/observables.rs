@@ -1608,14 +1608,14 @@ fn build_direct_projection_tables(
         .collect();
     let mut jastrow = vec![0.0; n * n];
     if nj > 0 {
-        for a in 0..n {
-            for b in 0..n {
-                if a == b {
+        for col in 0..n {
+            for row in 0..n {
+                if row == col {
                     continue;
                 }
-                let index = data.jastrow_idx[a.min(b)][a.max(b)];
+                let index = data.jastrow_idx[row.min(col)][row.max(col)];
                 if index >= 0 && (index as usize) < nj {
-                    jastrow[a * n + b] = data.jastrow_terms[index as usize].value.re;
+                    jastrow[row + n * col] = data.jastrow_terms[index as usize].value.re;
                 }
             }
         }
@@ -1637,17 +1637,17 @@ fn calh1_direct_projection_ratio(
 ) -> f64 {
     let n = tables.n_site;
     let charge = |site: usize| ele_num[site] + ele_num[n + site] - 1;
-    let (row_dest, row_source) = (
+    let (col_dest, col_source) = (
         &tables.jastrow[dest * n..(dest + 1) * n],
         &tables.jastrow[source * n..(source + 1) * n],
     );
     let mut z = 0.0;
     z -= tables.gutzwiller[source] * (ele_num[source] + ele_num[n + source]) as f64;
     z += tables.gutzwiller[dest] * (ele_num[dest] * ele_num[n + dest]) as f64;
-    z += row_source[dest] * (charge(source) - charge(dest) + 1) as f64;
+    z += col_source[dest] * (charge(source) - charge(dest) + 1) as f64;
     for site in 0..n {
         if site != source && site != dest {
-            z += (row_dest[site] - row_source[site]) * charge(site) as f64;
+            z += (col_dest[site] - col_source[site]) * charge(site) as f64;
         }
     }
     c_exp(z)
@@ -1676,17 +1676,17 @@ pub(crate) fn calh1_direct_projection_ratio_moved(
     };
     let charge_moved = |site: usize| occ(site) + occ(n + site) - 1;
     let charge = |site: usize| ele_num[site] + ele_num[n + site] - 1;
-    let (row_dest, row_source) = (
+    let (col_dest, col_source) = (
         &tables.jastrow[dest * n..(dest + 1) * n],
         &tables.jastrow[source * n..(source + 1) * n],
     );
     let mut z = 0.0;
     z -= tables.gutzwiller[source] * (occ(source) + occ(n + source)) as f64;
     z += tables.gutzwiller[dest] * (occ(dest) * occ(n + dest)) as f64;
-    z += row_source[dest] * (charge_moved(source) - charge_moved(dest) + 1) as f64;
+    z += col_source[dest] * (charge_moved(source) - charge_moved(dest) + 1) as f64;
     for site in 0..n {
         if site != source && site != dest {
-            z += (row_dest[site] - row_source[site]) * charge(site) as f64;
+            z += (col_dest[site] - col_source[site]) * charge(site) as f64;
         }
     }
     c_exp(z)
