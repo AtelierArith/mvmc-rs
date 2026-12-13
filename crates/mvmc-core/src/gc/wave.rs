@@ -6,7 +6,9 @@ use mvmc_expert_parsers::{types::QuantumProjectionWeights, ExpertModeData};
 use num_complex::Complex64 as C;
 use pfapack::{PivotIndex1Based, SqMat};
 use tenferro_linalg::LinalgOps;
-use tenferro_tensor::TypedTensorView;
+use tenferro_tensor::{
+    DotGeneralConfig, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+};
 
 /// gc_exact_sum.c compares integer sums of positive and negative binary64
 /// significands in units of 2^-1074. The largest term needs 2098 bits, and
@@ -165,7 +167,7 @@ impl<'a> Wave<'a> {
         let mut scratch = x.clone();
         let (pf, regular) = factor(&mut scratch, n);
         if regular {
-            if let Some(tensor) = inverse(engine, &x, n) {
+            if let Some(tensor) = inverse(engine, &x, n, &mut scratch) {
                 let inv = tensor.host_data().expect("validated CPU inverse");
                 for i in 0..n {
                     for j in 0..n {
@@ -274,13 +276,31 @@ fn inverse(
     engine: &mut SerialEngine,
     x: &[C],
     n: usize,
+    product: &mut [C],
 ) -> Option<tenferro_tensor::TypedTensor<C>> {
     // Borrow the occupied column-major block. A failed or inaccurate solve
     // takes the same explicit Pfaffian-minor path as a singular component.
     let tensor = engine
         .exec(|e| {
             let a = TypedTensorView::from_col_major(&[n, n], x)?;
-            a.inv(e)
+            let tensor = a.inv(e)?;
+            let inv = TypedTensorView::from_col_major(&[n, n], tensor.host_data()?)?;
+            // Reuse the destroyed Pfaffian factors for A * inv(A), with
+            // neither operand conjugated. The caller then writes cofactors.
+            let out = TypedTensorViewMut::from_col_major(&[n, n], product)?;
+            let contract = DotGeneralConfig {
+                lhs_contracting_dims: [1].into_iter().collect(),
+                rhs_contracting_dims: [0].into_iter().collect(),
+                lhs_batch_dims: Default::default(),
+                rhs_batch_dims: Default::default(),
+            };
+            e.dot_general_read_into(
+                a.into_tensor_read()?,
+                inv.into_tensor_read()?,
+                &contract,
+                TensorWrite::from_view(TensorViewMut::C64(out)),
+            )?;
+            Ok(tensor)
         })
         .ok()?;
     let inv = tensor.host_data().ok()?;
@@ -289,17 +309,21 @@ fn inverse(
     }
     let max = |m: &[C]| m.iter().fold(0.0_f64, |s, z| s.max(z.norm()));
     let scale = (n as f64 * max(x) * max(inv)).max(1.);
+    acceptable_residual(product, n, scale).then_some(tensor)
+}
+
+fn acceptable_residual(product: &[C], n: usize, scale: f64) -> bool {
     let mut residual = 0.0_f64;
-    for j in 0..n {
-        for i in 0..n {
-            let mut product = C::ZERO;
-            for k in 0..n {
-                product += x[i + n * k] * inv[k + n * j];
+    for (j, column) in product.chunks_exact(n).enumerate() {
+        for (i, &z) in column.iter().enumerate() {
+            // f64::max would silently discard a NaN from the contraction.
+            if !z.is_finite() {
+                return false;
             }
-            residual = residual.max((product - f64::from(i == j)).norm());
+            residual = residual.max((z - f64::from(i == j)).norm());
         }
     }
-    (residual / scale <= 256. * f64::EPSILON * n as f64).then_some(tensor)
+    residual / scale <= 256. * f64::EPSILON * n as f64
 }
 
 #[cfg(test)]
@@ -310,7 +334,13 @@ mod tests {
     fn inverse_preserves_complex_orientation_and_weak_pivots_use_minors() {
         let z = C::new(1., 2.);
         let mut engine = SerialEngine::new();
-        let tensor = inverse(&mut engine, &[C::ZERO, -z, z, C::ZERO], 2).unwrap();
+        let tensor = inverse(
+            &mut engine,
+            &[C::ZERO, -z, z, C::ZERO],
+            2,
+            &mut [C::ZERO; 4],
+        )
+        .unwrap();
         let inv = tensor.host_data().unwrap();
         // Inverse of one complex skew block, including the sign of each column.
         for (a, b) in inv.iter().zip([C::ZERO, z.inv(), -z.inv(), C::ZERO]) {
@@ -322,6 +352,42 @@ mod tests {
         x[11] = -z * f64::EPSILON;
         x[14] = -x[11];
         assert!(!factor(&mut x, 4).1);
+    }
+
+    #[test]
+    fn inverse_reuses_scratch_for_nonconjugated_complex_product() {
+        // A = [0 B; -B^T 0], with B upper triangular and det(B) = 2.
+        let mut x = [C::ZERO; 16];
+        for (i, j, z) in [
+            (0, 2, C::ONE + C::I),
+            (0, 3, 2. * C::I),
+            (1, 3, C::ONE - C::I),
+        ] {
+            x[i + 4 * j] = z;
+            x[j + 4 * i] = -z;
+        }
+        let mut scratch = [C::from(f64::NAN); 16];
+        let tensor = inverse(&mut SerialEngine::new(), &x, 4, &mut scratch).unwrap();
+        // The lower-left block is B^-1. Four-term dots on these small
+        // exactly representable inputs need only a few rounding units.
+        assert!((tensor.host_data().unwrap()[2 + 4] + C::I).norm() <= 32. * f64::EPSILON);
+        for (i, &z) in scratch.iter().enumerate() {
+            assert!((z - f64::from(i % 5 == 0)).norm() <= 32. * f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn residual_rejects_nonfinite_products_and_preserves_scaled_cutoff() {
+        let mut product = [C::ONE, C::ZERO, C::ZERO, C::ONE];
+        let scale = 4.;
+        product[1] = C::from(256. * f64::EPSILON * 2. * scale);
+        assert!(acceptable_residual(&product, 2, scale));
+        product[1] *= 2.;
+        assert!(!acceptable_residual(&product, 2, scale));
+        for v in [f64::NAN, f64::INFINITY] {
+            product[1] = C::new(0., v);
+            assert!(!acceptable_residual(&product, 2, scale));
+        }
     }
 
     #[test]
