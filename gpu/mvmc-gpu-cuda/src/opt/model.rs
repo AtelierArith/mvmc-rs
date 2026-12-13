@@ -60,6 +60,7 @@ pub(super) struct Model {
     pub coefficients: Vec<f64>,
     /// Julia GPUOperator layout: (dest1,src1,spin1,dest2,src2,spin2,pairs).
     pub operators: Vec<i32>,
+    pub nbody: Vec<i32>,
     pub energies: Vec<f64>,
     /// Julia `get_loc_spn_array`: 1 for a local-spin site (`spin_value == 1`).
     pub localspins: Vec<i32>,
@@ -315,9 +316,6 @@ impl Model {
         seed: u64,
         derivatives: bool,
     ) -> Result<Self, String> {
-        if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
-            return Err("resident GPU does not support NBodyG or NBodyInterAll".into());
-        }
         if data.update_weights.is_some() {
             return Err("resident GPU does not support InUpdateWeight".into());
         }
@@ -829,6 +827,12 @@ impl Model {
                 coefficient(t.value)?,
             )?;
         }
+        let mut nbody = Vec::new();
+        for (factors, value) in &data.n_body_inter_all {
+            append_nbody(&mut operators, &mut nbody, ns, factors)?;
+            let value = coefficient(*value)?;
+            energies.extend([value.re, value.im]);
+        }
         let mut backflow = Vec::new();
         if let Some(bf) = &data.backflow {
             let mut offset = 0;
@@ -895,6 +899,7 @@ impl Model {
             coordinates,
             coefficients,
             operators,
+            nbody,
             energies,
             localspins,
             exchange,
@@ -1048,4 +1053,24 @@ fn rbm_tables(data: &ExpertModeData) -> Result<(Vec<i32>, usize), String> {
         }
     }
     Ok((tab, h_total))
+}
+
+/// Negative pair counts tag variable-length products. Offsets count integers
+/// from the end of all seven-word headers, including measurement operators.
+/// The shared CPU validator checks site, spin, order and scalar restrictions.
+pub(super) fn append_nbody(
+    ops: &mut Vec<i32>,
+    payload: &mut Vec<i32>,
+    ns: usize,
+    factors: &[[usize; 4]],
+) -> Result<(), String> {
+    let offset = i32::try_from(payload.len()).map_err(|_| "N-body offset overflow")?;
+    let count = i32::try_from(factors.len()).map_err(|_| "N-body order overflow")?;
+    for &[i, s, j, t] in factors {
+        payload.push(i32::try_from(i + s * ns).map_err(|_| "N-body site overflow")?);
+        payload.push(i32::try_from(j + t * ns).map_err(|_| "N-body site overflow")?);
+    }
+    i32::try_from(payload.len()).map_err(|_| "N-body payload overflow")?;
+    ops.extend([offset, 0, 0, 0, 0, 0, -count]);
+    Ok(())
 }

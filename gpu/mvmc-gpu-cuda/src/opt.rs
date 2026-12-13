@@ -61,6 +61,8 @@ pub(crate) const SOURCE: &str = concat!(
     "\n",
     include_str!("resident_backflow.cuh"),
     "\n",
+    include_str!("opt/nbody.cuh"),
+    "\n",
     include_str!("opt/kernels.cu"),
     "\n",
     include_str!("opt/complex.cu"),
@@ -520,7 +522,10 @@ impl State {
                 columns: upload(exec, &model.columns)?,
                 xyz: upload(exec, &model.coordinates)?,
                 coefficients: upload_f64(exec, &model.coefficients)?,
-                operators: upload(exec, &model.operators)?,
+                operators: upload(
+                    exec,
+                    &[model.operators.as_slice(), model.nbody.as_slice()].concat(),
+                )?,
                 energies: upload_f64(exec, &model.energies)?,
                 fix: upload_f64(exec, &model.fix)?,
                 lookup: alloc_i32(w * 2 * model.ns)?,
@@ -922,6 +927,9 @@ impl State {
                         Arg::I(i32::from(m.fsz)),
                         self.resident.backflow_args(exec)?[0],
                         self.resident.backflow_args(exec)?[1],
+                        Arg::I(i32::from(
+                            !m.nbody.is_empty() || !m.data.n_body_g.is_empty(),
+                        )),
                     ],
                 )
             };
@@ -964,6 +972,9 @@ impl State {
                 .chain([
                     Arg::I(i32::from(m.fsz)),
                     Arg::I(i32::from(m.projected_hops)),
+                    Arg::I(i32::from(
+                        !m.nbody.is_empty() || !m.data.n_body_g.is_empty(),
+                    )),
                 ])
                 .collect::<Vec<_>>(),
             )
