@@ -1093,7 +1093,7 @@ pub struct PhysicalQuantities {
     pub(crate) fsz_lanczos: FszLanczos,
     /// Local powers 1, H, H², H³ and weights, pending the global energy shift.
     pub lanczos2_samples: Vec<([Complex64; 4], f64)>,
-    /// Shifted 4x4 moment matrix, normalized over the definition group.
+    /// Column-major shifted 4x4 moment matrix, normalized over the definition group.
     pub lanczos2_moment: [Complex64; 16],
     /// The first sample whose support row could not be recorded in this bin (C stops at
     /// it with `MPI_Abort`; Rust stops before the bin's output).

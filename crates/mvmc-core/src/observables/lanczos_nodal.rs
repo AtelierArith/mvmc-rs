@@ -755,9 +755,9 @@ impl NodalContext<'_> {
 /// sites), from the unhopped inverse `inv` (one `InvMColMajor` plane window, read with C's
 /// names `inv[msi * nsize + msj]` as C reads its column-major `InvM`) and Pfaffian `pf_m`.
 ///
-/// C fills the small matrix `mat` row-major and hands it to the column-major `DSKPFA`, which
-/// therefore sees the transpose. The same layout is kept here, so the sign convention of C is
-/// preserved.
+/// Assemble the same column-major matrix that C passes to `DSKPFA`. C computes the
+/// lower triangle of this matrix first, so each computed entry is negated for the
+/// corresponding upper-triangle slot so both halves retain their original signs.
 fn new_pf_child_real(
     qp: usize,
     msa: &[usize],
@@ -791,7 +791,9 @@ fn new_pf_child_real(
                 }
                 val += tmp * vec[k][msi];
             }
-            mat[n2 * k + l] = val + vec[k][msa[l]];
+            let entry = val + vec[k][msa[l]];
+            mat[l + n2 * k] = entry;
+            mat[k + n2 * l] = -entry;
         }
     }
     for k in 0..n {
@@ -800,19 +802,16 @@ fn new_pf_child_real(
             for msi in 0..nsize {
                 val += vec[k][msi] * inv[msa[l] * nsize + msi];
             }
-            mat[n2 * k + n + l] = val;
+            mat[n + l + n2 * k] = val;
+            mat[k + n2 * (n + l)] = -val;
         }
     }
     for k in 0..n {
         for l in (k + 1)..n {
-            mat[n2 * (k + n) + n + l] = inv[msa[k] * nsize + msa[l]];
+            let entry = inv[msa[k] * nsize + msa[l]];
+            mat[n + l + n2 * (n + k)] = entry;
+            mat[n + k + n2 * (n + l)] = -entry;
         }
-    }
-    for k in 0..n2 {
-        for l in 0..k {
-            mat[n2 * k + l] = -mat[n2 * l + k];
-        }
-        mat[n2 * k + k] = 0.0;
     }
     let pfaff = pfapack::pfaffian_ltl_real(&mut pfapack::SqMat::new(&mut mat, n2));
     let sgn = if (n * (n - 1) / 2).is_multiple_of(2) {
@@ -855,7 +854,9 @@ fn new_pf_child_complex(
                 }
                 val += tmp * vec[k][msi];
             }
-            mat[n2 * k + l] = val + vec[k][msa[l]];
+            let entry = val + vec[k][msa[l]];
+            mat[l + n2 * k] = entry;
+            mat[k + n2 * l] = -entry;
         }
     }
     for k in 0..n {
@@ -864,19 +865,16 @@ fn new_pf_child_complex(
             for msi in 0..nsize {
                 val += vec[k][msi] * inv[msa[l] * nsize + msi];
             }
-            mat[n2 * k + n + l] = val;
+            mat[n + l + n2 * k] = val;
+            mat[k + n2 * (n + l)] = -val;
         }
     }
     for k in 0..n {
         for l in (k + 1)..n {
-            mat[n2 * (k + n) + n + l] = inv[msa[k] * nsize + msa[l]];
+            let entry = inv[msa[k] * nsize + msa[l]];
+            mat[n + l + n2 * (n + k)] = entry;
+            mat[n + k + n2 * (n + l)] = -entry;
         }
-    }
-    for k in 0..n2 {
-        for l in 0..k {
-            mat[n2 * k + l] = -mat[n2 * l + k];
-        }
-        mat[n2 * k + k] = zero;
     }
     let pfaff = pfapack::pfaffian_ltl_complex(&mut pfapack::SqMat::new(&mut mat, n2));
     let sgn = if (n * (n - 1) / 2).is_multiple_of(2) {
@@ -892,9 +890,8 @@ mod tests {
     use super::*;
 
     /// `calculateNewPfMN` for n = 1 to 4 moved electrons equals the Pfaffian of the moved
-    /// configuration recomputed from scratch (issue #481). C hands its row-major matrix to the
-    /// column-major `DSKPFA`; the port keeps that layout and the result is still the true
-    /// Pfaffian, with the same sign.
+    /// configuration recomputed from scratch (issue #481), including the sign
+    /// from the column-major triangle supplied to C's `DSKPFA`.
     #[test]
     fn new_pf_child_matches_full_pfaffian() {
         let (n_site, n_elec, n_qp) = (6usize, 3usize, 2usize);
