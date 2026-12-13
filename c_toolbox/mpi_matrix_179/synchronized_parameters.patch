@@ -1,0 +1,17 @@
+--- a/src/mVMC/vmcmain.c
++++ b/src/mVMC/vmcmain.c
+@@ -512,6 +512,13 @@
+     SyncModifiedParameter(comm_parent);
+     StopTimer(23);
+-
++
++    if (rank == 0) {
++      for (int k = 0; k < NPara; k++) {
++        fprintf(stderr, "DEBUG: UpdatedPara[%d]=%.17e +I*%.17e\n",
++                k, creal(Para[k]), cimag(Para[k]));
++      }
++    }
++
+     if(step >= NSROptItrStep-NSROptItrSmp) {
+       StoreOptData(step-(NSROptItrStep-NSROptItrSmp));
+     }

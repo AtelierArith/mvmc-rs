@@ -1,0 +1,13 @@
+generator=c_toolbox/mpi_matrix_179/generate.py (build.sh builds the executable)
+source=extern/mVMC-1.4.0 submodule commit e83aa6cb1e37bfc4876848787ed2f61721a7e972
+vmc_out_sha256=8fa3bce5984dce387ec0e635a30c84a2a58f32be354eb6868eeddff558d9276a
+patch_sha256 sr_operand_dump/dump_sr_operands.patch 07b2c380ff49005426db04bf9483fe41a31f474c37e050013079cf15820cf500
+patch_sha256 mpi_matrix_179/rank_state.patch 605ca445b1190516bbf8776733694f7476f36de91db4ce73fe13c2d62f0ee8c6
+patch_sha256 mpi_matrix_179/synchronized_parameters.patch 4f7d8287a7cc94f8eba2ed55abcb7391f70f81b8432b47cc984e984111b2e0c5
+cmake_c_flags=-D_DEBUG_DUMP_SROPTOO -D_MVMC179_RANKSTATE (Release)
+arch=x86_64 kernel=Linux-6.8.0-155-generic-x86_64-with-glibc2.39
+gcc=gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+mpich=MPICH Version:      4.2.0
+blas=system libopenblas.so.0 (Ubuntu 24.04 openblas 0.3.26)
+threads=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+cells=4; per cell: one SR step, seed from the input, no initial-parameter file
