@@ -370,3 +370,61 @@ fn general_gc_resident_endpoint_window() {
     })
     .unwrap();
 }
+
+#[path = "../../../../tests/support/numerical_comparison.rs"]
+mod numerical_comparison;
+
+#[test]
+#[ignore = "requires CUDA; C v1.5.0 general PhysCal and resident XORWOW repeatability"]
+fn general_gc_physcal_matches_c_outputs() {
+    use std::{fs, path::Path, time::Instant};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
+    let work = std::env::temp_dir().join(format!("gc-physcal-{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let replay = GeneralGcSampling::CReplay;
+    let resident = GeneralGcSampling::Xorwow { walkers: 8 };
+    for (i, sampling) in [replay, replay, resident, resident].into_iter().enumerate() {
+        let out = work.join(i.to_string());
+        let before = raw_exec_counters();
+        let start = Instant::now();
+        run_general_gc_physcal(
+            &mut backend,
+            &root.join("namelist.def"),
+            &root.join("initial.def"),
+            &out,
+            sampling,
+        )
+        .unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!("GC PhysCal {sampling:?} {:?} {traffic:?}", start.elapsed());
+        assert_eq!(traffic.download_calls, 1);
+        assert_eq!(traffic.download_bytes, (8 + 2 * (8 + 24)) * 8);
+        if i == 2 {
+            continue;
+        }
+        let reference = if i == 3 {
+            work.join("2")
+        } else {
+            root.join("expected")
+        };
+        // Same bounds as the CPU #811 fixture: integer-based moments and
+        // energy/Green estimators involving complex ratios of up to 8x8 planes.
+        for (file, abs, rel) in [
+            ("zvo_gc.dat", 1e-14, 1e-14),
+            ("zvo_out_001.dat", 1e-13, 1e-12),
+            ("zvo_cisajs_001.dat", 1e-13, 1e-12),
+            ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
+        ] {
+            numerical_comparison::assert_numeric_text(
+                fs::read_to_string(out.join(file)).unwrap().trim(),
+                fs::read_to_string(reference.join(file)).unwrap().trim(),
+                abs,
+                rel,
+                &[],
+                file,
+            );
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
+}

@@ -1,15 +1,16 @@
-# Resident general-orbital grand-canonical endpoints
+# Resident general-orbital grand-canonical PhysCal
 
 [Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
-The public CUDA Opt and PhysCal commands still reject grand-canonical inputs.
+Use the dedicated GC PhysCal runner below. The standard mvmc-cuda commands still reject grand-canonical inputs.
 
 | Stage | Library support |
 | --- | --- |
-| Initialization | Caller supplies even-particle rows with ordered, distinct spin-orbitals. |
+| Initialization | The runner draws distinct spin-orbitals in the initial even sector. Library callers may instead supply ordered rows. |
 | Proposal | General-orbital hop, pair addition and pair removal. Four supplied u32 words or four resident cuRAND XORWOW words per walker. |
 | Endpoints | Fixed complex Slater table with a single projection plane, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
-| Outstanding | Automated sector initialization, multiple translation planes, anti-parallel and spin-projected chains, DH terms, saved-sample measurement, anomalous correlations and dense SR. |
+| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG and direct TwoBodyG. |
+| Outstanding | Node retries, multiple translation planes, anti-parallel and spin-projected chains, DH terms, additional interactions and observables, anomalous correlations and dense SR. |
 
 ## Execution
 
@@ -61,3 +62,80 @@ implicit provider activity. The logical model storage is 88,264 bytes,
 including 81,920 bytes of factorization scratch. The two configuration
 tables, moves, probabilities, decisions and tape use another 11,776 bytes.
 This excludes driver, allocator and cuRAND internals.
+
+## General GC PhysCal
+
+[run_general_gc_physcal](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal.rs)
+executes one indexed measurement with a prepared initial parameter file.
+For example, from the repository root with the CUDA toolkit on the library path,
+
+```sh
+export CUDA_VISIBLE_DEVICES=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+input=tests/fixtures/gc_811/general
+cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --example mvmc_gc -- \
+  "$input/namelist.def" "$input/initial.def" output-gc 8
+cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --example mvmc_gc -- \
+  "$input/namelist.def" "$input/initial.def" output-replay --c-replay
+```
+
+The numeric argument specifies the number of resident XORWOW walkers.
+It must divide NVMCSample. Each walker warms up for NVMCWarmUp sweeps
+and contributes an equal share of the requested total samples. A sweep
+has Nsite times NVMCInterval proposals. The initialization sector follows
+NGCInitNelec, defaulting to Nsite and rounding down to even. The replay
+option uploads one SFMT tape after parameter initialization for the
+single-chain C reference. Both modes reject an initial node. Retrying
+an initial draw would require a variable-length stream.
+
+The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
+one general translation plane, no Lanczos or reweighting, NSplitSize 1
+and NDataQtySmp 1. The Hamiltonian may contain Trans and CoulombIntra.
+The allowlist rejects other interactions and measurements before sampling.
+The host prepares the fixed Slater table once. On the device each saved
+walker is measured immediately in the sorted Fock basis. Normal products
+act right to left with the parity of occupied lower modes. Changed states
+use the same Pfaffian and projection routines as acceptance. The walker
+stays in proposal order. Only running sums are retained.
+
+This uses tenferro 0.13 kernel-only execution, device buffers and cuRAND
+on the same stream. No dense contraction is needed. The last kernel
+adds walker sums in index order, normalizes and packs the sticky error
+flag into the download. The CPU output writer emits the usual indexed
+data and parameter files and zvo_gc.dat.
+
+### PhysCal verification
+
+On the #811 general C 1.5.0 fixture the replay CLI produced the following
+maximum absolute differences. The tests apply the CPU suite's absolute
+plus relative tolerances (1e-14 each for number moments, 1e-13 and 1e-12
+for the other tables). The largest difference is one double-precision
+step in the mean squared energy. Device complex division and logarithms
+can round differently from host routines in local-energy ratios.
+
+| Table | Largest absolute difference |
+| --- | ---: |
+| Energy, variance and spin | 7.11e-15 |
+| Particle number, square and variance | 0 |
+| OneBodyG | 3.47e-17 |
+| Direct TwoBodyG | 2.09e-17 |
+
+The test-profile timer covers parsing through output with an open engine.
+The same process runs both modes twice in the order shown. First runs
+include setup and cache effects. The modes have different random streams
+and warm-up work, so these observations do not establish a speedup.
+
+| Mode, 64 samples total | First | Second | H2D calls / bytes | D2H calls / bytes | RawExec syncs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single-chain C replay | 142.473 ms | 16.656 ms | 7 / 7324 | 1 / 576 | 2 |
+| XORWOW, 8 walkers | 9.467 ms | 5.425 ms | 6 / 3176 | 1 / 576 | 2 |
+
+The two waits are the final download and raw scope exit. No explicit
+host transfer occurs inside a sweep. The counters exclude any implicit
+provider activity.
+
+The fixture's logical device allocations total 9,948 bytes for replay and
+20,236 bytes for eight XORWOW walkers. The shared tables, error flag and
+result use 3,212 bytes. Each walker uses 2,112 bytes including the online
+sums and Pfaffian scratch. Initialization adds 16 bytes per resident
+walker or one 4,624-byte SFMT tape. This excludes allocator padding,
+driver state and cuRAND internals.
