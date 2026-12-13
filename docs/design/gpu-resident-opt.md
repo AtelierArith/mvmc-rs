@@ -420,7 +420,13 @@ there is no per-iteration host read.
   (`nSmat = 772`, about 470 iterations) a solve takes 12 ms.
 
 **Results and failures.** `OptResult::cg_iterations` returns C's iteration
-count for each step, the last `zqp_SRinfo.dat` column. A nonfinite
+count or status for each step. `OptResult::cg_no_active` and the trailing
+`cg_no_active` column of resident `zvo_SRinfo.dat` distinguish an empty
+active set from an active solve that converges in zero iterations. Both
+have C CG info 0. If any step was empty, the runner emits the C 1.5.0
+warning once after the final result read. The device carries the marker in
+the existing per-step status, with no additional transfers or synchronization.
+A nonfinite
 increment is C's `info=1`, after which C stops (`vmcmain.c:503-506`). The
 device latches `RESIDENT_CG` (status 7) and publishes nothing.
 
