@@ -1,0 +1,5 @@
+# id physcal_181-model opttrans model solver ranks width samples c_sr_error overrides(k=v,...)
+real-diag-r2w1-s31 heisenberg_chain_real 0 real diag 2 1 31 0 NVMCCalMode=0,NSROptItrStep=1,NSROptItrSmp=1,NVMCSample=31,NSplitSize=1,NStore=0,NSRCG=2,NSROptCGMaxIter=3,NSRCGAbortOnFail=0
+real-diag-r4w1-s31 heisenberg_chain_real 0 real diag 4 1 31 0 NVMCCalMode=0,NSROptItrStep=1,NSROptItrSmp=1,NVMCSample=31,NSplitSize=1,NStore=0,NSRCG=2,NSROptCGMaxIter=3,NSRCGAbortOnFail=0
+cmp-diag-r2w1-s31 heisenberg_chain_cmp 0 cmp diag 2 1 31 0 NVMCCalMode=0,NSROptItrStep=1,NSROptItrSmp=1,NVMCSample=31,NSplitSize=1,NStore=0,NSRCG=2,NSROptCGMaxIter=3,NSRCGAbortOnFail=0
+cmp-diag-r4w1-s31 heisenberg_chain_cmp 0 cmp diag 4 1 31 0 NVMCCalMode=0,NSROptItrStep=1,NSROptItrSmp=1,NVMCSample=31,NSplitSize=1,NStore=0,NSRCG=2,NSROptCGMaxIter=3,NSRCGAbortOnFail=0

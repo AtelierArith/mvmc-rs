@@ -3,7 +3,9 @@
 //! Cells: model (real, cmp, FSZ with NQPFull 1 and 2, OptTrans with NQPOptTrans 3)
 //! x solver (direct NStore 0, direct NStore 1, SR-CG) x world size 2/4 x
 //! NSplitSize 1/2/4, plus uneven and empty-work cells (3 saved samples on 4 ranks,
-//! width-4 groups with NQPFull = 1). Each cell runs ONE optimization step of the
+//! width-4 groups with NQPFull = 1). The issue #775 supplement covers DiagScale
+//! (NSRCG 2) on 2/4 ranks with NSplitSize 1 and compares the synchronized full
+//! complex parameter vector after the solve. Each cell runs ONE optimization step of the
 //! production entry point; the expected values are the instrumented native C
 //! `vmc.out` (`c_toolbox/mpi_matrix_179/`, provenance in
 //! `tests/fixtures/mpi_matrix_179/PROVENANCE.txt`). Ordinary tests never run C.
@@ -31,6 +33,7 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 #[derive(Clone)]
 #[cfg_attr(not(feature = "mpi"), allow(dead_code))]
 struct Cell {
+    fixture: PathBuf,
     id: String,
     dir: String,
     opttrans: bool,
@@ -42,19 +45,20 @@ struct Cell {
     overrides: Vec<(String, String)>,
 }
 
-fn fixture_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mpi_matrix_179")
-}
-
 fn cells() -> Vec<Cell> {
-    fs::read_to_string(fixture_root().join("cells.txt"))
-        .unwrap()
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .map(|line| {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut all = Vec::new();
+    for name in ["mpi_matrix_179", "mpi_matrix_775_diag_scale"] {
+        let root = fixtures.join(name);
+        let index = fs::read_to_string(root.join("cells.txt")).unwrap();
+        all.extend(index.lines().filter_map(|line| {
+            if line.starts_with('#') || line.trim().is_empty() {
+                return None;
+            }
             let f: Vec<_> = line.split_whitespace().collect();
             assert_eq!(f.len(), 10, "{line}");
-            Cell {
+            Some(Cell {
+                fixture: root.join(f[0]),
                 id: f[0].into(),
                 dir: f[1].into(),
                 opttrans: f[2] == "1",
@@ -70,9 +74,10 @@ fn cells() -> Vec<Cell> {
                         (k.to_owned(), v.to_owned())
                     })
                     .collect(),
-            }
-        })
-        .collect()
+            })
+        }));
+    }
+    all
 }
 
 /// One rank's sampler state after the step, as dumped by C.
@@ -85,12 +90,7 @@ struct RankState {
 }
 
 fn rank_state(cell: &Cell, rank: usize) -> RankState {
-    let text = fs::read_to_string(
-        fixture_root()
-            .join(&cell.id)
-            .join(format!("rank{rank}.txt")),
-    )
-    .unwrap();
+    let text = fs::read_to_string(cell.fixture.join(format!("rank{rank}.txt"))).unwrap();
     let mut state = RankState {
         counter: vec![],
         ele_idx: vec![],
@@ -129,7 +129,7 @@ fn rank_state(cell: &Cell, rank: usize) -> RankState {
 
 /// Reduced operands: name -> (re, im) pairs, plus the step energy.
 fn operands(cell: &Cell) -> (f64, BTreeMap<String, Vec<(f64, f64)>>) {
-    let text = fs::read_to_string(fixture_root().join(&cell.id).join("operands.txt")).unwrap();
+    let text = fs::read_to_string(cell.fixture.join("operands.txt")).unwrap();
     let mut energy = 0.0;
     let mut map = BTreeMap::new();
     for line in text.lines() {
@@ -172,6 +172,17 @@ fn max_scaled(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
 fn c_fixtures_have_the_group_and_solver_invariants_of_the_c_contract() {
     let all = cells();
     assert!(all.len() >= 80);
+    for model in ["real", "cmp"] {
+        for ranks in [2, 4] {
+            let cell = all
+                .iter()
+                .find(|c| c.model == model && c.solver == "diag" && c.ranks == ranks)
+                .unwrap();
+            assert_eq!(cell.width, 1);
+            assert!(!cell.c_sr_error);
+            assert!(!operands(cell).1["parameters"].is_empty());
+        }
+    }
     let mut grouped_store_defects = 0;
     for cell in &all {
         let states: Vec<_> = (0..cell.ranks).map(|r| rank_state(cell, r)).collect();
@@ -452,6 +463,30 @@ mod mpi_matrix {
             }
             let actual = as_complex(&state, all_complex, name);
             compare_operand(cell, name, &actual, &c_operands[name], size)?;
+        }
+        if let Some(parameters) = c_operands.get("parameters") {
+            let actual = &state.opt_data[0].parameters;
+            if actual.len() != parameters.len() {
+                return Err(format!(
+                    "parameters: {} vs C {}",
+                    actual.len(),
+                    parameters.len()
+                ));
+            }
+            compare_operand(cell, "parameters", actual, parameters, size)?;
+            if world.is_root() {
+                let expected = fs::read_to_string(cell.fixture.join("cg_info.txt"))
+                    .map_err(|error| error.to_string())?;
+                let info = fs::read_to_string(dest.join("out/zvo_SRinfo.dat"))
+                    .map_err(|error| error.to_string())?;
+                let actual = info
+                    .split_whitespace()
+                    .last()
+                    .ok_or("empty SRinfo output")?;
+                if actual != expected.trim() {
+                    return Err(format!("CG info {actual} vs C {}", expected.trim()));
+                }
+            }
         }
         if let Some(((state0, _), _)) = control {
             // Rust grouped stored <OO> equals Rust grouped direct <OO> (the C
