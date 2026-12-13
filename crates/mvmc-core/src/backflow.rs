@@ -242,7 +242,7 @@ impl<'a> Pairing<'a> {
 }
 
 /// Rebuild both Slater tables for the current sample or candidate.
-pub(crate) fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrixData) {
+pub fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrixData) {
     let mut pairing = Pairing::new(data, ele_num);
     let n = pairing.bf.ranges.len();
     let slater = matrix.slater_elm.as_mut_slice();
@@ -526,7 +526,7 @@ pub(crate) fn refresh(
 /// terms using the same parameter before contracting each occupied pair, as
 /// in BFCanonicalDirectedDerivativeCoefficients and BackFlowDiffCanonical_fcmp.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn derivatives(
+pub fn derivatives(
     data: &ExpertModeData,
     ele_idx: &[i64],
     ele_spn: Option<&[i64]>,

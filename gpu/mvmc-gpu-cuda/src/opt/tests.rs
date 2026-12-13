@@ -155,7 +155,7 @@ fn assert_julia_stages(model: Model, config: OptConfig, fixture_text: &str) {
                 let s = &state.resident.sampler;
                 let mut values = HashMap::new();
                 for (name, buffer) in [
-                    ("parameters", &b.parameters),
+                    ("parameters", b.parameters.as_ref()),
                     ("pf", &s.pf),
                     ("derivatives", &b.derivatives),
                     ("energy", &b.local_energy),

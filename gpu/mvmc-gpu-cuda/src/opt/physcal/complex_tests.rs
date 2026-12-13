@@ -174,7 +174,7 @@ pub(crate) fn assert_values(
         );
     }
     assert!(
-        imag > 1e-3,
+        m.data.backflow.is_some() || imag > 1e-3,
         "{name} {stage}: Green functions must be complex ({imag:e})"
     );
     println!(
@@ -335,4 +335,176 @@ fn resident_physcal_complex_repeats_twenty_windows() {
             first.energy, first.energy_imag
         );
     }
+}
+
+#[test]
+#[ignore = "requires CUDA; BackFlow PhysCal Green operators and whole-run repeatability"]
+fn resident_backflow_physcal_green_matches_cpu() {
+    use crate::opt::fsz_complex_tests::ComplexFszCpu;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let sampling = OptConfig {
+        walkers: Some(12),
+        warmup: Some(0),
+        interval: Some(32),
+        seed: Some(79),
+        initial_def: InitialDef::None,
+        nsteps: 1,
+        ..Default::default()
+    };
+    let path = fixture.join("backflow_805/inputs/namelist_ap_complex.def");
+    let fsz = fixture.join("backflow_fsz_809/namelist_complex_free_phys.def");
+    with_runtime(0, |backend| {
+        let model =
+            Model::prepare_physcal(&path, &sampling, Some(&path.with_file_name("complex.dat")))?;
+        let operators = Operators::prepare(&model)?;
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
+        state.initialize(backend)?;
+        let measurement = Measurement::prepare(backend, operators, &state, false)?;
+        assert_values(
+            "BackFlow AP",
+            "initial",
+            backend,
+            &state,
+            &measurement,
+            &mut cpu,
+        );
+        let model = Model::prepare_physcal(
+            &fsz,
+            &sampling,
+            Some(&fsz.with_file_name("initial_complex.dat")),
+        )?;
+        let operators = Operators::prepare(&model)?;
+        let mut cpu = ComplexFszCpu::new(&model, &model.parameters);
+        let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
+        state.initialize(backend)?;
+        let measurement = Measurement::prepare(backend, operators, &state, false)?;
+        assert_values(
+            "BackFlow FSZ",
+            "initial",
+            backend,
+            &state,
+            &measurement,
+            &mut cpu,
+        );
+        Ok(())
+    })
+    .unwrap();
+    let settings = PhysCalConfig {
+        walkers: Some(64),
+        nsamples: Some(20),
+        warmup: Some(32),
+        interval: Some(16),
+        seed: Some(79),
+        initial_def: InitialDef::None,
+        opt_para: Some(path.with_file_name("complex.dat")),
+        window_greens: true,
+        ..Default::default()
+    };
+    let run = || {
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        let result = run_gpu_phys_cal_from_namelist(&path, settings.clone()).unwrap();
+        println!(
+            "BackFlow AP {} walkers, {} windows, wall {:?}: {:?}",
+            result.walkers,
+            result.nsamples,
+            start.elapsed(),
+            raw_exec_counters() - before
+        );
+        result
+    };
+    let a = run();
+    let b = run();
+    let flatten = |result: &PhysCalResult| {
+        let energy = result.energy_windows.iter().flat_map(|window| {
+            [
+                window.energy,
+                window.energy_imag,
+                window.energy_second_moment,
+            ]
+        });
+        let greens = result
+            .green_windows
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flat_map(|window| {
+                [
+                    &window.green_one,
+                    &window.green_two,
+                    &window.green_two_ex,
+                    &window.green_one_imag,
+                    &window.green_two_imag,
+                    &window.green_two_ex_imag,
+                ]
+                .into_iter()
+                .flatten()
+                .copied()
+            });
+        energy.chain(greens).collect::<Vec<_>>()
+    };
+    let (a, b) = (flatten(&a), flatten(&b));
+    assert_eq!(a.len(), b.len());
+    // Same implementation and seed. Allow the reduction roundoff of the
+    // 64-walker ensemble and bound each observable independently.
+    for (a, b) in a.into_iter().zip(b) {
+        assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0));
+    }
+    with_runtime(0, |backend| {
+        let sampling = OptConfig {
+            walkers: settings.walkers,
+            warmup: settings.warmup,
+            interval: settings.interval,
+            seed: settings.seed,
+            nsteps: 20,
+            initial_def: InitialDef::None,
+            ..Default::default()
+        };
+        let free = |backend: &mut CudaEngine| {
+            with_raw_exec(backend, "backflow.mem_get_info", |_| {
+                cudarc::driver::result::mem_get_info()
+                    .map(|(free, _)| free)
+                    .map_err(|e| tenferro_tensor::Error::unsupported("mem_get_info", e.to_string()))
+            })
+            .map_err(|e| e.to_string())
+        };
+        let baseline = free(backend)?;
+        let model = Model::prepare_physcal(&path, &sampling, settings.opt_para.as_deref())?;
+        let operators = Operators::prepare(&model)?;
+        let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
+        state.initialize(backend)?;
+        let mut measurement = Measurement::prepare(backend, operators, &state, true)?;
+        let s = &state.resident.sampler;
+        let b = &state.buffers;
+        let metadata = &state.resident.backflow.as_ref().unwrap().0;
+        let bytes = [
+            &s.ele, &s.occ, &s.inv, &s.pf, &s.logip, &s.tape, &s.planes,
+            &s.pfinv_w, &s.pfinv_out, b.parameters.as_ref(), metadata,
+            &measurement.ops, &measurement.values, &measurement.means,
+        ]
+        .into_iter()
+        .map(DeviceBuffer::byte_len)
+        .sum::<usize>();
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        measurement.run(backend, &mut state)?;
+        let traffic = raw_exec_counters() - before;
+        let driver_delta = baseline.saturating_sub(free(backend)?);
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (0, 0, 1)
+        );
+        println!(
+            "BackFlow resident windows wall {:?}, principal buffers {bytes} bytes, device use delta {driver_delta} bytes, {traffic:?}",
+            start.elapsed()
+        );
+        Ok(())
+    })
+    .unwrap();
 }

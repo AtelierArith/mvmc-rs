@@ -256,7 +256,9 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 ### C プログラムの動作のうち Rust が提供しないもの
 
-BackFlow と `NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
+BackFlow と `NLanczosMode=2` の組み合わせには未対応です。常駐 CUDA は
+[CPU と CUDA の対応表](../../BACKFLOW.md#cpu-and-resident-cuda-coverage)
+に示す条件で、通常の BackFlow 最適化と PhysCal に対応します。
 
 `SpinJastrow`、グループ CG を拒否する C ソース上の根拠は [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)に記録しています。
 

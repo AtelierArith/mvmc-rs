@@ -39,6 +39,8 @@ pub const INTERVAL_MODULE: &str = concat!(
     "\n",
     include_str!("resident_complex.cuh"),
     "\n",
+    include_str!("resident_backflow.cuh"),
+    "\n",
     include_str!("pfaffian_inverse_panel.cuh"),
     "\n",
     include_str!("pfaffian_batched.cu"),
@@ -311,7 +313,13 @@ impl IntervalSampler {
             let pf = exec.alloc_bytes(w * nqp * 8 * lanes)?;
             let aw = exec.alloc_bytes(w * 4)?;
             let logip = exec.alloc_bytes(w * 8)?;
-            let slater = exec.alloc_bytes(nqp * n2 * n2 * 8 * lanes)?;
+            // BackFlow builds occupied blocks from the live parameters and
+            // never reads a configuration-independent Slater table.
+            let slater = exec.alloc_bytes(if !upload_tables && host.slater.is_empty() {
+                8
+            } else {
+                nqp * n2 * n2 * 8 * lanes
+            })?;
             let weights = exec.alloc_bytes(nqp * 8 * lanes)?;
             let gutz = exec.alloc_bytes(nsite.max(1) * 4)?;
             let jast = exec.alloc_bytes((nsite * nsite).max(1) * 4)?;

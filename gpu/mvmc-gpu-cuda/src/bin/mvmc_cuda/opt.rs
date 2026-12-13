@@ -57,7 +57,7 @@ impl Command {
         if paths[1].exists() {
             return Err(format!("output already exists: {}", paths[1].display()));
         }
-        let input = mvmc_core::ExpertInput::parse(&paths[0], true)?;
+        let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
         let m = &input.data().modpara;
         let length = |x: i64| usize::try_from(x).map_err(|_| "negative run length".to_string());
         let interval = length(m.nvmc_interval)?
