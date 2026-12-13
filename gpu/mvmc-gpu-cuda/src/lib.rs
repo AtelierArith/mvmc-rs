@@ -8,6 +8,7 @@
 //! `mvmc-core` is used only for input parsing, validation and parameter I/O; the CPU C-order
 //! runner stays the parity reference and nothing here changes its RNG draw order.
 
+pub mod grand_canonical;
 pub mod interval;
 pub mod opt;
 pub use opt::physcal;
