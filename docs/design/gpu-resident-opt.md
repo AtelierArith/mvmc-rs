@@ -424,6 +424,61 @@ count for each step, the last `zqp_SRinfo.dat` column. A nonfinite
 increment is C's `info=1`, after which C stops (`vmcmain.c:503-506`). The
 device latches `RESIDENT_CG` (status 7) and publishes nothing.
 
+### Direct SR Cholesky on tenferro 0.13.0 (#860)
+
+Resident direct SR keeps the upper-triangle `Dpotrf/Dpotrs` sequence in
+`tenferro-ext`. Its two device status words are consumed by `opt_update`
+on the same stream before parameters can be published. The production
+runner reads the latched failure only when collecting the final result.
+
+The public tenferro-linalg 0.13.0 CUDA Cholesky clones the input to device
+workspace, calls lower-triangle `potrf`, downloads the device I32 solver
+status and synchronizes that stream before returning the result. A single
+unbatched factorization therefore requires one 4-byte status download and
+one host wait even when its inputs and factor are GPU tensors. Two public
+triangular solves can consume that factor on the device, but cannot remove
+the earlier wait. The public factorization also converts a positive info
+value into a host nonconvergence error, discarding the leading-minor index.
+See [the GPU factorization source](https://docs.rs/crate/tenferro-linalg/0.13.0/source/src/gpu/linalg.rs)
+and [the raw download implementation](https://docs.rs/crate/tenferro-gpu/0.13.0/source/src/cuda/raw.rs).
+
+The ignored CUDA comparison uses well-conditioned FP64 systems with known
+solutions. It resets the raw operands from device copies before each
+in-place solve and checks both results outside the timed region. The
+upper-only control supplies an inconsistent lower triangle. The raw
+upper solve succeeds, while the public lower factorization returns a host
+nonconvergence error. For a separate indefinite system, the raw path
+returns factorization status 2 and solve status 0 in the two device words.
+
+| Matrix dimension | Raw upper factor and solve (µs) | Public lower factor and two triangular solves (µs) |
+| ---: | ---: | ---: |
+| 64 | 286 | 374 |
+| 256 | 636 | 1,274 |
+| 768 | 4,237 | 7,250 |
+
+Measurements are wall time per solve, medians of seven warmed batches
+of 16 solves on witch (RTX 3060, CUDA 12.9.1, driver 580.196.07,
+Rust 1.99.1, `test` profile). The host was shared with other builds.
+The raw timing includes its device copies and one terminal synchronization
+per batch, with zero host transfers. The public timing includes its per-factor
+status wait and one terminal synchronization per batch. Setup and final
+validation transfers are outside both timings. This is a solver comparison
+using synthetic systems rather than an end-to-end Opt benchmark.
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cargo nextest run \
+  --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked \
+  --test cholesky_residency --run-ignored all --success-output final
+```
+
+A tenferro replacement needs a public same-stream FP64 factor/solve entry
+with an explicit upper triangle, caller-owned or reusable device workspace,
+and device-resident factorization and solve status words. Its call must
+enqueue without downloading status or synchronizing the stream so the
+parameter-update kernel can inspect both words. Compare the resulting
+numerics, failure propagation and warmed end-to-end resident Opt timing
+before replacing the current calls.
+
 **Validation** (`opt::cg_tests`). The references are the CPU CG on the GPU's
 own derivatives and energies, and a second CPU run with the samples in
 reverse order. The reordered run is the same operator with a different
