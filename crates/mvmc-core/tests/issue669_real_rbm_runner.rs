@@ -1,8 +1,8 @@
 //! Issue #669: real-orbital RBM optimization is consistent with the complex normal path.
 //!
-//! C's real path (`vmcmake_real.c`, `calham_real.c`) has no RBM code (a C defect,
-//! tmisawa/Julia-mVMC#59); Rust applies the RBM factor in real-mode sampling and in every
-//! local-energy ratio, as C's complex normal path (`vmcmake.c`, `calham.c`) does.
+//! C 1.4.0 lacked the RBM factor in its real path (tmisawa/Julia-mVMC#59).
+//! Rust has applied it consistently since #669. Issue #818 verifies the
+//! supported real path against C 1.5.0.
 //!
 //! The input is `tests/fixtures/issue669_real_rbm` (a copy of the PR #668 `hubbard_rbm_L16`
 //! input, all nine RBM sections with real coefficients), with three test-only edits so the

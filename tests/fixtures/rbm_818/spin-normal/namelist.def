@@ -1,0 +1,13 @@
+ModPara modpara.def
+LocSpin ../common/locspn.def
+Trans ../common/trans.def
+CoulombIntra ../common/coulombintra.def
+OneBodyG ../common/greenone.def
+TwoBodyG ../common/greentwo.def
+Gutzwiller ../common/gutzwilleridx.def
+Jastrow ../common/jastrowidx.def
+Orbital ../common/orbitalidx.def
+TransSym ../common/qptransidx.def
+SpinRBM_HiddenLayer            spin_rbm_hidden.def
+SpinRBM_PhysLayer              spin_rbm_phys.def
+SpinRBM_PhysHidden             spin_rbm_coupling.def

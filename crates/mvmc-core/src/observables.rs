@@ -561,10 +561,8 @@ pub fn green_func2(
     )
 }
 
-/// C's `GreenFunc2_real`: scalar Pfaffian reduction and real quotient.
-/// Unlike the native real kernel, this includes the RBM factor: C's real path has
-/// no RBM code (a C defect, issue #669). The historical Julia helper remains
-/// separate for existing Julia kernel comparisons.
+/// C 1.5.0's `GreenFunc2_real`: scalar Pfaffian reduction, real quotient
+/// and RBM correction.
 #[allow(clippy::too_many_arguments)]
 pub fn green_func2_real(
     ri: usize,
@@ -804,9 +802,7 @@ fn green_func2_impl<const C_KERNEL: bool>(
 
     let log_proj_delta =
         crate::sampling::projection::log_proj_ratio(&proj_final, ele_proj_cnt, data);
-    // C's real kernel omits the RBM factor because its real path has no RBM code (a C
-    // defect, issue #669). Rust applies it in every mode; without RBM terms this is the plain
-    // projection ratio.
+    // C 1.5.0 includes the RBM correction in the real projection ratio.
     let proj_ratio = if C_KERNEL {
         with_rbm_ratio(log_proj_delta.exp(), &my_ele_num, ele_num, data)
     } else {
@@ -2031,8 +2027,7 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
         1.0
     };
 
-    // The real C kernel omits the RBM factor (C defect, issue #669); Rust applies it in every
-    // mode. Without RBM terms this is the plain projection ratio.
+    // Include the RBM correction of the candidate configuration.
     let proj_ratio = with_rbm_ratio(proj_ratio, &scratch.ele_num, ele_num, data);
     timer.stop_diag(922, diag);
     if data.backflow.is_some() {

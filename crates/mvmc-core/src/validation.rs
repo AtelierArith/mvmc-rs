@@ -129,7 +129,7 @@ pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
 /// C readdef.c rejects unsupported sections and unknown keywords before
 /// `NVMCCalMode` selects a calculation. `TwoBodyGEx` is read in every mode
 /// and only consumed by PhysCal, so optimization accepts and ignores it.
-fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
+fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<(), String> {
     let p = &data.modpara;
     if p.nelec <= 0 {
         return Err(format!("NElec must be positive, got {}", p.nelec));
@@ -163,6 +163,16 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
     }
     mvmc_expert_parsers::validate_backflow(data)?;
     mvmc_expert_parsers::validate_update_weights(data)?;
+    // C 1.5.0 ReadDefFileNInt restricts real RBM. The Rust extension for
+    // complex FSZ and RBM is documented under #403.
+    if !complex && has_rbm(data) {
+        if p.lanczos_mode > 0 {
+            return Err("real-valued RBM does not support Lanczos mode".into());
+        }
+        if p.nex_update_path == 2 {
+            return Err("real-valued RBM does not support NExUpdatePath=2".into());
+        }
+    }
     if data.backflow.is_some()
         && (data.slater_params.is_empty()
             || data
@@ -175,7 +185,7 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
     if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
         let explicit_spins = p.grand_canonical || data.i_flg_orbital_general != 0;
         if (!data.n_body_inter_all.is_empty() || data.backflow.is_some())
-            && (!crate::run::get_all_complex_flag(data)? || data.modpara.lanczos_mode != 0)
+            && (!complex || data.modpara.lanczos_mode != 0)
         {
             return Err(
                 "NBodyInterAll and BackFlow NBodyG require complex parameters and NLanczosMode=0"
@@ -317,8 +327,8 @@ fn validate_inter_all(data: &ExpertModeData) -> Result<(), String> {
 
 /// The real local-energy kernel cannot retain the imaginary contribution
 /// to the second moment. Mirror C v1.5.0 readdef.c before sampling.
-fn validate_hamiltonian_mode(data: &ExpertModeData) -> Result<(), String> {
-    if crate::run::get_all_complex_flag(data)?
+fn validate_hamiltonian_mode(data: &ExpertModeData, complex: bool) -> Result<(), String> {
+    if complex
         || (data.backflow.is_some()
             && data.i_flg_orbital_general != 0
             && data.modpara.lanczos_mode == 0)
@@ -353,7 +363,7 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     if data.independent_lanczos() {
         return Err("LsTrans and LsInterAll require PhysCal".into());
     }
-    crate::run::get_all_complex_flag(data)?;
+    let complex = crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
     validate_modpara(p, data.backflow.is_some())?;
     mvmc_expert_parsers::validate_projected_updates(data)?;
@@ -371,8 +381,8 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
         ));
     }
     validate_inter_all(data)?;
-    validate_hamiltonian_mode(data)?;
-    validate_namelist_sections(data)?;
+    validate_hamiltonian_mode(data, complex)?;
+    validate_namelist_sections(data, complex)?;
     if !data.input_errors.is_empty() {
         return Err(format!(
             "incomplete Expert input: {}",
@@ -545,10 +555,10 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
     } else if p.lanczos_step == 2 || (stabilized && !p.grand_canonical) {
         validate_krylov_model(data)?;
     }
-    validate_namelist_sections(data)?;
+    validate_namelist_sections(data, complex)?;
     validate_orbital_two_sz(data)?;
     validate_inter_all(data)?;
-    validate_hamiltonian_mode(data)?;
+    validate_hamiltonian_mode(data, complex)?;
     if p.lanczos_mode > 0 {
         if data.i_flg_orbital_general != 0 {
             // C 1.5.0 readdef.c:1463 and 1881. Both spin channels are explicit.
@@ -619,11 +629,11 @@ mod tests {
         for factor in ["Gutzwiller", "Jastrow"] {
             for flag in [-1, 1] {
                 data.native_complex_headers.insert(factor.into(), flag);
-                let error = super::validate_namelist_sections(&data).unwrap_err();
+                let error = super::validate_namelist_sections(&data, false).unwrap_err();
                 assert_eq!(error, format!("{factor} requires ComplexType 0"));
             }
             data.native_complex_headers.insert(factor.into(), 0);
-            super::validate_namelist_sections(&data).unwrap();
+            super::validate_namelist_sections(&data, false).unwrap();
         }
     }
 
@@ -653,12 +663,12 @@ mod tests {
         }
         for ne in [2, 6] {
             data.modpara.nelec = ne;
-            super::validate_namelist_sections(&data).unwrap();
+            super::validate_namelist_sections(&data, false).unwrap();
         }
         data.i_flg_orbital_general = 1;
         for sz in [-6, 6] {
             data.modpara.two_sz = sz;
-            assert!(super::validate_namelist_sections(&data)
+            assert!(super::validate_namelist_sections(&data, false)
                 .unwrap_err()
                 .contains("2Sz"));
         }
@@ -702,7 +712,7 @@ mod tests {
             data.transfer_terms.clear();
         }
         data.complex_flags = vec![1];
-        super::validate_hamiltonian_mode(&data).unwrap();
+        super::validate_para_opt(&data).unwrap();
     }
 
     #[test]
