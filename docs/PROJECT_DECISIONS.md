@@ -548,6 +548,12 @@ binary64 when accumulating normalized samples or reporting local
 observables. The optional GC refinement path retains the exponent in its
 rational exponential sums.
 
+The stabilized estimator uses serial tenferro Hermitian eigensolves for the
+equilibrated overlap, Hamiltonian-squared spectrum and projected Hamiltonian
+with the C upper triangle. The fit retains C's eigenvalue cutoff, phase selection,
+variance bound and generalized residual check. The second-step power estimator
+uses its separate C generalized-eigensolver contract.
+
 ### SR controls and build identification (#813)
 
 Adopt C 1.5.0 readdef.c lines 1922–1960 for both PhysCal and optimization.
