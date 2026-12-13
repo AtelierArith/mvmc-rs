@@ -298,7 +298,7 @@ pub fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrix
 }
 
 // C BFStableFactor uses (-1)^(Ne*(Ne-1)/2) det F for the normal block.
-// tenferro returns F = P L U, so the inverse solves L Y = P^T, U X = Y.
+// tenferro 0.13 CPU uses tlinalg 0.14 lu.rs (P F = L U). Solve L Y = P, U X = Y.
 // Keep one serial engine on each worker across proposal and commit calls.
 thread_local! {
     static ENGINE: std::cell::RefCell<crate::tenferro_engine::SerialEngine> =
@@ -358,13 +358,7 @@ fn factor(
                         det = -det;
                     }
                     if invert {
-                        let pt = TypedTensorView::from_slice(
-                            shape,
-                            [n as isize, 1],
-                            0,
-                            lu.p.host_data()?,
-                        )?;
-                        let y = lu.l.triangular_solve(&pt, e)?;
+                        let y = lu.l.triangular_solve(&lu.p, e)?;
                         let upper = TriangularSolveOptions::default().uplo(Uplo::Upper);
                         let x = lu.u.triangular_solve_with(&y, &upper, e)?;
                         for (dst, &src) in f.iter_mut().zip(x.host_data()?) {
