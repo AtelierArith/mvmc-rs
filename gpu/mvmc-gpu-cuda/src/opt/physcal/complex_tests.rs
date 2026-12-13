@@ -184,9 +184,13 @@ pub(crate) fn assert_values(
 }
 
 fn assert_physcal(name: &str) {
+    assert_physcal_input(name, &input(name));
+}
+
+fn assert_physcal_input(name: &str, path: &std::path::Path) {
     let walkers = 8;
     with_runtime(0, |backend| {
-        let probe = Model::prepare_physcal(&input(name), &OptConfig::default(), None)?;
+        let probe = Model::prepare_physcal(path, &OptConfig::default(), None)?;
         let steps = 8 * probe.ns.min(16);
         let sampling = OptConfig {
             walkers: Some(walkers),
@@ -197,7 +201,7 @@ fn assert_physcal(name: &str) {
             initial_def: InitialDef::None,
             ..Default::default()
         };
-        let model = Model::prepare_physcal(&input(name), &sampling, None)?;
+        let model = Model::prepare_physcal(path, &sampling, None)?;
         assert!(model.complex && !model.data.green_two_ex_terms.is_empty());
         let mut cpu = Cpu::new(&model, &model.parameters);
         let mut plain = Cpu::real_weights(&model, &model.parameters);
@@ -507,4 +511,13 @@ fn resident_backflow_physcal_green_matches_cpu() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_matches_cpu_with_supplied_tape() {
+    let name = "hubbard_complex_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| {
+        assert_physcal_input(name, path);
+    });
 }

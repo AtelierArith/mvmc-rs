@@ -32,7 +32,7 @@ Chapters 2-6 give the line-level map for every equation.
 | MPI detection | `JULIA_MVMC_MPI=1` and launcher variables | launcher variables only (`LaunchContext::from_env`); `JULIA_MVMC_MPI` appears only in a test helper |
 | Debug dumps | `MVMC_DEBUG_*` | not implemented |
 | Timer output | `MVMC_C_TIMER=1` | same variable, same file `zvo_CalcTimer.dat`, plus `MVMC_*_DIAG` families |
-| Unsupported or conditional inputs | Julia and C have different input contracts | SpinJastrow and C-undefined grouped CG are rejected; see [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
+| Unsupported or conditional inputs | Julia and C have different input contracts | CPU supports SpinJastrow for normal and general orbitals. Grand-canonical runs require `NSPGaussLeg=1`. Resident CUDA supports SpinJastrow at fixed particle number. Grouped CG is undefined in C and rejected. See [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
 | High-level runner | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `run::run_para_opt_from_namelist` with `RunConfig` (same arguments); CLI wraps it |
 | `1e-14` Slater amplitude cutoff | applied in the historical Julia table build | **not** applied (C reads the declared value, `slater_update.rs:46`) |
 | Output names during optimization | `zvo_out.dat`, `zvo_var.dat` | same (differs from C, [9.1](09-output-files.md#91-energy-per-step-zvo_outdat-opt-and-zvo_out_nnndat-phys)) |

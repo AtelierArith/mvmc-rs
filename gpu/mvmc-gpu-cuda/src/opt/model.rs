@@ -14,7 +14,9 @@ pub(super) struct Model {
     pub ne: usize,
     pub nq: usize,
     pub ng: usize,
+    /// Combined charge and spin Jastrow count. Only charge participates in GJ shifts.
     pub nj: usize,
+    pub ncharge: usize,
     /// DH2 / DH4 table counts (C NDoublonHolon2siteIdx / NDoublonHolon4siteIdx).
     pub n2: usize,
     pub n4: usize,
@@ -107,7 +109,7 @@ pub(super) fn flag_contract(
     np: usize,
     complex: bool,
     ng: usize,
-    nj: usize,
+    (nj, nspin): (usize, usize),
     n2: usize,
     n4: usize,
 ) -> FlagContract {
@@ -120,7 +122,7 @@ pub(super) fn flag_contract(
     };
     let all = |range: std::ops::Range<usize>| range.into_iter().all(|p| active(2 * p));
     let gutz_free = ng > 0 && all(0..ng);
-    let start2 = ng + nj;
+    let start2 = ng + nj + nspin;
     let start4 = start2 + 6 * n2;
     FlagContract {
         flags,
@@ -319,9 +321,6 @@ impl Model {
         if data.update_weights.is_some() {
             return Err("resident GPU does not support InUpdateWeight".into());
         }
-        if !data.spinjastrow_params.is_empty() {
-            return Err("resident GPU does not support SpinJastrow".into());
-        }
         if data.modpara.grand_canonical {
             return Err("resident GPU does not support grand canonical sampling".into());
         }
@@ -425,7 +424,7 @@ impl Model {
         }
         let (ng, nj, n2, n4) = (
             layout.n_gutzwiller,
-            layout.n_jastrow,
+            layout.n_jastrow + layout.n_spinjastrow,
             layout.n_dh2,
             layout.n_dh4,
         );
@@ -453,7 +452,15 @@ impl Model {
             shift,
             shift_dh2,
             shift_dh4,
-        } = flag_contract(&data.optimization_flags, np, complex, ng, nj, n2, n4);
+        } = flag_contract(
+            &data.optimization_flags,
+            np,
+            complex,
+            ng,
+            (layout.n_jastrow, layout.n_spinjastrow),
+            n2,
+            n4,
+        );
         if complex && !input_complex {
             flags
                 .iter_mut()
@@ -719,7 +726,7 @@ impl Model {
                 .map(|&i| i32::try_from(i).map_err(|_| "Gutzwiller index out of range"))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let jast = if nj == 0 {
+        let mut jast = if layout.n_jastrow == 0 {
             vec![-1; ns * ns]
         } else {
             if data.jastrow_idx.len() != ns || data.jastrow_idx.iter().any(|row| row.len() != ns) {
@@ -734,9 +741,30 @@ impl Model {
             return Err("projection index dimensions mismatch".into());
         }
         if gutz.iter().any(|&p| p < -1 || p >= ng as i32)
-            || jast.iter().any(|&p| p < -1 || p >= nj as i32)
+            || jast.iter().any(|&p| p < -1 || p >= layout.n_jastrow as i32)
         {
             return Err("projection parameter index out of bounds".into());
+        }
+        // Charge uses only the upper triangle. Pack the spin index in the
+        // opposite triangle and mark the unused diagonal for interval kernels.
+        if layout.n_spinjastrow != 0 {
+            if data.spinjastrow_idx.len() != ns * ns {
+                return Err("SpinJastrow index dimensions mismatch".into());
+            }
+            jast[0] = -2;
+            for hi in 1..ns {
+                for lo in 0..hi {
+                    let class = data.spinjastrow_idx[lo + ns * hi];
+                    if !(-1..layout.n_spinjastrow as i64).contains(&class) {
+                        return Err("SpinJastrow index out of bounds".into());
+                    }
+                    jast[hi + ns * lo] = if class == -1 {
+                        -1
+                    } else {
+                        layout.n_jastrow as i32 + class as i32
+                    };
+                }
+            }
         }
         let mut operators = vec![];
         let mut energies = vec![];
@@ -850,6 +878,7 @@ impl Model {
             nq,
             ng,
             nj,
+            ncharge: layout.n_jastrow,
             n2,
             n4,
             nproj,

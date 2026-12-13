@@ -156,6 +156,10 @@ extern "C" __global__ void opt_counts(const int* cfg, int* occ, int* lookup,
     if (nj) for (int s=r+1;s<ns;++s) {
       int p=jast[r+ns*s];
       if (p>=0) atomicAdd(cnt+ng+p,(o[r]+o[r+ns]-1)*(o[s]+o[s+ns]-1));
+      if (jast[0]==-2) {
+        int spin=jast[s+ns*r];
+        if (spin>=0) atomicAdd(cnt+ng+spin,(o[r]-o[r+ns])*(o[s]-o[s+ns]));
+      }
     }
   }
   // C MakeProjCnt DH2/DH4 counters (integers, so atomic order is irrelevant).
@@ -251,12 +255,21 @@ __device__ double opt_delta_moves(const int* occ,const int* gutz,const int* jast
     for(int i=0;i<count;++i) {
       int lo=r<s[i]?r:s[i],hi=r<s[i]?s[i]:r,p=jast[lo+ns*hi];
       if(p>=0) result+=params[ng+p]*(du[i]+dd[i])*charge;
+      if(jast[0]==-2) {
+        int spin=jast[hi+ns*lo];
+        if(spin>=0) result+=params[ng+spin]*(du[i]-dd[i])*(occ[r]-occ[r+ns]);
+      }
     }
   }
   if(nj && !lane) for(int i=0;i<count;++i) for(int j=i+1;j<count;++j) {
     int lo=s[i]<s[j]?s[i]:s[j],hi=s[i]<s[j]?s[j]:s[i],p=jast[lo+ns*hi];
     int a=occ[s[i]]+occ[s[i]+ns]-1,b=occ[s[j]]+occ[s[j]+ns]-1;
     if(p>=0) result+=params[ng+p]*((a+du[i]+dd[i])*(b+du[j]+dd[j])-a*b);
+    if(jast[0]==-2) {
+      int spin=jast[hi+ns*lo];
+      int x=occ[s[i]]-occ[s[i]+ns],y=occ[s[j]]-occ[s[j]+ns];
+      if(spin>=0) result+=params[ng+spin]*((x+du[i]-dd[i])*(y+du[j]-dd[j])-x*y);
+    }
   }
   // C UpdateProjCnt recounts DH2/DH4 for the moved configuration.
   if(n2+n4) {
@@ -586,13 +599,13 @@ extern "C" __global__ void opt_update(double* params,const double* update,
 // and C UpdateQPWeight (qp.c:130-148) rebuilds the full QP weights for the
 // next rebuild and sampling interval.
 extern "C" __global__ void opt_gauge(double* params,double* projection,
-    int np,int ng,int nj,int n2,int n4,int shift,int shift2,int shift4,const int* error,
+    int np,int ng,int nj,int ncharge,int n2,int n4,int shift,int shift2,int shift4,const int* error,
     double* rbmw,int nrbm,int nopt,double* weights,const double* fix,int nfix) {
   if(threadIdx.x || blockIdx.x || *error) return;
-  const int gj=ng+nj,nproj=gj+6*n2+10*n4,slater=nproj+nrbm,trans=np-nopt;
+  const int gj=ng+ncharge,dh_start=ng+nj,nproj=dh_start+6*n2+10*n4,slater=nproj+nrbm,trans=np-nopt;
   double g=0;
   if(shift2) for(int x=0;x<2*n2;++x) {
-    double* d=params+gj+x;
+    double* d=params+dh_start+x;
     double mean=__dadd_rn(__dadd_rn(d[0],d[2*n2]),d[4*n2])/3.0;
     for(int b=0;b<3;++b) d[2*b*n2]=__dsub_rn(d[2*b*n2],mean);
     g=__dadd_rn(g,mean);
@@ -600,7 +613,7 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
   if(shift4) {
     double g4=0;
     for(int x=0;x<2*n4;++x) {
-      double* d=params+gj+6*n2+x;
+      double* d=params+dh_start+6*n2+x;
       double mean=d[0];
       for(int b=1;b<5;++b) mean=__dadd_rn(mean,d[2*b*n4]);
       mean/=5.0;
