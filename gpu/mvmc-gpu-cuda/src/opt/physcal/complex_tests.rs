@@ -667,3 +667,71 @@ fn resident_nbody_matches_saved_c_samples() {
     })
     .unwrap();
 }
+
+#[test]
+#[ignore = "CUDA, resident N-body PhysCal over 20 windows"]
+fn resident_nbody_window_means_repeat_without_intermediate_transfers() {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805/inputs");
+    let path = root.join("namelist_nbody_complex.def");
+    let initial = root.join("complex.dat");
+    let config = OptConfig {
+        walkers: Some(64),
+        nsteps: 20,
+        warmup: Some(32),
+        interval: Some(16),
+        seed: Some(79),
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    with_runtime(0, |backend| {
+        let mut run = || {
+            let total = std::time::Instant::now();
+            let model = Model::prepare_physcal(&path, &config, Some(&initial))?;
+            let ops = Operators::prepare(&model)?;
+            let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+            state.initialize(backend)?;
+            let mut m = Measurement::prepare(backend, ops, &state, true)?;
+            let before = raw_exec_counters();
+            let start = std::time::Instant::now();
+            m.run(backend, &mut state)?;
+            let elapsed = start.elapsed();
+            let traffic = raw_exec_counters() - before;
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (0, 0, 1)
+            );
+            let r = m.result(backend, &state)?;
+            println!(
+                "64 walkers 20 windows E2E {:?}, loop {elapsed:?} {traffic:?}",
+                total.elapsed()
+            );
+            let windows = r.green_windows.unwrap();
+            assert_eq!(windows.len(), 20);
+            let z = |g: &GreenWindow, i: usize| {
+                Complex64::new(g.green_n_body[i], g.green_n_body_imag[i])
+            };
+            let mut values = vec![Complex64::new(r.energy, r.energy_imag)];
+            for i in 0..r.green_n_body.len() {
+                let mean = windows.iter().map(|g| z(g, i)).sum::<Complex64>() / 20.;
+                let reported = Complex64::new(r.green_n_body[i], r.green_n_body_imag[i]);
+                let scale = windows.iter().map(|g| z(g, i).norm()).fold(1., f64::max);
+                assert!((mean - reported).norm() <= 160. * f64::EPSILON * scale);
+                values.extend(windows.iter().map(|g| z(g, i)));
+            }
+            Ok::<_, String>(values)
+        };
+        let a = run()?;
+        let b = run()?;
+        assert_eq!(a.len(), 141);
+        for (x, y) in a.into_iter().zip(b) {
+            assert!((x - y).norm() <= 8. * f64::EPSILON * (1. + x.norm()));
+        }
+        Ok(())
+    })
+    .unwrap();
+}
