@@ -111,7 +111,12 @@ fn assert_outputs_close(actual: &Path, expected: &Path, tolerance: f64, context:
 }
 
 fn c_message(name: &str) -> String {
-    fs::read_to_string(fixture(&format!("c_messages/{name}")))
+    let folder = if name.ends_with("_stderr.txt") {
+        "c_messages"
+    } else {
+        "c_messages_150"
+    };
+    fs::read_to_string(fixture(&format!("{folder}/{name}")))
         .unwrap()
         .trim_end()
         .to_owned()
@@ -193,7 +198,9 @@ fn m_option_is_cancelled_by_a_later_e_or_s_as_in_c() {
 
 #[test]
 fn error_messages_and_statuses_equal_native_c() {
+    let long = "a".repeat(256);
     for (name, list, args) in [
+        ("too_long", Some(long.as_str()), ["-m", "1"]),
         // C: size < N is an error before any file is read.
         ("size_lt_n", Some("a\nb\n"), ["-m", "2"]),
         ("missing_list", None, ["-m", "1"]),
@@ -226,7 +233,7 @@ fn error_messages_and_statuses_equal_native_c() {
 }
 
 #[test]
-fn nonpositive_n_is_rejected_where_c_divides_by_zero() {
+fn nonpositive_n_is_rejected_before_the_communicator_split() {
     let dir = TestDir::new("nonpositive");
     setup(&dir.0);
     for n in ["0", "-1"] {
@@ -238,7 +245,7 @@ fn nonpositive_n_is_rejected_where_c_divides_by_zero() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             first_stderr_line(&output),
-            "error: -m: N should be a positive integer."
+            c_message("size_lt_n.first_stderr_line")
         );
     }
 }
@@ -392,5 +399,91 @@ fn bad_group_directory_and_small_world_fail_collectively() {
         1,
         "{stderr}"
     );
-    assert!(stderr.contains("error: -m: N should be smaller than MPI size."));
+    assert!(stderr.contains("error: -m: N must be between 1 and MPI size (2)."));
+}
+
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "requires a live MPI launcher; the MPICH gate disables process auto-cleanup"]
+fn multidef_input_errors_prevent_every_group_from_sampling() {
+    for (name, optimize, diagnostic) in [
+        ("bad-restart", false, "too short"),
+        ("missing-restart", false, "fixed parameter file not found"),
+        ("bad-definition", false, "could not parse Expert input"),
+        (
+            "bad-opt-initial",
+            true,
+            "failed for explicitly requested path",
+        ),
+    ] {
+        let dir = TestDir::new(name);
+        setup(&dir.0);
+        let bad = dir.0.join("b");
+        if optimize {
+            use_one_opt_step(&bad);
+        }
+        match name {
+            "missing-restart" => fs::remove_file(bad.join("zqp_opt.dat")).unwrap(),
+            "bad-definition" => fs::remove_file(bad.join("namelist.def")).unwrap(),
+            _ => fs::write(bad.join("zqp_opt.dat"), "0 0\n").unwrap(),
+        }
+        let output = run_multidef_preflight_case(&dir.0);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stdout}\n{stderr}");
+        assert!(stderr.contains(diagnostic), "{name}: {stderr}");
+        assert!(!stdout.contains("=== Completed"), "{name}: {stdout}");
+        for group in ["a", "b"] {
+            assert!(
+                !dir.0.join(group).join("output").exists(),
+                "{name}: {group}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "requires a live MPI launcher; the MPICH gate disables process auto-cleanup"]
+fn multidef_preflight_allows_mixed_physcal_and_optimization() {
+    let dir = TestDir::new("mixed-modes");
+    setup(&dir.0);
+    use_one_opt_step(&dir.0.join("b"));
+    let output = run_multidef_preflight_case(&dir.0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("PhysCal samples"), "{stdout}");
+    assert!(stdout.contains("Completed 1 SR steps"), "{stdout}");
+    assert!(dir.0.join("a/output/zvo_out_001.dat").is_file());
+    assert!(dir.0.join("b/output/zqp_opt.dat").is_file());
+}
+
+#[cfg(feature = "mpi")]
+fn use_one_opt_step(input: &Path) {
+    let path = input.join("modpara.def");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .lines()
+        .map(|line| match line.split_ascii_whitespace().next() {
+            Some("NVMCCalMode") => "NVMCCalMode 0",
+            Some("NLanczosMode") => "NLanczosMode 0",
+            Some("NSROptItrStep") => "NSROptItrStep 1",
+            Some("NSROptItrSmp") => "NSROptItrSmp 1",
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path, format!("{text}\n")).unwrap();
+}
+
+#[cfg(feature = "mpi")]
+fn run_multidef_preflight_case(path: &Path) -> Output {
+    mpi::cli_command("30s")
+        .current_dir(path)
+        .args(["-n", "2"])
+        .arg(env!("CARGO_BIN_EXE_mvmc"))
+        .args(["-m", "2", "dirs.txt", "namelist.def", "zqp_opt.dat"])
+        .output()
+        .unwrap()
 }

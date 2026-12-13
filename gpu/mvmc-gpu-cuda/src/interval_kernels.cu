@@ -157,7 +157,7 @@ __device__ inline void interval_exchange_ratio(
 // Two-electron (exchange) rank-two inverse update for one QP plane, C
 // `updateMAllTwo_child_real`. `rsa`/`rsb` are the post-move rows of the two
 // electrons; `rsaOld`/`rsbOld` give the old (a,b) element, which enters through
-// vecS[msb] exactly as in C. The caller's `shv` slot receives bMa.
+// vecS[msb] exactly as in C. The caller's `shv` slot receives e.
 // ---------------------------------------------------------------------------------------------
 __device__ inline void interval_exchange_update(
     double* invq, const double* tab, int qp, const int* rs,
@@ -190,18 +190,18 @@ __device__ inline void interval_exchange_update(
   if (active && tid == 0) {
     double bma = 0.0;
     for (int i = 0; i < n; ++i) bma += vecB[i] * vecP[i];
-    *shv = bma;
+    // Read vecB before the group reuses it as vecT.
+    *shv = -bma - vecB[msa];
   }
   __syncthreads();
-  double bma = 0.0, a = 0.0, b = 0.0, c = 0.0, d = 0.0, e = 0.0, f = 0.0;
+  double a = 0.0, b = 0.0, c = 0.0, d = 0.0, e = 0.0, f = 0.0;
   double det = 0.0, inv_det = 0.0;
   if (active) {
-    bma = *shv;
     a = -vecP[msa];
     b = vecP[msb];
     c = vecQ[msa];
     d = -vecQ[msb];
-    e = -bma - vecB[msa];
+    e = *shv;
     f = invq[(size_t)msa * n + msb];
     det = a * d - b * c - e * f;
     inv_det = 1.0 / det;
