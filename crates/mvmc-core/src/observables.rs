@@ -904,7 +904,9 @@ pub fn slater_elm_diff(
         false,
         &mut scratch,
         &mut timer,
-    );
+        None,
+    )
+    .expect("scalar Slater derivative requires no tensor backend");
 }
 
 pub(crate) fn spin_code(spin: Spin) -> u8 {
