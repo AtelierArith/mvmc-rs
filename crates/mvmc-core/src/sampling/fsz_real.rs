@@ -11,7 +11,7 @@ use super::initial::{
     coordinate_initialization_result, make_initial_sample_fsz_real_with_reducer,
     SamplingInitializationError,
 };
-use super::projection::{init_loc_spn, log_proj_ratio, update_proj_cnt};
+use super::projection::{init_loc_spn, log_proj_ratio, update_proj_cnt_fsz};
 use super::updates::{
     calculate_new_pf_m2_fsz_real_flat, calculate_new_pf_m_two_fsz_real_flat,
     update_m_all_fsz_real_flat, update_m_all_two_fsz_real_flat,
@@ -163,19 +163,16 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                     &mut ele_spn,
                     n_site,
                 );
-                if flip {
-                    proj_cnt_new.copy_from_slice(&ele_proj_cnt);
-                } else {
-                    update_proj_cnt(
-                        ri as i64,
-                        rj as i64,
-                        s,
-                        &mut proj_cnt_new,
-                        &ele_proj_cnt,
-                        &ele_num,
-                        data,
-                    );
-                }
+                update_proj_cnt_fsz(
+                    ri as i64,
+                    di as i64,
+                    s,
+                    u,
+                    &mut proj_cnt_new,
+                    &ele_proj_cnt,
+                    &ele_num,
+                    data,
+                );
                 update_ele_config_fsz(
                     mj,
                     rj,
@@ -189,17 +186,16 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                     n_site,
                 );
                 let mid = proj_cnt_new.clone();
-                if !flip {
-                    update_proj_cnt(
-                        rj as i64,
-                        ri as i64,
-                        t,
-                        &mut proj_cnt_new,
-                        &mid,
-                        &ele_num,
-                        data,
-                    );
-                }
+                update_proj_cnt_fsz(
+                    rj as i64,
+                    dj as i64,
+                    t,
+                    v,
+                    &mut proj_cnt_new,
+                    &mid,
+                    &ele_num,
+                    data,
+                );
                 let matrix = &mut state.slater_matrix;
                 calculate_new_pf_m_two_fsz_real_flat(
                     mi,
@@ -346,13 +342,11 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                     &mut ele_spn,
                     n_site,
                 );
-                // Julia's FSZ projection update uses the same post-move
-                // occupations/count arithmetic as update_proj_cnt; s/t are
-                // not read. A spin flip at ri == rj leaves counts unchanged.
-                update_proj_cnt(
+                update_proj_cnt_fsz(
                     ri as i64,
                     rj as i64,
                     s,
+                    t,
                     &mut proj_cnt_new,
                     &ele_proj_cnt,
                     &ele_num,

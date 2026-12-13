@@ -1,0 +1,11 @@
+ModPara modpara.def
+LocSpin ../../gc_811/general/locspn.def
+Trans ../../gc_811/general/trans.def
+CoulombIntra ../../gc_811/general/coulombintra.def
+OneBodyG ../../gc_811/general/greenone.def
+TwoBodyG ../../gc_811/general/greentwo.def
+Gutzwiller ../../gc_811/general/gutzwilleridx.def
+Jastrow ../../gc_811/general/jastrowidx.def
+OrbitalGeneral ../../gc_811/general/orbitalidxgen.def
+TransSym ../../gc_811/general/qptransidx.def
+SpinJastrow ../spinjastrow.def

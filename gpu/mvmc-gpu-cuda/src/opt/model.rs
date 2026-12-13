@@ -309,6 +309,9 @@ impl Model {
         if data.update_weights.is_some() {
             return Err("resident GPU does not support InUpdateWeight".into());
         }
+        if !data.spinjastrow_params.is_empty() {
+            return Err("resident GPU does not support SpinJastrow".into());
+        }
         if data.modpara.grand_canonical {
             return Err("resident GPU does not support grand canonical sampling".into());
         }

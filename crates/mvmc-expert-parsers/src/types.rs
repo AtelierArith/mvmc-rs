@@ -26,7 +26,7 @@ pub struct ProjectionLayout {
     pub n_gutzwiller: usize,
     /// Jastrow parameter count, preferring a positive declared width.
     pub n_jastrow: usize,
-    /// SpinJastrow count (zero; unsupported by the canonical runtime).
+    /// SpinJastrow parameter count.
     pub n_spinjastrow: usize,
     /// Number of DH2 neighbor-definition tables, with six parameters each.
     pub n_dh2: usize,
@@ -36,9 +36,9 @@ pub struct ProjectionLayout {
     pub gutzwiller_offset: usize,
     /// Start of Jastrow parameters after the declared Gutzwiller block.
     pub jastrow_offset: usize,
-    /// Start of the empty SpinJastrow block.
+    /// Start of SpinJastrow parameters after Jastrow.
     pub spinjastrow_offset: usize,
-    /// Start of DH2 parameters after Gutzwiller/Jastrow.
+    /// Start of DH2 parameters after the pair-correlation blocks.
     pub dh2_offset: usize,
     /// Start of DH4 parameters after the six-component DH2 blocks.
     pub dh4_offset: usize,
@@ -1012,6 +1012,10 @@ pub struct ExpertModeData {
     pub n_jastrow_idx: i64,
     /// `JastrowIdx[ri+1, rj+1]` (row-major; -1 for unset diagonals).
     pub jastrow_idx: Vec<Vec<i64>>,
+    /// SpinJastrow coefficients in declared class order.
+    pub spinjastrow_params: Vec<Complex64>,
+    /// SpinJastrow site-pair to class lookup.
+    pub spinjastrow_idx: Vec<Vec<i64>>,
 
     /// DH2 tables in definition-index order; neighbor site IDs are zero-based.
     pub doublon_holon_2site_indices: Vec<DoublonHolon2SiteIndex>,
@@ -1163,6 +1167,8 @@ impl Default for ExpertModeData {
             jastrow_terms: Default::default(),
             n_jastrow_idx: Default::default(),
             jastrow_idx: Default::default(),
+            spinjastrow_params: Default::default(),
+            spinjastrow_idx: Default::default(),
             doublon_holon_2site_indices: Default::default(),
             doublon_holon_2site_params: Default::default(),
             doublon_holon_2site_opt_flags: Default::default(),
@@ -1403,19 +1409,21 @@ impl ExpertModeData {
         } else {
             self.jastrow_terms.len()
         };
-        let dh2_offset = n_gutzwiller + n_jastrow;
+        let n_spinjastrow = self.spinjastrow_params.len();
+        let spinjastrow_offset = n_gutzwiller + n_jastrow;
+        let dh2_offset = spinjastrow_offset + n_spinjastrow;
         let n_dh2 = self.doublon_holon_2site_indices.len();
         let dh4_offset = dh2_offset + 6 * n_dh2;
         let n_dh4 = self.doublon_holon_4site_indices.len();
         ProjectionLayout {
             n_gutzwiller,
             n_jastrow,
-            n_spinjastrow: 0,
+            n_spinjastrow,
             n_dh2,
             n_dh4,
             gutzwiller_offset: 0,
             jastrow_offset: n_gutzwiller,
-            spinjastrow_offset: dh2_offset,
+            spinjastrow_offset,
             dh2_offset,
             dh4_offset,
             n_proj: dh4_offset + 10 * n_dh4,
@@ -1437,6 +1445,8 @@ impl ExpertModeData {
         for (i, term) in self.jastrow_terms.iter().take(layout.n_jastrow).enumerate() {
             values[layout.jastrow_offset + i] = term.value;
         }
+        values[layout.spinjastrow_offset..layout.dh2_offset]
+            .copy_from_slice(&self.spinjastrow_params);
         for (i, &value) in self
             .doublon_holon_2site_params
             .iter()

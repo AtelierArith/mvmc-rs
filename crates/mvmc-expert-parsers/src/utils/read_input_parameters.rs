@@ -215,12 +215,12 @@ fn apply_overlays(
             continue;
         }
         match kind.as_str() {
-            "InGutzwiller" | "InJastrow" => {
+            "InGutzwiller" | "InJastrow" | "InSpinJastrow" => {
                 let layout = data.projection_layout();
-                let (width, retained) = if kind == "InGutzwiller" {
-                    (layout.n_gutzwiller, data.gutzwiller_terms.len())
-                } else {
-                    (layout.n_jastrow, data.jastrow_terms.len())
+                let (width, retained) = match kind.as_str() {
+                    "InGutzwiller" => (layout.n_gutzwiller, data.gutzwiller_terms.len()),
+                    "InJastrow" => (layout.n_jastrow, data.jastrow_terms.len()),
+                    _ => (layout.n_spinjastrow, data.spinjastrow_params.len()),
                 };
                 if retained < width {
                     return Err(format!(
@@ -239,10 +239,10 @@ fn apply_overlays(
                     seen[index] = true;
                 }
                 for (index, value) in records {
-                    if kind == "InGutzwiller" {
-                        data.gutzwiller_terms[index].value = value;
-                    } else {
-                        data.jastrow_terms[index].value = value;
+                    match kind.as_str() {
+                        "InGutzwiller" => data.gutzwiller_terms[index].value = value,
+                        "InJastrow" => data.jastrow_terms[index].value = value,
+                        _ => data.spinjastrow_params[index] = value,
                     }
                 }
             }
@@ -364,6 +364,7 @@ fn overlay_order(kind: &str) -> Option<usize> {
     const ORDER: &[&str] = &[
         "InGutzwiller",
         "InJastrow",
+        "InSpinJastrow",
         "InDH2",
         "InDH4",
         "InChargeRBM_HiddenLayer",

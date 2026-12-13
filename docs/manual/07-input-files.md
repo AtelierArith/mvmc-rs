@@ -22,10 +22,10 @@ with `#` are skipped, and keyword matching is ASCII case-insensitive (`CheckWord
 Rust extends the C 1.4.0 keyword list `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) with `InUpdateWeight`, `NBodyG` and `NBodyInterAll` from 1.5.0.
 
 ```text
-ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow DH2 DH4
+ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow SpinJastrow DH2 DH4
 {Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}   (9 keywords)
 Orbital OrbitalAntiParallel OrbitalParallel OrbitalGeneral TransSym
-InGutzwiller InJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
+InGutzwiller InJastrow InSpinJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
 InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
 OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange InUpdateWeight
 ```
@@ -109,6 +109,7 @@ the formats are:
 | `PairHop` | `i j value` (expanded to $(i,j)$ and $(j,i)$) | `expert.rst:1197` |
 | `Gutzwiller` | $N_s$ rows `site idx`, then $N_G$ rows `idx optflag` | `expert.rst:1360` |
 | `Jastrow` | rows `i j idx` for site pairs, then `idx optflag` | `expert.rst:1486` |
+| `SpinJastrow` | same site-pair mapping and flag format as Jastrow, with `NSpinJastrowIdx` and `ComplexType 0` | C 1.5.0 |
 | `DH2`, `DH4` | partner-site tables and `idx optflag` | `expert.rst:1608`, `1744` |
 | `*RBM_*` | index tables and `idx optflag` | `expert.rst:1885-2285` |
 | `Orbital`/`OrbitalAntiParallel` | $N_s^2$ rows `i j idx` (sign convention in the manual), then `idx optflag` | `expert.rst:2285` |
@@ -194,14 +195,14 @@ Rust: the "init → initial.def → In\*.def → sync" order stated at `crates/m
    (`crates/mvmc-core/src/initial_params.rs:78`) and the CLI option `--initial-def auto|none|PATH`
    (`auto` loads a neighbouring `initial.def` if present). The number of floats per record must match
    $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ (`load_para_triples`).
-3. The **`In*` files** (`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): a header
+3. The **`In*` files** (`InGutzwiller`, `InJastrow`, `InSpinJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): a header
    and rows `idx Re Im` — the same format as the per-block files `zqp_*_opt.dat` written by a run
    ([9.3](09-output-files.md#93-optimized-parameters)), so a run's output can be fed back directly.
 
 Records may wrap across lines. Start each new record on a fresh line.
 Every parameter in every record must have finite real and imaginary parts.
-Use `ComplexType 0` for `Gutzwiller` and `Jastrow` and set the imaginary parts of their initial values to zero.
-Each `In*` header count must match its definition. Supply each index once in `InGutzwiller` and `InJastrow`.
+Use `ComplexType 0` for `Gutzwiller`, `Jastrow` and `SpinJastrow` and set the imaginary parts of their initial values to zero.
+Each `In*` header count must match its definition. Supply each index once in `InGutzwiller`, `InJastrow` and `InSpinJastrow`.
 
 For a fixed-parameter PhysCal run the parameter file given to `--physcal` is read with `read_opt_para_file`
 (`crates/mvmc-core/src/initial_params.rs:102`).
@@ -219,7 +220,7 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | accepted | accepted |
 | `TwoBodyGEx` | accepted and ignored | accepted and used in PhysCal |
 | any other `In…` keyword | rejected ("unsupported namelist section") | rejected |
-| `SpinJastrow` | rejected ("projection layout would be wrong") | rejected |
+| `SpinJastrow`, `InSpinJastrow` | accepted on CPU | accepted on CPU |
 | `NBodyG` | parsed without measurement | measured for normal and general orbitals |
 | `NBodyInterAll` | contributes to energy for normal and general orbitals | same |
 | `BF` and `BFRange` | supply both for normal and general orbitals on CPU | same |
@@ -281,7 +282,10 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 BackFlow with `NLanczosMode=2` or the resident GPU backend is unsupported.
 
-The C-source rationale for rejecting `SpinJastrow` and grouped CG is in the [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md).
+SpinJastrow uses the product of site magnetizations `(n_up - n_down)`.
+Its restart block follows Jastrow. Grand-canonical inputs with SpinJastrow
+require `NSPGaussLeg=1`. Resident CUDA does not support the block.
+The [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md) records the older input contract.
 
 ## 7.6 Standard mode (StdFace)
 

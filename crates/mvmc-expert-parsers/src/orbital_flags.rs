@@ -85,6 +85,7 @@ fn prefix(data: &ExpertModeData) -> io::Result<usize> {
         width(data.n_gutzwiller_idx, data.gutzwiller_terms.len())?,
         width(data.n_jastrow_idx, data.jastrow_terms.len())?,
     )?;
+    count = add(count, data.spinjastrow_params.len())?;
     count = add(count, mul(data.doublon_holon_2site_indices.len(), 6)?)?;
     count = add(count, mul(data.doublon_holon_4site_indices.len(), 10)?)?;
     for section in data.rbm_section_widths {

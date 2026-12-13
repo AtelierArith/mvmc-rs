@@ -169,6 +169,9 @@ pub fn validate(data: &ExpertModeData) -> Result<(), String> {
         if p.nsp_gauss_leg > 1 && !(0..=p.nsite / 2).contains(&p.nsp_stot) {
             return Err("GC spin projection requires 0 <= NSPStot <= Nsite/2".into());
         }
+        if p.nsp_gauss_leg > 1 && !data.spinjastrow_params.is_empty() {
+            return Err("GC spin projection does not support SpinJastrow".into());
+        }
         validate_ap(data)?;
     } else if p.two_sz != -1 || p.nsp_gauss_leg > 1 {
         return Err("GC general pairing requires 2Sz=-1 and NSPGaussLeg=1".into());

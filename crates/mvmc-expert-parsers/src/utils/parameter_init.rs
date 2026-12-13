@@ -73,6 +73,7 @@ pub fn init_parameter(
     for term in data.jastrow_terms.iter_mut() {
         term.value = Complex64::new(0.0, 0.0);
     }
+    data.spinjastrow_params.fill(Complex64::ZERO);
     data.doublon_holon_2site_params
         .fill(Complex64::new(0.0, 0.0));
 

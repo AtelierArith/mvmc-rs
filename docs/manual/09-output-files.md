@@ -72,7 +72,7 @@ The line format is `"% .18e % .18e 0.0 ..."` (`vmcmain.c:657-659`).
 triples. For $\texttt{NSROptItrSmp}>1$, for the quantities $\langle H\rangle$, $\langle H^2\rangle$ and each parameter in parameter-vector order:
 the window mean (real, imaginary) and the window standard deviation (real). For `NSROptItrSmp = 1`, each entry is a triple (real, imaginary, `0.0`). No per-block files are written.
 
-**Per-block files** `zqp_gutzwiller_opt.dat`, `zqp_jastrow_opt.dat`, `zqp_doublonHolon2site_opt.dat`, `zqp_doublonHolon4site_opt.dat`,
+**Per-block files** `zqp_gutzwiller_opt.dat`, `zqp_jastrow_opt.dat`, `zqp_spinjastrow_opt.dat`, `zqp_doublonHolon2site_opt.dat`, `zqp_doublonHolon4site_opt.dat`,
 `zqp_{charge,spin,general}RBM_{physlayer,hiddenlayer,physhidden}_opt.dat`, `zqp_bf_opt.dat` (BackFlow), `zqp_orbital_opt.dat` (normal orbitals) or
 `zqp_orbitalAntiParallel_opt.dat` + `zqp_orbitalParallel_opt.dat` or `zqp_orbital_general_opt.dat` (FSZ), and `zqp_trans_opt.dat` (OptTrans) have the layout
 

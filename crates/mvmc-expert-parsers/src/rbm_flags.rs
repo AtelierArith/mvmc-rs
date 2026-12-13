@@ -127,6 +127,7 @@ pub fn refresh_rbm_optimization_flags(
         projection_width(data.n_gutzwiller_idx, data.gutzwiller_terms.len())?,
         projection_width(data.n_jastrow_idx, data.jastrow_terms.len())?,
     )?;
+    offset = add(offset, data.spinjastrow_params.len())?;
     offset = add(offset, mul(data.doublon_holon_2site_indices.len(), 6)?)?;
     offset = add(offset, mul(data.doublon_holon_4site_indices.len(), 10)?)?;
     let mut offsets = [0; 9];

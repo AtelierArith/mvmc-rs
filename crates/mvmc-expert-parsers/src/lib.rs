@@ -167,6 +167,7 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
             || matches!(
                 file_type.as_str(),
                 "DH2"
+                    | "SpinJastrow"
                     | "CoulombIntra"
                     | "CoulombInter"
                     | "Hund"
@@ -415,6 +416,7 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "Exchange",
     "Gutzwiller",
     "Jastrow",
+    "SpinJastrow",
     "DH2",
     "DH4",
     "ChargeRBM_HiddenLayer",
@@ -434,6 +436,7 @@ const C_NAMELIST_KEYWORDS: &[&str] = &[
     "InUpdateWeight",
     "InGutzwiller",
     "InJastrow",
+    "InSpinJastrow",
     "InDH2",
     "InDH4",
     "InChargeRBM_HiddenLayer",
@@ -697,6 +700,27 @@ fn parse_file_by_type(
                 section.is_complex,
             );
             data.jastrow_idx = section.idx_matrix;
+        }
+        "SpinJastrow" => {
+            // C 1.5.0 uses GetInfoJastrow with a real correlation header.
+            let section =
+                jastrow::parse_jastrow_content(&read_def_file(path)?, data.modpara.nsite)?;
+            if section.complex_type != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SpinJastrow requires ComplexType 0",
+                ));
+            }
+            data.spinjastrow_params =
+                vec![num_complex::Complex64::ZERO; section.n_jastrow_idx as usize];
+            data.spinjastrow_idx = section.idx_matrix;
+            let layout = data.projection_layout();
+            ensure_optimization_flags_size(data, 2 * layout.n_proj);
+            for (index, flag) in section.opt_flags {
+                let component = 2 * (layout.spinjastrow_offset + index as usize);
+                data.optimization_flags[component] = flag;
+                data.optimization_flags[component + 1] = 0;
+            }
         }
         "Orbital" | "OrbitalAntiParallel" => {
             let section = if data.modpara.grand_canonical && anti_only {
@@ -1002,7 +1026,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 58);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 60);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(

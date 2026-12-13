@@ -1,6 +1,6 @@
 //! Public, zero-based access to C-declared variational coefficient storage.
 //!
-//! Order is projection (Gutz/Jast/DH2/DH4), nine RBM sections, BackFlow, declared
+//! Order is projection (Gutz/Jast/SpinJast/DH2/DH4), nine RBM sections, BackFlow, declared
 //! Slater slots, then OptTrans. Access does not normalize or draw random numbers.
 use crate::ExpertModeData;
 use mvmc_expert_parsers::utils::parameter_init::all_complex_flag;
@@ -84,6 +84,7 @@ fn checked_count(data: &ExpertModeData) -> Result<usize, ParameterAccessError> {
     let count = [
         gutz,
         jast,
+        data.spinjastrow_params.len(),
         dh2,
         dh4,
         rbm,
@@ -211,8 +212,10 @@ pub fn set_parameter_value(
     let slater_end = data.slater_offset() + data.slater_params.len();
     if index < layout.jastrow_offset {
         data.gutzwiller_terms[index].value = value;
-    } else if index < layout.dh2_offset {
+    } else if index < layout.spinjastrow_offset {
         data.jastrow_terms[index - layout.jastrow_offset].value = value;
+    } else if index < layout.dh2_offset {
+        data.spinjastrow_params[index - layout.spinjastrow_offset] = value;
     } else if index < layout.dh4_offset {
         data.doublon_holon_2site_params[index - layout.dh2_offset] = value;
     } else if index < layout.n_proj {

@@ -172,14 +172,15 @@ pub fn init_loc_spn(loc_spn: &mut [i64], data: &ExpertModeData) {
 /// Layout (mirrors upstream):
 /// * `proj_cnt` is indexed by the projection-parameter index, with the
 ///   Gutzwiller block first (`n_gutzwiller_idx` slots) followed by the
-///   Jastrow block (`n_jastrow_idx` slots), then six components per DH2 table and ten per DH4 table.
+///   Jastrow and SpinJastrow blocks, then six components per DH2 table and ten per DH4 table.
 /// * `ele_num` has length `2 * n_site`: `[ele_num[0..n_site]]` is the
 ///   up-spin occupancy and `[ele_num[n_site..2*n_site]]` is down.
 pub fn make_proj_cnt(proj_cnt: &mut [i64], ele_num: &[i64], data: &ExpertModeData) {
     let n_site = data.modpara.nsite as usize;
     let n_proj = proj_cnt.len();
-    let n_gutz = data.projection_layout().n_gutzwiller;
-    let n_jast = data.projection_layout().n_jastrow;
+    let layout = data.projection_layout();
+    let n_gutz = layout.n_gutzwiller;
+    let n_jast = layout.n_jastrow;
     let gutz_idx = data.gutzwiller_idx.as_slice();
     let jastrow_idx = &data.jastrow_idx;
 
@@ -258,7 +259,25 @@ pub fn make_proj_cnt(proj_cnt: &mut [i64], ele_num: &[i64], data: &ExpertModeDat
             }
         }
     }
-    recompute_dh_counts(proj_cnt, ele_num, data, data.projection_layout());
+    if layout.n_spinjastrow != 0 {
+        for (ri, row) in data.spinjastrow_idx.iter().take(n_site).enumerate() {
+            let mi = n0[ri] - n1[ri];
+            if mi == 0 {
+                continue;
+            }
+            for (rj, &class) in row.iter().take(n_site).enumerate().skip(ri + 1) {
+                if let Some(class) = usize::try_from(class)
+                    .ok()
+                    .filter(|&i| i < layout.n_spinjastrow)
+                {
+                    if let Some(count) = proj_cnt.get_mut(layout.spinjastrow_offset + class) {
+                        *count += mi * (n0[rj] - n1[rj]);
+                    }
+                }
+            }
+        }
+    }
+    recompute_dh_counts(proj_cnt, ele_num, data, layout);
 }
 
 /// Incrementally update the projection counters after a single-spin
@@ -277,7 +296,31 @@ pub fn make_proj_cnt(proj_cnt: &mut [i64], ele_num: &[i64], data: &ExpertModeDat
 pub fn update_proj_cnt(
     ri: i64,
     rj: i64,
-    _spin: u8,
+    spin: u8,
+    proj_cnt_new: &mut [i64],
+    proj_cnt_old: &[i64],
+    ele_num: &[i64],
+    data: &ExpertModeData,
+) {
+    update_proj_cnt_fsz(
+        ri,
+        rj,
+        spin,
+        spin,
+        proj_cnt_new,
+        proj_cnt_old,
+        ele_num,
+        data,
+    );
+}
+
+/// Incremental projection update for a spin-changing or spin-conserving move.
+/// Occupancies describe the configuration after the move.
+pub fn update_proj_cnt_fsz(
+    ri: i64,
+    rj: i64,
+    spin: u8,
+    spin_to: u8,
     proj_cnt_new: &mut [i64],
     proj_cnt_old: &[i64],
     ele_num: &[i64],
@@ -285,16 +328,14 @@ pub fn update_proj_cnt(
 ) {
     let n_site = data.modpara.nsite as usize;
     let n_proj = proj_cnt_new.len();
-    let n_gutz = data.projection_layout().n_gutzwiller;
+    let layout = data.projection_layout();
+    let n_gutz = layout.n_gutzwiller;
     let gutz_idx = data.gutzwiller_idx.as_slice();
     let jastrow_idx = &data.jastrow_idx;
 
     if !std::ptr::eq(proj_cnt_new.as_ptr(), proj_cnt_old.as_ptr()) {
         let n = proj_cnt_new.len().min(proj_cnt_old.len());
         proj_cnt_new[..n].copy_from_slice(&proj_cnt_old[..n]);
-    }
-    if ri == rj {
-        return;
     }
     if n_site == 0 || ele_num.len() < 2 * n_site {
         return;
@@ -305,6 +346,48 @@ pub fn update_proj_cnt(
     let ri = ri as usize;
     let rj = rj as usize;
     if ri >= n_site || rj >= n_site {
+        return;
+    }
+
+    if layout.n_spinjastrow != 0 {
+        // A moved spin changes m_i = up_i - down_i by ds at departure
+        // and dt at arrival. Use the post-move magnetizations, as C does.
+        let ds = 2 * i64::from(spin) - 1;
+        let dt = 1 - 2 * i64::from(spin_to);
+        let m = |site| n0[site] - n1[site];
+        let mut add_pair = |a: usize, b: usize, increment| {
+            if let Some(&class) = data
+                .spinjastrow_idx
+                .get(a.min(b))
+                .and_then(|row| row.get(a.max(b)))
+            {
+                if let Some(class) = usize::try_from(class)
+                    .ok()
+                    .filter(|&i| i < layout.n_spinjastrow)
+                {
+                    if let Some(count) = proj_cnt_new.get_mut(layout.spinjastrow_offset + class) {
+                        *count += increment;
+                    }
+                }
+            }
+        };
+        if ri == rj {
+            for rk in 0..n_site {
+                if rk != ri {
+                    add_pair(ri, rk, (ds + dt) * m(rk));
+                }
+            }
+        } else {
+            add_pair(ri, rj, ds * m(rj) + dt * m(ri) - ds * dt);
+            for rk in 0..n_site {
+                if rk != ri && rk != rj {
+                    add_pair(ri, rk, ds * m(rk));
+                    add_pair(rj, rk, dt * m(rk));
+                }
+            }
+        }
+    }
+    if ri == rj {
         return;
     }
 
@@ -384,7 +467,7 @@ pub fn update_proj_cnt(
             }
         }
     }
-    recompute_dh_counts(proj_cnt_new, ele_num, data, data.projection_layout());
+    recompute_dh_counts(proj_cnt_new, ele_num, data, layout);
 }
 
 /// `log_proj_val(proj_cnt, data)` -- sum of `Re(Proj[idx]) * proj_cnt[idx]`
@@ -484,6 +567,9 @@ pub struct ProjectionTables {
 
 /// Build the device projection tables of `data` (see [`ProjectionTables`]).
 pub fn projection_tables(data: &ExpertModeData) -> Result<ProjectionTables, String> {
+    if !data.spinjastrow_params.is_empty() {
+        return Err("interval sampler does not support SpinJastrow".into());
+    }
     let n_site = data.modpara.nsite as usize;
     let layout = data.projection_layout();
     let ngutz = layout.n_gutzwiller;
@@ -657,6 +743,50 @@ mod tests {
         let mut proj_cnt_fresh = vec![0_i64; 2];
         make_proj_cnt(&mut proj_cnt_fresh, &ele_num, &data);
         assert_eq!(proj_cnt_new, proj_cnt_fresh);
+    }
+
+    #[test]
+    fn spinjastrow_hops_and_spin_flips_match_integer_rebuild() {
+        let mut data = small_data();
+        data.spinjastrow_params = vec![Complex64::ZERO; 2];
+        data.spinjastrow_idx = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| if i == j { -1 } else { (i + j) % 2 })
+                    .collect()
+            })
+            .collect();
+        let n_proj = data.projection_layout().n_proj;
+        let mut old = vec![0; n_proj];
+        let mut delta = vec![0; n_proj];
+        let mut rebuilt = vec![0; n_proj];
+        for bits in 0..256 {
+            let mut occupancy: [i64; 8] = std::array::from_fn(|i| i64::from(bits >> i & 1));
+            make_proj_cnt(&mut old, &occupancy, &data);
+            for from in 0..8 {
+                for to in 0..8 {
+                    if occupancy[from] == 0 || occupancy[to] == 1 {
+                        continue;
+                    }
+                    occupancy[from] = 0;
+                    occupancy[to] = 1;
+                    update_proj_cnt_fsz(
+                        (from % 4) as i64,
+                        (to % 4) as i64,
+                        (from / 4) as u8,
+                        (to / 4) as u8,
+                        &mut delta,
+                        &old,
+                        &occupancy,
+                        &data,
+                    );
+                    make_proj_cnt(&mut rebuilt, &occupancy, &data);
+                    assert_eq!(delta, rebuilt, "occupancy={bits}, {from} -> {to}");
+                    occupancy[from] = 1;
+                    occupancy[to] = 0;
+                }
+            }
+        }
     }
 
     #[test]

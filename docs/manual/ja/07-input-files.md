@@ -14,10 +14,10 @@ C パッケージの Standard モードのフロントエンド(`vmcdry`/StdFace
 Rust は C 1.4.0 のキーワード一覧 `cKWListOfFileNameList` (`extern/mVMC-1.4.0/src/mVMC/include/readdef.h:33`) に 1.5.0 の `InUpdateWeight`、`NBodyG` と `NBodyInterAll` を加えています。
 
 ```text
-ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow DH2 DH4
+ModPara LocSpin Trans CoulombIntra CoulombInter Hund PairHop Exchange Gutzwiller Jastrow SpinJastrow DH2 DH4
 {Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}   (9 keywords)
 Orbital OrbitalAntiParallel OrbitalParallel OrbitalGeneral TransSym
-InGutzwiller InJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
+InGutzwiller InJastrow InSpinJastrow InDH2 InDH4  In{Charge,Spin,General}RBM_{HiddenLayer,PhysLayer,PhysHidden}
 InOrbital InOrbitalAntiParallel InOrbitalParallel InOrbitalGeneral
 OneBodyG TwoBodyG TwoBodyGEx NBodyG InterAll NBodyInterAll OptTrans InOptTrans BF BFRange InUpdateWeight
 ```
@@ -95,6 +95,7 @@ TransSym qptransidx.def
 | `PairHop` | `i j value`($(i,j)$ と $(j,i)$ に展開されます) | `expert.rst:1197` |
 | `Gutzwiller` | $N_s$ 行の `site idx`、続いて $N_G$ 行の `idx optflag` | `expert.rst:1360` |
 | `Jastrow` | サイト対の行 `i j idx`、続いて `idx optflag` | `expert.rst:1486` |
+| `SpinJastrow` | Jastrow と同じサイト対・フラグ形式。`NSpinJastrowIdx` と `ComplexType 0` を指定 | C 1.5.0 |
 | `DH2`, `DH4` | パートナーサイトのテーブルと `idx optflag` | `expert.rst:1608`, `1744` |
 | `*RBM_*` | インデックステーブルと `idx optflag` | `expert.rst:1885-2285` |
 | `Orbital`/`OrbitalAntiParallel` | $N_s^2$ 行の `i j idx`(符号の規約はマニュアルを参照)、続いて `idx optflag` | `expert.rst:2285` |
@@ -172,14 +173,14 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
    (`crates/mvmc-core/src/initial_params.rs:78`)と CLI オプション `--initial-def auto|none|PATH`
    で読み込みます(`auto` は隣接する `initial.def` があれば読み込みます)。各レコードの浮動小数点数の個数は
    $6+3\,(N_{\rm proj}+N_{\rm RBM}+N_{\rm BF}+N_{\rm Slater}+N_{\rm OptTrans})$ と一致しなければなりません(`load_para_triples`)。
-3. **`In*` ファイル**(`InGutzwiller`, `InJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): ヘッダと
+3. **`In*` ファイル**(`InGutzwiller`, `InJastrow`, `InSpinJastrow`, `InDH2`, `InDH4`, `In*RBM_*`, `InOrbital*`, `InOptTrans`): ヘッダと
    行 `idx Re Im` — 実行によって書き出されるブロックごとのファイル `zqp_*_opt.dat`
    ([9.3](09-output-files.md#93-最適化されたパラメータ))と同じ形式なので、実行の出力をそのまま入力に戻すことができます。
 
 レコードの途中で改行できます。次のレコードは新しい行から始めます。
 全レコードのパラメータの実部と虚部には有限値を指定してください。
-`Gutzwiller` と `Jastrow` には `ComplexType 0` を指定し、初期値の虚部はゼロにします。
-`In*` のヘッダの個数は対応する定義と一致させます。`InGutzwiller` と `InJastrow` は各添字を 1 回ずつ指定します。
+`Gutzwiller`、`Jastrow`、`SpinJastrow` には `ComplexType 0` を指定し、初期値の虚部はゼロにします。
+`In*` のヘッダの個数は対応する定義と一致させます。`InGutzwiller`、`InJastrow`、`InSpinJastrow` は各添字を 1 回ずつ指定します。
 
 固定パラメータの PhysCal 実行では、`--physcal` に与えられたパラメータファイルが `read_opt_para_file`
 (`crates/mvmc-core/src/initial_params.rs:102`)で読み込まれます。
@@ -196,7 +197,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | 受理 | 受理 |
 | `TwoBodyGEx` | 受理され無視される | 受理し、PhysCal で使用 |
 | その他の `In…` キーワード | 拒否("unsupported namelist section") | 拒否 |
-| `SpinJastrow` | 拒否("projection layout would be wrong") | 拒否 |
+| `SpinJastrow`, `InSpinJastrow` | CPU で受理 | CPU で受理 |
 | `NBodyG` | 受理、測定なし | 通常・一般軌道で測定 |
 | `NBodyInterAll` | 通常・一般軌道でエネルギーに加算 | 同左 |
 | `BF` と `BFRange` | CPU 版の通常軌道と一般軌道で両方指定 | 同左 |
@@ -258,7 +259,10 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 
 BackFlow と `NLanczosMode=2`、常駐 GPU の組み合わせには未対応です。
 
-`SpinJastrow`、グループ CG を拒否する C ソース上の根拠は [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)に記録しています。
+SpinJastrow はサイト磁化 `(n_up - n_down)` の積を使います。再開ファイルでは
+Jastrow の直後に置きます。グランドカノニカルで併用するには `NSPGaussLeg=1`
+が必要です。resident CUDA はこのブロックに未対応です。
+[CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)には旧契約を記録しています。
 
 ## 7.6 Standard モード(StdFace)
 

@@ -22,7 +22,7 @@ use num_complex::Complex64;
 use mvmc_expert_parsers::{ExpertModeData, Spin};
 
 use crate::c_timer::CTimer;
-use crate::sampling::projection::update_proj_cnt;
+use crate::sampling::projection::{update_proj_cnt, update_proj_cnt_fsz};
 use crate::sampling::updates::{
     calculate_new_pf_m2_complex_flat, calculate_new_pf_m2_fsz_complex_flat,
     calculate_new_pf_m2_fsz_real_flat, calculate_new_pf_m2_ip_real_flat,
@@ -1109,12 +1109,13 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY:
     my_ele_num[src] = 0;
     my_ele_num[dst] = 1;
 
-    let proj_ratio = if PF_ONLY || (!C_KERNEL && ri == rj) {
+    let proj_ratio = if PF_ONLY || (!C_KERNEL && ri == rj && data.spinjastrow_params.is_empty()) {
         1.0
     } else {
-        update_proj_cnt(
+        update_proj_cnt_fsz(
             rj as i64,
             ri as i64,
+            spin_annihilate,
             spin_create,
             &mut proj_new,
             ele_proj_cnt,
@@ -1485,6 +1486,7 @@ fn transfer_cache_signature(data: &ExpertModeData, all_complex: bool) -> u64 {
     }
     mix(data.jastrow_idx.len() as u64);
     mix(data.n_jastrow_idx as u64);
+    mix(data.spinjastrow_params.len() as u64);
     for row in &data.jastrow_idx {
         mix(row.len() as u64);
         for &index in row {
@@ -1527,6 +1529,7 @@ pub(crate) fn refresh_transfer_cache(data: &ExpertModeData, state: &mut VmcOptim
         && data.transfer_terms.iter().all(|term| term.value.im == 0.0);
     let n_site = data.modpara.nsite.max(0) as usize;
     let direct_projection_eligible = !data.has_rbm_terms()
+        && data.spinjastrow_params.is_empty()
         && data.doublon_holon_2site_indices.is_empty()
         && data.doublon_holon_2site_params.is_empty()
         && data.doublon_holon_4site_indices.is_empty()
@@ -1578,6 +1581,7 @@ fn build_direct_projection_tables(
     let ng = data.n_gutzwiller_idx.max(0) as usize;
     let nj = data.n_jastrow_idx.max(0) as usize;
     if data.has_rbm_terms()
+        || !data.spinjastrow_params.is_empty()
         || !data.doublon_holon_2site_indices.is_empty()
         || !data.doublon_holon_2site_params.is_empty()
         || !data.doublon_holon_4site_indices.is_empty()

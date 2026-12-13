@@ -70,6 +70,12 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
                     "Gutzwiller or Jastrow parameter {index} requires a zero imaginary part"
                 ));
             }
+            if (layout.spinjastrow_offset..layout.dh2_offset).contains(&index) && triplet[1] != 0.0
+            {
+                return Err(format!(
+                    "SpinJastrow parameter {index} requires a zero imaginary part"
+                ));
+            }
         }
     }
 
@@ -93,7 +99,7 @@ fn load_para_triples(data: &mut ExpertModeData, text: &str) -> Result<usize, Str
 ///
 /// Missing, empty and malformed files emit a warning and return `Ok(false)`.
 /// The final complete record wins. No RNG draws or normalization occur.
-/// DH2/DH4 follow Jastrow, then the nine RBM sections, Slater and OptTrans.
+/// DH2/DH4 follow Jastrow and SpinJastrow, then the nine RBM sections, Slater and OptTrans.
 pub fn read_initial_def(data: &mut ExpertModeData, path: impl AsRef<Path>) -> io::Result<bool> {
     let path = path.as_ref();
     if !path.is_file() {

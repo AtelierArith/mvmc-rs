@@ -213,8 +213,8 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
     }
     for (kind, _) in &data.namelist {
         match kind.as_str() {
-            "SpinJastrow" => {
-                return Err("SpinJastrow inputs are not supported by Julia-mVMC; projection layout would be wrong".into());
+            "SpinJastrow" if data.spinjastrow_params.is_empty() => {
+                return Err("SpinJastrow requires a loaded definition".into());
             }
             // C reads TwoBodyGEx in every mode and only uses it for PhysCal.
             "AnomalousG" | "AnomalousTerm" if p.grand_canonical => {}
@@ -238,6 +238,8 @@ fn validate_namelist_sections(data: &ExpertModeData) -> Result<(), String> {
             | "TwoBodyGEx"
             | "InGutzwiller"
             | "InJastrow"
+            | "SpinJastrow"
+            | "InSpinJastrow"
             | "InOrbital"
             | "InOrbitalAntiParallel"
             | "InOrbitalParallel"

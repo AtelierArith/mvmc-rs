@@ -37,6 +37,7 @@ use crate::sampling::normal_initial::{
 };
 use crate::sampling::projection::{
     init_loc_spn, log_proj_ratio, revert_ele_config, update_ele_config, update_proj_cnt,
+    update_proj_cnt_fsz,
 };
 use crate::sampling::repair::{RepairPosition, RepairStop, SamplerRepair};
 use crate::sampling::stage::{CpuStage, RealPfStage, StageGeom, StageTables};
@@ -1331,19 +1332,16 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         &mut tmp_ele_spn,
                         n_site,
                     );
-                    if flip {
-                        proj_cnt_new.copy_from_slice(&tmp_ele_proj_cnt);
-                    } else {
-                        update_proj_cnt(
-                            ri as i64,
-                            rj as i64,
-                            s,
-                            &mut proj_cnt_new,
-                            &tmp_ele_proj_cnt,
-                            &tmp_ele_num,
-                            data,
-                        );
-                    }
+                    update_proj_cnt_fsz(
+                        ri as i64,
+                        di as i64,
+                        s,
+                        u,
+                        &mut proj_cnt_new,
+                        &tmp_ele_proj_cnt,
+                        &tmp_ele_num,
+                        data,
+                    );
                     update_ele_config_fsz(
                         mj,
                         rj,
@@ -1357,17 +1355,16 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         n_site,
                     );
                     let mid = proj_cnt_new.clone();
-                    if !flip {
-                        update_proj_cnt(
-                            rj as i64,
-                            ri as i64,
-                            t,
-                            &mut proj_cnt_new,
-                            &mid,
-                            &tmp_ele_num,
-                            data,
-                        );
-                    }
+                    update_proj_cnt_fsz(
+                        rj as i64,
+                        dj as i64,
+                        t,
+                        v,
+                        &mut proj_cnt_new,
+                        &mid,
+                        &tmp_ele_num,
+                        data,
+                    );
                     timer.stop(65);
                     timer.start(66);
                     crate::sampling::updates::calculate_new_pf_m_two_fsz_complex_flat(
@@ -1494,7 +1491,16 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         &mut tmp_ele_spn,
                         n_site,
                     );
-                    proj_cnt_new.copy_from_slice(&tmp_ele_proj_cnt);
+                    update_proj_cnt_fsz(
+                        cand.ri as i64,
+                        cand.rj as i64,
+                        cand.spin,
+                        cand.spin_to,
+                        &mut proj_cnt_new,
+                        &tmp_ele_proj_cnt,
+                        &tmp_ele_num,
+                        data,
+                    );
                     timer.stop(600);
                     timer.start(601);
                     crate::sampling::updates::calculate_new_pf_m2_fsz_complex_flat(
@@ -1630,9 +1636,10 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                         &mut tmp_ele_spn,
                         n_site,
                     );
-                    update_proj_cnt(
+                    update_proj_cnt_fsz(
                         cand.ri as i64,
                         cand.rj as i64,
+                        cand.spin,
                         cand.spin_to,
                         &mut proj_cnt_new,
                         &tmp_ele_proj_cnt,

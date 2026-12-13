@@ -420,11 +420,13 @@ pub(crate) fn update_parameter_value(
         if let Some(term) = data.gutzwiller_terms.get_mut(para_idx) {
             term.value += delta;
         }
-    } else if para_idx < layout.dh2_offset {
+    } else if para_idx < layout.spinjastrow_offset {
         let jastrow_idx = para_idx - layout.jastrow_offset;
         if jastrow_idx < data.jastrow_terms.len() {
             data.jastrow_terms[jastrow_idx].value += delta;
         }
+    } else if para_idx < layout.dh2_offset {
+        data.spinjastrow_params[para_idx - layout.spinjastrow_offset] += delta;
     } else if para_idx < layout.dh4_offset {
         if let Some(value) = data
             .doublon_holon_2site_params
