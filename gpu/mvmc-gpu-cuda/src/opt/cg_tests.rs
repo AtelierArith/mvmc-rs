@@ -1376,3 +1376,256 @@ fn resident_cg_opt_repeats_twenty_steps() {
         std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires CUDA and cuTENSOR; costs of active and stopped resident CG products"]
+fn resident_cg_tensor_product_active_and_stopped_costs() {
+    use std::time::Instant;
+    use tenferro_ext::raw_exec::dot_general_f64_into;
+    use tenferro_tensor::DotGeneralConfig;
+
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    if !tenferro_products_available(&mut engine).unwrap() {
+        assert!(std::env::var_os("TENFERRO_CUTENSOR_PATH").is_none());
+        eprintln!("skipped: cuTENSOR is unavailable");
+        return;
+    }
+    for np in [100usize, 772] {
+        let walks = 64usize;
+        let samples: Vec<_> = (0..np * walks)
+            .map(|k| ((k * 2749 + k / 19) % 97) as f64 / 97.0 - 0.5)
+            .collect();
+        let active: Vec<i32> = (0..np).map(|p| i32::from(p % 3 != 0)).collect();
+        let vector: Vec<_> = active
+            .iter()
+            .enumerate()
+            .map(|(p, &enabled)| {
+                if enabled == 1 {
+                    (p % 9) as f64 - 4.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let mean: Vec<_> = (0..np)
+            .map(|p| (0..walks).map(|w| samples[w * np + p]).sum::<f64>() / walks as f64)
+            .collect();
+        let diagonal: Vec<_> = mean
+            .iter()
+            .enumerate()
+            .map(|(p, &m)| {
+                (0..walks)
+                    .map(|w| (samples[w * np + p] - m).powi(2))
+                    .sum::<f64>()
+                    / walks as f64
+            })
+            .collect();
+        let sta_del = 0.01;
+
+        let (o, search, mut y, mut z, mask, st, ist, device_mean, device_diagonal, module) =
+            with_raw_exec(&mut engine, "mvmc.cg.products.prepare", |exec| {
+                let o = upload_into(exec, exec.alloc_f64_tensor(&[np, walks])?, &samples)?;
+                let search = upload_into(exec, exec.alloc_f64_tensor(&[np, 1])?, &vector)?;
+                let y = exec.alloc_f64_tensor(&[walks, 1])?;
+                let z = exec.alloc_f64_tensor(&[np, 1])?;
+                let st = upload_f64(exec, &[0.0, 0.0, 0.0, 0.0, 1.0 / walks as f64])?;
+                Ok((
+                    o,
+                    search,
+                    y,
+                    z,
+                    upload(exec, &active)?,
+                    st,
+                    upload(exec, &[0i32; 8])?,
+                    upload_f64(exec, &mean)?,
+                    upload_f64(exec, &diagonal)?,
+                    crate::load_module(exec, SOURCE, KERNELS)?,
+                ))
+            })
+            .unwrap();
+
+        let bench =
+            |engine: &mut CudaEngine,
+             trial: &mut dyn FnMut(&mut CudaEngine) -> tenferro_tensor::Result<()>| {
+                let mut times = Vec::new();
+                for repeat in 0..=7 {
+                    let before = raw_exec_counters();
+                    let start = Instant::now();
+                    trial(engine).unwrap();
+                    let elapsed = start.elapsed();
+                    let traffic = raw_exec_counters() - before;
+                    assert_eq!(
+                        (
+                            traffic.upload_calls,
+                            traffic.download_calls,
+                            traffic.synchronizations
+                        ),
+                        (0, 0, 1)
+                    );
+                    if repeat != 0 {
+                        times.push(elapsed.as_secs_f64() * 1e6 / 128.0);
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                times[3]
+            };
+
+        let mut resident_results = Vec::new();
+        for stopped in [false, true] {
+            let marker = vec![-7.0; np];
+            with_raw_exec(&mut engine, "mvmc.cg.products.status", |exec| {
+                // SAFETY: one status i32 and the complete result vector.
+                unsafe {
+                    exec.upload(exec.ptr(&ist)?, &[i32::from(stopped)])?;
+                    exec.upload(exec.ptr(&z)?, &marker)
+                }
+            })
+            .unwrap();
+            let elapsed = bench(&mut engine, &mut |engine| {
+                with_raw_exec(engine, "mvmc.cg.products.raw", |exec| {
+                    let p = |buffer: &DeviceBuffer| exec.ptr(buffer).map(Arg::P);
+                    // SAFETY: the pointers live through the batch; the first kernel's
+                    // y and coefficient writes precede the second kernel on the stream.
+                    unsafe {
+                        for _ in 0..128 {
+                            exec.launch(
+                                module.function("cg_ty")?,
+                                ((walks + 1) as u32, 1, 1),
+                                256,
+                                0,
+                                &[
+                                    p(&y)?,
+                                    p(&st)?,
+                                    p(&ist)?,
+                                    p(&o)?,
+                                    p(&search)?,
+                                    p(&mask)?,
+                                    p(&device_mean)?,
+                                    i(np),
+                                    i(walks),
+                                ],
+                            )?;
+                            exec.launch(
+                                module.function("cg_oy")?,
+                                (np.div_ceil(128) as u32, 1, 1),
+                                128,
+                                0,
+                                &[
+                                    p(&z)?,
+                                    p(&st)?,
+                                    p(&ist)?,
+                                    p(&o)?,
+                                    p(&y)?,
+                                    p(&search)?,
+                                    p(&mask)?,
+                                    p(&device_mean)?,
+                                    p(&device_diagonal)?,
+                                    i(np),
+                                    i(walks),
+                                    Arg::D(sta_del),
+                                ],
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+            });
+            eprintln!("np={np} walkers={walks} stopped={stopped} guarded CG products {elapsed:.3} us/pair");
+            let got: Vec<f64> = with_raw_exec(&mut engine, "mvmc.cg.products.collect", |exec| {
+                download(exec, &z, np)
+            })
+            .unwrap();
+            if stopped {
+                assert_eq!(got, marker);
+            } else {
+                resident_results = got;
+            }
+        }
+
+        let transpose = DotGeneralConfig {
+            lhs_contracting_dims: [0].as_slice().into(),
+            rhs_contracting_dims: [0].as_slice().into(),
+            lhs_batch_dims: Default::default(),
+            rhs_batch_dims: Default::default(),
+        };
+        let normal = SrProduct::energy(np, walks).dot;
+        let elapsed = bench(&mut engine, &mut |engine| {
+            for _ in 0..128 {
+                dot_general_f64_into(engine, &o, &search, &transpose, &mut y)?;
+                dot_general_f64_into(engine, &o, &y, &normal, &mut z)?;
+            }
+            with_raw_exec(engine, "mvmc.cg.products.tensor.finish", |_| Ok(()))
+        });
+        eprintln!("np={np} walkers={walks} public TensorDot pair {elapsed:.3} us/pair (before mask and covariance correction)");
+        let got: Vec<f64> = with_raw_exec(&mut engine, "mvmc.cg.products.tensor.collect", |exec| {
+            download(exec, &z, np)
+        })
+        .unwrap();
+        // Evaluate the device candidate's missing correction outside the timed
+        // batch. The timed dot pair is a lower bound for the corrected pipeline.
+        let coefficient: f64 = mean.iter().zip(&vector).map(|(&m, &v)| m * v).sum();
+        for (p, (&resident, &tensor)) in resident_results.iter().zip(&got).enumerate() {
+            let corrected = if active[p] == 1 {
+                tensor / walks as f64 - coefficient * mean[p] + diagonal[p] * sta_del * vector[p]
+            } else {
+                0.0
+            };
+            assert!(
+                (resident - corrected).abs() <= 1e-11 + 2e-12 * resident.abs(),
+                "np={np} {p}: {resident} vs {corrected}"
+            );
+            if active[p] == 0 {
+                assert_eq!(resident, 0.0);
+            }
+        }
+    }
+
+    // Also measure the existing complete Opt loop with the same launch
+    // envelope and either an ordinary tolerance or immediate convergence.
+    let mut settings = config(64, 4);
+    settings.nsteps = 2;
+    for name in ["L16", "L128"] {
+        for (tag, tolerance) in [
+            ("active", "DSROptCGTol 1e-10"),
+            ("early", "DSROptCGTol 1e6"),
+        ] {
+            let input = cg_input(
+                name,
+                tag,
+                &[tolerance, "NSROptCGMaxIter 25", "NSRCGAbortOnFail 0"],
+            );
+            for warmup in [true, false] {
+                let model = Model::prepare(&input, &settings).unwrap();
+                let mut state = State::prepare(&mut engine, model, &settings).unwrap();
+                state.initialize(&mut engine).unwrap();
+                let before = raw_exec_counters();
+                let start = Instant::now();
+                state.run(&mut engine).unwrap();
+                let elapsed = start.elapsed();
+                let traffic = raw_exec_counters() - before;
+                assert_eq!(
+                    (
+                        traffic.upload_calls,
+                        traffic.download_calls,
+                        traffic.synchronizations
+                    ),
+                    (0, 0, 1)
+                );
+                let result = state.result(&mut engine).unwrap();
+                if tag == "early" {
+                    assert_eq!(result.cg_iterations, [0, 0]);
+                } else {
+                    assert!(result
+                        .cg_iterations
+                        .iter()
+                        .all(|&iterations| iterations_of(iterations.into()) > 0));
+                }
+                if !warmup {
+                    eprintln!("{name} 64 walkers, {tag} CG 2 updates: {elapsed:?}, statuses {:?}, {traffic:?}", result.cg_iterations);
+                }
+            }
+            std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+        }
+    }
+}
