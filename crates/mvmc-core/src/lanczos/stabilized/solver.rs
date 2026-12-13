@@ -1,6 +1,7 @@
 //! Equilibrated Hermitian generalized eigenproblem (krylov_gevp_solver.c).
 use tenferro_linalg::{EighOptions, LinalgOps, Uplo};
-use tenferro_tensor::TypedTensorView;
+use tenferro_runtime::CoreOps;
+use tenferro_tensor::{Conj, DotGeneralConfig, DotGeneralOptions, TypedTensorView};
 
 use super::{C, EPS};
 use crate::tenferro_engine::SerialEngine;
@@ -33,18 +34,13 @@ fn eig(engine: &mut SerialEngine, a: &[C], n: usize) -> Result<(Vec<f64>, Vec<C>
 fn norm(v: &[C]) -> f64 {
     v.iter().fold(0f64, |s, z| s.hypot(z.norm()))
 }
-fn apply(a: &[C], v: &[C]) -> Vec<C> {
-    (0..v.len())
-        .map(|i| {
-            v.iter()
-                .enumerate()
-                .map(|(j, z)| a[i + j * v.len()] * z)
-                .sum()
-        })
-        .collect()
-}
-pub(super) fn dot(a: &[C], b: &[C]) -> C {
-    a.iter().zip(b).map(|(x, y)| x.conj() * y).sum()
+fn contract_axis(lhs: usize, rhs: usize) -> DotGeneralConfig {
+    DotGeneralConfig {
+        lhs_contracting_dims: [lhs].into_iter().collect(),
+        rhs_contracting_dims: [rhs].into_iter().collect(),
+        lhs_batch_dims: [].into_iter().collect(),
+        rhs_batch_dims: [].into_iter().collect(),
+    }
 }
 
 pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solution, String> {
@@ -93,25 +89,29 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
     }
     let start = ev.partition_point(|&d| d <= EPS * top);
     let rank = n - start;
-    let basis: Vec<Vec<_>> = (start..n)
-        .map(|j| {
-            (0..n)
-                .map(|i| u[i + n * j] / ev[j].sqrt() * scale[i])
-                .collect()
-        })
+    let basis: Vec<_> = (start..n)
+        .flat_map(|j| (0..n).map(move |i| (i, j)))
+        .map(|(i, j)| u[i + n * j] / ev[j].sqrt() * scale[i])
         .collect();
-    let mut projected = Vec::new();
-    for b in &basis {
-        let hb = apply(&h, b);
-        projected.extend(basis.iter().map(|v| dot(v, &hb)));
-    }
-    let (_, vectors) = eig(engine, &projected, rank)?;
-    let mut coeff = vec![C::ZERO; n];
-    for (v, c) in basis.iter().zip(vectors) {
-        for (x, y) in coeff.iter_mut().zip(v) {
-            *x += c * y;
-        }
-    }
+    let basis = TypedTensorView::from_col_major(&[n, rank], &basis)
+        .map_err(|error| format!("invalid Lanczos basis: {error}"))?;
+    let conjugate_bra = DotGeneralOptions::default().lhs(Conj::Yes);
+    let projected = engine
+        .exec(|engine| {
+            let h = TypedTensorView::from_col_major(&[n, n], &h)?;
+            let hb = h.dot_general(&basis, contract_axis(1, 0), engine)?;
+            basis.dot_general_with(&hb, contract_axis(0, 0), &conjugate_bra, engine)
+        })
+        .map_err(|error| format!("Lanczos subspace projection failed: {error}"))?;
+    let projected = projected.host_data().map_err(|error| error.to_string())?;
+    let (_, vectors) = eig(engine, projected, rank)?;
+    let mut coeff = engine
+        .exec(|engine| {
+            let ground = TypedTensorView::from_col_major(&[rank], &vectors[..rank])?;
+            let coeff = basis.dot_general(&ground, contract_axis(1, 0), engine)?;
+            Ok(coeff.host_data()?.to_vec())
+        })
+        .map_err(|error| format!("Lanczos backtransform failed: {error}"))?;
     let pivot = (0..n)
         .reduce(|i, j| {
             if coeff[j].norm() > coeff[i].norm() {
@@ -125,11 +125,22 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
     for c in &mut coeff {
         *c *= phase;
     }
-    let sc = apply(s, &coeff);
-    let hc = apply(&h, &coeff);
-    let denom = dot(&coeff, &sc);
-    let energy = (dot(&coeff, &hc) / denom).re;
-    let second = dot(&coeff, &apply(h2, &coeff)) / denom;
+    let (sc, hc, denom, energy, second) = engine
+        .exec(|engine| {
+            let c = TypedTensorView::from_col_major(&[n], &coeff)?;
+            let mut form = |a: &[C]| {
+                let a = TypedTensorView::from_col_major(&[n, n], a)?;
+                let ac = a.dot_general(&c, contract_axis(1, 0), engine)?;
+                let result =
+                    c.dot_general_with(&ac, contract_axis(0, 0), &conjugate_bra, engine)?;
+                Ok::<_, tenferro_tensor::Error>((ac, result.host_data()?[0]))
+            };
+            let (sc, denom) = form(s)?;
+            let (hc, numerator) = form(&h)?;
+            let (_, second) = form(h2)?;
+            Ok((sc, hc, denom, (numerator / denom).re, second / denom))
+        })
+        .map_err(|error| format!("Lanczos quadratic form failed: {error}"))?;
     // Bound cancellation in c*H²c - E² as in finalize_result.
     let scale_form = |a: &[C]| {
         a.iter()
@@ -151,7 +162,9 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
     {
         return Err("negative Lanczos coefficient variance".into());
     }
-    let r: Vec<_> = hc.iter().zip(sc).map(|(x, y)| *x - energy * y).collect();
+    let hc = hc.host_data().map_err(|error| error.to_string())?;
+    let sc = sc.host_data().map_err(|error| error.to_string())?;
+    let r: Vec<_> = hc.iter().zip(sc).map(|(x, y)| *x - energy * *y).collect();
     let residual =
         norm(&r) / ((norm(&h) + energy.abs() * norm(s)) * norm(&coeff)).max(f64::MIN_POSITIVE);
     if !second.is_finite() || denom.re <= 0. || !residual.is_finite() || residual > 1e-10 {
@@ -169,6 +182,50 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complex_backtransform_fixes_the_phase_of_the_largest_coefficient() {
+        // The leading two sites have H = I - 4vv† and H² = I + 8vv†,
+        // for v = (3, 4i)/5. The last site has energy 4.
+        let overlap = [
+            C::ONE,
+            C::ZERO,
+            C::ZERO,
+            C::ZERO,
+            C::ONE,
+            C::ZERO,
+            C::ZERO,
+            C::ZERO,
+            C::ONE,
+        ];
+        let block = |a: f64, b: f64, c: f64, d: f64| {
+            [
+                C::from(a),
+                -c * C::I,
+                C::ZERO,
+                c * C::I,
+                C::from(b),
+                C::ZERO,
+                C::ZERO,
+                C::ZERO,
+                C::from(d),
+            ]
+        };
+        let h = block(-11. / 25., -39. / 25., 48. / 25., 4.);
+        let h2 = block(97. / 25., 153. / 25., -96. / 25., 16.);
+        let fit = solve(&mut SerialEngine::new(), &[overlap, h, h2].concat(), 3).unwrap();
+        assert_eq!(fit.rank, 3);
+        let tol = 32. * f64::EPSILON;
+        for (actual, expected) in fit
+            .coeff
+            .into_iter()
+            .zip([-0.6 * C::I, C::from(0.8), C::ZERO])
+        {
+            assert!((actual - expected).norm() < tol);
+        }
+        assert!((fit.second - C::from(9.)).norm() < tol * 9.);
+        assert!(fit.residual < tol);
+    }
 
     #[test]
     fn equilibrated_rank_cutoff_preserves_the_complex_eigenspace() {
