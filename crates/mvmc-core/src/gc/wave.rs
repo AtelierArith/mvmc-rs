@@ -1,9 +1,12 @@
 //! Grand-canonical projected Pfaffian and orbital log derivatives.
 //! See C v1.5.0 gc_component.c, absolute_pfaffian.c and slater_gc.c.
 use crate::state::SlaterMatrixData;
+use crate::tenferro_engine::SerialEngine;
 use mvmc_expert_parsers::{types::QuantumProjectionWeights, ExpertModeData};
 use num_complex::Complex64 as C;
 use pfapack::{PivotIndex1Based, SqMat};
+use tenferro_linalg::LinalgOps;
+use tenferro_tensor::TypedTensorView;
 
 /// gc_exact_sum.c compares integer sums of positive and negative binary64
 /// significands in units of 2^-1074. The largest term needs 2098 bits, and
@@ -156,13 +159,14 @@ impl<'a> Wave<'a> {
 
     /// Per-component Pfaffian cofactors. A singular projection component
     /// can have a nonzero derivative even when its Pfaffian vanishes.
-    fn cofactors(&self, qp: usize, labels: &[usize]) -> Vec<C> {
+    fn cofactors(&self, engine: &mut SerialEngine, qp: usize, labels: &[usize]) -> Vec<C> {
         let n = labels.len();
         let x = self.occupied(qp, labels);
         let mut scratch = x.clone();
         let (pf, regular) = factor(&mut scratch, n);
         if regular {
-            if let Some(inv) = inverse(&x, n) {
+            if let Some(tensor) = inverse(engine, &x, n) {
+                let inv = tensor.host_data().expect("validated CPU inverse");
                 for i in 0..n {
                     for j in 0..n {
                         scratch[i * n + j] = if i == j { C::ZERO } else { inv[i + j * n] * pf };
@@ -190,7 +194,7 @@ impl<'a> Wave<'a> {
     }
 
     /// Normalized SR entries, interleaved real and imaginary orbital slots.
-    pub(super) fn gradient(&self, labels: &[usize], ip: C) -> Vec<C> {
+    pub(super) fn gradient(&self, engine: &mut SerialEngine, labels: &[usize], ip: C) -> Vec<C> {
         let mut out = vec![C::ZERO; 2 * self.data.slater_params.len()];
         if labels.is_empty() {
             return out;
@@ -219,7 +223,7 @@ impl<'a> Wave<'a> {
                 );
                 (if general { site + x / n * n } else { site }, sign)
             };
-            let g = self.cofactors(qp, labels);
+            let g = self.cofactors(engine, qp, labels);
             buffer.fill(C::ZERO);
             for (i, &a) in labels.iter().enumerate() {
                 let (u, si) = map(a);
@@ -266,25 +270,25 @@ pub(crate) fn factor(x: &mut [C], n: usize) -> (C, bool) {
     (pf, min / scale >= 64. * f64::EPSILON * n as f64)
 }
 
-fn inverse(x: &[C], n: usize) -> Option<Vec<C>> {
-    let mut inv = x.to_vec();
-    let mut pivots = vec![0; n];
-    let mut work = vec![C::ZERO; n];
-    let dim = n as i32;
-    let mut info = 0;
-    // SAFETY: X is a column-major n-by-n matrix, with n pivots and
-    // ZGETRI's minimum n complex workspace entries.
-    unsafe {
-        lapack::zgetrf(dim, dim, &mut inv, dim, &mut pivots, &mut info);
-        if info == 0 {
-            lapack::zgetri(dim, &mut inv, dim, &pivots, &mut work, dim, &mut info);
-        }
-    }
-    if info != 0 || inv.iter().any(|v| !v.is_finite()) {
+fn inverse(
+    engine: &mut SerialEngine,
+    x: &[C],
+    n: usize,
+) -> Option<tenferro_tensor::TypedTensor<C>> {
+    // Borrow the occupied column-major block. A failed or inaccurate solve
+    // takes the same explicit Pfaffian-minor path as a singular component.
+    let tensor = engine
+        .exec(|e| {
+            let a = TypedTensorView::from_col_major(&[n, n], x)?;
+            a.inv(e)
+        })
+        .ok()?;
+    let inv = tensor.host_data().ok()?;
+    if inv.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let max = |m: &[C]| m.iter().fold(0.0_f64, |s, z| s.max(z.norm()));
-    let scale = (n as f64 * max(x) * max(&inv)).max(1.);
+    let scale = (n as f64 * max(x) * max(inv)).max(1.);
     let mut residual = 0.0_f64;
     for j in 0..n {
         for i in 0..n {
@@ -295,12 +299,30 @@ fn inverse(x: &[C], n: usize) -> Option<Vec<C>> {
             residual = residual.max((product - f64::from(i == j)).norm());
         }
     }
-    (residual / scale <= 256. * f64::EPSILON * n as f64).then_some(inv)
+    (residual / scale <= 256. * f64::EPSILON * n as f64).then_some(tensor)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inverse_preserves_complex_orientation_and_weak_pivots_use_minors() {
+        let z = C::new(1., 2.);
+        let mut engine = SerialEngine::new();
+        let tensor = inverse(&mut engine, &[C::ZERO, -z, z, C::ZERO], 2).unwrap();
+        let inv = tensor.host_data().unwrap();
+        // Inverse of one complex skew block, including the sign of each column.
+        for (a, b) in inv.iter().zip([C::ZERO, z.inv(), -z.inv(), C::ZERO]) {
+            assert!((*a - b).norm() <= 8. * f64::EPSILON);
+        }
+        let mut x = [C::ZERO; 16];
+        x[1] = -z;
+        x[4] = z;
+        x[11] = -z * f64::EPSILON;
+        x[14] = -x[11];
+        assert!(!factor(&mut x, 4).1);
+    }
 
     #[test]
     fn symmetry_gate_uses_exact_binary_translation_sum() {
@@ -338,7 +360,7 @@ mod tests {
         for (x, target) in [([0, 2], z), ([2, 0], -z)] {
             let ip = wave.pf(&x);
             assert!((ip - target).norm() < 1e-14);
-            let grad = wave.gradient(&x, ip);
+            let grad = wave.gradient(&mut SerialEngine::new(), &x, ip);
             for j in 0..4 {
                 let d = if j == 0 || j == 3 {
                     C::ONE / z
