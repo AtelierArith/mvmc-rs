@@ -86,6 +86,19 @@ impl std::fmt::Display for CDouble {
     }
 }
 
+/// Format the C Twist record with real, imaginary, magnitude and phase in radians.
+pub fn format_twist_row(value: Complex64) -> String {
+    let [real, imag, magnitude, phase] =
+        [value.re, value.im, value.norm(), value.arg()].map(|part| CDouble(part).to_string());
+    format!(
+        "{}  {}  {}  {} ",
+        real.trim_start(),
+        imag.trim_start(),
+        magnitude.trim_start(),
+        phase.trim_start()
+    )
+}
+
 /// Render `value` as C's `"% .18e"` (two-digit minimum exponent) into a stack buffer.
 fn c_double_bytes(value: f64) -> ([u8; 40], usize) {
     use std::fmt::Write as _;
@@ -451,23 +464,15 @@ pub fn output_phys_data(
         write_rows("cisajscktaltex", vec![ex_pairs.concat()], false)?;
     }
     if !phys.phys_twist.is_empty() {
-        let rows = phys
-            .phys_twist
-            .iter()
-            .map(|value| {
-                let [real, imag, magnitude, phase] =
-                    [value.re, value.im, value.norm(), value.arg()]
-                        .map(|part| CDouble(part).to_string());
-                format!(
-                    "{}  {}  {}  {} ",
-                    real.trim_start(),
-                    imag.trim_start(),
-                    magnitude.trim_start(),
-                    phase.trim_start()
-                )
-            })
-            .collect();
-        write_rows("twist", rows, false)?;
+        write_rows(
+            "twist",
+            phys.phys_twist
+                .iter()
+                .copied()
+                .map(format_twist_row)
+                .collect(),
+            false,
+        )?;
     }
     if !data.n_body_g.is_empty() {
         let rows = data

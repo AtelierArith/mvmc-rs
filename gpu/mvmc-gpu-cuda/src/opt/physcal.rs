@@ -4,6 +4,7 @@
 //! replace the CPU/C-order or legacy single-SFMT-chain `vmc_phys_cal` runner.
 
 use super::*;
+use num_complex::Complex64;
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -25,6 +26,8 @@ mod rbm_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod twist_tests;
+#[cfg(test)]
 mod window_tests;
 
 pub(crate) const PHYS_SOURCE: &str = concat!(
@@ -34,7 +37,12 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     "\n",
     include_str!("physcal.cu")
 );
-pub(crate) const PHYS_KERNELS: &[&str] = &["physcal_reduce", "physcal_reduce_c", "fmad_probe"];
+pub(crate) const PHYS_KERNELS: &[&str] = &[
+    "physcal_reduce",
+    "physcal_reduce_c",
+    "physcal_twist",
+    "fmad_probe",
+];
 
 /// Sampling lengths count proposals per walker; omitted lengths follow modpara.
 #[derive(Clone, Debug, Default)]
@@ -115,6 +123,8 @@ pub struct PhysCalResult {
     pub energy_windows: Vec<EnergyWindow>,
     /// None unless PhysCalConfig::window_greens was enabled.
     pub green_windows: Option<Vec<GreenWindow>>,
+    /// Ensemble polarization in Twist definition order.
+    pub twist: Vec<Complex64>,
 }
 
 /// Run normal-orbital Gutzwiller/Jastrow(/DH2/DH4/RBM/OptTrans) PhysCal without Lanczos or SR;
@@ -249,11 +259,19 @@ impl Operators {
     }
 }
 
+struct TwistBuffers {
+    indices: DeviceBuffer,
+    phases: DeviceBuffer,
+    count: usize,
+}
+
 struct Measurement {
     operators: Operators,
     ops: DeviceBuffer,
     values: DeviceBuffer,
     means: DeviceBuffer,
+    twist: Option<TwistBuffers>,
+    twist_offset: usize,
     output_len: usize,
     window_greens: bool,
 }
@@ -279,20 +297,51 @@ impl Measurement {
         // One allocation/download: overall means, then three energy fields
         // per window, then optional window Green means. No per-window host I/O.
         let window_width = if window_greens { (rows - 1) * lanes } else { 0 };
-        let output_len = state
+        let twist_count = state.model.data.twist.len();
+        if twist_count > i32::MAX as usize {
+            return Err("GPU PhysCal Twist operator capacity exceeded".into());
+        }
+        let twist_offset = state
             .steps
             .checked_mul(3 + window_width)
             .and_then(|n| n.checked_add(rows * lanes))
             .ok_or("GPU PhysCal window capacity exceeded")?;
+        let output_len = twist_offset
+            .checked_add(2 * twist_count)
+            .ok_or("GPU PhysCal Twist output capacity exceeded")?;
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
             let ops = upload(exec, &operators.ops)?;
             let values = exec.alloc_f64(entries * lanes)?;
             let means = exec.alloc_f64(output_len)?;
+            let twist = if twist_count > 0 {
+                let data = &state.model.data;
+                let lattice = data
+                    .lattice
+                    .as_ref()
+                    .ok_or_else(|| gpu_error("Twist requires Lattice coordinates"))?;
+                let mut indices = Vec::new();
+                let mut phases = Vec::new();
+                for term in data.twist.iter().flatten() {
+                    indices.push((term.site + term.spin * state.model.ns) as i32);
+                    let [x, y, z, _] = lattice.coordinates[term.site];
+                    let [wx, wy, wz] = term.phase;
+                    phases.push((f64::from(x) * wx + f64::from(y) * wy) + f64::from(z) * wz);
+                }
+                Some(TwistBuffers {
+                    indices: upload(exec, &indices)?,
+                    phases: upload_f64(exec, &phases)?,
+                    count: twist_count,
+                })
+            } else {
+                None
+            };
             Ok(Self {
                 operators,
                 ops,
                 values,
                 means,
+                twist,
+                twist_offset,
                 output_len,
                 window_greens,
             })
@@ -352,6 +401,23 @@ impl Measurement {
                     Arg::P(green_out),
                 ],
             )?;
+            if let Some(twist) = &self.twist {
+                exec.launch(
+                    reduce.function("physcal_twist")?,
+                    (twist.count as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(base + (self.twist_offset * 8) as u64),
+                        p(&state.resident.sampler.occ)?,
+                        p(&twist.indices)?,
+                        p(&twist.phases)?,
+                        i(2 * state.model.ns),
+                        i(w),
+                        p(&state.resident.error)?,
+                    ],
+                )?;
+            }
         }
         Ok(())
     }
@@ -397,7 +463,12 @@ impl Measurement {
                 return Err(gpu_error("GPU PhysCal produced nonfinite means"));
             }
             let mean_len = self.operators.rows() * lanes;
-            let (means, windows) = output.split_at_mut(mean_len);
+            let (ordinary, twist) = output.split_at_mut(self.twist_offset);
+            let twist = twist
+                .chunks_exact(2)
+                .map(|pair| Complex64::new(pair[0], pair[1]) / state.steps as f64)
+                .collect();
+            let (means, windows) = ordinary.split_at_mut(mean_len);
             for mean in means.iter_mut() {
                 *mean /= state.steps as f64;
             }
@@ -445,6 +516,7 @@ impl Measurement {
                 energy_second_moment,
                 energy_windows,
                 green_windows,
+                twist,
             })
         })
         .map_err(|e| e.to_string())
