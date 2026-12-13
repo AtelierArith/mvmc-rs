@@ -6,7 +6,7 @@
 //! and a k grid and writes `output/zvo_corr*.dat`, `kpath.gp` and FermiSurfer
 //! `.frmsf` files. The control flow, console messages and the
 //! Fortran output formats follow `greenr2k.F90` (see `docs/manual`).
-//! The charged and neutral Fourier products use tenferro contractions.
+//! The Fourier products and ensemble means use tenferro.
 //! Their reduction order may differ from the scalar Fortran loop.
 //!
 //! All file names are resolved relative to the working directory passed to
@@ -29,7 +29,8 @@ use std::path::Path;
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{
-    DotGeneralConfig, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+    DotGeneralConfig, TensorDot, TensorReduction, TensorViewMut, TensorWrite, TypedTensorView,
+    TypedTensorViewMut,
 };
 
 use fortran_fmt::{fmt_e, fmt_f, fmt_i, fmt_i_min, ListRecord, RealKind};
@@ -1004,16 +1005,78 @@ fn write_file(path: &Path, text: &str) -> Result<(), Error> {
     fs::write(path, text).map_err(|e| Error::Io(format!("cannot write '{}': {e}", path.display())))
 }
 
+/// A column contains the path first, then the FermiSurfer grid. Only
+/// the path enters each TPQ step's or mVMC ensemble's statistics.
+struct FourierGrid<'a> {
+    data: &'a [C],
+    nk: usize,
+    ikk: usize,
+}
+
+impl FourierGrid<'_> {
+    fn statistics(
+        &self,
+        engine: &mut CpuEngine,
+        norb: usize,
+        samples: std::ops::Range<usize>,
+    ) -> Result<(Vec<C>, Vec<C>), Error> {
+        let ncols = 6 * norb * norb;
+        let stride = self.nk * ncols;
+        let count = samples.len();
+        let step = &self.data[samples.start * stride..samples.end * stride];
+        let failure = |e| Error::Other(format!("Ensemble reduction failed: {e}"));
+        let path = TypedTensorView::from_slice(
+            [self.ikk, ncols, count],
+            [1, self.nk as isize, stride as isize],
+            0,
+            step,
+        )
+        .map_err(failure)?;
+        let sums = engine
+            .reduce_sum_read(path.into_tensor_read().map_err(failure)?, &[2])
+            .map_err(failure)?;
+        let (_, mut ave) = sums
+            .into_vec_col_major::<C>()
+            .map_err(|e| Error::Other(format!("Ensemble output failed: {e}")))?;
+        let mut err = vec![C::ZERO; ave.len()];
+        if count == 1 {
+            return Ok((ave, err));
+        }
+        for value in &mut ave {
+            *value = value.unscale(count as f64);
+        }
+
+        // The Fortran standard errors accumulate real and imaginary
+        // deviations separately in sample order. A complex square mixes them.
+        for (col, values) in step.chunks_exact(self.nk).enumerate() {
+            let start = (col % ncols) * self.ikk;
+            for (ik, &value) in values[..self.ikk].iter().enumerate() {
+                let i = start + ik;
+                let d = value - ave[i];
+                err[i] += C::new(d.re * d.re, d.im * d.im);
+            }
+        }
+        let denom = ((count * (count - 1)) as f64).sqrt();
+        for e in &mut err {
+            *e = C::new(e.re.sqrt(), e.im.sqrt()).unscale(denom);
+        }
+        Ok((ave, err))
+    }
+}
+
 fn output_cor(
+    engine: &mut CpuEngine,
     cwd: &Path,
     p: &Params,
     g: &Geometry,
-    kvec: &[[f64; 3]],
-    ikk: usize,
-    cor_k: &[C],
+    grid: FourierGrid<'_>,
     con: &mut Console,
 ) -> Result<(), Error> {
-    let nk = kvec.len();
+    let FourierGrid {
+        data: cor_k,
+        nk,
+        ikk,
+    } = grid;
     let norb = g.norb;
     let nwfc = p.filetail.len();
     let nnode = g.nnode;
@@ -1065,46 +1128,10 @@ fn output_cor(
         for istep in 1..=nwfc / numave {
             let iwfc1 = numave * (istep - 1);
             let iwfc2 = numave * istep;
-            let n = ikk * 6 * norb * norb;
-            let mut ave = vec![C::ZERO; n];
-            let mut err = vec![C::ZERO; n];
+            let (ave, err) = grid.statistics(engine, norb, iwfc1..iwfc2)?;
             let flat = |ik: usize, k: usize, jo: usize, io: usize| -> usize {
                 ik + ikk * (k + 6 * (jo + norb * io))
             };
-            for io in 0..norb {
-                for jo in 0..norb {
-                    for k in 0..6 {
-                        for ik in 0..ikk {
-                            let mut s = C::ZERO;
-                            for w in iwfc1..iwfc2 {
-                                s = s.add(at(ik, k, jo, io, w));
-                            }
-                            ave[flat(ik, k, jo, io)] = s.unscale(numave as f64);
-                        }
-                    }
-                }
-            }
-            for w in iwfc1..iwfc2 {
-                for io in 0..norb {
-                    for jo in 0..norb {
-                        for k in 0..6 {
-                            for ik in 0..ikk {
-                                let d = at(ik, k, jo, io, w).sub(ave[flat(ik, k, jo, io)]);
-                                let i = flat(ik, k, jo, io);
-                                err[i] = err[i].add(C::new(d.re * d.re, d.im * d.im));
-                            }
-                        }
-                    }
-                }
-            }
-            if numave == 1 {
-                err.iter_mut().for_each(|e| *e = C::ZERO);
-            } else {
-                let denom = ((numave * (numave - 1)) as f64).sqrt();
-                for e in err.iter_mut() {
-                    *e = C::new(e.re.sqrt(), e.im.sqrt()).unscale(denom);
-                }
-            }
             let filename = if p.calctype == 1 {
                 format!(
                     "{}_corr_step{}.dat",
@@ -1313,7 +1340,12 @@ pub fn run(
     let cor = read_corrfile(cwd, &params, &geo, &indx, ncor1, ncor2)?;
     let cor_k = fourier_cor(&mut engine, &geo, &kvec, params.filetail.len(), &cor)
         .map_err(|e| Error::Other(format!("Fourier contraction failed: {e}")))?;
-    output_cor(cwd, &params, &geo, &kvec, ikk, &cor_k, &mut con)?;
+    let grid = FourierGrid {
+        data: &cor_k,
+        nk: kvec.len(),
+        ikk,
+    };
+    output_cor(&mut engine, cwd, &params, &geo, grid, &mut con)?;
     con.blank()?;
     con.list(|r| {
         r.str("#####  Done  #####");
@@ -1325,6 +1357,41 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensemble_statistics_separate_steps_grid_and_components() {
+        let mut engine = CpuEngine::serial();
+        let center = |i: usize| C::new(5. + i as f64, 3. - i as f64);
+        let mut data = vec![C::new(f64::NAN, f64::NAN); 6 * 24 * 5];
+        // Two steps, three samples each, 24 channels (two orbitals),
+        // two path points and three extra grid points per column.
+        for w in 3..6 {
+            for col in 0..24 {
+                for ik in 0..2 {
+                    data[(w * 24 + col) * 5 + ik] =
+                        center(col * 2 + ik) + C::new(3., -7.) * (w as f64 - 4.);
+                }
+            }
+        }
+        let grid = FourierGrid {
+            data: &data,
+            nk: 5,
+            ikk: 2,
+        };
+        for (samples, expected_err) in [(3..6, C::new(3., 7.) / 3_f64.sqrt()), (4..5, C::ZERO)] {
+            let (means, errors) = grid.statistics(&mut engine, 2, samples).unwrap();
+            assert_eq!((means.len(), errors.len()), (48, 48));
+            for i in 0..48 {
+                // Integer sums are exact here. Allow rounding in division,
+                // the square roots and the equivalent denominator.
+                assert!((means[i] - center(i)).norm() <= 4. * f64::EPSILON * center(i).norm());
+                assert!(
+                    (errors[i] - expected_err).norm()
+                        <= 8. * f64::EPSILON * expected_err.norm().max(1.)
+                );
+            }
+        }
+    }
 
     #[test]
     fn reciprocal_pivots_and_rejects_degenerate_cells() {
