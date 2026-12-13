@@ -20,7 +20,7 @@ impl Canonical<'_> {
         }
         let result = self.compute(x, order);
         let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 4 * 1024 * 1024 / (128 + 8 * x.len()) {
+        if cache.len() >= 4 * 1024 * 1024 / (160 + 8 * x.len()) {
             cache.clear();
         }
         cache.insert(x.to_vec(), result.clone());

@@ -152,7 +152,7 @@ impl Final {
                 r => r?,
             };
             let (amp, energy) = combine(model, &x, coeff, &values);
-            if !amp.is_zero() && energy.is_finite() {
+            if !amp.is_zero() && amp.is_finite() && energy.is_finite() {
                 return Ok(Self { x, amp, energy });
             }
         }
@@ -172,7 +172,7 @@ impl Final {
                 .final_evaluate(&x, coeff)
                 .map(|v| combine(model, &x, coeff, &v));
             let (accept, amp, energy) = match trial {
-                Ok((a, e)) if !a.is_zero() && e.is_finite() => {
+                Ok((a, e)) if !a.is_zero() && a.is_finite() && e.is_finite() => {
                     (u.ln() < 2. * (a.log_abs() - self.amp.log_abs()), a, e)
                 }
                 Err(ref msg) if msg != "GC numeric zero" => return Err(msg.clone()),

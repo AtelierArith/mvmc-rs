@@ -59,6 +59,7 @@ done
 uv run --no-project python - "$work" <<'COMPARE'
 from pathlib import Path
 import sys
+import math
 root=Path(sys.argv[1])
 cases=sorted(d for d in root.glob('*-*') if d.is_dir())
 assert len(cases)==34,len(cases)
@@ -69,6 +70,14 @@ for d in cases:
  for name in names:
   x,y=[(d/p/name).read_text().splitlines() for p in ['new-rust','output']]
   assert len(x)==len(y)
+  compare_tau = name == 'zvo_pl_out_001.dat' and d.name.startswith(('range-', 'gc-range-'))
+  if compare_tau:
+   # ESS = N / (2*tau). Check the identity separately and compare tau
+   # at the original bound, before the reciprocal amplifies its error.
+   total = int(next(field.split('=')[1] for field in y[0].split() if field.startswith('final_samples=')))
+   for rows in [x, y]:
+    tau, ess = map(float, rows[-1].split()[6:8])
+    assert math.isclose(tau * ess, total / 2, rel_tol=4 * sys.float_info.epsilon), (d, tau, ess, total)
   for a,b in zip(x,y):
    if a.startswith('#') and not a.startswith('# c0_re='):
     assert a==b,(a,b)
@@ -84,6 +93,7 @@ for d in cases:
     err.append(delta)
     if a.startswith(('hist','block')) or k in [8,11]:
      assert delta==0,(d,a,b)
-    else:assert delta<=2e-12+2e-13*abs(float(v)),(d,k,u,v)
+    elif not (compare_tau and k == 7):
+     assert delta<=2e-12+2e-13*abs(float(v)),(d,k,u,v)
  print(d.name,'E',err[0],'max',max(err),'column',err.index(max(err)))
 COMPARE

@@ -41,3 +41,49 @@ rewrite to `initial.def`. For gc-refined-projection-low, use `s1` with
 instructions. C reports 35 refinement calls, zero refined acceptances, and
 four exact zeros at 128 bits. The trace patch applies to both builds.
 Each GC trace has 128 rows.
+
+## MPI comparison
+
+Run [the original MPI comparison](../stabilized_809/README.md#mpi-comparison)
+with C and Rust linked to the same MPI provider. The script adds the four
+range cases without refinement at NSplitSize 1 and 2. All 34 comparisons
+passed on the Linux x86_64 host `witch`, with GCC 13.3.0, Rust 1.99.1
+`test-fast`, OpenBLAS 0.3.26, and the MPICH 4.2.3 wheel from
+[PyPI](https://pypi.org/project/mpich/4.2.3/). OMP, BLAS, Rayon and the
+inner Rust thread budget were set to one.
+
+Across both split sizes, the maximum absolute energy difference was
+3.32e-13 for the range cases and 7.78e-15 for the ordinary cases. Ranks,
+operator counts and GC particle histograms matched exactly. The largest
+ESS difference was 5.08e-11 on projection-high at NSplitSize 2, where the
+integrated autocorrelation time differed by 1.96e-13. ESS is derived from
+`N/(2*tau)`, so the range comparison applies the original tolerance to
+`tau` and independently checks the product `tau*ESS = N/2` to rounding
+precision. Ordinary-case comparisons retain the same ESS bound.
+
+## Serial overhead at ordinary amplitudes
+
+Linux x86_64 `witch`, Xeon E5-2699 v3, Rust 1.99.1, OpenBLAS 0.3.26.
+Both builds use `test-fast` and `mvmc-cli/gc-refinement`. Compare
+`4e325d0a` with `ed04c7f2`. Start with the unchanged
+`lanczos2_809/real` restart and enable the stabilized estimator for the
+canonical case. Use the unchanged `gc_811/ap` first-step stabilized input
+for GC. Set `NVMCSample` to 65,536 and 2,048 respectively.
+
+Pin both binaries to CPU 16, set OMP, BLAS, Rayon and the Rust inner
+thread budget to one, and alternate the order of the two builds.
+After one warmup per binary and input, take the median of nine runs
+using a fresh output directory each time.
+
+```sh
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=1 MVMC_RS_INNER_THREADS=1
+/usr/bin/time -f '%e %U' taskset -c 16 "$executable" -e "$namelist" "$restart" --out-dir "$output"
+```
+
+| Input | Before wall / user CPU (s) | Scaled wall / user CPU (s) |
+| --- | ---: | ---: |
+| Canonical real, second step | 1.41 / 0.51 | 1.64 / 0.58 |
+| GC antiparallel, first step | 3.29 / 1.08 | 3.33 / 1.23 |
+
+The host was also compiling the development-container image during these
+runs. The pinned process used about 14% more user CPU time in both cases.
