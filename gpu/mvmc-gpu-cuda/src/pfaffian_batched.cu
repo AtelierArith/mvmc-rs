@@ -46,6 +46,45 @@ template <typename Rr> struct Tr<Cx<Rr>> {  // complex scalar
   __device__ static bool finite(Cx<Rr> x) { return (x.re - x.re == Rr(0)) && (x.im - x.im == Rr(0)); }
 };
 
+// A zero SKTRF separator may lie between invertible blocks. UTU2INV divides
+// only by paired entries (0,1), (2,3), ...; check every divisor before recovery.
+template <typename T>
+__device__ int pfinv_factor_status(const T* A, const int* piv, int n, int info, T* result) {
+  typedef Tr<T> TR;
+  typedef typename TR::R R;
+  const T zero = TR::make(R(0), R(0));
+  *result = zero;
+  if (info != 0 && (n == 0 || (n & 1))) return info;
+  T pf = TR::make(R(1), R(0));
+  for (int i = 0; i + 1 < n; i += 2) {
+    const T paired = A[i + (size_t)(i + 1) * n];
+    if (!TR::finite(paired)) return info != 0 ? info : -1;
+    if (TR::mag(paired) == R(0)) return info != 0 ? info : i + 1;
+    pf = pf * paired;
+  }
+  int flips = 0;
+  for (int i = 0; i < n; ++i) flips += (piv[i] != i);
+  if (flips & 1) pf = zero - pf;
+  *result = pf;
+  return TR::finite(pf) ? 0 : -1;
+}
+
+// Match the C 1.5 recovery check before publishing a newly usable plane.
+// A finite nonzero divisor can still overflow the inverse.
+template <typename T>
+__device__ void pfinv_validate_recovered(T* OUT, T* PF, int* ST, size_t nn) {
+  int bad = 0;
+  for (size_t i = threadIdx.x; i < nn; i += blockDim.x) bad |= !Tr<T>::finite(OUT[i]);
+  if (__syncthreads_or(bad)) {
+    const T zero = Tr<T>::make(0, 0);
+    for (size_t i = threadIdx.x; i < nn; i += blockDim.x) OUT[i] = zero;
+    if (threadIdx.x == 0) {
+      PF[0] = zero;
+      ST[0] = -1;
+    }
+  }
+}
+
 template <typename T>
 __device__ void pfinv_plane(T* A, T* W, T* OUT, T* PF, int* ST, int n) {
   typedef Tr<T> TR;
@@ -144,21 +183,8 @@ __device__ void pfinv_plane(T* A, T* W, T* OUT, T* PF, int* ST, int n) {
 
   // ---- Phase 2: Pfaffian and status -------------------------------------------------------
   if (tid == 0) {
-    int status = 0;
-    T pf = zero;
-    if (s_info > 0) {
-      status = s_info;
-    } else {
-      pf = one;
-      for (int i = 0; i + 1 < n; i += 2) pf = pf * A[i + (size_t)(i + 1) * n];
-      int flips = 0;
-      for (int k = 0; k < n; ++k) flips += (piv[k] != k);
-      if (flips & 1) pf = zero - pf;
-      if (!TR::finite(pf)) status = -1;
-    }
-    s_status = status;
-    PF[0] = pf;
-    ST[0] = status;
+    s_status = pfinv_factor_status(A, piv, n, s_info, PF);
+    ST[0] = s_status;
   }
   __syncthreads();
   if (s_status != 0) {
@@ -205,6 +231,10 @@ __device__ void pfinv_plane(T* A, T* W, T* OUT, T* PF, int* ST, int n) {
     T acc = zero;
     for (int k = 0; k <= ir; ++k) acc = acc + W[k + (size_t)ir * n] * A[k + (size_t)ic * n];
     OUT[r + (size_t)c * n] = acc;
+  }
+  if (s_info != 0) {
+    __syncthreads();
+    pfinv_validate_recovered(OUT, PF, ST, nn);
   }
 }
 
@@ -363,21 +393,8 @@ __device__ inline void pfinv_plane_f64(double* A, double* W, double* OUT, double
 
   // ---- Phase 2: Pfaffian and status ---------------------------------------------------------
   if (tid == 0) {
-    int status = 0;
-    double pf = 0.0;
-    if (s_info > 0) {
-      status = s_info;
-    } else {
-      pf = 1.0;
-      for (int i = 0; i + 1 < n; i += 2) pf = pf * A[i + (size_t)(i + 1) * n];
-      int flips = 0;
-      for (int k = 0; k < n; ++k) flips += (piv[k] != k);
-      if (flips & 1) pf = 0.0 - pf;
-      if (!(pf - pf == 0.0)) status = -1;
-    }
-    s_status = status;
-    PF[0] = pf;
-    ST[0] = status;
+    s_status = pfinv_factor_status(A, piv, n, s_info, PF);
+    ST[0] = s_status;
   }
   __syncthreads();
   if (s_status != 0) {
@@ -498,6 +515,7 @@ __device__ inline void pfinv_plane_f64(double* A, double* W, double* OUT, double
       }
     }
     __syncthreads();
+    if (s_info != 0) pfinv_validate_recovered(OUT, PF, ST, nn);
     return;
   }
   for (int e = tid; e < n * n; e += nt) {
@@ -507,7 +525,10 @@ __device__ inline void pfinv_plane_f64(double* A, double* W, double* OUT, double
     for (int k = 0; k <= ir; ++k) acc = acc + W[k + (size_t)ir * n] * A[k + (size_t)ic * n];
     OUT[r + (size_t)c * n] = acc;
   }
-
+  if (s_info != 0) {
+    __syncthreads();
+    pfinv_validate_recovered(OUT, PF, ST, nn);
+  }
 }
 
 template <typename T>
