@@ -170,8 +170,10 @@ fn resident_weighted_path2_matches_c_observables_and_repeats() {
             start.elapsed()
         );
         let config = state.resident.snapshot(&mut backend).unwrap().ele;
-        assert!(config.chunks_exact(4).all(|row| {
-            let mut sites: Vec<_> = row.iter().map(|rs| rs % 4).collect();
+        let (rows, remainder) = config.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(rows.iter().all(|row| {
+            let mut sites = row.map(|rs| rs % 4);
             sites.sort_unstable();
             sites == [0, 1, 2, 3]
         }));
