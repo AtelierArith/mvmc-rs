@@ -745,6 +745,13 @@ fn check_cli_and_library_model(
         "{case}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("FSZ + RBM is a Rust extension")
+            .count(),
+        usize::from(case == "rbm_fsz"),
+        "{case}"
+    );
     let mut config = mvmc_core::RunConfig::new(1, mode);
     config.nsmp = Some(1);
     config.seed = Some(1);
