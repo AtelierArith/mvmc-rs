@@ -43,6 +43,48 @@ fn resident_backflow_rejects_unimplemented_combinations() {
     assert!(error.contains("NBody"), "{error}");
 }
 
+#[test]
+fn resident_backflow_rejects_doublon_holon_with_normal_orbitals() {
+    use mvmc_expert_parsers::types::{DoublonHolon2SiteIndex, DoublonHolon4SiteIndex};
+
+    let base = fixtures().join("backflow_805/inputs");
+    for (input, initial) in [
+        ("namelist.def", "init.dat"),
+        ("namelist_complex.def", "complex.dat"),
+    ] {
+        let model = Model::prepare_physcal(
+            &base.join(input),
+            &OptConfig::default(),
+            Some(&base.join(initial)),
+        )
+        .unwrap();
+        assert!(!model.fsz);
+        let mut dh2 = model.data.clone();
+        dh2.doublon_holon_2site_indices
+            .push(DoublonHolon2SiteIndex {
+                neighbors: (0..4).map(|i| [(i + 1) % 4, (i + 3) % 4]).collect(),
+            });
+        dh2.doublon_holon_2site_params = vec![0.0.into(); 6];
+        let mut dh4 = model.data;
+        dh4.doublon_holon_4site_indices
+            .push(DoublonHolon4SiteIndex {
+                neighbors: (0..4)
+                    .map(|i| [(i + 1) % 4, (i + 2) % 4, (i + 3) % 4, i])
+                    .collect(),
+            });
+        dh4.doublon_holon_4site_params = vec![0.0.into(); 10];
+        for data in [dh2, dh4] {
+            let error = Model::from_data(data, model.seed)
+                .err()
+                .expect("accepted DH BackFlow");
+            assert_eq!(
+                error,
+                "resident BackFlow does not support DH2/DH4 projections"
+            );
+        }
+    }
+}
+
 fn assert_tape_hops(
     name: &str,
     state: &mut State,
