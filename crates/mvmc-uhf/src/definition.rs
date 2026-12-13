@@ -1,9 +1,9 @@
 //! Port of `ComplexUHF/readdef.c`.
 //!
-//! The ComplexUHF reader is a dedicated, deliberately lenient reader that is
+//! The ComplexUHF reader is a dedicated reader that is
 //! **not** the Expert-mode reader used by `vmc.out`: it has its own ModPara
 //! keys (`Mix`, `EPS`, `Print`, `IterationMax`, `EpsSlater`, `Ncond` ...), its
-//! own orbital-mode judgement, `sscanf`/`fscanf` prefix semantics and an
+//! own orbital-mode judgement, `sscanf` prefix semantics and an
 //! `Initial` Green-function file. The Expert-mode parsers in
 //! `mvmc-expert-parsers` therefore cannot be reused without changing what the
 //! C tool accepts, and this module follows the C file instead.
@@ -22,13 +22,12 @@
 //!   continued with zero-filled terms; upstream issp-center-dev/mVMC#81
 //!   (v1.4.0) returns 1 and aborts. Rust prints the same C line and then fails
 //!   before any output;
-//! * records beyond the declared counts are dropped with a warning (C 1.3.0
-//!   writes past the end of its heap arrays; C 1.4.0 drops them only for
-//!   `Initial` and aborts for the other files);
+//! * excess records in count-checked files are errors, as in C 1.5.0.
+//!   `Initial` and orbital maps stop at their expected prefix, as in C;
 //! * trailing whitespace-only lines are not records in any file. C counts
 //!   every `fgets` line, so in C 1.4.0 a trailing blank line is fatal in
 //!   `Trans`/`CoulombIntra`/... but harmless in `Initial` (which stops at
-//!   `NInitial`) and in the `fscanf` readers; Rust uses one rule for all;
+//!   `NInitial`); Rust trims those lines in every file;
 //! * out-of-range site/spin/orbital indices are errors (C reads or writes out
 //!   of bounds);
 //! * `Nsize` outside `1..2*Nsite-1` is an error (C reads
@@ -190,6 +189,7 @@ struct Counts {
     n_pair_hopping: i32,
     n_exchange: i32,
     n_inter_all: i32,
+    n_one_body_g: i32,
     n_initial: i32,
 }
 
@@ -199,11 +199,9 @@ fn broken(name: &str) {
     println!("Error: {name} (Broken file or Not exist)");
 }
 
-/// Record-count contract of the definition readers (#680, upstream mVMC#81).
+/// Record-count contract of the definition readers (upstream mVMC#81 and #191).
 ///
-/// Fewer records than declared is fatal (C 1.4.0 `ReadDefFileError` returns
-/// 1); the C message is printed first. Extra records are dropped by the
-/// callers and only warned about here.
+/// The reader reports a short or long count before constructing the terms.
 fn check_record_count(name: &str, found: usize, declared: usize) -> Result<(), UhfError> {
     if found < declared {
         broken(name);
@@ -213,10 +211,9 @@ fn check_record_count(name: &str, found: usize, declared: usize) -> Result<(), U
         )));
     }
     if found > declared {
-        println!(
-            "Warning: {name}: {found} records, more than the declared {declared}; \
-             the extra records are ignored."
-        );
+        return Err(definition_error(format!(
+            "{name}: {found} records, more than the declared {declared}."
+        )));
     }
     Ok(())
 }
@@ -260,11 +257,12 @@ fn read_buff_int(name: &str, text_lines: &[&str], current: &mut i32) -> Result<(
         )));
     }
     let mut scan = Scan::new(text_lines[1]);
-    if scan.word().is_some() {
-        if let Some(value) = scan.int() {
-            *current = value;
-        }
-    }
+    let Some(value) = scan.word().and_then(|_| scan.int()).filter(|&n| n >= 0) else {
+        return Err(definition_error(format!(
+            "{name}: the number of records in the header must be a non-negative integer."
+        )));
+    };
+    *current = value;
     Ok(())
 }
 
@@ -445,10 +443,7 @@ pub fn read_definition(namelist: &Path, base: &Path) -> Result<UhfDefinition, Uh
             KW_COULOMB_INTRA => read_buff_int(name, &text_lines, &mut counts.n_coulomb_intra)?,
             KW_COULOMB_INTER => read_buff_int(name, &text_lines, &mut counts.n_coulomb_inter)?,
             KW_HUND => read_buff_int(name, &text_lines, &mut counts.n_hund)?,
-            KW_PAIR_HOP => {
-                read_buff_int(name, &text_lines, &mut counts.n_pair_hopping)?;
-                counts.n_pair_hopping = counts.n_pair_hopping.wrapping_mul(2);
-            }
+            KW_PAIR_HOP => read_buff_int(name, &text_lines, &mut counts.n_pair_hopping)?,
             KW_EXCHANGE => read_buff_int(name, &text_lines, &mut counts.n_exchange)?,
             KW_INTER_ALL => read_buff_int(name, &text_lines, &mut counts.n_inter_all)?,
             KW_ORBITAL | KW_ORBITAL_ANTI_PARALLEL => {
@@ -472,10 +467,7 @@ pub fn read_definition(namelist: &Path, base: &Path) -> Result<UhfDefinition, Uh
                 read_buff_int(name, &text_lines, &mut n_orbital_idx_raw)?;
                 orbital_general = true;
             }
-            KW_ONE_BODY_G => {
-                let mut ignored = 0;
-                read_buff_int(name, &text_lines, &mut ignored)?;
-            }
+            KW_ONE_BODY_G => read_buff_int(name, &text_lines, &mut counts.n_one_body_g)?,
             KW_INITIAL => read_buff_int(name, &text_lines, &mut counts.n_initial)?,
             _ => {}
         }
@@ -648,66 +640,29 @@ fn parse_modpara_key(
     Ok(())
 }
 
-/// Integers and doubles of one `fscanf` record.
-type Record = (Vec<i32>, Vec<f64>);
-
-/// `fscanf` record stream of `n_ints` integers then `n_floats` doubles.
-///
-/// Returns each record's values; a record cut short by EOF keeps zeros for
-/// the missing fields, like the C arrays.
-fn scan_records(
-    name: &str,
-    body: &str,
-    n_ints: usize,
-    n_floats: usize,
-) -> Result<Vec<Record>, UhfError> {
-    let mut scan = Scan::new(body);
-    let mut records = Vec::new();
-    loop {
-        let mut ints = vec![0_i32; n_ints];
-        let mut floats = vec![0.0_f64; n_floats];
-        let mut got = 0;
-        let total = n_ints + n_floats;
-        for (k, slot) in ints.iter_mut().enumerate() {
-            match scan.int() {
-                Some(value) => {
-                    *slot = value;
-                    got = k + 1;
-                }
-                None => break,
-            }
-        }
-        if got == n_ints {
-            for (k, slot) in floats.iter_mut().enumerate() {
-                match scan.float() {
-                    Some(value) => {
-                        *slot = value;
-                        got = n_ints + k + 1;
-                    }
-                    None => break,
-                }
-            }
-        }
-        if got == 0 {
-            // EOF, or non-numeric text (infinite loop in C).
-            if scan.word().is_some() {
-                return Err(definition_error(format!(
-                    "{name}: non-numeric record text (C fscanf would loop forever)."
-                )));
-            }
-            return Ok(records);
-        }
-        records.push((ints, floats));
-        if got < total {
-            // C returns a short count (!= EOF) and the next call sees EOF.
-            if scan.word().is_some() {
-                return Err(definition_error(format!(
-                    "{name}: malformed record (C fscanf would loop forever)."
-                )));
-            }
-            return Ok(records);
-        }
+fn indices<const N: usize>(scan: &mut Scan<'_>) -> Option<[i32; N]> {
+    let mut values = [0; N];
+    for slot in &mut values {
+        *slot = scan.int()?;
     }
+    Some(values)
+}
+
+fn malformed_record(name: &str, row: usize) -> UhfError {
+    definition_error(format!("{name}: incorrect format at record {row}."))
+}
+
+/// C 1.5.0 reads a single line for each coupling. The real coefficient
+/// is required; complex formats default an absent imaginary part to zero.
+fn coupling<const N: usize>(
+    name: &str,
+    row: usize,
+    line: &str,
+) -> Result<([i32; N], Complex64), UhfError> {
+    let mut scan = Scan::new(line);
+    let index = indices(&mut scan).ok_or_else(|| malformed_record(name, row))?;
+    let re = scan.float().ok_or_else(|| malformed_record(name, row))?;
+    Ok((index, Complex64::new(re, scan.float().unwrap_or(0.0))))
 }
 
 fn read_idx_para(
@@ -744,12 +699,8 @@ fn read_idx_para(
             )));
         }
         let body_lines = without_trailing_blank_lines(&text_lines[IGNORE_LINES_IN_DEF..]);
-        let body: String = body_lines.concat();
         match kw {
             KW_LOCSPIN => {
-                if body_lines.len() > nsite {
-                    return Err(definition_error(format!("{name}: excess LocSpin records.")));
-                }
                 check_record_count(name, body_lines.len(), nsite)?;
                 let mut seen = vec![false; nsite];
                 let mut local = 0;
@@ -788,41 +739,20 @@ fn read_idx_para(
                 if declared <= 0 {
                     continue;
                 }
-                let mut terms = vec![
-                    OneBodyTerm {
-                        index: [0; 4],
-                        value: Complex64::new(0.0, 0.0),
-                    };
-                    declared as usize
-                ];
-                let mut d_re = 0.0_f64;
-                let mut idx = 0_i64;
-                for line in body_lines {
-                    let mut scan = Scan::new(line);
-                    let mut index = [0_i32; 4];
-                    let mut d_im = 0.0_f64;
-                    'fields: {
-                        for slot in index.iter_mut() {
-                            match scan.int() {
-                                Some(value) => *slot = value,
-                                None => break 'fields,
-                            }
-                        }
-                        if let Some(value) = scan.float() {
-                            d_re = value;
-                            if let Some(im) = scan.float() {
-                                d_im = im;
-                            }
-                        }
-                    }
-                    if let Some(term) = terms.get_mut(idx as usize) {
-                        // C stores parsed prefix fields; missing ones stay zero.
-                        term.index = index;
-                        term.value = Complex64::new(d_re, d_im);
-                    }
-                    idx += 1;
+                // C stops reading Initial after NInitial, even if more
+                // rows follow. Trans reads and validates its whole body.
+                let declared = declared as usize;
+                let inputs = if kw == KW_INITIAL {
+                    &body_lines[..body_lines.len().min(declared)]
+                } else {
+                    body_lines
+                };
+                check_record_count(name, inputs.len(), declared)?;
+                let mut terms = Vec::with_capacity(declared);
+                for (row, line) in inputs.iter().enumerate() {
+                    let (index, value) = coupling(name, row, line)?;
+                    terms.push(OneBodyTerm { index, value });
                 }
-                check_record_count(name, idx as usize, declared as usize)?;
                 if kw == KW_TRANS {
                     def.transfer = terms;
                 } else {
@@ -831,83 +761,45 @@ fn read_idx_para(
             }
             KW_COULOMB_INTRA => {
                 if counts.n_coulomb_intra > 0 {
-                    let mut items = vec![(0_i32, 0.0_f64); counts.n_coulomb_intra as usize];
-                    let mut idx = 0_i64;
-                    for line in body_lines {
-                        let mut scan = Scan::new(line);
-                        let site = scan.int();
-                        let value = site.and_then(|_| scan.float());
-                        if let Some(item) = items.get_mut(idx as usize) {
-                            *item = (site.unwrap_or(0), value.unwrap_or(0.0));
-                        }
-                        idx += 1;
+                    check_record_count(name, body_lines.len(), counts.n_coulomb_intra as usize)?;
+                    let mut items = Vec::with_capacity(body_lines.len());
+                    for (row, line) in body_lines.iter().enumerate() {
+                        let ([site], value) = coupling(name, row, line)?;
+                        items.push((site, value.re));
                     }
-                    check_record_count(name, idx as usize, counts.n_coulomb_intra as usize)?;
                     def.coulomb_intra = items;
                 }
             }
-            KW_COULOMB_INTER => {
-                if counts.n_coulomb_inter > 0 {
-                    let mut items = vec![(0_i32, 0_i32, 0.0_f64); counts.n_coulomb_inter as usize];
-                    let mut idx = 0_i64;
-                    for line in body_lines {
-                        let mut scan = Scan::new(line);
-                        let a = scan.int();
-                        let b = a.and_then(|_| scan.int());
-                        let v = b.and_then(|_| scan.float());
-                        if let Some(item) = items.get_mut(idx as usize) {
-                            *item = (a.unwrap_or(0), b.unwrap_or(0), v.unwrap_or(0.0));
-                        }
-                        idx += 1;
-                    }
-                    check_record_count(name, idx as usize, counts.n_coulomb_inter as usize)?;
-                    def.coulomb_inter = items;
-                }
-            }
-            KW_HUND | KW_EXCHANGE | KW_PAIR_HOP => {
+            KW_COULOMB_INTER | KW_HUND | KW_EXCHANGE | KW_PAIR_HOP => {
                 let declared = match kw {
+                    KW_COULOMB_INTER => counts.n_coulomb_inter,
                     KW_HUND => counts.n_hund,
                     KW_EXCHANGE => counts.n_exchange,
                     _ => counts.n_pair_hopping,
                 };
                 if declared > 0 {
-                    let records = scan_records(name, &body, 2, 1)?;
-                    let stored: Vec<(i32, i32, f64)> = records
-                        .iter()
-                        .map(|(ints, floats)| (ints[0], ints[1], floats[0]))
-                        .collect();
-                    if kw == KW_PAIR_HOP {
-                        let mut items = Vec::new();
-                        for &(a, b, v) in stored.iter().take((declared / 2) as usize) {
-                            items.push((a, b, v));
-                            items.push((b, a, v));
-                        }
-                        check_record_count(name, stored.len(), (declared / 2) as usize)?;
-                        def.pair_hopping = items;
-                    } else {
-                        check_record_count(name, stored.len(), declared as usize)?;
-                        let items: Vec<_> = stored.into_iter().take(declared as usize).collect();
-                        if kw == KW_HUND {
-                            def.hund = items;
-                        } else {
-                            def.exchange = items;
+                    check_record_count(name, body_lines.len(), declared as usize)?;
+                    let items = match kw {
+                        KW_COULOMB_INTER => &mut def.coulomb_inter,
+                        KW_HUND => &mut def.hund,
+                        KW_EXCHANGE => &mut def.exchange,
+                        _ => &mut def.pair_hopping,
+                    };
+                    for (row, line) in body_lines.iter().enumerate() {
+                        let ([a, b], value) = coupling(name, row, line)?;
+                        items.push((a, b, value.re));
+                        if kw == KW_PAIR_HOP {
+                            items.push((b, a, value.re));
                         }
                     }
                 }
             }
             KW_INTER_ALL => {
                 if counts.n_inter_all > 0 {
-                    let records = scan_records(name, &body, 8, 2)?;
-                    check_record_count(name, records.len(), counts.n_inter_all as usize)?;
-                    def.inter_all = records
-                        .into_iter()
-                        .take(counts.n_inter_all as usize)
-                        .map(|(ints, floats)| {
-                            let mut index = [0_i32; 8];
-                            index.copy_from_slice(&ints);
-                            (index, Complex64::new(floats[0], floats[1]))
-                        })
-                        .collect();
+                    check_record_count(name, body_lines.len(), counts.n_inter_all as usize)?;
+                    for (row, line) in body_lines.iter().enumerate() {
+                        def.inter_all.push(coupling(name, row, line)?);
+                    }
                 }
             }
             KW_ORBITAL | KW_ORBITAL_ANTI_PARALLEL => {
@@ -919,7 +811,22 @@ fn read_idx_para(
                     read_orbital_general(name, body_lines, def)?;
                 }
             }
-            KW_ONE_BODY_G => {}
+            KW_ONE_BODY_G => {
+                if counts.n_one_body_g > 0 {
+                    check_record_count(name, body_lines.len(), counts.n_one_body_g as usize)?;
+                    for (row, line) in body_lines.iter().enumerate() {
+                        let [i, s, j, t] = indices(&mut Scan::new(line))
+                            .ok_or_else(|| malformed_record(name, row))?;
+                        spin_site(i, s, nsite, name)?;
+                        spin_site(j, t, nsite, name)?;
+                        if s != t {
+                            return Err(definition_error(format!(
+                                "{name}: OneBodyG changes spin at record {row}."
+                            )));
+                        }
+                    }
+                }
+            }
             _ => {
                 println!("!! Warning: {name} is not used for Hatree Fock Calculation. !!");
             }

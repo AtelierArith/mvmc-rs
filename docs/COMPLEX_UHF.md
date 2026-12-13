@@ -129,30 +129,52 @@ reported with the PR for issue #350.
 | `matrixlapack.c:235-275` `ZHEEVall` | a non-zero LAPACK `info` returns 0 and the caller keeps stale arrays | error |
 | orbital readers | a short line reuses stale `i`, `j` and index variables | error |
 
-### Record-count contract (#680)
+### Record-count contract (#680 and #828)
 
 mVMC 1.3.0 only prints `Error: <file> (Broken file or Not exist)` on a
 record-count mismatch. Upstream mVMC#81 (v1.4.0) makes `ReadDefFileError`
-return 1, so every mismatch aborts, except that `Initial` stops reading at
-`NInitial` records. Both versions count every `fgets` line, so in C 1.4.0 a
+return 1 for short files. C 1.5.0 checks the count before writing each
+record of a bounded definition. [Upstream mVMC#191](https://github.com/issp-center-dev/mVMC/pull/191)
+also preserves the `Initial` prefix rule. C counts every `fgets` line, so a
 trailing blank line is fatal in `Trans`, `CoulombIntra`, `CoulombInter` and
-`LocSpin`, harmless in `Initial`, and irrelevant to the `fscanf` readers
-(`Hund`, `Exchange`, `PairHop`, `InterAll`). Rust uses one rule for every
-file:
+`LocSpin` in C 1.5.0, and harmless after the `Initial` prefix. Rust trims
+trailing whitespace-only lines before checking counts.
 
+* Record declarations must supply non-negative integers.
 * Trailing whitespace-only lines are not records. Every other line after the
-  five header lines is one record, as in C (an interior blank line is a
-  zero record, so it cannot hide a missing one).
+  five header lines is one record. An interior blank line or missing
+  required coefficient is malformed. The imaginary coefficient in
+  `Trans`, `Initial` and `InterAll` is optional.
 * Fewer records than declared (`NTransfer`, `NCoulombIntra`,
-  `NCoulombInter`, `NHund`, `NExchange`, `NPairHop/2`, `NInterAll`,
-  `NInitial`, `Nsite` for `LocSpin`, `Nsite^2` for the AP `Orbital` and
+  `NCoulombInter`, `NHund`, `NExchange`, the file's `NPairHop`,
+  `NInterAll`, `NCisAjs` for `OneBodyG`, `NInitial`, `Nsite` for
+  `LocSpin`, `Nsite^2` for the AP `Orbital` and
   `Nsite*(2*Nsite-1)` for `OrbitalGeneral`) is an error. Rust prints the C
   `Error: ... (Broken file or Not exist)` line, returns
   `UhfError::Definition` naming the file and both counts, and writes no output.
-* Excess `LocSpin` records are rejected. For other files extra records are dropped with a `Warning:` line, as C 1.4.0
-  does for `Initial`. C 1.3.0 writes past its heap arrays here, and C 1.4.0
-  aborts for the other files. The orbital readers stop at the expected count,
-  as in C.
+* Excess records in count-checked files are rejected before output. As
+  in C 1.5.0, `Initial` reads only its first `NInitial` records and
+  orbital maps stop at the expected map size, leaving any optimization
+  flags unread. Interaction and `OneBodyG` declarations of zero leave the
+  body unread.
+
+To reproduce the excess-record check with C 1.5.0, build the `UHF`
+target at revision `fbe4d1daeb152874e498d52a53259f3c6c0b290c`.
+The source SHA-256 of `src/ComplexUHF/readdef.c` is
+`a8c04c95f005889531d42eeebd7653382491382f3bd6e572191223aa1560307e`.
+The reproduction used GCC 13.3.0 in a serial Release build on Linux
+x86_64 with OpenBLAS 0.3.26 and one thread. Copy
+`tests/fixtures/complex_uhf/hubbard_chain_real/input` to a scratch
+directory and duplicate the last row in `trans.def`. Run
+`UHF namelist.def` there. C exits 1 and names `trans.def` and the
+declared count of 24. With a fresh copy and the last row of
+`greenone.def` duplicated, it exits 1 and names the count of 12.
+Duplicating the last `initial.def` row in a fresh copy continues to
+succeed. In the `uhf_interall_exchange` fixture, removing the imaginary
+column from all `InterAll` rows also succeeds. The listed coefficients
+are real and the omitted values are all zero. Replacing the count in
+`greenone.def` with `-1` or a nonnumeric value in the original Hubbard
+chain makes C exit 1 before calculation.
 
 ## Verification
 
