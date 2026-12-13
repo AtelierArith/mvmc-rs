@@ -1351,6 +1351,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         }
     }
     timer.start(2);
+    let mut warned_no_active_cg = false;
     for step in 0..n_steps {
         // C OutputTime(step) precedes the sample; Counter still holds the
         // previous step's reduced statistics (step 0 prints the title row).
@@ -1501,8 +1502,14 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         let before_sr = (reducer.reduction_size() > 1).then(|| data.clone());
         let mut direct_sr_info = None;
         let sr_result = if data.modpara.nsrcg != 0 {
-            crate::sr::cg::stochastic_opt_cg_with_reducer(data, state, run_files.as_mut(), reducer)
-                .map_err(|e| e.to_string())
+            crate::sr::cg::stochastic_opt_cg_step(
+                data,
+                state,
+                run_files.as_mut(),
+                reducer,
+                &mut warned_no_active_cg,
+            )
+            .map_err(|e| e.to_string())
         } else if all_complex {
             Ok(crate::sr::stochastic_opt_complex_with_sr_info_timed(
                 data,
