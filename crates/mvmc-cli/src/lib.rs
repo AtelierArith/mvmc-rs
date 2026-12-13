@@ -729,6 +729,9 @@ pub fn run_cli() {
     let output_root = mpi_context.is_none_or(|context| context.is_root());
     #[cfg(not(feature = "mpi"))]
     let output_root = true;
+    if output_root && mvmc_core::validation::uses_fsz_rbm_extension(data) {
+        eprintln!("warning: FSZ + RBM is a Rust extension. C mVMC 1.5.0 rejects this combination.");
+    }
     // readdef.c:936-956: rank 0 prints the SR-CG remarks (DiagScale, RescaleSmat).
     if output_root {
         for remark in &data.modpara.sr_cg_remarks {

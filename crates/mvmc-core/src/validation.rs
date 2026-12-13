@@ -412,6 +412,12 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     Ok(())
 }
 
+/// C 1.5.0 readdef.c rejects this combination. Rust applies the RBM weight
+/// to complex general-orbital states under the extension from #403.
+pub fn uses_fsz_rbm_extension(data: &ExpertModeData) -> bool {
+    data.i_flg_orbital_general != 0 && has_rbm(data)
+}
+
 fn has_rbm(data: &ExpertModeData) -> bool {
     data.has_rbm_terms()
         || data.rbm_section_sizes().iter().any(|&n| n != 0)
