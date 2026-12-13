@@ -43,6 +43,9 @@ impl ComplexFszCpu {
         let (ns, ne, nq, nproj, np) = (model.ns, model.ne, model.nq, model.nproj, model.np);
         let mut data = model.data.clone();
         mvmc_core::unpack_parameters(&mut data, &complex(parameters)).unwrap();
+        if model.nopt > 0 {
+            mvmc_core::qp::update_qp_weight_for(&mut data);
+        }
         let mut state = VmcOptimizationState::zeros(ns, ne, nproj, np, nq, 1, true, true);
         if data.backflow.is_none() {
             state.validate_declared_mode(&data).unwrap();
@@ -203,6 +206,15 @@ impl ComplexReference for ComplexFszCpu {
                 &spn,
                 &self.data,
                 &self.state,
+            );
+        }
+        if !self.data.opt_trans.is_empty() {
+            let start = 2 * (1 + self.np - self.data.opt_trans.len());
+            mvmc_core::observables::opt_trans_diff(
+                &mut o[start..],
+                ip,
+                &self.data,
+                &self.state.slater_matrix.pf_m,
             );
         }
         Evaluation {

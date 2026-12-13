@@ -1358,6 +1358,7 @@ impl State {
                     p(&s.occ)?,
                     Arg::I(i32::from(m.fsz)),
                     self.sample_weight_args(exec)?[0],
+                    if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
                 ],
             )?;
             let terms = m.energies.len() / 2;
@@ -1607,6 +1608,9 @@ impl State {
                         Arg::I(i32::from(m.shift)),
                         p(&self.resident.error)?,
                         i(m.data.slater_offset()),
+                        p(&s.weights)?,
+                        if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
+                        i(m.nq),
                     ],
                 )?;
             } else {

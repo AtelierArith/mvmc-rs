@@ -96,7 +96,8 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const int* columns, const int* xyz, const double* coeff, const rcx* inv, const rcx* pf,
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
-    const int* cfg, const int* occ, int fsz, const double* sample_weights) {
+    const int* cfg, const int* occ, int fsz, const double* sample_weights,
+    const rcx* opt_trans_fix) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
@@ -115,7 +116,13 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     return;
   }
   rcx sum = rc(0.0, 0.0);
-  if (bf_data) {
+  if (opt_trans_fix && p == np - 1) {
+    // C calculateOptTransDiff: differentiate the only sector weight.
+    if (!lane) {
+      for (int q = 0; q < nq; ++q)
+        sum = rc_add(sum, rc_mul(opt_trans_fix[q], pf[(size_t)w * nq + q]));
+    }
+  } else if (bf_data) {
     const ResidentBackflow bf{bf_data, bf_params, ns, fsz != 0};
     const int* e = cfg + (size_t)w * n;
     const int* o = occ + (size_t)w * 2 * ns;
@@ -332,8 +339,10 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
 // Jastrow part from the real parts; Slater is scaled by D_AmpMax / max|z|
 // (cabs). The real projection parts refresh the sampler copy.
 extern "C" __global__ void opt_gauge_c(double* params, double* projection, int np, int ng,
-    int nj, int nproj, int shift, const int* error, int slater_offset) {
+    int nj, int nproj, int shift, const int* error, int slater_offset,
+    rcx* weights, const rcx* opt_trans_fix, int nq) {
   if (threadIdx.x || blockIdx.x || *error) return;
+  const int slater_end = opt_trans_fix ? np - 1 : np;
   const int gj = ng + nj;
   if (shift) {
     double average = 0;
@@ -342,16 +351,23 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
     for (int p = 0; p < gj; ++p) params[2 * p] = __dsub_rn(params[2 * p], average);
   }
   double largest = 0;
-  for (int p = slater_offset; p < np; ++p) {
+  for (int p = slater_offset; p < slater_end; ++p) {
     const double a = hypot(params[2 * p], params[2 * p + 1]);
     if (a > largest) largest = a;
   }
   if (largest > 0) {
     const double ratio = 4.0 / largest;
-    for (int p = slater_offset; p < np; ++p) {
+    for (int p = slater_offset; p < slater_end; ++p) {
       params[2 * p] = __dmul_rn(params[2 * p], ratio);
       params[2 * p + 1] = __dmul_rn(params[2 * p + 1], ratio);
     }
+  }
+  if (opt_trans_fix) {
+    // C SyncModifiedParameter normalizes OptTrans independently of Slater.
+    rcx* opt = reinterpret_cast<rcx*>(params) + slater_end;
+    const double amplitude = hypot(opt->re, opt->im);
+    if (amplitude > 0.0) *opt = rc_scale(*opt, 1.0 / amplitude);
+    for (int q = 0; q < nq; ++q) weights[q] = rc_mul(*opt, opt_trans_fix[q]);
   }
   for (int p = 0; p < nproj; ++p) projection[p] = params[2 * p];
 }

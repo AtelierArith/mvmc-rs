@@ -400,16 +400,22 @@ impl Model {
         }
         // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
         // (complex FSZ follows the complex-mode families below). C FSZ has no
-        // RBM (vmccal_fsz.c); DH2/DH4 and OptTrans have no resident FSZ
-        // kernels. Checked before the parameter values.
+        // RBM (vmccal_fsz.c). DH2/DH4 are unavailable in resident FSZ.
+        // The C 1.5 single-sector FSZ BackFlow combination supplies OptTrans.
         let layout = data.projection_layout();
+        let nopt = data.count_opt_trans_parameters();
+        let backflow_opttrans =
+            fsz && data.backflow.is_some() && nopt == 1 && data.n_qp_opt_trans == 1;
+        if data.backflow.is_some() && nopt > 0 && !backflow_opttrans {
+            return Err("resident BackFlow OptTrans requires FSZ and a single sector".into());
+        }
         if data.backflow.is_some() && layout.n_dh2 + layout.n_dh4 > 0 {
             return Err("resident BackFlow does not support DH2/DH4 projections".into());
         }
         if fsz
             && (data.has_rbm_terms()
                 || data.count_rbm_parameters() > 0
-                || data.count_opt_trans_parameters() > 0
+                || (nopt > 0 && !backflow_opttrans)
                 || layout.n_dh2 + layout.n_dh4 > 0)
         {
             return Err(
@@ -455,7 +461,6 @@ impl Model {
         }
         // C setmemory.c: OptTrans = Para + NProj + NRBM + NSlater, one weight
         // per sector of NQPFull = NQPFix * NQPOptTrans (readdef.c:984-1017).
-        let nopt = data.count_opt_trans_parameters();
         let slater_end = np - nopt.min(np);
         if nopt > 0
             && (data.n_qp_opt_trans.max(1) as usize != nopt
@@ -529,7 +534,7 @@ impl Model {
         let (rbm, nneuron) = rbm_tables(&data)?;
         // Complex mode supports Gutzwiller/Jastrow projections and normal
         // orbitals (#678). These families have no complex resident kernels yet.
-        if complex && (nrbm > 0 || nopt > 0 || n2 + n4 > 0 || nlocal > 0) {
+        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans) || n2 + n4 > 0 || nlocal > 0) {
             return Err(
                 "resident GPU complex mode does not support RBM, OptTrans, DH2/DH4 or local spins"
                     .into(),
@@ -577,12 +582,23 @@ impl Model {
             if weights.qp_fix_weight.len() * nopt != nq {
                 return Err("QP weight geometry mismatch".into());
             }
-            weights
-                .qp_fix_weight
-                .iter()
-                .copied()
-                .map(real)
-                .collect::<Result<Vec<_>, _>>()?
+            if backflow_opttrans {
+                if !weights.qp_fix_weight.iter().copied().all(finite) {
+                    return Err("nonfinite GPU fixed QP weight".into());
+                }
+                weights
+                    .qp_fix_weight
+                    .iter()
+                    .flat_map(|x| [x.re, if input_complex { x.im } else { 0.0 }])
+                    .collect()
+            } else {
+                weights
+                    .qp_fix_weight
+                    .iter()
+                    .copied()
+                    .map(real)
+                    .collect::<Result<Vec<_>, _>>()?
+            }
         } else {
             vec![]
         };
