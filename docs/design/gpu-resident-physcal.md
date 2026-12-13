@@ -90,6 +90,9 @@ The optional `--green-windows` flag creates `green_one_windows.dat`,
 `green_two_windows.dat` and `green_two_ex_windows.dat`, with header and rows
 `window operator real imaginary`; operator indices are zero-based within each
 parsed list. Without the flag these three history files are not created.
+
+When the Expert input declares nonempty `Twist` operators, resident PhysCal uses the shared [Lattice validation](https://github.com/AtelierArith/mvmc-rs/issues/848). The device evaluates each walker’s phase from its site-spin occupations in definition order and accumulates the complex means across windows. `PhysCalResult::twist` returns these means. The CLI writes `twist.dat` with real, imaginary, magnitude and phase (radians) in Twist index order. Real and complex wavefunctions can both yield complex Twist values. Twist shares the final PhysCal download.
+
 `sampling.txt` records the resolved seed, walker/window counts, warmup and
 interval in proposals, RNG, history flag and second-moment convention.
 These documented GPU layouts differ from the CPU runner's full C-format

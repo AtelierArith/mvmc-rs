@@ -103,3 +103,43 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
     }
   }
 }
+
+// One block owns each Twist value. Input rows keep the C definition's order,
+// and the walker and window reductions follow the other PhysCal observables.
+extern "C" __global__ void physcal_twist(double* means, const int* occupations,
+    const int* indices, const double* phases, int slots, int walkers, int* error) {
+  const int row=blockIdx.x, tid=threadIdx.x;
+  __shared__ int status;
+  if (!tid) status=*error;
+  __syncthreads();
+  if (status) return;
+
+  __shared__ double real_partial[8], imag_partial[8];
+  double real=0.0, imag=0.0;
+  for (int w=tid; w<walkers; w+=blockDim.x) {
+    const int* occupied=occupations+(size_t)w*slots;
+    const size_t start=(size_t)row*slots;
+    double turns=0.0;
+    for (int k=0; k<slots; ++k) turns+=phases[start+k]*occupied[indices[start+k]];
+    double sine, cosine;
+    sincos(6.2831853071795864769*turns, &sine, &cosine);
+    if (!isfinite(sine) || !isfinite(cosine)) atomicCAS(error,0,RESIDENT_ENERGY);
+    real+=cosine;
+    imag+=sine;
+  }
+  real=physcal_warp_sum(real);
+  imag=physcal_warp_sum(imag);
+  if (tid%32==0) {
+    real_partial[tid/32]=real;
+    imag_partial[tid/32]=imag;
+  }
+  __syncthreads();
+  if (tid<32) {
+    real=physcal_warp_sum(tid<8?real_partial[tid]:0.0);
+    imag=physcal_warp_sum(tid<8?imag_partial[tid]:0.0);
+    if (!tid) {
+      means[2*(size_t)row]+=real/(double)walkers;
+      means[2*(size_t)row+1]+=imag/(double)walkers;
+    }
+  }
+}

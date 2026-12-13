@@ -225,6 +225,9 @@ impl Model {
         } else {
             mvmc_core::validation::validate_para_opt(&data)?;
         }
+        if let Some(warning) = data.twist_lattice_warning() {
+            eprintln!("{warning}");
+        }
         // Preserve C's antiperiodic flag: translated_site gates QPTransSgn
         // on NMPTrans < 0. Only the plane count uses its magnitude below.
         data.modpara

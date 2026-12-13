@@ -974,6 +974,10 @@ pub struct ExpertModeData {
     pub transfer_terms: Vec<TransferTerm>,
     /// Independent operator for the first stabilized Lanczos step.
     pub ls_transfer_terms: Vec<TransferTerm>,
+    /// Optional lattice coordinate table.
+    pub lattice: Option<crate::LatticeDefinition>,
+    /// Twist operators in index order, each with rows in file order.
+    pub twist: Vec<Vec<crate::TwistTerm>>,
     /// Ordered CACA terms of the independent Lanczos operator.
     pub ls_inter_all_terms: Vec<InterAllTerm>,
     /// On-site Coulomb terms.
@@ -1150,6 +1154,8 @@ impl Default for ExpertModeData {
             input_errors: Default::default(),
             transfer_terms: Default::default(),
             ls_transfer_terms: Vec::new(),
+            lattice: None,
+            twist: Vec::new(),
             ls_inter_all_terms: Vec::new(),
             coulomb_intra_terms: Default::default(),
             coulomb_inter_terms: Default::default(),
@@ -1221,6 +1227,14 @@ impl Default for ExpertModeData {
 }
 
 impl ExpertModeData {
+    /// Compatibility warning when a Twist lattice uses a bounding box with a different size from the site table.
+    pub fn twist_lattice_warning(&self) -> Option<String> {
+        let lattice = self.lattice.as_ref().filter(|_| !self.twist.is_empty())?;
+        let sites: i128 = lattice.dimensions.into_iter().map(i128::from).product();
+        (sites != i128::from(self.modpara.nsite)).then(|| {
+            format!("warning: lattice dimensions Nx*Ny*Nz*Norb = {sites} do not match Nsite = {}. The run will continue.", self.modpara.nsite)
+        })
+    }
     /// An explicit, even empty, H-prime file selects the independent estimator.
     pub fn independent_lanczos(&self) -> bool {
         !self.ls_transfer_terms.is_empty()
