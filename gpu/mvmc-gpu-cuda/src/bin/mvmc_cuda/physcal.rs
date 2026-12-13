@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
-green_one.dat, green_two.dat, green_two_ex.dat, optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
+green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
+optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -54,8 +55,11 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
             std::slice::from_ref(&result.energy_second_moment),
         ),
         ("green_one.dat", result.green_one.as_slice()),
+        ("green_one_imag.dat", result.green_one_imag.as_slice()),
         ("green_two.dat", result.green_two.as_slice()),
+        ("green_two_imag.dat", result.green_two_imag.as_slice()),
         ("green_two_ex.dat", result.green_two_ex.as_slice()),
+        ("green_two_ex_imag.dat", result.green_two_ex_imag.as_slice()),
     ] {
         let mut file = BufWriter::new(File::create(output.join(name))?);
         for v in values {
@@ -140,13 +144,13 @@ mod tests {
             energy_imag: 0.,
             energy_second_moment: 2.5,
             green_one: vec![0.3],
-            green_two: vec![],
-            green_n_body: vec![],
-            green_n_body_imag: vec![],
-            green_two_ex: vec![],
-            green_one_imag: vec![0.],
-            green_two_imag: vec![],
-            green_two_ex_imag: vec![],
+            green_two: vec![0.25],
+            green_n_body: vec![0.75],
+            green_n_body_imag: vec![0.125],
+            green_two_ex: vec![-0.5],
+            green_one_imag: vec![0.25],
+            green_two_imag: vec![-0.75],
+            green_two_ex_imag: vec![-0.125],
             seed: 79,
             walkers: 8,
             nsamples: 2,
@@ -168,6 +172,7 @@ mod tests {
             twist: vec![num_complex::Complex64::new(0., 0.25)],
         };
         write_result(&output, &result).unwrap();
+        check_green_means(&output, &result);
         let twist: Vec<f64> = fs::read_to_string(output.join("twist.dat"))
             .unwrap()
             .split_whitespace()
@@ -201,27 +206,86 @@ mod tests {
         result.green_windows = Some(vec![
             GreenWindow {
                 green_one: vec![0.2],
-                green_one_imag: vec![0.05],
-                ..Default::default()
+                green_one_imag: vec![0.125],
+                green_two: vec![0.125],
+                green_two_imag: vec![-0.5],
+                green_two_ex: vec![-0.25],
+                green_two_ex_imag: vec![-0.25],
+                green_n_body: vec![0.5],
+                green_n_body_imag: vec![0.],
             },
             GreenWindow {
                 green_one: vec![0.4],
-                green_one_imag: vec![-0.05],
-                ..Default::default()
+                green_one_imag: vec![0.375],
+                green_two: vec![0.375],
+                green_two_imag: vec![-1.0],
+                green_two_ex: vec![-0.75],
+                green_two_ex_imag: vec![0.],
+                green_n_body: vec![1.0],
+                green_n_body_imag: vec![0.25],
             },
         ]);
         write_result(&output, &result).unwrap();
-        let text = fs::read_to_string(output.join("green_one_windows.dat")).unwrap();
-        let rows: Vec<Vec<f64>> = text
-            .lines()
-            .skip(1)
-            .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
-            .collect();
-        assert_eq!(rows, [vec![0., 0., 0.2, 0.05], vec![1., 0., 0.4, -0.05]]);
+        check_green_means(&output, &result);
+        for (name, re, im) in [
+            (
+                "green_one_windows.dat",
+                &result.green_one,
+                &result.green_one_imag,
+            ),
+            (
+                "green_two_windows.dat",
+                &result.green_two,
+                &result.green_two_imag,
+            ),
+            (
+                "green_two_ex_windows.dat",
+                &result.green_two_ex,
+                &result.green_two_ex_imag,
+            ),
+            (
+                "green_n_body_windows.dat",
+                &result.green_n_body,
+                &result.green_n_body_imag,
+            ),
+        ] {
+            let text = fs::read_to_string(output.join(name)).unwrap();
+            let rows: Vec<Vec<f64>> = text
+                .lines()
+                .skip(1)
+                .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0][..2], [0., 0.]);
+            assert_eq!(rows[1][..2], [1., 0.]);
+            assert!((0.5 * (rows[0][2] + rows[1][2]) - re[0]).abs() <= f64::EPSILON);
+            assert!((0.5 * (rows[0][3] + rows[1][3]) - im[0]).abs() <= f64::EPSILON);
+        }
         assert!(fs::read_to_string(output.join("sampling.txt"))
             .unwrap()
             .contains("warmup 128\ninterval 16\nseed 79"));
         assert!(write_result(&output, &result).is_err());
         fs::remove_dir_all(output).unwrap();
+    }
+
+    fn check_green_means(output: &Path, result: &PhysCalResult) {
+        for (name, expected) in [
+            ("green_one.dat", &result.green_one),
+            ("green_one_imag.dat", &result.green_one_imag),
+            ("green_two.dat", &result.green_two),
+            ("green_two_imag.dat", &result.green_two_imag),
+            ("green_two_ex.dat", &result.green_two_ex),
+            ("green_two_ex_imag.dat", &result.green_two_ex_imag),
+        ] {
+            let expected = format!("{:.17e}\n", expected[0]);
+            assert_eq!(fs::read_to_string(output.join(name)).unwrap(), expected);
+        }
+        assert_eq!(
+            fs::read_to_string(output.join("green_n_body.dat")).unwrap(),
+            format!(
+                "{:.17e} {:.17e}\n",
+                result.green_n_body[0], result.green_n_body_imag[0]
+            )
+        );
     }
 }

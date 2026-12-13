@@ -87,7 +87,10 @@ CUDA_VISIBLE_DEVICES=0 gpu/mvmc-gpu-cuda/target/release/mvmc-cuda \
 
 This uses the sampling lengths and seed from the input. `new-output` must not
 exist. `energy.dat`, `green_one.dat`, `green_two.dat` and `green_two_ex.dat`
-contain one FP64 mean per line in the parsed order above. `energy_imag.dat` and
+contain one real FP64 mean per line in the parsed order above.
+`green_one_imag.dat`, `green_two_imag.dat` and `green_two_ex_imag.dat` contain
+the corresponding imaginary means in the same order, including when window
+export is disabled. `energy_imag.dat` and
 `energy_second_moment.dat` contain the overall imaginary energy and second moment.
 `energy_windows.dat` has a header followed by
 `window energy_real energy_imag energy_second_moment` (zero-based window indices).
