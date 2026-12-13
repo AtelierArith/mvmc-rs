@@ -111,6 +111,16 @@ Notable C input rules that are kept:
 * `PairHop` records are stored twice (`(i,j)` and `(j,i)`); orbital maps are
   `OrbitalIdx[2N][2N]` with antisymmetric signs; parallel indices are
   `NOrbitalAP + 2*idx + spin`.
+* Each AP, parallel or General orbital index in a definition row is
+  zero-based and must fall within that file's declared coefficient
+  count, before the parallel spin and block offsets are applied
+  (#831). With C 1.5.0 `UHF`, the `ring_ap_parallel` fixture accepts
+  AP indices 0–5 and parallel indices 0–4, and the
+  `ring_general_mixed` fixture accepts General indices 0–32. Changing
+  the index on the first map row in any of these files to `-1` or to
+  the corresponding count makes C exit 1. Unlisted entries in a
+  partial map remain absent.
+  [C 1.5.0 orbital reader](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/ComplexUHF/readdef.c#L782-L882)
 * All fixed-keyword definition files named in the namelist must exist and
   have at least five header lines, even when UHF does not use them.
 
