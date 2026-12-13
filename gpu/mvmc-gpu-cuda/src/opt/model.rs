@@ -85,6 +85,8 @@ pub(super) struct Model {
     /// FSZ local-spin-flip probability of C getUpdateType (`vmcmake.c`):
     /// 0.5 for NExUpdatePath=2 with 2Sz=-1, 0.25 for NExUpdatePath=3.
     pub flip: f64,
+    /// 0 for the ordinary tape, 1 for explicit weights, 2 with pair spin flips enabled.
+    pub weighted_moves: i32,
 }
 
 /// Device optimization flags (0/1) and the C SetFlagShift predicates.
@@ -319,9 +321,6 @@ impl Model {
         seed: u64,
         derivatives: bool,
     ) -> Result<Self, String> {
-        if data.update_weights.is_some() {
-            return Err("resident GPU does not support InUpdateWeight".into());
-        }
         if data.modpara.grand_canonical {
             return Err("resident GPU does not support grand canonical sampling".into());
         }
@@ -353,7 +352,7 @@ impl Model {
         // probabilities of one tape uniform: path 1 exchange or hop; path 2
         // exchange, or for FSZ with 2Sz=-1 exchange or local spin flip; path 3
         // (KondoGC) hop 1/2, exchange 1/4, local spin flip 1/4.
-        let (exchange, flip) = match (data.modpara.nex_update_path, fsz, spin_free) {
+        let (mut exchange, mut flip) = match (data.modpara.nex_update_path, fsz, spin_free) {
             (0 | 4 | 5 | 6, _, _) => (0.0, 0.0),
             (1, _, _) => (0.5, 0.0),
             (2, true, true) => (0.5, 0.5),
@@ -365,6 +364,22 @@ impl Model {
         mvmc_core::sampling::init_loc_spn(&mut loc, &data);
         let localspins: Vec<i32> = loc.iter().map(|&x| x as i32).collect();
         let nlocal = localspins.iter().filter(|&&x| x == 1).count();
+        let weighted_moves =
+            if let Some([exchange_weight, flip_weight, pair_weight]) = data.update_weights {
+                mvmc_expert_parsers::validate_update_weights(&data)?;
+                if flip_weight > 0.0 && nlocal == 0 {
+                    return Err("resident GPU LocalSpinFlip weight requires a local spin".into());
+                }
+                exchange = exchange_weight;
+                flip = flip_weight.min(1.0 - exchange_weight);
+                if pair_weight > 0.0 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
         // Julia initial_gpu_state (`cuda_initial_sampling.jl:87`).
         if nlocal > 2 * ne || 2 * ne > 2 * ns - nlocal {
             return Err("infeasible local-spin filling".into());
@@ -926,6 +941,7 @@ impl Model {
             nup,
             spin_free,
             flip,
+            weighted_moves,
         })
     }
 }

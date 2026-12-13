@@ -42,7 +42,7 @@ fn initialize(
     (state, measurement)
 }
 
-fn upload_saved_samples(backend: &mut CudaEngine, state: &State, samples: &[i32]) {
+pub(super) fn upload_saved_samples(backend: &mut CudaEngine, state: &State, samples: &[i32]) {
     let sampler = &state.resident.sampler;
     let walkers = sampler.geom.walkers;
     assert_eq!(samples.len(), walkers * sampler.geom.n);
@@ -270,7 +270,7 @@ fn c_saved_samples(reference: &Path) -> Vec<i32> {
         .collect()
 }
 
-fn assert_c_measurement(
+pub(super) fn assert_c_measurement(
     backend: &mut CudaEngine,
     state: &State,
     measurement: &Measurement,

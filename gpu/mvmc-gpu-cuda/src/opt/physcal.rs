@@ -30,6 +30,8 @@ mod tests;
 #[cfg(test)]
 mod twist_tests;
 #[cfg(test)]
+mod weighted_tests;
+#[cfg(test)]
 mod window_tests;
 
 pub(crate) const PHYS_SOURCE: &str = concat!(

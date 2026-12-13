@@ -235,3 +235,23 @@ the combined projection change. Measurements apply the complete operator
 before checking whether the final occupation remains all pairs and holes.
 Both additional paths support the real normal-orbital, no-local-spin runners.
 They reserve `Nsite² + 6` (path 5) or `Nsite² + 4` (path 6) words per move.
+
+## Explicit path-2 update weights
+
+Resident Opt and PhysCal accept C 1.5.0 `InUpdateWeight` for path 2. The
+sampler uses the normalized Exchange, LocalSpinFlip and PairSpinFlip
+cumulative thresholds in that order. Every proposed step reserves five
+XORWOW words, including the selector in word 3 and the acceptance uniform
+in word 4 (zero-based), even when one weight is nonzero. Exchange uses the
+existing resident exchange proposal. A weighted local flip ranks word 0
+among occupied local slots. A pair flip uses word 0 for its first slot
+and ranks word 2 among the remaining slots, rejecting opposite-spin pairs.
+These fixed-width packets implement the C move selection with resident
+XORWOW streams.
+
+Local flips require real spin-free general orbitals with local spins. Pair
+flips further require exactly one local spin and one electron per site,
+with no conduction electrons. Both spins flip at their own sites. Charge
+projection is unchanged and the spin Jastrow ratio sees both flips.
+Complex resident models still require the existing no-local-spin scope, so
+their explicit distribution is exchange-only.

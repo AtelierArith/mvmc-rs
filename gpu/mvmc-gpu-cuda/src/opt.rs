@@ -533,6 +533,7 @@ impl State {
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
         resident.set_moves(backend, &model.localspins, model.exchange)?;
         resident.set_fsz(model.fsz, model.spin_free, model.flip)?;
+        resident.weighted_moves = model.weighted_moves;
         if model.projected_path != 0 {
             resident.set_projected_hops(backend, model.projected_path)?;
         }
