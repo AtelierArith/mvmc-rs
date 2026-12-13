@@ -123,6 +123,7 @@ pub struct ResidentInterval {
     pub(crate) localspins: Option<DeviceBuffer>,
     /// Julia GPU exchange probability (tape word 3).
     pub(crate) exchange_fraction: f64,
+    projected_tape: Option<ProjectedTape>,
     /// Doublon-holon neighbor tables (DH2 `[n2][nsite][2]`, then DH4
     /// `[n4][nsite][4]`); `None` without DH factors (#665).
     pub(crate) dh: Option<DeviceBuffer>,
@@ -149,6 +150,12 @@ pub(crate) struct ResidentRbm {
     pub weights: DeviceBuffer,
     pub theta: DeviceBuffer,
     pub nneuron: usize,
+}
+
+struct ProjectedTape {
+    buffer: DeviceBuffer,
+    words_per_move: usize,
+    hops_per_chunk: usize,
 }
 
 /// Validate the `resident_rbm.cuh` table layout before any device allocation
@@ -247,6 +254,7 @@ impl ResidentInterval {
                 valid,
                 localspins: None,
                 exchange_fraction: 0.0,
+                projected_tape: None,
                 dh: None,
                 dh_tables: (0, 0),
                 rbm: None,
@@ -257,6 +265,48 @@ impl ResidentInterval {
             })
         })
         .map_err(|e| e.to_string())
+    }
+
+    /// Reserve a full C 1.5.0 path-4 draw packet for each walker and hop.
+    pub(crate) fn set_projected_hops<B: Engine + ?Sized>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), String> {
+        let g = self.sampler.geom;
+        // Slot, spin, up to nsite^2+2 destination draws, and Metropolis.
+        let words_per_move = g
+            .nsite
+            .checked_mul(g.nsite)
+            .and_then(|n| n.checked_add(5))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or("projected GPU tape width overflow")?;
+        let bytes_per_hop = g
+            .walkers
+            .checked_mul(words_per_move)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("projected GPU tape size overflow")?;
+        // Reuse at most 64 MiB of resident tape, or enough for one ensemble
+        // hop if it needs more. Generation and consumption share a stream.
+        let hops_per_chunk = self
+            .sampler
+            .total_hops
+            .max(1)
+            .min((64 * 1024 * 1024 / bytes_per_hop).max(1));
+        let bytes = if self.sampler.total_hops == 0 {
+            1
+        } else {
+            bytes_per_hop * hops_per_chunk
+        };
+        let buffer = with_raw_exec(backend, "mvmc.resident.projected_tape", |exec| {
+            exec.alloc_bytes(bytes)
+        })
+        .map_err(|e| e.to_string())?;
+        self.projected_tape = Some(ProjectedTape {
+            buffer,
+            words_per_move,
+            hops_per_chunk,
+        });
+        Ok(())
     }
 
     /// Select the Julia GPU proposal mix: local-spin sites (`1` entries of
@@ -434,36 +484,49 @@ impl ResidentInterval {
     /// transfer of random words, rebuild decisions or intermediate configurations.
     pub fn advance<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
         with_raw_exec(backend, "mvmc.resident.advance", |exec| {
-            let words = self.sampler.geom.walkers * self.sampler.total_hops * 5;
-            self.rng.fill_u32(exec, &mut self.sampler.tape, words)?;
-            self.enqueue(exec)
+            self.enqueue_random(exec, self.sampler.total_hops)
         })
         .map_err(|e| e.to_string())
     }
 
-    /// Explicit supplied-tape seam for independent Julia parity checks. Does not
+    /// Explicit supplied-tape seam for independent reference checks. Does not
     /// advance this object's RNG. Use `advance` to avoid the upload.
     pub fn advance_with_tape<B: Engine + ?Sized>(
         &mut self,
         backend: &mut B,
         tape: &[u32],
     ) -> Result<(), String> {
-        let words = self.sampler.geom.walkers * self.sampler.total_hops * 5;
+        let (tape_buffer, width) = self.tape();
+        let hops = self.sampler.total_hops;
+        let words_per_hop = self.sampler.geom.walkers * width;
+        let words = words_per_hop
+            .checked_mul(hops)
+            .ok_or("supplied tape size overflow")?;
         if tape.len() != words {
             return Err(format!("expected {words} tape words, got {}", tape.len()));
         }
         with_raw_exec(backend, "mvmc.resident.shared_tape", |exec| {
-            // SAFETY: exact tape size checked above.
-            unsafe {
-                exec.upload(exec.ptr(&self.sampler.tape)?, tape)?;
+            if hops == 0 {
+                return self.enqueue_hops(exec, 0);
             }
-            self.enqueue(exec)
+            let capacity = self
+                .projected_tape
+                .as_ref()
+                .map_or(hops, |t| t.hops_per_chunk);
+            for (chunk, words) in tape.chunks(words_per_hop * capacity).enumerate() {
+                // SAFETY: each chunk fits within the allocated tape.
+                unsafe { exec.upload(exec.ptr(tape_buffer)?, words)? };
+                self.enqueue_hops_chunk(exec, words.len() / words_per_hop, chunk == 0)?;
+            }
+            Ok(())
         })
         .map_err(|e| e.to_string())
     }
 
-    fn enqueue(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<()> {
-        self.enqueue_hops(exec, self.sampler.total_hops)
+    fn tape(&self) -> (&DeviceBuffer, usize) {
+        self.projected_tape
+            .as_ref()
+            .map_or((&self.sampler.tape, 5), |t| (&t.buffer, t.words_per_move))
     }
 
     pub(crate) fn enqueue_random(
@@ -472,15 +535,39 @@ impl ResidentInterval {
         hops: usize,
     ) -> tenferro_tensor::Result<()> {
         assert!(hops <= self.sampler.total_hops);
-        self.rng.fill_u32(
-            exec,
-            &mut self.sampler.tape,
-            self.sampler.geom.walkers * hops * 5,
-        )?;
-        self.enqueue_hops(exec, hops)
+        let Some(projected) = &self.projected_tape else {
+            self.rng.fill_u32(
+                exec,
+                &mut self.sampler.tape,
+                self.sampler.geom.walkers * hops * 5,
+            )?;
+            return self.enqueue_hops(exec, hops);
+        };
+        if hops == 0 {
+            return self.enqueue_hops(exec, 0);
+        }
+        let capacity = projected.hops_per_chunk;
+        let words_per_hop = self.sampler.geom.walkers * projected.words_per_move;
+        for first in (0..hops).step_by(capacity) {
+            let chunk = capacity.min(hops - first);
+            let projected = self.projected_tape.as_mut().unwrap();
+            self.rng
+                .fill_u32(exec, &mut projected.buffer, chunk * words_per_hop)?;
+            self.enqueue_hops_chunk(exec, chunk, first == 0)?;
+        }
+        Ok(())
     }
 
     fn enqueue_hops(&self, exec: &RawExec<'_, '_>, hops: usize) -> tenferro_tensor::Result<()> {
+        self.enqueue_hops_chunk(exec, hops, true)
+    }
+
+    fn enqueue_hops_chunk(
+        &self,
+        exec: &RawExec<'_, '_>,
+        hops: usize,
+        reset_accepts: bool,
+    ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
         let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
@@ -498,7 +585,9 @@ impl ResidentInterval {
         // through all launches; one stream orders every producer and consumer.
         unsafe {
             exec.zero_bytes(exec.ptr(&s.hop_off)?, g.walkers * 4)?;
-            exec.zero_bytes(exec.ptr(&self.total_accepts)?, g.walkers * 4)?;
+            if reset_accepts {
+                exec.zero_bytes(exec.ptr(&self.total_accepts)?, g.walkers * 4)?;
+            }
             for _ in 0..rounds {
                 exec.launch(
                     module.function("interval_resident_hop")?,
@@ -517,7 +606,7 @@ impl ResidentInterval {
                         p(&s.gutz)?,
                         p(&s.jast)?,
                         p(&s.params)?,
-                        p(&s.tape)?,
+                        p(self.tape().0)?,
                         i(hops),
                         p(&s.hop_off)?,
                         i(g.n),
@@ -550,6 +639,9 @@ impl ResidentInterval {
                         Arg::I(i32::from(self.fsz)),
                         Arg::I(i32::from(self.spin_free)),
                         Arg::D(self.flip_fraction),
+                        self.projected_tape
+                            .as_ref()
+                            .map_or(Arg::I(0), |t| i(t.words_per_move)),
                     ])
                     .collect::<Vec<_>>(),
                 )?;

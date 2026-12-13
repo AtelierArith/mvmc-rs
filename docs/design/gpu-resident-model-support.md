@@ -65,7 +65,7 @@ the host, with no device context or allocation. The order is:
    (Opt) or `validate_phys_cal` (PhysCal), at `model.rs:61-68`.
 2. The PhysCal Lanczos check, at `model.rs:63-66`.
 3. A single resident-scope predicate in `prepare_input`. It returns
-   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals),
+   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4 with real normal orbitals),
    serial execution, and general orbitals for 2Sz != 0"`. Complex Opt with
    `NSRCG≠0` is rejected next (#678), then FSZ Opt with `NSRCG≠0` (#714).
    The shared validator already rejects an odd `2Sz`, and the parser resets
@@ -206,3 +206,20 @@ update path must keep the validity mask, send invalid walkers to the
 fallbacks or the in-kernel refactor, and state with a test how it propagates
 the status. The zero-pivot and status semantics that milestone 1 depends on
 are now fixed.
+
+## Projected t-J path 4
+
+Resident Opt and PhysCal support real normal orbitals with `NExUpdatePath=4`,
+`NLocalSpin=0`, and `0 < Ncond < Nsite`. The initialization draws one set
+of distinct sites for both spin labels. Proposals use C mVMC 1.5.0's destination
+retry cap, and measurement projects after the complete operator. A two-body
+term can exchange an occupied pair of sites as long as its final occupation
+has no doublon. PhysCal requires `NLanczosMode=0`.
+
+The ensemble's XORWOW generator reserves `Nsite² + 5` words per walker and
+proposal, organized by word, walker and proposal. A packet holds the slot
+and spin, the destination attempts and the Metropolis word immediately
+following a valid destination. An exhausted proposal uses no Metropolis
+word. Unused packet words are skipped when moving to the next proposal.
+The device reuses the tape in chunks when an interval's tape exceeds 64 MiB.
+See the [C path-4 fixtures](../../tests/fixtures/projected_update_809/README.md).

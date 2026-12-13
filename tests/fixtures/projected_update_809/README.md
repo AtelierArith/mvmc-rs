@@ -70,3 +70,31 @@ ddf676b3789e45364eca85697db9c22d6b34da053a75d082b6bd100d44cb435e  src/mVMC/lsloc
 dc875fc4bd571512891636459ae97b24bc0b7d19cd9cf112d37f6eb2c7e8abe7  src/mVMC/lslocgrn_real.c
 13d6c20d98613d6d6ee9177e06cfa759fa3013b437d5090b668ce5b2ad6f81e6  src/mVMC/readdef.c
 ```
+
+### Resident CUDA path-4 packets
+
+`path4_packets.txt` records the C candidate's word count, source site,
+destination site, spin and rejection flag, followed by each supplied
+packet. The initial configuration is the first C-saved pair `[1, 3]`.
+The cases cover retries on both occupied sites, a hole drawn on the
+unconditionally rejected final attempt, a hole on the last admissible
+attempt and a down-spin hop. A valid proposal has a zero Metropolis word
+immediately after its candidate words. The CUDA test also uses the full C
+sample batch above to compare measured energy and Green functions.
+
+With the same v1.5.0 checkout, extract and compile the candidate routine
+without changing its body:
+
+```sh
+scratch=$(mktemp -d)
+awk '/^void makeCandidate_spin_hopping\(/ { copying=1 }
+     copying { print }
+     copying && /^}/ { exit }' /tmp/c150/src/mVMC/vmcmake.c > "$scratch/candidate.inc"
+sha256sum "$scratch/candidate.inc"
+gcc -std=c11 -Wall -Wextra -Werror -I "$scratch" \
+  c_toolbox/projected_hop_823.c -o "$scratch/probe"
+"$scratch/probe" > tests/fixtures/projected_update_809/path4_packets.txt
+```
+
+The extracted candidate routine has SHA-256
+`28a152d67cc6a2f0f9c083ec6117b1038c44e534b372490f84c87213c3c8fcb5`.

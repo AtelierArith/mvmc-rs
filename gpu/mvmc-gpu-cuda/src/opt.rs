@@ -473,6 +473,9 @@ impl State {
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
         resident.set_moves(backend, &model.localspins, model.exchange)?;
         resident.set_fsz(model.fsz, model.spin_free, model.flip)?;
+        if model.projected_hops {
+            resident.set_projected_hops(backend)?;
+        }
         resident.set_doublon_holon(backend, &model.dh, model.n2, model.n4)?;
         resident.set_rbm(
             backend,
@@ -757,6 +760,7 @@ impl State {
                             i(w),
                             i(m.nup),
                             Arg::I(i32::from(m.fsz)),
+                            Arg::I(i32::from(m.projected_hops)),
                         ],
                     )?;
                     self.counts(exec, &module)?;
@@ -957,7 +961,10 @@ impl State {
                 ]
                 .into_iter()
                 .chain(self.resident.rbm_args(exec)?)
-                .chain([Arg::I(i32::from(m.fsz))])
+                .chain([
+                    Arg::I(i32::from(m.fsz)),
+                    Arg::I(i32::from(m.projected_hops)),
+                ])
                 .collect::<Vec<_>>(),
             )
         }
@@ -1056,7 +1063,10 @@ impl State {
                 ]
                 .into_iter()
                 .chain(self.resident.rbm_args(exec)?)
-                .chain([Arg::I(i32::from(m.fsz))])
+                .chain([
+                    Arg::I(i32::from(m.fsz)),
+                    Arg::I(i32::from(m.projected_hops)),
+                ])
                 .collect::<Vec<_>>(),
             )?;
         }

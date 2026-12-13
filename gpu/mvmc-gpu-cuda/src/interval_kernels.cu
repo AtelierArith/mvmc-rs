@@ -303,7 +303,23 @@ __device__ inline double interval_proj_delta(const int* occ, int nsite, int ngut
 // exchange partner's `pfrom`/`pto`) are rs = site + spin*nsite positions.
 struct ResidentMove {
   int valid, msa, exchange, partner, from, to, pfrom, pto;
+  int acceptance_word;
 };
+
+// C 1.5.0 makeCandidate_spin_hopping. The final destination draw after
+// nsite^2+1 failed attempts always rejects and consumes no Metropolis word.
+__device__ inline ResidentMove resident_projected_propose(const unsigned int* t,
+    const int* ele, const int* occ, int ne, int nsite, int words) {
+  const int spin = (int)(t[1] >> 31);
+  const int slot = (int)(t[0] % (unsigned)ne) + spin * ne;
+  const int from = ele[slot] + spin * nsite;
+  for (int word = 2; word < words - 2; ++word) {
+    const int site = (int)(t[word] % (unsigned)nsite);
+    if (!occ[site] && !occ[site + nsite])
+      return ResidentMove{1, slot, 0, -1, from, site + spin * nsite, 0, 0, word + 1};
+  }
+  return ResidentMove{0, slot, 0, -1, from, 0, 0, 0, 0};
+}
 
 __device__ inline ResidentMove resident_propose(const unsigned int* t, const int* ele_w,
                                                 const int* occ_w, const int* loc, int n, int ne,
@@ -399,7 +415,7 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
     pfrom = rj + (1 - spin) * nsite;
     pto = ri + (1 - spin) * nsite;
   }
-  return ResidentMove{valid, msa, exchange, partner, from, to, pfrom, pto};
+  return ResidentMove{valid, msa, exchange, partner, from, to, pfrom, pto, 4};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -420,7 +436,7 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
 //
 // Shared memory: aligned n ints, nqp+1 doubles, reusable ratio/update scratch, 8 ints.
 // ---------------------------------------------------------------------------------------------
-template <bool resident = false>
+template <bool resident = false, bool allow_projected = false>
 __device__ __forceinline__ void interval_hop_impl(
     int* ele, int* occ, double* inv, double* pf, int* aw, double* logip,
     const double* slater, const double* weights, const int* gutz, const int* jast,
@@ -430,7 +446,8 @@ __device__ __forceinline__ void interval_hop_impl(
     int* valid = nullptr, double* fac = nullptr, double* work = nullptr, int* error = nullptr,
     const int* loc = nullptr, const int* dh = nullptr, int n2dh = 0, int n4dh = 0,
     const int* rbm = nullptr, const double* rbmw = nullptr, double* theta = nullptr,
-    int nneuron = 0, int fsz = 0, int spin_free = 0, double flip_fraction = 0.0) {
+    int nneuron = 0, int fsz = 0, int spin_free = 0, double flip_fraction = 0.0,
+    int projected_words = 0) {
   extern __shared__ char smem_raw[];
   int* rs = reinterpret_cast<int*>(smem_raw);
   double* sh = reinterpret_cast<double*>(rs + ((n + 1) & ~1));
@@ -464,9 +481,11 @@ __device__ __forceinline__ void interval_hop_impl(
   double* alternate = queue ? flush+(size_t)w*nqp*n*n : nullptr;
   int* sites = mvw+8;
   int pending = 0;
-  // Julia tape layout [word][walker][step]: 5*(walker + walkers*step) + word.
-  const unsigned int* tape_w = tape + (size_t)w * 5;
-  const size_t tape_stride = 5 * (size_t)gridDim.x;
+  // Both tapes are word-fastest, then walker and step.
+  const bool projected = allow_projected && projected_words != 0;
+  const int tape_width = projected ? projected_words : 5;
+  const unsigned int* tape_w = tape + (size_t)w * tape_width;
+  const size_t tape_stride = (size_t)tape_width * gridDim.x;
 
   // Per-plane recovery (#573) on the resident path: a walker with an invalid
   // plane proposes with full Pfaffians and refactors in this kernel on every
@@ -483,7 +502,7 @@ __device__ __forceinline__ void interval_hop_impl(
   // Slater row needs no spin offset (split = n); normal walkers keep the
   // spin-major slot layout (split = ne).
   const int split = fsz ? n : ne;
-  __shared__ int s_rank, s_exchange, s_partner, s_from, s_to, s_pfrom, s_pto;
+  __shared__ int s_rank, s_exchange, s_partner, s_from, s_to, s_pfrom, s_pto, s_acceptance_word;
   if (tid == 0) {
     int all = 1;
     if (recover) for (int q = 0; q < nqp; ++q) all &= valid_w[q] != 0;
@@ -501,8 +520,10 @@ __device__ __forceinline__ void interval_hop_impl(
   for (int hop = start; hop < total_hops; ++hop) {
     const unsigned int* t = tape_w + (size_t)hop * tape_stride;
     if (tid == 0) {
-      const ResidentMove m = resident_propose(t, ele_w, occ_w, loc, n, ne, nsite, exchange_p,
-                                              flip_fraction, fsz, spin_free);
+      const ResidentMove m = projected
+          ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, projected_words)
+          : resident_propose(t, ele_w, occ_w, loc, n, ne, nsite, exchange_p,
+                             flip_fraction, fsz, spin_free);
       const int valid = m.valid, msa = m.msa, exchange = m.exchange, partner = m.partner;
       const int from = m.from, to = m.to, pfrom = m.pfrom, pto = m.pto;
       s_exchange = exchange;
@@ -511,6 +532,7 @@ __device__ __forceinline__ void interval_hop_impl(
       s_to = to;
       s_pfrom = pfrom;
       s_pto = pto;
+      if (projected) s_acceptance_word = m.acceptance_word;
       mvw[0] = valid;
       mvw[1] = msa;
     }
@@ -645,7 +667,7 @@ __device__ __forceinline__ void interval_hop_impl(
           : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta)
           + rbm_delta;
       const double logratio = 2.0 * (proj + log_new - log_old);
-      const double u = (double)t[4] / 4294967296.0;
+      const double u = (double)t[projected ? s_acceptance_word : 4] / 4294967296.0;
       // Keep log-space decisions for finite overlaps (including u == 0 and
       // extreme ratios), but never publish an overflowed weighted sum (#564).
       const int accept = isfinite(ip_new) && ip_new != 0.0 && log(u) < logratio;
