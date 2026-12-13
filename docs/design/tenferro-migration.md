@@ -1,5 +1,7 @@
 # tenferro migration (v0.8 to v0.13)
 
+The [C 1.5.0 audit](c-1.5-audit.md) lists the CPU and resident CUDA operations that reach public tenferro APIs and the measured exceptions.
+
 The root and standalone CUDA workspaces use the caller-owned tenferro Engine API. The root workspace compiles the tenferro CPU kernels for the dtypes it uses and remains independent of CUDA. The benchmark and CUDA workspaces maintain separate lockfiles; the locks are authoritative for each dependency graph.
 
 ## Production SR (issue #775)
