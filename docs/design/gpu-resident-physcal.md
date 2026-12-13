@@ -30,6 +30,11 @@ retain their parsed order. Fixed parameters are loaded before `In*.def` overlays
 so explicit overlays take precedence as in C PhysCal. This input rule is retained
 even though Julia GPU currently loads those files in the opposite order.
 
+
+## BackFlow reweighting
+
+For eligible normal-orbital BackFlow inputs with `reweight=1`, resident Opt and PhysCal refactor the sampled configurations in CUDA scratch. The estimator uses the log overlap from sampling as the denominator and the fresh overlap for measurement. The refactor leaves the sampling Pfaffians, inverse tables, and XORWOW state available for the next interval. Direct SR combines the weighted derivative and energy rows on the captured stream. PhysCal normalizes the full output by its total sample weight and normalizes each optional window by that window’s weight. This uses the C 1.5.0 estimator within the resident GPU sampler contract.
+
 ## Windows and second moments (#729)
 
 One window contains one configuration from each of W walkers, after `interval`

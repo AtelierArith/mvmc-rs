@@ -24,6 +24,8 @@ mod projected_tests;
 #[cfg(test)]
 mod rbm_tests;
 #[cfg(test)]
+mod reweight_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod twist_tests;
@@ -273,6 +275,7 @@ struct Measurement {
     twist: Option<TwistBuffers>,
     twist_offset: usize,
     output_len: usize,
+    energy_stride: usize,
     window_greens: bool,
 }
 
@@ -294,8 +297,9 @@ impl Measurement {
         if rows > i32::MAX as usize {
             return Err("GPU PhysCal output capacity exceeded".into());
         }
-        // One allocation/download: overall means, then three energy fields
-        // per window, then optional window Green means. No per-window host I/O.
+        // The packed result holds aggregate numerators, window records and Twist.
+        // A weighted window stores its total weight after the energy fields.
+        let energy_stride = 3 + usize::from(state.buffers.reweight.is_some());
         let window_width = if window_greens { (rows - 1) * lanes } else { 0 };
         let twist_count = state.model.data.twist.len();
         if twist_count > i32::MAX as usize {
@@ -303,7 +307,7 @@ impl Measurement {
         }
         let twist_offset = state
             .steps
-            .checked_mul(3 + window_width)
+            .checked_mul(energy_stride + window_width)
             .and_then(|n| n.checked_add(rows * lanes))
             .ok_or("GPU PhysCal window capacity exceeded")?;
         let output_len = twist_offset
@@ -343,6 +347,7 @@ impl Measurement {
                 twist,
                 twist_offset,
                 output_len,
+                energy_stride,
                 window_greens,
             })
         })
@@ -363,7 +368,8 @@ impl Measurement {
         if !state.model.complex && state.model.nj != state.model.ncharge {
             state.rebuild_all(exec, &module)?;
         }
-        state.counts(exec, &module)?;
+        state.prepare_observation(exec, &module)?;
+        let [sample_weights, sample_total] = state.sample_weight_args(exec)?;
         let b = &state.buffers;
         let w = state.resident.sampler.geom.walkers;
         let terms = self.operators.terms();
@@ -371,9 +377,10 @@ impl Measurement {
         let rows = self.operators.rows();
         let lanes = state.model.lanes();
         let base = exec.ptr(&self.means)?;
-        let energy_out = base + ((rows * lanes + 3 * window) * 8) as u64;
+        let energy_out = base + ((rows * lanes + self.energy_stride * window) * 8) as u64;
         let green_out = if self.window_greens && rows > 1 {
-            base + ((rows * lanes + 3 * state.steps + window * (rows - 1) * lanes) * 8) as u64
+            base + ((rows * lanes + self.energy_stride * state.steps + window * (rows - 1) * lanes)
+                * 8) as u64
         } else {
             0
         };
@@ -405,6 +412,8 @@ impl Measurement {
                     p(&state.resident.error)?,
                     Arg::P(energy_out),
                     Arg::P(green_out),
+                    sample_weights,
+                    sample_total,
                 ],
             )?;
             if let Some(twist) = &self.twist {
@@ -475,31 +484,36 @@ impl Measurement {
                 .map(|pair| Complex64::new(pair[0], pair[1]) / state.steps as f64)
                 .collect();
             let (means, windows) = ordinary.split_at_mut(mean_len);
+            let energy_len = self.energy_stride * state.steps;
+            let rows = windows[..energy_len].chunks_exact(self.energy_stride);
+            let weighted = state.buffers.reweight.is_some();
+            let total_weight = if weighted {
+                rows.clone().map(|row| row[3]).sum::<f64>()
+            } else {
+                state.steps as f64
+            };
             for mean in means.iter_mut() {
-                *mean /= state.steps as f64;
+                *mean /= total_weight;
             }
             let greens = GreenWindow::from_flat(&means[lanes..], &self.operators, lanes);
-            let energy_windows: Vec<_> = windows[..3 * state.steps]
-                .as_chunks::<3>()
-                .0
-                .iter()
+            let energy_windows: Vec<_> = rows
+                .clone()
                 .map(|v| EnergyWindow {
                     energy: v[0],
                     energy_imag: v[1],
                     energy_second_moment: v[2],
                 })
                 .collect();
-            let energy_second_moment = energy_windows
-                .iter()
-                .map(|v| v.energy_second_moment)
+            let energy_second_moment = rows
+                .map(|row| if weighted { row[2] * row[3] } else { row[2] })
                 .sum::<f64>()
-                / state.steps as f64;
+                / total_weight;
             let green_windows = self.window_greens.then(|| {
                 let width = (self.operators.rows() - 1) * lanes;
                 if width == 0 {
                     vec![GreenWindow::default(); state.steps]
                 } else {
-                    windows[3 * state.steps..]
+                    windows[energy_len..]
                         .chunks_exact(width)
                         .map(|v| GreenWindow::from_flat(v, &self.operators, lanes))
                         .collect()

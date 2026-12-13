@@ -531,17 +531,21 @@ extern "C" __global__ void opt_energy(double* energies,const double* values,
 }
 
 extern "C" __global__ void opt_means(double* mean,const double* O,const double* energy,
-    int np,int batch) {
+    int np,int batch,const double* weights,const double* total) {
   int p=blockIdx.x,tid=threadIdx.x;
   __shared__ double partial[8];
   double sum=0;
-  for(int w=tid;w<batch;w+=blockDim.x) sum+=p==np?energy[w]:O[w*np+p];
+  for(int w=tid;w<batch;w+=blockDim.x) {
+    if (weights && weights[w]==0.0) continue;
+    double value=p==np?energy[w]:O[w*np+p];
+    sum+=weights?weights[w]*value:value;
+  }
   sum=opt_warp_sum(sum);
   if(tid%32==0) partial[tid/32]=sum;
   __syncthreads();
   if(tid<32) {
     sum=opt_warp_sum(tid<8?partial[tid]:0.0);
-    if(!tid) mean[p]=sum/(double)batch;
+    if(!tid) mean[p]=sum/(total?*total:(double)batch);
   }
 }
 
@@ -549,14 +553,14 @@ extern "C" __global__ void opt_means(double* mean,const double* O,const double* 
 // An FMA here invents nonzero variance for one sample: the stored Gram product
 // has rounded, while the fused mean product has not. Share the same rounding
 // between pruning and the solver matrix, including exactly zero covariance.
-__device__ double opt_covariance(double gram,double mi,double mj,int batch) {
-  return __dsub_rn(gram/(double)batch,__dmul_rn(mi,mj));
+__device__ double opt_covariance(double gram,double mi,double mj,double total) {
+  return __dsub_rn(gram/total,__dmul_rn(mi,mj));
 }
 
 extern "C" __global__ void opt_variance(double* variance,const double* gram,
-    const double* mean,int np,int batch) {
+    const double* mean,int np,int batch,const double* total) {
   int p=blockIdx.x*blockDim.x+threadIdx.x;
-  if(p<np) variance[p]=opt_covariance(gram[p*np+p],mean[p],mean[p],batch);
+  if(p<np) variance[p]=opt_covariance(gram[p*np+p],mean[p],mean[p],total?*total:(double)batch);
 }
 
 extern "C" __global__ void opt_cutoff(double* cutoff,const double* variance,
@@ -569,14 +573,15 @@ extern "C" __global__ void opt_cutoff(double* cutoff,const double* variance,
 
 extern "C" __global__ void opt_system(double* gram,double* rhs,const double* ho,
     const double* mean,const double* variance,const double* cutoff,const int* flags,
-    int np,int batch,double delta,double dt) {
+    int np,int batch,double delta,double dt,const double* total) {
   int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=np) return;
+  const double divisor=total?*total:(double)batch;
   bool active=flags[i] && variance[i]>*cutoff;
-  rhs[i]=active?-2*dt*__dsub_rn(ho[i]/(double)batch,__dmul_rn(mean[np],mean[i])):0;
+  rhs[i]=active?-2*dt*__dsub_rn(ho[i]/divisor,__dmul_rn(mean[np],mean[i])):0;
   for(int j=0;j<np;++j) {
     bool other=flags[j] && variance[j]>*cutoff;
-    double s=opt_covariance(gram[j*np+i],mean[i],mean[j],batch);
+    double s=opt_covariance(gram[j*np+i],mean[i],mean[j],divisor);
     gram[j*np+i]=active&&other?(i==j?s*(1+delta):s):(i==j?1.0:0.0);
   }
 }

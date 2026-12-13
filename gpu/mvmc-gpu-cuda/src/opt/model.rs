@@ -473,11 +473,11 @@ impl Model {
         }
         if let Some(bf) = &data.backflow {
             if data.modpara.nsp_gauss_leg != 1
-                || data.modpara.reweight != 0
+                || (fsz && data.modpara.reweight == 1)
                 || bf.ranges.len() != ns
             {
                 return Err(
-                    "resident BackFlow requires one spin-quadrature point and reweight=0".into(),
+                    "resident BackFlow requires one spin-quadrature point and excludes FSZ reweighting".into(),
                 );
             }
             flags[2 * (nproj + nrbm) + 1] = 0;
