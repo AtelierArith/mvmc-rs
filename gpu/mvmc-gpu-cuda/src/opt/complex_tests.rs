@@ -278,7 +278,7 @@ pub(crate) fn replay(
                     &cpu.data,
                 );
             }
-            let proj = if exchange {
+            let proj = if exchange && model.nj == model.ncharge {
                 0.0
             } else {
                 log_proj_ratio(&proposed, &counts, &cpu.data)
@@ -902,4 +902,13 @@ fn resident_opt_complex_repeats_twenty_steps() {
             first.energies[0], first.energies[19]
         );
     }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_matches_cpu_with_supplied_tape() {
+    let name = "hubbard_complex_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| {
+        assert_opt_stages_input(name, path, 8);
+    });
 }

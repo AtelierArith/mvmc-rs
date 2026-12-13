@@ -295,7 +295,11 @@ pub(crate) fn replay(
                 num[pfrom] = 0;
                 num[pto] = 1;
                 make_proj_cnt(&mut proposed, &num, cpu.data());
-                assert_eq!(proposed, counts, "an exchange changes no counter");
+                if model.nj == model.ncharge {
+                    assert_eq!(proposed, counts, "an exchange changes no charge counter");
+                }
+            } else if model.nj != model.ncharge {
+                make_proj_cnt(&mut proposed, &num, cpu.data());
             } else {
                 // C UpdateProjCnt_fsz: spin-agnostic post-move totals, and no
                 // change for an on-site flip (ri == rj).
@@ -309,7 +313,7 @@ pub(crate) fn replay(
                     cpu.data(),
                 );
             }
-            let proj = if exchange {
+            let proj = if exchange && model.nj == model.ncharge {
                 0.0
             } else {
                 log_proj_ratio(&proposed, &counts, cpu.data())
@@ -500,10 +504,14 @@ fn stage_config(steps: usize) -> OptConfig {
 }
 
 fn assert_opt_stages(name: &str, steps_per_site: usize) {
-    let probe = Model::prepare(&input(name), &stage_config(1)).unwrap();
+    assert_opt_stages_input(name, steps_per_site, &input(name));
+}
+
+fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::Path) {
+    let probe = Model::prepare(path, &stage_config(1)).unwrap();
     let steps = steps_per_site * probe.ns;
     let config = stage_config(steps);
-    let model = Model::prepare(&input(name), &config).unwrap();
+    let model = Model::prepare(path, &config).unwrap();
     assert!(model.fsz);
     let walkers = 8;
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
@@ -763,4 +771,13 @@ fn resident_opt_fsz_repeats_twenty_steps() {
             first.energies[0], first.energies[19]
         );
     }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_matches_cpu_with_supplied_tape() {
+    let name = "hubbard_fsz_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| {
+        assert_opt_stages_input(name, 8, path);
+    });
 }

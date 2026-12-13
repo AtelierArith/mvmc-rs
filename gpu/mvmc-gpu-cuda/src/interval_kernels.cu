@@ -297,6 +297,32 @@ __device__ inline double interval_proj_delta(const int* occ, int nsite, int ngut
   return delta;
 }
 
+// Post-move magnetizations. An exchange doubles the change at each
+// endpoint. An on-site spin flip combines both changes on the same site.
+__device__ inline double interval_spin_delta(const int* occ, int ns, int ng, const int* jast,
+    const double* params, int from, int to, bool exchange) {
+  if (jast[0] != -2) return 0.0;
+  int a=from%ns, b=to%ns;
+  int da=(from<ns ? -1 : 1)*(exchange ? 2 : 1);
+  int db=(to<ns ? 1 : -1)*(exchange ? 2 : 1);
+  double result=0.0;
+  if (a==b) { da+=db; db=0; }
+  else {
+    int p=jast[max(a,b)+ns*min(a,b)];
+    int x=occ[a]-occ[a+ns], y=occ[b]-occ[b+ns];
+    if(p>=0) result+=params[ng+p]*(x*y-(x-da)*(y-db));
+  }
+  for(int k=0;k<ns;++k) {
+    if(k==a || k==b) continue;
+    int m=occ[k]-occ[k+ns];
+    if(!m) continue;
+    int i=jast[max(a,k)+ns*min(a,k)], j=jast[max(b,k)+ns*min(b,k)];
+    if(i>=0) result+=params[ng+i]*da*m;
+    if(j>=0) result+=params[ng+j]*db*m;
+  }
+  return result;
+}
+
 // One proposal of the five-word tape (see the header): the normal Julia GPU
 // contract, or the FSZ extension (#714). Thread 0 only; reads the walker's
 // configuration and occupancy and changes nothing. `from`/`to` (and the
@@ -665,7 +691,7 @@ __device__ __forceinline__ void interval_hop_impl(
       // an on-site FSZ spin flip (C UpdateProjCnt_fsz returns for ri == rj).
       const double proj = (exchange || ri == rj ? 0.0
           : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta)
-          + rbm_delta;
+          + rbm_delta + (resident ? interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange) : 0.0);
       const double logratio = 2.0 * (proj + log_new - log_old);
       const double u = (double)t[projected ? s_acceptance_word : 4] / 4294967296.0;
       // Keep log-space decisions for finite overlaps (including u == 0 and

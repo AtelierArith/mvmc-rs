@@ -175,7 +175,7 @@ fn resident_backflow_reweight_preserves_physcal_rng() {
             let result = measurement.result(backend, &state)?;
             let snapshot = state.resident.snapshot(backend)?;
             let next = with_raw_exec(backend, "reweight.next_tape", |exec| {
-                let tape = exec.alloc_bytes(16 * 4)?;
+                let mut tape = exec.alloc_bytes(16 * 4)?;
                 state.resident.rng.fill_u32(exec, &mut tape, 16)?;
                 download::<u32>(exec, &tape, 16)
             })

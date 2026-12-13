@@ -241,10 +241,14 @@ fn stage_config(steps: usize) -> OptConfig {
 }
 
 fn assert_opt_stages(name: &str, steps_per_site: usize) {
-    let probe = Model::prepare(&input(name), &stage_config(1)).unwrap();
+    assert_opt_stages_input(name, steps_per_site, &input(name));
+}
+
+fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::Path) {
+    let probe = Model::prepare(path, &stage_config(1)).unwrap();
     let steps = steps_per_site * probe.ns;
     let config = stage_config(steps);
-    let model = Model::prepare(&input(name), &config).unwrap();
+    let model = Model::prepare(path, &config).unwrap();
     assert!(model.fsz && model.complex);
     assert!(model.weights.iter().skip(1).step_by(2).any(|&x| x != 0.0));
     let walkers = 8;
@@ -466,4 +470,13 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
             first.energies[0], first.energies[19]
         );
     }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_matches_cpu_with_supplied_tape() {
+    let name = "hubbard_fsz_complex_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| {
+        assert_opt_stages_input(name, 8, path);
+    });
 }

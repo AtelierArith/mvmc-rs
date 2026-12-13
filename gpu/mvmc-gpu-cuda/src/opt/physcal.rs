@@ -362,6 +362,12 @@ impl Measurement {
     ) -> tenferro_tensor::Result<()> {
         debug_assert!(window < state.steps);
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        // On the real SpinJastrow trajectory, immediate rank updates can
+        // accumulate enough error to corrupt small Green ratios (#851).
+        // Refactor the sampled positions in place without host communication.
+        if !state.model.complex && state.model.nj != state.model.ncharge {
+            state.rebuild_all(exec, &module)?;
+        }
         state.prepare_observation(exec, &module)?;
         let [sample_weights, sample_total] = state.sample_weight_args(exec)?;
         let b = &state.buffers;

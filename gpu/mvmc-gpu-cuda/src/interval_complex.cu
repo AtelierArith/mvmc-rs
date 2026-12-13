@@ -219,11 +219,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       rcx ip_new = rc(0.0, 0.0);
       for (int q = 0; q < nqp; ++q) ip_new = rc_add(ip_new, rc_mul(weights[q], pfnew[q]));
       const double log_new = log(rc_abs(ip_new) + 1e-100);
-      // An exchange or an on-site FSZ spin flip keeps every counter.
-      const double proj =
-          exchange || ri == rj
+      // Exchanges and spin flips can change magnetization at fixed charge.
+      const double proj = interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange) +
+          (exchange || ri == rj
               ? 0.0
-              : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj);
+              : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj));
       const double logratio = 2.0 * (proj + log_new - log_old);
       const double u = (double)t[4] / 4294967296.0;
       int accept = rc_finite(ip_new) && !rc_zero(ip_new) && log(u) < logratio;
