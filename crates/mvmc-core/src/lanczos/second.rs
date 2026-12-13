@@ -25,20 +25,20 @@ impl From<&'static str> for SolveFailure {
     }
 }
 
-/// Row k of the binomial transform expands (H - shift)^k in powers of H.
+/// Row k of the column-major binomial transform expands (H - shift)^k in powers of H.
 fn transform(shift: f64) -> [f64; 16] {
     let mut t = [
-        1., 0., 0., 0., 1., 1., 0., 0., 1., 2., 1., 0., 1., 3., 3., 1.,
+        1., 1., 1., 1., 0., 1., 2., 3., 0., 0., 1., 3., 0., 0., 0., 1.,
     ];
     for k in 0..4 {
         for j in 0..=k {
-            t[4 * k + j] *= (-shift).powf((k - j) as f64);
+            t[k + 4 * j] *= (-shift).powf((k - j) as f64);
         }
     }
     t
 }
 
-/// Unnormalized sums over valid local samples. Every MPI rank uses the same
+/// Column-major unnormalized sums over valid local samples. Every MPI rank uses the same
 /// external shift, even ranks that contributed no valid samples.
 pub(crate) fn moments(samples: &[([C; 4], f64)], shift: f64, real: bool) -> Result<Moment, String> {
     if !shift.is_finite() {
@@ -50,7 +50,7 @@ pub(crate) fn moments(samples: &[([C; 4], f64)], shift: f64, real: bool) -> Resu
         let mut shifted = [C::ZERO; 4];
         for (k, z) in shifted.iter_mut().enumerate() {
             for j in 0..=k {
-                let c = t[k * 4 + j];
+                let c = t[k + 4 * j];
                 z.re = c.mul_add(powers[j].re, z.re);
                 if !real {
                     z.im = c.mul_add(powers[j].im, z.im);
@@ -70,8 +70,9 @@ pub(crate) fn moments(samples: &[([C; 4], f64)], shift: f64, real: bool) -> Resu
                 } else {
                     *weight * shifted[a].conj() * shifted[b]
                 };
-                sums[4 * a + b] += term;
-                if !sums[4 * a + b].is_finite() {
+                let sum = &mut sums[a + 4 * b];
+                *sum += term;
+                if !sum.is_finite() {
                     return Err(NONFINITE.into());
                 }
             }
@@ -106,12 +107,12 @@ fn hankel_residual(m: &Moment) -> f64 {
         let mut scale = f64::MIN_POSITIVE;
         for a in rows.clone() {
             let b = order - a;
-            let z = m[4 * a + b];
+            let z = m[a + 4 * b];
             scale = scale
                 .max((m[5 * a].norm() * m[5 * b].norm()).sqrt())
                 .max(z.norm());
             for c in rows.clone() {
-                maximum = maximum.max((z - m[4 * c + order - c]).norm());
+                maximum = maximum.max((z - m[c + 4 * (order - c)]).norm());
             }
         }
         residual = residual.max(maximum / scale);
@@ -121,35 +122,36 @@ fn hankel_residual(m: &Moment) -> f64 {
 
 fn shift_moment(t: &[f64; 16], m: &Moment) -> Moment {
     std::array::from_fn(|i| {
-        let (a, b) = (i / 4, i % 4);
+        let (a, b) = (i % 4, i / 4);
         let mut value = C::ZERO;
         for j in 0..4 {
             for k in 0..4 {
-                value += t[a * 4 + j] * m[j * 4 + k] * t[b * 4 + k];
+                value += t[a + 4 * j] * m[j + 4 * k] * t[b + 4 * k];
             }
         }
         value
     })
 }
 
-/// Row-major overlap, Hamiltonian and H² in the basis 1, H, H².
+/// Column-major overlap, Hamiltonian and H² in the basis 1, H, H².
 fn matrices(m: &Moment) -> [Matrix; 3] {
     let mut matrices = [[C::ZERO; 9]; 3];
     for a in 0..3 {
         for b in 0..3 {
-            let i = a * 4 + b;
-            matrices[0][a * 3 + b] = m[i];
-            matrices[1][a * 3 + b] = 0.5 * (m[i + 1] + m[i + 4]);
-            matrices[2][a * 3 + b] = m[i + 5];
+            let i = a + 4 * b;
+            let entry = a + 3 * b;
+            matrices[0][entry] = m[i];
+            matrices[1][entry] = 0.5 * (m[i + 4] + m[i + 1]);
+            matrices[2][entry] = m[i + 5];
         }
     }
     for matrix in &mut matrices {
         for a in 0..3 {
             matrix[4 * a].im = 0.;
             for b in a + 1..3 {
-                let z = 0.5 * (matrix[3 * a + b] + matrix[3 * b + a].conj());
-                matrix[3 * a + b] = z;
-                matrix[3 * b + a] = z.conj();
+                let z = 0.5 * (matrix[a + 3 * b] + matrix[b + 3 * a].conj());
+                matrix[a + 3 * b] = z;
+                matrix[b + 3 * a] = z.conj();
             }
         }
     }
@@ -162,9 +164,8 @@ fn lowest_eigenpair(
     epsilon: f64,
     real: bool,
 ) -> Result<(f64, Vector), i32> {
-    let transpose = |m: &Matrix| -> Matrix { std::array::from_fn(|i| m[3 * (i % 3) + i / 3]) };
-    let mut a = transpose(h);
-    let mut b = transpose(s);
+    let mut a = *h;
+    let mut b = *s;
     for i in 0..3 {
         b[4 * i] += epsilon;
     }
@@ -221,7 +222,7 @@ fn restore_basis(t: &[f64; 16], c: &Vector) -> Vector {
     std::array::from_fn(|j| {
         let mut z = C::ZERO;
         for a in j..3 {
-            z += t[4 * a + j] * c[a];
+            z += t[a + 4 * j] * c[a];
         }
         z
     })
@@ -231,7 +232,7 @@ fn quadratic(c: &Vector, m: &Matrix) -> C {
     let mut sum = C::ZERO;
     for a in 0..3 {
         for b in 0..3 {
-            sum += c[a].conj() * m[3 * a + b] * c[b];
+            sum += c[a].conj() * m[a + 3 * b] * c[b];
         }
     }
     sum
@@ -278,7 +279,7 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
     }
     let (projected, antihermitian) = project(m)?;
     let hankel = hankel_residual(&projected);
-    let shift = projected[1].re / projected[0].re;
+    let shift = projected[4].re / projected[0].re;
     if projected[0].re <= 0. || !projected[0].re.is_finite() || !shift.is_finite() {
         return Err(INVALID_M00.into());
     }
@@ -296,7 +297,7 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
     for a in 0..3 {
         for b in 0..3 {
             for m in [&mut s, &mut h] {
-                let z = &mut m[3 * a + b];
+                let z = &mut m[a + 3 * b];
                 *z = scale[a] * *z * scale[b];
                 if !z.is_finite() {
                     return Err(NONFINITE.into());
@@ -413,10 +414,12 @@ pub(crate) fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String,
         write!(table, " M{}{}_re M{}{}_im", i / 4, i % 4, i / 4, i % 4).unwrap();
     }
     table.push('\n');
-    for (i, z) in m.iter().enumerate() {
+    // C writes the rows in the order named in the header.
+    for i in 0..16 {
         if i != 0 {
             table.push(' ');
         }
+        let z = m[i / 4 + 4 * (i % 4)];
         write!(table, "{} {}", e18(z.re), e18(z.im)).unwrap();
     }
     table.push('\n');
@@ -459,9 +462,19 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let raw = values(&table);
-            let m = std::array::from_fn(|i| C::new(raw[2 * i], raw[2 * i + 1]));
-            let (actual, header) = output(&m, shift, kind == "real").unwrap();
-            assert_eq!(header.lines().next(), table.lines().next());
+            let m = std::array::from_fn(|i| {
+                let entry = 4 * (i % 4) + i / 4;
+                C::new(raw[2 * entry], raw[2 * entry + 1])
+            });
+            let (actual, serialized) = output(&m, shift, kind == "real").unwrap();
+            assert_eq!(serialized.lines().next(), table.lines().next());
+            for (i, (x, y)) in values(&serialized).into_iter().zip(raw).enumerate() {
+                // The recorded decimal data round-trip through binary64 parsing.
+                assert!(
+                    (x - y).abs() <= f64::EPSILON * y.abs(),
+                    "{kind} serialized moment column {i}: {x} vs {y}"
+                );
+            }
             assert_eq!(actual.lines().next(), reference.lines().next());
             let got = values(&actual);
             let want = values(&reference);
@@ -504,9 +517,9 @@ mod tests {
         let x = [C::ONE, C::new(1., 2.), C::new(-3., 0.5), C::new(2., -1.)];
         let m = moments(&[(x, 0.5)], 1., false).unwrap();
         // Shifted powers are 1, 2i, -4-3.5i, 13+3.5i.
-        assert!((m[6] - C::new(-3.5, 4.)).norm() < 1e-15);
-        assert!((m[9] - m[6].conj()).norm() < 1e-15);
-        assert!((m[3] - C::new(6.5, 1.75)).norm() < 1e-15);
+        assert!((m[9] - C::new(-3.5, 4.)).norm() < 1e-15);
+        assert!((m[6] - m[9].conj()).norm() < 1e-15);
+        assert!((m[12] - C::new(6.5, 1.75)).norm() < 1e-15);
     }
 
     #[test]

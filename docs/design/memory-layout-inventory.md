@@ -4,7 +4,8 @@ This is the inventory step of #754 ("Store every dense numeric array column-majo
 lists every buffer with a two-dimensional or higher meaning, its current memory layout and
 its consumers, so that the conversion steps of #754 have a checked-in starting point.
 
-- Snapshot: `main` at `d3806087` (2026-12-09).
+- Initial snapshot: `main` at `d3806087` (2026-12-09). The Lanczos entries
+  record the later conversion to column-major storage.
 - Method: static reading. A row's layout was decided from the indexing expression in the
   code, not from the comment next to it. Rows are keyed by path and type or function name,
   because line numbers go stale.
@@ -25,7 +26,6 @@ operation order of C mVMC, not a memory layout.
 |---|---|---|---|
 | `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` (`slater_elm`, `slater_elm_real`) | row-major `[QP][ri+si*Nsite][rj+sj*Nsite]`, index `(qp * n_site2 + row) * n_site2 + col` | `slater_update.rs` (`plane[rsi * n_site2 + rsj]`), `pfaffian.rs` (`calculate_m_all`: reads a row, writes `inv_m`), `sampling/updates.rs` (`slt_vec` rows). Wraps a column-major tenferro host tensor, so the row-major meaning is a newtype convention on top of column-major storage. Byte-identical to C's `sltE[rsi*Nsite2+rsj]`; kept row-major (finding 4). |
 | `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor` and as C's `InvM` (`invM_i = invM + msi*Nsize`); the two names differ by a transpose, which skew symmetry turns into a sign. Naming only; the `updates.rs` module doc says so (it used to describe a separate "no-pad row-major flat layout"). |
-| `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse `inv` and the small skew matrix `mat` | `inv` is an `InvMColMajor` plane window read with C's names `inv[msi * nsize + msj]` (naming only, as in the sampler); `mat[n2 * k + l]` is row-major as in C | `mat` is handed to column-major `DSKPFA`, which sees the transpose (C's own convention). |
 | `crates/mvmc-core/src/pfaffian.rs` | faer rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `Triangle::Upper` (C's upper triangle of the column-major plane); `pfapack::faer_pfaffian` presents the transposed view to faer, returns `Pf(A)` and writes `A^-T = -A^-1` | `crates/pfapack/src/faer_pfaffian.rs` (`Triangle::Upper => from_column_major_slice(..).transpose()`; replaced `InputLayout::RowMajor`). The input is the M plane built by `calculate_m_all` (C's `invM`), not the Slater table; the row-major view makes faer's strict lower triangle C's authoritative upper triangle (finding 4). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | row-major per translation: `[trans][msi * n_size + msj]` | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
 | `crates/mvmc-core/src/state.rs` | `DirectProjectionTables::jastrow` | row-major `n_site * n_site` (`jast[a * n_site + b]`) | real Transfer path. Symmetric, so the layout does not change values. |
@@ -58,6 +58,8 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 | `crates/mvmc-core/src/measurement_batch.rs`, `batched_pfaffian.rs` | per-sample CPU slots `[n*n + 1, NQP]`; Pfaffian/inverse planes `[n, n, planes]` | column-major, batch trailing |
 | `crates/mvmc-core/src/tenferro_measurement.rs` | tenferro measurement operands (`[terms, n_qp, n_size]`, `[4, sp_len]`, `[sp_len, n_size, n_size]`, `[b, s] x [s, m, n]`) | column-major |
 | `crates/mvmc-core/src/sr/tenferro.rs`, `sr/cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
+| `crates/mvmc-core/src/lanczos/second.rs` | 4×4 moment and basis transform, 3×3 overlap, Hamiltonian and H² | column-major through accumulation, reduction and LAPACK. The moment writer emits the C header's row order. |
+| `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse and small skew matrix | The inverse uses the existing `InvMColMajor` plane. The small matrix writes both triangles in the orientation C passes to `DSKPFA`, with an explicit sign for the authoritative upper triangle. |
 | `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
 | `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |
 | `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `pfaffian_batched.cu` | resident matrices and Pfaffian planes | column-major `A(r,c) = A[r + c*n]` |
@@ -77,12 +79,10 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 1. The walker buffers are already `[.., n_sample]` column-major. Step 3 of #754 therefore
    reduces to fixing the "row-major" wording in `sampling/driver.rs` and checking the
    measurement-batch boundary (`ele_idx [n, B]`), not to a data conversion.
-2. The row-major storage that reaches numeric kernels is concentrated in three places:
-   `SlaterElmFlat`, the C-named (`inv[msi * n_size + msj]`) indexing of `InvMColMajor`
-   planes in the sampler updates, and the Lanczos nodal inverse. The second is a naming
-   transpose over column-major bytes, not a separate buffer. (An earlier version of this
-   finding said the faer `InputLayout::RowMajor` path exists because of the first two; finding
-   4 corrects that.)
+2. Lanczos now stores the nodal skew matrix and second-step moments and pencil
+   directly in the column-major orientation used by the solvers. The nodal builder
+   writes the two triangle entries with explicit opposite signs. The second step
+   writes the C moment table in its existing row order.
 3. `sr_opt_oo` was filled with a transpose copy of the Gram, i.e. `conj(G)`, while C
    (`calculateOO_Store`, `ZGEMM('N', 'C', ...)`, and the per-sample `calculateOO`) and the
    Rust non-store path store `G`. Every consumer reads only the real part, so no result
@@ -101,7 +101,6 @@ These are not flat buffers; their outer index is the row. #754 converts them las
    (`Pf(-A) = (-1)^(n/2) Pf(A)`). `pfapack::faer_pfaffian` now names this the
    `Triangle::Upper` input mode and applies the Pfaffian sign itself, so `InputLayout::RowMajor`
    is gone; the transposed view and the bytes are unchanged.
-5. The remaining "row-major" inverse indexing (sampler updates, Lanczos nodal inverse) is C's
-   naming over the column-major `InvM` bytes and involves no copy, so it is documented, not
-   converted. With findings 1 and 4 this leaves no dense numeric buffer to convert for #754
-   other than the deliberate exceptions of section 4 and the row-major `SlaterElmFlat`.
+5. The sampler updates and Lanczos nodal inverse use C names for indices into
+   column-major `InvM` bytes. Both read the existing plane directly. UHF matrices
+   and the integer index tables remain conversion targets.
