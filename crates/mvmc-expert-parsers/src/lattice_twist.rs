@@ -12,8 +12,10 @@ pub struct LatticeDefinition {
 #[derive(Clone, Debug, PartialEq)]
 /// One site-spin row of a Twist operator.
 pub struct TwistTerm {
-    /// Index in the site-plus-spin occupation array.
-    pub occupation: usize,
+    /// Site index into the lattice coordinate table.
+    pub site: usize,
+    /// Spin block in the occupation array (0 or 1).
+    pub spin: usize,
     /// Phase weights for x, y, and z, measured in turns.
     pub phase: [f64; 3],
 }
@@ -117,7 +119,7 @@ pub(crate) fn parse_twist(text: &str, sites: usize) -> io::Result<Vec<Vec<TwistT
                 "duplicate Twist operator {operator}, site {site}, spin {spin}"
             )));
         }
-        operators[operator].push(TwistTerm { occupation, phase });
+        operators[operator].push(TwistTerm { site, spin, phase });
     }
     Ok(operators)
 }
@@ -149,9 +151,9 @@ mod tests {
         let rows = "1 0 1 0 0.5 0\n0 0 0 0.25 0 0\n1 0 0 0 -0.5 0\n0 0 1 0.75 0 0\n";
         let result = parse_twist(&format!("{header}{rows}"), 1).unwrap();
         assert_eq!(result[0][0].phase, [0.25, 0.0, 0.0]);
-        assert_eq!(result[0][1].occupation, 1);
-        assert_eq!(result[1][0].occupation, 1);
-        assert_eq!(result[1][1].occupation, 0);
+        assert_eq!(result[0][1].spin, 1);
+        assert_eq!(result[1][0].spin, 1);
+        assert_eq!(result[1][1].spin, 0);
         for invalid in [
             rows.replacen("0 0 1 0.75", "0 0 0 0.75", 1),
             rows.replacen("0 0 1 0.75", "0 0 2 0.75", 1),

@@ -3973,10 +3973,11 @@ pub(crate) fn accumulate_twist(
     for (value, operator) in values.iter_mut().zip(&data.twist) {
         let mut turns = 0.0;
         for term in operator {
-            let [x, y, z, _] = lattice.coordinates[term.occupation % lattice.coordinates.len()];
+            let [x, y, z, _] = lattice.coordinates[term.site];
             let [wx, wy, wz] = term.phase;
             let phase = (f64::from(x) * wx + f64::from(y) * wy) + f64::from(z) * wz;
-            turns += phase * occupations[term.occupation] as f64;
+            let occupation = term.site + term.spin * lattice.coordinates.len();
+            turns += phase * occupations[occupation] as f64;
         }
         *value += sample_weight * Complex64::from_polar(1.0, std::f64::consts::TAU * turns);
     }

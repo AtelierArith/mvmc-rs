@@ -2867,7 +2867,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         .map(|factors| context.n_body(factors, None))
                         .collect();
                     let phys = state.phys_quantities.as_mut().expect("checked above");
+                    timer.start(54);
                     crate::observables::accumulate_twist(&mut phys.phys_twist, data, &ele_num, w);
+                    timer.stop(54);
                     for (dst, src) in phys.phys_n_body_g.iter_mut().zip(n_body) {
                         *dst += w * src;
                     }
