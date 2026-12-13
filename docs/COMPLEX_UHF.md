@@ -24,7 +24,7 @@ written, C `return -1`) and 1 for input errors.
    records (no draws).
 2. Loop `step = 0 .. IterationMax-1`: `makeham` (Transfer, CoulombIntra,
    CoulombInter, Hund, Exchange, PairHop, InterAll Hartree-Fock decoupling),
-   `diag` (LAPACK `zheev('V','U')`, `lwork = 4*N`), `green`
+   `diag` (tenferro Hermitian eigendecomposition of the upper triangle), `green`
    (a serial tenferro contraction of `R_SLT` and `L_SLT`, with the conjugation
    already stored in `R_SLT` as in C), `cal_energy`
    (energy from the un-mixed new `G`, residual
@@ -45,6 +45,12 @@ Each run reuses its tenferro engine and both Green buffers. The contraction may
 sum over occupied orbitals in a different order from C's `zgemm`. The complex
 Green function, per-step energy and residual, and convergence step are checked
 against the existing independent C fixtures.
+
+C obtains ascending eigenpairs with LAPACK `zheev('V','U')`. Rust uses the same
+authoritative triangle and ascending eigenvalue order, with the raw eigenvector
+phases returned by the tenferro CPU backend. The occupied-space Green function
+and the orbital projector comparisons account for phase and basis freedom within
+a wholly occupied degenerate eigenspace. Solver errors are returned with their provider source.
 
 ## Large normal Slater matrices and initialization retries (#526)
 
