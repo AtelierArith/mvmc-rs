@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 sfmt19937 = { workspace = true }
 num-complex = { workspace = true }
-blas = { workspace = true }
-lapack = { workspace = true }
+tenferro-tensor = { workspace = true }
+tenferro-cpu = { workspace = true }
+tenferro-linalg = { workspace = true }
 thiserror = { workspace = true }

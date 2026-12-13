@@ -40,12 +40,9 @@ pub(crate) fn evaluate_range(
     if sectors.is_empty() {
         return Ok(Complex64::ZERO);
     }
-    let dim = i32::try_from(n).expect("validated particle count");
     let mut pairing = blocks.is_none().then(|| Pairing::new(data, num));
     let mut f = vec![Complex64::ZERO; n * n];
     let mut inv = if invert { f.clone() } else { Vec::new() };
-    let mut pivot = vec![0; n];
-    let mut work = vec![Complex64::ZERO; n];
     let mut ip = Complex64::ZERO;
     let mut pf_pivots = vec![pfapack::PivotIndex1Based(0); n];
     for qp in sectors {
@@ -67,24 +64,9 @@ pub(crate) fn evaluate_range(
         if !invert {
             continue;
         }
-        let mut info = 0;
-        // SAFETY: inv stores n*n column-major entries. Both workspace and
-        // pivots contain n elements, the minimum positive LAPACK sizes.
-        unsafe {
-            lapack::zgetrf(dim, dim, &mut inv, dim, &mut pivot, &mut info);
-            if info == 0 {
-                lapack::zgetri(dim, &mut inv, dim, &pivot, &mut work, dim, &mut info);
-            }
-        }
-        if info != 0 {
-            return Err(CalcMAllError::ZeroPivot {
-                qp,
-                info: info.unsigned_abs() as usize,
-            });
-        }
-        if inv.iter().any(|z| !z.is_finite()) {
-            return Err(CalcMAllError::NonFinitePfaffian { qp });
-        }
+        // The general-orbital Pfaffian comes from the skew factor above.
+        // Only the inverse is needed here.
+        super::factor(&mut inv, n, true, super::FactorMode::GeneralInverse, qp)?;
         if let Some(matrix) = output.as_deref_mut() {
             matrix.pf_m[qp] = pf;
             for (slot, z) in matrix.inv_m.qp_matrix_slice_mut(qp).iter_mut().zip(&inv) {

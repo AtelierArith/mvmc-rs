@@ -142,6 +142,21 @@ fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<()
         }
     }
     let p = &data.modpara;
+    // With no TransSym file the implicit identity is the only sector.
+    let available = if data.n_qp_trans == 0
+        && !data.namelist.iter().any(|(key, _)| {
+            key.eq_ignore_ascii_case("TransSym") || key.eq_ignore_ascii_case("QPTrans")
+        }) {
+        1
+    } else {
+        data.n_qp_trans
+    };
+    if p.nmp_trans.unsigned_abs() > available.clamp(0, i64::from(i32::MAX)) as u64 {
+        return Err(format!(
+            "abs(NMPTrans) must be <= NQPTrans (NMPTrans={}, NQPTrans={available})",
+            p.nmp_trans
+        ));
+    }
     if p.nelec <= 0 {
         return Err(format!("NElec must be positive, got {}", p.nelec));
     }
@@ -423,6 +438,12 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// C 1.5.0 readdef.c rejects this combination. Rust applies the RBM weight
+/// to complex general-orbital states under the extension from #403.
+pub fn uses_fsz_rbm_extension(data: &ExpertModeData) -> bool {
+    data.i_flg_orbital_general != 0 && has_rbm(data)
 }
 
 fn has_rbm(data: &ExpertModeData) -> bool {

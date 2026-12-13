@@ -440,6 +440,26 @@ impl ExpertInput {
         })
     }
 
+    /// Select the C BackFlow diagnostic path and report its effective selection.
+    pub fn configure_backflow_path(&mut self, force: bool) -> Option<String> {
+        let bf = self.data.backflow.as_mut()?;
+        if self.data.i_flg_orbital_general != 0 {
+            return None;
+        }
+        bf.force_canonical_nonfsz = force;
+        let (mode, reason) = crate::backflow::path_selection(&self.data);
+        let path = if mode == crate::backflow::Evaluation::Skew {
+            "canonical"
+        } else {
+            "legacy"
+        };
+        Some(format!(
+            "BackFlow non-FSZ path: {path} (reason={reason}, force_canonical={}, APFlag={})",
+            i32::from(force),
+            i32::from(self.data.modpara.nmp_trans < 0)
+        ))
+    }
+
     /// Hand the parsed data and its source path to a resident backend for initialization.
     pub fn into_parts(self) -> (ExpertModeData, std::path::PathBuf) {
         (self.data, self.namelist_path)
@@ -1363,6 +1383,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         }
     }
     timer.start(2);
+    let mut warned_no_active_cg = false;
     for step in 0..n_steps {
         // C OutputTime(step) precedes the sample; Counter still holds the
         // previous step's reduced statistics (step 0 prints the title row).
@@ -1513,8 +1534,14 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         let before_sr = (reducer.reduction_size() > 1).then(|| data.clone());
         let mut direct_sr_info = None;
         let sr_result = if data.modpara.nsrcg != 0 {
-            crate::sr::cg::stochastic_opt_cg_with_reducer(data, state, run_files.as_mut(), reducer)
-                .map_err(|e| e.to_string())
+            crate::sr::cg::stochastic_opt_cg_step(
+                data,
+                state,
+                run_files.as_mut(),
+                reducer,
+                &mut warned_no_active_cg,
+            )
+            .map_err(|e| e.to_string())
         } else if all_complex {
             Ok(crate::sr::stochastic_opt_complex_with_sr_info_timed(
                 data,

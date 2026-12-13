@@ -16,6 +16,7 @@ fn second_step(path: i64) -> ExpertModeData {
     p.nlocspin = if path == 2 { 4 } else { 0 };
     p.two_sz = 0;
     p.nmp_trans = 1;
+    data.n_qp_trans = 2;
     data
 }
 
@@ -39,6 +40,7 @@ fn exchange() -> ExchangeTerm {
 
 fn add_backflow(d: &mut ExpertModeData) {
     d.backflow = Some(Backflow {
+        force_canonical_nonfsz: false,
         ranges: Vec::new(),
         n_range_idx: 1,
         params: vec![1.0.into()],

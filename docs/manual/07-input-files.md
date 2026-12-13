@@ -284,6 +284,8 @@ BackFlow with `NLanczosMode=2` is unsupported. Resident CUDA supports
 ordinary BackFlow optimization and PhysCal under the
 [CPU and CUDA coverage limits](../BACKFLOW.md#cpu-and-resident-cuda-coverage).
 
+Complex general orbitals (FSZ) with RBM are a Rust extension. C mVMC 1.5.0 rejects this combination. The CPU CLI warns once per run and includes the RBM weight even in FSZ mode.
+
 SpinJastrow uses the product of site magnetizations `(n_up - n_down)`.
 Its restart block follows Jastrow. Grand-canonical inputs with SpinJastrow
 require `NSPGaussLeg=1`. Resident CUDA supports the block in fixed-number Opt and PhysCal for real and complex normal and general orbitals.

@@ -106,3 +106,6 @@ mod fmad_tests {
         assert_eq!(value, fused, "NVRTC default did not contract the probe");
     }
 }
+
+#[cfg(test)]
+mod stabilized_tests;

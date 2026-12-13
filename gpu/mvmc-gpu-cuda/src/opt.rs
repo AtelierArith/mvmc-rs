@@ -198,6 +198,9 @@ pub struct OptResult {
     /// Status of the `NSRCGFallback` solve (the other CG variant from `x = 0`)
     /// of each step, `None` where it did not run. Empty for direct SR.
     pub cg_fallback: Vec<Option<i32>>,
+    /// True for steps skipped because every component was fixed or cut.
+    /// The corresponding C CG info is zero. Empty for direct SR.
+    pub cg_no_active: Vec<bool>,
 }
 
 /// Optimize real normal-orbital Gutzwiller/Jastrow inputs, including DH2/DH4,
@@ -1762,6 +1765,7 @@ impl State {
             };
             let mut cg_iterations = vec![];
             let mut cg_fallback = vec![];
+            let mut cg_no_active = vec![];
             if let Some(cg) = &self.buffers.cg {
                 cg_iterations = vec![0; self.steps];
                 let mut fallback = vec![0; self.steps];
@@ -1774,6 +1778,26 @@ impl State {
                     .into_iter()
                     .map(|s| (s != i32::MIN).then_some(s))
                     .collect();
+                cg_no_active = cg_iterations
+                    .iter_mut()
+                    .map(|info| {
+                        let skipped = *info == cg::NO_ACTIVE;
+                        if skipped {
+                            *info = 0;
+                        }
+                        skipped
+                    })
+                    .collect();
+                if cg_no_active.contains(&true) {
+                    let full = self.model.flags.len();
+                    let fixed = self.model.flags.iter().filter(|&&flag| flag != 1).count();
+                    let cut = full - fixed;
+                    eprintln!(
+                        "warning: SR-CG has no active variational parameter ({fixed} of {full} \
+                         parameter slots fixed by OptFlag, {cut} removed by DSROptRedCut); \
+                         the parameter update is skipped."
+                    );
+                }
             }
             Ok(OptResult {
                 energies,
@@ -1781,6 +1805,7 @@ impl State {
                 parameters_imag,
                 cg_iterations,
                 cg_fallback,
+                cg_no_active,
                 seed: self.model.seed,
                 walkers: self.resident.sampler.geom.walkers,
             })
