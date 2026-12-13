@@ -6,13 +6,13 @@ use crate::sampling::projection::{log_proj_val, make_proj_cnt};
 pub(super) struct Canonical<'a> {
     // Each bin has immutable orbitals and coefficients. Bound the memoized
     // powers by both the number of entries and the size of a Fock key.
-    pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<C>>>,
+    pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Amplitude>>>,
     pub data: &'a ExpertModeData,
     pub state: &'a VmcOptimizationState,
 }
 
 impl Canonical<'_> {
-    fn powers(&self, x: &[usize], order: usize) -> Vec<C> {
+    fn powers(&self, x: &[usize], order: usize) -> Vec<Amplitude> {
         if let Some(values) = self.cache.borrow().get(x) {
             if values.len() > order {
                 return values[..=order].to_vec();
@@ -20,13 +20,13 @@ impl Canonical<'_> {
         }
         let result = self.compute(x, order);
         let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 4 * 1024 * 1024 / (128 + 8 * x.len()) {
+        if cache.len() >= 4 * 1024 * 1024 / (160 + 8 * x.len()) {
             cache.clear();
         }
         cache.insert(x.to_vec(), result.clone());
         result
     }
-    fn compute(&self, x: &[usize], order: usize) -> Vec<C> {
+    fn compute(&self, x: &[usize], order: usize) -> Vec<Amplitude> {
         let data = self.data;
         let n = data.modpara.nsite as usize;
         let mut num = vec![0; 2 * n];
@@ -35,7 +35,7 @@ impl Canonical<'_> {
         }
         let mut counts = vec![0; data.projection_layout().n_proj];
         make_proj_cnt(&mut counts, &num, data);
-        let mut result = vec![C::ZERO; order + 1];
+        let mut result = vec![Amplitude::ZERO; order + 1];
         let table = &self.state.slater_matrix.slater_elm;
         let mut m = Vec::with_capacity(x.len() * x.len());
         for (qp, w) in data
@@ -52,21 +52,21 @@ impl Canonical<'_> {
                     m.push(-table.get(qp, i, j));
                 }
             }
-            result[0] += *w * crate::gc::wave::factor(&mut m, x.len()).0;
+            result[0].add(Amplitude::pfaffian(&mut m, x.len()).multiply(*w));
         }
-        result[0] *= log_proj_val(&counts, data).exp();
+        result[0] = result[0].project(log_proj_val(&counts, data));
         if order == 0 {
             return result;
         }
         let diag = calculate_hamiltonian_diagonal(&num, data);
         self.row(x, false, |y, weight| {
             for (z, v) in result[1..].iter_mut().zip(self.powers(y, order - 1)) {
-                *z += weight * v;
+                z.add(v.multiply(weight));
             }
         });
         for k in 1..=order {
-            let v = diag * result[k - 1];
-            result[k] += v;
+            let v = result[k - 1].multiply(diag);
+            result[k].add(v);
         }
         result
     }
@@ -124,9 +124,9 @@ impl Canonical<'_> {
         }
         terms
     }
-    fn basis(&self, x: &[usize]) -> [C; 2] {
-        let mut q = [self.powers(x, 0)[0], C::ZERO];
-        self.row(x, true, |y, w| q[1] += w * self.powers(y, 0)[0]);
+    fn basis(&self, x: &[usize]) -> [Amplitude; 2] {
+        let mut q = [self.powers(x, 0)[0], Amplitude::ZERO];
+        self.row(x, true, |y, w| q[1].add(self.powers(y, 0)[0].multiply(w)));
         q
     }
 }
@@ -178,20 +178,20 @@ impl Model for Canonical<'_> {
         y.sort_unstable();
         Ok(y)
     }
-    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<C>, String> {
+    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
         if self.data.independent_lanczos() {
             return Ok(self.basis(x).to_vec());
         }
         Ok(self.powers(x, order))
     }
-    fn image(&self, x: &[usize], v: &[C]) -> (Vec<C>, usize) {
+    fn image(&self, x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
         if !self.data.independent_lanczos() {
             return (v[1..].to_vec(), 0);
         }
-        let mut h = vec![C::ZERO; 2];
+        let mut h = vec![Amplitude::ZERO; 2];
         let count = self.row(x, false, |y, w| {
             for (a, b) in h.iter_mut().zip(self.basis(y)) {
-                *a += w * b;
+                a.add(b.multiply(w));
             }
         });
         (h, 2 * count)

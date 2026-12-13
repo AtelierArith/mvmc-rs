@@ -2,10 +2,12 @@
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
 mod canonical;
+mod scaled;
 mod solver;
 use crate::{reducer::Reducer, run::collective_result, state::VmcOptimizationState};
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64 as C;
+pub(crate) use scaled::Amplitude;
 use std::path::Path;
 
 const EPS: f64 = 1. / (1u64 << 40) as f64;
@@ -53,31 +55,31 @@ pub(crate) trait Model {
         self.initial(rng)
     }
     fn propose(&self, x: &[usize], rng: &mut Rng) -> Result<Vec<usize>, String>;
-    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<C>, String>;
-    fn image(&self, _x: &[usize], v: &[C]) -> (Vec<C>, usize) {
+    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String>;
+    fn image(&self, _x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
         (v[1..].to_vec(), 0)
     }
-    fn final_evaluate(&self, x: &[usize], coeff: &[C]) -> Result<Vec<C>, String> {
+    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<Vec<Amplitude>, String> {
         self.evaluate(x, coeff.len())
     }
     fn refine(
         &self,
         _current: &[usize],
         _proposal: &[usize],
-        _coeff: &[C],
+        _coeff: &[Amplitude],
         _uniform: f64,
-    ) -> Result<Option<(bool, C, C)>, String> {
+    ) -> Result<Option<(bool, Amplitude, C)>, String> {
         Ok(None)
     }
 }
 struct Chain {
     x: Vec<usize>,
-    values: Vec<C>,
+    values: Vec<Amplitude>,
     rng: Rng,
 }
 // Include zero amplitudes without ever forming their reciprocal or squaring
 // an unscaled value. A common scale cancels in each weighted matrix sample.
-fn log_add(a: f64, b: f64) -> f64 {
+pub(crate) fn log_add(a: f64, b: f64) -> f64 {
     if b == f64::NEG_INFINITY {
         return a;
     }
@@ -91,13 +93,13 @@ fn rescale(z: C, log_factor: f64) -> C {
         (z / mag) * (mag.ln() + log_factor).exp()
     }
 }
-fn guide(values: &[C], log_scale: &[f64], floor: f64) -> Result<f64, String> {
+fn guide(values: &[Amplitude], log_scale: &[f64], floor: f64) -> Result<f64, String> {
     let mut g = floor.ln();
     for (v, s) in values.iter().zip(log_scale) {
         if !v.is_finite() {
             return Err("nonfinite Krylov amplitude".into());
         }
-        let t = 2. * (v.norm().ln() + s);
+        let t = 2. * (v.log_abs() + s);
         g = log_add(g, t);
     }
     Ok(g)
@@ -127,16 +129,22 @@ impl Chain {
 }
 struct Final {
     x: Vec<usize>,
-    amp: C,
+    amp: Amplitude,
     energy: C,
 }
-fn combine(model: &dyn Model, x: &[usize], coeff: &[C], v: &[C]) -> (C, C) {
-    let sum = |x: &[C]| coeff.iter().zip(x).map(|(c, a)| c * a).sum::<C>();
+fn combine(model: &dyn Model, x: &[usize], coeff: &[Amplitude], v: &[Amplitude]) -> (Amplitude, C) {
+    let sum = |values: &[Amplitude]| {
+        let mut total = Amplitude::ZERO;
+        for (&c, &a) in coeff.iter().zip(values) {
+            total.add(a.multiply_scaled(c));
+        }
+        total
+    };
     let amp = sum(v);
-    (amp, sum(&model.image(x, v).0) / amp)
+    (amp, sum(&model.image(x, v).0).ratio(amp))
 }
 impl Final {
-    fn start(model: &dyn Model, rng: &mut Rng, coeff: &[C]) -> Result<Self, String> {
+    fn start(model: &dyn Model, rng: &mut Rng, coeff: &[Amplitude]) -> Result<Self, String> {
         for attempt in 0..1024 {
             let x = model.bootstrap(attempt, rng)?;
             let values = match model.final_evaluate(&x, coeff) {
@@ -144,7 +152,7 @@ impl Final {
                 r => r?,
             };
             let (amp, energy) = combine(model, &x, coeff, &values);
-            if amp != C::ZERO && energy.is_finite() {
+            if !amp.is_zero() && amp.is_finite() && energy.is_finite() {
                 return Ok(Self { x, amp, energy });
             }
         }
@@ -154,7 +162,7 @@ impl Final {
         &mut self,
         model: &dyn Model,
         rng: &mut Rng,
-        coeff: &[C],
+        coeff: &[Amplitude],
         steps: usize,
     ) -> Result<(), String> {
         for _ in 0..steps {
@@ -164,15 +172,15 @@ impl Final {
                 .final_evaluate(&x, coeff)
                 .map(|v| combine(model, &x, coeff, &v));
             let (accept, amp, energy) = match trial {
-                Ok((a, e)) if a != C::ZERO && e.is_finite() => {
-                    (u.ln() < 2. * (a.norm().ln() - self.amp.norm().ln()), a, e)
+                Ok((a, e)) if !a.is_zero() && a.is_finite() && e.is_finite() => {
+                    (u.ln() < 2. * (a.log_abs() - self.amp.log_abs()), a, e)
                 }
                 Err(ref msg) if msg != "GC numeric zero" => return Err(msg.clone()),
                 _ => match model.refine(&self.x, &x, coeff, u)? {
                     Some(refined) => refined,
                     None => {
                         let (a, _) = trial?;
-                        if a != C::ZERO {
+                        if !a.is_zero() {
                             return Err("nonfinite final local energy".into());
                         }
                         continue;
@@ -257,7 +265,7 @@ impl Schedule {
             chain.advance(model, &log_scale, EPS, 1)?;
             if self.leader {
                 for (s, z) in sums.iter_mut().zip(&chain.values) {
-                    *s = log_add(*s, 2. * z.norm().ln());
+                    *s = log_add(*s, 2. * z.log_abs());
                 }
             }
         }
@@ -288,8 +296,8 @@ impl Schedule {
             let mut image = [C::ZERO; 3];
             for k in 0..n {
                 let factor = log_scale[k] - 0.5 * log;
-                basis[k] = rescale(v[k], factor);
-                image[k] = rescale(h[k], factor);
+                basis[k] = v[k].materialize(factor);
+                image[k] = h[k].materialize(factor);
             }
             let start = self.block(i) * 3 * n * n;
             for j in 0..n {
@@ -306,7 +314,7 @@ impl Schedule {
     fn measure(
         &self,
         model: &dyn Model,
-        coeff: &[C],
+        coeff: &[Amplitude],
         mut record: impl FnMut(usize, usize),
     ) -> Result<(Vec<C>, f64), String> {
         let mut rng = self.stream(if self.independent {
@@ -461,21 +469,28 @@ pub(crate) fn run(
     let mean = leave.iter().sum::<f64>() / count;
     let second_se =
         ((count - 1.) / count * leave.iter().map(|x| (x - mean).powi(2)).sum::<f64>()).sqrt();
-    let mut coeff = fit.coeff;
-    if !independent {
-        let max = coeff
+    let coeff: Vec<_> = if independent {
+        fit.coeff.iter().map(|&c| Amplitude::new(c, 0.)).collect()
+    } else {
+        let max = fit
+            .coeff
             .iter()
             .zip(&log_scale)
             .map(|(c, s)| c.norm().ln() + s)
             .fold(f64::NEG_INFINITY, f64::max);
-        for (c, s) in coeff.iter_mut().zip(log_scale) {
-            let updated = rescale(*c, s - max);
-            if *c != C::ZERO && updated == C::ZERO {
-                return Err("Lanczos coefficient underflow".into());
-            }
-            *c = updated;
-        }
-    }
+        fit.coeff
+            .iter()
+            .zip(log_scale)
+            .map(|(&c, s)| {
+                let scale = s - max;
+                if c == C::ZERO || c.norm().ln() + scale >= f64::MIN_POSITIVE.ln() {
+                    Amplitude::new(rescale(c, scale), 0.)
+                } else {
+                    Amplitude::new(c, scale)
+                }
+            })
+            .collect()
+    };
     let (mut energies, mut ess) = collective_result(
         schedule.measure(model, &coeff, |b, n| {
             if let Some(x) = &mut numbers {
@@ -556,6 +571,57 @@ fn trace(x: &[usize], rng: &Rng) {
 }
 #[test]
 fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
+    check_c_stabilized_trace("stabilized_809/real2.dat", "stabilized_809/state.txt", None);
+}
+
+#[test]
+fn stabilized_projection_retains_amplitudes_outside_binary64() {
+    for (name, projection) in [("projection-high", 400.), ("projection-low", -400.)] {
+        check_c_stabilized_trace(
+            &format!("stabilized_range_817/{name}.dat"),
+            &format!("stabilized_range_817/{name}.state"),
+            Some(projection),
+        );
+    }
+}
+
+#[test]
+fn stabilized_gc_projection_retains_amplitudes_outside_binary64() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for (case, namelist, name, projection) in [
+        ("ap", "namelist_pl.def", "gc-projection-high", 400.),
+        ("general", "namelist_pl.def", "gc-projection-low", -400.),
+        #[cfg(feature = "gc-refinement")]
+        (
+            "s1",
+            "namelist_refine.def",
+            "gc-refined-projection-low",
+            -400.,
+        ),
+    ] {
+        let base = root.join("gc_811").join(case);
+        let mut prepared = crate::prepare_phys_cal_from_namelist(
+            base.join(namelist),
+            base.join("initial.def"),
+            "cmp",
+            None,
+        )
+        .unwrap();
+        prepared.data.gutzwiller_terms[0].value = C::from(projection);
+        if case == "general" {
+            prepared.data.transfer_terms.clear();
+        }
+        check_c_stabilized_run(
+            prepared,
+            &root.join(format!("stabilized_range_817/{name}.dat")),
+            &root.join(format!("stabilized_range_817/{name}.state")),
+            128,
+        );
+    }
+}
+
+#[cfg(test)]
+fn check_c_stabilized_trace(output: &str, trace: &str, projection: Option<f64>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let base = root.join("lanczos2_809/real");
     let mut prepared = crate::prepare_phys_cal_from_namelist(
@@ -566,6 +632,19 @@ fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
     )
     .unwrap();
     prepared.data.modpara.lanczos_estimator_mode = 1;
+    if let Some(projection) = projection {
+        prepared.data.gutzwiller_terms[0].value = C::from(projection);
+    }
+    check_c_stabilized_run(prepared, &root.join(output), &root.join(trace), 512);
+}
+
+#[cfg(test)]
+fn check_c_stabilized_run(
+    prepared: crate::run::PhysCalPreparation,
+    output: &Path,
+    trace: &Path,
+    samples: usize,
+) {
     TRACE.with_borrow_mut(Vec::clear);
     let mut observed = Vec::new();
     let result = crate::run::vmc_phys_cal_with_reducer_and_callback(
@@ -578,7 +657,7 @@ fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
         }),
     )
     .unwrap();
-    let output = std::fs::read_to_string(root.join("stabilized_809/real2.dat")).unwrap();
+    let output = std::fs::read_to_string(output).unwrap();
     let reference: Vec<f64> = output
         .lines()
         .last()
@@ -589,12 +668,17 @@ fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
     let e = result.state.energy;
     assert_eq!(observed.len(), 1);
     assert_eq!(observed[0].0, 0);
+    // Includes scale alignment and exponentiation at log amplitudes of order
+    // 10^3 in the range fixtures, followed by a small Krylov eigensystem.
     assert!((observed[0].1.re - reference[0]).abs() < 2e-12);
     assert!((e.etot.re - reference[0]).abs() < 2e-12);
-    assert!((e.etot2.re - e.etot.re.powi(2) - reference[2]).abs() < 2e-12);
-    let expected = std::fs::read_to_string(root.join("stabilized_809/state.txt")).unwrap();
+    assert!((e.etot.im - reference[4]).abs() < 2e-12);
+    let variance = e.etot2 - e.etot * e.etot;
+    assert!((variance.re - reference[2]).abs() < 2e-12);
+    assert!((variance.im - reference[5]).abs() < 2e-12);
+    let expected = std::fs::read_to_string(trace).unwrap();
     TRACE.with_borrow(|rows| {
-        assert_eq!(rows.len(), 512);
+        assert_eq!(rows.len(), samples);
         assert_eq!(rows.len(), expected.lines().count());
         for (i, (row, line)) in rows.iter().zip(expected.lines()).enumerate() {
             let values: Vec<u64> = line
@@ -608,13 +692,13 @@ fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
 
 #[test]
 fn log_guide_survives_squares_outside_the_binary64_range() {
-    let values = [C::from(1e200), C::new(0., 1e-200), C::ZERO];
+    let values = [C::from(1e200), C::new(0., 1e-200), C::ZERO].map(|v| Amplitude::new(v, 0.));
     let log_scale = [-1e200_f64.ln(), -1e-200_f64.ln(), 0.];
     let weight = guide(&values, &log_scale, EPS).unwrap();
     // The scaled nonzero values have unit magnitude. Allow log and exp roundoff.
     assert!((weight - (2. + EPS).ln()).abs() < 8. * f64::EPSILON);
     for (z, s) in values.iter().zip(log_scale).take(2) {
-        let v = rescale(*z, s - 0.5 * weight);
+        let v = z.materialize(s - 0.5 * weight);
         assert!((v.norm_sqr() - 1. / (2. + EPS)).abs() < 2. * f64::EPSILON * s.abs());
     }
 }

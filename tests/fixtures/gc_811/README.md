@@ -99,6 +99,6 @@ cargo nextest run -p mvmc-cli --test issue809_gc_lanczos --features gc-refinemen
 The Rust feature `gc-refinement` uses exact rational Pfaffians and
 outward-rounded dyadic bounds for exponential sums, with no runtime
 dependency on C or MPFR. The original proposal and acceptance draw are
-reused. Exhausted precision or unrepresentable amplitudes are errors.
-The ordinary path works in binary64 and can reach its dynamic range
-limit earlier than C's logarithmic representation.
+reused. Exhausted refinement precision or unrepresentable local energies
+are errors. The [range checks](../stabilized_range_817/README.md) include
+an extreme-projection case with and without a refined calculation.

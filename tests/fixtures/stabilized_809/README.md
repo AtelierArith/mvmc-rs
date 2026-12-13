@@ -52,8 +52,9 @@ cargo build -p mvmc-cli --profile test-fast --features mpi --locked
 c_toolbox/stabilized_809/compare_mpi.sh "$c_mpi_vmc" "${CARGO_TARGET_DIR:-target}/test-fast/mvmc"
 ```
 
-This compares 26 runs with NSplitSize 1 and 2, including the three
+The original 26 runs use NSplitSize 1 and 2, including the three
 grand-canonical inputs with refinement off. Linux x86_64 with MPICH 4.2.0
 gave maximum absolute differences of 7.78e-15 for energy and 2.51e-12
 for the effective sample count. Ranks, applied term counts and particle
-histograms matched exactly.
+histograms matched exactly. The script also runs the eight
+[extreme-range comparisons](../stabilized_range_817/README.md#mpi-comparison).

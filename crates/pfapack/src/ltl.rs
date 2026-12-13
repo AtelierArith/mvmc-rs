@@ -272,10 +272,12 @@ impl UpperRank2Kernel for Complex64 {
     fn ltl_alpha(pivot: Self, turbo: bool) -> Self {
         if turbo {
             let denom = pivot.re * pivot.re + pivot.im * pivot.im;
-            Self::new(pivot.re / denom, -pivot.im / denom)
-        } else {
-            Self::new(1.0, 0.0).julia_div(pivot)
+            if denom.is_normal() {
+                return Self::new(pivot.re / denom, -pivot.im / denom);
+            }
         }
+        // The pivot can be usable even if squaring it leaves the normal range.
+        Self::new(1.0, 0.0).julia_div(pivot)
     }
     fn update_rank2_mode(
         data: &mut [Self],
