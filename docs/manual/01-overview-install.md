@@ -52,7 +52,7 @@ builds and tests do not need `c_toolbox/`.
 | Gutzwiller, Jastrow, 2-/4-site doublon-holon, charge/spin/general RBM, `OptTrans` | supported |
 | `InterAll` Hamiltonian terms | parsed and evaluated for optimization; ownership of this family is separate from this manual |
 | [BackFlow](../BACKFLOW.md) (`BF`, `BFRange`) | CPU optimization and PhysCal with normal orbitals |
-| `SpinJastrow` | CPU normal and general orbitals. Grand-canonical runs require `NSPGaussLeg=1`. Unsupported on resident CUDA. See [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
+| `SpinJastrow` | CPU normal and general orbitals. Grand-canonical runs require `NSPGaussLeg=1`. Resident CUDA supports fixed particle number. See [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
 | Multi-definition mode (`-m N`, one calculation per MPI group and directory) | supported with the `mpi` feature or serially with `-m 1` ([8.1](08-running.md#multidef-mode--m)) |
 | MPI, including grouped execution (`NSplitSize > 1`) | supported with the `mpi` feature, with restrictions ([8.4](08-running.md#84-mpi-and-grouped-execution)) |
 

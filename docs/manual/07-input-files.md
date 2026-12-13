@@ -220,7 +220,7 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | accepted | accepted |
 | `TwoBodyGEx` | accepted and ignored | accepted and used in PhysCal |
 | any other `In…` keyword | rejected ("unsupported namelist section") | rejected |
-| `SpinJastrow`, `InSpinJastrow` | accepted on CPU | accepted on CPU |
+| `SpinJastrow`, `InSpinJastrow` | CPU and fixed-number resident CUDA | CPU and fixed-number resident CUDA |
 | `NBodyG` | parsed without measurement | measured for normal and general orbitals |
 | `NBodyInterAll` | contributes to energy for normal and general orbitals | same |
 | `BF` and `BFRange` | supply both for normal and general orbitals on CPU | same |
@@ -288,7 +288,7 @@ Complex general orbitals (FSZ) with RBM are a Rust extension. C mVMC 1.5.0 rejec
 
 SpinJastrow uses the product of site magnetizations `(n_up - n_down)`.
 Its restart block follows Jastrow. Grand-canonical inputs with SpinJastrow
-require `NSPGaussLeg=1`. Resident CUDA does not support the block.
+require `NSPGaussLeg=1`. Resident CUDA supports the block in fixed-number Opt and PhysCal for real and complex normal and general orbitals.
 The [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md) records the older input contract.
 
 ## 7.6 Standard mode (StdFace)

@@ -133,9 +133,13 @@ fn assert_values(
 }
 
 fn assert_physcal(name: &str) {
+    assert_physcal_input(name, &input(name));
+}
+
+fn assert_physcal_input(name: &str, path: &std::path::Path) {
     let walkers = 8;
     with_runtime(0, |backend| {
-        let probe = Model::prepare_physcal(&input(name), &OptConfig::default(), None)?;
+        let probe = Model::prepare_physcal(path, &OptConfig::default(), None)?;
         let steps = 8 * probe.ns.min(16);
         let sampling = OptConfig {
             walkers: Some(walkers),
@@ -146,7 +150,7 @@ fn assert_physcal(name: &str) {
             initial_def: InitialDef::None,
             ..Default::default()
         };
-        let model = Model::prepare_physcal(&input(name), &sampling, None)?;
+        let model = Model::prepare_physcal(path, &sampling, None)?;
         assert!(model.n2 + model.n4 > 0);
         let mut cpu = Cpu::new(&model, &model.parameters);
         let operators = Operators::prepare(&model)?;
@@ -187,78 +191,98 @@ fn resident_physcal_dh_l128_matches_cpu_c_order() {
 #[ignore = "requires CUDA; 20-window DH PhysCal repeatability and residency"]
 fn resident_physcal_dh_repeats_twenty_windows() {
     for name in ["hubbard_dh_L16", "hubbard_dh_L128"] {
-        let config = PhysCalConfig {
-            walkers: Some(64),
-            nsamples: Some(20),
-            warmup: Some(128),
-            interval: Some(128),
-            seed: Some(79),
-            initial_def: InitialDef::None,
-            ..Default::default()
-        };
-        let start = std::time::Instant::now();
-        let first = run_gpu_phys_cal_from_namelist(input(name), config.clone()).unwrap();
-        let first_seconds = start.elapsed().as_secs_f64();
-        run_gpu_phys_cal_from_namelist(
-            input(name),
-            PhysCalConfig {
-                seed: Some(23),
-                nsamples: Some(1),
-                ..config.clone()
-            },
-        )
-        .unwrap();
-        let start = std::time::Instant::now();
-        let second = run_gpu_phys_cal_from_namelist(input(name), config.clone()).unwrap();
-        let second_seconds = start.elapsed().as_secs_f64();
-        let all = |r: &PhysCalResult| -> Vec<f64> {
-            std::iter::once(r.energy)
-                .chain(r.green_one.iter().copied())
-                .chain(r.green_two.iter().copied())
-                .collect()
-        };
-        for (a, b) in all(&first).iter().zip(all(&second)) {
-            // Same implementation, input and seed: repeatability is exact.
-            assert!(a.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(1.0));
-        }
-        let sampling = OptConfig {
-            walkers: config.walkers,
-            nsteps: 20,
-            warmup: config.warmup,
-            interval: config.interval,
-            seed: config.seed,
-            initial_def: InitialDef::None,
-            ..Default::default()
-        };
-        let (traffic, seconds) = with_runtime(0, |backend| {
-            let model = Model::prepare_physcal(&input(name), &sampling, None)?;
-            let operators = Operators::prepare(&model)?;
-            let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
-            state.resident.delayed_updates = false;
-            state.initialize(backend)?;
-            let mut measurement = Measurement::prepare(backend, operators, &state, false)?;
-            let before = raw_exec_counters();
-            let start = std::time::Instant::now();
-            measurement.run(backend, &mut state)?;
-            let seconds = start.elapsed().as_secs_f64();
-            let traffic = raw_exec_counters() - before;
-            let result = measurement.result(backend, &state)?;
-            assert!((result.energy - first.energy).abs() <= 1e-12 * first.energy.abs());
-            Ok((traffic, seconds))
-        })
-        .unwrap();
-        assert_eq!(
-            (
-                traffic.upload_calls,
-                traffic.download_calls,
-                traffic.synchronizations
-            ),
-            (0, 0, 1)
-        );
-        println!(
-            "{name}: PhysCal e2e first={first_seconds:.3}s warm={second_seconds:.3}s \
-             run={seconds:.3}s traffic={traffic:?} energy={:.9}",
-            first.energy
-        );
+        repeat_windows(name, &input(name));
     }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_repeats_twenty_resident_windows() {
+    let name = "hubbard_dh_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| repeat_windows(name, path));
+}
+
+fn repeat_windows(name: &str, path: &std::path::Path) {
+    let config = PhysCalConfig {
+        walkers: Some(64),
+        nsamples: Some(20),
+        warmup: Some(128),
+        interval: Some(128),
+        seed: Some(79),
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    let first = run_gpu_phys_cal_from_namelist(path, config.clone()).unwrap();
+    let first_seconds = start.elapsed().as_secs_f64();
+    run_gpu_phys_cal_from_namelist(
+        path,
+        PhysCalConfig {
+            seed: Some(23),
+            nsamples: Some(1),
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let second = run_gpu_phys_cal_from_namelist(path, config.clone()).unwrap();
+    let second_seconds = start.elapsed().as_secs_f64();
+    let all = |r: &PhysCalResult| -> Vec<f64> {
+        std::iter::once(r.energy)
+            .chain(r.green_one.iter().copied())
+            .chain(r.green_two.iter().copied())
+            .collect()
+    };
+    for (a, b) in all(&first).iter().zip(all(&second)) {
+        // Same implementation, input and seed: repeatability is exact.
+        assert!(a.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(1.0));
+    }
+    let sampling = OptConfig {
+        walkers: config.walkers,
+        nsteps: 20,
+        warmup: config.warmup,
+        interval: config.interval,
+        seed: config.seed,
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    let (traffic, seconds) = with_runtime(0, |backend| {
+        let model = Model::prepare_physcal(path, &sampling, None)?;
+        let operators = Operators::prepare(&model)?;
+        let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
+        state.resident.delayed_updates = false;
+        state.initialize(backend)?;
+        let mut measurement = Measurement::prepare(backend, operators, &state, false)?;
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        measurement.run(backend, &mut state)?;
+        let seconds = start.elapsed().as_secs_f64();
+        let traffic = raw_exec_counters() - before;
+        let result = measurement.result(backend, &state)?;
+        assert!((result.energy - first.energy).abs() <= 1e-12 * first.energy.abs());
+        Ok((traffic, seconds))
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            traffic.upload_calls,
+            traffic.download_calls,
+            traffic.synchronizations
+        ),
+        (0, 0, 1)
+    );
+    println!(
+        "{name}: PhysCal e2e first={first_seconds:.3}s warm={second_seconds:.3}s \
+             run={seconds:.3}s traffic={traffic:?} energy={:.9}",
+        first.energy
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_matches_cpu_with_supplied_tape() {
+    let name = "hubbard_dh_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| {
+        assert_physcal_input(name, path);
+    });
 }

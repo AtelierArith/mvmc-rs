@@ -333,7 +333,11 @@ pub(crate) fn replay(
                 assert_eq!(proposed, cpu.counts(&num), "UpdateProjCnt");
             }
             if exchange {
-                assert_eq!(proposed, counts, "an exchange keeps every DH counter");
+                assert_eq!(
+                    proposed[dh..],
+                    counts[dh..],
+                    "an exchange keeps every DH counter"
+                );
             }
             dh_moves += usize::from(proposed[dh..] != counts[dh..]);
             let proj = log_proj_ratio(&proposed, &counts, &cpu.data);
@@ -509,10 +513,20 @@ fn assert_opt_stages(name: &str, steps_per_site: usize) {
 /// the SR update (a zero update and no gauge move), and the gauge must still
 /// match the C-order sync with the same raw flags.
 fn assert_opt_stages_with(name: &str, steps_per_site: usize, fixed: &[usize], flag: i64) {
-    let probe = Model::prepare(&input(name), &stage_config(1)).unwrap();
+    assert_opt_stages_input(name, steps_per_site, fixed, flag, &input(name));
+}
+
+fn assert_opt_stages_input(
+    name: &str,
+    steps_per_site: usize,
+    fixed: &[usize],
+    flag: i64,
+    path: &std::path::Path,
+) {
+    let probe = Model::prepare(path, &stage_config(1)).unwrap();
     let steps = steps_per_site * probe.ns;
     let config = stage_config(steps);
-    let model = Model::prepare(&input(name), &config).unwrap();
+    let model = Model::prepare(path, &config).unwrap();
     let model = if fixed.is_empty() {
         model
     } else {
@@ -737,4 +751,13 @@ fn resident_opt_dh_repeats_twenty_steps() {
             first.energies[0], first.energies[19]
         );
     }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn spinjastrow_matches_cpu_with_supplied_tape() {
+    let name = "hubbard_dh_L16";
+    crate::opt::scope_tests::with_spinjastrow(&input(name), |path| {
+        assert_opt_stages_input(name, 8, &[], 0, path);
+    });
 }
