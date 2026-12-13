@@ -761,10 +761,10 @@ version = "0.0.0"
 name = "mvmc-uhf"
 version = "0.0.0"
 dependencies = [
- "lapack",
  "num-complex",
  "sfmt19937",
  "tenferro-cpu",
+ "tenferro-linalg",
  "tenferro-tensor",
  "thiserror 1.0.69",
 ]

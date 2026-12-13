@@ -39,7 +39,7 @@ pub fn calculate_green_func_fsz(
     );
 }
 
-/// Measure FSZ Green functions while recording C's phases 50 through 53.
+/// Measure FSZ Green functions while recording C's phases 50 through 54.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_green_func_fsz_timed<const TIMED: bool>(
     data: &ExpertModeData,
@@ -186,9 +186,8 @@ pub fn calculate_green_func_fsz_timed<const TIMED: bool>(
         phys.phys_cis_ajs_ckt_alt[index] += weight * one_body[first] * one_body[second].conj();
     }
     timer.stop(53);
-    // calgrn_fsz.c: mVMC 1.4.0 times its twist-operator loop as Timer[54]. Twist
-    // operators are not ported (the Lattice/Twist sections are rejected).
     timer.start(54);
+    super::accumulate_twist(&mut phys.phys_twist, data, num, weight);
     timer.stop(54);
 }
 
@@ -207,6 +206,7 @@ pub fn weight_average_green_func_fsz(state: &mut VmcOptimizationState) {
             &mut phys.phys_cis_ajs_ckt_alt,
             &mut phys.phys_cis_ajs_ckt_alt_dc,
             &mut phys.phys_n_body_g,
+            &mut phys.phys_twist,
         ] {
             for value in values {
                 *value *= inverse_weight;

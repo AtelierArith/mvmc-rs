@@ -138,6 +138,7 @@ pub struct ResidentInterval {
     /// FSZ local-spin-flip probability (C getUpdateType LOCALSPINFLIP),
     /// decided by tape word 3 after the exchange threshold.
     pub(crate) flip_fraction: f64,
+    pub(crate) weighted_moves: i32,
 }
 
 /// Device RBM state of one ensemble (`resident_rbm.cuh`). The tables and the
@@ -156,6 +157,7 @@ struct ProjectedTape {
     buffer: DeviceBuffer,
     words_per_move: usize,
     hops_per_chunk: usize,
+    path: i32,
 }
 
 /// Validate the `resident_rbm.cuh` table layout before any device allocation
@@ -262,22 +264,30 @@ impl ResidentInterval {
                 fsz: false,
                 spin_free: false,
                 flip_fraction: 0.0,
+                weighted_moves: 0,
             })
         })
         .map_err(|e| e.to_string())
     }
 
-    /// Reserve a full C 1.5.0 path-4 draw packet for each walker and hop.
+    /// Reserve a full C 1.5.0 projected draw packet for each walker and hop.
     pub(crate) fn set_projected_hops<B: Engine + ?Sized>(
         &mut self,
         backend: &mut B,
+        path: i32,
     ) -> Result<(), String> {
         let g = self.sampler.geom;
         // Slot, spin, up to nsite^2+2 destination draws, and Metropolis.
         let words_per_move = g
             .nsite
             .checked_mul(g.nsite)
-            .and_then(|n| n.checked_add(5))
+            .and_then(|n| {
+                n.checked_add(if path == 6 {
+                    4
+                } else {
+                    5 + usize::from(path == 5)
+                })
+            })
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or("projected GPU tape width overflow")?;
         let bytes_per_hop = g
@@ -305,6 +315,7 @@ impl ResidentInterval {
             buffer,
             words_per_move,
             hops_per_chunk,
+            path,
         });
         Ok(())
     }
@@ -642,6 +653,8 @@ impl ResidentInterval {
                         self.projected_tape
                             .as_ref()
                             .map_or(Arg::I(0), |t| i(t.words_per_move)),
+                        Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
+                        Arg::I(self.weighted_moves),
                     ])
                     .collect::<Vec<_>>(),
                 )?;
@@ -752,10 +765,11 @@ impl ResidentInterval {
 
     /// Complex rebuild of every flagged walker: paired panels (n>=64) or the
     /// C-order reference on the device, followed by the validity commit.
-    fn enqueue_complex_rebuild(
+    pub(crate) fn enqueue_complex_factor(
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
+        rebuild: &DeviceBuffer,
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
@@ -771,7 +785,7 @@ impl ResidentInterval {
                 nt,
                 shared,
                 &[
-                    p(&s.rebuild)?,
+                    p(rebuild)?,
                     p(&self.error)?,
                     p(&s.ele)?,
                     p(&s.slater)?,
@@ -789,6 +803,22 @@ impl ResidentInterval {
                     p(&s.occ)?,
                 ],
             )?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_complex_rebuild(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        let s = &self.sampler;
+        let g = s.geom;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        let i = |n: usize| Arg::I(n as i32);
+        self.enqueue_complex_factor(exec, module, &s.rebuild)?;
+        // SAFETY: the factor stage wrote matching complex planes for the requested walkers.
+        unsafe {
             exec.launch(
                 module.function("interval_complex_commit")?,
                 (g.walkers as u32, 1, 1),

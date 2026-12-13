@@ -67,7 +67,7 @@ the host, with no device context or allocation. The order is:
    (Opt) or `validate_phys_cal` (PhysCal), at `model.rs:61-68`.
 2. The PhysCal Lanczos check, at `model.rs:63-66`.
 3. A single resident-scope predicate in `prepare_input`. It returns
-   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4 with real normal orbitals),
+   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with real normal orbitals),
    serial execution, and general orbitals for 2Sz != 0"`. Complex Opt with
    `NSRCG≠0` is rejected next (#678), then FSZ Opt with `NSRCG≠0` (#714).
    The shared validator already rejects an odd `2Sz`, and the parser resets
@@ -116,6 +116,16 @@ Abbreviations: **S** supported, **R** rejected before device allocation,
 | Grouped / MPI (`NSplitSize>1`) | **R** `model.rs:85` | **R** | S with an MPI group communicator (`grouped_nsplit_349.rs`) | **R**: "CUDA runner is serial" (`ext/cuda_state.jl:45`) | No Julia GPU | Baseline `NSplitSize 2` (`scope_tests.rs`) | Single-device, single-process design; multi-GPU is a separate design |
 | Lanczos (`NLanczosMode>0`) | n/a (Opt is rejected by the shared validator, `validation.rs:218-221`) | **R** `model.rs:63-66` | S, PhysCal (`lanczos.rs`, `issue181_lanczos_native_c.rs`, `lanczos_transfer_physcal.rs`) | **R**: "CUDA Lanczos is not supported" (`ext/cuda_state.jl:44`) | No Julia GPU. C-order `physcal_lanczos.c` | Baseline `NVMCCalMode 1`, `NLanczosMode 1` (`scope_tests.rs`) | Needs H\|ψ⟩ Green-function accumulation on the device |
 | Singular / near-singular QP planes | **S** per plane (#573): device validity mask, in-kernel refactor on accept, full-Pfaffian proposals/energy, exact-minor derivatives; zero or nonfinite total overlap is a sticky typed failure; nonfinite proposals rejected (#564) | **S** per plane (full-Pfaffian observables) | follows C: a failed `CalculateMAll` drops the sample (`vmccal.c:135-138`) | **S** per plane: validity (`ext/cuda_batched_inverse.jl:68`), forced refactor (`cuda_sampling_update.jl:343-371`), fallback observables (`cuda_observables.jl:109-122`, `:283-295`), minor derivatives (`cuda_sr.jl:154-187`); rejects zero or nonfinite initial overlaps (`cuda_runners.jl:62-63`) | Julia GPU `7314015` (deliberate divergence from C, `gpu-resident-opt.md`) | `interval/resident/tests.rs` and `opt/tests.rs` #573 tests (ports of `nodal_derivatives.jl`, `batched_inverse.jl`, `paired_sampling_inverse.jl`, `cached_sampling.jl`) | Fallbacks cost `O(n^3)` per term or minor on one block; for exceptional walkers only. See the gate below |
+
+
+C 1.5 single-sector FSZ BackFlow permits `OptTrans` with `NLanczosMode=0`
+and direct SR for Opt. Its translation composes with each fixed transformation,
+including antiperiodic signs. The weight is normalized independently of Slater
+and the fixed QP weights supply its derivative. Other complex OptTrans
+combinations remain outside this resident path. The C
+`backflow_opttrans_809` fixture covers two fixed transformations and a
+nonidentity optimized translation.
+
 
 ## Recommended milestone order
 
@@ -209,7 +219,7 @@ fallbacks or the in-kernel refactor, and state with a test how it propagates
 the status. The zero-pivot and status semantics that milestone 1 depends on
 are now fixed.
 
-## Projected t-J path 4
+## Projected update paths 4–6
 
 Resident Opt and PhysCal support real normal orbitals with `NExUpdatePath=4`,
 `NLocalSpin=0`, and `0 < Ncond < Nsite`. The initialization draws one set
@@ -225,3 +235,35 @@ following a valid destination. An exhausted proposal uses no Metropolis
 word. Unused packet words are skipped when moving to the next proposal.
 The device reuses the tape in chunks when an interval's tape exceeds 64 MiB.
 See the [C path-4 fixtures](../../tests/fixtures/projected_update_809/README.md).
+
+Path 5 uses the same no-doublon sector and permits full filling. Its extra
+packet word chooses an opposite-spin exchange for the lower half of the
+uniform range or a projected hop for the upper half. Exchanges at full
+filling still run when the hopping proposals exhaust their destination limit.
+
+Path 6 initializes each occupied site with both spins and moves them together
+to an empty site. The sampler uses the two-row Pfaffian update and evaluates
+the combined projection change. Measurements apply the complete operator
+before checking whether the final occupation remains all pairs and holes.
+Both additional paths support the real normal-orbital, no-local-spin runners.
+They reserve `Nsite² + 6` (path 5) or `Nsite² + 4` (path 6) words per move.
+
+## Explicit path-2 update weights
+
+Resident Opt and PhysCal accept C 1.5.0 `InUpdateWeight` for path 2. The
+sampler uses the normalized Exchange, LocalSpinFlip and PairSpinFlip
+cumulative thresholds in that order. Every proposed step reserves five
+XORWOW words, including the selector in word 3 and the acceptance uniform
+in word 4 (zero-based), even when one weight is nonzero. Exchange uses the
+existing resident exchange proposal. A weighted local flip ranks word 0
+among occupied local slots. A pair flip uses word 0 for its first slot
+and ranks word 2 among the remaining slots, rejecting opposite-spin pairs.
+These fixed-width packets implement the C move selection with resident
+XORWOW streams.
+
+Local flips require real spin-free general orbitals with local spins. Pair
+flips further require exactly one local spin and one electron per site,
+with no conduction electrons. Both spins flip at their own sites. Charge
+projection is unchanged and the spin Jastrow ratio sees both flips.
+Complex resident models still require the existing no-local-spin scope, so
+their explicit distribution is exchange-only.

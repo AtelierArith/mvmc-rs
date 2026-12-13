@@ -32,15 +32,33 @@ fn resident_backflow_rejects_unimplemented_combinations() {
     reject(projected, "NExUpdatePath");
     let mut reweighted = model.data.clone();
     reweighted.modpara.reweight = 1;
-    reject(reweighted, "reweight=0");
-    let error = Model::prepare_physcal(
+    assert!(Model::from_data(reweighted, model.seed).is_ok());
+    let nbody = Model::prepare_physcal(
         &base.join("namelist_nbody_complex.def"),
         &config,
         Some(&base.join("complex.dat")),
     )
-    .err()
-    .expect("accepted resident N-body input");
-    assert!(error.contains("NBody"), "{error}");
+    .unwrap();
+    assert!(!nbody.nbody.is_empty());
+}
+
+#[test]
+fn resident_backflow_opttrans_requires_one_fsz_sector() {
+    let root = fixtures().join("backflow_opttrans_809");
+    let model = Model::prepare_physcal(
+        &root.join("namelist_phys.def"),
+        &OptConfig::default(),
+        Some(&root.join("initial.dat")),
+    )
+    .unwrap();
+    assert!(model.fsz);
+    assert_eq!(model.nopt, 1);
+    let mut data = model.data;
+    data.n_qp_opt_trans = 2;
+    assert_eq!(
+        Model::from_data(data, model.seed).err().as_deref(),
+        Some("resident BackFlow OptTrans requires FSZ and a single sector")
+    );
 }
 
 #[test]
@@ -140,6 +158,7 @@ fn resident_backflow_normal_and_general_match_cpu() {
             "backflow_fsz_809/namelist_complex_free_phys.def",
             "initial_complex.dat",
         ),
+        ("backflow_opttrans_809/namelist_phys.def", "initial.dat"),
     ] {
         let path = root.join(name);
         let mut model =
@@ -202,15 +221,35 @@ fn resident_backflow_normal_and_general_match_cpu() {
         let residual = complex_sr_backward_error(m, &derivatives, &energy, &update);
         assert!(residual < 1e-11, "{name}: SR backward error {residual:e}");
         assert_eq!(complex(&after)[m.nproj].im, 0.);
+        if m.nopt > 0 {
+            let weight = complex(&after)[m.np - 1];
+            assert!((weight.norm() - 1.0).abs() <= 1e-14);
+            let mut cpu = ComplexFszCpu::new(m, &after);
+            assert_stage(
+                name,
+                "after normalized update",
+                &mut cpu,
+                &state,
+                &mut backend,
+            );
+        }
     }
 }
 
 #[test]
 #[ignore = "requires CUDA; independently replay the resident XORWOW tape and next draws"]
 fn resident_backflow_preserves_xorwow_draw_order() {
+    for (input, initial) in [
+        ("backflow_805/inputs/namelist_ap_complex.def", "complex.dat"),
+        ("backflow_opttrans_809/namelist_phys.def", "initial.dat"),
+    ] {
+        check_backflow_rng(&fixtures().join(input), initial);
+    }
+}
+
+fn check_backflow_rng(path: &Path, initial: &str) {
     use tenferro_ext::raw_exec::{raw_exec_counters, DeviceRng};
 
-    let path = fixtures().join("backflow_805/inputs/namelist_ap_complex.def");
     let walkers = 8;
     let hops = 16;
     let seed = 77;
@@ -224,8 +263,7 @@ fn resident_backflow_preserves_xorwow_draw_order() {
         ..Default::default()
     };
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let model =
-        Model::prepare_physcal(&path, &config, Some(&path.with_file_name("complex.dat"))).unwrap();
+    let model = Model::prepare_physcal(path, &config, Some(&path.with_file_name(initial))).unwrap();
     let mut state = State::prepare_with_derivatives(&mut backend, model, &config, false).unwrap();
     state.initialize(&mut backend).unwrap();
     let words = 5 * walkers * hops;

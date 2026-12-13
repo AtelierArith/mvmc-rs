@@ -81,7 +81,7 @@ the [near-node probe](../tests/fixtures/backflow_nodes_809/README.md) and
 the [stage profile and MPI benchmark](../c_toolbox/backflow_816/README.md).
 
 Use `NLocalSpin=0`, `NSPGaussLeg=1` and `NExUpdatePath=0` or `1`.
-Normal BackFlow excludes RBM and active OptTrans. The CPU supports
+Normal BackFlow excludes RBM and active OptTrans. Both the CPU and resident CUDA support
 `reweight=1`. The first Lanczos step requires PhysCal and excludes N-body
 operators and off-diagonal two-body terms.
 
@@ -102,11 +102,13 @@ and [C reference generation instructions](../tests/fixtures/backflow_805/README.
 | C 1.5.0 feature | CPU and MPI | Resident CUDA |
 | --- | --- | --- |
 | BackFlow optimization and PhysCal | Real and complex, normal and general orbitals | Real and complex, both orbital families, `NSPGaussLeg=1`, Gutzwiller and Jastrow, periodic and antiperiodic translations. Direct SR for Opt. |
-| BackFlow with active OptTrans, DH2/DH4 or `reweight=1` | See the orbital and reweight restrictions above | Rejected |
-| N-body interactions and Green functions | Normal and general orbitals | Rejected ([#821](https://github.com/AtelierArith/mvmc-rs/issues/821)) |
+| BackFlow with active OptTrans, DH2/DH4 or `reweight=1` | See the orbital and reweight restrictions above | Normal-orbital reweighting is supported. Active OptTrans and DH2/DH4 remain unsupported. |
+| N-body interactions and Green functions | Normal and general orbitals | Normal and general orbitals, including complex BackFlow. Interactions and BackFlow measurements require complex parameters. |
 | Grand-canonical sampling and anomalous terms | Even-particle paths, including complex general and anti-parallel orbitals | Rejected ([#822](https://github.com/AtelierArith/mvmc-rs/issues/822)) |
-| Projected paths 4–6 and `InUpdateWeight` | Supported under the corresponding C input restrictions | Path 4 supports real normal-orbital Opt and PhysCal with holes. Paths 5–6, complex or general path 4 and `InUpdateWeight` remain unsupported. ([#823](https://github.com/AtelierArith/mvmc-rs/issues/823)) |
+| Projected paths 4–6 and `InUpdateWeight` | Supported under the corresponding C input restrictions | Paths 4–6 support real normal orbitals, with holes required on path 4. See [#823](https://github.com/AtelierArith/mvmc-rs/issues/823) and [#887](https://github.com/AtelierArith/mvmc-rs/issues/887). |
 | First-step Lanczos, stabilized Power-Lanczos and separate operators | See the supported PhysCal paths below | Rejected ([#747](https://github.com/AtelierArith/mvmc-rs/issues/747), [#824](https://github.com/AtelierArith/mvmc-rs/issues/824)) |
+Resident CUDA evaluates ordered `NBodyG` products from right to left. The final slot order fixes the sign of the moved Pfaffian. The same evaluator supplies `NBodyInterAll` energies for optimization and PhysCal. `green_n_body.dat` contains real and imaginary columns in input order. With `--green-windows`, `green_n_body_windows.dat` also gives the window and operator indices.
+
 
 A BackFlow move can change the pairing of particles that stay in place.
 Resident CUDA assembles a full occupied block for each proposal and virtual

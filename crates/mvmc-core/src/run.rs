@@ -267,6 +267,14 @@ fn scale_physcal_lanczos(value: &mut Complex64, inverse_weight: Complex64, all_c
     }
 }
 
+fn warn_twist_lattice_dimensions(data: &ExpertModeData, reducer: &(impl Reducer + ?Sized)) {
+    if reducer.rank() == 0 {
+        if let Some(warning) = data.twist_lattice_warning() {
+            eprintln!("{warning}");
+        }
+    }
+}
+
 fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_complex: bool) {
     if state.energy.wc.re != 0.0 {
         let inverse = crate::c_complex::divide(Complex64::new(1.0, 0.0), state.energy.wc);
@@ -287,6 +295,7 @@ fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_
                     &mut phys.phys_cis_ajs_ckt_alt,
                     &mut phys.phys_cis_ajs_ckt_alt_dc,
                     &mut phys.phys_n_body_g,
+                    &mut phys.phys_twist,
                 ] {
                     for value in values {
                         *value *= inverse;
@@ -798,6 +807,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
         reducer,
         "PhysCal validation",
     )?;
+    warn_twist_lattice_dimensions(data, reducer);
     // C InitFile (NVMCCalMode==1) creates only the `_time_` file on rank 0; its
     // failure joins the directory-setup agreement so no extra collective is added.
     let mut run_files = None;
@@ -1254,6 +1264,7 @@ fn average_physcal_rank_contributions<R: Reducer + ?Sized>(
         &mut phys.phys_cis_ajs_ckt_alt,
         &mut phys.phys_cis_ajs_ckt_alt_dc,
         &mut phys.phys_n_body_g,
+        &mut phys.phys_twist,
         &mut phys.phys_lanczos_qqqq,
         &mut phys.phys_lanczos_qcisajsq,
         &mut phys.phys_lanczos_qcisajscktaltq,
@@ -1334,6 +1345,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         reducer,
         "optimization validation",
     )?;
+    warn_twist_lattice_dimensions(data, reducer);
     let mut run_files: Option<crate::output_files::RunFiles> = None;
     let n_steps = data.modpara.nsr_opt_itr_step.max(0) as usize;
     // Validation excludes C's unwritten leading rows for oversized windows.
@@ -2015,6 +2027,9 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
         if !phys.phys_n_body_g.is_empty() {
             reducer.allreduce_sum_c64(&mut phys.phys_n_body_g);
         }
+        if !phys.phys_twist.is_empty() {
+            reducer.allreduce_sum_c64(&mut phys.phys_twist);
+        }
         reducer.allreduce_sum_c64(&mut phys.phys_lanczos_qqqq);
         reducer.allreduce_sum_c64(&mut phys.phys_lanczos_qcisajsq);
         reducer.allreduce_sum_c64(&mut phys.phys_lanczos_qcisajscktaltq);
@@ -2219,6 +2234,7 @@ pub(crate) fn state_from_data(data: &ExpertModeData) -> Result<VmcOptimizationSt
         );
         phys.phys_n_body_g
             .resize(data.n_body_g.len(), Complex64::ZERO);
+        phys.phys_twist.resize(data.twist.len(), Complex64::ZERO);
         state.phys_quantities = Some(phys);
     }
     Ok(state)
@@ -2871,6 +2887,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         .map(|factors| context.n_body(factors, None))
                         .collect();
                     let phys = state.phys_quantities.as_mut().expect("checked above");
+                    timer.start(54);
+                    crate::observables::accumulate_twist(&mut phys.phys_twist, data, &ele_num, w);
+                    timer.stop(54);
                     for (dst, src) in phys.phys_n_body_g.iter_mut().zip(n_body) {
                         *dst += w * src;
                     }

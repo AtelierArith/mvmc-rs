@@ -96,11 +96,13 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const int* columns, const int* xyz, const double* coeff, const rcx* inv, const rcx* pf,
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
-    const int* cfg, const int* occ, int fsz) {
+    const int* cfg, const int* occ, int fsz, const double* sample_weights,
+    const rcx* opt_trans_fix) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
   int w = index % batch, p = index / batch, n = 2 * ne;
+  if (sample_weights && sample_weights[w] == 0.0) return;
   const size_t width = 2 * (size_t)np;
   double* re = D + (size_t)w * width + 2 * p;
   double* im = D + ((size_t)batch + w) * width + 2 * p;
@@ -114,7 +116,13 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     return;
   }
   rcx sum = rc(0.0, 0.0);
-  if (bf_data) {
+  if (opt_trans_fix && p == np - 1) {
+    // C calculateOptTransDiff: differentiate the only sector weight.
+    if (!lane) {
+      for (int q = 0; q < nq; ++q)
+        sum = rc_add(sum, rc_mul(opt_trans_fix[q], pf[(size_t)w * nq + q]));
+    }
+  } else if (bf_data) {
     const ResidentBackflow bf{bf_data, bf_params, ns, fsz != 0};
     const int* e = cfg + (size_t)w * n;
     const int* o = occ + (size_t)w * 2 * ns;
@@ -164,6 +172,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
   int t = index % terms, w = index / terms, n = 2 * ne, n2 = 2 * ns;
   if (!opt_all_valid(valid, w, nq)) return;
   const int* op = ops + (size_t)7 * t;
+  if (op[6]<0) return;
   const int* map = lookup + w * n2;
   const int* e = cfg + w * n;
   // Complex FSZ walkers (#714 (c)) hold rs per slot and rs-encoded operators.
@@ -222,9 +231,11 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const int* valid, rcx* fac,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz,
-    const int* bf_data, const rcx* bf_params) {
+    const int* bf_data, const rcx* bf_params, int has_nbody, const double* sample_weights) {
   int w = blockIdx.x, tid = threadIdx.x, n = 2 * ne, n2 = 2 * ns, split = fsz ? n : ne;
-  if (w >= batch || *error || (!bf_data && opt_all_valid(valid, w, nq))) return;
+  if (w>=batch || *error || (sample_weights && sample_weights[w]==0.0)) return;
+  const bool fast=!bf_data && opt_all_valid(valid,w,nq);
+  if (fast && !has_nbody) return;
   extern __shared__ char fallback_mem[];
   int* rs = reinterpret_cast<int*>(fallback_mem);
   rcx* vec = reinterpret_cast<rcx*>(rs + ((n + 1) & ~1));
@@ -237,31 +248,46 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
   const int* e = cfg + w * n;
   for (int t = 0; t < terms; ++t) {
     const int* op = ops + (size_t)7 * t;
-    if (!tid) {
-      int a, k, da, dk;
-      s_resolved = opt_resolve_any(op, map, e, ne, ns, fsz, a, k, da, dk);
-      s_a = a;
-      s_k = k;
-      s_da = da;
-      s_dk = dk;
-      s_ip = rc(0.0, 0.0);
-    }
-    __syncthreads();
-    const int resolved = s_resolved;
-    if (resolved) {
-      if (!tid) values[(size_t)w * terms + t] = rc(resolved > 0 ? 1.0 : 0.0, 0.0);
+    if (fast && op[6]>=0) continue;
+    if (op[6]<0) {
+      if (!tid) {
+        s_ip=rc(0,0);
+        s_resolved=opt_nbody(op,ops+7*(size_t)terms,rs,e,n,split,occ+w*n2,
+            ns,ng,nj,gutz,jast,proj,s_delta) ? 0 : -1;
+      }
       __syncthreads();
-      continue;
+      if (s_resolved) {
+        if (!tid) values[(size_t)w*terms+t]=rc(0,0);
+        __syncthreads();
+        continue;
+      }
+    } else {
+      if (!tid) {
+        int a, k, da, dk;
+        s_resolved = opt_resolve_any(op, map, e, ne, ns, fsz, a, k, da, dk);
+        s_a = a;
+        s_k = k;
+        s_da = da;
+        s_dk = dk;
+        s_ip = rc(0.0, 0.0);
+      }
+      __syncthreads();
+      const int resolved = s_resolved;
+      if (resolved) {
+        if (!tid) values[(size_t)w * terms + t] = rc(resolved > 0 ? 1.0 : 0.0, 0.0);
+        __syncthreads();
+        continue;
+      }
+      if (tid < 32) {
+        double d = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid)
+                       : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, nullptr,
+                                   0, 0, nullptr, nullptr, nullptr, 0);
+        if (!tid) s_delta = d;
+      }
+      for (int i = tid; i < n; i += blockDim.x)
+        rs[i] = opt_site(e, i, s_a, s_k, s_da, s_dk) + (i >= split ? ns : 0);
+      __syncthreads();
     }
-    if (tid < 32) {
-      double d = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid)
-                     : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, nullptr,
-                                 0, 0, nullptr, nullptr, nullptr, 0);
-      if (!tid) s_delta = d;
-    }
-    for (int i = tid; i < n; i += blockDim.x)
-      rs[i] = opt_site(e, i, s_a, s_k, s_da, s_dk) + (i >= split ? ns : 0);
-    __syncthreads();
     for (int q = 0; q < nq; ++q) {
       if (bf_data) bf.gather(A, nullptr, rs, n, -1, -1, q);
       else rc_gather(A, rs, n, -1, -1, slater, q, n2);
@@ -297,9 +323,9 @@ extern "C" __global__ void opt_cofactors_c(rcx* inv, const int* valid, const int
 // Complex local energy e = sum_t coefficient_t value_t (C calham.c), stored
 // as the SR vector E = [Re e; -Im e] of length 2*batch.
 extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
-    const rcx* coefficients, int terms, int batch, int* error) {
+    const rcx* coefficients, int terms, int batch, int* error, const double* sample_weights) {
   int w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w >= batch || *error) return;
+  if (w >= batch || *error || (sample_weights && sample_weights[w] == 0.0)) return;
   rcx e = rc(0.0, 0.0);
   for (int t = 0; t < terms; ++t)
     e = rc_add(e, rc_mul(coefficients[t], values[(size_t)w * terms + t]));
@@ -313,8 +339,10 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
 // Jastrow part from the real parts; Slater is scaled by D_AmpMax / max|z|
 // (cabs). The real projection parts refresh the sampler copy.
 extern "C" __global__ void opt_gauge_c(double* params, double* projection, int np, int ng,
-    int nj, int nproj, int shift, const int* error, int slater_offset) {
+    int nj, int nproj, int shift, const int* error, int slater_offset,
+    rcx* weights, const rcx* opt_trans_fix, int nq) {
   if (threadIdx.x || blockIdx.x || *error) return;
+  const int slater_end = opt_trans_fix ? np - 1 : np;
   const int gj = ng + nj;
   if (shift) {
     double average = 0;
@@ -323,16 +351,23 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
     for (int p = 0; p < gj; ++p) params[2 * p] = __dsub_rn(params[2 * p], average);
   }
   double largest = 0;
-  for (int p = slater_offset; p < np; ++p) {
+  for (int p = slater_offset; p < slater_end; ++p) {
     const double a = hypot(params[2 * p], params[2 * p + 1]);
     if (a > largest) largest = a;
   }
   if (largest > 0) {
     const double ratio = 4.0 / largest;
-    for (int p = slater_offset; p < np; ++p) {
+    for (int p = slater_offset; p < slater_end; ++p) {
       params[2 * p] = __dmul_rn(params[2 * p], ratio);
       params[2 * p + 1] = __dmul_rn(params[2 * p + 1], ratio);
     }
+  }
+  if (opt_trans_fix) {
+    // C SyncModifiedParameter normalizes OptTrans independently of Slater.
+    rcx* opt = reinterpret_cast<rcx*>(params) + slater_end;
+    const double amplitude = hypot(opt->re, opt->im);
+    if (amplitude > 0.0) *opt = rc_scale(*opt, 1.0 / amplitude);
+    for (int q = 0; q < nq; ++q) weights[q] = rc_mul(*opt, opt_trans_fix[q]);
   }
   for (int p = 0; p < nproj; ++p) projection[p] = params[2 * p];
 }

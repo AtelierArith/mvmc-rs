@@ -60,13 +60,14 @@ pub(super) struct Model {
     pub coefficients: Vec<f64>,
     /// Julia GPUOperator layout: (dest1,src1,spin1,dest2,src2,spin2,pairs).
     pub operators: Vec<i32>,
+    pub nbody: Vec<i32>,
     pub energies: Vec<f64>,
     /// Julia `get_loc_spn_array`: 1 for a local-spin site (`spin_value == 1`).
     pub localspins: Vec<i32>,
     /// Julia GPU exchange probability: 0 / 0.5 / 1 for NExUpdatePath 0 / 1 / 2.
     pub exchange: f64,
-    /// C 1.5.0 t-J path 4: hops and measured operators preserve no double occupancy.
-    pub projected_hops: bool,
+    /// C 1.5.0 projected update path (4-6), or zero for ordinary sampling.
+    pub projected_path: i32,
     /// C `AllComplexFlag != 0` (#678): `parameters`, `weights` and `energies`
     /// hold interleaved (re, im) pairs and `flags` the `2*np` real/imaginary
     /// component flags (C `OptFlag`). Projection factors use the real parts.
@@ -84,6 +85,8 @@ pub(super) struct Model {
     /// FSZ local-spin-flip probability of C getUpdateType (`vmcmake.c`):
     /// 0.5 for NExUpdatePath=2 with 2Sz=-1, 0.25 for NExUpdatePath=3.
     pub flip: f64,
+    /// 0 for the ordinary tape, 1 for explicit weights, 2 with pair spin flips enabled.
+    pub weighted_moves: i32,
 }
 
 /// Device optimization flags (0/1) and the C SetFlagShift predicates.
@@ -227,6 +230,9 @@ impl Model {
         } else {
             mvmc_core::validation::validate_para_opt(&data)?;
         }
+        if let Some(warning) = data.twist_lattice_warning() {
+            eprintln!("{warning}");
+        }
         // Preserve C's antiperiodic flag: translated_site gates QPTransSgn
         // on NMPTrans < 0. Only the plane count uses its magnitude below.
         data.modpara
@@ -249,12 +255,12 @@ impl Model {
         let fsz = data.i_flg_orbital_general != 0;
         // NExUpdatePath=3 (KondoGC local spin flips) needs general orbitals.
         let paths = if fsz { 0..=3 } else { 0..=2 };
-        if !(paths.contains(&m.nex_update_path) || m.nex_update_path == 4)
+        if !(paths.contains(&m.nex_update_path) || (4..=6).contains(&m.nex_update_path))
             || m.nsplit_size != 1
             || (!fsz && m.two_sz != 0)
         {
             return Err(
-                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4 with real normal orbitals), serial \
+                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with real normal orbitals), serial \
                  execution, and general orbitals for 2Sz != 0"
                     .into(),
             );
@@ -315,12 +321,6 @@ impl Model {
         seed: u64,
         derivatives: bool,
     ) -> Result<Self, String> {
-        if !data.n_body_g.is_empty() || !data.n_body_inter_all.is_empty() {
-            return Err("resident GPU does not support NBodyG or NBodyInterAll".into());
-        }
-        if data.update_weights.is_some() {
-            return Err("resident GPU does not support InUpdateWeight".into());
-        }
         if data.modpara.grand_canonical {
             return Err("resident GPU does not support grand canonical sampling".into());
         }
@@ -330,7 +330,12 @@ impl Model {
             return Err("unsupported electron geometry".into());
         }
         let fsz = data.i_flg_orbital_general != 0;
-        let projected_hops = data.modpara.nex_update_path == 4;
+        let path = data.modpara.nex_update_path;
+        let projected_path = if (4..=6).contains(&path) {
+            path as i32
+        } else {
+            0
+        };
         let two_sz = data.modpara.two_sz;
         let spin_free = fsz && two_sz == -1;
         // C makeInitialSample_fsz: Ne + 2Sz/2 up spins (Ne for 2Sz = -1).
@@ -347,39 +352,70 @@ impl Model {
         // probabilities of one tape uniform: path 1 exchange or hop; path 2
         // exchange, or for FSZ with 2Sz=-1 exchange or local spin flip; path 3
         // (KondoGC) hop 1/2, exchange 1/4, local spin flip 1/4.
-        let (exchange, flip) = match (data.modpara.nex_update_path, fsz, spin_free) {
-            (0 | 4, _, _) => (0.0, 0.0),
+        let (mut exchange, mut flip) = match (data.modpara.nex_update_path, fsz, spin_free) {
+            (0 | 4 | 5 | 6, _, _) => (0.0, 0.0),
             (1, _, _) => (0.5, 0.0),
             (2, true, true) => (0.5, 0.5),
             (2, _, _) => (1.0, 0.0),
             (3, true, _) => (0.25, 0.25),
-            _ => return Err("resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4 with real normal orbitals)".into()),
+            _ => return Err("resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4-6 with real normal orbitals)".into()),
         };
         let mut loc = vec![0i64; ns];
         mvmc_core::sampling::init_loc_spn(&mut loc, &data);
         let localspins: Vec<i32> = loc.iter().map(|&x| x as i32).collect();
         let nlocal = localspins.iter().filter(|&&x| x == 1).count();
+        let weighted_moves =
+            if let Some([exchange_weight, flip_weight, pair_weight]) = data.update_weights {
+                mvmc_expert_parsers::validate_update_weights(&data)?;
+                if flip_weight > 0.0 && nlocal == 0 {
+                    return Err("resident GPU LocalSpinFlip weight requires a local spin".into());
+                }
+                exchange = exchange_weight;
+                flip = flip_weight.min(1.0 - exchange_weight);
+                if pair_weight > 0.0 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
         // Julia initial_gpu_state (`cuda_initial_sampling.jl:87`).
         if nlocal > 2 * ne || 2 * ne > 2 * ns - nlocal {
             return Err("infeasible local-spin filling".into());
         }
         let input_complex = mvmc_core::get_all_complex_flag(&data)?;
         let complex = input_complex || data.backflow.is_some();
-        if projected_hops && (complex || fsz || nlocal != 0 || 2 * ne >= ns) {
+        if projected_path != 0 && (complex || fsz || nlocal != 0) {
+            return Err(
+                "resident GPU NExUpdatePath=4-6 requires real normal orbitals and no local spins"
+                    .into(),
+            );
+        }
+        if matches!(projected_path, 4 | 5) && 2 * ne > ns {
+            return Err("resident GPU NExUpdatePath=4-5 requires real normal orbitals, no local spins and at most one electron per site".into());
+        }
+        if projected_path == 4 && 2 * ne == ns {
             return Err("resident GPU NExUpdatePath=4 requires real normal orbitals, no local spins and a nonempty hole sector".into());
         }
         // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
         // (complex FSZ follows the complex-mode families below). C FSZ has no
-        // RBM (vmccal_fsz.c); DH2/DH4 and OptTrans have no resident FSZ
-        // kernels. Checked before the parameter values.
+        // RBM (vmccal_fsz.c). DH2/DH4 are unavailable in resident FSZ.
+        // The C 1.5 single-sector FSZ BackFlow combination supplies OptTrans.
         let layout = data.projection_layout();
+        let nopt = data.count_opt_trans_parameters();
+        let backflow_opttrans =
+            fsz && data.backflow.is_some() && nopt == 1 && data.n_qp_opt_trans == 1;
+        if data.backflow.is_some() && nopt > 0 && !backflow_opttrans {
+            return Err("resident BackFlow OptTrans requires FSZ and a single sector".into());
+        }
         if data.backflow.is_some() && layout.n_dh2 + layout.n_dh4 > 0 {
             return Err("resident BackFlow does not support DH2/DH4 projections".into());
         }
         if fsz
             && (data.has_rbm_terms()
                 || data.count_rbm_parameters() > 0
-                || data.count_opt_trans_parameters() > 0
+                || (nopt > 0 && !backflow_opttrans)
                 || layout.n_dh2 + layout.n_dh4 > 0)
         {
             return Err(
@@ -425,11 +461,10 @@ impl Model {
         }
         // C setmemory.c: OptTrans = Para + NProj + NRBM + NSlater, one weight
         // per sector of NQPFull = NQPFix * NQPOptTrans (readdef.c:984-1017).
-        let nopt = data.count_opt_trans_parameters();
         let slater_end = np - nopt.min(np);
         if nopt > 0
             && (data.n_qp_opt_trans.max(1) as usize != nopt
-                || nproj + nrbm + data.slater_params.len() + nopt != np)
+                || data.slater_offset() + data.slater_params.len() + nopt != np)
         {
             return Err("resident GPU OptTrans requires one weight per NQPOptTrans sector".into());
         }
@@ -456,11 +491,11 @@ impl Model {
         }
         if let Some(bf) = &data.backflow {
             if data.modpara.nsp_gauss_leg != 1
-                || data.modpara.reweight != 0
+                || (fsz && data.modpara.reweight == 1)
                 || bf.ranges.len() != ns
             {
                 return Err(
-                    "resident BackFlow requires one spin-quadrature point and reweight=0".into(),
+                    "resident BackFlow requires one spin-quadrature point and excludes FSZ reweighting".into(),
                 );
             }
             flags[2 * (nproj + nrbm) + 1] = 0;
@@ -499,7 +534,7 @@ impl Model {
         let (rbm, nneuron) = rbm_tables(&data)?;
         // Complex mode supports Gutzwiller/Jastrow projections and normal
         // orbitals (#678). These families have no complex resident kernels yet.
-        if complex && (nrbm > 0 || nopt > 0 || n2 + n4 > 0 || nlocal > 0) {
+        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans) || n2 + n4 > 0 || nlocal > 0) {
             return Err(
                 "resident GPU complex mode does not support RBM, OptTrans, DH2/DH4 or local spins"
                     .into(),
@@ -547,12 +582,23 @@ impl Model {
             if weights.qp_fix_weight.len() * nopt != nq {
                 return Err("QP weight geometry mismatch".into());
             }
-            weights
-                .qp_fix_weight
-                .iter()
-                .copied()
-                .map(real)
-                .collect::<Result<Vec<_>, _>>()?
+            if backflow_opttrans {
+                if !weights.qp_fix_weight.iter().copied().all(finite) {
+                    return Err("nonfinite GPU fixed QP weight".into());
+                }
+                weights
+                    .qp_fix_weight
+                    .iter()
+                    .flat_map(|x| [x.re, if input_complex { x.im } else { 0.0 }])
+                    .collect()
+            } else {
+                weights
+                    .qp_fix_weight
+                    .iter()
+                    .copied()
+                    .map(real)
+                    .collect::<Result<Vec<_>, _>>()?
+            }
         } else {
             vec![]
         };
@@ -829,6 +875,12 @@ impl Model {
                 coefficient(t.value)?,
             )?;
         }
+        let mut nbody = Vec::new();
+        for (factors, value) in &data.n_body_inter_all {
+            append_nbody(&mut operators, &mut nbody, ns, factors)?;
+            let value = coefficient(*value)?;
+            energies.extend([value.re, value.im]);
+        }
         let mut backflow = Vec::new();
         if let Some(bf) = &data.backflow {
             let mut offset = 0;
@@ -895,15 +947,17 @@ impl Model {
             coordinates,
             coefficients,
             operators,
+            nbody,
             energies,
             localspins,
             exchange,
-            projected_hops,
+            projected_path,
             complex,
             fsz,
             nup,
             spin_free,
             flip,
+            weighted_moves,
         })
     }
 }
@@ -1048,4 +1102,24 @@ fn rbm_tables(data: &ExpertModeData) -> Result<(Vec<i32>, usize), String> {
         }
     }
     Ok((tab, h_total))
+}
+
+/// Negative pair counts tag variable-length products. Offsets count integers
+/// from the end of all seven-word headers, including measurement operators.
+/// The shared CPU validator checks site, spin, order and scalar restrictions.
+pub(super) fn append_nbody(
+    ops: &mut Vec<i32>,
+    payload: &mut Vec<i32>,
+    ns: usize,
+    factors: &[[usize; 4]],
+) -> Result<(), String> {
+    let offset = i32::try_from(payload.len()).map_err(|_| "N-body offset overflow")?;
+    let count = i32::try_from(factors.len()).map_err(|_| "N-body order overflow")?;
+    for &[i, s, j, t] in factors {
+        payload.push(i32::try_from(i + s * ns).map_err(|_| "N-body site overflow")?);
+        payload.push(i32::try_from(j + t * ns).map_err(|_| "N-body site overflow")?);
+    }
+    i32::try_from(payload.len()).map_err(|_| "N-body payload overflow")?;
+    ops.extend([offset, 0, 0, 0, 0, 0, -count]);
+    Ok(())
 }
