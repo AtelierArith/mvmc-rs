@@ -61,6 +61,29 @@ directed hoppings `1 ± 0.125i`, on-site coupling 4, mixing 0.5 and seed 1.
 Both builds produced the same final energy and particle number at output
 precision for these inputs.
 
+### Orbital export contractions
+
+The anti-parallel export contracts the occupied spin blocks with a plain
+transpose. General and anti-parallel-plus-parallel output forms the product of
+the conjugated even and odd columns, then subtracts its transpose. C subtracts
+each adjacent orbital pair's contributions before accumulating. The contraction
+changes that grouping and can round differently. The existing orbital projector
+and SFMT noise comparisons pass for all ten C fixtures. An unmodified C 1.5.0
+UHF build reproduced the eight stored orbital files of the anti-parallel,
+anti-parallel-plus-parallel and general sample inputs byte for byte.
+
+The following measurements isolate orbital matrix assembly, including operand
+packing and output allocation. They exclude diagonalization and file output.
+The test used complex synthetic inputs with half filling, Rust 1.99.1
+`test-fast`, one CPU pinned on a Linux x86_64 Xeon E5-2699 v3, and a serial
+tenferro engine. Each result is the median of seven interleaved warmed samples.
+
+| Sites | AP scalar (µs) | AP tenferro (µs) | General scalar (µs) | General tenferro (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 2.14 | 8.24 | 15.29 | 13.44 |
+| 64 | 966.83 | 82.90 | 4887.96 | 249.55 |
+| 128 | 4979.17 | 332.56 | 104197.10 | 3597.05 |
+
 ## Large normal Slater matrices and initialization retries (#526)
 
 Normal sampling validates each initial electron placement using the complex

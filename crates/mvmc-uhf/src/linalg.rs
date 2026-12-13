@@ -57,26 +57,122 @@ pub(crate) fn green_product(
     l: &[Complex64],
     out: &mut [Complex64],
 ) -> tenferro_tensor::Result<()> {
-    let r = TypedTensorView::from_col_major(&[rows, occupied], r)?.into_tensor_read()?;
-    let l = TypedTensorView::from_col_major(&[occupied, rows], l)?.into_tensor_read()?;
+    let r = TypedTensorView::from_col_major(&[rows, occupied], r)?;
+    let l = TypedTensorView::from_col_major(&[occupied, rows], l)?;
+    occupied_product_into(engine, rows, r, l, 0, out)
+}
+
+fn occupied_product_into(
+    engine: &mut CpuEngine,
+    rows: usize,
+    left: TypedTensorView<'_, Complex64>,
+    right: TypedTensorView<'_, Complex64>,
+    right_axis: usize,
+    out: &mut [Complex64],
+) -> tenferro_tensor::Result<()> {
     let out = TypedTensorViewMut::from_col_major(&[rows, rows], out)?;
     let contract = DotGeneralConfig {
         lhs_contracting_dims: [1].into_iter().collect(),
-        rhs_contracting_dims: [0].into_iter().collect(),
+        rhs_contracting_dims: [right_axis].into_iter().collect(),
         lhs_batch_dims: Default::default(),
         rhs_batch_dims: Default::default(),
     };
     engine.dot_general_read_into(
-        r,
-        l,
+        left.into_tensor_read()?,
+        right.into_tensor_read()?,
         &contract,
         TensorWrite::from_view(TensorViewMut::C64(out)),
     )
 }
 
+/// C's anti-parallel orbital export uses the transpose without conjugation.
+pub(crate) fn orbital_pair_product(
+    engine: &mut CpuEngine,
+    rows: usize,
+    occupied: usize,
+    left: &[Complex64],
+    right: &[Complex64],
+) -> tenferro_tensor::Result<Vec<Complex64>> {
+    let mut out = vec![Complex64::ZERO; rows * rows];
+    if occupied != 0 {
+        let shape = [rows, occupied];
+        let lhs = TypedTensorView::from_col_major(&shape, &left[..rows * occupied])?;
+        let rhs = TypedTensorView::from_col_major(&shape, &right[..rows * occupied])?;
+        occupied_product_into(engine, rows, lhs, rhs, 1, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// The general-orbital export pairs conjugated adjacent eigenvectors.
+pub(crate) fn antisymmetric_orbital_pair_product(
+    engine: &mut CpuEngine,
+    rows: usize,
+    pairs: usize,
+    vectors: &[Complex64],
+) -> tenferro_tensor::Result<Vec<Complex64>> {
+    let mut even = Vec::with_capacity(rows * pairs);
+    let mut odd = Vec::with_capacity(rows * pairs);
+    for pair in vectors[..2 * rows * pairs].chunks_exact(2 * rows) {
+        let (u, v) = pair.split_at(rows);
+        even.extend(u.iter().map(|z| z.conj()));
+        odd.extend(v.iter().map(|z| z.conj()));
+    }
+    let mut out = orbital_pair_product(engine, rows, pairs, &even, &odd)?;
+    // C subtracts the two products of each pair before summing. Contract the
+    // even/odd columns once and subtract its transpose, preserving skew symmetry.
+    for col in 0..rows {
+        out[col + col * rows] = Complex64::ZERO;
+        for row in 0..col {
+            let upper = row + col * rows;
+            let lower = col + row * rows;
+            let [a, b] = [out[upper], out[lower]];
+            out[upper] = a - b;
+            out[lower] = b - a;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orbital_products_follow_c_transpose_and_conjugation() {
+        let rows = 4;
+        let pairs = 2;
+        let vectors: Vec<_> = (0..rows * rows)
+            .map(|k| Complex64::new(k as f64 - 5.0, ((3 * k) % 7) as f64 - 2.0))
+            .collect();
+        let mut engine = CpuEngine::serial();
+        let ap = orbital_pair_product(&mut engine, rows, pairs, &vectors, &vectors[8..]).unwrap();
+        let general =
+            antisymmetric_orbital_pair_product(&mut engine, rows, pairs, &vectors).unwrap();
+        for j in 0..rows {
+            for i in 0..rows {
+                let p = i + rows * j;
+                let ap_expected: Complex64 = (0..pairs)
+                    .map(|k| vectors[i + rows * k] * vectors[j + rows * (k + pairs)])
+                    .sum();
+                let general_expected: Complex64 = (0..pairs)
+                    .map(|k| {
+                        let even = rows * 2 * k;
+                        let odd = even + rows;
+                        vectors[i + even].conj() * vectors[j + odd].conj()
+                            - vectors[i + odd].conj() * vectors[j + even].conj()
+                    })
+                    .sum();
+                // Two terms with component magnitudes below 10.
+                let atol = 4096.0 * f64::EPSILON;
+                assert!((ap[p] - ap_expected).norm() <= atol);
+                assert!((general[p] - general_expected).norm() <= atol);
+            }
+        }
+        let empty = antisymmetric_orbital_pair_product(&mut engine, rows, 0, &vectors).unwrap();
+        assert!(empty
+            .into_iter()
+            .all(|z| z == Complex64::ZERO && z.re.is_sign_positive() && z.im.is_sign_positive()));
+    }
 
     #[test]
     fn upper_hermitian_eigensolve_preserves_singular_eigenspace() {
