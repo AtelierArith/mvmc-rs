@@ -456,11 +456,12 @@ pub(crate) fn run(
         }
     }
     let fit = (|| {
-        let fit = solver::solve(&sums, n)?;
+        let mut engine = crate::tenferro_engine::SerialEngine::new();
+        let fit = solver::solve(&mut engine, &sums, n)?;
         let mut leave = Vec::new();
         for b in matrices.chunks_exact(sums.len()) {
             let without: Vec<_> = sums.iter().zip(b).map(|(s, x)| s - x).collect();
-            leave.push(solver::solve(&without, n)?.second.re);
+            leave.push(solver::solve(&mut engine, &without, n)?.second.re);
         }
         Ok((fit, leave))
     })();
