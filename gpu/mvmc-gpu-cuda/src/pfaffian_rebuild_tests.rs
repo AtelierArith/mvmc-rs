@@ -41,6 +41,52 @@ fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {
     }
 }
 
+fn rebuild(
+    engine: &mut CudaEngine,
+    kernel: &str,
+    input: &[f64],
+    n: usize,
+    lanes: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<i32>) {
+    let count = input.len() / (n * n * lanes);
+    with_raw_exec(engine, "pfaffian.rebuild.probe", |exec| {
+        let module = crate::load_module(exec, SOURCE, &["pfinv_f64", "pfinv_c64"])?;
+        let a = exec.alloc_f64(input.len())?;
+        let w = exec.alloc_f64(input.len())?;
+        let out = exec.alloc_f64(input.len())?;
+        let pf = exec.alloc_f64(count * lanes)?;
+        let status = exec.alloc_bytes(count * 4)?;
+        let mut host = (
+            vec![0.0; input.len()],
+            vec![0.0; count * lanes],
+            vec![0i32; count],
+        );
+        let (nt, shared) = super::launch_geometry(n, 8, lanes);
+        unsafe {
+            exec.upload(exec.ptr(&a)?, input)?;
+            exec.launch(
+                module.function(kernel)?,
+                (count as u32, 1, 1),
+                nt,
+                shared,
+                &[
+                    Arg::P(exec.ptr(&a)?),
+                    Arg::P(exec.ptr(&w)?),
+                    Arg::P(exec.ptr(&out)?),
+                    Arg::P(exec.ptr(&pf)?),
+                    Arg::P(exec.ptr(&status)?),
+                    Arg::I(n as i32),
+                ],
+            )?;
+            exec.download(&mut host.0, exec.ptr(&out)?)?;
+            exec.download(&mut host.1, exec.ptr(&pf)?)?;
+            exec.download(&mut host.2, exec.ptr(&status)?)?;
+        }
+        Ok(host)
+    })
+    .unwrap()
+}
+
 fn check<T: PfScalar + TestScalar>(engine: &mut CudaEngine, kernel: &str) {
     for n in [24, 26, 64, 128, 130, 256] {
         let count = 5;
@@ -48,42 +94,7 @@ fn check<T: PfScalar + TestScalar>(engine: &mut CudaEngine, kernel: &str) {
         input[4 * n * n..].fill(T::zero_value());
         let expected = pfaffian_inverse_batched(&Backend::CpuPfapack, &input, n, count, 1).unwrap();
         let lanes = T::lanes();
-        let (actual, pf, status) = with_raw_exec(engine, "pfaffian.rebuild.probe", |exec| {
-            let module = crate::load_module(exec, SOURCE, &["pfinv_f64", "pfinv_c64"])?;
-            let a = exec.alloc_f64(input.len() * lanes)?;
-            let w = exec.alloc_f64(input.len() * lanes)?;
-            let out = exec.alloc_f64(input.len() * lanes)?;
-            let pf = exec.alloc_f64(count * lanes)?;
-            let status = exec.alloc_bytes(count * 4)?;
-            let mut host = (
-                vec![0.0; input.len() * lanes],
-                vec![0.0; count * lanes],
-                vec![0i32; count],
-            );
-            let (nt, shared) = super::launch_geometry(n, 8, lanes);
-            unsafe {
-                exec.upload(exec.ptr(&a)?, T::as_f64_lanes(&input))?;
-                exec.launch(
-                    module.function(kernel)?,
-                    (count as u32, 1, 1),
-                    nt,
-                    shared,
-                    &[
-                        Arg::P(exec.ptr(&a)?),
-                        Arg::P(exec.ptr(&w)?),
-                        Arg::P(exec.ptr(&out)?),
-                        Arg::P(exec.ptr(&pf)?),
-                        Arg::P(exec.ptr(&status)?),
-                        Arg::I(n as i32),
-                    ],
-                )?;
-                exec.download(&mut host.0, exec.ptr(&out)?)?;
-                exec.download(&mut host.1, exec.ptr(&pf)?)?;
-                exec.download(&mut host.2, exec.ptr(&status)?)?;
-            }
-            Ok(host)
-        })
-        .unwrap();
+        let (actual, pf, status) = rebuild(engine, kernel, T::as_f64_lanes(&input), n, lanes);
         let to_complex =
             |data: &[f64]| Complex64::new(data[0], if lanes == 2 { data[1] } else { 0.0 });
         let expected_pf = T::as_f64_lanes(&expected.pf);
@@ -273,4 +284,62 @@ fn full_panel_rebuilds_match_cpu_and_inverse_residuals() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     check::<f64>(&mut engine, "pfinv_f64");
     check::<Complex64>(&mut engine, "pfinv_c64");
+}
+
+#[test]
+#[ignore = "requires CUDA; full-skew C 1.5 separator recovery"]
+fn full_skew_rebuild_checks_every_paired_divisor_after_a_separator() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    // The n=6 case comes from C v1.5.0 test/full_skew_recovery_unit.c.
+    // Larger sizes exercise the panel and optimized LTL launch paths.
+    for n in [6, 64, 128, 130] {
+        for (kernel, lanes) in [("pfinv_f64", 1), ("pfinv_c64", 2)] {
+            let plane_len = n * n * lanes;
+            let mut input = vec![0.0; 4 * plane_len];
+            let mut pf_expected = Complex64::new(1.0, 0.0);
+            let mut inverse_expected = vec![Complex64::new(0.0, 0.0); n * n];
+            for (plane, first) in [1.5, 0.0, 1e-310, f64::NAN].into_iter().enumerate() {
+                for i in (0..n).step_by(2) {
+                    let re = match i {
+                        0 => first,
+                        2 => 2.5,
+                        4 => 3.5,
+                        _ => 1.0,
+                    };
+                    let im = if lanes == 2 && i == 2 { 0.25 } else { 0.0 };
+                    let upper = (i + (i + 1) * n) * lanes + plane * plane_len;
+                    let lower = (i + 1 + i * n) * lanes + plane * plane_len;
+                    input[upper] = re;
+                    input[lower] = -re;
+                    if lanes == 2 {
+                        input[upper + 1] = im;
+                        input[lower + 1] = -im;
+                    }
+                    if plane == 0 {
+                        let value = Complex64::new(re, im);
+                        pf_expected *= value;
+                        inverse_expected[i + (i + 1) * n] = -value.inv();
+                        inverse_expected[i + 1 + i * n] = value.inv();
+                    }
+                }
+            }
+            let (inv, pf, status) = rebuild(&mut engine, kernel, &input, n, lanes);
+            assert_eq!(
+                status,
+                [0, n as i32 - 2, -1, n as i32 - 2],
+                "{kernel} n={n}"
+            );
+            let scalar =
+                |data: &[f64]| Complex64::new(data[0], if lanes == 2 { data[1] } else { 0.0 });
+            assert!(
+                (scalar(&pf) - pf_expected).norm() <= 1e-13,
+                "{kernel} n={n}"
+            );
+            for (entry, expected) in inv[..plane_len].chunks_exact(lanes).zip(inverse_expected) {
+                assert!((scalar(entry) - expected).norm() <= 1e-14, "{kernel} n={n}");
+            }
+            assert!(pf[lanes..].iter().all(|&value| value == 0.0));
+            assert!(inv[plane_len..].iter().all(|&value| value == 0.0));
+        }
+    }
 }
