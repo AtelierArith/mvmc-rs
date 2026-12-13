@@ -65,8 +65,9 @@ __device__ int pfinv_factor_status(const T* A, const int* piv, int n, int info, 
   int flips = 0;
   for (int i = 0; i < n; ++i) flips += (piv[i] != i);
   if (flips & 1) pf = zero - pf;
-  *result = pf;
-  return TR::finite(pf) ? 0 : -1;
+  const bool finite = TR::finite(pf);
+  if (finite || info == 0) *result = pf;
+  return finite ? 0 : -1;
 }
 
 // Match the C 1.5 recovery check before publishing a newly usable plane.

@@ -295,10 +295,10 @@ fn full_skew_rebuild_checks_every_paired_divisor_after_a_separator() {
     for n in [6, 64, 128, 130] {
         for (kernel, lanes) in [("pfinv_f64", 1), ("pfinv_c64", 2)] {
             let plane_len = n * n * lanes;
-            let mut input = vec![0.0; 4 * plane_len];
+            let mut input = vec![0.0; 5 * plane_len];
             let mut pf_expected = Complex64::new(1.0, 0.0);
             let mut inverse_expected = vec![Complex64::new(0.0, 0.0); n * n];
-            for (plane, first) in [1.5, 0.0, 1e-310, f64::NAN].into_iter().enumerate() {
+            for (plane, first) in [1.5, 0.0, 1e-310, f64::NAN, 1e308].into_iter().enumerate() {
                 for i in (0..n).step_by(2) {
                     let re = match i {
                         0 => first,
@@ -326,7 +326,7 @@ fn full_skew_rebuild_checks_every_paired_divisor_after_a_separator() {
             let (inv, pf, status) = rebuild(&mut engine, kernel, &input, n, lanes);
             assert_eq!(
                 status,
-                [0, n as i32 - 2, -1, n as i32 - 2],
+                [0, n as i32 - 2, -1, n as i32 - 2, -1],
                 "{kernel} n={n}"
             );
             let scalar =
