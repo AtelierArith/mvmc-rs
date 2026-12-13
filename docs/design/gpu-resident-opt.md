@@ -468,6 +468,55 @@ summation order, so it measures CG's own rounding sensitivity.
   latches status 7, and the parameters are unchanged. 20-step runs repeat
   exactly after an interleaved run.
 
+**CG products and early stop** (#859). The resident CG keeps `cg_ty` and
+`cg_oy`. Both kernels read the device stop flag before reading the sampled
+matrix. The host submits a bounded iteration envelope once, including the
+optional fallback. Public tenferro 0.13.0 TensorDot cannot predicate the
+contraction on that device flag. A host-side predicate would need a transfer
+and a synchronization inside the loop.
+
+The test `resident_cg_tensor_product_active_and_stopped_costs` compares the two
+guarded kernels with unconditional public typed FP64 `O^T v` and `O y` on
+64-walker inputs. Inactive rows in `v` are zero. An untimed correction applies
+the nonzero sample mean, inverse walker count, diagonal shift and output mask
+and checks the resulting product against the existing kernels. The timed
+public pair is a lower bound for a complete device implementation. The stopped
+control checks that the guarded kernels preserve the output. Every measured
+batch moves zero bytes across the host/device boundary and synchronizes once
+at the end.
+
+On a GeForce RTX 3060 with CUDA 12.9.1, cuTENSOR 2.9.0 and tenferro
+0.13.0, these are the median host wall times per pair from seven warm
+batches of 128 pairs:
+
+| Parameters | Guarded active (µs) | Guarded stopped (µs) | Public pair (µs) |
+| --- | ---: | ---: | ---: |
+| 100 (L16 shape) | 11.833 | 5.237 | 14.890 |
+| 772 (L128 shape) | 13.492 | 4.909 | 15.221 |
+
+The public pair costs more even while CG is active, and costs 2.8–3.1×
+as much after a stop. The same test timed two complete Opt updates with
+64 walkers, warm after one untimed repetition, using a 25-iteration
+envelope. With both solves reaching the cap (status `[-26, -26]`) or both
+stopping immediately (status `[0, 0]`), the existing loop took 3.387 or
+2.375 ms at L16 and 52.483 or 51.291 ms at L128. Sampling remains part of
+these totals. Both cases moved zero bytes and synchronized once in the loop.
+
+With CUDA and the cuTENSOR shared library available to tenferro, rerun the
+measurement from the repository root using:
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cargo nextest run \
+  --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --lib \
+  --run-ignored all --test-threads 1 --success-output final \
+  -E 'test(resident_cg_tensor_product_active_and_stopped_costs)'
+```
+
+CG tests at L16 also compare the fixed-input CPU residual and status for
+plain CG and DiagScale, including fallback in both directions and exhaustion
+of both solves. A future public contraction could be reconsidered if the
+backend supports device-conditioned execution with the same transfer budget.
+
 **DiagScale, fallback and RescaleSmat** (#694). C 1.4.0 adds these to
 `StochasticOptCG_real`; Julia GPU has none of them, so the reference is again
 the CPU port (`SampledSrOperator::solve_variant` and `stochastic_opt_cg`).
