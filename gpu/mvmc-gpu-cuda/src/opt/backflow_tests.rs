@@ -32,7 +32,7 @@ fn resident_backflow_rejects_unimplemented_combinations() {
     reject(projected, "NExUpdatePath");
     let mut reweighted = model.data.clone();
     reweighted.modpara.reweight = 1;
-    reject(reweighted, "reweight=0");
+    assert!(Model::from_data(reweighted, model.seed).is_ok());
     let nbody = Model::prepare_physcal(
         &base.join("namelist_nbody_complex.def"),
         &config,
