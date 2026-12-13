@@ -272,8 +272,26 @@ fn gpu_error(message: impl Into<String>) -> tenferro_tensor::Error {
     tenferro_tensor::Error::unsupported("resident Opt", message.into())
 }
 fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> tenferro_tensor::Result<DeviceBuffer> {
-    let b = exec.alloc_bytes(std::mem::size_of_val(values).max(1))?;
-    // SAFETY: allocation has exactly the source slice's size; scope synchronizes.
+    upload_into(
+        exec,
+        exec.alloc_bytes(std::mem::size_of_val(values))?,
+        values,
+    )
+}
+
+fn upload_f64(exec: &RawExec<'_, '_>, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
+    upload_into(exec, exec.alloc_f64(values.len())?, values)
+}
+
+fn upload_into<T: Copy>(
+    exec: &RawExec<'_, '_>,
+    b: DeviceBuffer,
+    values: &[T],
+) -> tenferro_tensor::Result<DeviceBuffer> {
+    if b.byte_len() < std::mem::size_of_val(values) {
+        return Err(gpu_error("device upload exceeds buffer capacity"));
+    }
+    // SAFETY: validated capacity and the scope synchronizes before returning.
     unsafe {
         exec.upload(exec.ptr(&b)?, values)?;
     }
@@ -474,12 +492,12 @@ impl State {
             // SR runs on C's 2*NPara real components in complex mode, on the
             // stacked [Re O; Im O] derivative rows (opt/complex.cu).
             let np = sr;
-            let alloc = |count: usize, size: usize| exec.alloc_bytes((count * size).max(1));
+            let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
             let sr_np = if derivatives { np } else { 0 };
             // SR-CG never forms the parameter Gram matrix (C stcopt_cg.c).
             let use_cg = derivatives && model.data.modpara.nsrcg != 0;
             let direct_np = if use_cg { 0 } else { sr_np };
-            let gram = alloc(direct_np * direct_np, 8)?;
+            let gram = exec.alloc_f64(direct_np * direct_np)?;
             // SAFETY: this is the allocated square FP64 matrix on this context.
             let workspace_len = if derivatives && !use_cg {
                 unsafe { exec.dpotrf_workspace(exec.ptr(&gram)?, np)? }
@@ -487,42 +505,42 @@ impl State {
                 0
             };
             Ok(Buffers {
-                parameters: std::sync::Arc::new(upload(exec, &model.parameters)?),
+                parameters: std::sync::Arc::new(upload_f64(exec, &model.parameters)?),
                 flags: upload(exec, &model.flags)?,
                 pa: upload(exec, &model.pa)?,
                 pb: upload(exec, &model.pb)?,
                 sa: upload(exec, &model.sa)?,
                 sb: upload(exec, &model.sb)?,
-                cs: upload(exec, &model.cs)?,
-                cc: upload(exec, &model.cc)?,
-                ss: upload(exec, &model.ss)?,
+                cs: upload_f64(exec, &model.cs)?,
+                cc: upload_f64(exec, &model.cc)?,
+                ss: upload_f64(exec, &model.ss)?,
                 columns: upload(exec, &model.columns)?,
                 xyz: upload(exec, &model.coordinates)?,
-                coefficients: upload(exec, &model.coefficients)?,
+                coefficients: upload_f64(exec, &model.coefficients)?,
                 operators: upload(exec, &model.operators)?,
-                energies: upload(exec, &model.energies)?,
-                fix: upload(exec, &model.fix)?,
-                lookup: alloc(w * 2 * model.ns, 4)?,
-                counts: alloc(w * geom.nproj, 4)?,
-                overlaps: alloc(w * lanes, 8)?,
-                logs: alloc(w, 8)?,
-                derivatives: alloc(lanes * w * sr_np, 8)?,
-                values: alloc(w * model.energies.len(), 8)?,
-                local_energy: alloc(lanes * w, 8)?,
-                mean: alloc(sr_np + 1, 8)?,
+                energies: upload_f64(exec, &model.energies)?,
+                fix: upload_f64(exec, &model.fix)?,
+                lookup: alloc_i32(w * 2 * model.ns)?,
+                counts: alloc_i32(w * geom.nproj)?,
+                overlaps: exec.alloc_f64(w * lanes)?,
+                logs: exec.alloc_f64(w)?,
+                derivatives: exec.alloc_f64(lanes * w * sr_np)?,
+                values: exec.alloc_f64(w * model.energies.len())?,
+                local_energy: exec.alloc_f64(lanes * w)?,
+                mean: exec.alloc_f64(sr_np + 1)?,
                 gram,
-                ho: alloc(sr_np, 8)?,
-                variance: alloc(sr_np, 8)?,
-                cutoff: alloc(1, 8)?,
-                rhs: alloc(sr_np, 8)?,
-                info: alloc(2, 4)?,
-                workspace: alloc(workspace_len, 8)?,
+                ho: exec.alloc_f64(sr_np)?,
+                variance: exec.alloc_f64(sr_np)?,
+                cutoff: exec.alloc_f64(1)?,
+                rhs: exec.alloc_f64(sr_np)?,
+                info: alloc_i32(2)?,
+                workspace: exec.alloc_f64(workspace_len)?,
                 workspace_len,
-                history: alloc(config.nsteps, 8)?,
-                initial_tape: alloc(w * (n + 2 * model.ns + 16), 4)?,
-                initial_scratch: alloc(w * (n + model.ns), 4)?,
-                candidate: alloc(w, 4)?,
-                remaining: alloc(1, 4)?,
+                history: exec.alloc_f64(config.nsteps)?,
+                initial_tape: alloc_i32(w * (n + 2 * model.ns + 16))?,
+                initial_scratch: alloc_i32(w * (n + model.ns))?,
+                candidate: alloc_i32(w)?,
+                remaining: alloc_i32(1)?,
                 cg: match cg_limit {
                     Some(limit) => {
                         let fallback = model.data.modpara.nsrcg_fallback;

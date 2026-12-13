@@ -227,8 +227,6 @@ impl ResidentInterval {
             let valid = exec.alloc_bytes(geom.walkers * geom.nqp * 4)?;
             // SAFETY: newly allocated buffers have exactly these sizes.
             unsafe {
-                exec.zero_bytes(exec.ptr(&error)?, 4)?;
-                exec.zero_bytes(exec.ptr(&total_accepts)?, geom.walkers * 4)?;
                 exec.upload(exec.ptr(&valid)?, &vec![1i32; geom.walkers * geom.nqp])?;
             }
             Ok(Self {
@@ -240,8 +238,8 @@ impl ResidentInterval {
                 // n>=128 uses four queued (u,v) pairs plus two dots per pair
                 // and one ratio. This is smaller than the validated inverse.
                 // The complex sampler (#678) uses immediate updates only.
-                delayed: exec.alloc_bytes(if geom.n >= 128 && !complex {
-                    geom.walkers * geom.nqp * (8 * geom.n + 9) * 8
+                delayed: exec.alloc_f64(if geom.n >= 128 && !complex {
+                    geom.walkers * geom.nqp * (8 * geom.n + 9)
                 } else {
                     1
                 })?,
@@ -382,14 +380,13 @@ impl ResidentInterval {
         self.rbm = Some(
             with_raw_exec(backend, "mvmc.resident.rbm", |exec| {
                 let t = exec.alloc_bytes(tables.len() * 4)?;
-                let w = exec.alloc_bytes(weights.len() * 8)?;
-                let theta = exec.alloc_bytes(g.walkers * nneuron.max(1) * 8)?;
+                let w = exec.alloc_f64(weights.len())?;
+                let theta = exec.alloc_f64(g.walkers * nneuron.max(1))?;
                 // SAFETY: allocated with exactly the table/coefficient sizes;
                 // theta is written by the MakeRBMCnt kernel before any read.
                 unsafe {
                     exec.upload(exec.ptr(&t)?, tables)?;
                     exec.upload(exec.ptr(&w)?, weights)?;
-                    exec.zero_bytes(exec.ptr(&theta)?, g.walkers * nneuron.max(1) * 8)?;
                 }
                 Ok(ResidentRbm {
                     tables: t,

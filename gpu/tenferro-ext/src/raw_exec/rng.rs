@@ -1,7 +1,7 @@
 //! cuRAND library stream used by Julia's `CUDA.rand(UInt32, ...)`.
 //! This is the library's interleaved XORWOW sequence, not `curand_init` per walker.
 
-use super::{backend, driver, driver_sys, DeviceBuffer, RawExec};
+use super::{backend, driver, driver_sys, CudaRuntimeIdentity, DeviceBuffer, RawExec};
 use cudarc::curand::{result as curand, sys};
 
 /// Independently owned cuRAND generator, retaining its device's primary context.
@@ -11,10 +11,11 @@ pub struct DeviceRng {
     handle: sys::curandGenerator_t,
     ctx: driver_sys::CUcontext,
     device: driver_sys::CUdevice,
+    runtime: CudaRuntimeIdentity,
 }
 
 // SAFETY: use is exclusive, scopes synchronize before returning, and each operation
-// checks the current context. Drop binds the retained context on the dropping thread.
+// checks the current runtime. Drop binds the retained context on the dropping thread.
 unsafe impl Send for DeviceRng {}
 
 impl DeviceRng {
@@ -45,16 +46,17 @@ impl DeviceRng {
             handle,
             ctx,
             device,
+            runtime: exec.identity.clone(),
         };
         rng.reseed(exec, seed)?;
         Ok(rng)
     }
 
     fn bind(&mut self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<()> {
-        if exec.context != self.ctx {
+        if exec.context != self.ctx || exec.identity != self.runtime {
             return Err(backend(
                 "DeviceRng",
-                "generator belongs to a different CUDA context",
+                "generator belongs to a different CUDA runtime",
             ));
         }
         // SAFETY: a live exclusively borrowed generator on its retained context.
@@ -84,15 +86,17 @@ impl DeviceRng {
         buffer: &mut DeviceBuffer,
         words: usize,
     ) -> tenferro_tensor::Result<()> {
-        if words > buffer.bytes / 4 || buffer.ctx != self.ctx {
-            return Err(backend("DeviceRng", "output size or CUDA context mismatch"));
+        if words > buffer.byte_len() / 4 {
+            return Err(backend("DeviceRng", "output buffer is too small"));
         }
+        let ptr = exec.ptr(buffer)?;
         self.bind(exec)?;
         if words == 0 {
             return Ok(());
         }
-        // SAFETY: checked capacity and context; buffer outlives the synchronized scope.
-        unsafe { curand::generate::uniform_u32(self.handle, buffer.ptr as *mut u32, words) }
+        // SAFETY: the session checked the buffer's domain and retained its
+        // storage. cuRAND writes the requested words on that session's stream.
+        unsafe { curand::generate::uniform_u32(self.handle, ptr as *mut u32, words) }
             .map_err(|e| backend("DeviceRng", format!("curandGenerate: {e:?}")))
     }
 }

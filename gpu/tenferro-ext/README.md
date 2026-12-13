@@ -16,15 +16,17 @@ device-resident interval sampler (issue #547).
 
 ## What is compiled
 
-Only `src/raw_exec.rs` and its `rng` module (via `src/lib.rs`). They provide:
+`src/lib.rs` exposes `raw_exec`, which includes the cuRAND and FP64 linear algebra helpers.
 
 * `with_raw_exec(session, label, |exec| ...)` — runs a whole workload inside one
-  `CudaExecSession::with_raw` scope on tenferro's captured stream.
-* `RawExec` — `module()` (NVRTC compile, thread-local cache), `launch(function, grid,
+  `CudaEngine::with_raw` scope on tenferro's captured stream.
+* `RawExec` — `module()` (NVRTC compile, engine-owned cache), `launch(function, grid,
   block, shared, args)` (dynamic shared memory), `alloc` / `ptr` / `upload` /
   `download` / `zero` / `synchronize`, `gemm` / `gemm_batched`.
-* `DeviceBuffer` — plain driver allocations on tenferro's primary context, bypassing
-  CubeCL's process-global pool.
+* `DeviceBuffer` — tenferro-owned resident tensors with a logical byte length for
+  the raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
+  Each session validates the tensor allocation before passing its address to a
+  kernel. Tenferro orders deallocation on the same stream.
 * `ArenaBuilder` — aligned host staging for resident weight uploads.
 * `DeviceRng` — one cuRAND library generator per owner, retaining its CUDA context
   and generating UInt32 tapes on the captured stream without host staging (#560).
@@ -45,8 +47,9 @@ scope and `device.rs`) are not vendored; see the origin commit above.
   the dependencies `raw_exec` needs.
 * `src/lib.rs` reduced to `pub mod raw_exec;`.
 * Upstream tests/examples removed (they exercise the decision-engine ops).
-* Raw buffer pointers are checked against the captured CUDA context. The RNG is
-  movable between host threads but requires exclusive generation/reseed access.
+* Raw buffer pointers are checked against the captured runtime. The RNG is
+  movable between host threads and requires exclusive generation and reseed access
+  on its originating runtime.
 * Subsequent adaptations (for example a `f64` element type for mvmc's sampler) are
   recorded in the commit history.
 
