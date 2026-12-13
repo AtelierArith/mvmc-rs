@@ -41,16 +41,15 @@ __device__ double krylov_guide(const KrylovValue* x, int d, const double* scale)
 
 // The C matrix measurement normalizes each product before taking exp.
 // An unweighted outer product can overflow even for bounded moments.
-// Use C's packed order S_ij, K_ij, K_ji, H2_ij (i <= j).
+// The basis is (Psi ... H^(d-1) Psi), and H shifts its index by one.
 __device__ rcx krylov_moment(const KrylovValue* x, const double* scale,
                              double guide, int i, int j, int kind) {
-  const int a = kind == 2 ? j : i + (kind == 3);
-  const int b = kind == 2 ? i + 1 : j + (kind != 0);
+  const int a = i + (kind == 2);
+  const int b = j + (kind != 0);
   if (rc_zero(x[a].phase) || rc_zero(x[b].phase)) return rc(0, 0);
   double adjust = 0;
   if (kind == 1) adjust = scale[j] - scale[j+1];
-  if (kind == 2) adjust = scale[i] - scale[i+1];
-  if (kind == 3) adjust = scale[i] - scale[i+1] + scale[j] - scale[j+1];
+  if (kind == 2) adjust = scale[i] - scale[i+1] + scale[j] - scale[j+1];
   double z = (x[a].log_abs + scale[a]) + (x[b].log_abs + scale[b]) + adjust - guide;
   return rc_mul(rc_scale(rc_conj(x[a].phase), exp(z)), x[b].phase);
 }

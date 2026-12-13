@@ -5,6 +5,8 @@ pub(crate) mod second;
 pub(crate) mod stabilized;
 pub mod support;
 
+pub use stabilized::{StabilizedFit, StabilizedStatistics};
+
 use num_complex::Complex64;
 
 /// The selected two-step Lanczos estimate.
