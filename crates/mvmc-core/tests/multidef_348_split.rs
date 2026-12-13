@@ -49,7 +49,12 @@ fn rank_to_group_map_equals_the_c_formula_for_all_size_and_n() {
 fn world_smaller_than_n_is_the_c_error_and_uneven_split_the_c_warning() {
     let messages = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/multidef_348/c_messages");
-    let c_error = fs::read_to_string(messages.join("size_lt_n.first_stderr_line")).unwrap();
+    let c_error = fs::read_to_string(
+        messages
+            .with_file_name("c_messages_150")
+            .join("size_lt_n.first_stderr_line"),
+    )
+    .unwrap();
     assert_eq!(check_world(1, 2).unwrap_err(), c_error.trim_end());
     let c_warning = fs::read_to_string(messages.join("r3_stderr.txt")).unwrap();
     assert_eq!(

@@ -36,3 +36,18 @@ Rust tests read only these files (`crates/mvmc-core/tests/multidef_348_split.rs`
 5. The seed is `RndSeed + group1` with `group1 = rank0 / NSplitSize` inside the group
    communicator (`:239,257`), not the MultiDef group index: two groups running the same
    input at the same width produce identical chains. Ported as is.
+
+## C 1.5.0 CLI diagnostics (#903)
+
+The earlier defects above describe the historical implementation. C 1.5.0
+validates the group count and reads up to 255 bytes per directory.
+`c_messages_150/` records first stderr lines and exit codes from a serial
+Linux x86_64 build of `fbe4d1daeb152874e498d52a53259f3c6c0b290c`, GCC 13.3,
+OpenBLAS 0.3.26, `vmcmain.c` SHA-256
+`d4b2f4b3d1ad197a614e24d9bcf6edb589a8ddee1491af71cc95c00640a00bfe`.
+Use an empty working directory and run
+`vmc.out -m 1 list.txt namelist.def zqp_opt.dat` with list.txt absent,
+empty, containing `nope`, or containing 256 zeros followed by a newline.
+For size_lt_n run with `-m 2` and an empty list. Record `$?` and the first
+stderr line separately. The MPI load imbalance warning and numerical
+references retain their existing provenance.
