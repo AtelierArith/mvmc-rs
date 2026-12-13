@@ -13,5 +13,7 @@ pfapack = { workspace = true }
 num-complex = { workspace = true }
 thiserror = { workspace = true }
 tenferro-tensor = { workspace = true }
-tenferro-cpu = { workspace = true }
+tenferro-linalg = { workspace = true }
+# Gather indices are normalized to i64 by the CPU backend.
+tenferro-cpu = { workspace = true, features = ["dtype-i64"] }
 tenferro-runtime = { version = "0.13.0", default-features = false }

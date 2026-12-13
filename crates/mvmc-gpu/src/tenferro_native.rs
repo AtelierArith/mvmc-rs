@@ -11,27 +11,28 @@
 //!    `|A[0..kk, k0]|` (`kk = k0 - 1`), found with `reduce_max` + `compare` + `select` +
 //!    `reduce_min` (there is no argmax op: tensor4all/tenferro-rs#1976). The row/column swap
 //!    is a full congruence `A <- P A P^T` with batch-varying `kp`, expressed with one-hot
-//!    masks, `select` and `reduce_sum` (there is no batched row/column gather/swap with
+//!    masks, `select` and `reduce_sum` (there is no in-place row/column swap with
 //!    batch-varying indices: tensor4all/tenferro-rs#2008). The skew rank-2 update uses the same
 //!    elementwise operation order as pfapack (`(c + x t1) - y t2`), so the factor and hence the
 //!    real Pfaffian are bit-identical to pfapack for real planes (complex differs only through
 //!    the division convention).
 //! 2. Pfaffian: sequential product of `A[i, i+1]` times the pivot sign.
-//! 3. Inverse: the unit upper-triangular inverse `(I+N)^-1` by batched back substitution over
-//!    rows (elementwise multiply + `reduce_sum`; the former repeated-squaring expansion was
-//!    unstable for n >= 64, issue #466), the skew-tridiagonal
-//!    solve as row recurrences over `[n, P]` slices, and the pivot permutations as batched
-//!    one-hot permutation matrices applied with `dot_general`. The operation order differs
-//!    from pfapack, so the inverse agrees only to rounding.
+//! 3. Inverse: solve the whole batch of unit upper-triangular systems with tenferro,
+//!    then apply the skew-tridiagonal solve by row recurrences over `[n, P]` slices and
+//!    apply the final pivot permutations with plane-indexed gathers for large planes
+//!    or one-hot products for small planes.
+//!    The operation order differs from pfapack, so the inverse agrees only to rounding.
 //!
 //! Zero-pivot planes keep their state frozen (masked `select`) like pfapack's `continue`.
 
 use std::marker::PhantomData;
 
 use tenferro_cpu::CpuEngine;
+use tenferro_linalg::{Diag, LinalgOps, TriangularSolveOptions, Uplo};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    CompareDir, DType, DotGeneralConfig, Engine, PadConfig, SliceConfig, Tensor, TypedTensor,
+    CompareDir, DType, DotGeneralConfig, Engine, GatherConfig, PadConfig, SliceConfig, Tensor,
+    TypedTensor,
 };
 
 use crate::scalar::private::Impl;
@@ -338,46 +339,14 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let m = n - 1;
         // X = (I + N)^-1 for the unit upper-triangular S = A[0..m, 1..n].
         let s = self.sl(a, &[0, 1, 0], &[m, n, p])?;
-        let zm = self.full(&[m, m, p], 0.0)?;
-        let strict = self.mask3(m, m, |i, j| i < j)?;
-        let nn = self.select(&strict, &s, &zm)?;
-        // Back substitution (I + N) X = I, from the last row up: X_i = e_i - sum_{j>i} N_ij X_j.
-        // (The former explicit expansion (I+N)^-1 = prod_j (I + (-N)^(2^j)) is mathematically
-        // exact but numerically unstable: the entries of the powers of the multiplier matrix
-        // grow exponentially with n and the factors cancel, so the residual grew from 3e-14 at
-        // n = 32 to 1e-8 at n = 128 (issue #466). Substitution has the stability of
-        // `dtrtri`/pfapack.)
-        let mut x_rows: Option<Tensor> = None; // rows i+1..m as [k, m, P]
-        let ident_row = |ops: &mut Self, i: usize| -> R<Tensor> {
-            let mut data = vec![T::from_parts(0.0, 0.0); m];
-            data[i] = T::from_parts(1.0, 0.0);
-            let e = T::make_tensor(vec![m], data)?;
-            ops.bc(&e, &[m, p], &[0])
-        };
-        for i in (0..m).rev() {
-            let e_i = ident_row(self, i)?;
-            let row = match &x_rows {
-                None => e_i,
-                Some(sub) => {
-                    let k = m - 1 - i;
-                    let coef = self.sl(&nn, &[i, i + 1, 0], &[i + 1, m, p])?;
-                    let coef = self.rs(&coef, &[k, p])?;
-                    let coef3 = self.bc(&coef, &[k, m, p], &[0, 2])?;
-                    let prod = self.mul(&coef3, sub)?;
-                    let sum = prod.reduce_sum(Some(&[0]), self.s())?; // [m, P]
-                    self.sub(&e_i, &sum)?
-                }
-            };
-            let row3 = self.rs(&row, &[1, m, p])?;
-            x_rows = Some(match x_rows {
-                None => row3,
-                Some(sub) => {
-                    let parts = [&row3, &sub];
-                    Tensor::concatenate(&parts, 0, self.s())?
-                }
-            });
-        }
-        let x = x_rows.expect("m >= 1");
+        // The diagonal of this shifted slice stores the skew-tridiagonal entries,
+        // not the implicit ones in the unit upper factor. Keep the stable solve
+        // from #466 across all planes in a single tenferro call.
+        let eye = self.mask3(m, m, |i, j| i == j)?.cast(s.dtype(), self.s())?;
+        let upper = TriangularSolveOptions::default()
+            .uplo(Uplo::Upper)
+            .diag(Diag::Unit);
+        let x = s.triangular_solve_with(&eye, &upper, self.s())?;
         // M = [X 0; 0 1] with the last column e_{n-1}.
         let mpad = self.pad(&x, &[0, 0, 0], &[1, 1, 0])?;
         let last = self.mask3(n, n, |i, j| i == n - 1 && j == n - 1)?;
@@ -460,6 +429,17 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             let inner = self.select(&oh, &idx_j_b, &idx)?;
             idx = self.select(&jmask, &idx_t_b, &inner)?;
         }
+        self.permute_inverse(w, idx)
+    }
+
+    fn permute_inverse(&mut self, w: Tensor, idx: Tensor) -> R<Tensor> {
+        let (n, p) = (self.n, self.p);
+        // The general gather kernel has a high cost per element. Two dense
+        // tenferro products win for small planes. See gpu-readiness.md §11.5.
+        let gather_from = if T::IS_COMPLEX { 256 } else { 512 };
+        if n >= gather_from {
+            return self.gather_permutation(&w, &idx);
+        }
         // Q[i, c, P] = (i == idx[c, P]).
         let i3 = {
             let v = <f64 as Impl>::make_tensor(vec![n], (0..n).map(|i| i as f64).collect())?;
@@ -472,6 +452,34 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let q = self.select(&hit, &one_n, &zero_n)?;
         let wq = self.bmm(&w, &q)?;
         self.bmm_tn(&q, &wq)
+    }
+
+    fn gather_permutation(&mut self, w: &Tensor, idx: &Tensor) -> R<Tensor> {
+        let (n, p) = (self.n, self.p);
+        // Qᵀ W Q at (i, j, k) is W[idx[i,k], idx[j,k], k]. Include the
+        // plane in every index pair because GatherConfig has no batch axis.
+        // [2,n,p] stores the same (source, plane) pairs for both gathers.
+        let source = idx.cast(DType::I64, self.s())?;
+        let source = self.rs(&source, &[1, n, p])?;
+        let planes = Tensor::from_typed(TypedTensor::from_vec_col_major(
+            vec![p],
+            (0..p as i64).collect(),
+        )?);
+        let plane = self.bc(&planes, &[1, n, p], &[2])?;
+        let pairs = Tensor::concatenate(&[&source, &plane], 0, self.s())?;
+        let gather = |axis: usize| {
+            let mut slice_sizes = vec![1, 1, 1];
+            slice_sizes[1 - axis] = n;
+            GatherConfig {
+                offset_dims: vec![1 - axis],
+                collapsed_slice_dims: vec![axis, 2],
+                start_index_map: vec![axis, 2],
+                index_vector_dim: 0,
+                slice_sizes,
+            }
+        };
+        let wq = w.gather(&pairs, gather(1), self.s())?;
+        wq.gather(&pairs, gather(0), self.s())
     }
 }
 
@@ -532,4 +540,40 @@ pub(crate) fn run<T: PfScalar>(
         .map(|c| PlaneStatus::from_code(c as i32))
         .collect();
     Ok((pf, inv, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex64;
+
+    #[test]
+    fn large_inverse_permutations_gather_within_each_plane() {
+        fn check<T: PfScalar>(n: usize) {
+            let p = 2;
+            let mut engine = CpuEngine::serial();
+            let mut ops = Ops::<T> {
+                sess: &mut engine,
+                ops: 0,
+                n,
+                p,
+                _marker: PhantomData,
+            };
+            let order = |i: usize, k: usize| (i + 3 + k) % n;
+            let indices = (0..n * p).map(|i| order(i % n, i / n) as f64).collect();
+            let idx = <f64 as Impl>::make_tensor(vec![n, p], indices).unwrap();
+            let entry = |i: usize| T::from_parts(i as f64, -(i as f64));
+            let w = T::make_tensor(vec![n, n, p], (0..n * n * p).map(entry).collect()).unwrap();
+            let result = ops.permute_inverse(w, idx).unwrap();
+            for (offset, &value) in T::read_vec(&result).unwrap().iter().enumerate() {
+                let k = offset / (n * n);
+                let i = order(offset % n, k);
+                let j = order((offset / n) % n, k);
+                // Gather copies these integer labels without arithmetic.
+                assert_eq!(value, entry(i + n * (j + n * k)));
+            }
+        }
+        check::<f64>(512);
+        check::<Complex64>(256);
+    }
 }

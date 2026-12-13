@@ -2,7 +2,7 @@
 //!
 //! The LTL factorization keeps pfapack's elementwise operation order, so the real Pfaffian
 //! is expected to be bit-identical; the inverse uses a different operation order
-//! (back-substitution triangular inverse, `dot_general` permutations) and is compared with
+//! (batched triangular solve, indexed permutations) and is compared with
 //! an explicit tolerance derived from `n * eps * cond`.
 
 use mvmc_gpu::testkit::*;
@@ -150,4 +150,64 @@ fn large_n<T: TestScalar>(label: &str) {
 fn native_inverse_is_stable_at_large_n_real_and_complex() {
     large_n::<f64>("f64");
     large_n::<Complex64>("c64");
+}
+
+#[test]
+fn native_uses_unit_diagonal_for_shifted_skew_entries() {
+    fn check<T: TestScalar>() {
+        // The first plane is already skew-tridiagonal. Its shifted
+        // factor has diagonal [a, c, b]. The next plane really is singular.
+        let mut planes = [T::zero(); 32];
+        let a = T::from_pair(2.0, 1.0);
+        let b = T::from_pair(-3.0, 2.0);
+        let c = T::from_pair(0.5, 0.25);
+        planes[9] = c;
+        planes[6] = -c;
+        planes[4] = a;
+        planes[1] = -a;
+        planes[14] = b;
+        planes[11] = -b;
+        let out = pfaffian_inverse_batched(&Backend::TenferroNative, &planes, 4, 1, 2).unwrap();
+        assert_eq!(out.status[0], PlaneStatus::Ok);
+        assert_eq!(out.status[1], PlaneStatus::ZeroPivot { row: 3 });
+        assert!(out.inv[..16].iter().all(|v| v.modulus().is_finite()));
+        // At most two divisions and a product in each row recurrence,
+        // allowing for both real components of complex arithmetic.
+        assert!(identity_residual(&planes[..16], &out.inv[..16], 4) <= 8.0 * f64::EPSILON);
+    }
+    check::<f64>();
+    check::<Complex64>();
+}
+
+#[test]
+fn native_applies_distinct_row_and_column_permutations_per_plane() {
+    fn check<T: TestScalar>() {
+        // Relabel the same four-site chain so the first pivot is at row
+        // 2, 0 or 1. Leave plane 2 singular between nonsingular neighbours.
+        let mut planes = [T::zero(); 64];
+        for (plane, order) in [(0, [0, 1, 2, 3]), (1, [1, 2, 0, 3]), (3, [2, 0, 1, 3])] {
+            let a = &mut planes[16 * plane..][..16];
+            for (edge, pair) in order.windows(2).enumerate() {
+                let value = T::from_pair((edge + 1) as f64, 0.5);
+                a[pair[0] + 4 * pair[1]] = value;
+                a[pair[1] + 4 * pair[0]] = -value;
+            }
+        }
+        let reference = pfaffian_inverse_batched(&Backend::CpuPfapack, &planes, 4, 2, 2).unwrap();
+        let out = pfaffian_inverse_batched(&Backend::TenferroNative, &planes, 4, 2, 2).unwrap();
+        assert_eq!(out.status, reference.status);
+        assert_eq!(out.status[2], PlaneStatus::ZeroPivot { row: 3 });
+        for plane in [0, 1, 3] {
+            assert_eq!(out.status[plane], PlaneStatus::Ok);
+            let a = &planes[16 * plane..][..16];
+            let inv = &out.inv[16 * plane..][..16];
+            let expected = &reference.inv[16 * plane..][..16];
+            assert!(inv.iter().all(|v| v.modulus().is_finite()));
+            // Apply the existing condition-scaled inverse residual bound
+            // from issue #466.
+            assert!(identity_residual(a, inv, 4) <= 4.0 * f64::EPSILON * fro(a) * fro(expected));
+        }
+    }
+    check::<f64>();
+    check::<Complex64>();
 }

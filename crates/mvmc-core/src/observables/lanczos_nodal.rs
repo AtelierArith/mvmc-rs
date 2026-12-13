@@ -13,8 +13,9 @@
 //! with the one-, two- and n-body Green functions of the unhopped configuration `x`
 //! (`GreenFunc1/2/N`). This module ports `checkGF1/2`, `GreenFuncN` (with its operator
 //! reductions and the `calculateNewPfMN` Pfaffian) and `calHCA2/calHCACA2`, in C's operation
-//! order for one thread (the OpenMP `reduction(+:v)` of the term loops is the serial running sum
-//! `myValue`, then `val += v`).
+//! term order for one thread (the OpenMP `reduction(+:v)` of the term loops is the serial running
+//! sum `myValue`, then `val += v`). The child Pfaffian contracts all moved columns together,
+//! which can reassociate each electron-slot sum. The support decision still uses `checkGF1/2`.
 //!
 //! Real wavefunctions use the real kernels (no RBM, real quotient); complex ones use C's complex
 //! conventions (`GreenFunc*` return `conj(z/ip)`). C 1.5.0 uses the same
@@ -750,6 +751,78 @@ impl NodalContext<'_> {
     }
 }
 
+thread_local! {
+    static CHILD_ENGINE: std::cell::RefCell<crate::tenferro_engine::SerialEngine> =
+        std::cell::RefCell::new(crate::tenferro_engine::SerialEngine::new());
+}
+
+/// Assemble the skew update in C's column-major order. Each moved electron
+/// contributes a column of V. C reads inv[i * nsize + j] as element (i,j),
+/// so its inner product uses the transpose of our column-major inverse.
+/// Both transposes below are nonconjugating, including for FSZ.
+fn child_matrix<T>(
+    qp: usize,
+    msa: &[usize],
+    nsize: usize,
+    rs_of: impl Fn(usize) -> usize,
+    slater: &crate::state::SlaterElmFlat<T>,
+    inv: &[T],
+) -> Vec<T>
+where
+    T: tenferro_tensor::TensorScalar
+        + Default
+        + std::ops::Neg<Output = T>
+        + std::ops::Add<Output = T>,
+{
+    use tenferro_runtime::CoreOps;
+    use tenferro_tensor::{DotGeneralConfig, TypedTensorView};
+
+    let n = msa.len();
+    let n2 = 2 * n;
+    let mut vectors = Vec::with_capacity(nsize * n);
+    for &slot in msa {
+        let row = rs_of(slot);
+        vectors.extend((0..nsize).map(|i| slater.get(qp, row, rs_of(i))));
+    }
+    let (y, gram) = CHILD_ENGINE.with_borrow_mut(|engine| {
+        engine
+            .exec(|e| {
+                let a = TypedTensorView::from_col_major(&[nsize, nsize], inv)?;
+                let v = TypedTensorView::from_col_major(&[nsize, n], &vectors)?;
+                let transpose_left = DotGeneralConfig {
+                    lhs_contracting_dims: [0].into_iter().collect(),
+                    rhs_contracting_dims: [0].into_iter().collect(),
+                    lhs_batch_dims: Default::default(),
+                    rhs_batch_dims: Default::default(),
+                };
+                // Y = inv^T V. Reuse its selected rows for the lower-left block.
+                let y = a.dot_general(&v, transpose_left.clone(), e)?;
+                let gram = y.dot_general(&v, transpose_left, e)?;
+                Ok((y, gram))
+            })
+            .expect("nodal child contractions must run on the CPU")
+    });
+    let y = y.host_data().expect("CPU product");
+    let gram = gram.host_data().expect("CPU product");
+    let mut mat = vec![T::default(); n2 * n2];
+    for k in 0..n {
+        for l in (k + 1)..n {
+            let entry = gram[l + n * k] + vectors[msa[l] + nsize * k];
+            mat[l + n2 * k] = entry;
+            mat[k + n2 * l] = -entry;
+            let entry = inv[msa[k] * nsize + msa[l]];
+            mat[n + l + n2 * (n + k)] = entry;
+            mat[n + k + n2 * (n + l)] = -entry;
+        }
+        for l in 0..n {
+            let entry = y[msa[l] + nsize * k];
+            mat[n + l + n2 * k] = entry;
+            mat[k + n2 * (n + l)] = -entry;
+        }
+    }
+    mat
+}
+
 /// C `calculateNewPfMN_real_child` followed by `sgn * pfaff * PfM`: the Pfaffian of the
 /// configuration in which the electrons `msa` have hopped (`ele_idx` already holds their new
 /// sites), from the unhopped inverse `inv` (one `InvMColMajor` plane window, read with C's
@@ -772,47 +845,7 @@ fn new_pf_child_real(
     let n2 = 2 * n;
     let nsize = 2 * n_elec;
     let rs_of = |slot: usize| ele_idx[slot] as usize + (slot / n_elec) * n_site;
-    let vec: Vec<Vec<f64>> = (0..n)
-        .map(|k| {
-            let rsk = rs_of(msa[k]);
-            (0..nsize)
-                .map(|msi| slater.get(qp, rsk, rs_of(msi)))
-                .collect()
-        })
-        .collect();
-    let mut mat = vec![0.0_f64; n2 * n2];
-    for k in 0..n {
-        for l in (k + 1)..n {
-            let mut val = 0.0;
-            for msi in 0..nsize {
-                let mut tmp = 0.0;
-                for msj in 0..nsize {
-                    tmp += inv[msi * nsize + msj] * vec[l][msj];
-                }
-                val += tmp * vec[k][msi];
-            }
-            let entry = val + vec[k][msa[l]];
-            mat[l + n2 * k] = entry;
-            mat[k + n2 * l] = -entry;
-        }
-    }
-    for k in 0..n {
-        for l in 0..n {
-            let mut val = 0.0;
-            for msi in 0..nsize {
-                val += vec[k][msi] * inv[msa[l] * nsize + msi];
-            }
-            mat[n + l + n2 * k] = val;
-            mat[k + n2 * (n + l)] = -val;
-        }
-    }
-    for k in 0..n {
-        for l in (k + 1)..n {
-            let entry = inv[msa[k] * nsize + msa[l]];
-            mat[n + l + n2 * (n + k)] = entry;
-            mat[n + k + n2 * (n + l)] = -entry;
-        }
-    }
+    let mut mat = child_matrix(qp, msa, nsize, rs_of, slater, inv);
     let pfaff = pfapack::pfaffian_ltl_real(&mut pfapack::SqMat::new(&mut mat, n2));
     let sgn = if (n * (n - 1) / 2).is_multiple_of(2) {
         1.0
@@ -832,50 +865,9 @@ fn new_pf_child_complex(
     inv: &[Complex64],
     pf_m: Complex64,
 ) -> Complex64 {
-    let zero = Complex64::new(0.0, 0.0);
     let n = msa.len();
     let n2 = 2 * n;
-    let vec: Vec<Vec<Complex64>> = (0..n)
-        .map(|k| {
-            let rsk = rs_of(msa[k]);
-            (0..nsize)
-                .map(|msi| slater.get(qp, rsk, rs_of(msi)))
-                .collect()
-        })
-        .collect();
-    let mut mat = vec![zero; n2 * n2];
-    for k in 0..n {
-        for l in (k + 1)..n {
-            let mut val = zero;
-            for msi in 0..nsize {
-                let mut tmp = zero;
-                for msj in 0..nsize {
-                    tmp += inv[msi * nsize + msj] * vec[l][msj];
-                }
-                val += tmp * vec[k][msi];
-            }
-            let entry = val + vec[k][msa[l]];
-            mat[l + n2 * k] = entry;
-            mat[k + n2 * l] = -entry;
-        }
-    }
-    for k in 0..n {
-        for l in 0..n {
-            let mut val = zero;
-            for msi in 0..nsize {
-                val += vec[k][msi] * inv[msa[l] * nsize + msi];
-            }
-            mat[n + l + n2 * k] = val;
-            mat[k + n2 * (n + l)] = -val;
-        }
-    }
-    for k in 0..n {
-        for l in (k + 1)..n {
-            let entry = inv[msa[k] * nsize + msa[l]];
-            mat[n + l + n2 * (n + k)] = entry;
-            mat[n + k + n2 * (n + l)] = -entry;
-        }
-    }
+    let mut mat = child_matrix(qp, msa, nsize, rs_of, slater, inv);
     let pfaff = pfapack::pfaffian_ltl_complex(&mut pfapack::SqMat::new(&mut mat, n2));
     let sgn = if (n * (n - 1) / 2).is_multiple_of(2) {
         1.0
@@ -914,6 +906,15 @@ mod tests {
                 }
             }
         }
+        for qp in 0..n_qp {
+            for i in 0..n2 {
+                for j in (i + 1)..n2 {
+                    let z = Complex64::new(rand(), rand());
+                    state.slater_matrix.slater_elm.set(qp, i, j, z);
+                    state.slater_matrix.slater_elm.set(qp, j, i, -z);
+                }
+            }
+        }
         let pool = crate::state::ThreadedPfaPackWorkspace::new(n_size, 1);
         let base_idx: Vec<i64> = vec![0, 2, 4, 1, 3, 5];
         let recompute = |tables: &mut crate::state::SlaterMatrixData, idx: &[i64]| {
@@ -922,6 +923,18 @@ mod tests {
                 &tables.slater_elm_real,
                 &mut tables.inv_m_real,
                 &mut tables.pf_m_real,
+                0,
+                n_qp,
+                n_site,
+                n_elec,
+                &pool,
+            )
+            .unwrap();
+            crate::pfaffian::calc_m_all_complex_c_compat(
+                idx,
+                &tables.slater_elm,
+                &mut tables.inv_m,
+                &mut tables.pf_m,
                 0,
                 n_qp,
                 n_site,
@@ -959,6 +972,22 @@ mod tests {
                 assert!(
                     (child - expected).abs() <= 1e-9 * expected.abs().max(1e-3),
                     "n={n} qp={qp}: child {child} full {expected}"
+                );
+                let child = new_pf_child_complex(
+                    qp,
+                    &msa,
+                    n_size,
+                    |i| moved[i] as usize + i / n_elec * n_site,
+                    &base.slater_elm,
+                    &base.inv_m.as_slice()[qp * stride..qp * stride + n_size * n_size],
+                    base.pf_m[qp],
+                );
+                let expected = full.pf_m[qp];
+                // Same update and Pfaffian orders as the real case. Complex
+                // off-diagonal phases expose accidental Hermitian products.
+                assert!(
+                    (child - expected).norm() <= 1e-9 * expected.norm().max(1e-3),
+                    "n={n} qp={qp}: complex child {child} full {expected}"
                 );
             }
         }

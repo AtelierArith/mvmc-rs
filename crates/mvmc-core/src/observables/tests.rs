@@ -519,3 +519,32 @@ fn lanczos_rank_updates_match_full_recomputation() {
         }
     }
 }
+
+#[test]
+fn non_store_complex_gram_preserves_reserved_columns_across_tiles() {
+    // 130 rows need two tiles and leave a short second tile.
+    let n = 130;
+    let mut input = vec![Complex64::default(); n];
+    input[2] = Complex64::new(1., 2.);
+    input[n - 1] = Complex64::new(-3., 1.);
+    let seed = Complex64::new(0.25, -0.5);
+    let mut oo = vec![seed; n * n + 1];
+    let mut ho = vec![seed; n];
+    for weight in [0.25, 0.5] {
+        calculate_oo(&mut oo, &mut ho, &input, weight, Complex64::ONE, n / 2);
+    }
+    // Dyadic values. Bound two additions and the complex product.
+    let close = |x: Complex64, y: Complex64| {
+        assert!((x - y).norm() <= 8. * f64::EPSILON * y.norm().max(1.));
+    };
+    close(oo[2], seed + Complex64::new(0.75, 1.5));
+    close(ho[2], oo[2]);
+    for &z in &oo[n..2 * n] {
+        close(z, seed);
+    }
+    // (1+2i)(-3-i) = -1-7i, with total weight 3/4.
+    close(oo[2 + n * (n - 1)], seed + Complex64::new(-0.75, -5.25));
+    close(oo[n - 1 + n * 2], seed + Complex64::new(-0.75, 5.25));
+    close(oo[n * n - 1], seed + Complex64::new(7.5, 0.));
+    close(oo[n * n], seed);
+}

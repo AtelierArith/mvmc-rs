@@ -3,8 +3,11 @@
 //! 3x3 generalized eigenproblem has its own residual shift and diagonal scaling.
 
 use super::support::format_c_space_e18 as e18;
+use crate::tenferro_engine::SerialEngine;
 use num_complex::Complex64 as C;
 use std::fmt::Write;
+use tenferro_runtime::CoreOps;
+use tenferro_tensor::TypedTensorView;
 
 type Moment = [C; 16];
 type Matrix = [C; 9];
@@ -120,17 +123,33 @@ fn hankel_residual(m: &Moment) -> f64 {
     residual
 }
 
-fn shift_moment(t: &[f64; 16], m: &Moment) -> Moment {
-    std::array::from_fn(|i| {
-        let (a, b) = (i % 4, i / 4);
-        let mut value = C::ZERO;
-        for j in 0..4 {
-            for k in 0..4 {
-                value += t[a + 4 * j] * m[j + 4 * k] * t[b + 4 * k];
+/// Form T[a,j] M[j,k] T[b,k] with axes [a,b,j,k]. Two GEMMs would
+/// reassociate the terms before the overlap-positivity and rank checks.
+fn shift_moment(
+    engine: &mut SerialEngine,
+    t: &[f64; 16],
+    m: &Moment,
+) -> Result<Moment, SolveFailure> {
+    engine
+        .exec(|engine| {
+            let t = t.map(C::from);
+            let left = TypedTensorView::from_col_major(&[4, 1, 4, 1], &t)?;
+            let middle = TypedTensorView::from_col_major(&[1, 1, 4, 4], m)?;
+            let right = TypedTensorView::from_col_major(&[1, 4, 1, 4], &t)?;
+            let terms = left.mul(&middle, engine)?.mul(&right, engine)?;
+            let data = terms.host_data()?;
+            let mut shifted = [C::ZERO; 16];
+            for j in 0..4 {
+                for k in 0..4 {
+                    let offset = 16 * (j + 4 * k);
+                    for (i, z) in shifted.iter_mut().enumerate() {
+                        *z += data[offset + i];
+                    }
+                }
             }
-        }
-        value
-    })
+            Ok(shifted)
+        })
+        .map_err(|_| SolveFailure("Lanczos2 moment transform failed", 0))
 }
 
 /// Column-major overlap, Hamiltonian and H² in the basis 1, H, H².
@@ -228,14 +247,24 @@ fn restore_basis(t: &[f64; 16], c: &Vector) -> Vector {
     })
 }
 
-fn quadratic(c: &Vector, m: &Matrix) -> C {
-    let mut sum = C::ZERO;
-    for a in 0..3 {
-        for b in 0..3 {
-            sum += c[a].conj() * m[a + 3 * b] * c[b];
-        }
-    }
-    sum
+fn quadratic(engine: &mut SerialEngine, c: &Vector, m: &Matrix) -> Result<C, SolveFailure> {
+    engine
+        .exec(|engine| {
+            let bra = TypedTensorView::from_col_major(&[3, 1], c)?.conj(engine)?;
+            let matrix = TypedTensorView::from_col_major(&[3, 3], m)?;
+            let ket = TypedTensorView::from_col_major(&[1, 3], c)?;
+            let terms = bra.mul(&matrix, engine)?.mul(&ket, engine)?;
+            let data = terms.host_data()?;
+            // C accumulates across each row first, even for the overlap norm.
+            let mut sum = C::ZERO;
+            for a in 0..3 {
+                for b in 0..3 {
+                    sum += data[a + 3 * b];
+                }
+            }
+            Ok(sum)
+        })
+        .map_err(|_| SolveFailure("Lanczos2 quadratic form failed", 0))
 }
 
 /// Rotate the first largest coefficient to the positive real axis.
@@ -284,7 +313,8 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
         return Err(INVALID_M00.into());
     }
     let t = transform(shift);
-    let [mut s, mut h, _] = matrices(&shift_moment(&t, &projected));
+    let mut engine = SerialEngine::new();
+    let [mut s, mut h, _] = matrices(&shift_moment(&mut engine, &t, &projected)?);
     let mut scale = [0.; 3];
     for a in 0..3 {
         let diagonal = s[4 * a].re;
@@ -322,7 +352,7 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
     }
     c = restore_basis(&t, &c);
     let [overlap, hamiltonian, h2] = matrices(&projected);
-    let norm = quadratic(&c, &overlap);
+    let norm = quadratic(&mut engine, &c, &overlap)?;
     if !norm.is_finite() || norm.re <= 0. {
         return Err(NORM_FAILURE.into());
     }
@@ -331,8 +361,8 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
         *z /= length;
     }
     orient(&mut c)?;
-    let energy = quadratic(&c, &hamiltonian).re;
-    let second = quadratic(&c, &h2).re;
+    let energy = quadratic(&mut engine, &c, &hamiltonian)?.re;
+    let second = quadratic(&mut engine, &c, &h2)?.re;
     if !lambda.is_finite() || !energy.is_finite() || !second.is_finite() {
         return Err(NONFINITE.into());
     }
@@ -429,6 +459,28 @@ pub(crate) fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complex_products_keep_the_bra_and_transform_axes_distinct() {
+        let mut engine = SerialEngine::new();
+        // A single M[1,2] selects column 1 on the left and column 2 on the right.
+        let mut m = [C::ZERO; 16];
+        m[9] = C::new(2., -1.);
+        let shifted = shift_moment(&mut engine, &transform(2.), &m).unwrap();
+        let left = [0., 1., -4., 12.];
+        let right = [0., 0., 1., -6.];
+        for (i, &value) in shifted.iter().enumerate() {
+            let expected = m[9] * left[i % 4] * right[i / 4];
+            // Small integral inputs, two products and no cancellation.
+            assert!((value - expected).norm() <= 4. * f64::EPSILON * expected.norm().max(1.));
+        }
+        let c = [C::new(1., 2.), C::new(-3., 1.), C::ONE];
+        let mut a = [C::ZERO; 9];
+        a[3] = C::new(2., 1.);
+        // (1-2i)(2+i)(-3+i) = -9+13i.
+        let q = quadratic(&mut engine, &c, &a).unwrap();
+        assert!((q - C::new(-9., 13.)).norm() < 1e-14);
+    }
 
     // Analytic spectra and tolerances from v1.5.0 test/lanczos2_solver_unit.c.
     fn eigenstate((x, w): (f64, f64)) -> ([C; 4], f64) {

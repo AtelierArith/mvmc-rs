@@ -1178,7 +1178,7 @@ impl SamplerRepair {
             }
         }
         let mut any = false;
-        for q in 0..self.n_qp {
+        for (q, component) in pf.iter_mut().enumerate() {
             let grown = self.reference[q] <= 0.0
                 || self.kappa[q] > SAMPLER_REPAIR_GROWTH * self.reference[q];
             let post =
@@ -1189,10 +1189,10 @@ impl SamplerRepair {
             if !self.selected[q] {
                 continue;
             }
-            let before = pf[q];
+            let before = *component;
             let mask = i32::from(grown) + 2 * i32::from(post) + 4 * i32::from(minimum);
-            let info = rebuild(q, &mut pf[q]).map_err(RepairError::Backend)?;
-            let after = pf[q];
+            let info = rebuild(q, component).map_err(RepairError::Backend)?;
+            let after = *component;
             if self.settings.logging {
                 self.z.component_zero_pre += u64::from(before == 0.0);
                 self.z.component_zero_post += u64::from(info == 0 && after == 0.0);

@@ -234,18 +234,11 @@ pub fn calculate_oo_real(
     let we = w * e;
     let lda = sr_opt_size;
     if lda > 0 {
-        // One column is `lda` multiply-adds (about 1 ns each).
-        crate::threading::for_each_chunk_mut(
-            &mut sr_opt_oo[..lda * lda],
-            lda,
-            lda,
-            |j: usize, column: &mut [f64]| {
-                let oj = sr_opt_o[j];
-                for i in 0..lda {
-                    column[i] += w * sr_opt_o[i] * oj;
-                }
-            },
-        );
+        let mut left = vec![0.; lda];
+        crate::threading::for_each_mut(&mut left, 1, |i, v| *v = w * sr_opt_o[i]);
+        crate::sr::tenferro::shared()
+            .add_real_sample(&left, &sr_opt_o[..lda], &mut sr_opt_oo[..lda * lda])
+            .expect("real SR outer product failed");
     }
     crate::threading::for_each_mut(&mut sr_opt_ho[..sr_opt_size], 2, |i, ho| {
         *ho += we * sr_opt_o[i]
@@ -273,20 +266,14 @@ pub fn calculate_oo(
         },
     );
     if size_2 > 2 {
-        // One row is `size_2` complex multiply-adds (about 3 ns each).
-        crate::threading::for_each_chunk_mut(
-            &mut sr_opt_oo[2 * size_2..size_2 * size_2],
-            size_2,
-            3 * size_2,
-            |offset: usize, row: &mut [Complex64]| {
-                let i = offset + 2;
-                for j in 0..size_2 {
-                    // C vmccal.c:833 scales O[j] before the complex product.
-                    // Keep that order independently within each observed row.
-                    row[j] += (sr_opt_o[j] * w) * sr_opt_o[i].conj();
-                }
-            },
-        );
+        // vmccal.c:833 scales O[j] before the product. Applying w to the
+        // finished outer product instead can underflow or overflow.
+        let left: Vec<_> = sr_opt_o[..size_2].iter().map(|&z| z * w).collect();
+        let mut right = vec![Complex64::default(); size_2 - 2];
+        crate::threading::for_each_mut(&mut right, 1, |i, v| *v = sr_opt_o[i + 2].conj());
+        crate::sr::tenferro::shared()
+            .add_complex_sample(&left, &right, &mut sr_opt_oo[2 * size_2..size_2 * size_2])
+            .expect("complex SR outer product failed");
     }
 }
 
