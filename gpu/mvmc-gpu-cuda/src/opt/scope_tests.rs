@@ -975,14 +975,14 @@ fn resident_flags_follow_cpu_exact_one_semantics() {
 #[test]
 fn resident_complex_flags_follow_cpu_exact_one_semantics() {
     let raw = [1, 1, 2, 1, -1, 0, 1, 2, 0, 1, 1];
-    let complex = flag_contract(&raw, 6, true, 2, 2, 0, 0);
+    let complex = flag_contract(&raw, 6, true, 2, (2, 0), 0, 0);
     assert_eq!(complex.flags, [1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0]);
     assert!(!complex.shift, "Gutzwiller 1 has real flag 2");
-    let real = flag_contract(&raw, 6, false, 2, 2, 0, 0);
+    let real = flag_contract(&raw, 6, false, 2, (2, 0), 0, 0);
     assert_eq!(real.flags, [1, 0, 0, 1, 0, 1]);
-    let gj = flag_contract(&[1, 0, 1, 0, 1, 0, 1, 0], 4, false, 2, 2, 0, 0);
+    let gj = flag_contract(&[1, 0, 1, 0, 1, 0, 1, 0], 4, false, 2, (2, 0), 0, 0);
     assert!(gj.shift && !gj.shift_dh2 && !gj.shift_dh4);
-    let missing = flag_contract(&[1, 0, 1, 0, 1, 0], 4, false, 2, 2, 0, 0);
+    let missing = flag_contract(&[1, 0, 1, 0, 1, 0], 4, false, 2, (2, 0), 0, 0);
     assert_eq!(missing.flags, [1, 1, 1, 0]);
     assert!(!missing.shift, "a missing Jastrow flag is fixed");
 }
@@ -1436,5 +1436,38 @@ fn resident_opt_uses_the_cli_definitions_after_namelist_removal() {
     fs::remove_file(&path).unwrap();
     let model = Model::prepare_input(input, &cfg(), false, None).unwrap();
     assert_eq!((model.ns, model.ne, model.nq), (6, 3, 8));
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// Use distinct adjacent and distant couplings so exchanges change the weight.
+pub(crate) fn with_spinjastrow(source: &Path, run: impl FnOnce(&Path)) {
+    let ns = parse(source).modpara.nsite;
+    let mut def = String::from("=====\nNSpinJastrowIdx 2\nComplexType 0\n=====\n=====\n");
+    for a in 0..ns {
+        for b in 0..ns {
+            if a != b {
+                def.push_str(&format!("{a} {b} {}\n", i32::from((a - b).abs() > 1)));
+            }
+        }
+    }
+    def.push_str("0 1\n1 1\n");
+    let path = edited_from(
+        source,
+        "spin851",
+        &[
+            (
+                "namelist.def",
+                "",
+                "\nSpinJastrow spin.def\nInSpinJastrow inspin.def\n",
+            ),
+            ("spin.def", "", &def),
+            (
+                "inspin.def",
+                "",
+                "=====\nNSpinJastrowIdx 2\n=====\n=====\n=====\n0 0.125 0\n1 -0.0625 0\n",
+            ),
+        ],
+    );
+    run(&path);
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

@@ -197,7 +197,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | 受理 | 受理 |
 | `TwoBodyGEx` | 受理され無視される | 受理し、PhysCal で使用 |
 | その他の `In…` キーワード | 拒否("unsupported namelist section") | 拒否 |
-| `SpinJastrow`, `InSpinJastrow` | CPU で受理 | CPU で受理 |
+| `SpinJastrow`, `InSpinJastrow` | CPU と粒子数固定の常駐 CUDA で受理 | CPU と粒子数固定の常駐 CUDA で受理 |
 | `NBodyG` | 受理、測定なし | 通常・一般軌道で測定 |
 | `NBodyInterAll` | 通常・一般軌道でエネルギーに加算 | 同左 |
 | `BF` と `BFRange` | CPU 版の通常軌道と一般軌道で両方指定 | 同左 |
@@ -263,7 +263,7 @@ BackFlow と `NLanczosMode=2` の組み合わせには未対応です。常駐 C
 
 SpinJastrow はサイト磁化 `(n_up - n_down)` の積を使います。再開ファイルでは
 Jastrow の直後に置きます。グランドカノニカルで併用するには `NSPGaussLeg=1`
-が必要です。resident CUDA はこのブロックに未対応です。
+が必要です。常駐 CUDA では粒子数固定の最適化と PhysCal で利用できます。実数・複素数の通常軌道と一般軌道に対応します。
 [CPU 制限の調査](../../reference/c-to-julia/verification/issue-577-cpu-restrictions.md)には旧契約を記録しています。
 
 ## 7.6 Standard モード(StdFace)

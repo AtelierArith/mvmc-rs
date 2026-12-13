@@ -1051,7 +1051,8 @@ fn validate(g: IntervalGeometry, h: &IntervalHost<'_>, hops: usize) -> Result<()
         || h.gutz.iter().any(|&v| v < -1 || v >= g.ngutz as i32)
         || h.jast
             .iter()
-            .any(|&v| v < -1 || v >= (g.nproj - g.ngutz) as i32)
+            .enumerate()
+            .any(|(i, &v)| !(i == 0 && v == -2) && (v < -1 || v >= (g.nproj - g.ngutz) as i32))
     {
         return Err(fail());
     }

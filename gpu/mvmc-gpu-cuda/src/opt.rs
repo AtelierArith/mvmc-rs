@@ -1335,7 +1335,6 @@ impl State {
         let m = &self.model;
         let np = m.sr_dimension();
         let s = &self.resident.sampler;
-        let w = s.geom.walkers;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         if b.cg.is_some() {
             self.solve_cg(exec, module, step)?;
@@ -1367,7 +1366,7 @@ impl State {
                         p(&s.params)?,
                         i(m.np),
                         i(m.ng),
-                        i(m.nj),
+                        i(m.ncharge),
                         i(m.nproj),
                         Arg::I(i32::from(m.shift)),
                         p(&self.resident.error)?,
@@ -1386,6 +1385,7 @@ impl State {
                         i(np),
                         i(m.ng),
                         i(m.nj),
+                        i(m.ncharge),
                         i(m.n2),
                         i(m.n4),
                         Arg::I(i32::from(m.shift)),
@@ -1407,12 +1407,25 @@ impl State {
             // C VMCMakeSample rebuilds rbmCnt with the new coefficients (vmcmake.c:72-79).
             self.rbm_theta(exec, module)?;
             self.slater(exec, module)?;
+        }
+        self.rebuild_all(exec, module)
+    }
+
+    fn rebuild_all(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        let s = &self.resident.sampler;
+        let w = s.geom.walkers;
+        // SAFETY: the sampler owns one i32 rebuild flag per walker.
+        unsafe {
             exec.launch(
                 module.function("opt_fill")?,
                 (w.div_ceil(256) as u32, 1, 1),
                 256,
                 0,
-                &[p(&s.rebuild)?, i(1), i(w)],
+                &[Arg::P(exec.ptr(&s.rebuild)?), i(1), i(w)],
             )?;
         }
         let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
