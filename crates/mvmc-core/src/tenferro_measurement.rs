@@ -24,14 +24,13 @@
 //!
 //! # Coverage (issue #778)
 //!
-//! The stage accepts every input C accepts. The tensor class is real (not all-complex),
-//! non-FSZ, no RBM, with the real `CalH1` fast path available (direct projection tables) when
-//! the transfer energy is evaluated. In that class the transfer energy and the Slater fold are
-//! tensor contractions, and the two-body terms (PairHop, Exchange, InterAll) are added with the
-//! C-order kernel after the transfer energy, in C's order. tenferro has no Pfaffian-ratio
-//! operation, so every other sample (complex, FSZ, RBM, indirect projection tables, complex
-//! Slater weights) runs the C-order kernels (`calculate_local_energy*`, `slater_elm_diff*`)
-//! inside the stage, unchanged.
+//! Real normal states with direct projection tables and no RBM use the tensor transfer
+//! energy and sector contraction above. Two-body terms retain C section order.
+//! Other inputs keep the C-order local energy for the specialized Pfaffian ratios.
+//! Real normal RBM derivatives use the same sector contraction. For complex normal
+//! and general orbitals we scatter into the ordered orbital table first, then
+//! apply the QP weights with a nonconjugating tenferro product. Truncated CG retains
+//! the ordered fold because reassociation can change its stopping decision.
 //!
 //! # Numerical contract
 //!
@@ -185,10 +184,17 @@ impl TenferroMeasurement {
         };
         let slater_diff = if slater_diff_len == 0 {
             Vec::new()
-        } else if tensor {
+        } else if tensor
+            || (input.data.has_rbm_terms()
+                && input.data.modpara.nsrcg == 0
+                && input.data.i_flg_orbital_general == 0
+                && !input.state.all_complex
+                && input.data.backflow.is_none())
+        {
+            // RBM changes the local energy ratio but has no Slater derivative.
             self.slater_diff(input, slater_diff_len, timer)?
         } else {
-            self.c_order_slater_diff(input, slater_diff_len, timer)
+            self.scatter_slater_diff(input, slater_diff_len, timer)?
         };
         Ok(MeasurementOutput {
             local_energy,
@@ -341,10 +347,10 @@ impl TenferroMeasurement {
         }
         let n_sp_gauss_leg = data.modpara.nsp_gauss_leg.max(1) as usize;
         if !slater_derivative::real_slater_weights(weights, n_qp_full, n_sp_gauss_leg) {
-            return Ok(self.c_order_slater_diff(input, slater_diff_len, timer));
+            return self.scatter_slater_diff(input, slater_diff_len, timer);
         }
         if input.state.slater_matrix.pf_m_real.is_empty() {
-            return Ok(self.c_order_slater_diff(input, slater_diff_len, timer));
+            return self.scatter_slater_diff(input, slater_diff_len, timer);
         }
         timer.start_diag(930, timer.diagnostics.slater);
         // The translation/orbital tables are the exact construction of the C-order kernel.
@@ -512,14 +518,13 @@ fn c_order_local_energy<const TIMED: bool>(
 }
 
 impl TenferroMeasurement {
-    /// The C-order Slater derivative (`slater_elm_diff*`) of a sample the tensor fold does
-    /// not cover (FSZ, complex, complex weights).
-    fn c_order_slater_diff<const TIMED: bool>(
+    /// Scatter orbital entries in C order before reducing the QP axis.
+    fn scatter_slater_diff<const TIMED: bool>(
         &mut self,
         input: &mut MeasurementInput<'_>,
         slater_diff_len: usize,
         timer: &mut CTimer<TIMED>,
-    ) -> Vec<Complex64> {
+    ) -> Result<Vec<Complex64>, StageError> {
         let mut out = vec![Complex64::new(0.0, 0.0); slater_diff_len];
         if input.data.i_flg_orbital_general != 0 {
             slater_derivative::slater_elm_diff_fsz_with_scratch(
@@ -530,7 +535,8 @@ impl TenferroMeasurement {
                 input.data,
                 &input.state.slater_matrix,
                 &mut self.slater_scratch,
-            );
+                (input.data.modpara.nsrcg == 0).then_some(&mut self.engine),
+            )?;
         } else {
             timer.start_diag(930, timer.diagnostics.slater);
             slater_derivative::slater_elm_diff_with_scratch_timed(
@@ -542,10 +548,12 @@ impl TenferroMeasurement {
                 !input.state.all_complex,
                 &mut self.slater_scratch,
                 timer,
-            );
+                // Truncated CG is sensitive to reassociation of the QP sum.
+                (input.data.modpara.nsrcg == 0).then_some(&mut self.engine),
+            )?;
             timer.stop_diag(930, timer.diagnostics.slater);
         }
-        out
+        Ok(out)
     }
 }
 

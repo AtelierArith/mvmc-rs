@@ -165,6 +165,7 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
     let gc = &mut state.gc;
     gc.number = [0.; 2];
     gc.anomalous = vec![C::ZERO; data.anomalous_g.len()];
+    let mut engine = None;
     let len = gc.samples.len();
     let range = if reducer.supports_grouped_sampling() {
         crate::parallel::partition_range(len, reducer.world_size(), reducer.rank())
@@ -246,7 +247,11 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
             }
         } else {
             observables::set_projection_diff(&mut sr.sr_opt_o, &cnt, cnt.len());
-            sr.sr_opt_o[2 * (1 + cnt.len())..].copy_from_slice(&wave.gradient(&x, ip));
+            sr.sr_opt_o[2 * (1 + cnt.len())..].copy_from_slice(&wave.gradient(
+                engine.get_or_insert_with(crate::tenferro_engine::SerialEngine::new),
+                &x,
+                ip,
+            ));
             if store {
                 observables::calculate_oo_store(
                     &mut sr.sr_opt_ho,

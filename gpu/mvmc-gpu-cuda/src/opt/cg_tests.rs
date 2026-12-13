@@ -930,6 +930,97 @@ fn resident_cg_l16_matches_cpu_c_order() {
     assert_eq!(check("L16", "tol1e-3", &["DSROptCGTol 1e-3"], 64), 0);
 }
 
+#[test]
+#[ignore = "requires CUDA; empty SR-CG reports, warnings and transfer counters"]
+fn resident_cg_reports_empty_active_sets_once() {
+    const CHILD: &str = "MVMC_CUDA_EMPTY_CG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--ignored",
+                "--exact",
+                "opt::cg_tests::resident_cg_reports_empty_active_sets_once",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let warnings: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("warning: SR-CG has no active variational parameter"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{stderr}");
+        assert!(
+            warnings[0].contains("0 removed by DSROptRedCut"),
+            "{stderr}"
+        );
+        assert!(
+            warnings[1].contains("1 removed by DSROptRedCut"),
+            "{stderr}"
+        );
+        eprint!("{stderr}");
+        return;
+    }
+
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut config = config(16, 4);
+    config.nsteps = 4;
+    for (tag, options, empty) in [
+        ("fixed", ["NSRCG 1", "DSROptRedCut 1e-8"], true),
+        ("cut", ["NSRCG 2", "DSROptRedCut 2.0"], true),
+        ("zero-iterations", ["NSRCG 1", "DSROptCGTol 1e6"], false),
+    ] {
+        let input = cg_input(
+            "L16",
+            tag,
+            &[
+                options[0],
+                options[1],
+                "NSRCGFallback 1",
+                "NSROptCGMaxIter 5",
+            ],
+        );
+        let mut model = Model::prepare(&input, &config).unwrap();
+        if empty {
+            model.flags.fill(0);
+            if tag == "cut" {
+                model.flags[0] = 1;
+            }
+            model.shift = false;
+        }
+        let expected = model.parameters.clone();
+        let mut state = State::prepare(&mut backend, model, &config).unwrap();
+        state.initialize(&mut backend).unwrap();
+        let counters = raw_exec_counters();
+        let start = std::time::Instant::now();
+        state.run(&mut backend).unwrap();
+        let traffic = raw_exec_counters() - counters;
+        eprintln!(
+            "resident CG {tag}, 16 walkers and 4 updates: {:?}, {traffic:?}",
+            start.elapsed()
+        );
+        assert_eq!(traffic.upload_calls, 0);
+        assert_eq!(traffic.download_calls, 0);
+        assert_eq!(traffic.synchronizations, 1);
+        let before_result = raw_exec_counters();
+        let result = state.result(&mut backend).unwrap();
+        let result_traffic = raw_exec_counters() - before_result;
+        assert_eq!(result_traffic.download_calls, 5);
+        assert_eq!(result.cg_iterations, [0; 4], "{tag}");
+        assert_eq!(result.cg_fallback, [None; 4], "{tag}");
+        assert_eq!(result.cg_no_active, [empty; 4], "{tag}");
+        // The no-op still passes through ordinary gauge normalization.
+        close(tag, &result.parameters, &expected, 2e-14, 2e-14);
+        std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    }
+}
+
 /// DiagScale CG (`NSRCG 2`, or `useDiagScale 1` with `NSRCG 1`): C
 /// `StochasticOptPreconCG_DiagScale_Main` (stcopt_cg_impl.c:352-480).
 #[test]

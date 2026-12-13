@@ -3,8 +3,8 @@
 //! Authoritative source: `extern/mVMC-1.4.0/src/ComplexUHF/` (`UHFmain.c`,
 //! `readdef.c`, `initial.c`, `makeham.c`, `diag.c`, `green.c`,
 //! `cal_energy.c`, `output.c`). The tool builds a random (or `Initial`-file)
-//! Green matrix, iterates `makeham` -> `diag` (LAPACK `zheev`) -> `green`
-//! (BLAS `zgemm`) -> `cal_energy` with linear mixing until the residual drops
+//! Green matrix, iterates `makeham` -> `diag` (tenferro `eigh`) -> `green`
+//! (tenferro contraction) -> `cal_energy` with linear mixing until the residual drops
 //! below `0.1^EPS`, then writes the observables and the `f_ij` initial-orbital
 //! files that `vmc.out` reads through `InOrbital`.
 //!
@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use num_complex::Complex64;
 use sfmt19937::Sfmt19937Rng;
+use tenferro_cpu::CpuEngine;
 
 pub use definition::{read_definition, OrbitalOutputMode, UhfDefinition};
 pub use output::{c_fixed, c_space_exp18};
@@ -44,9 +45,12 @@ pub enum UhfError {
     /// Invalid or incomplete definition files.
     #[error("{0}")]
     Definition(String),
-    /// LAPACK reported a failure.
-    #[error("LAPACK: {0}")]
-    Lapack(String),
+    /// The upper-triangle Hermitian eigensolve failed.
+    #[error("UHF eigensolve: {0}")]
+    Eigensolve(#[source] tenferro_tensor::Error),
+    /// tenferro reported a failed Green product.
+    #[error("UHF Green product: {0}")]
+    GreenProduct(#[from] tenferro_tensor::Error),
 }
 
 /// Run-time options.
@@ -123,6 +127,7 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
     // initialize Mersenne Twister
     let mut rng = Sfmt19937Rng::new(def.rnd_seed as u32);
     let mut state = hf::HfState::new(&def);
+    let mut engine = CpuEngine::serial();
     hf::initial(&def, &mut state, &mut rng);
 
     let check_path = output::data_path(base, &def.data_file_head, "_check.dat");
@@ -140,8 +145,8 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
     let mut step = 0;
     while step < def.iteration_max {
         hf::makeham(&def, &mut state);
-        hf::diag(&def, &mut state)?;
-        hf::green(&def, &mut state);
+        hf::diag(&def, &mut state, &mut engine)?;
+        hf::green(&def, &mut state, &mut engine)?;
         hf::cal_energy(&def, &mut state);
         let line = format!(
             " {}  {} {} {}",
@@ -163,12 +168,12 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
         println!("\nHartree-Fock calculation is finished at {step} step. \n");
         println!("########Finish: Hartree-Fock calculation ###########");
         println!("\n########Start: Calculation of Physical Quantities ###########");
-        output::output(&def, &state, &mut rng, base)?;
+        output::output(&def, &state, &mut rng, base, &mut engine)?;
         println!("########Finish: Calculation of Physical Quantities ###########");
     } else {
         println!("\n!! Hartree-Fock calculation is not finished at {step}  step!! ");
         println!("\n!! Green functions at the last step are output (these are not converged )!!! ");
-        output::output(&def, &state, &mut rng, base)?;
+        output::output(&def, &state, &mut rng, base, &mut engine)?;
     }
     Ok(UhfReport {
         converged,

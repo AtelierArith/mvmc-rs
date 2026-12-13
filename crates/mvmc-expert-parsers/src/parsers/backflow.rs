@@ -81,6 +81,7 @@ fn read_ranges(content: &str, sites: usize, ap: bool) -> Result<Backflow, String
         ranges[center].push(BackflowBond { site, shell, phase });
     }
     Ok(Backflow {
+        force_canonical_nonfsz: false,
         ranges,
         n_range_idx,
         params: vec![],

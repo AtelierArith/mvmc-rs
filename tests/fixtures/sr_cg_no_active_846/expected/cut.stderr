@@ -1,0 +1,1 @@
+warning: SR-CG has no active variational parameter (23 of 24 parameter slots fixed by OptFlag, 1 removed by DSROptRedCut); the parameter update is skipped.
