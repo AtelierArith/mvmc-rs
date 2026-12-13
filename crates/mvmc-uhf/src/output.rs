@@ -234,8 +234,8 @@ impl Accumulator {
 
     fn add(&mut self, def: &UhfDefinition, isite: usize, jsite: usize, value: Complex64) {
         let n2 = 2 * def.nsite;
-        let idx = def.orbital_idx[isite * n2 + jsite];
-        let sgn = def.orbital_sgn[isite * n2 + jsite];
+        let idx = def.orbital_idx[isite + n2 * jsite];
+        let sgn = def.orbital_sgn[isite + n2 * jsite];
         if idx != -1 {
             let idx = idx as usize;
             // complex * int: C scales each component (real operand has no imaginary part)

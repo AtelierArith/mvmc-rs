@@ -157,11 +157,11 @@ fn ncond_rule_and_orbital_mode_judgement_follow_c() {
     );
     // Parallel indices are NOrbitalAP + 2*idx + spin, antisymmetric.
     let n2 = 8;
-    assert_eq!(def.orbital_idx[1], 4); // (0,1) up-up
-    assert_eq!(def.orbital_idx[4 * n2 + 5], 5); // (0,1) down-down
-    assert_eq!(def.orbital_sgn[1], 1);
-    assert_eq!(def.orbital_sgn[n2], -1);
-    assert_eq!(def.orbital_idx[n2 + 4 + 2], 1); // AP block (1, 2+Nsite): (2-1)%4
+    assert_eq!(def.orbital_idx[n2], 4); // (0,1) up-up
+    assert_eq!(def.orbital_idx[4 + n2 * 5], 5); // (0,1) down-down
+    assert_eq!(def.orbital_sgn[n2], 1);
+    assert_eq!(def.orbital_sgn[1], -1);
+    assert_eq!(def.orbital_idx[1 + n2 * (2 + 4)], 1); // AP block (1, 2+Nsite): (2-1)%4
 }
 
 #[test]
