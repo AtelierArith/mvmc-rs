@@ -123,21 +123,11 @@ impl SlaterDerivativeScratch {
             .expect("SlaterDerivativeScratch requires host-backed storage")
     }
 
-    pub(crate) fn reduce_qp_weighted_julia_into(
+    fn weighted_qp(
         &mut self,
         engine: Option<&mut SerialEngine>,
         weights: &[Complex64],
-        ip: Complex64,
-        sr_opt_o: &mut [Complex64],
-    ) -> Result<(), StageError> {
-        if self.n_slater == 0 || self.n_qp_full == 0 || ip.norm() == 0.0 {
-            return Ok(());
-        }
-        assert!(
-            sr_opt_o.len() >= 2 * self.n_slater,
-            "Slater derivative output must have real/imag slots for every orbital"
-        );
-        assert_eq!(weights.len(), self.n_qp_full);
+    ) -> Result<&[Complex64], StageError> {
         let buffer = self.qp_orbital.as_ref().unwrap().host_data().unwrap();
         let weighted = self
             .weighted_orbital
@@ -179,15 +169,28 @@ impl SlaterDerivativeScratch {
                 *value = acc;
             }
         }
-        let weighted_data = self
-            .weighted_orbital
-            .as_ref()
-            .expect("SlaterDerivativeScratch::ensure_shape must be called first")
-            .host_data()
-            .expect("Slater derivative weighted result must be host-readable");
+        Ok(weighted)
+    }
+
+    pub(crate) fn reduce_qp_weighted_julia_into(
+        &mut self,
+        engine: Option<&mut SerialEngine>,
+        weights: &[Complex64],
+        ip: Complex64,
+        sr_opt_o: &mut [Complex64],
+    ) -> Result<(), StageError> {
+        if self.n_slater == 0 || self.n_qp_full == 0 || ip.norm() == 0.0 {
+            return Ok(());
+        }
+        assert!(
+            sr_opt_o.len() >= 2 * self.n_slater,
+            "Slater derivative output must have real/imag slots for every orbital"
+        );
+        assert_eq!(weights.len(), self.n_qp_full);
+        let weighted_data = self.weighted_qp(engine, weights)?;
         let inv_ip = crate::julia_complex::reciprocal(ip);
-        for orbidx in 0..self.n_slater {
-            let acc = weighted_data[orbidx] * inv_ip;
+        for (orbidx, &value) in weighted_data.iter().enumerate() {
+            let acc = value * inv_ip;
             sr_opt_o[2 * orbidx] = acc;
             sr_opt_o[2 * orbidx + 1] = acc * Complex64::new(0.0, 1.0);
         }
@@ -600,6 +603,7 @@ fn accumulate_slater_diff(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn slater_elm_diff_fsz_with_scratch(
     sr_opt_o: &mut [Complex64],
     ip: Complex64,
@@ -608,22 +612,23 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
     data: &ExpertModeData,
     slater_matrix: &SlaterMatrixData,
     scratch: &mut SlaterDerivativeScratch,
-) {
+    engine: Option<&mut SerialEngine>,
+) -> Result<(), StageError> {
     let n_site = data.modpara.nsite.max(0) as usize;
     let n_elec = data.modpara.nelec.max(0) as usize;
     let n_size = 2 * n_elec;
     if n_site == 0 || n_elec == 0 || ip.norm() == 0.0 {
-        return;
+        return Ok(());
     }
     let weights = match data.qp_weights.as_ref() {
         Some(weights) => weights,
-        None => return,
+        None => return Ok(()),
     };
     let n_qp_full = weights.qp_full_weight.len().min(slater_matrix.pf_m.len());
     let n_mp_trans = data.modpara.nmp_trans.unsigned_abs() as usize;
     let n_slater = mvmc_expert_parsers::utils::parameter_init::n_slater(data);
     if n_qp_full == 0 || n_slater == 0 || sr_opt_o.len() < 2 * n_slater {
-        return;
+        return Ok(());
     }
     let (orbital_idx, orbital_sgn, _) =
         crate::slater_update::build_orbital_idx_sgn_matrices_fsz(data, n_site);
@@ -692,6 +697,16 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
     // FSZ accumulates both component columns before multiplying by inv(ip).
     // Rotating the normalized column later changes signed zeros.
     let inv_ip = crate::julia_complex::reciprocal(ip);
+    if let Some(engine) = engine {
+        // Inactive OptTrans columns above are zero. Rotate the weighted
+        // column before normalization, as in the two C accumulators.
+        let sums = scratch.weighted_qp(Some(engine), &weights.qp_full_weight[..n_qp_full])?;
+        for (slots, &z) in sr_opt_o.as_chunks_mut::<2>().0.iter_mut().zip(sums) {
+            slots[0] = z * inv_ip;
+            slots[1] = Complex64::new(-z.im, z.re) * inv_ip;
+        }
+        return Ok(());
+    }
     let qp_orbital = scratch.qp_orbital.as_ref().unwrap().host_data().unwrap();
     for orb in 0..n_slater {
         let mut real = Complex64::new(0.0, 0.0);
@@ -704,6 +719,7 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
         sr_opt_o[2 * orb] = real * inv_ip;
         sr_opt_o[2 * orb + 1] = imag * inv_ip;
     }
+    Ok(())
 }
 
 #[cfg(test)]

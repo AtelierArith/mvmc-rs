@@ -27,7 +27,8 @@
 //! Real normal states with direct projection tables and no RBM use the tensor transfer
 //! energy and sector contraction above. Two-body terms retain C section order.
 //! Other inputs keep the C-order local energy for the specialized Pfaffian ratios.
-//! For complex normal orbitals we scatter into the ordered orbital table first, then
+//! Real normal RBM derivatives use the same sector contraction. For complex normal
+//! and general orbitals we scatter into the ordered orbital table first, then
 //! apply the QP weights with a nonconjugating tenferro product. Truncated CG retains
 //! the ordered fold because reassociation can change its stopping decision.
 //!
@@ -183,7 +184,14 @@ impl TenferroMeasurement {
         };
         let slater_diff = if slater_diff_len == 0 {
             Vec::new()
-        } else if tensor {
+        } else if tensor
+            || (input.data.has_rbm_terms()
+                && input.data.modpara.nsrcg == 0
+                && input.data.i_flg_orbital_general == 0
+                && !input.state.all_complex
+                && input.data.backflow.is_none())
+        {
+            // RBM changes the local energy ratio but has no Slater derivative.
             self.slater_diff(input, slater_diff_len, timer)?
         } else {
             self.scatter_slater_diff(input, slater_diff_len, timer)?
@@ -527,7 +535,8 @@ impl TenferroMeasurement {
                 input.data,
                 &input.state.slater_matrix,
                 &mut self.slater_scratch,
-            );
+                (input.data.modpara.nsrcg == 0).then_some(&mut self.engine),
+            )?;
         } else {
             timer.start_diag(930, timer.diagnostics.slater);
             slater_derivative::slater_elm_diff_with_scratch_timed(

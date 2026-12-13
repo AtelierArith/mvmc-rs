@@ -3958,5 +3958,7 @@ pub fn slater_elm_diff_fsz(
         data,
         &state.slater_matrix,
         &mut scratch,
-    );
+        None,
+    )
+    .expect("scalar FSZ derivative requires no tensor backend");
 }
