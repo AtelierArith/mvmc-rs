@@ -131,6 +131,21 @@ pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
 /// and only consumed by PhysCal, so optimization accepts and ignores it.
 fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<(), String> {
     let p = &data.modpara;
+    // With no TransSym file the implicit identity is the only sector.
+    let available = if data.n_qp_trans == 0
+        && !data.namelist.iter().any(|(key, _)| {
+            key.eq_ignore_ascii_case("TransSym") || key.eq_ignore_ascii_case("QPTrans")
+        }) {
+        1
+    } else {
+        data.n_qp_trans
+    };
+    if p.nmp_trans.unsigned_abs() > available.clamp(0, i64::from(i32::MAX)) as u64 {
+        return Err(format!(
+            "abs(NMPTrans) must be <= NQPTrans (NMPTrans={}, NQPTrans={available})",
+            p.nmp_trans
+        ));
+    }
     if p.nelec <= 0 {
         return Err(format!("NElec must be positive, got {}", p.nelec));
     }

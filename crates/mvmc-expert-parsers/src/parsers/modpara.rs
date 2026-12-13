@@ -148,7 +148,7 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
         // `(int) dtmp`: truncation toward zero (saturating, see module docs).
         let int = value as i32;
         let int64 = i64::from(int);
-        if ["2Sz", "NSPGaussLeg", "NSPStot", "NMPTrans"]
+        if ["2Sz", "NSPGaussLeg", "NSPStot"]
             .iter()
             .any(|name| check_words(k, name))
         {
@@ -210,7 +210,14 @@ pub fn parse_modpara_content(content: &str) -> io::Result<ModParaParameters> {
         } else if check_words(k, "NSPStot") {
             p.nsp_stot = int64;
         } else if check_words(k, "NMPTrans") {
-            p.nmp_trans = int64;
+            p.nmp_trans = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&n| n != i32::MIN && scan.token().is_none())
+                .map(i64::from)
+                .ok_or_else(|| {
+                    invalid("NMPTrans must be a single integer with magnitude <= INT_MAX".into())
+                })?;
         } else if check_words(k, "NSROptItrStep") {
             p.nsr_opt_itr_step = int64;
         } else if check_words(k, "NSROptItrSmp") {

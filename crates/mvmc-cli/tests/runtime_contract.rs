@@ -1126,6 +1126,8 @@ fn paired_zero_translation_cli_rejects_and_signed_units_remain_valid() {
         (false, -1),
         (true, 1),
         (true, -1),
+        (false, 3),
+        (true, -3),
     ] {
         // Exclusive ownership: never delete a pre-existing test directory.
         let dir = loop {
@@ -1257,7 +1259,11 @@ fn paired_zero_translation_cli_rejects_and_signed_units_remain_valid() {
         for (path, bytes) in before {
             assert_eq!(fs::read(path).unwrap(), bytes);
         }
-        if count == 0 {
+        if count.abs() > 2 {
+            assert!(!result.status.success(), "{stderr}");
+            assert!(stderr.contains("NQPTrans"), "{stderr}");
+            assert!(!out.exists());
+        } else if count == 0 {
             assert!(!result.status.success(), "{stderr}");
             assert!(stderr.contains("NMPTrans must be nonzero; use 1 for no translation projection (mVMC C contract)"), "{stderr}");
             assert!(!out.exists());

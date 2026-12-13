@@ -16,6 +16,7 @@ fn second_step(path: i64) -> ExpertModeData {
     p.nlocspin = if path == 2 { 4 } else { 0 };
     p.two_sz = 0;
     p.nmp_trans = 1;
+    data.n_qp_trans = 2;
     data
 }
 
