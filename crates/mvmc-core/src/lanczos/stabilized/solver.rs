@@ -105,10 +105,12 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
         .map_err(|error| format!("Lanczos subspace projection failed: {error}"))?;
     let projected = projected.host_data().map_err(|error| error.to_string())?;
     let (_, vectors) = eig(engine, projected, rank)?;
+    // For these tiny vector products, broadcasting and reducing avoids the
+    // first-use CPU GEMV setup while keeping the products on the same engine.
     let mut coeff = engine
         .exec(|engine| {
-            let ground = TypedTensorView::from_col_major(&[rank], &vectors[..rank])?;
-            let coeff = basis.dot_general(&ground, contract_axis(1, 0), engine)?;
+            let ground = TypedTensorView::from_col_major(&[1, rank], &vectors[..rank])?;
+            let coeff = basis.mul(&ground, engine)?.reduce_sum(Some(&[1]), engine)?;
             Ok(coeff.host_data()?.to_vec())
         })
         .map_err(|error| format!("Lanczos backtransform failed: {error}"))?;
@@ -127,12 +129,12 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
     }
     let (sc, hc, denom, energy, second) = engine
         .exec(|engine| {
-            let c = TypedTensorView::from_col_major(&[n], &coeff)?;
+            let c = TypedTensorView::from_col_major(&[1, n], &coeff)?;
+            let bra = TypedTensorView::from_col_major(&[n], &coeff)?.conj(engine)?;
             let mut form = |a: &[C]| {
                 let a = TypedTensorView::from_col_major(&[n, n], a)?;
-                let ac = a.dot_general(&c, contract_axis(1, 0), engine)?;
-                let result =
-                    c.dot_general_with(&ac, contract_axis(0, 0), &conjugate_bra, engine)?;
+                let ac = a.mul(&c, engine)?.reduce_sum(Some(&[1]), engine)?;
+                let result = bra.mul(&ac, engine)?.reduce_sum(None, engine)?;
                 Ok::<_, tenferro_tensor::Error>((ac, result.host_data()?[0]))
             };
             let (sc, denom) = form(s)?;
