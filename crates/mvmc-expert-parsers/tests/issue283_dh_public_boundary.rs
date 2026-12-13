@@ -263,7 +263,8 @@ fn two_reordered_definitions_preserve_tables_offsets_and_74_literal_components()
 #[test]
 fn stale_loaded_declarations_error_but_unloaded_programmatic_declarations_contribute() {
     let files = Files::new();
-    combined(&files, 0, 0, false, false);
+    // The signed DH4 declaration cancels the RBM declaration in C 1.5.0.
+    combined(&files, 0, -1, false, false);
     let mut data = parse_expert_mode_files(files.0.join("namelist.def")).unwrap();
     data.doublon_holon_2site_params[0].im = 9.0;
     assert_eq!(all_complex_flag(&data), Ok(false));
@@ -423,13 +424,18 @@ fn orbital_ap_parallel_signed_sum_is_bound_before_local_flag_normalization() {
 
 #[test]
 fn raw_signed_headers_cancel_for_initialization_but_local_imaginary_flags_require_positive() {
-    for (h2, h4, complex, expected_draws) in [(1, -1, false, 1), (-2, 0, true, 2), (2, -1, true, 2)]
-    {
+    // C 1.5.0 readdef.c adds the fixture's ChargeRBM_PhysLayer header (+1)
+    // to the raw signed sum. Disabling a coefficient does not clear its header.
+    for (h2, h4, complex, expected_draws) in [
+        (1, -2, false, 1),
+        (1, -1, true, 2),
+        (-2, 0, true, 2),
+        (2, -1, true, 2),
+    ] {
         let files = Files::new();
         combined(&files, h2, h4, false, false);
         let mut data = parse_expert_mode_files(files.0.join("namelist.def")).unwrap();
-        // Remove active RBM coefficient from this initializer-only observation;
-        // header sum excludes RBM in C. One active Slater slot remains.
+        // Isolate the Slater initializer's draws by disabling the RBM coefficient.
         data.optimization_flags[36] = 0;
         assert_eq!(all_complex_flag(&data).unwrap(), complex);
         assert_eq!(data.optimization_flags[5], if h2 > 0 { -2 } else { 0 });
