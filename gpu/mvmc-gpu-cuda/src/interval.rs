@@ -309,21 +309,21 @@ impl IntervalSampler {
         with_raw_exec(backend, "mvmc.interval.prepare", |exec| {
             let ele = exec.alloc_bytes(w * n * 4)?;
             let occ = exec.alloc_bytes(w * 2 * nsite * 4)?;
-            let inv = exec.alloc_bytes(w * nqp * n * n * 8 * lanes)?;
-            let pf = exec.alloc_bytes(w * nqp * 8 * lanes)?;
+            let inv = exec.alloc_f64(w * nqp * n * n * lanes)?;
+            let pf = exec.alloc_f64(w * nqp * lanes)?;
             let aw = exec.alloc_bytes(w * 4)?;
-            let logip = exec.alloc_bytes(w * 8)?;
+            let logip = exec.alloc_f64(w)?;
             // BackFlow builds occupied blocks from the live parameters and
             // never reads a configuration-independent Slater table.
-            let slater = exec.alloc_bytes(if !upload_tables && host.slater.is_empty() {
-                8
+            let slater = exec.alloc_f64(if !upload_tables && host.slater.is_empty() {
+                1
             } else {
-                nqp * n2 * n2 * 8 * lanes
+                nqp * n2 * n2 * lanes
             })?;
-            let weights = exec.alloc_bytes(nqp * 8 * lanes)?;
+            let weights = exec.alloc_f64(nqp * lanes)?;
             let gutz = exec.alloc_bytes(nsite.max(1) * 4)?;
             let jast = exec.alloc_bytes((nsite * nsite).max(1) * 4)?;
-            let params = exec.alloc_bytes(geom.nproj.max(1) * 8)?;
+            let params = exec.alloc_f64(geom.nproj.max(1))?;
             let tape = exec.alloc_bytes((w * total_hops * 5 * 4).max(1))?;
             let hop_off = exec.alloc_bytes(w.max(1) * 4)?;
             let hops_done = exec.alloc_bytes(w.max(1) * 4)?;
@@ -331,10 +331,10 @@ impl IntervalSampler {
             let accepts = exec.alloc_bytes(w.max(1) * 4)?;
             let rec_walker = exec.alloc_bytes(w.max(1) * 4)?;
             let planes_nn = nplanes.max(1) * n * n;
-            let plane_buf = exec.alloc_bytes(planes_nn * 8 * lanes)?;
-            let pfinv_w = exec.alloc_bytes(planes_nn * 8 * lanes)?;
-            let pfinv_out = exec.alloc_bytes(planes_nn * 8 * lanes)?;
-            let pfinv_pf = exec.alloc_bytes(nplanes.max(1) * 8 * lanes)?;
+            let plane_buf = exec.alloc_f64(planes_nn * lanes)?;
+            let pfinv_w = exec.alloc_f64(planes_nn * lanes)?;
+            let pfinv_out = exec.alloc_f64(planes_nn * lanes)?;
+            let pfinv_pf = exec.alloc_f64(nplanes.max(1) * lanes)?;
             let pfinv_st = exec.alloc_bytes(nplanes.max(1) * 4)?;
             unsafe {
                 exec.upload(exec.ptr(&ele)?, host.ele)?;

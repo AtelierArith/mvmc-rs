@@ -81,17 +81,17 @@ impl CgBuffers {
         limit: usize,
         fallback: bool,
     ) -> tenferro_tensor::Result<Self> {
-        let alloc = |count: usize, size: usize| exec.alloc_bytes((count * size).max(1));
+        let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
         Ok(Self {
-            vec: alloc(6 * np, 8)?,
-            active: alloc(np, 4)?,
-            st: alloc(8, 8)?,
-            ist: alloc(8, 4)?,
-            y: alloc(walkers, 8)?,
-            oodiag: alloc(np, 8)?,
-            trace: alloc((limit + 1) * (1 + usize::from(fallback)), 8)?,
-            iterations: alloc(steps, 4)?,
-            fallback: alloc(steps, 4)?,
+            vec: exec.alloc_f64(6 * np)?,
+            active: alloc_i32(np)?,
+            st: exec.alloc_f64(8)?,
+            ist: alloc_i32(8)?,
+            y: exec.alloc_f64(walkers)?,
+            oodiag: exec.alloc_f64(np)?,
+            trace: exec.alloc_f64((limit + 1) * (1 + usize::from(fallback)))?,
+            iterations: alloc_i32(steps)?,
+            fallback: alloc_i32(steps)?,
             limit,
         })
     }

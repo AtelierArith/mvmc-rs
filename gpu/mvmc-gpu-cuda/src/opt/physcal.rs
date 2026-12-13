@@ -282,17 +282,10 @@ impl Measurement {
             .checked_mul(3 + window_width)
             .and_then(|n| n.checked_add(rows * lanes))
             .ok_or("GPU PhysCal window capacity exceeded")?;
-        let output_bytes = output_len
-            .checked_mul(8)
-            .ok_or("GPU PhysCal window capacity exceeded")?;
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
             let ops = upload(exec, &operators.ops)?;
-            let values = exec.alloc_bytes((entries * 8 * lanes).max(1))?;
-            let means = exec.alloc_bytes(output_bytes)?;
-            // SAFETY: the checked allocation covers overall and window outputs.
-            unsafe {
-                exec.zero_bytes(exec.ptr(&means)?, output_bytes)?;
-            }
+            let values = exec.alloc_f64(entries * lanes)?;
+            let means = exec.alloc_f64(output_len)?;
             Ok(Self {
                 operators,
                 ops,

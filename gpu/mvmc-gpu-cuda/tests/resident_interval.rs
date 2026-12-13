@@ -3,7 +3,7 @@
 use mvmc_core::pfaffian::calc_m_all_real;
 use mvmc_core::state::{InvMColMajor, SlaterElmFlat, ThreadedPfaPackWorkspace};
 use mvmc_gpu_cuda::interval::{IntervalGeometry, IntervalHost, IntervalSampler, ResidentInterval};
-use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, DeviceRng};
+use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, DeviceRng, Fmad};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 fn backend() -> CudaEngine {
@@ -145,6 +145,66 @@ fn nonfinite_proposal_overlap_preserves_walker_state() {
             .unwrap(),
         );
     }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
+    let device = cuda_devices().unwrap()[0].id();
+    let mut owner = CudaEngine::open(device).unwrap();
+    let mut foreign = CudaEngine::open(device).unwrap();
+    let before = owner.runtime().stats().live_allocations;
+    let (mut rng, mut tape, values) = with_raw_exec(&mut owner, "tensor.alloc", |exec| {
+        Ok((
+            DeviceRng::new(exec, 42)?,
+            exec.alloc_bytes(17)?,
+            exec.alloc_f64(2)?,
+        ))
+    })
+    .unwrap();
+    assert_eq!(owner.runtime().stats().live_allocations, before + 2);
+    assert_eq!(tape.byte_len(), 17);
+
+    with_raw_exec(&mut foreign, "tensor.foreign", |exec| {
+        let mut foreign_tape = exec.alloc_bytes(16)?;
+        assert!(exec.ptr(&values).is_err());
+        assert!(rng.fill_u32(exec, &mut tape, 4).is_err());
+        assert!(rng.fill_u32(exec, &mut foreign_tape, 4).is_err());
+        Ok(())
+    })
+    .unwrap();
+
+    with_raw_exec(&mut owner, "tensor.write", |exec| {
+        rng.fill_u32(exec, &mut tape, 4)?;
+        // SAFETY: the allocation has two f64 elements; the raw scope synchronizes.
+        unsafe { exec.upload(exec.ptr(&values)?, &[0.5_f64, -1.25]) }
+    })
+    .unwrap();
+    let mut actual = [0.0; 2];
+    let mut words = [0u32; 4];
+    with_raw_exec(&mut owner, "tensor.read", |exec| {
+        // SAFETY: both outputs fit in the resident allocations.
+        unsafe {
+            exec.download(&mut actual, exec.ptr(&values)?)?;
+            exec.download(&mut words, exec.ptr(&tape)?)
+        }
+    })
+    .unwrap();
+    assert_eq!(actual, [0.5, -1.25]);
+    assert!(words.iter().any(|&word| word != 0));
+    drop((values, tape));
+    assert_eq!(owner.runtime().stats().live_allocations, before);
+
+    const SOURCE: &str = r#"extern "C" __global__ void retain_test_module() {}"#;
+    let module = with_raw_exec(&mut owner, "module.alloc", |exec| {
+        exec.module(SOURCE, &["retain_test_module"], Fmad::Disabled)
+    })
+    .unwrap();
+    let cached = std::sync::Arc::downgrade(&module);
+    drop(module);
+    assert!(cached.upgrade().is_some());
+    drop(owner);
+    assert!(cached.upgrade().is_none());
 }
 
 #[test]
