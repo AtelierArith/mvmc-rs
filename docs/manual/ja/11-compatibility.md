@@ -32,7 +32,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | MPIの検出 | `JULIA_MVMC_MPI=1` とランチャーの変数 | ランチャーの変数のみ(`LaunchContext::from_env`)。`JULIA_MVMC_MPI` はテストのヘルパーにのみ現れます |
 | デバッグダンプ | `MVMC_DEBUG_*` | 未実装 |
 | タイマー出力 | `MVMC_C_TIMER=1` | 同じ変数、同じファイル `zvo_CalcTimer.dat`、加えて `MVMC_*_DIAG` 系列 |
-| 対応外・条件付き入力 | Julia と C の入力規約は異なります | SpinJastrow と、C で未定義のグループ化 CG を拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
+| 対応外・条件付き入力 | Julia と C の入力規約は異なります | CPU の通常軌道と一般軌道で SpinJastrow を利用可能。大正準集団では `NSPGaussLeg=1` が必要。常駐 CUDA 版は SpinJastrow に未対応。C で未定義のグループ化 CG は拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
 | 高水準ランナー | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `RunConfig` を伴う `run::run_para_opt_from_namelist`(同じ引数)。CLIはこれをラップします |
 | `1e-14` のスレーター振幅カットオフ | 従来のJuliaのテーブル構築で適用 | 適用**しません**(Cは宣言された値を読み込みます、`slater_update.rs:46`) |
 | 最適化中の出力名 | `zvo_out.dat`, `zvo_var.dat` | 同じ(Cとは異なります、[9.1](09-output-files.md#91-ステップごとのエネルギー-zvo_outdat-opt-と-zvo_out_nnndat-phys)) |
