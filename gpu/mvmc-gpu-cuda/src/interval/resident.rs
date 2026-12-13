@@ -156,6 +156,7 @@ struct ProjectedTape {
     buffer: DeviceBuffer,
     words_per_move: usize,
     hops_per_chunk: usize,
+    path: i32,
 }
 
 /// Validate the `resident_rbm.cuh` table layout before any device allocation
@@ -267,17 +268,24 @@ impl ResidentInterval {
         .map_err(|e| e.to_string())
     }
 
-    /// Reserve a full C 1.5.0 path-4 draw packet for each walker and hop.
+    /// Reserve a full C 1.5.0 projected draw packet for each walker and hop.
     pub(crate) fn set_projected_hops<B: Engine + ?Sized>(
         &mut self,
         backend: &mut B,
+        path: i32,
     ) -> Result<(), String> {
         let g = self.sampler.geom;
         // Slot, spin, up to nsite^2+2 destination draws, and Metropolis.
         let words_per_move = g
             .nsite
             .checked_mul(g.nsite)
-            .and_then(|n| n.checked_add(5))
+            .and_then(|n| {
+                n.checked_add(if path == 6 {
+                    4
+                } else {
+                    5 + usize::from(path == 5)
+                })
+            })
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or("projected GPU tape width overflow")?;
         let bytes_per_hop = g
@@ -305,6 +313,7 @@ impl ResidentInterval {
             buffer,
             words_per_move,
             hops_per_chunk,
+            path,
         });
         Ok(())
     }
@@ -642,6 +651,7 @@ impl ResidentInterval {
                         self.projected_tape
                             .as_ref()
                             .map_or(Arg::I(0), |t| i(t.words_per_move)),
+                        Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
                     ])
                     .collect::<Vec<_>>(),
                 )?;

@@ -42,13 +42,14 @@ struct ResidentOcc {
   __device__ int operator()(int r, int s) const { return o[r + s * nsite]; }
 };
 
-// Occupation before one accepted-or-proposed hop ri -> rj of spin `spin`,
-// read from the table after the hop.
+// Occupation before a hop ri -> rj of `spin` or of both spins, read from
+// the table after the hop.
 struct ResidentOccBeforeHop {
   const int* o;
   int nsite, ri, rj, spin;
+  bool paired = false;
   __device__ int operator()(int r, int s) const {
-    if (s == spin) {
+    if (paired || s == spin) {
       if (r == ri) return 1;
       if (r == rj) return 0;
     }

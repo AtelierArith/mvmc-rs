@@ -98,3 +98,32 @@ gcc -std=c11 -Wall -Wextra -Werror -I "$scratch" \
 
 The extracted candidate routine has SHA-256
 `28a152d67cc6a2f0f9c083ec6117b1038c44e534b372490f84c87213c3c8fcb5`.
+
+### Resident CUDA paths 5 and 6
+
+`path56_packets.txt` contains the path, electron slots per spin, C candidate
+draw count, rejection flag, initial and expected slot configurations, and
+the reserved packet. It covers both exchange orientations, a full t-J
+configuration with an exhausted hop, a t-J hop with retries, a doublon
+with different up/down slot labels, and a doublon candidate whose first
+empty destination comes after the C retry cap. At the acceptance slot of
+each valid candidate the tape supplies zero.
+
+Use the same C 1.5.0 source and extract its three candidate routines and
+update helper in source order:
+
+```sh
+scratch=$(mktemp -d)
+awk '/^void (makeCandidate_spin_hopping|makeCandidate_exchange|makeCandidate_pairhopping|updateEleConfig)\(/ { copying=1 }
+     copying { print }
+     copying && /^}/ { copying=0 }' /tmp/c150/src/mVMC/vmcmake.c > "$scratch/projected_pair_candidate.inc"
+sha256sum "$scratch/projected_pair_candidate.inc"
+gcc -std=c11 -Wall -Wextra -Werror -I "$scratch" \
+  c_toolbox/projected_pair_823.c -o "$scratch/probe"
+"$scratch/probe" > tests/fixtures/projected_update_809/path56_packets.txt
+```
+
+The extracted source SHA-256 is
+`4169f2af8fdd20edcbd371ce87a184d97478f7c6c6ed2c2247ea64383b917c9e`.
+The GPU test also measures the independent C saved batches in `tj5full`
+and `pair`, including the sector-forbidden Green terms.
