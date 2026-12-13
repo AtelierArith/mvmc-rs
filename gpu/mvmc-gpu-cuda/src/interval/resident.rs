@@ -138,6 +138,7 @@ pub struct ResidentInterval {
     /// FSZ local-spin-flip probability (C getUpdateType LOCALSPINFLIP),
     /// decided by tape word 3 after the exchange threshold.
     pub(crate) flip_fraction: f64,
+    pub(crate) weighted_moves: i32,
 }
 
 /// Device RBM state of one ensemble (`resident_rbm.cuh`). The tables and the
@@ -263,6 +264,7 @@ impl ResidentInterval {
                 fsz: false,
                 spin_free: false,
                 flip_fraction: 0.0,
+                weighted_moves: 0,
             })
         })
         .map_err(|e| e.to_string())
@@ -652,6 +654,7 @@ impl ResidentInterval {
                             .as_ref()
                             .map_or(Arg::I(0), |t| i(t.words_per_move)),
                         Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
+                        Arg::I(self.weighted_moves),
                     ])
                     .collect::<Vec<_>>(),
                 )?;

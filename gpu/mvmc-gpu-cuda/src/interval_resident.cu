@@ -11,20 +11,20 @@ extern "C" __global__ void interval_resident_hop(
     int* valid, double* fac, double* work, const int* loc, double exchange_fraction,
     const int* dh, int n2dh, int n4dh, const int* rbm, const double* rbmw, double* theta,
     int nneuron, int fsz, int spin_free, double flip_fraction, int projected_words,
-    int projected_path) {
+    int projected_path, int weighted_moves) {
   if (*error) return;  // block-uniform; previous launch owns the error flag
   if (n == 128 && !projected_words) {
     interval_hop_impl<true>(ele, occ, inv, pf, aw, logip, slater, weights, gutz, jast,
       params, tape, total_hops, hop_off, 128, ne, nsite, nqp, qp_groups, ngutz,
       nproj, exchange_fraction, hops_done, rebuild, accepts,
       n >= 128 && delayed_updates ? delayed : nullptr, flush, valid, fac, work, error, loc, dh, n2dh, n4dh, rbm, rbmw, theta, nneuron,
-      fsz, spin_free, flip_fraction);
+      fsz, spin_free, flip_fraction, 0, 0, weighted_moves);
   } else {
     interval_hop_impl<true, true>(ele, occ, inv, pf, aw, logip, slater, weights, gutz, jast,
       params, tape, total_hops, hop_off, n, ne, nsite, nqp, qp_groups, ngutz,
       nproj, exchange_fraction, hops_done, rebuild, accepts,
       n >= 128 && delayed_updates ? delayed : nullptr, flush, valid, fac, work, error, loc, dh, n2dh, n4dh, rbm, rbmw, theta, nneuron,
-      fsz, spin_free, flip_fraction, projected_words, projected_path);
+      fsz, spin_free, flip_fraction, projected_words, projected_path, weighted_moves);
   }
   // interval_hop_impl publishes accepts from thread 0 of the same block.
   if (threadIdx.x == 0) total_accepts[blockIdx.x] += accepts[blockIdx.x];

@@ -317,14 +317,15 @@ __device__ inline double interval_pair_proj_delta(const int* occ, int nsite, int
   return delta;
 }
 
-// Post-move magnetizations. An exchange doubles the change at each
-// endpoint. An on-site spin flip combines both changes on the same site.
+// Post-move magnetizations. An exchange or a pair flip changes each
+// endpoint by two. A single on-site flip combines both changes on one site.
 __device__ inline double interval_spin_delta(const int* occ, int ns, int ng, const int* jast,
-    const double* params, int from, int to, bool exchange) {
+    const double* params, int from, int to, bool exchange, int pair_site = -1) {
   if (jast[0] != -2) return 0.0;
   int a=from%ns, b=to%ns;
   int da=(from<ns ? -1 : 1)*(exchange ? 2 : 1);
   int db=(to<ns ? 1 : -1)*(exchange ? 2 : 1);
+  if (pair_site >= 0) { b=pair_site; db=da; }
   double result=0.0;
   if (a==b) { da+=db; db=0; }
   else {
@@ -395,7 +396,8 @@ __device__ inline ResidentMove resident_projected_propose(const unsigned int* t,
 __device__ inline ResidentMove resident_propose(const unsigned int* t, const int* ele_w,
                                                 const int* occ_w, const int* loc, int n, int ne,
                                                 int nsite, double exchange_p,
-                                                double flip_fraction, int fsz, int spin_free) {
+                                                double flip_fraction, int fsz, int spin_free,
+                                                int weighted_moves = 0) {
   int valid = 0, msa = 0, exchange = 0, partner = -1, from = 0, to = 0, pfrom = 0, pto = 0;
   if (fsz) {
     // FSZ contract (#714): the slot is w0 % 2Ne and carries its spin.
@@ -404,9 +406,23 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
     const int ri = from % nsite, s = from / nsite;
     const double u3 = (double)t[3] / 4294967296.0;
     exchange = u3 < exchange_p;
-    // exchange_p + flip_fraction is a dyadic sum (0.5 for paths 2 and 3).
     const int localflip = !exchange && u3 < exchange_p + flip_fraction;
     if (localflip) {
+      if (weighted_moves && loc != nullptr) {
+        // Draw directly from the local slots, replacing C's rejection loop.
+        int count = 0;
+        for (int a = 0; a < n; ++a) count += loc[ele_w[a] % nsite] == 1;
+        if (count > 0) {
+          int at = (int)(t[0] % (unsigned)count);
+          for (int a = 0; a < n; ++a) {
+            if (loc[ele_w[a] % nsite] == 1 && at-- == 0) {
+              const int source = ele_w[a];
+              const int dest = (source + nsite) % (2 * nsite);
+              return ResidentMove{!occ_w[dest], a, 0, -1, source, dest, 0, 0, 4};
+            }
+          }
+        }
+      }
       // C makeCandidate_LocalSpinFlip_localspin: turn a local spin.
       to = ri + (1 - s) * nsite;
       valid = loc != nullptr && loc[ri] == 1 && occ_w[to] == 0;
@@ -420,6 +436,21 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
               occ_w[rj + s * nsite] == 0;
       to = rj + s * nsite;
       pto = ri + (1 - s) * nsite;
+    } else if (weighted_moves) {
+      // The third explicit weight is PairSpinFlip. Draw a different slot
+      // uniformly via its rank in the Nsize-1 remaining labels. C rejects
+      // opposite-spin partners rather than redrawing them.
+      if (weighted_moves == 2 && n >= 2 && loc != nullptr) {
+        partner = (int)(t[2] % (unsigned)(n - 1));
+        if (partner >= msa) ++partner;
+        pfrom = ele_w[partner];
+        const int rj = pfrom % nsite;
+        to = ri + (1 - s) * nsite;
+        pto = rj + (1 - s) * nsite;
+        valid = pfrom / nsite == s && loc[ri] == 1 && loc[rj] == 1
+            && !occ_w[to] && !occ_w[pto];
+        exchange = 1;
+      }
     } else if (spin_free && (t[1] >> 31)) {
       // 2Sz=-1, C makeCandidate_LocalSpinFlip_conduction (word 1's top bit
       // is C's genrand_real2() >= 0.5): flip an itinerant spin in place.
@@ -518,7 +549,7 @@ __device__ __forceinline__ void interval_hop_impl(
     const int* loc = nullptr, const int* dh = nullptr, int n2dh = 0, int n4dh = 0,
     const int* rbm = nullptr, const double* rbmw = nullptr, double* theta = nullptr,
     int nneuron = 0, int fsz = 0, int spin_free = 0, double flip_fraction = 0.0,
-    int projected_words = 0, int projected_path = 0) {
+    int projected_words = 0, int projected_path = 0, int weighted_moves = 0) {
   extern __shared__ char smem_raw[];
   int* rs = reinterpret_cast<int*>(smem_raw);
   double* sh = reinterpret_cast<double*>(rs + ((n + 1) & ~1));
@@ -595,7 +626,7 @@ __device__ __forceinline__ void interval_hop_impl(
       const ResidentMove m = projected
           ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, projected_words, projected_path)
           : resident_propose(t, ele_w, occ_w, loc, n, ne, nsite, exchange_p,
-                             flip_fraction, fsz, spin_free);
+                             flip_fraction, fsz, spin_free, weighted_moves);
       const int valid = m.valid, msa = m.msa, exchange = m.exchange, partner = m.partner;
       const int from = m.from, to = m.to, pfrom = m.pfrom, pto = m.pto;
       s_exchange = exchange;
@@ -618,6 +649,8 @@ __device__ __forceinline__ void interval_hop_impl(
     const bool fast_exchange = exchange && loc == nullptr;
     // Sites and spin of the moved electron (normal walkers: spin is fixed).
     const int ri = from % nsite, rj = to % nsite, spin = from / nsite;
+    const int pair_site = weighted_moves == 2 && fsz && exchange && ri == rj
+        ? pfrom % nsite : -1;
     if (!mvw[0]) {
       // Invalid proposals are frequent with local spins and exchanges: every
       // thread must read this step's move before thread 0 writes the next one.
@@ -741,7 +774,8 @@ __device__ __forceinline__ void interval_hop_impl(
           ? interval_pair_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta
           : (exchange || ri == rj ? 0.0
           : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta)) + rbm_delta
-          + (resident && !paired ? interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange) : 0.0);
+          + (resident && !paired
+              ? interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange,pair_site) : 0.0);
       const double logratio = 2.0 * (proj + log_new - log_old);
       const double u = (double)t[projected ? s_acceptance_word : 4] / 4294967296.0;
       // Keep log-space decisions for finite overlaps (including u == 0 and
