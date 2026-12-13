@@ -125,11 +125,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
 
 fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::io::Result<()> {
     let steps = result.energies.len();
+    let cg_steps = result.cg_iterations.len();
     if steps == 0
         || steps != config.nsteps
         || result.parameters.len() != result.parameters_imag.len()
-        || !result.cg_iterations.is_empty()
-            && (result.cg_iterations.len() != steps || result.cg_fallback.len() != steps)
+        || (cg_steps != 0 && cg_steps != steps)
+        || result.cg_fallback.len() != cg_steps
+        || result.cg_no_active.len() != cg_steps
         || result
             .energies
             .iter()
@@ -172,16 +174,21 @@ fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::i
     let mut history = BufWriter::new(File::create(output.join("zvo_out.dat"))?);
     let mut sr = BufWriter::new(File::create(output.join("zvo_SRinfo.dat"))?);
     writeln!(history, "# step energy_total_before_update")?;
-    writeln!(sr, "# step cg_fallback_used cg_fallback_info cg_info")?;
+    writeln!(
+        sr,
+        "# step cg_fallback_used cg_fallback_info cg_info cg_no_active"
+    )?;
     for (step, &energy) in result.energies.iter().enumerate() {
         writeln!(history, "{step} {}", CDouble(energy))?;
         let first = result.cg_iterations.get(step).copied().unwrap_or(0);
         let fallback = result.cg_fallback.get(step).copied().flatten();
+        let no_active = result.cg_no_active.get(step).copied().unwrap_or(false);
         writeln!(
             sr,
-            "{step} {} {} {first}",
+            "{step} {} {} {first} {}",
             usize::from(fallback.is_some()),
-            fallback.unwrap_or(0)
+            fallback.unwrap_or(0),
+            usize::from(no_active)
         )?;
     }
     history.flush()?;
@@ -265,7 +272,7 @@ mod tests {
         let n = data.count_variational_parameters();
         let real_projection_width = data.projection_layout().dh2_offset;
         let result = OptResult {
-            energies: vec![-12.25, -12.5],
+            energies: vec![-12.25, -12.5, -12.5],
             parameters: (0..n).map(|k| 0.125 + k as f64 / 17.).collect(),
             parameters_imag: (0..n)
                 .map(|k| {
@@ -278,12 +285,13 @@ mod tests {
                 .collect(),
             seed: 79,
             walkers: 8,
-            cg_iterations: vec![7, -3],
-            cg_fallback: vec![None, Some(5)],
+            cg_iterations: vec![7, -3, 0],
+            cg_fallback: vec![None, Some(5), None],
+            cg_no_active: vec![false, false, true],
         };
         let output = scratch("format");
         let config = OptConfig {
-            nsteps: 2,
+            nsteps: 3,
             warmup: Some(0),
             interval: Some(16),
             ..Default::default()
@@ -310,7 +318,7 @@ mod tests {
         assert!(mvmc_core::read_initial_def(&mut data, &params).unwrap());
         assert_eq!(mvmc_core::pack_parameters(&data).unwrap(), loaded);
         let history = fs::read_to_string(output.join("zvo_out.dat")).unwrap();
-        assert_eq!(history.lines().count(), 3);
+        assert_eq!(history.lines().count(), 4);
         assert_eq!(
             history
                 .lines()
@@ -325,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(output.join("zvo_SRinfo.dat")).unwrap(),
-            "# step cg_fallback_used cg_fallback_info cg_info\n0 0 0 7\n1 1 5 -3\n"
+            "# step cg_fallback_used cg_fallback_info cg_info cg_no_active\n0 0 0 7 0\n1 1 5 -3 0\n2 0 0 0 1\n"
         );
         assert!(fs::read_to_string(output.join("sampling.txt"))
             .unwrap()
