@@ -65,6 +65,8 @@ pub(crate) const SOURCE: &str = concat!(
     "\n",
     include_str!("opt/complex.cu"),
     "\n",
+    include_str!("opt/reweight.cu"),
+    "\n",
     include_str!("opt/cg.cu")
 );
 pub(crate) const KERNELS: &[&str] = &[
@@ -108,6 +110,9 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_energy_fallback_c",
     "opt_cofactors_c",
     "opt_energy_c",
+    "opt_reweight",
+    "opt_reweight_total",
+    "opt_scale_sr_samples",
     "opt_gauge_c",
     "fmad_probe",
 ];
@@ -214,6 +219,12 @@ pub fn run_gpu_para_opt(
     })
 }
 
+struct ReweightBuffers {
+    rebuild_all: DeviceBuffer,
+    weights: DeviceBuffer,
+    total: DeviceBuffer,
+}
+
 struct Buffers {
     parameters: std::sync::Arc<DeviceBuffer>,
     flags: DeviceBuffer,
@@ -247,6 +258,7 @@ struct Buffers {
     info: DeviceBuffer,
     workspace: DeviceBuffer,
     workspace_len: usize,
+    reweight: Option<ReweightBuffers>,
     history: DeviceBuffer,
     initial_tape: DeviceBuffer,
     initial_scratch: DeviceBuffer,
@@ -539,6 +551,15 @@ impl State {
                 info: alloc_i32(2)?,
                 workspace: exec.alloc_f64(workspace_len)?,
                 workspace_len,
+                reweight: if model.data.modpara.reweight == 1 {
+                    Some(ReweightBuffers {
+                        rebuild_all: upload(exec, &vec![1i32; w])?,
+                        weights: exec.alloc_f64(w)?,
+                        total: exec.alloc_f64(1)?,
+                    })
+                } else {
+                    None
+                },
                 history: exec.alloc_f64(config.nsteps)?,
                 initial_tape: alloc_i32(w * (n + 2 * model.ns + 16))?,
                 initial_scratch: alloc_i32(w * (n + model.ns))?,
@@ -922,6 +943,7 @@ impl State {
                         Arg::I(i32::from(m.fsz)),
                         self.resident.backflow_args(exec)?[0],
                         self.resident.backflow_args(exec)?[1],
+                        self.sample_weight_args(exec)?[0],
                     ],
                 )
             };
@@ -1073,14 +1095,76 @@ impl State {
         self.energy_fallback(exec, module, values, operators, terms)
     }
 
-    fn observe(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
+    fn sample_weight_args(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<[Arg; 2]> {
+        match &self.buffers.reweight {
+            Some(r) => Ok([Arg::P(exec.ptr(&r.weights)?), Arg::P(exec.ptr(&r.total)?)]),
+            None => Ok([Arg::P(0), Arg::P(0)]),
+        }
+    }
+
+    fn prepare_observation(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
         self.counts(exec, module)?;
+        let b = &self.buffers;
+        let Some(reweight) = &b.reweight else {
+            return Ok(());
+        };
+        let sampler = &self.resident.sampler;
+        let g = sampler.geom;
+        let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        self.resident
+            .enqueue_complex_factor(exec, &interval, &reweight.rebuild_all)?;
+        let p = |buffer| exec.ptr(buffer).map(Arg::P);
+        // SAFETY: the detached factor stage filled all walker-plane scratch.
+        // Its inverse and overlap are used only for the current observations.
+        unsafe {
+            exec.launch(
+                module.function("opt_reweight")?,
+                (g.walkers as u32, 1, 1),
+                128,
+                0,
+                &[
+                    p(&reweight.weights)?,
+                    p(&b.overlaps)?,
+                    p(&sampler.pfinv_out)?,
+                    p(&sampler.pfinv_pf)?,
+                    p(&sampler.pfinv_st)?,
+                    p(&sampler.weights)?,
+                    p(&b.logs)?,
+                    p(&sampler.logip)?,
+                    p(&self.resident.error)?,
+                    i(g.n),
+                    i(g.nqp),
+                ],
+            )?;
+            exec.launch(
+                module.function("opt_reweight_total")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[
+                    p(&reweight.total)?,
+                    p(&reweight.weights)?,
+                    i(g.walkers),
+                    p(&self.resident.error)?,
+                ],
+            )
+        }
+    }
+
+    fn observe(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
+        self.prepare_observation(exec, module)?;
         let b = &self.buffers;
         let m = &self.model;
         let s = &self.resident.sampler;
         let w = s.geom.walkers;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-        self.cofactors(exec, module)?;
+        if b.reweight.is_none() {
+            self.cofactors(exec, module)?;
+        }
         if m.complex {
             return self.observe_complex(exec, module);
         }
@@ -1185,8 +1269,16 @@ impl State {
                     p(&b.columns)?,
                     p(&b.xyz)?,
                     p(&b.coefficients)?,
-                    p(&s.inv)?,
-                    p(&s.pf)?,
+                    p(if b.reweight.is_some() {
+                        &s.pfinv_out
+                    } else {
+                        &s.inv
+                    })?,
+                    p(if b.reweight.is_some() {
+                        &s.pfinv_pf
+                    } else {
+                        &s.pf
+                    })?,
                     p(&s.weights)?,
                     p(&b.overlaps)?,
                     i(m.np),
@@ -1202,6 +1294,7 @@ impl State {
                     p(&s.ele)?,
                     p(&s.occ)?,
                     Arg::I(i32::from(m.fsz)),
+                    self.sample_weight_args(exec)?[0],
                 ],
             )?;
             let terms = m.energies.len() / 2;
@@ -1220,6 +1313,7 @@ impl State {
                     i(terms),
                     i(w),
                     p(&self.resident.error)?,
+                    self.sample_weight_args(exec)?[0],
                 ],
             )?;
         }
@@ -1242,6 +1336,7 @@ impl State {
         let rows = m.lanes() * w;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let mp = &m.data.modpara;
+        let [weights, total] = self.sample_weight_args(exec)?;
         // SAFETY: Gram, workspace and SR vectors were allocated for np parameters.
         unsafe {
             exec.launch(
@@ -1255,8 +1350,26 @@ impl State {
                     p(&b.local_energy)?,
                     i(np),
                     i(w),
+                    weights,
+                    total,
                 ],
             )?;
+            if b.reweight.is_some() {
+                exec.launch(
+                    module.function("opt_scale_sr_samples")?,
+                    (rows as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        p(&b.derivatives)?,
+                        p(&b.local_energy)?,
+                        weights,
+                        i(np),
+                        i(w),
+                        p(&self.resident.error)?,
+                    ],
+                )?;
+            }
             use mvmc_core::sr::tenferro::SrProduct;
             sr_product(
                 exec,
@@ -1277,7 +1390,14 @@ impl State {
                 (np.div_ceil(256) as u32, 1, 1),
                 256,
                 0,
-                &[p(&b.variance)?, p(&b.gram)?, p(&b.mean)?, i(np), i(w)],
+                &[
+                    p(&b.variance)?,
+                    p(&b.gram)?,
+                    p(&b.mean)?,
+                    i(np),
+                    i(w),
+                    total,
+                ],
             )?;
             exec.launch(
                 module.function("opt_cutoff")?,
@@ -1311,6 +1431,7 @@ impl State {
                     i(w),
                     Arg::D(mp.dsr_opt_sta_del),
                     Arg::D(mp.dsr_opt_step_dt),
+                    total,
                 ],
             )?;
             exec.dpotrf_solve(
