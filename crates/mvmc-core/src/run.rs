@@ -431,6 +431,26 @@ impl ExpertInput {
         })
     }
 
+    /// Select the C BackFlow diagnostic path and report its effective selection.
+    pub fn configure_backflow_path(&mut self, force: bool) -> Option<String> {
+        let bf = self.data.backflow.as_mut()?;
+        if self.data.i_flg_orbital_general != 0 {
+            return None;
+        }
+        bf.force_canonical_nonfsz = force;
+        let (mode, reason) = crate::backflow::path_selection(&self.data);
+        let path = if mode == crate::backflow::Evaluation::Skew {
+            "canonical"
+        } else {
+            "legacy"
+        };
+        Some(format!(
+            "BackFlow non-FSZ path: {path} (reason={reason}, force_canonical={}, APFlag={})",
+            i32::from(force),
+            i32::from(self.data.modpara.nmp_trans < 0)
+        ))
+    }
+
     /// Hand the parsed data and its source path to a resident backend for initialization.
     pub fn into_parts(self) -> (ExpertModeData, std::path::PathBuf) {
         (self.data, self.namelist_path)

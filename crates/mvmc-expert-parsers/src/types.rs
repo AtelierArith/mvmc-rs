@@ -939,6 +939,8 @@ pub struct BackflowBond {
 /// C v1.5.0 single-group BackFlow definition and coefficients.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Backflow {
+    /// Use the canonical skew path for normal-orbital proposals, even for the identity.
+    pub force_canonical_nonfsz: bool,
     /// BFRange bonds indexed by center, preserving per-center input order.
     pub ranges: Vec<Vec<BackflowBond>>,
     /// C NrangeIdx, one plus three channels per shell.

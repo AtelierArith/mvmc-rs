@@ -669,10 +669,55 @@ pub fn run_cli() {
         Some(context) => agree_result(input, context, "CLI parse/validation"),
         None => input,
     };
-    let input = input.unwrap_or_else(|error| {
+    let mut input = input.unwrap_or_else(|error| {
         eprintln!("error: {error}");
         process::exit(1);
     });
+    #[cfg(feature = "mpi")]
+    let output_root = mpi_context.is_none_or(|context| context.is_root());
+    #[cfg(not(feature = "mpi"))]
+    let output_root = true;
+    #[cfg(feature = "mpi")]
+    if let Some(context) = mpi_context {
+        agree_controls(
+            &format!("backflow={}", input.data().backflow.is_some()),
+            context,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            process::exit(1);
+        });
+    }
+    if input.data().backflow.is_some() {
+        let raw = std::env::var_os("MVMC_BF_FORCE_CANONICAL_NONFSZ").unwrap_or_default();
+        let flag = match raw.to_str() {
+            Some("" | "0") => 0,
+            Some("1") => 1,
+            _ => -1,
+        };
+        #[cfg(feature = "mpi")]
+        let flag = if let Some(context) = mpi_context {
+            let mut value = [flag];
+            context
+                .broadcast_i64(0, &mut value)
+                .unwrap_or_else(|error| {
+                    eprintln!("error: {error}");
+                    process::exit(1);
+                });
+            value[0]
+        } else {
+            flag
+        };
+        if flag < 0 {
+            eprintln!("Error: BackFlow path flags require 0 or 1.");
+            process::exit(1);
+        }
+        if let Some(message) = input.configure_backflow_path(flag == 1) {
+            if output_root {
+                println!("{message}");
+            }
+        }
+    }
     let data = input.data();
     let p = &data.modpara;
     let out_dir = out_dir_arg.unwrap_or_else(|| {
@@ -725,10 +770,6 @@ pub fn run_cli() {
             process::exit(1);
         });
     }
-    #[cfg(feature = "mpi")]
-    let output_root = mpi_context.is_none_or(|context| context.is_root());
-    #[cfg(not(feature = "mpi"))]
-    let output_root = true;
     // readdef.c:936-956: rank 0 prints the SR-CG remarks (DiagScale, RescaleSmat).
     if output_root {
         for remark in &data.modpara.sr_cg_remarks {

@@ -39,6 +39,7 @@ fn exchange() -> ExchangeTerm {
 
 fn add_backflow(d: &mut ExpertModeData) {
     d.backflow = Some(Backflow {
+        force_canonical_nonfsz: false,
         ranges: Vec::new(),
         n_range_idx: 1,
         params: vec![1.0.into()],
