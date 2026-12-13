@@ -99,6 +99,8 @@ fn resident_backflow_reweighted_sr_and_physcal_match_cpu() {
                 if window + 1 == state.steps {
                     let module = crate::load_module(exec, SOURCE, KERNELS)?;
                     state.observe(exec, &module)?;
+                    state.direct_means(exec, &module)?;
+                    state.direct_raw_products(exec)?;
                     state.solve_direct(exec, &module, 0)?;
                     let width = state.model.sr_dimension();
                     let rhs = download::<f64>(exec, &state.buffers.rhs, width)?;
