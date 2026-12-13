@@ -7,6 +7,7 @@ use mvmc_uhf::{
     c_fixed, c_space_exp18, convergence_threshold, read_definition, run, OrbitalOutputMode,
     UhfError, UhfOptions,
 };
+use num_complex::Complex64;
 
 struct TestDir(PathBuf);
 
@@ -164,7 +165,7 @@ fn ncond_rule_and_orbital_mode_judgement_follow_c() {
 }
 
 #[test]
-fn record_counts_pair_hop_and_lenient_readers_follow_c() {
+fn pair_hop_expands_each_declared_record_in_both_directions() {
     let dir = base("records", GOOD, "PairHop pairhop.def\nHund hund.def\n");
     dir.write("pairhop.def", &(header("NPairhop", 1) + "0 1 0.5\n"));
     dir.write("hund.def", &(header("NHund", 1) + "2 3 0.25\n"));
@@ -172,17 +173,98 @@ fn record_counts_pair_hop_and_lenient_readers_follow_c() {
     // Each file record is stored twice, as (i,j) and (j,i).
     assert_eq!(def.pair_hopping, vec![(0, 1, 0.5), (1, 0, 0.5)]);
     assert_eq!(def.hund, vec![(2, 3, 0.25)]);
+}
 
-    // Extra records are dropped with a warning (C 1.3.0 overflows its heap
-    // array; C 1.4.0 aborts for Trans).
-    let dir = base("extra", GOOD, "");
+#[test]
+fn excess_records_in_count_checked_files_are_rejected() {
+    for (keyword, count, file, row) in [
+        ("Trans", "NTransfer", "trans.def", "0 0 1 0 1.0 0.0\n"),
+        (
+            "CoulombIntra",
+            "NCoulombIntra",
+            "coulombintra.def",
+            "0 1.0\n",
+        ),
+        (
+            "CoulombInter",
+            "NCoulombInter",
+            "coulombinter.def",
+            "0 1 1.0\n",
+        ),
+        ("Hund", "NHund", "hund.def", "0 1 0.25\n"),
+        ("Exchange", "NExchange", "exchange.def", "0 1 0.25\n"),
+        ("PairHop", "NPairhop", "pairhop.def", "0 1 0.5\n"),
+        (
+            "InterAll",
+            "NInterAll",
+            "interall.def",
+            "0 0 0 0 1 1 1 1 0.5 0\n",
+        ),
+        ("OneBodyG", "NCisAjs", "greenone.def", "0 0 1 0\n"),
+    ] {
+        let extra = match keyword {
+            "Trans" | "CoulombIntra" => String::new(),
+            _ => format!("{keyword} {file}\n"),
+        };
+        let dir = base(&format!("extra-{keyword}"), GOOD, &extra);
+        dir.write(file, &(header(count, 1) + row + row));
+        let error = message(definition(&dir));
+        assert!(error.contains(file), "{error}");
+        assert!(
+            error.contains("2 records, more than the declared 1"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn record_counts_in_headers_must_be_non_negative_integers() {
+    let dir = base("invalid-count", GOOD, "OneBodyG greenone.def\n");
+    for value in ["-1", "invalid"] {
+        let text = header("NCisAjs", 1).replace("NCisAjs 1", &format!("NCisAjs {value}"));
+        dir.write("greenone.def", &(text + "0 0 1 0\n"));
+        let error = message(definition(&dir));
+        assert!(error.contains("greenone.def"), "{error}");
+        assert!(error.contains("non-negative integer"), "{error}");
+    }
+}
+
+#[test]
+fn initial_and_orbital_suffixes_are_ignored() {
+    let dir = base("ignored-suffixes", GOOD, "Initial initial.def\n");
     dir.write(
-        "trans.def",
-        &(header("NTransfer", 1) + "0 0 1 0 1.0 0.0\n1 0 0 0 7.0 0.0\n"),
+        "initial.def",
+        &(header("NInitial", 1) + "0 0 0 0 0.5 0.0\nignored suffix\n"),
+    );
+    let orbital = fs::read_to_string(dir.0.join("orbital.def")).unwrap();
+    dir.write("orbital.def", &(orbital + "0 1\n"));
+    let def = definition(&dir).unwrap();
+    assert_eq!(def.initial.len(), 1);
+    assert!((def.initial[0].value.re - 0.5).abs() < f64::EPSILON);
+}
+
+#[test]
+fn complex_couplings_require_a_real_coefficient_on_each_record() {
+    let dir = base("independent-lines", GOOD, "InterAll interall.def\n");
+    dir.write(
+        "interall.def",
+        &(header("NInterAll", 2) + "0 0 0 0 1 1 1 1 0.5\n1 0 1 0 2 1 2 1 0.25 -0.5\n"),
     );
     let def = definition(&dir).unwrap();
-    assert_eq!(def.transfer.len(), 1);
-    assert_eq!(def.transfer[0].value.re, 1.0);
+    let first = def.inter_all[0].1;
+    let second = def.inter_all[1].1;
+    assert!((first - Complex64::new(0.5, 0.0)).norm() < f64::EPSILON);
+    assert!((second - Complex64::new(0.25, -0.5)).norm() < f64::EPSILON);
+
+    dir.write(
+        "trans.def",
+        &(header("NTransfer", 2) + "0 0 1 0\n1 0 0 0 1.0\n"),
+    );
+    let error = message(definition(&dir));
+    assert!(
+        error.contains("trans.def: incorrect format at record 0"),
+        "{error}"
+    );
 }
 
 /// #680: mVMC 1.3.0 `ReadDefFileError` returns 0, so a file with fewer
@@ -237,7 +319,7 @@ fn short_definition_files_are_rejected() {
         assert!(run(Path::new("namelist.def"), &options).is_err());
         assert!(!dir.0.join("zvo_check.dat").exists(), "{file}");
     }
-    // The fscanf-based readers (Hund/Exchange/PairHop/InterAll) use the same rule.
+    // Hund/Exchange/PairHop/InterAll use the same per-line count rule.
     let dir = base("short-hund", GOOD, "Hund hund.def\n");
     dir.write("hund.def", &(header("NHund", 2) + "2 3 0.25\n"));
     let error = message(definition(&dir));

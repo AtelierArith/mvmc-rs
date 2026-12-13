@@ -170,3 +170,55 @@ fn usage_and_missing_files_are_errors_not_crashes() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("qptransidx.def"));
     assert!(!dir.0.join("zvo_result.dat").exists());
 }
+
+#[test]
+fn uhf_rejects_excess_trans_and_one_body_green_records_before_output() {
+    for (file, count) in [("trans.def", 24), ("greenone.def", 12)] {
+        let dir = TestDir::new(file, "hubbard_chain_real");
+        let path = dir.0.join(file);
+        let mut text = fs::read_to_string(&path).unwrap();
+        let row = text.lines().last().unwrap().to_owned();
+        text.push_str(&format!("{row}\n"));
+        fs::write(path, text).unwrap();
+
+        let result = mvmc(&dir.0, &["uhf", "namelist.def"]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{error}");
+        assert!(error.contains(file), "{error}");
+        assert!(
+            error.contains(&format!("more than the declared {count}")),
+            "{error}"
+        );
+        assert!(!dir.0.join("zvo_result.dat").exists());
+    }
+}
+
+#[test]
+fn uhf_accepts_interall_records_without_an_imaginary_column() {
+    let case = "uhf_interall_exchange";
+    let dir = TestDir::new("real-interall", case);
+    let path = dir.0.join("interall.def");
+    let prefix = fs::read_to_string(&path).unwrap();
+    let records: Vec<_> = prefix
+        .lines()
+        .enumerate()
+        .map(|(i, row)| {
+            if i < 5 {
+                row.to_owned()
+            } else {
+                row.split_whitespace().take(9).collect::<Vec<_>>().join(" ")
+            }
+        })
+        .collect();
+    fs::write(path, records.join("\n") + "\n").unwrap();
+
+    let status = mvmc(&dir.0, &["uhf", "namelist.def"]);
+    assert!(status.status.success(), "{status:?}");
+    let actual = result_values(&fs::read_to_string(dir.0.join("zvo_result.dat")).unwrap());
+    let reference = result_values(&expected(case, "zvo_result.dat"));
+    // Use the ComplexUHF parity bound for ten printed decimals, which
+    // allows the print quantum and fixed-point roundoff across BLAS providers.
+    for (value, c) in [(actual.0, reference.0), (actual.1, reference.1)] {
+        assert!((value - c).abs() <= 2e-10 + 1e-10 * c.abs());
+    }
+}
