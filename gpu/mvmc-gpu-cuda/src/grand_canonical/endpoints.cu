@@ -26,12 +26,29 @@ __device__ double gc_ratio(const int* old_occ, const int* new_occ, const int* te
   return 0.0; // only thread zero consumes the result
 }
 
+// Accumulate in C projection order with one scratch plane. rc_gather
+// reads -S[col,row] = S[row,col], including C's (-1)^(n/2) conversion.
+// Mask proven symmetry zeros only after reduction and preserve nonfinite sums.
+__device__ rcx gc_ip(const int* labels, int n, const rcx* slater, int orbitals,
+    rcx* A, const rcx* weights, int planes, int empty_zero) {
+  rcx ip = rc(0., 0.);
+  rcx* vec = A + (size_t)orbitals * orbitals;
+  for (int q = 0; q < planes; ++q) {
+    rc_gather(A, labels, n, -1, -1, slater, q, orbitals);
+    const rcx pf = n ? rc_block_pfaffian(A, n, vec, vec + n) : rc(1., 0.);
+    ip = rc_add(ip, rc_mul(weights[q], pf));
+    __syncthreads();
+  }
+  if (empty_zero && (n == 0 || n == orbitals) && rc_finite(ip)) return rc(0., 0.);
+  return ip;
+}
+
 // One block per walker. No inverse is needed for an endpoint, including
 // singular candidates. Reuse the same storage for the two occupied planes.
 extern "C" __global__ void gc_general_endpoints(const int* current, const int* candidate,
     const rcx* slater, const int* terms, const double* parameters, int* difference,
     rcx* scratch, double* endpoints, int orbitals, int nterms, int nproj, int spin_offset,
-    double weight_re, double weight_im) {
+    const rcx* weights, int planes, int empty_zero) {
   const size_t w = blockIdx.x;
   const int tid = threadIdx.x;
   const size_t stride = 1 + 2 * (size_t)orbitals;
@@ -44,16 +61,11 @@ extern "C" __global__ void gc_general_endpoints(const int* current, const int* c
   const double ratio = gc_ratio(old_occ, new_occ, terms, parameters, delta, orbitals, nterms, nproj, spin_offset);
   if (tid == 0) out[4] = ratio;
   rcx* A = scratch + w * orbitals * (orbitals + 2);
-  rcx* vec = A + (size_t)orbitals * orbitals;
   for (int side = 0; side < 2; ++side) {
     const int* row = side ? to : from;
     const int n = row[0];
-    // rc_gather reads -S[col,row] = S[row,col]. This already includes
-    // C's conversion from Pf(-S) back to Pf(S) by (-1)^(n/2).
-    rc_gather(A, row + 1, n, -1, -1, slater, 0, orbitals);
-    const rcx pf = n ? rc_block_pfaffian(A, n, vec, vec + n) : rc(1.0, 0.0);
+    const rcx ip = gc_ip(row + 1, n, slater, orbitals, A, weights, planes, empty_zero);
     if (tid == 0) {
-      const rcx ip = rc_add(rc(0.0, 0.0), rc_mul(rc(weight_re, weight_im), pf));
       out[2 * side] = log(rc_abs(ip));
       out[2 * side + 1] = atan2(ip.im, ip.re);
     }

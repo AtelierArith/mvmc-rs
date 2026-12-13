@@ -15,6 +15,7 @@ use crate::{
 };
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64 as C;
+pub use wave::exact_zero as translation_sum_is_zero;
 use wave::Wave;
 
 /// The grand-canonical chain stores only occupied spin orbitals in electron-slot order.

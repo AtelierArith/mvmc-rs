@@ -1,4 +1,4 @@
-//! Resident moves, endpoint evaluation and single-plane PhysCal for general GC.
+//! Resident moves, endpoint evaluation and PhysCal for general GC.
 
 mod physcal;
 pub use physcal::{run_general_gc_physcal, GeneralGcSampling};
