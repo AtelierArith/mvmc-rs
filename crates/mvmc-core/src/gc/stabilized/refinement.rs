@@ -1,7 +1,7 @@
 //! Pure Rust counterpart of krylov_refinement.cpp. Keep binary64 inputs
 //! exact, collect equal real exponents before evaluating, then enclose
 //! exponentials at increasing precision without consuming another draw.
-use super::{counts, Grand, C};
+use super::{counts, Amplitude, Grand, C};
 use num_complex::Complex;
 use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -178,10 +178,24 @@ impl Engine<'_> {
         Ok(value)
     }
 
-    fn combine(&mut self, x: &[usize], coeff: &[C], offset: usize) -> Result<Expression, String> {
+    fn combine(
+        &mut self,
+        x: &[usize],
+        coeff: &[Amplitude],
+        offset: usize,
+    ) -> Result<Expression, String> {
         let mut out = Expression::new();
         for (k, &c) in coeff.iter().enumerate() {
-            accumulate(&mut out, &self.evaluate(x, k + offset)?, &exact(c)?)?;
+            let (mantissa, scale) = c.parts();
+            let mut expression = self.evaluate(x, k + offset)?;
+            if scale != 0. {
+                let shift = rational(scale)?;
+                expression = expression
+                    .into_iter()
+                    .map(|(e, v)| (e + &shift, v))
+                    .collect();
+            }
+            accumulate(&mut out, &expression, &exact(mantissa)?)?;
         }
         Ok(out)
     }
@@ -281,16 +295,16 @@ pub(super) fn decide(
     model: &Grand<'_>,
     current: &[usize],
     proposal: &[usize],
-    coeff: &[C],
+    coeff: &[Amplitude],
     u: f64,
-) -> Result<(bool, C, C), String> {
+) -> Result<(bool, super::Amplitude, C), String> {
     let mut e = Engine {
         model,
         cache: BTreeMap::new(),
         terms: 0,
         calls: 0,
     };
-    let reject = (false, C::ZERO, C::ZERO);
+    let reject = (false, super::Amplitude::ZERO, C::ZERO);
     let y = e.combine(proposal, coeff, 0)?;
     if y.is_empty() {
         return Ok(reject);
@@ -321,9 +335,9 @@ pub(super) fn decide(
         if !b.narrow() || (!h.is_empty() && !numerator.narrow()) {
             continue;
         }
-        let amp = export(&b.center)? * sy.to_f64().ok_or(LIMIT)?.exp();
+        let amp = super::Amplitude::new(export(&b.center)?, sy.to_f64().ok_or(LIMIT)?);
         let energy = export(&(numerator.center / b.center))?;
-        if !amp.is_finite() || amp == C::ZERO {
+        if !amp.is_finite() || amp.is_zero() {
             return Err(LIMIT.into());
         }
         return Ok((true, amp, energy));

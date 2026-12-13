@@ -7,20 +7,37 @@ work=$(mktemp -d)
 echo "MPI run in $work"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 for split in 1 2; do
- for name in real1 real2 complex1 complex2 spin1 spin2 projected1 projected2 LsTrans LsInterAll general ap s1;do
+ for name in real1 real2 complex1 complex2 spin1 spin2 projected1 projected2 LsTrans LsInterAll general ap s1 range-high range-low gc-range-high gc-range-low;do
   d=$work/$name-$split
   mkdir -p "$d"
   case $name in
-  general|ap|s1)
-    cp tests/fixtures/gc_811/$name/*.def "$d"
+  general|ap|s1|gc-range-*)
+    case $name in
+      gc-range-high) base=ap; projection=400;;
+      gc-range-low) base=general; projection=-400;;
+      *) base=$name; projection=;;
+    esac
+    cp tests/fixtures/gc_811/$base/*.def "$d"
+    if [[ -n $projection ]]; then
+      awk -v p="$projection" '{$7=p; print}' "tests/fixtures/gc_811/$base/initial.def" > "$d/initial.def"
+    fi
+    if [[ $name == gc-range-low ]]; then
+      sed -i '/^[[:space:]]*Trans[[:space:]]/d' "$d/namelist_pl.def"
+    fi
     sed -i -E "s/^NSplitSize +[0-9]+/NSplitSize $split/" "$d/modpara_pl.def"
     continue;;
   Ls*) base=real; step=1;;
+  range-*) base=real; step=2;;
   *) base=${name%?}; step=${name: -1};;
   esac
   cp tests/fixtures/lanczos2_809/$base/{*.def,zqp_opt.dat} "$d"
   sed -i -E "s/^NSplitSize +[0-9]+/NSplitSize $split/; /^NLanczosStep/d" "$d/modpara.def"
   printf 'NLanczosStep %s\nNLanczosEstimatorMode 1\n' "$step" >> "$d/modpara.def"
+  if [[ $name == range-* ]]; then
+   projection=400
+   if [[ $name == range-low ]]; then projection=-400; fi
+   awk -v p="$projection" '{$7=p; print}' "tests/fixtures/lanczos2_809/$base/zqp_opt.dat" > "$d/zqp_opt.dat"
+  fi
   if [[ $name = Ls* ]]; then
    cp tests/fixtures/stabilized_809/interall.def "$d"
    sed -i 's/CoulombIntra  coulombintra.def/InterAll interall.def/' "$d/namelist.def"
@@ -44,11 +61,11 @@ from pathlib import Path
 import sys
 root=Path(sys.argv[1])
 cases=sorted(d for d in root.glob('*-*') if d.is_dir())
-assert len(cases)==26,len(cases)
+assert len(cases)==34,len(cases)
 for d in cases:
  err=[]
  names=['zvo_pl_out_001.dat']
- if d.name.startswith(('general-','ap-','s1-')):names.append('zvo_gc_pl_number_001.dat')
+ if d.name.startswith(('general-','ap-','s1-','gc-range-')):names.append('zvo_gc_pl_number_001.dat')
  for name in names:
   x,y=[(d/p/name).read_text().splitlines() for p in ['new-rust','output']]
   assert len(x)==len(y)

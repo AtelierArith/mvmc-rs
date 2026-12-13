@@ -6,7 +6,7 @@ use super::{
     ExpertModeData, Reducer, VmcOptimizationState, Wave, C,
 };
 use crate::{
-    lanczos::stabilized::{Model, Rng},
+    lanczos::stabilized::{log_add, Amplitude, Model, Rng},
     sampling::projection::log_proj_val,
 };
 use std::{cell::Cell, collections::BTreeMap, fmt::Write, path::Path};
@@ -16,21 +16,40 @@ mod refinement;
 
 /// A cancellation in a sum is distinct from a structural node. Carry
 /// mvmc_scaled_complex_sum_ordered's 32-epsilon disk through each row.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Estimate {
-    value: C,
-    error: f64,
+    value: Amplitude,
+    log_error: f64,
+}
+
+impl Default for Estimate {
+    fn default() -> Self {
+        Self {
+            value: Amplitude::ZERO,
+            log_error: f64::NEG_INFINITY,
+        }
+    }
 }
 
 impl Estimate {
     fn add(&mut self, factor: C, child: Self) {
-        let term = factor * child.value;
-        self.value += term;
-        self.error += factor.norm() * child.error + 32. * f64::EPSILON * term.norm();
+        self.add_scaled(Amplitude::new(factor, 0.), child);
+    }
+
+    fn add_scaled(&mut self, factor: Amplitude, child: Self) {
+        let term = child.value.multiply_scaled(factor);
+        self.value.add(term);
+        self.log_error = log_add(
+            self.log_error,
+            log_add(
+                factor.log_abs() + child.log_error,
+                (32. * f64::EPSILON).ln() + term.log_abs(),
+            ),
+        );
     }
 
     fn unresolved(self) -> bool {
-        self.error > 0. && self.value.norm() <= self.error
+        self.log_error > f64::NEG_INFINITY && self.value.log_abs() <= self.log_error
     }
 }
 
@@ -180,12 +199,18 @@ impl Grand<'_> {
             .enumerate()
         {
             let mut a = self.wave.occupied(qp, x);
-            let value = super::wave::factor(&mut a, x.len()).0;
-            psi.add(w, Estimate { value, error: 0. });
+            let value = Amplitude::pfaffian(&mut a, x.len());
+            psi.add(
+                w,
+                Estimate {
+                    value,
+                    ..Estimate::default()
+                },
+            );
         }
-        let proj = log_proj_val(cnt, self.data).exp();
-        psi.value *= proj;
-        psi.error *= proj;
+        let proj = log_proj_val(cnt, self.data);
+        psi.value = psi.value.project(proj);
+        psi.log_error += proj;
         psi
     }
 
@@ -226,14 +251,14 @@ impl Grand<'_> {
         }
         if values
             .iter()
-            .any(|v| !v.value.is_finite() || !v.error.is_finite())
+            .any(|v| !v.value.is_finite() || v.log_error.is_nan() || v.log_error == f64::INFINITY)
         {
             return Err("nonfinite GC Krylov amplitude".into());
         }
         for v in &mut values {
             if v.unresolved() {
-                v.error += v.value.norm();
-                v.value = C::ZERO;
+                v.log_error = log_add(v.log_error, v.value.log_abs());
+                v.value = Amplitude::ZERO;
             }
         }
         cache.insert(x.to_vec(), values.clone());
@@ -250,7 +275,7 @@ impl Model for Grand<'_> {
         for &n in &self.sectors {
             for _ in 0..100 {
                 let x = self.start(n, rng);
-                if self.evaluate(&x, 0)?[0] != C::ZERO {
+                if !self.evaluate(&x, 0)?[0].is_zero() {
                     self.selected.set(n);
                     return Ok(x);
                 }
@@ -317,7 +342,7 @@ impl Model for Grand<'_> {
         Ok(ordered(&mask))
     }
 
-    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<C>, String> {
+    fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
         Ok(self
             .powers(x, order, &mut BTreeMap::new())?
             .into_iter()
@@ -325,17 +350,17 @@ impl Model for Grand<'_> {
             .collect())
     }
 
-    fn final_evaluate(&self, x: &[usize], coeff: &[C]) -> Result<Vec<C>, String> {
+    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<Vec<Amplitude>, String> {
         let basis = self.powers(x, coeff.len(), &mut BTreeMap::new())?;
         let combination = |from: usize| {
             let mut z = Estimate::default();
             for (&c, &v) in coeff.iter().zip(&basis[from..]) {
-                z.add(c, v);
+                z.add_scaled(c, v);
             }
             z
         };
         let amplitude = combination(0);
-        if amplitude.unresolved() || (amplitude.value != C::ZERO && combination(1).unresolved()) {
+        if amplitude.unresolved() || (!amplitude.value.is_zero() && combination(1).unresolved()) {
             return Err("GC numeric zero".into());
         }
         Ok(basis.into_iter().map(|v| v.value).collect())
@@ -346,9 +371,9 @@ impl Model for Grand<'_> {
         &self,
         current: &[usize],
         proposal: &[usize],
-        coeff: &[C],
+        coeff: &[Amplitude],
         uniform: f64,
-    ) -> Result<Option<(bool, C, C)>, String> {
+    ) -> Result<Option<(bool, Amplitude, C)>, String> {
         refinement::decide(self, current, proposal, coeff, uniform).map(Some)
     }
 }
@@ -389,7 +414,7 @@ impl Numbers {
         path: &Path,
         chains: usize,
         samples_per_chain: usize,
-        coeff: &[C],
+        coeff: &[Amplitude],
     ) -> Result<(), String> {
         let sites = self.hist.len() / 2;
         let total = chains * samples_per_chain;
@@ -419,10 +444,12 @@ impl Numbers {
             return Err("negative GC Lanczos number variance".into());
         }
         let mut s=format!("# gc_power_lanczos_number source=final error=conditional_fixed_coefficients sites={sites} chains={chains} samples_per_chain={samples_per_chain} final_samples={total} blocks={blocks}\n");
+        let c0 = coeff[0].as_complex();
+        let c1 = coeff[1].as_complex();
         writeln!(
             s,
             "# c0_re={:.18e} c0_im={:.18e} c1_re={:.18e} c1_im={:.18e}",
-            coeff[0].re, coeff[0].im, coeff[1].re, coeff[1].im
+            c0.re, c0.im, c1.re, c1.im
         )
         .unwrap();
         writeln!(s, "# summary N_mean N_se N2_mean N2_se N_var total_samples").unwrap();

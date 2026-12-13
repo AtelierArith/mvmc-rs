@@ -106,7 +106,13 @@ uses separate coefficient and measurement chains with SplitMix64 streams.
 For fixed particle number it supports both steps and, at step one, a separate
 operator supplied by LsTrans or LsInterAll. The grand-canonical first step
 supports optional exact rational refinement with the gc-refinement feature.
-The ordinary evaluation materializes binary64 amplitudes. Extreme projection
-exponents can overflow or underflow sooner than in the scaled C calculation.
+The stabilized estimator keeps an exponent alongside the complex amplitude
+through the Pfaffian product, projection, Hamiltonian applications and guide.
+Local energies and normalized matrix samples still use binary64. The
+[range checks](../tests/fixtures/stabilized_range_817/README.md) cover
+canonical and grand-canonical sampling at both projection exponent extremes.
+The occupied-block factorization, its pivots and the scaled mantissas still
+have binary64 precision. The text output of fitted GC coefficients uses the
+binary64 values, including zero for a coefficient below the output range.
 Each inner group contributes one chain. Stabilized estimation currently
 repeats the full projection on each member of a group.

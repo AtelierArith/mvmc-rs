@@ -533,6 +533,13 @@ the basis Psi and H-prime Psi and measures the physical H. The optional
 gc-refinement feature uses Rust rational arithmetic and bounds for the
 exponential in place of C's MPFR dependency. See [the release comparison](BACKFLOW.md).
 
+For #817, keep an explicit scale in stabilized CPU/MPI amplitudes and in
+final coefficients outside binary64's normal range. Carry it through the
+Pfaffian pivot product, projection and Hamiltonian rows. Convert to
+binary64 when accumulating normalized samples or reporting local
+observables. The optional GC refinement path retains the exponent in its
+rational exponential sums.
+
 ### SR controls and build identification (#813)
 
 Adopt C 1.5.0 readdef.c lines 1922–1960 for both PhysCal and optimization.
