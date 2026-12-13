@@ -504,6 +504,16 @@ pub(crate) fn complex_sr_backward_error(
     energy: &[f64],
     update: &[f64],
 ) -> f64 {
+    weighted_complex_sr_backward_error(model, derivatives, energy, update, None)
+}
+
+pub(crate) fn weighted_complex_sr_backward_error(
+    model: &Model,
+    derivatives: &[f64],
+    energy: &[f64],
+    update: &[f64],
+    weights: Option<&[f64]>,
+) -> f64 {
     let np = 2 * model.np;
     let w = energy.len() / 2;
     let o: Vec<Vec<Complex64>> = (0..w)
@@ -516,12 +526,25 @@ pub(crate) fn complex_sr_backward_error(
     let e: Vec<Complex64> = (0..w)
         .map(|b| Complex64::new(energy[b], -energy[w + b]))
         .collect();
-    let wf = w as f64;
+    let wf = weights.map_or(w as f64, |weights| weights.iter().sum());
+    let weight = |i| weights.map_or(1.0, |weights| weights[i]);
     let mean: Vec<Complex64> = (0..np)
-        .map(|i| o.iter().map(|x| x[i]).sum::<Complex64>() / wf)
+        .map(|i| {
+            o.iter()
+                .enumerate()
+                .map(|(w, x)| weight(w) * x[i])
+                .sum::<Complex64>()
+                / wf
+        })
         .collect();
     let s = |i: usize, j: usize| {
-        o.iter().map(|x| x[i].conj() * x[j]).sum::<Complex64>().re / wf - mean[i].re * mean[j].re
+        o.iter()
+            .enumerate()
+            .map(|(w, x)| weight(w) * x[i].conj() * x[j])
+            .sum::<Complex64>()
+            .re
+            / wf
+            - mean[i].re * mean[j].re
     };
     let variance: Vec<f64> = (0..np).map(|i| s(i, i)).collect();
     let mp = &model.data.modpara;
@@ -529,11 +552,22 @@ pub(crate) fn complex_sr_backward_error(
     let active: Vec<bool> = (0..np)
         .map(|i| model.flags[i] != 0 && variance[i] > cutoff)
         .collect();
-    let mean_e = e.iter().sum::<Complex64>() / wf;
+    let mean_e = e
+        .iter()
+        .enumerate()
+        .map(|(w, x)| weight(w) * x)
+        .sum::<Complex64>()
+        / wf;
     let (mut residual, mut norm_a, mut norm_b) = (0f64, 0f64, 0f64);
     for row in 0..np {
         let rhs = if active[row] {
-            let he = o.iter().zip(&e).map(|(x, y)| y * x[row]).sum::<Complex64>() / wf;
+            let he = o
+                .iter()
+                .zip(&e)
+                .enumerate()
+                .map(|(w, (x, y))| weight(w) * y * x[row])
+                .sum::<Complex64>()
+                / wf;
             -2. * mp.dsr_opt_step_dt * (he.re - mean_e.re * mean[row].re)
         } else {
             0.

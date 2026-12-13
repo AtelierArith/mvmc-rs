@@ -30,6 +30,11 @@ retain their parsed order. Fixed parameters are loaded before `In*.def` overlays
 so explicit overlays take precedence as in C PhysCal. This input rule is retained
 even though Julia GPU currently loads those files in the opposite order.
 
+
+## BackFlow reweighting
+
+For eligible normal-orbital BackFlow inputs with `reweight=1`, resident Opt and PhysCal refactor the sampled configurations in CUDA scratch. The estimator uses the log overlap from sampling as the denominator and the fresh overlap for measurement. The refactor leaves the sampling Pfaffians, inverse tables, and XORWOW state available for the next interval. Direct SR combines the weighted derivative and energy rows on the captured stream. PhysCal normalizes the full output by its total sample weight and normalizes each optional window by that window’s weight. This uses the C 1.5.0 estimator within the resident GPU sampler contract.
+
 ## Windows and second moments (#729)
 
 One window contains one configuration from each of W walkers, after `interval`
@@ -90,6 +95,11 @@ The optional `--green-windows` flag creates `green_one_windows.dat`,
 `green_two_windows.dat` and `green_two_ex_windows.dat`, with header and rows
 `window operator real imaginary`; operator indices are zero-based within each
 parsed list. Without the flag these three history files are not created.
+
+When the Expert input declares nonempty `Twist` operators, resident PhysCal uses the shared [Lattice validation](https://github.com/AtelierArith/mvmc-rs/issues/848). The device evaluates each walker’s phase from its site-spin occupations in definition order and accumulates the complex means across windows. `PhysCalResult::twist` returns these means. The CLI writes `twist.dat` with real, imaginary, magnitude and phase (radians) in Twist index order. Real and complex wavefunctions can both yield complex Twist values. Twist shares the final PhysCal download.
+
+On RTX 3060 with CUDA 12.9.1, the paired test ran 64 walkers and 20 windows in each of the six-site normal and FSZ cases. It omitted the fixture’s unrelated NBodyG entries. Across three warmed pairs, median resident time was 10.189 ms without Twist and 10.307 ms with Twist for normal orbitals. The FSZ medians were 10.223 and 10.340 ms. The whole warmed API medians were 11.616 and 11.721 ms for normal orbitals, and 11.735 and 11.889 ms for FSZ. Each run issued zero transfers in the sampled scope and synchronized once. For the two Twist operators the existing final download grew by 32 bytes, with the same number of transfers.
+
 `sampling.txt` records the resolved seed, walker/window counts, warmup and
 interval in proposals, RNG, history flag and second-moment convention.
 These documented GPU layouts differ from the CPU runner's full C-format

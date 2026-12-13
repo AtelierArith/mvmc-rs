@@ -765,10 +765,11 @@ impl ResidentInterval {
 
     /// Complex rebuild of every flagged walker: paired panels (n>=64) or the
     /// C-order reference on the device, followed by the validity commit.
-    fn enqueue_complex_rebuild(
+    pub(crate) fn enqueue_complex_factor(
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
+        rebuild: &DeviceBuffer,
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
@@ -784,7 +785,7 @@ impl ResidentInterval {
                 nt,
                 shared,
                 &[
-                    p(&s.rebuild)?,
+                    p(rebuild)?,
                     p(&self.error)?,
                     p(&s.ele)?,
                     p(&s.slater)?,
@@ -802,6 +803,22 @@ impl ResidentInterval {
                     p(&s.occ)?,
                 ],
             )?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_complex_rebuild(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        let s = &self.sampler;
+        let g = s.geom;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        let i = |n: usize| Arg::I(n as i32);
+        self.enqueue_complex_factor(exec, module, &s.rebuild)?;
+        // SAFETY: the factor stage wrote matching complex planes for the requested walkers.
+        unsafe {
             exec.launch(
                 module.function("interval_complex_commit")?,
                 (g.walkers as u32, 1, 1),
