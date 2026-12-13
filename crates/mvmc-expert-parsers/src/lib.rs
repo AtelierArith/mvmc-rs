@@ -1055,7 +1055,7 @@ mod namelist_keyword_tests {
 
     #[test]
     fn native_slots_and_legacy_aliases_have_exact_case_insensitive_identity() {
-        assert_eq!(C_NAMELIST_KEYWORDS.len(), 60);
+        assert_eq!(C_NAMELIST_KEYWORDS.len(), 62);
         for keyword in C_NAMELIST_KEYWORDS {
             assert_eq!(canonical_namelist_keyword(keyword), Some(*keyword));
             assert_eq!(
