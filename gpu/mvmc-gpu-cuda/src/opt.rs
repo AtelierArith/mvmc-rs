@@ -36,13 +36,19 @@ use crate::interval::{
     INTERVAL_KERNELS, INTERVAL_MODULE,
 };
 use model::Model;
+use mvmc_core::sr::tenferro::SrProduct;
 use mvmc_core::InitialDef;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer, Op, RawExec, RawModule};
+use tenferro_ext::raw_exec::{
+    dot_general_f64_into, enqueue_raw_exec, with_raw_exec, Arg, DeviceBuffer, Op, RawExec,
+    RawModule,
+};
+use tenferro_gpu::cuda::raw::with_cuda_engine;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
-use tenferro_tensor::Engine;
+use tenferro_gpu::gpu::GpuError;
+use tenferro_tensor::{Engine, Tensor, TensorDot, TensorRead, TensorWrite};
 
 pub(crate) const SOURCE: &str = concat!(
     include_str!("resident_status.cuh"),
@@ -263,6 +269,7 @@ struct State {
     warmup: usize,
     interval: usize,
     steps: usize,
+    tenferro_products: bool,
 }
 
 fn i(n: usize) -> Arg {
@@ -296,6 +303,42 @@ fn upload_into<T: Copy>(
         exec.upload(exec.ptr(&b)?, values)?;
     }
     Ok(b)
+}
+
+fn tenferro_products_available<B: Engine + ?Sized>(
+    backend: &mut B,
+) -> tenferro_tensor::Result<bool> {
+    let result = with_cuda_engine(backend, |cuda| {
+        let (input, mut output) = cuda.with_raw("mvmc.opt.probe_products", |raw| {
+            Ok((
+                Tensor::from_typed(raw.alloc_output::<f64>(&[2, 2])?),
+                Tensor::from_typed(raw.alloc_output::<f64>(&[2, 2])?),
+            ))
+        })?;
+        cuda.dot_general_read_into(
+            TensorRead::Tensor(&input),
+            TensorRead::Tensor(&input),
+            &SrProduct::gram(2, 2).dot,
+            TensorWrite::Tensor(&mut output),
+        )
+    })
+    .ok_or_else(|| gpu_error("CUDA execution session required"))?;
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if tensor_product_unavailable(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn tensor_product_unavailable(error: &tenferro_tensor::Error) -> bool {
+    match error {
+        tenferro_tensor::Error::Unsupported { .. } => true,
+        tenferro_tensor::Error::RuntimeStateSource { source, .. } => matches!(
+            source.downcast_ref::<GpuError>(),
+            Some(GpuError::Unavailable { .. })
+        ),
+        _ => false,
+    }
 }
 
 // Lower the shared tenferro dot configuration on the active CUDA stream. Calling
@@ -491,6 +534,9 @@ impl State {
         } else {
             None
         };
+        let tenferro_products = derivatives
+            && cg_limit.is_none()
+            && tenferro_products_available(backend).map_err(|error| error.to_string())?;
         let buffers = with_raw_exec(backend, "mvmc.opt.prepare", |exec| {
             // SR runs on C's 2*NPara real components in complex mode, on the
             // stacked [Re O; Im O] derivative rows (opt/complex.cu).
@@ -500,7 +546,14 @@ impl State {
             // SR-CG never forms the parameter Gram matrix (C stcopt_cg.c).
             let use_cg = derivatives && model.data.modpara.nsrcg != 0;
             let direct_np = if use_cg { 0 } else { sr_np };
-            let gram = exec.alloc_f64(direct_np * direct_np)?;
+            let product = |rows, cols| {
+                if tenferro_products {
+                    exec.alloc_f64_tensor(&[rows, cols])
+                } else {
+                    exec.alloc_f64(rows * cols)
+                }
+            };
+            let gram = product(direct_np, direct_np)?;
             // SAFETY: this is the allocated square FP64 matrix on this context.
             let workspace_len = if derivatives && !use_cg {
                 unsafe { exec.dpotrf_workspace(exec.ptr(&gram)?, np)? }
@@ -527,12 +580,12 @@ impl State {
                 counts: alloc_i32(w * geom.nproj)?,
                 overlaps: exec.alloc_f64(w * lanes)?,
                 logs: exec.alloc_f64(w)?,
-                derivatives: exec.alloc_f64(lanes * w * sr_np)?,
+                derivatives: product(sr_np, lanes * w)?,
                 values: exec.alloc_f64(w * model.energies.len())?,
-                local_energy: exec.alloc_f64(lanes * w)?,
+                local_energy: product(lanes * w, 1)?,
                 mean: exec.alloc_f64(sr_np + 1)?,
                 gram,
-                ho: exec.alloc_f64(sr_np)?,
+                ho: product(sr_np, 1)?,
                 variance: exec.alloc_f64(sr_np)?,
                 cutoff: exec.alloc_f64(1)?,
                 rhs: exec.alloc_f64(sr_np)?,
@@ -575,6 +628,7 @@ impl State {
             warmup,
             interval,
             steps: config.nsteps,
+            tenferro_products,
         })
     }
 
@@ -1226,23 +1280,16 @@ impl State {
         Ok(())
     }
 
-    /// Direct SR (Julia GPU contract): Gram moments, masked covariance and a
-    /// native Cholesky solve into `rhs`/`info`. Complex mode solves C's
-    /// `2*NPara` real system on the stacked rows (`2w` Gram rows, `w` samples).
-    fn solve_direct(
+    fn direct_means(
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
-        step: usize,
     ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
-        let m = &self.model;
-        let np = m.sr_dimension();
+        let np = self.model.sr_dimension();
         let w = self.resident.sampler.geom.walkers;
-        let rows = m.lanes() * w;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-        let mp = &m.data.modpara;
-        // SAFETY: Gram, workspace and SR vectors were allocated for np parameters.
+        // SAFETY: the derivative, local energy and mean buffers match the kernel ABI.
         unsafe {
             exec.launch(
                 module.function("opt_means")?,
@@ -1256,22 +1303,68 @@ impl State {
                     i(np),
                     i(w),
                 ],
-            )?;
-            use mvmc_core::sr::tenferro::SrProduct;
-            sr_product(
-                exec,
-                SrProduct::gram(np, rows),
-                &b.derivatives,
-                &b.derivatives,
-                &b.gram,
-            )?;
-            sr_product(
-                exec,
-                SrProduct::energy(np, rows),
-                &b.derivatives,
-                &b.local_energy,
-                &b.ho,
-            )?;
+            )
+        }
+    }
+
+    fn direct_raw_products(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<()> {
+        let b = &self.buffers;
+        let np = self.model.sr_dimension();
+        let rows = self.model.lanes() * self.resident.sampler.geom.walkers;
+        sr_product(
+            exec,
+            SrProduct::gram(np, rows),
+            &b.derivatives,
+            &b.derivatives,
+            &b.gram,
+        )?;
+        sr_product(
+            exec,
+            SrProduct::energy(np, rows),
+            &b.derivatives,
+            &b.local_energy,
+            &b.ho,
+        )
+    }
+
+    fn direct_tensor_products<B: Engine + ?Sized>(
+        &mut self,
+        backend: &mut B,
+    ) -> tenferro_tensor::Result<()> {
+        let b = &mut self.buffers;
+        let np = self.model.sr_dimension();
+        let rows = self.model.lanes() * self.resident.sampler.geom.walkers;
+        dot_general_f64_into(
+            backend,
+            &b.derivatives,
+            &b.derivatives,
+            &SrProduct::gram(np, rows).dot,
+            &mut b.gram,
+        )?;
+        dot_general_f64_into(
+            backend,
+            &b.derivatives,
+            &b.local_energy,
+            &SrProduct::energy(np, rows).dot,
+            &mut b.ho,
+        )
+    }
+
+    /// Assemble masked covariance and factor it in place. The factor/solve
+    /// status remains on the device until the parameter update checks it.
+    fn solve_direct(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        step: usize,
+    ) -> tenferro_tensor::Result<()> {
+        let b = &self.buffers;
+        let np = self.model.sr_dimension();
+        let w = self.resident.sampler.geom.walkers;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        let mp = &self.model.data.modpara;
+        // SAFETY: Gram, workspace and SR vectors were allocated for np parameters.
+        unsafe {
             exec.launch(
                 module.function("opt_variance")?,
                 (np.div_ceil(256) as u32, 1, 1),
@@ -1331,17 +1424,27 @@ impl State {
         module: &RawModule,
         step: usize,
     ) -> tenferro_tensor::Result<()> {
+        if self.buffers.cg.is_some() {
+            self.solve_cg(exec, module, step)?;
+        } else {
+            self.direct_means(exec, module)?;
+            self.direct_raw_products(exec)?;
+            self.solve_direct(exec, module, step)?;
+        }
+        self.apply_update(exec, module)
+    }
+
+    fn apply_update(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let m = &self.model;
         let np = m.sr_dimension();
         let s = &self.resident.sampler;
         let w = s.geom.walkers;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-        if b.cg.is_some() {
-            self.solve_cg(exec, module, step)?;
-        } else {
-            self.solve_direct(exec, module, step)?;
-        }
         unsafe {
             exec.launch(
                 module.function("opt_update")?,
@@ -1420,6 +1523,11 @@ impl State {
     }
 
     fn run<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
+        if self.tenferro_products {
+            return self
+                .run_with_tensor_products(backend)
+                .map_err(|error| error.to_string());
+        }
         // One raw scope for the complete warmup/optimization series. No intermediate
         // host reads, transfers, or per-step stream synchronization.
         with_raw_exec(backend, "mvmc.opt.run", |exec| {
@@ -1433,6 +1541,51 @@ impl State {
             Ok(())
         })
         .map_err(|e| e.to_string())
+    }
+
+    fn run_with_tensor_products<B: Engine + ?Sized>(
+        &mut self,
+        backend: &mut B,
+    ) -> tenferro_tensor::Result<()> {
+        let submit = (|| {
+            for step in 0..self.steps {
+                // SAFETY: all launches use the resident state and cached modules.
+                // The terminal sync below also executes after a submission error.
+                unsafe {
+                    enqueue_raw_exec(backend, "mvmc.opt.observe", |exec| {
+                        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                        if step == 0 {
+                            self.resident.enqueue_random(exec, self.warmup)?;
+                        }
+                        self.resident.enqueue_random(exec, self.interval)?;
+                        self.observe(exec, &module)?;
+                        self.direct_means(exec, &module)
+                    })?;
+                }
+                if self.tenferro_products {
+                    if let Err(error) = self.direct_tensor_products(backend) {
+                        if !tensor_product_unavailable(&error) {
+                            return Err(error);
+                        }
+                        self.tenferro_products = false;
+                    }
+                }
+                // SAFETY: same resident owners and terminal sync as above.
+                unsafe {
+                    enqueue_raw_exec(backend, "mvmc.opt.update", |exec| {
+                        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                        if !self.tenferro_products {
+                            self.direct_raw_products(exec)?;
+                        }
+                        self.solve_direct(exec, &module, step)?;
+                        self.apply_update(exec, &module)
+                    })?;
+                }
+            }
+            Ok(())
+        })();
+        let waited = with_raw_exec(backend, "mvmc.opt.finish", |_| Ok(()));
+        submit.and(waited)
     }
 
     fn result<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<OptResult, String> {

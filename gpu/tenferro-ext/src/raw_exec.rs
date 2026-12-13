@@ -22,7 +22,9 @@ use cudarc::cublas::{result as cublas, sys as cublas_sys};
 use cudarc::driver::{result as driver, sys as driver_sys};
 use tenferro_gpu::cuda::raw::{with_cuda_engine, Session};
 use tenferro_gpu::cuda::{CudaRuntime, CudaRuntimeIdentity};
-use tenferro_tensor::{Engine, TypedTensor};
+use tenferro_tensor::{
+    DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorWrite, TypedTensor,
+};
 
 mod rng;
 pub use rng::DeviceRng;
@@ -100,10 +102,31 @@ pub struct DeviceBuffer {
 enum BufferStorage {
     F32(TypedTensor<f32>),
     F64(TypedTensor<f64>),
+    F64Tensor(Tensor),
     I32(TypedTensor<i32>),
 }
 
 impl DeviceBuffer {
+    fn f64_tensor(&self) -> tenferro_tensor::Result<&Tensor> {
+        match &self.storage {
+            BufferStorage::F64Tensor(tensor) => Ok(tensor),
+            _ => Err(backend(
+                "DeviceBuffer::f64_tensor",
+                "FP64 resident tensor required",
+            )),
+        }
+    }
+
+    fn f64_tensor_mut(&mut self) -> tenferro_tensor::Result<&mut Tensor> {
+        match &mut self.storage {
+            BufferStorage::F64Tensor(tensor) => Ok(tensor),
+            _ => Err(backend(
+                "DeviceBuffer::f64_tensor_mut",
+                "FP64 resident tensor required",
+            )),
+        }
+    }
+
     /// Number of f32 elements.
     pub fn len(&self) -> usize {
         self.bytes / std::mem::size_of::<f32>()
@@ -308,6 +331,17 @@ impl<'r, 's> RawExec<'r, 's> {
         })
     }
 
+    pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
+        let storage = self
+            ._raw
+            .alloc_output::<f64>(shape)
+            .map_err(|e| backend("tenferro-ext::raw_exec::alloc_f64", e.to_string()))?;
+        Ok(DeviceBuffer {
+            bytes: 8 * shape.iter().product::<usize>(),
+            storage: BufferStorage::F64Tensor(Tensor::from_typed(storage)),
+        })
+    }
+
     /// Allocate zero-filled storage for a byte-oriented kernel argument.
     ///
     /// Tenferro 0.13 lacks a byte or u32 tensor, so use aligned i32 words as
@@ -333,6 +367,11 @@ impl<'r, 's> RawExec<'r, 's> {
         let pointer = match &buffer.storage {
             BufferStorage::F32(tensor) => self._raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
             BufferStorage::F64(tensor) => self._raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
+            BufferStorage::F64Tensor(tensor) => self
+                ._raw
+                .tensor_mut(tensor.as_typed::<f64>().expect("FP64 storage"))
+                .map_err(fail)?
+                .raw_ptr(),
             BufferStorage::I32(tensor) => self._raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
         };
         Ok(pointer as DevPtr)
@@ -747,7 +786,7 @@ pub fn with_raw_exec<B, R>(
 where
     B: Engine + ?Sized,
 {
-    with_raw_exec_impl(session, label, true, f)
+    with_raw_exec_impl(session, label, true, true, f)
 }
 
 /// Run a kernel-only scope without creating or caching a cuBLAS handle.
@@ -759,13 +798,49 @@ pub fn with_kernel_exec<B, R>(
 where
     B: Engine + ?Sized,
 {
-    with_raw_exec_impl(session, label, false, f)
+    with_raw_exec_impl(session, label, false, true, f)
+}
+
+/// Enqueue raw work and release the engine borrow without waiting for the
+/// stream. This allows a public tenferro operation to follow on that stream.
+///
+/// # Safety
+/// The caller must retain every allocation and module used by the queued
+/// operations until the same stream completes, including on error. The
+/// closure must not enqueue operations that depend on temporary host memory.
+pub unsafe fn enqueue_raw_exec<B, R>(
+    session: &mut B,
+    label: &'static str,
+    f: impl FnOnce(&mut RawExec<'_, '_>) -> tenferro_tensor::Result<R>,
+) -> tenferro_tensor::Result<R>
+where
+    B: Engine + ?Sized,
+{
+    with_raw_exec_impl(session, label, true, false, f)
+}
+
+/// Submit a contraction between shaped resident FP64 buffers.
+pub fn dot_general_f64_into<B: Engine + ?Sized>(
+    session: &mut B,
+    lhs: &DeviceBuffer,
+    rhs: &DeviceBuffer,
+    dot: &DotGeneralConfig,
+    out: &mut DeviceBuffer,
+) -> tenferro_tensor::Result<()> {
+    let lhs = TensorRead::Tensor(lhs.f64_tensor()?);
+    let rhs = TensorRead::Tensor(rhs.f64_tensor()?);
+    let out = TensorWrite::Tensor(out.f64_tensor_mut()?);
+    with_cuda_engine(session, |cuda| {
+        cuda.dot_general_read_into(lhs, rhs, dot, out)
+    })
+    .ok_or_else(|| backend("dot_general_f64_into", "CUDA execution session required"))?
 }
 
 fn with_raw_exec_impl<B, R>(
     session: &mut B,
     label: &'static str,
     use_blas: bool,
+    wait: bool,
     f: impl FnOnce(&mut RawExec<'_, '_>) -> tenferro_tensor::Result<R>,
 ) -> tenferro_tensor::Result<R>
 where
@@ -803,6 +878,9 @@ where
                 };
                 count(|c| c.scopes += 1);
                 let result = f(&mut exec);
+                if !wait {
+                    return result;
+                }
                 let synced = exec.synchronize();
                 match result {
                     Ok(value) => synced.map(|()| value),
