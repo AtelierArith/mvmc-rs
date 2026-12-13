@@ -8,7 +8,7 @@
 
 ## 12.1 方針
 
-- **ステージごとに実装は 1 つ。** SR と測定は tenferro で実行し、置き換えた C 順序のコードはテスト用の参照だけです。tenferro に対応する演算がないもの(サンプラ、PfaPack、`calculate_local_energy*`、Green 関数)は C 順序の Rust 実装です。デフォルトのビルドとテストは GPU に依存しません。
+- **CPU での実行。** SR と測定では、対応する密行列演算に tenferro の逐次エンジンを使います。サンプリングの採否判定、不規則な添字を使う Green 関数の比、歪対称分解には専用カーネルを使います。通常のビルドとテストに GPU は不要です。
 - **デバイスの暗黙のフォールバックなし。** GPU ランナーは、未対応の入力をデバイス上の作業の前に拒否します。
 - **2 つの数値契約。** tenferro の CPU ステージは C 順序の乱数の消費順序と回数を保ち、浮動小数点の加算順序だけが明示的な許容誤差の範囲で異なります([12.5](#125-数値的保証と検証内容))。常駐 GPU ランナーは Julia の GPU 契約(`AGENTS.md` で認められた cuRAND XORWOW のウォーカー集団)に従い、C/SFMT の軌道ではなく Julia GPU のフィクスチャに対して検証されます。
 
@@ -17,7 +17,7 @@
 | 構成要素 | 場所 | 内容 | 通常の `mvmc` 実行で使われるか |
 |-----------|-------|--------------|---------------------------------|
 | tenferro による SR | `crates/mvmc-core/src/sr/tenferro.rs` の `TenferroSr`(#421) | SR ステージを CPU(`cpu-faer`)上の tenferro `dot_general`/`cholesky`/`triangular_solve` で実行 | はい: 本番の唯一の SR(#775) |
-| tenferro による測定ステージ B | `crates/mvmc-core/src/tenferro_measurement.rs` の `TenferroMeasurement`(#518) | 局所エネルギーの比テーブルと Slater 微分をテンソル縮約で計算(実数、非 FSZ の高速経路)。それ以外の入力はステージ内で C 順序カーネルを実行(#778) | 常に: #778 以降、唯一の測定 |
+| 測定ステージ B | `tenferro_measurement.rs` の `TenferroMeasurement` と `slater_derivative.rs` | 実数・非 FSZ の transfer エネルギーと、条件を満たす実数・複素・FSZ・RBM の Slater 縮約 | はい。入力に応じてカーネルを選択 |
 | バッチ Pfaffian と逆行列 | `crates/mvmc-gpu`(#423) | `[n,n,NQP,B]` 平面の Pfaffian/逆行列の `CpuPfapack`(CUDA カーネルの基準)と `TenferroNative`(#779) | いいえ: ライブラリ |
 | 測定のバッチ Pfaffian | `crates/mvmc-core/src/batched_pfaffian.rs`(#613、#753) | サンプルのチャンクの全平面に対する PfaPack 計算列 | はい: 実数・非 FSZ の測定(#785) |
 | サンプルバッチ測定 | `crates/mvmc-core/src/measurement_batch.rs`(#422) | 独立なサンプルごとの作業の CPU 上での並べ替え。`MVMC_RS_MEASURE_BATCH` | はい、常時(出力はバッチサイズに依存しない) |
@@ -36,7 +36,7 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
   -E 'binary(sr_tenferro_421) | binary(measurement_tenferro_518) | binary(multiwalker_sr_435)'
 ```
 
-tenferro の CPU ステージは、プロセスごとに 1 つの逐次 tenferro CPU Engine 上で実行します(#775)。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は mVMC の Rayon プール(`MVMC_RS_INNER_THREADS`)に統一しています。以前の tenferro スレッドチームの設定(`MVMC_RS_TENFERRO_THREADS`、`MVMC_RS_TENFERRO_WORKER_BUDGET`、`MVMC_RS_TENFERRO_SPIN_POLLS`、`MVMC_RS_TENFERRO_TEAM_LIFETIME`、`MVMC_EXPERIMENT_SHARED_CPU_TEAM`)は削除し、もう読みません。BLAS のスレッド数は `OPENBLAS_NUM_THREADS=1` などで明示してください。
+tenferro の CPU ステージは、逐次エンジンで実行し、SR 用のエンジンをプロセスごとに 1 つ共有します(#775)。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は mVMC の Rayon プール(`MVMC_RS_INNER_THREADS`)に統一しています。以前の tenferro スレッドチームの設定(`MVMC_RS_TENFERRO_THREADS`、`MVMC_RS_TENFERRO_WORKER_BUDGET`、`MVMC_RS_TENFERRO_SPIN_POLLS`、`MVMC_RS_TENFERRO_TEAM_LIFETIME`、`MVMC_EXPERIMENT_SHARED_CPU_TEAM`)は削除し、もう読みません。BLAS のスレッド数は `OPENBLAS_NUM_THREADS=1` などで明示してください。
 
 ### 実験的な Linux MPI CPU 割当
 
@@ -57,7 +57,7 @@ mpirun -n 4 target/release/mvmc namelist.def
 
 CUDA の依存ツリー(`cuda` 付きの `tenferro-gpu`、cudarc、取り込んだ raw 実行ヘルパ `gpu/tenferro-ext`)は単体ワークスペース `gpu/mvmc-gpu-cuda`(独自の `[workspace]` と `Cargo.lock` を持ち、ルートのワークスペースから除外)にあります。ルートのロックファイルに入れないのは意図的です。オプション依存として `tenferro-gpu` を追加すると、ロックファイルと、すべてのデフォルトビルドの監査対象が約 2000 行増えました。CPU 版と CUDA 版は、入力定義と初期パラメータファイルの読み込みに `mvmc-core` の `ExpertInput` と `InitialDef` を使います。
 
-直接法の SR ではグラム行列の形状と tenferro の縮約設定 `DotGeneralConfig` を共通化しています（`SrProduct::gram`、#801）。CPU は列優先のビューに対して `dot_general` を呼び出します。CUDA は縮約軸を cuBLAS の演算に変換し、tenferro の現在のストリームで実行するため、微分データと結果は GPU 上に残ります。複素数の場合、CPU は右辺の複素共役を取り、CUDA は実部と虚部のサンプル列を並べた実数系を使います。サンプリングの乱数生成器は CPU が SFMT、GPU が XORWOW です。
+CPU と CUDA の直接法 SR は Gram 積の配置 (`SrProduct::gram`) を共有します。CPU は tenferro の `dot_general` を使い、複素数では右辺の共役を取ります。CUDA は実部と虚部をサンプル列として並べます。起動時に tenferro の `dot_general_read_into` を試し、利用できれば Gram 積とエネルギー積に使います (#882)。検証環境では cuTENSOR を導入するとこの経路が有効になり、CUDA Toolkit のみでは同じストリーム上の cuBLAS を使いました。どちらも入力と結果を GPU 上に保持します。上三角行列を使う求解には cuSOLVER を、GPU の CG にはデバイス上の停止フラグを参照する専用カーネルを使います。
 
 - **`gpu/mvmc-gpu-cuda` から**ビルドします(`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`)。
 - **`mvmc-cuda`**(`gpu/mvmc-gpu-cuda/src/bin/mvmc-cuda.rs`)は常駐サブコマンド `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR` だけを実行し、`energy.dat`、`green_one.dat`、`green_two.dat`、`green_two_ex.dat`、`sampling.txt` を書き出します。それ以外の呼び出しはエラーです。CPU ランナーは `mvmc` です。
@@ -85,9 +85,9 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 ## 12.4 バックエンドの選択
 
-**SR にセレクタはありません。** 本番の SR は常に tenferro の CPU Engine 上の `TenferroSr` で実行します(#775)。対象は Gram 積(`observables.rs` の `finalize_oo_store_real` と複素版ファイナライザ)、S/g の組み立てと Cholesky 求解(`sr.rs`)、CG 積(`sr/cg.rs`)です。以前の C 順序実装(BLAS `dgemm`/`dgemv`、LAPACK `dpotrf`/`dpotrs`、複素 Gram の逐次和)はテスト用の参照実装としてのみ残っています(`crates/mvmc-core/tests/support/c_order_sr.rs`)。`MVMC_RS_SR_BACKEND` はもう読みません。分解に失敗したときは C の DPOSV と同じく前進・後退代入を行わず、LAPACK の INFO(正定値でない最初の首座小行列の次数)を SR の記録に残します。サンプラは常に C 順序のカーネルを使います。
+**SR にセレクタはありません。** 本番の SR は常に tenferro の CPU Engine 上の `TenferroSr` で実行します(#775)。対象は Gram 積(`observables.rs` の `finalize_oo_store_real` と複素版ファイナライザ)、C 順序の有効添字による S/g の組み立てに続く tenferro の Cholesky 求解(`sr.rs`)、CG 積(`sr/cg.rs`)です。以前の C 順序実装(BLAS `dgemm`/`dgemv`、LAPACK `dpotrf`/`dpotrs`、複素 Gram の逐次和)はテスト用の参照実装としてのみ残っています(`crates/mvmc-core/tests/support/c_order_sr.rs`)。`MVMC_RS_SR_BACKEND` はもう読みません。分解に失敗したときは C の DPOSV と同じく前進・後退代入を行わず、LAPACK の INFO(正定値でない最初の首座小行列の次数)を SR の記録に残します。サンプラは常に C 順序のカーネルを使います。
 
-**測定ステージ B にはセレクタがありません。** #778 以降、局所エネルギーと Slater 微分は常に tenferro の測定ステージ(`TenferroMeasurement`、測定ごとに保持)で計算します。実数・非 FSZ の `CalH1` 高速経路の transfer エネルギーと Slater 微分の和はテンソル縮約で、tenferro の演算がない二体項と、複素・FSZ・RBM・間接射影テーブルの入力はステージ内の C 順序カーネルで計算します。以前のインライン分岐と `MVMC_RS_MEASURE_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖では、ステージの時間は以前のインライン実行の 1.08〜1.10 倍です(1 スレッド、issue #778)。
+**測定ステージ B** はカーネルを自動で選びます。実数・非 FSZ の `CalH1` 高速経路では transfer エネルギーを縮約します。Slater 微分は独立に経路を選び、条件を満たす複素・FSZ・RBM 入力でも射影セクターの和に tenferro を使います (#878、#879)。軌道ごとの加算は C の順序を保ちます。不規則な二体項には専用カーネルを使います。`MVMC_RS_MEASURE_BACKEND` は参照しません。
 
 **測定ステージ A にはセレクタがありません。** #785 以降、BackFlow を使わない実数・非 FSZ のサンプルは、PfaPack の Pfaffian ステージ(`batched_pfaffian`、#613、#753)をチャンクごとに 1 回呼び出して Pfaffian／逆行列テーブルを作ります。tenferro には歪対称分解がないため(tensor4all/colmat-rs#389)、このステージは C の `CalculateMAll` の PfaPack カーネルを実行し、出力はサンプルごとの `calc_m_all_real` とバイト単位で同一です。BackFlow を使わない複素・FSZ の場合はサンプルごとに Pfaffian を計算します。BackFlow の場合はサンプルごとに配置に依存したペアリングを構築して分解します。`MVMC_RS_MEASURE_PF_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖(PhysCal、リリースビルド)では、1 / 4 / 8 スレッドでバッチ版が 3.66〜3.69 / 2.16〜2.19 / 2.00〜2.01 秒、サンプルごとの版が 3.70〜3.73 / 2.15〜2.16 / 2.05〜2.06 秒でした(issue #785)。
 
@@ -131,8 +131,8 @@ CG はステップごとには**比較しません**。サンプリングされ�
 
 ## 12.7 既知の制限
 
-- **tenferro ステージ**は実数・複素の SR と、測定ステージ B のうち実数・非 FSZ の `CalH1` の transfer エネルギーと Slater 微分の和をテンソル縮約で扱います。ステージ B の残り(二体項、複素、FSZ、RBM)には tenferro の演算がなく、ステージ内で C 順序カーネルを実行します(#778)。上流の tenferro には歪対称分解がないため、測定 Pfaffian のバッチステージは純 Rust の PfaPack カーネル(`mvmc_core::batched_pfaffian`)を呼び出し側のプレーン上で直接実行します。分解は C 順序の PfaPack 計算列です(#613、#753)。以前の tenferro 拡張演算のラッパーは #779 で削除しました。設計が記録しているその他の上流の欠落(決定性の契約なし、argmax なし、`Tensor` が `Clone` でない、`Module` が `Send` でない)は設計 4.7 と 11.5 を参照してください。
-- **常駐 GPU ランナー**が受け付けるのは、有限な実数パラメータの実数通常軌道、Gutzwiller/Jastrow、DH2/DH4 と実数 RBM 因子、`NExUpdatePath` 0-2 の局所スピン、直接 SR または CG SR(`NSRCG`。PhysCal では無視)、実数の OptTrans 重み(`OptTrans` 定義で有効になり、Opt では最適化される)、逐次実行、`2 Ne <= 1024`(PhysCal はさらに `NLanczosMode = 0`)です。それ以外はデバイス上の作業の前に拒否されます(`gpu/mvmc-gpu-cuda/src/opt/model.rs`)。設計上、C/SFMT の軌道は再現しません。
+- **CPU の線形代数。** 通常軌道の BackFlow は tenferro の LU 分解と三角求解を使います。グランドカノニカル法では逆行列が不安定な場合に余因子計算へ切り替えます。UHF と安定化 Lanczos は tenferro のエルミート固有値ソルバーを使います。通常の第 2 段は一般化固有値問題と失敗時の情報が必要なため LAPACK を使います。Pfaffian の歪対称分解には PfaPack を使います。
+- **常駐 GPU ランナー** は実数・複素数の通常軌道と一般軌道に対応し、併用できる設定には制約があります。[Opt の制約](../../design/gpu-resident-opt.md) と [PhysCal の制約](../../design/gpu-resident-physcal.md) を確認してください。入力は `gpu/mvmc-gpu-cuda/src/opt/model.rs` で検査します。公開ランナーは単一分割のみで、グランドカノニカル法と Power-Lanczos は未対応です。サンプリングには XORWOW を使います。
 - **RTX 3060 の FP64。** 記録された GPU の測定値は、FP64 が FP32 の 1/64 のカードによるものです。データセンター向け GPU では比率が変わると見込まれます。
 - **CI に GPU なし。** CUDA ゲートはセルフホストランナー上のオプションです。設計文書の GPU の数値はローカル実行によるものです。
 

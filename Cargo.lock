@@ -752,6 +752,12 @@ dependencies = [
 [[package]]
 name = "mvmc-greenr2k"
 version = "0.0.0"
+dependencies = [
+ "num-complex",
+ "tenferro-cpu",
+ "tenferro-linalg",
+ "tenferro-tensor",
+]
 
 [[package]]
 name = "mvmc-stdface"

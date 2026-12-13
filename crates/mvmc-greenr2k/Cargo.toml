@@ -18,3 +18,7 @@ name = "greenr2k"
 path = "src/main.rs"
 
 [dependencies]
+num-complex = { workspace = true }
+tenferro-tensor = { workspace = true }
+tenferro-cpu = { workspace = true }
+tenferro-linalg = { workspace = true }

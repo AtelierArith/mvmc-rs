@@ -10,9 +10,8 @@ use std::path::Path;
 /// Group index of `rank` in a world of `size` ranks split into `n` groups
 /// (`vmcmain.c:762-770`).
 ///
-/// The first `size % n` groups hold `size / n + 1` ranks, the others `size / n`. C
-/// divides by `n` unchecked (`n == 0` raises `SIGFPE`, a negative `n` gives an
-/// unspecified color), so the caller must validate `n` first ([`check_world`]).
+/// The first `size % n` groups hold `size / n + 1` ranks, the others `size / n`. Validate
+/// `n` first ([`check_world`]).
 pub fn group_of_rank(rank: usize, size: usize, n: usize) -> usize {
     let div = size / n;
     let modulo = size % n;
@@ -36,39 +35,47 @@ pub struct WorldCheck {
     pub warning: Option<String>,
 }
 
-/// C message when the world is smaller than `N` (`vmcmain.c:754`).
-pub const SIZE_ERROR: &str = "error: -m: N should be smaller than MPI size.";
-
-/// Rust-side message for `N < 1`: C performs an unchecked division by `N`.
-pub const NONPOSITIVE_ERROR: &str = "error: -m: N should be a positive integer.";
-
-/// Check `n` against the world size. `Err` carries the message C prints on rank 0
-/// before `MPI_Finalize(); exit(EXIT_FAILURE)`.
+/// Match the C 1.5.0 world check before any division or MPI split.
 pub fn check_world(size: usize, n: i64) -> Result<WorldCheck, String> {
     let n = usize::try_from(n)
         .ok()
-        .filter(|&n| n >= 1)
-        .ok_or_else(|| NONPOSITIVE_ERROR.to_owned())?;
-    if size < n {
-        return Err(SIZE_ERROR.to_owned());
-    }
+        .filter(|&n| (1..=size).contains(&n))
+        .ok_or_else(|| format!("error: -m: N must be between 1 and MPI size ({size})."))?;
     let warning = (!size.is_multiple_of(n))
         .then(|| format!("warning: load imbalance. MPI_size={size} nMultiDef={n}"));
     Ok(WorldCheck { warning })
 }
 
-/// Read the first `n` whitespace-separated names of the directory-list file
-/// (`vmcmain.c:776-792`: `fscanf("%s\n")` per entry). Errors carry C's messages.
+/// C 1.5.0 vmcmain.c:1880–1916 reads only the requested names and reserves
+/// the last byte of D_FileNameMax for the terminating NUL.
 pub fn read_dir_list(path: &Path, n: usize) -> Result<Vec<String>, String> {
-    let text = std::fs::read(path).map_err(|_| "error: DirListFile does not exist.".to_owned())?;
-    let text = String::from_utf8_lossy(&text);
-    let names: Vec<String> = text
-        .split_ascii_whitespace()
-        .take(n)
-        .map(str::to_owned)
-        .collect();
-    if names.len() < n {
-        return Err(format!("error: {} is incomplete.", path.display()));
+    use std::io::{BufReader, Read};
+    let file = std::fs::File::open(path)
+        .map_err(|_| "error: DirListFile does not exist or cannot be opened.".to_owned())?;
+    let mut bytes = BufReader::new(file).bytes();
+    let mut names = Vec::new();
+    for _ in 0..n {
+        let mut name = Vec::new();
+        for byte in bytes.by_ref() {
+            let byte = byte.map_err(|_| "error: cannot read DirListFile.")?;
+            if byte.is_ascii_whitespace() || byte == 0x0b {
+                if name.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            if name.len() == 255 {
+                return Err("error: -m: directory name is too long (maximum 255 bytes).".into());
+            }
+            name.push(byte);
+        }
+        if name.is_empty() {
+            return Err(format!(
+                "error: {} is incomplete or unreadable.",
+                path.display()
+            ));
+        }
+        names.push(String::from_utf8_lossy(&name).into_owned());
     }
     Ok(names)
 }
@@ -141,9 +148,18 @@ mod tests {
             check_world(3, 2).unwrap().warning.as_deref(),
             Some("warning: load imbalance. MPI_size=3 nMultiDef=2")
         );
-        assert_eq!(check_world(1, 2), Err(SIZE_ERROR.to_owned()));
-        assert_eq!(check_world(4, 0), Err(NONPOSITIVE_ERROR.to_owned()));
-        assert_eq!(check_world(4, -1), Err(NONPOSITIVE_ERROR.to_owned()));
+        assert_eq!(
+            check_world(1, 2),
+            Err("error: -m: N must be between 1 and MPI size (1).".into())
+        );
+        assert_eq!(
+            check_world(4, 0),
+            Err("error: -m: N must be between 1 and MPI size (4).".into())
+        );
+        assert_eq!(
+            check_world(4, -1),
+            Err("error: -m: N must be between 1 and MPI size (4).".into())
+        );
     }
 
     #[test]
@@ -156,11 +172,22 @@ mod tests {
         assert_eq!(read_dir_list(&list, 2).unwrap(), ["a", "b"]);
         assert_eq!(
             read_dir_list(&list, 5),
-            Err(format!("error: {} is incomplete.", list.display()))
+            Err(format!(
+                "error: {} is incomplete or unreadable.",
+                list.display()
+            ))
         );
         assert_eq!(
             read_dir_list(&dir.join("missing"), 1),
-            Err("error: DirListFile does not exist.".into())
+            Err("error: DirListFile does not exist or cannot be opened.".into())
+        );
+        let max = format!("{}/{}", "a".repeat(120), "é".repeat(67));
+        assert_eq!(max.len(), 255);
+        std::fs::write(&list, format!("a\x0b{max} {max}b")).unwrap();
+        assert_eq!(read_dir_list(&list, 2).unwrap(), ["a", &max]);
+        assert_eq!(
+            read_dir_list(&list, 3).unwrap_err(),
+            "error: -m: directory name is too long (maximum 255 bytes)."
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

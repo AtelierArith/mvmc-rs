@@ -4,8 +4,10 @@
 //! correlation functions written by mVMC (`zvo_cisajs_???.dat`,
 //! `zvo_cisajscktalt_???.dat`) or HPhi, Fourier transforms them onto a k path
 //! and a k grid and writes `output/zvo_corr*.dat`, `kpath.gp` and FermiSurfer
-//! `.frmsf` files. The control flow, operation order, console messages and the
+//! `.frmsf` files. The control flow, console messages and the
 //! Fortran output formats follow `greenr2k.F90` (see `docs/manual`).
+//! The charged and neutral Fourier products use tenferro contractions.
+//! Their reduction order may differ from the scalar Fortran loop.
 //!
 //! All file names are resolved relative to the working directory passed to
 //! [`run`], like the Fortran program resolves them relative to its cwd.
@@ -18,10 +20,17 @@
 pub mod fortran_fmt;
 pub mod listread;
 
+use num_complex::Complex64 as C;
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::ops::{Add, Mul, Neg, Sub};
 use std::path::Path;
+use tenferro_cpu::CpuEngine;
+use tenferro_linalg::LinalgOps;
+use tenferro_tensor::{
+    DotGeneralConfig, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+};
 
 use fortran_fmt::{fmt_e, fmt_f, fmt_i, fmt_i_min, ListRecord, RealKind};
 use listread::{parse_int, parse_real, Records};
@@ -51,40 +60,6 @@ impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e.to_string())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct C {
-    re: f64,
-    im: f64,
-}
-
-impl C {
-    const ZERO: C = C { re: 0.0, im: 0.0 };
-    fn new(re: f64, im: f64) -> C {
-        C { re, im }
-    }
-    fn add(self, o: C) -> C {
-        C::new(self.re + o.re, self.im + o.im)
-    }
-    fn sub(self, o: C) -> C {
-        C::new(self.re - o.re, self.im - o.im)
-    }
-    fn mul(self, o: C) -> C {
-        C::new(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
-        )
-    }
-    fn scale(self, r: f64) -> C {
-        C::new(self.re * r, self.im * r)
-    }
-    fn div_real(self, r: f64) -> C {
-        C::new(self.re / r, self.im / r)
-    }
-    fn neg(self) -> C {
-        C::new(-self.re, -self.im)
     }
 }
 
@@ -321,58 +296,25 @@ struct Geometry {
     nkg: [i64; 3],
 }
 
-fn invert3(a: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], Error> {
-    // LU factorisation with partial pivoting (dgetrf) and inverse (dgetri).
-    let mut lu = a;
-    let mut piv = [0usize; 3];
-    for k in 0..3 {
-        let mut p = k;
-        for i in k + 1..3 {
-            if lu[i][k].abs() > lu[p][k].abs() {
-                p = i;
-            }
-        }
-        piv[k] = p;
-        if lu[p][k] == 0.0 {
-            return Err(Error::Other(
-                "singular lattice vectors in geometry file".to_string(),
-            ));
-        }
-        lu.swap(k, p);
-        for i in k + 1..3 {
-            lu[i][k] /= lu[k][k];
-            for j in k + 1..3 {
-                lu[i][j] -= lu[i][k] * lu[k][j];
-            }
-        }
+fn reciprocal(engine: &mut CpuEngine, direct: &[[f64; 3]; 3]) -> Result<[[f64; 3]; 3], Error> {
+    // The columns of transpose(direct) are the three contiguous Rust rows.
+    let error = || Error::Other("singular lattice vectors in geometry file".to_string());
+    let view = TypedTensorView::from_col_major(&[3, 3], direct.as_flattened())
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let inverse = view.inv(engine).map_err(|_| error())?;
+    let data = inverse
+        .host_data()
+        .map_err(|e| Error::Other(e.to_string()))?;
+    if !data.iter().all(|x| x.is_finite()) {
+        return Err(error());
     }
-    let mut inv = [[0.0f64; 3]; 3];
-    for col in 0..3 {
-        let mut b = [0.0f64; 3];
-        b[col] = 1.0;
-        // Apply the row interchanges in order.
-        for k in 0..3 {
-            b.swap(k, piv[k]);
-        }
-        for i in 0..3 {
-            for j in 0..i {
-                b[i] -= lu[i][j] * b[j];
-            }
-        }
-        for i in (0..3).rev() {
-            for j in i + 1..3 {
-                b[i] -= lu[i][j] * b[j];
-            }
-            b[i] /= lu[i][i];
-        }
-        for i in 0..3 {
-            inv[i][col] = b[i];
-        }
-    }
-    Ok(inv)
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| data[i + 3 * j])
+    }))
 }
 
 fn read_geometry(
+    engine: &mut CpuEngine,
     cwd: &Path,
     geometry_arg: &str,
     nsite: i64,
@@ -514,14 +456,7 @@ fn read_geometry(
         fmt_i(3, nkg[1]),
         fmt_i(3, nkg[2])
     ))?;
-    // Reciprocal lattice vector: inverse of transpose(direct).
-    let mut transposed = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            transposed[i][j] = direct[j][i];
-        }
-    }
-    let recipr = invert3(transposed)?;
+    let recipr = reciprocal(engine, &direct)?;
     con.list(|r| {
         r.str("    Reciplocal lattice vector :");
     })?;
@@ -989,7 +924,13 @@ fn read_corrfile(
 }
 
 /// Fourier transformation: `cor_k(ik, 6, norb, norb, nwfc)` flattened with `ik` fastest.
-fn fourier_cor(g: &Geometry, kvec: &[[f64; 3]], nwfc: usize, cor: &Cor) -> Vec<C> {
+fn fourier_cor(
+    engine: &mut CpuEngine,
+    g: &Geometry,
+    kvec: &[[f64; 3]],
+    nwfc: usize,
+    cor: &Cor,
+) -> tenferro_tensor::Result<Vec<C>> {
     let nk = kvec.len();
     let nr = g.nr;
     let tpi = 2.0 * std::f64::consts::PI;
@@ -1011,27 +952,52 @@ fn fourier_cor(g: &Geometry, kvec: &[[f64; 3]], nwfc: usize, cor: &Cor) -> Vec<C
                 single = single.add(C::new(twisted.cos(), twisted.sin()));
                 pair = pair.add(C::new(theta.cos(), theta.sin()));
             }
-            charged[ik + nk * ir] = single.div_real(g.nreq[ir] as f64);
-            neutral[ik + nk * ir] = pair.div_real(g.nreq[ir] as f64);
+            charged[ik + nk * ir] = single.unscale(g.nreq[ir] as f64);
+            neutral[ik + nk * ir] = pair.unscale(g.nreq[ir] as f64);
         }
     }
-    let ncol = 6 * g.norb * g.norb * nwfc;
-    let mut cor_k = vec![C::ZERO; nk * ncol];
-    for col in 0..ncol {
-        let (fmat, scale) = if col % 6 < 2 {
-            (&charged, 1.0)
-        } else {
-            (&neutral, 1.0 / nr as f64)
-        };
-        for ik in 0..nk {
-            let mut acc = C::ZERO;
-            for ir in 0..nr {
-                acc = acc.add(fmat[ik + nk * ir].mul(cor.data[ir + nr * col]));
-            }
-            cor_k[ik + nk * col] = acc.scale(scale);
+    // Columns are grouped by orbital pair and wave function. Borrow two
+    // strided views per group so both products keep the Fortran layout.
+    let groups = g.norb * g.norb * nwfc;
+    let mut cor_k = vec![C::ZERO; nk * 6 * groups];
+    if nk == 0 || groups == 0 {
+        return Ok(cor_k);
+    }
+    let contract = DotGeneralConfig {
+        lhs_contracting_dims: [1].into_iter().collect(),
+        rhs_contracting_dims: [0].into_iter().collect(),
+        lhs_batch_dims: Default::default(),
+        rhs_batch_dims: Default::default(),
+    };
+    for (first, count, fmat) in [(0, 2, charged), (2, 4, neutral)] {
+        let phase = TypedTensorView::from_col_major(&[nk, nr], &fmat)?;
+        let input = TypedTensorView::from_slice(
+            [nr, count, groups],
+            [1, nr as isize, (6 * nr) as isize],
+            (first * nr) as isize,
+            &cor.data,
+        )?;
+        let out = TypedTensorViewMut::from_slice(
+            [nk, count, groups],
+            [1, nk as isize, (6 * nk) as isize],
+            (first * nk) as isize,
+            &mut cor_k,
+        )?;
+        engine.dot_general_read_into(
+            phase.into_tensor_read()?,
+            input.into_tensor_read()?,
+            &contract,
+            TensorWrite::from_view(TensorViewMut::C64(out)),
+        )?;
+    }
+    // Only local spin and density channels have the extra volume factor.
+    let scale = 1.0 / nr as f64;
+    for group in cor_k.chunks_exact_mut(6 * nk) {
+        for value in &mut group[2 * nk..] {
+            *value *= scale;
         }
     }
-    cor_k
+    Ok(cor_k)
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), Error> {
@@ -1113,7 +1079,7 @@ fn output_cor(
                             for w in iwfc1..iwfc2 {
                                 s = s.add(at(ik, k, jo, io, w));
                             }
-                            ave[flat(ik, k, jo, io)] = s.div_real(numave as f64);
+                            ave[flat(ik, k, jo, io)] = s.unscale(numave as f64);
                         }
                     }
                 }
@@ -1136,7 +1102,7 @@ fn output_cor(
             } else {
                 let denom = ((numave * (numave - 1)) as f64).sqrt();
                 for e in err.iter_mut() {
-                    *e = C::new(e.re.sqrt(), e.im.sqrt()).div_real(denom);
+                    *e = C::new(e.re.sqrt(), e.im.sqrt()).unscale(denom);
                 }
             }
             let filename = if p.calctype == 1 {
@@ -1340,11 +1306,13 @@ pub fn run(
 ) -> Result<(), Error> {
     let mut con = Console { out: stdout };
     let params = read_filename(cwd, namelist, &mut con)?;
-    let geo = read_geometry(cwd, geometry, params.nsite, &mut con)?;
+    let mut engine = CpuEngine::serial();
+    let geo = read_geometry(&mut engine, cwd, geometry, params.nsite, &mut con)?;
     let (kvec, ikk) = set_kpoints(&geo, &mut con)?;
     let (indx, ncor1, ncor2) = read_corrindx(cwd, &params, &geo, &mut con)?;
     let cor = read_corrfile(cwd, &params, &geo, &indx, ncor1, ncor2)?;
-    let cor_k = fourier_cor(&geo, &kvec, params.filetail.len(), &cor);
+    let cor_k = fourier_cor(&mut engine, &geo, &kvec, params.filetail.len(), &cor)
+        .map_err(|e| Error::Other(format!("Fourier contraction failed: {e}")))?;
     output_cor(cwd, &params, &geo, &kvec, ikk, &cor_k, &mut con)?;
     con.blank()?;
     con.list(|r| {
@@ -1352,4 +1320,74 @@ pub fn run(
     })?;
     con.blank()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reciprocal_pivots_and_rejects_degenerate_cells() {
+        let mut engine = CpuEngine::serial();
+        let a = [[0., 2., 0.], [0., 1., 4.], [3., 0., 0.]];
+        let b = reciprocal(&mut engine, &a).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                let dot = a[i].iter().zip(b[j]).map(|(x, y)| x * y).sum::<f64>();
+                assert!((dot - f64::from(i == j)).abs() <= 8. * f64::EPSILON);
+            }
+        }
+        let e = reciprocal(&mut engine, &[a[0], a[1], a[0]]).unwrap_err();
+        assert_eq!(e.to_string(), "singular lattice vectors in geometry file");
+    }
+
+    #[test]
+    fn fourier_channels_preserve_orbitals_and_wave_functions() {
+        // Two cells and an imaginary boundary phase. At k=0 and 1/2
+        // the second cell contributes +/-i (charged) or +/-1 (neutral).
+        let geo = Geometry {
+            recipr: [[0.; 3]; 3],
+            nr: 2,
+            norb: 2,
+            rindx: vec![],
+            orb: vec![],
+            nreq: vec![1; 2],
+            irv: vec![vec![[0, 0, 0]], vec![[1, 0, 0]]],
+            phase: vec![vec![0.], vec![std::f64::consts::FRAC_PI_2]],
+            nnode: 0,
+            nk_line: 0,
+            knode: vec![],
+            kname: vec![],
+            nkg: [0; 3],
+        };
+        let cor = Cor {
+            nr: 2,
+            norb: 2,
+            data: (0..2 * 6 * 2 * 2 * 3)
+                .map(|i| C::new(i as f64 + 1., 3. - i as f64))
+                .collect(),
+        };
+        let result = fourier_cor(
+            &mut CpuEngine::serial(),
+            &geo,
+            &[[0.; 3], [0.5, 0., 0.]],
+            3,
+            &cor,
+        )
+        .unwrap();
+        for (col, &[x, y]) in cor.data.as_chunks::<2>().0.iter().enumerate() {
+            for (k, sign) in [1., -1.].into_iter().enumerate() {
+                let expected = if col % 6 < 2 {
+                    x + sign * C::i() * y
+                } else {
+                    (x + sign * y) / 2.
+                };
+                // Phase construction and a length-two complex contraction.
+                assert!(
+                    (result[2 * col + k] - expected).norm()
+                        <= 8. * f64::EPSILON * (x.norm() + y.norm())
+                );
+            }
+        }
+    }
 }

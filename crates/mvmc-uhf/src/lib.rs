@@ -51,6 +51,9 @@ pub enum UhfError {
     /// tenferro reported a failed Green product.
     #[error("UHF Green product: {0}")]
     GreenProduct(#[from] tenferro_tensor::Error),
+    /// tenferro reported a failed orbital pairing product.
+    #[error("UHF orbital pair product: {0}")]
+    OrbitalPairProduct(#[source] tenferro_tensor::Error),
 }
 
 /// Run-time options.
