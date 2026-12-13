@@ -303,6 +303,21 @@ pub(super) fn assert_c_measurement(
     close(measured.energy, energy[0]);
     close(measured.energy_imag, energy[1]);
     close(measured.energy_second_moment, energy[2]);
+    if !measured.green_n_body.is_empty() {
+        let text = read("zvo_NBodyG_001.dat");
+        assert_eq!(measured.green_n_body.len(), text.lines().count());
+        for (i, row) in text.lines().enumerate() {
+            let mut fields = row.split_whitespace().rev();
+            close(
+                measured.green_n_body_imag[i],
+                fields.next().unwrap().parse().unwrap(),
+            );
+            close(
+                measured.green_n_body[i],
+                fields.next().unwrap().parse().unwrap(),
+            );
+        }
+    }
     for (actual, imaginary, name, columns) in [
         (
             &measured.green_one,
@@ -317,6 +332,9 @@ pub(super) fn assert_c_measurement(
             8,
         ),
     ] {
+        if actual.is_empty() && state.model.fsz {
+            continue;
+        }
         let text = read(name);
         assert_eq!(actual.len(), text.lines().count(), "{name}");
         assert_eq!(actual.len(), imaginary.len());
@@ -437,6 +455,7 @@ fn check_projected(complex: bool) {
     };
     for (path, reference, ne) in cases {
         let (mut state, measurement) = initialize(&mut backend, path, 64, 1);
+        assert_eq!(state.model.ne, ne);
         assert_eq!(state.model.complex, complex);
         let path_number = state.model.projected_path as u32;
         let width = match path_number {
@@ -478,85 +497,108 @@ fn check_projected(complex: bool) {
                 assert_c_measurement(&mut backend, &state, &fallback, &expected);
             }
         }
-        let walkers = state.resident.sampler.geom.walkers;
         if path_number == 4 {
             replay_path4(&mut backend, &mut state);
         } else {
             replay_path56(&mut backend, &mut state);
         }
-        let advance = |backend: &mut CudaEngine| {
-            let start = Instant::now();
-            let (mut state, mut measurement) = initialize(backend, path, walkers, 20);
-            let initial = raw_exec_counters();
-            let windows = Instant::now();
-            measurement.run(backend, &mut state).unwrap();
-            let traffic = raw_exec_counters() - initial;
-            assert_eq!(traffic.upload_calls, 0);
-            assert_eq!(traffic.download_calls, 0);
-            assert_eq!(traffic.synchronizations, 1);
-            eprintln!(
-                "projected path {path_number} ({ne} per spin), 20 PhysCal windows: {:?}, {traffic:?}",
-                windows.elapsed()
-            );
-            let value = measurement.result(backend, &state).unwrap();
-            eprintln!(
-                "projected path {path_number} ({ne} per spin), PhysCal end-to-end: {:?}",
-                start.elapsed()
-            );
-            let config = state.resident.snapshot(backend).unwrap().ele;
-            for row in config.chunks_exact(2 * ne) {
-                let mut up = row[..ne].to_vec();
-                let mut down = row[ne..].to_vec();
-                up.sort_unstable();
-                down.sort_unstable();
-                if path_number == 6 {
-                    assert_eq!(up, down);
-                } else {
-                    assert!(up.iter().all(|site| !down.contains(site)));
-                }
-            }
-            (config, value.energy)
-        };
-        let (first, first_energy) = advance(&mut backend);
-        let (second, second_energy) = advance(&mut backend);
-        assert_eq!(first, second);
-        assert!((first_energy - second_energy).abs() < 1e-12);
-
         let modpara = if path == &full {
             "modpara_tj5full.def"
         } else {
             "modpara.def"
         };
-        let opt_path = edited_from(
-            path,
-            &format!("projected-path{path_number}-{ne}-{complex}-opt"),
-            &[(modpara, "NVMCCalMode    1", "NVMCCalMode    0")],
-        );
-        let opt_path = opt_path.with_file_name(path.file_name().unwrap());
-        let config = OptConfig {
-            walkers: Some(walkers),
-            nsteps: 2,
-            seed: Some(891),
-            warmup: Some(8),
-            interval: Some(4),
-            initial_def: InitialDef::None,
-            ..Default::default()
-        };
-        let run_opt = || {
-            let start = Instant::now();
-            let before = raw_exec_counters();
-            let result = run_gpu_para_opt_from_namelist(&opt_path, config.clone()).unwrap();
-            eprintln!("projected path {path_number} ({ne} per spin), two Opt updates end-to-end: {:?}, {:?}", start.elapsed(), raw_exec_counters() - before);
-            assert_eq!(result.energies.len(), 2);
-            assert!(result.energies.iter().all(|x| x.is_finite()));
-            (result.energies, result.parameters)
-        };
-        assert_eq!(run_opt(), run_opt());
-        fs::remove_dir_all(opt_path.parent().unwrap()).unwrap();
+        check_runners(&mut backend, path, modpara, &state);
     }
     for path in [four, full, holes, pair] {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
+}
+
+fn check_runners(backend: &mut CudaEngine, path: &Path, modpara: &str, state: &State) {
+    let model = &state.model;
+    let (ne, complex, path_number) = (model.ne, model.complex, model.projected_path);
+    let walkers = state.resident.sampler.geom.walkers;
+    let label = format!(
+        "path {path_number} ({} electrons, complex {complex}, fsz {}, spin_free {})",
+        2 * ne,
+        model.fsz,
+        model.spin_free
+    );
+    let advance = |backend: &mut CudaEngine| {
+        let start = Instant::now();
+        let (mut state, mut measurement) = initialize(backend, path, walkers, 20);
+        let initial = raw_exec_counters();
+        let windows = Instant::now();
+        measurement.run(backend, &mut state).unwrap();
+        let traffic = raw_exec_counters() - initial;
+        assert_eq!(traffic.upload_calls, 0);
+        assert_eq!(traffic.download_calls, 0);
+        assert_eq!(traffic.synchronizations, 1);
+        eprintln!(
+            "projected {label}, 20 PhysCal windows: {:?}, {traffic:?}",
+            windows.elapsed()
+        );
+        let value = measurement.result(backend, &state).unwrap();
+        eprintln!(
+            "projected {label}, PhysCal end-to-end: {:?}",
+            start.elapsed()
+        );
+        let config = state.resident.snapshot(backend).unwrap().ele;
+        for row in config.chunks_exact(2 * ne) {
+            if model.fsz {
+                assert_ne!(row[0] % 4, row[1] % 4);
+                if !model.spin_free {
+                    assert_eq!([row[0] / 4, row[1] / 4], [0, 1]);
+                }
+                continue;
+            }
+            let mut up = row[..ne].to_vec();
+            let mut down = row[ne..].to_vec();
+            up.sort_unstable();
+            down.sort_unstable();
+            if path_number == 6 {
+                assert_eq!(up, down);
+            } else {
+                assert!(up.iter().all(|site| !down.contains(site)));
+            }
+        }
+        (config, value.energy)
+    };
+    let (first, first_energy) = advance(backend);
+    let (second, second_energy) = advance(backend);
+    assert_eq!(first, second);
+    assert!((first_energy - second_energy).abs() < 1e-12);
+
+    let opt_path = edited_from(
+        path,
+        &format!("projected-path{path_number}-{ne}-{complex}-opt"),
+        &[(modpara, "NVMCCalMode    1", "NVMCCalMode    0")],
+    );
+    let opt_path = opt_path.with_file_name(path.file_name().unwrap());
+    let config = OptConfig {
+        walkers: Some(walkers),
+        nsteps: 2,
+        seed: Some(891),
+        warmup: Some(8),
+        interval: Some(4),
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    let run_opt = || {
+        let start = Instant::now();
+        let before = raw_exec_counters();
+        let result = run_gpu_para_opt_from_namelist(&opt_path, config.clone()).unwrap();
+        eprintln!(
+            "projected {label}, two Opt updates end-to-end: {:?}, {:?}",
+            start.elapsed(),
+            raw_exec_counters() - before
+        );
+        assert_eq!(result.energies.len(), 2);
+        assert!(result.energies.iter().all(|x| x.is_finite()));
+        (result.energies, result.parameters)
+    };
+    assert_eq!(run_opt(), run_opt());
+    fs::remove_dir_all(opt_path.parent().unwrap()).unwrap();
 }
 
 fn replay_path56(backend: &mut CudaEngine, state: &mut State) {
@@ -629,4 +671,191 @@ fn replay_path56(backend: &mut CudaEngine, state: &mut State) {
             [0, 3, 3, 0].repeat(walkers)
         );
     }
+}
+
+fn fsz_input(kind: &str, fixed: bool, path: usize) -> PathBuf {
+    let file = format!("namelist_{kind}.def");
+    let mut edits = Vec::new();
+    if fixed {
+        edits.push(("modpara.def", "", "2Sz 0\n"));
+    }
+    if path == 4 {
+        edits.push(("modpara.def", "NExUpdatePath  5", "NExUpdatePath  4"));
+    }
+    let input = edited_from(
+        &root().join("fsz").join(&file),
+        &format!("projected-fsz-{kind}-{fixed}-{path}"),
+        &edits,
+    )
+    .with_file_name(file);
+    fs::copy(
+        input.with_file_name(format!("initial_{kind}.dat")),
+        input.with_file_name("initial.def"),
+    )
+    .unwrap();
+    input
+}
+
+#[test]
+fn resident_projected_fsz_scope() {
+    for kind in ["real", "complex"] {
+        for fixed in [false, true] {
+            for path in [4, 5] {
+                let input = fsz_input(kind, fixed, path);
+                let model = Model::prepare_physcal(&input, &OptConfig::default(), None).unwrap();
+                assert!(model.fsz);
+                assert_eq!(model.spin_free, !fixed);
+                assert_eq!(model.projected_path, path as i32);
+                let mut data = model.data;
+                data.modpara.nex_update_path = 6;
+                assert!(Model::from_data(data, model.seed).is_err());
+                fs::remove_dir_all(input.parent().unwrap()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "CUDA, C 1.5 projected FSZ samples and supplied packets"]
+fn resident_projected_fsz_matches_c() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for kind in ["real", "complex"] {
+        for fixed in [false, true] {
+            for path in [4, 5] {
+                let input = fsz_input(kind, fixed, path);
+                let (mut state, measurement) = initialize(&mut backend, &input, 64, 1);
+                let width = if fixed { 20 } else { 38 } + usize::from(path == 5);
+                assert_whole_xorwow_packets(&mut backend, &input, width);
+                // The same t-J matrix elements apply for both move mixes.
+                // The fixed 2Sz C fixture only covers real orbitals.
+                if !fixed || kind == "real" {
+                    let reference = if fixed { "fixed" } else { kind };
+                    let expected = root().join(format!("expected/fsz_{reference}"));
+                    let mut sites = c_saved_samples(&expected);
+                    let text = fs::read_to_string(expected.join("state.txt")).unwrap();
+                    let spins = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("ele_spn "))
+                        .unwrap()
+                        .split_whitespace();
+                    assert_eq!(sites.len(), spins.clone().count());
+                    for (site, spin) in sites.iter_mut().zip(spins) {
+                        *site += 4 * spin.parse::<i32>().unwrap();
+                    }
+                    upload_saved_samples(&mut backend, &state, &sites);
+                    assert_c_measurement(&mut backend, &state, &measurement, &expected);
+                }
+                replay_fsz(&mut backend, &mut state, width);
+                check_runners(&mut backend, &input, "modpara.def", &state);
+                fs::remove_dir_all(input.parent().unwrap()).unwrap();
+            }
+        }
+    }
+}
+
+fn replay_fsz(backend: &mut CudaEngine, state: &mut State, width: usize) {
+    let walkers = state.resident.sampler.geom.walkers;
+    state.resident.sampler.total_hops = 1;
+    let selector = usize::from(state.model.projected_path == 5);
+    let free = state.model.spin_free;
+    let mut check = |initial: [i32; 2], packet: &[u32], expected: [i32; 2]| {
+        upload_saved_samples(backend, state, &initial.repeat(walkers));
+        state
+            .resident
+            .advance_with_tape(backend, &packet.repeat(walkers))
+            .unwrap();
+        assert_eq!(
+            state.resident.snapshot(backend).unwrap().ele,
+            expected.repeat(walkers)
+        );
+        assert_eq!(
+            state.resident.accepted(backend).unwrap(),
+            vec![i32::from(initial != expected); walkers]
+        );
+    };
+    let mut packet = vec![0u32; width];
+    if selector == 1 {
+        check([0, 5], &packet, [1, 4]);
+        if free {
+            check([0, 1], &packet, [0, 1]);
+        }
+        packet[0] = 1 << 31;
+    }
+    // C vmcmake_fsz.c permits 17 attempts on four sites. Retry occupied
+    // site 0 and choose site 2, with a fresh down spin only for 2Sz=-1.
+    let stride = 1 + usize::from(free);
+    for attempt in [1, 16, 17] {
+        let index = selector + 1 + attempt * stride;
+        packet[index] = 2;
+        if free {
+            packet[index + 1] = 1 << 31;
+        }
+        let dest = if free { 6 } else { 2 };
+        check([0, 5], &packet, [if attempt == 17 { 0 } else { dest }, 5]);
+        // On the supplied two-electron C inputs the Pfaffian changes
+        // from orbital 4 to 25 (free) or 15 (fixed), both smaller in norm.
+        packet[index + stride] = u32::MAX;
+        check([0, 5], &packet, [0, 5]);
+        packet[index..].fill(0);
+    }
+}
+
+#[test]
+#[ignore = "CUDA, projected FSZ exchange with nonzero fixed 2Sz"]
+fn resident_projected_fsz_full_filling() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let input = fsz_input("real", true, 5);
+    let file = input.with_file_name("modpara.def");
+    let text = fs::read_to_string(&file)
+        .unwrap()
+        .replace("Ncond          2", "Ncond          4")
+        .replace("2Sz 0", "2Sz 2");
+    fs::write(file, text).unwrap();
+    let walkers = 4;
+    let (mut state, _) = initialize(&mut backend, &input, walkers, 1);
+    for row in state
+        .resident
+        .snapshot(&mut backend)
+        .unwrap()
+        .ele
+        .as_chunks::<4>()
+        .0
+    {
+        let mut sites = row.iter().map(|r| r % 4).collect::<Vec<_>>();
+        sites.sort_unstable();
+        assert_eq!(sites, [0, 1, 2, 3]);
+        assert_eq!(row.iter().filter(|&&r| r < 4).count(), 3);
+    }
+    state.resident.sampler.total_hops = 1;
+    let initial = [0, 1, 2, 7].repeat(walkers);
+    upload_saved_samples(&mut backend, &state, &initial);
+    // The down spin at site 3 cannot hop. Exchanging with the second up
+    // spin preserves 2Sz and does not need an empty destination.
+    let mut packet = [0u32; 21];
+    packet[1] = 3;
+    packet[2] = 1;
+    packet[0] = 1 << 31;
+    state
+        .resident
+        .advance_with_tape(&mut backend, &packet.repeat(walkers))
+        .unwrap();
+    assert_eq!(
+        state.resident.accepted(&mut backend).unwrap(),
+        vec![0; walkers]
+    );
+    assert_eq!(state.resident.snapshot(&mut backend).unwrap().ele, initial);
+    packet[0] = 0;
+    state
+        .resident
+        .advance_with_tape(&mut backend, &packet.repeat(walkers))
+        .unwrap();
+    assert_eq!(
+        state.resident.accepted(&mut backend).unwrap(),
+        vec![1; walkers]
+    );
+    assert_eq!(
+        state.resident.snapshot(&mut backend).unwrap().ele,
+        [0, 3, 2, 5].repeat(walkers)
+    );
+    fs::remove_dir_all(input.parent().unwrap()).unwrap();
 }
