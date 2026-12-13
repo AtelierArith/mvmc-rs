@@ -13,5 +13,6 @@ pfapack = { workspace = true }
 num-complex = { workspace = true }
 thiserror = { workspace = true }
 tenferro-tensor = { workspace = true }
+tenferro-linalg = { workspace = true }
 tenferro-cpu = { workspace = true }
 tenferro-runtime = { version = "0.13.0", default-features = false }

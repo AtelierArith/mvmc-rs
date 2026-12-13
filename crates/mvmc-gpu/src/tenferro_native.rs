@@ -17,18 +17,17 @@
 //!    real Pfaffian are bit-identical to pfapack for real planes (complex differs only through
 //!    the division convention).
 //! 2. Pfaffian: sequential product of `A[i, i+1]` times the pivot sign.
-//! 3. Inverse: the unit upper-triangular inverse `(I+N)^-1` by batched back substitution over
-//!    rows (elementwise multiply + `reduce_sum`; the former repeated-squaring expansion was
-//!    unstable for n >= 64, issue #466), the skew-tridiagonal
-//!    solve as row recurrences over `[n, P]` slices, and the pivot permutations as batched
-//!    one-hot permutation matrices applied with `dot_general`. The operation order differs
-//!    from pfapack, so the inverse agrees only to rounding.
+//! 3. Inverse: solve the whole batch of unit upper-triangular systems with tenferro,
+//!    then apply the skew-tridiagonal solve by row recurrences over `[n, P]` slices and
+//!    apply the pivots with batched one-hot permutation matrices and `dot_general`.
+//!    The operation order differs from pfapack, so the inverse agrees only to rounding.
 //!
 //! Zero-pivot planes keep their state frozen (masked `select`) like pfapack's `continue`.
 
 use std::marker::PhantomData;
 
 use tenferro_cpu::CpuEngine;
+use tenferro_linalg::{Diag, LinalgOps, TriangularSolveOptions, Uplo};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
     CompareDir, DType, DotGeneralConfig, Engine, PadConfig, SliceConfig, Tensor, TypedTensor,
@@ -338,46 +337,14 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let m = n - 1;
         // X = (I + N)^-1 for the unit upper-triangular S = A[0..m, 1..n].
         let s = self.sl(a, &[0, 1, 0], &[m, n, p])?;
-        let zm = self.full(&[m, m, p], 0.0)?;
-        let strict = self.mask3(m, m, |i, j| i < j)?;
-        let nn = self.select(&strict, &s, &zm)?;
-        // Back substitution (I + N) X = I, from the last row up: X_i = e_i - sum_{j>i} N_ij X_j.
-        // (The former explicit expansion (I+N)^-1 = prod_j (I + (-N)^(2^j)) is mathematically
-        // exact but numerically unstable: the entries of the powers of the multiplier matrix
-        // grow exponentially with n and the factors cancel, so the residual grew from 3e-14 at
-        // n = 32 to 1e-8 at n = 128 (issue #466). Substitution has the stability of
-        // `dtrtri`/pfapack.)
-        let mut x_rows: Option<Tensor> = None; // rows i+1..m as [k, m, P]
-        let ident_row = |ops: &mut Self, i: usize| -> R<Tensor> {
-            let mut data = vec![T::from_parts(0.0, 0.0); m];
-            data[i] = T::from_parts(1.0, 0.0);
-            let e = T::make_tensor(vec![m], data)?;
-            ops.bc(&e, &[m, p], &[0])
-        };
-        for i in (0..m).rev() {
-            let e_i = ident_row(self, i)?;
-            let row = match &x_rows {
-                None => e_i,
-                Some(sub) => {
-                    let k = m - 1 - i;
-                    let coef = self.sl(&nn, &[i, i + 1, 0], &[i + 1, m, p])?;
-                    let coef = self.rs(&coef, &[k, p])?;
-                    let coef3 = self.bc(&coef, &[k, m, p], &[0, 2])?;
-                    let prod = self.mul(&coef3, sub)?;
-                    let sum = prod.reduce_sum(Some(&[0]), self.s())?; // [m, P]
-                    self.sub(&e_i, &sum)?
-                }
-            };
-            let row3 = self.rs(&row, &[1, m, p])?;
-            x_rows = Some(match x_rows {
-                None => row3,
-                Some(sub) => {
-                    let parts = [&row3, &sub];
-                    Tensor::concatenate(&parts, 0, self.s())?
-                }
-            });
-        }
-        let x = x_rows.expect("m >= 1");
+        // The diagonal of this shifted slice stores the skew-tridiagonal entries,
+        // not the implicit ones in the unit upper factor. Keep the stable solve
+        // from #466 across all planes in a single tenferro call.
+        let eye = self.mask3(m, m, |i, j| i == j)?.cast(s.dtype(), self.s())?;
+        let upper = TriangularSolveOptions::default()
+            .uplo(Uplo::Upper)
+            .diag(Diag::Unit);
+        let x = s.triangular_solve_with(&eye, &upper, self.s())?;
         // M = [X 0; 0 1] with the last column e_{n-1}.
         let mpad = self.pad(&x, &[0, 0, 0], &[1, 1, 0])?;
         let last = self.mask3(n, n, |i, j| i == n - 1 && j == n - 1)?;

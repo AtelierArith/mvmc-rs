@@ -942,7 +942,8 @@ replaces the sequential kernels by whole-batch operations: the pivot search by `
 `compare` + `select` + `reduce_min`, the batch-varying row/column swap by one-hot `select`
 masks and `reduce_sum`, the skew rank-2 update by broadcast elementwise operations with the
 block re-skewed through `transpose` and `select`, the unit upper-triangular inverse by
-batched back substitution over rows (broadcast multiply + `reduce_sum`), the skew-tridiagonal solve by row
+a single batched `triangular_solve_with` using `Uplo::Upper` and `Diag::Unit` (#914),
+the skew-tridiagonal solve by row
 recurrences over `[n, P]` slices, and the pivot permutations by batched one-hot permutation
 matrices applied with `dot_general`.
 
@@ -958,7 +959,28 @@ substitution has the stability of `dtrtri`: n = 128 now gives residual 1e-14..3e
 difference to pfapack 4e-15..2e-14, in both dtypes; the `16 n eps cond` bound is unchanged and
 `native_inverse_is_stable_at_large_n_real_and_complex` also bounds the residual.
 
-Cost: about 100 session operations per elimination step (137 / 568 / 1631 / 2482 operations for
+For #914 we measured complete `Backend::TenferroNative` calls before
+(`0fdaa5c1`) and after switching to the batched triangular solve.
+Use `testkit::random_planes(n, P, 11 + n as u64)` and call
+`pfaffian_inverse_batched` with NQP 1 and batch P. The table shows the
+median of three alternating runs in milliseconds of calling-thread CPU
+time (one warmup and 8, 3 or 1 timed calls for n = 16, 64 or 128,
+respectively). We used Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1,
+`test-fast` and tenferro 0.13.0's serial faer provider on a shared host.
+`MVMC_GPU_NATIVE_OPCOUNT=1` counts calls to the session separately.
+The resident CUDA sampler does not use this reference backend.
+
+| n | P | dtype | operations before → after | ms before → after |
+| --- | --- | --- | --- | --- |
+| 16 | 8 | f64 | 1744 → 1616 | 21.69 → 20.36 |
+| 16 | 8 | c64 | 1834 → 1706 | 24.54 → 23.24 |
+| 64 | 2 | f64 | 7264 → 6704 | 106.08 → 101.98 |
+| 64 | 2 | c64 | 7642 → 7082 | 141.51 → 140.74 |
+| 128 | 2 | f64 | 14624 → 13488 | 431.36 → 424.10 |
+| 128 | 2 | c64 | 15386 → 14250 | 642.20 → 618.30 |
+
+Historical cost before #914 was about 100 session operations per elimination step
+(137 / 568 / 1631 / 2482 operations for
 `n = 2 / 6 / 16 / 24`; `MVMC_GPU_NATIVE_OPCOUNT=1` prints the count); 10 to 15 us per operation
 when the tensors are tiny (`n = 16`, 8 planes: 17 to 21 ms) and about 1 ns per element-operation
 when they are large, so it is 20 to 400x slower than the pfapack loop (rows `-`: not run) and
