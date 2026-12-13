@@ -44,7 +44,9 @@ impl ComplexFszCpu {
         let mut data = model.data.clone();
         mvmc_core::unpack_parameters(&mut data, &complex(parameters)).unwrap();
         let mut state = VmcOptimizationState::zeros(ns, ne, nproj, np, nq, 1, true, true);
-        state.validate_declared_mode(&data).unwrap();
+        if data.backflow.is_none() {
+            state.validate_declared_mode(&data).unwrap();
+        }
         mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
         Self {
             data,
@@ -66,8 +68,11 @@ impl ComplexFszCpu {
 
     /// C CalculateMAll_fsz + CalculateIP_fcmp; the tables remain in `state`.
     pub fn factor(&mut self, cfg: &[i32]) -> Complex64 {
-        let (idx, spn, _, _) = arrays(cfg, self.ns);
+        let (idx, spn, _, num) = arrays(cfg, self.ns);
         let m = &mut self.state.slater_matrix;
+        if self.data.backflow.is_some() {
+            mvmc_core::rebuild_backflow(&self.data, &num, m);
+        }
         mvmc_core::calc_m_all_fsz_complex(
             &idx,
             &spn,
@@ -178,14 +183,28 @@ impl ComplexReference for ComplexFszCpu {
         );
         let mut o = vec![Complex64::new(0., 0.); 2 * (1 + self.np)];
         set_projection_diff(&mut o, &counts, self.nproj);
-        slater_elm_diff_fsz(
-            &mut o[2 * (1 + self.nproj)..],
-            ip,
-            &idx,
-            &spn,
-            &self.data,
-            &self.state,
-        );
+        if self.data.backflow.is_some() {
+            let (pre, orbitals) = o.split_at_mut(2 * (1 + self.data.slater_offset()));
+            mvmc_core::backflow_derivatives(
+                &self.data,
+                &idx,
+                Some(&spn),
+                &num,
+                &self.state.slater_matrix,
+                ip,
+                orbitals,
+                &mut pre[2 * (1 + self.nproj)..],
+            );
+        } else {
+            slater_elm_diff_fsz(
+                &mut o[2 * (1 + self.nproj)..],
+                ip,
+                &idx,
+                &spn,
+                &self.data,
+                &self.state,
+            );
+        }
         Evaluation {
             counts,
             ip,

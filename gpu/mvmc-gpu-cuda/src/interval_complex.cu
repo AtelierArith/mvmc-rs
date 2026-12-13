@@ -103,14 +103,16 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     double exchange_fraction, \
     int fsz, \
     int spin_free, \
-    double flip_fraction
+    double flip_fraction, \
+    const int* bf_data, \
+    const rcx* bf_params
 #define MVMC_COMPLEX_HOP_FORWARD \
     ele, occ, inv, pf, aw, logip, \
     slater, weights, gutz, jast, params, tape, \
     total_hops, hop_off, n, ne, nsite, nqp, \
     ngutz, nproj, hops_done, rebuild, accepts, total_accepts, \
     error, valid, fac, work, exchange_fraction, fsz, \
-    spin_free, flip_fraction
+    spin_free, flip_fraction, bf_data, bf_params
 
 template <bool WarpUpdates>
 __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAMS) {
@@ -139,6 +141,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
   const unsigned int* tape_w = tape + (size_t)w * 5;
   const size_t tape_stride = 5 * (size_t)gridDim.x;
   const int split = fsz ? n : ne;
+  const ResidentBackflow bf{bf_data, bf_params, nsite, fsz != 0};
   __shared__ int s_rank, s_exchange, s_partner, s_from, s_to, s_pfrom, s_pto;
   __shared__ double s_log;
   if (tid == 0) {
@@ -190,10 +193,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
     __syncthreads();
     for (int j = tid; j < n; j += nt) rs[j] = ele_w[j] + (j >= split ? nsite : 0);
     __syncthreads();
-    if (!s_rank || exchange) {
+    if (bf_data || !s_rank || exchange) {
       // Full candidate Pfaffians of every plane (Julia cooperative_overlap!).
       for (int q = 0; q < nqp; ++q) {
-        rc_gather(fac_w, rs, n, -1, -1, slater, q, n2);
+        if (bf_data) bf.gather(fac_w, occ_w, rs, n, -1, -1, q);
+        else rc_gather(fac_w, rs, n, -1, -1, slater, q, n2);
         const rcx p = rc_block_pfaffian(fac_w, n, scratch, scratch + n);
         if (tid == 0) pfnew[q] = p;
       }
@@ -222,13 +226,14 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
               : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj);
       const double logratio = 2.0 * (proj + log_new - log_old);
       const double u = (double)t[4] / 4294967296.0;
-      const int accept = rc_finite(ip_new) && !rc_zero(ip_new) && log(u) < logratio;
+      int accept = rc_finite(ip_new) && !rc_zero(ip_new) && log(u) < logratio;
+      if (bf_data) for (int q = 0; q < nqp; ++q) accept &= rc_finite(pfnew[q]) && !rc_zero(pfnew[q]);
       mvw[5] = accept;
       int singular = 0;
       if (accept && s_rank && !exchange) {
         for (int q = 0; q < nqp; ++q) singular |= !rc_finite(pfnew[q]) || rc_zero(pfnew[q]);
       }
-      mvw[7] = accept && (singular || !s_rank || exchange);
+      mvw[7] = accept && (bf_data || singular || !s_rank || exchange);
       if (accept) {
         s_log = log_new;
       } else {
@@ -245,8 +250,20 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
     __syncthreads();
     if (mvw[5] && mvw[7]) {
       const int all =
-          rc_refactor_walker(inv_w, pf_w, valid_w, rs, slater, n, nqp, n2, fac_w, work_w, scratch);
-      if (tid == 0) {
+          bf_data ? bf.refactor(inv_w, pf_w, pfnew, valid_w, occ_w, rs, n, nqp, fac_w, work_w, scratch)
+                  : rc_refactor_walker(inv_w, pf_w, valid_w, rs, slater, n, nqp, n2, fac_w, work_w, scratch);
+      if (tid == 0 && bf_data && !all) {
+        ele_w[msa] = fsz ? from : ri;
+        occ_w[from] = 1;
+        occ_w[to] = 0;
+        if (exchange) {
+          ele_w[partner] = fsz ? pfrom : rj;
+          occ_w[pfrom] = 1;
+          occ_w[pto] = 0;
+        }
+        atomicCAS(error, 0, RESIDENT_REBUILD);
+        mvw[6] = 2;
+      } else if (tid == 0) {
         rcx ip = rc(0.0, 0.0);
         for (int q = 0; q < nqp; ++q) ip = rc_add(ip, rc_mul(weights[q], pf_w[q]));
         ++accepted;
@@ -312,7 +329,7 @@ extern "C" __global__ void interval_complex_hop_warp(MVMC_COMPLEX_HOP_PARAMS) {
 extern "C" __global__ void interval_complex_factor(
     const int* rebuild, const int* error, const int* ele, const Cx<double>* slater,
     Cx<double>* A, Cx<double>* W, Cx<double>* OUT, Cx<double>* PF, int* ST,
-    int n, int ne, int nsite, int nqp) {
+    int n, int ne, int nsite, int nqp, const int* bf_data, const rcx* bf_params, const int* occ) {
   const int plane = blockIdx.x, w = plane / nqp, q = plane % nqp;
   if (*error || !rebuild[w]) return;
   Cx<double>* a = A + (size_t)plane * n * n;
@@ -321,7 +338,13 @@ extern "C" __global__ void interval_complex_factor(
     const int i = index / n, j = index % n;
     const int ri = e[i] + (i >= ne ? nsite : 0);
     const int rj = e[j] + (j >= ne ? nsite : 0);
-    a[index] = -SLT(slater, q, ri, rj, 2 * nsite);
+    if (bf_data) {
+      const ResidentBackflow bf{bf_data, bf_params, nsite, ne == n};
+      const int* o = occ + (size_t)w * 2 * nsite;
+      const rcx x = j < i ? bf.upper(o, nullptr, n, q, rj, ri)
+                  : j > i ? rc_neg(bf.upper(o, nullptr, n, q, ri, rj)) : rc(0., 0.);
+      a[index] = {x.re, x.im};
+    } else a[index] = -SLT(slater, q, ri, rj, 2 * nsite);
   }
   __syncthreads();
   body_c64(A, W, OUT, PF, ST, n);
@@ -332,7 +355,7 @@ extern "C" __global__ void interval_complex_factor(
 // nonfinite total latches the sticky error and keeps every previous table.
 extern "C" __global__ void interval_complex_commit(
     const int* rebuild, int* error, const int* ST, const rcx* OUT, const rcx* PF,
-    const rcx* weights, rcx* inv, rcx* pf, double* logip, int* aw, int* valid, int n, int nqp) {
+    const rcx* weights, rcx* inv, rcx* pf, double* logip, int* aw, int* valid, int n, int nqp, int backflow) {
   const int w = blockIdx.x;
   if (!rebuild[w]) return;
   __shared__ int good;
@@ -341,6 +364,7 @@ extern "C" __global__ void interval_complex_commit(
     rcx ip = rc(0.0, 0.0);
     for (int q = 0; q < nqp; ++q) ip = rc_add(ip, rc_mul(weights[q], PF[w * nqp + q]));
     good = rc_finite(ip) && !rc_zero(ip);
+    if (backflow) for (int q = 0; q < nqp; ++q) good &= ST[w * nqp + q] == 0;
     log_overlap = log(rc_abs(ip) + 1e-100);
     if (!good) atomicCAS(error, 0, RESIDENT_REBUILD);
   }

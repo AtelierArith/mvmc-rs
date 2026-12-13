@@ -82,7 +82,9 @@ impl Cpu {
     fn from_data(model: &Model, mut data: mvmc_core::ExpertModeData) -> Self {
         let (ns, ne, nq, nproj, np) = (model.ns, model.ne, model.nq, model.nproj, model.np);
         let mut state = VmcOptimizationState::zeros(ns, ne, nproj, np, nq, 1, true, false);
-        state.validate_declared_mode(&data).unwrap();
+        if data.backflow.is_none() {
+            state.validate_declared_mode(&data).unwrap();
+        }
         mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
         Self {
             data,
@@ -105,6 +107,11 @@ impl Cpu {
     /// C CalculateMAll_fcmp + CalculateIP_fcmp; the tables remain in `state`.
     pub fn factor(&mut self, idx: &[i64]) -> Complex64 {
         let m = &mut self.state.slater_matrix;
+        if self.data.backflow.is_some() {
+            let cfg: Vec<_> = idx.iter().map(|&r| r as i32).collect();
+            let (_, _, num) = arrays(&cfg, self.ns, self.ne);
+            mvmc_core::rebuild_backflow(&self.data, &num, m);
+        }
         mvmc_core::calc_m_all_complex(
             idx,
             &m.slater_elm,
@@ -159,13 +166,27 @@ impl Cpu {
         );
         let mut o = vec![Complex64::new(0., 0.); 2 * (1 + self.np)];
         mvmc_core::observables::set_projection_diff(&mut o, &counts, self.nproj);
-        slater_elm_diff(
-            &mut o[2 * (1 + self.nproj)..],
-            ip,
-            &idx,
-            &self.data,
-            &self.state,
-        );
+        if self.data.backflow.is_some() {
+            let (pre, orbitals) = o.split_at_mut(2 * (1 + self.data.slater_offset()));
+            mvmc_core::backflow_derivatives(
+                &self.data,
+                &idx,
+                None,
+                &num,
+                &self.state.slater_matrix,
+                ip,
+                orbitals,
+                &mut pre[2 * (1 + self.nproj)..],
+            );
+        } else {
+            slater_elm_diff(
+                &mut o[2 * (1 + self.nproj)..],
+                ip,
+                &idx,
+                &self.data,
+                &self.state,
+            );
+        }
         Evaluation {
             counts,
             ip,
@@ -439,10 +460,17 @@ pub(crate) fn assert_stage(
             let o = Complex64::new(re[2 * p], im[2 * p]);
             assert_eq!(
                 [re[2 * p + 1], im[2 * p + 1]],
-                [-o.im, o.re],
+                if m.data.backflow.is_some() && p == m.nproj {
+                    [0.0, 0.0]
+                } else {
+                    [-o.im, o.re]
+                },
                 "{name} {stage} walker {w}: column 2p+1 = i O"
             );
-            for (slot, gpu) in [(2 * p, o), (2 * p + 1, Complex64::new(-o.im, o.re))] {
+            for (slot, gpu) in [
+                (2 * p, o),
+                (2 * p + 1, Complex64::new(re[2 * p + 1], im[2 * p + 1])),
+            ] {
                 let d = (gpu - e.derivatives[slot]).norm();
                 assert!(
                     d <= 1e-13 + budget * largest,
@@ -454,7 +482,7 @@ pub(crate) fn assert_stage(
         }
     }
     assert!(
-        imag_energy > 1e-6,
+        m.data.backflow.is_some() || imag_energy > 1e-6,
         "{name} {stage}: complex inputs must give complex local energies ({imag_energy:e})"
     );
     println!(

@@ -6,6 +6,8 @@
 
 #[cfg(test)]
 mod antiperiodic_tests;
+#[cfg(test)]
+mod backflow_tests;
 mod cg;
 #[cfg(test)]
 mod cg_tests;
@@ -56,6 +58,8 @@ pub(crate) const SOURCE: &str = concat!(
     include_str!("resident_rbm.cuh"),
     "\n",
     include_str!("resident_complex.cuh"),
+    "\n",
+    include_str!("resident_backflow.cuh"),
     "\n",
     include_str!("opt/kernels.cu"),
     "\n",
@@ -193,7 +197,7 @@ pub fn run_gpu_para_opt_from_namelist(
     path: impl AsRef<Path>,
     config: OptConfig,
 ) -> Result<OptResult, String> {
-    run_gpu_para_opt(mvmc_core::ExpertInput::parse(path, true)?, config)
+    run_gpu_para_opt(mvmc_core::ExpertInput::parse_namelist(path)?, config)
 }
 
 /// Optimize an already parsed input without rereading the CLI definitions.
@@ -211,7 +215,7 @@ pub fn run_gpu_para_opt(
 }
 
 struct Buffers {
-    parameters: DeviceBuffer,
+    parameters: std::sync::Arc<DeviceBuffer>,
     flags: DeviceBuffer,
     pa: DeviceBuffer,
     pb: DeviceBuffer,
@@ -425,7 +429,11 @@ impl State {
             return Err("GPU sampler shared-memory capacity exceeded".into());
         }
         let placeholder: Vec<i32> = (0..w * n).map(|a| (a % model.ne) as i32).collect();
-        let slater = vec![0.; model.nq * 4 * model.ns * model.ns * lanes];
+        let slater = if model.backflow.is_empty() {
+            vec![0.; model.nq * 4 * model.ns * model.ns * lanes]
+        } else {
+            Vec::new()
+        };
         let projection = model.projection();
         let host = IntervalHost {
             ele: &placeholder,
@@ -479,7 +487,7 @@ impl State {
                 0
             };
             Ok(Buffers {
-                parameters: upload(exec, &model.parameters)?,
+                parameters: std::sync::Arc::new(upload(exec, &model.parameters)?),
                 flags: upload(exec, &model.flags)?,
                 pa: upload(exec, &model.pa)?,
                 pb: upload(exec, &model.pb)?,
@@ -532,6 +540,13 @@ impl State {
             })
         })
         .map_err(|e| e.to_string())?;
+        if !model.backflow.is_empty() {
+            let table = with_raw_exec(backend, "mvmc.opt.backflow", |exec| {
+                upload(exec, &model.backflow)
+            })
+            .map_err(|e| e.to_string())?;
+            resident.backflow = Some((table, buffers.parameters.clone()));
+        }
         Ok(Self {
             model,
             resident,
@@ -543,6 +558,9 @@ impl State {
     }
 
     fn slater(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
+        if self.resident.backflow.is_some() {
+            return Ok(());
+        }
         let b = &self.buffers;
         let m = &self.model;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
@@ -725,6 +743,25 @@ impl State {
                     )?;
                     self.counts(exec, &module)?;
                     self.rbm_theta(exec, &module)?;
+                    let mut factor_args = vec![
+                        p(&s.rebuild)?,
+                        p(&self.resident.error)?,
+                        p(&s.ele)?,
+                        p(&s.slater)?,
+                        p(&s.planes)?,
+                        p(&s.pfinv_w)?,
+                        p(&s.pfinv_out)?,
+                        p(&s.pfinv_pf)?,
+                        p(&s.pfinv_st)?,
+                        i(g.n),
+                        i(m.split()),
+                        i(m.ns),
+                        i(m.nq),
+                    ];
+                    if m.complex {
+                        factor_args.extend(self.resident.backflow_args(exec)?);
+                        factor_args.push(p(&s.occ)?);
+                    }
                     exec.launch(
                         interval.function(if m.complex {
                             "interval_complex_factor"
@@ -734,21 +771,7 @@ impl State {
                         ((w * m.nq) as u32, 1, 1),
                         nt,
                         shared,
-                        &[
-                            p(&s.rebuild)?,
-                            p(&self.resident.error)?,
-                            p(&s.ele)?,
-                            p(&s.slater)?,
-                            p(&s.planes)?,
-                            p(&s.pfinv_w)?,
-                            p(&s.pfinv_out)?,
-                            p(&s.pfinv_pf)?,
-                            p(&s.pfinv_st)?,
-                            i(g.n),
-                            i(m.split()),
-                            i(m.ns),
-                            i(m.nq),
-                        ],
+                        &factor_args,
                     )?;
                     exec.launch(
                         module.function(if m.complex {
@@ -875,6 +898,8 @@ impl State {
                         i(s.geom.walkers),
                         p(&self.resident.error)?,
                         Arg::I(i32::from(m.fsz)),
+                        self.resident.backflow_args(exec)?[0],
+                        self.resident.backflow_args(exec)?[1],
                     ],
                 )
             };
@@ -935,6 +960,9 @@ impl State {
         let s = &self.resident.sampler;
         let w = s.geom.walkers;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        if self.resident.backflow.is_some() {
+            return self.energy_fallback(exec, module, values, operators, terms);
+        }
         if m.complex {
             // SAFETY: `values` holds walkers*terms complex slots; the complex
             // tables were allocated with two FP64 lanes.
@@ -1141,6 +1169,11 @@ impl State {
                     i(w),
                     p(&self.resident.error)?,
                     p(&self.resident.valid)?,
+                    self.resident.backflow_args(exec)?[0],
+                    self.resident.backflow_args(exec)?[1],
+                    p(&s.ele)?,
+                    p(&s.occ)?,
+                    Arg::I(i32::from(m.fsz)),
                 ],
             )?;
             let terms = m.energies.len() / 2;
@@ -1310,6 +1343,7 @@ impl State {
                         i(m.nproj),
                         Arg::I(i32::from(m.shift)),
                         p(&self.resident.error)?,
+                        i(m.data.slater_offset()),
                     ],
                 )?;
             } else {

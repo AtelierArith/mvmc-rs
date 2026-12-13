@@ -11,6 +11,7 @@
 
 pub mod average;
 mod backflow;
+pub use backflow::{derivatives as backflow_derivatives, rebuild as rebuild_backflow};
 pub mod batched_pfaffian;
 mod c_complex;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

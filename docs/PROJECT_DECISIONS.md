@@ -11,6 +11,11 @@ Add new decisions here, not in private notes.
 
 ## C 1.5.0 Expert features (2026-12-12)
 
+Resident CUDA BackFlow follows the C 1.5.0 pairing and derivative definitions
+and the existing resident GPU proposal and XORWOW draw contract. Real BackFlow
+uses the same complex-valued dense device kernels with fixed imaginary slots.
+See the [CPU and CUDA coverage](BACKFLOW.md#cpu-and-resident-cuda-coverage).
+
 For #805, #806 and #807, use [mVMC v1.5.0](https://github.com/issp-center-dev/mVMC/tree/fbe4d1daeb152874e498d52a53259f3c6c0b290c)
 as the numerical and input reference for BackFlow, N-body operators and
 BackFlow first-step Lanczos. This includes the three-column BackFlow

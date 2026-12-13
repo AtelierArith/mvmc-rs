@@ -89,10 +89,59 @@ spin-conserving terms. The occupied matrix now includes same-spin pairs.
 Rust evaluates its skew Pfaffian and uses complex LU for the inverse.
 The [general-orbital cases](../tests/fixtures/backflow_fsz_809/README.md)
 cover both spin choices, both scalar types and a full SR update.
-General BackFlow allows a single active OptTrans component outside Lanczos. RBM and resident CUDA execution remain unsupported.
+General BackFlow allows a single active OptTrans component outside Lanczos on
+the CPU. RBM remains unsupported.
 
 See the [input manual](manual/07-input-files.md), [output manual](manual/09-output-files.md)
 and [C reference generation instructions](../tests/fixtures/backflow_805/README.md).
+
+## CPU and resident CUDA coverage
+
+| C 1.5.0 feature | CPU and MPI | Resident CUDA |
+| --- | --- | --- |
+| BackFlow optimization and PhysCal | Real and complex, normal and general orbitals | Real and complex, both orbital families, `NSPGaussLeg=1`, Gutzwiller and Jastrow, periodic and antiperiodic translations. Direct SR for Opt. |
+| BackFlow with active OptTrans, DH2/DH4 or `reweight=1` | See the orbital and reweight restrictions above | Rejected |
+| N-body interactions and Green functions | Normal and general orbitals | Rejected ([#821](https://github.com/AtelierArith/mvmc-rs/issues/821)) |
+| Grand-canonical sampling and anomalous terms | Even-particle paths, including complex general and anti-parallel orbitals | Rejected ([#822](https://github.com/AtelierArith/mvmc-rs/issues/822)) |
+| Projected paths 4–6 and `InUpdateWeight` | Supported under the corresponding C input restrictions | Rejected ([#823](https://github.com/AtelierArith/mvmc-rs/issues/823)) |
+| First-step Lanczos, stabilized Power-Lanczos and separate operators | See the supported PhysCal paths below | Rejected ([#747](https://github.com/AtelierArith/mvmc-rs/issues/747), [#824](https://github.com/AtelierArith/mvmc-rs/issues/824)) |
+
+A BackFlow move can change the pairing of particles that stay in place.
+Resident CUDA assembles a full occupied block for each proposal and virtual
+move. It uses the existing complex factors, refactors accepted configurations
+on device and keeps imaginary optimization slots fixed for real inputs.
+Sampling reuses the resident five-word XORWOW tape and its log-space
+acceptance test. Tests compare its physics with the C-order CPU implementation
+using supplied tapes and the C 1.5.0 BackFlow cases.
+The antiperiodic BackFlow fixture covers the signed bond and translation
+maps together for four translated sectors. The wider resident translation
+sign audit is tracked in [#730](https://github.com/AtelierArith/mvmc-rs/issues/730).
+
+Run the device tests on a CUDA host with
+
+```sh
+cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked \
+  --lib --run-ignored all --test-threads 1 --success-output final \
+  -E 'test(resident_backflow_)'
+```
+
+On `witch` (GeForce RTX 3060, CUDA 12.9.1, driver 580.196.07),
+the four-site inputs used 64 walkers, 32 warm-up proposals and 16
+proposals per update or window. Timings are from one first and one
+same-process repeat per workload.
+
+| Workload | First | Repeat | H2D calls / bytes | D2H calls / bytes | Explicit synchronizations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Complex normal Opt, 20 updates | 1.171 s | 64 ms | 21 / 6,976 | 4 / 584 | 12 |
+| Complex antiperiodic PhysCal, 20 windows | 380 ms | 193 ms | 22 / 9,032 | 3 / 4,536 | 12 |
+| Resident PhysCal measurement loop alone | — | 191 ms | 0 / 0 | 0 / 0 | 1 |
+
+The PhysCal run's principal buffers total 345,868 bytes on the device,
+including the walker configurations, occupancies, Pfaffians, inverses, tape,
+factorization scratch, BackFlow metadata and operator/reduction buffers.
+The driver reported no additional reserved memory for the measurement run
+after a prior run on the same device. The transfer counters track the
+explicit `RawExec` operations.
 
 ## Additional 1.5.0 inputs
 

@@ -95,7 +95,8 @@ extern "C" __global__ void opt_overlaps_c(rcx* overlaps, const rcx* pf, const rc
 extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const int* lookup,
     const int* columns, const int* xyz, const double* coeff, const rcx* inv, const rcx* pf,
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
-    int batch, int* error, const int* valid) {
+    int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
+    const int* cfg, const int* occ, int fsz) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
@@ -113,7 +114,23 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     return;
   }
   rcx sum = rc(0.0, 0.0);
-  for (int k = columns[p] + lane; k < columns[p + 1]; k += 32) {
+  if (bf_data) {
+    const ResidentBackflow bf{bf_data, bf_params, ns, fsz != 0};
+    const int* e = cfg + (size_t)w * n;
+    const int* o = occ + (size_t)w * 2 * ns;
+    const int split = fsz ? n : ne;
+    for (int q = 0; q < nq; ++q) {
+      for (int k = lane; k < n * n; k += 32) {
+        int i = k % n, j = k / n;
+        if (i >= j) continue;
+        rcx d = bf.upper(o, nullptr, n, q, e[i] + (i >= split ? ns : 0),
+                        e[j] + (j >= split ? ns : 0), p);
+        rcx stored = inv[((size_t)w * nq + q) * n * n + k];
+        rcx cofactor = valid[w * nq + q] ? rc_mul(pf[w * nq + q], stored) : stored;
+        sum = rc_add(sum, rc_mul(rc_mul(weights[q], cofactor), d));
+      }
+    }
+  } else for (int k = columns[p] + lane; k < columns[p + 1]; k += 32) {
     size_t coordinate = (size_t)3 * k;
     int i = lookup[w * 2 * ns + xyz[coordinate + 1]], j = lookup[w * 2 * ns + xyz[coordinate]],
         q = xyz[coordinate + 2];
@@ -125,11 +142,11 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
   }
   sum = rc_warp_sum(sum);
   if (!lane) {
-    const rcx o = rc_div(rc_neg(sum), overlaps[w]);
+    const rcx o = rc_div(bf_data ? sum : rc_neg(sum), overlaps[w]);
     re[0] = o.re;
     im[0] = o.im;
-    re[1] = -o.im;
-    im[1] = o.re;
+    re[1] = bf_data && p == bf_data[0] ? 0.0 : -o.im;
+    im[1] = bf_data && p == bf_data[0] ? 0.0 : o.re;
     if (!rc_finite(o)) atomicCAS(error, 0, RESIDENT_DERIVATIVES);
   }
 }
@@ -204,9 +221,10 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
 extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, const int* cfg,
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const int* valid, rcx* fac,
-    int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz) {
+    int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz,
+    const int* bf_data, const rcx* bf_params) {
   int w = blockIdx.x, tid = threadIdx.x, n = 2 * ne, n2 = 2 * ns, split = fsz ? n : ne;
-  if (w >= batch || *error || opt_all_valid(valid, w, nq)) return;
+  if (w >= batch || *error || (!bf_data && opt_all_valid(valid, w, nq))) return;
   extern __shared__ char fallback_mem[];
   int* rs = reinterpret_cast<int*>(fallback_mem);
   rcx* vec = reinterpret_cast<rcx*>(rs + ((n + 1) & ~1));
@@ -214,6 +232,7 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
   __shared__ double s_delta;
   __shared__ rcx s_ip;
   rcx* A = fac + (size_t)w * nq * n * n;
+  const ResidentBackflow bf{bf_data, bf_params, ns, fsz != 0};
   const int* map = lookup + w * n2;
   const int* e = cfg + w * n;
   for (int t = 0; t < terms; ++t) {
@@ -244,7 +263,8 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
       rs[i] = opt_site(e, i, s_a, s_k, s_da, s_dk) + (i >= split ? ns : 0);
     __syncthreads();
     for (int q = 0; q < nq; ++q) {
-      rc_gather(A, rs, n, -1, -1, slater, q, n2);
+      if (bf_data) bf.gather(A, nullptr, rs, n, -1, -1, q);
+      else rc_gather(A, rs, n, -1, -1, slater, q, n2);
       const rcx p = rc_block_pfaffian(A, n, vec, vec + n);
       if (!tid) s_ip = rc_add(s_ip, rc_mul(weights[q], p));
     }
@@ -293,7 +313,7 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
 // Jastrow part from the real parts; Slater is scaled by D_AmpMax / max|z|
 // (cabs). The real projection parts refresh the sampler copy.
 extern "C" __global__ void opt_gauge_c(double* params, double* projection, int np, int ng,
-    int nj, int nproj, int shift, const int* error) {
+    int nj, int nproj, int shift, const int* error, int slater_offset) {
   if (threadIdx.x || blockIdx.x || *error) return;
   const int gj = ng + nj;
   if (shift) {
@@ -303,13 +323,13 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
     for (int p = 0; p < gj; ++p) params[2 * p] = __dsub_rn(params[2 * p], average);
   }
   double largest = 0;
-  for (int p = nproj; p < np; ++p) {
+  for (int p = slater_offset; p < np; ++p) {
     const double a = hypot(params[2 * p], params[2 * p + 1]);
     if (a > largest) largest = a;
   }
   if (largest > 0) {
     const double ratio = 4.0 / largest;
-    for (int p = nproj; p < np; ++p) {
+    for (int p = slater_offset; p < np; ++p) {
       params[2 * p] = __dmul_rn(params[2 * p], ratio);
       params[2 * p + 1] = __dmul_rn(params[2 * p + 1], ratio);
     }

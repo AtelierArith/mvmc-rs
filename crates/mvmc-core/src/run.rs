@@ -388,6 +388,11 @@ pub struct ExpertInput {
 }
 
 impl ExpertInput {
+    /// Read the definitions with OptTrans enabled when the namelist declares it.
+    pub fn parse_namelist(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::parse_selection(path.as_ref(), None)
+    }
+
     /// Read the definitions once, retaining the base path for later parameter loads.
     pub fn parse(path: impl AsRef<Path>, enable_opt_trans: bool) -> Result<Self, String> {
         Self::parse_selection(path.as_ref(), Some(enable_opt_trans))

@@ -279,7 +279,9 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 
 ### Behaviour of the C program that Rust does not provide
 
-BackFlow with `NLanczosMode=2` or the resident GPU backend is unsupported.
+BackFlow with `NLanczosMode=2` is unsupported. Resident CUDA supports
+ordinary BackFlow optimization and PhysCal under the
+[CPU and CUDA coverage limits](../BACKFLOW.md#cpu-and-resident-cuda-coverage).
 
 The C-source rationale for rejecting `SpinJastrow` and grouped CG is in the [CPU restriction audit](../reference/c-to-julia/verification/issue-577-cpu-restrictions.md).
 

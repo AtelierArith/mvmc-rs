@@ -109,6 +109,7 @@ impl std::error::Error for ResidentFailure {}
 /// Use [`crate::opt`] for the complete resident observable/SR pipeline.
 pub struct ResidentInterval {
     pub(crate) sampler: IntervalSampler,
+    pub(crate) backflow: Option<(DeviceBuffer, std::sync::Arc<DeviceBuffer>)>,
     pub(crate) rng: DeviceRng,
     pub(crate) error: DeviceBuffer,
     total_accepts: DeviceBuffer,
@@ -251,6 +252,7 @@ impl ResidentInterval {
                 dh: None,
                 dh_tables: (0, 0),
                 rbm: None,
+                backflow: None,
                 fsz: false,
                 spin_free: false,
                 flip_fraction: 0.0,
@@ -567,8 +569,18 @@ impl ResidentInterval {
         Ok(())
     }
 
-    /// The complex counterpart of the hop/rebuild rounds of `enqueue_hops`
-    /// (`interval_complex.cu`). Same bounded schedule and completion guard.
+    /// Immutable BackFlow metadata and the live optimizer parameter buffer.
+    pub(crate) fn backflow_args(
+        &self,
+        exec: &RawExec<'_, '_>,
+    ) -> tenferro_tensor::Result<[Arg; 2]> {
+        self.backflow
+            .as_ref()
+            .map_or(Ok([Arg::P(0); 2]), |(tables, params)| {
+                Ok([Arg::P(exec.ptr(tables)?), Arg::P(exec.ptr(params)?)])
+            })
+    }
+
     fn enqueue_complex_hops(
         &self,
         exec: &RawExec<'_, '_>,
@@ -580,12 +592,14 @@ impl ResidentInterval {
         let g = s.geom;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
+        let [bf_data, bf_params] = self.backflow_args(exec)?;
+        let backflow = self.backflow.is_some();
         // SAFETY: as enqueue_hops; the complex tables were allocated with two
         // FP64 lanes, and complex_shared_bytes was checked at setup.
         unsafe {
             exec.zero_bytes(exec.ptr(&s.hop_off)?, g.walkers * 4)?;
             exec.zero_bytes(exec.ptr(&self.total_accepts)?, g.walkers * 4)?;
-            for _ in 0..rounds {
+            for _ in 0..if backflow { 1 } else { rounds } {
                 exec.launch(
                     module.function(if complex_warp_updates(g) {
                         "interval_complex_hop_warp"
@@ -628,9 +642,13 @@ impl ResidentInterval {
                         Arg::I(i32::from(self.fsz)),
                         Arg::I(i32::from(self.spin_free)),
                         Arg::D(self.flip_fraction),
+                        bf_data,
+                        bf_params,
                     ],
                 )?;
-                self.enqueue_rebuild(exec, module)?;
+                if !backflow {
+                    self.enqueue_rebuild(exec, module)?;
+                }
             }
             exec.launch(
                 module.function("interval_resident_complete")?,
@@ -655,6 +673,7 @@ impl ResidentInterval {
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         let (nt, shared) = crate::pfaffian::launch_geometry(g.n, 8, 2);
+        let [bf_data, bf_params] = self.backflow_args(exec)?;
         // SAFETY: all buffers are sized for walkers*nqp complex planes.
         unsafe {
             exec.launch(
@@ -676,6 +695,9 @@ impl ResidentInterval {
                     i(self.split()),
                     i(g.nsite),
                     i(g.nqp),
+                    bf_data,
+                    bf_params,
+                    p(&s.occ)?,
                 ],
             )?;
             exec.launch(
@@ -697,6 +719,7 @@ impl ResidentInterval {
                     p(&self.valid)?,
                     i(g.n),
                     i(g.nqp),
+                    Arg::I(i32::from(self.backflow.is_some())),
                 ],
             )?;
         }

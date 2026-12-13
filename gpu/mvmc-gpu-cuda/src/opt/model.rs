@@ -35,6 +35,7 @@ pub(super) struct Model {
     pub nneuron: usize,
     /// Device RBM index tables (`resident_rbm.cuh`); empty without RBM.
     pub rbm: Vec<i32>,
+    pub backflow: Vec<i32>,
     /// OptTrans sectors (C `NOptTrans`), the last parameter block (#674).
     pub nopt: usize,
     /// Fixed QP weights (C `QPFixWeight`, `NSPGaussLeg*NMPTrans`); empty
@@ -195,7 +196,7 @@ impl Model {
 
     #[cfg(test)]
     pub fn prepare(path: &Path, config: &OptConfig) -> Result<Self, String> {
-        Self::prepare_input(ExpertInput::parse(path, true)?, config, false, None)
+        Self::prepare_input(ExpertInput::parse_namelist(path)?, config, false, None)
     }
 
     pub fn prepare_physcal(
@@ -203,7 +204,7 @@ impl Model {
         config: &OptConfig,
         opt_para: Option<&Path>,
     ) -> Result<Self, String> {
-        Self::prepare_input(ExpertInput::parse(path, true)?, config, true, opt_para)
+        Self::prepare_input(ExpertInput::parse_namelist(path)?, config, true, opt_para)
     }
 
     pub(super) fn prepare_input(
@@ -258,7 +259,10 @@ impl Model {
                 return Err("resident GPU FSZ Opt requires direct SR (NSRCG=0)".into());
             }
         }
-        if !physcal && m.nsrcg != 0 && mvmc_core::get_all_complex_flag(&data)? {
+        if !physcal
+            && m.nsrcg != 0
+            && (data.backflow.is_some() || mvmc_core::get_all_complex_flag(&data)?)
+        {
             return Err("resident GPU complex Opt requires direct SR (NSRCG=0)".into());
         }
         // The resident CG ports the C 1.4.0 real SR-CG: plain and DiagScale CG
@@ -312,9 +316,7 @@ impl Model {
         if data.modpara.grand_canonical {
             return Err("resident GPU does not support grand canonical sampling".into());
         }
-        if data.backflow.is_some() {
-            return Err("resident GPU does not support BackFlow".into());
-        }
+
         let (ns, ne) = (data.modpara.nsite as usize, data.modpara.nelec as usize);
         if ne == 0 || ne > ns || 2 * ne > crate::pfaffian::MAX_N {
             return Err("unsupported electron geometry".into());
@@ -352,12 +354,16 @@ impl Model {
         if nlocal > 2 * ne || 2 * ne > 2 * ns - nlocal {
             return Err("infeasible local-spin filling".into());
         }
-        let complex = mvmc_core::get_all_complex_flag(&data)?;
+        let input_complex = mvmc_core::get_all_complex_flag(&data)?;
+        let complex = input_complex || data.backflow.is_some();
         // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
         // (complex FSZ follows the complex-mode families below). C FSZ has no
         // RBM (vmccal_fsz.c); DH2/DH4 and OptTrans have no resident FSZ
         // kernels. Checked before the parameter values.
         let layout = data.projection_layout();
+        if data.backflow.is_some() && layout.n_dh2 + layout.n_dh4 > 0 {
+            return Err("resident BackFlow does not support DH2/DH4 projections".into());
+        }
         if fsz
             && (data.has_rbm_terms()
                 || data.count_rbm_parameters() > 0
@@ -371,7 +377,7 @@ impl Model {
             );
         }
         let packed = mvmc_core::pack_parameters(&data).map_err(|e| e.to_string())?;
-        if complex {
+        if input_complex {
             if packed
                 .iter()
                 .any(|p| !p.re.is_finite() || !p.im.is_finite())
@@ -416,11 +422,29 @@ impl Model {
             return Err("resident GPU OptTrans requires one weight per NQPOptTrans sector".into());
         }
         let FlagContract {
-            flags,
+            mut flags,
             shift,
             shift_dh2,
             shift_dh4,
         } = flag_contract(&data.optimization_flags, np, complex, ng, nj, n2, n4);
+        if complex && !input_complex {
+            flags
+                .iter_mut()
+                .skip(1)
+                .step_by(2)
+                .for_each(|flag| *flag = 0);
+        }
+        if let Some(bf) = &data.backflow {
+            if data.modpara.nsp_gauss_leg != 1
+                || data.modpara.reweight != 0
+                || bf.ranges.len() != ns
+            {
+                return Err(
+                    "resident BackFlow requires one spin-quadrature point and reweight=0".into(),
+                );
+            }
+            flags[2 * (nproj + nrbm) + 1] = 0;
+        }
         let mut dh = Vec::with_capacity((2 * n2 + 4 * n4) * ns);
         let site = |r: i64| {
             i32::try_from(r)
@@ -487,7 +511,7 @@ impl Model {
             weights
                 .qp_full_weight
                 .iter()
-                .flat_map(|x| [x.re, x.im])
+                .flat_map(|x| [x.re, if input_complex { x.im } else { 0. }])
                 .collect()
         } else {
             weights
@@ -554,7 +578,10 @@ impl Model {
                         if a < 0 || b < 0 || a as usize >= slater_end || b as usize >= slater_end {
                             return Err("invalid general orbital mapping".into());
                         }
-                        let (a, b) = (nproj + nrbm + a as usize, nproj + nrbm + b as usize);
+                        let (a, b) = (
+                            data.slater_offset() + a as usize,
+                            data.slater_offset() + b as usize,
+                        );
                         if a >= slater_end || b >= slater_end {
                             return Err("orbital parameter outside declared layout".into());
                         }
@@ -577,8 +604,8 @@ impl Model {
                         return Err("invalid orbital/translation mapping".into());
                     }
                     // C setmemory.c: Slater = Para + NProj + NRBM.
-                    let a = nproj + nrbm + oi[i][j] as usize;
-                    let b = nproj + nrbm + oi[j][i] as usize;
+                    let a = data.slater_offset() + oi[i][j] as usize;
+                    let b = data.slater_offset() + oi[j][i] as usize;
                     if a >= slater_end || b >= slater_end {
                         return Err("orbital parameter outside declared layout".into());
                     }
@@ -600,7 +627,8 @@ impl Model {
         };
         // FSZ: dS[q][rsi][rsj]/dF_k from the same tables (C SlaterElmDiff_fsz).
         let width = 2 * ns;
-        for k in 0..if derivatives && fsz {
+        let static_derivatives = derivatives && data.backflow.is_none();
+        for k in 0..if static_derivatives && fsz {
             nq * width * width
         } else {
             0
@@ -615,7 +643,7 @@ impl Model {
                 sparse[b].push((row as i32, col as i32, q as i32, -(sb[k] as f64)));
             }
         }
-        for q in 0..if derivatives && !fsz { nq } else { 0 } {
+        for q in 0..if static_derivatives && !fsz { nq } else { 0 } {
             for rs in 0..2 {
                 for ri in 0..ns {
                     for colspin in 0..2 {
@@ -758,6 +786,33 @@ impl Model {
                 coefficient(t.value)?,
             )?;
         }
+        let mut backflow = Vec::new();
+        if let Some(bf) = &data.backflow {
+            let mut offset = 0;
+            backflow.extend([
+                i32::try_from(nproj + nrbm).map_err(|_| "BackFlow parameter offset")?,
+                i32::try_from(bf.n_range_idx).map_err(|_| "BackFlow range width")?,
+            ]);
+            for row in &bf.ranges {
+                backflow.push(i32::try_from(offset).map_err(|_| "BackFlow bond offset")?);
+                offset += row.len();
+            }
+            backflow.push(i32::try_from(offset).map_err(|_| "BackFlow bond offset")?);
+            for bond in bf.ranges.iter().flatten() {
+                backflow.extend([
+                    i32::try_from(bond.site).map_err(|_| "BackFlow bond site")?,
+                    i32::try_from(bond.shell).map_err(|_| "BackFlow bond shell")?,
+                    i32::try_from(bond.phase).map_err(|_| "BackFlow bond phase")?,
+                ]);
+            }
+            for (p, sign) in pa.iter().zip(&sa) {
+                backflow.extend([*p, *sign]);
+            }
+            pa.clear();
+            pb.clear();
+            sa.clear();
+            sb.clear();
+        }
         Ok(Self {
             data,
             seed,
@@ -779,6 +834,7 @@ impl Model {
             nrbm,
             nneuron,
             rbm,
+            backflow,
             nopt,
             fix,
             gutz,
