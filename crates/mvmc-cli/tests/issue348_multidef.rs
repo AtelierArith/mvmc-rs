@@ -111,7 +111,12 @@ fn assert_outputs_close(actual: &Path, expected: &Path, tolerance: f64, context:
 }
 
 fn c_message(name: &str) -> String {
-    fs::read_to_string(fixture(&format!("c_messages/{name}")))
+    let folder = if name.ends_with("_stderr.txt") {
+        "c_messages"
+    } else {
+        "c_messages_150"
+    };
+    fs::read_to_string(fixture(&format!("{folder}/{name}")))
         .unwrap()
         .trim_end()
         .to_owned()
@@ -193,7 +198,9 @@ fn m_option_is_cancelled_by_a_later_e_or_s_as_in_c() {
 
 #[test]
 fn error_messages_and_statuses_equal_native_c() {
+    let long = "a".repeat(256);
     for (name, list, args) in [
+        ("too_long", Some(long.as_str()), ["-m", "1"]),
         // C: size < N is an error before any file is read.
         ("size_lt_n", Some("a\nb\n"), ["-m", "2"]),
         ("missing_list", None, ["-m", "1"]),
@@ -226,7 +233,7 @@ fn error_messages_and_statuses_equal_native_c() {
 }
 
 #[test]
-fn nonpositive_n_is_rejected_where_c_divides_by_zero() {
+fn nonpositive_n_is_rejected_before_the_communicator_split() {
     let dir = TestDir::new("nonpositive");
     setup(&dir.0);
     for n in ["0", "-1"] {
@@ -238,7 +245,7 @@ fn nonpositive_n_is_rejected_where_c_divides_by_zero() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             first_stderr_line(&output),
-            "error: -m: N should be a positive integer."
+            c_message("size_lt_n.first_stderr_line")
         );
     }
 }
@@ -392,5 +399,5 @@ fn bad_group_directory_and_small_world_fail_collectively() {
         1,
         "{stderr}"
     );
-    assert!(stderr.contains("error: -m: N should be smaller than MPI size."));
+    assert!(stderr.contains("error: -m: N must be between 1 and MPI size (2)."));
 }
