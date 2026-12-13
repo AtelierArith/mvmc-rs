@@ -171,7 +171,11 @@ fn resident_projected_path4_repeats_without_window_transfers() {
             start_total.elapsed(), raw_exec_counters() - before,
             free_before as i64 - free_resident as i64, 64 * 8 * (4 * 4 + 5) * 4);
         let samples = state.resident.snapshot(&mut backend).unwrap().ele;
-        assert!(samples.chunks_exact(2).all(|pair| pair[0] != pair[1]));
+        assert!(samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| pair[0] != pair[1]));
         (
             samples,
             observed.energy,

@@ -496,7 +496,9 @@ impl Measurement {
             let mean_len = self.operators.rows() * lanes;
             let (ordinary, twist) = output.split_at_mut(self.twist_offset);
             let twist = twist
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| Complex64::new(pair[0], pair[1]) / state.steps as f64)
                 .collect();
             let (means, windows) = ordinary.split_at_mut(mean_len);
