@@ -81,6 +81,30 @@ fn resident_scope_accepts_real_normal_baseline() {
 }
 
 #[test]
+fn resident_scope_rejects_invalid_translations_before_cuda() {
+    for value in [
+        "NMPTrans -1.5",
+        "NMPTrans 1.0",
+        "NMPTrans 1 #tail",
+        "NMPTrans 1e0",
+        "NMPTrans -2147483648",
+        "NMPTrans 2147483648",
+        "NMPTrans -3",
+        "NMPTrans 3",
+    ] {
+        let input = edited("bad-trans", &[("modpara.def", "NMPTrans       -1", value)]);
+        for result in [
+            Model::prepare(&input, &cfg()),
+            Model::prepare_physcal(&input, &cfg(), None),
+        ] {
+            let error = result.err().expect("invalid NMPTrans accepted");
+            assert!(error.contains("NMPTrans"), "{value}: {error}");
+        }
+        fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
 fn resident_scope_rejects_unsupported_families_before_cuda() {
     let edits: &[(&str, &[Edit])] = &[
         (

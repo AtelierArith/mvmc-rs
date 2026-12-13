@@ -88,7 +88,8 @@ fn observe(f: impl FnOnce(&dyn CgObserver)) {
 }
 
 /// Apply the C 1.4.0 sampled SR-CG step (`StochasticOptCG`), writing the
-/// `zqp_SRinfo.dat` row before the update.
+/// `SRinfo.dat` row before the update. Empty active sets use C 1.5.0's
+/// successful no-update diagnostics.
 ///
 /// Returns 0 after a finite update and 1 when the increment is not finite with
 /// `NSRCGAbortOnFail = 0` (the update is skipped, as in C). A failed CG solve
@@ -204,6 +205,16 @@ pub fn stochastic_opt_cg_with_reducer<R: Reducer + ?Sized>(
     files: Option<&mut RunFiles>,
     reducer: &R,
 ) -> io::Result<i32> {
+    stochastic_opt_cg_step(data, state, files, reducer, &mut false)
+}
+
+pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
+    data: &mut ExpertModeData,
+    state: &VmcOptimizationState,
+    files: Option<&mut RunFiles>,
+    reducer: &R,
+    warned_no_active: &mut bool,
+) -> io::Result<i32> {
     let n_proj = data.projection_layout().n_proj;
     let n_para = data.count_variational_parameters();
     let complex = crate::run::get_all_complex_flag(data).map_err(io::Error::other)?;
@@ -275,10 +286,30 @@ pub fn stochastic_opt_cg_with_reducer<R: Reducer + ?Sized>(
             mapping.push(pi);
         }
     }
-    // With nSmat = 0, C 1.4.0 runs the solver anyway, returns -(0+1), aborts by
-    // default and reads r[0] out of bounds for zqp_SRinfo.dat. An empty active
-    // set is an exact no-op here, as before (#682).
+    // C 1.5.0 skips the collective solver when every component is fixed or cut.
+    let sr_info = SrInfoRow {
+        n_para: n_para as i64,
+        n_smat: mapping.len() as i64,
+        opt_num: opt_cut,
+        cut_num: diag_cut,
+        s_diag_max: maximum,
+        s_diag_min: minimum,
+        r_max: 0.0,
+        i_max: -1,
+        cg_info: Some(0),
+    };
     if mapping.is_empty() {
+        if root && !*warned_no_active {
+            eprintln!(
+                "warning: SR-CG has no active variational parameter ({opt_cut} of {full} \
+                 parameter slots fixed by OptFlag, {diag_cut} removed by DSROptRedCut); \
+                 the parameter update is skipped."
+            );
+            *warned_no_active = true;
+        }
+        if let Some(files) = files {
+            files.write_sr_info(&sr_info)?;
+        }
         return Ok(0);
     }
     let samples = data.modpara.nvmc_sample.max(0) as usize;
@@ -445,17 +476,11 @@ pub fn stochastic_opt_cg_with_reducer<R: Reducer + ?Sized>(
                 imax = i;
             }
         }
-        // C stcopt_cg_impl.c:285 prints the global NPara, not OFFSET*NPara.
         files.write_sr_info(&SrInfoRow {
-            n_para: n_para as i64,
-            n_smat: mapping.len() as i64,
-            opt_num: opt_cut,
-            cut_num: diag_cut,
-            s_diag_max: maximum,
-            s_diag_min: minimum,
             r_max: result.solution[imax],
             i_max: mapping[imax] as i64,
             cg_info: Some(info),
+            ..sr_info
         })?;
     }
     // stcopt_cg_impl.c:291-310: a non-finite increment skips the update and

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use num_complex::Complex64;
 use sfmt19937::Sfmt19937Rng;
+use tenferro_cpu::CpuEngine;
 
 use crate::definition::{OrbitalOutputMode, UhfDefinition};
 use crate::hf::HfState;
@@ -57,6 +58,7 @@ pub fn output(
     state: &HfState,
     rng: &mut Sfmt19937Rng,
     base: &Path,
+    engine: &mut CpuEngine,
 ) -> Result<(), UhfError> {
     let head = &def.data_file_head;
     let path = data_path(base, head, "_result.dat");
@@ -87,7 +89,7 @@ pub fn output(
     cal_cisajs(def, state, base)?;
 
     if def.orbital_flag {
-        make_orbital_file(def, state, rng, base)?;
+        make_orbital_file(def, state, rng, base, engine)?;
     }
     Ok(())
 }
@@ -149,6 +151,7 @@ fn make_orbital_file(
     state: &HfState,
     rng: &mut Sfmt19937Rng,
     base: &Path,
+    engine: &mut CpuEngine,
 ) -> Result<(), UhfError> {
     if def.n_orbital_idx == 0 {
         return Ok(());
@@ -169,8 +172,8 @@ fn make_orbital_file(
             }
             m
         };
-        let (_, slt_u) = linalg::zheev_all(ns, &block(0, 0))?;
-        let (_, slt_d) = linalg::zheev_all(ns, &block(ns, ns))?;
+        let (_, slt_u) = linalg::eigh_upper(engine, ns, &block(0, 0))?;
+        let (_, slt_d) = linalg::eigh_upper(engine, ns, &block(ns, ns))?;
         let mut ap_fij = vec![Complex64::new(0.0, 0.0); ns * ns];
         for i in 0..ns {
             for j in 0..ns {

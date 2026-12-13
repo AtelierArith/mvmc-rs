@@ -20,6 +20,8 @@
 //      [7] RescaleSmat applied (Rescale4SRCG did not return early)
 
 #define CG_BLOCK 1024
+// Reserved status shared with cg.rs; the iteration limit is strictly smaller.
+#define CG_NO_ACTIVE 2147483647
 
 __device__ double cg_block_sum(double x, double* scratch) {
   x = opt_warp_sum(x);
@@ -473,7 +475,7 @@ extern "C" __global__ void cg_finish(const double* x, const int* active, int* in
   info[0] = 0;
   info[1] = 0;
   const int ran = ist[6];
-  iterations[step] = ran ? ist[5] : ist[4];
+  iterations[step] = ist[3] == 0 ? CG_NO_ACTIVE : (ran ? ist[5] : ist[4]);
   fallback[step] = ran ? ist[4] : (-2147483647 - 1);
   if (ist[4] < 0 && abort_on_fail) {
     atomicCAS(error, 0, RESIDENT_CG_FAILED);

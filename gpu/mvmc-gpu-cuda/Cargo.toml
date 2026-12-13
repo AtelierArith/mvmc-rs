@@ -37,6 +37,8 @@ cudarc = { version = "0.19", default-features = false, features = ["driver", "nv
 [dev-dependencies]
 # CPU batched Pfaffian reference of the resident interval tests.
 mvmc-gpu = { path = "../../crates/mvmc-gpu" }
+# Public CUDA Cholesky comparison (issue #860).
+tenferro-linalg = { version = "0.13.0", default-features = false, features = ["cuda", "dtype-f64"] }
 
 # Linking tenferro can exhaust hosted-runner disk: keep debuginfo off.
 [profile.dev]

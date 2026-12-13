@@ -45,7 +45,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 
 | Path | Object | Layout |
 |---|---|---|
-| `crates/mvmc-uhf/src/{hf,lib,linalg,output}.rs` | UHF Hamiltonian, Green function, eigensolver work matrices, occupied eigenvectors and orbital output scratch | column-major `row + col * leading_dimension`; BLAS and LAPACK consume this layout directly. C observable and orbital files retain their existing record order. |
+| `crates/mvmc-uhf/src/{hf,lib,linalg,output}.rs` | UHF Hamiltonian, Green function, eigensolver work matrices, occupied eigenvectors and orbital output scratch | column-major `row + col * leading_dimension`; tenferro consumes this layout directly. C observable and orbital files retain their existing record order. |
 | `crates/mvmc-uhf/src/{definition,output}.rs` | UHF `OrbitalIdx` and `OrbitalSgn` | column-major `row + col * (2*Nsite)`; the output accumulation follows C file record order. |
 | `crates/mvmc-core/src/state.rs` | `InvMColMajor<T>` (`inv_m`, `inv_m_real`) | column-major `[QP][mi+si*Ne][mj+sj*Ne]` plus one pad slot per QP; `qp * (n_size^2 + 1) + row + col * n_size` |
 | `crates/mvmc-core/src/state.rs` | `SamplingWorkspace::{inv_m_real_temp, inv_m_temp}` | `[n_size, n_size, n_qp_full]`; the sampler copies its planes into the padded `InvMColMajor` planes above |

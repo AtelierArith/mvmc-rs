@@ -112,7 +112,9 @@ fn six_column_general_slater_and_derivatives_match_actual_c_fsz_kernels() {
             &data,
             &state.slater_matrix,
             &mut SlaterDerivativeScratch::new(),
-        );
+            Some(&mut crate::tenferro_engine::SerialEngine::new()),
+        )
+        .unwrap();
         let expected = complexes(record[7]);
         // Existing 1e-14 derivative budget, now componentwise and scale aware.
         numerical_comparison::assert_values_close(
