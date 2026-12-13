@@ -156,8 +156,23 @@ pub(crate) struct ResidentRbm {
 struct ProjectedTape {
     buffer: DeviceBuffer,
     words_per_move: usize,
-    hops_per_chunk: usize,
     path: i32,
+}
+
+/// Bound resident tape storage to 64 MiB, or one complete ensemble hop.
+/// The legacy host-driven IntervalSampler still accepts a full uploaded tape.
+pub(crate) fn tape_hops(walkers: usize, hops: usize, width: usize) -> Result<usize, String> {
+    let bytes = walkers
+        .checked_mul(width)
+        .and_then(|w| w.checked_mul(4))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            format!(
+                "tape bytes per hop (walkers {walkers} × width {width} × 4) must be in 1..={}",
+                usize::MAX
+            )
+        })?;
+    Ok(hops.min((64 * 1024 * 1024 / bytes).max(1)))
 }
 
 /// Validate the `resident_rbm.cuh` table layout before any device allocation
@@ -217,7 +232,9 @@ impl ResidentInterval {
         seed: u64,
     ) -> Result<Self, String> {
         validate(geom, host, hops)?;
-        let sampler = IntervalSampler::prepare(backend, geom, host, hops, 0.0)?;
+        let capacity = tape_hops(geom.walkers, hops, 5)?;
+        let mut sampler = IntervalSampler::prepare(backend, geom, host, capacity, 0.0)?;
+        sampler.total_hops = hops;
         Self::from_sampler(backend, sampler, seed)
     }
 
@@ -288,23 +305,8 @@ impl ResidentInterval {
             .and_then(|n| n.checked_add(header + 1))
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or("projected GPU tape width overflow")?;
-        let bytes_per_hop = g
-            .walkers
-            .checked_mul(words_per_move)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or("projected GPU tape size overflow")?;
-        // Reuse at most 64 MiB of resident tape, or enough for one ensemble
-        // hop if it needs more. Generation and consumption share a stream.
-        let hops_per_chunk = self
-            .sampler
-            .total_hops
-            .max(1)
-            .min((64 * 1024 * 1024 / bytes_per_hop).max(1));
-        let bytes = if self.sampler.total_hops == 0 {
-            1
-        } else {
-            bytes_per_hop * hops_per_chunk
-        };
+        let capacity = tape_hops(g.walkers, self.sampler.total_hops, words_per_move)?;
+        let bytes = (g.walkers * words_per_move * 4 * capacity).max(1);
         let buffer = with_raw_exec(backend, "mvmc.resident.projected_tape", |exec| {
             exec.alloc_bytes(bytes)
         })
@@ -312,7 +314,6 @@ impl ResidentInterval {
         self.projected_tape = Some(ProjectedTape {
             buffer,
             words_per_move,
-            hops_per_chunk,
             path,
         });
         Ok(())
@@ -518,10 +519,7 @@ impl ResidentInterval {
             if hops == 0 {
                 return self.enqueue_hops(exec, 0);
             }
-            let capacity = self
-                .projected_tape
-                .as_ref()
-                .map_or(hops, |t| t.hops_per_chunk);
+            let capacity = tape_buffer.byte_len() / 4 / words_per_hop;
             for (chunk, words) in tape.chunks(words_per_hop * capacity).enumerate() {
                 // SAFETY: each chunk fits within the allocated tape.
                 unsafe { exec.upload(exec.ptr(tape_buffer)?, words)? };
@@ -544,24 +542,21 @@ impl ResidentInterval {
         hops: usize,
     ) -> tenferro_tensor::Result<()> {
         assert!(hops <= self.sampler.total_hops);
-        let Some(projected) = &self.projected_tape else {
-            self.rng.fill_u32(
-                exec,
-                &mut self.sampler.tape,
-                self.sampler.geom.walkers * hops * 5,
-            )?;
-            return self.enqueue_hops(exec, hops);
-        };
         if hops == 0 {
             return self.enqueue_hops(exec, 0);
         }
-        let capacity = projected.hops_per_chunk;
-        let words_per_hop = self.sampler.geom.walkers * projected.words_per_move;
+        // Fill complete hops in the original word/walker/hop order. One
+        // tenferro stream orders cuRAND, sampling, rebuilds and the next fill.
+        let (buffer, width) = self.tape();
+        let words_per_hop = self.sampler.geom.walkers * width;
+        let capacity = buffer.byte_len() / 4 / words_per_hop;
         for first in (0..hops).step_by(capacity) {
             let chunk = capacity.min(hops - first);
-            let projected = self.projected_tape.as_mut().unwrap();
-            self.rng
-                .fill_u32(exec, &mut projected.buffer, chunk * words_per_hop)?;
+            let tape = self
+                .projected_tape
+                .as_mut()
+                .map_or(&mut self.sampler.tape, |p| &mut p.buffer);
+            self.rng.fill_u32(exec, tape, chunk * words_per_hop)?;
             self.enqueue_hops_chunk(exec, chunk, first == 0)?;
         }
         Ok(())
@@ -1068,7 +1063,7 @@ fn validate(g: IntervalGeometry, h: &IntervalHost<'_>, hops: usize) -> Result<()
     if g.shared_bytes() > 48 * 1024 || launch_geometry(g).2 > 48 * 1024 {
         return Err("resident interval exceeds the CUDA shared-memory limit".into());
     }
-    for len in [inverse, slater, product(&[g.walkers, hops, 5])?] {
+    for len in [inverse, slater] {
         product(&[len, 8])?;
     }
     if wq > i32::MAX as usize

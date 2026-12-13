@@ -45,6 +45,18 @@ K=`NDataQtySmp`, with `interval = NVMCInterval * Nsite` and
 combine consecutive windows into larger bins when comparing with C's bins.
 Windows can be correlated and are not independent restarts.
 
+The [resident tape](gpu-resident-opt.md#command-line-optimization) holds
+20 bytes per ordinary proposal per walker and is refilled in chunks
+of up to 64 MiB or one ensemble hop, whichever is larger. Warmup and
+interval each allow up to 2,147,483,647 proposals per walker.
+
+On `witch` (RTX 3060 device 0), `resident_long_warmup_is_bounded` used
+32,768 real FSZ walkers, four sites, path 0, 3,300 warmup sweeps and one
+measurement window. The 432,537,600 warmup proposals consumed 2,162,688,000
+words in 130 chunks through a 66,846,720-byte tape. Warmup and measurement
+took 16.95 s with no host transfers and one synchronization. The time
+including input preparation, initialization and result collection was 17.36 s.
+
 `PhysCalResult::energy_windows` contains K `EnergyWindow` records with mean
 energy (real and imaginary parts) and `energy_second_moment`. The latter is
 `mean(|E_loc|²)`, following C 1.4.0 `vmccal.c:200` (`conj(e)*e`) and `:443`
