@@ -94,13 +94,12 @@ pub fn output(
 
 fn cal_cisajs(def: &UhfDefinition, state: &HfState, base: &Path) -> Result<(), UhfError> {
     let ns = def.nsite;
-    let n2 = state.n2;
     let mut text = String::new();
     for site_1 in 0..ns {
         for spin_1 in 0..2 {
             for site_2 in 0..ns {
                 for spin_2 in 0..2 {
-                    let tmp = state.g[(site_1 + ns * spin_1) * n2 + (site_2 + ns * spin_2)];
+                    let tmp = state.at(site_1 + ns * spin_1, site_2 + ns * spin_2);
                     let _ = writeln!(
                         text,
                         " {site_1:4} {spin_1:4} {site_2:4} {spin_2:4} {} {}",
@@ -165,38 +164,26 @@ fn make_orbital_file(
             let mut m = vec![Complex64::new(0.0, 0.0); ns * ns];
             for i in 0..ns {
                 for j in 0..ns {
-                    m[i * ns + j] = state.ham[(i + row0) * n2 + (j + col0)];
+                    m[i + ns * j] = state.ham[(i + row0) + n2 * (j + col0)];
                 }
             }
             m
         };
-        let transpose_vectors = |vec: &[Complex64]| -> Vec<Complex64> {
-            let mut slt = vec![Complex64::new(0.0, 0.0); ns * ns];
-            for k in 0..ns {
-                for l in 0..ns {
-                    slt[l * ns + k] = vec[k * ns + l];
-                }
-            }
-            slt
-        };
-        let (_, vec_up) = linalg::zheev_all(ns, &block(0, 0))?;
-        let slt_u = transpose_vectors(&vec_up);
-        let (_, vec_dn) = linalg::zheev_all(ns, &block(ns, ns))?;
-        let slt_d = transpose_vectors(&vec_dn);
+        let (_, slt_u) = linalg::zheev_all(ns, &block(0, 0))?;
+        let (_, slt_d) = linalg::zheev_all(ns, &block(ns, ns))?;
         let mut ap_fij = vec![Complex64::new(0.0, 0.0); ns * ns];
         for i in 0..ns {
             for j in 0..ns {
                 let mut tmp = Complex64::new(0.0, 0.0);
                 for n in 0..def.ne.max(0) as usize {
-                    tmp += cm(slt_u[i * ns + n], slt_d[j * ns + n]);
+                    tmp += cm(slt_u[i + ns * n], slt_d[j + ns * n]);
                 }
-                ap_fij[i * ns + j] = tmp;
+                ap_fij[i + ns * j] = tmp;
             }
         }
         output_anti_parallel(def, &ap_fij, ns, false, rng, base, "fij")?;
     } else {
         let mut fij = vec![Complex64::new(0.0, 0.0); n2 * n2];
-        let nsize = def.nsize;
         for ispin in 0..2 {
             for jspin in 0..2 {
                 for i in 0..ns {
@@ -207,17 +194,17 @@ fn make_orbital_file(
                         let mut n = 0;
                         while n < 2 * def.ne.max(0) as usize {
                             let a = cm(
-                                state.r_slt[isite * nsize + n].conj(),
-                                state.r_slt[jsite * nsize + n + 1].conj(),
+                                state.r_slt[isite + n2 * n].conj(),
+                                state.r_slt[jsite + n2 * (n + 1)].conj(),
                             );
                             let b = cm(
-                                state.r_slt[isite * nsize + n + 1].conj(),
-                                state.r_slt[jsite * nsize + n].conj(),
+                                state.r_slt[isite + n2 * (n + 1)].conj(),
+                                state.r_slt[jsite + n2 * n].conj(),
                             );
                             value += a - b;
                             n += 2;
                         }
-                        fij[isite * n2 + jsite] = value;
+                        fij[isite + n2 * jsite] = value;
                     }
                 }
             }
@@ -298,9 +285,9 @@ fn output_anti_parallel(
         for j in 0..ns {
             let (isite, jsite) = (i, j + ns);
             let value = if full {
-                fij[isite * stride + jsite]
+                fij[isite + stride * jsite]
             } else {
-                fij[i * stride + j]
+                fij[i + stride * j]
             };
             text.push_str(&fij_line(i, j, value));
             acc.add(def, isite, jsite, value);
@@ -336,7 +323,7 @@ fn output_parallel(
         for j in i + 1..ns {
             for spin in 0..2 {
                 let (isite, jsite) = (i + spin * ns, j + spin * ns);
-                let value = fij[isite * n2 + jsite];
+                let value = fij[isite + n2 * jsite];
                 text.push_str(&fij_line(isite, jsite, value));
                 acc.add(def, isite, jsite, value);
             }
@@ -369,7 +356,7 @@ fn output_general(
             for i in 0..ns {
                 for j in 0..ns {
                     let (isite, jsite) = (i + ispin * ns, j + jspin * ns);
-                    let value = fij[isite * n2 + jsite];
+                    let value = fij[isite + n2 * jsite];
                     text.push_str(&fij_line(isite, jsite, value));
                     acc.add(def, isite, jsite, value);
                 }

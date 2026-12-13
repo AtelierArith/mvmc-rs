@@ -319,13 +319,34 @@ fn check_case(case: &str) {
         &tol,
         &format!("{case} gap"),
     );
+    let green_reference = expected(case, &name("_UHF_cisajs.dat"));
     compare_rows(
         &actual(&dir.0, &name("_UHF_cisajs.dat")),
-        &expected(case, &name("_UHF_cisajs.dat")),
+        &green_reference,
         4,
         &tol,
         &format!("{case} cisajs"),
     );
+    let ns = report.definition.nsite;
+    let n2 = 2 * ns;
+    assert_eq!(report.green.len(), n2 * n2);
+    for line in green_reference.lines() {
+        let mut fields = line.split_whitespace();
+        let [site_a, spin_a, site_b, spin_b]: [usize; 4] =
+            std::array::from_fn(|_| fields.next().unwrap().parse().unwrap());
+        let a = site_a + ns * spin_a;
+        let b = site_b + ns * spin_b;
+        let value = report.green[a + n2 * b];
+        for (component, actual) in [value.re, value.im].into_iter().enumerate() {
+            assert_close(
+                actual,
+                fields.next().unwrap().parse().unwrap(),
+                tol[0].0,
+                tol[0].1,
+                format!("{case}: report Green function ({a}, {b}) component {component}"),
+            );
+        }
+    }
 
     // Orbital files: exactly the C set of files, headers and indices.
     let expected_files: Vec<String> = fs::read_dir(fixture(case).join("expected"))

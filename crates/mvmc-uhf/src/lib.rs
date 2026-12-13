@@ -9,7 +9,7 @@
 //! files that `vmc.out` reads through `InOrbital`.
 //!
 //! The SFMT draw order of C is preserved: `(2*Nsite)^2` draws for the
-//! random start (row-major) when no `Initial` records are declared, then one
+//! random start (row index outermost) when no `Initial` records are declared, then one
 //! draw per orbital parameter while writing orbital files.
 //!
 //! Usage from the command line: `mvmc uhf namelist.def [OptParaFile]`.
@@ -70,7 +70,8 @@ pub struct UhfReport {
     pub num: f64,
     /// Last residual.
     pub rest: f64,
-    /// Green function `G[a][b]` row-major of dimension `2*Nsite` (after mixing, as output).
+    /// Green function `G[a][b]` in column-major storage with leading dimension `2*Nsite`.
+    /// Values include the last mixing step, as in the output file.
     pub green: Vec<Complex64>,
     /// Eigenvalues of the last diagonalisation.
     pub eigen_values: Vec<f64>,

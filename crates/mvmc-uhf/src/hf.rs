@@ -1,8 +1,8 @@
 //! Hartree-Fock iteration: ports of `makeham.c`, `diag.c`, `green.c`,
 //! `cal_energy.c` and `initial.c`.
 //!
-//! Matrices are `2*Nsite` square, stored row-major (`m[row * n2 + col]`) like
-//! the C `double complex **` arrays. Spin-orbital index is `site + spin*Nsite`.
+//! Matrices use column-major storage with the row index contiguous.
+//! Spin-orbital index is `site + spin*Nsite`.
 //! Complex products follow C99: complex*complex uses
 //! `(ac - bd, ad + bc)`, real*complex scales each component.
 
@@ -69,8 +69,8 @@ impl HfState {
         }
     }
 
-    fn at(&self, row: usize, col: usize) -> Complex64 {
-        self.g[row * self.n2 + col]
+    pub(crate) fn at(&self, row: usize, col: usize) -> Complex64 {
+        self.g[row + self.n2 * col]
     }
 }
 
@@ -82,7 +82,7 @@ pub fn initial(def: &UhfDefinition, state: &mut HfState, rng: &mut Sfmt19937Rng)
         for row in 0..n2 {
             for col in 0..n2 {
                 // uniform distribution [0,1) shifted to [-0.005, 0.005)
-                state.g[row * n2 + col] = Complex64::new(0.01 * (rng.genrand_real2() - 0.5), 0.0);
+                state.g[row + n2 * col] = Complex64::new(0.01 * (rng.genrand_real2() - 0.5), 0.0);
             }
         }
     }
@@ -96,7 +96,7 @@ pub fn initial(def: &UhfDefinition, state: &mut HfState, rng: &mut Sfmt19937Rng)
         }
         let t0 = site0 as usize + spin0 as usize * ns;
         let t1 = site1 as usize + spin1 as usize * ns;
-        state.g[t0 * n2 + t1] = term.value;
+        state.g[t0 + n2 * t1] = term.value;
     }
     if def.print == 1 {
         println!("#[e]output initial Green functions");
@@ -108,7 +108,7 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
     let ns = def.nsite;
     let n2 = state.n2;
     let HfState { ham, g, .. } = state;
-    let at = |a: usize, b: usize| g[a * n2 + b];
+    let at = |a: usize, b: usize| g[a + n2 * b];
     ham.iter_mut().for_each(|h| *h = Complex64::new(0.0, 0.0));
     let site = |s: i32, spin: i32| s as usize + spin as usize * ns;
 
@@ -116,7 +116,7 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
     for term in &def.transfer {
         let [s1, p1, s2, p2] = term.index;
         let tmp = -term.value;
-        ham[site(s1, p1) * n2 + site(s2, p2)] += tmp;
+        ham[site(s1, p1) + n2 * site(s2, p2)] += tmp;
     }
     // Intra U input
     for &(s, u) in &def.coulomb_intra {
@@ -124,13 +124,13 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
         let (us, ds) = (site(s, 0), site(s, 1));
         let g_dd = at(ds, ds);
         let g_uu = at(us, us);
-        ham[us * n2 + us] += cm(tmp, g_dd);
-        ham[ds * n2 + ds] += cm(tmp, g_uu);
+        ham[us + n2 * us] += cm(tmp, g_dd);
+        ham[ds + n2 * ds] += cm(tmp, g_uu);
         // Off-Diagonal Fock term
         let g_du = at(ds, us);
         let g_ud = at(us, ds);
-        ham[us * n2 + ds] += cm(rc(-1.0, tmp), g_du);
-        ham[ds * n2 + us] += cm(rc(-1.0, tmp), g_ud);
+        ham[us + n2 * ds] += cm(rc(-1.0, tmp), g_du);
+        ham[ds + n2 * us] += cm(rc(-1.0, tmp), g_ud);
     }
     // Inter U input
     for &(s1, s2, v) in &def.coulomb_inter {
@@ -138,40 +138,40 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
         let (u1, d1) = (site(s1, 0), site(s1, 1));
         let (u2, d2) = (site(s2, 0), site(s2, 1));
         let mut charge = at(u2, u2).re + at(d2, d2).re;
-        ham[u1 * n2 + u1] += rc(charge, tmp);
-        ham[d1 * n2 + d1] += rc(charge, tmp);
+        ham[u1 + n2 * u1] += rc(charge, tmp);
+        ham[d1 + n2 * d1] += rc(charge, tmp);
         charge = at(u1, u1).re + at(d1, d1).re;
-        ham[u2 * n2 + u2] += rc(charge, tmp);
-        ham[d2 * n2 + d2] += rc(charge, tmp);
+        ham[u2 + n2 * u2] += rc(charge, tmp);
+        ham[d2 + n2 * d2] += rc(charge, tmp);
         // Diagonal Fock term
         let m_tmp = -tmp;
         let (g21, g12) = (at(u2, u1), at(u1, u2));
-        ham[u1 * n2 + u2] += cm(m_tmp, g21);
-        ham[u2 * n2 + u1] += cm(m_tmp, g12);
+        ham[u1 + n2 * u2] += cm(m_tmp, g21);
+        ham[u2 + n2 * u1] += cm(m_tmp, g12);
         let (g21, g12) = (at(d2, d1), at(d1, d2));
-        ham[d1 * n2 + d2] += cm(m_tmp, g21);
-        ham[d2 * n2 + d1] += cm(m_tmp, g12);
+        ham[d1 + n2 * d2] += cm(m_tmp, g21);
+        ham[d2 + n2 * d1] += cm(m_tmp, g12);
         // Off-Diagonal Fock term
-        ham[u1 * n2 + d2] += cm(m_tmp, at(d2, u1));
-        ham[d2 * n2 + u1] += cm(m_tmp, at(u1, d2));
-        ham[u2 * n2 + d1] += cm(m_tmp, at(d1, u2));
-        ham[d1 * n2 + u2] += cm(m_tmp, at(u2, d1));
+        ham[u1 + n2 * d2] += cm(m_tmp, at(d2, u1));
+        ham[d2 + n2 * u1] += cm(m_tmp, at(u1, d2));
+        ham[u2 + n2 * d1] += cm(m_tmp, at(d1, u2));
+        ham[d1 + n2 * u2] += cm(m_tmp, at(u2, d1));
     }
     // Hund input
     for &(s1, s2, j) in &def.hund {
         let tmp = Complex64::new(-j, 0.0);
         let (u1, d1) = (site(s1, 0), site(s1, 1));
         let (u2, d2) = (site(s2, 0), site(s2, 1));
-        ham[u1 * n2 + u1] += cm(tmp, at(u2, u2));
-        ham[d1 * n2 + d1] += cm(tmp, at(d2, d2));
-        ham[u2 * n2 + u2] += cm(tmp, at(u1, u1));
-        ham[d2 * n2 + d2] += cm(tmp, at(d1, d1));
+        ham[u1 + n2 * u1] += cm(tmp, at(u2, u2));
+        ham[d1 + n2 * d1] += cm(tmp, at(d2, d2));
+        ham[u2 + n2 * u2] += cm(tmp, at(u1, u1));
+        ham[d2 + n2 * d2] += cm(tmp, at(d1, d1));
         // Diagonal Fock term
         let m_tmp = -tmp;
-        ham[u1 * n2 + u2] += cm(m_tmp, at(u2, u1));
-        ham[u2 * n2 + u1] += cm(m_tmp, at(u1, u2));
-        ham[d1 * n2 + d2] += cm(m_tmp, at(d2, d1));
-        ham[d2 * n2 + d1] += cm(m_tmp, at(d1, d2));
+        ham[u1 + n2 * u2] += cm(m_tmp, at(u2, u1));
+        ham[u2 + n2 * u1] += cm(m_tmp, at(u1, u2));
+        ham[d1 + n2 * d2] += cm(m_tmp, at(d2, d1));
+        ham[d2 + n2 * d1] += cm(m_tmp, at(d1, d2));
     }
     // Exchange input
     for &(s1, s2, j) in &def.exchange {
@@ -179,16 +179,16 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
         let (u1, d1) = (site(s1, 0), site(s1, 1));
         let (u2, d2) = (site(s2, 0), site(s2, 1));
         // Diagonal Fock term
-        ham[u1 * n2 + u2] += cm(tmp, at(d2, d1));
-        ham[d2 * n2 + d1] += cm(tmp, at(u1, u2));
-        ham[d1 * n2 + d2] += cm(tmp, at(u2, u1));
-        ham[u2 * n2 + u1] += cm(tmp, at(d1, d2));
+        ham[u1 + n2 * u2] += cm(tmp, at(d2, d1));
+        ham[d2 + n2 * d1] += cm(tmp, at(u1, u2));
+        ham[d1 + n2 * d2] += cm(tmp, at(u2, u1));
+        ham[u2 + n2 * u1] += cm(tmp, at(d1, d2));
         // Off-Diagonal Fock term
         let m_tmp = -tmp;
-        ham[u1 * n2 + d1] += cm(m_tmp, at(d2, u2));
-        ham[u2 * n2 + d2] += cm(m_tmp, at(d1, u1));
-        ham[d1 * n2 + u1] += cm(m_tmp, at(u2, d2));
-        ham[d2 * n2 + u2] += cm(m_tmp, at(u1, d1));
+        ham[u1 + n2 * d1] += cm(m_tmp, at(d2, u2));
+        ham[u2 + n2 * d2] += cm(m_tmp, at(d1, u1));
+        ham[d1 + n2 * u1] += cm(m_tmp, at(u2, d2));
+        ham[d2 + n2 * u2] += cm(m_tmp, at(u1, d1));
     }
     // PairHopping input
     for &(s1, s2, t) in &def.pair_hopping {
@@ -196,12 +196,12 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
         let (u1, d1) = (site(s1, 0), site(s1, 1));
         let (u2, d2) = (site(s2, 0), site(s2, 1));
         // Diagonal Fock term
-        ham[u1 * n2 + u2] += cm(tmp, at(d1, d2));
-        ham[d1 * n2 + d2] += cm(tmp, at(u1, u2));
+        ham[u1 + n2 * u2] += cm(tmp, at(d1, d2));
+        ham[d1 + n2 * d2] += cm(tmp, at(u1, u2));
         // Off-Diagonal Fock term
         let m_tmp = -tmp;
-        ham[u1 * n2 + d2] += cm(m_tmp, at(d1, u2));
-        ham[d1 * n2 + u2] += cm(m_tmp, at(u1, d2));
+        ham[u1 + n2 * d2] += cm(m_tmp, at(d1, u2));
+        ham[d1 + n2 * u2] += cm(m_tmp, at(u1, d2));
     }
     // InterAll input
     for (index, value) in &def.inter_all {
@@ -213,17 +213,17 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
         let flag = !(s1 == s2 && s3 == s4 && s1 == s3);
         if flag {
             // Diagonal Fock term
-            ham[s1 * n2 + s2] += cm(tmp, at(s3, s4));
-            ham[s3 * n2 + s4] += cm(tmp, at(s1, s2));
+            ham[s1 + n2 * s2] += cm(tmp, at(s3, s4));
+            ham[s3 + n2 * s4] += cm(tmp, at(s1, s2));
             // Off-Diagonal Fock term
             let m_tmp = -tmp;
-            ham[s1 * n2 + s4] += cm(m_tmp, at(s3, s2));
-            ham[s3 * n2 + s2] += cm(m_tmp, at(s1, s4));
+            ham[s1 + n2 * s4] += cm(m_tmp, at(s3, s2));
+            ham[s3 + n2 * s2] += cm(m_tmp, at(s1, s4));
             if s2 == s3 {
-                ham[s1 * n2 + s4] += tmp;
+                ham[s1 + n2 * s4] += tmp;
             }
         } else {
-            ham[s1 * n2 + s1] += tmp;
+            ham[s1 + n2 * s1] += tmp;
         }
     }
 }
@@ -236,9 +236,9 @@ pub fn diag(def: &UhfDefinition, state: &mut HfState) -> Result<(), UhfError> {
     state.eigen_values.copy_from_slice(&values);
     for k in 0..def.nsize {
         for l in 0..n2 {
-            let v = vectors[k * n2 + l];
-            state.r_slt[l * def.nsize + k] = v.conj();
-            state.l_slt[k * n2 + l] = v;
+            let v = vectors[l + n2 * k];
+            state.r_slt[l + n2 * k] = v.conj();
+            state.l_slt[k + def.nsize * l] = v;
         }
     }
     Ok(())
@@ -340,12 +340,12 @@ pub fn cal_energy(def: &UhfDefinition, state: &mut HfState) {
     state.rest = 0.0;
     let mut num = 0.0_f64;
     for i in 0..n2 {
-        num += state.g[i * n2 + i].re;
+        num += state.g[i + n2 * i].re;
         for j in 0..n2 {
-            let tmp = (state.g_old[i * n2 + j] - state.g[i * n2 + j]).norm();
+            let offset = i + n2 * j;
+            let tmp = (state.g_old[offset] - state.g[offset]).norm();
             state.rest += tmp * tmp;
-            state.g[i * n2 + j] =
-                rc(1.0 - mix, state.g_old[i * n2 + j]) + rc(mix, state.g[i * n2 + j]);
+            state.g[offset] = rc(1.0 - mix, state.g_old[offset]) + rc(mix, state.g[offset]);
         }
     }
     state.num = num;

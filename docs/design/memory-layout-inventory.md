@@ -30,9 +30,7 @@ operation order of C mVMC, not a memory layout.
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | row-major per translation: `[trans][msi * n_size + msj]` | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
 | `crates/mvmc-core/src/state.rs` | `DirectProjectionTables::jastrow` | row-major `n_site * n_site` (`jast[a * n_site + b]`) | real Transfer path. Symmetric, so the layout does not change values. |
 | `crates/mvmc-core/src/sampling/projection.rs` | Jastrow index table `jast` | row-major `jast[a * n_site + b]` | projection counts. Symmetric index table. |
-| `crates/mvmc-uhf/src/hf.rs`, `lib.rs`, `linalg.rs` | UHF `2*Nsite` square matrices (`g`, `ham`, eigenvectors) and the `zgemm` wrappers | row-major `m[row * n2 + col]` | `linalg.rs` swaps arguments / transpose flags to call column-major BLAS. |
 | `crates/mvmc-uhf/src/definition.rs` | `OrbitalIdx`, `OrbitalSgn` (`2*Nsite` square) | row-major | UHF output of the orbital parameters. |
-| `crates/mvmc-uhf/src/output.rs` | eigenvector output (`transpose_vectors`) | explicit transpose on output | I/O boundary; keeps the C file format. |
 
 ## 2. Nested (`Vec<Vec<_>>`) index tables
 
@@ -47,6 +45,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 
 | Path | Object | Layout |
 |---|---|---|
+| `crates/mvmc-uhf/src/{hf,lib,linalg,output}.rs` | UHF Hamiltonian, Green function, eigensolver work matrices, occupied eigenvectors and orbital output scratch | column-major `row + col * leading_dimension`; BLAS and LAPACK consume this layout directly. C observable and orbital files retain their existing record order. |
 | `crates/mvmc-core/src/state.rs` | `InvMColMajor<T>` (`inv_m`, `inv_m_real`) | column-major `[QP][mi+si*Ne][mj+sj*Ne]` plus one pad slot per QP; `qp * (n_size^2 + 1) + row + col * n_size` |
 | `crates/mvmc-core/src/state.rs` | `SamplingWorkspace::{inv_m_real_temp, inv_m_temp}` | `[n_size, n_size, n_qp_full]`; the sampler copies its planes into the padded `InvMColMajor` planes above |
 | `crates/mvmc-core/src/state.rs` | `ElectronConfiguration::{ele_idx, ele_cfg, ele_num, ele_spn, ele_proj_cnt}` (and `burn_*`) | `[sample][mi + si * n_elec]`, `[sample][ri + si * n_site]`, `[sample][proj]`: column-major `[n, 2, n_sample]` / `[n_proj, n_sample]` with the walker axis trailing. The indexing is the trailing-batch column-major layout; the doc comment of `vmc_make_sample_real` (`sampling/driver.rs`) used to call it row-major. |
