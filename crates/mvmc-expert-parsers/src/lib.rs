@@ -713,7 +713,10 @@ fn parse_file_by_type(
             }
             data.spinjastrow_params =
                 vec![num_complex::Complex64::ZERO; section.n_jastrow_idx as usize];
-            data.spinjastrow_idx = section.idx_matrix;
+            let nsite = section.idx_matrix.len();
+            data.spinjastrow_idx = (0..nsite)
+                .flat_map(|col| section.idx_matrix.iter().map(move |row| row[col]))
+                .collect();
             let layout = data.projection_layout();
             ensure_optimization_flags_size(data, 2 * layout.n_proj);
             for (index, flag) in section.opt_flags {
