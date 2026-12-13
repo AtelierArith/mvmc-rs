@@ -58,8 +58,9 @@ __device__ int pfinv_factor_status(const T* A, const int* piv, int n, int info, 
   T pf = TR::make(R(1), R(0));
   for (int i = 0; i + 1 < n; i += 2) {
     const T paired = A[i + (size_t)(i + 1) * n];
-    if (!TR::finite(paired)) return info != 0 ? info : -1;
-    if (TR::mag(paired) == R(0)) return info != 0 ? info : i + 1;
+    // With INFO=0 the pivots were nonzero and a nonfinite paired factor
+    // propagates to the Pfaffian, preserving the regular failure output.
+    if (info != 0 && (!TR::finite(paired) || TR::mag(paired) == R(0))) return info;
     pf = pf * paired;
   }
   int flips = 0;
