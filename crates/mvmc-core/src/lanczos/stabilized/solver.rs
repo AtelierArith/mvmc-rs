@@ -1,5 +1,9 @@
 //! Equilibrated Hermitian generalized eigenproblem (krylov_gevp_solver.c).
+use tenferro_linalg::{EighOptions, LinalgOps, Uplo};
+use tenferro_tensor::TypedTensorView;
+
 use super::{C, EPS};
+use crate::tenferro_engine::SerialEngine;
 
 pub(super) struct Solution {
     pub coeff: Vec<C>,
@@ -9,29 +13,22 @@ pub(super) struct Solution {
     pub residual: f64,
 }
 
-fn eig(a: &mut [C], n: usize) -> Result<Vec<f64>, String> {
-    let mut info = 0;
-    let mut ev = vec![0.; n];
+fn eig(engine: &mut SerialEngine, a: &[C], n: usize) -> Result<(Vec<f64>, Vec<C>), String> {
     assert!((1..=3).contains(&n) && a.len() == n * n);
-    // SAFETY: column-major n by n, work >= 2*n-1 and rwork >= 3*n-2.
-    unsafe {
-        lapack::zheev(
-            b'V',
-            b'U',
-            n as i32,
-            a,
-            n as i32,
-            &mut ev,
-            &mut [C::ZERO; 6],
-            6,
-            &mut [0.; 9],
-            &mut info,
-        );
+    let (values, vectors) = engine
+        .exec(|engine| {
+            let a = TypedTensorView::from_col_major(&[n, n], a)?;
+            let result = a.eigh_with(&EighOptions::default().uplo(Uplo::Upper), engine)?;
+            Ok((
+                result.values.host_data()?.to_vec(),
+                result.vectors.host_data()?.to_vec(),
+            ))
+        })
+        .map_err(|error| format!("Lanczos eigensolver failed: {error}"))?;
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err("Lanczos eigensolver returned nonfinite eigenvalues".into());
     }
-    if info != 0 || !ev.iter().all(|v| v.is_finite()) {
-        return Err(format!("Lanczos eigensolver failed ({info})"));
-    }
-    Ok(ev)
+    Ok((values, vectors))
 }
 fn norm(v: &[C]) -> f64 {
     v.iter().fold(0f64, |s, z| s.hypot(z.norm()))
@@ -50,7 +47,7 @@ pub(super) fn dot(a: &[C], b: &[C]) -> C {
     a.iter().zip(b).map(|(x, y)| x.conj() * y).sum()
 }
 
-pub(super) fn solve(m: &[C], n: usize) -> Result<Solution, String> {
+pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solution, String> {
     let (s, rest) = m.split_at(n * n);
     let (raw, h2) = rest.split_at(n * n);
     let mut delta = Vec::new();
@@ -74,18 +71,18 @@ pub(super) fn solve(m: &[C], n: usize) -> Result<Solution, String> {
         }
         scale.push(1. / d.sqrt());
     }
-    let mut u: Vec<_> = s
+    let overlap: Vec<_> = s
         .iter()
         .enumerate()
         .map(|(k, z)| *z * scale[k % n] * scale[k / n])
         .collect();
-    let ev = eig(&mut u, n)?;
-    let mut squared: Vec<_> = h2
+    let (ev, u) = eig(engine, &overlap, n)?;
+    let squared: Vec<_> = h2
         .iter()
         .enumerate()
         .map(|(k, z)| *z * scale[k % n] * scale[k / n])
         .collect();
-    let spectrum = eig(&mut squared, n)?;
+    let (spectrum, _) = eig(engine, &squared, n)?;
     let magnitude = spectrum.iter().map(|x| x.abs()).fold(0., f64::max);
     if spectrum[0] < -1e-10 * magnitude {
         return Err("indefinite Lanczos Hamiltonian-squared matrix".into());
@@ -108,9 +105,9 @@ pub(super) fn solve(m: &[C], n: usize) -> Result<Solution, String> {
         let hb = apply(&h, b);
         projected.extend(basis.iter().map(|v| dot(v, &hb)));
     }
-    eig(&mut projected, rank)?;
+    let (_, vectors) = eig(engine, &projected, rank)?;
     let mut coeff = vec![C::ZERO; n];
-    for (v, c) in basis.iter().zip(projected) {
+    for (v, c) in basis.iter().zip(vectors) {
         for (x, y) in coeff.iter_mut().zip(v) {
             *x += c * y;
         }
@@ -167,4 +164,25 @@ pub(super) fn solve(m: &[C], n: usize) -> Result<Solution, String> {
         condition: top / ev[start],
         residual,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equilibrated_rank_cutoff_preserves_the_complex_eigenspace() {
+        let mut engine = SerialEngine::new();
+        for (gap, rank) in [(EPS, 1), (4.0 * EPS, 2)] {
+            // Equilibrated overlap eigenvalues are gap and 2-gap. H = -2*S,
+            // H² = 4*S gives an exact physical eigenvalue in either retained rank.
+            let off = C::new(0., 1. - gap);
+            let overlap = [C::ONE, off.conj(), off, C::ONE];
+            let moments = [overlap, overlap.map(|z| -2. * z), overlap.map(|z| 4. * z)].concat();
+            let fit = solve(&mut engine, &moments, 2).unwrap();
+            assert_eq!(fit.rank, rank);
+            assert!((fit.second - C::from(4.)).norm() < 32. * f64::EPSILON);
+            assert!(fit.residual < 1e-12);
+        }
+    }
 }
