@@ -278,7 +278,7 @@ __device__ inline double interval_proj_delta(const int* occ, int nsite, int ngut
     const int offset = ngutz;
     const int xi_ri = n0ri + n1ri, xi_rj = n0rj + n1rj;
     const int a = ri < rj ? ri : rj, b = ri < rj ? rj : ri;
-    const int idx = jast[a * nsite + b];
+    const int idx = jast[a + nsite * b];
     if (idx >= 0 && offset + idx < nproj) {
       delta += params[offset + idx] * (double)(xi_ri - xi_rj + 1);
     }
@@ -287,10 +287,10 @@ __device__ inline double interval_proj_delta(const int* occ, int nsite, int ngut
       const double x = (double)(occ[rk] + occ[nsite + rk] - 1);
       if (x == 0.0) continue;
       const int a1 = ri < rk ? ri : rk, b1 = ri < rk ? rk : ri;
-      const int ia = jast[a1 * nsite + b1];
+      const int ia = jast[a1 + nsite * b1];
       if (ia >= 0 && offset + ia < nproj) delta -= params[offset + ia] * x;
       const int a2 = rj < rk ? rj : rk, b2 = rj < rk ? rk : rj;
-      const int ib = jast[a2 * nsite + b2];
+      const int ib = jast[a2 + nsite * b2];
       if (ib >= 0 && offset + ib < nproj) delta += params[offset + ib] * x;
     }
   }

@@ -547,7 +547,7 @@ pub fn revert_ele_config(
 /// The interval kernel computes the per-hop projection delta directly from the post-hop
 /// occupancy as `sum_i param_i * (new_count_i - old_count_i)`, collapsed to the sites touched
 /// by the hop (mirroring [`update_proj_cnt`] + [`log_proj_ratio`]). This packs its inputs:
-/// `gutz[site]` and `jast[a*n_site+b]` are parameter slots (`-1` for none), and `params` is the
+/// `gutz[site]` and `jast[a + n_site*b]` are parameter slots (`-1` for none), and `params` is the
 /// real projection vector with the Gutzwiller block first, then the Jastrow block.
 ///
 /// Only Gutzwiller and Jastrow projections are representable; a DH2/DH4/RBM/OptTrans parameter
@@ -555,7 +555,7 @@ pub fn revert_ele_config(
 pub struct ProjectionTables {
     /// Per-site Gutzwiller parameter slot (`-1` for none).
     pub gutz: Vec<i32>,
-    /// Upper-triangle Jastrow parameter slot (`a*n_site+b`, `a<=b`; `-1` for none).
+    /// Upper-triangle Jastrow parameter slot (`a + n_site*b`, `a <= b`; `-1` for none).
     pub jast: Vec<i32>,
     /// Real projection parameters (Gutzwiller block then Jastrow block).
     pub params: Vec<f64>,
@@ -597,11 +597,11 @@ pub fn projection_tables(data: &ExpertModeData) -> Result<ProjectionTables, Stri
     };
     let mut jast = vec![-1i32; n_site * n_site];
     if njast > 0 {
-        for a in 0..n_site {
-            for b in a..n_site {
+        for b in 0..n_site {
+            for a in 0..=b {
                 if let Some(row) = data.jastrow_idx.get(a) {
                     if let Some(&idx) = row.get(b) {
-                        jast[a * n_site + b] = idx as i32;
+                        jast[a + n_site * b] = idx as i32;
                     }
                 }
             }
@@ -874,7 +874,7 @@ mod tests {
         let offset = t.ngutz;
         let (xi_ri, xi_rj) = (n0ri + n1ri, n0rj + n1rj);
         let (a, b) = (ri.min(rj), ri.max(rj));
-        let idx = t.jast[a * n_site + b];
+        let idx = t.jast[a + n_site * b];
         if idx >= 0 && offset + (idx as usize) < t.nproj {
             delta += t.params[offset + idx as usize] * (xi_ri - xi_rj + 1.0);
         }
@@ -887,12 +887,12 @@ mod tests {
                 continue;
             }
             let (a1, b1) = (ri.min(rk), ri.max(rk));
-            let ia = t.jast[a1 * n_site + b1];
+            let ia = t.jast[a1 + n_site * b1];
             if ia >= 0 && offset + (ia as usize) < t.nproj {
                 delta -= t.params[offset + ia as usize] * x;
             }
             let (a2, b2) = (rj.min(rk), rj.max(rk));
-            let ib = t.jast[a2 * n_site + b2];
+            let ib = t.jast[a2 + n_site * b2];
             if ib >= 0 && offset + (ib as usize) < t.nproj {
                 delta += t.params[offset + ib as usize] * x;
             }
@@ -905,6 +905,8 @@ mod tests {
         let data = small_data();
         let tables = projection_tables(&data).expect("tables");
         let n_site = 4usize;
+        assert_eq!(tables.jast[n_site * 2 + 1], 0);
+        assert_eq!(tables.jast[n_site + 2], -1);
         let n_elec = 2usize;
         // Up electrons at 0,2; down at 1,3 (half filling).
         let ele_idx = vec![0_i64, 2, 1, 3];
