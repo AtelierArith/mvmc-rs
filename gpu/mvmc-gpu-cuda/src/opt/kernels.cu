@@ -31,21 +31,23 @@ __device__ int opt_bounded(const unsigned int* tape, int& cursor, int length, in
 // the normal contract.
 extern "C" __global__ void opt_initial(int* cfg, int* scratch, const unsigned int* tape,
     const int* pending, int* candidate, const int* loc, int ns, int ne, int batch,
-    int nup, int fsz, int projected_hops) {
+    int nup, int fsz, int projected_path) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=batch || !pending[w]) return;
   int n=2*ne, words=n+2*ns+16, cursor=0, good=1;
   int* e=cfg+w*n; int* s=scratch+w*(n+ns);
   const unsigned int* t=tape+w*words;
-  if (projected_hops) {
-    // One site pool shared by both spin labels. Sample without replacement.
+  if (projected_path) {
+    // One site pool for both spin labels. A doublon uses the same site twice.
+    const int occupied=projected_path==6?ne:n;
     for (int r=0;r<ns;++r) s[r]=r;
-    for (int a=0;a<n;++a) {
+    for (int a=0;a<occupied;++a) {
       int j=a+opt_bounded(t,cursor,words,ns-a,good);
       e[a]=s[j];
       s[j]=s[a];
     }
-    if (!good) for (int a=0;a<n;++a) e[a]=a;
+    if (!good) for (int a=0;a<occupied;++a) e[a]=a;
+    if (projected_path==6) for (int a=0;a<ne;++a) e[a+ne]=e[a];
     candidate[w]=good;
     return;
   }
@@ -363,9 +365,13 @@ __device__ double opt_delta_rs(const int* occ,const int* gutz,const int* jast,
 // One operator against a walker: opt_resolve for normal walkers, the rs form
 // for FSZ walkers.
 __device__ int opt_resolve_any(const int* op,const int* map,const int* e,int ne,int ns,int fsz,
-    int& a,int& k,int& da,int& dk, int projected_hops=0) {
+    int& a,int& k,int& da,int& dk, int projected_path=0) {
   int resolved=fsz?opt_resolve_rs(op,map,e,2*ne,a,k,da,dk):opt_resolve(op,map,e,ne,ns,a,k,da,dk);
-  if (resolved || !projected_hops) return resolved;
+  if (resolved || !projected_path) return resolved;
+  if (projected_path==6) {
+    // The completed nontrivial operator must move both spins together.
+    return k>=0 && ((a<ne)!=(k<ne)) && e[a]==e[k] && da==dk ? 0 : -1;
+  }
   // C WouldPreserve_2hopPre projects the complete operator. The opposite-spin
   // slot can vacate a destination at the same time, as in a spin exchange.
   int other=map[da+(a<ne ? ns : 0)];
@@ -391,7 +397,7 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
     const double* weights,const double* inv,const double* pf,
     int ns,int ne,int nq,int ng,int nj,int terms,int batch,const int* error,
     const int* valid,const int* dh,int n2dh,int n4dh,const int* rbm,const double* rbmw,
-    const double* theta,int nh,int fsz,int projected_hops) {
+    const double* theta,int nh,int fsz,int projected_path) {
   int lane=threadIdx.x%32;
   unsigned int index=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
   if(index>=terms*batch || *error) return;
@@ -402,7 +408,7 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
   // FSZ slots hold rs: no spin offset (split = n).
   const int split=fsz?n:ne;
   int a,k,da,dk;
-  int resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_hops);
+  int resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_path);
   if(resolved) {if(!lane) values[index]=resolved>0?1:0;return;}
   double delta=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,lane)
       :opt_delta(occ+w*n2,gutz,jast,params,op,ns,ng,nj,lane,dh,n2dh,n4dh,
@@ -447,7 +453,7 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
     const double* weights,const int* valid,double* fac,
     int ns,int ne,int nq,int ng,int nj,int terms,int batch,const int* error,
     const int* dh,int n2dh,int n4dh,const int* rbm,const double* rbmw,const double* theta,int nh,
-    int fsz,int projected_hops, int has_nbody) {
+    int fsz,int projected_path, int has_nbody) {
   int w=blockIdx.x,tid=threadIdx.x,n=2*ne,n2=2*ns,split=fsz?n:ne;
   if (w>=batch || *error) return;
   const bool fast=opt_all_valid(valid,w,nq);
@@ -467,7 +473,7 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
         s_ip=0;
         s_resolved=opt_nbody(op,ops+7*(size_t)terms,rs,e,n,split,occ+w*n2,
             ns,ng,nj,gutz,jast,params,s_delta,
-            projected_hops,dh,n2dh,n4dh,rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh) ? 0 : -1;
+            projected_path,dh,n2dh,n4dh,rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh) ? 0 : -1;
       }
       __syncthreads();
       if (s_resolved) {
@@ -478,7 +484,7 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
     } else {
       if(!tid) {
         int a,k,da,dk;
-        s_resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_hops);
+        s_resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_path);
         s_a=a;s_k=k;s_da=da;s_dk=dk;s_ip=0;
       }
       __syncthreads();
