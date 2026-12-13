@@ -105,7 +105,7 @@ and [C reference generation instructions](../tests/fixtures/backflow_805/README.
 | BackFlow with active OptTrans, DH2/DH4 or `reweight=1` | See the orbital and reweight restrictions above | Rejected |
 | N-body interactions and Green functions | Normal and general orbitals | Rejected ([#821](https://github.com/AtelierArith/mvmc-rs/issues/821)) |
 | Grand-canonical sampling and anomalous terms | Even-particle paths, including complex general and anti-parallel orbitals | Rejected ([#822](https://github.com/AtelierArith/mvmc-rs/issues/822)) |
-| Projected paths 4–6 and `InUpdateWeight` | Supported under the corresponding C input restrictions | Rejected ([#823](https://github.com/AtelierArith/mvmc-rs/issues/823)) |
+| Projected paths 4–6 and `InUpdateWeight` | Supported under the corresponding C input restrictions | Path 4 supports real normal-orbital Opt and PhysCal with holes. Paths 5–6, complex or general path 4 and `InUpdateWeight` remain unsupported. ([#823](https://github.com/AtelierArith/mvmc-rs/issues/823)) |
 | First-step Lanczos, stabilized Power-Lanczos and separate operators | See the supported PhysCal paths below | Rejected ([#747](https://github.com/AtelierArith/mvmc-rs/issues/747), [#824](https://github.com/AtelierArith/mvmc-rs/issues/824)) |
 
 A BackFlow move can change the pairing of particles that stay in place.

@@ -19,6 +19,8 @@ mod localspin_tests;
 #[cfg(test)]
 mod opttrans_tests;
 #[cfg(test)]
+mod projected_tests;
+#[cfg(test)]
 mod rbm_tests;
 #[cfg(test)]
 mod tests;
