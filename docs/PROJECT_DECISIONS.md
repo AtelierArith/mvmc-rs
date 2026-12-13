@@ -370,12 +370,13 @@ Status:
     the tensor `CalH1` section (tensor4all/tenferro-rs#3039).
   - `calculate_local_energy*` stays in production: Lanczos and the stage's own C-order path
     use it.
-- **Measurement Pfaffian (#785): one dispatch.** Real, non-FSZ samples always use the batched
-  PfaPack stage (`batched_pfaffian::pfaffian_inverse_in_place`). Complex and FSZ samples call `calc_m_all_*`
-  per sample. `MVMC_RS_MEASURE_PF_BACKEND` is removed. tenferro has no Pfaffian, so both
-  run the same PfaPack sequence and real output is byte-identical. The batched stage was
-  kept because it is not slower (L32 PhysCal: 0.99x / 1.01x / 0.98x the per-sample time at
-  1 / 4 / 8 threads). Merged in #786.
+- **Measurement Pfaffian (#785): one dispatch.** Real, non-FSZ samples without
+  BackFlow use `batched_pfaffian::pfaffian_inverse_in_place`. Complex and FSZ
+  samples without BackFlow use per-sample Pfaffians. BackFlow rebuilds its
+  configuration-dependent pairing and factors it for each sample.
+  `MVMC_RS_MEASURE_PF_BACKEND` was removed in #786. The batched PfaPack
+  stage took 0.99x / 1.01x / 0.98x the per-sample time at 1 / 4 / 8 threads
+  on L32 PhysCal.
 
 The single-thread comparisons for the three switches are recorded in
 [#776 (SR)](https://github.com/AtelierArith/mvmc-rs/pull/776),

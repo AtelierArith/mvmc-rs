@@ -89,7 +89,7 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **測定ステージ B にはセレクタがありません。** #778 以降、局所エネルギーと Slater 微分は常に tenferro の測定ステージ(`TenferroMeasurement`、測定ごとに保持)で計算します。実数・非 FSZ の `CalH1` 高速経路の transfer エネルギーと Slater 微分の和はテンソル縮約で、tenferro の演算がない二体項と、複素・FSZ・RBM・間接射影テーブルの入力はステージ内の C 順序カーネルで計算します。以前のインライン分岐と `MVMC_RS_MEASURE_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖では、ステージの時間は以前のインライン実行の 1.08〜1.10 倍です(1 スレッド、issue #778)。
 
-**測定ステージ A にはセレクタがありません。** #785 以降、実数・非 FSZ のサンプルは常に、PfaPack の Pfaffian ステージ(`batched_pfaffian`、#613、#753)をチャンクごとに 1 回呼び出して Pfaffian／逆行列テーブルを作ります。tenferro には歪対称分解がないため(tensor4all/colmat-rs#389)、このステージは C の `CalculateMAll` の PfaPack カーネルを実行し、出力はサンプルごとの `calc_m_all_real` とバイト単位で同一です。複素と FSZ のサンプルはサンプルごとに C 順序の `calc_m_all_*` を呼びます。`MVMC_RS_MEASURE_PF_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖(PhysCal、リリースビルド)では、1 / 4 / 8 スレッドでバッチ版が 3.66〜3.69 / 2.16〜2.19 / 2.00〜2.01 秒、サンプルごとの版が 3.70〜3.73 / 2.15〜2.16 / 2.05〜2.06 秒でした(issue #785)。
+**測定ステージ A にはセレクタがありません。** #785 以降、BackFlow を使わない実数・非 FSZ のサンプルは、PfaPack の Pfaffian ステージ(`batched_pfaffian`、#613、#753)をチャンクごとに 1 回呼び出して Pfaffian／逆行列テーブルを作ります。tenferro には歪対称分解がないため(tensor4all/colmat-rs#389)、このステージは C の `CalculateMAll` の PfaPack カーネルを実行し、出力はサンプルごとの `calc_m_all_real` とバイト単位で同一です。BackFlow を使わない複素・FSZ の場合はサンプルごとに Pfaffian を計算します。BackFlow の場合はサンプルごとに配置に依存したペアリングを構築して分解します。`MVMC_RS_MEASURE_PF_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖(PhysCal、リリースビルド)では、1 / 4 / 8 スレッドでバッチ版が 3.66〜3.69 / 2.16〜2.19 / 2.00〜2.01 秒、サンプルごとの版が 3.70〜3.73 / 2.15〜2.16 / 2.05〜2.06 秒でした(issue #785)。
 
 規則:
 
