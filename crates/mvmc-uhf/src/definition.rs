@@ -949,13 +949,12 @@ fn orbital_line(name: &str, line: &str, want: usize) -> Result<Vec<i32>, UhfErro
     Ok(values)
 }
 
-fn check_orbital_index(name: &str, index: i32, def: &UhfDefinition) -> Result<(), UhfError> {
-    if index == -1 || (index >= 0 && (index as usize) < def.n_orbital_idx) {
+fn check_orbital_index(name: &str, index: i32, upper: usize) -> Result<(), UhfError> {
+    if index >= 0 && (index as usize) < upper {
         Ok(())
     } else {
         Err(definition_error(format!(
-            "{name}: orbital index {index} outside 0..{} (C indexes out of bounds).",
-            def.n_orbital_idx
+            "{name}: orbital index {index} is outside [0, {upper})."
         )))
     }
 }
@@ -977,7 +976,7 @@ fn read_orbital_ap(
             eprintln!("Error: Site index is incorrect. ");
             return Err(definition_error("Site index is incorrect."));
         }
-        check_orbital_index(name, orbital, def)?;
+        check_orbital_index(name, orbital, def.n_orbital_ap.min(def.n_orbital_idx))?;
         let (i, j) = (i as usize, j as usize);
         def.orbital_idx[i * two_n + (j + nsite)] = orbital;
         def.orbital_sgn[i * two_n + (j + nsite)] = sign;
@@ -1014,6 +1013,7 @@ fn read_orbital_parallel(
             eprintln!("Error: Site index is incorrect. ");
             return Err(definition_error("Site index is incorrect."));
         }
+        check_orbital_index(name, original, def.n_orbital_p / 2)?;
         for spin in 0..2_i32 {
             let all_i = i as usize + spin as usize * nsite;
             let all_j = j as usize + spin as usize * nsite;
@@ -1056,7 +1056,9 @@ fn read_orbital_general(
         let sign = if values.len() == 5 { 1 } else { values[5] };
         let row = spin_site(values[0], values[1], nsite, name)?;
         let col = spin_site(values[2], values[3], nsite, name)?;
-        check_orbital_index(name, values[4], def)?;
+        if values[4] != -1 {
+            check_orbital_index(name, values[4], def.n_orbital_idx)?;
+        }
         def.orbital_idx[row * two_n + col] = values[4];
         def.orbital_sgn[row * two_n + col] = sign;
         idx += 1;

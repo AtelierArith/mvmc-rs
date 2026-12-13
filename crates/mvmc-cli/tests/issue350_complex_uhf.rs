@@ -63,6 +63,34 @@ fn result_values(text: &str) -> (f64, f64) {
 }
 
 #[test]
+fn uhf_enforces_antiparallel_and_parallel_orbital_index_ranges() {
+    // The C fixture declares 6 AP coefficients and 5 parallel coefficients.
+    // Exercise the lower and upper boundaries before spin and block offsets.
+    for (file, upper) in [("orbitalap.def", 6), ("orbitalp.def", 5)] {
+        for index in [-1, upper] {
+            let dir = TestDir::new(&format!("{file}-{index}"), "ring_ap_parallel");
+            let path = dir.0.join(file);
+            let text = fs::read_to_string(&path).unwrap();
+            let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+            let mut record: Vec<_> = lines[5].split_whitespace().map(str::to_owned).collect();
+            record[2] = index.to_string();
+            lines[5] = record.join(" ");
+            fs::write(path, lines.join("\n") + "\n").unwrap();
+
+            let result = mvmc(&dir.0, &["uhf", "namelist.def"]);
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(1), "{error}");
+            assert!(error.contains(file), "{error}");
+            assert!(
+                error.contains(&format!("orbital index {index} is outside [0, {upper})")),
+                "{error}"
+            );
+            assert!(!dir.0.join("zvo_result.dat").exists());
+        }
+    }
+}
+
+#[test]
 fn uhf_orbitals_feed_the_optimizer() {
     let dir = TestDir::new("e2e", "hubbard_chain_real");
     let uhf = mvmc(&dir.0, &["uhf", "namelist.def"]);
