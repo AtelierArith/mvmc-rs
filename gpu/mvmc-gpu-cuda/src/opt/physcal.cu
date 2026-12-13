@@ -8,7 +8,8 @@ __device__ double physcal_warp_sum(double x) {
 
 extern "C" __global__ void physcal_reduce(double* means, const double* values,
     const double* coefficients, int energy_terms, int greens, int ex,
-    int terms, int walkers, int* error, double* window_energy, double* window_greens) {
+    int terms, int walkers, int* error, double* window_energy, double* window_greens,
+    const double*, const double*) {
   int row=blockIdx.x, tid=threadIdx.x;
   __shared__ int status;
   if (!tid) status=*error;
@@ -54,7 +55,8 @@ extern "C" __global__ void physcal_reduce(double* means, const double* values,
 // conj(LocalCisAjs[idx1]). Values and `means` hold interleaved (re, im).
 extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
     const double* coefficients, int energy_terms, int greens, int ex,
-    int terms, int walkers, int* error, double* window_energy, double* window_greens) {
+    int terms, int walkers, int* error, double* window_energy, double* window_greens,
+    const double* sample_weights, const double* sample_total) {
   int row=blockIdx.x, tid=threadIdx.x;
   __shared__ int status;
   if (!tid) status=*error;
@@ -63,6 +65,8 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
   __shared__ double partial[24];
   double re=0, im=0, square=0;
   for (int w=tid; w<walkers; w+=blockDim.x) {
+    const double weight=sample_weights?sample_weights[w]:1.0;
+    if (weight==0.0) continue;
     const double* v=values+(size_t)2*w*terms;
     double vr=0, vi=0;
     if (row==0) {
@@ -72,7 +76,8 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
         vi=__dadd_rn(vi,__dadd_rn(__dmul_rn(cr,v[2*t+1]),__dmul_rn(ci,v[2*t])));
       }
       // C vmccal.c: Etot2 += w * conj(e) * e.
-      square+=__dadd_rn(__dmul_rn(vr,vr),__dmul_rn(vi,vi));
+      const double norm=__dadd_rn(__dmul_rn(vr,vr),__dmul_rn(vi,vi));
+      square+=sample_weights?weight*norm:norm;
     } else if (row<=greens) {
       const int k=energy_terms+row-1;
       vr=v[2*k]; vi=v[2*k+1];
@@ -83,7 +88,8 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
       vi=__dadd_rn(__dmul_rn(ar,bi),__dmul_rn(ai,br));
     }
     if (!isfinite(vr) || !isfinite(vi) || (row==0 && !isfinite(square))) atomicCAS(error,0,RESIDENT_ENERGY);
-    re+=vr; im+=vi;
+    re+=sample_weights?weight*vr:vr;
+    im+=sample_weights?weight*vi:vi;
   }
   re=physcal_warp_sum(re);
   im=physcal_warp_sum(im);
@@ -96,9 +102,14 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
     im=physcal_warp_sum(tid<8?partial[8+tid]:0.0);
     if (row==0) square=physcal_warp_sum(tid<8?partial[16+tid]:0.0);
     if (!tid) {
-      const double mr=re/(double)walkers, mi=im/(double)walkers;
-      means[2*row]+=mr; means[2*row+1]+=mi;
-      if (row==0) { window_energy[0]=mr; window_energy[1]=mi; window_energy[2]=square/(double)walkers; }
+      const double divisor=sample_total?*sample_total:(double)walkers;
+      const double mr=re/divisor, mi=im/divisor;
+      means[2*row]+=sample_total?re:mr;
+      means[2*row+1]+=sample_total?im:mi;
+      if (row==0) {
+        window_energy[0]=mr; window_energy[1]=mi; window_energy[2]=square/divisor;
+        if (sample_total) window_energy[3]=divisor;
+      }
       else if (window_greens) { window_greens[2*(row-1)]=mr; window_greens[2*(row-1)+1]=mi; }
     }
   }
