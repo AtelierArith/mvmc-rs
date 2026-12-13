@@ -351,14 +351,6 @@ Status:
   - Opt timings on a 32-thread host are in `docs/manual/12-accelerated-backends.md`
     section 12.4. At width 1 the runs are within 1.2% of C-order SR, except L64 CG,
     which is 2% slower. At width 32 the held team slowed sampling by up to 5%.
-- **Selection aliases (#775): removed.** `StageBackendKind`, `StageBackend::c_order()`,
-  `COrderPfaffian` and the `c-order` values of `MVMC_RS_MEASURE_PF_BACKEND` and
-  `MVMC_RS_MEASURE_BACKEND` are gone. They selected the same kernels as other values.
-  - `TenferroPfaffian` (the PfaPack kernel) is the only Pfaffian stage.
-  - The measurement consumer defaults to the inline kernels (`direct`), byte-identical to the
-    former default.
-  - `COrderMeasurement` lives in `accel_validation` as the measurement oracle, with
-    `reference_backend()`.
 - **Batched Pfaffian backends (#779): reduced to the reference and the tensor-native form.**
   `mvmc-gpu` keeps `CpuPfapack` (the oracle of the CUDA kernel in `gpu/mvmc-gpu-cuda`) and
   `TenferroNative`. The rayon copy of the pfapack loop, `TenferroExtension`, the
@@ -379,11 +371,16 @@ Status:
   - `calculate_local_energy*` stays in production: Lanczos and the stage's own C-order path
     use it.
 - **Measurement Pfaffian (#785): one dispatch.** Real, non-FSZ samples always use the batched
-  PfaPack stage (`TenferroPfaffian`); complex and FSZ samples call the C-order `calc_m_all_*`
+  PfaPack stage (`batched_pfaffian::pfaffian_inverse_in_place`). Complex and FSZ samples call `calc_m_all_*`
   per sample. `MVMC_RS_MEASURE_PF_BACKEND` is removed. tenferro has no Pfaffian, so both
   run the same PfaPack sequence and real output is byte-identical. The batched stage was
   kept because it is not slower (L32 PhysCal: 0.99x / 1.01x / 0.98x the per-sample time at
   1 / 4 / 8 threads). Merged in #786.
+
+The single-thread comparisons for the three switches are recorded in
+[#776 (SR)](https://github.com/AtelierArith/mvmc-rs/pull/776),
+[#786 (measurement Pfaffian)](https://github.com/AtelierArith/mvmc-rs/pull/786),
+and [#784 (measurement)](https://github.com/AtelierArith/mvmc-rs/pull/784).
 
 ## One concrete implementation per stage (2026-12-10, #787)
 
