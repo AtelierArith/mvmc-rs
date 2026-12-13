@@ -701,7 +701,7 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
         // Inactive OptTrans columns above are zero. Rotate the weighted
         // column before normalization, as in the two C accumulators.
         let sums = scratch.weighted_qp(Some(engine), &weights.qp_full_weight[..n_qp_full])?;
-        for (slots, &z) in sr_opt_o.chunks_exact_mut(2).zip(sums) {
+        for (slots, &z) in sr_opt_o.as_chunks_mut::<2>().0.iter_mut().zip(sums) {
             slots[0] = z * inv_ip;
             slots[1] = Complex64::new(-z.im, z.re) * inv_ip;
         }
