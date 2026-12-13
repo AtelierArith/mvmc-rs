@@ -128,7 +128,8 @@ inverse residual, supplied-tape and complete Opt numerical checks under #550.
 ## Supported scope and checks
 
 The current runner requires Gutzwiller/Jastrow projection, `NExUpdatePath`
-0, 1 or 2 (3 with general orbitals), and serial execution. Normal orbitals
+0, 1 or 2 (3 with general orbitals), or [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
+for real or complex normal orbitals without local spins or BackFlow. Execution is serial. Normal orbitals
 need `2Sz=0` and conserved spin in each operator pair. SR is direct (`NSRCG=0`) or C's conjugate
 gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), real RBM factors (#667) and real OptTrans weights (#674) are

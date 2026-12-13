@@ -67,7 +67,7 @@ the host, with no device context or allocation. The order is:
    (Opt) or `validate_phys_cal` (PhysCal), at `model.rs:61-68`.
 2. The PhysCal Lanczos check, at `model.rs:63-66`.
 3. A single resident-scope predicate in `prepare_input`. It returns
-   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with real normal orbitals),
+   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with normal orbitals),
    serial execution, and general orbitals for 2Sz != 0"`. Complex Opt with
    `NSRCG≠0` is rejected next (#678), then FSZ Opt with `NSRCG≠0` (#714).
    The shared validator already rejects an odd `2Sz`, and the parser resets
@@ -221,7 +221,7 @@ are now fixed.
 
 ## Projected update paths 4–6
 
-Resident Opt and PhysCal support real normal orbitals with `NExUpdatePath=4`,
+Resident Opt and PhysCal support real and complex normal orbitals with `NExUpdatePath=4`,
 `NLocalSpin=0`, and `0 < Ncond < Nsite`. The initialization draws one set
 of distinct sites for both spin labels. Proposals use C mVMC 1.5.0's destination
 retry cap, and measurement projects after the complete operator. A two-body
@@ -242,11 +242,29 @@ uniform range or a projected hop for the upper half. Exchanges at full
 filling still run when the hopping proposals exhaust their destination limit.
 
 Path 6 initializes each occupied site with both spins and moves them together
-to an empty site. The sampler uses the two-row Pfaffian update and evaluates
+to an empty site. Both samplers evaluate
 the combined projection change. Measurements apply the complete operator
 before checking whether the final occupation remains all pairs and holes.
-Both additional paths support the real normal-orbital, no-local-spin runners.
+Both additional paths support real and complex normal orbitals without local spins.
 They reserve `Nsite² + 6` (path 5) or `Nsite² + 4` (path 6) words per move.
+
+The complex sampler scores exchanges and paired moves with full Pfaffians
+and rebuilds the inverse after acceptance. It shares the packet decoder
+with the real sampler. The decoder and operator filters use slot maps
+inside the existing tenferro stream without host decisions.
+
+On `witch` (Linux x86_64, RTX 3060 device 0, CUDA 12.9.1, rustc 1.99.1),
+`resident_projected_complex_matches_c` ran 64 walkers on four sites.
+The second run for each case gave the following timings in milliseconds.
+Each 20-window interval had zero transfers and one synchronization.
+Each two-step Opt run included initialization, four downloads and 12 synchronizations.
+
+| Path | Electrons | 20 windows | PhysCal total | Two Opt steps | Opt uploads (calls / bytes) | Opt download bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 | 2 | 11.60 | 13.17 | 3.73 | 28 / 36604 | 440 |
+| 5 | 2 | 17.00 | 18.53 | 4.69 | 28 / 36604 | 440 |
+| 5 | 4 | 24.72 | 26.35 | 6.02 | 28 / 37116 | 440 |
+| 6 | 4 | 5.61 | 6.90 | 2.41 | 27 / 7964 | 280 |
 
 ## Explicit path-2 update weights
 

@@ -113,6 +113,9 @@ The [#729 paired API report](../../benchmark/gpu_physcal_windows_729/README.md)
 records L16/L128 timings with Green history off, unchanged transfer and
 synchronization counts, and the additional 24 bytes per energy window.
 
+For real and complex normal orbitals, [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
+are available without local spins or BackFlow. These paths require `NLanczosMode=0` and `NSplitSize=1`.
+
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
 operators whose individual pairs conserve spin, `NExUpdatePath` 0, 1 or 2 with optional local spins
 (#660, see [GPU-resident Opt](gpu-resident-opt.md)), optional DH2/DH4 factors (#665), optional real RBM factors (#667), optional real OptTrans weights (#674, fixed at their input values),
