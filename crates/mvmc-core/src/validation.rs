@@ -130,6 +130,17 @@ pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
 /// `NVMCCalMode` selects a calculation. `TwoBodyGEx` is read in every mode
 /// and only consumed by PhysCal, so optimization accepts and ignores it.
 fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<(), String> {
+    if !data.twist.is_empty() {
+        if data.lattice.is_none() {
+            return Err("Twist requires a Lattice definition".into());
+        }
+        if data.backflow.is_some() {
+            return Err("BackFlow does not support Twist".into());
+        }
+        if data.i_flg_orbital_general != 0 && data.modpara.lanczos_mode == 1 {
+            return Err("FSZ first Lanczos does not support Twist".into());
+        }
+    }
     let p = &data.modpara;
     // With no TransSym file the implicit identity is the only sector.
     let available = if data.n_qp_trans == 0
@@ -247,6 +258,8 @@ fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<()
             | "BFRange"
             | "InUpdateWeight"
             | "NBodyG"
+            | "Lattice"
+            | "Twist"
             | "NBodyInterAll"
             | "PairHop"
             | "InterAll"

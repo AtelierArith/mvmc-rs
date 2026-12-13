@@ -450,6 +450,25 @@ pub fn output_phys_data(
     if !ex_pairs.is_empty() {
         write_rows("cisajscktaltex", vec![ex_pairs.concat()], false)?;
     }
+    if !phys.phys_twist.is_empty() {
+        let rows = phys
+            .phys_twist
+            .iter()
+            .map(|value| {
+                let [real, imag, magnitude, phase] =
+                    [value.re, value.im, value.norm(), value.arg()]
+                        .map(|part| CDouble(part).to_string());
+                format!(
+                    "{}  {}  {}  {} ",
+                    real.trim_start(),
+                    imag.trim_start(),
+                    magnitude.trim_start(),
+                    phase.trim_start()
+                )
+            })
+            .collect();
+        write_rows("twist", rows, false)?;
+    }
     if !data.n_body_g.is_empty() {
         let rows = data
             .n_body_g

@@ -185,11 +185,12 @@ pub fn validate(data: &ExpertModeData) -> Result<(), String> {
             || data
                 .namelist
                 .iter()
-                .any(|(k, _)| matches!(k.as_str(), "LsTrans" | "LsInterAll" | "Twist"))
+                .any(|(k, _)| matches!(k.as_str(), "LsTrans" | "LsInterAll"))
             || !data.green_one_terms.is_empty()
             || !data.green_two_terms.is_empty()
             || !data.green_two_ex_terms.is_empty()
             || !data.n_body_g.is_empty()
+            || !data.twist.is_empty()
             || !data.anomalous_g.is_empty()
             || !data.pair_hop_terms.is_empty()
             || !data.exchange_terms.is_empty()

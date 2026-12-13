@@ -104,6 +104,7 @@ pub fn clear_phys_quantity(state: &mut VmcOptimizationState) {
         phys.phys_cis_ajs_ckt_alt.fill(Complex64::new(0.0, 0.0));
         phys.local_cis_ajs_ckt_alt_dc.fill(Complex64::new(0.0, 0.0));
         phys.phys_n_body_g.fill(Complex64::ZERO);
+        phys.phys_twist.fill(Complex64::ZERO);
         phys.phys_cis_ajs_ckt_alt_dc.fill(Complex64::new(0.0, 0.0));
     }
 }
@@ -3961,4 +3962,27 @@ pub fn slater_elm_diff_fsz(
         None,
     )
     .expect("scalar FSZ derivative requires no tensor backend");
+}
+
+/// Accumulate the occupation-diagonal polarization observable in definition row order.
+pub(crate) fn accumulate_twist(
+    values: &mut [Complex64],
+    data: &ExpertModeData,
+    occupations: &[i64],
+    sample_weight: f64,
+) {
+    let Some(lattice) = &data.lattice else {
+        return;
+    };
+    for (value, operator) in values.iter_mut().zip(&data.twist) {
+        let mut turns = 0.0;
+        for term in operator {
+            let [x, y, z, _] = lattice.coordinates[term.site];
+            let [wx, wy, wz] = term.phase;
+            let phase = (f64::from(x) * wx + f64::from(y) * wy) + f64::from(z) * wz;
+            let occupation = term.site + term.spin * lattice.coordinates.len();
+            turns += phase * occupations[occupation] as f64;
+        }
+        *value += sample_weight * Complex64::from_polar(1.0, std::f64::consts::TAU * turns);
+    }
 }
