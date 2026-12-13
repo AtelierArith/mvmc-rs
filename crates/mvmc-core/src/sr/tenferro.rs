@@ -36,7 +36,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use num_complex::Complex64;
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_runtime::CoreOps;
-use tenferro_tensor::{Conj, DotGeneralConfig, DotGeneralOptions, TypedTensor, TypedTensorView};
+use tenferro_tensor::{
+    Conj, DotGeneralAccumulation, DotGeneralConfig, DotGeneralOptions, TensorViewMut, TensorWrite,
+    TypedTensor, TypedTensorView, TypedTensorViewMut,
+};
 
 use crate::tenferro_engine::{SerialEngine, StageError};
 
@@ -264,6 +267,54 @@ impl TenferroSr {
             }
         }
         i32::try_from(lo).unwrap_or(i32::MAX)
+    }
+
+    /// Add a weighted outer product to the non-store Gram matrix.
+    pub(crate) fn add_real_sample(
+        &mut self,
+        left: &[f64],
+        right: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), StageError> {
+        self.engine.exec(|engine| {
+            let view = TypedTensorViewMut::from_col_major(&[left.len(), right.len()], out)?;
+            let lhs =
+                TypedTensorView::from_col_major(&[left.len(), 1], left)?.into_tensor_read()?;
+            let rhs =
+                TypedTensorView::from_col_major(&[right.len(), 1], right)?.into_tensor_read()?;
+            let add = DotGeneralAccumulation::add_to(lhs.dtype())?;
+            engine.dot_general_read_into_accum(
+                lhs,
+                rhs,
+                &dot(1, 1),
+                add,
+                TensorWrite::from_view(TensorViewMut::F64(view)),
+            )
+        })
+    }
+
+    /// Complex dot kernels can fuse a multiply and a subtraction, leaving a
+    /// spurious imaginary component after exact cancellation (#917). Broadcast
+    /// products separately and bound the temporary to about 256 KiB or one column.
+    pub(crate) fn add_complex_sample(
+        &mut self,
+        left: &[Complex64],
+        right: &[Complex64],
+        out: &mut [Complex64],
+    ) -> Result<(), StageError> {
+        self.engine.exec(|engine| {
+            let n = left.len();
+            let lhs = TypedTensorView::from_col_major(&[n, 1], left)?;
+            let columns = (16384 / n).max(1);
+            for (dst, chunk) in out.chunks_mut(columns * n).zip(right.chunks(columns)) {
+                let rhs = TypedTensorView::from_col_major(&[1, chunk.len()], chunk)?;
+                let product = lhs.mul(&rhs, engine)?;
+                for (z, &term) in dst.iter_mut().zip(product.host_data()?) {
+                    *z += term;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Real Gram `out = O O^T` for the `[n, samples]` store; `out` is the full symmetric
