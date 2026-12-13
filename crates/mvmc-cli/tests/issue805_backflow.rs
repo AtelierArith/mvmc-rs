@@ -20,6 +20,10 @@ impl Drop for Work {
 mod c_sampler_state;
 
 fn check(suffix: &str, parameters: &str, physcal: bool) {
+    check_path(suffix, parameters, physcal, "");
+}
+
+fn check_path(suffix: &str, parameters: &str, physcal: bool, flag: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805");
     let expected = root.join(format!("expected{suffix}"));
     let nbody = matches!(suffix, "_nbody_complex" | "_plain_complex");
@@ -29,7 +33,8 @@ fn check(suffix: &str, parameters: &str, physcal: bool) {
     } else {
         expected.clone()
     };
-    let work = Work(std::env::temp_dir().join(format!("mvmc-805{suffix}-{}", std::process::id())));
+    let work =
+        Work(std::env::temp_dir().join(format!("mvmc-805{suffix}-{flag}-{}", std::process::id())));
     fs::create_dir(&work.0).unwrap();
     let output = work.0.join("output");
     let trace = work.0.join("trace");
@@ -41,6 +46,7 @@ fn check(suffix: &str, parameters: &str, physcal: bool) {
         .arg(parameters)
         .arg("--out-dir")
         .arg(&output)
+        .env("MVMC_BF_FORCE_CANONICAL_NONFSZ", flag)
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1");
     if physcal {
@@ -52,6 +58,15 @@ fn check(suffix: &str, parameters: &str, physcal: bool) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    if suffix.is_empty() || suffix == "_complex" {
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let expected = if flag == "1" {
+            "canonical (reason=forced_canonical, force_canonical=1, APFlag=0)"
+        } else {
+            "legacy (reason=identity_all_positive, force_canonical=0, APFlag=0)"
+        };
+        assert!(stdout.contains(expected), "{stdout}");
+    }
     if physcal {
         c_sampler_state::check_samples(&trace, &base.join("state.txt"));
     }
@@ -215,4 +230,30 @@ fn fsz_nbody_functions_and_energy_match_c_at_both_batch_sizes() {
             }
         }
     }
+}
+
+#[test]
+fn canonical_override_preserves_c_samples_and_observables() {
+    check_path("", "init.dat", true, "0");
+    check_path("", "init.dat", true, "1");
+    check_path("_complex", "complex.dat", true, "1");
+}
+
+#[test]
+fn invalid_backflow_path_fails_before_output() {
+    let work = Work(std::env::temp_dir().join(format!("mvmc-invalid-bf-{}", std::process::id())));
+    fs::create_dir(&work.0).unwrap();
+    let output = work.0.join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+        .current_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805/inputs"),
+        )
+        .args(["-e", "namelist.def", "init.dat", "--out-dir"])
+        .arg(&output)
+        .env("MVMC_BF_FORCE_CANONICAL_NONFSZ", "01")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("BackFlow path flags require 0 or 1"));
+    assert!(!output.exists());
 }

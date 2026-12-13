@@ -418,14 +418,34 @@ pub(crate) fn occupied_overlap(
 /// C BFComputeCanonicalNonFszPath. Only the positive identity uses the
 /// determinant directly for proposals. Recovery always uses the skew form.
 pub(crate) fn trial_mode(data: &ExpertModeData) -> Evaluation {
-    if data.modpara.nmp_trans.unsigned_abs() == 1
-        && (0..data.modpara.nsite as usize)
-            .all(|i| crate::qp::translated_site(data, i, 0, 0, true) == (i, 1))
+    path_selection(data).0
+}
+
+pub(crate) fn path_selection(data: &ExpertModeData) -> (Evaluation, &'static str) {
+    if data
+        .backflow
+        .as_ref()
+        .is_some_and(|bf| bf.force_canonical_nonfsz)
     {
-        Evaluation::Determinant
-    } else {
-        Evaluation::Skew
+        return (Evaluation::Skew, "forced_canonical");
     }
+    let count = data.modpara.nmp_trans.unsigned_abs();
+    if count > 1 {
+        return (Evaluation::Skew, "multiple_transformations");
+    }
+    if count == 0 || data.modpara.nsite <= 0 || data.qp_trans_entries.is_empty() {
+        return (Evaluation::Skew, "missing_transformation");
+    }
+    for i in 0..data.modpara.nsite as usize {
+        let (site, sign) = crate::qp::translated_site(data, i, 0, 0, true);
+        if site != i {
+            return (Evaluation::Skew, "nonidentity_transformation");
+        }
+        if sign != 1 {
+            return (Evaluation::Skew, "nonpositive_transformation_sign");
+        }
+    }
+    (Evaluation::Determinant, "identity_all_positive")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -717,6 +737,7 @@ mod tests {
         ];
         crate::qp::init_qp_weight(&mut data);
         data.backflow = Some(Backflow {
+            force_canonical_nonfsz: false,
             ranges: (0..4usize)
                 .map(|i| {
                     [i, (i + 1) % 4, (i + 3) % 4]
@@ -801,6 +822,12 @@ mod tests {
         }
         data.modpara.nmp_trans = -1;
         assert_eq!(trial_mode(&data), Evaluation::Determinant);
+        data.backflow.as_mut().unwrap().force_canonical_nonfsz = true;
+        assert_eq!(
+            path_selection(&data),
+            (Evaluation::Skew, "forced_canonical")
+        );
+        data.backflow.as_mut().unwrap().force_canonical_nonfsz = false;
         data.qp_trans_entries[0].site_sign[1] = -1;
         assert_eq!(trial_mode(&data), Evaluation::Skew);
     }
