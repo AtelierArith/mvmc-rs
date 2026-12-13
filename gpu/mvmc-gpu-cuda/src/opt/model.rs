@@ -464,7 +464,7 @@ impl Model {
         let slater_end = np - nopt.min(np);
         if nopt > 0
             && (data.n_qp_opt_trans.max(1) as usize != nopt
-                || nproj + nrbm + data.slater_params.len() + nopt != np)
+                || data.slater_offset() + data.slater_params.len() + nopt != np)
         {
             return Err("resident GPU OptTrans requires one weight per NQPOptTrans sector".into());
         }
