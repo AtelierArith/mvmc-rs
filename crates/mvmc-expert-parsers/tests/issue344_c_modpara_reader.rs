@@ -128,6 +128,16 @@ fn modpara_reader_matches_c_oracle_for_accepted_and_rejected_inputs() {
     for (name, case) in &cases {
         let path = fixture_dir().join("inputs").join(format!("{name}.def"));
         let parsed = parse_modpara_def(&path);
+        // C 1.5.0 readdef.c:3797 requires exact integer syntax for NMPTrans.
+        // Check the archived failure, then exercise the other truncations
+        // with the integer translation count recorded by the 1.4.0 oracle.
+        let parsed = if name == "truncate_negative" {
+            assert!(parsed.unwrap_err().to_string().contains("NMPTrans"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            parse_modpara_content(&text.replace("NMPTrans -2.9", "NMPTrans -2"))
+        } else {
+            parsed
+        };
         // readdef.c:3735 (1.5.0) requires two tokens for every body line.
         if matches!(
             name.as_str(),

@@ -7,8 +7,7 @@
 //!     kernel, in C's order, so the stage keeps the same bound (issue #778).
 //!
 //! The stage is the only production measurement since #778, so every runner test against the
-//! C 1.4.0 fixtures exercises it end to end (complex, FSZ, RBM and indirect-projection inputs
-//! run the C-order kernels inside the stage).
+//! C fixtures exercises it end to end, including the complex normal QP contraction.
 
 use std::path::{Path, PathBuf};
 

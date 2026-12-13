@@ -173,3 +173,12 @@ have binary64 precision. The text output of fitted GC coefficients uses the
 binary64 values, including zero for a coefficient below the output range.
 Each inner group contributes one chain. Stabilized estimation currently
 repeats the full projection on each member of a group.
+
+### CPU proposal diagnostics
+
+Set `MVMC_BF_FORCE_CANONICAL_NONFSZ=1` in the CPU CLI to evaluate normal-orbital
+BackFlow proposals through the canonical skew matrix even for a single positive
+identity transformation. An unset variable, an empty value or `0` selects the
+automatic path. Other values fail for BackFlow inputs. The group root selects
+and reports the path under MPI. FSZ calculations retain their own kernel.
+Library callers can use `ExpertInput::configure_backflow_path`.

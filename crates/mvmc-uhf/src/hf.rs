@@ -11,6 +11,7 @@
 
 use num_complex::Complex64;
 use sfmt19937::Sfmt19937Rng;
+use tenferro_cpu::CpuEngine;
 
 use crate::definition::UhfDefinition;
 use crate::linalg;
@@ -228,11 +229,15 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
     }
 }
 
-/// `diag()`: diagonalise `Ham` (upper triangle) with `zheev` and store the
+/// `diag()`: diagonalise `Ham` (upper triangle) and store the
 /// occupied eigenvectors as `R_SLT = U^*` and `L_SLT = U^T`.
-pub fn diag(def: &UhfDefinition, state: &mut HfState) -> Result<(), UhfError> {
+pub fn diag(
+    def: &UhfDefinition,
+    state: &mut HfState,
+    engine: &mut CpuEngine,
+) -> Result<(), UhfError> {
     let n2 = state.n2;
-    let (values, vectors) = linalg::zheev_all(n2, &state.ham)?;
+    let (values, vectors) = linalg::eigh_upper(engine, n2, &state.ham)?;
     state.eigen_values.copy_from_slice(&values);
     for k in 0..def.nsize {
         for l in 0..n2 {
@@ -244,11 +249,22 @@ pub fn diag(def: &UhfDefinition, state: &mut HfState) -> Result<(), UhfError> {
     Ok(())
 }
 
-/// `green()`: `G = R_SLT * L_SLT` through `zgemm`.
-pub fn green(def: &UhfDefinition, state: &mut HfState) {
-    state.g_old.copy_from_slice(&state.g);
-    let product = linalg::zgemm_nn(state.n2, def.nsize, &state.r_slt, &state.l_slt);
-    state.g.copy_from_slice(&product);
+/// `green()`: `G = R_SLT * L_SLT`, retaining the previous Green function for mixing.
+pub fn green(
+    def: &UhfDefinition,
+    state: &mut HfState,
+    engine: &mut CpuEngine,
+) -> Result<(), UhfError> {
+    linalg::green_product(
+        engine,
+        state.n2,
+        def.nsize,
+        &state.r_slt,
+        &state.l_slt,
+        &mut state.g_old,
+    )?;
+    std::mem::swap(&mut state.g, &mut state.g_old);
+    Ok(())
 }
 
 /// `cal_energy()`: energy, particle number, residual and linear mixing.

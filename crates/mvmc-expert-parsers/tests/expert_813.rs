@@ -46,3 +46,20 @@ fn output_prefix_reserves_space_for_suffix_and_nul_for_each_head() {
             .contains("191"));
     }
 }
+
+#[test]
+fn nmp_trans_requires_one_signed_integer_in_both_ensembles() {
+    let parse = |value: &str, gc: i32| {
+        parse_modpara_content(&format!(
+            "===\nModel_Parameters 0\n===\nVMC_Cal_Parameters\n===\nCDataFileHead zvo\nCParaFileHead zqp\n===\nNsite 2\nNe 1\nNMPTrans {value}\nNGrandCanonical {gc}\n"
+        ))
+    };
+    for value in ["1.0", "-1.5", "1 #tail", "1e0", "-2147483648", "2147483648"] {
+        for gc in [0, 1] {
+            let error = parse(value, gc).unwrap_err();
+            assert!(error.to_string().contains("NMPTrans"), "{value}: {error}");
+        }
+    }
+    assert_eq!(parse("+2", 0).unwrap().nmp_trans, 2);
+    assert_eq!(parse("-2", 0).unwrap().nmp_trans, -2);
+}
