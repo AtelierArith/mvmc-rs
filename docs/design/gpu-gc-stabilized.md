@@ -12,6 +12,18 @@ use the same driver.
 
 ## Integration
 
+Run the command from the repository root with a new output directory.
+
+```sh
+p=tests/fixtures/gc_811/ap
+mvmc-cuda resident-physcal "$p/namelist_pl.def" "$p/initial.def" out-gc-pl
+```
+
+The command writes `zvo_pl_out_001.dat` and `zvo_gc_pl_number_001.dat`
+for this case. The stabilized driver uses its own SplitMix streams and rejects
+`--walkers`, `--gc-c-replay` and `--green-windows`.
+
+
 Pass the parsed `mvmc_core::ExpertInput` and restart path to
 [`grand_canonical::GcLanczos::from_input`](../../gpu/mvmc-gpu-cuda/src/grand_canonical/lanczos.rs).
 Call `run(&mut engine)` with a tenferro CUDA engine. The returned
