@@ -14,7 +14,9 @@ fn main() -> Result<(), String> {
     let report = model.run(&mut engine)?;
     let stats = report.statistics;
     let fit = report.fit;
-    println!("# stabilized_power_lanczos version=2 order={} chains=1 samples_per_chain=256 coefficient_samples=256 final_samples=256 blocks=16", fit.coeff.len()-1);
+    let samples = report.samples;
+    let blocks = report.blocks;
+    println!("# stabilized_power_lanczos version=2 order={} chains=1 samples_per_chain={samples} coefficient_samples={samples} final_samples={samples} blocks={blocks}", fit.coeff.len()-1);
     println!("# energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual");
     println!(
         "{:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {} {:.18e} {:.18e}",

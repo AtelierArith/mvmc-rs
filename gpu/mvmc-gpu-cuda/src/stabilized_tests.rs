@@ -338,7 +338,7 @@ fn validates_four_site_input() {
     data.modpara.grand_canonical = true;
     assert!(FourSiteLanczos::prepare(data.clone()).is_err());
     data.modpara.grand_canonical = false;
-    data.modpara.nvmc_sample = 255;
+    data.modpara.nvmc_sample = 257;
     assert!(FourSiteLanczos::prepare(data).is_err());
 }
 #[test]
@@ -419,5 +419,68 @@ fn stabilized_moments_match_c() {
             (16 * diag.matrices.len() + 37 * 8) as u64
         );
         case.check_fit(&report, &diag);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_variable_sampling_matches_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (count, warm, interval, blocks, source) in [
+        (
+            45,
+            0,
+            3,
+            15,
+            include_str!("../../../tests/fixtures/stabilized_809/sampling45.dat"),
+        ),
+        (
+            480,
+            100,
+            2,
+            16,
+            include_str!("../../../tests/fixtures/stabilized_809/sampling480.dat"),
+        ),
+    ] {
+        let mut data = load(&cases()[0]);
+        data.modpara.nvmc_sample = count;
+        data.modpara.nvmc_warmup = warm;
+        data.modpara.nvmc_interval = interval;
+        let model = FourSiteLanczos::prepare(data).unwrap();
+        let mut diag = Diagnostics::default();
+        let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+        assert_eq!((report.samples, report.blocks), (count as usize, blocks));
+        assert_eq!(diag.trace.len(), 6 * report.samples);
+        let s = report.statistics;
+        let values = [
+            s.energy.re,
+            s.energy_se,
+            s.variance.re,
+            s.variance_se,
+            s.energy.im,
+            s.variance.im,
+            report.tau_int,
+            report.effective_samples,
+            report.fit.rank as f64,
+            report.fit.condition,
+            report.fit.residual,
+        ];
+        let expected: Vec<f64> = source
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        check_numeric("C variable schedule", &values, &expected);
+        assert_eq!(report.fit.rank, expected[8] as usize);
+        eprintln!(
+            "{count} samples maximum absolute error {}",
+            values
+                .iter()
+                .zip(expected)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f64, f64::max)
+        );
     }
 }

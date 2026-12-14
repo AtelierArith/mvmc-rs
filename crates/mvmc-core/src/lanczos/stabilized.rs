@@ -374,6 +374,12 @@ pub struct StabilizedStatistics {
 }
 
 impl StabilizedFit {
+    /// C uses the largest divisor in 4..=16 with at least two samples per block.
+    pub fn block_count(length: usize) -> Result<usize, String> {
+        (4..=(length/2).min(16)).rev().find(|&b|length.is_multiple_of(b))
+            .ok_or_else(|| "stabilized Lanczos requires at least 8 samples divisible into 4..16 blocks of at least two".into())
+    }
+
     /// Fit order one (n=2) or two (n=3) from 4 to 16 equal-size blocks.
     /// Each block concatenates the column-major overlap, unsymmetrized
     /// Hamiltonian and squared Hamiltonian matrices in the scaled basis.
@@ -503,8 +509,7 @@ pub(crate) fn run(
         .checked_mul(chains)
         .ok_or("Lanczos sample overflow")?;
     let length = if independent { total } else { samples };
-    let blocks=(4..=(length/2).min(16)).rev().find(|&b|length.is_multiple_of(b))
-        .ok_or("stabilized Lanczos requires at least 8 samples divisible into 4..16 blocks of at least two")?;
+    let blocks = StabilizedFit::block_count(length)?;
     let interval = (p.nvmc_interval as usize)
         .checked_mul(p.nsite as usize)
         .filter(|&v| v > 0)
