@@ -4,7 +4,7 @@
 covers the broader stabilized estimator. This driver handles four-site
 Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
-one indexed bin and NSplitSize 1. The CPU GC validator checks the
+positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
 operator restrictions, including spin-conserving Hermitian Trans,
 diagonal interactions and energy-only measurements. General complex
 orbitals and antiparallel orbitals with or without spin projection
@@ -142,3 +142,14 @@ one extra 752-byte report per affected chain plus a 32-byte read per
 decision. All later requests in the same chain read only the two keys,
 original draw and status. Diagnostic traces are excluded from these totals.
 The refinement count is available as `GcLanczosReport::refinements`.
+
+## Indexed bins
+
+Both stabilized drivers accept positive NDataQtySmp with a representable
+final file index. Use `run_bins` to receive one completed report at a time.
+The single-report `run` checks that exactly one bin was requested.
+The CLI prepares the host model once. Every bin rebuilds its device tables,
+runs the pilot and both chains, and performs its own tenferro fit.
+The CPU and GPU use the same seed function for the output index and
+operator domain. Only completed bins produce reports. A failure stops the
+run and identifies its index. See the [second-bin C comparisons](../../tests/fixtures/stabilized_967/README.md).

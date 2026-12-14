@@ -25,7 +25,7 @@ const STATES: usize = 256;
 const OUTPUT: usize = 46 + 16 * 3;
 const CHECKPOINT: usize = 10;
 
-/// Input for a single four-site stabilized GC bin, general or antiparallel.
+/// Input for four-site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     #[cfg(feature = "gc-refinement")]
@@ -35,7 +35,7 @@ pub struct GcLanczos {
     blocks: usize,
     warm: i32,
     interval: i32,
-    seed: u64,
+    bins: crate::stabilized::Bins,
 }
 
 /// Final energy estimates, shared tenferro fit and fixed-coefficient particle statistics.
@@ -89,12 +89,11 @@ impl GcLanczos {
             || p.lanczos_estimator_mode != 1
             || p.lanczos_step != 1
             || p.nsite != 4
-            || p.n_data_qty_smp != 1
             || p.nsplit_size != 1
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a four-site first-step PhysCal input, one bin, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a four-site first-step PhysCal input, NSplitSize=1 and a fixed seed".into());
         }
         let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid GC sample count")?;
         let blocks = StabilizedFit::block_count(samples)?;
@@ -112,9 +111,7 @@ impl GcLanczos {
         if samples > ((i32::MAX - warm) / interval) as usize {
             return Err("GC schedule exceeds device index range".into());
         }
-        let seed = ((p.rnd_seed as u32 as u64) << 32)
-            ^ (p.n_data_idx_start.wrapping_add(1) as u32 as u64)
-            ^ 0x504c534c494d5631;
+        let bins = crate::stabilized::Bins::new(&data)?;
         let general = data.i_flg_orbital_general != 0;
         let planes = i32::try_from(p.nmp_trans.unsigned_abs() * p.nsp_gauss_leg as u64)
             .ok()
@@ -203,14 +200,29 @@ impl GcLanczos {
             blocks,
             warm,
             interval,
-            seed: seed.max(1),
+            bins,
         })
     }
 
     /// Run the pilot, coefficient and final chains. Only block-level
     /// statistics, fitted coefficients and ambiguous decisions cross the host boundary.
     pub fn run(&self, engine: &mut CudaEngine) -> Result<GcLanczosReport, String> {
-        self.execute(engine, None)
+        self.execute(engine, None, None)
+    }
+
+    /// Stream completed reports in C file-index order, stopping on the first error.
+    pub fn run_bins(
+        &self,
+        engine: &mut CudaEngine,
+        mut write: impl FnMut(i64, GcLanczosReport) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for index in self.bins.indices() {
+            let report = self
+                .execute(engine, Some(index), None)
+                .map_err(|e| format!("stabilized bin {index}: {e}"))?;
+            write(index, report)?;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "gc-refinement")]
@@ -238,15 +250,20 @@ impl GcLanczos {
     fn execute(
         &self,
         engine: &mut CudaEngine,
+        index: Option<i64>,
         mut trace: Option<&mut Diagnostics>,
     ) -> Result<GcLanczosReport, String> {
+        let seed = match index {
+            Some(index) => self.bins.seed(index),
+            None => self.bins.single()?,
+        };
         let mut matrices = vec![C::ZERO; self.blocks * 12];
         let schedule = [
             Arg::I(self.samples as i32),
             Arg::I(self.warm),
             Arg::I(self.interval),
             Arg::I((self.samples / self.blocks) as i32),
-            Arg::L(self.seed as i64),
+            Arg::L(seed as i64),
         ];
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {

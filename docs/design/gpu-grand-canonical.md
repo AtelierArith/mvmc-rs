@@ -349,7 +349,7 @@ also repeats the two-bin run with eight XORWOW walkers. On witch the second
 test-profile run took 53.54 ms for C replay and 13.20 ms for XORWOW.
 Uploads totaled 22,892 bytes in nine calls and 5,000 bytes in eight calls,
 respectively. Both downloaded 2,820 bytes in three calls with five waits.
-The stabilized driver still requires one bin.
+Stabilized bins use independent indexed seeds as described in [the Lanczos driver](gpu-gc-stabilized.md#indexed-bins).
 
 ## Factored Green functions
 

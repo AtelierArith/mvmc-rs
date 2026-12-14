@@ -76,7 +76,7 @@ The public [canonical driver](../../../gpu/mvmc-gpu-cuda/src/stabilized.rs)
 accepts a stabilized PhysCal namelist and an optimized-parameter file.
 The original fixtures use two electrons of each spin, normal real or complex orbitals,
 one to four translations, Gutzwiller projection, spin-conserving Trans
-and CoulombIntra. Use one serial bin. The fixtures below use
+and CoulombIntra. The fixtures below use one serial bin with
 32 warmup sweeps, interval one and 256 samples. For example,
 from the repository root on Linux with a configured CUDA toolkit run
 
@@ -207,7 +207,7 @@ over all fields were 8.53e-14 and 1.43e-13 respectively.
 The canonical driver uses a dense table of 4^Nsite keys and sparse signed
 operator rows. The eight-site limit keeps the largest table at 65,536 keys.
 Normal orbitals, equal nonzero spin populations below full filling, mobile
-electrons or pure local spins, one bin and a fixed seed are required. Mixed
+electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
 local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
 excluded. The host reuses the core diagonal and projection counters at setup.
 The GPU constructs the Pfaffians and powers, samples both chains and returns
