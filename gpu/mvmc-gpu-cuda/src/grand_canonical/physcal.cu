@@ -20,10 +20,10 @@ extern "C" __global__ void gc_check(const int* decisions, int* error, int walker
   if (w < (unsigned)walkers && decisions[w] < 0) atomicExch(error, 1);
 }
 
-// Normal products use signed one-based orbitals. Apply right to left,
+// Normal and pair products use signed one-based orbitals. Apply right to left,
 // crossing one fermion per occupied lower orbital in the sorted Fock basis.
 __device__ int gc_apply(const int* op, const int* occ, int* y, int orbitals, int* sorted,
-    int* changed) {
+    int* changed, int* count) {
   int sign = 1;
   *changed = 0;
   for (int i = 0; i < orbitals; ++i) y[i] = occ[i];
@@ -39,6 +39,7 @@ __device__ int gc_apply(const int* op, const int* occ, int* y, int orbitals, int
     if (y[i]) sorted[n++] = i;
     if (y[i] != occ[i]) *changed = 1;
   }
+  *count = n;
   return sign;
 }
 
@@ -47,7 +48,7 @@ __device__ int gc_apply(const int* op, const int* occ, int* y, int orbitals, int
 extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const rcx* slater, const int* terms, const double* parameters, int* difference,
     rcx* scratch, int orbitals, int nterms, int nproj, int spin_offset,
-    double weight_re, double weight_im, const int* ops, const rcx* coefficients,
+    const rcx* weights, int planes, int empty_zero, const int* ops, const rcx* coefficients,
     int nh, int nop, double* sums, int* error) {
   const size_t w = blockIdx.x;
   const bool lead = threadIdx.x == 0;
@@ -58,9 +59,7 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
   int* sorted = candidate + w * stride + 1;
   int* y = sorted + orbitals;
   rcx* A = scratch + w * orbitals * (orbitals + 2);
-  rcx* vec = A + (size_t)orbitals * orbitals;
   double* out = sums + w * (7 + 2 * (size_t)(nop - nh));
-  const rcx weight = rc(weight_re, weight_im);
   if (lead) {
     int up = 0, k = 0;
     for (int i = 0; i < orbitals; ++i) if (occ[i]) {
@@ -74,22 +73,20 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     out[6] += (double)n * n;
   }
   __syncthreads();
-  rc_gather(A, sorted, n, -1, -1, slater, 0, orbitals);
-  const rcx ip = rc_mul(weight, n ? rc_block_pfaffian(A, n, vec, vec + n) : rc(1., 0.));
+  const rcx ip = gc_ip(sorted, n, slater, orbitals, A, weights, planes, empty_zero);
   if (lead && (!rc_finite(ip) || rc_zero(ip))) atomicExch(error, 1);
-  __shared__ int sign, changed;
+  __shared__ int sign, changed, count;
   rcx energy = rc(0., 0.);
   for (int k = 0; k < nop; ++k) {
     __syncthreads();
-    if (lead) sign = gc_apply(ops + 4 * (size_t)k, occ, y, orbitals, sorted, &changed);
+    if (lead) sign = gc_apply(ops + 4 * (size_t)k, occ, y, orbitals, sorted, &changed, &count);
     __syncthreads();
     if (!sign) continue;
     rcx value = rc(sign, 0.);
     if (changed) {
       const double log_ratio = gc_ratio(occ, y, terms, parameters, difference + w * nproj,
                                         orbitals, nterms, nproj, spin_offset);
-      rc_gather(A, sorted, n, -1, -1, slater, 0, orbitals);
-      const rcx other = rc_mul(weight, rc_block_pfaffian(A, n, vec, vec + n));
+      const rcx other = gc_ip(sorted, count, slater, orbitals, A, weights, planes, empty_zero);
       if (lead) value = rc_conj(rc_div(rc_scale(other, sign * exp(log_ratio)), ip));
     }
     if (lead) {

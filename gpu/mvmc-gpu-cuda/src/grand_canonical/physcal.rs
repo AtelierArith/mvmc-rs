@@ -54,7 +54,7 @@ impl Plan {
         if !p.grand_canonical
             || p.vmc_calc_mode != 1
             || data.i_flg_orbital_general == 0
-            || p.nmp_trans.unsigned_abs() != 1
+            || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.nsp_gauss_leg != 1
             || p.lanczos_mode != 0
             || p.reweight != 0
@@ -68,7 +68,7 @@ impl Plan {
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC PhysCal requires a single general plane, one output, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
+            return Err("CUDA GC PhysCal requires general translation planes, one output, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
         }
         for (name, _) in &data.namelist {
             if !matches!(
@@ -77,6 +77,8 @@ impl Plan {
                     | "locspin"
                     | "trans"
                     | "coulombintra"
+                    | "anomalousterm"
+                    | "anomalousg"
                     | "onebodyg"
                     | "twobodyg"
                     | "gutzwiller"
@@ -116,6 +118,18 @@ impl Plan {
             }
             Ok((1 + i + s.as_code() as i64 * p.nsite) as i32)
         };
+        let pair = |[kind, i, s, j, t]: [usize; 5]| -> std::result::Result<[i32; 4], String> {
+            if kind > 1 || i >= sites || j >= sites || s > 1 || t > 1 || (i, s) == (j, t) {
+                return Err("invalid GC anomalous pair".into());
+            }
+            let sign = if kind == 1 { 1 } else { -1 };
+            Ok([
+                sign * (1 + i + s * sites) as i32,
+                sign * (1 + j + t * sites) as i32,
+                0,
+                0,
+            ])
+        };
         let mut ops = Vec::new();
         let mut coefficients = Vec::new();
         for t in &data.coulomb_intra_terms {
@@ -128,6 +142,10 @@ impl Plan {
             ops.push([id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
             coefficients.push(-t.value);
         }
+        for &(f, z) in &data.anomalous_terms {
+            ops.push(pair(f)?);
+            coefficients.push(z);
+        }
         for t in &data.green_one_terms {
             ops.push([id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
         }
@@ -138,6 +156,9 @@ impl Plan {
                 id(t.site3, t.spin3)?,
                 -id(t.site4, t.spin4)?,
             ]);
+        }
+        for &f in &data.anomalous_g {
+            ops.push(pair(f)?);
         }
         if ops.len() > (i32::MAX as usize - 7) / 2 || coefficients.iter().any(|z| !z.is_finite()) {
             return Err("invalid GC operator table".into());
@@ -237,8 +258,8 @@ impl Plan {
             if sweep < self.warm {
                 continue;
             }
-            // SAFETY: one block per walker, normal products preserve the
-            // particle count, and the proposal scratch is now free for reuse.
+            // SAFETY: one block per walker, pair products stay within the
+            // full spin-orbital capacity, and the proposal scratch is now free for reuse.
             unsafe {
                 exec.launch(
                     module.function(KERNELS[2])?,
@@ -257,8 +278,9 @@ impl Plan {
                         Arg::I(m.nterms),
                         Arg::I(m.nproj),
                         Arg::I(m.spin_offset),
-                        Arg::D(m.weight.re),
-                        Arg::D(m.weight.im),
+                        ptr(&m.weights)?,
+                        Arg::I(m.planes),
+                        Arg::I(i32::from(m.empty_zero)),
                         ptr(&ops)?,
                         ptr(&coefficients)?,
                         Arg::I(self.coefficients.len() as i32),
@@ -309,7 +331,7 @@ fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer>
 
 /// Run one indexed general GC PhysCal output. Supported sections are
 /// OrbitalGeneral, TransSym, Gutzwiller, Jastrow, SpinJastrow, Trans,
-/// CoulombIntra, OneBodyG and direct TwoBodyG. No CPU fallback or restart.
+/// CoulombIntra, AnomalousTerm, AnomalousG, OneBodyG and direct TwoBodyG.
 pub fn run_general_gc_physcal(
     backend: &mut CudaEngine,
     namelist: &Path,
@@ -329,8 +351,16 @@ pub fn run_general_gc_physcal(
         return Err("GC PhysCal requires valid initial parameters".into());
     }
     init_qp_weight(&mut data);
-    let mut state =
-        VmcOptimizationState::zeros(plan.sites, plan.initial / 2, 0, 0, 1, 0, true, true);
+    let mut state = VmcOptimizationState::zeros(
+        plan.sites,
+        plan.initial / 2,
+        0,
+        0,
+        data.modpara.nmp_trans.unsigned_abs() as usize,
+        0,
+        true,
+        true,
+    );
     mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
     let replay = matches!(sampling, GeneralGcSampling::CReplay).then_some(&mut rng);
     let v = with_kernel_exec(backend, "general.gc.physcal", |exec| {
@@ -343,12 +373,17 @@ pub fn run_general_gc_physcal(
     state.energy.sztot = v[3].into();
     state.energy.sztot2 = v[4].into();
     state.gc.number = [v[5], v[6]];
+    state
+        .gc
+        .anomalous
+        .resize(data.anomalous_g.len(), Complex64::ZERO);
     let mut phys =
         PhysicalQuantities::zeros(data.green_one_terms.len(), 0, data.green_two_terms.len());
     for (dst, &[re, im]) in phys
         .phys_cis_ajs
         .iter_mut()
         .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
+        .chain(&mut state.gc.anomalous)
         .zip(v[7..].as_chunks::<2>().0)
     {
         *dst = Complex64::new(re, im);
@@ -373,7 +408,7 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     data.namelist.push(("CoulombInter".into(), "v.def".into()));
     assert!(Plan::new(&data, GeneralGcSampling::CReplay).is_err());
     data.namelist.pop();
-    data.modpara.nmp_trans = 2;
+    data.modpara.nmp_trans = 0;
     assert!(Plan::new(&data, GeneralGcSampling::CReplay).is_err());
     data.modpara.nmp_trans = -1;
     data.modpara.vmc_calc_mode = 0;

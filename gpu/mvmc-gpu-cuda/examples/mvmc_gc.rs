@@ -1,4 +1,4 @@
-//! Dedicated single-plane general GC PhysCal CLI. Select the device with CUDA_VISIBLE_DEVICES.
+//! Dedicated general GC PhysCal CLI. Select the device with CUDA_VISIBLE_DEVICES.
 use mvmc_gpu_cuda::grand_canonical::{run_general_gc_physcal, GeneralGcSampling};
 use tenferro_ext::raw_exec::raw_exec_counters;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};

@@ -15,12 +15,14 @@ const SOURCE: &str = concat!(
 );
 const KERNEL: &str = "gc_general_endpoints";
 
-/// Fixed single-plane pairing table and per-walker endpoint scratch. Rebuild
+/// Fixed pairing planes and per-walker endpoint scratch. Rebuild
 /// this object after changing the variational parameters or the walker count.
 pub struct GeneralGcEndpoints {
     orbitals: i32,
     walkers: i32,
-    pub(super) weight: Complex64,
+    pub(super) weights: DeviceBuffer,
+    pub(super) planes: i32,
+    pub(super) empty_zero: bool,
     pub(super) slater: DeviceBuffer,
     pub(super) terms: DeviceBuffer,
     pub(super) nterms: i32,
@@ -87,7 +89,7 @@ fn projection_terms(data: &ExpertModeData, sites: usize) -> Result<Vec<[i32; 3]>
 impl GeneralGcEndpoints {
     /// Upload the prepared, row-major Slater table and real projection
     /// parameters once. The active sector may subsequently vary from vacuum
-    /// to full filling. This stage accepts general pairing with one QP.
+    /// to full filling. This stage accepts general pairing with translation projection.
     pub fn new(
         exec: &RawExec<'_, '_>,
         state: &GeneralGcWalkers,
@@ -102,24 +104,25 @@ impl GeneralGcEndpoints {
         if !p.grand_canonical
             || data.i_flg_orbital_general == 0
             || p.lanczos_mode != 0
-            || p.nmp_trans.unsigned_abs() != 1
             || p.nsite != i64::from(orbitals / 2)
         {
-            return Err(invalid("expected matching single-plane general GC input"));
+            return Err(invalid("expected matching general GC input"));
         }
         mvmc_expert_parsers::validate_grand_canonical(data).map_err(|reason| invalid(&reason))?;
-        let weight = match data
+        let planes = i32::try_from(p.nmp_trans.unsigned_abs())
+            .map_err(|_| invalid("too many GC translation planes"))?;
+        let weights = data
             .qp_weights
             .as_ref()
             .map(|w| w.qp_full_weight.as_slice())
-        {
-            Some([w]) if w.is_finite() => *w,
-            _ => return Err(invalid("expected one finite GC weight")),
-        };
+            .filter(|w| w.len() == planes as usize && w.iter().all(|z| z.is_finite()))
+            .ok_or_else(|| invalid("expected one finite GC weight per plane"))?;
+        let empty_zero =
+            mvmc_core::gc::translation_sum_is_zero(weights).map_err(|e| invalid(&e))?;
         // The shared CUDA Pfaffian routines use i32 loop indices for n*n.
         if orbitals.checked_mul(orbitals).is_none()
             || slater.n_site2() != width
-            || slater.n_qp_full() != 1
+            || slater.n_qp_full() != planes as usize
             || slater.as_slice().iter().any(|z| !z.is_finite())
         {
             return Err(invalid("invalid GC Slater table"));
@@ -142,12 +145,14 @@ impl GeneralGcEndpoints {
         let scratch = exec
             .alloc_f64(storage(width * (width + 2) * size_of::<Complex64>())? / size_of::<f64>())?;
         let difference = exec.alloc_bytes(storage(layout.n_proj * size_of::<i32>())?)?;
+        let device_weights = exec.alloc_f64(2 * weights.len())?;
         let matrix = exec.alloc_f64(2 * slater.len())?;
         let indices = exec.alloc_bytes(std::mem::size_of_val(terms.as_slice()))?;
         let parameters = exec.alloc_f64(params.len())?;
         // SAFETY: each destination has the exact host table size. Complex64
         // is a repr(C) pair of f64 values, matching rcx in resident_complex.cuh.
         unsafe {
+            exec.upload(exec.ptr(&device_weights)?, weights)?;
             exec.upload(exec.ptr(&matrix)?, slater.as_slice())?;
             if !terms.is_empty() {
                 exec.upload(exec.ptr(&indices)?, &terms)?;
@@ -159,7 +164,9 @@ impl GeneralGcEndpoints {
         Ok(Self {
             orbitals,
             walkers,
-            weight,
+            weights: device_weights,
+            planes,
+            empty_zero,
             slater: matrix,
             terms: indices,
             nterms,
@@ -214,8 +221,9 @@ impl GeneralGcProposal<'_> {
                     Arg::I(model.nterms),
                     Arg::I(model.nproj),
                     Arg::I(model.spin_offset),
-                    Arg::D(model.weight.re),
-                    Arg::D(model.weight.im),
+                    p(&model.weights)?,
+                    Arg::I(model.planes),
+                    Arg::I(i32::from(model.empty_zero)),
                 ],
             )?;
         }

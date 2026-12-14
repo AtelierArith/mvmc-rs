@@ -7,10 +7,10 @@ Use the dedicated GC PhysCal runner below. The standard mvmc-cuda commands still
 | --- | --- |
 | Initialization | The runner draws distinct spin-orbitals in the initial even sector. Library callers may instead supply ordered rows. |
 | Proposal | General-orbital hop, pair addition and pair removal. Four supplied u32 words or four resident cuRAND XORWOW words per walker. |
-| Endpoints | Fixed complex Slater table with a single projection plane, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
+| Endpoints | Fixed complex Slater table with translation projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
-| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG and direct TwoBodyG. |
-| Outstanding | Node retries, multiple translation planes, anti-parallel and spin-projected chains, DH terms, additional interactions and observables, anomalous correlations and dense SR. |
+| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG and AnomalousG. |
+| Outstanding | Node retries, anti-parallel and spin-projected chains, DH terms, additional interactions and observables, and dense SR. |
 
 ## Execution
 
@@ -26,7 +26,11 @@ The [endpoint kernel](../../gpu/mvmc-gpu-cuda/src/grand_canonical/endpoints.cu)
 reuses the resident complex CUDA gather and pivoted Pfaffian helpers.
 The gather reads minus the transpose of the skew table, so the Pfaffian
 already has the sign of the orbital pairing. The empty Pfaffian is one.
-Each block factors both occupied matrices in the walker's scratch plane.
+Each walker reuses one scratch plane for both endpoints and all translations.
+The weighted Pfaffians accumulate in C order in the same kernel. The
+CPU and GPU paths share the exact translation-weight cancellation test.
+A proven symmetry zero masks finite vacuum and full-shell amplitudes
+only after the complete sum, preserving nonfinite results as errors.
 The projection difference is accumulated in integer counters and weighted
 in parameter order. The Pfaffian and occupation-dependent gathers have
 no direct tenferro 0.13 operation. The buffers are owned by tenferro,
@@ -56,9 +60,9 @@ the zero-amplitude rules.
 
 The resident XORWOW timing starts after a warm-up move and includes 80
 moves on 64 walkers with a single final synchronization. Two runs from
-seed 79 on an RTX 3060 took 4.190 and 4.166 ms and returned the same final ensemble. RawExec reports zero explicit
+seed 79 on an RTX 3060 took 4.287 and 4.278 ms and returned the same final ensemble. RawExec reports zero explicit
 upload or download calls in the timed region. These counters exclude
-implicit provider activity. The logical model storage is 88,264 bytes,
+implicit provider activity. The logical model storage is 88,280 bytes,
 including 81,920 bytes of factorization scratch. The two configuration
 tables, moves, probabilities, decisions and tape use another 11,776 bytes.
 This excludes driver, allocator and cuRAND internals.
@@ -88,12 +92,13 @@ single-chain C reference. Both modes reject an initial node. Retrying
 an initial draw would require a variable-length stream.
 
 The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
-one general translation plane, no Lanczos or reweighting, NSplitSize 1
-and NDataQtySmp 1. The Hamiltonian may contain Trans and CoulombIntra.
+general pairing and translation projection, no Lanczos or reweighting, NSplitSize 1
+and NDataQtySmp 1. The Hamiltonian may contain Trans, CoulombIntra and AnomalousTerm.
 The allowlist rejects other interactions and measurements before sampling.
 The host prepares the fixed Slater table once. On the device each saved
-walker is measured immediately in the sorted Fock basis. Normal products
-act right to left with the parity of occupied lower modes. Changed states
+walker is measured immediately in the sorted Fock basis. Normal and anomalous products
+act right to left with the parity of occupied lower modes. Pair creation and annihilation
+change the Pfaffian dimension by two. Changed states
 use the same Pfaffian and projection routines as acceptance. The walker
 stays in proposal order. Only running sums are retained.
 
@@ -126,16 +131,41 @@ and warm-up work, so these observations do not establish a speedup.
 
 | Mode, 64 samples total | First | Second | H2D calls / bytes | D2H calls / bytes | RawExec syncs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Single-chain C replay | 142.473 ms | 16.656 ms | 7 / 7324 | 1 / 576 | 2 |
-| XORWOW, 8 walkers | 9.467 ms | 5.425 ms | 6 / 3176 | 1 / 576 | 2 |
+| Single-chain C replay | 136.523 ms | 16.792 ms | 8 / 7340 | 1 / 576 | 2 |
+| XORWOW, 8 walkers | 9.430 ms | 5.488 ms | 7 / 3192 | 1 / 576 | 2 |
 
 The two waits are the final download and raw scope exit. No explicit
 host transfer occurs inside a sweep. The counters exclude any implicit
 provider activity.
 
-The fixture's logical device allocations total 9,948 bytes for replay and
-20,236 bytes for eight XORWOW walkers. The shared tables, error flag and
-result use 3,212 bytes. Each walker uses 2,112 bytes including the online
+The fixture's logical device allocations total 9,964 bytes for replay and
+20,252 bytes for eight XORWOW walkers. The shared tables, error flag and
+result use 3,228 bytes. Each walker uses 2,112 bytes including the online
 sums and Pfaffian scratch. Initialization adds 16 bytes per resident
 walker or one 4,624-byte SFMT tape. This excludes allocator padding,
 driver state and cuRAND internals.
+
+### Multiple translations and anomalous terms
+
+The [projected C fixture](../../tests/fixtures/gc_822/projected/README.md)
+selects all four APBC translations and includes a complex anomalous
+Hamiltonian pair and seven anomalous observables. To run this case,
+substitute `tests/fixtures/gc_822/projected/namelist.def` for the
+namelist above and keep the same #811 general initial parameters.
+
+All 64 saved occupations and labels agree with C, with particle sums
+176 and 808 for N and N². The C replay maximum absolute differences
+are 5.64e-17 for the energy table, zero for number moments, 2.09e-17
+for OneBodyG and 4.17e-17 each for direct TwoBodyG and AnomalousG.
+The same C tolerances apply. A separate synthetic test uses weights
+`[1e16, 1, -1e16, -1]` whose exact sum is zero while a sequential
+floating-point sum is -1.
+
+| Mode, 64 samples total | First | Second | H2D calls / bytes | D2H calls / bytes | RawExec syncs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single-chain C replay | 133.000 ms | 33.993 ms | 8 / 10636 | 1 / 688 | 2 |
+| XORWOW, 8 walkers | 11.440 ms | 11.304 ms | 7 / 6488 | 1 / 688 | 2 |
+
+In this fixture the fixed tables, flag and result use 6,636 bytes. Each
+walker uses 2,224 bytes plus its share of the random tape. Logical device
+storage totals 13,484 bytes for replay and 24,556 bytes for eight walkers.
