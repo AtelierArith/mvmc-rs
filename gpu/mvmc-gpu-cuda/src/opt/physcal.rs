@@ -164,8 +164,8 @@ pub struct PhysCalResult {
     pub twist: Vec<Complex64>,
 }
 
-/// Run normal-orbital Gutzwiller/Jastrow(/DH2/DH4/RBM/OptTrans) PhysCal, including first-step real Lanczos;
-/// complex orbitals follow C's complex path (#678).
+/// Run resident PhysCal with normal or general orbitals. Real first-step
+/// Lanczos supports normal modes 1 and 2 and FSZ mode 1.
 /// Input parsing, fresh initialization, sampling and final host results belong
 /// to this call. RNG and intermediate configurations/observables stay on CUDA.
 pub fn run_gpu_phys_cal_from_namelist(

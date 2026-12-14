@@ -10,8 +10,8 @@ Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
 Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
 requesting repair or drift logging is an error. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
-It rejects general
-orbitals, complex parameters, RBM and BackFlow.
+For real general orbitals, mode 1 supports path 0 and spin-changing Transfer
+terms as described below. Complex parameters, RBM and BackFlow are excluded.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
@@ -304,3 +304,25 @@ appears among the 256 final walkers. Direct endpoint expansion on those
 walkers gives M02 ≈ 0.328093 and M11 ≈ 0.00793829. The independent CPU
 support analysis also rejects this sample. The CLI writes the diagnostic
 and stops before solving for alpha.
+
+## General orbitals (#1005)
+
+Real FSZ inputs use mode 1, path 0 and at most one spin quadrature
+point. They allow Transfer (including local and intersite spin flips),
+CoulombIntra, CoulombInter and Hund. The shared C 1.5.0 checks exclude
+a positive guide epsilon, Twist, reweighting and OptTrans. Resident FSZ
+supports Gutzwiller and Jastrow projections.
+
+FSZ stores each source and destination as a spin-orbital index. In the
+diagonal part of H², the occupation change therefore follows each
+endpoint's own spin. The existing Green evaluator handles the ordered
+Transfer products. The same tenferro stream handles both operations
+without a per-action transfer or additional factorization workspace.
+The [C cases](../../tests/fixtures/fsz_lanczos_809/README.md) include
+fixed and free spins. The packet tests independently expand the
+four-electron Pfaffian to check each walker's first and second powers.
+
+The device computes products directly through intermediate nodes.
+C can instead refactor an intermediate state and reject the sample
+upon numerical failure. CUDA stops on nonfinite results. The C bin
+accounting for rejected samples remains open in [#1006](https://github.com/AtelierArith/mvmc-rs/issues/1006).

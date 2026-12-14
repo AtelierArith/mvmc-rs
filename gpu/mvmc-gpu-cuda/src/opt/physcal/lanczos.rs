@@ -1,4 +1,4 @@
-//! Resident first-step Hubbard moments. Only the final sums and at most
+//! Resident real first-step Lanczos moments. Only the final sums and at most
 //! sixteen pairs of block anchors enter the CPU support audit and solve.
 use super::*;
 use mvmc_core::lanczos::{lanczos_energy, support::*, LanczosEnergy};
