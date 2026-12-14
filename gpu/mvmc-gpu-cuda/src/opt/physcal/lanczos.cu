@@ -195,8 +195,8 @@ extern "C" __global__ void ls_add(double* powers, const double* pairs, const dou
   powers[walkers+w]=sum;
 }
 
-// Each slot has exactly one writer. Rows 3 and 10 are the two support
-// anchors. Global ordering is window-major, then walker-major.
+// In QQQQ order j=10 holds H² and j=3 holds H times H. Store the block
+// anchors in C support order (M02, M11), matching ls_guide_rows.
 extern "C" __global__ void ls_accumulate(double* out, const double* powers, int walkers,
     int window, int steps, int* error, const double* weights) {
   int j=threadIdx.x;
@@ -215,7 +215,7 @@ extern "C" __global__ void ls_accumulate(double* out, const double* powers, int 
     sum+=term;
     if (!weights && blocks>=4 && (j==3 || j==10)) {
       int b=(int)((((long long)window*walkers+w)*blocks)/n);
-      out[16+2*b+(j==10)]+=term;
+      out[16+2*b+(j==3)]+=term;
     }
   }
   if (!isfinite(sum)) atomicCAS(error,0,RESIDENT_ENERGY);
