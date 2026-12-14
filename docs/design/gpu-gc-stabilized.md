@@ -1,0 +1,105 @@
+# Resident first-step stabilized grand-canonical Lanczos
+
+[Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
+covers the broader stabilized estimator. This driver handles four-site
+Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
+NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
+one indexed bin and NSplitSize 1. The CPU GC validator checks the
+operator restrictions, including spin-conserving Hermitian Trans,
+diagonal interactions and energy-only measurements. General complex
+orbitals and antiparallel orbitals with or without spin projection
+use the same driver.
+
+## Integration
+
+Pass the parsed `mvmc_core::ExpertInput` and restart path to
+[`grand_canonical::GcLanczos::from_input`](../../gpu/mvmc-gpu-cuda/src/grand_canonical/lanczos.rs).
+Call `run(&mut engine)` with a tenferro CUDA engine. The returned
+`GcLanczosReport` supplies the indexed `pl_out` contents via
+`format_report()` and the `gc_pl_number` contents in `number_report`.
+The number table includes physical coefficients, conditional fixed-fit
+number moments, a particle histogram and per-block sums. File placement
+is the caller's responsibility.
+
+A four-site chain has 256 occupation words including unused keys.
+General pairing visits 128 even states. Antiparallel pairing visits
+70 states with equal spin populations. The host prepares the fixed
+Slater planes and uses the CPU GC Hamiltonian visitor and symmetry
+checks to prepare ordered rows. This enumerated representation scales
+exponentially in site count. Other sizes fail before table construction.
+
+## Calculation
+
+The [CUDA code](../../gpu/mvmc-gpu-cuda/src/grand_canonical/lanczos.cu)
+uses the shared resident complex Pfaffian elimination. Its optional
+log-scale mode normalizes each pivot before multiplying phases. Reversing
+the occupied axes accounts for the sign of the negated skew block.
+The projection log is applied after the weighted plane sum. Hamiltonian
+powers use the same ordered rows as CPU GC. Cancellation error bounds
+propagate through both powers and the final linear combination. A
+structural zero has no associated uncertainty. An unresolved final
+proposal fails with a refinement diagnostic, consistent with the
+unrefined C build. This path has no MPFR fallback.
+
+The device uses the canonical driver's SplitMix64 primitive, pilot
+scales, log-domain guide, normalized moment products and scaled sum.
+GC-specific draws implement even-parity and balanced-sector proposals.
+The pilot and coefficient chain share their stream. The final chain
+uses its own stream and alternates the selected sector and uniform
+draws at bootstrap. All three stages keep their occupation and RNG
+state on the device.
+
+The first tenferro kernel scope returns the coefficient-chain block sums.
+The shared `StabilizedFit` uses the CPU tenferro linear algebra path
+for the small generalized eigenproblem and jackknife refits. The
+second scope uploads the two fitted coefficients and returns only
+aggregates, including the effective sample count. The error bounds,
+powers and scales stay on the same CUDA engine across this boundary.
+There is no per-hop host transfer.
+
+## Checks and measurements on witch
+
+Use an available GPU and a CUDA toolkit library path. Example from the
+repository root on Linux x86_64 with GPU 1 GeForce RTX 3060, Rust 1.99.1,
+driver 580.196.07 and tenferro 0.13.0,
+
+```sh
+CUDA_VISIBLE_DEVICES=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \
+  --locked --lib --run-ignored all --test-threads 1 --no-fail-fast \
+  --retries 0 -E 'test(grand_canonical) | test(stabilized)' --success-output immediate
+```
+
+The [C v1.5.0 probes](../../tests/fixtures/gc_824/README.md) cover
+the general APBC, antiparallel and S=1 cases in
+[gc_811](../../tests/fixtures/gc_811/README.md). Each checks the three
+pilot scales, eigenvector, packed S, raw K and H² totals, energy, variance,
+diagnostics, coefficients and number tables. The
+[projection-range references](../../tests/fixtures/stabilized_range_817/README.md)
+add +400 and −400 Gutzwiller coefficients. The 64 coefficient and 64 final
+samples per case match the exact occupation keys, SplitMix64 states and
+draw counts on both runs. The numerical checks retain the canonical
+moment bounds of 2e-12 absolute and 2e-13 relative. The number table
+uses 1e-14 for each bound and exact discrete counts. The S=1 input
+with hopping separately verifies a refinement-required failure.
+
+After two diagnostic runs per case, the test-profile timer includes
+Expert parsing, restart preparation, sampling, fit and both report
+data sets with an open engine. It excludes device discovery, JIT
+warmup, diagnostic trace downloads and file writes. These are individual
+measurements on a shared GPU. The public runner uses two uploads, two
+downloads and four RawExec synchronizations (download and scope exit
+for each stage).
+
+| Case | Time (ms) | H2D bytes | D2H bytes | Peak logical device bytes |
+| --- | ---: | ---: | ---: | ---: |
+| General APBC | 4.490 | 22264 | 3824 | 51144 |
+| Antiparallel | 4.335 | 16624 | 3824 | 45504 |
+| S=1, 16 spin planes | 4.320 | 24112 | 3824 | 52992 |
+
+Peak storage includes the fixed model, 24,576 bytes for three scaled
+powers and their error bounds, 512 bytes for the energy series,
+752 bytes for aggregate statistics and 3,072 bytes for block matrices.
+It excludes allocator padding and driver internals. Diagnostic traces
+add 3,072 bytes in tests only. Compute Sanitizer memcheck and racecheck
+reported zero errors and zero hazards for the two GC Lanczos CUDA tests.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N]
-Grand-canonical inputs use XORWOW with NVMCSample total samples and
+Ordinary grand-canonical inputs use XORWOW with NVMCSample total samples and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
 Warmup and interval each allow up to 2147483647 proposals per walker.
@@ -17,7 +17,8 @@ Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.d
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 First-step Hubbard NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
-NLanczosEstimatorMode=1 writes only HEAD_pl_out_NNN.dat for one balanced four-site bin.
+NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for one balanced 2-8 site bin
+or a four-site grand-canonical bin, which also writes HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -55,7 +56,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     }
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
     let controls = &input.data().modpara;
-    if controls.grand_canonical {
+    if controls.grand_canonical && controls.lanczos_mode == 0 {
         use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
         if window_greens || (replay && walkers.is_some()) {
             return Err(
@@ -79,7 +80,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return run_gc_physcal_input(input, &paths[1], &paths[2], sampling, 0);
     }
     if replay {
-        return Err("--gc-c-replay requires a grand-canonical input".into());
+        return Err("--gc-c-replay requires ordinary grand-canonical PhysCal".into());
     }
     if controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0 {
         use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
@@ -96,13 +97,29 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         if Path::new(&file).file_name() != Some(file.as_ref()) {
             return Err("CDataFileHead must be a file prefix within the output directory".into());
         }
-        let model = mvmc_gpu_cuda::stabilized::FourSiteLanczos::from_input(input, &paths[1])?;
         let devices = cuda_devices().map_err(|e| e.to_string())?;
         let id = devices.first().ok_or("no visible CUDA devices")?.id();
         let mut engine = CudaEngine::open(id).map_err(|e| e.to_string())?;
-        let report = model.run(&mut engine)?;
+        let (text, numbers) = if controls.grand_canonical {
+            let number_file = format!(
+                "{}_gc_pl_number_{:03}.dat",
+                controls.c_data_file_head, controls.n_data_idx_start
+            );
+            let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input(input, &paths[1])?;
+            let report = model.run(&mut engine)?;
+            (
+                report.format_report(),
+                Some((number_file, report.number_report)),
+            )
+        } else {
+            let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input(input, &paths[1])?;
+            (model.run(&mut engine)?.format_report(), None)
+        };
         fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
-        fs::write(paths[2].join(file), report.format_report()).map_err(|e| e.to_string())?;
+        fs::write(paths[2].join(file), text).map_err(|e| e.to_string())?;
+        if let Some((file, text)) = numbers {
+            fs::write(paths[2].join(file), text).map_err(|e| e.to_string())?;
+        }
         return Ok(());
     }
     let mut support = None;
@@ -292,6 +309,51 @@ mod tests {
         *args.last_mut().unwrap() = "8".into();
         run(&args).unwrap();
         assert!(out.join("zvo_anomalousg_001.dat").is_file());
+        fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_gc_cli_writes_energy_and_number_reports() {
+        let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/ap");
+        let out = std::env::temp_dir().join(format!("gc-pl-cli-{}", std::process::id()));
+        let mut args = vec![
+            case.join("namelist_pl.def").into_os_string(),
+            case.join("initial.def").into_os_string(),
+            out.clone().into_os_string(),
+            OsString::from("--gc-c-replay"),
+        ];
+        assert!(run(&args).unwrap_err().contains("ordinary"));
+        assert!(!out.exists());
+        args.pop();
+        run(&args).unwrap();
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        for file in ["zvo_pl_out_001.dat", "zvo_gc_pl_number_001.dat"] {
+            let got = fs::read_to_string(out.join(file)).unwrap();
+            let want = fs::read_to_string(case.join("expected_pl").join(file)).unwrap();
+            assert_eq!(got.lines().count(), want.lines().count());
+            for (a, b) in got.lines().zip(want.lines()) {
+                if b.starts_with("hist ") || b.starts_with("# ") && !b.contains("c0_re=") {
+                    assert_eq!(a, b);
+                    continue;
+                }
+                assert_eq!(a.split_whitespace().count(), b.split_whitespace().count());
+                for (x, y) in a.split_whitespace().zip(b.split_whitespace()) {
+                    let split = |v| str::rsplit_once(v, '=').unwrap_or(("", v));
+                    let ((k, x), (key, y)) = (split(x), split(y));
+                    assert_eq!(k, key);
+                    if let Ok(reference) = y.parse::<f64>() {
+                        // Same log-scaled component bounds as the GC library tests.
+                        assert!(
+                            (x.parse::<f64>().unwrap() - reference).abs()
+                                <= 2e-12 + 2e-13 * reference.abs()
+                        );
+                    } else {
+                        assert_eq!(x, y);
+                    }
+                }
+            }
+        }
         fs::remove_dir_all(out).unwrap();
     }
 
