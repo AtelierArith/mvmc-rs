@@ -376,18 +376,8 @@ impl Measurement {
             let means = exec.alloc_f64(output_len)?;
             let twist = if twist_count > 0 {
                 let data = &state.model.data;
-                let lattice = data
-                    .lattice
-                    .as_ref()
-                    .ok_or_else(|| gpu_error("Twist requires Lattice coordinates"))?;
-                let mut indices = Vec::new();
-                let mut phases = Vec::new();
-                for term in data.twist.iter().flatten() {
-                    indices.push((term.site + term.spin * state.model.ns) as i32);
-                    let [x, y, z, _] = lattice.coordinates[term.site];
-                    let [wx, wy, wz] = term.phase;
-                    phases.push((f64::from(x) * wx + f64::from(y) * wy) + f64::from(z) * wz);
-                }
+                let (indices, phases) =
+                    crate::twist::tables(data, state.model.ns).map_err(gpu_error)?;
                 Some(TwistBuffers {
                     indices: upload(exec, &indices)?,
                     phases: upload_f64(exec, &phases)?,

@@ -9,10 +9,10 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Proposal | Hop, pair addition and pair removal for general and antiparallel orbitals. Spin projection adds bridge moves. |
 | Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow, SpinJastrow, real DH2 and DH4. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
-| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG and AnomalousG. |
+| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG, AnomalousG and Twist. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
 | Stabilized Lanczos | [First step for four sites](gpu-gc-stabilized.md) via resident-physcal. |
-| Outstanding | Twist and high-precision Lanczos refinement. |
+| Outstanding | High-precision Lanczos refinement. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -378,3 +378,15 @@ On witch in test profile C replay took 57.75 ms for PhysCal and 46.54 ms
 for one dense SR step. The runs uploaded 9,408 and 10,832 bytes in nine
 and thirteen calls and downloaded 576 and 932 bytes in one and three calls,
 respectively. There were two and seven waits.
+
+## Twist with fluctuating occupation
+
+Canonical and grand-canonical runners use a shared spin-orbital and
+coordinate table. GC evaluates each row in input order against the saved
+occupations, taking the complex exponential before averaging. The four
+output columns use the CPU formatter. [Two C spin weightings](../../tests/fixtures/gc_954/README.md)
+exercise the angle and magnitude as well as the complex mean, with
+1e-13 absolute and 1e-12 relative bounds. On witch the second test-profile
+run took 35.92 ms for C replay and 10.70 ms for eight XORWOW walkers.
+Uploads were 9,536 bytes in nine calls and 3,804 bytes in eight calls.
+Each downloaded 608 bytes in one call and synchronized twice.
