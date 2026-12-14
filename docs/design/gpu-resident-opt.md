@@ -97,7 +97,10 @@ The supplied-tape sampler remains available for independent checks.
 
 A run owns one walker ensemble, rather than a host optimizer per walker.
 Configurations, occupancy, inverse/Pfaffian caches and RNG stay resident.
-Measurements consume those inverse tables directly. Sparse Slater-basis
+PhysCal refreshes the sampled positions’ factors on device for first Lanczos,
+real SpinJastrow and [real spin projection](../../gpu/mvmc-gpu-cuda/tests/fixtures/sp746/README.md)
+before evaluating Green ratios. Other measurements can consume the carried
+inverse tables directly. Sparse Slater-basis
 contraction produces derivatives on the GPU, followed by FP64 BLAS moments,
 masked/stabilized covariance, native Cholesky solve, parameter gauge, Slater
 assembly and inverse refresh. No large sensitivity matrix or host sample

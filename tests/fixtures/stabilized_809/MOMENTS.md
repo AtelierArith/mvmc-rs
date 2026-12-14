@@ -72,9 +72,9 @@ Each trace triple is checked exactly on both runs.
 
 ## Device scope
 
-The public [four-site driver](../../../gpu/mvmc-gpu-cuda/src/stabilized.rs)
+The public [canonical driver](../../../gpu/mvmc-gpu-cuda/src/stabilized.rs)
 accepts a stabilized PhysCal namelist and an optimized-parameter file.
-It supports two electrons of each spin, normal real or complex orbitals,
+The original fixtures use two electrons of each spin, normal real or complex orbitals,
 one to four translations, Gutzwiller projection, spin-conserving Trans
 and CoulombIntra. Use one serial bin. The fixtures below use
 32 warmup sweeps, interval one and 256 samples. For example,
@@ -91,7 +91,7 @@ CUDA_VISIBLE_DEVICES=1 cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \
 ```
 
 The host builds the Slater planes using the existing CPU setup. The first
-kernel evaluates 36 balanced occupation keys with the resident complex
+kernel evaluates all balanced occupation keys (36 in the original fixtures) with the resident complex
 Pfaffian routine. As in that routine the unprojected orbital Pfaffian
 must fit in double precision. The kernel adds the complete on-site
 projection to the log magnitude once. Adding each site's exponent to
@@ -201,3 +201,44 @@ tenferro fit. The two uploads totaled 16,192 and 12,016 bytes respectively,
 including the sparse row tables. Both calls downloaded 3,368 bytes in
 two transfers and synchronized four times. The maximum absolute errors
 over all fields were 8.53e-14 and 1.43e-13 respectively.
+
+## Balanced sectors on two through eight sites
+
+The canonical driver uses a dense table of 4^Nsite keys and sparse signed
+operator rows. The eight-site limit keeps the largest table at 65,536 keys.
+Normal orbitals, equal nonzero spin populations below full filling, mobile
+electrons or pure local spins, one bin and a fixed seed are required. Mixed
+local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
+excluded. The host reuses the core diagonal and projection counters at setup.
+The GPU constructs the Pfaffians and powers, samples both chains and returns
+block sums to the same tenferro fit used on CPU.
+
+The reports six.dat, eight.dat and spin.dat are unmodified output files
+zvo_pl_out_001.dat from serial C mVMC 1.5.0 at
+`fbe4d1daeb152874e498d52a53259f3c6c0b290c` on Linux x86_64, GCC
+`-O3 -fno-fast-math -ffp-contract=off`, OpenBLAS and OpenMP single-threaded.
+To reproduce, copy the inputs from the directories below under tests/fixtures
+into separate empty directories and create output/ in each.
+
+* For six use complex_uhf/hubbard_chain_real/input and for eight use
+  native13_initialization/inputs/HubbardTetragonal. Only the input definitions
+  are reused. Remove BodyG lines in namelist.def, set NVMCCalMode and
+  NLanczosMode to 1, and append NLanczosStep 2 in modpara.def.
+* For spin use lanczos2_809/spin without those changes.
+* Append NLanczosEstimatorMode 1 in modpara.def in each case, then run
+  `vmc.out namelist.def initial.def` for the two Hubbard cases or
+  `vmc.out namelist.def zqp_opt.dat` for spin.
+
+The CUDA regression checks the header, rank and all eleven fields, then
+compares every sampled key, RNG state and draw count across two device runs.
+For six sites the condition number is 1627.78. A perturbation of four machine
+epsilons times the largest overlap eigenvalue in the smallest eigenvalue
+changes the condition by about 4 εξ² where ξ is the condition number.
+The condition difference was 6.89e-10. All other entries use the original
+comparison policy, including variance and the GEVP residual.
+
+On witch (shared RTX 3060, test profile) one call to run with the engine and
+host model prepared took 186.3 ms for six, 29.3 ms for spin and 160.6 ms
+for eight, including the first module load for six. Each used two uploads,
+two downloads and four synchronizations. Upload/download bytes were
+186040/4616, 8200/7208 and 3218616/4616 respectively.

@@ -442,7 +442,7 @@ pub fn finalize_oo_store(
 ///
 /// Shared with the tenferro measurement stage (issue #518), which starts from the same
 /// diagonal and adds the tensor-formulated transfer energy.
-pub(crate) fn calculate_hamiltonian_diagonal(ele_num: &[i64], data: &ExpertModeData) -> Complex64 {
+pub fn calculate_hamiltonian_diagonal(ele_num: &[i64], data: &ExpertModeData) -> Complex64 {
     let n_site = data.modpara.nsite.max(0) as usize;
     if n_site == 0 || ele_num.len() < 2 * n_site {
         return Complex64::new(0.0, 0.0);
