@@ -1,7 +1,7 @@
 # Resident grand-canonical PhysCal and dense SR
 
 [Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
-Use the dedicated GC PhysCal runner or the dense SR library function below. The standard mvmc-cuda commands still reject grand-canonical inputs.
+Use the GC PhysCal runner below and `mvmc-cuda resident-opt` for dense SR.
 
 | Stage | Library support |
 | --- | --- |
@@ -10,8 +10,8 @@ Use the dedicated GC PhysCal runner or the dense SR library function below. The 
 | Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
-| Optimization | One direct dense SR update with `run_gc_sr_step`. |
-| Outstanding | Multi-step optimization, restarts, multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
+| Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
+| Outstanding | Multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -238,13 +238,83 @@ parameter component with [mVMC 1.5.0 records](../../tests/fixtures/gc_811/README
 and repeats an eight-walker XORWOW run. The table reports the second
 XORWOW call, from parsing through the result on an open engine on
 `witch` (RTX 3060 device 0, test profile, 64 samples). Each run has 12
-uploads, three downloads and six explicit waits, including the raw Opt
+uploads, three downloads and seven explicit waits, including the raw Opt
 product fallback on this host. Storage counts the derivative and energy
 tensors, both contraction results and the derivative index and scale
 tables. It excludes sampling storage, solve workspace and provider overhead.
 
 | Case | C replay maximum parameter component error | XORWOW ms | H2D bytes | D2H bytes | SR tensor and table bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| General | 7.64e-16 | 5.733 | 4480 | 676 | 126432 |
-| AP | 0 | 6.557 | 4512 | 372 | 52560 |
-| S=1 | 4.45e-16 | 37.741 | 31032 | 340 | 57648 |
+| General | 7.64e-16 | 18.031 | 4480 | 676 | 126432 |
+| AP | 0 | 19.615 | 4512 | 372 | 52560 |
+| S=1 | 4.45e-16 | 82.205 | 31032 | 340 | 57648 |
+
+## Multi-step dense SR
+
+`mvmc-cuda resident-opt` dispatches `NGrandCanonical=1` inputs to
+[`run_gc_opt`](../../gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs).
+For a three-step example, run from the repository root on a CUDA host.
+
+```sh
+input=tests/fixtures/gc_811/general
+cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --bin mvmc-cuda -- \
+  resident-opt "$input/namelist_opt.def" gc-opt --walkers 8 --steps 3
+```
+
+The initial parameters default to the neighboring `initial.def`. Supply a
+parameter record after the output directory to override it. By default,
+one XORWOW walker supplies each requested sample. Fewer walkers must
+divide NVMCSample evenly. The interval in proposals must be a positive
+multiple of Nsite and warmup must be divisible by the interval.
+`--gc-c-replay` selects a single SFMT chain and preserves every unused
+word of its uploaded tape. XORWOW uses one persistent generator and
+fills a fresh fixed-size slab per update, discarding unused padding.
+Its tape capacity stays independent of the number of updates.
+
+Walker rows, operator tables, SR tensors and the generator stay on GPU.
+After each solve the host receives the summary, solver status and one
+shared parameter vector. It writes the pre-update history and rebuilds
+the shared Slater table from the new parameters. Each subsequent step
+checks every restored row. Valid rows perform one extra sweep. A row
+that becomes a node retries its sector and performs the full warmup.
+For finite S > 0 the runner tries the saved count, any explicit
+NGCInitNelec, then admissible sectors by distance with lower counts
+first. A node without a pair-function change fails the same fingerprint
+check as in C. For S = 0 a newly forbidden count falls back to the
+configured count or vacuum, with four particles if the translation
+weights cancel the vacuum. The CPU output routines also write particle moments
+and the final NSROptItrSmp means and deviations of post-update parameters
+paired with their pre-update energies.
+
+The ignored CUDA test `gc_resident_opt_series_matches_c` compares every
+numeric column in the history, particle moments, parameter history and
+restart against [C 1.5.0](../../tests/fixtures/gc_822/opt_series/README.md).
+It runs three steps with 64 samples per step and a two-record window.
+The table gives the range of two measurements of the second eight-walker invocation, including parsing
+and output on `witch`, RTX 3060 device 0 in the test profile. SR tensors
+and derivative tables retain the one-step sizes above. Tape bytes are
+four bytes per word times eight walkers, including startup retries.
+RawExec reports 24 uploads, eleven downloads and 21 explicit synchronizations
+per invocation. The GPU was shared with other tests during these measurements.
+
+| Case | Maximum absolute C replay error | XORWOW ms | H2D bytes | D2H bytes | Device tape bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| General | 7.11e-15 | 14.628–61.768 | 8784 | 2036 | 27392 |
+| AP | 1.34e-15 | 15.909–55.775 | 7792 | 1124 | 37632 |
+| S=1 | 3.56e-15 | 92.581–221.733 | 65240 | 1028 | 76672 |
+
+When NVMCWarmUp exceeds one, a four-byte aggregate flag per later
+step lets the host skip extra warmup launches if all rows were restored.
+The per-row flags and cursors stay on device. The flag array costs
+four bytes per walker plus four bytes. Multi-step tape capacity covers
+all possible restart sectors. SFMT replay reserves that budget for each
+step and advances the existing cursor only on actual draws.
+
+`gc_restore_mixed_rows_follow_c_tape` checks the AP and S=1 active
+labels and total draw counts against C after forcing a node beside a
+valid walker. Changing full warmup from eight to zero preserves the
+valid row and its cursor at every save.
+`gc_restore_triplet_uses_nearest_permitted_sector` verifies all saved
+labels after an antisymmetric update forbids the saved and requested
+particle count. The [reference](../../tests/fixtures/gc_822/s1_restore/README.md)
+is a C cold start with the equivalent ordered sectors and tape.

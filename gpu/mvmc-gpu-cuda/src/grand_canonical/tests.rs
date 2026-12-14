@@ -56,7 +56,10 @@ fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer>
     Ok(buffer)
 }
 
-fn download<T: Copy + Default>(exec: &RawExec<'_, '_>, buffer: &DeviceBuffer) -> Result<Vec<T>> {
+pub(super) fn download<T: Copy + Default>(
+    exec: &RawExec<'_, '_>,
+    buffer: &DeviceBuffer,
+) -> Result<Vec<T>> {
     let mut values = vec![T::default(); buffer.byte_len() / size_of::<T>()];
     // SAFETY: download consumes the exact allocation and completes before use.
     unsafe { exec.download(&mut values, exec.ptr(buffer)?)? };
