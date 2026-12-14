@@ -364,3 +364,116 @@ fn physcal_window_variance_vanishes_for_number_eigenstate() {
         .iter()
         .all(|g| g.green_one.is_empty()));
 }
+
+// Recover the P/P U8 input from the AP/P U4 fixture, avoiding a second
+// copy of the 64-site interaction, translation and orbital maps. Only
+// the boundary signs, U and optimized parameters differ.
+fn periodic_square_746() -> std::path::PathBuf {
+    use crate::opt::{antiperiodic_tests::square_input, scope_tests::edited_from};
+    use std::fs;
+    let path = edited_from(
+        &square_input(),
+        "sp746",
+        &[("modpara.def", "NMPTrans       -4", "NMPTrans        4")],
+    );
+    for (file, from, to) in [
+        ("coulombintra.def", "4.000000000000000", "8.000000000000000"),
+        ("trans.def", "-1.000000000000000", "1.000000000000000"),
+        ("qptransidx.def", " -1\n", "  1\n"),
+    ] {
+        let file = path.with_file_name(file);
+        fs::write(&file, fs::read_to_string(&file).unwrap().replace(from, to)).unwrap();
+    }
+    let idx = path.with_file_name("orbitalidx.def");
+    let mut unsigned = String::new();
+    for row in fs::read_to_string(&idx).unwrap().lines() {
+        let row = if row.split_whitespace().count() == 4 {
+            row.rsplit_once(' ').unwrap().0.trim_end()
+        } else {
+            row
+        };
+        unsigned.push_str(row);
+        unsigned.push('\n');
+    }
+    fs::write(idx, unsigned).unwrap();
+    path
+}
+
+#[test]
+#[ignore = "CUDA, captured spin-projected walker from #746 against CPU C-order refactor"]
+fn physcal_refreshes_spin_projection_before_measuring() {
+    use crate::opt::antiperiodic_tests::square_config;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sp746");
+    let packet = std::fs::read_to_string(root.join("walker149.txt")).unwrap();
+    let (positions, words) = packet.split_once('\n').unwrap();
+    let initial = positions
+        .split_whitespace()
+        .map(|x| x.parse::<i32>().unwrap())
+        .collect::<Vec<_>>();
+    let tape = words
+        .split_whitespace()
+        .map(|x| x.parse::<u32>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(tape.len(), 55 * 5);
+    let path = periodic_square_746();
+    let config = OptConfig {
+        interval: Some(tape.len() / 5),
+        ..square_config()
+    };
+    let model = Model::prepare_physcal(&path, &config, Some(&root.join("zqp_opt.dat"))).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let ops = Operators::prepare(&model).unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut state = State::prepare_with_derivatives(&mut backend, model, &config, false).unwrap();
+    state.resident.delayed_updates = false;
+    state.initialize(&mut backend).unwrap();
+    let measurement = Measurement::prepare(&mut backend, ops, &state, false).unwrap();
+    super::projected_tests::upload_saved_samples(&mut backend, &state, &initial);
+    state
+        .resident
+        .advance_with_tape(&mut backend, &tape)
+        .unwrap();
+
+    // Compare the very same configuration even if rounding in a rank-two
+    // update changes a later decision. No stale GPU value is an oracle.
+    let (positions, ip, values) = with_raw_exec(&mut backend, "square.sp.sample", |exec| {
+        let sampler = &state.resident.sampler;
+        let positions = download::<i32>(exec, &sampler.ele, 64)?;
+        assert!(download::<i32>(exec, &sampler.aw, 1)?[0] > 0);
+        measurement.observe(exec, &state, 0)?;
+        assert_eq!(positions, download::<i32>(exec, &sampler.ele, 64)?);
+        Ok((
+            positions,
+            download::<f64>(exec, &state.buffers.overlaps, 1)?[0],
+            download::<f64>(exec, &measurement.values, state.model.energies.len())?,
+        ))
+    })
+    .unwrap();
+    let report = measurement.result(&mut backend, &state).unwrap();
+    let mut cpu = crate::opt::dh_tests::Cpu::new(&state.model, &state.model.parameters);
+    let expected = cpu.evaluate(&positions);
+    let rounding = budget(0, 64, expected.kappa);
+    let ip_scale = cpu
+        .state
+        .slater_matrix
+        .pf_m_real
+        .iter()
+        .zip(&state.model.weights)
+        .map(|(p, w)| (p * w).abs())
+        .sum::<f64>();
+    let scale = state
+        .model
+        .energies
+        .iter()
+        .zip(&values)
+        .map(|(a, b)| (a * b).abs())
+        .sum::<f64>();
+    println!(
+        "spin-projected E={} CPU={} IP={ip:e} CPU={:e} kappa={:e}",
+        report.energy, expected.energy, expected.ip, expected.kappa
+    );
+    // Existing square-fixture error model, using the condition of the
+    // freshly factored planes and the absolute term sums.
+    assert!((ip - expected.ip).abs() <= rounding * ip_scale);
+    assert!((report.energy - expected.energy).abs() <= 1e-13 + rounding * scale);
+}

@@ -1,12 +1,12 @@
-//! Resident moves, endpoint evaluation and PhysCal for general GC.
+//! Resident moves, endpoint evaluation and PhysCal for general and anti-parallel GC.
 
 mod physcal;
-pub use physcal::{run_general_gc_physcal, GeneralGcSampling};
+pub use physcal::{run_gc_physcal, GcSampling};
 
 mod endpoints;
 pub use endpoints::GeneralGcEndpoints;
 
-use tenferro_ext::raw_exec::{at, Arg, DeviceBuffer, DeviceRng, RawExec};
+use tenferro_ext::raw_exec::{Arg, DeviceBuffer, DeviceRng, RawExec};
 use tenferro_tensor::{Error, Result};
 
 const SOURCE: &str = include_str!("grand_canonical.cu");
@@ -104,7 +104,7 @@ impl GeneralGcWalkers {
         rng: &mut DeviceRng,
     ) -> Result<GeneralGcProposal<'_>> {
         rng.fill_u32(exec, &mut self.tape, self.walkers as usize * 4)?;
-        self.enqueue_proposal(exec, &self.tape, 0)?;
+        self.enqueue_proposal(exec, &self.tape)?;
         Ok(GeneralGcProposal(self))
     }
 
@@ -119,19 +119,11 @@ impl GeneralGcWalkers {
                 "proposal tape must contain four u32 words per walker",
             ));
         }
-        self.enqueue_proposal(exec, tape, 0)?;
+        self.enqueue_proposal(exec, tape)?;
         Ok(GeneralGcProposal(self))
     }
 
-    fn enqueue_proposal(
-        &self,
-        exec: &RawExec<'_, '_>,
-        tape: &DeviceBuffer,
-        word_offset: usize,
-    ) -> Result<()> {
-        if self.tape.len() > tape.len().saturating_sub(word_offset) {
-            return Err(invalid("GC proposal tape offset outside buffer"));
-        }
+    fn enqueue_proposal(&self, exec: &RawExec<'_, '_>, tape: &DeviceBuffer) -> Result<()> {
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
         let p = |buffer| exec.ptr(buffer).map(Arg::P);
         // SAFETY: owned buffers match the checked dimensions and exact tape size.
@@ -146,7 +138,7 @@ impl GeneralGcWalkers {
                     p(&self.candidate)?,
                     p(&self.moves)?,
                     p(&self.probabilities)?,
-                    Arg::P(at(exec.ptr(tape)?, word_offset)),
+                    p(tape)?,
                     Arg::I(self.orbitals),
                     Arg::I(self.walkers),
                 ],

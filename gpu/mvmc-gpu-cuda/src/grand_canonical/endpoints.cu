@@ -29,8 +29,8 @@ __device__ double gc_ratio(const int* old_occ, const int* new_occ, const int* te
 // Accumulate in C projection order with one scratch plane. rc_gather
 // reads -S[col,row] = S[row,col], including C's (-1)^(n/2) conversion.
 // Mask proven symmetry zeros only after reduction and preserve nonfinite sums.
-__device__ rcx gc_ip(const int* labels, int n, const rcx* slater, int orbitals,
-    rcx* A, const rcx* weights, int planes, int empty_zero) {
+__device__ rcx gc_ip(const int* labels, const int* occ, int n, const rcx* slater, int orbitals,
+    rcx* A, const rcx* weights, int planes, int empty_zero, int spin, int triplet) {
   rcx ip = rc(0., 0.);
   rcx* vec = A + (size_t)orbitals * orbitals;
   for (int q = 0; q < planes; ++q) {
@@ -39,7 +39,19 @@ __device__ rcx gc_ip(const int* labels, int n, const rcx* slater, int orbitals,
     ip = rc_add(ip, rc_mul(weights[q], pf));
     __syncthreads();
   }
-  if (empty_zero && (n == 0 || n == orbitals) && rc_finite(ip)) return rc(0., 0.);
+  if (!rc_finite(ip)) return ip;
+  if (empty_zero && (n == 0 || n == orbitals)) return rc(0., 0.);
+  // -2 is general, -1 is antiparallel without spin integration, S >= 0
+  // selects the Gauss-Legendre projection. See Wave::forbidden.
+  if (spin >= -1) {
+    int up = 0, singles = 0;
+    for (int i = 0; i < orbitals / 2; ++i) {
+      up += occ[i];
+      singles += occ[i] != occ[i + orbitals / 2];
+    }
+    if (2 * up != n || singles < 2 * spin ||
+        (triplet && (n / 2) % 2 != spin % 2)) return rc(0., 0.);
+  }
   return ip;
 }
 
@@ -48,7 +60,7 @@ __device__ rcx gc_ip(const int* labels, int n, const rcx* slater, int orbitals,
 extern "C" __global__ void gc_general_endpoints(const int* current, const int* candidate,
     const rcx* slater, const int* terms, const double* parameters, int* difference,
     rcx* scratch, double* endpoints, int orbitals, int nterms, int nproj, int spin_offset,
-    const rcx* weights, int planes, int empty_zero) {
+    const rcx* weights, int planes, int empty_zero, int spin, int triplet) {
   const size_t w = blockIdx.x;
   const int tid = threadIdx.x;
   const size_t stride = 1 + 2 * (size_t)orbitals;
@@ -64,7 +76,7 @@ extern "C" __global__ void gc_general_endpoints(const int* current, const int* c
   for (int side = 0; side < 2; ++side) {
     const int* row = side ? to : from;
     const int n = row[0];
-    const rcx ip = gc_ip(row + 1, n, slater, orbitals, A, weights, planes, empty_zero);
+    const rcx ip = gc_ip(row + 1, row + 1 + orbitals, n, slater, orbitals, A, weights, planes, empty_zero, spin, triplet);
     if (tid == 0) {
       out[2 * side] = log(rc_abs(ip));
       out[2 * side + 1] = atan2(ip.im, ip.re);
