@@ -120,7 +120,7 @@ statistics code as in the CPU runner combines these sums and the fitted
 second moment. The validation trace and scales are retrieved for checks.
 Across the sampling kernels the RNG makes 2,688 proposals. Generating Krylov
 amplitudes from arbitrary inputs, grand-canonical
-sampling and integration with the standard PhysCal CLI remain open.
+sampling and multi-bin execution remain open. The resident-physcal CLI uses this driver for the supported stabilized inputs.
 
 ```sh
 CUDA_VISIBLE_DEVICES=1 cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \

@@ -375,6 +375,47 @@ pub struct StabilizedStatistics {
 }
 
 impl StabilizedFit {
+    /// Format the C version-two report for a completed fit and final chain.
+    pub fn format_report(
+        &self,
+        stats: &StabilizedStatistics,
+        chains: usize,
+        samples: usize,
+        ess: f64,
+        streamed_row_terms: Option<i64>,
+    ) -> String {
+        let total = chains * samples;
+        let blocks = self.blocks;
+        let StabilizedStatistics {
+            energy,
+            variance,
+            energy_se,
+            variance_se,
+        } = *stats;
+        let fit = self;
+        let n = self.coeff.len();
+        let tau = total as f64 / (2. * ess);
+        let rank = fit.rank;
+        let order = n - 1;
+        let (header, label, extra) = if let Some(terms) = streamed_row_terms {
+            (
+                "independent_power_lanczos version=2 basis={Psi,HprimePsi}".to_owned(),
+                " streamed_row_terms",
+                format!(" {terms}"),
+            )
+        } else {
+            (
+                format!("stabilized_power_lanczos version=2 order={order}"),
+                "",
+                "".into(),
+            )
+        };
+        format!("# {header} chains={chains} samples_per_chain={samples} coefficient_samples={total} final_samples={total} blocks={blocks}\n\
+        # energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual{label}\n\
+        {:.18e} {energy_se:.18e} {:.18e} {variance_se:.18e} {:.18e} {:.18e} {tau:.18e} {ess:.18e} {rank} {:.18e} {:.18e}{extra}\n",
+        energy.re,variance.re,energy.im,variance.im,fit.condition,fit.residual)
+    }
+
     /// C uses the largest divisor in 4..=16 with at least two samples per block.
     pub fn block_count(length: usize) -> Result<usize, String> {
         (4..=(length/2).min(16)).rev().find(|&b|length.is_multiple_of(b))
@@ -618,32 +659,9 @@ pub(crate) fn run(
         x.reduce(r);
     }
     r.allreduce_sum_f64(std::slice::from_mut(&mut ess));
-    let StabilizedStatistics {
-        energy,
-        variance,
-        energy_se,
-        variance_se,
-    } = fit.statistics(&energies, total)?;
-    let tau = total as f64 / (2. * ess);
-    let rank = fit.rank;
-    let order = n - 1;
-    let (header, label, extra) = if independent {
-        (
-            "independent_power_lanczos version=2 basis={Psi,HprimePsi}".to_owned(),
-            " streamed_row_terms",
-            format!(" {terms}"),
-        )
-    } else {
-        (
-            format!("stabilized_power_lanczos version=2 order={order}"),
-            "",
-            "".into(),
-        )
-    };
-    let text=format!("# {header} chains={chains} samples_per_chain={samples} coefficient_samples={total} final_samples={total} blocks={blocks}\n\
-        # energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual{label}\n\
-        {:.18e} {energy_se:.18e} {:.18e} {variance_se:.18e} {:.18e} {:.18e} {tau:.18e} {ess:.18e} {rank} {:.18e} {:.18e}{extra}\n",
-        energy.re,variance.re,energy.im,variance.im,fit.condition,fit.residual);
+    let stats = fit.statistics(&energies, total)?;
+    let energy = stats.energy;
+    let text = fit.format_report(&stats, chains, samples, ess, independent.then_some(terms));
     let output = (|| {
         if let Some(dir) = dir.filter(|_| r.is_output_root()) {
             let head = &p.c_data_file_head;

@@ -556,7 +556,7 @@ fn stabilized_independent_operators_match_c() {
             check_numeric(kind, &values, &expected[..11]);
             assert!(report.fit.residual < 1e-12);
             assert_eq!(report.fit.rank, expected[8] as usize);
-            assert_eq!(report.streamed_row_terms, Some(expected[11] as u64));
+            assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
         }
     }
 }
