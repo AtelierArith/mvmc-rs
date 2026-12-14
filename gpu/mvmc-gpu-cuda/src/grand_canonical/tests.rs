@@ -410,6 +410,7 @@ pub(super) mod numerical_comparison;
 fn general_gc_physcal_matches_c_outputs() {
     for (case, bytes) in [
         ("gc_811/general", 576),
+        ("gc_953", 704),
         ("gc_822/projected", 688),
         ("gc_811/ap", 1408),
         ("gc_811/s1", 1664),
@@ -423,7 +424,7 @@ fn check_physcal(case: &str, bytes: u64) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(case);
-    let initial = if case == "gc_822/projected" {
+    let initial = if matches!(case, "gc_822/projected" | "gc_953") {
         model_path(false)
     } else {
         root.clone()
@@ -470,7 +471,12 @@ fn check_physcal(case: &str, bytes: u64) {
             ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
         ]
         .into_iter()
-        .chain((case != "gc_811/general").then_some(("zvo_anomalousg_001.dat", 1e-13, 1e-12)))
+        .chain((case == "gc_953").then_some(("zvo_cisajscktaltex_001.dat", 1e-13, 1e-12)))
+        .chain((!matches!(case, "gc_811/general" | "gc_953")).then_some((
+            "zvo_anomalousg_001.dat",
+            1e-13,
+            1e-12,
+        )))
         .chain(matches!(case, "gc_811/ap" | "gc_811/s1").then_some((
             "zvo_NBodyG_001.dat",
             1e-13,
