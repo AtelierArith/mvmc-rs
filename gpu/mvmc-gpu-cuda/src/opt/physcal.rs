@@ -160,12 +160,16 @@ pub fn run_gpu_phys_cal_from_namelist(
     path: impl AsRef<Path>,
     config: PhysCalConfig,
 ) -> Result<PhysCalResult, String> {
-    run_gpu_phys_cal_with_support(path, config, |_, _| Ok(()))
+    run_gpu_phys_cal_with_support(
+        mvmc_core::ExpertInput::parse_namelist(path)?,
+        config,
+        |_, _| Ok(()),
+    )
 }
 
 /// Report support diagnostics before enforcing strict mode or solving for alpha.
 pub fn run_gpu_phys_cal_with_support(
-    path: impl AsRef<Path>,
+    input: mvmc_core::ExpertInput,
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
@@ -178,7 +182,7 @@ pub fn run_gpu_phys_cal_with_support(
         initial_def: config.initial_def,
         nsteps: 1,
     };
-    let model = Model::prepare_physcal(path.as_ref(), &sampling, config.opt_para.as_deref())?;
+    let model = Model::prepare_input(input, &sampling, true, config.opt_para.as_deref())?;
     sampling.nsteps = config.nsamples.map(Ok).unwrap_or_else(|| {
         usize::try_from(model.data.modpara.n_data_qty_smp)
             .map_err(|_| "negative PhysCal window count".to_string())

@@ -208,6 +208,7 @@ impl Model {
         Self::prepare_input(ExpertInput::parse_namelist(path)?, config, false, None)
     }
 
+    #[cfg(test)]
     pub fn prepare_physcal(
         path: &Path,
         config: &OptConfig,

@@ -165,3 +165,19 @@ for numerical bounds, exact RNG/discrete checks and optional regeneration.
 Transfer counters cover explicit raw-execution operations; they do not count
 every operation inside native CUDA libraries. The benchmark report records the
 full warmed API boundary, which includes Rust's internal state teardown.
+
+## Stabilized Power-Lanczos
+
+Run `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR` with
+`NVMCCalMode=1`, `NLanczosMode=1` and `NLanczosEstimatorMode=1`.
+The CLI routes this input to the canonical
+[FourSiteLanczos driver](../../gpu/mvmc-gpu-cuda/src/stabilized.rs).
+It writes only `<CDataFileHead>_pl_out_NNN.dat` using the shared CPU
+formatter. The index is NDataIdxStart. Green windows are unavailable.
+
+The driver accepts one bin, one chain, two electrons per spin on four
+sites, real or complex normal orbitals, one spin plane and one to four
+positive translations. Orders one and two use the physical Hamiltonian.
+An independent operator requires order one. The chains use C's
+domain-separated generators. See [tested inputs, sampling controls and
+timings](../../tests/fixtures/stabilized_809/MOMENTS.md) for details.

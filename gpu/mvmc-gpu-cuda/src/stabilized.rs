@@ -52,7 +52,20 @@ pub struct FourSiteReport {
     pub statistics: StabilizedStatistics,
     pub effective_samples: f64,
     pub tau_int: f64,
-    pub streamed_row_terms: Option<u64>,
+    pub streamed_row_terms: Option<i64>,
+}
+
+impl FourSiteReport {
+    /// The same report written by CPU PhysCal.
+    pub fn format_report(&self) -> String {
+        self.fit.format_report(
+            &self.statistics,
+            1,
+            self.samples,
+            self.effective_samples,
+            self.streamed_row_terms,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -70,7 +83,16 @@ impl FourSiteLanczos {
         namelist: impl AsRef<Path>,
         restart: impl AsRef<Path>,
     ) -> Result<Self, String> {
-        let prepared = mvmc_core::prepare_phys_cal_from_namelist(namelist, restart, "cmp", None)?;
+        Self::from_input(
+            mvmc_core::ExpertInput::parse_namelist(namelist)?,
+            restart.as_ref(),
+        )
+    }
+
+    /// Prepare from an already parsed Expert namelist.
+    pub fn from_input(input: mvmc_core::ExpertInput, restart: &Path) -> Result<Self, String> {
+        let prepared =
+            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
         Self::prepare(prepared.data)
     }
 
@@ -89,6 +111,7 @@ impl FourSiteLanczos {
         }
         if m.nsite != 4
             || m.nelec != 2
+            || !matches!(m.nex_update_path, 0 | 1)
             || m.nlocspin != 0
             || m.two_sz != 0
             || m.grand_canonical
@@ -399,7 +422,7 @@ impl FourSiteLanczos {
             fit,
             statistics,
             effective_samples,
-            streamed_row_terms: self.independent.then_some(values[3] as u64),
+            streamed_row_terms: self.independent.then_some(values[3] as i64),
             tau_int: 0.5 * self.samples as f64 / effective_samples,
         })
     }
