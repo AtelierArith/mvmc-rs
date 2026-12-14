@@ -202,10 +202,10 @@ including the sparse row tables. Both calls downloaded 3,368 bytes in
 two transfers and synchronized four times. The maximum absolute errors
 over all fields were 8.53e-14 and 1.43e-13 respectively.
 
-## Balanced sectors on two through eight sites
+## Balanced sectors on two through ten sites
 
 The canonical driver uses a dense table of 4^Nsite keys and sparse signed
-operator rows. The eight-site limit keeps the largest table at 65,536 keys.
+operator rows. The ten-site limit caps the table at 1,048,576 keys.
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
 local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
@@ -272,3 +272,75 @@ The CUDA test checks that its log remains finite, compares every trace
 triple and uses the original report bounds for all eleven fields.
 The maximum absolute report differences were 8.53e-14 for uniform
 rescaling and 6.75e-14 for the mixed case on witch.
+
+## Ten-site checks for #970
+
+At ten sites the device allocates 96 MiB for the powers and 24 MiB for
+density and local energy. The model adds 16 MiB for diagonal data, 8 MiB
+plus one double per operator offset table, 24 bytes per sparse term and
+the weighted Slater planes. The two cases below have 63,504 and 100
+balanced configurations. Both use the shared tenferro fit on the CPU.
+The CUDA kernels retain the indexed sparse row traversal and the
+resident Pfaffian routine. The table grows fourfold per additional site.
+
+Use the same C 1.5.0 commit, source hash, compiler flags and single-threaded
+OpenBLAS setup as above. Copy the files under
+`tests/fixtures/native_c_physcal_181/hubbard_chain_lanczos1/inputs`
+and its sibling `zqp_opt.dat` into a fresh directory per case. Only the
+input and restart are reused. Remove the BodyG lines from namelist.def.
+Set NVMCSample to 256, NLanczosStep and NLanczosEstimatorMode to 1,
+and Ncond to 10 for ten or 18 for ten-high. Create output/ and run
+`vmc.out namelist.def zqp_opt.dat`. Store output/zvo_pl_out_001.dat as
+the corresponding .dat file. Use the [trace procedure](README.md#rng-trace)
+to save each .state file. Both probe reports matched the ordinary reports.
+
+For ten-high.moments use the moment probe above with the four-site loop
+replaced by one evaluation at key 523775, the first balanced key.
+The following generates the endpoint and fit probes from the repository
+root. Apply each separately to a clean copy of the same source, rebuild
+and run on ten-high. Concatenate the amplitude line from the first
+stderr stream and the scales, coeff and moment lines from the second.
+
+```sh
+probe=c_toolbox/stabilized_809/moments.sed
+sed -n '1p;3s/!= 4/!= 10/p;4s/for (.*) {/{ uint64_t key = 523775;/p;6,14p' "$probe" > endpoint.sed
+sed -n '15,$p' "$probe" > fit.sed
+```
+
+For nine electrons per spin the reversed occupied axes already supply
+the CPU orientation factor of −1. Applying it twice flipped the phase
+of all three values while leaving the sampled probabilities unchanged.
+After correction the first endpoint has three negative phases. Its
+first log magnitude is −15.515158994678035 on CUDA and
+−15.515158994678034 in C. Across the three logs the maximum absolute
+difference was 3.56e−15. All 512 triples matched C on each of two GPU
+passes at each filling.
+
+The ten-high overlap has unit-diagonal correlation 0.99992450535726
+and condition number κ = 26490.946. The pilot scales differed by at most
+8.89e−16, the raw H² totals by 8.15e−10 on a scale of 312236 and the
+fitted coefficients by 1.59e−12. All use the original moment bounds.
+The C final variance estimate is negative (−7.70434). Subtracting the
+squared final energy from the fitted second moment gave a difference
+of 1.57e−9. For this fixture alone, use εκ times the squared energy
+for the variance and its jackknife error, where ε is binary64 epsilon.
+For the autocorrelation and effective count, scale the relative εκ
+estimate by the cancellation factor (|c₀|+|c₁|)/|c₀+c₁| ≈ 44 for
+comparable scaled basis terms. Use the six-site 4εκ² condition bound
+and require a GEVP residual below 1e−12. The energy, energy error and
+imaginary components retain the original bounds.
+
+On witch with an RTX 3060, run the following from gpu/mvmc-gpu-cuda.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  cargo nextest run --locked --run-ignored all --no-capture --retries 0 \
+  -E 'test(stabilized_ten_site_matches_c)'
+```
+
+One test-profile run measured 677.33 ms for ten (including first module
+load) and 27.54 ms for ten-high. Both timings cover model upload through
+the returned statistics, excluding host model preparation and diagnostics.
+RawExec recorded two uploads, two downloads and four synchronizations per
+case, with 42,151,592 and 25,226,792 bytes uploaded respectively and
+3,368 bytes downloaded each. Compute Sanitizer memcheck reported no errors.
