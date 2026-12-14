@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N]
-Ordinary grand-canonical inputs use XORWOW with NVMCSample total samples and
+Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
 Warmup and interval each allow up to 2147483647 proposals per walker.
