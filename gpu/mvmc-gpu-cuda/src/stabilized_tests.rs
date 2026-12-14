@@ -1,5 +1,5 @@
 //! Independent C 1.5.0 canonical pilot, coefficient and final streams.
-use super::stabilized::{Diagnostics, FourSiteLanczos, FourSiteReport};
+use super::stabilized::{CanonicalLanczos, CanonicalReport, Diagnostics};
 use num_complex::Complex64 as C;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
@@ -240,7 +240,7 @@ fn check_numeric(label: &str, actual: &[f64], expected: &[f64]) {
 }
 
 impl Case {
-    fn check_fit(&self, report: &FourSiteReport, diag: &Diagnostics) {
+    fn check_fit(&self, report: &CanonicalReport, diag: &Diagnostics) {
         let fit = &report.fit;
         let matrices = &diag.matrices;
         let d = self.d;
@@ -334,12 +334,12 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
 #[test]
 fn validates_four_site_input() {
     let mut data = load(&cases()[0]);
-    FourSiteLanczos::prepare(data.clone()).unwrap();
+    CanonicalLanczos::prepare(data.clone()).unwrap();
     data.modpara.grand_canonical = true;
-    assert!(FourSiteLanczos::prepare(data.clone()).is_err());
+    assert!(CanonicalLanczos::prepare(data.clone()).is_err());
     data.modpara.grand_canonical = false;
     data.modpara.nvmc_sample = 257;
-    assert!(FourSiteLanczos::prepare(data).is_err());
+    assert!(CanonicalLanczos::prepare(data).is_err());
 }
 #[test]
 #[ignore = "CUDA, scaled canonical Power-Lanczos fit and final chain"]
@@ -348,7 +348,7 @@ fn stabilized_moments_match_c() {
     for case in cases() {
         let data = load(&case);
         let projection = data.gutzwiller_terms[0].value.re;
-        let model = FourSiteLanczos::prepare(data).unwrap();
+        let model = CanonicalLanczos::prepare(data).unwrap();
         let mut diag = Diagnostics::default();
         for _ in 0..2 {
             let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
@@ -446,7 +446,7 @@ fn stabilized_variable_sampling_matches_c() {
         data.modpara.nvmc_sample = count;
         data.modpara.nvmc_warmup = warm;
         data.modpara.nvmc_interval = interval;
-        let model = FourSiteLanczos::prepare(data).unwrap();
+        let model = CanonicalLanczos::prepare(data).unwrap();
         let mut diag = Diagnostics::default();
         let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
         assert_eq!((report.samples, report.blocks), (count as usize, blocks));
@@ -515,7 +515,7 @@ fn stabilized_independent_operators_match_c() {
             .unwrap()
             .replace("CoulombIntra  coulombintra.def", "InterAll interall.def");
         fs::write(&list, format!("{physical}{kind} {operator}\n")).unwrap();
-        let model = FourSiteLanczos::from_namelist(list, dir.join("zqp_opt.dat")).unwrap();
+        let model = CanonicalLanczos::from_namelist(list, dir.join("zqp_opt.dat")).unwrap();
         fs::remove_dir_all(dir).unwrap();
         let expected: Vec<f64> = fs::read_to_string(oracle.join(format!("{kind}.dat")))
             .unwrap()
@@ -557,6 +557,100 @@ fn stabilized_independent_operators_match_c() {
             assert!(report.fit.residual < 1e-12);
             assert_eq!(report.fit.rank, expected[8] as usize);
             assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_projected_and_spin_sectors_match_c() {
+    use std::{fs, path::Path};
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (name, input, restart) in [
+        ("six", "complex_uhf/hubbard_chain_real/input", "initial.def"),
+        ("spin", "lanczos2_809/spin", "zqp_opt.dat"),
+        (
+            "eight",
+            "native13_initialization/inputs/HubbardTetragonal",
+            "initial.def",
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!("cuda-sector-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for entry in fs::read_dir(fixtures.join(input)).unwrap() {
+            let from = entry.unwrap();
+            if from.path().is_file() {
+                fs::copy(from.path(), dir.join(from.file_name())).unwrap();
+            }
+        }
+        let params = dir.join("modpara.def");
+        let mut controls = fs::read_to_string(&params).unwrap();
+        let list = dir.join("namelist.def");
+        if name != "spin" {
+            let lines = fs::read_to_string(&list).unwrap();
+            fs::write(
+                &list,
+                lines
+                    .lines()
+                    .filter(|l| !l.contains("BodyG"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            )
+            .unwrap();
+            controls = controls
+                .replace("NVMCCalMode    0", "NVMCCalMode 1")
+                .replace("NLanczosMode   0", "NLanczosMode 1");
+            controls.push_str("\nNLanczosStep 2\n");
+        }
+        controls.push_str("NLanczosEstimatorMode 1\n");
+        fs::write(params, controls).unwrap();
+        let model = CanonicalLanczos::from_namelist(list, dir.join(restart)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let start = std::time::Instant::now();
+        let before = raw_exec_counters();
+        let report = model.run(&mut engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!("{name} {:?} {traffic:?}", start.elapsed());
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (2, 2, 4)
+        );
+        let mut trace = Diagnostics::default();
+        let mut repeat = Diagnostics::default();
+        model.execute(&mut engine, Some(&mut trace)).unwrap();
+        model.execute(&mut engine, Some(&mut repeat)).unwrap();
+        assert_eq!(trace.trace.len(), 6 * report.samples);
+        assert_eq!(trace.trace, repeat.trace);
+        assert!(report.streamed_row_terms.is_none());
+        let oracle =
+            fs::read_to_string(fixtures.join(format!("stabilized_809/{name}.dat"))).unwrap();
+        let actual = report.format_report();
+        assert!(actual.lines().take(2).eq(oracle.lines().take(2)));
+        let fields = |s: &str| {
+            s.lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (got, want) = (fields(&actual), fields(&oracle));
+        assert_eq!((got.len(), want.len()), (11, 11));
+        assert_eq!(report.fit.rank, want[8] as usize);
+        check_numeric(name, &got[..9], &want[..9]);
+        check_numeric(name, &got[10..], &want[10..]);
+        if name == "six" {
+            // An absolute perturbation of four eps * lambda_max in the small
+            // overlap eigenvalue changes lambda_max/lambda_min by ~4 eps kappa².
+            assert!((got[9] - want[9]).abs() <= 4.0 * f64::EPSILON * want[9].powi(2));
+        } else {
+            check_numeric(name, &got[9..10], &want[9..10]);
         }
     }
 }

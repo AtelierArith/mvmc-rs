@@ -427,7 +427,7 @@ fn general_gc_resident_endpoint_window() {
 }
 
 #[path = "../../../../tests/support/numerical_comparison.rs"]
-mod numerical_comparison;
+pub(super) mod numerical_comparison;
 
 #[test]
 #[ignore = "requires CUDA; C v1.5.0 GC PhysCal and resident XORWOW repeatability"]
@@ -435,6 +435,7 @@ fn general_gc_physcal_matches_c_outputs() {
     for (case, bytes) in [
         ("gc_811/general", 576),
         ("gc_952", 576),
+        ("gc_953", 704),
         ("gc_822/projected", 688),
         ("gc_811/ap", 1408),
         ("gc_811/s1", 1664),
@@ -448,7 +449,7 @@ fn check_physcal(case: &str, bytes: u64) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(case);
-    let initial = if case == "gc_822/projected" {
+    let initial = if matches!(case, "gc_822/projected" | "gc_953") {
         model_path(false)
     } else {
         root.clone()
@@ -495,7 +496,8 @@ fn check_physcal(case: &str, bytes: u64) {
             ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
         ]
         .into_iter()
-        .chain((!matches!(case, "gc_811/general" | "gc_952")).then_some((
+        .chain((case == "gc_953").then_some(("zvo_cisajscktaltex_001.dat", 1e-13, 1e-12)))
+        .chain((!matches!(case, "gc_811/general" | "gc_952" | "gc_953")).then_some((
             "zvo_anomalousg_001.dat",
             1e-13,
             1e-12,
@@ -689,4 +691,84 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
             .any(|(_, cursors)| cursors.iter().any(|&n| n != cursors[0])));
         assert_eq!(first, chain(), "{case}");
     }
+}
+
+#[test]
+#[ignore = "requires CUDA, verify indexed bins continue the C chain"]
+fn gc_physcal_continues_stream_across_bins() {
+    use std::{fs, path::Path, time::Instant};
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let work = std::env::temp_dir().join(format!("gc-bins-{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    for entry in fs::read_dir(fixtures.join("gc_811/ap")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|ext| ext == "def") {
+            fs::copy(&p, work.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let m = work.join("modpara.def");
+    fs::write(
+        &m,
+        fs::read_to_string(&m)
+            .unwrap()
+            .replace("NDataIdxStart  1", "NDataIdxStart  7")
+            .replace("NDataQtySmp    1", "NDataQtySmp    2"),
+    )
+    .unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let replay = GcSampling::CReplay;
+    let resident = GcSampling::Xorwow { walkers: 8 };
+    for (i, sampling) in [replay, replay, resident, resident].into_iter().enumerate() {
+        let out = work.join(i.to_string());
+        let before = raw_exec_counters();
+        let start = Instant::now();
+        run_gc_physcal(
+            &mut backend,
+            &work.join("namelist.def"),
+            &work.join("initial.def"),
+            &out,
+            sampling,
+        )
+        .unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!("GC bins {sampling:?} {:?} {traffic:?}", start.elapsed());
+        // Two result buffers, one aggregate restart bit, one set of uploads.
+        assert_eq!(traffic.download_calls, 3);
+        assert_eq!(traffic.download_bytes, 2 * 1408 + 4);
+        assert_eq!(traffic.upload_calls, if i < 2 { 9 } else { 8 });
+        if i == 2 {
+            continue;
+        }
+        let reference = if i == 3 {
+            work.join("2")
+        } else {
+            fixtures.join("gc_951")
+        };
+        let mut files = 0;
+        for entry in fs::read_dir(reference).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().is_none_or(|ext| ext != "dat") {
+                continue;
+            }
+            let file = p.file_name().unwrap().to_str().unwrap();
+            // Same bounds as single-bin #811 for 64 samples of 8x8 Pfaffian ratios.
+            let (abs, rel) = if file == "zvo_gc.dat" {
+                (1e-14, 1e-14)
+            } else {
+                (1e-13, 1e-12)
+            };
+            numerical_comparison::assert_numeric_text(
+                fs::read_to_string(out.join(file)).unwrap().trim(),
+                fs::read_to_string(&p).unwrap().trim(),
+                abs,
+                rel,
+                &[],
+                file,
+            );
+            files += 1;
+        }
+        assert_eq!(files, 13);
+        assert_eq!(fs::read_dir(out).unwrap().count(), files);
+    }
+    fs::remove_dir_all(work).unwrap();
 }

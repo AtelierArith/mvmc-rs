@@ -1,4 +1,4 @@
-//! Single-output GC PhysCal. Only initialization and final I/O run
+//! Indexed GC PhysCal. Initialization and per-bin output run
 //! on the host. The optional C tape is a single upload for reference replay.
 use super::{invalid, GeneralGcEndpoints, GeneralGcProposal, GeneralGcWalkers, THREADS};
 use mvmc_core::state::{PhysicalQuantities, SlaterElmFlat, VmcOptimizationState};
@@ -55,6 +55,7 @@ pub(super) struct Chain {
     tape: DeviceBuffer,
     cursors: DeviceBuffer,
     rng: Option<DeviceRng>,
+    fixed_endpoints: Option<GeneralGcEndpoints>,
     starts: DeviceBuffer,
     fresh: DeviceBuffer,
     burn_hash: Option<u64>,
@@ -102,6 +103,14 @@ impl Plan {
         if data.modpara.vmc_calc_mode != 1 {
             return Err("CUDA GC PhysCal requires NVMCCalMode=1".into());
         }
+        let p = &data.modpara;
+        if p.n_data_qty_smp <= 0
+            || p.n_data_idx_start
+                .checked_add(p.n_data_qty_smp - 1)
+                .is_none()
+        {
+            return Err("invalid GC PhysCal output range".into());
+        }
         Self::sampling(data, sampling)
     }
 
@@ -114,7 +123,7 @@ impl Plan {
             || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.lanczos_mode != 0
             || p.reweight != 0
-            || p.n_data_qty_smp != 1
+            || (p.vmc_calc_mode == 0 && p.n_data_qty_smp != 1)
             || p.nsplit_size != 1
             || p.nex_update_path != 0
             || p.rnd_seed < 0
@@ -124,7 +133,7 @@ impl Plan {
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC requires translation planes, one output, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
+            return Err("CUDA GC requires translation planes, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
         }
         for (name, _) in &data.namelist {
             if !matches!(
@@ -137,6 +146,7 @@ impl Plan {
                     | "anomalousg"
                     | "onebodyg"
                     | "twobodyg"
+                    | "twobodygex"
                     | "gutzwiller"
                     | "jastrow"
                     | "spinjastrow"
@@ -279,6 +289,17 @@ impl Plan {
         for t in &data.green_one_terms {
             ops.push(vec![id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
         }
+        // The parser has already reversed the second pair and added any
+        // implicit one-body rows. Index their per-sample values on device.
+        if data.green_two_ex_indices.len() != data.green_two_ex_terms.len() {
+            return Err("unresolved TwoBodyGEx rows".into());
+        }
+        for &(a, b) in &data.green_two_ex_indices {
+            if a.max(b) >= data.green_one_terms.len() {
+                return Err("invalid TwoBodyGEx one-body index".into());
+            }
+            ops.push(vec![0, 5, a as i32, b as i32]);
+        }
         for t in &data.green_two_terms {
             ops.push(vec![
                 id(t.site1, t.spin1)?,
@@ -316,6 +337,7 @@ impl Plan {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn run(
         &self,
         exec: &RawExec<'_, '_>,
@@ -368,7 +390,7 @@ impl Plan {
         let iterations = if data.modpara.vmc_calc_mode == 0 {
             data.modpara.nsr_opt_itr_step as usize
         } else {
-            1
+            data.modpara.n_data_qty_smp as usize
         };
         let startup = if iterations <= 1 {
             startup
@@ -412,6 +434,7 @@ impl Plan {
             rng,
             fresh: exec.alloc_bytes(4 * (count + 1))?,
             burn_hash: None,
+            fixed_endpoints: None,
             starts: upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
             ops: upload(exec, &self.ops)?,
             coefficients: upload(exec, &self.coefficients)?,
@@ -436,6 +459,7 @@ impl Plan {
             cursors,
             rng,
             starts,
+            fixed_endpoints,
             fresh,
             burn_hash,
             ops,
@@ -448,16 +472,37 @@ impl Plan {
         let hash = mvmc_core::gc::burn_hash(data);
         let unchanged = hash.is_some() && *burn_hash == hash;
         *burn_hash = hash;
-        let (projected, triplet) =
-            mvmc_core::gc::restored_spin_support(data).map_err(|e| invalid(&e))?;
-        let spin = if data.i_flg_orbital_general != 0 {
-            -2
+        // PhysCal holds the pairing planes fixed across all indexed bins.
+        // SR updates replace them, so their scratch stays scoped to one step.
+        let mut updated = None;
+        let model = if sr.is_some() {
+            &mut updated
         } else {
-            projected.map_or(-1, |s| s as i32)
+            fixed_endpoints
         };
-        let mut m = GeneralGcEndpoints::for_chain(exec, state, data, slater, spin, triplet)?;
+        if model.is_none() {
+            let (projected, triplet) =
+                mvmc_core::gc::restored_spin_support(data).map_err(|e| invalid(&e))?;
+            let spin = if data.i_flg_orbital_general != 0 {
+                -2
+            } else {
+                projected.map_or(-1, |s| s as i32)
+            };
+            *model = Some(GeneralGcEndpoints::for_chain(
+                exec, state, data, slater, spin, triplet,
+            )?);
+        }
+        let m = model.as_mut().unwrap();
+        let (spin, triplet) = (m.spin, m.triplet);
         let fields = 7 + 2 * (self.nop - self.coefficients.len());
+        let local = if data.green_two_ex_indices.is_empty() {
+            0
+        } else {
+            data.green_one_terms.len()
+        };
         let total = fields
+            .checked_add(2 * local)
+            .ok_or_else(|| invalid("GC one-body scratch too large"))?
             .checked_mul(count)
             .filter(|&n| n <= isize::MAX as usize / 8)
             .ok_or_else(|| invalid("GC sums too large"))?;
@@ -555,7 +600,7 @@ impl Plan {
                         ],
                     )?;
                 }
-                GeneralGcProposal(state).evaluate_and_commit(exec, &mut m)?;
+                GeneralGcProposal(state).evaluate_and_commit(exec, m)?;
                 // SAFETY: one decision per walker and one sticky i32 flag.
                 unsafe {
                     exec.launch(
@@ -612,6 +657,7 @@ impl Plan {
                         ptr(coefficients)?,
                         Arg::I(self.coefficients.len() as i32),
                         Arg::I(self.nop as i32),
+                        Arg::I(local as i32),
                         ptr(&sums)?,
                         ptr(&error)?,
                         sr_args[0],
@@ -680,10 +726,10 @@ pub(super) fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<De
     Ok(buffer)
 }
 
-/// Run one indexed GC PhysCal output. Supported sections are
+/// Run the indexed GC PhysCal bins from one continuous chain. Supported sections are
 /// OrbitalGeneral or OrbitalAntiParallel, TransSym, Gutzwiller, Jastrow,
 /// SpinJastrow, Trans, Coulomb, Hund, PairHop, Exchange, InterAll,
-/// NBodyInterAll, AnomalousTerm, AnomalousG, OneBodyG, direct TwoBodyG and NBodyG.
+/// NBodyInterAll, AnomalousTerm, AnomalousG, OneBodyG, TwoBodyG, TwoBodyGEx and NBodyG.
 pub fn run_gc_physcal(
     backend: &mut CudaEngine,
     namelist: &Path,
@@ -720,44 +766,57 @@ fn execute_physcal(
 ) -> std::result::Result<(), String> {
     let (mut data, _) = input.into_parts();
     let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
-    let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
-    let v = with_kernel_exec(backend, "gc.physcal", |exec| {
-        plan.run(
-            exec,
-            &data,
-            &state.slater_matrix.slater_elm,
-            replay,
-            |_, _, _| Ok(()),
-        )
-    })
-    .map_err(|e| e.to_string())?;
-    state.energy.wc = (data.modpara.nvmc_sample as f64).into();
-    state.energy.etot = Complex64::new(v[0], v[1]);
-    state.energy.etot2 = v[2].into();
-    state.energy.sztot = v[3].into();
-    state.energy.sztot2 = v[4].into();
-    state.gc.number = [v[5], v[6]];
-    state
-        .gc
-        .anomalous
-        .resize(data.anomalous_g.len(), Complex64::ZERO);
-    let mut phys =
-        PhysicalQuantities::zeros(data.green_one_terms.len(), 0, data.green_two_terms.len());
-    phys.phys_n_body_g
-        .resize(data.n_body_g.len(), Complex64::ZERO);
-    for (dst, &[re, im]) in phys
-        .phys_cis_ajs
-        .iter_mut()
-        .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
-        .chain(&mut phys.phys_n_body_g)
-        .chain(&mut state.gc.anomalous)
-        .zip(v[7..].as_chunks::<2>().0)
-    {
-        *dst = Complex64::new(re, im);
+    let mut chain = None;
+    for bin in 0..data.modpara.n_data_qty_smp as usize {
+        let v = with_kernel_exec(backend, "gc.physcal", |exec| {
+            if chain.is_none() {
+                let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
+                chain = Some(plan.chain(exec, &data, replay)?);
+            }
+            plan.run_inner(
+                exec,
+                &data,
+                &state.slater_matrix.slater_elm,
+                chain.as_mut().unwrap(),
+                bin != 0,
+                None,
+                |_, _, _| Ok(()),
+            )
+        })
+        .map_err(|e| format!("GC bin {bin}: {e}"))?;
+        state.energy.wc = (data.modpara.nvmc_sample as f64).into();
+        state.energy.etot = Complex64::new(v[0], v[1]);
+        state.energy.etot2 = v[2].into();
+        state.energy.sztot = v[3].into();
+        state.energy.sztot2 = v[4].into();
+        state.gc.number = [v[5], v[6]];
+        state
+            .gc
+            .anomalous
+            .resize(data.anomalous_g.len(), Complex64::ZERO);
+        let mut phys = PhysicalQuantities::zeros(
+            data.green_one_terms.len(),
+            data.green_two_ex_indices.len(),
+            data.green_two_terms.len(),
+        );
+        phys.phys_n_body_g
+            .resize(data.n_body_g.len(), Complex64::ZERO);
+        for (dst, &[re, im]) in phys
+            .phys_cis_ajs
+            .iter_mut()
+            .chain(&mut phys.phys_cis_ajs_ckt_alt)
+            .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
+            .chain(&mut phys.phys_n_body_g)
+            .chain(&mut state.gc.anomalous)
+            .zip(v[7..].as_chunks::<2>().0)
+        {
+            *dst = Complex64::new(re, im);
+        }
+        state.phys_quantities = Some(phys);
+        mvmc_core::io::output_phys_data(&data, &state, bin, Some(output), false)
+            .map_err(|e| e.to_string())?;
     }
-    state.phys_quantities = Some(phys);
-    mvmc_core::io::output_phys_data(&data, &state, 0, Some(output), false)
-        .map_err(|e| e.to_string())
+    Ok(())
 }
 
 #[test]
@@ -769,6 +828,14 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     )
     .unwrap();
     Plan::new(&data, GcSampling::CReplay).unwrap();
+    data.modpara.n_data_qty_smp = 2;
+    Plan::new(&data, GcSampling::CReplay).unwrap();
+    data.modpara.n_data_idx_start = i64::MAX;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    data.modpara.n_data_idx_start = 1;
+    data.modpara.n_data_qty_smp = 0;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    data.modpara.n_data_qty_smp = 1;
     for walkers in [0, 3, 65] {
         assert!(Plan::new(&data, GcSampling::Xorwow { walkers }).is_err());
     }

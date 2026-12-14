@@ -16,6 +16,7 @@ use crate::{
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64 as C;
 pub use sampling::{initial_support, restored_spin_support};
+pub use stabilized::{stabilized_number_report, visit_stabilized_rows};
 pub use wave::exact_zero as translation_sum_is_zero;
 use wave::Wave;
 

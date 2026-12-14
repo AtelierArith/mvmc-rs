@@ -1,6 +1,6 @@
 # Resident grand-canonical PhysCal and dense SR
 
-[Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
+[Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) tracks the resident VMC and dense SR implementation.
 The standard resident commands select the GC runner for NGrandCanonical=1.
 
 | Stage | Library support |
@@ -9,9 +9,10 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Proposal | Hop, pair addition and pair removal for general and antiparallel orbitals. Spin projection adds bridge moves. |
 | Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
-| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
+| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG and AnomalousG. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
-| Outstanding | Multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
+| Stabilized Lanczos | [First step for four sites](gpu-gc-stabilized.md) via resident-physcal. |
+| Outstanding | DH terms, Twist and high-precision Lanczos refinement. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -90,7 +91,7 @@ mvmc-cuda resident-physcal "$case_dir/namelist.def" "$case_dir/initial.def" out-
 ```
 
 [run_gc_physcal](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal.rs)
-executes one indexed measurement with a prepared initial parameter file.
+executes all indexed measurements with a prepared initial parameter file.
 For example, from the repository root with the CUDA toolkit on the library path,
 
 ```sh
@@ -134,7 +135,7 @@ requested sweep count. No host check or refill occurs inside the loop.
 
 The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
 general pairing with 2Sz = -1 or antiparallel pairing with 2Sz = 0,
-no Lanczos or reweighting, NSplitSize 1 and NDataQtySmp 1. The Hamiltonian
+no Lanczos or reweighting, NSplitSize 1 and positive NDataQtySmp. The Hamiltonian
 may contain Trans, CoulombIntra, CoulombInter, Hund, PairHop, Exchange,
 InterAll, NBodyInterAll and AnomalousTerm subject to CPU GC validation.
 The allowlist rejects other interactions and measurements before sampling.
@@ -337,3 +338,27 @@ valid row and its cursor at every save.
 labels after an antisymmetric update forbids the saved and requested
 particle count. The [reference](../../tests/fixtures/gc_822/s1_restore/README.md)
 is a C cold start with the equivalent ordered sectors and tape.
+
+## Multiple PhysCal bins
+
+Ordinary GC PhysCal initializes the ensemble once. Each later bin reuses
+the device state, fixed projection planes and RNG cursors and takes the
+extra sweep from the restored rows. [The C AP fixture](../../tests/fixtures/gc_951/README.md)
+checks both indexed outputs and the shared particle table. The regression
+also repeats the two-bin run with eight XORWOW walkers. On witch the second
+test-profile run took 53.54 ms for C replay and 13.20 ms for XORWOW.
+Uploads totaled 22,892 bytes in nine calls and 5,000 bytes in eight calls,
+respectively. Both downloaded 2,820 bytes in three calls with five waits.
+The stabilized driver still requires one bin.
+
+## Factored Green functions
+
+[TwoBodyGEx](../../tests/fixtures/gc_953/README.md) uses the parser’s
+resolved one-body indices. The same measurement kernel stores one local
+complex value per one-body row per walker when indirect rows exist.
+The indexed conjugate products share the operator loop, without an
+extra contraction launch or host transfer. The C comparison uses the
+one-body bounds of 1e-13 absolute and 1e-12 relative. On witch the
+second test-profile run took 56.88 ms for C replay and 16.62 ms for
+eight XORWOW walkers. Uploads totaled 9,332 bytes in nine calls and
+3,600 bytes in eight calls. Both downloaded 704 bytes once with two waits.

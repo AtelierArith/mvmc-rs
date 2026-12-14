@@ -1,0 +1,180 @@
+use super::*;
+use std::{fs, path::PathBuf, time::Instant};
+use tenferro_ext::raw_exec::raw_exec_counters;
+use tenferro_gpu::cuda::cuda_devices;
+
+use crate::grand_canonical::tests::numerical_comparison::{
+    assert_numeric_text, assert_values_close,
+};
+
+// Same componentwise bounds as canonical #824. The packed moments sum
+// 64 normalized products after log scaling. Near-cancellation needs atol.
+const ABS: f64 = 2e-12;
+const REL: f64 = 2e-13;
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
+}
+
+fn read(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+fn model(case: &str, namelist: &str, projection: Option<f64>) -> Result<GcLanczos, String> {
+    let root = fixtures().join("gc_811").join(case);
+    let input = ExpertInput::parse_namelist(root.join(namelist))?;
+    let param = root.join("initial.def");
+    if let Some(log) = projection {
+        let mut data = input
+            .prepare_phys_cal(Some(&param), None, &mvmc_core::SingleProcessReducer)?
+            .data;
+        data.gutzwiller_terms[0].value = log.into();
+        if case == "general" {
+            data.transfer_terms.clear();
+        }
+        GcLanczos::prepare(data)
+    } else {
+        GcLanczos::from_input(input, &param)
+    }
+}
+
+fn check_moments(case: &str, diag: &Diagnostics, fit: &StabilizedFit) {
+    let reference = read(fixtures().join(format!("gc_824/{case}.moments")));
+    let expected = reference.lines().flat_map(|s| {
+        s.split_ascii_whitespace()
+            .skip(1)
+            .map(|v| v.parse().unwrap())
+    });
+    let mut observed = diag.scales.to_vec();
+    for z in &fit.coeff {
+        observed.extend([z.re, z.im]);
+    }
+    let mut total = [C::ZERO; 12];
+    for block in diag.matrices.as_chunks::<12>().0 {
+        for (v, x) in total.iter_mut().zip(block) {
+            *v += x;
+        }
+    }
+    for (ij, ji) in [(0, 0), (2, 1), (3, 3)] {
+        for index in [ij, 4 + ij, 4 + ji, 8 + ij] {
+            let z = total[index];
+            observed.extend([z.re, z.im]);
+        }
+    }
+    assert_values_close(observed, expected, ABS, REL, case);
+}
+
+fn check_numbers(case: &str, report: &GcLanczosReport) {
+    let reference = read(fixtures().join(format!(
+        "gc_811/{case}/expected_pl/zvo_gc_pl_number_001.dat"
+    )));
+    let coeff = |s: &str| {
+        s.lines()
+            .nth(1)
+            .unwrap()
+            .split_ascii_whitespace()
+            .skip(1)
+            .map(|pair| pair.split_once('=').unwrap().1.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_values_close(
+        coeff(&report.number_report),
+        coeff(&reference),
+        ABS,
+        REL,
+        case,
+    );
+    let rows = |s: &str| {
+        s.lines()
+            .enumerate()
+            .filter_map(|(i, line)| (i != 1).then_some(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_numeric_text(
+        &rows(&report.number_report),
+        &rows(&reference),
+        1e-14,
+        1e-14,
+        &[],
+        case,
+    );
+}
+
+#[test]
+fn stabilized_gc_rejects_ordinary_physcal() {
+    assert!(model("general", "namelist.def", None).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA; C GC Lanczos moments, ordered RNG and projection range"]
+fn stabilized_gc_reports_and_splitmix_match_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (case, range) in [
+        ("general", None),
+        ("ap", None),
+        ("s1", None),
+        ("general", Some(("low", -400.))),
+        ("ap", Some(("high", 400.))),
+    ] {
+        let (text, trace) = if let Some((label, _)) = range {
+            let base = fixtures().join(format!("stabilized_range_817/gc-projection-{label}"));
+            (
+                read(base.with_extension("dat")),
+                read(base.with_extension("state")),
+            )
+        } else {
+            (
+                read(fixtures().join(format!("gc_811/{case}/expected_pl/zvo_pl_out_001.dat"))),
+                read(fixtures().join(format!("gc_824/{case}.state"))),
+            )
+        };
+        let trace = trace
+            .split_ascii_whitespace()
+            .map(|v| v.parse::<u64>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(trace.len(), 128 * 3);
+        for _ in 0..2 {
+            let input = model(case, "namelist_pl.def", range.map(|p| p.1)).unwrap();
+            let mut diag = Diagnostics::default();
+            let report = input.execute(&mut engine, Some(&mut diag)).unwrap();
+            for (i, (actual, expected)) in diag
+                .trace
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(trace.as_chunks::<3>().0)
+                .enumerate()
+            {
+                assert_eq!(actual, expected, "{case} {range:?} sample {i}");
+            }
+            assert_eq!(diag.trace.len(), trace.len());
+            assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
+            if range.is_none() {
+                check_moments(case, &diag, &report.fit);
+                check_numbers(case, &report);
+            }
+        }
+        if range.is_none() {
+            let before = raw_exec_counters();
+            let t = Instant::now();
+            let input = model(case, "namelist_pl.def", None).unwrap();
+            let report = input.run(&mut engine).unwrap();
+            let traffic = raw_exec_counters() - before;
+            eprintln!("GC PL {case} {:?} {traffic:?}", t.elapsed());
+            assert_eq!(traffic.download_calls, 2);
+            assert_eq!(traffic.download_bytes, 3824);
+            assert_eq!(traffic.upload_calls, 2);
+            assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA; cancellation requires MPFR as in unrefined mVMC"]
+fn stabilized_gc_reports_unresolved_cancellation() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let input = model("s1", "namelist_refine.def", None).unwrap();
+    let error = input.run(&mut engine).err().expect("refinement required");
+    assert!(error.contains("GC numeric zero"), "{error}");
+}

@@ -33,7 +33,7 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const rcx* slater, const int* terms, const double* parameters, int* difference,
     rcx* scratch, int orbitals, int nterms, int nproj, int spin_offset,
     const rcx* weights, int planes, int empty_zero, int spin, int triplet, const int* ops, const rcx* coefficients,
-    int nh, int nop, double* sums, int* error,
+    int nh, int nop, int nlocal, double* sums, int* error,
     const int* index, const double* scale, double* D, double* E, int dim, int samples, int first) {
   const size_t w = blockIdx.x;
   const bool lead = threadIdx.x == 0;
@@ -45,6 +45,9 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
   int* y = sorted + orbitals;
   rcx* A = scratch + w * orbitals * (orbitals + 2);
   double* out = sums + w * (7 + 2 * (size_t)(nop - nh));
+  // A separate per-walker tail holds unaveraged one-body values. Only
+  // the lead thread reads and writes its row, in operator order.
+  rcx* local = reinterpret_cast<rcx*>(sums + gridDim.x * (7 + 2 * (size_t)(nop - nh))) + w * nlocal;
   if (lead) {
     int up = 0, k = 0;
     for (int i = 0; i < orbitals; ++i) if (occ[i]) {
@@ -71,7 +74,9 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const int length = ops[k + 1] - ops[k];
     const int kind = length && op[0] == 0 ? op[1] : 0;
     rcx value = rc(0., 0.);
-    if (kind == 1 || kind == 2) {
+    if (kind == 5) {
+      if (lead) value = rc_mul(local[op[2]], rc_conj(local[op[3]]));
+    } else if (kind == 1 || kind == 2) {
       const int i = op[2], j = op[3], ns = orbitals / 2;
       value.re = kind == 1
           ? (occ[i] + occ[i + ns]) * (occ[j] + occ[j + ns])
@@ -99,6 +104,7 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
       if (k < nh) energy = rc_add(energy, rc_mul(coefficients[k], value));
       else {
         const size_t j = 7 + 2 * (size_t)(k - nh);
+        if (k - nh < nlocal) local[k - nh] = value;
         out[j] += value.re;
         out[j + 1] += value.im;
       }
