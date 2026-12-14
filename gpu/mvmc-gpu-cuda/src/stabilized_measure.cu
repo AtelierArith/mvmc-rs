@@ -1,10 +1,8 @@
-// Four-site validation driver for the canonical C fixtures. All 36
-// configurations have C Krylov values, but no guide or sample is supplied.
-// The first kernel writes block sums for the shared CPU tenferro fit.
+// One block per four-site canonical chain. The first kernel writes block
+// sums for the shared CPU tenferro fit.
 extern "C" __global__ void measure_stabilized(
-    int d, const KrylovValue* table, unsigned long long* trace, double* scales, rcx* blocks) {
+    int d, unsigned long long seed, const KrylovValue* table, unsigned long long* trace, double* scales, rcx* blocks) {
   using Word = StabilizedRng::Word;
-  const Word seed = (2468ULL << 32) ^ 2 ^ 0x504c534c494d5631ULL;
   const StabilizedSector sector{4, 2, false};
   const int tid = threadIdx.x;
   const bool balanced = __popc(tid & 15) == 2 && __popc(tid >> 4) == 2;
@@ -37,9 +35,11 @@ extern "C" __global__ void measure_stabilized(
       sector.commit(occ, trial, u, guide[mask4(occ)], guide[mask4(trial)]);
       if (step > 128 && step % 4 == 0) {
         const int key = mask4(occ);
-        *trace++ = key;
-        *trace++ = chain.state;
-        *trace++ = chain.draws;
+        if (trace) {
+          *trace++ = key;
+          *trace++ = chain.state;
+          *trace++ = chain.draws;
+        }
         samples[(step - 128) / 4 - 1] = key;
       }
     }
@@ -62,10 +62,9 @@ extern "C" __global__ void measure_stabilized(
 // The only new input is the fitted d-component eigenvector. Pilot scales
 // and all endpoint amplitudes remain resident between the two kernels.
 extern "C" __global__ void final_stabilized(
-    int d, const KrylovValue* table, unsigned long long* trace,
+    int d, unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
     double* result, const rcx* coeff) {
   using Word = StabilizedRng::Word;
-  const Word seed = (2468ULL << 32) ^ 2 ^ 0x504c534c494d5631ULL;
   const StabilizedSector sector{4, 2, false};
   const int tid = threadIdx.x;
   const double* scales = result;
@@ -89,16 +88,18 @@ extern "C" __global__ void final_stabilized(
       if (isfinite(density[mask4(occ)])) break;
     }
     mean = isfinite(density[mask4(occ)]) ? 0.0 : log(0.0);
-    trace += 3 * 256;
+    if (trace) trace += 3 * 256;
     rcx block = rc(0, 0);
     for (int step = 1; step <= 1152; ++step) {
       double u = sector.propose(rng, occ, trial);
       sector.commit(occ, trial, u, density[mask4(occ)], density[mask4(trial)]);
       if (step > 128 && step % 4 == 0) {
         const int key = mask4(occ);
-        *trace++ = key;
-        *trace++ = rng.state;
-        *trace++ = rng.draws;
+        if (trace) {
+          *trace++ = key;
+          *trace++ = rng.state;
+          *trace++ = rng.draws;
+        }
         const int sample = (step - 128) / 4 - 1;
         series[sample] = local[key].re;
         mean += series[sample];

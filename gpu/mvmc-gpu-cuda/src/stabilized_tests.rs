@@ -1,5 +1,5 @@
 //! Independent C 1.5.0 canonical pilot, coefficient and final streams.
-use mvmc_core::lanczos::StabilizedFit;
+use super::stabilized::{Diagnostics, FourSiteLanczos, FourSiteReport};
 use num_complex::Complex64 as C;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
@@ -97,24 +97,10 @@ fn stabilized_canonical_chains_replay_c() {
     }
 }
 
-const MEASUREMENT: &str = concat!(
-    include_str!("pfaffian_panel.cuh"),
-    "\n",
-    include_str!("resident_complex.cuh"),
-    "\n",
-    include_str!("stabilized_chain.cuh"),
-    "\n",
-    include_str!("stabilized_replay.cu"),
-    "\n",
-    include_str!("stabilized_moments.cuh"),
-    "\n",
-    include_str!("stabilized_measure.cu")
-);
-
 struct Case {
     name: &'static str,
     d: usize,
-    input: Vec<f64>,
+    expected_powers: Vec<f64>,
     scales: Vec<f64>,
     coeff: Vec<f64>,
     report: Vec<f64>,
@@ -127,7 +113,7 @@ impl Case {
         assert!((2..=3).contains(&d));
         // Four (phase, log_abs) triples per configuration.
         // Poison unused states and powers.
-        let mut input = vec![f64::NAN; 256 * 12];
+        let mut expected_powers = vec![f64::NAN; 256 * 12];
         let mut rows = moments.lines();
         for key in 0usize..256 {
             if ((key & 15).count_ones(), (key >> 4).count_ones()) != (2, 2) {
@@ -137,7 +123,7 @@ impl Case {
             assert_eq!(fields.next(), Some("amplitude"));
             assert_eq!(fields.next().unwrap().parse::<usize>().unwrap(), key);
             let start = 12 * key;
-            for x in &mut input[start..start + 3 * (d + 1)] {
+            for x in &mut expected_powers[start..start + 3 * (d + 1)] {
                 *x = fields.next().unwrap().parse().unwrap();
             }
             assert!(fields.next().is_none());
@@ -176,7 +162,7 @@ impl Case {
         Self {
             name,
             d,
-            input,
+            expected_powers,
             scales,
             coeff,
             report: summary,
@@ -186,7 +172,7 @@ impl Case {
     }
 }
 
-fn cases() -> [Case; 5] {
+fn cases() -> [Case; 6] {
     macro_rules! case {
         ($name:literal, $d:literal, $dir:literal, $state:literal) => {
             Case::new(
@@ -217,6 +203,7 @@ fn cases() -> [Case; 5] {
         case!("real2", 3, "809", "state.txt"),
         case!("complex1", 2, "809", "complex1.state"),
         case!("complex2", 3, "809", "complex2.state"),
+        case!("projected2", 3, "809", "projected2.state"),
         case!("projection-high", 3, "range_817", "projection-high.state"),
         case!("projection-low", 3, "range_817", "projection-low.state"),
     ]
@@ -224,9 +211,9 @@ fn cases() -> [Case; 5] {
 
 #[test]
 fn c_power_tables_cover_both_exponent_tails() {
-    let [_, _, _, high, low] = cases();
+    let [_, _, _, _, high, low] = cases();
     let logs = |c: &Case| {
-        c.input
+        c.expected_powers
             .as_chunks::<12>()
             .0
             .iter()
@@ -236,11 +223,6 @@ fn c_power_tables_cover_both_exponent_tails() {
     assert!(logs(&high).iter().any(|&x| x > f64::MAX.ln()));
     assert!(logs(&low).iter().any(|&x| x < f64::from_bits(1).ln()));
 }
-
-const KERNELS: &[&str] = &["measure_stabilized", "final_stabilized"];
-const BLOCKS: usize = 16;
-// Four pilot scales, sixteen complex block energies, effective sample count.
-const FINAL_LEN: usize = 4 + 2 * BLOCKS + 1;
 
 fn check_numeric(label: &str, actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len());
@@ -258,7 +240,9 @@ fn check_numeric(label: &str, actual: &[f64], expected: &[f64]) {
 }
 
 impl Case {
-    fn check_fit(&self, fit: &StabilizedFit, matrices: &[C], result: &[f64]) {
+    fn check_fit(&self, report: &FourSiteReport, diag: &Diagnostics) {
+        let fit = &report.fit;
+        let matrices = &diag.matrices;
         let d = self.d;
         let mut sums = vec![C::ZERO; 3 * d * d];
         for block in matrices.chunks_exact(sums.len()) {
@@ -283,22 +267,16 @@ impl Case {
             }
         }
         check_numeric("moments", &packed, &self.moments);
-        check_numeric("pilot", &result[..d + 1], &self.scales);
+        check_numeric("pilot", &diag.scales, &self.scales);
         let coeff = fit
             .coeff
             .iter()
             .flat_map(|z| [z.re, z.im])
             .collect::<Vec<_>>();
         check_numeric("fit", &coeff, &self.coeff);
-        let energies = result[4..FINAL_LEN - 1]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[re, im]| C::new(re, im))
-            .collect::<Vec<_>>();
-        let stats = fit.statistics(&energies, SAMPLES / 2).unwrap();
-        let ess = result[FINAL_LEN - 1];
-        let tau = (SAMPLES / 2) as f64 / (2. * ess);
+        let stats = &report.statistics;
+        let ess = report.effective_samples;
+        let tau = report.tau_int;
         let values = [
             stats.energy.re,
             stats.energy_se,
@@ -323,112 +301,96 @@ impl Case {
     }
 }
 
+fn load(case: &Case) -> mvmc_core::ExpertModeData {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lanczos2_809")
+        .join(if case.name.starts_with("complex") {
+            "complex"
+        } else if case.name == "projected2" {
+            "projected"
+        } else {
+            "real"
+        });
+    let mut data = mvmc_core::prepare_phys_cal_from_namelist(
+        base.join("namelist.def"),
+        base.join("zqp_opt.dat"),
+        "cmp",
+        None,
+    )
+    .unwrap()
+    .data;
+    data.modpara.lanczos_step = case.d as i64 - 1;
+    data.modpara.lanczos_estimator_mode = 1;
+    if case.name.starts_with("projection-") {
+        data.gutzwiller_terms[0].value = C::from(if case.name == "projection-high" {
+            400.
+        } else {
+            -400.
+        });
+    }
+    data
+}
+
+#[test]
+fn validates_four_site_input() {
+    let mut data = load(&cases()[0]);
+    FourSiteLanczos::prepare(data.clone()).unwrap();
+    data.modpara.grand_canonical = true;
+    assert!(FourSiteLanczos::prepare(data.clone()).is_err());
+    data.modpara.grand_canonical = false;
+    data.modpara.nvmc_sample = 255;
+    assert!(FourSiteLanczos::prepare(data).is_err());
+}
 #[test]
 #[ignore = "CUDA, scaled canonical Power-Lanczos fit and final chain"]
 fn stabilized_moments_match_c() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for case in cases() {
-        let overall = std::time::Instant::now();
-        let initial_traffic = raw_exec_counters();
-        let mut matrices = vec![C::ZERO; BLOCKS * 3 * case.d * case.d];
-        let (input, trace, output, blocks, coeff) =
-            with_raw_exec(&mut engine, "stabilized.prepare", |exec| {
-                let input = exec.alloc_f64(case.input.len())?;
-                // SAFETY: the exact input length is allocated above.
-                unsafe {
-                    exec.upload(exec.ptr(&input)?, &case.input)?;
-                }
-                super::load_module(exec, MEASUREMENT, KERNELS)?;
-                Ok((
-                    input,
-                    exec.alloc_bytes(3 * SAMPLES * 8)?,
-                    exec.alloc_f64(FINAL_LEN)?,
-                    exec.alloc_f64(2 * matrices.len())?,
-                    exec.alloc_f64(2 * case.d)?,
-                ))
-            })
-            .unwrap();
-        for pass in 0..2 {
-            let before = raw_exec_counters();
-            let start = std::time::Instant::now();
-            with_raw_exec(&mut engine, "stabilized.measure", |exec| {
-                let module = super::load_module(exec, MEASUREMENT, KERNELS)?;
-                // SAFETY: 256 occupation keys with four triples each. One
-                // block writes 256 trace triples, four scales and 16 sets
-                // of three d by d column-major complex matrices.
-                unsafe {
-                    exec.launch(
-                        module.function("measure_stabilized")?,
-                        (1, 1, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::I(case.d as i32),
-                            Arg::P(exec.ptr(&input)?),
-                            Arg::P(exec.ptr(&trace)?),
-                            Arg::P(exec.ptr(&output)?),
-                            Arg::P(exec.ptr(&blocks)?),
-                        ],
-                    )?;
-                    exec.download(&mut matrices, exec.ptr(&blocks)?)
-                }
-            })
-            .unwrap();
-            let fit = StabilizedFit::from_blocks(case.d, &matrices).unwrap();
-            with_raw_exec(&mut engine, "stabilized.final", |exec| {
-                let module = super::load_module(exec, MEASUREMENT, KERNELS)?;
-                // SAFETY: upload only the d fitted coefficients. The final
-                // kernel writes the second 256 trace triples, sixteen complex
-                // energies and one effective count after the four scales.
-                unsafe {
-                    exec.upload(exec.ptr(&coeff)?, &fit.coeff)?;
-                    exec.launch(
-                        module.function("final_stabilized")?,
-                        (1, 1, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::I(case.d as i32),
-                            Arg::P(exec.ptr(&input)?),
-                            Arg::P(exec.ptr(&trace)?),
-                            Arg::P(exec.ptr(&output)?),
-                            Arg::P(exec.ptr(&coeff)?),
-                        ],
-                    )
-                }
-            })
-            .unwrap();
-            let traffic = raw_exec_counters() - before;
-            println!("{} {:?}, {traffic:?}", case.name, start.elapsed());
-            assert_eq!(
-                (
-                    traffic.upload_calls,
-                    traffic.download_calls,
-                    traffic.synchronizations
-                ),
-                (1, 1, 3)
-            );
-            assert_eq!(traffic.upload_bytes, (16 * case.d) as u64);
-            assert_eq!(traffic.download_bytes, (16 * matrices.len()) as u64);
-            let mut actual_trace = vec![0u64; case.trace.len()];
-            let mut actual = [0f64; FINAL_LEN];
-            with_raw_exec(&mut engine, "stabilized.results", |exec| {
-                // SAFETY: exact sizes allocated in stabilized.prepare.
-                unsafe {
-                    exec.download(&mut actual_trace, exec.ptr(&trace)?)?;
-                    exec.download(&mut actual, exec.ptr(&output)?)
-                }
-            })
-            .unwrap();
-            if pass == 0 {
-                println!(
-                    "{} with preparation and retrieval {:?}, {:?}",
-                    case.name,
-                    overall.elapsed(),
-                    raw_exec_counters() - initial_traffic
+        let data = load(&case);
+        let projection = data.gutzwiller_terms[0].value.re;
+        let model = FourSiteLanczos::prepare(data).unwrap();
+        let mut diag = Diagnostics::default();
+        for _ in 0..2 {
+            let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+            for k in 0..=case.d {
+                let logs = case
+                    .expected_powers
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|x| x[k * 3 + 2]);
+                let max = logs.fold(f64::NEG_INFINITY, f64::max);
+                // Scale out the on-site exponent for the base Pfaffian.
+                // H can connect states with different projections, so
+                // scale each later vector by its largest C component.
+                let scaled = |table: &[f64]| {
+                    table
+                        .as_chunks::<12>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .filter(|(key, _)| {
+                            (key & 15).count_ones() == 2 && (key >> 4).count_ones() == 2
+                        })
+                        .flat_map(|(key, row)| {
+                            let scale = if k == 0 {
+                                projection * (key & (key >> 4)).count_ones() as f64
+                            } else {
+                                max
+                            };
+                            let mag = (row[3 * k + 2] - scale).exp();
+                            [row[3 * k] * mag, row[3 * k + 1] * mag]
+                        })
+                        .collect::<Vec<_>>()
+                };
+                check_numeric(
+                    &format!("{} power {k}", case.name),
+                    &scaled(&diag.powers),
+                    &scaled(&case.expected_powers),
                 );
             }
-            for (i, (a, b)) in actual_trace
+            for (i, (a, b)) in diag
+                .trace
                 .as_chunks::<3>()
                 .0
                 .iter()
@@ -437,7 +399,25 @@ fn stabilized_moments_match_c() {
             {
                 assert_eq!(a, b, "{} sample {i}", case.name);
             }
-            case.check_fit(&fit, &matrices, &actual);
+            case.check_fit(&report, &diag);
         }
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        let report = model.run(&mut engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        println!("{} {:?}, {traffic:?}", case.name, start.elapsed());
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (2, 2, 4)
+        );
+        assert_eq!(
+            traffic.download_bytes,
+            (16 * diag.matrices.len() + 37 * 8) as u64
+        );
+        case.check_fit(&report, &diag);
     }
 }
