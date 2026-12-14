@@ -22,7 +22,7 @@ First-step Hubbard NLanczosMode=1,2 exports HEAD_ls_{support,qqqq,out}_NNN.dat.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-16 site bins
-or four-site grand-canonical bins, which also write HEAD_gc_pl_number_NNN.dat.
+or grand-canonical bins with 2-10 sites, which also write HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -588,25 +588,28 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn stabilized_gc_cli_writes_energy_and_number_reports() {
-        let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/ap");
-        let out = std::env::temp_dir().join(format!("gc-pl-cli-{}", std::process::id()));
-        let mut args = vec![
-            case.join("namelist_pl.def").into_os_string(),
-            case.join("initial.def").into_os_string(),
-            out.clone().into_os_string(),
-            OsString::from("--gc-c-replay"),
-        ];
-        assert!(run(&args).unwrap_err().contains("ordinary"));
-        assert!(!out.exists());
-        args.pop();
-        run(&args).unwrap();
-        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
-        for file in ["zvo_pl_out_001.dat", "zvo_gc_pl_number_001.dat"] {
-            let got = fs::read_to_string(out.join(file)).unwrap();
-            let want = fs::read_to_string(case.join("expected_pl").join(file)).unwrap();
-            check_stabilized_file(&got, &want);
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for case in ["gc_811/ap", "gc_824/general5"] {
+            let case = fixtures.join(case);
+            let out = std::env::temp_dir().join(format!("gc-pl-cli-{}", std::process::id()));
+            let mut args = vec![
+                case.join("namelist_pl.def").into_os_string(),
+                case.join("initial.def").into_os_string(),
+                out.clone().into_os_string(),
+                OsString::from("--gc-c-replay"),
+            ];
+            assert!(run(&args).unwrap_err().contains("ordinary"));
+            assert!(!out.exists());
+            args.pop();
+            run(&args).unwrap();
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+            for file in ["zvo_pl_out_001.dat", "zvo_gc_pl_number_001.dat"] {
+                let got = fs::read_to_string(out.join(file)).unwrap();
+                let want = fs::read_to_string(case.join("expected_pl").join(file)).unwrap();
+                check_stabilized_file(&got, &want);
+            }
+            fs::remove_dir_all(out).unwrap();
         }
-        fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

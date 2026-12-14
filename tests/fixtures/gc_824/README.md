@@ -40,13 +40,17 @@ gcc -I"$work/src/mVMC" $(sed -nE 's/^C_(DEFINES|INCLUDES|FLAGS) = (.*)/\2/p' CMa
 sed -e "s@CMakeFiles/vmc.out.dir/power_lanczos_stabilized.c.o@$tmp/probe.o@" -e "s@-o vmc.out@-o $tmp/probe.out@" CMakeFiles/vmc.out.dir/link.txt > "$tmp/link"
 bash "$tmp/link"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-for case_name in general ap s1; do
+for case_name in general ap s1 general2 general5 ap6 ap10 s1x6; do
     root="$repo/tests/fixtures/gc_811/$case_name"
+    if [[ ! -d "$root" ]]; then root="$dst/$case_name"; fi
     mkdir "$tmp/$case_name"
     cp "$root"/*.def "$tmp/$case_name/"
     cd "$tmp/$case_name"
+    "$work/gcc/src/mVMC/vmc.out" -e namelist_pl.def initial.def >reference.log 2>reference.err
+    mv output reference
     "$tmp/probe.out" -e namelist_pl.def initial.def >run.log 2>trace
     for f in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
+        cmp "reference/$f" "output/$f"
         cmp "$root/expected_pl/$f" "output/$f"
     done
     grep -E '^(scales|coeff |moment)' trace > "$dst/$case_name.moments"
@@ -84,4 +88,59 @@ for f in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
 done
 grep '^trace ' trace | cut -d' ' -f2- > "$dst/refine.state"
 grep '^request ' trace | cut -d' ' -f2- > "$dst/refine.requests"
+```
+
+## Two to ten sites (#983)
+
+The five additional inputs use the same serial C 1.5.0 build and probes.
+The table gives the largest occupation mask across both 64-sample chains.
+
+| Input | Sites | Pairing | Largest mask |
+|---|---:|---|---:|
+| general2 | 2 | General | 15 |
+| general5 | 5 | General | 1,023 |
+| ap6 | 6 | Antiparallel | 4,095 |
+| ap10 | 10 | Antiparallel | 1,034,742 |
+| s1x6 | 6 | Antiparallel, S=1 | 4,029 |
+
+Each input adapts the four-site `gc_811/s1` example with seed 4321,
+eight warmup sweeps, automatic initial sector selection and one identity
+translation. The on-site interaction is 1.25 + i/16 at site i, starting
+at zero. Each unprojected case has spin-conserving hopping of 0.375
+between the first and last sites in both directions. The S=1 case uses
+16 Gauss points with a diagonal Hamiltonian. Its separate refinement
+input adds the same hopping. The Gutzwiller parameter is −0.19.
+The real and imaginary parts of orbital k, starting at zero, are
+
+```text
+((13 k² + 41 k + 17) mod 97 − 48) / 64
+(( 5 k² + 71 k + 37) mod 89 − 44) / 128
+```
+
+Indices run through all up/down site pairs in row order, then for General
+pairing through strictly upper triangular pairs for spin up and spin down.
+The C executable produces both files in `expected_pl` for each case. The
+regeneration loop above checks them against the unmodified run and the
+instrumented run before writing the trace and moments.
+
+For `s1x6/namelist_refine.def` the unrefined C run stops on a numerical
+zero at N=4 during final warmup. The MPFR build resolves seven requests
+at 128 bits, including four exact nodes. It rejects all seven proposals.
+After linking the refinement probe above, run the following commands with
+the same thread settings and a fresh directory.
+
+```bash
+root="$dst/s1x6"
+mkdir "$tmp/s1x6-refine"
+cp "$root"/*.def "$tmp/s1x6-refine/"
+cd "$tmp/s1x6-refine"
+"$work/refined/src/mVMC/vmc.out" -e namelist_refine.def initial.def >reference.log 2>reference.err
+mv output reference
+"$tmp/probe.out" -e namelist_refine.def initial.def >run.log 2>trace
+for f in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
+    cmp "reference/$f" "output/$f"
+    cmp "$root/expected_refine/$f" "output/$f"
+done
+grep '^trace ' trace | cut -d' ' -f2- > "$dst/s1x6-refine.state"
+grep '^request ' trace | cut -d' ' -f2- > "$dst/s1x6-refine.requests"
 ```

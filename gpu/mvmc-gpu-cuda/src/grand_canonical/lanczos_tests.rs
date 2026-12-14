@@ -64,8 +64,8 @@ fn check_moments(case: &str, diag: &Diagnostics, fit: &StabilizedFit) {
     assert_values_close(observed, expected, ABS, REL, case);
 }
 
-fn check_numbers(case: &str, dir: &str, report: &GcLanczosReport) {
-    let reference = read(fixtures().join(format!("gc_811/{case}/{dir}/zvo_gc_pl_number_001.dat")));
+fn check_numbers(case: &str, dir: &Path, report: &GcLanczosReport) {
+    let reference = read(dir.join("zvo_gc_pl_number_001.dat"));
     let coeff = |s: &str| {
         s.lines()
             .nth(1)
@@ -150,7 +150,11 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
             assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
             if range.is_none() {
                 check_moments(case, &diag, &report.fit);
-                check_numbers(case, "expected_pl", &report);
+                check_numbers(
+                    case,
+                    &fixtures().join(format!("gc_811/{case}/expected_pl")),
+                    &report,
+                );
             }
         }
         if range.is_none() {
@@ -179,9 +183,11 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
 #[cfg(not(feature = "gc-refinement"))]
 fn stabilized_gc_reports_unresolved_cancellation() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let input = model("s1", "namelist_refine.def", None).unwrap();
-    let error = input.run(&mut engine).err().expect("refinement required");
-    assert!(error.contains("GC numeric zero"), "{error}");
+    for case in ["gc_811/s1", "gc_824/s1x6"] {
+        let input = refinement_model(case);
+        let error = input.run(&mut engine).err().expect("refinement required");
+        assert!(error.contains("GC numeric zero"), "{case}: {error}");
+    }
 }
 
 #[test]
@@ -189,65 +195,188 @@ fn stabilized_gc_reports_unresolved_cancellation() {
 #[cfg(feature = "gc-refinement")]
 fn stabilized_gc_refines_s1_hops() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let input = model("s1", "namelist_refine.def", None).unwrap();
-    let start = Instant::now();
-    let before = raw_exec_counters();
-    let report = input.run(&mut engine).unwrap();
-    eprintln!(
-        "refined {} {:?} {:?}",
-        report.refinements,
-        start.elapsed(),
-        raw_exec_counters() - before
-    );
-    let traffic = raw_exec_counters() - before;
-    assert_eq!((traffic.download_calls, traffic.download_bytes), (27, 5344));
-    let root = fixtures().join("gc_811/s1/expected_refine");
-    assert_numeric_text(
-        &report.format_report(),
-        &read(root.join("zvo_pl_out_001.dat")),
-        ABS,
-        REL,
-        &[],
-        "refined",
-    );
-    check_numbers("s1", "expected_refine", &report);
-    let mut diag = Diagnostics::default();
-    input.execute(&mut engine, None, Some(&mut diag)).unwrap();
-    let expected = read(fixtures().join("gc_824/refine.state"))
-        .split_whitespace()
-        .map(|n| n.parse::<u64>().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(diag.trace, expected);
-    let requests = read(fixtures().join("gc_824/refine.requests"));
-    let reference = requests
-        .lines()
-        .map(|line| {
-            let mut fields = line.split_whitespace();
-            let x = fields.next().unwrap().parse::<u8>().unwrap();
-            let y = fields.next().unwrap().parse::<u8>().unwrap();
-            let u = fields.next().unwrap().parse::<f64>().unwrap();
-            let zero = fields.next().unwrap() == "1";
-            assert_eq!(zero, matches!(y, 0 | 255));
-            (
-                x,
-                y,
-                (u * ((1u64 << 53) as f64)) as u64,
-                fields.next().unwrap() == "1",
+    for (case, trace, count, bytes) in [
+        ("gc_811/s1", "refine", 24, 5344),
+        ("gc_824/s1x6", "s1x6-refine", 7, 4864),
+    ] {
+        let input = refinement_model(case);
+        let start = Instant::now();
+        let before = raw_exec_counters();
+        let report = input.run(&mut engine).unwrap();
+        eprintln!(
+            "refined {} {:?} {:?}",
+            report.refinements,
+            start.elapsed(),
+            raw_exec_counters() - before
+        );
+        let traffic = raw_exec_counters() - before;
+        assert_eq!(
+            (traffic.download_calls, traffic.download_bytes),
+            (3 + count as u64, bytes)
+        );
+        let root = fixtures().join(case).join("expected_refine");
+        assert_numeric_text(
+            &report.format_report(),
+            &read(root.join("zvo_pl_out_001.dat")),
+            ABS,
+            REL,
+            &[],
+            "refined",
+        );
+        check_numbers(case, &root, &report);
+        let mut diag = Diagnostics::default();
+        input.execute(&mut engine, None, Some(&mut diag)).unwrap();
+        let expected = read(fixtures().join(format!("gc_824/{trace}.state")))
+            .split_whitespace()
+            .map(|n| n.parse::<u64>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(diag.trace, expected);
+        let requests = read(fixtures().join(format!("gc_824/{trace}.requests")));
+        let reference = requests
+            .lines()
+            .map(|line| {
+                let mut fields = line.split_whitespace();
+                let x = fields.next().unwrap().parse::<u32>().unwrap();
+                let y = fields.next().unwrap().parse::<u32>().unwrap();
+                let u = fields.next().unwrap().parse::<f64>().unwrap();
+                let zero = fields.next().unwrap() == "1";
+                if input.sites == 4 {
+                    assert_eq!(zero, matches!(y, 0 | 255));
+                }
+                (
+                    x,
+                    y,
+                    (u * ((1u64 << 53) as f64)) as u64,
+                    fields.next().unwrap() == "1",
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(diag.requests, reference);
+        assert_eq!(report.refinements, count);
+        // An identical nonzero endpoint has probability one even at the
+        // largest representable SplitMix uniform. An exact node rejects at zero.
+        let mut request = vec![0.; input.output_len()];
+        request[..3].copy_from_slice(&diag.scales);
+        request[33] = f64::from(reference[0].0);
+        request[34] = request[33];
+        request[35] = 1. - 2f64.powi(-53);
+        let (log, energy) = input.refine(&report.fit, &request).unwrap().unwrap();
+        assert!(log.is_finite() && energy.is_finite());
+        request[34] = 0.;
+        request[35] = 0.;
+        assert!(input.refine(&report.fit, &request).unwrap().is_none());
+    }
+}
+
+#[test]
+fn stabilized_gc_checks_table_bounds_before_enumeration() {
+    let root = fixtures().join("gc_811/general");
+    for sites in [1, 11] {
+        let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
+            .unwrap()
+            .prepare_phys_cal(
+                Some(&root.join("initial.def")),
+                None,
+                &mvmc_core::SingleProcessReducer,
             )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(diag.requests, reference);
-    assert_eq!(report.refinements, 24);
-    // An identical nonzero endpoint has probability one even at the
-    // largest representable SplitMix uniform. An exact node rejects at zero.
-    let mut request = [0.; OUTPUT];
-    request[..3].copy_from_slice(&diag.scales);
-    request[33] = 36.;
-    request[34] = 36.;
-    request[35] = 1. - 2f64.powi(-53);
-    let (log, energy) = input.refine(&report.fit, &request).unwrap().unwrap();
-    assert!(log.is_finite() && energy.is_finite());
-    request[34] = 0.;
-    request[35] = 0.;
-    assert!(input.refine(&report.fit, &request).unwrap().is_none());
+            .unwrap()
+            .data;
+        data.modpara.nsite = sites;
+        data.modpara.nelec = sites;
+        data.modpara.gc_init_nelec = 2;
+        let err = GcLanczos::prepare(data)
+            .err()
+            .expect("unsupported table size");
+        assert!(err.contains("2-10 sites"), "{sites}: {err}");
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA; C GC Lanczos Fock keys, SplitMix draws and block statistics"]
+fn stabilized_gc_dynamic_tables_match_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let root = fixtures().join("gc_824");
+    for (case, sites) in [
+        ("general2", 2),
+        ("general5", 5),
+        ("ap6", 6),
+        ("s1x6", 6),
+        ("ap10", 10),
+    ] {
+        let dir = root.join(case);
+        let expected = dir.join("expected_pl");
+        let text = read(expected.join("zvo_pl_out_001.dat"));
+        let trace = read(root.join(format!("{case}.state")))
+            .split_whitespace()
+            .map(|v| v.parse::<u64>().unwrap())
+            .collect::<Vec<_>>();
+        let before = raw_exec_counters();
+        let start = Instant::now();
+        let input = GcLanczos::from_input(
+            ExpertInput::parse_namelist(dir.join("namelist_pl.def")).unwrap(),
+            &dir.join("initial.def"),
+        )
+        .unwrap();
+        assert_eq!(input.sites, sites);
+        assert_eq!(trace.len(), 6 * input.samples);
+        if sites > 4 {
+            assert!(
+                trace.as_chunks::<3>().0.iter().any(|row| row[0] > 255),
+                "{case}"
+            );
+        }
+        let prepared = start.elapsed();
+        let report = input.run(&mut engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!(
+            "GC PL {case} prepare={prepared:?} total={:?} {traffic:?}",
+            start.elapsed()
+        );
+        // Twelve complex sums per block, final report with 2*sites+1
+        // histogram bins, and only the refinement mailbox on suspension.
+        let report_bytes = 8 * (37 + 2 * sites + 1 + 16 * 3);
+        let resumed = usize::from(report.refinements > 0);
+        assert_eq!(traffic.upload_calls, 2);
+        assert_eq!(
+            traffic.download_calls,
+            (2 + report.refinements + resumed) as u64
+        );
+        assert_eq!(
+            traffic.download_bytes,
+            (16 * 12 * input.blocks + report_bytes * (1 + resumed) + 32 * report.refinements)
+                as u64
+        );
+        for _ in 0..2 {
+            let mut diag = Diagnostics::default();
+            let replay = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            assert_eq!(diag.trace.len(), trace.len());
+            for (i, (got, want)) in diag
+                .trace
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(trace.as_chunks::<3>().0.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    got, want,
+                    "{case} sample {i}: key, SplitMix state, draw count"
+                );
+            }
+            check_moments(case, &diag, &replay.fit);
+            assert_numeric_text(&replay.format_report(), &text, ABS, REL, &[], case);
+            check_numbers(case, &expected, &replay);
+        }
+        assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
+        check_numbers(case, &expected, &report);
+    }
+}
+
+fn refinement_model(case: &str) -> GcLanczos {
+    let root = fixtures().join(case);
+    GcLanczos::from_input(
+        ExpertInput::parse_namelist(root.join("namelist_refine.def")).unwrap(),
+        &root.join("initial.def"),
+    )
+    .unwrap()
 }

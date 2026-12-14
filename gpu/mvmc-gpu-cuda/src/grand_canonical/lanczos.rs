@@ -1,4 +1,4 @@
-//! Resident first-step stabilized GC Lanczos on a four-site Fock table.
+//! Resident first-step stabilized GC Lanczos on an enumerated Fock table.
 use super::physcal::upload;
 use mvmc_core::{
     lanczos::{StabilizedFit, StabilizedStatistics},
@@ -20,14 +20,20 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("lanczos.cu")
 );
-const KERNELS: &[&str] = &["gc_pl_base", "gc_pl_powers", "gc_pl_measure", "gc_pl_final"];
-const STATES: usize = 256;
-const OUTPUT: usize = 46 + 16 * 3;
+const KERNELS: &[&str] = &[
+    "gc_pl_base",
+    "gc_pl_powers",
+    "gc_pl_measure",
+    "gc_pl_final",
+    "gc_pl_fit",
+];
+const MAX_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for four-site stabilized GC bins, general or antiparallel.
+/// Input for 2-10 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
+    sites: usize,
     #[cfg(feature = "gc-refinement")]
     exact: Box<(ExpertModeData, VmcOptimizationState)>,
     planes: i32,
@@ -67,7 +73,7 @@ impl GcLanczosReport {
 #[derive(Default)]
 struct Diagnostics {
     trace: Vec<u64>,
-    requests: Vec<(u8, u8, u64, bool)>,
+    requests: Vec<(u32, u32, u64, bool)>,
     scales: [f64; 3],
     matrices: Vec<C>,
 }
@@ -88,18 +94,21 @@ impl GcLanczos {
             || p.lanczos_mode != 1
             || p.lanczos_estimator_mode != 1
             || p.lanczos_step != 1
-            || p.nsite != 4
+            || !(2..=MAX_SITES as i64).contains(&p.nsite)
             || p.nsplit_size != 1
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a four-site first-step PhysCal input, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a first-step PhysCal input with 2-10 sites, NSplitSize=1 and a fixed seed".into());
         }
+        let sites = p.nsite as usize;
+        let orbitals = 2 * sites;
+        let states = 1usize << orbitals;
         let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid GC sample count")?;
         let blocks = StabilizedFit::block_count(samples)?;
         let interval = p
             .nvmc_interval
-            .checked_mul(4)
+            .checked_mul(p.nsite)
             .and_then(|n| i32::try_from(n).ok())
             .filter(|&n| n > 0)
             .ok_or("invalid GC interval")?;
@@ -113,19 +122,25 @@ impl GcLanczos {
         }
         let bins = crate::stabilized::Bins::new(&data)?;
         let general = data.i_flg_orbital_general != 0;
-        let planes = i32::try_from(p.nmp_trans.unsigned_abs() * p.nsp_gauss_leg as u64)
-            .ok()
-            .filter(|&n| n > 0 && n <= (i32::MAX - 520) / 130)
+        let plane_width = 2 * (orbitals * orbitals + 1);
+        let planes = p
+            .nmp_trans
+            .unsigned_abs()
+            .checked_mul(p.nsp_gauss_leg as u64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&n| n > 0 && n <= (i32::MAX - 4 - sites as i32) / plane_width as i32)
             .ok_or("invalid GC plane count")?;
         mvmc_core::qp::init_qp_weight(&mut data);
-        let mut state = VmcOptimizationState::zeros(4, 2, 0, 0, planes as usize, 0, true, general);
+        let mut state =
+            VmcOptimizationState::zeros(sites, sites, 0, 0, planes as usize, 0, true, general);
         if general {
             mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
         } else {
             mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
         }
         let (sectors, spin, triplet) = mvmc_core::gc::initial_support(&data)?;
-        let mut model = vec![0.; 8];
+        // Three control words and room for every even particle count.
+        let mut model = vec![0.; sites + 4];
         model[0] = if general {
             -2.
         } else {
@@ -145,8 +160,8 @@ impl GcLanczos {
             return Err("GC plane count mismatch".into());
         }
         for (q, w) in weights.iter().enumerate() {
-            for i in 0..8 {
-                for j in 0..8 {
+            for i in 0..orbitals {
+                for j in 0..orbitals {
                     let z = state.slater_matrix.slater_elm.get(q, i, j);
                     model.extend([z.re, z.im]);
                 }
@@ -156,26 +171,27 @@ impl GcLanczos {
         // Reuse the physical GC visitor. Every state is ordered by increasing
         // spin-orbital label. Odd and spin-incompatible keys have no rows.
         let base = model.len();
-        model.resize(base + 3 * STATES + 1, 0.);
-        model[base + STATES..base + 2 * STATES].fill(1.);
-        let keys = (0usize..STATES).filter(|&k| {
-            k.count_ones() % 2 == 0 && (general || (k & 15).count_ones() == (k >> 4).count_ones())
+        model.resize(base + 3 * states + 1, 0.);
+        model[base + states..base + 2 * states].fill(1.);
+        let keys = (0usize..states).filter(|&k| {
+            k.count_ones() % 2 == 0
+                && (general || (k & ((1 << sites) - 1)).count_ones() == (k >> sites).count_ones())
         });
-        let states = keys
+        let configurations = keys
             .clone()
-            .map(|key| (0..8).filter(|i| key & (1 << i) != 0).collect());
+            .map(|key| (0..orbitals).filter(|i| key & (1 << i) != 0).collect());
         let mut valid = keys;
         let mut next = 0;
         let mut terms = 0;
         mvmc_core::gc::visit_stabilized_rows(
             &data,
             &state,
-            states,
+            configurations,
             |projection, forbidden, row| {
                 let key = valid.next().expect("one callback per supplied state");
                 model[base + key] = projection;
-                model[base + STATES + key] = f64::from(forbidden);
-                model[base + 2 * STATES + next..=base + 2 * STATES + key].fill(terms as f64);
+                model[base + states + key] = f64::from(forbidden);
+                model[base + 2 * states + next..=base + 2 * states + key].fill(terms as f64);
                 next = key + 1;
                 for (labels, z) in row {
                     if z == C::ZERO {
@@ -187,12 +203,13 @@ impl GcLanczos {
                 }
             },
         )?;
-        model[base + 2 * STATES + next..=base + 3 * STATES].fill(terms as f64);
+        model[base + 2 * states + next..=base + 3 * states].fill(terms as f64);
         if model.iter().any(|x| !x.is_finite()) {
             return Err("nonfinite GC Lanczos model".into());
         }
         Ok(Self {
             model,
+            sites,
             #[cfg(feature = "gc-refinement")]
             exact: Box::new((data, state)),
             planes,
@@ -225,25 +242,26 @@ impl GcLanczos {
         Ok(())
     }
 
+    // Coefficients, block energies and status, then histogram and block triples.
+    fn output_len(&self) -> usize {
+        37 + 2 * self.sites + 1 + 16 * 3
+    }
+
     #[cfg(feature = "gc-refinement")]
-    fn refine(
-        &self,
-        fit: &StabilizedFit,
-        request: &[f64; OUTPUT],
-    ) -> Result<Option<(f64, C)>, String> {
+    fn refine(&self, fit: &StabilizedFit, request: &[f64]) -> Result<Option<(f64, C)>, String> {
         let (data, state) = self.exact.as_ref();
         mvmc_core::gc::refine_stabilized_move(
             data,
             state,
             fit,
             [request[0], request[1]],
-            [request[33] as u8, request[34] as u8],
+            [request[33] as u32, request[34] as u32],
             request[35],
         )
     }
 
     #[cfg(not(feature = "gc-refinement"))]
-    fn refine(&self, _: &StabilizedFit, _: &[f64; OUTPUT]) -> Result<Option<(f64, C)>, String> {
+    fn refine(&self, _: &StabilizedFit, _: &[f64]) -> Result<Option<(f64, C)>, String> {
         Err("GC numeric zero in final Lanczos chain requires refinement".into())
     }
 
@@ -258,7 +276,10 @@ impl GcLanczos {
             None => self.bins.single()?,
         };
         let mut matrices = vec![C::ZERO; self.blocks * 12];
+        let states = 1usize << (2 * self.sites);
+        let output_len = self.output_len();
         let schedule = [
+            Arg::I(self.sites as i32),
             Arg::I(self.samples as i32),
             Arg::I(self.warm),
             Arg::I(self.interval),
@@ -269,10 +290,10 @@ impl GcLanczos {
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
                 let module = crate::load_module(exec, SOURCE, KERNELS)?;
                 let model = upload(exec, &self.model)?;
-                let table = exec.alloc_f64(9 * STATES)?;
-                let errors = exec.alloc_f64(3 * STATES)?;
+                let table = exec.alloc_f64(9 * states)?;
+                let errors = exec.alloc_f64(3 * states)?;
                 let series = exec.alloc_f64(self.samples)?;
-                let output = exec.alloc_f64(OUTPUT + CHECKPOINT)?;
+                let output = exec.alloc_f64(output_len + CHECKPOINT)?;
                 let debug = trace
                     .is_some()
                     .then(|| exec.alloc_bytes(6 * self.samples * 8))
@@ -282,6 +303,7 @@ impl GcLanczos {
                 let base = [
                     ptr(&model)?,
                     Arg::I(self.planes),
+                    Arg::I(self.sites as i32),
                     ptr(&table)?,
                     ptr(&errors)?,
                 ];
@@ -299,13 +321,30 @@ impl GcLanczos {
                             .unwrap_or(0),
                     ),
                 ]);
-                // SAFETY: 256 keys, each with three phase/log triples and
+                // SAFETY: 4^sites keys, each with three phase/log triples and
                 // three error bounds. Each block holds 12 ordered complex sums.
                 unsafe {
-                    exec.zero_bytes(exec.ptr(&output)?, OUTPUT * 8)?;
-                    exec.launch(module.function(KERNELS[0])?, (256, 1, 1), 32, 0, &base)?;
-                    exec.launch(module.function(KERNELS[1])?, (1, 1, 1), 256, 0, &base)?;
-                    exec.launch(module.function(KERNELS[2])?, (1, 1, 1), 256, 0, &args)?;
+                    exec.zero_bytes(exec.ptr(&output)?, output_len * 8)?;
+                    exec.launch(
+                        module.function("gc_pl_base")?,
+                        (states as u32, 1, 1),
+                        32,
+                        0,
+                        &base,
+                    )?;
+                    // Stream ordering makes all H^j rows visible to H^(j+1).
+                    for step in 1..=2 {
+                        let mut power = base.to_vec();
+                        power.push(Arg::I(step));
+                        exec.launch(
+                            module.function("gc_pl_powers")?,
+                            (states.div_ceil(256) as u32, 1, 1),
+                            256,
+                            0,
+                            &power,
+                        )?;
+                    }
+                    exec.launch(module.function("gc_pl_measure")?, (1, 1, 1), 256, 0, &args)?;
                     exec.download(&mut matrices, exec.ptr(&blocks)?)?;
                 }
                 Ok((model, table, errors, series, output, debug))
@@ -315,18 +354,35 @@ impl GcLanczos {
             return Err("nonfinite GC amplitude or exhausted spin sectors".into());
         }
         let fit = StabilizedFit::from_blocks(2, &matrices)?;
-        let mut result = [0f64; OUTPUT];
+        let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
             let module = crate::load_module(exec, SOURCE, KERNELS)?;
             let coeff = upload(exec, &fit.coeff)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+            // SAFETY: each thread reads its three powers and error bounds
+            // before reusing the first slot of that same row. The fit has
+            // two coefficients and the first two output words are scales.
+            unsafe {
+                exec.launch(
+                    module.function("gc_pl_fit")?,
+                    (states.div_ceil(256) as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        ptr(&table)?,
+                        ptr(&errors)?,
+                        Arg::I(states as i32),
+                        ptr(&coeff)?,
+                        ptr(&output)?,
+                    ],
+                )?;
+            }
             let mut args = vec![ptr(&model)?, ptr(&table)?, ptr(&errors)?];
             args.extend(schedule);
             args.extend([
                 ptr(&series)?,
                 ptr(&output)?,
-                ptr(&coeff)?,
                 Arg::P(
                     debug
                         .as_ref()
@@ -341,10 +397,10 @@ impl GcLanczos {
             loop {
                 args.truncate(fixed);
                 args.extend(resume);
-                // SAFETY: the kernel owns the OUTPUT report and CHECKPOINT
+                // SAFETY: the kernel owns the report and CHECKPOINT
                 // tail. Only the report prefix crosses the device boundary.
                 unsafe {
-                    exec.launch(module.function(KERNELS[3])?, (1, 1, 1), 256, 0, &args)?;
+                    exec.launch(module.function("gc_pl_final")?, (1, 1, 1), 256, 0, &args)?;
                     // Most runs need only one download. After a suspension
                     // read just the two keys, draw and status until completion.
                     let base = exec.ptr(&output)?;
@@ -362,8 +418,8 @@ impl GcLanczos {
                 if let Some(dst) = trace.as_deref_mut() {
                     // SplitMix uses the high 53 bits of the draw.
                     dst.requests.push((
-                        result[33] as u8,
-                        result[34] as u8,
+                        result[33] as u32,
+                        result[34] as u32,
                         (result[35] * ((1u64 << 53) as f64)) as u64,
                         decision.is_some(),
                     ));
@@ -402,7 +458,7 @@ impl GcLanczos {
         let peak = fit
             .coeff
             .iter()
-            .zip(result)
+            .zip(result.iter().copied())
             .map(|(c, s)| c.norm().ln() + s)
             .fold(f64::NEG_INFINITY, f64::max);
         let physical = [0, 1].map(|k| {
@@ -413,9 +469,16 @@ impl GcLanczos {
                 c / c.norm() * (c.norm().ln() + result[k] - peak).exp()
             }
         });
+        let histogram_end = 37 + 2 * self.sites + 1;
         let number_report = mvmc_core::gc::stabilized_number_report(
-            result[37..46].iter().map(|&v| v as i64).collect(),
-            result[46..46 + 3 * self.blocks].as_chunks::<3>().0.to_vec(),
+            result[37..histogram_end]
+                .iter()
+                .map(|&v| v as i64)
+                .collect(),
+            result[histogram_end..histogram_end + 3 * self.blocks]
+                .as_chunks::<3>()
+                .0
+                .to_vec(),
             self.samples,
             physical,
         )?;

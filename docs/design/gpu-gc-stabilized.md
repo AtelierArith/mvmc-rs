@@ -1,8 +1,8 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles four-site
-Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
+covers the broader stabilized estimator. This driver handles 2–10 sites
+in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
 positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
 operator restrictions, including spin-conserving Hermitian Trans,
@@ -33,12 +33,20 @@ The number table includes physical coefficients, conditional fixed-fit
 number moments, a particle histogram and per-block sums. File placement
 is the caller's responsibility.
 
-A four-site chain has 256 occupation words including unused keys.
-General pairing visits 128 even states. Antiparallel pairing visits
-70 states with equal spin populations. The host prepares the fixed
-Slater planes and uses the CPU GC Hamiltonian visitor and symmetry
-checks to prepare ordered rows. This enumerated representation scales
-exponentially in site count. Other sizes fail before table construction.
+For L sites, a key packs L up occupations followed by L down occupations.
+There are 4^L slots. General pairing uses the even-parity half and
+antiparallel pairing visits binomial(2L, L) balanced states before
+projection. The host uses the CPU GC Hamiltonian visitor and symmetry
+checks to construct ordered sparse rows for these keys. The enumerated
+representation grows exponentially. The driver rejects other sizes
+before building the table.
+
+Three complex phase/log values and three error bounds cost 96 bytes per
+key (96 MiB at L=10). The uploaded model includes three doubles per key
+for the projection, symmetry flag and row offset, plus a terminal offset,
+the sector header, Slater planes and three doubles per nonzero entry.
+The host keeps this model across bins. The final particle histogram
+has 2L+1 slots, including zero-count odd sectors.
 
 ## Calculation
 
@@ -47,7 +55,11 @@ uses the shared resident complex Pfaffian elimination. Its optional
 log-scale mode normalizes each pivot before multiplying phases. Reversing
 the occupied axes accounts for the sign of the negated skew block.
 The projection log is applied after the weighted plane sum. Hamiltonian
-powers use the same ordered rows as CPU GC. Cancellation error bounds
+powers use the same ordered rows as CPU GC. One kernel launch per power
+on the tenferro stream orders dependencies across thread blocks.
+An ordinary sparse matrix product would lose the per-term logarithmic
+scaling and the cancellation error disk. The CPU fit and jackknife
+use the shared tenferro eigensolver. Cancellation error bounds
 propagate through both powers and the final linear combination. A
 structural zero has no associated uncertainty. An unresolved final
 proposal fails with a refinement diagnostic, consistent with the
@@ -59,7 +71,11 @@ GC-specific draws implement even-parity and balanced-sector proposals.
 The pilot and coefficient chain share their stream. The final chain
 uses its own stream and alternates the selected sector and uniform
 draws at bootstrap. All three stages keep their occupation and RNG
-state on the device.
+state on the device. Up to four sites the entire guide fits in a shared
+array. Larger systems evaluate the guide for visited keys. After fitting,
+each thread combines the three powers of one key. Its first table slot
+and error bound now store local energy, log amplitude and the ambiguity
+flag. A resumed chain can reuse this result.
 
 The first tenferro kernel scope returns the coefficient-chain block sums.
 The shared `StabilizedFit` uses the CPU tenferro linear algebra path
@@ -69,7 +85,7 @@ aggregates, including the effective sample count. The error bounds,
 powers and scales stay on the same CUDA engine across this boundary.
 There is no per-hop host transfer.
 
-## Checks and measurements on witch
+## Four-site baseline on witch
 
 Use an available GPU and a CUDA toolkit library path. Example from the
 repository root on Linux x86_64 with GPU 1 GeForce RTX 3060, Rust 1.99.1,
@@ -128,17 +144,17 @@ rejects the saved proposal before the next draw. The resume arguments
 carry the decision and, for acceptance, the refined amplitude and energy.
 
 [The C 1.5.0 probe](../../tests/fixtures/gc_824/README.md#exact-final-chain-decisions)
-checks all 24 requests for the spin-one case with hopping. This includes
+checks all 24 requests for the four-site spin-one case with hopping. This includes
 three exact nodes, one vacuum and two full shells. The GPU and C reject
 all 24 and agree on every original uniform and both sampled streams.
 Separate unit checks exercise the uppermost 53-bit uniform, zero draw,
 exact-node rejection and the 65,536-bit rational resource limit.
 
-On witch the test-profile run with an open engine took 6.97 s including
+On witch the four-site test-profile run with an open engine took 6.97 s including
 first module load. Two uploads totaled 32,224 bytes. The result path
 downloaded 5,344 bytes in 27 calls with 29 synchronization points. The
 ordinary 3,824-byte result path needs no extra waits. A suspension adds
-one extra 752-byte report per affected chain plus a 32-byte read per
+one extra report (752 bytes at four sites) per affected chain plus a 32-byte read per
 decision. All later requests in the same chain read only the two keys,
 original draw and status. Diagnostic traces are excluded from these totals.
 The refinement count is available as `GcLanczosReport::refinements`.
@@ -153,3 +169,42 @@ runs the pilot and both chains, and performs its own tenferro fit.
 The CPU and GPU use the same seed function for the output index and
 operator domain. Only completed bins produce reports. A failure stops the
 run and identifies its index. See the [second-bin C comparisons](../../tests/fixtures/stabilized_967/README.md).
+
+## Variable-size checks on witch (#983)
+
+The [C v1.5.0 fixtures](../../tests/fixtures/gc_824/README.md#two-to-ten-sites-983)
+cover two- and five-site general orbitals, six- and ten-site antiparallel
+orbitals and six-site S=1 projection. Each case replays 64 coefficient
+samples and 64 final samples twice. Check every occupation word,
+SplitMix state and draw count exactly, with the same numerical bounds as
+above for moments, coefficients and reports. The ten-site case reaches
+key 1,034,742. Its short C run estimates a negative variance
+(−2.55 with standard error 2.84). Retain this result for deterministic
+comparison only. It does not establish statistical convergence.
+
+The default test-profile run on RTX 3060 device 0 measured one call per
+case, from parsing through report construction with an open engine.
+The first two-site case includes module loading. The other cases reuse
+the loaded module. Each used two uploads, two downloads and four
+synchronizations. The times exclude diagnostic replay and file output.
+
+| Case | Host preparation (ms) | Total (ms) | H2D bytes | D2H bytes |
+| --- | ---: | ---: | ---: | ---: |
+| General 2 | 0.53 | 87.20 | 1,008 | 3,792 |
+| General 5 | 0.67 | 7.22 | 47,976 | 3,840 |
+| Antiparallel 6 | 1.04 | 8.78 | 143,728 | 3,856 |
+| S=1, 6 sites | 0.92 | 11.56 | 154,336 | 3,856 |
+| Antiparallel 10 | 181.44 | 299.61 | 34,059,184 | 3,920 |
+
+The separate S=1 six-site hopping input requires `gc-refinement`.
+On device 1, its seven exact decisions matched the C MPFR requests,
+including trial keys above 255. The run took 251.85 ms with an open
+engine after preparation. It used two uploads (178,528 bytes),
+ten downloads (4,864 bytes) and 12 synchronizations. Without the feature
+both this case and the four-site hopping case stop at the unresolved
+cancellation. Run the following from the CUDA crate for both builds.
+
+```sh
+cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc)'
+cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
+```

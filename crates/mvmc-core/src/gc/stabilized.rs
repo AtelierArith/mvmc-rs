@@ -279,27 +279,31 @@ impl Grand<'_> {
 }
 
 /// Resolve a device first-step cancellation with the same exact evaluator as
-/// the CPU sampler. The returned log magnitude is in the scaled device basis.
+/// the CPU sampler. Each mask packs the up then down occupations of 2–10 sites.
+/// The returned log magnitude is in the scaled device basis.
 #[cfg(feature = "gc-refinement")]
 pub fn refine_stabilized_move(
     data: &ExpertModeData,
     state: &VmcOptimizationState,
     fit: &crate::lanczos::StabilizedFit,
     scales: [f64; 2],
-    masks: [u8; 2],
+    masks: [u32; 2],
     draw: f64,
 ) -> Result<Option<(f64, C)>, String> {
-    if data.modpara.nsite != 4
+    let sites = data.modpara.nsite;
+    if !(2..=10).contains(&sites)
         || fit.coeff.len() != 2
         || !scales.iter().all(|x| x.is_finite())
         || !(0.0..1.0).contains(&draw)
-        || masks.iter().any(|k| k.count_ones() % 2 != 0)
+        || masks
+            .iter()
+            .any(|&k| k >> (2 * sites) != 0 || k.count_ones() % 2 != 0)
     {
-        return Err("invalid four-site GC refinement request".into());
+        return Err("invalid GC refinement request".into());
     }
     let model = grand(data, state)?;
     let [current, trial] = masks.map(|key| {
-        (0..8)
+        (0..2 * model.chain.sites)
             .filter(|i| key & (1 << i) != 0)
             .collect::<Vec<usize>>()
     });
@@ -312,6 +316,69 @@ pub fn refine_stabilized_move(
         .map(|(c, s)| c.norm().ln() + s)
         .fold(f64::NEG_INFINITY, f64::max);
     Ok(accept.then(|| (amp.log_abs() + peak, energy)))
+}
+
+#[cfg(all(test, feature = "gc-refinement"))]
+#[test]
+fn gc_refinement_uses_both_spins_at_the_highest_site() {
+    use crate::lanczos::StabilizedFit;
+    use mvmc_expert_parsers::types::CoulombIntraTerm;
+    let mut blocks = [C::ZERO; 4 * 12];
+    for block in blocks.as_chunks_mut::<12>().0 {
+        for (i, x) in [(0, 1.), (3, 1.), (4, -1.), (7, 2.), (8, 1.), (11, 4.)] {
+            block[i] = C::from(x);
+        }
+    }
+    let mut fit = StabilizedFit::from_blocks(2, &blocks).unwrap();
+    // Unit coefficients keep the threshold independent of log/exp roundoff.
+    fit.coeff = vec![C::ONE, -C::ONE];
+    for n in 2..=10 {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = n as i64;
+        data.modpara.nmp_trans = 1;
+        data.modpara.nsp_gauss_leg = 1;
+        data.para_qp_trans = vec![C::ONE];
+        data.orbital_idx_matrix = Some(vec![vec![0; n]; n]);
+        data.orbital_sgn_matrix = Some(vec![vec![1; n]; n]);
+        crate::qp::init_qp_weight(&mut data);
+        data.coulomb_intra_terms.push(CoulombIntraTerm {
+            site: n as i64 - 1,
+            value: 0.5,
+        });
+        let mut state = VmcOptimizationState::zeros(n, 1, 0, 1, 1, 1, true, false);
+        let (up, down) = (n - 1, 2 * n - 1);
+        state
+            .slater_matrix
+            .slater_elm
+            .set(0, up, down, C::from(0.5));
+        state
+            .slater_matrix
+            .slater_elm
+            .set(0, down, up, C::from(-0.5));
+        let pair = (1 << up) | (1 << down);
+        // Vacuum amplitude 1. The only pair has Pfaffian 1/2 and U=1/2,
+        // so (1-H) gives amplitude 1/4, acceptance threshold 1/16.
+        let refine =
+            |masks, draw| refine_stabilized_move(&data, &state, &fit, [0.; 2], masks, draw);
+        let (log_abs, energy) = refine([0, pair], 0.03125).unwrap().unwrap();
+        assert!((log_abs - 0.25f64.ln()).abs() < 8. * f64::EPSILON);
+        assert!((energy - C::from(0.5)).norm() < 8. * f64::EPSILON);
+        assert!(refine([0, pair], 0.0625).unwrap().is_none());
+        assert!(refine([pair, 0], 0.5).unwrap().is_some());
+        // Even parity cannot make out-of-range bits legal on either side.
+        let outside = (1 << (2 * n)) | 1;
+        for invalid in [outside, 1 << down] {
+            assert!(refine([invalid, 0], 0.).is_err());
+            assert!(refine([0, invalid], 0.).is_err());
+        }
+        data.coulomb_intra_terms[0].value = 1.;
+        // Exact cancellation in (1-H) must reject even at draw zero.
+        assert!(
+            refine_stabilized_move(&data, &state, &fit, [0.; 2], [0, pair], 0.)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 /// Visit sorted Fock states once during device preparation. Each callback
