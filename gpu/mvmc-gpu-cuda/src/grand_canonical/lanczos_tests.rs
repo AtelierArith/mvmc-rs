@@ -182,9 +182,15 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
 #[ignore = "requires CUDA; cancellation requires MPFR as in unrefined mVMC"]
 #[cfg(not(feature = "gc-refinement"))]
 fn stabilized_gc_reports_unresolved_cancellation() {
+    check_refinement(false);
+}
+
+#[cfg(not(feature = "gc-refinement"))]
+fn check_refinement(streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for case in ["gc_811/s1", "gc_824/s1x6"] {
-        let input = refinement_model(case);
+        let input = load_case(&fixtures().join(case), "namelist_refine.def", streamed);
+        assert_eq!(input.streamed, streamed);
         let error = input.run(&mut engine).err().expect("refinement required");
         assert!(error.contains("GC numeric zero"), "{case}: {error}");
     }
@@ -194,12 +200,24 @@ fn stabilized_gc_reports_unresolved_cancellation() {
 #[ignore = "requires CUDA and exact GC refinement"]
 #[cfg(feature = "gc-refinement")]
 fn stabilized_gc_refines_s1_hops() {
+    check_refinement(false);
+}
+
+#[test]
+#[ignore = "requires CUDA; streamed GC cancellation with or without exact refinement"]
+fn stabilized_gc_streamed_cancellation() {
+    check_refinement(true);
+}
+
+#[cfg(feature = "gc-refinement")]
+fn check_refinement(streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (case, trace, count, bytes) in [
         ("gc_811/s1", "refine", 24, 5344),
         ("gc_824/s1x6", "s1x6-refine", 7, 4864),
     ] {
-        let input = refinement_model(case);
+        let input = load_case(&fixtures().join(case), "namelist_refine.def", streamed);
+        assert_eq!(input.streamed, streamed);
         let start = Instant::now();
         let before = raw_exec_counters();
         let report = input.run(&mut engine).unwrap();
@@ -271,7 +289,7 @@ fn stabilized_gc_refines_s1_hops() {
 #[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
-    for sites in [1, 11] {
+    for sites in [1, 17] {
         let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
             .unwrap()
             .prepare_phys_cal(
@@ -287,23 +305,49 @@ fn stabilized_gc_checks_table_bounds_before_enumeration() {
         let err = GcLanczos::prepare(data)
             .err()
             .expect("unsupported table size");
-        assert!(err.contains("2-10 sites"), "{sites}: {err}");
+        assert!(err.contains("2-16 sites"), "{sites}: {err}");
     }
 }
 
 #[test]
 #[ignore = "requires CUDA; C GC Lanczos Fock keys, SplitMix draws and block statistics"]
 fn stabilized_gc_dynamic_tables_match_c() {
+    check_cases(
+        &[
+            ("general2", 2),
+            ("general5", 5),
+            ("ap6", 6),
+            ("s1x6", 6),
+            ("ap10", 10),
+        ],
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA; forced small and automatic 16-site GC streams"]
+fn stabilized_gc_streamed_matches_c() {
+    check_cases(
+        &[
+            ("general", 4),
+            ("ap", 4),
+            ("s1", 4),
+            ("general16", 16),
+            ("ap16", 16),
+        ],
+        true,
+    );
+}
+
+fn check_cases(cases: &[(&str, usize)], streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let root = fixtures().join("gc_824");
-    for (case, sites) in [
-        ("general2", 2),
-        ("general5", 5),
-        ("ap6", 6),
-        ("s1x6", 6),
-        ("ap10", 10),
-    ] {
-        let dir = root.join(case);
+    for &(case, sites) in cases {
+        let dir = if sites == 4 {
+            fixtures().join("gc_811").join(case)
+        } else {
+            root.join(case)
+        };
         let expected = dir.join("expected_pl");
         let text = read(expected.join("zvo_pl_out_001.dat"));
         let trace = read(root.join(format!("{case}.state")))
@@ -312,14 +356,17 @@ fn stabilized_gc_dynamic_tables_match_c() {
             .collect::<Vec<_>>();
         let before = raw_exec_counters();
         let start = Instant::now();
-        let input = GcLanczos::from_input(
-            ExpertInput::parse_namelist(dir.join("namelist_pl.def")).unwrap(),
-            &dir.join("initial.def"),
-        )
-        .unwrap();
+        let input = load_case(&dir, "namelist_pl.def", streamed && sites == 4);
+        assert_eq!(input.streamed, streamed, "{case}");
         assert_eq!(input.sites, sites);
         assert_eq!(trace.len(), 6 * input.samples);
-        if sites > 4 {
+        if sites == 16 {
+            // Both coefficient and final streams occupy the top spin-orbital.
+            // The 32-bit key must never be sign-extended to the trace word.
+            for chain in trace.as_chunks::<3>().0.chunks_exact(input.samples) {
+                assert!(chain.iter().any(|row| row[0] & (1 << 31) != 0), "{case}");
+            }
+        } else if sites > 4 {
             assert!(
                 trace.as_chunks::<3>().0.iter().any(|row| row[0] > 255),
                 "{case}"
@@ -329,7 +376,7 @@ fn stabilized_gc_dynamic_tables_match_c() {
         let report = input.run(&mut engine).unwrap();
         let traffic = raw_exec_counters() - before;
         eprintln!(
-            "GC PL {case} prepare={prepared:?} total={:?} {traffic:?}",
+            "GC PL {case} streamed={streamed} prepare={prepared:?} total={:?} {traffic:?}",
             start.elapsed()
         );
         // Twelve complex sums per block, final report with 2*sites+1
@@ -337,6 +384,14 @@ fn stabilized_gc_dynamic_tables_match_c() {
         let report_bytes = 8 * (37 + 2 * sites + 1 + 16 * 3);
         let resumed = usize::from(report.refinements > 0);
         assert_eq!(traffic.upload_calls, 2);
+        assert_eq!(
+            traffic.upload_bytes,
+            (8 * input.model.len() + 2 * 16) as u64
+        );
+        assert_eq!(traffic.synchronizations, traffic.download_calls + 2);
+        if sites == 16 {
+            assert_eq!(report.refinements, 0);
+        }
         assert_eq!(
             traffic.download_calls,
             (2 + report.refinements + resumed) as u64
@@ -372,11 +427,16 @@ fn stabilized_gc_dynamic_tables_match_c() {
     }
 }
 
-fn refinement_model(case: &str) -> GcLanczos {
-    let root = fixtures().join(case);
-    GcLanczos::from_input(
-        ExpertInput::parse_namelist(root.join("namelist_refine.def")).unwrap(),
-        &root.join("initial.def"),
-    )
-    .unwrap()
+fn load_case(root: &Path, list: &str, force_stream: bool) -> GcLanczos {
+    let input = ExpertInput::parse_namelist(root.join(list)).unwrap();
+    let restart = root.join("initial.def");
+    if force_stream {
+        let data = input
+            .prepare_phys_cal(Some(&restart), None, &mvmc_core::SingleProcessReducer)
+            .unwrap()
+            .data;
+        GcLanczos::prepare_with_limit(data, 0).unwrap()
+    } else {
+        GcLanczos::from_input(input, &restart).unwrap()
+    }
 }

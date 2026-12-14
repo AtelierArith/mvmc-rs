@@ -4,18 +4,18 @@ struct GcKrylovSector {
   int spin;  // -2 general, -1 antiparallel, otherwise projected S
   bool triplet;
   int ns;
-  __device__ int start(int n, StabilizedRng& rng) const {
-    int key = 0;
+  __device__ unsigned start(int n, StabilizedRng& rng) const {
+    unsigned key = 0;
     if (spin > 0) {
       int low = max(n - ns, 0), high = n / 2 - spin;
       int doubles = low + (high == low ? 0 : rng.bounded(high - low + 1));
       for (int group = 0; group < 3; ++group) {
         int need = group ? n / 2 - doubles : doubles;
-        int free = ns - __popc((key | (key >> ns)) & ((1 << ns) - 1));
+        int free = ns - __popc((key | (key >> ns)) & ((1u << ns) - 1));
         for (int i = 0; need && i < ns; ++i) {
-          if (key & (((1 << ns) + 1) << i)) continue;
+          if (key & (((1u << ns) + 1) << i)) continue;
           if (need == free || rng.bounded(free) < need) {
-            key |= (group == 0 ? (1 << ns) + 1 : group == 1 ? 1 : (1 << ns)) << i;
+            key |= (group == 0 ? (1u << ns) + 1 : group == 1 ? 1 : (1u << ns)) << i;
             --need;
           }
           --free;
@@ -27,7 +27,7 @@ struct GcKrylovSector {
         int need = n / groups;
         for (int i = 0; i < 2 * ns / groups; ++i) {
           if (rng.bounded(2 * ns / groups - i) < need) {
-            key |= 1 << (ns * group + i);
+            key |= 1u << (ns * group + i);
             --need;
           }
         }
@@ -35,53 +35,53 @@ struct GcKrylovSector {
     }
     return key;
   }
-  __device__ int uniform(StabilizedRng& rng) const {
-    int key = 0;
+  __device__ unsigned uniform(StabilizedRng& rng) const {
+    unsigned key = 0;
     if (spin == -2) {
-      for (int i = 0; i < 2 * ns - 1; ++i) key |= int(rng.bounded(2)) << i;
-      return key | ((__popc(key) & 1) << (2 * ns - 1));
+      for (int i = 0; i < 2 * ns - 1; ++i) key |= unsigned(rng.bounded(2)) << i;
+      return key | ((__popc(key) & 1u) << (2 * ns - 1));
     }
     int need = ns;
     for (int i = 0; i < 2 * ns; ++i) {
       bool take = rng.bounded(2 * ns - i) < need;
       need -= take;
-      if (take == (i < ns)) key |= 1 << i;
+      if (take == (i < ns)) key |= 1u << i;
     }
     return key;
   }
-  __device__ int pair(int n, StabilizedRng& rng) const {
+  __device__ unsigned pair(int n, StabilizedRng& rng) const {
     int a = rng.bounded(n);
     int b = rng.bounded(n - 1);
-    return (1 << a) | (1 << (b + (b >= a)));
+    return (1u << a) | (1u << (b + (b >= a)));
   }
-  __device__ int choose(int bits, StabilizedRng& rng) const {
+  __device__ unsigned choose(unsigned bits, StabilizedRng& rng) const {
     int k = rng.bounded(__popc(bits));
     while (k--) bits &= bits - 1;
     return bits & -bits;
   }
-  __device__ int propose(int key, StabilizedRng& rng) const {
+  __device__ unsigned propose(unsigned key, StabilizedRng& rng) const {
     const int kind = rng.bounded(16);
     if (!kind) return uniform(rng);
     if ((spin > 0 || triplet) && kind <= 8) {
-      int mask = pair(ns, rng);
+      unsigned mask = pair(ns, rng);
       mask |= pair(ns, rng) << ns;
       return !(key & mask) || (key & mask) == mask ? key ^ mask : key;
     }
     if (spin > 0 && kind <= 10) {
-      int up = key & ~(key >> ns) & ((1 << ns) - 1), dn = (key >> ns) & ~key;
+      unsigned up = key & ~(key >> ns) & ((1u << ns) - 1), dn = (key >> ns) & ~key;
       if (!up || !dn) return key;
-      int mask = choose(up, rng);
+      unsigned mask = choose(up, rng);
       mask |= choose(dn, rng);
-      return key ^ (((1 << ns) + 1) * mask);
+      return key ^ (((1u << ns) + 1) * mask);
     }
     if (spin == -2) return key ^ pair(2 * ns, rng);
     if (rng.bounded(2) == 0) {
-      int mask = 1 << rng.bounded(ns);
-      mask |= (1 << ns) << rng.bounded(ns);
+      unsigned mask = 1u << rng.bounded(ns);
+      mask |= (1u << ns) << rng.bounded(ns);
       return !(key & mask) || (key & mask) == mask ? key ^ mask : key;
     }
     int shift = ns * rng.bounded(2);
-    int mask = pair(ns, rng) << shift;
+    unsigned mask = pair(ns, rng) << shift;
     return __popc(key & mask) == 1 ? key ^ mask : key;
   }
 };
@@ -118,17 +118,14 @@ struct GcKrylovSum {
 
 // Compute the QP sum from ordered occupied planes. Reversing both axes
 // restores the (-1)^(n/2) sign of Pf(-S) and pivots from the final column.
-extern "C" __global__ void gc_pl_base(const double* model, int nq, int ns, KrylovValue* table,
-                                       double* errors) {
-  const int key = blockIdx.x, tid = threadIdx.x;
-  // Rust bounds ns to 2..10. A block owns one occupied skew matrix.
-  const int width = 2*ns, states = 1 << width;
-  int sites[20], n = 0;
-  for (int i = 0; i < width; ++i) if (key & (1 << i)) sites[n++] = i;
-  const double* projections = model + (ns+4) + 2*(width*width+1)*nq;
-  __shared__ rcx A[400], tau[20], u[20];
+__device__ __noinline__ void gc_base_value(const double* model, int nq, int ns, unsigned key,
+    bool forbidden, double projection, KrylovValue* table, double* errors) {
+  const int tid = threadIdx.x, width = 2*ns;
+  int sites[32], n = 0;
+  for (int i = 0; i < width; ++i) if (key & (1u << i)) sites[n++] = i;
+  __shared__ rcx A[1024], tau[32], u[32];
   GcKrylovSum total;
-  if (!projections[states + key]) {
+  if (!forbidden) {
     for (int q = 0; q < nq; ++q) {
       const rcx* plane = reinterpret_cast<const rcx*>(model + (ns+4)) + (width*width+1)*q;
       for (int i = tid; i < n*n; i += blockDim.x) {
@@ -141,8 +138,106 @@ extern "C" __global__ void gc_pl_base(const double* model, int nq, int ns, Krylo
       if (!tid) total.add({pf, rc_zero(pf) ? log(0.) : scale}, log(0.), plane[width*width], 0.);
     }
   }
-  if (!tid) total.store(table, errors, 3*key, projections[key]);
+  if (!tid) total.store(table, errors, 0, projection);
 }
+
+extern "C" __global__ void gc_pl_base(const double* model, int nq, int ns, KrylovValue* table,
+                                       double* errors) {
+  const int key = blockIdx.x, states = 1 << (2*ns);
+  const double* p = model + ns+4 + 2*(4*ns*ns+1)*nq;
+  gc_base_value(model,nq,ns,key,p[states+key] != 0.,p[key],table+3*key,errors+3*key);
+}
+
+// Three consecutive powers and their cancellation disks. Only lane zero
+// accumulates sums. One warp cooperates on each requested Pfaffian.
+struct GcColumn {
+  KrylovValue x[3];
+  double error[3];
+
+  __device__ void fit(const rcx* coeff, const double* scales) {
+    GcKrylovSum psi, h;
+    for (int j = 0; j < 2; ++j) {
+      psi.add(x[j],error[j],coeff[j],scales[j]);
+      h.add(x[j+1],error[j+1],coeff[j],scales[j]);
+    }
+    KrylovValue a = psi.sum.value(), b = h.sum.value();
+    error[0] = psi.unresolved(a) || (!rc_zero(a.phase) && h.unresolved(b));
+    rcx energy = rc_zero(a.phase) || rc_zero(b.phase) ? rc(0.,0.) :
+        rc_scale(rc_div(b.phase,a.phase),exp(b.log_abs-a.log_abs));
+    x[0] = {energy,a.log_abs};
+  }
+};
+
+struct GcEvaluator {
+  const double* model;
+  int ns, nq;
+
+  __device__ GcColumn base(const GcRow& row) const {
+    GcColumn v = {};
+    gc_base_value(model,nq,ns,row.source,row.forbidden,row.projection,v.x,v.error);
+    return v;
+  }
+
+  // Keep coincident diagonal contributions in their sorted row position.
+  // A self edge can reuse the base of its parent without a new elimination.
+  __device__ __noinline__ GcColumn evaluate(unsigned key) const {
+    const double* metadata = model + ns+4 + 2*(4*ns*ns+1)*nq;
+    GcRow root(metadata,ns,key);
+    GcColumn column = base(root);
+    GcKrylovSum first, second;
+    unsigned y;
+    rcx h;
+    while (root.next(y,h)) {
+      GcRow row(metadata,ns,y);
+      GcColumn child = y == key ? column : base(row);
+      GcKrylovSum inner;
+      unsigned z;
+      rcx w;
+      while (row.next(z,w)) {
+        GcColumn leaf = z == y ? child : z == key ? column : base(GcRow(metadata,ns,z));
+        if (!threadIdx.x) inner.add(leaf.x[0],leaf.error[0],w,0.);
+      }
+      if (!threadIdx.x) {
+        inner.store(child.x,child.error,1,0.);
+        first.add(child.x[0],child.error[0],h,0.);
+        second.add(child.x[1],child.error[1],h,0.);
+      }
+    }
+    if (!threadIdx.x) {
+      first.store(column.x,column.error,1,0.);
+      second.store(column.x,column.error,2,0.);
+    }
+    return column;
+  }
+
+  // The compact path runs on lane zero. The streamed path broadcasts the
+  // same values to all lanes so the next collective uses a uniform key.
+  __device__ __noinline__ GcColumn read(unsigned key, const KrylovValue* table,
+                           const double* errors = nullptr, const rcx* coeff = nullptr,
+                           const double* scales = nullptr) const {
+    if (!nq) {
+      GcColumn v = {};
+      if (coeff) {
+        v.x[0] = table[3*key];
+        v.error[0] = errors[3*key];
+      } else {
+        for (int j = 0; j < 3; ++j) v.x[j] = table[3*key+j];
+      }
+      return v;
+    }
+    __shared__ GcColumn shared;
+    GcColumn v = evaluate(key);
+    if (!threadIdx.x) {
+      if (coeff) v.fit(coeff,scales);
+      shared = v;
+    }
+    __syncthreads();
+    v = shared;
+    __syncthreads();
+    return v;
+  }
+};
+
 
 // One ordered sparse multiply per launch. A row consumes only completed
 // entries from the previous power, even when its targets span many blocks.
@@ -162,45 +257,48 @@ extern "C" __global__ void gc_pl_powers(const double* model, int nq, int ns,
 }
 
 using GcWord = StabilizedRng::Word;
-__device__ void gc_pl_trace(GcWord* trace, int i, int key, const StabilizedRng& rng) {
+__device__ void gc_pl_trace(GcWord* trace, int i, unsigned key, const StabilizedRng& rng) {
   if (!trace) return;
   trace[3ULL*i] = key;
   trace[3ULL*i+1] = rng.state;
   trace[3ULL*i+2] = rng.draws;
 }
 
-extern "C" __global__ void gc_pl_measure(const double* model, const KrylovValue* table,
+extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table,
     int ns, int count, int warm, int interval, int width, GcWord seed, double* series,
-    double* output, rcx* blocks, GcWord* trace) {
+    double* output, rcx* blocks, GcWord* trace, int nq) {
+  GcEvaluator evaluator{model,ns,nq};
   const int tid = threadIdx.x;
   GcKrylovSector sector{int(model[0]), model[1] != 0., ns};
   int* saved = reinterpret_cast<int*>(series);
-  const int states = 1 << (2*ns);
+  const int states = nq ? 0 : 1 << (2*ns);
   // Cache the complete guide when one lane per key fits. Large sectors
   // evaluate visited keys only, keeping the workspace independent of ns.
   __shared__ double guides[256];
-  const bool cached = states <= blockDim.x;
+  const bool cached = !nq && states <= blockDim.x;
   if (cached && tid < states) guides[tid] = krylov_guide(table + 3*tid, 2, nullptr);
-  int key = -1;
+  long long key = -1;
+  GcColumn current = {};
   bool bad = false;
   for (int k = tid; k < 3*states; k += blockDim.x) {
     KrylovValue v = table[k];
     bad |= !rc_finite(v.phase) || (!rc_zero(v.phase) && !isfinite(v.log_abs));
   }
   if (__syncthreads_or(bad)) {
-    if (tid < 12 * (count / width)) blocks[tid] = rc(log(0.),0.);
+    for (int j = tid; j < 12*(count/width); j += blockDim.x) blocks[j] = rc(log(0.),0.);
     return;
   }
   StabilizedRng chain(seed,0,0x504c434f45464631ULL);
-  if (!tid) {
+  if (!tid || nq) {
     StabilizedRng bootstrap(seed,0,0x504c424f4f545354ULL);
 
     for (int s = 0; key < 0 && s < model[2]; ++s) {
       const int n = model[3+s];
       for (int trial = 0; trial < 100; ++trial) {
-        int k = sector.start(n, bootstrap);
-        if (sector.spin <= 0 || !rc_zero(table[3*k].phase)) {
-          output[3] = n;
+        unsigned k = sector.start(n, bootstrap);
+        current = evaluator.read(k,table);
+        if (sector.spin <= 0 || !rc_zero(current.x[0].phase)) {
+          if (!tid) output[3] = n;
           key = k;
           break;
         }
@@ -208,46 +306,56 @@ extern "C" __global__ void gc_pl_measure(const double* model, const KrylovValue*
     }
     if (key >= 0) {
       KrylovPilot pilot[3] = {};
-      double guide = cached ? guides[key] : krylov_guide(table + 3*key, 2, nullptr);
+      double guide = cached ? guides[key] : krylov_guide(current.x, 2, nullptr);
       const int skip = min(256,warm), length = min(256,count);
       for (int i = 0; i < skip + length; ++i) {
-        int next = sector.propose(key, chain);
-        double trial = cached ? guides[next] : krylov_guide(table + 3*next, 2, nullptr);
-        if (log(chain.uniform()) < trial - guide) { key = next; guide = trial; }
-        if (i >= skip) for (int k = 0; k < 3; ++k) pilot[k].add(table[3*key+k]);
+        unsigned next = sector.propose(key, chain);
+        GcColumn candidate = evaluator.read(next,table);
+        double trial = cached ? guides[next] : krylov_guide(candidate.x, 2, nullptr);
+        if (log(chain.uniform()) < trial - guide) { key = next; current = candidate; guide = trial; }
+        if (i >= skip) for (int k = 0; k < 3; ++k) pilot[k].add(current.x[k]);
       }
-      for (int k = 0; k < 3; ++k) output[k] = pilot[k].scale(length);
+      if (!tid) for (int k = 0; k < 3; ++k) output[k] = pilot[k].scale(length);
     }
   }
   if (__syncthreads_or(!tid && key < 0)) {
-    if (tid < 12 * (count / width)) blocks[tid] = rc(log(0.),0.);
+    for (int j = tid; j < 12*(count/width); j += blockDim.x) blocks[j] = rc(log(0.),0.);
     return;
   }
   if (cached && tid < states) guides[tid] = krylov_guide(table + 3*tid, 2, output);
   __syncthreads();
-  if (!tid) {
-    double guide = cached ? guides[key] : krylov_guide(table + 3*key, 2, output);
+  if (!tid || nq) {
+    double guide = cached ? guides[key] : krylov_guide(current.x, 2, output);
     for (int i = 0; i < warm + count*interval; ++i) {
-      int next = sector.propose(key, chain);
-      double trial = cached ? guides[next] : krylov_guide(table + 3*next, 2, output);
-      if (log(chain.uniform()) < trial - guide) { key = next; guide = trial; }
-      if (i >= warm && (i-warm+1)%interval == 0) {
+      unsigned next = sector.propose(key, chain);
+      GcColumn candidate = evaluator.read(next,table);
+      double trial = cached ? guides[next] : krylov_guide(candidate.x, 2, output);
+      if (log(chain.uniform()) < trial - guide) { key = next; current = candidate; guide = trial; }
+      if (!tid && i >= warm && (i-warm+1)%interval == 0) {
         int sample = (i-warm)/interval;
-        saved[sample] = key;
+        saved[sample] = nq ? sample : int(key);
+        if (nq) for (int j = 0; j < 3; ++j) {
+          KrylovValue v = current.x[j];
+          bad |= !rc_finite(v.phase) || (!rc_zero(v.phase) && !isfinite(v.log_abs));
+          table[3*sample+j] = v;
+        }
         gc_pl_trace(trace,sample,key,chain);
       }
     }
   }
-  __syncthreads();
-  if (tid < 12 * (count / width)) {
+  if (__syncthreads_or(bad)) {
+    for (int j = tid; j < 12*(count/width); j += blockDim.x) blocks[j] = rc(log(0.),0.);
+    return;
+  }
+  for (int idx = tid; idx < 12*(count/width); idx += blockDim.x) {
     rcx part = rc(0.,0.);
     for (int i = 0; i < width; ++i) {
-      int k = saved[(tid/12)*width+i];
+      int k = saved[(idx/12)*width+i];
       double guide = cached ? guides[k] : krylov_guide(table+3*k, 2, output);
       part = rc_add(part,krylov_moment(table+3*k, output, guide,
-                                       tid%2, (tid/2)%2, (tid/4)%3, 1));
+                                       idx%2, (idx/2)%2, (idx/4)%3, 1));
     }
-    blocks[tid] = part;
+    blocks[idx] = part;
   }
 }
 
@@ -258,17 +366,14 @@ extern "C" __global__ void gc_pl_fit(KrylovValue* table, double* errors,
     int states, const rcx* coeff, const double* scales) {
   int key = blockIdx.x * blockDim.x + threadIdx.x;
   if (key >= states) return;
-  GcKrylovSum psi, h;
-  for (int j = 0; j < 2; ++j) {
-    int k = 3*key+j;
-    psi.add(table[k],errors[k],coeff[j],scales[j]);
-    h.add(table[k+1],errors[k+1],coeff[j],scales[j]);
+  GcColumn v;
+  for (int j = 0; j < 3; ++j) {
+    v.x[j] = table[3*key+j];
+    v.error[j] = errors[3*key+j];
   }
-  KrylovValue a = psi.sum.value(), b = h.sum.value();
-  errors[3*key] = psi.unresolved(a) || (!rc_zero(a.phase) && h.unresolved(b));
-  rcx energy = rc_zero(a.phase) || rc_zero(b.phase) ? rc(0.,0.) :
-      rc_scale(rc_div(b.phase,a.phase),exp(b.log_abs-a.log_abs));
-  table[3*key] = {energy,a.log_abs};
+  v.fit(coeff,scales);
+  table[3*key] = v.x[0];
+  errors[3*key] = v.error[0];
 }
 
 // Layout: three log scales, selected initial N, up to 16 complex block
@@ -276,49 +381,55 @@ extern "C" __global__ void gc_pl_fit(KrylovValue* table, double* errors,
 extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* table,
     const double* errors, int ns, int count, int warm, int interval, int width, GcWord seed,
     double* series, double* output, GcWord* trace,
-    int check_nodes, int resume, double refined_log, double refined_re, double refined_im) {
+    int check_nodes, int nq, const rcx* coeff, int resume, double refined_log, double refined_re, double refined_im) {
   const int tid = threadIdx.x;
   GcKrylovSector sector{int(model[0]), model[1] != 0., ns};
   const int numbers = 37 + 2*ns + 1;
   __shared__ double covariance[256], mean;
   __shared__ int done;
-  if (!tid) {
+  if (!tid || nq) {
+    GcEvaluator evaluator{model,ns,nq};
     StabilizedRng rng(seed,0,0x504c46494e414c31ULL);
     // Checkpoint stays on device. A resume consumes the host decision for
     // the interrupted step, including its save, without drawing again.
     double* saved = output + numbers + 16*3;
-    int key = -1, first = 0;
+    long long key = -1;
+    int first = 0;
     double current_log = 0.;
     rcx current_energy = rc(0.,0.);
     if (resume) {
       first = int(saved[0]);
       rng.state = __double_as_longlong(saved[1]);
       rng.draws = __double_as_longlong(saved[2]);
-      mean = saved[3];
-      key = int(output[resume == 2 ? 34 : 33]);
+      if (!tid) mean = saved[3];
+      key = (long long)output[resume == 2 ? 34 : 33];
       current_log = resume == 2 ? refined_log : saved[4];
       current_energy = resume == 2 ? rc(refined_re,refined_im) : rc(saved[5],saved[6]);
-      for (int i = 0; i < 3; ++i) output[33+i] = saved[7+i];
+      if (nq) __syncwarp();
+      if (!tid) for (int i = 0; i < 3; ++i) output[33+i] = saved[7+i];
     } else {
       for (int attempt = 0; attempt < 1024; ++attempt) {
-        const int k = attempt%2 ? sector.uniform(rng) : sector.start(int(output[3]),rng);
-        const KrylovValue trial = table[3*k];
-        if (!errors[3*k] && isfinite(trial.log_abs) && rc_finite(trial.phase)) {
+        const unsigned k = attempt%2 ? sector.uniform(rng) : sector.start(int(output[3]),rng);
+        GcColumn v = evaluator.read(k,table,errors,coeff,output);
+        const KrylovValue trial = v.x[0];
+        if (!v.error[0] && isfinite(trial.log_abs) && rc_finite(trial.phase)) {
           key = k;
           current_log = trial.log_abs;
           current_energy = trial.phase;
           break;
         }
       }
-      mean = 0.;
+      if (!tid) mean = 0.;
     }
-    output[36] = key < 0 ? -1. : 0.;
+    if (!tid) output[36] = key < 0 ? -1. : 0.;
     for (int step = first; key >= 0 && step < warm + count*interval; ++step) {
       if (!resume || step != first) {
-        int next = sector.propose(key,rng);
+        unsigned next = sector.propose(key,rng);
         double draw = rng.uniform();
-        const KrylovValue trial = table[3*next];
-        if (errors[3*next] || !rc_finite(trial.phase) || (check_nodes && trial.log_abs == log(0.))) {
+        GcColumn v = evaluator.read(next,table,errors,coeff,output);
+        const KrylovValue trial = v.x[0];
+        if (v.error[0] || !rc_finite(trial.phase) || (check_nodes && trial.log_abs == log(0.))) {
+          if (tid) break;
           saved[0] = step;
           saved[1] = __longlong_as_double(rng.state);
           saved[2] = __longlong_as_double(rng.draws);
@@ -339,7 +450,7 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
           current_energy = trial.phase;
         }
       }
-      if (step >= warm && (step-warm+1)%interval == 0) {
+      if (!tid && step >= warm && (step-warm+1)%interval == 0) {
         int sample = (step-warm)/interval;
         int block = sample / width, n = __popc(key);
         series[sample] = current_energy.re;
@@ -353,14 +464,16 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
         gc_pl_trace(trace,count+sample,key,rng);
       }
     }
-    mean /= count;
-    done = output[36] < 0.;
+    if (!tid) {
+      mean /= count;
+      done = output[36] < 0.;
+    }
   }
   __syncthreads();
   if (done) return;
   // Geyer's paired initial-positive sequence.
   double variance = 0., sum = 0.;
-  for (long long base = 0; base < count; base += 256) {
+  for (long long base = 0; base < count; base += blockDim.x) {
     const long long lag = base + tid;
     double cov = 0.;
     for (int i = 0; i < count-lag; ++i)
@@ -369,7 +482,7 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
     __syncthreads();
     if (!tid) {
       if (!base) variance = covariance[0];
-      for (int k = 0; k < 256 && base+k < count; k += 2) {
+      for (int k = 0; k < blockDim.x && base+k < count; k += 2) {
         const double pair = (covariance[k]+covariance[k+1])/variance;
         if (!(pair > 0.)) { done = 1; break; }
         sum += pair;

@@ -2,7 +2,7 @@
 //! integer counts are complete before the ordered binary64 dot product.
 use mvmc_core::ExpertModeData;
 
-pub(super) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), String> {
+pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), String> {
     let ns = usize::try_from(data.modpara.nsite)
         .ok()
         .filter(|n| (2..=16).contains(n))
@@ -22,7 +22,7 @@ pub(super) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), S
         packed
             .push(i32::try_from(count).map_err(|_| "streamed potential count exceeds i32")? as f64);
     }
-    // The stabilized canonical evaluator uses log_proj_val, including for
+    // The stabilized canonical and GC evaluators use log_proj_val, including for
     // complex orbitals. Only Re(Proj) enters that projection.
     let params = data.projection_parameters();
     let mut gutz = vec![0u32; l.n_gutzwiller];

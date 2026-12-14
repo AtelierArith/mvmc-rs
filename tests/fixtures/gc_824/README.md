@@ -40,7 +40,7 @@ gcc -I"$work/src/mVMC" $(sed -nE 's/^C_(DEFINES|INCLUDES|FLAGS) = (.*)/\2/p' CMa
 sed -e "s@CMakeFiles/vmc.out.dir/power_lanczos_stabilized.c.o@$tmp/probe.o@" -e "s@-o vmc.out@-o $tmp/probe.out@" CMakeFiles/vmc.out.dir/link.txt > "$tmp/link"
 bash "$tmp/link"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-for case_name in general ap s1 general2 general5 ap6 ap10 s1x6; do
+for case_name in general ap s1 general2 general5 ap6 ap10 s1x6 ap16 general16; do
     root="$repo/tests/fixtures/gc_811/$case_name"
     if [[ ! -d "$root" ]]; then root="$dst/$case_name"; fi
     mkdir "$tmp/$case_name"
@@ -144,3 +144,22 @@ done
 grep '^trace ' trace | cut -d' ' -f2- > "$dst/s1x6-refine.state"
 grep '^request ' trace | cut -d' ' -f2- > "$dst/s1x6-refine.requests"
 ```
+
+## Sixteen-site mobile inputs (#989)
+
+The two larger cases use the same serial C build, probes and regeneration
+loop as #983. Both have 16 sites, on-site repulsion, a Gutzwiller factor
+and four transfer terms coupling sites 0 and 15. The full occupation mask
+has 32 bits. Both the coefficient and final chains visit masks above
+2³¹ − 1. C completes without numerical refinement.
+
+| Input | Largest mask | Bit 31 set, coefficient | Bit 31 set, final | Final particle range |
+|---|---:|---:|---:|---:|
+| ap16 | 4,287,627,165 | 33 of 64 | 29 of 64 | 10–20 |
+| general16 | 4,292,725,879 | 49 of 64 | 39 of 64 | 12–22 |
+
+The 256 antiparallel orbital parameters in `ap16` use the formula above.
+The 496 general parameters in `general16` use half of each real and
+imaginary value to keep the final chain near half filling. Both cases
+retain the original Gutzwiller parameter and automatic sector selection.
+The measured overlap condition numbers are 28.73 and 41.17 respectively.
