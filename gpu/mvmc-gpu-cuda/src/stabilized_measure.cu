@@ -1,18 +1,24 @@
-// One block per four-site canonical chain. The first kernel writes block
+__device__ int canonical_mask(const int* occ, int ns) {
+  int mask = 0;
+  for (int i = 0; i < 2*ns; ++i) mask |= occ[i] << i;
+  return mask;
+}
+
+// One block per canonical chain. The first kernel writes block
 // sums for the shared CPU tenferro fit.
 extern "C" __global__ void measure_stabilized(
-    int d, int count, int warm, int interval, int width, double* series,
+    int d, int count, int warm, int interval, int width, double* series, int ns, int ne, int spin,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace, double* scales, rcx* blocks, const double* rows) {
   using Word = StabilizedRng::Word;
-  const StabilizedSector sector{4, 2, false};
+  const StabilizedSector sector{ns, ne, spin != 0};
+  const int keys = 1 << (2*ns);
   const int tid = threadIdx.x;
-  const bool balanced = __popc(tid & 15) == 2 && __popc(tid >> 4) == 2;
-  const KrylovValue* x = table + 4 * tid;
-  __shared__ double guide[256];
+  double* guide = series + count;
   int* samples = reinterpret_cast<int*>(series);
-  int occ[8], trial[8];
+  int occ[16], trial[16];
   StabilizedRng chain(seed, 0, rows ? 0x494e44434f454631ULL : 0x504c434f45464631ULL);
-  if (!rows && balanced) guide[tid] = krylov_guide(x, d, nullptr);
+  if (!rows) for (int key = tid; key < keys; key += blockDim.x)
+    if (canonical_key(key, ns, ne)) guide[key] = krylov_guide(table + 4*key, d, nullptr);
   __syncthreads();
   if (tid == 0) {
     StabilizedRng bootstrap(seed, 0, rows ? 0x494e44424f4f5431ULL : 0x504c424f4f545354ULL);
@@ -24,22 +30,23 @@ extern "C" __global__ void measure_stabilized(
     const int pilot_size = count < 256 ? count : 256;
     for (int step = 0; step < pilot_warm + pilot_size; ++step) {
       double u = sector.propose(chain, occ, trial);
-      sector.commit(occ, trial, u, guide[mask4(occ)], guide[mask4(trial)]);
+      sector.commit(occ, trial, u, guide[canonical_mask(occ, ns)], guide[canonical_mask(trial, ns)]);
       if (step >= pilot_warm) {
-        for (int k = 0; k <= d; ++k) pilot[k].add(table[4 * mask4(occ) + k]);
+        for (int k = 0; k <= d; ++k) pilot[k].add(table[4 * canonical_mask(occ, ns) + k]);
       }
     }
     for (int k = 0; k < 4; ++k) scales[k] = pilot[k].scale(pilot_size);
   }
   __syncthreads();
-  if (balanced) guide[tid] = krylov_guide(x, rows ? 1 : d, scales, rows != nullptr);
+  for (int key = tid; key < keys; key += blockDim.x)
+    if (canonical_key(key, ns, ne)) guide[key] = krylov_guide(table + 4*key, rows ? 1 : d, scales, rows != nullptr);
   __syncthreads();
   if (tid == 0) {
     for (int step = 0; step < warm + count * interval; ++step) {
       double u = sector.propose(chain, occ, trial);
-      sector.commit(occ, trial, u, guide[mask4(occ)], guide[mask4(trial)]);
+      sector.commit(occ, trial, u, guide[canonical_mask(occ, ns)], guide[canonical_mask(trial, ns)]);
       if (step >= warm && (step + 1 - warm) % interval == 0) {
-        const int key = mask4(occ);
+        const int key = canonical_mask(occ, ns);
         if (trace) {
           *trace++ = key;
           *trace++ = chain.state;
@@ -70,41 +77,44 @@ extern "C" __global__ void measure_stabilized(
 // The only new input is the fitted d-component eigenvector. Pilot scales
 // and all endpoint amplitudes remain resident between the two kernels.
 extern "C" __global__ void final_stabilized(
-    int d, int count, int warm, int interval, int width, double* series,
+    int d, int count, int warm, int interval, int width, double* series, int ns, int ne, int spin,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
     double* result, const rcx* coeff, int independent) {
   using Word = StabilizedRng::Word;
-  const StabilizedSector sector{4, 2, false};
+  const StabilizedSector sector{ns, ne, spin != 0};
+  const int keys = 1 << (2*ns);
   const int tid = threadIdx.x;
   const double* scales = result;
   rcx* energy = reinterpret_cast<rcx*>(result + 4);
-  __shared__ double density[256], mean, covariance[256];
+  double* density = series + count;
+  __shared__ double mean, covariance[256];
   __shared__ int done;
-  __shared__ rcx local[256];
-  if (__popc(tid & 15) == 2 && __popc(tid >> 4) == 2) {
-    const KrylovValue* x = table + 4 * tid;
+  rcx* local = reinterpret_cast<rcx*>(density + keys);
+  for (int key = tid; key < keys; key += blockDim.x) {
+    if (!canonical_key(key, ns, ne)) continue;
+    const KrylovValue* x = table + 4*key;
     KrylovValue p = krylov_combine(x, coeff, scales, d);
     KrylovValue h = krylov_combine(x + (independent ? 2 : 1), coeff, scales, d);
-    density[tid] = 2 * p.log_abs;
-    local[tid] = rc_zero(p.phase) ? rc(0, 0)
+    density[key] = 2 * p.log_abs;
+    local[key] = rc_zero(p.phase) ? rc(0, 0)
         : rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
   }
   __syncthreads();
   if (tid == 0) {
     StabilizedRng rng(seed, 0, independent ? 0x494e4446494e4131ULL : 0x504c46494e414c31ULL);
-    int occ[8], trial[8];
+    int occ[16], trial[16];
     for (int attempt = 0; attempt < 1024; ++attempt) {
       sector.initial(rng, occ);
-      if (isfinite(density[mask4(occ)])) break;
+      if (isfinite(density[canonical_mask(occ, ns)])) break;
     }
-    mean = isfinite(density[mask4(occ)]) ? 0.0 : log(0.0);
+    mean = isfinite(density[canonical_mask(occ, ns)]) ? 0.0 : log(0.0);
     if (trace) trace += 3ULL * count;
     rcx block = rc(0, 0);
     for (int step = 0; step < warm + count * interval; ++step) {
       double u = sector.propose(rng, occ, trial);
-      sector.commit(occ, trial, u, density[mask4(occ)], density[mask4(trial)]);
+      sector.commit(occ, trial, u, density[canonical_mask(occ, ns)], density[canonical_mask(trial, ns)]);
       if (step >= warm && (step + 1 - warm) % interval == 0) {
-        const int key = mask4(occ);
+        const int key = canonical_mask(occ, ns);
         if (trace) {
           *trace++ = key;
           *trace++ = rng.state;

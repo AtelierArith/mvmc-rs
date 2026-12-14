@@ -1,5 +1,5 @@
-//! Bounded canonical Power-Lanczos driver for the balanced four-site sector.
-//! All 36 endpoint amplitudes and powers are generated on the device. Only
+//! Bounded canonical Power-Lanczos driver for the balanced two- to eight-site sectors.
+//! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
 use std::path::Path;
 
@@ -28,11 +28,16 @@ const KERNELS: &[&str] = &[
     "final_stabilized",
 ];
 const MAX_BLOCKS: usize = 16;
-const TABLE_LEN: usize = 256 * 4 * 3;
+
 const FINAL_LEN: usize = 4 + 2 * MAX_BLOCKS + 1;
 
-/// Four-site canonical PhysCal with a single chain and one output bin.
-pub struct FourSiteLanczos {
+/// Canonical PhysCal with a single chain and one output bin.
+pub struct CanonicalLanczos {
+    ns: i32,
+    ne: i32,
+    spin: bool,
+    keys: usize,
+    rows_offset: usize,
     samples: usize,
     blocks: usize,
     warm: i32,
@@ -45,7 +50,7 @@ pub struct FourSiteLanczos {
 }
 
 /// Estimates and diagnostics of the coefficient and final chains.
-pub struct FourSiteReport {
+pub struct CanonicalReport {
     pub samples: usize,
     pub blocks: usize,
     pub fit: StabilizedFit,
@@ -55,7 +60,7 @@ pub struct FourSiteReport {
     pub streamed_row_terms: Option<i64>,
 }
 
-impl FourSiteReport {
+impl CanonicalReport {
     /// The same report written by CPU PhysCal.
     pub fn format_report(&self) -> String {
         self.fit.format_report(
@@ -76,7 +81,7 @@ pub(crate) struct Diagnostics {
     pub matrices: Vec<num_complex::Complex64>,
 }
 
-impl FourSiteLanczos {
+impl CanonicalLanczos {
     /// Prepare an Expert namelist and optimized-parameter restart. The
     /// declaration in the input determines the real or complex mode.
     pub fn from_namelist(
@@ -109,19 +114,28 @@ impl FourSiteLanczos {
                 "expected stabilized PhysCal order one or two, independent operators require order one".into(),
             );
         }
-        if m.nsite != 4
-            || m.nelec != 2
-            || !matches!(m.nex_update_path, 0 | 1)
-            || m.nlocspin != 0
+        let spin = m.nex_update_path == 2;
+        if !(2..=8).contains(&m.nsite)
+            || !(1..m.nsite).contains(&m.nelec)
+            || !matches!(m.nex_update_path, 0..=2)
+            || (spin && (m.nlocspin != m.nsite || 2 * m.nelec != m.nsite))
+            || (!spin && m.nlocspin != 0)
             || m.two_sz != 0
             || m.grand_canonical
             || data.i_flg_orbital_general != 0
-            || m.nsp_gauss_leg != 1
-            || !(1..=4).contains(&m.nmp_trans)
+            || m.nsp_gauss_leg < 1
+            || m.nmp_trans == 0
             || !data.opt_trans.is_empty()
         {
-            return Err("requires four sites, two electrons per spin, normal orbitals and 1..4 translations".into());
+            return Err("requires 2..8 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
+        let ns = m.nsite as usize;
+        let ne = m.nelec as usize;
+        let keys = 1usize << (2 * ns);
+        let mask = (1usize << ns) - 1;
+        let balanced = |key: usize| {
+            (key & mask).count_ones() as usize == ne && (key >> ns).count_ones() as usize == ne
+        };
         if m.n_data_qty_smp != 1 || m.nsplit_size != 1 || m.rnd_seed < 0 {
             return Err("requires one bin, NSplitSize=1 and fixed seed".into());
         }
@@ -147,19 +161,13 @@ impl FourSiteLanczos {
         let projection = data.projection_layout();
         if data.backflow.is_some()
             || !data.rbm_params.is_empty()
-            || projection.n_proj != projection.n_gutzwiller
-            || !data.coulomb_inter_terms.is_empty()
-            || !data.hund_terms.is_empty()
-            || !data.exchange_terms.is_empty()
             || !data.pair_hop_terms.is_empty()
             || (independent && !data.coulomb_intra_terms.is_empty())
             || !data.n_body_inter_all.is_empty()
             || !data.anomalous_terms.is_empty()
             || data.update_weights.is_some()
         {
-            return Err(
-                "requires Trans and InterAll with optional Gutzwiller projection, CoulombIntra only for the physical basis".into(),
-            );
+            return Err("unsupported stabilized canonical interaction or correlator".into());
         }
         let d = m.lanczos_step as usize + 1;
         let seed = ((m.rnd_seed as u32 as u64) << 32)
@@ -169,33 +177,31 @@ impl FourSiteLanczos {
             } else {
                 0x504c534c494d5631
             };
-        let nq = m.nmp_trans as usize;
-        // Fixed layout in stabilized_amplitudes.cu. Each pair of site arrays
-        // is followed by the weighted Slater planes and ordered hopping list.
-        let mut packed = vec![0.; 8];
-        if projection.n_gutzwiller > 0 {
-            for (site, z) in packed[..4].iter_mut().enumerate() {
-                let idx = *data
-                    .gutzwiller_idx
-                    .get(site)
-                    .ok_or("missing Gutzwiller index")?;
-                *z = data
-                    .gutzwiller_terms
-                    .get(idx as usize)
-                    .ok_or("invalid Gutzwiller index")?
-                    .value
-                    .re;
+        let nq = m
+            .nmp_trans
+            .unsigned_abs()
+            .checked_mul(m.nsp_gauss_leg as u64)
+            .filter(|&n| n <= (i32::MAX / 1024) as u64)
+            .ok_or("invalid projection plane count")? as usize;
+        // Precompute diagonal factors in the same order as the CPU evaluator.
+        // Every spin-site occupation key indexes two doubles, then the shared
+        // Slater planes, complex projection weights and sparse operators follow.
+        let mut packed = vec![0.; 2 * keys];
+        let mut counts = vec![0; projection.n_proj];
+        let mut num = vec![0; 2 * ns];
+        for key in (0..keys).filter(|&k| balanced(k)) {
+            for (j, x) in num.iter_mut().enumerate() {
+                *x = ((key >> j) & 1) as i64;
             }
-        }
-        for term in &data.coulomb_intra_terms {
-            *packed[4..8]
-                .get_mut(term.site as usize)
-                .ok_or("invalid CoulombIntra site")? += term.value;
+            mvmc_core::sampling::make_proj_cnt(&mut counts, &num, &data);
+            packed[2 * key] = mvmc_core::sampling::log_proj_val(&counts, &data);
+            packed[2 * key + 1] =
+                mvmc_core::observables::calculate_hamiltonian_diagonal(&num, &data).re;
         }
         mvmc_core::qp::init_qp_weight(&mut data);
         let mut state = VmcOptimizationState::zeros(
-            4,
-            2,
+            ns,
+            ne,
             projection.n_proj,
             data.count_variational_parameters(),
             nq,
@@ -212,24 +218,25 @@ impl FourSiteLanczos {
             return Err("inconsistent QP plane count".into());
         }
         for (q, &weight) in weights.iter().enumerate() {
-            for i in 0..8 {
-                for j in 0..8 {
+            for i in 0..2 * ns {
+                for j in 0..2 * ns {
                     let z = state.slater_matrix.slater_elm.get(q, i, j);
                     packed.extend([z.re, z.im]);
                 }
             }
             packed.extend([weight.re, weight.im]);
         }
+        let rows_offset = packed.len();
         // Use the CPU operator visitor for signs, Pauli zeros and ordering.
-        // For each matrix, 257 offsets index (key, real, imaginary) triples.
+        // For each matrix, keys + 1 offsets index (key, real, imaginary) triples.
         // The H' row follows H in the independent basis.
         for prime in [false, true].into_iter().take(1 + usize::from(independent)) {
             let start = packed.len();
-            packed.resize(start + 257, 0.);
+            packed.resize(start + keys + 1, 0.);
             let mut terms = 0usize;
-            for key in 0usize..256 {
-                if (key & 15).count_ones() == 2 && (key >> 4).count_ones() == 2 {
-                    let sites: Vec<_> = (0..8).filter(|i| key & (1 << i) != 0).collect();
+            for key in 0usize..keys {
+                if balanced(key) {
+                    let sites: Vec<_> = (0..2 * ns).filter(|i| key & (1 << i) != 0).collect();
                     let mut invalid = false;
                     terms += mvmc_core::lanczos::visit_canonical_row(
                         &data,
@@ -237,12 +244,12 @@ impl FourSiteLanczos {
                         prime,
                         |other, z| {
                             let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
-                            invalid |= target >= 256 || (target & 15).count_ones() != 2;
+                            invalid |= target >= keys || !balanced(target);
                             packed.extend([target as f64, z.re, z.im]);
                         },
                     );
                     if invalid || terms > (i32::MAX / 3) as usize {
-                        return Err("operator row exceeds the four-site canonical sector or device index range".into());
+                        return Err("operator row exceeds the balanced canonical sector or device index range".into());
                     }
                 }
                 packed[start + key + 1] = terms as f64;
@@ -252,9 +259,14 @@ impl FourSiteLanczos {
             }
         }
         if !packed.iter().all(|x| x.is_finite()) {
-            return Err("nonfinite four-site input".into());
+            return Err("nonfinite canonical input".into());
         }
         Ok(Self {
+            ns: ns as i32,
+            ne: ne as i32,
+            spin,
+            keys,
+            rows_offset,
             samples,
             blocks,
             warm,
@@ -268,7 +280,7 @@ impl FourSiteLanczos {
     }
 
     /// Run the canonical chains and fit the block moments with tenferro.
-    pub fn run(&self, engine: &mut CudaEngine) -> Result<FourSiteReport, String> {
+    pub fn run(&self, engine: &mut CudaEngine) -> Result<CanonicalReport, String> {
         self.execute(engine, None)
     }
 
@@ -276,14 +288,14 @@ impl FourSiteLanczos {
         &self,
         engine: &mut CudaEngine,
         mut diagnostics: Option<&mut Diagnostics>,
-    ) -> Result<FourSiteReport, String> {
+    ) -> Result<CanonicalReport, String> {
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         let (powers, trace, output, coeff, series) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, SOURCE, KERNELS)?;
                 let model = exec.alloc_f64(self.packed.len())?;
-                let powers = exec.alloc_f64(TABLE_LEN)?;
-                let series = exec.alloc_f64(self.samples)?;
+                let powers = exec.alloc_f64(self.keys * 12)?;
+                let series = exec.alloc_f64(self.samples + 3 * self.keys)?;
                 let trace = diagnostics
                     .is_some()
                     .then(|| exec.alloc_bytes(6 * self.samples * 8))
@@ -293,19 +305,21 @@ impl FourSiteLanczos {
                 let coeff = exec.alloc_f64(2 * self.d)?;
                 // SAFETY: one warp per occupation key, then one lane per key.
                 // All keys have four (complex phase, log magnitude) triples.
-                // Only the 36 balanced keys participate. The block output holds
+                // Only the balanced keys participate. The block output holds
                 // 4..16 sets of three complex d by d matrices and 4 pilot scales.
                 unsafe {
                     exec.zero_bytes(exec.ptr(&output)?, FINAL_LEN * 8)?;
                     exec.upload(exec.ptr(&model)?, &self.packed)?;
                     exec.launch(
                         module.function("stabilized_base")?,
-                        (256, 1, 1),
+                        (self.keys as u32, 1, 1),
                         32,
                         0,
                         &[
                             Arg::P(exec.ptr(&model)?),
                             Arg::I(self.nq),
+                            Arg::I(self.ns),
+                            Arg::I(self.ne),
                             Arg::P(exec.ptr(&powers)?),
                         ],
                     )?;
@@ -317,6 +331,8 @@ impl FourSiteLanczos {
                         &[
                             Arg::P(exec.ptr(&model)?),
                             Arg::I(self.nq),
+                            Arg::I(self.ns),
+                            Arg::I(self.ne),
                             Arg::I(self.independent.into()),
                             Arg::I(self.d as i32),
                             Arg::P(exec.ptr(&powers)?),
@@ -334,6 +350,9 @@ impl FourSiteLanczos {
                             Arg::I(self.interval),
                             Arg::I((self.samples / self.blocks) as i32),
                             Arg::P(exec.ptr(&series)?),
+                            Arg::I(self.ns),
+                            Arg::I(self.ne),
+                            Arg::I(self.spin.into()),
                             Arg::L(self.seed as i64),
                             Arg::P(exec.ptr(&powers)?),
                             Arg::P(
@@ -346,7 +365,7 @@ impl FourSiteLanczos {
                             Arg::P(exec.ptr(&output)?),
                             Arg::P(exec.ptr(&blocks)?),
                             Arg::P(if self.independent {
-                                exec.ptr(&model)? + (8 + 130 * self.nq as u64) * 8
+                                exec.ptr(&model)? + self.rows_offset as u64 * 8
                             } else {
                                 0
                             }),
@@ -378,6 +397,9 @@ impl FourSiteLanczos {
                         Arg::I(self.interval),
                         Arg::I((self.samples / self.blocks) as i32),
                         Arg::P(exec.ptr(&series)?),
+                        Arg::I(self.ns),
+                        Arg::I(self.ne),
+                        Arg::I(self.spin.into()),
                         Arg::L(self.seed as i64),
                         Arg::P(exec.ptr(&powers)?),
                         Arg::P(
@@ -395,7 +417,7 @@ impl FourSiteLanczos {
                 exec.download(&mut values, exec.ptr(&output)?)?;
                 if let (Some(diag), Some(trace)) = (diagnostics.take(), trace.as_ref()) {
                     diag.trace.resize(6 * self.samples, 0);
-                    diag.powers.resize(TABLE_LEN, 0.);
+                    diag.powers.resize(self.keys * 12, 0.);
                     exec.download(&mut diag.trace, exec.ptr(trace)?)?;
                     exec.download(&mut diag.powers, exec.ptr(&powers)?)?;
                     diag.scales = values[..self.d + 1].to_vec();
@@ -416,7 +438,7 @@ impl FourSiteLanczos {
         if !effective_samples.is_finite() || effective_samples <= 0. {
             return Err("failed stabilized final chain".into());
         }
-        Ok(FourSiteReport {
+        Ok(CanonicalReport {
             samples: self.samples,
             blocks: self.blocks,
             fit,
