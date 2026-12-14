@@ -1,4 +1,5 @@
-//! Resident first-step stabilized GC Lanczos on an enumerated Fock table.
+//! Resident first-step stabilized GC Lanczos with compact or streamed powers.
+mod rows;
 use super::physcal::upload;
 use mvmc_core::{
     lanczos::{StabilizedFit, StabilizedStatistics},
@@ -18,6 +19,10 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("../stabilized_moments.cuh"),
     "\n",
+    include_str!("../stabilized_potential.cuh"),
+    "\n",
+    include_str!("lanczos_rows.cuh"),
+    "\n",
     include_str!("lanczos.cu")
 );
 const KERNELS: &[&str] = &[
@@ -27,12 +32,14 @@ const KERNELS: &[&str] = &[
     "gc_pl_final",
     "gc_pl_fit",
 ];
-const MAX_SITES: usize = 10;
+const MAX_SITES: usize = 16;
+const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for 2-10 site stabilized GC bins, general or antiparallel.
+/// Input for 2-16 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
+    streamed: bool,
     sites: usize,
     #[cfg(feature = "gc-refinement")]
     exact: Box<(ExpertModeData, VmcOptimizationState)>,
@@ -86,7 +93,11 @@ impl GcLanczos {
         Self::prepare(prepared.data)
     }
 
-    fn prepare(mut data: ExpertModeData) -> Result<Self, String> {
+    fn prepare(data: ExpertModeData) -> Result<Self, String> {
+        Self::prepare_with_limit(data, TABLE_SITES)
+    }
+
+    fn prepare_with_limit(mut data: ExpertModeData, limit: usize) -> Result<Self, String> {
         mvmc_core::validation::validate_phys_cal(&data)?;
         let p = &data.modpara;
         if !p.grand_canonical
@@ -99,11 +110,11 @@ impl GcLanczos {
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a first-step PhysCal input with 2-10 sites, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a first-step PhysCal input with 2-16 sites, NSplitSize=1 and a fixed seed".into());
         }
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
-        let states = 1usize << orbitals;
+        let streamed = sites > limit.min(TABLE_SITES);
         let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid GC sample count")?;
         let blocks = StabilizedFit::block_count(samples)?;
         let interval = p
@@ -168,47 +179,54 @@ impl GcLanczos {
             }
             model.extend([w.re, w.im]);
         }
-        // Reuse the physical GC visitor. Every state is ordered by increasing
-        // spin-orbital label. Odd and spin-incompatible keys have no rows.
-        let base = model.len();
-        model.resize(base + 3 * states + 1, 0.);
-        model[base + states..base + 2 * states].fill(1.);
-        let keys = (0usize..states).filter(|&k| {
-            k.count_ones() % 2 == 0
-                && (general || (k & ((1 << sites) - 1)).count_ones() == (k >> sites).count_ones())
-        });
-        let configurations = keys
-            .clone()
-            .map(|key| (0..orbitals).filter(|i| key & (1 << i) != 0).collect());
-        let mut valid = keys;
-        let mut next = 0;
-        let mut terms = 0;
-        mvmc_core::gc::visit_stabilized_rows(
-            &data,
-            &state,
-            configurations,
-            |projection, forbidden, row| {
-                let key = valid.next().expect("one callback per supplied state");
-                model[base + key] = projection;
-                model[base + states + key] = f64::from(forbidden);
-                model[base + 2 * states + next..=base + 2 * states + key].fill(terms as f64);
-                next = key + 1;
-                for (labels, z) in row {
-                    if z == C::ZERO {
-                        continue;
+        if streamed {
+            rows::pack(&data, &state, &mut model)?;
+        } else {
+            let states = 1usize << orbitals;
+            // Reuse the physical GC visitor. Every state is ordered by increasing
+            // spin-orbital label. Odd and spin-incompatible keys have no rows.
+            let base = model.len();
+            model.resize(base + 3 * states + 1, 0.);
+            model[base + states..base + 2 * states].fill(1.);
+            let keys = (0usize..states).filter(|&k| {
+                k.count_ones() % 2 == 0
+                    && (general
+                        || (k & ((1 << sites) - 1)).count_ones() == (k >> sites).count_ones())
+            });
+            let configurations = keys
+                .clone()
+                .map(|key| (0..orbitals).filter(|i| key & (1 << i) != 0).collect());
+            let mut valid = keys;
+            let mut next = 0;
+            let mut terms = 0;
+            mvmc_core::gc::visit_stabilized_rows(
+                &data,
+                &state,
+                configurations,
+                |projection, forbidden, row| {
+                    let key = valid.next().expect("one callback per supplied state");
+                    model[base + key] = projection;
+                    model[base + states + key] = f64::from(forbidden);
+                    model[base + 2 * states + next..=base + 2 * states + key].fill(terms as f64);
+                    next = key + 1;
+                    for (labels, z) in row {
+                        if z == C::ZERO {
+                            continue;
+                        }
+                        let target = labels.iter().fold(0usize, |key, &i| key | (1 << i));
+                        model.extend([target as f64, z.re, z.im]);
+                        terms += 1;
                     }
-                    let target = labels.iter().fold(0usize, |key, &i| key | (1 << i));
-                    model.extend([target as f64, z.re, z.im]);
-                    terms += 1;
-                }
-            },
-        )?;
-        model[base + 2 * states + next..=base + 3 * states].fill(terms as f64);
+                },
+            )?;
+            model[base + 2 * states + next..=base + 3 * states].fill(terms as f64);
+        }
         if model.iter().any(|x| !x.is_finite()) {
             return Err("nonfinite GC Lanczos model".into());
         }
         Ok(Self {
             model,
+            streamed,
             sites,
             #[cfg(feature = "gc-refinement")]
             exact: Box::new((data, state)),
@@ -276,7 +294,14 @@ impl GcLanczos {
             None => self.bins.single()?,
         };
         let mut matrices = vec![C::ZERO; self.blocks * 12];
-        let states = 1usize << (2 * self.sites);
+        // One warp cooperates on each requested endpoint in streamed mode.
+        let states = if self.streamed {
+            self.samples
+        } else {
+            1usize << (2 * self.sites)
+        };
+        let threads = if self.streamed { 32 } else { 256 };
+        let streamed_planes = Arg::I(if self.streamed { self.planes } else { 0 });
         let output_len = self.output_len();
         let schedule = [
             Arg::I(self.sites as i32),
@@ -291,7 +316,7 @@ impl GcLanczos {
                 let module = crate::load_module(exec, SOURCE, KERNELS)?;
                 let model = upload(exec, &self.model)?;
                 let table = exec.alloc_f64(9 * states)?;
-                let errors = exec.alloc_f64(3 * states)?;
+                let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
                 let series = exec.alloc_f64(self.samples)?;
                 let output = exec.alloc_f64(output_len + CHECKPOINT)?;
                 let debug = trace
@@ -321,30 +346,40 @@ impl GcLanczos {
                             .unwrap_or(0),
                     ),
                 ]);
-                // SAFETY: 4^sites keys, each with three phase/log triples and
-                // three error bounds. Each block holds 12 ordered complex sums.
+                args.push(streamed_planes);
+                // SAFETY: Compact tables have three values and bounds per key.
+                // Streaming stores three values per sample and keeps errors local.
+                // Each statistical block holds 12 ordered complex sums.
                 unsafe {
                     exec.zero_bytes(exec.ptr(&output)?, output_len * 8)?;
-                    exec.launch(
-                        module.function("gc_pl_base")?,
-                        (states as u32, 1, 1),
-                        32,
-                        0,
-                        &base,
-                    )?;
-                    // Stream ordering makes all H^j rows visible to H^(j+1).
-                    for step in 1..=2 {
-                        let mut power = base.to_vec();
-                        power.push(Arg::I(step));
+                    if !self.streamed {
                         exec.launch(
-                            module.function("gc_pl_powers")?,
-                            (states.div_ceil(256) as u32, 1, 1),
-                            256,
+                            module.function("gc_pl_base")?,
+                            (states as u32, 1, 1),
+                            32,
                             0,
-                            &power,
+                            &base,
                         )?;
+                        // Stream ordering makes all H^j rows visible to H^(j+1).
+                        for step in 1..=2 {
+                            let mut power = base.to_vec();
+                            power.push(Arg::I(step));
+                            exec.launch(
+                                module.function("gc_pl_powers")?,
+                                (states.div_ceil(256) as u32, 1, 1),
+                                256,
+                                0,
+                                &power,
+                            )?;
+                        }
                     }
-                    exec.launch(module.function("gc_pl_measure")?, (1, 1, 1), 256, 0, &args)?;
+                    exec.launch(
+                        module.function("gc_pl_measure")?,
+                        (1, 1, 1),
+                        threads,
+                        0,
+                        &args,
+                    )?;
                     exec.download(&mut matrices, exec.ptr(&blocks)?)?;
                 }
                 Ok((model, table, errors, series, output, debug))
@@ -360,23 +395,25 @@ impl GcLanczos {
             let module = crate::load_module(exec, SOURCE, KERNELS)?;
             let coeff = upload(exec, &fit.coeff)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-            // SAFETY: each thread reads its three powers and error bounds
-            // before reusing the first slot of that same row. The fit has
-            // two coefficients and the first two output words are scales.
-            unsafe {
-                exec.launch(
-                    module.function("gc_pl_fit")?,
-                    (states.div_ceil(256) as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        ptr(&table)?,
-                        ptr(&errors)?,
-                        Arg::I(states as i32),
-                        ptr(&coeff)?,
-                        ptr(&output)?,
-                    ],
-                )?;
+            if !self.streamed {
+                // SAFETY: each thread reads its three powers and error bounds
+                // before reusing the first slot of that same row. The fit has
+                // two coefficients and the first two output words are scales.
+                unsafe {
+                    exec.launch(
+                        module.function("gc_pl_fit")?,
+                        (states.div_ceil(256) as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            ptr(&table)?,
+                            ptr(&errors)?,
+                            Arg::I(states as i32),
+                            ptr(&coeff)?,
+                            ptr(&output)?,
+                        ],
+                    )?;
+                }
             }
             let mut args = vec![ptr(&model)?, ptr(&table)?, ptr(&errors)?];
             args.extend(schedule);
@@ -392,6 +429,7 @@ impl GcLanczos {
                 ),
             ]);
             args.push(Arg::I(i32::from(cfg!(feature = "gc-refinement"))));
+            args.extend([streamed_planes, ptr(&coeff)?]);
             let fixed = args.len();
             let mut resume = [Arg::I(0), Arg::D(0.), Arg::D(0.), Arg::D(0.)];
             loop {
@@ -400,7 +438,13 @@ impl GcLanczos {
                 // SAFETY: the kernel owns the report and CHECKPOINT
                 // tail. Only the report prefix crosses the device boundary.
                 unsafe {
-                    exec.launch(module.function("gc_pl_final")?, (1, 1, 1), 256, 0, &args)?;
+                    exec.launch(
+                        module.function("gc_pl_final")?,
+                        (1, 1, 1),
+                        threads,
+                        0,
+                        &args,
+                    )?;
                     // Most runs need only one download. After a suspension
                     // read just the two keys, draw and status until completion.
                     let base = exec.ptr(&output)?;

@@ -279,7 +279,7 @@ impl Grand<'_> {
 }
 
 /// Resolve a device first-step cancellation with the same exact evaluator as
-/// the CPU sampler. Each mask packs the up then down occupations of 2–10 sites.
+/// the CPU sampler. Each mask packs the up then down occupations of 2–16 sites.
 /// The returned log magnitude is in the scaled device basis.
 #[cfg(feature = "gc-refinement")]
 pub fn refine_stabilized_move(
@@ -291,13 +291,13 @@ pub fn refine_stabilized_move(
     draw: f64,
 ) -> Result<Option<(f64, C)>, String> {
     let sites = data.modpara.nsite;
-    if !(2..=10).contains(&sites)
+    if !(2..=16).contains(&sites)
         || fit.coeff.len() != 2
         || !scales.iter().all(|x| x.is_finite())
         || !(0.0..1.0).contains(&draw)
         || masks
             .iter()
-            .any(|&k| k >> (2 * sites) != 0 || k.count_ones() % 2 != 0)
+            .any(|&k| u64::from(k) >> (2 * sites) != 0 || k.count_ones() % 2 != 0)
     {
         return Err("invalid GC refinement request".into());
     }
@@ -332,7 +332,7 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
     let mut fit = StabilizedFit::from_blocks(2, &blocks).unwrap();
     // Unit coefficients keep the threshold independent of log/exp roundoff.
     fit.coeff = vec![C::ONE, -C::ONE];
-    for n in 2..=10 {
+    for n in 2..=16 {
         let mut data = ExpertModeData::new();
         data.modpara.nsite = n as i64;
         data.modpara.nmp_trans = 1;
@@ -366,8 +366,8 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
         assert!(refine([0, pair], 0.0625).unwrap().is_none());
         assert!(refine([pair, 0], 0.5).unwrap().is_some());
         // Even parity cannot make out-of-range bits legal on either side.
-        let outside = (1 << (2 * n)) | 1;
-        for invalid in [outside, 1 << down] {
+        let outside = (n < 16).then(|| (1 << (2 * n)) | 1);
+        for invalid in outside.into_iter().chain([1 << down]) {
             assert!(refine([invalid, 0], 0.).is_err());
             assert!(refine([0, invalid], 0.).is_err());
         }

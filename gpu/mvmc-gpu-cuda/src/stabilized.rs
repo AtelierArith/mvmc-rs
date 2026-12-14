@@ -1,7 +1,7 @@
 //! Bounded canonical Power-Lanczos driver for the balanced two- to sixteen-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
-mod potential;
+pub(crate) mod potential;
 use std::path::Path;
 
 use mvmc_core::lanczos::{StabilizedFit, StabilizedStatistics};

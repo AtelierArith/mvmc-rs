@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 2–10 sites
+covers the broader stabilized estimator. This driver handles 2–16 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
 positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
@@ -34,12 +34,13 @@ number moments, a particle histogram and per-block sums. File placement
 is the caller's responsibility.
 
 For L sites, a key packs L up occupations followed by L down occupations.
-There are 4^L slots. General pairing uses the even-parity half and
+For L ≤ 10 the compact table has 4^L slots. General pairing uses the even-parity half and
 antiparallel pairing visits binomial(2L, L) balanced states before
 projection. The host uses the CPU GC Hamiltonian visitor and symmetry
 checks to construct ordered sparse rows for these keys. The enumerated
-representation grows exponentially. The driver rejects other sizes
-before building the table.
+representation grows exponentially, so 11–16 sites use the streamed
+evaluator described below. Both paths keep the original occupation mask
+in traces and refinement requests.
 
 Three complex phase/log values and three error bounds cost 96 bytes per
 key (96 MiB at L=10). The uploaded model includes three doubles per key
@@ -72,7 +73,7 @@ The pilot and coefficient chain share their stream. The final chain
 uses its own stream and alternates the selected sector and uniform
 draws at bootstrap. All three stages keep their occupation and RNG
 state on the device. Up to four sites the entire guide fits in a shared
-array. Larger systems evaluate the guide for visited keys. After fitting,
+array. Larger systems evaluate the guide for visited keys. For compact tables, after fitting,
 each thread combines the three powers of one key. Its first table slot
 and error bound now store local energy, log amplitude and the ambiguity
 flag. A resumed chain can reuse this result.
@@ -208,3 +209,38 @@ cancellation. Run the following from the CUDA crate for both builds.
 cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc)'
 cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
 ```
+
+## Streamed powers on 11–16 sites (#989)
+
+One warp follows the chain through the ordered Hamiltonian rows needed for
+Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
+occupied sites has the largest bit-reversed mask. A hop adds a constant to
+that reversed mask. The host sorts by this change once and combines duplicate
+hops in input order. CUDA applies occupancy tests, fermion signs, projection
+and diagonal terms on demand. The diagonal retains its place in the row.
+The same resident Pfaffian and cancellation bounds serve both drivers.
+
+The device saves three phase/log triples per coefficient sample, plus one
+eight-byte scratch slot per sample for row indices and later the energy
+series. It recomputes fitted amplitudes in the final chain. No allocation
+scales with the 4^L joint masks. The 16-site limit comes from the unsigned
+32-bit occupation word. Computation grows with the number of reachable
+two-hop paths and projection planes. The [16-site C fixtures](../../tests/fixtures/gc_824/README.md#sixteen-site-mobile-inputs-989)
+exercise sparse hopping and the high bit of each chain.
+
+On witch, RTX 3060 device 1, the test-profile gc-refinement build with an
+open engine and loaded module gave these individual timings for 64 samples
+per chain. Total includes input preparation, pilot, shared tenferro fit and
+final statistics. Both cases needed two uploads, two downloads and four
+synchronizations. Neither requested refinement.
+
+| Orbitals | Prepare (ms) | Total (ms) | Upload (bytes) | Download (bytes) |
+|---|---:|---:|---:|---:|
+| General 16 | 0.60 | 663.68 | 17,168 | 4,016 |
+| Antiparallel 16 | 0.47 | 629.50 | 17,168 | 4,016 |
+
+The same commands above force the streamed evaluator for the small
+general, antiparallel and spin-projected fixtures. With refinement enabled,
+all 24 four-site and seven six-site checkpoint requests and decisions
+matched the C traces. Without it the cancellation cases returned the
+expected unresolved-node diagnostic.
