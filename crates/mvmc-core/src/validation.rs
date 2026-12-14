@@ -168,6 +168,7 @@ fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<()
             "conduction electron count {conduction} must be between 0 and 2*(Nsite-NLocalSpin) = {capacity}"
         ));
     }
+    mvmc_expert_parsers::validate_local_spin_update_path(p)?;
     // The FSZ sampler starts at Sz=0 for the unconstrained sentinel -1.
     // Reject impossible fixed spin populations before initializing any rank.
     let sz = i128::from(p.two_sz / 2).abs();
@@ -674,6 +675,41 @@ mod tests {
     }
 
     #[test]
+    fn local_spin_update_paths_are_checked_before_opt_and_physcal() {
+        let mut data = mvmc_expert_parsers::ExpertModeData::new();
+        data.modpara.nsite = 4;
+        data.modpara.nelec = 2;
+        data.modpara.nmp_trans = 1;
+        data.modpara.two_sz = 0;
+        for (local, path, general, valid) in [
+            (0, 0, false, true),
+            (4, 0, false, false),
+            (4, 1, false, false),
+            (4, 3, true, false),
+            (4, 2, false, true),
+            (2, 0, false, false),
+            (2, 1, false, true),
+            (2, 2, false, true),
+            (2, 3, true, true),
+        ] {
+            data.modpara.nlocspin = local;
+            data.modpara.nex_update_path = path;
+            data.i_flg_orbital_general = general.into();
+            data.modpara.vmc_calc_mode = 0;
+            let opt = super::validate_para_opt(&data);
+            data.modpara.vmc_calc_mode = 1;
+            for result in [opt, super::validate_phys_cal(&data)] {
+                if valid {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.contains("NExUpdatePath"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn kondo_particle_counts_must_fit_the_itinerant_sites() {
         let mut data = mvmc_expert_parsers::ExpertModeData::new();
         data.modpara.nsite = 8;
@@ -697,8 +733,9 @@ mod tests {
                 );
             }
         }
-        for ne in [2, 6] {
+        for (ne, path) in [(2, 2), (6, 1)] {
             data.modpara.nelec = ne;
+            data.modpara.nex_update_path = path;
             super::validate_namelist_sections(&data, false).unwrap();
         }
         data.i_flg_orbital_general = 1;
