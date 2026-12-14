@@ -1,0 +1,3 @@
+# mVMC power_lanczos_support v1 step=1 mode=strict result=pass quality=support-check-passed-not-proof scope=necessary-not-sufficient
+# sample_count block_count total_weight effective_sample_count M02_re M02_im M11_re M11_im delta2_re delta2_im relative_difference2 standard_error2 score2 M03_re M03_im M12_re M12_im delta3_re delta3_im relative_difference3 standard_error3 score3
+256 16  1.819624791721814177e+02  1.936059518601844616e+02  4.697109186467014474e+00  0.000000000000000000e+00  4.526328842444769407e+00  0.000000000000000000e+00  1.707803440222450675e-01  0.000000000000000000e+00  3.635860637736196277e-02  3.588919466606000919e-01  4.758544893840987444e-01  nan  nan  nan  nan  nan  nan  nan  nan  nan

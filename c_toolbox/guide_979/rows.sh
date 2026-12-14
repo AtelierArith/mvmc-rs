@@ -15,12 +15,20 @@ d4b2f4b3d1ad197a614e24d9bcf6edb589a8ddee1491af71cc95c00640a00bfe  vmcmain.c
 HASHES
 )
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-awk '{$25=$10; print}' "$fixture/zqp_opt.dat" > "$fixture/cancel.dat"
-awk 'NR==7 {$2=-1} NR==8 || NR==9 {$2=0} {print}' "$fixture/qptransidx.def" > "$fixture/cancel_qptransidx.def"
+if (( $# == 2 )); then
+  cases=(guide cancel)
+  awk '{$25=$10; print}' "$fixture/zqp_opt.dat" > "$fixture/cancel.dat"
+  awk 'NR==7 {$2=-1} NR==8 || NR==9 {$2=0} {print}' "$fixture/qptransidx.def" > "$fixture/cancel_qptransidx.def"
+else
+  # Optional projected input and destination, see guide_809/projected/README.md.
+  cases=(projected)
+  projected=$(cd "${3:?Projected input directory}" && pwd)
+  rows=${4:?Absolute path to output rows}
+fi
 cat >"$work/rows.inc" <<'END'
-  if (!FlagLanczosGuide || Nsite!=4 || Nsize!=2 || NProj!=1) abort();
+  if (!FlagLanczosGuide || Nsite!=4 || Nsize!=2 || NProj<1) abort();
   for(int i=0; i<4; i++) for(int j=0; j<4; j++) {
-    int pair[2]={i,j}, occ[8]={0}, cnt[1];
+    int pair[2]={i,j}, occ[8]={0}, cnt[NProj];
     occ[i]=occ[4+j]=1;
     MakeProjCnt(cnt,occ);
     double p=LogProjVal(cnt);
@@ -42,20 +50,27 @@ sed "400r $work/rows.inc" "$src/vmccal.c" >"$work/mVMC/vmccal.c"
 mapfile -t flags < <(sed -n 's/^C_[A-Z]* = //p' "$d/flags.make" | tr " " "\n" | sed '/^$/d')
 cc -I"$work/mVMC/include" "${flags[@]}" -I"$work/mVMC" -c "$work/mVMC/vmcmain.c" -o "$work/probe.o"
 sed "s|$d/vmcmain.c.o|$work/probe.o|; s| -o vmc.out | -o $work/probe |" "$d/link.txt" | grep "$work/probe " | bash
-for case in guide cancel; do
+for case in "${cases[@]}"; do
   mkdir "$work/$case"
   cd "$work/$case"
-  cp "$fixture"/*.{def,dat} .
+  args=()
+  if test "$case" = projected; then
+    cp "$projected"/*.def "$projected/zqp_opt.dat" .
+    args=(-o)
+  else
+    cp "$fixture"/*.{def,dat} .
+    rows="$fixture/expected/${case}_rows.dat"
+  fi
   if test "$case" = cancel; then
     cp cancel_qptransidx.def qptransidx.def
     cp cancel.dat zqp_opt.dat
   fi
-  "$build/src/mVMC/vmc.out" -e namelist.def zqp_opt.dat >original.log 2>&1
+  "$build/src/mVMC/vmc.out" "${args[@]}" -e namelist.def zqp_opt.dat >original.log 2>&1
   mv output original
-  "$work/probe" -e namelist.def zqp_opt.dat >probe.log 2>&1
+  "$work/probe" "${args[@]}" -e namelist.def zqp_opt.dat >probe.log 2>&1
   for f in zvo_{out,ls_out,ls_qqqq,ls_support,nzguide}_001.dat; do
     cmp "original/$f" "output/$f"
   done
-  grep '^row ' probe.log | cut -d' ' -f2- >"$fixture/expected/${case}_rows.dat"
-  test "$(wc -l < "$fixture/expected/${case}_rows.dat")" -eq 16
+  grep '^row ' probe.log | cut -d' ' -f2- >"$rows"
+  test "$(wc -l < "$rows")" -eq 16
 done
