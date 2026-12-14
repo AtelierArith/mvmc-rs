@@ -3,9 +3,9 @@ use std::{fs, path::PathBuf, time::Instant};
 use tenferro_ext::raw_exec::raw_exec_counters;
 use tenferro_gpu::cuda::cuda_devices;
 
-#[path = "../../../../tests/support/numerical_comparison.rs"]
-mod numerical_comparison;
-use numerical_comparison::{assert_numeric_text, assert_values_close};
+use crate::grand_canonical::tests::numerical_comparison::{
+    assert_numeric_text, assert_values_close,
+};
 
 // Same componentwise bounds as canonical #824. The packed moments sum
 // 64 normalized products after log scaling. Near-cancellation needs atol.

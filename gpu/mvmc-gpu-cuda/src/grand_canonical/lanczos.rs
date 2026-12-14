@@ -292,7 +292,9 @@ impl GcLanczos {
             unsafe {
                 exec.launch(module.function(KERNELS[3])?, (1, 1, 1), 256, 0, &args)?;
                 exec.download(&mut result, exec.ptr(&output)?)?;
-                if let (Some(dst), Some(buffer)) = (trace, debug.as_ref()) {
+                if let (Some(dst), Some(buffer)) =
+                    (trace, debug.as_ref().filter(|_| result[36] > 0.))
+                {
                     dst.trace.resize(6 * self.samples, 0);
                     dst.scales.copy_from_slice(&result[..3]);
                     dst.matrices = matrices;
