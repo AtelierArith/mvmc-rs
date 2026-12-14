@@ -1,6 +1,7 @@
 //! Bounded canonical Power-Lanczos driver for the balanced two- to sixteen-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
+mod potential;
 use std::path::Path;
 
 use mvmc_core::lanczos::{StabilizedFit, StabilizedStatistics};
@@ -30,13 +31,18 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("stabilized_amplitudes.cu"),
     "\n",
-    include_str!("stabilized_measure.cu")
+    include_str!("stabilized_measure.cu"),
+    "\n",
+    include_str!("stabilized_potential.cuh"),
+    "\n",
+    include_str!("stabilized_streamed.cu")
 );
 const KERNELS: &[&str] = &[
     "stabilized_base",
     "stabilized_powers",
     "measure_stabilized",
     "final_stabilized",
+    "streamed_stabilized",
 ];
 const MAX_BLOCKS: usize = 16;
 
@@ -83,7 +89,8 @@ pub struct CanonicalLanczos {
     ns: i32,
     ne: i32,
     spin: bool,
-    keys: usize,
+    pub(crate) keys: usize,
+    pub(crate) streamed: bool,
     rows_offset: usize,
     index_offset: usize,
     stride: i32,
@@ -150,7 +157,14 @@ impl CanonicalLanczos {
         Self::prepare(prepared.data)
     }
 
-    pub(crate) fn prepare(mut data: ExpertModeData) -> Result<Self, String> {
+    pub(crate) fn prepare(data: ExpertModeData) -> Result<Self, String> {
+        Self::prepare_with_limit(data, 1024)
+    }
+
+    pub(crate) fn prepare_with_limit(
+        mut data: ExpertModeData,
+        limit: usize,
+    ) -> Result<Self, String> {
         let independent = data.independent_lanczos();
         let m = &data.modpara;
         if m.vmc_calc_mode != 1
@@ -188,10 +202,19 @@ impl CanonicalLanczos {
             .collect();
         let stride = masks.len();
         // Same maximum power-table allocation as the former ten-site table.
-        if !spin && stride > 1024 {
-            return Err("stabilized sector exceeds 1024 configurations per spin".into());
+        let streamed = !spin && stride > limit;
+        if streamed && independent {
+            return Err(
+                "independent stabilized sector exceeds 1024 configurations per spin".into(),
+            );
         }
-        let keys = if spin { stride } else { stride * stride };
+        let keys = if streamed {
+            0
+        } else if spin {
+            stride
+        } else {
+            stride * stride
+        };
         let mut rank = vec![usize::MAX; 1 << ns];
         for (i, &bits) in masks.iter().enumerate() {
             rank[bits] = i;
@@ -297,45 +320,56 @@ impl CanonicalLanczos {
             packed.extend([weight.re, weight.im]);
         }
         let rows_offset = packed.len();
-        // Use the CPU operator visitor for signs, Pauli zeros and ordering.
-        // For each matrix, keys + 1 offsets index (key, real, imaginary) triples.
-        // The H' row follows H in the independent basis.
-        for prime in [false, true].into_iter().take(1 + usize::from(independent)) {
-            let start = packed.len();
-            packed.resize(start + keys + 1, 0.);
-            let mut terms = 0usize;
-            for key in 0usize..keys {
-                let bits = word(key);
-                let sites: Vec<_> = (0..2 * ns).filter(|i| bits & (1 << i) != 0).collect();
-                let mut invalid = false;
-                terms +=
-                    mvmc_core::lanczos::visit_canonical_row(&data, &sites, prime, |other, z| {
-                        let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
-                        if let Some(row) = index(target) {
-                            packed.extend([row as f64, z.re, z.im]);
-                        } else {
-                            invalid = true;
-                        }
-                    });
-                if invalid || terms > (i32::MAX / 3) as usize {
-                    return Err(
+        let index_offset = if streamed {
+            pack_strings(&data, ns, &mut packed)?;
+            potential::pack(&data, &mut packed)?;
+            0
+        } else {
+            // Use the CPU operator visitor for signs, Pauli zeros and ordering.
+            // For each matrix, keys + 1 offsets index (key, real, imaginary) triples.
+            // The H' row follows H in the independent basis.
+            for prime in [false, true].into_iter().take(1 + usize::from(independent)) {
+                let start = packed.len();
+                packed.resize(start + keys + 1, 0.);
+                let mut terms = 0usize;
+                for key in 0usize..keys {
+                    let bits = word(key);
+                    let sites: Vec<_> = (0..2 * ns).filter(|i| bits & (1 << i) != 0).collect();
+                    let mut invalid = false;
+                    terms += mvmc_core::lanczos::visit_canonical_row(
+                        &data,
+                        &sites,
+                        prime,
+                        |other, z| {
+                            let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
+                            if let Some(row) = index(target) {
+                                packed.extend([row as f64, z.re, z.im]);
+                            } else {
+                                invalid = true;
+                            }
+                        },
+                    );
+                    if invalid || terms > (i32::MAX / 3) as usize {
+                        return Err(
                         "operator row exceeds the balanced canonical sector or device index range"
                             .into(),
                     );
+                    }
+                    packed[start + key + 1] = terms as f64;
                 }
-                packed[start + key + 1] = terms as f64;
+                if independent && !prime && terms as u128 * 2 * samples as u128 > (1u128 << 53) {
+                    return Err("independent row term count exceeds exact double range".into());
+                }
             }
-            if independent && !prime && terms as u128 * 2 * samples as u128 > (1u128 << 53) {
-                return Err("independent row term count exceeds exact double range".into());
-            }
-        }
-        // Keep the rank and inverse maps in the single resident upload.
-        let index_offset = packed.len();
-        packed.extend(
-            rank.into_iter()
-                .map(|i| if i < stride { i as f64 } else { -1. }),
-        );
-        packed.extend(masks.into_iter().map(|m| m as f64));
+            // Keep the rank and inverse maps in the single resident upload.
+            let index_offset = packed.len();
+            packed.extend(
+                rank.into_iter()
+                    .map(|i| if i < stride { i as f64 } else { -1. }),
+            );
+            packed.extend(masks.into_iter().map(|m| m as f64));
+            index_offset
+        };
         if !packed.iter().all(|x| x.is_finite()) {
             return Err("nonfinite canonical input".into());
         }
@@ -343,7 +377,8 @@ impl CanonicalLanczos {
             ns: ns as i32,
             ne: ne as i32,
             spin,
-            keys,
+            keys: if streamed { samples } else { keys },
+            streamed,
             rows_offset,
             index_offset,
             stride: stride as i32,
@@ -390,12 +425,38 @@ impl CanonicalLanczos {
             None => self.bins.single()?,
         };
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
+        // A streamed warp retains just the sampled columns and their guides.
+        // The null coefficient pointer selects the pilot and coefficient chain.
+        let streamed_args = |model, powers, series, trace, output, blocks, coeff| {
+            [
+                Arg::I(self.d as i32),
+                Arg::I(self.samples as i32),
+                Arg::I(self.warm),
+                Arg::I(self.interval),
+                Arg::I((self.samples / self.blocks) as i32),
+                Arg::I(self.ns),
+                Arg::I(self.ne),
+                Arg::I(self.nq),
+                Arg::L(seed as i64),
+                Arg::P(model),
+                Arg::P(powers),
+                Arg::P(series),
+                Arg::P(trace),
+                Arg::P(output),
+                Arg::P(blocks),
+                Arg::P(coeff),
+            ]
+        };
         let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, SOURCE, KERNELS)?;
                 let model = exec.alloc_f64(self.packed.len())?;
                 let powers = exec.alloc_f64(self.keys * 12)?;
-                let series = exec.alloc_f64(self.samples + 3 * self.keys)?;
+                let series = exec.alloc_f64(if self.streamed {
+                    self.samples
+                } else {
+                    self.samples + 3 * self.keys
+                })?;
                 let trace = diagnostics
                     .is_some()
                     .then(|| exec.alloc_bytes(6 * self.samples * 8))
@@ -410,42 +471,131 @@ impl CanonicalLanczos {
                 unsafe {
                     exec.zero_bytes(exec.ptr(&output)?, FINAL_LEN * 8)?;
                     exec.upload(exec.ptr(&model)?, &self.packed)?;
-                    exec.launch(
-                        module.function("stabilized_base")?,
-                        (self.keys as u32, 1, 1),
-                        32,
-                        0,
-                        &[
-                            Arg::P(exec.ptr(&model)?),
-                            Arg::I(self.nq),
-                            Arg::I(self.ns),
-                            Arg::I(self.stride),
-                            Arg::I(self.spin.into()),
-                            Arg::P(
-                                exec.ptr(&model)? + 8 * (self.index_offset + (1 << self.ns)) as u64,
-                            ),
-                            Arg::P(exec.ptr(&powers)?),
-                        ],
-                    )?;
-                    for level in 0..self.d {
+                    let trace_ptr = trace
+                        .as_ref()
+                        .map(|b| exec.ptr(b))
+                        .transpose()?
+                        .unwrap_or(0);
+                    if self.streamed {
                         exec.launch(
-                            module.function("stabilized_powers")?,
-                            (self.keys.div_ceil(256) as u32, 1, 1),
-                            256,
+                            module.function("streamed_stabilized")?,
+                            (1, 1, 1),
+                            32,
+                            0,
+                            &streamed_args(
+                                exec.ptr(&model)?,
+                                exec.ptr(&powers)?,
+                                exec.ptr(&series)?,
+                                trace_ptr,
+                                exec.ptr(&output)?,
+                                exec.ptr(&blocks)?,
+                                0,
+                            ),
+                        )?;
+                    } else {
+                        exec.launch(
+                            module.function("stabilized_base")?,
+                            (self.keys as u32, 1, 1),
+                            32,
                             0,
                             &[
                                 Arg::P(exec.ptr(&model)?),
                                 Arg::I(self.nq),
                                 Arg::I(self.ns),
-                                Arg::I(self.keys as i32),
-                                Arg::I(self.independent.into()),
-                                Arg::I(level as i32),
+                                Arg::I(self.stride),
+                                Arg::I(self.spin.into()),
+                                Arg::P(
+                                    exec.ptr(&model)?
+                                        + 8 * (self.index_offset + (1 << self.ns)) as u64,
+                                ),
                                 Arg::P(exec.ptr(&powers)?),
                             ],
                         )?;
+                        for level in 0..self.d {
+                            exec.launch(
+                                module.function("stabilized_powers")?,
+                                (self.keys.div_ceil(256) as u32, 1, 1),
+                                256,
+                                0,
+                                &[
+                                    Arg::P(exec.ptr(&model)?),
+                                    Arg::I(self.nq),
+                                    Arg::I(self.ns),
+                                    Arg::I(self.keys as i32),
+                                    Arg::I(self.independent.into()),
+                                    Arg::I(level as i32),
+                                    Arg::P(exec.ptr(&powers)?),
+                                ],
+                            )?;
+                        }
+                        exec.launch(
+                            module.function("measure_stabilized")?,
+                            (1, 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::I(self.d as i32),
+                                Arg::I(self.samples as i32),
+                                Arg::I(self.warm),
+                                Arg::I(self.interval),
+                                Arg::I((self.samples / self.blocks) as i32),
+                                Arg::P(exec.ptr(&series)?),
+                                Arg::I(self.ns),
+                                Arg::I(self.ne),
+                                Arg::I(self.spin.into()),
+                                Arg::I(self.stride),
+                                Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
+                                Arg::L(seed as i64),
+                                Arg::P(exec.ptr(&powers)?),
+                                Arg::P(trace_ptr),
+                                Arg::P(exec.ptr(&output)?),
+                                Arg::P(exec.ptr(&blocks)?),
+                                Arg::P(if self.independent {
+                                    exec.ptr(&model)? + self.rows_offset as u64 * 8
+                                } else {
+                                    0
+                                }),
+                            ],
+                        )?;
                     }
+                    exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                }
+                Ok((powers, trace, output, coeff, series, model))
+            })
+            .map_err(|e| e.to_string())?;
+        let fit = StabilizedFit::from_blocks(self.d, &matrices)?;
+        let mut values = [0.; FINAL_LEN];
+        with_raw_exec(engine, "stabilized.final", |exec| {
+            let module = super::load_module(exec, SOURCE, KERNELS)?;
+            // SAFETY: the d fitted coefficients and held pilot scales
+            // produce up to 16 complex energies and an effective sample count.
+            // Each chain writes one optional trace triple per sample.
+            unsafe {
+                exec.upload(exec.ptr(&coeff)?, &fit.coeff)?;
+                let trace_ptr = trace
+                    .as_ref()
+                    .map(|b| exec.ptr(b))
+                    .transpose()?
+                    .unwrap_or(0);
+                if self.streamed {
                     exec.launch(
-                        module.function("measure_stabilized")?,
+                        module.function("streamed_stabilized")?,
+                        (1, 1, 1),
+                        32,
+                        0,
+                        &streamed_args(
+                            exec.ptr(&model)?,
+                            exec.ptr(&powers)?,
+                            exec.ptr(&series)?,
+                            trace_ptr,
+                            exec.ptr(&output)?,
+                            0,
+                            exec.ptr(&coeff)?,
+                        ),
+                    )?;
+                } else {
+                    exec.launch(
+                        module.function("final_stabilized")?,
                         (1, 1, 1),
                         256,
                         0,
@@ -463,67 +613,13 @@ impl CanonicalLanczos {
                             Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
                             Arg::L(seed as i64),
                             Arg::P(exec.ptr(&powers)?),
-                            Arg::P(
-                                trace
-                                    .as_ref()
-                                    .map(|b| exec.ptr(b))
-                                    .transpose()?
-                                    .unwrap_or(0),
-                            ),
+                            Arg::P(trace_ptr),
                             Arg::P(exec.ptr(&output)?),
-                            Arg::P(exec.ptr(&blocks)?),
-                            Arg::P(if self.independent {
-                                exec.ptr(&model)? + self.rows_offset as u64 * 8
-                            } else {
-                                0
-                            }),
+                            Arg::P(exec.ptr(&coeff)?),
+                            Arg::I(self.independent.into()),
                         ],
                     )?;
-                    exec.download(&mut matrices, exec.ptr(&blocks)?)?;
                 }
-                Ok((powers, trace, output, coeff, series, model))
-            })
-            .map_err(|e| e.to_string())?;
-        let fit = StabilizedFit::from_blocks(self.d, &matrices)?;
-        let mut values = [0.; FINAL_LEN];
-        with_raw_exec(engine, "stabilized.final", |exec| {
-            let module = super::load_module(exec, SOURCE, KERNELS)?;
-            // SAFETY: the d fitted coefficients and held pilot scales
-            // produce up to 16 complex energies and an effective sample count.
-            // Each chain writes one optional trace triple per sample.
-            unsafe {
-                exec.upload(exec.ptr(&coeff)?, &fit.coeff)?;
-                exec.launch(
-                    module.function("final_stabilized")?,
-                    (1, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::I(self.d as i32),
-                        Arg::I(self.samples as i32),
-                        Arg::I(self.warm),
-                        Arg::I(self.interval),
-                        Arg::I((self.samples / self.blocks) as i32),
-                        Arg::P(exec.ptr(&series)?),
-                        Arg::I(self.ns),
-                        Arg::I(self.ne),
-                        Arg::I(self.spin.into()),
-                        Arg::I(self.stride),
-                        Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
-                        Arg::L(seed as i64),
-                        Arg::P(exec.ptr(&powers)?),
-                        Arg::P(
-                            trace
-                                .as_ref()
-                                .map(|b| exec.ptr(b))
-                                .transpose()?
-                                .unwrap_or(0),
-                        ),
-                        Arg::P(exec.ptr(&output)?),
-                        Arg::P(exec.ptr(&coeff)?),
-                        Arg::I(self.independent.into()),
-                    ],
-                )?;
                 exec.download(&mut values, exec.ptr(&output)?)?;
                 if let (Some(diag), Some(trace)) = (diagnostics.take(), trace.as_ref()) {
                     diag.trace.resize(6 * self.samples, 0);
@@ -558,4 +654,37 @@ impl CanonicalLanczos {
             tau_int: 0.5 * self.samples as f64 / effective_samples,
         })
     }
+}
+
+// Each record holds two ordered bra moves (zero masks pad a single move)
+// and a complex coefficient. The device computes parity after each removal.
+fn pack_strings(data: &ExpertModeData, ns: usize, packed: &mut Vec<f64>) -> Result<(), String> {
+    let start = packed.len();
+    packed.push(0.);
+    let mut invalid = false;
+    mvmc_core::lanczos::visit_canonical_terms(data, false, |ops, z| {
+        if z == num_complex::Complex64::ZERO {
+            return;
+        }
+        let mut moves = [0.; 4];
+        let mut balance = 0;
+        for (pair, &(a, b)) in moves.as_chunks_mut::<2>().0.iter_mut().zip(ops) {
+            if a >= 2 * ns || b >= 2 * ns {
+                invalid = true;
+                return;
+            }
+            balance += (a / ns) as i32 - (b / ns) as i32;
+            pair[0] = (1u32 << a) as f64;
+            pair[1] = (1u32 << b) as f64;
+        }
+        invalid |= balance != 0 || !(1..=2).contains(&ops.len());
+        packed.extend(moves);
+        packed.extend([z.re, z.im]);
+    });
+    let len = packed.len() - start - 1;
+    if invalid || len > i32::MAX as usize {
+        return Err("invalid streamed balanced operator".into());
+    }
+    packed[start] = (len / 6) as f64;
+    Ok(())
 }

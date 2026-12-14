@@ -1,3 +1,52 @@
+__device__ void canonical_moments(int count, int width, int d, const int* samples,
+    const KrylovValue* table, const double* scales, const double* guide, rcx* blocks, int shift) {
+  const int tid = threadIdx.x;
+  // Each block holds column-major S, raw K and H^2.
+  // The full unsymmetrized K is required for the GEVP diagnostic.
+  for (int idx = tid; idx < (count / width) * 3 * d * d; idx += blockDim.x) {
+    int i = idx % d, j = idx / d % d;
+    int kind = idx / (d*d) % 3, block = idx / (3*d*d);
+    rcx part = rc(0, 0);
+    for (int k = 0; k < width; ++k) {
+      int slot = width * block + k;
+      int key = samples ? samples[slot] : slot;
+      part = rc_add(part, krylov_moment(table + 4*key, scales, guide[key], i, j, kind, shift));
+    }
+    blocks[idx] = part;
+  }
+}
+
+
+__device__ void canonical_ess(int count, const double* series, double mean, double* result) {
+  const int tid = threadIdx.x;
+  __shared__ double covariance[256];
+  __shared__ int done;
+  // Geyer's initial positive sequence. Each lane sums one lag in
+  // chronological order, with the same divisor at all lags.
+  double pairs = 0., variance = 0.;
+  for (long long base = 0; base < count; base += blockDim.x) {
+    const long long lag = base + tid;
+    double sum = 0.;
+    for (int k = 0; k < count - lag; ++k)
+      sum += (series[k] - mean) * (series[k + lag] - mean);
+    covariance[tid] = sum / count;
+    __syncthreads();
+    if (tid == 0) {
+      if (!base) variance = covariance[0];
+      done = !(variance > 0.);
+      // For odd counts the missing last lag contributes zero.
+      for (int k = 0; !done && k < blockDim.x && base + k < count; k += 2) {
+        double p = (covariance[k] + covariance[k+1]) / variance;
+        if (p > 0.) pairs += p;
+        else done = 1;
+      }
+    }
+    __syncthreads();
+    if (done) break;
+  }
+  if (!tid) result[36] = isfinite(mean) ? count / fmax(1.0, 2 * pairs - 1) : mean;
+}
+
 __device__ unsigned canonical_mask(const int* occ, int ns) {
   unsigned mask = 0;
   for (int i = 0; i < 2*ns; ++i) mask |= unsigned(occ[i]) << i;
@@ -76,18 +125,7 @@ extern "C" __global__ void measure_stabilized(
     }
   }
   __syncthreads();
-  // Each block holds column-major S, raw K and H^2.
-  // The full unsymmetrized K is required for the GEVP diagnostic.
-  for (int idx = tid; idx < (count / width) * 3 * d * d; idx += blockDim.x) {
-    int i = idx % d, j = idx / d % d;
-    int kind = idx / (d*d) % 3, block = idx / (3*d*d);
-    rcx part = rc(0, 0);
-    for (int k = 0; k < width; ++k) {
-      int key = samples[width * block + k];
-      part = rc_add(part, krylov_moment(table + 4*key, scales, guide[key], i, j, kind, rows ? 2 : 1));
-    }
-    blocks[idx] = part;
-  }
+  canonical_moments(count, width, d, samples, table, scales, guide, blocks, rows ? 2 : 1);
 }
 
 // The only new input is the fitted d-component eigenvector. Pilot scales
@@ -105,8 +143,7 @@ extern "C" __global__ void final_stabilized(
   const double* scales = result;
   rcx* energy = reinterpret_cast<rcx*>(result + 4);
   double* density = series + count;
-  __shared__ double mean, covariance[256];
-  __shared__ int done;
+  __shared__ double mean;
   rcx* local = reinterpret_cast<rcx*>(density + keys);
   for (int key = tid; key < keys; key += blockDim.x) {
     const KrylovValue* x = table + 4*key;
@@ -148,31 +185,7 @@ extern "C" __global__ void final_stabilized(
       }
     }
     mean /= count;
-    done = 0;
   }
   __syncthreads();
-  // Geyer's initial positive sequence. Each lane sums one lag in
-  // chronological order, with the same divisor at all lags.
-  double pairs = 0., variance = 0.;
-  for (long long base = 0; base < count; base += blockDim.x) {
-    const long long lag = base + tid;
-    double sum = 0.;
-    for (int k = 0; k < count - lag; ++k)
-      sum += (series[k] - mean) * (series[k + lag] - mean);
-    covariance[tid] = sum / count;
-    __syncthreads();
-    if (tid == 0) {
-      if (!base) variance = covariance[0];
-      done = !(variance > 0.);
-      // For odd counts the missing last lag contributes zero.
-      for (int k = 0; !done && k < blockDim.x && base + k < count; k += 2) {
-        double p = (covariance[k] + covariance[k+1]) / variance;
-        if (p > 0.) pairs += p;
-        else done = 1;
-      }
-    }
-    __syncthreads();
-    if (done) break;
-  }
-  if (!tid) result[36] = isfinite(mean) ? count / fmax(1.0, 2 * pairs - 1) : mean;
+  canonical_ess(count, series, mean, result);
 }

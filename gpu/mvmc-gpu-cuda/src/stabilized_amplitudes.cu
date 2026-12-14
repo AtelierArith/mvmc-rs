@@ -1,19 +1,12 @@
-// The host validates 2 <= ns <= canonical_side / 2. Each warp handles a single Fock key.
-extern "C" __global__ void stabilized_base(
-    const double* model, int nq, int ns, int stride, int spin, const double* masks, KrylovValue* table) {
-  const int key = blockIdx.x;
-  if (threadIdx.x < 4) table[4*key + threadIdx.x] = {rc(0, 0), log(0.)};
-  __syncthreads();
-  const unsigned up = unsigned(masks[key % stride]);
-  const unsigned down = spin ? ((1u << ns)-1) ^ up : unsigned(masks[key / stride]);
-  const unsigned bits = up | (down << ns);
-  const int tid = threadIdx.x, side = 2*ns, keys = spin ? stride : stride * stride;
+// One warp cooperates on a single endpoint. Lane zero owns the log scale.
+__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, unsigned bits) {
+  const int tid = threadIdx.x, side = 2*ns;
   int sites[canonical_side], n = 0;
   for (int s = 0; s < side; ++s) if (bits & (1u << s)) sites[n++] = s;
   __shared__ rcx A[canonical_side*canonical_side], tau[canonical_side], u[canonical_side];
   KrylovSum sum = {};
   for (int q = 0; q < nq; ++q) {
-    const rcx* plane = reinterpret_cast<const rcx*>(model + 2*keys) + (size_t)q * (side*side+1);
+    const rcx* plane = reinterpret_cast<const rcx*>(planes) + (size_t)q * (side*side+1);
     for (int k = tid; k < n*n; k += blockDim.x) {
       // Reversal contributes (-1)^ne, the orientation factor used by
       // CPU Amplitude::pfaffian for the negated occupied block.
@@ -26,8 +19,21 @@ extern "C" __global__ void stabilized_base(
     if (tid == 0) sum.add({pf, scale}, plane[side*side], 0.);
     __syncthreads();
   }
-  if (tid == 0) {
-    KrylovValue psi = sum.value();
+  return sum.value();
+}
+
+// The host validates 2 <= ns <= canonical_side / 2. Each warp handles a single Fock key.
+extern "C" __global__ void stabilized_base(
+    const double* model, int nq, int ns, int stride, int spin, const double* masks, KrylovValue* table) {
+  const int key = blockIdx.x;
+  if (threadIdx.x < 4) table[4*key + threadIdx.x] = {rc(0, 0), log(0.)};
+  __syncthreads();
+  const unsigned up = unsigned(masks[key % stride]);
+  const unsigned down = spin ? ((1u << ns)-1) ^ up : unsigned(masks[key / stride]);
+  const unsigned bits = up | (down << ns);
+  const int keys = spin ? stride : stride * stride;
+  KrylovValue psi = canonical_base(model + 2*keys, nq, ns, bits);
+  if (!threadIdx.x) {
     psi.log_abs += model[2*key];
     table[key * 4] = psi;
   }

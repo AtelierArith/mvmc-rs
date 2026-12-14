@@ -6,7 +6,10 @@ pub(crate) mod stabilized;
 pub mod support;
 
 pub use guide::format_guide_diagnostic;
-pub use stabilized::{stabilized_seed, visit_canonical_row, StabilizedFit, StabilizedStatistics};
+pub use stabilized::{
+    stabilized_seed, visit_canonical_row, visit_canonical_terms, StabilizedFit,
+    StabilizedStatistics,
+};
 
 use num_complex::Complex64;
 

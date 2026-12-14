@@ -156,9 +156,8 @@ pub fn visit_canonical_row(
     prime: bool,
     mut apply: impl FnMut(&[usize], C),
 ) -> usize {
-    let n = data.modpara.nsite as usize;
     let mut terms = 0;
-    let mut visit = |ops: &[(usize, usize)], mut weight: C| {
+    visit_canonical_terms(data, prime, |ops: &[(usize, usize)], mut weight: C| {
         let mut y = x.to_vec();
         // Apply the adjoint string to the bra, counting each crossing.
         for &(a, b) in ops {
@@ -174,7 +173,18 @@ pub fn visit_canonical_row(
             terms += 1;
             apply(&y, weight);
         }
-    };
+    });
+    terms
+}
+
+/// Visit the ordered operator strings before applying occupation-dependent
+/// signs and Pauli exclusions. Each pair moves a bra electron from a to b.
+pub fn visit_canonical_terms(
+    data: &ExpertModeData,
+    prime: bool,
+    mut visit: impl FnMut(&[(usize, usize)], C),
+) {
+    let n = data.modpara.nsite as usize;
     let (transfer, inter) = if prime {
         (&data.ls_transfer_terms, &data.ls_inter_all_terms)
     } else {
@@ -204,5 +214,4 @@ pub fn visit_canonical_row(
             visit(&[(a, b), (b + n, a + n)], C::from(t.value));
         }
     }
-    terms
 }
