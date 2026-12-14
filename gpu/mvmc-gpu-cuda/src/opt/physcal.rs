@@ -423,11 +423,14 @@ impl Measurement {
     ) -> tenferro_tensor::Result<()> {
         debug_assert!(window < state.steps);
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
-        // First Lanczos samples need fresh factors. On the real SpinJastrow trajectory, rank updates can
-        // accumulate enough error to corrupt small Green ratios (#851).
-        // Refactor the sampled positions in place without host communication.
-        if self.lanczos.is_some() || (!state.model.complex && state.model.nj != state.model.ncharge)
-        {
+        // C VMCMainCal refactors sampled positions before measuring. A
+        // carried plane can dominate the spin-projected overlap after
+        // rank updates (#746). Refresh on device, as for SpinJastrow
+        // (#851) and first Lanczos, before forming any Green ratios.
+        let model = &state.model;
+        let refresh_real =
+            !model.complex && (model.nj != model.ncharge || model.data.modpara.nsp_gauss_leg > 1);
+        if self.lanczos.is_some() || refresh_real {
             state.rebuild_all(exec, &module)?;
         }
         state.prepare_observation(exec, &module)?;
