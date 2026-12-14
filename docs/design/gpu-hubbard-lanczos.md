@@ -3,13 +3,13 @@
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
 runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer,
 CoulombIntra, CoulombInter, Hund, PairHop, Exchange and spin-conserving
-InterAll. It supports Gutzwiller and Jastrow factors, including spin and
+InterAll. It supports Gutzwiller, Jastrow, DH2 and DH4 factors, OptTrans, spin and
 momentum projection. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
 Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
 Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
 requesting repair or drift logging is an error. The runner rejects local
-spins, general orbitals, complex parameters, RBM, DH, BackFlow and OptTrans.
+spins, general orbitals, complex parameters, RBM and BackFlow.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
@@ -228,3 +228,18 @@ compare guided and corrected moments, including a projected node, and
 the three corrected Green outputs. A separate supplied-tape check
 recomputes powers by Laplace expansion for projected and unprojected
 inputs and for a Hamiltonian containing only pair hopping.
+
+## Combined projection factors (#995)
+
+The [four-site C 1.5.0 cases](../../tests/fixtures/guide_809/projected/)
+combine DH2 and DH4 with three OptTrans sectors and four fixed planes
+per sector. The sampler reuses the resident DH counter updates, and the
+Green evaluator applies the same factors at each product endpoint.
+The existing tenferro stream carries these operations without extra
+per-move transfers. The signed plane sum retains its evaluation order
+because cancellation affects guide weights near projected nodes.
+
+The guided replay checks all 16 two-electron configurations against C
+and follows the GPU proposal packets through acceptance and rejection.
+The corrected replay uses four electrons. A separate supplied-tape test
+checks sampler repair and both powers against full endpoint recomputation.

@@ -18,6 +18,7 @@ enum Case {
     Base,
     Intersite,
     DoubleHops,
+    Projected,
     Tiny,
     Cancel,
 }
@@ -30,6 +31,11 @@ fn setup(
     let input = root().join("namelist.def");
     let (path, params) = match case {
         Case::Base => (input, "zqp_opt.dat"),
+        Case::Projected => {
+            let path = edited_from(&input, "guide-projected", &[]);
+            corrected::add_projection(&path, "guided");
+            (path, "zqp_opt.dat")
+        }
         Case::DoubleHops => {
             let path = edited_from(&input, "guide-double-hops", &[]);
             corrected::add_double_hops(&path);
@@ -69,12 +75,17 @@ fn setup(
         seed: Some(79),
         ..Default::default()
     };
-    let model = Model::prepare_physcal(&path, &cfg, Some(&root().join(params)))?;
+    let model = Model::prepare_physcal(&path, &cfg, Some(&path.with_file_name(params)))?;
     if case != Case::Base {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
-    assert_eq!((model.ns, model.ne, model.nq), (4, 1, 4));
-    if matches!(case, Case::Intersite | Case::DoubleHops) {
+    if case == Case::Projected {
+        corrected::check_projection(&model);
+        assert_eq!(model.ne, 1);
+    } else {
+        assert_eq!((model.ns, model.ne, model.nq), (4, 1, 4));
+    }
+    if matches!(case, Case::Intersite | Case::DoubleHops | Case::Projected) {
         // One electron per spin makes the Hund energy zero here. The
         // four-electron corrected case checks its nonzero contribution.
         assert!(!model.data.coulomb_inter_terms.is_empty());
@@ -96,6 +107,7 @@ fn lanczos_guide_c_saved_observations() {
             (Case::Base, "state.txt", "zvo_", "_001.dat"),
             (Case::Intersite, "state.txt", "zvo_", "_001.dat"),
             (Case::DoubleHops, "state.txt", "zvo_", "_001.dat"),
+            (Case::Projected, "state.txt", "zvo_", "_001.dat"),
             (
                 Case::Tiny,
                 "tiny_weights_state.txt",
@@ -107,7 +119,11 @@ fn lanczos_guide_c_saved_observations() {
             let file = |kind: &str| format!("{prefix}{kind}{suffix}");
             // Interactions change only the measured Hamiltonian. The C run
             // uses the same saved states and guide weights as the base case.
-            let common = root().join("expected");
+            let common = if case == Case::Projected {
+                corrected::projected_dir("guided")
+            } else {
+                root().join("expected")
+            };
             let measured = match case {
                 Case::Intersite => root().join("intersite/guided"),
                 Case::DoubleHops => root().join("double_hops/guided"),
@@ -127,10 +143,13 @@ fn lanczos_guide_c_saved_observations() {
                 .collect::<Vec<_>>();
             assert_eq!(ele.len(), 512);
             let (state, mut m) = setup(backend, case, 256)?;
-            if case == Case::DoubleHops {
+            if matches!(case, Case::DoubleHops | Case::Projected) {
                 corrected::split_double_hops(&state, &mut m);
             }
             upload_saved_samples(backend, &state, &ele);
+            if case == Case::Projected {
+                corrected::check_saved_counts(backend, &state, &state_txt);
+            }
             let before = raw_exec_counters();
             with_raw_exec(backend, "guide.c_saved", |exec| m.observe(exec, &state, 0)).unwrap();
             let counts = raw_exec_counters() - before;
@@ -150,8 +169,8 @@ fn lanczos_guide_c_saved_observations() {
             for j in 1..=4 {
                 assert_eq!(diagnostic[j] as usize, oracle[j] as usize);
             }
-            // Each weight uses four planes, log/exp and a projection. The
-            // largest cancellation ratio A/|P| is 70 in this 256-entry sum.
+            // Each weight uses four or twelve planes, log/exp and a projection.
+            // The projected case reaches a cancellation ratio A/|P| of 260.
             close("nzguide", &diagnostic, &oracle, 0., 2e-12);
             let out = expected("out");
             close(
@@ -164,7 +183,10 @@ fn lanczos_guide_c_saved_observations() {
             if case == Case::Tiny {
                 continue;
             }
-            if matches!(case, Case::Base | Case::Intersite | Case::DoubleHops) {
+            if matches!(
+                case,
+                Case::Base | Case::Intersite | Case::DoubleHops | Case::Projected
+            ) {
                 // Same bound as the independent Laplace-expansion test for the
                 // two-hop products, including the weighted block reductions.
                 close(
@@ -217,14 +239,19 @@ fn rng_words(backend: &mut CudaEngine, state: &mut State, n: usize) -> Vec<u32> 
 #[ignore = "requires CUDA"]
 fn lanczos_guide_replays_every_move_through_projected_nodes() {
     with_runtime(0, |backend| {
-        for case in [Case::Base, Case::Cancel] {
+        for case in [Case::Base, Case::Cancel, Case::Projected] {
             let cancel = case == Case::Cancel;
             let name = if cancel {
                 "cancel_rows.dat"
             } else {
                 "guide_rows.dat"
             };
-            let text = fs::read_to_string(root().join("expected").join(name)).unwrap();
+            let dir = if case == Case::Projected {
+                root().join("projected/guided")
+            } else {
+                root().join("expected")
+            };
+            let text = fs::read_to_string(dir.join(name)).unwrap();
             let rows: Vec<_> = text
                 .lines()
                 .filter(|line| !line.starts_with('#'))
@@ -245,7 +272,7 @@ fn lanczos_guide_replays_every_move_through_projected_nodes() {
             upload_saved_samples(backend, &state, &config);
             let initial = state.resident.snapshot(backend)?;
             let logs = rows.iter().map(|row| row[5]).collect::<Vec<_>>();
-            // Two electrons give scalar Pfaffians, then four weighted terms
+            // Two electrons give scalar Pfaffians, then four or twelve weighted terms
             // and a logarithm. Include the projection only in the saved log.
             close("guide rebuild", &initial.logip, &logs, 2e-13, 2e-13);
             with_raw_exec(backend, "guide.rows", |exec| m.observe(exec, &state, 0)).unwrap();

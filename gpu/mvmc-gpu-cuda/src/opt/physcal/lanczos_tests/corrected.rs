@@ -74,6 +74,7 @@ fn lanczos_corrected_replays_c_samples() {
             Local,
             Intersite,
             DoubleHops,
+            Projected,
         }
         use Interaction::*;
         for (name, parameters, interaction) in [
@@ -83,13 +84,15 @@ fn lanczos_corrected_replays_c_samples() {
             ("four", "zqp_opt.dat", Intersite),
             ("four", "zqp_opt.dat", DoubleHops),
             ("nodal", "cancel.dat", DoubleHops),
+            ("four", "zqp_opt.dat", Projected),
         ] {
-            let path = input_path("corrected-replay");
-            if name == "four" {
-                for file in ["greentwo.def", "modpara.def", "zqp_opt.dat"] {
-                    fs::copy(fixture().join(name).join(file), path.with_file_name(file)).unwrap();
-                }
-            }
+            let path = if interaction == Projected {
+                projected_input("corrected-replay").0
+            } else if name == "four" {
+                four_electron_input("corrected-replay")
+            } else {
+                input_path("corrected-replay")
+            };
             if name == "nodal" {
                 fs::copy(
                     path.with_file_name("cancel_qptransidx.def"),
@@ -97,10 +100,14 @@ fn lanczos_corrected_replays_c_samples() {
                 )
                 .unwrap();
             }
-            let base_dir = fixture().join(name);
+            let base_dir = if interaction == Projected {
+                projected_dir("corrected")
+            } else {
+                fixture().join(name)
+            };
             // C uses the same samples and ordinary Greens for the same wavefunction.
             let dir = match interaction {
-                Local => base_dir.clone(),
+                Local | Projected => base_dir.clone(),
                 Intersite => add_intersite(&path).join("corrected"),
                 DoubleHops => add_double_hops(&path).join(if name == "nodal" {
                     "nodal"
@@ -129,7 +136,10 @@ fn lanczos_corrected_replays_c_samples() {
             let intersite = interaction != Local;
             assert_eq!(!state.model.data.coulomb_inter_terms.is_empty(), intersite);
             assert_eq!(!state.model.data.hund_terms.is_empty(), intersite);
-            if interaction == DoubleHops {
+            if interaction == Projected {
+                check_projection(&state.model);
+            }
+            if matches!(interaction, DoubleHops | Projected) {
                 split_double_hops(&state, &mut m);
             } else {
                 // Exercise a short last tile on the 17² transfer pairs.
@@ -138,6 +148,9 @@ fn lanczos_corrected_replays_c_samples() {
                 ls.tile = 53;
             }
             upload_saved_samples(backend, &state, &ele);
+            if interaction == Projected {
+                check_saved_counts(backend, &state, &samples);
+            }
             let before = raw_exec_counters();
             with_raw_exec(backend, "corrected.replay", |exec| {
                 m.observe(exec, &state, 0)
@@ -283,4 +296,104 @@ pub(super) fn split_double_hops(state: &State, m: &mut Measurement) {
     let n = singles + doubles;
     assert!((singles..n)
         .any(|i| ((i * n + singles + 1)..((i + 1) * n)).any(|j| j.is_multiple_of(ls.tile))));
+}
+
+pub(super) fn projected_dir(kind: &str) -> PathBuf {
+    fixture().with_file_name("projected").join(kind)
+}
+
+/// Add DH tables and variational translations to the mixed Hamiltonian.
+pub(super) fn add_projection(path: &Path, kind: &str) {
+    let root = add_double_hops(path).with_file_name("projected");
+    let mut list = fs::read_to_string(path).unwrap();
+    for (key, file) in [
+        ("DH2", "dh2.def"),
+        ("DH4", "dh4.def"),
+        ("OptTrans", "opttrans.def"),
+    ] {
+        fs::copy(root.join(file), path.with_file_name(file)).unwrap();
+        list.push_str(&format!("{key} {file}\n"));
+    }
+    fs::write(path, list).unwrap();
+    fs::copy(
+        root.join(kind).join("zqp_opt.dat"),
+        path.with_file_name("zqp_opt.dat"),
+    )
+    .unwrap();
+}
+
+fn four_electron_input(tag: &str) -> PathBuf {
+    let path = input_path(tag);
+    for file in ["greentwo.def", "modpara.def", "zqp_opt.dat"] {
+        fs::copy(fixture().join("four").join(file), path.with_file_name(file)).unwrap();
+    }
+    path
+}
+
+pub(super) fn projected_input(tag: &str) -> (PathBuf, PathBuf) {
+    let path = four_electron_input(tag);
+    add_projection(&path, "corrected");
+    let restart = path.with_file_name("zqp_opt.dat");
+    (path, restart)
+}
+
+pub(super) fn check_projection(model: &Model) {
+    assert_eq!(
+        (model.ns, model.n2, model.n4, model.nopt, model.nq),
+        (4, 1, 1, 3, 12)
+    );
+    assert_eq!(model.nproj, model.ng + model.nj + 6 + 10);
+    assert_eq!(model.dh.len(), 4 * (2 + 4));
+    assert_eq!(model.fix.len(), 4);
+    assert_eq!(model.weights.len(), 12);
+    // The restart stores 16 alternating dyadic DH coefficients and three
+    // OptTrans values distinct from the defaults in opttrans.def.
+    let dh: Vec<_> = (1..=16)
+        .map(|k| {
+            let signed = f64::from(if k % 2 == 1 { k } else { -k });
+            if k <= 6 {
+                signed / 256.
+            } else {
+                signed * f64::from(k) / 2048.
+            }
+        })
+        .collect();
+    close(
+        "DH2 and DH4",
+        &model.parameters[model.ng + model.nj..model.nproj],
+        &dh,
+        0.,
+        f64::EPSILON,
+    );
+    close(
+        "OptTrans restart",
+        &model.parameters[model.np - model.nopt..],
+        &[1., -0.21875, 0.3125],
+        0.,
+        f64::EPSILON,
+    );
+}
+
+/// Debug readback before the transfer-free measurement scope.
+pub(super) fn check_saved_counts(backend: &mut CudaEngine, state: &State, saved: &str) {
+    let expected = saved
+        .lines()
+        .find_map(|s| s.strip_prefix("ele_proj_cnt "))
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse::<i32>().unwrap())
+        .collect::<Vec<_>>();
+    let len = state.resident.sampler.geom.walkers * state.model.nproj;
+    assert_eq!(expected.len(), len);
+    let counts = with_raw_exec(backend, "projected.counts", |exec| {
+        download::<i32>(exec, &state.buffers.counts, len)
+    })
+    .unwrap();
+    for (w, (actual, reference)) in counts
+        .chunks_exact(state.model.nproj)
+        .zip(expected.chunks_exact(state.model.nproj))
+        .enumerate()
+    {
+        assert_eq!(actual, reference, "C projection counts for sample {w}");
+    }
 }

@@ -150,6 +150,7 @@ enum ReplayInteraction {
     Onsite,
     Intersite,
     Combined,
+    Projected,
     PairOnly,
 }
 
@@ -174,6 +175,62 @@ fn pair_only(path: &Path) {
     fs::write(path.with_file_name("pairhop.def"), terms).unwrap();
 }
 
+fn check_projected_sample(
+    backend: &mut CudaEngine,
+    state: &State,
+    cpu: &Cpu,
+    cfg: &[i32],
+    logip: &[f64],
+) {
+    use crate::opt::tests::close;
+    let m = &state.model;
+    corrected::check_projection(m);
+    assert_eq!(m.data.modpara.lanczos_mode, 1);
+    assert_eq!(m.data.modpara.nex_update_path, 1);
+    let (weights, overlaps) = with_raw_exec(backend, "ls.projected.check", |exec| {
+        Ok((
+            download::<f64>(exec, &state.resident.sampler.weights, m.nq)?,
+            download::<f64>(exec, &state.buffers.overlaps, logip.len())?,
+        ))
+    })
+    .unwrap();
+    // Cpu::new calls unpack_parameters, which refreshes the cached full
+    // weights. Independently form their sector-major products from the
+    // restart tail. Each side rounds just one real multiplication.
+    let qp = cpu.data.qp_weights.as_ref().unwrap();
+    let full: Vec<_> = qp.qp_full_weight.iter().map(|z| z.re).collect();
+    let restart = [1., -0.21875, 0.3125]; // projected/corrected/zqp_opt.dat, max modulus one
+    close(
+        "OptTrans restart",
+        &m.parameters[m.np - m.nopt..],
+        &restart,
+        0.,
+        f64::EPSILON,
+    );
+    let expected: Vec<_> = restart
+        .iter()
+        .flat_map(|&c| qp.qp_fix_weight.iter().map(move |v| c * v.re))
+        .collect();
+    close("CPU OptTrans weights", &full, &expected, 0., f64::EPSILON);
+    close(
+        "GPU OptTrans weights",
+        &weights,
+        &expected,
+        0.,
+        f64::EPSILON,
+    );
+
+    let ips: Vec<_> = cfg
+        .chunks_exact(2 * m.ne)
+        .map(|row| overlap(cpu, row))
+        .collect();
+    // Compare both the repaired sampler cache after 12 proposals and
+    // the signed overlap refactored at measurement, before the DH factor.
+    let logs: Vec<_> = ips.iter().map(|z| z.abs().ln()).collect();
+    close("repaired log overlap", logip, &logs, 2e-12, 2e-12);
+    close("OptTrans overlap", &overlaps, &ips, 1e-12, 5e-11);
+}
+
 #[test]
 #[ignore = "requires CUDA"]
 fn lanczos_hubbard_matches_full_endpoint_recomputation() {
@@ -189,10 +246,21 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             (false, false, Combined),
             (true, true, Combined),
             (false, false, PairOnly),
+            (true, true, Projected),
         ] {
-            let path = input(sp);
+            let (path, params) = if interaction == Projected {
+                let (path, params) = corrected::projected_input("ls-projected-tape");
+                let file = path.with_file_name("modpara.def");
+                let text = fs::read_to_string(&file).unwrap();
+                fs::write(file, text.replace("NLanczosMode 2", "NLanczosMode 1")).unwrap();
+                (path, Some(params))
+            } else {
+                let path = input(sp);
+                let params = (!sp).then(|| path.with_file_name("zqp_opt.dat"));
+                (path, params)
+            };
             match interaction {
-                Onsite => {}
+                Onsite | Projected => {}
                 Intersite => {
                     add_intersite(&path);
                 }
@@ -215,7 +283,6 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
                 seed: Some(79),
                 ..Default::default()
             };
-            let params = (!sp).then(|| path.with_file_name("zqp_opt.dat"));
             let model = Model::prepare_physcal(&path, &sampling, params.as_deref())?;
             assert_eq!(model.repair.enabled, repair);
             if interaction == PairOnly {
@@ -241,7 +308,8 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             );
             assert!(margin > 1e-9);
             state.resident.advance_with_tape(backend, &words)?;
-            let cfg = state.resident.snapshot(backend)?.ele;
+            let snapshot = state.resident.snapshot(backend)?;
+            let cfg = snapshot.ele;
             assert_eq!(cfg, expected_cfg, "sp={sp} repair={repair}");
             assert_eq!(state.resident.accepted(backend)?, accepted);
             let mut m = Measurement::prepare(backend, ops, &state, false)?;
@@ -255,6 +323,9 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             assert_eq!(traffic.upload_calls, 0);
             assert_eq!(traffic.download_calls, 0);
             assert_eq!(traffic.synchronizations, 1);
+            if interaction == Projected {
+                check_projected_sample(backend, &state, &cpu, &cfg, &snapshot.logip);
+            }
             let (powers, sums) = with_raw_exec(backend, "ls.check", |exec| {
                 Ok((
                     download::<f64>(exec, &ls.powers, 2 * w)?,
@@ -271,7 +342,7 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
                 let ip = amplitude(&cpu, row);
                 let a = power(&cpu, row, 1) / ip;
                 let b = power(&cpu, row, 2) / ip;
-                // Up to six electrons and eight spin planes. H² can now
+                // Up to six electrons and twelve QP planes. H² can now
                 // move four electrons. Keep the original Pfaffian bound.
                 for (x, y) in [(powers[walker], a), (powers[w + walker], b)] {
                     assert!(
