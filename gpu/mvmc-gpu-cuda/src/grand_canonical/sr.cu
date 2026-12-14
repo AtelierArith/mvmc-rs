@@ -16,6 +16,11 @@ __device__ void gc_derivatives(const int* labels, const int* occ, int n,
       const int* term = terms + 3 * (size_t)t;
       re[2 * term[0]] += gc_count(occ, term[1], term[2], orbitals / 2, term[0] >= spin_offset);
     }
+    const GcDh dh{terms + 3 * (size_t)nterms, orbitals / 2};
+    for (int k = 0; k < dh.size(); ++k) {
+      const int p = dh.index(occ, k);
+      if (p >= 0) re[2 * p] += 1.;
+    }
   }
   rcx* vec = A + (size_t)orbitals * orbitals;
   // A single plane can be singular even when the summed amplitude is

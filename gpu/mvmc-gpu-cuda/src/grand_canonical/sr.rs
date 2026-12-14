@@ -407,9 +407,9 @@ mod tests {
     #[ignore = "CUDA, one dense GC SR step vs mVMC 1.5.0"]
     fn gc_dense_sr_matches_c() {
         let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-        for kind in ["general", "ap", "s1"] {
+        for kind in ["gc_811/general", "gc_811/ap", "gc_811/s1", "gc_952"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/gc_811")
+                .join("../../tests/fixtures")
                 .join(kind);
             let run = |backend: &mut CudaEngine, sampling| {
                 let before = raw_exec_counters();

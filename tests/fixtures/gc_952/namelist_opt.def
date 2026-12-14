@@ -1,0 +1,10 @@
+         ModPara  modpara_opt.def
+         LocSpin  locspn.def
+           Trans  trans.def
+    CoulombIntra  coulombintra.def
+      Gutzwiller  gutzwilleridx.def
+         Jastrow  jastrowidx.def
+DH4 dh4.def
+DH2 dh2.def
+  OrbitalGeneral  orbitalidxgen.def
+        TransSym  qptransidx.def
