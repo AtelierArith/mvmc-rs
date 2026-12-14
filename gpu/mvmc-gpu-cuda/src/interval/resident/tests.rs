@@ -1490,3 +1490,203 @@ fn resident_tape_budget_is_independent_of_long_warmup() {
     assert_eq!(tape_hops(4_000_000, 2, 5).unwrap(), 1);
     assert!(tape_hops(usize::MAX, 1, 5).is_err());
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_repair_growth_and_zero_recovery() {
+    use mvmc_gpu::{pfaffian_inverse_batched, Backend};
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    // One up electron hops from 0 to 1. Perturb the cached Pfaffians only:
+    // the inverse still gives the exact ratio, but a direct factor sees
+    // the actual endpoint. The second component must survive a q=0 refresh.
+    for (name, old, end, drift, reference, floor, mask) in [
+        ("none", 1., 2., 1., 1., 1., 0),
+        ("reference", 1., 2., 1., 0.0001, 1., 1),
+        ("step", 0.0001, 1., 1., 1., 1., 6),
+        ("minimum", 1., 2., 1., 1., 0.0001, 4),
+        ("rollback", 1., -1., 1., 0., 1., 1),
+        ("recovered", 1., -2., 0.5, 0., 1., 1),
+        ("failed", 1., 0., 1., 0., 1., 0),
+    ] {
+        let g = IntervalGeometry {
+            walkers: 1,
+            n: 2,
+            ne: 1,
+            nsite: 2,
+            nqp: 2,
+            ngutz: 0,
+            nproj: 0,
+        };
+        let mut slater = vec![0.; 32];
+        for (q, a, b) in [(0, old, 1.), (1, 1., end)] {
+            for (i, x) in [(0, a), (1, b)] {
+                slater[q * 16 + i * 4 + 2] = x;
+                slater[q * 16 + 8 + i] = -x;
+            }
+        }
+        let factor = |cfg: &[i32]| {
+            pfaffian_inverse_batched(
+                &Backend::CpuPfapack,
+                &gather_planes(cfg, &slater, 2, 2, 2),
+                2,
+                2,
+                1,
+            )
+            .unwrap()
+        };
+        let cpu = factor(&[0, 0]);
+        let inv: Vec<_> = cpu.inv.iter().map(|x| -x).collect();
+        let host = IntervalHost {
+            ele: &[0, 0],
+            inv: &inv,
+            pf: &[2. * cpu.pf[0], drift * cpu.pf[1]],
+            slater: &slater,
+            weights: &[1., 1.],
+            gutz: &[-1; 2],
+            jast: &[-1; 4],
+            params: &[],
+        };
+        let mut r = ResidentInterval::prepare(&mut backend, g, &host, 1, 79).unwrap();
+        r.delayed_updates = false;
+        r.repair = mvmc_core::sampling::repair::RepairSettings {
+            enabled: true,
+            logging: true,
+        };
+        r.history = Some(
+            with_raw_exec(&mut backend, "repair.setup", |exec| {
+                let mut data = [0f64; 16];
+                data[8..12].copy_from_slice(&[reference, 1., floor, 1.]);
+                let buf = exec.alloc_bytes(128)?;
+                unsafe {
+                    exec.upload(exec.ptr(&buf)?, &data)?;
+                }
+                Ok(buf)
+            })
+            .unwrap(),
+        );
+        r.advance_with_tape(&mut backend, &[0; 5]).unwrap();
+        if name == "failed" {
+            assert!(r.snapshot(&mut backend).is_err());
+            continue;
+        }
+        let result = r.snapshot(&mut backend).unwrap();
+        let accepted = i32::from(name != "rollback");
+        assert_eq!(result.ele, [accepted, 0], "{name}");
+        assert_eq!(r.accepted(&mut backend).unwrap(), [accepted], "{name}");
+        let mut stats = [0u64; 8];
+        let mut inverse = [0f64; 8];
+        with_raw_exec(&mut backend, "repair.check", |exec| unsafe {
+            exec.download(&mut stats, exec.ptr(r.history.as_ref().unwrap())?)?;
+            exec.download(&mut inverse, exec.ptr(&r.sampler.inv)?)
+        })
+        .unwrap();
+        assert_eq!(
+            stats,
+            [
+                u64::from(mask != 0),
+                u64::from(mask != 0),
+                mask & 1,
+                (mask >> 1) & 1,
+                (mask >> 2) & 1,
+                0,
+                u64::from(name == "recovered"),
+                u64::from(name == "rollback")
+            ],
+            "{name}"
+        );
+        let expected = factor(&result.ele);
+        // Two-by-two inverses involve one division and a rank update.
+        for (a, b) in inverse.iter().zip(expected.inv) {
+            assert!(
+                (a + b).abs() < 2e-11 * b.abs().max(1.),
+                "{name} {a} vs {}",
+                -b
+            );
+        }
+        let p = if mask == 0 { 2. } else { 1. };
+        for (a, b) in result.pf.iter().zip([p * expected.pf[0], expected.pf[1]]) {
+            assert!((a - b).abs() < 1e-13, "{name} {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_repair_refreshes_multiwarp_exchange() {
+    use mvmc_gpu::{pfaffian_inverse_batched, testkit::random_planes, Backend};
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (n, ne, ns) = (66, 33, 66);
+    let g = IntervalGeometry {
+        walkers: 1,
+        n,
+        ne,
+        nsite: ns,
+        nqp: 2,
+        ngutz: 0,
+        nproj: 0,
+    };
+    let (threads, groups, _) = launch_geometry(g);
+    assert!(threads as usize / groups > 32);
+    let slater = random_planes::<f64>(2 * ns, 2, 747);
+    let mut cfg: Vec<_> = (0..n as i32).collect();
+    let factor = |a: &[f64]| pfaffian_inverse_batched(&Backend::CpuPfapack, a, n, 2, 1).unwrap();
+    let cpu = factor(&gather_planes(&cfg, &slater, n, ns, 2));
+    let inv: Vec<_> = cpu.inv.iter().map(|x| -x).collect();
+    let host = IntervalHost {
+        ele: &cfg,
+        inv: &inv,
+        pf: &cpu.pf,
+        slater: &slater,
+        weights: &[1., 0.5],
+        gutz: &vec![-1; ns],
+        jast: &vec![-1; ns * ns],
+        params: &[],
+    };
+    let mut r = ResidentInterval::prepare(&mut backend, g, &host, 1, 79).unwrap();
+    r.set_moves(&mut backend, &vec![0; ns], 1.).unwrap();
+    r.delayed_updates = false;
+    r.repair = mvmc_core::sampling::repair::RepairSettings {
+        enabled: true,
+        logging: true,
+    };
+    r.history = Some(
+        with_raw_exec(&mut backend, "repair.multiwarp.setup", |exec| {
+            let mut data = [0f64; 16];
+            data[8..12].copy_from_slice(&[0., 1., 1., 1.]);
+            let buf = exec.alloc_bytes(128)?;
+            unsafe {
+                exec.upload(exec.ptr(&buf)?, &data)?;
+            }
+            Ok(buf)
+        })
+        .unwrap(),
+    );
+    r.advance_with_tape(&mut backend, &[0; 5]).unwrap();
+    let snap = r.snapshot(&mut backend).unwrap();
+    cfg.swap(0, ne);
+    assert_eq!(snap.ele, cfg);
+    let planes = gather_planes(&cfg, &slater, n, ns, 2);
+    let expected = factor(&planes);
+    let mut inverse = vec![0f64; 2 * n * n];
+    let mut stats = [0u64; 8];
+    with_raw_exec(&mut backend, "repair.multiwarp.check", |exec| unsafe {
+        exec.download(&mut stats, exec.ptr(r.history.as_ref().unwrap())?)?;
+        exec.download(&mut inverse, exec.ptr(&r.sampler.inv)?)
+    })
+    .unwrap();
+    assert_eq!(stats, [1, 1, 1, 0, 0, 0, 0, 0]);
+    for q in 0..2 {
+        let range = q * n * n..(q + 1) * n * n;
+        let (error, bound) = inverse_check(
+            &planes[range.clone()],
+            &inverse[range.clone()],
+            &expected.inv[range],
+            n,
+            1.,
+        );
+        assert!(error <= bound, "q={q} {error} > {bound}");
+        // Compare the rank-two and direct paths with independent CPU
+        // elimination, scaling by the same inverse conditioning estimate.
+        assert!((snap.pf[q] - expected.pf[q]).abs() <= bound * expected.pf[q].abs());
+    }
+}

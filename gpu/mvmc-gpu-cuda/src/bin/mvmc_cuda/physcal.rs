@@ -1,5 +1,5 @@
 //! PhysCal CLI and window output, kept outside the timed library API.
-use mvmc_gpu_cuda::physcal::{run_gpu_phys_cal_from_namelist, PhysCalConfig, PhysCalResult};
+use mvmc_gpu_cuda::physcal::{run_gpu_phys_cal_with_support, PhysCalConfig, PhysCalResult};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -13,6 +13,8 @@ Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
+First-step Hubbard NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
+NLanczosEstimatorMode=1 writes only HEAD_pl_out_NNN.dat for one balanced four-site bin.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -32,14 +34,63 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     if paths[2].exists() {
         return Err(format!("output already exists: {}", paths[2].display()));
     }
-    let result = run_gpu_phys_cal_from_namelist(
-        &paths[0],
+    let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
+    let controls = &input.data().modpara;
+    if controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0 {
+        use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
+        if window_greens {
+            return Err("stabilized PhysCal does not produce Green windows".into());
+        }
+        let file = format!(
+            "{}_pl_out_{:03}.dat",
+            controls.c_data_file_head, controls.n_data_idx_start
+        );
+        if Path::new(&file).file_name() != Some(file.as_ref()) {
+            return Err("CDataFileHead must be a file prefix within the output directory".into());
+        }
+        let model = mvmc_gpu_cuda::stabilized::FourSiteLanczos::from_input(input, &paths[1])?;
+        let devices = cuda_devices().map_err(|e| e.to_string())?;
+        let id = devices.first().ok_or("no visible CUDA devices")?.id();
+        let mut engine = CudaEngine::open(id).map_err(|e| e.to_string())?;
+        let report = model.run(&mut engine)?;
+        fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
+        fs::write(paths[2].join(file), report.format_report()).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let mut support = None;
+    let run = run_gpu_phys_cal_with_support(
+        input,
         PhysCalConfig {
             opt_para: Some(paths[1].clone()),
             window_greens,
             ..Default::default()
         },
-    )?;
+        |index, text| {
+            support = Some((index, text.to_owned()));
+            Ok(())
+        },
+    );
+    if run.is_err() {
+        if let Some((index, text)) = support {
+            fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
+            fs::write(
+                paths[2].join(format!("zvo_ls_support_{index:03}.dat")),
+                text,
+            )
+            .map_err(|e| e.to_string())?;
+            if run
+                .as_ref()
+                .err()
+                .is_some_and(|e| e == mvmc_core::io::LANCZOS_ALPHA_FAILURE)
+            {
+                for suffix in ["out", "qqqq"] {
+                    File::create(paths[2].join(format!("zvo_ls_{suffix}_{index:03}.dat")))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    let result = run?;
     write_result(&paths[2], &result).map_err(|e| e.to_string())?;
     println!(
         "Completed resident PhysCal: {} walkers, {} windows; energy={:.17e}",
@@ -50,6 +101,32 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
 
 fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
     fs::create_dir(output)?;
+    if let Some([accepts, components, reference, step, minimum, invalid, recovered, rollback]) =
+        result.sampler_drift
+    {
+        fs::write(output.join("sampler_drift_gpu.dat"), format!(
+            "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
+        ))?;
+    }
+    if let Some(ls) = &result.lanczos {
+        use mvmc_core::lanczos::support::{format_c_space_e18, format_support_diagnostic};
+        let path = |suffix: &str| output.join(format!("zvo_ls_{suffix}_{:03}.dat", ls.index));
+        fs::write(
+            path("support"),
+            format_support_diagnostic(1, ls.mode, &ls.support),
+        )?;
+        let mut q = BufWriter::new(File::create(path("qqqq"))?);
+        for z in ls.moments {
+            write!(q, "{}  ", format_c_space_e18(z))?;
+        }
+        writeln!(q)?;
+        q.flush()?;
+        let e = ls.estimate;
+        let mut file = File::create(path("out"))?;
+        for z in [e.energy, e.variance, e.alpha] {
+            write!(file, "{}  ", format_c_space_e18(z))?;
+        }
+    }
     for (name, values) in [
         ("energy.dat", std::slice::from_ref(&result.energy)),
         ("energy_imag.dat", std::slice::from_ref(&result.energy_imag)),
@@ -133,6 +210,56 @@ mod tests {
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
 
     #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_cli_writes_the_c_report_only() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let dir = std::env::temp_dir().join(format!("stabilized-cli-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for entry in fs::read_dir(fixtures.join("lanczos2_809/real")).unwrap() {
+            let from = entry.unwrap();
+            if from.path().is_file() {
+                fs::copy(from.path(), dir.join(from.file_name())).unwrap();
+            }
+        }
+        let params = dir.join("modpara.def");
+        let controls = fs::read_to_string(&params)
+            .unwrap()
+            .replace("CDataFileHead  zvo", "CDataFileHead  test");
+        fs::write(params, format!("{controls}\nNLanczosEstimatorMode 1\n")).unwrap();
+        let out = dir.join("out");
+        let mut args = vec![
+            dir.join("namelist.def").into_os_string(),
+            dir.join("zqp_opt.dat").into_os_string(),
+            out.clone().into_os_string(),
+            OsString::from("--green-windows"),
+        ];
+        assert!(run(&args).unwrap_err().contains("Green windows"));
+        assert!(!out.exists());
+        args.pop();
+        run(&args).unwrap();
+        assert!(run(&args).is_err());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        let actual = fs::read_to_string(out.join("test_pl_out_001.dat")).unwrap();
+        let expected = fs::read_to_string(fixtures.join("stabilized_809/real2.dat")).unwrap();
+        assert!(actual.lines().take(2).eq(expected.lines().take(2)));
+        let row = |s: &str| {
+            s.lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let got = row(&actual);
+        assert_eq!(got.len(), 11);
+        // Use the same small GEVP and jackknife bounds as the CPU fixture.
+        for (a, b) in got.iter().zip(row(&expected)) {
+            assert!((a - b).abs() <= 2e-12 + 2e-13 * b.abs());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn window_output_has_explicit_indices_and_opt_in_green_rows() {
         let output = std::env::temp_dir().join(format!(
             "mvmc-cli729-{}-{}",
@@ -143,6 +270,8 @@ mod tests {
                 .as_nanos()
         ));
         let mut result = PhysCalResult {
+            sampler_drift: None,
+            lanczos: None,
             energy: 1.5,
             energy_imag: 0.,
             energy_second_moment: 2.5,

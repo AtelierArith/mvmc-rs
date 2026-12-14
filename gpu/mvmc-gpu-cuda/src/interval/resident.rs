@@ -118,6 +118,8 @@ pub struct ResidentInterval {
     /// Per-(walker, QP) validity, i32 0/1 (#573). Invalid planes carry no
     /// usable inverse; their walker uses full-Pfaffian fallbacks.
     pub(crate) valid: DeviceBuffer,
+    pub(crate) history: Option<DeviceBuffer>,
+    pub(crate) repair: mvmc_core::sampling::repair::RepairSettings,
     pub(crate) delayed_updates: bool,
     /// Local-spin mask `[nsite]` (Julia `localspins`); `None` when there are none.
     pub(crate) localspins: Option<DeviceBuffer>,
@@ -269,6 +271,8 @@ impl ResidentInterval {
                 } else {
                     1
                 })?,
+                history: None,
+                repair: mvmc_core::sampling::repair::RepairSettings::OFF,
                 delayed_updates: !complex,
                 valid,
                 localspins: None,
@@ -648,6 +652,9 @@ impl ResidentInterval {
                             .map_or(Arg::I(0), |t| i(t.words_per_move)),
                         Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
                         Arg::I(self.weighted_moves),
+                        self.history.as_ref().map_or(Ok(Arg::P(0)), p)?,
+                        Arg::I(self.repair.enabled.into()),
+                        Arg::I(self.repair.logging.into()),
                     ])
                     .collect::<Vec<_>>(),
                 )?;
@@ -920,6 +927,7 @@ impl ResidentInterval {
                     i(self.split()),
                     i(g.nsite),
                     i(g.nqp),
+                    Arg::I(0),
                 ],
             )?;
             exec.launch(
@@ -941,6 +949,8 @@ impl ResidentInterval {
                     p(&self.valid)?,
                     i(g.n),
                     i(g.nqp),
+                    self.history.as_ref().map_or(Ok(Arg::P(0)), p)?,
+                    Arg::I(self.repair.enabled.into()),
                 ],
             )?;
         }
