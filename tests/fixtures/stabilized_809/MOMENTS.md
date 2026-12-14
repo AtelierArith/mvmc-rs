@@ -205,7 +205,7 @@ over all fields were 8.53e-14 and 1.43e-13 respectively.
 ## Balanced sectors on two through sixteen sites
 
 The canonical driver uses fixed-population masks and sparse signed
-operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,576 pairs. Larger ordinary mobile sectors use the streamed evaluator below.
+operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,576 pairs. Larger mobile sectors use the streamed evaluator below.
 Pure spin systems use one mask per configuration (up to 12,870 masks).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
@@ -475,8 +475,7 @@ Pfaffian as the compact evaluator. The CPU tenferro fit consumes the same
 block matrices. Device storage for four complex phase/log triples and a guide
 per saved sample costs 104 bytes per sample, independent of B². Work per
 proposal grows with the number of reachable paths up to depth two or three.
-Dense hopping graphs can therefore be slow. Independent H′ still requires
-the compact table.
+Dense hopping graphs can therefore be slow.
 
 The [sparse 16-site half-filled case](mobile16/README.md) tests the high bit
 of the down-spin mask. On RTX 3060 both orders reproduced all 128 saved
@@ -489,3 +488,21 @@ case also exercises streaming by lowering the table threshold in the test.
 
 From gpu/mvmc-gpu-cuda run
 `cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_streamed)'`.
+
+## Streamed independent first step for #987
+
+For B > 1024 the real independent driver uploads H and H′ together.
+The bootstrap and coefficient streams use the independent domains and zero
+log scales. The sampler evaluates Ψ and H′Ψ on proposals. Only saved states
+require HΨ and HH′Ψ. Both images follow H in its original term order and
+count nonzero row terms before combining destinations. The shared tenferro
+eigensolver and contractions operate on the same block sums as before.
+
+On witch (RTX 3060), the [16-site case](mobile16/README.md) matched 128 C
+triples and 634 physical row terms. Maximum absolute differences were
+3.42e-13 or less for the moments and 9.24e-14 or less for the report.
+One warmed production call in the streamed test took 397 ms including the
+fit and final sampling, with two uploads (17,872 bytes), two downloads
+(3,368 bytes) and four synchronizations. This excludes input preparation
+and diagnostic downloads. The same test filter above also forces streaming
+for the four-site LsTrans and LsInterAll cases, checking 512 C triples each.

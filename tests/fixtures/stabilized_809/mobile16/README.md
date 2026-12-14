@@ -71,3 +71,89 @@ for order in 1 2; do
     grep -E '^(scales|coeff |moment)' trace > "$dst/order$order.moments"
 done
 ```
+
+## Independent first step (#987)
+
+`namelist_independent.def` uses the same sites, populations, Gutzwiller
+factor, orbital table and restart as the ordinary first step. For the
+physical H, `interall.def` expresses the on-site interaction as density
+products and adds the two directions of spin exchange on sites 2 and 6.
+The four original hopping terms remain. The independent operator H′ in
+`lsinterall.def` contains two diagonal terms and two Hermitian pairs of
+double moves, one pair for opposite spins and one for equal spins.
+
+Counting nonzero actions on the 64 sampled coefficient masks gives 233
+physical density products, 77 hops and 7 exchanges per column. Applying H
+to both basis columns accounts for 634 streamed terms in `independent.dat`.
+The sampled masks allow 25 opposite-spin and 10 equal-spin double moves
+from H′. The coefficient and final streams use the independent driver’s
+own SplitMix64 domains.
+
+The [independent probe](../../../../c_toolbox/stabilized_809/independent.sed)
+records the first and last coefficient snapshots before matrix accumulation.
+In `independent.powers` the four triples represent Ψ, H′Ψ, HΨ and HH′Ψ.
+The guide uses the two basis vectors without a pilot. Three zero log scales
+in `independent.moments` denote the identity scaling for comparison with
+the ordinary file format. The next line is the C fit from the complete
+sample. The three packed rows give overlap, forward, reverse and squared
+Hamiltonian totals from that same solve. The probe also writes the masks,
+states and draw counts at both sampling points. The smaller
+[`LsTrans`](../LsTrans.state) and [`LsInterAll`](../LsInterAll.state)
+traces use this probe with 256 samples per chain.
+
+Use the same unmodified C source, build and environment as above. The
+probe replaces only `power_lanczos_independent_driver.c.o`. Run from the
+Rust root with the same `$work` directory.
+
+```bash
+set -eu
+probe="$PWD/c_toolbox/stabilized_809"
+dst="$PWD/tests/fixtures/stabilized_809"
+tmp=$(mktemp -d)
+src="$work/src/mVMC/power_lanczos_independent_driver.c"
+echo "3b407fce31a23fea2e906f36422d0eae15d7e34b727a1e3505ed8296da2a0a78  $src" | sha256sum -c -
+sed -f "$probe/independent.sed" "$src" > "$tmp/probe.c"
+cd "$work/gcc/src/mVMC"
+d=CMakeFiles/vmc.out.dir
+gcc -I"$work/src/mVMC" $(sed -nE 's/^C_(DEFINES|INCLUDES|FLAGS) = (.*)/\2/p' "$d/flags.make") \
+    -c "$tmp/probe.c" -o "$tmp/probe.o"
+sed -e "s@$d/power_lanczos_independent_driver.c.o@$tmp/probe.o@" \
+    -e "s@-o vmc.out@-o $tmp/probe.out@" "$d/link.txt" > "$tmp/link"
+bash "$tmp/link"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for kind in independent LsTrans LsInterAll; do
+    mkdir "$tmp/$kind"
+    cd "$tmp/$kind"
+    if test "$kind" = independent; then
+        cp "$dst"/mobile16/*.def .
+        input=namelist_independent.def
+        param=initial.def
+        save="$dst/mobile16/independent"
+    else
+        cp "$dst"/../lanczos2_809/real/{*.def,zqp_opt.dat} "$dst"/interall.def .
+        sed -i 's/^NLanczosStep.*/NLanczosStep 1/' modpara.def
+        echo 'NLanczosEstimatorMode 1' >> modpara.def
+        sed -i 's/CoulombIntra  coulombintra.def/InterAll interall.def/' namelist.def
+        if test "$kind" = LsTrans; then
+            echo 'LsTrans trans.def' >> namelist.def
+        else
+            echo 'LsInterAll interall.def' >> namelist.def
+        fi
+        input=namelist.def
+        param=zqp_opt.dat
+        save="$dst/$kind"
+    fi
+    "$work/gcc/src/mVMC/vmc.out" -e "$input" "$param" >c.log 2>&1
+    mv output reference
+    "$tmp/probe.out" -e "$input" "$param" >probe.log 2>trace
+    cmp reference/zvo_pl_out_001.dat output/zvo_pl_out_001.dat
+    grep '^trace ' trace | cut -d' ' -f2- > "$save.state"
+    if test "$kind" = independent; then
+        cp reference/zvo_pl_out_001.dat "$save.dat"
+        grep '^endpoint ' trace | cut -d' ' -f2- > "$save.powers"
+        grep -E '^(scales|coeff |moment)' trace > "$save.moments"
+    else
+        cmp reference/zvo_pl_out_001.dat "$save.dat"
+    fi
+done
+```

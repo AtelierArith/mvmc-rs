@@ -203,11 +203,6 @@ impl CanonicalLanczos {
         let stride = masks.len();
         // Same maximum power-table allocation as the former ten-site table.
         let streamed = !spin && stride > limit;
-        if streamed && independent {
-            return Err(
-                "independent stabilized sector exceeds 1024 configurations per spin".into(),
-            );
-        }
         let keys = if streamed {
             0
         } else if spin {
@@ -321,7 +316,15 @@ impl CanonicalLanczos {
         }
         let rows_offset = packed.len();
         let index_offset = if streamed {
-            pack_strings(&data, ns, &mut packed)?;
+            let terms = pack_strings(&data, ns, false, &mut packed)?;
+            if independent {
+                // Two images per measured sample. Bound the exact counter
+                // before any occupation-dependent exclusions.
+                if terms as u128 * 2 * samples as u128 > (1u128 << 53) {
+                    return Err("independent row term count exceeds exact double range".into());
+                }
+                pack_strings(&data, ns, true, &mut packed)?;
+            }
             potential::pack(&data, &mut packed)?;
             0
         } else {
@@ -445,6 +448,7 @@ impl CanonicalLanczos {
                 Arg::P(output),
                 Arg::P(blocks),
                 Arg::P(coeff),
+                Arg::I(self.independent.into()),
             ]
         };
         let (powers, trace, output, coeff, series, model) =
@@ -658,11 +662,16 @@ impl CanonicalLanczos {
 
 // Each record holds two ordered bra moves (zero masks pad a single move)
 // and a complex coefficient. The device computes parity after each removal.
-fn pack_strings(data: &ExpertModeData, ns: usize, packed: &mut Vec<f64>) -> Result<(), String> {
+fn pack_strings(
+    data: &ExpertModeData,
+    ns: usize,
+    prime: bool,
+    packed: &mut Vec<f64>,
+) -> Result<usize, String> {
     let start = packed.len();
     packed.push(0.);
     let mut invalid = false;
-    mvmc_core::lanczos::visit_canonical_terms(data, false, |ops, z| {
+    mvmc_core::lanczos::visit_canonical_terms(data, prime, |ops, z| {
         if z == num_complex::Complex64::ZERO {
             return;
         }
@@ -686,5 +695,5 @@ fn pack_strings(data: &ExpertModeData, ns: usize, packed: &mut Vec<f64>) -> Resu
         return Err("invalid streamed balanced operator".into());
     }
     packed[start] = (len / 6) as f64;
-    Ok(())
+    Ok(len / 6)
 }
