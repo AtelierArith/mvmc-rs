@@ -162,7 +162,8 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       // No local spins in complex mode (rejected on the host), so a local
       // spin flip proposal is always invalid.
       const ResidentMove m = projected_path
-          ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, tape_width, projected_path)
+          ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, tape_width, projected_path,
+                                       fsz, spin_free)
           : resident_propose(t, ele_w, occ_w, nullptr, n, ne, nsite,
                              exchange_fraction, flip_fraction, fsz, spin_free);
       s_exchange = m.exchange;

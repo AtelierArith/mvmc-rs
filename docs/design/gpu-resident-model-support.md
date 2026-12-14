@@ -67,7 +67,7 @@ the host, with no device context or allocation. The order is:
    (Opt) or `validate_phys_cal` (PhysCal), at `model.rs:61-68`.
 2. The PhysCal Lanczos check, at `model.rs:63-66`.
 3. A single resident-scope predicate in `prepare_input`. It returns
-   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with normal orbitals),
+   `"resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-5, 6 with normal orbitals),
    serial execution, and general orbitals for 2Sz != 0"`. Complex Opt with
    `NSRCG≠0` is rejected next (#678), then FSZ Opt with `NSRCG≠0` (#714).
    The shared validator already rejects an odd `2Sz`, and the parser resets
@@ -107,7 +107,7 @@ Abbreviations: **S** supported, **R** rejected before device allocation,
 | Doublon-holon DH2 / DH4 | **S** (#665) | **S** (#665) | S (`dh2_runtime.rs`, `dh4_runtime.rs`, `tests/fixtures/dh2`, `dh4`) | **R** (`ext/cuda_state.jl:41-42`, `:48-49`); Julia CPU only | No Julia GPU. Rust CPU C-order (`projection.c`, `parameter.c`) for counters, ratios, derivatives, energies, Green functions and the DH gauge; the sampler keeps the Julia GPU tape contract | `tests/fixtures/dh2/production_real`, `dh4/production_dh4_real`, `gpu/mvmc-gpu-cuda/tests/fixtures/dh/` (L16 doped with exchanges, L128 with the delayed queue); tests `opt::dh_tests`, `opt::physcal::dh_tests`; provenance in its `README.md` | DH counters are recomputed over every (table, center) item per proposal and operator, `O((n2+n4) Nsite)`. SR activity and the GJ/DH2/DH4 gauge use the raw C `OptFlag` exactly-one contract (`stcopt.c:112`, `parameter.c:255-313`): flags `0`, `2`, `-1` and missing flags are fixed, as on the CPU (#700; host `scope_tests`, device `resident_opt_dh_noncanonical_flags_match_cpu_c_order`) |
 | RBM (Charge/Spin/General layers) | **S** for real coefficients (#667); complex coefficients **R** (real-parameter check) | **S** (#667) | S (`rbm_production.rs`, `rbm_vs_julia.rs`, `c_rbm_*.rs`). The real path samples without the RBM factor, as C `vmcmake_real.c` does | **R**: "CUDA RBM is not supported" (`ext/cuda_state.jl:40`); Julia CPU only | No Julia GPU. C `rbm.c` on the complex normal path (`vmcmake.c`, `calham.c`, `calgrn.c`, `vmccal.c`) with real coefficients, through the Rust CPU C-order kernels; the sampler keeps the Julia GPU tape contract. C's real path omits the factor (tmisawa/Julia-mVMC#59) | `gpu/mvmc-gpu-cuda/tests/fixtures/rbm/` (L16 doped with exchanges, L128 with the delayed queue; all nine sections, tied indices); tests `opt::rbm_tests`, `opt::physcal::rbm_tests`, host-only `scope_tests`; provenance in its `README.md` | Complete section mappings and `Nneuron=0` (family counts only). Per-walker hidden fields `[walkers][Nneuron]` on the device; each proposal and operator costs `O(Nneuron)`, and derivatives `O(Nneuron Nsite)` per walker. Before allocation, `validate_rbm_tables` checks the family-tag segment against `0..=2` and the coefficient segments against `[-1, NRBM)` separately (#701) |
 | SpinJastrow | **S** (#851) | **S** (#851) | S for real projection coefficients | n/a | C-order CPU and supplied tapes | See [#877](https://github.com/AtelierArith/mvmc-rs/pull/877) |
-| Complex normal orbitals or parameters (`AllComplexFlag≠0`) | **S** (#678): Gutzwiller/Jastrow, complex QP weights and coefficients, `NExUpdatePath` 0-2, direct SR; complex general orbitals / FSZ too (#714 (c)); **R** in complex mode: RBM, OptTrans, DH2/DH4, local spins, `NSRCG≠0` | **S** (#678), same families; `NSRCG` ignored | S | **R**: "CUDA runner requires real parameters" (`ext/cuda_state.jl:39`, `:108`); Julia CPU only | No Julia GPU. C's complex normal path (`CalculateMAll_fcmp`, `pfupdate.c`, `vmcmake.c`, `calham.c`, `locgrn.c`, `calgrn.c`, `SlaterElmDiff_fcmp`, `stcopt.c`/`stcopt_dposv.c`, `parameter.c`) through the Rust CPU C-order complex kernels; the sampler keeps the Julia GPU tape contract | `gpu/mvmc-gpu-cuda/tests/fixtures/complex/` (L16 doped with exchanges, L128; complex orbitals, Transfer phase, InterAll, `TransSym` weight `0.6+0.8i`); tests `opt::complex_tests`, `opt::physcal::complex_tests`, host-only `scope_tests`; provenance in its `README.md` | Immediate C rank-two updates only (no delayed queue or paired factor); complex SR solves C's `2*NPara` real system on stacked `[Re O; Im O]` rows. Sampler shared memory `(nqp+3n)·16 B ≤ 48 KiB` |
+| Complex normal orbitals or parameters (`AllComplexFlag≠0`) | **S** (#678): Gutzwiller/Jastrow, complex QP weights and coefficients, `NExUpdatePath` 0–2 and 4–6, direct SR; complex general orbitals / FSZ too (#714 (c)); **R** in complex mode: RBM, OptTrans, DH2/DH4, local spins, `NSRCG≠0` | **S** (#678), same families; `NSRCG` ignored | S | **R**: "CUDA runner requires real parameters" (`ext/cuda_state.jl:39`, `:108`); Julia CPU only | No Julia GPU. C's complex normal path (`CalculateMAll_fcmp`, `pfupdate.c`, `vmcmake.c`, `calham.c`, `locgrn.c`, `calgrn.c`, `SlaterElmDiff_fcmp`, `stcopt.c`/`stcopt_dposv.c`, `parameter.c`) through the Rust CPU C-order complex kernels; the sampler keeps the Julia GPU tape contract | `gpu/mvmc-gpu-cuda/tests/fixtures/complex/` (L16 doped with exchanges, L128; complex orbitals, Transfer phase, InterAll, `TransSym` weight `0.6+0.8i`); tests `opt::complex_tests`, `opt::physcal::complex_tests`, host-only `scope_tests`; provenance in its `README.md` | Immediate C rank-two updates only (no delayed queue or paired factor); complex SR solves C's `2*NPara` real system on stacked `[Re O; Im O]` rows. Sampler shared memory `(nqp+3n)·16 B ≤ 48 KiB` |
 | `2Sz ≠ 0` | **S** with general orbitals (#714): even `2Sz`, C `makeInitialSample_fsz` spins (`Ne + 2Sz/2` up) and spin-conserving hops; **R** with normal orbitals (`model.rs`, C `readdef.c:691-696` requires general orbitals) | **S** / **R**, as Opt | S; the CPU validators also accept normal orbitals with `2Sz≠0`, which C rejects | **R**: "CUDA requires 2Sz=0" (`ext/cuda_state.jl:46`) | No Julia GPU. C FSZ path (see the next row) | `gpu/mvmc-gpu-cuda/tests/fixtures/fsz/kondo_fsz_2sz2` (8+8-site Kondo, `2Sz=2`, AP+P orbitals); normal rejection in `scope_tests.rs` | An odd `2Sz` other than -1 is rejected (C `readdef.c:697`) |
 | General orbitals / FSZ (`OrbitalGeneral`, `OrbitalParallel`, `2Sz=-1`) | **S** (#714): real parameters with Gutzwiller/Jastrow, any `2Sz`, `NExUpdatePath` 0-3, local spins and local spin flips, spin-flip Transfer/InterAll, direct SR; complex parameters (C `AllComplexFlag≠0`) with the same families except local spins; **R** RBM, DH2/DH4, OptTrans, `NSRCG≠0`, complex FSZ with local spins | **S** (#714), same families, spin-flip Green functions | S (`real_fsz_*.rs`, `complex_fsz_sampling.rs`, `ctest_general_reference.rs`) | **R**: "CUDA requires sz-conserved orbitals" (`ext/cuda_state.jl:38`); Julia CPU only | No Julia GPU. C 1.4.0 FSZ path, real (`UpdateSlaterElm_fsz`, `CalculateMAll_fsz_real`, `vmcmake_fsz_real.c`, `pfupdate_fsz_real.c`, `calham_fsz_real.c`, `locgrn_fsz_real.c`, `SlaterElmDiff_fsz`, `calgrn_fsz.c`) and complex (`CalculateMAll_fsz`, `vmcmake_fsz.c`, `pfupdate_fsz.c`, `calham_fsz.c`, `locgrn_fsz.c`), through the Rust CPU C-order FSZ kernels; the sampler extends the Julia GPU tape contract (`interval_kernels.cu`) | `gpu/mvmc-gpu-cuda/tests/fixtures/fsz/` (L16 doped `2Sz=-1` with spin-flip terms and exchanges, `2Sz=2` Kondo, L128 with the delayed queue, KondoGC and Heisenberg chains with local spin flips, complex L16/L128 chains); tests `opt::fsz_complex_tests`, `opt::physcal::fsz_complex_tests`; tests `opt::fsz_tests`, `opt::physcal::fsz_tests`, host-only `scope_tests`; provenance in its `README.md` | Slots hold `rs = site + spin*Nsite`. Invalid proposals are skipped (symmetric proposals); C redraws until a candidate is valid. C forces `NSPGaussLeg=1` (`readdef.c:703-707`), and so does the Rust parser (#721) |
 | Local spins + exchange proposals (`NLocalSpin>0`, `NExUpdatePath=1,2`) | **S** (#660); with general orbitals, the FSZ exchange of C `makeCandidate_exchange_fsz` (#714) | **S** (#660, #714) | S | **S**: `NExUpdatePath ∈ 0:2` (`ext/cuda_state.jl:47`), mapped to exchange probability 0 / 0.5 / 1 (`cuda_runners.jl:52-58`); local-spin initialization and validation (`cuda_initial_sampling.jl:13-33`, `:85-87`, `cuda_runners.jl:60-75`); local-spin-aware hopping and exchange proposals in the cached sampler (`cuda_sampling_update.jl:215-230`, `:264-290`). An exchange proposal recomputes the overlap cooperatively (`:327`), and an accepted exchange forces a refactor (`:341`) | Julia GPU `7314015`. The exchange decision uses tape word 3 (zero-based; `u32/2^32 < p`). That is the GPU contract and does not match the C `getUpdateType` `genrand_real2` draw (`vmcmake.c:797-825`) | New Julia GPU fixtures `gpu/mvmc-gpu-cuda/tests/fixtures/localspin/` (Heisenberg L64 all exchanges; Kondo 64+64 sites, `2Ne=128`, mixed moves, delayed queue), Opt and PhysCal flavors, provenance in its `README.md`; tests `opt::localspin_tests`, `opt::physcal::localspin_tests`; host-only `scope_tests` | Infeasible local-spin filling (`nlocal ≤ 2Ne ≤ 2Nsite−nlocal`, `cuda_initial_sampling.jl:87`) is rejected on the host. A local-spin exchange keeps full-Pfaffian proposals and one in-kernel `O(nq·n³)` refactor per accepted walker; without local spins the ratio and update are C's `O(nq·n²)` rank-two form (#739) |
@@ -265,6 +265,42 @@ Each two-step Opt run included initialization, four downloads and 12 synchroniza
 | 5 | 2 | 17.00 | 18.53 | 4.69 | 28 / 36604 | 440 |
 | 5 | 4 | 24.72 | 26.35 | 6.02 | 28 / 37116 | 440 |
 | 6 | 4 | 5.61 | 6.90 | 2.41 | 27 / 7964 | 280 |
+
+### General orbitals on paths 4 and 5
+
+Both resident runners also support these t-J paths for real and complex
+general orbitals (FSZ). Each slot stores a site plus its spin offset.
+Initialization assigns distinct sites across both spins. Fixed `2Sz`
+preserves each slot’s spin, and free `2Sz=-1` draws a new destination spin
+on each attempt. Path 6 requires normal orbitals as in C 1.5.0.
+
+Each FSZ packet reserves a slot word, `Nsite² + 2` destination attempts
+and an acceptance word, plus a leading selector on path 5. Every attempt
+uses one site word and, for free spin, a second word whose high bit sets
+the spin. The acceptance word immediately follows the successful attempt.
+The final attempt always rejects. On the exchange branch, word 2 ranks
+the partner among opposite-spin slots, replacing C’s unbounded retries
+with a fixed packet. Word 3 is the acceptance word. An aligned ensemble
+member has no exchange partner and rejects the move.
+
+`resident_projected_fsz_matches_c` uses 64 walkers on the same four-site
+system with two electrons. The table records the second run in milliseconds
+on the same host and device during concurrent verification. These timings
+include contention. Each 20-window run had zero transfers and one synchronization.
+Two Opt updates used 27 uploads, four downloads and 12 synchronizations,
+with 8404 bytes sent and 248 received for real orbitals, or 9524 bytes
+sent and 472 received for complex orbitals.
+
+| Path | Orbitals | 2Sz | 20 windows | PhysCal total | Two Opt steps |
+|---|---|---:|---:|---:|---:|
+| 4 | Real | -1 | 6.75 | 33.53 | 19.11 |
+| 5 | Real | -1 | 5.98 | 30.18 | 23.58 |
+| 4 | Real | 0 | 2.27 | 4.61 | 2.31 |
+| 5 | Real | 0 | 2.56 | 4.70 | 2.32 |
+| 4 | Complex | -1 | 7.79 | 26.10 | 18.96 |
+| 5 | Complex | -1 | 8.61 | 26.15 | 19.05 |
+| 4 | Complex | 0 | 7.75 | 26.08 | 18.85 |
+| 5 | Complex | 0 | 8.24 | 27.57 | 19.31 |
 
 ## Explicit path-2 update weights
 

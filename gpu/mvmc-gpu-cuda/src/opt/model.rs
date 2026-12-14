@@ -257,7 +257,7 @@ impl Model {
             || (!fsz && m.two_sz != 0)
         {
             return Err(
-                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with normal orbitals), serial \
+                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-5, 6 with normal orbitals), serial \
                  execution, and general orbitals for 2Sz != 0"
                     .into(),
             );
@@ -356,7 +356,7 @@ impl Model {
             (2, _, _) => (1.0, 0.0),
             (3, true, _) => (0.25, 0.25),
             _ => return Err(
-                "resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4-6 with normal orbitals)"
+                "resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4-5, 6 with normal orbitals)"
                     .into(),
             ),
         };
@@ -386,17 +386,21 @@ impl Model {
         }
         let input_complex = mvmc_core::get_all_complex_flag(&data)?;
         let complex = input_complex || data.backflow.is_some();
-        if projected_path != 0 && (data.backflow.is_some() || fsz || nlocal != 0) {
+        if projected_path != 0
+            && (data.backflow.is_some() || (fsz && projected_path == 6) || nlocal != 0)
+        {
             return Err(
-                "resident GPU NExUpdatePath=4-6 requires normal orbitals without BackFlow or local spins"
+                "resident GPU NExUpdatePath=4-6 requires no BackFlow or local spins and path 6 requires normal orbitals"
                     .into(),
             );
         }
         if matches!(projected_path, 4 | 5) && 2 * ne > ns {
-            return Err("resident GPU NExUpdatePath=4-5 requires normal orbitals, no local spins and at most one electron per site".into());
+            return Err(
+                "resident GPU NExUpdatePath=4-5 requires at most one electron per site".into(),
+            );
         }
         if projected_path == 4 && 2 * ne == ns {
-            return Err("resident GPU NExUpdatePath=4 requires normal orbitals, no local spins and a nonempty hole sector".into());
+            return Err("resident GPU NExUpdatePath=4 requires a nonempty hole sector".into());
         }
         // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
         // (complex FSZ follows the complex-mode families below). C FSZ has no

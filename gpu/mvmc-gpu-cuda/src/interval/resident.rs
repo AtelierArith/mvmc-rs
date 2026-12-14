@@ -277,17 +277,15 @@ impl ResidentInterval {
         path: i32,
     ) -> Result<(), String> {
         let g = self.sampler.geom;
-        // Slot, spin, up to nsite^2+2 destination draws, and Metropolis.
+        // Slot, optional selector/source spin, destination attempts and
+        // Metropolis. Free FSZ draws a new spin for every destination.
+        let header = 1 + usize::from(path == 5) + usize::from(!self.fsz && path != 6);
         let words_per_move = g
             .nsite
             .checked_mul(g.nsite)
-            .and_then(|n| {
-                n.checked_add(if path == 6 {
-                    4
-                } else {
-                    5 + usize::from(path == 5)
-                })
-            })
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_mul(1 + usize::from(self.spin_free)))
+            .and_then(|n| n.checked_add(header + 1))
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or("projected GPU tape width overflow")?;
         let bytes_per_hop = g

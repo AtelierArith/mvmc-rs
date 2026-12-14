@@ -48,6 +48,7 @@ extern "C" __global__ void opt_initial(int* cfg, int* scratch, const unsigned in
     }
     if (!good) for (int a=0;a<occupied;++a) e[a]=a;
     if (projected_path==6) for (int a=0;a<ne;++a) e[a+ne]=e[a];
+    if (fsz) for (int a=nup;a<n;++a) e[a]+=ns;
     candidate[w]=good;
     return;
   }
@@ -374,6 +375,18 @@ __device__ int opt_resolve_any(const int* op,const int* map,const int* e,int ne,
   }
   // C WouldPreserve_2hopPre projects the complete operator. The opposite-spin
   // slot can vacate a destination at the same time, as in a spin exchange.
+  if (fsz) {
+    // FSZ destinations are spin-site indices. A spin flip can also
+    // vacate its own opposite-spin slot.
+    int other=map[da<ns ? da+ns : da-ns];
+    if (other>=0 && other!=a && other!=k) return -1;
+    if (k>=0) {
+      if (da%ns==dk%ns) return -1;
+      other=map[dk<ns ? dk+ns : dk-ns];
+      if (other>=0 && other!=a && other!=k) return -1;
+    }
+    return 0;
+  }
   int other=map[da+(a<ne ? ns : 0)];
   if ((other>=0 && other!=k) || (k>=0 && da==dk)) return -1;
   if (k>=0) {
