@@ -1,5 +1,7 @@
 //! PhysCal CLI and window output, kept outside the timed library API.
-use mvmc_gpu_cuda::physcal::{run_gpu_phys_cal_with_support, PhysCalConfig, PhysCalResult};
+use mvmc_gpu_cuda::physcal::{
+    run_gpu_phys_cal_with_diagnostics, BackflowDrift, PhysCalConfig, PhysCalResult,
+};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -18,6 +20,8 @@ Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
+Normal BackFlow writes GPU drift summaries to sampler_drift_gpu.dat by default for
+first-step Lanczos. Set MVMC_SAMPLER_DRIFT_LOG=0 or 1 to override.
 Real first-step NLanczosMode=1,2 (including spin and Kondo systems) exports HEAD_ls_{support,qqqq,out}_NNN.dat.
 Real general orbitals support mode 1 on path 0 with diagonal and Transfer terms.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
@@ -142,7 +146,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         two: input.data().green_two_terms.clone(),
     });
     let mut support = None;
-    let run = run_gpu_phys_cal_with_support(
+    let mut drift = None;
+    let run = run_gpu_phys_cal_with_diagnostics(
         input,
         PhysCalConfig {
             opt_para: Some(paths[1].clone()),
@@ -154,18 +159,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             support = Some((index, text.to_owned(), guide.map(str::to_owned)));
             Ok(())
         },
+        |summary| drift = Some(summary),
     );
-    if let (Err(error), Some((index, text, guide))) = (&run, support) {
-        write_lanczos_failure(
-            &paths[2],
-            &head,
-            index,
-            &text,
-            guide.as_deref(),
-            labels.is_some(),
-            error,
-        )
-        .map_err(|e| e.to_string())?;
+    if let Err(error) = &run {
+        write_lanczos_failure(&paths[2], &head, support, drift, labels.is_some(), error)
+            .map_err(|e| e.to_string())?;
     }
     let result = run?;
     write_result(&paths[2], &result, &head, labels.as_ref()).map_err(|e| e.to_string())?;
@@ -184,13 +182,22 @@ struct GreenLabels {
 fn write_lanczos_failure(
     output: &Path,
     head: &str,
-    index: i64,
-    support: &str,
-    guide: Option<&str>,
+    support: Option<(i64, String, Option<String>)>,
+    drift: Option<BackflowDrift>,
     corrected: bool,
     error: &str,
 ) -> std::io::Result<()> {
+    if drift.is_none() && support.is_none() {
+        return Ok(());
+    }
     fs::create_dir(output)?;
+    if let Some(summary) = drift {
+        write_backflow_drift(output, summary)?;
+    }
+    // Rejection counts can invalidate the bin before the support audit.
+    let Some((index, support, guide)) = support else {
+        return Ok(());
+    };
     fs::write(
         output.join(format!("{head}_ls_support_{index:03}.dat")),
         support,
@@ -204,6 +211,27 @@ fn write_lanczos_failure(
     Ok(())
 }
 
+fn write_backflow_drift(output: &Path, drift: BackflowDrift) -> std::io::Result<()> {
+    use mvmc_core::sampling::repair::{format_drift_record, DriftRecord};
+    // All resident windows contribute to one bin. BackFlow has no component
+    // repair, so the last three Q counters stay zero, as in C.
+    let counts = format_drift_record(&DriftRecord::Backflow {
+        bin: 0,
+        rejected: [drift.rebuild_rejects, drift.nonfinite_rejects],
+    });
+    fs::write(
+        output.join("sampler_drift_gpu.dat"),
+        format!(
+            "# GPU BackFlow measurement summary\n\
+             # Q bin samples nonfinite maxAbsDrift gt1e6 gt1e3 gt1 accepts refreshAccepts components\n\
+             # B bin lanczosRejectRebuild lanczosRejectNonfinite\n\
+             Q 0 {} {} {} {} {} {} 0 0 0\n{counts}",
+            drift.samples, drift.nonfinite, mvmc_core::io::format_c_e(drift.max_abs_drift, 17),
+            drift.gt1e6, drift.gt1e3, drift.gt1,
+        ),
+    )
+}
+
 fn write_result(
     output: &Path,
     result: &PhysCalResult,
@@ -211,8 +239,11 @@ fn write_result(
     labels: Option<&GreenLabels>,
 ) -> std::io::Result<()> {
     fs::create_dir(output)?;
-    if let Some([accepts, components, reference, step, minimum, invalid, recovered, rollback]) =
-        result.sampler_drift
+    if let Some(summary) = result.backflow_drift {
+        write_backflow_drift(output, summary)?;
+    } else if let Some(
+        [accepts, components, reference, step, minimum, invalid, recovered, rollback],
+    ) = result.sampler_drift
     {
         fs::write(output.join("sampler_drift_gpu.dat"), format!(
             "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
@@ -340,6 +371,58 @@ mod tests {
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
 
     #[test]
+    fn backflow_drift_cli_keeps_counts_before_support_audit() {
+        let out = std::env::temp_dir().join(format!("gpu-drift-stop-{}", std::process::id()));
+        let drift = BackflowDrift {
+            samples: 64,
+            nonfinite: 1,
+            max_abs_drift: 1.25,
+            gt1e6: 4,
+            gt1e3: 3,
+            gt1: 2,
+            rebuild_rejects: 5,
+            nonfinite_rejects: 6,
+        };
+        write_lanczos_failure(&out, "zvo", None, Some(drift), false, "rejected").unwrap();
+        let log = fs::read_to_string(out.join("sampler_drift_gpu.dat")).unwrap();
+        assert!(
+            log.ends_with("Q 0 64 1 1.25000000000000000e+00 4 3 2 0 0 0\nB 0 5 6\n"),
+            "{log}"
+        );
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for BackFlow measurement summaries"]
+    fn backflow_drift_cli_reports_on_success_and_strict_support_stop() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805/inputs");
+        for (suffix, params) in [("", "init.dat"), ("_complex", "complex.dat")] {
+            let out =
+                std::env::temp_dir().join(format!("gpu-drift{suffix}-{}", std::process::id()));
+            let result = run(&[
+                fixture.join(format!("namelist_ls{suffix}.def")).into(),
+                fixture.join(params).into(),
+                out.clone().into(),
+            ]);
+            if suffix.is_empty() {
+                result.unwrap();
+                assert!(out.join("energy.dat").is_file());
+            } else {
+                let message = result.unwrap_err();
+                assert!(message.contains("support mismatch"), "{message}");
+                assert!(!out.join("energy.dat").exists());
+            }
+            assert!(out.join("zvo_ls_support_001.dat").is_file());
+            let log = fs::read_to_string(out.join("sampler_drift_gpu.dat")).unwrap();
+            assert!(log.contains("\nQ 0 64 0 "), "{log}");
+            assert!(log.ends_with(" 0 0 0 0 0 0\nB 0 0 0\n"), "{log}");
+            fs::remove_dir_all(out).unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "requires CUDA for first-step guided measurement"]
     fn lanczos_guide_cli_reports_only_after_strict_support_passes() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
@@ -384,9 +467,8 @@ mod tests {
             write_lanczos_failure(
                 &dir,
                 "test",
-                7,
-                "support\n",
-                Some("guide\n"),
+                Some((7, "support\n".into(), Some("guide\n".into()))),
+                None,
                 corrected,
                 mvmc_core::io::LANCZOS_ALPHA_FAILURE,
             )
@@ -688,6 +770,7 @@ mod tests {
                 .as_nanos()
         ));
         let mut result = PhysCalResult {
+            backflow_drift: None,
             sampler_drift: None,
             lanczos: None,
             energy: 1.5,

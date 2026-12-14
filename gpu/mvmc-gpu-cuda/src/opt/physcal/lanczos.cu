@@ -75,7 +75,7 @@ extern "C" __global__ void ls_guide_weights(double* stats, double* weights,
 // FSZ and BackFlow failures remove the entire sample before any observable is summed.
 extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double* total,
     double* rows, double* powers, int walkers, int window, int steps, int* error,
-    int check_rows, int inject, int complex_mode, int real_bf_fsz) {
+    int check_rows, int inject, int complex_mode, int real_bf_fsz, double* drift) {
   if (*error) return;
   double* stats=out+48;
   // Complex storage adds Im M02 for the bin and for each of its 16 blocks.
@@ -109,6 +109,7 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
           stats[pos]=window*walkers+w;
           stats[pos+1]=weights[w]==-1.;
         }
+        if (drift) ++drift[weights[w]==-1. ? 6 : 7];
         ++stats[1]; weights[w]=0.; continue;
       }
       if (real_bf_fsz) {

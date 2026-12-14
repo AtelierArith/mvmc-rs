@@ -595,9 +595,12 @@ impl State {
             IntervalSampler::prepare_for_rebuild(backend, geom, &host, capacity, model.complex)?;
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
-        resident.repair = model.repair;
+        // BackFlow only logs measurement drift, never sampler repair events.
+        if model.data.backflow.is_none() {
+            resident.repair = model.repair;
+        }
         resident.guide_scale = model.data.modpara.lanczos_guide_eps.sqrt();
-        if model.repair.enabled || model.repair.logging {
+        if resident.repair.enabled || resident.repair.logging {
             resident.delayed_updates = false;
             resident.history = Some(
                 with_raw_exec(backend, "mvmc.repair.allocate", |exec| {

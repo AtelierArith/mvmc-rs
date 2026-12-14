@@ -174,3 +174,36 @@ extern "C" __global__ void physcal_twist_guided(double* means, const int* occupa
     const int* indices, const double* phases, int slots, int walkers, int* error, const double* weights) {
   twist_sum(means,occupations,indices,phases,slots,walkers,error,weights);
 }
+
+// C SamplerRepairMeasure compares full log weights, including projection
+// before subtraction. One warp reduces only counts and a finite maximum.
+// Subsequent ls_weighted_rows accumulates the two B counters in slots 6:8.
+extern "C" __global__ void physcal_bf_drift(double* out, const double* sampled,
+    const double* projection, const rcx* pf, const int* status, const rcx* qp,
+    int walkers, int nq, int first, const int* error) {
+  if (*error) return;
+  double n=0., bad=0., maxd=0., gt6=0., gt3=0., gt1=0.;
+  for (size_t w=threadIdx.x; w<(size_t)walkers; w+=32) {
+    rcx ip=rc(0.,0.);
+    bool valid=true;
+    for (int q=0;q<nq;++q) {
+      valid &= status[w*nq+q]==0;
+      ip=rc_add(ip,rc_mul(qp[q],pf[w*nq+q]));
+    }
+    if (!valid) continue;
+    ++n;
+    const double saved=2.*(projection[w]+sampled[w]);
+    const double d=fabs(2.*(projection[w]+log(rc_abs(ip)))-saved);
+    if (!isfinite(d)) { ++bad; continue; }
+    maxd=fmax(maxd,d);
+    gt6+=d>1.e-6; gt3+=d>1.e-3; gt1+=d>1.;
+  }
+  for (int k=16;k;k>>=1) maxd=fmax(maxd,__shfl_down_sync(0xffffffff,maxd,k));
+  n=physcal_warp_sum(n); bad=physcal_warp_sum(bad);
+  gt6=physcal_warp_sum(gt6); gt3=physcal_warp_sum(gt3); gt1=physcal_warp_sum(gt1);
+  if (!threadIdx.x) {
+    if (first) for (int j=0;j<8;++j) out[j]=0.;
+    out[0]+=n; out[1]+=bad; out[2]=fmax(out[2],maxd);
+    out[3]+=gt6; out[4]+=gt3; out[5]+=gt1;
+  }
+}

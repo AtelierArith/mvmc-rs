@@ -157,8 +157,9 @@ fn resident_backflow_reweight_preserves_physcal_rng() {
         ..config()
     };
     with_runtime(0, |backend| {
-        let mut run = |reweight: bool| {
-            let model = model(&config, reweight);
+        let mut run = |reweight: bool, logging: bool| {
+            let mut model = model(&config, reweight);
+            model.repair.logging = logging;
             let operators = Operators::prepare(&model)?;
             let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
             state.initialize(backend)?;
@@ -174,7 +175,20 @@ fn resident_backflow_reweight_preserves_physcal_rng() {
                 ),
                 (0, 0, 1)
             );
+            let before = raw_exec_counters();
             let result = measurement.result(backend, &state)?;
+            let transfers = raw_exec_counters() - before;
+            // One status word and one combined output, including Q/B if requested.
+            assert_eq!(transfers.download_calls, 2);
+            assert!(result.sampler_drift.is_none());
+            assert_eq!(result.backflow_drift.is_some(), logging);
+            if let Some(drift) = result.backflow_drift {
+                assert_eq!(drift.samples, (result.nsamples * result.walkers) as u64);
+                assert_eq!(
+                    (drift.nonfinite, drift.gt1e6, drift.gt1e3, drift.gt1),
+                    (0, 0, 0, 0)
+                );
+            }
             let snapshot = state.resident.snapshot(backend)?;
             let next = with_raw_exec(backend, "reweight.next_tape", |exec| {
                 let mut tape = exec.alloc_bytes(16 * 4)?;
@@ -184,9 +198,13 @@ fn resident_backflow_reweight_preserves_physcal_rng() {
             .map_err(|e| e.to_string())?;
             Ok::<_, String>((result, snapshot.ele, next))
         };
-        let (old, old_configuration, old_rng) = run(false)?;
-        let (weighted, configuration, rng) = run(true)?;
-        let (repeat, repeat_configuration, repeat_rng) = run(true)?;
+        let (old, old_configuration, old_rng) = run(false, false)?;
+        let (logged, logged_configuration, logged_rng) = run(false, true)?;
+        let (weighted, configuration, rng) = run(true, false)?;
+        let (repeat, repeat_configuration, repeat_rng) = run(true, true)?;
+        assert_eq!(logged_configuration, old_configuration);
+        assert_eq!(logged_rng, old_rng);
+        assert!((logged.energy - old.energy).abs() < 1e-13);
         assert_eq!(configuration, old_configuration);
         assert_eq!(rng, old_rng);
         assert_eq!(configuration, repeat_configuration);
