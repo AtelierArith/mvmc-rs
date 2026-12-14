@@ -59,7 +59,7 @@ impl Canonical<'_> {
             return result;
         }
         let diag = calculate_hamiltonian_diagonal(&num, data);
-        self.row(x, false, |y, weight| {
+        visit_canonical_row(self.data, x, false, |y, weight| {
             for (z, v) in result[1..].iter_mut().zip(self.powers(y, order - 1)) {
                 z.add(v.multiply(weight));
             }
@@ -71,62 +71,11 @@ impl Canonical<'_> {
         result
     }
 
-    // Stream one physical row. The same fermion convention applies to H and H'.
-    fn row(&self, x: &[usize], prime: bool, mut apply: impl FnMut(&[usize], C)) -> usize {
-        let data = self.data;
-        let n = data.modpara.nsite as usize;
-        let mut terms = 0;
-        let mut visit = |ops: &[(usize, usize)], mut weight: C| {
-            let mut y = x.to_vec();
-            // Apply the adjoint string to the bra, counting each crossing.
-            for &(a, b) in ops {
-                let Ok(i) = y.binary_search(&a) else { return };
-                y.remove(i);
-                let Err(j) = y.binary_search(&b) else { return };
-                y.insert(j, b);
-                if (i + j) % 2 != 0 {
-                    weight = -weight;
-                }
-            }
-            if weight != C::ZERO {
-                terms += 1;
-                apply(&y, weight);
-            }
-        };
-        let (transfer, inter) = if prime {
-            (&data.ls_transfer_terms, &data.ls_inter_all_terms)
-        } else {
-            (&data.transfer_terms, &data.inter_all_terms)
-        };
-        for t in transfer {
-            let off = n * spin_code(t.spin1) as usize;
-            visit(
-                &[(off + t.site1 as usize, off + t.site2 as usize)],
-                -t.value,
-            );
-        }
-
-        let site = |i: i64, s: i64| i as usize + n * s as usize;
-        for t in inter {
-            visit(
-                &[
-                    (site(t.site0, t.spin0), site(t.site1, t.spin1)),
-                    (site(t.site2, t.spin2), site(t.site3, t.spin3)),
-                ],
-                t.value,
-            );
-        }
-        for t in &data.exchange_terms {
-            let (i, j) = (t.site1 as usize, t.site2 as usize);
-            for (a, b) in [(i, j), (j, i)] {
-                visit(&[(a, b), (b + n, a + n)], C::from(t.value));
-            }
-        }
-        terms
-    }
     fn basis(&self, x: &[usize]) -> [Amplitude; 2] {
         let mut q = [self.powers(x, 0)[0], Amplitude::ZERO];
-        self.row(x, true, |y, w| q[1].add(self.powers(y, 0)[0].multiply(w)));
+        visit_canonical_row(self.data, x, true, |y, w| {
+            q[1].add(self.powers(y, 0)[0].multiply(w))
+        });
         q
     }
 }
@@ -189,11 +138,71 @@ impl Model for Canonical<'_> {
             return (v[1..].to_vec(), 0);
         }
         let mut h = vec![Amplitude::ZERO; 2];
-        let count = self.row(x, false, |y, w| {
+        let count = visit_canonical_row(self.data, x, false, |y, w| {
             for (a, b) in h.iter_mut().zip(self.basis(y)) {
                 a.add(b.multiply(w));
             }
         });
         (h, 2 * count)
     }
+}
+
+/// Visit nonzero canonical row terms of H or H′ in C order, excluding
+/// the separate diagonal potential. Occupied spin sites must be sorted.
+/// The return value counts terms before combining identical endpoints.
+pub fn visit_canonical_row(
+    data: &ExpertModeData,
+    x: &[usize],
+    prime: bool,
+    mut apply: impl FnMut(&[usize], C),
+) -> usize {
+    let n = data.modpara.nsite as usize;
+    let mut terms = 0;
+    let mut visit = |ops: &[(usize, usize)], mut weight: C| {
+        let mut y = x.to_vec();
+        // Apply the adjoint string to the bra, counting each crossing.
+        for &(a, b) in ops {
+            let Ok(i) = y.binary_search(&a) else { return };
+            y.remove(i);
+            let Err(j) = y.binary_search(&b) else { return };
+            y.insert(j, b);
+            if (i + j) % 2 != 0 {
+                weight = -weight;
+            }
+        }
+        if weight != C::ZERO {
+            terms += 1;
+            apply(&y, weight);
+        }
+    };
+    let (transfer, inter) = if prime {
+        (&data.ls_transfer_terms, &data.ls_inter_all_terms)
+    } else {
+        (&data.transfer_terms, &data.inter_all_terms)
+    };
+    for t in transfer {
+        let off = n * spin_code(t.spin1) as usize;
+        visit(
+            &[(off + t.site1 as usize, off + t.site2 as usize)],
+            -t.value,
+        );
+    }
+
+    let site = |i: i64, s: i64| i as usize + n * s as usize;
+    for t in inter {
+        visit(
+            &[
+                (site(t.site0, t.spin0), site(t.site1, t.spin1)),
+                (site(t.site2, t.spin2), site(t.site3, t.spin3)),
+            ],
+            t.value,
+        );
+    }
+    for t in &data.exchange_terms {
+        let (i, j) = (t.site1 as usize, t.site2 as usize);
+        for (a, b) in [(i, j), (j, i)] {
+            visit(&[(a, b), (b + n, a + n)], C::from(t.value));
+        }
+    }
+    terms
 }

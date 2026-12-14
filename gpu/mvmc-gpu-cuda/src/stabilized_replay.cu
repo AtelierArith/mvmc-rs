@@ -1,10 +1,5 @@
 // Test evaluator only. The four-site C run visits all 36 configurations.
 // Supplying its log densities isolates stream and decision parity.
-__device__ int mask4(const int* occ) {
-  int word = 0;
-  for (int k=0; k<8; ++k) word |= occ[k] << k;
-  return word;
-}
 
 extern "C" __global__ void replay_stabilized(const double* weights, unsigned long long* trace) {
   using Word = StabilizedRng::Word;

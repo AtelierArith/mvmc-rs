@@ -9,6 +9,7 @@ use super::OptConfig;
 
 pub(super) struct Model {
     pub data: ExpertModeData,
+    pub repair: mvmc_core::sampling::repair::RepairSettings,
     pub seed: u64,
     pub ns: usize,
     pub ne: usize,
@@ -207,6 +208,7 @@ impl Model {
         Self::prepare_input(ExpertInput::parse_namelist(path)?, config, false, None)
     }
 
+    #[cfg(test)]
     pub fn prepare_physcal(
         path: &Path,
         config: &OptConfig,
@@ -912,7 +914,7 @@ impl Model {
             sa.clear();
             sb.clear();
         }
-        if !derivatives && data.modpara.lanczos_mode != 0 {
+        let repair = if !derivatives && data.modpara.lanczos_mode != 0 {
             use mvmc_core::sampling::repair::{
                 parse_repair_switch, RepairPath, RepairSettings, MVMC_SAMPLER_DRIFT_LOG,
                 MVMC_SAMPLER_REPAIR,
@@ -940,18 +942,18 @@ impl Model {
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())
             };
-            let settings = RepairSettings::resolve(
+            RepairSettings::resolve(
                 RepairPath::physcal(&data, false).supported(),
                 switch(MVMC_SAMPLER_REPAIR)?,
                 switch(MVMC_SAMPLER_DRIFT_LOG)?,
             )
-            .map_err(|e| e.to_string())?;
-            if settings.enabled || settings.logging {
-                return Err("resident GPU Lanczos does not yet support sampler repair or drift logging; use MVMC_SAMPLER_REPAIR=0 and MVMC_SAMPLER_DRIFT_LOG=0".into());
-            }
-        }
+            .map_err(|e| e.to_string())?
+        } else {
+            mvmc_core::sampling::repair::RepairSettings::OFF
+        };
         Ok(Self {
             data,
+            repair,
             seed,
             ns,
             ne,

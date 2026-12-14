@@ -269,11 +269,33 @@ pub(crate) fn replay(
     walkers: usize,
     steps: usize,
 ) -> (Vec<i32>, Vec<i32>, f64) {
+    assert!(model.n2 + model.n4 > 0);
+    replay_with(cpu, model, initial, tape, walkers, steps, |cpu, e| {
+        cpu.factor(&e.iter().map(|&r| r as i64).collect::<Vec<_>>())
+    })
+}
+
+pub(crate) fn replay_with(
+    cpu: &mut Cpu,
+    model: &Model,
+    initial: &[i32],
+    tape: &[u32],
+    walkers: usize,
+    steps: usize,
+    overlap: impl Fn(&mut Cpu, &[i32]) -> f64,
+) -> (Vec<i32>, Vec<i32>, f64) {
     let (ns, ne) = (model.ns, model.ne);
     let n = 2 * ne;
     let mut cfg = initial.to_vec();
     let mut accepted = vec![0i32; walkers];
     let mut margin = f64::INFINITY;
+    let ip_log = |ip: f64| {
+        if model.repair.enabled {
+            ip.abs().ln()
+        } else {
+            (ip.abs() + 1e-100).ln()
+        }
+    };
     let mut dh_moves = 0;
     let dh = model.ng + model.nj;
     let scale = 4294967296.0;
@@ -281,8 +303,8 @@ pub(crate) fn replay(
         let e = &mut cfg[w * n..(w + 1) * n];
         let (_, _, mut num) = arrays(e, ns, ne);
         let mut counts = cpu.counts(&num);
-        let ip = cpu.factor(&e.iter().map(|&r| r as i64).collect::<Vec<_>>());
-        let mut log_old = (ip.abs() + 1e-100).ln();
+        let ip = overlap(cpu, e);
+        let mut log_old = ip_log(ip);
         for step in 0..steps {
             let t = &tape[5 * (w + walkers * step)..][..5];
             let mi = (t[0] % ne as u32) as usize;
@@ -341,14 +363,24 @@ pub(crate) fn replay(
             }
             dh_moves += usize::from(proposed[dh..] != counts[dh..]);
             let proj = log_proj_ratio(&proposed, &counts, &cpu.data);
-            let ip_new = cpu.factor(&e.iter().map(|&r| r as i64).collect::<Vec<_>>());
-            let log_new = (ip_new.abs() + 1e-100).ln();
+            let ip_new = overlap(cpu, e);
+            let log_new = ip_log(ip_new);
             let ratio = 2.0 * (proj + log_new - log_old);
             let u = (t[4] as f64 / scale).ln();
             if u.is_finite() {
                 margin = margin.min((u - ratio).abs());
             }
-            if ip_new.is_finite() && ip_new != 0.0 && u < ratio {
+            let accept = if model.repair.enabled {
+                mvmc_core::sampling::repair::repair_log_accept(
+                    log_old,
+                    log_new,
+                    proj,
+                    t[4] as f64 / scale,
+                )
+            } else {
+                ip_new.is_finite() && ip_new != 0.0 && u < ratio
+            };
+            if accept {
                 accepted[w] += 1;
                 log_old = log_new;
                 counts = proposed;
@@ -358,7 +390,9 @@ pub(crate) fn replay(
             }
         }
     }
-    assert!(dh_moves > 0, "no proposal changed a DH counter");
+    if model.n2 + model.n4 != 0 {
+        assert!(dh_moves > 0, "no proposal changed a DH counter");
+    }
     (cfg, accepted, margin)
 }
 

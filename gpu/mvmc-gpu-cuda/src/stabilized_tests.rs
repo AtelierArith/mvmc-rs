@@ -1,4 +1,6 @@
 //! Independent C 1.5.0 canonical pilot, coefficient and final streams.
+use super::stabilized::{Diagnostics, FourSiteLanczos, FourSiteReport};
+use num_complex::Complex64 as C;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
@@ -95,34 +97,23 @@ fn stabilized_canonical_chains_replay_c() {
     }
 }
 
-const MEASUREMENT: &str = concat!(
-    include_str!("pfaffian_panel.cuh"),
-    "\n",
-    include_str!("resident_complex.cuh"),
-    "\n",
-    include_str!("stabilized_chain.cuh"),
-    "\n",
-    include_str!("stabilized_replay.cu"),
-    "\n",
-    include_str!("stabilized_moments.cuh"),
-    "\n",
-    include_str!("stabilized_measure.cu")
-);
-
 struct Case {
     name: &'static str,
     d: usize,
-    input: Vec<f64>,
-    expected: Vec<f64>,
+    expected_powers: Vec<f64>,
+    scales: Vec<f64>,
+    coeff: Vec<f64>,
+    report: Vec<f64>,
+    moments: Vec<f64>,
     trace: Vec<u64>,
 }
 
 impl Case {
     fn new(name: &'static str, d: usize, moments: &str, report: &str, state: &str) -> Self {
         assert!((2..=3).contains(&d));
-        // Three complex coefficient slots, then four (phase, log_abs)
-        // triples per configuration. Poison unused states and powers.
-        let mut input = vec![f64::NAN; 6 + 256 * 12];
+        // Four (phase, log_abs) triples per configuration.
+        // Poison unused states and powers.
+        let mut expected_powers = vec![f64::NAN; 256 * 12];
         let mut rows = moments.lines();
         for key in 0usize..256 {
             if ((key & 15).count_ones(), (key >> 4).count_ones()) != (2, 2) {
@@ -131,8 +122,8 @@ impl Case {
             let mut fields = rows.next().unwrap().split_whitespace();
             assert_eq!(fields.next(), Some("amplitude"));
             assert_eq!(fields.next().unwrap().parse::<usize>().unwrap(), key);
-            let start = 6 + 12 * key;
-            for x in &mut input[start..start + 3 * (d + 1)] {
+            let start = 12 * key;
+            for x in &mut expected_powers[start..start + 3 * (d + 1)] {
                 *x = fields.next().unwrap().parse().unwrap();
             }
             assert!(fields.next().is_none());
@@ -144,10 +135,10 @@ impl Case {
                 .map(|x| x.parse::<f64>().unwrap())
                 .collect::<Vec<_>>()
         };
-        let mut expected = read("scales");
-        assert_eq!(expected.len(), d + 1);
-        expected.resize(4, 0.);
-        input[..2 * d].copy_from_slice(&read("coeff"));
+        let scales = read("scales");
+        assert_eq!(scales.len(), d + 1);
+        let coeff = read("coeff");
+        assert_eq!(coeff.len(), 2 * d);
         let summary = report
             .lines()
             .find(|s| !s.starts_with('#'))
@@ -155,11 +146,12 @@ impl Case {
             .split_whitespace()
             .map(|x| x.parse::<f64>().unwrap())
             .collect::<Vec<_>>();
-        expected.extend([summary[0], summary[4], summary[2], summary[5]]);
+        assert_eq!(summary.len(), 11);
+        let mut packed = Vec::new();
         for _ in 0..d * (d + 1) / 2 {
             let entry = read("moment");
             assert_eq!(entry.len(), 8);
-            expected.extend(entry);
+            packed.extend(entry);
         }
         assert!(rows.next().is_none());
         let trace = state
@@ -170,14 +162,17 @@ impl Case {
         Self {
             name,
             d,
-            input,
-            expected,
+            expected_powers,
+            scales,
+            coeff,
+            report: summary,
+            moments: packed,
             trace,
         }
     }
 }
 
-fn cases() -> [Case; 5] {
+fn cases() -> [Case; 6] {
     macro_rules! case {
         ($name:literal, $d:literal, $dir:literal, $state:literal) => {
             Case::new(
@@ -208,6 +203,7 @@ fn cases() -> [Case; 5] {
         case!("real2", 3, "809", "state.txt"),
         case!("complex1", 2, "809", "complex1.state"),
         case!("complex2", 3, "809", "complex2.state"),
+        case!("projected2", 3, "809", "projected2.state"),
         case!("projection-high", 3, "range_817", "projection-high.state"),
         case!("projection-low", 3, "range_817", "projection-low.state"),
     ]
@@ -215,9 +211,9 @@ fn cases() -> [Case; 5] {
 
 #[test]
 fn c_power_tables_cover_both_exponent_tails() {
-    let [_, _, _, high, low] = cases();
+    let [_, _, _, _, high, low] = cases();
     let logs = |c: &Case| {
-        c.input[6..]
+        c.expected_powers
             .as_chunks::<12>()
             .0
             .iter()
@@ -228,80 +224,173 @@ fn c_power_tables_cover_both_exponent_tails() {
     assert!(logs(&low).iter().any(|&x| x < f64::from_bits(1).ln()));
 }
 
+fn check_numeric(label: &str, actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len());
+    let mut delta = 0f64;
+    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        // C 1.5 stabilized fixture policy. Moment entries sum 256
+        // rounded complex products with logs up to +/-834.
+        delta = delta.max((a - b).abs());
+        assert!(
+            (a - b).abs() <= 2e-12 + 2e-13 * b.abs(),
+            "{label} entry {i}: {a} vs {b}"
+        );
+    }
+    println!("{label} maximum absolute error {delta:.3e}");
+}
+
+impl Case {
+    fn check_fit(&self, report: &FourSiteReport, diag: &Diagnostics) {
+        let fit = &report.fit;
+        let matrices = &diag.matrices;
+        let d = self.d;
+        let mut sums = vec![C::ZERO; 3 * d * d];
+        for block in matrices.chunks_exact(sums.len()) {
+            for (s, &x) in sums.iter_mut().zip(block) {
+                *s += x;
+            }
+        }
+        // Compare all four C packed quantities, including both directions
+        // of the raw Hamiltonian before symmetrization in the shared fit.
+        let mut packed = Vec::new();
+        for i in 0..d {
+            for j in i..d {
+                let ij = i + d * j;
+                for z in [
+                    sums[ij],
+                    sums[d * d + ij],
+                    sums[d * d + j + d * i],
+                    sums[2 * d * d + ij],
+                ] {
+                    packed.extend([z.re, z.im]);
+                }
+            }
+        }
+        check_numeric("moments", &packed, &self.moments);
+        check_numeric("pilot", &diag.scales, &self.scales);
+        let coeff = fit
+            .coeff
+            .iter()
+            .flat_map(|z| [z.re, z.im])
+            .collect::<Vec<_>>();
+        check_numeric("fit", &coeff, &self.coeff);
+        let stats = &report.statistics;
+        let ess = report.effective_samples;
+        let tau = report.tau_int;
+        let values = [
+            stats.energy.re,
+            stats.energy_se,
+            stats.variance.re,
+            stats.variance_se,
+            stats.energy.im,
+            stats.variance.im,
+            tau,
+            ess,
+            fit.rank as f64,
+            fit.condition,
+            fit.residual,
+        ];
+        check_numeric("energy and variance", &values[..6], &self.report[..6]);
+        check_numeric(
+            "sampling and GEVP diagnostics",
+            &values[6..],
+            &self.report[6..],
+        );
+        assert_eq!(fit.rank as f64, self.report[8]);
+        assert!(fit.residual < 1e-12);
+    }
+}
+
+fn load(case: &Case) -> mvmc_core::ExpertModeData {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lanczos2_809")
+        .join(if case.name.starts_with("complex") {
+            "complex"
+        } else if case.name == "projected2" {
+            "projected"
+        } else {
+            "real"
+        });
+    let mut data = mvmc_core::prepare_phys_cal_from_namelist(
+        base.join("namelist.def"),
+        base.join("zqp_opt.dat"),
+        "cmp",
+        None,
+    )
+    .unwrap()
+    .data;
+    data.modpara.lanczos_step = case.d as i64 - 1;
+    data.modpara.lanczos_estimator_mode = 1;
+    if case.name.starts_with("projection-") {
+        data.gutzwiller_terms[0].value = C::from(if case.name == "projection-high" {
+            400.
+        } else {
+            -400.
+        });
+    }
+    data
+}
+
 #[test]
-#[ignore = "CUDA, scaled canonical Power-Lanczos moments and final chain"]
+fn validates_four_site_input() {
+    let mut data = load(&cases()[0]);
+    FourSiteLanczos::prepare(data.clone()).unwrap();
+    data.modpara.grand_canonical = true;
+    assert!(FourSiteLanczos::prepare(data.clone()).is_err());
+    data.modpara.grand_canonical = false;
+    data.modpara.nvmc_sample = 257;
+    assert!(FourSiteLanczos::prepare(data).is_err());
+}
+#[test]
+#[ignore = "CUDA, scaled canonical Power-Lanczos fit and final chain"]
 fn stabilized_moments_match_c() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for case in cases() {
-        let overall = std::time::Instant::now();
-        let initial_traffic = raw_exec_counters();
-        let (input, trace, output) = with_raw_exec(&mut engine, "stabilized.prepare", |exec| {
-            let input = exec.alloc_f64(case.input.len())?;
-            // SAFETY: the exact input length is allocated above.
-            unsafe {
-                exec.upload(exec.ptr(&input)?, &case.input)?;
-            }
-            super::load_module(exec, MEASUREMENT, &["measure_stabilized"])?;
-            Ok((
-                input,
-                exec.alloc_bytes(3 * SAMPLES * 8)?,
-                exec.alloc_f64(case.expected.len())?,
-            ))
-        })
-        .unwrap();
-        for pass in 0..2 {
-            let before = raw_exec_counters();
-            let start = std::time::Instant::now();
-            with_raw_exec(&mut engine, "stabilized.measure", |exec| {
-                let module = super::load_module(exec, MEASUREMENT, &["measure_stabilized"])?;
-                // SAFETY: one lane per occupation key. The driver writes 512
-                // triples, four scales, two complex results and four complex
-                // entries per packed pair. Case::new checks each length.
-                unsafe {
-                    exec.launch(
-                        module.function("measure_stabilized")?,
-                        (1, 1, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::I(case.d as i32),
-                            Arg::P(exec.ptr(&input)?),
-                            Arg::P(exec.ptr(&trace)?),
-                            Arg::P(exec.ptr(&output)?),
-                        ],
-                    )
-                }
-            })
-            .unwrap();
-            let traffic = raw_exec_counters() - before;
-            println!("{} {:?}, {traffic:?}", case.name, start.elapsed());
-            assert_eq!(
-                (
-                    traffic.upload_calls,
-                    traffic.download_calls,
-                    traffic.synchronizations
-                ),
-                (0, 0, 1)
-            );
-            let mut actual_trace = vec![0u64; case.trace.len()];
-            let mut actual = vec![0f64; case.expected.len()];
-            with_raw_exec(&mut engine, "stabilized.results", |exec| {
-                // SAFETY: exact sizes allocated in stabilized.prepare.
-                unsafe {
-                    exec.download(&mut actual_trace, exec.ptr(&trace)?)?;
-                    exec.download(&mut actual, exec.ptr(&output)?)
-                }
-            })
-            .unwrap();
-            if pass == 0 {
-                println!(
-                    "{} with preparation and retrieval {:?}, {:?}",
-                    case.name,
-                    overall.elapsed(),
-                    raw_exec_counters() - initial_traffic
+        let data = load(&case);
+        let projection = data.gutzwiller_terms[0].value.re;
+        let model = FourSiteLanczos::prepare(data).unwrap();
+        let mut diag = Diagnostics::default();
+        for _ in 0..2 {
+            let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+            for k in 0..=case.d {
+                let logs = case
+                    .expected_powers
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|x| x[k * 3 + 2]);
+                let max = logs.fold(f64::NEG_INFINITY, f64::max);
+                // Scale out the on-site exponent for the base Pfaffian.
+                // H can connect states with different projections, so
+                // scale each later vector by its largest C component.
+                let scaled = |table: &[f64]| {
+                    table
+                        .as_chunks::<12>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .filter(|(key, _)| {
+                            (key & 15).count_ones() == 2 && (key >> 4).count_ones() == 2
+                        })
+                        .flat_map(|(key, row)| {
+                            let scale = if k == 0 {
+                                projection * (key & (key >> 4)).count_ones() as f64
+                            } else {
+                                max
+                            };
+                            let mag = (row[3 * k + 2] - scale).exp();
+                            [row[3 * k] * mag, row[3 * k + 1] * mag]
+                        })
+                        .collect::<Vec<_>>()
+                };
+                check_numeric(
+                    &format!("{} power {k}", case.name),
+                    &scaled(&diag.powers),
+                    &scaled(&case.expected_powers),
                 );
             }
-            for (i, (a, b)) in actual_trace
+            for (i, (a, b)) in diag
+                .trace
                 .as_chunks::<3>()
                 .0
                 .iter()
@@ -310,28 +399,164 @@ fn stabilized_moments_match_c() {
             {
                 assert_eq!(a, b, "{} sample {i}", case.name);
             }
-            let mut delta = [0f64; 3];
-            for (i, (&a, &b)) in actual.iter().zip(&case.expected).enumerate() {
-                let group = if i < 4 {
-                    0
-                } else if i < 8 {
-                    1
-                } else {
-                    2
-                };
-                delta[group] = delta[group].max((a - b).abs());
-                // C 1.5 stabilized fixture policy. Moment entries sum 256
-                // rounded complex products with logs up to +/-834.
-                assert!(
-                    (a - b).abs() <= 2e-12 + 2e-13 * b.abs(),
-                    "{} entry {i}: {a} vs {b}",
-                    case.name
-                );
+            case.check_fit(&report, &diag);
+        }
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        let report = model.run(&mut engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        println!("{} {:?}, {traffic:?}", case.name, start.elapsed());
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (2, 2, 4)
+        );
+        assert_eq!(
+            traffic.download_bytes,
+            (16 * diag.matrices.len() + 37 * 8) as u64
+        );
+        case.check_fit(&report, &diag);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_variable_sampling_matches_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (count, warm, interval, blocks, source) in [
+        (
+            45,
+            0,
+            3,
+            15,
+            include_str!("../../../tests/fixtures/stabilized_809/sampling45.dat"),
+        ),
+        (
+            480,
+            100,
+            2,
+            16,
+            include_str!("../../../tests/fixtures/stabilized_809/sampling480.dat"),
+        ),
+    ] {
+        let mut data = load(&cases()[0]);
+        data.modpara.nvmc_sample = count;
+        data.modpara.nvmc_warmup = warm;
+        data.modpara.nvmc_interval = interval;
+        let model = FourSiteLanczos::prepare(data).unwrap();
+        let mut diag = Diagnostics::default();
+        let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+        assert_eq!((report.samples, report.blocks), (count as usize, blocks));
+        assert_eq!(diag.trace.len(), 6 * report.samples);
+        let s = report.statistics;
+        let values = [
+            s.energy.re,
+            s.energy_se,
+            s.variance.re,
+            s.variance_se,
+            s.energy.im,
+            s.variance.im,
+            report.tau_int,
+            report.effective_samples,
+            report.fit.rank as f64,
+            report.fit.condition,
+            report.fit.residual,
+        ];
+        let expected: Vec<f64> = source
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        check_numeric("C variable schedule", &values, &expected);
+        assert_eq!(report.fit.rank, expected[8] as usize);
+        eprintln!(
+            "{count} samples maximum absolute error {}",
+            values
+                .iter()
+                .zip(expected)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f64, f64::max)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_independent_operators_match_c() {
+    use std::{fs, path::Path};
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let input = fixtures.join("lanczos2_809/real");
+    let oracle = fixtures.join("stabilized_809");
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (kind, operator) in [("LsTrans", "trans.def"), ("LsInterAll", "interall.def")] {
+        let dir =
+            std::env::temp_dir().join(format!("cuda-independent-{kind}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for entry in fs::read_dir(&input).unwrap() {
+            let from = entry.unwrap();
+            if from.path().is_file() {
+                fs::copy(from.path(), dir.join(from.file_name())).unwrap();
             }
-            println!(
-                "{} max absolute errors (scales, energy/variance, moments) {delta:?}",
-                case.name
+        }
+        fs::copy(oracle.join("interall.def"), dir.join("interall.def")).unwrap();
+        let params = dir.join("modpara.def");
+        let controls = fs::read_to_string(&params).unwrap().replace(
+            "NLanczosStep    2",
+            "NLanczosStep 1\nNLanczosEstimatorMode 1",
+        );
+        fs::write(params, controls).unwrap();
+        let list = dir.join("namelist.def");
+        let physical = fs::read_to_string(&list)
+            .unwrap()
+            .replace("CoulombIntra  coulombintra.def", "InterAll interall.def");
+        fs::write(&list, format!("{physical}{kind} {operator}\n")).unwrap();
+        let model = FourSiteLanczos::from_namelist(list, dir.join("zqp_opt.dat")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let expected: Vec<f64> = fs::read_to_string(oracle.join(format!("{kind}.dat")))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let before = raw_exec_counters();
+            let report = model.run(&mut engine).unwrap();
+            let traffic = raw_exec_counters() - before;
+            eprintln!("{kind} {:?} {traffic:?}", start.elapsed());
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (2, 2, 4)
             );
+            let s = report.statistics;
+            let values = [
+                s.energy.re,
+                s.energy_se,
+                s.variance.re,
+                s.variance_se,
+                s.energy.im,
+                s.variance.im,
+                report.tau_int,
+                report.effective_samples,
+                report.fit.rank as f64,
+                report.fit.condition,
+                report.fit.residual,
+            ];
+            check_numeric(kind, &values, &expected[..11]);
+            assert!(report.fit.residual < 1e-12);
+            assert_eq!(report.fit.rank, expected[8] as usize);
+            assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
         }
     }
 }

@@ -685,9 +685,34 @@ pub fn run_gc_physcal(
     output: &Path,
     sampling: GcSampling,
 ) -> std::result::Result<(), String> {
-    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(namelist, false)
-        .map_err(|e| e.to_string())?;
-    let plan = Plan::new(&data, sampling)?;
+    let input = mvmc_core::ExpertInput::parse_namelist(namelist)?;
+    let plan = Plan::new(input.data(), sampling)?;
+    execute_physcal(backend, input, initial, output, sampling, plan)
+}
+
+/// Validate an already parsed Expert input before opening the resident CUDA engine.
+pub fn run_gc_physcal_input(
+    input: mvmc_core::ExpertInput,
+    initial: &Path,
+    output: &Path,
+    sampling: GcSampling,
+    device: usize,
+) -> std::result::Result<(), String> {
+    let plan = Plan::new(input.data(), sampling)?;
+    crate::opt::with_runtime(device, |backend| {
+        execute_physcal(backend, input, initial, output, sampling, plan)
+    })
+}
+
+fn execute_physcal(
+    backend: &mut CudaEngine,
+    input: mvmc_core::ExpertInput,
+    initial: &Path,
+    output: &Path,
+    sampling: GcSampling,
+    plan: Plan,
+) -> std::result::Result<(), String> {
+    let (mut data, _) = input.into_parts();
     let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
     let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
     let v = with_kernel_exec(backend, "gc.physcal", |exec| {

@@ -233,10 +233,11 @@ __device__ int resident_publish_inverse(double* inv, const double* Y, int n) {
 // all-valid path reads. Returns whether every plane is valid.
 __device__ int resident_refactor_walker(double* inv, double* pf, int* valid, const int* rs,
                                         const double* slater, int n, int nqp, int n2,
-                                        double* fac, double* work, double* vec) {
+                                        double* fac, double* work, double* vec, const double* mask = nullptr) {
   __shared__ int s_all;
   if (threadIdx.x == 0) s_all = 1;
   for (int q = 0; q < nqp; ++q) {
+    if (mask && !mask[q]) continue;
     resident_gather(fac, rs, n, -1, -1, slater, q, n2);
     const double p = resident_block_pfaffian(fac, n, vec, vec + n);
     int ok = isfinite(p) && p != 0.0;

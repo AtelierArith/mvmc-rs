@@ -125,6 +125,9 @@ impl GreenWindow {
 /// complex observables for complex normal orbitals (#678).
 #[derive(Debug)]
 pub struct PhysCalResult {
+    /// Refresh accepts, components, reference/step/minimum triggers, invalid
+    /// proposals, successful direct recoveries and rollbacks, including warmup.
+    pub sampler_drift: Option<[u64; 8]>,
     pub lanczos: Option<FirstStep>,
     pub energy: f64,
     pub green_one: Vec<f64>,
@@ -157,12 +160,16 @@ pub fn run_gpu_phys_cal_from_namelist(
     path: impl AsRef<Path>,
     config: PhysCalConfig,
 ) -> Result<PhysCalResult, String> {
-    run_gpu_phys_cal_with_support(path, config, |_, _| Ok(()))
+    run_gpu_phys_cal_with_support(
+        mvmc_core::ExpertInput::parse_namelist(path)?,
+        config,
+        |_, _| Ok(()),
+    )
 }
 
 /// Report support diagnostics before enforcing strict mode or solving for alpha.
 pub fn run_gpu_phys_cal_with_support(
-    path: impl AsRef<Path>,
+    input: mvmc_core::ExpertInput,
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
@@ -175,7 +182,7 @@ pub fn run_gpu_phys_cal_with_support(
         initial_def: config.initial_def,
         nsteps: 1,
     };
-    let model = Model::prepare_physcal(path.as_ref(), &sampling, config.opt_para.as_deref())?;
+    let model = Model::prepare_input(input, &sampling, true, config.opt_para.as_deref())?;
     sampling.nsteps = config.nsamples.map(Ok).unwrap_or_else(|| {
         usize::try_from(model.data.modpara.n_data_qty_smp)
             .map_err(|_| "negative PhysCal window count".to_string())
@@ -590,7 +597,18 @@ impl Measurement {
                         .collect()
                 }
             });
+            let mut drift = [0u64; 8];
+            if state.model.repair.logging {
+                // SAFETY: the first 64 bytes contain the eight bin counters.
+                unsafe {
+                    exec.download(
+                        &mut drift,
+                        exec.ptr(state.resident.history.as_ref().unwrap())?,
+                    )?;
+                }
+            }
             Ok(PhysCalResult {
+                sampler_drift: state.model.repair.logging.then_some(drift),
                 lanczos: None,
                 energy: means[0],
                 energy_imag: if lanes == 2 { means[1] } else { 0. },
