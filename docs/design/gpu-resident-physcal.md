@@ -132,7 +132,7 @@ Path 6 requires normal orbitals. These paths require `NLanczosMode=0` and `NSpli
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
 operators whose individual pairs conserve spin, `NExUpdatePath` 0, 1 or 2 with optional local spins
 (#660, see [GPU-resident Opt](gpu-resident-opt.md)), optional DH2/DH4 factors (#665), optional real RBM factors (#667), optional real OptTrans weights (#674, fixed at their input values),
-`NSplitSize=1`, and no Lanczos. Complex normal orbitals (#678) follow C's
+`NSplitSize=1`. For the restricted first step see [Hubbard Lanczos](gpu-hubbard-lanczos.md). Complex normal orbitals (#678) follow C's
 complex path with Gutzwiller/Jastrow projections, complex QP weights and
 coefficients and exchanges; `PhysCalResult` then reports the imaginary parts
 in its `*_imag` fields (zeros for real inputs), and TwoBodyGEx is C's
@@ -165,3 +165,19 @@ for numerical bounds, exact RNG/discrete checks and optional regeneration.
 Transfer counters cover explicit raw-execution operations; they do not count
 every operation inside native CUDA libraries. The benchmark report records the
 full warmed API boundary, which includes Rust's internal state teardown.
+
+## Stabilized Power-Lanczos
+
+Run `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR` with
+`NVMCCalMode=1`, `NLanczosMode=1` and `NLanczosEstimatorMode=1`.
+The CLI routes this input to the canonical
+[FourSiteLanczos driver](../../gpu/mvmc-gpu-cuda/src/stabilized.rs).
+It writes only `<CDataFileHead>_pl_out_NNN.dat` using the shared CPU
+formatter. The index is NDataIdxStart. Green windows are unavailable.
+
+The driver accepts one bin, one chain, two electrons per spin on four
+sites, real or complex normal orbitals, one spin plane and one to four
+positive translations. Orders one and two use the physical Hamiltonian.
+An independent operator requires order one. The chains use C's
+domain-separated generators. See [tested inputs, sampling controls and
+timings](../../tests/fixtures/stabilized_809/MOMENTS.md) for details.

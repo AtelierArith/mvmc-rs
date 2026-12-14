@@ -485,6 +485,73 @@ where
         block_m12[block] += sample_value(sample, M12);
         valid_index += 1;
     }
+    finish_support(
+        d,
+        sum_weight,
+        sum_weight_squared,
+        [total_m02, total_m11, total_m03, total_m12],
+        &block_weight,
+        [&block_m02, &block_m11, &block_m03, &block_m12],
+    )
+}
+
+/// Analyze ordered first-step sums reduced on a device. Each valid real
+/// sample has unit weight. Blocks follow the same ordinal partition as
+/// [`analyze_support`]. Each pair is the sum of H² and of the squared local energy.
+pub fn analyze_unit_support_blocks(
+    samples: usize,
+    totals: [f64; 2],
+    blocks: &[[f64; 2]],
+) -> SupportDiagnostic {
+    let mut d = SupportDiagnostic::cleared(false);
+    if samples == 0 || !totals.iter().all(|x| x.is_finite()) {
+        return d;
+    }
+    d.sample_count = samples;
+    if samples < SUPPORT_MIN_SAMPLES {
+        d.status = SupportStatus::Inconclusive;
+        return d;
+    }
+    let count = (samples / 8).min(SUPPORT_MAX_BLOCKS);
+    if blocks.len() != count {
+        return d;
+    }
+    d.block_count = count;
+    let zero = [Complex64::ZERO; SUPPORT_MAX_BLOCKS];
+    let mut m02 = zero;
+    let mut m11 = zero;
+    let mut weights = [0.; SUPPORT_MAX_BLOCKS];
+    let start = |b: usize| (b as u128 * samples as u128).div_ceil(count as u128);
+    for (b, &[x, y]) in blocks.iter().enumerate() {
+        weights[b] = (start(b + 1) - start(b)) as f64;
+        m02[b] = x.into();
+        m11[b] = y.into();
+    }
+    finish_support(
+        d,
+        samples as f64,
+        samples as f64,
+        [
+            totals[0].into(),
+            totals[1].into(),
+            Complex64::ZERO,
+            Complex64::ZERO,
+        ],
+        &weights,
+        [&m02, &m11, &zero, &zero],
+    )
+}
+
+fn finish_support(
+    mut d: SupportDiagnostic,
+    sum_weight: f64,
+    sum_weight_squared: f64,
+    [total_m02, total_m11, total_m03, total_m12]: [Complex64; 4],
+    block_weight: &[f64; SUPPORT_MAX_BLOCKS],
+    [block_m02, block_m11, block_m03, block_m12]: [&[Complex64; SUPPORT_MAX_BLOCKS]; 4],
+) -> SupportDiagnostic {
+    let block_count = d.block_count;
+    let zero = Complex64::ZERO;
     if !sum_weight.is_finite()
         || !sum_weight_squared.is_finite()
         || not_positive(sum_weight)
