@@ -77,3 +77,8 @@ struct StabilizedSector {
     return true;
   }
 };
+__device__ int mask4(const int* occ) {
+  int word = 0;
+  for (int k=0; k<8; ++k) word |= occ[k] << k;
+  return word;
+}

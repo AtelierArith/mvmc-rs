@@ -2,7 +2,7 @@
 
 ## Reference
 
-The five `.moments` files and the two additional complex `.state` files
+The six `.moments` files and three additional `.state` files
 come from C mVMC 1.5.0, commit `fbe4d1daeb152874e498d52a53259f3c6c0b290c`.
 The diagnostic target is `src/mVMC/power_lanczos_stabilized.c` with SHA-256
 `38070eb1b457bdf16eb40607a2961eff2516e22441042e8216db8ac4c17fb998`.
@@ -13,7 +13,7 @@ snapshot. It consumes no RNG draws. After the full GEVP it dumps the
 basis scales, the fitted eigenvector and the packed matrix totals. The
 [trace probe](../../../c_toolbox/stabilized_809/trace.sed) records the
 sampled keys, SplitMix64 state and draw counts. C produced the same
-`zvo_pl_out_001.dat` as the unmodified reference in all five cases and
+`zvo_pl_out_001.dat` as the unmodified reference in all six cases and
 the same three previously recorded real traces.
 
 Use a private serial build as in the [ordinary fixture](README.md).
@@ -30,7 +30,7 @@ mv "$src.probe" "$src"
 cmake --build "$work/gcc" --target vmc.out
 ```
 
-Prepare fresh inputs for `real2`, `complex1` and `complex2` as in the
+Prepare fresh inputs for `real2`, `complex1`, `complex2` and `projected2` as in the
 [ordinary fixture](README.md). Prepare `projection-high` and
 `projection-low` with the [range recipe](../stabilized_range_817/README.md).
 Run in each input directory with `case_name` set to its name.
@@ -44,15 +44,18 @@ grep '^trace ' trace | cut -d' ' -f2- > "$case_name.state"
 
 ## Data and checks
 
-For step order 1 or 2 let d be the order plus one. In each case the
-only input record type uploaded from a fixture is `amplitude`.
+For step order 1 or 2 let d be the order plus one. Every C record is
+held back for comparison. The driver receives only the Expert inputs.
 
 Each `amplitude` gives the low occupation word followed by d+1 triples for
 Ψ through HᵈΨ. Each triple is the real and imaginary unit phase and the
 natural log of the magnitude. This preserves log amplitudes below −800
-and above 800.
+and above 800. For comparison we undo the on-site projection on Ψ.
+For each higher power we scale both vectors by the peak C magnitude.
+This checks the complex residuals even near nodes where cancellation
+makes a direct phase or log comparison ill-conditioned.
 
-All other records are held back for comparison. In particular, `coeff`
+The `coeff` row
 gives d complex entries of the reference eigenvector in the scaled basis,
 before conversion to physical coefficients. The d+1 `scales` values
 are pilot log basis scales. Each `moment` row gives the four complex
@@ -69,7 +72,35 @@ Each trace triple is checked exactly on both runs.
 
 ## Device scope
 
-The CUDA validation driver uses two kernels. The first computes pilot
+The public [four-site driver](../../../gpu/mvmc-gpu-cuda/src/stabilized.rs)
+accepts a stabilized PhysCal namelist and an optimized-parameter file.
+It supports two electrons of each spin, normal real or complex orbitals,
+one to four translations, Gutzwiller projection, spin-conserving Trans
+and CoulombIntra. Use the single-bin serial controls from these cases,
+including 32 warmup sweeps, interval one and 256 samples. For example,
+from the repository root on Linux with a configured CUDA toolkit run
+
+```sh
+work=$(mktemp -d)
+cp tests/fixtures/lanczos2_809/real/{*.def,zqp_opt.dat} "$work"
+sed -i 's/^NLanczosStep.*/NLanczosStep 2/' "$work/modpara.def"
+echo 'NLanczosEstimatorMode 1' >> "$work/modpara.def"
+CUDA_VISIBLE_DEVICES=1 cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \
+  --locked --profile test --example stabilized_four_site -- \
+  "$work/namelist.def" "$work/zqp_opt.dat"
+```
+
+The host builds the Slater planes using the existing CPU setup. The first
+kernel evaluates 36 balanced occupation keys with the resident complex
+Pfaffian routine. As in that routine the unprojected orbital Pfaffian
+must fit in double precision. The kernel adds the complete on-site
+projection to the log magnitude once. Adding each site's exponent to
+the Pfaffian separately introduced an extra rounding at +400. The
+second kernel applies the sparse Hamiltonian in sorted Fock order.
+Fermion parity and phase/log accumulation are specific to each hopping
+term. A block barrier separates successive powers.
+
+The third kernel computes pilot
 scales and guide densities and accumulates the full column-major S, K
 and H² matrices for 16 blocks. Each product subtracts the guide in log
 space before exponentiation. A dense outer product of the original
@@ -82,14 +113,14 @@ time for the jackknife. This reuses the CPU Hermitian eigensolver,
 contractions and rank checks at dimension two or three. The only data
 returned to the device are the fitted coefficients.
 
-The second kernel runs the final chain, evaluates the energy at each
+The fourth kernel runs the final chain, evaluates the energy at each
 sample, and computes the initial positive sequence using one lane per lag.
 It returns 16 block sums and the effective sample count. The same host
 statistics code as in the CPU runner combines these sums and the fitted
 second moment. The validation trace and scales are retrieved for checks.
-Across both kernels the RNG makes 2,688 proposals. Generating Krylov
+Across the sampling kernels the RNG makes 2,688 proposals. Generating Krylov
 amplitudes from arbitrary inputs, independent operators, grand-canonical
-sampling and public PhysCal integration remain open.
+sampling and integration with the standard PhysCal CLI remain open.
 
 ```sh
 CUDA_VISIBLE_DEVICES=1 cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \
@@ -100,33 +131,26 @@ CUDA_VISIBLE_DEVICES=1 cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo
 ### Observations on witch
 
 Linux x86_64, Rust 1.99.1, CUDA driver 580.196.07, GeForce RTX 3060
-(device 1), test profile, NVRTC with FMA contraction disabled. The table
-reports the second pair of launches per case, including the tenferro CPU
-fit, and the first pair including allocation, input upload and result
-retrieval. The first case also includes module setup with a warm compiler
-cache. A separate uncached run took 3.52 s for that case. Timing excludes
-opening the device, parsing the text and checking the returned statistics.
+(device 1), test profile, NVRTC with FMA contraction disabled. These are
+warm wall times from one call of `FourSiteLanczos::run` following two
+diagnostic passes. They include allocation, model upload, both chains,
+the tenferro CPU fit and the returned statistics. They exclude device
+opening, text parsing and host preparation.
 
-| Case | Chains and fit (ms) | With setup and results (ms) | Max absolute error in energy, variance and errors | Max absolute error in coefficients |
+| Case | Time (ms) | Upload (bytes) | Download (bytes) | Max absolute error in energy, variance and errors |
 | --- | ---: | ---: | ---: | ---: |
-| real2 | 6.10 | 163.22 | 3.56e-15 | 2.34e-15 |
-| complex1 | 5.57 | 5.81 | 3.56e-15 | 1.20e-15 |
-| complex2 | 6.09 | 6.31 | 3.20e-14 | 1.67e-15 |
-| projection-high | 6.15 | 6.24 | 1.80e-13 | 3.89e-16 |
-| projection-low | 6.14 | 6.25 | 3.20e-14 | 1.67e-16 |
+| real2 | 6.28 | 1696 | 7208 | 5.33e-15 |
+| complex1 | 5.64 | 1680 | 3368 | 1.78e-15 |
+| complex2 | 6.32 | 1696 | 7208 | 3.91e-14 |
+| projected2 | 6.28 | 4816 | 7208 | 3.56e-15 |
+| projection-high | 6.42 | 1696 | 7208 | 3.50e-13 |
+| projection-low | 6.39 | 1696 | 7208 | 3.56e-14 |
 
-Each fit downloads 16 blocks of three d-by-d complex matrices once
-(3,072 or 6,912 bytes) and uploads d complex coefficients once (32 or
-48 bytes). The two raw scopes including these transfers recorded three
-synchronizations. Compared to the supplied-coefficient test in #930, the
-extra transfers allow fitting and 16 jackknife solves while keeping all
-per-sample arrays on the GPU.
-
-Including setup and result retrieval, RawExec recorded two uploads
-totaling 24,608 or 24,624 bytes, three downloads totaling 15,656 or 19,496
-bytes and seven synchronizations. These counts include the full validation
-trace and exclude implicit provider operations. All 512 triples per case
-matched C on both passes. The largest absolute differences in moment
-components and report diagnostics were 2.28e-13 and 1.23e-12 respectively.
-Compute Sanitizer memcheck and racecheck reported zero errors and zero
-hazards.
+Each call recorded two uploads, two downloads and four synchronizations
+in tenferro RawExec. The transfers cover the packed model, 16 blocks of
+three d-by-d complex matrices, d complex fit coefficients and 37 result
+doubles. Implicit provider operations are excluded. The example's 11
+output fields also passed the C bounds on all six inputs. The two
+diagnostic passes additionally downloaded the 512 triples and the power
+table. All triples matched C on both passes. Compute Sanitizer memcheck
+and racecheck reported zero errors and zero hazards.

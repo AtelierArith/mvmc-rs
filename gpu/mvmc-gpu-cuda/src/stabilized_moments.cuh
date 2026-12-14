@@ -54,18 +54,17 @@ __device__ rcx krylov_moment(const KrylovValue* x, const double* scale,
   return rc_mul(rc_scale(rc_conj(x[a].phase), exp(z)), x[b].phase);
 }
 
-// For the final chain, a common normalization of coefficients cancels in
-// log-density differences and local energies. Normalize Phi and H Phi
-// separately so small nonzero denominators remain representable.
-__device__ KrylovValue krylov_combine(const KrylovValue* x, const rcx* coeff,
-                                      const double* scale, int d) {
-  rcx sum = rc(0, 0);
-  double peak = 0;
-  for (int k = 0; k < d; ++k) {
-    if (rc_zero(coeff[k]) || rc_zero(x[k].phase)) continue;
-    double mag = rc_abs(coeff[k]);
-    double t = x[k].log_abs + (scale[k] + log(mag));
-    rcx term = rc_mul(x[k].phase, rc(coeff[k].re / mag, coeff[k].im / mag));
+// Add terms after applying coefficients in log scale. Both H^k and
+// the final trial wave function can involve widely separated exponents.
+struct KrylovSum {
+  rcx sum;
+  double peak;
+
+  __device__ void add(KrylovValue x, rcx coeff, double scale) {
+    if (rc_zero(coeff) || rc_zero(x.phase)) return;
+    double mag = rc_abs(coeff);
+    double t = x.log_abs + (scale + log(mag));
+    rcx term = rc_mul(x.phase, rc(coeff.re / mag, coeff.im / mag));
     if (rc_zero(sum)) {
       sum = term;
       peak = t;
@@ -76,7 +75,17 @@ __device__ KrylovValue krylov_combine(const KrylovValue* x, const rcx* coeff,
       sum = rc_add(sum, rc_scale(term, exp(t - peak)));
     }
   }
-  if (rc_zero(sum)) return {sum, log(0.0)};
-  double mag = rc_abs(sum);
-  return {rc(sum.re / mag, sum.im / mag), peak + log(mag)};
+
+  __device__ KrylovValue value() const {
+    if (rc_zero(sum)) return {sum, log(0.0)};
+    double mag = rc_abs(sum);
+    return {rc(sum.re / mag, sum.im / mag), peak + log(mag)};
+  }
+};
+
+__device__ KrylovValue krylov_combine(const KrylovValue* x, const rcx* coeff,
+                                      const double* scale, int d) {
+  KrylovSum total = {};
+  for (int k = 0; k < d; ++k) total.add(x[k], coeff[k], scale[k]);
+  return total.value();
 }
