@@ -1,0 +1,204 @@
+//! Replay saved C 1.5.0 configurations separately from CUDA/XORWOW sampling.
+use super::*;
+use crate::opt::{physcal::projected_tests::upload_saved_samples, tests::close};
+use tenferro_ext::raw_exec::RawExecCounters;
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809/corrected")
+}
+
+fn input_path(tag: &str) -> PathBuf {
+    let root = fixture();
+    let path = edited_from(&root.parent().unwrap().join("namelist.def"), tag, &[]);
+    for file in [
+        "namelist.def",
+        "modpara.def",
+        "greenone.def",
+        "greentwo.def",
+        "greentwoex.def",
+    ] {
+        fs::copy(root.join(file), path.with_file_name(file)).unwrap();
+    }
+    path
+}
+
+fn prepare(
+    backend: &mut CudaEngine,
+    path: &Path,
+    parameters: &str,
+    walkers: usize,
+    steps: usize,
+) -> Result<(State, Measurement), String> {
+    let config = OptConfig {
+        seed: Some(79),
+        walkers: Some(walkers),
+        nsteps: steps,
+        warmup: Some(24),
+        interval: Some(6),
+        ..Default::default()
+    };
+    let model = Model::prepare_physcal(path, &config, Some(&path.with_file_name(parameters)))?;
+    let ops = Operators::prepare(&model)?;
+    let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+    state.resident.delayed_updates = false;
+    state.initialize(backend)?;
+    let m = Measurement::prepare(backend, ops, &state, false)?;
+    Ok((state, m))
+}
+
+fn resident_only(traffic: RawExecCounters) {
+    assert_eq!(
+        traffic,
+        RawExecCounters {
+            scopes: 1,
+            synchronizations: 1,
+            ..Default::default()
+        }
+    );
+}
+
+fn values(path: &Path) -> Vec<f64> {
+    fs::read_to_string(path)
+        .unwrap()
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect()
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_corrected_replays_c_samples() {
+    with_runtime(0, |backend| {
+        for (name, parameters) in [
+            ("expected", "zqp_opt.dat"),
+            ("nodal", "cancel.dat"),
+            ("four", "zqp_opt.dat"),
+        ] {
+            let path = input_path("corrected-replay");
+            if name == "four" {
+                for file in ["greentwo.def", "modpara.def", "zqp_opt.dat"] {
+                    fs::copy(fixture().join(name).join(file), path.with_file_name(file)).unwrap();
+                }
+            }
+            if name == "nodal" {
+                fs::copy(
+                    path.with_file_name("cancel_qptransidx.def"),
+                    path.with_file_name("qptransidx.def"),
+                )
+                .unwrap();
+            }
+            let dir = fixture().join(name);
+            let samples = fs::read_to_string(dir.join("state.txt")).unwrap();
+            let ele = samples
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("ele_idx ")
+                .unwrap()
+                .split_whitespace()
+                .map(|n| n.parse::<i32>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ele.len(), if name == "four" { 1024 } else { 512 });
+            if name == "nodal" {
+                // The up-spin 1 → 0 transfer can reach the exact node (0,0)
+                // as an intermediate even though it is absent from the sample.
+                assert!(ele.as_chunks::<2>().0.contains(&[1, 0]));
+                assert!(!ele.as_chunks::<2>().0.contains(&[0, 0]));
+            }
+            let (state, mut m) = prepare(backend, &path, parameters, 256, 1)?;
+            // Exercise a short last tile on the 17² transfer pairs.
+            let ls = m.lanczos.as_mut().unwrap();
+            assert!(ls.tile > 53);
+            ls.tile = 53;
+            upload_saved_samples(backend, &state, &ele);
+            let before = raw_exec_counters();
+            with_raw_exec(backend, "corrected.replay", |exec| {
+                m.observe(exec, &state, 0)
+            })
+            .unwrap();
+            resident_only(raw_exec_counters() - before);
+            let result = m.result(backend, &state)?;
+            let first = result.lanczos.unwrap();
+            assert_eq!(first.support.sample_count, 256);
+            assert_eq!(first.support.status, SupportStatus::Pass);
+            let corrected = first.corrected.unwrap();
+            // As for the independent two-hop tests, allow for device contraction
+            // and block summation before the normalized first-step combination.
+            close(
+                "QQQQ",
+                &first.moments,
+                &values(&dir.join("zvo_ls_qqqq_001.dat")),
+                5e-11,
+                5e-11,
+            );
+            close(
+                "first step",
+                &[
+                    first.estimate.energy,
+                    first.estimate.variance,
+                    first.estimate.alpha,
+                ],
+                &values(&dir.join("zvo_ls_out_001.dat")),
+                5e-11,
+                5e-11,
+            );
+            for (name, width, base, actual) in [
+                ("cisajs", 6, result.green_one, corrected.one),
+                ("cisajscktalt", 10, result.green_two, corrected.two),
+                ("cisajscktaltex", 2, result.green_two_ex, corrected.factored),
+            ] {
+                for (prefix, actual) in [("", base), ("ls_", actual)] {
+                    let data = values(&dir.join(format!("zvo_{prefix}{name}_001.dat")));
+                    assert_eq!(data.len(), actual.len() * width);
+                    assert!(!actual.is_empty());
+                    let expected: Vec<_> =
+                        data.chunks_exact(width).map(|row| row[width - 2]).collect();
+                    close(&format!("{prefix}{name}"), &actual, &expected, 5e-11, 5e-11);
+                }
+            }
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_corrected_keeps_windows_resident_and_repeats() {
+    let path = input_path("corrected-windows");
+    let run = |backend: &mut CudaEngine| {
+        let start = std::time::Instant::now();
+        let before = raw_exec_counters();
+        let (mut state, mut m) = prepare(backend, &path, "zqp_opt.dat", 32, 20)?;
+        let prepared = raw_exec_counters();
+        m.run(backend, &mut state)?;
+        resident_only(raw_exec_counters() - prepared);
+        let result = m.result(backend, &state)?;
+        let traffic = raw_exec_counters() - before;
+        eprintln!("Corrected 32 x 20 {:?} {traffic:?}", start.elapsed());
+        let first = result.lanczos.unwrap();
+        assert_eq!(first.support.sample_count, 640);
+        Ok::<_, String>((
+            state.resident.snapshot(backend)?.ele,
+            first.corrected.unwrap(),
+        ))
+    };
+    with_runtime(0, |backend| {
+        let (a, left) = run(backend)?;
+        let (b, right) = run(backend)?;
+        assert_eq!(a, b);
+        close("repeat one", &left.one, &right.one, 1e-13, 1e-13);
+        close("repeat two", &left.two, &right.two, 1e-13, 1e-13);
+        close(
+            "repeat factored",
+            &left.factored,
+            &right.factored,
+            1e-13,
+            1e-13,
+        );
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

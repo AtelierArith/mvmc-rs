@@ -15,6 +15,7 @@ pub struct FirstStep {
     pub mode: SupportMode,
     /// C nzguide diagnostic line when DLanczosGuideEps is positive.
     pub guide: Option<String>,
+    pub corrected: Option<CorrectedGreen>,
 }
 
 pub(super) fn finish(
@@ -102,6 +103,7 @@ fn solve(
         support,
         mode,
         guide,
+        corrected: None,
     })
 }
 
@@ -171,8 +173,9 @@ impl Guide {
 }
 
 pub(super) struct Device {
-    ops: DeviceBuffer,
-    values: DeviceBuffer,
+    pub(super) ops: DeviceBuffer,
+    pub(super) values: DeviceBuffer,
+    corrected: Option<corrected::Device>,
     pub(super) powers: DeviceBuffer,
     pub(super) tile: usize,
     pub(super) guide: Option<Guide>,
@@ -184,9 +187,17 @@ impl Device {
         let nt = state.model.data.transfer_terms.len();
         // No full walkers × transfers² table. Keep at most 8 MiB of pair
         // values or one column. Bound both CUDA i32 offsets and launch sizes.
-        let tile = (nt * nt).clamp(1, (1_048_576 / w).clamp(1, 65536));
+        let corrected = corrected::Device::prepare(exec, state)?;
+        let data = &state.model.data;
+        let columns = if corrected.is_some() {
+            nt.max(data.green_one_terms.len() + data.green_two_terms.len())
+        } else {
+            nt
+        };
+        let tile = (nt * columns).clamp(1, (1_048_576 / w).clamp(1, 65536));
         Ok(Self {
-            ops: exec.alloc_bytes(7 * 4 * tile)?,
+            ops: exec.alloc_bytes(if corrected.is_some() { 13 } else { 7 } * 4 * tile)?,
+            corrected,
             values: exec.alloc_f64(w * tile)?,
             powers: exec.alloc_f64(w * 2)?,
             tile,
@@ -255,7 +266,7 @@ impl Device {
                         i(count),
                     ],
                 )?;
-                state.energy_terms(exec, &operators, &self.values, &self.ops, count)?;
+                state.energy_terms(exec, &operators, &self.values, &self.ops, count, false)?;
                 exec.launch(
                     module.function("ls_add")?,
                     grid,
@@ -312,6 +323,9 @@ impl Device {
                     weights,
                 ],
             )?;
+        }
+        if let Some(green) = &self.corrected {
+            green.observe(exec, state, measurement, window, self)?;
         }
         Ok(())
     }

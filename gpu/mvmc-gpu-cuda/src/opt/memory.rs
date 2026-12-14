@@ -52,6 +52,14 @@ impl Budget {
         if !derivatives && m.data.modpara.lanczos_guide_eps > 0. {
             walker += 8 * (2 + 3 * windows as u128);
         }
+        if !derivatives && m.data.modpara.lanczos_mode == 2 {
+            // HG for each one-body and direct operator, four bin sums
+            // per output and two one-body indices per factored operator.
+            let greens = (m.data.green_one_terms.len() + m.data.green_two_terms.len()) as u128;
+            let ex = m.data.green_two_ex_indices.len() as u128;
+            walker += 8 * greens;
+            fixed += 32 * (greens + ex) + 8 * ex;
+        }
         let samples = if derivatives { windows as u128 } else { 1 };
         walker += 8
             * (m.energies.len() as u128

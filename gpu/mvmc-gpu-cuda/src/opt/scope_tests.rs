@@ -320,7 +320,7 @@ fn resident_scope_rejects_infeasible_local_spin_filling() {
 }
 
 #[test]
-fn resident_physcal_rejects_lanczos_green_mode_before_cuda() {
+fn resident_physcal_accepts_first_step_lanczos_green_mode() {
     let input = edited(
         "lanczos",
         &[
@@ -329,10 +329,9 @@ fn resident_physcal_rejects_lanczos_green_mode_before_cuda() {
         ],
     );
     mvmc_core::validation::validate_phys_cal(&parse(&input)).unwrap();
-    let error = Model::prepare_physcal(&input, &cfg(), None)
-        .map(|_| ())
-        .unwrap_err();
-    assert!(error.contains("NLanczosMode=1"), "{error}");
+    let model = Model::prepare_physcal(&input, &cfg(), None).unwrap();
+    assert_eq!(model.data.modpara.lanczos_mode, 2);
+    assert!(!model.repair.enabled);
     fs::remove_dir_all(input.parent().unwrap()).unwrap();
 }
 
