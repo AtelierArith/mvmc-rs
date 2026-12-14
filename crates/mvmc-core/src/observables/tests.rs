@@ -548,3 +548,79 @@ fn non_store_complex_gram_preserves_reserved_columns_across_tiles() {
     close(oo[n * n - 1], seed + Complex64::new(7.5, 0.));
     close(oo[n * n], seed);
 }
+
+#[test]
+fn backflow_lanczos_nodes_distinguish_legacy_products_and_canonical_rebuilds() {
+    use mvmc_expert_parsers::{parse_expert_mode_files, QPTransEntry};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/backflow_805/inputs/namelist_ls.def");
+    let mut model = parse_expert_mode_files(path).unwrap();
+    model.coulomb_intra_terms.clear();
+    model
+        .transfer_terms
+        .retain(|t| t.spin1 == Spin::Up && matches!((t.site1, t.site2), (2, 1) | (1, 2)));
+    assert_eq!(model.transfer_terms.len(), 2);
+    // Unit onsite pairing with eta=1. The only outer hop 1 -> 2
+    // breaks a doublon, leaving the reverse hop as the sole H² term.
+    model.slater_params = vec![Complex64::ZERO; 16];
+    for i in 0..4 {
+        model.slater_params[5 * i] = Complex64::ONE;
+    }
+    let bf = model.backflow.as_mut().unwrap();
+    bf.params.fill(Complex64::ZERO);
+    bf.params[0] = Complex64::ONE;
+
+    for all_complex in [false, true] {
+        let mut data = model.clone();
+        let h2 = |data: &mut ExpertModeData| {
+            crate::qp::init_qp_weight(data);
+            let mut state = VmcOptimizationState::zeros(
+                4,
+                2,
+                0,
+                26,
+                data.qp_trans_entries.len(),
+                1,
+                all_complex,
+                false,
+            );
+            let idx = &[0, 1, 0, 1];
+            let cfg = &[0, 1, -1, -1, 0, 1, -1, -1];
+            let num = &[1, 1, 0, 0, 1, 1, 0, 0];
+            let ip = crate::backflow::occupied_overlap(data, idx, num, all_complex, true).unwrap();
+            assert!(ip.norm() > 0.0);
+            calculate_lanczos_h2_transfer(
+                Complex64::ZERO,
+                ip,
+                data,
+                &mut state,
+                idx,
+                cfg,
+                num,
+                &[],
+                all_complex,
+            )
+        };
+        // C lslocgrn_bf.c expands the nodal product only on the legacy path.
+        assert!((h2(&mut data) - Complex64::ONE).norm() < 1e-14);
+        data.backflow.as_mut().unwrap().force_canonical_nonfsz = true;
+        assert!(!h2(&mut data).is_finite());
+        data.backflow.as_mut().unwrap().force_canonical_nonfsz = false;
+        data.modpara.nmp_trans = 2;
+        data.para_qp_trans = vec![Complex64::ONE; 2];
+        data.qp_trans_entries.push(QPTransEntry {
+            weight: Complex64::ONE,
+            site_map: vec![1, 2, 3, 0],
+            site_sign: vec![1; 4],
+        });
+        assert!(!h2(&mut data).is_finite());
+        // Now both candidate blocks are invertible, but cancel exactly.
+        // C's inner hop divides by zero only if the reverse term exists.
+        data.slater_params[9] = Complex64::ONE;
+        data.slater_params[14] = -Complex64::ONE;
+        assert!(!h2(&mut data).is_finite());
+        data.transfer_terms.retain(|t| t.site1 == 2);
+        assert!(h2(&mut data).norm() < 1e-14);
+    }
+}

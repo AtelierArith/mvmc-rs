@@ -1047,9 +1047,9 @@ impl SamplingWorkspace {
 // Physical-quantities accumulator
 // ---------------------------------------------------------------------------
 
-/// FSZ Lanczos diagnostics of a single bin, reduced before any output.
+/// FSZ and normal BackFlow Lanczos diagnostics of a single bin, reduced before any output.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct FszLanczos {
+pub(crate) struct LanczosAccounting {
     pub checked: i64,
     pub rejected: i64,
     pub fatal: Option<String>,
@@ -1092,7 +1092,7 @@ pub struct PhysicalQuantities {
     pub lanczos_support: Vec<crate::lanczos::support::SupportSample>,
     /// Near-zero guide diagnostics for the current PhysCal bin.
     pub(crate) guide: Option<crate::lanczos::guide::GuideStats>,
-    pub(crate) fsz_lanczos: FszLanczos,
+    pub(crate) lanczos_accounting: LanczosAccounting,
     /// Local powers 1, H, H², H³ and weights, pending the global energy shift.
     pub lanczos2_samples: Vec<([Complex64; 4], f64)>,
     /// Column-major shifted 4x4 moment matrix, normalized over the definition group.
@@ -1173,7 +1173,7 @@ impl PhysicalQuantities {
             phys_twist: Vec::new(),
             phys_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             lanczos_support: Vec::new(),
-            fsz_lanczos: FszLanczos::default(),
+            lanczos_accounting: LanczosAccounting::default(),
             guide: None,
             lanczos2_samples: Vec::new(),
             lanczos2_moment: [Complex64::ZERO; 16],

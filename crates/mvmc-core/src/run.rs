@@ -39,7 +39,7 @@ use crate::state::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 use crate::sync::sync_modified_parameter as sync_modified;
 use crate::sync::sync_modified_parameter_local as sync_modified_parameter;
 
-mod fsz_lanczos;
+mod lanczos_accounting;
 
 /// The production real, non-FSZ normal-mode sampler of one chain (`VMCMakeSample`): the C-order
 /// driver [`vmc_make_sample_real_repair_timed`](crate::sampling::driver::vmc_make_sample_real_repair_timed),
@@ -981,19 +981,20 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             }
             timer.stop(4);
             timer.start(21);
-            let fsz_lanczos = use_fsz && data.modpara.lanczos_mode == 1;
-            if fsz_lanczos {
+            let checked_lanczos =
+                (use_fsz || data.backflow.is_some()) && data.modpara.lanczos_mode == 1;
+            if checked_lanczos {
                 state
                     .phys_quantities
                     .as_mut()
                     .expect("PhysCal state")
-                    .fsz_lanczos
-                    .finish(reducer)?;
+                    .lanczos_accounting
+                    .finish(reducer, !use_fsz)?;
             }
             reduce_accumulators(state, reducer, all_complex);
             weight_average_we(state);
-            if data.modpara.lanczos_guide_eps > 0.0 || fsz_lanczos {
-                // Guide weights and FSZ rejections can leave ranks with unequal
+            if data.modpara.lanczos_guide_eps > 0.0 || checked_lanczos {
+                // Guide weights and Lanczos rejections can leave ranks with unequal
                 // weights. C average.c divides the reduced sums by global Wc.
                 normalize_physcal_green(state, use_fsz, all_complex);
             } else if !data.modpara.grand_canonical {
@@ -2365,8 +2366,11 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let sr_opt_size = state.sr_opt.sr_opt_size;
     let eps = data.modpara.lanczos_guide_eps;
     let mut guide = (eps > 0.0).then(crate::lanczos::guide::GuideStats::default);
-    let fsz_lanczos = use_fsz && data.modpara.vmc_calc_mode == 1 && data.modpara.lanczos_mode == 1;
-    let mut accounting = crate::state::FszLanczos::default();
+    let checked_lanczos = (use_fsz || data.backflow.is_some())
+        && data.modpara.vmc_calc_mode == 1
+        && data.modpara.lanczos_mode == 1;
+    let fsz_lanczos = use_fsz && checked_lanczos;
+    let mut accounting = crate::state::LanczosAccounting::default();
     let rank = reducer.rank();
     // C setmemory.c:428: SROptO storage exists iff NSRCG == 1 || NStoreO != 0.
     // NSRCG >= 2 with NStore == 0 is rejected by validation (undefined in C).
@@ -2740,8 +2744,14 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     out.local_energy
                 };
                 timer.stop(41);
-                // Julia rejects the sum, including overflow of otherwise finite parts.
-                if !(e.re + e.im).is_finite() {
+                // backflow_vmc.c checks the parts independently. Overflow of
+                // their sum must not remove a trial from the Lanczos denominator.
+                let finite_energy = if !use_fsz && data.backflow.is_some() {
+                    e.is_finite()
+                } else {
+                    (e.re + e.im).is_finite()
+                };
+                if !finite_energy {
                     if let Some(stats) = &mut guide {
                         stats.skipped += 1.0;
                     }
@@ -2767,10 +2777,10 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         ip,
                     };
                     let mode = match (all_complex, data.backflow.is_some()) {
-                        (true, false) => fsz_lanczos::Mode::Complex,
-                        (true, true) => fsz_lanczos::Mode::BackflowComplex,
-                        (false, false) => fsz_lanczos::Mode::Real,
-                        (false, true) => fsz_lanczos::Mode::BackflowReal,
+                        (true, false) => lanczos_accounting::Mode::Complex,
+                        (true, true) => lanczos_accounting::Mode::BackflowComplex,
+                        (false, false) => lanczos_accounting::Mode::Real,
+                        (false, true) => lanczos_accounting::Mode::BackflowReal,
                     };
                     let h2 =
                         accounting.check(sample, rank, mode, ip, e, || context.fsz_h2(e, &ele_spn));
@@ -2791,7 +2801,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         &ele_proj_cnt,
                         all_complex,
                     );
-                    if data.backflow.is_some() && !h2.is_finite() {
+                    if checked_lanczos && !accounting.check_normal_backflow(sample, rank, h2) {
                         continue;
                     }
                     // C vmccal.c checks the guided LSLQ after measuring
@@ -3125,10 +3135,10 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     state.measurement_batch = batch;
     if let Some(phys) = &mut state.phys_quantities {
         phys.guide = guide;
-        phys.fsz_lanczos = accounting;
+        phys.lanczos_accounting = accounting;
     }
     observe_physcal_green(data, state, use_fsz);
-    if eps == 0.0 && !fsz_lanczos {
+    if eps == 0.0 && !checked_lanczos {
         normalize_physcal_green(state, use_fsz, all_complex);
     }
     // C finalizes the stored OO only for NVMCCalMode==0 (`vmccal.c:318`).

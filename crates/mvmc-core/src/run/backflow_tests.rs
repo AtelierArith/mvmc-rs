@@ -101,3 +101,42 @@ fn unsupported_combinations_fail_before_sampling() {
         .unwrap_err()
         .contains("NBody"));
 }
+
+#[test]
+fn backflow_lanczos_peer_rejection_stops_before_bin_output() {
+    // The independent 805 inputs have 64 finite local vectors. Simulate
+    // one rejected sample on a peer with an otherwise empty range.
+    struct RejectingPeer;
+    impl Reducer for RejectingPeer {
+        fn allreduce_sum_f64(&self, _: &mut [f64]) {}
+        fn allreduce_sum_c64(&self, _: &mut [Complex64]) {}
+        fn allreduce_sum_i64(&self, totals: &mut [i64]) {
+            if totals == [64, 0, 0] {
+                totals.copy_from_slice(&[65, 1, 0]);
+            }
+        }
+    }
+
+    let base = fixtures().join("inputs");
+    for (suffix, params, mode) in [("", "init.dat", "real"), ("_complex", "complex.dat", "cmp")] {
+        let prep = prepare_phys_cal_from_namelist(
+            base.join(format!("namelist_ls{suffix}.def")),
+            base.join(params),
+            mode,
+            None,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("mvmc-1016{suffix}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = vmc_phys_cal_with_reducer(prep, Some(&dir), &RejectingPeer);
+        let files = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let err = result.unwrap_err();
+        assert!(err.contains("BackFlow Lanczos rejected 1/65"), "{err}");
+        // C InitFile creates the timing file before sampling. No bin data may follow.
+        assert_eq!(files, ["zvo_time_001.dat"]);
+    }
+}

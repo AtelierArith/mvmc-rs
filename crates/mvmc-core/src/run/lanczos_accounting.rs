@@ -1,5 +1,5 @@
-//! FSZ Lanczos sample checks and bin accounting (mVMC 1.5.0 vmccal_fsz.c).
-use crate::{reducer::Reducer, state::FszLanczos};
+//! Bin accounting for v1.5.0 vmccal_fsz.c and backflow_vmc.c.
+use crate::{reducer::Reducer, state::LanczosAccounting};
 use num_complex::Complex64;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -10,7 +10,30 @@ pub(super) enum Mode {
     BackflowReal,
 }
 
-impl FszLanczos {
+impl LanczosAccounting {
+    // Both callers have already skipped non-finite local energies. Count
+    // numerical rejects before writing any observable or support row.
+    pub(super) fn check_normal_backflow(
+        &mut self,
+        sample: usize,
+        rank: usize,
+        h2: Complex64,
+    ) -> bool {
+        self.checked += 1;
+        self.finite_vector(sample, rank, "BackFlow", h2)
+    }
+
+    fn finite_vector(&mut self, sample: usize, rank: usize, family: &str, h2: Complex64) -> bool {
+        if h2.is_finite() {
+            return true;
+        }
+        self.rejected += 1;
+        if self.rejected <= 3 {
+            eprintln!("warning: {family} Lanczos rejected numerical candidate rebuild or non-finite local vector rank:{rank} sample:{sample}.");
+        }
+        false
+    }
+
     // Local energy is already finite. The candidate rebuild borrows the saved
     // configuration and tables immutably, so no C-style restore is required.
     pub(super) fn check(
@@ -30,11 +53,7 @@ impl FszLanczos {
             return None;
         }
         let h2 = rebuild();
-        if !h2.is_finite() {
-            self.rejected += 1;
-            if self.rejected <= 3 {
-                eprintln!("warning: FSZ Lanczos rejected numerical candidate rebuild or non-finite local vector rank:{rank} sample:{sample}.");
-            }
+        if !self.finite_vector(sample, rank, "FSZ", h2) {
             return None;
         }
         // LSLocalQBF_fsz_real computes [1,H,H,H²] in complex arithmetic.
@@ -57,7 +76,11 @@ impl FszLanczos {
         })
     }
 
-    pub(super) fn finish<R: Reducer + ?Sized>(&mut self, reducer: &R) -> Result<(), String> {
+    pub(super) fn finish<R: Reducer + ?Sized>(
+        &mut self,
+        reducer: &R,
+        normal_backflow: bool,
+    ) -> Result<(), String> {
         // One parent-communicator collective even if a local contract failed.
         let mut totals = [self.checked, self.rejected, i64::from(self.fatal.is_some())];
         reducer.allreduce_sum_i64(&mut totals);
@@ -69,9 +92,10 @@ impl FszLanczos {
                 "FSZ Lanczos state or contract failure on another MPI rank".into()
             }));
         }
-        crate::lanczos::validate_lanczos_counts(checked, rejected, false)?;
+        crate::lanczos::validate_lanczos_counts(checked, rejected, normal_backflow)?;
         if rejected > 0 && reducer.is_output_root() {
-            eprintln!("warning: FSZ Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
+            let family = if normal_backflow { "BackFlow" } else { "FSZ" };
+            eprintln!("warning: {family} Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
         }
         Ok(())
     }
@@ -84,7 +108,7 @@ mod tests {
 
     #[test]
     fn real_gate_is_inclusive_and_only_backflow_needs_it() {
-        let mut stats = FszLanczos::default();
+        let mut stats = LanczosAccounting::default();
         let e = Complex64::new(-2., 1e-10 + 2e-9);
         let h2 = Complex64::new(0., 1e-10);
         let value = stats
@@ -105,14 +129,14 @@ mod tests {
             .is_none());
         assert_eq!(stats.rejected, 0);
         assert!(stats
-            .finish(&SingleProcessReducer)
+            .finish(&SingleProcessReducer, false)
             .unwrap_err()
             .contains("index:3"));
     }
 
     #[test]
     fn invalid_base_fails_before_rebuild() {
-        let mut stats = FszLanczos::default();
+        let mut stats = LanczosAccounting::default();
         assert!(stats
             .check(
                 7,
@@ -124,7 +148,7 @@ mod tests {
             )
             .is_none());
         assert!(stats
-            .finish(&SingleProcessReducer)
+            .finish(&SingleProcessReducer, false)
             .unwrap_err()
             .contains("rank:2 sample:7"));
     }
@@ -145,18 +169,36 @@ mod tests {
     }
 
     #[test]
-    fn one_percent_limit_is_global_and_empty_ranks_participate() {
-        let mut stats = FszLanczos::default();
+    fn normal_backflow_counts_finite_energy_samples_across_ranks() {
+        let mut stats = LanczosAccounting::default();
         assert!(stats
-            .finish(&SingleProcessReducer)
+            .finish(&SingleProcessReducer, true)
+            .unwrap_err()
+            .contains("BackFlow Lanczos checked zero"));
+        assert!(stats.check_normal_backflow(0, 0, Complex64::ONE));
+        assert!(!stats.check_normal_backflow(1, 0, Complex64::new(1., f64::NAN)));
+        assert!(stats
+            .clone()
+            .finish(&Peer([97, 0, 0]), true)
+            .unwrap_err()
+            .contains("BackFlow Lanczos rejected 1/99"));
+        stats.finish(&Peer([98, 0, 0]), true).unwrap();
+        assert_eq!((stats.checked, stats.rejected), (100, 1));
+    }
+
+    #[test]
+    fn one_percent_limit_is_global_and_empty_ranks_participate() {
+        let mut stats = LanczosAccounting::default();
+        assert!(stats
+            .finish(&SingleProcessReducer, false)
             .unwrap_err()
             .contains("zero samples"));
         assert!(stats
             .clone()
-            .finish(&Peer([1, 0, 1]))
+            .finish(&Peer([1, 0, 1]), false)
             .unwrap_err()
             .contains("another MPI rank"));
-        stats.clone().finish(&Peer([1, 0, 0])).unwrap();
+        stats.clone().finish(&Peer([1, 0, 0]), false).unwrap();
         assert!(stats
             .check(0, 0, Mode::Complex, Complex64::ONE, Complex64::ONE, || {
                 Complex64::new(0., f64::NAN)
@@ -164,10 +206,10 @@ mod tests {
             .is_none());
         assert!(stats
             .clone()
-            .finish(&Peer([98, 0, 0]))
+            .finish(&Peer([98, 0, 0]), false)
             .unwrap_err()
             .contains("1/99"));
-        stats.finish(&Peer([99, 0, 0])).unwrap();
+        stats.finish(&Peer([99, 0, 0]), false).unwrap();
         assert_eq!((stats.checked, stats.rejected), (100, 1));
     }
 }
