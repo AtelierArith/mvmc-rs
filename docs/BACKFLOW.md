@@ -85,6 +85,13 @@ Normal BackFlow excludes RBM and active OptTrans. Both the CPU and resident CUDA
 `reweight=1`. The first Lanczos step requires PhysCal and excludes N-body
 operators and off-diagonal two-body terms.
 
+Both CPU and resident CUDA check the first-step Lanczos vector before adding
+the sample to any observable. A bin with no checked samples or more than 1%
+numerical rejections fails before output. CPU ranks pool counts and accepted
+weights before normalization. Normal BackFlow rebuilds moved configurations
+for canonical projections, including forced canonical mode. The legacy
+identity path uses direct endpoint products near a node (#1016).
+
 For `OrbitalGeneral`, set `NExUpdatePath=0` and `reweight=0`. PhysCal also supports the first Lanczos step with diagonal and Transfer terms.
 Specify `2Sz=-1` for a fluctuating spin sector. Fixed sectors require
 spin-conserving terms. The occupied matrix now includes same-spin pairs.

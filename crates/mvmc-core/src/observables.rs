@@ -3004,9 +3004,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
     if data.backflow.is_some() {
         // C LSLocalQBF. Green functions rebuild the occupied BackFlow
         // block from their arguments, so the original tables stay intact.
-        let identity = data.modpara.nmp_trans.unsigned_abs() == 1
-            && (0..data.modpara.nsite as usize)
-                .all(|i| crate::qp::translated_site(data, i, 0, 0, true) == (i, 1));
+        let canonical = crate::lanczos::canonical_backflow(data);
         for term in &data.transfer_terms {
             let (i, j, spin) = (
                 term.site1 as usize,
@@ -3020,7 +3018,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
             };
             let outer = if i == j {
                 h1
-            } else if identity
+            } else if !canonical
                 && crate::c_complex::divide(
                     crate::backflow::overlap(data, &idx, &num, all_complex),
                     ip,
@@ -3045,6 +3043,18 @@ pub(crate) fn calculate_lanczos_h2_transfer(
                     // C LSLANCZOS_NUMERIC_REJECT discards the entire sample.
                     return Complex64::new(f64::NAN, 0.0);
                 };
+                // Invertible projection sectors can cancel exactly. The generic
+                // local energy skips transfers at zero overlap, but C's
+                // GreenFunc1BFWorkspace divides by zero for any allowed hop.
+                if moved_ip == Complex64::ZERO
+                    && data.transfer_terms.iter().any(|inner| {
+                        let offset = inner.spin1.as_code() as usize * data.modpara.nsite as usize;
+                        num[offset + inner.site1 as usize] == 0
+                            && num[offset + inner.site2 as usize] == 1
+                    })
+                {
+                    return Complex64::new(f64::NAN, 0.0);
+                }
                 let ratio =
                     crate::sampling::projection::log_proj_ratio(&proj, ele_proj_cnt, data).exp();
                 let energy = calculate_local_energy(moved_ip, data, state, &idx, &cfg, &num, &proj);
