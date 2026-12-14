@@ -301,6 +301,52 @@ fn resident_scope_accepts_local_spins_and_exchange() {
     fs::remove_dir_all(exchange.parent().unwrap()).unwrap();
 }
 
+#[test]
+fn resident_scope_checks_local_spin_update_paths_before_cuda() {
+    use crate::opt::localspin_tests::input;
+    // General orbitals allow KondoGC (3) on mixed sites. Pure spins still
+    // require path 2. Exercise both entry points in their declared modes.
+    for (source, original, path, valid) in [
+        (input("heisenberg_chain_L64"), 2, 0, false),
+        (input("heisenberg_chain_L64"), 2, 1, false),
+        (input("kondo_chain_L64"), 1, 0, false),
+        (fsz_input("heisenberg_fsz_L16"), 2, 3, false),
+        (fsz_input("kondo_fsz_kgc"), 3, 0, false),
+        (fsz_input("heisenberg_fsz_L16"), 2, 2, true),
+        (fsz_input("kondo_fsz_2sz2"), 1, 1, true),
+        (fsz_input("kondo_fsz_kgc"), 3, 3, true),
+    ] {
+        let from = format!("NExUpdatePath  {original}");
+        let to = format!("NExUpdatePath  {path}");
+        for mode in [0, 1] {
+            let calc = format!("NVMCCalMode    {mode}");
+            let file = edited_from(
+                &source,
+                "local-path",
+                &[
+                    ("modpara.def", &from, &to),
+                    ("modpara.def", "NVMCCalMode    0", &calc),
+                ],
+            );
+            let result = if mode == 0 {
+                Model::prepare(&file, &cfg())
+            } else {
+                Model::prepare_physcal(&file, &cfg(), None)
+            };
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+            let case = format!("{source:?} mode={mode} path={path}");
+            if valid {
+                let model = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(model.fsz);
+                assert_eq!(model.data.modpara.nex_update_path, path);
+            } else {
+                let error = result.err().unwrap_or_else(|| panic!("accepted {case}"));
+                assert!(error.contains("NExUpdatePath"), "{case}: {error}");
+            }
+        }
+    }
+}
+
 /// Julia `initial_gpu_state`: `nlocal <= 2Ne <= 2Nsite - nlocal`
 /// (`cuda_initial_sampling.jl:87`), checked on the host before CUDA.
 #[test]

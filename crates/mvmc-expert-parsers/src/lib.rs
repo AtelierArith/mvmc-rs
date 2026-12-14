@@ -55,10 +55,10 @@ pub use utils::validation::{
     validate_doublon_holon_4site_indices, validate_expert_mode_data,
     validate_expert_mode_term_diagnostics, validate_general_rbm_hidden_layer_terms,
     validate_general_rbm_phys_hidden_terms, validate_general_rbm_phys_layer_terms,
-    validate_gutzwiller_terms, validate_jastrow_terms, validate_modpara_params,
-    validate_orbital_terms, validate_rbm_parameters, validate_spin_rbm_hidden_layer_terms,
-    validate_spin_rbm_phys_hidden_terms, validate_spin_rbm_phys_layer_terms,
-    validate_transfer_terms,
+    validate_gutzwiller_terms, validate_jastrow_terms, validate_local_spin_update_path,
+    validate_modpara_params, validate_orbital_terms, validate_rbm_parameters,
+    validate_spin_rbm_hidden_layer_terms, validate_spin_rbm_phys_hidden_terms,
+    validate_spin_rbm_phys_layer_terms, validate_transfer_terms,
 };
 
 pub use utils::opt_flag::{

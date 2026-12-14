@@ -900,13 +900,6 @@ impl Model {
             };
             let m = &data.modpara;
             let nt = lanczos_actions(&data);
-            // C readdef.c rejects hops in a pure spin system and hop-only
-            // sampling with any local spins. Check before allocating walkers.
-            if nlocal > 0 && (path == 0 || (nlocal == 2 * ne && path != 2)) {
-                return Err(
-                    "local spins require NExUpdatePath=1 or 2, and pure spins require 2".into(),
-                );
-            }
             if !matches!(m.lanczos_mode, 1 | 2)
                 || (m.lanczos_mode == 2 && m.lanczos_guide_eps != 0.)
                 || m.lanczos_step != 1

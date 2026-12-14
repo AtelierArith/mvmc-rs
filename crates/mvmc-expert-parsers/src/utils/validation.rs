@@ -16,6 +16,21 @@ use crate::types::{
     SpinRBMPhysLayerTerm, TransferTerm, ValidationResult,
 };
 
+/// C 1.5.0 readdef.c, Check LocSpn. Pure spins require exchange sampling.
+/// For mixed systems C reports "must be 1" for path 0 but also accepts
+/// exchange-only path 2 and the general-orbital Kondo path 3.
+pub fn validate_local_spin_update_path(p: &ModParaParameters) -> Result<(), String> {
+    if p.nlocspin > 0 {
+        if i128::from(p.nlocspin) == 2 * i128::from(p.nelec) && p.nex_update_path != 2 {
+            return Err("NExUpdatePath must be 2 when 2*Ne = NLocalSpin (spin system)".into());
+        }
+        if p.nex_update_path == 0 {
+            return Err("NExUpdatePath must be 1".into());
+        }
+    }
+    Ok(())
+}
+
 /// Validate ModPara dimensions, electron/spin consistency, and VMC/SR settings.
 pub fn validate_modpara_params(p: &ModParaParameters) -> ValidationResult {
     let mut errors = Vec::new();
@@ -49,15 +64,10 @@ pub fn validate_modpara_params(p: &ModParaParameters) -> ValidationResult {
     if p.two_sz != 0 && p.two_sz % 2 != 0 && p.two_sz != -1 {
         errors.push("2Sz must be even or -1".into());
     }
-    let twice_nelec = p.nelec.wrapping_mul(2);
-    if p.nlocspin > 0 {
-        if p.nlocspin == twice_nelec && p.nex_update_path != 2 {
-            errors.push("NExUpdatePath must be 2 when 2*Ne = NLocalSpin (spin system)".into());
-        } else if p.nex_update_path == 0 {
-            errors.push("NExUpdatePath must be 1".into());
-        } else if p.nlocspin > twice_nelec {
-            errors.push("2*Ne must satisfy 2*Ne >= NLocalSpin".into());
-        }
+    if let Err(error) = validate_local_spin_update_path(p) {
+        errors.push(error);
+    } else if p.nlocspin > 0 && i128::from(p.nlocspin) > 2 * i128::from(p.nelec) {
+        errors.push("2*Ne must satisfy 2*Ne >= NLocalSpin".into());
     }
     for (bad, message) in [
         (p.nvmc_sample <= 0, "NVMCSample must be positive"),
