@@ -96,6 +96,7 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_derivatives",
     "opt_energy_terms",
     "opt_fsz_lanczos_candidates",
+    "opt_complex_fsz_lanczos_candidates",
     "opt_energy_fallback",
     "opt_cofactors",
     "opt_energy",

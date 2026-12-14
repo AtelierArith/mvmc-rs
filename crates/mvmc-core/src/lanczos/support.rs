@@ -495,13 +495,13 @@ where
     )
 }
 
-/// Analyze ordered first-step sums reduced on a device. Each valid real
+/// Analyze ordered first-step sums reduced on a device. Each valid real or complex
 /// sample has unit weight. Blocks follow the same ordinal partition as
-/// [`analyze_support`]. Each pair is the sum of H² and of the squared local energy.
-pub fn analyze_unit_support_blocks(
+/// [`analyze_support`]. Each pair is the sum of H² and of the squared magnitude of the local energy.
+pub fn analyze_unit_support_blocks<T: Copy + Into<Complex64>>(
     samples: usize,
-    totals: [f64; 2],
-    blocks: &[[f64; 2]],
+    totals: [T; 2],
+    blocks: &[[T; 2]],
 ) -> SupportDiagnostic {
     if samples == 0 {
         return SupportDiagnostic::cleared(false);
@@ -515,18 +515,18 @@ pub fn analyze_unit_support_blocks(
     analyze_weighted_support_blocks(samples, [samples as f64; 2], totals, blocks, &weights)
 }
 
-/// Analyze real first-step device totals with positive, non-unit weights.
+/// Analyze first-step device totals with positive, non-unit weights.
 /// Exclude zero and skipped rows before partitioning by valid ordinal.
 /// The weight pair contains the sum and the sum of squares.
-pub fn analyze_weighted_support_blocks(
+pub fn analyze_weighted_support_blocks<T: Copy + Into<Complex64>>(
     samples: usize,
     weight_sums: [f64; 2],
-    totals: [f64; 2],
-    blocks: &[[f64; 2]],
+    totals: [T; 2],
+    blocks: &[[T; 2]],
     weights: &[f64; SUPPORT_MAX_BLOCKS],
 ) -> SupportDiagnostic {
     let mut d = SupportDiagnostic::cleared(false);
-    if !totals.iter().all(|x| x.is_finite()) {
+    if !totals.into_iter().all(|x| finite(x.into())) {
         return d;
     }
     d.sample_count = samples;
@@ -693,6 +693,38 @@ mod tests {
             assert_eq!(format_c_space_e18(value), e18, "{value}");
             assert_eq!(format_c_e6(value), e6, "{value}");
         }
+    }
+
+    #[test]
+    fn complex_device_blocks_preserve_imaginary_support_error() {
+        // Four blocks of eight samples. Only Im M02 varies between blocks.
+        let rows: Vec<_> = (0..32)
+            .map(|i| {
+                let h2 = Complex64::new(1., (i / 8) as f64 - 1.);
+                record_support_sample_complex(
+                    &[Complex64::ONE, Complex64::I, h2, Complex64::ZERO],
+                    1.,
+                )
+                .unwrap()
+            })
+            .collect();
+        let expected = analyze_support(&rows, false);
+        let blocks = [-8., 0., 8., 16.].map(|im| [Complex64::new(8., im), Complex64::from(8.)]);
+        let got = analyze_unit_support_blocks(
+            32,
+            [Complex64::new(32., 16.), Complex64::from(32.)],
+            &blocks,
+        );
+        assert_eq!(got.status, expected.status);
+        // All inputs and sums are small dyadic values.
+        assert_close(got.delta2.im, 0.5, 1e-15, 0., "Im M02");
+        assert_close(
+            got.standard_error2,
+            expected.standard_error2,
+            1e-15,
+            0.,
+            "complex block error",
+        );
     }
 
     #[test]

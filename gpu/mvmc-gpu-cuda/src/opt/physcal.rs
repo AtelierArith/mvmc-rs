@@ -45,6 +45,10 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     "\n",
     include_str!("../fmad_probe.cuh"),
     "\n",
+    include_str!("../pfaffian_panel.cuh"),
+    "\n",
+    include_str!("../resident_complex.cuh"),
+    "\n",
     include_str!("physcal.cu"),
     "\n",
     include_str!("sector.cuh"),
@@ -62,6 +66,8 @@ pub(crate) const PHYS_KERNELS: &[&str] = &[
     "physcal_twist_guided",
     "ls_products",
     "ls_begin",
+    "ls_begin_c",
+    "ls_add_c",
     "ls_add",
     "ls_accumulate",
     "physcal_reduce",
@@ -385,7 +391,10 @@ impl Measurement {
         }
         let output_len = lanczos_offset
             .checked_add(if first {
-                lanczos::OUTPUT + corrected_len + usize::from(weighted) * lanczos::WEIGHTED_OUTPUT
+                lanczos::OUTPUT
+                    + corrected_len
+                    + usize::from(weighted) * lanczos::WEIGHTED_OUTPUT
+                    + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT
             } else {
                 0
             })
@@ -714,7 +723,9 @@ impl Measurement {
                 mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
                     .ok_or("invalid NLanczosSupportMode")?;
             let sums = &output[self.lanczos_offset..];
-            let mut first = if guided {
+            let mut first = if state.model.complex {
+                lanczos::finish_complex(m.n_data_idx_start, mode, weight as usize, sums, report)?
+            } else if guided {
                 lanczos::finish_guided(
                     m.n_data_idx_start,
                     mode,

@@ -75,24 +75,33 @@ extern "C" __global__ void ls_guide_weights(double* stats, double* weights,
 // FSZ failures remove the entire sample before any observable is summed.
 extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double* total,
     double* rows, const double* powers, int walkers, int window, int steps, const int* error,
-    int fsz, int inject) {
+    int fsz, int inject, int complex_mode) {
   if (*error) return;
   double* stats=out+48;
+  // Complex FSZ adds Im M02 for the bin and for each of its 16 blocks.
+  const int stride=3+complex_mode;
+  double* imag=out+75;
+  if (complex_mode && !window) for (int i=0;i<17;++i) imag[i]=0.;
   if (fsz && !window) for (int i=0;i<8;++i) stats[i]=0.;
   *total=0.;
   for (int w=0;w<walkers;++w) {
-    double* row=rows+3*((size_t)window*walkers+w);
+    double* row=rows+stride*((size_t)window*walkers+w);
     row[0]=0.;
     if (weights[w]==0.) continue;
-    double h1=powers[w], h2=powers[walkers+w];
-    if (!isfinite(h1)) {
+    const size_t a=(1+complex_mode)*(size_t)w, b=a+(1+complex_mode)*(size_t)walkers;
+    double h1=powers[a], h2=powers[b];
+    double im1=complex_mode?powers[a+1]:0., im2=complex_mode?powers[b+1]:0.;
+    if (!isfinite(h1) || !isfinite(im1)) {
       if (!fsz) ++stats[3];
       weights[w]=0.; continue;
     }
     if (fsz) {
       ++stats[0];
-      if (window*walkers+w==inject) h2=0./0.;
-      if (weights[w]<0. || !isfinite(h2)) {
+      if (window*walkers+w==inject) {
+        if (complex_mode) im2=0./0.;
+        else h2=0./0.;
+      }
+      if (weights[w]<0. || !isfinite(h2) || !isfinite(im2)) {
         // C reports the first three rejected ordinals and reasons.
         if (stats[1]<3.) {
           int pos=2+2*(int)stats[1];
@@ -108,12 +117,17 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
     row[0]=weight;
     row[1]=weight*h2;
     row[2]=weight*h1*h1;
+    if (complex_mode) {
+      row[2]+=weight*im1*im1;
+      row[3]=weight*im2;
+      imag[0]+=row[3];
+    }
   }
   if (window+1!=steps) return;
   // C partitions by the ordinal among valid samples. Their count becomes
   // known only at the end of the bin. No support rows leave the device.
   int n=walkers*steps, count=0;
-  for (int k=0;k<n;++k) count+=rows[3*(size_t)k]>0.;
+  for (int k=0;k<n;++k) count+=rows[stride*(size_t)k]>0.;
   int blocks=min(count/8,16);
   out[56]=count;
   for (int k=57;k<75;++k) out[k]=0.;
@@ -121,7 +135,7 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
   if (blocks<4) return;
   int ordinal=0;
   for (int k=0;k<n;++k) {
-    const double* row=rows+3*(size_t)k;
+    const double* row=rows+stride*(size_t)k;
     double weight=row[0];
     if (weight==0.) continue;
     int b=(int)((long long)ordinal*blocks/count);
@@ -131,6 +145,7 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
     out[59+b]+=weight;
     out[16+2*b]+=row[1];
     out[17+2*b]+=row[2];
+    if (complex_mode) imag[1+b]+=row[3];
   }
 }
 
@@ -146,25 +161,30 @@ __device__ int ls_occupation(const int* x, int ns, int site, int spin, const int
   return n;
 }
 
+// Model packs real density couplings even in a complex Hamiltonian.
+__device__ double ls_density(double c) { return c; }
+__device__ double ls_density(rcx c) { return c.re; }
+
 // Model expands the three diagonal families into 1, 4 and 2 density
 // products. Regroup each interaction in C order. Hund already has -J.
-__device__ double ls_diagonal(const int* x, int ns, const int* ops, const double* coeff,
+template <class T>
+__device__ double ls_diagonal(const int* x, int ns, const int* ops, const T* coeff,
     int intra, int inter, int nd, const int* op) {
   double d=0.;
   int j=0;
   for (;j<intra;++j) {
     int i=ops[7*(size_t)j];
-    d+=coeff[j]*ls_occupation(x,ns,i,0,op)*ls_occupation(x,ns,i,1,op);
+    d+=ls_density(coeff[j])*ls_occupation(x,ns,i,0,op)*ls_occupation(x,ns,i,1,op);
   }
   for (;j<nd;) {
     const int* term=ops+7*(size_t)j;
     int a=ls_occupation(x,ns,term[0],0,op), b=ls_occupation(x,ns,term[0],1,op);
     int c=ls_occupation(x,ns,term[3],0,op), e=ls_occupation(x,ns,term[3],1,op);
     if (j<intra+4*inter) {
-      d+=coeff[j]*(a+b)*(c+e);
+      d+=ls_density(coeff[j])*(a+b)*(c+e);
       j+=4;
     } else {
-      d+=coeff[j]*(a*c+b*e);
+      d+=ls_density(coeff[j])*(a*c+b*e);
       j+=2;
     }
   }
@@ -204,6 +224,28 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
   powers[walkers+w]=h2;
 }
 
+// FSZ complex powers use the interleaved layout of opt_energy_terms_c.
+// D H and T D both retain the transfer phase. No conjugation occurs
+// until the moment products. A spin flip can change both occupations.
+extern "C" __global__ void ls_begin_c(rcx* powers, const rcx* values, const rcx* coeff,
+    const int* ops, const int* occ, int ns, int intra, int inter, int nd, int nt,
+    int stride, int walkers, const int* error) {
+  int w=blockIdx.x*blockDim.x+threadIdx.x;
+  if (w>=walkers || *error) return;
+  const rcx* v=values+(size_t)w*stride;
+  const int* x=occ+(size_t)w*2*ns;
+  double d=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,nullptr);
+  rcx h1=rc(d,0.);
+  for (int a=nd;a<nd+nt;++a) h1=rc_add(h1,rc_mul(coeff[a],v[a]));
+  rcx h2=rc_scale(h1,d);
+  for (int a=nd;a<nd+nt;++a) {
+    double moved=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,ops+7*(size_t)a);
+    h2=rc_add(h2,rc_mul(coeff[a],rc_scale(v[a],moved)));
+  }
+  powers[w]=h1;
+  powers[walkers+w]=h2;
+}
+
 // C calHCA/calHCACA project the right operator before H acts. Testing the
 // final product alone would allow H to undo a forbidden move. The input is
 // already in the sector, so only the touched sites need checking. A legal
@@ -237,10 +279,24 @@ extern "C" __global__ void ls_add(double* powers, const double* pairs, const dou
   powers[walkers+w]=sum;
 }
 
+// Complex FSZ uses path 0, so every intermediate sector is allowed.
+extern "C" __global__ void ls_add_c(rcx* powers, const rcx* pairs, const rcx* coeff,
+    const int* ops, const int* occ, int ns, int path, int nd, int nt, int first, int count,
+    int walkers, const int* error) {
+  int w=blockIdx.x*blockDim.x+threadIdx.x;
+  if (w>=walkers || *error) return;
+  rcx sum=powers[walkers+w];
+  for (int i=0;i<count;++i) {
+    int t=first+i;
+    sum=rc_add(sum,rc_mul(coeff[t/nt],rc_mul(coeff[t%nt],pairs[(size_t)w*count+i])));
+  }
+  powers[walkers+w]=sum;
+}
+
 // In QQQQ order j=10 holds H² and j=3 holds H times H. Store the block
 // anchors in C support order (M02, M11), matching ls_weighted_rows.
 extern "C" __global__ void ls_accumulate(double* out, const double* powers, int walkers,
-    int window, int steps, int* error, const double* weights) {
+    int window, int steps, int* error, const double* weights, int complex_mode) {
   int j=threadIdx.x;
   if (*error) return;
   double sum=window?out[j]:0;
@@ -250,6 +306,14 @@ extern "C" __global__ void ls_accumulate(double* out, const double* powers, int 
   __syncthreads();
   for (int w=0;w<walkers;++w) {
     double weight=weights?weights[w]:1.;
+    if (complex_mode) {
+      if (weight==0.) continue;
+      const rcx* h=reinterpret_cast<const rcx*>(powers);
+      const rcx q[4]={rc(1.,0.),h[w],h[w],h[walkers+w]};
+      // C prints Re QQQQ. Its support test needs the full complex M02.
+      sum+=weight*rc_mul(rc_conj(q[2*(j/8)+(j/2)%2]),q[2*((j/4)%2)+j%2]).re;
+      continue;
+    }
     double h1=powers[w], h2=powers[walkers+w];
     if (weights && (weight==0. || !isfinite(h2))) continue;
     double q[4]={1,h1,h1,h2};
