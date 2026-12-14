@@ -23,8 +23,9 @@ extern "C" __global__ void stabilized_base(
       A[k] = rc_neg(plane[side*i+j]);
     }
     __syncthreads();
-    rcx pf = rc_block_pfaffian(A, n, tau, u);
-    if (tid == 0) sum.add({rc(1, 0), 0}, rc_mul(ne & 1 ? rc_neg(pf) : pf, plane[side*side]), 0);
+    double scale;
+    rcx pf = rc_block_pfaffian_unblocked(A, n, tau, u, &scale);
+    if (tid == 0) sum.add({ne & 1 ? rc_neg(pf) : pf, scale}, plane[side*side], 0.);
     __syncthreads();
   }
   if (tid == 0) {
