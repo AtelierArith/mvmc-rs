@@ -495,16 +495,16 @@ where
     )
 }
 
-/// Analyze ordered first-step sums reduced on a device. Each valid real or complex
-/// sample has unit weight. Blocks follow the same ordinal partition as
-/// [`analyze_support`]. Each pair is the sum of H² and of the squared magnitude of the local energy.
-pub fn analyze_unit_support_blocks<T: Copy + Into<Complex64>>(
+/// Analyze device sums of unit-weight rows in the ordinal partition of
+/// [`analyze_support`]. Supply M02, M11 for the first step and append M03,
+/// M12 for the second step. All sums use the original, unshifted powers.
+pub fn analyze_unit_support_blocks<T: Copy + Into<Complex64>, const N: usize>(
     samples: usize,
-    totals: [T; 2],
-    blocks: &[[T; 2]],
+    totals: [T; N],
+    blocks: &[[T; N]],
 ) -> SupportDiagnostic {
     if samples == 0 {
-        return SupportDiagnostic::cleared(false);
+        return SupportDiagnostic::cleared(N == 4);
     }
     let count = (samples / 8).min(SUPPORT_MAX_BLOCKS);
     let start = |b: usize| (b as u128 * samples as u128).div_ceil(count as u128);
@@ -515,18 +515,18 @@ pub fn analyze_unit_support_blocks<T: Copy + Into<Complex64>>(
     analyze_weighted_support_blocks(samples, [samples as f64; 2], totals, blocks, &weights)
 }
 
-/// Analyze first-step device totals with positive, non-unit weights.
+/// Analyze M02, M11 and optional M03, M12 device sums with positive weights.
 /// Exclude zero and skipped rows before partitioning by valid ordinal.
 /// The weight pair contains the sum and the sum of squares.
-pub fn analyze_weighted_support_blocks<T: Copy + Into<Complex64>>(
+pub fn analyze_weighted_support_blocks<T: Copy + Into<Complex64>, const N: usize>(
     samples: usize,
     weight_sums: [f64; 2],
-    totals: [T; 2],
-    blocks: &[[T; 2]],
+    totals: [T; N],
+    blocks: &[[T; N]],
     weights: &[f64; SUPPORT_MAX_BLOCKS],
 ) -> SupportDiagnostic {
-    let mut d = SupportDiagnostic::cleared(false);
-    if !totals.into_iter().all(|x| finite(x.into())) {
+    let mut d = SupportDiagnostic::cleared(N == 4);
+    if !matches!(N, 2 | 4) || !totals.into_iter().all(|x| finite(x.into())) {
         return d;
     }
     d.sample_count = samples;
@@ -539,25 +539,21 @@ pub fn analyze_weighted_support_blocks<T: Copy + Into<Complex64>>(
         return d;
     }
     d.block_count = count;
-    let zero = [Complex64::ZERO; SUPPORT_MAX_BLOCKS];
-    let mut m02 = zero;
-    let mut m11 = zero;
-    for (b, &[x, y]) in blocks.iter().enumerate() {
-        m02[b] = x.into();
-        m11[b] = y.into();
+    let mut sums = [Complex64::ZERO; 4];
+    let mut anchors = [[Complex64::ZERO; SUPPORT_MAX_BLOCKS]; 4];
+    for (j, total) in totals.into_iter().enumerate() {
+        sums[j] = total.into();
+        for (b, block) in blocks.iter().enumerate() {
+            anchors[j][b] = block[j].into();
+        }
     }
     finish_support(
         d,
         weight_sums[0],
         weight_sums[1],
-        [
-            totals[0].into(),
-            totals[1].into(),
-            Complex64::ZERO,
-            Complex64::ZERO,
-        ],
+        sums,
         weights,
-        [&m02, &m11, &zero, &zero],
+        anchors.each_ref(),
     )
 }
 
@@ -725,6 +721,51 @@ mod tests {
             0.,
             "complex block error",
         );
+    }
+
+    #[test]
+    fn second_step_device_sums_detect_a_third_anchor_mismatch_on_uneven_blocks() {
+        // F1=i, F2=1 gives M02=M11 and M12=-i. Only M03 varies, over
+        // blocks of 9, 9, 9 and 8 samples. All raw sums are small integers.
+        let rows: Vec<_> = (0..35)
+            .map(|i| {
+                let h3 = Complex64::new(0., (1 + i * 4 / 35) as f64);
+                record_support_sample_complex(
+                    &[Complex64::ONE, Complex64::I, Complex64::ONE, h3],
+                    1.,
+                )
+                .unwrap()
+            })
+            .collect();
+        let anchors = |n: f64, im| {
+            [
+                Complex64::from(n),
+                Complex64::from(n),
+                Complex64::new(0., im),
+                Complex64::new(0., -n),
+            ]
+        };
+        let blocks = [
+            anchors(9., 9.),
+            anchors(9., 18.),
+            anchors(9., 27.),
+            anchors(8., 32.),
+        ];
+        let got = analyze_unit_support_blocks(35, anchors(35., 86.), &blocks);
+        let expected = analyze_support(&rows, true);
+        assert!(got.has_third_anchor);
+        assert_eq!(got.status, SupportStatus::Mismatch);
+        assert_eq!(got.status, expected.status);
+        assert_close(got.delta2.norm(), 0., 1e-15, 0., "second anchor");
+        assert_close(got.delta3.im, 121. / 35., 1e-15, 0., "Im M03-M12");
+        assert_close(
+            got.standard_error3,
+            expected.standard_error3,
+            1e-15,
+            0.,
+            "third anchor block error",
+        );
+        assert_close(got.score3, expected.score3, 1e-15, 0., "third anchor score");
     }
 
     #[test]
