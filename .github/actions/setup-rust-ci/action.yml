@@ -25,8 +25,14 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y libopenblas-dev liblapack-dev libclang-dev libmpich-dev mpich pkg-config
+        # Ubuntu 24.04 provides all of these packages. A third-party feed on
+        # the runner can return 403 even when the Ubuntu mirrors are healthy.
+        sources=()
+        if [[ -s /etc/apt/sources.list.d/ubuntu.sources ]]; then
+          sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+        fi
+        sudo apt-get "${sources[@]}" update --error-on=any
+        sudo apt-get "${sources[@]}" install -y libopenblas-dev liblapack-dev libclang-dev libmpich-dev mpich pkg-config
     - name: Install macOS numerical libraries and MPI
       if: runner.os == 'macOS'
       shell: bash
