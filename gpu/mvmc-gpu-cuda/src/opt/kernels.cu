@@ -402,6 +402,14 @@ __device__ int opt_all_valid(const int* valid,int w,int nq) {
   return all;
 }
 
+// Single-slot Pfaffian ratio, before any diagonal projection factors.
+__device__ double opt_single_ratio(const double* inverse_row, const double* slater_row,
+    const int* e, int n, int split, int ns, int lane) {
+  double sum=0;
+  for (int j=lane;j<n;j+=32) sum+=inverse_row[j]*slater_row[e[j]+(j>=split?ns:0)];
+  return -opt_warp_sum(sum);
+}
+
 // A warp owns each Hamiltonian term. Walkers with an invalid QP plane are
 // evaluated by opt_energy_fallback instead.
 extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
@@ -432,9 +440,7 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
     int ra=da+(a>=split?ns:0),rk=dk+(k>=split?ns:0);
     double ratio=0;
     if(k<0) {
-      double sum=0;
-      for(int j=lane;j<n;j+=32) sum+=M[a*n+j]*S[ra*n2+e[j]+(j>=split?ns:0)];
-      ratio=-opt_warp_sum(sum);
+      ratio=opt_single_ratio(M+a*n,S+(size_t)ra*n2,e,n,split,ns,lane);
     } else {
       double pa=0,pb=0,qa=0,qb=0,bma=0;
       for(int i=lane;i<n;i+=32) {

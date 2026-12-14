@@ -1,0 +1,2 @@
+warning: FSZ Lanczos rejected non-finite local vector rank:0 sample:37.
+warning: FSZ Lanczos rejected 1/100 samples due to non-finite local vectors or numerical candidate rebuild failures.

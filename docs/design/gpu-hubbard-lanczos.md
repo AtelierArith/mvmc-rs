@@ -100,8 +100,8 @@ rank-update path.
 The pair table is tiled to at most 65,536 operators and 1,048,576 FP64
 values (or one column when there are more walkers). Two powers per walker
 remain on the device. The CUDA kernel reduces moments and block sums in
-window-major, walker-minor order. The unguided final download adds 48 doubles
-(384 bytes) per run. Guided runs also return the diagnostic and support
+window-major, walker-minor order. Unguided normal orbitals add 48 doubles
+(384 bytes) per run. Guided and FSZ runs also return the diagnostic and support
 summaries and one weight total per window. The shared CPU support analysis and Lanczos solver
 operate on these summaries. The tenferro CUDA stream owns the allocations
 and orders the launches. The ordered reduction includes block selection
@@ -322,7 +322,20 @@ The [C cases](../../tests/fixtures/fsz_lanczos_809/README.md) include
 fixed and free spins. The packet tests independently expand the
 four-electron Pfaffian to check each walker's first and second powers.
 
-The device computes products directly through intermediate nodes.
-C can instead refactor an intermediate state and reject the sample
-upon numerical failure. CUDA stops on nonfinite results. The C bin
-accounting for rejected samples remains open in [#1006](https://github.com/AtelierArith/mvmc-rs/issues/1006).
+## FSZ numerical rejection (#1006)
+
+As in C `lslocgrn_fsz.c`, a bare projected ratio above 1e-12 in magnitude
+triggers a rebuild check before applying Gutzwiller or Jastrow factors.
+The device reuses the resident Pfaffian and inverse scratch space for
+the intermediate configuration. A singular rebuild rejects the row.
+At a node the endpoint product can still contribute to H², so the kernel
+keeps the direct endpoint calculation.
+
+As in `vmccal_fsz.c`, invalid initial planes and nonfinite local energies
+do not enter the checked count. A failed candidate rebuild or nonfinite
+local vector excludes the row from energy, Green functions and support
+blocks. The device accumulates counts across the bin, including windows
+with no accepted rows. The host checks the totals once before reporting.
+Zero checked rows or more than 1% rejected stops measurement. The
+[C fault injection](../../tests/fixtures/fsz_lanczos_809/README.md) checks
+that 1/100 warns and retains 99 rows while 1/99 stops.

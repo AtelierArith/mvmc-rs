@@ -13,6 +13,18 @@ pub use stabilized::{
 
 use num_complex::Complex64;
 
+/// C vmccal_fsz.c, finalizeLanczosFSZAccounting. Apply after summing
+/// across all ranks or device windows and before reporting support.
+pub fn validate_fsz_lanczos_counts(checked: i64, rejected: i64) -> Result<(), String> {
+    if checked <= 0 {
+        return Err("FSZ Lanczos checked zero samples.".into());
+    }
+    if rejected > checked / 100 {
+        return Err(format!("FSZ Lanczos rejected {rejected}/{checked} samples (>1%); biased output will not be written."));
+    }
+    Ok(())
+}
+
 /// The selected two-step Lanczos estimate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LanczosEnergy {

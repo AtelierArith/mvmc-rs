@@ -1,0 +1,2 @@
+warning: FSZ Lanczos rejected non-finite local vector rank:0 sample:37.
+Error: FSZ Lanczos rejected 1/99 samples (>1%); biased output will not be written.

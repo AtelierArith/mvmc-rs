@@ -76,3 +76,86 @@ for pair in real_fixed complex_free real_free; do
 done
 cargo nextest run --locked -p mvmc-cli --test issue809_fsz_lanczos --cargo-profile test-fast
 ```
+
+## Numerical rejection boundary (#1006)
+
+`expected_real_free_reject` uses `namelist_real_free.def` and
+`initial_real.dat` with 100 samples. The unmodified C binary's
+`MVMC_LANCZOS_TEST_NONFINITE_SAMPLE=37` sets the fourth real local
+Lanczos entry to NaN after constructing the vector for zero-based sample
+37. This is a measurement fault. The saved state still includes that
+sample (sites 0, 2, 3, 1 and spins 0, 1, 1, 0). The no-fault probe
+produced the same 100-sample dump. Its 99-sample run also reproduced the
+prefix of every saved electron array.
+
+In C v1.5.0 `src/mVMC/vmccal_fsz.c` (SHA-256
+`71d5b8d2cb598f9222903af160a517f4a98a3d3babcc0034fb4a64f3f9d72c40`),
+lines 1366–1431 skip a failed matrix calculation, nonfinite weight or
+nonfinite sum of real and imaginary energy components before counting
+a checked sample. Lines 1431–1499 count a numerical candidate failure
+or nonfinite local vector as a rejection. Such a sample contributes
+neither support data nor ordinary observables, Green functions or moments.
+Lines 784–812 sum counts across the parent communicator. Zero checked
+samples abort. With positive rejections, C warns if
+`100 * rejected <= checked` and aborts otherwise.
+
+* `warning.txt` captures 1/100. The six reports use 99 retained samples
+  and the strict support check passed with 12 blocks.
+* `error.txt` captures 1/99. C exited with status 1 and wrote no
+  measurements. Use the first 99 saved samples to replay this case.
+
+After setting `root`, `vmc` and `probe` as above, run in Bash. The C
+oracle dump checks each retained index and occupation against the probe.
+
+```bash
+set -eu
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+work=$(mktemp -d)
+dst="$root/expected_real_free_reject"
+mkdir -p "$dst"
+ln -s "$root/../backflow_fsz_809" "$work/"
+ln -s "$root/../guide_809" "$work/"
+for n in 100 99; do
+  mkdir "$work/$n"
+  cd "$work/$n"
+  cp "$root"/*.{def,dat} .
+  sed -i "s/^NVMCSample .*/NVMCSample $n/" modpara_free.def
+  args=(-e namelist_real_free.def initial_real.dat)
+  unset MVMC_LANCZOS_TEST_NONFINITE_SAMPLE MVMC_LANCZOS_ORACLE_DUMP
+  "$probe" "${args[@]}" >control.log 2>&1
+  mv output control
+  mv state_dump_000.txt control.txt
+  export MVMC_LANCZOS_TEST_NONFINITE_SAMPLE=37
+  rc=0
+  MVMC_LANCZOS_ORACLE_DUMP=1 "$vmc" "${args[@]}" >run.log 2>&1 || rc=$?
+  awk -v n="$n" '
+    NR==FNR {if ($1=="ele_num") for(i=2;i<=NF;i++) occ[i-2]=$i; next}
+    {
+      s=FNR-1+(FNR>37)
+      if($1!="sample" || $2!=s) exit 1
+      for(j=0;j<8;j++) if($(4+j)!=occ[8*s+j]) exit 1
+    }
+    END {if(FNR!=n-1) exit 1}
+  ' control.txt lanczos_oracle_fsz.dat
+  files=(zvo_{out,cisajs,cisajscktalt,ls_out,ls_qqqq,ls_support}_001.dat)
+  if test "$n" = 100; then
+    test "$rc" = 0
+    grep 'FSZ Lanczos rejected' run.log >"$dst/warning.txt"
+    mv output plain
+    "$probe" "${args[@]}" >probe.log 2>&1
+    cmp control.txt state_dump_000.txt
+    cp state_dump_000.txt "$dst/state.txt"
+    for f in "${files[@]}"; do
+      cmp "plain/$f" "output/$f"
+      sed 's/[[:space:]]*$//;/^$/d' "plain/$f" >"$dst/$f"
+    done
+  else
+    test "$rc" = 1
+    grep 'FSZ Lanczos rejected' run.log >"$dst/error.txt"
+    for f in "${files[@]}"; do test ! -s "output/$f"; done
+    awk 'NR==FNR {a[$1]=$0; next} /^ele_/ && index(a[$1],$0)!=1 {exit 1}' \
+      "$dst/state.txt" control.txt
+  fi
+done
+unset MVMC_LANCZOS_TEST_NONFINITE_SAMPLE
+```

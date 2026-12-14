@@ -71,12 +71,14 @@ extern "C" __global__ void ls_guide_weights(double* stats, double* weights,
   }
 }
 
-// H1 skips also remove the ordinary energy and Green rows. H2 failures
-// only remove the QQQQ and support rows (C vmccal.c).
-extern "C" __global__ void ls_guide_rows(double* out, double* weights, double* total,
-    double* rows, const double* powers, int walkers, int window, int steps, const int* error) {
+// Guided H2 failures remove only the QQQQ and support rows (vmccal.c).
+// FSZ failures remove the entire sample before any observable is summed.
+extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double* total,
+    double* rows, const double* powers, int walkers, int window, int steps, const int* error,
+    int fsz, int inject) {
   if (*error) return;
   double* stats=out+48;
+  if (fsz && !window) for (int i=0;i<8;++i) stats[i]=0.;
   *total=0.;
   for (int w=0;w<walkers;++w) {
     double* row=rows+3*((size_t)window*walkers+w);
@@ -84,7 +86,21 @@ extern "C" __global__ void ls_guide_rows(double* out, double* weights, double* t
     if (weights[w]==0.) continue;
     double h1=powers[w], h2=powers[walkers+w];
     if (!isfinite(h1)) {
-      ++stats[3]; weights[w]=0.; continue;
+      if (!fsz) ++stats[3];
+      weights[w]=0.; continue;
+    }
+    if (fsz) {
+      ++stats[0];
+      if (window*walkers+w==inject) h2=0./0.;
+      if (weights[w]<0. || !isfinite(h2)) {
+        // C reports the first three rejected ordinals and reasons.
+        if (stats[1]<3.) {
+          int pos=2+2*(int)stats[1];
+          stats[pos]=window*walkers+w;
+          stats[pos+1]=weights[w]<0.;
+        }
+        ++stats[1]; weights[w]=0.; continue;
+      }
     }
     double weight=weights[w];
     *total+=weight;
@@ -222,7 +238,7 @@ extern "C" __global__ void ls_add(double* powers, const double* pairs, const dou
 }
 
 // In QQQQ order j=10 holds H² and j=3 holds H times H. Store the block
-// anchors in C support order (M02, M11), matching ls_guide_rows.
+// anchors in C support order (M02, M11), matching ls_weighted_rows.
 extern "C" __global__ void ls_accumulate(double* out, const double* powers, int walkers,
     int window, int steps, int* error, const double* weights) {
   int j=threadIdx.x;
