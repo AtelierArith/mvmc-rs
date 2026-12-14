@@ -900,6 +900,13 @@ impl Model {
             };
             let m = &data.modpara;
             let nt = lanczos_actions(&data);
+            // C readdef.c rejects hops in a pure spin system and hop-only
+            // sampling with any local spins. Check before allocating walkers.
+            if nlocal > 0 && (path == 0 || (nlocal == 2 * ne && path != 2)) {
+                return Err(
+                    "local spins require NExUpdatePath=1 or 2, and pure spins require 2".into(),
+                );
+            }
             if !matches!(m.lanczos_mode, 1 | 2)
                 || (m.lanczos_mode == 2 && m.lanczos_guide_eps != 0.)
                 || m.lanczos_step != 1
@@ -907,10 +914,9 @@ impl Model {
                 || !m.lanczos_guide_eps.is_finite()
                 || m.lanczos_guide_eps < 0.
                 || !matches!(m.lanczos_support_mode, 0 | 1)
-                || !matches!(m.nex_update_path, 0 | 1)
+                || !matches!(m.nex_update_path, 0..=2)
                 || complex
                 || fsz
-                || nlocal != 0
                 || nrbm != 0
                 || !backflow.is_empty()
                 || data.independent_lanczos()
@@ -918,7 +924,7 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal Hubbard, spin-conserving one- or two-pair interactions, path 0 or 1, no RBM or BackFlow".into());
+                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal orbitals, spin-conserving one- or two-pair interactions, path 0, 1 or 2, no RBM or BackFlow".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())

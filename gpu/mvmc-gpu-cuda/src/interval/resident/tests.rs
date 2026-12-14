@@ -1613,6 +1613,11 @@ fn lanczos_repair_growth_and_zero_recovery() {
 #[test]
 #[ignore = "requires CUDA"]
 fn lanczos_repair_refreshes_multiwarp_exchange() {
+    check_multiwarp_exchange(false);
+    check_multiwarp_exchange(true);
+}
+
+fn check_multiwarp_exchange(kondo: bool) {
     use mvmc_gpu::{pfaffian_inverse_batched, testkit::random_planes, Backend};
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let (n, ne, ns) = (66, 33, 66);
@@ -1643,7 +1648,15 @@ fn lanczos_repair_refreshes_multiwarp_exchange() {
         params: &[],
     };
     let mut r = ResidentInterval::prepare(&mut backend, g, &host, 1, 79).unwrap();
-    r.set_moves(&mut backend, &vec![0; ns], 1.).unwrap();
+    // The zero packet exchanges slots 0 and ne. Make the first site local
+    // in the mixed case and require the same selective repair and counters.
+    let mut local = vec![0; ns];
+    if kondo {
+        local[0] = 1;
+        local[1] = 1;
+    }
+    r.set_moves(&mut backend, &local, if kondo { 0.5 } else { 1. })
+        .unwrap();
     r.delayed_updates = false;
     r.repair = mvmc_core::sampling::repair::RepairSettings {
         enabled: true,

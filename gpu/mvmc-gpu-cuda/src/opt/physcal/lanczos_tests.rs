@@ -1,5 +1,6 @@
 mod corrected;
 mod guide;
+mod local;
 
 use super::*;
 use crate::opt::{
@@ -337,32 +338,166 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
                 // Require a nontrivial H² measurement with no Transfer terms.
                 assert!(powers[w..].iter().any(|v| v.abs() > 1e-12));
             }
-            let mut expected = [Complex64::ZERO; 16];
-            for (walker, row) in cfg.chunks_exact(2 * state.model.ne).enumerate() {
-                let ip = amplitude(&cpu, row);
-                let a = power(&cpu, row, 1) / ip;
-                let b = power(&cpu, row, 2) / ip;
-                // Up to six electrons and twelve QP planes. H² can now
-                // move four electrons. Keep the original Pfaffian bound.
-                for (x, y) in [(powers[walker], a), (powers[w + walker], b)] {
-                    assert!(
-                        (x - y).abs() <= 2e-11 * y.abs().max(1.),
-                        "{interaction:?} sp={sp} {row:?} got {x} expected {y}"
+            check_endpoint_powers(
+                &cpu,
+                &cfg,
+                &powers,
+                &sums[m.lanczos_offset..],
+                &format!("{interaction:?} sp={sp}"),
+            );
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn check_endpoint_powers(cpu: &Cpu, cfg: &[i32], powers: &[f64], sums: &[f64], case: &str) {
+    let w = powers.len() / 2;
+    assert_eq!(cfg.len(), 2 * w * cpu.data.modpara.nelec as usize);
+    assert!(sums.len() >= 16);
+    let mut expected = [Complex64::ZERO; 16];
+    for (walker, row) in cfg
+        .chunks_exact(2 * cpu.data.modpara.nelec as usize)
+        .enumerate()
+    {
+        let ip = amplitude(cpu, row);
+        let a = power(cpu, row, 1) / ip;
+        let b = power(cpu, row, 2) / ip;
+        // Up to six electrons and twelve QP planes. H² can now
+        // move four electrons. Keep the original Pfaffian bound.
+        for (x, y) in [(powers[walker], a), (powers[w + walker], b)] {
+            assert!(
+                (x - y).abs() <= 2e-11 * y.abs().max(1.),
+                "{case} {row:?} got {x} expected {y}"
+            );
+        }
+        mvmc_core::lanczos::accumulate_lanczos_qqqq(&mut expected, 1., a.into(), b.into(), false)
+            .unwrap();
+    }
+    for (x, y) in sums.iter().zip(expected) {
+        assert!((x - y.re).abs() <= 5e-11 * y.re.abs().max(1.), "{x} vs {y}");
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_local_spin_supplied_tape_and_full_endpoints() {
+    use crate::opt::localspin_tests::assert_local_spins;
+    const W: usize = 16;
+    // Draw the five words of each proposal explicitly on the replay stream.
+    // The other stream draws internally, including for illegal proposals.
+    fn words(backend: &mut CudaEngine, state: &mut State) -> Vec<u32> {
+        with_raw_exec(backend, "ls.local.rng", |exec| {
+            let mut buf = exec.alloc_bytes(4 * 5 * W)?;
+            state.resident.rng.fill_u32(exec, &mut buf, 5 * W)?;
+            download(exec, &buf, 5 * W)
+        })
+        .unwrap()
+    }
+    with_runtime(0, |backend| {
+        for (case, path_id, nlocal) in [("spin", 2, 4), ("kondo", 1, 2)] {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/guide_809/local")
+                .join(case)
+                .join("corrected/namelist.def");
+            let path = edited_from(
+                &source,
+                &format!("ls-local-{case}"),
+                &[("modpara.def", "NLanczosMode 2", "NLanczosMode 1")],
+            );
+            let config = OptConfig {
+                walkers: Some(W),
+                warmup: Some(0),
+                interval: Some(1),
+                nsteps: 1,
+                seed: Some(79),
+                ..Default::default()
+            };
+            let prepare = |backend: &mut CudaEngine| -> Result<State, String> {
+                let model = Model::prepare_physcal(
+                    &path,
+                    &config,
+                    Some(&path.with_file_name("zqp_opt.dat")),
+                )?;
+                let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+                state.resident.delayed_updates = false;
+                state.initialize(backend)?;
+                Ok(state)
+            };
+            let mut replay = prepare(backend)?;
+            let mut live = prepare(backend)?;
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            assert_eq!(replay.model.data.modpara.nex_update_path, path_id);
+            assert_eq!(replay.model.repair.enabled, path_id == 1);
+            assert_eq!(replay.model.localspins.iter().sum::<i32>(), nlocal);
+            let mut cpu = Cpu::new(&replay.model, &replay.model.parameters);
+            let mut cfg = replay.resident.snapshot(backend)?.ele;
+            assert_eq!(cfg, live.resident.snapshot(backend)?.ele);
+            assert_local_spins(&replay.model, &cfg);
+            let mut moves = [0usize; 3];
+            for step in 0..16 {
+                let tape = words(backend, &mut replay);
+                let (expected, accepted, margin) = crate::opt::dh_tests::replay_with(
+                    &mut cpu,
+                    &replay.model,
+                    &cfg,
+                    &tape,
+                    W,
+                    1,
+                    |cpu, e| overlap(cpu, e),
+                );
+                assert!(margin > 1e-9, "{case} step {step} margin {margin}");
+                replay.resident.advance_with_tape(backend, &tape)?;
+                live.resident.advance(backend)?;
+                for state in [&mut replay, &mut live] {
+                    let got = state.resident.snapshot(backend)?.ele;
+                    assert_local_spins(&state.model, &got);
+                    assert_eq!(got, expected, "{case} step {step}");
+                    assert_eq!(
+                        state.resident.accepted(backend)?,
+                        accepted,
+                        "{case} step {step}"
                     );
                 }
-                mvmc_core::lanczos::accumulate_lanczos_qqqq(
-                    &mut expected,
-                    1.,
-                    a.into(),
-                    b.into(),
-                    false,
-                )
-                .unwrap();
+                let n = 2 * replay.model.ne;
+                for (before, after) in cfg.chunks_exact(n).zip(expected.chunks_exact(n)) {
+                    let changed = before.iter().zip(after).filter(|(x, y)| x != y).count();
+                    moves[changed] += 1;
+                }
+                cfg = expected;
             }
-            for (x, y) in sums[m.lanczos_offset..].iter().zip(expected) {
-                assert!((x - y.re).abs() <= 5e-11 * y.re.abs().max(1.), "{x} vs {y}");
-            }
-            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            assert_eq!(words(backend, &mut replay), words(backend, &mut live));
+            // Count changed electron slots. Spin-only walkers exchange two
+            // opposite spins. Kondo walkers can also hop between mobile sites.
+            assert!(moves[2] > 0, "{case} no accepted exchanges");
+            assert_eq!(moves[1] > 0, path_id == 1, "{case} {moves:?}");
+            let ops = Operators::prepare(&replay.model)?;
+            let m = Measurement::prepare(backend, ops, &replay, false)?;
+            let ls = m.lanczos.as_ref().unwrap();
+            let before = raw_exec_counters();
+            with_raw_exec(backend, "ls.local.observe", |exec| {
+                m.observe(exec, &replay, 0)
+            })
+            .unwrap();
+            let traffic = raw_exec_counters() - before;
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (0, 0, 1)
+            );
+            replay.resident.check_status(backend)?;
+            let (powers, sums) = with_raw_exec(backend, "ls.local.powers", |exec| {
+                Ok((
+                    download::<f64>(exec, &ls.powers, 2 * W)?,
+                    download::<f64>(exec, &m.means, m.output_len)?,
+                ))
+            })
+            .unwrap();
+            check_endpoint_powers(&cpu, &cfg, &powers, &sums[m.lanczos_offset..], case);
         }
         Ok(())
     })
@@ -476,7 +611,7 @@ fn lanczos_step_two_is_rejected_before_allocation() {
     let error = Model::prepare_physcal(&path, &OptConfig::default(), None)
         .err()
         .unwrap();
-    assert!(error.contains("first-step real normal Hubbard"), "{error}");
+    assert!(error.contains("first-step real normal orbitals"), "{error}");
 }
 
 #[test]

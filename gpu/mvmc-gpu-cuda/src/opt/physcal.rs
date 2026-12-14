@@ -162,7 +162,7 @@ pub struct PhysCalResult {
     pub twist: Vec<Complex64>,
 }
 
-/// Run normal-orbital Gutzwiller/Jastrow(/DH2/DH4/RBM/OptTrans) PhysCal, including first-step real Hubbard Lanczos;
+/// Run normal-orbital Gutzwiller/Jastrow(/DH2/DH4/RBM/OptTrans) PhysCal, including first-step real Lanczos;
 /// complex orbitals follow C's complex path (#678).
 /// Input parsing, fresh initialization, sampling and final host results belong
 /// to this call. RNG and intermediate configurations/observables stay on CUDA.
