@@ -207,7 +207,7 @@ pub struct OptResult {
 /// real RBM factors, real OptTrans weights, local spins and `NExUpdatePath`
 /// 1/2 exchanges, with direct SR or, for `NSRCG != 0`, the C SR-CG algorithm.
 /// Complex normal-orbital inputs (Gutzwiller/Jastrow, complex QP weights and
-/// coefficients, exchanges) use C's complex path with direct SR (#678).
+/// coefficients, exchanges and projected paths 4–6) use C's complex path with direct SR (#678).
 /// Unsupported modes fail before allocating CUDA state.
 pub fn run_gpu_para_opt_from_namelist(
     path: impl AsRef<Path>,
@@ -1010,6 +1010,7 @@ impl State {
                             !m.nbody.is_empty() || !m.data.n_body_g.is_empty(),
                         )),
                         self.sample_weight_args(exec)?[0],
+                        Arg::I(m.projected_path),
                     ],
                 )
             };
@@ -1112,6 +1113,7 @@ impl State {
                         p(&self.resident.error)?,
                         p(&self.resident.valid)?,
                         Arg::I(i32::from(m.fsz)),
+                        Arg::I(m.projected_path),
                     ],
                 )?;
             }

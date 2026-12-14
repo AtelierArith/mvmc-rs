@@ -589,7 +589,7 @@ impl ResidentInterval {
         // remainder. Masked kernels are no-ops once each walker has completed.
         let rounds = 1 + hops.div_ceil(g.nsite + 1);
         if s.complex {
-            return self.enqueue_complex_hops(exec, &module, hops, rounds);
+            return self.enqueue_complex_hops(exec, &module, hops, rounds, reset_accepts);
         }
         let (threads, groups, shared) = launch_geometry(g);
         // SAFETY: dimensions validated at construction, buffers remain resident
@@ -689,6 +689,7 @@ impl ResidentInterval {
         module: &RawModule,
         hops: usize,
         rounds: usize,
+        reset_accepts: bool,
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
@@ -700,7 +701,9 @@ impl ResidentInterval {
         // FP64 lanes, and complex_shared_bytes was checked at setup.
         unsafe {
             exec.zero_bytes(exec.ptr(&s.hop_off)?, g.walkers * 4)?;
-            exec.zero_bytes(exec.ptr(&self.total_accepts)?, g.walkers * 4)?;
+            if reset_accepts {
+                exec.zero_bytes(exec.ptr(&self.total_accepts)?, g.walkers * 4)?;
+            }
             for _ in 0..if backflow { 1 } else { rounds } {
                 exec.launch(
                     module.function(if complex_warp_updates(g) {
@@ -723,7 +726,7 @@ impl ResidentInterval {
                         p(&s.gutz)?,
                         p(&s.jast)?,
                         p(&s.params)?,
-                        p(&s.tape)?,
+                        p(self.tape().0)?,
                         i(hops),
                         p(&s.hop_off)?,
                         i(g.n),
@@ -746,6 +749,8 @@ impl ResidentInterval {
                         Arg::D(self.flip_fraction),
                         bf_data,
                         bf_params,
+                        i(self.tape().1),
+                        Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
                     ],
                 )?;
                 if !backflow {

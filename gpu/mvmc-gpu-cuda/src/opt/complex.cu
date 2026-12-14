@@ -165,7 +165,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const rcx* inv, const rcx* pf,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error,
-    const int* valid, int fsz) {
+    const int* valid, int fsz, int projected_path) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= terms * batch || *error) return;
@@ -178,7 +178,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
   // Complex FSZ walkers (#714 (c)) hold rs per slot and rs-encoded operators.
   const int split = fsz ? n : ne;
   int a, k, da, dk;
-  int resolved = opt_resolve_any(op, map, e, ne, ns, fsz, a, k, da, dk);
+  int resolved = opt_resolve_any(op, map, e, ne, ns, fsz, a, k, da, dk, projected_path);
   if (resolved) {
     if (!lane) values[index] = rc(resolved > 0 ? 1.0 : 0.0, 0.0);
     return;
@@ -231,7 +231,8 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const int* valid, rcx* fac,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz,
-    const int* bf_data, const rcx* bf_params, int has_nbody, const double* sample_weights) {
+    const int* bf_data, const rcx* bf_params, int has_nbody, const double* sample_weights,
+    int projected_path) {
   int w = blockIdx.x, tid = threadIdx.x, n = 2 * ne, n2 = 2 * ns, split = fsz ? n : ne;
   if (w>=batch || *error || (sample_weights && sample_weights[w]==0.0)) return;
   const bool fast=!bf_data && opt_all_valid(valid,w,nq);
@@ -253,7 +254,7 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
       if (!tid) {
         s_ip=rc(0,0);
         s_resolved=opt_nbody(op,ops+7*(size_t)terms,rs,e,n,split,occ+w*n2,
-            ns,ng,nj,gutz,jast,proj,s_delta) ? 0 : -1;
+            ns,ng,nj,gutz,jast,proj,s_delta,projected_path) ? 0 : -1;
       }
       __syncthreads();
       if (s_resolved) {
@@ -264,7 +265,7 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
     } else {
       if (!tid) {
         int a, k, da, dk;
-        s_resolved = opt_resolve_any(op, map, e, ne, ns, fsz, a, k, da, dk);
+        s_resolved = opt_resolve_any(op, map, e, ne, ns, fsz, a, k, da, dk, projected_path);
         s_a = a;
         s_k = k;
         s_da = da;
