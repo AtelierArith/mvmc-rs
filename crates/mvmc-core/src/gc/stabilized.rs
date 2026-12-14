@@ -66,6 +66,13 @@ pub(crate) fn model<'a>(
     data: &'a ExpertModeData,
     state: &'a VmcOptimizationState,
 ) -> Result<impl Model + 'a, String> {
+    grand(data, state)
+}
+
+fn grand<'a>(
+    data: &'a ExpertModeData,
+    state: &'a VmcOptimizationState,
+) -> Result<Grand<'a>, String> {
     let chain = Chain::new(data)?;
     let wave = Wave::new(data, &state.slater_matrix)?;
     let sectors = chain.sectors(None, &|x| wave.log_abs(x))?;
@@ -184,6 +191,16 @@ impl Grand<'_> {
         }
     }
 
+    fn row(&self, x: &[usize], num: &[i64]) -> BTreeMap<Vec<usize>, C> {
+        let mut row = BTreeMap::new();
+        row.insert(
+            x.to_vec(),
+            observables::calculate_hamiltonian_diagonal(num, self.data),
+        );
+        self.transfers(x, num, |y, h| *row.entry(y).or_default() += h);
+        row
+    }
+
     fn base(&self, x: &[usize], cnt: &[i64]) -> Estimate {
         let mut psi = Estimate::default();
         if self.wave.forbidden(x) {
@@ -233,13 +250,7 @@ impl Grand<'_> {
         if values.len() <= order {
             let first = values.len();
             values.resize(order + 1, Estimate::default());
-            let mut row = BTreeMap::new();
-            row.insert(
-                x.to_vec(),
-                observables::calculate_hamiltonian_diagonal(&num, self.data),
-            );
-            self.transfers(x, &num, |y, h| *row.entry(y).or_default() += h);
-            for (y, h) in row {
+            for (y, h) in self.row(x, &num) {
                 if h == C::ZERO {
                     continue;
                 }
@@ -265,6 +276,33 @@ impl Grand<'_> {
         values.truncate(order + 1);
         Ok(values)
     }
+}
+
+/// Visit sorted Fock states once during device preparation. Each callback
+/// receives its projection log, selection-rule mask and ordered Hamiltonian
+/// row with coincident targets combined in C order.
+pub fn visit_stabilized_rows(
+    data: &ExpertModeData,
+    state: &VmcOptimizationState,
+    states: impl IntoIterator<Item = Vec<usize>>,
+    mut visit: impl FnMut(f64, bool, BTreeMap<Vec<usize>, C>),
+) -> Result<(), String> {
+    let model = grand(data, state)?;
+    for x in states {
+        if !x.len().is_multiple_of(2)
+            || x.last().is_some_and(|&k| k >= 2 * model.chain.sites)
+            || x.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("expected increasing even GC Fock state".into());
+        }
+        let (num, cnt) = counts(data, &x);
+        visit(
+            log_proj_val(&cnt, data),
+            model.wave.forbidden(&x),
+            model.row(&x, &num),
+        );
+    }
+    Ok(())
 }
 
 impl Model for Grand<'_> {
@@ -416,6 +454,17 @@ impl Numbers {
         samples_per_chain: usize,
         coeff: &[Amplitude],
     ) -> Result<(), String> {
+        let coefficients = coeff.iter().map(|c| c.as_complex()).collect::<Vec<_>>();
+        let s = self.format(chains, samples_per_chain, &coefficients)?;
+        std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn format(
+        &self,
+        chains: usize,
+        samples_per_chain: usize,
+        coeff: &[C],
+    ) -> Result<String, String> {
         let sites = self.hist.len() / 2;
         let total = chains * samples_per_chain;
         let blocks = self.blocks.len();
@@ -444,8 +493,8 @@ impl Numbers {
             return Err("negative GC Lanczos number variance".into());
         }
         let mut s=format!("# gc_power_lanczos_number source=final error=conditional_fixed_coefficients sites={sites} chains={chains} samples_per_chain={samples_per_chain} final_samples={total} blocks={blocks}\n");
-        let c0 = coeff[0].as_complex();
-        let c1 = coeff[1].as_complex();
+        let c0 = coeff[0];
+        let c1 = coeff[1];
         writeln!(
             s,
             "# c0_re={:.18e} c0_im={:.18e} c1_re={:.18e} c1_im={:.18e}",
@@ -467,6 +516,16 @@ impl Numbers {
         for (id, [count, sum, sq]) in self.blocks.iter().enumerate() {
             writeln!(s, "block {id} {count:.0} {sum:.18e} {sq:.18e}").unwrap();
         }
-        std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+        Ok(s)
     }
+}
+
+/// Format GC number statistics from one resident stabilized chain.
+pub fn stabilized_number_report(
+    hist: Vec<i64>,
+    blocks: Vec<[f64; 3]>,
+    samples: usize,
+    coeff: [C; 2],
+) -> Result<String, String> {
+    Numbers { hist, blocks }.format(1, samples, &coeff)
 }
