@@ -45,6 +45,18 @@ K=`NDataQtySmp`, with `interval = NVMCInterval * Nsite` and
 combine consecutive windows into larger bins when comparing with C's bins.
 Windows can be correlated and are not independent restarts.
 
+The [resident tape](gpu-resident-opt.md#command-line-optimization) holds
+20 bytes per ordinary proposal per walker and is refilled in chunks
+of up to 64 MiB or one ensemble hop, whichever is larger. Warmup and
+interval each allow up to 2,147,483,647 proposals per walker.
+
+On `witch` (RTX 3060 device 0), `resident_long_warmup_is_bounded` used
+32,768 real FSZ walkers, four sites, path 0, 3,300 warmup sweeps and one
+measurement window. The 432,537,600 warmup proposals consumed 2,162,688,000
+words in 130 chunks through a 66,846,720-byte tape. Warmup and measurement
+took 16.95 s with no host transfers and one synchronization. The time
+including input preparation, initialization and result collection was 17.36 s.
+
 `PhysCalResult::energy_windows` contains K `EnergyWindow` records with mean
 energy (real and imaginary parts) and `energy_second_moment`. The latter is
 `mean(|E_loc|²)`, following C 1.4.0 `vmccal.c:200` (`conj(e)*e`) and `:443`
@@ -113,10 +125,14 @@ The [#729 paired API report](../../benchmark/gpu_physcal_windows_729/README.md)
 records L16/L128 timings with Green history off, unchanged transfer and
 synchronization counts, and the additional 24 bytes per energy window.
 
+For real and complex orbitals, [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
+are available without local spins or BackFlow. General orbitals allow paths 4 and 5.
+Path 6 requires normal orbitals. These paths require `NLanczosMode=0` and `NSplitSize=1`.
+
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
 operators whose individual pairs conserve spin, `NExUpdatePath` 0, 1 or 2 with optional local spins
 (#660, see [GPU-resident Opt](gpu-resident-opt.md)), optional DH2/DH4 factors (#665), optional real RBM factors (#667), optional real OptTrans weights (#674, fixed at their input values),
-`NSplitSize=1`, and no Lanczos. Complex normal orbitals (#678) follow C's
+`NSplitSize=1`. For the restricted first step see [Hubbard Lanczos](gpu-hubbard-lanczos.md). Complex normal orbitals (#678) follow C's
 complex path with Gutzwiller/Jastrow projections, complex QP weights and
 coefficients and exchanges; `PhysCalResult` then reports the imaginary parts
 in its `*_imag` fields (zeros for real inputs), and TwoBodyGEx is C's

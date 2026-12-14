@@ -11,7 +11,9 @@
 // The proposal and decision contract is the Julia GPU tape of
 // interval_kernels.cu (five words per proposal, empty-destination hops,
 // exchange threshold word 3, log-space acceptance with the 1e-100 overlap
-// floor). Updates are immediate C rank-two updates (no delayed queue, no
+// floor). Projected paths 4–6 share the real sampler's capped C packets
+// and use full candidate Pfaffians for exchanges and doublon hops.
+// Updates are immediate C rank-two updates (no delayed queue, no
 // paired factor). The #573 per-plane validity is kept: a walker with an
 // invalid plane or an exchange proposal scores the candidate with full
 // complex Pfaffians, and such an accept, or an accept whose candidate plane
@@ -105,14 +107,14 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     int spin_free, \
     double flip_fraction, \
     const int* bf_data, \
-    const rcx* bf_params
+    const rcx* bf_params, int tape_width, int projected_path
 #define MVMC_COMPLEX_HOP_FORWARD \
     ele, occ, inv, pf, aw, logip, \
     slater, weights, gutz, jast, params, tape, \
     total_hops, hop_off, n, ne, nsite, nqp, \
     ngutz, nproj, hops_done, rebuild, accepts, total_accepts, \
     error, valid, fac, work, exchange_fraction, fsz, \
-    spin_free, flip_fraction, bf_data, bf_params
+    spin_free, flip_fraction, bf_data, bf_params, tape_width, projected_path
 
 template <bool WarpUpdates>
 __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAMS) {
@@ -138,8 +140,8 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
   int* valid_w = valid + (size_t)w * nqp;
   rcx* fac_w = fac + (size_t)w * nqp * n * n;
   rcx* work_w = work + (size_t)w * nqp * n * n;
-  const unsigned int* tape_w = tape + (size_t)w * 5;
-  const size_t tape_stride = 5 * (size_t)gridDim.x;
+  const unsigned int* tape_w = tape + (size_t)w * tape_width;
+  const size_t tape_stride = tape_width * (size_t)gridDim.x;
   const int split = fsz ? n : ne;
   const ResidentBackflow bf{bf_data, bf_params, nsite, fsz != 0};
   __shared__ int s_rank, s_exchange, s_partner, s_from, s_to, s_pfrom, s_pto;
@@ -159,8 +161,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
     if (tid == 0) {
       // No local spins in complex mode (rejected on the host), so a local
       // spin flip proposal is always invalid.
-      const ResidentMove m = resident_propose(t, ele_w, occ_w, nullptr, n, ne, nsite,
-                                              exchange_fraction, flip_fraction, fsz, spin_free);
+      const ResidentMove m = projected_path
+          ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, tape_width, projected_path,
+                                       fsz, spin_free)
+          : resident_propose(t, ele_w, occ_w, nullptr, n, ne, nsite,
+                             exchange_fraction, flip_fraction, fsz, spin_free);
       s_exchange = m.exchange;
       s_partner = m.partner;
       s_from = m.from;
@@ -169,6 +174,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       s_pto = m.pto;
       mvw[0] = m.valid;
       mvw[1] = m.msa;
+      mvw[2] = m.acceptance_word;
     }
     __syncthreads();
     const int msa = mvw[1];
@@ -185,7 +191,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       occ_w[from] = 0;
       occ_w[to] = 1;
       if (exchange) {
-        ele_w[partner] = fsz ? pto : ri;
+        ele_w[partner] = fsz ? pto : pto % nsite;
         occ_w[pfrom] = 0;
         occ_w[pto] = 1;
       }
@@ -220,12 +226,16 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       for (int q = 0; q < nqp; ++q) ip_new = rc_add(ip_new, rc_mul(weights[q], pfnew[q]));
       const double log_new = log(rc_abs(ip_new) + 1e-100);
       // Exchanges and spin flips can change magnetization at fixed charge.
-      const double proj = interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange) +
+      // A doublon moves both charges to the same destination, preserving
+      // zero magnetization and changing the two endpoint charges by two.
+      const double proj = projected_path == 6
+          ? interval_pair_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj)
+          : interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange) +
           (exchange || ri == rj
               ? 0.0
               : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj));
       const double logratio = 2.0 * (proj + log_new - log_old);
-      const double u = (double)t[4] / 4294967296.0;
+      const double u = (double)t[mvw[2]] / 4294967296.0;
       int accept = rc_finite(ip_new) && !rc_zero(ip_new) && log(u) < logratio;
       if (bf_data) for (int q = 0; q < nqp; ++q) accept &= rc_finite(pfnew[q]) && !rc_zero(pfnew[q]);
       mvw[5] = accept;
@@ -241,7 +251,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
         occ_w[from] = 1;
         occ_w[to] = 0;
         if (exchange) {
-          ele_w[partner] = fsz ? pfrom : rj;
+          ele_w[partner] = fsz ? pfrom : pfrom % nsite;
           occ_w[pfrom] = 1;
           occ_w[pto] = 0;
         }
@@ -257,7 +267,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
         occ_w[from] = 1;
         occ_w[to] = 0;
         if (exchange) {
-          ele_w[partner] = fsz ? pfrom : rj;
+          ele_w[partner] = fsz ? pfrom : pfrom % nsite;
           occ_w[pfrom] = 1;
           occ_w[pto] = 0;
         }

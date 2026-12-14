@@ -1,5 +1,5 @@
 //! PhysCal CLI and window output, kept outside the timed library API.
-use mvmc_gpu_cuda::physcal::{run_gpu_phys_cal_from_namelist, PhysCalConfig, PhysCalResult};
+use mvmc_gpu_cuda::physcal::{run_gpu_phys_cal_with_support, PhysCalConfig, PhysCalResult};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -7,9 +7,13 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]
+Warmup and interval each allow up to 2147483647 proposals per walker.
+Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
+(or one ensemble hop if larger). Projected packets have variable widths.
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
+NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -29,14 +33,40 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     if paths[2].exists() {
         return Err(format!("output already exists: {}", paths[2].display()));
     }
-    let result = run_gpu_phys_cal_from_namelist(
+    let mut support = None;
+    let run = run_gpu_phys_cal_with_support(
         &paths[0],
         PhysCalConfig {
             opt_para: Some(paths[1].clone()),
             window_greens,
             ..Default::default()
         },
-    )?;
+        |index, text| {
+            support = Some((index, text.to_owned()));
+            Ok(())
+        },
+    );
+    if run.is_err() {
+        if let Some((index, text)) = support {
+            fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
+            fs::write(
+                paths[2].join(format!("zvo_ls_support_{index:03}.dat")),
+                text,
+            )
+            .map_err(|e| e.to_string())?;
+            if run
+                .as_ref()
+                .err()
+                .is_some_and(|e| e == mvmc_core::io::LANCZOS_ALPHA_FAILURE)
+            {
+                for suffix in ["out", "qqqq"] {
+                    File::create(paths[2].join(format!("zvo_ls_{suffix}_{index:03}.dat")))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    let result = run?;
     write_result(&paths[2], &result).map_err(|e| e.to_string())?;
     println!(
         "Completed resident PhysCal: {} walkers, {} windows; energy={:.17e}",
@@ -47,6 +77,32 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
 
 fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
     fs::create_dir(output)?;
+    if let Some([accepts, components, reference, step, minimum, invalid, recovered, rollback]) =
+        result.sampler_drift
+    {
+        fs::write(output.join("sampler_drift_gpu.dat"), format!(
+            "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
+        ))?;
+    }
+    if let Some(ls) = &result.lanczos {
+        use mvmc_core::lanczos::support::{format_c_space_e18, format_support_diagnostic};
+        let path = |suffix: &str| output.join(format!("zvo_ls_{suffix}_{:03}.dat", ls.index));
+        fs::write(
+            path("support"),
+            format_support_diagnostic(1, ls.mode, &ls.support),
+        )?;
+        let mut q = BufWriter::new(File::create(path("qqqq"))?);
+        for z in ls.moments {
+            write!(q, "{}  ", format_c_space_e18(z))?;
+        }
+        writeln!(q)?;
+        q.flush()?;
+        let e = ls.estimate;
+        let mut file = File::create(path("out"))?;
+        for z in [e.energy, e.variance, e.alpha] {
+            write!(file, "{}  ", format_c_space_e18(z))?;
+        }
+    }
     for (name, values) in [
         ("energy.dat", std::slice::from_ref(&result.energy)),
         ("energy_imag.dat", std::slice::from_ref(&result.energy_imag)),
@@ -140,6 +196,8 @@ mod tests {
                 .as_nanos()
         ));
         let mut result = PhysCalResult {
+            sampler_drift: None,
+            lanczos: None,
             energy: 1.5,
             energy_imag: 0.,
             energy_second_moment: 2.5,

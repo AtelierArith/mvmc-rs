@@ -16,6 +16,22 @@ is `NVMCInterval * Nsite` proposals per walker; default warmup is
 overrides count proposals, not sweeps. `sampling.txt` records resolved lengths,
 seed, device, solver and cuRAND XORWOW. Output directories must be new.
 
+Opt and PhysCal each accept up to 2,147,483,647 proposals **per walker**
+for each warmup or interval. The acceptance counter has this limit.
+An ordinary proposal uses five XORWOW words (20 bytes) per walker.
+The resident tape holds whole ensemble hops up to 64 MiB or a single
+hop if that needs more space. Projected paths use their own [packet
+widths](gpu-resident-model-support.md#projected-update-paths-46) under
+the same budget. The product of walkers, proposals and words no longer
+needs to fit in a signed 32-bit index. Other state and output arrays
+still require sufficient device memory and valid kernel dimensions.
+
+tenferro orders cuRAND fills and sampler launches on one CUDA stream.
+Refills preserve word order, walker order and the ensemble RNG state.
+The last chunk uses exactly the remaining words. At each chunk boundary
+the large real Opt kernel flushes any pending delayed inverse updates,
+so floating-point grouping can change on that path.
+
 The optional `INITPARA` has the CPU CLI's initial-parameter role: it loads a
 C record before explicit `In*.def` overlays and parameter normalization.
 Without it, the library's automatic `initial.def` behavior applies.
@@ -128,7 +144,9 @@ inverse residual, supplied-tape and complete Opt numerical checks under #550.
 ## Supported scope and checks
 
 The current runner requires Gutzwiller/Jastrow projection, `NExUpdatePath`
-0, 1 or 2 (3 with general orbitals), and serial execution. Normal orbitals
+0, 1 or 2 (3 with general orbitals), or [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
+for real or complex orbitals without local spins or BackFlow. General orbitals allow paths 4 and 5.
+Path 6 requires normal orbitals. Execution is serial. Normal orbitals
 need `2Sz=0` and conserved spin in each operator pair. SR is direct (`NSRCG=0`) or C's conjugate
 gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), real RBM factors (#667) and real OptTrans weights (#674) are

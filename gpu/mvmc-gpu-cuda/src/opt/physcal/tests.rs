@@ -437,3 +437,150 @@ fn resident_physcal_fallback_matches_inverse_path() {
     })
     .unwrap();
 }
+
+#[test]
+#[ignore = "CUDA, warmup exceeds i32::MAX ordinary tape words"]
+fn resident_long_warmup_is_bounded() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/projected_update_809/fsz/namelist_real.def");
+    let path = crate::opt::scope_tests::edited_from(
+        &source,
+        "resident-long-tape",
+        &[
+            ("modpara.def", "NExUpdatePath  5", "NExUpdatePath  0"),
+            ("modpara.def", "NVMCWarmUp     4", "NVMCWarmUp     3300"),
+            ("modpara.def", "NVMCSample     64", "NVMCSample     32768"),
+        ],
+    )
+    .with_file_name("namelist_real.def");
+    let config = OptConfig {
+        nsteps: 1,
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    with_runtime(0, |backend| {
+        let start = std::time::Instant::now();
+        let initial = path.with_file_name("initial_real.dat");
+        let model = Model::prepare_physcal(&path, &config, Some(&initial))?;
+        let ops = Operators::prepare(&model)?;
+        let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+        let sampler = &state.resident.sampler;
+        let proposals = sampler.geom.walkers * state.warmup;
+        assert_eq!(proposals, 32768 * 3300 * 4);
+        assert!(proposals * 5 > i32::MAX as usize);
+        let bytes = sampler.tape.byte_len();
+        assert_eq!(bytes, 32768 * 102 * 20);
+        state.resident.delayed_updates = false;
+        state.initialize(backend)?;
+        let mut measurement = Measurement::prepare(backend, ops, &state, false)?;
+        let before = raw_exec_counters();
+        let sampling = std::time::Instant::now();
+        measurement.run(backend, &mut state)?;
+        let elapsed = sampling.elapsed();
+        let traffic = raw_exec_counters() - before;
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (0, 0, 1)
+        );
+        let result = measurement.result(backend, &state)?;
+        assert!(result.energy.is_finite());
+        assert_eq!(result.warmup, 13200);
+        let total = start.elapsed();
+        eprintln!(
+            "{proposals} proposals, {bytes} bytes, {elapsed:?}, {traffic:?}, total {total:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "CUDA, split and contiguous XORWOW packets"]
+fn resident_tape_chunks_match_single_fill() {
+    const W: usize = 7;
+    const H: usize = 23;
+    const CHUNK: usize = 5;
+    for kind in ["real", "complex"] {
+        let name = format!("namelist_{kind}.def");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/projected_update_809/fsz")
+            .join(&name);
+        let path = crate::opt::scope_tests::edited_from(
+            &source,
+            "chunk-match",
+            &[("modpara.def", "NExUpdatePath  5", "NExUpdatePath  0")],
+        )
+        .with_file_name(&name);
+        let config = OptConfig {
+            nsteps: 1,
+            walkers: Some(W),
+            warmup: Some(H),
+            interval: Some(1),
+            initial_def: InitialDef::None,
+            ..Default::default()
+        };
+        with_runtime(0, |backend| {
+            let prepare = |backend: &mut CudaEngine, split: bool| -> Result<State, String> {
+                let initial = path.with_file_name(format!("initial_{kind}.dat"));
+                let model = Model::prepare_physcal(&path, &config, Some(&initial))?;
+                let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+                state.initialize(backend)?;
+                if split {
+                    state.resident.sampler.tape =
+                        with_raw_exec(backend, "test.small_tape", |exec| {
+                            exec.alloc_bytes(CHUNK * W * 20)
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(state)
+            };
+            let mut whole = prepare(backend, false)?;
+            let mut split = prepare(backend, true)?;
+            let mut supplied = prepare(backend, true)?;
+            let draw = |backend: &mut CudaEngine, state: &mut State, len: usize| {
+                with_raw_exec(backend, "test.tape_draw", |exec| {
+                    let mut buffer = exec.alloc_bytes(len * 4)?;
+                    state.resident.rng.fill_u32(exec, &mut buffer, len)?;
+                    let mut words = vec![0u32; len];
+                    // SAFETY: both allocations contain exactly len u32 values.
+                    unsafe {
+                        exec.download(&mut words, exec.ptr(&buffer)?)?;
+                    }
+                    Ok(words)
+                })
+                .unwrap()
+            };
+            let tape = draw(backend, &mut supplied, W * H * 5);
+            let next = draw(backend, &mut supplied, 32);
+            supplied.resident.advance_with_tape(backend, &tape)?;
+            whole.resident.advance(backend)?;
+            split.resident.advance(backend)?;
+            let expected = whole.resident.snapshot(backend)?;
+            let accepts = whole.resident.accepted(backend)?;
+            assert!(accepts.iter().any(|&n| n > CHUNK as i32));
+            for state in [&mut split, &mut supplied] {
+                let got = state.resident.snapshot(backend)?;
+                assert_eq!(got.ele, expected.ele);
+                assert_eq!(got.aw, expected.aw);
+                assert_eq!(state.resident.accepted(backend)?, accepts);
+                for (a, b) in got
+                    .pf
+                    .iter()
+                    .chain(&got.logip)
+                    .zip(expected.pf.iter().chain(&expected.logip))
+                {
+                    close(*a, *b);
+                }
+            }
+            assert_eq!(draw(backend, &mut split, 32), next);
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

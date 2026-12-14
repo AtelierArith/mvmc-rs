@@ -47,6 +47,7 @@ pub const INTERVAL_MODULE: &str = concat!(
     "\n",
     include_str!("interval_delayed.cu"),
     "\n",
+    include_str!("resident_repair.cuh"),
     include_str!("interval_kernels.cu"),
     "\n",
     include_str!("interval_rebuild.cu"),

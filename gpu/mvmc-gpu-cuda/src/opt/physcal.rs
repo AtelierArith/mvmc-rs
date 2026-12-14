@@ -4,6 +4,10 @@
 //! replace the CPU/C-order or legacy single-SFMT-chain `vmc_phys_cal` runner.
 
 use super::*;
+mod lanczos;
+pub use lanczos::FirstStep;
+#[cfg(test)]
+mod lanczos_tests;
 use num_complex::Complex64;
 use std::path::PathBuf;
 
@@ -39,9 +43,15 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     "\n",
     include_str!("../fmad_probe.cuh"),
     "\n",
-    include_str!("physcal.cu")
+    include_str!("physcal.cu"),
+    "\n",
+    include_str!("physcal/lanczos.cu")
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &[
+    "ls_pairs",
+    "ls_begin",
+    "ls_add",
+    "ls_accumulate",
     "physcal_reduce",
     "physcal_reduce_c",
     "physcal_twist",
@@ -115,6 +125,10 @@ impl GreenWindow {
 /// complex observables for complex normal orbitals (#678).
 #[derive(Debug)]
 pub struct PhysCalResult {
+    /// Refresh accepts, components, reference/step/minimum triggers, invalid
+    /// proposals, successful direct recoveries and rollbacks, including warmup.
+    pub sampler_drift: Option<[u64; 8]>,
+    pub lanczos: Option<FirstStep>,
     pub energy: f64,
     pub green_one: Vec<f64>,
     pub green_two: Vec<f64>,
@@ -138,13 +152,22 @@ pub struct PhysCalResult {
     pub twist: Vec<Complex64>,
 }
 
-/// Run normal-orbital Gutzwiller/Jastrow(/DH2/DH4/RBM/OptTrans) PhysCal without Lanczos or SR;
+/// Run normal-orbital Gutzwiller/Jastrow(/DH2/DH4/RBM/OptTrans) PhysCal, including first-step real Hubbard Lanczos;
 /// complex orbitals follow C's complex path (#678).
 /// Input parsing, fresh initialization, sampling and final host results belong
 /// to this call. RNG and intermediate configurations/observables stay on CUDA.
 pub fn run_gpu_phys_cal_from_namelist(
     path: impl AsRef<Path>,
     config: PhysCalConfig,
+) -> Result<PhysCalResult, String> {
+    run_gpu_phys_cal_with_support(path, config, |_, _| Ok(()))
+}
+
+/// Report support diagnostics before enforcing strict mode or solving for alpha.
+pub fn run_gpu_phys_cal_with_support(
+    path: impl AsRef<Path>,
+    config: PhysCalConfig,
+    report: impl FnOnce(i64, &str) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
     let mut sampling = OptConfig {
         device: config.device,
@@ -170,7 +193,7 @@ pub fn run_gpu_phys_cal_from_namelist(
         let mut measurement =
             Measurement::prepare(engine, operators, &state, config.window_greens)?;
         measurement.run(engine, &mut state)?;
-        measurement.result(engine, &state)
+        measurement.result_with_report(engine, &state, report)
     })
 }
 
@@ -292,6 +315,8 @@ struct Measurement {
     means: DeviceBuffer,
     twist: Option<TwistBuffers>,
     twist_offset: usize,
+    lanczos_offset: usize,
+    lanczos: Option<lanczos::Device>,
     output_len: usize,
     energy_stride: usize,
     window_greens: bool,
@@ -328,9 +353,19 @@ impl Measurement {
             .checked_mul(energy_stride + window_width)
             .and_then(|n| n.checked_add(rows * lanes))
             .ok_or("GPU PhysCal window capacity exceeded")?;
-        let output_len = twist_offset
+        let lanczos_offset = twist_offset
             .checked_add(2 * twist_count)
             .ok_or("GPU PhysCal Twist output capacity exceeded")?;
+        let first = state.model.data.modpara.lanczos_mode == 1;
+        if first
+            && w.checked_mul(state.steps)
+                .is_none_or(|n| n > i32::MAX as usize)
+        {
+            return Err("GPU Lanczos sample capacity exceeded".into());
+        }
+        let output_len = lanczos_offset
+            .checked_add(if first { lanczos::OUTPUT } else { 0 })
+            .ok_or("GPU Lanczos output capacity exceeded")?;
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
             let ops = upload(exec, &operators.ops)?;
             let values = exec.alloc_f64(entries * lanes)?;
@@ -364,6 +399,10 @@ impl Measurement {
                 means,
                 twist,
                 twist_offset,
+                lanczos_offset,
+                lanczos: first
+                    .then(|| lanczos::Device::prepare(exec, state))
+                    .transpose()?,
                 output_len,
                 energy_stride,
                 window_greens,
@@ -380,10 +419,11 @@ impl Measurement {
     ) -> tenferro_tensor::Result<()> {
         debug_assert!(window < state.steps);
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
-        // On the real SpinJastrow trajectory, immediate rank updates can
+        // First Lanczos samples need fresh factors. On the real SpinJastrow trajectory, rank updates can
         // accumulate enough error to corrupt small Green ratios (#851).
         // Refactor the sampled positions in place without host communication.
-        if !state.model.complex && state.model.nj != state.model.ncharge {
+        if self.lanczos.is_some() || (!state.model.complex && state.model.nj != state.model.ncharge)
+        {
             state.rebuild_all(exec, &module)?;
         }
         state.prepare_observation(exec, &module)?;
@@ -405,6 +445,9 @@ impl Measurement {
         // The common operator evaluator reads resident tables and writes disjoint slots.
         if terms != 0 {
             state.energy_terms(exec, &module, &self.values, &self.ops, terms)?;
+        }
+        if let Some(ls) = &self.lanczos {
+            ls.observe(exec, state, self, window)?;
         }
         // SAFETY: all dimensions were checked before allocation.
         unsafe {
@@ -471,15 +514,26 @@ impl Measurement {
         .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     fn result<B: Engine + ?Sized>(
         &self,
         backend: &mut B,
         state: &State,
     ) -> Result<PhysCalResult, String> {
-        with_raw_exec(backend, "mvmc.physcal.result", |exec| {
+        self.result_with_report(backend, state, |_, _| Ok(()))
+    }
+
+    fn result_with_report<B: Engine + ?Sized>(
+        &self,
+        backend: &mut B,
+        state: &State,
+        report: impl FnOnce(i64, &str) -> Result<(), String>,
+    ) -> Result<PhysCalResult, String> {
+        let mut output = vec![0.0f64; self.output_len];
+        let mut result = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let mut error = [0i32];
             let lanes = state.model.lanes();
-            let mut output = vec![0.0f64; self.output_len];
+
             // SAFETY: allocations have these exact lengths, execution has
             // completed before the public API returns host observations. A
             // failed run exposes only the status word.
@@ -496,7 +550,7 @@ impl Measurement {
                 return Err(gpu_error("GPU PhysCal produced nonfinite means"));
             }
             let mean_len = self.operators.rows() * lanes;
-            let (ordinary, twist) = output.split_at_mut(self.twist_offset);
+            let (ordinary, twist) = output[..self.lanczos_offset].split_at_mut(self.twist_offset);
             let twist = twist
                 .as_chunks::<2>()
                 .0
@@ -539,7 +593,19 @@ impl Measurement {
                         .collect()
                 }
             });
+            let mut drift = [0u64; 8];
+            if state.model.repair.logging {
+                // SAFETY: the first 64 bytes contain the eight bin counters.
+                unsafe {
+                    exec.download(
+                        &mut drift,
+                        exec.ptr(state.resident.history.as_ref().unwrap())?,
+                    )?;
+                }
+            }
             Ok(PhysCalResult {
+                sampler_drift: state.model.repair.logging.then_some(drift),
+                lanczos: None,
                 energy: means[0],
                 energy_imag: if lanes == 2 { means[1] } else { 0. },
                 green_one: greens.green_one,
@@ -561,6 +627,20 @@ impl Measurement {
                 twist,
             })
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if self.lanczos.is_some() {
+            let m = &state.model.data.modpara;
+            let mode =
+                mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
+                    .ok_or("invalid NLanczosSupportMode")?;
+            result.lanczos = Some(lanczos::finish(
+                m.n_data_idx_start,
+                mode,
+                result.walkers * result.nsamples,
+                &output[self.lanczos_offset..],
+                report,
+            )?);
+        }
+        Ok(result)
     }
 }

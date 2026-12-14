@@ -9,6 +9,7 @@ use super::OptConfig;
 
 pub(super) struct Model {
     pub data: ExpertModeData,
+    pub repair: mvmc_core::sampling::repair::RepairSettings,
     pub seed: u64,
     pub ns: usize,
     pub ne: usize,
@@ -224,9 +225,6 @@ impl Model {
         let (mut data, path) = input.into_parts();
         if physcal {
             mvmc_core::validation::validate_phys_cal(&data)?;
-            if data.modpara.lanczos_mode != 0 {
-                return Err("resident GPU PhysCal requires NLanczosMode=0".into());
-            }
         } else {
             mvmc_core::validation::validate_para_opt(&data)?;
         }
@@ -260,7 +258,7 @@ impl Model {
             || (!fsz && m.two_sz != 0)
         {
             return Err(
-                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-6 with real normal orbitals), serial \
+                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-5, 6 with normal orbitals), serial \
                  execution, and general orbitals for 2Sz != 0"
                     .into(),
             );
@@ -358,7 +356,10 @@ impl Model {
             (2, true, true) => (0.5, 0.5),
             (2, _, _) => (1.0, 0.0),
             (3, true, _) => (0.25, 0.25),
-            _ => return Err("resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4-6 with real normal orbitals)".into()),
+            _ => return Err(
+                "resident GPU requires NExUpdatePath in 0:2 (3 with FSZ, 4-5, 6 with normal orbitals)"
+                    .into(),
+            ),
         };
         let mut loc = vec![0i64; ns];
         mvmc_core::sampling::init_loc_spn(&mut loc, &data);
@@ -386,17 +387,21 @@ impl Model {
         }
         let input_complex = mvmc_core::get_all_complex_flag(&data)?;
         let complex = input_complex || data.backflow.is_some();
-        if projected_path != 0 && (complex || fsz || nlocal != 0) {
+        if projected_path != 0
+            && (data.backflow.is_some() || (fsz && projected_path == 6) || nlocal != 0)
+        {
             return Err(
-                "resident GPU NExUpdatePath=4-6 requires real normal orbitals and no local spins"
+                "resident GPU NExUpdatePath=4-6 requires no BackFlow or local spins and path 6 requires normal orbitals"
                     .into(),
             );
         }
         if matches!(projected_path, 4 | 5) && 2 * ne > ns {
-            return Err("resident GPU NExUpdatePath=4-5 requires real normal orbitals, no local spins and at most one electron per site".into());
+            return Err(
+                "resident GPU NExUpdatePath=4-5 requires at most one electron per site".into(),
+            );
         }
         if projected_path == 4 && 2 * ne == ns {
-            return Err("resident GPU NExUpdatePath=4 requires real normal orbitals, no local spins and a nonempty hole sector".into());
+            return Err("resident GPU NExUpdatePath=4 requires a nonempty hole sector".into());
         }
         // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
         // (complex FSZ follows the complex-mode families below). C FSZ has no
@@ -908,8 +913,46 @@ impl Model {
             sa.clear();
             sb.clear();
         }
+        let repair = if !derivatives && data.modpara.lanczos_mode != 0 {
+            use mvmc_core::sampling::repair::{
+                parse_repair_switch, RepairPath, RepairSettings, MVMC_SAMPLER_DRIFT_LOG,
+                MVMC_SAMPLER_REPAIR,
+            };
+            let m = &data.modpara;
+            let nt = data.transfer_terms.len();
+            if m.lanczos_mode != 1
+                || m.lanczos_step != 1
+                || m.lanczos_estimator_mode != 0
+                || m.lanczos_guide_eps != 0.
+                || !matches!(m.lanczos_support_mode, 0 | 1)
+                || !matches!(m.nex_update_path, 0 | 1)
+                || complex
+                || fsz
+                || nlocal != 0
+                || nrbm + n2 + n4 + nopt != 0
+                || !backflow.is_empty()
+                || data.independent_lanczos()
+                || nt + data.coulomb_intra_terms.len() != energies.len()
+                || energies.is_empty()
+                || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
+            {
+                return Err("resident GPU NLanczosMode=1 requires first-step real normal Hubbard, Transfer/CoulombIntra, path 0 or 1, no guide, RBM, OptTrans, BackFlow or DH".into());
+            }
+            let switch = |name| {
+                parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())
+            };
+            RepairSettings::resolve(
+                RepairPath::physcal(&data, false).supported(),
+                switch(MVMC_SAMPLER_REPAIR)?,
+                switch(MVMC_SAMPLER_DRIFT_LOG)?,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            mvmc_core::sampling::repair::RepairSettings::OFF
+        };
         Ok(Self {
             data,
+            repair,
             seed,
             ns,
             ne,
