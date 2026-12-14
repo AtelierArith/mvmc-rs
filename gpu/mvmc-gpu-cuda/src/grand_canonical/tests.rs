@@ -156,3 +156,344 @@ fn general_gc_replay_preserves_xorwow_and_particle_moments() {
     })
     .unwrap();
 }
+
+fn model_path(projected: bool) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(if projected {
+            "gc_822/projected"
+        } else {
+            "gc_811/general"
+        })
+}
+
+fn general_model(
+    projected: bool,
+) -> (
+    mvmc_expert_parsers::ExpertModeData,
+    mvmc_core::state::SlaterElmFlat<num_complex::Complex64>,
+    sfmt19937::Sfmt19937Rng,
+) {
+    use mvmc_expert_parsers::utils::{parameter_init::init_parameter, qp_weight::init_qp_weight};
+    let root = model_path(projected);
+    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+        root.join("namelist.def"),
+        false,
+    )
+    .unwrap();
+    let mut rng = sfmt19937::Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+    init_parameter(&mut data, &mut rng).unwrap();
+    assert!(mvmc_core::initial_params::read_initial_def(
+        &mut data,
+        model_path(false).join("initial.def")
+    )
+    .unwrap());
+    init_qp_weight(&mut data);
+    let mut state = mvmc_core::state::VmcOptimizationState::zeros(
+        4,
+        2,
+        0,
+        0,
+        data.modpara.nmp_trans.unsigned_abs() as usize,
+        0,
+        true,
+        true,
+    );
+    mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
+    (data, state.slater_matrix.slater_elm, rng)
+}
+
+#[test]
+#[ignore = "requires CUDA; C v1.5.0 #811 general APBC chain, endpoint and decision replay"]
+fn general_gc_device_endpoints_reproduce_saved_c_chain() {
+    for projected in [false, true] {
+        check_saved_chain(projected);
+    }
+}
+
+fn check_saved_chain(projected: bool) {
+    let (data, slater, mut rng) = general_model(projected);
+    // C draws without replacement in the requested nonzero initial sector.
+    let mut empty = (0..8).collect::<Vec<i32>>();
+    let initial = (0..4)
+        .map(|_| empty.remove(rng.gen_rand32() as usize % empty.len()))
+        .collect::<Vec<_>>();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut backend, "test.gc.chain", |exec| {
+        let mut state = GeneralGcWalkers::new(exec, 4, &[&initial])?;
+        let mut model = GeneralGcEndpoints::new(exec, &state, &data, &slater)?;
+        let saved =
+            std::fs::read_to_string(model_path(projected).join("expected/state.txt")).unwrap();
+        let mut rows = saved.lines().filter_map(|s| s.strip_prefix("SAMPLE "));
+        let mut moments = [0; 2];
+        for sweep in 0..72 {
+            for _ in 0..4 {
+                let tape = upload(exec, &std::array::from_fn::<_, 4, _>(|_| rng.gen_rand32()))?;
+                let before = raw_exec_counters();
+                state
+                    .propose_with_tape(exec, &tape)?
+                    .evaluate_and_commit(exec, &mut model)?;
+                assert_eq!(raw_exec_counters(), before);
+                assert!(download::<i32>(exec, state.decisions())?[0] >= 0);
+            }
+            if sweep < 8 {
+                continue;
+            }
+            let row = download::<i32>(exec, state.current())?;
+            let mut sections = rows.next().unwrap().split('|');
+            let mut record = sections.next().unwrap().split_ascii_whitespace();
+            assert_eq!(record.next().unwrap().parse::<usize>().unwrap(), sweep - 8);
+            let n = record.next().unwrap().parse::<usize>().unwrap();
+            let labels = record
+                .take(n)
+                .map(|s| s.parse::<i32>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(row[0], n as i32, "sweep {sweep}");
+            assert_eq!(&row[1..1 + n], labels, "sweep {sweep}");
+            let mut occupancy = sections.nth(1).unwrap().split_ascii_whitespace();
+            assert_eq!(row[9..], array::<i32, 8>(&mut occupancy), "sweep {sweep}");
+            moments[0] += row[0];
+            moments[1] += row[0] * row[0];
+        }
+        assert!(rows.next().is_none());
+        assert_eq!(moments, if projected { [176, 808] } else { [222, 948] });
+        Ok(())
+    })
+    .unwrap();
+    let mut expected = include_str!("../../../../tests/fixtures/gc_811/general/expected/rng.txt")
+        .split_ascii_whitespace();
+    assert_eq!(expected.next(), Some("draws"));
+    assert_eq!(
+        rng.words_consumed(),
+        expected.next().unwrap().parse::<u128>().unwrap()
+    );
+    assert_eq!(expected.next(), Some("next624"));
+    let mut continuation = [0; 624];
+    rng.dump_rand32(&mut continuation);
+    assert_eq!(continuation, array::<u32, 624>(&mut expected));
+}
+
+#[test]
+#[ignore = "requires CUDA; check complex phase, vacuum, full shell and exact zero"]
+fn general_gc_endpoint_phases_and_zero_decisions() {
+    use num_complex::Complex64 as C;
+    let (mut data, mut slater, _) = general_model(false);
+    slater.as_mut_slice().fill(C::ZERO);
+    let z = C::new(3., 4.);
+    for i in (0..8).step_by(2) {
+        let value = if i == 0 { z } else { C::ONE };
+        slater.set(0, i, i + 1, value);
+        slater.set(0, i + 1, i, -value);
+    }
+    for term in &mut data.gutzwiller_terms {
+        term.value = C::ZERO;
+    }
+    for term in &mut data.jastrow_terms {
+        term.value = C::ZERO;
+    }
+    data.gutzwiller_terms[0].value = C::from(0.5);
+    data.jastrow_terms[0].value = C::from(0.25);
+    data.spinjastrow_idx = vec![-1; 16];
+    data.spinjastrow_idx[4] = 0;
+    data.spinjastrow_params = vec![C::from(0.125)];
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut backend, "test.gc.phases", |exec| {
+        let mut state = GeneralGcWalkers::new(
+            exec,
+            4,
+            &[&[], &[1, 0], &[0, 1], &[0, 2], &[0, 1, 2, 3, 4, 5, 6, 7]],
+        )?;
+        let mut model = GeneralGcEndpoints::new(exec, &state, &data, &slater)?;
+        let tape = upload(
+            exec,
+            &[
+                [0u32; 4],
+                [u32::MAX, 0, 0, 0],
+                [0, 1, 0, 0],
+                [0, 1, 0, 0],
+                [u32::MAX, 0, 0, 0],
+            ],
+        )?;
+        state
+            .propose_with_tape(exec, &tape)?
+            .evaluate_and_commit(exec, &mut model)?;
+        let values = download::<f64>(exec, model.values())?;
+        let rows = values.as_chunks::<5>().0;
+        let near = |a: f64, b: f64| {
+            assert!(
+                (a - b).abs() <= 8. * f64::EPSILON * b.abs().max(1.),
+                "{a} != {b}"
+            )
+        };
+        // Exact input pivots, with a few ulps for hypot, log and atan2.
+        near(rows[0][0], 0.);
+        near(rows[0][2], 5f64.ln());
+        near(rows[0][3], z.arg());
+        // Empty sites 0 and 1 become two singly occupied up sites.
+        near(rows[0][4], -0.25 + 0.125);
+        near(rows[1][1], (-z).arg());
+        near(rows[1][2], 0.);
+        near(rows[1][4], 0.25 - 0.125);
+        assert_eq!(rows[2][2], f64::NEG_INFINITY);
+        assert_eq!(rows[3][0], f64::NEG_INFINITY);
+        near(rows[4][0], 5f64.ln());
+        near(rows[4][1], z.arg());
+        near(rows[4][2], 0.);
+        // Removing two up electrons from the full shell also loses a doublon.
+        near(rows[4][4], -0.5 - 0.25 + 0.125);
+        assert_eq!(download::<i32>(exec, state.decisions())?, [1, 1, 0, -1, 1]);
+        let mut other = GeneralGcWalkers::new(exec, 4, &[&[]])?;
+        let words = upload(exec, &[0u32; 4])?;
+        assert!(other
+            .propose_with_tape(exec, &words)?
+            .evaluate_and_commit(exec, &mut model)
+            .is_err());
+        data.modpara.nmp_trans = 2;
+        assert!(GeneralGcEndpoints::new(exec, &state, &data, &slater).is_err());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; time resident general GC moves and check repeatability"]
+fn general_gc_resident_endpoint_window() {
+    let (data, slater, _) = general_model(false);
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut backend, "test.gc.window", |exec| {
+        const WALKERS: usize = 64;
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut state = GeneralGcWalkers::new(exec, 4, &[&[][..]; WALKERS])?;
+            let mut model = GeneralGcEndpoints::new(exec, &state, &data, &slater)?;
+            let mut rng = DeviceRng::new(exec, 79)?;
+            state
+                .propose_random(exec, &mut rng)?
+                .evaluate_and_commit(exec, &mut model)?;
+            exec.synchronize()?;
+            let before = raw_exec_counters();
+            let start = std::time::Instant::now();
+            for _ in 0..20 * 4 {
+                state
+                    .propose_random(exec, &mut rng)?
+                    .evaluate_and_commit(exec, &mut model)?;
+            }
+            assert_eq!(raw_exec_counters(), before);
+            exec.synchronize()?;
+            eprintln!(
+                "64 walkers x 80 resident GC moves {:?}, {:?}",
+                start.elapsed(),
+                raw_exec_counters() - before
+            );
+            let final_state = download::<i32>(exec, state.current())?;
+            assert!(final_state.as_chunks::<17>().0.iter().any(|row| row[0] > 0));
+            assert!(download::<i32>(exec, state.decisions())?
+                .iter()
+                .all(|&v| v >= 0));
+            if let Some(prior) = previous.replace(final_state.clone()) {
+                assert_eq!(prior, final_state);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[path = "../../../../tests/support/numerical_comparison.rs"]
+mod numerical_comparison;
+
+#[test]
+#[ignore = "requires CUDA; C v1.5.0 general PhysCal and resident XORWOW repeatability"]
+fn general_gc_physcal_matches_c_outputs() {
+    for projected in [false, true] {
+        check_physcal(projected);
+    }
+}
+
+fn check_physcal(projected: bool) {
+    use std::{fs, time::Instant};
+    let root = model_path(projected);
+    let work = std::env::temp_dir().join(format!("gc-physcal-{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let replay = GeneralGcSampling::CReplay;
+    let resident = GeneralGcSampling::Xorwow { walkers: 8 };
+    for (i, sampling) in [replay, replay, resident, resident].into_iter().enumerate() {
+        let out = work.join(i.to_string());
+        let before = raw_exec_counters();
+        let start = Instant::now();
+        run_general_gc_physcal(
+            &mut backend,
+            &root.join("namelist.def"),
+            &model_path(false).join("initial.def"),
+            &out,
+            sampling,
+        )
+        .unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!(
+            "GC PhysCal projected={projected} {sampling:?} {:?} {traffic:?}",
+            start.elapsed()
+        );
+        assert_eq!(traffic.download_calls, 1);
+        assert_eq!(
+            traffic.download_bytes,
+            (8 + 2 * (8 + 24 + if projected { 7 } else { 0 })) * 8
+        );
+        if i == 2 {
+            continue;
+        }
+        let reference = if i == 3 {
+            work.join("2")
+        } else {
+            root.join("expected")
+        };
+        // Same bounds as the CPU #811 fixture: integer-based moments and
+        // energy/Green estimators involving complex ratios of up to 8x8 planes.
+        for (file, abs, rel) in [
+            ("zvo_gc.dat", 1e-14, 1e-14),
+            ("zvo_out_001.dat", 1e-13, 1e-12),
+            ("zvo_cisajs_001.dat", 1e-13, 1e-12),
+            ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
+        ]
+        .into_iter()
+        .chain(projected.then_some(("zvo_anomalousg_001.dat", 1e-13, 1e-12)))
+        {
+            numerical_comparison::assert_numeric_text(
+                fs::read_to_string(out.join(file)).unwrap().trim(),
+                fs::read_to_string(reference.join(file)).unwrap().trim(),
+                abs,
+                rel,
+                &[],
+                file,
+            );
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; exact symmetry zeros after translation reduction"]
+fn general_gc_masks_vacuum_and_full_shell_even_when_float_sum_is_nonzero() {
+    let (mut data, slater, _) = general_model(true);
+    // Successive binary64 additions give -1 despite exact cancellation.
+    let weights = [1e16, 1., -1e16, -1.].map(num_complex::Complex64::from);
+    data.para_qp_trans.copy_from_slice(&weights);
+    mvmc_expert_parsers::utils::qp_weight::init_qp_weight(&mut data);
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut backend, "test.gc.projected", |exec| {
+        let mut state = GeneralGcWalkers::new(exec, 4, &[&[], &[0, 1, 2, 3, 4, 5, 6, 7]])?;
+        let mut model = GeneralGcEndpoints::new(exec, &state, &data, &slater)?;
+        let tape = upload(exec, &[0u32; 8])?;
+        state
+            .propose_with_tape(exec, &tape)?
+            .evaluate_and_commit(exec, &mut model)?;
+        let rows = download::<f64>(exec, model.values())?;
+        for row in rows.as_chunks::<5>().0 {
+            assert_eq!(row[0], f64::NEG_INFINITY);
+        }
+        assert_eq!(download::<i32>(exec, state.decisions())?, [-1, -1]);
+        Ok(())
+    })
+    .unwrap();
+}
