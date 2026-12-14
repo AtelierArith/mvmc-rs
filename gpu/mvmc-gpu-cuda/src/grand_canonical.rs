@@ -1,6 +1,12 @@
-//! Resident proposal and commit stages for general-orbital grand-canonical moves.
-//! The endpoint caller supplies the old and proposed log amplitudes. The CLI
-//! still requires a variable-size factorization and measurement path.
+//! Resident moves, endpoint evaluation, PhysCal and a dense SR step for general and anti-parallel GC.
+
+mod physcal;
+pub use physcal::{run_gc_physcal, GcSampling};
+mod sr;
+pub use sr::{run_gc_sr_step, GcSrStep};
+
+mod endpoints;
+pub use endpoints::GeneralGcEndpoints;
 
 use tenferro_ext::raw_exec::{Arg, DeviceBuffer, DeviceRng, RawExec};
 use tenferro_tensor::{Error, Result};
