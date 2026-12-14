@@ -224,9 +224,6 @@ impl Model {
         let (mut data, path) = input.into_parts();
         if physcal {
             mvmc_core::validation::validate_phys_cal(&data)?;
-            if data.modpara.lanczos_mode != 0 {
-                return Err("resident GPU PhysCal requires NLanczosMode=0".into());
-            }
         } else {
             mvmc_core::validation::validate_para_opt(&data)?;
         }
@@ -910,6 +907,44 @@ impl Model {
             pb.clear();
             sa.clear();
             sb.clear();
+        }
+        if !derivatives && data.modpara.lanczos_mode != 0 {
+            use mvmc_core::sampling::repair::{
+                parse_repair_switch, RepairPath, RepairSettings, MVMC_SAMPLER_DRIFT_LOG,
+                MVMC_SAMPLER_REPAIR,
+            };
+            let m = &data.modpara;
+            let nt = data.transfer_terms.len();
+            if m.lanczos_mode != 1
+                || m.lanczos_step != 1
+                || m.lanczos_estimator_mode != 0
+                || m.lanczos_guide_eps != 0.
+                || !matches!(m.lanczos_support_mode, 0 | 1)
+                || !matches!(m.nex_update_path, 0 | 1)
+                || complex
+                || fsz
+                || nlocal != 0
+                || nrbm + n2 + n4 + nopt != 0
+                || !backflow.is_empty()
+                || data.independent_lanczos()
+                || nt + data.coulomb_intra_terms.len() != energies.len()
+                || energies.is_empty()
+                || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
+            {
+                return Err("resident GPU NLanczosMode=1 requires first-step real normal Hubbard, Transfer/CoulombIntra, path 0 or 1, no guide, RBM, OptTrans, BackFlow or DH".into());
+            }
+            let switch = |name| {
+                parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())
+            };
+            let settings = RepairSettings::resolve(
+                RepairPath::physcal(&data, false).supported(),
+                switch(MVMC_SAMPLER_REPAIR)?,
+                switch(MVMC_SAMPLER_DRIFT_LOG)?,
+            )
+            .map_err(|e| e.to_string())?;
+            if settings.enabled || settings.logging {
+                return Err("resident GPU Lanczos does not yet support sampler repair or drift logging; use MVMC_SAMPLER_REPAIR=0 and MVMC_SAMPLER_DRIFT_LOG=0".into());
+            }
         }
         Ok(Self {
             data,
