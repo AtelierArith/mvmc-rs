@@ -1,6 +1,6 @@
 # Resident grand-canonical PhysCal and dense SR
 
-[Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
+[Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) tracks the resident VMC and dense SR implementation.
 The standard resident commands select the GC runner for NGrandCanonical=1.
 
 | Stage | Library support |
@@ -11,7 +11,8 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
-| Outstanding | Multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
+| Stabilized Lanczos | [First step for four sites](gpu-gc-stabilized.md) via resident-physcal. |
+| Outstanding | Multiple bins, DH terms, TwoBodyGEx, Twist and high-precision Lanczos refinement. |
 
 ## Fixed four-word proposals for general orbitals
 
