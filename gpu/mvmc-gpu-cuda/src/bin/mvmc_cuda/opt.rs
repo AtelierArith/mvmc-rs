@@ -12,15 +12,19 @@ Options: --walkers N --steps N --seed S --device N --warmup N --interval N
 Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;
 warmup = NVMCWarmUp * NVMCInterval * Nsite, interval = NVMCInterval * Nsite.
-Warmup and interval each allow up to 2147483647 proposals per walker.
+Canonical warmup and interval each allow up to 2147483647 proposals per walker.
 Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
-Outputs: zqp_opt.dat, zvo_out.dat, zvo_SRinfo.dat, sampling.txt.";
+Canonical output: zqp_opt.dat, zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
+GC writes the C history, GC moments and averaged restart. Use --gc-c-replay
+for a single SFMT reference chain. GC intervals are whole multiples of
+Nsite and warmup is a whole number of intervals.";
 
 struct Command {
     input: mvmc_core::ExpertInput,
     output: PathBuf,
     config: OptConfig,
+    replay: bool,
 }
 
 impl Command {
@@ -28,9 +32,15 @@ impl Command {
         let mut paths = Vec::new();
         let mut overrides = Vec::new();
         let mut i = 0;
+        let mut replay = false;
         while i < args.len() {
             if args[i].to_string_lossy().starts_with("--") {
                 let flag = args[i].to_str().ok_or("invalid option name")?;
+                if flag == "--gc-c-replay" {
+                    replay = true;
+                    i += 1;
+                    continue;
+                }
                 if ![
                     "--walkers",
                     "--steps",
@@ -62,6 +72,9 @@ impl Command {
         }
         let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
         let m = &input.data().modpara;
+        if replay && !m.grand_canonical {
+            return Err("--gc-c-replay requires GC".into());
+        }
         let length = |x: i64| usize::try_from(x).map_err(|_| "negative run length".to_string());
         let interval = length(m.nvmc_interval)?
             .checked_mul(length(m.nsite)?)
@@ -71,7 +84,7 @@ impl Command {
             .ok_or_else(|| format!("NVMCWarmUp × NVMCInterval × Nsite exceeds {}", usize::MAX))?;
         let mut config = OptConfig {
             nsteps: length(m.nsr_opt_itr_step)?,
-            walkers: Some(length(m.nvmc_sample)?),
+            walkers: Some(if replay { 1 } else { length(m.nvmc_sample)? }),
             warmup: Some(warmup),
             interval: Some(interval),
             initial_def: paths
@@ -101,12 +114,60 @@ impl Command {
         if config.nsteps == 0 || config.walkers == Some(0) {
             return Err("walkers and steps must be positive".into());
         }
+        if replay && config.walkers != Some(1) {
+            return Err("--gc-c-replay requires one walker".into());
+        }
         Ok(Self {
+            replay,
             input,
             output: paths[1].clone(),
             config,
         })
     }
+}
+
+fn run_gc(cmd: Command) -> Result<(), String> {
+    use mvmc_gpu_cuda::grand_canonical::{run_gc_opt, GcSampling};
+    let (mut data, path) = cmd.input.into_parts();
+    let c = cmd.config;
+    let initial = match c.initial_def {
+        InitialDef::Path(path) => path,
+        InitialDef::Auto => path.with_file_name("initial.def"),
+        InitialDef::None => return Err("GC requires initial parameters".into()),
+    };
+    let m = &mut data.modpara;
+    let ns = usize::try_from(m.nsite).map_err(|_| "invalid Nsite")?;
+    let interval = c.interval.unwrap();
+    let warmup = c.warmup.unwrap();
+    if ns == 0 || interval == 0 || !interval.is_multiple_of(ns) || !warmup.is_multiple_of(interval)
+    {
+        return Err(
+            "GC requires a positive interval divisible by Nsite and warmup divisible by interval"
+                .into(),
+        );
+    }
+    m.nvmc_interval = (interval / ns)
+        .try_into()
+        .map_err(|_| "interval overflow")?;
+    m.nvmc_warmup = (warmup / interval)
+        .try_into()
+        .map_err(|_| "warmup overflow")?;
+    m.nsr_opt_itr_step = c.nsteps.try_into().map_err(|_| "steps overflow")?;
+    let seed = c.seed.unwrap_or(m.rnd_seed);
+    m.rnd_seed = seed;
+    let walkers = c.walkers.unwrap();
+    let (sampling, rng) = if cmd.replay {
+        (GcSampling::CReplay, "SFMT replay")
+    } else {
+        (GcSampling::Xorwow { walkers }, "cuRAND XORWOW")
+    };
+    let result = run_gc_opt(c.device, data, &initial, sampling, &cmd.output)?;
+    std::fs::write(cmd.output.join("sampling.txt"),format!("walkers {walkers}\nsteps {}\nwarmup {warmup}\ninterval {interval}\nseed {seed}\nrng {rng}\ndevice {}\nsolver direct\n",c.nsteps,c.device)).map_err(|e|e.to_string())?;
+    println!(
+        "Completed GC Opt with {walkers} walkers and {} steps, energy={:.17e}",
+        c.nsteps, result.energy.re
+    );
+    Ok(())
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -115,6 +176,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return Ok(());
     }
     let cmd = Command::parse(args)?;
+    if cmd.input.data().modpara.grand_canonical {
+        return run_gc(cmd);
+    }
     let result = run_gpu_para_opt(cmd.input, cmd.config.clone())?;
     write_result(&cmd.output, &cmd.config, &result).map_err(|e| e.to_string())?;
     println!(
@@ -221,6 +285,84 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    #[ignore = "CUDA, three GC SR updates against mVMC 1.5.0 and XORWOW repeatability"]
+    fn gc_resident_opt_series_matches_c() {
+        use tenferro_ext::raw_exec::raw_exec_counters;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for kind in ["general", "ap", "s1"] {
+            let dir = scratch(kind);
+            fs::create_dir(&dir).unwrap();
+            for entry in fs::read_dir(root.join("gc_811").join(kind)).unwrap() {
+                let p = entry.unwrap().path();
+                if p.extension().is_some_and(|e| e == "def") {
+                    fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+                }
+            }
+            let m = dir.join("modpara_opt.def");
+            fs::write(
+                &m,
+                fs::read_to_string(&m)
+                    .unwrap()
+                    .replace("NSROptItrStep 1", "NSROptItrStep 3")
+                    .replace("NSROptItrSmp 1", "NSROptItrSmp 2"),
+            )
+            .unwrap();
+            for name in ["replay", "first", "repeat"] {
+                let mut args = vec![dir.join("namelist_opt.def").into(), dir.join(name).into()];
+                if name == "replay" {
+                    args.push("--gc-c-replay".into());
+                } else {
+                    args.extend(["--walkers".into(), "8".into()]);
+                }
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                run(&args).unwrap();
+                eprintln!(
+                    "{kind} {name} {:?} {:?}",
+                    start.elapsed(),
+                    raw_exec_counters() - before
+                );
+            }
+            let read = |p: PathBuf| {
+                fs::read_to_string(p)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|x| x.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            for file in [
+                "zvo_out_001.dat",
+                "zvo_var_001.dat",
+                "zvo_gc.dat",
+                "zqp_opt.dat",
+            ] {
+                let expected = read(root.join("gc_822/opt_series").join(kind).join(file));
+                let check = |name: &str| read(dir.join(name).join(file.replace("_001", "")));
+                // Match the one-step bounds for 8x8 Pfaffian ratios and
+                // regularized solves, including the two-record deviation.
+                let eps = match file {
+                    "zvo_gc.dat" => 1e-14,
+                    "zvo_out_001.dat" => 1e-13,
+                    _ => 1e-12,
+                };
+                for (a, b) in [
+                    (check("replay"), expected),
+                    (check("repeat"), check("first")),
+                ] {
+                    assert_eq!(a.len(), b.len());
+                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                        assert!(
+                            (x - y).abs() <= eps * (1. + 10. * y.abs()),
+                            "{kind}/{file}[{i}] {x} vs {y}"
+                        );
+                    }
+                }
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

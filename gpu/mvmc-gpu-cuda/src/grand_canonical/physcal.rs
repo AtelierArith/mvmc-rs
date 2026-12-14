@@ -48,6 +48,16 @@ pub(super) struct Plan {
     coefficients: Vec<Complex64>,
 }
 
+pub(super) struct Chain {
+    state: GeneralGcWalkers,
+    tape: DeviceBuffer,
+    cursors: DeviceBuffer,
+    rng: Option<DeviceRng>,
+    starts: DeviceBuffer,
+    ops: DeviceBuffer,
+    coefficients: DeviceBuffer,
+}
+
 impl Plan {
     pub(super) fn initialize(
         &self,
@@ -110,7 +120,7 @@ impl Plan {
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC PhysCal requires translation planes, one output, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
+            return Err("CUDA GC requires translation planes, one output, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
         }
         for (name, _) in &data.namelist {
             if !matches!(
@@ -138,7 +148,7 @@ impl Plan {
                     | "orbitalgeneral"
                     | "transsym"
             ) {
-                return Err(format!("unsupported CUDA GC PhysCal section {name}"));
+                return Err(format!("unsupported CUDA GC section {name}"));
             }
         }
         let walkers = match sampling {
@@ -306,39 +316,26 @@ impl Plan {
         replay: Option<&mut Sfmt19937Rng>,
         on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
     ) -> Result<Vec<f64>> {
-        self.run_inner(exec, data, slater, replay, None, on_save)
+        let mut chain = self.chain(exec, data, replay)?;
+        self.run_inner(exec, data, slater, &mut chain, false, None, on_save)
     }
 
-    pub(super) fn run_inner(
+    pub(super) fn chain(
         &self,
         exec: &RawExec<'_, '_>,
         data: &ExpertModeData,
-        slater: &SlaterElmFlat<Complex64>,
         replay: Option<&mut Sfmt19937Rng>,
-        sr: Option<&super::sr::Dense>,
-        mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Chain> {
         let count = self.walkers;
-        let mut state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
-        let (sectors, projected, triplet) =
+        let state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
+        let (sectors, projected, _) =
             mvmc_core::gc::initial_support(data).map_err(|e| invalid(&e))?;
         let spin = if data.i_flg_orbital_general != 0 {
             -2
         } else {
             projected.map_or(-1, |s| s as i32)
         };
-        let mut m = GeneralGcEndpoints::for_chain(exec, &state, data, slater, spin, triplet)?;
-        let fields = 7 + 2 * (self.nop - self.coefficients.len());
-        let total = fields
-            .checked_mul(count)
-            .filter(|&n| n <= isize::MAX as usize / 8)
-            .ok_or_else(|| invalid("GC sums too large"))?;
-        let sums = exec.alloc_f64(total)?;
-        let result = exec.alloc_f64(fields + 1)?;
-        let error = exec.alloc_bytes(4)?;
-        let ops = upload(exec, &self.ops)?;
-        let coefficients = upload(exec, &self.coefficients)?;
-        let sweeps = self.warm + self.saved;
+        let sweeps = self.warm.max(1) + self.saved;
         // One column per walker. Reserve the longest possible bridge path,
         // all C startup attempts and extra rejected bounded draws. The
         // device detects exhaustion instead of discarding a rejection.
@@ -358,8 +355,17 @@ impl Plan {
             -1 => 5,
             _ => (2 * self.sites + 2).max(6),
         };
-        let capacity = (self.steps * sweeps)
-            .checked_mul(per_move)
+        let capacity = self
+            .steps
+            .checked_mul(sweeps)
+            .and_then(|n| n.checked_mul(per_move))
+            .and_then(|n| {
+                n.checked_mul(if replay.is_some() && data.modpara.vmc_calc_mode == 0 {
+                    data.modpara.nsr_opt_itr_step as usize
+                } else {
+                    1
+                })
+            })
             .and_then(|n| n.checked_add(startup + if spin == -2 { 0 } else { 256 }))
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or_else(|| invalid("GC random tape too large"))?;
@@ -368,19 +374,73 @@ impl Plan {
             .filter(|&n| n <= isize::MAX as usize / 4)
             .ok_or_else(|| invalid("GC random tape allocation overflow"))?;
         let cursors = exec.alloc_bytes(4 * count)?;
-        let starts = upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?;
-        let (tape, _rng) = if let Some(sfmt) = replay {
+        // SFMT replay preserves every unused word between updates. The GPU
+        // generator advances continuously and refills one bounded slab per step.
+        let (tape, rng) = if let Some(sfmt) = replay {
             let mut host = Vec::new();
             host.try_reserve_exact(words)
                 .map_err(|_| invalid("cannot allocate GC replay tape"))?;
             host.extend((0..words).map(|_| sfmt.gen_rand32()));
             (upload(exec, &host)?, None)
         } else {
-            let mut rng = DeviceRng::new(exec, data.modpara.rnd_seed as u64)?;
-            let mut tape = exec.alloc_bytes(4 * words)?;
-            rng.fill_u32(exec, &mut tape, words)?;
+            let rng = DeviceRng::new(exec, data.modpara.rnd_seed as u64)?;
+            let tape = exec.alloc_bytes(4 * words)?;
             (tape, Some(rng))
         };
+        Ok(Chain {
+            state,
+            tape,
+            cursors,
+            rng,
+            starts: upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
+            ops: upload(exec, &self.ops)?,
+            coefficients: upload(exec, &self.coefficients)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_inner(
+        &self,
+        exec: &RawExec<'_, '_>,
+        data: &ExpertModeData,
+        slater: &SlaterElmFlat<Complex64>,
+        chain: &mut Chain,
+        resume: bool,
+        sr: Option<&super::sr::Dense>,
+        mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
+    ) -> Result<Vec<f64>> {
+        let count = self.walkers;
+        let Chain {
+            state,
+            tape,
+            cursors,
+            rng,
+            starts,
+            ops,
+            coefficients,
+        } = chain;
+        let capacity = tape.byte_len() / 4 / count;
+        if let Some(rng) = rng {
+            rng.fill_u32(exec, tape, capacity * count)?;
+        }
+        let warm = if resume { 1 } else { self.warm };
+        let sweeps = warm + self.saved;
+        let (_, projected, triplet) =
+            mvmc_core::gc::initial_support(data).map_err(|e| invalid(&e))?;
+        let spin = if data.i_flg_orbital_general != 0 {
+            -2
+        } else {
+            projected.map_or(-1, |s| s as i32)
+        };
+        let mut m = GeneralGcEndpoints::for_chain(exec, state, data, slater, spin, triplet)?;
+        let fields = 7 + 2 * (self.nop - self.coefficients.len());
+        let total = fields
+            .checked_mul(count)
+            .filter(|&n| n <= isize::MAX as usize / 8)
+            .ok_or_else(|| invalid("GC sums too large"))?;
+        let sums = exec.alloc_f64(total)?;
+        let result = exec.alloc_f64(fields + 1)?;
+        let error = exec.alloc_bytes(4)?;
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
         let ptr = |buffer: &DeviceBuffer| exec.ptr(buffer).map(Arg::P);
         let grid = ((count as u32).div_ceil(THREADS), 1, 1);
@@ -397,13 +457,13 @@ impl Plan {
                 0,
                 &[
                     ptr(&state.current)?,
-                    ptr(&tape)?,
+                    ptr(tape)?,
                     Arg::I(capacity as i32),
-                    ptr(&cursors)?,
+                    ptr(cursors)?,
                     ptr(&error)?,
                     Arg::I(state.orbitals),
-                    ptr(&starts)?,
-                    Arg::I(sectors.len() as i32),
+                    ptr(starts)?,
+                    Arg::I((starts.byte_len() / 4) as i32),
                     ptr(&m.slater)?,
                     ptr(&m.scratch)?,
                     ptr(&m.weights)?,
@@ -411,6 +471,8 @@ impl Plan {
                     Arg::I(i32::from(m.empty_zero)),
                     Arg::I(spin),
                     Arg::I(i32::from(triplet)),
+                    Arg::I(i32::from(resume)),
+                    Arg::I(i32::from(rng.is_none())),
                 ],
             )?;
         }
@@ -429,9 +491,9 @@ impl Plan {
                             ptr(&state.candidate)?,
                             ptr(&state.probabilities)?,
                             ptr(&state.tape)?,
-                            ptr(&tape)?,
+                            ptr(tape)?,
                             Arg::I(capacity as i32),
-                            ptr(&cursors)?,
+                            ptr(cursors)?,
                             ptr(&error)?,
                             Arg::I(state.orbitals),
                             walkers,
@@ -442,7 +504,7 @@ impl Plan {
                 if spin == -2 {
                     state.enqueue_proposal(exec, &state.tape)?;
                 }
-                GeneralGcProposal(&mut state).evaluate_and_commit(exec, &mut m)?;
+                GeneralGcProposal(state).evaluate_and_commit(exec, &mut m)?;
                 // SAFETY: one decision per walker and one sticky i32 flag.
                 unsafe {
                     exec.launch(
@@ -454,11 +516,11 @@ impl Plan {
                     )?;
                 }
             }
-            if sweep < self.warm {
+            if sweep < warm {
                 continue;
             }
             let sr_args = if let Some(sr) = sr {
-                sr.args(exec, (sweep - self.warm) * count)?
+                sr.args(exec, (sweep - warm) * count)?
             } else {
                 [
                     Arg::P(0),
@@ -495,8 +557,8 @@ impl Plan {
                         Arg::I(i32::from(m.empty_zero)),
                         Arg::I(spin),
                         Arg::I(i32::from(triplet)),
-                        ptr(&ops)?,
-                        ptr(&coefficients)?,
+                        ptr(ops)?,
+                        ptr(coefficients)?,
                         Arg::I(self.coefficients.len() as i32),
                         Arg::I(self.nop as i32),
                         ptr(&sums)?,
@@ -512,7 +574,7 @@ impl Plan {
                 )?;
             }
             // Saved-sweep consumers observe the committed rows after gc_measure.
-            on_save(exec, &state, &cursors)?;
+            on_save(exec, state, cursors)?;
         }
         let mut values = vec![0.; fields + 1];
         // SAFETY: each field reads one column of sums. The result has one
@@ -535,6 +597,9 @@ impl Plan {
             exec.download(&mut values, exec.ptr(&result)?)?;
         }
         let status = values.pop().unwrap() as i32;
+        if status & 16 != 0 {
+            return Err(invalid("GC restored row lost support after SR update"));
+        }
         if status & 8 != 0 {
             return Err(invalid("GC SR produced a nonfinite log derivative"));
         }
