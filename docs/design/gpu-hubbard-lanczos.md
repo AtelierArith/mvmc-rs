@@ -9,7 +9,8 @@ momentum projection. The measurement requires `NLanczosStep=1`,
 Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
 Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
 requesting repair or drift logging is an error. The runner accepts update
-paths 0–2 subject to the local-spin rules below. It rejects general
+paths 0–2 and 4–6 subject to the local-spin and sector rules below.
+It rejects general
 orbitals, complex parameters, RBM and BackFlow.
 
 A measurement window contains one sample per walker. A call combines
@@ -270,3 +271,36 @@ every proposal against direct endpoint overlaps, compares the subsequent
 XORWOW words and checks the first two powers. A 66-electron test forces
 selective repair on a local-to-mobile exchange and compares the resulting
 inverses with independent CPU factorizations.
+
+## Projected updates (#1001)
+
+Paths 4 and 5 forbid double occupancy. Path 4 needs a hole, while
+path 5 also supports exchanges at full filling. Path 6 moves pairs
+between doubly occupied and empty sites. These paths exclude local spins.
+
+For H² and HG, C 1.5.0 checks the sector after the complete right
+operator acts. A spin exchange or pair hop can preserve the sector even
+if the first half alone would violate it. Conversely, a later action
+cannot restore a term rejected at that boundary. The CUDA reduction
+checks the touched occupations once per right operator in each tile.
+The final-state Green evaluator shares the same occupation rule for
+long products. No test uses a vanishing wavefunction as a sector flag.
+The tenferro stream already holds the operator and occupation buffers,
+so this check needs no additional device allocation or transfer.
+
+The [C 1.5.0 reference runs](../../tests/fixtures/guide_809/sector/README.md)
+cover all three paths in guided and corrected modes. The tests compare
+1,536 saved configurations, force tiles to split operator rows, and
+check H² again after dropping the forbidden single hops on paths 5
+and 6. Separate guided tests replay every move with the device XORWOW
+packets and check the next 64 words of the stream.
+
+On the path 5 corrected input, the C SFMT sample passes the support
+check. The independent resident XORWOW run with the same input and
+seed 2468 stops at strict support. Replaying its 128 warmup and four
+measurement proposals per walker yields identical final labels and
+the same subsequent RNG words. Neither alternating spin configuration
+appears among the 256 final walkers. Direct endpoint expansion on those
+walkers gives M02 ≈ 0.328093 and M11 ≈ 0.00793829. The independent CPU
+support analysis also rejects this sample. The CLI writes the diagnostic
+and stops before solving for alpha.

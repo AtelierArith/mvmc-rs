@@ -16,12 +16,17 @@ extern "C" __global__ void ls_green_begin(double* hg, const double* local,
 
 // One thread owns a walker and accumulates in Hamiltonian order across tiles.
 extern "C" __global__ void ls_green_add(double* hg, const double* values,
-    const double* coeff, int nd, int nt, int greens, int first, int count, int walkers, const int* error) {
+    const double* coeff, const int* ops, const int* occ, int ns, int path,
+    int nd, int nt, int greens, int first, int count, int walkers, const int* error) {
   if (*error) return;
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers) return;
+  bool allowed=true;
   for (int k=0;k<count;++k) {
     int t=first+k;
+    if (path && (!k || t%nt==0))
+      allowed=ls_allowed(occ+(size_t)w*2*ns,ns,path,ops+7*(size_t)(nd+nt+t/nt));
+    if (!allowed) continue;
     hg[w*greens+t/nt]+=coeff[nd+t%nt]*values[(size_t)w*count+k];
   }
 }
