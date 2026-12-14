@@ -69,11 +69,20 @@ fn values(path: &Path) -> Vec<f64> {
 #[ignore = "requires CUDA"]
 fn lanczos_corrected_replays_c_samples() {
     with_runtime(0, |backend| {
-        for (name, parameters, intersite) in [
-            ("expected", "zqp_opt.dat", false),
-            ("nodal", "cancel.dat", false),
-            ("four", "zqp_opt.dat", false),
-            ("four", "zqp_opt.dat", true),
+        #[derive(Clone, Copy, PartialEq)]
+        enum Interaction {
+            Local,
+            Intersite,
+            DoubleHops,
+        }
+        use Interaction::*;
+        for (name, parameters, interaction) in [
+            ("expected", "zqp_opt.dat", Local),
+            ("nodal", "cancel.dat", Local),
+            ("four", "zqp_opt.dat", Local),
+            ("four", "zqp_opt.dat", Intersite),
+            ("four", "zqp_opt.dat", DoubleHops),
+            ("nodal", "cancel.dat", DoubleHops),
         ] {
             let path = input_path("corrected-replay");
             if name == "four" {
@@ -89,12 +98,15 @@ fn lanczos_corrected_replays_c_samples() {
                 .unwrap();
             }
             let base_dir = fixture().join(name);
-            // The additional diagonal terms leave the C sampling distribution
-            // and uncorrected Green functions unchanged for this fixed input.
-            let dir = if intersite {
-                add_intersite(&path).join("corrected")
-            } else {
-                base_dir.clone()
+            // C uses the same samples and ordinary Greens for the same wavefunction.
+            let dir = match interaction {
+                Local => base_dir.clone(),
+                Intersite => add_intersite(&path).join("corrected"),
+                DoubleHops => add_double_hops(&path).join(if name == "nodal" {
+                    "nodal"
+                } else {
+                    "corrected"
+                }),
             };
             let samples = fs::read_to_string(base_dir.join("state.txt")).unwrap();
             let ele = samples
@@ -114,12 +126,17 @@ fn lanczos_corrected_replays_c_samples() {
                 assert!(!ele.as_chunks::<2>().0.contains(&[0, 0]));
             }
             let (state, mut m) = prepare(backend, &path, parameters, 256, 1)?;
+            let intersite = interaction != Local;
             assert_eq!(!state.model.data.coulomb_inter_terms.is_empty(), intersite);
             assert_eq!(!state.model.data.hund_terms.is_empty(), intersite);
-            // Exercise a short last tile on the 17² transfer pairs.
-            let ls = m.lanczos.as_mut().unwrap();
-            assert!(ls.tile > 53);
-            ls.tile = 53;
+            if interaction == DoubleHops {
+                split_double_hops(&state, &mut m);
+            } else {
+                // Exercise a short last tile on the 17² transfer pairs.
+                let ls = m.lanczos.as_mut().unwrap();
+                assert!(ls.tile > 53);
+                ls.tile = 53;
+            }
             upload_saved_samples(backend, &state, &ele);
             let before = raw_exec_counters();
             with_raw_exec(backend, "corrected.replay", |exec| {
@@ -235,4 +252,35 @@ fn lanczos_corrected_keeps_windows_resident_and_repeats() {
     })
     .unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+pub(super) fn add_double_hops(path: &Path) -> PathBuf {
+    let root = add_intersite(path).with_file_name("double_hops");
+    let mut list = fs::read_to_string(path).unwrap();
+    for (key, file) in [
+        ("PairHop", "pairhop.def"),
+        ("Exchange", "exchange.def"),
+        ("InterAll", "interall.def"),
+    ] {
+        fs::copy(root.join(file), path.with_file_name(file)).unwrap();
+        list.push_str(&format!("{key} {file}\n"));
+    }
+    fs::write(path, list).unwrap();
+    root
+}
+
+pub(super) fn split_double_hops(state: &State, m: &mut Measurement) {
+    let data = &state.model.data;
+    let singles = data.transfer_terms.len();
+    let doubles =
+        data.pair_hop_terms.len() + 2 * data.exchange_terms.len() + data.inter_all_terms.len();
+    assert_eq!((singles, doubles), (17, 12));
+    // A 23-entry tile splits the first 29-term H² row within the
+    // three-pair products. Check for a split inside four-pair products too.
+    let ls = m.lanczos.as_mut().unwrap();
+    assert!(ls.tile > 23);
+    ls.tile = 23;
+    let n = singles + doubles;
+    assert!((singles..n)
+        .any(|i| ((i * n + singles + 1)..((i + 1) * n)).any(|j| j.is_multiple_of(ls.tile))));
 }

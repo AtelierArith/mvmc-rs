@@ -14,32 +14,7 @@ extern "C" __global__ void ls_green_begin(double* hg, const double* local,
   hg[k]=d*local[(size_t)w*stride+energy+g];
 }
 
-// The transfer is leftmost. Existing two-pair and variable-length Green
-// evaluators apply pairs right to left, including through a projected node.
-extern "C" __global__ void ls_green_ops(int* tile, const int* ops, int nd, int nt,
-    int ns, int first, int count) {
-  int k=blockIdx.x*blockDim.x+threadIdx.x;
-  if (k>=count) return;
-  int t=first+k;
-  const int* hop=ops+7*(size_t)(nd+t%nt);
-  const int* g=ops+7*(size_t)(nd+nt+t/nt);
-  int* header=tile+7*k;
-  if (g[6]==1) {
-    for (int j=0;j<3;++j) { header[j]=hop[j]; header[3+j]=g[j]; }
-    header[6]=2;
-  } else {
-    header[0]=6*k;
-    header[6]=-3;
-    int* payload=tile+7*count+6*k;
-    for (int a=0;a<3;++a) {
-      const int* pair=a?g+3*(a-1):hop;
-      payload[2*a]=pair[0]+ns*pair[2];
-      payload[2*a+1]=pair[1]+ns*pair[2];
-    }
-  }
-}
-
-// One thread owns a walker and accumulates in Transfer order across tiles.
+// One thread owns a walker and accumulates in Hamiltonian order across tiles.
 extern "C" __global__ void ls_green_add(double* hg, const double* values,
     const double* coeff, int nd, int nt, int greens, int first, int count, int walkers, const int* error) {
   if (*error) return;

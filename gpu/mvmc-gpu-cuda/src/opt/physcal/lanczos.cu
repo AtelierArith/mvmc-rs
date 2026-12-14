@@ -1,15 +1,29 @@
-// H = D + T. Use ordered two-hop Green ratios directly, even when the
-// intermediate configuration is a node. No division by its amplitude.
-extern "C" __global__ void ls_pairs(int* pairs, const int* hops, int nt, int first, int count) {
-  int t=blockIdx.x*blockDim.x+threadIdx.x;
-  if (t>=count) return;
-  int a=(first+t)/nt, b=(first+t)%nt;
-  // opt_resolve applies its right pair first.
-  for (int k=0;k<3;++k) {
-    pairs[7*t+k]=hops[7*b+k];
-    pairs[7*t+3+k]=hops[7*a+k];
+// H = D + T. Emit T T or T G on the original configuration. The Green
+// evaluator applies the right string first, through intermediate nodes.
+// The fast path uses two inline triples. Longer strings use opt_nbody's
+// packed spin-site pairs after the complete tile of seven-word headers.
+extern "C" __global__ void ls_products(int* tile, const int* ops, int nd, int nt,
+    int right, int ns, int first, int count) {
+  int k=blockIdx.x*blockDim.x+threadIdx.x;
+  if (k>=count) return;
+  int t=first+k;
+  const int* left=ops+7*(size_t)(nd+t%nt);
+  const int* rhs=ops+7*(size_t)(right+t/nt);
+  int* header=tile+7*k;
+  int pairs=left[6]+rhs[6];
+  if (pairs==2) {
+    for (int a=0;a<3;++a) { header[a]=left[a]; header[3+a]=rhs[a]; }
+    header[6]=2;
+  } else {
+    header[0]=8*k;
+    header[6]=-pairs;
+    int* payload=tile+7*count+8*k;
+    for (int a=0;a<pairs;++a) {
+      const int* pair=a<left[6] ? left+3*a : rhs+3*(a-left[6]);
+      payload[2*a]=pair[0]+ns*pair[2];
+      payload[2*a+1]=pair[1]+ns*pair[2];
+    }
   }
-  pairs[7*t+6]=2;
 }
 
 // Extra guided output follows the ordinary 16 moments and 16 block pairs.
@@ -153,7 +167,7 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
     const int* hop=ops+7*(size_t)a;
     int to=hop[0], from=hop[1], other=(1-hop[2])*ns;
     double moved=d;
-    if (to!=from && nd!=intra) {
+    if (hop[6]==2 || (to!=from && nd!=intra)) {
       moved=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,hop);
     } else if (to!=from) {
       // Keep the original onsite-only update for the Hubbard benchmark.

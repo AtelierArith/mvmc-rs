@@ -34,7 +34,7 @@ pub(super) fn output_size(state: &State, ops: &Operators) -> Result<usize, Strin
     }
     let greens = ops.n_one + ops.n_two;
     if greens
-        .checked_mul(data.transfer_terms.len())
+        .checked_mul(model::lanczos_actions(data))
         .is_none_or(|n| n > i32::MAX as usize)
     {
         return Err("GPU Lanczos Green product capacity exceeded".into());
@@ -92,13 +92,13 @@ impl Device {
         let grid = |n: usize| (n.div_ceil(128) as u32, 1, 1);
         let w = state.resident.sampler.geom.walkers;
         let data = &state.model.data;
-        let nt = data.transfer_terms.len();
+        let nt = model::lanczos_actions(data);
         let nd = m.operators.n_energy - nt;
         let ops = &m.operators;
         let greens = ops.n_one + ops.n_two;
         let coeff = p(&state.buffers.energies)?;
         // SAFETY: Measurement bounds walker × terms and output_size checks
-        // greens × transfers. Every tile has room for 7 header and 6 payload
+        // greens × actions. Long products have 7 header and 8 payload
         // words per term. The H² launches precede reuse on the same stream.
         unsafe {
             exec.launch(
@@ -126,7 +126,7 @@ impl Device {
             for first in (0..greens * nt).step_by(ls.tile) {
                 let count = ls.tile.min(greens * nt - first);
                 exec.launch(
-                    module.function("ls_green_ops")?,
+                    module.function("ls_products")?,
                     grid(count),
                     128,
                     0,
@@ -135,6 +135,7 @@ impl Device {
                         p(&m.ops)?,
                         i(nd),
                         i(nt),
+                        i(ops.n_energy),
                         i(state.model.ns),
                         i(first),
                         i(count),
@@ -146,7 +147,7 @@ impl Device {
                     &ls.values,
                     &ls.ops,
                     count,
-                    first + count > ops.n_one * nt,
+                    nt > data.transfer_terms.len() || first + count > ops.n_one * nt,
                 )?;
                 exec.launch(
                     module.function("ls_green_add")?,
