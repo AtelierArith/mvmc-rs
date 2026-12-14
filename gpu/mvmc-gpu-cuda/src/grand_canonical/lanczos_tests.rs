@@ -135,7 +135,7 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
         for _ in 0..2 {
             let input = model(case, "namelist_pl.def", range.map(|p| p.1)).unwrap();
             let mut diag = Diagnostics::default();
-            let report = input.execute(&mut engine, Some(&mut diag)).unwrap();
+            let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
             for (i, (actual, expected)) in diag
                 .trace
                 .as_chunks::<3>()
@@ -212,7 +212,7 @@ fn stabilized_gc_refines_s1_hops() {
     );
     check_numbers("s1", "expected_refine", &report);
     let mut diag = Diagnostics::default();
-    input.execute(&mut engine, Some(&mut diag)).unwrap();
+    input.execute(&mut engine, None, Some(&mut diag)).unwrap();
     let expected = read(fixtures().join("gc_824/refine.state"))
         .split_whitespace()
         .map(|n| n.parse::<u64>().unwrap())

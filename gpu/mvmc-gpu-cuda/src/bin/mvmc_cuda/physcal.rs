@@ -17,8 +17,8 @@ Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.d
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 First-step Hubbard NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
-NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for one balanced 2-8 site bin
-or a four-site grand-canonical bin, which also writes HEAD_gc_pl_number_NNN.dat.
+NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-8 site bins
+or four-site grand-canonical bins, which also write HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -90,37 +90,39 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         if window_greens {
             return Err("stabilized PhysCal does not produce Green windows".into());
         }
-        let file = format!(
-            "{}_pl_out_{:03}.dat",
-            controls.c_data_file_head, controls.n_data_idx_start
-        );
-        if Path::new(&file).file_name() != Some(file.as_ref()) {
+        let head = controls.c_data_file_head.clone();
+        let first = controls.n_data_idx_start;
+        if !head.is_empty() && Path::new(&head).file_name() != Some(head.as_ref()) {
             return Err("CDataFileHead must be a file prefix within the output directory".into());
         }
-        let devices = cuda_devices().map_err(|e| e.to_string())?;
-        let id = devices.first().ok_or("no visible CUDA devices")?.id();
-        let mut engine = CudaEngine::open(id).map_err(|e| e.to_string())?;
-        let (text, numbers) = if controls.grand_canonical {
-            let number_file = format!(
-                "{}_gc_pl_number_{:03}.dat",
-                controls.c_data_file_head, controls.n_data_idx_start
-            );
-            let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input(input, &paths[1])?;
-            let report = model.run(&mut engine)?;
-            (
-                report.format_report(),
-                Some((number_file, report.number_report)),
-            )
-        } else {
-            let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input(input, &paths[1])?;
-            (model.run(&mut engine)?.format_report(), None)
+        let write = |idx: i64, text: String, numbers: Option<String>| -> Result<(), String> {
+            if idx == first {
+                fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
+            }
+            fs::write(paths[2].join(format!("{head}_pl_out_{idx:03}.dat")), text)
+                .map_err(|e| e.to_string())?;
+            if let Some(text) = numbers {
+                fs::write(
+                    paths[2].join(format!("{head}_gc_pl_number_{idx:03}.dat")),
+                    text,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
         };
-        fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
-        fs::write(paths[2].join(file), text).map_err(|e| e.to_string())?;
-        if let Some((file, text)) = numbers {
-            fs::write(paths[2].join(file), text).map_err(|e| e.to_string())?;
+        let open = || {
+            let devices = cuda_devices().map_err(|e| e.to_string())?;
+            let id = devices.first().ok_or("no visible CUDA devices")?.id();
+            CudaEngine::open(id).map_err(|e| e.to_string())
+        };
+        if controls.grand_canonical {
+            let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input(input, &paths[1])?;
+            return model.run_bins(&mut open()?, |idx, r| {
+                write(idx, r.format_report(), Some(r.number_report))
+            });
         }
-        return Ok(());
+        let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input(input, &paths[1])?;
+        return model.run_bins(&mut open()?, |idx, r| write(idx, r.format_report(), None));
     }
     let mut support = None;
     let run = run_gpu_phys_cal_with_support(
@@ -275,6 +277,87 @@ mod tests {
     use super::*;
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
 
+    fn check_stabilized_file(got: &str, want: &str) {
+        assert_eq!(got.lines().count(), want.lines().count());
+        for (a, b) in got.lines().zip(want.lines()) {
+            if b.starts_with("hist ") || b.starts_with("# ") && !b.contains("c0_re=") {
+                assert_eq!(a, b);
+                continue;
+            }
+            assert_eq!(a.split_whitespace().count(), b.split_whitespace().count());
+            for (x, y) in a.split_whitespace().zip(b.split_whitespace()) {
+                let split = |v| str::rsplit_once(v, '=').unwrap_or(("", v));
+                let ((k, x), (key, y)) = (split(x), split(y));
+                assert_eq!(k, key);
+                if let Ok(reference) = y.parse::<f64>() {
+                    // Same log-scaled component bounds as the GC library tests.
+                    assert!(
+                        (x.parse::<f64>().unwrap() - reference).abs()
+                            <= 2e-12 + 2e-13 * reference.abs()
+                    );
+                } else {
+                    assert_eq!(x, y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_indexed_bins_match_c_and_stop_at_gevp_failure() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for case in ["general", "ap"] {
+            let root = fixtures.join("gc_811").join(case);
+            let dir = std::env::temp_dir()
+                .join(format!("gc-stabilized-bins-{case}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            for entry in fs::read_dir(&root).unwrap() {
+                let from = entry.unwrap();
+                if from.path().is_file() {
+                    fs::copy(from.path(), dir.join(from.file_name())).unwrap();
+                }
+            }
+            let params = dir.join("modpara_pl.def");
+            let text = fs::read_to_string(&params)
+                .unwrap()
+                .replace("NDataQtySmp    1", "NDataQtySmp    2");
+            fs::write(params, text).unwrap();
+            let out = dir.join("out");
+            let result = run(&[
+                dir.join("namelist_pl.def").into_os_string(),
+                dir.join("initial.def").into_os_string(),
+                out.clone().into_os_string(),
+            ]);
+            let bins = if case == "ap" {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("bin 2") && error.contains("anti-Hermitian"),
+                    "{error}"
+                );
+                1
+            } else {
+                result.unwrap();
+                2
+            };
+            assert_eq!(fs::read_dir(&out).unwrap().count(), bins * 2);
+            for idx in 1..=bins {
+                let expected = if idx == 1 {
+                    root.join("expected_pl")
+                } else {
+                    fixtures.join("stabilized_967")
+                };
+                for kind in ["pl_out", "gc_pl_number"] {
+                    let file = format!("zvo_{kind}_{idx:03}.dat");
+                    check_stabilized_file(
+                        &fs::read_to_string(out.join(&file)).unwrap(),
+                        &fs::read_to_string(expected.join(file)).unwrap(),
+                    );
+                }
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "requires CUDA"]
     fn gc_cli_dispatches_replay_and_resident_walkers() {
@@ -331,28 +414,7 @@ mod tests {
         for file in ["zvo_pl_out_001.dat", "zvo_gc_pl_number_001.dat"] {
             let got = fs::read_to_string(out.join(file)).unwrap();
             let want = fs::read_to_string(case.join("expected_pl").join(file)).unwrap();
-            assert_eq!(got.lines().count(), want.lines().count());
-            for (a, b) in got.lines().zip(want.lines()) {
-                if b.starts_with("hist ") || b.starts_with("# ") && !b.contains("c0_re=") {
-                    assert_eq!(a, b);
-                    continue;
-                }
-                assert_eq!(a.split_whitespace().count(), b.split_whitespace().count());
-                for (x, y) in a.split_whitespace().zip(b.split_whitespace()) {
-                    let split = |v| str::rsplit_once(v, '=').unwrap_or(("", v));
-                    let ((k, x), (key, y)) = (split(x), split(y));
-                    assert_eq!(k, key);
-                    if let Ok(reference) = y.parse::<f64>() {
-                        // Same log-scaled component bounds as the GC library tests.
-                        assert!(
-                            (x.parse::<f64>().unwrap() - reference).abs()
-                                <= 2e-12 + 2e-13 * reference.abs()
-                        );
-                    } else {
-                        assert_eq!(x, y);
-                    }
-                }
-            }
+            check_stabilized_file(&got, &want);
         }
         fs::remove_dir_all(out).unwrap();
     }
@@ -372,7 +434,8 @@ mod tests {
         let params = dir.join("modpara.def");
         let controls = fs::read_to_string(&params)
             .unwrap()
-            .replace("CDataFileHead  zvo", "CDataFileHead  test");
+            .replace("CDataFileHead  zvo", "CDataFileHead  test")
+            .replace("NDataQtySmp    1", "NDataQtySmp    2");
         fs::write(params, format!("{controls}\nNLanczosEstimatorMode 1\n")).unwrap();
         let out = dir.join("out");
         let mut args = vec![
@@ -386,23 +449,13 @@ mod tests {
         args.pop();
         run(&args).unwrap();
         assert!(run(&args).is_err());
-        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
-        let actual = fs::read_to_string(out.join("test_pl_out_001.dat")).unwrap();
-        let expected = fs::read_to_string(fixtures.join("stabilized_809/real2.dat")).unwrap();
-        assert!(actual.lines().take(2).eq(expected.lines().take(2)));
-        let row = |s: &str| {
-            s.lines()
-                .last()
-                .unwrap()
-                .split_whitespace()
-                .map(|v| v.parse::<f64>().unwrap())
-                .collect::<Vec<_>>()
-        };
-        let got = row(&actual);
-        assert_eq!(got.len(), 11);
-        // Use the same small GEVP and jackknife bounds as the CPU fixture.
-        for (a, b) in got.iter().zip(row(&expected)) {
-            assert!((a - b).abs() <= 2e-12 + 2e-13 * b.abs());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        for (index, reference) in [
+            (1, "stabilized_809/real2.dat"),
+            (2, "stabilized_967/real_002.dat"),
+        ] {
+            let got = fs::read_to_string(out.join(format!("test_pl_out_{index:03}.dat"))).unwrap();
+            check_stabilized_file(&got, &fs::read_to_string(fixtures.join(reference)).unwrap());
         }
         fs::remove_dir_all(dir).unwrap();
     }

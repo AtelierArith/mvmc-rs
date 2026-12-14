@@ -351,7 +351,7 @@ fn stabilized_moments_match_c() {
         let model = CanonicalLanczos::prepare(data).unwrap();
         let mut diag = Diagnostics::default();
         for _ in 0..2 {
-            let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+            let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
             for k in 0..=case.d {
                 let logs = case
                     .expected_powers
@@ -448,7 +448,7 @@ fn stabilized_variable_sampling_matches_c() {
         data.modpara.nvmc_interval = interval;
         let model = CanonicalLanczos::prepare(data).unwrap();
         let mut diag = Diagnostics::default();
-        let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+        let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
         assert_eq!((report.samples, report.blocks), (count as usize, blocks));
         assert_eq!(diag.trace.len(), 6 * report.samples);
         let s = report.statistics;
@@ -623,8 +623,8 @@ fn stabilized_projected_and_spin_sectors_match_c() {
         );
         let mut trace = Diagnostics::default();
         let mut repeat = Diagnostics::default();
-        model.execute(&mut engine, Some(&mut trace)).unwrap();
-        model.execute(&mut engine, Some(&mut repeat)).unwrap();
+        model.execute(&mut engine, None, Some(&mut trace)).unwrap();
+        model.execute(&mut engine, None, Some(&mut repeat)).unwrap();
         assert_eq!(trace.trace.len(), 6 * report.samples);
         assert_eq!(trace.trace, repeat.trace);
         assert!(report.streamed_row_terms.is_none());
@@ -674,7 +674,7 @@ fn stabilized_orbital_scales_preserve_c_report_and_streams() {
         data.modpara.lanczos_estimator_mode = 1;
         let model = CanonicalLanczos::prepare(data).unwrap();
         let mut diag = Diagnostics::default();
-        let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+        let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
         let values = report
             .format_report()
             .lines()
@@ -709,4 +709,14 @@ fn stabilized_orbital_scales_preserve_c_report_and_streams() {
             check_numeric("scaled orbital report", &values, &case.report);
         }
     }
+}
+
+#[test]
+fn stabilized_rejects_invalid_output_ranges() {
+    let mut data = load(&cases()[0]);
+    data.modpara.n_data_qty_smp = 0;
+    assert!(CanonicalLanczos::prepare(data.clone()).is_err());
+    data.modpara.n_data_qty_smp = 2;
+    data.modpara.n_data_idx_start = i64::MAX;
+    assert!(CanonicalLanczos::prepare(data).is_err());
 }

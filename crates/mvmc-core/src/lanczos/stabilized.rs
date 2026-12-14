@@ -543,6 +543,18 @@ pub(crate) struct Moments {
     pub number: Option<[f64; 2]>,
 }
 
+/// Derive the stabilized SplitMix domain seed for a C output index.
+pub fn stabilized_seed(rnd_seed: i64, idx: i64, independent: bool) -> u64 {
+    let seed = ((rnd_seed as u32 as u64) << 32)
+        ^ (idx.wrapping_add(1) as u32 as u64)
+        ^ if independent {
+            0x494e444c414e4331
+        } else {
+            0x504c534c494d5631
+        };
+    seed.max(1)
+}
+
 pub(crate) fn run(
     data: &ExpertModeData,
     state: &VmcOptimizationState,
@@ -556,13 +568,7 @@ pub(crate) fn run(
         .checked_add(sample as i64)
         .ok_or("Lanczos index overflow")?;
     let independent = data.independent_lanczos();
-    let seed = ((p.rnd_seed as u32 as u64) << 32)
-        ^ (idx.wrapping_add(1) as u32 as u64)
-        ^ if independent {
-            0x494e444c414e4331
-        } else {
-            0x504c534c494d5631
-        };
+    let seed = stabilized_seed(p.rnd_seed, idx, independent);
     if p.nvmc_warmup < 0 || p.nvmc_interval <= 0 || p.nvmc_sample < 8 {
         return Err("invalid stabilized Lanczos controls, require NVMCSample >= 8".into());
     }
@@ -592,7 +598,7 @@ pub(crate) fn run(
         chain: r.seed_offset(),
         blocks,
         leader,
-        seed: seed.max(1),
+        seed,
     };
     let gc;
     let canonical = canonical::Canonical {

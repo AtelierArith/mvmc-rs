@@ -31,7 +31,43 @@ const MAX_BLOCKS: usize = 16;
 
 const FINAL_LEN: usize = 4 + 2 * MAX_BLOCKS + 1;
 
-/// Canonical PhysCal with a single chain and one output bin.
+pub(crate) struct Bins {
+    range: std::ops::RangeInclusive<i64>,
+    rnd_seed: i64,
+    independent: bool,
+}
+
+impl Bins {
+    pub(crate) fn new(data: &ExpertModeData) -> Result<Self, String> {
+        let p = &data.modpara;
+        if p.n_data_qty_smp <= 0 {
+            return Err("stabilized bin count must be positive".into());
+        }
+        let first = p.n_data_idx_start;
+        let last = first
+            .checked_add(p.n_data_qty_smp - 1)
+            .ok_or("stabilized output index overflow")?;
+        Ok(Self {
+            range: first..=last,
+            rnd_seed: p.rnd_seed,
+            independent: data.independent_lanczos(),
+        })
+    }
+    pub(crate) fn seed(&self, index: i64) -> u64 {
+        mvmc_core::lanczos::stabilized_seed(self.rnd_seed, index, self.independent)
+    }
+    pub(crate) fn single(&self) -> Result<u64, String> {
+        if self.range.start() != self.range.end() {
+            return Err("multiple stabilized bins require run_bins".into());
+        }
+        Ok(self.seed(*self.range.start()))
+    }
+    pub(crate) fn indices(&self) -> std::ops::RangeInclusive<i64> {
+        self.range.clone()
+    }
+}
+
+/// Canonical PhysCal with a single chain per output bin.
 pub struct CanonicalLanczos {
     ns: i32,
     ne: i32,
@@ -43,7 +79,7 @@ pub struct CanonicalLanczos {
     warm: i32,
     interval: i32,
     d: usize,
-    seed: u64,
+    bins: crate::stabilized::Bins,
     nq: i32,
     independent: bool,
     packed: Vec<f64>,
@@ -136,8 +172,8 @@ impl CanonicalLanczos {
         let balanced = |key: usize| {
             (key & mask).count_ones() as usize == ne && (key >> ns).count_ones() as usize == ne
         };
-        if m.n_data_qty_smp != 1 || m.nsplit_size != 1 || m.rnd_seed < 0 {
-            return Err("requires one bin, NSplitSize=1 and fixed seed".into());
+        if m.nsplit_size != 1 || m.rnd_seed < 0 {
+            return Err("requires NSplitSize=1 and fixed seed".into());
         }
         let samples = usize::try_from(m.nvmc_sample).map_err(|_| "negative sample count")?;
         let blocks = StabilizedFit::block_count(samples)?;
@@ -170,13 +206,7 @@ impl CanonicalLanczos {
             return Err("unsupported stabilized canonical interaction or correlator".into());
         }
         let d = m.lanczos_step as usize + 1;
-        let seed = ((m.rnd_seed as u32 as u64) << 32)
-            ^ (m.n_data_idx_start.wrapping_add(1) as u32 as u64)
-            ^ if independent {
-                0x494e444c414e4331
-            } else {
-                0x504c534c494d5631
-            };
+        let bins = crate::stabilized::Bins::new(&data)?;
         let nq = m
             .nmp_trans
             .unsigned_abs()
@@ -272,7 +302,7 @@ impl CanonicalLanczos {
             warm,
             interval,
             d,
-            seed: seed.max(1),
+            bins,
             nq: nq as i32,
             independent,
             packed,
@@ -281,14 +311,34 @@ impl CanonicalLanczos {
 
     /// Run the canonical chains and fit the block moments with tenferro.
     pub fn run(&self, engine: &mut CudaEngine) -> Result<CanonicalReport, String> {
-        self.execute(engine, None)
+        self.execute(engine, None, None)
+    }
+
+    /// Stream completed reports in C file-index order, stopping on the first error.
+    pub fn run_bins(
+        &self,
+        engine: &mut CudaEngine,
+        mut write: impl FnMut(i64, CanonicalReport) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for index in self.bins.indices() {
+            let report = self
+                .execute(engine, Some(index), None)
+                .map_err(|e| format!("stabilized bin {index}: {e}"))?;
+            write(index, report)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn execute(
         &self,
         engine: &mut CudaEngine,
+        index: Option<i64>,
         mut diagnostics: Option<&mut Diagnostics>,
     ) -> Result<CanonicalReport, String> {
+        let seed = match index {
+            Some(index) => self.bins.seed(index),
+            None => self.bins.single()?,
+        };
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         let (powers, trace, output, coeff, series) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
@@ -353,7 +403,7 @@ impl CanonicalLanczos {
                             Arg::I(self.ns),
                             Arg::I(self.ne),
                             Arg::I(self.spin.into()),
-                            Arg::L(self.seed as i64),
+                            Arg::L(seed as i64),
                             Arg::P(exec.ptr(&powers)?),
                             Arg::P(
                                 trace
@@ -400,7 +450,7 @@ impl CanonicalLanczos {
                         Arg::I(self.ns),
                         Arg::I(self.ne),
                         Arg::I(self.spin.into()),
-                        Arg::L(self.seed as i64),
+                        Arg::L(seed as i64),
                         Arg::P(exec.ptr(&powers)?),
                         Arg::P(
                             trace
