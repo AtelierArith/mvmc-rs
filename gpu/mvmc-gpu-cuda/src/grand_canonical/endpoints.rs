@@ -11,6 +11,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("../resident_complex.cuh"),
     "\n",
+    include_str!("../resident_dh.cuh"),
+    "\n",
     include_str!("endpoints.cu"),
 );
 const KERNEL: &str = "gc_general_endpoints";
@@ -38,8 +40,8 @@ pub struct GeneralGcEndpoints {
 
 fn projection_terms(data: &ExpertModeData, sites: usize) -> Result<Vec<[i32; 3]>> {
     let layout = data.projection_layout();
-    if layout.n_dh2 != 0 || layout.n_dh4 != 0 {
-        return Err(invalid("GC endpoints do not support DH projections"));
+    if data.doublon_holon_2site_complex || data.doublon_holon_4site_complex {
+        return Err(invalid("GC endpoints require real DH projections"));
     }
     if layout.n_gutzwiller != 0 && data.gutzwiller_idx.len() != sites
         || layout.n_jastrow != 0
@@ -151,6 +153,16 @@ impl GeneralGcEndpoints {
         let terms = projection_terms(data, width / 2)?;
         let nterms =
             i32::try_from(terms.len()).map_err(|_| invalid("too many GC projection terms"))?;
+        // Pack the DH descriptor after the nterms triples to keep one transfer.
+        let mut terms = terms.into_flattened();
+        terms.extend([
+            layout.n_dh2 as i32,
+            layout.n_dh4 as i32,
+            layout.dh2_offset as i32,
+        ]);
+        let dh = crate::dh::tables(data, width / 2).map_err(|e| invalid(&e))?;
+        i32::try_from(dh.len()).map_err(|_| invalid("GC DH table too large"))?;
+        terms.extend(dh);
         let params: Vec<f64> = data.projection_parameters().iter().map(|z| z.re).collect();
         if params.iter().any(|x| !x.is_finite()) {
             return Err(invalid("nonfinite GC projection parameter"));
@@ -173,9 +185,7 @@ impl GeneralGcEndpoints {
         unsafe {
             exec.upload(exec.ptr(&device_weights)?, weights)?;
             exec.upload(exec.ptr(&matrix)?, slater.as_slice())?;
-            if !terms.is_empty() {
-                exec.upload(exec.ptr(&indices)?, &terms)?;
-            }
+            exec.upload(exec.ptr(&indices)?, &terms)?;
             if !params.is_empty() {
                 exec.upload(exec.ptr(&parameters)?, &params)?;
             }

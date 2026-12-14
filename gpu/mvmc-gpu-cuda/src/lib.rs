@@ -9,6 +9,7 @@
 //! and stationary-point solver. The CPU C-order
 //! runner stays the parity reference and nothing here changes its RNG draw order.
 
+mod dh;
 pub mod grand_canonical;
 pub mod interval;
 pub mod opt;

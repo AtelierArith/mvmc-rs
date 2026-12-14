@@ -17,6 +17,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("../grand_canonical.cu"),
     "\n",
+    include_str!("../resident_dh.cuh"),
+    "\n",
     include_str!("endpoints.cu"),
     "\n",
     include_str!("sampling.cu"),
@@ -138,6 +140,10 @@ impl Plan {
                     | "gutzwiller"
                     | "jastrow"
                     | "spinjastrow"
+                    | "dh2"
+                    | "dh4"
+                    | "doublonholon2site"
+                    | "doublonholon4site"
                     | "coulombinter"
                     | "hund"
                     | "pairhop"

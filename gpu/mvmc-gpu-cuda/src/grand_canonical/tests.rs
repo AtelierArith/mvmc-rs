@@ -171,14 +171,14 @@ fn model_path(projected: bool) -> std::path::PathBuf {
 }
 
 fn general_model(
-    projected: bool,
+    root: &std::path::Path,
 ) -> (
     mvmc_expert_parsers::ExpertModeData,
     mvmc_core::state::SlaterElmFlat<num_complex::Complex64>,
     sfmt19937::Sfmt19937Rng,
 ) {
     use mvmc_expert_parsers::utils::{parameter_init::init_parameter, qp_weight::init_qp_weight};
-    let root = model_path(projected);
+
     let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
         root.join("namelist.def"),
         false,
@@ -188,7 +188,12 @@ fn general_model(
     init_parameter(&mut data, &mut rng).unwrap();
     assert!(mvmc_core::initial_params::read_initial_def(
         &mut data,
-        model_path(false).join("initial.def")
+        if root.ends_with("projected") {
+            model_path(false)
+        } else {
+            root.to_owned()
+        }
+        .join("initial.def")
     )
     .unwrap());
     init_qp_weight(&mut data);
@@ -209,13 +214,13 @@ fn general_model(
 #[test]
 #[ignore = "requires CUDA; C v1.5.0 #811 general APBC chain, endpoint and decision replay"]
 fn general_gc_device_endpoints_reproduce_saved_c_chain() {
-    for projected in [false, true] {
-        check_saved_chain(projected);
-    }
+    check_saved_chain(&model_path(false), [222, 948]);
+    check_saved_chain(&model_path(true), [176, 808]);
+    check_saved_chain(&model_path(false).join("../../gc_952"), [236, 1040]);
 }
 
-fn check_saved_chain(projected: bool) {
-    let (data, slater, mut rng) = general_model(projected);
+fn check_saved_chain(root: &std::path::Path, expected_moments: [i32; 2]) {
+    let (data, slater, mut rng) = general_model(root);
     // C draws without replacement in the requested nonzero initial sector.
     let mut empty = (0..8).collect::<Vec<i32>>();
     let initial = (0..4)
@@ -225,8 +230,7 @@ fn check_saved_chain(projected: bool) {
     with_raw_exec(&mut backend, "test.gc.chain", |exec| {
         let mut state = GeneralGcWalkers::new(exec, 4, &[&initial])?;
         let mut model = GeneralGcEndpoints::new(exec, &state, &data, &slater)?;
-        let saved =
-            std::fs::read_to_string(model_path(projected).join("expected/state.txt")).unwrap();
+        let saved = std::fs::read_to_string(root.join("expected/state.txt")).unwrap();
         let mut rows = saved.lines().filter_map(|s| s.strip_prefix("SAMPLE "));
         let mut moments = [0; 2];
         for sweep in 0..72 {
@@ -255,16 +259,36 @@ fn check_saved_chain(projected: bool) {
             assert_eq!(&row[1..1 + n], labels, "sweep {sweep}");
             let mut occupancy = sections.nth(1).unwrap().split_ascii_whitespace();
             assert_eq!(row[9..], array::<i32, 8>(&mut occupancy), "sweep {sweep}");
+            if root.ends_with("gc_952") {
+                let mut counts = vec![0; data.projection_layout().n_proj];
+                let occ = row[9..].iter().copied().map(i64::from).collect::<Vec<_>>();
+                mvmc_core::sampling::make_proj_cnt(&mut counts, &occ, &data);
+                let reference = sections
+                    .next()
+                    .unwrap()
+                    .split_ascii_whitespace()
+                    .map(|x| x.parse::<i64>().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(counts, reference, "projection counts at sweep {sweep}");
+            }
             moments[0] += row[0];
             moments[1] += row[0] * row[0];
         }
         assert!(rows.next().is_none());
-        assert_eq!(moments, if projected { [176, 808] } else { [222, 948] });
+        assert_eq!(moments, expected_moments);
         Ok(())
     })
     .unwrap();
-    let mut expected = include_str!("../../../../tests/fixtures/gc_811/general/expected/rng.txt")
-        .split_ascii_whitespace();
+    let words = std::fs::read_to_string(
+        if root.ends_with("projected") {
+            model_path(false)
+        } else {
+            root.to_owned()
+        }
+        .join("expected/rng.txt"),
+    )
+    .unwrap();
+    let mut expected = words.split_ascii_whitespace();
     assert_eq!(expected.next(), Some("draws"));
     assert_eq!(
         rng.words_consumed(),
@@ -280,7 +304,7 @@ fn check_saved_chain(projected: bool) {
 #[ignore = "requires CUDA; check complex phase, vacuum, full shell and exact zero"]
 fn general_gc_endpoint_phases_and_zero_decisions() {
     use num_complex::Complex64 as C;
-    let (mut data, mut slater, _) = general_model(false);
+    let (mut data, mut slater, _) = general_model(&model_path(false));
     slater.as_mut_slice().fill(C::ZERO);
     let z = C::new(3., 4.);
     for i in (0..8).step_by(2) {
@@ -361,7 +385,7 @@ fn general_gc_endpoint_phases_and_zero_decisions() {
 #[test]
 #[ignore = "requires CUDA; time resident general GC moves and check repeatability"]
 fn general_gc_resident_endpoint_window() {
-    let (data, slater, _) = general_model(false);
+    let (data, slater, _) = general_model(&model_path(false));
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     with_raw_exec(&mut backend, "test.gc.window", |exec| {
         const WALKERS: usize = 64;
@@ -410,6 +434,7 @@ mod numerical_comparison;
 fn general_gc_physcal_matches_c_outputs() {
     for (case, bytes) in [
         ("gc_811/general", 576),
+        ("gc_952", 576),
         ("gc_822/projected", 688),
         ("gc_811/ap", 1408),
         ("gc_811/s1", 1664),
@@ -470,7 +495,11 @@ fn check_physcal(case: &str, bytes: u64) {
             ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
         ]
         .into_iter()
-        .chain((case != "gc_811/general").then_some(("zvo_anomalousg_001.dat", 1e-13, 1e-12)))
+        .chain((!matches!(case, "gc_811/general" | "gc_952")).then_some((
+            "zvo_anomalousg_001.dat",
+            1e-13,
+            1e-12,
+        )))
         .chain(matches!(case, "gc_811/ap" | "gc_811/s1").then_some((
             "zvo_NBodyG_001.dat",
             1e-13,
@@ -492,7 +521,7 @@ fn check_physcal(case: &str, bytes: u64) {
 #[test]
 #[ignore = "requires CUDA; exact symmetry zeros after translation reduction"]
 fn general_gc_masks_vacuum_and_full_shell_even_when_float_sum_is_nonzero() {
-    let (mut data, slater, _) = general_model(true);
+    let (mut data, slater, _) = general_model(&model_path(true));
     // Successive binary64 additions give -1 despite exact cancellation.
     let weights = [1e16, 1., -1e16, -1.].map(num_complex::Complex64::from);
     data.para_qp_trans.copy_from_slice(&weights);
