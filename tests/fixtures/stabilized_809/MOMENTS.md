@@ -96,11 +96,11 @@ Pfaffian routine. The shared elimination returns a phase and log magnitude
 by normalizing each pivot. The kernel adds the complete on-site
 projection to the log magnitude once. Adding each site's exponent to
 the Pfaffian separately introduced an extra rounding at +400. The
-second kernel applies the sparse Hamiltonian in sorted Fock order.
+next kernels apply the sparse Hamiltonian in sorted Fock order.
 CPU and CUDA share the canonical row visitor for the sign of each
 term. The GPU accumulates scaled values with a barrier between powers.
 
-The third kernel computes pilot
+The measurement kernel computes pilot
 scales and guide densities and accumulates the full column-major S, K
 and H² matrices for 16 blocks. Each product subtracts the guide in log
 space before exponentiation. A dense outer product of the original
@@ -113,7 +113,7 @@ time for the jackknife. This reuses the CPU Hermitian eigensolver,
 contractions and rank checks at dimension two or three. The only data
 returned to the device are the fitted coefficients.
 
-The fourth kernel runs the final chain, evaluates the energy at each
+The final kernel runs the final chain, evaluates the energy at each
 sample, and computes the initial positive sequence using one lane per lag.
 It returns 16 block sums and the effective sample count. The same host
 statistics code as in the CPU runner combines these sums and the fitted
@@ -202,10 +202,10 @@ including the sparse row tables. Both calls downloaded 3,368 bytes in
 two transfers and synchronized four times. The maximum absolute errors
 over all fields were 8.53e-14 and 1.43e-13 respectively.
 
-## Balanced sectors on two through ten sites
+## Balanced sectors on two through sixteen sites
 
-The canonical driver uses a dense table of 4^Nsite keys and sparse signed
-operator rows. The ten-site limit caps the table at 1,048,576 keys.
+The canonical driver uses fixed-population masks and sparse signed
+operator rows. The limit is 1,024 masks per spin and 1,048,576 pairs.
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
 local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
@@ -275,7 +275,7 @@ rescaling and 6.75e-14 for the mixed case on witch.
 
 ## Ten-site checks for #970
 
-At ten sites the device allocates 96 MiB for the powers and 24 MiB for
+Before #975, at ten sites the device allocated 96 MiB for the powers and 24 MiB for
 density and local energy. The model adds 16 MiB for diagonal data, 8 MiB
 plus one double per operator offset table, 24 bytes per sparse term and
 the weighted Slater planes. The two cases below have 63,504 and 100
@@ -335,12 +335,75 @@ On witch with an RTX 3060, run the following from gpu/mvmc-gpu-cuda.
 ```sh
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   cargo nextest run --locked --run-ignored all --no-capture --retries 0 \
-  -E 'test(stabilized_ten_site_matches_c)'
+  -E 'test(stabilized_compact_sectors_match_c)'
 ```
 
-One test-profile run measured 677.33 ms for ten (including first module
+Before #975 one test-profile run measured 677.33 ms for ten (including first module
 load) and 27.54 ms for ten-high. Both timings cover model upload through
 the returned statistics, excluding host model preparation and diagnostics.
 RawExec recorded two uploads, two downloads and four synchronizations per
 case, with 42,151,592 and 25,226,792 bytes uploaded respectively and
 3,368 bytes downloaded each. Compute Sanitizer memcheck reported no errors.
+
+## Compact balanced tables for #975
+
+With N sites and M electrons of each spin, let B = binomial(N, M).
+The driver checks N ≤ 16 and B ≤ 1024 before building the B² rows.
+This includes all half-filled cases up to 12 sites, and fillings such
+as two electrons per spin on 16 sites. Half filling on 16 sites is
+outside this implementation. The list of B masks and a reverse map of
+length 2ᴺ share the model upload. The compact row is the ascending
+rank of the up mask plus B times the rank of the down mask. The CPU
+prepares sparse destinations in that numbering. CUDA keeps the original
+unsigned occupation words for the C trace, including bit 31.
+
+Each power uses a separate launch on the same tenferro stream. Threads
+work on independent rows, preserving the CPU visitor order and the
+phase and log sum within each row. For the independent first step the
+first launch builds H′Ψ and the next applies H to both columns.
+The existing tenferro solver still consumes the reduced block matrices.
+
+For the two larger C 1.5.0 fixtures, use the same serial build and
+reference pin as in the ten-site section. Copy the .def files from
+the directories below to separate scratch directories.
+
+| Case | Directory from repository root | Ncond | Seed |
+| --- | --- | ---: | ---: |
+| twelve | tests/fixtures/stdface/kagome_hubbard/expected | 12 | 123456789 |
+| sixteen | benchmark/hubbard_chain/inputs/hubbard_chain_L16 | 4 | 1 |
+
+Remove BodyG lines from namelist.def. Set Ncond as above, NVMCSample
+to 256, and NSPGaussLeg, NMPTrans, NSROptItrStep and NSROptItrSmp to 1.
+Run `vmc.out namelist.def` with an empty output/ directory. Save the
+restart using `sed 's/ *$//' output/zqp_opt.dat > "$case_name.def"`.
+With a new empty output/ directory set NVMCCalMode and NLanczosMode
+to 1 and append NLanczosStep 1 and NLanczosEstimatorMode 1. Run
+`vmc.out namelist.def "$case_name.def"` and save output/zvo_pl_out_001.dat
+as the .dat file. Use the trace probe above for the .state file.
+The unmodified C and probe reports matched. The validation command
+in the ten-site section runs all four cases and compares 512 triples
+twice per case. The sixteen-site fixture samples 50 words with bit 31 set.
+
+The test-profile command above on witch (RTX 3060) produced these
+single-run measurements. Setup includes parsing the prepared input and
+building rows on the host. Run time includes allocations, both sampling
+chains, transfers, the CPU tenferro fit and returned statistics. The
+first case includes the initial module load. The timings exclude the
+two additional diagnostic executions. Other tests shared this host.
+
+| Case | Rows | Setup (ms) | Run (ms) | Upload bytes | Power and density workspace bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ten | 63504 | 246.19 | 2691.16 | 18520072 | 7620480 |
+| ten-high | 100 | 1.03 | 22.20 | 71640 | 12000 |
+| twelve | 853776 | 7963.23 | 930.66 | 557021848 | 102453120 |
+| sixteen | 14400 | 103.05 | 48.34 | 3467768 | 1728000 |
+
+Each run used two uploads, two downloads totaling 3,368 bytes and
+four explicit synchronizations. The last column counts 12 doubles per
+row for the powers and three for the density and complex local energy,
+excluding sparse operators and the per-sample series. At ten sites this
+previously took 125,829,120 bytes for either filling. The twelve-site
+case took 2886.16 ms in an earlier trial with the same compact tables
+but one CUDA block for all sparse powers. Host row preparation remains
+the dominant cost for that input. The maximum absolute report errors
+for twelve and sixteen were 3.98e−13 and 5.11e−15 respectively.
