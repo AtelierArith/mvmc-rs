@@ -347,7 +347,7 @@ fn tenferro_products_available<B: Engine + ?Sized>(
     }
 }
 
-fn tensor_product_unavailable(error: &tenferro_tensor::Error) -> bool {
+pub(crate) fn tensor_product_unavailable(error: &tenferro_tensor::Error) -> bool {
     match error {
         tenferro_tensor::Error::Unsupported { .. } => true,
         tenferro_tensor::Error::RuntimeStateSource { source, .. } => matches!(
@@ -360,7 +360,7 @@ fn tensor_product_unavailable(error: &tenferro_tensor::Error) -> bool {
 
 // Lower the shared tenferro dot configuration on the active CUDA stream. Calling
 // back into the engine here would leave the raw scope and synchronize the device.
-fn sr_product(
+pub(crate) fn sr_product(
     exec: &RawExec<'_, '_>,
     product: mvmc_core::sr::tenferro::SrProduct,
     lhs: &DeviceBuffer,
@@ -1521,6 +1521,7 @@ impl State {
                     i(step),
                     i(np),
                     Arg::D(mp.dsr_opt_red_cut),
+                    Arg::I(0),
                 ],
             )?;
             exec.launch(
@@ -1541,6 +1542,7 @@ impl State {
                     Arg::D(mp.dsr_opt_sta_del),
                     Arg::D(mp.dsr_opt_step_dt),
                     total,
+                    Arg::I(0),
                 ],
             )?;
             exec.dpotrf_solve(

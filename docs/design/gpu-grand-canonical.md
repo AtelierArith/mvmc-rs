@@ -1,7 +1,7 @@
-# Resident grand-canonical PhysCal
+# Resident grand-canonical PhysCal and dense SR
 
 [Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
-Use the dedicated GC PhysCal runner below. The standard mvmc-cuda commands still reject grand-canonical inputs.
+Use the dedicated GC PhysCal runner or the dense SR library function below. The standard mvmc-cuda commands still reject grand-canonical inputs.
 
 | Stage | Library support |
 | --- | --- |
@@ -10,7 +10,8 @@ Use the dedicated GC PhysCal runner below. The standard mvmc-cuda commands still
 | Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
-| Outstanding | Restarts, multiple bins, DH terms, TwoBodyGEx, Twist, Lanczos and dense SR. |
+| Optimization | One direct dense SR update with `run_gc_sr_step`. |
+| Outstanding | Multi-step optimization, restarts, multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -207,3 +208,43 @@ excludes allocator padding, driver and cuRAND internals.
 | AP | XORWOW | 9.890 | 9.876 | 5000 | 1408 | 60460 |
 | S=1 | C | 406.121 | 203.421 | 38412 | 1664 | 43180 |
 | S=1 | XORWOW | 47.612 | 47.101 | 20344 | 1664 | 123484 |
+
+## One dense SR step
+
+Call [`run_gc_sr_step`](../../gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs)
+with an open CUDA engine, an Opt namelist, initial parameters and a
+`GcSampling` selection. It accepts `NSRCG=0`, `NSROptItrStep=1` and
+`NSROptItrSmp=1`. It returns the pre-update energy, energy norm squared,
+first two particle moments and updated complex parameters in C order.
+
+The measurement kernel evaluates signed Pfaffian minors for each occupied
+pair, including singular individual projection planes. The cost per plane
+grows as the fifth power of the particle count. It uses the existing
+Pfaffian scratch and both label orders from the translated Slater table.
+The stacked derivative rows hold real and imaginary parts. The stacked
+energy uses the negative imaginary part so the force contracts to
+`Re(E O)` as in C. A common orbital normalization would alter relative
+sector weights and is omitted.
+
+The Gram and energy contractions use tenferro `dot_general` on device
+tensors. If that CUDA provider is unavailable the resident Opt fallback
+lowers the same `SrProduct` dimensions to cuBLAS. The device Opt kernels
+apply C's inclusive variance cutoff and diagonal stabilization. The
+tenferro extension solves with cuSOLVER Cholesky and checks both status
+words before the parameter update. No per-configuration download is needed.
+
+The `gc_dense_sr_matches_c` test compares every real and imaginary
+parameter component with [mVMC 1.5.0 records](../../tests/fixtures/gc_811/README.md)
+and repeats an eight-walker XORWOW run. The table reports the second
+XORWOW call, from parsing through the result on an open engine on
+`witch` (RTX 3060 device 0, test profile, 64 samples). Each run has 12
+uploads, three downloads and six explicit waits, including the raw Opt
+product fallback on this host. Storage counts the derivative and energy
+tensors, both contraction results and the derivative index and scale
+tables. It excludes sampling storage, solve workspace and provider overhead.
+
+| Case | C replay maximum parameter component error | XORWOW ms | H2D bytes | D2H bytes | SR tensor and table bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| General | 7.64e-16 | 5.733 | 4480 | 676 | 126432 |
+| AP | 0 | 6.557 | 4512 | 372 | 52560 |
+| S=1 | 4.45e-16 | 37.741 | 31032 | 340 | 57648 |
