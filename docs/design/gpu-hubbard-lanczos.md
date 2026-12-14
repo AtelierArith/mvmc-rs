@@ -1,4 +1,4 @@
-# First-step Hubbard Lanczos on resident CUDA
+# Real first-step Lanczos on resident CUDA
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
 runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer,
@@ -8,8 +8,9 @@ momentum projection. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
 Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
 Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
-requesting repair or drift logging is an error. The runner rejects local
-spins, general orbitals, complex parameters, RBM and BackFlow.
+requesting repair or drift logging is an error. The runner accepts update
+paths 0–2 subject to the local-spin rules below. It rejects general
+orbitals, complex parameters, RBM and BackFlow.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
@@ -243,3 +244,24 @@ The guided replay checks all 16 two-electron configurations against C
 and follows the GPU proposal packets through acceptance and rejection.
 The corrected replay uses four electrons. A separate supplied-tape test
 checks sampler repair and both powers against full endpoint recomputation.
+
+## Local spins (#997)
+
+C 1.5.0 requires exchange-only sampling (path 2) when all electrons
+are localized. Mixed local and mobile systems allow path 1 (hops and
+exchanges) or 2. Hops exclude localized sites at both ends. Exchanges
+swap opposite spins on two singly occupied sites.
+
+With sampler repair enabled on path 1, exchanges use the existing
+rank-two inverse update. This keeps both the proposed and updated
+Pfaffians available for the drift check. The usual Julia GPU local-spin
+refactor on acceptance would trigger the repair failure branch for a
+singular plane. Outside repair the local-spin refactor stays in use.
+Both branches run on the resident tenferro stream.
+
+The [C 1.5.0 spin and Kondo cases](../../tests/fixtures/guide_809/local/README.md)
+cover guided and corrected measurements. The supplied-tape test checks
+every proposal against direct endpoint overlaps, compares the subsequent
+XORWOW words and checks the first two powers. A 66-electron test forces
+selective repair on a local-to-mobile exchange and compares the resulting
+inverses with independent CPU factorizations.

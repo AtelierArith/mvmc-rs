@@ -18,11 +18,11 @@ Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
-First-step extended Hubbard NLanczosMode=1,2 exports HEAD_ls_{support,qqqq,out}_NNN.dat.
+Real first-step NLanczosMode=1,2 (including spin and Kondo systems) exports HEAD_ls_{support,qqqq,out}_NNN.dat.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-16 site bins
-or grand-canonical bins with 2-10 sites, which also write HEAD_gc_pl_number_NNN.dat.
+or grand-canonical bins with 2-16 sites, which also write HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {

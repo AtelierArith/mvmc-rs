@@ -163,15 +163,8 @@ fn lanczos_guide_c_saved_observations() {
             );
             let result = m.result(backend, &state)?;
             let ls = result.lanczos.unwrap();
-            let diagnostic = numbers(ls.guide.as_deref().unwrap());
             let oracle = numbers(&fs::read_to_string(common.join(file("nzguide"))).unwrap());
-            assert_eq!(diagnostic.len(), 9);
-            for j in 1..=4 {
-                assert_eq!(diagnostic[j] as usize, oracle[j] as usize);
-            }
-            // Each weight uses four or twelve planes, log/exp and a projection.
-            // The projected case reaches a cancellation ratio A/|P| of 260.
-            close("nzguide", &diagnostic, &oracle, 0., 2e-12);
+            check_diagnostic(ls.guide.as_deref().unwrap(), &oracle);
             let out = expected("out");
             close(
                 "weighted energy",
@@ -396,4 +389,15 @@ fn lanczos_guide_repeats_resident_windows() {
     close("repeated guided QQQQ", &a, &b, 1e-13, 1e-13);
     close("repeated guide diagnostic", &sa, &sb, 0., 1e-13);
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+pub(super) fn check_diagnostic(line: &str, oracle: &[f64]) {
+    let diagnostic = numbers(line);
+    assert_eq!(diagnostic.len(), 9);
+    for j in 1..=4 {
+        assert_eq!(diagnostic[j] as usize, oracle[j] as usize);
+    }
+    // Each weight uses four or twelve planes, log/exp and a projection.
+    // The projected case reaches a cancellation ratio A/|P| of 260.
+    close("nzguide", &diagnostic, oracle, 0., 2e-12);
 }

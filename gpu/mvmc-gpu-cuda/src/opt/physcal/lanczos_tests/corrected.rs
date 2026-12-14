@@ -22,7 +22,7 @@ fn input_path(tag: &str) -> PathBuf {
     path
 }
 
-fn prepare(
+pub(super) fn prepare(
     backend: &mut CudaEngine,
     path: &Path,
     parameters: &str,
@@ -46,7 +46,7 @@ fn prepare(
     Ok((state, m))
 }
 
-fn resident_only(traffic: RawExecCounters) {
+pub(super) fn resident_only(traffic: RawExecCounters) {
     assert_eq!(
         traffic,
         RawExecCounters {
@@ -158,68 +158,7 @@ fn lanczos_corrected_replays_c_samples() {
             .unwrap();
             resident_only(raw_exec_counters() - before);
             let result = m.result(backend, &state)?;
-            let energy = values(&dir.join("zvo_out_001.dat"));
-            close(
-                "energy moments",
-                &[result.energy, result.energy_second_moment],
-                &[energy[0], energy[2]],
-                5e-11,
-                5e-11,
-            );
-            let first = result.lanczos.unwrap();
-            assert_eq!(first.support.sample_count, 256);
-            assert_eq!(first.support.status, SupportStatus::Pass);
-            let support = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
-            let row: Vec<f64> = support
-                .lines()
-                .last()
-                .unwrap()
-                .split_whitespace()
-                .map(|v| v.parse().unwrap())
-                .collect();
-            assert_eq!(first.support.block_count, row[1] as usize);
-            close(
-                "second-moment support",
-                &[first.support.standard_error2, first.support.score2],
-                &[row[11], row[12]],
-                5e-11,
-                5e-11,
-            );
-            let corrected = first.corrected.unwrap();
-            // As for the independent two-hop tests, allow for device contraction
-            // and block summation before the normalized first-step combination.
-            close(
-                "QQQQ",
-                &first.moments,
-                &values(&dir.join("zvo_ls_qqqq_001.dat")),
-                5e-11,
-                5e-11,
-            );
-            close(
-                "first step",
-                &[
-                    first.estimate.energy,
-                    first.estimate.variance,
-                    first.estimate.alpha,
-                ],
-                &values(&dir.join("zvo_ls_out_001.dat")),
-                5e-11,
-                5e-11,
-            );
-            for (name, width, base, actual) in [
-                ("cisajs", 6, result.green_one, corrected.one),
-                ("cisajscktalt", 10, result.green_two, corrected.two),
-                ("cisajscktaltex", 2, result.green_two_ex, corrected.factored),
-            ] {
-                for (prefix, actual, output) in [("", base, &base_dir), ("ls_", actual, &dir)] {
-                    let data = values(&output.join(format!("zvo_{prefix}{name}_001.dat")));
-                    assert_eq!(data.len(), actual.len() * width);
-                    assert!(!actual.is_empty());
-                    let expected: Vec<_> =
-                        data.chunks_exact(width).map(|row| row[width - 2]).collect();
-                    close(&format!("{prefix}{name}"), &actual, &expected, 5e-11, 5e-11);
-                }
-            }
+            check_result(result, &dir, &base_dir, false);
             fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
         Ok(())
@@ -395,5 +334,83 @@ pub(super) fn check_saved_counts(backend: &mut CudaEngine, state: &State, saved:
         .enumerate()
     {
         assert_eq!(actual, reference, "C projection counts for sample {w}");
+    }
+}
+
+pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: bool) {
+    let energy = values(&dir.join("zvo_out_001.dat"));
+    close(
+        "energy moments",
+        &[result.energy, result.energy_second_moment],
+        &[energy[0], energy[2]],
+        5e-11,
+        5e-11,
+    );
+    let first = result.lanczos.unwrap();
+    assert_eq!(first.support.sample_count, 256);
+    assert_eq!(first.support.status, SupportStatus::Pass);
+    let support = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
+    let row: Vec<f64> = support
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(first.support.block_count, row[1] as usize);
+    close(
+        "second-moment support",
+        &[
+            first.support.total_weight,
+            first.support.effective_sample_count,
+            first.support.standard_error2,
+            first.support.score2,
+        ],
+        &[row[2], row[3], row[11], row[12]],
+        5e-11,
+        5e-11,
+    );
+    // As for the independent two-hop tests, allow for device contraction
+    // and block summation before the normalized first-step combination.
+    close(
+        "QQQQ",
+        &first.moments,
+        &values(&dir.join("zvo_ls_qqqq_001.dat")),
+        5e-11,
+        5e-11,
+    );
+    close(
+        "first step",
+        &[
+            first.estimate.energy,
+            first.estimate.variance,
+            first.estimate.alpha,
+        ],
+        &values(&dir.join("zvo_ls_out_001.dat")),
+        5e-11,
+        5e-11,
+    );
+    if guided {
+        guide::check_diagnostic(
+            first.guide.as_deref().unwrap(),
+            &values(&dir.join("zvo_nzguide_001.dat")),
+        );
+        assert!(first.corrected.is_none());
+        return;
+    }
+    assert!(first.guide.is_none());
+    let corrected = first.corrected.unwrap();
+    for (name, width, base, actual) in [
+        ("cisajs", 6, result.green_one, corrected.one),
+        ("cisajscktalt", 10, result.green_two, corrected.two),
+        ("cisajscktaltex", 2, result.green_two_ex, corrected.factored),
+    ] {
+        for (prefix, actual, output) in [("", base, base_dir), ("ls_", actual, dir)] {
+            let data = values(&output.join(format!("zvo_{prefix}{name}_001.dat")));
+            assert_eq!(data.len(), actual.len() * width);
+            assert!(!actual.is_empty());
+            let expected: Vec<_> = data.chunks_exact(width).map(|row| row[width - 2]).collect();
+            close(&format!("{prefix}{name}"), &actual, &expected, 5e-11, 5e-11);
+        }
     }
 }

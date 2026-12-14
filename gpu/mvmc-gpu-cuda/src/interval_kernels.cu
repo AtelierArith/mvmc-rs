@@ -627,8 +627,6 @@ __device__ __forceinline__ void interval_hop_impl(
   int* valid_w = recover ? valid + (size_t)w * nqp : nullptr;
   double* fac_w = recover ? fac + (size_t)w * nqp * n * n : nullptr;
   double* work_w = recover ? work + (size_t)w * nqp * n * n : nullptr;
-  // Local-spin exchanges keep the resident full-Pfaffian/refactor path; an
-  // exchange without local spins takes the rank-two inverse path below (#739).
   const double exchange_p = recover ? exchange_fraction : 0.0;
   if (!recover) loc = nullptr;
   // FSZ walkers (#714) store each slot's rs = site + spin*nsite, so the
@@ -676,10 +674,11 @@ __device__ __forceinline__ void interval_hop_impl(
     const int msa = mvw[1];
     const int exchange = s_exchange, partner = s_partner;
     const int from = s_from, to = s_to, pfrom = s_pfrom, pto = s_pto;
-    // Local-spin models keep the Julia GPU exchange path (full Pfaffian and a
-    // refactor on accept) so their supplied-tape fixtures stay exact; the
-    // rank-two path below is the exchange-only/no-local-spin C contract (#739).
-    const bool fast_exchange = exchange && loc == nullptr;
+    // C sampler repair needs the proposed and updated Pfaffians for its
+    // drift history. Use the rank-two update even for a Kondo exchange,
+    // otherwise the unconditional refactor looks like a singular plane.
+    // Outside repair keep the Julia full-Pfaffian local-spin exchange.
+    const bool fast_exchange = exchange && (loc == nullptr || repair);
     // Sites and spin of the moved electron (normal walkers: spin is fixed).
     const int ri = from % nsite, rj = to % nsite, spin = from / nsite;
     const int pair_site = weighted_moves == 2 && fsz && exchange && ri == rj
