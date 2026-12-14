@@ -515,7 +515,7 @@ pub struct ElectronConfiguration {
     pub ele_num: Vec<i64>,
     /// `[sample][proj]`.
     pub ele_proj_cnt: Vec<i64>,
-    /// Saved log sampling weight for BackFlow or near-zero guide reweighting, empty when disabled.
+    /// Saved log weight for normal BackFlow drift, reweighting or near-zero guides.
     pub(crate) sampled_log_weight: Vec<f64>,
     /// `[sample][mi + si * n_elec]`, only for FSZ mode.
     pub ele_spn: Vec<i64>,

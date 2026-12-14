@@ -128,12 +128,17 @@ fn backflow_lanczos_peer_rejection_stops_before_bin_output() {
         .unwrap();
         let dir = std::env::temp_dir().join(format!("mvmc-1016{suffix}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
+        let work = dir;
+        let dir = work.join("output");
+        std::fs::create_dir(&dir).unwrap();
         let result = vmc_phys_cal_with_reducer(prep, Some(&dir), &RejectingPeer);
         let files = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let drift = std::fs::read_to_string(work.join("sampler_drift_r0000.dat")).unwrap();
+        std::fs::remove_dir_all(&work).unwrap();
+        assert!(drift.ends_with("B 0 0 0\n"), "{drift}");
         let err = result.unwrap_err();
         assert!(err.contains("BackFlow Lanczos rejected 1/65"), "{err}");
         // C InitFile creates the timing file before sampling. No bin data may follow.

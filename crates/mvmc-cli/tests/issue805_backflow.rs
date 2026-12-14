@@ -24,6 +24,10 @@ fn check(suffix: &str, parameters: &str, physcal: bool) {
 }
 
 fn check_path(suffix: &str, parameters: &str, physcal: bool, flag: &str) {
+    check_run(suffix, parameters, physcal, flag, None);
+}
+
+fn check_run(suffix: &str, parameters: &str, physcal: bool, flag: &str, drift: Option<bool>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805");
     let expected = root.join(format!("expected{suffix}"));
     let nbody = matches!(suffix, "_nbody_complex" | "_plain_complex");
@@ -33,8 +37,10 @@ fn check_path(suffix: &str, parameters: &str, physcal: bool, flag: &str) {
     } else {
         expected.clone()
     };
-    let work =
-        Work(std::env::temp_dir().join(format!("mvmc-805{suffix}-{flag}-{}", std::process::id())));
+    let work = Work(std::env::temp_dir().join(format!(
+        "mvmc-805{suffix}-{flag}-{drift:?}-{}",
+        std::process::id()
+    )));
     fs::create_dir(&work.0).unwrap();
     let output = work.0.join("output");
     let trace = work.0.join("trace");
@@ -47,8 +53,13 @@ fn check_path(suffix: &str, parameters: &str, physcal: bool, flag: &str) {
         .arg("--out-dir")
         .arg(&output)
         .env("MVMC_BF_FORCE_CANONICAL_NONFSZ", flag)
+        .env_remove("MVMC_SAMPLER_REPAIR")
+        .env_remove("MVMC_SAMPLER_DRIFT_LOG")
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1");
+    if let Some(enabled) = drift {
+        command.env("MVMC_SAMPLER_DRIFT_LOG", if enabled { "1" } else { "0" });
+    }
     if physcal {
         command.arg("--physcal-trace").arg(&trace);
     }
@@ -69,6 +80,32 @@ fn check_path(suffix: &str, parameters: &str, physcal: bool, flag: &str) {
     }
     if physcal {
         c_sampler_state::check_samples(&trace, &base.join("state.txt"));
+    }
+    if matches!(suffix, "" | "_complex" | "_ls" | "_ls_complex") {
+        let enabled = drift.unwrap_or(suffix.starts_with("_ls"));
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let status = format!(
+            "Sampler component repair: off; growth=1000; drift_log={}",
+            u8::from(enabled)
+        );
+        assert!(stdout.contains(&status), "{stdout}");
+        let name = "sampler_drift_r0000.dat";
+        let path = work.0.join(name);
+        assert!(!output.join(name).exists());
+        if enabled {
+            // Only Q.maxAbsDrift is floating point. Rebuilding the small
+            // occupied block and subtracting two log weights loses a few ulps.
+            numerical_comparison::assert_numeric_text(
+                &fs::read_to_string(path).unwrap(),
+                &fs::read_to_string(expected.join(name)).unwrap(),
+                1e-13,
+                0.0,
+                &[],
+                name,
+            );
+        } else {
+            assert!(!path.exists());
+        }
     }
     let time = fs::read_to_string(output.join("zvo_time_001.dat")).unwrap();
     let counters = fs::read_to_string(base.join("time.txt")).unwrap();
@@ -169,6 +206,16 @@ fn real_backflow_lanczos_inconclusive_diagnostic_matches_c() {
 #[test]
 fn complex_backflow_reweighted_lanczos_matches_c() {
     check("_ls_complex", "complex.dat", true);
+}
+
+#[test]
+fn backflow_drift_override_preserves_c_sampler_state_and_observables() {
+    // The four default runs above check the opposite setting against the
+    // same C saved configurations, counters, draws, next 624 words and outputs.
+    for (suffix, params) in [("", "init.dat"), ("_complex", "complex.dat")] {
+        check_run(suffix, params, true, "", Some(true));
+        check_run(&format!("_ls{suffix}"), params, true, "", Some(false));
+    }
 }
 
 // See tests/fixtures/nbody_fsz_809/README.md for the independent v1.5.0 runs.

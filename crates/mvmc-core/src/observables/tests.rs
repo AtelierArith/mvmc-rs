@@ -603,9 +603,9 @@ fn backflow_lanczos_nodes_distinguish_legacy_products_and_canonical_rebuilds() {
             )
         };
         // C lslocgrn_bf.c expands the nodal product only on the legacy path.
-        assert!((h2(&mut data) - Complex64::ONE).norm() < 1e-14);
+        assert!((h2(&mut data).unwrap() - Complex64::ONE).norm() < 1e-14);
         data.backflow.as_mut().unwrap().force_canonical_nonfsz = true;
-        assert!(!h2(&mut data).is_finite());
+        assert!(h2(&mut data).is_none());
         data.backflow.as_mut().unwrap().force_canonical_nonfsz = false;
         data.modpara.nmp_trans = 2;
         data.para_qp_trans = vec![Complex64::ONE; 2];
@@ -614,13 +614,13 @@ fn backflow_lanczos_nodes_distinguish_legacy_products_and_canonical_rebuilds() {
             site_map: vec![1, 2, 3, 0],
             site_sign: vec![1; 4],
         });
-        assert!(!h2(&mut data).is_finite());
+        assert!(h2(&mut data).is_none());
         // Now both candidate blocks are invertible, but cancel exactly.
         // C's inner hop divides by zero only if the reverse term exists.
         data.slater_params[9] = Complex64::ONE;
         data.slater_params[14] = -Complex64::ONE;
-        assert!(!h2(&mut data).is_finite());
+        assert!(!h2(&mut data).unwrap().is_finite());
         data.transfer_terms.retain(|t| t.site1 == 2);
-        assert!(h2(&mut data).norm() < 1e-14);
+        assert!(h2(&mut data).unwrap().norm() < 1e-14);
     }
 }

@@ -128,8 +128,7 @@ impl RepairPath {
     ///
     /// `NLanczosStep`, `NLanczosEstimatorMode` and `DLanczosGuideEps` come from
     /// `modpara.def` (C's guide flag is `DLanczosGuideEps > 0`); `mvmc_core::validation`
-    /// limits sampler repair to the unguided first step. Rust has no grand-canonical or
-    /// block-update sampler. C sets `FlagRBM` when the
+    /// limits sampler repair to the unguided first step. C sets `FlagRBM` when the
     /// namelist names an RBM file; Rust counts RBM terms or a declared nonzero width,
     /// so only a listed RBM file with no terms and zero widths is classified differently.
     pub fn physcal(data: &ExpertModeData, all_complex: bool) -> Self {
@@ -141,7 +140,7 @@ impl RepairPath {
             all_complex,
             orbital_general: data.i_flg_orbital_general != 0,
             backflow: data.backflow.is_some(),
-            grand_canonical: false,
+            grand_canonical: data.modpara.grand_canonical,
             rbm: data.has_rbm_terms() || data.rbm_section_widths.iter().any(|&width| width > 0),
             lanczos_guide: data.modpara.lanczos_guide_eps > 0.0,
             n_split_size: data.modpara.nsplit_size,
@@ -235,7 +234,7 @@ where
     let settings = (|| {
         let repair = switch_from_code(switches[0])?;
         let drift_log = switch_from_code(switches[1])?;
-        RepairSettings::resolve(path.supported(), repair, drift_log)
+        RepairSettings::for_measurement(path, repair, drift_log)
     })()
     .map_err(|error| error.to_string())?;
     // sampler_repair.c:124-128: rank 0 of the group reports the resolved settings.
@@ -246,7 +245,11 @@ where
             i32::from(settings.logging)
         );
     }
-    SamplerRepair::new(settings, n_qp).map_err(|error| error.to_string())
+    let mut sampler = SamplerRepair::new(settings, n_qp).map_err(|error| error.to_string())?;
+    if settings.logging && path.backflow {
+        sampler.backflow_rejects = Some([0; 2]);
+    }
+    Ok(sampler)
 }
 
 /// Why C `SamplerRepairInit` stops the run.
@@ -299,6 +302,34 @@ pub struct RepairSettings {
 }
 
 impl RepairSettings {
+    /// C 1.5 SamplerDriftLogSupported also admits measurement-only logging
+    /// on normal BackFlow, independently of component repair.
+    pub fn for_measurement(
+        path: RepairPath,
+        repair: RepairSwitch,
+        drift_log: RepairSwitch,
+    ) -> Result<Self, RepairSettingsError> {
+        if path.backflow
+            && path.nvmc_cal_mode == 1
+            && !path.orbital_general
+            && !path.grand_canonical
+            && path.n_split_size == 1
+        {
+            if repair == RepairSwitch::On {
+                return Err(RepairSettingsError::EnabledOutsideSupportedPath);
+            }
+            return Ok(Self {
+                enabled: false,
+                logging: match drift_log {
+                    RepairSwitch::Unset => path.n_lanczos_mode == 1,
+                    RepairSwitch::On => true,
+                    RepairSwitch::Off => false,
+                },
+            });
+        }
+        Self::resolve(path.supported(), repair, drift_log)
+    }
+
     /// Both switches off.
     pub const OFF: Self = Self {
         enabled: false,
@@ -495,6 +526,13 @@ pub struct DriftRecoveryCounts {
 /// One record of `sampler_drift_rNNNN.dat`, in the order C writes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DriftRecord {
+    /// BackFlow-only B row after the recovery counters.
+    Backflow {
+        /// Zero-based measurement bin.
+        bin: i64,
+        /// Candidate rebuild and nonfinite vector rejections, in C order.
+        rejected: [u64; 2],
+    },
     /// An `E` row.
     Event(DriftEvent),
     /// The `Q`, `Z` and `R` rows of one bin, written in this order.
@@ -536,6 +574,10 @@ pub fn drift_file_name(world_rank: usize) -> String {
 pub fn format_drift_record(record: &DriftRecord) -> String {
     let e17 = |value: f64| crate::io::format_c_e(value, 17);
     match record {
+        DriftRecord::Backflow {
+            bin,
+            rejected: [rebuild, nonfinite],
+        } => format!("B {bin} {rebuild} {nonfinite}\n"),
         DriftRecord::Event(event) => {
             let mut row = format!(
                 "E {} {} {} {} {} {} {}",
@@ -801,6 +843,7 @@ pub struct SamplerRepair {
     measure_stored: f64,
     measure_issue: bool,
     records: Vec<DriftRecord>,
+    backflow_rejects: Option<[u64; 2]>,
     /// C `logSqPfFullSlater[sample]` of the saved samples, kept only while logging.
     stored_log_weight: Vec<f64>,
 }
@@ -837,6 +880,7 @@ impl SamplerRepair {
             measure_stored: 0.0,
             measure_issue: false,
             records: Vec::new(),
+            backflow_rejects: None,
             stored_log_weight: Vec::new(),
         })
     }
@@ -990,6 +1034,12 @@ impl SamplerRepair {
                 events_suppressed: self.events_suppressed,
                 r: self.r,
             });
+            if let Some(counts) = &mut self.backflow_rejects {
+                self.records.push(DriftRecord::Backflow {
+                    bin: self.bin,
+                    rejected: std::mem::take(counts),
+                });
+            }
         }
         self.r = DriftRecoveryCounts::default();
         self.z = DriftZeroCounts::default();
@@ -1404,6 +1454,38 @@ impl SamplerRepair {
         }
     }
 
+    /// C SamplerRepairMeasureLanczosReject keeps separate counters and
+    /// shares the measurement event budget with other skips.
+    pub(crate) fn measure_lanczos_reject(
+        &mut self,
+        sample: usize,
+        weight: f64,
+        energy: f64,
+        rebuild_failed: bool,
+    ) {
+        let Some(counts) = &mut self.backflow_rejects else {
+            return;
+        };
+        let index = usize::from(!rebuild_failed);
+        counts[index] += 1;
+        self.position = RepairPosition::NONE;
+        self.event(
+            DriftEventKind::Measure,
+            -1,
+            0,
+            [
+                self.measure_log,
+                self.measure_projection,
+                self.measure_stored,
+                weight,
+                energy,
+                sample as f64,
+            ],
+            index as i32 + 1,
+            ["skip-lanczos-rebuild", "skip-lanczos-nonfinite"][index],
+        );
+    }
+
     /// C `SamplerRepairMeasureFactorFailure`: a measured sample whose factorization failed.
     pub fn measure_factor_failure(&mut self, sample: usize, info: i32) {
         if !self.settings.logging {
@@ -1710,6 +1792,64 @@ mod tests {
             MVMC_SAMPLER_DRIFT_LOG => drift_log.map(OsString::from),
             other => panic!("unexpected variable {other}"),
         }
+    }
+
+    #[test]
+    fn backflow_drift_is_independent_of_repair_and_resets_reject_counts_per_bin() {
+        let path = RepairPath {
+            backflow: true,
+            all_complex: true,
+            ..SUPPORTED
+        };
+        let init = |p, repair, log| {
+            init_sampler_repair(
+                p,
+                0,
+                &crate::reducer::SingleProcessReducer,
+                switches(repair, log),
+            )
+        };
+        assert!(init(path, Some("1"), None).is_err());
+        for unsupported in [
+            RepairPath {
+                grand_canonical: true,
+                ..path
+            },
+            RepairPath {
+                orbital_general: true,
+                ..path
+            },
+            RepairPath {
+                n_split_size: 2,
+                ..path
+            },
+            RepairPath {
+                nvmc_cal_mode: 0,
+                ..path
+            },
+        ] {
+            assert!(!init(unsupported, None, None).unwrap().logging());
+            assert!(init(unsupported, None, Some("1")).is_err());
+        }
+        let mut sampler = init(path, Some("0"), None).unwrap();
+        assert!(sampler.logging() && !sampler.settings().enabled);
+        sampler.set_bin(3);
+        for (i, rebuild) in [true, false, false, false, true].into_iter().enumerate() {
+            sampler.measure(1., 0., 2.);
+            sampler.measure_lanczos_reject(i, 1., 3., rebuild);
+        }
+        sampler.set_bin(4);
+        let rows = sampler
+            .finalize()
+            .iter()
+            .map(format_drift_record)
+            .collect::<String>();
+        assert_eq!(rows.matches("skip-lanczos-rebuild").count(), 1);
+        assert_eq!(rows.matches("skip-lanczos-nonfinite").count(), 3);
+        assert!(rows.contains(" 1 skip-lanczos-rebuild\n"));
+        assert!(rows.contains(" 2 skip-lanczos-nonfinite\n"));
+        assert!(rows.contains("B 3 2 3\nQ 4 "));
+        assert!(rows.ends_with("B 4 0 0\nF refreshTotal 0\n"));
     }
 
     #[test]
