@@ -85,6 +85,10 @@ pub(super) fn samples(dir: &Path, spin_free: bool, count: usize) -> Vec<i32> {
 }
 
 pub(super) fn check(result: PhysCalResult, dir: &Path) {
+    check_with_ess(result, dir, None);
+}
+
+pub(super) fn check_with_ess(result: PhysCalResult, dir: &Path, effective_count: Option<f64>) {
     let read = |name: &str| -> Vec<f64> {
         fs::read_to_string(dir.join(format!("zvo_{name}_001.dat")))
             .unwrap()
@@ -123,7 +127,6 @@ pub(super) fn check(result: PhysCalResult, dir: &Path) {
     }
     let first = result.lanczos.unwrap();
     assert!(first.guide.is_none() && first.corrected.is_none());
-    assert_eq!(first.mode, SupportMode::Strict);
     // Same contraction and block-reduction allowance as the normal orbital replay.
     close("QQQQ", &first.moments, &read("ls_qqqq"), 5e-11, 5e-11);
     close(
@@ -138,8 +141,15 @@ pub(super) fn check(result: PhysCalResult, dir: &Path) {
         5e-11,
     );
     let s = first.support;
-    let row = read("ls_support");
-    assert_eq!(s.status, SupportStatus::Pass);
+    let header = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
+    assert_eq!(
+        format_support_diagnostic(1, first.mode, &s).lines().next(),
+        header.lines().next()
+    );
+    let mut row = read("ls_support");
+    if let Some(ess) = effective_count {
+        row[3] = ess;
+    }
     assert_eq!(s.sample_count, row[0] as usize);
     assert_eq!(s.block_count, row[1] as usize);
     close(

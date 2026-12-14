@@ -42,18 +42,42 @@ pub(super) fn finish_complex(
     mode: SupportMode,
     count: usize,
     sums: &[f64],
-    imag: &[f64],
+    weight: Option<f64>,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
 ) -> Result<FirstStep, String> {
+    let extra = &sums[OUTPUT..];
+    let imag = &extra[usize::from(weight.is_some()) * WEIGHTED_OUTPUT..];
     let anchors = |m02, m11, im| [Complex64::new(m02, im), Complex64::from(m11)];
     let blocks: [_; SUPPORT_MAX_BLOCKS] =
         std::array::from_fn(|b| anchors(sums[16 + 2 * b], sums[17 + 2 * b], imag[1 + b]));
-    let support = analyze_unit_support_blocks(
-        count,
-        anchors(sums[10], sums[3], imag[0]),
-        &blocks[..(count / 8).min(SUPPORT_MAX_BLOCKS)],
-    );
-    solve(index, mode, sums, count as f64, support, None, report)
+    let totals = anchors(sums[10], sums[3], imag[0]);
+    let support = if weight.is_some() {
+        let n = extra[8] as usize;
+        analyze_weighted_support_blocks(
+            n,
+            [extra[9], extra[10]],
+            totals,
+            &blocks[..(n / 8).min(SUPPORT_MAX_BLOCKS)],
+            extra[11..WEIGHTED_OUTPUT]
+                .try_into()
+                .expect("block weights"),
+        )
+    } else {
+        analyze_unit_support_blocks(
+            count,
+            totals,
+            &blocks[..(count / 8).min(SUPPORT_MAX_BLOCKS)],
+        )
+    };
+    solve(
+        index,
+        mode,
+        sums,
+        weight.unwrap_or(count as f64),
+        support,
+        None,
+        report,
+    )
 }
 
 pub(super) fn finish_guided(
@@ -193,6 +217,8 @@ impl WeightedRows {
 }
 
 pub(super) struct Device {
+    canonical_bf: bool,
+    real_bf_fsz: bool,
     pub(super) ops: DeviceBuffer,
     pub(super) values: DeviceBuffer,
     corrected: Option<corrected::Device>,
@@ -211,6 +237,7 @@ impl Device {
         // values or one column. Bound both CUDA i32 offsets and launch sizes.
         let corrected = corrected::Device::prepare(exec, state)?;
         let data = &state.model.data;
+        let bf = data.backflow.is_some();
         let columns = if corrected.is_some() {
             nt.max(data.green_one_terms.len() + data.green_two_terms.len())
         } else {
@@ -222,6 +249,10 @@ impl Device {
         let long = nt > data.transfer_terms.len()
             || (corrected.is_some() && !data.green_two_terms.is_empty());
         Ok(Self {
+            canonical_bf: bf && !state.model.fsz && mvmc_core::lanczos::canonical_backflow(data),
+            real_bf_fsz: bf
+                && state.model.fsz
+                && !mvmc_core::get_all_complex_flag(data).map_err(gpu_error)?,
             ops: exec.alloc_bytes(if long { 15 } else { 7 } * 4 * tile)?,
             corrected,
             values: exec.alloc_f64(w * tile * lanes)?,
@@ -229,11 +260,13 @@ impl Device {
             tile,
             #[cfg(test)]
             inject_fsz_nonfinite: None,
-            weighted: if state.model.fsz || state.resident.guide_scale > 0. {
+            weighted: if bf || state.model.fsz || state.resident.guide_scale > 0. {
                 Some(WeightedRows {
                     weights: exec.alloc_f64(w)?,
                     total: exec.alloc_f64(1)?,
-                    saved: (!state.model.fsz).then(|| exec.alloc_f64(w)).transpose()?,
+                    saved: (state.resident.guide_scale > 0.)
+                        .then(|| exec.alloc_f64(w))
+                        .transpose()?,
                     rows: exec.alloc_f64((2 + lanes) * w * state.steps)?,
                 })
             } else {
@@ -339,7 +372,41 @@ impl Device {
             let out =
                 Arg::P(exec.ptr(&measurement.means)? + (measurement.lanczos_offset * 8) as u64);
             let weights = if let Some(g) = &self.weighted {
-                if state.model.fsz {
+                let bf = state.resident.backflow.is_some();
+                if bf {
+                    let s = &state.resident.sampler;
+                    let [tables, params] = state.resident.backflow_args(exec)?;
+                    exec.launch(
+                        operators.function("opt_bf_lanczos_candidates")?,
+                        (w as u32, 1, 1),
+                        256,
+                        state.dense_shared(),
+                        &[
+                            p(&g.weights)?,
+                            Arg::P(exec.ptr(&measurement.ops)? + (nd * 7 * 4) as u64),
+                            p(&s.ele)?,
+                            p(&state.buffers.lookup)?,
+                            p(&state.resident.valid)?,
+                            tables,
+                            params,
+                            p(&s.weights)?,
+                            p(&state.buffers.overlaps)?,
+                            p(&s.planes)?,
+                            p(&s.pfinv_pf)?,
+                            p(&s.pfinv_st)?,
+                            p(&s.pfinv_w)?,
+                            p(&s.pfinv_out)?,
+                            i(state.model.ns),
+                            i(s.geom.n),
+                            i(state.model.nq),
+                            i(nt),
+                            p(&state.resident.error)?,
+                            Arg::I(state.model.fsz.into()),
+                            Arg::I(self.canonical_bf.into()),
+                            state.sample_weight_args(exec)?[0],
+                        ],
+                    )?;
+                } else if state.model.fsz {
                     let s = &state.resident.sampler;
                     // All energy and product evaluations on this stream have
                     // finished using the per-plane rebuild scratch. The first
@@ -396,9 +463,10 @@ impl Device {
                         i(window),
                         i(state.steps),
                         p(&state.resident.error)?,
-                        Arg::I(state.model.fsz.into()),
+                        Arg::I((state.model.fsz || bf).into()),
                         Arg::I(inject),
                         Arg::I(state.model.complex.into()),
+                        Arg::I(self.real_bf_fsz.into()),
                     ],
                 )?;
                 p(&g.weights)?

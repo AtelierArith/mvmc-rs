@@ -367,7 +367,8 @@ impl Measurement {
         // The packed result holds aggregate numerators, window records and Twist.
         // A weighted window stores its total weight after the energy fields.
         let first = state.model.data.modpara.lanczos_mode > 0;
-        let weighted = state.resident.guide_scale > 0. || (first && state.model.fsz);
+        let weighted = state.resident.guide_scale > 0.
+            || (first && (state.model.fsz || state.resident.backflow.is_some()));
         let energy_stride = 3 + usize::from(state.buffers.reweight.is_some() || weighted);
         let window_width = if window_greens { (rows - 1) * lanes } else { 0 };
         let twist_count = state.model.data.twist.len();
@@ -450,11 +451,13 @@ impl Measurement {
         let refresh_real =
             !model.complex && (model.nj != model.ncharge || model.data.modpara.nsp_gauss_leg > 1);
         let weighted = self.lanczos.as_ref().and_then(|ls| ls.weighted.as_ref());
-        let guide = weighted.filter(|_| !model.fsz);
+        let guide = weighted.filter(|_| state.resident.guide_scale > 0.);
         if let Some(g) = guide {
             g.save(exec, state)?;
         }
-        if self.lanczos.is_some() || refresh_real {
+        // Reweighting already factors detached planes. A committed rebuild
+        // would overwrite the sampled log amplitude used in the weight.
+        if (self.lanczos.is_some() && state.buffers.reweight.is_none()) || refresh_real {
             state.rebuild_all(exec, &module)?;
         }
         state.prepare_observation(exec, &module)?;
@@ -583,7 +586,8 @@ impl Measurement {
     ) -> Result<PhysCalResult, String> {
         let mut output = vec![0.0f64; self.output_len];
         let guided = state.resident.guide_scale > 0.;
-        let fsz = state.model.fsz && self.lanczos.is_some();
+        let checked_rows =
+            (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
         let (mut result, weight) = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let mut error = [0i32];
             let lanes = state.model.lanes();
@@ -600,7 +604,8 @@ impl Measurement {
             unsafe {
                 exec.download(&mut output, exec.ptr(&self.means)?)?;
             }
-            if fsz {
+            if checked_rows {
+                let family = if state.model.fsz { "FSZ" } else { "BackFlow" };
                 let stats = &output[self.lanczos_offset + lanczos::OUTPUT..];
                 let (checked, rejected) = (stats[0] as i64, stats[1] as i64);
                 for row in stats[2..8].as_chunks::<2>().0.iter().take(rejected as usize) {
@@ -610,12 +615,12 @@ impl Measurement {
                     } else {
                         "non-finite local vector"
                     };
-                    eprintln!("warning: FSZ Lanczos rejected {cause} rank:0 sample:{sample}.");
+                    eprintln!("warning: {family} Lanczos rejected {cause} rank:0 sample:{sample}.");
                 }
-                mvmc_core::lanczos::validate_fsz_lanczos_counts(checked, rejected)
+                mvmc_core::lanczos::validate_lanczos_counts(checked, rejected, !state.model.fsz)
                     .map_err(gpu_error)?;
                 if rejected > 0 {
-                    eprintln!("warning: FSZ Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
+                    eprintln!("warning: {family} Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
                 }
             }
             // The minimum diagnostic weight remains +inf if no weight could
@@ -633,7 +638,7 @@ impl Measurement {
             let (means, windows) = ordinary.split_at_mut(mean_len);
             let energy_len = self.energy_stride * state.steps;
             let rows = windows[..energy_len].chunks_exact(self.energy_stride);
-            let weighted = state.buffers.reweight.is_some() || guided || fsz;
+            let weighted = state.buffers.reweight.is_some() || guided || checked_rows;
             let total_weight = if weighted {
                 rows.clone().map(|row| row[3]).sum::<f64>()
             } else {
@@ -723,20 +728,19 @@ impl Measurement {
                 mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
                     .ok_or("invalid NLanczosSupportMode")?;
             let sums = &output[self.lanczos_offset..];
-            let count = if fsz {
-                weight as usize
+            let count = if checked_rows {
+                sums[lanczos::OUTPUT + 8] as usize
             } else {
                 result.walkers * result.nsamples
             };
             let extra = &sums[lanczos::OUTPUT..];
             let mut first = if state.model.complex {
-                let imag = &extra[usize::from(fsz) * lanczos::WEIGHTED_OUTPUT..];
                 lanczos::finish_complex(
                     m.n_data_idx_start,
                     mode,
                     count,
                     sums,
-                    &imag[..lanczos::COMPLEX_OUTPUT],
+                    checked_rows.then_some(weight),
                     report,
                 )?
             } else if guided {

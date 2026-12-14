@@ -34,6 +34,8 @@ pub enum ResidentFailure {
     /// The SR-CG solve did not converge or broke down with `NSRCGAbortOnFail`
     /// (C 1.4.0 `MPI_Abort`).
     CgFailed,
+    /// A real BackFlow FSZ Lanczos vector exceeded the C imaginary tolerance.
+    BackflowImaginary,
     /// A status word outside `resident_status.cuh`.
     Unknown(i32),
 }
@@ -51,6 +53,7 @@ impl ResidentFailure {
             6 => Self::Derivatives,
             7 => Self::Cg,
             8 => Self::CgFailed,
+            9 => Self::BackflowImaginary,
             other => Self::Unknown(other),
         })
     }
@@ -67,6 +70,7 @@ impl ResidentFailure {
             Self::Derivatives => Some(6),
             Self::Cg => Some(7),
             Self::CgFailed => Some(8),
+            Self::BackflowImaginary => Some(9),
             Self::Unknown(code) => Some(code),
         }
     }
@@ -87,6 +91,9 @@ impl std::fmt::Display for ResidentFailure {
             Self::Cg => "SR-CG: nonfinite parameter increment",
             Self::CgFailed => {
                 "SR-CG: did not converge or became numerically unstable (NSRCGAbortOnFail)"
+            }
+            Self::BackflowImaginary => {
+                "BF-FSZ real Lanczos vector has a significant imaginary component"
             }
             Self::Unknown(_) => "unknown stage",
         };

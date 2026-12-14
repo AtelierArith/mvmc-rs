@@ -99,7 +99,7 @@ fn guide(cpu: &Cpu, row: &[i32]) -> (f64, f64, bool) {
     (p.abs().max(floor).ln(), proj, p.abs() < floor)
 }
 
-fn draw(backend: &mut CudaEngine, state: &mut State, len: usize) -> Vec<u32> {
+pub(super) fn draw(backend: &mut CudaEngine, state: &mut State, len: usize) -> Vec<u32> {
     with_raw_exec(backend, "ls.sector.rng", |exec| {
         let mut buf = exec.alloc_bytes(4 * len)?;
         state.resident.rng.fill_u32(exec, &mut buf, len)?;

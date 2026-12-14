@@ -13,14 +13,24 @@ pub use stabilized::{
 
 use num_complex::Complex64;
 
-/// C vmccal_fsz.c, finalizeLanczosFSZAccounting. Apply after summing
+/// C BFUseCanonicalNonFszPath selects unconditional candidate rebuilds.
+pub fn canonical_backflow(data: &crate::ExpertModeData) -> bool {
+    crate::backflow::trial_mode(data) == crate::backflow::Evaluation::Skew
+}
+
+/// C finalizeLanczosFSZAccounting and lsbfFinalizeAccounting. Apply after summing
 /// across all ranks or device windows and before reporting support.
-pub fn validate_fsz_lanczos_counts(checked: i64, rejected: i64) -> Result<(), String> {
+pub fn validate_lanczos_counts(
+    checked: i64,
+    rejected: i64,
+    normal_backflow: bool,
+) -> Result<(), String> {
+    let family = if normal_backflow { "BackFlow" } else { "FSZ" };
     if checked <= 0 {
-        return Err("FSZ Lanczos checked zero samples.".into());
+        return Err(format!("{family} Lanczos checked zero samples."));
     }
     if rejected > checked / 100 {
-        return Err(format!("FSZ Lanczos rejected {rejected}/{checked} samples (>1%); biased output will not be written."));
+        return Err(format!("{family} Lanczos rejected {rejected}/{checked} samples (>1%); biased output will not be written."));
     }
     Ok(())
 }

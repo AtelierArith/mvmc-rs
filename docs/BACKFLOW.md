@@ -106,7 +106,8 @@ and [C reference generation instructions](../tests/fixtures/backflow_805/README.
 | N-body interactions and Green functions | Normal and general orbitals | Normal and general orbitals, including complex BackFlow. Interactions and BackFlow measurements require complex parameters. |
 | Grand-canonical sampling and anomalous terms | Even-particle paths, including complex general and anti-parallel orbitals | Rejected ([#822](https://github.com/AtelierArith/mvmc-rs/issues/822)) |
 | Projected paths 4–6 and `InUpdateWeight` | Supported under the corresponding C input restrictions | Paths 4–6 support real normal orbitals, with holes required on path 4. See [#823](https://github.com/AtelierArith/mvmc-rs/issues/823) and [#887](https://github.com/AtelierArith/mvmc-rs/issues/887). |
-| First-step Lanczos, stabilized Power-Lanczos and separate operators | See the supported PhysCal paths below | Rejected ([#747](https://github.com/AtelierArith/mvmc-rs/issues/747), [#824](https://github.com/AtelierArith/mvmc-rs/issues/824)) |
+| First-step Lanczos, stabilized Power-Lanczos and separate operators | See the supported PhysCal paths below | [BackFlow mode 1](design/gpu-hubbard-lanczos.md#backflow-1015) supports diagonal and Transfer terms for both orbital families. [Stabilized CUDA](design/c-1.5-audit.md) has separate model restrictions. |
+
 Resident CUDA evaluates ordered `NBodyG` products from right to left. The final slot order fixes the sign of the moved Pfaffian. The same evaluator supplies `NBodyInterAll` energies for optimization and PhysCal. `green_n_body.dat` contains real and imaginary columns in input order. With `--green-windows`, `green_n_body_windows.dat` also gives the window and operator indices.
 
 

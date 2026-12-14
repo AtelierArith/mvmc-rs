@@ -13,6 +13,7 @@ enum {
   RESIDENT_DERIVATIVES = 6,  // nonfinite log-derivative
   RESIDENT_CG = 7,           // nonfinite SR-CG increment (C StcOpt info=1)
   RESIDENT_CG_FAILED = 8,    // SR-CG solve failed with NSRCGAbortOnFail (C 1.4.0 MPI_Abort)
+  RESIDENT_BF_IMAG = 9,     // real BF-FSZ Lanczos vector has a significant imaginary part
 };
 
 #endif

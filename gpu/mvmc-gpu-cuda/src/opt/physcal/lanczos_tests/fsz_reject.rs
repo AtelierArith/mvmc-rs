@@ -40,6 +40,11 @@ pub(super) fn replay(backend: &mut CudaEngine, state: &State, m: &Measurement, e
                     w * size_of::<i32>(),
                 )?;
             }
+            // BackFlow reads both the electron labels and their occupations
+            // during factorization. Refresh the overlap again afterwards.
+            if !state.model.backflow.is_empty() {
+                state.counts(exec, &ops)?;
+            }
             state.resident.enqueue_rebuild(exec, &interval)?;
             state.counts(exec, &ops)?;
             m.observe(exec, state, window)?;
