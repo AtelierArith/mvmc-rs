@@ -1,18 +1,18 @@
-# Resident general-orbital grand-canonical PhysCal
+# Resident grand-canonical PhysCal
 
 [Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
 Use the dedicated GC PhysCal runner below. The standard mvmc-cuda commands still reject grand-canonical inputs.
 
 | Stage | Library support |
 | --- | --- |
-| Initialization | The runner draws distinct spin-orbitals in the initial even sector. Library callers may instead supply ordered rows. |
-| Proposal | General-orbital hop, pair addition and pair removal. Four supplied u32 words or four resident cuRAND XORWOW words per walker. |
-| Endpoints | Fixed complex Slater table with translation projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
+| Initialization | The runner draws even sectors, retries nodes and respects exact spin selection rules. Library callers may instead supply ordered rows. |
+| Proposal | Hop, pair addition and pair removal for general and antiparallel orbitals. Spin projection adds bridge moves. |
+| Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
-| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG and AnomalousG. |
-| Outstanding | Node retries, anti-parallel and spin-projected chains, DH terms, additional interactions and observables, and dense SR. |
+| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
+| Outstanding | Restarts, multiple bins, DH terms, TwoBodyGEx, Twist, Lanczos and dense SR. |
 
-## Execution
+## Fixed four-word proposals for general orbitals
 
 Create [GeneralGcWalkers](../../gpu/mvmc-gpu-cuda/src/grand_canonical.rs)
 from the initial rows. Construct [GeneralGcEndpoints](../../gpu/mvmc-gpu-cuda/src/grand_canonical/endpoints.rs)
@@ -60,22 +60,22 @@ the zero-amplitude rules.
 
 The resident XORWOW timing starts after a warm-up move and includes 80
 moves on 64 walkers with a single final synchronization. Two runs from
-seed 79 on an RTX 3060 took 4.287 and 4.278 ms and returned the same final ensemble. RawExec reports zero explicit
+seed 79 on an RTX 3060 took 4.290 and 4.273 ms and returned the same final ensemble. RawExec reports zero explicit
 upload or download calls in the timed region. These counters exclude
 implicit provider activity. The logical model storage is 88,280 bytes,
 including 81,920 bytes of factorization scratch. The two configuration
 tables, moves, probabilities, decisions and tape use another 11,776 bytes.
 This excludes driver, allocator and cuRAND internals.
 
-## General GC PhysCal
+## GC PhysCal
 
-[run_general_gc_physcal](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal.rs)
+[run_gc_physcal](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal.rs)
 executes one indexed measurement with a prepared initial parameter file.
 For example, from the repository root with the CUDA toolkit on the library path,
 
 ```sh
 export CUDA_VISIBLE_DEVICES=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-input=tests/fixtures/gc_811/general
+input=tests/fixtures/gc_811/general   # also ap or s1
 cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --example mvmc_gc -- \
   "$input/namelist.def" "$input/initial.def" output-gc 8
 cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --example mvmc_gc -- \
@@ -88,12 +88,35 @@ and contributes an equal share of the requested total samples. A sweep
 has Nsite times NVMCInterval proposals. The initialization sector follows
 NGCInitNelec, defaulting to Nsite and rounding down to even. The replay
 option uploads one SFMT tape after parameter initialization for the
-single-chain C reference. Both modes reject an initial node. Retrying
-an initial draw would require a variable-length stream.
+single-chain C reference.
+
+[Initialization and sampling](../../gpu/mvmc-gpu-cuda/src/grand_canonical/sampling.cu)
+run on device. The CPU and GPU use the same ordered list of admissible
+initial sectors and exact spin-symmetry check. Each sector has up to 100
+attempts, or one for vacuum and full filling. An explicit sector is binding.
+For positive S, initialization draws disjoint sets of doubly and singly
+occupied sites. Antiparallel local proposals select sites in orbital order
+and retain label order. Spin bridges can replace all labels, change the
+count by four or exchange two single spins. Only a successful bridge
+proposal sorts the candidate. An unavailable bridge consumes no more words.
+
+Each walker has a cursor into its own column of a resident interleaved
+tape. XORWOW generates all columns in one cuRAND operation. This changes
+the general PhysCal XORWOW assignment from the old per-hop fills.
+The four-word low-level proposal API is unchanged. General chains use
+modulo selection. Antiparallel chains reject the short residue interval
+before modulo selection. The tape reserves the maximum startup attempts,
+4 words per general move, 5 per antiparallel move or max(6, 2 Nsite + 2)
+per spin-projected move, plus 256 extra words per antiparallel walker for
+bounded draw rejections. Only the consumed prefix defines the trajectory.
+Exhaustion fails the run without writing files. Memory grows with the
+requested sweep count. No host check or refill occurs inside the loop.
 
 The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
-general pairing and translation projection, no Lanczos or reweighting, NSplitSize 1
-and NDataQtySmp 1. The Hamiltonian may contain Trans, CoulombIntra and AnomalousTerm.
+general pairing with 2Sz = -1 or antiparallel pairing with 2Sz = 0,
+no Lanczos or reweighting, NSplitSize 1 and NDataQtySmp 1. The Hamiltonian
+may contain Trans, CoulombIntra, CoulombInter, Hund, PairHop, Exchange,
+InterAll, NBodyInterAll and AnomalousTerm subject to CPU GC validation.
 The allowlist rejects other interactions and measurements before sampling.
 The host prepares the fixed Slater table once. On the device each saved
 walker is measured immediately in the sorted Fock basis. Normal and anomalous products
@@ -124,27 +147,6 @@ can round differently from host routines in local-energy ratios.
 | OneBodyG | 3.47e-17 |
 | Direct TwoBodyG | 2.09e-17 |
 
-The test-profile timer covers parsing through output with an open engine.
-The same process runs both modes twice in the order shown. First runs
-include setup and cache effects. The modes have different random streams
-and warm-up work, so these observations do not establish a speedup.
-
-| Mode, 64 samples total | First | Second | H2D calls / bytes | D2H calls / bytes | RawExec syncs |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Single-chain C replay | 136.523 ms | 16.792 ms | 8 / 7340 | 1 / 576 | 2 |
-| XORWOW, 8 walkers | 9.430 ms | 5.488 ms | 7 / 3192 | 1 / 576 | 2 |
-
-The two waits are the final download and raw scope exit. No explicit
-host transfer occurs inside a sweep. The counters exclude any implicit
-provider activity.
-
-The fixture's logical device allocations total 9,964 bytes for replay and
-20,252 bytes for eight XORWOW walkers. The shared tables, error flag and
-result use 3,228 bytes. Each walker uses 2,112 bytes including the online
-sums and Pfaffian scratch. Initialization adds 16 bytes per resident
-walker or one 4,624-byte SFMT tape. This excludes allocator padding,
-driver state and cuRAND internals.
-
 ### Multiple translations and anomalous terms
 
 The [projected C fixture](../../tests/fixtures/gc_822/projected/README.md)
@@ -161,11 +163,47 @@ The same C tolerances apply. A separate synthetic test uses weights
 `[1e16, 1, -1e16, -1]` whose exact sum is zero while a sequential
 floating-point sum is -1.
 
-| Mode, 64 samples total | First | Second | H2D calls / bytes | D2H calls / bytes | RawExec syncs |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Single-chain C replay | 133.000 ms | 33.993 ms | 8 / 10636 | 1 / 688 | 2 |
-| XORWOW, 8 walkers | 11.440 ms | 11.304 ms | 7 / 6488 | 1 / 688 | 2 |
+### Antiparallel and spin-projected chains
 
-In this fixture the fixed tables, flag and result use 6,636 bytes. Each
-walker uses 2,224 bytes plus its share of the random tape. Logical device
-storage totals 13,484 bytes for replay and 24,556 bytes for eight walkers.
+The #811 AP and spin-one cases exercise all six tables including NBodyG,
+anomalous pairs, spin-changing factors and products that return to the
+original configuration. The S=1 case uses 16 integration planes. Both
+match all 64 active label lists and occupation masks. AP consumes 1,269
+SFMT draws. S=1 consumes 1,552. The [sparse AP case](../../tests/fixtures/gc_822/ap_retry/README.md)
+needs 59 initialization attempts and consumes 1,512 draws. Each test checks
+the device cursor plus parameter draws and the following 624 SFMT words.
+The same-seed XORWOW tests compare every saved label, mask and cursor
+between two runs with eight walkers. These diagnostic downloads are
+outside the measured public runner. The all-zero table test exercises
+retry exhaustion.
+
+| Maximum absolute difference from C | AP | S=1 |
+| --- | ---: | ---: |
+| Energy, variance and spin | 4.45e-16 | 3.56e-15 |
+| Number moments and variance | 0 | 0 |
+| OneBodyG | 4.17e-17 | 5.56e-17 |
+| Direct TwoBodyG | 1.39e-17 | 3.75e-16 |
+| NBodyG | 1.91e-17 | 0 |
+| AnomalousG | 5.56e-17 | 2.78e-17 |
+
+### End-to-end measurements
+
+The test-profile timer covers parsing through file output with an open
+engine. Each mode runs twice per case in the order shown. Timings include
+cache and setup effects. The modes have different RNG streams and warm-up
+work. Each C replay uses 9 uploads. Each eight-walker run uses 8 uploads.
+There is one result download and two waits (download and raw scope exit).
+Counters exclude implicit provider activity. The logical storage column
+includes all device buffers including tape, scratch and online sums, and
+excludes allocator padding, driver and cuRAND internals.
+
+| Case, 64 samples total | Mode | First ms | Second ms | H2D bytes | D2H bytes | Storage bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| General | C | 158.821 | 19.359 | 9172 | 576 | 11800 |
+| General | XORWOW | 12.446 | 6.884 | 3440 | 576 | 41396 |
+| Four translations | C | 244.085 | 37.379 | 12504 | 688 | 15356 |
+| Four translations | XORWOW | 14.324 | 14.220 | 6772 | 688 | 45736 |
+| AP | C | 225.500 | 29.962 | 12908 | 1408 | 17172 |
+| AP | XORWOW | 9.890 | 9.876 | 5000 | 1408 | 60460 |
+| S=1 | C | 406.121 | 203.421 | 38412 | 1664 | 43180 |
+| S=1 | XORWOW | 47.612 | 47.101 | 20344 | 1664 | 123484 |

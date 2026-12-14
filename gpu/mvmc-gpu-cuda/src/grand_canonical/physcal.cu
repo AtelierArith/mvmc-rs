@@ -1,33 +1,17 @@
-// Start from empty rows. Preserve the order of C's draws without replacement.
-extern "C" __global__ void gc_start(int* current, const unsigned* tape,
-    int orbitals, int n, int walkers) {
-  const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w >= (unsigned)walkers) return;
-  int* row = current + w * (1 + 2 * (size_t)orbitals);
-  int* occ = row + 1 + orbitals;
-  row[0] = n;
-  for (int i = 0; i < n; ++i) {
-    const int k = tape[(size_t)w * n + i] % (unsigned)(orbitals - i);
-    const int id = find_empty(occ, orbitals, k);
-    row[1 + i] = id;
-    occ[id] = 1;
-  }
-}
-
 // Latch a bad endpoint even if later moves would overwrite the decision.
 extern "C" __global__ void gc_check(const int* decisions, int* error, int walkers) {
   const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w < (unsigned)walkers && decisions[w] < 0) atomicExch(error, 1);
+  if (w < (unsigned)walkers && decisions[w] < 0) atomicOr(error, 1);
 }
 
 // Normal and pair products use signed one-based orbitals. Apply right to left,
 // crossing one fermion per occupied lower orbital in the sorted Fock basis.
-__device__ int gc_apply(const int* op, const int* occ, int* y, int orbitals, int* sorted,
+__device__ int gc_apply(const int* op, int length, const int* occ, int* y, int orbitals, int* sorted,
     int* changed, int* count) {
   int sign = 1;
   *changed = 0;
   for (int i = 0; i < orbitals; ++i) y[i] = occ[i];
-  for (int j = 3; j >= 0; --j) {
+  for (int j = length - 1; j >= 0; --j) {
     if (!op[j]) continue;
     const int id = abs(op[j]) - 1;
     if (y[id] == (op[j] > 0)) return 0;
@@ -48,7 +32,7 @@ __device__ int gc_apply(const int* op, const int* occ, int* y, int orbitals, int
 extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const rcx* slater, const int* terms, const double* parameters, int* difference,
     rcx* scratch, int orbitals, int nterms, int nproj, int spin_offset,
-    const rcx* weights, int planes, int empty_zero, const int* ops, const rcx* coefficients,
+    const rcx* weights, int planes, int empty_zero, int spin, int triplet, const int* ops, const rcx* coefficients,
     int nh, int nop, double* sums, int* error) {
   const size_t w = blockIdx.x;
   const bool lead = threadIdx.x == 0;
@@ -73,21 +57,40 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     out[6] += (double)n * n;
   }
   __syncthreads();
-  const rcx ip = gc_ip(sorted, n, slater, orbitals, A, weights, planes, empty_zero);
-  if (lead && (!rc_finite(ip) || rc_zero(ip))) atomicExch(error, 1);
+  const rcx ip = gc_ip(sorted, occ, n, slater, orbitals, A, weights, planes, empty_zero, spin, triplet);
+  if (lead && (!rc_finite(ip) || rc_zero(ip))) atomicOr(error, 1);
   __shared__ int sign, changed, count;
   rcx energy = rc(0., 0.);
   for (int k = 0; k < nop; ++k) {
-    __syncthreads();
-    if (lead) sign = gc_apply(ops + 4 * (size_t)k, occ, y, orbitals, sorted, &changed, &count);
-    __syncthreads();
-    if (!sign) continue;
-    rcx value = rc(sign, 0.);
-    if (changed) {
-      const double log_ratio = gc_ratio(occ, y, terms, parameters, difference + w * nproj,
-                                        orbitals, nterms, nproj, spin_offset);
-      const rcx other = gc_ip(sorted, count, slater, orbitals, A, weights, planes, empty_zero);
-      if (lead) value = rc_conj(rc_div(rc_scale(other, sign * exp(log_ratio)), ip));
+    // The offset table precedes the packed products. A leading zero
+    // selects a diagonal density pair, Hund pair or grouped exchange.
+    const int* op = ops + ops[k];
+    const int length = ops[k + 1] - ops[k];
+    const int kind = length && op[0] == 0 ? op[1] : 0;
+    rcx value = rc(0., 0.);
+    if (kind == 1 || kind == 2) {
+      const int i = op[2], j = op[3], ns = orbitals / 2;
+      value.re = kind == 1
+          ? (occ[i] + occ[i + ns]) * (occ[j] + occ[j + ns])
+          : occ[i] * occ[j] + occ[i + ns] * occ[j + ns];
+    } else {
+      const int products = kind == 3 ? 2 : 1;
+      for (int part = 0; part < products; ++part) {
+        __syncthreads();
+        if (lead) sign = gc_apply(kind == 3 ? op + 2 + 4 * part : op,
+            kind == 3 ? 4 : length, occ, y, orbitals, sorted, &changed, &count);
+        __syncthreads();
+        if (!sign) continue;
+        rcx term = rc(sign, 0.);
+        if (changed) {
+          const double ratio = gc_ratio(occ, y, terms, parameters, difference + w * nproj,
+                                         orbitals, nterms, nproj, spin_offset);
+          const rcx other = gc_ip(sorted, y, count, slater, orbitals, A, weights,
+                                   planes, empty_zero, spin, triplet);
+          if (lead) term = rc_conj(rc_div(rc_scale(other, sign * exp(ratio)), ip));
+        }
+        if (lead) value = rc_add(value, term);
+      }
     }
     if (lead) {
       if (k < nh) energy = rc_add(energy, rc_mul(coefficients[k], value));

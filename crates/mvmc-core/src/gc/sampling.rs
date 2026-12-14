@@ -99,6 +99,16 @@ pub(super) struct Chain {
     requested: Option<usize>,
 }
 
+/// Admissible first sectors in C retry order for a fresh GC chain.
+/// Also return projected S (if any) and exact triplet symmetry for the
+/// device-side selection rules. No restart or random draws occur here.
+pub fn initial_support(data: &ExpertModeData) -> Result<(Vec<usize>, Option<usize>, bool), String> {
+    let chain = Chain::new(data)?;
+    // The amplitude callback is only needed for a restored configuration.
+    let sectors = chain.sectors(None, &|_| unreachable!("no restart"))?;
+    Ok((sectors, chain.spin, chain.triplet))
+}
+
 impl Chain {
     pub(super) fn new(data: &ExpertModeData) -> Result<Self, String> {
         let p = &data.modpara;
