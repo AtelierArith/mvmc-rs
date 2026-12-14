@@ -97,8 +97,8 @@ must fit in double precision. The kernel adds the complete on-site
 projection to the log magnitude once. Adding each site's exponent to
 the Pfaffian separately introduced an extra rounding at +400. The
 second kernel applies the sparse Hamiltonian in sorted Fock order.
-Fermion parity and phase/log accumulation are specific to each hopping
-term. A block barrier separates successive powers.
+CPU and CUDA share the canonical row visitor for the sign of each
+term. The GPU accumulates scaled values with a barrier between powers.
 
 The third kernel computes pilot
 scales and guide densities and accumulates the full column-major S, K
@@ -119,7 +119,7 @@ It returns 16 block sums and the effective sample count. The same host
 statistics code as in the CPU runner combines these sums and the fitted
 second moment. The validation trace and scales are retrieved for checks.
 Across the sampling kernels the RNG makes 2,688 proposals. Generating Krylov
-amplitudes from arbitrary inputs, independent operators, grand-canonical
+amplitudes from arbitrary inputs, grand-canonical
 sampling and integration with the standard PhysCal CLI remain open.
 
 ```sh
@@ -176,3 +176,28 @@ NVMCInterval respectively to (45, 0, 3) and (480, 100, 2). Save
 `output/zvo_pl_out_001.dat` as `sampling45.dat` or `sampling480.dat`.
 The first run has 15 blocks and the second 16. Run
 `stabilized_variable_sampling_matches_c` with ignored CUDA tests enabled.
+
+## Independent first-step operators
+
+For the same four-site sector the driver accepts the two independent
+operators from [the C fixtures](README.md). Use the real order-one case
+with InterAll in place of CoulombIntra and supply LsTrans or LsInterAll.
+The shared canonical visitor produces ordered sparse rows once during
+setup. Each entry contains the occupation key and a complex weight.
+On the device, H′ first produces the second basis vector H′Ψ. The physical
+H then acts on both Ψ and H′Ψ. Both columns retain their phase and log
+magnitude. The guide uses the two basis vectors without a pilot chain.
+Independent bootstrap, coefficient and final streams use C's separate
+domain constants. The shared fit receives the same S, K and H² blocks.
+
+The output adds the exact number of physical row terms applied to the
+two columns at the sampled keys. The C references give 3,864 for LsTrans
+and 3,576 for LsInterAll. The test also checks the ten other numerical
+fields, exact retained rank, solver residual and transfer counts.
+
+On witch (RTX 3060 GPU 0, optimized test build with concurrent GPU
+tests), the second calls took 7.29 and 7.26 ms respectively including the
+tenferro fit. The two uploads totaled 16,192 and 12,016 bytes respectively,
+including the sparse row tables. Both calls downloaded 3,368 bytes in
+two transfers and synchronized four times. The maximum absolute errors
+over all fields were 8.53e-14 and 1.43e-13 respectively.
