@@ -1,4 +1,6 @@
 mod corrected;
+mod fsz;
+mod fsz_tape;
 mod guide;
 mod local;
 mod sector;
@@ -621,7 +623,7 @@ fn lanczos_step_two_is_rejected_before_allocation() {
     let error = Model::prepare_physcal(&path, &OptConfig::default(), None)
         .err()
         .unwrap();
-    assert!(error.contains("first-step real normal orbitals"), "{error}");
+    assert!(error.contains("first-step real orbitals"), "{error}");
 }
 
 #[test]

@@ -1,0 +1,174 @@
+//! Replay the spin-labelled C 1.5.0 samples independently of the CUDA proposal RNG.
+use super::*;
+use crate::opt::{physcal::projected_tests::upload_saved_samples, tests::close};
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fsz_lanczos_809")
+}
+
+#[test]
+fn lanczos_fsz_accepts_only_path_zero_and_mode_one() {
+    for case in ["real_fixed", "real_free"] {
+        let root = fixture();
+        let model = Model::prepare_physcal(
+            &root.join(format!("namelist_{case}.def")),
+            &OptConfig::default(),
+            Some(&root.join("initial_real.dat")),
+        )
+        .unwrap();
+        assert!(model.fsz && !model.complex);
+        assert_eq!(model.spin_free, case == "real_free");
+        assert_eq!(
+            model.data.transfer_terms.iter().any(|t| t.spin1 != t.spin2),
+            model.spin_free
+        );
+        // Model::prepare_input calls this same PhysCal gate before any device allocation.
+        let mut data = model.data;
+        mvmc_core::validation::validate_phys_cal(&data).unwrap();
+        for update in 1..=6 {
+            data.modpara.nex_update_path = update;
+            assert!(
+                mvmc_core::validation::validate_phys_cal(&data).is_err(),
+                "{case} path {update}"
+            );
+        }
+        data.modpara.nex_update_path = 0;
+        data.modpara.lanczos_mode = 2;
+        assert!(mvmc_core::validation::validate_phys_cal(&data).is_err());
+    }
+}
+
+fn samples(dir: &Path, spin_free: bool) -> Vec<i32> {
+    let saved = fs::read_to_string(dir.join("state.txt")).unwrap();
+    let read = |prefix: &str| -> Vec<i32> {
+        saved
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect()
+    };
+    let sites = read("ele_idx ");
+    let spins = read("ele_spn ");
+    assert_eq!((sites.len(), spins.len()), (256, 256));
+    assert_eq!(
+        spins
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|s| s.iter().sum::<i32>() != 2),
+        spin_free
+    );
+    // Keep C's electron label order, even after a spin flip.
+    let ele: Vec<_> = sites.iter().zip(spins).map(|(r, s)| r + 4 * s).collect();
+    let cfg = read("ele_cfg ");
+    assert_eq!(cfg.len(), 512);
+    for (walker, inverse) in ele.as_chunks::<4>().0.iter().zip(cfg.as_chunks::<8>().0) {
+        for (label, &rs) in walker.iter().enumerate() {
+            assert_eq!(inverse[rs as usize], label as i32);
+        }
+    }
+    ele
+}
+
+fn check(result: PhysCalResult, dir: &Path) {
+    let read = |name: &str| -> Vec<f64> {
+        fs::read_to_string(dir.join(format!("zvo_{name}_001.dat")))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(|v| v.parse().unwrap())
+            .collect()
+    };
+    close(
+        "energy moments",
+        &[
+            result.energy,
+            result.energy_imag,
+            result.energy_second_moment,
+        ],
+        &read("out")[..3],
+        2e-12,
+        2e-12,
+    );
+    for (name, width, re, im) in [
+        ("cisajs", 6, result.green_one, result.green_one_imag),
+        ("cisajscktalt", 10, result.green_two, result.green_two_imag),
+    ] {
+        let data = read(name);
+        assert_eq!(re.len(), im.len());
+        assert_eq!(data.len(), re.len() * width);
+        assert!(!re.is_empty());
+        let actual: Vec<_> = re.into_iter().zip(im).flat_map(|(r, i)| [r, i]).collect();
+        let expected: Vec<_> = data
+            .chunks_exact(width)
+            .flat_map(|row| &row[width - 2..])
+            .copied()
+            .collect();
+        close(name, &actual, &expected, 2e-12, 2e-12);
+    }
+    let first = result.lanczos.unwrap();
+    assert!(first.guide.is_none() && first.corrected.is_none());
+    // Same contraction and block-reduction allowance as the normal orbital replay.
+    close("QQQQ", &first.moments, &read("ls_qqqq"), 5e-11, 5e-11);
+    close(
+        "first step",
+        &[
+            first.estimate.energy,
+            first.estimate.variance,
+            first.estimate.alpha,
+        ],
+        &read("ls_out"),
+        5e-11,
+        5e-11,
+    );
+    let s = first.support;
+    let row = read("ls_support");
+    assert_eq!(s.status, SupportStatus::Pass);
+    assert_eq!(s.sample_count, row[0] as usize);
+    assert_eq!(s.block_count, row[1] as usize);
+    close(
+        "support",
+        &[
+            s.total_weight,
+            s.effective_sample_count,
+            s.m02.re,
+            s.m02.im,
+            s.m11.re,
+            s.m11.im,
+            s.delta2.re,
+            s.delta2.im,
+            s.relative_difference2,
+            s.standard_error2,
+            s.score2,
+        ],
+        &row[2..13],
+        5e-11,
+        5e-11,
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_fsz_replays_c_samples() {
+    with_runtime(0, |backend| {
+        for case in ["real_fixed", "real_free"] {
+            let root = fixture();
+            let path = root.join(format!("namelist_{case}.def"));
+            let dir = root.join(format!("expected_{case}"));
+            let (state, mut m) = corrected::prepare(backend, &path, "initial_real.dat", 64, 1)?;
+            upload_saved_samples(backend, &state, &samples(&dir, state.model.spin_free));
+            let ls = m.lanczos.as_mut().unwrap();
+            assert!(ls.tile > 13);
+            ls.tile = 13;
+            let before = raw_exec_counters();
+            with_raw_exec(backend, "fsz.replay", |exec| m.observe(exec, &state, 0)).unwrap();
+            corrected::resident_only(raw_exec_counters() - before);
+            check(m.result(backend, &state)?, &dir);
+        }
+        Ok(())
+    })
+    .unwrap();
+}

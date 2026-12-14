@@ -118,12 +118,15 @@ extern "C" __global__ void ls_guide_rows(double* out, double* weights, double* t
   }
 }
 
-// A normal operator contains one or two (destination, source, spin)
-// triples. Apply both changes before evaluating products at shared sites.
+// Normal triples store sites and a common spin. FSZ triples already
+// contain spin-site indices and have zero in the spin field. Apply both
+// changes before evaluating products at shared sites.
 __device__ int ls_occupation(const int* x, int ns, int site, int spin, const int* op) {
-  int n=x[site+spin*ns];
-  if (op) for (int a=0;a<3*op[6];a+=3)
-    if (op[a+2]==spin) n+=(op[a]==site)-(op[a+1]==site);
+  int rs=site+spin*ns, n=x[rs];
+  if (op) for (int a=0;a<3*op[6];a+=3) {
+    int offset=op[a+2]*ns;
+    n+=(op[a]+offset==rs)-(op[a+1]+offset==rs);
+  }
   return n;
 }
 
@@ -167,7 +170,9 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
     const int* hop=ops+7*(size_t)a;
     int to=hop[0], from=hop[1], other=(1-hop[2])*ns;
     double moved=d;
-    if (hop[6]==2 || (to!=from && nd!=intra)) {
+    // The onsite shortcut assumes a shared spin and bare site indices.
+    // An FSZ down-spin endpoint (including a local flip) needs both spins.
+    if (hop[6]==2 || (to!=from && (nd!=intra || to>=ns || from>=ns))) {
       moved=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,hop);
     } else if (to!=from) {
       // Keep the original onsite-only update for the Hubbard benchmark.

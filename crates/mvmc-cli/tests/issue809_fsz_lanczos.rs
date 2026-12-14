@@ -63,3 +63,8 @@ fn fsz_lanczos_real_fixed_sz_matches_c() {
 fn fsz_lanczos_complex_spin_changing_transfer_matches_c() {
     check("complex", "free");
 }
+
+#[test]
+fn fsz_lanczos_real_spin_changing_transfer_matches_c() {
+    check("real", "free");
+}

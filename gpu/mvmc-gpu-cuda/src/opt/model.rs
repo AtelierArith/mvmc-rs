@@ -174,7 +174,8 @@ pub(super) fn encode_operator(fsz: bool, ns: usize, op: [i64; 9]) -> Result<[i32
 }
 
 // The energy table starts with expanded density products. The remaining
-// ordinary first-step actions use one or two spin-conserving pairs.
+// ordinary first-step actions use one or two spin-conserving pairs
+// or a single FSZ Transfer with explicit source and destination spins.
 pub(super) fn lanczos_actions(data: &ExpertModeData) -> usize {
     data.transfer_terms.len()
         + data.pair_hop_terms.len()
@@ -908,7 +909,6 @@ impl Model {
                 || m.lanczos_guide_eps < 0.
                 || !matches!(m.lanczos_support_mode, 0 | 1)
                 || complex
-                || fsz
                 || nrbm != 0
                 || !backflow.is_empty()
                 || data.independent_lanczos()
@@ -916,7 +916,7 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal orbitals, spin-conserving one- or two-pair interactions, paths 0–2 or 4–6, no RBM or BackFlow".into());
+                return Err("resident GPU Lanczos requires first-step real orbitals without RBM or BackFlow. Normal orbitals support modes 1 and 2. General orbitals require mode 1, path 0, diagonal and Transfer terms.".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())
