@@ -416,13 +416,13 @@ fn check_physcal(projected: bool) {
     let work = std::env::temp_dir().join(format!("gc-physcal-{}", std::process::id()));
     fs::create_dir(&work).unwrap();
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let replay = GeneralGcSampling::CReplay;
-    let resident = GeneralGcSampling::Xorwow { walkers: 8 };
+    let replay = GcSampling::CReplay;
+    let resident = GcSampling::Xorwow { walkers: 8 };
     for (i, sampling) in [replay, replay, resident, resident].into_iter().enumerate() {
         let out = work.join(i.to_string());
         let before = raw_exec_counters();
         let start = Instant::now();
-        run_general_gc_physcal(
+        run_gc_physcal(
             &mut backend,
             &root.join("namelist.def"),
             &model_path(false).join("initial.def"),
