@@ -21,6 +21,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("sampling.cu"),
     "\n",
+    include_str!("sr.cu"),
+    "\n",
     include_str!("physcal.cu"),
 );
 const KERNELS: &[&str] = &["gc_start", "gc_check", "gc_measure", "gc_means", "gc_step"];
@@ -47,14 +49,54 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn initialize(
+        &self,
+        data: &mut ExpertModeData,
+        initial: &Path,
+    ) -> std::result::Result<(VmcOptimizationState, Sfmt19937Rng), String> {
+        use mvmc_expert_parsers::utils::{
+            parameter_init::init_parameter, qp_weight::init_qp_weight,
+        };
+        let mut rng = Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+        init_parameter(data, &mut rng)?;
+        if !mvmc_core::initial_params::read_initial_def(data, initial).map_err(|e| e.to_string())? {
+            return Err("GC requires valid initial parameters".into());
+        }
+        init_qp_weight(data);
+        let mut state = VmcOptimizationState::zeros(
+            self.sites,
+            self.initial / 2,
+            0,
+            0,
+            data.modpara.nmp_trans.unsigned_abs() as usize * data.modpara.nsp_gauss_leg as usize,
+            0,
+            true,
+            data.i_flg_orbital_general != 0,
+        );
+        if data.i_flg_orbital_general == 0 {
+            mvmc_core::slater_update::update_slater_elm(data, &mut state);
+        } else {
+            mvmc_core::slater_update::update_slater_elm_fsz(data, &mut state);
+        }
+        Ok((state, rng))
+    }
     pub(super) fn new(
         data: &ExpertModeData,
         sampling: GcSampling,
     ) -> std::result::Result<Self, String> {
         mvmc_core::validation::validate_phys_cal(data)?;
+        if data.modpara.vmc_calc_mode != 1 {
+            return Err("CUDA GC PhysCal requires NVMCCalMode=1".into());
+        }
+        Self::sampling(data, sampling)
+    }
+
+    pub(super) fn sampling(
+        data: &ExpertModeData,
+        sampling: GcSampling,
+    ) -> std::result::Result<Self, String> {
         let p = &data.modpara;
         if !p.grand_canonical
-            || p.vmc_calc_mode != 1
             || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.lanczos_mode != 0
             || p.reweight != 0
@@ -262,6 +304,18 @@ impl Plan {
         data: &ExpertModeData,
         slater: &SlaterElmFlat<Complex64>,
         replay: Option<&mut Sfmt19937Rng>,
+        on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
+    ) -> Result<Vec<f64>> {
+        self.run_inner(exec, data, slater, replay, None, on_save)
+    }
+
+    pub(super) fn run_inner(
+        &self,
+        exec: &RawExec<'_, '_>,
+        data: &ExpertModeData,
+        slater: &SlaterElmFlat<Complex64>,
+        replay: Option<&mut Sfmt19937Rng>,
+        sr: Option<&super::sr::Dense>,
         mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
     ) -> Result<Vec<f64>> {
         let count = self.walkers;
@@ -403,6 +457,19 @@ impl Plan {
             if sweep < self.warm {
                 continue;
             }
+            let sr_args = if let Some(sr) = sr {
+                sr.args(exec, (sweep - self.warm) * count)?
+            } else {
+                [
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::I(0),
+                    Arg::I(0),
+                    Arg::I(0),
+                ]
+            };
             // SAFETY: one block per walker, pair products stay within the
             // full spin-orbital capacity, and the proposal scratch is now free for reuse.
             unsafe {
@@ -434,6 +501,13 @@ impl Plan {
                         Arg::I(self.nop as i32),
                         ptr(&sums)?,
                         ptr(&error)?,
+                        sr_args[0],
+                        sr_args[1],
+                        sr_args[2],
+                        sr_args[3],
+                        sr_args[4],
+                        sr_args[5],
+                        sr_args[6],
                     ],
                 )?;
             }
@@ -461,6 +535,9 @@ impl Plan {
             exec.download(&mut values, exec.ptr(&result)?)?;
         }
         let status = values.pop().unwrap() as i32;
+        if status & 8 != 0 {
+            return Err(invalid("GC SR produced a nonfinite log derivative"));
+        }
         if status & 2 != 0 {
             return Err(invalid("GC random tape exhausted during bounded draws"));
         }
@@ -474,7 +551,7 @@ impl Plan {
     }
 }
 
-fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer> {
+pub(super) fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer> {
     let buffer = exec.alloc_bytes(std::mem::size_of_val(values))?;
     if !values.is_empty() {
         // SAFETY: exact-size destination and initialized scalar or array inputs.
@@ -496,33 +573,10 @@ pub fn run_gc_physcal(
     output: &Path,
     sampling: GcSampling,
 ) -> std::result::Result<(), String> {
-    use mvmc_expert_parsers::utils::{parameter_init::init_parameter, qp_weight::init_qp_weight};
     let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(namelist, false)
         .map_err(|e| e.to_string())?;
     let plan = Plan::new(&data, sampling)?;
-    let mut rng = Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
-    init_parameter(&mut data, &mut rng)?;
-    if !mvmc_core::initial_params::read_initial_def(&mut data, initial)
-        .map_err(|e| e.to_string())?
-    {
-        return Err("GC PhysCal requires valid initial parameters".into());
-    }
-    init_qp_weight(&mut data);
-    let mut state = VmcOptimizationState::zeros(
-        plan.sites,
-        plan.initial / 2,
-        0,
-        0,
-        data.modpara.nmp_trans.unsigned_abs() as usize * data.modpara.nsp_gauss_leg as usize,
-        0,
-        true,
-        data.i_flg_orbital_general != 0,
-    );
-    if data.i_flg_orbital_general == 0 {
-        mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
-    } else {
-        mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
-    }
+    let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
     let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
     let v = with_kernel_exec(backend, "gc.physcal", |exec| {
         plan.run(

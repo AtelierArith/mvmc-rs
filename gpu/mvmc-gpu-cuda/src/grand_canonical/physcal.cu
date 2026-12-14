@@ -33,7 +33,8 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const rcx* slater, const int* terms, const double* parameters, int* difference,
     rcx* scratch, int orbitals, int nterms, int nproj, int spin_offset,
     const rcx* weights, int planes, int empty_zero, int spin, int triplet, const int* ops, const rcx* coefficients,
-    int nh, int nop, double* sums, int* error) {
+    int nh, int nop, double* sums, int* error,
+    const int* index, const double* scale, double* D, double* E, int dim, int samples, int first) {
   const size_t w = blockIdx.x;
   const bool lead = threadIdx.x == 0;
   const size_t stride = 1 + 2 * (size_t)orbitals;
@@ -59,6 +60,8 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
   __syncthreads();
   const rcx ip = gc_ip(sorted, occ, n, slater, orbitals, A, weights, planes, empty_zero, spin, triplet);
   if (lead && (!rc_finite(ip) || rc_zero(ip))) atomicOr(error, 1);
+  if (D) gc_derivatives(sorted, occ, n, slater, terms, nterms, nproj, spin_offset,
+      orbitals, A, ip, weights, planes, index, scale, D, dim, samples, first + w, error);
   __shared__ int sign, changed, count;
   rcx energy = rc(0., 0.);
   for (int k = 0; k < nop; ++k) {
@@ -103,6 +106,9 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
   }
   if (lead) {
     out[0] += energy.re;
+    // C calculateOO_Store accumulates e O, so Re(e O) uses -Im(e)
+    // against the imaginary derivative rows, just as in opt/complex.cu.
+    if (E) { E[first + w] = energy.re; E[samples + first + w] = -energy.im; }
     out[1] += energy.im;
     out[2] += energy.re * energy.re + energy.im * energy.im;
   }
