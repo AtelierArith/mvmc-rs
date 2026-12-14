@@ -69,12 +69,7 @@ impl FszLanczos {
                 "FSZ Lanczos state or contract failure on another MPI rank".into()
             }));
         }
-        if checked <= 0 {
-            return Err("FSZ Lanczos checked zero samples.".into());
-        }
-        if rejected > checked / 100 {
-            return Err(format!("FSZ Lanczos rejected {rejected}/{checked} samples (>1%); biased output will not be written."));
-        }
+        crate::lanczos::validate_fsz_lanczos_counts(checked, rejected)?;
         if rejected > 0 && reducer.is_output_root() {
             eprintln!("warning: FSZ Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
         }

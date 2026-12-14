@@ -280,7 +280,7 @@ fn lanczos_guide_replays_every_move_through_projected_nodes() {
             // and a logarithm. Include the projection only in the saved log.
             close("guide rebuild", &initial.logip, &logs, 2e-13, 2e-13);
             with_raw_exec(backend, "guide.rows", |exec| m.observe(exec, &state, 0)).unwrap();
-            let guide = m.lanczos.as_ref().unwrap().guide.as_ref().unwrap();
+            let guide = m.lanczos.as_ref().unwrap().weighted.as_ref().unwrap();
             let weights = with_raw_exec(backend, "guide.weights", |exec| {
                 download::<f64>(exec, &guide.weights, 16)
             })

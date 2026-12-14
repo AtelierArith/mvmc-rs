@@ -3,7 +3,7 @@
 use super::*;
 use mvmc_core::lanczos::{lanczos_energy, support::*, LanczosEnergy};
 
-pub(super) const GUIDE_OUTPUT: usize = 8 + 3 + SUPPORT_MAX_BLOCKS;
+pub(super) const WEIGHTED_OUTPUT: usize = 8 + 3 + SUPPORT_MAX_BLOCKS;
 pub(super) const OUTPUT: usize = 16 + 2 * SUPPORT_MAX_BLOCKS;
 
 #[derive(Debug)]
@@ -107,14 +107,14 @@ fn solve(
     })
 }
 
-pub(super) struct Guide {
+pub(super) struct WeightedRows {
     pub(super) weights: DeviceBuffer,
     pub(super) total: DeviceBuffer,
-    saved: DeviceBuffer,
+    saved: Option<DeviceBuffer>,
     rows: DeviceBuffer,
 }
 
-impl Guide {
+impl WeightedRows {
     pub(super) fn save(
         &self,
         exec: &RawExec<'_, '_>,
@@ -124,7 +124,7 @@ impl Guide {
         // SAFETY: distinct walker-sized FP64 buffers live until stream completion.
         unsafe {
             exec.copy_device(
-                exec.ptr(&self.saved)?,
+                exec.ptr(self.saved.as_ref().expect("guide buffer"))?,
                 exec.ptr(&sampler.logip)?,
                 8 * sampler.geom.walkers,
             )
@@ -142,7 +142,7 @@ impl Guide {
         let s = &state.resident.sampler;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         // SAFETY: walker vectors and plane tables match s.geom. The final
-        // GUIDE_OUTPUT doubles of means hold diagnostics and support metadata.
+        // WEIGHTED_OUTPUT doubles of means hold diagnostics and support metadata.
         unsafe {
             exec.launch(
                 module.function("ls_guide_weights")?,
@@ -155,7 +155,7 @@ impl Guide {
                             + ((measurement.lanczos_offset + OUTPUT) * 8) as u64,
                     ),
                     p(&self.weights)?,
-                    p(&self.saved)?,
+                    p(self.saved.as_ref().expect("guide buffer"))?,
                     p(&state.buffers.logs)?,
                     p(&state.buffers.overlaps)?,
                     p(&s.pf)?,
@@ -178,7 +178,9 @@ pub(super) struct Device {
     corrected: Option<corrected::Device>,
     pub(super) powers: DeviceBuffer,
     pub(super) tile: usize,
-    pub(super) guide: Option<Guide>,
+    pub(super) weighted: Option<WeightedRows>,
+    #[cfg(test)]
+    pub(super) inject_fsz_nonfinite: Option<usize>,
 }
 
 impl Device {
@@ -204,11 +206,13 @@ impl Device {
             values: exec.alloc_f64(w * tile)?,
             powers: exec.alloc_f64(w * 2)?,
             tile,
-            guide: if state.resident.guide_scale > 0. {
-                Some(Guide {
+            #[cfg(test)]
+            inject_fsz_nonfinite: None,
+            weighted: if state.model.fsz || state.resident.guide_scale > 0. {
+                Some(WeightedRows {
                     weights: exec.alloc_f64(w)?,
                     total: exec.alloc_f64(1)?,
-                    saved: exec.alloc_f64(w)?,
+                    saved: (!state.model.fsz).then(|| exec.alloc_f64(w)).transpose()?,
                     rows: exec.alloc_f64(3 * w * state.steps)?,
                 })
             } else {
@@ -307,9 +311,47 @@ impl Device {
             }
             let out =
                 Arg::P(exec.ptr(&measurement.means)? + (measurement.lanczos_offset * 8) as u64);
-            let weights = if let Some(g) = &self.guide {
+            let weights = if let Some(g) = &self.weighted {
+                if state.model.fsz {
+                    let s = &state.resident.sampler;
+                    // All energy and product evaluations on this stream have
+                    // finished using the per-plane rebuild scratch. The first
+                    // nd rows are densities, followed by nt FSZ transfers.
+                    exec.launch(
+                        operators.function("opt_fsz_lanczos_candidates")?,
+                        (w as u32, 1, 1),
+                        256,
+                        state.dense_shared(),
+                        &[
+                            p(&g.weights)?,
+                            Arg::P(exec.ptr(&measurement.ops)? + (nd * 7 * 4) as u64),
+                            p(&s.ele)?,
+                            p(&state.buffers.lookup)?,
+                            p(&state.resident.valid)?,
+                            p(&s.slater)?,
+                            p(&s.inv)?,
+                            p(&s.pf)?,
+                            p(&s.weights)?,
+                            p(&state.buffers.overlaps)?,
+                            p(&s.planes)?,
+                            p(&s.pfinv_pf)?,
+                            p(&s.pfinv_st)?,
+                            p(&s.pfinv_w)?,
+                            p(&s.pfinv_out)?,
+                            i(state.model.ns),
+                            i(s.geom.n),
+                            i(state.model.nq),
+                            i(nt),
+                            p(&state.resident.error)?,
+                        ],
+                    )?;
+                }
+                #[cfg(test)]
+                let inject = self.inject_fsz_nonfinite.map_or(-1, |v| v as i32);
+                #[cfg(not(test))]
+                let inject = -1;
                 exec.launch(
-                    module.function("ls_guide_rows")?,
+                    module.function("ls_weighted_rows")?,
                     (1, 1, 1),
                     1,
                     0,
@@ -323,6 +365,8 @@ impl Device {
                         i(window),
                         i(state.steps),
                         p(&state.resident.error)?,
+                        Arg::I(state.model.fsz.into()),
+                        Arg::I(inject),
                     ],
                 )?;
                 p(&g.weights)?

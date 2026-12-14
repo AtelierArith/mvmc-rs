@@ -2,7 +2,7 @@
 use super::*;
 use crate::opt::{physcal::projected_tests::upload_saved_samples, tests::close};
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fsz_lanczos_809")
 }
 
@@ -38,7 +38,7 @@ fn lanczos_fsz_accepts_only_path_zero_and_mode_one() {
     }
 }
 
-fn samples(dir: &Path, spin_free: bool) -> Vec<i32> {
+pub(super) fn samples(dir: &Path, spin_free: bool, count: usize) -> Vec<i32> {
     let saved = fs::read_to_string(dir.join("state.txt")).unwrap();
     let read = |prefix: &str| -> Vec<i32> {
         saved
@@ -51,7 +51,7 @@ fn samples(dir: &Path, spin_free: bool) -> Vec<i32> {
     };
     let sites = read("ele_idx ");
     let spins = read("ele_spn ");
-    assert_eq!((sites.len(), spins.len()), (256, 256));
+    assert_eq!((sites.len(), spins.len()), (4 * count, 4 * count));
     assert_eq!(
         spins
             .as_chunks::<4>()
@@ -63,7 +63,7 @@ fn samples(dir: &Path, spin_free: bool) -> Vec<i32> {
     // Keep C's electron label order, even after a spin flip.
     let ele: Vec<_> = sites.iter().zip(spins).map(|(r, s)| r + 4 * s).collect();
     let cfg = read("ele_cfg ");
-    assert_eq!(cfg.len(), 512);
+    assert_eq!(cfg.len(), 8 * count);
     for (walker, inverse) in ele.as_chunks::<4>().0.iter().zip(cfg.as_chunks::<8>().0) {
         for (label, &rs) in walker.iter().enumerate() {
             assert_eq!(inverse[rs as usize], label as i32);
@@ -72,7 +72,7 @@ fn samples(dir: &Path, spin_free: bool) -> Vec<i32> {
     ele
 }
 
-fn check(result: PhysCalResult, dir: &Path) {
+pub(super) fn check(result: PhysCalResult, dir: &Path) {
     let read = |name: &str| -> Vec<f64> {
         fs::read_to_string(dir.join(format!("zvo_{name}_001.dat")))
             .unwrap()
@@ -159,7 +159,7 @@ fn lanczos_fsz_replays_c_samples() {
             let path = root.join(format!("namelist_{case}.def"));
             let dir = root.join(format!("expected_{case}"));
             let (state, mut m) = corrected::prepare(backend, &path, "initial_real.dat", 64, 1)?;
-            upload_saved_samples(backend, &state, &samples(&dir, state.model.spin_free));
+            upload_saved_samples(backend, &state, &samples(&dir, state.model.spin_free, 64));
             let ls = m.lanczos.as_mut().unwrap();
             assert!(ls.tile > 13);
             ls.tile = 13;
