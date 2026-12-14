@@ -484,3 +484,79 @@ fn stabilized_variable_sampling_matches_c() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_independent_operators_match_c() {
+    use std::{fs, path::Path};
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let input = fixtures.join("lanczos2_809/real");
+    let oracle = fixtures.join("stabilized_809");
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (kind, operator) in [("LsTrans", "trans.def"), ("LsInterAll", "interall.def")] {
+        let dir =
+            std::env::temp_dir().join(format!("cuda-independent-{kind}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for entry in fs::read_dir(&input).unwrap() {
+            let from = entry.unwrap();
+            if from.path().is_file() {
+                fs::copy(from.path(), dir.join(from.file_name())).unwrap();
+            }
+        }
+        fs::copy(oracle.join("interall.def"), dir.join("interall.def")).unwrap();
+        let params = dir.join("modpara.def");
+        let controls = fs::read_to_string(&params).unwrap().replace(
+            "NLanczosStep    2",
+            "NLanczosStep 1\nNLanczosEstimatorMode 1",
+        );
+        fs::write(params, controls).unwrap();
+        let list = dir.join("namelist.def");
+        let physical = fs::read_to_string(&list)
+            .unwrap()
+            .replace("CoulombIntra  coulombintra.def", "InterAll interall.def");
+        fs::write(&list, format!("{physical}{kind} {operator}\n")).unwrap();
+        let model = FourSiteLanczos::from_namelist(list, dir.join("zqp_opt.dat")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let expected: Vec<f64> = fs::read_to_string(oracle.join(format!("{kind}.dat")))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let before = raw_exec_counters();
+            let report = model.run(&mut engine).unwrap();
+            let traffic = raw_exec_counters() - before;
+            eprintln!("{kind} {:?} {traffic:?}", start.elapsed());
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (2, 2, 4)
+            );
+            let s = report.statistics;
+            let values = [
+                s.energy.re,
+                s.energy_se,
+                s.variance.re,
+                s.variance_se,
+                s.energy.im,
+                s.variance.im,
+                report.tau_int,
+                report.effective_samples,
+                report.fit.rank as f64,
+                report.fit.condition,
+                report.fit.residual,
+            ];
+            check_numeric(kind, &values, &expected[..11]);
+            assert!(report.fit.residual < 1e-12);
+            assert_eq!(report.fit.rank, expected[8] as usize);
+            assert_eq!(report.streamed_row_terms, Some(expected[11] as u64));
+        }
+    }
+}

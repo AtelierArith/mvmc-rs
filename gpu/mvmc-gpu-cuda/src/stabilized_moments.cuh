@@ -25,11 +25,11 @@ struct KrylovPilot {
   }
 };
 
-__device__ double krylov_guide(const KrylovValue* x, int d, const double* scale) {
+__device__ double krylov_guide(const KrylovValue* x, int d, const double* scale, bool independent = false) {
   // A null scale denotes the pilot. The small prefactor on Psi applies
   // only in that phase. The floor stays positive even at a common node.
   const double eps = 1.0 / (1ULL << 40);
-  double g = log(scale ? eps * (d + 1) : eps);
+  double g = log(scale && !independent ? eps * (d + 1) : eps);
   for (int k = 0; k <= d; ++k) {
     if (rc_zero(x[k].phase)) continue;
     double t = scale ? 2 * (x[k].log_abs + scale[k])
@@ -43,14 +43,15 @@ __device__ double krylov_guide(const KrylovValue* x, int d, const double* scale)
 // An unweighted outer product can overflow even for bounded moments.
 // The basis is (Psi ... H^(d-1) Psi), and H shifts its index by one.
 __device__ rcx krylov_moment(const KrylovValue* x, const double* scale,
-                             double guide, int i, int j, int kind) {
-  const int a = i + (kind == 2);
-  const int b = j + (kind != 0);
+                             double guide, int i, int j, int kind, int shift) {
+  const int a = i + shift * (kind == 2);
+  const int b = j + shift * (kind != 0);
   if (rc_zero(x[a].phase) || rc_zero(x[b].phase)) return rc(0, 0);
   double adjust = 0;
-  if (kind == 1) adjust = scale[j] - scale[j+1];
-  if (kind == 2) adjust = scale[i] - scale[i+1] + scale[j] - scale[j+1];
-  double z = (x[a].log_abs + scale[a]) + (x[b].log_abs + scale[b]) + adjust - guide;
+  if (shift == 1 && kind == 1) adjust = scale[j] - scale[j+1];
+  if (shift == 1 && kind == 2) adjust = scale[i] - scale[i+1] + scale[j] - scale[j+1];
+  double z = shift == 2 ? x[a].log_abs + x[b].log_abs - guide
+      : (x[a].log_abs + scale[a]) + (x[b].log_abs + scale[b]) + adjust - guide;
   return rc_mul(rc_scale(rc_conj(x[a].phase), exp(z)), x[b].phase);
 }
 

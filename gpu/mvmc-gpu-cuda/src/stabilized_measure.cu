@@ -2,7 +2,7 @@
 // sums for the shared CPU tenferro fit.
 extern "C" __global__ void measure_stabilized(
     int d, int count, int warm, int interval, int width, double* series,
-    unsigned long long seed, const KrylovValue* table, unsigned long long* trace, double* scales, rcx* blocks) {
+    unsigned long long seed, const KrylovValue* table, unsigned long long* trace, double* scales, rcx* blocks, const double* rows) {
   using Word = StabilizedRng::Word;
   const StabilizedSector sector{4, 2, false};
   const int tid = threadIdx.x;
@@ -11,12 +11,14 @@ extern "C" __global__ void measure_stabilized(
   __shared__ double guide[256];
   int* samples = reinterpret_cast<int*>(series);
   int occ[8], trial[8];
-  StabilizedRng chain(seed, 0, 0x504c434f45464631ULL);
-  if (balanced) guide[tid] = krylov_guide(x, d, nullptr);
+  StabilizedRng chain(seed, 0, rows ? 0x494e44434f454631ULL : 0x504c434f45464631ULL);
+  if (!rows && balanced) guide[tid] = krylov_guide(x, d, nullptr);
   __syncthreads();
   if (tid == 0) {
-    StabilizedRng bootstrap(seed, 0, 0x504c424f4f545354ULL);
+    StabilizedRng bootstrap(seed, 0, rows ? 0x494e44424f4f5431ULL : 0x504c424f4f545354ULL);
     sector.initial(bootstrap, occ);
+  }
+  if (!rows && tid == 0) {
     KrylovPilot pilot[4] = {};
     const int pilot_warm = warm < 256 ? warm : 256;
     const int pilot_size = count < 256 ? count : 256;
@@ -30,7 +32,7 @@ extern "C" __global__ void measure_stabilized(
     for (int k = 0; k < 4; ++k) scales[k] = pilot[k].scale(pilot_size);
   }
   __syncthreads();
-  if (balanced) guide[tid] = krylov_guide(x, d, scales);
+  if (balanced) guide[tid] = krylov_guide(x, rows ? 1 : d, scales, rows != nullptr);
   __syncthreads();
   if (tid == 0) {
     for (int step = 0; step < warm + count * interval; ++step) {
@@ -44,6 +46,9 @@ extern "C" __global__ void measure_stabilized(
           *trace++ = chain.draws;
         }
         samples[(step - warm) / interval] = key;
+        // Independent order one needs two zero log scales. The fourth
+        // slot holds the count of H terms streamed over the two columns.
+        if (rows) scales[3] += 2 * (rows[key+1] - rows[key]);
       }
     }
   }
@@ -56,7 +61,7 @@ extern "C" __global__ void measure_stabilized(
     rcx part = rc(0, 0);
     for (int k = 0; k < width; ++k) {
       int key = samples[width * block + k];
-      part = rc_add(part, krylov_moment(table + 4*key, scales, guide[key], i, j, kind));
+      part = rc_add(part, krylov_moment(table + 4*key, scales, guide[key], i, j, kind, rows ? 2 : 1));
     }
     blocks[idx] = part;
   }
@@ -67,7 +72,7 @@ extern "C" __global__ void measure_stabilized(
 extern "C" __global__ void final_stabilized(
     int d, int count, int warm, int interval, int width, double* series,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
-    double* result, const rcx* coeff) {
+    double* result, const rcx* coeff, int independent) {
   using Word = StabilizedRng::Word;
   const StabilizedSector sector{4, 2, false};
   const int tid = threadIdx.x;
@@ -79,14 +84,14 @@ extern "C" __global__ void final_stabilized(
   if (__popc(tid & 15) == 2 && __popc(tid >> 4) == 2) {
     const KrylovValue* x = table + 4 * tid;
     KrylovValue p = krylov_combine(x, coeff, scales, d);
-    KrylovValue h = krylov_combine(x + 1, coeff, scales, d);
+    KrylovValue h = krylov_combine(x + (independent ? 2 : 1), coeff, scales, d);
     density[tid] = 2 * p.log_abs;
     local[tid] = rc_zero(p.phase) ? rc(0, 0)
         : rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
   }
   __syncthreads();
   if (tid == 0) {
-    StabilizedRng rng(seed, 0, 0x504c46494e414c31ULL);
+    StabilizedRng rng(seed, 0, independent ? 0x494e4446494e4131ULL : 0x504c46494e414c31ULL);
     int occ[8], trial[8];
     for (int attempt = 0; attempt < 1024; ++attempt) {
       sector.initial(rng, occ);

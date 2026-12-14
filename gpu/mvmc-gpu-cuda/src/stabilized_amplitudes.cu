@@ -32,32 +32,37 @@ extern "C" __global__ void stabilized_base(const double* model, int nq, KrylovVa
   }
 }
 
-// Apply H in the sorted occupation basis. One block evaluates every
-// balanced key, so a block barrier separates consecutive powers.
+// Apply rows prepared by the shared canonical visitor. Store the basis
+// followed by its physical image for independent first-step operators.
+__device__ KrylovValue stabilized_row(const double* rows, int key,
+                                      const KrylovValue* table, int k, double diag) {
+  KrylovSum sum = {};
+  for (int j = int(rows[key]); j < int(rows[key+1]); ++j) {
+    const double* entry = rows + 257 + 3*j;
+    sum.add(table[4*int(entry[0])+k], rc(entry[1], entry[2]), 0);
+  }
+  sum.add(table[4*key+k], rc(diag, 0), 0);
+  return sum.value();
+}
+
 extern "C" __global__ void stabilized_powers(
-    const double* model, int nq, int nt, int d, KrylovValue* table) {
+    const double* model, int nq, int independent, int d, KrylovValue* table) {
   const int key = threadIdx.x;
   const bool active = __popc(key & 15) == 2 && __popc(key >> 4) == 2;
+  const double* rows = model + 8 + 130 * nq;
+  if (independent) {
+    const double* prime = rows + 257 + 3*int(rows[256]);
+    if (active) table[4*key+1] = stabilized_row(prime, key, table, 0, 0.);
+    __syncthreads();
+    if (active) for (int k = 0; k < 2; ++k)
+      table[4*key+2+k] = stabilized_row(rows, key, table, k, 0.);
+    return;
+  }
   double diag = 0;
   const int pairs = key & (key >> 4);
   for (int s = 0; s < 4; ++s) if (pairs & (1 << s)) diag += model[4+s];
   for (int k = 0; k < d; ++k) {
-    if (active) {
-      KrylovSum sum = {};
-      const double* t = model + 8 + 130 * nq;
-      for (int j = 0; j < nt; ++j, t += 4) {
-        // Apply the adjoint of c^+_a c_b to the bra. The two population
-        // counts also handle diagonal transfer terms (a == b).
-        const int a = 1 << int(t[0]), b = 1 << int(t[1]);
-        const int removed = key ^ a;
-        if (!(key & a) || (removed & b)) continue;
-        int parity = __popc(key & (a-1)) + __popc(removed & (b-1));
-        rcx weight = rc(t[2], t[3]);
-        sum.add(table[4*(removed | b)+k], (parity & 1) ? weight : rc_neg(weight), 0);
-      }
-      sum.add(table[4*key+k], rc(diag, 0), 0);
-      table[4*key+k+1] = sum.value();
-    }
+    if (active) table[4*key+k+1] = stabilized_row(rows, key, table, k, diag);
     __syncthreads();
   }
 }

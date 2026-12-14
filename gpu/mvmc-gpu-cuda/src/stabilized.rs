@@ -40,7 +40,7 @@ pub struct FourSiteLanczos {
     d: usize,
     seed: u64,
     nq: i32,
-    nt: i32,
+    independent: bool,
     packed: Vec<f64>,
 }
 
@@ -52,6 +52,7 @@ pub struct FourSiteReport {
     pub statistics: StabilizedStatistics,
     pub effective_samples: f64,
     pub tau_int: f64,
+    pub streamed_row_terms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -74,15 +75,16 @@ impl FourSiteLanczos {
     }
 
     pub(crate) fn prepare(mut data: ExpertModeData) -> Result<Self, String> {
+        let independent = data.independent_lanczos();
         let m = &data.modpara;
         if m.vmc_calc_mode != 1
             || m.lanczos_mode != 1
             || m.lanczos_estimator_mode != 1
             || !(1..=2).contains(&m.lanczos_step)
-            || data.independent_lanczos()
+            || (independent && m.lanczos_step != 1)
         {
             return Err(
-                "expected stabilized PhysCal order one or two with the physical Hamiltonian".into(),
+                "expected stabilized PhysCal order one or two, independent operators require order one".into(),
             );
         }
         if m.nsite != 4
@@ -127,22 +129,24 @@ impl FourSiteLanczos {
             || !data.hund_terms.is_empty()
             || !data.exchange_terms.is_empty()
             || !data.pair_hop_terms.is_empty()
-            || !data.inter_all_terms.is_empty()
+            || (independent && !data.coulomb_intra_terms.is_empty())
             || !data.n_body_inter_all.is_empty()
             || !data.anomalous_terms.is_empty()
             || data.update_weights.is_some()
         {
             return Err(
-                "requires Trans and CoulombIntra with optional Gutzwiller projection".into(),
+                "requires Trans and InterAll with optional Gutzwiller projection, CoulombIntra only for the physical basis".into(),
             );
         }
         let d = m.lanczos_step as usize + 1;
         let seed = ((m.rnd_seed as u32 as u64) << 32)
             ^ (m.n_data_idx_start.wrapping_add(1) as u32 as u64)
-            ^ 0x504c534c494d5631;
+            ^ if independent {
+                0x494e444c414e4331
+            } else {
+                0x504c534c494d5631
+            };
         let nq = m.nmp_trans as usize;
-        let nt = i32::try_from(data.transfer_terms.len()).map_err(|_| "too many transfer terms")?;
-
         // Fixed layout in stabilized_amplitudes.cu. Each pair of site arrays
         // is followed by the weighted Slater planes and ordered hopping list.
         let mut packed = vec![0.; 8];
@@ -193,17 +197,36 @@ impl FourSiteLanczos {
             }
             packed.extend([weight.re, weight.im]);
         }
-        for t in &data.transfer_terms {
-            if t.spin1 != t.spin2 || !(0..4).contains(&t.site1) || !(0..4).contains(&t.site2) {
-                return Err("requires spin-conserving four-site transfers".into());
+        // Use the CPU operator visitor for signs, Pauli zeros and ordering.
+        // For each matrix, 257 offsets index (key, real, imaginary) triples.
+        // The H' row follows H in the independent basis.
+        for prime in [false, true].into_iter().take(1 + usize::from(independent)) {
+            let start = packed.len();
+            packed.resize(start + 257, 0.);
+            let mut terms = 0usize;
+            for key in 0usize..256 {
+                if (key & 15).count_ones() == 2 && (key >> 4).count_ones() == 2 {
+                    let sites: Vec<_> = (0..8).filter(|i| key & (1 << i) != 0).collect();
+                    let mut invalid = false;
+                    terms += mvmc_core::lanczos::visit_canonical_row(
+                        &data,
+                        &sites,
+                        prime,
+                        |other, z| {
+                            let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
+                            invalid |= target >= 256 || (target & 15).count_ones() != 2;
+                            packed.extend([target as f64, z.re, z.im]);
+                        },
+                    );
+                    if invalid || terms > (i32::MAX / 3) as usize {
+                        return Err("operator row exceeds the four-site canonical sector or device index range".into());
+                    }
+                }
+                packed[start + key + 1] = terms as f64;
             }
-            let off = 4 * i64::from(t.spin1.as_code());
-            packed.extend([
-                (off + t.site1) as f64,
-                (off + t.site2) as f64,
-                t.value.re,
-                t.value.im,
-            ]);
+            if independent && !prime && terms as u128 * 2 * samples as u128 > (1u128 << 53) {
+                return Err("independent row term count exceeds exact double range".into());
+            }
         }
         if !packed.iter().all(|x| x.is_finite()) {
             return Err("nonfinite four-site input".into());
@@ -216,7 +239,7 @@ impl FourSiteLanczos {
             d,
             seed: seed.max(1),
             nq: nq as i32,
-            nt,
+            independent,
             packed,
         })
     }
@@ -271,7 +294,7 @@ impl FourSiteLanczos {
                         &[
                             Arg::P(exec.ptr(&model)?),
                             Arg::I(self.nq),
-                            Arg::I(self.nt),
+                            Arg::I(self.independent.into()),
                             Arg::I(self.d as i32),
                             Arg::P(exec.ptr(&powers)?),
                         ],
@@ -299,6 +322,11 @@ impl FourSiteLanczos {
                             ),
                             Arg::P(exec.ptr(&output)?),
                             Arg::P(exec.ptr(&blocks)?),
+                            Arg::P(if self.independent {
+                                exec.ptr(&model)? + (8 + 130 * self.nq as u64) * 8
+                            } else {
+                                0
+                            }),
                         ],
                     )?;
                     exec.download(&mut matrices, exec.ptr(&blocks)?)?;
@@ -338,6 +366,7 @@ impl FourSiteLanczos {
                         ),
                         Arg::P(exec.ptr(&output)?),
                         Arg::P(exec.ptr(&coeff)?),
+                        Arg::I(self.independent.into()),
                     ],
                 )?;
                 exec.download(&mut values, exec.ptr(&output)?)?;
@@ -370,6 +399,7 @@ impl FourSiteLanczos {
             fit,
             statistics,
             effective_samples,
+            streamed_row_terms: self.independent.then_some(values[3] as u64),
             tau_int: 0.5 * self.samples as f64 / effective_samples,
         })
     }
