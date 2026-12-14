@@ -356,7 +356,8 @@ struct ResidentMove {
 // C 1.5.0 makeCandidate_spin_hopping. The final destination draw after
 // nsite^2+1 failed attempts always rejects and consumes no Metropolis word.
 __device__ inline ResidentMove resident_projected_propose(const unsigned int* t,
-    const int* ele, const int* occ, int ne, int nsite, int words, int path) {
+    const int* ele, const int* occ, int ne, int nsite, int words, int path,
+    int fsz, int spin_free) {
   if (path == 6) {
     const int slot = (int)(t[0] % (unsigned)ne);
     const int from = ele[slot];
@@ -373,6 +374,34 @@ __device__ inline ResidentMove resident_projected_propose(const unsigned int* t,
     return ResidentMove{0, slot, 0, -1, from, 0, 0, 0, 0};
   }
   const int start = path == 5 ? 1 : 0;
+  if (fsz) {
+    const int slot = (int)(t[start] % (unsigned)(2 * ne));
+    const int from = ele[slot], spin = from / nsite;
+    if (path == 5 && !(t[0] >> 31)) {
+      // Draw directly among opposite-spin slots instead of C's unbounded
+      // rejection loop. Each occupied site has exactly one spin.
+      int count = 0;
+      for (int a = 0; a < 2 * ne; ++a) count += ele[a] / nsite != spin;
+      if (count) {
+        int rank = (int)(t[2] % (unsigned)count);
+        for (int a = 0; a < 2 * ne; ++a) {
+          if (ele[a] / nsite != spin && rank-- == 0)
+            return ResidentMove{1, slot, 1, a, from, ele[a] % nsite + spin * nsite,
+                                ele[a], from % nsite + (1 - spin) * nsite, 3};
+        }
+      }
+    } else {
+      const int stride = 1 + spin_free;
+      for (int word = start + 1; word < words - 1 - stride; word += stride) {
+        const int site = (int)(t[word] % (unsigned)nsite);
+        const int dest_spin = spin_free ? (int)(t[word + 1] >> 31) : spin;
+        if (!occ[site] && !occ[site + nsite])
+          return ResidentMove{1, slot, 0, -1, from, site + dest_spin * nsite,
+                              0, 0, word + stride};
+      }
+    }
+    return ResidentMove{0, slot, 0, -1, from, 0, 0, 0, 0};
+  }
   const int spin = (int)(t[start + 1] >> 31);
   const int slot = (int)(t[start] % (unsigned)ne) + spin * ne;
   const int from = ele[slot] + spin * nsite;
@@ -624,7 +653,8 @@ __device__ __forceinline__ void interval_hop_impl(
     const unsigned int* t = tape_w + (size_t)hop * tape_stride;
     if (tid == 0) {
       const ResidentMove m = projected
-          ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, projected_words, projected_path)
+          ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, projected_words, projected_path,
+                                       fsz, spin_free)
           : resident_propose(t, ele_w, occ_w, loc, n, ne, nsite, exchange_p,
                              flip_fraction, fsz, spin_free, weighted_moves);
       const int valid = m.valid, msa = m.msa, exchange = m.exchange, partner = m.partner;

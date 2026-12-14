@@ -1469,3 +1469,24 @@ fn mixed_singular_rebuild_publishes_valid_planes() {
         }
     }
 }
+
+#[test]
+fn resident_tape_budget_is_independent_of_long_warmup() {
+    for (walkers, sweeps, sites) in [
+        (4800, 5100, 64),
+        (48000, 1100, 64),
+        (48000, 1100, 16),
+        (32768, 3300, 4),
+    ] {
+        let hops = sweeps * sites;
+        assert!(walkers * hops * 5 > i32::MAX as usize);
+        let cap = tape_hops(walkers, hops, 5).unwrap();
+        assert_eq!(cap, tape_hops(walkers, hops * 2, 5).unwrap());
+        assert!(cap * walkers * 20 <= 64 * 1024 * 1024);
+        assert!((cap + 1) * walkers * 20 > 64 * 1024 * 1024);
+    }
+    assert_eq!(tape_hops(3, 0, 5).unwrap(), 0);
+    assert_eq!(tape_hops(3, 23, 5).unwrap(), 23);
+    assert_eq!(tape_hops(4_000_000, 2, 5).unwrap(), 1);
+    assert!(tape_hops(usize::MAX, 1, 5).is_err());
+}

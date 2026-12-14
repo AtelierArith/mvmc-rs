@@ -12,6 +12,9 @@ Options: --walkers N --steps N --seed S --device N --warmup N --interval N
 Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;
 warmup = NVMCWarmUp * NVMCInterval * Nsite, interval = NVMCInterval * Nsite.
+Canonical warmup and interval each allow up to 2147483647 proposals per walker.
+Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
+(or one ensemble hop if larger). Projected packets have variable widths.
 Canonical output: zqp_opt.dat, zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
 GC writes the C history, GC moments and averaged restart. Use --gc-c-replay
 for a single SFMT reference chain. GC intervals are whole multiples of
@@ -75,10 +78,10 @@ impl Command {
         let length = |x: i64| usize::try_from(x).map_err(|_| "negative run length".to_string());
         let interval = length(m.nvmc_interval)?
             .checked_mul(length(m.nsite)?)
-            .ok_or("interval overflow")?;
+            .ok_or_else(|| format!("NVMCInterval × Nsite exceeds {}", usize::MAX))?;
         let warmup = length(m.nvmc_warmup)?
             .checked_mul(interval)
-            .ok_or("warmup overflow")?;
+            .ok_or_else(|| format!("NVMCWarmUp × NVMCInterval × Nsite exceeds {}", usize::MAX))?;
         let mut config = OptConfig {
             nsteps: length(m.nsr_opt_itr_step)?,
             walkers: Some(if replay { 1 } else { length(m.nvmc_sample)? }),
