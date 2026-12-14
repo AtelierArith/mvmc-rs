@@ -1,11 +1,13 @@
 // The host validates 2 <= ns <= canonical_side / 2. Each warp handles a single Fock key.
 extern "C" __global__ void stabilized_base(
-    const double* model, int nq, int ns, int stride, const double* masks, KrylovValue* table) {
+    const double* model, int nq, int ns, int stride, int spin, const double* masks, KrylovValue* table) {
   const int key = blockIdx.x;
   if (threadIdx.x < 4) table[4*key + threadIdx.x] = {rc(0, 0), log(0.)};
   __syncthreads();
-  const unsigned bits = unsigned(masks[key % stride]) | (unsigned(masks[key / stride]) << ns);
-  const int tid = threadIdx.x, side = 2*ns, keys = stride * stride;
+  const unsigned up = unsigned(masks[key % stride]);
+  const unsigned down = spin ? ((1u << ns)-1) ^ up : unsigned(masks[key / stride]);
+  const unsigned bits = up | (down << ns);
+  const int tid = threadIdx.x, side = 2*ns, keys = spin ? stride : stride * stride;
   int sites[canonical_side], n = 0;
   for (int s = 0; s < side; ++s) if (bits & (1u << s)) sites[n++] = s;
   __shared__ rcx A[canonical_side*canonical_side], tau[canonical_side], u[canonical_side];
