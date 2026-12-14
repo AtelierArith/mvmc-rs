@@ -400,7 +400,7 @@ fn general_gc_resident_endpoint_window() {
 }
 
 #[path = "../../../../tests/support/numerical_comparison.rs"]
-mod numerical_comparison;
+pub(super) mod numerical_comparison;
 
 #[test]
 #[ignore = "requires CUDA; C v1.5.0 GC PhysCal and resident XORWOW repeatability"]

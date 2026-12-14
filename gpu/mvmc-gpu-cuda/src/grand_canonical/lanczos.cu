@@ -180,7 +180,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, const KrylovValue*
     bad |= !rc_finite(v.phase) || (!rc_zero(v.phase) && !isfinite(v.log_abs));
   }
   if (__syncthreads_or(bad)) {
-    if (!tid) blocks[0] = rc(log(0.),0.);
+    if (tid < 12 * (count / width)) blocks[tid] = rc(log(0.),0.);
     return;
   }
   guides[tid] = krylov_guide(table + 3*tid, 2, nullptr);
@@ -213,7 +213,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, const KrylovValue*
   }
   __syncthreads();
   if (key < 0) {
-    if (!tid) blocks[0] = rc(log(0.),0.);
+    if (tid < 12 * (count / width)) blocks[tid] = rc(log(0.),0.);
     return;
   }
   guides[tid] = krylov_guide(table + 3*tid, 2, output);
