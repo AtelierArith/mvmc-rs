@@ -1,4 +1,4 @@
-//! Bounded canonical Power-Lanczos driver for the balanced two- to eight-site sectors.
+//! Bounded canonical Power-Lanczos driver for the balanced two- to ten-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
 use std::path::Path;
@@ -8,7 +8,18 @@ use mvmc_core::{ExpertModeData, VmcOptimizationState};
 use tenferro_ext::raw_exec::{with_raw_exec, Arg};
 use tenferro_gpu::cuda::CudaEngine;
 
+// Keep the device scratch arrays and the host allocation limit in sync.
+macro_rules! max_sites {
+    () => {
+        10
+    };
+}
+const MAX_SITES: i64 = max_sites!();
+
 const SOURCE: &str = concat!(
+    "constexpr int canonical_side = 2 * ",
+    max_sites!(),
+    ";\n",
     include_str!("pfaffian_panel.cuh"),
     "\n",
     include_str!("resident_complex.cuh"),
@@ -151,7 +162,7 @@ impl CanonicalLanczos {
             );
         }
         let spin = m.nex_update_path == 2;
-        if !(2..=8).contains(&m.nsite)
+        if !(2..=MAX_SITES).contains(&m.nsite)
             || !(1..m.nsite).contains(&m.nelec)
             || !matches!(m.nex_update_path, 0..=2)
             || (spin && (m.nlocspin != m.nsite || 2 * m.nelec != m.nsite))
@@ -163,7 +174,7 @@ impl CanonicalLanczos {
             || m.nmp_trans == 0
             || !data.opt_trans.is_empty()
         {
-            return Err("requires 2..8 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
+            return Err("requires 2..10 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
         let ns = m.nsite as usize;
         let ne = m.nelec as usize;
@@ -353,7 +364,7 @@ impl CanonicalLanczos {
                 let output = exec.alloc_f64(FINAL_LEN)?;
                 let blocks = exec.alloc_f64(2 * matrices.len())?;
                 let coeff = exec.alloc_f64(2 * self.d)?;
-                // SAFETY: one warp per occupation key, then one lane per key.
+                // SAFETY: one warp per occupation key, then strided loops over keys.
                 // All keys have four (complex phase, log magnitude) triples.
                 // Only the balanced keys participate. The block output holds
                 // 4..16 sets of three complex d by d matrices and 4 pilot scales.

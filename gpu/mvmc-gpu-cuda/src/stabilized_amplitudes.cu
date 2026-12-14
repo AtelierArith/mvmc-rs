@@ -1,4 +1,4 @@
-// The host validates 2 <= ns <= 8. Each warp handles a single Fock key.
+// The host validates 2 <= ns <= canonical_side / 2. Each warp handles a single Fock key.
 __device__ bool canonical_key(int key, int ns, int ne) {
   return __popc(key & ((1 << ns)-1)) == ne && __popc(key >> ns) == ne;
 }
@@ -10,22 +10,22 @@ extern "C" __global__ void stabilized_base(
   __syncthreads();
   if (!canonical_key(key, ns, ne)) return;
   const int tid = threadIdx.x, side = 2*ns, keys = 1 << side;
-  int sites[16], n = 0;
+  int sites[canonical_side], n = 0;
   for (int s = 0; s < side; ++s) if (key & (1 << s)) sites[n++] = s;
-  __shared__ rcx A[16*16], tau[16], u[16];
+  __shared__ rcx A[canonical_side*canonical_side], tau[canonical_side], u[canonical_side];
   KrylovSum sum = {};
   for (int q = 0; q < nq; ++q) {
     const rcx* plane = reinterpret_cast<const rcx*>(model + 2*keys) + q * (side*side+1);
     for (int k = tid; k < n*n; k += blockDim.x) {
-      // Reverse the indices for upper-storage pivot order. Restore the
-      // permutation sign below, including for odd electron counts per spin.
+      // Reversal contributes (-1)^ne, the orientation factor used by
+      // CPU Amplitude::pfaffian for the negated occupied block.
       int i = sites[n-1-k%n], j = sites[n-1-k/n];
       A[k] = rc_neg(plane[side*i+j]);
     }
     __syncthreads();
     double scale;
     rcx pf = rc_block_pfaffian_unblocked(A, n, tau, u, &scale);
-    if (tid == 0) sum.add({ne & 1 ? rc_neg(pf) : pf, scale}, plane[side*side], 0.);
+    if (tid == 0) sum.add({pf, scale}, plane[side*side], 0.);
     __syncthreads();
   }
   if (tid == 0) {

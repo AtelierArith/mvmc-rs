@@ -15,7 +15,7 @@ extern "C" __global__ void measure_stabilized(
   const int tid = threadIdx.x;
   double* guide = series + count;
   int* samples = reinterpret_cast<int*>(series);
-  int occ[16], trial[16];
+  int occ[canonical_side], trial[canonical_side];
   StabilizedRng chain(seed, 0, rows ? 0x494e44434f454631ULL : 0x504c434f45464631ULL);
   if (!rows) for (int key = tid; key < keys; key += blockDim.x)
     if (canonical_key(key, ns, ne)) guide[key] = krylov_guide(table + 4*key, d, nullptr);
@@ -102,7 +102,7 @@ extern "C" __global__ void final_stabilized(
   __syncthreads();
   if (tid == 0) {
     StabilizedRng rng(seed, 0, independent ? 0x494e4446494e4131ULL : 0x504c46494e414c31ULL);
-    int occ[16], trial[16];
+    int occ[canonical_side], trial[canonical_side];
     for (int attempt = 0; attempt < 1024; ++attempt) {
       sector.initial(rng, occ);
       if (isfinite(density[canonical_mask(occ, ns)])) break;

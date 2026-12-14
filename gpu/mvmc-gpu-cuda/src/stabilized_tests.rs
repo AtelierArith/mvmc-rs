@@ -239,33 +239,37 @@ fn check_numeric(label: &str, actual: &[f64], expected: &[f64]) {
     println!("{label} maximum absolute error {delta:.3e}");
 }
 
+fn packed_moments(diag: &Diagnostics, d: usize) -> Vec<f64> {
+    let matrices = &diag.matrices;
+    let mut sums = vec![C::ZERO; 3 * d * d];
+    for block in matrices.chunks_exact(sums.len()) {
+        for (s, &x) in sums.iter_mut().zip(block) {
+            *s += x;
+        }
+    }
+    // Compare all four C packed quantities, including both directions
+    // of the raw Hamiltonian before symmetrization in the shared fit.
+    let mut packed = Vec::new();
+    for i in 0..d {
+        for j in i..d {
+            let ij = i + d * j;
+            for z in [
+                sums[ij],
+                sums[d * d + ij],
+                sums[d * d + j + d * i],
+                sums[2 * d * d + ij],
+            ] {
+                packed.extend([z.re, z.im]);
+            }
+        }
+    }
+    packed
+}
+
 impl Case {
     fn check_fit(&self, report: &CanonicalReport, diag: &Diagnostics) {
         let fit = &report.fit;
-        let matrices = &diag.matrices;
-        let d = self.d;
-        let mut sums = vec![C::ZERO; 3 * d * d];
-        for block in matrices.chunks_exact(sums.len()) {
-            for (s, &x) in sums.iter_mut().zip(block) {
-                *s += x;
-            }
-        }
-        // Compare all four C packed quantities, including both directions
-        // of the raw Hamiltonian before symmetrization in the shared fit.
-        let mut packed = Vec::new();
-        for i in 0..d {
-            for j in i..d {
-                let ij = i + d * j;
-                for z in [
-                    sums[ij],
-                    sums[d * d + ij],
-                    sums[d * d + j + d * i],
-                    sums[2 * d * d + ij],
-                ] {
-                    packed.extend([z.re, z.im]);
-                }
-            }
-        }
+        let packed = packed_moments(diag, self.d);
         check_numeric("moments", &packed, &self.moments);
         check_numeric("pilot", &diag.scales, &self.scales);
         let coeff = fit
@@ -329,6 +333,13 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
         });
     }
     data
+}
+
+#[test]
+fn stabilized_rejects_oversized_tables_before_setup() {
+    let mut data = load(&cases()[0]);
+    data.modpara.nsite = 11;
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..10 sites")));
 }
 
 #[test]
@@ -719,4 +730,150 @@ fn stabilized_rejects_invalid_output_ranges() {
     data.modpara.n_data_qty_smp = 2;
     data.modpara.n_data_idx_start = i64::MAX;
     assert!(CanonicalLanczos::prepare(data).is_err());
+}
+
+#[test]
+#[ignore = "CUDA, ten-site C reports and both sampling streams"]
+fn stabilized_ten_site_matches_c() {
+    use std::{fs, path::Path};
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let input = fixtures.join("native_c_physcal_181/hubbard_chain_lanczos1");
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (name, electrons) in [("ten", 10), ("ten-high", 18)] {
+        let dir = std::env::temp_dir().join(format!("cuda-sector-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for entry in fs::read_dir(input.join("inputs")).unwrap() {
+            let from = entry.unwrap();
+            fs::copy(from.path(), dir.join(from.file_name())).unwrap();
+        }
+        let list = dir.join("namelist.def");
+        let lines = fs::read_to_string(&list).unwrap();
+        fs::write(
+            &list,
+            lines
+                .lines()
+                .filter(|l| !l.contains("BodyG"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let params = dir.join("modpara.def");
+        let controls = fs::read_to_string(&params)
+            .unwrap()
+            .replace("NVMCSample     1000", "NVMCSample 256")
+            .replace("Ncond          10", &format!("Ncond {electrons}"));
+        fs::write(
+            params,
+            controls + "\nNLanczosStep 1\nNLanczosEstimatorMode 1\n",
+        )
+        .unwrap();
+        let model = CanonicalLanczos::from_namelist(list, input.join("zqp_opt.dat")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let start = std::time::Instant::now();
+        let before = raw_exec_counters();
+        let report = model.run(&mut engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!("{name} {:?} {traffic:?}", start.elapsed());
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (2, 2, 4)
+        );
+        let root = fixtures.join("stabilized_809");
+        let expected = fs::read_to_string(root.join(format!("{name}.state")))
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse::<u64>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 6 * report.samples);
+        for _ in 0..2 {
+            let mut diag = Diagnostics::default();
+            model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            if electrons == 18 {
+                check_high_filling_moments(&report, &diag);
+            }
+            assert_eq!(diag.trace.len(), expected.len());
+            for (k, (got, want)) in diag
+                .trace
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<3>().0)
+                .enumerate()
+            {
+                assert_eq!(got, want, "{name} sample {k}");
+            }
+        }
+        let oracle = fs::read_to_string(root.join(format!("{name}.dat"))).unwrap();
+        let actual = report.format_report();
+        assert!(actual.lines().take(2).eq(oracle.lines().take(2)));
+        let fields = |s: &str| {
+            s.lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let want = fields(&oracle);
+        assert_eq!(want.len(), 11);
+        assert_eq!(report.fit.rank, want[8] as usize);
+        let got = fields(&actual);
+        assert_eq!(got.len(), 11);
+        if electrons == 18 {
+            // See MOMENTS.md for the measured perturbations of S, H and H².
+            // The second moment is on the scale of E² before subtraction.
+            let eps = f64::EPSILON * want[9];
+            let second = want[0].powi(2);
+            check_numeric(name, &got[..2], &want[..2]);
+            check_numeric(name, &got[4..6], &want[4..6]);
+            for i in [2, 3] {
+                assert!((got[i] - want[i]).abs() <= eps * second);
+            }
+            // Nearly cancelling fitted basis terms amplify local-energy
+            // roundoff in the normalized autocorrelation and effective count.
+            let c = &report.fit.coeff;
+            let cancellation = (c[0].norm() + c[1].norm()) / (c[0] + c[1]).norm();
+            for i in [6, 7] {
+                assert!((got[i] - want[i]).abs() <= cancellation * eps * want[i]);
+            }
+            assert!((got[9] - want[9]).abs() <= 4. * eps * want[9]);
+            assert!(report.fit.residual < 1e-12);
+        } else {
+            check_numeric(name, &got, &want);
+        }
+    }
+}
+
+fn check_high_filling_moments(report: &CanonicalReport, diag: &Diagnostics) {
+    let mut rows = include_str!("../../../tests/fixtures/stabilized_809/ten-high.moments").lines();
+    let mut read = |tag: &str| {
+        let mut fields = rows.next().unwrap().split_whitespace();
+        assert_eq!(fields.next(), Some(tag));
+        fields
+            .map(|x| x.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let endpoint = read("amplitude");
+    let key = 511 | (511 << 10);
+    assert_eq!(endpoint[0] as usize, key);
+    check_numeric(
+        "odd spin population orientation",
+        &diag.powers[12 * key..12 * key + 9],
+        &endpoint[1..],
+    );
+    check_numeric("pilot", &diag.scales, &read("scales"));
+    let coeff = report
+        .fit
+        .coeff
+        .iter()
+        .flat_map(|z| [z.re, z.im])
+        .collect::<Vec<_>>();
+    check_numeric("fit", &coeff, &read("coeff"));
+    let expected = (0..3).flat_map(|_| read("moment")).collect::<Vec<_>>();
+    check_numeric("moments", &packed_moments(diag, 2), &expected);
 }
