@@ -1,0 +1,210 @@
+//! Lower bound on simultaneously live buffers before walker allocation (#741).
+use super::{enqueue_raw_exec, Engine, IntervalGeometry, Model};
+use crate::interval::resident::{projected_width, tape_hops};
+
+struct Budget {
+    fixed: u128,
+    walker: u128,
+    hops: usize,
+    words: usize,
+}
+
+impl Budget {
+    fn new(g: IntervalGeometry, m: &Model, derivatives: bool, hops: usize) -> Result<Self, String> {
+        let n = g.n as u128;
+        let ns = g.nsite as u128;
+        let q = g.nqp as u128;
+        let lanes = m.lanes() as u128;
+        let sr = if derivatives {
+            m.sr_dimension() as u128
+        } else {
+            0
+        };
+        let mut fixed = if m.backflow.is_empty() {
+            8 * q * 4 * ns * ns * lanes
+        } else {
+            8
+        };
+        if m.data.modpara.nsrcg == 0 {
+            fixed += 8 * sr * sr;
+        }
+        // IntervalSampler: inverse, occupied plane and two inversion buffers,
+        // plus two Pfaffians, status and validity flags per plane.
+        let mut walker = q * (8 * lanes * (4 * n * n + 2) + 8);
+        if n >= 128 && !m.complex {
+            walker += 8 * q * (8 * n + 9);
+        }
+        if m.repair.enabled || m.repair.logging {
+            fixed += 64;
+            walker += 32 * q;
+        }
+        // Electron list, occupancy, lookup, projection counts, initialization
+        // tape and scratch. Derivative rows and energy terms live alongside.
+        walker += 4 * (n + 2 * ns + 2 * ns + g.nproj as u128 + (n + 2 * ns + 16) + (n + ns));
+        walker += 8 * (sr * lanes + m.energies.len() as u128 + lanes);
+        let words = if m.projected_path == 0 {
+            5
+        } else {
+            projected_width(g, m.projected_path, m.fsz, m.spin_free)?
+        };
+        Ok(Self {
+            fixed,
+            walker,
+            hops,
+            words,
+        })
+    }
+
+    fn per_walker(&self, count: usize) -> Result<u128, String> {
+        let capacity = tape_hops(count, self.hops, self.words)?;
+        Ok(self.walker + 4 * self.words as u128 * capacity as u128)
+    }
+
+    fn check(&self, g: IntervalGeometry, free: usize) -> Result<(), String> {
+        let mut count = g.walkers;
+        let mut cost = self.per_walker(count)?;
+        let required = self.fixed + count as u128 * cost;
+        if required <= free as u128 {
+            return Ok(());
+        }
+        let available = (free as u128).saturating_sub(self.fixed);
+        // Tape capacity per walker increases in steps as count decreases.
+        // Total bytes can fall at a step, so a binary search would be wrong.
+        // Each quotient excludes all larger counts at the current or higher cost.
+        while count as u128 * cost > available {
+            count = (available / cost) as usize;
+            if count == 0 {
+                break;
+            }
+            cost = self.per_walker(count)?;
+        }
+        Err(format!(
+            "CUDA out of memory: {} walkers, {} electrons, QP planes={} require at least \
+             {required} bytes, {free} bytes free. Largest smaller walker count within this \
+             budget: {count} (additional workspaces excluded)",
+            g.walkers, g.n, g.nqp
+        ))
+    }
+}
+
+pub(super) fn preflight<B: Engine + ?Sized>(
+    backend: &mut B,
+    g: IntervalGeometry,
+    m: &Model,
+    derivatives: bool,
+    hops: usize,
+) -> Result<(), String> {
+    let budget = Budget::new(g, m, derivatives, hops)?;
+    // SAFETY: query the active tenferro CUDA context only. No allocations,
+    // borrowed pointers or queued operations outlive this scope.
+    let (free, _) = unsafe {
+        enqueue_raw_exec(backend, "mvmc.resident.memory", |_| {
+            cudarc::driver::result::mem_get_info()
+                .map_err(|e| tenferro_tensor::Error::unsupported("mem_get_info", e.to_string()))
+        })
+    }
+    .map_err(|e| e.to_string())?;
+    budget.check(g, free)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opt::{cuda_devices, CudaEngine, OptConfig, State};
+    use std::path::Path;
+    use tenferro_ext::raw_exec::raw_exec_counters;
+
+    fn geometry(walkers: usize) -> IntervalGeometry {
+        IntervalGeometry {
+            walkers,
+            n: 256,
+            ne: 128,
+            nsite: 256,
+            nqp: 32,
+            ngutz: 1,
+            nproj: 3,
+        }
+    }
+
+    #[test]
+    fn memory_limit_matches_exhaustive_search_across_tape_steps() {
+        let g = geometry(500);
+        for hops in [0, 1, 256] {
+            let budget = Budget {
+                fixed: 100,
+                walker: 65536,
+                hops,
+                words: 65541,
+            };
+            let required = |w: usize| budget.fixed + w as u128 * budget.per_walker(w).unwrap();
+            let need = required(g.walkers) as usize;
+            budget.check(g, need).unwrap();
+            for free in [0, 100, 1 << 25, 1 << 26, need - 1] {
+                if free >= need {
+                    budget.check(g, free).unwrap();
+                    continue;
+                }
+                let count = (1..g.walkers)
+                    .rev()
+                    .find(|&w| required(w) <= free as u128)
+                    .unwrap_or(0);
+                let error = budget.check(g, free).unwrap_err();
+                assert!(error.contains(&format!("budget: {count} (")), "{error}");
+                assert!(error.contains(&format!("{need} bytes, {free} bytes free")));
+            }
+        }
+    }
+
+    fn model(config: &OptConfig) -> Model {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmark/hubbard_chain/inputs/hubbard_chain_L128/namelist.def");
+        Model::prepare(&input, config).unwrap()
+    }
+
+    #[test]
+    fn memory_accounts_for_complex_planes_and_real_delayed_updates() {
+        let mut m = model(&OptConfig::default());
+        let g = geometry(768);
+        let real = Budget::new(g, &m, false, 0).unwrap();
+        assert!(real.walker >= 32 * 256 * 256 * 32);
+        m.complex = true;
+        let complex = Budget::new(g, &m, false, 0).unwrap();
+        assert_eq!(
+            complex.walker - real.walker,
+            32 * 8 * (4 * 256 * 256 + 2 - (8 * 256 + 9)) + 8
+        );
+        assert_eq!(complex.fixed - real.fixed, 8 * 32 * 512 * 512);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn memory_preflight_stops_before_walker_uploads() {
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let config = OptConfig {
+            walkers: Some(500_000),
+            nsteps: 1,
+            ..Default::default()
+        };
+        for derivatives in [false, true] {
+            let m = model(&config);
+            let before = raw_exec_counters();
+            let error = State::prepare_with_derivatives(&mut backend, m, &config, derivatives)
+                .err()
+                .unwrap();
+            let traffic = raw_exec_counters() - before;
+            assert!(
+                error.contains("CUDA out of memory: 500000 walkers, 128 electrons"),
+                "{error}"
+            );
+            assert!(error.contains("bytes free"));
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (0, 0, 0)
+            );
+        }
+    }
+}

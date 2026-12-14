@@ -177,6 +177,24 @@ pub(crate) fn tape_hops(walkers: usize, hops: usize, width: usize) -> Result<usi
     Ok(hops.min((64 * 1024 * 1024 / bytes).max(1)))
 }
 
+pub(crate) fn projected_width(
+    g: IntervalGeometry,
+    path: i32,
+    fsz: bool,
+    spin_free: bool,
+) -> Result<usize, String> {
+    // Slot, optional selector/source spin, destination attempts and
+    // Metropolis. Free FSZ draws a new spin for every destination.
+    let header = 1 + usize::from(path == 5) + usize::from(!fsz && path != 6);
+    g.nsite
+        .checked_mul(g.nsite)
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_mul(1 + usize::from(spin_free)))
+        .and_then(|n| n.checked_add(header + 1))
+        .filter(|&n| n <= i32::MAX as usize)
+        .ok_or_else(|| "projected GPU tape width overflow".to_string())
+}
+
 /// Validate the `resident_rbm.cuh` table layout before any device allocation
 /// (#701). Segments, as `opt::model::rbm_tables` builds them:
 /// `[0, 4*nsite)` physical-layer coefficient indices (charge, spin, general),
@@ -298,17 +316,7 @@ impl ResidentInterval {
         path: i32,
     ) -> Result<(), String> {
         let g = self.sampler.geom;
-        // Slot, optional selector/source spin, destination attempts and
-        // Metropolis. Free FSZ draws a new spin for every destination.
-        let header = 1 + usize::from(path == 5) + usize::from(!self.fsz && path != 6);
-        let words_per_move = g
-            .nsite
-            .checked_mul(g.nsite)
-            .and_then(|n| n.checked_add(2))
-            .and_then(|n| n.checked_mul(1 + usize::from(self.spin_free)))
-            .and_then(|n| n.checked_add(header + 1))
-            .filter(|&n| n <= i32::MAX as usize)
-            .ok_or("projected GPU tape width overflow")?;
+        let words_per_move = projected_width(g, path, self.fsz, self.spin_free)?;
         let capacity = tape_hops(g.walkers, self.sampler.total_hops, words_per_move)?;
         let bytes = (g.walkers * words_per_move * 4 * capacity).max(1);
         let buffer = with_raw_exec(backend, "mvmc.resident.projected_tape", |exec| {

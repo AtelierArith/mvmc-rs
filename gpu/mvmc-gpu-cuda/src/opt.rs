@@ -21,6 +21,7 @@ mod fsz_complex_tests;
 mod fsz_tests;
 #[cfg(test)]
 mod localspin_tests;
+mod memory;
 mod model;
 #[cfg(test)]
 mod opttrans_tests;
@@ -522,6 +523,7 @@ impl State {
                 "GPU sampler shared memory ({shared} bytes) exceeds 49152 bytes"
             ));
         }
+        memory::preflight(backend, geom, &model, derivatives, warmup.max(interval))?;
         let placeholder: Vec<i32> = (0..w * n).map(|a| (a % model.ne) as i32).collect();
         let slater = if model.backflow.is_empty() {
             vec![0.; model.nq * 4 * model.ns * model.ns * lanes]
