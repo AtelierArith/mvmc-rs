@@ -1,6 +1,8 @@
 mod corrected;
 mod guide;
 mod local;
+mod sector;
+mod sector_tape;
 
 use super::*;
 use crate::opt::{
@@ -121,6 +123,14 @@ fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
                 return 0.;
             }
             row[i] = dst as i32;
+        }
+        // Project only after the complete operator (including both
+        // halves of an exchange) and before the next Hamiltonian.
+        let (up, down) = moved.split_at(ne);
+        match cpu.data.modpara.nex_update_path {
+            4 | 5 if up.iter().any(|r| down.contains(r)) => return 0.,
+            6 if up.iter().any(|r| !down.contains(r)) => return 0.,
+            _ => {}
         }
         power(cpu, &moved, order - 1)
     };

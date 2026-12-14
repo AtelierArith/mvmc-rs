@@ -907,7 +907,6 @@ impl Model {
                 || !m.lanczos_guide_eps.is_finite()
                 || m.lanczos_guide_eps < 0.
                 || !matches!(m.lanczos_support_mode, 0 | 1)
-                || !matches!(m.nex_update_path, 0..=2)
                 || complex
                 || fsz
                 || nrbm != 0
@@ -917,7 +916,7 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal orbitals, spin-conserving one- or two-pair interactions, path 0, 1 or 2, no RBM or BackFlow".into());
+                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal orbitals, spin-conserving one- or two-pair interactions, paths 0–2 or 4–6, no RBM or BackFlow".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())

@@ -72,6 +72,8 @@ pub(crate) const SOURCE: &str = concat!(
     "\n",
     include_str!("resident_backflow.cuh"),
     "\n",
+    include_str!("opt/sector.cuh"),
+    "\n",
     include_str!("opt/nbody.cuh"),
     "\n",
     include_str!("opt/kernels.cu"),

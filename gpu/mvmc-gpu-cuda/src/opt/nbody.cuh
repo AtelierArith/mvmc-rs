@@ -31,7 +31,7 @@ __device__ bool opt_nbody(const int* op, const int* payload, int* rs, const int*
   delta=0;
   for (int r=0;r<ns;++r) {
     int a=before(r,0), b=before(r,1), u=after(r,0), d=after(r,1);
-    if (projected==6 ? u!=d : projected && u*d) return false;
+    if (!opt_sector_site(projected,u,d)) return false;
     if (gutz[r]>=0) delta+=params[gutz[r]]*(u*d-a*b);
     if (nj) for (int s=r+1;s<ns;++s) {
       int c=before(s,0), e=before(s,1), v=after(s,0), f=after(s,1);

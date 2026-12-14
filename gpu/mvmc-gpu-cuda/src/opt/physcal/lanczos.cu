@@ -183,13 +183,34 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
   powers[walkers+w]=h2;
 }
 
+// C calHCA/calHCACA project the right operator before H acts. Testing the
+// final product alone would allow H to undo a forbidden move. The input is
+// already in the sector, so only the touched sites need checking. A legal
+// intermediate node with zero overlap must still contribute to the product.
+__device__ bool ls_allowed(const int* x, int ns, int path, const int* op) {
+  for (int a=0;a<3*op[6];a+=3) {
+    for (int b=0;b<2;++b) {
+      int r=op[a+b];
+      if (!opt_sector_site(path,ls_occupation(x,ns,r,0,op),ls_occupation(x,ns,r,1,op)))
+        return false;
+    }
+  }
+  return true;
+}
+
 extern "C" __global__ void ls_add(double* powers, const double* pairs, const double* coeff,
-    int nt, int first, int count, int walkers, const int* error) {
+    const int* ops, const int* occ, int ns, int path, int nd, int nt, int first, int count,
+    int walkers, const int* error) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error) return;
   double sum=powers[walkers+w];
+  bool allowed=true;
   for (int i=0;i<count;++i) {
     int t=first+i;
+    // A tile may begin partway through a row of left operators.
+    if (path && (!i || t%nt==0))
+      allowed=ls_allowed(occ+(size_t)w*2*ns,ns,path,ops+7*(size_t)(nd+t/nt));
+    if (!allowed) continue;
     sum+=coeff[t/nt]*(coeff[t%nt]*pairs[(size_t)w*count+i]);
   }
   powers[walkers+w]=sum;

@@ -47,6 +47,8 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     "\n",
     include_str!("physcal.cu"),
     "\n",
+    include_str!("sector.cuh"),
+    "\n",
     include_str!("physcal/lanczos.cu"),
     "\n",
     include_str!("physcal/corrected.cu")
