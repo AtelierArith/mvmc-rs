@@ -207,7 +207,7 @@ pub struct OptResult {
 /// real RBM factors, real OptTrans weights, local spins and `NExUpdatePath`
 /// 1/2 exchanges, with direct SR or, for `NSRCG != 0`, the C SR-CG algorithm.
 /// Complex normal-orbital inputs (Gutzwiller/Jastrow, complex QP weights and
-/// coefficients, exchanges) use C's complex path with direct SR (#678).
+/// coefficients, exchanges and projected paths 4–6) use C's complex path with direct SR (#678).
 /// Unsupported modes fail before allocating CUDA state.
 pub fn run_gpu_para_opt_from_namelist(
     path: impl AsRef<Path>,
@@ -436,46 +436,55 @@ impl State {
             .map(Ok)
             .unwrap_or_else(|| convert(mp.nvmc_sample))?;
         let interval = config.interval.map(Ok).unwrap_or_else(|| {
-            convert(mp.nvmc_interval)
-                .and_then(|n| n.checked_mul(model.ns).ok_or("interval overflow".into()))
+            convert(mp.nvmc_interval).and_then(|n| {
+                n.checked_mul(model.ns)
+                    .ok_or_else(|| format!("NVMCInterval × Nsite exceeds {}", usize::MAX))
+            })
         })?;
         let warmup = config.warmup.map(Ok).unwrap_or_else(|| {
             convert(mp.nvmc_warmup).and_then(|n| {
                 convert(mp.nvmc_interval).and_then(|s| {
                     n.checked_mul(s)
                         .and_then(|x| x.checked_mul(model.ns))
-                        .ok_or("warmup overflow".into())
+                        .ok_or_else(|| {
+                            format!("NVMCWarmUp × NVMCInterval × Nsite exceeds {}", usize::MAX)
+                        })
                 })
             })
         })?;
-        if w == 0
-            || config.nsteps == 0
-            || [
-                w,
-                interval,
-                warmup,
-                config.nsteps,
-                model.np,
-                model.nq,
-                model.ns,
-            ]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
-        {
-            return Err("invalid resident GPU sampling dimensions".into());
+        if w == 0 || config.nsteps == 0 {
+            return Err("resident GPU walkers and step count must be positive".into());
+        }
+        for (name, n) in [
+            ("walkers", w),
+            ("interval proposals per walker", interval),
+            ("warmup proposals per walker", warmup),
+            ("steps", config.nsteps),
+            ("parameters", model.np),
+            ("QP planes", model.nq),
+            ("sites", model.ns),
+        ] {
+            if n > i32::MAX as usize {
+                return Err(format!("resident GPU {name} ({n}) exceeds {}", i32::MAX));
+            }
         }
         let n = 2 * model.ne;
         let lanes = model.lanes();
         let sr = model.sr_dimension();
         // Kernel indexing is i32 within a walker; allocations use checked usize.
-        for dims in [
-            [lanes * w, sr, 1],
-            [w, model.energies.len(), 1],
-            [model.nq, 2 * model.ns, 2 * model.ns * lanes],
-            [w, model.nq, lanes],
-            [w, warmup.max(interval), 5],
-            [sr, sr, 1],
-            [w, 2 * model.ne + 2 * model.ns + 16, 1],
+        for (name, dims) in [
+            ("lanes × walkers × SR dimension", [lanes, w, sr]),
+            ("walkers × energy terms", [w, model.energies.len(), 1]),
+            (
+                "QP planes × spin sites × spin sites with lanes",
+                [model.nq, 2 * model.ns, 2 * model.ns * lanes],
+            ),
+            ("walkers × QP planes × lanes", [w, model.nq, lanes]),
+            ("SR dimension squared", [sr, sr, 1]),
+            (
+                "walkers × initial words per walker",
+                [w, 2 * model.ne + 2 * model.ns + 16, 1],
+            ),
         ] {
             if dims
                 .iter()
@@ -483,12 +492,17 @@ impl State {
                 .filter(|&v| v <= i32::MAX as usize)
                 .is_none()
             {
-                return Err("resident GPU index capacity exceeded".into());
+                return Err(format!("resident GPU {name} {dims:?} exceeds {}", i32::MAX));
             }
         }
         w.checked_mul(model.nq)
             .and_then(|v| v.checked_mul(n * n * 8 * lanes))
-            .ok_or("GPU inverse size overflow")?;
+            .ok_or_else(|| {
+                format!(
+                    "GPU inverse bytes (walkers × QP planes × electrons² × 8 × lanes) exceeds {}",
+                    usize::MAX
+                )
+            })?;
         let geom = IntervalGeometry {
             walkers: w,
             n,
@@ -504,7 +518,9 @@ impl State {
             geom.shared_bytes()
         };
         if shared > 48 * 1024 {
-            return Err("GPU sampler shared-memory capacity exceeded".into());
+            return Err(format!(
+                "GPU sampler shared memory ({shared} bytes) exceeds 49152 bytes"
+            ));
         }
         let placeholder: Vec<i32> = (0..w * n).map(|a| (a % model.ne) as i32).collect();
         let slater = if model.backflow.is_empty() {
@@ -523,13 +539,16 @@ impl State {
             jast: &model.jast,
             params: &projection,
         };
-        let sampler = IntervalSampler::prepare_for_rebuild(
-            backend,
-            geom,
-            &host,
-            warmup.max(interval),
-            model.complex,
-        )?;
+        let hops = warmup.max(interval);
+        // Projected paths allocate their wider packets after FSZ setup.
+        let capacity = if model.projected_path == 0 {
+            crate::interval::resident::tape_hops(w, hops, 5)?
+        } else {
+            0
+        };
+        let mut sampler =
+            IntervalSampler::prepare_for_rebuild(backend, geom, &host, capacity, model.complex)?;
+        sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
         resident.repair = model.repair;
         if model.repair.enabled || model.repair.logging {
@@ -1037,6 +1056,7 @@ impl State {
                             !m.nbody.is_empty() || !m.data.n_body_g.is_empty(),
                         )),
                         self.sample_weight_args(exec)?[0],
+                        Arg::I(m.projected_path),
                     ],
                 )
             };
@@ -1139,6 +1159,7 @@ impl State {
                         p(&self.resident.error)?,
                         p(&self.resident.valid)?,
                         Arg::I(i32::from(m.fsz)),
+                        Arg::I(m.projected_path),
                     ],
                 )?;
             }

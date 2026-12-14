@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]
+Warmup and interval each allow up to 2147483647 proposals per walker.
+Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
+(or one ensemble hop if larger). Projected packets have variable widths.
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
