@@ -148,3 +148,47 @@ fn check_h2_without_hops(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA for projected complex normal-orbital H² and corrected Greens"]
+fn lanczos_complex_sector_excludes_forbidden_return_hops() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809/sector");
+    with_runtime(0, |backend| {
+        for path in [4, 5, 6] {
+            // Keeping all parameters real while switching arithmetic gives
+            // an independent C baseline for both projected product kernels.
+            let dir = root.join(path.to_string()).join("corrected");
+            let list = edited_from(
+                &dir.join("namelist.def"),
+                "complex-sector",
+                &[(
+                    "orbitalidx.def",
+                    "ComplexType          0",
+                    "ComplexType          1",
+                )],
+            );
+            let (state, mut m) = corrected::prepare(backend, &list, "zqp_opt.dat", 256, 1)?;
+            fs::remove_dir_all(list.parent().unwrap()).unwrap();
+            assert!(state.model.complex && !state.model.fsz && !state.model.repair.enabled);
+            assert_eq!(state.model.projected_path, path);
+            let saved = fs::read_to_string(dir.join("state.txt")).unwrap();
+            let ele: Vec<i32> = saved
+                .lines()
+                .find_map(|line| line.strip_prefix("ele_idx "))
+                .unwrap()
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            check_sector(&state.model, &ele, false);
+            let result = observe(backend, &state, &mut m, &ele)?;
+            let greens = result.lanczos.as_ref().unwrap().corrected.as_ref().unwrap();
+            assert!(greens.complex);
+            for row in greens.complex_values() {
+                assert!(row.iter().all(|v| v.im.abs() <= f64::EPSILON));
+            }
+            corrected::check_result(result, &dir, &dir, false);
+        }
+        Ok(())
+    })
+    .unwrap();
+}

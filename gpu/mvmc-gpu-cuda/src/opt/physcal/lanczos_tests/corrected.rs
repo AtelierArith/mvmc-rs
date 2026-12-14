@@ -337,16 +337,20 @@ pub(super) fn check_saved_counts(backend: &mut CudaEngine, state: &State, saved:
     }
 }
 
-pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: bool) {
+fn check_energy_and_support(result: &PhysCalResult, dir: &Path) {
     let energy = values(&dir.join("zvo_out_001.dat"));
     close(
         "energy moments",
-        &[result.energy, result.energy_second_moment],
-        &[energy[0], energy[2]],
+        &[
+            result.energy,
+            result.energy_imag,
+            result.energy_second_moment,
+        ],
+        &energy[..3],
         5e-11,
         5e-11,
     );
-    let first = result.lanczos.unwrap();
+    let first = result.lanczos.as_ref().unwrap();
     assert_eq!(first.support.sample_count, 256);
     assert_eq!(first.support.status, SupportStatus::Pass);
     let support = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
@@ -364,15 +368,24 @@ pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, g
             first.support.total_weight,
             first.support.effective_sample_count,
             first.support.m02.re,
+            first.support.m02.im,
             first.support.m11.re,
+            first.support.m11.im,
             first.support.delta2.re,
+            first.support.delta2.im,
+            first.support.relative_difference2,
             first.support.standard_error2,
             first.support.score2,
         ],
-        &[row[2], row[3], row[4], row[6], row[8], row[11], row[12]],
+        &row[2..13],
         5e-11,
         5e-11,
     );
+}
+
+fn check_moments(result: &PhysCalResult, dir: &Path) {
+    check_energy_and_support(result, dir);
+    let first = result.lanczos.as_ref().unwrap();
     // As for the independent two-hop tests, allow for device contraction
     // and block summation before the normalized first-step combination.
     close(
@@ -393,6 +406,11 @@ pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, g
         5e-11,
         5e-11,
     );
+}
+
+pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: bool) {
+    check_moments(&result, dir);
+    let first = result.lanczos.unwrap();
     if guided {
         guide::check_diagnostic(
             first.guide.as_deref().unwrap(),
@@ -403,17 +421,157 @@ pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, g
     }
     assert!(first.guide.is_none());
     let corrected = first.corrected.unwrap();
-    for (name, width, base, actual) in [
-        ("cisajs", 6, result.green_one, corrected.one),
-        ("cisajscktalt", 10, result.green_two, corrected.two),
-        ("cisajscktaltex", 2, result.green_two_ex, corrected.factored),
-    ] {
-        for (prefix, actual, output) in [("", base, base_dir), ("ls_", actual, dir)] {
-            let data = values(&output.join(format!("zvo_{prefix}{name}_001.dat")));
-            assert_eq!(data.len(), actual.len() * width);
-            assert!(!actual.is_empty());
-            let expected: Vec<_> = data.chunks_exact(width).map(|row| row[width - 2]).collect();
-            close(&format!("{prefix}{name}"), &actual, &expected, 5e-11, 5e-11);
-        }
+    check_greens(
+        base_dir,
+        "",
+        [
+            (&result.green_one, &result.green_one_imag),
+            (&result.green_two, &result.green_two_imag),
+            (&result.green_two_ex, &result.green_two_ex_imag),
+        ],
+    );
+    check_greens(
+        dir,
+        "ls_",
+        [
+            (&corrected.one, &corrected.one_imag),
+            (&corrected.two, &corrected.two_imag),
+            (&corrected.factored, &corrected.factored_imag),
+        ],
+    );
+}
+
+fn check_greens(dir: &Path, prefix: &str, greens: [(&[f64], &[f64]); 3]) {
+    for ((name, width), (re, im)) in [("cisajs", 6), ("cisajscktalt", 10), ("cisajscktaltex", 2)]
+        .into_iter()
+        .zip(greens)
+    {
+        let data = values(&dir.join(format!("zvo_{prefix}{name}_001.dat")));
+        assert_eq!(data.len(), re.len() * width);
+        assert!(!re.is_empty());
+        assert_eq!(re.len(), im.len());
+        let actual: Vec<_> = re.iter().zip(im).flat_map(|(&r, &i)| [r, i]).collect();
+        let expected: Vec<_> = data
+            .chunks_exact(width)
+            .flat_map(|row| &row[width - 2..])
+            .copied()
+            .collect();
+        close(&format!("{prefix}{name}"), &actual, &expected, 5e-11, 5e-11);
     }
+}
+
+fn complex_samples(dir: &Path) -> Vec<i32> {
+    let saved = fs::read_to_string(dir.join("state.txt")).unwrap();
+    let ele: Vec<i32> = saved
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("ele_idx ")
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert_eq!(ele.len(), 256 * 4);
+    ele
+}
+
+#[test]
+#[ignore = "requires CUDA for complex translation projection"]
+fn lanczos_complex_projected_replays_c_anchors() {
+    // The C second-step fixture records unshifted M02 and M11 before
+    // centering. Only these shared anchors and ordinary energy are used.
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809/projected");
+    let dir = root.join("expected");
+    let path = edited_from(
+        &root.join("namelist.def"),
+        "complex-projected",
+        &[("modpara.def", "NLanczosStep    2", "NLanczosStep    1")],
+    );
+    with_runtime(0, |backend| {
+        let (state, m) = prepare(backend, &path, "zqp_opt.dat", 32, 8)?;
+        assert!(state.model.complex && !state.model.fsz);
+        assert_eq!(state.model.nq, 4);
+        fsz_reject::replay(backend, &state, &m, &complex_samples(&dir));
+        check_energy_and_support(&m.result(backend, &state)?, &dir);
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for complex normal-orbital modes 1 and 2"]
+fn lanczos_complex_normal_replays_c_samples() {
+    let root = fixture().with_file_name("complex");
+    let dir = root.join("expected");
+    let ele = complex_samples(&dir);
+    let source = root.join("namelist.def");
+    let mode_one = edited_from(
+        &source,
+        "ls-complex-one",
+        &[("modpara.def", "NLanczosMode 2", "NLanczosMode 1")],
+    );
+    // The fixture shares operator tables with other C cases. Keep their
+    // paths valid from the temporary directory for mode 1.
+    let mut namelist = String::new();
+    for line in fs::read_to_string(&source).unwrap().lines() {
+        let (key, file) = line.split_once(' ').unwrap();
+        let path = if key == "ModPara" {
+            mode_one.with_file_name(file)
+        } else {
+            root.join(file)
+        };
+        namelist.push_str(&format!("{key} {}\n", path.display()));
+    }
+    fs::write(&mode_one, namelist).unwrap();
+    with_runtime(0, |backend| {
+        // Both modes share the same first-step moments. Eight walkers
+        // place each of the 16 support blocks across two windows.
+        for (path, corrected, walkers) in [
+            (&mode_one, false, 8),
+            (&source, true, 256),
+            (&source, true, 8),
+        ] {
+            let (state, mut m) = prepare(backend, path, "zqp_opt.dat", walkers, 256 / walkers)?;
+            assert!(state.model.complex && !state.model.fsz && !state.model.repair.enabled);
+            assert!(state
+                .model
+                .data
+                .transfer_terms
+                .iter()
+                .any(|t| t.value.im != 0.));
+            assert!(state
+                .model
+                .data
+                .inter_all_terms
+                .iter()
+                .any(|t| t.value.im != 0.));
+            split_double_hops(&state, &mut m);
+            fsz_reject::replay(backend, &state, &m, &ele);
+            let result = m.result(backend, &state)?;
+            let first = result.lanczos.as_ref().unwrap();
+            assert_eq!(first.mode, SupportMode::Strict);
+            assert!(first.guide.is_none());
+            if corrected {
+                assert!(first.corrected.as_ref().unwrap().complex);
+                check_result(result, &dir, &dir, false);
+            } else {
+                assert!(first.corrected.is_none());
+                check_moments(&result, &dir);
+                check_greens(
+                    &dir,
+                    "",
+                    [
+                        (&result.green_one, &result.green_one_imag),
+                        (&result.green_two, &result.green_two_imag),
+                        (&result.green_two_ex, &result.green_two_ex_imag),
+                    ],
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(mode_one.parent().unwrap()).unwrap();
 }

@@ -1,0 +1,15 @@
+ModPara modpara.def
+LocSpin ../../lanczos2_809/complex/locspn.def
+Trans ../../lanczos2_809/complex/trans.def
+CoulombIntra ../../lanczos2_809/complex/coulombintra.def
+CoulombInter ../intersite/coulombinter.def
+Hund ../intersite/hund.def
+PairHop ../double_hops/pairhop.def
+Exchange ../double_hops/exchange.def
+InterAll interall.def
+Gutzwiller ../../lanczos2_809/complex/gutzwilleridx.def
+Orbital ../../lanczos2_809/complex/orbitalidx.def
+TransSym ../../lanczos2_809/complex/qptransidx.def
+OneBodyG ../corrected/greenone.def
+TwoBodyG ../corrected/four/greentwo.def
+TwoBodyGEx ../corrected/greentwoex.def

@@ -1,17 +1,17 @@
 # First-step Lanczos on resident CUDA
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
-runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer,
+runner accepts `NLanczosMode=1` or `2` for real and complex normal orbitals with Transfer,
 CoulombIntra, CoulombInter, Hund, PairHop, Exchange and spin-conserving
-InterAll. It supports Gutzwiller, Jastrow, DH2 and DH4 factors, OptTrans, spin and
-momentum projection. The measurement requires `NLanczosStep=1`,
+InterAll. Real inputs support Gutzwiller, Jastrow, DH2 and DH4 factors, OptTrans, spin and
+momentum projection. Complex inputs use the restrictions below. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
-Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
-Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
+Hamiltonian on both sides. Only real normal mode 1 accepts a positive guide epsilon.
+Sampler repair defaults on for real normal unguided mode 1 with path 1. Elsewhere
 requesting repair or drift logging is an error. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
 For real and complex general orbitals, mode 1 supports path 0 and spin-changing Transfer
-terms as described below. Complex normal orbitals, RBM and BackFlow are excluded.
+terms as described below. RBM and BackFlow are excluded.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
@@ -100,8 +100,8 @@ rank-update path.
 The pair table is tiled to at most 65,536 operators and 1,048,576 FP64
 values (or one column when there are more walkers). Two powers per walker
 remain on the device. The CUDA kernel reduces moments and block sums in
-window-major, walker-minor order. Unguided normal orbitals add 48 doubles
-(384 bytes) per run. Guided and FSZ runs also return the diagnostic and support
+window-major, walker-minor order. Unguided real normal orbitals add 48 doubles
+(384 bytes) per run. Complex normal orbitals add 65 doubles (520 bytes). Guided and FSZ runs also return the diagnostic and support
 summaries and one weight total per window. The shared CPU support analysis and Lanczos solver
 operate on these summaries. The tenferro CUDA stream owns the allocations
 and orders the launches. The ordered reduction includes block selection
@@ -364,3 +364,31 @@ components, moments, estimate and strict support diagnostics. In this
 case Im M02 is approximately -0.42916814. A separate two-plane test
 checks an imaginary one-hop ratio, a nodal return hop and a singular
 candidate. A nonfinite imaginary component of H² rejects the sample.
+
+## Complex normal orbitals (#1013)
+
+The complex first step uses the same tiled transfer products and support
+analysis as complex general orbitals. Every walker contributes unit
+weight. The device can assign support blocks during the moment reduction
+because the sample count is known before the first window. The left
+factor of QQQQ is conjugated. The support statistic M02 uses H² directly,
+so it has the opposite imaginary sign to QQQQ element 10.
+
+Mode 2 accumulates four complex sums per requested Green operator
+on the tenferro stream. As in C `lslocgrn.c`, OneBodyG and TwoBodyGEx
+conjugate the left factor. Direct TwoBodyG leaves it unchanged.
+The existing CPU routine applies alpha and the CLI writes both components.
+The indexed reduction visits only requested pairs and preserves walker
+order, including across window boundaries.
+
+Complex inputs support Gutzwiller and Jastrow factors. DH2, DH4, OptTrans,
+local spins, positive guide epsilon and sampler repair remain excluded.
+For paths 4–6 the device checks the intermediate sector before including
+a return hop in H² or H G.
+
+The [C 1.5.0 replay](../../tests/fixtures/guide_809/complex/README.md)
+includes phased hopping, complex InterAll, PairHop, Exchange, Hund and
+intersite repulsion. It checks 256 labelled configurations in both
+modes. The [four-translation fixture](../../tests/fixtures/lanczos2_809/README.md)
+independently checks energy and the unshifted second-order support
+statistics shared with the second step.

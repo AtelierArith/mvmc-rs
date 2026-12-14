@@ -245,14 +245,15 @@ fn write_result(
         if let Some(green) = &ls.corrected {
             let labels =
                 labels.ok_or_else(|| std::io::Error::other("missing Lanczos operator labels"))?;
+            let [one, two, factored] = green.complex_values();
             mvmc_core::io::output_lanczos_greens(
                 output,
                 head,
                 ls.index,
-                false,
-                (&labels.one, &green.one),
-                (&labels.two, &green.two),
-                &green.factored,
+                green.complex,
+                (&labels.one, &one),
+                (&labels.two, &two),
+                &factored,
             )?;
         }
     }
@@ -439,17 +440,34 @@ mod tests {
         ])
         .unwrap();
         assert!(!out.join("test_nzguide_001.dat").exists());
+        check_corrected_pairs(&out, "test", &fixture.join("corrected/expected"), false);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for complex first-step corrected Green functions"]
+    fn lanczos_complex_cli_preserves_corrected_phases() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809/complex");
+        let out = std::env::temp_dir().join(format!("gpu-complex-ls-{}", std::process::id()));
+        run(&[
+            fixture.join("namelist.def").into(),
+            fixture.join("zqp_opt.dat").into(),
+            out.clone().into(),
+        ])
+        .unwrap();
+        check_corrected_pairs(&out, "zvo", &fixture.join("expected"), true);
+        fs::remove_dir_all(out).unwrap();
+    }
+
+    fn check_corrected_pairs(out: &Path, head: &str, expected_dir: &Path, complex: bool) {
         // XORWOW and C/SFMT visit different states. Compare C's labels and pair
         // order here. The saved-state replay checks corrected values separately.
         for (suffix, nlabel) in [("cisajs", 4), ("cisajscktalt", 8), ("cisajscktaltex", 0)] {
             let name = format!("ls_{suffix}_001.dat");
-            let actual = fs::read_to_string(out.join(format!("test_{name}"))).unwrap();
-            let reference = fs::read_to_string(
-                fixture
-                    .join("corrected/expected")
-                    .join(format!("zvo_{name}")),
-            )
-            .unwrap();
+            let actual = fs::read_to_string(out.join(format!("{head}_{name}"))).unwrap();
+            let reference = fs::read_to_string(expected_dir.join(format!("zvo_{name}"))).unwrap();
+            let mut has_phase = false;
             assert_eq!(
                 actual.trim().lines().count(),
                 reference.trim().lines().count()
@@ -461,11 +479,16 @@ mod tests {
                 assert_eq!(fields[..nlabel], expected[..nlabel]);
                 for pair in fields[nlabel..].chunks(2) {
                     assert!(pair[0].parse::<f64>().unwrap().is_finite());
-                    assert_eq!(pair[1], "0.0");
+                    let imag = pair[1].parse::<f64>().unwrap();
+                    assert!(imag.is_finite());
+                    has_phase |= imag.abs() > 1e-8;
+                    if !complex {
+                        assert_eq!(pair[1], "0.0");
+                    }
                 }
             }
+            assert_eq!(has_phase, complex, "{suffix}");
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn check_stabilized_file(got: &str, want: &str) {

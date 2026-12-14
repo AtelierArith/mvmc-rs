@@ -723,8 +723,22 @@ impl Measurement {
                 mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
                     .ok_or("invalid NLanczosSupportMode")?;
             let sums = &output[self.lanczos_offset..];
+            let count = if fsz {
+                weight as usize
+            } else {
+                result.walkers * result.nsamples
+            };
+            let extra = &sums[lanczos::OUTPUT..];
             let mut first = if state.model.complex {
-                lanczos::finish_complex(m.n_data_idx_start, mode, weight as usize, sums, report)?
+                let imag = &extra[usize::from(fsz) * lanczos::WEIGHTED_OUTPUT..];
+                lanczos::finish_complex(
+                    m.n_data_idx_start,
+                    mode,
+                    count,
+                    sums,
+                    &imag[..lanczos::COMPLEX_OUTPUT],
+                    report,
+                )?
             } else if guided {
                 lanczos::finish_guided(
                     m.n_data_idx_start,
@@ -735,24 +749,17 @@ impl Measurement {
                     report,
                 )?
             } else {
-                lanczos::finish(
-                    m.n_data_idx_start,
-                    mode,
-                    if fsz {
-                        weight as usize
-                    } else {
-                        result.walkers * result.nsamples
-                    },
-                    sums,
-                    |i, s| report(i, s, None),
-                )?
+                lanczos::finish(m.n_data_idx_start, mode, count, sums, |i, s| {
+                    report(i, s, None)
+                })?
             };
             if m.lanczos_mode == 2 {
                 first.corrected = Some(CorrectedGreen::finish(
                     &first,
                     &self.operators,
-                    &sums[lanczos::OUTPUT..],
-                    result.walkers * result.nsamples,
+                    &extra[usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT..],
+                    count,
+                    state.model.complex,
                 ));
             }
             result.lanczos = Some(first);

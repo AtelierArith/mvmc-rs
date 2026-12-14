@@ -224,7 +224,7 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
   powers[walkers+w]=h2;
 }
 
-// FSZ complex powers use the interleaved layout of opt_energy_terms_c.
+// Complex powers use the interleaved layout of opt_energy_terms_c.
 // D H and T D both retain the transfer phase. No conjugation occurs
 // until the moment products. A spin flip can change both occupations.
 extern "C" __global__ void ls_begin_c(rcx* powers, const rcx* values, const rcx* coeff,
@@ -279,15 +279,19 @@ extern "C" __global__ void ls_add(double* powers, const double* pairs, const dou
   powers[walkers+w]=sum;
 }
 
-// Complex FSZ uses path 0, so every intermediate sector is allowed.
+// The intermediate sector restriction also applies to complex normal orbitals.
 extern "C" __global__ void ls_add_c(rcx* powers, const rcx* pairs, const rcx* coeff,
     const int* ops, const int* occ, int ns, int path, int nd, int nt, int first, int count,
     int walkers, const int* error) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error) return;
   rcx sum=powers[walkers+w];
+  bool allowed=true;
   for (int i=0;i<count;++i) {
     int t=first+i;
+    if (path && (!i || t%nt==0))
+      allowed=ls_allowed(occ+(size_t)w*2*ns,ns,path,ops+7*(size_t)(nd+t/nt));
+    if (!allowed) continue;
     sum=rc_add(sum,rc_mul(coeff[t/nt],rc_mul(coeff[t%nt],pairs[(size_t)w*count+i])));
   }
   powers[walkers+w]=sum;
@@ -302,26 +306,37 @@ extern "C" __global__ void ls_accumulate(double* out, const double* powers, int 
   double sum=window?out[j]:0;
   long long n=(long long)steps*walkers;
   int blocks=n>=128?16:(int)(n/8);
-  if (!weights && !window) { out[16+2*j]=0; out[17+2*j]=0; }
+  if (!weights && !window) {
+    out[16+2*j]=0; out[17+2*j]=0;
+    if (complex_mode) {
+      if (!j) out[48]=0.;
+      out[49+j]=0.;
+    }
+  }
   __syncthreads();
   for (int w=0;w<walkers;++w) {
     double weight=weights?weights[w]:1.;
+    double term, im2=0.;
     if (complex_mode) {
       if (weight==0.) continue;
       const rcx* h=reinterpret_cast<const rcx*>(powers);
       const rcx q[4]={rc(1.,0.),h[w],h[w],h[walkers+w]};
       // C prints Re QQQQ. Its support test needs the full complex M02.
-      sum+=weight*rc_mul(rc_conj(q[2*(j/8)+(j/2)%2]),q[2*((j/4)%2)+j%2]).re;
-      continue;
+      term=weight*rc_mul(rc_conj(q[2*(j/8)+(j/2)%2]),q[2*((j/4)%2)+j%2]).re;
+      // M02 is H², while QQQQ[10] contains its conjugate.
+      im2=q[3].im;
+      if (!weights && j==10) out[48]+=im2;
+    } else {
+      double h1=powers[w], h2=powers[walkers+w];
+      if (weights && (weight==0. || !isfinite(h2))) continue;
+      double q[4]={1,h1,h1,h2};
+      term=weight*q[2*(j/8)+(j/2)%2]*q[2*((j/4)%2)+j%2];
     }
-    double h1=powers[w], h2=powers[walkers+w];
-    if (weights && (weight==0. || !isfinite(h2))) continue;
-    double q[4]={1,h1,h1,h2};
-    double term=weight*q[2*(j/8)+(j/2)%2]*q[2*((j/4)%2)+j%2];
     sum+=term;
     if (!weights && blocks>=4 && (j==3 || j==10)) {
       int b=(int)((((long long)window*walkers+w)*blocks)/n);
       out[16+2*b+(j==3)]+=term;
+      if (complex_mode && j==10) out[49+b]+=im2;
     }
   }
   if (!isfinite(sum)) atomicCAS(error,0,RESIDENT_ENERGY);
