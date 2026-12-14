@@ -13,13 +13,10 @@ fn numbers(text: &str) -> Vec<f64> {
         .collect()
 }
 
-fn expected(file: &str) -> Vec<f64> {
-    numbers(&fs::read_to_string(root().join("expected").join(file)).unwrap())
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Base,
+    Intersite,
     Tiny,
     Cancel,
 }
@@ -32,6 +29,11 @@ fn setup(
     let input = root().join("namelist.def");
     let (path, params) = match case {
         Case::Base => (input, "zqp_opt.dat"),
+        Case::Intersite => {
+            let path = edited_from(&input, "guide-intersite", &[]);
+            add_intersite(&path);
+            (path, "zqp_opt.dat")
+        }
         Case::Tiny => (
             edited_from(
                 &input,
@@ -66,6 +68,12 @@ fn setup(
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
     assert_eq!((model.ns, model.ne, model.nq), (4, 1, 4));
+    if case == Case::Intersite {
+        // One electron per spin makes the Hund energy zero here. The
+        // four-electron corrected case checks its nonzero contribution.
+        assert!(!model.data.coulomb_inter_terms.is_empty());
+        assert!(!model.data.hund_terms.is_empty());
+    }
     let ops = Operators::prepare(&model)?;
     let mut state = State::prepare_with_derivatives(backend, model, &cfg, false)?;
     state.resident.delayed_updates = false;
@@ -80,6 +88,7 @@ fn lanczos_guide_c_saved_observations() {
     with_runtime(0, |backend| {
         for (case, state_file, prefix, suffix) in [
             (Case::Base, "state.txt", "zvo_", "_001.dat"),
+            (Case::Intersite, "state.txt", "zvo_", "_001.dat"),
             (
                 Case::Tiny,
                 "tiny_weights_state.txt",
@@ -89,7 +98,17 @@ fn lanczos_guide_c_saved_observations() {
             (Case::Cancel, "cancel_state.txt", "cancel_", ".dat"),
         ] {
             let file = |kind: &str| format!("{prefix}{kind}{suffix}");
-            let state_txt = fs::read_to_string(root().join("expected").join(state_file)).unwrap();
+            // Interactions change only the measured Hamiltonian. The C run
+            // uses the same saved states and guide weights as the base case.
+            let common = root().join("expected");
+            let measured = if case == Case::Intersite {
+                root().join("intersite/guided")
+            } else {
+                common.clone()
+            };
+            let expected =
+                |kind: &str| numbers(&fs::read_to_string(measured.join(file(kind))).unwrap());
+            let state_txt = fs::read_to_string(common.join(state_file)).unwrap();
             let ele = state_txt
                 .lines()
                 .next()
@@ -116,7 +135,7 @@ fn lanczos_guide_c_saved_observations() {
             let result = m.result(backend, &state)?;
             let ls = result.lanczos.unwrap();
             let diagnostic = numbers(ls.guide.as_deref().unwrap());
-            let oracle = expected(&file("nzguide"));
+            let oracle = numbers(&fs::read_to_string(common.join(file("nzguide"))).unwrap());
             assert_eq!(diagnostic.len(), 9);
             for j in 1..=4 {
                 assert_eq!(diagnostic[j] as usize, oracle[j] as usize);
@@ -124,7 +143,7 @@ fn lanczos_guide_c_saved_observations() {
             // Each weight uses four planes, log/exp and a projection. The
             // largest cancellation ratio A/|P| is 70 in this 256-entry sum.
             close("nzguide", &diagnostic, &oracle, 0., 2e-12);
-            let out = expected(&file("out"));
+            let out = expected("out");
             close(
                 "weighted energy",
                 &[result.energy, result.energy_second_moment],
@@ -135,26 +154,25 @@ fn lanczos_guide_c_saved_observations() {
             if case == Case::Tiny {
                 continue;
             }
-            if case == Case::Base {
+            if matches!(case, Case::Base | Case::Intersite) {
                 // Same bound as the independent Laplace-expansion test for the
                 // two-hop products, including the weighted block reductions.
                 close(
                     "weighted QQQQ",
                     &ls.moments,
-                    &expected("zvo_ls_qqqq_001.dat"),
+                    &expected("ls_qqqq"),
                     5e-11,
                     5e-11,
                 );
                 close(
                     "first step",
                     &[ls.estimate.energy, ls.estimate.variance, ls.estimate.alpha],
-                    &expected("zvo_ls_out_001.dat"),
+                    &expected("ls_out"),
                     5e-11,
                     5e-11,
                 );
             }
-            let text =
-                fs::read_to_string(root().join("expected").join(file("ls_support"))).unwrap();
+            let text = fs::read_to_string(measured.join(file("ls_support"))).unwrap();
             let support = numbers(text.lines().last().unwrap());
             let s = ls.support;
             assert_eq!(s.status, SupportStatus::Pass);

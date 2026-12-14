@@ -1,8 +1,8 @@
 # First-step Hubbard Lanczos on resident CUDA
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
-runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer and
-CoulombIntra, Gutzwiller and Jastrow factors, including spin and momentum
+runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer,
+CoulombIntra, CoulombInter and Hund terms, Gutzwiller and Jastrow factors, including spin and momentum
 projection. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
 Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
@@ -86,7 +86,7 @@ reduction. See the [C fixtures](../../tests/fixtures/guide_809/README.md).
 ## Measurement
 
 Each window refactors the occupied planes on the device. Write H = D + T
-with D the on-site interaction and T a sum of transfers. H² has a D times
+with D the diagonal density terms and T a sum of transfers. H² has a D times
 local-energy term, a D evaluated after each transfer times its Green ratio,
 and all ordered pairs of transfers. The implementation evaluates the final
 two-hop configuration directly, including when the intermediate amplitude
@@ -178,3 +178,28 @@ and 16.05 ms on its second. This covers model preparation through result
 transfer within an open runtime. Both calls used 28 uploads (8,492 bytes),
 three downloads (1,800 bytes) and 11 synchronizations. The measurement
 loop used one synchronization and no explicit host transfers.
+
+### Intersite density terms (#991)
+
+The resident energy table expands CoulombIntra, CoulombInter and Hund
+into one, four and two density products per term, respectively. Transfers
+start after this entire prefix. The first-step evaluator regroups the
+products in C input order, using total densities for CoulombInter and
+same-spin products with coefficient −J for Hund. It updates both
+occupations of each affected site before evaluating D after a transfer
+or a one- or two-pair Green operator. The onsite-only transfer path
+retains its incremental update.
+
+The CUDA kernels read the existing operator and occupation arrays on
+the tenferro stream. The diagonal calculation accesses only the sites
+of each requested interaction. It needs no additional device table or
+host transfer. PairHop, Exchange and InterAll require additional
+off-diagonal actions and remain outside this first-step path.
+
+The [C 1.5.0 fixtures](../../tests/fixtures/guide_809/intersite/README.md)
+cover two sets of 256 saved configurations. The two-electron case tests
+positive guide weights. The four-electron case has nonzero Hund
+contributions and checks all three corrected Green outputs. The supplied
+tape tests additionally exercise both powers at each walker with and
+without spin projection. On RTX 3060 each measurement scope had zero
+uploads, zero downloads and one synchronization.

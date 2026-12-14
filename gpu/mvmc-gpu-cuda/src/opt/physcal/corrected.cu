@@ -2,7 +2,7 @@
 // so count the net occupation changes of both pairs (including shared sites).
 // For a forbidden G the local ratio is already zero.
 extern "C" __global__ void ls_green_begin(double* hg, const double* local,
-    const int* ops, const int* occ, const double* coeff, int ns, int nd, int energy,
+    const int* ops, const int* occ, const double* coeff, int ns, int intra, int inter, int nd, int energy,
     int stride, int greens, int entries, const int* error) {
   if (*error) return;
   int k=blockIdx.x*blockDim.x+threadIdx.x;
@@ -10,14 +10,7 @@ extern "C" __global__ void ls_green_begin(double* hg, const double* local,
   int w=k/greens, g=k%greens;
   const int* op=ops+7*(size_t)(energy+g);
   const int* x=occ+(size_t)w*2*ns;
-  double d=0.;
-  for (int j=0;j<nd;++j) {
-    int r=ops[7*(size_t)j];
-    int n[2]={x[r],x[r+ns]};
-    for (int a=0;a<3*op[6];a+=3)
-      n[op[a+2]]+=(op[a]==r)-(op[a+1]==r);
-    d+=coeff[j]*n[0]*n[1];
-  }
+  double d=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,op);
   hg[k]=d*local[(size_t)w*stride+energy+g];
 }
 

@@ -905,11 +905,16 @@ impl Model {
                 || nrbm + n2 + n4 + nopt != 0
                 || !backflow.is_empty()
                 || data.independent_lanczos()
-                || nt + data.coulomb_intra_terms.len() != energies.len()
+                // First-step kernels consume the expanded diagonal prefix
+                // followed by exactly nt single-pair transfers.
+                || !data.pair_hop_terms.is_empty()
+                || !data.exchange_terms.is_empty()
+                || !data.inter_all_terms.is_empty()
+                || !data.n_body_inter_all.is_empty()
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal Hubbard, Transfer/CoulombIntra, path 0 or 1, no RBM, OptTrans, BackFlow or DH".into());
+                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal Hubbard, Transfer/CoulombIntra/CoulombInter/Hund, path 0 or 1, no RBM, OptTrans, BackFlow or DH".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())

@@ -91,8 +91,9 @@ impl Device {
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let grid = |n: usize| (n.div_ceil(128) as u32, 1, 1);
         let w = state.resident.sampler.geom.walkers;
-        let nd = state.model.data.coulomb_intra_terms.len();
-        let nt = state.model.data.transfer_terms.len();
+        let data = &state.model.data;
+        let nt = data.transfer_terms.len();
+        let nd = m.operators.n_energy - nt;
         let ops = &m.operators;
         let greens = ops.n_one + ops.n_two;
         let coeff = p(&state.buffers.energies)?;
@@ -112,6 +113,8 @@ impl Device {
                     p(&state.resident.sampler.occ)?,
                     coeff,
                     i(state.model.ns),
+                    i(data.coulomb_intra_terms.len()),
+                    i(data.coulomb_inter_terms.len()),
                     i(nd),
                     i(ops.n_energy),
                     i(ops.terms()),
