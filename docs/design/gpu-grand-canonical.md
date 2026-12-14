@@ -9,10 +9,10 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Proposal | Hop, pair addition and pair removal for general and antiparallel orbitals. Spin projection adds bridge moves. |
 | Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
-| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
+| Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG and AnomalousG. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
 | Stabilized Lanczos | [First step for four sites](gpu-gc-stabilized.md) via resident-physcal. |
-| Outstanding | DH terms, TwoBodyGEx, Twist and high-precision Lanczos refinement. |
+| Outstanding | DH terms, Twist and high-precision Lanczos refinement. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -350,3 +350,15 @@ test-profile run took 53.54 ms for C replay and 13.20 ms for XORWOW.
 Uploads totaled 22,892 bytes in nine calls and 5,000 bytes in eight calls,
 respectively. Both downloaded 2,820 bytes in three calls with five waits.
 The stabilized driver still requires one bin.
+
+## Factored Green functions
+
+[TwoBodyGEx](../../tests/fixtures/gc_953/README.md) uses the parser’s
+resolved one-body indices. The same measurement kernel stores one local
+complex value per one-body row per walker when indirect rows exist.
+The indexed conjugate products share the operator loop, without an
+extra contraction launch or host transfer. The C comparison uses the
+one-body bounds of 1e-13 absolute and 1e-12 relative. On witch the
+second test-profile run took 56.88 ms for C replay and 16.62 ms for
+eight XORWOW walkers. Uploads totaled 9,332 bytes in nine calls and
+3,600 bytes in eight calls. Both downloaded 704 bytes once with two waits.

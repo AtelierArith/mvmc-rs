@@ -144,6 +144,7 @@ impl Plan {
                     | "anomalousg"
                     | "onebodyg"
                     | "twobodyg"
+                    | "twobodygex"
                     | "gutzwiller"
                     | "jastrow"
                     | "spinjastrow"
@@ -281,6 +282,17 @@ impl Plan {
         }
         for t in &data.green_one_terms {
             ops.push(vec![id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
+        }
+        // The parser has already reversed the second pair and added any
+        // implicit one-body rows. Index their per-sample values on device.
+        if data.green_two_ex_indices.len() != data.green_two_ex_terms.len() {
+            return Err("unresolved TwoBodyGEx rows".into());
+        }
+        for &(a, b) in &data.green_two_ex_indices {
+            if a.max(b) >= data.green_one_terms.len() {
+                return Err("invalid TwoBodyGEx one-body index".into());
+            }
+            ops.push(vec![0, 5, a as i32, b as i32]);
         }
         for t in &data.green_two_terms {
             ops.push(vec![
@@ -477,7 +489,14 @@ impl Plan {
         let m = model.as_mut().unwrap();
         let (spin, triplet) = (m.spin, m.triplet);
         let fields = 7 + 2 * (self.nop - self.coefficients.len());
+        let local = if data.green_two_ex_indices.is_empty() {
+            0
+        } else {
+            data.green_one_terms.len()
+        };
         let total = fields
+            .checked_add(2 * local)
+            .ok_or_else(|| invalid("GC one-body scratch too large"))?
             .checked_mul(count)
             .filter(|&n| n <= isize::MAX as usize / 8)
             .ok_or_else(|| invalid("GC sums too large"))?;
@@ -632,6 +651,7 @@ impl Plan {
                         ptr(coefficients)?,
                         Arg::I(self.coefficients.len() as i32),
                         Arg::I(self.nop as i32),
+                        Arg::I(local as i32),
                         ptr(&sums)?,
                         ptr(&error)?,
                         sr_args[0],
@@ -703,7 +723,7 @@ pub(super) fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<De
 /// Run the indexed GC PhysCal bins from one continuous chain. Supported sections are
 /// OrbitalGeneral or OrbitalAntiParallel, TransSym, Gutzwiller, Jastrow,
 /// SpinJastrow, Trans, Coulomb, Hund, PairHop, Exchange, InterAll,
-/// NBodyInterAll, AnomalousTerm, AnomalousG, OneBodyG, direct TwoBodyG and NBodyG.
+/// NBodyInterAll, AnomalousTerm, AnomalousG, OneBodyG, TwoBodyG, TwoBodyGEx and NBodyG.
 pub fn run_gc_physcal(
     backend: &mut CudaEngine,
     namelist: &Path,
@@ -768,13 +788,17 @@ fn execute_physcal(
             .gc
             .anomalous
             .resize(data.anomalous_g.len(), Complex64::ZERO);
-        let mut phys =
-            PhysicalQuantities::zeros(data.green_one_terms.len(), 0, data.green_two_terms.len());
+        let mut phys = PhysicalQuantities::zeros(
+            data.green_one_terms.len(),
+            data.green_two_ex_indices.len(),
+            data.green_two_terms.len(),
+        );
         phys.phys_n_body_g
             .resize(data.n_body_g.len(), Complex64::ZERO);
         for (dst, &[re, im]) in phys
             .phys_cis_ajs
             .iter_mut()
+            .chain(&mut phys.phys_cis_ajs_ckt_alt)
             .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
             .chain(&mut phys.phys_n_body_g)
             .chain(&mut state.gc.anomalous)
