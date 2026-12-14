@@ -245,7 +245,8 @@ extern "C" __global__ void gc_pl_measure(const double* model, const KrylovValue*
 // energies, effective sample count, 9 histogram bins and 16 number triples.
 extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* table,
     const double* errors, int count, int warm, int interval, int width, GcWord seed,
-    double* series, double* output, const rcx* coeff, GcWord* trace) {
+    double* series, double* output, const rcx* coeff, GcWord* trace,
+    int check_nodes, int resume, double refined_log, double refined_re, double refined_im) {
   const int tid = threadIdx.x;
   GcKrylovSector sector{int(model[0]), model[1] != 0.};
   __shared__ double density[256], mean;
@@ -265,35 +266,66 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
   __syncthreads();
   if (!tid) {
     StabilizedRng rng(seed,0,0x504c46494e414c31ULL);
-    int key = -1;
-    for (int attempt = 0; attempt < 1024; ++attempt) {
-      const int k = attempt%2 ? sector.uniform(rng) : sector.start(int(output[3]),rng);
-      if (!uncertain[k] && isfinite(density[k]) && rc_finite(local[k])) {
-        key = k;
-        break;
+    // Checkpoint stays on device. A resume consumes the host decision for
+    // the interrupted step, including its save, without drawing again.
+    double* saved = output + 94;
+    int key = -1, first = 0;
+    double current_log = 0.;
+    rcx current_energy = rc(0.,0.);
+    if (resume) {
+      first = int(saved[0]);
+      rng.state = __double_as_longlong(saved[1]);
+      rng.draws = __double_as_longlong(saved[2]);
+      mean = saved[3];
+      key = int(output[resume == 2 ? 34 : 33]);
+      current_log = resume == 2 ? refined_log : saved[4];
+      current_energy = resume == 2 ? rc(refined_re,refined_im) : rc(saved[5],saved[6]);
+      for (int i = 0; i < 3; ++i) output[33+i] = saved[7+i];
+    } else {
+      for (int attempt = 0; attempt < 1024; ++attempt) {
+        const int k = attempt%2 ? sector.uniform(rng) : sector.start(int(output[3]),rng);
+        if (!uncertain[k] && isfinite(density[k]) && rc_finite(local[k])) {
+          key = k;
+          current_log = density[k];
+          current_energy = local[k];
+          break;
+        }
       }
+      mean = 0.;
     }
-    mean = 0.;
     output[36] = key < 0 ? -1. : 0.;
-    for (int step = 0; key >= 0 && step < warm + count*interval; ++step) {
-      int next = sector.propose(key,rng);
-      double draw = rng.uniform();
-      if (uncertain[next]) {
-        output[36] = -2.;
-        break;
+    for (int step = first; key >= 0 && step < warm + count*interval; ++step) {
+      if (!resume || step != first) {
+        int next = sector.propose(key,rng);
+        double draw = rng.uniform();
+        if (uncertain[next] || !rc_finite(local[next]) || (check_nodes && density[next] == log(0.))) {
+          saved[0] = step;
+          saved[1] = __longlong_as_double(rng.state);
+          saved[2] = __longlong_as_double(rng.draws);
+          saved[3] = mean;
+          saved[4] = current_log;
+          saved[5] = current_energy.re;
+          saved[6] = current_energy.im;
+          for (int i = 0; i < 3; ++i) saved[7+i] = output[33+i];
+          output[33] = key;
+          output[34] = next;
+          output[35] = draw;
+          output[36] = -2.;
+          break;
+        }
+        if (log(draw) < 2.*(density[next]-current_log)) {
+          key = next;
+          current_log = density[key];
+          current_energy = local[key];
+        }
       }
-      if (!rc_finite(local[next])) {
-        output[36] = -3.;
-        break;
-      }
-      if (log(draw) < 2.*(density[next]-density[key])) key = next;
       if (step >= warm && (step-warm+1)%interval == 0) {
         int sample = (step-warm)/interval;
         int block = sample / width, n = __popc(key);
-        series[sample] = local[key].re;
+        series[sample] = current_energy.re;
         mean += series[sample];
-        output[4+2*block] += local[key].re;
-        output[5+2*block] += local[key].im;
+        output[4+2*block] += current_energy.re;
+        output[5+2*block] += current_energy.im;
         output[37+n] += 1.;
         output[46+3*block] += 1.;
         output[47+3*block] += n;

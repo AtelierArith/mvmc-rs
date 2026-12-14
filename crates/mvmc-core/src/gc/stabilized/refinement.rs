@@ -349,6 +349,15 @@ pub(super) fn decide(
 mod tests {
     use super::*;
     #[test]
+    fn refinement_stops_at_the_rational_bit_limit() {
+        let mut z = Z::one();
+        z.re = Q::from_integer(z.re.to_integer() << 65535usize);
+        check(&z).unwrap();
+        z.re *= Q::from_integer(2.into());
+        assert_eq!(check(&z).unwrap_err(), LIMIT);
+    }
+
+    #[test]
     fn exponential_enclosures_straddle_exact_alternating_series_bounds() {
         let x = Q::from_integer(1.into());
         let (lo, hi) = decay(x, 128);

@@ -53,3 +53,35 @@ for case_name in general ap s1; do
     grep '^trace ' trace | cut -d' ' -f2- > "$dst/$case_name.state"
 done
 ```
+
+## Exact final-chain decisions
+
+The S=1 hopping case uses the same source, GCC flags and environment
+as above with the [refinement build](../gc_811/README.md) enabled.
+On Linux x86_64 this run used MPFR 4.2.1 and GMP 6.3.0. The instrumented
+serial C executable reproduced both unmodified expected_refine files.
+The request columns are current key, proposal key, uniform, exact-node
+flag and acceptance. The uniform uses 17 significant digits to preserve
+the 53 random bits. Three exact nodes occur among 24 rejected requests.
+
+To regenerate, follow the recompile and relink steps above using
+`$work/refined/src/mVMC` and replace the probe generation with
+
+```sh
+sed -f "$probe/trace.sed" -f "$probe/refinement.sed" "$src" > "$tmp/probe.c"
+```
+
+After linking, use the same thread settings and run
+
+```sh
+root="$repo/tests/fixtures/gc_811/s1"
+mkdir "$tmp/refine"
+cp "$root"/*.def "$tmp/refine/"
+cd "$tmp/refine"
+"$tmp/probe.out" -e namelist_refine.def initial.def >run.log 2>trace
+for f in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
+    cmp "$root/expected_refine/$f" "output/$f"
+done
+grep '^trace ' trace | cut -d' ' -f2- > "$dst/refine.state"
+grep '^request ' trace | cut -d' ' -f2- > "$dst/refine.requests"
+```

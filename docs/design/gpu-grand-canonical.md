@@ -12,7 +12,7 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG, AnomalousG and Twist. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
 | Stabilized Lanczos | [First step for four sites](gpu-gc-stabilized.md) via resident-physcal. |
-| Outstanding | High-precision Lanczos refinement. |
+| Exact GC refinement | Optional `gc-refinement` feature for the stabilized first step. |
 
 ## Fixed four-word proposals for general orbitals
 

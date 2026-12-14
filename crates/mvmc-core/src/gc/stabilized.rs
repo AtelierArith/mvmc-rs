@@ -278,6 +278,42 @@ impl Grand<'_> {
     }
 }
 
+/// Resolve a device first-step cancellation with the same exact evaluator as
+/// the CPU sampler. The returned log magnitude is in the scaled device basis.
+#[cfg(feature = "gc-refinement")]
+pub fn refine_stabilized_move(
+    data: &ExpertModeData,
+    state: &VmcOptimizationState,
+    fit: &crate::lanczos::StabilizedFit,
+    scales: [f64; 2],
+    masks: [u8; 2],
+    draw: f64,
+) -> Result<Option<(f64, C)>, String> {
+    if data.modpara.nsite != 4
+        || fit.coeff.len() != 2
+        || !scales.iter().all(|x| x.is_finite())
+        || !(0.0..1.0).contains(&draw)
+        || masks.iter().any(|k| k.count_ones() % 2 != 0)
+    {
+        return Err("invalid four-site GC refinement request".into());
+    }
+    let model = grand(data, state)?;
+    let [current, trial] = masks.map(|key| {
+        (0..8)
+            .filter(|i| key & (1 << i) != 0)
+            .collect::<Vec<usize>>()
+    });
+    let coeff = fit.physical_coefficients(&scales);
+    let (accept, amp, energy) = refinement::decide(&model, &current, &trial, &coeff, draw)?;
+    let peak = fit
+        .coeff
+        .iter()
+        .zip(scales)
+        .map(|(c, s)| c.norm().ln() + s)
+        .fold(f64::NEG_INFINITY, f64::max);
+    Ok(accept.then(|| (amp.log_abs() + peak, energy)))
+}
+
 /// Visit sorted Fock states once during device preparation. Each callback
 /// receives its projection log, selection-rule mask and ordered Hamiltonian
 /// row with coincident targets combined in C order.

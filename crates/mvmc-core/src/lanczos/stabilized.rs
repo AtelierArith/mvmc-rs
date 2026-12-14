@@ -375,6 +375,27 @@ pub struct StabilizedStatistics {
 }
 
 impl StabilizedFit {
+    pub(crate) fn physical_coefficients(&self, log_scale: &[f64]) -> Vec<Amplitude> {
+        let max = self
+            .coeff
+            .iter()
+            .zip(log_scale)
+            .map(|(c, s)| c.norm().ln() + s)
+            .fold(f64::NEG_INFINITY, f64::max);
+        self.coeff
+            .iter()
+            .zip(log_scale)
+            .map(|(&c, &s)| {
+                let scale = s - max;
+                if c == C::ZERO || c.norm().ln() + scale >= f64::MIN_POSITIVE.ln() {
+                    Amplitude::new(rescale(c, scale), 0.)
+                } else {
+                    Amplitude::new(c, scale)
+                }
+            })
+            .collect()
+    }
+
     /// Format the C version-two report for a completed fit and final chain.
     pub fn format_report(
         &self,
@@ -626,24 +647,7 @@ pub(crate) fn run(
     let coeff: Vec<_> = if independent {
         fit.coeff.iter().map(|&c| Amplitude::new(c, 0.)).collect()
     } else {
-        let max = fit
-            .coeff
-            .iter()
-            .zip(&log_scale)
-            .map(|(c, s)| c.norm().ln() + s)
-            .fold(f64::NEG_INFINITY, f64::max);
-        fit.coeff
-            .iter()
-            .zip(log_scale)
-            .map(|(&c, s)| {
-                let scale = s - max;
-                if c == C::ZERO || c.norm().ln() + scale >= f64::MIN_POSITIVE.ln() {
-                    Amplitude::new(rescale(c, scale), 0.)
-                } else {
-                    Amplitude::new(c, scale)
-                }
-            })
-            .collect()
+        fit.physical_coefficients(&log_scale)
     };
     let (mut energies, mut ess) = collective_result(
         schedule.measure(model, &coeff, |b, n| {

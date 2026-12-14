@@ -15,6 +15,9 @@ license = "GPL-3.0-or-later"
 edition = "2021"
 publish = false
 
+[features]
+gc-refinement = ["mvmc-core/gc-refinement"]
+
 [dependencies]
 # Device execution and its C-order CPU reference do not select the CPU faer backend.
 mvmc-core = { path = "../../crates/mvmc-core", default-features = false }
