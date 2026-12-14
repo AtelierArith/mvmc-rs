@@ -1,0 +1,476 @@
+//! Resident dense GC optimization. Keep the measured derivative rows in
+//! tenferro tensors through both contractions and the direct SR solve.
+use super::{
+    invalid,
+    physcal::{upload, Plan},
+    GcSampling,
+};
+use crate::opt;
+use mvmc_core::sr::tenferro::SrProduct;
+use mvmc_expert_parsers::ExpertModeData;
+use num_complex::Complex64;
+use std::path::Path;
+use tenferro_ext::raw_exec::{
+    dot_general_f64_into, with_kernel_exec, with_raw_exec, Arg, DeviceBuffer, RawExec,
+};
+use tenferro_gpu::cuda::CudaEngine;
+use tenferro_tensor::Result;
+
+/// Pre-update energy, second moment, particle moments and the updated C-order parameters.
+pub struct GcSrStep {
+    pub energy: Complex64,
+    pub energy_second_moment: f64,
+    pub number: [f64; 2],
+    pub parameters: Vec<Complex64>,
+}
+
+pub(super) struct Dense {
+    samples: usize,
+    dim: usize,
+    index: DeviceBuffer,
+    scale: DeviceBuffer,
+    derivatives: DeviceBuffer,
+    energy: DeviceBuffer,
+    gram: DeviceBuffer,
+    ho: DeviceBuffer,
+}
+
+impl Dense {
+    fn new(exec: &RawExec<'_, '_>, data: &ExpertModeData) -> Result<Self> {
+        let p = &data.modpara;
+        let samples = p.nvmc_sample as usize;
+        let dim = data
+            .count_variational_parameters()
+            .checked_mul(2)
+            .filter(|&n| {
+                n > 0
+                    && n.checked_mul(n).is_some_and(|v| v <= i32::MAX as usize)
+                    && samples <= i32::MAX as usize / (2 * n)
+            })
+            .ok_or_else(|| invalid("GC SR requires 0 < dim² and 2 × samples × dim <= i32::MAX"))?;
+        let nproj = data.projection_layout().n_proj;
+        if dim != 2 * (nproj + data.slater_params.len()) {
+            return Err(invalid("expected projection and orbital GC parameters"));
+        }
+        let ns = p.nsite as usize;
+        let general = data.i_flg_orbital_general != 0;
+        let gauss = p.nsp_gauss_leg as usize;
+        let w = data
+            .qp_weights
+            .as_ref()
+            .ok_or_else(|| invalid("missing GC quadrature weights"))?;
+        let indices = data
+            .orbital_idx_matrix
+            .as_ref()
+            .ok_or_else(|| invalid("missing GC orbital indices"))?;
+        let signs = data
+            .orbital_sgn_matrix
+            .as_ref()
+            .ok_or_else(|| invalid("missing GC orbital signs"))?;
+        let mut index = Vec::new();
+        let mut scale = Vec::new();
+        // C GC gradient sums both orders of each occupied orbital pair.
+        for q in 0..w.qp_full_weight.len() {
+            let spin = q % gauss;
+            let cs = w.spgl_cos_sin[spin].re;
+            let alpha = [
+                [-cs, w.spgl_cos_cos[spin].re],
+                [-w.spgl_sin_sin[spin].re, cs],
+            ];
+            let map = |r: usize| {
+                let (site, sign) = mvmc_core::qp::translated_site(data, r % ns, 0, q / gauss, true);
+                (if general { site + r / ns * ns } else { site }, sign)
+            };
+            for a in 0..2 * ns {
+                let (i, si) = map(a);
+                for b in 0..2 * ns {
+                    let (j, sj) = map(b);
+                    let slot = indices[i][j] as usize;
+                    if a == b {
+                        index.push(0);
+                        scale.push(0.);
+                    } else if slot < data.slater_params.len() {
+                        let rotation = if general { 1. } else { alpha[a / ns][b / ns] };
+                        index.push((2 * (nproj + slot)) as i32);
+                        scale.push(rotation * (si * sj * signs[i][j]) as f64);
+                    } else {
+                        return Err(invalid("invalid GC derivative index"));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            samples,
+            dim,
+            index: upload(exec, &index)?,
+            scale: upload(exec, &scale)?,
+            derivatives: exec.alloc_f64_tensor(&[dim, 2 * samples])?,
+            energy: exec.alloc_f64_tensor(&[2 * samples, 1])?,
+            gram: exec.alloc_f64_tensor(&[dim, dim])?,
+            ho: exec.alloc_f64_tensor(&[dim, 1])?,
+        })
+    }
+
+    pub(super) fn args(&self, exec: &RawExec<'_, '_>, first: usize) -> Result<[Arg; 7]> {
+        let p = |x| exec.ptr(x).map(Arg::P);
+        Ok([
+            p(&self.index)?,
+            p(&self.scale)?,
+            p(&self.derivatives)?,
+            p(&self.energy)?,
+            Arg::I(self.dim as i32),
+            Arg::I(self.samples as i32),
+            Arg::I(first as i32),
+        ])
+    }
+
+    fn products(&mut self, backend: &mut CudaEngine) -> Result<()> {
+        let gram = SrProduct::gram(self.dim, 2 * self.samples);
+        let ho = SrProduct::energy(self.dim, 2 * self.samples);
+        let d = &self.derivatives;
+        let result = dot_general_f64_into(backend, d, d, &gram.dot, &mut self.gram)
+            .and_then(|_| dot_general_f64_into(backend, d, &self.energy, &ho.dot, &mut self.ho));
+        match result {
+            Err(e) if opt::tensor_product_unavailable(&e) => {
+                with_raw_exec(backend, "gc.sr.products", |exec| {
+                    opt::sr_product(exec, gram, d, d, &self.gram)?;
+                    opt::sr_product(exec, ho, d, &self.energy, &self.ho)
+                })
+            }
+            other => other,
+        }
+    }
+
+    fn solve(&self, exec: &RawExec<'_, '_>, data: &ExpertModeData) -> Result<Vec<Complex64>> {
+        let n = self.dim;
+        let mp = &data.modpara;
+        let module = crate::load_module(exec, opt::SOURCE, opt::KERNELS)?;
+        let p = |x| exec.ptr(x).map(Arg::P);
+        let np = Arg::I(n as i32);
+        let count = Arg::I(self.samples as i32);
+        let flags = upload(
+            exec,
+            &(0..n)
+                .map(|i| i32::from(mvmc_core::sr::component_is_optimized(data, i)))
+                .collect::<Vec<_>>(),
+        )?;
+        let mut values = mvmc_core::pack_parameters(data).map_err(|e| invalid(&e.to_string()))?;
+        if values.len() * 2 != n {
+            return Err(invalid("GC parameter dimension mismatch"));
+        }
+        let params = upload(exec, &values)?;
+        let mean = exec.alloc_f64(n + 1)?;
+        let variance = exec.alloc_f64(n)?;
+        let cutoff = exec.alloc_f64(1)?;
+        let history = exec.alloc_f64(1)?;
+        let rhs = exec.alloc_f64(n)?;
+        let info = exec.alloc_bytes(8)?;
+        let error = exec.alloc_bytes(4)?;
+        let mut status = [0i32];
+        // SAFETY: checked n² and 2*samples*n FP64 spans. The same Opt
+        // kernels use stacked complex rows, one history slot and no weights.
+        // The solve writes both status words before opt_update checks them.
+        unsafe {
+            let len = exec.dpotrf_workspace(exec.ptr(&self.gram)?, n)?;
+            let scratch = exec.alloc_f64(len)?;
+            exec.zero_bytes(exec.ptr(&error)?, 4)?;
+            exec.launch(
+                module.function("opt_means")?,
+                ((n + 1) as u32, 1, 1),
+                256,
+                0,
+                &[
+                    p(&mean)?,
+                    p(&self.derivatives)?,
+                    p(&self.energy)?,
+                    np,
+                    count,
+                    Arg::P(0),
+                    Arg::P(0),
+                ],
+            )?;
+            exec.launch(
+                module.function("opt_variance")?,
+                (n.div_ceil(256) as u32, 1, 1),
+                256,
+                0,
+                &[
+                    p(&variance)?,
+                    p(&self.gram)?,
+                    p(&mean)?,
+                    np,
+                    count,
+                    Arg::P(0),
+                ],
+            )?;
+            exec.launch(
+                module.function("opt_cutoff")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[
+                    p(&cutoff)?,
+                    p(&variance)?,
+                    p(&mean)?,
+                    p(&history)?,
+                    Arg::I(0),
+                    np,
+                    Arg::D(mp.dsr_opt_red_cut),
+                    Arg::I(1),
+                ],
+            )?;
+            let blocks = (n.div_ceil(128) as u32, 1, 1);
+            exec.launch(
+                module.function("opt_system")?,
+                blocks,
+                128,
+                0,
+                &[
+                    p(&self.gram)?,
+                    p(&rhs)?,
+                    p(&self.ho)?,
+                    p(&mean)?,
+                    p(&variance)?,
+                    p(&cutoff)?,
+                    p(&flags)?,
+                    np,
+                    count,
+                    Arg::D(mp.dsr_opt_sta_del),
+                    Arg::D(mp.dsr_opt_step_dt),
+                    Arg::P(0),
+                    Arg::I(1),
+                ],
+            )?;
+            exec.dpotrf_solve(
+                exec.ptr(&self.gram)?,
+                exec.ptr(&rhs)?,
+                n,
+                exec.ptr(&scratch)?,
+                len,
+                exec.ptr(&info)?,
+            )?;
+            // A common Slater rescaling would change relative particle-sector weights.
+            exec.launch(
+                module.function("opt_update")?,
+                blocks,
+                128,
+                0,
+                &[p(&params)?, p(&rhs)?, p(&info)?, p(&error)?, np],
+            )?;
+            exec.download(&mut status, exec.ptr(&error)?)?;
+            if status[0] != 0 {
+                return Err(invalid(&format!(
+                    "GC dense SR failed with device status {}",
+                    status[0]
+                )));
+            }
+            exec.download(&mut values, exec.ptr(&params)?)?;
+        }
+        Ok(values)
+    }
+}
+
+fn sr_plan(data: &ExpertModeData, sampling: GcSampling) -> std::result::Result<Plan, String> {
+    mvmc_core::validation::validate_para_opt(data)?;
+    let mp = &data.modpara;
+    if mp.nsrcg != 0
+        || mp.nsr_opt_itr_step <= 0
+        || !(1..=mp.nsr_opt_itr_step).contains(&mp.nsr_opt_itr_smp)
+    {
+        return Err("GC SR requires dense steps and a valid NSROptItrSmp window".into());
+    }
+    Plan::sampling(data, sampling)
+}
+
+/// Run a single direct SR update from a GC Opt namelist and initial.def.
+/// Both execution modes use resident CUDA sampling and the same tensor contractions.
+pub fn run_gc_sr_step(
+    backend: &mut CudaEngine,
+    namelist: &Path,
+    initial: &Path,
+    sampling: GcSampling,
+) -> std::result::Result<GcSrStep, String> {
+    let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(namelist, false)
+        .map_err(|e| e.to_string())?;
+    if data.modpara.nsr_opt_itr_step != 1 {
+        return Err("run_gc_sr_step requires NSROptItrStep=1".into());
+    }
+    optimize(backend, data, initial, sampling, None)
+}
+
+/// Run direct SR on resident GC chains, writing C-format history and the
+/// NSROptItrSmp restart window. Returns the last step before window averaging.
+pub fn run_gc_opt(
+    device: usize,
+    data: ExpertModeData,
+    initial: &Path,
+    sampling: GcSampling,
+    output: &Path,
+) -> std::result::Result<GcSrStep, String> {
+    opt::with_runtime(device, |backend| {
+        optimize(backend, data, initial, sampling, Some(output))
+    })
+}
+
+fn optimize(
+    backend: &mut CudaEngine,
+    mut data: ExpertModeData,
+    initial: &Path,
+    sampling: GcSampling,
+    output: Option<&Path>,
+) -> std::result::Result<GcSrStep, String> {
+    let plan = sr_plan(&data, sampling)?;
+    let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
+    let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
+    let (mut sr, mut chain) = with_kernel_exec(backend, "gc.sr.init", |exec| {
+        Ok((Dense::new(exec, &data)?, plan.chain(exec, &data, replay)?))
+    })
+    .map_err(|e| e.to_string())?;
+    let steps = data.modpara.nsr_opt_itr_step as usize;
+    let window = steps - data.modpara.nsr_opt_itr_smp as usize;
+    if let Some(path) = output {
+        std::fs::create_dir(path).map_err(|e| e.to_string())?;
+    }
+    for step in 0..steps {
+        let v = with_kernel_exec(backend, "gc.sr.sample", |exec| {
+            plan.run_inner(
+                exec,
+                &data,
+                &state.slater_matrix.slater_elm,
+                &mut chain,
+                step != 0,
+                Some(&sr),
+                |_, _, _| Ok(()),
+            )
+        })
+        .map_err(|e| format!("GC sample step {step}: {e}"))?;
+        sr.products(backend).map_err(|e| e.to_string())?;
+        let parameters = with_raw_exec(backend, "gc.sr.solve", |exec| sr.solve(exec, &data))
+            .map_err(|e| format!("GC SR step {step}: {e}"))?;
+        state.energy.wc = (data.modpara.nvmc_sample as f64).into();
+        state.energy.etot = Complex64::new(v[0], v[1]);
+        state.energy.etot2 = v[2].into();
+        state.energy.sztot = v[3].into();
+        state.energy.sztot2 = v[4].into();
+        state.gc.number = [v[5], v[6]];
+        // C writes history with pre-update parameters, and stores the
+        // post-update parameters with the same energy in the final window.
+        if output.is_some() {
+            mvmc_core::io::output_data(&data, &state, step, output, false)
+                .map_err(|e| e.to_string())?;
+        }
+        mvmc_core::unpack_parameters(&mut data, &parameters).map_err(|e| e.to_string())?;
+        if output.is_some() && step >= window {
+            mvmc_core::io::store_opt_data(&data, &mut state, step - window);
+        }
+        if step + 1 == steps {
+            if output.is_some() {
+                mvmc_core::io::output_opt_data(&data, &state, output).map_err(|e| e.to_string())?;
+            }
+            return Ok(GcSrStep {
+                energy: state.energy.etot,
+                energy_second_moment: v[2],
+                number: state.gc.number,
+                parameters,
+            });
+        }
+        if data.i_flg_orbital_general == 0 {
+            mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
+        } else {
+            mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
+        }
+    }
+    unreachable!("validated positive NSROptItrStep")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenferro_ext::raw_exec::raw_exec_counters;
+    use tenferro_gpu::cuda::cuda_devices;
+    #[test]
+    fn gc_dense_sr_rejects_unsupported_requests() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/gc_811/general/namelist_opt.def");
+        let mut data =
+            mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&file, false).unwrap();
+        sr_plan(&data, GcSampling::CReplay).unwrap();
+        assert!(sr_plan(&data, GcSampling::Xorwow { walkers: 3 }).is_err());
+        data.modpara.nsr_opt_itr_step = 0;
+        assert!(sr_plan(&data, GcSampling::CReplay).is_err());
+        data.modpara.nsr_opt_itr_step = 1;
+        data.modpara.nsrcg = 1;
+        assert!(sr_plan(&data, GcSampling::CReplay).is_err());
+    }
+
+    #[test]
+    #[ignore = "CUDA, one dense GC SR step vs mVMC 1.5.0"]
+    fn gc_dense_sr_matches_c() {
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        for kind in ["general", "ap", "s1"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/gc_811")
+                .join(kind);
+            let run = |backend: &mut CudaEngine, sampling| {
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                let result = run_gc_sr_step(
+                    backend,
+                    &path.join("namelist_opt.def"),
+                    &path.join("initial.def"),
+                    sampling,
+                )
+                .unwrap();
+                eprintln!(
+                    "{kind} {sampling:?} {:?} {:?}",
+                    start.elapsed(),
+                    raw_exec_counters() - before
+                );
+                result
+            };
+            let result = run(&mut backend, GcSampling::CReplay);
+            let read = |file: &str| {
+                std::fs::read_to_string(path.join("expected_opt").join(file))
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|x| x.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let c = read("zqp_opt.dat");
+            let number = read("zvo_gc.dat");
+            assert_eq!(c.len(), 6 + 3 * result.parameters.len());
+            let close = |x: f64, y: f64, eps: f64| {
+                assert!(
+                    (x - y).abs() <= eps * (1. + 10. * y.abs()),
+                    "{kind}: {x} vs {y}"
+                )
+            };
+            // Match the CPU CLI tolerances for the 64-sample GC C fixtures:
+            // integer counts, 8x8 Pfaffian ratios and one regularized update.
+            close(result.number[0], number[0], 1e-14);
+            close(result.number[1], number[1], 1e-14);
+            close(result.energy.re, c[0], 1e-13);
+            close(result.energy.im, c[1], 1e-13);
+            close(result.energy_second_moment, c[3], 1e-13);
+            let mut worst = 0.0_f64;
+            for (z, row) in result.parameters.iter().zip(c[6..].as_chunks::<3>().0) {
+                close(z.re, row[0], 1e-12);
+                close(z.im, row[1], 1e-12);
+                worst = worst.max((z.re - row[0]).abs()).max((z.im - row[1]).abs());
+            }
+            eprintln!("{kind} max component error {worst:e}");
+            let sampling = GcSampling::Xorwow { walkers: 8 };
+            let a = run(&mut backend, sampling);
+            let b = run(&mut backend, sampling);
+            close(a.energy.re, b.energy.re, 1e-13);
+            close(a.energy.im, b.energy.im, 1e-13);
+            close(a.energy_second_moment, b.energy_second_moment, 1e-13);
+            close(a.number[0], b.number[0], 1e-14);
+            close(a.number[1], b.number[1], 1e-14);
+            for (x, y) in a.parameters.iter().zip(&b.parameters) {
+                close(x.re, y.re, 1e-12);
+                close(x.im, y.im, 1e-12);
+            }
+        }
+    }
+}

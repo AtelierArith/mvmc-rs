@@ -596,23 +596,24 @@ extern "C" __global__ void opt_variance(double* variance,const double* gram,
 }
 
 extern "C" __global__ void opt_cutoff(double* cutoff,const double* variance,
-    const double* mean,double* history,int step,int np,double threshold) {
+    const double* mean,double* history,int step,int np,double threshold,int gc) {
   if(threadIdx.x || blockIdx.x) return;
-  double value=0;
-  for(int p=0;p<np;++p) value=fmax(value,fabs(variance[p]));
+  double value=gc?variance[0]:0;
+  for(int p=0;p<np;++p) value=fmax(value,gc?variance[p]:fabs(variance[p]));
   *cutoff=value*threshold; history[step]=mean[np];
 }
 
 extern "C" __global__ void opt_system(double* gram,double* rhs,const double* ho,
     const double* mean,const double* variance,const double* cutoff,const int* flags,
-    int np,int batch,double delta,double dt,const double* total) {
+    int np,int batch,double delta,double dt,const double* total,int gc) {
   int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=np) return;
   const double divisor=total?*total:(double)batch;
-  bool active=flags[i] && variance[i]>*cutoff;
+  // C GC uses stcOptInit (only values strictly below the cutoff are pruned).
+  bool active=flags[i] && (gc?variance[i]>=*cutoff:variance[i]>*cutoff);
   rhs[i]=active?-2*dt*__dsub_rn(ho[i]/divisor,__dmul_rn(mean[np],mean[i])):0;
   for(int j=0;j<np;++j) {
-    bool other=flags[j] && variance[j]>*cutoff;
+    bool other=flags[j] && (gc?variance[j]>=*cutoff:variance[j]>*cutoff);
     double s=opt_covariance(gram[j*np+i],mean[i],mean[j],divisor);
     gram[j*np+i]=active&&other?(i==j?s*(1+delta):s):(i==j?1.0:0.0);
   }

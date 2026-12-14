@@ -1,0 +1,730 @@
+//! Single-output GC PhysCal. Only initialization and final I/O run
+//! on the host. The optional C tape is a single upload for reference replay.
+use super::{invalid, GeneralGcEndpoints, GeneralGcProposal, GeneralGcWalkers, THREADS};
+use mvmc_core::state::{PhysicalQuantities, SlaterElmFlat, VmcOptimizationState};
+use mvmc_expert_parsers::{ExpertModeData, Spin};
+use num_complex::Complex64;
+use sfmt19937::Sfmt19937Rng;
+use std::path::Path;
+use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer, DeviceRng, RawExec};
+use tenferro_gpu::cuda::CudaEngine;
+use tenferro_tensor::Result;
+
+const SOURCE: &str = concat!(
+    include_str!("../pfaffian_panel.cuh"),
+    "\n",
+    include_str!("../resident_complex.cuh"),
+    "\n",
+    include_str!("../grand_canonical.cu"),
+    "\n",
+    include_str!("endpoints.cu"),
+    "\n",
+    include_str!("sampling.cu"),
+    "\n",
+    include_str!("sr.cu"),
+    "\n",
+    include_str!("physcal.cu"),
+);
+const KERNELS: &[&str] = &["gc_start", "gc_check", "gc_measure", "gc_means", "gc_step"];
+
+/// How to initialize and advance GC chains from RndSeed.
+#[derive(Clone, Copy, Debug)]
+pub enum GcSampling {
+    /// Distribute NVMCSample evenly over independent resident walker rows.
+    Xorwow { walkers: usize },
+    /// Replay the single C chain with one precomputed SFMT tape.
+    CReplay,
+}
+
+pub(super) struct Plan {
+    walkers: usize,
+    sites: usize,
+    initial: usize,
+    steps: usize,
+    warm: usize,
+    saved: usize,
+    ops: Vec<i32>,
+    nop: usize,
+    coefficients: Vec<Complex64>,
+}
+
+pub(super) struct Chain {
+    state: GeneralGcWalkers,
+    tape: DeviceBuffer,
+    cursors: DeviceBuffer,
+    rng: Option<DeviceRng>,
+    starts: DeviceBuffer,
+    ops: DeviceBuffer,
+    coefficients: DeviceBuffer,
+}
+
+impl Plan {
+    pub(super) fn initialize(
+        &self,
+        data: &mut ExpertModeData,
+        initial: &Path,
+    ) -> std::result::Result<(VmcOptimizationState, Sfmt19937Rng), String> {
+        use mvmc_expert_parsers::utils::{
+            parameter_init::init_parameter, qp_weight::init_qp_weight,
+        };
+        let mut rng = Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+        init_parameter(data, &mut rng)?;
+        if !mvmc_core::initial_params::read_initial_def(data, initial).map_err(|e| e.to_string())? {
+            return Err("GC requires valid initial parameters".into());
+        }
+        init_qp_weight(data);
+        let mut state = VmcOptimizationState::zeros(
+            self.sites,
+            self.initial / 2,
+            0,
+            0,
+            data.modpara.nmp_trans.unsigned_abs() as usize * data.modpara.nsp_gauss_leg as usize,
+            0,
+            true,
+            data.i_flg_orbital_general != 0,
+        );
+        if data.i_flg_orbital_general == 0 {
+            mvmc_core::slater_update::update_slater_elm(data, &mut state);
+        } else {
+            mvmc_core::slater_update::update_slater_elm_fsz(data, &mut state);
+        }
+        Ok((state, rng))
+    }
+    pub(super) fn new(
+        data: &ExpertModeData,
+        sampling: GcSampling,
+    ) -> std::result::Result<Self, String> {
+        mvmc_core::validation::validate_phys_cal(data)?;
+        if data.modpara.vmc_calc_mode != 1 {
+            return Err("CUDA GC PhysCal requires NVMCCalMode=1".into());
+        }
+        Self::sampling(data, sampling)
+    }
+
+    pub(super) fn sampling(
+        data: &ExpertModeData,
+        sampling: GcSampling,
+    ) -> std::result::Result<Self, String> {
+        let p = &data.modpara;
+        if !p.grand_canonical
+            || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
+            || p.lanczos_mode != 0
+            || p.reweight != 0
+            || p.n_data_qty_smp != 1
+            || p.nsplit_size != 1
+            || p.nex_update_path != 0
+            || p.rnd_seed < 0
+            || !(1..=23170).contains(&p.nsite)
+            || !(-1..=2 * p.nsite).contains(&p.gc_init_nelec)
+            || p.nvmc_warmup < 0
+            || p.nvmc_interval <= 0
+            || p.nvmc_sample <= 0
+        {
+            return Err("CUDA GC requires translation planes, one output, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
+        }
+        for (name, _) in &data.namelist {
+            if !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "modpara"
+                    | "locspin"
+                    | "trans"
+                    | "coulombintra"
+                    | "anomalousterm"
+                    | "anomalousg"
+                    | "onebodyg"
+                    | "twobodyg"
+                    | "gutzwiller"
+                    | "jastrow"
+                    | "spinjastrow"
+                    | "coulombinter"
+                    | "hund"
+                    | "pairhop"
+                    | "exchange"
+                    | "interall"
+                    | "nbodyinterall"
+                    | "nbodyg"
+                    | "orbitalantiparallel"
+                    | "orbital"
+                    | "orbitalgeneral"
+                    | "transsym"
+            ) {
+                return Err(format!("unsupported CUDA GC section {name}"));
+            }
+        }
+        let walkers = match sampling {
+            GcSampling::CReplay => 1,
+            GcSampling::Xorwow { walkers } => walkers,
+        };
+        let sites = p.nsite as usize;
+        let samples = p.nvmc_sample as usize;
+        if walkers == 0 || walkers > i32::MAX as usize || !samples.is_multiple_of(walkers) {
+            return Err("walker count must be positive and divide NVMCSample".into());
+        }
+        let initial = usize::try_from(p.gc_init_nelec).unwrap_or(sites) & !1;
+        let steps = (p.nvmc_interval as usize)
+            .checked_mul(sites)
+            .ok_or("GC interval overflow")?;
+        let warm = p.nvmc_warmup as usize;
+        let saved = samples / walkers;
+        (warm + saved)
+            .checked_mul(steps)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_add(initial))
+            .filter(|&n| n <= isize::MAX as usize / 4)
+            .ok_or("GC random stream too large")?;
+        // Signed, one-based spin-orbitals keep zero available for padding.
+        let id = |i: i64, s: Spin| -> std::result::Result<i32, String> {
+            if !(0..p.nsite).contains(&i) {
+                return Err("GC operator site out of bounds".into());
+            }
+            Ok((1 + i + s.as_code() as i64 * p.nsite) as i32)
+        };
+        let pair = |[kind, i, s, j, t]: [usize; 5]| -> std::result::Result<[i32; 4], String> {
+            if kind > 1 || i >= sites || j >= sites || s > 1 || t > 1 || (i, s) == (j, t) {
+                return Err("invalid GC anomalous pair".into());
+            }
+            let sign = if kind == 1 { 1 } else { -1 };
+            Ok([
+                sign * (1 + i + s * sites) as i32,
+                sign * (1 + j + t * sites) as i32,
+                0,
+                0,
+            ])
+        };
+        let normal = |factors: &[[usize; 4]]| -> std::result::Result<Vec<i32>, String> {
+            let mut words = Vec::with_capacity(2 * factors.len());
+            for &[i, s, j, t] in factors {
+                if i >= sites || j >= sites || s > 1 || t > 1 {
+                    return Err("invalid GC normal product".into());
+                }
+                words.push((1 + i + s * sites) as i32);
+                words.push(-((1 + j + t * sites) as i32));
+            }
+            Ok(words)
+        };
+        let mut ops: Vec<Vec<i32>> = Vec::new();
+        let mut coefficients = Vec::new();
+        for t in &data.coulomb_intra_terms {
+            let up = id(t.site, Spin::Up)?;
+            let dn = id(t.site, Spin::Down)?;
+            ops.push(vec![up, -up, dn, -dn]);
+            coefficients.push(Complex64::from(t.value));
+        }
+        // A zero prefix reserves grouped operators in gc_measure. The
+        // exchange coefficient multiplies the sum of both spin products.
+        for t in &data.coulomb_inter_terms {
+            ops.push(vec![
+                0,
+                1,
+                id(t.site1, Spin::Up)? - 1,
+                id(t.site2, Spin::Up)? - 1,
+            ]);
+            coefficients.push(t.value.into());
+        }
+        for t in &data.hund_terms {
+            ops.push(vec![
+                0,
+                2,
+                id(t.site1, Spin::Up)? - 1,
+                id(t.site2, Spin::Up)? - 1,
+            ]);
+            coefficients.push((-t.value).into());
+        }
+        for t in &data.transfer_terms {
+            ops.push(vec![id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
+            coefficients.push(-t.value);
+        }
+        for t in &data.pair_hop_terms {
+            ops.push(vec![
+                id(t.site1, Spin::Up)?,
+                -id(t.site2, Spin::Up)?,
+                id(t.site1, Spin::Down)?,
+                -id(t.site2, Spin::Down)?,
+            ]);
+            coefficients.push(t.value.into());
+        }
+        for t in &data.exchange_terms {
+            let (a, b, c, d) = (
+                id(t.site1, Spin::Up)?,
+                id(t.site2, Spin::Up)?,
+                id(t.site1, Spin::Down)?,
+                id(t.site2, Spin::Down)?,
+            );
+            ops.push(vec![0, 3, a, -b, d, -c, c, -d, b, -a]);
+            coefficients.push(t.value.into());
+        }
+        for t in &data.inter_all_terms {
+            ops.push(normal(&[
+                [t.site0, t.spin0, t.site1, t.spin1].map(|i| i as usize),
+                [t.site2, t.spin2, t.site3, t.spin3].map(|i| i as usize),
+            ])?);
+            coefficients.push(t.value);
+        }
+        for (f, z) in &data.n_body_inter_all {
+            ops.push(normal(f)?);
+            coefficients.push(*z);
+        }
+        for &(f, z) in &data.anomalous_terms {
+            ops.push(pair(f)?.to_vec());
+            coefficients.push(z);
+        }
+        for t in &data.green_one_terms {
+            ops.push(vec![id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
+        }
+        for t in &data.green_two_terms {
+            ops.push(vec![
+                id(t.site1, t.spin1)?,
+                -id(t.site2, t.spin2)?,
+                id(t.site3, t.spin3)?,
+                -id(t.site4, t.spin4)?,
+            ]);
+        }
+        for f in &data.n_body_g {
+            ops.push(normal(f)?);
+        }
+        for &f in &data.anomalous_g {
+            ops.push(pair(f)?.to_vec());
+        }
+        if ops.len() > (i32::MAX as usize - 7) / 2 || coefficients.iter().any(|z| !z.is_finite()) {
+            return Err("invalid GC operator table".into());
+        }
+        let nop = ops.len();
+        let mut packed = vec![0; nop + 1];
+        for (k, product) in ops.into_iter().enumerate() {
+            packed[k] = i32::try_from(packed.len()).map_err(|_| "GC operator table too large")?;
+            packed.extend(product);
+        }
+        packed[nop] = i32::try_from(packed.len()).map_err(|_| "GC operator table too large")?;
+        Ok(Self {
+            walkers,
+            sites,
+            initial,
+            steps,
+            warm,
+            saved,
+            ops: packed,
+            nop,
+            coefficients,
+        })
+    }
+
+    pub(super) fn run(
+        &self,
+        exec: &RawExec<'_, '_>,
+        data: &ExpertModeData,
+        slater: &SlaterElmFlat<Complex64>,
+        replay: Option<&mut Sfmt19937Rng>,
+        on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
+    ) -> Result<Vec<f64>> {
+        let mut chain = self.chain(exec, data, replay)?;
+        self.run_inner(exec, data, slater, &mut chain, false, None, on_save)
+    }
+
+    pub(super) fn chain(
+        &self,
+        exec: &RawExec<'_, '_>,
+        data: &ExpertModeData,
+        replay: Option<&mut Sfmt19937Rng>,
+    ) -> Result<Chain> {
+        let count = self.walkers;
+        let state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
+        let (sectors, projected, _) =
+            mvmc_core::gc::initial_support(data).map_err(|e| invalid(&e))?;
+        let spin = if data.i_flg_orbital_general != 0 {
+            -2
+        } else {
+            projected.map_or(-1, |s| s as i32)
+        };
+        let sweeps = self.warm.max(1) + self.saved;
+        // One column per walker. Reserve the longest possible bridge path,
+        // all C startup attempts and extra rejected bounded draws. The
+        // device detects exhaustion instead of discarding a rejection.
+        let startup: usize = sectors
+            .iter()
+            .map(|&n| {
+                let limit = if n == 0 || n == 2 * self.sites {
+                    1
+                } else {
+                    100
+                };
+                limit * (n + usize::from(spin > 0))
+            })
+            .sum();
+        let per_move = match spin {
+            -2 => 4,
+            -1 => 5,
+            _ => (2 * self.sites + 2).max(6),
+        };
+        let capacity = self
+            .steps
+            .checked_mul(sweeps)
+            .and_then(|n| n.checked_mul(per_move))
+            .and_then(|n| {
+                n.checked_mul(if replay.is_some() && data.modpara.vmc_calc_mode == 0 {
+                    data.modpara.nsr_opt_itr_step as usize
+                } else {
+                    1
+                })
+            })
+            .and_then(|n| n.checked_add(startup + if spin == -2 { 0 } else { 256 }))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| invalid("GC random tape too large"))?;
+        let words = capacity
+            .checked_mul(count)
+            .filter(|&n| n <= isize::MAX as usize / 4)
+            .ok_or_else(|| invalid("GC random tape allocation overflow"))?;
+        let cursors = exec.alloc_bytes(4 * count)?;
+        // SFMT replay preserves every unused word between updates. The GPU
+        // generator advances continuously and refills one bounded slab per step.
+        let (tape, rng) = if let Some(sfmt) = replay {
+            let mut host = Vec::new();
+            host.try_reserve_exact(words)
+                .map_err(|_| invalid("cannot allocate GC replay tape"))?;
+            host.extend((0..words).map(|_| sfmt.gen_rand32()));
+            (upload(exec, &host)?, None)
+        } else {
+            let rng = DeviceRng::new(exec, data.modpara.rnd_seed as u64)?;
+            let tape = exec.alloc_bytes(4 * words)?;
+            (tape, Some(rng))
+        };
+        Ok(Chain {
+            state,
+            tape,
+            cursors,
+            rng,
+            starts: upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
+            ops: upload(exec, &self.ops)?,
+            coefficients: upload(exec, &self.coefficients)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_inner(
+        &self,
+        exec: &RawExec<'_, '_>,
+        data: &ExpertModeData,
+        slater: &SlaterElmFlat<Complex64>,
+        chain: &mut Chain,
+        resume: bool,
+        sr: Option<&super::sr::Dense>,
+        mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
+    ) -> Result<Vec<f64>> {
+        let count = self.walkers;
+        let Chain {
+            state,
+            tape,
+            cursors,
+            rng,
+            starts,
+            ops,
+            coefficients,
+        } = chain;
+        let capacity = tape.byte_len() / 4 / count;
+        if let Some(rng) = rng {
+            rng.fill_u32(exec, tape, capacity * count)?;
+        }
+        let warm = if resume { 1 } else { self.warm };
+        let sweeps = warm + self.saved;
+        let (_, projected, triplet) =
+            mvmc_core::gc::initial_support(data).map_err(|e| invalid(&e))?;
+        let spin = if data.i_flg_orbital_general != 0 {
+            -2
+        } else {
+            projected.map_or(-1, |s| s as i32)
+        };
+        let mut m = GeneralGcEndpoints::for_chain(exec, state, data, slater, spin, triplet)?;
+        let fields = 7 + 2 * (self.nop - self.coefficients.len());
+        let total = fields
+            .checked_mul(count)
+            .filter(|&n| n <= isize::MAX as usize / 8)
+            .ok_or_else(|| invalid("GC sums too large"))?;
+        let sums = exec.alloc_f64(total)?;
+        let result = exec.alloc_f64(fields + 1)?;
+        let error = exec.alloc_bytes(4)?;
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let ptr = |buffer: &DeviceBuffer| exec.ptr(buffer).map(Arg::P);
+        let grid = ((count as u32).div_ceil(THREADS), 1, 1);
+        let walkers = Arg::I(count as i32);
+        // SAFETY: one walker per block with its own scratch and bounded
+        // tape column. Each sector is even and within the orbital capacity.
+        unsafe {
+            exec.zero_bytes(exec.ptr(&sums)?, sums.byte_len())?;
+            exec.zero_bytes(exec.ptr(&error)?, 4)?;
+            exec.launch(
+                module.function(KERNELS[0])?,
+                (count as u32, 1, 1),
+                THREADS,
+                0,
+                &[
+                    ptr(&state.current)?,
+                    ptr(tape)?,
+                    Arg::I(capacity as i32),
+                    ptr(cursors)?,
+                    ptr(&error)?,
+                    Arg::I(state.orbitals),
+                    ptr(starts)?,
+                    Arg::I((starts.byte_len() / 4) as i32),
+                    ptr(&m.slater)?,
+                    ptr(&m.scratch)?,
+                    ptr(&m.weights)?,
+                    Arg::I(m.planes),
+                    Arg::I(i32::from(m.empty_zero)),
+                    Arg::I(spin),
+                    Arg::I(i32::from(triplet)),
+                    Arg::I(i32::from(resume)),
+                    Arg::I(i32::from(rng.is_none())),
+                ],
+            )?;
+        }
+        for sweep in 0..sweeps {
+            for _ in 0..self.steps {
+                // SAFETY: one checked row and cursor per thread. The general
+                // path only writes the four-word proposal tape here.
+                unsafe {
+                    exec.launch(
+                        module.function(KERNELS[4])?,
+                        grid,
+                        THREADS,
+                        0,
+                        &[
+                            ptr(&state.current)?,
+                            ptr(&state.candidate)?,
+                            ptr(&state.probabilities)?,
+                            ptr(&state.tape)?,
+                            ptr(tape)?,
+                            Arg::I(capacity as i32),
+                            ptr(cursors)?,
+                            ptr(&error)?,
+                            Arg::I(state.orbitals),
+                            walkers,
+                            Arg::I(spin),
+                        ],
+                    )?;
+                }
+                if spin == -2 {
+                    state.enqueue_proposal(exec, &state.tape)?;
+                }
+                GeneralGcProposal(state).evaluate_and_commit(exec, &mut m)?;
+                // SAFETY: one decision per walker and one sticky i32 flag.
+                unsafe {
+                    exec.launch(
+                        module.function(KERNELS[1])?,
+                        grid,
+                        THREADS,
+                        0,
+                        &[ptr(state.decisions())?, ptr(&error)?, walkers],
+                    )?;
+                }
+            }
+            if sweep < warm {
+                continue;
+            }
+            let sr_args = if let Some(sr) = sr {
+                sr.args(exec, (sweep - warm) * count)?
+            } else {
+                [
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::I(0),
+                    Arg::I(0),
+                    Arg::I(0),
+                ]
+            };
+            // SAFETY: one block per walker, pair products stay within the
+            // full spin-orbital capacity, and the proposal scratch is now free for reuse.
+            unsafe {
+                exec.launch(
+                    module.function(KERNELS[2])?,
+                    (count as u32, 1, 1),
+                    THREADS,
+                    0,
+                    &[
+                        ptr(&state.current)?,
+                        ptr(&state.candidate)?,
+                        ptr(&m.slater)?,
+                        ptr(&m.terms)?,
+                        ptr(&m.parameters)?,
+                        ptr(&m.difference)?,
+                        ptr(&m.scratch)?,
+                        Arg::I(state.orbitals),
+                        Arg::I(m.nterms),
+                        Arg::I(m.nproj),
+                        Arg::I(m.spin_offset),
+                        ptr(&m.weights)?,
+                        Arg::I(m.planes),
+                        Arg::I(i32::from(m.empty_zero)),
+                        Arg::I(spin),
+                        Arg::I(i32::from(triplet)),
+                        ptr(ops)?,
+                        ptr(coefficients)?,
+                        Arg::I(self.coefficients.len() as i32),
+                        Arg::I(self.nop as i32),
+                        ptr(&sums)?,
+                        ptr(&error)?,
+                        sr_args[0],
+                        sr_args[1],
+                        sr_args[2],
+                        sr_args[3],
+                        sr_args[4],
+                        sr_args[5],
+                        sr_args[6],
+                    ],
+                )?;
+            }
+            // Saved-sweep consumers observe the committed rows after gc_measure.
+            on_save(exec, state, cursors)?;
+        }
+        let mut values = vec![0.; fields + 1];
+        // SAFETY: each field reads one column of sums. The result has one
+        // additional slot for the error flag and download waits for completion.
+        unsafe {
+            exec.launch(
+                module.function(KERNELS[3])?,
+                ((fields as u32).div_ceil(THREADS), 1, 1),
+                THREADS,
+                0,
+                &[
+                    ptr(&sums)?,
+                    ptr(&error)?,
+                    ptr(&result)?,
+                    Arg::I(fields as i32),
+                    walkers,
+                    Arg::D(data.modpara.nvmc_sample as f64),
+                ],
+            )?;
+            exec.download(&mut values, exec.ptr(&result)?)?;
+        }
+        let status = values.pop().unwrap() as i32;
+        if status & 16 != 0 {
+            return Err(invalid("GC restored row lost support after SR update"));
+        }
+        if status & 8 != 0 {
+            return Err(invalid("GC SR produced a nonfinite log derivative"));
+        }
+        if status & 2 != 0 {
+            return Err(invalid("GC random tape exhausted during bounded draws"));
+        }
+        if status & 4 != 0 {
+            return Err(invalid("GC initial sectors exhausted at zero amplitude"));
+        }
+        if status != 0 || values.iter().any(|x: &f64| !x.is_finite()) {
+            return Err(invalid("invalid GC endpoint or measurement"));
+        }
+        Ok(values)
+    }
+}
+
+pub(super) fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer> {
+    let buffer = exec.alloc_bytes(std::mem::size_of_val(values))?;
+    if !values.is_empty() {
+        // SAFETY: exact-size destination and initialized scalar or array inputs.
+        unsafe {
+            exec.upload(exec.ptr(&buffer)?, values)?;
+        }
+    }
+    Ok(buffer)
+}
+
+/// Run one indexed GC PhysCal output. Supported sections are
+/// OrbitalGeneral or OrbitalAntiParallel, TransSym, Gutzwiller, Jastrow,
+/// SpinJastrow, Trans, Coulomb, Hund, PairHop, Exchange, InterAll,
+/// NBodyInterAll, AnomalousTerm, AnomalousG, OneBodyG, direct TwoBodyG and NBodyG.
+pub fn run_gc_physcal(
+    backend: &mut CudaEngine,
+    namelist: &Path,
+    initial: &Path,
+    output: &Path,
+    sampling: GcSampling,
+) -> std::result::Result<(), String> {
+    let input = mvmc_core::ExpertInput::parse_namelist(namelist)?;
+    let plan = Plan::new(input.data(), sampling)?;
+    execute_physcal(backend, input, initial, output, sampling, plan)
+}
+
+/// Validate an already parsed Expert input before opening the resident CUDA engine.
+pub fn run_gc_physcal_input(
+    input: mvmc_core::ExpertInput,
+    initial: &Path,
+    output: &Path,
+    sampling: GcSampling,
+    device: usize,
+) -> std::result::Result<(), String> {
+    let plan = Plan::new(input.data(), sampling)?;
+    crate::opt::with_runtime(device, |backend| {
+        execute_physcal(backend, input, initial, output, sampling, plan)
+    })
+}
+
+fn execute_physcal(
+    backend: &mut CudaEngine,
+    input: mvmc_core::ExpertInput,
+    initial: &Path,
+    output: &Path,
+    sampling: GcSampling,
+    plan: Plan,
+) -> std::result::Result<(), String> {
+    let (mut data, _) = input.into_parts();
+    let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
+    let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
+    let v = with_kernel_exec(backend, "gc.physcal", |exec| {
+        plan.run(
+            exec,
+            &data,
+            &state.slater_matrix.slater_elm,
+            replay,
+            |_, _, _| Ok(()),
+        )
+    })
+    .map_err(|e| e.to_string())?;
+    state.energy.wc = (data.modpara.nvmc_sample as f64).into();
+    state.energy.etot = Complex64::new(v[0], v[1]);
+    state.energy.etot2 = v[2].into();
+    state.energy.sztot = v[3].into();
+    state.energy.sztot2 = v[4].into();
+    state.gc.number = [v[5], v[6]];
+    state
+        .gc
+        .anomalous
+        .resize(data.anomalous_g.len(), Complex64::ZERO);
+    let mut phys =
+        PhysicalQuantities::zeros(data.green_one_terms.len(), 0, data.green_two_terms.len());
+    phys.phys_n_body_g
+        .resize(data.n_body_g.len(), Complex64::ZERO);
+    for (dst, &[re, im]) in phys
+        .phys_cis_ajs
+        .iter_mut()
+        .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
+        .chain(&mut phys.phys_n_body_g)
+        .chain(&mut state.gc.anomalous)
+        .zip(v[7..].as_chunks::<2>().0)
+    {
+        *dst = Complex64::new(re, im);
+    }
+    state.phys_quantities = Some(phys);
+    mvmc_core::io::output_phys_data(&data, &state, 0, Some(output), false)
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn general_gc_physcal_rejects_unsupported_inputs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
+    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+        root.join("namelist.def"),
+        false,
+    )
+    .unwrap();
+    Plan::new(&data, GcSampling::CReplay).unwrap();
+    for walkers in [0, 3, 65] {
+        assert!(Plan::new(&data, GcSampling::Xorwow { walkers }).is_err());
+    }
+    data.namelist.push(("Twist".into(), "v.def".into()));
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    data.namelist.pop();
+    data.modpara.nmp_trans = 0;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    data.modpara.nmp_trans = -1;
+    data.modpara.vmc_calc_mode = 0;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+}

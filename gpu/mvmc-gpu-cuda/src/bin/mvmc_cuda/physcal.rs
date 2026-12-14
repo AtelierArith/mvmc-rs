@@ -6,7 +6,10 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N]
+Grand-canonical inputs use XORWOW with NVMCSample total samples and
+NVMCSample walkers by default. --walkers must divide NVMCSample.
+For a single C reference stream use --gc-c-replay instead.
 Warmup and interval each allow up to 2147483647 proposals per walker.
 Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
@@ -22,12 +25,28 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         println!("{HELP}");
         return Ok(());
     }
-    let window_greens = args.iter().any(|s| s == "--green-windows");
-    let paths: Vec<_> = args
-        .iter()
-        .filter(|s| *s != "--green-windows")
-        .map(PathBuf::from)
-        .collect();
+    let mut paths = Vec::new();
+    let mut walkers = None;
+    let mut replay = false;
+    let mut window_greens = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--green-windows") => window_greens = true,
+            Some("--gc-c-replay") => replay = true,
+            Some("--walkers") if walkers.is_none() => {
+                let n = iter
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or("--walkers requires a positive integer")?;
+                walkers = Some(n);
+            }
+            Some(s) if s.starts_with("--") => return Err(HELP.into()),
+            _ => paths.push(PathBuf::from(arg)),
+        }
+    }
     if paths.len() != 3 {
         return Err(HELP.into());
     }
@@ -36,8 +55,37 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     }
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
     let controls = &input.data().modpara;
+    if controls.grand_canonical {
+        use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
+        if window_greens || (replay && walkers.is_some()) {
+            return Err(
+                "GC PhysCal excludes Green windows and combining --walkers with --gc-c-replay"
+                    .into(),
+            );
+        }
+        let prefix = &controls.c_data_file_head;
+        if !prefix.is_empty() && Path::new(prefix).file_name() != Some(prefix.as_ref()) {
+            return Err("CDataFileHead must be a file prefix within the output directory".into());
+        }
+        let sampling = if replay {
+            GcSampling::CReplay
+        } else {
+            GcSampling::Xorwow {
+                walkers: walkers.unwrap_or(
+                    usize::try_from(controls.nvmc_sample).map_err(|_| "invalid GC sample count")?,
+                ),
+            }
+        };
+        return run_gc_physcal_input(input, &paths[1], &paths[2], sampling, 0);
+    }
+    if replay {
+        return Err("--gc-c-replay requires a grand-canonical input".into());
+    }
     if controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0 {
         use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
+        if walkers.is_some() {
+            return Err("stabilized PhysCal uses one chain".into());
+        }
         if window_greens {
             return Err("stabilized PhysCal does not produce Green windows".into());
         }
@@ -62,6 +110,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         input,
         PhysCalConfig {
             opt_para: Some(paths[1].clone()),
+            walkers,
             window_greens,
             ..Default::default()
         },
@@ -208,6 +257,43 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn gc_cli_dispatches_replay_and_resident_walkers() {
+        let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/ap");
+        let out = std::env::temp_dir().join(format!("gc-cli-{}", std::process::id()));
+        let mut args = vec![
+            case.join("namelist.def").into_os_string(),
+            case.join("initial.def").into_os_string(),
+            out.clone().into_os_string(),
+            OsString::from("--gc-c-replay"),
+        ];
+        run(&args).unwrap();
+        let read = |p: PathBuf| {
+            fs::read_to_string(p)
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let got = read(out.join("zvo_out_001.dat"));
+        let reference = read(case.join("expected/zvo_out_001.dat"));
+        assert_eq!(got.len(), reference.len());
+        for (a, b) in got.iter().zip(reference) {
+            // Same small-system contraction bounds as the GC library tests.
+            assert!((a - b).abs() <= 1e-13 + 1e-12 * b.abs());
+        }
+        fs::remove_dir_all(&out).unwrap();
+        args.pop();
+        args.extend(["--walkers".into(), "3".into()]);
+        assert!(run(&args).unwrap_err().contains("divide NVMCSample"));
+        assert!(!out.exists());
+        *args.last_mut().unwrap() = "8".into();
+        run(&args).unwrap();
+        assert!(out.join("zvo_anomalousg_001.dat").is_file());
+        fs::remove_dir_all(out).unwrap();
+    }
 
     #[test]
     #[ignore = "requires CUDA"]
