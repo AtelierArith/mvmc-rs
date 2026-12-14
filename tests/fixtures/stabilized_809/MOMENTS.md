@@ -92,8 +92,8 @@ CUDA_VISIBLE_DEVICES=1 cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \
 
 The host builds the Slater planes using the existing CPU setup. The first
 kernel evaluates all balanced occupation keys (36 in the original fixtures) with the resident complex
-Pfaffian routine. As in that routine the unprojected orbital Pfaffian
-must fit in double precision. The kernel adds the complete on-site
+Pfaffian routine. The shared elimination returns a phase and log magnitude
+by normalizing each pivot. The kernel adds the complete on-site
 projection to the log magnitude once. Adding each site's exponent to
 the Pfaffian separately introduced an extra rounding at +400. The
 second kernel applies the sparse Hamiltonian in sorted Fock order.
@@ -242,3 +242,33 @@ host model prepared took 186.3 ms for six, 29.3 ms for spin and 160.6 ms
 for eight, including the first module load for six. Each used two uploads,
 two downloads and four synchronizations. Upload/download bytes were
 186040/4616, 8200/7208 and 3218616/4616 respectively.
+
+## Orbital scaling and subnormal products
+
+Use the real order-two input described above on Linux x86_64. The GCC
+and OpenBLAS environment is the same as for six.dat. Generate three
+restart files from lanczos2_809/real/zqp_opt.dat with GNU awk, replacing
+the first field of each orbital triple. Run from tests/fixtures/stabilized_809.
+
+```sh
+for k in 600 -600 -mixed; do
+  awk -v k="$k" '{n=k=="-mixed"?13:10; e=n==13?-600:k; for(i=n;i<=NF;i+=3) $i=sprintf("%.18e",$i*(2^e)); print}' \
+    ../lanczos2_809/real/zqp_opt.dat > "orbitals$k.def"
+done
+```
+
+For each restart run `vmc.out -e namelist.def orbitals$k.def` in a
+separate input directory. Repeat with the trace probe above. Both uniform
+rescalings give real2.dat and all 512 triples in state.txt. C parameter.c
+rescales the canonical Slater entries by D_AmpMax divided by their largest
+magnitude. Altering an already prepared table would bypass that operation
+and change the pilot floor relative to the powers.
+
+The mixed case preserves entry (0,0) and scales the rest by 2^-600.
+Save zvo_pl_out_001.dat and the two trace streams as orbitals-mixed.dat
+and orbitals-mixed.state. For key 204 both spins occupy sites 2 and 3.
+The product of pivots falls below the smallest positive binary64 subnormal.
+The CUDA test checks that its log remains finite, compares every trace
+triple and uses the original report bounds for all eleven fields.
+The maximum absolute report differences were 8.53e-14 for uniform
+rescaling and 6.75e-14 for the mixed case on witch.

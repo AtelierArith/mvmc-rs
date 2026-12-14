@@ -654,3 +654,59 @@ fn stabilized_projected_and_spin_sectors_match_c() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_orbital_scales_preserve_c_report_and_streams() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let case = &cases()[0];
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for scale in ["600", "-600", "-mixed"] {
+        let root = fixtures.join("stabilized_809");
+        let mut data = mvmc_core::prepare_phys_cal_from_namelist(
+            fixtures.join("lanczos2_809/real/namelist.def"),
+            root.join(format!("orbitals{scale}.def")),
+            "cmp",
+            None,
+        )
+        .unwrap()
+        .data;
+        data.modpara.lanczos_estimator_mode = 1;
+        let model = CanonicalLanczos::prepare(data).unwrap();
+        let mut diag = Diagnostics::default();
+        let report = model.execute(&mut engine, Some(&mut diag)).unwrap();
+        let values = report
+            .format_report()
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect::<Vec<_>>();
+        if scale == "-mixed" {
+            // Only (0,0) is unscaled. Up/down electrons at sites 2 and 3
+            // have a nonzero degree-two product below the subnormal range.
+            let log = diag.powers[204 * 12 + 2];
+            assert!(log.is_finite() && log < f64::from_bits(1).ln(), "{log}");
+            let expected = std::fs::read_to_string(root.join("orbitals-mixed.state"))
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse::<u64>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(diag.trace, expected);
+            let row = std::fs::read_to_string(root.join("orbitals-mixed.dat"))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>();
+            check_numeric("mixed orbital report", &values, &row);
+        } else {
+            // The C restart rescaling removes the common factor before sampling.
+            assert_eq!(diag.trace, case.trace);
+            check_numeric("scaled orbital report", &values, &case.report);
+        }
+    }
+}
