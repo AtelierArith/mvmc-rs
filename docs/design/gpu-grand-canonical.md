@@ -7,12 +7,12 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | --- | --- |
 | Initialization | The runner draws even sectors, retries nodes and respects exact spin selection rules. Library callers may instead supply ordered rows. |
 | Proposal | Hop, pair addition and pair removal for general and antiparallel orbitals. Spin projection adds bridge moves. |
-| Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow and SpinJastrow. Vacuum through full filling. |
+| Endpoints | Fixed complex Slater table with translation and Gauss-Legendre spin projection, Gutzwiller, Jastrow, SpinJastrow, real DH2 and DH4. Vacuum through full filling. |
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG and AnomalousG. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
 | Stabilized Lanczos | [First step for four sites](gpu-gc-stabilized.md) via resident-physcal. |
-| Outstanding | DH terms, Twist and high-precision Lanczos refinement. |
+| Outstanding | Twist and high-precision Lanczos refinement. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -362,3 +362,19 @@ one-body bounds of 1e-13 absolute and 1e-12 relative. On witch the
 second test-profile run took 56.88 ms for C replay and 16.62 ms for
 eight XORWOW walkers. Uploads totaled 9,332 bytes in nine calls and
 3,600 bytes in eight calls. Both downloaded 704 bytes once with two waits.
+
+## Real doublon-holon factors
+
+[DH2 and DH4](../../tests/fixtures/gc_952/README.md) use the canonical
+neighbor table packer and device index function for changed occupations
+and dense SR derivatives. Integer differences feed the ordered projection
+sum. The tenferro SR products and solver are unchanged. For all 64 saved
+rows the device occupations match C, and the core counters evaluated on
+those occupations match the C projection records. The continuation check
+compares the next 624 SFMT words. The existing complex-ratio bounds apply.
+The largest optimized parameter difference was 5.58e-15.
+
+On witch in test profile C replay took 57.75 ms for PhysCal and 46.54 ms
+for one dense SR step. The runs uploaded 9,408 and 10,832 bytes in nine
+and thirteen calls and downloaded 576 and 932 bytes in one and three calls,
+respectively. There were two and seven waits.

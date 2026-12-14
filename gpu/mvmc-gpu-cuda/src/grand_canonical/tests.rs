@@ -497,11 +497,13 @@ fn check_physcal(case: &str, bytes: u64) {
         ]
         .into_iter()
         .chain((case == "gc_953").then_some(("zvo_cisajscktaltex_001.dat", 1e-13, 1e-12)))
-        .chain((!matches!(case, "gc_811/general" | "gc_952" | "gc_953")).then_some((
-            "zvo_anomalousg_001.dat",
-            1e-13,
-            1e-12,
-        )))
+        .chain(
+            (!matches!(case, "gc_811/general" | "gc_952" | "gc_953")).then_some((
+                "zvo_anomalousg_001.dat",
+                1e-13,
+                1e-12,
+            )),
+        )
         .chain(matches!(case, "gc_811/ap" | "gc_811/s1").then_some((
             "zvo_NBodyG_001.dat",
             1e-13,
