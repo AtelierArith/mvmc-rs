@@ -1,7 +1,7 @@
 # Resident grand-canonical PhysCal and dense SR
 
 [Issue #822](https://github.com/AtelierArith/mvmc-rs/issues/822) remains open.
-Use the dedicated GC PhysCal runner or the dense SR library function below. The standard mvmc-cuda commands still reject grand-canonical inputs.
+The standard resident commands select the GC runner for NGrandCanonical=1.
 
 | Stage | Library support |
 | --- | --- |
@@ -69,6 +69,25 @@ tables, moves, probabilities, decisions and tape use another 11,776 bytes.
 This excludes driver, allocator and cuRAND internals.
 
 ## GC PhysCal
+
+Run `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`.
+The parameter file uses the six diagnostics and parameter triples of
+initial.def or zqp_opt.dat. The CLI writes C-format GC measurement files
+using the PhysCal writer. It rejects an existing output directory and
+`--green-windows`.
+
+For XORWOW the default is one walker per requested sample. Set
+`--walkers N` to save multiple samples per walker. N must divide
+NVMCSample. For example, 8 walkers and NVMCSample 64 save 8 samples
+per walker. The resulting random streams depend on the walker count.
+Use `--gc-c-replay` alone for the CPU reference proposal stream.
+The deterministic AP fixture demonstrates both calls from the repo root.
+
+```sh
+case_dir=tests/fixtures/gc_811/ap
+mvmc-cuda resident-physcal "$case_dir/namelist.def" "$case_dir/initial.def" out-ap --walkers 8
+mvmc-cuda resident-physcal "$case_dir/namelist.def" "$case_dir/initial.def" out-c --gc-c-replay
+```
 
 [run_gc_physcal](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal.rs)
 executes one indexed measurement with a prepared initial parameter file.

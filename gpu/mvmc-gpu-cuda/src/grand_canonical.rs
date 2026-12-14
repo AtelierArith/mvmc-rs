@@ -1,7 +1,7 @@
 //! Resident moves, endpoint evaluation, PhysCal and a dense SR step for general and anti-parallel GC.
 
 mod physcal;
-pub use physcal::{run_gc_physcal, GcSampling};
+pub use physcal::{run_gc_physcal, run_gc_physcal_input, GcSampling};
 mod sr;
 pub use sr::{run_gc_sr_step, GcSrStep};
 
