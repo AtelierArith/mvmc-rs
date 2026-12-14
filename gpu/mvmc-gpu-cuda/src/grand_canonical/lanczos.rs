@@ -23,10 +23,13 @@ const SOURCE: &str = concat!(
 const KERNELS: &[&str] = &["gc_pl_base", "gc_pl_powers", "gc_pl_measure", "gc_pl_final"];
 const STATES: usize = 256;
 const OUTPUT: usize = 46 + 16 * 3;
+const CHECKPOINT: usize = 10;
 
 /// Input for a single four-site stabilized GC bin, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
+    #[cfg(feature = "gc-refinement")]
+    exact: Box<(ExpertModeData, VmcOptimizationState)>,
     planes: i32,
     samples: usize,
     blocks: usize,
@@ -44,6 +47,8 @@ pub struct GcLanczosReport {
     pub effective_samples: f64,
     pub tau_int: f64,
     pub number_report: String,
+    /// Number of ambiguous proposals sent to the CPU exact evaluator.
+    pub refinements: usize,
 }
 
 impl GcLanczosReport {
@@ -62,6 +67,7 @@ impl GcLanczosReport {
 #[derive(Default)]
 struct Diagnostics {
     trace: Vec<u64>,
+    requests: Vec<(u8, u8, u64, bool)>,
     scales: [f64; 3],
     matrices: Vec<C>,
 }
@@ -190,6 +196,8 @@ impl GcLanczos {
         }
         Ok(Self {
             model,
+            #[cfg(feature = "gc-refinement")]
+            exact: Box::new((data, state)),
             planes,
             samples,
             blocks,
@@ -200,15 +208,37 @@ impl GcLanczos {
     }
 
     /// Run the pilot, coefficient and final chains. Only block-level
-    /// statistics and fitted coefficients cross the host fit boundary.
+    /// statistics, fitted coefficients and ambiguous decisions cross the host boundary.
     pub fn run(&self, engine: &mut CudaEngine) -> Result<GcLanczosReport, String> {
         self.execute(engine, None)
+    }
+
+    #[cfg(feature = "gc-refinement")]
+    fn refine(
+        &self,
+        fit: &StabilizedFit,
+        request: &[f64; OUTPUT],
+    ) -> Result<Option<(f64, C)>, String> {
+        let (data, state) = self.exact.as_ref();
+        mvmc_core::gc::refine_stabilized_move(
+            data,
+            state,
+            fit,
+            [request[0], request[1]],
+            [request[33] as u8, request[34] as u8],
+            request[35],
+        )
+    }
+
+    #[cfg(not(feature = "gc-refinement"))]
+    fn refine(&self, _: &StabilizedFit, _: &[f64; OUTPUT]) -> Result<Option<(f64, C)>, String> {
+        Err("GC numeric zero in final Lanczos chain requires refinement".into())
     }
 
     fn execute(
         &self,
         engine: &mut CudaEngine,
-        trace: Option<&mut Diagnostics>,
+        mut trace: Option<&mut Diagnostics>,
     ) -> Result<GcLanczosReport, String> {
         let mut matrices = vec![C::ZERO; self.blocks * 12];
         let schedule = [
@@ -225,7 +255,7 @@ impl GcLanczos {
                 let table = exec.alloc_f64(9 * STATES)?;
                 let errors = exec.alloc_f64(3 * STATES)?;
                 let series = exec.alloc_f64(self.samples)?;
-                let output = exec.alloc_f64(OUTPUT)?;
+                let output = exec.alloc_f64(OUTPUT + CHECKPOINT)?;
                 let debug = trace
                     .is_some()
                     .then(|| exec.alloc_bytes(6 * self.samples * 8))
@@ -269,6 +299,7 @@ impl GcLanczos {
         }
         let fit = StabilizedFit::from_blocks(2, &matrices)?;
         let mut result = [0f64; OUTPUT];
+        let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
             let module = crate::load_module(exec, SOURCE, KERNELS)?;
             let coeff = upload(exec, &fit.coeff)?;
@@ -287,11 +318,47 @@ impl GcLanczos {
                         .unwrap_or(0),
                 ),
             ]);
-            // SAFETY: the held output has 16 complex energies, nine
-            // histogram bins and 16 triples in addition to pilot metadata.
+            args.push(Arg::I(i32::from(cfg!(feature = "gc-refinement"))));
+            let fixed = args.len();
+            let mut resume = [Arg::I(0), Arg::D(0.), Arg::D(0.), Arg::D(0.)];
+            loop {
+                args.truncate(fixed);
+                args.extend(resume);
+                // SAFETY: the kernel owns the OUTPUT report and CHECKPOINT
+                // tail. Only the report prefix crosses the device boundary.
+                unsafe {
+                    exec.launch(module.function(KERNELS[3])?, (1, 1, 1), 256, 0, &args)?;
+                    // Most runs need only one download. After a suspension
+                    // read just the two keys, draw and status until completion.
+                    let base = exec.ptr(&output)?;
+                    if refinements > 0 {
+                        exec.download(&mut result[33..37], base + 33 * 8)?;
+                    }
+                    if refinements == 0 || result[36] != -2. {
+                        exec.download(&mut result, base)?;
+                    }
+                }
+                if result[36] != -2. {
+                    break;
+                }
+                let decision = self.refine(&fit, &result).map_err(|e| super::invalid(&e))?;
+                if let Some(dst) = trace.as_deref_mut() {
+                    // SplitMix uses the high 53 bits of the draw.
+                    dst.requests.push((
+                        result[33] as u8,
+                        result[34] as u8,
+                        (result[35] * ((1u64 << 53) as f64)) as u64,
+                        decision.is_some(),
+                    ));
+                }
+                refinements += 1;
+                resume = match decision {
+                    Some((log, z)) => [Arg::I(2), Arg::D(log), Arg::D(z.re), Arg::D(z.im)],
+                    None => [Arg::I(1), Arg::D(0.), Arg::D(0.), Arg::D(0.)],
+                };
+            }
+            // SAFETY: diagnostic storage has six words for each sample.
             unsafe {
-                exec.launch(module.function(KERNELS[3])?, (1, 1, 1), 256, 0, &args)?;
-                exec.download(&mut result, exec.ptr(&output)?)?;
                 if let (Some(dst), Some(buffer)) =
                     (trace, debug.as_ref().filter(|_| result[36] > 0.))
                 {
@@ -305,9 +372,6 @@ impl GcLanczos {
         })
         .map_err(|e| e.to_string())?;
         let effective_samples = result[36];
-        if effective_samples == -2. {
-            return Err("GC numeric zero in final Lanczos chain requires refinement".into());
-        }
         if effective_samples <= 0. || !effective_samples.is_finite() {
             return Err("failed GC Lanczos final chain".into());
         }
@@ -346,6 +410,7 @@ impl GcLanczos {
             effective_samples,
             tau_int: self.samples as f64 / (2. * effective_samples),
             number_report,
+            refinements,
         })
     }
 }

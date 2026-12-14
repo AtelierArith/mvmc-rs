@@ -51,7 +51,7 @@ powers use the same ordered rows as CPU GC. Cancellation error bounds
 propagate through both powers and the final linear combination. A
 structural zero has no associated uncertainty. An unresolved final
 proposal fails with a refinement diagnostic, consistent with the
-unrefined C build. This path has no MPFR fallback.
+unrefined C build, unless the optional feature below is enabled.
 
 The device uses the canonical driver's SplitMix64 primitive, pilot
 scales, log-domain guide, normalized moment products and scaled sum.
@@ -93,7 +93,7 @@ samples per case match the exact occupation keys, SplitMix64 states and
 draw counts on both runs. The numerical checks retain the canonical
 moment bounds of 2e-12 absolute and 2e-13 relative. The number table
 uses 1e-14 for each bound and exact discrete counts. The S=1 input
-with hopping separately verifies a refinement-required failure.
+with hopping separately verifies a refinement-required failure in the default build.
 
 After two diagnostic runs per case, the test-profile timer includes
 Expert parsing, restart preparation, sampling, fit and both report
@@ -115,3 +115,30 @@ powers and their error bounds, 512 bytes for the energy series,
 It excludes allocator padding and driver internals. Diagnostic traces
 add 3,072 bytes in tests only. Compute Sanitizer memcheck and racecheck
 reported zero errors and zero hazards for the two GC Lanczos CUDA tests.
+
+## Optional exact decisions
+
+Enable `--features gc-refinement` in the standalone CUDA workspace to use
+the CPU exact rational and interval evaluator. This is separate from
+ordinary GC VMC. The tenferro block fit and physical coefficient scaling
+are shared. Tenferro has no exact rational Pfaffian or interval acceptance
+test. The device keeps the RNG, pending step, current log amplitude, energy
+and running statistics across a suspension. On resumption it commits or
+rejects the saved proposal before the next draw. The resume arguments
+carry the decision and, for acceptance, the refined amplitude and energy.
+
+[The C 1.5.0 probe](../../tests/fixtures/gc_824/README.md#exact-final-chain-decisions)
+checks all 24 requests for the spin-one case with hopping. This includes
+three exact nodes, one vacuum and two full shells. The GPU and C reject
+all 24 and agree on every original uniform and both sampled streams.
+Separate unit checks exercise the uppermost 53-bit uniform, zero draw,
+exact-node rejection and the 65,536-bit rational resource limit.
+
+On witch the test-profile run with an open engine took 6.97 s including
+first module load. Two uploads totaled 32,224 bytes. The result path
+downloaded 5,344 bytes in 27 calls with 29 synchronization points. The
+ordinary 3,824-byte result path needs no extra waits. A suspension adds
+one extra 752-byte report per affected chain plus a 32-byte read per
+decision. All later requests in the same chain read only the two keys,
+original draw and status. Diagnostic traces are excluded from these totals.
+The refinement count is available as `GcLanczosReport::refinements`.
