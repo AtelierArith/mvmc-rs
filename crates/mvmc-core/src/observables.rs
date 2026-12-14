@@ -2988,6 +2988,8 @@ fn lanczos_one_body_indices(
     Some((create, annihilate, term.spin1.as_code()))
 }
 
+/// None denotes C LSLANCZOS_NUMERIC_REJECT from a failed candidate rebuild.
+/// A rebuilt but nonfinite vector is reported separately by the caller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn calculate_lanczos_h2_transfer(
     h1: Complex64,
@@ -2999,7 +3001,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
     ele_num: &[i64],
     ele_proj_cnt: &[i64],
     all_complex: bool,
-) -> Complex64 {
+) -> Option<Complex64> {
     let mut h2 = h1 * calculate_hamiltonian_diagonal(ele_num, data);
     if data.backflow.is_some() {
         // C LSLocalQBF. Green functions rebuild the occupied BackFlow
@@ -3041,7 +3043,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
                     crate::backflow::occupied_overlap(data, &idx, &num, all_complex, true)
                 else {
                     // C LSLANCZOS_NUMERIC_REJECT discards the entire sample.
-                    return Complex64::new(f64::NAN, 0.0);
+                    return None;
                 };
                 // Invertible projection sectors can cancel exactly. The generic
                 // local energy skips transfers at zero overlap, but C's
@@ -3053,7 +3055,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
                             && num[offset + inner.site2 as usize] == 1
                     })
                 {
-                    return Complex64::new(f64::NAN, 0.0);
+                    return Some(Complex64::new(f64::NAN, 0.0));
                 }
                 let ratio =
                     crate::sampling::projection::log_proj_ratio(&proj, ele_proj_cnt, data).exp();
@@ -3066,7 +3068,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
             };
             h2 -= term.value * outer;
         }
-        return h2;
+        return Some(h2);
     }
     let original_slater = state.slater_matrix.clone();
     let n_site = data.modpara.nsite.max(0) as usize;
@@ -3533,7 +3535,7 @@ pub(crate) fn calculate_lanczos_h2_transfer(
         }
     }
     state.slater_matrix = original_slater;
-    h2
+    Some(h2)
 }
 
 /// Evaluate this kernel with call-site-specific section and diagnostic timers.

@@ -92,6 +92,14 @@ weights before normalization. Normal BackFlow rebuilds moved configurations
 for canonical projections, including forced canonical mode. The legacy
 identity path uses direct endpoint products near a node (#1016).
 
+Normal CPU BackFlow PhysCal with `NSplitSize=1` records measurement drift
+in `sampler_drift_rNNNN.dat` beside the output directory. The first Lanczos
+step enables this by default. Set `MVMC_SAMPLER_DRIFT_LOG=0` to disable it
+or `1` to enable it for ordinary PhysCal. Component repair remains unavailable.
+The B row counts failed candidate rebuilds and nonfinite local vectors
+separately and survives a bin-level rejection stop. Resident CUDA measurement
+drift is tracked in [#1020](https://github.com/AtelierArith/mvmc-rs/issues/1020).
+
 For `OrbitalGeneral`, set `NExUpdatePath=0` and `reweight=0`. PhysCal also supports the first Lanczos step with diagonal and Transfer terms.
 Specify `2Sz=-1` for a fluctuating spin sector. Fixed sectors require
 spin-conserving terms. The occupied matrix now includes same-spin pairs.

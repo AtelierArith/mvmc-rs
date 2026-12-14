@@ -981,6 +981,11 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             }
             timer.stop(4);
             timer.start(21);
+            if data.backflow.is_some() && repair.logging() {
+                // C closes the bin before rejection and support checks, even
+                // if either one subsequently aborts the measurement.
+                repair.set_bin(-1);
+            }
             let checked_lanczos =
                 (use_fsz || data.backflow.is_some()) && data.modpara.lanczos_mode == 1;
             if checked_lanczos {
@@ -1052,7 +1057,12 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
         repair.take_records()
     };
     let drift = if logging {
-        write_sampler_drift(&records, output_dir, reducer.world_rank())
+        write_sampler_drift(
+            &records,
+            output_dir,
+            reducer.world_rank(),
+            data.backflow.is_some(),
+        )
     } else {
         Ok(())
     };
@@ -1080,6 +1090,7 @@ fn write_sampler_drift(
     records: &[crate::sampling::repair::DriftRecord],
     output_dir: Option<&std::path::Path>,
     world_rank: usize,
+    backflow: bool,
 ) -> Result<(), String> {
     use std::io::Write as _;
     let Some(output_dir) = output_dir else {
@@ -1088,6 +1099,9 @@ fn write_sampler_drift(
     let dir = output_dir.parent().unwrap_or(output_dir);
     let path = dir.join(crate::sampling::repair::drift_file_name(world_rank));
     let mut text = String::from(crate::sampling::repair::DRIFT_FILE_HEADER);
+    if backflow {
+        text.push_str("# B bin lanczosRejectRebuild lanczosRejectNonfinite\n");
+    }
     for record in records {
         text.push_str(&crate::sampling::repair::format_drift_record(record));
     }
@@ -2672,7 +2686,12 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 if repair.logging() {
                     let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
                     let log_abs_ip = mvmc_expert_parsers::utils::c_math::log(ip.norm());
-                    repair.measure(log_abs_ip, x, repair.stored_log_weight(sample));
+                    let stored = if data.backflow.is_some() {
+                        state.electron_config.sampled_log_weight[sample]
+                    } else {
+                        repair.stored_log_weight(sample)
+                    };
+                    repair.measure(log_abs_ip, x, stored);
                 }
                 timer.start_diag(940, diag);
                 timer.start_diag(945, diag);
@@ -2718,6 +2737,14 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 timer.stop_diag(945, diag);
                 timer.stop_diag(940, diag);
                 if !w.is_finite() || (guide.is_some() && w == 0.0) {
+                    if data.backflow.is_some() {
+                        repair.measure_finish(
+                            sample,
+                            w,
+                            f64::NAN,
+                            crate::sampling::repair::MeasureOutcome::SkipWeight,
+                        );
+                    }
                     continue;
                 }
                 timer.start(41);
@@ -2790,7 +2817,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         None => continue,
                     }
                 } else if data.modpara.lanczos_mode > 0 && !use_fsz {
-                    let h2 = crate::observables::calculate_lanczos_h2_transfer(
+                    let candidate = crate::observables::calculate_lanczos_h2_transfer(
                         e,
                         ip,
                         data,
@@ -2801,7 +2828,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         &ele_proj_cnt,
                         all_complex,
                     );
+                    let h2 = candidate.unwrap_or(Complex64::new(f64::NAN, 0.0));
                     if checked_lanczos && !accounting.check_normal_backflow(sample, rank, h2) {
+                        repair.measure_lanczos_reject(sample, w, e.re, candidate.is_none());
                         continue;
                     }
                     // C vmccal.c checks the guided LSLQ after measuring

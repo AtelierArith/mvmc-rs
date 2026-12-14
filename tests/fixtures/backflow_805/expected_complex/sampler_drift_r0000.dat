@@ -1,0 +1,10 @@
+# Z bin proposalZero ratioUnderflow ratioNonfinite currentNonfinite componentZeroPre componentZeroPost measurementZero repairFailed measureWeightZero skipWeight skipEnergy measureFactorFailed detailsTotal suppressedTotal
+# E bin out in move kind qp mask a b c d e f info action; max 4 per kind/rank/run
+# R bin fullRebuild recovered rollback failed
+# Q bin samples nonfinite maxAbsDrift gt1e6 gt1e3 gt1 accepts refreshAccepts components
+# B bin lanczosRejectRebuild lanczosRejectNonfinite
+Q 0 16 0 8.88178419700125232e-16 0 0 0 0 0 0
+Z 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+R 0 0 0 0 0
+B 0 0 0
+F refreshTotal 0

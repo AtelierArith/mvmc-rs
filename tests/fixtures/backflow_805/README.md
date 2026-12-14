@@ -65,3 +65,43 @@ git -C /tmp/c150 submodule update --init src/StdFace src/pfapack
 c_toolbox/backflow_805/generate.sh /tmp/c150 /tmp/backflow-reference
 cargo nextest run -p mvmc-cli --test issue805_backflow --cargo-profile test-fast --locked
 ```
+
+## BackFlow measurement drift (#1018)
+
+The four `sampler_drift_r0000.dat` files are unedited C outputs. These runs
+used the same C revision, submodule pins, compiler flags, OpenBLAS, architecture
+and thread settings listed above, with GC refinement off. Rust 1.99.1 was
+used to run the comparison tests. No Julia code is involved. The SHA-256
+digests of the C sources controlling these diagnostics are
+
+```text
+ef3e115d0cca79d9636c8a34a035ee34c93b8f0e31dd789ecbde3d2b7935e19e  src/mVMC/sampler_repair.c
+e4605730a489519e074083949b593e1dc396e8e355d0738b93440cb286279b9c  src/mVMC/backflow_vmc.c
+```
+
+The first-step runs use default logging. The ordinary PhysCal runs explicitly
+enable logging. In all four runs sampler repair remains off. The CLI tests
+also run each case without logging, comparing both settings to the same C
+sampler state and observables. Only the maximum absolute log-weight drift
+in the Q row needs a floating-point tolerance.
+
+To reproduce from the same checkout as above, run the following Bash commands
+at the Rust repository root. The uninstrumented executable writes its log in
+the working directory.
+
+```bash
+work=$(mktemp -d)
+c_toolbox/physcal_native/build150.sh /tmp/c150 "$work"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+unset MVMC_SAMPLER_REPAIR MVMC_SAMPLER_DRIFT_LOG MVMC_BF_FORCE_CANONICAL_NONFSZ
+for suffix in "" _complex _ls _ls_complex; do
+  cp -r tests/fixtures/backflow_805/inputs "$work/run$suffix"
+  (
+    cd "$work/run$suffix"
+    case "$suffix" in *complex) init=complex.dat ;; *) init=init.dat ;; esac
+    case "$suffix" in _ls*) ;; *) export MVMC_SAMPLER_DRIFT_LOG=1 ;; esac
+    "$work/gcc/src/mVMC/vmc.out" -e "namelist$suffix.def" "$init"
+  )
+  cp "$work/run$suffix/sampler_drift_r0000.dat" "tests/fixtures/backflow_805/expected$suffix/"
+done
+```

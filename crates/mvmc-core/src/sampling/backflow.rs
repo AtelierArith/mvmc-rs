@@ -131,7 +131,10 @@ pub(crate) fn sample(
     } else {
         shape.n_out_warm
     };
-    if data.modpara.reweight == 1 {
+    // C retains the sampling amplitude for normal BackFlow measurement
+    // diagnostics even when the estimator uses a fixed unit weight.
+    let save_weight = data.modpara.reweight == 1 || (!fsz && data.modpara.vmc_calc_mode == 1);
+    if save_weight {
         c.sampled_log_weight.resize(shape.n_vmc_sample, 0.0);
     }
     c.counter.fill(0);
@@ -258,7 +261,7 @@ pub(crate) fn sample(
         }
         if step >= steps - shape.n_vmc_sample {
             let s = step - (steps - shape.n_vmc_sample);
-            if data.modpara.reweight == 1 {
+            if save_weight {
                 c.sampled_log_weight[s] =
                     2.0 * (super::projection::log_proj_val(&proj, data) + old);
             }
