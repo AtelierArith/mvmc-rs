@@ -77,7 +77,21 @@ fn lanczos_backflow_nodes_and_canonical_rebuilds() {
                     0.,
                     0.,
                 );
-                let error = m.result(backend, &state).unwrap_err();
+                let mut summary = None;
+                let error = m
+                    .result_with_diagnostics(
+                        backend,
+                        &state,
+                        |_, _, _| panic!("invalid bin reported support"),
+                        |d| summary = Some(d),
+                    )
+                    .unwrap_err();
+                let drift = summary.unwrap();
+                assert_eq!((drift.samples, drift.nonfinite), (1, 0));
+                assert_eq!(
+                    (drift.rebuild_rejects, drift.nonfinite_rejects),
+                    if cancel { (0, 1) } else { (1, 0) }
+                );
                 assert!(error.contains("BackFlow Lanczos rejected 1/1"), "{error}");
             }
         }

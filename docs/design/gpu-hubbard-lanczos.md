@@ -427,3 +427,28 @@ continuation of the RNG stream, both powers and the support decision.
 The saved C/SFMT configurations pass strict support. The normal real
 example explicitly requests experimental diagnostics and its estimate
 must not be used as a physical benchmark.
+
+### BackFlow measurement drift (#1020)
+
+For normal BackFlow PhysCal with `NSplitSize=1`, the GPU CLI follows the
+[C 1.5 logging switches](../BACKFLOW.md) and writes `sampler_drift_gpu.dat`
+in the output directory. The Q row summarizes the absolute difference
+between the saved and measured log weights across all walkers and windows.
+The B row counts candidate rebuild failures and nonfinite local vectors.
+These two summaries survive a rejection or strict support stop. Per-event
+CPU diagnostics and sampler component repair are outside this GPU report.
+
+The existing tenferro stream orders the measurement and the next update.
+Reweighted runs reuse the detached factorization. Unit-weight Lanczos saves
+the sampled log amplitudes on device before the committed rebuild. Ordinary
+unit-weight PhysCal with logging enabled uses the same detached factor stage
+as reweighting, preserving the live chain. One warp reduces counts and the
+maximum over each window. The eight FP64 fields occupy 64 extra bytes in
+the final output transfer.
+
+The 20-window antiperiodic test checks configurations, subsequent XORWOW
+words and energy with logging on and off, both with and without reweighting.
+The loop has one synchronization and no host transfers. Result collection
+downloads the status word and combined output. Tests also replay native
+complex packets on CPU, inject known log-weight shifts and distinguish
+singular rebuilds from exact cancellation at an invertible projection.

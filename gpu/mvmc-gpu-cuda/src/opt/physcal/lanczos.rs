@@ -467,6 +467,7 @@ impl Device {
                         Arg::I(inject),
                         Arg::I(state.model.complex.into()),
                         Arg::I(self.real_bf_fsz.into()),
+                        measurement.drift_ptr(exec)?,
                     ],
                 )?;
                 p(&g.weights)?

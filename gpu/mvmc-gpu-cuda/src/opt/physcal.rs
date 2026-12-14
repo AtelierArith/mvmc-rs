@@ -5,7 +5,9 @@
 
 use super::*;
 mod corrected;
+mod drift;
 pub use corrected::CorrectedGreen;
+pub use drift::BackflowDrift;
 mod lanczos;
 pub use lanczos::FirstStep;
 #[cfg(test)]
@@ -58,6 +60,7 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     include_str!("physcal/corrected.cu")
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &[
+    "physcal_bf_drift",
     "ls_green_begin",
     "ls_green_add",
     "ls_green_sum",
@@ -146,6 +149,8 @@ pub struct PhysCalResult {
     /// Refresh accepts, components, reference/step/minimum triggers, invalid
     /// proposals, successful direct recoveries and rollbacks, including warmup.
     pub sampler_drift: Option<[u64; 8]>,
+    /// Normal BackFlow measurement summaries, including rejected samples.
+    pub backflow_drift: Option<BackflowDrift>,
     pub lanczos: Option<FirstStep>,
     pub energy: f64,
     pub green_one: Vec<f64>,
@@ -192,6 +197,16 @@ pub fn run_gpu_phys_cal_with_support(
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
+    run_gpu_phys_cal_with_diagnostics(input, config, report, |_| {})
+}
+
+/// Emit the completed BackFlow bin before testing rejection and support limits.
+pub fn run_gpu_phys_cal_with_diagnostics(
+    input: mvmc_core::ExpertInput,
+    config: PhysCalConfig,
+    report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+    drift: impl FnOnce(BackflowDrift),
+) -> Result<PhysCalResult, String> {
     let mut sampling = OptConfig {
         samples_per_walker: 1,
         device: config.device,
@@ -217,7 +232,7 @@ pub fn run_gpu_phys_cal_with_support(
         let mut measurement =
             Measurement::prepare(engine, operators, &state, config.window_greens)?;
         measurement.run(engine, &mut state)?;
-        measurement.result_with_report(engine, &state, report)
+        measurement.result_with_diagnostics(engine, &state, report, drift)
     })
 }
 
@@ -333,6 +348,7 @@ struct TwistBuffers {
 }
 
 struct Measurement {
+    drift: Option<drift::Source>,
     operators: Operators,
     ops: DeviceBuffer,
     values: DeviceBuffer,
@@ -347,6 +363,14 @@ struct Measurement {
 }
 
 impl Measurement {
+    fn drift_ptr(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<Arg> {
+        Ok(Arg::P(if self.drift.is_some() {
+            exec.ptr(&self.means)? + (8 * self.output_len) as u64
+        } else {
+            0
+        }))
+    }
+
     fn prepare<B: Engine + ?Sized>(
         backend: &mut B,
         operators: Operators,
@@ -403,7 +427,13 @@ impl Measurement {
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
             let ops = upload(exec, &operators.ops)?;
             let values = exec.alloc_f64(entries * lanes)?;
-            let means = exec.alloc_f64(output_len)?;
+            let drift = (state.model.repair.logging && state.resident.backflow.is_some())
+                .then(|| drift::Source::prepare(exec, state))
+                .transpose()?;
+            let capacity = output_len
+                .checked_add(usize::from(drift.is_some()) * BackflowDrift::WIDTH)
+                .ok_or_else(|| gpu_error("GPU drift output capacity exceeded"))?;
+            let means = exec.alloc_f64(capacity)?;
             let twist = if twist_count > 0 {
                 let data = &state.model.data;
                 let (indices, phases) =
@@ -417,6 +447,7 @@ impl Measurement {
                 None
             };
             Ok(Self {
+                drift,
                 operators,
                 ops,
                 values,
@@ -455,12 +486,26 @@ impl Measurement {
         if let Some(g) = guide {
             g.save(exec, state)?;
         }
+        if let Some(drift::Source::Lanczos(saved)) = &self.drift {
+            let sampler = &state.resident.sampler;
+            // SAFETY: both buffers contain one FP64 logarithm per walker.
+            unsafe {
+                exec.copy_device(
+                    exec.ptr(saved)?,
+                    exec.ptr(&sampler.logip)?,
+                    8 * sampler.geom.walkers,
+                )?;
+            }
+        }
         // Reweighting already factors detached planes. A committed rebuild
         // would overwrite the sampled log amplitude used in the weight.
         if (self.lanczos.is_some() && state.buffers.reweight.is_none()) || refresh_real {
             state.rebuild_all(exec, &module)?;
         }
         state.prepare_observation(exec, &module)?;
+        if let Some(drift) = &self.drift {
+            drift.observe(exec, state, self.drift_ptr(exec)?, window)?;
+        }
         if let Some(g) = guide {
             g.measure(exec, state, self, window)?;
         }
@@ -578,17 +623,33 @@ impl Measurement {
         self.result_with_report(backend, state, |_, _, _| Ok(()))
     }
 
+    #[cfg(test)]
     fn result_with_report<B: Engine + ?Sized>(
         &self,
         backend: &mut B,
         state: &State,
         report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
     ) -> Result<PhysCalResult, String> {
-        let mut output = vec![0.0f64; self.output_len];
+        self.result_with_diagnostics(backend, state, report, |_| {})
+    }
+
+    fn result_with_diagnostics<B: Engine + ?Sized>(
+        &self,
+        backend: &mut B,
+        state: &State,
+        report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+        drift_report: impl FnOnce(BackflowDrift),
+    ) -> Result<PhysCalResult, String> {
+        let mut output = vec![
+            0.0f64;
+            self.output_len
+                + usize::from(self.drift.is_some()) * BackflowDrift::WIDTH
+        ];
+        let mut summary = None;
         let guided = state.resident.guide_scale > 0.;
         let checked_rows =
             (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
-        let (mut result, weight) = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
+        let measured = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let mut error = [0i32];
             let lanes = state.model.lanes();
 
@@ -604,11 +665,20 @@ impl Measurement {
             unsafe {
                 exec.download(&mut output, exec.ptr(&self.means)?)?;
             }
+            if self.drift.is_some() {
+                summary = Some(BackflowDrift::read(&output[self.output_len..]));
+                output.truncate(self.output_len);
+            }
             if checked_rows {
                 let family = if state.model.fsz { "FSZ" } else { "BackFlow" };
                 let stats = &output[self.lanczos_offset + lanczos::OUTPUT..];
                 let (checked, rejected) = (stats[0] as i64, stats[1] as i64);
-                for row in stats[2..8].as_chunks::<2>().0.iter().take(rejected as usize) {
+                for row in stats[2..8]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(rejected as usize)
+                {
                     let sample = row[0] as usize;
                     let cause = if row[1] > 0. {
                         "numerical candidate rebuild"
@@ -685,7 +755,7 @@ impl Measurement {
                 }
             });
             let mut drift = [0u64; 8];
-            if state.model.repair.logging {
+            if state.resident.repair.logging {
                 // SAFETY: the first 64 bytes contain the eight bin counters.
                 unsafe {
                     exec.download(
@@ -696,7 +766,8 @@ impl Measurement {
             }
             Ok((
                 PhysCalResult {
-                    sampler_drift: state.model.repair.logging.then_some(drift),
+                    sampler_drift: state.resident.repair.logging.then_some(drift),
+                    backflow_drift: summary,
                     lanczos: None,
                     energy: means[0],
                     energy_imag: if lanes == 2 { means[1] } else { 0. },
@@ -720,8 +791,11 @@ impl Measurement {
                 },
                 total_weight,
             ))
-        })
-        .map_err(|e| e.to_string())?;
+        });
+        if let Some(summary) = summary {
+            drift_report(summary);
+        }
+        let (mut result, weight) = measured.map_err(|e| e.to_string())?;
         if self.lanczos.is_some() {
             let m = &state.model.data.modpara;
             let mode =

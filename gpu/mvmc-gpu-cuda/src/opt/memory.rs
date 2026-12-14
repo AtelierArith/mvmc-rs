@@ -42,7 +42,7 @@ impl Budget {
         }
         if m.repair.enabled || m.repair.logging {
             fixed += 64;
-            walker += 32 * q;
+            walker += if m.data.backflow.is_some() { 8 } else { 32 * q };
         }
         // Electron list, occupancy, lookup, projection counts, initialization
         // tape and scratch. Derivative rows and energy terms live alongside.
