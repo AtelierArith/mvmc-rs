@@ -72,25 +72,58 @@ __device__ void gc_initial_draw(int* row, int ns, int spin, int n, GcDraw& rng) 
 extern "C" __global__ void gc_start(int* current, const unsigned* tape,
     int capacity, int* cursors, int* error, int width, const int* sectors, int nsectors,
     const rcx* slater, rcx* scratch, const rcx* weights, int planes, int empty_zero,
-    int spin, int triplet, int resume, int replay) {
+    int spin, int triplet, int resume, int replay, int unchanged, int requested,
+    int* fresh) {
   const size_t w = blockIdx.x;
   int* row = current + w * (1 + 2 * width);
   rcx* A = scratch + w * width * (width + 2);
-  GcDraw rng{tape + w, (int)gridDim.x, capacity, 0, error};
-  __shared__ int status;
+  GcDraw rng{tape + w, (int)gridDim.x, capacity, threadIdx.x == 0 && resume && replay ? cursors[w] : 0, error};
+  __shared__ int status, saved;
+  if (threadIdx.x == 0) {
+    fresh[w + 1] = 0;
+    saved = row[0];
+    cursors[w] = rng.index;
+  }
+  __syncthreads();
   if (resume) {
-    // The committed row remains resident. Detect loss of support before
-    // starting the extra sweep, never silently restart from the old sector.
-    const rcx ip = gc_ip(row + 1, row + 1 + width, row[0], slater, width, A, weights,
+    const rcx ip = gc_ip(row + 1, row + 1 + width, saved, slater, width, A, weights,
                          planes, empty_zero, spin, triplet);
     if (threadIdx.x == 0) {
-      if (!replay) cursors[w] = 0;
-      if (!rc_finite(ip) || rc_zero(ip)) atomicOr(error, 16);
+      status = !rc_finite(ip) ? -1 : !rc_zero(ip);
+      if (status < 0) atomicOr(error, 1);
+      if (!status && unchanged) atomicOr(error, 16);
+      if (!status && !unchanged) {
+        fresh[w + 1] = 1;
+        atomicOr(fresh, 1);
+      }
     }
-    return;
+    __syncthreads();
+    if (status || unchanged) return;
+    __syncthreads();
+    // Finite spin tries saved N, explicit initial N, then nearest allowed
+    // neighbors (smaller first). Enumerate even distances to either edge.
+    nsectors = spin > 0 ? width + 2 : 1;
   }
   for (int s = 0; s < nsectors; ++s) {
-    const int n = sectors[s], limit = (n == 0 || n == width) ? 1 : 100;
+    int n;
+    if (!resume) {
+      n = sectors[s];
+    } else if (spin > 0) {
+      n = s == 0 ? saved : s == 1 ? requested :
+          saved + ((s & 1) ? 1 : -1) * (2 * (s / 2));
+      if ((s == 1 && n == saved) || (s >= 2 && n == requested)) continue;
+      if (n < 2 * spin || n > width - 2 * spin ||
+          (triplet && (n / 2) % 2 != spin % 2)) continue;
+    } else {
+      n = saved;
+      if (spin == 0 && triplet && n % 4 != 0) {
+        n = requested < 0 ? (width / 2) & ~1 : requested;
+        if (n % 4 != 0) n = 0;
+        if (n == 0 && empty_zero) n = 4;
+        if (n > width) break;
+      }
+    }
+    const int limit = (n == 0 || n == width) ? 1 : 100;
     for (int attempt = 0; attempt < limit; ++attempt) {
       if (threadIdx.x == 0) {
         gc_initial_draw(row, width / 2, spin, n, rng);
@@ -196,13 +229,24 @@ __device__ double gc_anti(int* row, int ns, int spin, GcDraw& rng) {
 }
 
 extern "C" __global__ void gc_step(const int* current, int* candidate,
-    double* probabilities, unsigned* general, const unsigned* tape, int capacity,
-    int* cursors, int* error, int width, int walkers, int spin) {
+    double* probabilities, int* moves, const unsigned* tape, int capacity,
+    int* cursors, int* error, int width, int walkers, int spin,
+    const int* fresh, int warm_group) {
   const size_t w = blockIdx.x * blockDim.x + threadIdx.x;
   if (w >= (size_t)walkers) return;
   GcDraw rng{tape + w, walkers, capacity, cursors[w], error};
+  if (warm_group >= 0 && fresh[w + 1] != warm_group) {
+    // This walker needs no extra sweep. Leave its row and cursor untouched.
+    const int stride = 1 + 2 * width;
+    for (int i = 0; i < stride; ++i) candidate[w * stride + i] = current[w * stride + i];
+    probabilities[2 * w] = 0.;
+    probabilities[2 * w + 1] = 1.;
+    return;
+  }
   if (spin == -2) {
-    for (int j = 0; j < 4; ++j) general[4 * w + j] = rng.word();
+    unsigned words[4];
+    for (int j = 0; j < 4; ++j) words[j] = rng.word();
+    gc_general_move(current, candidate, moves, probabilities, words, width, w);
   } else {
     const int stride = 1 + 2 * width;
     int* row = candidate + w * stride;

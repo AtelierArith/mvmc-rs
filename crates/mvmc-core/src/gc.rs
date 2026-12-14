@@ -15,7 +15,7 @@ use crate::{
 };
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64 as C;
-pub use sampling::initial_support;
+pub use sampling::{initial_support, restored_spin_support};
 pub use wave::exact_zero as translation_sum_is_zero;
 use wave::Wave;
 
@@ -32,15 +32,9 @@ pub struct GrandCanonical {
     burn_hash: Option<u64>,
 }
 
-pub(crate) fn sample(
-    data: &ExpertModeData,
-    state: &mut VmcOptimizationState,
-    rng: &mut impl SamplingRng,
-) -> Result<SampleStats, String> {
-    let wave = Wave::new(data, &state.slater_matrix)?;
-    let hash = (data.i_flg_orbital_general == 0
-        && data.modpara.nsp_gauss_leg > 1
-        && data.modpara.nsp_stot > 0)
+/// Fingerprint for C finite-spin restored-row checks, shared with CUDA.
+pub fn burn_hash(data: &ExpertModeData) -> Option<u64> {
+    (data.i_flg_orbital_general == 0 && data.modpara.nsp_gauss_leg > 1 && data.modpara.nsp_stot > 0)
         .then(|| {
             // GCSlaterHash uses the in-memory byte order of double complex.
             data.slater_params
@@ -49,7 +43,16 @@ pub(crate) fn sample(
                 .fold(1469598103934665603u64, |h, byte| {
                     (h ^ u64::from(byte)).wrapping_mul(1099511628211)
                 })
-        });
+        })
+}
+
+pub(crate) fn sample(
+    data: &ExpertModeData,
+    state: &mut VmcOptimizationState,
+    rng: &mut impl SamplingRng,
+) -> Result<SampleStats, String> {
+    let wave = Wave::new(data, &state.slater_matrix)?;
+    let hash = burn_hash(data);
     let burn = state.gc.samples.last().map(|labels| sampling::Burn {
         labels,
         unchanged: hash.is_some() && hash == state.gc.burn_hash,
