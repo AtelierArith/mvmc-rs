@@ -173,6 +173,15 @@ pub(super) fn encode_operator(fsz: bool, ns: usize, op: [i64; 9]) -> Result<[i32
     Ok(code.map(|x| x as i32))
 }
 
+// The energy table starts with expanded density products. The remaining
+// ordinary first-step actions use one or two spin-conserving pairs.
+pub(super) fn lanczos_actions(data: &ExpertModeData) -> usize {
+    data.transfer_terms.len()
+        + data.pair_hop_terms.len()
+        + 2 * data.exchange_terms.len()
+        + data.inter_all_terms.len()
+}
+
 impl Model {
     /// FP64 values per device scalar: 2 for complex mode (interleaved re, im).
     pub fn lanes(&self) -> usize {
@@ -890,7 +899,7 @@ impl Model {
                 MVMC_SAMPLER_REPAIR,
             };
             let m = &data.modpara;
-            let nt = data.transfer_terms.len();
+            let nt = lanczos_actions(&data);
             if !matches!(m.lanczos_mode, 1 | 2)
                 || (m.lanczos_mode == 2 && m.lanczos_guide_eps != 0.)
                 || m.lanczos_step != 1
@@ -905,16 +914,11 @@ impl Model {
                 || nrbm + n2 + n4 + nopt != 0
                 || !backflow.is_empty()
                 || data.independent_lanczos()
-                // First-step kernels consume the expanded diagonal prefix
-                // followed by exactly nt single-pair transfers.
-                || !data.pair_hop_terms.is_empty()
-                || !data.exchange_terms.is_empty()
-                || !data.inter_all_terms.is_empty()
                 || !data.n_body_inter_all.is_empty()
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal Hubbard, Transfer/CoulombIntra/CoulombInter/Hund, path 0 or 1, no RBM, OptTrans, BackFlow or DH".into());
+                return Err("resident GPU NLanczosMode=1 or 2 requires first-step real normal Hubbard, spin-conserving one- or two-pair interactions, path 0 or 1, no RBM, OptTrans, BackFlow or DH".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())

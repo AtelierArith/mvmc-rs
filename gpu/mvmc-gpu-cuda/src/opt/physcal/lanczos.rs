@@ -184,8 +184,8 @@ pub(super) struct Device {
 impl Device {
     pub(super) fn prepare(exec: &RawExec<'_, '_>, state: &State) -> tenferro_tensor::Result<Self> {
         let w = state.resident.sampler.geom.walkers;
-        let nt = state.model.data.transfer_terms.len();
-        // No full walkers × transfers² table. Keep at most 8 MiB of pair
+        let nt = model::lanczos_actions(&state.model.data);
+        // No full walkers × actions² table. Keep at most 8 MiB of pair
         // values or one column. Bound both CUDA i32 offsets and launch sizes.
         let corrected = corrected::Device::prepare(exec, state)?;
         let data = &state.model.data;
@@ -195,8 +195,11 @@ impl Device {
             nt
         };
         let tile = (nt * columns).clamp(1, (1_048_576 / w).clamp(1, 65536));
+        // Four pairs need eight payload words after the seven-word header.
+        let long = nt > data.transfer_terms.len()
+            || (corrected.is_some() && !data.green_two_terms.is_empty());
         Ok(Self {
-            ops: exec.alloc_bytes(if corrected.is_some() { 13 } else { 7 } * 4 * tile)?,
+            ops: exec.alloc_bytes(if long { 15 } else { 7 } * 4 * tile)?,
             corrected,
             values: exec.alloc_f64(w * tile)?,
             powers: exec.alloc_f64(w * 2)?,
@@ -226,12 +229,12 @@ impl Device {
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let w = state.resident.sampler.geom.walkers;
         let data = &state.model.data;
-        let nt = data.transfer_terms.len();
+        let nt = model::lanczos_actions(data);
         let nd = measurement.operators.n_energy - nt;
         let grid = (w.div_ceil(128) as u32, 1, 1);
         let c = &state.buffers.energies;
         // SAFETY: the checked operator table begins with nd diagonal
-        // terms and nt transfers. The last partial tile uses its own stride.
+        // terms and nt one- or two-pair actions. The last partial tile uses its own stride.
         unsafe {
             exec.launch(
                 module.function("ls_begin")?,
@@ -257,19 +260,29 @@ impl Device {
             for first in (0..nt * nt).step_by(self.tile) {
                 let count = self.tile.min(nt * nt - first);
                 exec.launch(
-                    module.function("ls_pairs")?,
+                    module.function("ls_products")?,
                     (count.div_ceil(128) as u32, 1, 1),
                     128,
                     0,
                     &[
                         p(&self.ops)?,
-                        Arg::P(exec.ptr(&measurement.ops)? + (nd * 7 * 4) as u64),
+                        p(&measurement.ops)?,
+                        i(nd),
                         i(nt),
+                        i(nd),
+                        i(state.model.ns),
                         i(first),
                         i(count),
                     ],
                 )?;
-                state.energy_terms(exec, &operators, &self.values, &self.ops, count, false)?;
+                state.energy_terms(
+                    exec,
+                    &operators,
+                    &self.values,
+                    &self.ops,
+                    count,
+                    nt > data.transfer_terms.len(),
+                )?;
                 exec.launch(
                     module.function("ls_add")?,
                     grid,

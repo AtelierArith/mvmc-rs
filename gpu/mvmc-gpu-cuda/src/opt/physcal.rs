@@ -53,13 +53,12 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &[
     "ls_green_begin",
-    "ls_green_ops",
     "ls_green_add",
     "ls_green_sum",
     "ls_guide_weights",
     "ls_guide_rows",
     "physcal_twist_guided",
-    "ls_pairs",
+    "ls_products",
     "ls_begin",
     "ls_add",
     "ls_accumulate",

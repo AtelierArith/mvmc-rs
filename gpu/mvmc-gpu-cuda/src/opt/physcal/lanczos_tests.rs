@@ -105,37 +105,101 @@ fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
     let (_, _, num) = arrays(cfg, cpu.data.modpara.nsite as usize, ne);
     let diagonal = mvmc_core::observables::calculate_hamiltonian_diagonal(&num, &cpu.data);
     let mut value = diagonal.re * power(cpu, cfg, order - 1);
-    for t in &cpu.data.transfer_terms {
-        let base = ne * t.spin1.as_code() as usize;
-        let row = &cfg[base..base + ne];
-        let Some(i) = row.iter().position(|&x| x == t.site2 as i32) else {
-            continue;
-        };
-        if t.site1 != t.site2 && row.contains(&(t.site1 as i32)) {
-            continue;
-        }
+    // Apply products right-to-left to electron slots. Keeping each electron
+    // in its slot lets the Pfaffian supply the sign even if two same-spin
+    // moves exchange labels. Number operators still require an occupied site.
+    let endpoint = |ops: &[(i64, i64, u8)]| {
         let mut moved = cfg.to_vec();
-        moved[base + i] = t.site1 as i32;
-        value -= t.value.re * power(cpu, &moved, order - 1);
+        for &(dst, src, spin) in ops.iter().rev() {
+            let base = ne * spin as usize;
+            let row = &mut moved[base..base + ne];
+            let Some(i) = row.iter().position(|&x| x == src as i32) else {
+                return 0.;
+            };
+            if dst != src && row.contains(&(dst as i32)) {
+                return 0.;
+            }
+            row[i] = dst as i32;
+        }
+        power(cpu, &moved, order - 1)
+    };
+    for t in &cpu.data.transfer_terms {
+        value -= t.value.re * endpoint(&[(t.site1, t.site2, t.spin1.as_code())]);
+    }
+    // PairHop input rows have already been expanded to both directions.
+    for t in &cpu.data.pair_hop_terms {
+        value += t.value * endpoint(&[(t.site1, t.site2, 0), (t.site1, t.site2, 1)]);
+    }
+    for t in &cpu.data.exchange_terms {
+        for spin in 0..2 {
+            value += t.value * endpoint(&[(t.site1, t.site2, spin), (t.site2, t.site1, 1 - spin)]);
+        }
+    }
+    for t in &cpu.data.inter_all_terms {
+        value += t.value.re
+            * endpoint(&[
+                (t.site0, t.site1, t.spin0 as u8),
+                (t.site2, t.site3, t.spin2 as u8),
+            ]);
     }
     value
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReplayInteraction {
+    Onsite,
+    Intersite,
+    Combined,
+    PairOnly,
+}
+
+fn pair_only(path: &Path) {
+    let list = fs::read_to_string(path).unwrap();
+    let mut lines: Vec<_> = list
+        .lines()
+        .filter(|line| {
+            !matches!(
+                line.split_whitespace().next(),
+                Some("Trans" | "CoulombIntra")
+            )
+        })
+        .collect();
+    lines.push("PairHop pairhop.def");
+    fs::write(path, lines.join("\n") + "\n").unwrap();
+    // Every doublon-hole pair can hop on this four-site input.
+    let terms = concat!(
+        "======================\nNPairHop 6\n======================\nPairHop\n======================\n",
+        "0 1 0.25\n0 2 -0.125\n0 3 0.1875\n1 2 0.3125\n1 3 -0.25\n2 3 0.0625\n",
+    );
+    fs::write(path.with_file_name("pairhop.def"), terms).unwrap();
 }
 
 #[test]
 #[ignore = "requires CUDA"]
 fn lanczos_hubbard_matches_full_endpoint_recomputation() {
+    use ReplayInteraction::*;
     with_runtime(0, |backend| {
-        for (sp, repair, intersite) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
-            (true, true, true),
+        for (sp, repair, interaction) in [
+            (false, false, Onsite),
+            (true, false, Onsite),
+            (false, true, Onsite),
+            (true, true, Onsite),
+            (false, false, Intersite),
+            (true, true, Intersite),
+            (false, false, Combined),
+            (true, true, Combined),
+            (false, false, PairOnly),
         ] {
             let path = input(sp);
-            if intersite {
-                add_intersite(&path);
+            match interaction {
+                Onsite => {}
+                Intersite => {
+                    add_intersite(&path);
+                }
+                Combined => {
+                    corrected::add_double_hops(&path);
+                }
+                PairOnly => pair_only(&path),
             }
             if repair {
                 let file = path.with_file_name("modpara.def");
@@ -154,6 +218,11 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             let params = (!sp).then(|| path.with_file_name("zqp_opt.dat"));
             let model = Model::prepare_physcal(&path, &sampling, params.as_deref())?;
             assert_eq!(model.repair.enabled, repair);
+            if interaction == PairOnly {
+                assert!(model.data.transfer_terms.is_empty());
+                assert!(model.data.coulomb_intra_terms.is_empty());
+                assert_eq!(model.data.pair_hop_terms.len(), 12);
+            }
             let mut cpu = Cpu::new(&model, &model.parameters);
             let ops = Operators::prepare(&model)?;
             let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
@@ -177,7 +246,8 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             assert_eq!(state.resident.accepted(backend)?, accepted);
             let mut m = Measurement::prepare(backend, ops, &state, false)?;
             // Force multiple tiles and a short final tile in the small C fixtures.
-            m.lanczos.as_mut().unwrap().tile = 53;
+            let tile = &mut m.lanczos.as_mut().unwrap().tile;
+            *tile = (*tile).min(53);
             let ls = m.lanczos.as_ref().unwrap();
             let before = raw_exec_counters();
             with_raw_exec(backend, "ls.observe", |exec| m.observe(exec, &state, 0)).unwrap();
@@ -192,17 +262,21 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
                 ))
             })
             .map_err(|e| e.to_string())?;
+            if interaction == PairOnly {
+                // Require a nontrivial H² measurement with no Transfer terms.
+                assert!(powers[w..].iter().any(|v| v.abs() > 1e-12));
+            }
             let mut expected = [Complex64::ZERO; 16];
             for (walker, row) in cfg.chunks_exact(2 * state.model.ne).enumerate() {
                 let ip = amplitude(&cpu, row);
                 let a = power(&cpu, row, 1) / ip;
                 let b = power(&cpu, row, 2) / ip;
-                // Six electrons, eight spin planes and at most 24² two-hop
-                // ratios. Allow contraction and independent Pfaffian rounding.
+                // Up to six electrons and eight spin planes. H² can now
+                // move four electrons. Keep the original Pfaffian bound.
                 for (x, y) in [(powers[walker], a), (powers[w + walker], b)] {
                     assert!(
                         (x - y).abs() <= 2e-11 * y.abs().max(1.),
-                        "sp={sp} {row:?} got {x} expected {y}"
+                        "{interaction:?} sp={sp} {row:?} got {x} expected {y}"
                     );
                 }
                 mvmc_core::lanczos::accumulate_lanczos_qqqq(
@@ -335,30 +409,27 @@ fn lanczos_step_two_is_rejected_before_allocation() {
 }
 
 #[test]
-fn lanczos_rejects_non_density_pairs_before_allocation() {
-    for kind in ["PairHop", "Exchange"] {
-        let path = edited_from(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/lanczos2_809/real/namelist.def"),
-            "ls-pair-reject",
-            &[("modpara.def", "NLanczosStep    2", "NLanczosStep    1")],
-        );
-        let list = fs::read_to_string(&path).unwrap();
-        fs::write(&path, format!("{list}\n{kind} pair.def\n")).unwrap();
-        fs::write(path.with_file_name("pair.def"), format!(
-            "======================\nN{kind} 1\n======================\n{kind}\n======================\n0 1 0.25\n"
-        )).unwrap();
-        let err = Model::prepare_physcal(
-            &path,
-            &OptConfig::default(),
-            Some(&path.with_file_name("zqp_opt.dat")),
-        )
-        .err()
-        .unwrap();
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        assert!(
-            err.contains("first-step real normal Hubbard"),
-            "{kind}: {err}"
-        );
-    }
+fn lanczos_accepts_pair_hop_exchange_and_inter_all_before_allocation() {
+    let path = edited_from(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lanczos2_809/real/namelist.def"),
+        "ls-pair-accept",
+        &[("modpara.def", "NLanczosStep    2", "NLanczosStep    1")],
+    );
+    corrected::add_double_hops(&path);
+    let model = Model::prepare_physcal(
+        &path,
+        &OptConfig::default(),
+        Some(&path.with_file_name("zqp_opt.dat")),
+    )
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let data = &model.data;
+    assert!(!data.transfer_terms.is_empty());
+    assert!(!data.coulomb_inter_terms.is_empty());
+    assert!(!data.hund_terms.is_empty());
+    assert_eq!(data.pair_hop_terms.len(), 2);
+    assert_eq!(data.exchange_terms.len(), 1);
+    assert!(!data.inter_all_terms.is_empty());
+    Operators::prepare(&model).unwrap();
 }

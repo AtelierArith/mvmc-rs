@@ -2,8 +2,9 @@
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
 runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer,
-CoulombIntra, CoulombInter and Hund terms, Gutzwiller and Jastrow factors, including spin and momentum
-projection. The measurement requires `NLanczosStep=1`,
+CoulombIntra, CoulombInter, Hund, PairHop, Exchange and spin-conserving
+InterAll. It supports Gutzwiller and Jastrow factors, including spin and
+momentum projection. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
 Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
 Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
@@ -86,10 +87,10 @@ reduction. See the [C fixtures](../../tests/fixtures/guide_809/README.md).
 ## Measurement
 
 Each window refactors the occupied planes on the device. Write H = D + T
-with D the diagonal density terms and T a sum of transfers. H² has a D times
-local-energy term, a D evaluated after each transfer times its Green ratio,
-and all ordered pairs of transfers. The implementation evaluates the final
-two-hop configuration directly, including when the intermediate amplitude
+with D the diagonal density terms and T the sum of one- and two-pair
+actions. H² has a D times local-energy term, a D evaluated after each
+action times its Green ratio, and all ordered products of two actions.
+The implementation evaluates the final configuration directly, including when the intermediate amplitude
 vanishes. It uses the existing CUDA Green-function evaluator and its
 invalid-plane fallback. This can reassociate sums relative to the CPU
 rank-update path.
@@ -112,10 +113,10 @@ With `NLanczosMode=2`, the three additional files are
 measurements remain available. The CPU and GPU runners share the final
 alpha contraction and file writers, including empty files on alpha failure.
 
-For each operator G, the device evaluates H G by counting doublons after
-G and composing every transfer with G. Pairs act right to left. One-body
-requests use the existing two-pair evaluator. Direct two-body requests
-use the existing three-pair Pfaffian path. Both evaluate the final
+For each operator G, the device evaluates H G by computing D after G
+and composing every action in T with G. Pairs act right to left.
+Products of two pairs use the existing two-pair evaluator. Three- and
+four-pair strings use the variable-length Pfaffian path. Both evaluate the final
 configuration directly, including when the intermediate overlap is zero.
 TwoBodyGEx selects the two canonical one-body indices on each walker.
 
@@ -193,8 +194,7 @@ retains its incremental update.
 The CUDA kernels read the existing operator and occupation arrays on
 the tenferro stream. The diagonal calculation accesses only the sites
 of each requested interaction. It needs no additional device table or
-host transfer. PairHop, Exchange and InterAll require additional
-off-diagonal actions and remain outside this first-step path.
+host transfer.
 
 The [C 1.5.0 fixtures](../../tests/fixtures/guide_809/intersite/README.md)
 cover two sets of 256 saved configurations. The two-electron case tests
@@ -203,3 +203,28 @@ contributions and checks all three corrected Green outputs. The supplied
 tape tests additionally exercise both powers at each walker with and
 without spin projection. On RTX 3060 each measurement scope had zero
 uploads, zero downloads and one synchronization.
+
+### Ordered products for PairHop, Exchange and InterAll (#993)
+
+The same product kernel emits T T for the second power and T G for
+corrected observables. The right operator acts first. An expanded
+Exchange has two spin orientations, and PairHop includes both directions.
+The diagonal after a two-pair action accounts for the net changes from
+both pairs, even when several indices refer to the same site.
+
+Each product uses a seven-integer header. When a tile can contain three
+or four pairs it reserves another eight integers per product. No full
+table of products is uploaded. The existing variable-length Green
+evaluator checks Pauli exclusions from right to left and evaluates a
+Pfaffian on the resulting electron labels, preserving their permutation
+sign. The tenferro CUDA stream orders tile construction, evaluation and
+reduction. A dense product of individual Green ratios would miss paths
+through zero-amplitude intermediates.
+
+The [C 1.5.0 replay cases](../../tests/fixtures/guide_809/double_hops/README.md)
+combine 17 transfers with 12 two-pair actions. The tests use tiles of
+23 products, splitting rows in both three- and four-pair regions. They
+compare guided and corrected moments, including a projected node, and
+the three corrected Green outputs. A separate supplied-tape check
+recomputes powers by Laplace expansion for projected and unprojected
+inputs and for a Hamiltonian containing only pair hopping.

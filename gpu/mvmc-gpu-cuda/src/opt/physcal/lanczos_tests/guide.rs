@@ -17,6 +17,7 @@ fn numbers(text: &str) -> Vec<f64> {
 enum Case {
     Base,
     Intersite,
+    DoubleHops,
     Tiny,
     Cancel,
 }
@@ -29,6 +30,11 @@ fn setup(
     let input = root().join("namelist.def");
     let (path, params) = match case {
         Case::Base => (input, "zqp_opt.dat"),
+        Case::DoubleHops => {
+            let path = edited_from(&input, "guide-double-hops", &[]);
+            corrected::add_double_hops(&path);
+            (path, "zqp_opt.dat")
+        }
         Case::Intersite => {
             let path = edited_from(&input, "guide-intersite", &[]);
             add_intersite(&path);
@@ -68,7 +74,7 @@ fn setup(
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
     assert_eq!((model.ns, model.ne, model.nq), (4, 1, 4));
-    if case == Case::Intersite {
+    if matches!(case, Case::Intersite | Case::DoubleHops) {
         // One electron per spin makes the Hund energy zero here. The
         // four-electron corrected case checks its nonzero contribution.
         assert!(!model.data.coulomb_inter_terms.is_empty());
@@ -89,6 +95,7 @@ fn lanczos_guide_c_saved_observations() {
         for (case, state_file, prefix, suffix) in [
             (Case::Base, "state.txt", "zvo_", "_001.dat"),
             (Case::Intersite, "state.txt", "zvo_", "_001.dat"),
+            (Case::DoubleHops, "state.txt", "zvo_", "_001.dat"),
             (
                 Case::Tiny,
                 "tiny_weights_state.txt",
@@ -101,10 +108,10 @@ fn lanczos_guide_c_saved_observations() {
             // Interactions change only the measured Hamiltonian. The C run
             // uses the same saved states and guide weights as the base case.
             let common = root().join("expected");
-            let measured = if case == Case::Intersite {
-                root().join("intersite/guided")
-            } else {
-                common.clone()
+            let measured = match case {
+                Case::Intersite => root().join("intersite/guided"),
+                Case::DoubleHops => root().join("double_hops/guided"),
+                _ => common.clone(),
             };
             let expected =
                 |kind: &str| numbers(&fs::read_to_string(measured.join(file(kind))).unwrap());
@@ -119,7 +126,10 @@ fn lanczos_guide_c_saved_observations() {
                 .map(|x| x.parse::<i32>().unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(ele.len(), 512);
-            let (state, m) = setup(backend, case, 256)?;
+            let (state, mut m) = setup(backend, case, 256)?;
+            if case == Case::DoubleHops {
+                corrected::split_double_hops(&state, &mut m);
+            }
             upload_saved_samples(backend, &state, &ele);
             let before = raw_exec_counters();
             with_raw_exec(backend, "guide.c_saved", |exec| m.observe(exec, &state, 0)).unwrap();
@@ -154,7 +164,7 @@ fn lanczos_guide_c_saved_observations() {
             if case == Case::Tiny {
                 continue;
             }
-            if matches!(case, Case::Base | Case::Intersite) {
+            if matches!(case, Case::Base | Case::Intersite | Case::DoubleHops) {
                 // Same bound as the independent Laplace-expansion test for the
                 // two-hop products, including the weighted block reductions.
                 close(
