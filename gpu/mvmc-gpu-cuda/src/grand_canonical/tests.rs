@@ -436,6 +436,7 @@ fn general_gc_physcal_matches_c_outputs() {
         ("gc_811/general", 576),
         ("gc_952", 576),
         ("gc_953", 704),
+        ("gc_954", 608),
         ("gc_822/projected", 688),
         ("gc_811/ap", 1408),
         ("gc_811/s1", 1664),
@@ -449,7 +450,7 @@ fn check_physcal(case: &str, bytes: u64) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(case);
-    let initial = if matches!(case, "gc_822/projected" | "gc_953") {
+    let initial = if matches!(case, "gc_822/projected" | "gc_953" | "gc_954") {
         model_path(false)
     } else {
         root.clone()
@@ -484,6 +485,8 @@ fn check_physcal(case: &str, bytes: u64) {
         }
         let reference = if i == 3 {
             work.join("2")
+        } else if case == "gc_954" {
+            model_path(false).join("expected")
         } else {
             root.join("expected")
         };
@@ -496,12 +499,15 @@ fn check_physcal(case: &str, bytes: u64) {
             ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
         ]
         .into_iter()
+        .chain((case == "gc_954").then_some(("zvo_twist_001.dat", 1e-13, 1e-12)))
         .chain((case == "gc_953").then_some(("zvo_cisajscktaltex_001.dat", 1e-13, 1e-12)))
-        .chain((!matches!(case, "gc_811/general" | "gc_952" | "gc_953")).then_some((
-            "zvo_anomalousg_001.dat",
-            1e-13,
-            1e-12,
-        )))
+        .chain(
+            (!matches!(case, "gc_811/general" | "gc_952" | "gc_953" | "gc_954")).then_some((
+                "zvo_anomalousg_001.dat",
+                1e-13,
+                1e-12,
+            )),
+        )
         .chain(matches!(case, "gc_811/ap" | "gc_811/s1").then_some((
             "zvo_NBodyG_001.dat",
             1e-13,
@@ -509,7 +515,13 @@ fn check_physcal(case: &str, bytes: u64) {
         ))) {
             numerical_comparison::assert_numeric_text(
                 fs::read_to_string(out.join(file)).unwrap().trim(),
-                fs::read_to_string(reference.join(file)).unwrap().trim(),
+                fs::read_to_string(if i != 3 && file == "zvo_twist_001.dat" {
+                    root.join("expected").join(file)
+                } else {
+                    reference.join(file)
+                })
+                .unwrap()
+                .trim(),
                 abs,
                 rel,
                 &[],

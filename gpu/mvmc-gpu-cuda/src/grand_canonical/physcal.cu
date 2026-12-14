@@ -74,7 +74,15 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const int length = ops[k + 1] - ops[k];
     const int kind = length && op[0] == 0 ? op[1] : 0;
     rcx value = rc(0., 0.);
-    if (kind == 5) {
+    if (kind == 4) {
+      if (lead) {
+        double turns = 0.;
+        const rcx* weights = coefficients + op[2];
+        for (int j = 0; j < orbitals; ++j) turns += weights[j].re * occ[op[3+j]];
+        sincos(6.2831853071795864769 * turns, &value.im, &value.re);
+        if (!rc_finite(value)) atomicOr(error, 1);
+      }
+    } else if (kind == 5) {
       if (lead) value = rc_mul(local[op[2]], rc_conj(local[op[3]]));
     } else if (kind == 1 || kind == 2) {
       const int i = op[2], j = op[3], ns = orbitals / 2;

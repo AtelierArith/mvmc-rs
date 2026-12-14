@@ -47,6 +47,7 @@ pub(super) struct Plan {
     saved: usize,
     ops: Vec<i32>,
     nop: usize,
+    nh: usize,
     coefficients: Vec<Complex64>,
 }
 
@@ -147,6 +148,8 @@ impl Plan {
                     | "onebodyg"
                     | "twobodyg"
                     | "twobodygex"
+                    | "twist"
+                    | "lattice"
                     | "gutzwiller"
                     | "jastrow"
                     | "spinjastrow"
@@ -286,6 +289,7 @@ impl Plan {
             ops.push(pair(f)?.to_vec());
             coefficients.push(z);
         }
+        let nh = coefficients.len();
         for t in &data.green_one_terms {
             ops.push(vec![id(t.site1, t.spin1)?, -id(t.site2, t.spin2)?, 0, 0]);
         }
@@ -314,6 +318,20 @@ impl Plan {
         for &f in &data.anomalous_g {
             ops.push(pair(f)?.to_vec());
         }
+        if !data.twist.is_empty() {
+            let (indices, phases) = crate::twist::tables(data, sites)?;
+            for (row, weights) in indices
+                .chunks_exact(2 * sites)
+                .zip(phases.chunks_exact(2 * sites))
+            {
+                let start =
+                    i32::try_from(coefficients.len()).map_err(|_| "Twist table too large")?;
+                let mut op = vec![0, 4, start];
+                op.extend_from_slice(row);
+                ops.push(op);
+                coefficients.extend(weights.iter().copied().map(Complex64::from));
+            }
+        }
         if ops.len() > (i32::MAX as usize - 7) / 2 || coefficients.iter().any(|z| !z.is_finite()) {
             return Err("invalid GC operator table".into());
         }
@@ -333,6 +351,7 @@ impl Plan {
             saved,
             ops: packed,
             nop,
+            nh,
             coefficients,
         })
     }
@@ -494,7 +513,7 @@ impl Plan {
         }
         let m = model.as_mut().unwrap();
         let (spin, triplet) = (m.spin, m.triplet);
-        let fields = 7 + 2 * (self.nop - self.coefficients.len());
+        let fields = 7 + 2 * (self.nop - self.nh);
         let local = if data.green_two_ex_indices.is_empty() {
             0
         } else {
@@ -655,7 +674,7 @@ impl Plan {
                         Arg::I(i32::from(triplet)),
                         ptr(ops)?,
                         ptr(coefficients)?,
-                        Arg::I(self.coefficients.len() as i32),
+                        Arg::I(self.nh as i32),
                         Arg::I(self.nop as i32),
                         Arg::I(local as i32),
                         ptr(&sums)?,
@@ -801,6 +820,7 @@ fn execute_physcal(
         );
         phys.phys_n_body_g
             .resize(data.n_body_g.len(), Complex64::ZERO);
+        phys.phys_twist.resize(data.twist.len(), Complex64::ZERO);
         for (dst, &[re, im]) in phys
             .phys_cis_ajs
             .iter_mut()
@@ -808,6 +828,7 @@ fn execute_physcal(
             .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
             .chain(&mut phys.phys_n_body_g)
             .chain(&mut state.gc.anomalous)
+            .chain(&mut phys.phys_twist)
             .zip(v[7..].as_chunks::<2>().0)
         {
             *dst = Complex64::new(re, im);
@@ -839,7 +860,7 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     for walkers in [0, 3, 65] {
         assert!(Plan::new(&data, GcSampling::Xorwow { walkers }).is_err());
     }
-    data.namelist.push(("Twist".into(), "v.def".into()));
+    data.namelist.push(("Unsupported".into(), "v.def".into()));
     assert!(Plan::new(&data, GcSampling::CReplay).is_err());
     data.namelist.pop();
     data.modpara.nmp_trans = 0;
