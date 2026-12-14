@@ -579,7 +579,7 @@ __device__ __forceinline__ void interval_hop_impl(
     const int* rbm = nullptr, const double* rbmw = nullptr, double* theta = nullptr,
     int nneuron = 0, int fsz = 0, int spin_free = 0, double flip_fraction = 0.0,
     int projected_words = 0, int projected_path = 0, int weighted_moves = 0,
-    double *history = nullptr, int repair = 0, int logging = 0) {
+    double *history = nullptr, int repair = 0, int logging = 0, double guide_scale = 0.) {
   extern __shared__ char smem_raw[];
   int* rs = reinterpret_cast<int*>(smem_raw);
   double* sh = reinterpret_cast<double*>(rs + ((n + 1) & ~1));
@@ -798,9 +798,8 @@ __device__ __forceinline__ void interval_hop_impl(
     }
 
     if (tid == 0) {
-      double ip_new = 0.0;
-      for (int q = 0; q < nqp; ++q) ip_new = __dadd_rn(ip_new, __dmul_rn(weights[q], pfnew[q]));
-      const double log_new = log(fabs(ip_new) + (repair ? 0. : 1e-100));
+      const double ip_new = sampling_magnitude(pfnew, weights, nqp, guide_scale);
+      const double log_new = log(ip_new + (repair || guide_scale > 0. ? 0. : 1e-100));
       // An exchange keeps every site's charge and doublon count, and so does
       // an on-site FSZ spin flip (C UpdateProjCnt_fsz returns for ri == rj).
       const double proj = (paired
@@ -814,9 +813,12 @@ __device__ __forceinline__ void interval_hop_impl(
       // Keep log-space decisions for finite overlaps (including u == 0 and
       // extreme ratios), but never publish an overflowed weighted sum (#564).
       const double h = proj + (log_new - log_old);
+      // vmcmake_real.c uses a finite exponential for the guide, even at u=0.
+      const double guided_ratio = guide_scale > 0. ? exp(2. * h) : 0.;
       const int accept = repair
           ? isfinite(log_old) && isfinite(log_new) && isfinite(proj) && !isnan(h)
               && (h >= 0. || u == 0. || 0.5 * log(u) < h)
+          : guide_scale > 0. ? isfinite(guided_ratio) && guided_ratio > u
           : isfinite(ip_new) && ip_new != 0.0 && log(u) < logratio;
       if (logging && (!isfinite(ip_new) || ip_new == 0.)) hist.count(5);
       if (repair && accept)
@@ -873,14 +875,13 @@ __device__ __forceinline__ void interval_hop_impl(
       const int all = resident_refactor_walker(inv_w, pf_w, valid_w, rs, tab, n, nqp, n2,
                                                fac_w, work_w, scratch);
       if (tid == 0) {
-        double ip = 0.0;
-        for (int q = 0; q < nqp; ++q) ip = __dadd_rn(ip, __dmul_rn(weights[q], pf_w[q]));
+        const double ip = sampling_magnitude(pf_w, weights, nqp, guide_scale);
         ++accepted;
         if (!isfinite(ip) || ip == 0.0) {
           atomicCAS(error, 0, RESIDENT_REBUILD);
           mvw[6] = 2;
         } else {
-          log_old = log(fabs(ip) + 1e-100);
+          log_old = log(ip + (guide_scale > 0. ? 0. : 1e-100));
           window = 0;
         }
         s_rank = all;

@@ -9,7 +9,7 @@ __device__ double physcal_warp_sum(double x) {
 extern "C" __global__ void physcal_reduce(double* means, const double* values,
     const double* coefficients, int energy_terms, int greens, int ex,
     int terms, int walkers, int* error, double* window_energy, double* window_greens,
-    const double*, const double*) {
+    const double* weights, const double* total) {
   int row=blockIdx.x, tid=threadIdx.x;
   __shared__ int status;
   if (!tid) status=*error;
@@ -18,11 +18,13 @@ extern "C" __global__ void physcal_reduce(double* means, const double* values,
   __shared__ double partial[16];
   double sum=0, square=0;
   for (int w=tid; w<walkers; w+=blockDim.x) {
+    double weight=weights?weights[w]:1.0;
+    if (weight==0.0) continue;
     const double* v=values+(size_t)w*terms;
     double value=0;
     if (row==0) {
       for (int t=0;t<energy_terms;++t) value+=coefficients[t]*v[t];
-      square+=value*value;
+      square+=weight*value*value;
     } else if (row<=greens) {
       value=v[energy_terms+row-1];
     } else {
@@ -30,7 +32,7 @@ extern "C" __global__ void physcal_reduce(double* means, const double* values,
       value=v[k]*v[k+1];
     }
     if (!isfinite(value) || (row==0 && !isfinite(square))) atomicCAS(error,0,RESIDENT_ENERGY);
-    sum+=value;
+    sum+=weight*value;
   }
   sum=physcal_warp_sum(sum);
   if (row==0) square=physcal_warp_sum(square);
@@ -41,9 +43,15 @@ extern "C" __global__ void physcal_reduce(double* means, const double* values,
     sum=physcal_warp_sum(tid<8?partial[tid]:0.0);
     if (row==0) square=physcal_warp_sum(tid<8?partial[8+tid]:0.0);
     if (!tid) {
-      const double mean=sum/(double)walkers;
-      means[row]+=mean;
-      if (row==0) { window_energy[0]=mean; window_energy[1]=0; window_energy[2]=square/(double)walkers; }
+      const double divisor=total?*total:(double)walkers;
+      // An all-node window contributes nothing to the bin.
+      const double mean=divisor>0?sum/divisor:0.;
+      means[row]+=total?sum:mean;
+      if (row==0) {
+        window_energy[0]=mean; window_energy[1]=0;
+        window_energy[2]=divisor>0?square/divisor:0.;
+        if (total) window_energy[3]=divisor;
+      }
       else if (window_greens) window_greens[row-1]=mean;
     }
   }
@@ -117,8 +125,8 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
 
 // One block owns each Twist value. Input rows keep the C definition's order,
 // and the walker and window reductions follow the other PhysCal observables.
-extern "C" __global__ void physcal_twist(double* means, const int* occupations,
-    const int* indices, const double* phases, int slots, int walkers, int* error) {
+__device__ void twist_sum(double* means, const int* occupations,
+    const int* indices, const double* phases, int slots, int walkers, int* error, const double* weights) {
   const int row=blockIdx.x, tid=threadIdx.x;
   __shared__ int status;
   if (!tid) status=*error;
@@ -128,6 +136,8 @@ extern "C" __global__ void physcal_twist(double* means, const int* occupations,
   __shared__ double real_partial[8], imag_partial[8];
   double real=0.0, imag=0.0;
   for (int w=tid; w<walkers; w+=blockDim.x) {
+    double weight=weights?weights[w]:1.0;
+    if (weight==0.) continue;
     const int* occupied=occupations+(size_t)w*slots;
     const size_t start=(size_t)row*slots;
     double turns=0.0;
@@ -135,8 +145,8 @@ extern "C" __global__ void physcal_twist(double* means, const int* occupations,
     double sine, cosine;
     sincos(6.2831853071795864769*turns, &sine, &cosine);
     if (!isfinite(sine) || !isfinite(cosine)) atomicCAS(error,0,RESIDENT_ENERGY);
-    real+=cosine;
-    imag+=sine;
+    real+=weight*cosine;
+    imag+=weight*sine;
   }
   real=physcal_warp_sum(real);
   imag=physcal_warp_sum(imag);
@@ -149,8 +159,18 @@ extern "C" __global__ void physcal_twist(double* means, const int* occupations,
     real=physcal_warp_sum(tid<8?real_partial[tid]:0.0);
     imag=physcal_warp_sum(tid<8?imag_partial[tid]:0.0);
     if (!tid) {
-      means[2*(size_t)row]+=real/(double)walkers;
-      means[2*(size_t)row+1]+=imag/(double)walkers;
+      means[2*(size_t)row]+=weights?real:real/(double)walkers;
+      means[2*(size_t)row+1]+=weights?imag:imag/(double)walkers;
     }
   }
+}
+
+extern "C" __global__ void physcal_twist(double* means, const int* occupations,
+    const int* indices, const double* phases, int slots, int walkers, int* error) {
+  twist_sum(means,occupations,indices,phases,slots,walkers,error,nullptr);
+}
+
+extern "C" __global__ void physcal_twist_guided(double* means, const int* occupations,
+    const int* indices, const double* phases, int slots, int walkers, int* error, const double* weights) {
+  twist_sum(means,occupations,indices,phases,slots,walkers,error,weights);
 }

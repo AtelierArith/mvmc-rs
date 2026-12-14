@@ -19,7 +19,8 @@ Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.d
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 First-step Hubbard NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
-NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-8 site bins
+Positive DLanczosGuideEps writes zvo_nzguide_NNN.dat after the support audit.
+NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-16 site bins
 or four-site grand-canonical bins, which also write HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
@@ -135,19 +136,23 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             window_greens,
             ..Default::default()
         },
-        |index, text| {
-            support = Some((index, text.to_owned()));
+        |index, text, guide| {
+            support = Some((index, text.to_owned(), guide.map(str::to_owned)));
             Ok(())
         },
     );
     if run.is_err() {
-        if let Some((index, text)) = support {
+        if let Some((index, text, guide)) = support {
             fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
             fs::write(
                 paths[2].join(format!("zvo_ls_support_{index:03}.dat")),
                 text,
             )
             .map_err(|e| e.to_string())?;
+            if let Some(line) = guide {
+                fs::write(paths[2].join(format!("zvo_nzguide_{index:03}.dat")), line)
+                    .map_err(|e| e.to_string())?;
+            }
             if run
                 .as_ref()
                 .err()
@@ -185,6 +190,12 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
             path("support"),
             format_support_diagnostic(1, ls.mode, &ls.support),
         )?;
+        if let Some(line) = &ls.guide {
+            fs::write(
+                output.join(format!("zvo_nzguide_{:03}.dat", ls.index)),
+                line,
+            )?;
+        }
         let mut q = BufWriter::new(File::create(path("qqqq"))?);
         for z in ls.moments {
             write!(q, "{}  ", format_c_space_e18(z))?;
@@ -278,6 +289,43 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
+
+    #[test]
+    #[ignore = "requires CUDA for first-step guided measurement"]
+    fn lanczos_guide_cli_reports_only_after_strict_support_passes() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+        for walkers in [31, 256] {
+            let out =
+                std::env::temp_dir().join(format!("gpu-guide-{walkers}-{}", std::process::id()));
+            let result = run(&[
+                fixture.join("namelist.def").into(),
+                fixture.join("zqp_opt.dat").into(),
+                out.clone().into(),
+                "--walkers".into(),
+                walkers.to_string().into(),
+            ]);
+            let support = fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
+            let diagnostic = out.join("zvo_nzguide_001.dat");
+            if walkers == 31 {
+                let message = result.unwrap_err();
+                assert!(message.contains("support inconclusive"), "{message}");
+                assert!(support.contains("result=inconclusive"));
+                assert!(!diagnostic.exists());
+                assert!(!out.join("zvo_ls_qqqq_001.dat").exists());
+            } else {
+                result.unwrap();
+                assert!(support.contains("result=pass"));
+                let line = fs::read_to_string(diagnostic).unwrap();
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                assert_eq!(fields.len(), 9);
+                assert_eq!(fields[1], "256");
+                assert_eq!(fields[4], "0");
+                assert!(fields[5].parse::<f64>().unwrap() > 0.);
+                assert!(out.join("zvo_ls_qqqq_001.dat").is_file());
+            }
+            fs::remove_dir_all(out).unwrap();
+        }
+    }
 
     fn check_stabilized_file(got: &str, want: &str) {
         assert_eq!(got.lines().count(), want.lines().count());

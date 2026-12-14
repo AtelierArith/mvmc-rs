@@ -119,6 +119,7 @@ pub struct ResidentInterval {
     /// usable inverse; their walker uses full-Pfaffian fallbacks.
     pub(crate) valid: DeviceBuffer,
     pub(crate) history: Option<DeviceBuffer>,
+    pub(crate) guide_scale: f64,
     pub(crate) repair: mvmc_core::sampling::repair::RepairSettings,
     pub(crate) delayed_updates: bool,
     /// Local-spin mask `[nsite]` (Julia `localspins`); `None` when there are none.
@@ -290,6 +291,7 @@ impl ResidentInterval {
                     1
                 })?,
                 history: None,
+                guide_scale: 0.,
                 repair: mvmc_core::sampling::repair::RepairSettings::OFF,
                 delayed_updates: !complex,
                 valid,
@@ -663,6 +665,7 @@ impl ResidentInterval {
                         self.history.as_ref().map_or(Ok(Arg::P(0)), p)?,
                         Arg::I(self.repair.enabled.into()),
                         Arg::I(self.repair.logging.into()),
+                        Arg::D(self.guide_scale),
                     ])
                     .collect::<Vec<_>>(),
                 )?;
@@ -959,6 +962,7 @@ impl ResidentInterval {
                     i(g.nqp),
                     self.history.as_ref().map_or(Ok(Arg::P(0)), p)?,
                     Arg::I(self.repair.enabled.into()),
+                    Arg::D(self.guide_scale),
                 ],
             )?;
         }

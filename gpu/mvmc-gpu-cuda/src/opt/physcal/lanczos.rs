@@ -3,6 +3,7 @@
 use super::*;
 use mvmc_core::lanczos::{lanczos_energy, support::*, LanczosEnergy};
 
+pub(super) const GUIDE_OUTPUT: usize = 8 + 3 + SUPPORT_MAX_BLOCKS;
 pub(super) const OUTPUT: usize = 16 + 2 * SUPPORT_MAX_BLOCKS;
 
 #[derive(Debug)]
@@ -12,6 +13,8 @@ pub struct FirstStep {
     pub estimate: LanczosEnergy,
     pub support: SupportDiagnostic,
     pub mode: SupportMode,
+    /// C nzguide diagnostic line when DLanczosGuideEps is positive.
+    pub guide: Option<String>,
 }
 
 pub(super) fn finish(
@@ -27,7 +30,51 @@ pub(super) fn finish(
         [sums[3], sums[10]],
         sums[16..16 + 2 * blocks].as_chunks::<2>().0,
     );
-    report(index, &format_support_diagnostic(1, mode, &support))?;
+    solve(index, mode, sums, count as f64, support, None, |i, s, _| {
+        report(i, s)
+    })
+}
+
+pub(super) fn finish_guided(
+    index: i64,
+    mode: SupportMode,
+    eps: f64,
+    weight: f64,
+    sums: &[f64],
+    report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+) -> Result<FirstStep, String> {
+    let extra = &sums[OUTPUT..];
+    let n = extra[8] as usize;
+    let blocks = (n / 8).min(SUPPORT_MAX_BLOCKS);
+    let support = analyze_weighted_support_blocks(
+        n,
+        [extra[9], extra[10]],
+        [sums[3], sums[10]],
+        sums[16..16 + 2 * blocks].as_chunks::<2>().0,
+        extra[11..].try_into().expect("guide block layout"),
+    );
+    let guide = mvmc_core::lanczos::format_guide_diagnostic(
+        eps,
+        extra[..8].try_into().expect("guide layout"),
+    );
+    solve(index, mode, sums, weight, support, Some(guide), report)
+}
+
+fn solve(
+    index: i64,
+    mode: SupportMode,
+    sums: &[f64],
+    weight: f64,
+    support: SupportDiagnostic,
+    guide: Option<String>,
+    report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+) -> Result<FirstStep, String> {
+    let stop = mode == SupportMode::Strict && support.status != SupportStatus::Pass;
+    report(
+        index,
+        &format_support_diagnostic(1, mode, &support),
+        if stop { None } else { guide.as_deref() },
+    )?;
     if support.status != SupportStatus::Pass {
         let message = support_failure_message(mode, &support);
         if mode == SupportMode::Strict {
@@ -35,7 +82,10 @@ pub(super) fn finish(
         }
         eprintln!("{message}");
     }
-    let moments = std::array::from_fn(|j| sums[j] / count as f64);
+    if weight <= 0. || !weight.is_finite() {
+        return Err("near-zero guide has no finite positive measurement weight".into());
+    }
+    let moments = std::array::from_fn(|j| sums[j] / weight);
     let estimate = match lanczos_energy(&moments.map(Complex64::from)) {
         Ok(e) => e,
         Err(e) if e.is_c_early_return() => return Err(mvmc_core::io::LANCZOS_ALPHA_FAILURE.into()),
@@ -51,7 +101,73 @@ pub(super) fn finish(
         estimate,
         support,
         mode,
+        guide,
     })
+}
+
+pub(super) struct Guide {
+    pub(super) weights: DeviceBuffer,
+    pub(super) total: DeviceBuffer,
+    saved: DeviceBuffer,
+    rows: DeviceBuffer,
+}
+
+impl Guide {
+    pub(super) fn save(
+        &self,
+        exec: &RawExec<'_, '_>,
+        state: &State,
+    ) -> tenferro_tensor::Result<()> {
+        let sampler = &state.resident.sampler;
+        // SAFETY: distinct walker-sized FP64 buffers live until stream completion.
+        unsafe {
+            exec.copy_device(
+                exec.ptr(&self.saved)?,
+                exec.ptr(&sampler.logip)?,
+                8 * sampler.geom.walkers,
+            )
+        }
+    }
+
+    pub(super) fn measure(
+        &self,
+        exec: &RawExec<'_, '_>,
+        state: &State,
+        measurement: &Measurement,
+        window: usize,
+    ) -> tenferro_tensor::Result<()> {
+        let module = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let s = &state.resident.sampler;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        // SAFETY: walker vectors and plane tables match s.geom. The final
+        // GUIDE_OUTPUT doubles of means hold diagnostics and support metadata.
+        unsafe {
+            exec.launch(
+                module.function("ls_guide_weights")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[
+                    Arg::P(
+                        exec.ptr(&measurement.means)?
+                            + ((measurement.lanczos_offset + OUTPUT) * 8) as u64,
+                    ),
+                    p(&self.weights)?,
+                    p(&self.saved)?,
+                    p(&state.buffers.logs)?,
+                    p(&state.buffers.overlaps)?,
+                    p(&s.pf)?,
+                    p(&s.weights)?,
+                    p(&state.resident.valid)?,
+                    Arg::D(state.resident.guide_scale),
+                    i(s.geom.nqp),
+                    i(s.geom.walkers),
+                    i(window),
+                    p(&state.resident.error)?,
+                ],
+            )
+        }
+    }
 }
 
 pub(super) struct Device {
@@ -59,6 +175,7 @@ pub(super) struct Device {
     values: DeviceBuffer,
     pub(super) powers: DeviceBuffer,
     pub(super) tile: usize,
+    pub(super) guide: Option<Guide>,
 }
 
 impl Device {
@@ -73,6 +190,16 @@ impl Device {
             values: exec.alloc_f64(w * tile)?,
             powers: exec.alloc_f64(w * 2)?,
             tile,
+            guide: if state.resident.guide_scale > 0. {
+                Some(Guide {
+                    weights: exec.alloc_f64(w)?,
+                    total: exec.alloc_f64(1)?,
+                    saved: exec.alloc_f64(w)?,
+                    rows: exec.alloc_f64(3 * w * state.steps)?,
+                })
+            } else {
+                None
+            },
         })
     }
 
@@ -146,18 +273,43 @@ impl Device {
                     ],
                 )?;
             }
+            let out =
+                Arg::P(exec.ptr(&measurement.means)? + (measurement.lanczos_offset * 8) as u64);
+            let weights = if let Some(g) = &self.guide {
+                exec.launch(
+                    module.function("ls_guide_rows")?,
+                    (1, 1, 1),
+                    1,
+                    0,
+                    &[
+                        out,
+                        p(&g.weights)?,
+                        p(&g.total)?,
+                        p(&g.rows)?,
+                        p(&self.powers)?,
+                        i(w),
+                        i(window),
+                        i(state.steps),
+                        p(&state.resident.error)?,
+                    ],
+                )?;
+                p(&g.weights)?
+            } else {
+                Arg::P(0)
+            };
             exec.launch(
                 module.function("ls_accumulate")?,
                 (1, 1, 1),
                 16,
                 0,
                 &[
-                    Arg::P(exec.ptr(&measurement.means)? + (measurement.lanczos_offset * 8) as u64),
+                    out,
                     p(&self.powers)?,
                     i(w),
                     i(window),
                     i(state.steps),
                     p(&state.resident.error)?,
+                    weights,
                 ],
             )?;
         }

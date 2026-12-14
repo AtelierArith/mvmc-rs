@@ -48,6 +48,9 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     include_str!("physcal/lanczos.cu")
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &[
+    "ls_guide_weights",
+    "ls_guide_rows",
+    "physcal_twist_guided",
     "ls_pairs",
     "ls_begin",
     "ls_add",
@@ -163,15 +166,16 @@ pub fn run_gpu_phys_cal_from_namelist(
     run_gpu_phys_cal_with_support(
         mvmc_core::ExpertInput::parse_namelist(path)?,
         config,
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
     )
 }
 
-/// Report support diagnostics before enforcing strict mode or solving for alpha.
+/// Report support diagnostics and the optional nzguide row before solving for alpha.
+/// A strict support failure reports only the support diagnostic, as in C.
 pub fn run_gpu_phys_cal_with_support(
     input: mvmc_core::ExpertInput,
     config: PhysCalConfig,
-    report: impl FnOnce(i64, &str) -> Result<(), String>,
+    report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
     let mut sampling = OptConfig {
         samples_per_walker: 1,
@@ -347,7 +351,8 @@ impl Measurement {
         }
         // The packed result holds aggregate numerators, window records and Twist.
         // A weighted window stores its total weight after the energy fields.
-        let energy_stride = 3 + usize::from(state.buffers.reweight.is_some());
+        let guided = state.resident.guide_scale > 0.;
+        let energy_stride = 3 + usize::from(state.buffers.reweight.is_some() || guided);
         let window_width = if window_greens { (rows - 1) * lanes } else { 0 };
         let twist_count = state.model.data.twist.len();
         if twist_count > i32::MAX as usize {
@@ -369,7 +374,11 @@ impl Measurement {
             return Err("GPU Lanczos sample capacity exceeded".into());
         }
         let output_len = lanczos_offset
-            .checked_add(if first { lanczos::OUTPUT } else { 0 })
+            .checked_add(if first {
+                lanczos::OUTPUT + usize::from(guided) * lanczos::GUIDE_OUTPUT
+            } else {
+                0
+            })
             .ok_or("GPU Lanczos output capacity exceeded")?;
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
             let ops = upload(exec, &operators.ops)?;
@@ -421,11 +430,20 @@ impl Measurement {
         let model = &state.model;
         let refresh_real =
             !model.complex && (model.nj != model.ncharge || model.data.modpara.nsp_gauss_leg > 1);
+        let guide = self.lanczos.as_ref().and_then(|ls| ls.guide.as_ref());
+        if let Some(g) = guide {
+            g.save(exec, state)?;
+        }
         if self.lanczos.is_some() || refresh_real {
             state.rebuild_all(exec, &module)?;
         }
         state.prepare_observation(exec, &module)?;
-        let [sample_weights, sample_total] = state.sample_weight_args(exec)?;
+        let [sample_weights, sample_total] = if let Some(g) = guide {
+            g.measure(exec, state, self, window)?;
+            [Arg::P(exec.ptr(&g.weights)?), Arg::P(exec.ptr(&g.total)?)]
+        } else {
+            state.sample_weight_args(exec)?
+        };
         let b = &state.buffers;
         let w = state.resident.sampler.geom.walkers;
         let terms = self.operators.terms();
@@ -477,7 +495,11 @@ impl Measurement {
             )?;
             if let Some(twist) = &self.twist {
                 exec.launch(
-                    reduce.function("physcal_twist")?,
+                    reduce.function(if guide.is_some() {
+                        "physcal_twist_guided"
+                    } else {
+                        "physcal_twist"
+                    })?,
                     (twist.count as u32, 1, 1),
                     256,
                     0,
@@ -489,7 +511,10 @@ impl Measurement {
                         i(2 * state.model.ns),
                         i(w),
                         p(&state.resident.error)?,
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(guide.map(|_| sample_weights))
+                    .collect::<Vec<_>>(),
                 )?;
             }
         }
@@ -518,17 +543,18 @@ impl Measurement {
         backend: &mut B,
         state: &State,
     ) -> Result<PhysCalResult, String> {
-        self.result_with_report(backend, state, |_, _| Ok(()))
+        self.result_with_report(backend, state, |_, _, _| Ok(()))
     }
 
     fn result_with_report<B: Engine + ?Sized>(
         &self,
         backend: &mut B,
         state: &State,
-        report: impl FnOnce(i64, &str) -> Result<(), String>,
+        report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
     ) -> Result<PhysCalResult, String> {
         let mut output = vec![0.0f64; self.output_len];
-        let mut result = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
+        let guided = self.lanczos.as_ref().is_some_and(|ls| ls.guide.is_some());
+        let (mut result, weight) = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let mut error = [0i32];
             let lanes = state.model.lanes();
 
@@ -544,28 +570,42 @@ impl Measurement {
             unsafe {
                 exec.download(&mut output, exec.ptr(&self.means)?)?;
             }
-            if output.iter().any(|x| !x.is_finite()) {
+            // The minimum diagnostic weight remains +inf if no weight could
+            // be measured. Leave that field for the C diagnostic formatter.
+            if output.iter().enumerate().any(|(j, x)| {
+                !x.is_finite()
+                    && !(guided
+                        && j == self.lanczos_offset + lanczos::OUTPUT + 6
+                        && *x == f64::INFINITY)
+            }) {
                 return Err(gpu_error("GPU PhysCal produced nonfinite means"));
             }
             let mean_len = self.operators.rows() * lanes;
             let (ordinary, twist) = output[..self.lanczos_offset].split_at_mut(self.twist_offset);
-            let twist = twist
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| Complex64::new(pair[0], pair[1]) / state.steps as f64)
-                .collect();
             let (means, windows) = ordinary.split_at_mut(mean_len);
             let energy_len = self.energy_stride * state.steps;
             let rows = windows[..energy_len].chunks_exact(self.energy_stride);
-            let weighted = state.buffers.reweight.is_some();
+            let weighted = state.buffers.reweight.is_some() || guided;
             let total_weight = if weighted {
                 rows.clone().map(|row| row[3]).sum::<f64>()
             } else {
                 state.steps as f64
             };
+            // Zero-weight windows are allowed. If the whole bin is empty,
+            // finish_guided reports the support decision before failing.
+            let divisor = if guided && total_weight == 0. {
+                1.
+            } else {
+                total_weight
+            };
+            let twist = twist
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| Complex64::new(pair[0], pair[1]) / divisor)
+                .collect();
             for mean in means.iter_mut() {
-                *mean /= total_weight;
+                *mean /= divisor;
             }
             let greens = GreenWindow::from_flat(&means[lanes..], &self.operators, lanes);
             let energy_windows: Vec<_> = rows
@@ -579,7 +619,7 @@ impl Measurement {
             let energy_second_moment = rows
                 .map(|row| if weighted { row[2] * row[3] } else { row[2] })
                 .sum::<f64>()
-                / total_weight;
+                / divisor;
             let green_windows = self.window_greens.then(|| {
                 let width = (self.operators.rows() - 1) * lanes;
                 if width == 0 {
@@ -601,29 +641,32 @@ impl Measurement {
                     )?;
                 }
             }
-            Ok(PhysCalResult {
-                sampler_drift: state.model.repair.logging.then_some(drift),
-                lanczos: None,
-                energy: means[0],
-                energy_imag: if lanes == 2 { means[1] } else { 0. },
-                green_one: greens.green_one,
-                green_two: greens.green_two,
-                green_n_body: greens.green_n_body,
-                green_n_body_imag: greens.green_n_body_imag,
-                green_two_ex: greens.green_two_ex,
-                green_one_imag: greens.green_one_imag,
-                green_two_imag: greens.green_two_imag,
-                green_two_ex_imag: greens.green_two_ex_imag,
-                seed: state.model.seed,
-                walkers: state.resident.sampler.geom.walkers,
-                nsamples: state.steps,
-                warmup: state.warmup,
-                interval: state.interval,
-                energy_second_moment,
-                energy_windows,
-                green_windows,
-                twist,
-            })
+            Ok((
+                PhysCalResult {
+                    sampler_drift: state.model.repair.logging.then_some(drift),
+                    lanczos: None,
+                    energy: means[0],
+                    energy_imag: if lanes == 2 { means[1] } else { 0. },
+                    green_one: greens.green_one,
+                    green_two: greens.green_two,
+                    green_n_body: greens.green_n_body,
+                    green_n_body_imag: greens.green_n_body_imag,
+                    green_two_ex: greens.green_two_ex,
+                    green_one_imag: greens.green_one_imag,
+                    green_two_imag: greens.green_two_imag,
+                    green_two_ex_imag: greens.green_two_ex_imag,
+                    seed: state.model.seed,
+                    walkers: state.resident.sampler.geom.walkers,
+                    nsamples: state.steps,
+                    warmup: state.warmup,
+                    interval: state.interval,
+                    energy_second_moment,
+                    energy_windows,
+                    green_windows,
+                    twist,
+                },
+                total_weight,
+            ))
         })
         .map_err(|e| e.to_string())?;
         if self.lanczos.is_some() {
@@ -631,13 +674,25 @@ impl Measurement {
             let mode =
                 mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
                     .ok_or("invalid NLanczosSupportMode")?;
-            result.lanczos = Some(lanczos::finish(
-                m.n_data_idx_start,
-                mode,
-                result.walkers * result.nsamples,
-                &output[self.lanczos_offset..],
-                report,
-            )?);
+            let sums = &output[self.lanczos_offset..];
+            result.lanczos = Some(if guided {
+                lanczos::finish_guided(
+                    m.n_data_idx_start,
+                    mode,
+                    m.lanczos_guide_eps,
+                    weight,
+                    sums,
+                    report,
+                )?
+            } else {
+                lanczos::finish(
+                    m.n_data_idx_start,
+                    mode,
+                    result.walkers * result.nsamples,
+                    sums,
+                    |i, s| report(i, s, None),
+                )?
+            });
         }
         Ok(result)
     }

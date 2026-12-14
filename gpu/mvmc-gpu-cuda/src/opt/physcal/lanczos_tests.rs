@@ -1,3 +1,5 @@
+mod guide;
+
 use super::*;
 use crate::opt::{
     complex_tests::download,

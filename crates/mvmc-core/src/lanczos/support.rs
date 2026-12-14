@@ -503,8 +503,30 @@ pub fn analyze_unit_support_blocks(
     totals: [f64; 2],
     blocks: &[[f64; 2]],
 ) -> SupportDiagnostic {
+    if samples == 0 {
+        return SupportDiagnostic::cleared(false);
+    }
+    let count = (samples / 8).min(SUPPORT_MAX_BLOCKS);
+    let start = |b: usize| (b as u128 * samples as u128).div_ceil(count as u128);
+    let mut weights = [0.; SUPPORT_MAX_BLOCKS];
+    for (b, weight) in weights[..count].iter_mut().enumerate() {
+        *weight = (start(b + 1) - start(b)) as f64;
+    }
+    analyze_weighted_support_blocks(samples, [samples as f64; 2], totals, blocks, &weights)
+}
+
+/// Analyze real first-step device totals with positive, non-unit weights.
+/// Exclude zero and skipped rows before partitioning by valid ordinal.
+/// The weight pair contains the sum and the sum of squares.
+pub fn analyze_weighted_support_blocks(
+    samples: usize,
+    weight_sums: [f64; 2],
+    totals: [f64; 2],
+    blocks: &[[f64; 2]],
+    weights: &[f64; SUPPORT_MAX_BLOCKS],
+) -> SupportDiagnostic {
     let mut d = SupportDiagnostic::cleared(false);
-    if samples == 0 || !totals.iter().all(|x| x.is_finite()) {
+    if !totals.iter().all(|x| x.is_finite()) {
         return d;
     }
     d.sample_count = samples;
@@ -520,24 +542,21 @@ pub fn analyze_unit_support_blocks(
     let zero = [Complex64::ZERO; SUPPORT_MAX_BLOCKS];
     let mut m02 = zero;
     let mut m11 = zero;
-    let mut weights = [0.; SUPPORT_MAX_BLOCKS];
-    let start = |b: usize| (b as u128 * samples as u128).div_ceil(count as u128);
     for (b, &[x, y]) in blocks.iter().enumerate() {
-        weights[b] = (start(b + 1) - start(b)) as f64;
         m02[b] = x.into();
         m11[b] = y.into();
     }
     finish_support(
         d,
-        samples as f64,
-        samples as f64,
+        weight_sums[0],
+        weight_sums[1],
         [
             totals[0].into(),
             totals[1].into(),
             Complex64::ZERO,
             Complex64::ZERO,
         ],
-        &weights,
+        weights,
         [&m02, &m11, &zero, &zero],
     )
 }
@@ -674,6 +693,29 @@ mod tests {
             assert_eq!(format_c_space_e18(value), e18, "{value}");
             assert_eq!(format_c_e6(value), e6, "{value}");
         }
+    }
+
+    #[test]
+    fn guided_support_uses_valid_row_count_and_individual_block_weights() {
+        // Four blocks of eight valid rows. In block b=1..4 each row
+        // has weight b, F1=1 and F2=b. The block deltas are 0,1,2,3.
+        let mut weights = [0.; SUPPORT_MAX_BLOCKS];
+        weights[..4].copy_from_slice(&[8., 16., 24., 32.]);
+        let blocks = [[8., 8.], [32., 16.], [72., 24.], [128., 32.]];
+        let d = analyze_weighted_support_blocks(32, [80., 240.], [240., 80.], &blocks, &weights);
+        assert_eq!((d.sample_count, d.block_count), (32, 4));
+        assert_close(d.effective_sample_count, 80. / 3., 1e-15, 0., "guided ESS");
+        assert_close(d.delta2.re, 2., 1e-15, 0., "weighted M02-M11");
+        assert_close(
+            d.standard_error2,
+            (5.0_f64 / 12.).sqrt(),
+            1e-15,
+            0.,
+            "weighted block error",
+        );
+        let empty =
+            analyze_weighted_support_blocks(0, [0.; 2], [0.; 2], &[], &[0.; SUPPORT_MAX_BLOCKS]);
+        assert_eq!(empty.status, SupportStatus::Inconclusive);
     }
 
     #[test]

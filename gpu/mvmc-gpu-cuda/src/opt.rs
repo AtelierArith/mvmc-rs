@@ -54,6 +54,8 @@ use tenferro_gpu::gpu::GpuError;
 use tenferro_tensor::{Engine, Tensor, TensorDot, TensorRead, TensorWrite};
 
 pub(crate) const SOURCE: &str = concat!(
+    include_str!("resident_guide.cuh"),
+    "\n",
     include_str!("resident_status.cuh"),
     "\n",
     include_str!("fmad_probe.cuh"),
@@ -552,7 +554,11 @@ impl State {
             &model,
             derivatives,
             warmup.max(interval),
-            config.samples_per_walker,
+            if derivatives {
+                config.samples_per_walker
+            } else {
+                config.nsteps
+            },
         )?;
         let placeholder: Vec<i32> = (0..w * n).map(|a| (a % model.ne) as i32).collect();
         let slater = if model.backflow.is_empty() {
@@ -583,6 +589,7 @@ impl State {
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
         resident.repair = model.repair;
+        resident.guide_scale = model.data.modpara.lanczos_guide_eps.sqrt();
         if model.repair.enabled || model.repair.logging {
             resident.delayed_updates = false;
             resident.history = Some(
@@ -976,6 +983,7 @@ impl State {
                             p(&b.remaining)?,
                             i(g.n),
                             i(m.nq),
+                            Arg::D(self.resident.guide_scale),
                         ],
                     )?;
                     exec.download(&mut remaining, exec.ptr(&b.remaining)?)?;

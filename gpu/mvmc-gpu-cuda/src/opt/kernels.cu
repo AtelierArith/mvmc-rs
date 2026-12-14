@@ -91,17 +91,17 @@ extern "C" __global__ void opt_initial(int* cfg, int* scratch, const unsigned in
 extern "C" __global__ void opt_initial_commit(int* pending, const int* candidate,
     const int* status, const double* out, const double* newpf, const double* weights,
     const double* logs, double* inv, double* pf, double* logip, int* aw,
-    int* remaining, int n, int nq) {
+    int* remaining, int n, int nq, double guide_scale) {
   int w=blockIdx.x;
   if (!pending[w]) return;
   __shared__ int good; __shared__ double ip;
   if (!threadIdx.x) {
-    good=candidate[w] && isfinite(logs[w]); ip=0;
+    good=candidate[w] && isfinite(logs[w]);
     for (int q=0;q<nq;++q) {
       double p=newpf[w*nq+q];
       good &= status[w*nq+q]==0 && isfinite(p) && p!=0;
-      ip=__dadd_rn(ip,__dmul_rn(weights[q],p));
     }
+    ip=sampling_magnitude(newpf+w*nq,weights,nq,guide_scale);
     good &= isfinite(ip) && ip!=0;
     if (!good) atomicAdd(remaining,1);
   }
@@ -110,7 +110,7 @@ extern "C" __global__ void opt_initial_commit(int* pending, const int* candidate
   size_t base=(size_t)w*nq*n*n;
   for (size_t k=threadIdx.x;k<(size_t)nq*n*n;k+=blockDim.x) inv[base+k]=-out[base+k];
   for (int q=threadIdx.x;q<nq;q+=blockDim.x) pf[w*nq+q]=newpf[w*nq+q];
-  if (!threadIdx.x) { logip[w]=log(fabs(ip) + 1e-100); aw[w]=0; pending[w]=0; }
+  if (!threadIdx.x) { logip[w]=log(ip + (guide_scale > 0. ? 0. : 1e-100)); aw[w]=0; pending[w]=0; }
 }
 
 extern "C" __global__ void opt_slater(double* slater, const double* params,

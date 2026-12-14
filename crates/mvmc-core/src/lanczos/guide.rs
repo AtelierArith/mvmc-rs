@@ -136,6 +136,23 @@ impl GuideStats {
     }
 }
 
+/// Format a device-reduced bin with the same extrema, counters and warning
+/// as the CPU path. Fields follow the eight columns after epsilon in nzguide.
+pub fn format_guide_diagnostic(eps: f64, fields: [f64; 8]) -> String {
+    let [samples, floored, exact_zero, skipped, sum_w, sum_w2, min_w, max_ratio] = fields;
+    GuideStats {
+        samples,
+        floored,
+        exact_zero,
+        skipped,
+        sum_w,
+        sum_w2,
+        min_w,
+        max_ratio,
+    }
+    .diagnostic(eps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
