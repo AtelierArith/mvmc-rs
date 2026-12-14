@@ -30,10 +30,8 @@ __device__ void swap_indices(int* ordered, int a, int b) {
   ordered[b] = first;
 }
 
-extern "C" __global__ void gc_general_propose(const int* current, int* candidate,
-    int* moves, double* probabilities, const unsigned* tape, int orbitals, int walkers) {
-  const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w >= (unsigned)walkers) return;
+__device__ void gc_general_move(const int* current, int* candidate,
+    int* moves, double* probabilities, const unsigned* words, int orbitals, unsigned w) {
   const size_t stride = 1 + 2 * (size_t)orbitals;
   const int* from = current + (size_t)w * stride;
   int* to = candidate + (size_t)w * stride;
@@ -41,7 +39,6 @@ extern "C" __global__ void gc_general_propose(const int* current, int* candidate
   const int n = from[0], empty = orbitals - n;
   int* ordered = to + 1;
   int* occupation = ordered + orbitals;
-  const unsigned* words = tape + 4 * (size_t)w;
   const double u = uniform(words[0]);
   const double hop = class_probability(Hop, n, orbitals);
   const double add = class_probability(Add, n, orbitals);
@@ -91,6 +88,13 @@ extern "C" __global__ void gc_general_propose(const int* current, int* candidate
   selected[2] = b;
   probabilities[2 * (size_t)w] = ratio;
   probabilities[2 * (size_t)w + 1] = uniform(words[3]);
+}
+
+extern "C" __global__ void gc_general_propose(const int* current, int* candidate,
+    int* moves, double* probabilities, const unsigned* tape, int orbitals, int walkers) {
+  const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+  if (w < (unsigned)walkers)
+    gc_general_move(current, candidate, moves, probabilities, tape + 4 * (size_t)w, orbitals, w);
 }
 
 extern "C" __global__ void gc_general_commit(int* current, const int* candidate,

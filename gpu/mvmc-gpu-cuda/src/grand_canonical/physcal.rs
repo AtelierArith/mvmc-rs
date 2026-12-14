@@ -54,6 +54,8 @@ pub(super) struct Chain {
     cursors: DeviceBuffer,
     rng: Option<DeviceRng>,
     starts: DeviceBuffer,
+    fresh: DeviceBuffer,
+    burn_hash: Option<u64>,
     ops: DeviceBuffer,
     coefficients: DeviceBuffer,
 }
@@ -355,18 +357,28 @@ impl Plan {
             -1 => 5,
             _ => (2 * self.sites + 2).max(6),
         };
+        // A node after an update can require any even sector. For finite
+        // spin, include every eligible sector even if the initial one was fixed.
+        let iterations = if data.modpara.vmc_calc_mode == 0 {
+            data.modpara.nsr_opt_itr_step as usize
+        } else {
+            1
+        };
+        let startup = if iterations <= 1 {
+            startup
+        } else if spin > 0 {
+            (spin as usize..=self.sites - spin as usize)
+                .map(|m| 100 * (2 * m + 1))
+                .sum()
+        } else {
+            100 * (2 * self.sites - 2).max(1)
+        };
         let capacity = self
             .steps
             .checked_mul(sweeps)
             .and_then(|n| n.checked_mul(per_move))
-            .and_then(|n| {
-                n.checked_mul(if replay.is_some() && data.modpara.vmc_calc_mode == 0 {
-                    data.modpara.nsr_opt_itr_step as usize
-                } else {
-                    1
-                })
-            })
             .and_then(|n| n.checked_add(startup + if spin == -2 { 0 } else { 256 }))
+            .and_then(|n| n.checked_mul(if replay.is_some() { iterations } else { 1 }))
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or_else(|| invalid("GC random tape too large"))?;
         let words = capacity
@@ -392,6 +404,8 @@ impl Plan {
             tape,
             cursors,
             rng,
+            fresh: exec.alloc_bytes(4 * (count + 1))?,
+            burn_hash: None,
             starts: upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
             ops: upload(exec, &self.ops)?,
             coefficients: upload(exec, &self.coefficients)?,
@@ -416,6 +430,8 @@ impl Plan {
             cursors,
             rng,
             starts,
+            fresh,
+            burn_hash,
             ops,
             coefficients,
         } = chain;
@@ -423,10 +439,11 @@ impl Plan {
         if let Some(rng) = rng {
             rng.fill_u32(exec, tape, capacity * count)?;
         }
-        let warm = if resume { 1 } else { self.warm };
-        let sweeps = warm + self.saved;
-        let (_, projected, triplet) =
-            mvmc_core::gc::initial_support(data).map_err(|e| invalid(&e))?;
+        let hash = mvmc_core::gc::burn_hash(data);
+        let unchanged = hash.is_some() && *burn_hash == hash;
+        *burn_hash = hash;
+        let (projected, triplet) =
+            mvmc_core::gc::restored_spin_support(data).map_err(|e| invalid(&e))?;
         let spin = if data.i_flg_orbital_general != 0 {
             -2
         } else {
@@ -450,6 +467,7 @@ impl Plan {
         unsafe {
             exec.zero_bytes(exec.ptr(&sums)?, sums.byte_len())?;
             exec.zero_bytes(exec.ptr(&error)?, 4)?;
+            exec.zero_bytes(exec.ptr(fresh)?, 4)?;
             exec.launch(
                 module.function(KERNELS[0])?,
                 (count as u32, 1, 1),
@@ -473,13 +491,41 @@ impl Plan {
                     Arg::I(i32::from(triplet)),
                     Arg::I(i32::from(resume)),
                     Arg::I(i32::from(rng.is_none())),
+                    Arg::I(i32::from(unchanged)),
+                    Arg::I(if data.modpara.gc_init_nelec < 0 {
+                        -1
+                    } else {
+                        data.modpara.gc_init_nelec as i32 & !1
+                    }),
+                    ptr(fresh)?,
                 ],
             )?;
         }
-        for sweep in 0..sweeps {
+        // Read just the aggregate restart bit, once per update. The common
+        // path keeps the single extra sweep without launching a full warmup.
+        let mut restarted = [0i32];
+        if resume && self.warm > 1 {
+            // SAFETY: fresh[0] is the aggregate flag before the per-walker flags.
+            unsafe {
+                exec.download(&mut restarted, exec.ptr(fresh)?)?;
+            }
+        }
+        let warm = if resume && restarted[0] == 0 {
+            1
+        } else {
+            self.warm
+        };
+        for sweep in 0..warm + self.saved {
+            let warm_group = if resume && self.warm == 0 && sweep == 0 {
+                0 // only restored walkers
+            } else if resume && sweep + 1 < warm {
+                1 // only reinitialized walkers
+            } else {
+                -1 // all walkers
+            };
             for _ in 0..self.steps {
                 // SAFETY: one checked row and cursor per thread. The general
-                // path only writes the four-word proposal tape here.
+                // path reuses the fixed four-word move with private words.
                 unsafe {
                     exec.launch(
                         module.function(KERNELS[4])?,
@@ -490,7 +536,7 @@ impl Plan {
                             ptr(&state.current)?,
                             ptr(&state.candidate)?,
                             ptr(&state.probabilities)?,
-                            ptr(&state.tape)?,
+                            ptr(&state.moves)?,
                             ptr(tape)?,
                             Arg::I(capacity as i32),
                             ptr(cursors)?,
@@ -498,11 +544,10 @@ impl Plan {
                             Arg::I(state.orbitals),
                             walkers,
                             Arg::I(spin),
+                            ptr(fresh)?,
+                            Arg::I(warm_group),
                         ],
                     )?;
-                }
-                if spin == -2 {
-                    state.enqueue_proposal(exec, &state.tape)?;
                 }
                 GeneralGcProposal(state).evaluate_and_commit(exec, &mut m)?;
                 // SAFETY: one decision per walker and one sticky i32 flag.
@@ -598,7 +643,9 @@ impl Plan {
         }
         let status = values.pop().unwrap() as i32;
         if status & 16 != 0 {
-            return Err(invalid("GC restored row lost support after SR update"));
+            return Err(invalid(
+                "GC restored state is zero without a pair-function change",
+            ));
         }
         if status & 8 != 0 {
             return Err(invalid("GC SR produced a nonfinite log derivative"));
@@ -702,4 +749,166 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     data.modpara.nmp_trans = -1;
     data.modpara.vmc_calc_mode = 0;
     assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA, reinitialize a node alongside a valid restored row"]
+fn gc_restore_mixed_rows_follow_c_tape() {
+    use super::tests::download;
+    use tenferro_gpu::cuda::cuda_devices;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (kind, fixture, node, valid) in [
+        ("ap", "gc_822/ap_retry", [2, 3, 6, 7], [0, 4]),
+        ("s1", "gc_811/s1", [0, 1, 4, 5], [2, 7]),
+    ] {
+        let input = root.join("gc_811").join(kind);
+        let path = root.join(fixture);
+        let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            input.join("namelist.def"),
+            false,
+        )
+        .unwrap();
+        // Both rows receive the same independent copy of the C tape. The
+        // forced node has N=4, the first sector in the original reference.
+        data.modpara.nvmc_sample *= 2;
+        let mut plan = Plan::new(&data, GcSampling::Xorwow { walkers: 2 }).unwrap();
+        let (state, rng) = plan
+            .initialize(&mut data, &path.join("initial.def"))
+            .unwrap();
+        let run = |backend: &mut CudaEngine, plan: &Plan, unchanged: bool| {
+            with_kernel_exec(backend, "test.gc.restore", |exec| {
+                let mut chain = plan.chain(exec, &data, Some(&mut rng.clone()))?;
+                chain.state = GeneralGcWalkers::new(exec, 4, &[&node, &valid])?;
+                let mut tape = rng.clone();
+                let words: Vec<_> = (0..chain.tape.byte_len() / 8)
+                    .flat_map(|_| [tape.gen_rand32(); 2])
+                    .collect();
+                chain.tape = upload(exec, &words)?;
+                chain.cursors = upload(exec, &[0i32; 2])?;
+                if unchanged {
+                    chain.burn_hash = mvmc_core::gc::burn_hash(&data);
+                }
+                let mut out = Vec::new();
+                plan.run_inner(
+                    exec,
+                    &data,
+                    &state.slater_matrix.slater_elm,
+                    &mut chain,
+                    true,
+                    None,
+                    |exec, walkers, cursors| {
+                        out.push((
+                            download::<i32>(exec, walkers.current())?,
+                            download::<i32>(exec, cursors)?,
+                        ));
+                        Ok(())
+                    },
+                )?;
+                Ok(out)
+            })
+        };
+        let rows = run(&mut backend, &plan, false).unwrap();
+        let expected = std::fs::read_to_string(path.join("expected/state.txt")).unwrap();
+        let samples: Vec<_> = expected
+            .lines()
+            .filter_map(|s| s.strip_prefix("SAMPLE "))
+            .collect();
+        assert_eq!(rows.len(), samples.len());
+        for ((row, _), sample) in rows.iter().zip(samples) {
+            let n = row[0] as usize;
+            let labels: Vec<_> = sample
+                .split_whitespace()
+                .skip(1)
+                .take(n + 1)
+                .map(|v| v.parse::<i32>().unwrap())
+                .collect();
+            assert_eq!(row[..=n], labels, "{kind}");
+        }
+        let words = std::fs::read_to_string(path.join("expected/rng.txt")).unwrap();
+        let draws = words
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        assert_eq!(
+            rng.words_consumed() + rows.last().unwrap().1[0] as u128,
+            draws
+        );
+        if kind == "s1" {
+            let err = run(&mut backend, &plan, true).unwrap_err();
+            assert!(err.to_string().contains("without a pair-function change"));
+        }
+        // Reinitialization with zero warmup leaves the valid row's one
+        // extra sweep unchanged, including its cursor at every sample.
+        plan.warm = 0;
+        let cold = run(&mut backend, &plan, false).unwrap();
+        assert!(cold[0].1[0] < rows[0].1[0]);
+        for ((a, ca), (b, cb)) in rows.iter().zip(cold) {
+            assert_eq!(a[17..], b[17..]);
+            assert_eq!(ca[1], cb[1]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA, restored S=1 leaves the initial sector after a pure-triplet update"]
+fn gc_restore_triplet_uses_nearest_permitted_sector() {
+    use super::tests::download;
+    use tenferro_gpu::cuda::cuda_devices;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let input = root.join("gc_811/s1");
+    let path = root.join("gc_822/s1_restore");
+    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+        input.join("namelist.def"),
+        false,
+    )
+    .unwrap();
+    data.modpara.gc_init_nelec = 4;
+    let plan = Plan::new(&data, GcSampling::CReplay).unwrap();
+    let (mut state, mut rng) = plan
+        .initialize(&mut data, &input.join("initial.def"))
+        .unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let reference = std::fs::read_to_string(path.join("state.txt")).unwrap();
+    let mut rows = reference.lines().filter_map(|s| s.strip_prefix("SAMPLE "));
+    with_kernel_exec(&mut backend, "test.gc.triplet", |exec| {
+        let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
+        chain.state = GeneralGcWalkers::new(exec, 4, &[&[0, 1, 4, 6]])?;
+        chain.cursors = upload(exec, &[0i32])?;
+        chain.burn_hash = mvmc_core::gc::burn_hash(&data);
+        assert!(
+            mvmc_core::initial_params::read_initial_def(&mut data, path.join("initial.def"))
+                .unwrap()
+        );
+        mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
+        // Binding N=4 would reject a first start. Recovery may change N.
+        assert!(mvmc_core::gc::initial_support(&data).is_err());
+        plan.run_inner(
+            exec,
+            &data,
+            &state.slater_matrix.slater_elm,
+            &mut chain,
+            true,
+            None,
+            |exec, walkers, _| {
+                let row = download::<i32>(exec, walkers.current())?;
+                let n = row[0] as usize;
+                let labels: Vec<_> = rows
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .skip(1)
+                    .take(n + 1)
+                    .map(|v| v.parse::<i32>().unwrap())
+                    .collect();
+                assert_eq!(row[..=n], labels);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(rows.next().is_none());
 }

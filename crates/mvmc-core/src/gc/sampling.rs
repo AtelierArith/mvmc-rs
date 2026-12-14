@@ -109,6 +109,13 @@ pub fn initial_support(data: &ExpertModeData) -> Result<(Vec<usize>, Option<usiz
     Ok((sectors, chain.spin, chain.triplet))
 }
 
+/// Check the current pair function without imposing the first-start sector
+/// on restored walkers. SR may have changed its exact spin symmetry.
+pub fn restored_spin_support(data: &ExpertModeData) -> Result<(Option<usize>, bool), String> {
+    let chain = Chain::new(data)?;
+    Ok((chain.spin, chain.triplet))
+}
+
 impl Chain {
     pub(super) fn new(data: &ExpertModeData) -> Result<Self, String> {
         let p = &data.modpara;
