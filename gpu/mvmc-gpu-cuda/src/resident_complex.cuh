@@ -136,10 +136,17 @@ __device__ int rc_block_argmax(const rcx* x, int begin, int end) {
 // resident_block_pfaffian with complex arithmetic. An exactly zero pivot
 // column gives Pf = 0; a nonfinite column gives NaN. Destroys A; tau and u
 // hold n values each. Every thread of the block receives the same value.
-__device__ rcx rc_block_pfaffian_unblocked(rcx* A, int n, rcx* tau, rcx* u) {
+// Passing log_scale requests the phase and log magnitude. Normalizing each
+// pivot before multiplication keeps a finite product outside binary64 range.
+// Only thread zero writes the caller's scale.
+__device__ rcx rc_block_pfaffian_unblocked(rcx* A, int n, rcx* tau, rcx* u,
+                                           double* log_scale = nullptr) {
   __shared__ rcx s_pf;
   const int tid = threadIdx.x, nt = blockDim.x;
-  if (tid == 0) s_pf = rc(1.0, 0.0);
+  if (tid == 0) {
+    s_pf = rc(1.0, 0.0);
+    if (log_scale) *log_scale = 0.;
+  }
   __syncthreads();
   for (int k = 0; k + 1 < n; k += 2) {
     const int kp = rc_block_argmax(A + (size_t)k * n, k + 1, n);
@@ -167,7 +174,15 @@ __device__ rcx rc_block_pfaffian_unblocked(rcx* A, int n, rcx* tau, rcx* u) {
       __syncthreads();
     }
     const rcx pivot = A[k + (size_t)(k + 1) * n];
-    if (tid == 0) s_pf = rc_mul(s_pf, pivot);
+    if (tid == 0) {
+      if (log_scale) {
+        const double a = rc_abs(pivot);
+        *log_scale += log(a);
+        s_pf = rc_mul(s_pf, rc(pivot.re / a, pivot.im / a));
+      } else {
+        s_pf = rc_mul(s_pf, pivot);
+      }
+    }
     for (int c = k + 2 + tid; c < n; c += nt) {
       tau[c] = rc_div(A[k + (size_t)c * n], pivot);
       u[c] = A[c + (size_t)(k + 1) * n];
