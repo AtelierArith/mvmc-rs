@@ -180,24 +180,34 @@ impl CanonicalLanczos {
         }
         let ns = m.nsite as usize;
         let ne = m.nelec as usize;
-        // Rank one spin mask, then form the Cartesian product in increasing
-        // Fock-word order. No full 4^ns lookup table is needed.
+        // For mobile electrons, pair independent spin masks. In a pure
+        // spin configuration the down mask is the complement of the up
+        // mask. Exchange and diagonal terms preserve this subspace.
         let masks: Vec<_> = (0..1usize << ns)
             .filter(|m| m.count_ones() as usize == ne)
             .collect();
         let stride = masks.len();
         // Same maximum power-table allocation as the former ten-site table.
-        if stride > 1024 {
+        if !spin && stride > 1024 {
             return Err("stabilized sector exceeds 1024 configurations per spin".into());
         }
-        let keys = stride * stride;
+        let keys = if spin { stride } else { stride * stride };
         let mut rank = vec![usize::MAX; 1 << ns];
         for (i, &bits) in masks.iter().enumerate() {
             rank[bits] = i;
         }
-        let word = |key: usize| masks[key % stride] | (masks[key / stride] << ns);
+        let full = (1usize << ns) - 1;
+        let word = |key: usize| {
+            let up = masks[key % stride];
+            let down = if spin { full ^ up } else { masks[key / stride] };
+            up | (down << ns)
+        };
         let index = |bits: usize| {
-            let up = rank[bits & ((1 << ns) - 1)];
+            let up = rank[bits & full];
+            if spin {
+                // Never fold a charge excitation onto a spin-only row.
+                return (up < stride && (bits >> ns) == (full ^ (bits & full))).then_some(up);
+            }
             let down = *rank.get(bits >> ns)?;
             (up < stride && down < stride).then(|| up + stride * down)
         };
@@ -410,6 +420,7 @@ impl CanonicalLanczos {
                             Arg::I(self.nq),
                             Arg::I(self.ns),
                             Arg::I(self.stride),
+                            Arg::I(self.spin.into()),
                             Arg::P(
                                 exec.ptr(&model)? + 8 * (self.index_offset + (1 << self.ns)) as u64,
                             ),

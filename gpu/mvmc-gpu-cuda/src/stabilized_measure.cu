@@ -9,10 +9,12 @@ __device__ unsigned canonical_mask(const int* occ, int ns) {
 struct CanonicalIndex {
   int ns, stride;
   const double* rank;
+  bool spin;
 
   __device__ int row(const int* occ) const {
     const unsigned bits = canonical_mask(occ, ns);
-    return int(rank[bits & ((1u << ns)-1)]) + stride * int(rank[bits >> ns]);
+    const int up = int(rank[bits & ((1u << ns)-1)]);
+    return spin ? up : up + stride * int(rank[bits >> ns]);
   }
 };
 
@@ -24,8 +26,8 @@ extern "C" __global__ void measure_stabilized(
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace, double* scales, rcx* blocks, const double* rows) {
   using Word = StabilizedRng::Word;
   const StabilizedSector sector{ns, ne, spin != 0};
-  const int keys = stride * stride;
-  const CanonicalIndex index{ns, stride, rank};
+  const int keys = spin ? stride : stride * stride;
+  const CanonicalIndex index{ns, stride, rank, spin != 0};
   const int tid = threadIdx.x;
   double* guide = series + count;
   int* samples = reinterpret_cast<int*>(series);
@@ -97,8 +99,8 @@ extern "C" __global__ void final_stabilized(
     double* result, const rcx* coeff, int independent) {
   using Word = StabilizedRng::Word;
   const StabilizedSector sector{ns, ne, spin != 0};
-  const int keys = stride * stride;
-  const CanonicalIndex index{ns, stride, rank};
+  const int keys = spin ? stride : stride * stride;
+  const CanonicalIndex index{ns, stride, rank, spin != 0};
   const int tid = threadIdx.x;
   const double* scales = result;
   rcx* energy = reinterpret_cast<rcx*>(result + 4);

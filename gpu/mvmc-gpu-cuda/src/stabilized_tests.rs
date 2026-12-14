@@ -752,9 +752,17 @@ fn stabilized_compact_sectors_match_c() {
     use std::{fs, path::Path};
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let ten = fixtures.join("native_c_physcal_181/hubbard_chain_lanczos1");
+    let spin = fixtures.join("native_c_physcal_181/spin_chain_lanczos1");
     let root = fixtures.join("stabilized_809");
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (name, electrons, input, restart) in [
+        ("spin16", 0, spin.join("inputs"), spin.join("zqp_opt.dat")),
+        (
+            "spin16-order2",
+            0,
+            spin.join("inputs"),
+            spin.join("zqp_opt.dat"),
+        ),
         ("ten", 10, ten.join("inputs"), ten.join("zqp_opt.dat")),
         ("ten-high", 18, ten.join("inputs"), ten.join("zqp_opt.dat")),
         (
@@ -770,6 +778,7 @@ fn stabilized_compact_sectors_match_c() {
             root.join("sixteen.def"),
         ),
     ] {
+        let order = if name == "spin16-order2" { 2 } else { 1 };
         let dir = std::env::temp_dir().join(format!("cuda-sector-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         for entry in fs::read_dir(input).unwrap() {
@@ -785,7 +794,7 @@ fn stabilized_compact_sectors_match_c() {
             &list,
             lines
                 .lines()
-                .filter(|l| !l.contains("BodyG"))
+                .filter(|l| !l.contains("BodyG") && !(order == 2 && l.contains("CoulombInter")))
                 .collect::<Vec<_>>()
                 .join("\n")
                 + "\n",
@@ -798,11 +807,12 @@ fn stabilized_compact_sectors_match_c() {
             .map(|line| {
                 let key = line.split_whitespace().next().unwrap_or("");
                 match key {
+                    "NSPGaussLeg" | "NMPTrans" if order == 2 => format!("{key} 1"),
                     "Ncond" => format!("Ncond {electrons}"),
                     "NVMCSample" => "NVMCSample 256".into(),
                     "NVMCCalMode" | "NLanczosMode" => format!("{key} 1"),
                     "NSPGaussLeg" | "NMPTrans" | "NSROptItrStep" | "NSROptItrSmp"
-                        if !name.starts_with("ten") =>
+                        if matches!(name, "twelve" | "sixteen") =>
                     {
                         format!("{key} 1")
                     }
@@ -813,7 +823,7 @@ fn stabilized_compact_sectors_match_c() {
             .join("\n");
         fs::write(
             params,
-            controls + "\nNLanczosStep 1\nNLanczosEstimatorMode 1\n",
+            format!("{controls}\nNLanczosStep {order}\nNLanczosEstimatorMode 1\n"),
         )
         .unwrap();
         let setup = std::time::Instant::now();
@@ -842,14 +852,20 @@ fn stabilized_compact_sectors_match_c() {
         for _ in 0..2 {
             let mut diag = Diagnostics::default();
             model.execute(&mut engine, None, Some(&mut diag)).unwrap();
-            let stride = match electrons {
-                10 => 252,
-                18 => 10,
-                12 => 924,
-                4 => 120,
+            let rows = match electrons {
+                0 => 12870,
+                10 => 252 * 252,
+                18 => 10 * 10,
+                12 => 924 * 924,
+                4 => 120 * 120,
                 _ => unreachable!(),
             };
-            assert_eq!(diag.powers.len(), 12 * stride * stride);
+            assert_eq!(diag.powers.len(), 12 * rows);
+            if electrons == 0 {
+                for &[bits, _, _] in diag.trace.as_chunks::<3>().0 {
+                    assert_eq!((bits & 65535) ^ (bits >> 16), 65535);
+                }
+            }
             if name == "sixteen" {
                 assert!(diag
                     .trace
@@ -858,8 +874,9 @@ fn stabilized_compact_sectors_match_c() {
                     .iter()
                     .any(|r| r[0] >= 1 << 31));
             }
-            if electrons == 18 {
-                check_high_filling_moments(&report, &diag);
+            if matches!(electrons, 0 | 18) {
+                let moments = fs::read_to_string(root.join(format!("{name}.moments"))).unwrap();
+                check_compact_moments(&report, &diag, &moments, order + 1, electrons == 18);
             }
             assert_eq!(diag.trace.len(), expected.len());
             for (k, (got, want)) in diag
@@ -889,7 +906,7 @@ fn stabilized_compact_sectors_match_c() {
         assert_eq!(report.fit.rank, want[8] as usize);
         let got = fields(&actual);
         assert_eq!(got.len(), 11);
-        if electrons == 18 {
+        if matches!(name, "spin16" | "ten-high") {
             // See MOMENTS.md for the measured perturbations of S, H and H².
             // The second moment is on the scale of E² before subtraction.
             let eps = f64::EPSILON * want[9];
@@ -899,12 +916,16 @@ fn stabilized_compact_sectors_match_c() {
             for i in [2, 3] {
                 assert!((got[i] - want[i]).abs() <= eps * second);
             }
-            // Nearly cancelling fitted basis terms amplify local-energy
-            // roundoff in the normalized autocorrelation and effective count.
-            let c = &report.fit.coeff;
-            let cancellation = (c[0].norm() + c[1].norm()) / (c[0] + c[1]).norm();
-            for i in [6, 7] {
-                assert!((got[i] - want[i]).abs() <= cancellation * eps * want[i]);
+            if name == "spin16" {
+                check_numeric(name, &got[6..8], &want[6..8]);
+            } else {
+                // Nearly cancelling fitted basis terms amplify local-energy
+                // roundoff in the normalized autocorrelation and effective count.
+                let c = &report.fit.coeff;
+                let cancellation = (c[0].norm() + c[1].norm()) / (c[0] + c[1]).norm();
+                for i in [6, 7] {
+                    assert!((got[i] - want[i]).abs() <= cancellation * eps * want[i]);
+                }
             }
             assert!((got[9] - want[9]).abs() <= 4. * eps * want[9]);
             assert!(report.fit.residual < 1e-12);
@@ -914,8 +935,14 @@ fn stabilized_compact_sectors_match_c() {
     }
 }
 
-fn check_high_filling_moments(report: &CanonicalReport, diag: &Diagnostics) {
-    let mut rows = include_str!("../../../tests/fixtures/stabilized_809/ten-high.moments").lines();
+fn check_compact_moments(
+    report: &CanonicalReport,
+    diag: &Diagnostics,
+    moments: &str,
+    d: usize,
+    endpoint: bool,
+) {
+    let mut rows = moments.lines();
     let mut read = |tag: &str| {
         let mut fields = rows.next().unwrap().split_whitespace();
         assert_eq!(fields.next(), Some(tag));
@@ -923,14 +950,16 @@ fn check_high_filling_moments(report: &CanonicalReport, diag: &Diagnostics) {
             .map(|x| x.parse::<f64>().unwrap())
             .collect::<Vec<_>>()
     };
-    let endpoint = read("amplitude");
-    let key = 511 | (511 << 10);
-    assert_eq!(endpoint[0] as usize, key);
-    check_numeric(
-        "odd spin population orientation",
-        &diag.powers[..9],
-        &endpoint[1..],
-    );
+    if endpoint {
+        let endpoint = read("amplitude");
+        let key = 511 | (511 << 10);
+        assert_eq!(endpoint[0] as usize, key);
+        check_numeric(
+            "odd spin population orientation",
+            &diag.powers[..9],
+            &endpoint[1..],
+        );
+    }
     check_numeric("pilot", &diag.scales, &read("scales"));
     let coeff = report
         .fit
@@ -939,6 +968,9 @@ fn check_high_filling_moments(report: &CanonicalReport, diag: &Diagnostics) {
         .flat_map(|z| [z.re, z.im])
         .collect::<Vec<_>>();
     check_numeric("fit", &coeff, &read("coeff"));
-    let expected = (0..3).flat_map(|_| read("moment")).collect::<Vec<_>>();
-    check_numeric("moments", &packed_moments(diag, 2), &expected);
+    let expected = (0..d * (d + 1) / 2)
+        .flat_map(|_| read("moment"))
+        .collect::<Vec<_>>();
+    assert!(rows.next().is_none());
+    check_numeric("moments", &packed_moments(diag, d), &expected);
 }

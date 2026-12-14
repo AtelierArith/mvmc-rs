@@ -205,7 +205,8 @@ over all fields were 8.53e-14 and 1.43e-13 respectively.
 ## Balanced sectors on two through sixteen sites
 
 The canonical driver uses fixed-population masks and sparse signed
-operator rows. The limit is 1,024 masks per spin and 1,048,576 pairs.
+operator rows. Mobile electrons allow 1,024 masks per spin and 1,048,576 pairs.
+Pure spin systems use one mask per configuration (up to 12,870 masks).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
 local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
@@ -347,10 +348,10 @@ case, with 42,151,592 and 25,226,792 bytes uploaded respectively and
 
 ## Compact balanced tables for #975
 
-With N sites and M electrons of each spin, let B = binomial(N, M).
+For mobile electrons with N sites and M electrons of each spin, let B = binomial(N, M).
 The driver checks N ≤ 16 and B ≤ 1024 before building the B² rows.
 This includes all half-filled cases up to 12 sites, and fillings such
-as two electrons per spin on 16 sites. Half filling on 16 sites is
+as two electrons per spin on 16 sites. Mobile half filling on 16 sites is
 outside this implementation. The list of B masks and a reverse map of
 length 2ᴺ share the model upload. The compact row is the ascending
 rank of the up mask plus B times the rank of the down mask. The CPU
@@ -381,7 +382,7 @@ to 1 and append NLanczosStep 1 and NLanczosEstimatorMode 1. Run
 `vmc.out namelist.def "$case_name.def"` and save output/zvo_pl_out_001.dat
 as the .dat file. Use the trace probe above for the .state file.
 The unmodified C and probe reports matched. The validation command
-in the ten-site section runs all four cases and compares 512 triples
+in the ten-site section runs these four cases and compares 512 triples
 twice per case. The sixteen-site fixture samples 50 words with bit 31 set.
 
 The test-profile command above on witch (RTX 3060) produced these
@@ -407,3 +408,58 @@ case took 2886.16 ms in an earlier trial with the same compact tables
 but one CUDA block for all sparse powers. Host row preparation remains
 the dominant cost for that input. The maximum absolute report errors
 for twelve and sixteen were 3.98e−13 and 5.11e−15 respectively.
+
+## Pure spin sectors for #977
+
+For NExUpdatePath 2 with NLocalSpin = Nsite = 2 Ne, the down mask is
+the complement of the up mask. The supported diagonal and exchange
+operators preserve single occupancy. The host checks every destination
+before storing the row and rejects endpoints outside this subspace.
+A 16-site chain now has 12,870 rows instead of the 165,636,900 entries
+in the unrestricted product of the two balanced mask lists. The powers,
+density and local energy take 1,544,400 bytes together. The rank table,
+sparse rows, samples and Slater planes are additional. Measurement
+retains the full unsigned occupation word for the RNG checks. Both
+orders use the same tenferro fit as the mobile cases.
+
+Use the C 1.5.0 revision, build and serial environment in the reference
+section. Copy the inputs and zqp_opt.dat from
+`tests/fixtures/native_c_physcal_181/spin_chain_lanczos1` into two
+working directories, putting the files from inputs/ alongside the
+restart. Remove the BodyG entries from namelist.def, set NVMCSample
+to 256 and append NLanczosEstimatorMode 1. The two inputs differ as
+follows.
+
+* For spin16 append NLanczosStep 1. Keep NSPGaussLeg 4 and NMPTrans −1.
+* For spin16-order2 append NLanczosStep 2, set NSPGaussLeg and NMPTrans
+  to 1 and remove CoulombInter from namelist.def. Its contribution is
+  constant at single occupancy (−5.6). Both implementations use the
+  reduced operator in this case. C requires one plane and rejects
+  the original 256-term operator because 1 + 256 + 256² + 256³ exceeds
+  the ten-million-node ceiling in create_limits. The reduced operator
+  has 128 terms.
+
+Run `vmc.out namelist.def zqp_opt.dat` with an empty output/ directory.
+Save output/zvo_pl_out_001.dat as the .dat file. Repeat using the trace
+probe for .state, then the fit probe from the ten-site section for
+.moments. Both probes reproduced the ordinary report. Run the compact
+sector regression above. It checks both spin cases twice, including all
+512 configuration, stream state and draw-count triples in each case.
+
+On witch (RTX 3060, test profile), the first-order run used 87.42 ms
+for host setup and 280.50 ms for the resident run including initial
+module load. The second-order case used 85.65 ms and 58.54 ms. Both
+returned the matrices to the existing CPU tenferro fit with two uploads,
+two downloads and four synchronizations overall. Upload and download
+bytes were 6,273,320 and 3,368 for order one, 6,224,136 and 7,208 for
+order two. The diagnostic passes are excluded from these figures.
+
+In order one the pilot log scales differed from C by at most 1.78e−15,
+the raw moments by 7.74e−12 on a scale of 3,170 and the coefficients by
+5.40e−13. The normalized overlap condition number was 6,793.57.
+As for ten-high, apply 4εκ² to the condition number and εκ times the
+squared energy to the variance and its error. The measured differences
+were 6.41e−9, 6.90e−13 and 1.31e−13 respectively. The fit residual
+was below 1e−12. Retain the original bounds on the energy and
+autocorrelation diagnostics. All eleven order-two fields met the
+original bounds with maximum absolute difference 1.74e−12.
