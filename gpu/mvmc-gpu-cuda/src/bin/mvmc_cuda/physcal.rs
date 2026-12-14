@@ -18,8 +18,9 @@ Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
-First-step Hubbard NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
-Positive DLanczosGuideEps writes zvo_nzguide_NNN.dat after the support audit.
+First-step Hubbard NLanczosMode=1,2 exports HEAD_ls_{support,qqqq,out}_NNN.dat.
+Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
+Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-16 site bins
 or four-site grand-canonical bins, which also write HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
@@ -127,6 +128,18 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input(input, &paths[1])?;
         return model.run_bins(&mut open()?, |idx, r| write(idx, r.format_report(), None));
     }
+    let head = if controls.c_data_file_head.is_empty() {
+        "zvo".to_owned()
+    } else {
+        controls.c_data_file_head.clone()
+    };
+    if controls.lanczos_mode != 0 && Path::new(&head).file_name() != Some(head.as_ref()) {
+        return Err("CDataFileHead must be a file prefix within the output directory".into());
+    }
+    let labels = (controls.lanczos_mode == 2).then(|| GreenLabels {
+        one: input.data().green_one_terms.clone(),
+        two: input.data().green_two_terms.clone(),
+    });
     let mut support = None;
     let run = run_gpu_phys_cal_with_support(
         input,
@@ -141,32 +154,20 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             Ok(())
         },
     );
-    if run.is_err() {
-        if let Some((index, text, guide)) = support {
-            fs::create_dir(&paths[2]).map_err(|e| e.to_string())?;
-            fs::write(
-                paths[2].join(format!("zvo_ls_support_{index:03}.dat")),
-                text,
-            )
-            .map_err(|e| e.to_string())?;
-            if let Some(line) = guide {
-                fs::write(paths[2].join(format!("zvo_nzguide_{index:03}.dat")), line)
-                    .map_err(|e| e.to_string())?;
-            }
-            if run
-                .as_ref()
-                .err()
-                .is_some_and(|e| e == mvmc_core::io::LANCZOS_ALPHA_FAILURE)
-            {
-                for suffix in ["out", "qqqq"] {
-                    File::create(paths[2].join(format!("zvo_ls_{suffix}_{index:03}.dat")))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+    if let (Err(error), Some((index, text, guide))) = (&run, support) {
+        write_lanczos_failure(
+            &paths[2],
+            &head,
+            index,
+            &text,
+            guide.as_deref(),
+            labels.is_some(),
+            error,
+        )
+        .map_err(|e| e.to_string())?;
     }
     let result = run?;
-    write_result(&paths[2], &result).map_err(|e| e.to_string())?;
+    write_result(&paths[2], &result, &head, labels.as_ref()).map_err(|e| e.to_string())?;
     println!(
         "Completed resident PhysCal: {} walkers, {} windows; energy={:.17e}",
         result.walkers, result.nsamples, result.energy
@@ -174,7 +175,40 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
+struct GreenLabels {
+    one: Vec<mvmc_expert_parsers::GreenOneTerm>,
+    two: Vec<mvmc_expert_parsers::GreenTwoTerm>,
+}
+
+fn write_lanczos_failure(
+    output: &Path,
+    head: &str,
+    index: i64,
+    support: &str,
+    guide: Option<&str>,
+    corrected: bool,
+    error: &str,
+) -> std::io::Result<()> {
+    fs::create_dir(output)?;
+    fs::write(
+        output.join(format!("{head}_ls_support_{index:03}.dat")),
+        support,
+    )?;
+    if let Some(line) = guide {
+        fs::write(output.join(format!("{head}_nzguide_{index:03}.dat")), line)?;
+    }
+    if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
+        mvmc_core::io::output_lanczos_alpha_failure(output, head, index, corrected)?;
+    }
+    Ok(())
+}
+
+fn write_result(
+    output: &Path,
+    result: &PhysCalResult,
+    head: &str,
+    labels: Option<&GreenLabels>,
+) -> std::io::Result<()> {
     fs::create_dir(output)?;
     if let Some([accepts, components, reference, step, minimum, invalid, recovered, rollback]) =
         result.sampler_drift
@@ -185,14 +219,14 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
     }
     if let Some(ls) = &result.lanczos {
         use mvmc_core::lanczos::support::{format_c_space_e18, format_support_diagnostic};
-        let path = |suffix: &str| output.join(format!("zvo_ls_{suffix}_{:03}.dat", ls.index));
+        let path = |suffix: &str| output.join(format!("{head}_ls_{suffix}_{:03}.dat", ls.index));
         fs::write(
             path("support"),
             format_support_diagnostic(1, ls.mode, &ls.support),
         )?;
         if let Some(line) = &ls.guide {
             fs::write(
-                output.join(format!("zvo_nzguide_{:03}.dat", ls.index)),
+                output.join(format!("{head}_nzguide_{:03}.dat", ls.index)),
                 line,
             )?;
         }
@@ -206,6 +240,19 @@ fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
         let mut file = File::create(path("out"))?;
         for z in [e.energy, e.variance, e.alpha] {
             write!(file, "{}  ", format_c_space_e18(z))?;
+        }
+        if let Some(green) = &ls.corrected {
+            let labels =
+                labels.ok_or_else(|| std::io::Error::other("missing Lanczos operator labels"))?;
+            mvmc_core::io::output_lanczos_greens(
+                output,
+                head,
+                ls.index,
+                false,
+                (&labels.one, &green.one),
+                (&labels.two, &green.two),
+                &green.factored,
+            )?;
         }
     }
     for (name, values) in [
@@ -325,6 +372,99 @@ mod tests {
             }
             fs::remove_dir_all(out).unwrap();
         }
+    }
+
+    #[test]
+    fn lanczos_corrected_cli_alpha_failure_keeps_diagnostics_and_empty_files() {
+        for corrected in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("gpu-alpha-{corrected}-{}", std::process::id()));
+            write_lanczos_failure(
+                &dir,
+                "test",
+                7,
+                "support\n",
+                Some("guide\n"),
+                corrected,
+                mvmc_core::io::LANCZOS_ALPHA_FAILURE,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("test_ls_support_007.dat")).unwrap(),
+                "support\n"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("test_nzguide_007.dat")).unwrap(),
+                "guide\n"
+            );
+            for suffix in ["out", "qqqq", "cisajs", "cisajscktalt", "cisajscktaltex"] {
+                let path = dir.join(format!("test_ls_{suffix}_007.dat"));
+                if corrected || matches!(suffix, "out" | "qqqq") {
+                    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+                } else {
+                    assert!(!path.exists());
+                }
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for first-step corrected Green functions"]
+    fn lanczos_corrected_cli_writes_c_operator_labels_and_real_pairs() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+        let dir = std::env::temp_dir().join(format!("gpu-corrected-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for source in [&fixture, &fixture.join("corrected")] {
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().extension().is_some_and(|ext| ext == "def") {
+                    fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        let params = dir.join("modpara.def");
+        let controls = fs::read_to_string(&params)
+            .unwrap()
+            .replace("CDataFileHead  zvo", "CDataFileHead  test");
+        fs::write(params, controls).unwrap();
+        let out = dir.join("out");
+        run(&[
+            dir.join("namelist.def").into(),
+            fixture.join("zqp_opt.dat").into(),
+            out.clone().into(),
+            "--walkers".into(),
+            "256".into(),
+        ])
+        .unwrap();
+        assert!(!out.join("test_nzguide_001.dat").exists());
+        // XORWOW and C/SFMT visit different states. Compare C's labels and pair
+        // order here. The saved-state replay checks corrected values separately.
+        for (suffix, nlabel) in [("cisajs", 4), ("cisajscktalt", 8), ("cisajscktaltex", 0)] {
+            let name = format!("ls_{suffix}_001.dat");
+            let actual = fs::read_to_string(out.join(format!("test_{name}"))).unwrap();
+            let reference = fs::read_to_string(
+                fixture
+                    .join("corrected/expected")
+                    .join(format!("zvo_{name}")),
+            )
+            .unwrap();
+            assert_eq!(
+                actual.trim().lines().count(),
+                reference.trim().lines().count()
+            );
+            for (line, want) in actual.trim().lines().zip(reference.trim().lines()) {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                let expected: Vec<_> = want.split_whitespace().collect();
+                assert_eq!(fields.len(), expected.len());
+                assert_eq!(fields[..nlabel], expected[..nlabel]);
+                for pair in fields[nlabel..].chunks(2) {
+                    assert!(pair[0].parse::<f64>().unwrap().is_finite());
+                    assert_eq!(pair[1], "0.0");
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn check_stabilized_file(got: &str, want: &str) {
@@ -554,7 +694,7 @@ mod tests {
             green_windows: None,
             twist: vec![num_complex::Complex64::new(0., 0.25)],
         };
-        write_result(&output, &result).unwrap();
+        write_result(&output, &result, "zvo", None).unwrap();
         check_green_means(&output, &result);
         let twist: Vec<f64> = fs::read_to_string(output.join("twist.dat"))
             .unwrap()
@@ -608,7 +748,7 @@ mod tests {
                 green_n_body_imag: vec![0.25],
             },
         ]);
-        write_result(&output, &result).unwrap();
+        write_result(&output, &result, "zvo", None).unwrap();
         check_green_means(&output, &result);
         for (name, re, im) in [
             (
@@ -647,7 +787,7 @@ mod tests {
         assert!(fs::read_to_string(output.join("sampling.txt"))
             .unwrap()
             .contains("warmup 128\ninterval 16\nseed 79"));
-        assert!(write_result(&output, &result).is_err());
+        assert!(write_result(&output, &result, "zvo", None).is_err());
         fs::remove_dir_all(output).unwrap();
     }
 

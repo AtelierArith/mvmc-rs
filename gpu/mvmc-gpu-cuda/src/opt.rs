@@ -944,7 +944,7 @@ impl State {
                         factor_args.push(p(&s.occ)?);
                     } else {
                         factor_args.push(Arg::I(
-                            (m.data.modpara.lanczos_mode == 1 && m.data.modpara.vmc_calc_mode == 1)
+                            (m.data.modpara.lanczos_mode > 0 && m.data.modpara.vmc_calc_mode == 1)
                                 .into(),
                         ));
                     }
@@ -1056,6 +1056,7 @@ impl State {
         values: &DeviceBuffer,
         operators: &DeviceBuffer,
         terms: usize,
+        has_nbody: bool,
     ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let m = &self.model;
@@ -1094,9 +1095,7 @@ impl State {
                         Arg::I(i32::from(m.fsz)),
                         self.resident.backflow_args(exec)?[0],
                         self.resident.backflow_args(exec)?[1],
-                        Arg::I(i32::from(
-                            !m.nbody.is_empty() || !m.data.n_body_g.is_empty(),
-                        )),
+                        Arg::I(i32::from(has_nbody)),
                         self.sample_weight_args(exec)?[0],
                         Arg::I(m.projected_path),
                     ],
@@ -1141,9 +1140,7 @@ impl State {
                 .chain([
                     Arg::I(i32::from(m.fsz)),
                     Arg::I(m.projected_path),
-                    Arg::I(i32::from(
-                        !m.nbody.is_empty() || !m.data.n_body_g.is_empty(),
-                    )),
+                    Arg::I(i32::from(has_nbody)),
                 ])
                 .collect::<Vec<_>>(),
             )
@@ -1159,6 +1156,7 @@ impl State {
         values: &DeviceBuffer,
         operators: &DeviceBuffer,
         terms: usize,
+        has_nbody: bool,
     ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let m = &self.model;
@@ -1166,7 +1164,7 @@ impl State {
         let w = s.geom.walkers;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         if self.resident.backflow.is_some() {
-            return self.energy_fallback(exec, module, values, operators, terms);
+            return self.energy_fallback(exec, module, values, operators, terms, has_nbody);
         }
         if m.complex {
             // SAFETY: `values` holds walkers*terms complex slots; the complex
@@ -1205,7 +1203,7 @@ impl State {
                     ],
                 )?;
             }
-            return self.energy_fallback(exec, module, values, operators, terms);
+            return self.energy_fallback(exec, module, values, operators, terms, has_nbody);
         }
         // SAFETY: `values` holds walkers*terms FP64 slots and `operators`
         // 7*terms i32 codes; every resident table is sized by the model.
@@ -1248,7 +1246,7 @@ impl State {
                 .collect::<Vec<_>>(),
             )?;
         }
-        self.energy_fallback(exec, module, values, operators, terms)
+        self.energy_fallback(exec, module, values, operators, terms, has_nbody)
     }
 
     // The stack for each lane has samples rows. Each launch writes one
@@ -1400,7 +1398,14 @@ impl State {
             }
             let terms = m.energies.len();
             if terms > 0 {
-                self.energy_terms(exec, module, &b.values, &b.operators, terms)?;
+                self.energy_terms(
+                    exec,
+                    module,
+                    &b.values,
+                    &b.operators,
+                    terms,
+                    !m.nbody.is_empty(),
+                )?;
             }
             exec.launch(
                 module.function("opt_energy")?,
@@ -1479,7 +1484,14 @@ impl State {
             )?;
             let terms = m.energies.len() / 2;
             if terms > 0 {
-                self.energy_terms(exec, module, &b.values, &b.operators, terms)?;
+                self.energy_terms(
+                    exec,
+                    module,
+                    &b.values,
+                    &b.operators,
+                    terms,
+                    !m.nbody.is_empty(),
+                )?;
             }
             exec.launch(
                 module.function("opt_energy_c")?,

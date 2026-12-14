@@ -1,0 +1,192 @@
+//! Real first-step Q G Q. Reuse the H² tile for ordered products H G.
+use super::*;
+
+#[derive(Debug)]
+pub struct CorrectedGreen {
+    pub one: Vec<f64>,
+    pub two: Vec<f64>,
+    pub factored: Vec<f64>,
+}
+
+impl CorrectedGreen {
+    pub(super) fn finish(first: &FirstStep, ops: &Operators, sums: &[f64], count: usize) -> Self {
+        let moments = first.moments.map(Complex64::from);
+        let mut blocks = sums.iter().map(|v| Complex64::from(*v / count as f64));
+        let mut family = |n| {
+            let qgq = blocks.by_ref().take(4 * n).collect::<Vec<_>>();
+            mvmc_core::io::lanczos_phys_values(&moments, &qgq, n, first.estimate.alpha)
+                .into_iter()
+                .map(|v| v.re)
+                .collect()
+        };
+        Self {
+            one: family(ops.n_one),
+            two: family(ops.n_two),
+            factored: family(ops.n_ex),
+        }
+    }
+}
+
+pub(super) fn output_size(state: &State, ops: &Operators) -> Result<usize, String> {
+    let data = &state.model.data;
+    if data.modpara.lanczos_mode != 2 {
+        return Ok(0);
+    }
+    let greens = ops.n_one + ops.n_two;
+    if greens
+        .checked_mul(data.transfer_terms.len())
+        .is_none_or(|n| n > i32::MAX as usize)
+    {
+        return Err("GPU Lanczos Green product capacity exceeded".into());
+    }
+    if data.green_two_ex_indices.len() != ops.n_ex
+        || data
+            .green_two_ex_indices
+            .iter()
+            .any(|&(a, b)| a >= ops.n_one || b >= ops.n_one)
+    {
+        return Err("invalid Lanczos TwoBodyGEx index".into());
+    }
+    Ok(4 * (greens + ops.n_ex))
+}
+
+pub(super) struct Device {
+    hg: DeviceBuffer,
+    indices: Option<DeviceBuffer>,
+}
+
+impl Device {
+    pub(super) fn prepare(
+        exec: &RawExec<'_, '_>,
+        state: &State,
+    ) -> tenferro_tensor::Result<Option<Self>> {
+        let data = &state.model.data;
+        let greens = data.green_one_terms.len() + data.green_two_terms.len();
+        if data.modpara.lanczos_mode != 2 || greens == 0 {
+            return Ok(None);
+        }
+        let indices = data
+            .green_two_ex_indices
+            .iter()
+            .flat_map(|&(a, b)| [a as i32, b as i32])
+            .collect::<Vec<_>>();
+        Ok(Some(Self {
+            hg: exec.alloc_f64(state.resident.sampler.geom.walkers * greens)?,
+            indices: (!indices.is_empty())
+                .then(|| upload(exec, &indices))
+                .transpose()?,
+        }))
+    }
+
+    pub(super) fn observe(
+        &self,
+        exec: &RawExec<'_, '_>,
+        state: &State,
+        m: &Measurement,
+        window: usize,
+        ls: &lanczos::Device,
+    ) -> tenferro_tensor::Result<()> {
+        let module = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let operators = crate::load_module(exec, SOURCE, KERNELS)?;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        let grid = |n: usize| (n.div_ceil(128) as u32, 1, 1);
+        let w = state.resident.sampler.geom.walkers;
+        let nd = state.model.data.coulomb_intra_terms.len();
+        let nt = state.model.data.transfer_terms.len();
+        let ops = &m.operators;
+        let greens = ops.n_one + ops.n_two;
+        let coeff = p(&state.buffers.energies)?;
+        // SAFETY: Measurement bounds walker × terms and output_size checks
+        // greens × transfers. Every tile has room for 7 header and 6 payload
+        // words per term. The H² launches precede reuse on the same stream.
+        unsafe {
+            exec.launch(
+                module.function("ls_green_begin")?,
+                grid(w * greens),
+                128,
+                0,
+                &[
+                    p(&self.hg)?,
+                    p(&m.values)?,
+                    p(&m.ops)?,
+                    p(&state.resident.sampler.occ)?,
+                    coeff,
+                    i(state.model.ns),
+                    i(nd),
+                    i(ops.n_energy),
+                    i(ops.terms()),
+                    i(greens),
+                    i(w * greens),
+                    p(&state.resident.error)?,
+                ],
+            )?;
+            for first in (0..greens * nt).step_by(ls.tile) {
+                let count = ls.tile.min(greens * nt - first);
+                exec.launch(
+                    module.function("ls_green_ops")?,
+                    grid(count),
+                    128,
+                    0,
+                    &[
+                        p(&ls.ops)?,
+                        p(&m.ops)?,
+                        i(nd),
+                        i(nt),
+                        i(state.model.ns),
+                        i(first),
+                        i(count),
+                    ],
+                )?;
+                state.energy_terms(
+                    exec,
+                    &operators,
+                    &ls.values,
+                    &ls.ops,
+                    count,
+                    first + count > ops.n_one * nt,
+                )?;
+                exec.launch(
+                    module.function("ls_green_add")?,
+                    grid(w),
+                    128,
+                    0,
+                    &[
+                        p(&self.hg)?,
+                        p(&ls.values)?,
+                        coeff,
+                        i(nd),
+                        i(nt),
+                        i(greens),
+                        i(first),
+                        i(count),
+                        i(w),
+                        p(&state.resident.error)?,
+                    ],
+                )?;
+            }
+            let out = exec.ptr(&m.means)? + ((m.lanczos_offset + lanczos::OUTPUT) * 8) as u64;
+            exec.launch(
+                module.function("ls_green_sum")?,
+                grid(greens + ops.n_ex),
+                128,
+                0,
+                &[
+                    Arg::P(out),
+                    p(&m.values)?,
+                    p(&self.hg)?,
+                    p(&ls.powers)?,
+                    self.indices.as_ref().map_or(Ok(Arg::P(0)), p)?,
+                    i(ops.n_energy),
+                    i(ops.terms()),
+                    i(ops.n_one),
+                    i(ops.n_two),
+                    i(ops.n_ex),
+                    i(w),
+                    i(window),
+                    p(&state.resident.error)?,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}

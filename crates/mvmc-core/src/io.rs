@@ -542,14 +542,12 @@ pub fn output_phys_data(
                 // any fprintf: InitFilePhysCal already created every zvo_ls_* file,
                 // so all of them stay empty. mVMC develop then stops the run
                 // (vmcmain.c:1116-1128, `50b01ea7`, #743); 1.4.0 continued.
-                File::create(qqqq_path)?;
-                let mut names = vec!["ls_out"];
-                if data.modpara.lanczos_mode > 1 {
-                    names.extend(["ls_cisajs", "ls_cisajscktalt", "ls_cisajscktaltex"]);
-                }
-                for suffix in names {
-                    File::create(path_of(&format!("{head}_{suffix}_{index:03}.dat")))?;
-                }
+                output_lanczos_alpha_failure(
+                    output_dir.unwrap_or(Path::new(".")),
+                    head,
+                    index,
+                    data.modpara.lanczos_mode > 1,
+                )?;
                 return Err(io::Error::other(LANCZOS_ALPHA_FAILURE));
             }
         }
@@ -583,90 +581,124 @@ pub fn output_phys_data(
                 data.green_one_terms.len(),
                 alpha,
             );
-            let one_rows = data
-                .green_one_terms
-                .iter()
-                .zip(one_values)
-                .map(|(term, value)| {
-                    format!(
-                        "{} {} {} {} {} {} ",
-                        term.site1,
-                        crate::observables::spin_code(term.spin1),
-                        term.site2,
-                        crate::observables::spin_code(term.spin2),
-                        CDouble(value.re),
-                        if complex {
-                            format_c_double(value.im)
-                        } else {
-                            "0.0".to_owned()
-                        }
-                    )
-                })
-                .collect();
-            write_rows("ls_cisajs", one_rows, true)?;
-
             let direct_values = lanczos_phys_values(
                 &phys.phys_lanczos_qqqq,
                 &phys.phys_lanczos_qcisajscktaltq_dc,
                 data.green_two_terms.len(),
                 alpha,
             );
-            let direct_rows = data
-                .green_two_terms
-                .iter()
-                .zip(direct_values)
-                .map(|(term, value)| {
-                    format!(
-                        "{} {} {} {} {} {} {} {} {} {}",
-                        term.site1,
-                        crate::observables::spin_code(term.spin1),
-                        term.site2,
-                        crate::observables::spin_code(term.spin2),
-                        term.site3,
-                        crate::observables::spin_code(term.spin3),
-                        term.site4,
-                        crate::observables::spin_code(term.spin4),
-                        CDouble(value.re),
-                        if complex {
-                            format_c_double(value.im)
-                        } else {
-                            "0.0".to_owned()
-                        }
-                    )
-                })
-                .collect();
-            write_rows("ls_cisajscktalt", direct_rows, true)?;
-
             let factored_values = lanczos_phys_values(
                 &phys.phys_lanczos_qqqq,
                 &phys.phys_lanczos_qcisajscktaltq,
                 data.green_two_ex_indices.len(),
                 alpha,
             );
-            let factored_pairs = factored_values
-                .into_iter()
-                .map(|value| {
-                    format!(
-                        "{} {} ",
-                        CDouble(value.re),
-                        if complex {
-                            format_c_double(value.im)
-                        } else {
-                            "0.0".to_owned()
-                        }
-                    )
-                })
-                .collect::<Vec<_>>();
-            // C InitFilePhysCal (initfile.c:140–142) opens this even at zero
-            // count. physcal_lanczos.c:141/262 unconditionally emits '\n'
-            // after the real/complex pair loop: zero terms means ONE newline.
-            write_rows("ls_cisajscktaltex", vec![factored_pairs.concat()], false)?;
+            output_lanczos_greens(
+                output_dir.unwrap_or(Path::new(".")),
+                head,
+                index,
+                complex,
+                (&data.green_one_terms, &one_values),
+                (&data.green_two_terms, &direct_values),
+                &factored_values,
+            )?;
         }
     }
     Ok(())
 }
 
-fn lanczos_phys_values(
+/// Files opened by C before the alpha check and left empty on early return.
+pub fn output_lanczos_alpha_failure(
+    dir: &Path,
+    head: &str,
+    index: i64,
+    corrected: bool,
+) -> io::Result<()> {
+    let empty = |suffix: &str| File::create(dir.join(format!("{head}_ls_{suffix}_{index:03}.dat")));
+    empty("qqqq")?;
+    empty("out")?;
+    if corrected {
+        for suffix in ["cisajs", "cisajscktalt", "cisajscktaltex"] {
+            empty(suffix)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write first-step NLanczosMode=2 observables in C operator order and layout.
+pub fn output_lanczos_greens<T: Copy + Into<Complex64>>(
+    dir: &Path,
+    head: &str,
+    index: i64,
+    complex: bool,
+    (one, one_values): (&[mvmc_expert_parsers::GreenOneTerm], &[T]),
+    (two, two_values): (&[mvmc_expert_parsers::GreenTwoTerm], &[T]),
+    factored: &[T],
+) -> io::Result<()> {
+    use crate::observables::spin_code;
+    if one.len() != one_values.len() || two.len() != two_values.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Lanczos Green label/value count mismatch",
+        ));
+    }
+    let open = |suffix: &str| {
+        File::create(dir.join(format!("{head}_ls_{suffix}_{index:03}.dat"))).map(io::BufWriter::new)
+    };
+    let pair = |z: T| {
+        let value = z.into();
+        let imag = if complex {
+            format_c_double(value.im)
+        } else {
+            "0.0".to_owned()
+        };
+        format!("{} {imag}", CDouble(value.re))
+    };
+    let mut file = open("cisajs")?;
+    for (term, &value) in one.iter().zip(one_values) {
+        writeln!(
+            file,
+            "{} {} {} {} {} ",
+            term.site1,
+            spin_code(term.spin1),
+            term.site2,
+            spin_code(term.spin2),
+            pair(value)
+        )?;
+    }
+    writeln!(file)?;
+    file.flush()?;
+
+    let mut file = open("cisajscktalt")?;
+    for (term, &value) in two.iter().zip(two_values) {
+        writeln!(
+            file,
+            "{} {} {} {} {} {} {} {} {}",
+            term.site1,
+            spin_code(term.spin1),
+            term.site2,
+            spin_code(term.spin2),
+            term.site3,
+            spin_code(term.spin3),
+            term.site4,
+            spin_code(term.spin4),
+            pair(value)
+        )?;
+    }
+    writeln!(file)?;
+    file.flush()?;
+
+    // C physcal_lanczos.c terminates the pair loop even at zero terms.
+    let mut file = open("cisajscktaltex")?;
+    for &value in factored {
+        write!(file, "{} ", pair(value))?;
+    }
+    writeln!(file)?;
+    file.flush()
+}
+
+/// Apply the first-step Lanczos correction to four operator-major blocks of Q O Q.
+pub fn lanczos_phys_values(
     qqqq: &[Complex64],
     qphysq: &[Complex64],
     nphys: usize,

@@ -1,20 +1,19 @@
 # First-step Hubbard Lanczos on resident CUDA
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
-runner accepts `NLanczosMode=1` for real normal orbitals with Transfer and
+runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer and
 CoulombIntra, Gutzwiller and Jastrow factors, including spin and momentum
 projection. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
-Hamiltonian on both sides. Unguided path 1 enables sampler repair
-by default. On path 0 or with a positive guide epsilon, requesting repair
-or drift logging is an error.
-The runner also rejects local
-spins, general orbitals, complex parameters, RBM, DH, BackFlow, OptTrans
-and Lanczos-corrected Green functions.
+Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
+Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
+requesting repair or drift logging is an error. The runner rejects local
+spins, general orbitals, complex parameters, RBM, DH, BackFlow and OptTrans.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
-the ordinary resident measurements plus three files.
+the ordinary resident measurements plus three common files. The examples
+use the default `CDataFileHead` prefix `zvo`.
 
 - `zvo_ls_support_NNN.dat` records the C support audit, including when
   strict mode stops before solving for alpha.
@@ -105,6 +104,29 @@ operate on these summaries. The tenferro CUDA stream owns the allocations
 and orders the launches. The ordered reduction includes block selection
 and uses no additional host synchronization.
 
+## Corrected Green functions
+
+With `NLanczosMode=2`, the three additional files are
+`zvo_ls_cisajs_NNN.dat` (OneBodyG), `zvo_ls_cisajscktalt_NNN.dat`
+(TwoBodyG) and `zvo_ls_cisajscktaltex_NNN.dat` (TwoBodyGEx). Ordinary
+measurements remain available. The CPU and GPU runners share the final
+alpha contraction and file writers, including empty files on alpha failure.
+
+For each operator G, the device evaluates H G by counting doublons after
+G and composing every transfer with G. Pairs act right to left. One-body
+requests use the existing two-pair evaluator. Direct two-body requests
+use the existing three-pair Pfaffian path. Both evaluate the final
+configuration directly, including when the intermediate overlap is zero.
+TwoBodyGEx selects the two canonical one-body indices on each walker.
+
+The tenferro CUDA stream reuses the H² tile. The only extra walker table
+holds H G for one-body and direct requests. A dense matrix product over
+the one-body table would compute all pairs, including unrequested ones.
+The indexed CUDA reduction forms just the requested pairs in walker order.
+It returns four sums per output in the existing final download.
+See the [C 1.5.0 replay inputs](../../tests/fixtures/guide_809/corrected/README.md)
+for intermediate nodes and same-spin exchanges.
+
 ## Checks
 
 Run from the repository root with CUDA available.
@@ -140,3 +162,19 @@ and 9.64 ms with the engine warm. Both calls include input setup through
 result transfer. The tenferro raw execution counters recorded 27 uploads
 (7,596 bytes), three downloads (1,256 bytes) and 11 synchronizations per
 call. The saved-sample measurement check observed no host transfers.
+
+### Corrected Green replay and traffic (#981)
+
+The corrected measurement test replays three C bins of 256 samples each
+and compares ordinary and corrected values, all 16 moments, energy,
+variance and alpha. A tile width of 53 splits the transfer sum inside an
+operator. The second test checks repeated configurations and corrected
+values over 20 windows.
+
+On witch (RTX 3060, Linux x86_64, Cargo test profile), the four-site
+`lanczos_corrected_keeps_windows_resident_and_repeats` test with 32 walkers,
+24 warmup moves and six moves per window took 1.29 s on its first call
+and 16.05 ms on its second. This covers model preparation through result
+transfer within an open runtime. Both calls used 28 uploads (8,492 bytes),
+three downloads (1,800 bytes) and 11 synchronizations. The measurement
+loop used one synchronization and no explicit host transfers.

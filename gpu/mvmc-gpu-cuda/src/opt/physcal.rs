@@ -4,6 +4,8 @@
 //! replace the CPU/C-order or legacy single-SFMT-chain `vmc_phys_cal` runner.
 
 use super::*;
+mod corrected;
+pub use corrected::CorrectedGreen;
 mod lanczos;
 pub use lanczos::FirstStep;
 #[cfg(test)]
@@ -45,9 +47,15 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     "\n",
     include_str!("physcal.cu"),
     "\n",
-    include_str!("physcal/lanczos.cu")
+    include_str!("physcal/lanczos.cu"),
+    "\n",
+    include_str!("physcal/corrected.cu")
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &[
+    "ls_green_begin",
+    "ls_green_ops",
+    "ls_green_add",
+    "ls_green_sum",
     "ls_guide_weights",
     "ls_guide_rows",
     "physcal_twist_guided",
@@ -366,7 +374,8 @@ impl Measurement {
         let lanczos_offset = twist_offset
             .checked_add(2 * twist_count)
             .ok_or("GPU PhysCal Twist output capacity exceeded")?;
-        let first = state.model.data.modpara.lanczos_mode == 1;
+        let first = state.model.data.modpara.lanczos_mode > 0;
+        let corrected_len = corrected::output_size(state, &operators)?;
         if first
             && w.checked_mul(state.steps)
                 .is_none_or(|n| n > i32::MAX as usize)
@@ -375,7 +384,7 @@ impl Measurement {
         }
         let output_len = lanczos_offset
             .checked_add(if first {
-                lanczos::OUTPUT + usize::from(guided) * lanczos::GUIDE_OUTPUT
+                lanczos::OUTPUT + corrected_len + usize::from(guided) * lanczos::GUIDE_OUTPUT
             } else {
                 0
             })
@@ -460,7 +469,14 @@ impl Measurement {
         };
         // The common operator evaluator reads resident tables and writes disjoint slots.
         if terms != 0 {
-            state.energy_terms(exec, &module, &self.values, &self.ops, terms)?;
+            state.energy_terms(
+                exec,
+                &module,
+                &self.values,
+                &self.ops,
+                terms,
+                !state.model.nbody.is_empty() || self.operators.n_body > 0,
+            )?;
         }
         if let Some(ls) = &self.lanczos {
             ls.observe(exec, state, self, window)?;
@@ -675,7 +691,7 @@ impl Measurement {
                 mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
                     .ok_or("invalid NLanczosSupportMode")?;
             let sums = &output[self.lanczos_offset..];
-            result.lanczos = Some(if guided {
+            let mut first = if guided {
                 lanczos::finish_guided(
                     m.n_data_idx_start,
                     mode,
@@ -692,7 +708,16 @@ impl Measurement {
                     sums,
                     |i, s| report(i, s, None),
                 )?
-            });
+            };
+            if m.lanczos_mode == 2 {
+                first.corrected = Some(CorrectedGreen::finish(
+                    &first,
+                    &self.operators,
+                    &sums[lanczos::OUTPUT..],
+                    result.walkers * result.nsamples,
+                ));
+            }
+            result.lanczos = Some(first);
         }
         Ok(result)
     }
