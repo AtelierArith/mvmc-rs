@@ -74,6 +74,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
 
 fn write_result(output: &Path, result: &PhysCalResult) -> std::io::Result<()> {
     fs::create_dir(output)?;
+    if let Some([accepts, components, reference, step, minimum, invalid, recovered, rollback]) =
+        result.sampler_drift
+    {
+        fs::write(output.join("sampler_drift_gpu.dat"), format!(
+            "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
+        ))?;
+    }
     if let Some(ls) = &result.lanczos {
         use mvmc_core::lanczos::support::{format_c_space_e18, format_support_diagnostic};
         let path = |suffix: &str| output.join(format!("zvo_ls_{suffix}_{:03}.dat", ls.index));
@@ -186,6 +193,7 @@ mod tests {
                 .as_nanos()
         ));
         let mut result = PhysCalResult {
+            sampler_drift: None,
             lanczos: None,
             energy: 1.5,
             energy_imag: 0.,

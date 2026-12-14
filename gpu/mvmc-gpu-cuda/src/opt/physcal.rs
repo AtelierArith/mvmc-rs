@@ -125,6 +125,9 @@ impl GreenWindow {
 /// complex observables for complex normal orbitals (#678).
 #[derive(Debug)]
 pub struct PhysCalResult {
+    /// Refresh accepts, components, reference/step/minimum triggers, invalid
+    /// proposals, successful direct recoveries and rollbacks, including warmup.
+    pub sampler_drift: Option<[u64; 8]>,
     pub lanczos: Option<FirstStep>,
     pub energy: f64,
     pub green_one: Vec<f64>,
@@ -590,7 +593,18 @@ impl Measurement {
                         .collect()
                 }
             });
+            let mut drift = [0u64; 8];
+            if state.model.repair.logging {
+                // SAFETY: the first 64 bytes contain the eight bin counters.
+                unsafe {
+                    exec.download(
+                        &mut drift,
+                        exec.ptr(state.resident.history.as_ref().unwrap())?,
+                    )?;
+                }
+            }
             Ok(PhysCalResult {
+                sampler_drift: state.model.repair.logging.then_some(drift),
                 lanczos: None,
                 energy: means[0],
                 energy_imag: if lanes == 2 { means[1] } else { 0. },

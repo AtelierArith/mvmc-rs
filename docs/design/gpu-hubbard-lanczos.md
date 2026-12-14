@@ -5,10 +5,9 @@ runner accepts `NLanczosMode=1` for real normal orbitals with Transfer and
 CoulombIntra, Gutzwiller and Jastrow factors, including spin and momentum
 projection. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps=0`, one split and the same
-Hamiltonian on both sides. Paths 0 and 1 are supported with sampler repair
-and drift logging off. On path 1 set `MVMC_SAMPLER_REPAIR=0` explicitly.
-The runner rejects a request for automatic or explicit repair on this
-path until the selective rebuild is available. It also rejects local
+Hamiltonian on both sides. Path 1 enables sampler repair
+by default. On path 0, requesting repair or drift logging is an error.
+The runner also rejects local
 spins, general orbitals, complex parameters, RBM, DH, BackFlow, OptTrans
 and Lanczos-corrected Green functions.
 
@@ -26,6 +25,38 @@ Strict mode (0, the default) requires a passing support audit. Fewer than
 Both modes stop on the C negative-discriminant and small-norm errors and
 leave empty estimate and moment files. A passing audit is a necessary
 condition only.
+
+## Sampling
+
+Path 1 resolves `MVMC_SAMPLER_REPAIR` and `MVMC_SAMPLER_DRIFT_LOG` with
+the CPU parser. Either switch takes 0 or 1. Logging follows repair by
+default. For a completed bin, `sampler_drift_gpu.dat` aggregates the
+warmup and measurement counts over all walkers. Its eight fields count
+accepts with refresh, refreshed components, the three triggers (which
+can overlap), zero or nonfinite proposed amplitudes, direct recoveries
+and rollbacks. This GPU summary omits C's individual event records.
+
+Repair uses one uniform word and the C half-log comparison. Each walker
+stores four doubles per projection component on the tenferro stream.
+After a rank update, compare the normalized Pfaffian magnitude with
+1,000 times its reference, and the proposed magnitude with 1,000 times
+its old value and its running minimum. A nonpositive reference also
+selects the component. The block refactors only selected planes, keeping
+the pre-repair reference and resetting the minimum to the new value.
+Full factorization resets both. On a nonfinite repaired log overlap the
+block directly refactors the proposal. Only a successful factorization
+with zero total overlap rolls back both the configuration and tables.
+A failed factorization stops the run even for finite total overlap.
+
+For the first Lanczos step, the initial candidate check also tests the
+rounding bound for each diagonal dot product of A and its inverse.
+With u = 2⁻⁵³, a bound n u / (1 − n u) times the sum of absolute products
+of at least one cannot resolve the unit diagonal. Use the existing
+initialization retry in this case. This can consume additional initial
+RNG packets compared with the ordinary resident path. In the four-site
+fixture at seed 79, walker 4 otherwise starts at [1, 0, 0, 1], where a
+direct expansion cancels to zero but elimination gives log magnitude
+−33.964. The corrupted rank update first changes the decision at move 4.
 
 ## Measurement
 
@@ -60,9 +91,9 @@ The supplied-tape checks compare walker powers and all moments to a CPU
 Laplace expansion over the final electron labels for a four-site chain
 and a six-site antiperiodic chain with eight spin planes. The two cases
 exercise diagonal transfers, Pauli zeros, multiple tiles and projection.
-The four-site, 32-walker, 20-window test took 7.6 ms on a warm RTX 3060
+The four-site, 32-walker, 20-window test took 6.6 ms on a warm RTX 3060
 in a local development build, including result transfer. Setup through
-result used 27 uploads (5,068 bytes), three downloads (880 bytes) and
-11 synchronizations. The measurement itself had no explicit transfers.
-The A100 and C MPI benchmark comparison and selective sampler repair
-remain open in [#747](https://github.com/AtelierArith/mvmc-rs/issues/747).
+result used 27 uploads (5,068 bytes), four downloads (884 bytes) and
+13 synchronizations including one initial retry. The measurement itself had no explicit transfers.
+The A100 and C MPI benchmark comparison
+remains open in [#747](https://github.com/AtelierArith/mvmc-rs/issues/747).
