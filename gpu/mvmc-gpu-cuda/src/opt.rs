@@ -132,7 +132,7 @@ thread_local! {
     static RUNTIMES: RefCell<HashMap<usize, CudaEngine>> = RefCell::new(HashMap::new());
 }
 
-fn with_runtime<T>(
+pub(crate) fn with_runtime<T>(
     device: usize,
     f: impl FnOnce(&mut CudaEngine) -> Result<T, String>,
 ) -> Result<T, String> {

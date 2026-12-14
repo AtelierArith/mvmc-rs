@@ -72,12 +72,23 @@ __device__ void gc_initial_draw(int* row, int ns, int spin, int n, GcDraw& rng) 
 extern "C" __global__ void gc_start(int* current, const unsigned* tape,
     int capacity, int* cursors, int* error, int width, const int* sectors, int nsectors,
     const rcx* slater, rcx* scratch, const rcx* weights, int planes, int empty_zero,
-    int spin, int triplet) {
+    int spin, int triplet, int resume, int replay) {
   const size_t w = blockIdx.x;
   int* row = current + w * (1 + 2 * width);
   rcx* A = scratch + w * width * (width + 2);
   GcDraw rng{tape + w, (int)gridDim.x, capacity, 0, error};
   __shared__ int status;
+  if (resume) {
+    // The committed row remains resident. Detect loss of support before
+    // starting the extra sweep, never silently restart from the old sector.
+    const rcx ip = gc_ip(row + 1, row + 1 + width, row[0], slater, width, A, weights,
+                         planes, empty_zero, spin, triplet);
+    if (threadIdx.x == 0) {
+      if (!replay) cursors[w] = 0;
+      if (!rc_finite(ip) || rc_zero(ip)) atomicOr(error, 16);
+    }
+    return;
+  }
   for (int s = 0; s < nsectors; ++s) {
     const int n = sectors[s], limit = (n == 0 || n == width) ? 1 : 100;
     for (int attempt = 0; attempt < limit; ++attempt) {
