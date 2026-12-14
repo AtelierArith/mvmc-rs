@@ -1305,11 +1305,11 @@ fn resident_scope_accepts_fsz_general_orbitals() {
 
 /// FSZ inputs outside the supported subset fail before CUDA (#714): complex
 /// FSZ with local spins (the native KondoGC chain; no complex local-spin
-/// kernels), NSPGaussLeg>1, SR-CG for Opt, and RBM/DH/OptTrans. The CPU
+/// kernels), NSPGaussLeg>1, SR-CG for Opt, and RBM/OptTrans. The CPU
 /// validators accept each input, so the rejection is GPU-specific.
 #[test]
 fn resident_scope_rejects_fsz_families_before_cuda() {
-    const FAMILIES: &str = "resident GPU FSZ supports Gutzwiller/Jastrow";
+    const FAMILIES: &str = "resident GPU FSZ does not support RBM";
     let l16 = fsz_input("hubbard_fsz_L16");
     let ns = 16;
     let rbm = format!(

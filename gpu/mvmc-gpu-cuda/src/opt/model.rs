@@ -414,9 +414,7 @@ impl Model {
         if projected_path == 4 && 2 * ne == ns {
             return Err("resident GPU NExUpdatePath=4 requires a nonempty hole sector".into());
         }
-        // FSZ (#714) supports Gutzwiller/Jastrow projections, real or complex
-        // (complex FSZ follows the complex-mode families below). C FSZ has no
-        // RBM (vmccal_fsz.c). DH2/DH4 are unavailable in resident FSZ.
+        // Real FSZ also accepts DH2/DH4. Complex projections are checked below.
         // The C 1.5 single-sector FSZ BackFlow combination supplies OptTrans.
         let layout = data.projection_layout();
         let nopt = data.count_opt_trans_parameters();
@@ -431,12 +429,10 @@ impl Model {
         if fsz
             && (data.has_rbm_terms()
                 || data.count_rbm_parameters() > 0
-                || (nopt > 0 && !backflow_opttrans)
-                || layout.n_dh2 + layout.n_dh4 > 0)
+                || (nopt > 0 && !backflow_opttrans))
         {
             return Err(
-                "resident GPU FSZ supports Gutzwiller/Jastrow projections only (no RBM, \
-                 OptTrans or DH2/DH4)"
+                "resident GPU FSZ does not support RBM or OptTrans outside single-sector BackFlow"
                     .into(),
             );
         }

@@ -21,7 +21,9 @@ impl Exact {
 
     fn power(&self, row: &[i32], order: usize) -> f64 {
         if order == 0 {
-            return self.pf(row);
+            let (_, _, _, num) = reference::arrays(row, 4);
+            let projection = mvmc_core::sampling::log_proj_val(&self.0.counts(&num), &self.0.data);
+            return projection.exp() * self.pf(row);
         }
         let data = &self.0.data;
         let (_, _, _, num) = reference::arrays(row, 4);
@@ -153,25 +155,86 @@ fn lanczos_fsz_tape_and_full_endpoints() {
                 (0, 0, 1)
             );
             replay.resident.check_status(backend)?;
-            let powers = with_raw_exec(backend, "ls.fsz.powers", |exec| {
-                download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 2 * W)
-            })
-            .unwrap();
-            for (walker, row) in cfg.as_chunks::<4>().0.iter().enumerate() {
-                let ip = cpu.pf(row);
-                for k in 1..=2 {
-                    let actual = powers[(k - 1) * W + walker];
-                    let expected = cpu.power(row, k) / ip;
-                    // Same bound as the canonical Laplace endpoint test.
-                    // Up to 20² two-hop paths and a single four-slot plane.
-                    assert!(
-                        (actual - expected).abs() <= 2e-11 * expected.abs().max(1.),
-                        "{case} {row:?} H^{k}: {actual} vs {expected}"
-                    );
-                }
-            }
+            check_powers(backend, &m, &cpu, &cfg, case);
         }
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for FSZ Lanczos powers with DH2 and DH4"]
+fn lanczos_fsz_dh24_projected_endpoints() {
+    const W: usize = 64;
+    let root = fsz::fixture();
+    let source = root.join("namelist_real_free.def");
+    let path = edited_from(&source, "ls-fsz-dh24", &[]);
+    let mut list = String::new();
+    for line in fs::read_to_string(&source).unwrap().lines() {
+        let (key, file) = line.split_once(' ').unwrap();
+        let base = file.rsplit('/').next().unwrap();
+        fs::copy(root.join(file), path.with_file_name(base)).unwrap();
+        list.push_str(&format!("{key} {base}\n"));
+    }
+    for (key, file) in [("DH2", "dh2.def"), ("DH4", "dh4.def")] {
+        fs::copy(corrected::projected_dir(file), path.with_file_name(file)).unwrap();
+        list.push_str(&format!("{key} {file}\n"));
+    }
+    fs::write(&path, list).unwrap();
+    // Insert distinct, alternating DH parameters after the two header triples.
+    let restart = fs::read_to_string(root.join("initial_real.dat")).unwrap();
+    let mut lines = restart.lines();
+    let mut params = lines.by_ref().take(2).collect::<Vec<_>>().join("\n");
+    for k in 1..=16 {
+        let sign = if k % 2 == 0 { -1. } else { 1. };
+        params.push_str(&format!("\n{} 0 0", sign * f64::from(k * k) / 2048.));
+    }
+    params.push('\n');
+    params.push_str(&lines.collect::<Vec<_>>().join("\n"));
+    fs::write(path.with_file_name("initial_real.dat"), params).unwrap();
+    let cfg = fsz::samples(&root.join("expected_real_free"), true, W);
+    with_runtime(0, |backend| {
+        let (state, mut m) = corrected::prepare(backend, &path, "initial_real.dat", W, 1)?;
+        let model = &state.model;
+        assert_eq!((model.n2, model.n4, model.nproj, model.nq), (1, 1, 16, 1));
+        assert!(model
+            .data
+            .transfer_terms
+            .iter()
+            .any(|t| t.spin1 != t.spin2 && t.site1 != t.site2));
+        let cpu = Exact(reference::Cpu::new(model, &model.parameters));
+        crate::opt::physcal::projected_tests::upload_saved_samples(backend, &state, &cfg);
+        m.lanczos.as_mut().unwrap().tile = 13;
+        let before = raw_exec_counters();
+        with_raw_exec(backend, "fsz.dh24", |exec| m.observe(exec, &state, 0)).unwrap();
+        corrected::resident_only(raw_exec_counters() - before);
+        check_powers(backend, &m, &cpu, &cfg, "dh24");
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+fn check_powers(backend: &mut CudaEngine, m: &Measurement, cpu: &Exact, cfg: &[i32], case: &str) {
+    let (rows, rest) = cfg.as_chunks::<4>();
+    assert!(rest.is_empty());
+    let powers = with_raw_exec(backend, "ls.fsz.powers", |exec| {
+        download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 2 * rows.len())
+    })
+    .unwrap();
+    for (walker, row) in rows.iter().enumerate() {
+        // Recount both DH families on each full endpoint independently
+        // of the device's merged spin-changing move deltas.
+        let norm = cpu.power(row, 0);
+        for k in 1..=2 {
+            let actual = powers[(k - 1) * rows.len() + walker];
+            let expected = cpu.power(row, k) / norm;
+            // Same bound as the canonical Laplace endpoint test.
+            // Up to 20² two-hop paths and a single four-slot plane.
+            assert!(
+                (actual - expected).abs() <= 2e-11 * expected.abs().max(1.),
+                "{case} {row:?} H^{k}: {actual} vs {expected}"
+            );
+        }
+    }
 }
