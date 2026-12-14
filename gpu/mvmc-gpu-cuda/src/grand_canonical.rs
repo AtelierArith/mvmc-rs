@@ -1,6 +1,9 @@
-//! Resident proposal and commit stages for general-orbital grand-canonical moves.
-//! The endpoint caller supplies the old and proposed log amplitudes. The CLI
-//! still requires a variable-size factorization and measurement path.
+//! Resident general-orbital grand-canonical moves. Single-plane models can
+//! evaluate both endpoint amplitudes on device. The CLI still requires GC
+//! initialization, measurement and optimizer integration.
+
+mod endpoints;
+pub use endpoints::GeneralGcEndpoints;
 
 use tenferro_ext::raw_exec::{Arg, DeviceBuffer, DeviceRng, RawExec};
 use tenferro_tensor::{Error, Result};
