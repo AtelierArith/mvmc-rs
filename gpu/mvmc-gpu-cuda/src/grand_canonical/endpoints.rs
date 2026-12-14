@@ -20,6 +20,8 @@ const KERNEL: &str = "gc_general_endpoints";
 pub struct GeneralGcEndpoints {
     orbitals: i32,
     walkers: i32,
+    pub(super) spin: i32,
+    pub(super) triplet: bool,
     pub(super) weights: DeviceBuffer,
     pub(super) planes: i32,
     pub(super) empty_zero: bool,
@@ -96,20 +98,33 @@ impl GeneralGcEndpoints {
         data: &ExpertModeData,
         slater: &SlaterElmFlat<Complex64>,
     ) -> Result<Self> {
+        if data.i_flg_orbital_general == 0 {
+            return Err(invalid(
+                "fixed four-word proposals require general GC pairing",
+            ));
+        }
+        Self::for_chain(exec, state, data, slater, -2, false)
+    }
+
+    pub(super) fn for_chain(
+        exec: &RawExec<'_, '_>,
+        state: &GeneralGcWalkers,
+        data: &ExpertModeData,
+        slater: &SlaterElmFlat<Complex64>,
+        spin: i32,
+        triplet: bool,
+    ) -> Result<Self> {
         let orbitals = state.orbitals;
         let width = orbitals as usize;
         let walkers = state.walkers;
         let count = walkers as usize;
         let p = &data.modpara;
-        if !p.grand_canonical
-            || data.i_flg_orbital_general == 0
-            || p.lanczos_mode != 0
-            || p.nsite != i64::from(orbitals / 2)
-        {
-            return Err(invalid("expected matching general GC input"));
+        if !p.grand_canonical || p.lanczos_mode != 0 || p.nsite != i64::from(orbitals / 2) {
+            return Err(invalid("expected matching GC input"));
         }
         mvmc_expert_parsers::validate_grand_canonical(data).map_err(|reason| invalid(&reason))?;
-        let planes = i32::try_from(p.nmp_trans.unsigned_abs())
+        let translations = p.nmp_trans.unsigned_abs() as usize;
+        let planes = i32::try_from(translations * p.nsp_gauss_leg as usize)
             .map_err(|_| invalid("too many GC translation planes"))?;
         let weights = data
             .qp_weights
@@ -117,8 +132,12 @@ impl GeneralGcEndpoints {
             .map(|w| w.qp_full_weight.as_slice())
             .filter(|w| w.len() == planes as usize && w.iter().all(|z| z.is_finite()))
             .ok_or_else(|| invalid("expected one finite GC weight per plane"))?;
-        let empty_zero =
-            mvmc_core::gc::translation_sum_is_zero(weights).map_err(|e| invalid(&e))?;
+        let empty_zero = mvmc_core::gc::translation_sum_is_zero(
+            data.para_qp_trans
+                .get(..translations)
+                .ok_or_else(|| invalid("missing GC translation weights"))?,
+        )
+        .map_err(|e| invalid(&e))?;
         // The shared CUDA Pfaffian routines use i32 loop indices for n*n.
         if orbitals.checked_mul(orbitals).is_none()
             || slater.n_site2() != width
@@ -164,6 +183,8 @@ impl GeneralGcEndpoints {
         Ok(Self {
             orbitals,
             walkers,
+            spin,
+            triplet,
             weights: device_weights,
             planes,
             empty_zero,
@@ -224,6 +245,8 @@ impl GeneralGcProposal<'_> {
                     p(&model.weights)?,
                     Arg::I(model.planes),
                     Arg::I(i32::from(model.empty_zero)),
+                    Arg::I(model.spin),
+                    Arg::I(i32::from(model.triplet)),
                 ],
             )?;
         }

@@ -1,5 +1,5 @@
-//! Dedicated general GC PhysCal CLI. Select the device with CUDA_VISIBLE_DEVICES.
-use mvmc_gpu_cuda::grand_canonical::{run_general_gc_physcal, GeneralGcSampling};
+//! Dedicated GC PhysCal CLI. Select the device with CUDA_VISIBLE_DEVICES.
+use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal, GcSampling};
 use tenferro_ext::raw_exec::raw_exec_counters;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
@@ -9,9 +9,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: mvmc_gc NAMELIST INITIAL OUTPUT WALKERS|--c-replay".into());
     };
     let sampling = if mode == "--c-replay" {
-        GeneralGcSampling::CReplay
+        GcSampling::CReplay
     } else {
-        GeneralGcSampling::Xorwow {
+        GcSampling::Xorwow {
             walkers: mode.parse()?,
         }
     };
@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut backend = CudaEngine::open(device.id())?;
     let before = raw_exec_counters();
     let start = std::time::Instant::now();
-    run_general_gc_physcal(
+    run_gc_physcal(
         &mut backend,
         namelist.as_ref(),
         initial.as_ref(),

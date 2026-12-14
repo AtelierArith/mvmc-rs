@@ -403,43 +403,53 @@ fn general_gc_resident_endpoint_window() {
 mod numerical_comparison;
 
 #[test]
-#[ignore = "requires CUDA; C v1.5.0 general PhysCal and resident XORWOW repeatability"]
+#[ignore = "requires CUDA; C v1.5.0 GC PhysCal and resident XORWOW repeatability"]
 fn general_gc_physcal_matches_c_outputs() {
-    for projected in [false, true] {
-        check_physcal(projected);
+    for (case, bytes) in [
+        ("gc_811/general", 576),
+        ("gc_822/projected", 688),
+        ("gc_811/ap", 1408),
+        ("gc_811/s1", 1664),
+    ] {
+        check_physcal(case, bytes);
     }
 }
 
-fn check_physcal(projected: bool) {
+fn check_physcal(case: &str, bytes: u64) {
     use std::{fs, time::Instant};
-    let root = model_path(projected);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(case);
+    let initial = if case == "gc_822/projected" {
+        model_path(false)
+    } else {
+        root.clone()
+    }
+    .join("initial.def");
     let work = std::env::temp_dir().join(format!("gc-physcal-{}", std::process::id()));
     fs::create_dir(&work).unwrap();
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let replay = GeneralGcSampling::CReplay;
-    let resident = GeneralGcSampling::Xorwow { walkers: 8 };
+    let replay = GcSampling::CReplay;
+    let resident = GcSampling::Xorwow { walkers: 8 };
     for (i, sampling) in [replay, replay, resident, resident].into_iter().enumerate() {
         let out = work.join(i.to_string());
         let before = raw_exec_counters();
         let start = Instant::now();
-        run_general_gc_physcal(
+        run_gc_physcal(
             &mut backend,
             &root.join("namelist.def"),
-            &model_path(false).join("initial.def"),
+            &initial,
             &out,
             sampling,
         )
         .unwrap();
         let traffic = raw_exec_counters() - before;
         eprintln!(
-            "GC PhysCal projected={projected} {sampling:?} {:?} {traffic:?}",
+            "GC PhysCal {case} {sampling:?} {:?} {traffic:?}",
             start.elapsed()
         );
         assert_eq!(traffic.download_calls, 1);
-        assert_eq!(
-            traffic.download_bytes,
-            (8 + 2 * (8 + 24 + if projected { 7 } else { 0 })) * 8
-        );
+        assert_eq!(traffic.download_bytes, bytes);
         if i == 2 {
             continue;
         }
@@ -457,8 +467,12 @@ fn check_physcal(projected: bool) {
             ("zvo_cisajscktalt_001.dat", 1e-13, 1e-12),
         ]
         .into_iter()
-        .chain(projected.then_some(("zvo_anomalousg_001.dat", 1e-13, 1e-12)))
-        {
+        .chain((case != "gc_811/general").then_some(("zvo_anomalousg_001.dat", 1e-13, 1e-12)))
+        .chain(matches!(case, "gc_811/ap" | "gc_811/s1").then_some((
+            "zvo_NBodyG_001.dat",
+            1e-13,
+            1e-12,
+        ))) {
             numerical_comparison::assert_numeric_text(
                 fs::read_to_string(out.join(file)).unwrap().trim(),
                 fs::read_to_string(reference.join(file)).unwrap().trim(),
@@ -496,4 +510,151 @@ fn general_gc_masks_vacuum_and_full_shell_even_when_float_sum_is_nonzero() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; replay C AP and finite-spin sectors including initial nodes"]
+fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
+    use mvmc_expert_parsers::utils::{parameter_init::init_parameter, qp_weight::init_qp_weight};
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for case in ["gc_811/ap", "gc_811/s1", "gc_822/ap_retry"] {
+        let root = fixtures.join(case);
+        let input = if case.ends_with("retry") {
+            fixtures.join("gc_811/ap")
+        } else {
+            root.clone()
+        };
+        let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            input.join("namelist.def"),
+            false,
+        )
+        .unwrap();
+        let plan = physcal::Plan::new(&data, GcSampling::CReplay).unwrap();
+        let mut rng = sfmt19937::Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+        init_parameter(&mut data, &mut rng).unwrap();
+        assert!(
+            mvmc_core::initial_params::read_initial_def(&mut data, root.join("initial.def"))
+                .unwrap()
+        );
+        init_qp_weight(&mut data);
+        let mut state = mvmc_core::state::VmcOptimizationState::zeros(
+            4,
+            2,
+            0,
+            0,
+            data.modpara.nsp_gauss_leg as usize,
+            0,
+            true,
+            false,
+        );
+        mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
+        let saved = std::fs::read_to_string(root.join("expected/state.txt")).unwrap();
+        let mut rows = saved.lines().filter_map(|s| s.strip_prefix("SAMPLE "));
+        let mut sweep = 0;
+        let mut cursor = 0;
+        let mut tape = rng.clone();
+        with_raw_exec(&mut backend, "test.gc.ap", |exec| {
+            plan.run(
+                exec,
+                &data,
+                &state.slater_matrix.slater_elm,
+                Some(&mut tape),
+                |exec, walkers, cursors| {
+                    let row = download::<i32>(exec, walkers.current())?;
+                    let mut parts = rows.next().unwrap().split('|');
+                    let mut labels = parts
+                        .next()
+                        .unwrap()
+                        .split_ascii_whitespace()
+                        .map(|x| x.parse::<i32>().unwrap());
+                    assert_eq!(labels.next(), Some(sweep));
+                    let n = labels.next().unwrap();
+                    assert_eq!(row[0], n, "{case} sweep {sweep}");
+                    assert_eq!(
+                        &row[1..1 + n as usize],
+                        labels.take(n as usize).collect::<Vec<_>>(),
+                        "{case} sweep {sweep}"
+                    );
+                    let mut mask = parts.nth(1).unwrap().split_ascii_whitespace();
+                    assert_eq!(row[9..], array::<i32, 8>(&mut mask), "{case} sweep {sweep}");
+                    cursor = download::<i32>(exec, cursors)?[0];
+                    sweep += 1;
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sweep, 64);
+        assert!(rows.next().is_none());
+        // The tape reserves room for every startup retry. Only the prefix
+        // read by the device advances the logical C chain.
+        for _ in 0..cursor {
+            rng.gen_rand32();
+        }
+        let reference = std::fs::read_to_string(root.join("expected/rng.txt")).unwrap();
+        let mut fields = reference.split_ascii_whitespace();
+        assert_eq!(fields.next(), Some("draws"));
+        assert_eq!(
+            rng.words_consumed(),
+            fields.next().unwrap().parse::<u128>().unwrap(),
+            "{case}"
+        );
+        assert_eq!(fields.next(), Some("next624"));
+        let mut continuation = [0; 624];
+        rng.dump_rand32(&mut continuation);
+        assert_eq!(continuation, array::<u32, 624>(&mut fields), "{case}");
+
+        if case.ends_with("retry") {
+            state
+                .slater_matrix
+                .slater_elm
+                .as_mut_slice()
+                .fill(num_complex::Complex64::ZERO);
+            let failure = with_raw_exec(&mut backend, "test.gc.exhausted", |exec| {
+                plan.run(
+                    exec,
+                    &data,
+                    &state.slater_matrix.slater_elm,
+                    None,
+                    |_, _, _| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert!(
+                failure.to_string().contains("initial sectors exhausted"),
+                "{failure}"
+            );
+            continue;
+        }
+        let parallel = physcal::Plan::new(&data, GcSampling::Xorwow { walkers: 8 }).unwrap();
+        let mut chain = || {
+            let mut trace = Vec::new();
+            with_raw_exec(&mut backend, "test.gc.repeat", |exec| {
+                parallel.run(
+                    exec,
+                    &data,
+                    &state.slater_matrix.slater_elm,
+                    None,
+                    |exec, walkers, cursors| {
+                        trace.push((
+                            download::<i32>(exec, walkers.current())?,
+                            download::<i32>(exec, cursors)?,
+                        ));
+                        Ok(())
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            trace
+        };
+        let first = chain();
+        assert_eq!(first.len(), 8);
+        assert!(first
+            .iter()
+            .any(|(_, cursors)| cursors.iter().any(|&n| n != cursors[0])));
+        assert_eq!(first, chain(), "{case}");
+    }
 }
