@@ -5,6 +5,26 @@ __device__ int gc_count(const int* occ, int i, int j, int ns, bool spin) {
   if (spin) return (occ[i] - occ[i + ns]) * (occ[j] - occ[j + ns]);
   return (occ[i] + occ[i + ns] - 1) * (occ[j] + occ[j + ns] - 1);
 }
+__device__ double gc_ratio(const int* old_occ, const int* new_occ, const int* terms,
+    const double* parameters, int* delta, int orbitals, int nterms, int nproj, int spin_offset) {
+  const int tid = threadIdx.x;
+  for (size_t p = tid; p < (size_t)nproj; p += blockDim.x) delta[p] = 0;
+  __syncthreads();
+  for (int t = tid; t < nterms; t += blockDim.x) {
+    const int* term = terms + 3 * (size_t)t;
+    const int p = term[0], i = term[1], j = term[2];
+    const bool spin = p >= spin_offset;
+    atomicAdd(delta + p, gc_count(new_occ, i, j, orbitals / 2, spin)
+                       - gc_count(old_occ, i, j, orbitals / 2, spin));
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double ratio = 0.0;
+    for (int p = 0; p < nproj; ++p) ratio += parameters[p] * (double)delta[p];
+    return ratio;
+  }
+  return 0.0; // only thread zero consumes the result
+}
 
 // One block per walker. No inverse is needed for an endpoint, including
 // singular candidates. Reuse the same storage for the two occupied planes.
@@ -21,22 +41,8 @@ extern "C" __global__ void gc_general_endpoints(const int* current, const int* c
   const int* new_occ = to + 1 + orbitals;
   int* delta = difference + w * nproj;
   double* out = endpoints + 5 * w;
-  for (size_t p = tid; p < (size_t)nproj; p += blockDim.x) delta[p] = 0;
-  __syncthreads();
-  for (int t = tid; t < nterms; t += blockDim.x) {
-    const int* term = terms + 3 * (size_t)t;
-    const int p = term[0], i = term[1], j = term[2];
-    const bool spin = p >= spin_offset;
-    atomicAdd(delta + p, gc_count(new_occ, i, j, orbitals / 2, spin)
-                       - gc_count(old_occ, i, j, orbitals / 2, spin));
-  }
-  __syncthreads();
-  if (tid == 0) {
-    double ratio = 0.0;
-    for (int p = 0; p < nproj; ++p) ratio += parameters[p] * (double)delta[p];
-    out[4] = ratio;
-  }
-
+  const double ratio = gc_ratio(old_occ, new_occ, terms, parameters, delta, orbitals, nterms, nproj, spin_offset);
+  if (tid == 0) out[4] = ratio;
   rcx* A = scratch + w * orbitals * (orbitals + 2);
   rcx* vec = A + (size_t)orbitals * orbitals;
   for (int side = 0; side < 2; ++side) {
