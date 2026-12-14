@@ -11,6 +11,21 @@ use mvmc_core::lanczos::support::*;
 use std::fs;
 use tenferro_ext::raw_exec::raw_exec_counters;
 
+fn add_intersite(path: &Path) -> PathBuf {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809/intersite");
+    for file in ["coulombinter.def", "hund.def"] {
+        fs::copy(root.join(file), path.with_file_name(file)).unwrap();
+    }
+    let list = fs::read_to_string(path).unwrap();
+    fs::write(
+        path,
+        format!("{list}\nCoulombInter coulombinter.def\nHund hund.def\n"),
+    )
+    .unwrap();
+    root
+}
+
 fn input(sp: bool) -> PathBuf {
     if sp {
         edited(
@@ -87,12 +102,9 @@ fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
         return amplitude(cpu, cfg);
     }
     let ne = cfg.len() / 2;
-    let mut value = 0.;
-    for t in &cpu.data.coulomb_intra_terms {
-        if cfg[..ne].contains(&(t.site as i32)) && cfg[ne..].contains(&(t.site as i32)) {
-            value += t.value * power(cpu, cfg, order - 1);
-        }
-    }
+    let (_, _, num) = arrays(cfg, cpu.data.modpara.nsite as usize, ne);
+    let diagonal = mvmc_core::observables::calculate_hamiltonian_diagonal(&num, &cpu.data);
+    let mut value = diagonal.re * power(cpu, cfg, order - 1);
     for t in &cpu.data.transfer_terms {
         let base = ne * t.spin1.as_code() as usize;
         let row = &cfg[base..base + ne];
@@ -113,8 +125,18 @@ fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
 #[ignore = "requires CUDA"]
 fn lanczos_hubbard_matches_full_endpoint_recomputation() {
     with_runtime(0, |backend| {
-        for (sp, repair) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (sp, repair, intersite) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
             let path = input(sp);
+            if intersite {
+                add_intersite(&path);
+            }
             if repair {
                 let file = path.with_file_name("modpara.def");
                 let input = fs::read_to_string(&file).unwrap();
@@ -310,4 +332,33 @@ fn lanczos_step_two_is_rejected_before_allocation() {
         .err()
         .unwrap();
     assert!(error.contains("first-step real normal Hubbard"), "{error}");
+}
+
+#[test]
+fn lanczos_rejects_non_density_pairs_before_allocation() {
+    for kind in ["PairHop", "Exchange"] {
+        let path = edited_from(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/lanczos2_809/real/namelist.def"),
+            "ls-pair-reject",
+            &[("modpara.def", "NLanczosStep    2", "NLanczosStep    1")],
+        );
+        let list = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{list}\n{kind} pair.def\n")).unwrap();
+        fs::write(path.with_file_name("pair.def"), format!(
+            "======================\nN{kind} 1\n======================\n{kind}\n======================\n0 1 0.25\n"
+        )).unwrap();
+        let err = Model::prepare_physcal(
+            &path,
+            &OptConfig::default(),
+            Some(&path.with_file_name("zqp_opt.dat")),
+        )
+        .err()
+        .unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(
+            err.contains("first-step real normal Hubbard"),
+            "{kind}: {err}"
+        );
+    }
 }

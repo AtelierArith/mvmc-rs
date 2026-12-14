@@ -104,24 +104,61 @@ extern "C" __global__ void ls_guide_rows(double* out, double* weights, double* t
   }
 }
 
+// A normal operator contains one or two (destination, source, spin)
+// triples. Apply both changes before evaluating products at shared sites.
+__device__ int ls_occupation(const int* x, int ns, int site, int spin, const int* op) {
+  int n=x[site+spin*ns];
+  if (op) for (int a=0;a<3*op[6];a+=3)
+    if (op[a+2]==spin) n+=(op[a]==site)-(op[a+1]==site);
+  return n;
+}
+
+// Model expands the three diagonal families into 1, 4 and 2 density
+// products. Regroup each interaction in C order. Hund already has -J.
+__device__ double ls_diagonal(const int* x, int ns, const int* ops, const double* coeff,
+    int intra, int inter, int nd, const int* op) {
+  double d=0.;
+  int j=0;
+  for (;j<intra;++j) {
+    int i=ops[7*(size_t)j];
+    d+=coeff[j]*ls_occupation(x,ns,i,0,op)*ls_occupation(x,ns,i,1,op);
+  }
+  for (;j<nd;) {
+    const int* term=ops+7*(size_t)j;
+    int a=ls_occupation(x,ns,term[0],0,op), b=ls_occupation(x,ns,term[0],1,op);
+    int c=ls_occupation(x,ns,term[3],0,op), e=ls_occupation(x,ns,term[3],1,op);
+    if (j<intra+4*inter) {
+      d+=coeff[j]*(a+b)*(c+e);
+      j+=4;
+    } else {
+      d+=coeff[j]*(a*c+b*e);
+      j+=2;
+    }
+  }
+  return d;
+}
+
 // Lane w owns both powers for one walker.
 extern "C" __global__ void ls_begin(double* powers, const double* values, const double* coeff,
-    const int* ops, const int* occ, int ns, int nd, int nt, int stride, int walkers, const int* error) {
+    const int* ops, const int* occ, int ns, int intra, int inter, int nd, int nt, int stride, int walkers, const int* error) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error) return;
   const double* v=values+(size_t)w*stride;
   const int* x=occ+(size_t)w*2*ns;
-  double d=0;
-  for (int j=0;j<nd;++j) d+=coeff[j]*v[j];
+  double d=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,nullptr);
   double h1=d;
   for (int a=nd;a<nd+nt;++a) h1+=coeff[a]*v[a];
   double h2=d*h1;
   for (int a=nd;a<nd+nt;++a) {
-    int to=ops[7*a], from=ops[7*a+1], other=(1-ops[7*a+2])*ns;
+    const int* hop=ops+7*(size_t)a;
+    int to=hop[0], from=hop[1], other=(1-hop[2])*ns;
     double moved=d;
-    if (to!=from) {
+    if (to!=from && nd!=intra) {
+      moved=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,hop);
+    } else if (to!=from) {
+      // Keep the original onsite-only update for the Hubbard benchmark.
       for (int j=0;j<nd;++j) {
-        int r=ops[7*j];
+        int r=ops[7*(size_t)j];
         if (r==to) moved+=coeff[j]*x[other+r];
         if (r==from) moved-=coeff[j]*x[other+r];
       }

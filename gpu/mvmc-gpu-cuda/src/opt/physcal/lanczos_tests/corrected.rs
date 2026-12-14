@@ -69,10 +69,11 @@ fn values(path: &Path) -> Vec<f64> {
 #[ignore = "requires CUDA"]
 fn lanczos_corrected_replays_c_samples() {
     with_runtime(0, |backend| {
-        for (name, parameters) in [
-            ("expected", "zqp_opt.dat"),
-            ("nodal", "cancel.dat"),
-            ("four", "zqp_opt.dat"),
+        for (name, parameters, intersite) in [
+            ("expected", "zqp_opt.dat", false),
+            ("nodal", "cancel.dat", false),
+            ("four", "zqp_opt.dat", false),
+            ("four", "zqp_opt.dat", true),
         ] {
             let path = input_path("corrected-replay");
             if name == "four" {
@@ -87,8 +88,15 @@ fn lanczos_corrected_replays_c_samples() {
                 )
                 .unwrap();
             }
-            let dir = fixture().join(name);
-            let samples = fs::read_to_string(dir.join("state.txt")).unwrap();
+            let base_dir = fixture().join(name);
+            // The additional diagonal terms leave the C sampling distribution
+            // and uncorrected Green functions unchanged for this fixed input.
+            let dir = if intersite {
+                add_intersite(&path).join("corrected")
+            } else {
+                base_dir.clone()
+            };
+            let samples = fs::read_to_string(base_dir.join("state.txt")).unwrap();
             let ele = samples
                 .lines()
                 .next()
@@ -106,6 +114,8 @@ fn lanczos_corrected_replays_c_samples() {
                 assert!(!ele.as_chunks::<2>().0.contains(&[0, 0]));
             }
             let (state, mut m) = prepare(backend, &path, parameters, 256, 1)?;
+            assert_eq!(!state.model.data.coulomb_inter_terms.is_empty(), intersite);
+            assert_eq!(!state.model.data.hund_terms.is_empty(), intersite);
             // Exercise a short last tile on the 17² transfer pairs.
             let ls = m.lanczos.as_mut().unwrap();
             assert!(ls.tile > 53);
@@ -118,9 +128,33 @@ fn lanczos_corrected_replays_c_samples() {
             .unwrap();
             resident_only(raw_exec_counters() - before);
             let result = m.result(backend, &state)?;
+            let energy = values(&dir.join("zvo_out_001.dat"));
+            close(
+                "energy moments",
+                &[result.energy, result.energy_second_moment],
+                &[energy[0], energy[2]],
+                5e-11,
+                5e-11,
+            );
             let first = result.lanczos.unwrap();
             assert_eq!(first.support.sample_count, 256);
             assert_eq!(first.support.status, SupportStatus::Pass);
+            let support = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
+            let row: Vec<f64> = support
+                .lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            assert_eq!(first.support.block_count, row[1] as usize);
+            close(
+                "second-moment support",
+                &[first.support.standard_error2, first.support.score2],
+                &[row[11], row[12]],
+                5e-11,
+                5e-11,
+            );
             let corrected = first.corrected.unwrap();
             // As for the independent two-hop tests, allow for device contraction
             // and block summation before the normalized first-step combination.
@@ -147,8 +181,8 @@ fn lanczos_corrected_replays_c_samples() {
                 ("cisajscktalt", 10, result.green_two, corrected.two),
                 ("cisajscktaltex", 2, result.green_two_ex, corrected.factored),
             ] {
-                for (prefix, actual) in [("", base), ("ls_", actual)] {
-                    let data = values(&dir.join(format!("zvo_{prefix}{name}_001.dat")));
+                for (prefix, actual, output) in [("", base, &base_dir), ("ls_", actual, &dir)] {
+                    let data = values(&output.join(format!("zvo_{prefix}{name}_001.dat")));
                     assert_eq!(data.len(), actual.len() * width);
                     assert!(!actual.is_empty());
                     let expected: Vec<_> =

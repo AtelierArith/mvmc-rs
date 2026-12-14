@@ -225,8 +225,9 @@ impl Device {
         let operators = crate::load_module(exec, SOURCE, KERNELS)?;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let w = state.resident.sampler.geom.walkers;
-        let nd = state.model.data.coulomb_intra_terms.len();
-        let nt = state.model.data.transfer_terms.len();
+        let data = &state.model.data;
+        let nt = data.transfer_terms.len();
+        let nd = measurement.operators.n_energy - nt;
         let grid = (w.div_ceil(128) as u32, 1, 1);
         let c = &state.buffers.energies;
         // SAFETY: the checked operator table begins with nd diagonal
@@ -244,6 +245,8 @@ impl Device {
                     p(&measurement.ops)?,
                     p(&state.resident.sampler.occ)?,
                     i(state.model.ns),
+                    i(data.coulomb_intra_terms.len()),
+                    i(data.coulomb_inter_terms.len()),
                     i(nd),
                     i(nt),
                     i(measurement.operators.terms()),
