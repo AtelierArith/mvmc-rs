@@ -113,12 +113,12 @@ type Edit<'a> = &'a dyn Fn(&RawExec<'_, '_>, &State) -> tenferro_tensor::Result<
 
 /// Observe the current walkers, apply `edit` to the device state, and run one
 /// device CG solve (no update).
-fn solve_once(backend: &mut CudaEngine, state: &State, edit: Option<Edit<'_>>) -> Solve {
-    let m = &state.model;
-    let (np, w) = (m.np, state.resident.sampler.geom.walkers);
+fn solve_once(backend: &mut CudaEngine, state: &mut State, edit: Option<Edit<'_>>) -> Solve {
+    let (np, w) = (state.model.np, state.samples);
     with_raw_exec(backend, "cg.solve", |exec| {
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
-        state.observe(exec, &module)?;
+        state.sample_step(exec, &module)?;
+        let m = &state.model;
         if let Some(edit) = edit {
             edit(exec, state)?;
         }
@@ -881,15 +881,10 @@ fn check_edited(
     let mut state = State::prepare(backend, model, &config).unwrap();
     state.initialize(backend).unwrap();
     with_raw_exec(backend, "cg.sample", |exec| {
-        state
-            .resident
-            .enqueue_random(exec, config.warmup.unwrap())?;
-        state
-            .resident
-            .enqueue_random(exec, config.interval.unwrap())
+        state.resident.enqueue_random(exec, config.warmup.unwrap())
     })
     .unwrap();
-    let solve = solve_once(backend, &state, edit);
+    let solve = solve_once(backend, &mut state, edit);
     state.resident.check_status(backend).unwrap();
     let outcome = assert_solve(&format!("{name}/{tag}"), &state.model, &solve);
     std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
@@ -1628,4 +1623,24 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
         }
     }
+}
+
+#[test]
+#[ignore = "requires CUDA; compare SR-CG on concatenated samples to C-order CPU solve"]
+fn resident_multi_window_cg_matches_cpu() {
+    let input = cg_input("L16", "multi", &["NSROptCGMaxIter 500"]);
+    let config = OptConfig {
+        samples_per_walker: 3,
+        ..config(32, 128)
+    };
+    let model = Model::prepare(&input, &config).unwrap();
+    std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut state = State::prepare(&mut backend, model, &config).unwrap();
+    state.initialize(&mut backend).unwrap();
+    let solve = solve_once(&mut backend, &mut state, None);
+    state.resident.check_status(&mut backend).unwrap();
+    assert_eq!(solve.energy.len(), 96);
+    assert!(solve.srinfo > 0);
+    assert_solve("L16/multi", &state.model, &solve);
 }

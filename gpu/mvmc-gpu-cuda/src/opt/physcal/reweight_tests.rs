@@ -248,3 +248,80 @@ fn resident_backflow_reweighted_opt_repeats_parameter_updates() {
     }
     fs::remove_dir_all(work).unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA; combine different weights across BackFlow windows"]
+fn resident_multi_window_reweight_normalizes_once() {
+    let config = OptConfig {
+        samples_per_walker: 2,
+        ..config()
+    };
+    let w = config.walkers.unwrap();
+    with_runtime(0, |backend| {
+        let model = model(&config, true);
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        let mut state = State::prepare(backend, model, &config)?;
+        state.initialize(backend)?;
+        let mut values = Vec::new();
+        let mut weights = Vec::new();
+        for window in 0..2 {
+            state.resident.advance(backend)?;
+            let cfg = state.resident.snapshot(backend)?.ele;
+            let mut logs = Vec::new();
+            for walker in cfg.chunks_exact(2 * state.model.ne) {
+                let value = cpu.evaluate(walker);
+                let weight = 0.5 + (values.len() + 1) as f64 / w as f64;
+                logs.push(value.ip.norm().ln() - 0.5 * weight.ln());
+                values.push(value);
+                weights.push(weight);
+            }
+            state.sample_start = window * w;
+            with_raw_exec(backend, "multi.reweight", |exec| {
+                // SAFETY: one log for each walker, held through the sync.
+                unsafe {
+                    exec.upload(exec.ptr(&state.resident.sampler.logip)?, &logs)?;
+                }
+                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                state.observe(exec, &module)
+            })
+            .map_err(|e| e.to_string())?;
+            state.sample_start = 0;
+        }
+        let width = state.model.sr_dimension();
+        let (got, total, rhs) = with_raw_exec(backend, "multi.fit", |exec| {
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            state.direct_means(exec, &module)?;
+            state.direct_raw_products(exec)?;
+            state.solve_direct(exec, &module, 0)?;
+            let r = state.buffers.reweight.as_ref().unwrap();
+            Ok((
+                download::<f64>(exec, &r.weights, 2 * w)?,
+                download::<f64>(exec, &r.total, 1)?,
+                download::<f64>(exec, &state.buffers.rhs, width)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+        for (a, b) in got.iter().zip(&weights) {
+            assert!((a - b).abs() < 2e-13);
+        }
+        assert!((total[0] - weights.iter().sum::<f64>()).abs() < weights.len() as f64 * 2e-13);
+        let mut d = Vec::new();
+        let mut e = Vec::new();
+        for v in &values {
+            d.extend(v.derivatives.iter().map(|z| z.re));
+            e.push(v.energy.re);
+        }
+        for v in &values {
+            d.extend(v.derivatives.iter().map(|z| z.im));
+            e.push(-v.energy.im);
+        }
+        let residual =
+            weighted_complex_sr_backward_error(&state.model, &d, &e, &rhs, Some(&weights));
+        assert!(
+            residual < 1e-11,
+            "weighted multi-window residual {residual:e}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}

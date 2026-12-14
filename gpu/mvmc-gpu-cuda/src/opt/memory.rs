@@ -10,7 +10,13 @@ struct Budget {
 }
 
 impl Budget {
-    fn new(g: IntervalGeometry, m: &Model, derivatives: bool, hops: usize) -> Result<Self, String> {
+    fn new(
+        g: IntervalGeometry,
+        m: &Model,
+        derivatives: bool,
+        hops: usize,
+        windows: usize,
+    ) -> Result<Self, String> {
         let n = g.n as u128;
         let ns = g.nsite as u128;
         let q = g.nqp as u128;
@@ -41,7 +47,9 @@ impl Budget {
         // Electron list, occupancy, lookup, projection counts, initialization
         // tape and scratch. Derivative rows and energy terms live alongside.
         walker += 4 * (n + 2 * ns + 2 * ns + g.nproj as u128 + (n + 2 * ns + 16) + (n + ns));
-        walker += 8 * (sr * lanes + m.energies.len() as u128 + lanes);
+        walker += 8
+            * (m.energies.len() as u128
+                + windows as u128 * ((sr + 1) * lanes + u128::from(m.data.modpara.reweight == 1)));
         let words = if m.projected_path == 0 {
             5
         } else {
@@ -93,8 +101,9 @@ pub(super) fn preflight<B: Engine + ?Sized>(
     m: &Model,
     derivatives: bool,
     hops: usize,
+    windows: usize,
 ) -> Result<(), String> {
-    let budget = Budget::new(g, m, derivatives, hops)?;
+    let budget = Budget::new(g, m, derivatives, hops, windows)?;
     // SAFETY: query the active tenferro CUDA context only. No allocations,
     // borrowed pointers or queued operations outlive this scope.
     let (free, _) = unsafe {
@@ -164,11 +173,18 @@ mod tests {
     #[test]
     fn memory_accounts_for_complex_planes_and_real_delayed_updates() {
         let mut m = model(&OptConfig::default());
+        let one = Budget::new(geometry(2000), &m, true, 256, 1).unwrap();
+        let many = Budget::new(geometry(2000), &m, true, 256, 24).unwrap();
+        assert_eq!(many.fixed, one.fixed);
+        assert_eq!(
+            many.walker - one.walker,
+            23 * 8 * (m.sr_dimension() as u128 + 1)
+        );
         let g = geometry(768);
-        let real = Budget::new(g, &m, false, 0).unwrap();
+        let real = Budget::new(g, &m, false, 0, 1).unwrap();
         assert!(real.walker >= 32 * 256 * 256 * 32);
         m.complex = true;
-        let complex = Budget::new(g, &m, false, 0).unwrap();
+        let complex = Budget::new(g, &m, false, 0, 1).unwrap();
         assert_eq!(
             complex.walker - real.walker,
             32 * 8 * (4 * 256 * 256 + 2 - (8 * 256 + 9)) + 8

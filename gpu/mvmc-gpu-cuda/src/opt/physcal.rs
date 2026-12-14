@@ -174,6 +174,7 @@ pub fn run_gpu_phys_cal_with_support(
     report: impl FnOnce(i64, &str) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
     let mut sampling = OptConfig {
+        samples_per_walker: 1,
         device: config.device,
         walkers: config.walkers,
         warmup: config.warmup,

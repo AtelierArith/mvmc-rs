@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str = "usage: mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]
 Options: --walkers N --steps N --seed S --device N --warmup N --interval N
+Canonical only: --samples-per-walker N (positive, default 1).
+After one warmup, each SR step measures all walkers after each of N intervals.
 Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;
 warmup = NVMCWarmUp * NVMCInterval * Nsite, interval = NVMCInterval * Nsite.
@@ -45,6 +47,7 @@ impl Command {
                 }
                 if ![
                     "--walkers",
+                    "--samples-per-walker",
                     "--steps",
                     "--seed",
                     "--device",
@@ -106,6 +109,15 @@ impl Command {
                 .map_err(|_| format!("invalid {flag}"))?;
             match flag {
                 "--walkers" => config.walkers = Some(n),
+                "--samples-per-walker" => {
+                    if m.grand_canonical {
+                        return Err("--samples-per-walker requires canonical Opt".into());
+                    }
+                    if n == 0 {
+                        return Err("--samples-per-walker must be positive".into());
+                    }
+                    config.samples_per_walker = n;
+                }
                 "--steps" => config.nsteps = n,
                 "--device" => config.device = n,
                 "--warmup" => config.warmup = Some(n),
@@ -184,8 +196,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let result = run_gpu_para_opt(cmd.input, cmd.config.clone())?;
     write_result(&cmd.output, &cmd.config, &result).map_err(|e| e.to_string())?;
     println!(
-        "Completed resident Opt: {} walkers, {} steps; energy={:.17e}",
+        "Completed resident Opt: {} walkers, {} samples per step, {} steps; energy={:.17e}",
         result.walkers,
+        result.samples_per_step,
         result.energies.len(),
         result.energies.last().unwrap()
     );
@@ -197,6 +210,8 @@ fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::i
     let cg_steps = result.cg_iterations.len();
     if steps == 0
         || steps != config.nsteps
+        || result.samples_per_step == 0
+        || result.walkers.checked_mul(config.samples_per_walker) != Some(result.samples_per_step)
         || result.parameters.len() != result.parameters_imag.len()
         || (cg_steps != 0 && cg_steps != steps)
         || result.cg_fallback.len() != cg_steps
@@ -263,8 +278,9 @@ fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::i
     history.flush()?;
     sr.flush()?;
     fs::write(output.join("sampling.txt"), format!(
-        "walkers {}\nsteps {steps}\nwarmup {}\ninterval {}\nseed {}\nrng cuRAND XORWOW\ndevice {}\nsolver {}\nenergy_second_moment unavailable\nparameter_uncertainty unavailable\n",
-        result.walkers, config.warmup.unwrap(), config.interval.unwrap(), result.seed, config.device,
+        "walkers {}\nsamples_per_walker {}\nsamples_per_step {}\nsteps {steps}\nwarmup {}\ninterval {}\nseed {}\nrng cuRAND XORWOW\ndevice {}\nsolver {}\nenergy_second_moment unavailable\nparameter_uncertainty unavailable\n",
+        result.walkers, config.samples_per_walker, result.samples_per_step,
+        config.warmup.unwrap(), config.interval.unwrap(), result.seed, config.device,
         if result.cg_iterations.is_empty() { "direct" } else { "cg" }
     ))
 }
@@ -371,6 +387,7 @@ mod tests {
     fn resolves_input_defaults_and_overrides_before_cuda() {
         let output = scratch("settings");
         let cmd = Command::parse(&[input().into(), output.clone().into()]).unwrap();
+        assert_eq!(cmd.config.samples_per_walker, 1);
         assert_eq!(
             (
                 cmd.config.walkers,
@@ -385,6 +402,8 @@ mod tests {
             output.into(),
             "--walkers".into(),
             "8".into(),
+            "--samples-per-walker".into(),
+            "3".into(),
             "--steps".into(),
             "2".into(),
             "--seed".into(),
@@ -395,6 +414,7 @@ mod tests {
             "0".into(),
         ])
         .unwrap();
+        assert_eq!(cmd.config.samples_per_walker, 3);
         assert_eq!(
             (
                 cmd.config.walkers,
@@ -411,6 +431,29 @@ mod tests {
                 .unwrap()
                 .contains("already exists")
         );
+    }
+
+    #[test]
+    fn rejects_invalid_samples_per_walker_before_cuda() {
+        let gc = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/gc_811/general/namelist_opt.def");
+        for (path, count, message) in [
+            (input(), "0", "must be positive"),
+            (input(), "-1", "invalid --samples-per-walker"),
+            (gc, "1", "requires canonical Opt"),
+        ] {
+            let output = scratch("samples");
+            let error = Command::parse(&[
+                path.into(),
+                output.clone().into(),
+                "--samples-per-walker".into(),
+                count.into(),
+            ])
+            .err()
+            .unwrap();
+            assert!(error.contains(message), "{error}");
+            assert!(!output.exists());
+        }
     }
 
     #[test]
@@ -432,6 +475,7 @@ mod tests {
                 .collect(),
             seed: 79,
             walkers: 8,
+            samples_per_step: 24,
             cg_iterations: vec![7, -3, 0],
             cg_fallback: vec![None, Some(5), None],
             cg_no_active: vec![false, false, true],
@@ -439,6 +483,7 @@ mod tests {
         let output = scratch("format");
         let config = OptConfig {
             nsteps: 3,
+            samples_per_walker: 3,
             warmup: Some(0),
             interval: Some(16),
             ..Default::default()
@@ -482,10 +527,38 @@ mod tests {
             fs::read_to_string(output.join("zvo_SRinfo.dat")).unwrap(),
             "# step cg_fallback_used cg_fallback_info cg_info cg_no_active\n0 0 0 7 0\n1 1 5 -3 0\n2 0 0 0 1\n"
         );
-        assert!(fs::read_to_string(output.join("sampling.txt"))
-            .unwrap()
-            .contains("warmup 0\ninterval 16\nseed 79\nrng cuRAND XORWOW"));
+        let sampling = fs::read_to_string(output.join("sampling.txt")).unwrap();
+        assert!(
+            sampling.contains("walkers 8\nsamples_per_walker 3\nsamples_per_step 24\nsteps 3\n")
+        );
+        assert!(sampling.contains("warmup 0\ninterval 16\nseed 79\nrng cuRAND XORWOW"));
         assert!(write_result(&output, &config, &result).is_err());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for canonical multi-sample SR"]
+    fn resident_opt_records_samples_per_step() {
+        let output = scratch("multi");
+        run(&[
+            input().into(),
+            output.clone().into(),
+            "--walkers".into(),
+            "8".into(),
+            "--samples-per-walker".into(),
+            "3".into(),
+            "--steps".into(),
+            "2".into(),
+            "--seed".into(),
+            "79".into(),
+        ])
+        .unwrap();
+        let sampling = fs::read_to_string(output.join("sampling.txt")).unwrap();
+        assert!(
+            sampling.contains("walkers 8\nsamples_per_walker 3\nsamples_per_step 24\nsteps 2\n")
+        );
+        let history = fs::read_to_string(output.join("zvo_out.dat")).unwrap();
+        assert_eq!(history.lines().count(), 3);
         fs::remove_dir_all(output).unwrap();
     }
 
