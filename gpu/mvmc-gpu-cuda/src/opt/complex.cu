@@ -183,7 +183,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     if (!lane) values[index] = rc(resolved > 0 ? 1.0 : 0.0, 0.0);
     return;
   }
-  double delta = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane)
+  double delta = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane, nullptr, 0, 0)
                      : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane, nullptr,
                                  0, 0, nullptr, nullptr, nullptr, 0);
   rcx newip = rc(0.0, 0.0);
@@ -280,7 +280,7 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
         continue;
       }
       if (tid < 32) {
-        double d = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid)
+        double d = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, nullptr, 0, 0)
                        : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, nullptr,
                                    0, 0, nullptr, nullptr, nullptr, 0);
         if (!tid) s_delta = d;

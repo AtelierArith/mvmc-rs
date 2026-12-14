@@ -573,6 +573,24 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     let m = &state.model;
     let relative = sr_backward_error(m, &derivatives, &energy, &update);
     assert!(relative < 1e-11, "{name}: SR backward error {relative:e}");
+    // Prove that each DH block affects decisions on this tape, even if
+    // the final full recount alone would hide a missing sampler ratio.
+    let dh2 = m.ng + m.nj;
+    let dh4 = dh2 + 6 * m.n2;
+    for (label, block) in [("DH2", dh2..dh4), ("DH4", dh4..m.nproj)] {
+        if block.is_empty() {
+            continue;
+        }
+        assert!(
+            update[block.clone()].iter().any(|&x| x != 0.),
+            "no {label} update"
+        );
+        let mut parameters = m.parameters.clone();
+        parameters[block].fill(0.);
+        let mut disabled = Cpu::new(m, &parameters);
+        let other = replay(&mut disabled, m, &initial, &tape, walkers, steps);
+        assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
+    }
     assert!(
         (m.nproj..m.np).any(|p| update[p] != 0.0),
         "{name}: SR moved no orbital"
@@ -602,6 +620,46 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
 #[ignore = "requires CUDA; FSZ L16 (2Sz=-1, spin-flip terms, exchanges) against the CPU C-order path"]
 fn resident_opt_fsz_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_fsz_L16", 8);
+}
+
+/// Combine the two L16 fixtures without changing the FSZ orbital basis or
+/// the nonzero DH weights and neighbor maps of the normal-orbital input.
+pub(crate) fn with_fsz_dh(tag: &str, fixed: bool, run: impl FnOnce(&Path)) {
+    let mut edits = vec![(
+        "namelist.def",
+        "",
+        "\nDH2 dh2.def\nDH4 dh4.def\nInDH2 indh2.def\nInDH4 indh4.def\n",
+    )];
+    let mut files = vec!["dh2.def", "dh4.def", "indh2.def", "indh4.def"];
+    if fixed {
+        // Fixed 2Sz requires spin-conserving operators.
+        edits.extend([
+            ("modpara.def", "", "\n2Sz 0\n"),
+            ("namelist.def", "InterAll  interall.def", ""),
+            ("namelist.def", "TwoBodyGEx  greentwoex.def", ""),
+        ]);
+        files.extend(["trans.def", "greenone.def", "greentwo.def"]);
+    }
+    let path = super::scope_tests::edited_from(&input("hubbard_fsz_L16"), tag, &edits);
+    let dir = path.parent().unwrap();
+    let dh = super::dh_tests::input("hubbard_dh_L16");
+    for name in files {
+        std::fs::copy(dh.with_file_name(name), dir.join(name)).unwrap();
+    }
+    run(&path);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; real FSZ DH2 and DH4 with fixed and free spin against CPU C-order"]
+fn resident_opt_fsz_dh_matches_cpu_c_order() {
+    for fixed in [false, true] {
+        with_fsz_dh("opt-fsz-dh", fixed, |path| {
+            let model = Model::prepare(path, &stage_config(1)).unwrap();
+            assert_eq!((model.n2, model.n4, model.spin_free), (2, 1, !fixed));
+            assert_opt_stages_input("hubbard_fsz_dh_L16", 8, path);
+        });
+    }
 }
 
 #[test]

@@ -42,18 +42,17 @@ struct ResidentOcc {
   __device__ int operator()(int r, int s) const { return o[r + s * nsite]; }
 };
 
-// Occupation before a hop ri -> rj of `spin` or of both spins, read from
-// the table after the hop.
+// FSZ hops can change spin. Undo each endpoint in spin-orbital coordinates.
+// Paired hops restore both spins at each site.
 struct ResidentOccBeforeHop {
   const int* o;
-  int nsite, ri, rj, spin;
-  bool paired = false;
+  int nsite, from, to;
+  bool paired;
   __device__ int operator()(int r, int s) const {
-    if (paired || s == spin) {
-      if (r == ri) return 1;
-      if (r == rj) return 0;
-    }
-    return o[r + s * nsite];
+    const int rs = r + s * nsite;
+    if (rs == from || (paired && r == from % nsite)) return 1;
+    if (rs == to || (paired && r == to % nsite)) return 0;
+    return o[rs];
   }
 };
 

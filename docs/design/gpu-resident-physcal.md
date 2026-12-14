@@ -138,7 +138,7 @@ coefficients and exchanges; `PhysCalResult` then reports the imaginary parts
 in its `*_imag` fields (zeros for real inputs), and TwoBodyGEx is C's
 `G1[idx0] conj(G1[idx1])`. General orbitals / FSZ (#714), real or complex,
 follow C's FSZ path with Gutzwiller/Jastrow projections, any `2Sz` and
-exchanges, and, with real parameters, local spins and local spin flips
+exchanges. Real inputs also support DH2 and DH4 (#1009), local spins and local spin flips
 (`NExUpdatePath=3`, path 2 with `2Sz=-1`). Spin-flip OneBodyG, TwoBodyG and
 TwoBodyGEx pairs are measured (C `calgrn_fsz.c`). `NSRCG` is accepted and ignored, as in Julia GPU
 PhysCal (`ext/cuda_runners.jl:27`), because PhysCal never runs SR. Unsupported modes fail explicitly,

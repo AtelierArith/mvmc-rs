@@ -345,7 +345,7 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   Local spins stay rejected in complex mode (#678), so complex FSZ has no
   local spin flips.
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none), DH2/DH4, OptTrans, `NSPGaussLeg>1`, Opt with `NSRCG≠0`, and local
+  none), complex DH2/DH4, ordinary OptTrans, `NSPGaussLeg>1`, Opt with `NSRCG≠0`, and local
   spins with complex parameters. Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
@@ -416,6 +416,12 @@ tape contract; the physics follows C `projection.c` and `parameter.c`:
 - The neighbor tables (DH2 `[n2][Nsite][2]`, then DH4 `[n4][Nsite][4]`) are
   uploaded once at setup (`src/resident_dh.cuh`). A center contributes only as
   a holon or doublon, to counter `offset + x + (c/2 + 2*xm)*N` (C `MakeProjCnt`).
+- Real FSZ (#1009) uses the same tables and counters. To reconstruct the
+  pre-hop occupation, the sampler restores the source spin and clears the
+  destination spin independently. An on-site spin flip preserves charge.
+  The tenferro stream retains the tables and runs the existing counter
+  kernels. Site-dependent integer bin selection and ordered reductions
+  stay in CUDA, with no per-hop transfer or additional solver.
 - `opt_counts` adds the DH counters; projection derivatives are the counters.
 - A hop's DH log-weight change is the block-parallel sum over all
   (table, center) items of `P[after] - P[before]`, reduced in a fixed order and

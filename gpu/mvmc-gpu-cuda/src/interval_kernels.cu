@@ -764,7 +764,7 @@ __device__ __forceinline__ void interval_hop_impl(
     double dh_delta = 0.0;
     if (resident && dh != nullptr && (!exchange || paired)) {
       const ResidentOcc after{occ_w, nsite};
-      const ResidentOccBeforeHop before{occ_w, nsite, ri, rj, spin, paired};
+      const ResidentOccBeforeHop before{occ_w, nsite, from, to, paired};
       double part = resident_dh_delta(before, after, dh, n2dh, n4dh, nsite,
                                       nproj - 6 * n2dh - 10 * n4dh, params, tid, nt);
       for (int d = 16; d; d >>= 1) part += __shfl_down_sync(0xffffffff, part, d);

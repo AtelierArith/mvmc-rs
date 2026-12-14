@@ -369,3 +369,23 @@ fn spinjastrow_matches_cpu_with_supplied_tape() {
         assert_physcal_input(name, path);
     });
 }
+
+#[test]
+#[ignore = "requires CUDA; FSZ DH2+DH4 energy and Green rows against CPU C-order"]
+fn resident_physcal_fsz_dh_matches_cpu_c_order() {
+    for (name, fixed) in [("fsz-dh-phys-free", false), ("fsz-dh-phys-fixed", true)] {
+        crate::opt::fsz_tests::with_fsz_dh(name, fixed, |path| {
+            let model = Model::prepare_physcal(path, &OptConfig::default(), None).unwrap();
+            assert_eq!(model.spin_free, !fixed);
+            assert_eq!((model.n2, model.n4), (2, 1));
+            assert!(!model.data.green_one_terms.is_empty());
+            assert!(!model.data.green_two_terms.is_empty());
+            let dh = model.ng + model.nj;
+            let (dh2, dh4) = model.parameters[dh..model.nproj].split_at(6 * model.n2);
+            for weights in [dh2, dh4] {
+                assert!(weights.iter().any(|&x| x != 0.));
+            }
+            assert_physcal_input(name, path);
+        });
+    }
+}

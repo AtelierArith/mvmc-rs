@@ -351,16 +351,17 @@ __device__ int opt_resolve_rs(const int* op,const int* map,const int* e,int n,
   return 0;
 }
 
-// opt_delta for an FSZ operator: the Gutzwiller/Jastrow change of the moved
-// rs positions (C UpdateProjCnt_fsz). FSZ models have no DH or RBM factors.
+// opt_delta for an FSZ operator: the projection change of the moved
+// rs positions (C UpdateProjCnt_fsz). FSZ models have no RBM factors.
 __device__ double opt_delta_rs(const int* occ,const int* gutz,const int* jast,
-    const double* params,const int* op,int ns,int ng,int nj,int lane) {
+    const double* params,const int* op,int ns,int ng,int nj,int lane,
+    const int* dh,int n2,int n4) {
   const int moved[4]={op[0],op[1],op[3],op[4]};
   int sites[4],spins[4];
   for(int t=0;t<4;++t) {sites[t]=moved[t]%ns;spins[t]=moved[t]/ns;}
   const int change[4]={1,-1,op[6]==2?1:0,op[6]==2?-1:0};
   return opt_warp_sum(opt_delta_moves(occ,gutz,jast,params,sites,spins,change,ns,ng,nj,lane,
-      nullptr,0,0));
+      dh,n2,n4));
 }
 
 // One operator against a walker: opt_resolve for normal walkers, the rs form
@@ -431,7 +432,7 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
   int a,k,da,dk;
   int resolved=opt_resolve_any(op,map,e,ne,ns,fsz,a,k,da,dk,projected_path);
   if(resolved) {if(!lane) values[index]=resolved>0?1:0;return;}
-  double delta=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,lane)
+  double delta=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,lane,dh,n2dh,n4dh)
       :opt_delta(occ+w*n2,gutz,jast,params,op,ns,ng,nj,lane,dh,n2dh,n4dh,
       rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh),newip=0;
   for(int q=0;q<nq;++q) {
@@ -514,7 +515,7 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
         continue;
       }
       if(tid<32) {
-        double d=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid)
+        double d=fsz?opt_delta_rs(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid,dh,n2dh,n4dh)
             :opt_delta(occ+w*n2,gutz,jast,params,op,ns,ng,nj,tid,dh,n2dh,n4dh,
             rbm,rbmw,rbm?theta+(size_t)w*nh:nullptr,nh);
         if(!tid) s_delta=d;

@@ -311,7 +311,9 @@ Real FSZ inputs use mode 1, path 0 and at most one spin quadrature
 point. They allow Transfer (including local and intersite spin flips),
 CoulombIntra, CoulombInter and Hund. The shared C 1.5.0 checks exclude
 a positive guide epsilon, Twist, reweighting and OptTrans. Resident FSZ
-supports Gutzwiller and Jastrow projections.
+supports Gutzwiller, Jastrow, DH2 and DH4 projections. The one-hop and
+two-hop terms include the DH change of the final occupation. The
+candidate rebuild check still uses the bare Pfaffian ratio.
 
 FSZ stores each source and destination as a spin-orbital index. In the
 diagonal part of H², the occupation change therefore follows each
