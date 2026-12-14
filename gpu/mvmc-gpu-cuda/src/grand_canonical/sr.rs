@@ -1,4 +1,4 @@
-//! One resident dense GC step. Keep the measured derivative rows in
+//! Resident dense GC optimization. Keep the measured derivative rows in
 //! tenferro tensors through both contractions and the direct SR solve.
 use super::{
     invalid,
@@ -273,8 +273,11 @@ impl Dense {
 fn sr_plan(data: &ExpertModeData, sampling: GcSampling) -> std::result::Result<Plan, String> {
     mvmc_core::validation::validate_para_opt(data)?;
     let mp = &data.modpara;
-    if mp.nsrcg != 0 || mp.nsr_opt_itr_step != 1 || mp.nsr_opt_itr_smp != 1 {
-        return Err("GC SR requires a single dense step with one output record".into());
+    if mp.nsrcg != 0
+        || mp.nsr_opt_itr_step <= 0
+        || !(1..=mp.nsr_opt_itr_step).contains(&mp.nsr_opt_itr_smp)
+    {
+        return Err("GC SR requires dense steps and a valid NSROptItrSmp window".into());
     }
     Plan::sampling(data, sampling)
 }
@@ -287,33 +290,97 @@ pub fn run_gc_sr_step(
     initial: &Path,
     sampling: GcSampling,
 ) -> std::result::Result<GcSrStep, String> {
-    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(namelist, false)
+    let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(namelist, false)
         .map_err(|e| e.to_string())?;
+    if data.modpara.nsr_opt_itr_step != 1 {
+        return Err("run_gc_sr_step requires NSROptItrStep=1".into());
+    }
+    optimize(backend, data, initial, sampling, None)
+}
+
+/// Run direct SR on resident GC chains, writing C-format history and the
+/// NSROptItrSmp restart window. Returns the last step before window averaging.
+pub fn run_gc_opt(
+    device: usize,
+    data: ExpertModeData,
+    initial: &Path,
+    sampling: GcSampling,
+    output: &Path,
+) -> std::result::Result<GcSrStep, String> {
+    opt::with_runtime(device, |backend| {
+        optimize(backend, data, initial, sampling, Some(output))
+    })
+}
+
+fn optimize(
+    backend: &mut CudaEngine,
+    mut data: ExpertModeData,
+    initial: &Path,
+    sampling: GcSampling,
+    output: Option<&Path>,
+) -> std::result::Result<GcSrStep, String> {
     let plan = sr_plan(&data, sampling)?;
-    let (state, mut rng) = plan.initialize(&mut data, initial)?;
+    let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
     let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
-    let (mut sr, v) = with_kernel_exec(backend, "gc.sr.sample", |exec| {
-        let sr = Dense::new(exec, &data)?;
-        let values = plan.run_inner(
-            exec,
-            &data,
-            &state.slater_matrix.slater_elm,
-            replay,
-            Some(&sr),
-            |_, _, _| Ok(()),
-        )?;
-        Ok((sr, values))
+    let (mut sr, mut chain) = with_kernel_exec(backend, "gc.sr.init", |exec| {
+        Ok((Dense::new(exec, &data)?, plan.chain(exec, &data, replay)?))
     })
     .map_err(|e| e.to_string())?;
-    sr.products(backend).map_err(|e| e.to_string())?;
-    let parameters = with_raw_exec(backend, "gc.sr.solve", |exec| sr.solve(exec, &data))
-        .map_err(|e| e.to_string())?;
-    Ok(GcSrStep {
-        energy: Complex64::new(v[0], v[1]),
-        energy_second_moment: v[2],
-        number: [v[5], v[6]],
-        parameters,
-    })
+    let steps = data.modpara.nsr_opt_itr_step as usize;
+    let window = steps - data.modpara.nsr_opt_itr_smp as usize;
+    if let Some(path) = output {
+        std::fs::create_dir(path).map_err(|e| e.to_string())?;
+    }
+    for step in 0..steps {
+        let v = with_kernel_exec(backend, "gc.sr.sample", |exec| {
+            plan.run_inner(
+                exec,
+                &data,
+                &state.slater_matrix.slater_elm,
+                &mut chain,
+                step != 0,
+                Some(&sr),
+                |_, _, _| Ok(()),
+            )
+        })
+        .map_err(|e| format!("GC sample step {step}: {e}"))?;
+        sr.products(backend).map_err(|e| e.to_string())?;
+        let parameters = with_raw_exec(backend, "gc.sr.solve", |exec| sr.solve(exec, &data))
+            .map_err(|e| format!("GC SR step {step}: {e}"))?;
+        state.energy.wc = (data.modpara.nvmc_sample as f64).into();
+        state.energy.etot = Complex64::new(v[0], v[1]);
+        state.energy.etot2 = v[2].into();
+        state.energy.sztot = v[3].into();
+        state.energy.sztot2 = v[4].into();
+        state.gc.number = [v[5], v[6]];
+        // C writes history with pre-update parameters, and stores the
+        // post-update parameters with the same energy in the final window.
+        if output.is_some() {
+            mvmc_core::io::output_data(&data, &state, step, output, false)
+                .map_err(|e| e.to_string())?;
+        }
+        mvmc_core::unpack_parameters(&mut data, &parameters).map_err(|e| e.to_string())?;
+        if output.is_some() && step >= window {
+            mvmc_core::io::store_opt_data(&data, &mut state, step - window);
+        }
+        if step + 1 == steps {
+            if output.is_some() {
+                mvmc_core::io::output_opt_data(&data, &state, output).map_err(|e| e.to_string())?;
+            }
+            return Ok(GcSrStep {
+                energy: state.energy.etot,
+                energy_second_moment: v[2],
+                number: state.gc.number,
+                parameters,
+            });
+        }
+        if data.i_flg_orbital_general == 0 {
+            mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
+        } else {
+            mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
+        }
+    }
+    unreachable!("validated positive NSROptItrStep")
 }
 
 #[cfg(test)]
@@ -329,7 +396,7 @@ mod tests {
             mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&file, false).unwrap();
         sr_plan(&data, GcSampling::CReplay).unwrap();
         assert!(sr_plan(&data, GcSampling::Xorwow { walkers: 3 }).is_err());
-        data.modpara.nsr_opt_itr_step = 2;
+        data.modpara.nsr_opt_itr_step = 0;
         assert!(sr_plan(&data, GcSampling::CReplay).is_err());
         data.modpara.nsr_opt_itr_step = 1;
         data.modpara.nsrcg = 1;

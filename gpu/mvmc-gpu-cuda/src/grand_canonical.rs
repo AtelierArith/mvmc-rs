@@ -3,7 +3,7 @@
 mod physcal;
 pub use physcal::{run_gc_physcal, GcSampling};
 mod sr;
-pub use sr::{run_gc_sr_step, GcSrStep};
+pub use sr::{run_gc_opt, run_gc_sr_step, GcSrStep};
 
 mod endpoints;
 pub use endpoints::GeneralGcEndpoints;
