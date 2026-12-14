@@ -550,6 +550,21 @@ impl State {
             IntervalSampler::prepare_for_rebuild(backend, geom, &host, capacity, model.complex)?;
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
+        resident.repair = model.repair;
+        if model.repair.enabled || model.repair.logging {
+            resident.delayed_updates = false;
+            resident.history = Some(
+                with_raw_exec(backend, "mvmc.repair.allocate", |exec| {
+                    let history = exec.alloc_bytes(64 + 32 * geom.walkers * geom.nqp)?;
+                    // SAFETY: eight bin counters precede the per-walker history.
+                    unsafe {
+                        exec.zero_bytes(exec.ptr(&history)?, 64)?;
+                    }
+                    Ok(history)
+                })
+                .map_err(|e| e.to_string())?,
+            );
+        }
         resident.set_moves(backend, &model.localspins, model.exchange)?;
         resident.set_fsz(model.fsz, model.spin_free, model.flip)?;
         resident.weighted_moves = model.weighted_moves;
@@ -886,6 +901,11 @@ impl State {
                     if m.complex {
                         factor_args.extend(self.resident.backflow_args(exec)?);
                         factor_args.push(p(&s.occ)?);
+                    } else {
+                        factor_args.push(Arg::I(
+                            (m.data.modpara.lanczos_mode == 1 && m.data.modpara.vmc_calc_mode == 1)
+                                .into(),
+                        ));
                     }
                     exec.launch(
                         interval.function(if m.complex {
@@ -930,6 +950,13 @@ impl State {
             })
             .map_err(|e| e.to_string())?;
             if remaining == 0 {
+                if self.model.repair.enabled {
+                    with_raw_exec(backend, "mvmc.repair.initialize", |exec| {
+                        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                        self.rebuild_all(exec, &module)
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
                 return Ok(());
             }
         }

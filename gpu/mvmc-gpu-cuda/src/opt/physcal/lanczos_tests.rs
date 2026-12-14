@@ -40,6 +40,12 @@ fn amplitude(cpu: &Cpu, cfg: &[i32]) -> f64 {
     let ne = cfg.len() / 2;
     let (_, _, num) = arrays(cfg, ns, ne);
     let proj = mvmc_core::sampling::log_proj_val(&cpu.counts(&num), &cpu.data).exp();
+    proj * overlap(cpu, cfg)
+}
+
+fn overlap(cpu: &Cpu, cfg: &[i32]) -> f64 {
+    let ns = cpu.data.modpara.nsite as usize;
+    let ne = cfg.len() / 2;
     let sites: Vec<_> = cfg
         .iter()
         .enumerate()
@@ -62,8 +68,7 @@ fn amplitude(cpu: &Cpu, cfg: &[i32]) -> f64 {
             })
             .sum()
     }
-    proj * cpu
-        .data
+    cpu.data
         .qp_weights
         .as_ref()
         .unwrap()
@@ -105,8 +110,13 @@ fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
 #[ignore = "requires CUDA"]
 fn lanczos_hubbard_matches_full_endpoint_recomputation() {
     with_runtime(0, |backend| {
-        for sp in [false, true] {
+        for (sp, repair) in [(false, false), (true, false), (false, true), (true, true)] {
             let path = input(sp);
+            if repair {
+                let file = path.with_file_name("modpara.def");
+                let input = fs::read_to_string(&file).unwrap();
+                fs::write(file, input.replace("NExUpdatePath  0", "NExUpdatePath  1")).unwrap();
+            }
             let w = 8;
             let sampling = OptConfig {
                 walkers: Some(w),
@@ -118,13 +128,28 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             };
             let params = (!sp).then(|| path.with_file_name("zqp_opt.dat"));
             let model = Model::prepare_physcal(&path, &sampling, params.as_deref())?;
-            let cpu = Cpu::new(&model, &model.parameters);
+            assert_eq!(model.repair.enabled, repair);
+            let mut cpu = Cpu::new(&model, &model.parameters);
             let ops = Operators::prepare(&model)?;
             let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
             state.resident.delayed_updates = false;
             state.initialize(backend)?;
-            state.resident.advance_with_tape(backend, &tape(w, 12))?;
+            let initial = state.resident.snapshot(backend)?.ele;
+            let words = tape(w, 12);
+            let (expected_cfg, accepted, margin) = crate::opt::dh_tests::replay_with(
+                &mut cpu,
+                &state.model,
+                &initial,
+                &words,
+                w,
+                12,
+                |cpu, e| overlap(cpu, e),
+            );
+            assert!(margin > 1e-9);
+            state.resident.advance_with_tape(backend, &words)?;
             let cfg = state.resident.snapshot(backend)?.ele;
+            assert_eq!(cfg, expected_cfg, "sp={sp} repair={repair}");
+            assert_eq!(state.resident.accepted(backend)?, accepted);
             let mut m = Measurement::prepare(backend, ops, &state, false)?;
             // Force multiple tiles and a short final tile in the small C fixtures.
             m.lanczos.as_mut().unwrap().tile = 53;
