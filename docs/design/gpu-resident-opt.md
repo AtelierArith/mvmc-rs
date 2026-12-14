@@ -16,6 +16,60 @@ is `NVMCInterval * Nsite` proposals per walker; default warmup is
 overrides count proposals, not sweeps. `sampling.txt` records resolved lengths,
 seed, device, solver and cuRAND XORWOW. Output directories must be new.
 
+### Multiple samples per walker ([#741](https://github.com/AtelierArith/mvmc-rs/issues/741))
+
+For canonical Opt, `--samples-per-walker N` takes a positive integer and
+defaults to 1. Grand-canonical Opt has a separate schedule and rejects
+this option. For example, 1,600 walkers taking 30 samples each supply
+48,000 samples per SR step.
+
+```sh
+mvmc-cuda resident-opt opt/namelist.def optimized-48k \
+  --walkers 1600 --samples-per-walker 30 --steps 1 --seed 79
+```
+
+Warmup runs once before the first step. Each step holds the parameters
+fixed while repeating the interval and measurement N times. Each
+measurement window contributes one sample per walker in walker order.
+Rows from window 0 precede those from window 1, and so on. Both direct
+SR and SR-CG use all rows for one update. The next step continues from
+the current ensemble. With `--interval 0`, repeated measurements use
+the same configurations. The canonical `sampling.txt` records
+`samples_per_walker` and `samples_per_step` alongside `walkers`.
+
+#### 48,000 samples on an RTX 3060
+
+On witch, reuse the pp_L16_U4_NP setup from the memory check below
+with NVMCCalMode 0, NVMCSample 24000 and RndSeed 314159. The explicit
+walker count overrides NVMCSample. Build mvmc-cuda with the test
+profile and run in the prepared input directory with fresh outputs.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for steps in 1 2; do
+    mvmc-cuda resident-opt namelist.def "out-$steps" zqp_opt.dat \
+        --walkers 2000 --samples-per-walker 24 --steps "$steps"
+done
+```
+
+Both runs completed on one 12 GiB RTX 3060 and recorded
+`samples_per_step 48000` in sampling.txt. Each walker took 256 warmup
+proposals and 256 proposals between observations. The first energy
+before the update was −218.23704043179 in both runs to the digits
+shown. The two-step run reported −217.70773199641 for its second step.
+These short runs check capacity and output. They do not establish
+convergence or throughput on a 40 GB accelerator.
+
+The resident multi-window tests independently submit three single
+windows on the same seed. They check walker configurations, acceptance
+counts, the next 16 XORWOW words, all sampled rows and the SR residual.
+The direct solver still uses the shared tenferro SR contractions and
+their existing provider fallback. No window products are summed on the
+host. Real and complex tests observed zero transfers and one terminal
+synchronization in the optimization loop. Separate checks cover SR-CG
+and BackFlow with different weights in each window.
+
+
 Opt and PhysCal each accept up to 2,147,483,647 proposals **per walker**
 for each warmup or interval. The acceptance counter has this limit.
 An ordinary proposal uses five XORWOW words (20 bytes) per walker.
@@ -48,8 +102,11 @@ On failure the message gives the largest smaller walker count within
 this estimate. Treat that count as an upper bound. Allow room for model
 tables, observable buffers, solver workspace, driver overhead and other
 processes. Tape capacity is recalculated for each candidate because
-smaller ensembles can hold more complete hops. The walker count still
-sets the number of samples per SR step ([#741](https://github.com/AtelierArith/mvmc-rs/issues/741)).
+smaller ensembles can hold more complete hops. Increasing the number of
+samples per walker leaves the number of resident walker matrices unchanged.
+The derivative matrix D and local energy vector E grow with the total
+sample count S. With P real SR components they use 8 × S × (P + 1) bytes
+for real inputs and twice that for stacked complex rows.
 
 For [#972](https://github.com/AtelierArith/mvmc-rs/issues/972), use
 `benchmark/square_hubbard_a100` from commit `7b93c392` on gpu_test_misawa.
@@ -112,6 +169,7 @@ let result = run_gpu_para_opt_from_namelist("namelist.def", OptConfig {
     device: 0,
     nsteps: 20,
     walkers: Some(320),
+    samples_per_walker: 1,
     warmup: Some(128),
     interval: Some(128),
     seed: Some(79),
@@ -121,9 +179,10 @@ let result = run_gpu_para_opt_from_namelist("namelist.def", OptConfig {
 
 Warmup and interval are proposal counts **per walker**. Omitted counts use
 `NVMCSample`, `NVMCWarmUp * NVMCInterval * Nsite`, and `NVMCInterval * Nsite`.
-One configuration per walker contributes to each SR step. Returned energies
-are total energy averaged over walkers, before that step's parameter update;
-divide by `Nsite` to obtain energy per site. Parameters include the final SR
+The result reports `samples_per_step = walkers * samples_per_walker`.
+Each energy is the total energy averaged over the samples of that step
+before its parameter update. Divide by `Nsite` to obtain energy per site.
+Parameters include the final SR
 update and gauge normalization. The existing CPU/C-order runner remains a
 separate API with its original numerical authority.
 
@@ -453,15 +512,15 @@ algorithm, and the Rust CPU `mvmc_core::sr::cg::SampledSrOperator` ports it.
 The kernels are in `src/opt/cg.cu`:
 
 - `cg_moments` forms `<O>`, `<OO>_ii`, `<HO>` and `<H>`. One thread per
-  parameter sums the samples in order, then divides by `Wc` (one sample per
-  walker, `w=1`).
+  parameter sums the samples in order, then divides by `Wc`, the total
+  number of samples for that step (unit weights).
 - `cg_prepare` applies C's diagonal cut. The maximum is non-absolute and
   starts at `S_00`; a parameter is cut when `S_ii < max * DSROptRedCut`, and
   `OptFlag` also applies. It then forms `g = -(2 dt)(<HO> - <H><O>)` and sets
   `x = 0`, `d = r = g`, `delta = r.r`. The threshold is
   `DSROptCGTol^2 nSmat^2` and `max_iter` is `NSROptCGMaxIter` or `nSmat`.
 - Each iteration forms `q = S d` with `cg_ty` (`y = O^T d`, one block per
-  walker, plus `<O>.d`) and `cg_oy` (`z = y O / Wc - (<O>.d)<O> +
+  sample, plus `<O>.d`) and `cg_oy` (`z = y O / Wc - (<O>.d)<O> +
   DSROptStaDel S_ii d`). It then runs `cg_iterate` (`alpha`, `x`, `r`,
   `beta`, `delta = beta*delta`, `d`).
 - Every 20th iteration, `cg_alpha` runs instead, followed by `r = g - S x`

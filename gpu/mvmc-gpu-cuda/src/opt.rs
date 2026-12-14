@@ -24,6 +24,8 @@ mod localspin_tests;
 mod memory;
 mod model;
 #[cfg(test)]
+mod multi_tests;
+#[cfg(test)]
 mod opttrans_tests;
 pub mod physcal;
 #[cfg(test)]
@@ -157,10 +159,21 @@ pub struct OptConfig {
     pub device: usize,
     pub nsteps: usize,
     pub walkers: Option<usize>,
+    /// Measurements from each walker before one SR update (default one).
+    pub samples_per_walker: usize,
     pub warmup: Option<usize>,
     pub interval: Option<usize>,
     pub seed: Option<i64>,
     pub initial_def: InitialDef,
+}
+
+impl OptConfig {
+    fn sample_count(&self, walkers: usize) -> Result<usize, String> {
+        walkers
+            .checked_mul(self.samples_per_walker)
+            .filter(|&count| (1..=i32::MAX as usize).contains(&count))
+            .ok_or_else(|| "walkers × samples per walker must be in 1..=2147483647".into())
+    }
 }
 
 impl Default for OptConfig {
@@ -169,6 +182,7 @@ impl Default for OptConfig {
             device: 0,
             nsteps: 20,
             walkers: None,
+            samples_per_walker: 1,
             warmup: None,
             interval: None,
             seed: None,
@@ -190,6 +204,7 @@ pub struct OptResult {
     pub parameters_imag: Vec<f64>,
     pub seed: u64,
     pub walkers: usize,
+    pub samples_per_step: usize,
     /// SR-CG info of each step, the last `zqp_SRinfo.dat` column: the C 1.4.0
     /// return value of the first solve (`StochasticOptCG_Main`, or the
     /// DiagScale Main with `useDiagScale`): its iteration count, or
@@ -287,6 +302,10 @@ struct State {
     warmup: usize,
     interval: usize,
     steps: usize,
+    /// SR rows per lane, grouped by measurement then walker.
+    samples: usize,
+    /// First row of the current measurement. Zero during the solve.
+    sample_start: usize,
     tenferro_products: bool,
 }
 
@@ -469,12 +488,16 @@ impl State {
                 return Err(format!("resident GPU {name} ({n}) exceeds {}", i32::MAX));
             }
         }
+        let samples = config.sample_count(w)?;
         let n = 2 * model.ne;
         let lanes = model.lanes();
         let sr = model.sr_dimension();
         // Kernel indexing is i32 within a walker; allocations use checked usize.
         for (name, dims) in [
-            ("lanes × walkers × SR dimension", [lanes, w, sr]),
+            (
+                "lanes × samples × SR dimension",
+                [lanes, samples, sr.max(1)],
+            ),
             ("walkers × energy terms", [w, model.energies.len(), 1]),
             (
                 "QP planes × spin sites × spin sites with lanes",
@@ -523,7 +546,14 @@ impl State {
                 "GPU sampler shared memory ({shared} bytes) exceeds 49152 bytes"
             ));
         }
-        memory::preflight(backend, geom, &model, derivatives, warmup.max(interval))?;
+        memory::preflight(
+            backend,
+            geom,
+            &model,
+            derivatives,
+            warmup.max(interval),
+            config.samples_per_walker,
+        )?;
         let placeholder: Vec<i32> = (0..w * n).map(|a| (a % model.ne) as i32).collect();
         let slater = if model.backflow.is_empty() {
             vec![0.; model.nq * 4 * model.ns * model.ns * lanes]
@@ -637,9 +667,9 @@ impl State {
                 counts: alloc_i32(w * geom.nproj)?,
                 overlaps: exec.alloc_f64(w * lanes)?,
                 logs: exec.alloc_f64(w)?,
-                derivatives: product(sr_np, lanes * w)?,
+                derivatives: product(sr_np, lanes * samples)?,
                 values: exec.alloc_f64(w * model.energies.len())?,
-                local_energy: product(lanes * w, 1)?,
+                local_energy: product(lanes * samples, 1)?,
                 mean: exec.alloc_f64(sr_np + 1)?,
                 gram,
                 ho: product(sr_np, 1)?,
@@ -652,7 +682,7 @@ impl State {
                 reweight: if model.data.modpara.reweight == 1 {
                     Some(ReweightBuffers {
                         rebuild_all: upload(exec, &vec![1i32; w])?,
-                        weights: exec.alloc_f64(w)?,
+                        weights: exec.alloc_f64(samples)?,
                         total: exec.alloc_f64(1)?,
                     })
                 } else {
@@ -669,7 +699,7 @@ impl State {
                         Some(cg::CgBuffers::allocate(
                             exec,
                             np,
-                            w,
+                            samples,
                             config.nsteps,
                             limit,
                             fallback,
@@ -694,6 +724,8 @@ impl State {
             warmup,
             interval,
             steps: config.nsteps,
+            samples,
+            sample_start: 0,
             tenferro_products,
         })
     }
@@ -1211,9 +1243,26 @@ impl State {
         self.energy_fallback(exec, module, values, operators, terms)
     }
 
+    // The stack for each lane has samples rows. Each launch writes one
+    // contiguous walker batch, with a full-stack stride for imaginary rows.
+    fn sample_ptr(
+        &self,
+        exec: &RawExec<'_, '_>,
+        buffer: &DeviceBuffer,
+        width: usize,
+    ) -> tenferro_tensor::Result<Arg> {
+        Ok(Arg::P(tenferro_ext::raw_exec::at8(
+            exec.ptr(buffer)?,
+            self.sample_start * width,
+        )))
+    }
+
     fn sample_weight_args(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<[Arg; 2]> {
         match &self.buffers.reweight {
-            Some(r) => Ok([Arg::P(exec.ptr(&r.weights)?), Arg::P(exec.ptr(&r.total)?)]),
+            Some(r) => Ok([
+                self.sample_ptr(exec, &r.weights, 1)?,
+                Arg::P(exec.ptr(&r.total)?),
+            ]),
             None => Ok([Arg::P(0), Arg::P(0)]),
         }
     }
@@ -1243,7 +1292,7 @@ impl State {
                 128,
                 0,
                 &[
-                    p(&reweight.weights)?,
+                    self.sample_ptr(exec, &reweight.weights, 1)?,
                     p(&b.overlaps)?,
                     p(&sampler.pfinv_out)?,
                     p(&sampler.pfinv_pf)?,
@@ -1256,6 +1305,11 @@ impl State {
                     i(g.nqp),
                 ],
             )?;
+            // A single window may have zero weight. Validate the combined
+            // normalization only once every sample has been evaluated.
+            if self.sample_start + g.walkers < self.samples {
+                return Ok(());
+            }
             exec.launch(
                 module.function("opt_reweight_total")?,
                 (1, 1, 1),
@@ -1264,7 +1318,7 @@ impl State {
                 &[
                     p(&reweight.total)?,
                     p(&reweight.weights)?,
-                    i(g.walkers),
+                    i(self.samples),
                     p(&self.resident.error)?,
                 ],
             )
@@ -1291,7 +1345,7 @@ impl State {
                 256,
                 0,
                 &[
-                    p(&b.derivatives)?,
+                    self.sample_ptr(exec, &b.derivatives, m.sr_dimension())?,
                     p(&b.counts)?,
                     p(&b.lookup)?,
                     p(&b.columns)?,
@@ -1322,7 +1376,7 @@ impl State {
                     64,
                     0,
                     &[
-                        p(&b.derivatives)?,
+                        self.sample_ptr(exec, &b.derivatives, m.sr_dimension())?,
                         p(&s.occ)?,
                         p(&r.theta)?,
                         p(&r.tables)?,
@@ -1346,7 +1400,7 @@ impl State {
                 128,
                 0,
                 &[
-                    p(&b.local_energy)?,
+                    self.sample_ptr(exec, &b.local_energy, 1)?,
                     p(&b.values)?,
                     p(&b.energies)?,
                     i(terms),
@@ -1370,7 +1424,7 @@ impl State {
         let s = &self.resident.sampler;
         let w = s.geom.walkers;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-        // SAFETY: derivatives hold 2w x 2np FP64 values, every complex table
+        // SAFETY: derivatives hold 2*samples x 2np FP64 values, every complex table
         // two lanes; one stream orders the cofactors before this launch.
         unsafe {
             exec.launch(
@@ -1379,7 +1433,7 @@ impl State {
                 256,
                 0,
                 &[
-                    p(&b.derivatives)?,
+                    self.sample_ptr(exec, &b.derivatives, m.sr_dimension())?,
                     p(&b.counts)?,
                     p(&b.lookup)?,
                     p(&b.columns)?,
@@ -1412,6 +1466,7 @@ impl State {
                     Arg::I(i32::from(m.fsz)),
                     self.sample_weight_args(exec)?[0],
                     if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
+                    i(self.samples),
                 ],
             )?;
             let terms = m.energies.len() / 2;
@@ -1424,13 +1479,14 @@ impl State {
                 128,
                 0,
                 &[
-                    p(&b.local_energy)?,
+                    self.sample_ptr(exec, &b.local_energy, 1)?,
                     p(&b.values)?,
                     p(&b.energies)?,
                     i(terms),
                     i(w),
                     p(&self.resident.error)?,
                     self.sample_weight_args(exec)?[0],
+                    i(self.samples),
                 ],
             )?;
         }
@@ -1444,7 +1500,7 @@ impl State {
     ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let np = self.model.sr_dimension();
-        let w = self.resident.sampler.geom.walkers;
+        let w = self.samples;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let [weights, total] = self.sample_weight_args(exec)?;
         // SAFETY: the derivative, local energy and mean buffers match the kernel ABI.
@@ -1488,7 +1544,7 @@ impl State {
     fn direct_raw_products(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let np = self.model.sr_dimension();
-        let rows = self.model.lanes() * self.resident.sampler.geom.walkers;
+        let rows = self.model.lanes() * self.samples;
         sr_product(
             exec,
             SrProduct::gram(np, rows),
@@ -1511,7 +1567,7 @@ impl State {
     ) -> tenferro_tensor::Result<()> {
         let b = &mut self.buffers;
         let np = self.model.sr_dimension();
-        let rows = self.model.lanes() * self.resident.sampler.geom.walkers;
+        let rows = self.model.lanes() * self.samples;
         dot_general_f64_into(
             backend,
             &b.derivatives,
@@ -1538,7 +1594,7 @@ impl State {
     ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let np = self.model.sr_dimension();
-        let w = self.resident.sampler.geom.walkers;
+        let w = self.samples;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let mp = &self.model.data.modpara;
         let [_, total] = self.sample_weight_args(exec)?;
@@ -1727,6 +1783,22 @@ impl State {
         self.resident.enqueue_rebuild(exec, &interval)
     }
 
+    fn sample_step(
+        &mut self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        let walkers = self.resident.sampler.geom.walkers;
+        for start in (0..self.samples).step_by(walkers) {
+            self.resident.enqueue_random(exec, self.interval)?;
+            self.sample_start = start;
+            let observed = self.observe(exec, module);
+            self.sample_start = 0;
+            observed?;
+        }
+        Ok(())
+    }
+
     fn run<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
         if self.tenferro_products {
             return self
@@ -1739,8 +1811,7 @@ impl State {
             let module = crate::load_module(exec, SOURCE, KERNELS)?;
             self.resident.enqueue_random(exec, self.warmup)?;
             for step in 0..self.steps {
-                self.resident.enqueue_random(exec, self.interval)?;
-                self.observe(exec, &module)?;
+                self.sample_step(exec, &module)?;
                 self.update(exec, &module, step)?;
             }
             Ok(())
@@ -1762,8 +1833,7 @@ impl State {
                         if step == 0 {
                             self.resident.enqueue_random(exec, self.warmup)?;
                         }
-                        self.resident.enqueue_random(exec, self.interval)?;
-                        self.observe(exec, &module)?;
+                        self.sample_step(exec, &module)?;
                         self.direct_means(exec, &module)
                     })?;
                 }
@@ -1864,6 +1934,7 @@ impl State {
                 cg_no_active,
                 seed: self.model.seed,
                 walkers: self.resident.sampler.geom.walkers,
+                samples_per_step: self.samples,
             })
         })
         .map_err(|e| e.to_string())

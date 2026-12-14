@@ -78,7 +78,7 @@ impl CgBuffers {
     pub fn allocate(
         exec: &RawExec<'_, '_>,
         np: usize,
-        walkers: usize,
+        samples: usize,
         steps: usize,
         limit: usize,
         fallback: bool,
@@ -89,7 +89,7 @@ impl CgBuffers {
             active: alloc_i32(np)?,
             st: exec.alloc_f64(8)?,
             ist: alloc_i32(8)?,
-            y: exec.alloc_f64(walkers)?,
+            y: exec.alloc_f64(samples)?,
             oodiag: exec.alloc_f64(np)?,
             trace: exec.alloc_f64((limit + 1) * (1 + usize::from(fallback)))?,
             iterations: alloc_i32(steps)?,
@@ -117,7 +117,7 @@ impl State {
         let m = &self.model;
         let mp = &m.data.modpara;
         let np = m.np;
-        let w = self.resident.sampler.geom.walkers;
+        let w = self.samples;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let vec = exec.ptr(&cg.vec)?;
         let at = |k: usize| Arg::P(at8(vec, k * np));
@@ -127,7 +127,7 @@ impl State {
         let factor = Arg::D(1.0 + mp.dsr_opt_sta_del);
         let diag = mp.use_diag_scale;
         // SAFETY: every buffer was allocated with the extents used below (np,
-        // np+1 for mean, 6*np for vec, walkers*np for derivatives, (limit+1) per solve for
+        // np+1 for mean, 6*np for vec, samples*np for derivatives, (limit+1) per solve for
         // trace, steps for iterations, fallback and history).
         unsafe {
             exec.launch(

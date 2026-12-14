@@ -87,7 +87,7 @@ extern "C" __global__ void opt_overlaps_c(rcx* overlaps, const rcx* pf, const rc
 }
 
 // Stacked SR derivatives D (see the header): row w holds Re O, row
-// batch + w holds Im O, columns 2p (d/dRe p) and 2p+1 (d/dIm p).
+// samples + w holds Im O, columns 2p (d/dRe p) and 2p+1 (d/dIm p).
 // Projection: O = count (real) in column 2p and 0 in column 2p+1 (C vmccal.c).
 // Slater: C SlaterElmDiff_fcmp O_k = sum_q W_q sum_{(i,j)} coeff Pf_q dPf/Pf / ip,
 // with the cofactor Pf_q invM[j][i] (an invalid plane stores its exact minor),
@@ -97,7 +97,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
     const int* cfg, const int* occ, int fsz, const double* sample_weights,
-    const rcx* opt_trans_fix) {
+    const rcx* opt_trans_fix, int samples) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
@@ -105,7 +105,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
   if (sample_weights && sample_weights[w] == 0.0) return;
   const size_t width = 2 * (size_t)np;
   double* re = D + (size_t)w * width + 2 * p;
-  double* im = D + ((size_t)batch + w) * width + 2 * p;
+  double* im = D + ((size_t)samples + w) * width + 2 * p;
   if (p < nproj) {
     if (!lane) {
       re[0] = counts[w * nproj + p];
@@ -322,16 +322,16 @@ extern "C" __global__ void opt_cofactors_c(rcx* inv, const int* valid, const int
 }
 
 // Complex local energy e = sum_t coefficient_t value_t (C calham.c), stored
-// as the SR vector E = [Re e; -Im e] of length 2*batch.
+// as the SR vector E = [Re e; -Im e] of length 2*samples.
 extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
-    const rcx* coefficients, int terms, int batch, int* error, const double* sample_weights) {
+    const rcx* coefficients, int terms, int batch, int* error, const double* sample_weights, int samples) {
   int w = blockIdx.x * blockDim.x + threadIdx.x;
   if (w >= batch || *error || (sample_weights && sample_weights[w] == 0.0)) return;
   rcx e = rc(0.0, 0.0);
   for (int t = 0; t < terms; ++t)
     e = rc_add(e, rc_mul(coefficients[t], values[(size_t)w * terms + t]));
   energies[w] = e.re;
-  energies[batch + w] = -e.im;
+  energies[samples + w] = -e.im;
   if (!rc_finite(e)) atomicCAS(error, 0, RESIDENT_ENERGY);
 }
 
