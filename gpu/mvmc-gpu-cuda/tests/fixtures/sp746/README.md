@@ -96,7 +96,7 @@ device 0, NVRTC with FMA contraction disabled, test profile. Variance
 is the window mean of squared energies minus the squared window mean.
 The reported ratio divides the maximum variance by the median across
 150 windows. Each run measures 48,000 samples. These are focused
-regression checks. The full 30-run A100 comparison against C in #746
+regression checks. The separate A100 comparison against C in #746
 still needs separate verification.
 
 | Input and seed | Max / median before | Max / median after | Target window | Mean energy before | Mean energy after |
@@ -116,3 +116,6 @@ PhysCal code took 117.46 s (409 samples/s) and the updated executable
 took 132.07 s (363 samples/s). The accelerator was shared with other
 checks, and the compilation cache state varied. These single runs cannot
 isolate the cost of refactoring or establish a throughput improvement.
+
+The [full L8 validation on two RTX 3060 devices](../../../../../benchmark/gpu_physcal_746/README.md)
+covers all 30 SP runs and 30 NP controls with the original round-three inputs.
