@@ -1,4 +1,4 @@
-//! Bounded canonical Power-Lanczos driver for the balanced two- to ten-site sectors.
+//! Bounded canonical Power-Lanczos driver for the balanced two- to sixteen-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
 use std::path::Path;
@@ -11,7 +11,7 @@ use tenferro_gpu::cuda::CudaEngine;
 // Keep the device scratch arrays and the host allocation limit in sync.
 macro_rules! max_sites {
     () => {
-        10
+        16
     };
 }
 const MAX_SITES: i64 = max_sites!();
@@ -85,6 +85,8 @@ pub struct CanonicalLanczos {
     spin: bool,
     keys: usize,
     rows_offset: usize,
+    index_offset: usize,
+    stride: i32,
     samples: usize,
     blocks: usize,
     warm: i32,
@@ -174,14 +176,30 @@ impl CanonicalLanczos {
             || m.nmp_trans == 0
             || !data.opt_trans.is_empty()
         {
-            return Err("requires 2..10 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
+            return Err("requires 2..16 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
         let ns = m.nsite as usize;
         let ne = m.nelec as usize;
-        let keys = 1usize << (2 * ns);
-        let mask = (1usize << ns) - 1;
-        let balanced = |key: usize| {
-            (key & mask).count_ones() as usize == ne && (key >> ns).count_ones() as usize == ne
+        // Rank one spin mask, then form the Cartesian product in increasing
+        // Fock-word order. No full 4^ns lookup table is needed.
+        let masks: Vec<_> = (0..1usize << ns)
+            .filter(|m| m.count_ones() as usize == ne)
+            .collect();
+        let stride = masks.len();
+        // Same maximum power-table allocation as the former ten-site table.
+        if stride > 1024 {
+            return Err("stabilized sector exceeds 1024 configurations per spin".into());
+        }
+        let keys = stride * stride;
+        let mut rank = vec![usize::MAX; 1 << ns];
+        for (i, &bits) in masks.iter().enumerate() {
+            rank[bits] = i;
+        }
+        let word = |key: usize| masks[key % stride] | (masks[key / stride] << ns);
+        let index = |bits: usize| {
+            let up = rank[bits & ((1 << ns) - 1)];
+            let down = *rank.get(bits >> ns)?;
+            (up < stride && down < stride).then(|| up + stride * down)
         };
         if m.nsplit_size != 1 || m.rnd_seed < 0 {
             return Err("requires NSplitSize=1 and fixed seed".into());
@@ -230,9 +248,10 @@ impl CanonicalLanczos {
         let mut packed = vec![0.; 2 * keys];
         let mut counts = vec![0; projection.n_proj];
         let mut num = vec![0; 2 * ns];
-        for key in (0..keys).filter(|&k| balanced(k)) {
+        for key in 0..keys {
+            let bits = word(key);
             for (j, x) in num.iter_mut().enumerate() {
-                *x = ((key >> j) & 1) as i64;
+                *x = ((bits >> j) & 1) as i64;
             }
             mvmc_core::sampling::make_proj_cnt(&mut counts, &num, &data);
             packed[2 * key] = mvmc_core::sampling::log_proj_val(&counts, &data);
@@ -276,22 +295,23 @@ impl CanonicalLanczos {
             packed.resize(start + keys + 1, 0.);
             let mut terms = 0usize;
             for key in 0usize..keys {
-                if balanced(key) {
-                    let sites: Vec<_> = (0..2 * ns).filter(|i| key & (1 << i) != 0).collect();
-                    let mut invalid = false;
-                    terms += mvmc_core::lanczos::visit_canonical_row(
-                        &data,
-                        &sites,
-                        prime,
-                        |other, z| {
-                            let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
-                            invalid |= target >= keys || !balanced(target);
-                            packed.extend([target as f64, z.re, z.im]);
-                        },
+                let bits = word(key);
+                let sites: Vec<_> = (0..2 * ns).filter(|i| bits & (1 << i) != 0).collect();
+                let mut invalid = false;
+                terms +=
+                    mvmc_core::lanczos::visit_canonical_row(&data, &sites, prime, |other, z| {
+                        let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
+                        if let Some(row) = index(target) {
+                            packed.extend([row as f64, z.re, z.im]);
+                        } else {
+                            invalid = true;
+                        }
+                    });
+                if invalid || terms > (i32::MAX / 3) as usize {
+                    return Err(
+                        "operator row exceeds the balanced canonical sector or device index range"
+                            .into(),
                     );
-                    if invalid || terms > (i32::MAX / 3) as usize {
-                        return Err("operator row exceeds the balanced canonical sector or device index range".into());
-                    }
                 }
                 packed[start + key + 1] = terms as f64;
             }
@@ -299,6 +319,13 @@ impl CanonicalLanczos {
                 return Err("independent row term count exceeds exact double range".into());
             }
         }
+        // Keep the rank and inverse maps in the single resident upload.
+        let index_offset = packed.len();
+        packed.extend(
+            rank.into_iter()
+                .map(|i| if i < stride { i as f64 } else { -1. }),
+        );
+        packed.extend(masks.into_iter().map(|m| m as f64));
         if !packed.iter().all(|x| x.is_finite()) {
             return Err("nonfinite canonical input".into());
         }
@@ -308,6 +335,8 @@ impl CanonicalLanczos {
             spin,
             keys,
             rows_offset,
+            index_offset,
+            stride: stride as i32,
             samples,
             blocks,
             warm,
@@ -351,7 +380,7 @@ impl CanonicalLanczos {
             None => self.bins.single()?,
         };
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
-        let (powers, trace, output, coeff, series) =
+        let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, SOURCE, KERNELS)?;
                 let model = exec.alloc_f64(self.packed.len())?;
@@ -364,7 +393,7 @@ impl CanonicalLanczos {
                 let output = exec.alloc_f64(FINAL_LEN)?;
                 let blocks = exec.alloc_f64(2 * matrices.len())?;
                 let coeff = exec.alloc_f64(2 * self.d)?;
-                // SAFETY: one warp per occupation key, then strided loops over keys.
+                // SAFETY: one warp per occupation key, then one thread per sparse row.
                 // All keys have four (complex phase, log magnitude) triples.
                 // Only the balanced keys participate. The block output holds
                 // 4..16 sets of three complex d by d matrices and 4 pilot scales.
@@ -380,25 +409,30 @@ impl CanonicalLanczos {
                             Arg::P(exec.ptr(&model)?),
                             Arg::I(self.nq),
                             Arg::I(self.ns),
-                            Arg::I(self.ne),
+                            Arg::I(self.stride),
+                            Arg::P(
+                                exec.ptr(&model)? + 8 * (self.index_offset + (1 << self.ns)) as u64,
+                            ),
                             Arg::P(exec.ptr(&powers)?),
                         ],
                     )?;
-                    exec.launch(
-                        module.function("stabilized_powers")?,
-                        (1, 1, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(exec.ptr(&model)?),
-                            Arg::I(self.nq),
-                            Arg::I(self.ns),
-                            Arg::I(self.ne),
-                            Arg::I(self.independent.into()),
-                            Arg::I(self.d as i32),
-                            Arg::P(exec.ptr(&powers)?),
-                        ],
-                    )?;
+                    for level in 0..self.d {
+                        exec.launch(
+                            module.function("stabilized_powers")?,
+                            (self.keys.div_ceil(256) as u32, 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(exec.ptr(&model)?),
+                                Arg::I(self.nq),
+                                Arg::I(self.ns),
+                                Arg::I(self.keys as i32),
+                                Arg::I(self.independent.into()),
+                                Arg::I(level as i32),
+                                Arg::P(exec.ptr(&powers)?),
+                            ],
+                        )?;
+                    }
                     exec.launch(
                         module.function("measure_stabilized")?,
                         (1, 1, 1),
@@ -414,6 +448,8 @@ impl CanonicalLanczos {
                             Arg::I(self.ns),
                             Arg::I(self.ne),
                             Arg::I(self.spin.into()),
+                            Arg::I(self.stride),
+                            Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
                             Arg::L(seed as i64),
                             Arg::P(exec.ptr(&powers)?),
                             Arg::P(
@@ -434,7 +470,7 @@ impl CanonicalLanczos {
                     )?;
                     exec.download(&mut matrices, exec.ptr(&blocks)?)?;
                 }
-                Ok((powers, trace, output, coeff, series))
+                Ok((powers, trace, output, coeff, series, model))
             })
             .map_err(|e| e.to_string())?;
         let fit = StabilizedFit::from_blocks(self.d, &matrices)?;
@@ -461,6 +497,8 @@ impl CanonicalLanczos {
                         Arg::I(self.ns),
                         Arg::I(self.ne),
                         Arg::I(self.spin.into()),
+                        Arg::I(self.stride),
+                        Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
                         Arg::L(seed as i64),
                         Arg::P(exec.ptr(&powers)?),
                         Arg::P(

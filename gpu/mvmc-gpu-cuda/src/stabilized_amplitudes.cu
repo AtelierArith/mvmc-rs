@@ -1,21 +1,17 @@
 // The host validates 2 <= ns <= canonical_side / 2. Each warp handles a single Fock key.
-__device__ bool canonical_key(int key, int ns, int ne) {
-  return __popc(key & ((1 << ns)-1)) == ne && __popc(key >> ns) == ne;
-}
-
 extern "C" __global__ void stabilized_base(
-    const double* model, int nq, int ns, int ne, KrylovValue* table) {
+    const double* model, int nq, int ns, int stride, const double* masks, KrylovValue* table) {
   const int key = blockIdx.x;
   if (threadIdx.x < 4) table[4*key + threadIdx.x] = {rc(0, 0), log(0.)};
   __syncthreads();
-  if (!canonical_key(key, ns, ne)) return;
-  const int tid = threadIdx.x, side = 2*ns, keys = 1 << side;
+  const unsigned bits = unsigned(masks[key % stride]) | (unsigned(masks[key / stride]) << ns);
+  const int tid = threadIdx.x, side = 2*ns, keys = stride * stride;
   int sites[canonical_side], n = 0;
-  for (int s = 0; s < side; ++s) if (key & (1 << s)) sites[n++] = s;
+  for (int s = 0; s < side; ++s) if (bits & (1u << s)) sites[n++] = s;
   __shared__ rcx A[canonical_side*canonical_side], tau[canonical_side], u[canonical_side];
   KrylovSum sum = {};
   for (int q = 0; q < nq; ++q) {
-    const rcx* plane = reinterpret_cast<const rcx*>(model + 2*keys) + q * (side*side+1);
+    const rcx* plane = reinterpret_cast<const rcx*>(model + 2*keys) + (size_t)q * (side*side+1);
     for (int k = tid; k < n*n; k += blockDim.x) {
       // Reversal contributes (-1)^ne, the orientation factor used by
       // CPU Amplitude::pfaffian for the negated occupied block.
@@ -47,25 +43,20 @@ __device__ KrylovValue stabilized_row(const double* rows, int keys, int key,
   return sum.value();
 }
 
+// One launch per level on the tenferro stream supplies the grid-wide
+// dependency between successive powers. Rows within a level are independent.
 extern "C" __global__ void stabilized_powers(
-    const double* model, int nq, int ns, int ne, int independent, int d, KrylovValue* table) {
-  const int keys = 1 << (2*ns);
-  const double* rows = model + 2*keys + 2*(4*ns*ns+1)*nq;
-  if (independent) {
+    const double* model, int nq, int ns, int keys, int independent, int level, KrylovValue* table) {
+  const int key = blockIdx.x * blockDim.x + threadIdx.x;
+  if (key >= keys) return;
+  const double* rows = model + 2*keys + 2ULL*(4*ns*ns+1)*nq;
+  if (!independent) {
+    table[4*key+level+1] = stabilized_row(rows, keys, key, table, level, model[2*key+1]);
+  } else if (level == 0) {
     const double* prime = rows + keys + 1 + 3*int(rows[keys]);
-    for (int key = threadIdx.x; key < keys; key += blockDim.x)
-      if (canonical_key(key, ns, ne))
-        table[4*key+1] = stabilized_row(prime, keys, key, table, 0, 0.);
-    __syncthreads();
-    for (int key = threadIdx.x; key < keys; key += blockDim.x)
-      if (canonical_key(key, ns, ne)) for (int k = 0; k < 2; ++k)
-        table[4*key+2+k] = stabilized_row(rows, keys, key, table, k, 0.);
-    return;
-  }
-  for (int k = 0; k < d; ++k) {
-    for (int key = threadIdx.x; key < keys; key += blockDim.x)
-      if (canonical_key(key, ns, ne))
-        table[4*key+k+1] = stabilized_row(rows, keys, key, table, k, model[2*key+1]);
-    __syncthreads();
+    table[4*key+1] = stabilized_row(prime, keys, key, table, 0, 0.);
+  } else {
+    for (int k = 0; k < 2; ++k)
+      table[4*key+2+k] = stabilized_row(rows, keys, key, table, k, 0.);
   }
 }

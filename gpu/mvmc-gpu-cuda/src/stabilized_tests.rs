@@ -338,8 +338,13 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
 #[test]
 fn stabilized_rejects_oversized_tables_before_setup() {
     let mut data = load(&cases()[0]);
-    data.modpara.nsite = 11;
-    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..10 sites")));
+    data.modpara.nsite = 14;
+    data.modpara.nelec = 7;
+    assert!(
+        matches!(CanonicalLanczos::prepare(data.clone()), Err(e) if e.contains("1024 configurations"))
+    );
+    data.modpara.nsite = 17;
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..16 sites")));
 }
 
 #[test]
@@ -374,6 +379,14 @@ fn stabilized_moments_match_c() {
                 // Scale out the on-site exponent for the base Pfaffian.
                 // H can connect states with different projections, so
                 // scale each later vector by its largest C component.
+                let mut expanded = vec![f64::NAN; 256 * 12];
+                let mut rows = diag.powers.as_chunks::<12>().0.iter();
+                for (key, row) in expanded.as_chunks_mut::<12>().0.iter_mut().enumerate() {
+                    if (key & 15).count_ones() == 2 && (key >> 4).count_ones() == 2 {
+                        *row = *rows.next().unwrap();
+                    }
+                }
+                assert!(rows.next().is_none());
                 let scaled = |table: &[f64]| {
                     table
                         .as_chunks::<12>()
@@ -396,7 +409,7 @@ fn stabilized_moments_match_c() {
                 };
                 check_numeric(
                     &format!("{} power {k}", case.name),
-                    &scaled(&diag.powers),
+                    &scaled(&expanded),
                     &scaled(&case.expected_powers),
                 );
             }
@@ -697,7 +710,8 @@ fn stabilized_orbital_scales_preserve_c_report_and_streams() {
         if scale == "-mixed" {
             // Only (0,0) is unscaled. Up/down electrons at sites 2 and 3
             // have a nonzero degree-two product below the subnormal range.
-            let log = diag.powers[204 * 12 + 2];
+            // Word 204 is the largest balanced key (last compact row).
+            let log = diag.powers.as_chunks::<12>().0.last().unwrap()[2];
             assert!(log.is_finite() && log < f64::from_bits(1).ln(), "{log}");
             let expected = std::fs::read_to_string(root.join("orbitals-mixed.state"))
                 .unwrap()
@@ -733,17 +747,36 @@ fn stabilized_rejects_invalid_output_ranges() {
 }
 
 #[test]
-#[ignore = "CUDA, ten-site C reports and both sampling streams"]
-fn stabilized_ten_site_matches_c() {
+#[ignore = "CUDA, compact balanced C reports and both sampling streams"]
+fn stabilized_compact_sectors_match_c() {
     use std::{fs, path::Path};
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let input = fixtures.join("native_c_physcal_181/hubbard_chain_lanczos1");
+    let ten = fixtures.join("native_c_physcal_181/hubbard_chain_lanczos1");
+    let root = fixtures.join("stabilized_809");
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    for (name, electrons) in [("ten", 10), ("ten-high", 18)] {
+    for (name, electrons, input, restart) in [
+        ("ten", 10, ten.join("inputs"), ten.join("zqp_opt.dat")),
+        ("ten-high", 18, ten.join("inputs"), ten.join("zqp_opt.dat")),
+        (
+            "twelve",
+            12,
+            fixtures.join("stdface/kagome_hubbard/expected"),
+            root.join("twelve.def"),
+        ),
+        (
+            "sixteen",
+            4,
+            fixtures.join("../../benchmark/hubbard_chain/inputs/hubbard_chain_L16"),
+            root.join("sixteen.def"),
+        ),
+    ] {
         let dir = std::env::temp_dir().join(format!("cuda-sector-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        for entry in fs::read_dir(input.join("inputs")).unwrap() {
+        for entry in fs::read_dir(input).unwrap() {
             let from = entry.unwrap();
+            if !from.path().is_file() {
+                continue;
+            }
             fs::copy(from.path(), dir.join(from.file_name())).unwrap();
         }
         let list = dir.join("namelist.def");
@@ -761,14 +794,31 @@ fn stabilized_ten_site_matches_c() {
         let params = dir.join("modpara.def");
         let controls = fs::read_to_string(&params)
             .unwrap()
-            .replace("NVMCSample     1000", "NVMCSample 256")
-            .replace("Ncond          10", &format!("Ncond {electrons}"));
+            .lines()
+            .map(|line| {
+                let key = line.split_whitespace().next().unwrap_or("");
+                match key {
+                    "Ncond" => format!("Ncond {electrons}"),
+                    "NVMCSample" => "NVMCSample 256".into(),
+                    "NVMCCalMode" | "NLanczosMode" => format!("{key} 1"),
+                    "NSPGaussLeg" | "NMPTrans" | "NSROptItrStep" | "NSROptItrSmp"
+                        if !name.starts_with("ten") =>
+                    {
+                        format!("{key} 1")
+                    }
+                    _ => line.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         fs::write(
             params,
             controls + "\nNLanczosStep 1\nNLanczosEstimatorMode 1\n",
         )
         .unwrap();
-        let model = CanonicalLanczos::from_namelist(list, input.join("zqp_opt.dat")).unwrap();
+        let setup = std::time::Instant::now();
+        let model = CanonicalLanczos::from_namelist(list, restart).unwrap();
+        eprintln!("{name} host setup {:?}", setup.elapsed());
         fs::remove_dir_all(dir).unwrap();
         let start = std::time::Instant::now();
         let before = raw_exec_counters();
@@ -783,7 +833,6 @@ fn stabilized_ten_site_matches_c() {
             ),
             (2, 2, 4)
         );
-        let root = fixtures.join("stabilized_809");
         let expected = fs::read_to_string(root.join(format!("{name}.state")))
             .unwrap()
             .split_whitespace()
@@ -793,6 +842,22 @@ fn stabilized_ten_site_matches_c() {
         for _ in 0..2 {
             let mut diag = Diagnostics::default();
             model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            let stride = match electrons {
+                10 => 252,
+                18 => 10,
+                12 => 924,
+                4 => 120,
+                _ => unreachable!(),
+            };
+            assert_eq!(diag.powers.len(), 12 * stride * stride);
+            if name == "sixteen" {
+                assert!(diag
+                    .trace
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .any(|r| r[0] >= 1 << 31));
+            }
             if electrons == 18 {
                 check_high_filling_moments(&report, &diag);
             }
@@ -863,7 +928,7 @@ fn check_high_filling_moments(report: &CanonicalReport, diag: &Diagnostics) {
     assert_eq!(endpoint[0] as usize, key);
     check_numeric(
         "odd spin population orientation",
-        &diag.powers[12 * key..12 * key + 9],
+        &diag.powers[..9],
         &endpoint[1..],
     );
     check_numeric("pilot", &diag.scales, &read("scales"));
