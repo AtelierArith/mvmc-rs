@@ -336,15 +336,40 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
 }
 
 #[test]
-fn stabilized_rejects_oversized_tables_before_setup() {
+fn stabilized_rejects_oversized_lattices_before_setup() {
     let mut data = load(&cases()[0]);
-    data.modpara.nsite = 14;
-    data.modpara.nelec = 7;
-    assert!(
-        matches!(CanonicalLanczos::prepare(data.clone()), Err(e) if e.contains("1024 configurations"))
-    );
     data.modpara.nsite = 17;
     assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..16 sites")));
+}
+
+fn mobile16() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stabilized_809/mobile16")
+}
+
+fn half_filled_input() -> mvmc_core::ExpertModeData {
+    let root = mobile16();
+    mvmc_core::ExpertInput::parse_namelist(root.join("namelist.def"))
+        .unwrap()
+        .prepare_phys_cal(
+            Some(&root.join("initial.def")),
+            None,
+            &mvmc_core::SingleProcessReducer,
+        )
+        .unwrap()
+        .data
+}
+
+#[test]
+fn stabilized_streamed_uses_one_row_per_sample_and_rejects_independent_operators() {
+    let mut data = half_filled_input();
+    assert_eq!((data.modpara.nsite, data.modpara.nelec), (16, 8));
+    let model = CanonicalLanczos::prepare(data.clone()).unwrap();
+    assert!(model.streamed);
+    assert_eq!(model.keys, data.modpara.nvmc_sample as usize);
+    data.coulomb_intra_terms.clear();
+    data.ls_transfer_terms = data.transfer_terms.clone();
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("1024 configurations")));
 }
 
 #[test]
@@ -893,19 +918,9 @@ fn stabilized_compact_sectors_match_c() {
         let oracle = fs::read_to_string(root.join(format!("{name}.dat"))).unwrap();
         let actual = report.format_report();
         assert!(actual.lines().take(2).eq(oracle.lines().take(2)));
-        let fields = |s: &str| {
-            s.lines()
-                .last()
-                .unwrap()
-                .split_whitespace()
-                .map(|x| x.parse::<f64>().unwrap())
-                .collect::<Vec<_>>()
-        };
-        let want = fields(&oracle);
-        assert_eq!(want.len(), 11);
+        let want = report_fields(&oracle);
         assert_eq!(report.fit.rank, want[8] as usize);
-        let got = fields(&actual);
-        assert_eq!(got.len(), 11);
+        let got = report_fields(&actual);
         if matches!(name, "spin16" | "ten-high") {
             // See MOMENTS.md for the measured perturbations of S, H and H².
             // The second moment is on the scale of E² before subtraction.
@@ -973,4 +988,150 @@ fn check_compact_moments(
         .collect::<Vec<_>>();
     assert!(rows.next().is_none());
     check_numeric("moments", &packed_moments(diag, d), &expected);
+}
+
+fn streamed_replay(
+    engine: &mut CudaEngine,
+    model: &CanonicalLanczos,
+    d: usize,
+    trace: &[u64],
+    name: &str,
+) -> (CanonicalReport, Diagnostics) {
+    assert!(model.streamed);
+    let before = raw_exec_counters();
+    let start = std::time::Instant::now();
+    let report = model.run(engine).unwrap();
+    let traffic = raw_exec_counters() - before;
+    eprintln!("streamed {name} {:?} {traffic:?}", start.elapsed());
+    // Only block S/K/H² entries and the final report leave the GPU.
+    assert_eq!(
+        (
+            traffic.upload_calls,
+            traffic.download_calls,
+            traffic.synchronizations
+        ),
+        (2, 2, 4)
+    );
+    assert_eq!(
+        traffic.download_bytes,
+        (16 * 3 * d * d * report.blocks + 37 * 8) as u64
+    );
+    assert_eq!(model.keys, report.samples);
+    let mut diag = Diagnostics::default();
+    let replay = model.execute(engine, None, Some(&mut diag)).unwrap();
+    assert_eq!(diag.powers.len(), 12 * report.samples);
+    assert_eq!(trace.len(), 6 * report.samples);
+    assert_eq!(diag.trace.len(), trace.len());
+    for (i, (got, want)) in diag
+        .trace
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(trace.as_chunks::<3>().0)
+        .enumerate()
+    {
+        assert_eq!(got, want, "{name} sample {i}: occupation, state, draws");
+    }
+    check_numeric(
+        "repeat",
+        &report_fields(&replay.format_report()),
+        &report_fields(&report.format_report()),
+    );
+    (report, diag)
+}
+
+fn report_fields(text: &str) -> Vec<f64> {
+    let fields = text
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(fields.len(), 11);
+    fields
+}
+
+#[test]
+#[ignore = "requires CUDA; forced streaming of the C complex hopping case"]
+fn stabilized_streamed_complex_matches_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let [_, case, ..] = cases();
+    assert_eq!(case.name, "complex1");
+    let model = CanonicalLanczos::prepare_with_limit(load(&case), 0).unwrap();
+    let (report, diag) = streamed_replay(&mut engine, &model, case.d, &case.trace, case.name);
+    // A near-zero Pfaffian can have an arbitrary phase. Compare complex
+    // amplitudes on the C pilot scales as used in the moment products.
+    let scaled = |row: &[f64]| {
+        row.as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&case.scales)
+            .flat_map(|(z, scale)| {
+                let abs = (z[2] + scale).exp();
+                [z[0] * abs, z[1] * abs]
+            })
+            .collect::<Vec<_>>()
+    };
+    let actual = diag
+        .powers
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .flat_map(|row| scaled(row))
+        .collect::<Vec<_>>();
+    let expected = case
+        .trace
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .take(report.samples)
+        .flat_map(|row| {
+            let start = row[0] as usize * 12;
+            scaled(&case.expected_powers[start..start + 12])
+        })
+        .collect::<Vec<_>>();
+    check_numeric("sample powers", &actual, &expected);
+    case.check_fit(&report, &diag);
+}
+
+#[test]
+#[ignore = "requires CUDA; streamed 16-site half-filled C chains"]
+fn stabilized_streamed_half_filling_matches_c() {
+    use std::fs;
+    let root = mobile16();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for order in [1, 2] {
+        let name = format!("order{order}");
+        let read =
+            |suffix: &str| fs::read_to_string(root.join(format!("{name}.{suffix}"))).unwrap();
+        let mut data = half_filled_input();
+        data.modpara.lanczos_step = order as i64;
+        let model = CanonicalLanczos::prepare(data).unwrap();
+        let trace = read("state")
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect::<Vec<u64>>();
+        assert!(trace.as_chunks::<3>().0.iter().any(|row| row[0] >= 1 << 31));
+        let (report, diag) = streamed_replay(&mut engine, &model, order + 1, &trace, &name);
+        let powers = read("powers");
+        assert_eq!(powers.lines().count(), 2);
+        for (i, row) in [0, report.samples - 1].into_iter().zip(powers.lines()) {
+            let mut fields = row.split_whitespace();
+            let key = fields.next().unwrap().parse::<u64>().unwrap();
+            assert_eq!(key, diag.trace[3 * i]);
+            let expected = fields.map(|v| v.parse().unwrap()).collect::<Vec<_>>();
+            let start = 12 * i;
+            check_numeric(
+                "coefficient powers",
+                &diag.powers[start..start + 3 * (order + 2)],
+                &expected,
+            );
+        }
+        check_compact_moments(&report, &diag, &read("moments"), order + 1, false);
+        let actual = report.format_report();
+        let expected = read("dat");
+        assert!(actual.lines().take(2).eq(expected.lines().take(2)));
+        check_numeric(&name, &report_fields(&actual), &report_fields(&expected));
+    }
 }

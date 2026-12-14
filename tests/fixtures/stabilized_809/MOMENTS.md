@@ -205,12 +205,12 @@ over all fields were 8.53e-14 and 1.43e-13 respectively.
 ## Balanced sectors on two through sixteen sites
 
 The canonical driver uses fixed-population masks and sparse signed
-operator rows. Mobile electrons allow 1,024 masks per spin and 1,048,576 pairs.
+operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,576 pairs. Larger ordinary mobile sectors use the streamed evaluator below.
 Pure spin systems use one mask per configuration (up to 12,870 masks).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
 local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
-excluded. The host reuses the core diagonal and projection counters at setup.
+excluded. The compact table reuses the core diagonal and projection counters at setup.
 The GPU constructs the Pfaffians and powers, samples both chains and returns
 block sums to the same tenferro fit used on CPU.
 
@@ -352,7 +352,7 @@ For mobile electrons with N sites and M electrons of each spin, let B = binomial
 The driver checks N ≤ 16 and B ≤ 1024 before building the B² rows.
 This includes all half-filled cases up to 12 sites, and fillings such
 as two electrons per spin on 16 sites. Mobile half filling on 16 sites is
-outside this implementation. The list of B masks and a reverse map of
+handled by the streamed evaluator. The list of B masks and a reverse map of
 length 2ᴺ share the model upload. The compact row is the ascending
 rank of the up mask plus B times the rank of the down mask. The CPU
 prepares sparse destinations in that numbering. CUDA keeps the original
@@ -463,3 +463,29 @@ were 6.41e−9, 6.90e−13 and 1.31e−13 respectively. The fit residual
 was below 1e−12. Retain the original bounds on the energy and
 autocorrelation diagnostics. All eleven order-two fields met the
 original bounds with maximum absolute difference 1.74e−12.
+
+## Streamed canonical powers for #985
+
+For B > 1024 the ordinary mobile driver uploads Slater planes, weights, ordered
+operator strings from the shared CPU visitor and projection and potential terms.
+Each warp follows one chain. It evaluates a proposed configuration by walking
+the nonzero paths through H in depth-first order. It adds each diagonal term
+last, after all hopping terms, using the same scaled sums and cooperative
+Pfaffian as the compact evaluator. The CPU tenferro fit consumes the same
+block matrices. Device storage for four complex phase/log triples and a guide
+per saved sample costs 104 bytes per sample, independent of B². Work per
+proposal grows with the number of reachable paths up to depth two or three.
+Dense hopping graphs can therefore be slow. Independent H′ still requires
+the compact table.
+
+The [sparse 16-site half-filled case](mobile16/README.md) tests the high bit
+of the down-spin mask. On RTX 3060 both orders reproduced all 128 saved
+configuration, RNG state and draw-count triples per order. The maximum absolute
+block-moment differences were 1.48e-12 and 5.12e-13. Each production run
+used two uploads (16,968 or 16,984 bytes), two downloads (3,368 or 7,208
+bytes) and four synchronizations, including the CPU fit boundary. Diagnostic
+trace and sampled-amplitude downloads are separate. The four-site complex
+case also exercises streaming by lowering the table threshold in the test.
+
+From gpu/mvmc-gpu-cuda run
+`cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_streamed)'`.
