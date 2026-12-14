@@ -1,3 +1,13 @@
+__device__ StabilizedRng::Word bootstrap_domain(bool independent) {
+  return independent ? 0x494e44424f4f5431ULL : 0x504c424f4f545354ULL;
+}
+__device__ StabilizedRng::Word coefficient_domain(bool independent) {
+  return independent ? 0x494e44434f454631ULL : 0x504c434f45464631ULL;
+}
+__device__ StabilizedRng::Word final_domain(bool independent) {
+  return independent ? 0x494e4446494e4131ULL : 0x504c46494e414c31ULL;
+}
+
 __device__ void canonical_moments(int count, int width, int d, const int* samples,
     const KrylovValue* table, const double* scales, const double* guide, rcx* blocks, int shift) {
   const int tid = threadIdx.x;
@@ -81,12 +91,12 @@ extern "C" __global__ void measure_stabilized(
   double* guide = series + count;
   int* samples = reinterpret_cast<int*>(series);
   int occ[canonical_side], trial[canonical_side];
-  StabilizedRng chain(seed, 0, rows ? 0x494e44434f454631ULL : 0x504c434f45464631ULL);
+  StabilizedRng chain(seed, 0, coefficient_domain(rows));
   if (!rows) for (int key = tid; key < keys; key += blockDim.x)
     guide[key] = krylov_guide(table + 4*key, d, nullptr);
   __syncthreads();
   if (tid == 0) {
-    StabilizedRng bootstrap(seed, 0, rows ? 0x494e44424f4f5431ULL : 0x504c424f4f545354ULL);
+    StabilizedRng bootstrap(seed, 0, bootstrap_domain(rows));
     sector.initial(bootstrap, occ);
   }
   if (!rows && tid == 0) {
@@ -155,7 +165,7 @@ extern "C" __global__ void final_stabilized(
   }
   __syncthreads();
   if (tid == 0) {
-    StabilizedRng rng(seed, 0, independent ? 0x494e4446494e4131ULL : 0x504c46494e414c31ULL);
+    StabilizedRng rng(seed, 0, final_domain(independent));
     int occ[canonical_side], trial[canonical_side];
     for (int attempt = 0; attempt < 1024; ++attempt) {
       sector.initial(rng, occ);

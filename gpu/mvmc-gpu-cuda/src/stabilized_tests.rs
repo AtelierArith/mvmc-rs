@@ -347,9 +347,9 @@ fn mobile16() -> std::path::PathBuf {
         .join("../../tests/fixtures/stabilized_809/mobile16")
 }
 
-fn half_filled_input() -> mvmc_core::ExpertModeData {
+fn half_filled_input(namelist: &str) -> mvmc_core::ExpertModeData {
     let root = mobile16();
-    mvmc_core::ExpertInput::parse_namelist(root.join("namelist.def"))
+    mvmc_core::ExpertInput::parse_namelist(root.join(namelist))
         .unwrap()
         .prepare_phys_cal(
             Some(&root.join("initial.def")),
@@ -361,15 +361,15 @@ fn half_filled_input() -> mvmc_core::ExpertModeData {
 }
 
 #[test]
-fn stabilized_streamed_uses_one_row_per_sample_and_rejects_independent_operators() {
-    let mut data = half_filled_input();
-    assert_eq!((data.modpara.nsite, data.modpara.nelec), (16, 8));
-    let model = CanonicalLanczos::prepare(data.clone()).unwrap();
-    assert!(model.streamed);
-    assert_eq!(model.keys, data.modpara.nvmc_sample as usize);
-    data.coulomb_intra_terms.clear();
-    data.ls_transfer_terms = data.transfer_terms.clone();
-    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("1024 configurations")));
+fn stabilized_streamed_uses_one_row_per_sample() {
+    for list in ["namelist.def", "namelist_independent.def"] {
+        let data = half_filled_input(list);
+        assert_eq!((data.modpara.nsite, data.modpara.nelec), (16, 8));
+        let samples = data.modpara.nvmc_sample as usize;
+        let model = CanonicalLanczos::prepare(data).unwrap();
+        assert!(model.streamed);
+        assert_eq!(model.keys, samples);
+    }
 }
 
 #[test]
@@ -537,14 +537,26 @@ fn stabilized_variable_sampling_matches_c() {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_independent_operators_match_c() {
+    check_independent_operators(false);
+}
+
+#[test]
+#[ignore = "requires CUDA; forced streaming of both independent C operators"]
+fn stabilized_streamed_independent_operators_match_c() {
+    check_independent_operators(true);
+}
+
+fn check_independent_operators(streamed: bool) {
     use std::{fs, path::Path};
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let input = fixtures.join("lanczos2_809/real");
     let oracle = fixtures.join("stabilized_809");
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (kind, operator) in [("LsTrans", "trans.def"), ("LsInterAll", "interall.def")] {
-        let dir =
-            std::env::temp_dir().join(format!("cuda-independent-{kind}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "cuda-independent-{kind}-{streamed}-{}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         for entry in fs::read_dir(&input).unwrap() {
             let from = entry.unwrap();
@@ -564,16 +576,31 @@ fn stabilized_independent_operators_match_c() {
             .unwrap()
             .replace("CoulombIntra  coulombintra.def", "InterAll interall.def");
         fs::write(&list, format!("{physical}{kind} {operator}\n")).unwrap();
-        let model = CanonicalLanczos::from_namelist(list, dir.join("zqp_opt.dat")).unwrap();
+        let restart = dir.join("zqp_opt.dat");
+        let model = if streamed {
+            let data = mvmc_core::ExpertInput::parse_namelist(list)
+                .unwrap()
+                .prepare_phys_cal(Some(&restart), None, &mvmc_core::SingleProcessReducer)
+                .unwrap()
+                .data;
+            CanonicalLanczos::prepare_with_limit(data, 0).unwrap()
+        } else {
+            CanonicalLanczos::from_namelist(list, restart).unwrap()
+        };
+        assert_eq!(model.streamed, streamed);
         fs::remove_dir_all(dir).unwrap();
-        let expected: Vec<f64> = fs::read_to_string(oracle.join(format!("{kind}.dat")))
-            .unwrap()
-            .lines()
-            .last()
-            .unwrap()
-            .split_whitespace()
-            .map(|x| x.parse().unwrap())
-            .collect();
+        let expected =
+            report_fields(&fs::read_to_string(oracle.join(format!("{kind}.dat"))).unwrap());
+        if streamed {
+            let trace = fs::read_to_string(oracle.join(format!("{kind}.state")))
+                .unwrap()
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect::<Vec<_>>();
+            let (report, _) = streamed_replay(&mut engine, &model, 2, &trace, kind);
+            check_independent_report(kind, &report, &expected);
+            continue;
+        }
         for _ in 0..2 {
             let start = std::time::Instant::now();
             let before = raw_exec_counters();
@@ -588,24 +615,8 @@ fn stabilized_independent_operators_match_c() {
                 ),
                 (2, 2, 4)
             );
-            let s = report.statistics;
-            let values = [
-                s.energy.re,
-                s.energy_se,
-                s.variance.re,
-                s.variance_se,
-                s.energy.im,
-                s.variance.im,
-                report.tau_int,
-                report.effective_samples,
-                report.fit.rank as f64,
-                report.fit.condition,
-                report.fit.residual,
-            ];
-            check_numeric(kind, &values, &expected[..11]);
-            assert!(report.fit.residual < 1e-12);
-            assert_eq!(report.fit.rank, expected[8] as usize);
-            assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
+            assert_eq!(traffic.download_bytes, 3368);
+            check_independent_report(kind, &report, &expected);
         }
     }
 }
@@ -1048,7 +1059,10 @@ fn report_fields(text: &str) -> Vec<f64> {
         .split_whitespace()
         .map(|x| x.parse().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(fields.len(), 11);
+    assert_eq!(
+        fields.len(),
+        11 + usize::from(text.starts_with("# independent_power_lanczos "))
+    );
     fields
 }
 
@@ -1101,11 +1115,16 @@ fn stabilized_streamed_half_filling_matches_c() {
     use std::fs;
     let root = mobile16();
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    for order in [1, 2] {
-        let name = format!("order{order}");
+    for (name, order, list) in [
+        ("order1", 1, "namelist.def"),
+        ("order2", 2, "namelist.def"),
+        ("independent", 1, "namelist_independent.def"),
+    ] {
         let read =
             |suffix: &str| fs::read_to_string(root.join(format!("{name}.{suffix}"))).unwrap();
-        let mut data = half_filled_input();
+        let mut data = half_filled_input(list);
+        let independent = data.independent_lanczos();
+        assert_eq!(independent, name == "independent");
         data.modpara.lanczos_step = order as i64;
         let model = CanonicalLanczos::prepare(data).unwrap();
         let trace = read("state")
@@ -1113,7 +1132,7 @@ fn stabilized_streamed_half_filling_matches_c() {
             .map(|n| n.parse().unwrap())
             .collect::<Vec<u64>>();
         assert!(trace.as_chunks::<3>().0.iter().any(|row| row[0] >= 1 << 31));
-        let (report, diag) = streamed_replay(&mut engine, &model, order + 1, &trace, &name);
+        let (report, diag) = streamed_replay(&mut engine, &model, order + 1, &trace, name);
         let powers = read("powers");
         assert_eq!(powers.lines().count(), 2);
         for (i, row) in [0, report.samples - 1].into_iter().zip(powers.lines()) {
@@ -1124,7 +1143,7 @@ fn stabilized_streamed_half_filling_matches_c() {
             let start = 12 * i;
             check_numeric(
                 "coefficient powers",
-                &diag.powers[start..start + 3 * (order + 2)],
+                &diag.powers[start..start + 3 * (order + 2 + usize::from(independent))],
                 &expected,
             );
         }
@@ -1132,6 +1151,19 @@ fn stabilized_streamed_half_filling_matches_c() {
         let actual = report.format_report();
         let expected = read("dat");
         assert!(actual.lines().take(2).eq(expected.lines().take(2)));
-        check_numeric(&name, &report_fields(&actual), &report_fields(&expected));
+        let want = report_fields(&expected);
+        assert_eq!(
+            report.streamed_row_terms,
+            independent.then(|| want[11] as i64)
+        );
+        assert_eq!(report.fit.rank, want[8] as usize);
+        check_numeric(name, &report_fields(&actual), &want);
     }
+}
+
+fn check_independent_report(kind: &str, report: &CanonicalReport, expected: &[f64]) {
+    check_numeric(kind, &report_fields(&report.format_report()), expected);
+    assert!(report.fit.residual < 1e-12);
+    assert_eq!(report.fit.rank, expected[8] as usize);
+    assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
 }
