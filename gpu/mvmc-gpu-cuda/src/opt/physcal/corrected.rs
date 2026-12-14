@@ -1,4 +1,4 @@
-//! Real first-step Q G Q. Reuse the H² tile for ordered products H G.
+//! First-step Q G Q. Reuse the H² tile for ordered products H G.
 use super::*;
 
 #[derive(Debug)]
@@ -6,24 +6,58 @@ pub struct CorrectedGreen {
     pub one: Vec<f64>,
     pub two: Vec<f64>,
     pub factored: Vec<f64>,
+    pub one_imag: Vec<f64>,
+    pub two_imag: Vec<f64>,
+    pub factored_imag: Vec<f64>,
+    pub complex: bool,
 }
 
 impl CorrectedGreen {
-    pub(super) fn finish(first: &FirstStep, ops: &Operators, sums: &[f64], count: usize) -> Self {
+    pub(super) fn finish(
+        first: &FirstStep,
+        ops: &Operators,
+        sums: &[f64],
+        count: usize,
+        complex: bool,
+    ) -> Self {
         let moments = first.moments.map(Complex64::from);
-        let mut blocks = sums.iter().map(|v| Complex64::from(*v / count as f64));
+        let mut blocks = sums
+            .chunks_exact(1 + usize::from(complex))
+            .map(|v| Complex64::new(v[0], if complex { v[1] } else { 0. }) / count as f64);
         let mut family = |n| {
             let qgq = blocks.by_ref().take(4 * n).collect::<Vec<_>>();
             mvmc_core::io::lanczos_phys_values(&moments, &qgq, n, first.estimate.alpha)
                 .into_iter()
-                .map(|v| v.re)
-                .collect()
+                .map(|v| (v.re, v.im))
+                .unzip()
         };
+        let (one, one_imag) = family(ops.n_one);
+        let (two, two_imag) = family(ops.n_two);
+        let (factored, factored_imag) = family(ops.n_ex);
         Self {
-            one: family(ops.n_one),
-            two: family(ops.n_two),
-            factored: family(ops.n_ex),
+            one,
+            two,
+            factored,
+            one_imag,
+            two_imag,
+            factored_imag,
+            complex,
         }
+    }
+
+    /// One-body, direct two-body and factored two-body pairs in C output order.
+    pub fn complex_values(&self) -> [Vec<Complex64>; 3] {
+        [
+            (&self.one, &self.one_imag),
+            (&self.two, &self.two_imag),
+            (&self.factored, &self.factored_imag),
+        ]
+        .map(|(re, im)| {
+            re.iter()
+                .zip(im)
+                .map(|(&r, &i)| Complex64::new(r, i))
+                .collect()
+        })
     }
 }
 
@@ -47,7 +81,7 @@ pub(super) fn output_size(state: &State, ops: &Operators) -> Result<usize, Strin
     {
         return Err("invalid Lanczos TwoBodyGEx index".into());
     }
-    Ok(4 * (greens + ops.n_ex))
+    Ok(4 * (greens + ops.n_ex) * state.model.lanes())
 }
 
 pub(super) struct Device {
@@ -71,7 +105,8 @@ impl Device {
             .flat_map(|&(a, b)| [a as i32, b as i32])
             .collect::<Vec<_>>();
         Ok(Some(Self {
-            hg: exec.alloc_f64(state.resident.sampler.geom.walkers * greens)?,
+            hg: exec
+                .alloc_f64(state.resident.sampler.geom.walkers * greens * state.model.lanes())?,
             indices: (!indices.is_empty())
                 .then(|| upload(exec, &indices))
                 .transpose()?,
@@ -97,6 +132,7 @@ impl Device {
         let ops = &m.operators;
         let greens = ops.n_one + ops.n_two;
         let coeff = p(&state.buffers.energies)?;
+        let complex = Arg::I(state.model.complex.into());
         // SAFETY: Measurement bounds walker × terms and output_size checks
         // greens × actions. Long products have 7 header and 8 payload
         // words per term. The H² launches precede reuse on the same stream.
@@ -121,6 +157,7 @@ impl Device {
                     i(greens),
                     i(w * greens),
                     p(&state.resident.error)?,
+                    complex,
                 ],
             )?;
             for first in (0..greens * nt).step_by(ls.tile) {
@@ -169,10 +206,13 @@ impl Device {
                         i(count),
                         i(w),
                         p(&state.resident.error)?,
+                        complex,
                     ],
                 )?;
             }
-            let out = exec.ptr(&m.means)? + ((m.lanczos_offset + lanczos::OUTPUT) * 8) as u64;
+            let extra = usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT;
+            let out =
+                exec.ptr(&m.means)? + ((m.lanczos_offset + lanczos::OUTPUT + extra) * 8) as u64;
             exec.launch(
                 module.function("ls_green_sum")?,
                 grid(greens + ops.n_ex),
@@ -192,6 +232,7 @@ impl Device {
                     i(w),
                     i(window),
                     p(&state.resident.error)?,
+                    complex,
                 ],
             )?;
         }

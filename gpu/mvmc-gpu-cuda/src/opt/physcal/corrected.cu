@@ -3,21 +3,26 @@
 // For a forbidden G the local ratio is already zero.
 extern "C" __global__ void ls_green_begin(double* hg, const double* local,
     const int* ops, const int* occ, const double* coeff, int ns, int intra, int inter, int nd, int energy,
-    int stride, int greens, int entries, const int* error) {
+    int stride, int greens, int entries, const int* error, int complex_mode) {
   if (*error) return;
   int k=blockIdx.x*blockDim.x+threadIdx.x;
   if (k>=entries) return;
   int w=k/greens, g=k%greens;
   const int* op=ops+7*(size_t)(energy+g);
   const int* x=occ+(size_t)w*2*ns;
-  double d=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,op);
-  hg[k]=d*local[(size_t)w*stride+energy+g];
+  size_t i=(size_t)w*stride+energy+g;
+  if (complex_mode) {
+    double d=ls_diagonal(x,ns,ops,reinterpret_cast<const rcx*>(coeff),intra,inter,nd,op);
+    reinterpret_cast<rcx*>(hg)[k]=rc_scale(reinterpret_cast<const rcx*>(local)[i],d);
+  } else {
+    hg[k]=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,op)*local[i];
+  }
 }
 
 // One thread owns a walker and accumulates in Hamiltonian order across tiles.
 extern "C" __global__ void ls_green_add(double* hg, const double* values,
     const double* coeff, const int* ops, const int* occ, int ns, int path,
-    int nd, int nt, int greens, int first, int count, int walkers, const int* error) {
+    int nd, int nt, int greens, int first, int count, int walkers, const int* error, int complex_mode) {
   if (*error) return;
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers) return;
@@ -27,7 +32,15 @@ extern "C" __global__ void ls_green_add(double* hg, const double* values,
     if (path && (!k || t%nt==0))
       allowed=ls_allowed(occ+(size_t)w*2*ns,ns,path,ops+7*(size_t)(nd+nt+t/nt));
     if (!allowed) continue;
-    hg[w*greens+t/nt]+=coeff[nd+t%nt]*values[(size_t)w*count+k];
+    int j=w*greens+t/nt;
+    size_t i=(size_t)w*count+k;
+    if (complex_mode) {
+      rcx* dst=reinterpret_cast<rcx*>(hg);
+      rcx c=reinterpret_cast<const rcx*>(coeff)[nd+t%nt];
+      dst[j]=rc_add(dst[j],rc_mul(c,reinterpret_cast<const rcx*>(values)[i]));
+    } else {
+      hg[j]+=coeff[nd+t%nt]*values[i];
+    }
   }
 }
 
@@ -35,7 +48,7 @@ extern "C" __global__ void ls_green_add(double* hg, const double* values,
 // factors on the same walker before the sum. Only bin totals leave CUDA.
 extern "C" __global__ void ls_green_sum(double* out, const double* local,
     const double* hg, const double* powers, const int* indices, int energy,
-    int stride, int one, int two, int ex, int walkers, int window, const int* error) {
+    int stride, int one, int two, int ex, int walkers, int window, const int* error, int complex_mode) {
   if (*error) return;
   int j=blockIdx.x*blockDim.x+threadIdx.x;
   int greens=one+two;
@@ -45,7 +58,29 @@ extern "C" __global__ void ls_green_sum(double* out, const double* local,
   int b=factored?indices[2*(j-greens)+1]:0;
   int width=j<one?one:(factored?ex:two);
   int base=j<one?0:(factored?greens:one);
-  double* dst=out+4*(size_t)base+(j-base);
+  size_t start=4*(size_t)base+(j-base);
+  if (complex_mode) {
+    rcx* dst=reinterpret_cast<rcx*>(out)+start;
+    rcx sums[4];
+    for (int r=0;r<4;++r) sums[r]=window?dst[(size_t)r*width]:rc(0.,0.);
+    for (int w=0;w<walkers;++w) {
+      const rcx* g=reinterpret_cast<const rcx*>(local)+(size_t)w*stride+energy;
+      const rcx* h=reinterpret_cast<const rcx*>(hg)+(size_t)w*greens;
+      // C lslocgrn.c conjugates the left OneBodyG and TwoBodyGEx
+      // entries. The direct TwoBodyG uses its left entry unchanged.
+      rcx left=j<one || factored ? rc_conj(g[a]) : g[a];
+      rcx moved=j<one || factored ? rc_conj(h[a]) : h[a];
+      rcx v=factored?g[b]:rc(1.,0.);
+      rcx u=factored?h[b]:reinterpret_cast<const rcx*>(powers)[w];
+      sums[0]=rc_add(sums[0],rc_mul(left,v));
+      sums[1]=rc_add(sums[1],rc_mul(left,u));
+      sums[2]=rc_add(sums[2],rc_mul(moved,v));
+      sums[3]=rc_add(sums[3],rc_mul(moved,u));
+    }
+    for (int r=0;r<4;++r) dst[(size_t)r*width]=sums[r];
+    return;
+  }
+  double* dst=out+start;
   double sums[4];
   for (int r=0;r<4;++r) sums[r]=window?dst[(size_t)r*width]:0.;
   for (int w=0;w<walkers;++w) {

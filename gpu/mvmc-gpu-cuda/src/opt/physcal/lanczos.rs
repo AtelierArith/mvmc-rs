@@ -42,9 +42,9 @@ pub(super) fn finish_complex(
     mode: SupportMode,
     count: usize,
     sums: &[f64],
+    imag: &[f64],
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
 ) -> Result<FirstStep, String> {
-    let imag = &sums[OUTPUT + WEIGHTED_OUTPUT..];
     let anchors = |m02, m11, im| [Complex64::new(m02, im), Complex64::from(m11)];
     let blocks: [_; SUPPORT_MAX_BLOCKS] =
         std::array::from_fn(|b| anchors(sums[16 + 2 * b], sums[17 + 2 * b], imag[1 + b]));

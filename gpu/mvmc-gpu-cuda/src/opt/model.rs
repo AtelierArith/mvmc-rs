@@ -904,7 +904,6 @@ impl Model {
                 || !m.lanczos_guide_eps.is_finite()
                 || m.lanczos_guide_eps < 0.
                 || !matches!(m.lanczos_support_mode, 0 | 1)
-                || (complex && !fsz)
                 || nrbm != 0
                 || !backflow.is_empty()
                 || data.independent_lanczos()
@@ -912,13 +911,13 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU Lanczos requires first-step real normal or real/complex general orbitals without RBM or BackFlow. Normal orbitals support modes 1 and 2. General orbitals require mode 1, path 0, diagonal and Transfer terms.".into());
+                return Err("resident GPU Lanczos requires first-step real or complex orbitals without RBM or BackFlow. Normal orbitals support modes 1 and 2. General orbitals require mode 1, path 0, diagonal and Transfer terms.".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())
             };
             RepairSettings::resolve(
-                RepairPath::physcal(&data, false).supported(),
+                RepairPath::physcal(&data, complex).supported(),
                 switch(MVMC_SAMPLER_REPAIR)?,
                 switch(MVMC_SAMPLER_DRIFT_LOG)?,
             )
