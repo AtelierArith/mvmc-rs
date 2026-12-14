@@ -1,10 +1,11 @@
-//! Resident real first-step Lanczos moments. Only the final sums and at most
+//! Resident first-step Lanczos moments. Only the final sums and at most
 //! sixteen pairs of block anchors enter the CPU support audit and solve.
 use super::*;
 use mvmc_core::lanczos::{lanczos_energy, support::*, LanczosEnergy};
 
 pub(super) const WEIGHTED_OUTPUT: usize = 8 + 3 + SUPPORT_MAX_BLOCKS;
 pub(super) const OUTPUT: usize = 16 + 2 * SUPPORT_MAX_BLOCKS;
+pub(super) const COMPLEX_OUTPUT: usize = 1 + SUPPORT_MAX_BLOCKS;
 
 #[derive(Debug)]
 pub struct FirstStep {
@@ -34,6 +35,25 @@ pub(super) fn finish(
     solve(index, mode, sums, count as f64, support, None, |i, s, _| {
         report(i, s)
     })
+}
+
+pub(super) fn finish_complex(
+    index: i64,
+    mode: SupportMode,
+    count: usize,
+    sums: &[f64],
+    report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+) -> Result<FirstStep, String> {
+    let imag = &sums[OUTPUT + WEIGHTED_OUTPUT..];
+    let anchors = |m02, m11, im| [Complex64::new(m02, im), Complex64::from(m11)];
+    let blocks: [_; SUPPORT_MAX_BLOCKS] =
+        std::array::from_fn(|b| anchors(sums[16 + 2 * b], sums[17 + 2 * b], imag[1 + b]));
+    let support = analyze_unit_support_blocks(
+        count,
+        anchors(sums[10], sums[3], imag[0]),
+        &blocks[..(count / 8).min(SUPPORT_MAX_BLOCKS)],
+    );
+    solve(index, mode, sums, count as f64, support, None, report)
 }
 
 pub(super) fn finish_guided(
@@ -196,15 +216,16 @@ impl Device {
         } else {
             nt
         };
-        let tile = (nt * columns).clamp(1, (1_048_576 / w).clamp(1, 65536));
+        let lanes = state.model.lanes();
+        let tile = (nt * columns).clamp(1, (1_048_576 / lanes / w).clamp(1, 65536));
         // Four pairs need eight payload words after the seven-word header.
         let long = nt > data.transfer_terms.len()
             || (corrected.is_some() && !data.green_two_terms.is_empty());
         Ok(Self {
             ops: exec.alloc_bytes(if long { 15 } else { 7 } * 4 * tile)?,
             corrected,
-            values: exec.alloc_f64(w * tile)?,
-            powers: exec.alloc_f64(w * 2)?,
+            values: exec.alloc_f64(w * tile * lanes)?,
+            powers: exec.alloc_f64(w * 2 * lanes)?,
             tile,
             #[cfg(test)]
             inject_fsz_nonfinite: None,
@@ -213,7 +234,7 @@ impl Device {
                     weights: exec.alloc_f64(w)?,
                     total: exec.alloc_f64(1)?,
                     saved: (!state.model.fsz).then(|| exec.alloc_f64(w)).transpose()?,
-                    rows: exec.alloc_f64(3 * w * state.steps)?,
+                    rows: exec.alloc_f64((2 + lanes) * w * state.steps)?,
                 })
             } else {
                 None
@@ -237,11 +258,17 @@ impl Device {
         let nd = measurement.operators.n_energy - nt;
         let grid = (w.div_ceil(128) as u32, 1, 1);
         let c = &state.buffers.energies;
+        let (begin, add) = if state.model.complex {
+            ("ls_begin_c", "ls_add_c")
+        } else {
+            ("ls_begin", "ls_add")
+        };
         // SAFETY: the checked operator table begins with nd diagonal
         // terms and nt one- or two-pair actions. The last partial tile uses its own stride.
+        // The tile, powers and coefficients each use model.lanes() doubles per scalar.
         unsafe {
             exec.launch(
-                module.function("ls_begin")?,
+                module.function(begin)?,
                 grid,
                 128,
                 0,
@@ -288,14 +315,14 @@ impl Device {
                     nt > data.transfer_terms.len(),
                 )?;
                 exec.launch(
-                    module.function("ls_add")?,
+                    module.function(add)?,
                     grid,
                     128,
                     0,
                     &[
                         p(&self.powers)?,
                         p(&self.values)?,
-                        Arg::P(exec.ptr(c)? + (nd * 8) as u64),
+                        Arg::P(exec.ptr(c)? + (nd * state.model.lanes() * 8) as u64),
                         p(&measurement.ops)?,
                         p(&state.resident.sampler.occ)?,
                         i(state.model.ns),
@@ -318,7 +345,11 @@ impl Device {
                     // finished using the per-plane rebuild scratch. The first
                     // nd rows are densities, followed by nt FSZ transfers.
                     exec.launch(
-                        operators.function("opt_fsz_lanczos_candidates")?,
+                        operators.function(if state.model.complex {
+                            "opt_complex_fsz_lanczos_candidates"
+                        } else {
+                            "opt_fsz_lanczos_candidates"
+                        })?,
                         (w as u32, 1, 1),
                         256,
                         state.dense_shared(),
@@ -367,6 +398,7 @@ impl Device {
                         p(&state.resident.error)?,
                         Arg::I(state.model.fsz.into()),
                         Arg::I(inject),
+                        Arg::I(state.model.complex.into()),
                     ],
                 )?;
                 p(&g.weights)?
@@ -386,6 +418,7 @@ impl Device {
                     i(state.steps),
                     p(&state.resident.error)?,
                     weights,
+                    Arg::I(state.model.complex.into()),
                 ],
             )?;
         }

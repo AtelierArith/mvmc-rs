@@ -12,7 +12,7 @@ fn prepare(
     Ok((state, m))
 }
 
-fn replay(backend: &mut CudaEngine, state: &State, m: &Measurement, ele: &[i32]) {
+pub(super) fn replay(backend: &mut CudaEngine, state: &State, m: &Measurement, ele: &[i32]) {
     let sampler = &state.resident.sampler;
     let w = sampler.geom.walkers;
     assert_eq!(ele.len(), w * state.steps * sampler.geom.n);
@@ -74,6 +74,35 @@ fn lanczos_fsz_rejects_one_percent_without_biasing_the_remaining_samples() {
             assert_eq!(result.lanczos.as_ref().unwrap().support.sample_count, 99);
             fsz::check(result, &dir);
         }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_fsz_rejects_nonfinite_imaginary_power() {
+    with_runtime(0, |backend| {
+        let root = fsz::fixture();
+        let ele = fsz::samples(&root.join("expected_complex_free"), true, 64);
+        let (state, mut m) = corrected::prepare(
+            backend,
+            &root.join("namelist_complex_free.def"),
+            "initial_complex.dat",
+            1,
+            64,
+        )?;
+        m.lanczos.as_mut().unwrap().inject_fsz_nonfinite = Some(37);
+        replay(backend, &state, &m, &ele);
+        let error = m
+            .result_with_report(backend, &state, |_, _, _| {
+                panic!("invalid complex bin emitted a support report")
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("FSZ Lanczos rejected 1/64 samples (>1%)"),
+            "{error}"
+        );
         Ok(())
     })
     .unwrap();

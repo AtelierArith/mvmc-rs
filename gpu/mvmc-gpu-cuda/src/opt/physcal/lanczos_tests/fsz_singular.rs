@@ -2,17 +2,19 @@
 use super::*;
 use crate::opt::{physcal::projected_tests::upload_saved_samples, tests::close};
 
-fn input_path() -> PathBuf {
+fn input_path(complex: bool) -> PathBuf {
     let root = fsz::fixture();
+    let kind = if complex { "complex" } else { "real" };
     let path = edited_from(
         &root.join("namelist_real_fixed.def"),
-        "fsz-singular",
+        &format!("fsz-singular-{kind}"),
         &[
             ("modpara_fixed.def", "Ncond          4", "Ncond          2"),
             ("modpara_fixed.def", "NMPTrans       1", "NMPTrans       2"),
         ],
     );
-    for file in ["locspn.def", "orbital_real.def"] {
+    let orbital = format!("orbital_{kind}.def");
+    for file in ["locspn.def", &orbital] {
         fs::copy(
             root.join("../backflow_fsz_809").join(file),
             path.with_file_name(file),
@@ -26,8 +28,10 @@ fn input_path() -> PathBuf {
     .unwrap();
     fs::write(
         &path,
-        "ModPara modpara_fixed.def\nLocSpin locspn.def\nTrans trans.def\n\
-        OrbitalGeneral orbital_real.def\nTransSym qptransidx.def\nGutzwiller gutzwilleridx.def\n",
+        format!(
+            "ModPara modpara_fixed.def\nLocSpin locspn.def\nTrans trans.def\n\
+        OrbitalGeneral {orbital}\nTransSym qptransidx.def\nGutzwiller gutzwilleridx.def\n"
+        ),
     )
     .unwrap();
     fs::write(
@@ -48,8 +52,23 @@ fn input_path() -> PathBuf {
 #[test]
 #[ignore = "requires CUDA"]
 fn lanczos_fsz_rejects_singular_rebuild_but_keeps_nodal_return_hop() {
+    check_candidates(false);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn lanczos_fsz_complex_distinguishes_singular_planes_from_projected_nodes() {
+    check_candidates(true);
+}
+
+fn check_candidates(complex: bool) {
     with_runtime(0, |backend| {
-        let path = input_path();
+        let path = input_path(complex);
+        let restart = if complex {
+            "initial_complex.dat"
+        } else {
+            "initial_real.dat"
+        };
         // With one electron of each spin, each plane's Pfaffian is just
         // its up-down matrix entry. Both initial entries are equal. The
         // 0 -> 1 up-spin hop selects orbital 9 (1,0) and its translate
@@ -71,10 +90,17 @@ fn lanczos_fsz_rejects_singular_rebuild_but_keeps_nodal_return_hop() {
                     15 => b,
                     _ => 1.,
                 };
-                parameters.push_str(&format!("{value} 0 0\n"));
+                // Rotate just the candidate entries by i. The bare ratio
+                // then has zero real part and the same absolute value.
+                if complex && matches!(i, 9 | 15) {
+                    parameters.push_str(&format!("0 {value} 0\n"));
+                } else {
+                    parameters.push_str(&format!("{value} 0 0\n"));
+                }
             }
-            fs::write(path.with_file_name("initial_real.dat"), parameters).unwrap();
-            let (state, m) = corrected::prepare(backend, &path, "initial_real.dat", 1, 1)?;
+            fs::write(path.with_file_name(restart), parameters).unwrap();
+            let (state, m) = corrected::prepare(backend, &path, restart, 1, 1)?;
+            assert_eq!(state.model.complex, complex);
             assert_eq!((state.model.ne, state.model.nq), (1, 2));
             upload_saved_samples(backend, &state, &[0, 4]);
             with_raw_exec(backend, "fsz.singular.observe", |exec| {
@@ -83,7 +109,11 @@ fn lanczos_fsz_rejects_singular_rebuild_but_keeps_nodal_return_hop() {
             .unwrap();
             let (powers, means) = with_raw_exec(backend, "fsz.singular.check", |exec| {
                 Ok((
-                    download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 2)?,
+                    download::<f64>(
+                        exec,
+                        &m.lanczos.as_ref().unwrap().powers,
+                        2 * state.model.lanes(),
+                    )?,
                     download::<f64>(exec, &m.means, m.output_len)?,
                 ))
             })
@@ -129,13 +159,14 @@ fn lanczos_fsz_rejects_singular_rebuild_but_keeps_nodal_return_hop() {
                 0.,
             );
             // A two-plane sum, one exponential and the return hop.
-            close(
-                "H and H²",
-                &powers,
-                &[-0.5 * (a + b) * std::f64::consts::E, 1.],
-                2e-15,
-                2e-15,
-            );
+            let h = -0.5 * (a + b) * std::f64::consts::E;
+            if complex {
+                // GreenFunc1_fsz conjugates the overlap ratio. The second
+                // hop restores the initial state and cancels its phase.
+                close("complex H and H²", &powers, &[0., -h, 1., 0.], 2e-15, 2e-15);
+            } else {
+                close("H and H²", &powers, &[h, 1.], 2e-15, 2e-15);
+            }
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
         Ok(())

@@ -1,4 +1,4 @@
-# Real first-step Lanczos on resident CUDA
+# First-step Lanczos on resident CUDA
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
 runner accepts `NLanczosMode=1` or `2` for real normal orbitals with Transfer,
@@ -10,8 +10,8 @@ Hamiltonian on both sides. Only mode 1 accepts a positive guide epsilon.
 Sampler repair defaults on for unguided mode 1 with path 1. Elsewhere
 requesting repair or drift logging is an error. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
-For real general orbitals, mode 1 supports path 0 and spin-changing Transfer
-terms as described below. Complex parameters, RBM and BackFlow are excluded.
+For real and complex general orbitals, mode 1 supports path 0 and spin-changing Transfer
+terms as described below. Complex normal orbitals, RBM and BackFlow are excluded.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
@@ -307,11 +307,12 @@ and stops before solving for alpha.
 
 ## General orbitals (#1005)
 
-Real FSZ inputs use mode 1, path 0 and at most one spin quadrature
+Real and complex FSZ inputs use mode 1, path 0 and at most one spin quadrature
 point. They allow Transfer (including local and intersite spin flips),
 CoulombIntra, CoulombInter and Hund. The shared C 1.5.0 checks exclude
-a positive guide epsilon, Twist, reweighting and OptTrans. Resident FSZ
-supports Gutzwiller, Jastrow, DH2 and DH4 projections. The one-hop and
+a positive guide epsilon, Twist, reweighting and OptTrans. Real FSZ
+supports Gutzwiller, Jastrow, DH2 and DH4 projections. Complex FSZ supports
+Gutzwiller and Jastrow. The one-hop and
 two-hop terms include the DH change of the final occupation. The
 candidate rebuild check still uses the bare Pfaffian ratio.
 
@@ -341,3 +342,25 @@ with no accepted rows. The host checks the totals once before reporting.
 Zero checked rows or more than 1% rejected stops measurement. The
 [C fault injection](../../tests/fixtures/fsz_lanczos_809/README.md) checks
 that 1/100 warns and retains 99 rows while 1/99 stops.
+
+## Complex general orbitals (#1011)
+
+The transfer products use complex coefficients and interleaved FP64
+Green values. The first and second powers retain their phases. The
+moment reduction conjugates the left factor and returns the 16 real
+parts printed by C. The support check also needs the imaginary part
+of M02, whereas M11 is the squared magnitude of the local energy.
+The final download therefore adds 17 doubles for Im M02 across the bin
+and up to 16 blocks. The shared CPU support analyzer uses both components
+when computing the block error and score.
+
+The tenferro stream owns the tiled buffers and runs the existing complex
+Green and Pfaffian kernels. The ordered reduction partitions accepted
+samples after candidate checks. No host transfer is needed between
+windows. The [complex_free replay](../../tests/fixtures/fsz_lanczos_809)
+uses 64 labelled C configurations in one or 16 windows and deliberately
+splits transfer products across tiles. It checks the energy, both Green
+components, moments, estimate and strict support diagnostics. In this
+case Im M02 is approximately -0.42916814. A separate two-plane test
+checks an imaginary one-hop ratio, a nodal return hop and a singular
+candidate. A nonfinite imaginary component of H² rejects the sample.

@@ -1,12 +1,40 @@
-// C lslocgrn_fsz.c lsOuterReal. The endpoint product evaluator need not
+// Same one-hop ratio as opt_energy_terms_c. FSZ uses spin-orbital labels
+// directly, so split=n and no additional spin offset is applied.
+__device__ rcx opt_single_ratio(const rcx* inverse_row, const rcx* slater_row,
+    const int* e, int n, int split, int ns, int lane) {
+  rcx sum=rc(0.,0.);
+  for (int j=lane;j<n;j+=32)
+    sum=rc_add(sum,rc_mul(inverse_row[j],slater_row[e[j]+(j>=split?ns:0)]));
+  return rc_neg(rc_warp_sum(sum));
+}
+
+__device__ double fsz_accumulate(double ip, double qp, double ratio, double pf) {
+  return ip+qp*(ratio*pf);
+}
+__device__ rcx fsz_accumulate(rcx ip, rcx qp, rcx ratio, rcx pf) {
+  return rc_add(ip,rc_mul(qp,rc_mul(ratio,pf)));
+}
+__device__ double fsz_ratio_abs(double ip, double overlap) {
+  return fabs(ip/overlap);
+}
+__device__ double fsz_ratio_abs(rcx ip, rcx overlap) {
+  return rc_abs(rc_div(ip,overlap));
+}
+__device__ int resident_refactor_walker(rcx* inv, rcx* pf, int* valid, const int* rs,
+    const rcx* slater, int n, int nq, int n2, rcx* fac, rcx* work, rcx* vec) {
+  return rc_refactor_walker(inv,pf,valid,rs,slater,n,nq,n2,fac,work,vec);
+}
+
+// C lslocgrn_fsz.c. The endpoint product evaluator need not
 // divide by intermediate amplitudes. Check the C rebuild status separately,
 // using the resident factorization scratch without touching the live inverse.
 // Output 0 = skipped before checking, -1 = rejected, 1 = eligible.
-extern "C" __global__ void opt_fsz_lanczos_candidates(double* eligible,
+template <class T>
+__device__ void fsz_lanczos_candidates(double* eligible,
     const int* ops, const int* ele, const int* lookup, const int* valid,
-    const double* slater, const double* inv, const double* pf, const double* qp,
-    const double* overlap, double* tmp_inv, double* tmp_pf, int* tmp_valid,
-    double* fac, double* work, int ns, int n, int nq, int transfers, const int* error) {
+    const T* slater, const T* inv, const T* pf, const T* qp,
+    const T* overlap, T* tmp_inv, T* tmp_pf, int* tmp_valid,
+    T* fac, T* work, int ns, int n, int nq, int transfers, const int* error) {
   const int w=blockIdx.x, tid=threadIdx.x, n2=2*ns;
   if (*error) return;
   if (!opt_all_valid(valid,w,nq)) {
@@ -15,7 +43,7 @@ extern "C" __global__ void opt_fsz_lanczos_candidates(double* eligible,
   }
   extern __shared__ char candidate_mem[];
   int* rs=reinterpret_cast<int*>(candidate_mem);
-  double* vec=reinterpret_cast<double*>(rs+((n+1)&~1));
+  T* vec=reinterpret_cast<T*>(rs+((n+1)&~1));
   const int* cfg=ele+(size_t)w*n;
   const int* map=lookup+(size_t)w*n2;
   const size_t plane=(size_t)w*nq, offset=plane*n*n;
@@ -27,14 +55,14 @@ extern "C" __global__ void opt_fsz_lanczos_candidates(double* eligible,
     if (tid<32) {
       // Branch on the bare projected Pfaffian ratio, before Gutzwiller
       // and Jastrow factors. At a node C uses direct two-hop products.
-      double ip=0.;
+      T ip{};
       for (int q=0;q<nq;++q) {
-        const double* row=inv+(plane+q)*n*n+(size_t)slot*n;
-        const double* s=slater+((size_t)q*n2+dst)*n2;
-        double ratio=opt_single_ratio(row,s,cfg,n,n,ns,tid);
-        ip+=qp[q]*(ratio*pf[plane+q]);
+        const T* row=inv+(plane+q)*n*n+(size_t)slot*n;
+        const T* s=slater+((size_t)q*n2+dst)*n2;
+        T ratio=opt_single_ratio(row,s,cfg,n,n,ns,tid);
+        ip=fsz_accumulate(ip,qp[q],ratio,pf[plane+q]);
       }
-      if (!tid) rebuild=fabs(ip/overlap[w])>1.e-12;
+      if (!tid) rebuild=fsz_ratio_abs(ip,overlap[w])>1.e-12;
     }
     for (int j=tid;j<n;j+=blockDim.x) rs[j]=j==slot?dst:cfg[j];
     __syncthreads();
@@ -47,4 +75,22 @@ extern "C" __global__ void opt_fsz_lanczos_candidates(double* eligible,
     }
   }
   if (!tid) eligible[w]=1.;
+}
+
+extern "C" __global__ void opt_fsz_lanczos_candidates(double* eligible,
+    const int* ops, const int* ele, const int* lookup, const int* valid,
+    const double* slater, const double* inv, const double* pf, const double* qp,
+    const double* overlap, double* tmp_inv, double* tmp_pf, int* tmp_valid,
+    double* fac, double* work, int ns, int n, int nq, int transfers, const int* error) {
+  fsz_lanczos_candidates(eligible,ops,ele,lookup,valid,slater,inv,pf,qp,overlap,tmp_inv,
+      tmp_pf,tmp_valid,fac,work,ns,n,nq,transfers,error);
+}
+
+extern "C" __global__ void opt_complex_fsz_lanczos_candidates(double* eligible,
+    const int* ops, const int* ele, const int* lookup, const int* valid,
+    const rcx* slater, const rcx* inv, const rcx* pf, const rcx* qp,
+    const rcx* overlap, rcx* tmp_inv, rcx* tmp_pf, int* tmp_valid,
+    rcx* fac, rcx* work, int ns, int n, int nq, int transfers, const int* error) {
+  fsz_lanczos_candidates(eligible,ops,ele,lookup,valid,slater,inv,pf,qp,overlap,tmp_inv,
+      tmp_pf,tmp_valid,fac,work,ns,n,nq,transfers,error);
 }

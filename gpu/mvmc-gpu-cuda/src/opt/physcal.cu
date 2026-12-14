@@ -111,11 +111,11 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
     if (row==0) square=physcal_warp_sum(tid<8?partial[16+tid]:0.0);
     if (!tid) {
       const double divisor=sample_total?*sample_total:(double)walkers;
-      const double mr=re/divisor, mi=im/divisor;
+      const double mr=divisor ? re/divisor : 0., mi=divisor ? im/divisor : 0.;
       means[2*row]+=sample_total?re:mr;
       means[2*row+1]+=sample_total?im:mi;
       if (row==0) {
-        window_energy[0]=mr; window_energy[1]=mi; window_energy[2]=square/divisor;
+        window_energy[0]=mr; window_energy[1]=mi; window_energy[2]=divisor ? square/divisor : 0.;
         if (sample_total) window_energy[3]=divisor;
       }
       else if (window_greens) { window_greens[2*(row-1)]=mr; window_greens[2*(row-1)+1]=mi; }

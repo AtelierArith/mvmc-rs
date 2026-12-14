@@ -193,10 +193,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     int ra = da + (a >= split ? ns : 0), rk = dk + (k >= split ? ns : 0);
     rcx ratio;
     if (k < 0) {
-      rcx sum = rc(0.0, 0.0);
-      for (int j = lane; j < n; j += 32)
-        sum = rc_add(sum, rc_mul(M[a * n + j], S[ra * n2 + e[j] + (j >= split ? ns : 0)]));
-      ratio = rc_neg(rc_warp_sum(sum));
+      ratio = opt_single_ratio(M + a * n, S + (size_t)ra * n2, e, n, split, ns, lane);
     } else {
       rcx pa = rc(0, 0), pb = rc(0, 0), qa = rc(0, 0), qb = rc(0, 0), bma = rc(0, 0);
       for (int i = lane; i < n; i += 32) {

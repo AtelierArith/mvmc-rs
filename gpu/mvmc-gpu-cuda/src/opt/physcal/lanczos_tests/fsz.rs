@@ -8,16 +8,28 @@ pub(super) fn fixture() -> PathBuf {
 
 #[test]
 fn lanczos_fsz_accepts_only_path_zero_and_mode_one() {
-    for case in ["real_fixed", "real_free"] {
+    for (case, restart, complex) in [
+        ("real_fixed", "initial_real.dat", false),
+        ("real_free", "initial_real.dat", false),
+        ("complex_free", "initial_complex.dat", true),
+    ] {
         let root = fixture();
         let model = Model::prepare_physcal(
             &root.join(format!("namelist_{case}.def")),
             &OptConfig::default(),
-            Some(&root.join("initial_real.dat")),
+            Some(&root.join(restart)),
         )
         .unwrap();
-        assert!(model.fsz && !model.complex);
-        assert_eq!(model.spin_free, case == "real_free");
+        assert!(model.fsz);
+        assert_eq!(model.complex, complex);
+        assert_eq!(model.spin_free, case != "real_fixed");
+        if complex {
+            for onsite in [false, true] {
+                assert!(model.data.transfer_terms.iter().any(|t| {
+                    t.spin1 != t.spin2 && (t.site1 == t.site2) == onsite && t.value.im != 0.
+                }));
+            }
+        }
         assert_eq!(
             model.data.transfer_terms.iter().any(|t| t.spin1 != t.spin2),
             model.spin_free
@@ -111,6 +123,7 @@ pub(super) fn check(result: PhysCalResult, dir: &Path) {
     }
     let first = result.lanczos.unwrap();
     assert!(first.guide.is_none() && first.corrected.is_none());
+    assert_eq!(first.mode, SupportMode::Strict);
     // Same contraction and block-reduction allowance as the normal orbital replay.
     close("QQQQ", &first.moments, &read("ls_qqqq"), 5e-11, 5e-11);
     close(
@@ -166,6 +179,30 @@ fn lanczos_fsz_replays_c_samples() {
             let before = raw_exec_counters();
             with_raw_exec(backend, "fsz.replay", |exec| m.observe(exec, &state, 0)).unwrap();
             corrected::resident_only(raw_exec_counters() - before);
+            check(m.result(backend, &state)?, &dir);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for complex FSZ first-step moments and support blocks"]
+fn lanczos_fsz_complex_replays_c_samples() {
+    with_runtime(0, |backend| {
+        let root = fixture();
+        let path = root.join("namelist_complex_free.def");
+        let dir = root.join("expected_complex_free");
+        let ele = samples(&dir, true, 64);
+        // With four walkers each of C's eight support blocks spans two
+        // windows. M02 has a nonzero imaginary part, while M11 is real.
+        for walkers in [64, 4] {
+            let (state, mut m) =
+                corrected::prepare(backend, &path, "initial_complex.dat", walkers, 64 / walkers)?;
+            let ls = m.lanczos.as_mut().unwrap();
+            assert!(ls.tile > 13);
+            ls.tile = 13;
+            fsz_reject::replay(backend, &state, &m, &ele);
             check(m.result(backend, &state)?, &dir);
         }
         Ok(())
