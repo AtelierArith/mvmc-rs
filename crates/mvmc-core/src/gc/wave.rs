@@ -13,7 +13,7 @@ use tenferro_tensor::{
 /// gc_exact_sum.c compares integer sums of positive and negative binary64
 /// significands in units of 2^-1074. The largest term needs 2098 bits, and
 /// at most INT_MAX terms can contribute another 31 bits.
-fn exact_zero(values: &[C]) -> Result<bool, String> {
+pub fn exact_zero(values: &[C]) -> Result<bool, String> {
     let mut zero = true;
     for part in [false, true] {
         let mut sums = [[0u64; 34]; 2];
