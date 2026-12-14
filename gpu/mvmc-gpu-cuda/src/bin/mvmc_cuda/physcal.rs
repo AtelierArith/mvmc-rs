@@ -14,7 +14,7 @@ Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.d
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 First-step Hubbard NLanczosMode=1 additionally exports zvo_ls_{support,qqqq,out}_NNN.dat.
-NLanczosEstimatorMode=1 writes only HEAD_pl_out_NNN.dat for one balanced four-site bin.
+NLanczosEstimatorMode=1 writes only HEAD_pl_out_NNN.dat for one balanced 2-8 site bin.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -48,7 +48,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         if Path::new(&file).file_name() != Some(file.as_ref()) {
             return Err("CDataFileHead must be a file prefix within the output directory".into());
         }
-        let model = mvmc_gpu_cuda::stabilized::FourSiteLanczos::from_input(input, &paths[1])?;
+        let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input(input, &paths[1])?;
         let devices = cuda_devices().map_err(|e| e.to_string())?;
         let id = devices.first().ok_or("no visible CUDA devices")?.id();
         let mut engine = CudaEngine::open(id).map_err(|e| e.to_string())?;
