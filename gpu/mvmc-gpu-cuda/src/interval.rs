@@ -25,6 +25,8 @@ pub use resident::{ResidentFailure, ResidentInterval};
 /// The NVRTC module: the batched Pfaffian (`pfinv_f64`), the interval kernel and the rebuild
 /// helpers, compiled once per process/thread.
 pub const INTERVAL_MODULE: &str = concat!(
+    include_str!("resident_guide.cuh"),
+    "\n",
     include_str!("resident_status.cuh"),
     "\n",
     include_str!("fmad_probe.cuh"),

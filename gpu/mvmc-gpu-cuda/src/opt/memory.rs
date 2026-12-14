@@ -47,9 +47,15 @@ impl Budget {
         // Electron list, occupancy, lookup, projection counts, initialization
         // tape and scratch. Derivative rows and energy terms live alongside.
         walker += 4 * (n + 2 * ns + 2 * ns + g.nproj as u128 + (n + 2 * ns + 16) + (n + ns));
+        // PhysCal reuses one sample buffer. Guided support rows span the
+        // entire bin, with separate sampled logs and weights for one window.
+        if !derivatives && m.data.modpara.lanczos_guide_eps > 0. {
+            walker += 8 * (2 + 3 * windows as u128);
+        }
+        let samples = if derivatives { windows as u128 } else { 1 };
         walker += 8
             * (m.energies.len() as u128
-                + windows as u128 * ((sr + 1) * lanes + u128::from(m.data.modpara.reweight == 1)));
+                + samples * ((sr + 1) * lanes + u128::from(m.data.modpara.reweight == 1)));
         let words = if m.projected_path == 0 {
             5
         } else {
@@ -183,6 +189,10 @@ mod tests {
         let g = geometry(768);
         let real = Budget::new(g, &m, false, 0, 1).unwrap();
         assert!(real.walker >= 32 * 256 * 256 * 32);
+        m.data.modpara.lanczos_guide_eps = 0.125;
+        let guided = Budget::new(g, &m, false, 0, 8).unwrap();
+        assert_eq!(guided.walker - real.walker, 8 * (2 + 3 * 8));
+        m.data.modpara.lanczos_guide_eps = 0.;
         m.complex = true;
         let complex = Budget::new(g, &m, false, 0, 1).unwrap();
         assert_eq!(

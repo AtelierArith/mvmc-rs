@@ -894,7 +894,8 @@ impl Model {
             if m.lanczos_mode != 1
                 || m.lanczos_step != 1
                 || m.lanczos_estimator_mode != 0
-                || m.lanczos_guide_eps != 0.
+                || !m.lanczos_guide_eps.is_finite()
+                || m.lanczos_guide_eps < 0.
                 || !matches!(m.lanczos_support_mode, 0 | 1)
                 || !matches!(m.nex_update_path, 0 | 1)
                 || complex
@@ -907,7 +908,7 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU NLanczosMode=1 requires first-step real normal Hubbard, Transfer/CoulombIntra, path 0 or 1, no guide, RBM, OptTrans, BackFlow or DH".into());
+                return Err("resident GPU NLanczosMode=1 requires first-step real normal Hubbard, Transfer/CoulombIntra, path 0 or 1, no RBM, OptTrans, BackFlow or DH".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())

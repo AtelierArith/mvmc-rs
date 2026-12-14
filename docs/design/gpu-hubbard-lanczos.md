@@ -4,9 +4,10 @@ The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
 runner accepts `NLanczosMode=1` for real normal orbitals with Transfer and
 CoulombIntra, Gutzwiller and Jastrow factors, including spin and momentum
 projection. The measurement requires `NLanczosStep=1`,
-`NLanczosEstimatorMode=0`, `DLanczosGuideEps=0`, one split and the same
-Hamiltonian on both sides. Path 1 enables sampler repair
-by default. On path 0, requesting repair or drift logging is an error.
+`NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
+Hamiltonian on both sides. Unguided path 1 enables sampler repair
+by default. On path 0 or with a positive guide epsilon, requesting repair
+or drift logging is an error.
 The runner also rejects local
 spins, general orbitals, complex parameters, RBM, DH, BackFlow, OptTrans
 and Lanczos-corrected Green functions.
@@ -58,6 +59,31 @@ fixture at seed 79, walker 4 otherwise starts at [1, 0, 0, 1], where a
 direct expansion cancels to zero but elimination gives log magnitude
 −33.964. The corrupted rank update first changes the decision at move 4.
 
+## Near-zero guide
+
+For positive `DLanczosGuideEps`, let P be the signed sum of weighted
+Pfaffians and A the sum of the absolute values of those same terms.
+Initialization, proposals and rebuilds use G = max(|P|, √ε A). A walker
+can cross P = 0 if G is positive. The acceptance test compares one XORWOW
+uniform to exp(2 (ΔlogProj + (log Gnew − log Gold))) and rejects nonfinite
+ratios as in C 1.5.0 `vmcmake_real.c`. The proposal packet is unchanged.
+
+The ordered projection runs inside each resident walker block, on the
+tenferro CUDA stream. The proposed Pfaffians live in block-local storage.
+A separate tenferro tensor reduction would need global staging and a
+kernel boundary inside the move loop. Its reduction order could also
+change whether cancelling terms give an exact zero.
+
+Measurement saves the sampled log G before refactoring. The importance
+weight uses the refactored log |P| and the stored sampling density,
+including the projection term on both sides. Zero-amplitude rows contribute
+no weight. The bin normalizes by the total positive weight even when it is
+tiny. The additional `zvo_nzguide_NNN.dat` records epsilon, sample count,
+floor hits, exact zeros, skips, weight sum, squared-weight sum, minimum
+weight and maximum A/|P|. Support blocks partition valid rows in sample
+order. Three doubles per sample stay on the device until the final block
+reduction. See the [C fixtures](../../tests/fixtures/guide_809/README.md).
+
 ## Measurement
 
 Each window refactors the occupied planes on the device. Write H = D + T
@@ -72,8 +98,9 @@ rank-update path.
 The pair table is tiled to at most 65,536 operators and 1,048,576 FP64
 values (or one column when there are more walkers). Two powers per walker
 remain on the device. The CUDA kernel reduces moments and block sums in
-window-major, walker-minor order. The final download adds 48 doubles
-(384 bytes) per run. The shared CPU support analysis and Lanczos solver
+window-major, walker-minor order. The unguided final download adds 48 doubles
+(384 bytes) per run. Guided runs also return the diagnostic and support
+summaries and one weight total per window. The shared CPU support analysis and Lanczos solver
 operate on these summaries. The tenferro CUDA stream owns the allocations
 and orders the launches. The ordered reduction includes block selection
 and uses no additional host synchronization.
@@ -97,3 +124,19 @@ result used 27 uploads (5,068 bytes), four downloads (884 bytes) and
 13 synchronizations including one initial retry. The measurement itself had no explicit transfers.
 The A100 and C MPI benchmark comparison
 remains open in [#747](https://github.com/AtelierArith/mvmc-rs/issues/747).
+
+### Guided replay and traffic (#979)
+
+The guided tests replay 256 saved C configurations for each of the base,
+tiny-weight and cancellation inputs. The cancellation bin has two exact
+zeros and 254 support rows. As in C, a bin with exact zeros or numerical
+skips emits a warning against using its Lanczos moments. A separate tape
+test checks transitions through a node and the next 32 RNG words.
+
+On witch (RTX 3060, Linux x86_64, Cargo test profile), the four-site
+`lanczos_guide_repeats_resident_windows` run with 32 walkers, 24 warmup
+moves, six moves per window and 20 windows took 1.89 s on the first call
+and 9.64 ms with the engine warm. Both calls include input setup through
+result transfer. The tenferro raw execution counters recorded 27 uploads
+(7,596 bytes), three downloads (1,256 bytes) and 11 synchronizations per
+call. The saved-sample measurement check observed no host transfers.

@@ -42,3 +42,79 @@ for name in out nzguide; do
   sed 's/[[:space:]]*$//' "output/zvo_${name}_001.dat" > "$fixture/expected/tiny_weights_$name.dat"
 done
 ```
+
+## Fixed configurations for resident CUDA (#979)
+
+[The diagnostic script](../../../c_toolbox/guide_979/rows.sh) evaluates
+each of the 16 up/down pairs once, before the first sample in C
+`VMCMainCal`. It calls the production projection counters, real Pfaffian
+factorization and `NearZeroGuideEvaluate` at epsilon 0.125. For each pair it
+forms the saved log density from the fresh guide and uses
+`NearZeroGuideWeight` for nonzero overlaps. These rows isolate measurement
+from differences between the C SFMT and GPU XORWOW trajectories.
+
+* `expected/guide_rows.dat` uses the original inputs above.
+* `expected/cancel_rows.dat` replaces `qptransidx.def` with
+  `cancel_qptransidx.def` and `zqp_opt.dat` with `cancel.dat`. Weights
+  1, −1, 0, 0 and equal orbital entries (0,0) and (1,1) give exact
+  cancellation at up = down = 0, with nonzero individual Pfaffians.
+  The unmodified C sampler reported two exact zeros and zero numerical
+  skips in this bin. C warns against using its Lanczos moments.
+
+Columns are up site, down site, absolute overlap, sum of absolute terms,
+log absolute overlap, log guide amplitude before projection, floor flag,
+log projection, stored log guide density, weight and sum of absolute
+terms divided by absolute overlap. A zero overlap has log value `-inf`.
+The weight and ratio columns then contain zero placeholders because C
+records the zero, forces the minimum weight to zero and skips the sample
+before division.
+
+Use a serial Linux x86_64 C v1.5.0 build as above, with CMake Unix
+Makefiles, GCC 13.3.0 and OpenBLAS 0.3.26. Pass the unpacked source root
+and its build directory in paths without spaces. Run from the Rust root.
+
+```bash
+c_toolbox/guide_979/rows.sh "$source_root" "$build"
+```
+
+The script verifies the SHA-256 hashes of the affected sources and header,
+inserts the diagnostic after line 400 of a scratch copy of `vmccal.c` and
+rebuilds only `vmcmain.c.o` with the original flags. The original and
+instrumented executables must produce identical output, Lanczos, support
+and guide files for both inputs.
+
+For replay of a complete C bin, `expected/tiny_weights_state.txt` and
+`expected/cancel_state.txt` contain the `ele_idx` line from the #805 probe.
+Each line holds 256 consecutive up/down pairs. The cancellation case has
+256 samples in `cancel_nzguide.dat` and 254 contributing samples in
+`cancel_ls_support.dat`. To regenerate, set `vmc` and `probe` as in the
+first section and run in Bash from the Rust root after generating the
+two cancellation inputs.
+
+```bash
+set -eu
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+fixture="$PWD/tests/fixtures/guide_809"
+work=$(mktemp -d)
+for kind in tiny_weights cancel; do
+  mkdir "$work/$kind"
+  cd "$work/$kind"
+  cp "$fixture"/*.{def,dat} .
+  if test "$kind" = tiny_weights; then
+    sed -i 's/^DLanczosGuideEps .*/DLanczosGuideEps 1e20/' modpara.def
+  else
+    cp cancel_qptransidx.def qptransidx.def
+    cp cancel.dat zqp_opt.dat
+  fi
+  "$vmc" -e namelist.def zqp_opt.dat >c.log 2>&1
+  mv output original
+  "$probe" -e namelist.def zqp_opt.dat >probe.log 2>&1
+  for f in zvo_{out,ls_out,ls_qqqq,ls_support,nzguide}_001.dat; do
+    cmp "original/$f" "output/$f"
+  done
+  grep '^ele_idx ' state_dump_000.txt >"$fixture/expected/${kind}_state.txt"
+done
+for name in out nzguide ls_support; do
+  sed 's/[[:space:]]*$//' "$work/cancel/original/zvo_${name}_001.dat" >"$fixture/expected/cancel_$name.dat"
+done
+```

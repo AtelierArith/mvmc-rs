@@ -46,7 +46,7 @@ extern "C" __global__ void opt_slater_f_c(rcx* slater, const rcx* params, const 
 // opt_initial_commit with complex tables and weights.
 extern "C" __global__ void opt_initial_commit_c(int* pending, const int* candidate,
     const int* status, const rcx* out, const rcx* newpf, const rcx* weights, const double* logs,
-    rcx* inv, rcx* pf, double* logip, int* aw, int* remaining, int n, int nq) {
+    rcx* inv, rcx* pf, double* logip, int* aw, int* remaining, int n, int nq, double /* guide_scale */) {
   int w = blockIdx.x;
   if (!pending[w]) return;
   __shared__ int good;
