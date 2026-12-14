@@ -96,6 +96,7 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_derivatives",
     "opt_energy_terms",
     "opt_fsz_lanczos_candidates",
+    "opt_bf_lanczos_candidates",
     "opt_complex_fsz_lanczos_candidates",
     "opt_energy_fallback",
     "opt_cofactors",
@@ -1319,6 +1320,10 @@ impl State {
             )?;
             // A single window may have zero weight. Validate the combined
             // normalization only once every sample has been evaluated.
+            // BackFlow Lanczos computes its own total after candidate rejection.
+            if self.resident.backflow.is_some() && self.model.data.modpara.lanczos_mode == 1 {
+                return Ok(());
+            }
             if self.sample_start + g.walkers < self.samples {
                 return Ok(());
             }

@@ -69,7 +69,7 @@ impl FszLanczos {
                 "FSZ Lanczos state or contract failure on another MPI rank".into()
             }));
         }
-        crate::lanczos::validate_fsz_lanczos_counts(checked, rejected)?;
+        crate::lanczos::validate_lanczos_counts(checked, rejected, false)?;
         if rejected > 0 && reducer.is_output_root() {
             eprintln!("warning: FSZ Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
         }

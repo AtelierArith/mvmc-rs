@@ -905,13 +905,12 @@ impl Model {
                 || m.lanczos_guide_eps < 0.
                 || !matches!(m.lanczos_support_mode, 0 | 1)
                 || nrbm != 0
-                || !backflow.is_empty()
                 || data.independent_lanczos()
                 || !data.n_body_inter_all.is_empty()
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU Lanczos requires first-step real or complex orbitals without RBM or BackFlow. Normal orbitals support modes 1 and 2. General orbitals require mode 1, path 0, diagonal and Transfer terms.".into());
+                return Err("resident GPU Lanczos requires first-step real or complex orbitals without RBM. Normal orbitals support modes 1 and 2. BackFlow and general orbitals require mode 1 with diagonal and Transfer terms. General orbitals require path 0.".into());
             }
             let switch = |name| {
                 parse_repair_switch(std::env::var_os(name).as_deref()).map_err(|e| e.to_string())

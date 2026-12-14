@@ -72,17 +72,17 @@ extern "C" __global__ void ls_guide_weights(double* stats, double* weights,
 }
 
 // Guided H2 failures remove only the QQQQ and support rows (vmccal.c).
-// FSZ failures remove the entire sample before any observable is summed.
+// FSZ and BackFlow failures remove the entire sample before any observable is summed.
 extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double* total,
-    double* rows, const double* powers, int walkers, int window, int steps, const int* error,
-    int fsz, int inject, int complex_mode) {
+    double* rows, double* powers, int walkers, int window, int steps, int* error,
+    int check_rows, int inject, int complex_mode, int real_bf_fsz) {
   if (*error) return;
   double* stats=out+48;
-  // Complex FSZ adds Im M02 for the bin and for each of its 16 blocks.
+  // Complex storage adds Im M02 for the bin and for each of its 16 blocks.
   const int stride=3+complex_mode;
   double* imag=out+75;
   if (complex_mode && !window) for (int i=0;i<17;++i) imag[i]=0.;
-  if (fsz && !window) for (int i=0;i<8;++i) stats[i]=0.;
+  if (check_rows && !window) for (int i=0;i<8;++i) stats[i]=0.;
   *total=0.;
   for (int w=0;w<walkers;++w) {
     double* row=rows+stride*((size_t)window*walkers+w);
@@ -92,10 +92,11 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
     double h1=powers[a], h2=powers[b];
     double im1=complex_mode?powers[a+1]:0., im2=complex_mode?powers[b+1]:0.;
     if (!isfinite(h1) || !isfinite(im1)) {
-      if (!fsz) ++stats[3];
+      if (!check_rows) ++stats[3];
       weights[w]=0.; continue;
     }
-    if (fsz) {
+    if (check_rows) {
+      if (weights[w]==-2.) { atomicCAS(error,0,RESIDENT_REBUILD); return; }
       ++stats[0];
       if (window*walkers+w==inject) {
         if (complex_mode) im2=0./0.;
@@ -106,9 +107,15 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
         if (stats[1]<3.) {
           int pos=2+2*(int)stats[1];
           stats[pos]=window*walkers+w;
-          stats[pos+1]=weights[w]<0.;
+          stats[pos+1]=weights[w]==-1.;
         }
         ++stats[1]; weights[w]=0.; continue;
+      }
+      if (real_bf_fsz) {
+        if (fabs(im1)>1.e-10+1.e-9*fabs(h1) || fabs(im2)>1.e-10+1.e-9*fabs(h2)) {
+          atomicCAS(error,0,RESIDENT_BF_IMAG); return;
+        }
+        powers[a+1]=powers[b+1]=im1=im2=0.;
       }
     }
     double weight=weights[w];

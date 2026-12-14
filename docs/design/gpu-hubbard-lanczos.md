@@ -11,7 +11,7 @@ Sampler repair defaults on for real normal unguided mode 1 with path 1. Elsewher
 requesting repair or drift logging is an error. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
 For real and complex general orbitals, mode 1 supports path 0 and spin-changing Transfer
-terms as described below. RBM and BackFlow are excluded.
+terms as described below. BackFlow has the narrower mode 1 contract below. RBM is excluded.
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains
@@ -392,3 +392,38 @@ intersite repulsion. It checks 256 labelled configurations in both
 modes. The [four-translation fixture](../../tests/fixtures/lanczos2_809/README.md)
 independently checks energy and the unshifted second-order support
 statistics shared with the second step.
+
+## BackFlow (#1015)
+
+Real and complex BackFlow use mode 1 with diagonal and Transfer terms.
+Normal orbitals allow reweighting. General orbitals require path 0 and
+unit weights. Both use one spin-quadrature point. A moved electron can
+change every occupied pairing, so the existing BackFlow gather and
+Pfaffian routines evaluate the whole endpoint on the tenferro stream.
+The candidate check reuses the detached factorization buffers after
+the tiled products finish. It preserves the sampling inverse and, for
+reweighting, the log amplitude saved by the sampler.
+
+The canonical normal path checks every allowed hop by rebuilding the
+candidate. With a single positive identity translation on the default
+normal path, or for general orbitals, only a bare Pfaffian ratio above
+1e-12 in magnitude requires this check. At a node the ordered two-hop
+product may still contribute. Singular rebuilds and nonfinite local
+vectors remove the row from all observables before normalization.
+The C bin rejection threshold applies across windows. Real general
+orbitals also enforce the C imaginary tolerance of 1e-10 + 1e-9 |Re|
+for H and H² before retaining their real parts.
+
+Tests replay [normal](../../tests/fixtures/backflow_805/README.md)
+and [general](../../tests/fixtures/backflow_fsz_809/README.md) C samples.
+Replacing three unit-weight rows A,B,B by A,A,B with weights 0.5,0.5,2
+preserves each reference sum and changes the effective sample count.
+The replay checks both properties across 32 windows.
+
+With the default 64-walker XORWOW stream the normal complex example
+stops at strict support (score about 7.034). CPU replay of the same
+proposal packets verifies the configurations, acceptance counts,
+continuation of the RNG stream, both powers and the support decision.
+The saved C/SFMT configurations pass strict support. The normal real
+example explicitly requests experimental diagnostics and its estimate
+must not be used as a physical benchmark.
