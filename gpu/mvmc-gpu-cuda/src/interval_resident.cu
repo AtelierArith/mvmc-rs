@@ -11,20 +11,20 @@ extern "C" __global__ void interval_resident_hop(
     int* valid, double* fac, double* work, const int* loc, double exchange_fraction,
     const int* dh, int n2dh, int n4dh, const int* rbm, const double* rbmw, double* theta,
     int nneuron, int fsz, int spin_free, double flip_fraction, int projected_words,
-    int projected_path, int weighted_moves) {
+    int projected_path, int weighted_moves, double *history, int repair, int logging) {
   if (*error) return;  // block-uniform; previous launch owns the error flag
   if (n == 128 && !projected_words) {
     interval_hop_impl<true>(ele, occ, inv, pf, aw, logip, slater, weights, gutz, jast,
       params, tape, total_hops, hop_off, 128, ne, nsite, nqp, qp_groups, ngutz,
       nproj, exchange_fraction, hops_done, rebuild, accepts,
       n >= 128 && delayed_updates ? delayed : nullptr, flush, valid, fac, work, error, loc, dh, n2dh, n4dh, rbm, rbmw, theta, nneuron,
-      fsz, spin_free, flip_fraction, 0, 0, weighted_moves);
+      fsz, spin_free, flip_fraction, 0, 0, weighted_moves, history, repair, logging);
   } else {
     interval_hop_impl<true, true>(ele, occ, inv, pf, aw, logip, slater, weights, gutz, jast,
       params, tape, total_hops, hop_off, n, ne, nsite, nqp, qp_groups, ngutz,
       nproj, exchange_fraction, hops_done, rebuild, accepts,
       n >= 128 && delayed_updates ? delayed : nullptr, flush, valid, fac, work, error, loc, dh, n2dh, n4dh, rbm, rbmw, theta, nneuron,
-      fsz, spin_free, flip_fraction, projected_words, projected_path, weighted_moves);
+      fsz, spin_free, flip_fraction, projected_words, projected_path, weighted_moves, history, repair, logging);
   }
   // interval_hop_impl publishes accepts from thread 0 of the same block.
   if (threadIdx.x == 0) total_accepts[blockIdx.x] += accepts[blockIdx.x];
@@ -37,7 +37,7 @@ extern "C" __global__ void interval_resident_hop(
 extern "C" __global__ void interval_resident_factor(
     const int* rebuild, const int* error, const int* ele, const double* slater,
     double* A, double* W, double* OUT, double* PF, int* ST,
-    int n, int ne, int nsite, int nqp) {
+    int n, int ne, int nsite, int nqp, int check_initial) {
   const int plane = blockIdx.x, w = plane / nqp, q = plane % nqp;
   if (*error || !rebuild[w]) return;
   const size_t offset = (size_t)plane * n * n;
@@ -51,6 +51,25 @@ extern "C" __global__ void interval_resident_factor(
   }
   __syncthreads();
   body_f64(A, W, OUT, PF, ST, n);
+  if (check_initial) {
+    // A rounded nonzero pivot at a node can yield a finite but unusable
+    // inverse. Check the unit diagonal of A A^-1 before initializing the
+    // first Lanczos walk. gamma_n bounds rounding in the n-term dot.
+    __syncthreads();
+    const double nu = n * (1. / 9007199254740992.);
+    const double gamma = nu / (1. - nu);
+    int bad = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const int ri = e[i] + (i >= ne ? nsite : 0);
+      double magnitude = 0.;
+      for (int j = 0; j < n; ++j) {
+        const int rj = e[j] + (j >= ne ? nsite : 0);
+        magnitude += fabs(SLT(slater, q, ri, rj, 2*nsite) * OUT[offset + i*n+j]);
+      }
+      bad |= !isfinite(magnitude) || gamma * magnitude >= 1.;
+    }
+    if (__syncthreads_or(bad) && threadIdx.x == 0) ST[plane] = -1;
+  }
 }
 
 // Publish a walker whose weighted overlap is finite and nonzero, recording
@@ -62,7 +81,7 @@ extern "C" __global__ void interval_resident_factor(
 extern "C" __global__ void interval_resident_commit(
     const int* rebuild, int* error, const int* ST, const double* OUT,
     const double* PF, const double* weights, double* inv, double* pf,
-    double* logip, int* aw, int* valid, int n, int nqp) {
+    double* logip, int* aw, int* valid, int n, int nqp, double *history, int repair) {
   const int w = blockIdx.x;
   if (!rebuild[w]) return;
   __shared__ int good;
@@ -72,7 +91,12 @@ extern "C" __global__ void interval_resident_commit(
     for (int q = 0; q < nqp; ++q)
       ip = __dadd_rn(ip, __dmul_rn(weights[q], PF[w*nqp+q]));
     good = isfinite(ip) && ip != 0.0;
-    log_overlap = log(fabs(ip) + 1e-100);
+    log_overlap = log(fabs(ip) + (repair ? 0. : 1e-100));
+    if (repair) {
+      for (int q = 0; q < nqp; ++q)
+        good &= ST[w*nqp+q] == 0 && PF[w*nqp+q] != 0.0;
+      if (good) RepairHistory(history, w, nqp, 0).reset(PF + w*nqp);
+    }
     if (!good) atomicCAS(error, 0, RESIDENT_REBUILD);
   }
   __syncthreads();

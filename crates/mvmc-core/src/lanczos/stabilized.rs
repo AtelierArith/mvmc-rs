@@ -2,6 +2,7 @@
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
 mod canonical;
+pub use canonical::visit_canonical_row;
 mod scaled;
 mod solver;
 use crate::{reducer::Reducer, run::collective_result, state::VmcOptimizationState};
@@ -341,6 +342,179 @@ impl Schedule {
     }
 }
 
+/// Shared tenferro fit of the aggregated coefficient-chain moments.
+/// Only block totals are needed, so a device sampler can retain the chain.
+#[derive(Debug)]
+pub struct StabilizedFit {
+    /// Eigenvector in the scaled basis, phase fixed at its largest component.
+    pub coeff: Vec<C>,
+    /// Physical second moment of the fitted state.
+    pub second: C,
+    /// Jackknife standard error of the real second moment.
+    pub second_se: f64,
+    /// Retained overlap rank.
+    pub rank: usize,
+    /// Condition number of the retained, equilibrated overlap.
+    pub condition: f64,
+    /// Relative GEVP residual.
+    pub residual: f64,
+    blocks: usize,
+}
+
+/// Final-chain estimates in the stabilized estimator's output convention.
+#[derive(Debug)]
+pub struct StabilizedStatistics {
+    /// Mean complex energy over the final samples.
+    pub energy: C,
+    /// Fitted second moment minus squared final mean energy.
+    pub variance: C,
+    /// Standard error of the real block means.
+    pub energy_se: f64,
+    /// Combined uncertainty from jackknife fits and final block means.
+    pub variance_se: f64,
+}
+
+impl StabilizedFit {
+    /// Format the C version-two report for a completed fit and final chain.
+    pub fn format_report(
+        &self,
+        stats: &StabilizedStatistics,
+        chains: usize,
+        samples: usize,
+        ess: f64,
+        streamed_row_terms: Option<i64>,
+    ) -> String {
+        let total = chains * samples;
+        let blocks = self.blocks;
+        let StabilizedStatistics {
+            energy,
+            variance,
+            energy_se,
+            variance_se,
+        } = *stats;
+        let fit = self;
+        let n = self.coeff.len();
+        let tau = total as f64 / (2. * ess);
+        let rank = fit.rank;
+        let order = n - 1;
+        let (header, label, extra) = if let Some(terms) = streamed_row_terms {
+            (
+                "independent_power_lanczos version=2 basis={Psi,HprimePsi}".to_owned(),
+                " streamed_row_terms",
+                format!(" {terms}"),
+            )
+        } else {
+            (
+                format!("stabilized_power_lanczos version=2 order={order}"),
+                "",
+                "".into(),
+            )
+        };
+        format!("# {header} chains={chains} samples_per_chain={samples} coefficient_samples={total} final_samples={total} blocks={blocks}\n\
+        # energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual{label}\n\
+        {:.18e} {energy_se:.18e} {:.18e} {variance_se:.18e} {:.18e} {:.18e} {tau:.18e} {ess:.18e} {rank} {:.18e} {:.18e}{extra}\n",
+        energy.re,variance.re,energy.im,variance.im,fit.condition,fit.residual)
+    }
+
+    /// C uses the largest divisor in 4..=16 with at least two samples per block.
+    pub fn block_count(length: usize) -> Result<usize, String> {
+        (4..=(length/2).min(16)).rev().find(|&b|length.is_multiple_of(b))
+            .ok_or_else(|| "stabilized Lanczos requires at least 8 samples divisible into 4..16 blocks of at least two".into())
+    }
+
+    /// Fit order one (n=2) or two (n=3) from 4 to 16 equal-size blocks.
+    /// Each block concatenates the column-major overlap, unsymmetrized
+    /// Hamiltonian and squared Hamiltonian matrices in the scaled basis.
+    pub fn from_blocks(n: usize, matrices: &[C]) -> Result<Self, String> {
+        if !(2..=3).contains(&n) {
+            return Err("stabilized Lanczos requires dimension two or three".into());
+        }
+        let width = 3 * n * n;
+        let blocks = matrices.len() / width;
+        if !matrices.len().is_multiple_of(width) || !(4..=16).contains(&blocks) {
+            return Err("expected 4 to 16 complete stabilized Lanczos blocks".into());
+        }
+        if !matrices.iter().all(|z| z.is_finite()) {
+            return Err("nonfinite stabilized Lanczos block".into());
+        }
+        let mut sums = vec![C::ZERO; width];
+        for block in matrices.chunks_exact(width) {
+            for (s, v) in sums.iter_mut().zip(block) {
+                *s += v;
+            }
+        }
+        let mut engine = crate::tenferro_engine::SerialEngine::new();
+        let fit = solver::solve(&mut engine, &sums, n)?;
+        let mut leave = Vec::with_capacity(blocks);
+        for b in matrices.chunks_exact(width) {
+            let without: Vec<_> = sums.iter().zip(b).map(|(s, x)| s - x).collect();
+            leave.push(solver::solve(&mut engine, &without, n)?.second.re);
+        }
+        let count = blocks as f64;
+        let mean = leave.iter().sum::<f64>() / count;
+        let second_se =
+            ((count - 1.) / count * leave.iter().map(|x| (x - mean).powi(2)).sum::<f64>()).sqrt();
+        Ok(Self {
+            coeff: fit.coeff,
+            second: fit.second,
+            second_se,
+            rank: fit.rank,
+            condition: fit.condition,
+            residual: fit.residual,
+            blocks,
+        })
+    }
+
+    /// Combine final-chain block sums with the jackknife from the fit.
+    pub fn statistics(&self, energies: &[C], total: usize) -> Result<StabilizedStatistics, String> {
+        let blocks = self.blocks;
+        if energies.len() != blocks || !total.is_multiple_of(blocks) || total / blocks < 2 {
+            return Err("incompatible stabilized Lanczos final blocks".into());
+        }
+        if !energies.iter().all(|z| z.is_finite()) {
+            return Err("nonfinite stabilized Lanczos energy".into());
+        }
+        let count = blocks as f64;
+        let energy = energies.iter().sum::<C>() / total as f64;
+        let variance = self.second - energy * energy;
+        let energy_se = (energies
+            .iter()
+            .map(|v| (v.re / (total / blocks) as f64 - energy.re).powi(2))
+            .sum::<f64>()
+            / (count * (count - 1.)))
+            .sqrt();
+        let variance_se = self.second_se.hypot(2. * energy.norm() * energy_se);
+        Ok(StabilizedStatistics {
+            energy,
+            variance,
+            energy_se,
+            variance_se,
+        })
+    }
+}
+
+#[test]
+fn stabilized_fit_validates_block_layout_before_solving() {
+    let mut blocks = [C::ZERO; 4 * 12];
+    for (n, len) in [(usize::MAX, 0), (1, 12), (2, 36), (2, 47), (3, 48)] {
+        assert!(StabilizedFit::from_blocks(n, &blocks[..len]).is_err());
+    }
+    // S = I, H = diag(-1, 2), H^2 = diag(1, 4) in every block.
+    for block in blocks.as_chunks_mut::<12>().0 {
+        for (i, x) in [(0, 1.), (3, 1.), (4, -1.), (7, 2.), (8, 1.), (11, 4.)] {
+            block[i] = C::from(x);
+        }
+    }
+    let fit = StabilizedFit::from_blocks(2, &blocks).unwrap();
+    assert!(fit.statistics(&[C::ZERO; 3], 8).is_err());
+    assert!(fit.statistics(&[C::ZERO; 4], 9).is_err());
+    let stats = fit.statistics(&[C::from(-2.); 4], 8).unwrap();
+    assert!(stats.variance.norm() < 32. * f64::EPSILON);
+    assert!(stats.variance_se < 32. * f64::EPSILON);
+    blocks[1] = C::from(f64::NAN);
+    assert!(StabilizedFit::from_blocks(2, &blocks).is_err());
+}
+
 pub(crate) struct Moments {
     pub energy: C,
     pub second: C,
@@ -377,8 +551,7 @@ pub(crate) fn run(
         .checked_mul(chains)
         .ok_or("Lanczos sample overflow")?;
     let length = if independent { total } else { samples };
-    let blocks=(4..=(length/2).min(16)).rev().find(|&b|length.is_multiple_of(b))
-        .ok_or("stabilized Lanczos requires at least 8 samples divisible into 4..16 blocks of at least two")?;
+    let blocks = StabilizedFit::block_count(length)?;
     let interval = (p.nvmc_interval as usize)
         .checked_mul(p.nsite as usize)
         .filter(|&v| v > 0)
@@ -449,27 +622,7 @@ pub(crate) fn run(
         r.allreduce_sum_i64(std::slice::from_mut(&mut terms));
     }
     r.allreduce_sum_c64(&mut matrices);
-    let mut sums = vec![C::ZERO; 3 * n * n];
-    for block in matrices.chunks_exact(sums.len()) {
-        for (s, v) in sums.iter_mut().zip(block) {
-            *s += v;
-        }
-    }
-    let fit = (|| {
-        let mut engine = crate::tenferro_engine::SerialEngine::new();
-        let fit = solver::solve(&mut engine, &sums, n)?;
-        let mut leave = Vec::new();
-        for b in matrices.chunks_exact(sums.len()) {
-            let without: Vec<_> = sums.iter().zip(b).map(|(s, x)| s - x).collect();
-            leave.push(solver::solve(&mut engine, &without, n)?.second.re);
-        }
-        Ok((fit, leave))
-    })();
-    let (fit, leave) = collective_result(fit, r, "Lanczos GEVP")?;
-    let count = blocks as f64;
-    let mean = leave.iter().sum::<f64>() / count;
-    let second_se =
-        ((count - 1.) / count * leave.iter().map(|x| (x - mean).powi(2)).sum::<f64>()).sqrt();
+    let fit = collective_result(StabilizedFit::from_blocks(n, &matrices), r, "Lanczos GEVP")?;
     let coeff: Vec<_> = if independent {
         fit.coeff.iter().map(|&c| Amplitude::new(c, 0.)).collect()
     } else {
@@ -506,35 +659,9 @@ pub(crate) fn run(
         x.reduce(r);
     }
     r.allreduce_sum_f64(std::slice::from_mut(&mut ess));
-    let energy = energies.iter().sum::<C>() / total as f64;
-    let variance = fit.second - energy * energy;
-    let energy_se = (energies
-        .iter()
-        .map(|v| (v.re / (total / blocks) as f64 - energy.re).powi(2))
-        .sum::<f64>()
-        / (count * (count - 1.)))
-        .sqrt();
-    let variance_se = second_se.hypot(2. * energy.norm() * energy_se);
-    let tau = total as f64 / (2. * ess);
-    let rank = fit.rank;
-    let order = n - 1;
-    let (header, label, extra) = if independent {
-        (
-            "independent_power_lanczos version=2 basis={Psi,HprimePsi}".to_owned(),
-            " streamed_row_terms",
-            format!(" {terms}"),
-        )
-    } else {
-        (
-            format!("stabilized_power_lanczos version=2 order={order}"),
-            "",
-            "".into(),
-        )
-    };
-    let text=format!("# {header} chains={chains} samples_per_chain={samples} coefficient_samples={total} final_samples={total} blocks={blocks}\n\
-        # energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual{label}\n\
-        {:.18e} {energy_se:.18e} {:.18e} {variance_se:.18e} {:.18e} {:.18e} {tau:.18e} {ess:.18e} {rank} {:.18e} {:.18e}{extra}\n",
-        energy.re,variance.re,energy.im,variance.im,fit.condition,fit.residual);
+    let stats = fit.statistics(&energies, total)?;
+    let energy = stats.energy;
+    let text = fit.format_report(&stats, chains, samples, ess, independent.then_some(terms));
     let output = (|| {
         if let Some(dir) = dir.filter(|_| r.is_output_root()) {
             let head = &p.c_data_file_head;

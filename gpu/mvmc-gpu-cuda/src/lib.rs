@@ -14,6 +14,7 @@ pub mod interval;
 pub mod opt;
 pub use opt::physcal;
 pub mod pfaffian;
+pub mod stabilized;
 pub mod versions;
 
 use std::sync::Arc;

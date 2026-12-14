@@ -578,7 +578,8 @@ __device__ __forceinline__ void interval_hop_impl(
     const int* loc = nullptr, const int* dh = nullptr, int n2dh = 0, int n4dh = 0,
     const int* rbm = nullptr, const double* rbmw = nullptr, double* theta = nullptr,
     int nneuron = 0, int fsz = 0, int spin_free = 0, double flip_fraction = 0.0,
-    int projected_words = 0, int projected_path = 0, int weighted_moves = 0) {
+    int projected_words = 0, int projected_path = 0, int weighted_moves = 0,
+    double *history = nullptr, int repair = 0, int logging = 0) {
   extern __shared__ char smem_raw[];
   int* rs = reinterpret_cast<int*>(smem_raw);
   double* sh = reinterpret_cast<double*>(rs + ((n + 1) & ~1));
@@ -642,6 +643,8 @@ __device__ __forceinline__ void interval_hop_impl(
   }
   __syncthreads();
 
+  RepairHistory hist(history, w, nqp, logging);
+  __shared__ int refresh;
   double log_old = logip[w];
   int window = aw[w];
   int advanced = 0;
@@ -797,7 +800,7 @@ __device__ __forceinline__ void interval_hop_impl(
     if (tid == 0) {
       double ip_new = 0.0;
       for (int q = 0; q < nqp; ++q) ip_new = __dadd_rn(ip_new, __dmul_rn(weights[q], pfnew[q]));
-      const double log_new = log(fabs(ip_new) + 1e-100);
+      const double log_new = log(fabs(ip_new) + (repair ? 0. : 1e-100));
       // An exchange keeps every site's charge and doublon count, and so does
       // an on-site FSZ spin flip (C UpdateProjCnt_fsz returns for ri == rj).
       const double proj = (paired
@@ -810,7 +813,14 @@ __device__ __forceinline__ void interval_hop_impl(
       const double u = (double)t[projected ? s_acceptance_word : 4] / 4294967296.0;
       // Keep log-space decisions for finite overlaps (including u == 0 and
       // extreme ratios), but never publish an overflowed weighted sum (#564).
-      const int accept = isfinite(ip_new) && ip_new != 0.0 && log(u) < logratio;
+      const double h = proj + (log_new - log_old);
+      const int accept = repair
+          ? isfinite(log_old) && isfinite(log_new) && isfinite(proj) && !isnan(h)
+              && (h >= 0. || u == 0. || 0.5 * log(u) < h)
+          : isfinite(ip_new) && ip_new != 0.0 && log(u) < logratio;
+      if (logging && (!isfinite(ip_new) || ip_new == 0.)) hist.count(5);
+      if (repair && accept)
+        for (int q = 0; q < nqp; ++q) hist.old[q] = pf_w[q];
       mvw[5] = accept;
       // A finite nonzero total can hide a candidate plane whose Pfaffian is 0 or
       // nonfinite. Its rank-two update divides by that plane's ratio, so the
@@ -850,7 +860,14 @@ __device__ __forceinline__ void interval_hop_impl(
         theta_w[h] = t;
       }
     }
-    if (mvw[5] && mvw[7] && recover) {
+    if (repair && mvw[5] && mvw[7]) {
+      // A singular plane is a factorization failure even for finite total overlap.
+      if (tid == 0) {
+        atomicCAS(error, 0, RESIDENT_REBUILD);
+        mvw[6] = 2;
+      }
+      __syncthreads();
+    } else if (mvw[5] && mvw[7] && recover) {
       // Queued updates belong to the replaced inverse; discard, do not flush.
       pending = 0;
       const int all = resident_refactor_walker(inv_w, pf_w, valid_w, rs, tab, n, nqp, n2,
@@ -890,12 +907,6 @@ __device__ __forceinline__ void interval_hop_impl(
         if (active && group_tid == 0) pf_w[q] = pfnew[q];
       }
       __syncthreads();
-      if (tid == 0) {
-        log_old = out[0];
-        ++accepted;
-        if (++window > nsite) mvw[6] = 1;
-      }
-      __syncthreads();
     } else if (mvw[5]) {
       for (int base = 0; base < nqp; base += qp_groups) {
         const int q = base + group;
@@ -923,10 +934,67 @@ __device__ __forceinline__ void interval_hop_impl(
           pending = 0;
         }
       }
+    }
+    if (mvw[5] && !mvw[7]) {
+      if (repair) {
+        if (tid == 0) refresh = hist.select(pf_w, pfnew);
+        __syncthreads();
+        if (refresh) {
+          const int ok = resident_refactor_walker(inv_w, pf_w, valid_w, rs, tab, n, nqp, n2,
+                                                   fac_w, work_w, scratch, hist.mask);
+          if (tid == 0) {
+            if (!ok) mvw[6] = 2;
+            out[0] = repair_log_ip(pf_w, weights, nqp);
+          }
+        }
+        if (tid == 0) hist.finish(pf_w);
+        __syncthreads();
+        if (!mvw[6] && !isfinite(out[0])) {
+          // Re-evaluate before deciding whether to roll back. Only a zero
+          // overlap with successful factorizations can undo the proposal.
+          for (int attempt = 0; attempt < 2; ++attempt) {
+            if (attempt == 1) {
+              if (tid == 0) {
+                ele_w[msa] = ri;
+                rs[msa] = from;
+                occ_w[from] = 1;
+                occ_w[to] = 0;
+                if (exchange) {
+                  ele_w[partner] = pfrom % nsite;
+                  rs[partner] = pfrom;
+                  occ_w[pfrom] = 1;
+                  occ_w[pto] = 0;
+                }
+              }
+              __syncthreads();
+            }
+            const int ok = resident_refactor_walker(inv_w, pf_w, valid_w, rs, tab, n, nqp, n2,
+                                                    fac_w, work_w, scratch);
+            if (tid == 0) {
+              const double direct = repair_log_ip(pf_w, weights, nqp);
+              refresh = ok && !attempt && isinf(direct) && direct < 0.;
+              if (ok && isfinite(direct)) {
+                hist.reset(pf_w);
+                hist.count(6 + attempt);
+                out[0] = direct;
+                if (attempt) {
+                  mvw[5] = 0;
+                  log_old = direct;
+                }
+              } else if (!refresh) mvw[6] = 2;
+            }
+            __syncthreads();
+            if (!refresh) break;
+          }
+        }
+      }
       if (tid == 0) {
-        log_old = out[0];
-        ++accepted;
-        if (++window > nsite) mvw[6] = 1;
+        if (mvw[6] == 2) atomicCAS(error, 0, RESIDENT_REBUILD);
+        else if (mvw[5]) {
+          log_old = out[0];
+          ++accepted;
+          if (++window > nsite) mvw[6] = 1;
+        }
       }
       __syncthreads();
     }
