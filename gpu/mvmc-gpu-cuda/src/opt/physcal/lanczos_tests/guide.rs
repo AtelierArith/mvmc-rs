@@ -207,10 +207,21 @@ fn lanczos_guide_c_saved_observations() {
                 &[
                     s.total_weight,
                     s.effective_sample_count,
+                    s.m02.re,
+                    s.m11.re,
+                    s.delta2.re,
                     s.standard_error2,
                     s.score2,
                 ],
-                &[support[2], support[3], support[11], support[12]],
+                &[
+                    support[2],
+                    support[3],
+                    support[4],
+                    support[6],
+                    support[8],
+                    support[11],
+                    support[12],
+                ],
                 5e-11,
                 5e-11,
             );

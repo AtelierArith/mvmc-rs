@@ -28,7 +28,7 @@ pub(super) fn finish(
     let blocks = (count / 8).min(SUPPORT_MAX_BLOCKS);
     let support = analyze_unit_support_blocks(
         count,
-        [sums[3], sums[10]],
+        [sums[10], sums[3]],
         sums[16..16 + 2 * blocks].as_chunks::<2>().0,
     );
     solve(index, mode, sums, count as f64, support, None, |i, s, _| {
@@ -50,7 +50,7 @@ pub(super) fn finish_guided(
     let support = analyze_weighted_support_blocks(
         n,
         [extra[9], extra[10]],
-        [sums[3], sums[10]],
+        [sums[10], sums[3]],
         sums[16..16 + 2 * blocks].as_chunks::<2>().0,
         extra[11..].try_into().expect("guide block layout"),
     );

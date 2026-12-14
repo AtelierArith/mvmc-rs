@@ -363,10 +363,13 @@ pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, g
         &[
             first.support.total_weight,
             first.support.effective_sample_count,
+            first.support.m02.re,
+            first.support.m11.re,
+            first.support.delta2.re,
             first.support.standard_error2,
             first.support.score2,
         ],
-        &[row[2], row[3], row[11], row[12]],
+        &[row[2], row[3], row[4], row[6], row[8], row[11], row[12]],
         5e-11,
         5e-11,
     );

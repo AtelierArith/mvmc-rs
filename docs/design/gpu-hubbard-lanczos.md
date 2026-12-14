@@ -106,6 +106,11 @@ operate on these summaries. The tenferro CUDA stream owns the allocations
 and orders the launches. The ordered reduction includes block selection
 and uses no additional host synchronization.
 
+The support report uses M02 (the mean local second power) followed by
+M11 (the mean squared local energy). Their zero-based QQQQ indices are
+10 and 3 respectively. Both unit-weight and guided block sums use this
+report order, including the signed difference M02 − M11 (#1002).
+
 ## Corrected Green functions
 
 With `NLanczosMode=2`, the three additional files are

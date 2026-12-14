@@ -554,13 +554,13 @@ fn lanczos_device_blocks_preserve_support_decisions() {
                 let j = 16 + 2 * (i * blocks / n);
                 sums[j] += h2;
                 sums[j + 1] += h1 * h1;
-                sums[3] += h2;
-                sums[10] += h1 * h1;
+                sums[10] += h2;
+                sums[3] += h1 * h1;
             }
             let cpu = analyze_support(&rows, false);
             let gpu = analyze_unit_support_blocks(
                 n,
-                [sums[3], sums[10]],
+                [sums[10], sums[3]],
                 sums[16..16 + 2 * blocks].as_chunks::<2>().0,
             );
             assert_eq!(cpu.status, gpu.status);
