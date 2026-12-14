@@ -76,8 +76,8 @@ The public [four-site driver](../../../gpu/mvmc-gpu-cuda/src/stabilized.rs)
 accepts a stabilized PhysCal namelist and an optimized-parameter file.
 It supports two electrons of each spin, normal real or complex orbitals,
 one to four translations, Gutzwiller projection, spin-conserving Trans
-and CoulombIntra. Use the single-bin serial controls from these cases,
-including 32 warmup sweeps, interval one and 256 samples. For example,
+and CoulombIntra. Use one serial bin. The fixtures below use
+32 warmup sweeps, interval one and 256 samples. For example,
 from the repository root on Linux with a configured CUDA toolkit run
 
 ```sh
@@ -154,3 +154,25 @@ output fields also passed the C bounds on all six inputs. The two
 diagnostic passes additionally downloaded the 512 triples and the power
 table. All triples matched C on both passes. Compute Sanitizer memcheck
 and racecheck reported zero errors and zero hazards.
+
+## Variable sampling schedules
+
+The driver shares the CPU block selection used by the tenferro fit.
+The largest divisor of NVMCSample from 4 to 16 that gives at least two
+samples per block determines the jackknife partition. Invalid partitions
+fail before CUDA. NVMCInterval must be positive and NVMCWarmUp nonnegative.
+The sum of warm-up and sampling proposals per chain must fit a signed
+32-bit counter. The pilot uses at most 256 warm-up proposals and 256
+observations. The coefficient and final chains use the requested lengths.
+A device buffer of eight bytes per sample is reused for the coefficient
+keys and final energy series. The initial positive sequence is evaluated
+in tiles of 256 lags, including a zero partner for an odd final lag.
+
+The two sampling fixtures are unmodified C mVMC 1.5.0 output from
+`fbe4d1daeb152874e498d52a53259f3c6c0b290c` on Linux x86_64 with GCC,
+OpenBLAS, one thread, `-O3 -fno-fast-math -ffp-contract=off`. Follow
+[the real2 instructions](README.md) and set NVMCSample, NVMCWarmUp,
+NVMCInterval respectively to (45, 0, 3) and (480, 100, 2). Save
+`output/zvo_pl_out_001.dat` as `sampling45.dat` or `sampling480.dat`.
+The first run has 15 blocks and the second 16. Run
+`stabilized_variable_sampling_matches_c` with ignored CUDA tests enabled.
