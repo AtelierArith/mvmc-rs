@@ -11,7 +11,7 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, NBodyG and AnomalousG. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
-| Outstanding | Restoring nodes after parameter changes, multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
+| Outstanding | Multiple bins, DH terms, TwoBodyGEx, Twist and Lanczos. |
 
 ## Fixed four-word proposals for general orbitals
 
@@ -294,9 +294,14 @@ Walker rows, operator tables, SR tensors and the generator stay on GPU.
 After each solve the host receives the summary, solver status and one
 shared parameter vector. It writes the pre-update history and rebuilds
 the shared Slater table from the new parameters. Each subsequent step
-checks the restored row and performs one extra sweep. The runner fails
-if an update turns a restored row into a node. C sector retries for that
-case remain open. The CPU output routines also write particle moments
+checks every restored row. Valid rows perform one extra sweep. A row
+that becomes a node retries its sector and performs the full warmup.
+For finite S > 0 the runner tries the saved count, any explicit
+NGCInitNelec, then admissible sectors by distance with lower counts
+first. A node without a pair-function change fails the same fingerprint
+check as in C. For S = 0 a newly forbidden count falls back to the
+configured count or vacuum, with four particles if the translation
+weights cancel the vacuum. The CPU output routines also write particle moments
 and the final NSROptItrSmp means and deviations of post-update parameters
 paired with their pre-update energies.
 
@@ -304,15 +309,31 @@ The ignored CUDA test `gc_resident_opt_series_matches_c` compares every
 numeric column in the history, particle moments, parameter history and
 restart against [C 1.5.0](../../tests/fixtures/gc_822/opt_series/README.md).
 It runs three steps with 64 samples per step and a two-record window.
-The table measures the second eight-walker invocation including parsing
+The table gives the range of two measurements of the second eight-walker invocation, including parsing
 and output on `witch`, RTX 3060 device 0 in the test profile. SR tensors
 and derivative tables retain the one-step sizes above. Tape bytes are
 four bytes per word times eight walkers, including startup retries.
-RawExec reports 24 uploads, nine downloads and 19 explicit synchronizations
+RawExec reports 24 uploads, eleven downloads and 21 explicit synchronizations
 per invocation. The GPU was shared with other tests during these measurements.
 
 | Case | Maximum absolute C replay error | XORWOW ms | H2D bytes | D2H bytes | Device tape bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| General | 7.11e-15 | 17.667 | 8784 | 2028 | 20992 |
-| AP | 1.34e-15 | 25.385 | 7792 | 1116 | 31232 |
-| S=1 | 3.56e-15 | 91.840 | 65240 | 1020 | 76672 |
+| General | 7.11e-15 | 14.628–61.768 | 8784 | 2036 | 27392 |
+| AP | 1.34e-15 | 15.909–55.775 | 7792 | 1124 | 37632 |
+| S=1 | 3.56e-15 | 92.581–221.733 | 65240 | 1028 | 76672 |
+
+When NVMCWarmUp exceeds one, a four-byte aggregate flag per later
+step lets the host skip extra warmup launches if all rows were restored.
+The per-row flags and cursors stay on device. The flag array costs
+four bytes per walker plus four bytes. Multi-step tape capacity covers
+all possible restart sectors. SFMT replay reserves that budget for each
+step and advances the existing cursor only on actual draws.
+
+`gc_restore_mixed_rows_follow_c_tape` checks the AP and S=1 active
+labels and total draw counts against C after forcing a node beside a
+valid walker. Changing full warmup from eight to zero preserves the
+valid row and its cursor at every save.
+`gc_restore_triplet_uses_nearest_permitted_sector` verifies all saved
+labels after an antisymmetric update forbids the saved and requested
+particle count. The [reference](../../tests/fixtures/gc_822/s1_restore/README.md)
+is a C cold start with the equivalent ordered sectors and tape.
