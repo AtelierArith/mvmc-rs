@@ -1031,3 +1031,19 @@ fn gc_restore_triplet_uses_nearest_permitted_sector() {
     .unwrap();
     assert!(rows.next().is_none());
 }
+
+#[test]
+fn gc_twist_requires_coordinates_and_ordinary_physcal() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_954");
+    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+        root.join("namelist.def"),
+        false,
+    )
+    .unwrap();
+    Plan::new(&data, GcSampling::CReplay).unwrap();
+    data.modpara.lanczos_mode = 1;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    data.modpara.lanczos_mode = 0;
+    data.lattice = None;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+}
