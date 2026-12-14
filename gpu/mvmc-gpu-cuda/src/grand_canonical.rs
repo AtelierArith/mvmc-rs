@@ -3,7 +3,7 @@
 mod lanczos;
 pub use lanczos::{GcLanczos, GcLanczosReport};
 mod physcal;
-pub use physcal::{run_gc_physcal, GcSampling};
+pub use physcal::{run_gc_physcal, run_gc_physcal_input, GcSampling};
 mod sr;
 pub use sr::{run_gc_opt, run_gc_sr_step, GcSrStep};
 
