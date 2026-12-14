@@ -92,5 +92,6 @@ The pilot uses 128 warm-up transitions and 256 single transitions.
 Both measurement chains use 128 warm-up transitions and four per sample.
 
 The [scaled measurement checks](MOMENTS.md) also compute the guide and
-final densities, packed moments, energy and variance on the device using
-C Krylov amplitudes and a supplied fitted eigenvector.
+final densities and moment blocks on the device from C Krylov amplitudes.
+The shared tenferro CPU fit supplies the coefficients and jackknife
+uncertainty. All 11 report fields are compared against C.
