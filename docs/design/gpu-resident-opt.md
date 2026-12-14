@@ -26,6 +26,49 @@ the same budget. The product of walkers, proposals and words no longer
 needs to fit in a signed 32-bit index. Other state and output arrays
 still require sufficient device memory and valid kernel dimensions.
 
+### Device memory before walker initialization
+
+For canonical resident Opt and PhysCal, four dense matrices per walker
+and QP plane dominate memory. With n electrons the matrices alone need
+32 × n² bytes per real plane or 64 × n² bytes per complex plane.
+For 256 electrons and 32 real planes this is 64 MiB per walker.
+Reducing the interval or warmup affects tape size and leaves those
+matrices unchanged.
+
+The [startup check](../../gpu/mvmc-gpu-cuda/src/opt/memory.rs) estimates
+a lower bound before allocating the walker arrays. It includes the common
+Slater table, Pfaffians, delayed updates where allocated, repair history,
+proposal tape, initialization arrays, derivative and energy rows, and
+the direct SR Gram matrix. The check queries CUDA free memory once in
+the active tenferro context. The tenferro 0.13 engine has no public
+free-memory query. The driver query queues no work and adds no explicit
+stream wait. Actual allocation still uses tenferro.
+
+On failure the message gives the largest smaller walker count within
+this estimate. Treat that count as an upper bound. Allow room for model
+tables, observable buffers, solver workspace, driver overhead and other
+processes. Tape capacity is recalculated for each candidate because
+smaller ensembles can hold more complete hops. The walker count still
+sets the number of samples per SR step ([#741](https://github.com/AtelierArith/mvmc-rs/issues/741)).
+
+For [#972](https://github.com/AtelierArith/mvmc-rs/issues/972), use
+`benchmark/square_hubbard_a100` from commit `7b93c392` on gpu_test_misawa.
+Run generate_green_defs.py with `--L 16 --origins sublattice` on the
+pp_L16_U4_NP and pp_L16_U4_SP inputs. Set NDataQtySmp, NVMCWarmUp and
+NVMCInterval to 1 and NVMCSample to the requested count. Use NVMCCalMode
+1 for `resident-physcal namelist.def zqp_opt.dat OUT` or 0 for
+`resident-opt namelist.def OUT zqp_opt.dat --steps 1`. The following
+checks on witch used an RTX 3060 per case. Each run failed before
+creating OUT. The reported limits depend on the free bytes at startup.
+
+| Planes | Requested | Command | Minimum bytes | Free bytes | Walker upper bound |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | 24000 | PhysCal | 51498321152 | 12343312384 | 5745 |
+| 1 | 24000 | Opt | 51730542880 | 12343312384 | 5715 |
+| 32 | 768 | PhysCal | 52038135808 | 12183404544 | 179 |
+| 32 | 768 | Opt | 52055879712 | 12183404544 | 178 |
+
+
 tenferro orders cuRAND fills and sampler launches on one CUDA stream.
 Refills preserve word order, walker order and the ensemble RNG state.
 The last chunk uses exactly the remaining words. At each chunk boundary

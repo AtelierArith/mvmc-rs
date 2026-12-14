@@ -11,6 +11,8 @@ Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed b
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
 Warmup and interval each allow up to 2147483647 proposals per walker.
+Canonical sampler matrices use 32 bytes × electrons² × planes per walker
+(64 bytes for complex mode). The startup check reports a lower bound.
 Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
 Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.dat,

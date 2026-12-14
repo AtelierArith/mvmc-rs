@@ -13,6 +13,8 @@ Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;
 warmup = NVMCWarmUp * NVMCInterval * Nsite, interval = NVMCInterval * Nsite.
 Canonical warmup and interval each allow up to 2147483647 proposals per walker.
+Canonical sampler matrices use 32 bytes × electrons² × planes per walker
+(64 bytes for complex mode). The startup check reports a lower bound.
 Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
 Canonical output: zqp_opt.dat, zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
