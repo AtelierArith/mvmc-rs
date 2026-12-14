@@ -1,0 +1,307 @@
+//! Second-step Power-Lanczos. See tests/fixtures/lanczos2_809/README.md
+//! for the independent mVMC 1.5.0 inputs, saved samples and reference bounds.
+use super::*;
+
+use crate::numerical_comparison::{assert_close, assert_numeric_text, assert_values_close};
+
+fn fixture(case: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lanczos2_809")
+        .join(case)
+}
+
+fn samples(root: &Path) -> Vec<i32> {
+    let saved = fs::read_to_string(root.join("expected/state.txt")).unwrap();
+    let ele: Vec<i32> = saved
+        .lines()
+        .find_map(|s| s.strip_prefix("ele_idx "))
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(ele.len(), 256 * 4);
+    ele
+}
+
+// Only the shift is numerical in the moment header. Keep matrix labels exact.
+fn moment(text: &str) -> (f64, String) {
+    let (prefix, rest) = text.split_once("basis_shift=").unwrap();
+    let (shift, fields) = rest.split_once(' ').unwrap();
+    (
+        shift.parse().unwrap(),
+        format!("{prefix}basis_shift= {fields}"),
+    )
+}
+
+fn compare(root: &Path, result: &PhysCalResult) {
+    assert!(result.lanczos.is_none());
+    let ls = result.second.as_ref().unwrap();
+    assert_eq!(ls.index, 1);
+    assert_eq!(ls.mode, SupportMode::Strict);
+    assert_eq!(ls.support.status, SupportStatus::Pass);
+    let read = |suffix: &str| {
+        fs::read_to_string(root.join(format!("expected/zvo_{suffix}_001.dat"))).unwrap()
+    };
+    let energy = read("out");
+    assert_values_close(
+        [
+            result.energy,
+            result.energy_imag,
+            result.energy_second_moment,
+        ],
+        energy
+            .split_whitespace()
+            .take(3)
+            .map(|s| s.parse().unwrap()),
+        1e-13,
+        1e-12,
+        "ordinary energy and second moment",
+    );
+    // Match the CPU #809 bounds for 256 samples, 16 support blocks and
+    // centered Gram entries through degree six. This includes both complex
+    // third anchors M03 and M12 with their signs and block standard error.
+    assert_numeric_text(
+        &format_support_diagnostic(2, ls.mode, &ls.support),
+        &read("ls_support"),
+        2e-12,
+        2e-12,
+        &[0, 1],
+        root.display(),
+    );
+    let (shift, actual) = moment(&ls.moment_text);
+    let (basis, reference) = moment(&read("ls2_moment"));
+    assert_close(shift, basis, 1e-13, 1e-12, "global basis shift");
+    assert_numeric_text(&actual, &reference, 2e-12, 2e-12, &[], root.display());
+    // The centered 3x3 overlap matrices have condition numbers from 13 to 74.
+    assert_numeric_text(
+        &ls.output_text,
+        &read("ls2_out"),
+        2e-11,
+        2e-11,
+        &[12],
+        root.display(),
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA for second-step C sample replay"]
+fn lanczos_second_replays_c_hopping_and_projected_samples() {
+    with_runtime(0, |backend| {
+        for case in ["real", "complex", "projected"] {
+            let root = fixture(case);
+            let ele = samples(&root);
+            for walkers in [256, 8] {
+                let (state, mut m) = corrected::prepare(
+                    backend,
+                    &root.join("namelist.def"),
+                    "zqp_opt.dat",
+                    walkers,
+                    256 / walkers,
+                )?;
+                assert_eq!(state.model.complex, case != "real");
+                assert_eq!(state.model.nq, if case == "projected" { 4 } else { 1 });
+                // Split the 17-column transfer sums inside a row, including
+                // the short final tile, independently of support block boundaries.
+                if walkers == 256 {
+                    let ls = m.lanczos.as_mut().unwrap();
+                    ls.tile = ls.tile.min(113);
+                }
+                // One stream scope for all windows, no host copies. With eight
+                // walkers, each support block spans two windows.
+                fsz_reject::replay(backend, &state, &m, &ele);
+                let result = m.result(backend, &state)?;
+                compare(&root, &result);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for second-step strict support stop"]
+fn lanczos_second_strict_stops_after_reporting_inconclusive_support() {
+    with_runtime(0, |backend| {
+        let root = fixture("complex");
+        let n = SUPPORT_MIN_SAMPLES - 1;
+        let (state, m) =
+            corrected::prepare(backend, &root.join("namelist.def"), "zqp_opt.dat", n, 1)?;
+        fsz_reject::replay(backend, &state, &m, &samples(&root)[..4 * n]);
+        let mut reported = false;
+        let error = m
+            .result_with_report(backend, &state, |index, text, guide| {
+                assert_eq!(index, 1);
+                assert!(guide.is_none());
+                assert!(text.contains("step=2 mode=strict result=inconclusive"));
+                assert!(text.contains("M03_re M03_im M12_re M12_im"));
+                assert_eq!(
+                    text.lines()
+                        .last()
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap(),
+                    n
+                );
+                reported = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(reported);
+        assert!(
+            error.contains("power-Lanczos support inconclusive"),
+            "{error}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for native second-step XORWOW repeatability"]
+fn lanczos_second_real_repeats_twenty_windows_and_matches_endpoint_powers() {
+    const W: usize = 32;
+    with_runtime(0, |backend| {
+        let path = fixture("real").join("namelist.def");
+        let mut run = || {
+            let (mut state, mut m) = corrected::prepare(backend, &path, "zqp_opt.dat", W, 20)?;
+            let before = raw_exec_counters();
+            m.run(backend, &mut state)?;
+            corrected::resident_only(raw_exec_counters() - before);
+            let cfg = state.resident.snapshot(backend)?.ele;
+            let accepted = state.resident.accepted(backend)?;
+            let ls = m.lanczos.as_ref().unwrap();
+            let (powers, next) = with_raw_exec(backend, "ls2.verify", |exec| {
+                let mut tape = exec.alloc_bytes(64 * 4)?;
+                state.resident.rng.fill_u32(exec, &mut tape, 64)?;
+                Ok((
+                    download::<f64>(exec, &ls.powers, 3 * W)?,
+                    download::<u32>(exec, &tape, 64)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+            // Independent full endpoint expansion through H³ on the last
+            // native window. Keep the existing four-electron Pfaffian bound.
+            let cpu = Cpu::new(&state.model, &state.model.parameters);
+            for (j, row) in cfg.as_chunks::<4>().0.iter().enumerate() {
+                let ip = amplitude(&cpu, row);
+                for k in 1..=3 {
+                    let expected = power(&cpu, row, k) / ip;
+                    let value = powers[(k - 1) * W + j];
+                    assert!(
+                        (value - expected).abs() <= 2e-11 * expected.abs().max(1.),
+                        "walker {j}, H^{k}: {value} vs {expected}"
+                    );
+                }
+            }
+            let result = m.result(backend, &state)?.second.unwrap();
+            assert_eq!(result.support.sample_count, W * 20);
+            Ok::<_, String>((cfg, accepted, next, result))
+        };
+        let (a, accepts_a, rng_a, first) = run()?;
+        let (b, accepts_b, rng_b, repeat) = run()?;
+        assert_eq!(a, b);
+        assert_eq!(accepts_a, accepts_b);
+        assert_eq!(rng_a, rng_b);
+        let (shift, values) = moment(&first.moment_text);
+        let (other, repeated) = moment(&repeat.moment_text);
+        assert_close(shift, other, 1e-13, 1e-13, "repeat shift");
+        assert_numeric_text(&values, &repeated, 1e-13, 1e-13, &[], "repeat moments");
+        assert_numeric_text(
+            &first.output_text,
+            &repeat.output_text,
+            1e-13,
+            1e-13,
+            &[12],
+            "repeat solve",
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for diagonal-only second-step powers"]
+fn lanczos_second_diagonal_only_has_cubic_local_power_without_transfer_tiles() {
+    // Discard hopping while keeping the independent C configurations. The
+    // 137 rows also exercise unequal support block sizes and a partial warp.
+    const N: usize = 137;
+    let root = fixture("real");
+    let ele = samples(&root);
+    let path = edited_from(
+        &root.join("namelist.def"),
+        "ls2-diagonal",
+        &[("namelist.def", "Trans  trans.def", "")],
+    );
+    with_runtime(0, |backend| {
+        let (state, m) = corrected::prepare(backend, &path, "zqp_opt.dat", N, 1)?;
+        assert!(state.model.data.transfer_terms.is_empty());
+        let cfg = &ele[..4 * N];
+        fsz_reject::replay(backend, &state, &m, cfg);
+        let powers = with_raw_exec(backend, "ls2.diagonal", |exec| {
+            download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 3 * N)
+        })
+        .map_err(|e| e.to_string())?;
+        for (j, row) in cfg.as_chunks::<4>().0.iter().enumerate() {
+            // Fixture CoulombIntra U_i=0.35(i+1) contributes for each doublon.
+            let d: f64 = row[..2]
+                .iter()
+                .filter(|i| row[2..].contains(i))
+                .map(|&i| 0.35 * f64::from(i + 1))
+                .sum();
+            for (k, expected) in [d, d * d, d * d * d].into_iter().enumerate() {
+                assert_close(powers[k * N + j], expected, 1e-14, 1e-14, "diagonal power");
+            }
+        }
+        let step = m.result(backend, &state)?.second.unwrap();
+        assert_eq!(step.support.sample_count, N);
+        assert_eq!(step.support.block_count, SUPPORT_MAX_BLOCKS);
+        assert_eq!(step.support.status, SupportStatus::Pass);
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for three-hop products through two nodes"]
+fn lanczos_second_triangle_returns_through_two_exact_nodes() {
+    with_runtime(0, |backend| {
+        for case in ["real", "complex"] {
+            let path = edited_from(
+                &fixture(case).join("namelist.def"), "ls2-triangle",
+                &[("namelist.def", "CoulombIntra  coulombintra.def", "")],
+            );
+            fs::write(path.with_file_name("trans.def"),
+                "===\nNTransfer 6\n===\n===\n===\n1 0 2 0 1 0\n2 0 1 0 1 0\n2 0 3 0 1 0\n3 0 2 0 1 0\n1 0 3 0 1 0\n3 0 1 0 1 0\n").unwrap();
+            let (state, mut m) = corrected::prepare(backend,&path,"zqp_opt.dat",1,1)?;
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            let lanes = state.model.lanes();
+            let mut params = vec![0.;state.model.parameters.len()];
+            for site in 0..4 {
+                params[lanes*(state.model.data.slater_offset()+5*site)] = 1.;
+            }
+            with_raw_exec(backend, "ls2.onsite.pairing", |exec| {
+                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                // SAFETY: one complete parameter vector in the model's scalar layout.
+                unsafe {exec.upload(exec.ptr(&state.buffers.parameters)?, &params)?;}
+                state.slater(exec, &module)
+            }).unwrap();
+            m.lanczos.as_mut().unwrap().tile = 7;
+            fsz_reject::replay(backend, &state, &m, &[0,1,0,1]);
+            let powers = with_raw_exec(backend, "ls2.triangle", |exec| {
+                download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 3*lanes)
+            }).unwrap();
+            // Only onsite pairs have nonzero amplitude. Two return hops
+            // give +2. The two oriented cycles each give (-1)^3, despite
+            // both intermediate configurations having zero amplitude.
+            for (k,expected) in [0.,2.,-2.].into_iter().enumerate() {
+                assert_close(powers[k*lanes],expected,1e-14,1e-14,"triangle power");
+                if lanes==2 {assert_close(powers[k*lanes+1],0.,1e-14,0.,"triangle phase");}
+            }
+        }
+        Ok(())
+    }).unwrap();
+}

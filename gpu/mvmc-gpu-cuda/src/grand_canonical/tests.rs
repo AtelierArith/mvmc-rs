@@ -1,4 +1,5 @@
 use super::*;
+use crate::numerical_comparison;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
@@ -425,9 +426,6 @@ fn general_gc_resident_endpoint_window() {
     })
     .unwrap();
 }
-
-#[path = "../../../../tests/support/numerical_comparison.rs"]
-pub(super) mod numerical_comparison;
 
 #[test]
 #[ignore = "requires CUDA; C v1.5.0 GC PhysCal and resident XORWOW repeatability"]

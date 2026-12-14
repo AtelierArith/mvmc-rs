@@ -52,6 +52,11 @@ impl Budget {
         if !derivatives && m.data.modpara.lanczos_guide_eps > 0. {
             walker += 8 * (2 + 3 * windows as u128);
         }
+        if !derivatives && m.data.modpara.lanczos_step == 2 {
+            // H, H², H³ for this window and complex rows until the global shift.
+            walker += 8 * 3 * (lanes + 2 * windows as u128);
+            fixed += 8 * super::physcal::SECOND_OUTPUT as u128;
+        }
         if !derivatives && m.data.modpara.lanczos_mode == 2 {
             // HG for each one-body and direct operator, four bin sums
             // per output and two one-body indices per factored operator.

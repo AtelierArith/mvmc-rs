@@ -893,9 +893,19 @@ impl Model {
         if !derivatives && data.modpara.lanczos_mode != 0 {
             let m = &data.modpara;
             let nt = lanczos_actions(&data);
+            if m.lanczos_step == 2
+                && (m.nex_update_path != 0
+                    || nt != data.transfer_terms.len()
+                    || m.lanczos_mode != 1
+                    || m.reweight != 0
+                    || fsz
+                    || data.backflow.is_some())
+            {
+                return Err("resident GPU NLanczosStep=2 supports normal orbitals with path 0, diagonal terms and spin-conserving Transfer".into());
+            }
             if !matches!(m.lanczos_mode, 1 | 2)
                 || (m.lanczos_mode == 2 && m.lanczos_guide_eps != 0.)
-                || m.lanczos_step != 1
+                || !matches!(m.lanczos_step, 1 | 2)
                 || m.lanczos_estimator_mode != 0
                 || !m.lanczos_guide_eps.is_finite()
                 || m.lanczos_guide_eps < 0.
@@ -906,7 +916,7 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU Lanczos requires first-step real or complex orbitals without RBM. Normal orbitals support modes 1 and 2. BackFlow and general orbitals require mode 1 with diagonal and Transfer terms. General orbitals require path 0.".into());
+                return Err("resident GPU Lanczos requires real or complex orbitals without RBM. Normal orbitals support first-step modes 1 and 2, and second-step hopping in mode 1. BackFlow and general orbitals require mode 1 with diagonal and Transfer terms. General orbitals require path 0.".into());
             }
         }
         let repair = if !derivatives && (data.modpara.lanczos_mode != 0 || data.backflow.is_some())

@@ -10,6 +10,9 @@ pub use corrected::CorrectedGreen;
 pub use drift::BackflowDrift;
 mod lanczos;
 pub use lanczos::FirstStep;
+mod second;
+pub use second::SecondStep;
+pub(super) const SECOND_OUTPUT: usize = second::OUTPUT;
 #[cfg(test)]
 mod lanczos_tests;
 use num_complex::Complex64;
@@ -57,6 +60,10 @@ pub(crate) const PHYS_SOURCE: &str = concat!(
     "\n",
     include_str!("physcal/lanczos.cu"),
     "\n",
+    include_str!("physcal/third_power.cu"),
+    "\n",
+    include_str!("physcal/second_moments.cu"),
+    "\n",
     include_str!("physcal/corrected.cu")
 );
 pub(crate) const PHYS_KERNELS: &[&str] = &[
@@ -68,6 +75,9 @@ pub(crate) const PHYS_KERNELS: &[&str] = &[
     "ls_weighted_rows",
     "physcal_twist_guided",
     "ls_products",
+    "ls_triples",
+    "ls_third_add",
+    "ls_second_moments",
     "ls_begin",
     "ls_begin_c",
     "ls_add_c",
@@ -152,6 +162,8 @@ pub struct PhysCalResult {
     /// Normal BackFlow measurement summaries, including rejected samples.
     pub backflow_drift: Option<BackflowDrift>,
     pub lanczos: Option<FirstStep>,
+    /// Classical second-step Power-Lanczos estimate and diagnostics.
+    pub second: Option<SecondStep>,
     pub energy: f64,
     pub green_one: Vec<f64>,
     pub green_two: Vec<f64>,
@@ -175,8 +187,9 @@ pub struct PhysCalResult {
     pub twist: Vec<Complex64>,
 }
 
-/// Run resident PhysCal with normal or general orbitals. Real first-step
-/// Lanczos supports normal modes 1 and 2 and FSZ mode 1.
+/// Run resident PhysCal with normal or general orbitals. First-step
+/// Lanczos supports normal modes 1 and 2 and FSZ mode 1. The second step
+/// accepts real and complex normal orbitals with diagonal and hopping terms.
 /// Input parsing, fresh initialization, sampling and final host results belong
 /// to this call. RNG and intermediate configurations/observables stay on CUDA.
 pub fn run_gpu_phys_cal_from_namelist(
@@ -415,7 +428,9 @@ impl Measurement {
             return Err("GPU Lanczos sample capacity exceeded".into());
         }
         let output_len = lanczos_offset
-            .checked_add(if first {
+            .checked_add(if first && state.model.data.modpara.lanczos_step == 2 {
+                second::OUTPUT
+            } else if first {
                 lanczos::OUTPUT
                     + corrected_len
                     + usize::from(weighted) * lanczos::WEIGHTED_OUTPUT
@@ -769,6 +784,7 @@ impl Measurement {
                     sampler_drift: state.resident.repair.logging.then_some(drift),
                     backflow_drift: summary,
                     lanczos: None,
+                    second: None,
                     energy: means[0],
                     energy_imag: if lanes == 2 { means[1] } else { 0. },
                     green_one: greens.green_one,
@@ -802,6 +818,17 @@ impl Measurement {
                 mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
                     .ok_or("invalid NLanczosSupportMode")?;
             let sums = &output[self.lanczos_offset..];
+            if m.lanczos_step == 2 {
+                result.second = Some(second::finish(
+                    m.n_data_idx_start,
+                    mode,
+                    result.walkers * result.nsamples,
+                    sums,
+                    !state.model.complex,
+                    report,
+                )?);
+                return Ok(result);
+            }
             let count = if checked_rows {
                 sums[lanczos::OUTPUT + 8] as usize
             } else {

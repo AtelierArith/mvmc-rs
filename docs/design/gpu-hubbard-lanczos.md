@@ -1,4 +1,8 @@
-# First-step Lanczos on resident CUDA
+# Power-Lanczos on resident CUDA
+
+For the classical second step, see [normal hopping models](#second-step-hopping-1023).
+
+## First step
 
 The standalone `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR`
 runner accepts `NLanczosMode=1` or `2` for real and complex normal orbitals with Transfer,
@@ -7,8 +11,8 @@ InterAll. Real inputs support Gutzwiller, Jastrow, DH2 and DH4 factors, OptTrans
 momentum projection. Complex inputs use the restrictions below. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0`, one split and the same
 Hamiltonian on both sides. Only real normal mode 1 accepts a positive guide epsilon.
-Sampler repair defaults on for real normal unguided mode 1 with path 1. Elsewhere
-requesting repair or drift logging is an error. The runner accepts update
+Sampler repair defaults on for real normal unguided mode 1 with path 1. Other paths
+reject repair. Normal BackFlow has separate measurement logging. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
 For real and complex general orbitals, mode 1 supports path 0 and spin-changing Transfer
 terms as described below. BackFlow has the narrower mode 1 contract below. RBM is excluded.
@@ -452,3 +456,39 @@ The loop has one synchronization and no host transfers. Result collection
 downloads the status word and combined output. Tests also replay native
 complex packets on CPU, inject known log-weight shifts and distinguish
 singular rebuilds from exact cancellation at an invertible projection.
+
+## Second-step hopping (#1023)
+
+Use `NLanczosStep=2`, `NLanczosMode=1`, `NLanczosEstimatorMode=0`,
+`NExUpdatePath=0` and `reweight=0` for real or complex normal orbitals
+with diagonal interactions and spin-conserving Transfer. The same restrictions
+on the ordinary resident model still apply. Pure spin exchange is tracked
+by [#1024](https://github.com/AtelierArith/mvmc-rs/issues/1024).
+
+The runner keeps the first two powers and evaluates the third on the
+original walker. Writing the Hamiltonian as D + T with diagonal D, it
+reuses single and double hopping products for every term containing D.
+For T³ the existing ordered N-body evaluator applies the three hops
+right to left and factors the endpoint. Two intermediate nodes can
+therefore contribute a nonzero return path. Work scales cubically with
+the number of transfers. Tiling bounds the temporary product table.
+
+The device retains three complex powers per sample (48 bytes) across
+windows. Before centering it accumulates M02, M11, M03 and M12 globally
+and in up to 16 ordinal blocks. It shifts by the real mean energy of the
+entire bin, then forms the 4 by 4 Gram matrix in sample order. The final
+transfer includes 169 extra doubles for the shift, moments and support sums.
+The CPU applies the common support checks and calls the same solver as CPU
+PhysCal. Its moment transform and quadratic forms use tenferro broadcast
+products. LAPACK SYGV or HEGV supplies the generalized eigenpair and the
+status used to retry with regularization. The ordinary tenferro 0.13 eigh
+interface accepts only one matrix. The device Gram reduction retains the
+sample order used for cancellation-sensitive entries before the rank test.
+
+The CLI writes `zvo_ls_support_NNN.dat` before the strict support decision.
+On success it also writes `zvo_ls2_moment_NNN.dat` and `zvo_ls2_out_NNN.dat`.
+The [C 1.5.0 cases](../../tests/fixtures/lanczos2_809/README.md) cover
+real, complex and translated inputs. Each replay uses 256 saved samples
+as one window and again as 32 windows. Separate checks cover a diagonal
+Hamiltonian, a triangular hopping cycle through two nodes, and 20-window
+XORWOW repeatability on the native sampler.

@@ -23,6 +23,8 @@ optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when req
 Normal BackFlow writes GPU drift summaries to sampler_drift_gpu.dat by default for
 first-step Lanczos. Set MVMC_SAMPLER_DRIFT_LOG=0 or 1 to override.
 Real first-step NLanczosMode=1,2 (including spin and Kondo systems) exports HEAD_ls_{support,qqqq,out}_NNN.dat.
+NLanczosStep=2 for normal diagonal and Transfer models writes HEAD_ls_support_NNN.dat
+and HEAD_ls2_{moment,out}_NNN.dat.
 Real general orbitals support mode 1 on path 0 with diagonal and Transfer terms.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
@@ -249,6 +251,15 @@ fn write_result(
             "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
         ))?;
     }
+    if let Some(ls) = &result.second {
+        let path = |suffix: &str| output.join(format!("{head}_{suffix}_{:03}.dat", ls.index));
+        fs::write(
+            path("ls_support"),
+            mvmc_core::lanczos::support::format_support_diagnostic(2, ls.mode, &ls.support),
+        )?;
+        fs::write(path("ls2_out"), &ls.output_text)?;
+        fs::write(path("ls2_moment"), &ls.moment_text)?;
+    }
     if let Some(ls) = &result.lanczos {
         use mvmc_core::lanczos::support::{format_c_space_e18, format_support_diagnostic};
         let path = |suffix: &str| output.join(format!("{head}_ls_{suffix}_{:03}.dat", ls.index));
@@ -369,6 +380,57 @@ fn write_result(
 mod tests {
     use super::*;
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
+
+    #[test]
+    #[ignore = "requires CUDA for second-step CLI support and solve"]
+    fn lanczos_second_cli_retains_support_and_writes_centered_results() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809/real");
+        let work = std::env::temp_dir().join(format!("gpu-lanczos2-{}", std::process::id()));
+        fs::create_dir(&work).unwrap();
+        for entry in fs::read_dir(fixture).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), work.join(entry.file_name())).unwrap();
+            }
+        }
+        let invoke = |out: &Path, walkers: &str| {
+            run(&[
+                work.join("namelist.def").into(),
+                work.join("zqp_opt.dat").into(),
+                out.into(),
+                "--walkers".into(),
+                walkers.into(),
+            ])
+        };
+        let strict = work.join("strict");
+        let error = invoke(&strict, "16").unwrap_err();
+        assert!(error.contains("support inconclusive"), "{error}");
+        assert_eq!(fs::read_dir(&strict).unwrap().count(), 1);
+        let support = |out: &Path| fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
+        assert!(support(&strict).contains("step=2 mode=strict result=inconclusive"));
+
+        let path = work.join("modpara.def");
+        let params = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{params}\nNLanczosSupportMode 1\n")).unwrap();
+        let out = work.join("experimental");
+        invoke(&out, "256").unwrap();
+        assert!(support(&out).contains("step=2 mode=experimental"));
+        for (suffix, header, fields) in [
+            ("out", "# mVMC ls2_out v1 ", 17),
+            ("moment", "# mVMC ls2_moment v2 basis_shift=", 32),
+        ] {
+            let text = fs::read_to_string(out.join(format!("zvo_ls2_{suffix}_001.dat"))).unwrap();
+            assert!(text.starts_with(header));
+            assert_eq!(
+                text.lines().nth(1).unwrap().split_whitespace().count(),
+                fields
+            );
+        }
+        assert!(!out.join("zvo_ls_qqqq_001.dat").exists());
+        assert!(!out.join("zvo_ls_out_001.dat").exists());
+        fs::remove_dir_all(work).unwrap();
+    }
 
     #[test]
     fn backflow_drift_cli_keeps_counts_before_support_audit() {
@@ -773,6 +835,7 @@ mod tests {
             backflow_drift: None,
             sampler_drift: None,
             lanczos: None,
+            second: None,
             energy: 1.5,
             energy_imag: 0.,
             energy_second_moment: 2.5,

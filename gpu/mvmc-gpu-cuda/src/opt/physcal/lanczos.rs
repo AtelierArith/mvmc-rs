@@ -1,5 +1,5 @@
-//! Resident first-step Lanczos moments. Only the final sums and at most
-//! sixteen pairs of block anchors enter the CPU support audit and solve.
+//! Resident Lanczos powers. Only compact moments and block anchors enter
+//! the CPU support audit and solve.
 use super::*;
 use mvmc_core::lanczos::{lanczos_energy, support::*, LanczosEnergy};
 
@@ -217,6 +217,7 @@ impl WeightedRows {
 }
 
 pub(super) struct Device {
+    second_rows: Option<DeviceBuffer>,
     canonical_bf: bool,
     real_bf_fsz: bool,
     pub(super) ops: DeviceBuffer,
@@ -244,9 +245,13 @@ impl Device {
             nt
         };
         let lanes = state.model.lanes();
-        let tile = (nt * columns).clamp(1, (1_048_576 / lanes / w).clamp(1, 65536));
+        let second = data.modpara.lanczos_step == 2;
+        // Model validation bounds nt² by i32::MAX. Cubic ordinals use i64.
+        let products = if second { nt * nt * nt } else { nt * columns };
+        let tile = products.clamp(1, (1_048_576 / lanes / w).clamp(1, 65536));
         // Four pairs need eight payload words after the seven-word header.
-        let long = nt > data.transfer_terms.len()
+        let long = second
+            || nt > data.transfer_terms.len()
             || (corrected.is_some() && !data.green_two_terms.is_empty());
         Ok(Self {
             canonical_bf: bf && !state.model.fsz && mvmc_core::lanczos::canonical_backflow(data),
@@ -256,7 +261,10 @@ impl Device {
             ops: exec.alloc_bytes(if long { 15 } else { 7 } * 4 * tile)?,
             corrected,
             values: exec.alloc_f64(w * tile * lanes)?,
-            powers: exec.alloc_f64(w * 2 * lanes)?,
+            powers: exec.alloc_f64(w * (2 + usize::from(second)) * lanes)?,
+            second_rows: second
+                .then(|| exec.alloc_f64(6 * w * state.steps))
+                .transpose()?,
             tile,
             #[cfg(test)]
             inject_fsz_nonfinite: None,
@@ -291,6 +299,39 @@ impl Device {
         let nd = measurement.operators.n_energy - nt;
         let grid = (w.div_ceil(128) as u32, 1, 1);
         let c = &state.buffers.energies;
+        // Degrees one and two reuse the measured Green functions and H²
+        // pair tiles. Only the cubic term needs another endpoint evaluation.
+        let fold = |degree, first: usize, count, stride, values: &DeviceBuffer| {
+            // SAFETY: the tile holds count columns per walker, except degree
+            // one which indexes the original Hamiltonian after its diagonal.
+            unsafe {
+                exec.launch(
+                    module.function("ls_third_add")?,
+                    grid,
+                    128,
+                    0,
+                    &[
+                        p(&self.powers)?,
+                        p(values)?,
+                        p(c)?,
+                        p(&measurement.ops)?,
+                        p(&state.resident.sampler.occ)?,
+                        i(state.model.ns),
+                        i(data.coulomb_intra_terms.len()),
+                        i(data.coulomb_inter_terms.len()),
+                        i(nd),
+                        i(nt),
+                        i(degree),
+                        Arg::L(first as i64),
+                        i(count),
+                        i(stride),
+                        i(w),
+                        Arg::I(state.model.complex.into()),
+                        p(&state.resident.error)?,
+                    ],
+                )
+            }
+        };
         let (begin, add) = if state.model.complex {
             ("ls_begin_c", "ls_add_c")
         } else {
@@ -321,6 +362,9 @@ impl Device {
                     p(&state.resident.error)?,
                 ],
             )?;
+            if self.second_rows.is_some() {
+                fold(1, 0, nt, measurement.operators.terms(), &measurement.values)?;
+            }
             for first in (0..nt * nt).step_by(self.tile) {
                 let count = self.tile.min(nt * nt - first);
                 exec.launch(
@@ -368,9 +412,59 @@ impl Device {
                         p(&state.resident.error)?,
                     ],
                 )?;
+                if self.second_rows.is_some() {
+                    fold(2, first, count, count, &self.values)?;
+                }
             }
             let out =
                 Arg::P(exec.ptr(&measurement.means)? + (measurement.lanczos_offset * 8) as u64);
+            if let Some(rows) = &self.second_rows {
+                let triples = nt * nt * nt;
+                for first in (0..triples).step_by(self.tile) {
+                    let count = self.tile.min(triples - first);
+                    exec.launch(
+                        module.function("ls_triples")?,
+                        (count.div_ceil(128) as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            p(&self.ops)?,
+                            p(&measurement.ops)?,
+                            i(nd),
+                            i(nt),
+                            i(state.model.ns),
+                            Arg::L(first as i64),
+                            i(count),
+                        ],
+                    )?;
+                    // Packed triples always use the full endpoint Pfaffian.
+                    state.energy_fallback(
+                        exec,
+                        &operators,
+                        &self.values,
+                        &self.ops,
+                        count,
+                        true,
+                    )?;
+                    fold(3, first, count, count, &self.values)?;
+                }
+                return exec.launch(
+                    module.function("ls_second_moments")?,
+                    (1, 1, 1),
+                    128,
+                    0,
+                    &[
+                        out,
+                        p(rows)?,
+                        p(&self.powers)?,
+                        i(w),
+                        i(window),
+                        i(state.steps),
+                        Arg::I(state.model.complex.into()),
+                        p(&state.resident.error)?,
+                    ],
+                );
+            }
             let weights = if let Some(g) = &self.weighted {
                 let bf = state.resident.backflow.is_some();
                 if bf {

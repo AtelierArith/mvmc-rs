@@ -8,6 +8,7 @@ mod fsz_singular;
 mod fsz_tape;
 mod guide;
 mod local;
+mod second;
 mod sector;
 mod sector_tape;
 
@@ -622,13 +623,14 @@ fn lanczos_both_c_alpha_failures_stop_after_reporting_support() {
 }
 
 #[test]
-fn lanczos_step_two_is_rejected_before_allocation() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/lanczos2_809/real/namelist.def");
-    let error = Model::prepare_physcal(&path, &OptConfig::default(), None)
-        .err()
-        .unwrap();
-    assert!(error.contains("first-step real or complex"), "{error}");
+fn lanczos_second_step_accepts_hopping_and_rejects_exchange_before_allocation() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809");
+    Model::prepare_physcal(&path.join("real/namelist.def"), &OptConfig::default(), None).unwrap();
+    let error =
+        Model::prepare_physcal(&path.join("spin/namelist.def"), &OptConfig::default(), None)
+            .err()
+            .unwrap();
+    assert!(error.contains("NLanczosStep=2"), "{error}");
 }
 
 #[test]

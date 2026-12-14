@@ -12,6 +12,9 @@
 mod dh;
 pub mod grand_canonical;
 pub mod interval;
+#[cfg(test)]
+#[path = "../../../tests/support/numerical_comparison.rs"]
+mod numerical_comparison;
 pub mod opt;
 mod twist;
 pub use opt::physcal;

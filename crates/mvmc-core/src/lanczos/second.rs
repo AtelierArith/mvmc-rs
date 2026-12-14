@@ -411,7 +411,10 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
     })
 }
 
-pub(crate) fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String, String), String> {
+/// Solve the second-step generalized eigenproblem and format C's
+/// `ls2_out` and `ls2_moment` files, in that order. Supply normalized
+/// column-major Gram moments of the powers of `H - shift`.
+pub fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String, String), String> {
     let m = if real {
         moment.map(|z| C::from(z.re))
     } else {
