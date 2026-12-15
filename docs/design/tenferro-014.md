@@ -1,0 +1,45 @@
+# tenferro 0.13 to 0.14 audit (#1047)
+
+The [0.14.0 release](https://github.com/tensor4all/tenferro-rs/releases/tag/v0.14.0)
+moves CPU kernels to colmat 0.36 and tlinalg 0.16. Resolve the root workspace,
+`gpu/mvmc-gpu-cuda` (including `gpu/tenferro-ext`) and the path-dependent
+`benchmark/pfapack_compare` together. Keep the standalone 0.13 reproducer in
+`benchmark/tenferro_measure_direct/mwe` pinned. The
+[previous audit](tenferro-migration.md) records the 0.13 measurements.
+
+## CPU
+
+| Call site | Decision |
+| --- | --- |
+| `mvmc-core/src/sr/tenferro.rs`, `tenferro_measurement.rs` | Keep serial engines and borrowed contractions. The [lock-free dot path](https://github.com/tensor4all/tenferro-rs/pull/2964) is upstream. Remeasure the CG operand order and AVX cleanup before dropping the workarounds from #753. |
+| `mvmc-core/src/backflow.rs`, `mvmc-uhf/src/linalg.rs` | Use direct `LinalgOps`. The [LU convention](https://docs.rs/crate/tlinalg/0.16.0/source/src/lu.rs) remains `P F = L U`. BackFlow needs permutation parity and the first zero pivot as well as the inverse. UHF uses Hermitian eigendecomposition. |
+| `mvmc-gpu/src/tenferro_native.rs` | The eager tensor methods survive removal of owned backend hooks. No graph compiler migration is needed. The new real `erfc` and `xlogy` primitives and their AD rules have no matching local kernels. Keep the explicit C derivative ordering. |
+| `mvmc-greenr2k/src/lib.rs::fourier_cor` | Keep `dot_general_read_into` over the requested momenta and orbital phases. The new CPU real transforms and in-place FFTs require regular transform grids. A general k path can select arbitrary points. |
+
+[Colmat 0.36](https://github.com/tensor4all/colmat-rs/issues/389) supplies
+`pfaffian_inverse` with shared factorization. The public tenferro 0.14
+tensor API still lacks a batched skew factorization with per-plane status
+([upstream request](https://github.com/tensor4all/tenferro-rs/issues/2991)).
+[#1048](https://github.com/AtelierArith/mvmc-rs/issues/1048) covers replacing
+the optional faer fork and comparing production PfaPack in
+`mvmc-core/src/batched_pfaffian.rs`. Check triangle orientation, Pfaffian sign,
+singular pivot indices, inverse layout and C numerical parity independently.
+
+## Resident CUDA
+
+- [Raw modules](https://github.com/tensor4all/tenferro-rs/pull/3037) cover the
+  NVRTC cache in `gpu/tenferro-ext/src/raw_exec.rs`. Use
+  `Session::module` with `ModuleOptions.fmad = false` (#763). Reacquire the
+  handle inside each raw scope. The runtime caches the loaded module.
+- The allocator defaults to VMM with pool fallback on unsupported devices.
+  Record the allocator for RTX 3060 comparisons. Set `TENFERRO_CUDA_ALLOCATOR=pool`
+  to reproduce the earlier choice. Read fallible `runtime().stats()` outside
+  raw scopes. Only use [uninitialized allocations](https://github.com/tensor4all/tenferro-rs/pull/3084)
+  where every element is written before any read, including rejected moves.
+- Keep the raw stream operations in `raw_exec/f64_linalg.rs` until public calls
+  can preserve the resident upper-triangle input, device solver status and
+  synchronization budget. The comparison in `tests/cholesky_residency.rs`
+  exercises the lower-triangle public solve via
+  `tenferro_linalg::provider::LinalgBackend`. Track transfers and waits as
+  well as solve time. The cuRAND generator in `raw_exec/rng.rs` must preserve
+  Julia GPU's interleaved XORWOW stream across steps.

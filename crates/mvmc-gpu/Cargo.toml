@@ -16,4 +16,4 @@ tenferro-tensor = { workspace = true }
 tenferro-linalg = { workspace = true }
 # Gather indices are normalized to i64 by the CPU backend.
 tenferro-cpu = { workspace = true, features = ["dtype-i64"] }
-tenferro-runtime = { version = "0.13.0", default-features = false }
+tenferro-runtime = { version = "0.14.0", default-features = false }
