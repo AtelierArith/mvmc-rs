@@ -637,6 +637,33 @@ extern "C" __global__ void opt_update(double* params,const double* update,
   }
 }
 
+// C shiftDH2 and shiftDH4 operate only on real components. The imaginary
+// components of interleaved complex parameters must remain untouched.
+template <int Stride>
+__device__ inline void opt_shift_dh(double* params, int ng, int dh_start,
+    int n2, int n4, int shift2, int shift4) {
+  double g=0;
+  if(shift2) for(int x=0;x<2*n2;++x) {
+    double* d=params+Stride*(dh_start+x);
+    double mean=__dadd_rn(__dadd_rn(d[0],d[Stride*2*n2]),d[Stride*4*n2])/3.0;
+    for(int b=0;b<3;++b) d[Stride*2*b*n2]=__dsub_rn(d[Stride*2*b*n2],mean);
+    g=__dadd_rn(g,mean);
+  }
+  if(shift4) {
+    double g4=0;
+    for(int x=0;x<2*n4;++x) {
+      double* d=params+Stride*(dh_start+6*n2+x);
+      double mean=d[0];
+      for(int b=1;b<5;++b) mean=__dadd_rn(mean,d[Stride*2*b*n4]);
+      mean/=5.0;
+      for(int b=0;b<5;++b) d[Stride*2*b*n4]=__dsub_rn(d[Stride*2*b*n4],mean);
+      g4=__dadd_rn(g4,mean);
+    }
+    g=__dadd_rn(g,g4);
+  }
+  if(g!=0) for(int p=0;p<ng;++p) params[Stride*p]=__dadd_rn(params[Stride*p],g);
+}
+
 // C SyncModifiedParameter (parameter.c:134-176): shiftDH2/shiftDH4 move each
 // d/h generator's mean into the Gutzwiller factors, then shiftGJ. The flags
 // follow C SetFlagShift; the Rust C-order sync_modified_parameter matches.
@@ -648,26 +675,7 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
     double* rbmw,int nrbm,int nopt,double* weights,const double* fix,int nfix) {
   if(threadIdx.x || blockIdx.x || *error) return;
   const int gj=ng+ncharge,dh_start=ng+nj,nproj=dh_start+6*n2+10*n4,slater=nproj+nrbm,trans=np-nopt;
-  double g=0;
-  if(shift2) for(int x=0;x<2*n2;++x) {
-    double* d=params+dh_start+x;
-    double mean=__dadd_rn(__dadd_rn(d[0],d[2*n2]),d[4*n2])/3.0;
-    for(int b=0;b<3;++b) d[2*b*n2]=__dsub_rn(d[2*b*n2],mean);
-    g=__dadd_rn(g,mean);
-  }
-  if(shift4) {
-    double g4=0;
-    for(int x=0;x<2*n4;++x) {
-      double* d=params+dh_start+6*n2+x;
-      double mean=d[0];
-      for(int b=1;b<5;++b) mean=__dadd_rn(mean,d[2*b*n4]);
-      mean/=5.0;
-      for(int b=0;b<5;++b) d[2*b*n4]=__dsub_rn(d[2*b*n4],mean);
-      g4=__dadd_rn(g4,mean);
-    }
-    g=__dadd_rn(g,g4);
-  }
-  if(g!=0) for(int p=0;p<ng;++p) params[p]=__dadd_rn(params[p],g);
+  opt_shift_dh<1>(params,ng,dh_start,n2,n4,shift2,shift4);
   double average=0,largest=0;
   if(shift) {for(int p=0;p<gj;++p) average=__dadd_rn(average,params[p]);average/=gj;}
   // C rescales only Slater (Para + NProj + NRBM); RBM is left unchanged.

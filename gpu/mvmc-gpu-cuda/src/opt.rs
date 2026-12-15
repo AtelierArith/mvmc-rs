@@ -1108,6 +1108,9 @@ impl State {
                         Arg::I(i32::from(has_nbody)),
                         self.sample_weight_args(exec)?[0],
                         Arg::I(m.projected_path),
+                        self.resident.dh_ptr(exec)?,
+                        i(m.n2),
+                        i(m.n4),
                     ],
                 )
             };
@@ -1210,6 +1213,9 @@ impl State {
                         p(&self.resident.valid)?,
                         Arg::I(i32::from(m.fsz)),
                         Arg::I(m.projected_path),
+                        self.resident.dh_ptr(exec)?,
+                        i(m.n2),
+                        i(m.n4),
                     ],
                 )?;
             }
@@ -1756,6 +1762,10 @@ impl State {
                         p(&s.weights)?,
                         if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
                         i(m.nq),
+                        i(m.n2),
+                        i(m.n4),
+                        Arg::I(i32::from(m.shift_dh2)),
+                        Arg::I(i32::from(m.shift_dh4)),
                     ],
                 )?;
             } else {

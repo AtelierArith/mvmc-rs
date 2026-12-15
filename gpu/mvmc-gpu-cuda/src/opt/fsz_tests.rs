@@ -625,12 +625,23 @@ fn resident_opt_fsz_l16_matches_cpu_c_order() {
 /// Combine the two L16 fixtures without changing the FSZ orbital basis or
 /// the nonzero DH weights and neighbor maps of the normal-orbital input.
 pub(crate) fn with_fsz_dh(tag: &str, fixed: bool, run: impl FnOnce(&Path)) {
-    let mut edits = vec![(
-        "namelist.def",
-        "",
-        "\nDH2 dh2.def\nDH4 dh4.def\nInDH2 indh2.def\nInDH4 indh4.def\n",
-    )];
-    let mut files = vec!["dh2.def", "dh4.def", "indh2.def", "indh4.def"];
+    with_fsz_dh_input(tag, fixed, false, run);
+}
+
+pub(super) fn with_fsz_dh_input(tag: &str, fixed: bool, complex: bool, run: impl FnOnce(&Path)) {
+    let mut edits = Vec::new();
+    let mut files = Vec::new();
+    let source = if complex {
+        input("hubbard_fsz_complex_L16")
+    } else {
+        edits.push((
+            "namelist.def",
+            "",
+            "\nDH2 dh2.def\nDH4 dh4.def\nInDH2 indh2.def\nInDH4 indh4.def\n",
+        ));
+        files.extend(["dh2.def", "dh4.def", "indh2.def", "indh4.def"]);
+        input("hubbard_fsz_L16")
+    };
     if fixed {
         // Fixed 2Sz requires spin-conserving operators.
         edits.extend([
@@ -640,7 +651,10 @@ pub(crate) fn with_fsz_dh(tag: &str, fixed: bool, run: impl FnOnce(&Path)) {
         ]);
         files.extend(["trans.def", "greenone.def", "greentwo.def"]);
     }
-    let path = super::scope_tests::edited_from(&input("hubbard_fsz_L16"), tag, &edits);
+    let path = super::scope_tests::edited_from(&source, tag, &edits);
+    if complex {
+        super::complex_tests::add_complex_dh(&path);
+    }
     let dir = path.parent().unwrap();
     let dh = super::dh_tests::input("hubbard_dh_L16");
     for name in files {

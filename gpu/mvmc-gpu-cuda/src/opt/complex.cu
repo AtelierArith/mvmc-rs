@@ -165,7 +165,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const rcx* inv, const rcx* pf,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error,
-    const int* valid, int fsz, int projected_path) {
+    const int* valid, int fsz, int projected_path, const int* dh, int n2dh, int n4dh) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= terms * batch || *error) return;
@@ -183,9 +183,8 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     if (!lane) values[index] = rc(resolved > 0 ? 1.0 : 0.0, 0.0);
     return;
   }
-  double delta = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane, nullptr, 0, 0)
-                     : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane, nullptr,
-                                 0, 0, nullptr, nullptr, nullptr, 0);
+  double delta = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane, dh, n2dh, n4dh)
+                     : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, lane, dh, n2dh, n4dh, nullptr, nullptr, nullptr, 0);
   rcx newip = rc(0.0, 0.0);
   for (int q = 0; q < nq; ++q) {
     const rcx* S = slater + (size_t)q * n2 * n2;
@@ -229,7 +228,7 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
     const double* proj, const rcx* slater, const rcx* weights, const int* valid, rcx* fac,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz,
     const int* bf_data, const rcx* bf_params, int has_nbody, const double* sample_weights,
-    int projected_path) {
+    int projected_path, const int* dh, int n2dh, int n4dh) {
   int w = blockIdx.x, tid = threadIdx.x, n = 2 * ne, n2 = 2 * ns, split = fsz ? n : ne;
   if (w>=batch || *error || (sample_weights && sample_weights[w]==0.0)) return;
   const bool fast=!bf_data && opt_all_valid(valid,w,nq);
@@ -251,7 +250,7 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
       if (!tid) {
         s_ip=rc(0,0);
         s_resolved=opt_nbody(op,ops+7*(size_t)terms,rs,e,n,split,occ+w*n2,
-            ns,ng,nj,gutz,jast,proj,s_delta,projected_path) ? 0 : -1;
+            ns,ng,nj,gutz,jast,proj,s_delta,projected_path,dh,n2dh,n4dh) ? 0 : -1;
       }
       __syncthreads();
       if (s_resolved) {
@@ -277,9 +276,8 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
         continue;
       }
       if (tid < 32) {
-        double d = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, nullptr, 0, 0)
-                       : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, nullptr,
-                                   0, 0, nullptr, nullptr, nullptr, 0);
+        double d = fsz ? opt_delta_rs(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, dh, n2dh, n4dh)
+                       : opt_delta(occ + w * n2, gutz, jast, proj, op, ns, ng, nj, tid, dh, n2dh, n4dh, nullptr, nullptr, nullptr, 0);
         if (!tid) s_delta = d;
       }
       for (int i = tid; i < n; i += blockDim.x)
@@ -338,9 +336,11 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
 // (cabs). The real projection parts refresh the sampler copy.
 extern "C" __global__ void opt_gauge_c(double* params, double* projection, int np, int ng,
     int nj, int nproj, int shift, const int* error, int slater_offset,
-    rcx* weights, const rcx* opt_trans_fix, int nq) {
+    rcx* weights, const rcx* opt_trans_fix, int nq, int n2, int n4, int shift2, int shift4) {
   if (threadIdx.x || blockIdx.x || *error) return;
   const int slater_end = opt_trans_fix ? np - 1 : np;
+  // nj counts charge Jastrow parameters only. Spin Jastrow precedes DH.
+  opt_shift_dh<2>(params, ng, nproj - 6*n2 - 10*n4, n2, n4, shift2, shift4);
   const int gj = ng + nj;
   if (shift) {
     double average = 0;

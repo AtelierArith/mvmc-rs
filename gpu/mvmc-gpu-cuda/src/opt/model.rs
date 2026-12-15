@@ -414,7 +414,6 @@ impl Model {
         if projected_path == 4 && 2 * ne == ns {
             return Err("resident GPU NExUpdatePath=4 requires a nonempty hole sector".into());
         }
-        // Real FSZ also accepts DH2/DH4. Complex projections are checked below.
         // The C 1.5 single-sector FSZ BackFlow combination supplies OptTrans.
         let layout = data.projection_layout();
         let nopt = data.count_opt_trans_parameters();
@@ -514,11 +513,9 @@ impl Model {
         }
         let dh = crate::dh::tables(&data, ns)?;
         let (rbm, nneuron) = rbm_tables(&data)?;
-        // Complex mode supports Gutzwiller/Jastrow projections and normal
-        // orbitals (#678). These families have no complex resident kernels yet.
-        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans) || n2 + n4 > 0) {
+        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans)) {
             return Err(
-                "resident GPU complex mode does not support RBM, OptTrans or DH2/DH4".into(),
+                "resident GPU complex mode does not support RBM or ordinary OptTrans".into(),
             );
         }
         data.ensure_orbital_idx_matrix();

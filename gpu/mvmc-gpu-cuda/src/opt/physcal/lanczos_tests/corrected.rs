@@ -460,7 +460,7 @@ fn check_greens(dir: &Path, prefix: &str, greens: [(&[f64], &[f64]); 3]) {
     }
 }
 
-fn complex_samples(dir: &Path) -> Vec<i32> {
+pub(super) fn complex_samples(dir: &Path) -> Vec<i32> {
     let saved = fs::read_to_string(dir.join("state.txt")).unwrap();
     let ele: Vec<i32> = saved
         .lines()
