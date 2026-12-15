@@ -271,7 +271,7 @@ supported with Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and
 coefficients, OptTrans (#1031), local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
 supported with Gutzwiller/Jastrow factors, OptTrans, any `2Sz`, local spins, exchanges,
 local spin flips (`NExUpdatePath=3`, path 2 with `2Sz=-1`), spin-flip
-operators and direct SR. Complex FSZ (#714) is supported with
+operators and direct SR or [SR-CG](#real-fsz-sr-cg-1105). Complex FSZ (#714) is supported with
 Gutzwiller/Jastrow and DH2/DH4 factors, OptTrans, complex QP weights and coefficients, exchanges,
 local spin flips and direct SR. Grouped execution returns errors.
 
@@ -356,7 +356,7 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   Real and complex walkers use the same local mask, including KondoGC
   and weighted local and pair flips (#1027).
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none) and Opt with `NSRCG≠0`.
+  none) and SR-CG with complex parameters or BackFlow.
   Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
@@ -772,7 +772,7 @@ the CPU port (`SampledSrOperator::solve_variant` and `stochastic_opt_cg`).
   recomputes the Slater variance, and divides the device Slater parameters by
   `rescaleO`. `cg_rescale_samples` scales the stored derivatives. The
   derivatives are recomputed at the next observation, as in C.
-- **Scope.** The resident CG is real Opt only. Complex and FSZ resident Opt
+- **Scope.** The resident CG handles real normal and general orbitals. Complex and BackFlow Opt
   stay direct SR, with or without these options (`scope_tests`).
 
 **Validation** (`opt::cg_tests`, #694). The checks of the plain solve apply
@@ -951,3 +951,75 @@ Every timed call includes parsing, state construction, GPU initialization,
 warmup, all Opt steps, final transfers and state destruction. The first call
 includes kernel/library startup; warm calls reuse the execution runtime.
 Result receipt serialization occurs after the timer.
+
+### Real FSZ SR-CG (#1105)
+
+C 1.5.0 (`fbe4d1da`) collects real general-orbital derivatives in
+`vmccal_fsz.c`. The dispatch in `vmcmain.c` and `stcopt_cg.c` selects
+CG by `NSRCG` and its real variant by `AllComplexFlag`. Resident Opt
+now sends those same real derivative rows to the existing GPU CG solver.
+`NSRCG 1` selects plain CG and `NSRCG 2` selects diagonal scaling.
+Both retain the sampled rows even for `NStore 0`. Complex and BackFlow
+Opt still require direct SR. PhysCal ignores the solver selection.
+
+For a CLI check from `gpu/mvmc-gpu-cuda`, copy either
+`tests/fixtures/fsz/hubbard_fsz_L16` or `tests/fixtures/fsz/kondo_fsz_2sz2`
+to a temporary directory. In its modpara.def replace NSRCG with 1 or 2,
+set NStore to 0 and append `NSROptCGMaxIter 500`. From that directory run
+
+```sh
+mvmc-cuda resident-opt namelist.def result --walkers 64 --steps 20 \
+    --seed 79 --warmup 128 --interval 128
+```
+
+All four runs on witch (Linux x86_64, RTX 3060) recorded `solver cg`
+and 20 successful steps in zvo_SRinfo.dat. The serial C executable with
+one OpenBLAS thread also completed 20 steps in each case. The GPU uses
+XORWOW and C uses SFMT. These jobs check the input contract and convergence.
+With the default active-dimension iteration limit, both plain CG inputs
+stopped at the first update without publishing a GPU result. Setting
+`NSROptCGMaxIter 80` and `NSRCGFallback 1` instead triggered successful
+DiagScale recovery on all 20 steps in both implementations. The initial
+info stays at −81, and the GPU records the second status separately.
+
+The numerical comparison uses the same sampled derivatives and energies
+for GPU and CPU C-order CG. The one-step test checks the active set,
+rescaling, residual trajectory and parameter update. It also forces
+failure of both solvers at a one-iteration limit. The multi-window
+test combines three groups of 32 observations. The existing bounds on
+reduction order and conditioning apply. For example, the Hubbard plain
+solve took 138 GPU and 143 CPU iterations. Reversing only the sampled rows in the CPU
+solve gave 138. The true GPU residual was 4.84e−9 and the relative solution
+difference 1.21e−6 was within the 1.93e−3 residual-based bound.
+
+The 20-step repeatability test compares energies, parameters and solver
+statuses across an intervening run with a different seed. With the same
+walker count and schedule as above and the input's original NStore, each
+optimization loop issued zero explicit transfers and one synchronization.
+Times below are single warm runs in seconds with tenferro 0.14.0 and
+cuTENSOR 2.9.0. E2E includes setup and result download.
+
+| Input | Controls in addition to the 500 iteration limit | E2E | Loop |
+| --- | --- | ---: | ---: |
+| Hubbard, unconstrained spin | Plain | 0.145 | 0.140 |
+| Kondo, 2Sz=2 | DiagScale, RescaleSmat, fallback enabled | 0.247 | 0.242 |
+
+The CG product comparison was repeated on the same
+device with tenferro 0.14.0. The public pair lacks the device stop flag,
+mask and covariance correction. Keep the two guarded kernels on the
+tenferro stream. Median microseconds per pair over seven warm batches of
+128 pairs with 64 walkers were
+
+| Parameters | Active | Stopped | Public TensorDot |
+| ---: | ---: | ---: | ---: |
+| 55 (FSZ inputs) | 14.258 | 10.492 | 26.664 |
+| 100 | 16.468 | 9.979 | 27.246 |
+| 772 | 18.635 | 10.149 | 24.984 |
+
+To reproduce, set TENFERRO_CUTENSOR_PATH to libcutensor.so.2 and run
+from `gpu/mvmc-gpu-cuda`
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(resident_cg_real_fsz) | test(resident_multi_window_cg) | test(resident_cg_opt_repeats_twenty_steps) | test(resident_cg_tensor_product_active_and_stopped_costs)'
+```
