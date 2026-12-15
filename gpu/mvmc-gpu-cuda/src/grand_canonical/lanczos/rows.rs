@@ -11,7 +11,7 @@ pub(super) fn pack(
 ) -> Result<(), String> {
     let ns = usize::try_from(data.modpara.nsite)
         .ok()
-        .filter(|n| (2..=16).contains(n))
+        .filter(|n| (2..=super::MAX_SITES).contains(n))
         .ok_or("invalid GC row width")?;
     if state.slater_matrix.slater_elm.n_site2() != 2 * ns {
         return Err("GC Slater dimensions mismatch".into());
@@ -30,7 +30,7 @@ pub(super) fn pack(
             .ok_or("missing GC translation weights")?,
     )?;
     let mut diagonal = Vec::new();
-    let mut hops = BTreeMap::<(u32, u32), C>::new();
+    let mut hops = BTreeMap::<(u64, u64), C>::new();
     for t in &data.transfer_terms {
         if !(0..data.modpara.nsite).contains(&t.site1)
             || !(0..data.modpara.nsite).contains(&t.site2)
@@ -38,8 +38,8 @@ pub(super) fn pack(
         {
             return Err("invalid GC transfer".into());
         }
-        let to = 1u32 << (t.site1 as usize + ns * t.spin1.as_code() as usize);
-        let from = 1u32 << (t.site2 as usize + ns * t.spin2.as_code() as usize);
+        let to = 1u64 << (t.site1 as usize + ns * t.spin1.as_code() as usize);
+        let from = 1u64 << (t.site2 as usize + ns * t.spin2.as_code() as usize);
         // H[x,y] = conj(H[y,x]). The common crossing sign of a directed
         // pair can be applied after folding its duplicates in input order.
         let value = -t.value.conj();
@@ -58,7 +58,7 @@ pub(super) fn pack(
     hops.insert((0, 0), C::ZERO);
     let mut ordered: Vec<_> = hops.into_iter().collect();
     ordered.sort_unstable_by_key(|&((to, from), _)| {
-        i64::from(from.reverse_bits()) - i64::from(to.reverse_bits())
+        i128::from(from.reverse_bits()) - i128::from(to.reverse_bits())
     });
     model.extend([
         mode,
@@ -101,7 +101,7 @@ extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
   GcRow g(p, 4, key);
   row[0] = g.projection;
   row[1] = g.forbidden;
-  unsigned y;
+  GcMask y;
   rcx z;
   int count = 0;
   while (g.next(y,z)) {
