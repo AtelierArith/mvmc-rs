@@ -437,6 +437,34 @@ impl StabilizedFit {
         energy.re,variance.re,energy.im,variance.im,fit.condition,fit.residual)
     }
 
+    /// Return the total sample count and number of equal-sized jackknife blocks.
+    ///
+    /// `samples` is the length of each independent sampling chain. Set
+    /// `independent` for a separate Lanczos operator (LsTrans or LsInterAll).
+    pub fn block_layout(
+        samples: usize,
+        chains: usize,
+        independent: bool,
+    ) -> Result<(usize, usize), String> {
+        if chains == 0 {
+            return Err("stabilized Lanczos requires at least one chain".into());
+        }
+        // C 1.5.0 vmcmain.c checks the per-chain divisor for canonical and
+        // GC runs. Independent operators only require the minimum length.
+        if independent {
+            if samples < 8 {
+                return Err("independent Lanczos requires NVMCSample >= 8".into());
+            }
+        } else {
+            Self::block_count(samples)?;
+        }
+        // Both drivers partition the concatenated chains for jackknifing.
+        let total = samples
+            .checked_mul(chains)
+            .ok_or("Lanczos sample overflow")?;
+        Ok((total, Self::block_count(total)?))
+    }
+
     /// C uses the largest divisor in 4..=16 with at least two samples per block.
     pub fn block_count(length: usize) -> Result<usize, String> {
         (4..=(length/2).min(16)).rev().find(|&b|length.is_multiple_of(b))
@@ -515,6 +543,20 @@ impl StabilizedFit {
 }
 
 #[test]
+fn stabilized_block_layout_checks_chain_lengths_then_partitions_all_samples() {
+    assert_eq!(StabilizedFit::block_layout(8, 1, false).unwrap(), (8, 4));
+    assert_eq!(StabilizedFit::block_layout(8, 2, false).unwrap(), (16, 8));
+    // Two chains of 11 can form eleven blocks of two, but only the
+    // independent driver permits a prime per-chain count.
+    assert!(StabilizedFit::block_layout(11, 2, false).is_err());
+    assert_eq!(StabilizedFit::block_layout(11, 2, true).unwrap(), (22, 11));
+    assert!(StabilizedFit::block_layout(7, 2, true).is_err());
+    assert!(StabilizedFit::block_layout(11, 1, true).is_err());
+    assert!(StabilizedFit::block_layout(8, 0, false).is_err());
+    assert!(StabilizedFit::block_layout(8, usize::MAX, false).is_err());
+}
+
+#[test]
 fn stabilized_fit_validates_block_layout_before_solving() {
     let mut blocks = [C::ZERO; 4 * 12];
     for (n, len) in [(usize::MAX, 0), (1, 12), (2, 36), (2, 47), (3, 48)] {
@@ -569,16 +611,12 @@ pub(crate) fn run(
         .ok_or("Lanczos index overflow")?;
     let independent = data.independent_lanczos();
     let seed = stabilized_seed(p.rnd_seed, idx, independent);
-    if p.nvmc_warmup < 0 || p.nvmc_interval <= 0 || p.nvmc_sample < 8 {
-        return Err("invalid stabilized Lanczos controls, require NVMCSample >= 8".into());
+    if p.nvmc_warmup < 0 || p.nvmc_interval <= 0 {
+        return Err("invalid stabilized Lanczos controls".into());
     }
-    let samples = p.nvmc_sample as usize;
+    let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid NVMCSample")?;
     let chains = r.reduction_size().div_ceil(p.nsplit_size as usize);
-    let total = samples
-        .checked_mul(chains)
-        .ok_or("Lanczos sample overflow")?;
-    let length = if independent { total } else { samples };
-    let blocks = StabilizedFit::block_count(length)?;
+    let (total, blocks) = StabilizedFit::block_layout(samples, chains, independent)?;
     let interval = (p.nvmc_interval as usize)
         .checked_mul(p.nsite as usize)
         .filter(|&v| v > 0)
