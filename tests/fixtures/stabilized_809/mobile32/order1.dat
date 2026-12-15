@@ -1,0 +1,3 @@
+# stabilized_power_lanczos version=2 order=1 chains=1 samples_per_chain=16 coefficient_samples=16 final_samples=16 blocks=8
+# energy energy_se variance variance_se energy_imag variance_imag tau_int effective_samples retained_rank condition gevp_residual
+5.196860643034183269e+00 2.941606918396920123e-01 4.142608055167610104e+00 4.740369028179242328e+00 0.000000000000000000e+00 0.000000000000000000e+00 6.989050783389660904e-01 1.144647570598998065e+01 2 5.910017564897653841e+01 2.977373792654803682e-17

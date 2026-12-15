@@ -28,7 +28,7 @@ pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), S
     let mut gutz = vec![0u32; l.n_gutzwiller];
     if !gutz.is_empty() {
         if data.gutzwiller_idx.is_empty() {
-            gutz[0] = (1u32 << ns) - 1;
+            gutz[0] = u32::MAX >> (32 - ns);
         } else {
             for (i, &k) in data.gutzwiller_idx.iter().take(ns).enumerate() {
                 if k >= 0 {

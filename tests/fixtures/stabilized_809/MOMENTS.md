@@ -632,9 +632,9 @@ The balanced CUDA driver uses a 64-bit occupation word. Bits 0 through
 23 and 24 through 47 represent the two spin populations at 24 sites.
 Each ordered operator endpoint is uploaded as a single power of two
 that binary64 represents exactly. The device counts crossings with a
-64-bit population count. The potential still uses two separate 24-bit
+64-bit population count. At 24 sites the potential uses two separate 24-bit
 masks. The larger shared Pfaffian matrix and its two vectors require
-38,400 bytes at the maximum side of 48. Inputs through 16 sites retain
+38,400 bytes for the 24-site specialization. Inputs through 16 sites retain
 their original shared matrix size.
 
 The compact path indexes up-spin masks in numerical order. It uses
@@ -668,4 +668,40 @@ From `gpu/mvmc-gpu-cuda` on a CUDA host with NVRTC, run
 ```sh
 cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(stabilized_mobile24) | test(stabilized_spin20)'
+```
+
+## Full 64-bit canonical occupations (#1059)
+
+The streamed evaluator supports 32 sites. Up spins use bits 0–31 and
+down spins use bits 32–63. The potential splits these into two unsigned
+32-bit masks after constructing the full mask in 64 bits. The combined
+occupation stays integral through both chains and all diagnostics.
+
+At 25–32 sites the shared workspace has a 48 × 48 complex matrix and
+two 64-entry vectors. Every term preserves the occupied matrix order.
+Above 48 electrons, a single warp reuses one device matrix after the
+saved powers for all endpoints and both chains. For 52 electrons this
+costs an extra 52² × 16 = 43,264 bytes. The 32-site half-filled model
+has 601,080,390 masks per spin. No rank table is built.
+
+All three C 1.5.0 inputs use 16 samples in each chain. The first and
+last coefficient samples exercise both directions of hopping or exchange
+between down-spin bits 32 and 63. The tests compare those endpoint powers,
+the pilot, block sums, fitted coefficients and final report. Every sampled
+occupation, SplitMix64 state and draw count matches C exactly.
+
+| Input | Upload bytes | Download bytes | Wall time | Maximum absolute moment error |
+| --- | ---: | ---: | ---: | ---: |
+| [Half filling](mobile32/README.md) | 66,376 | 1,832 | 991 ms | 1.364e-12 |
+| [52 electrons](dense32/README.md) | 66,376 | 1,832 | 2,539 ms | 4.841e-14 |
+| [Pure spin](spin32/README.md) | 66,032 | 1,832 | 1,755 ms | 1.865e-14 |
+
+Each row records one warm-cache test-profile call to CanonicalLanczos::run
+on witch, Linux x86_64, RTX 3060 device 1 with tenferro 0.14.0. It includes
+the CPU fit and excludes preparation and replay. Each run used two uploads,
+two downloads and four synchronizations. Reproduce in gpu/mvmc-gpu-cuda with
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(stabilized_tests::wide)'
 ```

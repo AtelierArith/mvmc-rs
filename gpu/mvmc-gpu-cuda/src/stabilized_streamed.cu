@@ -39,6 +39,7 @@ struct StreamedModel {
   const double* h;
   const double* basis;
   const double* potential;
+  rcx* scratch;
 
   __device__ StreamedColumn evaluate(CanonicalWord root) const {
     // Ordinary columns use H through degree d. Independent proposals
@@ -66,7 +67,7 @@ struct StreamedModel {
         continue;
       }
       StreamedColumn column = {};
-      column.x[0] = canonical_base(planes, nq, ns, row.bits);
+      column.x[0] = canonical_base(planes, nq, ns, row.bits, scratch);
       if (!threadIdx.x) {
         double projection, diagonal;
         streamed_potential(potential, ns, row.bits, projection, diagonal);
@@ -110,7 +111,8 @@ extern "C" __global__ void streamed_stabilized(
   const double* h = planes + 2ULL*(4*ns*ns+1)*nq;
   const double* basis = independent ? h + 1 + 6*int(*h) : h;
   const double* potential = basis + 1 + 6*int(*basis);
-  const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential};
+  const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential,
+                            reinterpret_cast<rcx*>(table + 4ULL*count)};
   const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];

@@ -1,10 +1,12 @@
 using CanonicalWord = unsigned long long;
 // One warp cooperates on a single endpoint. Lane zero owns the log scale.
-__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, CanonicalWord bits) {
+__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, CanonicalWord bits,
+                                          rcx* scratch = nullptr) {
   const int tid = threadIdx.x, side = 2*ns;
   int sites[canonical_side], n = 0;
   for (int s = 0; s < side; ++s) if (bits & (1ULL << s)) sites[n++] = s;
-  __shared__ rcx A[canonical_side*canonical_side], tau[canonical_side], u[canonical_side];
+  __shared__ rcx local[canonical_shared*canonical_shared], tau[canonical_side], u[canonical_side];
+  rcx* A = n > canonical_shared ? scratch : local;
   KrylovSum sum = {};
   for (int q = 0; q < nq; ++q) {
     const rcx* plane = reinterpret_cast<const rcx*>(planes) + (size_t)q * (side*side+1);
@@ -30,7 +32,7 @@ extern "C" __global__ void stabilized_base(
   if (threadIdx.x < 4) table[4*key + threadIdx.x] = {rc(0, 0), log(0.)};
   __syncthreads();
   const unsigned up = unsigned(masks[key % stride]);
-  const unsigned down = spin ? ((1u << ns)-1) ^ up : unsigned(masks[key / stride]);
+  const unsigned down = spin ? ((1ULL << ns)-1) ^ up : unsigned(masks[key / stride]);
   const CanonicalWord bits = up | (CanonicalWord(down) << ns);
   const int keys = spin ? stride : stride * stride;
   KrylovValue psi = canonical_base(model + 2*keys, nq, ns, bits);

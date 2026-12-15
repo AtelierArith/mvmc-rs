@@ -5,7 +5,7 @@ __device__ inline int streamed_occ(unsigned mask, int i) {
 
 __device__ void streamed_potential(const double *p, int ns, unsigned long long bits,
                                     double &projection, double &diagonal) {
-  const unsigned full = (1u << ns) - 1, up = bits & full, down = bits >> ns;
+  const unsigned full = (1ULL << ns) - 1, up = bits & full, down = bits >> ns;
   const unsigned doubles = up & down, holes = ~(up | down) & full;
   const int ng = int(p[0]), nj = int(p[1]), nspin = int(p[2]);
   const int n2 = int(p[3]), n4 = int(p[4]);
