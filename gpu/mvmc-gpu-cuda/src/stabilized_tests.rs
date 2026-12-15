@@ -1,4 +1,5 @@
 //! Independent C 1.5.0 canonical pilot, coefficient and final streams.
+mod multichain;
 mod spin20;
 mod wide;
 use super::stabilized::{CanonicalLanczos, CanonicalReport, Diagnostics};
