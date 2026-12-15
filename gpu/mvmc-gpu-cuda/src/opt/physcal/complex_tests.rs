@@ -847,6 +847,17 @@ fn resident_backflow_opttrans_measures_saved_c_samples() {
 }
 
 #[test]
+#[ignore = "requires CUDA for complex normal OptTrans PhysCal rows"]
+fn resident_physcal_complex_opttrans_matches_cpu_c_order() {
+    let path = crate::opt::complex_tests::opttrans_input("physcal-normal-complex-opttrans");
+    let model = Model::prepare_physcal(&path, &OptConfig::default(), None).unwrap();
+    assert_eq!((model.nopt, model.nq), (3, 48));
+    assert!(!model.fsz);
+    assert_physcal_input("normal-complex-opttrans", &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
 #[ignore = "requires CUDA for complex DH2 and DH4 PhysCal rows"]
 fn resident_physcal_complex_dh_matches_cpu_c_order() {
     let path = crate::opt::complex_tests::dh_input("physcal-normal-complex-dh");

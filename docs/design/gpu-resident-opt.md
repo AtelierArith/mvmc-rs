@@ -257,11 +257,11 @@ gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), real RBM factors (#667) and real OptTrans weights (#674) are
 supported with real normal orbitals. Complex normal orbitals (#678) are
 supported with Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and
-coefficients, local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
-supported with Gutzwiller/Jastrow factors, any `2Sz`, local spins, exchanges,
+coefficients, OptTrans (#1031), local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
+supported with Gutzwiller/Jastrow factors, OptTrans, any `2Sz`, local spins, exchanges,
 local spin flips (`NExUpdatePath=3`, path 2 with `2Sz=-1`), spin-flip
 operators and direct SR. Complex FSZ (#714) is supported with
-Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and coefficients, exchanges,
+Gutzwiller/Jastrow and DH2/DH4 factors, OptTrans, complex QP weights and coefficients, exchanges,
 local spin flips and direct SR. Grouped execution returns errors.
 
 ### General orbitals / FSZ (#714)
@@ -345,7 +345,7 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   Real and complex walkers use the same local mask, including KondoGC
   and weighted local and pair flips (#1027).
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none), ordinary OptTrans and Opt with `NSRCG≠0`.
+  none) and Opt with `NSRCG≠0`.
   Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
@@ -399,8 +399,8 @@ path (`AllComplexFlag≠0`):
 - **Gauge.** C `SyncModifiedParameter` with complex parameters (`opt_gauge_c`):
   `shiftGJ` on the real parts, then the Slater block scaled by
   `D_AmpMax / max|z|` (`cabs`).
-- **Not supported in complex mode** (rejected before allocation): RBM,
-  ordinary OptTrans and SR-CG for Opt. PhysCal ignores `NSRCG`.
+- **Not supported in complex mode** (rejected before allocation): RBM and
+  SR-CG for Opt. PhysCal ignores `NSRCG`.
   A complex `ParaQPTrans` weight in real mode stays rejected; C's real path
   and Julia GPU take its real part.
 
@@ -487,29 +487,31 @@ keeps the Julia GPU tape contract; the physics follows C `qp.c`, `slater.c`,
   Each Slater table composes the OptTrans map before QPTrans, with both signs
   (C `slater.c:52-90`); setup builds the plane index tables once.
 - **Weights.** The fixed weights `QPFixWeight` are uploaded once at setup.
-  `opt_gauge` applies C `UpdateQPWeight` (`qp.c:130-148`),
+  `opt_gauge` and `opt_gauge_c` apply C 1.5.0 `UpdateQPWeight` (`qp.c:236-247`),
   `QPFullWeight[i*NQPFix+j] = OptTrans[i] * QPFixWeight[j]`, after every SR
   update and before the rebuild, so sampling, energies and derivatives always
   use the current weights. There are no new transfers.
 - **Derivatives.** `opt_derivatives` writes C `calculateOptTransDiff`
-  (`vmccal.c:652-665`), `O_i = sum_j QPFixWeight[j] Pf[i*NQPFix+j] / ip`,
+  (`vmccal.c:1023-1039`), `O_i = sum_j QPFixWeight[j] Pf[i*NQPFix+j] / ip`,
   summed in C's order and divided as C does. An invalid plane publishes
-  `Pf = 0` (#573). The Slater derivatives sum every plane with its full
-  weight, as C `SlaterElmDiff_fcmp` does. The resident path keeps the
-  mathematically correct real-mode slots; C's real path shifts them (#370,
-  tmisawa/Julia-mVMC#55).
-- **Gauge.** As C `SyncModifiedParameter` (`parameter.c:163-176`), the Slater
+  `Pf = 0` (#573). Complex derivatives store both `O_i` and `i O_i` (#1031).
+  The Slater derivatives use every composed plane in both normal and FSZ
+  models, as in C 1.5.0 `SlaterElmDiff_fcmp` and `SlaterElmDiff_fsz` (#1032).
+- **Gauge.** In C 1.5.0 `SyncModifiedParameter` (`parameter.c:222-247`), the Slater
   rescale covers the Slater block only, and then
   `OptTrans *= 1/max|OptTrans|`. If the maximum is zero, the weights are not
   scaled, as in the Rust C-order sync (C would divide by zero).
-- **Activation and flags.** The resident parser activates OptTrans from an
-  `OptTrans` definition and optimizes every real component, as Julia does.
-  C activates OptTrans only with `-o`. Its `GetInfoOptTrans` writes
-  `OptFlag[fidx]` with an undoubled index (`readdef.c:2814`), so the OptTrans
-  component flags are never written. That is a C defect (#676,
-  tmisawa/Julia-mVMC#94): the Rust C-order CLI (`-o`) also optimizes the real
-  weight components now. A resident model with those flags cleared keeps the
-  weights at their input values (`resident_opt_opttrans_repeats_twenty_steps`).
+- **Activation and flags.** An `OptTrans` definition activates the weights
+  in resident execution. C uses `-o`. C 1.5.0 `GetInfoOptTrans` sets the real
+  component flag of each weight and clears the imaginary flag. An imaginary
+  component from a complex restart or overlay participates in the overlap
+  and normalization. It receives no independent SR update.
+- **Conditioning.** For multiple static planes, one device warp per plane
+  checks the largest absolute components of the occupied matrix and inverse
+  once per measurement. If their product times `2*Ne*epsilon` reaches one,
+  the walker uses full endpoint Pfaffians for operator ratios. This avoids
+  cancellation between inverse products on nearly singular planes. The mask
+  costs four bytes per plane and leaves sampling and cofactor flags unchanged.
 
 PhysCal uses the normalized input weights (C normalizes them at setup for both
 modes, `vmcmain.c:278`) and never changes them. See

@@ -692,7 +692,7 @@ ComplexType 0
 /// OptTrans (#674): the weights follow C's layout after projection, RBM and
 /// Slater, the planes are `NQPFix * NQPOptTrans` with the full weights of C
 /// UpdateQPWeight, and the setup normalization of C SyncModifiedParameter.
-/// A complex OptTrans weight is rejected before CUDA.
+/// A nonreal overlay on an otherwise real input still fails before CUDA.
 #[test]
 fn resident_scope_accepts_opttrans() {
     let local = |rel: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
@@ -796,6 +796,26 @@ NQPOptTrans 2
     fs::remove_dir_all(complex.parent().unwrap()).unwrap();
 }
 
+#[test]
+fn resident_scope_accepts_opttrans_with_complex_or_general_orbitals() {
+    for (case, fsz) in [("run_opt_cmp", false), ("run_opt_fsz", true)] {
+        let input = repo(&format!("tests/fixtures/opttrans/{case}/namelist.def"));
+        for model in [
+            Model::prepare(&input, &cfg()).unwrap(),
+            Model::prepare_physcal(&input, &cfg(), None).unwrap(),
+        ] {
+            assert_eq!(model.fsz, fsz);
+            assert!(model.complex || model.fsz);
+            assert_eq!(model.nopt, 3);
+            assert_eq!(model.nq * model.lanes(), model.fix.len() * model.nopt);
+            assert_eq!(
+                model.data.slater_offset() + model.data.slater_params.len(),
+                model.np - model.nopt
+            );
+        }
+    }
+}
+
 const COMPLEX_ORBITAL: Edit = (
     "orbitalidx.def",
     "ComplexType          0",
@@ -860,16 +880,13 @@ fn resident_scope_accepts_complex_normal_orbitals() {
 }
 
 /// Families without complex resident kernels stay rejected before CUDA in
-/// complex mode: RBM, OptTrans and SR-CG for Opt
+/// complex mode: RBM and SR-CG for Opt
 /// (PhysCal ignores NSRCG). A complex `ParaQPTrans` weight is still rejected
 /// in real mode, where C takes its real part (qp_real.c).
 #[test]
 fn resident_scope_rejects_complex_mode_families_before_cuda() {
     const FAMILIES: &str = "resident GPU complex mode does not support";
-    let opttrans: [Edit; 2] = [
-        ("namelist.def", "", "OptTrans opttrans.def\n"),
-        ("opttrans.def", "", OPT_TRANS),
-    ];
+
     let rbm: [Edit; 3] = [
         (
             "namelist.def",
@@ -883,15 +900,9 @@ fn resident_scope_rejects_complex_mode_families_before_cuda() {
             "===\nNChargeRBM_PhysLayer 1\n===\n===\n===\n0 0.125 0.0\n",
         ),
     ];
-    let cases: Vec<(&str, Vec<Edit>)> = vec![
-        (
-            "complex-opttrans",
-            [&[COMPLEX_ORBITAL][..], &opttrans].concat(),
-        ),
-        ("complex-rbm", [&[COMPLEX_ORBITAL][..], &rbm].concat()),
-    ];
-    for (tag, edits) in cases {
-        let input = edited(tag, &edits);
+    {
+        let tag = "complex-rbm";
+        let input = edited(tag, &[&[COMPLEX_ORBITAL][..], &rbm].concat());
         let data = parse(&input);
         mvmc_core::validation::validate_para_opt(&data).unwrap();
         for result in [
@@ -1311,42 +1322,16 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
         "===\nNChargeRBM_PhysLayer 1\nComplexType 0\n===\n===\n{}0 1\n",
         (0..ns).map(|i| format!("{i} 0\n")).collect::<String>()
     );
-    let opttrans = format!(
-        "===\nNQPOptTrans 2\nComplexType 0\n===\n===\n0 0.75\n1 -0.5\n{}{}",
-        (0..ns)
-            .map(|i| format!("0 {i} {i} 1\n"))
-            .collect::<String>(),
-        (0..ns)
-            .map(|i| format!("1 {i} {} 1\n", ns - 1 - i))
-            .collect::<String>()
-    );
-    let cases: Vec<(&str, PathBuf, &str)> = vec![
-        (
-            "fsz-rbm",
-            edited_from(
-                &l16,
-                "fsz-rbm",
-                &[
-                    ("namelist.def", "", "ChargeRBM_PhysLayer chargerbm.def\n"),
-                    ("chargerbm.def", "", &rbm),
-                ],
-            ),
-            FAMILIES,
-        ),
-        (
-            "fsz-opttrans",
-            edited_from(
-                &l16,
-                "fsz-opttrans",
-                &[
-                    ("namelist.def", "", "OptTrans opttrans.def\n"),
-                    ("opttrans.def", "", &opttrans),
-                ],
-            ),
-            FAMILIES,
-        ),
-    ];
-    for (tag, input, message) in cases {
+    {
+        let tag = "fsz-rbm";
+        let input = edited_from(
+            &l16,
+            tag,
+            &[
+                ("namelist.def", "", "ChargeRBM_PhysLayer chargerbm.def\n"),
+                ("chargerbm.def", "", &rbm),
+            ],
+        );
         let data = parse(&input);
         mvmc_core::validation::validate_para_opt(&data)
             .unwrap_or_else(|e| panic!("{tag}: CPU Opt rejects: {e}"));
@@ -1360,7 +1345,7 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
             ),
         ] {
             let error = result.expect_err(&format!("{tag}: resident {route} accepted"));
-            assert!(error.contains(message), "{tag}/{route}: {error}");
+            assert!(error.contains(FAMILIES), "{tag}/{route}: {error}");
         }
         fs::remove_dir_all(input.parent().unwrap()).unwrap();
     }

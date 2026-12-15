@@ -61,6 +61,38 @@ pub(crate) fn dh_input(tag: &str) -> std::path::PathBuf {
     path
 }
 
+/// Combine the three L16 permutations with complex fixed QP weights and
+/// nonuniform antiperiodic signs. InOptTrans supplies the imaginary parts
+/// that C does not read from the OptTrans definition itself.
+pub(crate) fn opttrans_input(tag: &str) -> std::path::PathBuf {
+    let source = super::opttrans_tests::input("hubbard_opttrans_L16");
+    let table = std::fs::read_to_string(source.with_file_name("opttrans.def")).unwrap();
+    let table = table.replace("    2     15     14      1", "    2     15     14     -1");
+    super::scope_tests::edited_from(
+        &input("hubbard_complex_L16"),
+        tag,
+        &[
+            ("modpara.def", "NMPTrans       2", "NMPTrans       -2"),
+            (
+                "qptransidx.def",
+                "    1     14      9      1",
+                "    1     14      9     -1",
+            ),
+            (
+                "namelist.def",
+                "",
+                "\nOptTrans opttrans.def\nInOptTrans inopttrans.def\n",
+            ),
+            ("opttrans.def", "", &table),
+            (
+                "inopttrans.def",
+                "",
+                "===\nNQPOptTrans 3\n===\n===\n===\n0 0.75 0.125\n1 0.5 -0.25\n2 -0.375 0.875\n",
+            ),
+        ],
+    )
+}
+
 /// Interleaved device values as complex numbers.
 pub(crate) fn complex(values: &[f64]) -> Vec<Complex64> {
     values
@@ -221,6 +253,15 @@ impl Cpu {
                 &idx,
                 &self.data,
                 &self.state,
+            );
+        }
+        if !self.data.opt_trans.is_empty() {
+            let start = 2 * (1 + self.np - self.data.opt_trans.len());
+            mvmc_core::observables::opt_trans_diff(
+                &mut o[start..],
+                ip,
+                &self.data,
+                &self.state.slater_matrix.pf_m,
             );
         }
         Evaluation {
@@ -766,8 +807,15 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
         );
         assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
     }
+    let opt_start = m.np - m.nopt;
+    if m.nopt > 0 {
+        // C sets only the real OptTrans flags. Both derivative columns
+        // above must nevertheless be present, including the frozen one.
+        assert!((opt_start..m.np).any(|p| update[2 * p] != 0.0));
+        assert!((opt_start..m.np).all(|p| update[2 * p + 1] == 0.0));
+    }
     assert!(
-        (m.nproj..m.np).any(|p| update[2 * p + 1] != 0.0),
+        (m.nproj..opt_start).any(|p| update[2 * p + 1] != 0.0),
         "{name}: SR moved no imaginary Slater component"
     );
     let pre: Vec<Complex64> = complex(&before)
@@ -789,6 +837,22 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
     assert!(ratio <= 1.0, "{name}: gauge ratio {ratio:e}");
     println!("{name}: SR backward error={relative:e}; gauge max abs diff={diff:e}");
     let mut updated = Cpu::new(&state.model, &after);
+    if m.nopt > 0 {
+        let weights = with_raw_exec(backend, "complex.opttrans", |exec| {
+            download::<f64>(exec, &state.resident.sampler.weights, 2 * m.nq)
+        })
+        .unwrap();
+        let expected = &updated.data.qp_weights.as_ref().unwrap().qp_full_weight;
+        assert_eq!(expected.len(), m.nq);
+        for (q, (&got, &want)) in complex(&weights).iter().zip(expected).enumerate() {
+            // A single complex product of the refreshed coefficients and
+            // fixed weights, with two products and one sum per component.
+            assert!(
+                (got - want).norm() <= 4. * f64::EPSILON * want.norm(),
+                "{name}: plane {q} after SR: {got} vs {want}"
+            );
+        }
+    }
     assert_stage(name, "after SR", &mut updated, &state, backend);
 }
 
@@ -796,6 +860,20 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
 #[ignore = "requires CUDA; complex L16 doped chain with exchanges against the CPU C-order path"]
 fn resident_opt_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_complex_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex signed OptTrans derivatives and weight refresh"]
+fn resident_opt_complex_opttrans_matches_cpu_c_order() {
+    let path = opttrans_input("complex-opttrans-opt");
+    let model = Model::prepare(&path, &stage_config(1)).unwrap();
+    assert_eq!((model.nopt, model.nq), (3, 48));
+    assert!(model.data.opt_trans.iter().all(|z| z.im != 0.));
+    assert!(model.data.qp_opt_trans_sgn[2].contains(&-1));
+    assert!(model.data.qp_trans_entries[1].site_sign.contains(&-1));
+    assert!(complex(&model.fix).iter().any(|z| z.im != 0.));
+    assert_opt_stages_input("complex-opttrans-L16", &path, 8);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -938,9 +1016,14 @@ fn check_invalid_planes(name: &str, path: &Path) {
 #[ignore = "requires CUDA; 20-step complex repeatability, transfers and timing"]
 fn resident_opt_complex_repeats_twenty_steps() {
     let dh = dh_input("complex-dh-repeat");
+    let opt = opttrans_input("complex-opttrans-repeat");
     let hubbard = ["hubbard_complex_L16", "hubbard_complex_L128"];
-    for (name, path) in std::iter::once(("complex-dh-L16", dh.clone()))
-        .chain(hubbard.map(|name| (name, input(name))))
+    for (name, path) in [
+        ("complex-opttrans-L16", opt.clone()),
+        ("complex-dh-L16", dh.clone()),
+    ]
+    .into_iter()
+    .chain(hubbard.map(|name| (name, input(name))))
     {
         let walkers = 64;
         let config = OptConfig {
@@ -1024,6 +1107,7 @@ fn resident_opt_complex_repeats_twenty_steps() {
         );
     }
     std::fs::remove_dir_all(dh.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(opt.parent().unwrap()).unwrap();
 }
 
 #[test]

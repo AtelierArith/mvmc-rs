@@ -93,6 +93,7 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_slater",
     "opt_slater_f",
     "opt_counts",
+    "opt_ratio_planes",
     "opt_derivatives",
     "opt_energy_terms",
     "opt_fsz_lanczos_candidates",
@@ -280,6 +281,7 @@ struct Buffers {
     fix: DeviceBuffer,
     lookup: DeviceBuffer,
     counts: DeviceBuffer,
+    ratio_planes: Option<DeviceBuffer>,
     overlaps: DeviceBuffer,
     logs: DeviceBuffer,
     derivatives: DeviceBuffer,
@@ -682,6 +684,9 @@ impl State {
                 fix: upload_f64(exec, &model.fix)?,
                 lookup: alloc_i32(w * 2 * model.ns)?,
                 counts: alloc_i32(w * geom.nproj)?,
+                ratio_planes: (model.nq > 1 && model.backflow.is_empty())
+                    .then(|| alloc_i32(w * model.nq))
+                    .transpose()?,
                 overlaps: exec.alloc_f64(w * lanes)?,
                 logs: exec.alloc_f64(w)?,
                 derivatives: product(sr_np, lanes * samples)?,
@@ -1092,7 +1097,7 @@ impl State {
                         p(&s.params)?,
                         p(&s.slater)?,
                         p(&s.weights)?,
-                        p(&self.resident.valid)?,
+                        p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
                         p(&s.planes)?,
                         i(m.ns),
                         i(m.ne),
@@ -1134,7 +1139,7 @@ impl State {
                     p(&b.parameters)?,
                     p(&s.slater)?,
                     p(&s.weights)?,
-                    p(&self.resident.valid)?,
+                    p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
                     p(&s.planes)?,
                     i(m.ns),
                     i(m.ne),
@@ -1210,7 +1215,7 @@ impl State {
                         i(terms),
                         i(w),
                         p(&self.resident.error)?,
-                        p(&self.resident.valid)?,
+                        p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
                         Arg::I(i32::from(m.fsz)),
                         Arg::I(m.projected_path),
                         self.resident.dh_ptr(exec)?,
@@ -1251,7 +1256,7 @@ impl State {
                     i(terms),
                     i(w),
                     p(&self.resident.error)?,
-                    p(&self.resident.valid)?,
+                    p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
                     self.resident.dh_ptr(exec)?,
                     i(m.n2),
                     i(m.n4),
@@ -1296,6 +1301,35 @@ impl State {
     ) -> tenferro_tensor::Result<()> {
         self.counts(exec, module)?;
         let b = &self.buffers;
+        if let Some(usable) = &b.ratio_planes {
+            let s = &self.resident.sampler;
+            let g = s.geom;
+            let p = |buffer| exec.ptr(buffer).map(Arg::P);
+            let i = |n: usize| Arg::I(n as i32);
+            // SAFETY: one warp per walker-plane. Both tables use the model's
+            // lane count and the mask has one i32 per plane.
+            unsafe {
+                exec.launch(
+                    module.function("opt_ratio_planes")?,
+                    ((g.walkers * g.nqp) as u32, 1, 1),
+                    32,
+                    0,
+                    &[
+                        p(usable)?,
+                        p(&self.resident.valid)?,
+                        p(&s.ele)?,
+                        p(&s.slater)?,
+                        p(&s.inv)?,
+                        i(g.nsite),
+                        i(g.n),
+                        i(self.model.split()),
+                        i(g.nqp),
+                        i(self.model.lanes()),
+                        p(&self.resident.error)?,
+                    ],
+                )?;
+            }
+        }
         let Some(reweight) = &b.reweight else {
             return Ok(());
         };
@@ -1499,6 +1533,7 @@ impl State {
                     Arg::I(i32::from(m.fsz)),
                     self.sample_weight_args(exec)?[0],
                     if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
+                    i(m.nopt),
                     i(self.samples),
                 ],
             )?;
@@ -1762,6 +1797,7 @@ impl State {
                         p(&s.weights)?,
                         if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
                         i(m.nq),
+                        i(m.nopt),
                         i(m.n2),
                         i(m.n4),
                         Arg::I(i32::from(m.shift_dh2)),

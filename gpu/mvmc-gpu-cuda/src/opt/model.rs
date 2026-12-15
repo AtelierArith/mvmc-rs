@@ -425,15 +425,8 @@ impl Model {
         if data.backflow.is_some() && layout.n_dh2 + layout.n_dh4 > 0 {
             return Err("resident BackFlow does not support DH2/DH4 projections".into());
         }
-        if fsz
-            && (data.has_rbm_terms()
-                || data.count_rbm_parameters() > 0
-                || (nopt > 0 && !backflow_opttrans))
-        {
-            return Err(
-                "resident GPU FSZ does not support RBM or OptTrans outside single-sector BackFlow"
-                    .into(),
-            );
+        if fsz && (data.has_rbm_terms() || data.count_rbm_parameters() > 0) {
+            return Err("resident GPU FSZ does not support RBM".into());
         }
         let packed = mvmc_core::pack_parameters(&data).map_err(|e| e.to_string())?;
         if input_complex {
@@ -513,10 +506,8 @@ impl Model {
         }
         let dh = crate::dh::tables(&data, ns)?;
         let (rbm, nneuron) = rbm_tables(&data)?;
-        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans)) {
-            return Err(
-                "resident GPU complex mode does not support RBM or ordinary OptTrans".into(),
-            );
+        if complex && nrbm > 0 {
+            return Err("resident GPU complex mode does not support RBM".into());
         }
         data.ensure_orbital_idx_matrix();
         let nsp = data.modpara.nsp_gauss_leg.max(1) as usize;
@@ -560,7 +551,7 @@ impl Model {
             if weights.qp_fix_weight.len() * nopt != nq {
                 return Err("QP weight geometry mismatch".into());
             }
-            if backflow_opttrans {
+            if complex {
                 if !weights.qp_fix_weight.iter().copied().all(finite) {
                     return Err("nonfinite GPU fixed QP weight".into());
                 }

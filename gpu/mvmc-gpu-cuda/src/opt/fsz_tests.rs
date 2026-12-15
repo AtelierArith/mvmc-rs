@@ -24,7 +24,50 @@ use mvmc_core::observables::{
 use mvmc_core::sampling::projection::{log_proj_ratio, make_proj_cnt, update_proj_cnt};
 use mvmc_core::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 use num_complex::Complex64;
+use std::path::PathBuf;
 use tenferro_ext::raw_exec::raw_exec_counters;
+
+/// Three OptTrans sectors and two fixed points per sector. Negative
+/// NMPTrans preserves both the sector and the fixed translation signs.
+pub(crate) fn opttrans_input(tag: &str, complex: bool) -> PathBuf {
+    let source = if complex {
+        input("hubbard_fsz_complex_L16")
+    } else {
+        input("hubbard_fsz_L16")
+    };
+    let map = super::opttrans_tests::input("hubbard_opttrans_L16").with_file_name("opttrans.def");
+    let mut sectors = std::fs::read_to_string(map)
+        .unwrap()
+        .replace("1      0     15      1", "1      0     15     -1")
+        .replace("2      6      1      1", "2      6      1     -1");
+    let mut entries = "\nOptTrans opttrans.def\n".to_owned();
+    if complex {
+        sectors = sectors.replace("ComplexType 0", "ComplexType 1");
+        entries.push_str("InOptTrans inopttrans.def\n");
+    }
+    let path = super::scope_tests::edited_from(
+        &source,
+        tag,
+        &[
+            ("modpara.def", "NMPTrans       2", "NMPTrans      -2"),
+            (
+                "qptransidx.def",
+                "1      3      2      1",
+                "1      3      2     -1",
+            ),
+            ("namelist.def", "", &entries),
+            ("opttrans.def", "", &sectors),
+        ],
+    );
+    if complex {
+        std::fs::write(
+            path.with_file_name("inopttrans.def"),
+            "===\nNQPOptTrans 3\n===\n===\n===\n0 0.75 0.125\n1 0.5 -0.25\n2 -0.375 0.1875\n",
+        )
+        .unwrap();
+    }
+    path
+}
 
 /// One FSZ walker (`rs` per slot) as mvmc-core's (`ele_idx`, `ele_spn`,
 /// `ele_cfg`, `ele_num`): C EleIdx, EleSpn, EleCfg and EleNum.
@@ -72,6 +115,9 @@ impl Cpu {
         let mut data = model.data.clone();
         let values: Vec<Complex64> = parameters.iter().map(|&x| Complex64::new(x, 0.)).collect();
         mvmc_core::unpack_parameters(&mut data, &values).unwrap();
+        if model.nopt > 0 {
+            mvmc_core::qp::update_qp_weight_for(&mut data);
+        }
         let mut state = VmcOptimizationState::zeros(ns, ne, nproj, np, nq, 1, false, true);
         state.validate_declared_mode(&data).unwrap();
         mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
@@ -179,6 +225,15 @@ impl Cpu {
             &self.data,
             &self.state,
         );
+        if !self.data.opt_trans.is_empty() {
+            let start = 2 * (1 + self.np - self.data.opt_trans.len());
+            mvmc_core::observables::opt_trans_diff(
+                &mut o[start..],
+                z,
+                &self.data,
+                &self.state.slater_matrix.pf_m,
+            );
+        }
         Evaluation {
             counts,
             ip,
@@ -592,9 +647,12 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
         assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
     }
     assert!(
-        (m.nproj..m.np).any(|p| update[p] != 0.0),
+        (m.nproj..m.np - m.nopt).any(|p| update[p] != 0.0),
         "{name}: SR moved no orbital"
     );
+    if m.nopt > 0 {
+        assert!(update[m.np - m.nopt..].iter().any(|&v| v != 0.0));
+    }
     let pre: Vec<Complex64> = before
         .iter()
         .zip(&update)
@@ -613,13 +671,57 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     assert!(ratio <= 1.0, "{name}: gauge ratio {ratio:e}");
     println!("{name}: SR backward error={relative:e}; gauge max abs diff={diff:e}");
     let mut updated = Cpu::new(&state.model, &after);
+    check_opttrans_weights(backend, &state, &updated.data);
     assert_stage(name, "after SR", &mut updated, &state, backend);
+}
+
+pub(super) fn check_opttrans_weights(
+    backend: &mut CudaEngine,
+    state: &State,
+    data: &mvmc_core::ExpertModeData,
+) {
+    let m = &state.model;
+    if m.nopt == 0 {
+        return;
+    }
+    let actual = with_raw_exec(backend, "fsz.opttrans.weights", |exec| {
+        download::<f64>(exec, &state.resident.sampler.weights, m.weights.len())
+    })
+    .unwrap();
+    let qp = data.qp_weights.as_ref().unwrap();
+    for (i, &expected) in qp.qp_full_weight.iter().enumerate() {
+        let got = if m.complex {
+            Complex64::new(actual[2 * i], actual[2 * i + 1])
+        } else {
+            Complex64::new(actual[i], 0.0)
+        };
+        // C UpdateQPWeight uses one complex product. Bound the two products
+        // and one addition per component relative to the input norms.
+        let nfix = qp.qp_fix_weight.len();
+        let scale = data.opt_trans[i / nfix].norm() * qp.qp_fix_weight[i % nfix].norm();
+        assert!(
+            (got - expected).norm() <= 4.0 * f64::EPSILON * scale,
+            "plane {i}: {got} vs {expected}"
+        );
+    }
 }
 
 #[test]
 #[ignore = "requires CUDA; FSZ L16 (2Sz=-1, spin-flip terms, exchanges) against the CPU C-order path"]
 fn resident_opt_fsz_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_fsz_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA for signed FSZ OptTrans sectors"]
+fn resident_opt_fsz_opttrans_matches_cpu_c_order() {
+    let path = opttrans_input("opt-fsz-opttrans", false);
+    let m = Model::prepare(&path, &stage_config(1)).unwrap();
+    assert_eq!((m.nopt, m.nq, m.complex), (3, 6, false));
+    assert_eq!(m.data.qp_opt_trans_sgn[1][0], -1);
+    assert_eq!(m.data.qp_opt_trans_sgn[2][6], -1);
+    assert_opt_stages_input("fsz-opttrans", 8, &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 /// Combine the two L16 fixtures without changing the FSZ orbital basis or
@@ -763,14 +865,8 @@ fn resident_opt_fsz_invalid_plane_fallbacks_match_cpu() {
 #[test]
 #[ignore = "requires CUDA; 20-step FSZ repeatability, transfers and timing"]
 fn resident_opt_fsz_repeats_twenty_steps() {
-    for (name, walkers) in [
-        ("hubbard_fsz_L16", 64),
-        ("kondo_fsz_2sz2", 64),
-        ("hubbard_fsz_L128", 64),
-        ("kondo_fsz_kgc", 64),
-        ("heisenberg_fsz_L16", 64),
-        ("kondo_fsz_kgc_L128", 64),
-    ] {
+    let repeat = |name: &str, path: &Path| {
+        let walkers = 64;
         let config = OptConfig {
             nsteps: 20,
             walkers: Some(walkers),
@@ -781,10 +877,10 @@ fn resident_opt_fsz_repeats_twenty_steps() {
             ..Default::default()
         };
         let start = std::time::Instant::now();
-        let first = run_gpu_para_opt_from_namelist(input(name), config.clone()).unwrap();
+        let first = run_gpu_para_opt_from_namelist(path, config.clone()).unwrap();
         let first_seconds = start.elapsed().as_secs_f64();
         run_gpu_para_opt_from_namelist(
-            input(name),
+            path,
             OptConfig {
                 nsteps: 1,
                 walkers: Some(8),
@@ -796,7 +892,7 @@ fn resident_opt_fsz_repeats_twenty_steps() {
         )
         .unwrap();
         let start = std::time::Instant::now();
-        let second = run_gpu_para_opt_from_namelist(input(name), config.clone()).unwrap();
+        let second = run_gpu_para_opt_from_namelist(path, config.clone()).unwrap();
         let second_seconds = start.elapsed().as_secs_f64();
         // Same implementation, inputs and seed: bitwise repeatability is the
         // contract, so the bounds are only formatting slack.
@@ -809,7 +905,7 @@ fn resident_opt_fsz_repeats_twenty_steps() {
             1e-12,
         );
         let (traffic, run_seconds) = with_runtime(0, |backend| {
-            let model = Model::prepare(&input(name), &config)?;
+            let model = Model::prepare(path, &config)?;
             let mut state = State::prepare(backend, model, &config)?;
             state.initialize(backend)?;
             let before = raw_exec_counters();
@@ -842,6 +938,19 @@ fn resident_opt_fsz_repeats_twenty_steps() {
              run={run_seconds:.3}s traffic={traffic:?} energies[0,19]=({:.6},{:.6})",
             first.energies[0], first.energies[19]
         );
+    };
+    let path = opttrans_input("repeat-fsz-opttrans", false);
+    repeat("fsz-opttrans", &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    for name in [
+        "hubbard_fsz_L16",
+        "kondo_fsz_2sz2",
+        "hubbard_fsz_L128",
+        "kondo_fsz_kgc",
+        "heisenberg_fsz_L16",
+        "kondo_fsz_kgc_L128",
+    ] {
+        repeat(name, &input(name));
     }
 }
 

@@ -385,7 +385,8 @@ The indexed reduction visits only requested pairs and preserves walker
 order, including across window boundaries.
 
 Complex inputs support Gutzwiller, Jastrow, DH2 and DH4 factors and local
-spins. Ordinary OptTrans, positive guide epsilon and sampler repair remain excluded.
+spins. OptTrans can combine several signed sectors with complex weights
+(#1031). Positive guide epsilon and sampler repair remain excluded.
 For paths 4–6 the device checks the intermediate sector before including
 a return hop in H² or H G.
 

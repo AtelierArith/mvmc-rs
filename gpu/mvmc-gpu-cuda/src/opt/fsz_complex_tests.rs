@@ -354,9 +354,16 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
         assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
     }
     assert!(
-        (m.nproj..m.np).any(|p| update[2 * p + 1] != 0.0),
+        (m.nproj..m.np - m.nopt).any(|p| update[2 * p + 1] != 0.0),
         "{name}: SR moved no imaginary orbital component"
     );
+    if m.nopt > 0 {
+        // C GetInfoOptTrans fixes the imaginary components in SR. The
+        // subsequent common gauge rescaling acts on both components.
+        let mut sector = m.np - m.nopt..m.np;
+        assert!(sector.clone().any(|p| update[2 * p] != 0.0));
+        assert!(sector.all(|p| update[2 * p + 1] == 0.0));
+    }
     let pre: Vec<Complex64> = complex(&before)
         .iter()
         .zip(complex(&update))
@@ -375,6 +382,7 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     assert!(ratio <= 1.0, "{name}: gauge ratio {ratio:e}");
     println!("{name}: SR backward error={relative:e}; gauge max abs diff={diff:e}");
     let mut updated = ComplexFszCpu::new(&state.model, &after);
+    super::fsz_tests::check_opttrans_weights(backend, &state, &updated.data);
     assert_stage(name, "after SR", &mut updated, &state, backend);
 }
 
@@ -382,6 +390,19 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
 #[ignore = "requires CUDA; complex FSZ L16 against the CPU C-order complex FSZ path"]
 fn resident_opt_fsz_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_fsz_complex_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex signed FSZ OptTrans sectors"]
+fn resident_opt_fsz_complex_opttrans_matches_cpu_c_order() {
+    let path = super::fsz_tests::opttrans_input("opt-fsz-complex-opttrans", true);
+    let m = Model::prepare(&path, &stage_config(1)).unwrap();
+    assert_eq!((m.nopt, m.nq, m.complex), (3, 6, true));
+    assert!(m.data.opt_trans.iter().all(|z| z.im != 0.0));
+    assert_eq!(m.data.qp_opt_trans_sgn[1][0], -1);
+    assert_eq!(m.data.qp_opt_trans_sgn[2][6], -1);
+    assert_opt_stages_input("fsz-complex-opttrans", 8, &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 pub(crate) fn with_complex_fsz_dh(tag: &str, fixed: bool, run: impl FnOnce(&Path)) {
@@ -567,6 +588,9 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
             first.energies[0], first.energies[19]
         );
     };
+    let path = super::fsz_tests::opttrans_input("repeat-fsz-complex-opttrans", true);
+    repeat("fsz-complex-opttrans", &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let kondo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def");
     repeat("KondoChain_fsz", &kondo);
