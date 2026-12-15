@@ -20,16 +20,16 @@ struct GcRow {
     remaining = int(metadata[4]);
     onsite = metadata + 5;
     cursor = onsite + 3ULL*nsite_terms;
-    streamed_potential(cursor + 5*remaining, ns, key, projection, diagonal);
+    streamed_potential(cursor + 4*remaining, ns, key, projection, diagonal);
   }
 
   __device__ bool next(GcMask &target, rcx &weight) {
     while (remaining > 0) {
       const double *p = cursor;
-      cursor += 5;
+      cursor += 4;
       --remaining;
-      const GcMask flip = GcMask(p[1]);
-      if ((source & flip) != GcMask(p[0])) continue;
+      const GcMask from = GcMask(p[0]), to = GcMask(p[1]), flip = from | to;
+      if ((source & flip) != from) continue;
       target = source ^ flip;
       if (!flip) {
         weight = rc(diagonal,0.);
@@ -38,8 +38,10 @@ struct GcRow {
           if (source & GcMask(q[0])) weight = rc_add(weight, rc(q[1],q[2]));
         if (rc_zero(weight)) continue;
       } else {
-        weight = rc(p[3],p[4]);
-        if (__popcll(source & GcMask(p[2])) & 1) weight = rc_neg(weight);
+        // Only occupied labels strictly between the endpoints change parity.
+        const GcMask between = to > from ? to - 2*from : from - 2*to;
+        weight = rc(p[2],p[3]);
+        if (__popcll(source & between) & 1) weight = rc_neg(weight);
       }
       return true;
     }

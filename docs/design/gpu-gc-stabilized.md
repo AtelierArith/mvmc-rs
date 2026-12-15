@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 2–24 sites
+covers the broader stabilized estimator. This driver handles 2–32 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
 positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
@@ -38,7 +38,7 @@ For L ≤ 10 the compact table has 4^L slots. General pairing uses the even-pari
 antiparallel pairing visits binomial(2L, L) balanced states before
 projection. The host uses the CPU GC Hamiltonian visitor and symmetry
 checks to construct ordered sparse rows for these keys. The enumerated
-representation grows exponentially, so 11–24 sites use the streamed
+representation grows exponentially, so 11–32 sites use the streamed
 evaluator described below. Both paths keep the original occupation mask
 in traces and refinement requests.
 
@@ -210,7 +210,7 @@ cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc
 cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
 ```
 
-## Streamed powers on 11–24 sites (#989, #1057)
+## Streamed powers on 11–32 sites (#989, #1057)
 
 One warp follows the chain through the ordered Hamiltonian rows needed for
 Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
@@ -223,10 +223,13 @@ The same resident Pfaffian and cancellation bounds serve both drivers.
 The device saves three phase/log triples per coefficient sample, plus one
 eight-byte scratch slot per sample for row indices and later the energy
 series. It recomputes fitted amplitudes in the final chain. No allocation
-scales with the 4^L joint masks. The 64-bit occupation word uses up to 48 bits, so masks
-round-trip exactly through double metadata and refinement checkpoints.
-The host computes signed differences of bit-reversed masks in 128 bits.
-Above 16 sites, the shared Pfaffian matrix and two vectors grow to
+scales with the 4^L joint masks. The host computes signed differences of
+bit-reversed masks in 128 bits. Each hop record stores two single-bit
+endpoints and a complex coefficient. CUDA forms the combined flip and
+crossing masks with integer arithmetic. Refinement uses raw 64-bit words
+for the current and proposed occupations. An explicit initialization flag
+allows every even mask, including a fully occupied 32-site configuration.
+At 17–24 sites the shared Pfaffian matrix and two vectors grow to
 (48² + 2 × 48) complex doubles, or 38,400 bytes. Computation grows with
 the number of reachable two-hop paths and projection planes. The [16-site C fixtures](../../tests/fixtures/gc_824/README.md#sixteen-site-mobile-inputs-989)
 exercise sparse hopping and the high bit of each chain.
@@ -267,3 +270,34 @@ synchronizations and no refinement. Diagnostic replays are excluded.
 |---|---:|---:|---:|---:|---:|
 | General 24 | 16 | 1.87 | 3271 | 37,920 | 2,608 |
 | Antiparallel 24 | 32 | 0.98 | 6602 | 38,000 | 4,144 |
+
+## Full occupation words (#1061)
+
+At 25–32 sites the occupied matrix can exceed the 48 × 48 shared buffer.
+The single sampling warp then uses one complex matrix after the sample
+series on the device. This reserves 16 × (2L)² bytes (64 KiB at 32 sites)
+for the whole chain. The order can change at every proposal. Neither the
+initial particle count nor the largest saved count bounds the workspace.
+
+The [general](../../tests/fixtures/gc_824/general32/README.md) and
+[antiparallel](../../tests/fixtures/gc_824/ap32/README.md) references
+each exercise bit 63 and orders above 48 in both stages. The general
+chain also returns to the shared workspace. All 65 particle bins,
+pilot scales, packed moments and reports are checked against C 1.5.0.
+Both diagnostic replays compare every occupation and SplitMix64 state
+and draw count. The fixtures require no refinement. A separate CUDA
+test resumes the final step after rejection and acceptance with masks
+0x8000000000000001 and 0xffffffffffffffff, including the full bin at N=64.
+The CPU test checks exact acceptance at the highest site for every L.
+
+On witch, RTX 3060 device 1, one default test-profile run with an open
+engine gave the following totals including preparation, module loading,
+pilot, tenferro fit and final statistics. Diagnostic replays are excluded.
+The general case ran first with a new CUDA module. The antiparallel case
+reused the compilation cache. Each took two uploads, two downloads and
+four synchronizations.
+
+| Input | Samples per chain | Prepare (ms) | Total (ms) | Uploaded bytes | Downloaded bytes |
+|---|---:|---:|---:|---:|---:|
+| General 32 | 16 | 2.84 | 9307 | 66,664 | 2,736 |
+| Antiparallel 32 | 32 | 1.55 | 7020 | 66,792 | 4,272 |
