@@ -43,6 +43,22 @@ macro_rules! canonical_source {
 }
 pub(crate) const MAX_SITES: i64 = 512;
 
+/// C checks the warm-up and each sweep separately, with size_t arithmetic.
+pub(crate) fn proposal_schedule(
+    p: &mvmc_expert_parsers::ModParaParameters,
+) -> Result<(u64, u64), String> {
+    let interval = u64::try_from(p.nvmc_interval)
+        .ok()
+        .and_then(|n| n.checked_mul(u64::try_from(p.nsite).ok()?))
+        .filter(|&n| n > 0)
+        .ok_or("invalid stabilized interval")?;
+    let warm = u64::try_from(p.nvmc_warmup)
+        .ok()
+        .and_then(|n| n.checked_mul(interval))
+        .ok_or("invalid stabilized warmup")?;
+    Ok((warm, interval))
+}
+
 // Select the matrix and vector dimensions together. At 512 sites the
 // two complex vectors use 32 KiB. A 24×24 matrix uses 9 KiB, leaving
 // room for block reductions within the 48 KiB static shared limit.
@@ -133,8 +149,8 @@ pub struct CanonicalLanczos {
     chains: usize,
     samples: usize,
     blocks: usize,
-    warm: i32,
-    interval: i32,
+    warm: u64,
+    interval: u64,
     d: usize,
     bins: crate::stabilized::Bins,
     nq: i32,
@@ -310,23 +326,7 @@ impl CanonicalLanczos {
         if total > i32::MAX as usize {
             return Err("NVMCSample × chains exceeds the CUDA index range".into());
         }
-        let interval = m
-            .nvmc_interval
-            .checked_mul(m.nsite)
-            .and_then(|v| i32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or("invalid stabilized interval")?;
-        let warm = i32::try_from(m.nvmc_warmup)
-            .ok()
-            .filter(|&v| v >= 0)
-            .and_then(|v| v.checked_mul(interval))
-            .ok_or("invalid stabilized warmup")?;
-        if samples > ((i32::MAX - warm) / interval) as usize {
-            return Err(
-                "stabilized (NVMCWarmUp + NVMCSample) × NVMCInterval × Nsite exceeds i32::MAX"
-                    .into(),
-            );
-        }
+        let (warm, interval) = proposal_schedule(m)?;
         // For normal orbitals on path 2, C permits exchange alone. The
         // stabilized sampler retains its own proposal law and draw order.
         mvmc_expert_parsers::validate_update_weights(&data)?;
@@ -558,8 +558,8 @@ impl CanonicalLanczos {
                 [
                     Arg::I(self.d as i32),
                     Arg::I(self.samples as i32),
-                    Arg::I(self.warm),
-                    Arg::I(self.interval),
+                    Arg::L(self.warm as i64),
+                    Arg::L(self.interval as i64),
                     Arg::I(width),
                     Arg::I(self.ns),
                     Arg::I(self.ne),
@@ -682,8 +682,8 @@ impl CanonicalLanczos {
                                 &[
                                     Arg::I(self.d as i32),
                                     Arg::I(self.samples as i32),
-                                    Arg::I(self.warm),
-                                    Arg::I(self.interval),
+                                    Arg::L(self.warm as i64),
+                                    Arg::L(self.interval as i64),
                                     Arg::I(width),
                                     Arg::P(exec.ptr(&series)?),
                                     Arg::I(self.ns),
@@ -777,8 +777,8 @@ impl CanonicalLanczos {
                         &[
                             Arg::I(self.d as i32),
                             Arg::I(self.samples as i32),
-                            Arg::I(self.warm),
-                            Arg::I(self.interval),
+                            Arg::L(self.warm as i64),
+                            Arg::L(self.interval as i64),
                             Arg::I(width),
                             Arg::P(exec.ptr(&series)?),
                             Arg::I(self.ns),

@@ -106,7 +106,7 @@ struct StreamedModel {
 };
 
 extern "C" __global__ void streamed_stabilized(
-    int d, int count, int warm, int interval, int width, int ns, int ne, int nq, int spin,
+    int d, int count, unsigned long long warm, unsigned long long interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
     unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent,
     unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride) {
@@ -173,7 +173,7 @@ extern "C" __global__ void streamed_stabilized(
   }
   rcx block = rc(0,0);
   double mean = 0.;
-  for (int step = 0; step < warm + count * interval; ++step) {
+  for (StabilizedSchedule step(warm, interval); step.sample < count; step.advance()) {
     double u = sector.propose(rng, occ, trial);
     StreamedColumn next = model.evaluate(streamed_bits(trial, ns));
     double g = next.density(d, independent, result, coeff);
@@ -181,13 +181,13 @@ extern "C" __global__ void streamed_stabilized(
       current = next;
       density = g;
     }
-    if (step < warm || (step+1-warm) % interval) continue;
+    if (!step.measure()) continue;
     if (independent) {
       int terms = model.image(streamed_bits(occ, ns), current);
       if (!tid && !coeff) result[3] += terms;
     }
     if (tid) continue;
-    const int sample = (step-warm)/interval;
+    const int sample = step.sample;
     if (trace) {
       const CanonicalBits bits = streamed_bits(occ, ns);
       for (int w = 0; w < words; ++w) *trace++ = bits.word[w];

@@ -316,7 +316,7 @@ __device__ void gc_pl_failed(double* output, rcx* blocks, int nblocks, int pilot
 }
 
 extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table,
-    int ns, int count, int warm, int interval, int width, GcWord seed, double* series,
+    int ns, int count, unsigned long long warm, unsigned long long interval, int width, GcWord seed, double* series,
     double* output, rcx* blocks, GcWord* trace, int nq,
     int series_stride, int output_stride, int pilot_only) {
   const size_t id = blockIdx.x;
@@ -379,7 +379,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
       KrylovPilot pilot[3] = {};
       double guide = cached ? guides[key.word[0]] : krylov_guide(current.x, 2, nullptr);
       bad |= !isfinite(guide);
-      const int skip = min(256,warm), length = min(256,count);
+      const int skip = warm < 256 ? int(warm) : 256, length = min(256,count);
       for (int i = 0; i < skip + length; ++i) {
         GcMask next = sector.propose(key, chain);
         GcColumn candidate = evaluator.read(next,table);
@@ -413,13 +413,13 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
   __syncthreads();
   if (!tid || nq) {
     double guide = cached ? guides[key.word[0]] : krylov_guide(current.x, 2, output);
-    for (int i = 0; i < warm + count*interval; ++i) {
+    for (StabilizedSchedule step(warm, interval); step.sample < count; step.advance()) {
       GcMask next = sector.propose(key, chain);
       GcColumn candidate = evaluator.read(next,table);
       double trial = cached ? guides[next.word[0]] : krylov_guide(candidate.x, 2, output);
       if (log(chain.uniform()) < trial - guide) { key = next; current = candidate; guide = trial; }
-      if (!tid && i >= warm && (i-warm+1)%interval == 0) {
-        int sample = (i-warm)/interval;
+      if (!tid && step.measure()) {
+        int sample = step.sample;
         saved[sample] = nq ? sample : int(key.word[0]);
         if (nq) for (int j = 0; j < 3; ++j) {
           KrylovValue v = current.x[j];
@@ -472,7 +472,7 @@ extern "C" __global__ void gc_pl_fit(KrylovValue* table, double* errors,
 // Layout: three log scales, selected initial N, up to 16 complex block
 // energies, effective sample count, 2*ns+1 histogram bins and 16 number triples.
 extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* table,
-    const double* errors, int ns, int count, int warm, int interval, int width, GcWord seed,
+    const double* errors, int ns, int count, unsigned long long warm, unsigned long long interval, int width, GcWord seed,
     double* series, double* output, GcWord* trace,
     int check_nodes, int nq, const rcx* coeff, int resume, double refined_log, double refined_re, double refined_im,
     int series_stride, int output_stride, int first_chain) {
@@ -499,11 +499,12 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
     // temporarily occupy the first histogram bins and are restored on resume.
     GcMask key = {};
     bool initialized = false;
-    int first = 0;
+    StabilizedSchedule step(warm, interval);
     double current_log = 0.;
     rcx current_energy = rc(0.,0.);
     if (resume) {
-      first = int(saved[0]);
+      step.remaining = __double_as_longlong(saved[0]);
+      step.sample = int(saved[10]);
       rng.state = __double_as_longlong(saved[1]);
       rng.draws = __double_as_longlong(saved[2]);
       if (!tid) mean = saved[3];
@@ -517,7 +518,7 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
       if (nq) __syncthreads();
       if (!tid) {
         for (int i = 0; i < 3; ++i) output[33+i] = saved[7+i];
-        for (int i = 0; i < 2*(words-1); ++i) output[37+i] = saved[10+i];
+        for (int i = 0; i < 2*(words-1); ++i) output[37+i] = saved[11+i];
       }
     } else {
       for (int attempt = 0; attempt < 1024; ++attempt) {
@@ -535,15 +536,18 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
       if (!tid) mean = 0.;
     }
     if (!tid) output[36] = !initialized ? -1. : 0.;
-    for (int step = first; initialized && step < warm + count*interval; ++step) {
-      if (!resume || step != first) {
+    for (; initialized && step.sample < count; step.advance()) {
+      if (resume) {
+        resume = 0;
+      } else {
         GcMask next = sector.propose(key,rng);
         double draw = rng.uniform();
         GcColumn v = evaluator.read(next,table,errors,coeff,output);
         const KrylovValue trial = v.x[0];
         if (v.error[0] || !rc_finite(trial.phase) || (check_nodes && trial.log_abs == log(0.))) {
           if (tid) break;
-          saved[0] = step;
+          saved[0] = __longlong_as_double(step.remaining);
+          saved[10] = step.sample;
           saved[1] = __longlong_as_double(rng.state);
           saved[2] = __longlong_as_double(rng.draws);
           saved[3] = mean;
@@ -556,8 +560,8 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
           output[34] = __longlong_as_double(next.word[0]);
           for (int w = 1; w < words; ++w) {
             int i = 2*(w-1);
-            saved[10+i] = output[37+i];
-            saved[11+i] = output[38+i];
+            saved[11+i] = output[37+i];
+            saved[12+i] = output[38+i];
             output[37+i] = __longlong_as_double(key.word[w]);
             output[38+i] = __longlong_as_double(next.word[w]);
           }
@@ -571,8 +575,8 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
           current_energy = trial.phase;
         }
       }
-      if (!tid && step >= warm && (step-warm+1)%interval == 0) {
-        int sample = (step-warm)/interval;
+      if (!tid && step.measure()) {
+        int sample = step.sample;
         int block = (id * count + sample) / width, n = key.count();
         series[sample] = current_energy.re;
         mean += series[sample];

@@ -211,3 +211,17 @@ base. The SplitMix64 streams mix in the chain index and stage separately.
 The CPU MPI root broadcasts the clock value before adding the group
 offset for SFMT initialization. Only the shared base enters the stabilized
 sampler, so the group index contributes exactly once.
+
+### Stabilized proposal counts (#1089)
+
+C 1.5.0 vmcmain.c computes a sweep as NVMCInterval × Nsite and the
+warm-up as NVMCWarmUp × sweep. Both values must fit in an unsigned
+64-bit word. Each stabilized CUDA chain counts down the warm-up, then
+one sweep per saved sample. This avoids forming the product of the
+sample count and sweep length. The total number of saved samples
+across chains still has to fit a signed 32-bit device index.
+
+A GC refinement checkpoint keeps the remaining count as raw bits
+and the sample index in a separate word. A resumed proposal consumes
+the pending decision once, including any measurement due on that step.
+This adds eight device bytes per GC chain and no transfers.

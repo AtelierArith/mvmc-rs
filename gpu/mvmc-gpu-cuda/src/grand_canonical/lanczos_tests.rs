@@ -580,6 +580,9 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
                 checkpoint[end + CHECKPOINT + i] = (i + 1) as f64;
             }
             checkpoint[end + 1..end + 3].copy_from_slice(&rng.map(f64::from_bits));
+            // Resume with one proposal remaining after a warm-up beyond
+            // binary64's exact integer range. The pending sample is zero.
+            checkpoint[end] = f64::from_bits(1);
             let mut trace = vec![0u64; 2 * (words + 2)];
             with_kernel_exec(&mut engine, "gc.pl.resume_test", |exec| {
                 let module = crate::load_module(exec, source, KERNELS)?;
@@ -602,8 +605,8 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
                             Arg::P(0),
                             Arg::I(ns as i32),
                             Arg::I(1),
-                            Arg::I(0),
-                            Arg::I(1),
+                            Arg::L((1_i64 << 54) + 1),
+                            Arg::L(1_i64 << 33),
                             Arg::I(1),
                             Arg::L(0),
                             Arg::P(exec.ptr(&series)?),
@@ -875,5 +878,22 @@ fn stabilized_gc_constant_energy_has_full_effective_count() {
             assert!((report.effective_samples - 64.).abs() < ABS);
             assert!((report.tau_int - 0.5).abs() < ABS);
         }
+    }
+}
+
+#[test]
+fn stabilized_gc_wide_schedule_checks_only_the_warmup_product() {
+    let mut data = mpi_data("ap", "namelist_pl.def", 32);
+    assert_eq!(data.modpara.nsite, 4);
+    data.modpara.nvmc_interval = i64::from(i32::MAX);
+    data.modpara.nvmc_warmup = i64::from(i32::MAX);
+    let model = GcLanczos::prepare(data.clone()).unwrap();
+    assert_eq!(model.interval, 4 * i32::MAX as u64);
+    assert_eq!(model.warm, model.interval * i32::MAX as u64);
+    assert!(model.warm.checked_add(32 * model.interval).is_none());
+    for (warm, interval) in [(-1, 1), (0, 0), (1, -1)] {
+        data.modpara.nvmc_warmup = warm;
+        data.modpara.nvmc_interval = interval;
+        assert!(GcLanczos::prepare(data.clone()).is_err());
     }
 }

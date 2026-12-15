@@ -161,8 +161,9 @@ The driver shares the CPU block selection used by the tenferro fit.
 The largest divisor of NVMCSample from 4 to 16 that gives at least two
 samples per block determines the jackknife partition. Invalid partitions
 fail before CUDA. NVMCInterval must be positive and NVMCWarmUp nonnegative.
-The sum of warm-up and sampling proposals per chain must fit a signed
-32-bit counter. The pilot uses at most 256 warm-up proposals and 256
+The sweep length and warm-up proposal count must each fit an unsigned
+64-bit counter. The [device schedule](../../../docs/design/gpu-resident-physcal.md#stabilized-proposal-counts-1089)
+uses one interval per saved sample. The pilot uses at most 256 warm-up proposals and 256
 observations. The coefficient and final chains use the requested lengths.
 A device buffer of eight bytes per sample is reused for the coefficient
 keys and final energy series. The initial positive sequence is evaluated
