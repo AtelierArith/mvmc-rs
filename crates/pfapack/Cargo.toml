@@ -14,8 +14,8 @@ publish = false
 num-complex = { workspace = true }
 blas = { workspace = true, optional = true }
 lapack = { workspace = true, optional = true }
-# tensor4all/faer 0.32.0 plus the shared-factor inverse API, immutable downstream pin.
-faer = { package = "t4a-faer", git = "https://github.com/AtelierArith/faer", rev = "a3dd7b450e81df16065ebf51788414d87bb44171", default-features = false, features = ["std", "linalg"], optional = true }
+# Shared-factor Pfaffian and inverse from the same provider as tenferro 0.14.
+colmat = { version = "0.36.0", default-features = false, features = ["std", "linalg"], optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
@@ -42,4 +42,4 @@ approx = { workspace = true }
 [features]
 default = []
 blas-backend = ["dep:blas", "dep:lapack"]
-faer-backend = ["dep:faer"]
+faer-backend = ["dep:colmat"]

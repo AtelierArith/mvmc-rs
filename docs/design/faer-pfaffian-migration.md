@@ -1,7 +1,7 @@
 # Faer Pfaffian migration (#731)
 
-CPU default integration, CPU/GPU correctness and matched performance are verified
-locally. The final exact-head Linux/macOS CI gate is required before merge.
+#1048 moved the CPU adapter from the original Git fork to the published
+[colmat 0.36.0 API](https://docs.rs/colmat/0.36.0/colmat/linalg/pfaffian/index.html).
 
 The owner requested tensor4all/faer's accelerated Pfaffian calculation on CPU
 and corresponding GPU work, based on
@@ -14,32 +14,32 @@ Historical measurements remain labelled in the report. A 2026-12-10 re-measureme
 host with colmat 0.34.0 (#773, `benchmark/pfaffian_faer/remeasure-20261210/`) found that
 regression only at n <= 64. Pfaffian plus LU was 1.10-1.56x faster than PfaPack at real
 n >= 128, but still 1.20-1.41x (real) and 1.40-1.66x (complex) slower than the shared
-factorization, which is why the fork stays pinned (upstream request:
-tensor4all/colmat-rs#389).
+factorization.
 
 ## CPU implementation
 
-`pfapack/faer-backend` uses an immutable Git dependency on the public
-[AtelierArith/faer fork](https://github.com/AtelierArith/faer/tree/a3dd7b450e81df16065ebf51788414d87bb44171),
-revision `a3dd7b450e81df16065ebf51788414d87bb44171`, based on tensor4all/faer.
-The branch adds `pfaffian_inverse_scratch` and `pfaffian_inverse`: the original
-paired panel reduction retains L/D/permutation, followed by faer's triangular
-inverse and triangular GEMM. There is one factorization, no conjugation, and
-no inverse skew projection. Private retained factors do not expand the public
-API. The fork has not been published to a registry or proposed to external
-maintainers; neither action is needed to reproduce this pinned dependency.
+`pfapack/faer-backend` uses `colmat::linalg::pfaffian` directly. The published
+0.36.0 release adds `pfaffian_inverse_scratch` and `pfaffian_inverse`
+([colmat-rs#389](https://github.com/tensor4all/colmat-rs/issues/389)).
+A single pivoted reduction serves the Pfaffian and triangular inverse.
+The 0.14.0 tenferro CPU and linalg crates depend on this provider but expose
+no Pfaffian operation. A generic inverse or solve would factor the matrix
+again and would provide neither the Pfaffian sign nor C pivot information.
+The public colmat API keeps the paired factors private, so it cannot replace
+C-order partial factors, pivot arrays or the scaled product used in Lanczos.
 
 Real/complex workspaces retain scratch and select `Par::Seq` inside existing QP
 workers. Input has explicit row/column layout; its strict lower triangle is
 authoritative, the input remains untouched, and output is a true column-major
 inverse. Provider errors distinguish odd dimensions, zero pivots and numerical
-failure; inverse overflow is not accepted just because the Pfaffian is finite.
+failure. A finite Pfaffian with an overflowing inverse now produces
+`NonFiniteInverse`.
 
 `mvmc-core` and `mvmc-cli` enable `faer-pfaffian` by default. Full sampler and
-default `calc-m-all` measurement rebuilds use faer for real n>=128 and complex
+per-sample measurement rebuilds use colmat for real n>=128 and complex
 n>=64, including FSZ. Smaller matrices retain the faster C-order kernels.
 Presenting C's original upper storage as a row-major view represents -A to
-faer: its true inverse directly gives the sampler's stored -A^-1, and
+colmat. Its true inverse directly gives the sampler's stored -A^-1, and
 `(-1)^(n/2)` corrects the Pfaffian. Ignored lower/diagonal entries need not be
 skew. All provider failures restore the original matrix and take the C-order
 path, preserving its INFO and partial-storage contracts.
@@ -54,14 +54,14 @@ Genuinely singular inputs retain their errors. See `docs/NUMERICAL_COMPARISONS.m
 
 - `pfaffian.rs` routes all four normal/FSZ real/complex full rebuild entries
   through the selected workspace before their existing fallback.
-- `observables/lanczos_nodal.rs` has the only two standalone Pfaffian callers.
+- BackFlow and grand-canonical code use C-order partial reductions for
+  Pfaffians. The stabilized Lanczos code reads individual pivots for scaling.
+- `observables/lanczos_nodal.rs` uses two standalone Pfaffian routines.
   Its private `expand_terms` appends at most two Hamiltonian operator pairs to
   at most two external pairs; reductions only shorten that list. Thus the
   child matrix order is at most eight. These tiny kernels retain the reference
   implementation rather than paying a large-matrix workspace cost.
-- Explicit `c-order` and `tenferro` measurement stages remain independently
-  selectable C-order executors. The default `calc-m-all` stage uses the new
-  size dispatch. `mvmc-gpu` scalar/native providers also remain references.
+- `mvmc-gpu` scalar/native providers remain references.
 - The standalone CUDA workspace disables core's default features explicitly,
   preserving its CPU C-order oracle and existing lock. No CPU faer team/state
   is added to the resident GPU runner.
