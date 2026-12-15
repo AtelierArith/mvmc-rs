@@ -2,6 +2,18 @@ use super::*;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 #[test]
+fn complex_rbm_indices_address_coefficients_instead_of_individual_lanes() {
+    // One site and one general neuron with a hidden bias only.
+    let mut tables = [-1, -1, -1, -1, 2, 0, -1, -1];
+    let validate = |t: &[i32], weights: &[f64]| validate_rbm_tables(1, t, weights, 1, true);
+    validate(&tables, &[0.2, -0.3]).unwrap();
+    assert!(validate(&tables, &[0.2]).is_err());
+    assert!(validate(&tables, &[0.2, f64::INFINITY]).is_err());
+    tables[5] = 1;
+    assert!(validate(&tables, &[0.2, -0.3]).is_err());
+}
+
+#[test]
 fn resident_geometry_fits_shared_memory_and_whole_warp_groups() {
     for n in (2..=crate::pfaffian::MAX_N).step_by(2) {
         for nqp in [1, 2, 3, 4, 8, 16, 32] {

@@ -156,6 +156,7 @@ pub struct ResidentInterval {
 /// parameter vector (refreshed by the Opt gauge), and `theta[w][h]` is each
 /// walker's hidden field (C `rbmCnt[NRBM_PhysLayerIdx + h]`), rebuilt from the
 /// configuration by C MakeRBMCnt and advanced by C UpdateRBMCnt on accepts.
+/// Complex samplers store both weights and fields as interleaved (re, im) pairs.
 pub(crate) struct ResidentRbm {
     pub tables: DeviceBuffer,
     pub weights: DeviceBuffer,
@@ -209,13 +210,14 @@ pub(crate) fn projected_width(
 /// `[4*nsite, 4*nsite+h)` family tags (0 charge, 1 spin, 2 general),
 /// `[4*nsite+h, 4*nsite+2h)` hidden-layer coefficient indices and
 /// `[4*nsite+2h, ..)` the `[h][2*nsite]` coupling indices. Coefficient indices
-/// lie in `[-1, weights.len())`, where -1 marks an absent section; a family
+/// lie in `[-1, weights.len() / lanes)`, where -1 marks an absent section; a family
 /// tag is never -1 and is independent of the coefficient count.
 pub(crate) fn validate_rbm_tables(
     nsite: usize,
     tables: &[i32],
     weights: &[f64],
     nneuron: usize,
+    complex: bool,
 ) -> Result<(), String> {
     let expected = nneuron
         .checked_mul(2 * nsite + 2)
@@ -237,7 +239,11 @@ pub(crate) fn validate_rbm_tables(
             k - 4 * nsite
         ));
     }
-    let n = weights.len() as i64;
+    let lanes = 1 + usize::from(complex);
+    if !weights.len().is_multiple_of(lanes) {
+        return Err("invalid resident RBM tables: incomplete complex coefficient".into());
+    }
+    let n = (weights.len() / lanes) as i64;
     if let Some(k) = (0..tables.len())
         .filter(|k| !families.contains(k))
         .find(|&k| !(-1..n).contains(&i64::from(tables[k])))
@@ -454,15 +460,17 @@ impl ResidentInterval {
             self.rbm = None;
             return Ok(());
         }
-        validate_rbm_tables(g.nsite, tables, weights, nneuron)?;
-        if g.walkers.checked_mul(nneuron.max(1)).is_none() {
-            return Err("invalid resident RBM tables: hidden-field size overflows".into());
-        }
+        validate_rbm_tables(g.nsite, tables, weights, nneuron, self.sampler.complex)?;
+        let fields = g
+            .walkers
+            .checked_mul(nneuron.max(1))
+            .and_then(|n| n.checked_mul(1 + usize::from(self.sampler.complex)))
+            .ok_or("invalid resident RBM tables: hidden-field size overflows")?;
         self.rbm = Some(
             with_raw_exec(backend, "mvmc.resident.rbm", |exec| {
                 let t = exec.alloc_bytes(tables.len() * 4)?;
                 let w = exec.alloc_f64(weights.len())?;
-                let theta = exec.alloc_f64(g.walkers * nneuron.max(1))?;
+                let theta = exec.alloc_f64(fields)?;
                 // SAFETY: allocated with exactly the table/coefficient sizes;
                 // theta is written by the MakeRBMCnt kernel before any read.
                 unsafe {
@@ -714,6 +722,7 @@ impl ResidentInterval {
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         let [bf_data, bf_params] = self.backflow_args(exec)?;
+        let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
         let backflow = self.backflow.is_some();
         // SAFETY: as enqueue_hops; the complex tables were allocated with two
         // FP64 lanes, and complex_shared_bytes was checked at setup.
@@ -774,6 +783,10 @@ impl ResidentInterval {
                         bf_params,
                         i(self.tape().1),
                         Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
+                        rbm,
+                        rbmw,
+                        theta,
+                        nneuron,
                     ],
                 )?;
                 if !backflow {

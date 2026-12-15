@@ -254,7 +254,7 @@ for real or complex orbitals without local spins or BackFlow. General orbitals a
 Path 6 requires normal orbitals. Execution is serial. Normal orbitals
 need `2Sz=0` and conserved spin in each operator pair. SR is direct (`NSRCG=0`) or C's conjugate
 gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
-factors (#665), real RBM factors (#667) and real OptTrans weights (#674) are
+factors (#665), RBM factors (#667, #1037) and OptTrans weights (#674, #1031) are
 supported with real normal orbitals. Complex normal orbitals (#678) are
 supported with Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and
 coefficients, OptTrans (#1031), local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
@@ -399,8 +399,7 @@ path (`AllComplexFlag≠0`):
 - **Gauge.** C `SyncModifiedParameter` with complex parameters (`opt_gauge_c`):
   `shiftGJ` on the real parts, then the Slater block scaled by
   `D_AmpMax / max|z|` (`cabs`).
-- **Not supported in complex mode** (rejected before allocation): RBM and
-  SR-CG for Opt. PhysCal ignores `NSRCG`.
+- Complex Opt requires direct SR. PhysCal ignores `NSRCG`.
   A complex `ParaQPTrans` weight in real mode stays rejected; C's real path
   and Julia GPU take its real part.
 
@@ -440,18 +439,18 @@ tape contract; the physics follows C `projection.c` and `parameter.c`:
 
 See `gpu/mvmc-gpu-cuda/tests/fixtures/dh/README.md` for inputs, bounds and timings.
 
-### RBM correlation factors (#667)
+### RBM correlation factors (#667, #1037)
 
 Julia GPU rejects RBM (`ext/cuda_state.jl:40`), so this is new functionality
 validated against the Rust CPU C-order kernels. The sampler keeps the Julia GPU
 tape contract. The physics is C `rbm.c` on the complex normal path
-(`vmcmake.c`, `calham.c`, `calgrn.c`, `vmccal.c`) with real coefficients, where
-every quantity is real. C's real path omits the RBM factor from sampling and
+(`vmcmake.c`, `calham.c`, `calgrn.c`, `vmccal.c`) with real or complex coefficients. C's real path omits the RBM factor from sampling and
 the local energy, and its `RBMDiff` reads unsaved counters
 (tmisawa/Julia-mVMC#59); the resident path does not reproduce that.
 
 - The parameter layout is C's: projection, RBM (`NRBM`, nine sections in C
-  order), Slater. Complex coefficients and `Nneuron≠0` are rejected; every
+  order), Slater, optional OptTrans. RBM requires normal orbitals without
+  BackFlow or Lanczos and the family neuron counts with `Nneuron=0`. Every
   present section must be completely mapped, as the C readers require.
 - Index tables (physical counters per site, family, hidden coefficient and
   couplings per neuron) and the coefficients are uploaded once at setup
@@ -460,17 +459,29 @@ the local energy, and its `RBMDiff` reads unsaved counters
 - `opt_rbm_theta` evaluates C `MakeRBMCnt` after initialization and after
   every SR update (C rebuilds at each `VMCMakeSample`); an accepted hop or
   exchange applies C `UpdateRBMCnt` (an exchange is two hops). Both use C's
-  operation order without FMA, so the fields equal the CPU C-order values bit
-  for bit.
+  operation order without FMA for each component.
 - A proposal adds C `LogRBMRatio` to the projection log-ratio: the physical
-  layer in counter order, and per neuron `|θ'|-|θ|+log((1+e^{-2|θ'|})/(1+e^{-2|θ|}))`,
+  layer in counter order, and for each real neuron `|θ'|-|θ|+log((1+e^{-2|θ'|})/(1+e^{-2|θ|}))`,
   reduced over the block. C takes one `log` per block product instead; the
-  difference is rounding only. `opt_delta` adds the same ratio for one- and
+  complex path folds by the sign of the real part and accumulates complex
+  log ratios per neuron. Only the real part enters acceptance. Green functions
+  include the phase before conjugating the complete ratio, so multiples of
+  2π from the principal logs cancel. The kernels apply the ratio to one- and
   two-move operators (right pair first), so energies, Green functions and the
   full-Pfaffian fallback include it.
-- `opt_rbm_diff` writes the real part of C `RBMDiff` between the projection
-  and Slater columns. The gauge leaves RBM unchanged and rescales Slater only,
-  as C `SyncModifiedParameter` does, then refreshes the device coefficients.
+- `opt_rbm_diff` uses the C `RBMDiff` order for tied indices. Complex mode
+  writes both O and i O to the stacked real and imaginary rows consumed by
+  the tenferro SR products. After SR the gauge leaves RBM unchanged and
+  refreshes both lanes of the device coefficients before rebuilding fields.
+
+The CUDA backend of tenferro 0.13.0 uses `t4a-cuda-kernels` 0.4.0.
+Its `UnaryOp::Tanh` accepts only F32 and F64. The resident derivative
+kernel evaluates complex tanh with scaled sinh and cosine terms, then
+accumulates tied coefficients in C order without another device buffer.
+The Opt and PhysCal `complex_tests` combine the L16 inputs with all nine
+RBM sections, including imaginary coefficients, and check supplied proposals
+and nonzero phases against the CPU. The full-endpoint test checks one-,
+two- and three-hop operators with independent recounts.
 
 See `gpu/mvmc-gpu-cuda/tests/fixtures/rbm/README.md` for inputs, bounds and timings.
 

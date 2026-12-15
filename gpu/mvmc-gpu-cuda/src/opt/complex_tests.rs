@@ -14,6 +14,9 @@ use super::tests::close;
 use super::*;
 use mvmc_core::observables::{calculate_ip_complex, calculate_local_energy, slater_elm_diff};
 use mvmc_core::sampling::projection::{log_proj_ratio, make_proj_cnt, update_proj_cnt};
+use mvmc_core::sampling::rbm::{
+    log_rbm_ratio, make_rbm_cnt, set_rbm_diff, update_rbm_cnt_hopping, RbmConfig,
+};
 use mvmc_core::{ThreadedPfaPackWorkspace, VmcOptimizationState};
 use num_complex::Complex64;
 use tenferro_ext::raw_exec::raw_exec_counters;
@@ -91,6 +94,73 @@ pub(crate) fn opttrans_input(tag: &str) -> std::path::PathBuf {
             ),
         ],
     )
+}
+
+/// All nine parameter sections of the L16 RBM fixture with distinct, signed
+/// imaginary components and a partial last log-ratio block.
+pub(crate) fn rbm_input(tag: &str) -> std::path::PathBuf {
+    use std::fs;
+    let src = super::rbm_tests::input("hubbard_rbm_L16");
+    let mut entries = String::from("\n");
+    for line in fs::read_to_string(&src)
+        .unwrap()
+        .lines()
+        .filter(|s| s.contains("RBM"))
+    {
+        entries.push_str(line);
+        entries.push('\n');
+    }
+    let path = super::scope_tests::edited_from(
+        &input("hubbard_complex_L16"),
+        tag,
+        &[
+            ("namelist.def", "", &entries),
+            (
+                "modpara.def",
+                "",
+                "\nNneuronCharge 4\nNneuronSpin 4\nNneuronGeneral 2\nNBlockSize_RBMRatio 8\n",
+            ),
+        ],
+    );
+    for (i, file) in entries
+        .lines()
+        .filter_map(|s| s.split_whitespace().nth(1))
+        .enumerate()
+    {
+        let text = fs::read_to_string(src.with_file_name(file)).unwrap();
+        let mut out = String::new();
+        for (j, line) in text.lines().enumerate() {
+            if file.starts_with("in_") && j >= 5 {
+                let (real, _) = line.rsplit_once(' ').unwrap();
+                let imag =
+                    ((3 * i + j) % 11 + 1) as f64 / if (i + j) % 2 == 0 { 128. } else { -128. };
+                out.push_str(&format!("{real} {imag}"));
+            } else {
+                out.push_str(&line.replace("ComplexType          0", "ComplexType          1"));
+            }
+            out.push('\n');
+        }
+        fs::write(path.with_file_name(file), out).unwrap();
+    }
+    path
+}
+
+#[test]
+fn resident_scope_accepts_all_complex_rbm_sections() {
+    let path = rbm_input("complex-rbm-model");
+    for m in [
+        Model::prepare(&path, &stage_config(1)).unwrap(),
+        Model::prepare_physcal(&path, &stage_config(1), None).unwrap(),
+    ] {
+        assert!(m.complex);
+        assert_eq!((m.nrbm, m.nneuron), (76, 10));
+        assert_eq!(m.data.modpara.nblock_size_rbm_ratio, 8);
+        assert!(m.data.rbm_section_sizes().iter().all(|&n| n > 0));
+        let z = complex(&m.parameters[2 * m.nproj..][..2 * m.nrbm]);
+        assert!(z.iter().all(|p| p.re != 0. && p.im != 0.));
+        assert_eq!(z, m.data.rbm_parameters());
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 /// Interleaved device values as complex numbers.
@@ -247,13 +317,13 @@ impl Cpu {
                 &mut pre[2 * (1 + self.nproj)..],
             );
         } else {
-            slater_elm_diff(
-                &mut o[2 * (1 + self.nproj)..],
-                ip,
-                &idx,
-                &self.data,
-                &self.state,
-            );
+            let start = 2 * (1 + self.nproj);
+            let end = 2 * (1 + self.data.slater_offset());
+            if end > start {
+                let rbm = RbmConfig::from(&self.data);
+                set_rbm_diff(&mut o[start..end], &make_rbm_cnt(&num, &rbm), &num, &rbm);
+            }
+            slater_elm_diff(&mut o[end..], ip, &idx, &self.data, &self.state);
         }
         if !self.data.opt_trans.is_empty() {
             let start = 2 * (1 + self.np - self.data.opt_trans.len());
@@ -277,7 +347,7 @@ impl Cpu {
 
 /// Host replay of the resident complex tape contract (`interval_complex_hop`):
 /// proposal words, exchange threshold and the log-space decision on
-/// `2 (LogProjRatio + log|ip_new| - log|ip_old|)` with the 1e-100 floor.
+/// `2 (LogProjRatio + Re LogRBMRatio + log|ip_new| - log|ip_old|)` with the 1e-100 floor.
 pub(crate) struct Replay {
     pub cfg: Vec<i32>,
     pub accepted: Vec<i32>,
@@ -285,6 +355,8 @@ pub(crate) struct Replay {
     accepted_by_move: [usize; 2],
     /// Smallest |log u - log ratio| over all decisions.
     pub margin: f64,
+    /// Decisions that dropping imaginary RBM components would change.
+    rbm_flips: usize,
     /// Decisions that dropping the imaginary QP weight parts would change.
     pub flips: usize,
 }
@@ -305,12 +377,24 @@ pub(crate) fn replay(
     let mut accepted_by_move = [0; 2];
     let mut margin = f64::INFINITY;
     let mut flips = 0;
+    let mut rbm_flips = 0;
+    let mut real = model.data.clone();
+    if model.nrbm > 0 {
+        let mut params = real.rbm_parameters();
+        for z in &mut params {
+            z.im = 0.;
+        }
+        real.set_rbm_parameters(params);
+    }
+    let rbm = RbmConfig::from(&model.data);
+    let real_rbm = RbmConfig::from(&real);
     let scale = 4294967296.0;
     let log_abs = |z: Complex64| (z.norm() + 1e-100).ln();
     for w in 0..walkers {
         let e = &mut cfg[w * n..(w + 1) * n];
         let (_, _, mut num) = arrays(e, ns, ne);
         let mut counts = cpu.counts(&num);
+        let mut fields = make_rbm_cnt(&num, &rbm);
         let idx = |e: &[i32]| e.iter().map(|&r| r as i64).collect::<Vec<_>>();
         let mut log_old = log_abs(cpu.factor(&idx(e)));
         let mut plain_old = log_abs(plain.factor(&idx(e)));
@@ -373,15 +457,41 @@ pub(crate) fn replay(
             let ip_new = cpu.factor(&idx(e));
             let log_new = log_abs(ip_new);
             let plain_new = log_abs(plain.factor(&idx(e)));
-            let ratio = 2.0 * (proj + log_new - log_old);
-            let without = 2.0 * (proj + plain_new - plain_old);
+            let mut next = fields.clone();
+            let (delta, real_delta) = if model.nrbm > 0 {
+                update_rbm_cnt_hopping(&mut next, &fields, ri as i64, rj as i64, spin as u8, &rbm);
+                if exchange {
+                    let mid = next.clone();
+                    update_rbm_cnt_hopping(
+                        &mut next,
+                        &mid,
+                        rj as i64,
+                        ri as i64,
+                        (1 - spin) as u8,
+                        &rbm,
+                    );
+                }
+                let old = make_rbm_cnt(&previous.1, &real_rbm);
+                let new = make_rbm_cnt(&num, &real_rbm);
+                (
+                    log_rbm_ratio(&next, &fields, &rbm).re,
+                    log_rbm_ratio(&new, &old, &real_rbm).re,
+                )
+            } else {
+                (0., 0.)
+            };
+            let ratio = 2.0 * (proj + delta + log_new - log_old);
+            let without = 2.0 * (proj + delta + plain_new - plain_old);
+            let real_ratio = 2.0 * (proj + real_delta + log_new - log_old);
             let u = (t[4] as f64 / scale).ln();
             if u.is_finite() {
                 margin = margin.min((u - ratio).abs());
             }
             let ok = ip_new.re.is_finite() && ip_new.im.is_finite() && ip_new.norm() != 0.0;
             flips += usize::from(ok && (u < ratio) != (u < without));
+            rbm_flips += usize::from(ok && (u < ratio) != (u < real_ratio));
             if ok && u < ratio {
+                fields = next;
                 accepted[w] += 1;
                 accepted_by_move[usize::from(exchange)] += 1;
                 log_old = log_new;
@@ -398,6 +508,7 @@ pub(crate) fn replay(
         accepted,
         accepted_by_move,
         margin,
+        rbm_flips,
         flips,
     }
 }
@@ -701,6 +812,46 @@ fn assert_opt_stages(name: &str, steps_per_site: usize) {
     assert_opt_stages_input(name, &input(name), steps_per_site);
 }
 
+/// Compare both lanes with fresh CPU fields. Additions and integer scales
+/// act on each component independently, so the real field bound applies.
+fn assert_rbm_fields(
+    backend: &mut CudaEngine,
+    state: &State,
+    cpu: &Cpu,
+    cfg: &[i32],
+    updates: &[usize],
+) {
+    use super::rbm_tests::{assert_theta_close, device_theta, nphys};
+    let m = &state.model;
+    if m.nneuron == 0 {
+        return;
+    }
+    let weights = cpu.data.rbm_parameters();
+    let gpu = complex(&device_theta(backend, state));
+    let mut fresh = Vec::new();
+    for walker in cfg.chunks_exact(2 * m.ne) {
+        let (_, _, num) = arrays(walker, m.ns, m.ne);
+        let cnt = make_rbm_cnt(&num, &RbmConfig::from(&cpu.data));
+        fresh.extend_from_slice(&cnt[nphys(m)..]);
+    }
+    assert!(fresh.iter().any(|z| z.im.abs() > 1e-4));
+    for lane in ["re", "im"] {
+        let component = |v: &[Complex64]| {
+            v.iter()
+                .map(|z| if lane == "re" { z.re } else { z.im })
+                .collect::<Vec<_>>()
+        };
+        assert_theta_close(
+            lane,
+            m,
+            &component(&weights),
+            &component(&gpu),
+            &component(&fresh),
+            updates,
+        );
+    }
+}
+
 fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
     let probe = Model::prepare(path, &stage_config(1)).unwrap();
     let steps = steps_per_site * probe.ns;
@@ -720,6 +871,7 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
     state.initialize(backend).unwrap();
     let initial = state.resident.snapshot(backend).unwrap().ele;
     assert_stage(name, "initial", &mut cpu, &state, backend);
+    assert_rbm_fields(backend, &state, &cpu, &initial, &vec![0; walkers]);
     let tape = tape(walkers, steps);
     state.resident.advance_with_tape(backend, &tape).unwrap();
     let last = state.resident.snapshot(backend).unwrap();
@@ -754,6 +906,13 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
         host.flips, host.margin
     );
     assert_stage(name, "final", &mut cpu, &state, backend);
+    assert_rbm_fields(
+        backend,
+        &state,
+        &cpu,
+        &last.ele,
+        &super::rbm_tests::accepted_moves(&accepted),
+    );
     // One SR update plus the gauge, against C's complex system and the
     // C-order complex sync; then the rebuilt state against a CPU model with
     // the new parameters.
@@ -807,6 +966,27 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
         );
         assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
     }
+    if m.nrbm > 0 {
+        assert!(host.accepted_by_move.iter().all(|&n| n > 0));
+        assert!(
+            host.rbm_flips > 0,
+            "imaginary RBM coefficients never affected acceptance"
+        );
+        println!(
+            "{name}: {} decisions changed by imaginary RBM terms",
+            host.rbm_flips
+        );
+        let mut start = m.nproj;
+        for size in m.data.rbm_section_sizes() {
+            if start >= m.nproj + super::rbm_tests::nphys(m) {
+                assert!(
+                    (start..start + size).any(|p| update[2 * p + 1] != 0.),
+                    "no imaginary RBM update at {start}"
+                );
+            }
+            start += size;
+        }
+    }
     let opt_start = m.np - m.nopt;
     if m.nopt > 0 {
         // C sets only the real OptTrans flags. Both derivative columns
@@ -815,7 +995,7 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
         assert!((opt_start..m.np).all(|p| update[2 * p + 1] == 0.0));
     }
     assert!(
-        (m.nproj..opt_start).any(|p| update[2 * p + 1] != 0.0),
+        (m.data.slater_offset()..opt_start).any(|p| update[2 * p + 1] != 0.0),
         "{name}: SR moved no imaginary Slater component"
     );
     let pre: Vec<Complex64> = complex(&before)
@@ -854,12 +1034,21 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
         }
     }
     assert_stage(name, "after SR", &mut updated, &state, backend);
+    assert_rbm_fields(backend, &state, &updated, &last.ele, &vec![0; walkers]);
 }
 
 #[test]
 #[ignore = "requires CUDA; complex L16 doped chain with exchanges against the CPU C-order path"]
 fn resident_opt_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_complex_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex RBM sampling, observables, SR and field refresh"]
+fn resident_opt_complex_rbm_matches_cpu_c_order() {
+    let path = rbm_input("complex-rbm-opt");
+    assert_opt_stages_input("complex-rbm-L16", &path, 8);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -1017,8 +1206,10 @@ fn check_invalid_planes(name: &str, path: &Path) {
 fn resident_opt_complex_repeats_twenty_steps() {
     let dh = dh_input("complex-dh-repeat");
     let opt = opttrans_input("complex-opttrans-repeat");
+    let rbm = rbm_input("complex-rbm-repeat");
     let hubbard = ["hubbard_complex_L16", "hubbard_complex_L128"];
     for (name, path) in [
+        ("complex-rbm-L16", rbm.clone()),
         ("complex-opttrans-L16", opt.clone()),
         ("complex-dh-L16", dh.clone()),
     ]
@@ -1108,6 +1299,7 @@ fn resident_opt_complex_repeats_twenty_steps() {
     }
     std::fs::remove_dir_all(dh.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(opt.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(rbm.parent().unwrap()).unwrap();
 }
 
 #[test]

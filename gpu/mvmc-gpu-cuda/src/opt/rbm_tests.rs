@@ -203,14 +203,14 @@ pub(crate) fn download<T: Copy + Default>(
     Ok(out)
 }
 
-/// Resident hidden fields `[walker][neuron]`.
+/// Resident hidden fields `[walker][neuron][lane]`.
 pub(crate) fn device_theta(backend: &mut CudaEngine, state: &State) -> Vec<f64> {
     let r = state.resident.rbm.as_ref().expect("RBM input");
     with_raw_exec(backend, "rbm.theta", |exec| {
         download(
             exec,
             &r.theta,
-            state.resident.sampler.geom.walkers * r.nneuron,
+            state.resident.sampler.geom.walkers * r.nneuron * state.model.lanes(),
         )
     })
     .map_err(|e| e.to_string())

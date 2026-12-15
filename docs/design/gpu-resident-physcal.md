@@ -131,7 +131,7 @@ Path 6 requires normal orbitals. These paths require `NLanczosMode=0` and `NSpli
 
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
 operators whose individual pairs conserve spin, `NExUpdatePath` 0, 1 or 2 with optional local spins
-(#660, see [GPU-resident Opt](gpu-resident-opt.md)), optional DH2/DH4 factors (#665), optional real RBM factors (#667), optional OptTrans weights (#674, #1031, fixed at their input values),
+(#660, see [GPU-resident Opt](gpu-resident-opt.md)), optional DH2/DH4 factors (#665), optional real or complex normal-orbital RBM factors (#667, #1037), optional OptTrans weights (#674, #1031, fixed at their input values),
 `NSplitSize=1`. For the restricted first step see [Hubbard Lanczos](gpu-hubbard-lanczos.md). Complex normal orbitals (#678) follow C's
 complex path with Gutzwiller/Jastrow and DH2/DH4 projections, complex QP weights and
 coefficients, local spins and exchanges; `PhysCalResult` then reports the imaginary parts

@@ -4,10 +4,11 @@
 struct NBodyOcc {
   const int* rs;
   int ns, n;
-  __device__ int operator()(int r, int s) const {
-    for (int i=0; i<n; ++i) if (rs[i]==r+ns*s) return 1;
+  __device__ int operator[](int slot) const {
+    for (int i=0; i<n; ++i) if (rs[i]==slot) return 1;
     return 0;
   }
+  __device__ int operator()(int r, int s) const { return (*this)[r+ns*s]; }
 };
 
 __device__ bool opt_nbody(const int* op, const int* payload, int* rs, const int* cfg,
