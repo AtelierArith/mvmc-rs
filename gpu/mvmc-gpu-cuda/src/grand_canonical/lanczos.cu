@@ -171,7 +171,7 @@ extern "C" __global__ void gc_pl_base(const double* model, int nq, int ns, Krylo
 }
 
 // Three consecutive powers and their cancellation disks. Only lane zero
-// accumulates sums. One warp cooperates on each requested Pfaffian.
+// accumulates sums. One block cooperates on each requested Pfaffian.
 struct GcColumn {
   KrylovValue x[3];
   double error[3];

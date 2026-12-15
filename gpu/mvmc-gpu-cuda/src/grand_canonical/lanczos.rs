@@ -50,11 +50,10 @@ const KERNELS: &[&str] = &[
     "reduce_stabilized",
     "gc_pl_reduce_final",
 ];
-const MAX_SITES: usize = 256;
 const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for 2-256 site stabilized GC bins, general or antiparallel.
+/// Input for 2-512 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     streamed: bool,
@@ -148,12 +147,12 @@ impl GcLanczos {
             || p.lanczos_mode != 1
             || p.lanczos_estimator_mode != 1
             || p.lanczos_step != 1
-            || !(2..=MAX_SITES as i64).contains(&p.nsite)
+            || !(2..=crate::stabilized::MAX_SITES).contains(&p.nsite)
             || p.nsplit_size != 1
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a first-step PhysCal input with 2-256 sites, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a first-step PhysCal input with 2-512 sites, NSplitSize=1 and a fixed seed".into());
         }
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
@@ -357,7 +356,7 @@ impl GcLanczos {
             None => self.bins.single()?,
         };
         let mut matrices = vec![C::ZERO; self.blocks * 12];
-        // One warp cooperates on each requested endpoint in streamed mode.
+        // One block cooperates on each requested endpoint in streamed mode.
         let states = if self.streamed {
             self.samples
         } else {
@@ -372,9 +371,19 @@ impl GcLanczos {
             25..=32 => (gc_source!(32, 24), 2 * (2 * self.sites).pow(2)),
             33..=64 => (gc_source!(64, 24), 2 * (2 * self.sites).pow(2)),
             65..=128 => (gc_source!(128, 24), 2 * (2 * self.sites).pow(2)),
-            _ => (gc_source!(256, 20), 2 * (2 * self.sites).pow(2)),
+            129..=256 => (gc_source!(256, 20), 2 * (2 * self.sites).pow(2)),
+            // With 1024 occupied orbitals, the two shared vectors require
+            // 32 KiB. Keep only a 24-by-24 matrix beside them and spill
+            // larger matrices to the per-chain workspace.
+            _ => (gc_source!(512, 12), 2 * (2 * self.sites).pow(2)),
         };
-        let threads = if self.streamed { 32 } else { 256 };
+        // Even a dilute chain proposes dense sectors in uniform moves.
+        // Use multiple warps for their trailing Pfaffian updates.
+        let threads = if self.streamed && self.sites <= 256 {
+            32
+        } else {
+            256
+        };
         let streamed_planes = Arg::I(if self.streamed { self.planes } else { 0 });
         let output_len = self.output_len();
         let extra = 2 * (self.words() - 1);
@@ -382,6 +391,8 @@ impl GcLanczos {
         let trace_len = 2 * total * (self.words() + 2);
         let grid = (self.chains as u32, 1, 1);
         let series_stride = self.samples + scratch;
+        // The pilot needs words + 2 slots. A suspended final chain
+        // repurposes the same tail for CHECKPOINT + 2*(words - 1).
         let output_stride = output_len + CHECKPOINT + extra;
         let report_offset = if self.chains == 1 {
             0

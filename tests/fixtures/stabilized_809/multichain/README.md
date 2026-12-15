@@ -13,6 +13,7 @@ with shorter warmup and sampling.
 | real2 | real | 2 | Ψ, HΨ, H²Ψ | 3 |
 | real2x3 | real | 2 | Ψ, HΨ, H²Ψ | 3 |
 | mobile65 | [65 sites](../mobile65/README.md) | 1 | Ψ, HΨ | 2 |
+| mobile512 | [512 sites](../mobile512/README.md) | 1 | Ψ, HΨ | 2 |
 | spin1 | spin | 1 | Ψ, HΨ | 2 |
 | LsTrans | real with InterAll and LsTrans | 1 | Ψ, H′Ψ | 2 |
 
@@ -26,6 +27,11 @@ The two-rank mobile65 case uses the unchanged 65-site inputs with seed
 399, two warmup sweeps and eight samples per stage on each rank. Its 16
 samples per stage form eight blocks of two samples.
 
+The two-rank mobile512 case (#1077) uses the serial 512-site inputs
+with seed 14 and one warmup sweep. Each rank contributes eight samples
+per stage to eight shared jackknife blocks. Bit 1023 is occupied during
+the coefficient stage on both ranks and during the final stage on rank 1.
+
 The spin input retains `NLanczosSupportMode 1` from the original spin
 fixture and enables the stabilized estimator. In LsTrans the transfer
 operator defines H′ while the physical Hamiltonian includes the InterAll terms.
@@ -37,9 +43,9 @@ operator defines H′ while the physical Hamiltonian includes the InterAll terms
   cumulative draw count. For four sites a single word holds the occupation.
   Bits 0–3 are up and bits 4–7 are down.
   The first 32 rows hold coefficient samples and the next 32 final samples.
-  For mobile65 each row starts with three unsigned 64-bit words in order
-  of increasing orbital index (up 0–64, down 65–129). Rows 1–8 hold
-  coefficient samples and 9–16 final samples.
+  The mobile cases use three (mobile65) or sixteen (mobile512) unsigned
+  64-bit words in increasing orbital order, all up orbitals followed by
+  all down orbitals. Rows 1–8 hold coefficient samples and 9–16 final samples.
 * `.moments` contains shared pilot log scales, the fitted complex
   coefficients, and the unnormalized matrix totals in upper triangular
   row order. Each `moment` line lists S, K, K† and H² as real/imaginary
@@ -94,12 +100,23 @@ for obj in stabilized independent_driver; do
 done
 sed -E "s@$d/power_lanczos_(stabilized|independent_driver).c.o@/work/\1.o@g; s@-o vmc.out@-o /work/probe.out@" "$d/link.txt" | bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-for spec in real2:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real2x3:real:2:3 mobile65:mobile65:1:2; do
+for spec in real2:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real2x3:real:2:3 mobile65:mobile65:1:2 mobile512:mobile512:1:2; do
   IFS=: read -r name base step ranks <<< "$spec"
   cd "$(mktemp -d /work/"$name".XXXXXXXX)"
-  if [[ $name == mobile65 ]]; then
-    cp "$f/stabilized_809/mobile65/"*.def .
+  if [[ $name == mobile* ]]; then
+    cp "$f/stabilized_809/$name/"*.def .
     restart=initial.def rows=16 fields=5
+    if [[ $name == mobile512 ]]; then
+      fields=18
+      awk 'BEGIN {
+        b = "===================="
+        print b; print "NOrbitalIdx 512"; print "ComplexType 0"; print b; print b
+        for (i=0; i<512; i++)
+          for (j=0; j<512; j++) print i, j, (j+512-i)%512, 1
+        for (k=0; k<512; k++) print k, 1
+      }' > orbitalidx.def
+      echo "eff0b12d9e4c908bf163be6e829cbe8447e4b0a7c6427e7b245f421fbb3b0687  orbitalidx.def" | sha256sum -c -
+    fi
   else
     restart=zqp_opt.dat rows=64 fields=3
     cp "$f/lanczos2_809/$base/"{*.def,zqp_opt.dat} .
