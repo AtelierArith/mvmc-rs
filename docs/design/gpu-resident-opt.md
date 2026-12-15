@@ -268,12 +268,12 @@ gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), RBM factors (#667, #1037) and OptTrans weights (#674, #1031) are
 supported with real normal orbitals. Complex normal orbitals (#678) are
 supported with Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and
-coefficients, OptTrans (#1031), local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
+coefficients, OptTrans (#1031), local spins, exchanges and direct SR or [SR-CG](#complex-sr-cg-1109). Real general orbitals / FSZ (#714) are
 supported with Gutzwiller/Jastrow factors, OptTrans, any `2Sz`, local spins, exchanges,
 local spin flips (`NExUpdatePath=3`, path 2 with `2Sz=-1`), spin-flip
 operators and direct SR or [SR-CG](#real-fsz-sr-cg-1105). Complex FSZ (#714) is supported with
 Gutzwiller/Jastrow and DH2/DH4 factors, OptTrans, complex QP weights and coefficients, exchanges,
-local spin flips and direct SR. Grouped execution returns errors.
+local spin flips and direct SR or [SR-CG](#complex-sr-cg-1109). Grouped execution returns errors.
 
 ### General orbitals / FSZ (#714)
 
@@ -356,7 +356,7 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   Real and complex walkers use the same local mask, including KondoGC
   and weighted local and pair flips (#1027).
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none) and SR-CG with complex parameters or BackFlow.
+  none) and SR-CG with BackFlow.
   Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
@@ -410,7 +410,7 @@ path (`AllComplexFlag≠0`):
 - **Gauge.** C `SyncModifiedParameter` with complex parameters (`opt_gauge_c`):
   `shiftGJ` on the real parts, then the Slater block scaled by
   `D_AmpMax / max|z|` (`cabs`).
-- Complex Opt requires direct SR. PhysCal ignores `NSRCG`.
+- Complex Opt supports direct SR and SR-CG (#1109) except for BackFlow, which requires direct SR. PhysCal ignores `NSRCG`.
   A complex `ParaQPTrans` weight in real mode stays rejected; C's real path
   and Julia GPU take its real part.
 
@@ -544,7 +544,7 @@ timings.
 ### SR-CG (`NSRCG≠0`, #670, #694)
 
 Julia GPU Opt rejects CG SR (`ext/cuda_runners.jl:27-28`), so this is new
-functionality. C `StochasticOptCG_real` (`stcopt_cg_impl.c`) defines the
+functionality. C `StochasticOptCG_real` and `StochasticOptCG` (`stcopt_cg_impl.c`) defines the
 algorithm, and the Rust CPU `mvmc_core::sr::cg::SampledSrOperator` ports it.
 The kernels are in `src/opt/cg.cu`:
 
@@ -557,7 +557,7 @@ The kernels are in `src/opt/cg.cu`:
   `x = 0`, `d = r = g`, `delta = r.r`. The threshold is
   `DSROptCGTol^2 nSmat^2` and `max_iter` is `NSROptCGMaxIter` or `nSmat`.
 - Each iteration forms `q = S d` with `cg_ty` (`y = O^T d`, one block per
-  sample, plus `<O>.d`) and `cg_oy` (`z = y O / Wc - (<O>.d)<O> +
+  derivative row, plus `<O>.d`) and `cg_oy` (`z = y O / Wc - (<O>.d)<O> +
   DSROptStaDel S_ii d`). It then runs `cg_iterate` (`alpha`, `x`, `r`,
   `beta`, `delta = beta*delta`, `d`).
 - Every 20th iteration, `cg_alpha` runs instead, followed by `r = g - S x`
@@ -568,14 +568,14 @@ The kernels are in `src/opt/cg.cu`:
 
 **Residency.** The stop test runs on the device: the kernel that ends an
 iteration sets a stop flag when `iter >= max_iter` or `delta < threshold`.
-The host enqueues an upper bound, `NSROptCGMaxIter` or `NPara >= nSmat`
+The host enqueues an upper bound, `NSROptCGMaxIter` or `np >= nSmat`
 iterations. Once the flag is set, the remaining kernels return at once, so
 there is no per-iteration host read.
 
 - A 20-step run keeps 0 explicit transfers and 1 synchronization.
 - CG never forms the `np x np` Gram matrix or the Cholesky workspace.
-- The extra memory is `6 np + Wc` doubles, plus a `delta` trace and the
-  per-step iteration counts.
+- Scratch includes `7 np + rows` doubles, an active mask, solver state and diagnostics.
+  For real inputs `np = NPara` and `rows = Wc`. Complex inputs double both dimensions.
 - The no-op tail costs about 3 launches per iteration. At L128
   (`nSmat = 772`, about 470 iterations) a solve takes 12 ms.
 
@@ -772,8 +772,7 @@ the CPU port (`SampledSrOperator::solve_variant` and `stochastic_opt_cg`).
   recomputes the Slater variance, and divides the device Slater parameters by
   `rescaleO`. `cg_rescale_samples` scales the stored derivatives. The
   derivatives are recomputed at the next observation, as in C.
-- **Scope.** The resident CG handles real normal and general orbitals. Complex and BackFlow Opt
-  stay direct SR, with or without these options (`scope_tests`).
+- **Scope.** Real and complex normal and general orbitals support CG. BackFlow Opt requires direct SR.
 
 **Validation** (`opt::cg_tests`, #694). The checks of the plain solve apply
 to each solve, with these additions:
@@ -959,8 +958,8 @@ C 1.5.0 (`fbe4d1da`) collects real general-orbital derivatives in
 CG by `NSRCG` and its real variant by `AllComplexFlag`. Resident Opt
 now sends those same real derivative rows to the existing GPU CG solver.
 `NSRCG 1` selects plain CG and `NSRCG 2` selects diagonal scaling.
-Both retain the sampled rows even for `NStore 0`. Complex and BackFlow
-Opt still require direct SR. PhysCal ignores the solver selection.
+Both retain the sampled rows even for `NStore 0`. BackFlow Opt requires direct SR.
+PhysCal ignores the solver selection.
 
 For a CLI check from `gpu/mvmc-gpu-cuda`, copy either
 `tests/fixtures/fsz/hubbard_fsz_L16` or `tests/fixtures/fsz/kondo_fsz_2sz2`
@@ -1023,3 +1022,45 @@ from `gpu/mvmc-gpu-cuda`
 cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(resident_cg_real_fsz) | test(resident_multi_window_cg) | test(resident_cg_opt_repeats_twenty_steps) | test(resident_cg_tensor_product_active_and_stopped_costs)'
 ```
+
+### Complex SR-CG (#1109)
+
+C 1.5.0 selects the complex solver for complex normal and general orbitals.
+The resident solver treats the real and imaginary parts of each parameter
+as separate components with separate flags. For W samples it uses the
+existing two blocks of W derivative rows and energy [Re E, −Im E].
+Each sample contributes Re O to the mean, |O|² to the diagonal and
+Re(E O) to the energy product. The products use both blocks and divide by
+W. Slater rescaling acts on both rows and both components per parameter.
+The default iteration limit is the active dimension, so the host reserves
+up to 2*NPara iterations plus the initial residual.
+
+For a serial C check, copy the complex/hubbard_complex_L16 and
+fsz/hubbard_fsz_complex_L16 fixtures to temporary directories, create
+output/ and run vmc.out namelist.def with one OpenMP and BLAS thread.
+Set NSROptCGMaxIter to 500 and sweep NSRCG 1/2 and RescaleSmat 0/1.
+All eight runs completed 20 updates. C uses SFMT and the GPU uses XORWOW.
+
+On RTX 3060, resident_cg_complex_matches_cpu_c_order runs the CPU solver
+on the same samples. Plain CG with 64 samples kept 41 and 101 components
+respectively. CPU/GPU iteration counts were 71/72 and 198/198. Reduction
+order affects the final residual, so the test checks the true residual
+and component updates. With 192 samples across three measurement windows,
+DiagScale and RescaleSmat took 33 and 45 iterations on both backends.
+Caps of 50 and 110 triggered fallback with first statuses −51 and −111.
+Both recovered. A one-iteration cap also exercises failed fallback.
+
+The 20-step repeatability test with 64 walkers and a cap of 500 measured
+warm end-to-end times of 1.840 s for normal plain CG and 0.334 s for FSZ
+DiagScale with rescaling and fallback enabled. Both loops recorded zero
+explicit transfers and one synchronization. The product benchmark above,
+repeated with 128 rows on tenferro 0.14.0, measured the following medians
+in microseconds per pair.
+
+| Components | Active | Stopped | Public TensorDot before mask and covariance correction |
+|---|---:|---:|---:|
+| 50 | 19.24 | 9.40 | 24.72 |
+| 110 | 23.74 | 9.53 | 24.95 |
+
+Keep the two products on the tenferro stream with device-side early
+return. Public TensorDot cannot use the solver's device stop flag.

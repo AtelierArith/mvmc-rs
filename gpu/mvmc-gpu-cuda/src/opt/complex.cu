@@ -3,7 +3,7 @@
 // C's complex normal path: UpdateSlaterElm_fcmp (slater.c), CalculateIP_fcmp
 // (qp.c), CalculateHamiltonian/CalculateGreenFunc (calham.c, calgrn.c) with
 // complex coefficients, SlaterElmDiff_fcmp (slater.c) and the complex
-// StochasticOpt (stcopt.c, stcopt_dposv.c) with 2*NPara real parameters.
+// direct or iterative SR (stcopt.c, stcopt_cg_impl.c) with 2*NPara real parameters.
 // Parameters are interleaved (re, im). Projection factors use the real
 // parts (C LogProjVal/LogProjRatio: creal(Proj)); `proj` is the real
 // projection copy the sampler also reads.

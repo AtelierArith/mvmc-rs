@@ -1,7 +1,7 @@
-// Device-resident SR-CG (#670, #694, #572 milestone 4): C 1.4.0 StochasticOptCG_real
+// Device-resident SR-CG (#670, #694, #572 milestone 4): C 1.5.0 StochasticOptCG
 // (stcopt_cg_impl.c) without host round trips: the plain StochasticOptCG_Main
 // and the DiagScale StochasticOptPreconCG_DiagScale_Main, the NSRCGFallback
-// rerun and Rescale4SRCG_real (RescaleSmat). The host enqueues an upper bound
+// rerun and Rescale4SRCG (RescaleSmat). The host enqueues an upper bound
 // of iterations per solve; every iteration kernel returns at once after the
 // device-side stop flag is set, so the C stopping rule, iteration count and
 // fallback decision are made on the device.
@@ -70,7 +70,7 @@ __device__ double cg_block_dot(const double* a, const double* b, const int* acti
 // samples sequentially, then divides by Wc (C weightAverageSROpt, w=1). Thread
 // np computes <H>. mean has np+1 entries ([np] = <H>), as in opt_means.
 extern "C" __global__ void cg_moments(double* mean, double* variance, double* ho,
-    double* oodiag, const double* O, const double* energy, int np, int batch) {
+    double* oodiag, const double* O, const double* energy, int np, int batch, int lanes) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
   if (p > np) return;
   const double wc = (double)batch;
@@ -84,8 +84,17 @@ extern "C" __global__ void cg_moments(double* mean, double* variance, double* ho
   for (int w = 0; w < batch; ++w) {
     const double x = O[(size_t)w * np + p];
     o = __dadd_rn(o, x);
-    oo = __dadd_rn(oo, __dmul_rn(x, x));
-    eo = __dadd_rn(eo, __dmul_rn(energy[w], x));
+    double norm = __dmul_rn(x, x);
+    double product = __dmul_rn(energy[w], x);
+    if (lanes == 2) {
+      // C vmccal.c stores |O|^2 and Re(e O). opt_energy_c stores
+      // -Im(e) in the second half, so the imaginary term is added.
+      const double y = O[(size_t)(batch + w) * np + p];
+      norm = __dadd_rn(norm, __dmul_rn(y, y));
+      product = __dadd_rn(product, __dmul_rn(energy[batch + w], y));
+    }
+    oo = __dadd_rn(oo, norm);
+    eo = __dadd_rn(eo, product);
   }
   const double m = o / wc;
   mean[p] = m;
@@ -106,7 +115,7 @@ __device__ double cg_block_absmax(const double* p, int start, int end, double* s
   return isnan(p[start]) ? p[start] : v;
 }
 
-// Rescale4SRCG_real (stcopt_cg_impl.c:772-875) on the averaged operands, in
+// Rescale4SRCG (stcopt_cg_impl.c:772-875) on the averaged operands, in
 // place, before the diagonal cut. r = OOdiag - O^2 is `variance`, of all
 // parameters (before OptFlag and the cut). C returns without rescaling when
 // max|r| over the projections is below 1e-10; the static early returns (no
@@ -150,7 +159,7 @@ extern "C" __global__ void cg_rescale(double* mean, double* variance, double* ho
 }
 
 // SROptO_Store *= rescaleO_SlaterRatio on the Slater block of every sample
-// (stcopt_cg_impl.c:856-862); one block per walker.
+// (stcopt_cg_impl.c:856-862); one block per derivative row.
 extern "C" __global__ void cg_rescale_samples(double* O, const double* st, const int* ist,
     int np, int slt_start, int slt_end) {
   if (!ist[7]) return;

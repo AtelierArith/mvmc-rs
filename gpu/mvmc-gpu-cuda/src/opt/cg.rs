@@ -1,12 +1,12 @@
-//! Device-resident SR-CG (`NSRCG != 0`, #670, #694): C `StochasticOptCG_real`
+//! Device-resident SR-CG (`NSRCG != 0`, #670, #694): C `StochasticOptCG`
 //! (`stcopt_cg_impl.c`) on the resident derivative matrix, without host round
 //! trips: plain and DiagScale CG (`useDiagScale`, `NSRCG 2`), the
 //! `NSRCGFallback` rerun and `RescaleSmat`. See `cg.cu` for the kernels and
 //! their C source lines.
 //!
 //! The device decides the C stopping rule. The host enqueues an upper bound of
-//! iterations (`NSROptCGMaxIter`, or the parameter count when it is 0, since
-//! `nSmat <= NPara`); after the stop flag is set, each remaining iteration costs
+//! iterations (`NSROptCGMaxIter`, or the component count when it is 0, since
+//! `nSmat <= lanes * NPara`); after the stop flag is set, each remaining iteration costs
 //! only the launch of kernels that return at once. With `NSRCGFallback` a
 //! second bounded solve of the other variant is enqueued; the device runs it
 //! only after a failed first solve, as C does.
@@ -46,7 +46,7 @@ const BLOCK: u32 = 1024;
 // cg.cu uses the same marker. iteration_limit excludes this value.
 pub(super) const NO_ACTIVE: i32 = i32::MAX;
 
-/// Enqueued iteration bound: C's `max_iter` when given, else `NPara >= nSmat`.
+/// Enqueued iteration bound: C's `max_iter` when given, else the full component count.
 pub(super) fn iteration_limit(max_iter: i64, np: usize) -> Result<usize, String> {
     let limit = if max_iter > 0 {
         usize::try_from(max_iter).map_err(|_| "NSROptCGMaxIter out of range")?
@@ -59,7 +59,7 @@ pub(super) fn iteration_limit(max_iter: i64, np: usize) -> Result<usize, String>
     Ok(limit)
 }
 
-/// Slater block `[start, end)` that `Rescale4SRCG_real` rescales, or `None`
+/// Slater block `[start, end)` that `Rescale4SRCG` rescales, or `None`
 /// where C returns before rescaling for any sample (`NProj <= 0`,
 /// `NProj >= NPara` or `NSlater <= 0`, stcopt_cg_impl.c:787-789). Para is
 /// `Proj | RBM | Slater | OptTrans` (`NProjBF = 0`).
@@ -78,7 +78,7 @@ impl CgBuffers {
     pub fn allocate(
         exec: &RawExec<'_, '_>,
         np: usize,
-        samples: usize,
+        rows: usize,
         steps: usize,
         limit: usize,
         fallback: bool,
@@ -89,7 +89,7 @@ impl CgBuffers {
             active: alloc_i32(np)?,
             st: exec.alloc_f64(8)?,
             ist: alloc_i32(8)?,
-            y: exec.alloc_f64(samples)?,
+            y: exec.alloc_f64(rows)?,
             oodiag: exec.alloc_f64(np)?,
             trace: exec.alloc_f64((limit + 1) * (1 + usize::from(fallback)))?,
             iterations: alloc_i32(steps)?,
@@ -116,8 +116,12 @@ impl State {
                 .expect("CG buffers are allocated for NSRCG != 0");
         let m = &self.model;
         let mp = &m.data.modpara;
-        let np = m.np;
+        // The stacked real and imaginary rows contribute to the operator
+        // product. Its normalization and real means still use W samples.
+        let np = m.sr_dimension();
+        let lanes = m.lanes();
         let w = self.samples;
+        let rows = lanes * w;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let vec = exec.ptr(&cg.vec)?;
         let at = |k: usize| Arg::P(at8(vec, k * np));
@@ -127,7 +131,7 @@ impl State {
         let factor = Arg::D(1.0 + mp.dsr_opt_sta_del);
         let diag = mp.use_diag_scale;
         // SAFETY: every buffer was allocated with the extents used below (np,
-        // np+1 for mean, 6*np for vec, samples*np for derivatives, (limit+1) per solve for
+        // np+1 for mean, 6*np for vec, rows*np for derivatives, (limit+1) per solve for
         // trace, steps for iterations, fallback and history).
         unsafe {
             exec.launch(
@@ -144,14 +148,16 @@ impl State {
                     p(&b.local_energy)?,
                     i(np),
                     i(w),
+                    i(lanes),
                 ],
             )?;
-            // stcopt_cg.c:58-61: Rescale4SRCG_real before StochasticOptCG_real.
+            // stcopt_cg.c:58-61: Rescale4SRCG before StochasticOptCG.
             if let Some((start, end)) = mp
                 .rescale_smat
-                .then(|| rescale_block(m.nproj, m.nrbm, m.nopt, np))
+                .then(|| rescale_block(m.nproj, m.nrbm, m.nopt, m.np))
                 .flatten()
             {
+                let (start, end) = (lanes * start, lanes * end);
                 exec.launch(
                     module.function("cg_rescale")?,
                     (1, 1, 1),
@@ -165,7 +171,7 @@ impl State {
                         p(&b.parameters)?,
                         p(&cg.st)?,
                         p(&cg.ist)?,
-                        i(m.nproj),
+                        i(lanes * m.nproj),
                         i(start),
                         i(end),
                         p(&self.resident.error)?,
@@ -173,7 +179,7 @@ impl State {
                 )?;
                 exec.launch(
                     module.function("cg_rescale_samples")?,
-                    (w as u32, 1, 1),
+                    (rows as u32, 1, 1),
                     256,
                     0,
                     &[
@@ -218,7 +224,7 @@ impl State {
             let product = |v: Arg, out: Arg| -> tenferro_tensor::Result<()> {
                 exec.launch(
                     module.function("cg_ty")?,
-                    ((w + 1) as u32, 1, 1),
+                    ((rows + 1) as u32, 1, 1),
                     256,
                     0,
                     &[
@@ -230,7 +236,7 @@ impl State {
                         p(&cg.active)?,
                         at(5),
                         i(np),
-                        i(w),
+                        i(rows),
                     ],
                 )?;
                 exec.launch(
@@ -249,7 +255,7 @@ impl State {
                         at(5),
                         at(4),
                         i(np),
-                        i(w),
+                        i(rows),
                         Arg::D(mp.dsr_opt_sta_del),
                     ],
                 )

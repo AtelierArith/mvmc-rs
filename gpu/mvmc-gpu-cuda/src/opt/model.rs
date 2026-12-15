@@ -274,18 +274,11 @@ impl Model {
                     .into(),
             );
         }
-        // C stcopt_cg.c selects the real solver by AllComplexFlag, including
-        // general orbitals. FSZ changes the derivative assembly upstream of CG.
-        if !physcal
-            && m.nsrcg != 0
-            && (data.backflow.is_some() || mvmc_core::get_all_complex_flag(&data)?)
-        {
-            return Err("resident GPU complex Opt requires direct SR (NSRCG=0)".into());
+        // Both orbital families use the stacked SR derivatives for complex
+        // parameters. BackFlow has a separate parameter layout and weights.
+        if !physcal && m.nsrcg != 0 && data.backflow.is_some() {
+            return Err("resident GPU BackFlow Opt requires direct SR (NSRCG=0)".into());
         }
-        // The resident CG ports the C 1.4.0 real SR-CG: plain and DiagScale CG
-        // (NSRCG 2 or useDiagScale), NSRCGFallback, RescaleSmat and the
-        // NSRCGAbortOnFail policy (#670, #694). Complex and BackFlow Opt use direct
-        // SR only (rejected above), so these options never meet those modes.
         let seed = mvmc_core::resolve_rnd_seed(m.rnd_seed, config.seed, 0, &SingleProcessReducer)?;
         data.modpara.rnd_seed = seed;
         let seed32 =
