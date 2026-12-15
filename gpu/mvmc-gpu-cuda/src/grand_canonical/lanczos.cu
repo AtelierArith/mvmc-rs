@@ -119,11 +119,12 @@ struct GcKrylovSum {
 // Compute the QP sum from ordered occupied planes. Reversing both axes
 // restores the (-1)^(n/2) sign of Pf(-S) and pivots from the final column.
 __device__ __noinline__ void gc_base_value(const double* model, int nq, int ns, GcMask key,
-    bool forbidden, double projection, KrylovValue* table, double* errors) {
+    bool forbidden, double projection, KrylovValue* table, double* errors, rcx* scratch = nullptr) {
   const int tid = threadIdx.x, width = 2*ns;
   int sites[gc_side], n = 0;
   for (int i = 0; i < width; ++i) if (key & (1ULL << i)) sites[n++] = i;
-  __shared__ rcx A[gc_side*gc_side], tau[gc_side], u[gc_side];
+  __shared__ rcx local[gc_shared*gc_shared], tau[gc_side], u[gc_side];
+  rcx* A = n > gc_shared ? scratch : local;
   GcKrylovSum total;
   if (!forbidden) {
     for (int q = 0; q < nq; ++q) {
@@ -171,10 +172,11 @@ struct GcColumn {
 struct GcEvaluator {
   const double* model;
   int ns, nq;
+  rcx* scratch;
 
   __device__ GcColumn base(const GcRow& row) const {
     GcColumn v = {};
-    gc_base_value(model,nq,ns,row.source,row.forbidden,row.projection,v.x,v.error);
+    gc_base_value(model,nq,ns,row.source,row.forbidden,row.projection,v.x,v.error,scratch);
     return v;
   }
 
@@ -267,7 +269,7 @@ __device__ void gc_pl_trace(GcWord* trace, int i, GcMask key, const StabilizedRn
 extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table,
     int ns, int count, int warm, int interval, int width, GcWord seed, double* series,
     double* output, rcx* blocks, GcWord* trace, int nq) {
-  GcEvaluator evaluator{model,ns,nq};
+  GcEvaluator evaluator{model,ns,nq,reinterpret_cast<rcx*>(series + count)};
   const int tid = threadIdx.x;
   GcKrylovSector sector{int(model[0]), model[1] != 0., ns};
   int* saved = reinterpret_cast<int*>(series);
@@ -277,7 +279,8 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
   __shared__ double guides[256];
   const bool cached = !nq && states <= blockDim.x;
   if (cached && tid < states) guides[tid] = krylov_guide(table + 3*tid, 2, nullptr);
-  long long key = -1;
+  GcMask key = 0;
+  bool initialized = false;
   GcColumn current = {};
   bool bad = false;
   for (int k = tid; k < 3*states; k += blockDim.x) {
@@ -292,7 +295,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
   if (!tid || nq) {
     StabilizedRng bootstrap(seed,0,0x504c424f4f545354ULL);
 
-    for (int s = 0; key < 0 && s < model[2]; ++s) {
+    for (int s = 0; !initialized && s < model[2]; ++s) {
       const int n = model[3+s];
       for (int trial = 0; trial < 100; ++trial) {
         GcMask k = sector.start(n, bootstrap);
@@ -300,11 +303,12 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
         if (sector.spin <= 0 || !rc_zero(current.x[0].phase)) {
           if (!tid) output[3] = n;
           key = k;
+          initialized = true;
           break;
         }
       }
     }
-    if (key >= 0) {
+    if (initialized) {
       KrylovPilot pilot[3] = {};
       double guide = cached ? guides[key] : krylov_guide(current.x, 2, nullptr);
       const int skip = min(256,warm), length = min(256,count);
@@ -318,7 +322,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
       if (!tid) for (int k = 0; k < 3; ++k) output[k] = pilot[k].scale(length);
     }
   }
-  if (__syncthreads_or(!tid && key < 0)) {
+  if (__syncthreads_or(!tid && !initialized)) {
     for (int j = tid; j < 12*(count/width); j += blockDim.x) blocks[j] = rc(log(0.),0.);
     return;
   }
@@ -388,12 +392,13 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
   __shared__ double covariance[256], mean;
   __shared__ int done;
   if (!tid || nq) {
-    GcEvaluator evaluator{model,ns,nq};
+    GcEvaluator evaluator{model,ns,nq,reinterpret_cast<rcx*>(series + count)};
     StabilizedRng rng(seed,0,0x504c46494e414c31ULL);
     // Checkpoint stays on device. A resume consumes the host decision for
     // the interrupted step, including its save, without drawing again.
     double* saved = output + numbers + 16*3;
-    long long key = -1;
+    GcMask key = 0;
+    bool initialized = false;
     int first = 0;
     double current_log = 0.;
     rcx current_energy = rc(0.,0.);
@@ -402,7 +407,8 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
       rng.state = __double_as_longlong(saved[1]);
       rng.draws = __double_as_longlong(saved[2]);
       if (!tid) mean = saved[3];
-      key = (long long)output[resume == 2 ? 34 : 33];
+      key = __double_as_longlong(output[resume == 2 ? 34 : 33]);
+      initialized = true;
       current_log = resume == 2 ? refined_log : saved[4];
       current_energy = resume == 2 ? rc(refined_re,refined_im) : rc(saved[5],saved[6]);
       if (nq) __syncwarp();
@@ -414,6 +420,7 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
         const KrylovValue trial = v.x[0];
         if (!v.error[0] && isfinite(trial.log_abs) && rc_finite(trial.phase)) {
           key = k;
+          initialized = true;
           current_log = trial.log_abs;
           current_energy = trial.phase;
           break;
@@ -421,8 +428,8 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
       }
       if (!tid) mean = 0.;
     }
-    if (!tid) output[36] = key < 0 ? -1. : 0.;
-    for (int step = first; key >= 0 && step < warm + count*interval; ++step) {
+    if (!tid) output[36] = !initialized ? -1. : 0.;
+    for (int step = first; initialized && step < warm + count*interval; ++step) {
       if (!resume || step != first) {
         GcMask next = sector.propose(key,rng);
         double draw = rng.uniform();
@@ -438,8 +445,9 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
           saved[5] = current_energy.re;
           saved[6] = current_energy.im;
           for (int i = 0; i < 3; ++i) saved[7+i] = output[33+i];
-          output[33] = key;
-          output[34] = next;
+          // These are raw words, including masks with all exponent bits set.
+          output[33] = __longlong_as_double(key);
+          output[34] = __longlong_as_double(next);
           output[35] = draw;
           output[36] = -2.;
           break;

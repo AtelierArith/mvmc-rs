@@ -71,10 +71,9 @@ pub(super) fn pack(
         model.extend([mask as f64, z.re, z.im]);
     }
     for ((to, from), z) in ordered {
-        // Occupied labels strictly between i and j are the uncancelled
-        // crossings from deleting j and inserting i in the reduced list.
-        let between = to.max(from) - 2 * to.min(from);
-        model.extend([from as f64, (to | from) as f64, between as f64, z.re, z.im]);
+        // A single endpoint is an exact power of two even at bit 63.
+        // Form the combined flip and crossing masks on the device.
+        model.extend([from as f64, to as f64, z.re, z.im]);
     }
     crate::stabilized::potential::pack(data, model)
 }

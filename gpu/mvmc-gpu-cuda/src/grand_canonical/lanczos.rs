@@ -11,10 +11,12 @@ use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer};
 use tenferro_gpu::cuda::CudaEngine;
 
 macro_rules! gc_source {
-    ($sites:literal) => {
+    ($sites:literal, $shared:literal) => {
         concat!(
             "constexpr int gc_side = 2 * ",
             $sites,
+            "; constexpr int gc_shared = 2 * ",
+            $shared,
             ";\n",
             include_str!("../pfaffian_panel.cuh"),
             "\n",
@@ -39,11 +41,11 @@ const KERNELS: &[&str] = &[
     "gc_pl_final",
     "gc_pl_fit",
 ];
-const MAX_SITES: usize = 24;
+const MAX_SITES: usize = 32;
 const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for 2-24 site stabilized GC bins, general or antiparallel.
+/// Input for 2-32 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     streamed: bool,
@@ -117,7 +119,7 @@ impl GcLanczos {
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a first-step PhysCal input with 2-24 sites, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a first-step PhysCal input with 2-32 sites, NSplitSize=1 and a fixed seed".into());
         }
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
@@ -280,7 +282,7 @@ impl GcLanczos {
             state,
             fit,
             [request[0], request[1]],
-            [request[33] as u64, request[34] as u64],
+            [request[33].to_bits(), request[34].to_bits()],
             request[35],
         )
     }
@@ -307,10 +309,13 @@ impl GcLanczos {
         } else {
             1usize << (2 * self.sites)
         };
-        let source = if self.sites <= 16 {
-            gc_source!(16)
-        } else {
-            gc_source!(24)
+        // A GC chain can reach full occupation, independent of the initial
+        // sector. Reuse one device matrix after the sample series for
+        // endpoints beyond the static shared-memory limit.
+        let (source, scratch) = match self.sites {
+            2..=16 => (gc_source!(16, 16), 0),
+            17..=24 => (gc_source!(24, 24), 0),
+            _ => (gc_source!(32, 24), 2 * (2 * self.sites).pow(2)),
         };
         let threads = if self.streamed { 32 } else { 256 };
         let streamed_planes = Arg::I(if self.streamed { self.planes } else { 0 });
@@ -329,7 +334,7 @@ impl GcLanczos {
                 let model = upload(exec, &self.model)?;
                 let table = exec.alloc_f64(9 * states)?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
-                let series = exec.alloc_f64(self.samples)?;
+                let series = exec.alloc_f64(self.samples + scratch)?;
                 let output = exec.alloc_f64(output_len + CHECKPOINT)?;
                 let debug = trace
                     .is_some()
@@ -474,8 +479,8 @@ impl GcLanczos {
                 if let Some(dst) = trace.as_deref_mut() {
                     // SplitMix uses the high 53 bits of the draw.
                     dst.requests.push((
-                        result[33] as u64,
-                        result[34] as u64,
+                        result[33].to_bits(),
+                        result[34].to_bits(),
                         (result[35] * ((1u64 << 53) as f64)) as u64,
                         decision.is_some(),
                     ));
