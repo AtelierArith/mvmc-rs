@@ -221,3 +221,24 @@ fn stabilized_first_step_applies_the_canonical_update_contract_only_to_the_estim
         }
     }
 }
+
+#[test]
+fn stabilized_first_step_requires_zero_reweight() {
+    for path in [0, 2] {
+        let mut data = second_step(path);
+        data.modpara.lanczos_step = 1;
+        for reweight in [0, 1, 2, -1] {
+            data.modpara.reweight = reweight;
+            data.modpara.lanczos_estimator_mode = 1;
+            let result = validate_phys_cal(&data);
+            if reweight == 0 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("reweight"));
+            }
+            // Ordinary first-step PhysCal only treats the value 1 as enabled.
+            data.modpara.lanczos_estimator_mode = 0;
+            assert_eq!(validate_phys_cal(&data).is_ok(), reweight != 1);
+        }
+    }
+}

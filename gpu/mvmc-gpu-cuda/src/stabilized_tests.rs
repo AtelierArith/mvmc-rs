@@ -1324,3 +1324,16 @@ extern "C" __global__ void schedule_test(unsigned long long warm, unsigned long 
     .unwrap();
     assert_eq!(result, [warm - 1, 1, 1, interval, 1, 1, interval, 1]);
 }
+
+#[test]
+fn stabilized_requires_zero_reweight_before_cuda_setup() {
+    let mut data = half_filled_input("namelist.def");
+    data.modpara.reweight = 0;
+    CanonicalLanczos::prepare(data.clone()).unwrap();
+    for reweight in [1, 2, -1] {
+        data.modpara.reweight = reweight;
+        assert!(
+            matches!(CanonicalLanczos::prepare(data.clone()), Err(e) if e.contains("reweight"))
+        );
+    }
+}
