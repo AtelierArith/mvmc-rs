@@ -97,7 +97,7 @@ struct CanonicalIndex {
 // One block per canonical chain. The first kernel writes block
 // sums for the shared CPU tenferro fit.
 extern "C" __global__ void measure_stabilized(
-    int d, int count, int warm, int interval, int width, double* series, int ns, int ne, int spin,
+    int d, int count, unsigned long long warm, unsigned long long interval, int width, double* series, int ns, int ne, int spin,
     int stride, const double* rank,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
     double* scales, rcx* blocks, const double* rows,
@@ -147,17 +147,17 @@ extern "C" __global__ void measure_stabilized(
     guide[key] = krylov_guide(table + 4*key, rows ? 1 : d, scales, rows != nullptr);
   __syncthreads();
   if (tid == 0) {
-    for (int step = 0; step < warm + count * interval; ++step) {
+    for (StabilizedSchedule step(warm, interval); step.sample < count; step.advance()) {
       double u = sector.propose(chain, occ, trial);
       sector.commit(occ, trial, u, guide[index.row(occ)], guide[index.row(trial)]);
-      if (step >= warm && (step + 1 - warm) % interval == 0) {
+      if (step.measure()) {
         const int key = index.row(occ);
         if (trace) {
           *trace++ = canonical_mask(occ, ns);
           *trace++ = chain.state;
           *trace++ = chain.draws;
         }
-        samples[(step - warm) / interval] = key;
+        samples[step.sample] = key;
         // Independent order one needs two zero log scales. The fourth
         // slot holds the count of H terms streamed over the two columns.
         if (rows) scales[3] += 2 * (rows[key+1] - rows[key]);
@@ -171,7 +171,7 @@ extern "C" __global__ void measure_stabilized(
 // The only new input is the fitted d-component eigenvector. Pilot scales
 // and all endpoint amplitudes remain resident between the two kernels.
 extern "C" __global__ void final_stabilized(
-    int d, int count, int warm, int interval, int width, double* series, int ns, int ne, int spin,
+    int d, int count, unsigned long long warm, unsigned long long interval, int width, double* series, int ns, int ne, int spin,
     int stride, const double* rank,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
     double* result, const rcx* coeff, int independent) {
@@ -205,17 +205,17 @@ extern "C" __global__ void final_stabilized(
     }
     mean = isfinite(density[index.row(occ)]) ? 0.0 : log(0.0);
     rcx block = rc(0, 0);
-    for (int step = 0; step < warm + count * interval; ++step) {
+    for (StabilizedSchedule step(warm, interval); step.sample < count; step.advance()) {
       double u = sector.propose(rng, occ, trial);
       sector.commit(occ, trial, u, density[index.row(occ)], density[index.row(trial)]);
-      if (step >= warm && (step + 1 - warm) % interval == 0) {
+      if (step.measure()) {
         const int key = index.row(occ);
         if (trace) {
           *trace++ = canonical_mask(occ, ns);
           *trace++ = rng.state;
           *trace++ = rng.draws;
         }
-        const int sample = (step - warm) / interval;
+        const int sample = step.sample;
         series[sample] = local[key].re;
         mean += series[sample];
         canonical_energy(count, width, sample, local[key], block, result);

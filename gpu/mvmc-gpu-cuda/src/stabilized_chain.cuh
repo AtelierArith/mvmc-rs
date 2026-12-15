@@ -82,3 +82,23 @@ __device__ int mask4(const int* occ) {
   for (int k=0; k<8; ++k) word |= occ[k] << k;
   return word;
 }
+
+// vmcmain.c checks the warm-up and one sweep as separate size_t values.
+// The total number of proposals across all samples need not fit in a word.
+struct StabilizedSchedule {
+  using Word = unsigned long long;
+  Word remaining, interval;
+  int sample; // -1 during warm-up
+
+  __device__ StabilizedSchedule(Word warm, Word sweep)
+      : remaining(warm ? warm : sweep), interval(sweep), sample(warm ? -1 : 0) {}
+
+  __device__ bool measure() const { return sample >= 0 && remaining == 1; }
+
+  __device__ void advance() {
+    if (--remaining == 0) {
+      ++sample;
+      remaining = interval;
+    }
+  }
+};

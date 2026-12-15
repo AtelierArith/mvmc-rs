@@ -1257,3 +1257,70 @@ fn stabilized_rejects_noncanonical_update_paths_before_cuda_setup() {
         assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("NExUpdatePath")));
     }
 }
+
+#[test]
+fn stabilized_canonical_wide_schedule_accepts_long_intervals() {
+    let mut data = load(&cases()[0]);
+    data.modpara.nvmc_interval = i64::from(i32::MAX);
+    data.modpara.nvmc_warmup = 1 << 24;
+    let p = &data.modpara;
+    let (warm, interval) = super::stabilized::proposal_schedule(p).unwrap();
+    assert_eq!(interval, p.nsite as u64 * i32::MAX as u64);
+    assert_eq!(warm, interval << 24);
+    CanonicalLanczos::prepare(data.clone()).unwrap();
+    data.modpara.nsite = 512;
+    data.modpara.nvmc_warmup = i64::from(i32::MAX);
+    assert!(super::stabilized::proposal_schedule(&data.modpara).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_wide_schedule_transitions_on_device() {
+    let source = concat!(
+        include_str!("stabilized_chain.cuh"),
+        r#"
+extern "C" __global__ void schedule_test(unsigned long long warm, unsigned long long interval,
+                                        unsigned long long* out) {
+  StabilizedSchedule s(warm, interval);
+  s.advance();
+  out[0] = s.remaining;
+  out[1] = s.sample == -1 && !s.measure();
+  s.remaining = 1;
+  out[2] = !s.measure();
+  s.advance();
+  out[3] = s.remaining;
+  out[4] = s.sample == 0 && !s.measure();
+  s.remaining = 1;
+  out[5] = s.measure();
+  s.advance();
+  out[6] = s.remaining;
+  out[7] = s.sample;
+}
+"#
+    );
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let warm = 4 * (i32::MAX as u64).pow(2);
+    let interval = 4 * i32::MAX as u64;
+    let mut result = [0u64; 8];
+    with_raw_exec(&mut engine, "stabilized.schedule", |exec| {
+        let output = exec.alloc_bytes(8 * 8)?;
+        let module = super::load_module(exec, source, &["schedule_test"])?;
+        // SAFETY: one lane writes the eight allocated words.
+        unsafe {
+            exec.launch(
+                module.function("schedule_test")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[
+                    Arg::L(warm as i64),
+                    Arg::L(interval as i64),
+                    Arg::P(exec.ptr(&output)?),
+                ],
+            )?;
+            exec.download(&mut result, exec.ptr(&output)?)
+        }
+    })
+    .unwrap();
+    assert_eq!(result, [warm - 1, 1, 1, interval, 1, 1, interval, 1]);
+}

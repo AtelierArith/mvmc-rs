@@ -53,7 +53,7 @@ const KERNELS: &[&str] = &[
     "gc_pl_reduce_final",
 ];
 const TABLE_SITES: usize = 10;
-const CHECKPOINT: usize = 10;
+const CHECKPOINT: usize = 11;
 
 /// Input for 1-512 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
@@ -66,8 +66,8 @@ pub struct GcLanczos {
     chains: usize,
     samples: usize,
     blocks: usize,
-    warm: i32,
-    interval: i32,
+    warm: u64,
+    interval: u64,
     bins: crate::stabilized::Bins,
 }
 
@@ -169,20 +169,7 @@ impl GcLanczos {
         if total > i32::MAX as usize {
             return Err("GC NVMCSample × chains exceeds the CUDA index range".into());
         }
-        let interval = p
-            .nvmc_interval
-            .checked_mul(p.nsite)
-            .and_then(|n| i32::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .ok_or("invalid GC interval")?;
-        let warm = i32::try_from(p.nvmc_warmup)
-            .ok()
-            .filter(|&n| n >= 0)
-            .and_then(|n| n.checked_mul(interval))
-            .ok_or("invalid GC warmup")?;
-        if samples > ((i32::MAX - warm) / interval) as usize {
-            return Err("GC schedule exceeds device index range".into());
-        }
+        let (warm, interval) = crate::stabilized::proposal_schedule(p)?;
         let bins = crate::stabilized::Bins::new(&data)?;
         let general = data.i_flg_orbital_general != 0;
         let plane_width = 2 * (orbitals * orbitals + 1);
@@ -411,8 +398,8 @@ impl GcLanczos {
         let schedule = [
             Arg::I(self.sites as i32),
             Arg::I(self.samples as i32),
-            Arg::I(self.warm),
-            Arg::I(self.interval),
+            Arg::L(self.warm as i64),
+            Arg::L(self.interval as i64),
             Arg::I((total / self.blocks) as i32),
             Arg::L(seed as i64),
         ];
