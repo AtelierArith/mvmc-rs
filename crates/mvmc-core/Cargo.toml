@@ -22,7 +22,7 @@ mvmc-expert-parsers = { workspace = true }
 tenferro-tensor = { workspace = true }
 tenferro-cpu = { workspace = true }
 tenferro-linalg = { workspace = true }
-tenferro-runtime = { version = "0.13.0", default-features = false }
+tenferro-runtime = { version = "0.14.0", default-features = false }
 num-complex = { workspace = true }
 num-rational = { version = "0.4", optional = true }
 num-traits = { version = "0.2", optional = true }
