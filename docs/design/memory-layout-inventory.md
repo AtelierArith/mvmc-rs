@@ -66,6 +66,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 | `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
 | `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |
 | `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `pfaffian_batched.cu` | resident matrices and Pfaffian planes | column-major `A(r,c) = A[r + c*n]` |
+| `gpu/mvmc-gpu-cuda/src/stabilized.rs`, `stabilized_pfaffian.cuh` | Canonical and GC stabilized Slater batches (#1103) | Complex column-major `[2L, 2L, NQP]` followed by `NQP` complex weights. The host packs directly from the CPU tables. Both CUDA drivers read `row + 2L * (column + 2L * qp)` in compact and streamed runs. |
 | `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | cuBLAS GEMM operands | column-major; `push_transposed` builds column-major operands from row-major inputs |
 
 ## 4. Documented exceptions (stay as they are)

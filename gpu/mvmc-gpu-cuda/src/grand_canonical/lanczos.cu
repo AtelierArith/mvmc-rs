@@ -150,17 +150,17 @@ __device__ __noinline__ void gc_base_value(const double* model, int nq, int ns, 
   __shared__ rcx local[gc_shared*gc_shared];
   rcx* A = n > gc_shared ? scratch : local;
   GcKrylovSum total;
+  const StabilizedPlanes batch = {reinterpret_cast<const rcx*>(model + ns + 4), width, nq};
   if (!forbidden) {
     for (int q = 0; q < nq; ++q) {
-      const rcx* plane = reinterpret_cast<const rcx*>(model + (ns+4)) + (width*width+1)*q;
       for (int i = tid; i < n*n; i += blockDim.x) {
         int row = sites[n-1-i%n], col = sites[n-1-i/n];
-        A[i] = rc_neg(plane[width*row+col]);
+        A[i] = rc_neg(batch.element(q, row, col));
       }
       __syncthreads();
       double scale;
       rcx pf = stabilized_pfaffian<gc_side>(A, n, &scale);
-      if (!tid) total.add({pf, rc_zero(pf) ? log(0.) : scale}, log(0.), plane[width*width], 0.);
+      if (!tid) total.add({pf, rc_zero(pf) ? log(0.) : scale}, log(0.), batch.weight(q), 0.);
     }
   }
   if (!tid) total.store(table, errors, 0, projection);
