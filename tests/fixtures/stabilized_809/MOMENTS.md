@@ -208,7 +208,7 @@ The canonical driver uses fixed-population masks and sparse signed
 operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,576 pairs. Larger mobile sectors use the streamed evaluator below.
 Pure spin systems use one mask per configuration (up to 12,870 masks).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
-electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
+electrons or pure local spins and positive NDataQtySmp are required. Mixed
 local spins, PairHop, backflow, RBM and weighted proposals are
 excluded. Signed OptTrans sectors are supported (#1041). The pure-spin
 second step requires exactly one full projection plane. The compact table reuses the core diagonal and projection counters at setup.

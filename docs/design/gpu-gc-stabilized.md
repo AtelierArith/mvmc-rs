@@ -3,8 +3,9 @@
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
 covers the broader stabilized estimator. This driver handles 2–512 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
-NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
-positive NDataQtySmp and positive NSplitSize. The CPU GC validator checks the
+NLanczosStep 1 and NLanczosEstimatorMode 1. It requires
+positive NDataQtySmp and positive NSplitSize. The [base seed](gpu-resident-physcal.md#stabilized-seeds-1081)
+is shared across indexed bins. The CPU GC validator checks the
 operator restrictions, including spin-conserving Hermitian Trans,
 diagonal interactions and energy-only measurements. General complex
 orbitals and antiparallel orbitals with or without spin projection

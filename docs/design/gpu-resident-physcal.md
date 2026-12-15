@@ -177,7 +177,7 @@ formatter. It processes bins in order starting at `NDataIdxStart`.
 Green windows are unavailable.
 
 The driver accepts balanced normal orbitals on 2–512 sites for mobile
-electrons or pure spins with a fixed seed. Each bin uses one chain
+electrons or pure spins. Each bin uses one chain
 by default. The `--chains N` option combines N chains in a single fit.
 Alternatively, `--mpi-ranks R` computes the number of chains from the
 [C group layout](../../tests/fixtures/stabilized_809/multichain/README.md)
@@ -196,3 +196,18 @@ Orders one and two use the physical Hamiltonian. An independent operator
 requires order one. The chains use C's
 domain-separated generators. See [tested inputs, sampling controls and
 timings](../../tests/fixtures/stabilized_809/MOMENTS.md) for details.
+
+### Stabilized seeds (#1081)
+
+For both stabilized ensembles, `--seed N` overrides `RndSeed`. CUDA accepts
+unsigned 32-bit values including zero. Without an override, a negative
+file value selects the current Unix time in seconds once during setup
+(C 1.5.0 readdef.c, line 3913). The CPU and CUDA CLIs print the chosen
+base in `remark: Seed = N`. Reuse that value with `--seed N` to replay
+the run. The resident library exposes it through `base_seed()`.
+
+Each output index and operator mode derives its own seed from that
+base. The SplitMix64 streams mix in the chain index and stage separately.
+The CPU MPI root broadcasts the clock value before adding the group
+offset for SFMT initialization. Only the shared base enters the stabilized
+sampler, so the group index contributes exactly once.

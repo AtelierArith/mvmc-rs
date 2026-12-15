@@ -1203,8 +1203,17 @@ fn run_physcal<const TIMED: bool>(
     timer.diagnostics = flags;
     input.start_timer(&mut timer);
     timer.start(13);
+    let p = &input.data().modpara;
+    let show_seed = p.lanczos_mode == 1
+        && p.lanczos_estimator_mode == 1
+        && seed.is_none()
+        && p.rnd_seed < 0
+        && reducer.is_output_root();
     let preparation = input.prepare_phys_cal(fixed_params, seed, reducer);
     let mut preparation = agree_preflight(preparation, job, "MultiDef parameter preparation")?;
+    if show_seed {
+        println!("  remark: Seed = {}", preparation.data.modpara.rnd_seed);
+    }
     preparation.binary_output = binary_output;
     timer.stop(13);
     timer.stop(1);

@@ -803,3 +803,21 @@ fn stabilized_gc_multichain_multiword_matches_c_mpi() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     check_mpi(&mut engine, &input, "general65");
 }
+
+#[test]
+fn stabilized_gc_clock_seed_is_replayable_for_every_bin() {
+    let mut data = mpi_data("ap", "namelist_pl.def", 32);
+    data.modpara.rnd_seed = -1;
+    data.modpara.n_data_qty_smp = 3;
+    let model = GcLanczos::prepare_chains(data.clone(), TABLE_SITES, 2).unwrap();
+    let seed = model.base_seed();
+    data.modpara.rnd_seed = i64::from(seed);
+    let fixed = GcLanczos::prepare_chains(data, TABLE_SITES, 2).unwrap();
+    for idx in 1..=3 {
+        assert_eq!(model.bins.seed(idx), fixed.bins.seed(idx));
+        assert_eq!(
+            model.bins.seed(idx),
+            mvmc_core::lanczos::stabilized_seed(i64::from(seed), idx, false)
+        );
+    }
+}

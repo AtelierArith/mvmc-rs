@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
@@ -35,6 +35,8 @@ For stabilized Lanczos in either ensemble, --chains N runs N independent chains 
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
+For stabilized inputs, --seed U32 overrides RndSeed before preparation. Without an
+override, a negative RndSeed selects a time-based seed and prints it for reuse.
 Stabilized inputs exclude --walkers, --green-windows and --gc-c-replay.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
@@ -47,11 +49,23 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let mut walkers = None;
     let mut chains = None;
     let mut mpi_ranks = None;
+    let mut seed = None;
     let mut replay = false;
     let mut window_greens = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
+            Some("--seed") => {
+                if seed.is_some() {
+                    return Err("--seed may only be specified once".into());
+                }
+                seed = Some(
+                    iter.next()
+                        .and_then(|v| v.to_str())
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or("--seed requires an unsigned 32-bit integer")?,
+                );
+            }
             Some("--green-windows") => window_greens = true,
             Some("--gc-c-replay") => replay = true,
             Some(flag @ ("--walkers" | "--chains" | "--mpi-ranks")) => {
@@ -85,8 +99,15 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return Err(format!("output already exists: {}", paths[2].display()));
     }
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
+    let input = match seed {
+        Some(value) => input.with_seed(value),
+        None => input,
+    };
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
+    if !stabilized && seed.is_some() {
+        return Err("--seed requires stabilized Lanczos PhysCal".into());
+    }
     if !stabilized && (chains.is_some() || mpi_ranks.is_some()) {
         let flag = if chains.is_some() {
             "--chains"
@@ -154,7 +175,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             }
             Ok(())
         };
-        let open = || {
+        let announce_seed = controls.rnd_seed < 0;
+        let open = |base_seed: u32| {
+            if announce_seed {
+                println!("  remark: Seed = {base_seed}");
+            }
             let devices = cuda_devices().map_err(|e| e.to_string())?;
             let id = devices.first().ok_or("no visible CUDA devices")?.id();
             CudaEngine::open(id).map_err(|e| e.to_string())
@@ -163,14 +188,16 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input_with_chains(
                 input, &paths[1], count,
             )?;
-            return model.run_bins(&mut open()?, |idx, r| {
+            return model.run_bins(&mut open(model.base_seed())?, |idx, r| {
                 write(idx, r.format_report(), Some(r.number_report))
             });
         }
         let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input_with_chains(
             input, &paths[1], count,
         )?;
-        return model.run_bins(&mut open()?, |idx, r| write(idx, r.format_report(), None));
+        return model.run_bins(&mut open(model.base_seed())?, |idx, r| {
+            write(idx, r.format_report(), None)
+        });
     }
     let head = if controls.c_data_file_head.is_empty() {
         "zvo".to_owned()
@@ -820,6 +847,20 @@ mod tests {
     }
 
     #[test]
+    fn stabilized_cli_rejects_invalid_seed_before_cuda() {
+        for value in [None, Some("-1"), Some("1.5"), Some("4294967296")] {
+            let mut args = vec!["--seed".into()];
+            args.extend(value.map(OsString::from));
+            assert_eq!(
+                run(&args).unwrap_err(),
+                "--seed requires an unsigned 32-bit integer"
+            );
+        }
+        let args = ["--seed", "0", "--seed", "1"].map(OsString::from);
+        assert_eq!(run(&args).unwrap_err(), "--seed may only be specified once");
+    }
+
+    #[test]
     fn stabilized_cli_rejects_invalid_chains_before_cuda() {
         for flag in ["--chains", "--mpi-ranks"] {
             for value in [None, Some("0"), Some("-1"), Some("2.5")] {
@@ -845,6 +886,9 @@ mod tests {
             assert!(!out.exists());
         };
         for name in ["lanczos2_809/real/namelist.def", "gc_811/ap/namelist.def"] {
+            for seed in ["0", "4294967295"] {
+                reject(name, &["--seed", seed], "--seed requires stabilized");
+            }
             reject(name, &["--chains", "1"], "--chains requires stabilized");
             reject(
                 name,
@@ -856,7 +900,7 @@ mod tests {
             "stabilized_809/mobile24/namelist.def",
             "gc_811/ap/namelist_pl.def",
         ] {
-            for flag in ["--chains", "--mpi-ranks"] {
+            for flag in ["--chains", "--mpi-ranks", "--seed"] {
                 reject(name, &[flag, "2", flag, "2"], "only be specified once");
                 reject(name, &[flag, "2", "--walkers", "1"], "--walkers");
                 reject(name, &[flag, "2", "--green-windows"], "Green windows");
@@ -891,6 +935,51 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_cli_seed_overrides_negative_file_seed_in_both_ensembles() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for (case, suffix, seed, reference) in [
+            ("stabilized_809/mobile24", "", "1", "order1.dat"),
+            (
+                "gc_811/ap",
+                "_pl",
+                "91807",
+                "expected_pl/zvo_pl_out_001.dat",
+            ),
+        ] {
+            let source = fixtures.join(case);
+            let dir = std::env::temp_dir().join(format!("gpu-seed{suffix}-{}", std::process::id()));
+            copy_fixture_files(&source, &dir);
+            let params = dir.join(format!("modpara{suffix}.def"));
+            let controls = fs::read_to_string(&params).unwrap();
+            let original = format!("RndSeed        {seed}");
+            assert!(controls.contains(&original));
+            fs::write(params, controls.replace(&original, "RndSeed -1")).unwrap();
+            let out = dir.join("out");
+            run(&[
+                dir.join(format!("namelist{suffix}.def")).into(),
+                dir.join("initial.def").into(),
+                out.clone().into(),
+                "--seed".into(),
+                seed.into(),
+            ])
+            .unwrap();
+            check_stabilized_file(
+                &fs::read_to_string(out.join("zvo_pl_out_001.dat")).unwrap(),
+                &fs::read_to_string(source.join(reference)).unwrap(),
+            );
+            if case == "gc_811/ap" {
+                check_stabilized_file(
+                    &fs::read_to_string(out.join("zvo_gc_pl_number_001.dat")).unwrap(),
+                    &fs::read_to_string(source.join("expected_pl/zvo_gc_pl_number_001.dat"))
+                        .unwrap(),
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     // Three virtual ranks form two groups when the last group has only one rank.

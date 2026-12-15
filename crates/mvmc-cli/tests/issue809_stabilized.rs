@@ -14,14 +14,17 @@ impl Drop for Work {
     }
 }
 
-fn run(case: &str, step: usize, independent: Option<&str>) {
+fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64>) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let base = fixtures.join("lanczos2_809").join(case);
     let oracle = fixtures.join("stabilized_809");
     let name = independent
         .map(String::from)
         .unwrap_or_else(|| format!("{case}{step}"));
-    let work = Work(std::env::temp_dir().join(format!("mvmc-pl-{name}-{}", std::process::id())));
+    let work = Work(std::env::temp_dir().join(format!(
+        "mvmc-pl-{name}-{file_seed:?}-{}",
+        std::process::id()
+    )));
     fs::create_dir(&work.0).unwrap();
     for entry in fs::read_dir(&base).unwrap() {
         let file = entry.unwrap();
@@ -38,6 +41,17 @@ fn run(case: &str, step: usize, independent: Option<&str>) {
         }
     }
     text.push_str(&format!("NLanczosStep {step}\nNLanczosEstimatorMode 1\n"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mvmc"));
+    if let Some(seed) = file_seed {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("RndSeed "))
+            .unwrap();
+        let original = line.split_whitespace().nth(1).unwrap();
+        assert_ne!(original.parse::<i64>().unwrap(), seed);
+        command.args(["--seed", original]);
+        text = text.replace(line, &format!("RndSeed {seed}"));
+    }
     fs::write(path, text).unwrap();
     if let Some(kind) = independent {
         fs::copy(oracle.join("interall.def"), work.0.join("interall.def")).unwrap();
@@ -52,7 +66,7 @@ fn run(case: &str, step: usize, independent: Option<&str>) {
             .replace("CoulombIntra  coulombintra.def", "InterAll interall.def");
         fs::write(path, format!("{list}{kind} {file}\n")).unwrap();
     }
-    let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+    let result = command
         .current_dir(&work.0)
         .args(["-e", "namelist.def", "zqp_opt.dat", "--out-dir", "output"])
         .output()
@@ -83,13 +97,20 @@ fn run(case: &str, step: usize, independent: Option<&str>) {
 fn canonical_stabilized_both_orders() {
     for case in ["real", "complex", "projected", "spin"] {
         for step in 1..=2 {
-            run(case, step, None);
+            run(case, step, None, None);
         }
     }
 }
 #[test]
 fn independent_lanczos_operator() {
     for kind in ["LsTrans", "LsInterAll"] {
-        run("real", 1, Some(kind));
+        run("real", 1, Some(kind), None);
+    }
+}
+
+#[test]
+fn canonical_stabilized_cli_seed_overrides_modpara_and_matches_c() {
+    for seed in [42, -1] {
+        run("real", 2, None, Some(seed));
     }
 }

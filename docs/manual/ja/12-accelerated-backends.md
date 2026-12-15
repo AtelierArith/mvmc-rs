@@ -64,6 +64,7 @@ CPU と CUDA の直接法 SR は Gram 積の配置 (`SrProduct::gram`) を共有
 - **カノニカル・グランドカノニカルの安定化 Power-Lanczos**（`NLanczosMode=1`、`NLanczosEstimatorMode=1`）では、既定で 1 枚の GPU 上で各段階に 1 本のチェーンを使います。チェーン数を変更する場合は、次のいずれか一方を指定します。
   - `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --chains 2` はチェーン数を直接 2 本に設定します。
   - `--mpi-ranks N` は MPI を起動せず、1 枚の GPU 上で `N / NSplitSize` を切り上げた本数のチェーンを使います。両方の値に 32 ビット符号付き整数の範囲内で正の値を指定します。`NSplitSize=2` で `--mpi-ranks 3` を指定すると、最後の 1 ランクも 1 グループに数えるため、チェーンは 2 本になります。
+  - 安定化計算では `--seed N` で `RndSeed` を上書きできます。上書きせずに `RndSeed` に負の値を指定すると、開始時に一度だけ時計からシードを決めます。表示された値を `--seed N` に渡すと全ビンを再現できます。
 
   各チェーンはビンごとに係数決定と最終評価の各段階で `NVMCSample` 個ずつサンプルを採取します。どちらの例でも計 `2 × NVMCSample` 個から共通の係数を求め、さらに同数のサンプルで最終評価を行います。ビンごとに `HEAD_pl_out_NNN.dat` を 1 ファイル出力します。グランドカノニカルでは粒子数の統計量も `HEAD_gc_pl_number_NNN.dat` に出力します。`--walkers`、`--green-windows`、`--gc-c-replay` は併用できません。
 - 常駐最適化はライブラリ呼び出し `mvmc_gpu_cuda::opt::run_gpu_para_opt_from_namelist` です。ベンチマークでは `examples/resident_opt_worker.rs` と `examples/resident_physcal_worker.rs` が 2 つのランナーを駆動します([gpu-resident-opt.md](../../design/gpu-resident-opt.md)、[gpu-resident-physcal.md](../../design/gpu-resident-physcal.md))。

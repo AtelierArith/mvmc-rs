@@ -9,6 +9,9 @@ struct MockSeedReducer {
 }
 
 impl Reducer for MockSeedReducer {
+    fn seed_offset(&self) -> usize {
+        3
+    }
     fn broadcast_i64(&self, _root: usize, values: &mut [i64]) -> Result<(), String> {
         let broadcast = self.broadcast.borrow().clone()?;
         values.copy_from_slice(&broadcast);
@@ -50,7 +53,8 @@ fn resolve_seed_matches_julia_serial_and_group_policy() {
             resolve_seed_with_reducer(input, explicit, group, &SingleProcessReducer, || {
                 Ok(1700000000)
             })
-            .unwrap(),
+            .unwrap()
+            .local,
             expected
         );
     }
@@ -62,14 +66,16 @@ fn clock_is_only_read_for_negative_modpara_without_override() {
         resolve_seed_with_reducer(0, None, 0, &SingleProcessReducer, || {
             panic!("unneeded clock read")
         })
-        .unwrap(),
+        .unwrap()
+        .local,
         0
     );
     assert_eq!(
         resolve_seed_with_reducer(-1, Some(7), 0, &SingleProcessReducer, || {
             panic!("override reads clock")
         })
-        .unwrap(),
+        .unwrap()
+        .local,
         7
     );
     assert!(
@@ -91,14 +97,17 @@ fn negative_seed_uses_one_root_clock_even_when_ranks_start_late() {
         broadcast: RefCell::new(Ok([0, 1_700_000_000])),
     };
     assert_eq!(
-        resolve_seed_with_reducer(-1, None, 0, &root, || Ok(1_700_000_000)).unwrap(),
+        resolve_seed_with_reducer(-1, None, 0, &root, || Ok(1_700_000_000))
+            .unwrap()
+            .local,
         1_700_000_000
     );
     assert_eq!(
         resolve_seed_with_reducer(-1, None, 0, &non_root, || {
             panic!("a late rank must not read its local clock")
         })
-        .unwrap(),
+        .unwrap()
+        .local,
         1_700_000_000
     );
 }
@@ -110,7 +119,9 @@ fn broadcast_base_seed_precedes_group_offset() {
         broadcast: RefCell::new(Ok([0, 1_700_000_000])),
     };
     assert_eq!(
-        resolve_seed_with_reducer(-1, None, 3, &reducer, || unreachable!()).unwrap(),
+        resolve_seed_with_reducer(-1, None, 3, &reducer, || unreachable!())
+            .unwrap()
+            .local,
         1_700_000_003
     );
 }
@@ -158,12 +169,33 @@ fn resolved_seed_stream_matches_julia_sfmt_full_block() {
         let seed = resolve_seed_with_reducer(input, explicit, group, &SingleProcessReducer, || {
             Ok(1700000000)
         })
-        .unwrap();
+        .unwrap()
+        .local;
         let mut rng = seeded_rng(seed).unwrap();
         let mut hash = 0xcbf29ce484222325_u64;
         for _ in 0..624 {
             hash = (hash ^ u64::from(rng.gen_rand32())).wrapping_mul(0x100000001b3);
         }
         assert_eq!(hash, expected_hash, "resolved seed {seed}");
+    }
+}
+
+#[test]
+fn stabilized_physcal_uses_broadcast_base_while_sfmt_uses_group_offset() {
+    let reducer = MockSeedReducer {
+        root: false,
+        broadcast: RefCell::new(Ok([0, 1_700_000_000])),
+    };
+    for (explicit, base) in [(None, 1_700_000_000), (Some(0), 0), (Some(42), 42)] {
+        let mut data = ExpertModeData::new();
+        data.modpara.lanczos_mode = 1;
+        data.modpara.lanczos_estimator_mode = 1;
+        data.modpara.rnd_seed = -1;
+        let mut stream = phys_cal_rng(&mut data, explicit, &reducer).unwrap();
+        assert_eq!(data.modpara.rnd_seed, base);
+        let mut expected = Sfmt19937Rng::new(base as u32 + 3);
+        for _ in 0..624 {
+            assert_eq!(stream.gen_rand32(), expected.gen_rand32());
+        }
     }
 }

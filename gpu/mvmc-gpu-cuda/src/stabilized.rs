@@ -76,7 +76,7 @@ const FINAL_LEN: usize = 4 + 2 * MAX_BLOCKS + 1;
 
 pub(crate) struct Bins {
     range: std::ops::RangeInclusive<i64>,
-    rnd_seed: i64,
+    pub(crate) base_seed: u32,
     independent: bool,
 }
 
@@ -87,9 +87,10 @@ impl Bins {
         if !(1..=i64::from(i32::MAX)).contains(&p.nsplit_size) {
             return Err("NSplitSize must be a positive 32-bit integer".into());
         }
-        if u32::try_from(p.rnd_seed).is_err() {
-            return Err("stabilized CUDA requires a fixed seed in the UInt32 range".into());
-        }
+        let resolved =
+            mvmc_core::resolve_rnd_seed(p.rnd_seed, None, 0, &mvmc_core::SingleProcessReducer)?;
+        let base_seed =
+            u32::try_from(resolved).map_err(|_| "stabilized CUDA seed outside the UInt32 range")?;
         if p.n_data_qty_smp <= 0 {
             return Err("stabilized bin count must be positive".into());
         }
@@ -99,12 +100,12 @@ impl Bins {
             .ok_or("stabilized output index overflow")?;
         Ok(Self {
             range: first..=last,
-            rnd_seed: p.rnd_seed,
+            base_seed,
             independent: data.independent_lanczos(),
         })
     }
     pub(crate) fn seed(&self, index: i64) -> u64 {
-        mvmc_core::lanczos::stabilized_seed(self.rnd_seed, index, self.independent)
+        mvmc_core::lanczos::stabilized_seed(i64::from(self.base_seed), index, self.independent)
     }
     pub(crate) fn single(&self) -> Result<u64, String> {
         if self.range.start() != self.range.end() {
@@ -175,6 +176,11 @@ pub(crate) struct Diagnostics {
 }
 
 impl CanonicalLanczos {
+    /// Resolved seed shared by all chains and bins, before domain separation.
+    pub fn base_seed(&self) -> u32 {
+        self.bins.base_seed
+    }
+
     pub(crate) fn trace_width(&self) -> usize {
         (2 * self.ns as usize).div_ceil(64) + 2
     }

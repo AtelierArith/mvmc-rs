@@ -89,8 +89,7 @@ fn stabilized_grouped_rejects_invalid_controls() {
         (0, 0, 1, "NSplitSize"),
         (i64::MAX, 0, 1, "NSplitSize"),
         (2, 1, 1, "NSRCG"),
-        (2, 0, -1, "fixed seed"),
-        (2, 0, i64::MAX, "fixed seed"),
+        (2, 0, i64::MAX, "UInt32"),
     ] {
         let mut trial = data.clone();
         trial.modpara.nsplit_size = split;
