@@ -72,7 +72,7 @@ struct CanonicalIndex {
 
   __device__ int row(const int* occ) const {
     const CanonicalWord bits = canonical_mask(occ, ns);
-    const int up = int(rank[bits & ((1u << ns)-1)]);
+    const int up = int(rank[bits & ((1ULL << ns)-1)]);
     return spin ? up : up + stride * int(rank[bits >> ns]);
   }
 };
