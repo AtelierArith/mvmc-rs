@@ -225,3 +225,13 @@ A GC refinement checkpoint keeps the remaining count as raw bits
 and the sample index in a separate word. A resumed proposal consumes
 the pending decision once, including any measurement due on that step.
 This adds eight device bytes per GC chain and no transfers.
+
+### Stabilized final bootstrap (#1097)
+
+After the coefficient fit, the canonical final sampler tries up to
+1,024 initial configurations using a separate RNG stream. If none has
+finite log density the bin fails before warm-up. No energy series is
+available in that case. The compact and streamed kernels propagate the
+failure through the effective-sample slot, including across chain
+reductions. The [eight-site C inputs](../../tests/fixtures/stabilized_809/sparse8/README.md)
+exercise both exhaustion and a successful start on attempt 496.
