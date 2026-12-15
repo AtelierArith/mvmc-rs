@@ -65,7 +65,7 @@ tmp=$(mktemp -d)
 src="$srcroot/src/mVMC/power_lanczos_stabilized.c"
 echo "38070eb1b457bdf16eb40607a2961eff2516e22441042e8216db8ac4c17fb998  $src" | sha256sum -c -
 sed -n '/E_coeff with the GEVP/,$p' "$probe/moments.sed" > "$tmp/totals.sed"
-sed -f "$tmp/totals.sed" -f "$probe/trace.sed" -f "$probe/endpoints.sed" "$src" > "$tmp/probe.c"
+sed -f "$tmp/totals.sed" -f "$probe/trace.sed" -f "$probe/endpoints.sed" -f "$probe/blocks.sed" "$src" > "$tmp/probe.c"
 cd "$build/src/mVMC"
 d=CMakeFiles/vmc.out.dir
 gcc -I"$srcroot/src/mVMC" $(sed -nE 's/^C_(DEFINES|INCLUDES|FLAGS) = (.*)/\2/p' "$d/flags.make") \
@@ -92,4 +92,39 @@ cp reference/zvo_pl_out_001.dat "$dst/order1.dat"
 grep '^trace ' trace | cut -d' ' -f2- > "$dst/order1.state"
 grep '^endpoint ' trace | cut -d' ' -f2- > "$dst/order1.powers"
 grep -E '^(scales|coeff |moment)' trace > "$dst/order1.moments"
+grep -E '^(block |leave )' trace > "$dst/order1.blocks"
 ```
+
+## Leave-one-out sensitivity
+
+The optional [block probe](../../../../c_toolbox/stabilized_809/blocks.sed)
+records each two-sample sum in `order1.blocks`. A block row gives real
+S, K, K† and H² at indices (0,0), (0,1) and (1,1). The next row gives
+the second moment, overlap condition estimate and GEVP residual after
+excluding that block. All four solves retain rank two.
+
+Both the one-warp and eight-warp evaluation use ordered logarithmic
+products. On RTX 3060 the first saved log |Ψ| was 353.8430275357336,
+versus 353.84302753573343 in C (three binary64 ulps). Holding all eight
+coefficient configurations fixed at the C occupations reproduced the
+same variance error estimate as the full GPU chain. The largest raw
+block difference was 3.02e-14. Omitting block zero leaves a poorly
+conditioned overlap (216.71 compared with 15.52–16.49 for the other
+three omissions). The C normalized coefficients give c†Sc ≈ 0.00343
+there. All C relative residuals are below 2e-16.
+
+For this fixture the test solves det(H−ES) = 0 independently for each
+omission using the symmetrized H and the lower root. It checks the four
+C second moments before computing the effect of the observed block
+differences on the jackknife. The first omitted-block second moment
+shifts by about −3.9e-12 and the other three by at most 1.3e-13.
+The measured change in the reported variance standard error was
+−2.826e-12, exceeding the ordinary component bound. Only this field
+uses a propagation check. Its deviation from the independently predicted
+shift must meet the original absolute and relative bounds. The raw
+block check allows one ulp at the observed log scale (256ε) for each
+order-one entry. The direct C comparison additionally caps the field
+difference at that scale times the largest leave-one-out condition
+estimate. All other report fields and the aggregate moments retain
+their original comparisons. All occupation words, states and draw
+counts must match exactly.
