@@ -625,3 +625,47 @@ grep -v '^OptTrans ' namelist.def > large.def
 "$probe" large.def large_slater.dat 2> large
 grep '^amplitude 53 ' large
 ```
+
+## Wide canonical masks (#1055)
+
+The balanced CUDA driver uses a 64-bit occupation word. Bits 0 through
+23 and 24 through 47 represent the two spin populations at 24 sites.
+Each ordered operator endpoint is uploaded as a single power of two
+that binary64 represents exactly. The device counts crossings with a
+64-bit population count. The potential still uses two separate 24-bit
+masks. The larger shared Pfaffian matrix and its two vectors require
+38,400 bytes at the maximum side of 48. Inputs through 16 sites retain
+their original shared matrix size.
+
+The compact path indexes up-spin masks in numerical order. It uses
+184,756 rows for [20 spins](spin20/README.md). Above 20 sites the driver
+selects streaming before constructing a rank table. This also applies
+when the mobile sector has more than 1,024 masks per spin. At half
+filling on [24 sites](mobile24/README.md) there are 2,704,156 masks
+per spin. The regression stores just 16 sampled columns and visits the
+operator endpoints in C order. It tests hopping to and from bit 47.
+
+On witch with an RTX 3060, Linux x86_64 and tenferro 0.14, both streams
+matched the C occupations, SplitMix64 state and draw count for every
+sample. The 20-spin compact and forced streaming paths each matched the
+same reference. The maximum absolute discrepancies in the packed moment
+entries were 6.54e-13 for mobile24 and 1.43e-14 or less for spin20.
+
+| Streamed run | Samples per chain | Upload bytes | Download bytes | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| mobile24 | 16 | 37,576 | 1,832 | 719 ms |
+| spin20, forced streaming | 64 | 26,096 | 3,368 | 1,720 ms |
+
+Each run used two uploads, two downloads and four explicit synchronizations.
+The timings cover one call to `CanonicalLanczos::run` including the CPU
+tenferro fit, excluding model preparation and diagnostic replay. The
+artifact cache was warm and other tests shared the GPUs. These are
+observations for the sparse inputs above. A dense second-order operator
+can require many more endpoint evaluations.
+
+From `gpu/mvmc-gpu-cuda` on a CUDA host with NVRTC, run
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(stabilized_mobile24) | test(stabilized_spin20)'
+```
