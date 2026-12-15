@@ -790,3 +790,65 @@ fn resident_rbm_minimal_family_tables_run_on_cuda() {
         std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
     }
 }
+
+// C 1.5.0 RBMDiff reads an unset bias index here (Julia-mVMC#134).
+#[test]
+#[ignore = "requires CUDA"]
+fn resident_charge_rbm_without_bias_has_only_coupling_derivatives() {
+    let mut table = String::from("===\nChargeRBM_PhysHidden 6\nComplexType 0\n===\n===\n");
+    for i in 0..6 {
+        table.push_str(&format!("{i} 0 {i}\n"));
+    }
+    for i in 0..6 {
+        table.push_str(&format!("{i} 1\n"));
+    }
+    let input = super::scope_tests::edited(
+        "charge-no-bias",
+        &[
+            ("namelist.def", "", "ChargeRBM_PhysHidden weights.def\n"),
+            ("weights.def", "", &table),
+            ("modpara.def", "", "\nNneuronCharge 1\n"),
+        ],
+    );
+    let config = stage_config(1);
+    let mut model = Model::prepare(&input, &config).unwrap();
+    std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    assert_eq!((model.ns, model.nrbm, model.nneuron), (6, 6, 1));
+    // Binary fractions make the field sum exact for all occupations.
+    let weights = [1., 2., 4., 8., 16., 32.].map(|x| x / 64.);
+    model.parameters[model.nproj..model.nproj + 6].copy_from_slice(&weights);
+    let mut cpu = Cpu::new(&model, &model.parameters);
+    with_runtime(0, |backend| {
+        let mut state = State::prepare(backend, model, &config)?;
+        state.initialize(backend)?;
+        let ele = state.resident.snapshot(backend)?.ele;
+        let gpu = measure(backend, &state);
+        let m = &state.model;
+        let mut nonzero = false;
+        for (w, walker) in ele.chunks_exact(2 * m.ne).enumerate() {
+            let (_, _, num) = arrays(walker, m.ns, m.ne);
+            let x = std::array::from_fn::<_, 6, _>(|i| (num[i] + num[i + 6] - 1) as f64);
+            let theta = x
+                .iter()
+                .zip(weights)
+                .map(|(xi, weight)| xi * weight)
+                .sum::<f64>();
+            nonzero |= theta.abs() > 0.;
+            let host = cpu.evaluate(walker);
+            for (i, xi) in x.iter().enumerate() {
+                let p = m.nproj + i;
+                let expected = xi * theta.tanh();
+                // One tanh per coupling, following the single-term bound in assert_stage.
+                for actual in [host.derivatives[p], gpu.derivatives[w * m.np + p]] {
+                    assert!(
+                        (actual - expected).abs() <= 4. * f64::EPSILON,
+                        "walker {w} site {i}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        assert!(nonzero);
+        Ok(())
+    })
+    .unwrap();
+}

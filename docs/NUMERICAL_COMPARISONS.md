@@ -617,6 +617,23 @@ the complete complex amplitude at each endpoint. They use the existing
 four-electron bounds for local powers and corrected Green functions.
 See [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132).
 
+## Undefined update paths and omitted charge bias (#1045)
+
+C 1.5.0 `vmcmake.c:908–944` returns `NONE` for paths outside 0–6.
+[Julia-mVMC#133](https://github.com/tmisawa/Julia-mVMC/issues/133) shows
+zero attempts for 256 samples. Exclude the resulting frozen trajectories.
+Rust rejects these paths before sampling.
+
+With charge couplings and no hidden bias, C 1.5.0 `rbm.c:343–377` can use
+an unset bias index in `RBMDiff`. Exclude affected derivatives and subsequent
+SR updates even if the run finishes. See the crash and control in
+[Julia-mVMC#134](https://github.com/tmisawa/Julia-mVMC/issues/134).
+The CUDA regression `resident_charge_rbm_without_bias_has_only_coupling_derivatives`
+checks CPU and GPU against `x_i tanh(sum_j w_j x_j)` for `x_i = n_i - 1`.
+Binary fractions make this six-site sum exact. The absolute bound of
+four machine epsilons covers one tanh evaluation per coupling using the
+existing single-term RBM derivative bound.
+
 ## BLAS provider and kernel matrix (#455)
 
 PR #444 reported 16 local failures (SR-CG and direct-SR prefix tests and the
