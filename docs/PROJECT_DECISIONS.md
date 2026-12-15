@@ -473,14 +473,18 @@ gains. The owner authorizes creating the PR and merging to `main` after the
 performance and correctness gates pass. The implementation investigation is
 recorded in `docs/design/faer-pfaffian-migration.md`.
 
-The implementation uses the public `AtelierArith/faer` fork pinned at
+The original implementation used the public `AtelierArith/faer` fork pinned at
 `a3dd7b450e81df16065ebf51788414d87bb44171` for a shared Pfaffian/inverse API,
 based on tensor4all/faer `14462105`. CPU default dispatch selects real n>=128
 and complex n>=64; small matrices and numerical failures retain C-order
 execution. CUDA ports the panel organization while retaining the established
 faster large-real path. The matched CPU/GPU results and unchanged RNG/transfer
-contracts are recorded in `benchmark/pfaffian_faer/README.md`. This downstream
-Git pin does not claim a registry release or adoption into tensor4all/faer main.
+contracts are recorded in `benchmark/pfaffian_faer/README.md`. As of #1048 (2026-12-15),
+the CPU provider is the published `colmat` 0.36.0. It supplies the shared
+Pfaffian and inverse operation requested in tensor4all/colmat-rs#389. tenferro
+0.14 uses this library but exposes no Pfaffian tensor operation. The CPU
+adapter calls colmat directly and preserves the existing dispatch thresholds,
+sign conventions and C-order error recovery.
 
 ## Resident GPU exchange updates (2026-11-21, #739)
 

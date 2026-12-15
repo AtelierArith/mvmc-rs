@@ -5,14 +5,14 @@
 //! odd dimensions, zero pivots and numerical failures are explicit errors.
 //! Sequential execution avoids creating a competing team inside QP workers.
 
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::pfaffian::{
+use colmat::dyn_stack::{MemBuffer, MemStack};
+use colmat::linalg::pfaffian::{
     pfaffian, pfaffian_inverse, pfaffian_inverse_scratch, pfaffian_scratch,
 };
-use faer::{MatMut, MatRef, Par};
+use colmat::{MatMut, MatRef, Par};
 use num_complex::Complex64;
 
-pub use faer::linalg::pfaffian::PfaffianError;
+pub use colmat::linalg::pfaffian::PfaffianError;
 
 /// Reusable workspace for real matrices of one fixed dimension.
 pub struct RealPfaffianWorkspace {
@@ -72,8 +72,8 @@ impl ComplexPfaffianWorkspace {
 
 /// Which strict triangle of the compact column-major input defines the skew matrix.
 ///
-/// faer reads a strict lower triangle. [`Triangle::Upper`] presents the transposed view to it
-/// (no copy): with `U` the skew matrix defined by the strict upper triangle, faer factors
+/// colmat reads a strict lower triangle. [`Triangle::Upper`] presents the transposed view to it
+/// (no copy): with `U` the skew matrix defined by the strict upper triangle, colmat factors
 /// `U^T = -U`, so the Pfaffian is corrected by `Pf(-U) = (-1)^(n/2) Pf(U)` (an exact sign
 /// flip) and the inverse output is `(-U)^-1 = U^-T = -U^-1`. This is the triangle the
 /// reference PfaPack `UPLO = 'U'` routines (and C mVMC) read.
@@ -98,7 +98,7 @@ fn input_matrix<T>(a: &[T], n: usize, triangle: Triangle) -> MatRef<'_, T> {
 // factorization, inverse skew projection or team construction is needed.
 macro_rules! inverse_workspace {
     ($name:ident, $scalar:ty) => {
-        /// Reusable sequential faer workspace for a Pfaffian and true inverse.
+        /// Reusable sequential colmat workspace for a Pfaffian and true inverse.
         ///
         /// Pfaffian and inverse share a panelized skew factorization.
         /// The scalar LTL routines remain the C-order reference implementation.
@@ -254,7 +254,7 @@ mod tests {
         let mut tiny = RealPfaffianInverseWorkspace::new(2);
         assert_eq!(
             tiny.compute(&[0.0, -1e-320, 1e-320, 0.0], &mut [0.0; 4], Triangle::Lower),
-            Err(PfaffianError::NumericalFailure)
+            Err(PfaffianError::NonFiniteInverse)
         );
         a[1] = f64::NAN;
         assert_eq!(

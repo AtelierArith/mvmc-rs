@@ -1,5 +1,10 @@
 # Re-measured full rebuilds, 2026-12-10 (#773)
 
+To reproduce the historical `fork_shared_us` column, run this probe from
+[revision 89ffdc04](https://github.com/AtelierArith/mvmc-rs/tree/89ffdc040a17f04f4b0f68719d2fd832cddc0f24).
+It uses `pfapack` by path. As of #1048 that adapter calls the published
+colmat 0.36.0 provider, so the current checkout would measure a different implementation.
+
 Full Pfaffian plus inverse rebuild of one skew-symmetric matrix, three ways:
 
 | column | implementation |

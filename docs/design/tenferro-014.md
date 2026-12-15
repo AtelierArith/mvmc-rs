@@ -20,10 +20,12 @@ moves CPU kernels to colmat 0.36 and tlinalg 0.16. Resolve the root workspace,
 `pfaffian_inverse` with shared factorization. The public tenferro 0.14
 tensor API still lacks a batched skew factorization with per-plane status
 ([upstream request](https://github.com/tensor4all/tenferro-rs/issues/2991)).
-[#1048](https://github.com/AtelierArith/mvmc-rs/issues/1048) covers replacing
-the optional faer fork and comparing production PfaPack in
-`mvmc-core/src/batched_pfaffian.rs`. Check triangle orientation, Pfaffian sign,
-singular pivot indices, inverse layout and C numerical parity independently.
+[#1048](https://github.com/AtelierArith/mvmc-rs/issues/1048) replaces the
+Git fork with the published colmat dependency. CPU rebuilds and batched real
+measurements use the same provider selection. The adapter reads the upper
+triangle via transpose, corrects the Pfaffian sign and distinguishes the
+true batch inverse from the negated sampler inverse. A failed provider call
+restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 

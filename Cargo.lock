@@ -944,9 +944,9 @@ version = "0.0.0"
 dependencies = [
  "approx",
  "blas",
+ "colmat",
  "lapack",
  "num-complex",
- "t4a-faer",
 ]
 
 [[package]]
@@ -1343,42 +1343,6 @@ name = "t4a-desc"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3faf22374528788c47e04804c102613a8f106758d54f410b3585bba065059cea"
-
-[[package]]
-name = "t4a-faer"
-version = "0.32.0"
-source = "git+https://github.com/AtelierArith/faer?rev=a3dd7b450e81df16065ebf51788414d87bb44171#a3dd7b450e81df16065ebf51788414d87bb44171"
-dependencies = [
- "bytemuck",
- "dyn-stack",
- "equator 0.6.0",
- "generativity",
- "libm",
- "nano-gemm",
- "num-complex",
- "num-traits",
- "pulp",
- "reborrow",
- "t4a-faer-traits",
- "t4a-gemm",
- "t4a-private-gemm-x86",
-]
-
-[[package]]
-name = "t4a-faer-traits"
-version = "0.24.3"
-source = "git+https://github.com/AtelierArith/faer?rev=a3dd7b450e81df16065ebf51788414d87bb44171#a3dd7b450e81df16065ebf51788414d87bb44171"
-dependencies = [
- "bytemuck",
- "dyn-stack",
- "generativity",
- "libm",
- "num-complex",
- "num-traits",
- "pulp",
- "qd",
- "reborrow",
-]
 
 [[package]]
 name = "t4a-gemm"
