@@ -919,6 +919,13 @@ fn resident_opt_pipeline() {
         std::fs::write(path, dump).unwrap();
     }
     let before = raw_exec_counters();
+    // Tensor products split each step into asynchronous observe and update
+    // scopes followed by a single terminal wait. The raw loop uses one scope.
+    let scopes = if state.tenferro_products {
+        2 * state.steps as u64 + 1
+    } else {
+        1
+    };
     let start = std::time::Instant::now();
     {
         let s: &mut CudaEngine = &mut backend;
@@ -928,7 +935,7 @@ fn resident_opt_pipeline() {
     let seconds = start.elapsed().as_secs_f64();
     let traffic = raw_exec_counters() - before;
     assert_eq!((traffic.upload_calls, traffic.download_calls), (0, 0));
-    assert_eq!((traffic.synchronizations, traffic.scopes), (1, 1));
+    assert_eq!((traffic.synchronizations, traffic.scopes), (1, scopes));
     let result = {
         let s: &mut CudaEngine = &mut backend;
         state.result(s)
@@ -1135,6 +1142,10 @@ fn resident_tenferro_products_preserve_opt_results_and_device_status() {
             let elapsed = start.elapsed();
             let traffic = raw_exec_counters() - before;
             assert_eq!(state.tenferro_products, tenferro);
+            assert_eq!(
+                traffic.scopes,
+                1 + 2 * u64::from(tenferro) * state.steps as u64
+            );
             assert_eq!(
                 (
                     traffic.upload_calls,
