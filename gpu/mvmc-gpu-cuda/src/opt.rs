@@ -41,7 +41,7 @@ use crate::interval::{
 use model::Model;
 use mvmc_core::sr::tenferro::SrProduct;
 use mvmc_core::InitialDef;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use tenferro_ext::raw_exec::{
@@ -144,6 +144,9 @@ thread_local! {
     // Compiled modules and native library handles are keyed by the exact backend
     // runtime identity. Retain that identity across calls, as CUDA.jl does. Only
     // the execution context is cached: each run still owns fresh RNG and arrays.
+    // This flag has no destructor. Even an unsuccessful first lookup must
+    // leave RUNTIMES uninitialized until the raw scope below has run.
+    static CACHE_READY: Cell<bool> = const { Cell::new(false) };
     static RUNTIMES: RefCell<HashMap<usize, CudaEngine>> = RefCell::new(HashMap::new());
 }
 
@@ -151,15 +154,30 @@ pub(crate) fn with_runtime<T>(
     device: usize,
     f: impl FnOnce(&mut CudaEngine) -> Result<T, String>,
 ) -> Result<T, String> {
+    let open = || {
+        let devices = cuda_devices().map_err(|e| e.to_string())?;
+        let id = devices
+            .get(device)
+            .ok_or("CUDA device ordinal out of bounds")?
+            .id();
+        CudaEngine::open(id).map_err(|e| e.to_string())
+    };
+    if !CACHE_READY.get() {
+        // tenferro 0.14 destroys cuTENSOR plans inside a raw scope. Register
+        // its per-thread scope tracking before the cache so that on Linux
+        // the engines are destroyed first, while that tracking is still live.
+        let engine = open()?;
+        engine
+            .runtime()
+            .with_current_context("mvmc.runtime.init", || ())
+            .map_err(|e| e.to_string())?;
+        RUNTIMES.set(HashMap::from([(device, engine)]));
+        CACHE_READY.set(true);
+    }
     RUNTIMES.with(|r| {
         let mut runtimes = r.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(entry) = runtimes.entry(device) {
-            let devices = cuda_devices().map_err(|e| e.to_string())?;
-            let id = devices
-                .get(device)
-                .ok_or("CUDA device ordinal out of bounds")?
-                .id();
-            entry.insert(CudaEngine::open(id).map_err(|e| e.to_string())?);
+            entry.insert(open()?);
         }
         f(runtimes.get_mut(&device).expect("engine inserted"))
     })
