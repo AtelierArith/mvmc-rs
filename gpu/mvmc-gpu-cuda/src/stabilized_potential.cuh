@@ -1,24 +1,42 @@
 // Layout built in stabilized/potential.rs. No per-Fock-state projection table.
-__device__ inline int streamed_occ(unsigned mask, int i) {
-  return (mask >> i) & 1u;
+__device__ inline int streamed_occ(const unsigned* mask, int i) {
+  return (mask[i/32] >> (i%32)) & 1u;
 }
 
-__device__ void streamed_potential(const double *p, int ns, unsigned long long bits,
-                                    double &projection, double &diagonal) {
-  const unsigned full = (1ULL << ns) - 1, up = bits & full, down = bits >> ns;
-  const unsigned doubles = up & down, holes = ~(up | down) & full;
+// Extract at most 32 bits, including an unaligned down-spin population.
+template<int N>
+__device__ unsigned streamed_chunk(const unsigned long long (&bits)[N], int i, int width) {
+  const int offset = i%64;
+  unsigned x = bits[i/64] >> offset;
+  if (offset + width > 64) x |= unsigned(bits[i/64+1]) << (64-offset);
+  return x & (0xffffffffu >> (32-width));
+}
+
+template<int N>
+__device__ void streamed_potential_words(const double *p, int ns,
+    const unsigned long long (&bits)[N], double &projection, double &diagonal) {
+  unsigned up[N], down[N], doubles[N], holes[N];
+  const int chunks = (ns+31)/32;
+  for (int w = 0; w < chunks; ++w) {
+    const int i = 32*w, width = min(ns-i,32);
+    up[w] = streamed_chunk(bits,i,width);
+    down[w] = streamed_chunk(bits,ns+i,width);
+    doubles[w] = up[w] & down[w];
+    holes[w] = ~(up[w] | down[w]) & (0xffffffffu >> (32-width));
+  }
   const int ng = int(p[0]), nj = int(p[1]), nspin = int(p[2]);
   const int n2 = int(p[3]), n4 = int(p[4]);
   const int intra = int(p[5]), inter = int(p[6]), hund = int(p[7]);
   p += 8;
   projection = 0.;
-  for (int k = 0; k < ng; ++k, p += 2) {
-    int count = __popc(doubles & unsigned(p[1]));
+  for (int k = 0; k < ng; ++k, p += 1+chunks) {
+    int count = 0;
+    for (int w = 0; w < chunks; ++w) count += __popc(doubles[w] & unsigned(p[1+w]));
     projection = __dadd_rn(projection, __dmul_rn(p[0], count));
   }
   for (int kind = 0; kind < 2; ++kind) {
     // n_up+n_down-1 = doublon-hole, n_up-n_down gives the spin.
-    unsigned positive = kind ? up : doubles, negative = kind ? down : holes;
+    const unsigned *positive = kind ? up : doubles, *negative = kind ? down : holes;
     for (int k = 0; k < (kind ? nspin : nj); ++k) {
       double value = *p++;
       int terms = int(*p++), count = 0;
@@ -36,16 +54,18 @@ __device__ void streamed_potential(const double *p, int ns, unsigned long long b
     // class = center_is_double + 2*opposite_neighbors. Visit in parameter
     // order, retaining repeated neighbors and self references as in C.
     for (int cls = 0; cls < 2*(width+1); ++cls) {
-      unsigned centers = cls & 1 ? doubles : holes;
-      unsigned opposite = cls & 1 ? holes : doubles;
+      const unsigned *centers = cls & 1 ? doubles : holes;
+      const unsigned *opposite = cls & 1 ? holes : doubles;
       for (int d = 0; d < defs; ++d) {
         int count = 0;
-        for (unsigned rest = centers; rest; rest &= rest-1) {
-          int i = __ffs(rest)-1;
-          const double *row = neighbors + ((size_t)d*ns+i)*width;
-          int found = 0;
-          for (int j = 0; j < width; ++j) found += streamed_occ(opposite, int(row[j]));
-          count += found == cls/2;
+        for (int w = 0; w < chunks; ++w) {
+          for (unsigned rest = centers[w]; rest; rest &= rest-1) {
+            int i = 32*w + __ffs(rest)-1;
+            const double *row = neighbors + ((size_t)d*ns+i)*width;
+            int found = 0;
+            for (int j = 0; j < width; ++j) found += streamed_occ(opposite, int(row[j]));
+            count += found == cls/2;
+          }
         }
         projection = __dadd_rn(projection, __dmul_rn(*p++, count));
       }
@@ -66,4 +86,10 @@ __device__ void streamed_potential(const double *p, int ns, unsigned long long b
     int aligned = streamed_occ(up,i)*streamed_occ(up,j) + streamed_occ(down,i)*streamed_occ(down,j);
     diagonal = __dsub_rn(diagonal, __dmul_rn(p[2], aligned));
   }
+}
+
+__device__ void streamed_potential(const double* p, int ns, unsigned long long key,
+                                    double& projection, double& diagonal) {
+  const unsigned long long bits[] = {key};
+  streamed_potential_words(p, ns, bits, projection, diagonal);
 }

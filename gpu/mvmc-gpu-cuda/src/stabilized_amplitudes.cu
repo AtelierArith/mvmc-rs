@@ -1,10 +1,24 @@
 using CanonicalWord = unsigned long long;
+// C packs all up orbitals followed by all down orbitals, without padding
+// between spins. Only the last word may have unused high bits.
+struct CanonicalBits {
+  CanonicalWord word[(canonical_side+63)/64];
+
+  __device__ bool occupied(int i) const { return (word[i/64] >> (i%64)) & 1; }
+  __device__ void flip(int i) { word[i/64] ^= 1ULL << (i%64); }
+  __device__ int below(int i) const {
+    int count = __popcll(word[i/64] & ((1ULL << (i%64))-1));
+    for (int w = 0; w < i/64; ++w) count += __popcll(word[w]);
+    return count;
+  }
+};
+
 // One warp cooperates on a single endpoint. Lane zero owns the log scale.
-__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, CanonicalWord bits,
+__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, const CanonicalBits& bits,
                                           rcx* scratch = nullptr) {
   const int tid = threadIdx.x, side = 2*ns;
   int sites[canonical_side], n = 0;
-  for (int s = 0; s < side; ++s) if (bits & (1ULL << s)) sites[n++] = s;
+  for (int s = 0; s < side; ++s) if (bits.occupied(s)) sites[n++] = s;
   __shared__ rcx local[canonical_shared*canonical_shared], tau[canonical_side], u[canonical_side];
   rcx* A = n > canonical_shared ? scratch : local;
   KrylovSum sum = {};
@@ -33,7 +47,7 @@ extern "C" __global__ void stabilized_base(
   __syncthreads();
   const unsigned up = unsigned(masks[key % stride]);
   const unsigned down = spin ? ((1ULL << ns)-1) ^ up : unsigned(masks[key / stride]);
-  const CanonicalWord bits = up | (CanonicalWord(down) << ns);
+  const CanonicalBits bits = {{up | (CanonicalWord(down) << ns)}};
   const int keys = spin ? stride : stride * stride;
   KrylovValue psi = canonical_base(model + 2*keys, nq, ns, bits);
   if (!threadIdx.x) {

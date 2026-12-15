@@ -11,20 +11,26 @@ struct StreamedColumn {
   }
 };
 
-__device__ bool streamed_move(CanonicalWord& bits, CanonicalWord a, CanonicalWord b, int& parity) {
-  if (!(bits & a)) return false;
-  bits ^= a;
-  if (bits & b) return false;
-  parity ^= __popcll(bits & (a-1)) ^ __popcll(bits & (b-1));
-  bits |= b;
+__device__ CanonicalBits streamed_bits(const int* occ, int ns) {
+  CanonicalBits bits = {};
+  for (int i = 0; i < 2*ns; ++i) if (occ[i]) bits.flip(i);
+  return bits;
+}
+
+__device__ bool streamed_move(CanonicalBits& bits, int a, int b, int& parity) {
+  if (!bits.occupied(a)) return false;
+  bits.flip(a);
+  if (bits.occupied(b)) return false;
+  parity ^= bits.below(a) ^ bits.below(b);
+  bits.flip(b);
   return true;
 }
 
 // Same Pauli exclusions and signs for the H and H′ strings.
-__device__ bool streamed_term(const double* t, CanonicalWord& bits, rcx& weight) {
+__device__ bool streamed_term(const double* t, CanonicalBits& bits, rcx& weight) {
   int parity = 0;
-  if (!streamed_move(bits, CanonicalWord(t[0]), CanonicalWord(t[1]), parity)) return false;
-  if (t[2] && !streamed_move(bits, CanonicalWord(t[2]), CanonicalWord(t[3]), parity)) return false;
+  if (!streamed_move(bits, int(t[0])-1, int(t[1])-1, parity)) return false;
+  if (t[2] && !streamed_move(bits, int(t[2])-1, int(t[3])-1, parity)) return false;
   rcx w = rc(t[4], t[5]);
   weight = parity & 1 ? rc_neg(w) : w;
   return true;
@@ -41,13 +47,13 @@ struct StreamedModel {
   const double* potential;
   rcx* scratch;
 
-  __device__ StreamedColumn evaluate(CanonicalWord root) const {
+  __device__ StreamedColumn evaluate(const CanonicalBits& root) const {
     // Ordinary columns use H through degree d. Independent proposals
     // only need Psi and H′Psi, without the separate diagonal potential.
     const int degree = independent ? 1 : d;
     const int length = int(*basis) * 6;
     struct Frame {
-      CanonicalWord bits;
+      CanonicalBits bits;
       int next;
       rcx weight;
       KrylovSum sum[3];
@@ -60,7 +66,7 @@ struct StreamedModel {
       if (depth < degree && row.next < length) {
         const double* t = basis + 1 + row.next;
         row.next += 6;
-        CanonicalWord bits = row.bits;
+        CanonicalBits bits = row.bits;
         rcx weight;
         if (!streamed_term(t, bits, weight)) continue;
         path[++depth] = {bits, 0, weight, {}};
@@ -70,7 +76,7 @@ struct StreamedModel {
       column.x[0] = canonical_base(planes, nq, ns, row.bits, scratch);
       if (!threadIdx.x) {
         double projection, diagonal;
-        streamed_potential(potential, ns, row.bits, projection, diagonal);
+        streamed_potential_words(potential, ns, row.bits.word, projection, diagonal);
         column.x[0].log_abs += projection;
         for (int k = 0; k < degree-depth; ++k) {
           if (!independent) row.sum[k].add(column.x[k], rc(diagonal,0), 0.);
@@ -86,11 +92,11 @@ struct StreamedModel {
 
   // Apply H to both independent columns only for a saved configuration.
   // Count contributing strings before combining duplicate destinations.
-  __device__ int image(CanonicalWord root, StreamedColumn& column) const {
+  __device__ int image(const CanonicalBits& root, StreamedColumn& column) const {
     KrylovSum sums[2] = {};
     int count = 0;
     for (int j = 0; j < int(*h); ++j) {
-      CanonicalWord bits = root;
+      CanonicalBits bits = root;
       rcx weight;
       if (!streamed_term(h + 1 + 6*j, bits, weight)) continue;
       StreamedColumn child = evaluate(bits);
@@ -123,7 +129,7 @@ extern "C" __global__ void streamed_stabilized(
   double density;
   for (int attempt = 0; attempt < 1024; ++attempt) {
     sector.initial(coeff ? rng : bootstrap, occ);
-    current = model.evaluate(canonical_mask(occ, ns));
+    current = model.evaluate(streamed_bits(occ, ns));
     density = current.density(d, independent, (coeff || independent) ? result : nullptr, coeff);
     if (!coeff || isfinite(density)) break;
   }
@@ -137,7 +143,7 @@ extern "C" __global__ void streamed_stabilized(
     const int size = count < 256 ? count : 256;
     for (int step = 0; step < skip + size; ++step) {
       double u = sector.propose(rng, occ, trial);
-      StreamedColumn next = model.evaluate(canonical_mask(trial, ns));
+      StreamedColumn next = model.evaluate(streamed_bits(trial, ns));
       double g = next.density(d, independent, nullptr, nullptr);
       if (sector.commit(occ, trial, u, density, g)) {
         current = next;
@@ -149,12 +155,13 @@ extern "C" __global__ void streamed_stabilized(
     if (!tid) for (int k = 0; k < 4; ++k) result[k] = pilot[k].scale(size);
     density = current.density(d, independent, result, nullptr);
   }
-  if (coeff && trace) trace += 3ULL * count;
+  const int words = (2*ns+63)/64;
+  if (coeff && trace) trace += (words+2ULL) * count;
   rcx block = rc(0,0);
   double mean = 0.;
   for (int step = 0; step < warm + count * interval; ++step) {
     double u = sector.propose(rng, occ, trial);
-    StreamedColumn next = model.evaluate(canonical_mask(trial, ns));
+    StreamedColumn next = model.evaluate(streamed_bits(trial, ns));
     double g = next.density(d, independent, result, coeff);
     if (sector.commit(occ, trial, u, density, g)) {
       current = next;
@@ -162,13 +169,14 @@ extern "C" __global__ void streamed_stabilized(
     }
     if (step < warm || (step+1-warm) % interval) continue;
     if (independent) {
-      int terms = model.image(canonical_mask(occ, ns), current);
+      int terms = model.image(streamed_bits(occ, ns), current);
       if (!tid && !coeff) result[3] += terms;
     }
     if (tid) continue;
     const int sample = (step-warm)/interval;
     if (trace) {
-      *trace++ = canonical_mask(occ, ns);
+      const CanonicalBits bits = streamed_bits(occ, ns);
+      for (int w = 0; w < words; ++w) *trace++ = bits.word[w];
       *trace++ = rng.state;
       *trace++ = rng.draws;
     }

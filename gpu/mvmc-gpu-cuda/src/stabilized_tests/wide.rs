@@ -1,6 +1,36 @@
 //! Independent C 1.5.0 chains exercising the highest occupied bit.
 use super::*;
 
+// Build only the regular input index table, never the expected results.
+// The C fixture uses a single translation-invariant parameter per distance.
+fn cyclic_input(root: &std::path::Path) -> std::path::PathBuf {
+    use std::{fs, io::Write};
+    let dir = std::env::temp_dir().join(format!("cuda-mobile256-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for entry in fs::read_dir(root).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|ext| ext == "def") {
+            fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut table = std::io::BufWriter::new(fs::File::create(dir.join("orbitalidx.def")).unwrap());
+    writeln!(table,"====================\nNOrbitalIdx 256\nComplexType 0\n====================\n====================").unwrap();
+    for i in 0..256 {
+        for j in 0..256 {
+            writeln!(table, "{i} {j} {} 1", (j + 256 - i) % 256).unwrap();
+        }
+    }
+    for i in 0..256 {
+        writeln!(table, "{i} 1").unwrap();
+    }
+    table.flush().unwrap();
+    dir
+}
+
+fn occupied(row: &[u64], i: usize) -> bool {
+    row[i / 64] & (1u64 << (i % 64)) != 0
+}
+
 fn model_and_trace(
     name: &str,
     ns: usize,
@@ -9,7 +39,9 @@ fn model_and_trace(
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/stabilized_809")
         .join(name);
-    let data = mvmc_core::ExpertInput::parse_namelist(root.join("namelist.def"))
+    let generated = (name == "mobile256").then(|| cyclic_input(&root));
+    let input = generated.as_ref().unwrap_or(&root);
+    let data = mvmc_core::ExpertInput::parse_namelist(input.join("namelist.def"))
         .unwrap()
         .prepare_phys_cal(
             Some(&root.join("initial.def")),
@@ -18,12 +50,15 @@ fn model_and_trace(
         )
         .unwrap()
         .data;
+    if let Some(dir) = generated {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     assert_eq!(
         (data.modpara.nsite, data.modpara.nelec),
         (ns as i64, ne as i64)
     );
     let spin = data.modpara.nex_update_path == 2;
-    assert_eq!(spin, name == "spin32");
+    assert_eq!(spin, name.starts_with("spin"));
     let model = CanonicalLanczos::prepare(data).unwrap();
     assert!(model.streamed);
     let trace = std::fs::read_to_string(root.join("order1.state"))
@@ -31,17 +66,19 @@ fn model_and_trace(
         .split_whitespace()
         .map(|n| n.parse::<u64>().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(trace.len(), 6 * model.keys);
-    let full = (1u64 << ns) - 1;
-    for chain in trace.chunks_exact(3 * model.keys) {
-        let rows = chain.as_chunks::<3>().0;
-        assert!(rows.iter().any(|row| row[0] & (1 << (2 * ns - 1)) != 0));
-        for &[key, _, _] in rows {
-            assert_eq!(key & !(full | (full << ns)), 0);
-            assert_eq!((key >> ns).count_ones(), ne as u32);
-            assert_eq!((key & full).count_ones(), ne as u32);
+    let width = model.trace_width();
+    assert_eq!(trace.len(), 2 * width * model.keys);
+    for chain in trace.chunks_exact(width * model.keys) {
+        assert!(chain
+            .chunks_exact(width)
+            .any(|row| occupied(row, 2 * ns - 1)));
+        for row in chain.chunks_exact(width) {
+            assert!((2 * ns..64 * (width - 2)).all(|i| !occupied(row, i)));
+            for offset in [0, ns] {
+                assert_eq!((0..ns).filter(|&i| occupied(row, i + offset)).count(), ne);
+            }
             if spin {
-                assert_eq!(key >> ns, full ^ (key & full));
+                assert!((0..ns).all(|i| occupied(row, i) != occupied(row, ns + i)));
             }
         }
     }
@@ -55,15 +92,15 @@ fn stabilized_wide_streams_both_directions_of_high_bit_hopping_and_exchange() {
         ("mobile32", 32, 16),
         ("dense32", 32, 26),
         ("spin32", 32, 16),
+        ("spin64", 64, 32),
+        ("mobile65", 65, 32),
     ] {
         let (model, trace, _) = model_and_trace(name, ns, ne);
-        assert_eq!(model.keys, 16);
-        let low = 1 << ns;
-        let high = 1 << (2 * ns - 1);
-        let ends = low | high;
-        let first = trace[0] & ends;
-        assert!(first == low || first == high, "{name}");
-        assert_eq!(trace[3 * (model.keys - 1)] & ends, first ^ ends, "{name}");
+        let last = &trace[model.trace_width() * (model.keys - 1)..];
+        assert_ne!(occupied(&trace, ns), occupied(&trace, 2 * ns - 1), "{name}");
+        for i in [ns, 2 * ns - 1] {
+            assert_ne!(occupied(&trace, i), occupied(last, i), "{name}");
+        }
     }
 }
 
@@ -91,6 +128,24 @@ fn stabilized_spin32_matches_c() {
     check_wide("spin32", 32, 16);
 }
 
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_spin64_matches_c() {
+    check_wide("spin64", 64, 32);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_mobile65_matches_c() {
+    check_wide("mobile65", 65, 32);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_mobile256_matches_c() {
+    check_wide("mobile256", 256, 8);
+}
+
 fn check_wide(name: &str, ns: usize, ne: usize) {
     let (model, trace, root) = model_and_trace(name, ns, ne);
     let read =
@@ -101,8 +156,11 @@ fn check_wide(name: &str, ns: usize, ne: usize) {
     assert_eq!(powers.lines().count(), 2);
     for (i, row) in [0, report.samples - 1].into_iter().zip(powers.lines()) {
         let mut fields = row.split_whitespace();
-        let key = fields.next().unwrap().parse::<u64>().unwrap();
-        assert_eq!(key, diag.trace[3 * i]);
+        let width = model.trace_width();
+        for w in 0..width - 2 {
+            let key = fields.next().unwrap().parse::<u64>().unwrap();
+            assert_eq!(key, diag.trace[width * i + w]);
+        }
         let expected = fields.map(|v| v.parse().unwrap()).collect::<Vec<_>>();
         check_numeric(
             &format!("{name} coefficient powers"),

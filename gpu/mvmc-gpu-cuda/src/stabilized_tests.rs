@@ -408,8 +408,8 @@ fn stabilized_opttrans_checks_all_planes_before_allocation() {
 #[test]
 fn stabilized_rejects_oversized_lattices_before_setup() {
     let mut data = load(&cases()[0]);
-    data.modpara.nsite = 33;
-    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..32 sites")));
+    data.modpara.nsite = 257;
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..256 sites")));
 }
 
 fn mobile16() -> std::path::PathBuf {
@@ -1101,14 +1101,13 @@ fn streamed_replay(
     let mut diag = Diagnostics::default();
     let replay = model.execute(engine, None, Some(&mut diag)).unwrap();
     assert_eq!(diag.powers.len(), 12 * report.samples);
-    assert_eq!(trace.len(), 6 * report.samples);
+    let width = model.trace_width();
+    assert_eq!(trace.len(), 2 * width * report.samples);
     assert_eq!(diag.trace.len(), trace.len());
     for (i, (got, want)) in diag
         .trace
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(trace.as_chunks::<3>().0)
+        .chunks_exact(width)
+        .zip(trace.chunks_exact(width))
         .enumerate()
     {
         assert_eq!(got, want, "{name} sample {i}: occupation, state, draws");
