@@ -633,9 +633,9 @@ fn resident_scope_accepts_rbm_factors() {
     fs::remove_dir_all(minimal.parent().unwrap()).unwrap();
 }
 
-/// A complex RBM definition is rejected before CUDA.
+/// A complex physical bias selects complex mode even with a real orbital table.
 #[test]
-fn resident_scope_rejects_a_complex_rbm_definition() {
+fn resident_scope_accepts_a_complex_rbm_definition() {
     let input = edited(
         "rbm-complex",
         &[
@@ -655,15 +655,13 @@ fn resident_scope_rejects_a_complex_rbm_definition() {
     );
     let data = parse(&input);
     mvmc_core::validation::validate_para_opt(&data).unwrap();
-    for result in [
-        Model::prepare(&input, &cfg()).map(|_| ()),
-        Model::prepare_physcal(&input, &cfg(), None).map(|_| ()),
+    for m in [
+        Model::prepare(&input, &cfg()).unwrap(),
+        Model::prepare_physcal(&input, &cfg(), None).unwrap(),
     ] {
-        let error = result.expect_err("complex RBM accepted");
-        assert!(
-            error.contains("complex mode does not support RBM"),
-            "{error}"
-        );
+        assert!(m.complex);
+        assert_eq!((m.nrbm, m.nneuron), (1, 0));
+        assert_eq!(&m.parameters[2 * m.nproj..][..2], &[0.125, 0.0625]);
     }
     fs::remove_dir_all(input.parent().unwrap()).unwrap();
 }
@@ -879,41 +877,38 @@ fn resident_scope_accepts_complex_normal_orbitals() {
     fs::remove_dir_all(edited_baseline.parent().unwrap()).unwrap();
 }
 
-/// Families without complex resident kernels stay rejected before CUDA in
-/// complex mode: RBM and SR-CG for Opt
-/// (PhysCal ignores NSRCG). A complex `ParaQPTrans` weight is still rejected
-/// in real mode, where C takes its real part (qp_real.c).
+/// Real RBM coefficients keep their imaginary lane in a complex model.
+#[test]
+fn resident_scope_accepts_real_rbm_with_complex_orbitals() {
+    let input = edited(
+        "complex-rbm",
+        &[
+            COMPLEX_ORBITAL,
+            (
+                "namelist.def",
+                "",
+                "ChargeRBM_PhysLayer chargerbm.def\nInChargeRBM_PhysLayer inchargerbm.def\n",
+            ),
+            ("chargerbm.def", "", CHARGE_RBM),
+            (
+                "inchargerbm.def",
+                "",
+                "===\nNChargeRBM_PhysLayer 1\n===\n===\n===\n0 0.125 0.0\n",
+            ),
+        ],
+    );
+    for m in [
+        Model::prepare(&input, &cfg()).unwrap(),
+        Model::prepare_physcal(&input, &cfg(), None).unwrap(),
+    ] {
+        assert!(m.complex);
+        assert_eq!(&m.parameters[2 * m.nproj..][..2], &[0.125, 0.]);
+    }
+    fs::remove_dir_all(input.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn resident_scope_rejects_complex_mode_families_before_cuda() {
-    const FAMILIES: &str = "resident GPU complex mode does not support";
-
-    let rbm: [Edit; 3] = [
-        (
-            "namelist.def",
-            "",
-            "ChargeRBM_PhysLayer chargerbm.def\nInChargeRBM_PhysLayer inchargerbm.def\n",
-        ),
-        ("chargerbm.def", "", CHARGE_RBM),
-        (
-            "inchargerbm.def",
-            "",
-            "===\nNChargeRBM_PhysLayer 1\n===\n===\n===\n0 0.125 0.0\n",
-        ),
-    ];
-    {
-        let tag = "complex-rbm";
-        let input = edited(tag, &[&[COMPLEX_ORBITAL][..], &rbm].concat());
-        let data = parse(&input);
-        mvmc_core::validation::validate_para_opt(&data).unwrap();
-        for result in [
-            Model::prepare(&input, &cfg()).map(|_| ()),
-            Model::prepare_physcal(&input, &cfg(), None).map(|_| ()),
-        ] {
-            let error = result.expect_err(&format!("{tag} accepted"));
-            assert!(error.contains(FAMILIES), "{tag}: {error}");
-        }
-        fs::remove_dir_all(input.parent().unwrap()).unwrap();
-    }
     // SR-CG: rejected for complex Opt, ignored by complex PhysCal.
     let cg = edited(
         "complex-cg",
@@ -1154,9 +1149,9 @@ fn resident_rbm_validator_separates_family_tags_from_coefficients() {
                     assert_eq!(x, -1, "{label}: entry {k}");
                 }
             }
-            validate_rbm_tables(ns, t, w, nneuron).unwrap();
+            validate_rbm_tables(ns, t, w, nneuron, false).unwrap();
             let reject = |tables: &[i32], weights: &[f64]| {
-                validate_rbm_tables(ns, tables, weights, nneuron).unwrap_err()
+                validate_rbm_tables(ns, tables, weights, nneuron, false).unwrap_err()
             };
             let tag = 4 * ns;
             for bad in [-1, 3] {

@@ -5,7 +5,7 @@
 // CalculateMAll_fcmp (PFAPACK zsktf2/utu2pfa/utu2inv, here
 // pfinv_plane<Cx<double>>), CalculateNewPfM2 and UpdateMAll_child_fcmp
 // (pfupdate.c), CalculateLogIP_fcmp (qp.c, log|ip|) and the vmcmake.c
-// acceptance exp(2 (Re(logIpNew - logIpOld) + LogProjRatio)). LogProjRatio
+// acceptance exp(2 Re(LogProjRatio + LogRBMRatio + logIpNew - logIpOld)). LogProjRatio
 // uses the real projection parameters (projection.c creal(Proj)).
 //
 // The proposal and decision contract is the Julia GPU tape of
@@ -108,14 +108,16 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     int spin_free, \
     double flip_fraction, \
     const int* bf_data, \
-    const rcx* bf_params, int tape_width, int projected_path
+    const rcx* bf_params, int tape_width, int projected_path, \
+    const int* rbm, const rcx* rbmw, rcx* theta, int nneuron
 #define MVMC_COMPLEX_HOP_FORWARD \
     ele, occ, inv, pf, aw, logip, \
     slater, weights, gutz, jast, params, tape, \
     total_hops, hop_off, n, ne, nsite, nqp, \
     ngutz, nproj, hops_done, rebuild, accepts, total_accepts, \
     error, valid, fac, work, loc, weighted_moves, exchange_fraction, dh, n2dh, n4dh, fsz, \
-    spin_free, flip_fraction, bf_data, bf_params, tape_width, projected_path
+    spin_free, flip_fraction, bf_data, bf_params, tape_width, projected_path, \
+    rbm, rbmw, theta, nneuron
 
 template <bool WarpUpdates>
 __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAMS) {
@@ -141,6 +143,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
   int* valid_w = valid + (size_t)w * nqp;
   rcx* fac_w = fac + (size_t)w * nqp * n * n;
   rcx* work_w = work + (size_t)w * nqp * n * n;
+  rcx* theta_w = rbm ? theta + (size_t)w * nneuron : nullptr;
   const unsigned int* tape_w = tape + (size_t)w * tape_width;
   const size_t tape_stride = tape_width * (size_t)gridDim.x;
   const int split = fsz ? n : ne;
@@ -228,6 +231,27 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       dh_delta = interval_dh_change(occ_w, dh, n2dh, n4dh, nsite, nproj, params,
                                     from, to, paired, reinterpret_cast<double*>(scratch));
     }
+    // C vmcmake.c applies UpdateRBMCnt in proposal order. The second
+    // electron goes back for an exchange and forward for path 6.
+    const int hops = exchange ? 2 : 1;
+    const int hop_i[2] = {ri, pfrom % nsite};
+    const int hop_j[2] = {rj, pto % nsite};
+    const int hop_s[2] = {from / nsite, pfrom / nsite};
+    double rbm_delta = 0.0;
+    if (rbm) {
+      // Only Re(LogRBMRatio) enters acceptance. Reuse the DH scratch
+      // for one real sum per warp after all DH readers have finished.
+      __syncthreads();
+      double part = resident_rbm_hidden_delta(rbm, rbmw, theta_w, nsite, nneuron,
+                                               hop_i, hop_j, hop_s, hops, tid, nt).re;
+      for (int d = 16; d; d >>= 1) part += __shfl_down_sync(0xffffffff, part, d);
+      if ((tid & 31) == 0) scratch[tid >> 5].re = part;
+      __syncthreads();
+      if (tid == 0) {
+        rbm_delta = resident_rbm_phys_delta(rbm, rbmw, nsite, hop_i, hop_j, hop_s, hops).re;
+        for (int i = 0; i < (nt >> 5); ++i) rbm_delta += scratch[i].re;
+      }
+    }
     if (tid == 0) {
       rcx ip_new = rc(0.0, 0.0);
       for (int q = 0; q < nqp; ++q) ip_new = rc_add(ip_new, rc_mul(weights[q], pfnew[q]));
@@ -243,7 +267,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
           (exchange || ri == rj
               ? 0.0
               : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta);
-      const double logratio = 2.0 * (proj + log_new - log_old);
+      const double logratio = 2.0 * (proj + rbm_delta + log_new - log_old);
       const double u = (double)t[mvw[2]] / 4294967296.0;
       int accept = rc_finite(ip_new) && !rc_zero(ip_new) && log(u) < logratio;
       if (bf_data) for (int q = 0; q < nqp; ++q) accept &= rc_finite(pfnew[q]) && !rc_zero(pfnew[q]);
@@ -267,6 +291,16 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       }
     }
     __syncthreads();
+    // Rejection leaves both lanes untouched. Keep the fields current even
+    // when an accepted exchange or singular candidate forces a refactor.
+    if (rbm && mvw[5]) {
+      for (int h = tid; h < nneuron; h += nt) {
+        rcx field = theta_w[h];
+        for (int k = 0; k < hops; ++k)
+          field = resident_rbm_hop(rbm, rbmw, nsite, nneuron, h, field, hop_i[k], hop_j[k], hop_s[k]);
+        theta_w[h] = field;
+      }
+    }
     if (mvw[5] && mvw[7]) {
       const int all =
           bf_data ? bf.refactor(inv_w, pf_w, pfnew, valid_w, occ_w, rs, n, nqp, fac_w, work_w, scratch)

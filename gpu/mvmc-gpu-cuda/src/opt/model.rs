@@ -506,8 +506,8 @@ impl Model {
         }
         let dh = crate::dh::tables(&data, ns)?;
         let (rbm, nneuron) = rbm_tables(&data)?;
-        if complex && nrbm > 0 {
-            return Err("resident GPU complex mode does not support RBM".into());
+        if data.backflow.is_some() && nrbm > 0 {
+            return Err("resident GPU BackFlow does not support RBM".into());
         }
         data.ensure_orbital_idx_matrix();
         let nsp = data.modpara.nsp_gauss_leg.max(1) as usize;

@@ -7,6 +7,8 @@
 // that vmcmake_real.c never saves. The resident path keeps the factor in
 // the wave function everywhere, as the complex C path does.
 //
+// The complex kernels reuse these scalar updates with stride=2 for each
+// component of the interleaved weights.
 // `rbm` tables (built by opt/model.rs; indices relative to the RBM block,
 // C RBM = Para + NProj; -1 means absent):
 //   [0, ns)            ChargeRBM_PhysLayerIdx[r]
@@ -33,13 +35,14 @@ __device__ inline const int* resident_rbm_coupling(const int* rbm, int ns, int H
 // C MakeRBMCnt for neuron h: theta = 0 + bias, then += sum_r W[r] x_r with
 // the coupling sum accumulated separately in site order (rbm.c:216-270).
 // x_r = n_up + n_down - 1 (charge), n_up - n_down (spin), 2 n_rs - 1 (general).
-__device__ inline double resident_rbm_make(const int* rbm, const double* wt, const int* occ,
+template<int stride = 1, typename Occ>
+__device__ inline double resident_rbm_make(const int* rbm, const double* wt, Occ occ,
                                            int ns, int H, int h) {
   const int family = resident_rbm_family(rbm, ns, h);
   const int b = rbm[4 * ns + H + h];
   const int* c = resident_rbm_coupling(rbm, ns, H, h);
   double theta = 0.0;
-  if (b >= 0) theta = __dadd_rn(theta, wt[b]);
+  if (b >= 0) theta = __dadd_rn(theta, wt[stride * b]);
   if (c[0] >= 0) {
     double sum = 0.0;
     const int width = family == 2 ? 2 * ns : ns;
@@ -47,7 +50,7 @@ __device__ inline double resident_rbm_make(const int* rbm, const double* wt, con
       const int x = family == 0 ? occ[rs] + occ[rs + ns] - 1
                   : family == 1 ? occ[rs] - occ[rs + ns]
                                 : 2 * occ[rs] - 1;
-      sum = __dadd_rn(sum, __dmul_rn(wt[c[rs]], (double)x));
+      sum = __dadd_rn(sum, __dmul_rn(wt[stride * c[rs]], (double)x));
     }
     theta = __dadd_rn(theta, sum);
   }
@@ -57,6 +60,7 @@ __device__ inline double resident_rbm_make(const int* rbm, const double* wt, con
 // C UpdateRBMCnt for neuron h of a hop ri -> rj with spin s (rbm.c:426-461):
 // subtract the source coupling, then add the destination coupling, scaled by
 // 1 (charge), 1-2s (spin) or 2 (general, at r + s*ns).
+template<int stride = 1>
 __device__ inline double resident_rbm_hop(const int* rbm, const double* wt, int ns, int H, int h,
                                           double theta, int ri, int rj, int s) {
   if (ri == rj) return theta;
@@ -64,12 +68,12 @@ __device__ inline double resident_rbm_hop(const int* rbm, const double* wt, int 
   const int* c = resident_rbm_coupling(rbm, ns, H, h);
   if (c[0] < 0) return theta;
   if (family == 2) {
-    theta = __dsub_rn(theta, __dmul_rn(2.0, wt[c[ri + s * ns]]));
-    return __dadd_rn(theta, __dmul_rn(2.0, wt[c[rj + s * ns]]));
+    theta = __dsub_rn(theta, __dmul_rn(2.0, wt[stride * c[ri + s * ns]]));
+    return __dadd_rn(theta, __dmul_rn(2.0, wt[stride * c[rj + s * ns]]));
   }
   const double k = family == 1 ? (double)(1 - 2 * s) : 1.0;
-  theta = __dsub_rn(theta, __dmul_rn(k, wt[c[ri]]));
-  return __dadd_rn(theta, __dmul_rn(k, wt[c[rj]]));
+  theta = __dsub_rn(theta, __dmul_rn(k, wt[stride * c[ri]]));
+  return __dadd_rn(theta, __dmul_rn(k, wt[stride * c[rj]]));
 }
 
 // Real part of C LogRBMRatio's per-neuron terms (rbm.c:139-160) for real
@@ -87,6 +91,7 @@ __device__ inline double resident_rbm_log_cosh_ratio(double tnew, double told) {
 // two hops (ri[k] -> rj[k], spin s[k]). Counter changes follow UpdateRBMCnt;
 // coinciding counters are merged and summed in ascending index order, as C
 // sums over every idx (the unchanged ones contribute +-0).
+template<int stride = 1>
 __device__ inline double resident_rbm_phys_delta(const int* rbm, const double* wt, int ns,
                                                  const int* ri, const int* rj, const int* s,
                                                  int hops) {
@@ -120,7 +125,7 @@ __device__ inline double resident_rbm_phys_delta(const int* rbm, const double* w
     for (int k = 0; k < count; ++k)
       if (idx[k] > last && (best < 0 || idx[k] < idx[best])) best = k;
     last = idx[best];
-    if (d[best] != 0) z = __dadd_rn(z, __dmul_rn(wt[idx[best]], (double)d[best]));
+    if (d[best] != 0) z = __dadd_rn(z, __dmul_rn(wt[stride * idx[best]], (double)d[best]));
   }
   return z;
 }

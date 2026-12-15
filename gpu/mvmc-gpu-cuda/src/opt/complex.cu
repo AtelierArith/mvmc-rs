@@ -97,7 +97,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
     const int* cfg, const int* occ, int fsz, const double* sample_weights,
-    const rcx* opt_trans_fix, int nopt, int samples) {
+    const rcx* opt_trans_fix, int nopt, int samples, int nrbm) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
@@ -115,6 +115,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     }
     return;
   }
+  if (p < nproj + nrbm) return; // Written by opt_rbm_diff.
   rcx sum = rc(0.0, 0.0);
   const bool sector = p >= np - nopt;
   if (sector) {
@@ -163,13 +164,49 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
   }
 }
 
-// opt_energy_terms with complex tables. C locgrn.c GreenFunc1/GreenFunc2 return
-// conj(ProjRatio ip_new / ip) = <psi|O|x>/<psi|x>, so value = conj(exp(dproj) newip / ip).
+// C locgrn.c applies the right hop before the left, then takes one RBM
+// ratio for the completed operator. GreenFuncN rebuilds the moved hidden
+// fields from the final occupation, including for repeated site indices.
+__device__ rcx opt_rbm_log_ratio_c(const int* op, const int* payload, const int* rs,
+    int n, int ns, const int* rbm, const rcx* wt, const rcx* theta, int nh, int lane) {
+  rcx z = rc(0, 0);
+  if (op[6] < 0) {
+    const int* pairs = payload + op[0];
+    const NBodyOcc after{rs, ns, n};
+    for (int k = -op[6] - 1 - lane; k >= 0; k -= 32) {
+      const int a = pairs[2*k+1] % ns, b = pairs[2*k] % ns, s = pairs[2*k] / ns;
+      z = rc_add(z, resident_rbm_phys_delta(rbm, wt, ns, &a, &b, &s, 1));
+    }
+    for (int h = lane; h < nh; h += 32) {
+      const rcx moved = resident_rbm_make(rbm, wt, after, ns, nh, h);
+      z = rc_add(z, resident_rbm_log_cosh_ratio(moved, theta[h]));
+    }
+  } else {
+    const bool two = op[6] == 2;
+    const int ri[2] = {two ? op[4] : op[1], op[1]}, rj[2] = {two ? op[3] : op[0], op[0]};
+    const int spin[2] = {two ? op[5] : op[2], op[2]};
+    z = resident_rbm_hidden_delta(rbm, wt, theta, ns, nh, ri, rj, spin, two + 1, lane, 32);
+    if (!lane) z = rc_add(z, resident_rbm_phys_delta(rbm, wt, ns, ri, rj, spin, two + 1));
+  }
+  return rc_warp_sum(z);
+}
+
+// C GreenFunc1/2/N conjugate the complete ratio, including the RBM phase.
+__device__ rcx opt_green_c(rcx newip, rcx ip, double delta, const rcx* rbm_log) {
+  if (!rbm_log) return rc_conj(rc_scale(rc_div(newip, ip), exp(delta)));
+  rcx phase;
+  sincos(rbm_log->im, &phase.im, &phase.re);
+  const rcx proj = rc_scale(rc_scale(phase, exp(rbm_log->re)), exp(delta));
+  return rc_conj(rc_div(rc_mul(proj, newip), ip));
+}
+
+// opt_energy_terms with complex tables.
 extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const int* cfg,
     const int* occ, const int* lookup, const rcx* overlaps, const int* gutz, const int* jast,
     const double* proj, const rcx* slater, const rcx* weights, const rcx* inv, const rcx* pf,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error,
-    const int* valid, int fsz, int projected_path, const int* dh, int n2dh, int n4dh) {
+    const int* valid, int fsz, int projected_path, const int* dh, int n2dh, int n4dh,
+    const int* rbm, const rcx* rbmw, const rcx* theta, int nh) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= terms * batch || *error) return;
@@ -222,7 +259,10 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     }
     newip = rc_add(newip, rc_mul(weights[q], rc_mul(ratio, pf[w * nq + q])));
   }
-  if (!lane) values[index] = rc_conj(rc_scale(rc_div(newip, overlaps[w]), exp(delta)));
+  rcx rbm_log;
+  if (rbm) rbm_log = opt_rbm_log_ratio_c(op, nullptr, nullptr, n, ns, rbm, rbmw,
+                                          theta + (size_t)w * nh, nh, lane);
+  if (!lane) values[index] = opt_green_c(newip, overlaps[w], delta, rbm ? &rbm_log : nullptr);
 }
 
 // opt_energy_fallback with complex full Pfaffians of the moved configuration.
@@ -232,7 +272,8 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
     const double* proj, const rcx* slater, const rcx* weights, const int* valid, rcx* fac,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error, int fsz,
     const int* bf_data, const rcx* bf_params, int has_nbody, const double* sample_weights,
-    int projected_path, const int* dh, int n2dh, int n4dh) {
+    int projected_path, const int* dh, int n2dh, int n4dh,
+    const int* rbm, const rcx* rbmw, const rcx* theta, int nh) {
   int w = blockIdx.x, tid = threadIdx.x, n = 2 * ne, n2 = 2 * ns, split = fsz ? n : ne;
   if (w>=batch || *error || (sample_weights && sample_weights[w]==0.0)) return;
   const bool fast=!bf_data && opt_all_valid(valid,w,nq);
@@ -294,7 +335,12 @@ extern "C" __global__ void opt_energy_fallback_c(rcx* values, const int* ops, co
       const rcx p = rc_block_pfaffian(A, n, vec, vec + n);
       if (!tid) s_ip = rc_add(s_ip, rc_mul(weights[q], p));
     }
-    if (!tid) values[(size_t)w * terms + t] = rc_conj(rc_scale(rc_div(s_ip, overlaps[w]), exp(s_delta)));
+    rcx rbm_log;
+    if (rbm && tid < 32)
+      rbm_log = opt_rbm_log_ratio_c(op, ops + 7*(size_t)terms, rs, n, ns, rbm, rbmw,
+                                    theta + (size_t)w * nh, nh, tid);
+    if (!tid) values[(size_t)w * terms + t] =
+        opt_green_c(s_ip, overlaps[w], s_delta, rbm ? &rbm_log : nullptr);
     __syncthreads();
   }
 }
@@ -341,8 +387,11 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
 extern "C" __global__ void opt_gauge_c(double* params, double* projection, int np, int ng,
     int nj, int nproj, int shift, const int* error, int slater_offset,
     rcx* weights, const rcx* opt_trans_fix, int nq, int nopt,
-    int n2, int n4, int shift2, int shift4) {
+    int n2, int n4, int shift2, int shift4, rcx* rbmw, int nrbm) {
   if (threadIdx.x || blockIdx.x || *error) return;
+  // The Slater offset includes BackFlow, so only copy the explicit RBM block.
+  for (int p = 0; p < nrbm; ++p)
+    rbmw[p] = reinterpret_cast<const rcx*>(params)[nproj + p];
   const int slater_end = np - nopt;
   // nj counts charge Jastrow parameters only. Spin Jastrow precedes DH.
   opt_shift_dh<2>(params, ng, nproj - 6*n2 - 10*n4, n2, n4, shift2, shift4);

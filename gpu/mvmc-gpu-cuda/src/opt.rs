@@ -70,6 +70,8 @@ pub(crate) const SOURCE: &str = concat!(
     "\n",
     include_str!("resident_complex.cuh"),
     "\n",
+    include_str!("resident_rbm_complex.cuh"),
+    "\n",
     include_str!("resident_backflow.cuh"),
     "\n",
     include_str!("opt/sector.cuh"),
@@ -230,7 +232,7 @@ pub struct OptResult {
 }
 
 /// Optimize real normal-orbital Gutzwiller/Jastrow inputs, including DH2/DH4,
-/// real RBM factors, real OptTrans weights, local spins and `NExUpdatePath`
+/// RBM factors, OptTrans weights, local spins and `NExUpdatePath`
 /// 1/2 exchanges, with direct SR or, for `NSRCG != 0`, the C SR-CG algorithm.
 /// Complex normal-orbital inputs (Gutzwiller/Jastrow, complex QP weights and
 /// coefficients, exchanges and projected paths 4–6) use C's complex path with direct SR (#678).
@@ -626,7 +628,7 @@ impl State {
         resident.set_rbm(
             backend,
             &model.rbm,
-            &model.parameters[model.nproj..model.nproj + model.nrbm],
+            &model.parameters[lanes * model.nproj..lanes * (model.nproj + model.nrbm)],
             model.nneuron,
         )?;
         let cg_limit = if derivatives && model.data.modpara.nsrcg != 0 {
@@ -859,7 +861,7 @@ impl State {
             return Ok(());
         }
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
-        // SAFETY: theta holds walkers*nneuron FP64 values, occ walkers*2*ns i32.
+        // SAFETY: theta holds walkers*nneuron model scalars, occ walkers*2*ns i32.
         unsafe {
             exec.launch(
                 module.function("opt_rbm_theta")?,
@@ -875,6 +877,7 @@ impl State {
                     i(r.nneuron),
                     i(s.geom.walkers),
                     p(&self.resident.error)?,
+                    Arg::I(i32::from(self.model.complex)),
                 ],
             )
         }
@@ -1116,7 +1119,10 @@ impl State {
                         self.resident.dh_ptr(exec)?,
                         i(m.n2),
                         i(m.n4),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(self.resident.rbm_args(exec)?)
+                    .collect::<Vec<_>>(),
                 )
             };
         }
@@ -1221,7 +1227,10 @@ impl State {
                         self.resident.dh_ptr(exec)?,
                         i(m.n2),
                         i(m.n4),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(self.resident.rbm_args(exec)?)
+                    .collect::<Vec<_>>(),
                 )?;
             }
             return self.energy_fallback(exec, module, values, operators, terms, has_nbody);
@@ -1429,27 +1438,7 @@ impl State {
                     i(m.nopt),
                 ],
             )?;
-            if let Some(r) = &self.resident.rbm {
-                exec.launch(
-                    module.function("opt_rbm_diff")?,
-                    (w.div_ceil(64) as u32, 1, 1),
-                    64,
-                    0,
-                    &[
-                        self.sample_ptr(exec, &b.derivatives, m.sr_dimension())?,
-                        p(&s.occ)?,
-                        p(&r.theta)?,
-                        p(&r.tables)?,
-                        i(m.np),
-                        i(m.nproj),
-                        i(m.nrbm),
-                        i(m.ns),
-                        i(r.nneuron),
-                        i(w),
-                        p(&self.resident.error)?,
-                    ],
-                )?;
-            }
+            self.rbm_diff(exec, module)?;
             let terms = m.energies.len();
             if terms > 0 {
                 self.energy_terms(
@@ -1475,6 +1464,42 @@ impl State {
                     p(&self.resident.error)?,
                 ],
             )?;
+        }
+        Ok(())
+    }
+
+    fn rbm_diff(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
+        let m = &self.model;
+        let b = &self.buffers;
+        let s = &self.resident.sampler;
+        let w = s.geom.walkers;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        // SAFETY: one thread per walker writes only its RBM columns, in
+        // both stacked rows for complex SR, or a single row for real SR.
+        unsafe {
+            if let Some(r) = &self.resident.rbm {
+                exec.launch(
+                    module.function("opt_rbm_diff")?,
+                    (w.div_ceil(64) as u32, 1, 1),
+                    64,
+                    0,
+                    &[
+                        self.sample_ptr(exec, &b.derivatives, m.sr_dimension())?,
+                        p(&s.occ)?,
+                        p(&r.theta)?,
+                        p(&r.tables)?,
+                        i(m.np),
+                        i(m.nproj),
+                        i(m.nrbm),
+                        i(m.ns),
+                        i(r.nneuron),
+                        i(w),
+                        p(&self.resident.error)?,
+                        i(if m.complex { self.samples } else { 0 }),
+                        self.sample_weight_args(exec)?[0],
+                    ],
+                )?;
+            }
         }
         Ok(())
     }
@@ -1535,8 +1560,10 @@ impl State {
                     if m.nopt == 0 { Arg::P(0) } else { p(&b.fix)? },
                     i(m.nopt),
                     i(self.samples),
+                    i(m.nrbm),
                 ],
             )?;
+            self.rbm_diff(exec, module)?;
             let terms = m.energies.len() / 2;
             if terms > 0 {
                 self.energy_terms(
@@ -1802,6 +1829,8 @@ impl State {
                         i(m.n4),
                         Arg::I(i32::from(m.shift_dh2)),
                         Arg::I(i32::from(m.shift_dh4)),
+                        self.resident.rbm_args(exec)?[1],
+                        i(m.nrbm),
                     ],
                 )?;
             } else {

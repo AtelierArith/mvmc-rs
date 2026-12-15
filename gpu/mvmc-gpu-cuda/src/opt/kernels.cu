@@ -733,43 +733,73 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
   }
 }
 
-// C MakeRBMCnt hidden fields of every walker from its occupation table: one
-// thread per (walker, neuron), in C operation order (resident_rbm_make).
+// C MakeRBMCnt. Each field uses the same ordered site fold in each lane.
 extern "C" __global__ void opt_rbm_theta(double* theta,const int* occ,const int* rbm,
-    const double* rbmw,int ns,int nh,int batch,const int* error) {
+    const double* rbmw,int ns,int nh,int batch,const int* error,int complex_mode) {
   int k=blockIdx.x*blockDim.x+threadIdx.x;
   if(k>=batch*nh || *error) return;
   int w=k/nh,h=k%nh;
-  theta[k]=resident_rbm_make(rbm,rbmw,occ+(size_t)w*2*ns,ns,nh,h);
+  const int* x=occ+(size_t)w*2*ns;
+  if(complex_mode)
+    reinterpret_cast<rcx*>(theta)[k]=resident_rbm_make(rbm,reinterpret_cast<const rcx*>(rbmw),x,ns,nh,h);
+  else theta[k]=resident_rbm_make(rbm,rbmw,x,ns,nh,h);
 }
 
-// Real part of C RBMDiff (rbm.c:325-385) into the RBM columns of O, one
-// thread per walker in C order: physical counters (C MakeRBMCnt sums), then
-// per neuron tanh(theta) into its hidden coefficient and x_r tanh(theta)
-// into its couplings. Tied indices accumulate in that order.
+// ctanh(x+iy) with denominator sinh²(x)+cos²(y), scaled by exp(-2|x|)
+// to avoid overflow in strongly polarized hidden fields.
+__device__ inline rcx opt_rbm_tanh(rcx z) {
+  const double scale=exp(-fabs(z.re));
+  const double sh=copysign(-0.5*expm1(-2.0*fabs(z.re)),z.re);
+  const double ch=0.5*(1.0+scale*scale), c=scale*cos(z.im);
+  const double denom=sh*sh+c*c;
+  return rc(sh*ch/denom,scale*sin(z.im)*c/denom);
+}
+
+// C RBMDiff (rbm.c:325-385). One thread per walker preserves index
+// accumulation order for tied parameters. Complex SR stacks Re O and Im O
+// over all samples and stores the imaginary parameter derivative i O.
 extern "C" __global__ void opt_rbm_diff(double* O,const int* occ,const double* theta,
-    const int* rbm,int np,int nproj,int nrbm,int ns,int nh,int batch,int* error) {
+    const int* rbm,int np,int nproj,int nrbm,int ns,int nh,int batch,int* error,
+    int samples,const double* sample_weights) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
-  if(w>=batch || *error) return;
-  double* o=O+(size_t)w*np+nproj;
+  if(w>=batch || *error || (sample_weights && sample_weights[w]==0.0)) return;
+  const int stride=samples?2:1;
+  double* o=O+((size_t)w*np+nproj)*stride;
+  double* im=samples?o+(size_t)samples*2*np:nullptr;
   const int* x=occ+(size_t)w*2*ns;
-  for(int p=0;p<nrbm;++p) o[p]=0.0;
-  for(int r=0;r<ns;++r) {
-    if(rbm[r]>=0) o[rbm[r]]+=(double)(x[r]+x[r+ns]-1);
-    if(rbm[ns+r]>=0) o[rbm[ns+r]]+=(double)(x[r]-x[r+ns]);
+  for(int p=0;p<nrbm;++p) {
+    o[stride*p]=0.0;
+    if(im) im[2*p]=0.0;
   }
-  for(int rs=0;rs<2*ns;++rs) if(rbm[2*ns+rs]>=0) o[rbm[2*ns+rs]]+=(double)(2*x[rs]-1);
+  auto add=[&](int p,rcx z) {
+    if(p<0) return;
+    o[stride*p]+=z.re;
+    if(im) im[2*p]+=z.im;
+  };
+  for(int r=0;r<ns;++r) {
+    add(rbm[r],rc(x[r]+x[r+ns]-1,0));
+    add(rbm[ns+r],rc(x[r]-x[r+ns],0));
+  }
+  for(int rs=0;rs<2*ns;++rs) add(rbm[2*ns+rs],rc(2*x[rs]-1,0));
   for(int h=0;h<nh;++h) {
     const int family=resident_rbm_family(rbm,ns,h),b=rbm[4*ns+nh+h];
     const int* c=resident_rbm_coupling(rbm,ns,nh,h);
-    const double t=tanh(theta[(size_t)w*nh+h]);
-    if(b>=0) o[b]=__dadd_rn(o[b],t);
+    const size_t k=(size_t)w*nh+h;
+    const rcx t=im?opt_rbm_tanh(reinterpret_cast<const rcx*>(theta)[k]):rc(tanh(theta[k]),0);
+    add(b,t);
     if(c[0]<0) continue;
     const int width=family==2?2*ns:ns;
     for(int rs=0;rs<width;++rs) {
       const int xi=family==0?x[rs]+x[rs+ns]-1:family==1?x[rs]-x[rs+ns]:2*x[rs]-1;
-      o[c[rs]]=__dadd_rn(o[c[rs]],__dmul_rn((double)xi,t));
+      add(c[rs],rc_scale(t,xi));
     }
   }
-  for(int p=0;p<nrbm;++p) if(!isfinite(o[p])) atomicCAS(error,0,RESIDENT_DERIVATIVES);
+  for(int p=0;p<nrbm;++p) {
+    if(im) {
+      o[2*p+1]=-im[2*p];
+      im[2*p+1]=o[2*p];
+    }
+    if(!isfinite(o[stride*p]) || (im && !isfinite(im[2*p])))
+      atomicCAS(error,0,RESIDENT_DERIVATIVES);
+  }
 }

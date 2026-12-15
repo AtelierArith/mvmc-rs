@@ -9,7 +9,7 @@
 //! trajectory is the complex Opt replay; complex PhysCal and Opt both use
 //! immediate C rank-two updates.
 use super::*;
-use crate::opt::complex_tests::{budget, complex, input, replay, Cpu};
+use crate::opt::complex_tests::{budget, complex, input, rbm_input, replay, Cpu};
 use crate::opt::dh_tests::{arrays, tape};
 use mvmc_core::observables::{green_func1, green_func2};
 use num_complex::Complex64;
@@ -243,6 +243,87 @@ fn assert_physcal_input(name: &str, path: &std::path::Path) {
 }
 
 #[test]
+#[ignore = "requires CUDA for complex RBM PhysCal operator values and taped exchanges"]
+fn resident_physcal_complex_rbm_matches_cpu_c_order() {
+    let path = rbm_input("complex-rbm-physcal");
+    assert_physcal_input("complex-rbm-L16", &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for complex RBM full Pfaffian and N-body Green ratios"]
+fn resident_physcal_complex_rbm_full_endpoints() {
+    use mvmc_core::sampling::projection::log_proj_ratio;
+    use mvmc_core::sampling::rbm::{log_rbm_ratio, make_rbm_cnt, RbmConfig};
+
+    let path = rbm_input("complex-rbm-endpoints");
+    with_runtime(0, |backend| {
+        let config = OptConfig {
+            walkers: Some(1),
+            nsteps: 1,
+            seed: Some(79),
+            ..Default::default()
+        };
+        let model = Model::prepare_physcal(&path, &config, None)?;
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+        state.initialize(backend)?;
+        let cfg = state.resident.snapshot(backend)?.ele;
+        let m = &state.model;
+        let old = cpu.evaluate(&cfg);
+        let rbm = RbmConfig::from(&m.data);
+        let fields = |cfg: &[i32]| make_rbm_cnt(&arrays(cfg, m.ns, m.ne).2, &rbm);
+        let original = fields(&cfg);
+        // Distinct occupied sources and vacant destinations ensure every
+        // prefix is allowed. No GreenFuncN reduction to a lower order.
+        let mut moved = cfg.clone();
+        let mut factors = vec![];
+        let mut expected = vec![];
+        let mut holes = (0..m.ns).filter(|&r| !cfg[..m.ne].contains(&(r as i32)));
+        for i in 0..3 {
+            let dst = holes.next().unwrap();
+            factors.push([dst, 0, cfg[i] as usize, 0]);
+            moved[i] = dst as i32;
+            let new = cpu.evaluate(&moved);
+            let log = log_rbm_ratio(&fields(&moved), &original, &rbm);
+            assert!(log.im.sin().abs() > 1e-4);
+            let proj = log_proj_ratio(&new.counts, &old.counts, &m.data).exp();
+            let ratio = (log.exp() * proj * new.ip / old.ip).conj();
+            // Full refactors incur roundoff at both endpoints.
+            expected.push((ratio, budget(0, cfg.len(), old.kappa + new.kappa)));
+        }
+        let mut ops = vec![moved[0], cfg[0], 0, 0, 0, 0, 1];
+        ops.extend([moved[0], cfg[0], 0, moved[1], cfg[1], 0, 2]);
+        let mut payload = vec![];
+        crate::opt::model::append_nbody(&mut ops, &mut payload, m.ns, &factors)?;
+        ops.extend(payload);
+        let mut actual = [0.0; 6];
+        with_raw_exec(backend, "complex.rbm.endpoints", |exec| {
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            state.prepare_observation(exec, &module)?;
+            let mask = state.buffers.ratio_planes.as_ref().unwrap();
+            let operators = upload(exec, &ops)?;
+            let values = exec.alloc_f64(actual.len())?;
+            // SAFETY: one walker with nq i32 flags and three complex results.
+            // Force full Pfaffians for the two shorter operators as well.
+            unsafe { exec.zero_bytes(exec.ptr(mask)?, 4 * m.nq)? };
+            state.energy_fallback(exec, &module, &values, &operators, 3, true)?;
+            unsafe { exec.download(&mut actual, exec.ptr(&values)?) }
+        })
+        .map_err(|e| e.to_string())?;
+        for (got, (want, tol)) in complex(&actual).into_iter().zip(expected) {
+            assert!(
+                (got - want).norm() <= 1e-13 + tol * want.norm(),
+                "{got} vs {want}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
 #[ignore = "requires CUDA; complex L16 PhysCal operator values against the CPU C-order path"]
 fn resident_physcal_complex_l16_matches_cpu_c_order() {
     assert_physcal("hubbard_complex_L16");
@@ -257,7 +338,12 @@ fn resident_physcal_complex_l128_matches_cpu_c_order() {
 #[test]
 #[ignore = "requires CUDA; 20-window complex PhysCal repeatability and residency"]
 fn resident_physcal_complex_repeats_twenty_windows() {
-    for name in ["hubbard_complex_L16", "hubbard_complex_L128"] {
+    let rbm = rbm_input("complex-rbm-physcal-repeat");
+    for (name, path) in [
+        ("complex-rbm-L16", rbm.clone()),
+        ("hubbard_complex_L16", input("hubbard_complex_L16")),
+        ("hubbard_complex_L128", input("hubbard_complex_L128")),
+    ] {
         let config = PhysCalConfig {
             walkers: Some(64),
             nsamples: Some(20),
@@ -268,10 +354,10 @@ fn resident_physcal_complex_repeats_twenty_windows() {
             ..Default::default()
         };
         let start = std::time::Instant::now();
-        let first = run_gpu_phys_cal_from_namelist(input(name), config.clone()).unwrap();
+        let first = run_gpu_phys_cal_from_namelist(&path, config.clone()).unwrap();
         let first_seconds = start.elapsed().as_secs_f64();
         run_gpu_phys_cal_from_namelist(
-            input(name),
+            &path,
             PhysCalConfig {
                 seed: Some(23),
                 nsamples: Some(1),
@@ -280,7 +366,7 @@ fn resident_physcal_complex_repeats_twenty_windows() {
         )
         .unwrap();
         let start = std::time::Instant::now();
-        let second = run_gpu_phys_cal_from_namelist(input(name), config.clone()).unwrap();
+        let second = run_gpu_phys_cal_from_namelist(&path, config.clone()).unwrap();
         let second_seconds = start.elapsed().as_secs_f64();
         let all = |r: &PhysCalResult| -> Vec<f64> {
             [r.energy, r.energy_imag]
@@ -309,7 +395,7 @@ fn resident_physcal_complex_repeats_twenty_windows() {
             ..Default::default()
         };
         let (traffic, seconds) = with_runtime(0, |backend| {
-            let model = Model::prepare_physcal(&input(name), &sampling, None)?;
+            let model = Model::prepare_physcal(&path, &sampling, None)?;
             let operators = Operators::prepare(&model)?;
             let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
             state.resident.delayed_updates = false;
@@ -339,6 +425,7 @@ fn resident_physcal_complex_repeats_twenty_windows() {
             first.energy, first.energy_imag
         );
     }
+    std::fs::remove_dir_all(rbm.parent().unwrap()).unwrap();
 }
 
 #[test]
