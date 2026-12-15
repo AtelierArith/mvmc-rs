@@ -70,3 +70,26 @@ scope and `device.rs`) are not vendored; see the origin commit above.
   recorded in the commit history.
 
 Keep this file in sync when updating the copy.
+
+## Reproducing module cache checks (#1053)
+
+From `gpu/mvmc-gpu-cuda` with CUDA and NVRTC available, run
+
+```sh
+cargo nextest run --locked --run-ignored only -E 'test(fmad_tests) | test(resident_tensor_buffers)'
+```
+
+The subprocess test runs the small FMA probe using the production loader.
+Each child requests it in two raw scopes from distinct strings with equal bytes.
+Both disk and memory hits count toward `artifact_cache_hits()`. Compare the
+counter changes for each scope separately.
+
+| Request | Compile attempts | Artifact hits | Module loads |
+| --- | ---: | ---: | ---: |
+| First process with an empty temporary directory | 1 | 0 | 1 |
+| New process with that directory | 0 | 1 | 1 |
+| Each new process with `TENFERRO_CUDA_ARTIFACT_CACHE=none` | 1 | 0 | 1 |
+| Second scope in any of those processes | 0 | 1 | 0 |
+
+The other tests cover the full interval, optimization and measurement modules,
+the FMA-enabled control and cache separation across runtime owners.
