@@ -1,12 +1,11 @@
 //! Batched Pfaffian and inverse of the real, non-FSZ measurement (issues #613, #785).
 //!
-//! tenferro 0.13 has no skew-symmetric factorization or Pfaffian operation
-//! (tensor4all/colmat-rs#389), so [`pfaffian_inverse_in_place`] runs the pure-Rust PfaPack
-//! sequence of C `CalculateMAll` (`dsktf2`, `utu2pfa_real`, `utu2inv_real`) on the caller's
-//! planes. Each plane keeps the scalar C operation order; independent planes are distributed
-//! over the bounded inner Rayon pool (#586), so the results do not depend on the thread count.
+//! Each worker uses the same real rebuild as the sampler, including the colmat
+//! dispatch at n >= 128 and C-order recovery on provider failure (#1048).
+//! The bounded inner Rayon pool distributes independent planes in input order.
 
-use pfapack::{utu2inv_real, PivotIndex1Based, SqMat};
+use crate::pfaffian::{rebuild_real, RealRebuildError};
+use crate::state::{PfaPackMode, PfaPackWorkspace};
 
 /// Outcome of one plane (pfapack semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +17,7 @@ pub enum PlaneOutcome {
         /// 1-based row.
         row: usize,
     },
-    /// The Pfaffian is not finite.
+    /// The Pfaffian or a recovered inverse entry is not finite.
     NonFinite,
 }
 
@@ -31,14 +30,9 @@ pub struct PfBatch {
     pub outcome: Vec<PlaneOutcome>,
 }
 
-type PlaneScratch = (Vec<PivotIndex1Based>, Vec<f64>, Vec<f64>);
 thread_local! {
-    // Each worker retains only its pivots and inversion scratch. dsktf2 resets
-    // pivots and utu2inv resets its full workspace before reading it, so failed
-    // planes and changes of matrix size cannot supply numerical input later.
-    static PLANE_SCRATCH: std::cell::RefCell<PlaneScratch> = const {
-        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
-    };
+    static PLANE_SCRATCH: std::cell::RefCell<PfaPackWorkspace> =
+        std::cell::RefCell::new(PfaPackWorkspace::new(2, PfaPackMode::RealOnly));
 }
 
 /// Replace each of the `planes` column-major `n x n` skew-symmetric planes in `x` by its true
@@ -56,10 +50,6 @@ pub fn pfaffian_inverse_in_place(x: &mut [f64], n: usize, planes: usize) -> PfBa
     );
     assert_eq!(x.len(), n * n * planes, "buffer length");
     let plane_len = n * n;
-    // Each plane has its own factorization, inverse and status. Keep the
-    // scalar PfaPack sequence, but distribute independent planes across the
-    // same bounded inner pool used by calc_m_all (#586). The disjoint output
-    // windows retain input order, including failed/non-finite planes.
     let mut results = vec![(0.0, PlaneOutcome::Ok); planes];
     crate::threading::qp_update(
         &mut results,
@@ -71,40 +61,18 @@ pub fn pfaffian_inverse_in_place(x: &mut [f64], n: usize, planes: usize) -> PfBa
         crate::pfaffian::pfaffian_qp_cost_ns(n),
         || (),
         |_, _, result_slot, a| {
-            PLANE_SCRATCH.with_borrow_mut(|(pivots, vt, work)| {
-                pivots.resize(n, PivotIndex1Based(0));
-                let result = {
-                    let mut view = SqMat::new(&mut *a, n);
-                    crate::pfaffian::factor_real(&mut view, pivots)
-                };
-                match result {
-                    Err(info) => {
+            PLANE_SCRATCH.with_borrow_mut(|ws| {
+                *result_slot = match rebuild_real::<false>(a, n, ws) {
+                    Ok(value) => (value, PlaneOutcome::Ok),
+                    Err(RealRebuildError::ZeroPivot(row)) => {
                         a.fill(0.0);
-                        *result_slot = (0.0, PlaneOutcome::ZeroPivot { row: info });
+                        (0.0, PlaneOutcome::ZeroPivot { row })
                     }
-                    Ok((value, recovered)) => {
-                        // Worker-local scratch is reused across batches.
-                        // utu2inv resets its full matrix workspace;
-                        // failed/non-finite planes cannot leak into the next one.
-                        vt.resize(n.saturating_sub(1), 0.0);
-                        work.resize(n * n, 0.0);
-                        {
-                            let mut view = SqMat::new(&mut *a, n);
-                            let mut m_work = SqMat::new(work, n);
-                            utu2inv_real(&mut view, pivots, vt, &mut m_work);
-                        }
-                        // `a` now holds X^-1 (X * invM = I) for the matrix as given
-                        let outcome = if value.is_finite()
-                            && (!recovered || a.iter().all(|x| x.is_finite()))
-                        {
-                            PlaneOutcome::Ok
-                        } else {
-                            a.fill(0.0);
-                            PlaneOutcome::NonFinite
-                        };
-                        *result_slot = (value, outcome);
+                    Err(RealRebuildError::NonFinite(value)) => {
+                        a.fill(0.0);
+                        (value, PlaneOutcome::NonFinite)
                     }
-                }
+                };
             })
         },
     );
@@ -115,7 +83,7 @@ pub fn pfaffian_inverse_in_place(x: &mut [f64], n: usize, planes: usize) -> PfBa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pfapack::{dsktf2, utu2pfa_real};
+    use pfapack::{dsktf2, utu2inv_real, utu2pfa_real, PivotIndex1Based, SqMat};
 
     /// The C `CalculateMAll` PfaPack sequence, one plane at a time on the calling thread: the
     /// test reference of the batched, Rayon-distributed stage. Returns the Pfaffians, the
@@ -179,10 +147,9 @@ mod tests {
         x
     }
 
-    /// Bound of one compared value: the stage runs the C-order PfaPack sequence
-    /// itself (same scalar operation order), so no roundoff difference is expected; allow two
-    /// ulps of the plane's largest reference magnitude so the check does not rely on bitwise
-    /// equality of computed floating-point values (#190).
+    /// Small planes use the C-order PfaPack sequence. The large analytic
+    /// examples use powers of two, with exact products and reciprocals.
+    /// Allow two epsilons at the largest reference magnitude (#190).
     fn assert_close(label: &str, got: &[f64], want: &[f64]) {
         assert_eq!(got.len(), want.len(), "{label}: length");
         let scale = want
@@ -245,6 +212,67 @@ mod tests {
         let got = pfaffian_inverse_in_place(&mut x, 2, 1);
         assert_close("pf", &got.pf, &[1.5]);
         assert_close("inv", &x, &[0.0, 1.0 / 1.5, -1.0 / 1.5, 0.0]);
+    }
+
+    #[test]
+    fn large_batch_preserves_upper_authority_inverse_sign_and_c_failure_status() {
+        // Both parities of n/2 exercise the sign of the transposed colmat input.
+        // Use 2x2 blocks with exactly representable Pfaffians and reciprocals.
+        for n in [128, 130] {
+            let nn = n * n;
+            let mut x = vec![0.0; 4 * nn];
+            let mut expected = vec![0.0; 4 * nn];
+            for (plane, scale) in [(0, -2.0), (3, 0.5)] {
+                let offset = plane * nn;
+                for j in 0..n {
+                    x[offset + j * n + j..offset + (j + 1) * n].fill(f64::NAN);
+                }
+                for i in (0..n).step_by(2) {
+                    let v = if i == 0 { scale } else { 1.0 };
+                    let upper = offset + i + (i + 1) * n;
+                    x[upper] = v;
+                    expected[upper] = -1.0 / v;
+                    expected[offset + i + 1 + i * n] = 1.0 / v;
+                }
+            }
+            // Plane 1 is zero. Its C INFO is n-1, unlike colmat's zero-based
+            // column. Plane 2 has no finite Pfaffian. Both must be zero-filled.
+            x[2 * nn..3 * nn].fill(f64::NAN);
+            let got = pfaffian_inverse_in_place(&mut x, n, 4);
+            assert_eq!(
+                got.outcome,
+                [
+                    PlaneOutcome::Ok,
+                    PlaneOutcome::ZeroPivot { row: n - 1 },
+                    PlaneOutcome::NonFinite,
+                    PlaneOutcome::Ok,
+                ]
+            );
+            assert_close("block Pfaffian", &got.pf[..2], &[-2.0, 0.0]);
+            assert!(!got.pf[2].is_finite());
+            assert_close("Pfaffian after failure", &got.pf[3..], &[0.5]);
+            assert_close("true block inverse", &x, &expected);
+            assert!(x[nn..3 * nn].iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn large_batch_recovers_a_finite_inverse_on_pfaffian_product_underflow() {
+        // Each 2x2 block has Pfaffian 2^-20. The product 2^-1280 rounds
+        // to zero, but the true inverse has finite off-diagonals ±2^20.
+        // colmat reports NumericalFailure, so the C-order rebuild must run.
+        let n = 128;
+        let mut x = vec![0.0; n * n];
+        let mut expected = vec![0.0; n * n];
+        for i in (0..n).step_by(2) {
+            x[i + (i + 1) * n] = 2.0_f64.powi(-20);
+            expected[i + (i + 1) * n] = -2.0_f64.powi(20);
+            expected[i + 1 + i * n] = 2.0_f64.powi(20);
+        }
+        let got = pfaffian_inverse_in_place(&mut x, n, 1);
+        assert_eq!(got.outcome, [PlaneOutcome::Ok]);
+        assert_close("underflowed Pfaffian", &got.pf, &[0.0]);
+        assert_close("recovered inverse", &x, &expected);
     }
 
     #[test]

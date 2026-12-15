@@ -31,9 +31,8 @@
 //! and makes one call to [`pfaffian_inverse_in_place`]. The stored table is mVMC's
 //! `invM = -X^-1`, and `pf` is stored unchanged. A failed plane (zero pivot, non-finite
 //! Pfaffian, all-zero plane, out-of-range site) fails the whole sample, as a failing
-//! `calc_m_all_real` does. The PfaPack sequence is that of `calc_m_all_real` and the tables are
-//! byte-identical to it (tested, issue #613). Complex and FSZ samples call the C-order
-//! `calc_m_all_*` kernels per sample.
+//! `calc_m_all_real` does. Both paths use the same real rebuild dispatch.
+//! Complex and FSZ samples call the `calc_m_all_*` kernels per sample.
 //!
 //! # Coverage
 //!

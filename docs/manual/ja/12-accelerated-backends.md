@@ -89,7 +89,7 @@ MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 
 **測定ステージ B** はカーネルを自動で選びます。実数・非 FSZ の `CalH1` 高速経路では transfer エネルギーを縮約します。Slater 微分は独立に経路を選び、条件を満たす複素・FSZ・RBM 入力でも射影セクターの和に tenferro を使います (#878、#879)。軌道ごとの加算は C の順序を保ちます。不規則な二体項には専用カーネルを使います。`MVMC_RS_MEASURE_BACKEND` は参照しません。
 
-**測定ステージ A にはセレクタがありません。** #785 以降、BackFlow を使わない実数・非 FSZ のサンプルは、PfaPack の Pfaffian ステージ(`batched_pfaffian`、#613、#753)をチャンクごとに 1 回呼び出して Pfaffian／逆行列テーブルを作ります。tenferro には歪対称分解がないため(tensor4all/colmat-rs#389)、このステージは C の `CalculateMAll` の PfaPack カーネルを実行し、出力はサンプルごとの `calc_m_all_real` とバイト単位で同一です。BackFlow を使わない複素・FSZ の場合はサンプルごとに Pfaffian を計算します。BackFlow の場合はサンプルごとに配置に依存したペアリングを構築して分解します。`MVMC_RS_MEASURE_PF_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖(PhysCal、リリースビルド)では、1 / 4 / 8 スレッドでバッチ版が 3.66〜3.69 / 2.16〜2.19 / 2.00〜2.01 秒、サンプルごとの版が 3.70〜3.73 / 2.15〜2.16 / 2.05〜2.06 秒でした(issue #785)。
+**測定ステージ A にはセレクタがありません。** #785 以降、BackFlow を使わない実数・非 FSZ のサンプルは、Pfaffian ステージ(`batched_pfaffian`、#613、#753)をチャンクごとに 1 回呼び出して Pfaffian／逆行列テーブルを作ります。#1048 以降はサンプラーと共通の CPU 実装を使います。既定のビルドでは、行列の次数が 128 以上の場合に colmat が 1 回の分解で Pfaffian と逆行列を求めます。次数が 128 未満の場合や colmat がエラーを返した場合は C と同じ演算順序の PfaPack を使います。BackFlow を使わない複素・FSZ の場合はサンプルごとに Pfaffian を計算します。BackFlow の場合はサンプルごとに配置に依存したペアリングを構築して分解します。`MVMC_RS_MEASURE_PF_BACKEND` は削除し、この変数は読みません。L32 Hubbard 鎖(PhysCal、リリースビルド)では、1 / 4 / 8 スレッドでバッチ版が 3.66〜3.69 / 2.16〜2.19 / 2.00〜2.01 秒、サンプルごとの版が 3.70〜3.73 / 2.15〜2.16 / 2.05〜2.06 秒でした(issue #785)。
 
 規則:
 

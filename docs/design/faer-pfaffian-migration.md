@@ -54,6 +54,9 @@ Genuinely singular inputs retain their errors. See `docs/NUMERICAL_COMPARISONS.m
 
 - `pfaffian.rs` routes all four normal/FSZ real/complex full rebuild entries
   through the selected workspace before their existing fallback.
+- The real non-FSZ measurement batch shares the sampler's real rebuild at
+  every size (#1048). The public batch returns the true inverse and zero-fills
+  failed planes. Stage A negates successful planes when storing `invM`.
 - BackFlow and grand-canonical code use C-order partial reductions for
   Pfaffians. The stabilized Lanczos code reads individual pivots for scaling.
 - `observables/lanczos_nodal.rs` uses two standalone Pfaffian routines.

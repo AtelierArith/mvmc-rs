@@ -10,8 +10,8 @@
 //!
 //! Assembly follows `calculate_m_all_child_{fcmp,real}!`. With the default
 //! `faer-pfaffian` feature, real matrices of order >=128 and complex matrices
-//! of order >=64 share a panelized faer factorization for Pfaffian and inverse.
-//! Each worker retains its scratch; smaller matrices and failed faer calls use
+//! of order >=64 share a panelized colmat factorization for Pfaffian and inverse.
+//! Each worker retains its scratch; smaller matrices and failed colmat calls use
 //! the C-order pipeline below. A failed call restores the original input first.
 //! Both paths preserve upper-triangle authority and the stored negative inverse.
 //!
@@ -31,9 +31,8 @@
 //! See `matrix.c:285-387` for the C reference the upstream Julia port
 //! traces back to.
 //!
-//! The real, non-FSZ measurement builds its tables in `batched_pfaffian`, a batched copy of the
-//! same PfaPack sequence (#785); the sampler, Lanczos and the complex/FSZ measurement use
-//! this module.
+//! The batched real measurement and per-sample callers share `rebuild_real`.
+//! The batch requests the true inverse and applies mVMC's sign when storing it.
 
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
@@ -971,7 +970,7 @@ fn recover_separator<T: Copy>(
     })
 }
 
-pub(crate) fn factor_real(
+fn factor_real(
     a: &mut SqMat<'_, f64>,
     pivots: &mut [pfapack::PivotIndex1Based],
 ) -> Result<(f64, bool), usize> {
@@ -986,17 +985,41 @@ fn invert_real(
     pf_slot: &mut f64,
     ws: &mut PfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
+    *pf_slot = rebuild_real::<true>(plane, n_size, ws).map_err(|error| match error {
+        RealRebuildError::ZeroPivot(info) => CalcMAllError::ZeroPivot { qp, info },
+        RealRebuildError::NonFinite(_) => CalcMAllError::NonFinitePfaffian { qp },
+    })?;
+    Ok(())
+}
+
+pub(crate) enum RealRebuildError {
+    ZeroPivot(usize),
+    // The batched API publishes the computed Pfaffian even on this failure.
+    NonFinite(f64),
+}
+
+/// Both CPU callers read the strict upper triangle. The sampler stores -X^-1,
+/// whereas the public batch returns X^-1. Apply the sign once for either provider.
+pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
+    plane: &mut [f64],
+    n_size: usize,
+    ws: &mut PfaPackWorkspace,
+) -> Result<f64, RealRebuildError> {
     ensure_workspace_real(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
     if let Some(value) = faer_rebuild_real(plane, n_size, ws) {
-        *pf_slot = value;
-        return Ok(());
+        if !NEGATIVE_INVERSE {
+            for x in plane {
+                *x = -*x;
+            }
+        }
+        return Ok(value);
     }
     let (pf_value, recovered) =
         factor_real(&mut SqMat::new(plane, n_size), &mut ws.pivots[..n_size])
-            .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
+            .map_err(RealRebuildError::ZeroPivot)?;
     if !pf_value.is_finite() {
-        return Err(CalcMAllError::NonFinitePfaffian { qp });
+        return Err(RealRebuildError::NonFinite(pf_value));
     }
 
     {
@@ -1010,15 +1033,15 @@ fn invert_real(
         );
     }
 
-    // `M_DSCAL(&nsq, &minus_one, invM, &one)` -- final sign flip.
-    for x in plane.iter_mut() {
-        *x = -*x;
+    if NEGATIVE_INVERSE {
+        for x in plane.iter_mut() {
+            *x = -*x;
+        }
     }
     if recovered && !plane.iter().all(|x| x.is_finite()) {
-        return Err(CalcMAllError::NonFinitePfaffian { qp });
+        return Err(RealRebuildError::NonFinite(pf_value));
     }
-    *pf_slot = pf_value;
-    Ok(())
+    Ok(pf_value)
 }
 
 fn calc_m_all_child_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
