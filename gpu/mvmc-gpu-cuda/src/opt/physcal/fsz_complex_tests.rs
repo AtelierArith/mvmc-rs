@@ -219,3 +219,14 @@ fn resident_physcal_fsz_complex_dh_matches_cpu_c_order() {
         assert_physcal_input("fsz-complex-dh", path);
     });
 }
+
+#[test]
+#[ignore = "requires CUDA for complex FSZ OptTrans PhysCal rows"]
+fn resident_physcal_fsz_complex_opttrans_matches_cpu_c_order() {
+    let name = "physcal-fsz-complex-opttrans";
+    let path = crate::opt::fsz_tests::opttrans_input(name, true);
+    let model = Model::prepare_physcal(&path, &OptConfig::default(), None).unwrap();
+    assert_eq!((model.nopt, model.nq, model.complex), (3, 6, true));
+    assert_physcal_input(name, &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

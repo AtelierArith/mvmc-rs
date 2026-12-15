@@ -97,7 +97,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
     const int* cfg, const int* occ, int fsz, const double* sample_weights,
-    const rcx* opt_trans_fix, int samples) {
+    const rcx* opt_trans_fix, int nopt, int samples) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
@@ -116,11 +116,15 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     return;
   }
   rcx sum = rc(0.0, 0.0);
-  if (opt_trans_fix && p == np - 1) {
-    // C calculateOptTransDiff: differentiate the only sector weight.
+  const bool sector = p >= np - nopt;
+  if (sector) {
+    // C calculateOptTransDiff sums the fixed weights of this sector in
+    // plane order, without conjugation or its variational coefficient.
     if (!lane) {
-      for (int q = 0; q < nq; ++q)
-        sum = rc_add(sum, rc_mul(opt_trans_fix[q], pf[(size_t)w * nq + q]));
+      const int nfix = nq / nopt;
+      const rcx* block = pf + (size_t)w * nq + (p - (np - nopt)) * nfix;
+      for (int j = 0; j < nfix; ++j)
+        sum = rc_add(sum, rc_mul(opt_trans_fix[j], block[j]));
     }
   } else if (bf_data) {
     const ResidentBackflow bf{bf_data, bf_params, ns, fsz != 0};
@@ -150,7 +154,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
   }
   sum = rc_warp_sum(sum);
   if (!lane) {
-    const rcx o = rc_div(bf_data ? sum : rc_neg(sum), overlaps[w]);
+    const rcx o = rc_div(bf_data || sector ? sum : rc_neg(sum), overlaps[w]);
     re[0] = o.re;
     im[0] = o.im;
     re[1] = bf_data && p == bf_data[0] ? 0.0 : -o.im;
@@ -336,9 +340,10 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
 // (cabs). The real projection parts refresh the sampler copy.
 extern "C" __global__ void opt_gauge_c(double* params, double* projection, int np, int ng,
     int nj, int nproj, int shift, const int* error, int slater_offset,
-    rcx* weights, const rcx* opt_trans_fix, int nq, int n2, int n4, int shift2, int shift4) {
+    rcx* weights, const rcx* opt_trans_fix, int nq, int nopt,
+    int n2, int n4, int shift2, int shift4) {
   if (threadIdx.x || blockIdx.x || *error) return;
-  const int slater_end = opt_trans_fix ? np - 1 : np;
+  const int slater_end = np - nopt;
   // nj counts charge Jastrow parameters only. Spin Jastrow precedes DH.
   opt_shift_dh<2>(params, ng, nproj - 6*n2 - 10*n4, n2, n4, shift2, shift4);
   const int gj = ng + nj;
@@ -360,12 +365,19 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
       params[2 * p + 1] = __dmul_rn(params[2 * p + 1], ratio);
     }
   }
-  if (opt_trans_fix) {
+  if (nopt) {
     // C SyncModifiedParameter normalizes OptTrans independently of Slater.
     rcx* opt = reinterpret_cast<rcx*>(params) + slater_end;
-    const double amplitude = hypot(opt->re, opt->im);
-    if (amplitude > 0.0) *opt = rc_scale(*opt, 1.0 / amplitude);
-    for (int q = 0; q < nq; ++q) weights[q] = rc_mul(*opt, opt_trans_fix[q]);
+    const int nfix = nq / nopt;
+    double amplitude = 0.0;
+    for (int i = 0; i < nopt; ++i)
+      amplitude = fmax(amplitude, hypot(opt[i].re, opt[i].im));
+    const double scale = amplitude > 0.0 ? 1.0 / amplitude : 1.0;
+    for (int i = 0; i < nopt; ++i) {
+      opt[i] = rc_scale(opt[i], scale);
+      for (int j = 0; j < nfix; ++j)
+        weights[i * nfix + j] = rc_mul(opt[i], opt_trans_fix[j]);
+    }
   }
   for (int p = 0; p < nproj; ++p) projection[p] = params[2 * p];
 }

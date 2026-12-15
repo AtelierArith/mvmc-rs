@@ -397,6 +397,40 @@ __device__ int opt_resolve_any(const int* op,const int* map,const int* e,int ne,
   return 0;
 }
 
+// A singular translated plane can acquire a tiny nonzero pivot from
+// elimination. Its contribution to the total overlap is small, but the
+// two-move formula subtracts products of large inverse entries. Fall back
+// to endpoint Pfaffians when n*eps*max|A|*max|inv| reaches one. Component
+// maxima give a scale-invariant lower bound on the condition number.
+// Keep the measurement decision separate from sampler and cofactor flags.
+extern "C" __global__ void opt_ratio_planes(int* usable, const int* valid,
+    const int* cfg, const double* slater, const double* inv,
+    int ns, int n, int split, int nq, int lanes, const int* error) {
+  const int plane = blockIdx.x, w = plane / nq, q = plane % nq;
+  const int lane = threadIdx.x;
+  if (*error || !valid[plane]) {
+    if (!lane) usable[plane] = 0;
+    return;
+  }
+  const int* e = cfg + (size_t)w * n;
+  double a = 0., b = 0.;
+  for (int k = lane; k < n*n; k += 32) {
+    const int i = k / n, j = k % n;
+    const int r = e[i] + (i >= split ? ns : 0);
+    const int c = e[j] + (j >= split ? ns : 0);
+    const size_t pos = ((size_t)q * (2*ns) + r) * (2*ns) + c;
+    for (int part = 0; part < lanes; ++part) {
+      a = fmax(a, fabs(slater[pos * lanes + part]));
+      b = fmax(b, fabs(inv[((size_t)plane * n*n + k) * lanes + part]));
+    }
+  }
+  for (int d = 16; d; d >>= 1) {
+    a = fmax(a, __shfl_down_sync(0xffffffff, a, d));
+    b = fmax(b, __shfl_down_sync(0xffffffff, b, d));
+  }
+  if (!lane) usable[plane] = (a * b) * (n * 2.2204460492503131e-16) < 1.;
+}
+
 __device__ int opt_all_valid(const int* valid,int w,int nq) {
   int all=1;
   for(int q=0;q<nq;++q) all&=valid[w*nq+q]!=0;

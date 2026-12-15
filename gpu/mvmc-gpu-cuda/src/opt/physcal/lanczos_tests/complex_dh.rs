@@ -1,6 +1,7 @@
 //! Four-site complex endpoints with nonzero DH2 and DH4, independently of
 //! the device's merged moves and inverse updates.
 use super::*;
+use crate::opt::tests::close;
 use crate::opt::{
     complex_tests::{complex, Cpu as ComplexCpu},
     fsz_complex_tests::ComplexFszCpu,
@@ -18,15 +19,19 @@ fn power(
         num[r as usize] = 1;
     }
     if order == 0 {
-        // Fixed labels carry the permutation sign. The reference plane has
-        // unit weight. Conjugate the wave amplitude only, as in C GreenFuncN.
-        let p = |i: usize, j: usize| {
-            state
-                .slater_matrix
-                .slater_elm
-                .get(0, row[i] as usize, row[j] as usize)
-        };
-        let pf = p(0, 1) * p(2, 3) - p(0, 2) * p(1, 3) + p(0, 3) * p(1, 2);
+        // Fixed labels carry the permutation sign. Sum all sectors before
+        // conjugating the wave amplitude as in C GreenFuncN.
+        let mut pf = Complex64::default();
+        let weights = &data.qp_weights.as_ref().unwrap().qp_full_weight;
+        for (q, &weight) in weights.iter().enumerate() {
+            let p = |i: usize, j: usize| {
+                state
+                    .slater_matrix
+                    .slater_elm
+                    .get(q, row[i] as usize, row[j] as usize)
+            };
+            pf += weight * (p(0, 1) * p(2, 3) - p(0, 2) * p(1, 3) + p(0, 3) * p(1, 2));
+        }
         let mut counts = vec![0; data.projection_layout().n_proj];
         mvmc_core::sampling::projection::make_proj_cnt(&mut counts, &num, data);
         return pf.conj() * mvmc_core::sampling::log_proj_val(&counts, data).exp();
@@ -49,7 +54,7 @@ fn power(
     value
 }
 
-fn input(fsz: bool) -> (PathBuf, Vec<i32>) {
+fn input(fsz: bool, opttrans: bool) -> (PathBuf, Vec<i32>) {
     let (source, restart, cfg) = if fsz {
         let root = fsz::fixture();
         (
@@ -58,15 +63,17 @@ fn input(fsz: bool) -> (PathBuf, Vec<i32>) {
             fsz::samples(&root.join("expected_complex_free"), true, 64),
         )
     } else {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809/complex");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lanczos2_809")
+            .join(if opttrans { "projected" } else { "complex" });
         (
             root.join("namelist.def"),
             root.join("zqp_opt.dat"),
             corrected::complex_samples(&root.join("expected")),
         )
     };
-    let path = edited_from(&source, "ls-complex-dh", &[]);
+    let tag = format!("ls-complex-dh-{fsz}-{opttrans}");
+    let path = edited_from(&source, &tag, &[]);
     let mut list = fs::read_to_string(&source).unwrap().replace(
         "../",
         &format!("{}/../", source.parent().unwrap().display()),
@@ -77,6 +84,13 @@ fn input(fsz: bool) -> (PathBuf, Vec<i32>) {
             .replace("ComplexType          0", "ComplexType          1");
         fs::write(path.with_file_name(file), table).unwrap();
         list.push_str(&format!("\n{key} {file}\n"));
+    }
+    if opttrans {
+        let table = fs::read_to_string(corrected::projected_dir("opttrans.def"))
+            .unwrap()
+            .replace("ComplexType 0", "ComplexType 1");
+        fs::write(path.with_file_name("opttrans.def"), table).unwrap();
+        list.push_str("OptTrans opttrans.def\n");
     }
     fs::write(&path, list).unwrap();
     // The FSZ case has no Gutzwiller term. The normal case has one.
@@ -97,6 +111,10 @@ fn input(fsz: bool) -> (PathBuf, Vec<i32>) {
     }
     params.push('\n');
     params.push_str(&words.collect::<Vec<_>>().join(" "));
+    if opttrans {
+        // The restart replaces the three real defaults in opttrans.def.
+        params.push_str("\n1 0 0\n-0.21875 0.125 0\n0.3125 -0.25 0\n");
+    }
     fs::write(path.with_file_name("params.dat"), params).unwrap();
     (path, cfg)
 }
@@ -104,20 +122,56 @@ fn input(fsz: bool) -> (PathBuf, Vec<i32>) {
 #[test]
 #[ignore = "requires CUDA for complex DH2 and DH4 Lanczos endpoint powers"]
 fn lanczos_complex_dh_matches_full_endpoint_recounts() {
+    check_endpoints(&[(true, false), (false, false)]);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex OptTrans with four fixed planes per sector"]
+fn lanczos_complex_opttrans_matches_full_endpoint_recounts() {
+    // The third sector maps the two doublons of sample 28 onto sites 0
+    // and 1 in plane 10. The corresponding 2×2 pairing block is singular
+    // to working precision, even though the full weighted sum is finite.
+    // The inverse-based H² ratio alone loses order-one accuracy here.
+    check_endpoints(&[(false, true)]);
+}
+
+#[test]
+fn lanczos_fsz_rejects_opttrans_before_allocation() {
+    let (path, _) = input(true, true);
+    let error = Model::prepare_physcal(&path, &OptConfig::default(), None)
+        .err()
+        .expect("C 1.5.0 excludes OptTrans from FSZ Lanczos");
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert_eq!(error, "FSZ Lanczos excludes OptTrans (-o)");
+}
+
+fn check_endpoints(cases: &[(bool, bool)]) {
     with_runtime(0, |backend| {
-        for fsz in [true, false] {
+        for &(fsz, opttrans) in cases {
             // Only the labels come from C. Recount on every endpoint after
             // adding the two DH families to the original Hamiltonian.
-            let (path, cfg) = input(fsz);
+            let (path, cfg) = input(fsz, opttrans);
             let walkers = cfg.len() / 4;
             let (mut state, mut measurement) =
                 corrected::prepare(backend, &path, "params.dat", walkers, 1)?;
             fs::remove_dir_all(path.parent().unwrap()).unwrap();
             let model = &state.model;
             assert_eq!(
-                (model.fsz, model.complex, model.n2, model.n4, model.nq),
-                (fsz, true, 1, 1, 1)
+                (model.fsz, model.complex, model.n2, model.n4),
+                (fsz, true, 1, 1)
             );
+            if opttrans {
+                assert_eq!((model.nopt, model.nq), (3, 12));
+                close(
+                    "complex OptTrans restart",
+                    &model.parameters[2 * (model.np - model.nopt)..],
+                    &[1., 0., -0.21875, 0.125, 0.3125, -0.25],
+                    0.,
+                    f64::EPSILON,
+                );
+            } else {
+                assert_eq!((model.nopt, model.nq), (0, 1));
+            }
             let (data, cpu) = if fsz {
                 let cpu = ComplexFszCpu::new(model, &model.parameters);
                 (cpu.data, cpu.state)
@@ -129,6 +183,20 @@ fn lanczos_complex_dh_matches_full_endpoint_recounts() {
             measurement.lanczos.as_mut().unwrap().tile = 113;
             fsz_reject::replay(backend, &state, &measurement, &cfg);
             state.resident.check_status(backend)?;
+            if opttrans {
+                let usable = with_raw_exec(backend, "ls.opttrans.ratio_planes", |exec| {
+                    download::<i32>(
+                        exec,
+                        state.buffers.ratio_planes.as_ref().unwrap(),
+                        walkers * model.nq,
+                    )
+                })
+                .unwrap();
+                // Require the endpoint fallback on sample 28, irrespective
+                // of how factorization classified its near-zero pivot.
+                assert!(usable[28 * model.nq..29 * model.nq].contains(&0));
+                assert!(usable.chunks_exact(model.nq).any(|row| !row.contains(&0)));
+            }
             let powers = complex(
                 &with_raw_exec(backend, "ls.dh.powers", |exec| {
                     download::<f64>(
