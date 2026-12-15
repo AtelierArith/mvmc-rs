@@ -454,16 +454,7 @@ pub fn log_cosh_stable(z: Complex64) -> Complex64 {
     rbm_math::log_cosh(z)
 }
 
-/// `log_rbm_ratio(rbm_cnt_new, rbm_cnt_old, data)` -- principal-log
-/// + block-product algorithm, matching Julia.
-pub fn log_rbm_ratio(
-    rbm_cnt_new: &[Complex64],
-    rbm_cnt_old: &[Complex64],
-    cfg: &RbmConfig<'_>,
-) -> Complex64 {
-    if !cfg.has_terms() {
-        return Complex64::new(0.0, 0.0);
-    }
+fn physical_parameters(cfg: &RbmConfig<'_>) -> Vec<Complex64> {
     let n_charge_phys = cfg.n_charge_phys();
     let n_spin_phys = cfg.n_spin_phys();
     let n_general_phys = cfg.n_general_phys();
@@ -491,6 +482,35 @@ pub fn log_rbm_ratio(
         }
     }
 
+    phys_params
+}
+
+/// C LogWeightRBM sums the physical biases by parameter index and the hidden
+/// terms by neuron, both using the counters carried through sampling.
+pub(super) fn log_weight(rbm_cnt: &[Complex64], cfg: &RbmConfig<'_>) -> f64 {
+    let params = physical_parameters(cfg);
+    let mut z = Complex64::ZERO;
+    for (&p, &count) in params.iter().zip(rbm_cnt) {
+        z += p * count;
+    }
+    for &count in &rbm_cnt[params.len()..] {
+        z += rbm_math::log_cosh(count);
+    }
+    z.re
+}
+
+/// `log_rbm_ratio(rbm_cnt_new, rbm_cnt_old, data)` -- principal-log
+/// + block-product algorithm, matching Julia.
+pub fn log_rbm_ratio(
+    rbm_cnt_new: &[Complex64],
+    rbm_cnt_old: &[Complex64],
+    cfg: &RbmConfig<'_>,
+) -> Complex64 {
+    if !cfg.has_terms() {
+        return Complex64::new(0.0, 0.0);
+    }
+    let phys_params = physical_parameters(cfg);
+    let n_phys = phys_params.len();
     let n = rbm_cnt_new.len().min(rbm_cnt_old.len());
     let n_phys_eff = n_phys.min(n);
 

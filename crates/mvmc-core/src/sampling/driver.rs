@@ -531,6 +531,14 @@ pub fn vmc_make_sample_real_engine<
                         repair.save_log_weight(sample, log_weight);
                     }
                 }
+                if data.modpara.reweight == 1 {
+                    state.electron_config.save_reweight(
+                        data,
+                        sample,
+                        log_ip_old,
+                        use_rbm.then(|| super::rbm::log_weight(&rbm_cnt_old, &rbm_cfg)),
+                    );
+                }
                 saved += 1;
             }
             timer.stop(35);
@@ -1074,6 +1082,14 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     .electron_config
                     .ele_proj_cnt_slice_mut(sample)
                     .copy_from_slice(&tmp_ele_proj_cnt);
+                if data.modpara.reweight == 1 {
+                    state.electron_config.save_reweight(
+                        data,
+                        sample,
+                        log_ip_old.re,
+                        use_rbm.then(|| super::rbm::log_weight(&rbm_cnt_old, &rbm_cfg)),
+                    );
+                }
                 saved += 1;
             }
             timer.stop(35);
@@ -1777,6 +1793,11 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
                     .electron_config
                     .ele_proj_cnt_slice_mut(sample)
                     .copy_from_slice(&tmp_ele_proj_cnt);
+                if data.modpara.reweight == 1 {
+                    state
+                        .electron_config
+                        .save_reweight(data, sample, log_ip_old.re, None);
+                }
                 saved += 1;
             }
             timer.stop(35);

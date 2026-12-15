@@ -33,6 +33,8 @@ pub(super) struct Dense {
     energy: DeviceBuffer,
     gram: DeviceBuffer,
     ho: DeviceBuffer,
+    mean: DeviceBuffer,
+    weights: Option<(DeviceBuffer, DeviceBuffer)>,
 }
 
 impl Dense {
@@ -108,6 +110,12 @@ impl Dense {
             energy: exec.alloc_f64_tensor(&[2 * samples, 1])?,
             gram: exec.alloc_f64_tensor(&[dim, dim])?,
             ho: exec.alloc_f64_tensor(&[dim, 1])?,
+            mean: exec.alloc_f64(dim + 1)?,
+            weights: if p.reweight == 1 {
+                Some((exec.alloc_f64(samples)?, exec.alloc_f64(1)?))
+            } else {
+                None
+            },
         })
     }
 
@@ -122,6 +130,57 @@ impl Dense {
             Arg::I(self.samples as i32),
             Arg::I(first as i32),
         ])
+    }
+
+    pub(super) fn weight_args(&self, exec: &RawExec<'_, '_>) -> Result<[Arg; 2]> {
+        match &self.weights {
+            Some((w, wc)) => Ok([Arg::P(exec.ptr(w)?), Arg::P(exec.ptr(wc)?)]),
+            None => Ok([Arg::P(0); 2]),
+        }
+    }
+
+    pub(super) fn means(&self, exec: &RawExec<'_, '_>, error: &DeviceBuffer) -> Result<()> {
+        let module = crate::load_module(exec, opt::SOURCE, opt::KERNELS)?;
+        let p = |x| exec.ptr(x).map(Arg::P);
+        let [weights, total] = self.weight_args(exec)?;
+        let np = Arg::I(self.dim as i32);
+        let count = Arg::I(self.samples as i32);
+        // SAFETY: the first block of each stack contains its real part.
+        // Weight both blocks after taking means on the unscaled observations.
+        unsafe {
+            exec.launch(
+                module.function("opt_means")?,
+                ((self.dim + 1) as u32, 1, 1),
+                256,
+                0,
+                &[
+                    p(&self.mean)?,
+                    p(&self.derivatives)?,
+                    p(&self.energy)?,
+                    np,
+                    count,
+                    weights,
+                    total,
+                ],
+            )?;
+            if self.weights.is_some() {
+                exec.launch(
+                    module.function("opt_scale_sr_samples")?,
+                    ((2 * self.samples) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        p(&self.derivatives)?,
+                        p(&self.energy)?,
+                        weights,
+                        np,
+                        count,
+                        p(error)?,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn products(&mut self, backend: &mut CudaEngine) -> Result<()> {
@@ -159,7 +218,7 @@ impl Dense {
             return Err(invalid("GC parameter dimension mismatch"));
         }
         let params = upload(exec, &values)?;
-        let mean = exec.alloc_f64(n + 1)?;
+        let [_, total] = self.weight_args(exec)?;
         let variance = exec.alloc_f64(n)?;
         let cutoff = exec.alloc_f64(1)?;
         let history = exec.alloc_f64(1)?;
@@ -168,27 +227,12 @@ impl Dense {
         let error = exec.alloc_bytes(4)?;
         let mut status = [0i32];
         // SAFETY: checked n² and 2*samples*n FP64 spans. The same Opt
-        // kernels use stacked complex rows, one history slot and no weights.
+        // kernels use stacked complex rows, one history slot and an optional total weight.
         // The solve writes both status words before opt_update checks them.
         unsafe {
             let len = exec.dpotrf_workspace(exec.ptr(&self.gram)?, n)?;
             let scratch = exec.alloc_f64(len)?;
             exec.zero_bytes(exec.ptr(&error)?, 4)?;
-            exec.launch(
-                module.function("opt_means")?,
-                ((n + 1) as u32, 1, 1),
-                256,
-                0,
-                &[
-                    p(&mean)?,
-                    p(&self.derivatives)?,
-                    p(&self.energy)?,
-                    np,
-                    count,
-                    Arg::P(0),
-                    Arg::P(0),
-                ],
-            )?;
             exec.launch(
                 module.function("opt_variance")?,
                 (n.div_ceil(256) as u32, 1, 1),
@@ -197,10 +241,10 @@ impl Dense {
                 &[
                     p(&variance)?,
                     p(&self.gram)?,
-                    p(&mean)?,
+                    p(&self.mean)?,
                     np,
                     count,
-                    Arg::P(0),
+                    total,
                 ],
             )?;
             exec.launch(
@@ -211,7 +255,7 @@ impl Dense {
                 &[
                     p(&cutoff)?,
                     p(&variance)?,
-                    p(&mean)?,
+                    p(&self.mean)?,
                     p(&history)?,
                     Arg::I(0),
                     np,
@@ -229,7 +273,7 @@ impl Dense {
                     p(&self.gram)?,
                     p(&rhs)?,
                     p(&self.ho)?,
-                    p(&mean)?,
+                    p(&self.mean)?,
                     p(&variance)?,
                     p(&cutoff)?,
                     p(&flags)?,
@@ -237,7 +281,7 @@ impl Dense {
                     count,
                     Arg::D(mp.dsr_opt_sta_del),
                     Arg::D(mp.dsr_opt_step_dt),
-                    Arg::P(0),
+                    total,
                     Arg::I(1),
                 ],
             )?;
@@ -332,7 +376,7 @@ fn optimize(
         std::fs::create_dir(path).map_err(|e| e.to_string())?;
     }
     for step in 0..steps {
-        let v = with_kernel_exec(backend, "gc.sr.sample", |exec| {
+        let (v, wc) = with_kernel_exec(backend, "gc.sr.sample", |exec| {
             plan.run_inner(
                 exec,
                 &data,
@@ -340,14 +384,14 @@ fn optimize(
                 &mut chain,
                 step != 0,
                 Some(&sr),
-                |_, _, _| Ok(()),
+                |_, _, _, _| Ok(()),
             )
         })
         .map_err(|e| format!("GC sample step {step}: {e}"))?;
         sr.products(backend).map_err(|e| e.to_string())?;
         let parameters = with_raw_exec(backend, "gc.sr.solve", |exec| sr.solve(exec, &data))
             .map_err(|e| format!("GC SR step {step}: {e}"))?;
-        state.energy.wc = (data.modpara.nvmc_sample as f64).into();
+        state.energy.wc = wc.into();
         state.energy.etot = Complex64::new(v[0], v[1]);
         state.energy.etot2 = v[2].into();
         state.energy.sztot = v[3].into();
@@ -471,6 +515,66 @@ mod tests {
                 close(x.re, y.re, 1e-12);
                 close(x.im, y.im, 1e-12);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, weighted GC dense SR on a fixed C replay tape"]
+    fn gc_reweight_dense_sr_matches_c_for_uniform_rescaling() {
+        use super::super::tests::download;
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
+        let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            root.join("namelist_opt.def"),
+            false,
+        )
+        .unwrap();
+        data.modpara.reweight = 1;
+        let plan = sr_plan(&data, GcSampling::CReplay).unwrap();
+        let (state, mut rng) = plan
+            .initialize(&mut data, &root.join("initial.def"))
+            .unwrap();
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let mut sr = with_kernel_exec(&mut backend, "gc.reweight.sr", |exec| {
+            let sr = Dense::new(exec, &data)?;
+            let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
+            let (_, wc) = plan.run_inner(
+                exec,
+                &data,
+                &state.slater_matrix.slater_elm,
+                &mut chain,
+                false,
+                Some(&sr),
+                |exec, _, _, m| {
+                    let mut logs = download::<f64>(exec, m.values())?;
+                    // Multiply all weights by four. Normalized SR must give the
+                    // original C update, including the diagonal variance cutoff.
+                    logs[0] -= std::f64::consts::LN_2;
+                    logs[2] -= std::f64::consts::LN_2;
+                    // SAFETY: restore the endpoint buffer at its original length.
+                    unsafe { exec.upload(exec.ptr(m.values())?, &logs)? };
+                    Ok(())
+                },
+            )?;
+            assert!((wc - 4. * sr.samples as f64).abs() < 2e-11);
+            Ok(sr)
+        })
+        .unwrap();
+        sr.products(&mut backend).unwrap();
+        let values = with_raw_exec(&mut backend, "gc.reweight.solve", |exec| {
+            sr.solve(exec, &data)
+        })
+        .unwrap();
+        let expected: Vec<f64> = std::fs::read_to_string(root.join("expected_opt/zqp_opt.dat"))
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(expected.len(), 6 + 3 * values.len());
+        // Same component bounds as gc_dense_sr_matches_c.
+        for (z, row) in values.iter().zip(expected[6..].as_chunks::<3>().0) {
+            assert!((z.re - row[0]).abs() <= 1e-12 * (1. + 10. * row[0].abs()));
+            assert!((z.im - row[1]).abs() <= 1e-12 * (1. + 10. * row[1].abs()));
         }
     }
 }

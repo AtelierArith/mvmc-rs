@@ -80,7 +80,7 @@ pub(super) fn finish_complex(
     )
 }
 
-pub(super) fn finish_guided(
+pub(super) fn finish_weighted(
     index: i64,
     mode: SupportMode,
     eps: f64,
@@ -96,13 +96,17 @@ pub(super) fn finish_guided(
         [extra[9], extra[10]],
         [sums[10], sums[3]],
         sums[16..16 + 2 * blocks].as_chunks::<2>().0,
-        extra[11..].try_into().expect("guide block layout"),
+        extra[11..WEIGHTED_OUTPUT]
+            .try_into()
+            .expect("weighted block layout"),
     );
-    let guide = mvmc_core::lanczos::format_guide_diagnostic(
-        eps,
-        extra[..8].try_into().expect("guide layout"),
-    );
-    solve(index, mode, sums, weight, support, Some(guide), report)
+    let guide = (eps > 0.).then(|| {
+        mvmc_core::lanczos::format_guide_diagnostic(
+            eps,
+            extra[..8].try_into().expect("guide layout"),
+        )
+    });
+    solve(index, mode, sums, weight, support, guide, report)
 }
 
 fn solve(
@@ -279,7 +283,11 @@ impl Device {
             tile,
             #[cfg(test)]
             inject_fsz_nonfinite: None,
-            weighted: if bf || state.model.fsz || state.resident.guide_scale > 0. {
+            weighted: if bf
+                || state.model.fsz
+                || state.resident.guide_scale > 0.
+                || state.buffers.reweight.is_some()
+            {
                 Some(WeightedRows {
                     weights: exec.alloc_f64(w)?,
                     total: exec.alloc_f64(1)?,
@@ -348,6 +356,8 @@ impl Device {
         } else {
             ("ls_begin", "ls_add")
         };
+        // Rejected rows have no operator values. Do not read their tiles.
+        let mask = state.sample_weight_args(exec)?[0];
         // SAFETY: the checked operator table begins with nd diagonal
         // terms and nt one- or two-pair actions. The last partial tile uses its own stride.
         // The tile, powers and coefficients each use model.lanes() doubles per scalar.
@@ -371,6 +381,7 @@ impl Device {
                     i(measurement.operators.terms()),
                     i(w),
                     p(&state.resident.error)?,
+                    mask,
                 ],
             )?;
             if self.second_rows.is_some() {
@@ -421,6 +432,7 @@ impl Device {
                         i(count),
                         i(w),
                         p(&state.resident.error)?,
+                        mask,
                     ],
                 )?;
                 if self.second_rows.is_some() {
@@ -548,6 +560,10 @@ impl Device {
                             p(&state.resident.error)?,
                         ],
                     )?;
+                } else if let Some(r) = &state.buffers.reweight {
+                    // Detached measurement ratios have already excluded invalid
+                    // energies. PhysCal stores one window in the current batch.
+                    exec.copy_device(exec.ptr(&g.weights)?, exec.ptr(&r.weights)?, 8 * w)?;
                 }
                 #[cfg(test)]
                 let inject = self.inject_fsz_nonfinite.map_or(-1, |v| v as i32);
@@ -573,6 +589,7 @@ impl Device {
                         Arg::I(state.model.complex.into()),
                         Arg::I(self.real_bf_fsz.into()),
                         measurement.drift_ptr(exec)?,
+                        Arg::I((state.resident.guide_scale > 0.).into()),
                     ],
                 )?;
                 p(&g.weights)?

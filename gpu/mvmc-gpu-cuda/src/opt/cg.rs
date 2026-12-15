@@ -117,7 +117,8 @@ impl State {
         let m = &self.model;
         let mp = &m.data.modpara;
         // The stacked real and imaginary rows contribute to the operator
-        // product. Its normalization and real means still use W samples.
+        // product. Its normalization and real means use one weight per sample.
+        let [weights, total] = self.sample_weight_args(exec)?;
         let np = m.sr_dimension();
         let lanes = m.lanes();
         let w = self.samples;
@@ -149,8 +150,13 @@ impl State {
                     i(np),
                     i(w),
                     i(lanes),
+                    weights,
+                    total,
                 ],
             )?;
+            // HO above uses unscaled derivatives. The covariance products
+            // below use sqrt(weight) * O, just like stored direct SR.
+            self.scale_sr_samples(exec, module)?;
             // stcopt_cg.c:58-61: Rescale4SRCG before StochasticOptCG.
             if let Some((start, end)) = mp
                 .rescale_smat
@@ -211,6 +217,7 @@ impl State {
                     p(&b.flags)?,
                     i(np),
                     i(w),
+                    total,
                     i(step),
                     Arg::D(mp.dsr_opt_red_cut),
                     Arg::D(mp.dsr_opt_step_dt),

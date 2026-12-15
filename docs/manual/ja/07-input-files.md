@@ -76,7 +76,7 @@ TransSym qptransidx.def
 | `NSplitSize` | MPI グループの幅([8.4](08-running.md#84-mpiとグループ実行)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM の隠れニューロンとブロックサイズ | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
 | `useDiagScale`、`RescaleSmat`、`NSRCGFallback`、`NSRCGAbortOnFail` | mVMC 1.4.0 の SR-CG スイッチ([5.4](05-theory-sr.md#54-共役勾配法ソルバーnsrcg--1)) | 0, 0, 0, 1 | 同じ。`NSRCG 2` は DiagScale CG |
-| `reweight` | サンプルの再重み付け | 0 | `1` は CPU 版の BackFlow のみ |
+| `reweight` | サンプルの再重み付け | 0 | `1` は測定時とサンプリング時の確率の比を使用 |
 
 `NOrbitalIdx` は `modpara.def` のキーではありません。軌道パラメータの個数は軌道ファイルから導出されます。
 `NSROptFixSmp`、`NFileFlushInterval`、`ComplexType`、`NOneBodyG` などは ModPara のキーではなく、指定すると拒否されます。
@@ -215,7 +215,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | `NSRCG` が 0、1、2 以外 | C 1.5.0 と Rust は `NStore` の値を問わず拒否 |
 | `NSRCG 1` なしの `RescaleSmat 1` | C 1.4.0 のエラーで拒否 |
 | 負の `DSROptStepDt` での SR-CG | C 1.4.0 のエラーで拒否(CG に対角化モードはない) |
-| `reweight 1` | CPU 版の通常軌道 BackFlow で受理 |
+| `reweight 1` | CPU・CUDA の通常軌道、一般軌道、GC で対応。BackFlow は通常軌道に限定 |
 
 ### パラメータ最適化(`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
 
@@ -353,7 +353,7 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
 
 ## 大正準集団の計算 (1.5.0)
 
-`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、通常のサンプリングでは `NLanczosMode=0` を指定してください。安定化 PhysCal は後述します。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight、常駐 GPU は併用できません。
+`NGrandCanonical=1` で偶数粒子セクターの間を移動します。`NGCInitNelec` は初期粒子数の指定で、既定値は -1 です。複素変分パラメータを使い、`NLocalSpin=0`、`NExUpdatePath=0`、`NSRCG=0`、通常のサンプリングでは `NLanczosMode=0` を指定してください。安定化 PhysCal は後述します。一般軌道は `2Sz=-1` と `NSPGaussLeg=1`、反平行軌道は `2Sz=0` に対応します。BackFlow、RBM、OptTrans、InUpdateWeight は併用できません。通常の GC は CPU と [CUDA](../../design/gpu-grand-canonical.md) の両方で `reweight 1` に対応します。GC の Lanczos では `reweight 0` が必要です。
 
 `AnomalousG` の行は `type i s j t` です。1 は指定順の対生成、0 は対消滅です。`AnomalousTerm` には係数の実部と虚部を続けます。入力例は [反平行軌道](../../../tests/fixtures/gc_811/ap/namelist.def) を参照してください。
 

@@ -423,6 +423,7 @@ pub(super) fn sample(
     burn: Option<Burn<'_>>,
     rng: &mut impl SamplingRng,
     amplitude: impl Fn(&[usize]) -> f64,
+    saved_weights: &mut Vec<f64>,
 ) -> Result<Vec<Vec<usize>>, String> {
     let chain = Chain::new(data)?;
     let p = &data.modpara;
@@ -439,6 +440,7 @@ pub(super) fn sample(
         usize::try_from(p.nvmc_warmup).map_err(|_| "invalid NVMCWarmUp")?
     };
     let mut saved = Vec::with_capacity(sweeps);
+    saved_weights.clear();
     for sweep in 0..warmup
         .checked_add(sweeps)
         .ok_or("GC sweep count overflow")?
@@ -466,6 +468,10 @@ pub(super) fn sample(
             }
         }
         if sweep >= warmup {
+            if p.reweight == 1 {
+                let x = crate::sampling::projection::log_proj_val(&old_counts, data);
+                saved_weights.push(2.0 * (x + old));
+            }
             saved.push(labels.clone());
         }
     }
@@ -571,6 +577,7 @@ mod tests {
                     f64::NEG_INFINITY
                 }
             },
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(samples, [Vec::<usize>::new()]);
@@ -593,6 +600,7 @@ mod tests {
                     f64::NEG_INFINITY
                 }
             },
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(samples, [vec![0, 1]]);
@@ -660,7 +668,7 @@ mod tests {
             crate::slater_update::update_slater_elm(&mut data, &mut state);
         }
         let wave = super::super::wave::Wave::new(&data, &state.slater_matrix).unwrap();
-        let samples = sample(&data, None, &mut rng, |x| wave.log_abs(x)).unwrap();
+        let samples = sample(&data, None, &mut rng, |x| wave.log_abs(x), &mut Vec::new()).unwrap();
         let states = std::fs::read_to_string(dir.join("expected/state.txt")).unwrap();
         let mut count = 0;
         for line in states

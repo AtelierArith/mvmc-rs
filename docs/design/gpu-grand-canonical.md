@@ -135,7 +135,7 @@ requested sweep count. No host check or refill occurs inside the loop.
 
 The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
 general pairing with 2Sz = -1 or antiparallel pairing with 2Sz = 0,
-no Lanczos or reweighting, NSplitSize 1 and positive NDataQtySmp. The Hamiltonian
+no Lanczos, optional reweighting (#1110), NSplitSize 1 and positive NDataQtySmp. The Hamiltonian
 may contain Trans, CoulombIntra, CoulombInter, Hund, PairHop, Exchange,
 InterAll, NBodyInterAll and AnomalousTerm subject to CPU GC validation.
 The allowlist rejects other interactions and measurements before sampling.
@@ -390,3 +390,16 @@ exercise the angle and magnitude as well as the complex mean, with
 run took 35.92 ms for C replay and 10.70 ms for eight XORWOW walkers.
 Uploads were 9,536 bytes in nine calls and 3,804 bytes in eight calls.
 Each downloaded 608 bytes in one call and synchronized twice.
+
+### Ordinary GC sample weights (#1110)
+
+For `reweight=1` the sampler keeps the log magnitude in electron-slot
+order. Measurement rebuilds in that order for the probability ratio and
+uses sorted Fock order for operator signs. The ratio weights energy,
+particle and spin moments, Green functions, Twist and direct SR. A failed
+factorization, zero measured overlap or nonfinite weight fails the GC bin.
+The GC Lanczos restriction on reweighting remains in force.
+
+The eight-walker GC replay on RTX 3060 measured eight uploads (3676 bytes),
+two synchronizations and a single result download with either setting.
+The weight sum increased the download from 576 to 584 bytes.

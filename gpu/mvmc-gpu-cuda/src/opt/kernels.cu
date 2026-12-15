@@ -184,11 +184,12 @@ extern "C" __global__ void opt_derivatives(double* O, const int* counts,
     const int* lookup, const int* columns, const int* xyz, const double* coeff,
     const double* inv, const double* pf, const double* weights, const double* overlaps,
     int np, int nproj, int ns, int ne, int nq, int batch, int* error, const int* valid, int nrbm,
-    const double* fix, int nfix, int nopt) {
+    const double* fix, int nfix, int nopt, const double* sample_weights) {
   int lane=threadIdx.x%32;
   unsigned int index=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
   if (index>=np*batch || *error) return;
   int w=index%batch, p=index/batch, n=2*ne, output=w*np+p;
+  if (sample_weights && !sample_weights[w]) return;
   if (p<nproj) { if (!lane) O[output]=counts[w*nproj+p]; return; }
   if (p<nproj+nrbm) return;  // opt_rbm_diff writes the RBM block
   if (p>=np-nopt) {
@@ -453,12 +454,12 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
     const double* weights,const double* inv,const double* pf,
     int ns,int ne,int nq,int ng,int nj,int terms,int batch,const int* error,
     const int* valid,const int* dh,int n2dh,int n4dh,const int* rbm,const double* rbmw,
-    const double* theta,int nh,int fsz,int projected_path) {
+    const double* theta,int nh,int fsz,int projected_path,const double* sample_weights) {
   int lane=threadIdx.x%32;
   unsigned int index=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
   if(index>=terms*batch || *error) return;
   int t=index%terms,w=index/terms,n=2*ne,n2=2*ns;
-  if(!opt_all_valid(valid,w,nq)) return;
+  if((sample_weights && !sample_weights[w]) || !opt_all_valid(valid,w,nq)) return;
   const int* op=ops+(size_t)7*t;
   if (op[6]<0) return; const int* map=lookup+w*n2; const int* e=cfg+w*n;
   // FSZ slots hold rs: no spin offset (split = n).
@@ -507,9 +508,9 @@ extern "C" __global__ void opt_energy_fallback(double* values,const int* ops,
     const double* weights,const int* valid,double* fac,
     int ns,int ne,int nq,int ng,int nj,int terms,int batch,const int* error,
     const int* dh,int n2dh,int n4dh,const int* rbm,const double* rbmw,const double* theta,int nh,
-    int fsz,int projected_path, int has_nbody) {
+    int fsz,int projected_path, int has_nbody,const double* sample_weights) {
   int w=blockIdx.x,tid=threadIdx.x,n=2*ne,n2=2*ns,split=fsz?n:ne;
-  if (w>=batch || *error) return;
+  if (w>=batch || *error || (sample_weights && !sample_weights[w])) return;
   const bool fast=opt_all_valid(valid,w,nq);
   if (fast && !has_nbody) return;
   extern __shared__ char fallback_mem[];
@@ -594,13 +595,16 @@ extern "C" __global__ void opt_cofactors(double* inv,const int* valid,const int*
 }
 
 extern "C" __global__ void opt_energy(double* energies,const double* values,
-    const double* coefficients,int terms,int batch,int* error) {
+    const double* coefficients,int terms,int batch,int* error,double* sample_weights) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
-  if(w>=batch || *error) return;
+  if(w>=batch || *error || (sample_weights && !sample_weights[w])) return;
   double e=0;
   for(int t=0;t<terms;++t) e+=coefficients[t]*values[w*terms+t];
   energies[w]=e;
-  if(!isfinite(e)) atomicCAS(error,0,RESIDENT_ENERGY);
+  if(!isfinite(e)) {
+    if (sample_weights) sample_weights[w]=0.;
+    else atomicCAS(error,0,RESIDENT_ENERGY);
+  }
 }
 
 extern "C" __global__ void opt_means(double* mean,const double* O,const double* energy,

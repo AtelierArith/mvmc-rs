@@ -89,7 +89,9 @@ struct Solve {
     raw: Vec<f64>,
     /// Derivatives after the solve.
     derivatives: Vec<f64>,
+    /// Unscaled energies and their sample weights before the solve.
     energy: Vec<f64>,
+    weights: Vec<f64>,
     mean: Vec<f64>,
     variance: Vec<f64>,
     ho: Vec<f64>,
@@ -130,6 +132,11 @@ fn solve_once(backend: &mut CudaEngine, state: &mut State, edit: Option<Edit<'_>
         }
         let b = &state.buffers;
         let raw = download(exec, &b.derivatives, w * np)?;
+        let energy = download(exec, &b.local_energy, w)?;
+        let weights = match &b.reweight {
+            Some(b) => download(exec, &b.weights, state.samples)?,
+            None => vec![1.; state.samples],
+        };
         let before = download(exec, &b.parameters, np)?;
         exec.synchronize()?;
         let start = std::time::Instant::now();
@@ -141,7 +148,8 @@ fn solve_once(backend: &mut CudaEngine, state: &mut State, edit: Option<Edit<'_>
         Ok(Solve {
             raw,
             derivatives: download(exec, &b.derivatives, w * np)?,
-            energy: download(exec, &b.local_energy, w)?,
+            energy,
+            weights,
             mean: download(exec, &b.mean, np + 1)?,
             variance: download(exec, &b.variance, np)?,
             ho: download(exec, &b.ho, np)?,
@@ -424,25 +432,40 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
     let mp = &model.data.modpara;
     let np = model.np;
     let w = g.energy.len();
-    let wc = w as f64;
+    let wc = g.weights.iter().sum::<f64>();
     let raw = |s: usize, p: usize| g.raw[s * np + p];
+    let stored = |s: usize, p: usize| {
+        if g.weights[s] == 0. {
+            0.
+        } else {
+            g.weights[s].sqrt() * raw(s, p)
+        }
+    };
 
-    // C real-path moments (vmccal.c with w=1, weightAverageSROpt): samples
-    // summed in order, then divided by Wc.
+    // C vmccal.c calculateOO_Store_real sums in sample order and reads
+    // sqrt(w) from row zero. The HO update instead uses the raw derivative.
     let mut mean = vec![0.; np + 1];
     let mut oo = vec![0.; np];
     let mut ho = vec![0.; np];
     for s in 0..w {
-        for p in 0..np {
-            mean[p] += raw(s, p);
-            oo[p] += raw(s, p) * raw(s, p);
-            ho[p] += g.energy[s] * raw(s, p);
+        let weight = g.weights[s];
+        if weight == 0. {
+            continue;
         }
-        mean[np] += g.energy[s];
+        for p in 0..np {
+            mean[p] += weight.sqrt() * stored(s, p);
+            oo[p] += stored(s, p) * stored(s, p);
+            ho[p] += weight * g.energy[s] * raw(s, p);
+        }
+        mean[np] += weight * g.energy[s];
     }
-    mean.iter_mut().for_each(|v| *v /= wc);
-    oo.iter_mut().for_each(|v| *v /= wc);
-    ho.iter_mut().for_each(|v| *v /= wc);
+    for v in mean.iter_mut().chain(&mut oo).chain(&mut ho) {
+        if mp.reweight == 1 {
+            *v *= 1. / wc;
+        } else {
+            *v /= wc;
+        }
+    }
     let raw_mean = mean.clone();
     let raw_oo = oo.clone();
     let raw_ho = ho.clone();
@@ -511,9 +534,9 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
     }
     let o = |s: usize, p: usize| {
         if scaled(p) {
-            raw(s, p) * o_ratio
+            stored(s, p) * o_ratio
         } else {
-            raw(s, p)
+            stored(s, p)
         }
     };
     // Rescaled entries carry the ratio error delta_ratio (+1 rounding); the
@@ -799,7 +822,7 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
         sr.sr_opt_oo_real[size + p + 1] = raw_oo[p];
         sr.sr_opt_ho_real[p + 1] = raw_ho[p];
         for s in 0..w {
-            sr.sr_opt_o_store_real[s * size + p + 1] = raw(s, p);
+            sr.sr_opt_o_store_real[s * size + p + 1] = stored(s, p);
         }
     }
     let step = mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &cpu_state, None);
@@ -1730,4 +1753,69 @@ fn check_multi_window_cg(name: &str) {
     assert_eq!(solve.energy.len(), 96);
     assert!(solve.srinfo > 0);
     assert_solve(&format!("{name}/multi"), &state.model, &solve);
+}
+
+/// Amplify the near-unit overlap ratios into known weights. A skipped sample
+/// contains poison in both derivative and energy, so multiplying by zero
+/// instead of excluding its contribution would contaminate the solve.
+#[test]
+#[ignore = "requires CUDA; weighted real and complex SR-CG against CPU"]
+fn resident_cg_reweight_matches_cpu() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let cfg = OptConfig {
+        samples_per_walker: 3,
+        ..config(32, 128)
+    };
+    for name in [
+        "L16",
+        "hubbard_fsz_L16",
+        "hubbard_complex_L16",
+        "hubbard_fsz_complex_L16",
+    ] {
+        let input = cg_input(
+            name,
+            "weighted",
+            &[
+                "reweight 1",
+                "NSRCG 2",
+                "RescaleSmat 1",
+                "NSROptCGMaxIter 500",
+            ],
+        );
+        let model = Model::prepare(&input, &cfg).unwrap();
+        std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+        let mut state = State::prepare(&mut backend, model, &cfg).unwrap();
+        state.initialize(&mut backend).unwrap();
+        let weights: Vec<_> = (0..state.samples)
+            .map(|s| [0.25_f64, 0., 2., 0.5, 3.][s % 5])
+            .collect();
+        let total = weights.iter().sum::<f64>();
+        let inject = |exec: &RawExec<'_, '_>, state: &State| {
+            let b = &state.buffers;
+            let r = b.reweight.as_ref().unwrap();
+            let np = state.model.sr_dimension();
+            // SAFETY: one weight per saved sample, one total and the first
+            // entry of the second sample in each real/imaginary stack.
+            unsafe {
+                exec.upload(exec.ptr(&r.weights)?, &weights)?;
+                exec.upload(exec.ptr(&r.total)?, &[total])?;
+                for lane in 0..state.model.lanes() {
+                    let row = lane * state.samples + 1;
+                    let at = tenferro_ext::raw_exec::at8;
+                    exec.upload(at(exec.ptr(&b.local_energy)?, row), &[f64::NAN])?;
+                    exec.upload(at(exec.ptr(&b.derivatives)?, row * np), &[f64::NAN])?;
+                }
+            }
+            Ok(())
+        };
+        let solve = solve_once(&mut backend, &mut state, Some(&inject));
+        state.resident.check_status(&mut backend).unwrap();
+        assert!(solve.srinfo > 0);
+        assert!((solve.st[4] * total - 1.).abs() <= 2. * EPS);
+        if state.model.complex {
+            complex::compare(name, &state.model, &solve, state.samples);
+        } else {
+            assert_solve(name, &state.model, &solve);
+        }
+    }
 }

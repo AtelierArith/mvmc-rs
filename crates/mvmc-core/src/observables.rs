@@ -284,6 +284,8 @@ pub struct StoreFinalization {
     pub sample_start: usize,
     /// Materialize only the mean and diagonal blocks needed by SR-CG.
     pub diagonal_only: bool,
+    /// In SR-CG, recover sqrt(w) from the stored constant derivative (vmccal.c).
+    pub reweight: bool,
 }
 
 /// Store sqrt(weight)*O and accumulate weight*energy*O in real mode.
@@ -331,7 +333,11 @@ pub fn finalize_oo_store_real(
                 let mut diagonal = 0.0;
                 for sample in options.sample_start..options.sample_start + sample_size {
                     let o = sr_opt_o_store[i + sample * n];
-                    mean += o;
+                    mean += if options.reweight {
+                        sr_opt_o_store[sample * n] * o
+                    } else {
+                        o
+                    };
                     diagonal += o * o;
                 }
                 *mean_out = mean;
@@ -401,7 +407,11 @@ pub fn finalize_oo_store(
                 let mut diagonal = 0.0;
                 for sample in options.sample_start..options.sample_start + sample_size {
                     let o = sr_opt_o_store[i + sample * size_2];
-                    mean += o;
+                    mean += if options.reweight {
+                        sr_opt_o_store[sample * size_2].re * o
+                    } else {
+                        o
+                    };
                     diagonal += o.norm_sqr();
                 }
                 *mean_out = mean;

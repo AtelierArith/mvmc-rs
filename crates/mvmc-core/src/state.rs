@@ -515,8 +515,10 @@ pub struct ElectronConfiguration {
     pub ele_num: Vec<i64>,
     /// `[sample][proj]`.
     pub ele_proj_cnt: Vec<i64>,
-    /// Saved log weight for normal BackFlow drift, reweighting or near-zero guides.
+    /// Saved log weight for drift, reweighting or near-zero guides.
     pub(crate) sampled_log_weight: Vec<f64>,
+    /// Twice Re(LogWeightRBM) of the saved counters, shared by both log weights.
+    pub(crate) sampled_rbm_log_weight: Vec<f64>,
     /// `[sample][mi + si * n_elec]`, only for FSZ mode.
     pub ele_spn: Vec<i64>,
 
@@ -583,6 +585,7 @@ impl ElectronConfiguration {
             ele_num: vec![0; n_sample * n_site2],
             ele_proj_cnt: vec![0; n_sample * n_proj],
             sampled_log_weight: Vec::new(),
+            sampled_rbm_log_weight: Vec::new(),
             ele_spn,
             tmp_ele_idx: vec![0; n_size],
             tmp_ele_cfg: vec![0; n_site2],
@@ -595,6 +598,25 @@ impl ElectronConfiguration {
             burn_ele_proj_cnt: vec![0; n_proj],
             burn_ele_spn,
             counter: [0; 10],
+        }
+    }
+
+    /// C saveEleConfig and saveEleConfig_fsz use the current chain amplitude.
+    /// Keep the RBM term separately since vmccal.c reads the same saved counters.
+    pub(crate) fn save_reweight(
+        &mut self,
+        data: &mvmc_expert_parsers::ExpertModeData,
+        sample: usize,
+        log_ip: f64,
+        rbm: Option<f64>,
+    ) {
+        let x = crate::sampling::projection::log_proj_val(self.ele_proj_cnt_slice(sample), data);
+        self.sampled_log_weight.resize(self.n_sample, 0.0);
+        self.sampled_log_weight[sample] = 2.0 * (x + log_ip);
+        if let Some(rbm) = rbm {
+            self.sampled_rbm_log_weight.resize(self.n_sample, 0.);
+            self.sampled_rbm_log_weight[sample] = 2.0 * rbm;
+            self.sampled_log_weight[sample] += 2.0 * rbm;
         }
     }
 

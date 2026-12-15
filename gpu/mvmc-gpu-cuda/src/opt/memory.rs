@@ -65,6 +65,14 @@ impl Budget {
             walker += 8 * greens;
             fixed += 32 * (greens + ex) + 8 * ex;
         }
+        if m.data.modpara.reweight == 1 {
+            walker += 4 * q; // Detached per-plane mask.
+            fixed += 8; // Wc.
+            if !derivatives && m.data.modpara.lanczos_mode != 0 {
+                fixed += 8;
+                walker += 8 * (1 + (2 + lanes) * windows as u128);
+            }
+        }
         let samples = if derivatives { windows as u128 } else { 1 };
         walker += 8
             * (m.energies.len() as u128

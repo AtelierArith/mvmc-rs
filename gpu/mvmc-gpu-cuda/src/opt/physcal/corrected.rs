@@ -17,13 +17,13 @@ impl CorrectedGreen {
         first: &FirstStep,
         ops: &Operators,
         sums: &[f64],
-        count: usize,
+        weight: f64,
         complex: bool,
     ) -> Self {
         let moments = first.moments.map(Complex64::from);
         let mut blocks = sums
             .chunks_exact(1 + usize::from(complex))
-            .map(|v| Complex64::new(v[0], if complex { v[1] } else { 0. }) / count as f64);
+            .map(|v| Complex64::new(v[0], if complex { v[1] } else { 0. }) / weight);
         let mut family = |n| {
             let qgq = blocks.by_ref().take(4 * n).collect::<Vec<_>>();
             mvmc_core::io::lanczos_phys_values(&moments, &qgq, n, first.estimate.alpha)
@@ -133,6 +133,10 @@ impl Device {
         let greens = ops.n_one + ops.n_two;
         let coeff = p(&state.buffers.energies)?;
         let complex = Arg::I(state.model.complex.into());
+        let weights = ls
+            .weighted
+            .as_ref()
+            .map_or(Ok(Arg::P(0)), |g| p(&g.weights))?;
         // SAFETY: Measurement bounds walker × terms and output_size checks
         // greens × actions. Long products have 7 header and 8 payload
         // words per term. The H² launches precede reuse on the same stream.
@@ -158,6 +162,7 @@ impl Device {
                     i(w * greens),
                     p(&state.resident.error)?,
                     complex,
+                    weights,
                 ],
             )?;
             for first in (0..greens * nt).step_by(ls.tile) {
@@ -207,10 +212,12 @@ impl Device {
                         i(w),
                         p(&state.resident.error)?,
                         complex,
+                        weights,
                     ],
                 )?;
             }
-            let extra = usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT;
+            let extra = usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT
+                + usize::from(ls.weighted.is_some()) * lanczos::WEIGHTED_OUTPUT;
             let out =
                 exec.ptr(&m.means)? + ((m.lanczos_offset + lanczos::OUTPUT + extra) * 8) as u64;
             exec.launch(
@@ -233,6 +240,7 @@ impl Device {
                     i(window),
                     p(&state.resident.error)?,
                     complex,
+                    weights,
                 ],
             )?;
         }

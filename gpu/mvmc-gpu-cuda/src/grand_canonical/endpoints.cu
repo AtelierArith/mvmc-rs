@@ -16,6 +16,7 @@ struct GcDh {
                              header[0], header[1], ns, header[2], k);
   }
 };
+// A null previous occupation asks for LogProjVal itself at measurement.
 __device__ double gc_ratio(const int* old_occ, const int* new_occ, const int* terms,
     const double* parameters, int* delta, int orbitals, int nterms, int nproj, int spin_offset) {
   const int tid = threadIdx.x;
@@ -26,11 +27,11 @@ __device__ double gc_ratio(const int* old_occ, const int* new_occ, const int* te
     const int p = term[0], i = term[1], j = term[2];
     const bool spin = p >= spin_offset;
     atomicAdd(delta + p, gc_count(new_occ, i, j, orbitals / 2, spin)
-                       - gc_count(old_occ, i, j, orbitals / 2, spin));
+                       - (old_occ ? gc_count(old_occ, i, j, orbitals / 2, spin) : 0));
   }
   const GcDh dh{terms + 3 * (size_t)nterms, orbitals / 2};
   for (int k = tid; k < dh.size(); k += blockDim.x) {
-    const int before = dh.index(old_occ, k), after = dh.index(new_occ, k);
+    const int before = old_occ ? dh.index(old_occ, k) : -1, after = dh.index(new_occ, k);
     if (before >= 0) atomicSub(delta + before, 1);
     if (after >= 0) atomicAdd(delta + after, 1);
   }

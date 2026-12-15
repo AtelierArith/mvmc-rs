@@ -88,7 +88,7 @@ parser and **differ from C**. Always specify every key that matters explicitly.
 | `NSplitSize` | MPI group width ([8.4](08-running.md#84-mpi-and-grouped-execution)) | 1 | 1 |
 | `Nneuron`, `NneuronCharge`, `NneuronSpin`, `NneuronGeneral`, `NBlockSize_RBMRatio` | RBM hidden neurons and block size | 0, 0, 0, 0, 200 | 0, 0, 0, 0, 200 |
 | `useDiagScale`, `RescaleSmat`, `NSRCGFallback`, `NSRCGAbortOnFail` | mVMC 1.4.0 SR-CG switches ([5.4](05-theory-sr.md#54-conjugate-gradient-solver-nsrcg--1)) | 0, 0, 0, 1 | same; `NSRCG 2` means DiagScale CG |
-| `reweight` | sample reweighting | 0 | `1` requires CPU BackFlow |
+| `reweight` | sample reweighting | 0 | `1` uses the measured-to-sampled probability ratio |
 
 `NOrbitalIdx` is not a `modpara.def` key; the number of orbital parameters is derived from the orbital file.
 `NSROptFixSmp`, `NFileFlushInterval`, `ComplexType` and `NOneBodyG` are not ModPara keys and are rejected if supplied.
@@ -238,7 +238,7 @@ Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cl
 | `NSRCG` outside 0, 1, 2 | rejected for any `NStore` by C 1.5.0 and Rust |
 | `RescaleSmat 1` without `NSRCG 1` | rejected with the C 1.4.0 error |
 | SR-CG with a negative `DSROptStepDt` | rejected with the C 1.4.0 error (no diagonalization mode for CG) |
-| `reweight 1` | accepted for normal CPU BackFlow only |
+| `reweight 1` | CPU and CUDA support normal orbitals, general orbitals and GC. BackFlow requires normal orbitals |
 
 ### Parameter optimization (`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
 
@@ -383,7 +383,7 @@ copy of the C source with `c_toolbox/stdface/3d_defects.patch` applied (`tests/f
 
 ## Grand-canonical sampling (1.5.0)
 
-Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0` for ordinary sampling. For stabilized PhysCal see below. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans, InUpdateWeight and resident GPU execution are excluded.
+Set `NGrandCanonical=1` to sample even particle sectors. `NGCInitNelec` selects the initial count and defaults to -1. Use complex variational parameters, `NLocalSpin=0`, `NExUpdatePath=0`, `NSRCG=0` and `NLanczosMode=0` for ordinary sampling. For stabilized PhysCal see below. General pairing requires `2Sz=-1` and `NSPGaussLeg=1`. Anti-parallel pairing requires `2Sz=0`. BackFlow, RBM, OptTrans and InUpdateWeight are excluded. Ordinary GC supports `reweight 1` on CPU and [CUDA](../design/gpu-grand-canonical.md). GC Lanczos requires `reweight 0`.
 
 Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the specified order and type 0 annihilates it. Append the real and imaginary coupling components for `AnomalousTerm`. See the [anti-parallel example](../../tests/fixtures/gc_811/ap/namelist.def).
 

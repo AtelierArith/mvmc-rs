@@ -32,7 +32,7 @@ impl CgObserver for Reference {
     }
 }
 
-fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
+pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
     let np = model.sr_dimension();
     assert_eq!(np, 2 * model.np);
     assert_eq!(g.energy.len(), 2 * samples);
@@ -40,11 +40,15 @@ fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
     data.modpara.nvmc_sample = samples as i64;
     let mut state =
         mvmc_core::VmcOptimizationState::zeros(1, 1, 0, model.np, 1, samples, true, model.fsz);
-    state.energy.wc = C::new(samples as f64, 0.);
+    let wc = g.weights.iter().sum();
+    state.energy.wc = C::new(wc, 0.);
     let sr = &mut state.sr_opt;
     sr.sr_opt_o[0] = C::ONE;
     sr.sr_opt_o[1] = C::ZERO;
     for s in 0..samples {
+        if g.weights[s] == 0. {
+            continue;
+        }
         // opt_energy_c stores -Im E so that the real dot gives Re(E O).
         let e = C::new(g.energy[s], -g.energy[s + samples]);
         for p in 0..np {
@@ -54,7 +58,7 @@ fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
             &mut sr.sr_opt_ho,
             &mut sr.sr_opt_o_store,
             &sr.sr_opt_o,
-            1.,
+            g.weights[s],
             e,
             s,
             sr.sr_opt_size,
@@ -68,6 +72,7 @@ fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
         StoreFinalization {
             sample_start: 0,
             diagonal_only: true,
+            reweight: data.modpara.reweight == 1,
         },
     );
     mvmc_core::average::weight_average_sr_opt(&mut state);
@@ -155,7 +160,7 @@ fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
         );
         let diag = mp.use_diag_scale ^ mp.nsrcg_fallback;
         let shift = mp.dsr_opt_sta_del;
-        let inv_w = 1. / samples as f64;
+        let inv_w = 1. / wc;
         let (lo, hi, _, max_precon) = spectrum(&mut op, variant_of(diag), inv_w, shift);
         let mut residual = |x: &[f64]| {
             let mut sx = vec![0.; n];

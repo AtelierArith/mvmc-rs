@@ -73,7 +73,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 23 | SR-CG の失敗(1.4.0) | 破綻または上限到達で `-(iter+1)` を返す。`NSRCGAbortOnFail 1`(既定)なら `MPI_Abort`。`NSRCGFallback` はもう一方の解法で再試行 | 同じメッセージと `zvo_SRinfo.dat` の状態値。中断は行を書く前のエラー。常駐GPUは中断/続行の規則を移植済みで、フォールバックは未対応 |
 | 24 | 活性パラメータのない SR-CG($n_S=0$) | 1.4.0 は `-(0+1)` を報告し、既定では中断し、`r[0]` を範囲外で読む | 厳密な何もしないステップ(#682) |
 | 25 | 負の `DSROptStepDt` での SR-CG | 1.4.0 は中断 | 出力の前に拒否 |
-| 26 | `reweight 1` | 1.4.0 はサンプルを $\lvert\psi\rvert^2/\lvert\mathrm{Pf}\rvert^2$ で重み付け | CPU 版の BackFlow で対応。他の値では $w=1$ |
+| 26 | `reweight 1` | C 1.5.0 は測定時とサンプリング時の確率の比で重み付け | CPU・CUDA の通常の Opt と PhysCal で対応。Lanczos と BackFlow は[入力の制約](07-input-files.md)を参照。 |
 | 27 | Jastrow のリーダー | 1.4.0 はすべての有向ペアがちょうど1回、$(i,j)$ と $(j,i)$ が同じクラスであることを要求し、対称化する | 同じ検査。保存する表は対称 |
 | 28 | `zvo_CalcTimer.dat`(PhysCal) | 1.4.0 は `addPhysTwist [54]` を追加 | 同じ行(ツイスト演算子は未移植のため常に 0) |
 

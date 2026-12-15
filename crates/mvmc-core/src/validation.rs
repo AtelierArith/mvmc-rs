@@ -64,9 +64,6 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
         .map_err(|error| error.to_string())?;
     validate_sr_controls(p)?;
     validate_ex_update_path(p.nex_update_path)?;
-    if p.reweight == 1 && !backflow {
-        return Err("reweight = 1 is not supported without BackFlow".into());
-    }
     if !(0..=2).contains(&p.lanczos_mode) {
         return Err(format!(
             "NLanczosMode must be 0, 1, or 2; got {}",
@@ -638,7 +635,7 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
                 || p.vmc_calc_mode != 1
                 || p.nsp_gauss_leg > 1
                 || p.nex_update_path != 0
-                || p.reweight != 0
+                || p.reweight == 1
                 || has_rbm(data)
                 || data.count_opt_trans_parameters() > 0
                 || !data.pair_hop_terms.is_empty()
@@ -998,14 +995,9 @@ mod nsrcg_contract_tests {
     }
 
     #[test]
-    fn reweight_one_is_rejected_and_other_values_leave_unit_weights() {
-        // mVMC 1.4.0 reweights only for `reweight == 1` (vmccal.c:153); Rust
-        // does not port it (#682).
+    fn ordinary_sampling_allows_c_reweight_values() {
         let mut p = modpara(0, 1);
-        p.reweight = 1;
-        let error = validate_supported_modpara(&p).unwrap_err();
-        assert!(error.contains("reweight = 1 is not supported"), "{error}");
-        for value in [0, 2, -1] {
+        for value in [0, 1, 2, -1] {
             p.reweight = value;
             assert_eq!(validate_supported_modpara(&p), Ok(()), "{value}");
         }

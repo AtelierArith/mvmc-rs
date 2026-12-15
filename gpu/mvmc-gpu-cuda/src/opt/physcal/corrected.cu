@@ -3,11 +3,12 @@
 // For a forbidden G the local ratio is already zero.
 extern "C" __global__ void ls_green_begin(double* hg, const double* local,
     const int* ops, const int* occ, const double* coeff, int ns, int intra, int inter, int nd, int energy,
-    int stride, int greens, int entries, const int* error, int complex_mode) {
+    int stride, int greens, int entries, const int* error, int complex_mode, const double* weights) {
   if (*error) return;
   int k=blockIdx.x*blockDim.x+threadIdx.x;
   if (k>=entries) return;
   int w=k/greens, g=k%greens;
+  if (weights && !weights[w]) return;
   const int* op=ops+7*(size_t)(energy+g);
   const int* x=occ+(size_t)w*2*ns;
   size_t i=(size_t)w*stride+energy+g;
@@ -22,10 +23,11 @@ extern "C" __global__ void ls_green_begin(double* hg, const double* local,
 // One thread owns a walker and accumulates in Hamiltonian order across tiles.
 extern "C" __global__ void ls_green_add(double* hg, const double* values,
     const double* coeff, const int* ops, const int* occ, int ns, int path,
-    int nd, int nt, int greens, int first, int count, int walkers, const int* error, int complex_mode) {
+    int nd, int nt, int greens, int first, int count, int walkers, const int* error,
+    int complex_mode, const double* weights) {
   if (*error) return;
   int w=blockIdx.x*blockDim.x+threadIdx.x;
-  if (w>=walkers) return;
+  if (w>=walkers || (weights && !weights[w])) return;
   bool allowed=true;
   for (int k=0;k<count;++k) {
     int t=first+k;
@@ -48,7 +50,8 @@ extern "C" __global__ void ls_green_add(double* hg, const double* values,
 // factors on the same walker before the sum. Only bin totals leave CUDA.
 extern "C" __global__ void ls_green_sum(double* out, const double* local,
     const double* hg, const double* powers, const int* indices, int energy,
-    int stride, int one, int two, int ex, int walkers, int window, const int* error, int complex_mode) {
+    int stride, int one, int two, int ex, int walkers, int window, const int* error,
+    int complex_mode, const double* weights) {
   if (*error) return;
   int j=blockIdx.x*blockDim.x+threadIdx.x;
   int greens=one+two;
@@ -64,6 +67,8 @@ extern "C" __global__ void ls_green_sum(double* out, const double* local,
     rcx sums[4];
     for (int r=0;r<4;++r) sums[r]=window?dst[(size_t)r*width]:rc(0.,0.);
     for (int w=0;w<walkers;++w) {
+      double weight=weights?weights[w]:1.;
+      if (weight==0.) continue;
       const rcx* g=reinterpret_cast<const rcx*>(local)+(size_t)w*stride+energy;
       const rcx* h=reinterpret_cast<const rcx*>(hg)+(size_t)w*greens;
       // C lslocgrn.c conjugates the left OneBodyG and TwoBodyGEx
@@ -72,6 +77,15 @@ extern "C" __global__ void ls_green_sum(double* out, const double* local,
       rcx moved=j<one || factored ? rc_conj(h[a]) : h[a];
       rcx v=factored?g[b]:rc(1.,0.);
       rcx u=factored?h[b]:reinterpret_cast<const rcx*>(powers)[w];
+      // C vmccal.c calculateQCACAQDC weights the power before multiplying
+      // by the direct two-body value. The other families weight the left side.
+      if (j<one || factored) {
+        left=rc_scale(left,weight);
+        moved=rc_scale(moved,weight);
+      } else {
+        v=rc_scale(v,weight);
+        u=rc_scale(u,weight);
+      }
       sums[0]=rc_add(sums[0],rc_mul(left,v));
       sums[1]=rc_add(sums[1],rc_mul(left,u));
       sums[2]=rc_add(sums[2],rc_mul(moved,v));
@@ -84,13 +98,23 @@ extern "C" __global__ void ls_green_sum(double* out, const double* local,
   double sums[4];
   for (int r=0;r<4;++r) sums[r]=window?dst[(size_t)r*width]:0.;
   for (int w=0;w<walkers;++w) {
+    double weight=weights?weights[w]:1.;
+    if (weight==0.) continue;
     const double* g=local+(size_t)w*stride+energy;
     const double* h=hg+(size_t)w*greens;
     double v=factored?g[b]:1., u=factored?h[b]:powers[w];
-    sums[0]+=g[a]*v;
-    sums[1]+=g[a]*u;
-    sums[2]+=h[a]*v;
-    sums[3]+=h[a]*u;
+    double left=g[a], moved=h[a];
+    if (j<one || factored) {
+      left*=weight;
+      moved*=weight;
+    } else {
+      v*=weight;
+      u*=weight;
+    }
+    sums[0]+=left*v;
+    sums[1]+=left*u;
+    sums[2]+=moved*v;
+    sums[3]+=moved*u;
   }
   for (int r=0;r<4;++r) dst[(size_t)r*width]=sums[r];
 }
