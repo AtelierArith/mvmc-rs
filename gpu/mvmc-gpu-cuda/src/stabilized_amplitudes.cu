@@ -1,6 +1,6 @@
 using CanonicalWord = unsigned long long;
 using CanonicalBits = Occupation<canonical_side>;
-// One warp cooperates on a single endpoint. Lane zero owns the log scale.
+// One block cooperates on a single endpoint. Thread zero owns the log scale.
 __device__ KrylovValue canonical_base(const double* planes, int nq, int ns, const CanonicalBits& bits,
                                           rcx* scratch = nullptr) {
   const int tid = threadIdx.x, side = 2*ns;

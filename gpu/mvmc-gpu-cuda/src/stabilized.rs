@@ -470,7 +470,7 @@ impl CanonicalLanczos {
         // Compile the larger shared matrix only for sectors that use it.
         let (source, shared_ne) = canonical_kernel(self.ns);
         let trace_len = 2 * self.samples * self.trace_width();
-        // One warp visits one endpoint at a time. Reuse a single complex
+        // One block visits one endpoint at a time. Reuse a single complex
         // matrix after the sampled powers when the occupied block is too
         // large for static shared memory. Each operator preserves its order.
         let scratch = if self.ne > shared_ne {
@@ -478,7 +478,9 @@ impl CanonicalLanczos {
         } else {
             0
         };
-        // A streamed warp retains only the sampled columns and guides.
+        // Use more warps for large trailing matrices. canonical_ess holds up to 256 lags.
+        let streamed_threads = if self.ne >= 32 { 256 } else { 32 };
+        // A streamed block retains only the sampled columns and guides.
         // A null coefficient pointer selects the pilot and coefficient chain.
         let streamed_args = |model, powers, series, trace, output, blocks, coeff| {
             [
@@ -535,7 +537,7 @@ impl CanonicalLanczos {
                         exec.launch(
                             module.function("streamed_stabilized")?,
                             (1, 1, 1),
-                            32,
+                            streamed_threads,
                             0,
                             &streamed_args(
                                 exec.ptr(&model)?,
@@ -636,7 +638,7 @@ impl CanonicalLanczos {
                     exec.launch(
                         module.function("streamed_stabilized")?,
                         (1, 1, 1),
-                        32,
+                        streamed_threads,
                         0,
                         &streamed_args(
                             exec.ptr(&model)?,
@@ -748,4 +750,43 @@ fn pack_strings(
     }
     packed[start] = (len / 6) as f64;
     Ok(len / 6)
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_ess_uses_the_chain_mean_beyond_the_first_warp() {
+    use tenferro_gpu::cuda::cuda_devices;
+
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let source = canonical_kernel(65).0.to_owned()
+        + r#"
+extern "C" __global__ void ramp_ess(double* result) {
+  __shared__ double series[128];
+  if (threadIdx.x < 128) series[threadIdx.x] = threadIdx.x + 1;
+  __syncthreads();
+  const double mean = streamed_broadcast(threadIdx.x ? 0. : 64.5);
+  canonical_ess(128, series, mean, result);
+}
+"#;
+    let mut result = [0.0_f64; 37];
+    with_raw_exec(&mut engine, "stabilized.ramp", |exec| {
+        let output = exec.alloc_f64(result.len())?;
+        let module = super::load_module(exec, &source, &["ramp_ess"])?;
+        // SAFETY: One block produces the ESS in slot 36 of the report.
+        unsafe {
+            exec.launch(
+                module.function("ramp_ess")?,
+                (1, 1, 1),
+                256,
+                0,
+                &[Arg::P(exec.ptr(&output)?)],
+            )?;
+            exec.download(&mut result, exec.ptr(&output)?)
+        }
+    })
+    .unwrap();
+    // For y[i] = 2i - 127, sum y[i] y[i+k] = (128-k)(128²-1-256k-2k²)/3.
+    // Lag pairs stay positive through (46,47). Allow roundoff in 24 ratios.
+    let expected = 128. * 699008. / (2. * 15919864. - 699008.);
+    assert!((result[36] - expected).abs() < 1e-13, "{}", result[36]);
 }

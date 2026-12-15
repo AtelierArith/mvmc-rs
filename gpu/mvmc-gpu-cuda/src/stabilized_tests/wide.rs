@@ -39,7 +39,7 @@ fn model_and_trace(
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/stabilized_809")
         .join(name);
-    let generated = (name == "mobile256").then(|| cyclic_input(&root, false));
+    let generated = (ns == 256).then(|| cyclic_input(&root, false));
     let input = generated.as_ref().unwrap_or(&root);
     let data = mvmc_core::ExpertInput::parse_namelist(input.join("namelist.def"))
         .unwrap()
@@ -144,6 +144,12 @@ fn stabilized_mobile65_matches_c() {
 #[ignore = "requires CUDA"]
 fn stabilized_mobile256_matches_c() {
     check_wide("mobile256", 256, 8);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_half256_matches_c() {
+    check_wide("half256", 256, 128);
 }
 
 fn check_wide(name: &str, ns: usize, ne: usize) {

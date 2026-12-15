@@ -469,7 +469,7 @@ original bounds with maximum absolute difference 1.74e−12.
 
 For B > 1024 the ordinary mobile driver uploads Slater planes, weights, ordered
 operator strings from the shared CPU visitor and projection and potential terms.
-Each warp follows one chain. It evaluates a proposed configuration by walking
+Each block follows one chain. It evaluates a proposed configuration by walking
 the nonzero paths through H in depth-first order. It adds each diagonal term
 last, after all hopping terms, using the same scaled sums and cooperative
 Pfaffian as the compact evaluator. The CPU tenferro fit consumes the same
@@ -679,7 +679,7 @@ occupation stays integral through both chains and all diagnostics.
 
 At 25–32 sites the shared workspace has a 48 × 48 complex matrix and
 two 64-entry vectors. Every term preserves the occupied matrix order.
-Above 48 electrons, a single warp reuses one device matrix after the
+Above 48 electrons, a single block reuses one device matrix after the
 saved powers for all endpoints and both chains. For 52 electrons this
 costs an extra 52² × 16 = 43,264 bytes. The 32-site half-filled model
 has 601,080,390 masks per spin. No rank table is built.
@@ -751,4 +751,34 @@ report use the existing componentwise bounds. From gpu/mvmc-gpu-cuda run
 ```sh
 cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(stabilized_tests::wide) | test(stabilized_streamed_potential)'
+```
+
+## Half-filled canonical chain (#1067)
+
+The [256-electron input](half256/README.md) exercises a full 256 × 256
+occupied matrix. It uses one down-spin bond and a diagonal transfer,
+with both directions of hopping present in the final trace. It measures
+dense endpoint work on a sparse Hamiltonian. It does not represent the
+cost of a square lattice with a bond at every site.
+
+For 64 or more electrons, eight warps cooperate on one endpoint within
+one block. Smaller matrices retain one warp. The pivot search breaks
+ties by first index and each trailing entry keeps its original operation
+order. Thread zero computes the density and the final energy sum. Two
+barriers around each shared read prevent the next broadcast from
+overwriting a value still needed by another warp. A 128-point ramp
+checks the lag pairs through (46,47), which require the second warp
+to see the same mean as the first.
+
+The tenferro 0.14 session owns the module and buffers and the host uses
+tenferro for the fit. The endpoint needs a phase and sum of pivot logs,
+without an inverse. The CPU colmat 0.36 pfaffian_inverse interface returns
+a materialized Pfaffian and inverse and does not expose these pivot logs.
+
+From gpu/mvmc-gpu-cuda, run the production timing and diagnostic replay
+with the same CUDA environment as above.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(stabilized_half256) | test(stabilized_ess_uses)'
 ```
