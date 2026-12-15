@@ -15,7 +15,18 @@ Sampler repair defaults on for real normal unguided mode 1 with path 1. Other pa
 reject repair. Normal BackFlow has separate measurement logging. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
 For real and complex general orbitals, mode 1 supports path 0 and spin-changing Transfer
-terms as described below. BackFlow has the narrower mode 1 contract below. RBM is excluded.
+terms as described below. BackFlow has the narrower mode 1 contract below. Complex normal
+orbitals support RBM in both first-step modes (#1039). The sampler keeps
+the hidden fields on device. Products of Hamiltonian and observable terms
+reuse the same resident ratios and full endpoint kernels as ordinary
+PhysCal. Neither general orbitals nor BackFlow support RBM.
+
+The four-site RBM regressions use 256 C sample labels, with new complex
+visible biases, a hidden bias and site-dependent couplings. They rebuild
+the Pfaffian and the full RBM weight at every endpoint. Mode 1 checks
+pair hopping, H, H² and the cubic moment. Mode 2 checks the optimized
+coefficient and corrected one-body, two-body and factored observables.
+See the [C counter discrepancy](../NUMERICAL_COMPARISONS.md#complex-rbm-in-first-step-lanczos-1039).
 
 A measurement window contains one sample per walker. A call combines
 all windows into one bin at `NDataIdxStart`. The output directory contains

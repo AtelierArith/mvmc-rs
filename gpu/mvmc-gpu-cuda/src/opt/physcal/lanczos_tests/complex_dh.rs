@@ -8,7 +8,7 @@ use crate::opt::{
 };
 use mvmc_core::{ExpertModeData, VmcOptimizationState};
 
-fn power(
+pub(super) fn power(
     data: &ExpertModeData,
     state: &VmcOptimizationState,
     row: [i32; 4],
@@ -34,7 +34,12 @@ fn power(
         }
         let mut counts = vec![0; data.projection_layout().n_proj];
         mvmc_core::sampling::projection::make_proj_cnt(&mut counts, &num, data);
-        return pf.conj() * mvmc_core::sampling::log_proj_val(&counts, data).exp();
+        let mut psi = pf * mvmc_core::sampling::log_proj_val(&counts, data).exp();
+        if data.has_rbm_terms() {
+            use mvmc_core::sampling::rbm::{log_rbm_val, RbmConfig};
+            psi *= log_rbm_val(&num, &RbmConfig::from(data)).exp();
+        }
+        return psi.conj();
     }
     let diagonal = mvmc_core::observables::calculate_hamiltonian_diagonal(&num, data);
     let mut value = diagonal * power(data, state, row, order - 1);
@@ -51,10 +56,31 @@ fn power(
         next[slot] = to;
         value -= t.value * power(data, state, next, order - 1);
     }
+    for t in &data.pair_hop_terms {
+        let from = t.site2 as i32;
+        let to = t.site1 as i32;
+        if row.contains(&to) || row.contains(&(to + 4)) {
+            continue;
+        }
+        let Some(up) = row.iter().position(|&r| r == from) else {
+            continue;
+        };
+        let Some(down) = row.iter().position(|&r| r == from + 4) else {
+            continue;
+        };
+        let mut next = row;
+        next[up] = to;
+        next[down] = to + 4;
+        value += t.value * power(data, state, next, order - 1);
+    }
     value
 }
 
 fn input(fsz: bool, opttrans: bool) -> (PathBuf, Vec<i32>) {
+    make_input(fsz, opttrans, 0)
+}
+
+fn make_input(fsz: bool, opttrans: bool, mode: i32) -> (PathBuf, Vec<i32>) {
     let (source, restart, cfg) = if fsz {
         let root = fsz::fixture();
         (
@@ -72,7 +98,7 @@ fn input(fsz: bool, opttrans: bool) -> (PathBuf, Vec<i32>) {
             corrected::complex_samples(&root.join("expected")),
         )
     };
-    let tag = format!("ls-complex-dh-{fsz}-{opttrans}");
+    let tag = format!("ls-complex-dh-{fsz}-{opttrans}-{mode}");
     let path = edited_from(&source, &tag, &[]);
     let mut list = fs::read_to_string(&source).unwrap().replace(
         "../",
@@ -116,6 +142,63 @@ fn input(fsz: bool, opttrans: bool) -> (PathBuf, Vec<i32>) {
         params.push_str("\n1 0 0\n-0.21875 0.125 0\n0.3125 -0.25 0\n");
     }
     fs::write(path.with_file_name("params.dat"), params).unwrap();
+    (path, cfg)
+}
+
+// Add site-dependent complex visible biases and one general hidden field.
+// Restart order is Gutzwiller, DH2, DH4, visible, hidden, coupling, Slater.
+pub(super) fn rbm_input(mode: i32) -> (PathBuf, Vec<i32>) {
+    let (path, cfg) = make_input(false, false, mode);
+    let modpara = path.with_file_name("modpara.def");
+    let text = fs::read_to_string(&modpara)
+        .unwrap()
+        .replace("NLanczosStep    2", "NLanczosStep    1")
+        .replace("NLanczosMode    1", &format!("NLanczosMode    {mode}"));
+    fs::write(modpara, format!("{text}\nNneuronGeneral 1\n")).unwrap();
+    let mut list = fs::read_to_string(&path).unwrap();
+    let mut params = Vec::new();
+    for (name, n) in [("PhysLayer", 8), ("HiddenLayer", 1), ("PhysHidden", 8)] {
+        let key = format!("GeneralRBM_{name}");
+        list.push_str(&format!("\n{key} {name}.def\n"));
+        let mut table = format!("=====\n{key} {n}\nComplexType 1\n=====\n=====\n");
+        for i in 0..n {
+            let site = i % 4;
+            let spin = i / 4;
+            match name {
+                "HiddenLayer" => table.push_str("0 0\n"),
+                "PhysLayer" => table.push_str(&format!("{site} {spin} {i}\n")),
+                _ => table.push_str(&format!("{site} {spin} 0 {i}\n")),
+            }
+        }
+        for i in 0..n {
+            table.push_str(&format!("{i} 1\n"));
+            let k = params.len() as i32 + 1;
+            params.push(format!(
+                "{} {} 0",
+                f64::from(k % 5 - 2) / 32.,
+                f64::from(k * k % 11 - 5) / 32.
+            ));
+        }
+        fs::write(path.with_file_name(format!("{name}.def")), table).unwrap();
+    }
+    fs::write(&path, list).unwrap();
+    let restart = path.with_file_name("params.dat");
+    let text = fs::read_to_string(&restart).unwrap();
+    let mut words = text.split_whitespace();
+    let prefix = words
+        .by_ref()
+        .take(9 + 16 * 3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(
+        restart,
+        format!(
+            "{prefix} {} {}\n",
+            params.join(" "),
+            words.collect::<Vec<_>>().join(" ")
+        ),
+    )
+    .unwrap();
     (path, cfg)
 }
 
@@ -228,4 +311,121 @@ fn check_endpoints(cases: &[(bool, bool)]) {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for complex first-step RBM with pair hopping"]
+fn lanczos_complex_rbm_matches_rebuilt_pair_endpoints() {
+    let (path, cfg) = rbm_input(1);
+    // C calHCACA1 passes the old hidden fields to the moved Hamiltonian.
+    // Rebuild at each endpoint instead, including both electrons of a pair.
+    let list = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{list}\nPairHop pairhop.def\n")).unwrap();
+    fs::write(
+        path.with_file_name("pairhop.def"),
+        "=====\nNPairHopp 2\n=====\n=====\n=====\n0 1 0.375\n2 3 -0.625\n",
+    )
+    .unwrap();
+    with_runtime(0, |backend| {
+        let walkers = cfg.len() / 4;
+        let (mut state, mut m) = corrected::prepare(backend, &path, "params.dat", walkers, 1)?;
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let model = &state.model;
+        assert_eq!((model.nrbm, model.nneuron), (17, 1));
+        let cpu = ComplexCpu::new(model, &model.parameters);
+        assert_eq!(cpu.data.pair_hop_terms.len(), 4);
+        m.lanczos.as_mut().unwrap().tile = 113;
+        fsz_reject::replay(backend, &state, &m, &cfg);
+        state.resident.check_status(backend)?;
+        let (raw, means) = with_raw_exec(backend, "ls.rbm.powers", |exec| {
+            Ok((
+                download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 4 * walkers)?,
+                download::<f64>(exec, &m.means, m.output_len)?,
+            ))
+        })
+        .unwrap();
+        let powers = complex(&raw);
+        let mut cubic = 0.;
+        let mut pair_changed = false;
+        let mut no_pair = cpu.data.clone();
+        no_pair.pair_hop_terms.clear();
+        for (w, &[a, b, c, d]) in cfg.as_chunks::<4>().0.iter().enumerate() {
+            let row = [a, b, c + 4, d + 4];
+            let h = |order| power(&cpu.data, &cpu.state, row, order);
+            let norm = h(0);
+            let (h1, h2) = (h(1) / norm, h(2) / norm);
+            pair_changed |= (h1 - power(&no_pair, &cpu.state, row, 1) / norm).norm() > 1e-4;
+            for (got, expected) in [(powers[w], h1), (powers[w + walkers], h2)] {
+                // Same bound as the four-electron full endpoint tests above.
+                assert!(
+                    (got - expected).norm() <= 2e-11 * expected.norm().max(1.),
+                    "walker {w}: {got} vs {expected}"
+                );
+            }
+            // First-step QQQQ[7] is the sum of Re(conj(H) H²).
+            cubic += (h1.conj() * h2).re;
+        }
+        assert!(pair_changed);
+        close(
+            "RBM cubic moment",
+            &means[m.lanczos_offset + 7..][..1],
+            &[cubic],
+            2e-11,
+            2e-11,
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn lanczos_complex_rbm_excludes_second_step_and_guide() {
+    let (path, _) = rbm_input(1);
+    let file = path.with_file_name("modpara.def");
+    let text = fs::read_to_string(&file).unwrap();
+    for (input, message) in [
+        (
+            text.replace("NLanczosStep    1", "NLanczosStep    2"),
+            "NLanczosStep=2 does not support RBM",
+        ),
+        (
+            format!("{text}\nDLanczosGuideEps 0.125\n"),
+            "DLanczosGuideEps > 0 requires real normal orbitals without RBM",
+        ),
+    ] {
+        fs::write(&file, input).unwrap();
+        let error = Model::prepare_physcal(
+            &path,
+            &OptConfig::default(),
+            Some(&path.with_file_name("params.dat")),
+        )
+        .err()
+        .expect("invalid RBM combination");
+        assert_eq!(error, message);
+    }
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for live complex RBM Lanczos sampling"]
+fn lanczos_complex_rbm_keeps_twenty_windows_resident() {
+    let (path, _) = rbm_input(1);
+    with_runtime(0, |backend| {
+        let run = |backend: &mut CudaEngine| {
+            let (mut state, mut m) = corrected::prepare(backend, &path, "params.dat", 32, 20)?;
+            let before = raw_exec_counters();
+            m.run(backend, &mut state)?;
+            corrected::resident_only(raw_exec_counters() - before);
+            let result = m.result(backend, &state)?.lanczos.unwrap();
+            assert_eq!(result.support.sample_count, 640);
+            Ok::<_, String>((state.resident.snapshot(backend)?.ele, result.moments))
+        };
+        let (ele, moments) = run(backend)?;
+        let (again, repeated) = run(backend)?;
+        assert_eq!(ele, again);
+        close("RBM resident moments", &moments, &repeated, 1e-13, 1e-13);
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

@@ -450,7 +450,8 @@ the local energy, and its `RBMDiff` reads unsaved counters
 
 - The parameter layout is C's: projection, RBM (`NRBM`, nine sections in C
   order), Slater, optional OptTrans. RBM requires normal orbitals without
-  BackFlow or Lanczos and the family neuron counts with `Nneuron=0`. Every
+  BackFlow and the family neuron counts with `Nneuron=0`. Complex PhysCal
+  also supports first-step Lanczos modes 1 and 2 (#1039). Every
   present section must be completely mapped, as the C readers require.
 - Index tables (physical counters per site, family, hidden coefficient and
   couplings per neuron) and the coefficients are uploaded once at setup

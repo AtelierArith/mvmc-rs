@@ -121,6 +121,8 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 
 18. **Nonsingular block matrices and full-factor INFO** (#731, [Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98)). Full `DSKTRF("U","N")` flags every zero tridiagonal off-diagonal, including even-index separators that do not imply singularity. C `matrix.c:264-265` treats all such INFO values as failed planes. Two independent skew 2x2 blocks with upper entry 2 have Pfaffian 4 and a finite inverse, yet C returns INFO=2. The experimental, non-default faer rebuild accepts the nonsingular case under the existing clear-C-defect policy; true singular inputs still fail. The default CPU path is unchanged. This structural exception and the independent analytic regression are documented in [NUMERICAL_COMPARISONS](../NUMERICAL_COMPARISONS.md#nonsingular-block-matrices-and-full-factor-info-731); no numerical tolerance is relaxed.
 
+19. **Complex RBM and first-step Lanczos** (#1039). C 1.5.0 `calHCACA1` uses the original hidden fields in the Hamiltonian after a two-electron move. Rust uses the moved fields and checks the affected terms against full endpoint sums. [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132)
+
 ## 11.6 What this manual did not verify
 
 MPI execution (no launcher was available), macOS behaviour, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,

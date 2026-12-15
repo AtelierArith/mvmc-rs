@@ -575,3 +575,117 @@ fn lanczos_complex_normal_replays_c_samples() {
     .unwrap();
     fs::remove_dir_all(mode_one.parent().unwrap()).unwrap();
 }
+
+/// Dress each endpoint before summing, independently of the four Q G Q
+/// blocks used on device. C supplies the fixed electron labels only.
+#[test]
+#[ignore = "requires CUDA for complex RBM corrected observables"]
+fn lanczos_complex_rbm_corrected_matches_dressed_endpoints() {
+    use super::complex_dh::{power, rbm_input};
+    use crate::opt::complex_tests::Cpu as ComplexCpu;
+    use mvmc_core::lanczos::{accumulate_lanczos_qqqq, lanczos_energy};
+
+    let (path, cfg) = rbm_input(2);
+    let mut list = fs::read_to_string(&path).unwrap();
+    for (key, file) in [
+        ("OneBodyG", "greenone.def"),
+        ("TwoBodyG", "four/greentwo.def"),
+        ("TwoBodyGEx", "greentwoex.def"),
+    ] {
+        list.push_str(&format!("\n{key} {}\n", fixture().join(file).display()));
+    }
+    fs::write(&path, list).unwrap();
+    with_runtime(0, |backend| {
+        let (state, mut m) = prepare(backend, &path, "params.dat", 32, 8)?;
+        assert!(state.model.complex && state.model.nrbm > 0);
+        // Split inside a row of the 17-term transfer table.
+        m.lanczos.as_mut().unwrap().tile = 53;
+        fsz_reject::replay(backend, &state, &m, &cfg);
+        let first = m.result(backend, &state)?.lanczos.unwrap();
+        let actual = first.corrected.unwrap().complex_values();
+        let cpu = ComplexCpu::new(&state.model, &state.model.parameters);
+        let d = &cpu.data;
+        let psi = |row, k| power(d, &cpu.state, row, k);
+        let rows = cfg
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[a, b, c, d]| [a, b, c + 4, d + 4]);
+        let mut moments = [Complex64::default(); 16];
+        for row in rows.clone() {
+            let norm = psi(row, 0);
+            accumulate_lanczos_qqqq(
+                &mut moments,
+                1.,
+                psi(row, 1) / norm,
+                psi(row, 2) / norm,
+                true,
+            )
+            .unwrap();
+        }
+        let alpha = lanczos_energy(&moments.map(|z| z / 256.)).unwrap().alpha;
+        assert!(alpha.abs() > 1e-5);
+        close("RBM alpha", &[first.estimate.alpha], &[alpha], 5e-11, 5e-11);
+        let mut sums = [
+            vec![Complex64::default(); d.green_one_terms.len()],
+            vec![Complex64::default(); d.green_two_terms.len()],
+            vec![Complex64::default(); d.green_two_ex_indices.len()],
+        ];
+        let mut weight = 0.;
+        for row in rows {
+            let norm = psi(row, 0);
+            // Ratios use the original amplitude even when the moved
+            // configuration is a node. Apply the rightmost operator first.
+            let dress = |pairs: &[(i64, i64, u8)]| {
+                let mut moved = row;
+                for &(to, from, spin) in pairs.iter().rev() {
+                    let shift = 4 * i32::from(spin);
+                    let Some(i) = moved.iter().position(|&site| site == from as i32 + shift) else {
+                        return Complex64::default();
+                    };
+                    if to != from && moved.contains(&(to as i32 + shift)) {
+                        return Complex64::default();
+                    }
+                    moved[i] = to as i32 + shift;
+                }
+                (psi(moved, 0) + alpha * psi(moved, 1)) / norm
+            };
+            let q = dress(&[]);
+            weight += q.norm_sqr();
+            let one: Vec<_> = d
+                .green_one_terms
+                .iter()
+                .map(|t| dress(&[(t.site1, t.site2, t.spin1.as_code())]))
+                .collect();
+            // C conjugates the left one-body factor, but leaves direct
+            // two-body values unconjugated (lslocgrn.c).
+            for (sum, g) in sums[0].iter_mut().zip(&one) {
+                *sum += g.conj() * q;
+            }
+            for (sum, t) in sums[1].iter_mut().zip(&d.green_two_terms) {
+                *sum += dress(&[
+                    (t.site1, t.site2, t.spin1.as_code()),
+                    (t.site3, t.site4, t.spin3.as_code()),
+                ]) * q;
+            }
+            for (sum, &(a, b)) in sums[2].iter_mut().zip(&d.green_two_ex_indices) {
+                *sum += one[a].conj() * one[b];
+            }
+        }
+        for (family, (got, reference)) in actual.iter().zip(sums).enumerate() {
+            assert_eq!(got.len(), reference.len());
+            assert!(reference.iter().any(|v| v.im.abs() > 1e-5 * weight));
+            for (i, (z, total)) in got.iter().zip(reference).enumerate() {
+                let expected = total / weight;
+                // Same bound as check_greens for the four-site C fixtures.
+                assert!(
+                    (*z - expected).norm() <= 5e-11 * (1. + expected.norm()),
+                    "family {family} term {i}: {z} vs {expected}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

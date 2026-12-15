@@ -121,6 +121,8 @@ C 1.5.0 では実数 RBM に対応し、OptTrans の SR レイアウトを修正
 
 18. **非特異なブロック行列と全因子分解の INFO**（#731、[Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98)）。全 `DSKTRF("U","N")` は三重対角の副対角要素が0なら INFO を返しますが、偶数位置の区切りが0でも行列が特異とは限りません。C の `matrix.c:264-265` はこれらを全て失敗した平面として扱います。上三角要素が2の独立した2×2反対称ブロックを2個並べた行列は Pfaffian が4で逆行列も有限ですが、C は INFO=2 を返します。既存の「明白なCの欠陥は再現しない」方針に従い、実験的な faer 再構築経路はこの非特異なケースを受理し、真に特異な入力は引き続き拒否します。CPU の既定経路はまだ変更していません。構造上の例外と独立した解析的回帰テストは [NUMERICAL_COMPARISONS](../../NUMERICAL_COMPARISONS.md#nonsingular-block-matrices-and-full-factor-info-731) に記録しており、数値許容誤差は緩めていません。
 
+19. **複素数 RBM と第 1 段 Lanczos**（#1039）。C 1.5.0 の `calHCACA1` は 2 電子の移動後のハミルトニアンに移動前の隠れ層の値を渡します。Rust は移動後の値を用い、該当項を各配置の波動関数から直接計算した結果と比較します。 [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132)
+
 ## 11.6 本マニュアルで検証しなかったこと
 
 MPIでの実行(ランチャーが利用できませんでした)、macOSでの挙動、`crates/mvmc-cli/examples` 配下のサンプルプログラム、OptTrans(`-o`)の実行、
