@@ -709,7 +709,7 @@ cargo nextest run --locked --run-ignored all --test-threads 1 --success-output i
 
 ## Multiword canonical occupations (#1063)
 
-The canonical CUDA path supports 2–512 sites. Above 20 sites the host
+The canonical CUDA path supports [two or more sites](../../../docs/design/gpu-resident-physcal.md#wider-stabilized-lattices-1101). Above 20 sites the host
 skips the binomial coefficient as well as the rank map. A sampled
 configuration has ceil(2L/64) words, up spins first, without padding
 between spins. The optional trace appends the SplitMix64 state and draw

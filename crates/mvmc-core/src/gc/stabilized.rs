@@ -291,7 +291,9 @@ pub fn refine_stabilized_move(
     draw: f64,
 ) -> Result<Option<(f64, C)>, String> {
     let sites = data.modpara.nsite;
-    if !(1..=512).contains(&sites)
+    if sites <= 0
+        || sites.checked_mul(2).and_then(|n| usize::try_from(n).ok())
+            != Some(state.slater_matrix.slater_elm.n_site2())
         || fit.coeff.len() != 2
         || !scales.iter().all(|x| x.is_finite())
         || !(0.0..1.0).contains(&draw)
@@ -335,7 +337,7 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
     let mut fit = StabilizedFit::from_blocks(2, &blocks).unwrap();
     // Unit coefficients keep the threshold independent of log/exp roundoff.
     fit.coeff = vec![C::ONE, -C::ONE];
-    for n in (1..=32).chain([33, 40, 64, 65, 128, 129, 256, 257, 512]) {
+    for n in (1..=32).chain([33, 40, 64, 65, 128, 129, 256, 257, 512, 513, 1024]) {
         let mut data = ExpertModeData::new();
         data.modpara.nsite = n as i64;
         data.modpara.nmp_trans = 1;

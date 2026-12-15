@@ -6,7 +6,7 @@ __device__ KrylovValue canonical_base(const double* planes, int nq, int ns, cons
   const int tid = threadIdx.x, side = 2*ns;
   int sites[canonical_side], n = 0;
   for (int s = 0; s < side; ++s) if (bits.occupied(s)) sites[n++] = s;
-  __shared__ rcx local[canonical_shared*canonical_shared], tau[canonical_side], u[canonical_side];
+  __shared__ rcx local[canonical_shared*canonical_shared];
   rcx* A = n > canonical_shared ? scratch : local;
   KrylovSum sum = {};
   for (int q = 0; q < nq; ++q) {
@@ -19,7 +19,7 @@ __device__ KrylovValue canonical_base(const double* planes, int nq, int ns, cons
     }
     __syncthreads();
     double scale;
-    rcx pf = rc_block_pfaffian_unblocked(A, n, tau, u, &scale);
+    rcx pf = stabilized_pfaffian<canonical_side>(A, n, &scale);
     if (tid == 0) sum.add({pf, scale}, plane[side*side], 0.);
     __syncthreads();
   }

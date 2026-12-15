@@ -176,7 +176,7 @@ It writes only `<CDataFileHead>_pl_out_NNN.dat` using the shared CPU
 formatter. It processes bins in order starting at `NDataIdxStart`.
 Green windows are unavailable.
 
-The driver accepts balanced normal orbitals on 2–512 sites for mobile
+The driver accepts balanced normal orbitals on two or more sites for mobile
 electrons or pure spins. Each bin uses one chain
 by default. The `--chains N` option combines N chains in a single fit.
 Alternatively, `--mpi-ranks R` computes the number of chains from the
@@ -191,7 +191,7 @@ one spin population has more than 1,024 possible masks. Compact spin
 chains store one row per balanced up-spin mask. The [24-site mobile](../../tests/fixtures/stabilized_809/mobile24/README.md)
 and [20-site spin](../../tests/fixtures/stabilized_809/spin20/README.md)
 checks use independent C 1.5.0 chains. Grand-canonical inputs share the
-[512-site limit](gpu-gc-stabilized.md).
+[indexing and memory limits](#wider-stabilized-lattices-1101).
 Orders one and two use the physical Hamiltonian. An independent operator
 requires order one. The chains use C's
 domain-separated generators. See [tested inputs, sampling controls and
@@ -235,3 +235,42 @@ available in that case. The compact and streamed kernels propagate the
 failure through the effective-sample slot, including across chain
 reductions. The [eight-site C inputs](../../tests/fixtures/stabilized_809/sparse8/README.md)
 exercise both exhaustion and a successful start on attempt 496.
+
+## Wider stabilized lattices (#1101)
+
+Above 512 sites both streamed drivers compile a kernel for the actual
+site count L. They store each occupation in ceil(2L/64) words. A complex
+Slater plane takes 8L² doubles, so signed 32-bit indexing bounds L at
+16,383 even for one plane. Plane count, device and host memory, and CUDA
+kernel resources can impose much lower limits. Each chain also needs up
+to 64L² bytes of device scratch. Dilute GC inputs can still propose large
+intermediate occupations.
+
+The two shared complex vectors hold up to 1,024 entries each. For higher
+occupied orders the destructive Pfaffian evaluation stores them in the
+first two eliminated matrix columns. Each trailing update excludes those
+columns. This preserves pivot order, phase and log magnitude without
+transferring either vector. The CPU fit uses tenferro. These endpoints
+do not need the inverse that colmat computes in the CPU sampler rebuild.
+
+On witch (Linux x86_64, RTX 3060, device 1), the following single runs
+checked C 1.5.0 traces, moments and final reports. Both chains in each
+case reached spin orbital 1025. Each run made two uploads, two downloads
+and four synchronizations. The GC timer includes generating and loading
+the input. The canonical timer starts after preparation.
+
+| Input | Seconds | Upload bytes | Download bytes |
+| --- | ---: | ---: | ---: |
+| [mobile513](../../tests/fixtures/stabilized_809/mobile513/README.md) | 22.838 | 16,853,112 | 1,064 |
+| [general513](../../tests/fixtures/gc_824/general513/README.md) | 74.199 | 16,847,472 | 9,664 |
+
+A separate 1,025-site endpoint test evaluates a matrix of order 2,048
+with 512 skew blocks. It checks phase and log magnitude against the
+analytic Pfaffian 8^512. This tests scratch reuse in isolation. Full
+Monte Carlo runs at that size remain unverified.
+
+```sh
+cd gpu/mvmc-gpu-cuda
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(stabilized_mobile513) | test(stabilized_gc_multiword_general513) | test(stabilized_wide_dense_endpoint) | test(stabilized_gc_full_word_resume)'
+```

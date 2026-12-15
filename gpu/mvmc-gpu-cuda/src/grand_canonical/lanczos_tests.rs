@@ -316,7 +316,7 @@ fn check_refinement(streamed: bool) {
 #[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
-    for sites in [0, 513] {
+    for sites in [0, crate::stabilized::MAX_SITES + 1] {
         let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
             .unwrap()
             .prepare_phys_cal(
@@ -332,7 +332,7 @@ fn stabilized_gc_checks_table_bounds_before_enumeration() {
         let err = GcLanczos::prepare(data)
             .err()
             .expect("unsupported table size");
-        assert!(err.contains("1-512 sites"), "{sites}: {err}");
+        assert!(err.contains("1-16383 sites"), "{sites}: {err}");
     }
 }
 
@@ -394,6 +394,12 @@ fn stabilized_gc_multiword_ap256_matches_c() {
 #[ignore = "requires CUDA"]
 fn stabilized_gc_multiword_general512_matches_c() {
     check_cases(&[("general512", 512)], true);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multiword_general513_matches_c() {
+    check_cases(&[("general513", 513)], true);
 }
 
 // Recreate only the regular input index map. The complex restart and all
@@ -458,7 +464,7 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
         let start = Instant::now();
         let generated = match case {
             "ap256" => Some(crate::stabilized_tests::cyclic_input(&dir, true, 256)),
-            "general512" => Some(general_input(&dir, sites)),
+            "general512" | "general513" => Some(general_input(&dir, sites)),
             _ => None,
         };
         let input = load_case(
@@ -590,12 +596,8 @@ fn load_case(root: &Path, list: &str, force_stream: bool) -> GcLanczos {
 #[ignore = "requires CUDA"]
 fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    for (ns, source) in [
-        (32usize, gc_source!(32, 24)),
-        (256, gc_source!(256, 20)),
-        (257, gc_source!(512, 12)),
-        (512, gc_source!(512, 12)),
-    ] {
+    for ns in [32usize, 256, 257, 512, 513] {
+        let (source, _) = crate::stabilized::stabilized_kernel!(ns, gc_source);
         let words = ns.div_ceil(32);
         let mut keys = [
             (0..words)
@@ -603,8 +605,8 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
                 .collect::<Vec<_>>(),
             vec![u64::MAX; words],
         ];
-        // At 257 sites only two bits belong to the ninth word.
-        if ns == 257 {
+        // Only two bits are valid in the partial last word.
+        if ns == 257 || ns == 513 {
             keys[0][words - 1] = 0b11;
             keys[1][words - 1] = 0b11;
         }
@@ -628,7 +630,7 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
             checkpoint[end] = f64::from_bits(1);
             let mut trace = vec![0u64; 2 * (words + 2)];
             with_kernel_exec(&mut engine, "gc.pl.resume_test", |exec| {
-                let module = crate::load_module(exec, source, KERNELS)?;
+                let module = crate::load_module(exec, &source, KERNELS)?;
                 let model = upload(exec, &[-2., 0.])?;
                 let series = exec.alloc_f64(1)?;
                 let output = upload(exec, &checkpoint)?;

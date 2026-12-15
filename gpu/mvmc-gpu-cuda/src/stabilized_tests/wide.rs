@@ -160,6 +160,12 @@ fn stabilized_mobile512_matches_c() {
 
 #[test]
 #[ignore = "requires CUDA"]
+fn stabilized_mobile513_matches_c() {
+    check_wide("mobile513", 513, 8);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn stabilized_half256_matches_c() {
     check_wide("half256", 256, 128);
 }
