@@ -120,9 +120,8 @@ impl GcLanczos {
         restart: &Path,
         chains: usize,
     ) -> Result<Self, String> {
-        let prepared =
-            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
-        Self::prepare_chains(prepared.data, TABLE_SITES, chains)
+        let (data, _) = input.load_fixed_phys_cal(restart)?;
+        Self::prepare_chains(data, TABLE_SITES, chains)
     }
 
     #[cfg(test)]
@@ -148,11 +147,12 @@ impl GcLanczos {
             || p.lanczos_estimator_mode != 1
             || p.lanczos_step != 1
             || !(2..=crate::stabilized::MAX_SITES).contains(&p.nsite)
-            || p.nsplit_size != 1
-            || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a first-step PhysCal input with 2-512 sites, NSplitSize=1 and a fixed seed".into());
+            return Err(
+                "resident stabilized GC requires a first-step PhysCal input with 2-512 sites"
+                    .into(),
+            );
         }
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;

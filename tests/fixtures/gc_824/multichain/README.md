@@ -143,3 +143,88 @@ for spec in ap:ap:2:32 general:general:2:32 s1x3:s1:3:32 refine:s1:2:64 general6
 done
 CONTAINER
 ```
+
+## Two ranks per chain (#1079)
+
+The same C build ran all five inputs with `NSplitSize 2`. Each pair
+of consecutive ranks belongs to one chain. An odd world size leaves
+the last chain with only its root. The sample count is per chain and
+stage, so the original global blocks remain unchanged.
+
+| Input | MPI ranks tested | Chains | Blocks |
+| --- | --- | ---: | ---: |
+| ap, general | 3 and 4 | 2 | 16 |
+| general65 | 3 and 4 | 2 | 8 |
+| s1x3 | 5 and 6 | 3 | 16 |
+| refine | 3 and 4 | 2 | 16 |
+
+On the reference build, all ten runs reproduced both original reports,
+including every particle-number bin and block. Every rank reproduced
+the pilot scales, fitted coefficients and reduced matrix totals.
+This includes the 16-point spin projections in s1x3 and refine.
+Every rank in a refinement chain recorded the same request sequence
+as its root. Those records represent the same proposals.
+
+For chain c, global rank 2c reproduced the occupation words, SplitMix64
+states and draw counts of original rank c. Rank 2c + 1, when present,
+reproduced the occupations and retained the initial RNG state for each
+stage with zero draws. The check below recovers each initial state from
+the root state by subtracting the draw count times the SplitMix64
+increment modulo 2⁶⁴. Across the ten runs it checks 1,472 root records
+and 1,136 records from the other ranks.
+
+After regeneration, reuse `$scratch` and run the following from the
+repository root. The file comparisons check reproducibility on this
+C build. Rust comparisons use the project's numerical policy.
+
+```bash
+docker run --rm -i -v "$PWD":/rust:ro -v "$scratch":/work -w /work mvmc-dev:latest bash -s <<'CONTAINER'
+set -euo pipefail
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+f=/rust/tests/fixtures
+out=$(mktemp -d /work/split.XXXXXXXX)
+echo "$out"
+for spec in ap:ap:2:32 general:general:2:32 s1x3:s1:3:32 refine:s1:2:64 general65:general65:2:8; do
+  IFS=: read -r name base chains samples <<< "$spec"
+  for ranks in $((2*chains-1)) $((2*chains)); do
+    mkdir "$out/$name.$ranks"
+    cd "$out/$name.$ranks"
+    src="$f/gc_811/$base"
+    if [[ $name == general65 ]]; then src="$f/gc_824/$base"; fi
+    cp "$src/"*.def .
+    sed -i "s/^NVMCSample .*/NVMCSample $samples/;s/^NSplitSize .*/NSplitSize 2/" modpara_pl.def
+    nl=namelist_pl.def
+    if [[ $name == refine ]]; then nl=namelist_refine.def; fi
+    echo "$name ranks=$ranks"
+    mpiexec -n "$ranks" /work/refined/src/mVMC/vmc.out -e "$nl" initial.def >c.log 2>&1
+    mv output reference
+    mpiexec -n "$ranks" bash -uc 'exec /work/gc1075r/probe.out -e "$1" initial.def 2>"trace.$PMI_RANK"' _ "$nl" >probe.log
+    for file in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
+      cmp "reference/$file" "output/$file"
+    done
+    ref="$f/gc_824/multichain/$name"
+    cmp "$ref.dat" reference/zvo_pl_out_001.dat
+    cmp "$ref.number.dat" reference/zvo_gc_pl_number_001.dat
+    for ((rank=0; rank<ranks; rank++)); do
+      chain=$((rank/2))
+      grep -E '^(scales|coeff |moment)' "trace.$rank" | cmp "$ref.moments" -
+      if [[ $name == refine ]]; then
+        sed -n 's/^request //p' "trace.$rank" | cmp "$ref.$chain.requests" -
+      fi
+      sed -n 's/^trace //p' "trace.$rank" > "$rank.state"
+      if ((rank % 2 == 0)); then
+        cmp "$ref.$chain.state" "$rank.state"
+      else
+        perl -MMath::BigInt -ane '
+          $draws = pop @F;
+          $state = Math::BigInt->new(pop @F);
+          $delta = Math::BigInt->new("0x9e3779b97f4a7c15")->bmul($draws);
+          $state->bsub($delta)->bmod(Math::BigInt->new(2)->bpow(64));
+          print join(" ", @F, $state, 0), "\n";
+        ' "$ref.$chain.state" | cmp "$rank.state" -
+      fi
+    done
+  done
+done
+CONTAINER
+```

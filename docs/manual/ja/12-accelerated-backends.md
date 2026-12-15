@@ -61,7 +61,11 @@ CPU と CUDA の直接法 SR は Gram 積の配置 (`SrProduct::gram`) を共有
 
 - **`gpu/mvmc-gpu-cuda` から**ビルドします(`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`)。
 - **`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]`** は通常の物理量計算で全体平均、`energy_windows.dat`、エネルギーの二次モーメント、`sampling.txt` を書き出します。出力には新しいディレクトリを指定します。CPU ランナーは `mvmc` です。
-- **カノニカル・グランドカノニカルの安定化 Power-Lanczos**（`NLanczosMode=1`、`NLanczosEstimatorMode=1`）では、`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --chains 2` を実行すると、1 枚の GPU 上で係数決定と最終評価の各段階に独立したチェーンを 2 本ずつ使います。`NSplitSize=1` のまま、各チェーンでビンごとに `NVMCSample` 個を採取します。この例では合計 `2 × NVMCSample` 個から共通の係数を求め、さらに同数のサンプルで最終評価を行います。既定は 1 本です。ビンごとに `HEAD_pl_out_NNN.dat` を 1 ファイル出力します。グランドカノニカルでは粒子数の統計量も `HEAD_gc_pl_number_NNN.dat` に出力します。`--walkers`、`--green-windows`、`--gc-c-replay` は併用できません。
+- **カノニカル・グランドカノニカルの安定化 Power-Lanczos**（`NLanczosMode=1`、`NLanczosEstimatorMode=1`）では、既定で 1 枚の GPU 上で各段階に 1 本のチェーンを使います。チェーン数を変更する場合は、次のいずれか一方を指定します。
+  - `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --chains 2` はチェーン数を直接 2 本に設定します。
+  - `--mpi-ranks N` は MPI を起動せず、1 枚の GPU 上で `N / NSplitSize` を切り上げた本数のチェーンを使います。両方の値に 32 ビット符号付き整数の範囲内で正の値を指定します。`NSplitSize=2` で `--mpi-ranks 3` を指定すると、最後の 1 ランクも 1 グループに数えるため、チェーンは 2 本になります。
+
+  各チェーンはビンごとに係数決定と最終評価の各段階で `NVMCSample` 個ずつサンプルを採取します。どちらの例でも計 `2 × NVMCSample` 個から共通の係数を求め、さらに同数のサンプルで最終評価を行います。ビンごとに `HEAD_pl_out_NNN.dat` を 1 ファイル出力します。グランドカノニカルでは粒子数の統計量も `HEAD_gc_pl_number_NNN.dat` に出力します。`--walkers`、`--green-windows`、`--gc-c-replay` は併用できません。
 - 常駐最適化はライブラリ呼び出し `mvmc_gpu_cuda::opt::run_gpu_para_opt_from_namelist` です。ベンチマークでは `examples/resident_opt_worker.rs` と `examples/resident_physcal_worker.rs` が 2 つのランナーを駆動します([gpu-resident-opt.md](../../design/gpu-resident-opt.md)、[gpu-resident-physcal.md](../../design/gpu-resident-physcal.md))。
 - CUDA 実行の要件: CUDA ドライバ(`libcuda`)と、実行時の NVRTC、cuBLAS、cuSOLVER、cuRAND(`dlopen` で読み込まれ、*ビルド*にはツールキット不要)。tenferro のリンクはホステッドランナーのディスクを使い切ることがあるため、単体ワークスペースは `debug = 0` にしています。
 

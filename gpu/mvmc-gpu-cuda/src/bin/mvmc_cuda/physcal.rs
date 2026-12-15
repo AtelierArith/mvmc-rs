@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N | --gc-c-replay | --chains N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
@@ -32,8 +32,10 @@ Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-512 site bins
 or grand-canonical bins with 2-512 sites, which also write HEAD_gc_pl_number_NNN.dat.
 For stabilized Lanczos in either ensemble, --chains N runs N independent chains per stage
-on one GPU (default 1). Keep NSplitSize=1. Each chain contributes NVMCSample samples
-per bin. The chains share one coefficient fit. Stabilized inputs exclude --walkers.
+on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
+on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
+Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
+Stabilized inputs exclude --walkers, --green-windows and --gc-c-replay.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -44,6 +46,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let mut paths = Vec::new();
     let mut walkers = None;
     let mut chains = None;
+    let mut mpi_ranks = None;
     let mut replay = false;
     let mut window_greens = false;
     let mut iter = args.iter();
@@ -51,11 +54,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         match arg.to_str() {
             Some("--green-windows") => window_greens = true,
             Some("--gc-c-replay") => replay = true,
-            Some(flag @ ("--walkers" | "--chains")) => {
-                let count = if flag == "--chains" {
-                    &mut chains
-                } else {
-                    &mut walkers
+            Some(flag @ ("--walkers" | "--chains" | "--mpi-ranks")) => {
+                let count = match flag {
+                    "--chains" => &mut chains,
+                    "--mpi-ranks" => &mut mpi_ranks,
+                    _ => &mut walkers,
                 };
                 if count.is_some() {
                     return Err(format!("{flag} may only be specified once"));
@@ -72,6 +75,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             _ => paths.push(PathBuf::from(arg)),
         }
     }
+    if chains.is_some() && mpi_ranks.is_some() {
+        return Err("choose either --chains or --mpi-ranks".into());
+    }
     if paths.len() != 3 {
         return Err(HELP.into());
     }
@@ -81,8 +87,13 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
-    if chains.is_some() && !stabilized {
-        return Err("--chains requires stabilized Lanczos PhysCal".into());
+    if !stabilized && (chains.is_some() || mpi_ranks.is_some()) {
+        let flag = if chains.is_some() {
+            "--chains"
+        } else {
+            "--mpi-ranks"
+        };
+        return Err(format!("{flag} requires stabilized Lanczos PhysCal"));
     }
     if controls.grand_canonical && controls.lanczos_mode == 0 {
         use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
@@ -118,6 +129,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         if window_greens {
             return Err("stabilized PhysCal does not produce Green windows".into());
         }
+        let count = if let Some(ranks) = mpi_ranks {
+            mvmc_core::lanczos::StabilizedFit::chain_count(ranks, controls.nsplit_size)?
+        } else {
+            chains.unwrap_or(1)
+        };
         let head = controls.c_data_file_head.clone();
         let first = controls.n_data_idx_start;
         if !head.is_empty() && Path::new(&head).file_name() != Some(head.as_ref()) {
@@ -145,18 +161,14 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         };
         if controls.grand_canonical {
             let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input_with_chains(
-                input,
-                &paths[1],
-                chains.unwrap_or(1),
+                input, &paths[1], count,
             )?;
             return model.run_bins(&mut open()?, |idx, r| {
                 write(idx, r.format_report(), Some(r.number_report))
             });
         }
         let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input_with_chains(
-            input,
-            &paths[1],
-            chains.unwrap_or(1),
+            input, &paths[1], count,
         )?;
         return model.run_bins(&mut open()?, |idx, r| write(idx, r.format_report(), None));
     }
@@ -809,13 +821,15 @@ mod tests {
 
     #[test]
     fn stabilized_cli_rejects_invalid_chains_before_cuda() {
-        for value in [None, Some("0"), Some("-1"), Some("2.5")] {
-            let mut args = vec!["--chains".into()];
-            args.extend(value.map(OsString::from));
-            assert_eq!(
-                run(&args).unwrap_err(),
-                "--chains requires a positive integer"
-            );
+        for flag in ["--chains", "--mpi-ranks"] {
+            for value in [None, Some("0"), Some("-1"), Some("2.5")] {
+                let mut args = vec![flag.into()];
+                args.extend(value.map(OsString::from));
+                assert_eq!(
+                    run(&args).unwrap_err(),
+                    format!("{flag} requires a positive integer")
+                );
+            }
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let out = std::env::temp_dir().join(format!("gpu-invalid-chains-{}", std::process::id()));
@@ -832,20 +846,85 @@ mod tests {
         };
         for name in ["lanczos2_809/real/namelist.def", "gc_811/ap/namelist.def"] {
             reject(name, &["--chains", "1"], "--chains requires stabilized");
+            reject(
+                name,
+                &["--mpi-ranks", "1"],
+                "--mpi-ranks requires stabilized",
+            );
         }
         for name in [
             "stabilized_809/mobile24/namelist.def",
             "gc_811/ap/namelist_pl.def",
         ] {
+            for flag in ["--chains", "--mpi-ranks"] {
+                reject(name, &[flag, "2", flag, "2"], "only be specified once");
+                reject(name, &[flag, "2", "--walkers", "1"], "--walkers");
+                reject(name, &[flag, "2", "--green-windows"], "Green windows");
+                reject(name, &[flag, "2", "--gc-c-replay"], "--gc-c-replay");
+            }
+            reject(name, &["--walkers", "1"], "--walkers");
             reject(
                 name,
-                &["--chains", "2", "--chains", "2"],
-                "only be specified once",
+                &["--mpi-ranks", "3", "--chains", "2"],
+                "either --chains or --mpi-ranks",
             );
-            reject(name, &["--chains", "2", "--walkers", "1"], "--walkers");
-            reject(name, &["--walkers", "1"], "--walkers");
-            reject(name, &["--chains", "2", "--green-windows"], "Green windows");
-            reject(name, &["--chains", "2", "--gc-c-replay"], "--gc-c-replay");
+            reject(
+                name,
+                &["--mpi-ranks", "2147483648"],
+                "--mpi-ranks must be a positive 32-bit integer",
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("gpu-invalid-split-{}", std::process::id()));
+        copy_fixture_files(&fixtures.join("gc_811/ap"), &dir);
+        let params = dir.join("modpara_pl.def");
+        let controls = fs::read_to_string(&params).unwrap();
+        for split in ["0", "-1"] {
+            fs::write(
+                &params,
+                controls.replace("NSplitSize     1", &format!("NSplitSize {split}")),
+            )
+            .unwrap();
+            reject(
+                dir.join("namelist_pl.def").to_str().unwrap(),
+                &["--mpi-ranks", "3"],
+                "NSplitSize must be a positive 32-bit integer",
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Three virtual ranks form two groups when the last group has only one rank.
+    // Compare both CLI paths with the same two-chain C MPI reports.
+    fn check_two_chains(
+        dir: &Path,
+        list: &str,
+        restart: &str,
+        params: &Path,
+        controls: &str,
+        reports: &[(&str, &str)],
+    ) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for (flag, count, split) in [("--chains", "2", 1), ("--mpi-ranks", "3", 2)] {
+            fs::write(
+                params,
+                controls.replace("NSplitSize     1", &format!("NSplitSize {split}")),
+            )
+            .unwrap();
+            let out = dir.join(flag);
+            run(&[
+                dir.join(list).into(),
+                dir.join(restart).into(),
+                out.clone().into(),
+                flag.into(),
+                count.into(),
+            ])
+            .unwrap();
+            assert_eq!(fs::read_dir(&out).unwrap().count(), reports.len());
+            for &(report, reference) in reports {
+                let got = fs::read_to_string(out.join(report)).unwrap();
+                let want = fs::read_to_string(fixtures.join(reference)).unwrap();
+                check_stabilized_file(&got, &want);
+            }
         }
     }
 
@@ -859,37 +938,26 @@ mod tests {
         let controls = fs::read_to_string(&params)
             .unwrap()
             .replace("NVMCSample 64", "NVMCSample 32");
-        fs::write(params, controls).unwrap();
-        let out = dir.join("out");
-        run(&[
-            dir.join("namelist_pl.def").into(),
-            dir.join("initial.def").into(),
-            out.clone().into(),
-            "--chains".into(),
-            "2".into(),
-        ])
-        .unwrap();
-        let expected =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_824/multichain");
-        for (report, reference) in [
-            ("zvo_pl_out_001.dat", "ap.dat"),
-            ("zvo_gc_pl_number_001.dat", "ap.number.dat"),
-        ] {
-            let got = fs::read_to_string(out.join(report)).unwrap();
-            let want = fs::read_to_string(expected.join(reference)).unwrap();
-            assert_eq!(
-                got.lines().next().unwrap(),
-                want.lines().next().unwrap(),
-                "{report}"
-            );
-        }
+        check_two_chains(
+            &dir,
+            "namelist_pl.def",
+            "initial.def",
+            &params,
+            &controls,
+            &[
+                ("zvo_pl_out_001.dat", "gc_824/multichain/ap.dat"),
+                (
+                    "zvo_gc_pl_number_001.dat",
+                    "gc_824/multichain/ap.number.dat",
+                ),
+            ],
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     #[ignore = "requires CUDA"]
     fn stabilized_cli_chains_match_c_mpi_sample_counts() {
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let dir = std::env::temp_dir().join(format!("gpu-cli-chains-{}", std::process::id()));
         copy_real_lanczos_input(&dir);
         let params = dir.join("modpara.def");
@@ -897,20 +965,14 @@ mod tests {
             .unwrap()
             .replace("NVMCWarmUp      32", "NVMCWarmUp 1")
             .replace("NVMCSample      256", "NVMCSample 32");
-        fs::write(params, format!("{controls}\nNLanczosEstimatorMode 1\n")).unwrap();
-        let out = dir.join("out");
-        run(&[
-            dir.join("namelist.def").into(),
-            dir.join("zqp_opt.dat").into(),
-            out.clone().into(),
-            "--chains".into(),
-            "2".into(),
-        ])
-        .unwrap();
-        let report = fs::read_to_string(out.join("zvo_pl_out_001.dat")).unwrap();
-        let expected =
-            fs::read_to_string(fixtures.join("stabilized_809/multichain/real2.dat")).unwrap();
-        assert_eq!(report.lines().next(), expected.lines().next());
+        check_two_chains(
+            &dir,
+            "namelist.def",
+            "zqp_opt.dat",
+            &params,
+            &format!("{controls}\nNLanczosEstimatorMode 1\n"),
+            &[("zvo_pl_out_001.dat", "stabilized_809/multichain/real2.dat")],
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

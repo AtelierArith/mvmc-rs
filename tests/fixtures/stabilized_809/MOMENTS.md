@@ -807,7 +807,7 @@ variance uncertainty comparison.
 
 Use `resident-physcal --chains N` for N independent streams at each
 stage. The default is one. Each CUDA block represents one C MPI rank
-group, with `NSplitSize=1`. It draws from that group's SplitMix stream.
+group. It draws from that group's SplitMix stream.
 A chain contributes `NVMCSample` samples for the fit and as many for
 the final estimate. The device indices require the total count per
 stage to fit in a signed 32-bit integer.
@@ -884,4 +884,45 @@ Run from `gpu/mvmc-gpu-cuda` on a CUDA host.
 cargo nextest run --locked --run-ignored all --test-threads 1 \
   --success-output immediate \
   -E 'test(stabilized_512_dense) | test(stabilized_mobile512) | test(stabilized_multichain_matches_c_mpi)'
+```
+
+## Simulated MPI rank groups (#1079)
+
+For stabilized bins, `--mpi-ranks R` assigns one CUDA block per group of
+`NSplitSize` ranks. The last group may be shorter. A three-rank input
+with `NSplitSize=2` uses two streams, just like `--chains 2`. The device
+stores neither per-rank walkers nor duplicate projection tables.
+
+C 1.5.0 partitions the plane indices in vmcmain.c. Each group gathers
+the ordered components in bounded_krylov_collective.c before summation.
+The CUDA chain already evaluates every plane in that order, so it can
+use the complete QP table once. The chain index controls the random
+stream. The tenferro fit takes the same reduced matrices for any layout
+with the same group count.
+
+The [canonical reference](multichain/README.md) covers two-plane real
+second steps, an independent operator, exchange and mobile cases.
+The [GC reference](../gc_824/multichain/README.md) includes a 16-plane
+spin projection and 56 exact decisions. Group leaders provide the
+reference stream. See both recipes for the checks on the other ranks.
+
+These individual RTX 3060 runs on witch use a prepared input and open
+engine. Timings include the first call to the driver in each case and
+exclude diagnostic replay. Only the last row enables gc-refinement.
+All cases use two uploads and split size two.
+
+| Case | Chains | Evaluation | Time (ms) | Upload bytes | Download bytes | Downloads | Synchronizations |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| real2qp | 2 | table | 4.46 | 8216 | 7208 | 2 | 4 |
+| real2qp | 2 | streamed | 2669 | 3096 | 7208 | 2 | 4 |
+| LsTrans | 2 | streamed | 114 | 2992 | 3368 | 2 | 4 |
+| GC s1x3 | 3 | streamed | 95.9 | 16952 | 3824 | 2 | 4 |
+| GC refine | 2 | table | 3774 | 32224 | 6368 | 59 | 61 |
+
+Run in `gpu/mvmc-gpu-cuda` with and without `--features gc-refinement`.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate \
+  -E 'test(stabilized_multichain_matches_c_mpi) | test(stabilized_gc_multichain) | test(stabilized_cli_) | test(stabilized_gc_cli_)'
 ```
