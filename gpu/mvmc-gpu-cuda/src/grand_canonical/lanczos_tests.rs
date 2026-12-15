@@ -841,3 +841,39 @@ fn stabilized_gc_single_site_matches_c_in_both_evaluators() {
         check_cases(&inputs, streamed);
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_constant_energy_has_full_effective_count() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let root = fixtures().join("gc_824/ap1");
+    for u in [-1.2, -1.25] {
+        for limit in [0, TABLE_SITES] {
+            let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
+                .unwrap()
+                .prepare_phys_cal(
+                    Some(&root.join("initial.def")),
+                    None,
+                    &mvmc_core::SingleProcessReducer,
+                )
+                .unwrap()
+                .data;
+            data.coulomb_intra_terms[0].value = u;
+            let input = GcLanczos::prepare_with_limit(data, limit).unwrap();
+            let mut diag = Diagnostics::default();
+            let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            // All final states have double occupancy and energy U - 0.5.
+            assert_eq!(diag.trace.len(), 128 * 3);
+            assert!(diag
+                .trace
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .skip(64)
+                .all(|row| row[0] == 3));
+            assert!((report.statistics.energy.re - (u - 0.5)).abs() < ABS);
+            assert!((report.effective_samples - 64.).abs() < ABS);
+            assert!((report.tau_int - 0.5).abs() < ABS);
+        }
+    }
+}

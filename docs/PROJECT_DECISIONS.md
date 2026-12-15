@@ -576,3 +576,16 @@ The CLI reports the Rust revision when Git is available during the build.
 Issue #820 adopts C 1.5.0's real SpinJastrow projection, which was absent in
 the reference used for #577. Keep the signed magnetization counts, the
 separate coefficient block and the GC total-spin-projection restriction.
+
+### Constant stabilized energy series (#1086)
+
+For a finite constant chain of length N, follow the C 1.5.0 streaming
+statistics header convention of statistical inefficiency one. Report
+tau_int = 0.5 and effective_samples = N. The [C implementation can miss
+this case](https://github.com/tmisawa/Julia-mVMC/issues/136) when the
+accumulated mean differs from every identical sample. Both CPU and CUDA
+detect constancy within each chain before computing autocovariances.
+Equality here checks for any variation in the actual estimator input.
+A tolerance would remove legitimate small fluctuations. Varying chains
+retain the existing biased autocovariances and Geyer initial positive
+sequence. This change affects diagnostics only.

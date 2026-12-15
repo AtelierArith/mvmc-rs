@@ -198,6 +198,12 @@ impl Final {
 
 fn effective(series: &[f64]) -> f64 {
     let n = series.len();
+    // A rounded sum of identical samples can yield a spurious positive variance (#1086).
+    if let Some(&first) = series.first() {
+        if first.is_finite() && series.iter().all(|&x| x == first) {
+            return n as f64;
+        }
+    }
     let mean = series.iter().sum::<f64>() / n as f64;
     let cov = |lag: usize| {
         series
@@ -946,4 +952,16 @@ fn log_guide_survives_squares_outside_the_binary64_range() {
         let v = z.materialize(s - 0.5 * weight);
         assert!((v.norm_sqr() - 1. / (2. + EPS)).abs() < 2. * f64::EPSILON * s.abs());
     }
+}
+
+#[test]
+fn stabilized_ess_distinguishes_constant_and_small_fluctuations() {
+    for energy in [-1.7, -1.75, -1.75 + f64::EPSILON] {
+        assert!((effective(&[energy; 64]) - 64.).abs() < 1e-13);
+    }
+    // Samples in units of f64::EPSILON are [-1; 4] then [+1; 4]. The first four
+    // lag products sum to 8, 5, 2, -1 respectively. Later pairs are negative.
+    let mut step = [-f64::EPSILON; 8];
+    step[4..].fill(f64::EPSILON);
+    assert!((effective(&step) - 3.2).abs() < 1e-14);
 }

@@ -487,7 +487,7 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
   const int tid = threadIdx.x;
   GcKrylovSector sector{int(model[0]), model[1] != 0., ns};
   const int numbers = 37 + 2*ns + 1;
-  __shared__ double covariance[256], mean;
+  __shared__ double mean;
   __shared__ int done;
   if (!tid || nq) {
     GcEvaluator evaluator{model,ns,nq,reinterpret_cast<rcx*>(series + count)};
@@ -592,25 +592,5 @@ extern "C" __global__ void gc_pl_final(const double* model, const KrylovValue* t
   }
   __syncthreads();
   if (done) return;
-  // Geyer's paired initial-positive sequence.
-  double variance = 0., sum = 0.;
-  for (long long base = 0; base < count; base += blockDim.x) {
-    const long long lag = base + tid;
-    double cov = 0.;
-    for (int i = 0; i < count-lag; ++i)
-      cov += (series[i]-mean)*(series[i+lag]-mean);
-    covariance[tid] = cov/count;
-    __syncthreads();
-    if (!tid) {
-      if (!base) variance = covariance[0];
-      for (int k = 0; k < blockDim.x && base+k < count; k += 2) {
-        const double pair = (covariance[k]+covariance[k+1])/variance;
-        if (!(pair > 0.)) { done = 1; break; }
-        sum += pair;
-      }
-    }
-    __syncthreads();
-    if (done) break;
-  }
-  if (!tid) output[36] = count / fmax(1.,2.*sum-1.);
+  stabilized_ess(count, series, mean, output);
 }

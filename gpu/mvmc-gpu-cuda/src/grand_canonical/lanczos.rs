@@ -36,6 +36,8 @@ macro_rules! gc_source {
             "\n",
             include_str!("lanczos_reduce.cuh"),
             "\n",
+            include_str!("../stabilized_ess.cuh"),
+            "\n",
             include_str!("lanczos.cu")
         )
     };
