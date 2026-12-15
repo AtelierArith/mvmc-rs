@@ -782,3 +782,21 @@ with the same CUDA environment as above.
 cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(stabilized_half256) | test(stabilized_ess_uses)'
 ```
+
+On witch (Linux x86_64, RTX 3060 device 0, tenferro 0.14.0, test
+profile, OPENBLAS_NUM_THREADS=OMP_NUM_THREADS=1), the first
+CanonicalLanczos::run took 577.49 s with 32 threads and 308.45 s with
+256 threads, a 1.87× speedup on this input. The 32-thread run used
+the parent production code at d14c91d3 plus the new input and test.
+Both timings include the fit and first module load. They exclude input
+preparation and the second, diagnostic pass. These are single observations
+on the same card. Device 1 independently ran the 256-thread case in
+318.53 s. Each run uploaded 4,198,736 bytes in two calls, downloaded
+1,064 bytes in two calls and synchronized explicitly four times.
+
+The one- and eight-warp runs gave the same maximum absolute difference
+from C in the saved log powers (1.705e-13), summed moments (6.617e-14)
+and fitted coefficients (1.243e-14), with identical occupations and
+SplitMix64 state and draw counts at all 16 samples. The [leave-one-out
+analysis](half256/README.md#leave-one-out-sensitivity) explains the
+variance uncertainty comparison.
