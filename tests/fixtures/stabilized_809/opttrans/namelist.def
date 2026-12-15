@@ -1,0 +1,8 @@
+ModPara modpara.def
+LocSpin ../../lanczos2_809/projected/locspn.def
+Trans ../../lanczos2_809/projected/trans.def
+CoulombIntra ../../lanczos2_809/projected/coulombintra.def
+Gutzwiller ../../lanczos2_809/projected/gutzwilleridx.def
+Orbital ../../lanczos2_809/projected/orbitalidx.def
+TransSym qptransidx.def
+OptTrans opttrans.def

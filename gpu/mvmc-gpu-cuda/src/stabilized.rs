@@ -188,7 +188,6 @@ impl CanonicalLanczos {
             || data.i_flg_orbital_general != 0
             || m.nsp_gauss_leg < 1
             || m.nmp_trans == 0
-            || !data.opt_trans.is_empty()
         {
             return Err("requires 2..16 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
@@ -264,12 +263,23 @@ impl CanonicalLanczos {
         }
         let d = m.lanczos_step as usize + 1;
         let bins = crate::stabilized::Bins::new(&data)?;
+        // C NQPFull repeats the fixed spin/momentum planes for each
+        // optimized translation. Check the declaration before Slater setup
+        // so its sector count and the restart weight count cannot diverge.
+        let sectors = data.count_opt_trans_parameters().max(1);
+        if usize::try_from(data.n_qp_opt_trans) != Ok(sectors) {
+            return Err("inconsistent stabilized OptTrans sector count".into());
+        }
         let nq = m
             .nmp_trans
             .unsigned_abs()
             .checked_mul(m.nsp_gauss_leg as u64)
+            .and_then(|n| n.checked_mul(sectors as u64))
             .filter(|&n| n <= (i32::MAX / 1024) as u64)
             .ok_or("invalid projection plane count")? as usize;
+        if spin && m.lanczos_step == 2 && nq != 1 {
+            return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
+        }
         // Precompute diagonal factors in the same order as the CPU evaluator.
         // Every spin-site occupation key indexes two doubles, then the shared
         // Slater planes, complex projection weights and sparse operators follow.
