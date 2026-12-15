@@ -191,3 +191,61 @@ In `ap1-short`, all eight coefficient samples are doubly occupied.
 The final stage visits the vacuum once and double occupancy seven times,
 giving mean particle number 1.75 and mean energy 0.65625. Each state
 file lists the coefficient stage first and the final stage second.
+
+## Accepted final-chain refinements (#1098)
+
+`ap-accept` uses the [four-site antiparallel input](../gc_811/ap)
+with seed 91807. Remove the three interaction entries from
+`namelist_pl.def` and save it as `namelist_refine.def`. Use the five
+one-body terms in `ap-accept/trans.def`. Set fields 7 and 10 of the
+restart to zero and fields 22–23 and 34–35 each to the pair `1 0`.
+
+For masks 65 and 66, the down electron occupies site 2 and the up
+electron occupies site 0 or 1. Both pairing amplitudes are 1. In this
+two-state subspace the Hamiltonian has diagonal entries 1 and
+off-diagonal entries −1. Thus Hψ and H²ψ cancel while ψ remains finite.
+The local energy of the fitted state is exactly zero on these masks.
+The unmodified serial C executable without refinement exits with status 1
+during final sampling and reports `amplitude_state=finite` and
+`retry_reason=local_energy`.
+
+With refinement enabled the same input triggers 36 requests, all accepted
+at 128 bits, with no exact-zero proposals. Four change the mask, twice
+from 68 to 66, once from 202 to 66 and once from 66 to 65. The other 32
+are self-proposals. The final 64 saved samples include mask 66 twelve
+times and mask 65 twice. No forced decisions or RNG changes are needed.
+
+Use the [serial C 1.5.0 build and probe](#regeneration) with the
+[refinement dependencies](#exact-final-chain-decisions) and the same
+compiler flags. Recompile and link in `$work/refined/src/mVMC` with
+the following replacement for the probe source generation.
+
+```bash
+sed -n '/E_coeff with the GEVP/,$p' "$probe/moments.sed" > "$tmp/totals.sed"
+sed -f "$tmp/totals.sed" -f "$probe/trace.sed" -f "$probe/refinement.sed" "$src" > "$tmp/probe.c"
+```
+
+After linking, run these commands with the variables from the probe
+instructions. Both reports in `expected_refine` come from the unmodified
+executable. The sibling files use the same trace, request and moment
+formats as the other serial cases.
+
+```bash
+set -eu
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+base="$dst/ap-accept"
+mkdir "$tmp/ap-accept"
+cd "$tmp/ap-accept"
+cp "$base"/*.def .
+"$work/refined/src/mVMC/vmc.out" -e namelist_refine.def initial.def >clean.log 2>clean.err
+mv output reference
+"$tmp/probe.out" -e namelist_refine.def initial.def >run.log 2>trace
+mkdir -p "$base/expected_refine"
+for f in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
+    cmp "reference/$f" "output/$f"
+    cp "reference/$f" "$base/expected_refine/"
+done
+grep '^trace ' trace | cut -d' ' -f2- > "$base.state"
+grep '^request ' trace | cut -d' ' -f2- > "$base.requests"
+grep -E '^(scales|coeff |moment)' trace > "$base.moments"
+```
