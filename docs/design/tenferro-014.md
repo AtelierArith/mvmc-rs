@@ -29,6 +29,11 @@ restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 
+The [real FSZ SR-CG comparison](gpu-resident-opt.md#real-fsz-sr-cg-1105)
+repeats the public TensorDot and guarded product measurements on 0.14.0,
+including the 55-parameter general-orbital inputs. The two device kernels
+retain the convergence flag and covariance correction.
+
 - [Raw modules](https://github.com/tensor4all/tenferro-rs/pull/3037) cover the
   NVRTC cache in `gpu/tenferro-ext/src/raw_exec.rs`. Use
   `Session::module` with `ModuleOptions.fmad = false` (#763). Reacquire the

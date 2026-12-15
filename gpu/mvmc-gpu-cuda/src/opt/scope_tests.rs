@@ -1307,7 +1307,7 @@ fn resident_scope_accepts_fsz_general_orbitals() {
 }
 
 /// Check unsupported FSZ parameter families before CUDA and exercise the
-/// C spin-projection reset and direct SR restriction.
+/// C spin-projection reset and real SR-CG routing.
 #[test]
 fn resident_scope_rejects_fsz_families_before_cuda() {
     const FAMILIES: &str = "resident GPU FSZ does not support RBM";
@@ -1356,19 +1356,17 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
     assert_eq!((model.data.modpara.nsp_gauss_leg, model.fsz), (1, true));
     Model::prepare_physcal(&projection, &cfg(), None).unwrap();
     fs::remove_dir_all(projection.parent().unwrap()).unwrap();
-    // SR-CG: rejected for FSZ Opt, ignored by FSZ PhysCal.
+    // Real FSZ uses the same CG solver as normal orbitals. PhysCal ignores NSRCG.
     let cg = edited_from(
         &l16,
         "fsz-cg",
         &[("modpara.def", "NSRCG          0", "NSRCG          1")],
     );
-    let error = Model::prepare(&cg, &cfg())
-        .map(|_| ())
-        .expect_err("FSZ CG Opt");
-    assert!(error.contains("FSZ Opt requires direct SR"), "{error}");
+    let model = Model::prepare(&cg, &cfg()).unwrap();
+    assert!(model.fsz && !model.complex);
+    assert_eq!(model.data.modpara.nsrcg, 1);
     assert!(Model::prepare_physcal(&cg, &cfg(), None).unwrap().fsz);
     fs::remove_dir_all(cg.parent().unwrap()).unwrap();
-    // #694: the DiagScale, fallback and RescaleSmat options keep that scope.
     let cg = edited_from(
         &l16,
         "fsz-cg-options",
@@ -1378,10 +1376,18 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
             "NSRCG          2\nNSRCGFallback 1\nRescaleSmat 1",
         )],
     );
-    let error = Model::prepare(&cg, &cfg())
-        .map(|_| ())
-        .expect_err("FSZ DiagScale CG Opt");
-    assert!(error.contains("FSZ Opt requires direct SR"), "{error}");
+    let model = Model::prepare(&cg, &cfg()).unwrap();
+    let p = &model.data.modpara;
+    assert!(model.fsz && !model.complex && p.use_diag_scale && p.nsrcg_fallback && p.rescale_smat);
+    assert!(Model::prepare_physcal(&cg, &cfg(), None).unwrap().fsz);
+    fs::remove_dir_all(cg.parent().unwrap()).unwrap();
+    let cg = edited_from(
+        &fsz_input("hubbard_fsz_complex_L16"),
+        "fsz-complex-cg",
+        &[("modpara.def", "NSRCG          0", "NSRCG          1")],
+    );
+    let error = Model::prepare(&cg, &cfg()).err().expect("complex FSZ CG");
+    assert!(error.contains("complex Opt requires direct SR"), "{error}");
     assert!(Model::prepare_physcal(&cg, &cfg(), None).unwrap().fsz);
     fs::remove_dir_all(cg.parent().unwrap()).unwrap();
     // C rejects an odd 2Sz other than -1 (readdef.c:697); so does the shared

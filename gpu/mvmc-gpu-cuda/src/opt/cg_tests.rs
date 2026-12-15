@@ -33,6 +33,7 @@ fn source(name: &str) -> PathBuf {
         "dh_L16" => repo("tests/fixtures/dh/hubbard_dh_L16"),
         "rbm_L16" => repo("tests/fixtures/rbm/hubbard_rbm_L16"),
         "opttrans_L16" => repo("tests/fixtures/opttrans/hubbard_opttrans_L16"),
+        "hubbard_fsz_L16" | "kondo_fsz_2sz2" => repo("tests/fixtures/fsz").join(name),
         other => panic!("unknown input {other}"),
     }
 }
@@ -1109,6 +1110,48 @@ fn resident_cg_fallback_reruns_the_other_variant() {
     assert_eq!((both.info, both.fallback), (-7, Some(-7)));
 }
 
+#[test]
+#[ignore = "requires CUDA for real FSZ SR-CG"]
+fn resident_cg_real_fsz_matches_cpu_c_order() {
+    for name in ["hubbard_fsz_L16", "kondo_fsz_2sz2"] {
+        let plain = check_edited(
+            name,
+            "plain",
+            &["NSROptCGMaxIter 500", "NStore 0"],
+            64,
+            None,
+        );
+        assert!(plain.info > 0, "{name}: plain CG did not converge");
+        let diag = check_edited(
+            name,
+            "diag",
+            &["NSRCG 2", "NSROptCGMaxIter 500", "RescaleSmat 1"],
+            64,
+            None,
+        );
+        assert!(diag.info > 0, "{name}: DiagScale did not converge");
+        assert!(diag.rescaled, "{name}: expected Slater rescaling");
+        // 80 iterations separate the two variants on both fixed tapes.
+        let recovered = check_edited(
+            name,
+            "recover",
+            &["NSROptCGMaxIter 80", "NSRCGFallback 1"],
+            64,
+            None,
+        );
+        assert_eq!(recovered.info, -81);
+        assert!(matches!(recovered.fallback, Some(1..=80)));
+        let limited = check_edited(
+            name,
+            "limit",
+            &["NSROptCGMaxIter 1", "NSRCGFallback 1"],
+            64,
+            None,
+        );
+        assert_eq!((limited.info, limited.fallback), (-2, Some(-2)));
+    }
+}
+
 /// RescaleSmat (stcopt_cg_impl.c:772-875) with both variants, on inputs whose
 /// Slater block starts after RBM or DH parameters or ends before OptTrans.
 #[test]
@@ -1250,6 +1293,17 @@ fn resident_cg_failed_solve_aborts_by_default() {
 #[ignore = "requires CUDA; 20-step SR-CG repeatability, transfers and timing"]
 fn resident_cg_opt_repeats_twenty_steps() {
     for (name, walkers, extra) in [
+        ("hubbard_fsz_L16", 64, &["NSROptCGMaxIter 500"][..]),
+        (
+            "kondo_fsz_2sz2",
+            64,
+            &[
+                "NSRCG 2",
+                "RescaleSmat 1",
+                "NSRCGFallback 1",
+                "NSROptCGMaxIter 500",
+            ][..],
+        ),
         ("L16", 64, &[][..]),
         ("L128", 64, &[][..]),
         (
@@ -1264,10 +1318,14 @@ fn resident_cg_opt_repeats_twenty_steps() {
         ),
         ("L16", 64, &["NSRCGFallback 1", "RescaleSmat 1"][..]),
     ] {
-        // Some of the 20 solves reach max_iter = nSmat: C 1.4.0 aborts there by
-        // default, so the series continues them like the 1.3.0 reference.
+        // Only the default nSmat budgets deliberately exercise continued failures.
         let mut extra = extra.to_vec();
-        extra.push("NSRCGAbortOnFail 0");
+        if !extra
+            .iter()
+            .any(|line| line.starts_with("NSROptCGMaxIter "))
+        {
+            extra.push("NSRCGAbortOnFail 0");
+        }
         let label = format!("{name} {extra:?}");
         let input = cg_input(name, "repeat", &extra);
         let config = OptConfig {
@@ -1297,8 +1355,7 @@ fn resident_cg_opt_repeats_twenty_steps() {
         let start = std::time::Instant::now();
         let second = run_gpu_para_opt_from_namelist(&input, config.clone()).unwrap();
         let second_seconds = start.elapsed().as_secs_f64();
-        // Same implementation, inputs and seed: bitwise repeatability is the
-        // contract, so the bounds are only formatting slack.
+        // Compare repeat runs with the same seed and input under the numerical policy.
         close("energies", &first.energies, &second.energies, 1e-12, 1e-12);
         close(
             "parameters",
@@ -1385,7 +1442,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
         eprintln!("skipped: cuTENSOR is unavailable");
         return;
     }
-    for np in [100usize, 772] {
+    for np in [55usize, 100, 772] {
         let walks = 64usize;
         let samples: Vec<_> = (0..np * walks)
             .map(|k| ((k * 2749 + k / 19) % 97) as f64 / 97.0 - 0.5)
@@ -1628,7 +1685,13 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
 #[test]
 #[ignore = "requires CUDA; compare SR-CG on concatenated samples to C-order CPU solve"]
 fn resident_multi_window_cg_matches_cpu() {
-    let input = cg_input("L16", "multi", &["NSROptCGMaxIter 500"]);
+    for name in ["L16", "hubbard_fsz_L16", "kondo_fsz_2sz2"] {
+        check_multi_window_cg(name);
+    }
+}
+
+fn check_multi_window_cg(name: &str) {
+    let input = cg_input(name, "multi", &["NSROptCGMaxIter 500"]);
     let config = OptConfig {
         samples_per_walker: 3,
         ..config(32, 128)
@@ -1642,5 +1705,5 @@ fn resident_multi_window_cg_matches_cpu() {
     state.resident.check_status(&mut backend).unwrap();
     assert_eq!(solve.energy.len(), 96);
     assert!(solve.srinfo > 0);
-    assert_solve("L16/multi", &state.model, &solve);
+    assert_solve(&format!("{name}/multi"), &state.model, &solve);
 }
