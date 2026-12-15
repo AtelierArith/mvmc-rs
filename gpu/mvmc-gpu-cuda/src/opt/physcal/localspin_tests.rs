@@ -1,4 +1,4 @@
-//! Resident PhysCal with local spins and exchanges against Julia GPU (#660).
+//! Resident PhysCal with local spins against Julia GPU (#660) and the complex CPU path (#1027).
 use super::*;
 use crate::opt::localspin_tests::{assert_local_spins, input, integers, parse_fixture, tape};
 use tenferro_ext::raw_exec::raw_exec_counters;
@@ -199,5 +199,89 @@ fn resident_physcal_localspin_repeats_twenty_windows() {
              run={seconds:.3}s traffic={traffic:?} energy={:.9}",
             first.energy
         );
+    }
+}
+
+/// Exercise native XORWOW intervals in addition to the supplied tapes in Opt.
+/// Normal slots store sites, while general orbitals encode the spin in the
+/// site index. Both must preserve single occupancy on every localized site.
+fn check_complex_local_spins<R: super::complex_tests::ComplexRows>(
+    name: &str,
+    source: &Path,
+    fsz: bool,
+    path: i64,
+    reference: impl FnOnce(&Model) -> R,
+) {
+    use super::complex_tests::assert_values;
+    use crate::opt::scope_tests::edited_from;
+
+    let edits = ["orbitalidx.def", "orbitalidxgen.def", "orbitalidxpara.def"]
+        .into_iter()
+        .filter(|file| source.with_file_name(file).is_file())
+        .map(|file| (file, "ComplexType          0", "ComplexType          1"))
+        .collect::<Vec<_>>();
+    let input = edited_from(source, &format!("physcal-complex-{name}"), &edits);
+    let sampling = OptConfig {
+        walkers: Some(8),
+        nsteps: 1,
+        warmup: Some(0),
+        interval: Some(128),
+        seed: Some(79),
+        initial_def: InitialDef::None,
+        ..Default::default()
+    };
+    let model = Model::prepare_physcal(&input, &sampling, None).unwrap();
+    std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    assert!(model.complex && model.localspins.contains(&1));
+    assert_eq!(model.localspins.contains(&0), path != 2);
+    assert_eq!(model.data.modpara.nex_update_path, path);
+    assert_eq!(model.fsz, fsz);
+    let mut cpu = reference(&model);
+    with_runtime(0, |backend| {
+        let operators = Operators::prepare(&model)?;
+        assert!(operators.n_one > 0 && operators.n_two > 0);
+        let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
+        state.resident.delayed_updates = false;
+        state.initialize(backend)?;
+        let measurement = Measurement::prepare(backend, operators, &state, false)?;
+        assert_values(name, "initial", backend, &state, &measurement, &mut cpu);
+        state.resident.advance(backend)?;
+        assert!(state.resident.accepted(backend)?.iter().any(|&a| a > 0));
+        let m = &state.model;
+        let cfg = state.resident.snapshot(backend)?.ele;
+        for walker in cfg.chunks_exact(2 * m.ne) {
+            for site in (0..m.ns).filter(|&i| m.localspins[i] == 1) {
+                let count = walker
+                    .iter()
+                    .filter(|&&r| r as usize % m.ns == site)
+                    .count();
+                assert_eq!(count, 1, "{name}: local spin {site}");
+            }
+        }
+        assert_values(name, "final", backend, &state, &measurement, &mut cpu);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; complex Kondo and Heisenberg PhysCal in native intervals"]
+fn resident_physcal_complex_kondo_matches_cpu_c_order() {
+    use crate::opt::complex_tests::Cpu;
+    use crate::opt::fsz_complex_tests::ComplexFszCpu;
+    use crate::opt::scope_tests::fsz_input;
+    for (name, path) in [("kondo_chain_L64", 1), ("heisenberg_chain_L64", 2)] {
+        check_complex_local_spins(name, &input(name), false, path, |m| {
+            Cpu::new(m, &m.parameters)
+        });
+    }
+    for (name, path) in [
+        ("kondo_fsz_2sz2", 1),
+        ("heisenberg_fsz_L16", 2),
+        ("kondo_fsz_kgc", 3),
+    ] {
+        check_complex_local_spins(name, &fsz_input(name), true, path, |m| {
+            ComplexFszCpu::new(m, &m.parameters)
+        });
     }
 }

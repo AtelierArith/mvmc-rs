@@ -257,12 +257,12 @@ gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), real RBM factors (#667) and real OptTrans weights (#674) are
 supported with real normal orbitals. Complex normal orbitals (#678) are
 supported with Gutzwiller/Jastrow factors, complex QP weights and
-coefficients, exchanges and direct SR. Real general orbitals / FSZ (#714) are
+coefficients, local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
 supported with Gutzwiller/Jastrow factors, any `2Sz`, local spins, exchanges,
 local spin flips (`NExUpdatePath=3`, path 2 with `2Sz=-1`), spin-flip
 operators and direct SR. Complex FSZ (#714) is supported with
-Gutzwiller/Jastrow factors, complex QP weights and coefficients, exchanges and
-direct SR, without local spins. Grouped execution returns errors.
+Gutzwiller/Jastrow factors, complex QP weights and coefficients, exchanges,
+local spin flips and direct SR. Grouped execution returns errors.
 
 ### General orbitals / FSZ (#714)
 
@@ -342,11 +342,11 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   kernels take the same split index and `rs` operators. C `SlaterElmDiff_fsz`
   writes `O` and `i O` into the two component slots, as `SlaterElmDiff_fcmp`
   does, so the complex SR system (`2*NPara` real components) is unchanged.
-  Local spins stay rejected in complex mode (#678), so complex FSZ has no
-  local spin flips.
+  Real and complex walkers use the same local mask, including KondoGC
+  and weighted local and pair flips (#1027).
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none), complex DH2/DH4, ordinary OptTrans, `NSPGaussLeg>1`, Opt with `NSRCG≠0`, and local
-  spins with complex parameters. Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
+  none), complex DH2/DH4, ordinary OptTrans and Opt with `NSRCG≠0`.
+  Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
 
@@ -400,7 +400,7 @@ path (`AllComplexFlag≠0`):
   `shiftGJ` on the real parts, then the Slater block scaled by
   `D_AmpMax / max|z|` (`cabs`).
 - **Not supported in complex mode** (rejected before allocation): RBM,
-  OptTrans, DH2/DH4, local spins and SR-CG for Opt. PhysCal ignores `NSRCG`.
+  OptTrans, DH2/DH4 and SR-CG for Opt. PhysCal ignores `NSRCG`.
   A complex `ParaQPTrans` weight in real mode stays rejected; C's real path
   and Julia GPU take its real part.
 
@@ -813,6 +813,11 @@ series keep 0 transfers and 1 synchronization.
 
 ### Local spins and exchange proposals (#660)
 
+Real and complex walkers share the mask stored in a tenferro device buffer
+(#1027). The complex sampler passes it to both block and warp variants
+of the interval kernel. A weighted pair flip uses the partner site for the
+second spin Jastrow change. Each spin turns in place.
+
 The proposal mix follows Julia GPU (`ext/cuda_runners.jl:52-58`,
 `cuda_sampling_update.jl:215-341`, pin `7314015`): the exchange probability is
 0, 0.5 or 1 for `NExUpdatePath` 0, 1 or 2, decided by tape word 3
@@ -821,8 +826,8 @@ draw. A hop whose source is a local-spin site is invalid, and the empty
 destination is ranked among the empty sites of that spin without a local spin.
 An exchange picks the opposite-spin partner with word 2 and is valid when both
 sites are singly occupied by opposite spins. Its overlap is recomputed from full
-Pfaffians, its projection ratio is exactly one (no charge or doublon count
-changes), and an accept refactors the walker inside the hop kernel. Any queued
+Pfaffians. Charge and doublon counts stay fixed, while spin Jastrow factors
+can change. Accepted exchanges refactor the walker. On the real path queued
 delayed updates are discarded rather than flushed, as for the #573 refactor.
 Initialization ports `initial_configuration_kernel!`: a label permutation
 assigns local-spin sites in site order, then each spin shuffles the remaining

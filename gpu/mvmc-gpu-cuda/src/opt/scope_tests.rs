@@ -831,7 +831,7 @@ fn resident_scope_accepts_complex_normal_orbitals() {
 }
 
 /// Families without complex resident kernels stay rejected before CUDA in
-/// complex mode: RBM, OptTrans, DH2/DH4, local spins and SR-CG for Opt
+/// complex mode: RBM, OptTrans, DH2/DH4 and SR-CG for Opt
 /// (PhysCal ignores NSRCG). A complex `ParaQPTrans` weight is still rejected
 /// in real mode, where C takes its real part (qp_real.c).
 #[test]
@@ -874,7 +874,7 @@ fn resident_scope_rejects_complex_mode_families_before_cuda() {
         }
         fs::remove_dir_all(input.parent().unwrap()).unwrap();
     }
-    // DH2 and local spins: complex variants of fixtures the real path accepts.
+    // DH2: complex variants of fixtures the real path accepts.
     let dh = repo("tests/fixtures/dh2/production_cmp/namelist.def");
     let data = parse(&dh);
     assert!(mvmc_core::get_all_complex_flag(&data).unwrap());
@@ -882,30 +882,6 @@ fn resident_scope_rejects_complex_mode_families_before_cuda() {
         .map(|_| ())
         .expect_err("complex DH2");
     assert!(error.contains(FAMILIES), "{error}");
-    let local = |rel: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-    let kondo = local("tests/fixtures/localspin/kondo_chain_L64/namelist.def");
-    let dir = std::env::temp_dir().join(format!("mvmc-scope-678-kondo-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    for entry in fs::read_dir(kondo.parent().unwrap()).unwrap() {
-        let source = entry.unwrap().path();
-        if source.is_file() {
-            fs::copy(&source, dir.join(source.file_name().unwrap())).unwrap();
-        }
-    }
-    let path = dir.join("orbitalidx.def");
-    let text = fs::read_to_string(&path).unwrap();
-    fs::write(
-        &path,
-        text.replacen("ComplexType          0", "ComplexType          1", 1),
-    )
-    .unwrap();
-    let input = dir.join("namelist.def");
-    assert!(mvmc_core::get_all_complex_flag(&parse(&input)).unwrap());
-    let error = Model::prepare(&input, &cfg())
-        .map(|_| ())
-        .expect_err("complex Kondo");
-    assert!(error.contains(FAMILIES), "{error}");
-    fs::remove_dir_all(dir).unwrap();
     // SR-CG: rejected for complex Opt, ignored by complex PhysCal.
     let cg = edited(
         "complex-cg",
@@ -1303,10 +1279,8 @@ fn resident_scope_accepts_fsz_general_orbitals() {
     }
 }
 
-/// FSZ inputs outside the supported subset fail before CUDA (#714): complex
-/// FSZ with local spins (the native KondoGC chain; no complex local-spin
-/// kernels), NSPGaussLeg>1, SR-CG for Opt, and RBM/OptTrans. The CPU
-/// validators accept each input, so the rejection is GPU-specific.
+/// Check unsupported FSZ parameter families before CUDA and exercise the
+/// C spin-projection reset and direct SR restriction.
 #[test]
 fn resident_scope_rejects_fsz_families_before_cuda() {
     const FAMILIES: &str = "resident GPU FSZ does not support RBM";
@@ -1325,13 +1299,7 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
             .map(|i| format!("1 {i} {} 1\n", ns - 1 - i))
             .collect::<String>()
     );
-    let cases: Vec<(&str, PathBuf, &str, bool)> = vec![
-        (
-            "fsz-complex-kondo",
-            repo("tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def"),
-            "resident GPU complex mode does not support",
-            false,
-        ),
+    let cases: Vec<(&str, PathBuf, &str)> = vec![
         (
             "fsz-rbm",
             edited_from(
@@ -1343,7 +1311,6 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
                 ],
             ),
             FAMILIES,
-            true,
         ),
         (
             "fsz-opttrans",
@@ -1356,10 +1323,9 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
                 ],
             ),
             FAMILIES,
-            true,
         ),
     ];
-    for (tag, input, message, temporary) in cases {
+    for (tag, input, message) in cases {
         let data = parse(&input);
         mvmc_core::validation::validate_para_opt(&data)
             .unwrap_or_else(|e| panic!("{tag}: CPU Opt rejects: {e}"));
@@ -1375,9 +1341,7 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
             let error = result.expect_err(&format!("{tag}: resident {route} accepted"));
             assert!(error.contains(message), "{tag}/{route}: {error}");
         }
-        if temporary {
-            fs::remove_dir_all(input.parent().unwrap()).unwrap();
-        }
+        fs::remove_dir_all(input.parent().unwrap()).unwrap();
     }
     // NSPGaussLeg > 1 with general orbitals: the parser resets it to 1 with
     // C's warning (readdef.c:689-707, #721), so both routes accept it.
@@ -1539,4 +1503,26 @@ pub(crate) fn with_spinjastrow(source: &Path, run: impl FnOnce(&Path)) {
     );
     run(&path);
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn resident_scope_accepts_complex_local_spins_for_opt_and_physcal() {
+    let normal = edited_from(
+        &crate::opt::localspin_tests::input("kondo_chain_L64"),
+        "complex-kondo-normal",
+        &[COMPLEX_ORBITAL],
+    );
+    let general = repo("tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def");
+    for (input, fsz) in [(&normal, false), (&general, true)] {
+        for model in [
+            Model::prepare(input, &cfg()).unwrap(),
+            Model::prepare_physcal(input, &cfg(), None).unwrap(),
+        ] {
+            assert!(model.complex);
+            assert_eq!(model.fsz, fsz);
+            assert!(model.localspins.contains(&0));
+            assert!(model.localspins.contains(&1));
+        }
+    }
+    fs::remove_dir_all(normal.parent().unwrap()).unwrap();
 }

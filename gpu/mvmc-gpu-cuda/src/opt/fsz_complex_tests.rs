@@ -279,17 +279,27 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     let host = replay(&mut cpu, &state.model, &initial, &tape, walkers, steps);
     assert_eq!(last.ele, host.cfg, "{name}: supplied-tape configurations");
     assert_eq!(accepted, host.accepted, "{name}: acceptance counts");
-    assert!(
+    assert_eq!(
         host.spin_moves > 0,
-        "{name}: no spin-changing move accepted"
+        state.model.spin_free,
+        "{name}: spin-changing moves"
     );
     if state.model.exchange > 0.0 {
         assert!(host.exchanges > 0, "{name}: no exchange accepted");
     }
+    if state.model.flip > 0.0 {
+        assert!(host.local_flips > 0, "{name}: no local spin flip accepted");
+    }
+    if state.model.localspins.contains(&0) {
+        assert!(
+            accepted.iter().sum::<i32>() as usize > host.spin_moves + host.exchanges,
+            "{name}: no spin-preserving itinerant hop accepted"
+        );
+    }
     println!(
         "{name}: {steps} proposals x {walkers} walkers, accepted {accepted:?}, {} spin-changing \
-         moves and {} exchanges accepted, smallest decision margin {:e}",
-        host.spin_moves, host.exchanges, host.margin
+         moves ({} local spin flips) and {} exchanges accepted, smallest decision margin {:e}",
+        host.spin_moves, host.local_flips, host.exchanges, host.margin
     );
     assert_stage(name, "final", &mut cpu, &state, backend);
     let (before, update, after, energy, derivatives) =
@@ -344,6 +354,29 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
 #[ignore = "requires CUDA; complex FSZ L16 against the CPU C-order complex FSZ path"]
 fn resident_opt_fsz_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_fsz_complex_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA; complex FSZ Kondo and Heisenberg proposals against the CPU C-order path"]
+fn resident_opt_fsz_complex_local_spins_match_cpu_c_order() {
+    // Keep the local mask and update paths of the real FSZ cases. Exercise
+    // fixed-2Sz AP+P, spin-free KondoGC and a fully localized spin chain.
+    for (name, orbitals) in [
+        (
+            "kondo_fsz_2sz2",
+            &["orbitalidx.def", "orbitalidxpara.def"][..],
+        ),
+        ("kondo_fsz_kgc", &["orbitalidxgen.def"][..]),
+        ("heisenberg_fsz_L16", &["orbitalidxgen.def"][..]),
+    ] {
+        let mut edits = vec![("qptransidx.def", "1 0.50000 0.00000", "1 0.50000 0.25000")];
+        for &orbital in orbitals {
+            edits.push((orbital, "ComplexType          0", "ComplexType          1"));
+        }
+        let path = super::scope_tests::edited_from(&input(name), "fsz-complex-local", &edits);
+        assert_opt_stages_input(name, 8, &path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]
@@ -403,7 +436,12 @@ fn resident_opt_fsz_complex_invalid_plane_fallbacks_match_cpu() {
 #[test]
 #[ignore = "requires CUDA; 20-step complex FSZ repeatability, transfers and timing"]
 fn resident_opt_fsz_complex_repeats_twenty_steps() {
-    for name in ["hubbard_fsz_complex_L16", "hubbard_fsz_complex_L128"] {
+    let kondo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def");
+    let hubbard = ["hubbard_fsz_complex_L16", "hubbard_fsz_complex_L128"];
+    for (name, path) in
+        std::iter::once(("KondoChain_fsz", kondo)).chain(hubbard.map(|name| (name, input(name))))
+    {
         let config = OptConfig {
             nsteps: 20,
             walkers: Some(64),
@@ -414,10 +452,10 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
             ..Default::default()
         };
         let start = std::time::Instant::now();
-        let first = run_gpu_para_opt_from_namelist(input(name), config.clone()).unwrap();
+        let first = run_gpu_para_opt_from_namelist(&path, config.clone()).unwrap();
         let first_seconds = start.elapsed().as_secs_f64();
         run_gpu_para_opt_from_namelist(
-            input(name),
+            &path,
             OptConfig {
                 nsteps: 1,
                 walkers: Some(8),
@@ -429,7 +467,7 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
         )
         .unwrap();
         let start = std::time::Instant::now();
-        let second = run_gpu_para_opt_from_namelist(input(name), config.clone()).unwrap();
+        let second = run_gpu_para_opt_from_namelist(&path, config.clone()).unwrap();
         let second_seconds = start.elapsed().as_secs_f64();
         close("energies", &first.energies, &second.energies, 1e-12, 1e-12);
         close(
@@ -448,7 +486,7 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
         );
         assert!(first.parameters_imag.iter().any(|&x| x != 0.0));
         let (traffic, run_seconds) = with_runtime(0, |backend| {
-            let model = Model::prepare(&input(name), &config)?;
+            let model = Model::prepare(&path, &config)?;
             let mut state = State::prepare(backend, model, &config)?;
             state.initialize(backend)?;
             let before = raw_exec_counters();

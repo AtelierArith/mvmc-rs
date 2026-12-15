@@ -34,8 +34,12 @@ fn model(config: &OptConfig) -> Model {
     .unwrap()
 }
 
-fn initialize(backend: &mut CudaEngine, config: &OptConfig, weights: Option<[f64; 3]>) -> State {
-    let mut model = model(config);
+fn initialize(
+    backend: &mut CudaEngine,
+    config: &OptConfig,
+    weights: Option<[f64; 3]>,
+    mut model: Model,
+) -> State {
     if let Some(weights) = weights {
         let mut data = model.data.clone();
         data.update_weights = Some(weights);
@@ -70,6 +74,37 @@ fn resident_weighted_path2_validates_selector_before_cuda() {
 #[test]
 #[ignore = "requires CUDA for weighted path 2"]
 fn resident_weighted_path2_replays_selectors_and_rng() {
+    check_selectors(model);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex weighted local and pair flips"]
+fn resident_weighted_path2_complex_replays_selectors_and_rng() {
+    let source = fixture().join("namelist_cuda.def");
+    let input = edited_from(&source, "complex-weighted", &[]);
+    let namelist = fs::read_to_string(source)
+        .unwrap()
+        .replace("../", &format!("{}/../", fixture().display()))
+        .replace("orbital_real.def", "orbital_complex.def");
+    let spin = fixture().join("../spinjastrow_820/spinjastrow.def");
+    fs::write(
+        &input,
+        format!("{namelist}\nSpinJastrow {}\n", spin.display()),
+    )
+    .unwrap();
+    let orbitals = fs::read_to_string(initial().with_file_name("initial_complex.dat")).unwrap();
+    let (header, values) = orbitals.split_once('\n').unwrap();
+    let parameters = input.with_file_name("spin_parameters.dat");
+    fs::write(&parameters, format!("{header}\n-0.125 0 0\n{values}")).unwrap();
+    check_selectors(|config| {
+        let m = Model::prepare_physcal(&input, config, Some(&parameters)).unwrap();
+        assert!(m.complex);
+        m
+    });
+    fs::remove_dir_all(input.parent().unwrap()).unwrap();
+}
+
+fn check_selectors(base: impl Fn(&OptConfig) -> Model) {
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let config = sampling(8, 1);
     let initial = [0, 1, 6, 7];
@@ -85,7 +120,7 @@ fn resident_weighted_path2_replays_selectors_and_rng() {
         (Some([0.0, 1.0, 0.0]), u32::MAX, 0, [4, 1, 6, 7], 1),
         (Some([1.0, 0.0, 0.0]), u32::MAX, 2, [2, 1, 4, 7], 1),
     ] {
-        let mut state = initialize(&mut backend, &config, weights);
+        let mut state = initialize(&mut backend, &config, weights, base(&config));
         state.resident.sampler.total_hops = 1;
         upload_saved_samples(&mut backend, &state, &initial.repeat(8));
         let tape = [0, 0, partner, select, 0].repeat(8);
@@ -104,8 +139,29 @@ fn resident_weighted_path2_replays_selectors_and_rng() {
     }
 
     let weights = Some([0.0, 0.0, 1.0]);
-    let mut actual = initialize(&mut backend, &config, weights);
-    let mut oracle = initialize(&mut backend, &config, weights);
+    if base(&config).complex {
+        // For 0167 -> 4567 the four-slot Pfaffian expansion
+        // (ab)(cd) - (ac)(bd) + (ad)(bc) gives |Pf'/Pf|² = 0.04825038...
+        // Sum_{i<j} m_i m_j rises from -2 to 6, so multiply by exp(-2).
+        // The resulting 0.00653... straddles these two decisions. Counting
+        // both flips at the first site would incorrectly accept both.
+        for (word, expected) in [(1 << 24, [4, 5, 6, 7]), (1 << 25, initial)] {
+            let mut state = initialize(&mut backend, &config, weights, base(&config));
+            state.resident.sampler.total_hops = 1;
+            upload_saved_samples(&mut backend, &state, &initial.repeat(8));
+            let tape = [0, 0, 0, 0, word].repeat(8);
+            state
+                .resident
+                .advance_with_tape(&mut backend, &tape)
+                .unwrap();
+            assert_eq!(
+                state.resident.snapshot(&mut backend).unwrap().ele,
+                expected.repeat(8)
+            );
+        }
+    }
+    let mut actual = initialize(&mut backend, &config, weights, base(&config));
+    let mut oracle = initialize(&mut backend, &config, weights, base(&config));
     let read_rng = |backend: &mut CudaEngine, state: &mut State, len| {
         let mut words = vec![0u32; len];
         with_raw_exec(backend, "weighted.rng", |exec| {
@@ -147,7 +203,7 @@ fn resident_weighted_path2_matches_c_observables_and_repeats() {
         .collect();
     let walkers = samples.len() / 4;
     let config = sampling(walkers, 1);
-    let state = initialize(&mut backend, &config, None);
+    let state = initialize(&mut backend, &config, None, model(&config));
     let operators = Operators::prepare(&state.model).unwrap();
     let measurement = Measurement::prepare(&mut backend, operators, &state, true).unwrap();
     upload_saved_samples(&mut backend, &state, &samples);
@@ -155,7 +211,8 @@ fn resident_weighted_path2_matches_c_observables_and_repeats() {
 
     let mut replay = || {
         let start = Instant::now();
-        let mut state = initialize(&mut backend, &sampling(64, 20), None);
+        let config = sampling(64, 20);
+        let mut state = initialize(&mut backend, &config, None, model(&config));
         let operators = Operators::prepare(&state.model).unwrap();
         let mut measurement = Measurement::prepare(&mut backend, operators, &state, true).unwrap();
         let before = raw_exec_counters();

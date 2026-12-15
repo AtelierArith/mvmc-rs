@@ -18,7 +18,7 @@
 // invalid plane or an exchange proposal scores the candidate with full
 // complex Pfaffians, and such an accept, or an accept whose candidate plane
 // Pfaffian is zero or nonfinite, refactors the walker in this kernel.
-// Local spins, DH and RBM are rejected on the host in complex mode.
+// DH and RBM are rejected on the host in complex mode.
 //
 // Complex FSZ walkers (#714 (c), C vmcmake_fsz.c, pfupdate_fsz.c) hold rs
 // per slot and use the FSZ proposals of resident_propose (interval_kernels.cu);
@@ -102,7 +102,7 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     int* valid, \
     rcx* fac, \
     rcx* work, \
-    double exchange_fraction, \
+    const int* loc, int weighted_moves, double exchange_fraction, \
     int fsz, \
     int spin_free, \
     double flip_fraction, \
@@ -113,7 +113,7 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     slater, weights, gutz, jast, params, tape, \
     total_hops, hop_off, n, ne, nsite, nqp, \
     ngutz, nproj, hops_done, rebuild, accepts, total_accepts, \
-    error, valid, fac, work, exchange_fraction, fsz, \
+    error, valid, fac, work, loc, weighted_moves, exchange_fraction, fsz, \
     spin_free, flip_fraction, bf_data, bf_params, tape_width, projected_path
 
 template <bool WarpUpdates>
@@ -159,13 +159,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
   for (int hop = start; hop < total_hops; ++hop) {
     const unsigned int* t = tape_w + (size_t)hop * tape_stride;
     if (tid == 0) {
-      // The only complex localized case is normal pure-spin exchange.
-      // It always selects an opposite-spin partner and never hops or flips.
       const ResidentMove m = projected_path
           ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, tape_width, projected_path,
                                        fsz, spin_free)
-          : resident_propose(t, ele_w, occ_w, nullptr, n, ne, nsite,
-                             exchange_fraction, flip_fraction, fsz, spin_free);
+          : resident_propose(t, ele_w, occ_w, loc, n, ne, nsite,
+                             exchange_fraction, flip_fraction, fsz, spin_free, weighted_moves);
       s_exchange = m.exchange;
       s_partner = m.partner;
       s_from = m.from;
@@ -228,9 +226,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       // Exchanges and spin flips can change magnetization at fixed charge.
       // A doublon moves both charges to the same destination, preserving
       // zero magnetization and changing the two endpoint charges by two.
+      const int pair_site = weighted_moves == 2 && fsz && exchange && ri == rj
+          ? pfrom % nsite : -1;
       const double proj = projected_path == 6
           ? interval_pair_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj)
-          : interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange) +
+          : interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange,pair_site) +
           (exchange || ri == rj
               ? 0.0
               : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj));

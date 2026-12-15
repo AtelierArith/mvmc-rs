@@ -1091,6 +1091,12 @@ fn resident_tenferro_products_preserve_opt_results_and_device_status() {
             "complex",
             super::complex_tests::input("hubbard_complex_L16"),
         ),
+        (
+            "complex KondoGC",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../../tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def",
+            ),
+        ),
     ] {
         let mut run = |tenferro: bool, fail: bool| {
             let mut model = Model::prepare(&path, &config).unwrap();
