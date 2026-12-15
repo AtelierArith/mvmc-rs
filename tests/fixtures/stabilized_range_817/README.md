@@ -42,6 +42,56 @@ instructions. C reports 35 refinement calls, zero refined acceptances, and
 four exact zeros at 128 bits. The trace patch applies to both builds.
 Each GC trace has 128 rows.
 
+### GC moments and particle counts (#1092)
+
+Each `.number.dat` is the unmodified serial C build's
+`output/zvo_gc_pl_number_001.dat`. Each `.moments` uses the
+[GC diagnostic format](../gc_824/README.md) for the pilot log scales,
+scaled coefficients and packed sums of S, K, K† and H². The source hash,
+compiler flags, platform and thread settings match that probe. Only the
+S=1 case enables refinement. For all three cases, both reports from the
+probe matched the unmodified C reports byte for byte, and the energy
+report and all 128 trace rows matched the existing files here.
+
+Use the [GC probe build steps](../gc_824/README.md#regeneration) twice
+through `bash "$tmp/link"`, once in `$work/gcc/src/mVMC` and once in
+`$work/refined/src/mVMC`. Keep **both** `totals.sed` and `trace.sed`
+in the refined build as well. Save the respective probe executables as
+`$work/gcc/probe.out` and `$work/refined/probe.out`. From the repository
+root, with `$work` absolute, run
+
+```bash
+set -eu
+repo=$PWD
+dst="$repo/tests/fixtures/stabilized_range_817"
+scratch=$(mktemp -d)
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for input in general ap s1; do
+    case "$input" in
+        general) label=gc-projection-low; p=-400; kind=gcc; list=namelist_pl.def ;;
+        ap) label=gc-projection-high; p=400; kind=gcc; list=namelist_pl.def ;;
+        s1) label=gc-refined-projection-low; p=-400; kind=refined; list=namelist_refine.def ;;
+    esac
+    root="$repo/tests/fixtures/gc_811/$input"
+    mkdir "$scratch/$input"
+    cd "$scratch/$input"
+    cp "$root"/*.def .
+    awk -v p="$p" '{$7=p; print}' "$root/initial.def" > initial.def
+    if [[ "$input" == general ]]; then sed -i '/^[[:space:]]*Trans[[:space:]]/d' "$list"; fi
+    "$work/$kind/src/mVMC/vmc.out" -e "$list" initial.def >clean.log 2>clean.err
+    mv output reference
+    "$work/$kind/probe.out" -e "$list" initial.def >run.log 2>trace
+    for f in zvo_pl_out_001.dat zvo_gc_pl_number_001.dat; do
+        cmp "reference/$f" "output/$f"
+    done
+    cmp reference/zvo_pl_out_001.dat "$dst/$label.dat"
+    grep '^trace ' trace | cut -d' ' -f2- > state
+    cmp state "$dst/$label.state"
+    cp reference/zvo_gc_pl_number_001.dat "$dst/$label.number.dat"
+    grep -E '^(scales|coeff |moment)' trace > "$dst/$label.moments"
+done
+```
+
 ## MPI comparison
 
 Run [the original MPI comparison](../stabilized_809/README.md#mpi-comparison)
