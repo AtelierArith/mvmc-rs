@@ -171,13 +171,17 @@ full warmed API boundary, which includes Rust's internal state teardown.
 Run `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR` with
 `NVMCCalMode=1`, `NLanczosMode=1` and `NLanczosEstimatorMode=1`.
 The CLI routes this input to the canonical
-[FourSiteLanczos driver](../../gpu/mvmc-gpu-cuda/src/stabilized.rs).
+[CanonicalLanczos driver](../../gpu/mvmc-gpu-cuda/src/stabilized.rs).
 It writes only `<CDataFileHead>_pl_out_NNN.dat` using the shared CPU
-formatter. The index is NDataIdxStart. Green windows are unavailable.
+formatter. It processes bins in order starting at `NDataIdxStart`.
+Green windows are unavailable.
 
-The driver accepts one bin, one chain, two electrons per spin on four
-sites, real or complex normal orbitals, one spin plane and one to four
-positive translations. Orders one and two use the physical Hamiltonian.
-An independent operator requires order one. The chains use C's
+The driver accepts balanced normal orbitals on 2–16 sites for mobile
+electrons or pure spins with a fixed seed and one chain per bin. The
+compact and streamed paths use the full set of spin, fixed translation
+and OptTrans planes, including antiperiodic signs and complex restart
+weights (#1041). The second step for pure spins requires one plane.
+Orders one and two use the physical Hamiltonian. An independent operator
+requires order one. The chains use C's
 domain-separated generators. See [tested inputs, sampling controls and
 timings](../../tests/fixtures/stabilized_809/MOMENTS.md) for details.

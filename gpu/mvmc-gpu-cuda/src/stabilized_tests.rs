@@ -172,7 +172,7 @@ impl Case {
     }
 }
 
-fn cases() -> [Case; 6] {
+fn cases() -> [Case; 7] {
     macro_rules! case {
         ($name:literal, $d:literal, $dir:literal, $state:literal) => {
             Case::new(
@@ -204,6 +204,7 @@ fn cases() -> [Case; 6] {
         case!("complex1", 2, "809", "complex1.state"),
         case!("complex2", 3, "809", "complex2.state"),
         case!("projected2", 3, "809", "projected2.state"),
+        case!("opttrans2", 3, "809", "opttrans2.state"),
         case!("projection-high", 3, "range_817", "projection-high.state"),
         case!("projection-low", 3, "range_817", "projection-low.state"),
     ]
@@ -211,7 +212,7 @@ fn cases() -> [Case; 6] {
 
 #[test]
 fn c_power_tables_cover_both_exponent_tails() {
-    let [_, _, _, _, high, low] = cases();
+    let [_, _, _, _, _, high, low] = cases();
     let logs = |c: &Case| {
         c.expected_powers
             .as_chunks::<12>()
@@ -310,6 +311,8 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
         .join("../../tests/fixtures/lanczos2_809")
         .join(if case.name.starts_with("complex") {
             "complex"
+        } else if case.name == "opttrans2" {
+            "../stabilized_809/opttrans"
         } else if case.name == "projected2" {
             "projected"
         } else {
@@ -333,6 +336,18 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
         });
     }
     data
+}
+
+#[test]
+fn stabilized_opttrans_checks_all_planes_before_allocation() {
+    let cases = cases();
+    let mut data = load(cases.iter().find(|c| c.name == "opttrans2").unwrap());
+    assert_eq!((data.n_qp_opt_trans, data.modpara.nmp_trans), (3, -4));
+    assert_eq!(data.qp_opt_trans_sgn[1][3], -1);
+    assert!(data.opt_trans.iter().any(|w| w.im.abs() > 0.1));
+    CanonicalLanczos::prepare(data.clone()).unwrap();
+    data.opt_trans.pop();
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("sector count")));
 }
 
 #[test]
@@ -1070,10 +1085,17 @@ fn report_fields(text: &str) -> Vec<f64> {
 #[ignore = "requires CUDA; forced streaming of the C complex hopping case"]
 fn stabilized_streamed_complex_matches_c() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let [_, case, ..] = cases();
-    assert_eq!(case.name, "complex1");
-    let model = CanonicalLanczos::prepare_with_limit(load(&case), 0).unwrap();
-    let (report, diag) = streamed_replay(&mut engine, &model, case.d, &case.trace, case.name);
+    for case in cases()
+        .iter()
+        .filter(|c| matches!(c.name, "complex1" | "opttrans2"))
+    {
+        check_streamed_complex(&mut engine, case);
+    }
+}
+
+fn check_streamed_complex(engine: &mut CudaEngine, case: &Case) {
+    let model = CanonicalLanczos::prepare_with_limit(load(case), 0).unwrap();
+    let (report, diag) = streamed_replay(engine, &model, case.d, &case.trace, case.name);
     // A near-zero Pfaffian can have an arbitrary phase. Compare complex
     // amplitudes on the C pilot scales as used in the moment products.
     let scaled = |row: &[f64]| {

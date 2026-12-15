@@ -209,8 +209,9 @@ operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,57
 Pure spin systems use one mask per configuration (up to 12,870 masks).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins, positive NDataQtySmp and a fixed seed are required. Mixed
-local spins, PairHop, backflow, RBM, OptTrans and weighted proposals are
-excluded. The compact table reuses the core diagonal and projection counters at setup.
+local spins, PairHop, backflow, RBM and weighted proposals are
+excluded. Signed OptTrans sectors are supported (#1041). The pure-spin
+second step requires exactly one full projection plane. The compact table reuses the core diagonal and projection counters at setup.
 The GPU constructs the Pfaffians and powers, samples both chains and returns
 block sums to the same tenferro fit used on CPU.
 
@@ -506,3 +507,67 @@ fit and final sampling, with two uploads (17,872 bytes), two downloads
 (3,368 bytes) and four synchronizations. This excludes input preparation
 and diagnostic downloads. The same test filter above also forces streaming
 for the four-site LsTrans and LsInterAll cases, checking 512 C triples each.
+
+## Signed OptTrans and complex restart weights (#1041)
+
+[opttrans/namelist.def](opttrans/namelist.def) reuses the four-site
+[projected input](../lanczos2_809/projected/namelist.def). It sets
+`NLanczosEstimatorMode 1` and `NMPTrans -4`. Fixed translations acquire
+a minus sign on wrapping. The three optimized permutations come from
+[the guide fixture](../guide_809/projected/opttrans.def), with negative
+signs at (sector, site) pairs (1, 3) and (2, 0). The complex restart
+appends weights 1, −0.21875 + 0.125i and 0.3125 − 0.25i. Each sector
+uses four fixed planes, giving twelve terms per amplitude.
+
+The unmodified serial C mVMC 1.5.0 executable generated `opttrans2.dat`.
+The moment and trace probes above reproduced the report byte for byte
+and generated `opttrans2.moments` and `opttrans2.state` on Linux x86_64
+with GCC 13.3.0, OpenBLAS 0.3.26 and the flags in the reference section.
+The C revision and source checksum are unchanged. The C `-o` switch
+activates OptTrans. To verify from the repository root, set `plain` and
+`probe` to absolute paths to the unmodified and instrumented executables.
+
+```sh
+set -eu
+root=$PWD/tests/fixtures
+tmp=$(mktemp -d)
+mkdir -p "$tmp/stabilized_809" "$tmp/lanczos2_809"
+cp -R "$root/stabilized_809/opttrans" "$tmp/stabilized_809/"
+cp -R "$root/lanczos2_809/projected" "$tmp/lanczos2_809/"
+cd "$tmp/stabilized_809/opttrans"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+mkdir output
+"$plain" -o namelist.def zqp_opt.dat
+cmp output/zvo_pl_out_001.dat "$root/stabilized_809/opttrans2.dat"
+mv output plain-output
+mkdir output
+"$probe" -o namelist.def zqp_opt.dat 2> trace
+cmp output/zvo_pl_out_001.dat "$root/stabilized_809/opttrans2.dat"
+grep -E '^(amplitude|scales|coeff |moment)' trace | cmp - "$root/stabilized_809/opttrans2.moments"
+grep '^trace ' trace | cut -d' ' -f2- | cmp - "$root/stabilized_809/opttrans2.state"
+```
+
+The 36 amplitude records cover Ψ through H³Ψ. Both sampled chains have
+256 states. In independent C reruns at the same seed, removing the two
+imaginary restart components changed 140 of the 512 occupation words.
+Setting just the optimized mapping signs to +1 changed 365 words.
+Setting just the fixed mapping signs to +1 changed 400 words.
+
+On Linux x86_64 witch, RTX 3060 device 0, optimized Cargo test profile,
+the compact run took 9.81 ms and forced streaming took 95.85 s.
+Both measurements cover the resident run including the tenferro fit,
+excluding setup and diagnostic downloads. The compact model uploaded
+18,616 bytes in two calls. The streamed model uploaded 13,496 bytes in
+two calls. Both downloaded 7,208 bytes in two calls and synchronized
+four times. The four-site production dispatch uses the compact table.
+Streaming here explicitly tests the large-sector evaluator by recomputing
+endpoints through H³ for every sampled configuration.
+
+Run from `gpu/mvmc-gpu-cuda` with the CUDA toolkit on the library path.
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=0 \
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0 --success-output immediate \
+  -E 'test(stabilized_opttrans) | test(stabilized_moments_match_c) | test(stabilized_streamed_complex_matches_c)'
+```
