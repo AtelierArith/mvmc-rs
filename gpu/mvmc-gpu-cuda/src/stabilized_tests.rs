@@ -1244,3 +1244,15 @@ fn check_independent_report(kind: &str, report: &CanonicalReport, expected: &[f6
     assert_eq!(report.fit.rank, expected[8] as usize);
     assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
 }
+
+#[test]
+fn stabilized_rejects_noncanonical_update_paths_before_cuda_setup() {
+    for path in [1, 4, 5, 6] {
+        let mut data = half_filled_input("namelist.def");
+        data.modpara.nex_update_path = path;
+        if path == 4 {
+            data.modpara.nelec -= 1;
+        }
+        assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("NExUpdatePath")));
+    }
+}

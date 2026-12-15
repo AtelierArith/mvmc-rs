@@ -362,7 +362,8 @@ C プログラムとの相違(修正した不具合、issue #404)。C の StdFac
 `NVMCCalMode=1`、`NLanczosMode=1`、`NLanczosEstimatorMode=1` を指定します。
 各系列の標本数は 8 以上で、各 2 標本以上の 4～16 等分が必要です。
 16 の倍数を推奨します。結果は `zvo_pl_out_001.dat` に出力します。
-通常の電子系と純スピン系は第 1・2 段に対応します。
+粒子数固定の第 1・2 段では、通常の電子系には `NExUpdatePath=0`、
+純スピン系には `NExUpdatePath=2` を指定します。
 実数・更新経路 0 の第 1 段では、`Trans`、`InterAll` と同じ形式の
 `LsTrans` または `LsInterAll` で基底を生成する演算子を別に指定できます。
 両演算子は空でない実エルミート演算子とし、スピンを保存してください。

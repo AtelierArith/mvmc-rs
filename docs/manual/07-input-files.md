@@ -392,7 +392,8 @@ Each `AnomalousG` row has the form `type i s j t`. Type 1 creates a pair in the 
 Set `NVMCCalMode=1`, `NLanczosMode=1`, `NLanczosEstimatorMode=1` and use
 a multiple of 16 samples per chain. At least 8 samples are required with
 4 to 16 equal blocks of at least two samples. The output is `zvo_pl_out_001.dat`.
-Normal electronic or pure-spin models support steps 1 and 2. For a real
+For both canonical steps 1 and 2, set `NExUpdatePath=0` for mobile electrons
+or `NExUpdatePath=2` for pure spins. For a real
 first-step run with path 0, supply `LsTrans` or `LsInterAll` in the same format
 as `Trans` and `InterAll` to generate the basis using a separate operator.
 Both operators must be nonempty, Hermitian, real and spin conserving.

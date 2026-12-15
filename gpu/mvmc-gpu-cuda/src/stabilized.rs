@@ -201,10 +201,10 @@ impl CanonicalLanczos {
                 "expected stabilized PhysCal order one or two, independent operators require order one".into(),
             );
         }
+        mvmc_core::validation::validate_canonical_krylov_path(m)?;
         let spin = m.nex_update_path == 2;
         if !(2..=MAX_SITES).contains(&m.nsite)
             || !(1..m.nsite).contains(&m.nelec)
-            || !matches!(m.nex_update_path, 0..=2)
             || (spin && (m.nlocspin != m.nsite || 2 * m.nelec != m.nsite))
             || (!spin && m.nlocspin != 0)
             || m.two_sz != 0
