@@ -628,9 +628,9 @@ grep '^amplitude 53 ' large
 
 ## Wide canonical masks (#1055)
 
-The balanced CUDA driver uses a 64-bit occupation word. Bits 0 through
+Through 32 sites the balanced driver uses one 64-bit word. Bits 0 through
 23 and 24 through 47 represent the two spin populations at 24 sites.
-Each ordered operator endpoint is uploaded as a single power of two
+At #1055 each endpoint was uploaded as a single power of two
 that binary64 represents exactly. The device counts crossings with a
 64-bit population count. At 24 sites the potential uses two separate 24-bit
 masks. The larger shared Pfaffian matrix and its two vectors require
@@ -704,4 +704,51 @@ two downloads and four synchronizations. Reproduce in gpu/mvmc-gpu-cuda with
 ```sh
 cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(stabilized_tests::wide)'
+```
+
+## Multiword canonical occupations (#1063)
+
+The canonical CUDA path supports 2–256 sites. Above 20 sites the host
+skips the binomial coefficient as well as the rank map. A sampled
+configuration has ceil(2L/64) words, up spins first, without padding
+between spins. The optional trace appends the SplitMix64 state and draw
+count to each configuration. The trace and endpoint probes now emit
+every C word in order. The single-word fixture format is unchanged.
+
+The host uploads one-based orbital labels. Zero pads an absent second
+move. CUDA counts occupied orbitals below both endpoints after removing
+the source and before inserting the destination. This includes the
+population of every preceding word. Gutzwiller classes use a sequence
+of 32-bit chunks. The device first totals all chunks for a class, then
+applies its parameter once. An additional CPU comparison exercises
+unaligned down spins, Jastrow, spin Jastrow, DH2, DH4 and diagonal
+interactions for 256 occupation patterns at 67 sites.
+
+The 33–64 and 65–128 site kernels keep matrices through order 48 in
+shared memory. The 129–256 site kernel reserves two 512-entry vectors
+and keeps matrices through order 40 there. Larger matrices reuse one
+device allocation behind the saved powers. The block fit still uses
+the CPU tenferro solver. No per-hop transfers are needed.
+
+| C 1.5.0 input | Electrons | Samples per chain | Upload bytes | Download bytes | Wall time | Maximum absolute moment error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [64 pure spins](spin64/README.md) | 64 | 16 | 262,648 | 1,832 | 22.83 s | 3.908e-14 |
+| [65 mobile sites](mobile65/README.md) | 64 | 8 | 271,784 | 1,064 | 14.03 s | 2.842e-12 |
+| [256 mobile sites](mobile256/README.md) | 16 | 8 | 4,199,360 | 1,064 | 14.06 s | 6.395e-14 |
+
+Each row records the first test-profile call to CanonicalLanczos::run
+on witch, Linux x86_64, RTX 3060 device 1, tenferro 0.14.0. Timings
+include first module loading and the fit, excluding input preparation
+and diagnostic replay. Each call made two uploads, two downloads and
+four explicit synchronizations. These sparse cases test the occupation
+layout and numerical path. The 256-site case has low filling and does
+not measure half-filled square-lattice performance.
+
+Both chains agree exactly with C on all occupation words, RNG state
+and draw count. The two saved endpoint powers, pilot, moments, fit and
+report use the existing componentwise bounds. From gpu/mvmc-gpu-cuda run
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(stabilized_tests::wide) | test(stabilized_streamed_potential)'
 ```

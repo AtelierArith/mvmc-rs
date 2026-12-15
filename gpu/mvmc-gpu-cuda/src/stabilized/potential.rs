@@ -25,20 +25,25 @@ pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), S
     // The stabilized canonical and GC evaluators use log_proj_val, including for
     // complex orbitals. Only Re(Proj) enters that projection.
     let params = data.projection_parameters();
-    let mut gutz = vec![0u32; l.n_gutzwiller];
+    let chunks = ns.div_ceil(32);
+    let mut gutz = vec![vec![0u32; chunks]; l.n_gutzwiller];
     if !gutz.is_empty() {
         if data.gutzwiller_idx.is_empty() {
-            gutz[0] = u32::MAX >> (32 - ns);
+            for i in 0..ns {
+                gutz[0][i / 32] |= 1 << (i % 32);
+            }
         } else {
             for (i, &k) in data.gutzwiller_idx.iter().take(ns).enumerate() {
                 if k >= 0 {
-                    *gutz.get_mut(k as usize).ok_or("invalid Gutzwiller class")? |= 1 << i;
+                    gutz.get_mut(k as usize).ok_or("invalid Gutzwiller class")?[i / 32] |=
+                        1 << (i % 32);
                 }
             }
         }
     }
     for (value, mask) in params.iter().zip(gutz) {
-        packed.extend([value.re, mask as f64]);
+        packed.push(value.re);
+        packed.extend(mask.into_iter().map(f64::from));
     }
     let mut pairs = vec![Vec::new(); l.n_jastrow + l.n_spinjastrow];
     for i in 0..ns {
@@ -98,6 +103,13 @@ pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), S
 #[test]
 #[ignore = "requires CUDA for streamed projections and diagonal energy"]
 fn stabilized_streamed_potential_matches_cpu() {
+    check_potential(4);
+    // Down-spin chunks straddle word boundaries at this offset.
+    check_potential(67);
+}
+
+#[cfg(test)]
+fn check_potential(ns: usize) {
     use mvmc_expert_parsers::types::*;
     use num_complex::Complex64 as C;
     use tenferro_ext::raw_exec::{with_raw_exec, Arg};
@@ -105,15 +117,19 @@ fn stabilized_streamed_potential_matches_cpu() {
     const SOURCE: &str = concat!(
         include_str!("../stabilized_potential.cuh"),
         r#"
-extern "C" __global__ void probe(const double* p, double* y) {
+extern "C" __global__ void probe(const double* p, double* y, int ns) {
   int key = threadIdx.x;
-  streamed_potential(p, 4, key, y[2*key], y[2*key+1]);
+  unsigned long long bits[3] = {};
+  for (int i = 0; i < 2*ns; ++i) {
+    if ((key >> (4*(i/ns)+(i%ns)%4)) & 1) bits[i/64] |= 1ULL << (i%64);
+  }
+  streamed_potential_words(p, ns, bits, y[2*key], y[2*key+1]);
 }
 "#
     );
     let mut data = ExpertModeData::new();
-    data.modpara.nsite = 4;
-    data.gutzwiller_idx = vec![0, 1, 0, 1];
+    data.modpara.nsite = ns as i64;
+    data.gutzwiller_idx = (0..ns).map(|i| (i % 2) as i64).collect();
     data.gutzwiller_terms = (0..2)
         .map(|site| GutzwillerTerm {
             site,
@@ -127,35 +143,46 @@ extern "C" __global__ void probe(const double* p, double* y) {
         value: C::from(-0.31),
         is_complex: false,
     }];
-    data.jastrow_idx = vec![vec![0; 4]; 4];
-    data.spinjastrow_idx = vec![-1; 16];
-    data.spinjastrow_idx[4] = 0;
-    data.spinjastrow_idx[14] = 1;
+    data.jastrow_idx = vec![vec![0; ns]; ns];
+    data.spinjastrow_idx = vec![-1; ns * ns];
+    data.spinjastrow_idx[ns] = 0;
+    data.spinjastrow_idx[ns * ns - 2] = 1;
     data.spinjastrow_params = vec![C::from(0.7), C::from(-0.16)];
     for step in [1, 2] {
         data.doublon_holon_2site_indices
             .push(DoublonHolon2SiteIndex {
-                neighbors: (0..4).map(|i| [(i + step) % 4, (i + step) % 4]).collect(),
+                neighbors: (0..ns as i64)
+                    .map(|i| [(i + step) % ns as i64; 2])
+                    .collect(),
             });
     }
     data.doublon_holon_4site_indices
         .push(DoublonHolon4SiteIndex {
-            neighbors: vec![[0, 1, 1, 2], [3, 2, 1, 0], [1, 1, 1, 1], [3, 0, 0, 2]],
+            neighbors: (0..ns)
+                .map(|i| {
+                    [
+                        [0, 1, 1, 2],
+                        [ns as i64 - 1, 2, 1, 0],
+                        [1, 1, 1, 1],
+                        [3, 0, 0, 2],
+                    ][i % 4]
+                })
+                .collect(),
         });
     data.doublon_holon_2site_params = (1..=12).map(|k| C::from((k * k) as f64 / 83.)).collect();
     data.doublon_holon_4site_params = (1..=10).map(|k| C::from(-(k * k) as f64 / 71.)).collect();
     data.coulomb_intra_terms.push(CoulombIntraTerm {
-        site: 3,
+        site: ns as i64 - 1,
         value: 3.3,
     });
     data.coulomb_inter_terms.push(CoulombInterTerm {
         site1: 0,
-        site2: 1,
+        site2: ns as i64 - 3,
         value: 0.14,
     });
     data.hund_terms.push(HundTerm {
         site1: 1,
-        site2: 2,
+        site2: ns as i64 - 2,
         value: 0.27,
     });
 
@@ -176,7 +203,11 @@ extern "C" __global__ void probe(const double* p, double* y) {
                 (1, 1, 1),
                 256,
                 0,
-                &[Arg::P(exec.ptr(&input)?), Arg::P(exec.ptr(&output)?)],
+                &[
+                    Arg::P(exec.ptr(&input)?),
+                    Arg::P(exec.ptr(&output)?),
+                    Arg::I(ns as i32),
+                ],
             )?;
             exec.download(&mut actual, exec.ptr(&output)?)
         }
@@ -184,7 +215,9 @@ extern "C" __global__ void probe(const double* p, double* y) {
     .unwrap();
     let mut counts = vec![0; data.projection_layout().n_proj];
     for (key, row) in actual.as_chunks::<2>().0.iter().enumerate() {
-        let occ: [i64; 8] = std::array::from_fn(|i| ((key >> i) & 1) as i64);
+        let occ: Vec<i64> = (0..2 * ns)
+            .map(|i| ((key >> (4 * (i / ns) + (i % ns) % 4)) & 1) as i64)
+            .collect();
         mvmc_core::sampling::make_proj_cnt(&mut counts, &occ, &data);
         let proj = mvmc_core::sampling::log_proj_val(&counts, &data);
         let diag = mvmc_core::observables::calculate_hamiltonian_diagonal(&occ, &data).re;

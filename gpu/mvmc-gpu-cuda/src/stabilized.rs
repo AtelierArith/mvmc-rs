@@ -1,4 +1,4 @@
-//! Bounded canonical Power-Lanczos driver for the balanced two- to thirty-two-site sectors.
+//! Bounded canonical Power-Lanczos driver for the balanced 2- to 256-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
 pub(crate) mod potential;
@@ -35,23 +35,26 @@ macro_rules! canonical_source {
         )
     };
 }
-// Use the same bounds for Rust allocation and CUDA scratch selection.
-macro_rules! canonical_limits {
-    ($small:literal, $shared:literal, $max:literal) => {
-        const MAX_SITES: i64 = $max;
-        const SHARED_NE: i32 = $shared;
-        fn canonical_kernel(sites: i32) -> &'static str {
-            if sites <= $small {
-                canonical_source!($small, $small)
-            } else if sites <= $shared {
-                canonical_source!($shared, $shared)
-            } else {
-                canonical_source!($max, $shared)
-            }
-        }
-    };
+const MAX_SITES: i64 = 256;
+
+// Select the matrix and vector dimensions together. At 256 sites the
+// two 512-entry complex vectors leave less space for the shared matrix.
+fn canonical_kernel(sites: i32) -> (&'static str, i32) {
+    macro_rules! kernel {
+        ($sites:literal, $shared:literal) => {
+            (canonical_source!($sites, $shared), $shared)
+        };
+    }
+    match sites {
+        2..=16 => kernel!(16, 16),
+        17..=24 => kernel!(24, 24),
+        25..=32 => kernel!(32, 24),
+        33..=64 => kernel!(64, 24),
+        65..=128 => kernel!(128, 24),
+        129..=256 => kernel!(256, 20),
+        _ => unreachable!("validated site count"),
+    }
 }
-canonical_limits!(16, 24, 32);
 const KERNELS: &[&str] = &[
     "stabilized_base",
     "stabilized_powers",
@@ -153,6 +156,10 @@ pub(crate) struct Diagnostics {
 }
 
 impl CanonicalLanczos {
+    pub(crate) fn trace_width(&self) -> usize {
+        (2 * self.ns as usize).div_ceil(64) + 2
+    }
+
     /// Prepare an Expert namelist and optimized-parameter restart. The
     /// declaration in the input determines the real or complex mode.
     pub fn from_namelist(
@@ -204,18 +211,21 @@ impl CanonicalLanczos {
             || m.nsp_gauss_leg < 1
             || m.nmp_trans == 0
         {
-            return Err("requires 2..32 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
+            return Err("requires 2..256 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
         let ns = m.nsite as usize;
         let ne = m.nelec as usize;
         // For mobile electrons, pair independent spin masks. In a pure
         // spin configuration the down mask is the complement of the up
         // mask. Exchange and diagonal terms preserve this subspace.
-        // Above 20 sites a dense rank map alone would need up to 2^32
-        // entries. Select streaming before enumerating any configurations.
-        // C(32,16) fits in i32, but its square does not.
-        let stride = (1..=ne.min(ns - ne)).fold(1usize, |v, i| v * (ns + 1 - i) / i);
-        let streamed = ns > 20 || limit == 0 || (!spin && stride > limit);
+        // Streaming needs neither a rank map nor a binomial coefficient.
+        // At large fillings even the number of masks overflows usize.
+        let stride = if ns > 20 || limit == 0 {
+            0
+        } else {
+            (1..=ne.min(ns - ne)).fold(1usize, |v, i| v * (ns + 1 - i) / i)
+        };
+        let streamed = stride == 0 || (!spin && stride > limit);
         let keys = if streamed {
             0
         } else if spin {
@@ -231,7 +241,7 @@ impl CanonicalLanczos {
         for (i, &bits) in masks.iter().enumerate() {
             rank[bits] = i;
         }
-        let full = (1u64 << ns) - 1;
+        let full = mask_count.saturating_sub(1) as u64;
         let word = |key: usize| {
             let up = masks[key % stride] as u64;
             let down = if spin {
@@ -456,11 +466,12 @@ impl CanonicalLanczos {
         };
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         // Compile the larger shared matrix only for sectors that use it.
-        let source = canonical_kernel(self.ns);
+        let (source, shared_ne) = canonical_kernel(self.ns);
+        let trace_len = 2 * self.samples * self.trace_width();
         // One warp visits one endpoint at a time. Reuse a single complex
         // matrix after the sampled powers when the occupied block is too
         // large for static shared memory. Each operator preserves its order.
-        let scratch = if self.ne > SHARED_NE {
+        let scratch = if self.ne > shared_ne {
             2 * (2 * self.ne as usize).pow(2)
         } else {
             0
@@ -501,7 +512,7 @@ impl CanonicalLanczos {
                 })?;
                 let trace = diagnostics
                     .is_some()
-                    .then(|| exec.alloc_bytes(6 * self.samples * 8))
+                    .then(|| exec.alloc_bytes(trace_len * 8))
                     .transpose()?;
                 let output = exec.alloc_f64(FINAL_LEN)?;
                 let blocks = exec.alloc_f64(2 * matrices.len())?;
@@ -611,7 +622,7 @@ impl CanonicalLanczos {
             let module = super::load_module(exec, source, KERNELS)?;
             // SAFETY: the d fitted coefficients and held pilot scales
             // produce up to 16 complex energies and an effective sample count.
-            // Each chain writes one optional trace triple per sample.
+            // Each trace row has the occupation words, RNG state and draw count.
             unsafe {
                 exec.upload(exec.ptr(&coeff)?, &fit.coeff)?;
                 let trace_ptr = trace
@@ -664,7 +675,7 @@ impl CanonicalLanczos {
                 }
                 exec.download(&mut values, exec.ptr(&output)?)?;
                 if let (Some(diag), Some(trace)) = (diagnostics.take(), trace.as_ref()) {
-                    diag.trace.resize(6 * self.samples, 0);
+                    diag.trace.resize(trace_len, 0);
                     diag.powers.resize(self.keys * 12, 0.);
                     exec.download(&mut diag.trace, exec.ptr(trace)?)?;
                     exec.download(&mut diag.powers, exec.ptr(&powers)?)?;
@@ -698,7 +709,7 @@ impl CanonicalLanczos {
     }
 }
 
-// Each record holds two ordered bra moves (zero masks pad a single move)
+// Each record holds two ordered bra moves (zero indices pad a single move)
 // and a complex coefficient. The device computes parity after each removal.
 fn pack_strings(
     data: &ExpertModeData,
@@ -713,7 +724,7 @@ fn pack_strings(
         if z == num_complex::Complex64::ZERO {
             return;
         }
-        // Only individual powers of two pass through f64, including 2^63.
+        // Use one-based orbital labels. Zero denotes an absent second move.
         let mut moves = [0.; 4];
         let mut balance = 0;
         for (pair, &(a, b)) in moves.as_chunks_mut::<2>().0.iter_mut().zip(ops) {
@@ -722,8 +733,8 @@ fn pack_strings(
                 return;
             }
             balance += (a / ns) as i32 - (b / ns) as i32;
-            pair[0] = (1u64 << a) as f64;
-            pair[1] = (1u64 << b) as f64;
+            pair[0] = (a + 1) as f64;
+            pair[1] = (b + 1) as f64;
         }
         invalid |= balance != 0 || !(1..=2).contains(&ops.len());
         packed.extend(moves);
