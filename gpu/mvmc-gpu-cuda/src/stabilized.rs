@@ -325,6 +325,9 @@ impl CanonicalLanczos {
                     .into(),
             );
         }
+        // For normal orbitals on path 2, C permits exchange alone. The
+        // stabilized sampler retains its own proposal law and draw order.
+        mvmc_expert_parsers::validate_update_weights(&data)?;
         let projection = data.projection_layout();
         if data.backflow.is_some()
             || !data.rbm_params.is_empty()
@@ -332,7 +335,6 @@ impl CanonicalLanczos {
             || (independent && !data.coulomb_intra_terms.is_empty())
             || !data.n_body_inter_all.is_empty()
             || !data.anomalous_terms.is_empty()
-            || data.update_weights.is_some()
         {
             return Err("unsupported stabilized canonical interaction or correlator".into());
         }

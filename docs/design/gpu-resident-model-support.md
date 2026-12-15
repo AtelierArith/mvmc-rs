@@ -304,7 +304,11 @@ sent and 472 received for complex orbitals.
 
 ## Explicit path-2 update weights
 
-Resident Opt and PhysCal accept C 1.5.0 `InUpdateWeight` for path 2. The
+For stabilized Lanczos, path 2 permits [exchange-only weights](../../tests/fixtures/stabilized_809/multichain/README.md).
+The stabilized sampler uses its SplitMix64 proposal stream for both orders.
+The weight declaration consumes no extra draws.
+
+Resident Opt and ordinary PhysCal accept C 1.5.0 `InUpdateWeight` for path 2. The
 sampler uses the normalized Exchange, LocalSpinFlip and PairSpinFlip
 cumulative thresholds in that order. Every proposed step reserves five
 XORWOW words, including the selector in word 3 and the acceptance uniform
