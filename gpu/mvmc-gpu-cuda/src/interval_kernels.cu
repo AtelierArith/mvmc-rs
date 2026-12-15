@@ -164,7 +164,8 @@ __device__ inline void interval_exchange_update(
     int n, int n2, int msa, int msb, int rsa, int rsb, int rsa_old, int rsb_old,
     double* vecA, double* vecB, double* vecP, double* vecQ,
     double* shv, int tid, int nt, bool active) {
-  const double m_old_ab = SLT(tab, qp, rsa_old, rsb_old, n2);
+  // In a partial final tile, inactive groups have no Slater plane but must
+  // still participate in every block barrier.
   if (active) {
     for (int j = tid; j < n; j += nt) {
       vecA[j] = SLT(tab, qp, rsa, rs[j], n2);
@@ -172,7 +173,7 @@ __device__ inline void interval_exchange_update(
     }
   }
   __syncthreads();
-  if (active && tid == 0) vecA[msb] = m_old_ab;
+  if (active && tid == 0) vecA[msb] = SLT(tab, qp, rsa_old, rsb_old, n2);
   __syncthreads();
   if (active) {
     for (int i = tid; i < n; i += nt) {
