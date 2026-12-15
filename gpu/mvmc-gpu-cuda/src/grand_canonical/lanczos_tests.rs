@@ -213,7 +213,7 @@ fn stabilized_gc_reports_unresolved_cancellation() {
 #[cfg(not(feature = "gc-refinement"))]
 fn check_refinement(streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    for case in ["gc_811/s1", "gc_824/s1x6"] {
+    for case in ["gc_811/s1", "gc_824/s1x6", "gc_824/ap-accept"] {
         let input = load_case(&fixtures().join(case), "namelist_refine.def", streamed);
         assert_eq!(input.streamed, streamed);
         let error = input.run(&mut engine).err().expect("refinement required");
@@ -224,7 +224,7 @@ fn check_refinement(streamed: bool) {
 #[test]
 #[ignore = "requires CUDA and exact GC refinement"]
 #[cfg(feature = "gc-refinement")]
-fn stabilized_gc_refines_s1_hops() {
+fn stabilized_gc_refines_compact_final_proposals() {
     check_refinement(false);
 }
 
@@ -240,6 +240,7 @@ fn check_refinement(streamed: bool) {
     for (case, trace, count, bytes) in [
         ("gc_811/s1", "refine", 24, 5344),
         ("gc_824/s1x6", "s1x6-refine", 7, 4864),
+        ("gc_824/ap-accept", "ap-accept", 36, 5728),
     ] {
         let input = load_case(&fixtures().join(case), "namelist_refine.def", streamed);
         assert_eq!(input.streamed, streamed);
@@ -278,6 +279,25 @@ fn check_refinement(streamed: bool) {
         let reference = expected_requests(&requests, input.sites);
         assert_eq!(diag.requests, reference);
         assert_eq!(report.refinements, count);
+        if trace == "ap-accept" {
+            // The local energy numerator cancels at masks 65 and 66.
+            // Four accepted transitions change the key, the rest are self-loops.
+            assert!(diag.requests.iter().all(|r| r.3));
+            assert_eq!(diag.requests.iter().filter(|r| r.0 != r.1).count(), 4);
+            check_moments(trace, &diag, &report.fit);
+            // At the first accepted endpoint Psi = 1 and H Psi = H² Psi = 0.
+            // Only the fitted constant term contributes to the log magnitude.
+            let mut request = vec![0.; input.output_len()];
+            request[..3].copy_from_slice(&diag.scales);
+            request[33] = f64::from_bits(reference[0].0[0]);
+            request[34] = f64::from_bits(reference[0].1[0]);
+            request[35] = reference[0].2 as f64 * 2f64.powi(-53);
+            let (log, energy) = input.refine(&report.fit, &request).unwrap().unwrap();
+            let expected = diag.scales[0] + report.fit.coeff[0].norm().ln();
+            assert!((log - expected).abs() < ABS);
+            assert!(energy.norm() < ABS);
+            continue;
+        }
         // An identical nonzero endpoint has probability one even at the
         // largest representable SplitMix uniform. An exact node rejects at zero.
         let mut request = vec![0.; input.output_len()];

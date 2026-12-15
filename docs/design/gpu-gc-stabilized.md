@@ -424,3 +424,20 @@ On an RTX 3060 with a warm kernel cache, one projected 64-sample run took
 5.22 ms compact and 15.33 ms streamed including preparation. Each made
 two uploads (520 and 608 bytes respectively), two downloads (3,776 bytes
 total each) and four synchronizations. These are single-run diagnostics.
+
+## Accepted refinements (#1098)
+
+The [four-site Laplacian case](../../tests/fixtures/gc_824/README.md#accepted-final-chain-refinements-1098)
+has a finite amplitude and a vanishing local energy numerator on two
+configurations. With gc-refinement enabled, unmodified C accepts all
+36 ambiguous proposals. Four change the state. Both CUDA evaluators
+match the C probe's current and proposed masks, uniforms and decisions
+and the full trace after resumption. Without refinement this input
+stops during final sampling.
+
+On witch with RTX 3060 and a warm kernel cache, one run took 15.2 ms
+compact and 68.7 ms streamed, excluding input preparation and diagnostic
+trace downloads. Each made two uploads (9,208 and 1,552 bytes respectively),
+39 downloads totaling 5,728 bytes and 41 synchronizations. The refined
+log magnitude and local energy return as kernel arguments. The tenferro
+fit stays fixed throughout the final chain.

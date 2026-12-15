@@ -1,5 +1,5 @@
 //! C v1.5.0 first-step stabilized GC estimator, with and without refinement.
-//! See tests/fixtures/gc_811/README.md for provenance.
+//! See tests/fixtures/gc_811/README.md and tests/fixtures/gc_824/README.md for provenance.
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
 use numerical_comparison::{assert_close, assert_numeric_text};
@@ -7,7 +7,12 @@ use std::{fs, path::Path, process::Command};
 
 fn run(case: &str, mode: &str) {
     let inputs = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/gc_811")
+        .join("../../tests/fixtures")
+        .join(if case == "ap-accept" {
+            "gc_824"
+        } else {
+            "gc_811"
+        })
         .join(case);
     let expected = inputs.join(format!("expected_{mode}"));
     let output =
@@ -95,4 +100,9 @@ fn spin_one_diagonal_matches_c() {
 #[test]
 fn spin_one_transfer_refines_or_fails_closed_as_in_c() {
     run("s1", "refine");
+}
+
+#[test]
+fn antiparallel_cancelling_local_energy_refines_or_fails_closed_as_in_c() {
+    run("ap-accept", "refine");
 }
