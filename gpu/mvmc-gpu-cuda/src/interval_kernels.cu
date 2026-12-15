@@ -344,6 +344,24 @@ __device__ inline double interval_spin_delta(const int* occ, int ns, int ng, con
   return result;
 }
 
+// Occupations already include the proposed move. All lanes contribute in
+// the same order for real and complex walkers. Only thread zero uses the sum.
+__device__ inline double interval_dh_change(const int* occ, const int* dh,
+    int n2, int n4, int ns, int nproj, const double* params, int from, int to,
+    bool paired, double* scratch) {
+  const int tid = threadIdx.x;
+  const ResidentOcc after{occ, ns};
+  const ResidentOccBeforeHop before{occ, ns, from, to, paired};
+  double part = resident_dh_delta(before, after, dh, n2, n4, ns,
+                                 nproj - 6 * n2 - 10 * n4, params, tid, blockDim.x);
+  for (int d = 16; d; d >>= 1) part += __shfl_down_sync(0xffffffff, part, d);
+  if ((tid & 31) == 0) scratch[tid >> 5] = part;
+  __syncthreads();
+  double delta = 0.0;
+  if (tid == 0) for (int i = 0; i < blockDim.x / 32; ++i) delta += scratch[i];
+  return delta;
+}
+
 // One proposal of the five-word tape (see the header): the normal Julia GPU
 // contract, or the FSZ extension (#714). Thread 0 only; reads the walker's
 // configuration and occupancy and changes nothing. `from`/`to` (and the
@@ -763,14 +781,8 @@ __device__ __forceinline__ void interval_hop_impl(
     // scratch is free here: the update reuses it only after the decision.
     double dh_delta = 0.0;
     if (resident && dh != nullptr && (!exchange || paired)) {
-      const ResidentOcc after{occ_w, nsite};
-      const ResidentOccBeforeHop before{occ_w, nsite, from, to, paired};
-      double part = resident_dh_delta(before, after, dh, n2dh, n4dh, nsite,
-                                      nproj - 6 * n2dh - 10 * n4dh, params, tid, nt);
-      for (int d = 16; d; d >>= 1) part += __shfl_down_sync(0xffffffff, part, d);
-      if ((tid & 31) == 0) scratch[tid >> 5] = part;
-      __syncthreads();
-      if (tid == 0) for (int i = 0; i < nwarp; ++i) dh_delta += scratch[i];
+      dh_delta = interval_dh_change(occ_w, dh, n2dh, n4dh, nsite, nproj,
+                                    params, from, to, paired, scratch);
     }
 
     // RBM log-ratio of the move (resident only): C UpdateRBMCnt applied to

@@ -133,12 +133,12 @@ Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
 operators whose individual pairs conserve spin, `NExUpdatePath` 0, 1 or 2 with optional local spins
 (#660, see [GPU-resident Opt](gpu-resident-opt.md)), optional DH2/DH4 factors (#665), optional real RBM factors (#667), optional real OptTrans weights (#674, fixed at their input values),
 `NSplitSize=1`. For the restricted first step see [Hubbard Lanczos](gpu-hubbard-lanczos.md). Complex normal orbitals (#678) follow C's
-complex path with Gutzwiller/Jastrow projections, complex QP weights and
+complex path with Gutzwiller/Jastrow and DH2/DH4 projections, complex QP weights and
 coefficients, local spins and exchanges; `PhysCalResult` then reports the imaginary parts
 in its `*_imag` fields (zeros for real inputs), and TwoBodyGEx is C's
 `G1[idx0] conj(G1[idx1])`. General orbitals / FSZ (#714), real or complex,
 follow C's FSZ path with Gutzwiller/Jastrow projections, any `2Sz` and
-exchanges. Real inputs also support DH2 and DH4 (#1009). Both support local spins and local spin flips
+exchanges. Both support DH2 and DH4 (#1009, #1029), local spins and local spin flips
 (`NExUpdatePath=3`, path 2 with `2Sz=-1`). Spin-flip OneBodyG, TwoBodyG and
 TwoBodyGEx pairs are measured (C `calgrn_fsz.c`). `NSRCG` is accepted and ignored, as in Julia GPU
 PhysCal (`ext/cuda_runners.jl:27`), because PhysCal never runs SR. Unsupported modes fail explicitly,

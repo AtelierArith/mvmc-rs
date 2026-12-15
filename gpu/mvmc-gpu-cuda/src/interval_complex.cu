@@ -18,7 +18,7 @@
 // invalid plane or an exchange proposal scores the candidate with full
 // complex Pfaffians, and such an accept, or an accept whose candidate plane
 // Pfaffian is zero or nonfinite, refactors the walker in this kernel.
-// DH and RBM are rejected on the host in complex mode.
+// DH counters use creal(Proj), just like the other projection terms.
 //
 // Complex FSZ walkers (#714 (c), C vmcmake_fsz.c, pfupdate_fsz.c) hold rs
 // per slot and use the FSZ proposals of resident_propose (interval_kernels.cu);
@@ -103,6 +103,7 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     rcx* fac, \
     rcx* work, \
     const int* loc, int weighted_moves, double exchange_fraction, \
+    const int* dh, int n2dh, int n4dh, \
     int fsz, \
     int spin_free, \
     double flip_fraction, \
@@ -113,7 +114,7 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     slater, weights, gutz, jast, params, tape, \
     total_hops, hop_off, n, ne, nsite, nqp, \
     ngutz, nproj, hops_done, rebuild, accepts, total_accepts, \
-    error, valid, fac, work, loc, weighted_moves, exchange_fraction, fsz, \
+    error, valid, fac, work, loc, weighted_moves, exchange_fraction, dh, n2dh, n4dh, fsz, \
     spin_free, flip_fraction, bf_data, bf_params, tape_width, projected_path
 
 template <bool WarpUpdates>
@@ -219,6 +220,14 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       }
       __syncthreads();
     }
+    // Candidate Pfaffians are complete. Reuse their scratch until the
+    // acceptance decision. Exchanges and on-site flips preserve charge.
+    const bool paired = projected_path == 6;
+    double dh_delta = 0.0;
+    if (dh && (paired || (!exchange && ri != rj))) {
+      dh_delta = interval_dh_change(occ_w, dh, n2dh, n4dh, nsite, nproj, params,
+                                    from, to, paired, reinterpret_cast<double*>(scratch));
+    }
     if (tid == 0) {
       rcx ip_new = rc(0.0, 0.0);
       for (int q = 0; q < nqp; ++q) ip_new = rc_add(ip_new, rc_mul(weights[q], pfnew[q]));
@@ -228,12 +237,12 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       // zero magnetization and changing the two endpoint charges by two.
       const int pair_site = weighted_moves == 2 && fsz && exchange && ri == rj
           ? pfrom % nsite : -1;
-      const double proj = projected_path == 6
-          ? interval_pair_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj)
+      const double proj = paired
+          ? interval_pair_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta
           : interval_spin_delta(occ_w,nsite,ngutz,jast,params,from,to,exchange,pair_site) +
           (exchange || ri == rj
               ? 0.0
-              : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj));
+              : interval_proj_delta(occ_w, nsite, ngutz, nproj, gutz, jast, params, ri, rj) + dh_delta);
       const double logratio = 2.0 * (proj + log_new - log_old);
       const double u = (double)t[mvw[2]] / 4294967296.0;
       int accept = rc_finite(ip_new) && !rc_zero(ip_new) && log(u) < logratio;

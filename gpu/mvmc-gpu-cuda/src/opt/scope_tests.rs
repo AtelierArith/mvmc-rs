@@ -414,6 +414,35 @@ fn resident_model_rejects_spin_changing_operators_before_cuda() {
     );
 }
 
+#[test]
+fn resident_scope_complex_dh_uses_real_projection_and_interleaved_parameters() {
+    for (case, counts) in [
+        ("dh2/production_cmp", (2, 0)),
+        ("dh4/production_dh4_cmp", (0, 2)),
+        ("dh4/production_dh24_cmp", (2, 2)),
+    ] {
+        let path = repo(&format!("tests/fixtures/{case}/namelist.def"));
+        for model in [
+            Model::prepare(&path, &cfg()).unwrap(),
+            Model::prepare_physcal(&path, &cfg(), None).unwrap(),
+        ] {
+            assert!(model.complex);
+            assert_eq!((model.n2, model.n4), counts);
+            let projection = model.data.projection_parameters();
+            assert_eq!(model.nproj, projection.len());
+            assert_eq!(model.data.slater_offset(), model.nproj);
+            let sampler = model.projection();
+            for (i, z) in projection.iter().enumerate() {
+                assert_eq!(
+                    [model.parameters[2 * i], model.parameters[2 * i + 1]],
+                    [z.re, z.im]
+                );
+                assert_eq!(sampler[i], z.re);
+            }
+        }
+    }
+}
+
 /// #665: DH2/DH4 follow the C counters. The model keeps the C parameter layout
 /// (Gutzwiller, Jastrow, DH2, DH4, Slater), the neighbor tables in center
 /// order, and C SetFlagShift.
@@ -831,7 +860,7 @@ fn resident_scope_accepts_complex_normal_orbitals() {
 }
 
 /// Families without complex resident kernels stay rejected before CUDA in
-/// complex mode: RBM, OptTrans, DH2/DH4 and SR-CG for Opt
+/// complex mode: RBM, OptTrans and SR-CG for Opt
 /// (PhysCal ignores NSRCG). A complex `ParaQPTrans` weight is still rejected
 /// in real mode, where C takes its real part (qp_real.c).
 #[test]
@@ -874,14 +903,6 @@ fn resident_scope_rejects_complex_mode_families_before_cuda() {
         }
         fs::remove_dir_all(input.parent().unwrap()).unwrap();
     }
-    // DH2: complex variants of fixtures the real path accepts.
-    let dh = repo("tests/fixtures/dh2/production_cmp/namelist.def");
-    let data = parse(&dh);
-    assert!(mvmc_core::get_all_complex_flag(&data).unwrap());
-    let error = Model::prepare(&dh, &cfg())
-        .map(|_| ())
-        .expect_err("complex DH2");
-    assert!(error.contains(FAMILIES), "{error}");
     // SR-CG: rejected for complex Opt, ignored by complex PhysCal.
     let cg = edited(
         "complex-cg",

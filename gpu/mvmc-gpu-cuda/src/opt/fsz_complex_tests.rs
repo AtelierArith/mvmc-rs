@@ -325,6 +325,34 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     let m = &state.model;
     let relative = complex_sr_backward_error(m, &derivatives, &energy, &update);
     assert!(relative < 1e-11, "{name}: SR backward error {relative:e}");
+    // The real part of each DH block must influence acceptance. C retains
+    // its imaginary parameters but writes zero imaginary projection derivatives.
+    let dh2 = m.ng + m.nj;
+    let dh4 = dh2 + 6 * m.n2;
+    for (label, block) in [("DH2", dh2..dh4), ("DH4", dh4..m.nproj)] {
+        if block.is_empty() {
+            continue;
+        }
+        assert!(
+            block.clone().any(|p| before[2 * p + 1] != 0.),
+            "no imaginary {label}"
+        );
+        assert!(
+            block.clone().any(|p| update[2 * p] != 0.),
+            "no {label} update"
+        );
+        assert!(
+            block.clone().all(|p| update[2 * p + 1] == 0.),
+            "imaginary {label} update"
+        );
+        let mut parameters = m.parameters.clone();
+        for p in block {
+            parameters[2 * p] = 0.;
+        }
+        let mut disabled = ComplexFszCpu::new(m, &parameters);
+        let other = replay(&mut disabled, m, &initial, &tape, walkers, steps);
+        assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
+    }
     assert!(
         (m.nproj..m.np).any(|p| update[2 * p + 1] != 0.0),
         "{name}: SR moved no imaginary orbital component"
@@ -354,6 +382,30 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
 #[ignore = "requires CUDA; complex FSZ L16 against the CPU C-order complex FSZ path"]
 fn resident_opt_fsz_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_fsz_complex_L16", 8);
+}
+
+pub(crate) fn with_complex_fsz_dh(tag: &str, fixed: bool, run: impl FnOnce(&Path)) {
+    super::fsz_tests::with_fsz_dh_input(tag, fixed, true, run);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex FSZ DH2 and DH4 with fixed and free spin"]
+fn resident_opt_fsz_complex_dh_matches_cpu_c_order() {
+    for fixed in [false, true] {
+        with_complex_fsz_dh("opt-complex-fsz-dh", fixed, |path| {
+            let model = Model::prepare(path, &stage_config(1)).unwrap();
+            assert_eq!((model.n2, model.n4, model.spin_free), (2, 1, !fixed));
+            assert!(model.shift_dh2 && model.shift_dh4);
+            assert_opt_stages_input("hubbard_fsz_complex_dh_L16", 8, path);
+            if !fixed {
+                // SpinJastrow shifts both DH offsets but does not enter the
+                // charge Jastrow gauge or the DH bin means.
+                super::scope_tests::with_spinjastrow(path, |spin| {
+                    assert_opt_stages_input("hubbard_fsz_complex_spin_dh_L16", 8, spin);
+                });
+            }
+        });
+    }
 }
 
 #[test]
@@ -436,12 +488,7 @@ fn resident_opt_fsz_complex_invalid_plane_fallbacks_match_cpu() {
 #[test]
 #[ignore = "requires CUDA; 20-step complex FSZ repeatability, transfers and timing"]
 fn resident_opt_fsz_complex_repeats_twenty_steps() {
-    let kondo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def");
-    let hubbard = ["hubbard_fsz_complex_L16", "hubbard_fsz_complex_L128"];
-    for (name, path) in
-        std::iter::once(("KondoChain_fsz", kondo)).chain(hubbard.map(|name| (name, input(name))))
-    {
+    let repeat = |name: &str, path: &Path| {
         let config = OptConfig {
             nsteps: 20,
             walkers: Some(64),
@@ -452,10 +499,10 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
             ..Default::default()
         };
         let start = std::time::Instant::now();
-        let first = run_gpu_para_opt_from_namelist(&path, config.clone()).unwrap();
+        let first = run_gpu_para_opt_from_namelist(path, config.clone()).unwrap();
         let first_seconds = start.elapsed().as_secs_f64();
         run_gpu_para_opt_from_namelist(
-            &path,
+            path,
             OptConfig {
                 nsteps: 1,
                 walkers: Some(8),
@@ -467,7 +514,7 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
         )
         .unwrap();
         let start = std::time::Instant::now();
-        let second = run_gpu_para_opt_from_namelist(&path, config.clone()).unwrap();
+        let second = run_gpu_para_opt_from_namelist(path, config.clone()).unwrap();
         let second_seconds = start.elapsed().as_secs_f64();
         close("energies", &first.energies, &second.energies, 1e-12, 1e-12);
         close(
@@ -486,7 +533,7 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
         );
         assert!(first.parameters_imag.iter().any(|&x| x != 0.0));
         let (traffic, run_seconds) = with_runtime(0, |backend| {
-            let model = Model::prepare(&path, &config)?;
+            let model = Model::prepare(path, &config)?;
             let mut state = State::prepare(backend, model, &config)?;
             state.initialize(backend)?;
             let before = raw_exec_counters();
@@ -519,6 +566,15 @@ fn resident_opt_fsz_complex_repeats_twenty_steps() {
              run={run_seconds:.3}s traffic={traffic:?} energies[0,19]=({:.6},{:.6})",
             first.energies[0], first.energies[19]
         );
+    };
+    let kondo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/native13_initialization/inputs/KondoChain_fsz/namelist.def");
+    repeat("KondoChain_fsz", &kondo);
+    with_complex_fsz_dh("repeat-complex-fsz-dh", false, |path| {
+        repeat("hubbard_fsz_complex_dh_L16", path);
+    });
+    for name in ["hubbard_fsz_complex_L16", "hubbard_fsz_complex_L128"] {
+        repeat(name, &input(name));
     }
 }
 

@@ -256,12 +256,12 @@ need `2Sz=0` and conserved spin in each operator pair. SR is direct (`NSRCG=0`) 
 gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), real RBM factors (#667) and real OptTrans weights (#674) are
 supported with real normal orbitals. Complex normal orbitals (#678) are
-supported with Gutzwiller/Jastrow factors, complex QP weights and
+supported with Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and
 coefficients, local spins, exchanges and direct SR. Real general orbitals / FSZ (#714) are
 supported with Gutzwiller/Jastrow factors, any `2Sz`, local spins, exchanges,
 local spin flips (`NExUpdatePath=3`, path 2 with `2Sz=-1`), spin-flip
 operators and direct SR. Complex FSZ (#714) is supported with
-Gutzwiller/Jastrow factors, complex QP weights and coefficients, exchanges,
+Gutzwiller/Jastrow and DH2/DH4 factors, complex QP weights and coefficients, exchanges,
 local spin flips and direct SR. Grouped execution returns errors.
 
 ### General orbitals / FSZ (#714)
@@ -345,7 +345,7 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   Real and complex walkers use the same local mask, including KondoGC
   and weighted local and pair flips (#1027).
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none), complex DH2/DH4, ordinary OptTrans and Opt with `NSRCG≠0`.
+  none), ordinary OptTrans and Opt with `NSRCG≠0`.
   Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
@@ -400,7 +400,7 @@ path (`AllComplexFlag≠0`):
   `shiftGJ` on the real parts, then the Slater block scaled by
   `D_AmpMax / max|z|` (`cabs`).
 - **Not supported in complex mode** (rejected before allocation): RBM,
-  OptTrans, DH2/DH4 and SR-CG for Opt. PhysCal ignores `NSRCG`.
+  ordinary OptTrans and SR-CG for Opt. PhysCal ignores `NSRCG`.
   A complex `ParaQPTrans` weight in real mode stays rejected; C's real path
   and Julia GPU take its real part.
 
@@ -416,7 +416,7 @@ tape contract; the physics follows C `projection.c` and `parameter.c`:
 - The neighbor tables (DH2 `[n2][Nsite][2]`, then DH4 `[n4][Nsite][4]`) are
   uploaded once at setup (`src/resident_dh.cuh`). A center contributes only as
   a holon or doublon, to counter `offset + x + (c/2 + 2*xm)*N` (C `MakeProjCnt`).
-- Real FSZ (#1009) uses the same tables and counters. To reconstruct the
+- Real and complex FSZ (#1009, #1029) uses the same tables and counters. To reconstruct the
   pre-hop occupation, the sampler restores the source spin and clears the
   destination spin independently. An on-site spin flip preserves charge.
   The tenferro stream retains the tables and runs the existing counter
@@ -428,9 +428,15 @@ tape contract; the physics follows C `projection.c` and `parameter.c`:
   added to the Gutzwiller/Jastrow delta. An exchange changes no DH counter.
   `opt_delta` adds the same change for one- and two-move operators, so the
   Hamiltonian, Green functions and the full-Pfaffian fallback include it.
-- `opt_gauge` applies C `SyncModifiedParameter`: `shiftDH2`/`shiftDH4` per
+- `opt_gauge` and `opt_gauge_c` apply C `SyncModifiedParameter`: `shiftDH2`/`shiftDH4` per
   d/h generator, the summed shift added to the Gutzwiller factors, then
   `shiftGJ`, with the flags of C `SetFlagShift`.
+- Complex models (#1029) read the real component of each DH parameter as in
+  C `LogProjRatio`. The shared gauge routine shifts only those components
+  and leaves the imaginary parts intact. The DH block follows charge and
+  spin Jastrow. Only charge Jastrow participates in the GJ shift.
+  The same occupation counters apply to spin-changing FSZ moves and to
+  projected pair hops, which restore both spins when computing the old counts.
 
 See `gpu/mvmc-gpu-cuda/tests/fixtures/dh/README.md` for inputs, bounds and timings.
 

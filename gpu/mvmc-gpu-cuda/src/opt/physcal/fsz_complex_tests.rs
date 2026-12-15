@@ -209,3 +209,13 @@ fn spinjastrow_matches_cpu_with_supplied_tape() {
         assert_physcal_input(name, path);
     });
 }
+
+#[test]
+#[ignore = "requires CUDA for complex FSZ DH2 and DH4 PhysCal rows"]
+fn resident_physcal_fsz_complex_dh_matches_cpu_c_order() {
+    crate::opt::fsz_complex_tests::with_complex_fsz_dh("physcal-fsz-complex-dh", false, |path| {
+        let model = Model::prepare_physcal(path, &OptConfig::default(), None).unwrap();
+        assert_eq!((model.n2, model.n4, model.spin_free), (2, 1, true));
+        assert_physcal_input("fsz-complex-dh", path);
+    });
+}

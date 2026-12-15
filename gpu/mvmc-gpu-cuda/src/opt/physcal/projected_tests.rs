@@ -859,3 +859,50 @@ fn resident_projected_fsz_full_filling() {
     );
     fs::remove_dir_all(input.parent().unwrap()).unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA for a complex projected pair hop with DH2"]
+fn resident_projected_complex_dh_pair_hop_counts_both_spins() {
+    let path = edited_from(
+        &root().join("pair/namelist.def"),
+        "complex-dh-pair",
+        &[
+            ("modpara.def", "NLanczosMode   2", "NLanczosMode   0"),
+            ("namelist.def", "orbitalidx.def", "orbitalidx_paircomplex.def"),
+            ("namelist.def", "", "\nDH2 dh2.def\n"),
+            ("dh2.def", "", "===\nNDoublonHolon2siteIdx 1\nComplexType 1\n===\n===\n0 3 1 0\n1 0 2 0\n2 1 3 0\n3 2 0 0\n0 1\n1 1\n2 1\n3 1\n4 1\n5 1\n"),
+        ],
+    );
+    let parameters = fs::read_to_string(path.with_file_name("initial_paircomplex.def")).unwrap();
+    let mut words: Vec<_> = parameters.split_whitespace().collect();
+    words.splice(
+        6..6,
+        "0 0 0  0 0 0  -0.5 0.25 0  0 0 0  0 0 0  0 0 0".split_whitespace(),
+    );
+    fs::write(path.with_file_name("initial.def"), words.join(" ") + "\n").unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (mut state, _) = initialize(&mut backend, &path, 8, 1);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert_eq!((state.model.projected_path, state.model.n2), (6, 1));
+    state.resident.sampler.total_hops = 1;
+
+    // Moving the pair at site 1 to 0 turns alternating doublons and holons
+    // into adjacent pairs. Both holons now have exactly one doublon neighbor.
+    // The DH2 log change is 2*(-0.5). The bare two-by-two determinant ratio
+    // squared is |0.8+0.125i-0.04|² / |1-0.04|², giving P ≈ 0.087 after DH.
+    let initial = [1, 3, 3, 1];
+    for (word, expected) in [(1 << 29, initial), (1 << 28, [0, 3, 3, 0])] {
+        upload_saved_samples(&mut backend, &state, &initial.repeat(8));
+        let mut packet = [0u32; 20];
+        packet[1] = 1;
+        packet[3] = word;
+        state
+            .resident
+            .advance_with_tape(&mut backend, &packet.repeat(8))
+            .unwrap();
+        assert_eq!(
+            state.resident.snapshot(&mut backend).unwrap().ele,
+            expected.repeat(8)
+        );
+    }
+}

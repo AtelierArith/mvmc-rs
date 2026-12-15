@@ -314,9 +314,8 @@ and stops before solving for alpha.
 Real and complex FSZ inputs use mode 1, path 0 and at most one spin quadrature
 point. They allow Transfer (including local and intersite spin flips),
 CoulombIntra, CoulombInter and Hund. The shared C 1.5.0 checks exclude
-a positive guide epsilon, Twist, reweighting and OptTrans. Real FSZ
-supports Gutzwiller, Jastrow, DH2 and DH4 projections. Complex FSZ supports
-Gutzwiller and Jastrow. The one-hop and
+a positive guide epsilon, Twist, reweighting and OptTrans. Both scalar types
+support Gutzwiller, Jastrow, DH2 and DH4 projections (#1029). The one-hop and
 two-hop terms include the DH change of the final occupation. The
 candidate rebuild check still uses the bare Pfaffian ratio.
 
@@ -385,8 +384,8 @@ The existing CPU routine applies alpha and the CLI writes both components.
 The indexed reduction visits only requested pairs and preserves walker
 order, including across window boundaries.
 
-Complex inputs support Gutzwiller and Jastrow factors. DH2, DH4, OptTrans,
-local spins, positive guide epsilon and sampler repair remain excluded.
+Complex inputs support Gutzwiller, Jastrow, DH2 and DH4 factors and local
+spins. Ordinary OptTrans, positive guide epsilon and sampler repair remain excluded.
 For paths 4–6 the device checks the intermediate sector before including
 a return hop in H² or H G.
 

@@ -25,6 +25,42 @@ pub(crate) fn input(name: &str) -> std::path::PathBuf {
         .join("namelist.def")
 }
 
+/// Add the L16 distance-one and distance-two DH2 maps and the four-neighbor
+/// DH4 map to a temporary input. C uses only the real parts for projection
+/// ratios and gauge shifts. Keep distinct imaginary parts to catch accidental
+/// use of the interleaved table or a shift of both components.
+pub(crate) fn add_complex_dh(path: &Path) {
+    use std::fs;
+    let source = super::dh_tests::input("hubbard_dh_L16");
+    let mut namelist = fs::read_to_string(path).unwrap();
+    namelist.push_str("\nDH2 dh2.def\nDH4 dh4.def\nInDH2 indh2.def\nInDH4 indh4.def\n");
+    fs::write(path, namelist).unwrap();
+    for file in ["dh2.def", "dh4.def"] {
+        let map = fs::read_to_string(source.with_file_name(file)).unwrap();
+        let map = map.replace("ComplexType          0", "ComplexType          1");
+        fs::write(path.with_file_name(file), map).unwrap();
+        let params = format!("in{file}");
+        let values = fs::read_to_string(source.with_file_name(&params)).unwrap();
+        let mut output = String::new();
+        for (i, line) in values.lines().enumerate() {
+            if i < 5 {
+                output.push_str(line);
+            } else {
+                let (real, _) = line.rsplit_once(' ').unwrap();
+                output.push_str(&format!("{real} {}", (i - 4) as f64 / 64.0));
+            }
+            output.push('\n');
+        }
+        fs::write(path.with_file_name(params), output).unwrap();
+    }
+}
+
+pub(crate) fn dh_input(tag: &str) -> std::path::PathBuf {
+    let path = super::scope_tests::edited_from(&input("hubbard_complex_L16"), tag, &[]);
+    add_complex_dh(&path);
+    path
+}
+
 /// Interleaved device values as complex numbers.
 pub(crate) fn complex(values: &[f64]) -> Vec<Complex64> {
     values
@@ -703,6 +739,33 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
     let m = &state.model;
     let relative = complex_sr_backward_error(m, &derivatives, &energy, &update);
     assert!(relative < 1e-11, "{name}: SR backward error {relative:e}");
+    // A correct final recount alone cannot prove that the sampler used each
+    // DH ratio. Replay with one block removed at a time on the very same tape.
+    let start2 = m.ng + m.nj;
+    let start4 = start2 + 6 * m.n2;
+    for (label, block) in [("DH2", start2..start4), ("DH4", start4..m.nproj)] {
+        if block.is_empty() {
+            continue;
+        }
+        assert!(
+            block.clone().any(|p| update[2 * p] != 0.),
+            "no {label} update"
+        );
+        assert!(block.clone().all(|p| update[2 * p + 1] == 0.));
+        let mut params = m.parameters.clone();
+        params[2 * block.start..2 * block.end].fill(0.);
+        let mut disabled = Cpu::new(m, &params);
+        let other = replay(
+            &mut disabled,
+            &mut plain,
+            m,
+            &initial,
+            &tape,
+            walkers,
+            steps,
+        );
+        assert_ne!(other.cfg, host.cfg, "{label} did not affect the trajectory");
+    }
     assert!(
         (m.nproj..m.np).any(|p| update[2 * p + 1] != 0.0),
         "{name}: SR moved no imaginary Slater component"
@@ -733,6 +796,19 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
 #[ignore = "requires CUDA; complex L16 doped chain with exchanges against the CPU C-order path"]
 fn resident_opt_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_complex_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex DH2 and DH4 against the CPU C-order path"]
+fn resident_opt_complex_dh_matches_cpu_c_order() {
+    let path = dh_input("complex-dh-opt");
+    let m = Model::prepare(&path, &stage_config(1)).unwrap();
+    assert_eq!((m.n2, m.n4), (2, 1));
+    assert!(m.shift_dh2 && m.shift_dh4);
+    assert!((m.ng + m.nj..m.nproj).all(|p| m.parameters[2 * p + 1] != 0.));
+    assert_opt_stages_input("complex-dh-L16", &path, 8);
+    check_invalid_planes("complex-dh-L16", &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -802,10 +878,14 @@ fn resident_opt_complex_partial_warp_groups_match_cpu() {
 #[ignore = "requires CUDA; complex invalid-plane fallbacks against the CPU C-order path"]
 fn resident_opt_complex_invalid_plane_fallbacks_match_cpu() {
     let name = "hubbard_complex_L16";
-    let probe = Model::prepare(&input(name), &stage_config(1)).unwrap();
+    check_invalid_planes(name, &input(name));
+}
+
+fn check_invalid_planes(name: &str, path: &Path) {
+    let probe = Model::prepare(path, &stage_config(1)).unwrap();
     let steps = 4 * probe.ns;
     let config = stage_config(steps);
-    let model = Model::prepare(&input(name), &config).unwrap();
+    let model = Model::prepare(path, &config).unwrap();
     let walkers = 8;
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let backend: &mut CudaEngine = &mut backend;
@@ -857,7 +937,12 @@ fn resident_opt_complex_invalid_plane_fallbacks_match_cpu() {
 #[test]
 #[ignore = "requires CUDA; 20-step complex repeatability, transfers and timing"]
 fn resident_opt_complex_repeats_twenty_steps() {
-    for (name, walkers) in [("hubbard_complex_L16", 64), ("hubbard_complex_L128", 64)] {
+    let dh = dh_input("complex-dh-repeat");
+    let hubbard = ["hubbard_complex_L16", "hubbard_complex_L128"];
+    for (name, path) in std::iter::once(("complex-dh-L16", dh.clone()))
+        .chain(hubbard.map(|name| (name, input(name))))
+    {
+        let walkers = 64;
         let config = OptConfig {
             nsteps: 20,
             walkers: Some(walkers),
@@ -868,10 +953,10 @@ fn resident_opt_complex_repeats_twenty_steps() {
             ..Default::default()
         };
         let start = std::time::Instant::now();
-        let first = run_gpu_para_opt_from_namelist(input(name), config.clone()).unwrap();
+        let first = run_gpu_para_opt_from_namelist(&path, config.clone()).unwrap();
         let first_seconds = start.elapsed().as_secs_f64();
         run_gpu_para_opt_from_namelist(
-            input(name),
+            &path,
             OptConfig {
                 nsteps: 1,
                 walkers: Some(8),
@@ -883,7 +968,7 @@ fn resident_opt_complex_repeats_twenty_steps() {
         )
         .unwrap();
         let start = std::time::Instant::now();
-        let second = run_gpu_para_opt_from_namelist(input(name), config.clone()).unwrap();
+        let second = run_gpu_para_opt_from_namelist(&path, config.clone()).unwrap();
         let second_seconds = start.elapsed().as_secs_f64();
         // Same implementation, inputs and seed: bitwise repeatability is the
         // contract, so the bounds are only formatting slack.
@@ -904,7 +989,7 @@ fn resident_opt_complex_repeats_twenty_steps() {
         );
         assert!(first.parameters_imag.iter().any(|&x| x != 0.0));
         let (traffic, run_seconds) = with_runtime(0, |backend| {
-            let model = Model::prepare(&input(name), &config)?;
+            let model = Model::prepare(&path, &config)?;
             let mut state = State::prepare(backend, model, &config)?;
             state.initialize(backend)?;
             let before = raw_exec_counters();
@@ -938,6 +1023,7 @@ fn resident_opt_complex_repeats_twenty_steps() {
             first.energies[0], first.energies[19]
         );
     }
+    std::fs::remove_dir_all(dh.parent().unwrap()).unwrap();
 }
 
 #[test]

@@ -845,3 +845,13 @@ fn resident_backflow_opttrans_measures_saved_c_samples() {
     })
     .unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA for complex DH2 and DH4 PhysCal rows"]
+fn resident_physcal_complex_dh_matches_cpu_c_order() {
+    let path = crate::opt::complex_tests::dh_input("physcal-normal-complex-dh");
+    let model = Model::prepare_physcal(&path, &OptConfig::default(), None).unwrap();
+    assert_eq!((model.n2, model.n4), (2, 1));
+    assert_physcal_input("normal-complex-dh", &path);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
