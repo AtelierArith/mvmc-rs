@@ -38,6 +38,8 @@ macro_rules! gc_source {
             "\n",
             include_str!("../stabilized_ess.cuh"),
             "\n",
+            include_str!("../stabilized_pfaffian.cuh"),
+            "\n",
             include_str!("lanczos.cu")
         )
     };
@@ -55,7 +57,7 @@ const KERNELS: &[&str] = &[
 const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 11;
 
-/// Input for 1-512 site stabilized GC bins, general or antiparallel.
+/// Input for 1-16383 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     streamed: bool,
@@ -156,7 +158,7 @@ impl GcLanczos {
             || data.independent_lanczos()
         {
             return Err(
-                "resident stabilized GC requires a first-step PhysCal input with 1-512 sites"
+                "resident stabilized GC requires a first-step PhysCal input with 1-16383 sites"
                     .into(),
             );
         }
@@ -359,17 +361,11 @@ impl GcLanczos {
         // A GC chain can reach full occupation, independent of the initial
         // sector. Reuse one device matrix after the sample series for
         // endpoints beyond the static shared-memory limit.
-        let (source, scratch) = match self.sites {
-            1..=16 => (gc_source!(16, 16), 0),
-            17..=24 => (gc_source!(24, 24), 0),
-            25..=32 => (gc_source!(32, 24), 2 * (2 * self.sites).pow(2)),
-            33..=64 => (gc_source!(64, 24), 2 * (2 * self.sites).pow(2)),
-            65..=128 => (gc_source!(128, 24), 2 * (2 * self.sites).pow(2)),
-            129..=256 => (gc_source!(256, 20), 2 * (2 * self.sites).pow(2)),
-            // With 1024 occupied orbitals, the two shared vectors require
-            // 32 KiB. Keep only a 24-by-24 matrix beside them and spill
-            // larger matrices to the per-chain workspace.
-            _ => (gc_source!(512, 12), 2 * (2 * self.sites).pow(2)),
+        let (source, shared_sites) = crate::stabilized::stabilized_kernel!(self.sites, gc_source);
+        let scratch = if self.sites > shared_sites {
+            2 * (2 * self.sites).pow(2)
+        } else {
+            0
         };
         // Even a dilute chain proposes dense sectors in uniform moves.
         // Use multiple warps for their trailing Pfaffian updates.
@@ -384,7 +380,8 @@ impl GcLanczos {
         let total = self.samples * self.chains;
         let trace_len = 2 * total * (self.words() + 2);
         let grid = (self.chains as u32, 1, 1);
-        let series_stride = self.samples + scratch;
+        let series_stride = i32::try_from(self.samples + scratch)
+            .map_err(|_| "GC sample and Pfaffian workspace stride exceeds i32")?;
         // The pilot needs words + 2 slots. A suspended final chain
         // repurposes the same tail for CHECKPOINT + 2*(words - 1).
         let output_stride = output_len + CHECKPOINT + extra;
@@ -394,7 +391,7 @@ impl GcLanczos {
             self.chains * output_stride
         };
         let allocation = self.chains * output_stride + usize::from(self.chains > 1) * output_len;
-        let strides = [Arg::I(series_stride as i32), Arg::I(output_stride as i32)];
+        let strides = [Arg::I(series_stride), Arg::I(output_stride as i32)];
         let schedule = [
             Arg::I(self.sites as i32),
             Arg::I(self.samples as i32),
@@ -405,11 +402,11 @@ impl GcLanczos {
         ];
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
-                let module = crate::load_module(exec, source, KERNELS)?;
+                let module = crate::load_module(exec, &source, KERNELS)?;
                 let model = upload(exec, &self.model)?;
                 let table = exec.alloc_f64(9 * if self.streamed { total } else { states })?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
-                let series = exec.alloc_f64(self.chains * series_stride)?;
+                let series = exec.alloc_f64(self.chains * series_stride as usize)?;
                 let output = exec.alloc_f64(allocation)?;
                 let debug = trace
                     .is_some()
@@ -515,7 +512,7 @@ impl GcLanczos {
         let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
-            let module = crate::load_module(exec, source, KERNELS)?;
+            let module = crate::load_module(exec, &source, KERNELS)?;
             let coeff = upload(exec, &fit.coeff)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             if !self.streamed {

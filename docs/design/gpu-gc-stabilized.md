@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 1–512 sites
+covers the broader stabilized estimator. This driver handles [one or more sites](gpu-resident-physcal.md#wider-stabilized-lattices-1101)
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires
 positive NDataQtySmp and positive NSplitSize. The [base seed](gpu-resident-physcal.md#stabilized-seeds-1081)
@@ -39,7 +39,7 @@ For L ≤ 10 the compact table has 4^L slots. General pairing uses the even-pari
 antiparallel pairing visits binomial(2L, L) balanced states before
 projection. The host uses the CPU GC Hamiltonian visitor and symmetry
 checks to construct ordered sparse rows for these keys. The enumerated
-representation grows exponentially, so 11–512 sites use the streamed
+representation grows exponentially, so 11 or more sites use the streamed
 evaluator described below. Both paths keep the original occupation mask
 in traces and refinement requests.
 
@@ -211,7 +211,7 @@ cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc
 cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
 ```
 
-## Streamed powers on 11–512 sites (#989, #1057)
+## Streamed powers on 11 or more sites (#989, #1057)
 
 One CUDA block follows the chain through the ordered Hamiltonian rows needed for
 Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
@@ -307,7 +307,7 @@ four synchronizations.
 
 ## Multiword GC occupations (#1065)
 
-For 33–512 sites the two spin populations share a contiguous array of
+Above 32 sites the two spin populations share a contiguous array of
 W = ceil(2L/64) words. Both stabilized drivers use the same CUDA bit
 operations for Pauli exclusions and fermion signs. The GC sampler retains
 the conditional draws for projected spin exchange and parity completion.

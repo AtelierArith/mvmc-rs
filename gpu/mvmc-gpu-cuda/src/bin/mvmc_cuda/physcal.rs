@@ -29,8 +29,9 @@ and HEAD_ls2_{moment,out}_NNN.dat.
 Real general orbitals support mode 1 on path 0 with diagonal and Transfer terms.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
-NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-512 site bins
-or grand-canonical bins with 1-512 sites, which also write HEAD_gc_pl_number_NNN.dat.
+NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced bins (2+ sites)
+or grand-canonical bins (1+ sites), which also write HEAD_gc_pl_number_NNN.dat.
+Indexing permits at most 16383 sites. Plane count and available memory can limit this further.
 For stabilized Lanczos in either ensemble, --chains N runs N independent chains per stage
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.

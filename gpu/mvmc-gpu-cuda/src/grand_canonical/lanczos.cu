@@ -147,7 +147,7 @@ __device__ __noinline__ void gc_base_value(const double* model, int nq, int ns, 
   const int tid = threadIdx.x, width = 2*ns;
   int sites[gc_side], n = 0;
   for (int i = 0; i < width; ++i) if (key.occupied(i)) sites[n++] = i;
-  __shared__ rcx local[gc_shared*gc_shared], tau[gc_side], u[gc_side];
+  __shared__ rcx local[gc_shared*gc_shared];
   rcx* A = n > gc_shared ? scratch : local;
   GcKrylovSum total;
   if (!forbidden) {
@@ -159,7 +159,7 @@ __device__ __noinline__ void gc_base_value(const double* model, int nq, int ns, 
       }
       __syncthreads();
       double scale;
-      rcx pf = rc_block_pfaffian_unblocked(A,n,tau,u,&scale);
+      rcx pf = stabilized_pfaffian<gc_side>(A, n, &scale);
       if (!tid) total.add({pf, rc_zero(pf) ? log(0.) : scale}, log(0.), plane[width*width], 0.);
     }
   }

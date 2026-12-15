@@ -410,8 +410,8 @@ fn stabilized_opttrans_checks_all_planes_before_allocation() {
 #[test]
 fn stabilized_rejects_oversized_lattices_before_setup() {
     let mut data = load(&cases()[0]);
-    data.modpara.nsite = 513;
-    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..512 sites")));
+    data.modpara.nsite = super::stabilized::MAX_SITES + 1;
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..16383 sites")));
 }
 
 fn mobile16() -> std::path::PathBuf {
