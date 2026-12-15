@@ -222,6 +222,10 @@ To apply it:
    (`docs/manual/11-compatibility.md` and `ja/`).
 3. Report the defect in English on the Julia-mVMC tracker (tmisawa/Julia-mVMC),
    and cross-link it from the mvmc-rs issue.
+   As of 2026-12-15, include a tested, self-contained minimal working example
+   in each report. Give the C revision, build and runtime requirements, a
+   command that generates all inputs and runs the example, and the expected
+   and observed results. Include a control case when practical.
 4. If it is not obvious that the behaviour is a bug, ask the owner first.
 
 Recorded instances:
@@ -229,13 +233,14 @@ Recorded instances:
 | C defect | mvmc-rs | Upstream report | Rust behaviour |
 |---|---|---|---|
 | C 1.5.0 `calHCACA1` uses pre-move RBM counters in the moved Hamiltonian (`lslocgrn.c:736`) | #1039 | [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132) | Use the moved fields, consistent with `calHCA1` and full endpoint sums. |
+| C 1.5.0 `RBMDiff` uses an unset index when the charge hidden bias is omitted (`rbm.c:343–377`) | #1045 | [Julia-mVMC#134](https://github.com/tmisawa/Julia-mVMC/issues/134) | CPU and GPU accumulate only defined terms. |
 | Full `SKTRF` INFO flags an even-index tridiagonal separator although the skew matrix is invertible; `matrix.c:264-265` treats it as a failed plane | #731 (default faer size dispatch) | [Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98) | C 1.5.0 fixed this. #809 checks paired pivots in real and complex normal and FSZ paths, including batched real calculations. Singular inputs still fail. |
 | Real-mode `calculateOptTransDiff` writes through a complex pointer, dropping derivative 1 (`vmccal.c`) | #370 | Julia-mVMC#55 | correct real-mode slots |
 | `-b` varbin writes only half of the complex parameters | (2026-10-06) | — | all parameters, with the C header shape |
 | Real-mode samplers and Hamiltonian omit the RBM factor; `RBMDiff` reads an unfilled `RBMCnt` (`vmcmake_real.c`, `calham_real.c`, `vmccal.c:120,214`) | #669, PR #671 | Julia-mVMC#59 | RBM factor in sampling and every Green kernel, following the complex path |
 | `GetInfoOptTrans` writes `OptFlag[NProj + NOrbitalIdx + i]`: undoubled index, no RBM offset (`readdef.c:1327-1328, 2814`), so OptTrans weights are never optimized | #676 (replaces the #100 emulation) | Julia-mVMC#94 | OptTrans real components optimized; no stray flags |
 | ComplexUHF 1.3.0 ignores `ReadDefFileError` on short definition files (fixed upstream in 1.4.0 #81, which Rust follows; no longer a deviation under 1.4.0) | #680 | — | error before running |
-| `getUpdateType` returns `NONE` for `NExUpdatePath` outside the defined paths, so the sampler never moves (`vmcmake.c:797-826`; 1.4.0 defines 4-6, other values still no-op) | #681 | — | values other than 0-6 rejected before any output. CPU paths 4-6 use C 1.5.0 sector projection for ordinary and first-step Lanczos measurements (#809) |
+| `getUpdateType` returns `NONE` for `NExUpdatePath` outside the defined paths, so the sampler never moves (C 1.5.0 `vmcmake.c:908–944`) | #681 | [Julia-mVMC#133](https://github.com/tmisawa/Julia-mVMC/issues/133) | values other than 0-6 rejected before any output. CPU paths 4-6 use C 1.5.0 sector projection for ordinary and first-step Lanczos measurements (#809) |
 
 Other C defects reported upstream are Julia-mVMC#56 (NSRCG≥2 with NStore=0
 undefined behaviour), #57 (Ne=0 admitted), and #58–#63.
