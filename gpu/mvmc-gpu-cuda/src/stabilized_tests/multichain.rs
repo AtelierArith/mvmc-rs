@@ -12,7 +12,11 @@ fn input(name: &str) -> mvmc_core::ExpertModeData {
     }
     let dir = std::env::temp_dir().join(format!("cuda-mpi-{name}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let case = if name == "spin1" { "spin" } else { "real" };
+    let case = if name.starts_with("spin") {
+        "spin"
+    } else {
+        "real"
+    };
     for entry in fs::read_dir(fixtures.join("lanczos2_809").join(case)).unwrap() {
         let from = entry.unwrap();
         if from.path().is_file() {
@@ -31,7 +35,11 @@ fn input(name: &str) -> mvmc_core::ExpertModeData {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let step = if name.starts_with("real2") { 2 } else { 1 };
+    let step = if name.starts_with("real2") || name == "spin2" {
+        2
+    } else {
+        1
+    };
     text.push_str(&format!("\nNLanczosStep {step}\nNLanczosEstimatorMode 1\nNVMCWarmUp 1\nNVMCSample 32\nNVMCInterval 1\n"));
     if name == "real2qp" {
         text = text.replace("NSPGaussLeg    1", "NSPGaussLeg 2");
@@ -41,6 +49,19 @@ fn input(name: &str) -> mvmc_core::ExpertModeData {
     }
     fs::write(params, text).unwrap();
     let list = dir.join("namelist.def");
+    if case == "spin" {
+        fs::copy(
+            fixtures.join("stabilized_809/multichain/updateweight.def"),
+            dir.join("updateweight.def"),
+        )
+        .unwrap();
+        let original = fs::read_to_string(&list).unwrap();
+        fs::write(
+            &list,
+            format!("{original}\nInUpdateWeight updateweight.def\n"),
+        )
+        .unwrap();
+    }
     if name == "LsTrans" {
         fs::copy(
             fixtures.join("stabilized_809/interall.def"),
@@ -83,6 +104,26 @@ fn stabilized_chain_count_rejects_zero_and_overflow() {
 }
 
 #[test]
+fn stabilized_exchange_weights_require_pure_spin_and_exclude_flips() {
+    let mut spin = input("spin1");
+    assert_eq!(spin.update_weights, Some([1., 0., 0.]));
+    CanonicalLanczos::prepare(spin.clone()).unwrap();
+    for (weights, reason) in [
+        ([0., 1., 0.], "LocalSpinFlip"),
+        ([0., 0., 1.], "PairSpinFlip"),
+        ([0., 0., 0.], "normalized"),
+    ] {
+        spin.update_weights = Some(weights);
+        let err = CanonicalLanczos::prepare(spin.clone()).err().unwrap();
+        assert!(err.contains(reason), "{err}");
+    }
+    let mut mobile = input("real2");
+    mobile.update_weights = Some([1., 0., 0.]);
+    let err = CanonicalLanczos::prepare(mobile).err().unwrap();
+    assert!(err.contains("NExUpdatePath=2"), "{err}");
+}
+
+#[test]
 fn stabilized_grouped_rejects_invalid_controls() {
     let data = input("real2qp");
     for (split, cg, seed, field) in [
@@ -110,6 +151,7 @@ fn stabilized_multichain_matches_c_mpi() {
         ("real2", 2),
         ("real2qp", 2),
         ("spin1", 2),
+        ("spin2", 2),
         ("LsTrans", 2),
         ("real2x3", 3),
         ("mobile65", 2),

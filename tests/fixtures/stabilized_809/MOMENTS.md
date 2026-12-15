@@ -209,8 +209,8 @@ operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,57
 Pure spin systems use one mask per configuration (up to 12,870 masks).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
 electrons or pure local spins and positive NDataQtySmp are required. Mixed
-local spins, PairHop, backflow, RBM and weighted proposals are
-excluded. Signed OptTrans sectors are supported (#1041). The pure-spin
+local spins, PairHop, backflow, RBM and spin-flip proposals are
+excluded. Pure-spin inputs can declare [exchange-only update weights](multichain/README.md) (#1083). Signed OptTrans sectors are supported (#1041). The pure-spin
 second step requires exactly one full projection plane. The compact table reuses the core diagonal and projection counters at setup.
 The GPU constructs the Pfaffians and powers, samples both chains and returns
 block sums to the same tenferro fit used on CPU.
@@ -925,4 +925,33 @@ Run in `gpu/mvmc-gpu-cuda` with and without `--features gc-refinement`.
 cargo nextest run --locked --run-ignored all --test-threads 1 \
   --success-output immediate \
   -E 'test(stabilized_multichain_matches_c_mpi) | test(stabilized_gc_multichain) | test(stabilized_cli_) | test(stabilized_gc_cli_)'
+```
+
+## Exchange-only update weights (#1083)
+
+The [two-chain spin cases](multichain/README.md) declare `Exchange 7`.
+The shared validator enforces path 2 and rules out local and pair flips
+for normal orbitals. The dedicated stabilized sampler uses no extra
+selector draw. Both implementations agree on all 128 saved triples per
+order (occupation, SplitMix64 state and draw count), including rejected
+steps in the cumulative counts.
+
+Single test-profile runs on witch (RTX 3060) used an open engine with
+prepared inputs and previously loaded modules. Times include the
+tenferro fit and exclude the diagnostic replays. Each run required two
+uploads, two downloads and four synchronizations.
+
+| Order | Evaluation | Time (ms) | Uploaded bytes | Downloaded bytes |
+| --- | --- | ---: | ---: | ---: |
+| 1 | table | 3.79 | 1880 | 3368 |
+| 1 | streamed | 104.76 | 1744 | 3368 |
+| 2 | table | 3.70 | 1896 | 7208 |
+| 2 | streamed | 354.30 | 1760 | 7208 |
+
+From `gpu/mvmc-gpu-cuda` run
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate \
+  -E 'test(stabilized_multichain_matches_c_mpi) | test(stabilized_exchange_weights)'
 ```

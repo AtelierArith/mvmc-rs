@@ -17,6 +17,7 @@ with shorter warmup and sampling.
 | mobile65 | [65 sites](../mobile65/README.md) | 1 | Ψ, HΨ | 2 |
 | mobile512 | [512 sites](../mobile512/README.md) | 1 | Ψ, HΨ | 2 |
 | spin1 | spin | 1 | Ψ, HΨ | 2 |
+| spin2 | spin | 2 | Ψ, HΨ, H²Ψ | 3 |
 | LsTrans | real with InterAll and LsTrans | 1 | Ψ, H′Ψ | 2 |
 
 Only real2x3 uses three chains. Its 16 blocks contain six samples each.
@@ -34,8 +35,13 @@ with seed 14 and one warmup sweep. Each chain contributes eight samples
 per stage to eight shared jackknife blocks. Bit 1023 is occupied during
 the coefficient stage on both chains and during the final stage on chain 1.
 
-The spin input retains `NLanczosSupportMode 1` from the original spin
-fixture and enables the stabilized estimator. In LsTrans the transfer
+Both spin inputs retain `NLanczosSupportMode 1` from the original spin
+fixture and enable the stabilized estimator. They include
+[`InUpdateWeight`](updateweight.def) with the single row `Exchange 7`.
+C normalizes that row to one. The stabilized proposal stream remains
+unchanged. Regenerating spin1 with the file reproduced the existing
+occupations, random states, draw counts, moments and report (#1083).
+In LsTrans the transfer
 operator defines H′ while the physical Hamiltonian includes the InterAll terms.
 
 * `.dat` is the unmodified C report, including the total streamed row
@@ -60,7 +66,7 @@ For each two-chain input we compared the two-rank baseline with three
 ranks (groups of 2 and 1) and four ranks (groups of 2 and 2). For
 real2x3 the corresponding counts were three, five and six ranks.
 Each rank in a group reproduced the baseline chain's occupations,
-SplitMix64 states and draw counts. In all 14 grouped runs the reduced
+SplitMix64 states and draw counts. In all 16 grouped runs the reduced
 moments and reports also matched the baseline files byte for byte on
 the build below. This includes the streamed term count for LsTrans.
 
@@ -120,7 +126,7 @@ for obj in stabilized independent_driver; do
 done
 sed -E "s@$d/power_lanczos_(stabilized|independent_driver).c.o@/work/\1.o@g; s@-o vmc.out@-o /work/probe.out@" "$d/link.txt" | bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-for spec in real2:real:2:2 real2qp:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real2x3:real:2:3 mobile65:mobile65:1:2 mobile512:mobile512:1:2; do
+for spec in real2:real:2:2 real2qp:real:2:2 spin1:spin:1:2 spin2:spin:2:2 LsTrans:real:1:2 real2x3:real:2:3 mobile65:mobile65:1:2 mobile512:mobile512:1:2; do
   IFS=: read -r name base step groups <<< "$spec"
   cd "$(mktemp -d /work/"$name".XXXXXXXX)"
   if [[ $name == mobile* ]]; then
@@ -143,6 +149,10 @@ for spec in real2:real:2:2 real2qp:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real
     sed -i -E 's/^NSplitSize .*/NSplitSize 1/; s/^NVMCWarmUp .*/NVMCWarmUp 1/; s/^NVMCSample .*/NVMCSample 32/; /^NLanczosStep/d' modpara.def
     printf 'NLanczosStep %s\nNLanczosEstimatorMode 1\n' "$step" >> modpara.def
     if [[ $name == real2qp ]]; then sed -i 's/^NSPGaussLeg .*/NSPGaussLeg 2/' modpara.def; fi
+    if [[ $base == spin ]]; then
+      cp "$f/stabilized_809/multichain/updateweight.def" .
+      echo "InUpdateWeight updateweight.def" >> namelist.def
+    fi
     if [[ $name == LsTrans ]]; then
       cp "$f/stabilized_809/interall.def" .
       sed -i 's/CoulombIntra  coulombintra.def/InterAll interall.def/' namelist.def
