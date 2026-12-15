@@ -17,20 +17,11 @@ __device__ CanonicalBits streamed_bits(const int* occ, int ns) {
   return bits;
 }
 
-__device__ bool streamed_move(CanonicalBits& bits, int a, int b, int& parity) {
-  if (!bits.occupied(a)) return false;
-  bits.flip(a);
-  if (bits.occupied(b)) return false;
-  parity ^= bits.below(a) ^ bits.below(b);
-  bits.flip(b);
-  return true;
-}
-
 // Same Pauli exclusions and signs for the H and H′ strings.
 __device__ bool streamed_term(const double* t, CanonicalBits& bits, rcx& weight) {
   int parity = 0;
-  if (!streamed_move(bits, int(t[0])-1, int(t[1])-1, parity)) return false;
-  if (t[2] && !streamed_move(bits, int(t[2])-1, int(t[3])-1, parity)) return false;
+  if (!bits.move(int(t[0])-1, int(t[1])-1, parity)) return false;
+  if (t[2] && !bits.move(int(t[2])-1, int(t[3])-1, parity)) return false;
   rcx w = rc(t[4], t[5]);
   weight = parity & 1 ? rc_neg(w) : w;
   return true;

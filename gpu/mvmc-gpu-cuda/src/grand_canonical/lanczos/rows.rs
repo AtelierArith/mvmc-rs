@@ -30,7 +30,7 @@ pub(super) fn pack(
             .ok_or("missing GC translation weights")?,
     )?;
     let mut diagonal = Vec::new();
-    let mut hops = BTreeMap::<(u64, u64), C>::new();
+    let mut hops = BTreeMap::<(usize, usize), C>::new();
     for t in &data.transfer_terms {
         if !(0..data.modpara.nsite).contains(&t.site1)
             || !(0..data.modpara.nsite).contains(&t.site2)
@@ -38,8 +38,8 @@ pub(super) fn pack(
         {
             return Err("invalid GC transfer".into());
         }
-        let to = 1u64 << (t.site1 as usize + ns * t.spin1.as_code() as usize);
-        let from = 1u64 << (t.site2 as usize + ns * t.spin2.as_code() as usize);
+        let to = 1 + (t.site1 as usize + ns * t.spin1.as_code() as usize);
+        let from = 1 + (t.site2 as usize + ns * t.spin2.as_code() as usize);
         // H[x,y] = conj(H[y,x]). The common crossing sign of a directed
         // pair can be applied after folding its duplicates in input order.
         let value = -t.value.conj();
@@ -51,14 +51,20 @@ pub(super) fn pack(
         }
     }
     hops.retain(|_, z| *z != C::ZERO);
-    // At equal particle count the lexicographically first sorted label list
-    // has a one at the lowest differing bit. Reversing the bits makes its
-    // mask numerically largest. The reversed target equals a common source
-    // plus the signed delta below. Zero delta places the diagonal in order.
+    // For a fixed source, removing 'from' and adding 'to' changes
+    // the ordered bit list at exactly those two labels. An earlier
+    // insertion sorts first, an earlier removal last. At equal first
+    // label the other endpoint breaks ties in the opposite direction.
     hops.insert((0, 0), C::ZERO);
     let mut ordered: Vec<_> = hops.into_iter().collect();
     ordered.sort_unstable_by_key(|&((to, from), _)| {
-        i128::from(from.reverse_bits()) - i128::from(to.reverse_bits())
+        if to < from {
+            (0, to, usize::MAX - from)
+        } else if to == from {
+            (1, 0, 0)
+        } else {
+            (2, usize::MAX - from, to)
+        }
     });
     model.extend([
         mode,
@@ -71,8 +77,6 @@ pub(super) fn pack(
         model.extend([mask as f64, z.re, z.im]);
     }
     for ((to, from), z) in ordered {
-        // A single endpoint is an exact power of two even at bit 63.
-        // Form the combined flip and crossing masks on the device.
         model.extend([from as f64, to as f64, z.re, z.im]);
     }
     crate::stabilized::potential::pack(data, model)
@@ -92,12 +96,15 @@ fn stabilized_gc_streamed_rows_follow_cpu_visitor() {
         "\n",
         include_str!("../../stabilized_potential.cuh"),
         "\n",
+        "\nconstexpr int gc_side = 8;\n",
+        include_str!("../../stabilized_occupation.cuh"),
+        "\n",
         include_str!("../lanczos_rows.cuh"),
         r#"
 extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
   unsigned key = threadIdx.x;
   double* row = output + 54*key;
-  GcRow g(p, 4, key);
+  GcRow g(p, 4, GcMask{{key}});
   row[0] = g.projection;
   row[1] = g.forbidden;
   GcMask y;
@@ -105,7 +112,7 @@ extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
   int count = 0;
   while (g.next(y,z)) {
     if (count == 17) { row[2] = -1.; return; }
-    row[3+3*count] = y;
+    row[3+3*count] = y.word[0];
     row[4+3*count] = z.re;
     row[5+3*count] = z.im;
     ++count;

@@ -260,8 +260,8 @@ fn check_refinement(streamed: bool) {
                     assert_eq!(zero, matches!(y, 0 | 255));
                 }
                 (
-                    x,
-                    y,
+                    vec![x],
+                    vec![y],
                     (u * ((1u64 << 53) as f64)) as u64,
                     fields.next().unwrap() == "1",
                 )
@@ -273,7 +273,7 @@ fn check_refinement(streamed: bool) {
         // largest representable SplitMix uniform. An exact node rejects at zero.
         let mut request = vec![0.; input.output_len()];
         request[..3].copy_from_slice(&diag.scales);
-        request[33] = f64::from_bits(reference[0].0);
+        request[33] = f64::from_bits(reference[0].0[0]);
         request[34] = request[33];
         request[35] = 1. - 2f64.powi(-53);
         let (log, energy) = input.refine(&report.fit, &request).unwrap().unwrap();
@@ -287,7 +287,7 @@ fn check_refinement(streamed: bool) {
 #[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
-    for sites in [1, 33] {
+    for sites in [1, 257] {
         let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
             .unwrap()
             .prepare_phys_cal(
@@ -303,7 +303,7 @@ fn stabilized_gc_checks_table_bounds_before_enumeration() {
         let err = GcLanczos::prepare(data)
             .err()
             .expect("unsupported table size");
-        assert!(err.contains("2-32 sites"), "{sites}: {err}");
+        assert!(err.contains("2-256 sites"), "{sites}: {err}");
     }
 }
 
@@ -349,6 +349,18 @@ fn stabilized_gc_full_word_matches_c() {
     check_cases(&[("general32", 32), ("ap32", 32)], true);
 }
 
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multiword_matches_c() {
+    check_cases(&[("ap40", 40), ("general65", 65)], true);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multiword_ap256_matches_c() {
+    check_cases(&[("ap256", 256)], true);
+}
+
 fn check_cases(cases: &[(&str, usize)], streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let root = fixtures().join("gc_824");
@@ -366,22 +378,42 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
             .collect::<Vec<_>>();
         let before = raw_exec_counters();
         let start = Instant::now();
-        let input = load_case(&dir, "namelist_pl.def", streamed && sites == 4);
+        let generated = (sites == 256).then(|| crate::stabilized_tests::cyclic_input(&dir, true));
+        let input = load_case(
+            generated.as_ref().unwrap_or(&dir),
+            "namelist_pl.def",
+            streamed && sites == 4,
+        );
+        if let Some(path) = generated {
+            fs::remove_dir_all(path).unwrap();
+        }
         assert_eq!(input.streamed, streamed, "{case}");
         assert_eq!(input.sites, sites);
-        assert_eq!(trace.len(), 6 * input.samples);
+        let width = input.words() + 2;
+        assert_eq!(trace.len(), 2 * width * input.samples);
         if sites >= 16 {
-            // Both coefficient and final streams occupy the top spin-orbital.
-            // Exercise bit 31, 47 or 63 through both sampling paths.
-            for chain in trace.as_chunks::<3>().0.chunks_exact(input.samples) {
-                if sites == 32 {
-                    // Exercise the device matrix after the sample series.
-                    assert!(chain.iter().any(|row| row[0].count_ones() > 48), "{case}");
+            // The dilute 256-site final chain visits the last word.
+            // Its coefficient chain also reaches the highest orbital.
+            let top = 2 * sites - 1;
+            for (stage, chain) in trace.chunks_exact(width * input.samples).enumerate() {
+                let rows = chain.chunks_exact(width);
+                if matches!(sites, 32 | 40 | 65) {
+                    assert!(
+                        rows.clone().any(|row| row[..width - 2]
+                            .iter()
+                            .map(|v| v.count_ones())
+                            .sum::<u32>()
+                            > 48),
+                        "{case}"
+                    );
+                }
+                if sites == 256 && stage == 1 {
+                    assert!(rows.into_iter().any(|row| row[7] != 0), "{case}");
+                    continue;
                 }
                 assert!(
-                    chain
-                        .iter()
-                        .any(|row| row[0] & (1u64 << (2 * sites - 1)) != 0),
+                    rows.into_iter()
+                        .any(|row| row[top / 64] & (1u64 << (top % 64)) != 0),
                     "{case}"
                 );
             }
@@ -417,8 +449,9 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
         );
         assert_eq!(
             traffic.download_bytes,
-            (16 * 12 * input.blocks + report_bytes * (1 + resumed) + 32 * report.refinements)
-                as u64
+            (16 * 12 * input.blocks
+                + report_bytes * (1 + resumed)
+                + 16 * (input.words() + 1) * report.refinements) as u64
         );
         for _ in 0..2 {
             let mut diag = Diagnostics::default();
@@ -426,10 +459,8 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
             assert_eq!(diag.trace.len(), trace.len());
             for (i, (got, want)) in diag
                 .trace
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(trace.as_chunks::<3>().0.iter())
+                .chunks_exact(width)
+                .zip(trace.chunks_exact(width))
                 .enumerate()
             {
                 assert_eq!(
@@ -466,58 +497,80 @@ fn load_case(root: &Path, list: &str, force_stream: bool) -> GcLanczos {
 #[ignore = "requires CUDA"]
 fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let keys = [0x8000_0000_0000_0001, u64::MAX];
-    let rng = [0xfff8_0000_0000_0001, 12345u64];
-    let end = 37 + 65 + 16 * 3;
-    for (index, key) in keys.into_iter().enumerate() {
-        let mut checkpoint = vec![0.; end + CHECKPOINT];
-        checkpoint[33..35].copy_from_slice(&keys.map(f64::from_bits));
-        checkpoint[end + 1..end + 3].copy_from_slice(&rng.map(f64::from_bits));
-        let mut trace = [0u64; 6];
-        with_kernel_exec(&mut engine, "gc.pl.resume_test", |exec| {
-            let module = crate::load_module(exec, gc_source!(32, 24), KERNELS)?;
-            let model = upload(exec, &[-2., 0.])?;
-            let series = exec.alloc_f64(1)?;
-            let output = upload(exec, &checkpoint)?;
-            let debug = upload(exec, &trace)?;
-            // SAFETY: one warp resumes a single saved sample. A resumed
-            // final step reads only the model header and checkpoint. Table,
-            // errors and coefficients are unused until the next proposal.
-            unsafe {
-                exec.launch(
-                    module.function("gc_pl_final")?,
-                    (1, 1, 1),
-                    32,
-                    0,
-                    &[
-                        Arg::P(exec.ptr(&model)?),
-                        Arg::P(0),
-                        Arg::P(0),
-                        Arg::I(32),
-                        Arg::I(1),
-                        Arg::I(0),
-                        Arg::I(1),
-                        Arg::I(1),
-                        Arg::L(0),
-                        Arg::P(exec.ptr(&series)?),
-                        Arg::P(exec.ptr(&output)?),
-                        Arg::P(exec.ptr(&debug)?),
-                        Arg::I(1),
-                        Arg::I(1),
-                        Arg::P(0),
-                        Arg::I(1 + index as i32),
-                        Arg::D(0.),
-                        Arg::D(0.),
-                        Arg::D(0.),
-                    ],
-                )?;
-                exec.download(&mut trace, exec.ptr(&debug)?)?;
-                exec.download(&mut checkpoint, exec.ptr(&output)?)?;
+    for (ns, source) in [(32, gc_source!(32, 24)), (256, gc_source!(256, 20))] {
+        let words = ns / 32;
+        let keys = [
+            (0..words)
+                .map(|w| (1u64 << 63) | (1 << w))
+                .collect::<Vec<_>>(),
+            vec![u64::MAX; words],
+        ];
+        let rng = [0xfff8_0000_0000_0001, 12345u64];
+        let end = 37 + 2 * ns + 1 + 16 * 3;
+        for (index, key) in keys.iter().enumerate() {
+            let mut checkpoint = vec![0.; end + CHECKPOINT + 2 * (words - 1)];
+            for (w, (&current, &trial)) in keys[0].iter().zip(&keys[1]).enumerate() {
+                let i = if w == 0 { 33 } else { 37 + 2 * (w - 1) };
+                checkpoint[i] = f64::from_bits(current);
+                checkpoint[i + 1] = f64::from_bits(trial);
             }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(&trace[3..], &[key, rng[0], rng[1]]);
-        assert_eq!(checkpoint[37 + key.count_ones() as usize] as usize, 1);
+            let [current, trial] = GcLanczos::request_masks(&checkpoint, words);
+            assert_eq!([current, trial], keys);
+            for i in 0..2 * (words - 1) {
+                checkpoint[end + CHECKPOINT + i] = (i + 1) as f64;
+            }
+            checkpoint[end + 1..end + 3].copy_from_slice(&rng.map(f64::from_bits));
+            let mut trace = vec![0u64; 2 * (words + 2)];
+            with_kernel_exec(&mut engine, "gc.pl.resume_test", |exec| {
+                let module = crate::load_module(exec, source, KERNELS)?;
+                let model = upload(exec, &[-2., 0.])?;
+                let series = exec.alloc_f64(1)?;
+                let output = upload(exec, &checkpoint)?;
+                let debug = upload(exec, &trace)?;
+                // SAFETY: one warp resumes a single saved sample. A resumed
+                // final step reads only the model header and checkpoint. Table,
+                // errors and coefficients are unused until the next proposal.
+                unsafe {
+                    exec.launch(
+                        module.function("gc_pl_final")?,
+                        (1, 1, 1),
+                        32,
+                        0,
+                        &[
+                            Arg::P(exec.ptr(&model)?),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::I(ns as i32),
+                            Arg::I(1),
+                            Arg::I(0),
+                            Arg::I(1),
+                            Arg::I(1),
+                            Arg::L(0),
+                            Arg::P(exec.ptr(&series)?),
+                            Arg::P(exec.ptr(&output)?),
+                            Arg::P(exec.ptr(&debug)?),
+                            Arg::I(1),
+                            Arg::I(1),
+                            Arg::P(0),
+                            Arg::I(1 + index as i32),
+                            Arg::D(0.),
+                            Arg::D(0.),
+                            Arg::D(0.),
+                        ],
+                    )?;
+                    exec.download(&mut trace, exec.ptr(&debug)?)?;
+                    exec.download(&mut checkpoint, exec.ptr(&output)?)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(&trace[words + 2..2 * words + 2], key);
+            assert_eq!(&trace[2 * words + 2..], &rng);
+            let count: u32 = key.iter().map(|v| v.count_ones()).sum();
+            assert_eq!(checkpoint[37 + count as usize] as usize, 1);
+            for i in 0..2 * (words - 1) {
+                assert_eq!(checkpoint[37 + i] as usize, i + 1);
+            }
+        }
     }
 }

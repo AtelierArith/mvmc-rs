@@ -28,6 +28,8 @@ macro_rules! gc_source {
             "\n",
             include_str!("../stabilized_potential.cuh"),
             "\n",
+            include_str!("../stabilized_occupation.cuh"),
+            "\n",
             include_str!("lanczos_rows.cuh"),
             "\n",
             include_str!("lanczos.cu")
@@ -41,11 +43,11 @@ const KERNELS: &[&str] = &[
     "gc_pl_final",
     "gc_pl_fit",
 ];
-const MAX_SITES: usize = 32;
+const MAX_SITES: usize = 256;
 const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for 2-32 site stabilized GC bins, general or antiparallel.
+/// Input for 2-256 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     streamed: bool,
@@ -89,7 +91,7 @@ impl GcLanczosReport {
 #[derive(Default)]
 struct Diagnostics {
     trace: Vec<u64>,
-    requests: Vec<(u64, u64, u64, bool)>,
+    requests: Vec<(Vec<u64>, Vec<u64>, u64, bool)>,
     scales: [f64; 3],
     matrices: Vec<C>,
 }
@@ -119,7 +121,7 @@ impl GcLanczos {
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a first-step PhysCal input with 2-32 sites, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a first-step PhysCal input with 2-256 sites, NSplitSize=1 and a fixed seed".into());
         }
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
@@ -274,6 +276,20 @@ impl GcLanczos {
         37 + 2 * self.sites + 1 + 16 * 3
     }
 
+    fn words(&self) -> usize {
+        self.sites.div_ceil(32)
+    }
+
+    fn request_masks(request: &[f64], count: usize) -> [Vec<u64>; 2] {
+        [0, 1].map(|k| {
+            let mut words = vec![request[33 + k].to_bits()];
+            for w in 1..count {
+                words.push(request[37 + 2 * (w - 1) + k].to_bits());
+            }
+            words
+        })
+    }
+
     #[cfg(feature = "gc-refinement")]
     fn refine(&self, fit: &StabilizedFit, request: &[f64]) -> Result<Option<(f64, C)>, String> {
         let (data, state) = self.exact.as_ref();
@@ -282,7 +298,9 @@ impl GcLanczos {
             state,
             fit,
             [request[0], request[1]],
-            [request[33].to_bits(), request[34].to_bits()],
+            Self::request_masks(request, self.words())
+                .each_ref()
+                .map(Vec::as_slice),
             request[35],
         )
     }
@@ -315,11 +333,16 @@ impl GcLanczos {
         let (source, scratch) = match self.sites {
             2..=16 => (gc_source!(16, 16), 0),
             17..=24 => (gc_source!(24, 24), 0),
-            _ => (gc_source!(32, 24), 2 * (2 * self.sites).pow(2)),
+            25..=32 => (gc_source!(32, 24), 2 * (2 * self.sites).pow(2)),
+            33..=64 => (gc_source!(64, 24), 2 * (2 * self.sites).pow(2)),
+            65..=128 => (gc_source!(128, 24), 2 * (2 * self.sites).pow(2)),
+            _ => (gc_source!(256, 20), 2 * (2 * self.sites).pow(2)),
         };
         let threads = if self.streamed { 32 } else { 256 };
         let streamed_planes = Arg::I(if self.streamed { self.planes } else { 0 });
         let output_len = self.output_len();
+        let extra = 2 * (self.words() - 1);
+        let trace_len = 2 * self.samples * (self.words() + 2);
         let schedule = [
             Arg::I(self.sites as i32),
             Arg::I(self.samples as i32),
@@ -335,10 +358,10 @@ impl GcLanczos {
                 let table = exec.alloc_f64(9 * states)?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
                 let series = exec.alloc_f64(self.samples + scratch)?;
-                let output = exec.alloc_f64(output_len + CHECKPOINT)?;
+                let output = exec.alloc_f64(output_len + CHECKPOINT + extra)?;
                 let debug = trace
                     .is_some()
-                    .then(|| exec.alloc_bytes(6 * self.samples * 8))
+                    .then(|| exec.alloc_bytes(trace_len * 8))
                     .transpose()?;
                 let blocks = exec.alloc_f64(2 * matrices.len())?;
                 let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
@@ -466,7 +489,7 @@ impl GcLanczos {
                     // read just the two keys, draw and status until completion.
                     let base = exec.ptr(&output)?;
                     if refinements > 0 {
-                        exec.download(&mut result[33..37], base + 33 * 8)?;
+                        exec.download(&mut result[33..37 + extra], base + 33 * 8)?;
                     }
                     if refinements == 0 || result[36] != -2. {
                         exec.download(&mut result, base)?;
@@ -478,9 +501,10 @@ impl GcLanczos {
                 let decision = self.refine(&fit, &result).map_err(|e| super::invalid(&e))?;
                 if let Some(dst) = trace.as_deref_mut() {
                     // SplitMix uses the high 53 bits of the draw.
+                    let [current, trial] = Self::request_masks(&result, self.words());
                     dst.requests.push((
-                        result[33].to_bits(),
-                        result[34].to_bits(),
+                        current,
+                        trial,
                         (result[35] * ((1u64 << 53) as f64)) as u64,
                         decision.is_some(),
                     ));
@@ -491,12 +515,12 @@ impl GcLanczos {
                     None => [Arg::I(1), Arg::D(0.), Arg::D(0.), Arg::D(0.)],
                 };
             }
-            // SAFETY: diagnostic storage has six words for each sample.
+            // SAFETY: each chain saves occupation words, state and draw count.
             unsafe {
                 if let (Some(dst), Some(buffer)) =
                     (trace, debug.as_ref().filter(|_| result[36] > 0.))
                 {
-                    dst.trace.resize(6 * self.samples, 0);
+                    dst.trace.resize(trace_len, 0);
                     dst.scales.copy_from_slice(&result[..3]);
                     dst.matrices = matrices;
                     exec.download(&mut dst.trace, exec.ptr(buffer)?)?;

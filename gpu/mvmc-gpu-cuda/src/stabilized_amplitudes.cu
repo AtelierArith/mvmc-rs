@@ -1,18 +1,5 @@
 using CanonicalWord = unsigned long long;
-// C packs all up orbitals followed by all down orbitals, without padding
-// between spins. Only the last word may have unused high bits.
-struct CanonicalBits {
-  CanonicalWord word[(canonical_side+63)/64];
-
-  __device__ bool occupied(int i) const { return (word[i/64] >> (i%64)) & 1; }
-  __device__ void flip(int i) { word[i/64] ^= 1ULL << (i%64); }
-  __device__ int below(int i) const {
-    int count = __popcll(word[i/64] & ((1ULL << (i%64))-1));
-    for (int w = 0; w < i/64; ++w) count += __popcll(word[w]);
-    return count;
-  }
-};
-
+using CanonicalBits = Occupation<canonical_side>;
 // One warp cooperates on a single endpoint. Lane zero owns the log scale.
 __device__ KrylovValue canonical_base(const double* planes, int nq, int ns, const CanonicalBits& bits,
                                           rcx* scratch = nullptr) {

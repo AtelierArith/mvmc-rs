@@ -279,7 +279,7 @@ impl Grand<'_> {
 }
 
 /// Resolve a device first-step cancellation with the same exact evaluator as
-/// the CPU sampler. Each mask packs the up then down occupations of 2–32 sites.
+/// the CPU sampler. Masks pack the up then down occupations, low word first.
 /// The returned log magnitude is in the scaled device basis.
 #[cfg(feature = "gc-refinement")]
 pub fn refine_stabilized_move(
@@ -287,24 +287,27 @@ pub fn refine_stabilized_move(
     state: &VmcOptimizationState,
     fit: &crate::lanczos::StabilizedFit,
     scales: [f64; 2],
-    masks: [u64; 2],
+    masks: [&[u64]; 2],
     draw: f64,
 ) -> Result<Option<(f64, C)>, String> {
     let sites = data.modpara.nsite;
-    if !(2..=32).contains(&sites)
+    if !(2..=256).contains(&sites)
         || fit.coeff.len() != 2
         || !scales.iter().all(|x| x.is_finite())
         || !(0.0..1.0).contains(&draw)
-        || masks
-            .iter()
-            .any(|&k| (sites < 32 && k >> (2 * sites) != 0) || k.count_ones() % 2 != 0)
+        || masks.iter().any(|mask| {
+            let bits = 2 * sites as usize;
+            mask.len() != bits.div_ceil(64)
+                || (!bits.is_multiple_of(64) && mask[bits / 64] >> (bits % 64) != 0)
+                || mask.iter().map(|word| word.count_ones()).sum::<u32>() % 2 != 0
+        })
     {
         return Err("invalid GC refinement request".into());
     }
     let model = grand(data, state)?;
     let [current, trial] = masks.map(|key| {
         (0..2 * model.chain.sites)
-            .filter(|i| key & (1 << i) != 0)
+            .filter(|i| key[i / 64] & (1 << (i % 64)) != 0)
             .collect::<Vec<usize>>()
     });
     let coeff = fit.physical_coefficients(&scales);
@@ -332,7 +335,7 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
     let mut fit = StabilizedFit::from_blocks(2, &blocks).unwrap();
     // Unit coefficients keep the threshold independent of log/exp roundoff.
     fit.coeff = vec![C::ONE, -C::ONE];
-    for n in 2..=32 {
+    for n in (2..=32).chain([33, 40, 64, 65, 128, 129, 256]) {
         let mut data = ExpertModeData::new();
         data.modpara.nsite = n as i64;
         data.modpara.nmp_trans = 1;
@@ -355,26 +358,37 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
             .slater_matrix
             .slater_elm
             .set(0, down, up, C::from(-0.5));
-        let pair = (1 << up) | (1 << down);
+        let vacuum = vec![0u64; (2 * n).div_ceil(64)];
+        let mut pair = vacuum.clone();
+        pair[up / 64] |= 1 << (up % 64);
+        pair[down / 64] |= 1 << (down % 64);
         // Vacuum amplitude 1. The only pair has Pfaffian 1/2 and U=1/2,
         // so (1-H) gives amplitude 1/4, acceptance threshold 1/16.
         let refine =
             |masks, draw| refine_stabilized_move(&data, &state, &fit, [0.; 2], masks, draw);
-        let (log_abs, energy) = refine([0, pair], 0.03125).unwrap().unwrap();
+        let (log_abs, energy) = refine([&vacuum, &pair], 0.03125).unwrap().unwrap();
         assert!((log_abs - 0.25f64.ln()).abs() < 8. * f64::EPSILON);
         assert!((energy - C::from(0.5)).norm() < 8. * f64::EPSILON);
-        assert!(refine([0, pair], 0.0625).unwrap().is_none());
-        assert!(refine([pair, 0], 0.5).unwrap().is_some());
+        assert!(refine([&vacuum, &pair], 0.0625).unwrap().is_none());
+        assert!(refine([&pair, &vacuum], 0.5).unwrap().is_some());
         // Even parity cannot make out-of-range bits legal on either side.
-        let outside = (n < 32).then(|| (1 << (2 * n)) | 1);
-        for invalid in outside.into_iter().chain([1 << down]) {
-            assert!(refine([invalid, 0], 0.).is_err());
-            assert!(refine([0, invalid], 0.).is_err());
+        let mut odd = vacuum.clone();
+        odd[down / 64] |= 1 << (down % 64);
+        let mut invalid_masks = vec![odd, vec![], vec![0; vacuum.len() + 1]];
+        if 2 * n % 64 != 0 {
+            let mut outside = vacuum.clone();
+            outside[0] |= 1;
+            outside[2 * n / 64] |= 1 << (2 * n % 64);
+            invalid_masks.push(outside);
+        }
+        for invalid in &invalid_masks {
+            assert!(refine([invalid, &vacuum], 0.).is_err());
+            assert!(refine([&vacuum, invalid], 0.).is_err());
         }
         data.coulomb_intra_terms[0].value = 1.;
         // Exact cancellation in (1-H) must reject even at draw zero.
         assert!(
-            refine_stabilized_move(&data, &state, &fit, [0.; 2], [0, pair], 0.)
+            refine_stabilized_move(&data, &state, &fit, [0.; 2], [&vacuum, &pair], 0.)
                 .unwrap()
                 .is_none()
         );

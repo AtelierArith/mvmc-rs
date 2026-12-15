@@ -3,9 +3,9 @@ use super::*;
 
 // Build only the regular input index table, never the expected results.
 // The C fixture uses a single translation-invariant parameter per distance.
-fn cyclic_input(root: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn cyclic_input(root: &std::path::Path, complex: bool) -> std::path::PathBuf {
     use std::{fs, io::Write};
-    let dir = std::env::temp_dir().join(format!("cuda-mobile256-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cuda-cyclic256-{complex}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for entry in fs::read_dir(root).unwrap() {
         let p = entry.unwrap().path();
@@ -14,7 +14,7 @@ fn cyclic_input(root: &std::path::Path) -> std::path::PathBuf {
         }
     }
     let mut table = std::io::BufWriter::new(fs::File::create(dir.join("orbitalidx.def")).unwrap());
-    writeln!(table,"====================\nNOrbitalIdx 256\nComplexType 0\n====================\n====================").unwrap();
+    writeln!(table,"====================\nNOrbitalIdx 256\nComplexType {}\n====================\n====================",u8::from(complex)).unwrap();
     for i in 0..256 {
         for j in 0..256 {
             writeln!(table, "{i} {j} {} 1", (j + 256 - i) % 256).unwrap();
@@ -39,7 +39,7 @@ fn model_and_trace(
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/stabilized_809")
         .join(name);
-    let generated = (name == "mobile256").then(|| cyclic_input(&root));
+    let generated = (name == "mobile256").then(|| cyclic_input(&root, false));
     let input = generated.as_ref().unwrap_or(&root);
     let data = mvmc_core::ExpertInput::parse_namelist(input.join("namelist.def"))
         .unwrap()

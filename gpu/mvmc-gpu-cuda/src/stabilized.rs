@@ -25,6 +25,8 @@ macro_rules! canonical_source {
             "\n",
             include_str!("stabilized_moments.cuh"),
             "\n",
+            include_str!("stabilized_occupation.cuh"),
+            "\n",
             include_str!("stabilized_amplitudes.cu"),
             "\n",
             include_str!("stabilized_measure.cu"),

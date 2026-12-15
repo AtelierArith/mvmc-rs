@@ -5,6 +5,7 @@ use super::stabilized::{CanonicalLanczos, CanonicalReport, Diagnostics};
 use num_complex::Complex64 as C;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
+pub(crate) use wide::cyclic_input;
 
 const SOURCE: &str = concat!(
     include_str!("stabilized_chain.cuh"),
