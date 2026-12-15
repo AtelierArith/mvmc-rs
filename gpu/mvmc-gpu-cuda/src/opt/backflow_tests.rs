@@ -340,3 +340,110 @@ fn resident_backflow_repeats_twenty_opt_updates() {
         assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0));
     }
 }
+
+#[test]
+#[ignore = "requires CUDA for resident BackFlow SR-CG"]
+fn resident_backflow_cg_repeats_twenty_updates() {
+    use tenferro_ext::raw_exec::raw_exec_counters;
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (src, controls, initial, normal, real) in [
+        (
+            "backflow_805/inputs/namelist.def",
+            "modpara.def",
+            "init.dat",
+            true,
+            true,
+        ),
+        (
+            "backflow_805/inputs/namelist_ap_complex.def",
+            "modpara_ap.def",
+            "complex.dat",
+            true,
+            false,
+        ),
+        (
+            "backflow_fsz_809/namelist_real_fixed_opt.def",
+            "modpara_fixed_opt.def",
+            "initial_real.dat",
+            false,
+            true,
+        ),
+        (
+            "backflow_fsz_809/namelist_complex_free_opt.def",
+            "modpara_free_opt.def",
+            "initial_complex.dat",
+            false,
+            false,
+        ),
+    ] {
+        let source = fixtures().join(src);
+        let mut edits = vec![
+            (controls, "NStore         1", "NStore 0"),
+            (controls, "NSRCG          0", "NSRCG 2\nNSROptCGMaxIter 500"),
+        ];
+        if normal {
+            edits.push((controls, "NVMCCalMode    1", "NVMCCalMode 0\nreweight 1"));
+        }
+        let path = super::scope_tests::edited_from(&source, "bf-cg-repeat", &edits)
+            .with_file_name(source.file_name().unwrap());
+        let mut run = |seed| {
+            let cfg = OptConfig {
+                walkers: Some(64),
+                nsteps: 20,
+                warmup: Some(32),
+                interval: Some(16),
+                seed: Some(seed),
+                initial_def: InitialDef::Path(source.with_file_name(initial)),
+                ..Default::default()
+            };
+            let start = std::time::Instant::now();
+            let model = Model::prepare(&path, &cfg).unwrap();
+            assert_eq!(model.real_backflow_cg(), real);
+            let mut state = State::prepare(&mut backend, model, &cfg).unwrap();
+            state.initialize(&mut backend).unwrap();
+            let before = raw_exec_counters();
+            let loop_start = std::time::Instant::now();
+            state.run(&mut backend).unwrap();
+            let elapsed = loop_start.elapsed();
+            let traffic = raw_exec_counters() - before;
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations,
+                    traffic.scopes
+                ),
+                (0, 0, 1, 1)
+            );
+            let result = state.result(&mut backend).unwrap();
+            eprintln!(
+                "{src} seed={seed} loop={elapsed:?} e2e={:?} {traffic:?} iterations={:?}",
+                start.elapsed(),
+                result.cg_iterations
+            );
+            assert_eq!(result.cg_iterations.len(), 20);
+            assert!(result.cg_iterations.iter().all(|&k| k > 0));
+            assert!(result.cg_no_active.iter().all(|x| !*x));
+            if real {
+                assert!(result
+                    .parameters_imag
+                    .iter()
+                    .all(|x| x.abs() <= f64::EPSILON));
+            }
+            result
+        };
+        let first = run(79);
+        run(83);
+        let repeat = run(79);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(first.cg_iterations, repeat.cg_iterations);
+        assert_eq!(first.cg_fallback, repeat.cg_fallback);
+        for (a, b) in [
+            (first.energies, repeat.energies),
+            (first.parameters, repeat.parameters),
+            (first.parameters_imag, repeat.parameters_imag),
+        ] {
+            super::tests::close(src, &a, &b, 1e-12, 1e-12);
+        }
+    }
+}

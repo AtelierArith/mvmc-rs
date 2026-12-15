@@ -653,7 +653,11 @@ impl State {
         let cg_limit = if derivatives && model.data.modpara.nsrcg != 0 {
             Some(cg::iteration_limit(
                 model.data.modpara.nsr_opt_cg_max_iter,
-                sr,
+                if model.real_backflow_cg() {
+                    model.np
+                } else {
+                    sr
+                },
             )?)
         } else {
             None
@@ -1644,6 +1648,7 @@ impl State {
                     i(m.nopt),
                     i(self.samples),
                     i(m.nrbm),
+                    Arg::I(m.real_backflow_cg().into()),
                 ],
             )?;
             self.rbm_diff(exec, module)?;

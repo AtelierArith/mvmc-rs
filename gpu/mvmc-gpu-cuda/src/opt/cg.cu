@@ -145,7 +145,7 @@ __device__ double cg_block_absmax(const double* p, int start, int end, double* s
 // parameters (before OptFlag and the cut). C returns without rescaling when
 // max|r| over the projections is below 1e-10; the static early returns (no
 // projection, no Slater block, NProj >= NPara) are decided by the host. The
-// Slater block [slt_start, slt_end) is Para + NProj + NRBM (NProjBF = 0): OO
+// Slater block [slt_start, slt_end) is Para + NProj + NRBM + NProjBF: OO
 // and the variance use rescaleOO, O and HO rescaleO, and the Slater parameters
 // are divided by rescaleO. cg_rescale_samples scales the stored derivatives.
 extern "C" __global__ void cg_rescale(double* mean, double* variance, double* ho,
@@ -234,7 +234,7 @@ extern "C" __global__ void cg_prepare(double* x, double* vec, int* active, doubl
     double* trace, double* history, const double* mean, const double* variance,
     const double* ho, const int* flags, int np, int batch, const double* weight_sum,
     int step, double red_cut,
-    double step_dt, double tolerance, int max_iter, const int* error, int diag) {
+    double step_dt, double tolerance, int max_iter, const int* error, int diag, int real_backflow) {
   __shared__ double scratch[32];
   __shared__ int count[32];
   double* g = vec;
@@ -243,7 +243,8 @@ extern "C" __global__ void cg_prepare(double* x, double* vec, int* active, doubl
   // C's maximum: sDiagMax starts at sDiagElm[0] and grows on `>`, so NaN
   // entries are skipped unless the first one is NaN.
   double v = -__longlong_as_double(0x7ff0000000000000LL);
-  for (int p = threadIdx.x; p < np; p += blockDim.x) v = fmax(v, variance[p]);
+  for (int p = threadIdx.x; p < np; p += blockDim.x)
+    if (!real_backflow || !(p & 1)) v = fmax(v, variance[p]);
   v = cg_block_fmax(v, scratch);
   if (isnan(variance[0])) v = variance[0];
   const double threshold = v * red_cut;

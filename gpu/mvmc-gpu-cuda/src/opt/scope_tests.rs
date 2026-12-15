@@ -227,17 +227,18 @@ fn resident_accepts_nsrcg_for_physcal_and_opt() {
 }
 
 /// C Rescale4SRCG's static early returns (stcopt_cg_impl.c:787-789) and its
-/// Slater block `Para + NProj + NRBM .. + NSlater` (OptTrans after it).
+/// Slater block `Para + NProj + NRBM + NProjBF .. + NSlater` (OptTrans after it).
 #[test]
 fn resident_cg_rescale_block_follows_c_layout() {
-    assert_eq!(cg::rescale_block(3, 0, 0, 10), Some((3, 10)));
-    assert_eq!(cg::rescale_block(3, 4, 0, 10), Some((7, 10)));
-    assert_eq!(cg::rescale_block(3, 4, 2, 10), Some((7, 8)));
+    assert_eq!(cg::rescale_block(3, 3, 0, 10), Some((3, 10)));
+    assert_eq!(cg::rescale_block(3, 2, 0, 10), None);
+    assert_eq!(cg::rescale_block(3, 7, 0, 10), Some((7, 10)));
+    assert_eq!(cg::rescale_block(3, 7, 2, 10), Some((7, 8)));
     // NProj <= 0, NProj >= NPara, NSlater <= 0.
     assert_eq!(cg::rescale_block(0, 0, 0, 10), None);
-    assert_eq!(cg::rescale_block(10, 0, 0, 10), None);
-    assert_eq!(cg::rescale_block(3, 7, 0, 10), None);
-    assert_eq!(cg::rescale_block(3, 4, 3, 10), None);
+    assert_eq!(cg::rescale_block(10, 10, 0, 10), None);
+    assert_eq!(cg::rescale_block(3, 10, 0, 10), None);
+    assert_eq!(cg::rescale_block(3, 7, 3, 10), None);
 }
 
 /// The enqueued CG bound is C's `max_iter` when `NSROptCGMaxIter > 0`, else

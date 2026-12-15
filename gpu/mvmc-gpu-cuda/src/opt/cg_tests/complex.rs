@@ -1,7 +1,11 @@
-//! Reconstruct the C complex SR samples from the two real device lanes.
+//! Reconstruct C SR samples from the two real device lanes. Real BackFlow
+//! retains the same device storage but feeds a real operator to the CPU.
 //! Use the production CPU accumulation and solver as the independent oracle.
 use super::*;
-use mvmc_core::observables::{calculate_oo_store, finalize_oo_store, StoreFinalization};
+use mvmc_core::observables::{
+    calculate_oo_store, calculate_oo_store_real, finalize_oo_store, finalize_oo_store_real,
+    StoreFinalization,
+};
 use mvmc_core::sr::cg::stochastic_opt_cg;
 use num_complex::Complex64 as C;
 
@@ -16,8 +20,11 @@ struct Reference {
 
 impl CgObserver for Reference {
     fn prepared(&self, slots: &[usize], op: &SampledSrOperator, gradient: &[f64]) {
-        let mut copy =
-            SampledSrOperator::new(slots.len(), op.real_samples.len() / slots.len(), true);
+        let mut copy = SampledSrOperator::new(
+            slots.len(),
+            op.real_samples.len() / slots.len(),
+            !op.imag_samples.is_empty(),
+        );
         copy.mean.clone_from(&op.mean);
         copy.diagonal.clone_from(&op.diagonal);
         copy.real_samples.clone_from(&op.real_samples);
@@ -38,17 +45,42 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
     assert_eq!(g.energy.len(), 2 * samples);
     let mut data = model.data.clone();
     data.modpara.nvmc_sample = samples as i64;
+    let complex = mvmc_core::get_all_complex_flag(&data).unwrap();
+    assert_eq!(!complex, model.real_backflow_cg());
     let mut state =
-        mvmc_core::VmcOptimizationState::zeros(1, 1, 0, model.np, 1, samples, true, model.fsz);
+        mvmc_core::VmcOptimizationState::zeros(1, 1, 0, model.np, 1, samples, complex, model.fsz);
     let wc = g.weights.iter().sum();
     state.energy.wc = C::new(wc, 0.);
     let sr = &mut state.sr_opt;
-    sr.sr_opt_o[0] = C::ONE;
-    sr.sr_opt_o[1] = C::ZERO;
+    let options = StoreFinalization {
+        sample_start: 0,
+        diagonal_only: true,
+        reweight: data.modpara.reweight == 1,
+    };
     for s in 0..samples {
         if g.weights[s] == 0. {
             continue;
         }
+        if !complex {
+            // C converts to real by selecting Re O[2*i]. Neither the
+            // artificial imaginary columns nor Im O enter the diagonal.
+            sr.sr_opt_o_real[0] = 1.;
+            for p in 0..model.np {
+                sr.sr_opt_o_real[p + 1] = g.raw[s * np + 2 * p];
+            }
+            calculate_oo_store_real(
+                &mut sr.sr_opt_ho_real,
+                &mut sr.sr_opt_o_store_real,
+                &sr.sr_opt_o_real,
+                g.weights[s],
+                g.energy[s],
+                s,
+                sr.sr_opt_size,
+            );
+            continue;
+        }
+        sr.sr_opt_o[0] = C::ONE;
+        sr.sr_opt_o[1] = C::ZERO;
         // opt_energy_c stores -Im E so that the real dot gives Re(E O).
         let e = C::new(g.energy[s], -g.energy[s + samples]);
         for p in 0..np {
@@ -64,28 +96,50 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
             sr.sr_opt_size,
         );
     }
-    finalize_oo_store(
-        &mut sr.sr_opt_oo,
-        &sr.sr_opt_o_store,
-        sr.sr_opt_size,
-        samples,
-        StoreFinalization {
-            sample_start: 0,
-            diagonal_only: true,
-            reweight: data.modpara.reweight == 1,
-        },
-    );
-    mvmc_core::average::weight_average_sr_opt(&mut state);
+    let energy = if complex {
+        finalize_oo_store(
+            &mut sr.sr_opt_oo,
+            &sr.sr_opt_o_store,
+            sr.sr_opt_size,
+            samples,
+            options,
+        );
+        mvmc_core::average::weight_average_sr_opt(&mut state);
+        state.sr_opt.sr_opt_ho[0].re
+    } else {
+        finalize_oo_store_real(
+            &mut sr.sr_opt_oo_real,
+            &sr.sr_opt_o_store_real,
+            sr.sr_opt_size,
+            samples,
+            options,
+        );
+        mvmc_core::average::weight_average_sr_opt_real(&mut state, true);
+        state.sr_opt.sr_opt_ho_real[0]
+    };
     let reference = Rc::new(Reference::default());
     let guard = install_cg_observer(reference.clone()).unwrap();
     assert_eq!(stochastic_opt_cg(&mut data, &state, None).unwrap(), 0);
     drop(guard);
-    let (slots, mut op, gradient) = reference.prepared.take().unwrap();
+    let (mut slots, mut op, gradient) = reference.prepared.take().unwrap();
     let n = slots.len();
-    assert!(
-        slots.iter().any(|&p| p % 2 == 1),
-        "{name}: no imaginary update"
-    );
+    if complex {
+        assert!(
+            slots.iter().any(|&p| p % 2 == 1),
+            "{name}: no imaginary update"
+        );
+    } else {
+        slots.iter_mut().for_each(|p| *p *= 2);
+        assert!(op.imag_samples.is_empty());
+        assert!(g.derivatives[samples * np..]
+            .iter()
+            .all(|v| v.abs() <= f64::MIN_POSITIVE));
+        assert!(g.derivatives[..samples * np]
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .all(|v| v.abs() <= f64::MIN_POSITIVE));
+    }
     let active: Vec<_> = g
         .active
         .iter()
@@ -99,7 +153,7 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
     }
     if mp.nsr_opt_cg_max_iter == 0 {
         assert_eq!(g.ist[2] as usize, n);
-        assert_eq!(g.trace.len(), np + 1);
+        assert_eq!(g.trace.len(), (if complex { np } else { model.np }) + 1);
     }
     assert_eq!(g.info, [0, 0]);
 
@@ -107,7 +161,6 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
     // variance subtraction and Slater rescaling. Account for cancellation in
     // the gradient using |HO| + |H| |O| before centering.
     let eps = (4 * samples + 16) as f64 * EPS;
-    let energy = state.sr_opt.sr_opt_ho[0].re;
     assert!((g.mean[np] - energy).abs() <= eps * absmax(&g.energy));
     for (i, &p) in slots.iter().enumerate() {
         let scale = op.diagonal[i] + op.mean[i].powi(2);
@@ -124,7 +177,10 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
                 g.derivatives[s * np + p],
                 g.derivatives[(samples + s) * np + p],
             );
-            let expected = C::new(op.real_samples[k], op.imag_samples[k]);
+            let expected = C::new(
+                op.real_samples[k],
+                if complex { op.imag_samples[k] } else { 0. },
+            );
             assert!(
                 (v - expected).norm() <= eps * expected.norm(),
                 "{name}: sample {s} component {p}"
@@ -187,7 +243,7 @@ pub(super) fn compare(name: &str, model: &Model, g: &Solve, samples: usize) {
         );
         eprintln!(
             "{name} samples={samples} active={n} CPU/GPU iterations={}/{} residuals={cpu:e}/{gpu:e}",
-            statuses[0], g.srinfo,
+            cpu_steps, gpu_steps,
         );
         // Covariance is positive semidefinite. The diagonal shift bounds
         // the smallest eigenvalue from below for these active components.

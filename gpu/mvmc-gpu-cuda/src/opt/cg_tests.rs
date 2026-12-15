@@ -9,6 +9,7 @@
 //! stated at each assertion and derived in `docs/design/gpu-resident-opt.md`
 //! (SR-CG section).
 #![allow(clippy::needless_range_loop)] // index-parallel host references
+mod backflow;
 mod complex;
 use super::dh_tests::worst;
 use super::tests::close;
@@ -203,7 +204,12 @@ fn absmax(p: &[f64]) -> f64 {
 /// unscaled variance: `(start, end, rescaleOO, rescaleO)`, or `None` where C
 /// returns without rescaling.
 fn host_rescale(model: &Model, variance: &[f64]) -> Option<(usize, usize, f64, f64)> {
-    let (start, end) = cg::rescale_block(model.nproj, model.nrbm, model.nopt, model.np)?;
+    let (start, end) = cg::rescale_block(
+        model.nproj,
+        model.data.slater_offset(),
+        model.nopt,
+        model.np,
+    )?;
     let proj = absmax(&variance[..model.nproj]);
     let mut slater = absmax(&variance[start..end]);
     if proj < 1e-10 {
@@ -482,7 +488,7 @@ fn assert_solve(name: &str, model: &Model, g: &Solve) -> Outcome {
     // these inputs, checked below). The ratios follow from the two maxima;
     // each maximum is 1-Lipschitz in the sup norm, so its relative error is at
     // most max a(p) / maximum, and rescaleOO = proj/slater adds one rounding.
-    let block = cg::rescale_block(model.nproj, model.nrbm, model.nopt, np);
+    let block = cg::rescale_block(model.nproj, model.data.slater_offset(), model.nopt, np);
     let rescale = if mp.rescale_smat {
         host_rescale(model, &variance)
     } else {
@@ -1786,36 +1792,41 @@ fn resident_cg_reweight_matches_cpu() {
         std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
         let mut state = State::prepare(&mut backend, model, &cfg).unwrap();
         state.initialize(&mut backend).unwrap();
-        let weights: Vec<_> = (0..state.samples)
-            .map(|s| [0.25_f64, 0., 2., 0.5, 3.][s % 5])
-            .collect();
-        let total = weights.iter().sum::<f64>();
-        let inject = |exec: &RawExec<'_, '_>, state: &State| {
-            let b = &state.buffers;
-            let r = b.reweight.as_ref().unwrap();
-            let np = state.model.sr_dimension();
-            // SAFETY: one weight per saved sample, one total and the first
-            // entry of the second sample in each real/imaginary stack.
-            unsafe {
-                exec.upload(exec.ptr(&r.weights)?, &weights)?;
-                exec.upload(exec.ptr(&r.total)?, &[total])?;
-                for lane in 0..state.model.lanes() {
-                    let row = lane * state.samples + 1;
-                    let at = tenferro_ext::raw_exec::at8;
-                    exec.upload(at(exec.ptr(&b.local_energy)?, row), &[f64::NAN])?;
-                    exec.upload(at(exec.ptr(&b.derivatives)?, row * np), &[f64::NAN])?;
-                }
-            }
-            Ok(())
-        };
-        let solve = solve_once(&mut backend, &mut state, Some(&inject));
-        state.resident.check_status(&mut backend).unwrap();
-        assert!(solve.srinfo > 0);
-        assert!((solve.st[4] * total - 1.).abs() <= 2. * EPS);
+        let solve = solve_with_nonunit_weights(&mut backend, &mut state);
         if state.model.complex {
             complex::compare(name, &state.model, &solve, state.samples);
         } else {
             assert_solve(name, &state.model, &solve);
         }
     }
+}
+
+fn solve_with_nonunit_weights(backend: &mut CudaEngine, state: &mut State) -> Solve {
+    let weights: Vec<_> = (0..state.samples)
+        .map(|s| [0.25_f64, 0., 2., 0.5, 3.][s % 5])
+        .collect();
+    let total = weights.iter().sum::<f64>();
+    let inject = |exec: &RawExec<'_, '_>, state: &State| {
+        let b = &state.buffers;
+        let r = b.reweight.as_ref().unwrap();
+        let np = state.model.sr_dimension();
+        // SAFETY: one weight per saved sample, one total and the first
+        // entry of the second sample in each real/imaginary stack.
+        unsafe {
+            exec.upload(exec.ptr(&r.weights)?, &weights)?;
+            exec.upload(exec.ptr(&r.total)?, &[total])?;
+            for lane in 0..state.model.lanes() {
+                let row = lane * state.samples + 1;
+                let at = tenferro_ext::raw_exec::at8;
+                exec.upload(at(exec.ptr(&b.local_energy)?, row), &[f64::NAN])?;
+                exec.upload(at(exec.ptr(&b.derivatives)?, row * np), &[f64::NAN])?;
+            }
+        }
+        Ok(())
+    };
+    let solve = solve_once(backend, state, Some(&inject));
+    state.resident.check_status(backend).unwrap();
+    assert!(solve.srinfo > 0);
+    assert!((solve.st[4] * total - 1.).abs() <= 2. * EPS);
+    solve
 }
