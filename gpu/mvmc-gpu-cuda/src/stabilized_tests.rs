@@ -338,6 +338,59 @@ fn load(case: &Case) -> mvmc_core::ExpertModeData {
     data
 }
 
+fn real_restart(name: &str) -> Result<CanonicalLanczos, String> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stabilized_809/real_restart");
+    CanonicalLanczos::from_namelist(dir.join("namelist.def"), dir.join(name))
+}
+
+#[test]
+fn stabilized_real_restart_rejects_imaginary_full_weight_before_cuda() {
+    let error = real_restart("imaginary_weight.dat")
+        .err()
+        .expect("nonreal projection accepted");
+    assert!(error.contains("real full projection weights"), "{error}");
+}
+
+#[test]
+#[ignore = "requires CUDA for C real stabilized restart with imaginary orbitals"]
+fn stabilized_real_restart_matches_c_chains_and_fit() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let model = real_restart("real_weight.dat").unwrap();
+    let [case, ..] = cases();
+    assert_eq!(case.name, "real2");
+    let mut diag = Diagnostics::default();
+    let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+    assert_eq!(diag.trace, case.trace);
+    case.check_fit(&report, &diag);
+}
+
+#[test]
+#[ignore = "requires CUDA for real Slater normalization after complex restart"]
+fn stabilized_real_restart_normalizes_before_selecting_real_orbitals() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut data = mvmc_core::prepare_phys_cal_from_namelist(
+        root.join("lanczos2_809/real/namelist.def"),
+        root.join("stabilized_809/real_restart/large_slater.dat"),
+        "real",
+        None,
+    )
+    .unwrap()
+    .data;
+    data.modpara.lanczos_estimator_mode = 1;
+    let model = CanonicalLanczos::prepare(data).unwrap();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut diag = Diagnostics::default();
+    model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+    // C probe, occupation 53 (up 0101, down 0011), compact row 1.
+    // The overall scale cancels from energy and is visible here.
+    check_numeric(
+        "real restart base amplitude",
+        &diag.powers[12..15],
+        &[1., 0., -2.9493902909993333],
+    );
+}
+
 #[test]
 fn stabilized_opttrans_checks_all_planes_before_allocation() {
     let cases = cases();

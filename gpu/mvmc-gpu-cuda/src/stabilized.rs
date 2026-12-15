@@ -309,16 +309,11 @@ impl CanonicalLanczos {
         );
         state.validate_declared_mode(&data)?;
         mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
-        let weights = &mvmc_core::qp::qp_weights(&data)
-            .ok_or("missing QP weights")?
-            .qp_full_weight;
-        if weights.len() != nq {
-            return Err("inconsistent QP plane count".into());
-        }
-        for (q, &weight) in weights.iter().enumerate() {
+        let planes = mvmc_core::lanczos::StabilizedPlanes::new(&data, &state)?;
+        for (q, &weight) in planes.weights().iter().enumerate() {
             for i in 0..2 * ns {
                 for j in 0..2 * ns {
-                    let z = state.slater_matrix.slater_elm.get(q, i, j);
+                    let z = planes.element(q, i, j);
                     packed.extend([z.re, z.im]);
                 }
             }
