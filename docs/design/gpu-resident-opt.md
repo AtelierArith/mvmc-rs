@@ -227,6 +227,17 @@ device, avoiding repeated compilation on consecutive API calls. RNG and model
 arrays belong to individual calls and are not stored in this cache. Tests
 interleave seeds and device ordinals to check isolation.
 
+On Linux the first successful device open enters a tenferro 0.14 raw
+scope via `with_current_context` before registering the engine cache
+for thread-local destruction (#1106). This lets cuTENSOR destroy plans
+while tenferro can still track raw scopes. An invalid device lookup
+leaves the cache uninitialized. The setup call enqueues no work and
+adds no transfers inside the optimization loop. The worker-exit test
+`resident_cached_runtime_releases_vendor_handles_on_worker_exit` exercises
+a bad ordinal, a direct tensor product and a cache hit before joining.
+Set `TENFERRO_CUTENSOR_PATH` to the cuTENSOR shared library to require
+that provider during the test.
+
 For matrices of side 128 or larger, sampling retains four accepted rank-two
 updates as vectors before materializing the inverse. Ratios include every
 pending correction, including the separate electron-slot unit vectors.

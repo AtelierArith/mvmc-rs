@@ -1061,6 +1061,26 @@ fn resident_sr_products_match_cpu_without_intermediate_transfers() {
 }
 
 #[test]
+#[ignore = "requires CUDA, exercises cuTENSOR teardown when available"]
+fn resident_cached_runtime_releases_vendor_handles_on_worker_exit() {
+    // Use a fresh worker so no earlier raw scope has initialized tenferro's
+    // thread locals. The worker must join even after a cached direct product.
+    std::thread::spawn(|| {
+        assert!(with_runtime(usize::MAX, |_| Ok(())).is_err());
+        let first = with_runtime(0, |engine| {
+            let available = tenferro_products_available(engine).map_err(|e| e.to_string())?;
+            assert!(available || std::env::var_os("TENFERRO_CUTENSOR_PATH").is_none());
+            Ok(engine.runtime_identity())
+        })
+        .unwrap();
+        let next = with_runtime(0, |engine| Ok(engine.runtime_identity())).unwrap();
+        assert_eq!(first, next);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 #[ignore = "requires CUDA and cuTENSOR for stream-ordered resident direct SR"]
 fn resident_tenferro_products_preserve_opt_results_and_device_status() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
