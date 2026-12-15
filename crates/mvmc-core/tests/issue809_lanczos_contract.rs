@@ -198,3 +198,26 @@ fn stabilized_first_step_allows_multiple_pure_spin_projection_sectors() {
         .unwrap_err()
         .contains("NLanczosEstimatorMode=1"));
 }
+
+#[test]
+fn stabilized_first_step_applies_the_canonical_update_contract_only_to_the_estimator() {
+    for path in [0, 1, 2, 4, 5, 6] {
+        let mut data = second_step(path);
+        data.modpara.lanczos_step = 1;
+        if path == 4 {
+            data.modpara.nelec = 1;
+        }
+        validate_phys_cal(&data).unwrap();
+        data.modpara.lanczos_estimator_mode = 1;
+        let result = validate_phys_cal(&data);
+        if matches!(path, 0 | 2) {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("NExUpdatePath") && error.contains("NLanczosStep=1"),
+                "{error}"
+            );
+        }
+    }
+}
