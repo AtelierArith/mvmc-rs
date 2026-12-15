@@ -761,6 +761,8 @@ impl ResidentInterval {
                         p(&self.valid)?,
                         p(&s.planes)?,
                         p(&s.pfinv_w)?,
+                        self.localspin_ptr(exec)?,
+                        Arg::I(self.weighted_moves),
                         Arg::D(self.exchange_fraction),
                         Arg::I(i32::from(self.fsz)),
                         Arg::I(i32::from(self.spin_free)),

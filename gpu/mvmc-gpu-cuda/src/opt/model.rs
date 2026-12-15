@@ -516,25 +516,9 @@ impl Model {
         let (rbm, nneuron) = rbm_tables(&data)?;
         // Complex mode supports Gutzwiller/Jastrow projections and normal
         // orbitals (#678). These families have no complex resident kernels yet.
-        // Pure-spin path 2 always exchanges opposite spins. The ordinary
-        // complex exchange proposal needs no local mask after initialization.
-        let spin_second = !derivatives
-            && data.modpara.lanczos_mode == 1
-            && data.modpara.lanczos_step == 2
-            && path == 2
-            && nlocal == ns
-            && ns == 2 * ne
-            && !fsz
-            && exchange == 1.;
-        if complex
-            && (nrbm > 0
-                || (nopt > 0 && !backflow_opttrans)
-                || n2 + n4 > 0
-                || (nlocal > 0 && !spin_second))
-        {
+        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans) || n2 + n4 > 0) {
             return Err(
-                "resident GPU complex mode does not support RBM, OptTrans, DH2/DH4 or local spins outside pure-spin second-step exchange"
-                    .into(),
+                "resident GPU complex mode does not support RBM, OptTrans or DH2/DH4".into(),
             );
         }
         data.ensure_orbital_idx_matrix();
@@ -910,7 +894,13 @@ impl Model {
             let nt = lanczos_actions(&data);
             let second_actions = match m.nex_update_path {
                 0 => nt == data.transfer_terms.len(),
-                2 => spin_second && nq == 1 && nt == 2 * data.exchange_terms.len(),
+                2 => {
+                    nlocal == ns
+                        && ns == 2 * ne
+                        && exchange == 1.
+                        && nq == 1
+                        && nt == 2 * data.exchange_terms.len()
+                }
                 _ => false,
             };
             if m.lanczos_step == 2

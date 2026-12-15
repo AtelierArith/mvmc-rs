@@ -204,6 +204,8 @@ impl Cpu {
 pub(crate) struct Replay {
     pub cfg: Vec<i32>,
     pub accepted: Vec<i32>,
+    /// Accepted single-particle hops and exchanges, summed over walkers.
+    accepted_by_move: [usize; 2],
     /// Smallest |log u - log ratio| over all decisions.
     pub margin: f64,
     /// Decisions that dropping the imaginary QP weight parts would change.
@@ -223,6 +225,7 @@ pub(crate) fn replay(
     let n = 2 * ne;
     let mut cfg = initial.to_vec();
     let mut accepted = vec![0i32; walkers];
+    let mut accepted_by_move = [0; 2];
     let mut margin = f64::INFINITY;
     let mut flips = 0;
     let scale = 4294967296.0;
@@ -246,7 +249,14 @@ pub(crate) fn replay(
                 let valid = ri != rj && num[rj + spin * ns] == 0 && num[ri + (1 - spin) * ns] == 0;
                 (rj, partner, valid)
             } else {
-                let empty: Vec<usize> = (0..ns).filter(|&r| num[r + spin * ns] == 0).collect();
+                // The packet is spent even for a fixed source. Rank word 2
+                // among the mobile sites empty for this spin only.
+                if model.localspins[ri] != 0 {
+                    continue;
+                }
+                let empty: Vec<usize> = (0..ns)
+                    .filter(|&r| model.localspins[r] == 0 && num[r + spin * ns] == 0)
+                    .collect();
                 let rj = if empty.is_empty() {
                     0
                 } else {
@@ -296,6 +306,7 @@ pub(crate) fn replay(
             flips += usize::from(ok && (u < ratio) != (u < without));
             if ok && u < ratio {
                 accepted[w] += 1;
+                accepted_by_move[usize::from(exchange)] += 1;
                 log_old = log_new;
                 plain_old = plain_new;
                 counts = proposed;
@@ -308,6 +319,7 @@ pub(crate) fn replay(
     Replay {
         cfg,
         accepted,
+        accepted_by_move,
         margin,
         flips,
     }
@@ -617,7 +629,11 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
     let steps = steps_per_site * probe.ns;
     let config = stage_config(steps);
     let model = Model::prepare(path, &config).unwrap();
-    assert!(model.complex && model.weights.iter().skip(1).step_by(2).any(|&x| x != 0.0));
+    assert!(model.complex);
+    let local = model.localspins.contains(&1);
+    if !local {
+        assert!(model.weights.iter().skip(1).step_by(2).any(|&x| x != 0.0));
+    }
     let walkers = 8;
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let backend: &mut CudaEngine = &mut backend;
@@ -643,10 +659,18 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
     assert_eq!(last.ele, host.cfg, "{name}: supplied-tape configurations");
     assert_eq!(accepted, host.accepted, "{name}: acceptance counts");
     assert!(accepted.iter().any(|&a| a > 0));
-    assert!(
-        host.flips > 0,
-        "{name}: the complex QP weights changed no decision"
-    );
+    if local {
+        let [hops, exchanges] = host.accepted_by_move;
+        assert!(exchanges > 0);
+        assert_eq!(hops > 0, state.model.localspins.contains(&0));
+        super::localspin_tests::assert_local_spins(&state.model, &initial);
+        super::localspin_tests::assert_local_spins(&state.model, &last.ele);
+    } else {
+        assert!(
+            host.flips > 0,
+            "{name}: the complex QP weights changed no decision"
+        );
+    }
     println!(
         "{name}: {steps} proposals x {walkers} walkers, accepted {accepted:?}, {} decisions \
          changed by Im QPFullWeight, smallest decision margin {:e}",
@@ -709,6 +733,18 @@ fn assert_opt_stages_input(name: &str, path: &Path, steps_per_site: usize) {
 #[ignore = "requires CUDA; complex L16 doped chain with exchanges against the CPU C-order path"]
 fn resident_opt_complex_l16_matches_cpu_c_order() {
     assert_opt_stages("hubbard_complex_L16", 8);
+}
+
+#[test]
+#[ignore = "requires CUDA for complex local spins, mixed moves and direct SR"]
+fn resident_opt_complex_local_spins_match_cpu_c_order() {
+    for name in ["KondoChain_cmp", "HeisenbergChain_cmp"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/stdface")
+            .join(name)
+            .join("expected/namelist.def");
+        assert_opt_stages_input(name, &path, 8);
+    }
 }
 
 #[test]
