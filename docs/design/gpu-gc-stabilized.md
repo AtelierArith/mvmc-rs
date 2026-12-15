@@ -155,8 +155,8 @@ On witch the four-site test-profile run with an open engine took 6.97 s includin
 first module load. Two uploads totaled 32,224 bytes. The result path
 downloaded 5,344 bytes in 27 calls with 29 synchronization points. The
 ordinary 3,824-byte result path needs no extra waits. A suspension adds
-one extra report (752 bytes at four sites) per affected chain plus a 32-byte read per
-decision. All later requests in the same chain read only the two keys,
+one extra report (752 bytes at four sites) per affected bin plus a 32-byte read per
+decision. All later requests in the same bin read only the two keys,
 original draw and status. Diagnostic traces are excluded from these totals.
 The refinement count is available as `GcLanczosReport::refinements`.
 
@@ -341,3 +341,40 @@ coefficients, reports and every histogram bin matched the C references
 under the original bounds. At 256 sites the sampled electron counts
 were 24–30. The highest occupied label was 511 in the coefficient
 chain and 506 in the final chain.
+
+## Multiple chains (#1075)
+
+For each bin, `resident-physcal --chains N` runs N rank groups on one device.
+The default is one. Each group uses its own seed, SFMT stream, sampling
+workspace and particle histogram. The GPU combines pilot log sums in
+chain order, then assigns samples to blocks by global chain-major index.
+The same kernels reduce pilot scales and fit matrices for the canonical
+driver. A block can span two chains. The host fits the reduced matrices
+once with tenferro and sends the coefficients back for all final chains.
+
+A separate report row selects the first suspended chain. Only that chain
+resumes after exact evaluation. Other checkpoints and completed rows stay
+on the device until the final reduction. With more than one occupation
+word the request also carries both keys' remaining words.
+
+[Five C 1.5.0 MPI cases](../../tests/fixtures/gc_824/multichain/README.md)
+cover both passes, including a three-chain split across jackknife blocks
+and two independent refinement streams. Run the following from
+`gpu/mvmc-gpu-cuda` with and without `--features gc-refinement`.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate -E 'test(stabilized_gc_multichain)'
+```
+
+Single test-profile runs on witch (RTX 3060) time `run` with an open
+engine and prepared input. Module loading can affect the first call.
+Diagnostic replay is separate. Only the last row enables exact refinement.
+
+| C case | Chains × samples | Evaluation | Time (ms) | Upload bytes | Download bytes | Synchronizations |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| ap | 2 × 32 | table | 22.3 | 16624 | 3824 | 4 |
+| general | 2 × 32 | streamed | 265.7 | 2296 | 3824 | 4 |
+| s1x3 | 3 × 32 | table | 5.0 | 24112 | 3824 | 4 |
+| general65 | 2 × 8 | streamed | 15288 | 272336 | 3264 | 4 |
+| refine | 2 × 64 | table | 2396 | 32224 | 6368 | 61 |

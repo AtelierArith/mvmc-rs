@@ -583,7 +583,9 @@ impl Numbers {
         coeff: &[C],
     ) -> Result<String, String> {
         let sites = self.hist.len() / 2;
-        let total = chains * samples_per_chain;
+        let total = chains
+            .checked_mul(samples_per_chain)
+            .ok_or("GC Lanczos sample count overflow")?;
         let blocks = self.blocks.len();
         if blocks < 2
             || total == 0
@@ -637,12 +639,13 @@ impl Numbers {
     }
 }
 
-/// Format GC number statistics from one resident stabilized chain.
+/// Format GC number statistics from resident stabilized chains.
 pub fn stabilized_number_report(
     hist: Vec<i64>,
     blocks: Vec<[f64; 3]>,
+    chains: usize,
     samples: usize,
     coeff: [C; 2],
 ) -> Result<String, String> {
-    Numbers { hist, blocks }.format(1, samples, &coeff)
+    Numbers { hist, blocks }.format(chains, samples, &coeff)
 }

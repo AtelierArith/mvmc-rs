@@ -64,6 +64,10 @@ fn check_moments(case: &str, diag: &Diagnostics, fit: &StabilizedFit) {
 
 fn check_numbers(case: &str, dir: &Path, report: &GcLanczosReport) {
     let reference = read(dir.join("zvo_gc_pl_number_001.dat"));
+    check_number_text(case, &reference, report);
+}
+
+fn check_number_text(case: &str, reference: &str, report: &GcLanczosReport) {
     let coeff = |s: &str| {
         s.lines()
             .nth(1)
@@ -75,7 +79,7 @@ fn check_numbers(case: &str, dir: &Path, report: &GcLanczosReport) {
     };
     assert_values_close(
         coeff(&report.number_report),
-        coeff(&reference),
+        coeff(reference),
         ABS,
         REL,
         case,
@@ -89,7 +93,7 @@ fn check_numbers(case: &str, dir: &Path, report: &GcLanczosReport) {
     };
     assert_numeric_text(
         &rows(&report.number_report),
-        &rows(&reference),
+        &rows(reference),
         1e-14,
         1e-14,
         &[],
@@ -248,25 +252,7 @@ fn check_refinement(streamed: bool) {
             .collect::<Vec<_>>();
         assert_eq!(diag.trace, expected);
         let requests = read(fixtures().join(format!("gc_824/{trace}.requests")));
-        let reference = requests
-            .lines()
-            .map(|line| {
-                let mut fields = line.split_whitespace();
-                let x = fields.next().unwrap().parse::<u64>().unwrap();
-                let y = fields.next().unwrap().parse::<u64>().unwrap();
-                let u = fields.next().unwrap().parse::<f64>().unwrap();
-                let zero = fields.next().unwrap() == "1";
-                if input.sites == 4 {
-                    assert_eq!(zero, matches!(y, 0 | 255));
-                }
-                (
-                    vec![x],
-                    vec![y],
-                    (u * ((1u64 << 53) as f64)) as u64,
-                    fields.next().unwrap() == "1",
-                )
-            })
-            .collect::<Vec<_>>();
+        let reference = expected_requests(&requests, input.sites);
         assert_eq!(diag.requests, reference);
         assert_eq!(report.refinements, count);
         // An identical nonzero endpoint has probability one even at the
@@ -556,6 +542,9 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
                             Arg::D(0.),
                             Arg::D(0.),
                             Arg::D(0.),
+                            Arg::I(1),
+                            Arg::I(checkpoint.len() as i32),
+                            Arg::I(0),
                         ],
                     )?;
                     exec.download(&mut trace, exec.ptr(&debug)?)?;
@@ -573,4 +562,175 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
             }
         }
     }
+}
+
+fn mpi_data(case: &str, list: &str, samples: i64) -> ExpertModeData {
+    let root = fixtures().join("gc_811").join(case);
+    let mut data = ExpertInput::parse_namelist(root.join(list))
+        .unwrap()
+        .prepare_phys_cal(
+            Some(&root.join("initial.def")),
+            None,
+            &mvmc_core::SingleProcessReducer,
+        )
+        .unwrap()
+        .data;
+    data.modpara.nvmc_sample = samples;
+    data.modpara.nvmc_warmup = 8;
+    data
+}
+
+#[test]
+fn stabilized_gc_rejects_invalid_chain_layouts() {
+    let mut data = mpi_data("ap", "namelist_pl.def", 32);
+    for chains in [0, usize::MAX, i32::MAX as usize] {
+        assert!(GcLanczos::prepare_chains(data.clone(), TABLE_SITES, chains).is_err());
+    }
+    data.modpara.nvmc_sample = 11;
+    assert!(GcLanczos::prepare_chains(data, TABLE_SITES, 2).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multichain_matches_c_mpi() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for (case, name, chains) in [
+        ("ap", "ap", 2),
+        ("general", "general", 2),
+        ("s1", "s1x3", 3),
+    ] {
+        let data = mpi_data(case, "namelist_pl.def", 32);
+        for limit in [TABLE_SITES, 0] {
+            let input = GcLanczos::prepare_chains(data.clone(), limit, chains).unwrap();
+            assert_eq!(input.streamed, limit == 0);
+            check_mpi(&mut engine, &input, name);
+        }
+    }
+}
+
+fn check_mpi(engine: &mut CudaEngine, input: &GcLanczos, name: &str) -> Diagnostics {
+    let base = fixtures().join("gc_824/multichain");
+    let expected = |suffix: &str| read(base.join(format!("{name}.{suffix}")));
+    let trace = (0..input.chains)
+        .map(|c| expected(&format!("{c}.state")))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .split_whitespace()
+        .map(|v| v.parse::<u64>().unwrap())
+        .collect::<Vec<_>>();
+    let before = raw_exec_counters();
+    let start = Instant::now();
+    let report = input.run(engine).unwrap();
+    let traffic = raw_exec_counters() - before;
+    eprintln!(
+        "GC MPI {name} streamed={} {:?} {traffic:?}",
+        input.streamed,
+        start.elapsed()
+    );
+    assert_eq!(traffic.upload_calls, 2);
+    assert_eq!(
+        traffic.download_calls,
+        2 + report.refinements as u64 + u64::from(report.refinements > 0)
+    );
+    assert_eq!(
+        traffic.download_bytes,
+        (input.blocks * 12 * 16
+            + input.output_len() * 8 * (1 + usize::from(report.refinements > 0))
+            + (4 + 2 * (input.words() - 1)) * 8 * report.refinements) as u64
+    );
+    let mut diag = Diagnostics::default();
+    let replay = input.execute(engine, None, Some(&mut diag)).unwrap();
+    let width = input.words() + 2;
+    assert_eq!(trace.len(), 2 * input.chains * input.samples * width);
+    assert_eq!(diag.trace.len(), trace.len());
+    for (i, (got, want)) in diag
+        .trace
+        .chunks_exact(width)
+        .zip(trace.chunks_exact(width))
+        .enumerate()
+    {
+        assert_eq!(
+            got,
+            want,
+            "{name} chain {} sample {}",
+            i / (2 * input.samples),
+            i % (2 * input.samples)
+        );
+    }
+    check_moments(&format!("multichain/{name}"), &diag, &report.fit);
+    for r in [&report, &replay] {
+        assert_numeric_text(&r.format_report(), &expected("dat"), ABS, REL, &[8], name);
+        check_number_text(name, &expected("number.dat"), r);
+    }
+    assert_eq!(report.refinements, diag.requests.len());
+    diag
+}
+
+#[cfg(feature = "gc-refinement")]
+fn expected_requests(requests: &str, sites: usize) -> Vec<RefinementRequest> {
+    requests
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let x = fields.next().unwrap().parse::<u64>().unwrap();
+            let y = fields.next().unwrap().parse::<u64>().unwrap();
+            let u = fields.next().unwrap().parse::<f64>().unwrap();
+            let zero = fields.next().unwrap() == "1";
+            if sites == 4 {
+                assert_eq!(zero, matches!(y, 0 | 255));
+            }
+            (
+                vec![x],
+                vec![y],
+                (u * ((1u64 << 53) as f64)) as u64,
+                fields.next().unwrap() == "1",
+            )
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multichain_refinement_resumes_only_the_requesting_chain() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let data = mpi_data("s1", "namelist_refine.def", 64);
+    for limit in [TABLE_SITES, 0] {
+        let input = GcLanczos::prepare_chains(data.clone(), limit, 2).unwrap();
+        #[cfg(not(feature = "gc-refinement"))]
+        assert!(matches!(input.run(&mut engine),Err(e) if e.contains("requires refinement")));
+        #[cfg(feature = "gc-refinement")]
+        {
+            let diag = check_mpi(&mut engine, &input, "refine");
+            for chain in 0..2 {
+                let text =
+                    read(fixtures().join(format!("gc_824/multichain/refine.{chain}.requests")));
+                let expected = expected_requests(&text, input.sites);
+                assert!(!expected.is_empty());
+                let actual = diag
+                    .request_chains
+                    .iter()
+                    .zip(&diag.requests)
+                    .filter(|(id, _)| **id == chain)
+                    .map(|(_, request)| request.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multichain_multiword_matches_c_mpi() {
+    let root = fixtures().join("gc_824/general65");
+    let input = GcLanczos::from_input_with_chains(
+        ExpertInput::parse_namelist(root.join("namelist_pl.def")).unwrap(),
+        &root.join("initial.def"),
+        2,
+    )
+    .unwrap();
+    assert_eq!(input.words(), 3);
+    assert_eq!(input.blocks, 8);
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    check_mpi(&mut engine, &input, "general65");
 }

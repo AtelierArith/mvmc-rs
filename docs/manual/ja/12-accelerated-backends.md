@@ -61,7 +61,7 @@ CPU と CUDA の直接法 SR は Gram 積の配置 (`SrProduct::gram`) を共有
 
 - **`gpu/mvmc-gpu-cuda` から**ビルドします(`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`)。
 - **`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]`** は通常の物理量計算で全体平均、`energy_windows.dat`、エネルギーの二次モーメント、`sampling.txt` を書き出します。出力には新しいディレクトリを指定します。CPU ランナーは `mvmc` です。
-- **粒子数固定の安定化 Power-Lanczos**（`NLanczosMode=1`、`NLanczosEstimatorMode=1`）では、`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --chains 2` を実行すると、1 枚の GPU 上で係数決定と最終評価の各段階に独立したチェーンを 2 本ずつ使います。`NSplitSize=1` のまま、各チェーンでビンごとに `NVMCSample` 個を採取します。この例では合計 `2 × NVMCSample` 個から共通の係数を求め、さらに同数のサンプルで最終評価を行います。既定は 1 本です。ビンごとに `HEAD_pl_out_NNN.dat` を 1 ファイル出力します。`--walkers`、`--green-windows`、`--gc-c-replay` は併用できません。
+- **カノニカル・グランドカノニカルの安定化 Power-Lanczos**（`NLanczosMode=1`、`NLanczosEstimatorMode=1`）では、`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --chains 2` を実行すると、1 枚の GPU 上で係数決定と最終評価の各段階に独立したチェーンを 2 本ずつ使います。`NSplitSize=1` のまま、各チェーンでビンごとに `NVMCSample` 個を採取します。この例では合計 `2 × NVMCSample` 個から共通の係数を求め、さらに同数のサンプルで最終評価を行います。既定は 1 本です。ビンごとに `HEAD_pl_out_NNN.dat` を 1 ファイル出力します。グランドカノニカルでは粒子数の統計量も `HEAD_gc_pl_number_NNN.dat` に出力します。`--walkers`、`--green-windows`、`--gc-c-replay` は併用できません。
 - 常駐最適化はライブラリ呼び出し `mvmc_gpu_cuda::opt::run_gpu_para_opt_from_namelist` です。ベンチマークでは `examples/resident_opt_worker.rs` と `examples/resident_physcal_worker.rs` が 2 つのランナーを駆動します([gpu-resident-opt.md](../../design/gpu-resident-opt.md)、[gpu-resident-physcal.md](../../design/gpu-resident-physcal.md))。
 - CUDA 実行の要件: CUDA ドライバ(`libcuda`)と、実行時の NVRTC、cuBLAS、cuSOLVER、cuRAND(`dlopen` で読み込まれ、*ビルド*にはツールキット不要)。tenferro のリンクはホステッドランナーのディスクを使い切ることがあるため、単体ワークスペースは `debug = 0` にしています。
 
@@ -133,7 +133,7 @@ CG はステップごとには**比較しません**。サンプリングされ�
 ## 12.7 既知の制限
 
 - **CPU の線形代数。** 通常軌道の BackFlow は tenferro の LU 分解と三角求解を使います。グランドカノニカル法では逆行列が不安定な場合に余因子計算へ切り替えます。UHF と安定化 Lanczos は tenferro のエルミート固有値ソルバーを使います。通常の第 2 段は一般化固有値問題と失敗時の情報が必要なため LAPACK を使います。Pfaffian の歪対称分解には PfaPack を使います。
-- **常駐 GPU ランナー** は実数・複素数の通常軌道と一般軌道に対応し、併用できる設定には制約があります。[Opt の制約](../../design/gpu-resident-opt.md) と [PhysCal の制約](../../design/gpu-resident-physcal.md) を確認してください。安定化 Power-Lanczos は SplitMix64 を使います。[グランドカノニカル版の安定化 PhysCal](../../design/gpu-gc-stabilized.md) は各段階で 1 本のチェーンを実行し、`--chains` を受け付けません。
+- **常駐 GPU ランナー** は実数・複素数の通常軌道と一般軌道に対応し、併用できる設定には制約があります。[Opt の制約](../../design/gpu-resident-opt.md)、[PhysCal の制約](../../design/gpu-resident-physcal.md)、[グランドカノニカル版の安定化 PhysCal](../../design/gpu-gc-stabilized.md) を確認してください。安定化 Power-Lanczos は SplitMix64 を使います。
 - **RTX 3060 の FP64。** 記録された GPU の測定値は、FP64 が FP32 の 1/64 のカードによるものです。データセンター向け GPU では比率が変わると見込まれます。
 - **CI に GPU なし。** CUDA ゲートはセルフホストランナー上のオプションです。設計文書の GPU の数値はローカル実行によるものです。
 

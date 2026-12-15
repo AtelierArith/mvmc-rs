@@ -1,0 +1,145 @@
+# gc_power_lanczos_number source=final error=conditional_fixed_coefficients sites=65 chains=2 samples_per_chain=8 final_samples=16 blocks=8
+# c0_re=-9.999991982834083304e-01 c0_im=-1.266267167908011236e-03 c1_re=2.699751579087329018e-02 c1_im=0.000000000000000000e+00
+# summary N_mean N_se N2_mean N2_se N_var total_samples
+summary 6.162500000000000000e+01 1.657639242158213788e+00 3.832750000000000000e+03 2.009409783635838664e+02 3.510937500000000000e+01 16
+# hist N count
+hist 0 0
+hist 1 0
+hist 2 0
+hist 3 0
+hist 4 0
+hist 5 0
+hist 6 0
+hist 7 0
+hist 8 0
+hist 9 0
+hist 10 0
+hist 11 0
+hist 12 0
+hist 13 0
+hist 14 0
+hist 15 0
+hist 16 0
+hist 17 0
+hist 18 0
+hist 19 0
+hist 20 0
+hist 21 0
+hist 22 0
+hist 23 0
+hist 24 0
+hist 25 0
+hist 26 0
+hist 27 0
+hist 28 0
+hist 29 0
+hist 30 0
+hist 31 0
+hist 32 0
+hist 33 0
+hist 34 0
+hist 35 0
+hist 36 0
+hist 37 0
+hist 38 0
+hist 39 0
+hist 40 0
+hist 41 0
+hist 42 0
+hist 43 0
+hist 44 0
+hist 45 0
+hist 46 0
+hist 47 0
+hist 48 0
+hist 49 0
+hist 50 0
+hist 51 0
+hist 52 2
+hist 53 0
+hist 54 0
+hist 55 0
+hist 56 2
+hist 57 0
+hist 58 0
+hist 59 0
+hist 60 4
+hist 61 0
+hist 62 3
+hist 63 0
+hist 64 1
+hist 65 0
+hist 66 0
+hist 67 0
+hist 68 2
+hist 69 0
+hist 70 0
+hist 71 0
+hist 72 2
+hist 73 0
+hist 74 0
+hist 75 0
+hist 76 0
+hist 77 0
+hist 78 0
+hist 79 0
+hist 80 0
+hist 81 0
+hist 82 0
+hist 83 0
+hist 84 0
+hist 85 0
+hist 86 0
+hist 87 0
+hist 88 0
+hist 89 0
+hist 90 0
+hist 91 0
+hist 92 0
+hist 93 0
+hist 94 0
+hist 95 0
+hist 96 0
+hist 97 0
+hist 98 0
+hist 99 0
+hist 100 0
+hist 101 0
+hist 102 0
+hist 103 0
+hist 104 0
+hist 105 0
+hist 106 0
+hist 107 0
+hist 108 0
+hist 109 0
+hist 110 0
+hist 111 0
+hist 112 0
+hist 113 0
+hist 114 0
+hist 115 0
+hist 116 0
+hist 117 0
+hist 118 0
+hist 119 0
+hist 120 0
+hist 121 0
+hist 122 0
+hist 123 0
+hist 124 0
+hist 125 0
+hist 126 0
+hist 127 0
+hist 128 0
+hist 129 0
+hist 130 0
+# block global_block_id count sum_N sum_N2
+block 0 2 1.240000000000000000e+02 7.760000000000000000e+03
+block 1 2 1.320000000000000000e+02 8.784000000000000000e+03
+block 2 2 1.220000000000000000e+02 7.444000000000000000e+03
+block 3 2 1.040000000000000000e+02 5.408000000000000000e+03
+block 4 2 1.180000000000000000e+02 6.980000000000000000e+03
+block 5 2 1.240000000000000000e+02 7.696000000000000000e+03
+block 6 2 1.340000000000000000e+02 9.028000000000000000e+03
+block 7 2 1.280000000000000000e+02 8.224000000000000000e+03

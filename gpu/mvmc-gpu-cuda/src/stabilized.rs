@@ -29,6 +29,8 @@ macro_rules! canonical_source {
             "\n",
             include_str!("stabilized_amplitudes.cu"),
             "\n",
+            include_str!("stabilized_reduce.cuh"),
+            "\n",
             include_str!("stabilized_measure.cu"),
             "\n",
             include_str!("stabilized_potential.cuh"),
@@ -698,6 +700,8 @@ impl CanonicalLanczos {
                                     Arg::P(exec.ptr(&output)?),
                                     Arg::I(self.chains as i32),
                                     Arg::I(self.samples as i32),
+                                    Arg::I(FINAL_LEN as i32),
+                                    Arg::I(4),
                                 ],
                             )?;
                         }
