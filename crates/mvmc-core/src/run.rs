@@ -465,6 +465,13 @@ impl ExpertInput {
         (self.data, self.namelist_path)
     }
 
+    /// Set the base seed before a resident backend consumes the parsed input.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u32) -> Self {
+        self.data.modpara.rnd_seed = i64::from(seed);
+        self
+    }
+
     /// Inspect the same definitions that the runner will consume.
     pub fn data(&self) -> &ExpertModeData {
         &self.data
@@ -620,7 +627,6 @@ fn prepare_phys_cal_input<R: Reducer + ?Sized>(
     seed: Option<i64>,
     reducer: &R,
 ) -> Result<PhysCalPreparation, String> {
-    let seed_offset = reducer.seed_offset();
     let Some(opt_para_path) = opt_para_path else {
         // Without a fixed file, consume InitParameter before overlays on the actual RNG.
         let ExpertInput {
@@ -628,8 +634,7 @@ fn prepare_phys_cal_input<R: Reducer + ?Sized>(
             namelist_path,
             ..
         } = collective_result(input, reducer, "PhysCal parse")?;
-        let actual_seed = resolve_rnd_seed(data.modpara.rnd_seed, seed, seed_offset, reducer)?;
-        let mut rng = seeded_rng_with_reducer(actual_seed, reducer)?;
+        let mut rng = phys_cal_rng(&mut data, seed, reducer)?;
         let loaded = (|| {
             init_parameter(&mut data, &mut rng).map_err(str::to_string)?;
             apply_input_parameters(&mut data, &namelist_path)?;
@@ -651,10 +656,9 @@ fn prepare_phys_cal_input<R: Reducer + ?Sized>(
         crate::validation::validate_reducer_rank(&data, reducer)?;
         Ok((data, n_para_consumed))
     })();
-    let (data, n_para_consumed) =
+    let (mut data, n_para_consumed) =
         collective_result(loaded, reducer, "PhysCal parse/load/validation")?;
-    let actual_seed = resolve_rnd_seed(data.modpara.rnd_seed, seed, seed_offset, reducer)?;
-    let rng = seeded_rng_with_reducer(actual_seed, reducer)?;
+    let rng = phys_cal_rng(&mut data, seed, reducer)?;
     observe_physcal_lifecycle("seeded", &data, Some(&rng), Some(n_para_consumed));
     Ok(PhysCalPreparation {
         data,
@@ -2199,15 +2203,45 @@ pub fn resolve_rnd_seed<R: Reducer + ?Sized>(
     group1: usize,
     reducer: &R,
 ) -> Result<i64, String> {
-    resolve_seed_with_reducer(rnd_seed, seed_override, group1, reducer, || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| format!("cannot resolve time-based RndSeed: {error}"))
-            .and_then(|duration| {
-                i64::try_from(duration.as_secs())
-                    .map_err(|error| format!("cannot convert time-based RndSeed: {error}"))
-            })
-    })
+    Ok(resolve_seed_with_reducer(rnd_seed, seed_override, group1, reducer, unix_seconds)?.local)
+}
+
+#[derive(Debug)]
+struct ResolvedSeed {
+    base: i64,
+    local: i64,
+}
+
+fn phys_cal_rng<R: Reducer + ?Sized>(
+    data: &mut ExpertModeData,
+    seed: Option<i64>,
+    reducer: &R,
+) -> Result<Sfmt19937Rng, String> {
+    let p = &mut data.modpara;
+    let resolved = resolve_seed_with_reducer(
+        p.rnd_seed,
+        seed,
+        reducer.seed_offset(),
+        reducer,
+        unix_seconds,
+    )?;
+    let rng = seeded_rng_with_reducer(resolved.local, reducer)?;
+    if p.lanczos_mode == 1 && p.lanczos_estimator_mode == 1 {
+        // Stabilized streams mix the group index separately from the base
+        // seed. Only the SFMT initialization above adds the group offset.
+        p.rnd_seed = resolved.base;
+    }
+    Ok(rng)
+}
+
+fn unix_seconds() -> Result<i64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("cannot resolve time-based RndSeed: {error}"))
+        .and_then(|duration| {
+            i64::try_from(duration.as_secs())
+                .map_err(|error| format!("cannot convert time-based RndSeed: {error}"))
+        })
 }
 
 fn resolve_seed_with_reducer<R: Reducer + ?Sized>(
@@ -2216,7 +2250,7 @@ fn resolve_seed_with_reducer<R: Reducer + ?Sized>(
     group1: usize,
     reducer: &R,
     unix_seconds: impl FnOnce() -> Result<i64, String>,
-) -> Result<i64, String> {
+) -> Result<ResolvedSeed, String> {
     let group1_result = i64::try_from(group1)
         .map_err(|_| format!("MPI seed offset {group1} does not fit in the seed offset"));
     if reducer.any_failure(group1_result.is_err()) {
@@ -2250,7 +2284,10 @@ fn resolve_seed_with_reducer<R: Reducer + ?Sized>(
     } else {
         rnd_seed
     };
-    Ok(base.wrapping_add(group1))
+    Ok(ResolvedSeed {
+        base,
+        local: base.wrapping_add(group1),
+    })
 }
 
 fn seeded_rng(seed: i64) -> Result<Sfmt19937Rng, String> {

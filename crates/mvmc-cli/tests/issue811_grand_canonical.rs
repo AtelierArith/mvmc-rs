@@ -123,3 +123,60 @@ fn explicit_opttrans_is_rejected_even_without_a_definition_file() {
         assert!(err.contains(reason) && err.contains("OptTrans"), "{err}");
     }
 }
+
+#[test]
+fn gc_cli_seed_overrides_modpara_and_matches_c() {
+    let inputs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/ap");
+    for suffix in ["", "_pl"] {
+        for seed in [42, -1] {
+            let work = Work(std::env::temp_dir().join(format!(
+                "mvmc-gc-seed{suffix}-{seed}-{}",
+                std::process::id()
+            )));
+            fs::create_dir(&work.0).unwrap();
+            for entry in fs::read_dir(&inputs).unwrap() {
+                let file = entry.unwrap();
+                if file.path().extension().is_some_and(|ext| ext == "def") {
+                    fs::copy(file.path(), work.0.join(file.file_name())).unwrap();
+                }
+            }
+            let path = work.0.join(format!("modpara{suffix}.def"));
+            let text = fs::read_to_string(&path).unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("RndSeed "))
+                .unwrap();
+            assert_eq!(line.split_whitespace().nth(1), Some("91807"));
+            fs::write(path, text.replace(line, &format!("RndSeed {seed}"))).unwrap();
+
+            let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+                .current_dir(&work.0)
+                .arg("-e")
+                .arg(format!("namelist{suffix}.def"))
+                .args(["initial.def", "--seed", "91807", "--out-dir", "output"])
+                .env("OPENBLAS_NUM_THREADS", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "modpara{suffix}.def RndSeed {seed}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let compare = |file: &str, abs, rel| {
+                let actual = fs::read_to_string(work.0.join("output").join(file)).unwrap();
+                let expected =
+                    fs::read_to_string(inputs.join(format!("expected{suffix}")).join(file))
+                        .unwrap();
+                numerical_comparison::assert_numeric_text(&actual, &expected, abs, rel, &[], file);
+            };
+            // Same 64-sample bounds as the ordinary GC and stabilized GEVP checks.
+            if suffix == "_pl" {
+                compare("zvo_pl_out_001.dat", 1e-12, 1e-13);
+            } else {
+                compare("zvo_out_001.dat", 1e-13, 1e-12);
+                compare("zvo_gc.dat", 1e-14, 1e-14);
+            }
+        }
+    }
+}

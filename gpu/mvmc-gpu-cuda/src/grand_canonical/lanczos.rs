@@ -109,6 +109,11 @@ struct Diagnostics {
 }
 
 impl GcLanczos {
+    /// Resolved seed shared by all chains and bins, before domain separation.
+    pub fn base_seed(&self) -> u32 {
+        self.bins.base_seed
+    }
+
     /// Load an Expert input with fixed variational parameters.
     pub fn from_input(input: ExpertInput, restart: &Path) -> Result<Self, String> {
         Self::from_input_with_chains(input, restart, 1)

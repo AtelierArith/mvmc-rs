@@ -128,8 +128,9 @@ fn negative_clock_and_asymmetric_runner_failures() {
         })
         .unwrap();
         assert_eq!(clocks.get(), usize::from(world.is_root()));
-        assert_eq!(seed, 1_700_000_000 + reducer.seed_offset() as i64);
-        let mut actual = seeded_rng_with_reducer(seed, reducer).unwrap();
+        assert_eq!(seed.base, 1_700_000_000);
+        assert_eq!(seed.local, 1_700_000_000 + reducer.seed_offset() as i64);
+        let mut actual = seeded_rng_with_reducer(seed.local, reducer).unwrap();
         let mut expected = Sfmt19937Rng::new((1_700_000_000 + reducer.seed_offset()) as u32);
         for _ in 0..624 {
             assert_eq!(actual.gen_rand32(), expected.gen_rand32(), "{case}");
