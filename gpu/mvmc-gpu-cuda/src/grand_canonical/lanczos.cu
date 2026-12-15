@@ -63,6 +63,7 @@ struct GcKrylovSector {
     if (!kind) return uniform(rng);
     int a, b;
     if ((spin > 0 || triplet) && kind <= 8) {
+      if (ns < 2) return key;
       int c, d;
       pair(ns, rng, a, b);
       pair(ns, rng, c, d);
@@ -98,6 +99,8 @@ struct GcKrylovSector {
       if (key.occupied(a) != key.occupied(b)) return key;
     } else {
       const int shift = ns * rng.bounded(2);
+      // C draws the spin before a one-site exchange becomes a self-loop.
+      if (ns < 2) return key;
       pair(ns,rng,a,b);
       a += shift; b += shift;
       if (key.occupied(a) == key.occupied(b)) return key;

@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 2–512 sites
+covers the broader stabilized estimator. This driver handles 1–512 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires
 positive NDataQtySmp and positive NSplitSize. The [base seed](gpu-resident-physcal.md#stabilized-seeds-1081)
@@ -409,3 +409,18 @@ cargo nextest run --locked --run-ignored all --test-threads 1 \
   --success-output immediate \
   -E 'test(stabilized_gc_multiword_general512) | test(stabilized_gc_full_word_resume)'
 ```
+
+## One site (#1084)
+
+A projected move requiring two distinct sites returns the current state
+immediately. A same-spin exchange still draws the spin before returning.
+This preserves the C SplitMix stream without requesting a zero-width draw.
+The [C 1.5.0 fixtures](../../tests/fixtures/gc_824/README.md#one-site-cases-1084)
+exercise both retained ranks, including a final chain visiting both the
+vacuum and the doubly occupied state. Both the compact and streamed evaluators
+use the existing tenferro fit.
+
+On an RTX 3060 with a warm kernel cache, one projected 64-sample run took
+5.22 ms compact and 15.33 ms streamed including preparation. Each made
+two uploads (520 and 608 bytes respectively), two downloads (3,776 bytes
+total each) and four synchronizations. These are single-run diagnostics.

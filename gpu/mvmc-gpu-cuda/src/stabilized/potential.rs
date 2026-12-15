@@ -5,7 +5,7 @@ use mvmc_core::ExpertModeData;
 pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), String> {
     let ns = usize::try_from(data.modpara.nsite)
         .ok()
-        .filter(|n| (2..=super::MAX_SITES as usize).contains(n))
+        .filter(|n| (1..=super::MAX_SITES as usize).contains(n))
         .ok_or("invalid streamed site count")?;
     let l = data.projection_layout();
     let start = packed.len();

@@ -10,7 +10,7 @@ The Linux x86_64 serial build on witch used GCC/G++/GFortran 13.3.0,
 OpenBLAS 0.3.26, one thread, no GEMMT, MPI or refinement, and
 `-O3 -DNDEBUG -fopenmp -fno-fast-math -ffp-contract=off`.
 
-Each state file lists 64 coefficient-chain and 64 final-chain samples.
+The original #811 state files list 64 coefficient samples and 64 final samples each.
 Columns give the occupied spin-orbital bit mask, SplitMix64 state and draw
 count. Each moments file records the three pilot log scales, two complex
 coefficients in the scaled basis and packed upper triangles of S, K,
@@ -40,7 +40,7 @@ gcc -I"$work/src/mVMC" $(sed -nE 's/^C_(DEFINES|INCLUDES|FLAGS) = (.*)/\2/p' CMa
 sed -e "s@CMakeFiles/vmc.out.dir/power_lanczos_stabilized.c.o@$tmp/probe.o@" -e "s@-o vmc.out@-o $tmp/probe.out@" CMakeFiles/vmc.out.dir/link.txt > "$tmp/link"
 bash "$tmp/link"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-for case_name in general ap s1 general2 general5 ap6 ap10 s1x6 ap16 general16; do
+for case_name in general ap s1 general1 ap1 ap1-short general2 general5 ap6 ap10 s1x6 ap16 general16; do
     root="$repo/tests/fixtures/gc_811/$case_name"
     if [[ ! -d "$root" ]]; then root="$dst/$case_name"; fi
     mkdir "$tmp/$case_name"
@@ -163,3 +163,31 @@ The 496 general parameters in `general16` use half of each real and
 imaginary value to keep the final chain near half filling. Both cases
 retain the original Gutzwiller parameter and automatic sector selection.
 The measured overlap condition numbers are 28.73 and 41.17 respectively.
+
+## One-site cases (#1084)
+
+These serial C mVMC 1.5.0 runs use the same source, build and diagnostic
+object described [above](#regeneration). To regenerate just these three
+cases, use `for case_name in general1 ap1 ap1-short; do` in that script.
+The input directory for each case contains the unmodified C energy and
+particle-number reports in `expected_pl`. The probe reproduced both reports
+and supplied the sibling `.state` and `.moments` files.
+
+All cases start with two particles, seed 1, interval one, a Gutzwiller
+parameter of −0.19 and a complex pairing amplitude of 1.125 + 0.125i.
+Both diagonal transfer parameters equal 0.25. The two allowed masks are
+0 (vacuum) and 3 (double occupancy), with energies 0 and U − 0.5.
+
+| Case | Pairing | U | Warmup | Samples per stage | Blocks | Retained rank |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| general1 | General | −1.25 | 8 | 64 | 16 | 2 |
+| ap1 | Antiparallel, spin projected | −0.5 | 8 | 64 | 16 | 2 |
+| ap1-short | Antiparallel | 1.25 | 0 | 8 | 4 | 1 |
+
+The spin projection in `ap1` uses four Gauss–Legendre points and total
+spin zero. Its doubly occupied state has energy exactly −1. Both
+rank-two fits sample only double occupancy in the final stage.
+In `ap1-short`, all eight coefficient samples are doubly occupied.
+The final stage visits the vacuum once and double occupancy seven times,
+giving mean particle number 1.75 and mean energy 0.65625. Each state
+file lists the coefficient stage first and the final stage second.

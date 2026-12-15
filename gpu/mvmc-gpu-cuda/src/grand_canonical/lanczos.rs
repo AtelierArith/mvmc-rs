@@ -53,7 +53,7 @@ const KERNELS: &[&str] = &[
 const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for 2-512 site stabilized GC bins, general or antiparallel.
+/// Input for 1-512 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     streamed: bool,
@@ -144,21 +144,21 @@ impl GcLanczos {
         limit: usize,
         chains: usize,
     ) -> Result<Self, String> {
-        mvmc_core::validation::validate_phys_cal(&data)?;
         let p = &data.modpara;
         if !p.grand_canonical
             || p.vmc_calc_mode != 1
             || p.lanczos_mode != 1
             || p.lanczos_estimator_mode != 1
             || p.lanczos_step != 1
-            || !(2..=crate::stabilized::MAX_SITES).contains(&p.nsite)
+            || !(1..=crate::stabilized::MAX_SITES).contains(&p.nsite)
             || data.independent_lanczos()
         {
             return Err(
-                "resident stabilized GC requires a first-step PhysCal input with 2-512 sites"
+                "resident stabilized GC requires a first-step PhysCal input with 1-512 sites"
                     .into(),
             );
         }
+        mvmc_core::validation::validate_phys_cal(&data)?;
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
         let streamed = sites > limit.min(TABLE_SITES);
@@ -371,7 +371,7 @@ impl GcLanczos {
         // sector. Reuse one device matrix after the sample series for
         // endpoints beyond the static shared-memory limit.
         let (source, scratch) = match self.sites {
-            2..=16 => (gc_source!(16, 16), 0),
+            1..=16 => (gc_source!(16, 16), 0),
             17..=24 => (gc_source!(24, 24), 0),
             25..=32 => (gc_source!(32, 24), 2 * (2 * self.sites).pow(2)),
             33..=64 => (gc_source!(64, 24), 2 * (2 * self.sites).pow(2)),
