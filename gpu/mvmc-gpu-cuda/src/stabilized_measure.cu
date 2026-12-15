@@ -73,35 +73,6 @@ __device__ void canonical_moments(int count, int width, int d, const int* sample
 }
 
 
-__device__ void canonical_ess(int count, const double* series, double mean, double* result) {
-  const int tid = threadIdx.x;
-  __shared__ double covariance[256];
-  __shared__ int done;
-  // Geyer's initial positive sequence. Each lane sums one lag in
-  // chronological order, with the same divisor at all lags.
-  double pairs = 0., variance = 0.;
-  for (long long base = 0; base < count; base += blockDim.x) {
-    const long long lag = base + tid;
-    double sum = 0.;
-    for (int k = 0; k < count - lag; ++k)
-      sum += (series[k] - mean) * (series[k + lag] - mean);
-    covariance[tid] = sum / count;
-    __syncthreads();
-    if (tid == 0) {
-      if (!base) variance = covariance[0];
-      done = !(variance > 0.);
-      // For odd counts the missing last lag contributes zero.
-      for (int k = 0; !done && k < blockDim.x && base + k < count; k += 2) {
-        double p = (covariance[k] + covariance[k+1]) / variance;
-        if (p > 0.) pairs += p;
-        else done = 1;
-      }
-    }
-    __syncthreads();
-    if (done) break;
-  }
-  if (!tid) result[36] = isfinite(mean) ? count / fmax(1.0, 2 * pairs - 1) : mean;
-}
 
 __device__ CanonicalWord canonical_mask(const int* occ, int ns) {
   CanonicalWord mask = 0;
@@ -253,5 +224,5 @@ extern "C" __global__ void final_stabilized(
     mean /= count;
   }
   __syncthreads();
-  canonical_ess(count, series, mean, result);
+  stabilized_ess(count, series, mean, result);
 }

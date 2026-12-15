@@ -209,7 +209,7 @@ extern "C" __global__ void streamed_stabilized(
   __syncthreads();
   if (coeff) {
     mean = streamed_broadcast(mean);
-    canonical_ess(count, series, mean/count, result);
+    stabilized_ess(count, series, mean/count, result);
   } else {
     canonical_moments(count, width, d, nullptr, table, result, series, blocks, independent ? 2 : 1);
   }

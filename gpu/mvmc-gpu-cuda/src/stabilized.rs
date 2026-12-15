@@ -31,6 +31,8 @@ macro_rules! canonical_source {
             "\n",
             include_str!("stabilized_reduce.cuh"),
             "\n",
+            include_str!("stabilized_ess.cuh"),
+            "\n",
             include_str!("stabilized_measure.cu"),
             "\n",
             include_str!("stabilized_potential.cuh"),
@@ -547,7 +549,7 @@ impl CanonicalLanczos {
                 Arg::I(self.independent.into()),
             ]
         };
-        // Use more warps for large trailing matrices. canonical_ess holds up to 256 lags.
+        // Use more warps for large trailing matrices. stabilized_ess holds up to 256 lags.
         let streamed_threads = if self.ne >= 32 { 256 } else { 32 };
         // A streamed block retains only the sampled columns and guides.
         // A null coefficient pointer selects the pilot and coefficient chain.
@@ -888,21 +890,34 @@ fn stabilized_ess_uses_the_chain_mean_beyond_the_first_warp() {
         + r#"
 extern "C" __global__ void ramp_ess(double* result) {
   __shared__ double series[128];
+  if (blockIdx.x == 1) {
+    if (threadIdx.x < 64) series[threadIdx.x] = -1.7;
+    __syncthreads();
+    stabilized_ess(64, series, -1.7000000000000017, result + 37);
+    return;
+  }
+  if (blockIdx.x == 2) {
+    constexpr double eps = 2.220446049250313e-16;
+    if (threadIdx.x < 8) series[threadIdx.x] = threadIdx.x < 4 ? -eps : eps;
+    __syncthreads();
+    stabilized_ess(8, series, 0., result + 74);
+    return;
+  }
   if (threadIdx.x < 128) series[threadIdx.x] = threadIdx.x + 1;
   __syncthreads();
   const double mean = streamed_broadcast(threadIdx.x ? 0. : 64.5);
-  canonical_ess(128, series, mean, result);
+  stabilized_ess(128, series, mean, result);
 }
 "#;
-    let mut result = [0.0_f64; 37];
+    let mut result = [0.0_f64; 3 * 37];
     with_raw_exec(&mut engine, "stabilized.ramp", |exec| {
         let output = exec.alloc_f64(result.len())?;
         let module = super::load_module(exec, &source, &["ramp_ess"])?;
-        // SAFETY: One block produces the ESS in slot 36 of the report.
+        // SAFETY: Each block writes slot 36 of its own 37-value report.
         unsafe {
             exec.launch(
                 module.function("ramp_ess")?,
-                (1, 1, 1),
+                (3, 1, 1),
                 256,
                 0,
                 &[Arg::P(exec.ptr(&output)?)],
@@ -911,6 +926,9 @@ extern "C" __global__ void ramp_ess(double* result) {
         }
     })
     .unwrap();
+    assert!((result[73] - 64.).abs() < 1e-13);
+    // Same two-level series as the CPU test. The first two lag pairs sum to 14/8.
+    assert!((result[110] - 3.2).abs() < 1e-14);
     // For y[i] = 2i - 127, sum y[i] y[i+k] = (128-k)(128²-1-256k-2k²)/3.
     // Lag pairs stay positive through (46,47). Allow roundoff in 24 ratios.
     let expected = 128. * 699008. / (2. * 15919864. - 699008.);
