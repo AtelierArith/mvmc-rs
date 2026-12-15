@@ -61,46 +61,83 @@ fn resident_backflow_opttrans_requires_one_fsz_sector() {
     );
 }
 
-#[test]
-fn resident_backflow_rejects_doublon_holon_with_normal_orbitals() {
-    use mvmc_expert_parsers::types::{DoublonHolon2SiteIndex, DoublonHolon4SiteIndex};
+const DH_CASES: [(&str, &str); 4] = [
+    ("backflow_dh_1117/normal_real.def", "normal_real.dat"),
+    ("backflow_dh_1117/normal_complex.def", "normal_complex.dat"),
+    ("backflow_dh_1117/general_real.def", "general_real.dat"),
+    (
+        "backflow_dh_1117/general_complex.def",
+        "general_complex.dat",
+    ),
+];
 
-    let base = fixtures().join("backflow_805/inputs");
-    for (input, initial) in [
-        ("namelist.def", "init.dat"),
-        ("namelist_complex.def", "complex.dat"),
-    ] {
+#[test]
+fn resident_backflow_places_dh_before_backflow_and_slater() {
+    let values = std::fs::read_to_string(fixtures().join("backflow_dh_1117/dh.dat")).unwrap();
+    let expected: Vec<f64> = values
+        .split_whitespace()
+        .step_by(3)
+        .map(|s| s.parse().unwrap())
+        .collect();
+    for (name, initial) in DH_CASES {
+        let path = fixtures().join(name);
         let model = Model::prepare_physcal(
-            &base.join(input),
+            &path,
             &OptConfig::default(),
-            Some(&base.join(initial)),
+            Some(&path.with_file_name(initial)),
         )
         .unwrap();
-        assert!(!model.fsz);
-        let mut dh2 = model.data.clone();
-        dh2.doublon_holon_2site_indices
-            .push(DoublonHolon2SiteIndex {
-                neighbors: (0..4).map(|i| [(i + 1) % 4, (i + 3) % 4]).collect(),
-            });
-        dh2.doublon_holon_2site_params = vec![0.0.into(); 6];
-        let mut dh4 = model.data;
-        dh4.doublon_holon_4site_indices
-            .push(DoublonHolon4SiteIndex {
-                neighbors: (0..4)
-                    .map(|i| [(i + 1) % 4, (i + 2) % 4, (i + 3) % 4, i])
-                    .collect(),
-            });
-        dh4.doublon_holon_4site_params = vec![0.0.into(); 10];
-        for data in [dh2, dh4] {
-            let error = Model::from_data(data, model.seed)
-                .err()
-                .expect("accepted DH BackFlow");
-            assert_eq!(
-                error,
-                "resident BackFlow does not support DH2/DH4 projections"
-            );
-        }
+        assert_eq!(model.fsz, name.contains("general"));
+        assert_eq!(
+            mvmc_core::get_all_complex_flag(&model.data).unwrap(),
+            name.contains("complex")
+        );
+        assert_eq!((model.n2, model.n4, model.nproj), (1, 1, 16));
+        assert!(complex(&model.parameters)[..16].iter().all(|z| z.re != 0.0));
+        super::tests::close(
+            name,
+            &model.projection(),
+            &expected,
+            f64::EPSILON,
+            f64::EPSILON,
+        );
+        assert_eq!(
+            model.data.slater_offset(),
+            16 + model.data.count_backflow_parameters()
+        );
+        assert_eq!(model.flags[2 * model.nproj + 1], 0);
     }
+}
+
+fn check_dh_update(name: &str, m: &Model, update: &[f64], after: &[f64]) {
+    for (label, mut block) in [
+        ("DH2", m.ng..m.ng + 6),
+        ("DH4", m.ng + 6..m.nproj),
+        ("BackFlow", m.nproj..m.data.slater_offset()),
+    ] {
+        assert!(
+            block.any(|p| update[2 * p] != 0.),
+            "{name}: no {label} update"
+        );
+    }
+    // Apply the device increment to the initial parameters, then independently
+    // shift DH groups and normalize Slater using C's parameter layout.
+    let pre: Vec<_> = complex(&m.parameters)
+        .into_iter()
+        .zip(complex(update))
+        .map(|(p, u)| p + u)
+        .collect();
+    let mut data = m.data.clone();
+    mvmc_core::unpack_parameters(&mut data, &pre).unwrap();
+    mvmc_core::sync::sync_modified_parameter_local(&mut data, true);
+    let expected: Vec<_> = mvmc_core::pack_parameters(&data)
+        .unwrap()
+        .into_iter()
+        .flat_map(|z| [z.re, z.im])
+        .collect();
+    // As in complex_tests, allow for the CUDA hypot in the Slater scale.
+    let (ratio, _) = super::dh_tests::worst(after, &expected, 1e-15, 4.0 * f64::EPSILON);
+    assert!(ratio <= 1., "{name}: gauge ratio {ratio:e}");
 }
 
 fn assert_tape_hops(
@@ -159,11 +196,14 @@ fn resident_backflow_normal_and_general_match_cpu() {
             "initial_complex.dat",
         ),
         ("backflow_opttrans_809/namelist_phys.def", "initial.dat"),
-    ] {
+    ]
+    .into_iter()
+    .chain(DH_CASES)
+    {
         let path = root.join(name);
         let mut model =
             Model::prepare_physcal(&path, &config, Some(&path.with_file_name(initial))).unwrap();
-        if name.contains("ap_complex") {
+        if name.contains("ap_complex") || name.ends_with("normal_complex.def") {
             // Exercise a nonzero projection ratio and the parameter offset of
             // BackFlow after a conventional projection coefficient.
             let mut data = model.data;
@@ -221,6 +261,9 @@ fn resident_backflow_normal_and_general_match_cpu() {
         let residual = complex_sr_backward_error(m, &derivatives, &energy, &update);
         assert!(residual < 1e-11, "{name}: SR backward error {residual:e}");
         assert_eq!(complex(&after)[m.nproj].im, 0.);
+        if m.n2 != 0 {
+            check_dh_update(name, m, &update, &after);
+        }
         if m.nopt > 0 {
             let weight = complex(&after)[m.np - 1];
             assert!((weight.norm() - 1.0).abs() <= 1e-14);
@@ -242,7 +285,10 @@ fn resident_backflow_preserves_xorwow_draw_order() {
     for (input, initial) in [
         ("backflow_805/inputs/namelist_ap_complex.def", "complex.dat"),
         ("backflow_opttrans_809/namelist_phys.def", "initial.dat"),
-    ] {
+    ]
+    .into_iter()
+    .chain(DH_CASES)
+    {
         check_backflow_rng(&fixtures().join(input), initial);
     }
 }
@@ -344,7 +390,6 @@ fn resident_backflow_repeats_twenty_opt_updates() {
 #[test]
 #[ignore = "requires CUDA for resident BackFlow SR-CG"]
 fn resident_backflow_cg_repeats_twenty_updates() {
-    use tenferro_ext::raw_exec::raw_exec_counters;
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (src, controls, initial, normal, real) in [
         (
@@ -386,64 +431,170 @@ fn resident_backflow_cg_repeats_twenty_updates() {
         }
         let path = super::scope_tests::edited_from(&source, "bf-cg-repeat", &edits)
             .with_file_name(source.file_name().unwrap());
-        let mut run = |seed| {
-            let cfg = OptConfig {
-                walkers: Some(64),
-                nsteps: 20,
-                warmup: Some(32),
-                interval: Some(16),
-                seed: Some(seed),
-                initial_def: InitialDef::Path(source.with_file_name(initial)),
-                ..Default::default()
+        check_cg_repeat(
+            &mut backend,
+            src,
+            source.with_file_name(initial),
+            real,
+            |cfg| Model::prepare(&path, cfg).unwrap(),
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    for (src, initial) in DH_CASES {
+        let source = fixtures().join(src);
+        let path = source.with_file_name(initial.replace(".dat", "_opt.def"));
+        check_cg_repeat(
+            &mut backend,
+            src,
+            source.with_file_name(initial),
+            src.ends_with("_real.def"),
+            |cfg| {
+                let m = Model::prepare(&path, cfg).unwrap();
+                let mut data = m.data;
+                data.modpara.nstore_o = 0;
+                data.modpara.nsrcg = 1;
+                data.modpara.use_diag_scale = true;
+                data.modpara.nsr_opt_cg_max_iter = 500;
+                Model::from_data(data, m.seed).unwrap()
+            },
+        );
+    }
+}
+
+fn check_cg_repeat(
+    backend: &mut CudaEngine,
+    src: &str,
+    initial: std::path::PathBuf,
+    real: bool,
+    prepare: impl Fn(&OptConfig) -> Model,
+) {
+    use tenferro_ext::raw_exec::raw_exec_counters;
+    let mut run = |seed| {
+        let cfg = OptConfig {
+            walkers: Some(64),
+            nsteps: 20,
+            warmup: Some(32),
+            interval: Some(16),
+            seed: Some(seed),
+            initial_def: InitialDef::Path(initial.clone()),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let model = prepare(&cfg);
+        assert_eq!(model.real_backflow_cg(), real);
+        let mut state = State::prepare(backend, model, &cfg).unwrap();
+        state.initialize(backend).unwrap();
+        let before = raw_exec_counters();
+        let loop_start = std::time::Instant::now();
+        state.run(backend).unwrap();
+        let elapsed = loop_start.elapsed();
+        let traffic = raw_exec_counters() - before;
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations,
+                traffic.scopes
+            ),
+            (0, 0, 1, 1)
+        );
+        let result = state.result(backend).unwrap();
+        eprintln!(
+            "{src} seed={seed} loop={elapsed:?} e2e={:?} {traffic:?} iterations={:?}",
+            start.elapsed(),
+            result.cg_iterations
+        );
+        assert_eq!(result.cg_iterations.len(), 20);
+        assert!(result.cg_iterations.iter().all(|&k| k > 0));
+        assert!(result.cg_no_active.iter().all(|x| !*x));
+        if real {
+            assert!(result
+                .parameters_imag
+                .iter()
+                .all(|x| x.abs() <= f64::EPSILON));
+        }
+        result
+    };
+    let first = run(79);
+    run(83);
+    let repeat = run(79);
+    assert_eq!(first.cg_iterations, repeat.cg_iterations);
+    assert_eq!(first.cg_fallback, repeat.cg_fallback);
+    for (a, b) in [
+        (first.energies, repeat.energies),
+        (first.parameters, repeat.parameters),
+        (first.parameters_imag, repeat.parameters_imag),
+    ] {
+        super::tests::close(src, &a, &b, 1e-12, 1e-12);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA to verify DH-dependent BackFlow decisions"]
+fn resident_backflow_dh_changes_acceptance() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (walkers, hops) = (32, 32);
+    let cfg = OptConfig {
+        walkers: Some(walkers),
+        warmup: Some(0),
+        interval: Some(hops),
+        seed: Some(79),
+        ..Default::default()
+    };
+    let words = tape(walkers, hops);
+    for (name, initial) in DH_CASES {
+        let path = fixtures().join(name);
+        let base =
+            Model::prepare_physcal(&path, &cfg, Some(&path.with_file_name(initial))).unwrap();
+        for dh2 in [true, false] {
+            // Isolate one family and amplify its effect on the acceptance
+            // boundary. The ordinary tests use the unmodified C inputs.
+            let mut data = base.data.clone();
+            let params = if dh2 {
+                data.doublon_holon_4site_indices.clear();
+                data.doublon_holon_4site_params.clear();
+                data.optimization_flags.drain(12..32);
+                &mut data.doublon_holon_2site_params
+            } else {
+                data.doublon_holon_2site_indices.clear();
+                data.doublon_holon_2site_params.clear();
+                data.optimization_flags.drain(..12);
+                &mut data.doublon_holon_4site_params
             };
-            let start = std::time::Instant::now();
-            let model = Model::prepare(&path, &cfg).unwrap();
-            assert_eq!(model.real_backflow_cg(), real);
+            for p in params {
+                *p *= 100.;
+            }
+            let model = Model::from_data(data, base.seed).unwrap();
+            assert_eq!(model.nproj, if dh2 { 6 } else { 10 });
             let mut state = State::prepare(&mut backend, model, &cfg).unwrap();
             state.initialize(&mut backend).unwrap();
-            let before = raw_exec_counters();
-            let loop_start = std::time::Instant::now();
-            state.run(&mut backend).unwrap();
-            let elapsed = loop_start.elapsed();
-            let traffic = raw_exec_counters() - before;
-            assert_eq!(
-                (
-                    traffic.upload_calls,
-                    traffic.download_calls,
-                    traffic.synchronizations,
-                    traffic.scopes
-                ),
-                (0, 0, 1, 1)
-            );
-            let result = state.result(&mut backend).unwrap();
-            eprintln!(
-                "{src} seed={seed} loop={elapsed:?} e2e={:?} {traffic:?} iterations={:?}",
-                start.elapsed(),
-                result.cg_iterations
-            );
-            assert_eq!(result.cg_iterations.len(), 20);
-            assert!(result.cg_iterations.iter().all(|&k| k > 0));
-            assert!(result.cg_no_active.iter().all(|x| !*x));
-            if real {
-                assert!(result
-                    .parameters_imag
-                    .iter()
-                    .all(|x| x.abs() <= f64::EPSILON));
-            }
-            result
-        };
-        let first = run(79);
-        run(83);
-        let repeat = run(79);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        assert_eq!(first.cg_iterations, repeat.cg_iterations);
-        assert_eq!(first.cg_fallback, repeat.cg_fallback);
-        for (a, b) in [
-            (first.energies, repeat.energies),
-            (first.parameters, repeat.parameters),
-            (first.parameters_imag, repeat.parameters_imag),
-        ] {
-            super::tests::close(src, &a, &b, 1e-12, 1e-12);
+            let start = state.resident.snapshot(&mut backend).unwrap().ele;
+            let m = &state.model;
+            let replay = |params: &[f64]| {
+                if m.fsz {
+                    let mut cpu = ComplexFszCpu::new(m, params);
+                    let host = super::fsz_tests::replay(&mut cpu, m, &start, &words, walkers, hops);
+                    (host.cfg, host.accepted)
+                } else {
+                    let mut cpu = Cpu::new(m, params);
+                    let mut plain = Cpu::real_weights(m, params);
+                    let host = super::complex_tests::replay(
+                        &mut cpu, &mut plain, m, &start, &words, walkers, hops,
+                    );
+                    (host.cfg, host.accepted)
+                }
+            };
+            let expected = replay(&m.parameters);
+            let mut disabled = m.parameters.clone();
+            disabled[..2 * m.nproj].fill(0.);
+            assert_ne!(expected, replay(&disabled), "{name} DH2={dh2}");
+            state
+                .resident
+                .advance_with_tape(&mut backend, &words)
+                .unwrap();
+            let actual = state.resident.snapshot(&mut backend).unwrap().ele;
+            assert_eq!(actual, expected.0, "{name} DH2={dh2}");
+            assert_eq!(state.resident.accepted(&mut backend).unwrap(), expected.1);
         }
     }
 }

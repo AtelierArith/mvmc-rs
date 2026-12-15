@@ -953,3 +953,45 @@ fn resident_physcal_complex_dh_matches_cpu_c_order() {
     assert_physcal_input("normal-complex-dh", &path);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA for BackFlow with DH projections"]
+fn resident_backflow_dh_green_matches_cpu() {
+    use crate::opt::fsz_complex_tests::ComplexFszCpu;
+
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_dh_1117");
+    let cfg = OptConfig {
+        walkers: Some(32),
+        warmup: Some(32),
+        interval: Some(16),
+        seed: Some(79),
+        nsteps: 1,
+        ..Default::default()
+    };
+    with_runtime(0, |backend| {
+        for name in [
+            "normal_real",
+            "normal_complex",
+            "general_real",
+            "general_complex",
+        ] {
+            let path = base.join(format!("{name}.def"));
+            let model = Model::prepare_physcal(&path, &cfg, Some(&path.with_extension("dat")))?;
+            let operators = Operators::prepare(&model)?;
+            assert!(operators.n_one > 0 && operators.n_two > 0);
+            let mut state = State::prepare_with_derivatives(backend, model, &cfg, false)?;
+            state.initialize(backend)?;
+            let measurement = Measurement::prepare(backend, operators, &state, false)?;
+            let m = &state.model;
+            if m.fsz {
+                let mut cpu = ComplexFszCpu::new(m, &m.parameters);
+                assert_values(name, "DH", backend, &state, &measurement, &mut cpu);
+            } else {
+                let mut cpu = Cpu::new(m, &m.parameters);
+                assert_values(name, "DH", backend, &state, &measurement, &mut cpu);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}

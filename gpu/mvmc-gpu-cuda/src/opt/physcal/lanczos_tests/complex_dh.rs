@@ -22,14 +22,19 @@ pub(super) fn power(
         // Fixed labels carry the permutation sign. Sum all sectors before
         // conjugating the wave amplitude as in C GreenFuncN.
         let mut pf = Complex64::default();
+        // Every BackFlow endpoint has its own pairing matrix, even when
+        // the moved configuration was never visited by the sampler.
+        let mut rebuilt;
+        let matrix = if data.backflow.is_some() {
+            rebuilt = state.slater_matrix.clone();
+            mvmc_core::rebuild_backflow(data, &num, &mut rebuilt);
+            &rebuilt
+        } else {
+            &state.slater_matrix
+        };
         let weights = &data.qp_weights.as_ref().unwrap().qp_full_weight;
         for (q, &weight) in weights.iter().enumerate() {
-            let p = |i: usize, j: usize| {
-                state
-                    .slater_matrix
-                    .slater_elm
-                    .get(q, row[i] as usize, row[j] as usize)
-            };
+            let p = |i: usize, j: usize| matrix.slater_elm.get(q, row[i] as usize, row[j] as usize);
             pf += weight * (p(0, 1) * p(2, 3) - p(0, 2) * p(1, 3) + p(0, 3) * p(1, 2));
         }
         let mut counts = vec![0; data.projection_layout().n_proj];
@@ -428,4 +433,73 @@ fn lanczos_complex_rbm_keeps_twenty_windows_resident() {
     })
     .unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for BackFlow and DH2/DH4 Lanczos endpoint powers"]
+fn lanczos_backflow_dh_matches_full_endpoint_recounts() {
+    let root = fsz::fixture().with_file_name("backflow_dh_1117");
+    with_runtime(0, |backend| {
+        for family in ["normal", "general"] {
+            for kind in ["real", "complex"] {
+                let case = format!("{family}_{kind}");
+                let path = root.join(format!("{case}_ls.def"));
+                let restart = format!("{case}.dat");
+                // Only the labels come from the unprojected C sample sets.
+                let general = family == "general";
+                let cfg = if general {
+                    let dir = root
+                        .with_file_name("backflow_fsz_809")
+                        .join(format!("expected_{kind}_fixed"));
+                    fsz::samples(&dir, false, 64)
+                } else {
+                    bf_normal::fixture(kind == "complex").3
+                };
+                let (mut state, mut m) = corrected::prepare(backend, &path, &restart, 64, 1)?;
+                let model = &state.model;
+                assert!(model.data.backflow.is_some());
+                assert_eq!(model.fsz, general);
+                assert_eq!((model.n2, model.n4, model.nproj), (1, 1, 16));
+                assert_eq!(
+                    mvmc_core::get_all_complex_flag(&model.data)?,
+                    kind == "complex"
+                );
+                let (data, cpu) = if general {
+                    let cpu = ComplexFszCpu::new(model, &model.parameters);
+                    (cpu.data, cpu.state)
+                } else {
+                    let cpu = ComplexCpu::new(model, &model.parameters);
+                    (cpu.data, cpu.state)
+                };
+                m.lanczos.as_mut().unwrap().tile = 13;
+                fsz_reject::replay(backend, &state, &m, &cfg);
+                state.resident.check_status(backend)?;
+                let powers = complex(
+                    &with_raw_exec(backend, "ls.bf.dh.powers", |exec| {
+                        download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 2 * 64 * 2)
+                    })
+                    .unwrap(),
+                );
+                for (w, &row) in cfg.as_chunks::<4>().0.iter().enumerate() {
+                    let mut rs = row;
+                    if !general {
+                        rs[2] += 4;
+                        rs[3] += 4;
+                    }
+                    let norm = power(&data, &cpu, rs, 0);
+                    for k in 1..=2 {
+                        let expected = power(&data, &cpu, rs, k) / norm;
+                        let got = powers[(k - 1) * 64 + w];
+                        // Same four-site bound as the complex DH endpoint test.
+                        assert!(
+                            (got - expected).norm() <= 2e-11 * expected.norm().max(1.),
+                            "{case} walker {w} {rs:?} H^{k}: {got} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
 }

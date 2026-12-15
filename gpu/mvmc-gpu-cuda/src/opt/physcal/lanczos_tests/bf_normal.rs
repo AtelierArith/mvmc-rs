@@ -2,7 +2,7 @@
 use super::*;
 use crate::opt::complex_tests::Cpu as ComplexCpu;
 
-fn fixture(complex: bool) -> (PathBuf, PathBuf, &'static str, Vec<i32>) {
+pub(super) fn fixture(complex: bool) -> (PathBuf, PathBuf, &'static str, Vec<i32>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805");
     let suffix = if complex { "_complex" } else { "" };
     let path = root.join(format!("inputs/namelist_ls{suffix}.def"));
