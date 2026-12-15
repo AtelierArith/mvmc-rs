@@ -1418,7 +1418,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             .collect();
         let sta_del = 0.01;
 
-        let (o, search, mut y, mut z, mask, st, ist, device_mean, device_diagonal, module) =
+        let (o, search, mut y, mut z, mask, st, ist, device_mean, device_diagonal) =
             with_raw_exec(&mut engine, "mvmc.cg.products.prepare", |exec| {
                 let o = upload_into(exec, exec.alloc_f64_tensor(&[np, walks])?, &samples)?;
                 let search = upload_into(exec, exec.alloc_f64_tensor(&[np, 1])?, &vector)?;
@@ -1435,7 +1435,6 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                     upload(exec, &[0i32; 8])?,
                     upload_f64(exec, &mean)?,
                     upload_f64(exec, &diagonal)?,
-                    crate::load_module(exec, SOURCE, KERNELS)?,
                 ))
             })
             .unwrap();
@@ -1479,6 +1478,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             .unwrap();
             let elapsed = bench(&mut engine, &mut |engine| {
                 with_raw_exec(engine, "mvmc.cg.products.raw", |exec| {
+                    let module = crate::load_module(exec, SOURCE, KERNELS)?;
                     let p = |buffer: &DeviceBuffer| exec.ptr(buffer).map(Arg::P);
                     // SAFETY: the pointers live through the batch; the first kernel's
                     // y and coefficient writes precede the second kernel on the stream.

@@ -20,9 +20,11 @@ device-resident interval sampler (issue #547).
 
 * `with_raw_exec(session, label, |exec| ...)` — runs a whole workload inside one
   `CudaEngine::with_raw` scope on tenferro's captured stream.
-* `RawExec` — `module()` (NVRTC compile, engine-owned cache), `launch(function, grid,
-  block, shared, args)` (dynamic shared memory), `alloc` / `ptr` / `upload` /
-  `download` / `zero` / `synchronize`, `gemm` / `gemm_batched`.
+* `RawExec` — `module()` and `launch(function, grid, block, shared, args)`
+  adapt [tenferro 0.14 raw modules](https://github.com/tensor4all/tenferro-rs/pull/3037).
+  `copy_device` and `synchronize` delegate to the same session. The adapter
+  also exposes `alloc`, `ptr`, `upload`, `download`, `zero`, `gemm` and
+  `gemm_batched`.
 * `DeviceBuffer` — tenferro-owned resident tensors with a logical byte length for
   the raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
   Each session validates the tensor allocation before passing its address to a
@@ -50,6 +52,20 @@ scope and `device.rs`) are not vendored; see the origin commit above.
 * Raw buffer pointers are checked against the captured runtime. The RNG is
   movable between host threads and requires exclusive generation and reseed access
   on its originating runtime.
+* Since #1049, tenferro owns the NVRTC artifact and loaded-module caches.
+  `Session::module` derives the target from the device. The previous local
+  `TENFERRO_CUDA_ARCH` override no longer applies. Production modules pass
+  `--std=c++14` and `fmad: false` to preserve the numerical contract (#763).
+  A handle lives within one raw scope. `ModuleHandle::launch` uses that
+  scope's stream and tenferro retains the module until its launches retire.
+  The interval tests check separate caches for different runtime owners
+  and contraction modes.
+* The CUDA Pfaffian kernels still supply paired skew pivots, per-plane
+  validity and the inverse sign used by the sampler. The public 0.14
+  tensor API lacks a matching batched CUDA operation
+  ([upstream request](https://github.com/tensor4all/tenferro-rs/issues/2991)).
+  The FP64 solver exposes device status, and cuRAND preserves the Julia
+  XORWOW draw sequence.
 * Subsequent adaptations (for example a `f64` element type for mvmc's sampler) are
   recorded in the commit history.
 

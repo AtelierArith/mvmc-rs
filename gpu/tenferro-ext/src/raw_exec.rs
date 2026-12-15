@@ -10,18 +10,16 @@
 //! Tenferro orders deallocation after work on the same stream. Addresses are passed
 //! to kernels as 64-bit scalars, which is ABI-identical to a pointer parameter.
 //!
-//! Compiled modules are cached on the owning engine. Modules retain the runtime
-//! and validate its identity at launch. The legacy cuBLAS handles remain
+//! Tenferro caches compiled modules on the owning runtime and retains each
+//! launch through retirement on the raw stream. The legacy cuBLAS handles remain
 //! context-bound and are intentionally retained until process exit.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::sync::Arc;
 
 use cudarc::cublas::{result as cublas, sys as cublas_sys};
 use cudarc::driver::{result as driver, sys as driver_sys};
-use tenferro_gpu::cuda::raw::{with_cuda_engine, Session};
-use tenferro_gpu::cuda::{CudaRuntime, CudaRuntimeIdentity};
+use tenferro_gpu::cuda::raw::{with_cuda_engine, ModuleHandle, ModuleOptions, Session};
+use tenferro_gpu::cuda::CudaRuntimeIdentity;
 use tenferro_tensor::{
     DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorWrite, TypedTensor,
 };
@@ -162,71 +160,30 @@ pub enum Fmad {
     Enabled,
 }
 
-/// A compiled NVRTC module with its functions by name.
-pub struct RawModule {
-    runtime: CudaRuntimeIdentity,
-    source: usize,
-    fmad: Fmad,
-    kernels: Vec<&'static str>,
-    functions: HashMap<&'static str, Function>,
-    module: driver_sys::CUmodule,
-    context: driver_sys::CUcontext,
-    _runtime: CudaRuntime,
-    estimated_bytes: usize,
-}
-
-/// A function whose owning module is retained by the caller's `RawModule`.
-pub struct Function {
-    handle: driver_sys::CUfunction,
+/// A tenferro module tied to the raw CUDA session that loaded it.
+pub struct RawModule<'s> {
+    handle: ModuleHandle<'s>,
     runtime: CudaRuntimeIdentity,
 }
 
-// SAFETY: modules and functions are immutable CUDA driver handles. Launches are
-// restricted to the owning runtime and serialized by its raw scope. Drop pushes
-// the retained runtime's context before unloading the module.
-unsafe impl Send for RawModule {}
-// SAFETY: immutable access only exposes lookup; the engine serializes launches.
-unsafe impl Sync for RawModule {}
-
-impl Drop for RawModule {
-    fn drop(&mut self) {
-        // The runtime retains the context, and every raw
-        // scope synchronizes before its caller may release the last reference.
-        unsafe {
-            if driver_sys::cuCtxPushCurrent_v2(self.context)
-                .result()
-                .is_ok()
-            {
-                let _ = driver::module::unload(self.module);
-                let mut previous = std::ptr::null_mut();
-                let _ = driver_sys::cuCtxPopCurrent_v2(&mut previous);
-            }
-        }
-    }
+/// A named kernel borrowed from a live module.
+#[derive(Clone, Copy)]
+pub struct Function<'m, 's> {
+    module: &'m RawModule<'s>,
+    name: &'m str,
 }
 
-impl RawModule {
-    /// Host PTX size used as an estimate for bounded cache accounting.
-    pub fn estimated_bytes(&self) -> usize {
-        self.estimated_bytes
-    }
-
-    /// A function of the module.
-    pub fn function(&self, name: &str) -> tenferro_tensor::Result<&Function> {
-        self.functions
-            .get(name)
-            .ok_or_else(|| backend("tenferro-ext::raw_exec", format!("no kernel `{name}`")))
+impl<'s> RawModule<'s> {
+    /// Resolve a function and retain its module borrow through the launch.
+    pub fn function<'m>(&'m self, name: &'m str) -> tenferro_tensor::Result<Function<'m, 's>> {
+        self.handle.function(name)?;
+        Ok(Function { module: self, name })
     }
 }
 
 thread_local! {
     static BLAS: RefCell<Vec<(CudaRuntimeIdentity, usize)>> = const { RefCell::new(Vec::new()) };
 }
-
-#[derive(Default)]
-struct ModuleCache(Vec<Arc<RawModule>>);
-
-const MAX_CACHED_MODULES: usize = 16;
 
 /// cuBLAS transpose flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,35 +239,26 @@ impl Mat {
 
 /// The execution context of one raw scope (see the module docs).
 pub struct RawExec<'r, 's> {
-    _raw: &'r Session<'s>,
-    runtime: CudaRuntime,
+    // Session::module mutates the scope's retirement keepalives. Restrict
+    // that borrow to acquisition so callers can use multiple modules together.
+    raw: RefCell<&'r mut Session<'s>>,
     identity: CudaRuntimeIdentity,
     context: driver_sys::CUcontext,
     stream: u64,
     blas: cublas_sys::cublasHandle_t,
-    arch: &'r str,
 }
 
 impl<'r, 's> RawExec<'r, 's> {
-    /// The NVRTC architecture of this device (`compute_XY`).
-    pub fn arch(&self) -> &str {
-        self.arch
-    }
-
     /// CUDA stream handle, valid only inside this raw scope.
     pub fn stream_handle(&self) -> u64 {
         self.stream
     }
 
-    /// Borrow the active engine's scope for runtime-owned scratch allocations.
-    pub fn raw_session(&self) -> &Session<'s> {
-        self._raw
-    }
-
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self
-            ._raw
+            .raw
+            .borrow()
             .alloc_output::<f32>(&[floats.max(1)])
             .map_err(|e| backend("tenferro-ext::raw_exec::alloc", e.to_string()))?;
         Ok(DeviceBuffer {
@@ -322,7 +270,8 @@ impl<'r, 's> RawExec<'r, 's> {
     /// Allocate a zero-filled dense f64 buffer.
     pub fn alloc_f64(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self
-            ._raw
+            .raw
+            .borrow()
             .alloc_output::<f64>(&[n.max(1)])
             .map_err(|e| backend("tenferro-ext::raw_exec::alloc_f64", e.to_string()))?;
         Ok(DeviceBuffer {
@@ -333,7 +282,8 @@ impl<'r, 's> RawExec<'r, 's> {
 
     pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self
-            ._raw
+            .raw
+            .borrow()
             .alloc_output::<f64>(shape)
             .map_err(|e| backend("tenferro-ext::raw_exec::alloc_f64", e.to_string()))?;
         Ok(DeviceBuffer {
@@ -350,7 +300,8 @@ impl<'r, 's> RawExec<'r, 's> {
     /// logical size. A zero-length argument still gets a non-null sentinel.
     pub fn alloc_bytes(&self, nbytes: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self
-            ._raw
+            .raw
+            .borrow()
             .alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])
             .map_err(|e| backend("tenferro-ext::raw_exec::alloc_bytes", e.to_string()))?;
         Ok(DeviceBuffer {
@@ -364,96 +315,37 @@ impl<'r, 's> RawExec<'r, 's> {
         let fail = |error: tenferro_tensor::Error| {
             backend("tenferro-ext::raw_exec::ptr", error.to_string())
         };
+        let raw = self.raw.borrow();
         let pointer = match &buffer.storage {
-            BufferStorage::F32(tensor) => self._raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
-            BufferStorage::F64(tensor) => self._raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
-            BufferStorage::F64Tensor(tensor) => self
-                ._raw
+            BufferStorage::F32(tensor) => raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
+            BufferStorage::F64(tensor) => raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
+            BufferStorage::F64Tensor(tensor) => raw
                 .tensor_mut(tensor.as_typed::<f64>().expect("FP64 storage"))
                 .map_err(fail)?
                 .raw_ptr(),
-            BufferStorage::I32(tensor) => self._raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
+            BufferStorage::I32(tensor) => raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
         };
         Ok(pointer as DevPtr)
     }
 
-    /// Compile and cache a module on the owning engine for
-    /// `source` with the listed kernels. `source` must be `'static` (its
-    /// address keys the cache). `fmad` states whether NVRTC may contract a
-    /// separately written product and sum into one FMA; every caller chooses.
+    /// Use the session's architecture, artifact cache and loaded-module cache.
+    /// NVRTC must preserve the caller's choice of contraction policy.
     pub fn module(
         &self,
-        source: &'static str,
-        kernels: &[&'static str],
+        source: &str,
+        kernels: &[&str],
         fmad: Fmad,
-    ) -> tenferro_tensor::Result<Arc<RawModule>> {
-        let runtime = self.identity.clone();
-        let key = source.as_ptr() as usize;
-        let mut cache = self
-            ._raw
-            .resource(|| Ok(ModuleCache::default()))
-            .map_err(|error| backend("tenferro-ext::raw_exec::module", error.to_string()))?;
-        if let Some(module) = cache.0.iter().find(|m| {
-            m.runtime == runtime && m.source == key && m.fmad == fmad && m.kernels == kernels
-        }) {
-            return Ok(Arc::clone(module));
-        }
-        let mut options = cudarc::nvrtc::CompileOptions::default();
-        options
-            .options
-            .push(format!("--gpu-architecture={}", self.arch));
-        options.options.push("--std=c++14".into());
-        if fmad == Fmad::Disabled {
-            options.options.push("--fmad=false".into());
-        }
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(source, options)
-            .map_err(|e| backend("raw_exec::module", e.to_string()))?;
-        let ptx = std::ffi::CString::new(ptx.to_src())
-            .map_err(|e| backend("raw_exec::module", e.to_string()))?;
-        let estimated_bytes = ptx.as_bytes().len();
-        // SAFETY: the raw scope has made this runtime's CUDA context current.
-        let module = unsafe { driver::module::load_data(ptx.as_ptr().cast()) }
-            .map_err(|e| backend("raw_exec::module", e.to_string()))?;
-        let mut functions = HashMap::new();
-        for name in kernels {
-            let c_name = std::ffi::CString::new(*name)
-                .map_err(|e| backend("raw_exec::module", e.to_string()))?;
-            let function = unsafe { driver::module::get_function(module, c_name) };
-            match function {
-                Ok(function) => {
-                    functions.insert(
-                        *name,
-                        Function {
-                            handle: function,
-                            runtime: runtime.clone(),
-                        },
-                    );
-                }
-                Err(e) => {
-                    unsafe {
-                        let _ = driver::module::unload(module);
-                    }
-                    return Err(backend("raw_exec::module", e.to_string()));
-                }
-            }
-        }
-        let module = Arc::new(RawModule {
-            runtime,
-            source: key,
-            fmad,
-            kernels: kernels.to_vec(),
-            functions,
-            module,
-            context: self.context,
-            _runtime: self.runtime.clone(),
-            estimated_bytes,
-        });
-        if cache.0.len() >= MAX_CACHED_MODULES {
-            self.synchronize()?;
-            cache.0.remove(0);
-        }
-        cache.0.push(Arc::clone(&module));
-        Ok(module)
+    ) -> tenferro_tensor::Result<RawModule<'s>> {
+        let options = ModuleOptions {
+            fmad: fmad == Fmad::Enabled,
+            max_registers: None,
+            extra_options: vec!["--std=c++14".into()],
+        };
+        let handle = self.raw.borrow_mut().module(source, kernels, &options)?;
+        Ok(RawModule {
+            handle,
+            runtime: self.identity.clone(),
+        })
     }
 
     /// Enqueue `function` with grid/block geometry and dynamic shared memory.
@@ -464,7 +356,7 @@ impl<'r, 's> RawExec<'r, 's> {
     /// stay valid (and in range for the launch) until the scope synchronizes.
     pub unsafe fn launch(
         &self,
-        function: &Function,
+        function: Function<'_, '_>,
         grid: (u32, u32, u32),
         block: u32,
         shared: u32,
@@ -473,7 +365,7 @@ impl<'r, 's> RawExec<'r, 's> {
         if block == 0 || block > 1024 || grid.0 > i32::MAX as u32 {
             return Err(backend("raw_exec::launch", "invalid CUDA launch geometry"));
         }
-        if function.runtime != self.identity {
+        if function.module.runtime != self.identity {
             return Err(backend(
                 "raw_exec::launch",
                 "kernel belongs to a different CUDA runtime",
@@ -491,16 +383,14 @@ impl<'r, 's> RawExec<'r, 's> {
             .collect();
         // SAFETY: forwarded ABI and lifetime contract; CUDA copies parameters on enqueue.
         unsafe {
-            driver::launch_kernel(
-                function.handle,
+            function.module.handle.launch(
+                function.name,
                 (grid.0.max(1), grid.1.max(1), grid.2.max(1)),
                 (block, 1, 1),
                 shared,
-                self.stream as driver_sys::CUstream,
                 &mut params,
             )
         }
-        .map_err(|e| backend("raw_exec::launch", e.to_string()))
     }
 
     /// `C = alpha op(A) op(B) + beta C` for column-major `C` `(m, n)`.
@@ -690,67 +580,22 @@ impl<'r, 's> RawExec<'r, 's> {
         if nbytes == 0 {
             return Ok(());
         }
-        unsafe { driver::memcpy_dtod_async(dst, src, nbytes, self.stream as driver_sys::CUstream) }
-            .map_err(|error| backend("tenferro-ext::raw_exec::copy_device", error.to_string()))
+        // SAFETY: the caller supplies live addresses on this session's stream.
+        unsafe {
+            self.raw.borrow().copy_bytes(
+                dst as *mut std::ffi::c_void,
+                src as *const std::ffi::c_void,
+                nbytes,
+                "tenferro-ext::raw_exec::copy_device",
+            )
+        }
     }
 
     /// Block until every enqueued operation has completed.
     pub fn synchronize(&self) -> tenferro_tensor::Result<()> {
         count(|c| c.synchronizations += 1);
-        // SAFETY: the stream is the scope's captured tenferro stream.
-        unsafe { driver::stream::synchronize(self.stream as driver_sys::CUstream) }
-            .map_err(|error| backend("tenferro-ext::raw_exec::synchronize", error.to_string()))
+        self.raw.borrow().synchronize()
     }
-}
-
-/// The NVRTC virtual architecture: `TENFERRO_CUDA_ARCH` when set, else the
-/// session device's compute capability.
-fn cuda_arch<B: Engine + ?Sized>(
-    session: &mut B,
-    use_cache: bool,
-) -> tenferro_tensor::Result<String> {
-    if let Ok(arch) = std::env::var("TENFERRO_CUDA_ARCH") {
-        if !arch.is_empty() {
-            return Ok(arch);
-        }
-    }
-    thread_local! {
-        static ARCH: RefCell<Vec<(CudaRuntimeIdentity, String)>> = const { RefCell::new(Vec::new()) };
-    }
-    let (device, identity) = with_cuda_engine(session, |cuda| {
-        (cuda.runtime().device_id(), cuda.runtime_identity())
-    })
-    .ok_or_else(|| backend("tenferro-ext::raw_exec", "CUDA execution session required"))?;
-    if let Some(arch) = use_cache
-        .then(|| {
-            ARCH.with(|cache| {
-                cache
-                    .borrow()
-                    .iter()
-                    .find(|(id, _)| *id == identity)
-                    .map(|(_, arch)| arch.clone())
-            })
-        })
-        .flatten()
-    {
-        return Ok(arch);
-    }
-    let devices = tenferro_gpu::cuda::cuda_devices().map_err(|error| {
-        backend(
-            "tenferro-ext::raw_exec",
-            format!("device discovery: {error}"),
-        )
-    })?;
-    let info = devices
-        .iter()
-        .find(|info| info.id() == device)
-        .ok_or_else(|| backend("tenferro-ext::raw_exec", "session device not discovered"))?;
-    let capability = info.compute_capability();
-    let arch = format!("compute_{}{}", capability.major, capability.minor);
-    if use_cache {
-        ARCH.with(|cache| cache.borrow_mut().push((identity, arch.clone())));
-    }
-    Ok(arch)
 }
 
 fn blas_handle(
@@ -805,9 +650,10 @@ where
 /// stream. This allows a public tenferro operation to follow on that stream.
 ///
 /// # Safety
-/// The caller must retain every allocation and module used by the queued
-/// operations until the same stream completes, including on error. The
-/// closure must not enqueue operations that depend on temporary host memory.
+/// The caller must retain every allocation used by queued operations until
+/// the same stream completes, including on error. Tenferro retains loaded
+/// modules through retirement. Do not enqueue operations that depend on
+/// temporary host memory.
 pub unsafe fn enqueue_raw_exec<B, R>(
     session: &mut B,
     label: &'static str,
@@ -846,9 +692,7 @@ fn with_raw_exec_impl<B, R>(
 where
     B: Engine + ?Sized,
 {
-    let arch = cuda_arch(session, use_blas)?;
     let result = with_cuda_engine(session, |cuda| {
-        let runtime = cuda.runtime().clone();
         let identity = cuda.runtime_identity();
         cuda.with_raw(label, |raw| {
             Ok((|| -> tenferro_tensor::Result<R> {
@@ -868,13 +712,11 @@ where
                 unsafe { driver_sys::cuCtxGetCurrent(&mut context).result() }
                     .map_err(|error| backend(label, format!("cuCtxGetCurrent: {error}")))?;
                 let mut exec = RawExec {
-                    _raw: raw,
-                    runtime,
+                    raw: RefCell::new(raw),
                     identity,
                     context,
                     stream,
                     blas,
-                    arch: &arch,
                 };
                 count(|c| c.scopes += 1);
                 let result = f(&mut exec);
