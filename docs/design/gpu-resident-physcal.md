@@ -178,7 +178,10 @@ Green windows are unavailable.
 
 The driver accepts balanced normal orbitals on 2–512 sites for mobile
 electrons or pure spins with a fixed seed. Each bin uses one chain
-by default. The `--chains N` option combines N chains in a single fit. The
+by default. The `--chains N` option combines N chains in a single fit.
+Alternatively, `--mpi-ranks R` computes the number of chains from the
+[C group layout](../../tests/fixtures/stabilized_809/multichain/README.md)
+as ceil(R / NSplitSize). Both options use one GPU without starting MPI. The
 compact and streamed paths use the full set of spin, fixed translation
 and OptTrans planes, including antiperiodic signs and complex restart
 weights (#1041). The second step for pure spins requires one plane.

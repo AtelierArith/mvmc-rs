@@ -33,6 +33,12 @@ fn input(name: &str) -> mvmc_core::ExpertModeData {
         .join("\n");
     let step = if name.starts_with("real2") { 2 } else { 1 };
     text.push_str(&format!("\nNLanczosStep {step}\nNLanczosEstimatorMode 1\nNVMCWarmUp 1\nNVMCSample 32\nNVMCInterval 1\n"));
+    if name == "real2qp" {
+        text = text.replace("NSPGaussLeg    1", "NSPGaussLeg 2");
+    }
+    if matches!(name, "real2qp" | "LsTrans" | "real2x3") {
+        text = text.replace("NSplitSize     1", "NSplitSize 2");
+    }
     fs::write(params, text).unwrap();
     let list = dir.join("namelist.def");
     if name == "LsTrans" {
@@ -46,15 +52,17 @@ fn input(name: &str) -> mvmc_core::ExpertModeData {
             .replace("CoulombIntra  coulombintra.def", "InterAll interall.def");
         fs::write(&list, format!("{physical}LsTrans trans.def\n")).unwrap();
     }
-    let data = mvmc_core::ExpertInput::parse_namelist(list)
-        .unwrap()
-        .prepare_phys_cal(
-            Some(&dir.join("zqp_opt.dat")),
-            None,
-            &mvmc_core::SingleProcessReducer,
-        )
-        .unwrap()
-        .data;
+    let restart = dir.join("zqp_opt.dat");
+    let input = mvmc_core::ExpertInput::parse_namelist(&list).unwrap();
+    if matches!(name, "real2qp" | "LsTrans" | "real2x3") {
+        assert_eq!(input.data().modpara.nsplit_size, 2);
+        let err = mvmc_core::ExpertInput::parse_namelist(&list)
+            .unwrap()
+            .prepare_phys_cal(Some(&restart), None, &mvmc_core::SingleProcessReducer)
+            .unwrap_err();
+        assert!(err.contains("MPI group communicator"), "{err}");
+    }
+    let (data, _) = input.load_fixed_phys_cal(&restart).unwrap();
     fs::remove_dir_all(dir).unwrap();
     data
 }
@@ -75,11 +83,33 @@ fn stabilized_chain_count_rejects_zero_and_overflow() {
 }
 
 #[test]
+fn stabilized_grouped_rejects_invalid_controls() {
+    let data = input("real2qp");
+    for (split, cg, seed, field) in [
+        (0, 0, 1, "NSplitSize"),
+        (i64::MAX, 0, 1, "NSplitSize"),
+        (2, 1, 1, "NSRCG"),
+        (2, 0, -1, "fixed seed"),
+        (2, 0, i64::MAX, "fixed seed"),
+    ] {
+        let mut trial = data.clone();
+        trial.modpara.nsplit_size = split;
+        trial.modpara.nsrcg = cg;
+        trial.modpara.rnd_seed = seed;
+        let err = CanonicalLanczos::prepare_chains(trial, 1024, 2)
+            .err()
+            .unwrap();
+        assert!(err.contains(field), "{err}");
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn stabilized_multichain_matches_c_mpi() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (name, chains) in [
         ("real2", 2),
+        ("real2qp", 2),
         ("spin1", 2),
         ("LsTrans", 2),
         ("real2x3", 3),
@@ -87,6 +117,9 @@ fn stabilized_multichain_matches_c_mpi() {
         ("mobile512", 2),
     ] {
         let data = input(name);
+        if name == "real2qp" {
+            assert_eq!(data.modpara.nsp_gauss_leg, 2);
+        }
         let read = |suffix: &str| {
             fs::read_to_string(
                 Path::new(env!("CARGO_MANIFEST_DIR"))

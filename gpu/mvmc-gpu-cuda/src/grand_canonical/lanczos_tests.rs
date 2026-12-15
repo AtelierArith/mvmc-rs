@@ -662,7 +662,12 @@ fn stabilized_gc_multichain_matches_c_mpi() {
         ("general", "general", 2),
         ("s1", "s1x3", 3),
     ] {
-        let data = mpi_data(case, "namelist_pl.def", 32);
+        let mut data = mpi_data(case, "namelist_pl.def", 32);
+        // Five C ranks in groups of two, including one partial group.
+        if case == "s1" {
+            data.modpara.nsplit_size = 2;
+            assert_eq!(data.modpara.nsp_gauss_leg, 16);
+        }
         for limit in [TABLE_SITES, 0] {
             let input = GcLanczos::prepare_chains(data.clone(), limit, chains).unwrap();
             assert_eq!(input.streamed, limit == 0);
@@ -756,7 +761,8 @@ fn expected_requests(requests: &str, sites: usize) -> Vec<RefinementRequest> {
 #[ignore = "requires CUDA"]
 fn stabilized_gc_multichain_refinement_resumes_only_the_requesting_chain() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let data = mpi_data("s1", "namelist_refine.def", 64);
+    let mut data = mpi_data("s1", "namelist_refine.def", 64);
+    data.modpara.nsplit_size = 2;
     for limit in [TABLE_SITES, 0] {
         let input = GcLanczos::prepare_chains(data.clone(), limit, 2).unwrap();
         #[cfg(not(feature = "gc-refinement"))]

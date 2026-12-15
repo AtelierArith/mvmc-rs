@@ -83,6 +83,13 @@ pub(crate) struct Bins {
 impl Bins {
     pub(crate) fn new(data: &ExpertModeData) -> Result<Self, String> {
         let p = &data.modpara;
+        mvmc_core::validation::validate_sr_controls(p)?;
+        if !(1..=i64::from(i32::MAX)).contains(&p.nsplit_size) {
+            return Err("NSplitSize must be a positive 32-bit integer".into());
+        }
+        if u32::try_from(p.rnd_seed).is_err() {
+            return Err("stabilized CUDA requires a fixed seed in the UInt32 range".into());
+        }
         if p.n_data_qty_smp <= 0 {
             return Err("stabilized bin count must be positive".into());
         }
@@ -190,15 +197,15 @@ impl CanonicalLanczos {
     }
 
     /// Simulate one independent RNG stream per C rank group on one device.
-    /// NVMCSample applies separately to each chain. NSplitSize stays one.
+    /// NVMCSample applies separately to each chain. C gathers the group's
+    /// QP components in plane order. Each device block already has all planes.
     pub fn from_input_with_chains(
         input: mvmc_core::ExpertInput,
         restart: &Path,
         chains: usize,
     ) -> Result<Self, String> {
-        let prepared =
-            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
-        Self::prepare_chains(prepared.data, 1024, chains)
+        let (data, _) = input.load_fixed_phys_cal(restart)?;
+        Self::prepare_chains(data, 1024, chains)
     }
 
     #[cfg(test)]
@@ -289,9 +296,6 @@ impl CanonicalLanczos {
             let down = *rank.get((bits >> ns) as usize)?;
             (up < stride && down < stride).then(|| up + stride * down)
         };
-        if m.nsplit_size != 1 || m.rnd_seed < 0 {
-            return Err("requires NSplitSize=1 and fixed seed".into());
-        }
         let samples = usize::try_from(m.nvmc_sample).map_err(|_| "negative sample count")?;
         // Global block boundaries and offsets are signed device indices.
         let (total, blocks) = StabilizedFit::block_layout(samples, chains, independent)?;

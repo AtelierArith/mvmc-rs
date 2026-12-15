@@ -437,6 +437,18 @@ impl StabilizedFit {
         energy.re,variance.re,energy.im,variance.im,fit.condition,fit.residual)
     }
 
+    /// C 1.5.0 vmcmain.c assigns rank r to group r / NSplitSize.
+    /// Each group, including a partial last group, owns one sampling stream.
+    pub fn chain_count(ranks: usize, split: i64) -> Result<usize, String> {
+        if !(1..=i32::MAX as usize).contains(&ranks) {
+            return Err("--mpi-ranks must be a positive 32-bit integer".into());
+        }
+        if !(1..=i64::from(i32::MAX)).contains(&split) {
+            return Err("NSplitSize must be a positive 32-bit integer".into());
+        }
+        Ok(ranks.div_ceil(split as usize))
+    }
+
     /// Return the total sample count and number of equal-sized jackknife blocks.
     ///
     /// `samples` is the length of each independent sampling chain. Set
@@ -543,6 +555,17 @@ impl StabilizedFit {
 }
 
 #[test]
+fn stabilized_chain_count_includes_a_partial_last_group() {
+    let count = StabilizedFit::chain_count;
+    for (ranks, split, chains) in [(1, 4, 1), (3, 2, 2), (4, 2, 2), (5, 2, 3), (5, 1, 5)] {
+        assert_eq!(count(ranks, split).unwrap(), chains);
+    }
+    for (ranks, split) in [(0, 1), (usize::MAX, 1), (1, 0), (1, -1), (2, i64::MAX)] {
+        assert!(count(ranks, split).is_err());
+    }
+}
+
+#[test]
 fn stabilized_block_layout_checks_chain_lengths_then_partitions_all_samples() {
     assert_eq!(StabilizedFit::block_layout(8, 1, false).unwrap(), (8, 4));
     assert_eq!(StabilizedFit::block_layout(8, 2, false).unwrap(), (16, 8));
@@ -615,7 +638,7 @@ pub(crate) fn run(
         return Err("invalid stabilized Lanczos controls".into());
     }
     let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid NVMCSample")?;
-    let chains = r.reduction_size().div_ceil(p.nsplit_size as usize);
+    let chains = StabilizedFit::chain_count(r.reduction_size(), p.nsplit_size)?;
     let (total, blocks) = StabilizedFit::block_layout(samples, chains, independent)?;
     let interval = (p.nvmc_interval as usize)
         .checked_mul(p.nsite as usize)

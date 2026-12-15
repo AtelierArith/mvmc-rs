@@ -1,7 +1,8 @@
 # Two and three MPI chains for stabilized Lanczos (#1071)
 
 The [C mVMC 1.5.0](https://github.com/issp-center-dev/mVMC/tree/fbe4d1daeb152874e498d52a53259f3c6c0b290c)
-reference ran with two or three MPI ranks and `NSplitSize 1`, one chain per rank.
+reference ran with two or three chains. The baseline uses one MPI rank
+per chain (`NSplitSize 1`). The grouped runs use `NSplitSize 2`.
 Each four-site chain uses seed input 2468, one warmup sweep, interval one and 32
 measurements per stage. C groups each stage’s 64 or 96 global
 samples into 16 blocks. The [four-site inputs](../../lanczos2_809/README.md)
@@ -11,26 +12,27 @@ with shorter warmup and sampling.
 | Case | Input | Order | Basis | Retained rank |
 | --- | --- | ---: | --- | ---: |
 | real2 | real | 2 | Ψ, HΨ, H²Ψ | 3 |
+| real2qp | real with `NSPGaussLeg 2` | 2 | Ψ, HΨ, H²Ψ | 3 |
 | real2x3 | real | 2 | Ψ, HΨ, H²Ψ | 3 |
 | mobile65 | [65 sites](../mobile65/README.md) | 1 | Ψ, HΨ | 2 |
 | mobile512 | [512 sites](../mobile512/README.md) | 1 | Ψ, HΨ | 2 |
 | spin1 | spin | 1 | Ψ, HΨ | 2 |
 | LsTrans | real with InterAll and LsTrans | 1 | Ψ, H′Ψ | 2 |
 
-Only real2x3 uses three ranks. Its 16 blocks contain six samples each.
-C numbers samples from zero in rank order, so block 5 spans global
-samples 30–35 (two from rank 0 and four from rank 1). Block 10 spans
-samples 60–65 (four from rank 1 and two from rank 2). The two-rank
+Only real2x3 uses three chains. Its 16 blocks contain six samples each.
+C numbers samples from zero in group order, so block 5 spans global
+samples 30–35 (two from group 0 and four from group 1). Block 10 spans
+samples 60–65 (four from group 1 and two from group 2). The two-chain
 four-site cases use four samples per block and have no shared blocks.
 
-The two-rank mobile65 case uses the unchanged 65-site inputs with seed
-399, two warmup sweeps and eight samples per stage on each rank. Its 16
+The two-chain mobile65 case uses the unchanged 65-site inputs with seed
+399, two warmup sweeps and eight samples per stage on each chain. Its 16
 samples per stage form eight blocks of two samples.
 
-The two-rank mobile512 case (#1077) uses the serial 512-site inputs
-with seed 14 and one warmup sweep. Each rank contributes eight samples
+The two-chain mobile512 case (#1077) uses the serial 512-site inputs
+with seed 14 and one warmup sweep. Each chain contributes eight samples
 per stage to eight shared jackknife blocks. Bit 1023 is occupied during
-the coefficient stage on both ranks and during the final stage on rank 1.
+the coefficient stage on both chains and during the final stage on chain 1.
 
 The spin input retains `NLanczosSupportMode 1` from the original spin
 fixture and enables the stabilized estimator. In LsTrans the transfer
@@ -38,7 +40,7 @@ operator defines H′ while the physical Hamiltonian includes the InterAll terms
 
 * `.dat` is the unmodified C report, including the total streamed row
   term count for the independent LsTrans basis.
-* `.0.state`, `.1.state` and (for real2x3) `.2.state` each record one MPI rank.
+* `.0.state`, `.1.state` and (for real2x3) `.2.state` each record one chain.
   Each line gives the occupation, SplitMix64 state and
   cumulative draw count. For four sites a single word holds the occupation.
   Bits 0–3 are up and bits 4–7 are down.
@@ -51,6 +53,24 @@ operator defines H′ while the physical Hamiltonian includes the InterAll terms
   row order. Each `moment` line lists S, K, K† and H² as real/imaginary
   pairs, as in [the serial checks](../MOMENTS.md). The independent probe
   emits three zero placeholders because LsTrans has no pilot scales.
+
+## MPI rank groups (#1079)
+
+For each two-chain input we compared the two-rank baseline with three
+ranks (groups of 2 and 1) and four ranks (groups of 2 and 2). For
+real2x3 the corresponding counts were three, five and six ranks.
+Each rank in a group reproduced the baseline chain's occupations,
+SplitMix64 states and draw counts. In all 14 grouped runs the reduced
+moments and reports also matched the baseline files byte for byte on
+the build below. This includes the streamed term count for LsTrans.
+
+With `NMPTrans 1` and `NSPGaussLeg 2`, real2qp has two projection
+planes. The two members of a full group each evaluate one plane. The
+last rank in the three-rank run evaluates both planes. All other cases
+have a single plane, so the first member of each full group has an
+empty plane range. The checked-in real2qp files come from the three-rank
+run, with traces from ranks 0 and 2. All other files come from the
+one-rank-per-chain baseline.
 
 ## Regeneration
 
@@ -65,7 +85,7 @@ Set `srcroot` to the absolute C source root. Run this Bash script from
 the Rust repository root. The scratch directory must be writable by the
 container user (UID 1000). Only two driver objects change in the probe.
 The script checks the probe report against the original, compares all
-ranks’ reduced moments, and leaves the regenerated files in
+ranks’ traces and reduced moments with the baseline, and leaves the regenerated files in
 `$scratch/results`.
 
 ```bash
@@ -100,8 +120,8 @@ for obj in stabilized independent_driver; do
 done
 sed -E "s@$d/power_lanczos_(stabilized|independent_driver).c.o@/work/\1.o@g; s@-o vmc.out@-o /work/probe.out@" "$d/link.txt" | bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-for spec in real2:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real2x3:real:2:3 mobile65:mobile65:1:2 mobile512:mobile512:1:2; do
-  IFS=: read -r name base step ranks <<< "$spec"
+for spec in real2:real:2:2 real2qp:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real2x3:real:2:3 mobile65:mobile65:1:2 mobile512:mobile512:1:2; do
+  IFS=: read -r name base step groups <<< "$spec"
   cd "$(mktemp -d /work/"$name".XXXXXXXX)"
   if [[ $name == mobile* ]]; then
     cp "$f/stabilized_809/$name/"*.def .
@@ -122,24 +142,45 @@ for spec in real2:real:2:2 spin1:spin:1:2 LsTrans:real:1:2 real2x3:real:2:3 mobi
     cp "$f/lanczos2_809/$base/"{*.def,zqp_opt.dat} .
     sed -i -E 's/^NSplitSize .*/NSplitSize 1/; s/^NVMCWarmUp .*/NVMCWarmUp 1/; s/^NVMCSample .*/NVMCSample 32/; /^NLanczosStep/d' modpara.def
     printf 'NLanczosStep %s\nNLanczosEstimatorMode 1\n' "$step" >> modpara.def
+    if [[ $name == real2qp ]]; then sed -i 's/^NSPGaussLeg .*/NSPGaussLeg 2/' modpara.def; fi
     if [[ $name == LsTrans ]]; then
       cp "$f/stabilized_809/interall.def" .
       sed -i 's/CoulombIntra  coulombintra.def/InterAll interall.def/' namelist.def
       echo "LsTrans trans.def" >> namelist.def
     fi
   fi
-  mpiexec -n "$ranks" "$bin/vmc.out" -e namelist.def "$restart" >c.log 2>&1
-  mv output reference
-  mpiexec -n "$ranks" bash -uc 'exec /work/probe.out -e namelist.def "$1" 2>"trace.$PMI_RANK"' _ "$restart" >probe.log
-  cmp reference/zvo_pl_out_001.dat output/zvo_pl_out_001.dat
-  cp reference/zvo_pl_out_001.dat "$out/$name.dat"
-  for ((rank=0; rank<ranks; rank++)); do
-    grep '^trace ' "trace.$rank" | cut -d' ' -f2- > "$out/$name.$rank.state"
-    awk -v fields="$fields" -v rows="$rows" 'NF != fields {exit 1} END {if (NR != rows) exit 1}' "$out/$name.$rank.state"
-    grep -E '^(scales|coeff |moment)' "trace.$rank" > "moments.$rank"
-    cmp moments.0 "moments.$rank"
+  for ranks in "$groups" "$((2*groups-1))" "$((2*groups))"; do
+    split=2
+    if ((ranks == groups)); then split=1; fi
+    (
+      mkdir "ranks-$ranks"
+      cp *.def "ranks-$ranks/"
+      if [[ $restart == zqp_opt.dat ]]; then cp "$restart" "ranks-$ranks/"; fi
+      cd "ranks-$ranks"
+      sed -i "s/^NSplitSize .*/NSplitSize $split/" modpara.def
+      mpiexec -n "$ranks" "$bin/vmc.out" -e namelist.def "$restart" >c.log 2>&1
+      mv output reference
+      mpiexec -n "$ranks" bash -uc 'exec /work/probe.out -e namelist.def "$1" 2>"trace.$PMI_RANK"' _ "$restart" >probe.log
+      cmp reference/zvo_pl_out_001.dat output/zvo_pl_out_001.dat
+      cmp "../ranks-$groups/reference/zvo_pl_out_001.dat" reference/zvo_pl_out_001.dat
+      for ((rank=0; rank<ranks; rank++)); do
+        grep '^trace ' "trace.$rank" | cut -d' ' -f2- > "state.$rank"
+        awk -v fields="$fields" -v rows="$rows" 'NF != fields {exit 1} END {if (NR != rows) exit 1}' "state.$rank"
+        grep -E '^(scales|coeff |moment)' "trace.$rank" > "moments.$rank"
+        cmp "../ranks-$groups/state.$((rank/split))" "state.$rank"
+        cmp "../ranks-$groups/moments.0" "moments.$rank"
+      done
+    )
   done
+  source_ranks=$groups
+  stride=1
+  if [[ $name == real2qp ]]; then source_ranks=3; stride=2; fi
+  cd "ranks-$source_ranks"
+  cp reference/zvo_pl_out_001.dat "$out/$name.dat"
   cp moments.0 "$out/$name.moments"
+  for ((g=0; g<groups; g++)); do
+    cp "state.$((stride*g))" "$out/$name.$g.state"
+  done
 done
 CONTAINER
 ```

@@ -491,6 +491,30 @@ impl ExpertInput {
         prepare_phys_cal_input(Ok(self), fixed, seed, reducer)
     }
 
+    /// Load and validate a fixed PhysCal record before choosing a sampling backend.
+    ///
+    /// Returns the overlaid input and number of parameter slots consumed.
+    /// A backend that uses MPI collectives must also validate its reducer.
+    /// Use [Self::prepare_phys_cal] for CPU sampling with the SFMT stream.
+    pub fn load_fixed_phys_cal(
+        self,
+        opt_para_path: &Path,
+    ) -> Result<(ExpertModeData, usize), String> {
+        let ExpertInput {
+            mut data,
+            namelist_path,
+            ..
+        } = self;
+        let n_para_consumed = read_opt_para_file(&mut data, opt_para_path)?;
+        observe_physcal_lifecycle("fixed-loaded", &data, None, Some(n_para_consumed));
+        apply_input_parameters(&mut data, &namelist_path)?;
+        observe_physcal_lifecycle("overlaid", &data, None, Some(n_para_consumed));
+        sync_modified_parameter(&mut data, false);
+        observe_physcal_lifecycle("synchronized", &data, None, Some(n_para_consumed));
+        crate::validation::validate_phys_cal(&data)?;
+        Ok((data, n_para_consumed))
+    }
+
     /// Optimize the inspected definitions with the chosen communicator.
     pub fn run_para_opt<R: Reducer + ReducerAsDyn + ?Sized>(
         self,
@@ -623,18 +647,7 @@ fn prepare_phys_cal_input<R: Reducer + ?Sized>(
         });
     };
     let loaded = (|| {
-        let ExpertInput {
-            mut data,
-            namelist_path,
-            ..
-        } = input?;
-        let n_para_consumed = read_opt_para_file(&mut data, opt_para_path)?;
-        observe_physcal_lifecycle("fixed-loaded", &data, None, Some(n_para_consumed));
-        apply_input_parameters(&mut data, &namelist_path)?;
-        observe_physcal_lifecycle("overlaid", &data, None, Some(n_para_consumed));
-        sync_modified_parameter(&mut data, false);
-        observe_physcal_lifecycle("synchronized", &data, None, Some(n_para_consumed));
-        crate::validation::validate_phys_cal(&data)?;
+        let (data, n_para_consumed) = input?.load_fixed_phys_cal(opt_para_path)?;
         crate::validation::validate_reducer_rank(&data, reducer)?;
         Ok((data, n_para_consumed))
     })();

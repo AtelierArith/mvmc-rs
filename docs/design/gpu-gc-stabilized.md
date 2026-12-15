@@ -4,7 +4,7 @@
 covers the broader stabilized estimator. This driver handles 2–512 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
-positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
+positive NDataQtySmp and positive NSplitSize. The CPU GC validator checks the
 operator restrictions, including spin-conserving Hermitian Trans,
 diagonal interactions and energy-only measurements. General complex
 orbitals and antiparallel orbitals with or without spin projection
@@ -345,7 +345,9 @@ chain and 506 in the final chain.
 ## Multiple chains (#1075)
 
 For each bin, `resident-physcal --chains N` runs N rank groups on one device.
-The default is one. Each group uses its own SplitMix64 stream, sampling
+The default is one. With `--mpi-ranks R`, the driver uses ceil(R / NSplitSize)
+groups, including a partial last group. The [C grouped runs](../../tests/fixtures/gc_824/multichain/README.md)
+cover projected sampling and refinement. Each group uses its own SplitMix64 stream, sampling
 workspace and particle histogram. The GPU combines pilot log sums in
 chain order, then assigns samples to blocks by global chain-major index.
 The same kernels reduce pilot scales and fit matrices for the canonical
