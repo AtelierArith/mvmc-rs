@@ -516,9 +516,24 @@ impl Model {
         let (rbm, nneuron) = rbm_tables(&data)?;
         // Complex mode supports Gutzwiller/Jastrow projections and normal
         // orbitals (#678). These families have no complex resident kernels yet.
-        if complex && (nrbm > 0 || (nopt > 0 && !backflow_opttrans) || n2 + n4 > 0 || nlocal > 0) {
+        // Pure-spin path 2 always exchanges opposite spins. The ordinary
+        // complex exchange proposal needs no local mask after initialization.
+        let spin_second = !derivatives
+            && data.modpara.lanczos_mode == 1
+            && data.modpara.lanczos_step == 2
+            && path == 2
+            && nlocal == ns
+            && ns == 2 * ne
+            && !fsz
+            && exchange == 1.;
+        if complex
+            && (nrbm > 0
+                || (nopt > 0 && !backflow_opttrans)
+                || n2 + n4 > 0
+                || (nlocal > 0 && !spin_second))
+        {
             return Err(
-                "resident GPU complex mode does not support RBM, OptTrans, DH2/DH4 or local spins"
+                "resident GPU complex mode does not support RBM, OptTrans, DH2/DH4 or local spins outside pure-spin second-step exchange"
                     .into(),
             );
         }
@@ -893,15 +908,19 @@ impl Model {
         if !derivatives && data.modpara.lanczos_mode != 0 {
             let m = &data.modpara;
             let nt = lanczos_actions(&data);
+            let second_actions = match m.nex_update_path {
+                0 => nt == data.transfer_terms.len(),
+                2 => spin_second && nq == 1 && nt == 2 * data.exchange_terms.len(),
+                _ => false,
+            };
             if m.lanczos_step == 2
-                && (m.nex_update_path != 0
-                    || nt != data.transfer_terms.len()
+                && (!second_actions
                     || m.lanczos_mode != 1
                     || m.reweight != 0
                     || fsz
                     || data.backflow.is_some())
             {
-                return Err("resident GPU NLanczosStep=2 supports normal orbitals with path 0, diagonal terms and spin-conserving Transfer".into());
+                return Err("resident GPU NLanczosStep=2 requires normal orbitals with path 0 hopping or pure-spin path 2 exchange and NQPFull=1".into());
             }
             if !matches!(m.lanczos_mode, 1 | 2)
                 || (m.lanczos_mode == 2 && m.lanczos_guide_eps != 0.)
@@ -916,7 +935,7 @@ impl Model {
                 || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
-                return Err("resident GPU Lanczos requires real or complex orbitals without RBM. Normal orbitals support first-step modes 1 and 2, and second-step hopping in mode 1. BackFlow and general orbitals require mode 1 with diagonal and Transfer terms. General orbitals require path 0.".into());
+                return Err("resident GPU Lanczos requires real or complex orbitals without RBM. Normal orbitals support first-step modes 1 and 2, and second-step hopping or pure-spin exchange in mode 1. BackFlow and general orbitals require mode 1 with diagonal and Transfer terms. General orbitals require path 0.".into());
             }
         }
         let repair = if !derivatives && (data.modpara.lanczos_mode != 0 || data.backflow.is_some())

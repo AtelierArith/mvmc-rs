@@ -142,6 +142,11 @@ fn step_two_exchange_reports_biased_diagnostic_in_experimental_mode() {
 }
 
 #[test]
+fn step_two_complex_exchange_matches_c() {
+    check("spin_complex", false);
+}
+
+#[test]
 fn step_two_exchange_fails_strict_support_audit() {
     check("spin", true);
 }

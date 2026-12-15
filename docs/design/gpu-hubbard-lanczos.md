@@ -462,8 +462,7 @@ singular rebuilds from exact cancellation at an invertible projection.
 Use `NLanczosStep=2`, `NLanczosMode=1`, `NLanczosEstimatorMode=0`,
 `NExUpdatePath=0` and `reweight=0` for real or complex normal orbitals
 with diagonal interactions and spin-conserving Transfer. The same restrictions
-on the ordinary resident model still apply. Pure spin exchange is tracked
-by [#1024](https://github.com/AtelierArith/mvmc-rs/issues/1024).
+on the ordinary resident model still apply.
 
 The runner keeps the first two powers and evaluates the third on the
 original walker. Writing the Hamiltonian as D + T with diagonal D, it
@@ -492,3 +491,25 @@ real, complex and translated inputs. Each replay uses 256 saved samples
 as one window and again as 32 windows. Separate checks cover a diagonal
 Hamiltonian, a triangular hopping cycle through two nodes, and 20-window
 XORWOW repeatability on the native sampler.
+
+## Second-step exchange (#1024)
+
+For pure spins, use the same second-step settings with `NExUpdatePath=2`,
+one electron per site, all sites local and `NQPFull=1`. Real and complex
+normal orbitals support diagonal terms including Hund and off-diagonal
+Exchange. The C second-step contract excludes PairHopping, InterAll and
+exchange on mobile sites.
+
+Each exchange contributes two fermion pairs. A cubic term can therefore
+require six pairs in the existing device operator table. The diagonal
+energy after two exchanges uses both updated spin occupations. The same
+endpoint evaluation, support checks and compact solver as for hopping
+apply even when an intermediate configuration has zero amplitude.
+
+The [real](../../tests/fixtures/lanczos2_809/spin) and
+[complex](../../tests/fixtures/lanczos2_809/spin_complex/README.md)
+C replays each cover 512 samples in one window and in 64 windows.
+The real case reports a support mismatch. Strict mode stops after the
+support report and the experimental result is a biased diagnostic only.
+The complex case passes the support check. Separate native sampler tests
+check XORWOW repeatability and endpoint powers through order three.
