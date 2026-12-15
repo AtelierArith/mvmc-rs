@@ -32,6 +32,10 @@ macro_rules! gc_source {
             "\n",
             include_str!("lanczos_rows.cuh"),
             "\n",
+            include_str!("../stabilized_reduce.cuh"),
+            "\n",
+            include_str!("lanczos_reduce.cuh"),
+            "\n",
             include_str!("lanczos.cu")
         )
     };
@@ -42,6 +46,9 @@ const KERNELS: &[&str] = &[
     "gc_pl_measure",
     "gc_pl_final",
     "gc_pl_fit",
+    "combine_stabilized_pilot",
+    "reduce_stabilized",
+    "gc_pl_reduce_final",
 ];
 const MAX_SITES: usize = 256;
 const TABLE_SITES: usize = 10;
@@ -55,6 +62,7 @@ pub struct GcLanczos {
     #[cfg(feature = "gc-refinement")]
     exact: Box<(ExpertModeData, VmcOptimizationState)>,
     planes: i32,
+    chains: usize,
     samples: usize,
     blocks: usize,
     warm: i32,
@@ -64,6 +72,8 @@ pub struct GcLanczos {
 
 /// Final energy estimates, shared tenferro fit and fixed-coefficient particle statistics.
 pub struct GcLanczosReport {
+    pub chains: usize,
+    /// Samples per chain.
     pub samples: usize,
     pub blocks: usize,
     pub fit: StabilizedFit,
@@ -80,7 +90,7 @@ impl GcLanczosReport {
     pub fn format_report(&self) -> String {
         self.fit.format_report(
             &self.statistics,
-            1,
+            self.chains,
             self.samples,
             self.effective_samples,
             None,
@@ -88,10 +98,13 @@ impl GcLanczosReport {
     }
 }
 
+type RefinementRequest = (Vec<u64>, Vec<u64>, u64, bool);
+
 #[derive(Default)]
 struct Diagnostics {
     trace: Vec<u64>,
-    requests: Vec<(Vec<u64>, Vec<u64>, u64, bool)>,
+    request_chains: Vec<usize>,
+    requests: Vec<RefinementRequest>,
     scales: [f64; 3],
     matrices: Vec<C>,
 }
@@ -99,16 +112,35 @@ struct Diagnostics {
 impl GcLanczos {
     /// Load an Expert input with fixed variational parameters.
     pub fn from_input(input: ExpertInput, restart: &Path) -> Result<Self, String> {
-        let prepared =
-            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
-        Self::prepare(prepared.data)
+        Self::from_input_with_chains(input, restart, 1)
     }
 
+    /// Run one independent chain per C rank group, with a common fit per bin.
+    pub fn from_input_with_chains(
+        input: ExpertInput,
+        restart: &Path,
+        chains: usize,
+    ) -> Result<Self, String> {
+        let prepared =
+            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
+        Self::prepare_chains(prepared.data, TABLE_SITES, chains)
+    }
+
+    #[cfg(test)]
     fn prepare(data: ExpertModeData) -> Result<Self, String> {
         Self::prepare_with_limit(data, TABLE_SITES)
     }
 
-    fn prepare_with_limit(mut data: ExpertModeData, limit: usize) -> Result<Self, String> {
+    #[cfg(test)]
+    fn prepare_with_limit(data: ExpertModeData, limit: usize) -> Result<Self, String> {
+        Self::prepare_chains(data, limit, 1)
+    }
+
+    fn prepare_chains(
+        mut data: ExpertModeData,
+        limit: usize,
+        chains: usize,
+    ) -> Result<Self, String> {
         mvmc_core::validation::validate_phys_cal(&data)?;
         let p = &data.modpara;
         if !p.grand_canonical
@@ -127,7 +159,10 @@ impl GcLanczos {
         let orbitals = 2 * sites;
         let streamed = sites > limit.min(TABLE_SITES);
         let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid GC sample count")?;
-        let blocks = StabilizedFit::block_count(samples)?;
+        let (total, blocks) = StabilizedFit::block_layout(samples, chains, false)?;
+        if total > i32::MAX as usize {
+            return Err("GC NVMCSample × chains exceeds the CUDA index range".into());
+        }
         let interval = p
             .nvmc_interval
             .checked_mul(p.nsite)
@@ -242,6 +277,7 @@ impl GcLanczos {
             #[cfg(feature = "gc-refinement")]
             exact: Box::new((data, state)),
             planes,
+            chains,
             samples,
             blocks,
             warm,
@@ -342,28 +378,39 @@ impl GcLanczos {
         let streamed_planes = Arg::I(if self.streamed { self.planes } else { 0 });
         let output_len = self.output_len();
         let extra = 2 * (self.words() - 1);
-        let trace_len = 2 * self.samples * (self.words() + 2);
+        let total = self.samples * self.chains;
+        let trace_len = 2 * total * (self.words() + 2);
+        let grid = (self.chains as u32, 1, 1);
+        let series_stride = self.samples + scratch;
+        let output_stride = output_len + CHECKPOINT + extra;
+        let report_offset = if self.chains == 1 {
+            0
+        } else {
+            self.chains * output_stride
+        };
+        let allocation = self.chains * output_stride + usize::from(self.chains > 1) * output_len;
+        let strides = [Arg::I(series_stride as i32), Arg::I(output_stride as i32)];
         let schedule = [
             Arg::I(self.sites as i32),
             Arg::I(self.samples as i32),
             Arg::I(self.warm),
             Arg::I(self.interval),
-            Arg::I((self.samples / self.blocks) as i32),
+            Arg::I((total / self.blocks) as i32),
             Arg::L(seed as i64),
         ];
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
                 let module = crate::load_module(exec, source, KERNELS)?;
                 let model = upload(exec, &self.model)?;
-                let table = exec.alloc_f64(9 * states)?;
+                let table = exec.alloc_f64(9 * if self.streamed { total } else { states })?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
-                let series = exec.alloc_f64(self.samples + scratch)?;
-                let output = exec.alloc_f64(output_len + CHECKPOINT + extra)?;
+                let series = exec.alloc_f64(self.chains * series_stride)?;
+                let output = exec.alloc_f64(allocation)?;
                 let debug = trace
                     .is_some()
                     .then(|| exec.alloc_bytes(trace_len * 8))
                     .transpose()?;
-                let blocks = exec.alloc_f64(2 * matrices.len())?;
+                let blocks = exec.alloc_f64(self.chains * 2 * matrices.len())?;
                 let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
                 let base = [
                     ptr(&model)?,
@@ -387,11 +434,12 @@ impl GcLanczos {
                     ),
                 ]);
                 args.push(streamed_planes);
+                args.extend(strides);
                 // SAFETY: Compact tables have three values and bounds per key.
                 // Streaming stores three values per sample and keeps errors local.
                 // Each statistical block holds 12 ordered complex sums.
                 unsafe {
-                    exec.zero_bytes(exec.ptr(&output)?, output_len * 8)?;
+                    exec.zero_bytes(exec.ptr(&output)?, allocation * 8)?;
                     if !self.streamed {
                         exec.launch(
                             module.function("gc_pl_base")?,
@@ -413,13 +461,43 @@ impl GcLanczos {
                             )?;
                         }
                     }
-                    exec.launch(
-                        module.function("gc_pl_measure")?,
-                        (1, 1, 1),
-                        threads,
-                        0,
-                        &args,
-                    )?;
+                    // Multiple groups checkpoint their pilot on-device before
+                    // a stream-ordered reduction makes the common scales visible.
+                    if self.chains > 1 {
+                        args.push(Arg::I(1));
+                        exec.launch(module.function("gc_pl_measure")?, grid, threads, 0, &args)?;
+                        args.pop();
+                        exec.launch(
+                            module.function("combine_stabilized_pilot")?,
+                            (1, 1, 1),
+                            32,
+                            0,
+                            &[
+                                ptr(&output)?,
+                                Arg::I(self.chains as i32),
+                                Arg::I(self.samples as i32),
+                                Arg::I(output_stride as i32),
+                                Arg::I(3),
+                            ],
+                        )?;
+                    }
+                    args.push(Arg::I(0));
+                    exec.launch(module.function("gc_pl_measure")?, grid, threads, 0, &args)?;
+                    if self.chains > 1 {
+                        exec.launch(
+                            module.function("reduce_stabilized")?,
+                            (1, 1, 1),
+                            256,
+                            0,
+                            &[
+                                ptr(&blocks)?,
+                                Arg::I(self.chains as i32),
+                                Arg::I((2 * matrices.len()) as i32),
+                                Arg::I(0),
+                                Arg::I(0),
+                            ],
+                        )?;
+                    }
                     exec.download(&mut matrices, exec.ptr(&blocks)?)?;
                 }
                 Ok((model, table, errors, series, output, debug))
@@ -471,37 +549,60 @@ impl GcLanczos {
             args.push(Arg::I(i32::from(cfg!(feature = "gc-refinement"))));
             args.extend([streamed_planes, ptr(&coeff)?]);
             let fixed = args.len();
+            let mut chain = 0;
             let mut resume = [Arg::I(0), Arg::D(0.), Arg::D(0.), Arg::D(0.)];
             loop {
                 args.truncate(fixed);
                 args.extend(resume);
+                args.extend(strides);
+                args.push(Arg::I(chain as i32));
                 // SAFETY: the kernel owns the report and CHECKPOINT
                 // tail. Only the report prefix crosses the device boundary.
                 unsafe {
                     exec.launch(
                         module.function("gc_pl_final")?,
-                        (1, 1, 1),
+                        if refinements == 0 { grid } else { (1, 1, 1) },
                         threads,
                         0,
                         &args,
                     )?;
                     // Most runs need only one download. After a suspension
                     // read just the two keys, draw and status until completion.
-                    let base = exec.ptr(&output)?;
+                    if self.chains > 1 {
+                        exec.launch(
+                            module.function("gc_pl_reduce_final")?,
+                            (1, 1, 1),
+                            256,
+                            0,
+                            &[
+                                ptr(&output)?,
+                                Arg::I(self.chains as i32),
+                                Arg::I(output_stride as i32),
+                                Arg::I(output_len as i32),
+                            ],
+                        )?;
+                    }
+                    let base = exec.ptr(&output)? + 8 * report_offset as u64;
                     if refinements > 0 {
                         exec.download(&mut result[33..37 + extra], base + 33 * 8)?;
                     }
-                    if refinements == 0 || result[36] != -2. {
+                    if refinements == 0 || result[36] > -2. {
                         exec.download(&mut result, base)?;
                     }
                 }
-                if result[36] != -2. {
+                if result[36] > -2. {
                     break;
+                }
+                // A suspended chain encodes its index in the status word.
+                chain = (-2. - result[36]) as usize;
+                if chain >= self.chains || !result[36].is_finite() {
+                    return Err(super::invalid("invalid GC refinement chain"));
                 }
                 let decision = self.refine(&fit, &result).map_err(|e| super::invalid(&e))?;
                 if let Some(dst) = trace.as_deref_mut() {
                     // SplitMix uses the high 53 bits of the draw.
                     let [current, trial] = Self::request_masks(&result, self.words());
+                    dst.request_chains.push(chain);
                     dst.requests.push((
                         current,
                         trial,
@@ -539,7 +640,7 @@ impl GcLanczos {
             .iter()
             .map(|&[re, im]| C::new(re, im))
             .collect::<Vec<_>>();
-        let statistics = fit.statistics(&energies, self.samples)?;
+        let statistics = fit.statistics(&energies, total)?;
         let peak = fit
             .coeff
             .iter()
@@ -564,16 +665,18 @@ impl GcLanczos {
                 .as_chunks::<3>()
                 .0
                 .to_vec(),
+            self.chains,
             self.samples,
             physical,
         )?;
         Ok(GcLanczosReport {
+            chains: self.chains,
             samples: self.samples,
             blocks: self.blocks,
             fit,
             statistics,
             effective_samples,
-            tau_int: self.samples as f64 / (2. * effective_samples),
+            tau_int: total as f64 / (2. * effective_samples),
             number_report,
             refinements,
         })

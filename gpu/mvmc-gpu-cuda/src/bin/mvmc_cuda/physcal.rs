@@ -31,7 +31,7 @@ Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-256 site bins
 or grand-canonical bins with 2-256 sites, which also write HEAD_gc_pl_number_NNN.dat.
-For canonical stabilized Lanczos only, --chains N runs N independent chains per stage
+For stabilized Lanczos in either ensemble, --chains N runs N independent chains per stage
 on one GPU (default 1). Keep NSplitSize=1. Each chain contributes NVMCSample samples
 per bin. The chains share one coefficient fit. Stabilized inputs exclude --walkers.
 --green-windows also exports window/operator/real/imaginary Green rows.";
@@ -81,8 +81,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
-    if chains.is_some() && (controls.grand_canonical || !stabilized) {
-        return Err("--chains requires canonical stabilized Lanczos PhysCal".into());
+    if chains.is_some() && !stabilized {
+        return Err("--chains requires stabilized Lanczos PhysCal".into());
     }
     if controls.grand_canonical && controls.lanczos_mode == 0 {
         use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
@@ -144,7 +144,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             CudaEngine::open(id).map_err(|e| e.to_string())
         };
         if controls.grand_canonical {
-            let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input(input, &paths[1])?;
+            let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input_with_chains(
+                input,
+                &paths[1],
+                chains.unwrap_or(1),
+            )?;
             return model.run_bins(&mut open()?, |idx, r| {
                 write(idx, r.format_report(), Some(r.number_report))
             });
@@ -405,6 +409,10 @@ mod tests {
     fn copy_real_lanczos_input(work: &Path) {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809/real");
+        copy_fixture_files(&fixture, work);
+    }
+
+    fn copy_fixture_files(fixture: &Path, work: &Path) {
         fs::create_dir(work).unwrap();
         for entry in fs::read_dir(fixture).unwrap() {
             let entry = entry.unwrap();
@@ -693,13 +701,7 @@ mod tests {
             let root = fixtures.join("gc_811").join(case);
             let dir = std::env::temp_dir()
                 .join(format!("gc-stabilized-bins-{case}-{}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            for entry in fs::read_dir(&root).unwrap() {
-                let from = entry.unwrap();
-                if from.path().is_file() {
-                    fs::copy(from.path(), dir.join(from.file_name())).unwrap();
-                }
-            }
+            copy_fixture_files(&root, &dir);
             let params = dir.join("modpara_pl.def");
             let text = fs::read_to_string(&params)
                 .unwrap()
@@ -828,27 +830,60 @@ mod tests {
             assert!(err.contains(expected), "{namelist} {flags:?}: {err}");
             assert!(!out.exists());
         };
+        for name in ["lanczos2_809/real/namelist.def", "gc_811/ap/namelist.def"] {
+            reject(name, &["--chains", "1"], "--chains requires stabilized");
+        }
         for name in [
-            "lanczos2_809/real/namelist.def",
-            "gc_811/ap/namelist.def",
+            "stabilized_809/mobile24/namelist.def",
             "gc_811/ap/namelist_pl.def",
         ] {
             reject(
                 name,
-                &["--chains", "1"],
-                "--chains requires canonical stabilized",
+                &["--chains", "2", "--chains", "2"],
+                "only be specified once",
+            );
+            reject(name, &["--chains", "2", "--walkers", "1"], "--walkers");
+            reject(name, &["--walkers", "1"], "--walkers");
+            reject(name, &["--chains", "2", "--green-windows"], "Green windows");
+            reject(name, &["--chains", "2", "--gc-c-replay"], "--gc-c-replay");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_gc_cli_chains_report_combined_sample_and_block_counts() {
+        let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/ap");
+        let dir = std::env::temp_dir().join(format!("gpu-gc-cli-chains-{}", std::process::id()));
+        copy_fixture_files(&case, &dir);
+        let params = dir.join("modpara_pl.def");
+        let controls = fs::read_to_string(&params)
+            .unwrap()
+            .replace("NVMCSample 64", "NVMCSample 32");
+        fs::write(params, controls).unwrap();
+        let out = dir.join("out");
+        run(&[
+            dir.join("namelist_pl.def").into(),
+            dir.join("initial.def").into(),
+            out.clone().into(),
+            "--chains".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        let expected =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_824/multichain");
+        for (report, reference) in [
+            ("zvo_pl_out_001.dat", "ap.dat"),
+            ("zvo_gc_pl_number_001.dat", "ap.number.dat"),
+        ] {
+            let got = fs::read_to_string(out.join(report)).unwrap();
+            let want = fs::read_to_string(expected.join(reference)).unwrap();
+            assert_eq!(
+                got.lines().next().unwrap(),
+                want.lines().next().unwrap(),
+                "{report}"
             );
         }
-        let name = "stabilized_809/mobile24/namelist.def";
-        reject(
-            name,
-            &["--chains", "2", "--chains", "2"],
-            "only be specified once",
-        );
-        reject(name, &["--chains", "2", "--walkers", "1"], "--walkers");
-        reject(name, &["--walkers", "1"], "--walkers");
-        reject(name, &["--chains", "2", "--green-windows"], "Green windows");
-        reject(name, &["--chains", "2", "--gc-c-replay"], "--gc-c-replay");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
