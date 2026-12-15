@@ -11,7 +11,7 @@ pub(super) fn pack(
 ) -> Result<(), String> {
     let ns = usize::try_from(data.modpara.nsite)
         .ok()
-        .filter(|n| (2..=crate::stabilized::MAX_SITES as usize).contains(n))
+        .filter(|n| (1..=crate::stabilized::MAX_SITES as usize).contains(n))
         .ok_or("invalid GC row width")?;
     if state.slater_matrix.slater_elm.n_site2() != 2 * ns {
         return Err("GC Slater dimensions mismatch".into());

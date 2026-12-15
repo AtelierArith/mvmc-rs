@@ -273,7 +273,7 @@ fn check_refinement(streamed: bool) {
 #[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
-    for sites in [1, 513] {
+    for sites in [0, 513] {
         let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
             .unwrap()
             .prepare_phys_cal(
@@ -289,7 +289,7 @@ fn stabilized_gc_checks_table_bounds_before_enumeration() {
         let err = GcLanczos::prepare(data)
             .err()
             .expect("unsupported table size");
-        assert!(err.contains("2-512 sites"), "{sites}: {err}");
+        assert!(err.contains("1-512 sites"), "{sites}: {err}");
     }
 }
 
@@ -421,7 +421,7 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
         let input = load_case(
             generated.as_ref().unwrap_or(&dir),
             "namelist_pl.def",
-            streamed && sites == 4,
+            streamed && sites <= 4,
         );
         if let Some(path) = generated {
             fs::remove_dir_all(path).unwrap();
@@ -464,6 +464,17 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
         }
         let prepared = start.elapsed();
         let report = input.run(&mut engine).unwrap();
+        if sites == 1 {
+            assert_eq!(report.fit.rank, if case == "ap1-short" { 1 } else { 2 });
+            if case == "ap1-short" {
+                let keys = trace
+                    .chunks_exact(width)
+                    .skip(input.samples)
+                    .map(|row| row[0])
+                    .collect::<Vec<_>>();
+                assert!(keys.contains(&0) && keys.contains(&3));
+            }
+        }
         let traffic = raw_exec_counters() - before;
         eprintln!(
             "GC PL {case} streamed={streamed} prepare={prepared:?} total={:?} {traffic:?}",
@@ -819,5 +830,14 @@ fn stabilized_gc_clock_seed_is_replayable_for_every_bin() {
             model.bins.seed(idx),
             mvmc_core::lanczos::stabilized_seed(i64::from(seed), idx, false)
         );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_single_site_matches_c_in_both_evaluators() {
+    let inputs = [("ap1-short", 1), ("ap1", 1), ("general1", 1)];
+    for streamed in [false, true] {
+        check_cases(&inputs, streamed);
     }
 }
