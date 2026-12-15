@@ -1,5 +1,15 @@
-// Large canonical sectors. A warp follows one chain,
-// cooperating on each Pfaffian. Only lane zero accumulates scaled sums.
+// Large canonical sectors. A block follows one chain,
+// cooperating on each Pfaffian. Only thread zero accumulates scaled sums.
+__device__ double streamed_broadcast(double value) {
+  if (blockDim.x == 32) return __shfl_sync(0xffffffffu, value, 0);
+  __shared__ double shared_value;
+  if (!threadIdx.x) shared_value = value;
+  __syncthreads();
+  const double result = shared_value;
+  __syncthreads(); // All warps must read before the next broadcast.
+  return result;
+}
+
 struct StreamedColumn {
   KrylovValue x[4];
 
@@ -7,7 +17,7 @@ struct StreamedColumn {
     double g = 0.;
     if (!threadIdx.x) g = coeff ? 2 * krylov_combine(x, coeff, scales, d).log_abs
                                 : krylov_guide(x, independent ? 1 : d, scales, independent);
-    return __shfl_sync(0xffffffffu, g, 0);
+    return streamed_broadcast(g);
   }
 };
 
@@ -113,7 +123,7 @@ extern "C" __global__ void streamed_stabilized(
   const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];
-  // Every lane follows the same stream and uses lane zero's density.
+  // Every lane follows the same stream and uses thread zero's density.
   StabilizedRng rng(seed, 0, coeff ? final_domain(independent) : coefficient_domain(independent));
   StabilizedRng bootstrap(seed, 0, bootstrap_domain(independent));
   StreamedColumn current;
@@ -189,7 +199,7 @@ extern "C" __global__ void streamed_stabilized(
   }
   __syncthreads();
   if (coeff) {
-    mean = __shfl_sync(0xffffffffu, mean, 0);
+    mean = streamed_broadcast(mean);
     canonical_ess(count, series, mean/count, result);
   } else {
     canonical_moments(count, width, d, nullptr, table, result, series, blocks, independent ? 2 : 1);

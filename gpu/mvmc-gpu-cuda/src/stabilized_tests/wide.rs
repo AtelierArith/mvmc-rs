@@ -39,7 +39,7 @@ fn model_and_trace(
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/stabilized_809")
         .join(name);
-    let generated = (name == "mobile256").then(|| cyclic_input(&root, false));
+    let generated = (ns == 256).then(|| cyclic_input(&root, false));
     let input = generated.as_ref().unwrap_or(&root);
     let data = mvmc_core::ExpertInput::parse_namelist(input.join("namelist.def"))
         .unwrap()
@@ -146,6 +146,12 @@ fn stabilized_mobile256_matches_c() {
     check_wide("mobile256", 256, 8);
 }
 
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_half256_matches_c() {
+    check_wide("half256", 256, 128);
+}
+
 fn check_wide(name: &str, ns: usize, ne: usize) {
     let (model, trace, root) = model_and_trace(name, ns, ne);
     let read =
@@ -174,5 +180,81 @@ fn check_wide(name: &str, ns: usize, ne: usize) {
     assert!(actual.lines().take(2).eq(expected.lines().take(2)));
     let want = report_fields(&expected);
     assert_eq!(report.fit.rank, want[8] as usize);
-    check_numeric(name, &report_fields(&actual), &want);
+    let got = report_fields(&actual);
+    if name == "half256" {
+        check_half_jackknife(&diag, &read("blocks"), &got, &want);
+        check_numeric(name, &got[..3], &want[..3]);
+        check_numeric(name, &got[4..], &want[4..]);
+    } else {
+        check_numeric(name, &got, &want);
+    }
+}
+
+// Independent closed form for this real rank-two fixture only. Quantify
+// propagation of the measured block differences through the jackknife.
+fn half_leave(blocks: &[[f64; 12]]) -> [f64; 4] {
+    std::array::from_fn(|omit| {
+        let [s, h, _, m, t, k, adj, n, u, l, _, p] =
+            std::array::from_fn(|i| blocks.iter().map(|b| b[i]).sum::<f64>() - blocks[omit][i]);
+        // Smaller root of det(H - E S) and the ratio c1/c0.
+        let z = (k + adj) * 0.5;
+        let a = s * u - t * t;
+        let b = 2. * t * z - s * l - u * h;
+        let c = h * l - z * z;
+        let e = (-b - (b * b - 4. * a * c).sqrt()) / (2. * a);
+        let r = -(h - e * s) / (z - e * t);
+        (m + 2. * n * r + p * r * r) / (s + 2. * t * r + u * r * r)
+    })
+}
+
+fn check_half_jackknife(diag: &Diagnostics, text: &str, got: &[f64], want: &[f64]) {
+    let rows = |tag| {
+        text.lines()
+            .filter_map(move |row| row.strip_prefix(tag))
+            .map(|line| {
+                line.split_whitespace()
+                    .map(|v| v.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+    };
+    let reference: Vec<[f64; 12]> = rows("block ").map(|v| v.try_into().unwrap()).collect();
+    let leave: Vec<_> = rows("leave ").collect();
+    assert_eq!(diag.matrices.len(), 48);
+    assert!(diag
+        .matrices
+        .iter()
+        .all(|z| z.im.abs() <= 256. * f64::EPSILON));
+    let device: Vec<[f64; 12]> = diag
+        .matrices
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|m| {
+            // Packed upper S, K, K†, H² in C order.
+            [0, 4, 4, 8, 2, 6, 5, 10, 3, 7, 7, 11].map(|i| m[i].re)
+        })
+        .collect();
+    assert_eq!((device.len(), reference.len(), leave.len()), (4, 4, 4));
+    for (a, b) in device.iter().flatten().zip(reference.iter().flatten()) {
+        // One binary64 ulp at the first log amplitude (~354).
+        assert!((a - b).abs() <= 256. * f64::EPSILON);
+    }
+    let c = half_leave(&reference);
+    check_numeric(
+        "C leave-one-out",
+        &c,
+        &leave.iter().map(|v| v[0]).collect::<Vec<_>>(),
+    );
+    let error = |x: [f64; 4], report: &[f64]| {
+        let mean = x.iter().sum::<f64>() / 4.;
+        let var = 0.75 * x.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
+        var.sqrt().hypot(2. * report[0] * report[1])
+    };
+    let shift = error(half_leave(&device), got) - error(c, want);
+    // Keep an absolute C comparison as well as the original bound on
+    // the residual after accounting for the independently predicted shift.
+    assert!(leave.iter().all(|v| v[2] < 1e-12));
+    let condition = leave.iter().map(|v| v[1]).fold(0., f64::max);
+    assert!((got[3] - want[3]).abs() <= 256. * f64::EPSILON * condition);
+    check_numeric("variance SE propagation", &[got[3] - want[3]], &[shift]);
 }
