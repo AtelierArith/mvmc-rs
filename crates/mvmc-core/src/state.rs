@@ -43,7 +43,7 @@ use tenferro_tensor::{TensorScalar, TypedTensor};
 /// consumers sweep it by contiguous rows `sltE + rsi*Nsite2` as C does (`calculate_m_all`,
 /// the sampler's `slt_vec`). It stays row-major on purpose (issue #754): a column-major copy
 /// would make those sweeps strided, or turn them into negated column reads (the table is
-/// antisymmetric) whose signed zeros differ from C's. The faer rebuild reads the M/inverse
+/// antisymmetric) whose signed zeros differ from C's. The colmat rebuild reads the M/inverse
 /// planes (upper triangle, as C), not this table.
 #[derive(Debug)]
 pub struct SlaterElmFlat<T> {
@@ -832,10 +832,10 @@ pub enum PfaPackMode {
 /// Pre-allocated workspace for Pfaffian + inverse (`PfaPackWorkspace`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PfaPackWorkspace {
-    /// Lazy reusable faer rebuild scratch (the C-order buffers remain references).
+    /// Lazy reusable colmat rebuild scratch (the C-order buffers remain references).
     #[cfg(feature = "faer-pfaffian")]
     pub(crate) faer_real: Option<pfapack::faer_pfaffian::RealPfaffianInverseWorkspace>,
-    /// Lazy reusable complex faer rebuild scratch.
+    /// Lazy reusable complex colmat rebuild scratch.
     #[cfg(feature = "faer-pfaffian")]
     pub(crate) faer_complex: Option<pfapack::faer_pfaffian::ComplexPfaffianInverseWorkspace>,
     /// `n_size`-side square scratch (real).
