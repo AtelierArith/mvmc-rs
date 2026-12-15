@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 2–16 sites
+covers the broader stabilized estimator. This driver handles 2–24 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
 positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
@@ -38,7 +38,7 @@ For L ≤ 10 the compact table has 4^L slots. General pairing uses the even-pari
 antiparallel pairing visits binomial(2L, L) balanced states before
 projection. The host uses the CPU GC Hamiltonian visitor and symmetry
 checks to construct ordered sparse rows for these keys. The enumerated
-representation grows exponentially, so 11–16 sites use the streamed
+representation grows exponentially, so 11–24 sites use the streamed
 evaluator described below. Both paths keep the original occupation mask
 in traces and refinement requests.
 
@@ -210,7 +210,7 @@ cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc
 cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
 ```
 
-## Streamed powers on 11–16 sites (#989)
+## Streamed powers on 11–24 sites (#989, #1057)
 
 One warp follows the chain through the ordered Hamiltonian rows needed for
 Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
@@ -223,9 +223,12 @@ The same resident Pfaffian and cancellation bounds serve both drivers.
 The device saves three phase/log triples per coefficient sample, plus one
 eight-byte scratch slot per sample for row indices and later the energy
 series. It recomputes fitted amplitudes in the final chain. No allocation
-scales with the 4^L joint masks. The 16-site limit comes from the unsigned
-32-bit occupation word. Computation grows with the number of reachable
-two-hop paths and projection planes. The [16-site C fixtures](../../tests/fixtures/gc_824/README.md#sixteen-site-mobile-inputs-989)
+scales with the 4^L joint masks. The 64-bit occupation word uses up to 48 bits, so masks
+round-trip exactly through double metadata and refinement checkpoints.
+The host computes signed differences of bit-reversed masks in 128 bits.
+Above 16 sites, the shared Pfaffian matrix and two vectors grow to
+(48² + 2 × 48) complex doubles, or 38,400 bytes. Computation grows with
+the number of reachable two-hop paths and projection planes. The [16-site C fixtures](../../tests/fixtures/gc_824/README.md#sixteen-site-mobile-inputs-989)
 exercise sparse hopping and the high bit of each chain.
 
 On witch, RTX 3060 device 1, the test-profile gc-refinement build with an
@@ -244,3 +247,23 @@ general, antiparallel and spin-projected fixtures. With refinement enabled,
 all 24 four-site and seven six-site checkpoint requests and decisions
 matched the C traces. Without it the cancellation cases returned the
 expected unresolved-node diagnostic.
+
+## 24-site C comparison (#1057)
+
+The [general](../../tests/fixtures/gc_824/general24/README.md) and
+[antiparallel](../../tests/fixtures/gc_824/ap24/README.md) chains occupy bit
+47 in both stages and exercise transfers across bits 31 and 32. Two
+diagnostic replays check every mask, SplitMix state and draw count against
+C 1.5.0. The checks also cover the pilot scales, block moments, energy,
+variance and all 49 particle-number bins.
+
+The default test profile on witch (RTX 3060 device 0) produced the following
+single-run totals with the engine open, including input preparation through
+final statistics. Other CUDA tests and a separate memcheck shared the GPU
+during this run. Each measurement used two uploads, two downloads, four
+synchronizations and no refinement. Diagnostic replays are excluded.
+
+| Input | Samples per chain | Prepare (ms) | Total (ms) | Uploaded bytes | Downloaded bytes |
+|---|---:|---:|---:|---:|---:|
+| General 24 | 16 | 1.87 | 3271 | 37,920 | 2,608 |
+| Antiparallel 24 | 32 | 0.98 | 6602 | 38,000 | 4,144 |

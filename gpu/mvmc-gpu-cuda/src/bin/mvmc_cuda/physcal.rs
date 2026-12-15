@@ -30,7 +30,7 @@ Real general orbitals support mode 1 on path 0 with diagonal and Transfer terms.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-24 site bins
-or grand-canonical bins with 2-16 sites, which also write HEAD_gc_pl_number_NNN.dat.
+or grand-canonical bins with 2-24 sites, which also write HEAD_gc_pl_number_NNN.dat.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {

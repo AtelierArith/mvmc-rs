@@ -11,7 +11,7 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Decision | Resident Metropolis-Hastings decision and commit. A zero candidate is rejected even for a zero draw. A decision of -1 denotes invalid data. |
 | Measurement | Energy and energy norm squared, Sz and particle-number moments, OneBodyG, direct TwoBodyG, TwoBodyGEx, NBodyG, AnomalousG and Twist. |
 | Optimization | Dense SR with `run_gc_opt`, `resident-opt` or one `run_gc_sr_step`. |
-| Stabilized Lanczos | [First step for 2–16 sites](gpu-gc-stabilized.md) via resident-physcal. |
+| Stabilized Lanczos | [First step for 2–24 sites](gpu-gc-stabilized.md) via resident-physcal. |
 | Exact GC refinement | Optional `gc-refinement` feature for the stabilized first step. |
 
 ## Fixed four-word proposals for general orbitals

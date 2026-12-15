@@ -10,21 +10,28 @@ use std::path::Path;
 use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer};
 use tenferro_gpu::cuda::CudaEngine;
 
-const SOURCE: &str = concat!(
-    include_str!("../pfaffian_panel.cuh"),
-    "\n",
-    include_str!("../resident_complex.cuh"),
-    "\n",
-    include_str!("../stabilized_chain.cuh"),
-    "\n",
-    include_str!("../stabilized_moments.cuh"),
-    "\n",
-    include_str!("../stabilized_potential.cuh"),
-    "\n",
-    include_str!("lanczos_rows.cuh"),
-    "\n",
-    include_str!("lanczos.cu")
-);
+macro_rules! gc_source {
+    ($sites:literal) => {
+        concat!(
+            "constexpr int gc_side = 2 * ",
+            $sites,
+            ";\n",
+            include_str!("../pfaffian_panel.cuh"),
+            "\n",
+            include_str!("../resident_complex.cuh"),
+            "\n",
+            include_str!("../stabilized_chain.cuh"),
+            "\n",
+            include_str!("../stabilized_moments.cuh"),
+            "\n",
+            include_str!("../stabilized_potential.cuh"),
+            "\n",
+            include_str!("lanczos_rows.cuh"),
+            "\n",
+            include_str!("lanczos.cu")
+        )
+    };
+}
 const KERNELS: &[&str] = &[
     "gc_pl_base",
     "gc_pl_powers",
@@ -32,11 +39,11 @@ const KERNELS: &[&str] = &[
     "gc_pl_final",
     "gc_pl_fit",
 ];
-const MAX_SITES: usize = 16;
+const MAX_SITES: usize = 24;
 const TABLE_SITES: usize = 10;
 const CHECKPOINT: usize = 10;
 
-/// Input for 2-16 site stabilized GC bins, general or antiparallel.
+/// Input for 2-24 site stabilized GC bins, general or antiparallel.
 pub struct GcLanczos {
     model: Vec<f64>,
     streamed: bool,
@@ -80,7 +87,7 @@ impl GcLanczosReport {
 #[derive(Default)]
 struct Diagnostics {
     trace: Vec<u64>,
-    requests: Vec<(u32, u32, u64, bool)>,
+    requests: Vec<(u64, u64, u64, bool)>,
     scales: [f64; 3],
     matrices: Vec<C>,
 }
@@ -110,7 +117,7 @@ impl GcLanczos {
             || p.rnd_seed < 0
             || data.independent_lanczos()
         {
-            return Err("resident stabilized GC requires a first-step PhysCal input with 2-16 sites, NSplitSize=1 and a fixed seed".into());
+            return Err("resident stabilized GC requires a first-step PhysCal input with 2-24 sites, NSplitSize=1 and a fixed seed".into());
         }
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
@@ -273,7 +280,7 @@ impl GcLanczos {
             state,
             fit,
             [request[0], request[1]],
-            [request[33] as u32, request[34] as u32],
+            [request[33] as u64, request[34] as u64],
             request[35],
         )
     }
@@ -300,6 +307,11 @@ impl GcLanczos {
         } else {
             1usize << (2 * self.sites)
         };
+        let source = if self.sites <= 16 {
+            gc_source!(16)
+        } else {
+            gc_source!(24)
+        };
         let threads = if self.streamed { 32 } else { 256 };
         let streamed_planes = Arg::I(if self.streamed { self.planes } else { 0 });
         let output_len = self.output_len();
@@ -313,7 +325,7 @@ impl GcLanczos {
         ];
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, source, KERNELS)?;
                 let model = upload(exec, &self.model)?;
                 let table = exec.alloc_f64(9 * states)?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
@@ -392,7 +404,7 @@ impl GcLanczos {
         let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, source, KERNELS)?;
             let coeff = upload(exec, &fit.coeff)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             if !self.streamed {
@@ -462,8 +474,8 @@ impl GcLanczos {
                 if let Some(dst) = trace.as_deref_mut() {
                     // SplitMix uses the high 53 bits of the draw.
                     dst.requests.push((
-                        result[33] as u32,
-                        result[34] as u32,
+                        result[33] as u64,
+                        result[34] as u64,
                         (result[35] * ((1u64 << 53) as f64)) as u64,
                         decision.is_some(),
                     ));

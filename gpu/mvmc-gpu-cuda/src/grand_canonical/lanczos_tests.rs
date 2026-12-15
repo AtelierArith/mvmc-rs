@@ -252,8 +252,8 @@ fn check_refinement(streamed: bool) {
             .lines()
             .map(|line| {
                 let mut fields = line.split_whitespace();
-                let x = fields.next().unwrap().parse::<u32>().unwrap();
-                let y = fields.next().unwrap().parse::<u32>().unwrap();
+                let x = fields.next().unwrap().parse::<u64>().unwrap();
+                let y = fields.next().unwrap().parse::<u64>().unwrap();
                 let u = fields.next().unwrap().parse::<f64>().unwrap();
                 let zero = fields.next().unwrap() == "1";
                 if input.sites == 4 {
@@ -273,7 +273,7 @@ fn check_refinement(streamed: bool) {
         // largest representable SplitMix uniform. An exact node rejects at zero.
         let mut request = vec![0.; input.output_len()];
         request[..3].copy_from_slice(&diag.scales);
-        request[33] = f64::from(reference[0].0);
+        request[33] = reference[0].0 as f64;
         request[34] = request[33];
         request[35] = 1. - 2f64.powi(-53);
         let (log, energy) = input.refine(&report.fit, &request).unwrap().unwrap();
@@ -287,7 +287,7 @@ fn check_refinement(streamed: bool) {
 #[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
-    for sites in [1, 17] {
+    for sites in [1, 25] {
         let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
             .unwrap()
             .prepare_phys_cal(
@@ -303,7 +303,7 @@ fn stabilized_gc_checks_table_bounds_before_enumeration() {
         let err = GcLanczos::prepare(data)
             .err()
             .expect("unsupported table size");
-        assert!(err.contains("2-16 sites"), "{sites}: {err}");
+        assert!(err.contains("2-24 sites"), "{sites}: {err}");
     }
 }
 
@@ -337,6 +337,12 @@ fn stabilized_gc_streamed_matches_c() {
     );
 }
 
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_wide_matches_c() {
+    check_cases(&[("general24", 24), ("ap24", 24)], true);
+}
+
 fn check_cases(cases: &[(&str, usize)], streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let root = fixtures().join("gc_824");
@@ -358,11 +364,16 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
         assert_eq!(input.streamed, streamed, "{case}");
         assert_eq!(input.sites, sites);
         assert_eq!(trace.len(), 6 * input.samples);
-        if sites == 16 {
+        if sites >= 16 {
             // Both coefficient and final streams occupy the top spin-orbital.
-            // The 32-bit key must never be sign-extended to the trace word.
+            // Exercise bit 31 or 47 through both sampling paths.
             for chain in trace.as_chunks::<3>().0.chunks_exact(input.samples) {
-                assert!(chain.iter().any(|row| row[0] & (1 << 31) != 0), "{case}");
+                assert!(
+                    chain
+                        .iter()
+                        .any(|row| row[0] & (1u64 << (2 * sites - 1)) != 0),
+                    "{case}"
+                );
             }
         } else if sites > 4 {
             assert!(
@@ -387,7 +398,7 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
             (8 * input.model.len() + 2 * 16) as u64
         );
         assert_eq!(traffic.synchronizations, traffic.download_calls + 2);
-        if sites == 16 {
+        if sites >= 16 {
             assert_eq!(report.refinements, 0);
         }
         assert_eq!(
