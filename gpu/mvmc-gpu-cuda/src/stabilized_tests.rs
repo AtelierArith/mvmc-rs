@@ -433,6 +433,37 @@ fn half_filled_input(namelist: &str) -> mvmc_core::ExpertModeData {
 }
 
 #[test]
+fn stabilized_independent_rejects_nonfinite_physical_row_before_cuda() {
+    use std::fs;
+
+    let root = mobile16();
+    let dir = std::env::temp_dir().join(format!("cuda-independent-invalid-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for entry in fs::read_dir(&root).unwrap() {
+        let file = entry.unwrap();
+        if file.path().extension().is_some_and(|ext| ext == "def") {
+            fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+        }
+    }
+    let path = dir.join("interall.def");
+    let rows = fs::read_to_string(&path)
+        .unwrap()
+        .replace("NInterAll 18", "NInterAll 19");
+    fs::write(
+        path,
+        format!("{}\n0 0 1 0 0 0 1 0 nan 0\n", rows.trim_end()),
+    )
+    .unwrap();
+    let result = CanonicalLanczos::from_namelist(
+        dir.join("namelist_independent.def"),
+        dir.join("initial.def"),
+    );
+    fs::remove_dir_all(dir).unwrap();
+    let err = result.err().expect("invalid physical InterAll term");
+    assert!(err.contains("InterAll row 18"), "{err}");
+}
+
+#[test]
 fn stabilized_streamed_uses_one_row_per_sample() {
     for list in ["namelist.def", "namelist_independent.def"] {
         let data = half_filled_input(list);

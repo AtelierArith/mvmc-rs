@@ -186,6 +186,53 @@ fn independent_operator_has_a_separate_real_first_step_contract() {
 }
 
 #[test]
+fn independent_lanczos_checks_physical_terms_even_when_pauli_blocked() {
+    let mut d = second_step(0);
+    d.modpara.lanczos_step = 1;
+    d.modpara.lanczos_estimator_mode = 1;
+    d.ls_transfer_terms.push(hop());
+    d.transfer_terms.push(hop());
+    // (c†_0↑ c_1↑)^2 annihilates every state. The C reader still checks its coefficient.
+    let blocked = InterAllTerm {
+        site0: 0,
+        spin0: 0,
+        site1: 1,
+        spin1: 0,
+        site2: 0,
+        spin2: 0,
+        site3: 1,
+        spin3: 0,
+        value: 1.0.into(),
+        is_complex: false,
+    };
+    d.inter_all_terms.push(blocked);
+    validate_phys_cal(&d).unwrap();
+
+    for invalid in [
+        f64::NAN.into(),
+        f64::INFINITY.into(),
+        num_complex::Complex64::I,
+    ] {
+        d.inter_all_terms[0].value = invalid;
+        let err = validate_phys_cal(&d).unwrap_err();
+        assert!(err.contains("InterAll row 0"), "{err}");
+        d.inter_all_terms[0] = blocked;
+        d.transfer_terms[0].value = invalid;
+        let err = validate_phys_cal(&d).unwrap_err();
+        assert!(err.contains("Trans row 0"), "{err}");
+        d.transfer_terms[0] = hop();
+    }
+
+    d.transfer_terms[0].site2 = d.modpara.nsite;
+    assert!(validate_phys_cal(&d).unwrap_err().contains("Trans row 0"));
+    d.transfer_terms[0] = hop();
+    d.inter_all_terms[0].spin3 = 1;
+    assert!(validate_phys_cal(&d)
+        .unwrap_err()
+        .contains("InterAll row 0"));
+}
+
+#[test]
 fn stabilized_first_step_allows_multiple_pure_spin_projection_sectors() {
     let mut d = second_step(2);
     d.modpara.lanczos_step = 1;
