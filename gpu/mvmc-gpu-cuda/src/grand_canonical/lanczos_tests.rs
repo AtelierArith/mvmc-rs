@@ -18,11 +18,11 @@ fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap()
 }
 
-fn model(case: &str, namelist: &str, projection: Option<f64>) -> Result<GcLanczos, String> {
+fn model(case: &str, namelist: &str, projection: Option<(f64, bool)>) -> Result<GcLanczos, String> {
     let root = fixtures().join("gc_811").join(case);
     let input = ExpertInput::parse_namelist(root.join(namelist))?;
     let param = root.join("initial.def");
-    if let Some(log) = projection {
+    if let Some((log, streamed)) = projection {
         let mut data = input
             .prepare_phys_cal(Some(&param), None, &mvmc_core::SingleProcessReducer)?
             .data;
@@ -30,7 +30,7 @@ fn model(case: &str, namelist: &str, projection: Option<f64>) -> Result<GcLanczo
         if case == "general" {
             data.transfer_terms.clear();
         }
-        GcLanczos::prepare(data)
+        GcLanczos::prepare_with_limit(data, if streamed { 0 } else { TABLE_SITES })
     } else {
         GcLanczos::from_input(input, &param)
     }
@@ -38,6 +38,10 @@ fn model(case: &str, namelist: &str, projection: Option<f64>) -> Result<GcLanczo
 
 fn check_moments(case: &str, diag: &Diagnostics, fit: &StabilizedFit) {
     let reference = read(fixtures().join(format!("gc_824/{case}.moments")));
+    check_moment_text(case, &reference, diag, fit);
+}
+
+fn check_moment_text(case: &str, reference: &str, diag: &Diagnostics, fit: &StabilizedFit) {
     let expected = reference.lines().flat_map(|s| {
         s.split_ascii_whitespace()
             .skip(1)
@@ -114,19 +118,33 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
         ("general", None),
         ("ap", None),
         ("s1", None),
-        ("general", Some(("low", -400.))),
-        ("ap", Some(("high", 400.))),
+        ("general", Some(("gc-projection-low", -400.))),
+        ("ap", Some(("gc-projection-high", 400.))),
+        #[cfg(feature = "gc-refinement")]
+        ("s1", Some(("gc-refined-projection-low", -400.))),
     ] {
-        let (text, trace) = if let Some((label, _)) = range {
-            let base = fixtures().join(format!("stabilized_range_817/gc-projection-{label}"));
+        let refined = case == "s1" && range.is_some();
+        let list = if refined {
+            "namelist_refine.def"
+        } else {
+            "namelist_pl.def"
+        };
+        let (text, trace, moments, numbers) = if let Some((label, _)) = range {
+            let base = fixtures().join(format!("stabilized_range_817/{label}"));
             (
                 read(base.with_extension("dat")),
                 read(base.with_extension("state")),
+                read(base.with_extension("moments")),
+                read(base.with_extension("number.dat")),
             )
         } else {
+            let dir = fixtures().join(format!("gc_811/{case}/expected_pl"));
+            let base = fixtures().join(format!("gc_824/{case}"));
             (
-                read(fixtures().join(format!("gc_811/{case}/expected_pl/zvo_pl_out_001.dat"))),
-                read(fixtures().join(format!("gc_824/{case}.state"))),
+                read(dir.join("zvo_pl_out_001.dat")),
+                read(base.with_extension("state")),
+                read(base.with_extension("moments")),
+                read(dir.join("zvo_gc_pl_number_001.dat")),
             )
         };
         let trace = trace
@@ -134,29 +152,34 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
             .map(|v| v.parse::<u64>().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(trace.len(), 128 * 3);
-        for _ in 0..2 {
-            let input = model(case, "namelist_pl.def", range.map(|p| p.1)).unwrap();
-            let mut diag = Diagnostics::default();
-            let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
-            for (i, (actual, expected)) in diag
-                .trace
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(trace.as_chunks::<3>().0)
-                .enumerate()
-            {
-                assert_eq!(actual, expected, "{case} {range:?} sample {i}");
-            }
-            assert_eq!(diag.trace.len(), trace.len());
-            assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
-            if range.is_none() {
-                check_moments(case, &diag, &report.fit);
-                check_numbers(
-                    case,
-                    &fixtures().join(format!("gc_811/{case}/expected_pl")),
-                    &report,
-                );
+        let modes: &[bool] = if range.is_some() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &streamed in modes {
+            let input = model(case, list, range.map(|p| (p.1, streamed))).unwrap();
+            assert_eq!(input.streamed, streamed);
+            for _ in 0..2 {
+                let mut diag = Diagnostics::default();
+                let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
+                for (i, (actual, expected)) in diag
+                    .trace
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(trace.as_chunks::<3>().0)
+                    .enumerate()
+                {
+                    assert_eq!(actual, expected, "{case} {range:?} sample {i}");
+                }
+                assert_eq!(diag.trace.len(), trace.len());
+                assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
+                check_moment_text(case, &moments, &diag, &report.fit);
+                check_number_text(case, &numbers, &report);
+                if refined {
+                    assert_eq!(report.refinements, 35);
+                }
             }
         }
         if range.is_none() {
