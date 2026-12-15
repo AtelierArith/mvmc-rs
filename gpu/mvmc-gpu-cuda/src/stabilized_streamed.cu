@@ -21,12 +21,6 @@ struct StreamedColumn {
   }
 };
 
-__device__ CanonicalBits streamed_bits(const int* occ, int ns) {
-  CanonicalBits bits = {};
-  for (int i = 0; i < 2*ns; ++i) if (occ[i]) bits.flip(i);
-  return bits;
-}
-
 // Same Pauli exclusions and signs for the H and H′ strings.
 __device__ bool streamed_term(const double* t, CanonicalBits& bits, rcx& weight) {
   int parity = 0;
@@ -114,7 +108,16 @@ struct StreamedModel {
 extern "C" __global__ void streamed_stabilized(
     int d, int count, int warm, int interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
-    unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent) {
+    unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent,
+    unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride) {
+  const size_t id = blockIdx.x;
+  const int words = (2*ns+63)/64;
+  table = reinterpret_cast<KrylovValue*>(reinterpret_cast<double*>(table) + id*power_stride);
+  series += id * count;
+  result += id * canonical_result_size;
+  if (trace) trace += (2*id + (coeff != nullptr)) * (words+2ULL) * count;
+  if (checkpoint) checkpoint += id * canonical_checkpoint_size;
+  const bool resume = !coeff && checkpoint && !pilot_only;
   const double* h = planes + 2ULL*(4*ns*ns+1)*nq;
   const double* basis = independent ? h + 1 + 6*int(*h) : h;
   const double* potential = basis + 1 + 6*int(*basis);
@@ -124,21 +127,29 @@ extern "C" __global__ void streamed_stabilized(
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];
   // Every lane follows the same stream and uses thread zero's density.
-  StabilizedRng rng(seed, 0, coeff ? final_domain(independent) : coefficient_domain(independent));
-  StabilizedRng bootstrap(seed, 0, bootstrap_domain(independent));
+  StabilizedRng rng(seed, id, coeff ? final_domain(independent) : coefficient_domain(independent));
+  StabilizedRng bootstrap(seed, id, bootstrap_domain(independent));
   StreamedColumn current;
   double density;
-  for (int attempt = 0; attempt < 1024; ++attempt) {
-    sector.initial(coeff ? rng : bootstrap, occ);
+  if (resume) {
+    // Rebuild the accepted endpoint with the combined scales, without
+    // drawing another proposal or advancing the pilot stream.
+    restore_stabilized_pilot(checkpoint, ns, occ, rng);
     current = model.evaluate(streamed_bits(occ, ns));
-    density = current.density(d, independent, (coeff || independent) ? result : nullptr, coeff);
-    if (!coeff || isfinite(density)) break;
+    density = current.density(d, independent, result, nullptr);
+  } else {
+    for (int attempt = 0; attempt < 1024; ++attempt) {
+      sector.initial(coeff ? rng : bootstrap, occ);
+      current = model.evaluate(streamed_bits(occ, ns));
+      density = current.density(d, independent, (coeff || independent) ? result : nullptr, coeff);
+      if (!coeff || isfinite(density)) break;
+    }
   }
   if (coeff && !isfinite(density)) {
     if (!tid) result[36] = log(0.);
     return;
   }
-  if (!coeff && !independent) {
+  if (!coeff && !independent && !resume) {
     KrylovPilot pilot[4] = {};
     const int skip = warm < 256 ? warm : 256;
     const int size = count < 256 ? count : 256;
@@ -153,11 +164,13 @@ extern "C" __global__ void streamed_stabilized(
       if (!tid && step >= skip)
         for (int k = 0; k <= d; ++k) pilot[k].add(current.x[k]);
     }
+    if (pilot_only) {
+      if (!tid) save_stabilized_pilot(checkpoint, ns, occ, rng, pilot, result);
+      return;
+    }
     if (!tid) for (int k = 0; k < 4; ++k) result[k] = pilot[k].scale(size);
     density = current.density(d, independent, result, nullptr);
   }
-  const int words = (2*ns+63)/64;
-  if (coeff && trace) trace += (words+2ULL) * count;
   rcx block = rc(0,0);
   double mean = 0.;
   for (int step = 0; step < warm + count * interval; ++step) {
@@ -182,7 +195,7 @@ extern "C" __global__ void streamed_stabilized(
       *trace++ = rng.draws;
     }
     if (!coeff) {
-      for (int k = 0; k < 4; ++k) table[4*sample+k] = current.x[k];
+      for (int k = 0; k < 4; ++k) table[4ULL*sample+k] = current.x[k];
       series[sample] = density;
     } else {
       KrylovValue p = krylov_combine(current.x, coeff, result, d);
@@ -190,11 +203,7 @@ extern "C" __global__ void streamed_stabilized(
       rcx local = rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
       series[sample] = local.re;
       mean += local.re;
-      block = rc_add(block, local);
-      if (sample % width == width-1) {
-        reinterpret_cast<rcx*>(result+4)[sample/width] = block;
-        block = rc(0,0);
-      }
+      canonical_energy(count, width, sample, local, block, result);
     }
   }
   __syncthreads();

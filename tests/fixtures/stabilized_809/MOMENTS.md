@@ -800,3 +800,55 @@ and fitted coefficients (1.243e-14), with identical occupations and
 SplitMix64 state and draw counts at all 16 samples. The [leave-one-out
 analysis](half256/README.md#leave-one-out-sensitivity) explains the
 variance uncertainty comparison.
+
+## Multiple CUDA chains per canonical bin (#1071)
+
+Use `resident-physcal --chains N` for N independent streams at each
+stage. The default is one. Each CUDA block represents one C MPI rank
+group, with `NSplitSize=1`. It draws from that group's SplitMix stream.
+A chain contributes `NVMCSample` samples for the fit and as many for
+the final estimate. The device indices require the total count per
+stage to fit in a signed 32-bit integer.
+
+The compact path shares the endpoint table. The streamed path gives
+each chain a separate scratch matrix and saved columns. For the ordinary
+basis, the device saves the pilot configuration and RNG state, combines
+the log sums in chain order and resumes each chain at the new scale.
+The independent first step has no pilot. Each chain writes partial
+matrices and energies for the blocks it intersects in the concatenated
+sample order. CUDA reduces these and the individual effective counts
+in chain order. The fit uses the same tenferro CPU solver as the
+single-chain path. All kernels run in the tenferro session. Neither
+the pilot barrier nor the reductions require a host transfer.
+
+The [C 1.5.0 MPI comparison](multichain/README.md) covers 608
+configurations. Every occupation word, RNG state and draw count
+matched. Each four-site case ran with both compact and streamed
+endpoints. The 65-site case also tests a three-word checkpoint with
+eight warps per chain. With three chains, two jackknife blocks straddle
+chain boundaries. In the 65-site case, 16 samples across two chains
+give eight blocks. Reducing the per-chain sample count alone would
+give only four.
+
+The following test-profile observations on witch (Linux x86_64,
+RTX 3060 device 0, tenferro 0.14.0) time the production call only.
+Each includes module lookup and the fit. The cases ran in table order
+in a single process, compact before streamed, and may reuse cached
+modules. Every call made two uploads, two downloads and four explicit
+synchronizations. The transfer columns are bytes per call to the runner.
+
+| Input | Compact time | Streamed time | Upload compact / streamed | Download |
+| --- | ---: | ---: | ---: | ---: |
+| real2 | 103.2 ms | 1.689 s | 7,176 / 2,056 | 7,208 |
+| spin1 | 3.61 ms | 103.4 ms | 1,880 / 1,744 | 3,368 |
+| LsTrans | 3.27 ms | 111.9 ms | 13,360 / 2,992 | 3,368 |
+| real2x3 | 3.83 ms | 1.709 s | 7,176 / 2,056 | 7,208 |
+| mobile65 | — | 19.685 s | — / 271,784 | 1,832 |
+
+Run from gpu/mvmc-gpu-cuda with the CUDA libraries available.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(stabilized_multichain) | test(stabilized_cli_chains)'
+```

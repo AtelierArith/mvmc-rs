@@ -63,6 +63,8 @@ const KERNELS: &[&str] = &[
     "measure_stabilized",
     "final_stabilized",
     "streamed_stabilized",
+    "combine_stabilized_pilot",
+    "reduce_stabilized",
 ];
 const MAX_BLOCKS: usize = 16;
 
@@ -104,7 +106,7 @@ impl Bins {
     }
 }
 
-/// Canonical PhysCal with a single chain per output bin.
+/// Canonical PhysCal with one or more chains sharing each bin fit.
 pub struct CanonicalLanczos {
     ns: i32,
     ne: i32,
@@ -114,6 +116,7 @@ pub struct CanonicalLanczos {
     rows_offset: usize,
     index_offset: usize,
     stride: i32,
+    chains: usize,
     samples: usize,
     blocks: usize,
     warm: i32,
@@ -127,6 +130,8 @@ pub struct CanonicalLanczos {
 
 /// Estimates and diagnostics of the coefficient and final chains.
 pub struct CanonicalReport {
+    pub chains: usize,
+    /// Samples per chain.
     pub samples: usize,
     pub blocks: usize,
     pub fit: StabilizedFit,
@@ -141,7 +146,7 @@ impl CanonicalReport {
     pub fn format_report(&self) -> String {
         self.fit.format_report(
             &self.statistics,
-            1,
+            self.chains,
             self.samples,
             self.effective_samples,
             self.streamed_row_terms,
@@ -152,6 +157,7 @@ impl CanonicalReport {
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     pub trace: Vec<u64>,
+    /// Shared compact table or the first chain’s streamed columns.
     pub powers: Vec<f64>,
     pub scales: Vec<f64>,
     pub matrices: Vec<num_complex::Complex64>,
@@ -176,18 +182,35 @@ impl CanonicalLanczos {
 
     /// Prepare from an already parsed Expert namelist.
     pub fn from_input(input: mvmc_core::ExpertInput, restart: &Path) -> Result<Self, String> {
-        let prepared =
-            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
-        Self::prepare(prepared.data)
+        Self::from_input_with_chains(input, restart, 1)
     }
 
+    /// Simulate one independent RNG stream per C rank group on one device.
+    /// NVMCSample applies separately to each chain. NSplitSize stays one.
+    pub fn from_input_with_chains(
+        input: mvmc_core::ExpertInput,
+        restart: &Path,
+        chains: usize,
+    ) -> Result<Self, String> {
+        let prepared =
+            input.prepare_phys_cal(Some(restart), None, &mvmc_core::SingleProcessReducer)?;
+        Self::prepare_chains(prepared.data, 1024, chains)
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepare(data: ExpertModeData) -> Result<Self, String> {
         Self::prepare_with_limit(data, 1024)
     }
 
-    pub(crate) fn prepare_with_limit(
+    #[cfg(test)]
+    pub(crate) fn prepare_with_limit(data: ExpertModeData, limit: usize) -> Result<Self, String> {
+        Self::prepare_chains(data, limit, 1)
+    }
+
+    pub(crate) fn prepare_chains(
         mut data: ExpertModeData,
         limit: usize,
+        chains: usize,
     ) -> Result<Self, String> {
         let independent = data.independent_lanczos();
         let m = &data.modpara;
@@ -266,7 +289,11 @@ impl CanonicalLanczos {
             return Err("requires NSplitSize=1 and fixed seed".into());
         }
         let samples = usize::try_from(m.nvmc_sample).map_err(|_| "negative sample count")?;
-        let blocks = StabilizedFit::block_count(samples)?;
+        // Global block boundaries and offsets are signed device indices.
+        let (total, blocks) = StabilizedFit::block_layout(samples, chains, independent)?;
+        if total > i32::MAX as usize {
+            return Err("NVMCSample × chains exceeds the CUDA index range".into());
+        }
         let interval = m
             .nvmc_interval
             .checked_mul(m.nsite)
@@ -359,7 +386,7 @@ impl CanonicalLanczos {
             if independent {
                 // Two images per measured sample. Bound the exact counter
                 // before any occupation-dependent exclusions.
-                if terms as u128 * 2 * samples as u128 > (1u128 << 53) {
+                if terms as u128 * 2 * total as u128 > (1u128 << 53) {
                     return Err("independent row term count exceeds exact double range".into());
                 }
                 pack_strings(&data, ns, true, &mut packed)?;
@@ -399,7 +426,7 @@ impl CanonicalLanczos {
                     }
                     packed[start + key + 1] = terms as f64;
                 }
-                if independent && !prime && terms as u128 * 2 * samples as u128 > (1u128 << 53) {
+                if independent && !prime && terms as u128 * 2 * total as u128 > (1u128 << 53) {
                     return Err("independent row term count exceeds exact double range".into());
                 }
             }
@@ -425,6 +452,7 @@ impl CanonicalLanczos {
             index_offset,
             stride: stride as i32,
             samples,
+            chains,
             blocks,
             warm,
             interval,
@@ -469,7 +497,11 @@ impl CanonicalLanczos {
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         // Compile the larger shared matrix only for sectors that use it.
         let (source, shared_ne) = canonical_kernel(self.ns);
-        let trace_len = 2 * self.samples * self.trace_width();
+        let total = self.chains * self.samples;
+        let trace_len = 2 * total * self.trace_width();
+        let grid = (self.chains as u32, 1, 1);
+        let width = (total / self.blocks) as i32;
+        let separate_pilot = self.chains > 1 && !self.independent;
         // One block visits one endpoint at a time. Reuse a single complex
         // matrix after the sampled powers when the occupied block is too
         // large for static shared memory. Each operator preserves its order.
@@ -478,78 +510,94 @@ impl CanonicalLanczos {
         } else {
             0
         };
+        let power_stride = self.keys * 12 + scratch;
+        let power_len = if self.streamed {
+            power_stride * self.chains
+        } else {
+            power_stride
+        };
+        let series_len = if self.streamed {
+            total
+        } else {
+            total + self.chains * 3 * self.keys
+        };
+        let matrix_len = 2 * matrices.len();
+        let reduction = |ptr, length, final_phase| {
+            [
+                Arg::P(ptr),
+                Arg::I(self.chains as i32),
+                Arg::I(length),
+                Arg::I(final_phase),
+                Arg::I(self.independent.into()),
+            ]
+        };
         // Use more warps for large trailing matrices. canonical_ess holds up to 256 lags.
         let streamed_threads = if self.ne >= 32 { 256 } else { 32 };
         // A streamed block retains only the sampled columns and guides.
         // A null coefficient pointer selects the pilot and coefficient chain.
-        let streamed_args = |model, powers, series, trace, output, blocks, coeff| {
-            [
-                Arg::I(self.d as i32),
-                Arg::I(self.samples as i32),
-                Arg::I(self.warm),
-                Arg::I(self.interval),
-                Arg::I((self.samples / self.blocks) as i32),
-                Arg::I(self.ns),
-                Arg::I(self.ne),
-                Arg::I(self.nq),
-                Arg::I(self.spin.into()),
-                Arg::L(seed as i64),
-                Arg::P(model),
-                Arg::P(powers),
-                Arg::P(series),
-                Arg::P(trace),
-                Arg::P(output),
-                Arg::P(blocks),
-                Arg::P(coeff),
-                Arg::I(self.independent.into()),
-            ]
-        };
+        let streamed_args =
+            |model, powers, series, trace, output, blocks, coeff, checkpoint, pilot| {
+                [
+                    Arg::I(self.d as i32),
+                    Arg::I(self.samples as i32),
+                    Arg::I(self.warm),
+                    Arg::I(self.interval),
+                    Arg::I(width),
+                    Arg::I(self.ns),
+                    Arg::I(self.ne),
+                    Arg::I(self.nq),
+                    Arg::I(self.spin.into()),
+                    Arg::L(seed as i64),
+                    Arg::P(model),
+                    Arg::P(powers),
+                    Arg::P(series),
+                    Arg::P(trace),
+                    Arg::P(output),
+                    Arg::P(blocks),
+                    Arg::P(coeff),
+                    Arg::I(self.independent.into()),
+                    Arg::P(checkpoint),
+                    Arg::I(pilot),
+                    Arg::L(power_stride as i64),
+                ]
+            };
         let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, source, KERNELS)?;
                 let model = exec.alloc_f64(self.packed.len())?;
-                let powers = exec.alloc_f64(self.keys * 12 + scratch)?;
-                let series = exec.alloc_f64(if self.streamed {
-                    self.samples
-                } else {
-                    self.samples + 3 * self.keys
-                })?;
+                let powers = exec.alloc_f64(power_len)?;
+                let series = exec.alloc_f64(series_len)?;
+                // Eight occupation words, SplitMix state and draw count.
+                let checkpoint = separate_pilot
+                    .then(|| exec.alloc_bytes(10 * 8 * self.chains))
+                    .transpose()?;
+                let checkpoint_ptr = checkpoint
+                    .as_ref()
+                    .map(|c| exec.ptr(c))
+                    .transpose()?
+                    .unwrap_or(0);
                 let trace = diagnostics
                     .is_some()
                     .then(|| exec.alloc_bytes(trace_len * 8))
                     .transpose()?;
-                let output = exec.alloc_f64(FINAL_LEN)?;
-                let blocks = exec.alloc_f64(2 * matrices.len())?;
+                let output = exec.alloc_f64(FINAL_LEN * self.chains)?;
+                let blocks = exec.alloc_f64(matrix_len * self.chains)?;
                 let coeff = exec.alloc_f64(2 * self.d)?;
                 // SAFETY: one warp per occupation key, then one thread per sparse row.
                 // All keys have four (complex phase, log magnitude) triples.
                 // Only the balanced keys participate. The block output holds
-                // 4..16 sets of three complex d by d matrices and 4 pilot scales.
+                // 4..16 sets of three complex d by d matrices per chain. Each
+                // sampled chain has a disjoint series, result and optional
+                // checkpoint. Streamed powers use a separate stride per chain.
                 unsafe {
-                    exec.zero_bytes(exec.ptr(&output)?, FINAL_LEN * 8)?;
+                    exec.zero_bytes(exec.ptr(&output)?, FINAL_LEN * self.chains * 8)?;
                     exec.upload(exec.ptr(&model)?, &self.packed)?;
                     let trace_ptr = trace
                         .as_ref()
                         .map(|b| exec.ptr(b))
                         .transpose()?
                         .unwrap_or(0);
-                    if self.streamed {
-                        exec.launch(
-                            module.function("streamed_stabilized")?,
-                            (1, 1, 1),
-                            streamed_threads,
-                            0,
-                            &streamed_args(
-                                exec.ptr(&model)?,
-                                exec.ptr(&powers)?,
-                                exec.ptr(&series)?,
-                                trace_ptr,
-                                exec.ptr(&output)?,
-                                exec.ptr(&blocks)?,
-                                0,
-                            ),
-                        )?;
-                    } else {
+                    if !self.streamed {
                         exec.launch(
                             module.function("stabilized_base")?,
                             (self.keys as u32, 1, 1),
@@ -585,34 +633,82 @@ impl CanonicalLanczos {
                                 ],
                             )?;
                         }
+                    }
+                    // A second launch supplies the grid-wide pilot barrier. The
+                    // single-chain path retains its fused pilot and measurement.
+                    for pilot in (0..=i32::from(separate_pilot)).rev() {
+                        if self.streamed {
+                            exec.launch(
+                                module.function("streamed_stabilized")?,
+                                grid,
+                                streamed_threads,
+                                0,
+                                &streamed_args(
+                                    exec.ptr(&model)?,
+                                    exec.ptr(&powers)?,
+                                    exec.ptr(&series)?,
+                                    trace_ptr,
+                                    exec.ptr(&output)?,
+                                    exec.ptr(&blocks)?,
+                                    0,
+                                    checkpoint_ptr,
+                                    pilot,
+                                ),
+                            )?;
+                        } else {
+                            exec.launch(
+                                module.function("measure_stabilized")?,
+                                grid,
+                                256,
+                                0,
+                                &[
+                                    Arg::I(self.d as i32),
+                                    Arg::I(self.samples as i32),
+                                    Arg::I(self.warm),
+                                    Arg::I(self.interval),
+                                    Arg::I(width),
+                                    Arg::P(exec.ptr(&series)?),
+                                    Arg::I(self.ns),
+                                    Arg::I(self.ne),
+                                    Arg::I(self.spin.into()),
+                                    Arg::I(self.stride),
+                                    Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
+                                    Arg::L(seed as i64),
+                                    Arg::P(exec.ptr(&powers)?),
+                                    Arg::P(trace_ptr),
+                                    Arg::P(exec.ptr(&output)?),
+                                    Arg::P(exec.ptr(&blocks)?),
+                                    Arg::P(if self.independent {
+                                        exec.ptr(&model)? + self.rows_offset as u64 * 8
+                                    } else {
+                                        0
+                                    }),
+                                    Arg::P(checkpoint_ptr),
+                                    Arg::I(pilot),
+                                ],
+                            )?;
+                        }
+                        if pilot == 1 {
+                            exec.launch(
+                                module.function("combine_stabilized_pilot")?,
+                                (1, 1, 1),
+                                32,
+                                0,
+                                &[
+                                    Arg::P(exec.ptr(&output)?),
+                                    Arg::I(self.chains as i32),
+                                    Arg::I(self.samples as i32),
+                                ],
+                            )?;
+                        }
+                    }
+                    if self.chains > 1 {
                         exec.launch(
-                            module.function("measure_stabilized")?,
+                            module.function("reduce_stabilized")?,
                             (1, 1, 1),
                             256,
                             0,
-                            &[
-                                Arg::I(self.d as i32),
-                                Arg::I(self.samples as i32),
-                                Arg::I(self.warm),
-                                Arg::I(self.interval),
-                                Arg::I((self.samples / self.blocks) as i32),
-                                Arg::P(exec.ptr(&series)?),
-                                Arg::I(self.ns),
-                                Arg::I(self.ne),
-                                Arg::I(self.spin.into()),
-                                Arg::I(self.stride),
-                                Arg::P(exec.ptr(&model)? + 8 * self.index_offset as u64),
-                                Arg::L(seed as i64),
-                                Arg::P(exec.ptr(&powers)?),
-                                Arg::P(trace_ptr),
-                                Arg::P(exec.ptr(&output)?),
-                                Arg::P(exec.ptr(&blocks)?),
-                                Arg::P(if self.independent {
-                                    exec.ptr(&model)? + self.rows_offset as u64 * 8
-                                } else {
-                                    0
-                                }),
-                            ],
+                            &reduction(exec.ptr(&blocks)?, matrix_len as i32, 0),
                         )?;
                     }
                     exec.download(&mut matrices, exec.ptr(&blocks)?)?;
@@ -637,7 +733,7 @@ impl CanonicalLanczos {
                 if self.streamed {
                     exec.launch(
                         module.function("streamed_stabilized")?,
-                        (1, 1, 1),
+                        grid,
                         streamed_threads,
                         0,
                         &streamed_args(
@@ -648,12 +744,14 @@ impl CanonicalLanczos {
                             exec.ptr(&output)?,
                             0,
                             exec.ptr(&coeff)?,
+                            0,
+                            0,
                         ),
                     )?;
                 } else {
                     exec.launch(
                         module.function("final_stabilized")?,
-                        (1, 1, 1),
+                        grid,
                         256,
                         0,
                         &[
@@ -661,7 +759,7 @@ impl CanonicalLanczos {
                             Arg::I(self.samples as i32),
                             Arg::I(self.warm),
                             Arg::I(self.interval),
-                            Arg::I((self.samples / self.blocks) as i32),
+                            Arg::I(width),
                             Arg::P(exec.ptr(&series)?),
                             Arg::I(self.ns),
                             Arg::I(self.ne),
@@ -675,6 +773,15 @@ impl CanonicalLanczos {
                             Arg::P(exec.ptr(&coeff)?),
                             Arg::I(self.independent.into()),
                         ],
+                    )?;
+                }
+                if self.chains > 1 {
+                    exec.launch(
+                        module.function("reduce_stabilized")?,
+                        (1, 1, 1),
+                        256,
+                        0,
+                        &reduction(exec.ptr(&output)?, FINAL_LEN as i32, 1),
                     )?;
                 }
                 exec.download(&mut values, exec.ptr(&output)?)?;
@@ -696,19 +803,20 @@ impl CanonicalLanczos {
             .iter()
             .map(|&[re, im]| num_complex::Complex64::new(re, im))
             .collect::<Vec<_>>();
-        let statistics = fit.statistics(&energies, self.samples)?;
+        let statistics = fit.statistics(&energies, total)?;
         let effective_samples = values[FINAL_LEN - 1];
         if !effective_samples.is_finite() || effective_samples <= 0. {
             return Err("failed stabilized final chain".into());
         }
         Ok(CanonicalReport {
+            chains: self.chains,
             samples: self.samples,
             blocks: self.blocks,
             fit,
             statistics,
             effective_samples,
             streamed_row_terms: self.independent.then_some(values[3] as i64),
-            tau_int: 0.5 * self.samples as f64 / effective_samples,
+            tau_int: 0.5 * total as f64 / effective_samples,
         })
     }
 }

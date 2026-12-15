@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows] [--walkers N | --gc-c-replay | --chains N]
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
@@ -31,6 +31,9 @@ Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.
 Positive DLanczosGuideEps writes HEAD_nzguide_NNN.dat after the support audit.
 NLanczosEstimatorMode=1 writes HEAD_pl_out_NNN.dat for balanced 2-256 site bins
 or grand-canonical bins with 2-256 sites, which also write HEAD_gc_pl_number_NNN.dat.
+For canonical stabilized Lanczos only, --chains N runs N independent chains per stage
+on one GPU (default 1). Keep NSplitSize=1. Each chain contributes NVMCSample samples
+per bin. The chains share one coefficient fit. Stabilized inputs exclude --walkers.
 --green-windows also exports window/operator/real/imaginary Green rows.";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
@@ -40,6 +43,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     }
     let mut paths = Vec::new();
     let mut walkers = None;
+    let mut chains = None;
     let mut replay = false;
     let mut window_greens = false;
     let mut iter = args.iter();
@@ -47,14 +51,22 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         match arg.to_str() {
             Some("--green-windows") => window_greens = true,
             Some("--gc-c-replay") => replay = true,
-            Some("--walkers") if walkers.is_none() => {
+            Some(flag @ ("--walkers" | "--chains")) => {
+                let count = if flag == "--chains" {
+                    &mut chains
+                } else {
+                    &mut walkers
+                };
+                if count.is_some() {
+                    return Err(format!("{flag} may only be specified once"));
+                }
                 let n = iter
                     .next()
                     .and_then(|v| v.to_str())
                     .and_then(|s| s.parse::<usize>().ok())
                     .filter(|n| *n > 0)
-                    .ok_or("--walkers requires a positive integer")?;
-                walkers = Some(n);
+                    .ok_or_else(|| format!("{flag} requires a positive integer"))?;
+                *count = Some(n);
             }
             Some(s) if s.starts_with("--") => return Err(HELP.into()),
             _ => paths.push(PathBuf::from(arg)),
@@ -68,6 +80,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     }
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
     let controls = &input.data().modpara;
+    let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
+    if chains.is_some() && (controls.grand_canonical || !stabilized) {
+        return Err("--chains requires canonical stabilized Lanczos PhysCal".into());
+    }
     if controls.grand_canonical && controls.lanczos_mode == 0 {
         use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
         if window_greens || (replay && walkers.is_some()) {
@@ -94,10 +110,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     if replay {
         return Err("--gc-c-replay requires ordinary grand-canonical PhysCal".into());
     }
-    if controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0 {
+    if stabilized {
         use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
         if walkers.is_some() {
-            return Err("stabilized PhysCal uses one chain".into());
+            return Err("stabilized PhysCal does not accept --walkers".into());
         }
         if window_greens {
             return Err("stabilized PhysCal does not produce Green windows".into());
@@ -133,7 +149,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 write(idx, r.format_report(), Some(r.number_report))
             });
         }
-        let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input(input, &paths[1])?;
+        let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input_with_chains(
+            input,
+            &paths[1],
+            chains.unwrap_or(1),
+        )?;
         return model.run_bins(&mut open()?, |idx, r| write(idx, r.format_report(), None));
     }
     let head = if controls.c_data_file_head.is_empty() {
@@ -382,19 +402,23 @@ mod tests {
     use super::*;
     use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
 
-    #[test]
-    #[ignore = "requires CUDA for second-step CLI support and solve"]
-    fn lanczos_second_cli_retains_support_and_writes_centered_results() {
+    fn copy_real_lanczos_input(work: &Path) {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809/real");
-        let work = std::env::temp_dir().join(format!("gpu-lanczos2-{}", std::process::id()));
-        fs::create_dir(&work).unwrap();
+        fs::create_dir(work).unwrap();
         for entry in fs::read_dir(fixture).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_file() {
                 fs::copy(entry.path(), work.join(entry.file_name())).unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for second-step CLI support and solve"]
+    fn lanczos_second_cli_retains_support_and_writes_centered_results() {
+        let work = std::env::temp_dir().join(format!("gpu-lanczos2-{}", std::process::id()));
+        copy_real_lanczos_input(&work);
         let invoke = |out: &Path, walkers: &str| {
             run(&[
                 work.join("namelist.def").into(),
@@ -782,17 +806,85 @@ mod tests {
     }
 
     #[test]
+    fn stabilized_cli_rejects_invalid_chains_before_cuda() {
+        for value in [None, Some("0"), Some("-1"), Some("2.5")] {
+            let mut args = vec!["--chains".into()];
+            args.extend(value.map(OsString::from));
+            assert_eq!(
+                run(&args).unwrap_err(),
+                "--chains requires a positive integer"
+            );
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let out = std::env::temp_dir().join(format!("gpu-invalid-chains-{}", std::process::id()));
+        let reject = |namelist: &str, flags: &[&str], expected: &str| {
+            let mut args = vec![
+                fixtures.join(namelist).into_os_string(),
+                "unused-params".into(),
+                out.clone().into_os_string(),
+            ];
+            args.extend(flags.iter().map(|&flag| OsString::from(flag)));
+            let err = run(&args).unwrap_err();
+            assert!(err.contains(expected), "{namelist} {flags:?}: {err}");
+            assert!(!out.exists());
+        };
+        for name in [
+            "lanczos2_809/real/namelist.def",
+            "gc_811/ap/namelist.def",
+            "gc_811/ap/namelist_pl.def",
+        ] {
+            reject(
+                name,
+                &["--chains", "1"],
+                "--chains requires canonical stabilized",
+            );
+        }
+        let name = "stabilized_809/mobile24/namelist.def";
+        reject(
+            name,
+            &["--chains", "2", "--chains", "2"],
+            "only be specified once",
+        );
+        reject(name, &["--chains", "2", "--walkers", "1"], "--walkers");
+        reject(name, &["--walkers", "1"], "--walkers");
+        reject(name, &["--chains", "2", "--green-windows"], "Green windows");
+        reject(name, &["--chains", "2", "--gc-c-replay"], "--gc-c-replay");
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_cli_chains_match_c_mpi_sample_counts() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let dir = std::env::temp_dir().join(format!("gpu-cli-chains-{}", std::process::id()));
+        copy_real_lanczos_input(&dir);
+        let params = dir.join("modpara.def");
+        let controls = fs::read_to_string(&params)
+            .unwrap()
+            .replace("NVMCWarmUp      32", "NVMCWarmUp 1")
+            .replace("NVMCSample      256", "NVMCSample 32");
+        fs::write(params, format!("{controls}\nNLanczosEstimatorMode 1\n")).unwrap();
+        let out = dir.join("out");
+        run(&[
+            dir.join("namelist.def").into(),
+            dir.join("zqp_opt.dat").into(),
+            out.clone().into(),
+            "--chains".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        let report = fs::read_to_string(out.join("zvo_pl_out_001.dat")).unwrap();
+        let expected =
+            fs::read_to_string(fixtures.join("stabilized_809/multichain/real2.dat")).unwrap();
+        assert_eq!(report.lines().next(), expected.lines().next());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires CUDA"]
     fn stabilized_cli_writes_the_c_report_only() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let dir = std::env::temp_dir().join(format!("stabilized-cli-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        for entry in fs::read_dir(fixtures.join("lanczos2_809/real")).unwrap() {
-            let from = entry.unwrap();
-            if from.path().is_file() {
-                fs::copy(from.path(), dir.join(from.file_name())).unwrap();
-            }
-        }
+        copy_real_lanczos_input(&dir);
         let params = dir.join("modpara.def");
         let controls = fs::read_to_string(&params)
             .unwrap()
