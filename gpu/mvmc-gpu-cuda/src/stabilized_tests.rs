@@ -1,4 +1,6 @@
 //! Independent C 1.5.0 canonical pilot, coefficient and final streams.
+mod mobile24;
+mod spin20;
 use super::stabilized::{CanonicalLanczos, CanonicalReport, Diagnostics};
 use num_complex::Complex64 as C;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
@@ -406,8 +408,8 @@ fn stabilized_opttrans_checks_all_planes_before_allocation() {
 #[test]
 fn stabilized_rejects_oversized_lattices_before_setup() {
     let mut data = load(&cases()[0]);
-    data.modpara.nsite = 17;
-    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..16 sites")));
+    data.modpara.nsite = 25;
+    assert!(matches!(CanonicalLanczos::prepare(data), Err(e) if e.contains("2..24 sites")));
 }
 
 fn mobile16() -> std::path::PathBuf {

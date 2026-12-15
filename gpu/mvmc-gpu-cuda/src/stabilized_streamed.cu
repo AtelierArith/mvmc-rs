@@ -1,4 +1,4 @@
-// Mobile sectors with large joint populations. A warp follows one chain,
+// Large canonical sectors. A warp follows one chain,
 // cooperating on each Pfaffian. Only lane zero accumulates scaled sums.
 struct StreamedColumn {
   KrylovValue x[4];
@@ -11,20 +11,20 @@ struct StreamedColumn {
   }
 };
 
-__device__ bool streamed_move(unsigned& bits, unsigned a, unsigned b, int& parity) {
+__device__ bool streamed_move(CanonicalWord& bits, CanonicalWord a, CanonicalWord b, int& parity) {
   if (!(bits & a)) return false;
   bits ^= a;
   if (bits & b) return false;
-  parity ^= __popc(bits & (a-1)) ^ __popc(bits & (b-1));
+  parity ^= __popcll(bits & (a-1)) ^ __popcll(bits & (b-1));
   bits |= b;
   return true;
 }
 
 // Same Pauli exclusions and signs for the H and H′ strings.
-__device__ bool streamed_term(const double* t, unsigned& bits, rcx& weight) {
+__device__ bool streamed_term(const double* t, CanonicalWord& bits, rcx& weight) {
   int parity = 0;
-  if (!streamed_move(bits, unsigned(t[0]), unsigned(t[1]), parity)) return false;
-  if (t[2] && !streamed_move(bits, unsigned(t[2]), unsigned(t[3]), parity)) return false;
+  if (!streamed_move(bits, CanonicalWord(t[0]), CanonicalWord(t[1]), parity)) return false;
+  if (t[2] && !streamed_move(bits, CanonicalWord(t[2]), CanonicalWord(t[3]), parity)) return false;
   rcx w = rc(t[4], t[5]);
   weight = parity & 1 ? rc_neg(w) : w;
   return true;
@@ -40,13 +40,13 @@ struct StreamedModel {
   const double* basis;
   const double* potential;
 
-  __device__ StreamedColumn evaluate(unsigned root) const {
+  __device__ StreamedColumn evaluate(CanonicalWord root) const {
     // Ordinary columns use H through degree d. Independent proposals
     // only need Psi and H′Psi, without the separate diagonal potential.
     const int degree = independent ? 1 : d;
     const int length = int(*basis) * 6;
     struct Frame {
-      unsigned bits;
+      CanonicalWord bits;
       int next;
       rcx weight;
       KrylovSum sum[3];
@@ -59,7 +59,7 @@ struct StreamedModel {
       if (depth < degree && row.next < length) {
         const double* t = basis + 1 + row.next;
         row.next += 6;
-        unsigned bits = row.bits;
+        CanonicalWord bits = row.bits;
         rcx weight;
         if (!streamed_term(t, bits, weight)) continue;
         path[++depth] = {bits, 0, weight, {}};
@@ -85,11 +85,11 @@ struct StreamedModel {
 
   // Apply H to both independent columns only for a saved configuration.
   // Count contributing strings before combining duplicate destinations.
-  __device__ int image(unsigned root, StreamedColumn& column) const {
+  __device__ int image(CanonicalWord root, StreamedColumn& column) const {
     KrylovSum sums[2] = {};
     int count = 0;
     for (int j = 0; j < int(*h); ++j) {
-      unsigned bits = root;
+      CanonicalWord bits = root;
       rcx weight;
       if (!streamed_term(h + 1 + 6*j, bits, weight)) continue;
       StreamedColumn child = evaluate(bits);
@@ -104,14 +104,14 @@ struct StreamedModel {
 };
 
 extern "C" __global__ void streamed_stabilized(
-    int d, int count, int warm, int interval, int width, int ns, int ne, int nq,
+    int d, int count, int warm, int interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
     unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent) {
   const double* h = planes + 2ULL*(4*ns*ns+1)*nq;
   const double* basis = independent ? h + 1 + 6*int(*h) : h;
   const double* potential = basis + 1 + 6*int(*basis);
   const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential};
-  const StabilizedSector sector{ns, ne, false};
+  const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];
   // Every lane follows the same stream and uses lane zero's density.

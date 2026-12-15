@@ -57,9 +57,9 @@ __device__ void canonical_ess(int count, const double* series, double mean, doub
   if (!tid) result[36] = isfinite(mean) ? count / fmax(1.0, 2 * pairs - 1) : mean;
 }
 
-__device__ unsigned canonical_mask(const int* occ, int ns) {
-  unsigned mask = 0;
-  for (int i = 0; i < 2*ns; ++i) mask |= unsigned(occ[i]) << i;
+__device__ CanonicalWord canonical_mask(const int* occ, int ns) {
+  CanonicalWord mask = 0;
+  for (int i = 0; i < 2*ns; ++i) mask |= CanonicalWord(occ[i]) << i;
   return mask;
 }
 
@@ -71,7 +71,7 @@ struct CanonicalIndex {
   bool spin;
 
   __device__ int row(const int* occ) const {
-    const unsigned bits = canonical_mask(occ, ns);
+    const CanonicalWord bits = canonical_mask(occ, ns);
     const int up = int(rank[bits & ((1u << ns)-1)]);
     return spin ? up : up + stride * int(rank[bits >> ns]);
   }

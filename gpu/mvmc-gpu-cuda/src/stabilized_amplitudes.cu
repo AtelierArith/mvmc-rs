@@ -1,8 +1,9 @@
+using CanonicalWord = unsigned long long;
 // One warp cooperates on a single endpoint. Lane zero owns the log scale.
-__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, unsigned bits) {
+__device__ KrylovValue canonical_base(const double* planes, int nq, int ns, CanonicalWord bits) {
   const int tid = threadIdx.x, side = 2*ns;
   int sites[canonical_side], n = 0;
-  for (int s = 0; s < side; ++s) if (bits & (1u << s)) sites[n++] = s;
+  for (int s = 0; s < side; ++s) if (bits & (1ULL << s)) sites[n++] = s;
   __shared__ rcx A[canonical_side*canonical_side], tau[canonical_side], u[canonical_side];
   KrylovSum sum = {};
   for (int q = 0; q < nq; ++q) {
@@ -30,7 +31,7 @@ extern "C" __global__ void stabilized_base(
   __syncthreads();
   const unsigned up = unsigned(masks[key % stride]);
   const unsigned down = spin ? ((1u << ns)-1) ^ up : unsigned(masks[key / stride]);
-  const unsigned bits = up | (down << ns);
+  const CanonicalWord bits = up | (CanonicalWord(down) << ns);
   const int keys = spin ? stride : stride * stride;
   KrylovValue psi = canonical_base(model + 2*keys, nq, ns, bits);
   if (!threadIdx.x) {

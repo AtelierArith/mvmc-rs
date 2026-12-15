@@ -1,4 +1,4 @@
-//! Bounded canonical Power-Lanczos driver for the balanced two- to sixteen-site sectors.
+//! Bounded canonical Power-Lanczos driver for the balanced two- to twenty-four-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
 pub(crate) mod potential;
@@ -12,31 +12,39 @@ use tenferro_gpu::cuda::CudaEngine;
 // Keep the device scratch arrays and the host allocation limit in sync.
 macro_rules! max_sites {
     () => {
-        16
+        24
     };
 }
 const MAX_SITES: i64 = max_sites!();
 
-const SOURCE: &str = concat!(
-    "constexpr int canonical_side = 2 * ",
-    max_sites!(),
-    ";\n",
-    include_str!("pfaffian_panel.cuh"),
-    "\n",
-    include_str!("resident_complex.cuh"),
-    "\n",
-    include_str!("stabilized_chain.cuh"),
-    "\n",
-    include_str!("stabilized_moments.cuh"),
-    "\n",
-    include_str!("stabilized_amplitudes.cu"),
-    "\n",
-    include_str!("stabilized_measure.cu"),
-    "\n",
-    include_str!("stabilized_potential.cuh"),
-    "\n",
-    include_str!("stabilized_streamed.cu")
-);
+// Keep the original shared-memory footprint through 16 sites. A wide
+// warp needs 48^2 complex entries plus two vectors (38,400 bytes).
+macro_rules! canonical_source {
+    ($sites:expr) => {
+        concat!(
+            "constexpr int canonical_side = 2 * ",
+            $sites,
+            ";\n",
+            include_str!("pfaffian_panel.cuh"),
+            "\n",
+            include_str!("resident_complex.cuh"),
+            "\n",
+            include_str!("stabilized_chain.cuh"),
+            "\n",
+            include_str!("stabilized_moments.cuh"),
+            "\n",
+            include_str!("stabilized_amplitudes.cu"),
+            "\n",
+            include_str!("stabilized_measure.cu"),
+            "\n",
+            include_str!("stabilized_potential.cuh"),
+            "\n",
+            include_str!("stabilized_streamed.cu")
+        )
+    };
+}
+const NARROW_SOURCE: &str = canonical_source!(16);
+const WIDE_SOURCE: &str = canonical_source!(max_sites!());
 const KERNELS: &[&str] = &[
     "stabilized_base",
     "stabilized_powers",
@@ -189,19 +197,18 @@ impl CanonicalLanczos {
             || m.nsp_gauss_leg < 1
             || m.nmp_trans == 0
         {
-            return Err("requires 2..16 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
+            return Err("requires 2..24 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
         let ns = m.nsite as usize;
         let ne = m.nelec as usize;
         // For mobile electrons, pair independent spin masks. In a pure
         // spin configuration the down mask is the complement of the up
         // mask. Exchange and diagonal terms preserve this subspace.
-        let masks: Vec<_> = (0..1usize << ns)
-            .filter(|m| m.count_ones() as usize == ne)
-            .collect();
-        let stride = masks.len();
-        // Same maximum power-table allocation as the former ten-site table.
-        let streamed = !spin && stride > limit;
+        // Above 20 sites a dense rank map alone would need up to 2^24
+        // entries. Select streaming before enumerating any configurations.
+        // C(24,12) fits in i32, but its square does not.
+        let stride = (1..=ne.min(ns - ne)).fold(1usize, |v, i| v * (ns + 1 - i) / i);
+        let streamed = ns > 20 || limit == 0 || (!spin && stride > limit);
         let keys = if streamed {
             0
         } else if spin {
@@ -209,23 +216,31 @@ impl CanonicalLanczos {
         } else {
             stride * stride
         };
-        let mut rank = vec![usize::MAX; 1 << ns];
+        let mask_count = if streamed { 0 } else { 1usize << ns };
+        let masks: Vec<_> = (0..mask_count)
+            .filter(|m| m.count_ones() as usize == ne)
+            .collect();
+        let mut rank = vec![usize::MAX; mask_count];
         for (i, &bits) in masks.iter().enumerate() {
             rank[bits] = i;
         }
-        let full = (1usize << ns) - 1;
+        let full = (1u64 << ns) - 1;
         let word = |key: usize| {
-            let up = masks[key % stride];
-            let down = if spin { full ^ up } else { masks[key / stride] };
+            let up = masks[key % stride] as u64;
+            let down = if spin {
+                full ^ up
+            } else {
+                masks[key / stride] as u64
+            };
             up | (down << ns)
         };
-        let index = |bits: usize| {
-            let up = rank[bits & full];
+        let index = |bits: u64| {
+            let up = rank[(bits & full) as usize];
             if spin {
                 // Never fold a charge excitation onto a spin-only row.
                 return (up < stride && (bits >> ns) == (full ^ (bits & full))).then_some(up);
             }
-            let down = *rank.get(bits >> ns)?;
+            let down = *rank.get((bits >> ns) as usize)?;
             (up < stride && down < stride).then(|| up + stride * down)
         };
         if m.nsplit_size != 1 || m.rnd_seed < 0 {
@@ -275,7 +290,7 @@ impl CanonicalLanczos {
             .unsigned_abs()
             .checked_mul(m.nsp_gauss_leg as u64)
             .and_then(|n| n.checked_mul(sectors as u64))
-            .filter(|&n| n <= (i32::MAX / 1024) as u64)
+            .filter(|&n| n <= (i32::MAX as usize / (4 * ns * ns).max(1024)) as u64)
             .ok_or("invalid projection plane count")? as usize;
         if spin && m.lanczos_step == 2 && nq != 1 {
             return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
@@ -349,7 +364,7 @@ impl CanonicalLanczos {
                         &sites,
                         prime,
                         |other, z| {
-                            let target = other.iter().fold(0usize, |m, &i| m | (1 << i));
+                            let target = other.iter().fold(0u64, |m, &i| m | (1 << i));
                             if let Some(row) = index(target) {
                                 packed.extend([row as f64, z.re, z.im]);
                             } else {
@@ -433,8 +448,14 @@ impl CanonicalLanczos {
             None => self.bins.single()?,
         };
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
-        // A streamed warp retains just the sampled columns and their guides.
-        // The null coefficient pointer selects the pilot and coefficient chain.
+        // Compile the larger shared matrix only for sectors that use it.
+        let source = if self.ns <= 16 {
+            NARROW_SOURCE
+        } else {
+            WIDE_SOURCE
+        };
+        // A streamed warp retains only the sampled columns and guides.
+        // A null coefficient pointer selects the pilot and coefficient chain.
         let streamed_args = |model, powers, series, trace, output, blocks, coeff| {
             [
                 Arg::I(self.d as i32),
@@ -445,6 +466,7 @@ impl CanonicalLanczos {
                 Arg::I(self.ns),
                 Arg::I(self.ne),
                 Arg::I(self.nq),
+                Arg::I(self.spin.into()),
                 Arg::L(seed as i64),
                 Arg::P(model),
                 Arg::P(powers),
@@ -458,7 +480,7 @@ impl CanonicalLanczos {
         };
         let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
-                let module = super::load_module(exec, SOURCE, KERNELS)?;
+                let module = super::load_module(exec, source, KERNELS)?;
                 let model = exec.alloc_f64(self.packed.len())?;
                 let powers = exec.alloc_f64(self.keys * 12)?;
                 let series = exec.alloc_f64(if self.streamed {
@@ -575,7 +597,7 @@ impl CanonicalLanczos {
         let fit = StabilizedFit::from_blocks(self.d, &matrices)?;
         let mut values = [0.; FINAL_LEN];
         with_raw_exec(engine, "stabilized.final", |exec| {
-            let module = super::load_module(exec, SOURCE, KERNELS)?;
+            let module = super::load_module(exec, source, KERNELS)?;
             // SAFETY: the d fitted coefficients and held pilot scales
             // produce up to 16 complex energies and an effective sample count.
             // Each chain writes one optional trace triple per sample.
@@ -688,8 +710,8 @@ fn pack_strings(
                 return;
             }
             balance += (a / ns) as i32 - (b / ns) as i32;
-            pair[0] = (1u32 << a) as f64;
-            pair[1] = (1u32 << b) as f64;
+            pair[0] = (1u64 << a) as f64;
+            pair[1] = (1u64 << b) as f64;
         }
         invalid |= balance != 0 || !(1..=2).contains(&ops.len());
         packed.extend(moves);

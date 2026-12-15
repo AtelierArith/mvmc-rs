@@ -3,7 +3,7 @@ __device__ inline int streamed_occ(unsigned mask, int i) {
   return (mask >> i) & 1u;
 }
 
-__device__ void streamed_potential(const double *p, int ns, unsigned bits,
+__device__ void streamed_potential(const double *p, int ns, unsigned long long bits,
                                     double &projection, double &diagonal) {
   const unsigned full = (1u << ns) - 1, up = bits & full, down = bits >> ns;
   const unsigned doubles = up & down, holes = ~(up | down) & full;
