@@ -1,5 +1,5 @@
 using GcMask = Occupation<gc_side>;
-// Metadata after the last Slater plane, built by lanczos/rows.rs.
+// Metadata after the Slater batch and its QP weights, built by lanczos/rows.rs.
 struct GcRow {
   double projection, diagonal;
   bool forbidden;

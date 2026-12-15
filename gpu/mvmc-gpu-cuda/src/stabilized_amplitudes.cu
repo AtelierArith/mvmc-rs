@@ -9,18 +9,18 @@ __device__ KrylovValue canonical_base(const double* planes, int nq, int ns, cons
   __shared__ rcx local[canonical_shared*canonical_shared];
   rcx* A = n > canonical_shared ? scratch : local;
   KrylovSum sum = {};
+  const StabilizedPlanes batch = {reinterpret_cast<const rcx*>(planes), side, nq};
   for (int q = 0; q < nq; ++q) {
-    const rcx* plane = reinterpret_cast<const rcx*>(planes) + (size_t)q * (side*side+1);
     for (int k = tid; k < n*n; k += blockDim.x) {
       // Reversal contributes (-1)^ne, the orientation factor used by
       // CPU Amplitude::pfaffian for the negated occupied block.
       int i = sites[n-1-k%n], j = sites[n-1-k/n];
-      A[k] = rc_neg(plane[side*i+j]);
+      A[k] = rc_neg(batch.element(q, i, j));
     }
     __syncthreads();
     double scale;
     rcx pf = stabilized_pfaffian<canonical_side>(A, n, &scale);
-    if (tid == 0) sum.add({pf, scale}, plane[side*side], 0.);
+    if (tid == 0) sum.add({pf, scale}, batch.weight(q), 0.);
     __syncthreads();
   }
   return sum.value();

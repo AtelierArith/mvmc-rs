@@ -211,15 +211,9 @@ impl GcLanczos {
         if weights.len() != planes as usize {
             return Err("GC plane count mismatch".into());
         }
-        for (q, w) in weights.iter().enumerate() {
-            for i in 0..orbitals {
-                for j in 0..orbitals {
-                    let z = state.slater_matrix.slater_elm.get(q, i, j);
-                    model.extend([z.re, z.im]);
-                }
-            }
-            model.extend([w.re, w.im]);
-        }
+        crate::stabilized::pack_planes(&mut model, orbitals, weights, |q, row, col| {
+            state.slater_matrix.slater_elm.get(q, row, col)
+        });
         if streamed {
             rows::pack(&data, &state, &mut model)?;
         } else {

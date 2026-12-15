@@ -274,3 +274,17 @@ cd gpu/mvmc-gpu-cuda
 cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(stabilized_mobile513) | test(stabilized_gc_multiword_general513) | test(stabilized_wide_dense_endpoint) | test(stabilized_gc_full_word_resume)'
 ```
+
+## Slater batches for stabilized Lanczos (#1103)
+
+The two drivers pack one contiguous complex column-major batch of shape
+`[2L, 2L, NQP]` and then a vector of complex weights in projection order.
+The layout test reads the mixed upload through a tenferro 0.14
+`TypedTensorView` with a leading real/imaginary component axis. The host
+writes each value directly from the existing CPU accessor to the upload
+buffer, including the real restart projection when applicable. This avoids
+a second full host batch. Consecutive CUDA threads gather occupied rows
+of one column in descending order. The reversal, negation and projected
+sum retain their original order. The device still needs a scaled Pfaffian
+with log magnitude and phase. The tenferro fit and upload boundaries
+are unchanged.

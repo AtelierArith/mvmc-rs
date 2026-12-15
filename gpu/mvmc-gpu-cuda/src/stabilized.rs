@@ -63,6 +63,54 @@ pub(crate) fn proposal_schedule(
     Ok((warm, interval))
 }
 
+/// Append a contiguous complex [row, column, QP] batch, then its QP weights.
+/// Write directly into the mixed f64 upload, including real-to-complex conversion.
+pub(crate) fn pack_planes(
+    model: &mut Vec<f64>,
+    side: usize,
+    weights: &[num_complex::Complex64],
+    element: impl Fn(usize, usize, usize) -> num_complex::Complex64,
+) {
+    model.reserve(2 * (side * side + 1) * weights.len());
+    for q in 0..weights.len() {
+        for col in 0..side {
+            for row in 0..side {
+                let z = element(q, row, col);
+                model.extend([z.re, z.im]);
+            }
+        }
+    }
+    for w in weights {
+        model.extend([w.re, w.im]);
+    }
+}
+
+#[test]
+fn stabilized_plane_batch_matches_tenferro_column_major_layout() {
+    use num_complex::Complex64 as C;
+    use tenferro_tensor::TypedTensorView;
+    let mut model = vec![-1.];
+    let weights = [C::new(21., 22.), C::new(23., 24.)];
+    pack_planes(&mut model, 2, &weights, |q, i, j| {
+        let v = (1 + q * 4 + i * 2 + j) as f64;
+        C::new(v, -v)
+    });
+    let batch = TypedTensorView::from_col_major(&[2, 2, 2, 2], &model[1..17]).unwrap();
+    // Component, row, column, QP. All sentinels are small exact integers.
+    for (q, rows) in [[[1., 2.], [3., 4.]], [[5., 6.], [7., 8.]]]
+        .into_iter()
+        .enumerate()
+    {
+        for (row, values) in rows.into_iter().enumerate() {
+            for (col, v) in values.into_iter().enumerate() {
+                assert_eq!(batch.get(&[0, row, col, q]), Some(&v));
+                assert_eq!(batch.get(&[1, row, col, q]), Some(&-v));
+            }
+        }
+    }
+    assert_eq!(&model[17..], &[21., 22., 23., 24.]);
+}
+
 // Cache the usual NVRTC source classes. Above 512 sites size the mask
 // and orbital lists for the actual input, retaining the 24x24 shared
 // matrix and the 32 KiB cap on the two Pfaffian vectors.
@@ -403,15 +451,9 @@ impl CanonicalLanczos {
         state.validate_declared_mode(&data)?;
         mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
         let planes = mvmc_core::lanczos::StabilizedPlanes::new(&data, &state)?;
-        for (q, &weight) in planes.weights().iter().enumerate() {
-            for i in 0..2 * ns {
-                for j in 0..2 * ns {
-                    let z = planes.element(q, i, j);
-                    packed.extend([z.re, z.im]);
-                }
-            }
-            packed.extend([weight.re, weight.im]);
-        }
+        pack_planes(&mut packed, 2 * ns, planes.weights(), |q, row, col| {
+            planes.element(q, row, col)
+        });
         let rows_offset = packed.len();
         let index_offset = if streamed {
             let terms = pack_strings(&data, ns, false, &mut packed)?;
@@ -976,7 +1018,7 @@ extern "C" __global__ void dense_endpoint(rcx* plane, rcx* scratch, double* resu
   constexpr int side = canonical_side;
   for (int i = 0; i < side; ++i) if (i % (side/2)) bits.flip(i);
   for (int p = threadIdx.x; p < side*side; p += blockDim.x) {
-    const int i = p / side, j = p % side;
+    const int i = p % side, j = p / side;
     const int a = bits.below(i), b = bits.below(j);
     const int block[] = {0,2,1,4, -2,0,2,2, -1,-2,0,1, -4,-2,-1,0};
     const double v = side == 1024 ? (a/2 == b/2 ? 8.*(b-a) : 0.)
