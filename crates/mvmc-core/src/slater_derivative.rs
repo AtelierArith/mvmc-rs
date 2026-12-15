@@ -672,16 +672,17 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
 
     scratch.ensure_shape(n_slater, n_qp_full);
     scratch.zero_qp_orbital();
+    let nsp = data.modpara.nsp_gauss_leg.max(1) as usize;
     for qpidx in 0..n_qp_full {
-        // The canonical FSZ derivative only includes the first fixed sectors.
-        // OptTrans's separate derivative still uses all sector Pfaffians.
-        if qpidx >= n_mp_trans {
+        // C SlaterElmDiff_fsz indexes the composed translation table by
+        // qpidx / NSPGaussLeg (one spin point for general orbitals).
+        let trans_idx = qpidx / nsp;
+        if trans_idx >= n_trans {
             continue;
         }
-        let mpidx = qpidx;
         let pf = slater_matrix.pf_m[qpidx];
         let inv_plane = slater_matrix.inv_m.qp_matrix_slice(qpidx);
-        let tbase = mpidx * n_size * n_size;
+        let tbase = trans_idx * n_size * n_size;
         for msi in 0..n_size {
             for msj in 0..n_size {
                 let orbidx = trans_orb_idx[tbase + msi * n_size + msj];
@@ -698,8 +699,7 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
     // Rotating the normalized column later changes signed zeros.
     let inv_ip = crate::julia_complex::reciprocal(ip);
     if let Some(engine) = engine {
-        // Inactive OptTrans columns above are zero. Rotate the weighted
-        // column before normalization, as in the two C accumulators.
+        // Rotate the weighted column before normalization, as in C.
         let sums = scratch.weighted_qp(Some(engine), &weights.qp_full_weight[..n_qp_full])?;
         for (slots, &z) in sr_opt_o.as_chunks_mut::<2>().0.iter_mut().zip(sums) {
             slots[0] = z * inv_ip;
@@ -724,6 +724,62 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fsz_slater_derivative_includes_translated_opttrans_plane() {
+        // For one pair (0 up, 1 down), identity selects orbital a and
+        // exchanging the sites selects b. The projected Pfaffian is a + i b.
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        data.modpara.n_orbital_idx = 2;
+        data.modpara.nsp_gauss_leg = 1;
+        data.modpara.nmp_trans = 1;
+        data.i_flg_orbital_general = 1;
+        data.n_qp_opt_trans = 2;
+        data.qp_opt_trans = vec![vec![0, 1], vec![1, 0]];
+        data.qp_opt_trans_sgn = vec![vec![1; 2]; 2];
+        data.para_qp_trans = vec![Complex64::ONE];
+        data.opt_trans = vec![Complex64::ONE, Complex64::I];
+        let mut index = vec![vec![-1; 4]; 4];
+        index[0][3] = 0;
+        index[1][2] = 1;
+        data.orbital_idx_matrix = Some(index);
+        data.orbital_sgn_matrix = Some(vec![vec![1; 4]; 4]);
+        crate::qp::init_qp_weight(&mut data);
+        let mut matrix = SlaterMatrixData::zeros(2, 2, 1, true);
+        for (q, pf) in [2., 4.].into_iter().enumerate() {
+            matrix.pf_m[q] = Complex64::new(pf, 0.);
+            let inv = matrix.inv_m.qp_matrix_slice_mut(q);
+            inv[1] = Complex64::new(-1. / pf, 0.);
+            inv[2] = -inv[1];
+        }
+        let ip = Complex64::new(2., 4.);
+        let d = Complex64::ONE / ip;
+        let expected = [d, Complex64::I * d, Complex64::I * d, -d];
+        for engine in [None, Some(&mut SerialEngine::new())] {
+            let mut got = [Complex64::ZERO; 4];
+            slater_elm_diff_fsz_with_scratch(
+                &mut got,
+                ip,
+                &[0, 1],
+                &[0, 1],
+                &data,
+                &matrix,
+                &mut SlaterDerivativeScratch::new(),
+                engine,
+            )
+            .unwrap();
+            // One complex division and a two-plane weighted sum.
+            crate::numerical_comparison::assert_values_close(
+                got.iter().flat_map(|z| [z.re, z.im]),
+                expected.iter().flat_map(|z| [z.re, z.im]),
+                8. * f64::EPSILON,
+                8. * f64::EPSILON,
+                "FSZ OptTrans derivative",
+            );
+        }
+    }
+
     /// On real data the real fast path agrees with the complex path within
     /// arithmetic roundoff; it drops multiplications by zero imaginary parts.
     #[test]
