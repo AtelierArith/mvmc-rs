@@ -5,6 +5,41 @@ see [the #733 report](../gpu_followup_733/README.md). It adds about 1.095x
 complex Opt and 1.094x complex PhysCal throughput on the recorded RTX 3060
 workload, with unchanged explicit transfer counters.
 
+## Published colmat 0.36.0 CPU rebuilds (#1048, 2026-12-15)
+
+The CPU adapter now uses colmat's shared-factor `pfaffian_inverse`. The real
+measurement batch uses the same dispatch as the sampler. The timings below
+compare the two available kernels on the strengthened-block workload of
+`faer_rebuild_bench`. They measure one complete Pfaffian and inverse using
+the lower triangle and reusable scratch. They exclude the sampler's input
+backup and batched table assembly. They do not measure a change relative to
+the former Git provider or predict end-to-end throughput.
+
+Linux x86_64, shared Xeon E5-2699 v3, rustc 1.99.1, OpenBLAS 0.3.26.
+Each entry is the median time per call across three runs of the release
+example. Each run warms up once and times calls for at least 250 ms.
+
+| Type | Order | PfaPack + BLAS (µs) | colmat (µs) | PfaPack / colmat |
+| --- | ---: | ---: | ---: | ---: |
+| f64 | 128 | 580.695 | 375.139 | 1.55 |
+| f64 | 256 | 4057.230 | 2555.279 | 1.59 |
+| f64 | 512 | 26567.184 | 17676.408 | 1.50 |
+| c64 | 64 | 334.336 | 177.988 | 1.88 |
+| c64 | 128 | 2452.472 | 923.347 | 2.66 |
+| c64 | 256 | 17339.171 | 5786.496 | 3.00 |
+| c64 | 512 | 119240.671 | 37989.011 | 3.14 |
+
+```sh
+cargo build --release -p pfapack --example faer_rebuild_bench --features 'faer-backend blas-backend'
+for sample in 1 2 3; do
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 27 target/release/examples/faer_rebuild_bench
+done
+```
+
+The profile matters. In a separate three-run `test-fast` probe with debug
+assertions, the ratios were 0.69 for f64 at 128 and 0.68 for c64 at 64.
+The existing thresholds remain in place pending physical workload measurements.
+
 ## Selected CPU and GPU implementations (2026-11-12)
 
 CPU uses the shared Pfaffian/inverse API in the public tensor4all/faer fork
