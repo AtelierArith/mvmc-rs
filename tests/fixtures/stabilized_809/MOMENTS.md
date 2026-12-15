@@ -571,3 +571,57 @@ cargo nextest run --locked --run-ignored all --test-threads 1 \
   --no-fail-fast --retries 0 --success-output immediate \
   -E 'test(stabilized_opttrans) | test(stabilized_moments_match_c) | test(stabilized_streamed_complex_matches_c)'
 ```
+
+## Real declarations and complex restart entries (#1042)
+
+The [real restart inputs](real_restart/namelist.def) use the four-site
+`lanczos2_809/real` case with `NLanczosEstimatorMode 1` and an identity
+OptTrans sector. The first Slater coefficient has imaginary part 0.875
+(field 11 of the original restart, counting from one). The last triplet
+is the OptTrans coefficient and its unused error field.
+
+On Linux x86_64 witch, the serial C 1.5.0 executable and probes from the
+reference section above gave the following results.
+
+- `real_weight.dat` ends in `1 0 0`. The report, moments and two chains
+  reproduce `real2.dat`, `real2.moments` and `state.txt`.
+- `imaginary_weight.dat` ends in `1 0.5 0`. Unmodified C exits with status
+  1 and an empty report. Changing the fixed weight to 0.8 − 0.4i cancels
+  the imaginary part of the full weight. This restores the original chain
+  words and gives energy −3.1162145483447214.
+- `large_slater.dat` replaces field 11 by 16 in the original restart
+  **without** OptTrans. Normalization uses the complex modulus before
+  selecting the real Slater plane. The C diagnostic row starts with
+  `amplitude 53 1 0 -2.9493902909993333`. Dropping the imaginary part
+  before normalization would yield log magnitude 1.8446163192773299.
+
+To reproduce, set `plain` and `probe` as above. Run from the repository root.
+
+```sh
+set -eu
+root=$PWD/tests/fixtures
+tmp=$(mktemp -d)
+mkdir -p "$tmp/stabilized_809" "$tmp/lanczos2_809"
+cp -R "$root/stabilized_809/real_restart" "$tmp/stabilized_809/"
+cp -R "$root/lanczos2_809/real" "$tmp/lanczos2_809/"
+cd "$tmp/stabilized_809/real_restart"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+mkdir output
+"$probe" -o namelist.def real_weight.dat 2> trace
+cmp output/zvo_pl_out_001.dat "$root/stabilized_809/real2.dat"
+grep -E '^(amplitude|scales|coeff |moment)' trace | cmp - "$root/stabilized_809/real2.moments"
+grep '^trace ' trace | cut -d' ' -f2- | cmp - "$root/stabilized_809/state.txt"
+mv output real-output
+mkdir output
+status=0
+"$plain" -o namelist.def imaginary_weight.dat || status=$?
+test "$status" = 1
+test ! -s output/zvo_pl_out_001.dat
+sed -i '6c0 0.8 -0.4' ../../lanczos2_809/real/qptransidx.def
+"$probe" -o namelist.def imaginary_weight.dat 2> cancelled
+grep '^trace ' cancelled | cut -d' ' -f2- | cmp - "$root/stabilized_809/state.txt"
+cp "$root/lanczos2_809/real/qptransidx.def" ../../lanczos2_809/real/
+grep -v '^OptTrans ' namelist.def > large.def
+"$probe" large.def large_slater.dat 2> large
+grep '^amplitude 53 ' large
+```

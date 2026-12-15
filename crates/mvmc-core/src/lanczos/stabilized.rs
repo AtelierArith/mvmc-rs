@@ -2,7 +2,7 @@
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
 mod canonical;
-pub use canonical::{visit_canonical_row, visit_canonical_terms};
+pub use canonical::{visit_canonical_row, visit_canonical_terms, StabilizedPlanes};
 mod scaled;
 mod solver;
 use crate::{reducer::Reducer, run::collective_result, state::VmcOptimizationState};
@@ -601,11 +601,7 @@ pub(crate) fn run(
         seed,
     };
     let gc;
-    let canonical = canonical::Canonical {
-        data,
-        state,
-        cache: Default::default(),
-    };
+    let canonical;
     let model: &dyn Model = if p.grand_canonical {
         gc = collective_result(
             crate::gc::stabilized::model(data, state),
@@ -614,6 +610,15 @@ pub(crate) fn run(
         )?;
         &gc
     } else {
+        canonical = canonical::Canonical {
+            data,
+            planes: collective_result(
+                StabilizedPlanes::new(data, state),
+                r,
+                "canonical Lanczos initialization",
+            )?,
+            cache: Default::default(),
+        };
         &canonical
     };
     let mut numbers = p
@@ -707,6 +712,47 @@ fn trace(x: &[usize], rng: &Rng) {
         .fold(0u64, |a, i| a | (1 << i));
     TRACE.with_borrow_mut(|rows| rows.push([mask, rng.0, rng.1]));
 }
+#[test]
+fn stabilized_real_restart_uses_real_planes_and_checks_combined_weights() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/stabilized_809");
+    let input = root.join("real_restart");
+    let prepare = |name: &str| {
+        crate::prepare_phys_cal_from_namelist(
+            input.join("namelist.def"),
+            input.join(name),
+            "real",
+            None,
+        )
+        .unwrap()
+    };
+    let valid = prepare("real_weight.dat");
+    assert!(valid.data.slater_params[0].im.abs() > 0.1);
+    let check = |prepared| {
+        check_c_stabilized_run(
+            prepared,
+            &root.join("real2.dat"),
+            &root.join("state.txt"),
+            512,
+        )
+    };
+    check(valid);
+    let invalid = prepare("imaginary_weight.dat");
+    let err = crate::run::vmc_phys_cal_with_reducer_and_callback(
+        invalid,
+        None,
+        &crate::SingleProcessReducer,
+        None,
+    )
+    .expect_err("nonreal full weight must fail before sampling");
+    assert!(err.contains("real full projection weights"), "{err}");
+
+    // Only the product needs to be real. The optimized weight is
+    // proportional to 1 + 0.5i after restart normalization.
+    let mut cancelled = prepare("imaginary_weight.dat");
+    cancelled.data.para_qp_trans[0] = C::new(0.8, -0.4);
+    check(cancelled);
+}
+
 #[test]
 fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
     check_c_stabilized_trace("stabilized_809/real2.dat", "stabilized_809/state.txt", None);

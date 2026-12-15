@@ -3,12 +3,55 @@ use super::*;
 use crate::observables::{calculate_hamiltonian_diagonal, spin_code};
 use crate::sampling::projection::{log_proj_val, make_proj_cnt};
 
+/// Borrow the canonical stabilized estimator's full projection weights
+/// and the matching tenferro-backed Slater table for CPU or CUDA setup.
+pub struct StabilizedPlanes<'a> {
+    weights: &'a [C],
+    state: &'a VmcOptimizationState,
+}
+
+impl<'a> StabilizedPlanes<'a> {
+    /// Call after the QP weight and Slater updates. C 1.5.0 checks the
+    /// combined weights, so imaginary factors may cancel (classic_krylov_amplitude.c:541).
+    pub fn new(data: &'a ExpertModeData, state: &'a VmcOptimizationState) -> Result<Self, String> {
+        let weights = &data
+            .qp_weights
+            .as_ref()
+            .ok_or("missing QP weights")?
+            .qp_full_weight;
+        if weights.len() != state.slater_matrix.slater_elm.n_qp_full() {
+            return Err("inconsistent QP plane count".into());
+        }
+        if !state.all_complex && weights.iter().any(|w| w.im != 0.) {
+            return Err("real stabilized Lanczos requires real full projection weights".into());
+        }
+        Ok(Self { weights, state })
+    }
+
+    /// Weights in the same sector order as the Slater planes.
+    pub fn weights(&self) -> &[C] {
+        self.weights
+    }
+
+    /// C vmcmain.c:1517–1523 takes the real part after parameter
+    /// normalization and translation, even for a restart with complex entries.
+    #[inline]
+    pub fn element(&self, qp: usize, row: usize, col: usize) -> C {
+        let table = &self.state.slater_matrix;
+        if self.state.all_complex {
+            table.slater_elm.get(qp, row, col)
+        } else {
+            table.slater_elm_real.get(qp, row, col).into()
+        }
+    }
+}
+
 pub(super) struct Canonical<'a> {
     // Each bin has immutable orbitals and coefficients. Bound the memoized
     // powers by both the number of entries and the size of a Fock key.
     pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Amplitude>>>,
     pub data: &'a ExpertModeData,
-    pub state: &'a VmcOptimizationState,
+    pub planes: StabilizedPlanes<'a>,
 }
 
 impl Canonical<'_> {
@@ -36,20 +79,12 @@ impl Canonical<'_> {
         let mut counts = vec![0; data.projection_layout().n_proj];
         make_proj_cnt(&mut counts, &num, data);
         let mut result = vec![Amplitude::ZERO; order + 1];
-        let table = &self.state.slater_matrix.slater_elm;
         let mut m = Vec::with_capacity(x.len() * x.len());
-        for (qp, w) in data
-            .qp_weights
-            .as_ref()
-            .unwrap()
-            .qp_full_weight
-            .iter()
-            .enumerate()
-        {
+        for (qp, w) in self.planes.weights().iter().enumerate() {
             m.clear();
             for &j in x {
                 for &i in x {
-                    m.push(-table.get(qp, i, j));
+                    m.push(-self.planes.element(qp, i, j));
                 }
             }
             result[0].add(Amplitude::pfaffian(&mut m, x.len()).multiply(*w));
