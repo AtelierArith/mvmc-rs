@@ -60,7 +60,13 @@ pub(crate) fn sample(
         labels,
         unchanged: hash.is_some() && hash == state.gc.burn_hash,
     });
-    state.gc.samples = sampling::sample(data, burn, rng, |x| wave.log_abs(x))?;
+    state.gc.samples = sampling::sample(
+        data,
+        burn,
+        rng,
+        |x| wave.log_abs(x),
+        &mut state.electron_config.sampled_log_weight,
+    )?;
     state.gc.burn_hash = hash;
     Ok(SampleStats {
         accepted: 0,
@@ -194,6 +200,30 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
             return Err(format!("invalid GC overlap at sample {sample}"));
         }
         let (num, cnt) = counts(data, &x);
+        let w = if data.modpara.reweight == 1 {
+            // vmccal_gc.c measures in electron-slot order. Green products below
+            // use the sorted Fock basis, which can change rounding of the Pfaffian.
+            let rebuilt = if x == gc.samples[sample] {
+                ip
+            } else {
+                wave.pf(&gc.samples[sample])
+            };
+            if !rebuilt.is_finite() || rebuilt == C::ZERO {
+                return Err(format!("invalid GC overlap at sample {sample}"));
+            }
+            let projection = crate::sampling::projection::log_proj_val(&cnt, data);
+            let log_weight =
+                2.0 * (mvmc_expert_parsers::utils::c_math::log(rebuilt.norm()) + projection);
+            let w = mvmc_expert_parsers::utils::c_math::exp(
+                log_weight - state.electron_config.sampled_log_weight[sample],
+            );
+            if !w.is_finite() {
+                return Err(format!("nonfinite GC reweight factor at sample {sample}"));
+            }
+            w
+        } else {
+            1.0
+        };
         let g = Green {
             data,
             wave: &wave,
@@ -208,14 +238,14 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
         }
         let sz = 0.5 * observables::calculate_sz(&num, n);
         let energy = &mut state.energy;
-        energy.wc += 1.;
-        energy.etot += e;
-        energy.etot2 += e.norm_sqr();
-        energy.sztot += sz;
-        energy.sztot2 += sz * sz;
+        energy.wc += w;
+        energy.etot += w * e;
+        energy.etot2 += w * e.norm_sqr();
+        energy.sztot += w * sz;
+        energy.sztot2 += w * sz * sz;
         let particles = x.len() as f64;
-        gc.number[0] += particles;
-        gc.number[1] += particles * particles;
+        gc.number[0] += w * particles;
+        gc.number[1] += w * particles * particles;
         if let Some(p) = state.phys_quantities.as_mut() {
             for (i, t) in data.green_one_terms.iter().enumerate() {
                 let value = g.normal(&[[
@@ -225,13 +255,13 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
                     t.spin2.as_code() as usize,
                 ]]);
                 p.local_cis_ajs[i] = value;
-                p.phys_cis_ajs[i] += value;
+                p.phys_cis_ajs[i] += w * value;
             }
             for (i, &(a, b)) in data.green_two_ex_indices.iter().enumerate() {
-                p.phys_cis_ajs_ckt_alt[i] += p.local_cis_ajs[a] * p.local_cis_ajs[b].conj();
+                p.phys_cis_ajs_ckt_alt[i] += w * p.local_cis_ajs[a] * p.local_cis_ajs[b].conj();
             }
             for (i, t) in data.green_two_terms.iter().enumerate() {
-                p.phys_cis_ajs_ckt_alt_dc[i] += g.normal(&[
+                p.phys_cis_ajs_ckt_alt_dc[i] += w * g.normal(&[
                     [
                         t.site1 as usize,
                         t.spin1.as_code() as usize,
@@ -246,12 +276,12 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
                     ],
                 ]);
             }
-            observables::accumulate_twist(&mut p.phys_twist, data, &num, 1.0);
+            observables::accumulate_twist(&mut p.phys_twist, data, &num, w);
             for (dst, f) in p.phys_n_body_g.iter_mut().zip(&data.n_body_g) {
-                *dst += g.normal(f);
+                *dst += w * g.normal(f);
             }
             for (dst, &f) in gc.anomalous.iter_mut().zip(&data.anomalous_g) {
-                *dst += g.pair(f);
+                *dst += w * g.pair(f);
             }
         } else {
             observables::set_projection_diff(&mut sr.sr_opt_o, &cnt, cnt.len());
@@ -265,7 +295,7 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
                     &mut sr.sr_opt_ho,
                     &mut sr.sr_opt_o_store,
                     &sr.sr_opt_o,
-                    1.,
+                    w,
                     e,
                     sample,
                     sr.sr_opt_size,
@@ -275,7 +305,7 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
                     &mut sr.sr_opt_oo,
                     &mut sr.sr_opt_ho,
                     &sr.sr_opt_o,
-                    1.,
+                    w,
                     e,
                     sr.sr_opt_size,
                 );
@@ -291,6 +321,7 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
             observables::StoreFinalization {
                 sample_start: 0,
                 diagonal_only: false,
+                reweight: data.modpara.reweight == 1,
             },
         );
     }

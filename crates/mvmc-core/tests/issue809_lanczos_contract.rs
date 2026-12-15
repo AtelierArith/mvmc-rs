@@ -285,7 +285,7 @@ fn stabilized_first_step_requires_zero_reweight() {
             }
             // Ordinary first-step PhysCal only treats the value 1 as enabled.
             data.modpara.lanczos_estimator_mode = 0;
-            assert_eq!(validate_phys_cal(&data).is_ok(), reweight != 1);
+            validate_phys_cal(&data).unwrap();
         }
     }
 }

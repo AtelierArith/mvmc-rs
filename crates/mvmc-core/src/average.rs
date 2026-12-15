@@ -12,23 +12,29 @@ use num_complex::Complex64;
 
 use crate::state::VmcOptimizationState;
 
-/// `weight_average_we!(state)` mirror — divides the per-step energy
-/// accumulators (`etot`, `etot2`, `sztot`, `sztot2`) by `wc`. No-op if
-/// `wc` is numerically zero outside guided PhysCal. Guide weights can
-/// all be tiny, so mVMC 1.5.0 divides by every positive guided total.
-pub fn weight_average_we(state: &mut VmcOptimizationState) {
+// Reweighting can leave a positive total far below the historical unweighted
+// guard. Use the C reciprocal for these totals, including subnormal inputs.
+fn inverse_weight(state: &VmcOptimizationState) -> Option<Complex64> {
     let wc = state.energy.wc;
     let guided = state
         .phys_quantities
         .as_ref()
         .is_some_and(|phys| phys.guide.is_some());
-    let inv = if guided {
-        crate::c_complex::divide(Complex64::ONE, wc)
+    if guided || (wc.re > 0.0 && !state.electron_config.sampled_log_weight.is_empty()) {
+        Some(crate::c_complex::divide(Complex64::ONE, wc))
+    } else if wc.norm() < 1.0e-15 {
+        None
     } else {
-        if wc.norm() < 1.0e-15 {
-            return;
-        }
-        Complex64::ONE / wc
+        Some(Complex64::ONE / wc)
+    }
+}
+
+/// `weight_average_we!(state)` mirror — divides the per-step energy
+/// accumulators (`etot`, `etot2`, `sztot`, `sztot2`) by `wc`. No-op if
+/// `wc` is numerically zero outside guided or reweighted runs.
+pub fn weight_average_we(state: &mut VmcOptimizationState) {
+    let Some(inv) = inverse_weight(state) else {
+        return;
     };
     state.energy.etot *= inv;
     state.energy.etot2 *= inv;
@@ -38,11 +44,9 @@ pub fn weight_average_we(state: &mut VmcOptimizationState) {
 
 /// Complex `weight_average_sr_opt!(state)` mirror.
 pub fn weight_average_sr_opt(state: &mut VmcOptimizationState) {
-    let wc = state.energy.wc;
-    if wc.norm() < 1.0e-15 {
+    let Some(inv) = inverse_weight(state) else {
         return;
-    }
-    let inv = Complex64::new(1.0, 0.0) / wc;
+    };
     // C `average.c:99-108` `omp parallel for`: one producer per element.
     crate::threading::for_each_mut(&mut state.sr_opt.sr_opt_oo, 4, |_, x| *x *= inv);
     crate::threading::for_each_mut(&mut state.sr_opt.sr_opt_ho, 4, |_, x| *x *= inv);
@@ -54,11 +58,12 @@ pub fn weight_average_sr_opt(state: &mut VmcOptimizationState) {
 /// uses `size*(size+1)` elements, CG uses `3*size`. Rust stores HO separately,
 /// so the corresponding OO lengths are `size*size` and `2*size`; HO has `size`
 /// entries. The caller performs collective reduction before this local scaling.
-/// Real buffers are absent in all-complex mode. The existing small-weight
-/// no-op guard is retained; it is not the unguarded C zero-weight contract.
+/// Real buffers are absent in all-complex mode. Reweighted sums use every
+/// positive total as in C.
 pub fn weight_average_sr_opt_real(state: &mut VmcOptimizationState, nsrcg: bool) {
     let wc = state.energy.wc;
-    if wc.norm() < 1.0e-15 {
+    if wc.norm() < 1.0e-15 && (wc.re <= 0.0 || state.electron_config.sampled_log_weight.is_empty())
+    {
         return;
     }
     let inv = 1.0 / wc.re;
@@ -109,10 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn real_weight_average_matches_c_at_minimum_positive_runtime_count() {
-        // C clears Wc to zero and adds w=1 per valid sample (including FSZ/BF).
-        // Thus the smallest positive runtime count is one, not an exponential
-        // importance weight. C's invW=1/Wc is exactly one at this boundary.
+    fn real_weight_average_matches_c_at_one_unweighted_sample() {
         check_real_active_prefix(false, 1.0);
         check_real_active_prefix(true, 1.0);
     }
@@ -150,6 +152,28 @@ mod tests {
         assert_eq!(state.sr_opt.sr_opt_o_real, o_before);
         assert_eq!(state.sr_opt.sr_opt_o_store_real, store_before);
         assert_eq!(state.energy.wc, Complex64::new(weight, 0.0));
+    }
+
+    #[test]
+    fn reweight_normalizes_even_a_tiny_positive_total() {
+        for complex in [false, true] {
+            let mut state = VmcOptimizationState::zeros(2, 1, 0, 3, 1, 1, complex, false);
+            state.electron_config.sampled_log_weight.push(40.);
+            let w = (-40_f64).exp();
+            state.energy.wc = w.into();
+            state.energy.etot = (3. * w).into();
+            weight_average_we(&mut state);
+            assert!((state.energy.etot.re - 3.).abs() <= 4. * f64::EPSILON);
+            if complex {
+                state.sr_opt.sr_opt_ho[0] = (3. * w).into();
+                weight_average_sr_opt(&mut state);
+                assert!((state.sr_opt.sr_opt_ho[0].re - 3.).abs() <= 4. * f64::EPSILON);
+            } else {
+                state.sr_opt.sr_opt_ho_real[0] = 3. * w;
+                weight_average_sr_opt_real(&mut state, false);
+                assert!((state.sr_opt.sr_opt_ho_real[0] - 3.).abs() <= 4. * f64::EPSILON);
+            }
+        }
     }
 
     #[test]

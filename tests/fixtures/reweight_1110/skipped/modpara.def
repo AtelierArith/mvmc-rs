@@ -1,0 +1,28 @@
+--------------------
+Model_Parameters 0
+--------------------
+VMC_Cal_Parameters
+--------------------
+CDataFileHead zvo
+CParaFileHead zqp
+--------------------
+NVMCCalMode 0
+Nsite 3
+Ncond 2
+2Sz 0
+NSPGaussLeg 1
+NMPTrans 2
+NSROptItrStep 1
+NSROptItrSmp 1
+DSROptRedCut 0.0001
+DSROptStaDel 0.01
+DSROptStepDt 0.01
+NVMCWarmUp 2
+NVMCInterval 1
+NVMCSample 3
+NExUpdatePath 0
+RndSeed 6
+NSplitSize 1
+NStore 0
+NSRCG 1
+reweight 1

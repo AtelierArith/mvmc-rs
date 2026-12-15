@@ -438,6 +438,9 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
                 .ele_proj_cnt_slice_mut(sample)
                 .copy_from_slice(&ele_proj_cnt);
             config.ele_spn_slice_mut(sample).copy_from_slice(&ele_spn);
+            if data.modpara.reweight == 1 {
+                config.save_reweight(data, sample, log_ip_old, None);
+            }
             saved += 1;
         }
     }

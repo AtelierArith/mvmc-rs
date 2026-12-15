@@ -972,6 +972,7 @@ fn independent_sr_and_copies(size: usize) {
                     size,
                     3,
                     StoreFinalization {
+                        reweight: false,
                         sample_start: 1,
                         diagonal_only,
                     },
@@ -1081,6 +1082,7 @@ fn independent_sr_and_copies(size: usize) {
                     size,
                     3,
                     StoreFinalization {
+                        reweight: false,
                         sample_start: 1,
                         diagonal_only,
                     },

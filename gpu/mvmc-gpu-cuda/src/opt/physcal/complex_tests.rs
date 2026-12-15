@@ -300,7 +300,7 @@ fn resident_physcal_complex_rbm_full_endpoints() {
         let mut actual = [0.0; 6];
         with_raw_exec(backend, "complex.rbm.endpoints", |exec| {
             let module = crate::load_module(exec, SOURCE, KERNELS)?;
-            state.prepare_observation(exec, &module)?;
+            state.prepare_observation(exec, &module, false)?;
             let mask = state.buffers.ratio_planes.as_ref().unwrap();
             let operators = upload(exec, &ops)?;
             let values = exec.alloc_f64(actual.len())?;

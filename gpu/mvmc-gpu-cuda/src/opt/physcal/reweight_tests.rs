@@ -343,3 +343,238 @@ fn resident_multi_window_reweight_normalizes_once() {
     })
     .unwrap();
 }
+
+struct Row {
+    ip: f64,
+    energy: Complex64,
+    derivative: Vec<Complex64>,
+}
+
+fn reference_rows(m: &Model, ele: &[i32]) -> Vec<Row> {
+    use crate::opt::{
+        complex_tests::ComplexReference, dh_tests, fsz_complex_tests::ComplexFszCpu, fsz_tests,
+    };
+    let walkers = ele.chunks_exact(2 * m.ne);
+    if m.complex {
+        let mut cpu: Box<dyn ComplexReference> = if m.fsz {
+            Box::new(ComplexFszCpu::new(m, &m.parameters))
+        } else {
+            Box::new(Cpu::new(m, &m.parameters))
+        };
+        return walkers
+            .map(|cfg| {
+                let v = cpu.evaluate(cfg);
+                Row {
+                    ip: v.ip.norm(),
+                    energy: v.energy,
+                    derivative: v.derivatives,
+                }
+            })
+            .collect();
+    }
+    let real = |ip: f64, energy: f64, d: Vec<f64>| Row {
+        ip: ip.abs(),
+        energy: energy.into(),
+        derivative: d.into_iter().map(Complex64::from).collect(),
+    };
+    if m.fsz {
+        let mut cpu = fsz_tests::Cpu::new(m, &m.parameters);
+        walkers
+            .map(|cfg| {
+                let v = cpu.evaluate(cfg);
+                real(v.ip, v.energy, v.derivatives)
+            })
+            .collect()
+    } else {
+        let mut cpu = dh_tests::Cpu::new(m, &m.parameters);
+        walkers
+            .map(|cfg| {
+                let v = cpu.evaluate(cfg);
+                real(v.ip, v.energy, v.derivatives)
+            })
+            .collect()
+    }
+}
+
+fn ordinary(name: &str, cfg: &OptConfig, enabled: bool) -> Model {
+    let input = if name == "complex_rbm" {
+        crate::opt::complex_tests::rbm_input("weight-rbm")
+    } else {
+        crate::opt::cg_tests::cg_input(name, "reweight-direct", &["NSRCG 0"])
+    };
+    let mut m = Model::prepare(&input, cfg).unwrap();
+    std::fs::remove_dir_all(input.parent().unwrap()).unwrap();
+    m.data.modpara.reweight = enabled.into();
+    m
+}
+
+#[test]
+#[ignore = "requires CUDA for weighted overlap, local energy and SR rows"]
+fn resident_reweight_detached_measurement_matches_cpu() {
+    let cfg = config();
+    let w = cfg.walkers.unwrap();
+    with_runtime(0, |backend| {
+        for name in [
+            "L16",
+            "rbm_L16",
+            "complex_rbm",
+            "hubbard_fsz_L16",
+            "hubbard_fsz_complex_L16",
+        ] {
+            let model = ordinary(name, &cfg, true);
+            let ops = Operators::prepare(&model)?;
+            let mut state = State::prepare(backend, model, &cfg)?;
+            state.initialize(backend)?;
+            state.resident.advance(backend)?;
+            let saved = state.resident.snapshot(backend)?;
+            let rows = reference_rows(&state.model, &saved.ele);
+            let measurement = Measurement::prepare(backend, ops, &state, true)?;
+            let weights: Vec<_> = (0..w).map(|j| [0., 0.25, 2., 1.5][j % 4]).collect();
+            let total = weights.iter().sum::<f64>();
+            let logs: Vec<_> = rows
+                .iter()
+                .zip(&weights)
+                .map(|(row, weight)| row.ip.ln() - 0.5 * weight.ln())
+                .collect();
+            let np = state.model.sr_dimension();
+            let energy = rows
+                .iter()
+                .zip(&weights)
+                .map(|(r, w)| r.energy * w)
+                .sum::<Complex64>()
+                / total;
+            let square = rows
+                .iter()
+                .zip(&weights)
+                .map(|(r, w)| r.energy.norm_sqr() * w)
+                .sum::<f64>()
+                / total;
+            with_raw_exec(backend, "ordinary.reweight", |exec| {
+                let s = &state.resident.sampler;
+                // An empty first window is valid. Corrupting only the carried
+                // factors makes any accidental read in the estimator visible.
+                unsafe {
+                    exec.upload(exec.ptr(&s.logip)?, &vec![f64::INFINITY; w])?;
+                    exec.upload(exec.ptr(&s.pf)?, &vec![f64::NAN; saved.pf.len()])?;
+                    exec.upload(
+                        exec.ptr(&s.inv)?,
+                        &vec![f64::NAN; saved.pf.len() * s.geom.n * s.geom.n],
+                    )?;
+                }
+                measurement.observe(exec, &state, 0)?;
+                unsafe {
+                    exec.upload(exec.ptr(&s.logip)?, &logs)?;
+                }
+                measurement.observe(exec, &state, 1)?;
+                // Replay the same sample logs for Opt after any scheduled PhysCal refresh.
+                unsafe {
+                    exec.upload(exec.ptr(&s.logip)?, &logs)?;
+                }
+                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                state.observe(exec, &module)?;
+                let b = &state.buffers;
+                let rw = b.reweight.as_ref().unwrap();
+                let actual = download::<f64>(exec, &rw.weights, w)?;
+                // Independent CPU and device factorizations of the L16
+                // matrices enter the squared ratio, then the weighted mean.
+                for (a, e) in actual.iter().zip(&weights) {
+                    assert!((a - e).abs() < 2e-12, "{name} weight {a} vs {e}");
+                }
+                state.direct_means(exec, &module)?;
+                state.direct_raw_products(exec)?;
+                let means = download::<f64>(exec, &b.mean, np + 1)?;
+                let ho = download::<f64>(exec, &b.ho, np)?;
+                let gram = download::<f64>(exec, &b.gram, np * np)?;
+                for p in 0..np {
+                    let moment = |f: fn(Complex64, Complex64) -> f64| {
+                        rows.iter()
+                            .zip(&weights)
+                            .map(|(r, w)| w * f(r.derivative[p], r.energy))
+                            .sum::<f64>()
+                    };
+                    let mean = moment(|o, _| o.re) / total;
+                    let diag = moment(|o, _| o.norm_sqr());
+                    let product = moment(|o, e| (o * e).re);
+                    for (a, e) in [(means[p], mean), (ho[p], product), (gram[p * np + p], diag)] {
+                        // Products include inverse-dependent derivatives and a
+                        // parallel reduction, with cancellation in HO.
+                        assert!(
+                            (a - e).abs() < 2e-10 * (1. + e.abs()),
+                            "{name} slot {p}: {a} vs {e}"
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+            let result = measurement.result(backend, &state)?;
+            let actual = Complex64::new(result.energy, result.energy_imag);
+            assert!(
+                (actual - energy).norm() < 2e-11 * (1. + energy.norm()),
+                "{name}: {actual} vs {energy}"
+            );
+            assert!((result.energy_second_moment - square).abs() < 4e-11 * (1. + square));
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires CUDA for 20 measurement windows with and without detached refactors"]
+fn resident_reweight_preserves_acceptance_and_rng() {
+    let cfg = OptConfig {
+        nsteps: 20,
+        ..config()
+    };
+    with_runtime(0, |backend| {
+        for name in [
+            "L16",
+            "hubbard_complex_L16",
+            "hubbard_fsz_L16",
+            "hubbard_fsz_complex_L16",
+        ] {
+            let mut run = |enabled| {
+                let model = ordinary(name, &cfg, enabled);
+                let operators = Operators::prepare(&model)?;
+                let mut state = State::prepare_with_derivatives(backend, model, &cfg, false)?;
+                state.initialize(backend)?;
+                let mut measurement = Measurement::prepare(backend, operators, &state, false)?;
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                measurement.run(backend, &mut state)?;
+                let traffic = raw_exec_counters() - before;
+                eprintln!(
+                    "{name} reweight={enabled} 20 windows {:?} {traffic:?}",
+                    start.elapsed()
+                );
+                assert_eq!(
+                    (
+                        traffic.upload_calls,
+                        traffic.download_calls,
+                        traffic.synchronizations
+                    ),
+                    (0, 0, 1)
+                );
+                let result = measurement.result(backend, &state)?;
+                let snapshot = state.resident.snapshot(backend)?;
+                let accepted = state.resident.accepted(backend)?;
+                let next = with_raw_exec(backend, "ordinary.next_tape", |exec| {
+                    let mut tape = exec.alloc_bytes(16 * 4)?;
+                    state.resident.rng.fill_u32(exec, &mut tape, 16)?;
+                    download::<u32>(exec, &tape, 16)
+                })
+                .map_err(|e| e.to_string())?;
+                Ok::<_, String>(((snapshot.ele, snapshot.aw, accepted, next), result.energy))
+            };
+            let (original, _) = run(false)?;
+            let (weighted, energy) = run(true)?;
+            let (repeat, repeat_energy) = run(true)?;
+            assert_eq!(original, weighted, "{name}");
+            assert_eq!(weighted, repeat, "{name}");
+            assert!((energy - repeat_energy).abs() < 1e-13 * (1. + energy.abs()));
+        }
+        Ok(())
+    })
+    .unwrap()
+}

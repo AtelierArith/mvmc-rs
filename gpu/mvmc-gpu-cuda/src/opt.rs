@@ -135,6 +135,7 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_energy_c",
     "opt_reweight",
     "opt_reweight_total",
+    "opt_reweight_filter",
     "opt_scale_sr_samples",
     "opt_gauge_c",
     "fmad_probe",
@@ -723,7 +724,7 @@ impl State {
                 workspace_len,
                 reweight: if model.data.modpara.reweight == 1 {
                     Some(ReweightBuffers {
-                        rebuild_all: upload(exec, &vec![1i32; w])?,
+                        rebuild_all: upload(exec, &vec![1i32; w * model.nq])?,
                         weights: exec.alloc_f64(samples)?,
                         total: exec.alloc_f64(1)?,
                     })
@@ -1118,7 +1119,7 @@ impl State {
                         p(&s.params)?,
                         p(&s.slater)?,
                         p(&s.weights)?,
-                        p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
+                        p(b.ratio_planes.as_ref().unwrap_or(self.observation_valid()))?,
                         p(&s.planes)?,
                         i(m.ns),
                         i(m.ne),
@@ -1163,7 +1164,7 @@ impl State {
                     p(&b.parameters)?,
                     p(&s.slater)?,
                     p(&s.weights)?,
-                    p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
+                    p(b.ratio_planes.as_ref().unwrap_or(self.observation_valid()))?,
                     p(&s.planes)?,
                     i(m.ns),
                     i(m.ne),
@@ -1183,6 +1184,7 @@ impl State {
                     Arg::I(i32::from(m.fsz)),
                     Arg::I(m.projected_path),
                     Arg::I(i32::from(has_nbody)),
+                    self.sample_weight_args(exec)?[0],
                 ])
                 .collect::<Vec<_>>(),
             )
@@ -1229,8 +1231,8 @@ impl State {
                         p(&s.params)?,
                         p(&s.slater)?,
                         p(&s.weights)?,
-                        p(&s.inv)?,
-                        p(&s.pf)?,
+                        p(self.observation_factors().0)?,
+                        p(self.observation_factors().1)?,
                         i(m.ns),
                         i(m.ne),
                         i(m.nq),
@@ -1239,7 +1241,7 @@ impl State {
                         i(terms),
                         i(w),
                         p(&self.resident.error)?,
-                        p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
+                        p(b.ratio_planes.as_ref().unwrap_or(self.observation_valid()))?,
                         Arg::I(i32::from(m.fsz)),
                         Arg::I(m.projected_path),
                         self.resident.dh_ptr(exec)?,
@@ -1248,6 +1250,7 @@ impl State {
                     ]
                     .into_iter()
                     .chain(self.resident.rbm_args(exec)?)
+                    .chain([self.sample_weight_args(exec)?[0]])
                     .collect::<Vec<_>>(),
                 )?;
             }
@@ -1273,8 +1276,8 @@ impl State {
                     p(&b.parameters)?,
                     p(&s.slater)?,
                     p(&s.weights)?,
-                    p(&s.inv)?,
-                    p(&s.pf)?,
+                    p(self.observation_factors().0)?,
+                    p(self.observation_factors().1)?,
                     i(m.ns),
                     i(m.ne),
                     i(m.nq),
@@ -1283,14 +1286,18 @@ impl State {
                     i(terms),
                     i(w),
                     p(&self.resident.error)?,
-                    p(b.ratio_planes.as_ref().unwrap_or(&self.resident.valid))?,
+                    p(b.ratio_planes.as_ref().unwrap_or(self.observation_valid()))?,
                     self.resident.dh_ptr(exec)?,
                     i(m.n2),
                     i(m.n4),
                 ]
                 .into_iter()
                 .chain(self.resident.rbm_args(exec)?)
-                .chain([Arg::I(i32::from(m.fsz)), Arg::I(m.projected_path)])
+                .chain([
+                    Arg::I(i32::from(m.fsz)),
+                    Arg::I(m.projected_path),
+                    self.sample_weight_args(exec)?[0],
+                ])
                 .collect::<Vec<_>>(),
             )?;
         }
@@ -1325,9 +1332,75 @@ impl State {
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
+        refresh: bool,
     ) -> tenferro_tensor::Result<()> {
-        self.counts(exec, module)?;
         let b = &self.buffers;
+        if refresh {
+            if let Some(r) = &b.reweight {
+                let s = &self.resident.sampler;
+                // PhysCal reuses one window. Preserve the pre-refresh log
+                // in the output slot until opt_reweight consumes it.
+                debug_assert_eq!(self.sample_start, 0);
+                unsafe {
+                    exec.copy_device(
+                        exec.ptr(&r.weights)?,
+                        exec.ptr(&s.logip)?,
+                        8 * s.geom.walkers,
+                    )?;
+                }
+            }
+            self.rebuild_all(exec, module)?;
+        }
+        self.counts(exec, module)?;
+        if let Some(reweight) = &b.reweight {
+            let sampler = &self.resident.sampler;
+            let g = sampler.geom;
+            // The committed refresh leaves the same detached factor buffers.
+            if !refresh {
+                let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                if self.model.complex {
+                    self.resident
+                        .enqueue_complex_factor(exec, &interval, &reweight.rebuild_all)?;
+                } else {
+                    self.resident
+                        .enqueue_real_factor(exec, &interval, &reweight.rebuild_all)?;
+                }
+            }
+            let p = |buffer| exec.ptr(buffer).map(Arg::P);
+            // SAFETY: the detached factor stage filled all walker-plane scratch.
+            // Its inverse and overlap are used only for the current observations.
+            unsafe {
+                exec.launch(
+                    module.function("opt_reweight")?,
+                    (g.walkers as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        self.sample_ptr(exec, &reweight.weights, 1)?,
+                        p(&b.overlaps)?,
+                        p(&sampler.pfinv_out)?,
+                        p(&sampler.pfinv_pf)?,
+                        p(&sampler.pfinv_st)?,
+                        p(&sampler.weights)?,
+                        p(&b.logs)?,
+                        p(if refresh {
+                            &reweight.weights
+                        } else {
+                            &sampler.logip
+                        })?,
+                        p(&self.resident.error)?,
+                        i(g.n),
+                        i(g.nqp),
+                        i(self.model.lanes()),
+                        i(g.nsite),
+                        p(&sampler.occ)?,
+                    ]
+                    .into_iter()
+                    .chain(self.resident.rbm_args(exec)?)
+                    .collect::<Vec<_>>(),
+                )?;
+            }
+        }
         if let Some(usable) = &b.ratio_planes {
             let s = &self.resident.sampler;
             let g = s.geom;
@@ -1343,10 +1416,10 @@ impl State {
                     0,
                     &[
                         p(usable)?,
-                        p(&self.resident.valid)?,
+                        p(self.observation_valid())?,
                         p(&s.ele)?,
                         p(&s.slater)?,
-                        p(&s.inv)?,
+                        p(self.observation_factors().0)?,
                         i(g.nsite),
                         i(g.n),
                         i(self.model.split()),
@@ -1357,46 +1430,42 @@ impl State {
                 )?;
             }
         }
-        let Some(reweight) = &b.reweight else {
+        Ok(())
+    }
+
+    // Only nonzero-weight rows use detached factors. Those rows passed
+    // every plane status check, regardless of the chain's validity mask.
+    fn observation_valid(&self) -> &DeviceBuffer {
+        self.buffers
+            .reweight
+            .as_ref()
+            .map_or(&self.resident.valid, |r| &r.rebuild_all)
+    }
+
+    fn observation_factors(&self) -> (&DeviceBuffer, &DeviceBuffer) {
+        let s = &self.resident.sampler;
+        if self.buffers.reweight.is_some() {
+            (&s.pfinv_out, &s.pfinv_pf)
+        } else {
+            (&s.inv, &s.pf)
+        }
+    }
+
+    fn finish_weights(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        require_positive: bool,
+    ) -> tenferro_tensor::Result<()> {
+        let Some(reweight) = &self.buffers.reweight else {
             return Ok(());
         };
-        let sampler = &self.resident.sampler;
-        let g = sampler.geom;
-        let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
-        self.resident
-            .enqueue_complex_factor(exec, &interval, &reweight.rebuild_all)?;
-        let p = |buffer| exec.ptr(buffer).map(Arg::P);
-        // SAFETY: the detached factor stage filled all walker-plane scratch.
-        // Its inverse and overlap are used only for the current observations.
+        if self.sample_start + self.resident.sampler.geom.walkers < self.samples {
+            return Ok(());
+        }
+        let p = |b| exec.ptr(b).map(Arg::P);
+        // SAFETY: every sample now has its final weight, including skipped energies.
         unsafe {
-            exec.launch(
-                module.function("opt_reweight")?,
-                (g.walkers as u32, 1, 1),
-                128,
-                0,
-                &[
-                    self.sample_ptr(exec, &reweight.weights, 1)?,
-                    p(&b.overlaps)?,
-                    p(&sampler.pfinv_out)?,
-                    p(&sampler.pfinv_pf)?,
-                    p(&sampler.pfinv_st)?,
-                    p(&sampler.weights)?,
-                    p(&b.logs)?,
-                    p(&sampler.logip)?,
-                    p(&self.resident.error)?,
-                    i(g.n),
-                    i(g.nqp),
-                ],
-            )?;
-            // A single window may have zero weight. Validate the combined
-            // normalization only once every sample has been evaluated.
-            // BackFlow Lanczos computes its own total after candidate rejection.
-            if self.resident.backflow.is_some() && self.model.data.modpara.lanczos_mode == 1 {
-                return Ok(());
-            }
-            if self.sample_start + g.walkers < self.samples {
-                return Ok(());
-            }
             exec.launch(
                 module.function("opt_reweight_total")?,
                 (1, 1, 1),
@@ -1407,13 +1476,14 @@ impl State {
                     p(&reweight.weights)?,
                     i(self.samples),
                     p(&self.resident.error)?,
+                    Arg::I(require_positive.into()),
                 ],
             )
         }
     }
 
     fn observe(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
-        self.prepare_observation(exec, module)?;
+        self.prepare_observation(exec, module, false)?;
         let b = &self.buffers;
         let m = &self.model;
         let s = &self.resident.sampler;
@@ -1423,7 +1493,8 @@ impl State {
             self.cofactors(exec, module)?;
         }
         if m.complex {
-            return self.observe_complex(exec, module);
+            self.observe_complex(exec, module)?;
+            return self.finish_weights(exec, module, true);
         }
         unsafe {
             exec.launch(
@@ -1438,8 +1509,8 @@ impl State {
                     p(&b.columns)?,
                     p(&b.xyz)?,
                     p(&b.coefficients)?,
-                    p(&s.inv)?,
-                    p(&s.pf)?,
+                    p(self.observation_factors().0)?,
+                    p(self.observation_factors().1)?,
                     p(&s.weights)?,
                     p(&b.overlaps)?,
                     i(m.np),
@@ -1449,11 +1520,12 @@ impl State {
                     i(m.nq),
                     i(w),
                     p(&self.resident.error)?,
-                    p(&self.resident.valid)?,
+                    p(self.observation_valid())?,
                     i(m.nrbm),
                     p(&b.fix)?,
                     i(m.fix.len()),
                     i(m.nopt),
+                    self.sample_weight_args(exec)?[0],
                 ],
             )?;
             self.rbm_diff(exec, module)?;
@@ -1480,10 +1552,11 @@ impl State {
                     i(terms),
                     i(w),
                     p(&self.resident.error)?,
+                    self.sample_weight_args(exec)?[0],
                 ],
             )?;
         }
-        Ok(())
+        self.finish_weights(exec, module, true)
     }
 
     fn rbm_diff(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
@@ -1549,16 +1622,8 @@ impl State {
                     p(&b.columns)?,
                     p(&b.xyz)?,
                     p(&b.coefficients)?,
-                    p(if b.reweight.is_some() {
-                        &s.pfinv_out
-                    } else {
-                        &s.inv
-                    })?,
-                    p(if b.reweight.is_some() {
-                        &s.pfinv_pf
-                    } else {
-                        &s.pf
-                    })?,
+                    p(self.observation_factors().0)?,
+                    p(self.observation_factors().1)?,
                     p(&s.weights)?,
                     p(&b.overlaps)?,
                     i(m.np),
@@ -1568,7 +1633,7 @@ impl State {
                     i(m.nq),
                     i(w),
                     p(&self.resident.error)?,
-                    p(&self.resident.valid)?,
+                    p(self.observation_valid())?,
                     self.resident.backflow_args(exec)?[0],
                     self.resident.backflow_args(exec)?[1],
                     p(&s.ele)?,
@@ -1640,6 +1705,22 @@ impl State {
                     total,
                 ],
             )?;
+        }
+        self.scale_sr_samples(exec, module)
+    }
+
+    fn scale_sr_samples(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        let b = &self.buffers;
+        let np = self.model.sr_dimension();
+        let w = self.samples;
+        let p = |b| exec.ptr(b).map(Arg::P);
+        let [weights, _] = self.sample_weight_args(exec)?;
+        // SAFETY: both real and imaginary stacks contain exactly w samples.
+        unsafe {
             if b.reweight.is_some() {
                 let rows = self.model.lanes() * w;
                 exec.launch(

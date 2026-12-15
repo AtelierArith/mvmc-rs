@@ -206,12 +206,12 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     const double* proj, const rcx* slater, const rcx* weights, const rcx* inv, const rcx* pf,
     int ns, int ne, int nq, int ng, int nj, int terms, int batch, const int* error,
     const int* valid, int fsz, int projected_path, const int* dh, int n2dh, int n4dh,
-    const int* rbm, const rcx* rbmw, const rcx* theta, int nh) {
+    const int* rbm, const rcx* rbmw, const rcx* theta, int nh, const double* sample_weights) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= terms * batch || *error) return;
   int t = index % terms, w = index / terms, n = 2 * ne, n2 = 2 * ns;
-  if (!opt_all_valid(valid, w, nq)) return;
+  if ((sample_weights && !sample_weights[w]) || !opt_all_valid(valid, w, nq)) return;
   const int* op = ops + (size_t)7 * t;
   if (op[6]<0) return;
   const int* map = lookup + w * n2;
@@ -369,7 +369,7 @@ extern "C" __global__ void opt_cofactors_c(rcx* inv, const int* valid, const int
 // Complex local energy e = sum_t coefficient_t value_t (C calham.c), stored
 // as the SR vector E = [Re e; -Im e] of length 2*samples.
 extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
-    const rcx* coefficients, int terms, int batch, int* error, const double* sample_weights, int samples) {
+    const rcx* coefficients, int terms, int batch, int* error, double* sample_weights, int samples) {
   int w = blockIdx.x * blockDim.x + threadIdx.x;
   if (w >= batch || *error || (sample_weights && sample_weights[w] == 0.0)) return;
   rcx e = rc(0.0, 0.0);
@@ -377,7 +377,8 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
     e = rc_add(e, rc_mul(coefficients[t], values[(size_t)w * terms + t]));
   energies[w] = e.re;
   energies[samples + w] = -e.im;
-  if (!rc_finite(e)) atomicCAS(error, 0, RESIDENT_ENERGY);
+  if (sample_weights && !isfinite(e.re+e.im)) sample_weights[w]=0.;
+  else if (!rc_finite(e)) atomicCAS(error, 0, RESIDENT_ENERGY);
 }
 
 // C SyncModifiedParameter for complex parameters (parameter.c:134-176),

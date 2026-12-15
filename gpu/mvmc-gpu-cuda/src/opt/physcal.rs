@@ -405,7 +405,10 @@ impl Measurement {
         // A weighted window stores its total weight after the energy fields.
         let first = state.model.data.modpara.lanczos_mode > 0;
         let weighted = state.resident.guide_scale > 0.
-            || (first && (state.model.fsz || state.resident.backflow.is_some()));
+            || (first
+                && (state.model.fsz
+                    || state.resident.backflow.is_some()
+                    || state.buffers.reweight.is_some()));
         let energy_stride = 3 + usize::from(state.buffers.reweight.is_some() || weighted);
         let window_width = if window_greens { (rows - 1) * lanes } else { 0 };
         let twist_count = state.model.data.twist.len();
@@ -512,12 +515,12 @@ impl Measurement {
                 )?;
             }
         }
-        // Reweighting already factors detached planes. A committed rebuild
-        // would overwrite the sampled log amplitude used in the weight.
-        if (self.lanczos.is_some() && state.buffers.reweight.is_none()) || refresh_real {
-            state.rebuild_all(exec, &module)?;
-        }
-        state.prepare_observation(exec, &module)?;
+        // Preserve the existing BackFlow detached path. Ordinary reweighting
+        // leaves the refresh schedule unchanged, including the accept counter.
+        let refresh = refresh_real
+            || (self.lanczos.is_some()
+                && !(state.resident.backflow.is_some() && state.buffers.reweight.is_some()));
+        state.prepare_observation(exec, &module, refresh)?;
         if let Some(drift) = &self.drift {
             drift.observe(exec, state, self.drift_ptr(exec)?, window)?;
         }
@@ -554,6 +557,28 @@ impl Measurement {
                 !state.model.nbody.is_empty() || self.operators.n_body > 0,
             )?;
         }
+        if let Some(r) = &b.reweight {
+            // SAFETY: one output per walker, with energies first in each operator row.
+            unsafe {
+                exec.launch(
+                    module.function("opt_reweight_filter")?,
+                    (w.div_ceil(128) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        p(&r.weights)?,
+                        p(&self.values)?,
+                        p(&b.energies)?,
+                        i(terms),
+                        i(self.operators.n_energy),
+                        i(w),
+                        i(lanes),
+                        p(&state.resident.error)?,
+                    ],
+                )?;
+            }
+            state.finish_weights(exec, &module, false)?;
+        }
         if let Some(ls) = &self.lanczos {
             ls.observe(exec, state, self, window)?;
         }
@@ -587,7 +612,7 @@ impl Measurement {
             )?;
             if let Some(twist) = &self.twist {
                 exec.launch(
-                    reduce.function(if guide.is_some() {
+                    reduce.function(if self.energy_stride == 4 {
                         "physcal_twist_guided"
                     } else {
                         "physcal_twist"
@@ -605,7 +630,7 @@ impl Measurement {
                         p(&state.resident.error)?,
                     ]
                     .into_iter()
-                    .chain(guide.map(|_| sample_weights))
+                    .chain((self.energy_stride == 4).then_some(sample_weights))
                     .collect::<Vec<_>>(),
                 )?;
             }
@@ -664,6 +689,10 @@ impl Measurement {
         let guided = state.resident.guide_scale > 0.;
         let checked_rows =
             (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
+        let weighted_lanczos = self
+            .lanczos
+            .as_ref()
+            .is_some_and(|ls| ls.weighted.is_some());
         let measured = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let mut error = [0i32];
             let lanes = state.model.lanes();
@@ -729,8 +758,14 @@ impl Measurement {
             } else {
                 state.steps as f64
             };
+            if state.buffers.reweight.is_some() && (!total_weight.is_finite() || total_weight <= 0.)
+            {
+                return Err(gpu_error(
+                    "GPU PhysCal has no finite positive measurement weight",
+                ));
+            }
             // Zero-weight windows are allowed. If the whole bin is empty,
-            // finish_guided reports the support decision before failing.
+            // finish_weighted reports the support decision before failing.
             let divisor = if guided && total_weight == 0. {
                 1.
             } else {
@@ -829,7 +864,7 @@ impl Measurement {
                 )?);
                 return Ok(result);
             }
-            let count = if checked_rows {
+            let count = if weighted_lanczos {
                 sums[lanczos::OUTPUT + 8] as usize
             } else {
                 result.walkers * result.nsamples
@@ -841,11 +876,11 @@ impl Measurement {
                     mode,
                     count,
                     sums,
-                    checked_rows.then_some(weight),
+                    weighted_lanczos.then_some(weight),
                     report,
                 )?
-            } else if guided {
-                lanczos::finish_guided(
+            } else if weighted_lanczos {
+                lanczos::finish_weighted(
                     m.n_data_idx_start,
                     mode,
                     m.lanczos_guide_eps,
@@ -862,8 +897,13 @@ impl Measurement {
                 first.corrected = Some(CorrectedGreen::finish(
                     &first,
                     &self.operators,
-                    &extra[usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT..],
-                    count,
+                    &extra[usize::from(weighted_lanczos) * lanczos::WEIGHTED_OUTPUT
+                        + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT..],
+                    if weighted_lanczos {
+                        weight
+                    } else {
+                        count as f64
+                    },
                     state.model.complex,
                 ));
             }

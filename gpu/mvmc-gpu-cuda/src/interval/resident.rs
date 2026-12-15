@@ -894,6 +894,17 @@ impl ResidentInterval {
         if self.sampler.complex {
             return self.enqueue_complex_rebuild(exec, module);
         }
+        self.enqueue_real_factor(exec, module, &self.sampler.rebuild)?;
+        self.commit_real(exec, module)
+    }
+
+    /// Factor the requested walkers in scratch without modifying the chain.
+    pub(crate) fn enqueue_real_factor(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        rebuild: &DeviceBuffer,
+    ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
@@ -912,7 +923,7 @@ impl ResidentInterval {
                     128,
                     (32 * g.n * capacity + 12 * g.n) as u32,
                     &[
-                        p(&s.rebuild)?,
+                        p(rebuild)?,
                         p(&self.error)?,
                         p(&s.ele)?,
                         p(&s.slater)?,
@@ -934,7 +945,7 @@ impl ResidentInterval {
                     128,
                     0,
                     &[
-                        p(&s.rebuild)?,
+                        p(rebuild)?,
                         p(&s.pfinv_st)?,
                         p(&s.pfinv_pf)?,
                         p(&s.weights)?,
@@ -950,7 +961,7 @@ impl ResidentInterval {
                 nt,
                 shared,
                 &[
-                    p(if paired { &self.fallback } else { &s.rebuild })?,
+                    p(if paired { &self.fallback } else { rebuild })?,
                     p(&self.error)?,
                     p(&s.ele)?,
                     p(&s.slater)?,
@@ -966,6 +977,21 @@ impl ResidentInterval {
                     Arg::I(0),
                 ],
             )?;
+        }
+        Ok(())
+    }
+
+    fn commit_real(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
+        let s = &self.sampler;
+        let g = s.geom;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        let i = |n: usize| Arg::I(n as i32);
+        // SAFETY: enqueue_real_factor filled the flagged planes on this stream.
+        unsafe {
             exec.launch(
                 module.function("interval_resident_commit")?,
                 (g.walkers as u32, 1, 1),

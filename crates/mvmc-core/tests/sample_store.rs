@@ -76,6 +76,7 @@ fn real_gram_uses_active_sample_range_and_preserves_extra_slots() {
         3,
         2,
         StoreFinalization {
+            reweight: false,
             sample_start: 1,
             diagonal_only: false,
         },
@@ -96,6 +97,7 @@ fn real_gram_uses_active_sample_range_and_preserves_extra_slots() {
         3,
         0,
         StoreFinalization {
+            reweight: false,
             sample_start: 4,
             diagonal_only: false,
         },
@@ -121,6 +123,7 @@ fn complex_gram_honors_sample_start_and_c_orientation() {
         1,
         1,
         StoreFinalization {
+            reweight: false,
             sample_start: 1,
             diagonal_only: false,
         },
@@ -147,6 +150,7 @@ fn complex_gram_honors_sample_start_and_c_orientation() {
         1,
         0,
         StoreFinalization {
+            reweight: false,
             sample_start: 3,
             diagonal_only: false,
         },
@@ -164,6 +168,7 @@ fn cg_finalization_materializes_only_mean_and_diagonal_blocks() {
         3,
         2,
         StoreFinalization {
+            reweight: false,
             sample_start: 1,
             diagonal_only: true,
         },
@@ -193,6 +198,7 @@ fn cg_finalization_materializes_only_mean_and_diagonal_blocks() {
         2,
         2,
         StoreFinalization {
+            reweight: false,
             sample_start: 0,
             diagonal_only: true,
         },

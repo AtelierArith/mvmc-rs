@@ -56,7 +56,7 @@ $$
 
 The Markov chain of [chapter 4](04-theory-sampling.md) samples $x\sim\rho(x)$, so
 every sample carries the same weight by default (`w = 1.0`, `vmccal.c:160`).
-CPU BackFlow also supports sample reweighting via `reweight 1`.
+With `reweight 1`, the estimator weights each sample by the probability recomputed at measurement divided by the probability saved during sampling. The weighted mean uses the sum of these weights.
 With the local estimator
 
 $$

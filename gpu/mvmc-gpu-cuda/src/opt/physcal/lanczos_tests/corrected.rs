@@ -337,7 +337,7 @@ pub(super) fn check_saved_counts(backend: &mut CudaEngine, state: &State, saved:
     }
 }
 
-fn check_energy_and_support(result: &PhysCalResult, dir: &Path) {
+fn check_energy_and_support(result: &PhysCalResult, dir: &Path, weights: Option<[f64; 2]>) {
     let energy = values(&dir.join("zvo_out_001.dat"));
     close(
         "energy moments",
@@ -354,7 +354,7 @@ fn check_energy_and_support(result: &PhysCalResult, dir: &Path) {
     assert_eq!(first.support.sample_count, 256);
     assert_eq!(first.support.status, SupportStatus::Pass);
     let support = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
-    let row: Vec<f64> = support
+    let mut row: Vec<f64> = support
         .lines()
         .last()
         .unwrap()
@@ -362,6 +362,9 @@ fn check_energy_and_support(result: &PhysCalResult, dir: &Path) {
         .map(|v| v.parse().unwrap())
         .collect();
     assert_eq!(first.support.block_count, row[1] as usize);
+    if let Some(weights) = weights {
+        row[2..4].copy_from_slice(&weights);
+    }
     close(
         "second-moment support",
         &[
@@ -383,8 +386,8 @@ fn check_energy_and_support(result: &PhysCalResult, dir: &Path) {
     );
 }
 
-fn check_moments(result: &PhysCalResult, dir: &Path) {
-    check_energy_and_support(result, dir);
+fn check_moments(result: &PhysCalResult, dir: &Path, weights: Option<[f64; 2]>) {
+    check_energy_and_support(result, dir, weights);
     let first = result.lanczos.as_ref().unwrap();
     // As for the independent two-hop tests, allow for device contraction
     // and block summation before the normalized first-step combination.
@@ -409,7 +412,11 @@ fn check_moments(result: &PhysCalResult, dir: &Path) {
 }
 
 pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: bool) {
-    check_moments(&result, dir);
+    check_moments(&result, dir, None);
+    check_outputs(result, dir, base_dir, guided);
+}
+
+fn check_outputs(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: bool) {
     let first = result.lanczos.unwrap();
     if guided {
         guide::check_diagnostic(
@@ -493,11 +500,31 @@ fn lanczos_complex_projected_replays_c_anchors() {
         assert!(state.model.complex && !state.model.fsz);
         assert_eq!(state.model.nq, 4);
         fsz_reject::replay(backend, &state, &m, &complex_samples(&dir));
-        check_energy_and_support(&m.result(backend, &state)?, &dir);
+        check_energy_and_support(&m.result(backend, &state)?, &dir, None);
         Ok(())
     })
     .unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+fn edited_complex_input(tag: &str, edits: &[(&str, &str, &str)]) -> PathBuf {
+    let root = fixture().with_file_name("complex");
+    let source = root.join("namelist.def");
+    let input = edited_from(&source, tag, edits);
+    // The fixture shares operator tables with other C cases. Keep their
+    // paths valid from the temporary directory.
+    let mut namelist = String::new();
+    for line in fs::read_to_string(&source).unwrap().lines() {
+        let (key, file) = line.split_once(' ').unwrap();
+        let path = if key == "ModPara" {
+            input.with_file_name(file)
+        } else {
+            root.join(file)
+        };
+        namelist.push_str(&format!("{key} {}\n", path.display()));
+    }
+    fs::write(&input, namelist).unwrap();
+    input
 }
 
 #[test]
@@ -507,24 +534,10 @@ fn lanczos_complex_normal_replays_c_samples() {
     let dir = root.join("expected");
     let ele = complex_samples(&dir);
     let source = root.join("namelist.def");
-    let mode_one = edited_from(
-        &source,
+    let mode_one = edited_complex_input(
         "ls-complex-one",
         &[("modpara.def", "NLanczosMode 2", "NLanczosMode 1")],
     );
-    // The fixture shares operator tables with other C cases. Keep their
-    // paths valid from the temporary directory for mode 1.
-    let mut namelist = String::new();
-    for line in fs::read_to_string(&source).unwrap().lines() {
-        let (key, file) = line.split_once(' ').unwrap();
-        let path = if key == "ModPara" {
-            mode_one.with_file_name(file)
-        } else {
-            root.join(file)
-        };
-        namelist.push_str(&format!("{key} {}\n", path.display()));
-    }
-    fs::write(&mode_one, namelist).unwrap();
     with_runtime(0, |backend| {
         // Both modes share the same first-step moments. Eight walkers
         // place each of the 16 support blocks across two windows.
@@ -558,7 +571,7 @@ fn lanczos_complex_normal_replays_c_samples() {
                 check_result(result, &dir, &dir, false);
             } else {
                 assert!(first.corrected.is_none());
-                check_moments(&result, &dir);
+                check_moments(&result, &dir, None);
                 check_greens(
                     &dir,
                     "",
@@ -688,4 +701,81 @@ fn lanczos_complex_rbm_corrected_matches_dressed_endpoints() {
     })
     .unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for weighted C first-step and Q G Q replay"]
+fn lanczos_reweight_normal_matches_c_blocks_and_corrected_greens() {
+    with_runtime(0, |backend| {
+        for complex in [false, true] {
+            let (path, dir) = if complex {
+                (
+                    edited_complex_input("complex-weighted", &[]),
+                    fixture().with_file_name("complex").join("expected"),
+                )
+            } else {
+                (input_path("real-weighted"), fixture().join("expected"))
+            };
+            let mp = path.with_file_name("modpara.def");
+            fs::write(&mp, fs::read_to_string(&mp).unwrap() + "\nreweight 1\n").unwrap();
+            let (state, m) = prepare(backend, &path, "zqp_opt.dat", 64, 5)?;
+            let sampler = &state.resident.sampler;
+            let n = sampler.geom.n;
+            let mut ele: Vec<i32> = fs::read_to_string(dir.join("state.txt"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("ele_idx ")
+                .unwrap()
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            assert_eq!(ele.len(), 256 * n);
+            // Within C's first 16-sample block replace A,B,B by A,A,B and
+            // use weights 1,1,4 instead of 2,2,2. Every block and normalized
+            // observable still equals the C fixture. The total is twice the
+            // count so an accidental count divisor cannot pass.
+            assert_ne!(ele[4 * n..5 * n], ele[5 * n..6 * n]);
+            assert_eq!(ele[5 * n..6 * n], ele[6 * n..7 * n]);
+            ele.copy_within(4 * n..5 * n, 5 * n);
+            // Prefix a window of skipped samples. A finite +1000 log
+            // shift makes exp(-2000) vanish before any operator is read.
+            let windows = std::iter::once(&ele[..64 * n]).chain(ele.chunks_exact(64 * n));
+            for (window, batch) in windows.enumerate() {
+                upload_saved_samples(backend, &state, batch);
+                with_raw_exec(backend, "weighted.saved", |exec| {
+                    let mut logs = download::<f64>(exec, &sampler.logip, 64)?;
+                    for (i, log) in logs.iter_mut().enumerate() {
+                        if window == 0 {
+                            *log += 1000.;
+                            continue;
+                        }
+                        let weight: f64 = match (window - 1) * 64 + i {
+                            4 | 5 => 1.,
+                            6 => 4.,
+                            _ => 2.,
+                        };
+                        *log -= 0.5 * weight.ln();
+                    }
+                    // SAFETY: one sampled log amplitude per walker.
+                    unsafe { exec.upload(exec.ptr(&sampler.logip)?, &logs) }
+                })
+                .unwrap();
+                let before = raw_exec_counters();
+                with_raw_exec(backend, "weighted.observe", |exec| {
+                    m.observe(exec, &state, window)
+                })
+                .unwrap();
+                resident_only(raw_exec_counters() - before);
+            }
+            let result = m.result(backend, &state)?;
+            // Sum of squares is 253*4 + 1 + 1 + 16.
+            check_moments(&result, &dir, Some([512., 512. * 512. / 1030.]));
+            check_outputs(result, &dir, &dir, false);
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
 }

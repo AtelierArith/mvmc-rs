@@ -174,8 +174,8 @@ pub struct ModParaParameters {
     /// C 1.4.0 `RescaleSmat != 0`: rescale the Slater block of the SR-CG
     /// operands before the solve (`Rescale4SRCG`); requires `NSRCG == 1`.
     pub rescale_smat: bool,
-    /// C 1.4.0 `reweight` (raw `(int)` value). Only 1 enables reweighting in
-    /// C. Rust implements this estimator for normal-orbital BackFlow.
+    /// C 1.5.0 raw integer control. Only 1 enables sample reweighting.
+    /// Some estimators require exactly zero.
     pub reweight: i64,
     /// Lines C 1.4.0 `ReadDefFileNInt` prints on rank 0 stdout for the SR-CG
     /// switches (readdef.c:936-956), in C order.

@@ -73,7 +73,7 @@ Differences that a user can observe:
 | 23 | SR-CG failure (1.4.0) | breakdown or limit returns `-(iter+1)`; `NSRCGAbortOnFail 1` (default) calls `MPI_Abort`; `NSRCGFallback` retries the other variant | same messages and `zvo_SRinfo.dat` status; abort is an error before the row is written; the resident GPU ports the abort/continue policy but not the fallback |
 | 24 | SR-CG with no active parameter ($n_S=0$) | 1.4.0 reports `-(0+1)`, aborts by default and reads `r[0]` out of bounds | the step is an exact no-op (#682) |
 | 25 | SR-CG with a negative `DSROptStepDt` | 1.4.0 aborts | rejected before any output |
-| 26 | `reweight 1` | 1.4.0 reweights samples by $\lvert\psi\rvert^2/\lvert\mathrm{Pf}\rvert^2$ | CPU BackFlow supports reweighting. Other values leave $w=1$ |
+| 26 | `reweight 1` | C 1.5.0 uses the ratio of recomputed to sampled probabilities | CPU and CUDA support ordinary Opt and PhysCal. See [input restrictions](07-input-files.md) for Lanczos and BackFlow. |
 | 27 | Jastrow reader | 1.4.0 requires every directed pair once and the same class for $(i,j)$ and $(j,i)$, then symmetrises | same checks; the stored table is symmetric |
 | 28 | `zvo_CalcTimer.dat` (PhysCal) | 1.4.0 adds `addPhysTwist [54]` | same line (always 0; twist operators are not ported) |
 

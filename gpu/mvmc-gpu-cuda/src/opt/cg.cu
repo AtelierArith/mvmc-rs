@@ -66,42 +66,67 @@ __device__ double cg_block_dot(const double* a, const double* b, const int* acti
   return cg_block_sum(s, scratch);
 }
 
-// SROptO/OOdiag/HO of the real path: one thread per parameter accumulates the
-// samples sequentially, then divides by Wc (C weightAverageSROpt, w=1). Thread
+// SROptO/OOdiag/HO: one thread per parameter accumulates the
+// samples sequentially, then divides by Wc (C weightAverageSROpt). Thread
 // np computes <H>. mean has np+1 entries ([np] = <H>), as in opt_means.
-extern "C" __global__ void cg_moments(double* mean, double* variance, double* ho,
-    double* oodiag, const double* O, const double* energy, int np, int batch, int lanes) {
+template <bool Weighted>
+__device__ void cg_accumulate_moments(double* mean, double* variance, double* ho,
+    double* oodiag, const double* O, const double* energy, int np, int batch, int lanes,
+    const double* weights, const double* total) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
   if (p > np) return;
-  const double wc = (double)batch;
+  const double wc = Weighted ? *total : (double)batch;
+  // Weighted runs follow C WeightAverageSROpt's shared reciprocal.
+  const double inv = 1.0 / wc;
   if (p == np) {
     double e = 0;
-    for (int w = 0; w < batch; ++w) e = __dadd_rn(e, energy[w]);
-    mean[np] = e / wc;
+    for (int w = 0; w < batch; ++w) {
+      if (Weighted && weights[w] == 0.0) continue;
+      e = __dadd_rn(e, Weighted ? __dmul_rn(weights[w], energy[w]) : energy[w]);
+    }
+    mean[np] = Weighted ? e * inv : e / wc;
     return;
   }
   double o = 0, oo = 0, eo = 0;
   for (int w = 0; w < batch; ++w) {
+    // C 1.5 vmccal.c calculateOO_Store[_real] uses sqrt(w) * stored
+    // for the mean, |stored|^2 for the diagonal and (w * E) * O for HO.
+    const double weight = Weighted ? weights[w] : 1.0;
+    if (weight == 0.0) continue;
+    const double root = sqrt(weight);
     const double x = O[(size_t)w * np + p];
-    o = __dadd_rn(o, x);
-    double norm = __dmul_rn(x, x);
-    double product = __dmul_rn(energy[w], x);
+    const double sx = __dmul_rn(root, x);
+    o = __dadd_rn(o, __dmul_rn(root, sx));
+    double norm = __dmul_rn(sx, sx);
+    double product = __dmul_rn(__dmul_rn(weight, energy[w]), x);
     if (lanes == 2) {
       // C vmccal.c stores |O|^2 and Re(e O). opt_energy_c stores
       // -Im(e) in the second half, so the imaginary term is added.
       const double y = O[(size_t)(batch + w) * np + p];
-      norm = __dadd_rn(norm, __dmul_rn(y, y));
-      product = __dadd_rn(product, __dmul_rn(energy[batch + w], y));
+      const double sy = __dmul_rn(root, y);
+      norm = __dadd_rn(norm, __dmul_rn(sy, sy));
+      product = __dadd_rn(product, __dmul_rn(__dmul_rn(weight, energy[batch + w]), y));
     }
     oo = __dadd_rn(oo, norm);
     eo = __dadd_rn(eo, product);
   }
-  const double m = o / wc;
+  const double m = Weighted ? o * inv : o / wc;
   mean[p] = m;
-  oodiag[p] = oo / wc;
-  ho[p] = eo / wc;
+  const double diagonal = Weighted ? oo * inv : oo / wc;
+  oodiag[p] = diagonal;
+  ho[p] = Weighted ? eo * inv : eo / wc;
   // stcopt_cg_impl.c:129 S[pi][pi] = OOdiag[pi] - O[pi]*O[pi].
-  variance[p] = __dsub_rn(oo / wc, __dmul_rn(m, m));
+  variance[p] = __dsub_rn(diagonal, __dmul_rn(m, m));
+}
+
+// Keep the unit-weight inner loop free of sample mask and sqrt operations.
+extern "C" __global__ void cg_moments(double* mean, double* variance, double* ho,
+    double* oodiag, const double* O, const double* energy, int np, int batch, int lanes,
+    const double* weights, const double* total) {
+  if (weights)
+    cg_accumulate_moments<true>(mean,variance,ho,oodiag,O,energy,np,batch,lanes,weights,total);
+  else
+    cg_accumulate_moments<false>(mean,variance,ho,oodiag,O,energy,np,batch,lanes,weights,total);
 }
 
 // C get_absmax (stcopt_cg.c:35-46) over p[start..end): 0 for an empty range;
@@ -207,7 +232,8 @@ __device__ void cg_begin(double* x, double* vec, const int* active, double* st, 
 // then cg_begin for the selected variant (`diag`: useDiagScale).
 extern "C" __global__ void cg_prepare(double* x, double* vec, int* active, double* st, int* ist,
     double* trace, double* history, const double* mean, const double* variance,
-    const double* ho, const int* flags, int np, int batch, int step, double red_cut,
+    const double* ho, const int* flags, int np, int batch, const double* weight_sum,
+    int step, double red_cut,
     double step_dt, double tolerance, int max_iter, const int* error, int diag) {
   __shared__ double scratch[32];
   __shared__ int count[32];
@@ -249,7 +275,7 @@ extern "C" __global__ void cg_prepare(double* x, double* vec, int* active, doubl
   if (!threadIdx.x) {
     // stcopt_cg_impl.c:368, 492, evaluated left to right.
     st[1] = tolerance * tolerance * (double)nsmat * (double)nsmat;
-    st[4] = 1.0 / (double)batch;
+    st[4] = 1.0 / (weight_sum ? *weight_sum : (double)batch);
     ist[2] = max_iter > 0 ? max_iter : nsmat;
     ist[3] = nsmat;
     ist[5] = 0;

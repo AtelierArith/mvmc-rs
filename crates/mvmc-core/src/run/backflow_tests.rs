@@ -65,7 +65,8 @@ fn weight_shift_scales_raw_energy_and_preserves_normalized_green() {
     // The 16-term reduction is well conditioned on this four-site input.
     assert!((state.energy.wc.re - 8.0).abs() < 1e-13);
     assert!((state.energy.etot - 8.0 * original).norm() < 1e-12);
-    // accumulate_observables already divided each Green sum by the total weight.
+    // Weighted bins are normalized after the global reduction.
+    normalize_physcal_green(&mut state, false, true);
     let measured = state.phys_quantities.unwrap();
     for (before, after) in [
         (green.phys_cis_ajs, measured.phys_cis_ajs),

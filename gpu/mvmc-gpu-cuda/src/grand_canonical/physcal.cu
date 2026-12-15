@@ -34,7 +34,8 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     rcx* scratch, int orbitals, int nterms, int nproj, int spin_offset,
     const rcx* weights, int planes, int empty_zero, int spin, int triplet, const int* ops, const rcx* coefficients,
     int nh, int nop, int nlocal, double* sums, int* error,
-    const int* index, const double* scale, double* D, double* E, int dim, int samples, int first) {
+    const int* index, const double* scale, double* D, double* E, int dim, int samples, int first,
+    const double* endpoints, const int* decisions, double* sample_weights) {
   const size_t w = blockIdx.x;
   const bool lead = threadIdx.x == 0;
   const size_t stride = 1 + 2 * (size_t)orbitals;
@@ -44,25 +45,49 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
   int* sorted = candidate + w * stride + 1;
   int* y = sorted + orbitals;
   rcx* A = scratch + w * orbitals * (orbitals + 2);
-  double* out = sums + w * (7 + 2 * (size_t)(nop - nh));
+  const size_t fields = 7 + 2 * (size_t)(nop - nh) + (endpoints != nullptr);
+  double* out = sums + w * fields;
   // A separate per-walker tail holds unaveraged one-body values. Only
   // the lead thread reads and writes its row, in operator order.
-  rcx* local = reinterpret_cast<rcx*>(sums + gridDim.x * (7 + 2 * (size_t)(nop - nh))) + w * nlocal;
+  rcx* local = reinterpret_cast<rcx*>(sums + gridDim.x * fields) + w * nlocal;
+  __shared__ int reorder;
+  int up = 0;
   if (lead) {
-    int up = 0, k = 0;
+    reorder = 0;
+    int k = 0;
     for (int i = 0; i < orbitals; ++i) if (occ[i]) {
+      if (endpoints && row[1+k] != i) reorder = 1;
       sorted[k++] = i;
       up += i < orbitals / 2;
     }
-    const double sz = up - 0.5 * n;
-    out[3] += sz;
-    out[4] += sz * sz;
-    out[5] += n;
-    out[6] += (double)n * n;
   }
   __syncthreads();
   const rcx ip = gc_ip(sorted, occ, n, slater, orbitals, A, weights, planes, empty_zero, spin, triplet);
   if (lead && (!rc_finite(ip) || rc_zero(ip))) atomicOr(error, 1);
+  // saveEleConfigGC uses the last committed amplitude in sampler label
+  // order. vmccal_gc.c rebuilds in that same order for the weight, even
+  // though operator ratios here use sorted labels. Rejection keeps the old log.
+  double weight = 1.;
+  if (endpoints) {
+    const rcx measured = reorder ? gc_ip(row + 1, occ, n, slater, orbitals, A,
+        weights, planes, empty_zero, spin, triplet) : ip;
+    const double x = gc_ratio(nullptr, occ, terms, parameters, difference + w*nproj,
+                              orbitals, nterms, nproj, spin_offset);
+    if (lead) {
+      const double saved = endpoints[5 * w + (decisions[w] == 1 ? 2 : 0)];
+      weight = exp(2. * (log(rc_abs(measured)) + x) - 2. * (x + saved));
+      if (!rc_finite(measured) || rc_zero(measured) || !isfinite(weight)) atomicOr(error, 1);
+      out[fields - 1] += weight;
+      if (sample_weights) sample_weights[first + w] = weight;
+    }
+  }
+  if (lead) {
+    const double sz = up - 0.5 * n;
+    out[3] += weight * sz;
+    out[4] += weight * sz * sz;
+    out[5] += weight * n;
+    out[6] += weight * n * n;
+  }
   if (D) gc_derivatives(sorted, occ, n, slater, terms, nterms, nproj, spin_offset,
       orbitals, A, ip, weights, planes, index, scale, D, dim, samples, first + w, error);
   __shared__ int sign, changed, count;
@@ -113,27 +138,38 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
       else {
         const size_t j = 7 + 2 * (size_t)(k - nh);
         if (k - nh < nlocal) local[k - nh] = value;
-        out[j] += value.re;
-        out[j + 1] += value.im;
+        out[j] += weight * value.re;
+        out[j + 1] += weight * value.im;
       }
     }
   }
   if (lead) {
-    out[0] += energy.re;
+    if (!rc_finite(energy)) atomicOr(error, 1);
+    out[0] += weight * energy.re;
     // C calculateOO_Store accumulates e O, so Re(e O) uses -Im(e)
     // against the imaginary derivative rows, just as in opt/complex.cu.
     if (E) { E[first + w] = energy.re; E[samples + first + w] = -energy.im; }
-    out[1] += energy.im;
-    out[2] += energy.re * energy.re + energy.im * energy.im;
+    out[1] += weight * energy.im;
+    out[2] += weight * energy.re * energy.re + weight * energy.im * energy.im;
   }
 }
 
 extern "C" __global__ void gc_means(const double* sums, const int* error,
-    double* result, int fields, int walkers, double count) {
+    double* result, int fields, int walkers, double count, int weighted, double* total) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (unsigned)fields) return;
   double sum = 0.;
-  for (int w = 0; w < walkers; ++w) sum += sums[(size_t)w * fields + i];
-  result[i] = sum / count;
+  if (weighted) count = 0.;
+  for (int w = 0; w < walkers; ++w) {
+    const double* row = sums + (size_t)w * fields;
+    sum += row[i];
+    if (weighted) count += row[fields-1];
+  }
+  if (weighted && i == fields-1) {
+    result[i] = count;
+    if (total) *total = count;
+  } else {
+    result[i] = count > 0. ? sum / count : 0.;
+  }
   if (i == 0) result[fields] = *error;
 }

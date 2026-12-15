@@ -29,6 +29,11 @@ restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 
+[Sample reweighting](gpu-resident-physcal.md#sample-reweighting-1110) scales
+rows before the existing tenferro direct SR contractions on CPU and CUDA.
+GC reuses the CUDA scaling kernel. CG keeps its device stop flag and uses
+the same weighted covariance action without materializing a Gram matrix.
+
 The [complex SR-CG comparison](gpu-resident-opt.md#complex-sr-cg-1109) covers
 stacked derivative rows for normal and general orbitals.
 

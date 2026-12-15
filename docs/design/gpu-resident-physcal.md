@@ -31,9 +31,40 @@ so explicit overlays take precedence as in C PhysCal. This input rule is retaine
 even though Julia GPU currently loads those files in the opposite order.
 
 
-## BackFlow reweighting
+## Sample reweighting (#1110)
 
-For eligible normal-orbital BackFlow inputs with `reweight=1`, resident Opt and PhysCal refactor the sampled configurations in CUDA scratch. The estimator uses the log overlap from sampling as the denominator and the fresh overlap for measurement. The refactor leaves the sampling Pfaffians, inverse tables, and XORWOW state available for the next interval. Direct SR combines the weighted derivative and energy rows on the captured stream. PhysCal normalizes the full output by its total sample weight and normalizes each optional window by that window’s weight. This uses the C 1.5.0 estimator within the resident GPU sampler contract.
+With `reweight=1`, resident Opt and PhysCal support normal orbitals
+(including BackFlow) and general orbitals without BackFlow. For each
+sample C 1.5.0 stores twice the sum of the log overlap magnitude and
+projection log, plus twice the real RBM log weight when present. The
+estimator subtracts this saved value from the corresponding log probability
+computed with fresh factors and exponentiates the difference.
+
+The device reuses the sampler's factorization scratch. For PhysCal paths
+that already refresh the chain, save the old log overlap before committing
+the rebuild. This preserves the reset of the acceptance counter. Other
+paths leave the live factors untouched. A failed measurement or a nonfinite
+weight or energy contributes zero. Direct SR and CG scale both derivative
+stacks by the square root of the weight and normalize by the weight sum
+across all windows. An empty window contributes zero to the bin. A whole
+bin without positive weight fails. Ordinary GC has its own [error and
+measurement contract](gpu-grand-canonical.md).
+
+The first Lanczos step on normal orbitals uses weighted support blocks
+and mode 2 corrected Green functions. A guide, stabilized estimators, the
+second step and FSZ Lanczos have separate restrictions. The mode 2 replay
+redistributes the multiplicities of repeated C configurations across
+nonuniform weights, retaining the reference moments and Green functions.
+
+On RTX 3060, `resident_reweight_preserves_acceptance_and_rng` ran 12
+walkers for 20 windows with interval 16 and seed 79. Each loop recorded
+zero uploads and downloads and one synchronization. The first weighted
+runs took 82.9 and 184.3 ms for real and complex L16 normal orbitals, and
+81.5 and 85.1 ms for real and complex FSZ. The test checks the final
+configurations, acceptance counts, rebuild counters and next 16 XORWOW
+words against the unweighted run. The fixed-sample test supplies an empty
+window, then weights 0, 0.25, 2 and 1.5, and checks energy moments and
+SR products against independent CPU evaluations.
 
 ## Windows and second moments (#729)
 

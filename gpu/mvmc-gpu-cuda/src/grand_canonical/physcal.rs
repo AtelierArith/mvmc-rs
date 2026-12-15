@@ -123,7 +123,6 @@ impl Plan {
         if !p.grand_canonical
             || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.lanczos_mode != 0
-            || p.reweight != 0
             || (p.vmc_calc_mode == 0 && p.n_data_qty_smp != 1)
             || p.nsplit_size != 1
             || p.nex_update_path != 0
@@ -134,7 +133,7 @@ impl Plan {
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC requires translation planes, positive sampling counts, nonnegative seed and no Lanczos, reweighting or split".into());
+            return Err("CUDA GC requires translation planes, positive sampling counts, nonnegative seed and no Lanczos or split".into());
         }
         for (name, _) in &data.namelist {
             if !matches!(
@@ -332,7 +331,9 @@ impl Plan {
                 coefficients.extend(weights.iter().copied().map(Complex64::from));
             }
         }
-        if ops.len() > (i32::MAX as usize - 7) / 2 || coefficients.iter().any(|z| !z.is_finite()) {
+        if ops.len() > (i32::MAX as usize - 7 - usize::from(p.reweight == 1)) / 2
+            || coefficients.iter().any(|z| !z.is_finite())
+        {
             return Err("invalid GC operator table".into());
         }
         let nop = ops.len();
@@ -363,10 +364,19 @@ impl Plan {
         data: &ExpertModeData,
         slater: &SlaterElmFlat<Complex64>,
         replay: Option<&mut Sfmt19937Rng>,
-        on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
+        mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
     ) -> Result<Vec<f64>> {
         let mut chain = self.chain(exec, data, replay)?;
-        self.run_inner(exec, data, slater, &mut chain, false, None, on_save)
+        self.run_inner(
+            exec,
+            data,
+            slater,
+            &mut chain,
+            false,
+            None,
+            |exec, state, cursors, _| on_save(exec, state, cursors),
+        )
+        .map(|(v, _)| v)
     }
 
     pub(super) fn chain(
@@ -469,8 +479,13 @@ impl Plan {
         chain: &mut Chain,
         resume: bool,
         sr: Option<&super::sr::Dense>,
-        mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
-    ) -> Result<Vec<f64>> {
+        mut on_save: impl FnMut(
+            &RawExec<'_, '_>,
+            &GeneralGcWalkers,
+            &DeviceBuffer,
+            &GeneralGcEndpoints,
+        ) -> Result<()>,
+    ) -> Result<(Vec<f64>, f64)> {
         let count = self.walkers;
         let Chain {
             state,
@@ -513,7 +528,8 @@ impl Plan {
         }
         let m = model.as_mut().unwrap();
         let (spin, triplet) = (m.spin, m.triplet);
-        let fields = 7 + 2 * (self.nop - self.nh);
+        let weighted = data.modpara.reweight == 1;
+        let fields = 7 + 2 * (self.nop - self.nh) + usize::from(weighted);
         let local = if data.green_two_ex_indices.is_empty() {
             0
         } else {
@@ -634,6 +650,9 @@ impl Plan {
             if sweep < warm {
                 continue;
             }
+            // Save the committed row and both endpoint logs before proposal
+            // scratch is reused by gc_measure. The production hook is empty.
+            on_save(exec, state, cursors, m)?;
             let sr_args = if let Some(sr) = sr {
                 sr.args(exec, (sweep - warm) * count)?
             } else {
@@ -686,11 +705,20 @@ impl Plan {
                         sr_args[4],
                         sr_args[5],
                         sr_args[6],
+                        if weighted {
+                            ptr(m.values())?
+                        } else {
+                            Arg::P(0)
+                        },
+                        ptr(state.decisions())?,
+                        if let Some(d) = sr {
+                            d.weight_args(exec)?[0]
+                        } else {
+                            Arg::P(0)
+                        },
                     ],
                 )?;
             }
-            // Saved-sweep consumers observe the committed rows after gc_measure.
-            on_save(exec, state, cursors)?;
         }
         let mut values = vec![0.; fields + 1];
         // SAFETY: each field reads one column of sums. The result has one
@@ -708,8 +736,17 @@ impl Plan {
                     Arg::I(fields as i32),
                     walkers,
                     Arg::D(data.modpara.nvmc_sample as f64),
+                    Arg::I(i32::from(weighted)),
+                    if let Some(d) = sr {
+                        d.weight_args(exec)?[1]
+                    } else {
+                        Arg::P(0)
+                    },
                 ],
             )?;
+            if let Some(d) = sr {
+                d.means(exec, &error)?;
+            }
             exec.download(&mut values, exec.ptr(&result)?)?;
         }
         let status = values.pop().unwrap() as i32;
@@ -730,7 +767,15 @@ impl Plan {
         if status != 0 || values.iter().any(|x: &f64| !x.is_finite()) {
             return Err(invalid("invalid GC endpoint or measurement"));
         }
-        Ok(values)
+        let wc = if weighted {
+            values.pop().unwrap()
+        } else {
+            data.modpara.nvmc_sample as f64
+        };
+        if wc <= 0. {
+            return Err(invalid("GC measurement has zero total weight"));
+        }
+        Ok((values, wc))
     }
 }
 
@@ -787,7 +832,7 @@ fn execute_physcal(
     let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
     let mut chain = None;
     for bin in 0..data.modpara.n_data_qty_smp as usize {
-        let v = with_kernel_exec(backend, "gc.physcal", |exec| {
+        let (v, wc) = with_kernel_exec(backend, "gc.physcal", |exec| {
             if chain.is_none() {
                 let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
                 chain = Some(plan.chain(exec, &data, replay)?);
@@ -799,11 +844,11 @@ fn execute_physcal(
                 chain.as_mut().unwrap(),
                 bin != 0,
                 None,
-                |_, _, _| Ok(()),
+                |_, _, _, _| Ok(()),
             )
         })
         .map_err(|e| format!("GC bin {bin}: {e}"))?;
-        state.energy.wc = (data.modpara.nvmc_sample as f64).into();
+        state.energy.wc = wc.into();
         state.energy.etot = Complex64::new(v[0], v[1]);
         state.energy.etot2 = v[2].into();
         state.energy.sztot = v[3].into();
@@ -916,7 +961,7 @@ fn gc_restore_mixed_rows_follow_c_tape() {
                     &mut chain,
                     true,
                     None,
-                    |exec, walkers, cursors| {
+                    |exec, walkers, cursors, _| {
                         out.push((
                             download::<i32>(exec, walkers.current())?,
                             download::<i32>(exec, cursors)?,
@@ -1011,7 +1056,7 @@ fn gc_restore_triplet_uses_nearest_permitted_sector() {
             &mut chain,
             true,
             None,
-            |exec, walkers, _| {
+            |exec, walkers, _, _| {
                 let row = download::<i32>(exec, walkers.current())?;
                 let n = row[0] as usize;
                 let labels: Vec<_> = rows
@@ -1046,4 +1091,136 @@ fn gc_twist_requires_coordinates_and_ordinary_physcal() {
     data.modpara.lanczos_mode = 0;
     data.lattice = None;
     assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA, GC committed endpoints and nonunit weights"]
+fn gc_reweight_preserves_rng_and_weights_all_observables() {
+    use super::tests::download;
+    use tenferro_gpu::cuda::cuda_devices;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for fixture in ["gc_811/general", "gc_811/s1", "gc_954"] {
+        let root = fixtures.join(fixture);
+        let initial = if fixture == "gc_954" {
+            fixtures.join("gc_811/general")
+        } else {
+            root.clone()
+        }
+        .join("initial.def");
+        let mut run = |samples, reweight, shift: f64| {
+            let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+                root.join("namelist.def"),
+                false,
+            )
+            .unwrap();
+            data.modpara.reweight = reweight;
+            data.modpara.nvmc_sample = samples;
+            let plan = Plan::new(&data, GcSampling::CReplay).unwrap();
+            let (state, mut rng) = plan.initialize(&mut data, &initial).unwrap();
+            with_kernel_exec(&mut backend, "gc.reweight", |exec| {
+                let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
+                let mut trace = Vec::new();
+                let (means, wc) = plan.run_inner(
+                    exec,
+                    &data,
+                    &state.slater_matrix.slater_elm,
+                    &mut chain,
+                    false,
+                    None,
+                    |exec, walkers, cursors, m| {
+                        let decision = download::<i32>(exec, walkers.decisions())?[0];
+                        trace.push((
+                            download::<i32>(exec, walkers.current())?,
+                            decision,
+                            download::<i32>(exec, cursors)?[0],
+                        ));
+                        if trace.len() <= 32 && shift != 0. {
+                            // Change only the committed endpoint after the decision.
+                            let mut logs = download::<f64>(exec, m.values())?;
+                            logs[2 * decision as usize] -= shift;
+                            // SAFETY: write back the exact endpoint allocation.
+                            unsafe { exec.upload(exec.ptr(m.values())?, &logs)? };
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok((means, wc, trace))
+            })
+        };
+        let (all, _, original) = run(64, 0, 0.).unwrap();
+        let (prefix, _, _) = run(32, 0, 0.).unwrap();
+        let (actual, wc, trace) = run(64, 1, std::f64::consts::LN_2).unwrap();
+        assert_eq!(trace, original, "{fixture}");
+        assert!(trace.iter().any(|r| r.1 == 0) && trace.iter().any(|r| r.1 == 1));
+        // First 32 weights become four, last 32 stay one. Allow for
+        // roundoff in the shifted log amplitudes and 64-term reduction.
+        assert!((wc - 160.).abs() < 2e-11, "{fixture} Wc={wc}");
+        for (i, (&full, first)) in all.iter().zip(prefix).enumerate() {
+            let expected = (2. * full + 3. * first) / 5.;
+            assert!(
+                (actual[i] - expected).abs() < 1e-12 * (1. + expected.abs()),
+                "{fixture} row {i}: {} vs {expected}",
+                actual[i]
+            );
+        }
+        assert!(run(64, 1, 1000.)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid GC"));
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA, resident GC reweighting across eight XORWOW chains"]
+fn gc_reweight_keeps_xorwow_measurements_resident() {
+    use tenferro_ext::raw_exec::raw_exec_counters;
+    use tenferro_gpu::cuda::cuda_devices;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_952");
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut run = |reweight| {
+        let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            root.join("namelist.def"),
+            false,
+        )
+        .unwrap();
+        data.modpara.reweight = reweight;
+        let plan = Plan::new(&data, GcSampling::Xorwow { walkers: 8 }).unwrap();
+        let (state, _) = plan
+            .initialize(&mut data, &root.join("initial.def"))
+            .unwrap();
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        let (v, wc) = with_kernel_exec(&mut backend, "gc.multi.reweight", |exec| {
+            let mut chain = plan.chain(exec, &data, None)?;
+            plan.run_inner(
+                exec,
+                &data,
+                &state.slater_matrix.slater_elm,
+                &mut chain,
+                false,
+                None,
+                |_, _, _, _| Ok(()),
+            )
+        })
+        .unwrap();
+        let counters = raw_exec_counters() - before;
+        eprintln!(
+            "GC reweight={reweight} 8 walkers {:?} {counters:?}",
+            start.elapsed()
+        );
+        assert_eq!(counters.download_calls, 1);
+        assert_eq!(counters.download_bytes, 576 + reweight as u64 * 8);
+        assert!((wc - data.modpara.nvmc_sample as f64).abs() < 1e-12);
+        (v, counters)
+    };
+    let (unweighted, before) = run(0);
+    let (weighted, after) = run(1);
+    assert_eq!(before.upload_calls, after.upload_calls);
+    assert_eq!(before.upload_bytes, after.upload_bytes);
+    assert_eq!(before.synchronizations, after.synchronizations);
+    // The saved and measured labels coincide on these full rebuilds.
+    for (a, b) in unweighted.iter().zip(weighted) {
+        assert!((a - b).abs() < 1e-13 * (1. + a.abs()));
+    }
 }

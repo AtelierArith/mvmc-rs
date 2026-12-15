@@ -312,6 +312,8 @@ fn normalize_physcal_green(state: &mut VmcOptimizationState, use_fsz: bool, all_
 #[cfg(test)]
 mod backflow_tests;
 #[cfg(test)]
+mod reweight_tests;
+#[cfg(test)]
 mod support_audit_tests;
 
 #[cfg(test)]
@@ -1015,8 +1017,11 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             }
             reduce_accumulators(state, reducer, all_complex);
             weight_average_we(state);
-            if data.modpara.lanczos_guide_eps > 0.0 || checked_lanczos {
-                // Guide weights and Lanczos rejections can leave ranks with unequal
+            if data.modpara.lanczos_guide_eps > 0.0
+                || checked_lanczos
+                || (data.modpara.reweight == 1 && !data.modpara.grand_canonical)
+            {
+                // Reweighting, guides and Lanczos rejections can leave ranks with unequal
                 // weights. C average.c divides the reduced sums by global Wc.
                 normalize_physcal_green(state, use_fsz, all_complex);
             } else if !data.modpara.grand_canonical {
@@ -2736,7 +2741,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 if repair.logging() {
                     let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
                     let log_abs_ip = mvmc_expert_parsers::utils::c_math::log(ip.norm());
-                    let stored = if data.backflow.is_some() {
+                    let stored = if data.backflow.is_some() || data.modpara.reweight == 1 {
                         state.electron_config.sampled_log_weight[sample]
                     } else {
                         repair.stored_log_weight(sample)
@@ -2748,6 +2753,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 if !fsz_lanczos
                     && guide.is_none()
                     && data.backflow.is_none()
+                    && data.modpara.reweight != 1
                     && ip.norm() < 1.0e-100
                 {
                     // Rust's (Julia's) skip of a vanishing amplitude has no C branch; C goes on
@@ -2779,15 +2785,21 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         .unwrap_or(0.0)
                 } else if data.modpara.reweight == 1 {
                     let x = crate::sampling::projection::log_proj_val(&ele_proj_cnt, data);
-                    (2.0 * (ip.norm().ln() + x) - state.electron_config.sampled_log_weight[sample])
-                        .exp()
+                    let mut log_weight =
+                        2.0 * (mvmc_expert_parsers::utils::c_math::log(ip.norm()) + x);
+                    if !use_fsz && data.has_rbm_terms() {
+                        log_weight += state.electron_config.sampled_rbm_log_weight[sample];
+                    }
+                    mvmc_expert_parsers::utils::c_math::exp(
+                        log_weight - state.electron_config.sampled_log_weight[sample],
+                    )
                 } else {
                     1.0
                 };
                 timer.stop_diag(945, diag);
                 timer.stop_diag(940, diag);
                 if !w.is_finite() || (guide.is_some() && w == 0.0) {
-                    if data.backflow.is_some() {
+                    if guide.is_none() {
                         repair.measure_finish(
                             sample,
                             w,
@@ -3217,7 +3229,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         phys.lanczos_accounting = accounting;
     }
     observe_physcal_green(data, state, use_fsz);
-    if eps == 0.0 && !checked_lanczos {
+    if eps == 0.0 && !checked_lanczos && data.modpara.reweight != 1 {
         normalize_physcal_green(state, use_fsz, all_complex);
     }
     // C finalizes the stored OO only for NVMCCalMode==0 (`vmccal.c:318`).
@@ -3226,6 +3238,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         let options = crate::observables::StoreFinalization {
             sample_start: 0,
             diagonal_only: data.modpara.nsrcg != 0,
+            reweight: data.modpara.reweight == 1,
         };
         if all_complex {
             crate::observables::finalize_oo_store(

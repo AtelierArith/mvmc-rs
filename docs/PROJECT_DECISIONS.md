@@ -69,7 +69,7 @@ below).
   - The `zqp_SRinfo.dat` CG row uses the format `%5d %d`.
   - The Jastrow reader is stricter.
   - `rsbOld = rbOld + t*Nsite` on every two-electron update; the PhysCal timer
-    report has the `addPhysTwist` line; `reweight 1` is rejected (not ported).
+    report has the `addPhysTwist` line; #1110 subsequently added `reweight 1`.
   - Deviations: an SR-CG step with no active parameter stays a no-op (1.4.0
     aborts and reads `r[0]` out of bounds). The resident GPU CG ports plain and
     DiagScale CG, the fallback and `RescaleSmat` with the abort policy for real
@@ -155,7 +155,7 @@ moved Julia's C reference to mVMC 1.4.0.
   the C 1.4.0 rules:
   - it accepts `NSRCG≥2` and `useDiagScale`, and accepts `RescaleSmat` with
     `NSRCG=1`;
-  - it rejects `reweight=1`, and `NSRCG≠0` combined with `DSROptStepDt<0`;
+  - after #1110 it accepts ordinary reweighting and still rejects `NSRCG≠0` combined with `DSROptStepDt<0`;
   - Julia GPU Opt still requires `NSRCG=0` (`ext/cuda_runners.jl:27-28`).
 - **Historical identifiers:** fixtures, benchmark results and survey records
   that cite `7314015` keep that citation. Moving the pin does not regenerate or
@@ -589,3 +589,12 @@ Equality here checks for any variation in the actual estimator input.
 A tolerance would remove legitimate small fluctuations. Varying chains
 retain the existing biased autocovariances and Geyer initial positive
 sequence. This change affects diagnostics only.
+
+### Stored derivatives after skipped samples (#1110)
+
+Use the C 1.5.0 probability ratio for ordinary reweighting and keep
+skipped derivative columns zero throughout SR-CG. The C implementation
+can leave stale or uninitialized columns when measurement fails
+([serial reproducer and proposed fix](https://github.com/tmisawa/Julia-mVMC/issues/137)).
+The three-sample CLI regression checks the analytic covariance on the two
+retained samples. Stored direct SR and CG must use the same valid rows.
