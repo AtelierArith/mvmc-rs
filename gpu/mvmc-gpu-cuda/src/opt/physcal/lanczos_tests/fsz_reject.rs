@@ -47,6 +47,8 @@ pub(super) fn replay(backend: &mut CudaEngine, state: &State, m: &Measurement, e
             }
             state.resident.enqueue_rebuild(exec, &interval)?;
             state.counts(exec, &ops)?;
+            // A label upload bypasses the sampler's accepted-hop field updates.
+            state.rbm_theta(exec, &ops)?;
             m.observe(exec, state, window)?;
         }
         Ok(())

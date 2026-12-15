@@ -606,6 +606,17 @@ algorithms were removed in #695.
   Linux/glibc contract. glibc also selects different `exp`/`log`/`sin`/`cos` code paths (ifunc)
   on CPUs without FMA; the fixture records the generating CPU.
 
+## Complex RBM in first-step Lanczos (#1039)
+
+In C 1.5.0 `lslocgrn.c:712–736`, `calHCACA1` calculates the ratio with
+updated fields but passes the original `rbmCnt` to the moved Hamiltonian.
+The one-electron path at line 389 passes `rbmCntNew`. Exclude contributions
+that use the stale fields from C numerical comparisons. The four-site
+tests in `opt/physcal/lanczos_tests` use C sample labels only and rebuild
+the complete complex amplitude at each endpoint. They use the existing
+four-electron bounds for local powers and corrected Green functions.
+See [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132).
+
 ## BLAS provider and kernel matrix (#455)
 
 PR #444 reported 16 local failures (SR-CG and direct-SR prefix tests and the
