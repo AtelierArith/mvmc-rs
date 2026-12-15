@@ -189,7 +189,7 @@ pub struct PhysCalResult {
 
 /// Run resident PhysCal with normal or general orbitals. First-step
 /// Lanczos supports normal modes 1 and 2 and FSZ mode 1. The second step
-/// accepts real and complex normal orbitals with diagonal and hopping terms.
+/// accepts normal hopping models and single-sector pure-spin exchange.
 /// Input parsing, fresh initialization, sampling and final host results belong
 /// to this call. RNG and intermediate configurations/observables stay on CUDA.
 pub fn run_gpu_phys_cal_from_namelist(

@@ -249,16 +249,27 @@ impl Device {
         // Model validation bounds nt² by i32::MAX. Cubic ordinals use i64.
         let products = if second { nt * nt * nt } else { nt * columns };
         let tile = products.clamp(1, (1_048_576 / lanes / w).clamp(1, 65536));
-        // Four pairs need eight payload words after the seven-word header.
-        let long = second
-            || nt > data.transfer_terms.len()
-            || (corrected.is_some() && !data.green_two_terms.is_empty());
+        // Seven-word headers precede packed destination/source pairs.
+        // A product of three exchanges moves six spin orbitals.
+        let payload = if second {
+            if data.exchange_terms.is_empty() {
+                6
+            } else {
+                12
+            }
+        } else if nt > data.transfer_terms.len()
+            || (corrected.is_some() && !data.green_two_terms.is_empty())
+        {
+            8
+        } else {
+            0
+        };
         Ok(Self {
             canonical_bf: bf && !state.model.fsz && mvmc_core::lanczos::canonical_backflow(data),
             real_bf_fsz: bf
                 && state.model.fsz
                 && !mvmc_core::get_all_complex_flag(data).map_err(gpu_error)?,
-            ops: exec.alloc_bytes(if long { 15 } else { 7 } * 4 * tile)?,
+            ops: exec.alloc_bytes((7 + payload) * 4 * tile)?,
             corrected,
             values: exec.alloc_f64(w * tile * lanes)?,
             powers: exec.alloc_f64(w * (2 + usize::from(second)) * lanes)?,

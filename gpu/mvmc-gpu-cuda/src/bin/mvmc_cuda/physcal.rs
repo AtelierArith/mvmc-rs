@@ -23,7 +23,8 @@ optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when req
 Normal BackFlow writes GPU drift summaries to sampler_drift_gpu.dat by default for
 first-step Lanczos. Set MVMC_SAMPLER_DRIFT_LOG=0 or 1 to override.
 Real first-step NLanczosMode=1,2 (including spin and Kondo systems) exports HEAD_ls_{support,qqqq,out}_NNN.dat.
-NLanczosStep=2 for normal diagonal and Transfer models writes HEAD_ls_support_NNN.dat
+NLanczosStep=2 supports path 0 hopping and path 2 pure-spin exchange (NQPFull=1).
+It writes HEAD_ls_support_NNN.dat
 and HEAD_ls2_{moment,out}_NNN.dat.
 Real general orbitals support mode 1 on path 0 with diagonal and Transfer terms.
 Mode 2 also writes HEAD_ls_{cisajs,cisajscktalt,cisajscktaltex}_NNN.dat.

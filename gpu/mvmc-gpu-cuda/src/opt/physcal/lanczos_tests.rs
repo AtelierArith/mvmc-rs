@@ -11,6 +11,7 @@ mod local;
 mod second;
 mod sector;
 mod sector_tape;
+mod spin_complex;
 
 use super::*;
 use crate::opt::{
@@ -623,14 +624,37 @@ fn lanczos_both_c_alpha_failures_stop_after_reporting_support() {
 }
 
 #[test]
-fn lanczos_second_step_accepts_hopping_and_rejects_exchange_before_allocation() {
+fn lanczos_second_step_accepts_exchange_only_in_the_single_sector_spin_model() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809");
     Model::prepare_physcal(&path.join("real/namelist.def"), &OptConfig::default(), None).unwrap();
-    let error =
-        Model::prepare_physcal(&path.join("spin/namelist.def"), &OptConfig::default(), None)
-            .err()
-            .unwrap();
-    assert!(error.contains("NLanczosStep=2"), "{error}");
+    let spin = path.join("spin/namelist.def");
+    let model = Model::prepare_physcal(&spin, &OptConfig::default(), None).unwrap();
+    assert_eq!((model.ns, model.ne, model.nq), (4, 2, 1));
+    let projected = edited_from(
+        &spin,
+        "ls2-spin-qp",
+        &[("modpara.def", "NSPGaussLeg    1", "NSPGaussLeg    2")],
+    );
+    let error = Model::prepare_physcal(&projected, &OptConfig::default(), None)
+        .err()
+        .unwrap();
+    fs::remove_dir_all(projected.parent().unwrap()).unwrap();
+    assert!(error.contains("NQPFull=1"), "{error}");
+    let mobile = edited_from(
+        &path.join("real/namelist.def"),
+        "ls2-mobile-exchange",
+        &[("namelist.def", "", "\nExchange exchange.def\n")],
+    );
+    fs::copy(
+        spin.with_file_name("exchange.def"),
+        mobile.with_file_name("exchange.def"),
+    )
+    .unwrap();
+    let error = Model::prepare_physcal(&mobile, &OptConfig::default(), None)
+        .err()
+        .unwrap();
+    fs::remove_dir_all(mobile.parent().unwrap()).unwrap();
+    assert!(error.contains("does not support Exchange"), "{error}");
 }
 
 #[test]

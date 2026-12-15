@@ -10,7 +10,7 @@ fn fixture(case: &str) -> PathBuf {
         .join(case)
 }
 
-fn samples(root: &Path) -> Vec<i32> {
+fn samples(root: &Path, count: usize) -> Vec<i32> {
     let saved = fs::read_to_string(root.join("expected/state.txt")).unwrap();
     let ele: Vec<i32> = saved
         .lines()
@@ -19,7 +19,7 @@ fn samples(root: &Path) -> Vec<i32> {
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
-    assert_eq!(ele.len(), 256 * 4);
+    assert_eq!(ele.len(), count * 4);
     ele
 }
 
@@ -33,12 +33,12 @@ fn moment(text: &str) -> (f64, String) {
     )
 }
 
-fn compare(root: &Path, result: &PhysCalResult) {
+fn compare(root: &Path, result: &PhysCalResult, mode: SupportMode, status: SupportStatus) {
     assert!(result.lanczos.is_none());
     let ls = result.second.as_ref().unwrap();
     assert_eq!(ls.index, 1);
-    assert_eq!(ls.mode, SupportMode::Strict);
-    assert_eq!(ls.support.status, SupportStatus::Pass);
+    assert_eq!(ls.mode, mode);
+    assert_eq!(ls.support.status, status);
     let read = |suffix: &str| {
         fs::read_to_string(root.join(format!("expected/zvo_{suffix}_001.dat"))).unwrap()
     };
@@ -57,7 +57,7 @@ fn compare(root: &Path, result: &PhysCalResult) {
         1e-12,
         "ordinary energy and second moment",
     );
-    // Match the CPU #809 bounds for 256 samples, 16 support blocks and
+    // Match the CPU #809 bounds for up to 512 samples, 16 support blocks and
     // centered Gram entries through degree six. This includes both complex
     // third anchors M03 and M12 with their signs and block standard error.
     assert_numeric_text(
@@ -89,7 +89,7 @@ fn lanczos_second_replays_c_hopping_and_projected_samples() {
     with_runtime(0, |backend| {
         for case in ["real", "complex", "projected"] {
             let root = fixture(case);
-            let ele = samples(&root);
+            let ele = samples(&root, 256);
             for walkers in [256, 8] {
                 let (state, mut m) = corrected::prepare(
                     backend,
@@ -110,8 +110,72 @@ fn lanczos_second_replays_c_hopping_and_projected_samples() {
                 // walkers, each support block spans two windows.
                 fsz_reject::replay(backend, &state, &m, &ele);
                 let result = m.result(backend, &state)?;
-                compare(&root, &result);
+                compare(&root, &result, SupportMode::Strict, SupportStatus::Pass);
             }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for second-step spin exchange through intermediate nodes"]
+fn lanczos_second_spin_replays_c_exchange_and_stops_on_strict_mismatch() {
+    let root = fixture("spin");
+    let ele = samples(&root, 512);
+    let strict = fs::read_to_string(root.join("expected/strict_support.dat")).unwrap();
+    with_runtime(0, |backend| {
+        for walkers in [512, 8] {
+            let (mut state, mut m) = corrected::prepare(
+                backend,
+                &root.join("namelist.def"),
+                "zqp_opt.dat",
+                walkers,
+                512 / walkers,
+            )?;
+            assert_eq!(state.model.nq, 1);
+            assert_eq!(state.model.data.modpara.nex_update_path, 2);
+            assert_eq!(state.model.data.exchange_terms.len(), 5);
+            // Ten oriented exchanges give 100 pairs and 1000 triples.
+            // Split both products inside a row and exercise short final tiles.
+            if walkers == 512 {
+                let ls = m.lanczos.as_mut().unwrap();
+                assert!(ls.tile > 37);
+                ls.tile = 37;
+            }
+            fsz_reject::replay(backend, &state, &m, &ele);
+            let result = m.result(backend, &state)?;
+            compare(
+                &root,
+                &result,
+                SupportMode::Experimental,
+                SupportStatus::Mismatch,
+            );
+
+            // The support mode changes only the action after collecting the
+            // same bin. The C strict run emits its report before aborting.
+            state.model.data.modpara.lanczos_support_mode = 0;
+            let mut report = None;
+            let failure = m
+                .result_with_report(backend, &state, |index, text, guide| {
+                    assert_eq!(index, 1);
+                    assert!(guide.is_none());
+                    report = Some(text.to_owned());
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(
+                failure.contains("power-Lanczos support mismatch"),
+                "{failure}"
+            );
+            assert_numeric_text(
+                &report.unwrap(),
+                &strict,
+                2e-12,
+                2e-12,
+                &[0, 1],
+                "spin strict support",
+            );
         }
         Ok(())
     })
@@ -126,7 +190,7 @@ fn lanczos_second_strict_stops_after_reporting_inconclusive_support() {
         let n = SUPPORT_MIN_SAMPLES - 1;
         let (state, m) =
             corrected::prepare(backend, &root.join("namelist.def"), "zqp_opt.dat", n, 1)?;
-        fsz_reject::replay(backend, &state, &m, &samples(&root)[..4 * n]);
+        fsz_reject::replay(backend, &state, &m, &samples(&root, 256)[..4 * n]);
         let mut reported = false;
         let error = m
             .result_with_report(backend, &state, |index, text, guide| {
@@ -162,9 +226,19 @@ fn lanczos_second_strict_stops_after_reporting_inconclusive_support() {
 #[test]
 #[ignore = "requires CUDA for native second-step XORWOW repeatability"]
 fn lanczos_second_real_repeats_twenty_windows_and_matches_endpoint_powers() {
+    repeat_endpoint_powers("real");
+}
+
+#[test]
+#[ignore = "requires CUDA for native second-step spin exchange repeatability"]
+fn lanczos_second_spin_repeats_twenty_windows_and_matches_endpoint_powers() {
+    repeat_endpoint_powers("spin");
+}
+
+fn repeat_endpoint_powers(case: &str) {
     const W: usize = 32;
     with_runtime(0, |backend| {
-        let path = fixture("real").join("namelist.def");
+        let path = fixture(case).join("namelist.def");
         let mut run = || {
             let (mut state, mut m) = corrected::prepare(backend, &path, "zqp_opt.dat", W, 20)?;
             let before = raw_exec_counters();
@@ -186,6 +260,12 @@ fn lanczos_second_real_repeats_twenty_windows_and_matches_endpoint_powers() {
             // native window. Keep the existing four-electron Pfaffian bound.
             let cpu = Cpu::new(&state.model, &state.model.parameters);
             for (j, row) in cfg.as_chunks::<4>().0.iter().enumerate() {
+                if case == "spin" {
+                    // Exchange must keep exactly one particle at each site.
+                    let mut sites = *row;
+                    sites.sort_unstable();
+                    assert_eq!(sites, [0, 1, 2, 3]);
+                }
                 let ip = amplitude(&cpu, row);
                 for k in 1..=3 {
                     let expected = power(&cpu, row, k) / ip;
@@ -229,7 +309,7 @@ fn lanczos_second_diagonal_only_has_cubic_local_power_without_transfer_tiles() {
     // 137 rows also exercise unequal support block sizes and a partial warp.
     const N: usize = 137;
     let root = fixture("real");
-    let ele = samples(&root);
+    let ele = samples(&root, 256);
     let path = edited_from(
         &root.join("namelist.def"),
         "ls2-diagonal",
@@ -304,4 +384,31 @@ fn lanczos_second_triangle_returns_through_two_exact_nodes() {
         }
         Ok(())
     }).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for complex exchange C sample replay"]
+fn lanczos_second_spin_complex_replays_c_samples() {
+    let root = fixture("spin_complex");
+    let ele = samples(&root, 512);
+    with_runtime(0, |backend| {
+        for walkers in [512, 8] {
+            let (state, m) = corrected::prepare(
+                backend,
+                &root.join("namelist.def"),
+                "zqp_opt.dat",
+                walkers,
+                512 / walkers,
+            )?;
+            fsz_reject::replay(backend, &state, &m, &ele);
+            compare(
+                &root,
+                &m.result(backend, &state)?,
+                SupportMode::Experimental,
+                SupportStatus::Pass,
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
 }

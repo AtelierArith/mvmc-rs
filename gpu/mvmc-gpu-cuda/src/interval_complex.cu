@@ -159,8 +159,8 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
   for (int hop = start; hop < total_hops; ++hop) {
     const unsigned int* t = tape_w + (size_t)hop * tape_stride;
     if (tid == 0) {
-      // No local spins in complex mode (rejected on the host), so a local
-      // spin flip proposal is always invalid.
+      // The only complex localized case is normal pure-spin exchange.
+      // It always selects an opposite-spin partner and never hops or flips.
       const ResidentMove m = projected_path
           ? resident_projected_propose(t, ele_w, occ_w, ne, nsite, tape_width, projected_path,
                                        fsz, spin_free)

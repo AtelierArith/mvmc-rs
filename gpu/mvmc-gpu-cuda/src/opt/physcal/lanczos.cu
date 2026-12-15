@@ -160,13 +160,21 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
 // Normal triples store sites and a common spin. FSZ triples already
 // contain spin-site indices and have zero in the spin field. Apply both
 // changes before evaluating products at shared sites.
-__device__ int ls_occupation(const int* x, int ns, int site, int spin, const int* op) {
-  int rs=site+spin*ns, n=x[rs];
+__device__ int ls_change(int rs, int ns, const int* op) {
+  int n=0;
   if (op) for (int a=0;a<3*op[6];a+=3) {
     int offset=op[a+2]*ns;
     n+=(op[a]+offset==rs)-(op[a+1]+offset==rs);
   }
   return n;
+}
+
+// In second-step exchange paths the second diagonal insertion follows
+// two complete exchanges. Account for both spin hops of each bond.
+__device__ int ls_occupation(const int* x, int ns, int site, int spin, const int* op,
+    const int* next=nullptr) {
+  int rs=site+spin*ns;
+  return x[rs]+ls_change(rs,ns,op)+ls_change(rs,ns,next);
 }
 
 // Model packs real density couplings even in a complex Hamiltonian.
@@ -177,17 +185,17 @@ __device__ double ls_density(rcx c) { return c.re; }
 // products. Regroup each interaction in C order. Hund already has -J.
 template <class T>
 __device__ double ls_diagonal(const int* x, int ns, const int* ops, const T* coeff,
-    int intra, int inter, int nd, const int* op) {
+    int intra, int inter, int nd, const int* op, const int* next=nullptr) {
   double d=0.;
   int j=0;
   for (;j<intra;++j) {
     int i=ops[7*(size_t)j];
-    d+=ls_density(coeff[j])*ls_occupation(x,ns,i,0,op)*ls_occupation(x,ns,i,1,op);
+    d+=ls_density(coeff[j])*ls_occupation(x,ns,i,0,op,next)*ls_occupation(x,ns,i,1,op,next);
   }
   for (;j<nd;) {
     const int* term=ops+7*(size_t)j;
-    int a=ls_occupation(x,ns,term[0],0,op), b=ls_occupation(x,ns,term[0],1,op);
-    int c=ls_occupation(x,ns,term[3],0,op), e=ls_occupation(x,ns,term[3],1,op);
+    int a=ls_occupation(x,ns,term[0],0,op,next), b=ls_occupation(x,ns,term[0],1,op,next);
+    int c=ls_occupation(x,ns,term[3],0,op,next), e=ls_occupation(x,ns,term[3],1,op,next);
     if (j<intra+4*inter) {
       d+=ls_density(coeff[j])*(a+b)*(c+e);
       j+=4;

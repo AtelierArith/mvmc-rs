@@ -7,13 +7,17 @@ extern "C" __global__ void ls_triples(int* tile, const int* ops, int nd, int nt,
   if (k>=count) return;
   long long t=first+k;
   int* header=tile+7*k;
-  header[0]=6*k;
-  header[6]=-3;
-  int* payload=tile+7*count+6*k;
+  // The C contract admits only transfers or only exchanges in a bin.
+  const int pairs=ops[7*(size_t)nd+6];
+  header[0]=6*pairs*k;
+  header[6]=-3*pairs;
+  int* payload=tile+7*count+header[0];
   for (int j=0;j<3;++j,t/=nt) {
     const int* op=ops+7*(nd+t%nt);
-    payload[2*j]=op[0]+ns*op[2];
-    payload[2*j+1]=op[1]+ns*op[2];
+    for (int p=0;p<pairs;++p,op+=3) {
+      *payload++=op[0]+ns*op[2];
+      *payload++=op[1]+ns*op[2];
+    }
   }
 }
 
@@ -43,9 +47,8 @@ __device__ void ls3_fold(T* powers, const T* values, const T* coeff,
     } else if (degree==2) {
       const int* right=ops+7*(size_t)b;
       const int* left=ops+7*(size_t)c;
-      int both[7]={right[0],right[1],right[2],left[0],left[1],left[2],2};
       double db=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,right);
-      double dcb=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,both);
+      double dcb=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,right,left);
       term=rc_scale(term,d+db+dcb);
     }
     term=rc_mul(ls3_value(coeff[c]),term);
