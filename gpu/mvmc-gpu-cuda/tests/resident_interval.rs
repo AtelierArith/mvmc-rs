@@ -199,15 +199,27 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     assert_eq!(owner.runtime().stats().unwrap().live_allocations, before);
 
     const SOURCE: &str = r#"extern "C" __global__ void retain_test_module() {}"#;
-    let module = with_raw_exec(&mut owner, "module.alloc", |exec| {
-        exec.module(SOURCE, &["retain_test_module"], Fmad::Disabled)
-    })
-    .unwrap();
-    let cached = std::sync::Arc::downgrade(&module);
-    drop(module);
-    assert!(cached.upgrade().is_some());
-    drop(owner);
-    assert!(cached.upgrade().is_none());
+    // Handles cannot escape a session. After dropping the first handle,
+    // a new scope on the same runtime reuses the loaded module. A second
+    // engine loads its own module even if it shares a disk artifact.
+    let load = |engine: &mut CudaEngine, fmad| {
+        with_raw_exec(engine, "module.alloc", |exec| {
+            let module = exec.module(SOURCE, &["retain_test_module"], fmad)?;
+            assert!(module.function("missing").is_err());
+            // SAFETY: the kernel accepts no arguments and touches no memory.
+            unsafe { exec.launch(module.function("retain_test_module")?, (1, 1, 1), 1, 0, &[]) }
+        })
+        .unwrap();
+    };
+    let before = owner.runtime().module_loads();
+    load(&mut owner, Fmad::Disabled);
+    load(&mut owner, Fmad::Disabled);
+    assert_eq!(owner.runtime().module_loads(), before + 1);
+    load(&mut owner, Fmad::Enabled);
+    assert_eq!(owner.runtime().module_loads(), before + 2);
+    let other = foreign.runtime().module_loads();
+    load(&mut foreign, Fmad::Disabled);
+    assert_eq!(foreign.runtime().module_loads(), other + 1);
 }
 
 #[test]

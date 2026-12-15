@@ -22,21 +22,20 @@ pub mod pfaffian;
 pub mod stabilized;
 pub mod versions;
 
-use std::sync::Arc;
 use tenferro_ext::raw_exec::{Fmad, RawExec, RawModule};
 
-/// Compile (once per thread and runtime) and load a module of this crate.
+/// Load a module from tenferro's per-runtime CUDA cache.
 ///
 /// Every kernel source here is written for separately rounded products and sums: the batched
 /// Pfaffian keeps pfapack's rank-2 update order `(c + x t1) - y t2`, the complex helpers and
 /// C-order syncs state "no FMA contraction", and the Julia GPU fused arithmetic is written as
 /// explicit `fma()` (which `--fmad=false` keeps). So every module is compiled with
 /// [`Fmad::Disabled`] (#763); `fmad_probe` (`fmad_probe.cuh`) checks it on the device.
-pub(crate) fn load_module(
-    exec: &RawExec<'_, '_>,
+pub(crate) fn load_module<'s>(
+    exec: &RawExec<'_, 's>,
     source: &'static str,
     kernels: &[&'static str],
-) -> tenferro_tensor::Result<Arc<RawModule>> {
+) -> tenferro_tensor::Result<RawModule<'s>> {
     exec.module(source, kernels, Fmad::Disabled)
 }
 
