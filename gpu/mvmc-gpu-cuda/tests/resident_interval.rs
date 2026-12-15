@@ -153,7 +153,7 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     let device = cuda_devices().unwrap()[0].id();
     let mut owner = CudaEngine::open(device).unwrap();
     let mut foreign = CudaEngine::open(device).unwrap();
-    let before = owner.runtime().stats().live_allocations;
+    let before = owner.runtime().stats().unwrap().live_allocations;
     let (mut rng, mut tape, values) = with_raw_exec(&mut owner, "tensor.alloc", |exec| {
         Ok((
             DeviceRng::new(exec, 42)?,
@@ -162,7 +162,10 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
         ))
     })
     .unwrap();
-    assert_eq!(owner.runtime().stats().live_allocations, before + 2);
+    assert_eq!(
+        owner.runtime().stats().unwrap().live_allocations,
+        before + 2
+    );
     assert_eq!(tape.byte_len(), 17);
 
     with_raw_exec(&mut foreign, "tensor.foreign", |exec| {
@@ -193,7 +196,7 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     assert_eq!(actual, [0.5, -1.25]);
     assert!(words.iter().any(|&word| word != 0));
     drop((values, tape));
-    assert_eq!(owner.runtime().stats().live_allocations, before);
+    assert_eq!(owner.runtime().stats().unwrap().live_allocations, before);
 
     const SOURCE: &str = r#"extern "C" __global__ void retain_test_module() {}"#;
     let module = with_raw_exec(&mut owner, "module.alloc", |exec| {

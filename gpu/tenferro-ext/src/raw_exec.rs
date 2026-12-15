@@ -344,7 +344,7 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate zero-filled storage for a byte-oriented kernel argument.
     ///
-    /// Tenferro 0.13 lacks a byte or u32 tensor, so use aligned i32 words as
+    /// Tenferro 0.14 lacks a byte or u32 tensor, so use aligned i32 words as
     /// storage. In particular the cuRAND tape uses those words without any
     /// numeric conversion. Round up the allocation while reporting only its
     /// logical size. A zero-length argument still gets a non-null sentinel.

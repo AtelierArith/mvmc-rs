@@ -1,8 +1,8 @@
-//! Compare the resident SR solve with public tenferro 0.13 Cholesky.
+//! Compare the resident SR solve with public tenferro Cholesky.
 use std::time::Instant;
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec};
 use tenferro_gpu::cuda::{cuda_devices, download_tensor, upload_tensor, CudaEngine};
-use tenferro_linalg::LinalgBackend;
+use tenferro_linalg::provider::LinalgBackend;
 use tenferro_tensor::Tensor;
 
 const SOLVES: usize = 16;
