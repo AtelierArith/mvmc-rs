@@ -176,8 +176,9 @@ It writes only `<CDataFileHead>_pl_out_NNN.dat` using the shared CPU
 formatter. It processes bins in order starting at `NDataIdxStart`.
 Green windows are unavailable.
 
-The driver accepts balanced normal orbitals on 2–256 sites for mobile
-electrons or pure spins with a fixed seed and one chain per bin. The
+The driver accepts balanced normal orbitals on 2–512 sites for mobile
+electrons or pure spins with a fixed seed. Each bin uses one chain
+by default. The `--chains N` option combines N chains in a single fit. The
 compact and streamed paths use the full set of spin, fixed translation
 and OptTrans planes, including antiperiodic signs and complex restart
 weights (#1041). The second step for pure spins requires one plane.
@@ -187,7 +188,7 @@ one spin population has more than 1,024 possible masks. Compact spin
 chains store one row per balanced up-spin mask. The [24-site mobile](../../tests/fixtures/stabilized_809/mobile24/README.md)
 and [20-site spin](../../tests/fixtures/stabilized_809/spin20/README.md)
 checks use independent C 1.5.0 chains. Grand-canonical inputs share the
-[256-site limit](gpu-gc-stabilized.md).
+[512-site limit](gpu-gc-stabilized.md).
 Orders one and two use the physical Hamiltonian. An independent operator
 requires order one. The chains use C's
 domain-separated generators. See [tested inputs, sampling controls and

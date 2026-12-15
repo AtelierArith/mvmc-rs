@@ -1,4 +1,4 @@
-//! Bounded canonical Power-Lanczos driver for the balanced 2- to 256-site sectors.
+//! Bounded canonical Power-Lanczos driver for the balanced 2- to 512-site sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
 pub(crate) mod potential;
@@ -39,10 +39,11 @@ macro_rules! canonical_source {
         )
     };
 }
-const MAX_SITES: i64 = 256;
+pub(crate) const MAX_SITES: i64 = 512;
 
-// Select the matrix and vector dimensions together. At 256 sites the
-// two 512-entry complex vectors leave less space for the shared matrix.
+// Select the matrix and vector dimensions together. At 512 sites the
+// two complex vectors use 32 KiB. A 24×24 matrix uses 9 KiB, leaving
+// room for block reductions within the 48 KiB static shared limit.
 fn canonical_kernel(sites: i32) -> (&'static str, i32) {
     macro_rules! kernel {
         ($sites:literal, $shared:literal) => {
@@ -56,6 +57,7 @@ fn canonical_kernel(sites: i32) -> (&'static str, i32) {
         33..=64 => kernel!(64, 24),
         65..=128 => kernel!(128, 24),
         129..=256 => kernel!(256, 20),
+        257..=512 => kernel!(512, 12),
         _ => unreachable!("validated site count"),
     }
 }
@@ -238,7 +240,7 @@ impl CanonicalLanczos {
             || m.nsp_gauss_leg < 1
             || m.nmp_trans == 0
         {
-            return Err("requires 2..256 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
+            return Err("requires 2..512 sites, balanced normal orbitals, mobile electrons or a pure spin sector".into());
         }
         let ns = m.nsite as usize;
         let ne = m.nelec as usize;
@@ -571,7 +573,7 @@ impl CanonicalLanczos {
                 let series = exec.alloc_f64(series_len)?;
                 // Eight occupation words, SplitMix state and draw count.
                 let checkpoint = separate_pilot
-                    .then(|| exec.alloc_bytes(10 * 8 * self.chains))
+                    .then(|| exec.alloc_bytes(self.trace_width() * 8 * self.chains))
                     .transpose()?;
                 let checkpoint_ptr = checkpoint
                     .as_ref()
@@ -901,4 +903,68 @@ extern "C" __global__ void ramp_ess(double* result) {
     // Lag pairs stay positive through (46,47). Allow roundoff in 24 ratios.
     let expected = 128. * 699008. / (2. * 15919864. - 699008.);
     assert!((result[36] - expected).abs() < 1e-13, "{}", result[36]);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_512_dense_endpoint_uses_full_pfaffian_workspace() {
+    use tenferro_gpu::cuda::cuda_devices;
+    // Both spin sectors omit their first orbital. In occupied order the
+    // skew matrix is a direct sum of 511 blocks with upper entry 8.
+    // Reversal and negation cancel, and 8^511 exceeds binary64 range.
+    let source = canonical_kernel(512).0.to_owned()
+        + r#"
+extern "C" __global__ void dense_endpoint(rcx* plane, rcx* scratch, double* result) {
+  CanonicalBits bits = {};
+  for (int i = 0; i < 1024; ++i) if (i % 512) bits.flip(i);
+  for (int p = threadIdx.x; p < 1024*1024; p += blockDim.x) {
+    const int i = p / 1024, j = p % 1024;
+    const int a = bits.below(i), b = bits.below(j);
+    plane[p] = rc(a/2 == b/2 ? 8.*(b-a) : 0., 0.);
+  }
+  if (!threadIdx.x) plane[1024*1024] = rc(1., 0.);
+  __syncthreads();
+  const KrylovValue v = canonical_base(reinterpret_cast<double*>(plane), 1, 512, bits, scratch);
+  if (!threadIdx.x) {
+    result[0] = v.phase.re;
+    result[1] = v.phase.im;
+    result[2] = v.log_abs;
+  }
+}
+"#;
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut result = [0.0_f64; 3];
+    with_raw_exec(&mut engine, "stabilized.dense_endpoint", |exec| {
+        let plane = exec.alloc_f64(2 * (1024 * 1024 + 1))?;
+        let scratch = exec.alloc_f64(2 * 1022 * 1022)?;
+        let output = exec.alloc_f64(result.len())?;
+        let module = super::load_module(exec, &source, &["dense_endpoint"])?;
+        // SAFETY: One block initializes the full plane and weight, uses a
+        // 1022-square complex scratch matrix and writes three real outputs.
+        unsafe {
+            exec.launch(
+                module.function("dense_endpoint")?,
+                (1, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(exec.ptr(&plane)?),
+                    Arg::P(exec.ptr(&scratch)?),
+                    Arg::P(exec.ptr(&output)?),
+                ],
+            )?;
+            exec.download(&mut result, exec.ptr(&output)?)
+        }
+    })
+    .unwrap();
+    let expected = 511. * 8_f64.ln();
+    // Unit real pivots after normalization, with 511 additions of log(8).
+    assert!(
+        (result[0] - 1.).abs() <= f64::EPSILON && result[1].abs() <= f64::EPSILON,
+        "{result:?}"
+    );
+    assert!(
+        (result[2] - expected).abs() <= 512. * f64::EPSILON * expected,
+        "{result:?}"
+    );
 }

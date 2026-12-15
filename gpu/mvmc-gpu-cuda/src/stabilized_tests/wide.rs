@@ -3,9 +3,10 @@ use super::*;
 
 // Build only the regular input index table, never the expected results.
 // The C fixture uses a single translation-invariant parameter per distance.
-pub(crate) fn cyclic_input(root: &std::path::Path, complex: bool) -> std::path::PathBuf {
+pub(crate) fn cyclic_input(root: &std::path::Path, complex: bool, ns: usize) -> std::path::PathBuf {
     use std::{fs, io::Write};
-    let dir = std::env::temp_dir().join(format!("cuda-cyclic256-{complex}-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("cuda-cyclic{ns}-{complex}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for entry in fs::read_dir(root).unwrap() {
         let p = entry.unwrap().path();
@@ -14,13 +15,13 @@ pub(crate) fn cyclic_input(root: &std::path::Path, complex: bool) -> std::path::
         }
     }
     let mut table = std::io::BufWriter::new(fs::File::create(dir.join("orbitalidx.def")).unwrap());
-    writeln!(table,"====================\nNOrbitalIdx 256\nComplexType {}\n====================\n====================",u8::from(complex)).unwrap();
-    for i in 0..256 {
-        for j in 0..256 {
-            writeln!(table, "{i} {j} {} 1", (j + 256 - i) % 256).unwrap();
+    writeln!(table,"====================\nNOrbitalIdx {ns}\nComplexType {}\n====================\n====================",u8::from(complex)).unwrap();
+    for i in 0..ns {
+        for j in 0..ns {
+            writeln!(table, "{i} {j} {} 1", (j + ns - i) % ns).unwrap();
         }
     }
-    for i in 0..256 {
+    for i in 0..ns {
         writeln!(table, "{i} 1").unwrap();
     }
     table.flush().unwrap();
@@ -31,16 +32,9 @@ fn occupied(row: &[u64], i: usize) -> bool {
     row[i / 64] & (1u64 << (i % 64)) != 0
 }
 
-fn model_and_trace(
-    name: &str,
-    ns: usize,
-    ne: usize,
-) -> (CanonicalLanczos, Vec<u64>, std::path::PathBuf) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/stabilized_809")
-        .join(name);
-    let generated = (ns == 256).then(|| cyclic_input(&root, false));
-    let input = generated.as_ref().unwrap_or(&root);
+pub(super) fn wide_input(root: &std::path::Path, ns: usize) -> mvmc_core::ExpertModeData {
+    let generated = (ns >= 256).then(|| cyclic_input(root, false, ns));
+    let input = generated.as_deref().unwrap_or(root);
     let data = mvmc_core::ExpertInput::parse_namelist(input.join("namelist.def"))
         .unwrap()
         .prepare_phys_cal(
@@ -53,6 +47,18 @@ fn model_and_trace(
     if let Some(dir) = generated {
         std::fs::remove_dir_all(dir).unwrap();
     }
+    data
+}
+
+fn model_and_trace(
+    name: &str,
+    ns: usize,
+    ne: usize,
+) -> (CanonicalLanczos, Vec<u64>, std::path::PathBuf) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stabilized_809")
+        .join(name);
+    let data = wide_input(&root, ns);
     assert_eq!(
         (data.modpara.nsite, data.modpara.nelec),
         (ns as i64, ne as i64)
@@ -144,6 +150,12 @@ fn stabilized_mobile65_matches_c() {
 #[ignore = "requires CUDA"]
 fn stabilized_mobile256_matches_c() {
     check_wide("mobile256", 256, 8);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_mobile512_matches_c() {
+    check_wide("mobile512", 512, 8);
 }
 
 #[test]

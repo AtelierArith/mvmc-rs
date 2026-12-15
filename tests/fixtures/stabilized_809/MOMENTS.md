@@ -708,7 +708,7 @@ cargo nextest run --locked --run-ignored all --test-threads 1 --success-output i
 
 ## Multiword canonical occupations (#1063)
 
-The canonical CUDA path supports 2–256 sites. Above 20 sites the host
+The canonical CUDA path supports 2–512 sites. Above 20 sites the host
 skips the binomial coefficient as well as the rank map. A sampled
 configuration has ceil(2L/64) words, up spins first, without padding
 between spins. The optional trace appends the SplitMix64 state and draw
@@ -726,7 +726,9 @@ interactions for 256 occupation patterns at 67 sites.
 
 The 33–64 and 65–128 site kernels keep matrices through order 48 in
 shared memory. The 129–256 site kernel reserves two 512-entry vectors
-and keeps matrices through order 40 there. Larger matrices reuse one
+and keeps matrices through order 40 there. For 257–512 sites, two
+1,024-entry complex vectors occupy 32 KiB. A matrix through order 24
+uses another 9 KiB. Larger matrices reuse one
 device allocation behind the saved powers. The block fit still uses
 the CPU tenferro solver. No per-hop transfers are needed.
 
@@ -851,4 +853,35 @@ Run from gpu/mvmc-gpu-cuda with the CUDA libraries available.
 CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
   -E 'test(stabilized_multichain) | test(stabilized_cli_chains)'
+```
+
+## 512-site canonical sampling (#1077)
+
+The [mobile512 input](mobile512/README.md) has 16 electrons, eight
+samples per pass and hopping across seven word boundaries and the end of
+the lattice. Both passes visit orbital 1023. With [two MPI rank groups](multichain/README.md) the pilot checkpoint contains 16 occupation words
+followed by the SplitMix64 state and draw count. Its stride follows the
+actual lattice size, including when the kernel has a larger capacity.
+
+On witch (RTX 3060, test profile), the prepared single-chain driver took
+6.07 s and the two-chain run took 29.07 s. These individual runs include
+module loading and use different cache states. Both uploaded 16,787,392
+bytes in two calls, downloaded twice and synchronized four times. The
+single-chain report and block sums used 1,064 bytes and the two-chain
+case used 1,832 bytes. Diagnostic replay independently compared every
+word, state and draw count with C 1.5.0. Maximum absolute report errors
+were 2.554e-15 and 4.441e-15 respectively.
+
+A separate analytical endpoint test occupies 511 orbitals of each spin
+and evaluates a skew matrix with 511 independent pairs. Its Pfaffian
+is 8^511. The GPU checks phase and log magnitude using a global matrix
+of order 1,022. This checks the workspace at maximum balanced filling.
+It does not measure a dense 512-site Monte Carlo run.
+
+Run from `gpu/mvmc-gpu-cuda` on a CUDA host.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate \
+  -E 'test(stabilized_512_dense) | test(stabilized_mobile512) | test(stabilized_multichain_matches_c_mpi)'
 ```

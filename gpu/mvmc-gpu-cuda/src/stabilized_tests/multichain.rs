@@ -4,17 +4,11 @@ use std::{fs, path::Path};
 
 fn input(name: &str) -> mvmc_core::ExpertModeData {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    if name == "mobile65" {
-        let root = fixtures.join("stabilized_809/mobile65");
-        return mvmc_core::ExpertInput::parse_namelist(root.join("namelist.def"))
-            .unwrap()
-            .prepare_phys_cal(
-                Some(&root.join("initial.def")),
-                None,
-                &mvmc_core::SingleProcessReducer,
-            )
-            .unwrap()
-            .data;
+    if let Some(sites) = name.strip_prefix("mobile") {
+        return wide::wide_input(
+            &fixtures.join("stabilized_809").join(name),
+            sites.parse().unwrap(),
+        );
     }
     let dir = std::env::temp_dir().join(format!("cuda-mpi-{name}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -90,6 +84,7 @@ fn stabilized_multichain_matches_c_mpi() {
         ("LsTrans", 2),
         ("real2x3", 3),
         ("mobile65", 2),
+        ("mobile512", 2),
     ] {
         let data = input(name);
         let read = |suffix: &str| {
@@ -112,7 +107,11 @@ fn stabilized_multichain_matches_c_mpi() {
         assert_eq!(trace.len(), chains * 2 * samples * width);
         let expected = read("dat");
         let d = data.modpara.lanczos_step as usize + 1;
-        let limits: &[usize] = if name == "mobile65" { &[0] } else { &[1024, 0] };
+        let limits: &[usize] = if name.starts_with("mobile") {
+            &[0]
+        } else {
+            &[1024, 0]
+        };
         for &limit in limits {
             let model = CanonicalLanczos::prepare_chains(data.clone(), limit, chains).unwrap();
             assert_eq!(model.streamed, limit == 0);

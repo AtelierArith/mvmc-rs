@@ -11,8 +11,9 @@ __device__ StabilizedRng::Word final_domain(bool independent) {
 // Each CUDA block owns one chain. Only the immutable compact power table
 // is shared. Trace rows are grouped by chain, then coefficient/final phase.
 constexpr int canonical_result_size = 37;
-constexpr int canonical_checkpoint_size = 10;
-static_assert(CanonicalBits::size <= canonical_checkpoint_size - 2, "checkpoint too small");
+// Pilot checkpoints use the same layout as a trace row, even when the
+// compiled kernel supports more sites than the current input.
+__device__ int canonical_words(int ns) { return (2*ns+63)/64; }
 
 __device__ CanonicalBits streamed_bits(const int* occ, int ns) {
   CanonicalBits bits = {};
@@ -23,9 +24,9 @@ __device__ CanonicalBits streamed_bits(const int* occ, int ns) {
 __device__ void save_stabilized_pilot(CanonicalWord* checkpoint, int ns, const int* occ,
     const StabilizedRng& rng, const KrylovPilot* pilot, double* result) {
   const CanonicalBits bits = streamed_bits(occ, ns);
-  for (int w = 0; w < CanonicalBits::size; ++w) checkpoint[w] = bits.word[w];
-  checkpoint[8] = rng.state;
-  checkpoint[9] = rng.draws;
+  for (int w = 0; w < canonical_words(ns); ++w) checkpoint[w] = bits.word[w];
+  checkpoint[canonical_words(ns)] = rng.state;
+  checkpoint[canonical_words(ns)+1] = rng.draws;
   for (int k = 0; k < 4; ++k)
     result[k] = pilot[k].sum == 0. ? log(0.) : pilot[k].peak + log(pilot[k].sum);
 }
@@ -33,8 +34,8 @@ __device__ void save_stabilized_pilot(CanonicalWord* checkpoint, int ns, const i
 __device__ void restore_stabilized_pilot(const CanonicalWord* checkpoint, int ns, int* occ,
     StabilizedRng& rng) {
   for (int i = 0; i < 2*ns; ++i) occ[i] = (checkpoint[i/64] >> (i%64)) & 1;
-  rng.state = checkpoint[8];
-  rng.draws = checkpoint[9];
+  rng.state = checkpoint[canonical_words(ns)];
+  rng.draws = checkpoint[canonical_words(ns)+1];
 }
 
 // A chain may end partway through a global jackknife block. In that
@@ -138,7 +139,7 @@ extern "C" __global__ void measure_stabilized(
   series += id * (count + 3ULL*keys);
   scales += id * canonical_result_size;
   if (trace) trace += 6ULL * id * count;
-  if (checkpoint) checkpoint += id * canonical_checkpoint_size;
+  if (checkpoint) checkpoint += id * (canonical_words(ns)+2);
   const bool resume = checkpoint && !pilot_only;
   double* guide = series + count;
   int* samples = reinterpret_cast<int*>(series);

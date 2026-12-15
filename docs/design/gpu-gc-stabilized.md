@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 2–256 sites
+covers the broader stabilized estimator. This driver handles 2–512 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
 positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
@@ -38,7 +38,7 @@ For L ≤ 10 the compact table has 4^L slots. General pairing uses the even-pari
 antiparallel pairing visits binomial(2L, L) balanced states before
 projection. The host uses the CPU GC Hamiltonian visitor and symmetry
 checks to construct ordered sparse rows for these keys. The enumerated
-representation grows exponentially, so 11–256 sites use the streamed
+representation grows exponentially, so 11–512 sites use the streamed
 evaluator described below. Both paths keep the original occupation mask
 in traces and refinement requests.
 
@@ -210,9 +210,9 @@ cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc
 cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
 ```
 
-## Streamed powers on 11–256 sites (#989, #1057)
+## Streamed powers on 11–512 sites (#989, #1057)
 
-One warp follows the chain through the ordered Hamiltonian rows needed for
+One CUDA block follows the chain through the ordered Hamiltonian rows needed for
 Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
 occupied sites has the largest bit-reversed mask. A hop adds a constant to
 that reversed mask. The host sorts by this change once and combines duplicate
@@ -230,7 +230,7 @@ removals at the earliest label come after it. A record holds two
 one-based labels and a complex coefficient. CUDA removes the source
 and counts occupied orbitals below both endpoints across all words
 before inserting the target. An explicit initialization flag allows
-every even mask, including a fully occupied 256-site configuration.
+every even mask, including a fully occupied 512-site configuration.
 At 17–24 sites the shared Pfaffian matrix and two vectors grow to
 (48² + 2 × 48) complex doubles, or 38,400 bytes. Computation grows with
 the number of reachable two-hop paths and projection planes. The [16-site C fixtures](../../tests/fixtures/gc_824/README.md#sixteen-site-mobile-inputs-989)
@@ -306,20 +306,20 @@ four synchronizations.
 
 ## Multiword GC occupations (#1065)
 
-For 33–256 sites the two spin populations share a contiguous array of
+For 33–512 sites the two spin populations share a contiguous array of
 W = ceil(2L/64) words. Both stabilized drivers use the same CUDA bit
 operations for Pauli exclusions and fermion signs. The GC sampler retains
 the conditional draws for projected spin exchange and parity completion.
-The largest shared matrix has order 48 through 128 sites and order 40
-above that. A larger occupied block uses the same device scratch region
-as in #1061, sized for all 2L orbitals. At 256 sites this costs 4 MiB.
+The largest shared matrix has order 48 through 128 sites, order 40
+through 256 sites and order 24 above that. A larger occupied block uses the same device scratch region
+as in #1061, sized for all 2L orbitals. At 512 sites this costs 16 MiB per chain.
 
 The saved state at a cancellation includes both complete keys. Extra
 word pairs temporarily occupy the first 2(W−1) histogram bins. The
 original bins remain on device in the checkpoint and are restored before
 sampling resumes. After the initial report, a decision reads 16(W+1)
 bytes including the original draw and status. The CUDA resume test
-checks both choices, word order, the full histogram bin at N=512, prior
+checks both choices, word order, the full histogram bin at N=1024, prior
 bin contents and unchanged RNG state and draw count. The CPU exact
 evaluator checks word count, unused high bits and total parity.
 
@@ -345,7 +345,7 @@ chain and 506 in the final chain.
 ## Multiple chains (#1075)
 
 For each bin, `resident-physcal --chains N` runs N rank groups on one device.
-The default is one. Each group uses its own seed, SFMT stream, sampling
+The default is one. Each group uses its own SplitMix64 stream, sampling
 workspace and particle histogram. The GPU combines pilot log sums in
 chain order, then assigns samples to blocks by global chain-major index.
 The same kernels reduce pilot scales and fit matrices for the canonical
@@ -378,3 +378,31 @@ Diagnostic replay is separate. Only the last row enables exact refinement.
 | s1x3 | 3 × 32 | table | 5.0 | 24112 | 3824 | 4 |
 | general65 | 2 × 8 | streamed | 15288 | 272336 | 3264 | 4 |
 | refine | 2 × 64 | table | 2396 | 32224 | 6368 | 61 |
+
+## 512-site GC sampling (#1077)
+
+For 257–512 sites, a block uses eight warps for trailing matrix updates.
+Even dilute chains can propose occupations near half filling. The two
+1,024-entry complex vectors and a 24 × 24 shared matrix use 41 KiB in
+total. The general and antiparallel samplers share this kernel. It needs
+scaled Pfaffians and cancellation bounds at each endpoint. The fit still
+uses tenferro and no inverse is formed during this evaluation.
+
+The [general512 C input](../../tests/fixtures/gc_824/general512/README.md)
+has eight diagonal transfer terms. It exercises all 16 words with bit
+1023 set in both stages. Two diagnostic replays check the independent
+C trace, moments and all 1,025 particle bins. A separate resume test
+covers 257 sites with a partial ninth word and 512 sites with a full
+sixteenth word.
+
+On witch (RTX 3060, test profile), an open engine took 106.02 s including
+363 ms for preparation and excluding diagnostic replay. Another test
+shared the GPU during the run. The two uploads totaled 16,781,856 bytes,
+the two downloads totaled 9,648 bytes and four synchronizations were
+recorded. Reproduce from `gpu/mvmc-gpu-cuda` with the following command.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate \
+  -E 'test(stabilized_gc_multiword_general512) | test(stabilized_gc_full_word_resume)'
+```

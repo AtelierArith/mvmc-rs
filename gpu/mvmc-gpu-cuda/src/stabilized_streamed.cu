@@ -111,12 +111,12 @@ extern "C" __global__ void streamed_stabilized(
     unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent,
     unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride) {
   const size_t id = blockIdx.x;
-  const int words = (2*ns+63)/64;
+  const int words = canonical_words(ns);
   table = reinterpret_cast<KrylovValue*>(reinterpret_cast<double*>(table) + id*power_stride);
   series += id * count;
   result += id * canonical_result_size;
   if (trace) trace += (2*id + (coeff != nullptr)) * (words+2ULL) * count;
-  if (checkpoint) checkpoint += id * canonical_checkpoint_size;
+  if (checkpoint) checkpoint += id * (words+2);
   const bool resume = !coeff && checkpoint && !pilot_only;
   const double* h = planes + 2ULL*(4*ns*ns+1)*nq;
   const double* basis = independent ? h + 1 + 6*int(*h) : h;

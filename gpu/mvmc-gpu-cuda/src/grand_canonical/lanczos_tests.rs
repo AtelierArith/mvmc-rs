@@ -273,7 +273,7 @@ fn check_refinement(streamed: bool) {
 #[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
-    for sites in [1, 257] {
+    for sites in [1, 513] {
         let mut data = ExpertInput::parse_namelist(root.join("namelist_pl.def"))
             .unwrap()
             .prepare_phys_cal(
@@ -289,7 +289,7 @@ fn stabilized_gc_checks_table_bounds_before_enumeration() {
         let err = GcLanczos::prepare(data)
             .err()
             .expect("unsupported table size");
-        assert!(err.contains("2-256 sites"), "{sites}: {err}");
+        assert!(err.contains("2-512 sites"), "{sites}: {err}");
     }
 }
 
@@ -347,6 +347,55 @@ fn stabilized_gc_multiword_ap256_matches_c() {
     check_cases(&[("ap256", 256)], true);
 }
 
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_gc_multiword_general512_matches_c() {
+    check_cases(&[("general512", 512)], true);
+}
+
+// Recreate only the regular input index map. The complex restart and all
+// measured quantities come from the serial C fixture.
+fn general_input(root: &Path, sites: usize) -> PathBuf {
+    use std::io::{BufWriter, Write};
+
+    let dir = std::env::temp_dir().join(format!("cuda-general{sites}-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "def") {
+            fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let orbitals = 2 * sites;
+    let mut table = BufWriter::new(fs::File::create(dir.join("orbitalidx.def")).unwrap());
+    let line = "====================";
+    writeln!(
+        table,
+        "{line}\nNOrbitalIdx {}\nComplexType 1\n{line}\n{line}",
+        orbitals - 1
+    )
+    .unwrap();
+    for i in 0..orbitals {
+        for j in i + 1..orbitals {
+            writeln!(
+                table,
+                "{} {} {} {} {} 1",
+                i % sites,
+                i / sites,
+                j % sites,
+                j / sites,
+                j - i - 1
+            )
+            .unwrap();
+        }
+    }
+    for k in 0..orbitals - 1 {
+        writeln!(table, "{k} 1").unwrap();
+    }
+    table.flush().unwrap();
+    dir
+}
+
 fn check_cases(cases: &[(&str, usize)], streamed: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let root = fixtures().join("gc_824");
@@ -364,7 +413,11 @@ fn check_cases(cases: &[(&str, usize)], streamed: bool) {
             .collect::<Vec<_>>();
         let before = raw_exec_counters();
         let start = Instant::now();
-        let generated = (sites == 256).then(|| crate::stabilized_tests::cyclic_input(&dir, true));
+        let generated = match case {
+            "ap256" => Some(crate::stabilized_tests::cyclic_input(&dir, true, 256)),
+            "general512" => Some(general_input(&dir, sites)),
+            _ => None,
+        };
         let input = load_case(
             generated.as_ref().unwrap_or(&dir),
             "namelist_pl.def",
@@ -483,14 +536,24 @@ fn load_case(root: &Path, list: &str, force_stream: bool) -> GcLanczos {
 #[ignore = "requires CUDA"]
 fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    for (ns, source) in [(32, gc_source!(32, 24)), (256, gc_source!(256, 20))] {
-        let words = ns / 32;
-        let keys = [
+    for (ns, source) in [
+        (32usize, gc_source!(32, 24)),
+        (256, gc_source!(256, 20)),
+        (257, gc_source!(512, 12)),
+        (512, gc_source!(512, 12)),
+    ] {
+        let words = ns.div_ceil(32);
+        let mut keys = [
             (0..words)
                 .map(|w| (1u64 << 63) | (1 << w))
                 .collect::<Vec<_>>(),
             vec![u64::MAX; words],
         ];
+        // At 257 sites only two bits belong to the ninth word.
+        if ns == 257 {
+            keys[0][words - 1] = 0b11;
+            keys[1][words - 1] = 0b11;
+        }
         let rng = [0xfff8_0000_0000_0001, 12345u64];
         let end = 37 + 2 * ns + 1 + 16 * 3;
         for (index, key) in keys.iter().enumerate() {
@@ -513,14 +576,14 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
                 let series = exec.alloc_f64(1)?;
                 let output = upload(exec, &checkpoint)?;
                 let debug = upload(exec, &trace)?;
-                // SAFETY: one warp resumes a single saved sample. A resumed
+                // SAFETY: one block resumes a single saved sample. A resumed
                 // final step reads only the model header and checkpoint. Table,
                 // errors and coefficients are unused until the next proposal.
                 unsafe {
                     exec.launch(
                         module.function("gc_pl_final")?,
                         (1, 1, 1),
-                        32,
+                        if ns > 256 { 256 } else { 32 },
                         0,
                         &[
                             Arg::P(exec.ptr(&model)?),
