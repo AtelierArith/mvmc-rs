@@ -461,6 +461,14 @@ fn has_rbm(data: &ExpertModeData) -> bool {
 /// C 1.5.0 lanczos2_contract.c checks both stabilized orders and the
 /// conventional second step. The ordinary first step has its own sampler.
 pub fn validate_canonical_krylov_path(p: &ModParaParameters) -> Result<(), String> {
+    // C's ValidateLanczos2Capabilities checks every nonzero value for
+    // both stabilized orders, including the first step via readdef.c.
+    if p.reweight != 0 {
+        return Err(format!(
+            "NLanczosStep={} with NLanczosEstimatorMode={} requires reweight=0",
+            p.lanczos_step, p.lanczos_estimator_mode
+        ));
+    }
     if !matches!(p.nex_update_path, 0 | 2) {
         return Err(format!(
             "NLanczosStep={} with NLanczosEstimatorMode={} requires NExUpdatePath=0 for mobile electrons or NExUpdatePath=2 for pure spins",
