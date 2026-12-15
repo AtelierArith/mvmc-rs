@@ -29,6 +29,9 @@ restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 
+The [complex SR-CG comparison](gpu-resident-opt.md#complex-sr-cg-1109) covers
+stacked derivative rows for normal and general orbitals.
+
 The [real FSZ SR-CG comparison](gpu-resident-opt.md#real-fsz-sr-cg-1105)
 repeats the public TensorDot and guarded product measurements on 0.14.0,
 including the 55-parameter general-orbital inputs. The two device kernels

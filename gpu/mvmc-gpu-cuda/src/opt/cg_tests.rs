@@ -1,14 +1,15 @@
 //! Resident SR-CG (`NSRCG != 0`) against the Rust CPU C-order CG (#670, #694, #572).
 //!
-//! Julia GPU Opt rejects CG SR, so the reference is C `StochasticOptCG_real`
+//! Julia GPU Opt rejects CG SR, so the reference is C `StochasticOptCG_real` and `StochasticOptCG`
 //! (`stcopt_cg_impl.c`) as ported by `mvmc_core::sr::cg`: the plain and
 //! DiagScale solves of `SampledSrOperator::solve_variant`, the `NSRCGFallback`
 //! rerun and `RescaleSmat` of `stochastic_opt_cg`, applied to the derivatives
-//! and local energies the GPU produced. Integers (active set, rescale decision,
-//! iteration counts, statuses, fallback decision) are exact; FP64 bounds are
+//! and local energies the GPU produced. Check active sets and solver outcomes.
+//! Complex reductions can change iteration counts. FP64 bounds are
 //! stated at each assertion and derived in `docs/design/gpu-resident-opt.md`
 //! (SR-CG section).
 #![allow(clippy::needless_range_loop)] // index-parallel host references
+mod complex;
 use super::dh_tests::worst;
 use super::tests::close;
 use super::*;
@@ -33,7 +34,10 @@ fn source(name: &str) -> PathBuf {
         "dh_L16" => repo("tests/fixtures/dh/hubbard_dh_L16"),
         "rbm_L16" => repo("tests/fixtures/rbm/hubbard_rbm_L16"),
         "opttrans_L16" => repo("tests/fixtures/opttrans/hubbard_opttrans_L16"),
-        "hubbard_fsz_L16" | "kondo_fsz_2sz2" => repo("tests/fixtures/fsz").join(name),
+        "hubbard_complex_L16" => repo("tests/fixtures/complex").join(name),
+        "hubbard_fsz_L16" | "hubbard_fsz_complex_L16" | "kondo_fsz_2sz2" => {
+            repo("tests/fixtures/fsz").join(name)
+        }
         other => panic!("unknown input {other}"),
     }
 }
@@ -115,7 +119,8 @@ type Edit<'a> = &'a dyn Fn(&RawExec<'_, '_>, &State) -> tenferro_tensor::Result<
 /// Observe the current walkers, apply `edit` to the device state, and run one
 /// device CG solve (no update).
 fn solve_once(backend: &mut CudaEngine, state: &mut State, edit: Option<Edit<'_>>) -> Solve {
-    let (np, w) = (state.model.np, state.samples);
+    let np = state.model.sr_dimension();
+    let w = state.model.lanes() * state.samples;
     with_raw_exec(backend, "cg.solve", |exec| {
         let module = crate::load_module(exec, SOURCE, KERNELS)?;
         state.sample_step(exec, &module)?;
@@ -186,7 +191,7 @@ fn absmax(p: &[f64]) -> f64 {
     max
 }
 
-/// Host `Rescale4SRCG_real` (stcopt_cg_impl.c:772-875) decision on the
+/// Host `Rescale4SRCG_real` and `StochasticOptCG` (stcopt_cg_impl.c:772-875) decision on the
 /// unscaled variance: `(start, end, rescaleOO, rescaleO)`, or `None` where C
 /// returns without rescaling.
 fn host_rescale(model: &Model, variance: &[f64]) -> Option<(usize, usize, f64, f64)> {
@@ -1293,6 +1298,17 @@ fn resident_cg_failed_solve_aborts_by_default() {
 #[ignore = "requires CUDA; 20-step SR-CG repeatability, transfers and timing"]
 fn resident_cg_opt_repeats_twenty_steps() {
     for (name, walkers, extra) in [
+        ("hubbard_complex_L16", 64, &["NSROptCGMaxIter 500"][..]),
+        (
+            "hubbard_fsz_complex_L16",
+            64,
+            &[
+                "NSRCG 2",
+                "RescaleSmat 1",
+                "NSRCGFallback 1",
+                "NSROptCGMaxIter 500",
+            ][..],
+        ),
         ("hubbard_fsz_L16", 64, &["NSROptCGMaxIter 500"][..]),
         (
             "kondo_fsz_2sz2",
@@ -1361,6 +1377,13 @@ fn resident_cg_opt_repeats_twenty_steps() {
             "parameters",
             &first.parameters,
             &second.parameters,
+            1e-12,
+            1e-12,
+        );
+        close(
+            "imaginary parameters",
+            &first.parameters_imag,
+            &second.parameters_imag,
             1e-12,
             1e-12,
         );
@@ -1442,9 +1465,10 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
         eprintln!("skipped: cuTENSOR is unavailable");
         return;
     }
-    for np in [55usize, 100, 772] {
+    for (np, lanes) in [(55usize, 1), (100, 1), (772, 1), (50, 2), (110, 2)] {
         let walks = 64usize;
-        let samples: Vec<_> = (0..np * walks)
+        let rows = walks * lanes;
+        let samples: Vec<_> = (0..np * rows)
             .map(|k| ((k * 2749 + k / 19) % 97) as f64 / 97.0 - 0.5)
             .collect();
         let active: Vec<i32> = (0..np).map(|p| i32::from(p % 3 != 0)).collect();
@@ -1467,8 +1491,8 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             .iter()
             .enumerate()
             .map(|(p, &m)| {
-                (0..walks)
-                    .map(|w| (samples[w * np + p] - m).powi(2))
+                (0..rows)
+                    .map(|w| (samples[w * np + p] - if w < walks { m } else { 0. }).powi(2))
                     .sum::<f64>()
                     / walks as f64
             })
@@ -1477,9 +1501,9 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
 
         let (o, search, mut y, mut z, mask, st, ist, device_mean, device_diagonal) =
             with_raw_exec(&mut engine, "mvmc.cg.products.prepare", |exec| {
-                let o = upload_into(exec, exec.alloc_f64_tensor(&[np, walks])?, &samples)?;
+                let o = upload_into(exec, exec.alloc_f64_tensor(&[np, rows])?, &samples)?;
                 let search = upload_into(exec, exec.alloc_f64_tensor(&[np, 1])?, &vector)?;
-                let y = exec.alloc_f64_tensor(&[walks, 1])?;
+                let y = exec.alloc_f64_tensor(&[rows, 1])?;
                 let z = exec.alloc_f64_tensor(&[np, 1])?;
                 let st = upload_f64(exec, &[0.0, 0.0, 0.0, 0.0, 1.0 / walks as f64])?;
                 Ok((
@@ -1543,7 +1567,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                         for _ in 0..128 {
                             exec.launch(
                                 module.function("cg_ty")?,
-                                ((walks + 1) as u32, 1, 1),
+                                ((rows + 1) as u32, 1, 1),
                                 256,
                                 0,
                                 &[
@@ -1555,7 +1579,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                                     p(&mask)?,
                                     p(&device_mean)?,
                                     i(np),
-                                    i(walks),
+                                    i(rows),
                                 ],
                             )?;
                             exec.launch(
@@ -1574,7 +1598,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                                     p(&device_mean)?,
                                     p(&device_diagonal)?,
                                     i(np),
-                                    i(walks),
+                                    i(rows),
                                     Arg::D(sta_del),
                                 ],
                             )?;
@@ -1583,7 +1607,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                     Ok(())
                 })
             });
-            eprintln!("np={np} walkers={walks} stopped={stopped} guarded CG products {elapsed:.3} us/pair");
+            eprintln!("np={np} walkers={walks} rows={rows} stopped={stopped} guarded CG products {elapsed:.3} us/pair");
             let got: Vec<f64> = with_raw_exec(&mut engine, "mvmc.cg.products.collect", |exec| {
                 download(exec, &z, np)
             })
@@ -1601,7 +1625,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             lhs_batch_dims: Default::default(),
             rhs_batch_dims: Default::default(),
         };
-        let normal = SrProduct::energy(np, walks).dot;
+        let normal = SrProduct::energy(np, rows).dot;
         let elapsed = bench(&mut engine, &mut |engine| {
             for _ in 0..128 {
                 dot_general_f64_into(engine, &o, &search, &transpose, &mut y)?;
@@ -1609,7 +1633,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             }
             with_raw_exec(engine, "mvmc.cg.products.tensor.finish", |_| Ok(()))
         });
-        eprintln!("np={np} walkers={walks} public TensorDot pair {elapsed:.3} us/pair (before mask and covariance correction)");
+        eprintln!("np={np} walkers={walks} rows={rows} public TensorDot pair {elapsed:.3} us/pair (before mask and covariance correction)");
         let got: Vec<f64> = with_raw_exec(&mut engine, "mvmc.cg.products.tensor.collect", |exec| {
             download(exec, &z, np)
         })

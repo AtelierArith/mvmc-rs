@@ -909,7 +909,7 @@ fn resident_scope_accepts_real_rbm_with_complex_orbitals() {
 
 #[test]
 fn resident_scope_rejects_complex_mode_families_before_cuda() {
-    // SR-CG: rejected for complex Opt, ignored by complex PhysCal.
+    // Complex Opt uses both parameter components. PhysCal ignores NSRCG.
     let cg = edited(
         "complex-cg",
         &[
@@ -917,10 +917,9 @@ fn resident_scope_rejects_complex_mode_families_before_cuda() {
             ("modpara.def", "NSRCG          0", "NSRCG          1"),
         ],
     );
-    let error = Model::prepare(&cg, &cfg())
-        .map(|_| ())
-        .expect_err("complex CG Opt");
-    assert!(error.contains("complex Opt requires direct SR"), "{error}");
+    let m = Model::prepare(&cg, &cfg()).unwrap();
+    assert!(m.complex && m.data.modpara.nsrcg == 1);
+    assert_eq!(m.sr_dimension(), 2 * m.np);
     assert!(Model::prepare_physcal(&cg, &cfg(), None).unwrap().complex);
     fs::remove_dir_all(cg.parent().unwrap()).unwrap();
     // #694: the DiagScale, fallback and RescaleSmat options keep that scope.
@@ -935,10 +934,11 @@ fn resident_scope_rejects_complex_mode_families_before_cuda() {
             ),
         ],
     );
-    let error = Model::prepare(&cg, &cfg())
-        .map(|_| ())
-        .expect_err("complex DiagScale CG Opt");
-    assert!(error.contains("complex Opt requires direct SR"), "{error}");
+    let m = Model::prepare(&cg, &cfg()).unwrap();
+    let controls = &m.data.modpara;
+    assert!(
+        m.complex && controls.use_diag_scale && controls.nsrcg_fallback && controls.rescale_smat
+    );
     assert!(Model::prepare_physcal(&cg, &cfg(), None).unwrap().complex);
     fs::remove_dir_all(cg.parent().unwrap()).unwrap();
     // Real mode keeps rejecting a complex TransSym weight.
@@ -1386,8 +1386,8 @@ fn resident_scope_rejects_fsz_families_before_cuda() {
         "fsz-complex-cg",
         &[("modpara.def", "NSRCG          0", "NSRCG          1")],
     );
-    let error = Model::prepare(&cg, &cfg()).err().expect("complex FSZ CG");
-    assert!(error.contains("complex Opt requires direct SR"), "{error}");
+    let m = Model::prepare(&cg, &cfg()).unwrap();
+    assert!(m.complex && m.fsz && m.data.modpara.nsrcg == 1);
     assert!(Model::prepare_physcal(&cg, &cfg(), None).unwrap().fsz);
     fs::remove_dir_all(cg.parent().unwrap()).unwrap();
     // C rejects an odd 2Sz other than -1 (readdef.c:697); so does the shared
