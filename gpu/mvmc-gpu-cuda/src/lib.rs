@@ -33,8 +33,8 @@ use tenferro_ext::raw_exec::{Fmad, RawExec, RawModule};
 /// [`Fmad::Disabled`] (#763); `fmad_probe` (`fmad_probe.cuh`) checks it on the device.
 pub(crate) fn load_module<'s>(
     exec: &RawExec<'_, 's>,
-    source: &'static str,
-    kernels: &[&'static str],
+    source: &str,
+    kernels: &[&str],
 ) -> tenferro_tensor::Result<RawModule<'s>> {
     exec.module(source, kernels, Fmad::Disabled)
 }
@@ -45,14 +45,88 @@ mod fmad_tests {
     use tenferro_ext::raw_exec::{with_raw_exec, Arg, Fmad};
     use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
+    #[test]
+    #[ignore = "requires CUDA and NVRTC"]
+    fn module_artifacts_across_processes() {
+        const CHILD: &str = "MVMC_TEST_MODULE_CACHE_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+            let counts = |e: &CudaEngine| {
+                let rt = e.runtime();
+                (
+                    rt.compile_attempts(),
+                    rt.artifact_cache_hits(),
+                    rt.module_loads(),
+                )
+            };
+            let mut before = counts(&engine);
+            // Use the production loader and a small real kernel. Keep both strings
+            // alive so equal source bytes at distinct addresses must share a module.
+            let src = include_str!("fmad_probe.cuh").to_owned();
+            let copy = src.clone();
+            // Both in-memory and on-disk hits increment artifact_cache_hits.
+            for (scope, source) in [&src, &copy].into_iter().enumerate() {
+                let value = probe(&mut engine, source, &["fmad_probe"], None);
+                assert_eq!(value, 0.0, "artifact must preserve separate rounding");
+                let now = counts(&engine);
+                let delta = (now.0 - before.0, now.1 - before.1, now.2 - before.2);
+                let expected = match (scope, case.as_str()) {
+                    (1, _) => (0, 1, 0),
+                    (0, "cold" | "disabled") => (1, 0, 1),
+                    (0, "warm") => (0, 1, 1),
+                    _ => panic!("unknown cache case {case}"),
+                };
+                assert_eq!(
+                    delta, expected,
+                    "{case} scope {scope}: compiles, artifact hits, loads"
+                );
+                before = now;
+            }
+            println!("verified cache case {case}");
+            return;
+        }
+
+        // Isolate both the cache and the environment from parallel GPU tests.
+        let dir = std::env::temp_dir().join(format!(
+            "mvmc-nvrtc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        for case in ["cold", "warm", "disabled", "disabled"] {
+            let cache = if case == "disabled" {
+                std::path::Path::new("none")
+            } else {
+                &dir
+            };
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "fmad_tests::module_artifacts_across_processes",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env("TENFERRO_CUDA_ARTIFACT_CACHE", cache)
+                .env_remove("TENFERRO_CUDA_ARTIFACT_CACHE_MIB")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(&format!("verified cache case {case}")),
+                "{case}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Evaluate `a * b + c` in `fmad_probe` of a module loaded by [`load_module`] (production,
     /// `fmad == None`) or compiled with an explicit control setting.
-    fn probe(
-        engine: &mut CudaEngine,
-        source: &'static str,
-        kernels: &[&'static str],
-        fmad: Option<Fmad>,
-    ) -> f64 {
+    fn probe(engine: &mut CudaEngine, source: &str, kernels: &[&str], fmad: Option<Fmad>) -> f64 {
         let a = 1.0 + f64::powi(2.0, -30);
         let b = 1.0 - f64::powi(2.0, -30);
         with_raw_exec(engine, "mvmc.fmad.probe", |exec| {
