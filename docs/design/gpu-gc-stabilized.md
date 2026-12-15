@@ -1,7 +1,7 @@
 # Resident first-step stabilized grand-canonical Lanczos
 
 [Issue #824](https://github.com/AtelierArith/mvmc-rs/issues/824)
-covers the broader stabilized estimator. This driver handles 2–32 sites
+covers the broader stabilized estimator. This driver handles 2–256 sites
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires a fixed seed,
 positive NDataQtySmp and NSplitSize 1. The CPU GC validator checks the
@@ -38,7 +38,7 @@ For L ≤ 10 the compact table has 4^L slots. General pairing uses the even-pari
 antiparallel pairing visits binomial(2L, L) balanced states before
 projection. The host uses the CPU GC Hamiltonian visitor and symmetry
 checks to construct ordered sparse rows for these keys. The enumerated
-representation grows exponentially, so 11–32 sites use the streamed
+representation grows exponentially, so 11–256 sites use the streamed
 evaluator described below. Both paths keep the original occupation mask
 in traces and refinement requests.
 
@@ -210,7 +210,7 @@ cargo nextest run --locked --run-ignored all --no-capture -E 'test(stabilized_gc
 cargo nextest run --locked --features gc-refinement --run-ignored all --no-capture -E 'test(stabilized_gc)'
 ```
 
-## Streamed powers on 11–32 sites (#989, #1057)
+## Streamed powers on 11–256 sites (#989, #1057)
 
 One warp follows the chain through the ordered Hamiltonian rows needed for
 Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
@@ -223,12 +223,14 @@ The same resident Pfaffian and cancellation bounds serve both drivers.
 The device saves three phase/log triples per coefficient sample, plus one
 eight-byte scratch slot per sample for row indices and later the energy
 series. It recomputes fitted amplitudes in the final chain. No allocation
-scales with the 4^L joint masks. The host computes signed differences of
-bit-reversed masks in 128 bits. Each hop record stores two single-bit
-endpoints and a complex coefficient. CUDA forms the combined flip and
-crossing masks with integer arithmetic. Refinement uses raw 64-bit words
-for the current and proposed occupations. An explicit initialization flag
-allows every even mask, including a fully occupied 32-site configuration.
+scales with the 4^L joint masks. To order the targets,
+the host compares the first changed label, then the second in opposite
+order. Insertions at the earliest label come before the diagonal and
+removals at the earliest label come after it. A record holds two
+one-based labels and a complex coefficient. CUDA removes the source
+and counts occupied orbitals below both endpoints across all words
+before inserting the target. An explicit initialization flag allows
+every even mask, including a fully occupied 256-site configuration.
 At 17–24 sites the shared Pfaffian matrix and two vectors grow to
 (48² + 2 × 48) complex doubles, or 38,400 bytes. Computation grows with
 the number of reachable two-hop paths and projection planes. The [16-site C fixtures](../../tests/fixtures/gc_824/README.md#sixteen-site-mobile-inputs-989)
@@ -301,3 +303,41 @@ four synchronizations.
 |---|---:|---:|---:|---:|---:|
 | General 32 | 16 | 2.84 | 9307 | 66,664 | 2,736 |
 | Antiparallel 32 | 32 | 1.55 | 7020 | 66,792 | 4,272 |
+
+## Multiword GC occupations (#1065)
+
+For 33–256 sites the two spin populations share a contiguous array of
+W = ceil(2L/64) words. Both stabilized drivers use the same CUDA bit
+operations for Pauli exclusions and fermion signs. The GC sampler retains
+the conditional draws for projected spin exchange and parity completion.
+The largest shared matrix has order 48 through 128 sites and order 40
+above that. A larger occupied block uses the same device scratch region
+as in #1061, sized for all 2L orbitals. At 256 sites this costs 4 MiB.
+
+The saved state at a cancellation includes both complete keys. Extra
+word pairs temporarily occupy the first 2(W−1) histogram bins. The
+original bins remain on device in the checkpoint and are restored before
+sampling resumes. After the initial report, a decision reads 16(W+1)
+bytes including the original draw and status. The CUDA resume test
+checks both choices, word order, the full histogram bin at N=512, prior
+bin contents and unchanged RNG state and draw count. The CPU exact
+evaluator checks word count, unused high bits and total parity.
+
+| C 1.5.0 input | Samples per chain | Prepare (ms) | Total (ms) | Uploaded bytes | Downloaded bytes |
+|---|---:|---:|---:|---:|---:|
+| [Antiparallel 40](../../tests/fixtures/gc_824/ap40/README.md) | 8 | 2.92 | 14,401 | 103,792 | 2,096 |
+| [General 65](../../tests/fixtures/gc_824/general65/README.md) | 8 | 8.91 | 12,414 | 272,336 | 2,496 |
+| [Antiparallel 256](../../tests/fixtures/gc_824/ap256/README.md) | 8 | 45.30 | 15,468 | 4,196,800 | 5,552 |
+
+These single test-profile runs on witch (RTX 3060 device 0, tenferro
+0.14.0) include preparation through the final statistics with an open
+engine. The first two used new modules and shared the GPU with other
+tests. The 256-site case reused the module loaded by the resume test.
+The inputs differ in filling and number of transfers. Each needed two
+uploads, two downloads and four synchronizations without refinement.
+Two diagnostic replays per input, excluded from timings, checked all
+occupation words, RNG states and draw counts. The pilot, moments,
+coefficients, reports and every histogram bin matched the C references
+under the original bounds. At 256 sites the sampled electron counts
+were 24–30. The highest occupied label was 511 in the coefficient
+chain and 506 in the final chain.

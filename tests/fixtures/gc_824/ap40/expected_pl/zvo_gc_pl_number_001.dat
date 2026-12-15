@@ -1,0 +1,91 @@
+# gc_power_lanczos_number source=final error=conditional_fixed_coefficients sites=40 chains=1 samples_per_chain=8 final_samples=8 blocks=4
+# c0_re=1.000000000000000000e+00 c0_im=0.000000000000000000e+00 c1_re=-7.991978661948435647e-01 c1_im=5.796677909289233571e-02
+# summary N_mean N_se N2_mean N2_se N_var total_samples
+summary 6.925000000000000000e+01 4.787135538781690514e-01 4.796500000000000000e+03 6.606247043518733619e+01 9.375000000000000000e-01 8
+# hist N count
+hist 0 0
+hist 1 0
+hist 2 0
+hist 3 0
+hist 4 0
+hist 5 0
+hist 6 0
+hist 7 0
+hist 8 0
+hist 9 0
+hist 10 0
+hist 11 0
+hist 12 0
+hist 13 0
+hist 14 0
+hist 15 0
+hist 16 0
+hist 17 0
+hist 18 0
+hist 19 0
+hist 20 0
+hist 21 0
+hist 22 0
+hist 23 0
+hist 24 0
+hist 25 0
+hist 26 0
+hist 27 0
+hist 28 0
+hist 29 0
+hist 30 0
+hist 31 0
+hist 32 0
+hist 33 0
+hist 34 0
+hist 35 0
+hist 36 0
+hist 37 0
+hist 38 0
+hist 39 0
+hist 40 0
+hist 41 0
+hist 42 0
+hist 43 0
+hist 44 0
+hist 45 0
+hist 46 0
+hist 47 0
+hist 48 0
+hist 49 0
+hist 50 0
+hist 51 0
+hist 52 0
+hist 53 0
+hist 54 0
+hist 55 0
+hist 56 0
+hist 57 0
+hist 58 0
+hist 59 0
+hist 60 0
+hist 61 0
+hist 62 0
+hist 63 0
+hist 64 0
+hist 65 0
+hist 66 0
+hist 67 0
+hist 68 3
+hist 69 0
+hist 70 5
+hist 71 0
+hist 72 0
+hist 73 0
+hist 74 0
+hist 75 0
+hist 76 0
+hist 77 0
+hist 78 0
+hist 79 0
+hist 80 0
+# block global_block_id count sum_N sum_N2
+block 0 2 1.360000000000000000e+02 9.248000000000000000e+03
+block 1 2 1.400000000000000000e+02 9.800000000000000000e+03
+block 2 2 1.400000000000000000e+02 9.800000000000000000e+03
+block 3 2 1.380000000000000000e+02 9.524000000000000000e+03
