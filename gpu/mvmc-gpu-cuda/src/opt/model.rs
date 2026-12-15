@@ -69,10 +69,12 @@ pub(super) struct Model {
     pub exchange: f64,
     /// C 1.5.0 projected update path (4-6), or zero for ordinary sampling.
     pub projected_path: i32,
-    /// C `AllComplexFlag != 0` (#678): `parameters`, `weights` and `energies`
+    /// Device storage is complex for BackFlow and complex inputs (#678): `parameters`, `weights` and `energies`
     /// hold interleaved (re, im) pairs and `flags` the `2*np` real/imaginary
     /// component flags (C `OptFlag`). Projection factors use the real parts.
     pub complex: bool,
+    /// C AllComplexFlag, independent of the BackFlow storage format.
+    input_complex: bool,
     /// General orbitals / FSZ (C `iFlgOrbitalGeneral`, #714). Walker slots
     /// hold `rs = site + spin*ns`; the Slater tables `pa`/`pb`/`sa`/`sb` cover
     /// the full `2ns x 2ns` orbital matrix; `operators` hold `rs` positions.
@@ -208,7 +210,11 @@ impl Model {
             .collect()
     }
 
-    /// SR dimension: `np` real parameters, or C's `2*NPara` in complex mode.
+    pub fn real_backflow_cg(&self) -> bool {
+        self.complex && !self.input_complex && self.data.modpara.nsrcg != 0
+    }
+
+    /// Device SR storage dimension: `np` real parameters, or C's `2*NPara` in complex mode.
     pub fn sr_dimension(&self) -> usize {
         self.lanes() * self.np
     }
@@ -273,11 +279,6 @@ impl Model {
                  execution, and general orbitals for 2Sz != 0"
                     .into(),
             );
-        }
-        // Both orbital families use the stacked SR derivatives for complex
-        // parameters. BackFlow has a separate parameter layout and weights.
-        if !physcal && m.nsrcg != 0 && data.backflow.is_some() {
-            return Err("resident GPU BackFlow Opt requires direct SR (NSRCG=0)".into());
         }
         let seed = mvmc_core::resolve_rnd_seed(m.rnd_seed, config.seed, 0, &SingleProcessReducer)?;
         data.modpara.rnd_seed = seed;
@@ -450,7 +451,7 @@ impl Model {
         {
             return Err("resident GPU projection supports Gutzwiller/Jastrow/DH2/DH4".into());
         }
-        // C setmemory.c: OptTrans = Para + NProj + NRBM + NSlater, one weight
+        // C setmemory.c: OptTrans = Para + NProj + NRBM + NProjBF + NSlater, one weight
         // per sector of NQPFull = NQPFix * NQPOptTrans (readdef.c:984-1017).
         let slater_end = np - nopt.min(np);
         if nopt > 0
@@ -625,7 +626,7 @@ impl Model {
                     if i >= ns || j >= ns || oi[i][j] < 0 || oi[j][i] < 0 {
                         return Err("invalid orbital/translation mapping".into());
                     }
-                    // C setmemory.c: Slater = Para + NProj + NRBM.
+                    // C setmemory.c: Slater = Para + NProj + NRBM + NProjBF.
                     let a = data.slater_offset() + oi[i][j] as usize;
                     let b = data.slater_offset() + oi[j][i] as usize;
                     if a >= slater_end || b >= slater_end {
@@ -967,6 +968,7 @@ impl Model {
             exchange,
             projected_path,
             complex,
+            input_complex,
             fsz,
             nup,
             spin_free,

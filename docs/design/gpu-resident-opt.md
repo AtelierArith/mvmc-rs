@@ -356,7 +356,7 @@ Rust CPU C-order FSZ path. The physics is C's real FSZ path
   Real and complex walkers use the same local mask, including KondoGC
   and weighted local and pair flips (#1027).
 - **Not supported with FSZ** (rejected before allocation): RBM (C FSZ has
-  none) and SR-CG with BackFlow.
+  none).
   Normal orbitals with `2Sz≠0` or `NExUpdatePath=3` stay
   rejected, because C requires general orbitals for them
   (`readdef.c:691-696`; the normal C sampler has no local spin flip).
@@ -410,7 +410,7 @@ path (`AllComplexFlag≠0`):
 - **Gauge.** C `SyncModifiedParameter` with complex parameters (`opt_gauge_c`):
   `shiftGJ` on the real parts, then the Slater block scaled by
   `D_AmpMax / max|z|` (`cabs`).
-- Complex Opt supports direct SR and SR-CG (#1109) except for BackFlow, which requires direct SR. PhysCal ignores `NSRCG`.
+- Complex Opt supports direct SR and SR-CG (#1109), including BackFlow (#1113). PhysCal ignores `NSRCG`.
   A complex `ParaQPTrans` weight in real mode stays rejected; C's real path
   and Julia GPU take its real part.
 
@@ -762,7 +762,7 @@ the CPU port (`SampledSrOperator::solve_variant` and `stochastic_opt_cg`).
   fallback a failed solve aborts with `NSRCGAbortOnFail`; with it, the run
   aborts only when the fallback solve fails too.
 - **RescaleSmat** (`:772-875`, called before `StochasticOptCG_real` by
-  `stcopt_cg.c:58-61`). The Slater block is `Para + NProj + NRBM` to
+  `stcopt_cg.c:58-61`). The Slater block is `Para + NProj + NRBM + NProjBF` to
   `+ NSlater`, before OptTrans (`cg::rescale_block`). The host skips the
   kernels where C returns at once (`NProj <= 0`, `NProj >= NPara`,
   `NSlater <= 0`). `cg_rescale` forms C's `get_absmax` over the projection
@@ -772,7 +772,7 @@ the CPU port (`SampledSrOperator::solve_variant` and `stochastic_opt_cg`).
   recomputes the Slater variance, and divides the device Slater parameters by
   `rescaleO`. `cg_rescale_samples` scales the stored derivatives. The
   derivatives are recomputed at the next observation, as in C.
-- **Scope.** Real and complex normal and general orbitals support CG. BackFlow Opt requires direct SR.
+- **Scope.** Real and complex normal and general orbitals support CG. BackFlow Opt supports both solvers (#1113).
 
 **Validation** (`opt::cg_tests`, #694). The checks of the plain solve apply
 to each solve, with these additions:
@@ -958,7 +958,7 @@ C 1.5.0 (`fbe4d1da`) collects real general-orbital derivatives in
 CG by `NSRCG` and its real variant by `AllComplexFlag`. Resident Opt
 now sends those same real derivative rows to the existing GPU CG solver.
 `NSRCG 1` selects plain CG and `NSRCG 2` selects diagonal scaling.
-Both retain the sampled rows even for `NStore 0`. BackFlow Opt requires direct SR.
+Both retain the sampled rows even for `NStore 0`. BackFlow Opt supports both solvers (#1113).
 PhysCal ignores the solver selection.
 
 For a CLI check from `gpu/mvmc-gpu-cuda`, copy either
@@ -1064,3 +1064,38 @@ in microseconds per pair.
 
 Keep the two products on the tenferro stream with device-side early
 return. Public TensorDot cannot use the solver's device stop flag.
+
+### BackFlow SR-CG (#1113)
+
+BackFlow uses complex storage for both input types. For real input the
+solver uses the C real dimension for the iteration cap, zeros imaginary
+derivatives and excludes the padding slots from the variance cut. It
+contracts only the real sample rows. Complex input keeps both stacks and
+the per-component optimization flags. Rescaling skips the BackFlow
+parameters between the projections and Slater block and stops before
+OptTrans. Normal orbitals can use sample reweighting.
+
+The same guarded products as [complex SR-CG](#complex-sr-cg-1109) keep
+the convergence decision and covariance correction on device. Public
+tenferro 0.14 TensorDot cannot condition these contractions on that flag.
+The [CPU replay](backflow-cg.md) traces differences from C 1.5.0 through
+tenferro LU and the sampled products, including recovery with DiagScale.
+
+Run the following in `gpu/mvmc-gpu-cuda` with CUDA available.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 --success-output immediate \
+  -E 'test(resident_cg_backflow) | test(resident_backflow_cg)'
+```
+
+The CPU comparison uses 64 identical GPU samples for each solve, covering
+real and complex normal, fixed-spin and free-spin general orbitals, with
+and without rescaling. A one-iteration limit tests failure of both solves.
+The normal rescaling cases inject nonuniform weights and a zero-weight
+sample with NaN data. At a cap of 40, real fixed-spin CG records −41
+and the DiagScale retry converges on both CPU and GPU.
+On RTX 3060 the repeated seed 79 run after seed 83 took 117 and 262 ms
+for real and complex normal orbitals, 163 and 171 ms for real fixed and
+complex free general orbitals (20 DiagScale updates, 64 walkers, interval
+16, warmup 32). These loop times exclude setup and result retrieval.
+Each loop recorded zero uploads, zero downloads and one synchronization.

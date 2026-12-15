@@ -62,16 +62,15 @@ pub(super) fn iteration_limit(max_iter: i64, np: usize) -> Result<usize, String>
 /// Slater block `[start, end)` that `Rescale4SRCG` rescales, or `None`
 /// where C returns before rescaling for any sample (`NProj <= 0`,
 /// `NProj >= NPara` or `NSlater <= 0`, stcopt_cg_impl.c:787-789). Para is
-/// `Proj | RBM | Slater | OptTrans` (`NProjBF = 0`).
+/// `Proj | RBM | ProjBF | Slater | OptTrans`.
 pub(super) fn rescale_block(
     nproj: usize,
-    nrbm: usize,
+    start: usize,
     nopt: usize,
     np: usize,
 ) -> Option<(usize, usize)> {
-    let start = nproj + nrbm;
     let end = np.checked_sub(nopt)?;
-    (nproj > 0 && nproj < np && end > start).then_some((start, end))
+    (nproj > 0 && start >= nproj && end > start).then_some((start, end))
 }
 
 impl CgBuffers {
@@ -122,7 +121,10 @@ impl State {
         let np = m.sr_dimension();
         let lanes = m.lanes();
         let w = self.samples;
-        let rows = lanes * w;
+        // Real BackFlow still uses the interleaved parameter layout, but
+        // C forms its real covariance from just the first sample stack.
+        let stacks = if m.real_backflow_cg() { 1 } else { lanes };
+        let rows = stacks * w;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let vec = exec.ptr(&cg.vec)?;
         let at = |k: usize| Arg::P(at8(vec, k * np));
@@ -149,7 +151,7 @@ impl State {
                     p(&b.local_energy)?,
                     i(np),
                     i(w),
-                    i(lanes),
+                    i(stacks),
                     weights,
                     total,
                 ],
@@ -160,7 +162,7 @@ impl State {
             // stcopt_cg.c:58-61: Rescale4SRCG before StochasticOptCG.
             if let Some((start, end)) = mp
                 .rescale_smat
-                .then(|| rescale_block(m.nproj, m.nrbm, m.nopt, m.np))
+                .then(|| rescale_block(m.nproj, m.data.slater_offset(), m.nopt, m.np))
                 .flatten()
             {
                 let (start, end) = (lanes * start, lanes * end);
@@ -225,6 +227,7 @@ impl State {
                     Arg::I(max_iter),
                     p(&self.resident.error)?,
                     i(usize::from(diag)),
+                    Arg::I(m.real_backflow_cg().into()),
                 ],
             )?;
             // q = S v into `out`, for v = d (ordinary) or x (refresh, DiagScale start).

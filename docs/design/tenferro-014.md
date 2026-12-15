@@ -9,6 +9,9 @@ moves CPU kernels to colmat 0.36 and tlinalg 0.16. Resolve the root workspace,
 
 ## CPU
 
+The [BackFlow CG replay](backflow-cg.md) separates rounding in tenferro LU
+from the subsequent sampled products. Both operations retain tenferro 0.14.
+
 | Call site | Decision |
 | --- | --- |
 | `mvmc-core/src/sr/tenferro.rs`, `tenferro_measurement.rs` | Keep serial engines and borrowed contractions. The [lock-free dot path](https://github.com/tensor4all/tenferro-rs/pull/2964) is upstream. Remeasure the CG operand order and AVX cleanup before dropping the workarounds from #753. |
