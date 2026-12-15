@@ -1,5 +1,11 @@
 __device__ void stabilized_ess(int count, const double* series, double mean, double* result) {
   const int tid = threadIdx.x;
+  // A failed bootstrap leaves the series unwritten. All lanes see the
+  // same mean, including the negative infinity failure sentinel.
+  if (!isfinite(mean)) {
+    if (!tid) result[36] = mean;
+    return;
+  }
   // The accumulated mean can drift even for a constant chain (#1086).
   bool constant = isfinite(series[0]);
   for (long long i = tid; i < count; i += blockDim.x)
@@ -33,5 +39,5 @@ __device__ void stabilized_ess(int count, const double* series, double mean, dou
     __syncthreads();
     if (done) break;
   }
-  if (!tid) result[36] = isfinite(mean) ? count / fmax(1.0, 2 * pairs - 1) : mean;
+  if (!tid) result[36] = count / fmax(1.0, 2 * pairs - 1);
 }

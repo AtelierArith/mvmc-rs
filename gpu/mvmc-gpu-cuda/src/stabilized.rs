@@ -817,6 +817,10 @@ impl CanonicalLanczos {
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+        let effective_samples = values[FINAL_LEN - 1];
+        if !effective_samples.is_finite() || effective_samples <= 0. {
+            return Err("failed stabilized final chain".into());
+        }
         let energies = values[4..4 + 2 * self.blocks]
             .as_chunks::<2>()
             .0
@@ -824,10 +828,6 @@ impl CanonicalLanczos {
             .map(|&[re, im]| num_complex::Complex64::new(re, im))
             .collect::<Vec<_>>();
         let statistics = fit.statistics(&energies, total)?;
-        let effective_samples = values[FINAL_LEN - 1];
-        if !effective_samples.is_finite() || effective_samples <= 0. {
-            return Err("failed stabilized final chain".into());
-        }
         Ok(CanonicalReport {
             chains: self.chains,
             samples: self.samples,

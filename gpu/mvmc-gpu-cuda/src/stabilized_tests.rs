@@ -1368,3 +1368,37 @@ fn stabilized_requires_zero_reweight_before_cuda_setup() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_compact_bootstrap_exhaustion_matches_streamed_and_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stabilized_809/sparse8");
+    let (mut data, _) = mvmc_core::ExpertInput::parse_namelist(root.join("namelist.def"))
+        .unwrap()
+        .load_fixed_phys_cal(&root.join("initial.def"))
+        .unwrap();
+    let control = std::fs::read_to_string(root.join("control.dat")).unwrap();
+    // There is just one nonzero key. Both seeds give a rank-one fit,
+    // but only 5824 finds that key in the independent final bootstrap.
+    for limit in [1024, 0] {
+        data.modpara.rnd_seed = 3624;
+        let failed = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+        assert_eq!(failed.streamed, limit == 0);
+        let err = failed.run(&mut engine).err().expect("exhausted starts");
+        assert!(err.contains("failed stabilized final chain"), "{err}");
+        data.modpara.rnd_seed = 5824;
+        let valid = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+        let report = valid.run(&mut engine).unwrap();
+        // Rank one with eight equal unit energies and four jackknife blocks.
+        crate::numerical_comparison::assert_numeric_text(
+            &report.format_report(),
+            &control,
+            1e-13,
+            1e-13,
+            &[8],
+            "sparse8",
+        );
+    }
+}

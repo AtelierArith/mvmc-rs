@@ -114,3 +114,41 @@ fn canonical_stabilized_cli_seed_overrides_modpara_and_matches_c() {
         run("real", 2, None, Some(seed));
     }
 }
+
+#[test]
+fn exhausted_final_bootstrap_writes_no_report() {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/stabilized_809/sparse8");
+    let work = Work(std::env::temp_dir().join(format!("mvmc-sparse8-{}", std::process::id())));
+    fs::create_dir(&work.0).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mvmc"));
+    cmd.current_dir(&work.0)
+        .arg("-e")
+        .arg(root.join("namelist.def"))
+        .arg(root.join("initial.def"))
+        .arg("--out-dir")
+        .arg(&work.0);
+    let failed = cmd.output().unwrap();
+    let msg = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && msg.contains("Lanczos final bootstrap exhausted"),
+        "{msg}"
+    );
+    let report = work.0.join("zvo_pl_out_001.dat");
+    assert!(!report.exists());
+    let valid = cmd.args(["--seed", "5824"]).output().unwrap();
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    // Rank one with eight equal unit energies and four jackknife blocks.
+    numerical_comparison::assert_numeric_text(
+        &fs::read_to_string(report).unwrap(),
+        &fs::read_to_string(root.join("control.dat")).unwrap(),
+        1e-13,
+        1e-13,
+        &[8],
+        "sparse8",
+    );
+}

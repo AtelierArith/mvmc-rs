@@ -203,9 +203,12 @@ extern "C" __global__ void final_stabilized(
       sector.initial(rng, occ);
       if (isfinite(density[index.row(occ)])) break;
     }
-    mean = isfinite(density[index.row(occ)]) ? 0.0 : log(0.0);
+    // On exhaustion no series exists. Pass the failure to all lanes
+    // through the shared mean before the ESS reduction.
+    const bool initialized = isfinite(density[index.row(occ)]);
+    mean = initialized ? 0.0 : log(0.0);
     rcx block = rc(0, 0);
-    for (StabilizedSchedule step(warm, interval); step.sample < count; step.advance()) {
+    for (StabilizedSchedule step(warm, interval); initialized && step.sample < count; step.advance()) {
       double u = sector.propose(rng, occ, trial);
       sector.commit(occ, trial, u, density[index.row(occ)], density[index.row(trial)]);
       if (step.measure()) {
