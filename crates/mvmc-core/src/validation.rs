@@ -590,13 +590,25 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
             || !data.n_body_inter_all.is_empty()
             || (data.transfer_terms.is_empty() && data.inter_all_terms.is_empty())
             || (data.ls_transfer_terms.is_empty() && data.ls_inter_all_terms.is_empty())
-            || data.ls_transfer_terms.iter().any(|t| {
+        {
+            return Err("LsTrans/LsInterAll require first-step stabilized real PhysCal with nonempty spin-conserving Trans/InterAll operators and no Green functions".into());
+        }
+        // C 1.5.0 readdef.c checks H and H' before Pauli exclusions can hide a bad term.
+        for (prefix, transfer, inter_all) in [
+            ("physical ", &data.transfer_terms, &data.inter_all_terms),
+            ("Ls", &data.ls_transfer_terms, &data.ls_inter_all_terms),
+        ] {
+            if let Some(row) = transfer.iter().position(|t| {
                 t.spin1 != t.spin2
                     || t.value.im != 0.
                     || !t.value.is_finite()
                     || [t.site1, t.site2].iter().any(|i| !(0..p.nsite).contains(i))
-            })
-            || data.ls_inter_all_terms.iter().any(|t| {
+            }) {
+                return Err(format!(
+                    "{prefix}Trans row {row} requires valid sites and a finite real spin-conserving term"
+                ));
+            }
+            if let Some(row) = inter_all.iter().position(|t| {
                 t.value.im != 0.
                     || !t.value.is_finite()
                     || [t.site0, t.site1, t.site2, t.site3]
@@ -606,9 +618,11 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
                     || t.spin2 != t.spin3
                     || !matches!(t.spin0, 0 | 1)
                     || !matches!(t.spin2, 0 | 1)
-            })
-        {
-            return Err("LsTrans/LsInterAll require first-step stabilized real PhysCal with nonempty spin-conserving Trans/InterAll operators and no Green functions".into());
+            }) {
+                return Err(format!(
+                    "{prefix}InterAll row {row} requires valid sites and a finite real spin-conserving term"
+                ));
+            }
         }
     } else if p.lanczos_step == 2 || (stabilized && !p.grand_canonical) {
         validate_krylov_model(data)?;
