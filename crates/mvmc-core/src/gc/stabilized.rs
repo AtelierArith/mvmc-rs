@@ -520,7 +520,7 @@ impl Model for Grand<'_> {
             return Ok(FinalValue::NumericZero("GC numeric zero"));
         }
         let values: Vec<_> = basis.into_iter().map(|v| v.value).collect();
-        Ok(combine(self, x, coeff, &values))
+        combine(self, x, coeff, &values)
     }
 
     #[cfg(feature = "gc-refinement")]

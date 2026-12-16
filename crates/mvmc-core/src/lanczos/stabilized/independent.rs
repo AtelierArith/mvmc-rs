@@ -71,25 +71,24 @@ impl Stream {
     }
 }
 
-fn basis(model: &Canonical<'_>, x: &[usize]) -> Result<[Bounded; 2], String> {
+pub(super) fn basis(model: &Canonical<'_>, x: &[usize]) -> Result<[Bounded; 2], String> {
     let base = |y: &[usize]| model.powers(y, 0).expect("order zero has no Hamiltonian")[0];
     let mut psi = base(x);
     psi.finish()?;
     let mut image = Bounded::ZERO;
-    visit_canonical_row(model.data, x, true, |y, w| image.add_weight(base(y), w));
+    model
+        .prime
+        .as_ref()
+        .expect("independent H′")
+        .visit_row(x, |y, w| image.add_weight(base(y), w))?;
     image.finish()?;
     Ok([psi, image])
 }
 
-pub(super) fn final_value(
-    model: &Canonical<'_>,
-    x: &[usize],
-    coeff: &[Amplitude],
-) -> Result<FinalValue, String> {
-    let q = basis(model, x)?;
+pub(super) fn image(model: &Canonical<'_>, x: &[usize]) -> Result<([Bounded; 2], usize), String> {
     let mut r = [Stream::EMPTY, Stream::EMPTY];
     let mut status = Ok(());
-    visit_canonical_row(model.data, x, false, |y, w| {
+    let count = visit_canonical_row(model.data, x, false, |y, w| {
         if status.is_err() {
             return;
         }
@@ -103,8 +102,18 @@ pub(super) fn final_value(
         }
     });
     status?;
+    Ok((r.map(Stream::finish), 2 * count))
+}
+
+pub(super) fn final_value(
+    model: &Canonical<'_>,
+    x: &[usize],
+    coeff: &[Amplitude],
+) -> Result<FinalValue, String> {
+    let q = basis(model, x)?;
+    let (r, _) = image(model, x)?;
     let amp = bounded::sum(&q, coeff)?;
-    let image = bounded::sum(&r.map(Stream::finish), coeff)?;
+    let image = bounded::sum(&r, coeff)?;
     // Lines 832–845 and independent_driver.c:358. Both absent and
     // unresolved Phi are nodes. Only an absent H Phi gives zero energy.
     if amp.value.is_zero() {

@@ -52,6 +52,7 @@ pub(super) struct Canonical<'a> {
     // powers by both the number of entries and the size of a Fock key.
     pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Bounded>>>,
     pub data: &'a ExpertModeData,
+    pub prime: Option<IndependentRows>,
     pub classic: Option<(ClassicRows, ClassicDiagonal)>,
     pub planes: StabilizedPlanes<'a>,
 }
@@ -132,15 +133,6 @@ impl Canonical<'_> {
         }
         Ok(result)
     }
-
-    fn basis(&self, x: &[usize]) -> [Amplitude; 2] {
-        // The independent basis only computes bare amplitudes. No classic
-        // row is evaluated, so the diagonal sum cannot overflow here.
-        let base = |x: &[usize]| self.powers(x, 0).expect("order zero has no Hamiltonian")[0].value;
-        let mut q = [base(x), Amplitude::ZERO];
-        visit_canonical_row(self.data, x, true, |y, w| q[1].add(base(y).multiply(w)));
-        q
-    }
 }
 impl Model for Canonical<'_> {
     fn initial(&self, rng: &mut Rng) -> Result<Vec<usize>, String> {
@@ -192,7 +184,7 @@ impl Model for Canonical<'_> {
     }
     fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
         if self.data.independent_lanczos() {
-            return Ok(self.basis(x).to_vec());
+            return Ok(independent::basis(self, x)?.map(|v| v.value).to_vec());
         }
         Ok(self
             .powers(x, order)?
@@ -210,17 +202,12 @@ impl Model for Canonical<'_> {
         }
         bounded::combine(&self.powers(x, coeff.len())?, coeff)
     }
-    fn image(&self, x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
-        if !self.data.independent_lanczos() {
-            return (v[1..].to_vec(), 0);
+    fn image(&self, x: &[usize], v: &[Amplitude]) -> Result<(Vec<Amplitude>, usize), String> {
+        if self.prime.is_none() {
+            return Ok((v[1..].to_vec(), 0));
         }
-        let mut h = vec![Amplitude::ZERO; 2];
-        let count = visit_canonical_row(self.data, x, false, |y, w| {
-            for (a, b) in h.iter_mut().zip(self.basis(y)) {
-                a.add(b.multiply(w));
-            }
-        });
-        (h, 2 * count)
+        let (image, count) = independent::image(self, x)?;
+        Ok((image.map(|r| r.value).to_vec(), count))
     }
 }
 
@@ -246,8 +233,23 @@ pub fn visit_canonical_row(
 /// Visit the ordered operator strings before applying occupation-dependent
 /// signs and Pauli exclusions. Each pair moves a bra electron from a to b.
 /// Classic diagonal transfers go through [ClassicDiagonal]. Independent
-/// operators retain every transfer for the C image and operator counts.
+/// operators retain each nonzero transfer. For the bounded H′ use
+/// [IndependentRows::visit_row] to also merge coincident destinations.
 pub fn visit_canonical_terms(
+    data: &ExpertModeData,
+    prime: bool,
+    mut visit: impl FnMut(&[(usize, usize)], C),
+) {
+    if prime {
+        for (_, ops, w) in IndependentRows::new(data).terms() {
+            visit(ops, w);
+        }
+    } else {
+        visit_raw_terms(data, false, visit);
+    }
+}
+
+pub(super) fn visit_raw_terms(
     data: &ExpertModeData,
     prime: bool,
     mut visit: impl FnMut(&[(usize, usize)], C),
@@ -258,7 +260,20 @@ pub fn visit_canonical_terms(
     } else {
         (&data.transfer_terms, &data.inter_all_terms)
     };
-    let classic = !prime && !data.independent_lanczos();
+    let physical_stream = !prime && data.independent_lanczos();
+    let classic = !prime && !physical_stream;
+    let mut visit = |ops: &[(usize, usize)], weight: C| {
+        if physical_stream {
+            // power_lanczos_independent.c:120–144,494, in input order.
+            let mut moves = [(0, 0); 2];
+            for (pair, &(a, b)) in moves.iter_mut().zip(ops.iter().rev()) {
+                *pair = (b, a);
+            }
+            visit(&moves[..ops.len()], weight.conj());
+        } else {
+            visit(ops, weight);
+        }
+    };
     for t in transfer {
         if classic && t.site1 == t.site2 {
             continue;
@@ -279,6 +294,9 @@ pub fn visit_canonical_terms(
             ],
             t.value,
         );
+    }
+    if !classic {
+        return;
     }
     for t in &data.exchange_terms {
         let (i, j) = (t.site1 as usize, t.site2 as usize);

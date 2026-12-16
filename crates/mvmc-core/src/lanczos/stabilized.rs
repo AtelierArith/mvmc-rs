@@ -7,7 +7,7 @@ mod cancellation_tests;
 mod canonical;
 mod rows;
 pub(crate) use rows::compare_destinations;
-pub use rows::ClassicRows;
+pub use rows::{ClassicRows, IndependentRows};
 mod hamiltonian;
 mod independent;
 #[cfg(test)]
@@ -93,8 +93,8 @@ pub(crate) trait Model {
     }
     fn propose(&self, x: &[usize], rng: &mut Rng) -> Result<Vec<usize>, String>;
     fn evaluate(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String>;
-    fn image(&self, _x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
-        (v[1..].to_vec(), 0)
+    fn image(&self, _x: &[usize], v: &[Amplitude]) -> Result<(Vec<Amplitude>, usize), String> {
+        Ok((v[1..].to_vec(), 0))
     }
     fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<FinalValue, String>;
     fn transactional_draws(&self) -> bool {
@@ -175,7 +175,7 @@ pub(crate) fn combine(
     x: &[usize],
     coeff: &[Amplitude],
     v: &[Amplitude],
-) -> FinalValue {
+) -> Result<FinalValue, String> {
     let sum = |values: &[Amplitude]| {
         let mut total = Amplitude::ZERO;
         for (&c, &a) in coeff.iter().zip(values) {
@@ -184,7 +184,10 @@ pub(crate) fn combine(
         total
     };
     let amp = sum(v);
-    FinalValue::Resolved(amp, sum(&model.image(x, v).0).ratio(amp))
+    Ok(FinalValue::Resolved(
+        amp,
+        sum(&model.image(x, v)?.0).ratio(amp),
+    ))
 }
 impl Final {
     fn start(model: &dyn Model, rng: &mut Rng, coeff: &[Amplitude]) -> Result<Self, String> {
@@ -363,7 +366,7 @@ impl Schedule {
             #[cfg(test)]
             trace(&chain.x, &chain.rng);
             let v = &chain.values;
-            let (h, t) = model.image(&chain.x, v);
+            let (h, t) = model.image(&chain.x, v)?;
             terms += t as i64;
             let mut basis = [C::ZERO; 3];
             let mut image = [C::ZERO; 3];
@@ -744,6 +747,7 @@ pub(crate) fn run(
         &gc
     } else {
         canonical = canonical::Canonical {
+            prime: independent.then(|| IndependentRows::new(data)),
             classic: (!independent).then(|| (ClassicRows::new(data), ClassicDiagonal::new(data))),
             data,
             planes: collective_result(

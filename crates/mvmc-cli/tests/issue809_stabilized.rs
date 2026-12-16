@@ -236,8 +236,14 @@ fn stabilized_cancelled_final_proposal_stops_without_a_report() {
 #[test]
 fn stabilized_independent_distinguishes_absent_and_cancelled_images() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    for name in ["scaled", "mixed", "clean", "hollow", "resolved"] {
-        let dir = root.join("krylov_1165").join(name);
+    let cancellation = ["scaled", "mixed", "clean", "hollow", "resolved"];
+    let merges = ["split", "spectator", "zero", "directed", "asymmetric"];
+    for (fixture, name) in cancellation
+        .into_iter()
+        .map(|n| ("krylov_1165", n))
+        .chain(merges.into_iter().map(|n| ("krylov_1166", n)))
+    {
+        let dir = root.join(fixture).join(name);
         let work = Work(
             std::env::temp_dir().join(format!("mvmc-independent-{name}-{}", std::process::id())),
         );
@@ -270,7 +276,11 @@ fn stabilized_independent_distinguishes_absent_and_cancelled_images() {
             );
         } else {
             assert!(
-                msg.contains("independent power-Lanczos failed: nonfinite value"),
+                msg.contains(if name == "asymmetric" {
+                    "non-Hermitian"
+                } else {
+                    "independent power-Lanczos failed: nonfinite value"
+                }),
                 "{name}: {msg}"
             );
             assert!(!report.exists() || fs::read(report).unwrap().is_empty());

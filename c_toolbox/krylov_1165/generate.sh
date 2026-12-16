@@ -10,6 +10,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$src"
 sha256sum -c "$here/sources.sha256"
+if [[ ${4:-} == 1166 ]]; then sha256sum -c "$here/../krylov_1166/sources.sha256"; fi
 f=power_lanczos_independent_driver
 sed -e '1i#include <stdio.h>' \
     -e '358i\    fprintf(stderr,"eval %llu %d %d %d %d %d %d %d ",(unsigned long long)words[0],snapshot->amplitude.q[0].state,snapshot->amplitude.q[1].state,snapshot->amplitude.r[0].state,snapshot->amplitude.r[1].state,snapshot->phi.state,snapshot->h_phi.state,status);' \
@@ -27,7 +28,12 @@ cp "$repo/tests/fixtures/krylov_1160/trans1.def" ls.def
 sed '/^NLanczosStep/cNLanczosStep 1' "$base/modpara.def" >modpara.def
 echo 'NLanczosEstimatorMode 1' >>modpara.def
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-for name in scaled mixed clean hollow same resolved; do
+cases=(scaled mixed clean hollow same resolved)
+if [[ ${4:-} == 1166 ]]; then
+    source "$here/../krylov_1166/cases.sh"
+    cases=(clean split spectator zero directed asymmetric)
+fi
+for name in "${cases[@]}"; do
     mkdir "$out/$name"
     cd "$out/$name"
     awk '$1=="ModPara" {print "ModPara ../modpara.def"; next}
@@ -35,7 +41,7 @@ for name in scaled mixed clean hollow same resolved; do
         "$base/namelist.def" >namelist.def
     echo 'LsTrans ../ls.def' >>namelist.def
     case "$name" in
-        mixed|clean|resolved)
+        mixed|clean|resolved|split|spectator|zero|directed|asymmetric)
             echo 'InterAll interall.def' >>namelist.def
             head -5 ../ls.def | sed '2cNInterAll 3' >interall.def
             cat >>interall.def <<'END'
@@ -43,7 +49,7 @@ for name in scaled mixed clean hollow same resolved; do
 1 0 1 0 3 0 3 0 2 0
 2 0 2 0 3 0 3 0 2 0
 END
-            if [[ "$name" != clean ]]; then
+            if [[ "$name" == mixed || "$name" == resolved ]]; then
                 sed -i '2cNInterAll 5' interall.def
                 echo '0 0 0 0 2 0 2 0 1 0' >>interall.def
                 echo '0 0 0 0 2 0 2 0 -1 0' >>interall.def
@@ -57,6 +63,9 @@ END
             sed '2s/4/1/;6s/1.5/-1/;7,9d' ../ls.def >trans.def ;;
         same) echo 'Trans ../ls.def' >>namelist.def ;;
     esac
+    if [[ ${4:-} == 1166 && "$name" != clean ]]; then
+        merge_case "$name"
+    fi
     # Run in a private input tree. Relative paths match those in the fixtures.
     mkdir -p "$tmp/lanczos2_809" "$tmp/inputs/$name"
     ln -sfn "$base" "$tmp/lanczos2_809/real"
@@ -69,9 +78,11 @@ END
         "$exe" -e namelist.def "$base/zqp_opt.dat" >stdout 2>stderr || code=$?
         echo "$code" >output/status.txt
         case "$name" in
-            mixed|scaled)
+            mixed|scaled|asymmetric)
                 test "$code" -eq 1
-                grep -qF 'Error: independent power-Lanczos failed: nonfinite value.' stderr
+                reason='nonfinite value'
+                if [[ "$name" == asymmetric ]]; then reason='non-Hermitian model'; fi
+                grep -qF "Error: independent power-Lanczos failed: $reason." stderr
                 test -f output/zvo_pl_out_001.dat
                 test ! -s output/zvo_pl_out_001.dat ;;
             *) test "$code" -eq 0 ;;
@@ -82,6 +93,11 @@ END
         cmp "vmc.out.output/$file" "probe.out.output/$file"
         if [[ -s vmc.out.output/$file ]]; then cp "vmc.out.output/$file" "$out/$name/"; fi
     done
+    if [[ "$name" == asymmetric ]]; then continue; fi
+    if [[ ${4:-} == 1166 && "$name" != clean && "$name" != directed ]]; then
+        cmp "$tmp/inputs/clean/stderr" stderr
+        cmp "$out/clean/zvo_pl_out_001.dat" "$out/$name/zvo_pl_out_001.dat"
+    fi
     awk '/^eval / {n++; if(NF!=15)exit 1; $1=n; if(n<=10) print; last=$0}
          END {if(n>10)print last; if(!n)exit 1}' OFS='\t' stderr >"$out/$name/trace.tsv"
 done

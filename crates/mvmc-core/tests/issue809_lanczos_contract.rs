@@ -165,6 +165,13 @@ fn independent_operator_has_a_separate_real_first_step_contract() {
     d.namelist.push(("LsTrans".into(), "ls.def".into()));
     assert!(validate_phys_cal(&d).unwrap_err().contains("LsTrans"));
     d.ls_transfer_terms.push(hop());
+    assert!(validate_phys_cal(&d).unwrap_err().contains("non-Hermitian"));
+    d.transfer_terms.push(TransferTerm {
+        site1: 1,
+        site2: 0,
+        ..hop()
+    });
+    // C validates only physical Trans here. The LsTrans stays one-way.
     validate_phys_cal(&d).unwrap();
     for invalid in [
         TransferTerm { site1: 4, ..hop() },
@@ -192,6 +199,11 @@ fn independent_lanczos_checks_physical_terms_even_when_pauli_blocked() {
     d.modpara.lanczos_estimator_mode = 1;
     d.ls_transfer_terms.push(hop());
     d.transfer_terms.push(hop());
+    d.transfer_terms.push(TransferTerm {
+        site1: 1,
+        site2: 0,
+        ..hop()
+    });
     // (c†_0↑ c_1↑)^2 annihilates every state. The C reader still checks its coefficient.
     let blocked = InterAllTerm {
         site0: 0,

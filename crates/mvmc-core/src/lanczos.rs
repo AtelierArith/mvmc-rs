@@ -11,7 +11,8 @@ pub use guide::format_guide_diagnostic;
 pub use second::output as second_step_output;
 pub use stabilized::{
     stabilized_seed, visit_canonical_row, visit_canonical_terms, ClassicDiagonal,
-    ClassicHamiltonian, ClassicRows, StabilizedFit, StabilizedPlanes, StabilizedStatistics,
+    ClassicHamiltonian, ClassicRows, IndependentRows, StabilizedFit, StabilizedPlanes,
+    StabilizedStatistics,
 };
 
 use num_complex::Complex64;
