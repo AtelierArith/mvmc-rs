@@ -1,6 +1,6 @@
 //! Fixed-sector proposals and absolute H^k amplitudes on sorted Fock states.
 use super::*;
-use crate::observables::{calculate_hamiltonian_diagonal, spin_code};
+use crate::observables::spin_code;
 use crate::sampling::projection::{log_proj_val, make_proj_cnt};
 
 /// Borrow the canonical stabilized estimator's full projection weights
@@ -51,25 +51,26 @@ pub(super) struct Canonical<'a> {
     // powers by both the number of entries and the size of a Fock key.
     pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Amplitude>>>,
     pub data: &'a ExpertModeData,
+    pub diagonal: Option<ClassicDiagonal>,
     pub planes: StabilizedPlanes<'a>,
 }
 
 impl Canonical<'_> {
-    fn powers(&self, x: &[usize], order: usize) -> Vec<Amplitude> {
+    fn powers(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
         if let Some(values) = self.cache.borrow().get(x) {
             if values.len() > order {
-                return values[..=order].to_vec();
+                return Ok(values[..=order].to_vec());
             }
         }
-        let result = self.compute(x, order);
+        let result = self.compute(x, order)?;
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= 4 * 1024 * 1024 / (160 + 8 * x.len()) {
             cache.clear();
         }
         cache.insert(x.to_vec(), result.clone());
-        result
+        Ok(result)
     }
-    fn compute(&self, x: &[usize], order: usize) -> Vec<Amplitude> {
+    fn compute(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
         let data = self.data;
         let n = data.modpara.nsite as usize;
         let mut num = vec![0; 2 * n];
@@ -91,26 +92,45 @@ impl Canonical<'_> {
         }
         result[0] = result[0].project(log_proj_val(&counts, data));
         if order == 0 {
-            return result;
+            return Ok(result);
         }
-        let diag = calculate_hamiltonian_diagonal(&num, data);
+        let diag = self
+            .diagonal
+            .as_ref()
+            .ok_or("missing classic diagonal")?
+            .evaluate(&num)?;
+        let mut status = Ok(());
         visit_canonical_row(self.data, x, false, |y, weight| {
-            for (z, v) in result[1..].iter_mut().zip(self.powers(y, order - 1)) {
+            if status.is_err() {
+                return;
+            }
+            let child = match self.powers(y, order - 1) {
+                Ok(values) => values,
+                Err(e) => {
+                    status = Err(e);
+                    return;
+                }
+            };
+            for (z, v) in result[1..].iter_mut().zip(child) {
                 z.add(v.multiply(weight));
             }
         });
-        for k in 1..=order {
-            let v = result[k - 1].multiply(diag);
-            result[k].add(v);
+        status?;
+        if diag != 0. {
+            for k in 1..=order {
+                let v = result[k - 1].multiply(diag.into());
+                result[k].add(v);
+            }
         }
-        result
+        Ok(result)
     }
 
     fn basis(&self, x: &[usize]) -> [Amplitude; 2] {
-        let mut q = [self.powers(x, 0)[0], Amplitude::ZERO];
-        visit_canonical_row(self.data, x, true, |y, w| {
-            q[1].add(self.powers(y, 0)[0].multiply(w))
-        });
+        // The independent basis only computes bare amplitudes. No classic
+        // row is evaluated, so the diagonal sum cannot overflow here.
+        let base = |x: &[usize]| self.powers(x, 0).expect("order zero has no Hamiltonian")[0];
+        let mut q = [base(x), Amplitude::ZERO];
+        visit_canonical_row(self.data, x, true, |y, w| q[1].add(base(y).multiply(w)));
         q
     }
 }
@@ -166,7 +186,7 @@ impl Model for Canonical<'_> {
         if self.data.independent_lanczos() {
             return Ok(self.basis(x).to_vec());
         }
-        Ok(self.powers(x, order))
+        self.powers(x, order)
     }
     fn image(&self, x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
         if !self.data.independent_lanczos() {
@@ -183,7 +203,7 @@ impl Model for Canonical<'_> {
 }
 
 /// Visit nonzero canonical row terms of H or H′ in C order, excluding
-/// the separate diagonal potential. Occupied spin sites must be sorted.
+/// the separate classic diagonal. Occupied spin sites must be sorted.
 /// The return value counts terms before combining identical endpoints.
 pub fn visit_canonical_row(
     data: &ExpertModeData,
@@ -214,6 +234,8 @@ pub fn visit_canonical_row(
 
 /// Visit the ordered operator strings before applying occupation-dependent
 /// signs and Pauli exclusions. Each pair moves a bra electron from a to b.
+/// Classic diagonal transfers go through [ClassicDiagonal]. Independent
+/// operators retain every transfer for the C image and operator counts.
 pub fn visit_canonical_terms(
     data: &ExpertModeData,
     prime: bool,
@@ -225,7 +247,11 @@ pub fn visit_canonical_terms(
     } else {
         (&data.transfer_terms, &data.inter_all_terms)
     };
+    let classic = !prime && !data.independent_lanczos();
     for t in transfer {
+        if classic && t.site1 == t.site2 {
+            continue;
+        }
         let off = n * spin_code(t.spin1) as usize;
         visit(
             &[(off + t.site1 as usize, off + t.site2 as usize)],

@@ -80,49 +80,84 @@ fn compacted_transfers_replay_c() {
                 value,
             });
         }
-        for limit in [1024, 0] {
-            let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
-            assert_eq!(model.streamed, limit == 0);
-            let mut diag = Diagnostics::default();
-            let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
-            assert_eq!(diag.trace.len(), case.trace.len());
-            for (sample, (got, want)) in diag
-                .trace
-                .chunks_exact(3)
-                .zip(case.trace.chunks_exact(3))
-                .enumerate()
-            {
-                assert_eq!(
-                    got, want,
-                    "{} sample {sample}: occupation, state, draws",
-                    case.name
-                );
-            }
-            case.check_fit(&report, &diag);
-            let before = raw_exec_counters();
-            let start = std::time::Instant::now();
-            let report = model.run(&mut engine).unwrap();
-            let traffic = raw_exec_counters() - before;
-            eprintln!(
-                "{} streamed={} {:?} {traffic:?}",
-                case.name,
-                model.streamed,
-                start.elapsed()
-            );
-            assert_eq!(
-                (
-                    traffic.upload_calls,
-                    traffic.download_calls,
-                    traffic.synchronizations
-                ),
-                (2, 2, 4)
-            );
-            assert_eq!(
-                traffic.download_bytes,
-                (16 * diag.matrices.len() + 37 * 8) as u64
-            );
-            case.check_fit(&report, &diag);
+        check_replay(&mut engine, case, data);
+    }
+}
+
+// #1137. Each real2 configuration has two down electrons and two
+// same-spin pairs. Thus the down diagonal and Hund shifts cancel in C.
+#[test]
+#[ignore = "requires CUDA, C Krylov replay with cancelling diagonal terms"]
+fn coincident_diagonal_replays_c() {
+    use mvmc_expert_parsers::{Spin, TransferTerm};
+    let [case, ..] = cases();
+    let mut data = load(&case);
+    let shift = (1u64 << 54) as f64;
+    for site1 in 0..4 {
+        data.transfer_terms.push(TransferTerm {
+            site1,
+            site2: site1,
+            spin1: Spin::Down,
+            spin2: Spin::Down,
+            value: C::from(shift),
+        });
+        for site2 in site1 + 1..4 {
+            data.hund_terms.push(HundTerm {
+                site1,
+                site2,
+                value: -shift,
+            });
         }
+    }
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    check_replay(&mut engine, &case, data);
+}
+
+fn check_replay(engine: &mut CudaEngine, case: &Case, data: mvmc_core::ExpertModeData) {
+    for limit in [1024, 0] {
+        let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+        assert_eq!(model.streamed, limit == 0);
+        let mut diag = Diagnostics::default();
+        let report = model.execute(engine, None, Some(&mut diag)).unwrap();
+        assert_eq!(diag.trace.len(), case.trace.len());
+        for (sample, (got, want)) in diag
+            .trace
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(case.trace.as_chunks::<3>().0.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                got, want,
+                "{} sample {sample}: occupation, state, draws",
+                case.name
+            );
+        }
+        case.check_fit(&report, &diag);
+        let before = raw_exec_counters();
+        let start = std::time::Instant::now();
+        let report = model.run(engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!(
+            "{} streamed={} {:?} {traffic:?}",
+            case.name,
+            model.streamed,
+            start.elapsed()
+        );
+        assert_eq!(
+            (
+                traffic.upload_calls,
+                traffic.download_calls,
+                traffic.synchronizations
+            ),
+            (2, 2, 4)
+        );
+        assert_eq!(
+            traffic.download_bytes,
+            (16 * diag.matrices.len() + 37 * 8) as u64
+        );
+        case.check_fit(&report, &diag);
     }
 }
 

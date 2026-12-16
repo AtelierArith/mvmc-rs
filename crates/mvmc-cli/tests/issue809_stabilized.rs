@@ -14,7 +14,14 @@ impl Drop for Work {
     }
 }
 
-fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64>, split: bool) {
+#[derive(Debug)]
+enum Change {
+    None,
+    Split,
+    Hund,
+}
+
+fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64>, change: Change) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let base = fixtures.join("lanczos2_809").join(case);
     let oracle = fixtures.join("stabilized_809");
@@ -22,7 +29,7 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         .map(String::from)
         .unwrap_or_else(|| format!("{case}{step}"));
     let work = Work(std::env::temp_dir().join(format!(
-        "mvmc-pl-{name}-{file_seed:?}-{split}-{}",
+        "mvmc-pl-{name}-{file_seed:?}-{change:?}-{}",
         std::process::id()
     )));
     fs::create_dir(&work.0).unwrap();
@@ -53,7 +60,7 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         text = text.replace(line, &format!("RndSeed {seed}"));
     }
     fs::write(path, text).unwrap();
-    if split {
+    if matches!(change, Change::Split) {
         // The C model recovers the original coefficient of 1 via
         // compensation. A naive sum drops it and removes one reverse hop.
         let trans = work.0.join("trans.def");
@@ -64,6 +71,27 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         rows.insert(5, "1 0 0 0 18014398509481984 0");
         rows.insert(7, "1 0 0 0 -18014398509481984 0");
         fs::write(trans, rows.join("\n") + "\n").unwrap();
+    } else if matches!(change, Change::Hund) {
+        // Two down electrons and two equal-spin pairs in every state.
+        // See tests/fixtures/stabilized_809/README.md for C reproduction.
+        let trans = work.0.join("trans.def");
+        let mut input = fs::read_to_string(&trans)
+            .unwrap()
+            .replace("NTransfer      17", "NTransfer 21");
+        let mut hund = String::from(
+            "================\nNHund 6\n================\n=== Hund ===\n================\n",
+        );
+        for i in 0..4 {
+            input.push_str(&format!("{i} 1 {i} 1 18014398509481984 0\n"));
+            for j in i + 1..4 {
+                hund.push_str(&format!("{i} {j} -18014398509481984\n"));
+            }
+        }
+        fs::write(trans, input).unwrap();
+        fs::write(work.0.join("hund.def"), hund).unwrap();
+        let list = work.0.join("namelist.def");
+        let text = fs::read_to_string(&list).unwrap();
+        fs::write(list, format!("{text}Hund hund.def\n")).unwrap();
     }
     if let Some(kind) = independent {
         fs::copy(oracle.join("interall.def"), work.0.join("interall.def")).unwrap();
@@ -109,21 +137,21 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
 fn canonical_stabilized_both_orders() {
     for case in ["real", "complex", "projected", "spin"] {
         for step in 1..=2 {
-            run(case, step, None, None, false);
+            run(case, step, None, None, Change::None);
         }
     }
 }
 #[test]
 fn independent_lanczos_operator() {
     for kind in ["LsTrans", "LsInterAll"] {
-        run("real", 1, Some(kind), None, false);
+        run("real", 1, Some(kind), None, Change::None);
     }
 }
 
 #[test]
 fn canonical_stabilized_cli_seed_overrides_modpara_and_matches_c() {
     for seed in [42, -1] {
-        run("real", 2, None, Some(seed), false);
+        run("real", 2, None, Some(seed), Change::None);
     }
 }
 
@@ -167,5 +195,10 @@ fn exhausted_final_bootstrap_writes_no_report() {
 
 #[test]
 fn stabilized_split_transfer_preserves_the_c_report() {
-    run("real", 2, None, None, true);
+    run("real", 2, None, None, Change::Split);
+}
+
+#[test]
+fn stabilized_diagonal_transfer_and_hund_cancel_before_multiplication() {
+    run("real", 2, None, None, Change::Hund);
 }

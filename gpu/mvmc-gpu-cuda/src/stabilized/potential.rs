@@ -3,21 +3,39 @@
 use mvmc_core::ExpertModeData;
 
 pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), String> {
+    pack_layout(data, packed, None)
+}
+
+// Canonical rows use a single list of signed orbital triples instead of
+// the three site-based families. The GC packer keeps its existing layout.
+pub(super) fn pack_layout(
+    data: &ExpertModeData,
+    packed: &mut Vec<f64>,
+    diagonal: Option<&[(usize, usize, f64)]>,
+) -> Result<(), String> {
     let ns = usize::try_from(data.modpara.nsite)
         .ok()
         .filter(|n| (1..=super::MAX_SITES as usize).contains(n))
         .ok_or("invalid streamed site count")?;
     let l = data.projection_layout();
     let start = packed.len();
+    let [intra, inter, hund] = match diagonal {
+        Some(terms) => [terms.len(), 0, 0],
+        None => [
+            data.coulomb_intra_terms.len(),
+            data.coulomb_inter_terms.len(),
+            data.hund_terms.len(),
+        ],
+    };
     for count in [
         l.n_gutzwiller,
         l.n_jastrow,
         l.n_spinjastrow,
         l.n_dh2,
         l.n_dh4,
-        data.coulomb_intra_terms.len(),
-        data.coulomb_inter_terms.len(),
-        data.hund_terms.len(),
+        intra,
+        inter,
+        hund,
     ] {
         packed
             .push(i32::try_from(count).map_err(|_| "streamed potential count exceeds i32")? as f64);
@@ -78,21 +96,30 @@ pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), S
     packed.extend(params[l.dh2_offset..].iter().map(|v| v.re));
     packed.extend(crate::dh::tables(data, ns)?.into_iter().map(f64::from));
 
-    let site = |i: i64| {
-        if (0..data.modpara.nsite).contains(&i) {
-            Ok(i as f64)
-        } else {
-            Err("invalid diagonal potential site")
+    if let Some(terms) = diagonal {
+        for &(i, j, value) in terms {
+            if i >= 2 * ns || j >= 2 * ns {
+                return Err("invalid diagonal orbital".into());
+            }
+            packed.extend([i as f64, j as f64, value]);
         }
-    };
-    for t in &data.coulomb_intra_terms {
-        packed.extend([site(t.site)?, t.value]);
-    }
-    for t in &data.coulomb_inter_terms {
-        packed.extend([site(t.site1)?, site(t.site2)?, t.value]);
-    }
-    for t in &data.hund_terms {
-        packed.extend([site(t.site1)?, site(t.site2)?, t.value]);
+    } else {
+        let site = |i: i64| {
+            if (0..data.modpara.nsite).contains(&i) {
+                Ok(i as f64)
+            } else {
+                Err("invalid diagonal potential site")
+            }
+        };
+        for t in &data.coulomb_intra_terms {
+            packed.extend([site(t.site)?, t.value]);
+        }
+        for t in &data.coulomb_inter_terms {
+            packed.extend([site(t.site1)?, site(t.site2)?, t.value]);
+        }
+        for t in &data.hund_terms {
+            packed.extend([site(t.site1)?, site(t.site2)?, t.value]);
+        }
     }
     if !packed[start..].iter().all(|v| v.is_finite()) {
         return Err("nonfinite streamed potential".into());
@@ -117,13 +144,14 @@ fn check_potential(ns: usize) {
     const SOURCE: &str = concat!(
         include_str!("../stabilized_potential.cuh"),
         r#"
-extern "C" __global__ void probe(const double* p, double* y, int ns) {
+extern "C" __global__ void probe(const double* p, double* y, int ns, int offset) {
   int key = threadIdx.x;
   unsigned long long bits[3] = {};
   for (int i = 0; i < 2*ns; ++i) {
     if ((key >> (4*(i/ns)+(i%ns)%4)) & 1) bits[i/64] |= 1ULL << (i%64);
   }
-  streamed_potential_words(p, ns, bits, y[2*key], y[2*key+1]);
+  streamed_potential_words(p, ns, bits, y[4*key], y[4*key+1]);
+  streamed_potential_words<true>(p+offset, ns, bits, y[4*key+2], y[4*key+3]);
 }
 "#
     );
@@ -189,12 +217,33 @@ extern "C" __global__ void probe(const double* p, double* y, int ns) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut packed = Vec::new();
     pack(&data, &mut packed).unwrap();
-    let mut actual = [0f64; 512];
+    let offset = packed.len() as i32;
+    // Equal and opposite contributions on the same orbital must cancel
+    // even when its down-spin bit lies in a different word from bit zero.
+    let last = ns as i64 - 1;
+    let big = (1u64 << 54) as f64;
+    for spin in [Spin::Up, Spin::Down] {
+        data.transfer_terms.push(TransferTerm {
+            site1: last,
+            site2: last,
+            spin1: spin,
+            spin2: spin,
+            value: C::from(big),
+        });
+    }
+    data.hund_terms.push(HundTerm {
+        site1: last,
+        site2: last,
+        value: -big,
+    });
+    let diagonal = mvmc_core::lanczos::ClassicDiagonal::new(&data);
+    pack_layout(&data, &mut packed, Some(diagonal.terms())).unwrap();
+    let mut actual = [0f64; 1024];
     with_raw_exec(&mut engine, "stabilized.potential", |exec| {
         let module = crate::load_module(exec, SOURCE, &["probe"])?;
         let input = exec.alloc_f64(packed.len())?;
         let output = exec.alloc_f64(actual.len())?;
-        // SAFETY: 256 threads write one disjoint pair each. Transfers span
+        // SAFETY: 256 threads write two disjoint pairs each. Transfers span
         // exactly the two allocations.
         unsafe {
             exec.upload(exec.ptr(&input)?, &packed)?;
@@ -207,22 +256,25 @@ extern "C" __global__ void probe(const double* p, double* y, int ns) {
                     Arg::P(exec.ptr(&input)?),
                     Arg::P(exec.ptr(&output)?),
                     Arg::I(ns as i32),
+                    Arg::I(offset),
                 ],
             )?;
             exec.download(&mut actual, exec.ptr(&output)?)
         }
     })
     .unwrap();
+    data.hund_terms.pop();
+    data.transfer_terms.clear();
     let mut counts = vec![0; data.projection_layout().n_proj];
-    for (key, row) in actual.as_chunks::<2>().0.iter().enumerate() {
+    for (key, row) in actual.as_chunks::<4>().0.iter().enumerate() {
         let occ: Vec<i64> = (0..2 * ns)
             .map(|i| ((key >> (4 * (i / ns) + (i % ns) % 4)) & 1) as i64)
             .collect();
         mvmc_core::sampling::make_proj_cnt(&mut counts, &occ, &data);
         let proj = mvmc_core::sampling::log_proj_val(&counts, &data);
         let diag = mvmc_core::observables::calculate_hamiltonian_diagonal(&occ, &data).re;
-        // The short sums use identical term order and separate products.
-        for (&a, b) in row.iter().zip([proj, diag]) {
+        // Compare both layouts to the unshifted diagonal for every mask.
+        for (&a, b) in row.iter().zip([proj, diag, proj, diag]) {
             assert!(
                 (a - b).abs() <= 8. * f64::EPSILON * b.abs().max(1.),
                 "mask {key}: {a} != {b}"

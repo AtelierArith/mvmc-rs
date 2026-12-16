@@ -12,7 +12,7 @@ __device__ unsigned streamed_chunk(const unsigned long long (&bits)[N], int i, i
   return x & (0xffffffffu >> (32-width));
 }
 
-template<int N>
+template<bool canonical = false, int N>
 __device__ void streamed_potential_words(const double *p, int ns,
     const unsigned long long (&bits)[N], double &projection, double &diagonal) {
   unsigned up[N], down[N], doubles[N], holes[N];
@@ -74,6 +74,23 @@ __device__ void streamed_potential_words(const double *p, int ns,
   }
   p = neighbors;
   diagonal = 0.;
+  if (canonical) {
+    // C bounded Krylov merges all same-key transitions before scaling.
+    // The first count covers every signed triple in canonical term order.
+    double compensation = 0.;
+    for (int t = 0; t < intra; ++t, p += 3) {
+      const int i = int(p[0]), j = int(p[1]);
+      if (!((bits[i/64] >> (i%64)) & (bits[j/64] >> (j%64)) & 1ULL)) continue;
+      const double value = p[2], updated = __dadd_rn(diagonal, value);
+      const double residual = fabs(diagonal) >= fabs(value)
+          ? __dadd_rn(__dsub_rn(diagonal, updated), value)
+          : __dadd_rn(__dsub_rn(value, updated), diagonal);
+      compensation = __dadd_rn(compensation, residual);
+      diagonal = updated;
+    }
+    diagonal = __dadd_rn(diagonal, compensation);
+    return;
+  }
   for (int t = 0; t < intra; ++t, p += 2)
     diagonal = __dadd_rn(diagonal, __dmul_rn(p[1], streamed_occ(doubles,int(p[0]))));
   for (int t = 0; t < inter; ++t, p += 3) {
