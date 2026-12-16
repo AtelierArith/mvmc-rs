@@ -84,28 +84,30 @@ __device__ rcx krylov_moment(const KrylovValue* x, const double* scale,
 // Add terms after applying coefficients in log scale. Both H^k and
 // the final trial wave function can involve widely separated exponents.
 struct KrylovSum {
-  rcx sum;
-  double peak;
+  KrylovBlockSum center;
+  double peak = log(0.);
 
-  __device__ void add(KrylovValue x, rcx coeff, double scale) {
+  // The streamed traversal cannot revisit an arbitrary row without
+  // recomputing its children. Keep both parts at the running maximum,
+  // including when the uncorrected subtotal cancels.
+  __device__ void add(KrylovValue x, rcx coeff, double scale, bool independent = false) {
     if (rc_zero(coeff) || rc_zero(x.phase)) return;
-    double mag = rc_abs(coeff);
-    double t = x.log_abs + (scale + log(mag));
-    rcx term = rc_mul(x.phase, rc(coeff.re / mag, coeff.im / mag));
-    if (rc_zero(sum)) {
-      sum = term;
+    const double mag = rc_abs(coeff);
+    const double t = x.log_abs + (scale + log(mag));
+    const rcx term = rc_mul(x.phase, rc(coeff.re / mag, coeff.im / mag));
+    if (t > peak) {
+      const double factor = exp(peak-t);
+      center.sum = rc_scale(center.sum, factor);
+      center.correction = rc_scale(center.correction, factor);
       peak = t;
-    } else if (t > peak) {
-      sum = rc_add(rc_scale(sum, exp(peak - t)), term);
-      peak = t;
-    } else {
-      sum = rc_add(sum, rc_scale(term, exp(t - peak)));
     }
+    center.add(rc_scale(term, exp(t-peak)), independent);
   }
 
   __device__ KrylovValue value() const {
+    const rcx sum = center.value();
     if (rc_zero(sum)) return {sum, log(0.0)};
-    double mag = rc_abs(sum);
+    const double mag = rc_abs(sum);
     return {rc(sum.re / mag, sum.im / mag), peak + log(mag)};
   }
 };
