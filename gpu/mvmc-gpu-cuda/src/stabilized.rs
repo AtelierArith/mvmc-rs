@@ -140,7 +140,7 @@ macro_rules! stabilized_kernel {
 }
 pub(crate) use stabilized_kernel;
 
-fn canonical_kernel(sites: i32) -> (std::borrow::Cow<'static, str>, i32) {
+pub(crate) fn canonical_kernel(sites: i32) -> (std::borrow::Cow<'static, str>, i32) {
     stabilized_kernel!(sites, canonical_source)
 }
 const KERNELS: &[&str] = &[
