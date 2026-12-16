@@ -1514,11 +1514,13 @@ fn lanczos_repair_growth_and_zero_recovery() {
     // the actual endpoint. The second component must survive a q=0 refresh.
     for (name, old, end, drift, reference, floor, mask) in [
         ("none", 1., 2., 1., 1., 1., 0),
-        ("reference", 1., 2., 1., 0.0001, 1., 1),
+        ("reference", 1., 2., 1.5, 0.0001, 1., 1),
         ("step", 0.0001, 1., 1., 1., 1., 6),
         ("minimum", 1., 2., 1., 1., 0.0001, 4),
         ("rollback", 1., -1., 1., 0., 1., 1),
         ("recovered", 1., -2., 0.5, 0., 1., 1),
+        ("exchange rollback", 1., -1., 1., 0., 1., 1),
+        ("exchange recovered", 1., -2., 0.5, 0., 1., 1),
         ("failed", 1., 0., 1., 0., 1., 0),
     ] {
         let g = IntervalGeometry {
@@ -1530,11 +1532,19 @@ fn lanczos_repair_growth_and_zero_recovery() {
             ngutz: 0,
             nproj: 0,
         };
+        let exchange = name.starts_with("exchange");
+        let rollback = name.ends_with("rollback");
+        let recovered = name.ends_with("recovered");
+        // The zero packet exchanges up at 0 and down at 1. At the
+        // proposal, q0 refresh makes the total zero. Factoring both
+        // planes then either recovers a finite sum or undoes both moves.
+        let initial = [0, i32::from(exchange)];
         let mut slater = vec![0.; 32];
         for (q, a, b) in [(0, old, 1.), (1, 1., end)] {
             for (i, x) in [(0, a), (1, b)] {
-                slater[q * 16 + i * 4 + 2] = x;
-                slater[q * 16 + 8 + i] = -x;
+                let j = 2 + if exchange { 1 - i } else { 0 };
+                slater[q * 16 + i * 4 + j] = x;
+                slater[q * 16 + j * 4 + i] = -x;
             }
         }
         let factor = |cfg: &[i32]| {
@@ -1547,10 +1557,10 @@ fn lanczos_repair_growth_and_zero_recovery() {
             )
             .unwrap()
         };
-        let cpu = factor(&[0, 0]);
+        let cpu = factor(&initial);
         let inv: Vec<_> = cpu.inv.iter().map(|x| -x).collect();
         let host = IntervalHost {
-            ele: &[0, 0],
+            ele: &initial,
             inv: &inv,
             pf: &[2. * cpu.pf[0], drift * cpu.pf[1]],
             slater: &slater,
@@ -1560,6 +1570,9 @@ fn lanczos_repair_growth_and_zero_recovery() {
             params: &[],
         };
         let mut r = ResidentInterval::prepare(&mut backend, g, &host, 1, 79).unwrap();
+        if exchange {
+            r.set_moves(&mut backend, &[0, 0], 1.).unwrap();
+        }
         r.delayed_updates = false;
         r.repair = mvmc_core::sampling::repair::RepairSettings {
             enabled: true,
@@ -1583,13 +1596,24 @@ fn lanczos_repair_growth_and_zero_recovery() {
             continue;
         }
         let result = r.snapshot(&mut backend).unwrap();
-        let accepted = i32::from(name != "rollback");
-        assert_eq!(result.ele, [accepted, 0], "{name}");
+        let accepted = i32::from(!rollback);
+        assert_eq!(
+            result.ele,
+            if rollback { initial } else { [1, 0] },
+            "{name}"
+        );
         assert_eq!(r.accepted(&mut backend).unwrap(), [accepted], "{name}");
         let mut stats = [0u64; 8];
         let mut inverse = [0f64; 8];
+        let mut history = [0f64; 8];
+        let mut occ = [0i32; 4];
+        // SAFETY: one walker, two planes. History follows eight u64 counters,
+        // then four per-plane arrays (reference, minimum, old, mask).
         with_raw_exec(&mut backend, "repair.check", |exec| unsafe {
-            exec.download(&mut stats, exec.ptr(r.history.as_ref().unwrap())?)?;
+            let ptr = exec.ptr(r.history.as_ref().unwrap())?;
+            exec.download(&mut stats, ptr)?;
+            exec.download(&mut history, ptr + 64)?;
+            exec.download(&mut occ, exec.ptr(&r.sampler.occ)?)?;
             exec.download(&mut inverse, exec.ptr(&r.sampler.inv)?)
         })
         .unwrap();
@@ -1602,11 +1626,44 @@ fn lanczos_repair_growth_and_zero_recovery() {
                 (mask >> 1) & 1,
                 (mask >> 2) & 1,
                 0,
-                u64::from(name == "recovered"),
-                u64::from(name == "rollback")
+                u64::from(recovered),
+                u64::from(rollback)
             ],
             "{name}"
         );
+        assert_eq!(
+            occ.to_vec(),
+            crate::interval::walker_occupancy(&result.ele, &g),
+            "{name}"
+        );
+        assert_eq!(
+            history[6..].iter().map(|x| *x as u64).collect::<Vec<_>>(),
+            [mask, 0],
+            "{name}"
+        );
+        if name == "reference" {
+            let mut twin = ResidentInterval::prepare(&mut backend, g, &host, 1, 79).unwrap();
+            twin.delayed_updates = false;
+            twin.advance_with_tape(&mut backend, &[0; 5]).unwrap();
+            let fast = twin.snapshot(&mut backend).unwrap();
+            assert_eq!(fast.ele, result.ele);
+            let mut fast_inv = [0f64; 8];
+            // SAFETY: two 2x2 inverse planes.
+            with_raw_exec(&mut backend, "repair.twin", |exec| unsafe {
+                exec.download(&mut fast_inv, exec.ptr(&twin.sampler.inv)?)
+            })
+            .unwrap();
+            // Cached (2,1.5) becomes (2,3) then (1,3). The reference
+            // retains the pre-repair kappa, minimum resets for q0 only.
+            // At most one division per ratio, with dyadic inputs.
+            for (actual, want) in history[..4].iter().zip([2. / 3., 1., 1. / 3., 0.75]) {
+                assert!((actual - want).abs() < 8. * f64::EPSILON);
+            }
+            assert!((fast.pf[1] - result.pf[1]).abs() < 8. * f64::EPSILON);
+            for (a, b) in fast_inv[4..].iter().zip(&inverse[4..]) {
+                assert!((a - b).abs() < 8. * f64::EPSILON);
+            }
+        }
         let expected = factor(&result.ele);
         // Two-by-two inverses involve one division and a rank update.
         for (a, b) in inverse.iter().zip(expected.inv) {
@@ -1617,9 +1674,16 @@ fn lanczos_repair_growth_and_zero_recovery() {
             );
         }
         let p = if mask == 0 { 2. } else { 1. };
-        for (a, b) in result.pf.iter().zip([p * expected.pf[0], expected.pf[1]]) {
+        let retained = if recovered { 1. } else { drift };
+        for (a, b) in result
+            .pf
+            .iter()
+            .zip([p * expected.pf[0], retained * expected.pf[1]])
+        {
             assert!((a - b).abs() < 1e-13, "{name} {a} vs {b}");
         }
+        let logip = (result.pf[0] + result.pf[1]).abs().ln();
+        assert!((result.logip[0] - logip).abs() < 1e-13, "{name}");
     }
 }
 
