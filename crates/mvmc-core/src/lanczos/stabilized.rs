@@ -562,6 +562,16 @@ impl StabilizedFit {
     /// Each block concatenates the column-major overlap, unsymmetrized
     /// Hamiltonian and squared Hamiltonian matrices in the scaled basis.
     pub fn from_blocks(n: usize, matrices: &[C]) -> Result<Self, String> {
+        Self::fit(n, matrices, false)
+    }
+
+    /// Fit the independent basis (Psi, H′ Psi) with the same block layout
+    /// as [Self::from_blocks] and the independent driver's jackknife.
+    pub fn from_independent_blocks(matrices: &[C]) -> Result<Self, String> {
+        Self::fit(2, matrices, true)
+    }
+
+    fn fit(n: usize, matrices: &[C], independent: bool) -> Result<Self, String> {
         if !(2..=3).contains(&n) {
             return Err("stabilized Lanczos requires dimension two or three".into());
         }
@@ -573,17 +583,32 @@ impl StabilizedFit {
         if !matrices.iter().all(|z| z.is_finite()) {
             return Err("nonfinite stabilized Lanczos block".into());
         }
-        let mut sums = vec![C::ZERO; width];
-        for block in matrices.chunks_exact(width) {
-            for (s, v) in sums.iter_mut().zip(block) {
-                *s += v;
+        let combine = |omitted: Option<usize>| {
+            let mut sums = vec![C::ZERO; width];
+            for (index, block) in matrices.chunks_exact(width).enumerate() {
+                if Some(index) == omitted {
+                    continue;
+                }
+                for (s, v) in sums.iter_mut().zip(block) {
+                    *s += v;
+                }
             }
-        }
+            sums
+        };
+        let sums = combine(None);
         let mut engine = crate::tenferro_engine::SerialEngine::new();
         let fit = solver::solve(&mut engine, &sums, n)?;
         let mut leave = Vec::with_capacity(blocks);
-        for b in matrices.chunks_exact(width) {
-            let without: Vec<_> = sums.iter().zip(b).map(|(s, x)| s - x).collect();
+        for (index, b) in matrices.chunks_exact(width).enumerate() {
+            // C power_lanczos_independent_driver.c:141–162 resums the
+            // retained blocks. A dominant omitted block can round away the
+            // rest of an overlap diagonal in the full sum. Classic and GC
+            // use matrix_block_without in power_lanczos_stabilized.c.
+            let without = if independent {
+                combine(Some(index))
+            } else {
+                sums.iter().zip(b).map(|(s, x)| s - x).collect()
+            };
             leave.push(solver::solve(&mut engine, &without, n)?.second.re);
         }
         let count = blocks as f64;
@@ -792,7 +817,12 @@ pub(crate) fn run(
         r.allreduce_sum_i64(std::slice::from_mut(&mut terms));
     }
     r.allreduce_sum_c64(&mut matrices);
-    let fit = collective_result(StabilizedFit::from_blocks(n, &matrices), r, "Lanczos GEVP")?;
+    let fit = if independent {
+        StabilizedFit::from_independent_blocks(&matrices)
+    } else {
+        StabilizedFit::from_blocks(n, &matrices)
+    };
+    let fit = collective_result(fit, r, "Lanczos GEVP")?;
     let coeff: Vec<_> = if independent {
         fit.coeff.iter().map(|&c| Amplitude::new(c, 0.)).collect()
     } else {
