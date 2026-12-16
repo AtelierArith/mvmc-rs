@@ -42,7 +42,7 @@ labels, six counters, SFMT consumption and next 624 words pass the
 same checks as [#1119](neuron-counts.md). The table gives maximum
 absolute component differences from C. Neither the energy row nor the
 restart is expected to be determined solely by the RBM ratios. The
-restart includes the dense SR solve tracked in [#1125](https://github.com/AtelierArith/mvmc-rs/issues/1125).
+restart includes the [dense SR solve and quotient analysis](dense-sr.md).
 
 | Input | Measurements | Max log difference before | Energy after | Restart before | Restart after |
 | --- | ---: | ---: | ---: | ---: | ---: |

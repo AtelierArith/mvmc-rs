@@ -20,7 +20,7 @@
 //!   QP reductions `A[block,msi,msj] = sum_qp weight*pf*sp * inv_qp[msi,msj]` (one batched
 //!   `dot_general` of `[4, sp, T]` with a strided zero-copy view `[sp, n*n, T]` of the inverse
 //!   planes, the translation sectors `T` as the batch axis) plus the host scatter over the
-//!   orbital index table. The final `acc * reciprocal(ip)` arithmetic is unchanged.
+//!   orbital index table. The final normalization shares the C Slater reciprocal.
 //!
 //! # Coverage (issue #778)
 //!
@@ -424,8 +424,8 @@ impl TenferroMeasurement {
                 }
             }
         }
-        // The final normalization of `reduce_qp_weighted_real_into`, unchanged.
-        let inv_ip = crate::julia_complex::reciprocal(ip);
+        // Share the normalization of `reduce_qp_weighted_real_into`.
+        let inv_ip = slater_derivative::inverse_overlap(ip);
         for (orbidx, &value) in acc.iter().enumerate() {
             let value = Complex64::new(value, 0.0) * inv_ip;
             out[2 * orbidx] = value;

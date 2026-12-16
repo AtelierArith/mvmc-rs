@@ -1944,9 +1944,9 @@ pub(crate) fn green_func1_timed_with_scratch<const TIMED: bool>(
     )
 }
 
-// Transfer's real main-calculation path uses direct projection arithmetic and
-// a real quotient. General Green operators use Julia's projection-count ratio
-// and complex quotient, including one-body reductions of two-body operators.
+// C locgrn_real.c and locgrn.c divide the full Transfer numerator by ip,
+// including the RBM factor. In real mode a rounded reciprocal followed by
+// multiplication can leave a spurious residual in a cancelling local energy.
 fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: bool>(
     ri: usize,
     rj: usize,
@@ -2100,7 +2100,7 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
         timer.start_diag(924, diag);
         let new_ip = calculate_ip_real(&scratch.new_pf_real, 0, n_qp_full, data);
         timer.stop_diag(924, diag);
-        return if C_KERNEL || (TRANSFER && !data.has_rbm_terms()) {
+        return if C_KERNEL || TRANSFER {
             Complex64::new(proj_ratio.re * new_ip / ip.re, 0.0)
         } else {
             crate::julia_complex::divide(proj_ratio * Complex64::new(new_ip, 0.0), ip).conj()
@@ -2125,7 +2125,7 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
         n_elec,
     );
     let new_ip = calculate_ip_complex(&scratch.new_pf_complex, 0, n_qp_full, data);
-    if C_KERNEL {
+    if C_KERNEL || TRANSFER {
         crate::c_complex::divide(proj_ratio * new_ip, ip).conj()
     } else {
         crate::julia_complex::divide(proj_ratio * new_ip, ip).conj()
