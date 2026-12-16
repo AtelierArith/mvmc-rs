@@ -32,6 +32,9 @@ pub struct RbmConfig<'a> {
     /// Block size for the hidden-layer principal-log batching
     /// (`data.modpara.nblock_size_rbm_ratio`).
     pub nblock_size_rbm_ratio: usize,
+    /// C appends this many zero fields after the three named families.
+    /// Only the last occupied block's product grouping needs the count.
+    pub neutral_tail: usize,
     /// Lower bound on the per-family hidden width (`data.modpara.nneuron_*`).
     pub nneuron_charge: usize,
     /// Lower bound on the per-family hidden width.
@@ -67,6 +70,7 @@ impl<'a> From<&'a ExpertModeData> for RbmConfig<'a> {
             section_widths: data.rbm_section_sizes(),
             n_site: data.modpara.nsite.max(0) as usize,
             nblock_size_rbm_ratio: data.modpara.nblock_size_rbm_ratio.max(1) as usize,
+            neutral_tail: data.modpara.nneuron.max(0) as usize,
             nneuron_charge: data.modpara.nneuron_charge.max(0) as usize,
             nneuron_spin: data.modpara.nneuron_spin.max(0) as usize,
             nneuron_general: data.modpara.nneuron_general.max(0) as usize,
@@ -499,8 +503,7 @@ pub(super) fn log_weight(rbm_cnt: &[Complex64], cfg: &RbmConfig<'_>) -> f64 {
     z.re
 }
 
-/// `log_rbm_ratio(rbm_cnt_new, rbm_cnt_old, data)` -- principal-log
-/// + block-product algorithm, matching Julia.
+/// C 1.5.0 `LogRBMRatio` in rbm.c, with one principal log per block.
 pub fn log_rbm_ratio(
     rbm_cnt_new: &[Complex64],
     rbm_cnt_old: &[Complex64],
@@ -525,7 +528,6 @@ pub fn log_rbm_ratio(
     }
 
     let block_size = cfg.nblock_size_rbm_ratio.max(1);
-    let n_blk = (n_hidden - 1) / block_size + 1;
 
     // Per hidden unit: the folded difference and the cosh-ratio factor.
     let unit = |hi: usize| -> (Complex64, Complex64) {
@@ -540,30 +542,42 @@ pub fn log_rbm_ratio(
         }
         (
             rbm_new - rbm_old,
-            crate::julia_complex::divide(
+            crate::c_complex::divide(
                 Complex64::new(1.0, 0.0) + rbm_math::exp(-2.0 * rbm_new),
                 Complex64::new(1.0, 0.0) + rbm_math::exp(-2.0 * rbm_old),
             ),
         )
     };
-    // C `rbm.c:72-120` evaluates the hidden units under `omp for` with `reduction(+:z)`
-    // and `reduction(*:zz)` per block. The pooled path computes the per-unit values
-    // concurrently and folds them serially in unit order (`z +=` difference, `zz *=`
-    // factor, `z += log(zz)` per block), so the result equals the serial loop.
+    // Only independent terms run in parallel. C's one-thread OpenMP
+    // reduction adds a fresh subtotal of differences for each block.
     let pooled = crate::threading::collect_terms(n_hidden, 60, || (), |_, hi| unit(hi));
-    for iblk in 0..n_blk {
-        let hist = iblk * block_size;
-        let hiend = (hist + block_size).min(n_hidden);
-        let mut zz = Complex64::new(1.0, 0.0);
-        for hi in hist..hiend {
+    for start in (0..n_hidden).step_by(block_size) {
+        let len = (n_hidden - start).min(block_size);
+        // The implicit tail contributes differences of zero and factors
+        // of one. It can complete a group, but never needs to be visited.
+        let width = len + cfg.neutral_tail.min(block_size - len);
+        let mut shift = Complex64::ZERO;
+        let mut product = Complex64::ONE;
+        let mut group = Complex64::ONE;
+        for offset in 0..len {
+            let hi = start + offset;
             let (difference, factor) = match &pooled {
                 Some(values) => values[hi],
                 None => unit(hi),
             };
-            z += difference;
-            zz *= factor;
+            shift += difference;
+            if width.is_multiple_of(8) {
+                group *= factor;
+                if offset % 8 == 7 || offset + 1 == len {
+                    product *= group;
+                    group = Complex64::ONE;
+                }
+            } else {
+                product *= factor;
+            }
         }
-        z += rbm_math::log(zz);
+        z += shift;
+        z += rbm_math::log(product);
     }
     z
 }
@@ -870,6 +884,7 @@ mod tests {
             section_widths: [0; 9],
             n_site: 4,
             nblock_size_rbm_ratio: 16,
+            neutral_tail: 0,
             nneuron_charge: 0,
             nneuron_spin: 0,
             nneuron_general: 0,
@@ -929,6 +944,7 @@ mod tests {
             section_widths: [1, 0, 0, 0, 0, 0, 0, 0, 0],
             n_site: 2,
             nblock_size_rbm_ratio: 16,
+            neutral_tail: 0,
             nneuron_charge: 0,
             nneuron_spin: 0,
             nneuron_general: 0,
@@ -976,6 +992,7 @@ mod tests {
             section_widths: [1, 0, 0, 0, 0, 0, 0, 0, 0],
             n_site: 2,
             nblock_size_rbm_ratio: 16,
+            neutral_tail: 0,
             nneuron_charge: 0,
             nneuron_spin: 0,
             nneuron_general: 0,
