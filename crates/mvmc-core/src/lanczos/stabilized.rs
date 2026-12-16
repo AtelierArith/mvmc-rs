@@ -872,6 +872,27 @@ fn stabilized_projection_retains_amplitudes_outside_binary64() {
 }
 
 #[test]
+fn stabilized_gc_coincident_diagonal_matches_c_chain() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for case in ["ap", "general"] {
+        let base = root.join("krylov_1138").join(case);
+        let prepared = crate::prepare_phys_cal_from_namelist(
+            base.join("namelist_pl.def"),
+            root.join("gc_811").join(case).join("initial.def"),
+            "cmp",
+            None,
+        )
+        .unwrap();
+        check_c_stabilized_run(
+            prepared,
+            &base.join("zvo_pl_out_001.dat"),
+            &base.join("trace.state"),
+            128,
+        );
+    }
+}
+
+#[test]
 fn stabilized_gc_projection_retains_amplitudes_outside_binary64() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     for (case, namelist, name, projection) in [

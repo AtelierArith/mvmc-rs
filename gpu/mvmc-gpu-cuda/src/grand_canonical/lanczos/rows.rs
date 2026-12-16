@@ -29,7 +29,7 @@ pub(super) fn pack(
             .get(..translations)
             .ok_or("missing GC translation weights")?,
     )?;
-    let mut diagonal = Vec::new();
+    let diagonal = mvmc_core::lanczos::ClassicDiagonal::new(data);
     let mut hops = BTreeMap::<(usize, usize), C>::new();
     for t in &data.transfer_terms {
         if !(0..data.modpara.nsite).contains(&t.site1)
@@ -43,10 +43,7 @@ pub(super) fn pack(
         // H[x,y] = conj(H[y,x]). The common crossing sign of a directed
         // pair can be applied after folding its duplicates in input order.
         let value = -t.value.conj();
-        if to == from {
-            // Preserve the order relative to the initial Coulomb/Hund sum.
-            diagonal.push((from, value));
-        } else {
+        if to != from {
             *hops.entry((to, from)).or_default() += value;
         }
     }
@@ -70,16 +67,12 @@ pub(super) fn pack(
         mode,
         f64::from(triplet),
         f64::from(empty_zero),
-        i32::try_from(diagonal.len()).map_err(|_| "too many GC diagonal transfers")? as f64,
         ordered.len() as f64,
     ]);
-    for (mask, z) in diagonal {
-        model.extend([mask as f64, z.re, z.im]);
-    }
     for ((to, from), z) in ordered {
         model.extend([from as f64, to as f64, z.re, z.im]);
     }
-    crate::stabilized::potential::pack(data, model)
+    crate::stabilized::potential::pack(data, model, diagonal.terms())
 }
 
 #[test]
@@ -159,7 +152,11 @@ extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
             for i in 0..8 {
                 for j in (0..8).rev() {
                     let spin = |k| if k < 4 { Spin::Up } else { Spin::Down };
-                    let z = C::new((i + 1) as f64 / 7., (j - 3) as f64 / 9.);
+                    // Diagonal transfer coefficients must be real.
+                    let z = C::new(
+                        (i + 1) as f64 / 7.,
+                        if i == j { 0. } else { (j - 3) as f64 / 9. },
+                    );
                     data.transfer_terms.push(TransferTerm {
                         site1: i % 4,
                         spin1: spin(i),

@@ -1,0 +1,10 @@
+ModPara ../../gc_811/ap/modpara_pl.def
+LocSpin ../../gc_811/ap/locspn.def
+Gutzwiller ../../gc_811/ap/gutzwilleridx.def
+Jastrow ../../gc_811/ap/jastrowidx.def
+TransSym ../../gc_811/ap/qptransidx.def
+           Trans  trans.def
+CoulombIntra ../../gc_811/ap/coulombintra.def
+CoulombInter ../../gc_811/ap/coulombinter.def
+            Hund  hund.def
+OrbitalAntiParallel ../../gc_811/ap/orbitalidx.def

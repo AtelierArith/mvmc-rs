@@ -488,7 +488,7 @@ impl CanonicalLanczos {
             }
             // Independent operators include all contributions in their strings.
             let terms = diagonal.as_ref().map_or(&[][..], |d| d.terms());
-            potential::pack_layout(&data, &mut packed, Some(terms))?;
+            potential::pack(&data, &mut packed, terms)?;
             0
         } else {
             // Use the CPU operator visitor for signs, Pauli zeros and ordering.

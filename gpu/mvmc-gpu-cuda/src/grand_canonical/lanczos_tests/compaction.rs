@@ -101,33 +101,67 @@ fn stabilized_gc_compaction_preserves_c_chains() {
         let mut d = data(case, "namelist_pl.def");
         split_rows(&mut d);
         let expected = fixtures().join(format!("gc_811/{case}/expected_pl"));
-        let text = read(expected.join("zvo_pl_out_001.dat"));
-        let trace = read(fixtures().join(format!("gc_824/{case}.state")))
-            .split_whitespace()
-            .map(|v| v.parse::<u64>().unwrap())
-            .collect::<Vec<_>>();
-        for limit in [TABLE_SITES, 0] {
-            let input = GcLanczos::prepare_with_limit(d.clone(), limit).unwrap();
-            assert_eq!(input.streamed, limit == 0);
-            let mut diag = Diagnostics::default();
-            let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
-            assert_eq!(diag.trace, trace);
-            check_moments(case, &diag, &report.fit);
-            check_numbers(case, &expected, &report);
-            let before = raw_exec_counters();
-            let t = Instant::now();
-            let report = input.run(&mut engine).unwrap();
-            let traffic = raw_exec_counters() - before;
-            eprintln!(
-                "{case} streamed={} {:?} {traffic:?}",
-                input.streamed,
-                t.elapsed()
-            );
-            assert_eq!(traffic.upload_calls, 2);
-            assert_eq!(traffic.download_calls, 2);
-            assert_eq!(traffic.download_bytes, 3824);
-            assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
-        }
+        check_replay(
+            &mut engine,
+            case,
+            d,
+            &expected,
+            &fixtures().join(format!("gc_824/{case}")),
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA, C GC chains with cancelling diagonal and Hund terms"]
+fn stabilized_gc_coincident_diagonal_matches_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for case in ["ap", "general"] {
+        let expected = fixtures().join("krylov_1138").join(case);
+        let initial = fixtures().join("gc_811").join(case).join("initial.def");
+        let d = ExpertInput::parse_namelist(expected.join("namelist_pl.def"))
+            .unwrap()
+            .prepare_phys_cal(Some(&initial), None, &mvmc_core::SingleProcessReducer)
+            .unwrap()
+            .data;
+        check_replay(&mut engine, case, d, &expected, &expected.join("trace"));
+    }
+}
+
+fn check_replay(
+    engine: &mut CudaEngine,
+    case: &str,
+    d: ExpertModeData,
+    expected: &Path,
+    prefix: &Path,
+) {
+    let text = read(expected.join("zvo_pl_out_001.dat"));
+    let moments = read(prefix.with_extension("moments"));
+    let trace = read(prefix.with_extension("state"))
+        .split_whitespace()
+        .map(|v| v.parse::<u64>().unwrap())
+        .collect::<Vec<_>>();
+    for limit in [TABLE_SITES, 0] {
+        let input = GcLanczos::prepare_with_limit(d.clone(), limit).unwrap();
+        assert_eq!(input.streamed, limit == 0);
+        let mut diag = Diagnostics::default();
+        let report = input.execute(engine, None, Some(&mut diag)).unwrap();
+        assert_eq!(diag.trace, trace);
+        check_moment_text(case, &moments, &diag, &report.fit);
+        check_numbers(case, expected, &report);
+        let before = raw_exec_counters();
+        let t = Instant::now();
+        let report = input.run(engine).unwrap();
+        let traffic = raw_exec_counters() - before;
+        eprintln!(
+            "{case} streamed={} {:?} {traffic:?}",
+            input.streamed,
+            t.elapsed()
+        );
+        assert_eq!(traffic.upload_calls, 2);
+        assert_eq!(traffic.download_calls, 2);
+        assert_eq!(traffic.download_bytes, 3824);
+        assert_eq!(traffic.synchronizations, 4);
+        assert_numeric_text(&report.format_report(), &text, ABS, REL, &[], case);
     }
 }
 

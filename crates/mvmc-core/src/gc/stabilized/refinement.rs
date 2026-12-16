@@ -138,25 +138,12 @@ impl Engine<'_> {
             self.base(x, &cnt)?
         } else {
             let mut out = Expression::new();
-            // Keep each coefficient exact until cancellation. Grouping
-            // Coulomb terms in binary64 here would change exact nodes.
-            let n = self.model.chain.sites;
-            let number = |i: usize| num[i] + num[i + n];
+            // krylov_refinement.cpp:314–337 converts each model coefficient
+            // to a rational. The bounded engine's rounded row weight would
+            // change exact nodes, even after compensated summation.
             let mut diag = Q::zero();
-            for t in &data.coulomb_intra_terms {
-                let i = t.site as usize;
-                if number(i) == 2 {
-                    diag += rational(t.value)?;
-                }
-            }
-            for t in &data.coulomb_inter_terms {
-                let k = number(t.site1 as usize) * number(t.site2 as usize);
-                diag += rational(t.value)? * Q::from_integer(k.into());
-            }
-            for t in &data.hund_terms {
-                let (i, j) = (t.site1 as usize, t.site2 as usize);
-                let k = num[i] * num[j] + num[i + n] * num[j + n];
-                diag -= rational(t.value)? * Q::from_integer(k.into());
+            for weight in self.model.diagonal.occupied(&num) {
+                diag += rational(weight)?;
             }
             if !diag.is_zero() {
                 accumulate(&mut out, &self.evaluate(x, k - 1)?, &Z::from(diag))?;
