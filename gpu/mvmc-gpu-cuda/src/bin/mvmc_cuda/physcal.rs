@@ -36,7 +36,7 @@ For stabilized Lanczos in either ensemble, --chains N runs N independent chains 
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
-Nonpositive NDataQtySmp validates stabilized inputs without running bins or writing reports.
+Nonpositive NDataQtySmp validates inputs without running bins or writing reports.
 For all inputs, --seed U32 overrides RndSeed before preparation. Without an
 override, a negative RndSeed selects a time-based seed and prints it for reuse.
 Stabilized inputs exclude --walkers, --green-windows and --gc-c-replay.
@@ -242,7 +242,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    let result = run?;
+    let Some(result) = run? else {
+        return Ok(());
+    };
     write_result(&paths[2], &result, &head, labels.as_ref()).map_err(|e| e.to_string())?;
     println!(
         "Completed resident PhysCal: {} walkers, {} windows; energy={:.17e}",
@@ -1079,6 +1081,79 @@ mod tests {
             assert!(!error.contains("unsupported operation"), "{error}");
             assert!(!out.exists());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn positive_window_override_runs_on_empty_canonical_input() {
+        let dir = std::env::temp_dir().join(format!("override-canonical-{}", std::process::id()));
+        copy_real_lanczos_input(&dir);
+        let path = dir.join("modpara.def");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("NDataQtySmp    1", "NDataQtySmp -1")
+            .replace("NLanczosMode    1", "NLanczosMode 0")
+            .replace("NLanczosStep    2", "NLanczosStep 1");
+        fs::write(path, text).unwrap();
+        let input = mvmc_core::ExpertInput::parse_namelist(dir.join("namelist.def")).unwrap();
+        assert_eq!(input.data().modpara.n_data_qty_smp, -1);
+        let report = run_gpu_phys_cal_with_diagnostics(
+            input,
+            PhysCalConfig {
+                opt_para: Some(dir.join("zqp_opt.dat")),
+                nsamples: Some(1),
+                walkers: Some(8),
+                ..Default::default()
+            },
+            |_, _, _| unreachable!(),
+            |_| {},
+            |_| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.energy_windows.len(), 1);
+        assert!(report.energy.is_finite());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn canonical_physcal_checks_empty_windows_without_cuda() {
+        let dir = std::env::temp_dir().join(format!("empty-canonical-{}", std::process::id()));
+        copy_real_lanczos_input(&dir);
+        let params = dir.join("modpara.def");
+        let original = fs::read_to_string(&params).unwrap();
+        let list = dir.join("namelist.def");
+        let restart = dir.join("zqp_opt.dat");
+        let out = dir.join("out");
+        let args = [list.clone(), restart.clone(), out.clone()].map(PathBuf::into_os_string);
+        for order in 0..=2 {
+            for count in [-1, 0] {
+                let text = original
+                    .replace("NDataQtySmp    1", &format!("NDataQtySmp {count}"))
+                    .replace(
+                        "NLanczosMode    1",
+                        if order == 0 {
+                            "NLanczosMode 0"
+                        } else {
+                            "NLanczosMode 1"
+                        },
+                    )
+                    .replace(
+                        "NLanczosStep    2",
+                        &format!("NLanczosStep {}", order.max(1)),
+                    );
+                fs::write(&params, text).unwrap();
+                run(&args).unwrap();
+                assert!(!out.exists());
+            }
+        }
+        let mut invalid = args.to_vec();
+        invalid.extend(["--walkers".into(), "0".into()]);
+        assert!(run(&invalid).unwrap_err().contains("walkers"));
+        fs::remove_file(restart).unwrap();
+        assert!(run(&args).is_err());
+        assert!(!out.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

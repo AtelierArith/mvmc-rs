@@ -474,12 +474,10 @@ impl State {
         Self::prepare_with_derivatives(backend, model, config, true)
     }
 
-    fn prepare_with_derivatives<B: Engine + ?Sized>(
-        backend: &mut B,
-        model: Model,
+    fn sampling_lengths(
+        model: &Model,
         config: &OptConfig,
-        derivatives: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<(usize, usize, usize), String> {
         let mp = &model.data.modpara;
         let convert =
             |n: i64| usize::try_from(n).map_err(|_| "negative sampling length".to_string());
@@ -504,8 +502,8 @@ impl State {
                 })
             })
         })?;
-        if w == 0 || config.nsteps == 0 {
-            return Err("resident GPU walkers and step count must be positive".into());
+        if w == 0 {
+            return Err("resident GPU walkers must be positive".into());
         }
         for (name, n) in [
             ("walkers", w),
@@ -520,6 +518,19 @@ impl State {
                 return Err(format!("resident GPU {name} ({n}) exceeds {}", i32::MAX));
             }
         }
+        Ok((w, interval, warmup))
+    }
+
+    fn prepare_with_derivatives<B: Engine + ?Sized>(
+        backend: &mut B,
+        model: Model,
+        config: &OptConfig,
+        derivatives: bool,
+    ) -> Result<Self, String> {
+        if config.nsteps == 0 {
+            return Err("resident GPU walkers and step count must be positive".into());
+        }
+        let (w, interval, warmup) = Self::sampling_lengths(&model, config)?;
         // opt_rbm_theta assigns one thread per mapped field. Its linear
         // index is size_t, but CUDA limits the x grid to INT_MAX blocks.
         if w.checked_mul(model.nneuron)

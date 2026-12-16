@@ -217,9 +217,12 @@ pub fn run_gpu_phys_cal_with_support(
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
-    run_gpu_phys_cal_with_diagnostics(input, config, report, |_| {}, |_| {})
+    run_gpu_phys_cal_with_diagnostics(input, config, report, |_| {}, |_| {})?
+        .ok_or_else(|| "no PhysCal windows to average".into())
 }
 
+/// Return `None` without opening CUDA when the requested window count is zero.
+/// A nonpositive NDataQtySmp requests no windows unless overridden by `nsamples`.
 /// Emit the completed drift summary before testing rejection and support limits.
 /// On a first-step coefficient failure, return the ordinary measurements to
 /// the caller before propagating the error, as in C 1.5.0 vmcmain.c.
@@ -229,7 +232,7 @@ pub fn run_gpu_phys_cal_with_diagnostics(
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
     drift: impl FnOnce(DriftReport),
     on_alpha_failure: impl FnOnce(PhysCalResult),
-) -> Result<PhysCalResult, String> {
+) -> Result<Option<PhysCalResult>, String> {
     let mut sampling = OptConfig {
         samples_per_walker: 1,
         device: config.device,
@@ -241,11 +244,14 @@ pub fn run_gpu_phys_cal_with_diagnostics(
         nsteps: 1,
     };
     let model = Model::prepare_input(input, &sampling, true, config.opt_para.as_deref())?;
-    sampling.nsteps = config.nsamples.map(Ok).unwrap_or_else(|| {
-        usize::try_from(model.data.modpara.n_data_qty_smp)
-            .map_err(|_| "negative PhysCal window count".to_string())
-    })?;
+    sampling.nsteps = config
+        .nsamples
+        .unwrap_or_else(|| model.data.modpara.n_data_qty_smp.max(0) as usize);
     let operators = Operators::prepare(&model)?;
+    if sampling.nsteps == 0 {
+        State::sampling_lengths(&model, &sampling)?;
+        return Ok(None);
+    }
     with_runtime(config.device, |engine| {
         let mut state = State::prepare_with_derivatives(engine, model, &sampling, false)?;
         // Julia's PhysCal runner uses immediate updates; its Opt runner opts
@@ -257,6 +263,7 @@ pub fn run_gpu_phys_cal_with_diagnostics(
         measurement.run(engine, &mut state)?;
         measurement.result_with_diagnostics(engine, &state, report, drift, on_alpha_failure)
     })
+    .map(Some)
 }
 
 #[derive(Debug)]
