@@ -52,29 +52,54 @@ struct StreamedModel {
       int next;
       rcx weight;
       KrylovSum sum[3];
+      KrylovValue base;
+      double diagonal;
     };
+    // If the diagonal ends the row, all smaller powers are available
+    // locally. This includes purely diagonal problems.
+    const bool diagonal_last = !independent && length && !basis[1 + length - 6];
+    const int end = length - (diagonal_last ? 6 : 0);
     Frame path[4] = {};
     path[0].bits = root;
     int depth = 0;
     for (;;) {
       Frame& row = path[depth];
-      if (depth < degree && row.next < length) {
+      if (!row.next) {
+        if (depth && row.bits == path[depth-1].bits) {
+          row.base = path[depth-1].base;
+          row.diagonal = path[depth-1].diagonal;
+        } else {
+          row.base = canonical_base(planes, nq, ns, row.bits, scratch);
+          if (!threadIdx.x) {
+            double projection;
+            streamed_potential_words(potential, ns, row.bits.word, projection, row.diagonal);
+            row.base.log_abs += projection;
+          }
+        }
+      }
+      if (depth < degree && row.next < end) {
         const double* t = basis + 1 + row.next;
         row.next += 6;
         CanonicalBits bits = row.bits;
         rcx weight;
-        if (!streamed_term(t, bits, weight)) continue;
-        path[++depth] = {bits, 0, weight, {}};
+        if (!t[0]) {
+          // Follow the self-edge here, before the larger destinations.
+          if (depth+1 == degree) {
+            if (!threadIdx.x) row.sum[0].add(row.base, rc(row.diagonal,0), 0.);
+            continue;
+          }
+          const double w = streamed_broadcast(row.diagonal);
+          if (w == 0.) continue;
+          weight = rc(w,0.);
+        } else if (!streamed_term(t, bits, weight)) continue;
+        path[++depth] = {bits, 0, weight, {}, {}, 0.};
         continue;
       }
       StreamedColumn column = {};
-      column.x[0] = canonical_base(planes, nq, ns, row.bits, scratch);
+      column.x[0] = row.base;
       if (!threadIdx.x) {
-        double projection, diagonal;
-        streamed_potential_words(potential, ns, row.bits.word, projection, diagonal);
-        column.x[0].log_abs += projection;
         for (int k = 0; k < degree-depth; ++k) {
-          if (!independent) row.sum[k].add(column.x[k], rc(diagonal,0), 0.);
+          if (diagonal_last) row.sum[k].add(column.x[k], rc(row.diagonal,0), 0.);
           column.x[k+1] = row.sum[k].value();
         }
         if (depth) for (int k = 0; k <= degree-depth; ++k)

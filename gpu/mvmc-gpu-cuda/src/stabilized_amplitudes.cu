@@ -36,22 +36,21 @@ extern "C" __global__ void stabilized_base(
   const unsigned down = spin ? ((1ULL << ns)-1) ^ up : unsigned(masks[key / stride]);
   const CanonicalBits bits = {{up | (CanonicalWord(down) << ns)}};
   const int keys = spin ? stride : stride * stride;
-  KrylovValue psi = canonical_base(model + 2*keys, nq, ns, bits);
+  KrylovValue psi = canonical_base(model + keys, nq, ns, bits);
   if (!threadIdx.x) {
-    psi.log_abs += model[2*key];
+    psi.log_abs += model[key];
     table[key * 4] = psi;
   }
 }
 
 // Each sparse row retains the shared canonical visitor's operator order.
 __device__ KrylovValue stabilized_row(const double* rows, int keys, int key,
-                                      const KrylovValue* table, int k, double diag) {
+                                      const KrylovValue* table, int k) {
   KrylovSum sum = {};
   for (int j = int(rows[key]); j < int(rows[key+1]); ++j) {
     const double* entry = rows + keys + 1 + 3*j;
     sum.add(table[4*int(entry[0])+k], rc(entry[1], entry[2]), 0);
   }
-  sum.add(table[4*key+k], rc(diag, 0), 0);
   return sum.value();
 }
 
@@ -61,14 +60,14 @@ extern "C" __global__ void stabilized_powers(
     const double* model, int nq, int ns, int keys, int independent, int level, KrylovValue* table) {
   const int key = blockIdx.x * blockDim.x + threadIdx.x;
   if (key >= keys) return;
-  const double* rows = model + 2*keys + 2ULL*(4*ns*ns+1)*nq;
+  const double* rows = model + keys + 2ULL*(4*ns*ns+1)*nq;
   if (!independent) {
-    table[4*key+level+1] = stabilized_row(rows, keys, key, table, level, model[2*key+1]);
+    table[4*key+level+1] = stabilized_row(rows, keys, key, table, level);
   } else if (level == 0) {
     const double* prime = rows + keys + 1 + 3*int(rows[keys]);
-    table[4*key+1] = stabilized_row(prime, keys, key, table, 0, 0.);
+    table[4*key+1] = stabilized_row(prime, keys, key, table, 0);
   } else {
     for (int k = 0; k < 2; ++k)
-      table[4*key+2+k] = stabilized_row(rows, keys, key, table, k, 0.);
+      table[4*key+2+k] = stabilized_row(rows, keys, key, table, k);
   }
 }

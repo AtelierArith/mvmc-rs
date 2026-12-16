@@ -1,6 +1,8 @@
 //! Bounded canonical Power-Lanczos driver for balanced sectors.
 //! All canonical endpoint amplitudes and powers are generated on the device. Only
 //! block totals and fitted coefficients cross the CPU fit boundary.
+#[cfg(test)]
+mod order;
 pub(crate) mod potential;
 use std::path::Path;
 
@@ -440,24 +442,11 @@ impl CanonicalLanczos {
             };
             model.swap_terms(&mut data);
         }
-        // Precompute diagonal factors in the same order as the CPU evaluator.
-        // Every spin-site occupation key indexes two doubles, then the shared
-        // Slater planes, complex projection weights and sparse operators follow.
+        // Compact rows contain the diagonal in destination order, so only
+        // the projection needs a separate entry per key.
         let diagonal = (!independent).then(|| mvmc_core::lanczos::ClassicDiagonal::new(&data));
-        let mut packed = vec![0.; 2 * keys];
-        let mut counts = vec![0; projection.n_proj];
-        let mut num = vec![0; 2 * ns];
-        for key in 0..keys {
-            let bits = word(key);
-            for (j, x) in num.iter_mut().enumerate() {
-                *x = ((bits >> j) & 1) as i64;
-            }
-            mvmc_core::sampling::make_proj_cnt(&mut counts, &num, &data);
-            packed[2 * key] = mvmc_core::sampling::log_proj_val(&counts, &data);
-            if let Some(diagonal) = &diagonal {
-                packed[2 * key + 1] = diagonal.evaluate(&num)?;
-            }
-        }
+        let classic = (!independent).then(|| mvmc_core::lanczos::ClassicRows::new(&data));
+        let mut packed = vec![0.; keys];
         mvmc_core::qp::init_qp_weight(&mut data);
         let mut state = VmcOptimizationState::zeros(
             ns,
@@ -477,20 +466,22 @@ impl CanonicalLanczos {
         });
         let rows_offset = packed.len();
         let index_offset = if streamed {
-            let terms = pack_strings(&data, ns, false, &mut packed)?;
+            let terms = pack_strings(&data, ns, false, classic.as_ref(), &mut packed)?;
             if independent {
                 // Two images per measured sample. Bound the exact counter
                 // before any occupation-dependent exclusions.
                 if terms as u128 * 2 * total as u128 > (1u128 << 53) {
                     return Err("independent row term count exceeds exact double range".into());
                 }
-                pack_strings(&data, ns, true, &mut packed)?;
+                pack_strings(&data, ns, true, None, &mut packed)?;
             }
             // Independent operators include all contributions in their strings.
             let terms = diagonal.as_ref().map_or(&[][..], |d| d.terms());
             potential::pack(&data, &mut packed, terms)?;
             0
         } else {
+            let mut counts = vec![0; projection.n_proj];
+            let mut num = vec![0; 2 * ns];
             // Use the CPU operator visitor for signs, Pauli zeros and ordering.
             // For each matrix, keys + 1 offsets index (key, real, imaginary) triples.
             // The H' row follows H in the independent basis.
@@ -502,19 +493,26 @@ impl CanonicalLanczos {
                     let bits = word(key);
                     let sites: Vec<_> = (0..2 * ns).filter(|i| bits & (1 << i) != 0).collect();
                     let mut invalid = false;
-                    terms += mvmc_core::lanczos::visit_canonical_row(
-                        &data,
-                        &sites,
-                        prime,
-                        |other, z| {
-                            let target = other.iter().fold(0u64, |m, &i| m | (1 << i));
-                            if let Some(row) = index(target) {
-                                packed.extend([row as f64, z.re, z.im]);
-                            } else {
-                                invalid = true;
-                            }
-                        },
-                    );
+                    if !prime {
+                        for (j, x) in num.iter_mut().enumerate() {
+                            *x = ((bits >> j) & 1) as i64;
+                        }
+                        mvmc_core::sampling::make_proj_cnt(&mut counts, &num, &data);
+                        packed[key] = mvmc_core::sampling::log_proj_val(&counts, &data);
+                    }
+                    let append = |other: &[usize], z: num_complex::Complex64| {
+                        let target = other.iter().fold(0u64, |m, &i| m | (1 << i));
+                        if let Some(row) = index(target) {
+                            packed.extend([row as f64, z.re, z.im]);
+                        } else {
+                            invalid = true;
+                        }
+                    };
+                    terms += if let (Some(rows), Some(diagonal)) = (&classic, &diagonal) {
+                        rows.visit_row(&sites, diagonal.evaluate(&num)?, append)
+                    } else {
+                        mvmc_core::lanczos::visit_canonical_row(&data, &sites, prime, append)
+                    };
                     if invalid || terms > (i32::MAX / 3) as usize {
                         return Err(
                         "operator row exceeds the balanced canonical sector or device index range"
@@ -926,12 +924,18 @@ fn pack_strings(
     data: &ExpertModeData,
     ns: usize,
     prime: bool,
+    classic: Option<&mvmc_core::lanczos::ClassicRows>,
     packed: &mut Vec<f64>,
 ) -> Result<usize, String> {
     let start = packed.len();
     packed.push(0.);
     let mut invalid = false;
-    mvmc_core::lanczos::visit_canonical_terms(data, prime, |ops, z| {
+    let mut append = |ops: &[(usize, usize)], z: num_complex::Complex64| {
+        // Only classic rows use a zero first move to mark the diagonal.
+        if classic.is_some() && ops.is_empty() {
+            packed.extend([0.; 6]);
+            return;
+        }
         if z == num_complex::Complex64::ZERO {
             return;
         }
@@ -950,7 +954,14 @@ fn pack_strings(
         invalid |= balance != 0 || !(1..=2).contains(&ops.len());
         packed.extend(moves);
         packed.extend([z.re, z.im]);
-    });
+    };
+    if let Some(rows) = classic {
+        for (ops, z) in rows.terms() {
+            append(ops, z);
+        }
+    } else {
+        mvmc_core::lanczos::visit_canonical_terms(data, prime, append);
+    }
     let len = packed.len() - start - 1;
     if invalid || len > i32::MAX as usize {
         return Err("invalid streamed balanced operator".into());
