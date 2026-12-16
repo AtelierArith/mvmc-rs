@@ -1,0 +1,5 @@
+short	31	inconclusive	31	0	nan	nan	nan
+pass	32	pass	32	4	1	1	0
+mismatch	32	mismatch	32	4	2	1	0
+noisy	32	inconclusive	32	4	2	1	1
+invalid	32	invalid	32	4	1	1.0373788922202482e+180	inf
