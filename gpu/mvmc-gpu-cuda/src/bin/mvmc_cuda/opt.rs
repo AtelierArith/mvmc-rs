@@ -322,15 +322,24 @@ mod tests {
                 }
             }
             let m = dir.join("modpara_opt.def");
-            fs::write(
-                &m,
-                fs::read_to_string(&m)
-                    .unwrap()
-                    .replace("NSROptItrStep 1", "NSROptItrStep 3")
-                    .replace("NSROptItrSmp 1", "NSROptItrSmp 2"),
-            )
-            .unwrap();
-            for name in ["replay", "first", "repeat"] {
+            let controls = fs::read_to_string(&m)
+                .unwrap()
+                .replace("NSROptItrStep 1", "NSROptItrStep 3")
+                .replace("NSROptItrSmp 1", "NSROptItrSmp 2");
+            // NDataQtySmp controls PhysCal only. Compare against the C
+            // series and repeat XORWOW with a different bin count.
+            for (name, bins) in [("replay", 7), ("first", 0), ("repeat", -1)] {
+                let mut text = String::new();
+                for line in controls.lines() {
+                    if line.starts_with("NDataQtySmp") {
+                        text.push_str(&format!("NDataQtySmp {bins}"));
+                    } else {
+                        text.push_str(line);
+                    }
+                    text.push('\n');
+                }
+                assert!(text.contains(&format!("NDataQtySmp {bins}\n")));
+                fs::write(&m, text).unwrap();
                 let mut args = vec![dir.join("namelist_opt.def").into(), dir.join(name).into()];
                 if name == "replay" {
                     args.push("--gc-c-replay".into());

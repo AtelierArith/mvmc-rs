@@ -384,7 +384,13 @@ weights cancel the vacuum. The CPU output routines also write particle moments
 and the final NSROptItrSmp means and deviations of post-update parameters
 paired with their pre-update energies.
 
-The ignored CUDA test `gc_resident_opt_series_matches_c` compares every
+NDataQtySmp applies only to PhysCal (#1198). In Opt, NSROptItrStep
+sets the number of updates and NSROptItrSmp sets the restart window.
+C 1.5.0 produced the same one-step history and restart for NDataQtySmp
+values -1, 0, 1 and 7 in each gc_811 Opt fixture (general, ap and s1).
+
+The ignored CUDA test `gc_resident_opt_series_matches_c` uses 7 for
+C replay, 0 and -1 for repeated XORWOW runs. It compares every
 numeric column in the history, particle moments, parameter history and
 restart against [C 1.5.0](../../tests/fixtures/gc_822/opt_series/README.md).
 It runs three steps with 64 samples per step and a two-record window.

@@ -447,7 +447,11 @@ mod tests {
             .join("../../tests/fixtures/gc_811/general/namelist_opt.def");
         let mut data =
             mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&file, false).unwrap();
-        sr_plan(&data, GcSampling::CReplay).unwrap();
+        for count in [-1, 0, 1, 7] {
+            data.modpara.n_data_qty_smp = count;
+            sr_plan(&data, GcSampling::CReplay).unwrap();
+            sr_plan(&data, GcSampling::Xorwow { walkers: 8 }).unwrap();
+        }
         assert!(sr_plan(&data, GcSampling::Xorwow { walkers: 3 }).is_err());
         data.modpara.nsr_opt_itr_step = 0;
         assert!(sr_plan(&data, GcSampling::CReplay).is_err());
