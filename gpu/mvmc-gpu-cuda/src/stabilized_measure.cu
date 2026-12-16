@@ -27,8 +27,7 @@ __device__ void save_stabilized_pilot(CanonicalWord* checkpoint, int ns, const i
   for (int w = 0; w < canonical_words(ns); ++w) checkpoint[w] = bits.word[w];
   checkpoint[canonical_words(ns)] = rng.state;
   checkpoint[canonical_words(ns)+1] = rng.draws;
-  for (int k = 0; k < 4; ++k)
-    result[k] = pilot[k].sum == 0. ? log(0.) : pilot[k].peak + log(pilot[k].sum);
+  for (int k = 0; k < 4; ++k) pilot[k].save(result, k);
 }
 
 __device__ void restore_stabilized_pilot(const CanonicalWord* checkpoint, int ns, int* occ,

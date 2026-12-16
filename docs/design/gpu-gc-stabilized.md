@@ -360,7 +360,7 @@ For each bin, `resident-physcal --chains N` runs N rank groups on one device.
 The default is one. With `--mpi-ranks R`, the driver uses ceil(R / NSplitSize)
 groups, including a partial last group. The [C grouped runs](../../tests/fixtures/gc_824/multichain/README.md)
 cover projected sampling and refinement. Each group uses its own SplitMix64 stream, sampling
-workspace and particle histogram. The GPU combines pilot log sums in
+workspace and particle histogram. The GPU aligns the pilot sums to the maximum log magnitude squared across chains. It adds the rescaled sums in
 chain order, then assigns samples to blocks by global chain-major index.
 The same kernels reduce pilot scales and fit matrices for the canonical
 driver. A block can span two chains. The host fits the reduced matrices

@@ -23,6 +23,13 @@ struct KrylovPilot {
     }
   }
 
+  // Use future energy slots as scratch until combine_stabilized_pilot.
+  // Slot 3 is also the GC particle count, so the sums start at slot 4.
+  __device__ void save(double* output, int k) const {
+    output[k] = sum == 0. ? log(0.) : peak;
+    output[4+k] = sum;
+  }
+
   __device__ double scale(int samples) const {
     return sum == 0.0 ? 0.0 : -0.5 * (peak + log(sum) - log(double(samples)));
   }

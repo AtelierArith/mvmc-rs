@@ -4,6 +4,7 @@ mod compaction;
 mod independent;
 mod moments;
 mod multichain;
+mod pilot;
 mod spin20;
 mod wide;
 use super::stabilized::{CanonicalLanczos, CanonicalReport, Diagnostics};
