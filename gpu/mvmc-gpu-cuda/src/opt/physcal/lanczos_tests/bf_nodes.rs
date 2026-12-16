@@ -87,7 +87,9 @@ fn lanczos_backflow_nodes_and_canonical_rebuilds() {
                         |_| panic!("unexpected alpha failure"),
                     )
                     .unwrap_err();
-                let drift = summary.unwrap();
+                let DriftReport::Backflow(drift) = summary.unwrap() else {
+                    panic!("expected BackFlow drift")
+                };
                 assert_eq!((drift.samples, drift.nonfinite), (1, 0));
                 assert_eq!(
                     (drift.rebuild_rejects, drift.nonfinite_rejects),

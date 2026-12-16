@@ -1,6 +1,6 @@
 //! PhysCal CLI and window output, kept outside the timed library API.
 use mvmc_gpu_cuda::physcal::{
-    run_gpu_phys_cal_with_diagnostics, BackflowDrift, PhysCalConfig, PhysCalResult,
+    run_gpu_phys_cal_with_diagnostics, BackflowDrift, DriftReport, PhysCalConfig, PhysCalResult,
 };
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -260,7 +260,7 @@ fn write_lanczos_failure(
     output: &Path,
     head: &str,
     support: Option<(i64, String, Option<String>)>,
-    drift: Option<BackflowDrift>,
+    drift: Option<DriftReport>,
     ordinary: Option<&PhysCalResult>,
     corrected: bool,
     error: &str,
@@ -273,7 +273,10 @@ fn write_lanczos_failure(
     } else {
         fs::create_dir(output)?;
         if let Some(summary) = drift {
-            write_backflow_drift(output, summary)?;
+            match summary {
+                DriftReport::Backflow(row) => write_backflow_drift(output, row)?,
+                DriftReport::Sampler(counts) => write_sampler_drift(output, counts)?,
+            }
         }
     }
     // Rejection counts can invalidate the bin before the support audit.
@@ -314,6 +317,13 @@ fn write_backflow_drift(output: &Path, drift: BackflowDrift) -> std::io::Result<
     )
 }
 
+fn write_sampler_drift(output: &Path, counts: [u64; 8]) -> std::io::Result<()> {
+    let [accepts, components, reference, step, minimum, invalid, recovered, rollback] = counts;
+    fs::write(output.join("sampler_drift_gpu.dat"), format!(
+        "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
+    ))
+}
+
 fn write_result(
     output: &Path,
     result: &PhysCalResult,
@@ -323,13 +333,8 @@ fn write_result(
     fs::create_dir(output)?;
     if let Some(summary) = result.backflow_drift {
         write_backflow_drift(output, summary)?;
-    } else if let Some(
-        [accepts, components, reference, step, minimum, invalid, recovered, rollback],
-    ) = result.sampler_drift
-    {
-        fs::write(output.join("sampler_drift_gpu.dat"), format!(
-            "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
-        ))?;
+    } else if let Some(counts) = result.sampler_drift {
+        write_sampler_drift(output, counts)?;
     }
     if let Some(ls) = &result.second {
         let path = |suffix: &str| output.join(format!("{head}_{suffix}_{:03}.dat", ls.index));
@@ -478,6 +483,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA for first-step sampler diagnostics"]
+    fn lanczos_sampler_drift_survives_strict_support_failure() {
+        let work = std::env::temp_dir().join(format!("gpu-sampler-bin-{}", std::process::id()));
+        copy_real_lanczos_input(&work);
+        let path = work.join("modpara.def");
+        let params = fs::read_to_string(&path)
+            .unwrap()
+            .replace("NLanczosStep    2", "NLanczosStep    1")
+            .replace("NExUpdatePath  0", "NExUpdatePath  1");
+        fs::write(path, params).unwrap();
+        let out = work.join("strict");
+        let err = run(&[
+            work.join("namelist.def").into(),
+            work.join("zqp_opt.dat").into(),
+            out.clone().into(),
+            "--walkers".into(),
+            "16".into(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("support inconclusive"), "{err}");
+        assert!(out.join("zvo_ls_support_001.dat").is_file());
+        assert!(!out.join("energy.dat").exists());
+        assert!(!out.join("zvo_ls_out_001.dat").exists());
+        let log = fs::read_to_string(out.join("sampler_drift_gpu.dat")).unwrap();
+        let counts: Vec<u64> = log
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(counts.len(), 8);
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires CUDA for second-step CLI support and solve"]
     fn lanczos_second_cli_retains_support_and_writes_centered_results() {
         let work = std::env::temp_dir().join(format!("gpu-lanczos2-{}", std::process::id()));
@@ -533,7 +574,16 @@ mod tests {
             rebuild_rejects: 5,
             nonfinite_rejects: 6,
         };
-        write_lanczos_failure(&out, "zvo", None, Some(drift), None, false, "rejected").unwrap();
+        write_lanczos_failure(
+            &out,
+            "zvo",
+            None,
+            Some(DriftReport::Backflow(drift)),
+            None,
+            false,
+            "rejected",
+        )
+        .unwrap();
         let log = fs::read_to_string(out.join("sampler_drift_gpu.dat")).unwrap();
         assert!(
             log.ends_with("Q 0 64 1 1.25000000000000000e+00 4 3 2 0 0 0\nB 0 5 6\n"),

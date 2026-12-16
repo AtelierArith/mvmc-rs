@@ -197,7 +197,9 @@ fn lanczos_backflow_normal_stops_before_reporting_above_one_percent() {
                     |_| panic!("unexpected alpha failure"),
                 )
                 .unwrap_err();
-            let drift = summary.unwrap();
+            let DriftReport::Backflow(drift) = summary.unwrap() else {
+                panic!("expected BackFlow drift")
+            };
             // The failure is in H², not in the saved or measured amplitude.
             assert_eq!((drift.samples, drift.nonfinite), (64, 0));
             assert_eq!((drift.rebuild_rejects, drift.nonfinite_rejects), (0, 1));
@@ -322,7 +324,9 @@ fn lanczos_backflow_strict_stop_matches_cpu_packet_replay() {
                 |_| panic!("unexpected alpha failure"),
             )
             .unwrap_err();
-        let drift = summary.unwrap();
+        let DriftReport::Backflow(drift) = summary.unwrap() else {
+            panic!("expected BackFlow drift")
+        };
         let q = cpu_drift.bin_counts();
         assert_eq!((drift.samples, drift.nonfinite), (q.samples, q.nonfinite));
         assert_eq!(

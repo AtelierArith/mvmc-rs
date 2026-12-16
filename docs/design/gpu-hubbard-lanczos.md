@@ -61,6 +61,21 @@ accepts with refresh, refreshed components, the three triggers (which
 can overlap), zero or nonfinite proposed amplitudes, direct recoveries
 and rollbacks. This GPU summary omits C's individual event records.
 
+C 1.5.0 closes the bin in `vmccal.c` before testing support. To reproduce,
+copy the inputs and restart from `tests/fixtures/lanczos2_809/real`.
+Set `NLanczosStep 1`, `NExUpdatePath 1` and `NVMCSample 16`. Run
+`vmc.out namelist.def zqp_opt.dat` with one OpenMP and BLAS thread.
+Strict mode stops with inconclusive support and retains Q, Z and R in
+`sampler_drift_r0000.dat`. The GPU CLI likewise retains the eight counters
+on support refusal and coefficient failure (#1157).
+
+The tenferro device copy appends the 64 counter bytes to the result.
+The RTX 3060 test `lanczos_repair_logging_keeps_tape_and_batches_counters`
+runs 32 walkers for 20 windows. Logging off and on both require zero
+host transfers and one synchronization in the loop. Result collection
+uses two downloads and three synchronizations in either case, with
+876 bytes without logging and 940 bytes with logging.
+
 Repair uses one uniform word and the C half-log comparison. Each walker
 stores four doubles per projection component on the tenferro stream.
 After a rank update, compare the normalized Pfaffian magnitude with

@@ -316,3 +316,88 @@ fn lanczos_repair_tape_multiwarp_measurement() {
     with_runtime(0, |backend| replay(backend, &path, None, true)).unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA for logged sampler results"]
+fn lanczos_repair_logging_keeps_tape_and_batches_counters() {
+    let path = input(false);
+    let file = path.with_file_name("modpara.def");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)
+            .unwrap()
+            .replace("NExUpdatePath  0", "NExUpdatePath  1"),
+    )
+    .unwrap();
+    let config = OptConfig {
+        walkers: Some(WALKERS),
+        warmup: Some(8),
+        interval: Some(2),
+        nsteps: 20,
+        seed: Some(79),
+        ..Default::default()
+    };
+    with_runtime(0, |backend| {
+        let mut run = |logging| {
+            let mut model =
+                Model::prepare_physcal(&path, &config, Some(&path.with_file_name("zqp_opt.dat")))?;
+            assert!(model.repair.enabled);
+            model.repair.logging = logging;
+            let operators = Operators::prepare(&model)?;
+            let mut state = State::prepare_with_derivatives(backend, model, &config, false)?;
+            state.initialize(backend)?;
+            let mut measurement = Measurement::prepare(backend, operators, &state, false)?;
+            let before = raw_exec_counters();
+            measurement.run(backend, &mut state)?;
+            corrected::resident_only(raw_exec_counters() - before);
+            let expected = if logging {
+                // An integer with a NaN bit pattern must survive the combined
+                // transfer without any floating-point conversion or checks.
+                let sentinel = [u64::MAX, 1, 2, 3, 4, 5, 6, 7];
+                with_raw_exec(backend, "test.drift.inject", |exec| {
+                    let history = state.resident.history.as_ref().unwrap();
+                    // SAFETY: the first 64 bytes are bin counters. The array
+                    // survives until the test scope synchronizes.
+                    unsafe { exec.upload(exec.ptr(history)?, &sentinel) }
+                })
+                .map_err(|e| e.to_string())?;
+                Some(sentinel)
+            } else {
+                None
+            };
+            let before = raw_exec_counters();
+            let result = measurement.result(backend, &state)?;
+            let traffic = raw_exec_counters() - before;
+            eprintln!("logging={logging} {traffic:?}");
+            assert_eq!(
+                (
+                    traffic.upload_calls,
+                    traffic.download_calls,
+                    traffic.synchronizations
+                ),
+                (0, 2, 3)
+            );
+            assert_eq!(
+                traffic.download_bytes,
+                4 + 8 * measurement.output_len as u64 + if logging { 64 } else { 0 }
+            );
+            assert_eq!(result.sampler_drift, expected);
+            let snapshot = state.resident.snapshot(backend)?;
+            let next = with_raw_exec(backend, "test.drift.next", |exec| {
+                let mut tape = exec.alloc_bytes(16 * 4)?;
+                state.resident.rng.fill_u32(exec, &mut tape, 16)?;
+                download::<u32>(exec, &tape, 16)
+            })
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((snapshot.ele, next, result.lanczos.unwrap().moments))
+        };
+        let (cfg, rng, moments) = run(false)?;
+        let (logged_cfg, logged_rng, logged_moments) = run(true)?;
+        assert_eq!(cfg, logged_cfg);
+        assert_eq!(rng, logged_rng);
+        close("logging", &moments, &logged_moments, 1e-13, 1e-13);
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

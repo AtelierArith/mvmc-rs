@@ -8,6 +8,13 @@ mod corrected;
 mod drift;
 pub use corrected::CorrectedGreen;
 pub use drift::BackflowDrift;
+
+/// Bin diagnostics available even if the subsequent support check fails.
+#[derive(Clone, Copy, Debug)]
+pub enum DriftReport {
+    Backflow(BackflowDrift),
+    Sampler([u64; 8]),
+}
 mod lanczos;
 pub use lanczos::FirstStep;
 mod second;
@@ -213,14 +220,14 @@ pub fn run_gpu_phys_cal_with_support(
     run_gpu_phys_cal_with_diagnostics(input, config, report, |_| {}, |_| {})
 }
 
-/// Emit the completed BackFlow bin before testing rejection and support limits.
+/// Emit the completed drift summary before testing rejection and support limits.
 /// On a first-step coefficient failure, return the ordinary measurements to
 /// the caller before propagating the error, as in C 1.5.0 vmcmain.c.
 pub fn run_gpu_phys_cal_with_diagnostics(
     input: mvmc_core::ExpertInput,
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
-    drift: impl FnOnce(BackflowDrift),
+    drift: impl FnOnce(DriftReport),
     on_alpha_failure: impl FnOnce(PhysCalResult),
 ) -> Result<PhysCalResult, String> {
     let mut sampling = OptConfig {
@@ -451,8 +458,15 @@ impl Measurement {
             let drift = (state.model.repair.logging && state.resident.backflow.is_some())
                 .then(|| drift::Source::prepare(exec, state))
                 .transpose()?;
+            let tail = if drift.is_some() {
+                BackflowDrift::WIDTH
+            } else if state.resident.repair.logging {
+                8
+            } else {
+                0
+            };
             let capacity = output_len
-                .checked_add(usize::from(drift.is_some()) * BackflowDrift::WIDTH)
+                .checked_add(tail)
                 .ok_or_else(|| gpu_error("GPU drift output capacity exceeded"))?;
             let means = exec.alloc_f64(capacity)?;
             let twist = if twist_count > 0 {
@@ -681,15 +695,12 @@ impl Measurement {
         backend: &mut B,
         state: &State,
         report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
-        drift_report: impl FnOnce(BackflowDrift),
+        drift_report: impl FnOnce(DriftReport),
         on_alpha_failure: impl FnOnce(PhysCalResult),
     ) -> Result<PhysCalResult, String> {
-        let mut output = vec![
-            0.0f64;
-            self.output_len
-                + usize::from(self.drift.is_some()) * BackflowDrift::WIDTH
-        ];
+        let mut output = vec![0.0f64; self.means.byte_len() / size_of::<f64>()];
         let mut summary = None;
+        let mut counters = None;
         let guided = state.resident.guide_scale > 0.;
         let checked_rows =
             (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
@@ -710,8 +721,30 @@ impl Measurement {
             if let Some(failure) = ResidentFailure::from_status(error[0]) {
                 return Err(gpu_error(format!("GPU PhysCal failed: {failure}")));
             }
+            let base = exec.ptr(&self.means)?;
+            if state.resident.repair.logging {
+                // Sampler history and BackFlow logging are mutually exclusive.
+                // Copy the eight u64 counters verbatim to the reserved tail
+                // on the same tenferro stream before the single result read.
+                assert!(self.drift.is_none());
+                assert_eq!(output.len() - self.output_len, 8);
+                let history = state.resident.history.as_ref().expect("logged sampler");
+                // SAFETY: history starts with 64 bytes of counters. Both
+                // allocations remain live through the following download.
+                unsafe {
+                    exec.copy_device(base + (8 * self.output_len) as u64, exec.ptr(history)?, 64)?;
+                }
+            }
+            // SAFETY: output spans the means allocation including any drift tail.
             unsafe {
-                exec.download(&mut output, exec.ptr(&self.means)?)?;
+                exec.download(&mut output, base)?;
+            }
+            if state.resident.repair.logging {
+                // Decode before checking floating-point data for finiteness.
+                counters = Some(std::array::from_fn(|i| {
+                    output[self.output_len + i].to_bits()
+                }));
+                output.truncate(self.output_len);
             }
             if self.drift.is_some() {
                 summary = Some(BackflowDrift::read(&output[self.output_len..]));
@@ -808,19 +841,9 @@ impl Measurement {
                         .collect()
                 }
             });
-            let mut drift = [0u64; 8];
-            if state.resident.repair.logging {
-                // SAFETY: the first 64 bytes contain the eight bin counters.
-                unsafe {
-                    exec.download(
-                        &mut drift,
-                        exec.ptr(state.resident.history.as_ref().unwrap())?,
-                    )?;
-                }
-            }
             Ok((
                 PhysCalResult {
-                    sampler_drift: state.resident.repair.logging.then_some(drift),
+                    sampler_drift: counters,
                     backflow_drift: summary,
                     lanczos: None,
                     second: None,
@@ -848,7 +871,9 @@ impl Measurement {
             ))
         });
         if let Some(summary) = summary {
-            drift_report(summary);
+            drift_report(DriftReport::Backflow(summary));
+        } else if let Some(counts) = counters {
+            drift_report(DriftReport::Sampler(counts));
         }
         let (mut result, weight) = measured.map_err(|e| e.to_string())?;
         if self.lanczos.is_some() {
