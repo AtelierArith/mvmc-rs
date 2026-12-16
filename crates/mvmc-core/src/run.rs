@@ -2500,6 +2500,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // One pair can legitimately occupy site zero with both spins. Only
     // multiple pairs at that site would violate the Pauli principle.
     let skip_zero_placeholder = n_elec != 1 && data.backflow.is_none();
+    let measure_rbm = !use_fsz && data.has_rbm_terms();
     let mut calculate_samples = || {
         // C INFO of a failed measurement refactor, per slot of the chunk (-1 when the batched
         // stage reports the failure).
@@ -2657,6 +2658,9 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                 let ele_idx = &batch.ele_idx[slot * n_size..(slot + 1) * n_size];
                 let ele_cfg = state.electron_config.ele_cfg_slice(sample).to_vec();
                 let ele_num = state.electron_config.ele_num_slice(sample).to_vec();
+                if measure_rbm {
+                    state.electron_config.rbm_sample = Some(sample);
+                }
                 let ele_spn = if use_fsz {
                     state.electron_config.ele_spn_slice(sample).to_vec()
                 } else {
@@ -3094,7 +3098,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     // Its FSZ main-calculation places Slater immediately after projection.
                     if !use_fsz && n_rbm > 0 {
                         let cfg = crate::sampling::rbm::RbmConfig::from(data);
-                        let cnt = crate::sampling::rbm::make_rbm_cnt(&ele_num, &cfg);
+                        let cnt = state.electron_config.rbm_fields(&ele_num, &cfg);
                         let offset = 2 * (1 + n_proj);
                         crate::sampling::rbm::set_rbm_diff(
                             &mut state.sr_opt.sr_opt_o[offset..offset + 2 * n_rbm],
@@ -3223,6 +3227,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     } else {
         calculate_samples();
     }
+    state.electron_config.rbm_sample = None;
     state.measurement_batch = batch;
     if let Some(phys) = &mut state.phys_quantities {
         phys.guide = guide;

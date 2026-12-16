@@ -624,3 +624,70 @@ fn backflow_lanczos_nodes_distinguish_legacy_products_and_canonical_rebuilds() {
         assert!(h2(&mut data).unwrap().norm() < 1e-14);
     }
 }
+
+#[test]
+fn rbm_measurement_uses_selected_fields_and_rightmost_hop_first() {
+    let num = [1, 0, 1, 0, 0, 1, 0, 1];
+    for complex in [false, true] {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 4;
+        data.modpara.nneuron_charge = 1;
+        let large = Complex64::new(2.0_f64.powi(54), 0.);
+        let delta = Complex64::new(0.5, if complex { 0.125 } else { 0. });
+        for (site, value) in [Complex64::ZERO, large, large, delta]
+            .into_iter()
+            .enumerate()
+        {
+            data.charge_rbm_phys_hidden_terms
+                .push(mvmc_expert_parsers::ChargeRBMPhysHiddenTerm {
+                    site1: site as i64,
+                    site2: 0,
+                    idx: site as i64,
+                    value,
+                    is_complex: complex,
+                });
+        }
+        let mut state = VmcOptimizationState::zeros(4, 2, 0, 4, 1, 2, complex, false);
+        let mut scratch = Vec::new();
+        // Identical occupations can have distinct histories. Inject a visible
+        // difference to detect a rebuild or selection by occupation alone.
+        let fields = [Complex64::new(0.25, 0.), Complex64::new(0.75, 0.)];
+        for (sample, field) in fields.into_iter().enumerate() {
+            state
+                .electron_config
+                .ele_num_slice_mut(sample)
+                .copy_from_slice(&num);
+            state.electron_config.save_rbm(sample, &[field]);
+        }
+        for sample in [1, 0] {
+            state.electron_config.rbm_sample = Some(sample);
+            let old = fields[sample];
+            // (old + 2^54) - 2^54 rounds to zero before adding delta.
+            // Reversing the two hops instead loses delta as well.
+            for (hops, moved) in [
+                (&[(0, 3, 0)][..], old + delta),
+                (&[(0, 1, 0), (2, 3, 0)][..], delta),
+            ] {
+                let got = with_rbm_hops(1., &num, &data, &state, hops, &mut scratch);
+                let expected = moved.cosh() / old.cosh();
+                // The stable exponential and principal log round independently.
+                crate::numerical_comparison::assert_close(
+                    (got - expected).norm(),
+                    0.,
+                    4e-15,
+                    0.,
+                    "RBM measurement",
+                );
+            }
+        }
+        state.electron_config.rbm_sample = None;
+        let standalone = with_rbm_hops(1., &num, &data, &state, &[(0, 3, 0)], &mut scratch);
+        crate::numerical_comparison::assert_close(
+            (standalone - delta.cosh()).norm(),
+            0.,
+            4e-15,
+            0.,
+            "standalone RBM",
+        );
+    }
+}

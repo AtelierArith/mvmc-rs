@@ -519,6 +519,10 @@ pub struct ElectronConfiguration {
     pub(crate) sampled_log_weight: Vec<f64>,
     /// Twice Re(LogWeightRBM) of the saved counters, shared by both log weights.
     pub(crate) sampled_rbm_log_weight: Vec<f64>,
+    /// C RBMCnt[sample][field], excluding implicit neutral padding.
+    sampled_rbm: Vec<Complex64>,
+    /// Set only while evaluating a normal sample in the measurement loop.
+    pub(crate) rbm_sample: Option<usize>,
     /// `[sample][mi + si * n_elec]`, only for FSZ mode.
     pub ele_spn: Vec<i64>,
 
@@ -586,6 +590,8 @@ impl ElectronConfiguration {
             ele_proj_cnt: vec![0; n_sample * n_proj],
             sampled_log_weight: Vec::new(),
             sampled_rbm_log_weight: Vec::new(),
+            sampled_rbm: Vec::new(),
+            rbm_sample: None,
             ele_spn,
             tmp_ele_idx: vec![0; n_size],
             tmp_ele_cfg: vec![0; n_site2],
@@ -599,6 +605,31 @@ impl ElectronConfiguration {
             burn_ele_spn,
             counter: [0; 10],
         }
+    }
+
+    pub(crate) fn save_rbm(&mut self, sample: usize, fields: &[Complex64]) {
+        let width = fields.len();
+        self.sampled_rbm
+            .resize(self.n_sample * width, Complex64::ZERO);
+        self.sampled_rbm[sample * width..(sample + 1) * width].copy_from_slice(fields);
+    }
+
+    /// A moved Lanczos configuration or a standalone Green call can have
+    /// occupations different from the current saved walker.
+    pub(crate) fn rbm_fields(
+        &self,
+        num: &[i64],
+        cfg: &crate::sampling::RbmConfig<'_>,
+    ) -> std::borrow::Cow<'_, [Complex64]> {
+        if let Some(sample) = self.rbm_sample {
+            if !self.sampled_rbm.is_empty() && self.ele_num_slice(sample) == num {
+                let width = self.sampled_rbm.len() / self.n_sample;
+                return std::borrow::Cow::Borrowed(
+                    &self.sampled_rbm[sample * width..(sample + 1) * width],
+                );
+            }
+        }
+        std::borrow::Cow::Owned(crate::sampling::make_rbm_cnt(num, cfg))
     }
 
     /// C saveEleConfig and saveEleConfig_fsz use the current chain amplitude.
@@ -1169,6 +1200,7 @@ pub(crate) struct TransferGreenScratch {
     pub(crate) ele_idx: Vec<i64>,
     pub(crate) ele_num: Vec<i64>,
     pub(crate) proj_new: Vec<i64>,
+    pub(crate) rbm_new: Vec<Complex64>,
     pub(crate) new_pf_real: Vec<f64>,
     pub(crate) new_pf_complex: Vec<Complex64>,
     /// The caller reads only the Green value, not `proj_new`, so the projection-count

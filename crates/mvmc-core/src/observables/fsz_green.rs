@@ -373,7 +373,7 @@ fn green_func2_fsz_impl<const C_KERNEL: bool, const C_REAL: bool>(
     let ratio = if C_KERNEL {
         Complex64::new(log_ratio.exp(), 0.0)
     } else {
-        super::with_rbm_ratio(c_exp(log_ratio), &num, ele_num, data)
+        super::with_rbm_ratio(c_exp(log_ratio), &num, ele_num, state, data)
     };
     let mut pf = vec![zero; nq];
     calculate_new_pf_m_two_fsz_complex_flat(

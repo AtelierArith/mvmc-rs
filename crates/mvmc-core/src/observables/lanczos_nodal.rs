@@ -367,7 +367,13 @@ impl NodalContext<'_> {
         let x = if real && !self.data.has_rbm_terms() {
             Complex64::new(log_ratio.exp(), 0.0)
         } else {
-            with_rbm_ratio(log_ratio.exp(), &new_num, self.ele_num, self.data)
+            with_rbm_ratio(
+                log_ratio.exp(),
+                &new_num,
+                self.ele_num,
+                self.state,
+                self.data,
+            )
         };
         let slater = &self.state.slater_matrix;
         let n_size = 2 * n_elec;

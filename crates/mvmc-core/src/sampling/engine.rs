@@ -32,7 +32,7 @@ use crate::sampling::metropolis::{
 use crate::sampling::projection::{
     log_proj_ratio, revert_ele_config, update_ele_config, update_proj_cnt,
 };
-use crate::sampling::rbm::{log_rbm_ratio, make_rbm_cnt, update_rbm_cnt_hopping, RbmConfig};
+use crate::sampling::rbm::{log_rbm_ratio, update_rbm_cnt_hopping, RbmConfig};
 use crate::sampling::repair::{
     real_acceptance_ratio, ProposalOutcome, RecoveryFailure, RepairError, RepairPosition,
     RepairRecovery, RepairStop, SamplerRepair,
@@ -289,12 +289,6 @@ impl RbmCounters<'_> {
 
     fn accept(&mut self) {
         self.old.copy_from_slice(self.new);
-    }
-
-    /// Rebuild from the occupations after a full Pfaffian recomputation, as the complex
-    /// sampler does.
-    fn rebuild(&mut self, ele_num: &[i64]) {
-        self.old.copy_from_slice(&make_rbm_cnt(ele_num, self.cfg));
     }
 }
 
@@ -776,18 +770,14 @@ impl<S: RealPfStage> SamplingEngine for HostEngine<'_, S> {
                     );
                     ctx.repair
                         .require_current(*ctx.log_ip_old, info, "abort-full-recompute")?;
-                    if let Some(rbm) = ctx.rbm.as_mut() {
-                        rbm.rebuild(ctx.ele_num);
-                    }
+
+                    // C vmcmake_real.c refreshes only the Pfaffian and inverse.
                     ctx.repair.recompute(ctx.pf_m);
                 } else {
                     let recompute_failed =
                         self.stage.recompute(&ctx.geom, &mut tables, ctx.ele_idx)?;
                     if !ctx.reducer.sampling_any_failure(recompute_failed) {
                         *ctx.log_ip_old = sampling_log_ip_real(ctx.pf_m, ctx.data, ctx.reducer);
-                        if let Some(rbm) = ctx.rbm.as_mut() {
-                            rbm.rebuild(ctx.ele_num);
-                        }
                     }
                     ctx.repair.current(
                         position(0),

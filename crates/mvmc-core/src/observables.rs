@@ -47,19 +47,42 @@ pub use fsz_measurements::{
 pub(crate) use green_measurements::ordinary_green_values;
 pub(crate) use lanczos_nodal::NodalContext;
 
-/// Complete Julia's projection ratio with the RBM ratio for an operator move.
-/// Counters are rebuilt from occupations and current parameters, including saved walkers.
+/// C GreenFunc1/2 apply the rightmost hop first to a copy of the saved fields.
+fn with_rbm_hops(
+    projection_ratio: f64,
+    old_num: &[i64],
+    data: &ExpertModeData,
+    state: &VmcOptimizationState,
+    hops: &[(usize, usize, u8)],
+    new: &mut Vec<Complex64>,
+) -> Complex64 {
+    let mut ratio = Complex64::new(projection_ratio, 0.0);
+    if data.has_rbm_terms() {
+        let cfg = crate::sampling::RbmConfig::from(data);
+        let old = state.electron_config.rbm_fields(old_num, &cfg);
+        new.clear();
+        new.extend_from_slice(&old);
+        for &(from, to, spin) in hops {
+            crate::sampling::rbm::apply_hop(new, from as i64, to as i64, spin, &cfg);
+        }
+        ratio *= crate::sampling::rbm_math::exp(crate::sampling::log_rbm_ratio(new, &old, &cfg));
+    }
+    ratio
+}
+
+/// Higher-order Green functions rebuild the moved fields (C locgrn.c).
 pub(crate) fn with_rbm_ratio(
     projection_ratio: f64,
     new_num: &[i64],
     old_num: &[i64],
+    state: &VmcOptimizationState,
     data: &ExpertModeData,
 ) -> Complex64 {
     let mut ratio = Complex64::new(projection_ratio, 0.0);
     if data.has_rbm_terms() {
         let cfg = crate::sampling::rbm::RbmConfig::from(data);
         let new = crate::sampling::rbm::make_rbm_cnt(new_num, &cfg);
-        let old = crate::sampling::rbm::make_rbm_cnt(old_num, &cfg);
+        let old = state.electron_config.rbm_fields(old_num, &cfg);
         ratio *=
             crate::sampling::rbm_math::exp(crate::sampling::rbm::log_rbm_ratio(&new, &old, &cfg));
     }
@@ -801,11 +824,18 @@ fn green_func2_impl<const C_KERNEL: bool>(
     let log_proj_delta =
         crate::sampling::projection::log_proj_ratio(&proj_final, ele_proj_cnt, data);
     // C 1.5.0 includes the RBM correction in the real projection ratio.
-    let proj_ratio = if C_KERNEL {
-        with_rbm_ratio(log_proj_delta.exp(), &my_ele_num, ele_num, data)
-    } else {
-        with_rbm_ratio(c_exp(log_proj_delta), &my_ele_num, ele_num, data)
-    };
+    let proj_ratio = with_rbm_hops(
+        if C_KERNEL {
+            log_proj_delta.exp()
+        } else {
+            c_exp(log_proj_delta)
+        },
+        ele_num,
+        data,
+        state,
+        &[(rl, rk, spin_other), (rj, ri, spin)],
+        &mut Vec::new(),
+    );
 
     if data.backflow.is_some() {
         let new_ip = crate::backflow::overlap(data, &my_ele_idx, &my_ele_num, state.all_complex);
@@ -1157,7 +1187,7 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY:
     let proj_ratio = if C_KERNEL {
         Complex64::new(proj_ratio, 0.0)
     } else {
-        with_rbm_ratio(proj_ratio, &my_ele_num, ele_num, data)
+        with_rbm_ratio(proj_ratio, &my_ele_num, ele_num, state, data)
     };
     let mut new_pf = vec![Complex64::new(0.0, 0.0); n_qp_full];
     calculate_new_pf_m2_fsz_complex_flat(
@@ -2032,7 +2062,14 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
     };
 
     // Include the RBM correction of the candidate configuration.
-    let proj_ratio = with_rbm_ratio(proj_ratio, &scratch.ele_num, ele_num, data);
+    let proj_ratio = with_rbm_hops(
+        proj_ratio,
+        ele_num,
+        data,
+        state,
+        &[(rj, ri, spin_create)],
+        &mut scratch.rbm_new,
+    );
     timer.stop_diag(922, diag);
     if data.backflow.is_some() {
         let new_ip =
