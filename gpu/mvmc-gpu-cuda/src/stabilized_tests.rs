@@ -883,8 +883,18 @@ fn stabilized_orbital_scales_preserve_c_report_and_streams() {
 #[test]
 fn stabilized_rejects_invalid_output_ranges() {
     let mut data = load(&cases()[0]);
-    data.modpara.n_data_qty_smp = 0;
-    assert!(CanonicalLanczos::prepare(data.clone()).is_err());
+    for count in [i64::MIN, -1, 0] {
+        data.modpara.n_data_qty_smp = count;
+        data.modpara.n_data_idx_start = i64::MIN;
+        let bins = crate::stabilized::Bins::new(&data).unwrap();
+        assert_eq!(bins.indices().next(), None);
+        assert!(bins.single().unwrap_err().contains("no stabilized bins"));
+    }
+    data.modpara.n_data_qty_smp = 1;
+    data.modpara.n_data_idx_start = i64::MAX;
+    let bins = crate::stabilized::Bins::new(&data).unwrap();
+    assert!(bins.indices().eq([i64::MAX]));
+    assert_eq!(bins.single().unwrap(), bins.seed(i64::MAX));
     data.modpara.n_data_qty_smp = 2;
     data.modpara.n_data_idx_start = i64::MAX;
     assert!(CanonicalLanczos::prepare(data).is_err());
