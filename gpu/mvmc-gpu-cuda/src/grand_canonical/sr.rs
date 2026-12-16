@@ -232,7 +232,6 @@ impl Dense {
         unsafe {
             let len = exec.dpotrf_workspace(exec.ptr(&self.gram)?, n)?;
             let scratch = exec.alloc_f64(len)?;
-            exec.zero_bytes(exec.ptr(&error)?, 4)?;
             exec.launch(
                 module.function("opt_variance")?,
                 (n.div_ceil(256) as u32, 1, 1),

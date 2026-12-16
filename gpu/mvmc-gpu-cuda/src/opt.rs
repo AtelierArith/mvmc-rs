@@ -634,12 +634,8 @@ impl State {
             resident.delayed_updates = false;
             resident.history = Some(
                 with_raw_exec(backend, "mvmc.repair.allocate", |exec| {
-                    let history = exec.alloc_bytes(64 + 32 * geom.walkers * geom.nqp)?;
-                    // SAFETY: eight bin counters precede the per-walker history.
-                    unsafe {
-                        exec.zero_bytes(exec.ptr(&history)?, 64)?;
-                    }
-                    Ok(history)
+                    // Eight zeroed bin counters precede the per-walker history.
+                    exec.alloc_bytes(64 + 32 * geom.walkers * geom.nqp)
                 })
                 .map_err(|e| e.to_string())?,
             );
