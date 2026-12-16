@@ -14,6 +14,52 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Stabilized Lanczos | [First step for one or more sites](gpu-gc-stabilized.md) via resident-physcal. |
 | Exact GC refinement | Optional `gc-refinement` feature for the stabilized first step. |
 
+## Device memory before GC sampling (#1194)
+
+Ordinary `resident-physcal` and dense `resident-opt` check available device
+memory inside the active tenferro CUDA context before allocating walker
+arrays, a replay tape or SR buffers. The [estimate](../../gpu/mvmc-gpu-cuda/src/grand_canonical/physcal/memory.rs)
+counts buffers live together during measurement. For L sites the complex
+endpoint scratch alone takes 16 × 2L × (2L + 2) bytes per walker. Each
+Slater plane is shared and takes 16 × (2L)² bytes.
+
+For a fixed NVMCSample, reducing `--walkers` reduces configuration,
+scratch and startup storage. The sample portion of the tape and the
+dense SR rows stay fixed. XORWOW reuses its column for each bin or step.
+C replay uses one walker and reserves all iterations. The error reports
+the largest divisor of NVMCSample that fits this lower bound and the
+signed tape index limit. Zero means no smaller ensemble qualifies.
+The bound excludes provider allocations, projection index tables,
+solver scratch and concurrent allocations. Leave headroom.
+
+On witch (RTX 3060, Linux x86_64, dev profile), the following runs
+had 12,355,895,296 bytes free. PhysCal required at least 262,159,502,624
+bytes and Opt required 262,162,498,792. Both reported 128 walkers,
+exited with status 1 in under 0.4 seconds and left no output directory.
+A separate CUDA regression uses ten times this warmup and verifies zero
+explicit uploads. With the original general fixture and eight XORWOW
+walkers, one successful PhysCal run used eight uploads (3,452 bytes),
+one download (576 bytes) and two explicit synchronizations in 14.0 ms.
+
+Run in `gpu/mvmc-gpu-cuda` with CUDA configured.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cargo build --locked --bin mvmc-cuda
+set -eu
+root=$(mktemp -d);echo "$root"
+cp ../../tests/fixtures/gc_811/general/*.def "$root"
+sed -i 's/^NVMCSample .*/NVMCSample 4096/;s/^NVMCWarmUp .*/NVMCWarmUp 1000000/' "$root"/modpara{,_opt}.def
+for mode in opt physcal;do
+  if [ "$mode" = opt ];then set -- "$root/namelist_opt.def" "$root/out-opt" "$root/initial.def";else set -- "$root/namelist.def" "$root/initial.def" "$root/out-physcal";fi
+  rc=0
+  /usr/bin/time -f '%e s, %M KiB maximum RSS' target/debug/mvmc-cuda resident-$mode "$@" || rc=$?
+  echo "exit=$rc";test "$rc" = 1; test ! -e "$root/out-$mode"
+done
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  -E 'test(gc_budget_checks) | test(gc_memory_preflight) | test(general_gc_physcal_matches_c_outputs)'
+```
+
 ## Fixed four-word proposals for general orbitals
 
 Create [GeneralGcWalkers](../../gpu/mvmc-gpu-cuda/src/grand_canonical.rs)
