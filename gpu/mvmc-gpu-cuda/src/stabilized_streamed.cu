@@ -73,12 +73,23 @@ struct StreamedCache {
 // Same Pauli exclusions and signs for the H and H′ strings.
 __device__ bool streamed_term(const double* t, CanonicalBits& bits, rcx& weight) {
   int parity = 0;
-  if (!bits.move(int(t[0])-1, int(t[1])-1, parity)) return false;
+  if (!bits.move(int(fabs(t[0]))-1, int(t[1])-1, parity)) return false;
   if (t[2] && !bits.move(int(t[2])-1, int(t[3])-1, parity)) return false;
   rcx w = rc(t[4], t[5]);
   weight = parity & 1 ? rc_neg(w) : w;
   return true;
 }
+
+// Within a destination, C merges signed H′ weights before multiplying
+// by the amplitude. Spectator occupations determine which terms apply.
+struct BasisWeight {
+  double sum = 0., correction = 0.;
+  __device__ void add(double w) {
+    const double next = sum + w;
+    correction += fabs(sum) >= fabs(w) ? (sum-next)+w : (w-next)+sum;
+    sum = next;
+  }
+};
 
 // Depth-first evaluation of Psi ... H^d Psi. One stack frame per power,
 // preserving row order even when different paths reach the same endpoint.
@@ -91,6 +102,29 @@ struct StreamedModel {
   const double* potential;
   rcx* scratch;
   StreamedCache* cache;
+  double* term_count;
+
+  __device__ bool basis_group(const CanonicalBits& source, int& next, int end,
+                              CanonicalBits& dest, rcx& weight) const {
+    BasisWeight re, im;
+    do {
+      CanonicalBits bits = source;
+      rcx w;
+      const double* t = basis + 1 + next;
+      next += 6;
+      if (!streamed_term(t, bits, w)) continue;
+      dest = bits;
+      re.add(w.re);
+      im.add(w.im);
+    } while (next < end && basis[1+next] < 0.);
+    weight = rc(re.sum + re.correction, im.sum + im.correction);
+    if (!isfinite(weight.re) || !isfinite(weight.im)) {
+      // Keep the failure visible through the existing chain reduction.
+      if (!threadIdx.x) *term_count = nan("");
+      return false;
+    }
+    return !rc_zero(weight);
+  }
 
   __device__ StreamedColumn evaluate(const CanonicalBits& root) const {
     // Ordinary columns use H through degree d. Independent proposals
@@ -141,9 +175,11 @@ struct StreamedModel {
       }
       if (depth < degree && row.next < end) {
         const double* t = basis + 1 + row.next;
-        row.next += 6;
         CanonicalBits bits = row.bits;
         rcx weight;
+        if (independent) {
+          if (!basis_group(row.bits, row.next, end, bits, weight)) continue;
+        } else row.next += 6;
         if (!t[0]) {
           // Follow the self-edge here, before the larger destinations.
           if (depth+1 == degree) {
@@ -153,7 +189,7 @@ struct StreamedModel {
           const double w = streamed_broadcast(row.diagonal);
           if (w == 0.) continue;
           weight = rc(w,0.);
-        } else if (!streamed_term(t, bits, weight)) continue;
+        } else if (!independent && !streamed_term(t, bits, weight)) continue;
         path[++depth] = {bits, 0, weight, {}, {}, 0.};
         continue;
       }
@@ -213,7 +249,7 @@ extern "C" __global__ void streamed_stabilized(
   __shared__ StreamedCache cache;
   if (!threadIdx.x && !independent) cache.clear();
   const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential,
-                            reinterpret_cast<rcx*>(table + 4ULL*count), &cache};
+                            reinterpret_cast<rcx*>(table + 4ULL*count), &cache, result + 3};
   const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];

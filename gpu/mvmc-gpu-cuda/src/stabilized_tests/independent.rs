@@ -56,3 +56,42 @@ fn stabilized_independent_cancellation_matches_c() {
     }
     assert!(unexpected.is_empty(), "unexpected success {unexpected:?}");
 }
+
+#[test]
+#[ignore = "requires CUDA for independent merged basis rows"]
+fn stabilized_independent_merged_basis_matches_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let restart = fixtures.join("lanczos2_809/real/zqp_opt.dat");
+    let mut control = None;
+    for name in ["clean", "split", "spectator", "zero", "directed"] {
+        let dir = fixtures.join("krylov_1166").join(name);
+        let data = mvmc_core::ExpertInput::parse_namelist(dir.join("namelist.def"))
+            .unwrap()
+            .prepare_phys_cal(Some(&restart), None, &mvmc_core::SingleProcessReducer)
+            .unwrap()
+            .data;
+        let expected = report_fields(&fs::read_to_string(dir.join("zvo_pl_out_001.dat")).unwrap());
+        let trace = fs::read_to_string(dir.join("trace.tsv")).unwrap();
+        let last: Vec<_> = trace.lines().last().unwrap().split_whitespace().collect();
+        let rng = [10, 11].map(|i| last[i].parse::<u64>().unwrap());
+        let mut compact = None;
+        for limit in [64, 0] {
+            let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+            let mut diag = Diagnostics::default();
+            let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            check_independent_report(name, &report, &expected);
+            assert_eq!(&diag.trace[diag.trace.len() - 2..], &rng, "{name}");
+            assert_eq!(
+                compact.get_or_insert_with(|| diag.trace.clone()),
+                &diag.trace
+            );
+            if name != "directed" {
+                assert_eq!(
+                    control.get_or_insert_with(|| diag.trace.clone()),
+                    &diag.trace
+                );
+            }
+        }
+    }
+}
