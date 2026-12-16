@@ -1,16 +1,18 @@
 //! Even-parity Fock proposals and number statistics for the stabilized
 //! first-step estimator (mVMC 1.5.0 gc_krylov_proposal.c, vmcmain.c).
 use super::{
-    counts, observables,
+    counts,
     sampling::{occupancy, ordered, Chain},
     ExpertModeData, Reducer, VmcOptimizationState, Wave, C,
 };
 use crate::{
-    lanczos::stabilized::{log_add, Amplitude, Model, Rng},
+    lanczos::stabilized::{log_add, Amplitude, ClassicDiagonal, Model, Rng},
     sampling::projection::log_proj_val,
 };
 use std::{cell::Cell, collections::BTreeMap, fmt::Write, path::Path};
 
+#[cfg(test)]
+mod diagonal_tests;
 #[cfg(feature = "gc-refinement")]
 mod refinement;
 
@@ -55,6 +57,7 @@ impl Estimate {
 
 struct Grand<'a> {
     data: &'a ExpertModeData,
+    diagonal: ClassicDiagonal,
     wave: Wave<'a>,
     chain: Chain,
     sectors: Vec<usize>,
@@ -78,6 +81,7 @@ fn grand<'a>(
     let sectors = chain.sectors(None, &|x| wave.log_abs(x))?;
     Ok(Grand {
         data,
+        diagonal: ClassicDiagonal::new(data),
         wave,
         chain,
         selected: Cell::new(sectors[0]),
@@ -171,14 +175,14 @@ impl Grand<'_> {
         x
     }
 
-    /// H[x,y] = conj(H[y,x]). A hop removes an occupied j, then inserts i
+    /// Off-diagonal H[x,y] = conj(H[y,x]). A hop removes an occupied j, then inserts i
     /// into the reduced sorted list. Fermionic phases count both crossings.
     fn transfers(&self, x: &[usize], num: &[i64], mut apply: impl FnMut(Vec<usize>, C)) {
         let n = self.chain.sites;
         for t in &self.data.transfer_terms {
             let i = t.site1 as usize + n * t.spin1.as_code() as usize;
             let j = t.site2 as usize + n * t.spin2.as_code() as usize;
-            if num[j] == 0 || (i != j && num[i] != 0) {
+            if num[j] == 0 || num[i] != 0 {
                 continue;
             }
             let mut y = x.to_vec();
@@ -191,14 +195,14 @@ impl Grand<'_> {
         }
     }
 
-    fn row(&self, x: &[usize], num: &[i64]) -> BTreeMap<Vec<usize>, C> {
+    fn row(&self, x: &[usize], num: &[i64]) -> Result<BTreeMap<Vec<usize>, C>, String> {
         let mut row = BTreeMap::new();
-        row.insert(
-            x.to_vec(),
-            observables::calculate_hamiltonian_diagonal(num, self.data),
-        );
+        let diagonal = self.diagonal.evaluate(num)?;
+        if diagonal != 0. {
+            row.insert(x.to_vec(), C::from(diagonal));
+        }
         self.transfers(x, num, |y, h| *row.entry(y).or_default() += h);
-        row
+        Ok(row)
     }
 
     fn base(&self, x: &[usize], cnt: &[i64]) -> Estimate {
@@ -250,7 +254,7 @@ impl Grand<'_> {
         if values.len() <= order {
             let first = values.len();
             values.resize(order + 1, Estimate::default());
-            for (y, h) in self.row(x, &num) {
+            for (y, h) in self.row(x, &num)? {
                 if h == C::ZERO {
                     continue;
                 }
@@ -422,7 +426,7 @@ pub fn visit_stabilized_rows(
         visit(
             log_proj_val(&cnt, data),
             model.wave.forbidden(&x),
-            model.row(&x, &num),
+            model.row(&x, &num)?,
         );
     }
     Ok(())

@@ -209,7 +209,7 @@ impl ClassicDiagonal {
         let n = data.modpara.nsite as usize;
         let mut terms = Vec::new();
         for t in &data.transfer_terms {
-            if t.site1 == t.site2 {
+            if t.site1 == t.site2 && t.spin1 == t.spin2 {
                 let i = t.site1 as usize + n * t.spin1.as_code() as usize;
                 terms.push((i, i, -t.value.re));
             }
@@ -243,12 +243,15 @@ impl ClassicDiagonal {
         &self.0
     }
 
+    pub(crate) fn occupied<'a>(&'a self, num: &'a [i64]) -> impl Iterator<Item = f64> + 'a {
+        self.0
+            .iter()
+            .filter_map(|&(i, j, w)| (num[i] != 0 && num[j] != 0).then_some(w))
+    }
+
     /// C merge_neighbors compensates the coincident weights before applying
     /// the amplitude. Reducing the potential separately loses small residuals.
     pub fn evaluate(&self, num: &[i64]) -> Result<f64, String> {
-        sum(self
-            .0
-            .iter()
-            .filter_map(|&(i, j, w)| (num[i] != 0 && num[j] != 0).then_some(w)))
+        sum(self.occupied(num))
     }
 }
