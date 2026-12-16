@@ -130,3 +130,9 @@ and the CLI rejected the resulting anti-Hermitian input at the 0.25 bound.
 The C runs on Linux x86_64 with GCC 13.3 and OpenBLAS 0.3.26 reproduced
 all 11 real2.dat fields and all 512 occupation, RNG state and draw-count
 records in state.txt. The same comparisons and bounds apply.
+
+From gpu/mvmc-gpu-cuda run
+`cargo nextest run --locked --run-ignored all --success-output immediate -E 'test(coincident_diagonal_replays_c)'`.
+One RTX 3060 replay after diagnostics took 15.44 ms compact and 12.87 s
+forced streamed. Uploads totaled 6744 and 2448 bytes respectively. Both
+paths used two uploads, two downloads (7208 bytes) and four synchronizations.
