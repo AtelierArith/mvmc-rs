@@ -210,15 +210,18 @@ pub fn run_gpu_phys_cal_with_support(
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
 ) -> Result<PhysCalResult, String> {
-    run_gpu_phys_cal_with_diagnostics(input, config, report, |_| {})
+    run_gpu_phys_cal_with_diagnostics(input, config, report, |_| {}, |_| {})
 }
 
 /// Emit the completed BackFlow bin before testing rejection and support limits.
+/// On a first-step coefficient failure, return the ordinary measurements to
+/// the caller before propagating the error, as in C 1.5.0 vmcmain.c.
 pub fn run_gpu_phys_cal_with_diagnostics(
     input: mvmc_core::ExpertInput,
     config: PhysCalConfig,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
     drift: impl FnOnce(BackflowDrift),
+    on_alpha_failure: impl FnOnce(PhysCalResult),
 ) -> Result<PhysCalResult, String> {
     let mut sampling = OptConfig {
         samples_per_walker: 1,
@@ -245,7 +248,7 @@ pub fn run_gpu_phys_cal_with_diagnostics(
         let mut measurement =
             Measurement::prepare(engine, operators, &state, config.window_greens)?;
         measurement.run(engine, &mut state)?;
-        measurement.result_with_diagnostics(engine, &state, report, drift)
+        measurement.result_with_diagnostics(engine, &state, report, drift, on_alpha_failure)
     })
 }
 
@@ -670,7 +673,7 @@ impl Measurement {
         state: &State,
         report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
     ) -> Result<PhysCalResult, String> {
-        self.result_with_diagnostics(backend, state, report, |_| {})
+        self.result_with_diagnostics(backend, state, report, |_| {}, |_| {})
     }
 
     fn result_with_diagnostics<B: Engine + ?Sized>(
@@ -679,6 +682,7 @@ impl Measurement {
         state: &State,
         report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
         drift_report: impl FnOnce(BackflowDrift),
+        on_alpha_failure: impl FnOnce(PhysCalResult),
     ) -> Result<PhysCalResult, String> {
         let mut output = vec![
             0.0f64;
@@ -870,7 +874,7 @@ impl Measurement {
                 result.walkers * result.nsamples
             };
             let extra = &sums[lanczos::OUTPUT..];
-            let mut first = if state.model.complex {
+            let solution = if state.model.complex {
                 lanczos::finish_complex(
                     m.n_data_idx_start,
                     mode,
@@ -878,7 +882,7 @@ impl Measurement {
                     sums,
                     weighted_lanczos.then_some(weight),
                     report,
-                )?
+                )
             } else if weighted_lanczos {
                 lanczos::finish_weighted(
                     m.n_data_idx_start,
@@ -887,11 +891,20 @@ impl Measurement {
                     weight,
                     sums,
                     report,
-                )?
+                )
             } else {
                 lanczos::finish(m.n_data_idx_start, mode, count, sums, |i, s| {
                     report(i, s, None)
-                })?
+                })
+            };
+            let mut first = match solution {
+                Ok(first) => first,
+                Err(error) => {
+                    if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
+                        on_alpha_failure(result);
+                    }
+                    return Err(error);
+                }
             };
             if m.lanczos_mode == 2 {
                 first.corrected = Some(CorrectedGreen::finish(

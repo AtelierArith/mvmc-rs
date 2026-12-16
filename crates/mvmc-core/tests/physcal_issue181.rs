@@ -1051,7 +1051,7 @@ fn no_factored_terms_preserve_one_body_order_and_duplicate_rows() {
 }
 
 #[test]
-fn singular_lanczos_alpha_writes_nan_without_aborting() {
+fn singular_lanczos_alpha_stops_before_writing_moments_or_estimate() {
     let mut data = mvmc_expert_parsers::ExpertModeData::new();
     data.modpara.nsite = 2;
     data.modpara.lanczos_mode = 1;
@@ -1060,15 +1060,12 @@ fn singular_lanczos_alpha_writes_nan_without_aborting() {
     state.phys_quantities = Some(mvmc_core::state::PhysicalQuantities::zeros(0, 0, 0));
     let out = output_dir("singular-alpha", "synthetic");
     fs::create_dir_all(&out).unwrap();
-    // All-zero moments give 0/0 in C CalculateEne. This additionally guards
-    // Julia/Rust's defined no-abort fallback; no generic nonfinite tolerance.
-    mvmc_core::io::output_phys_data(&data, &state, 0, Some(&out), false).unwrap();
-    let values = read_values(&out.join("zvo_ls_out_007.dat"));
-    assert_eq!(values.len(), 3);
-    assert!(values.iter().all(|x| x.is_nan()));
-    let moments = read_values(&out.join("zvo_ls_qqqq_007.dat"));
-    assert_eq!(moments.len(), 16);
-    assert!(moments.iter().all(|x| *x == 0.0));
+    // All-zero moments fail the C 1.5.0 overlap rank check.
+    let err = mvmc_core::io::output_phys_data(&data, &state, 0, Some(&out), false).unwrap_err();
+    assert_eq!(err.to_string(), mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+    for file in ["zvo_ls_out_007.dat", "zvo_ls_qqqq_007.dat"] {
+        assert!(fs::read(out.join(file)).unwrap().is_empty());
+    }
     let _ = fs::remove_dir_all(out);
 }
 
@@ -1123,10 +1120,9 @@ fn duplicate_one_body_with_gex_matches_native_c_canonical_layout_fixture() {
         preparation.data.modpara.lanczos_mode = mode;
         let out = output_dir("duplicate-gex-c-layout", &format!("mode-{mode}"));
         match mvmc_core::vmc_phys_cal_to_dir(preparation, &out) {
-            Ok(_) => {}
-            // This exact eigenstate has a negative-discriminant Lanczos step: C leaves every
-            // zvo_ls_* file empty and mVMC develop then stops the run (#743). The ordinary
-            // files of the bin are already written.
+            Ok(_) => assert_eq!(mode, 0),
+            // C 1.5.0 passes the support check, retains the ordinary
+            // measurement and stops before writing corrected observables.
             Err(error) if mode > 0 => {
                 assert_eq!(error.to_string(), mvmc_core::io::LANCZOS_ALPHA_FAILURE)
             }
@@ -1137,10 +1133,8 @@ fn duplicate_one_body_with_gex_matches_native_c_canonical_layout_fixture() {
                 continue;
             }
             let text = fs::read_to_string(out.join(format!("zvo_{suffix}_001.dat"))).unwrap();
-            if suffix == "ls_cisajs" && text.is_empty() {
-                // This exact-eigenstate fixed state has a negative-discriminant Lanczos
-                // step, for which C leaves every zvo_ls_* file empty; the ls row layout
-                // is covered by the perturbed native-C scenarios.
+            if suffix == "ls_cisajs" {
+                assert!(text.is_empty());
                 continue;
             }
             let rows = text

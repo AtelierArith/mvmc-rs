@@ -84,6 +84,7 @@ fn lanczos_backflow_nodes_and_canonical_rebuilds() {
                         &state,
                         |_, _, _| panic!("invalid bin reported support"),
                         |d| summary = Some(d),
+                        |_| panic!("unexpected alpha failure"),
                     )
                     .unwrap_err();
                 let drift = summary.unwrap();

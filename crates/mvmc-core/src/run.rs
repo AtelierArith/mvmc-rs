@@ -1078,6 +1078,19 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                     )
                     .err()
                     .map(|error| error.to_string())
+                } else if data.modpara.lanczos_mode > 0 && data.modpara.lanczos_step == 1 {
+                    // Output-free library runs must reject the same invalid
+                    // first-step solutions as the C output wrappers.
+                    let phys = state
+                        .phys_quantities
+                        .as_ref()
+                        .expect("audited PhysCal state");
+                    crate::lanczos::lanczos_energy(
+                        &phys.phys_lanczos_qqqq,
+                        phys.lanczos_sample_count,
+                    )
+                    .err()
+                    .map(|_| crate::io::LANCZOS_ALPHA_FAILURE.to_owned())
                 } else {
                     None
                 }
@@ -1234,15 +1247,20 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
         third_anchor,
         mode,
         reducer,
-        |diagnostic| match output_dir {
-            Some(dir) if reducer.is_output_root() => crate::io::output_lanczos_support(
-                data,
-                bin,
-                dir,
-                &format_support_diagnostic(data.modpara.lanczos_step, mode, diagnostic),
-            )
-            .map_err(|error| error.to_string()),
-            _ => Ok(()),
+        |diagnostic| {
+            // C average.c CheckPowerLanczosSupport returns this count on
+            // rank zero only. Weights and skipped rows can differ by rank.
+            phys.lanczos_sample_count = diagnostic.sample_count;
+            match output_dir {
+                Some(dir) if reducer.is_output_root() => crate::io::output_lanczos_support(
+                    data,
+                    bin,
+                    dir,
+                    &format_support_diagnostic(data.modpara.lanczos_step, mode, diagnostic),
+                )
+                .map_err(|error| error.to_string()),
+                _ => Ok(()),
+            }
         },
     )
 }
@@ -2472,6 +2490,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     // develop vmccal.c:1008-1014 clears the support rows of the bin (#743).
     if let Some(phys) = state.phys_quantities.as_mut() {
         phys.lanczos_support.clear();
+        phys.lanczos_sample_count = 0;
         phys.lanczos2_samples.clear();
         if data.modpara.lanczos_mode > 0 {
             phys.lanczos_support.resize(

@@ -1,0 +1,14 @@
+regular	1	2	3	4	5	0.5	ok	1.8	-0.10493827160493836
+zero_energy	1	2	0	1	2	-1	ok	0	nan
+zero_norm	1	1	1	1	1	-1	err
+negative_norm	1	0	1	1	1	-1	err
+tiny_norm	1	1.0000000000004547	1	1	1	-1	err
+above_cut	1	1.000000000001819	1	1	1	-1	ok	-1	0
+at_cut	1000000000000	1	1	1	1	0	ok	1000000000000	-1
+negative_mean	-2000000000000	1	1	1	1	0	err
+infinite_norm	0	1.7976931348623157e+308	1	1	1	2	err
+infinite_alpha	0	1	1	1	1	inf	err
+nan_alpha	0	1	1	1	1	nan	err
+energy_overflow	1	2	1.7976931348623157e+308	1	1	2	err
+square_overflow	0	1	9.9999999999999997e+199	1	1	1	ok	4.9999999999999998e+199	nan
+variance_overflow	0	1	1	1	1.7976931348623157e+308	2	ok	1.6000000000000001	inf

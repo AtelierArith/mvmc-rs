@@ -194,6 +194,7 @@ fn lanczos_backflow_normal_stops_before_reporting_above_one_percent() {
                         )
                     },
                     |d| summary = Some(d),
+                    |_| panic!("unexpected alpha failure"),
                 )
                 .unwrap_err();
             let drift = summary.unwrap();
@@ -318,6 +319,7 @@ fn lanczos_backflow_strict_stop_matches_cpu_packet_replay() {
                     Ok(())
                 },
                 |d| summary = Some(d),
+                |_| panic!("unexpected alpha failure"),
             )
             .unwrap_err();
         let drift = summary.unwrap();

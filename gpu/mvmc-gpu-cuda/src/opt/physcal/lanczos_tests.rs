@@ -599,19 +599,34 @@ fn lanczos_device_blocks_preserve_support_decisions() {
 #[test]
 fn lanczos_both_c_alpha_failures_stop_after_reporting_support() {
     use mvmc_core::lanczos::{lanczos_energy, LanczosEnergyError};
-    for (h1, h2, h3, kind) in [
-        (0., -1., 0., LanczosEnergyError::NegativeDiscriminant),
-        (1., 1., 2., LanczosEnergyError::NormTooSmall),
+    // See neg_support and norm_support in the C 1.5.0 krylov_1151 probe.
+    for (h1, h2, h3, h4, kind) in [
+        (0., -1., 0., 4., LanczosEnergyError::SingularEquation),
+        (1., 1., 2., 4., LanczosEnergyError::SingularEquation),
+        (
+            1.,
+            1.0000000009313226,
+            1.0000000027939657,
+            4.,
+            LanczosEnergyError::NegativeDiscriminant,
+        ),
+        (
+            2f64.powi(50),
+            2f64.powi(101),
+            0.,
+            2f64.powi(202),
+            LanczosEnergyError::NormTooSmall,
+        ),
     ] {
         let mut sums = [0.; lanczos::OUTPUT];
         sums[2] = 32. * h1;
         sums[3] = 32. * h2;
         sums[10] = 32. * h2;
         sums[11] = 32. * h3;
-        sums[15] = 128.;
+        sums[15] = 32. * h4;
         sums[16..24].fill(8. * h2);
         let q: [Complex64; 16] = std::array::from_fn(|j| Complex64::from(sums[j] / 32.));
-        assert_eq!(lanczos_energy(&q), Err(kind));
+        assert_eq!(lanczos_energy(&q, 32), Err(kind));
         for mode in [SupportMode::Strict, SupportMode::Experimental] {
             let mut reported = false;
             let failure = lanczos::finish(3, mode, 32, &sums, |index, _| {
@@ -622,6 +637,75 @@ fn lanczos_both_c_alpha_failures_stop_after_reporting_support() {
             .unwrap_err();
             assert!(reported);
             assert_eq!(failure, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+        }
+    }
+}
+
+#[test]
+fn lanczos_zero_mean_solves_after_passing_support() {
+    // Repeat the C zero_mean moments for four complete support blocks.
+    let mut sums = [0.; lanczos::OUTPUT + lanczos::COMPLEX_OUTPUT];
+    for j in [0, 3, 10, 15] {
+        sums[j] = 32.;
+    }
+    sums[16..24].fill(8.);
+    for step in [
+        lanczos::finish(0, SupportMode::Strict, 32, &sums, |_, _| Ok(())),
+        lanczos::finish_complex(0, SupportMode::Strict, 32, &sums, None, |_, _, _| Ok(())),
+    ] {
+        let estimate = step.unwrap().estimate;
+        assert!((estimate.energy + 1.).abs() <= f64::EPSILON);
+        assert!((estimate.alpha + 1.).abs() <= f64::EPSILON);
+        assert!(estimate.variance.abs() <= f64::EPSILON);
+    }
+}
+
+#[test]
+fn lanczos_weighted_rank_check_uses_valid_count() {
+    // C 1.5.0 solve.tsv uses identical moments on opposite sides of the rank cutoff.
+    let mut sums = [0.; lanczos::OUTPUT + lanczos::WEIGHTED_OUTPUT + lanczos::COMPLEX_OUTPUT];
+    let weight = 16.;
+    for (h1, h2, h3, h4, pass, fail) in [
+        (
+            0.00390625,
+            1.525878906250022e-05,
+            2f64.powi(-24),
+            2f64.powi(-32),
+            16,
+            17,
+        ),
+        (1., 1.000000000003638, 1., 3., 2048, 4096),
+    ] {
+        sums[2] = weight * h1;
+        sums[3] = weight * h2;
+        sums[11] = weight * h3;
+        sums[15] = weight * h4;
+        for n in [pass, fail] {
+            // Split one unit weight in half at n=17. In the large bins
+            // alternate weights 0.5 and 1.5 times the mean in every block.
+            let squares = match n {
+                16 => 16.,
+                17 => 15.5,
+                _ => 1.25 * weight * weight / n as f64,
+            };
+            sums[lanczos::OUTPUT + 8..lanczos::OUTPUT + 11]
+                .copy_from_slice(&[n as f64, weight, squares]);
+            let blocks = (n / 8).min(lanczos::WEIGHTED_OUTPUT - 11);
+            for b in 0..blocks {
+                sums[17 + 2 * b] = sums[3] / blocks as f64;
+                sums[lanczos::OUTPUT + 11 + b] = weight / blocks as f64;
+            }
+            let mode = SupportMode::Experimental;
+            for result in [
+                lanczos::finish_weighted(0, mode, 0., weight, &sums, |_, _, _| Ok(())),
+                lanczos::finish_complex(0, mode, 8192, &sums, Some(weight), |_, _, _| Ok(())),
+            ] {
+                if n == pass {
+                    assert_eq!(result.unwrap().support.sample_count, n);
+                } else {
+                    assert_eq!(result.unwrap_err(), mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+                }
+            }
         }
     }
 }

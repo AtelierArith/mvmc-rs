@@ -109,10 +109,8 @@ Lanczos step is compared against it.
     `zvo_ls_support_NNN.dat`. `NLanczosSupportMode=0`, the default when the
     key is absent, stops before the Lanczos solve on any result other than
     pass; `1` warns and continues.
-  - C. Lanczos alpha failure (`50b01ea7`): stop when C's `CalculateEne`
-    returns nonzero, that is a negative discriminant or `|dnorm/H1| < 1e-12`.
-    Other Rust `lanczos_energy` errors keep the current NaN output, because C
-    returns zero there.
+  - C. The original develop alpha check (`50b01ea7`) stopped on a negative
+    discriminant or a small norm. The C 1.5.0 decision below supersedes it.
 - **Default (owner decision):** B and C apply by default, as in `develop`,
   also when `modpara.def` has no `NLanczosSupportMode` line. 1.4.0 results that
   B or C now stop (for example nodal inputs) are no longer produced silently.
@@ -124,6 +122,24 @@ Lanczos step is compared against it.
 - **Scope:** A changes only the real normal sampler. B and C apply to every
   first-Lanczos measurement Rust accepts (real and complex, modes 1 and 2).
   The `NLanczosMode=2` Green-function formulas are unchanged.
+
+## First-step Lanczos coefficients in C 1.5.0 (#1151)
+
+Use the [release solver](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/physcal_lanczos.c#L278-L333)
+for ordinary real and complex first-step measurements on CPU and CUDA.
+Strict support failure stops before the solve. In experimental mode a
+support warning still permits the solve. In either mode any solver error
+stops output after the diagnostic and leaves the estimate and moment
+files empty. The rank threshold uses the number of valid support rows
+across chains in a bin, independent of the sum of guide weights or the
+effective sample size. A zero mean is allowed. Both candidate norms must
+be finite, positive and at least `1e-12 * abs(H1)`. Equal energies select
+the plus solution. Only the selected variance must be finite.
+
+The GPU already returns the moments and support data for reporting.
+Both paths share the scalar C-order formula, with no additional transfers
+or tensor decomposition. See the [C cases](../tests/fixtures/krylov_1151/README.md).
+The second step and stabilized estimators have separate solvers.
 
 ## Julia reference pin
 
