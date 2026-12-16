@@ -31,8 +31,8 @@ use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{Diag, LinalgOps, TriangularSolveOptions, Uplo};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    CompareDir, DType, DotGeneralConfig, Engine, GatherConfig, PadConfig, SliceConfig, Tensor,
-    TypedTensor,
+    AsView, CompareDir, DType, DotGeneralConfig, Engine, GatherConfig, PadConfig, SliceConfig,
+    Tensor, TypedTensor,
 };
 
 use crate::scalar::private::Impl;
@@ -99,18 +99,16 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         t.pad(config, self.s())
     }
 
-    /// Static boolean mask `[rows, cols]` broadcast to `[rows, cols, P]`.
-    fn mask3(&mut self, rows: usize, cols: usize, f: impl Fn(usize, usize) -> bool) -> R<Tensor> {
-        let mut data = Vec::with_capacity(rows * cols);
-        for j in 0..cols {
-            for i in 0..rows {
-                data.push(f(i, j));
-            }
-        }
-        let m =
-            Tensor::from_typed::<bool>(TypedTensor::from_vec_col_major(vec![rows, cols], data)?);
-        let p = self.p;
-        m.broadcast_in_dim(&[rows, cols, p], &[0, 1], self.s())
+    /// Write the same slice coordinates across all planes. Only the start vector
+    /// is host metadata; the whole update is one concrete tenferro operation.
+    fn update<const D: usize>(
+        &mut self,
+        a: &Tensor,
+        values: &Tensor,
+        starts: [i64; D],
+    ) -> R<Tensor> {
+        let starts = Tensor::from_vec_col_major(vec![D], starts.to_vec())?;
+        a.dynamic_update_slice(values, &starts, self.s())
     }
 
     /// `f64` index vector `0..len` broadcast along a trailing plane axis: `[len, P]`.
@@ -238,22 +236,20 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             let row_kp = sel.reduce_sum(Some(&[0]), self.s())?; // [n(j), P]
             let row_kk = self.sl(&a, &[kk, 0, 0], &[kk + 1, n, p])?;
             let row_kk = self.rs(&row_kk, &[n, p])?;
-            let m_kk = self.mask3(n, n, |i, _| i == kk)?;
-            let row_kp3 = self.bc(&row_kp, &[n, n, p], &[1, 2])?;
+            let row_kp3 = self.rs(&row_kp, &[1, n, p])?;
             let row_kk3 = self.bc(&row_kk, &[n, n, p], &[1, 2])?;
             let inner = self.select(&oh_rows, &row_kk3, &a)?;
-            let a1 = self.select(&m_kk, &row_kp3, &inner)?;
+            let a1 = self.update(&inner, &row_kp3, [kk as i64, 0, 0])?;
 
             let oh_cols = self.bc(&oh, &[n, n, p], &[1, 2])?;
             let sel = self.select(&oh_cols, &a1, &zeros3)?;
             let col_kp = sel.reduce_sum(Some(&[1]), self.s())?; // [n(i), P]
             let col_kk = self.sl(&a1, &[0, kk, 0], &[n, kk + 1, p])?;
             let col_kk = self.rs(&col_kk, &[n, p])?;
-            let m_kkc = self.mask3(n, n, |_, j| j == kk)?;
-            let col_kp3 = self.bc(&col_kp, &[n, n, p], &[0, 2])?;
+            let col_kp3 = self.rs(&col_kp, &[n, 1, p])?;
             let col_kk3 = self.bc(&col_kk, &[n, n, p], &[0, 2])?;
             let inner = self.select(&oh_cols, &col_kk3, &a1)?;
-            let a2 = self.select(&m_kkc, &col_kp3, &inner)?;
+            let a2 = self.update(&inner, &col_kp3, [0, kk as i64, 0])?;
 
             let a4 = if kk >= 1 {
                 let tau = self.sl(&a2, &[kk, k0, 0], &[kk + 1, k0 + 1, p])?;
@@ -275,28 +271,18 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 let xt = self.mul(&xi, &t1j)?;
                 let yt = self.mul(&yi, &t2j)?;
                 let acc = self.add(&blk, &xt)?;
-                let u = self.sub(&acc, &yt)?; // (c + x t1) - y t2, as pfapack
-                                              // Keep the block exactly skew: upper strict from `u`, lower = -u^T, diag 0.
-                let ut = u.transpose(&[1, 0, 2], self.s())?;
-                let nut = self.neg(&ut)?;
-                let zk = self.full(&[kk, kk, p], 0.0)?;
-                let upper = self.mask3(kk, kk, |i, j| i < j)?;
-                let lower = self.mask3(kk, kk, |i, j| i > j)?;
-                let low_part = self.select(&lower, &nut, &zk)?;
-                let unew = self.select(&upper, &u, &low_part)?;
-                let padded = self.pad(&unew, &[0, 0, 0], &[(n - kk) as i64, (n - kk) as i64, 0])?;
-                let in_block = self.mask3(n, n, |i, j| i < kk && j < kk)?;
-                let a3 = self.select(&in_block, &padded, &a2)?;
+                let u = self.sub(&acc, &yt)?;
+
+                // triu acts on the leading matrix axes. Skew symmetry uses
+                // the ordinary transpose even for complex planes.
+                let upper = u.triu(1, self.s())?;
+                let ut = upper.transpose(&[1, 0, 2], self.s())?;
+                let unew = self.sub(&upper, &ut)?;
+                let a3 = self.update(&a2, &unew, [0, 0, 0])?;
                 // Multipliers: column k0, rows 0..kk scaled by alpha.
                 let xs = self.mul(&x, &alpha_k)?;
                 let xs3 = self.rs(&xs, &[kk, 1, p])?;
-                let padded = self.pad(
-                    &xs3,
-                    &[0, k0 as i64, 0],
-                    &[(n - kk) as i64, (n - k0 - 1) as i64, 0],
-                )?;
-                let col_mask = self.mask3(n, n, |i, j| i < kk && j == k0)?;
-                self.select(&col_mask, &padded, &a3)?
+                self.update(&a3, &xs3, [0, k0 as i64, 0])?
             } else {
                 a2
             };
@@ -342,16 +328,16 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         // The diagonal of this shifted slice stores the skew-tridiagonal entries,
         // not the implicit ones in the unit upper factor. Keep the stable solve
         // from #466 across all planes in a single tenferro call.
-        let eye = self.mask3(m, m, |i, j| i == j)?.cast(s.dtype(), self.s())?;
+        let ones = self.full(&[m, p], 1.0)?;
+        let eye = self.s().embed_diagonal_read(ones.as_read(), 0, 1)?;
         let upper = TriangularSolveOptions::default()
             .uplo(Uplo::Upper)
             .diag(Diag::Unit);
         let x = s.triangular_solve_with(&eye, &upper, self.s())?;
         // M = [X 0; 0 1] with the last column e_{n-1}.
         let mpad = self.pad(&x, &[0, 0, 0], &[1, 1, 0])?;
-        let last = self.mask3(n, n, |i, j| i == n - 1 && j == n - 1)?;
-        let one_n = self.full(&[n, n, p], 1.0)?;
-        let mm = self.select(&last, &one_n, &mpad)?;
+        let one = self.full(&[1, 1, p], 1.0)?;
+        let mm = self.update(&mpad, &one, [m as i64, m as i64, 0])?;
 
         // vt[i] = -A[i, i+1].
         let mut vt = Vec::with_capacity(m);
@@ -417,17 +403,10 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             let idx_t = sel.reduce_sum(Some(&[0]), self.s())?; // [P]
             let idx_j = self.sl(&idx, &[j, 0], &[j + 1, p])?;
             let idx_j = self.rs(&idx_j, &[p])?;
-            let idx_t_b = self.bc(&idx_t, &[n, p], &[1])?;
+            let idx_t_row = self.rs(&idx_t, &[1, p])?;
             let idx_j_b = self.bc(&idx_j, &[n, p], &[1])?;
-            let jmask = {
-                let mut data = vec![false; n];
-                data[j] = true;
-                let mk =
-                    Tensor::from_typed::<bool>(TypedTensor::from_vec_col_major(vec![n], data)?);
-                mk.broadcast_in_dim(&[n, p], &[0], self.s())?
-            };
             let inner = self.select(&oh, &idx_j_b, &idx)?;
-            idx = self.select(&jmask, &idx_t_b, &inner)?;
+            idx = self.update(&inner, &idx_t_row, [j as i64, 0])?;
         }
         self.permute_inverse(w, idx)
     }
@@ -546,6 +525,58 @@ pub(crate) fn run<T: PfScalar>(
 mod tests {
     use super::*;
     use num_complex::Complex64;
+
+    #[test]
+    fn ltl_updates_strict_upper_and_skips_a_late_zero_pivot_per_plane() {
+        fn check<T: crate::testkit::TestScalar>() {
+            let (n, p) = (4, 3);
+            let mut engine = CpuEngine::serial();
+            let mut ops = Ops::<T> {
+                sess: &mut engine,
+                ops: 0,
+                n,
+                p,
+                _marker: PhantomData,
+            };
+            // No permutations. The first pivot is 4 in every plane, the
+            // second is zero only in the middle plane. Inspect the factors
+            // directly, before the public API zeros a singular inverse.
+            let mut planes = vec![T::zero(); n * n * p];
+            let tau = T::from_pair(4.0, 0.0);
+            let y = T::from_pair(1.0, 0.5);
+            for (k, a) in planes.chunks_exact_mut(n * n).enumerate() {
+                a[4] = T::one();
+                a[12] = T::from_pair(k as f64, 1.0);
+                a[14] = tau;
+                if k != 1 {
+                    a[9] = y;
+                }
+                for (i, j) in [(0, 1), (0, 3), (2, 3), (1, 2)] {
+                    a[j + n * i] = -a[i + n * j];
+                }
+            }
+            let input = T::make_tensor(vec![n, n, p], planes.clone()).unwrap();
+            let (a, _, info) = ops.ltl(input).unwrap();
+            let rows = <f64 as Impl>::read_vec(&info).unwrap();
+            assert_eq!(
+                rows.iter().map(|&r| r as i32).collect::<Vec<_>>(),
+                [0, 2, 0]
+            );
+            for a in planes.chunks_exact_mut(n * n) {
+                // A01 <- A01 + A03 A12 / A23; no conjugation.
+                a[4] = a[4] + a[12] * a[9] / tau;
+                a[1] = -a[4];
+                a[12] = a[12] / tau;
+            }
+            // Small dyadic inputs, one complex product and addition, and
+            // scaling by a power of two. Allow roundoff in both components.
+            for (actual, expected) in T::read_vec(&a).unwrap().into_iter().zip(planes) {
+                assert!((actual - expected).modulus() <= 8.0 * f64::EPSILON);
+            }
+        }
+        check::<f64>();
+        check::<Complex64>();
+    }
 
     #[test]
     fn large_inverse_permutations_gather_within_each_plane() {

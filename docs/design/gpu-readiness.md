@@ -941,7 +941,7 @@ pfapack's pivot rule and elementwise update order (so the real Pfaffian is bit-i
 replaces the sequential kernels by whole-batch operations: the pivot search by `reduce_max` +
 `compare` + `select` + `reduce_min`, the batch-varying row/column swap by one-hot `select`
 masks and `reduce_sum`, the skew rank-2 update by broadcast elementwise operations with the
-block re-skewed through `transpose` and `select`, the unit upper-triangular inverse by
+block re-skewed through `U = triu(1)` and `U - Uᵀ` (#1159), the unit upper-triangular inverse by
 a single batched `triangular_solve_with` using `Uplo::Upper` and `Diag::Unit` (#914),
 the skew-tridiagonal solve by row recurrences over `[n, P]` slices, and the final
 pivot permutations by plane-indexed `gather` or batched one-hot `dot_general`.
@@ -1033,9 +1033,10 @@ Gaps found while writing both (candidates for upstream requests, none filed here
   `O(n^2 P)` pass per step instead of `O(n P)` (tensor4all/tenferro-rs#2008);
 * `Tensor` is not `Clone` (only a deep `duplicate`), so reusing an intermediate in two places
   is awkward; a cheap shared handle would avoid it;
-* `tril`/`triu` have an unspecified axis convention for a trailing batch axis, so static 0/1
-  masks plus `select` were used; elementwise operations need explicit `broadcast_in_dim` (no
-  implicit broadcasting);
+* #1159 resolves the triangle axis question. Tenferro 0.14 specifies the first two
+  axes for `triu`. The trailing plane axis is preserved for real and complex tensors.
+  A single `dynamic_update_slice` uses the same starts on every plane, so it
+  handles the fixed side of each swap. The other side still needs a per-plane mask.
 * `GraphCompiler::compile_with_input_specs` takes one output, so a multi-output extension op
   with a runtime-bound input cannot be compiled once and re-run (the plane tensor is attached as
   a concrete leaf: one input copy and a compile per call);
@@ -1046,6 +1047,31 @@ Gaps found while writing both (candidates for upstream requests, none filed here
 * CUDA: no pinned or asynchronous host transfers (0.5 to 0.8 GB/s measured), `Module` is
   `!Send` and so cannot be cached in `Session::resource`, and `raw` has no way to opt in to more
   than 48 KB of dynamic shared memory (`cuFuncSetAttribute`).
+
+#### Tenferro slice updates (#1159)
+
+The concrete CPU tensor API in tenferro 0.14 accepts `dynamic_update_slice`
+with a rank-one i64 start vector. The existing `dtype-i64` feature suffices.
+Fixed swap destinations, the re-skewed block, multipliers and final index
+rows use these updates. The triangular solve gets its batched identity from
+`embed_diagonal_read`. No matrix-sized boolean masks are built on the host.
+The per-plane zero-pivot `select` still skips the entire elimination step
+for a zero column, including any temporary results of division by zero.
+The production colmat dispatch and resident CUDA transfers are unchanged.
+
+We compared `a742edc6` with these changes using the #914 protocol above,
+tenferro 0.14.0 and CPU affinity fixed to one logical CPU. Session counts
+come from separate runs. Shared-host load varied substantially, so use the
+timings as a check for regressions only.
+
+| n | P | dtype | operations before → after | ms before → after |
+| --- | --- | --- | --- | --- |
+| 16 | 8 | f64 | 1616 → 1457 | 10.29 → 8.78 |
+| 16 | 8 | c64 | 1706 → 1547 | 11.53 → 10.26 |
+| 64 | 2 | f64 | 6704 → 6017 | 54.42 → 42.14 |
+| 64 | 2 | c64 | 7082 → 6395 | 69.18 → 55.11 |
+| 128 | 2 | f64 | 13488 → 12097 | 215.01 → 167.31 |
+| 128 | 2 | c64 | 14250 → 12859 | 408.18 → 293.10 |
 
 ### 11.6 Validation harness (#424) and the invM convention
 
