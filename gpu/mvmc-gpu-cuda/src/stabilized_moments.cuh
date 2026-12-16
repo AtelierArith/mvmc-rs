@@ -86,10 +86,3 @@ struct KrylovSum {
     return {rc(sum.re / mag, sum.im / mag), peak + log(mag)};
   }
 };
-
-__device__ KrylovValue krylov_combine(const KrylovValue* x, const rcx* coeff,
-                                      const double* scale, int d) {
-  KrylovSum total = {};
-  for (int k = 0; k < d; ++k) total.add(x[k], coeff[k], scale[k]);
-  return total.value();
-}

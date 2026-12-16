@@ -732,3 +732,23 @@ Reproduction: `OPENBLAS_NUM_THREADS=1 OPENBLAS_CORETYPE=Sandybridge cargo nextes
 see the 16 failures again. The optional `BLAS matrix` workflow (`workflow_dispatch`) runs the
 suite on macOS ARM64 with Homebrew OpenBLAS (native kernel, pinned and default threads) and on
 Linux with the native kernel.
+
+### Independent Lanczos and exact physical zeros (#1167)
+
+In C 1.5.0 `power_lanczos_independent.c:187–203,838–845`, a zero center
+with a finite error radius is a numerical zero. With finite Φ, the driver
+rejects that HΦ as nonfinite. [Julia-mVMC #140](https://github.com/tmisawa/Julia-mVMC/issues/140)
+reproduces the failure by adding N↑ − N↓ to a two-site projector in the
+one-up, one-down sector. The extra term vanishes on every configuration.
+
+For the final independent chain on CPU and CUDA, Rust accepts a zero
+physical row if all applicable signed strings reach the same destination,
+every real and imaginary addition is finite and exact (zero TwoSum
+residual), and both accumulated components vanish. This test uses the
+Hamiltonian coefficients before multiplication by the common amplitude.
+Coefficient measurements still count each original term. For balanced,
+scaled and mixed in `tests/fixtures/krylov_1167`, exclude the affected C
+failure and subsequent chain from direct comparison. Check the report
+against the equivalent compact or clean C control, and the raw term count
+against the original C coefficient pass. The near cases retain the C
+failure and RNG checks. No magnitude threshold defines an exact zero.

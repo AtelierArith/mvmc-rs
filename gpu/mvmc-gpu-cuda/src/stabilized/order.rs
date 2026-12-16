@@ -45,7 +45,7 @@ extern "C" __global__ void destinations(const double* p, double* out, int ns) {
             .map(|i| ((key[i / 64] >> (i % 64)) & 1) as f64)
             .collect();
         let rows = ClassicRows::new(&data);
-        let count = pack_strings(&data, ns, false, Some(&rows), &mut packed).unwrap();
+        let count = pack_strings(&data, ns, None, Some(&rows), &mut packed).unwrap();
         potential::pack(&data, &mut packed, ClassicDiagonal::new(&data).terms()).unwrap();
         let mut actual = vec![0.; 1 + 8 * count];
         with_raw_exec(&mut engine, "stabilized.order", |exec| {

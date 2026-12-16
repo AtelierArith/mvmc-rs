@@ -174,7 +174,7 @@ extern "C" __global__ void final_stabilized(
     int d, int count, unsigned long long warm, unsigned long long interval, int width, double* series, int ns, int ne, int spin,
     int stride, const double* rank,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
-    double* result, const rcx* coeff, int independent) {
+    double* result, const rcx* coeff, int independent, const double* rows) {
   const StabilizedSector sector{ns, ne, spin != 0};
   const int keys = spin ? stride : stride * stride;
   const CanonicalIndex index{ns, stride, rank, spin != 0};
@@ -189,11 +189,17 @@ extern "C" __global__ void final_stabilized(
   rcx* local = reinterpret_cast<rcx*>(density + keys);
   for (int key = tid; key < keys; key += blockDim.x) {
     const KrylovValue* x = table + 4*key;
-    KrylovValue p = independent ? krylov_combine(x, coeff, scales, d)
-                                : canonical_combine(x, coeff, scales, d);
-    KrylovValue h = independent ? krylov_combine(x + 2, coeff, scales, d)
-                                : canonical_combine(x + 1, coeff, scales, d);
-    density[key] = independent ? 2 * p.log_abs : canonical_density(p,h);
+    KrylovValue p = canonical_combine(x, coeff, scales, d);
+    KrylovValue h = canonical_combine(x + (independent ? 2 : 1), coeff, scales, d);
+    if (independent && rc_zero(h.phase) && isfinite(h.log_error)) {
+      ExactRow<int> check;
+      for (int j = int(rows[key]); j < int(rows[key+1]); ++j) {
+        const double* entry = rows + keys + 1 + 3*j;
+        check.add(int(entry[0]), rc(entry[1], entry[2]));
+      }
+      if (check.zero()) h.log_error = log(0.);
+    }
+    density[key] = canonical_density(p,h,independent);
     local[key] = rc_zero(p.phase) ? rc(0, 0)
         : rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
   }
@@ -208,16 +214,23 @@ extern "C" __global__ void final_stabilized(
     // On exhaustion no series exists. Pass the failure to all lanes
     // through the shared mean before the ESS reduction.
     const bool initialized = isfinite(density[index.row(occ)]);
-    mean = initialized ? 0.0 : log(0.0);
+    mean = initialized ? 0.0 : (independent ? density[index.row(occ)] : log(0.0));
+    if (!initialized && trace) {
+      trace[0] = canonical_mask(occ, ns);
+      trace[1] = rng.state;
+      trace[2] = rng.draws;
+    }
     rcx block = rc(0, 0);
     for (StabilizedSchedule step(warm, interval); initialized && step.sample < count; step.advance()) {
       StabilizedRng proposed = rng;
       double u = sector.propose(proposed, occ, trial);
       double next = density[index.row(trial)];
       if (isnan(next)) {
-        // Diagnostics record the last committed configuration and RNG.
+        // C independent proposals consume their draw before evaluation.
+        // Classic chains retain the previous RNG and occupation.
+        if (independent) rng = proposed;
         if (trace) {
-          trace[0] = canonical_mask(occ, ns);
+          trace[0] = canonical_mask(independent ? trial : occ, ns);
           trace[1] = rng.state;
           trace[2] = rng.draws;
         }

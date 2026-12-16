@@ -629,6 +629,9 @@ pub fn prepare_phys_cal(
                 ));
             }
         }
+        // C's independent classic bridge validates compact physical transfers.
+        // Preserve the original stream for row application and term counts.
+        crate::lanczos::ClassicHamiltonian::compact_transfer(data)?;
     } else if p.lanczos_step == 2 || (stabilized && !p.grand_canonical) {
         validate_krylov_model(data)?;
     }

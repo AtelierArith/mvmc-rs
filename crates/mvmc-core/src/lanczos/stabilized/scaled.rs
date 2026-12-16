@@ -87,7 +87,6 @@ impl Amplitude {
         }
     }
 
-    #[cfg(feature = "gc-refinement")]
     pub(crate) fn parts(self) -> (C, f64) {
         (self.value, self.scale)
     }

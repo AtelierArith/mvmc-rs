@@ -17,9 +17,8 @@ struct StreamedColumn {
     double g = 0.;
     if (!threadIdx.x) {
       if (!coeff) g = krylov_guide(x, independent ? 1 : d, scales, independent);
-      else if (independent) g = 2 * krylov_combine(x, coeff, scales, d).log_abs;
       else g = canonical_density(canonical_combine(x, coeff, scales, d),
-                                 canonical_combine(x+1, coeff, scales, d));
+                                 canonical_combine(x+(independent ? 2 : 1), coeff, scales, d), independent);
     }
     return streamed_broadcast(g);
   }
@@ -74,24 +73,65 @@ struct StreamedCache {
 // Same Pauli exclusions and signs for the H and H′ strings.
 __device__ bool streamed_term(const double* t, CanonicalBits& bits, rcx& weight) {
   int parity = 0;
-  if (!bits.move(int(t[0])-1, int(t[1])-1, parity)) return false;
+  if (!bits.move(int(fabs(t[0]))-1, int(t[1])-1, parity)) return false;
   if (t[2] && !bits.move(int(t[2])-1, int(t[3])-1, parity)) return false;
   rcx w = rc(t[4], t[5]);
   weight = parity & 1 ? rc_neg(w) : w;
   return true;
 }
 
+// Within a destination, C merges signed H′ weights before multiplying
+// by the amplitude. Spectator occupations determine which terms apply.
+struct BasisWeight {
+  double sum = 0., correction = 0.;
+  __device__ void add(double w) {
+    const double next = sum + w;
+    correction += fabs(sum) >= fabs(w) ? (sum-next)+w : (w-next)+sum;
+    sum = next;
+  }
+};
+
 // Depth-first evaluation of Psi ... H^d Psi. One stack frame per power,
 // preserving row order even when different paths reach the same endpoint.
+// Compile the two chain contracts separately. Classic chains never
+// evaluate an independent physical image or merge H′ destinations.
+#ifdef MVMC_INDEPENDENT_CHAIN
+constexpr bool streamed_independent = true;
+#else
+constexpr bool streamed_independent = false;
+#endif
 struct StreamedModel {
   const double* planes;
   int ns, nq, d;
-  bool independent;
+  static constexpr bool independent = streamed_independent;
   const double* h;
   const double* basis;
   const double* potential;
   rcx* scratch;
   StreamedCache* cache;
+  double* term_count;
+
+  __device__ bool basis_group(const CanonicalBits& source, int& next, int end,
+                              CanonicalBits& dest, rcx& weight) const {
+    BasisWeight re, im;
+    do {
+      CanonicalBits bits = source;
+      rcx w;
+      const double* t = basis + 1 + next;
+      next += 6;
+      if (!streamed_term(t, bits, w)) continue;
+      dest = bits;
+      re.add(w.re);
+      im.add(w.im);
+    } while (next < end && basis[1+next] < 0.);
+    weight = rc(re.sum + re.correction, im.sum + im.correction);
+    if (!isfinite(weight.re) || !isfinite(weight.im)) {
+      // Keep the failure visible through the existing chain reduction.
+      if (!threadIdx.x) *term_count = nan("");
+      return false;
+    }
+    return !rc_zero(weight);
+  }
 
   __device__ StreamedColumn evaluate(const CanonicalBits& root) const {
     // Ordinary columns use H through degree d. Independent proposals
@@ -132,7 +172,7 @@ struct StreamedModel {
           row.base = path[depth-1].base;
           row.diagonal = path[depth-1].diagonal;
         } else {
-          row.base = canonical_base(planes, nq, ns, row.bits, scratch, independent);
+          row.base = canonical_base(planes, nq, ns, row.bits, scratch);
           if (!threadIdx.x) {
             double projection;
             streamed_potential_words(potential, ns, row.bits.word, projection, row.diagonal);
@@ -142,9 +182,11 @@ struct StreamedModel {
       }
       if (depth < degree && row.next < end) {
         const double* t = basis + 1 + row.next;
-        row.next += 6;
         CanonicalBits bits = row.bits;
         rcx weight;
+        if (independent) {
+          if (!basis_group(row.bits, row.next, end, bits, weight)) continue;
+        } else row.next += 6;
         if (!t[0]) {
           // Follow the self-edge here, before the larger destinations.
           if (depth+1 == degree) {
@@ -154,7 +196,7 @@ struct StreamedModel {
           const double w = streamed_broadcast(row.diagonal);
           if (w == 0.) continue;
           weight = rc(w,0.);
-        } else if (!streamed_term(t, bits, weight)) continue;
+        } else if (!independent && !streamed_term(t, bits, weight)) continue;
         path[++depth] = {bits, 0, weight, {}, {}, 0.};
         continue;
       }
@@ -163,7 +205,7 @@ struct StreamedModel {
       if (!threadIdx.x) {
         for (int k = 0; k < degree-depth; ++k) {
           if (diagonal_last) row.sum[k].add(column.x[k], rc(row.diagonal,0), 0.);
-          column.x[k+1] = row.sum[k].value(independent);
+          column.x[k+1] = row.sum[k].value();
         }
         if (!independent) cache->put(row.bits, degree-depth, column);
         if (depth) for (int k = 0; k <= degree-depth; ++k)
@@ -174,10 +216,12 @@ struct StreamedModel {
     }
   }
 
-  // Apply H to both independent columns only for a saved configuration.
+  // Apply H at coefficient measurements and every independent final
+  // evaluation, including proposals rejected before the next measurement.
   // Count contributing strings before combining duplicate destinations.
-  __device__ int image(const CanonicalBits& root, StreamedColumn& column) const {
-    KrylovSum sums[2] = {};
+  __device__ int image(const CanonicalBits& root, StreamedColumn& column, bool final) const {
+    IndependentImage sums[2];
+    ExactRow<CanonicalBits> check;
     int count = 0;
     for (int j = 0; j < int(*h); ++j) {
       CanonicalBits bits = root;
@@ -186,10 +230,12 @@ struct StreamedModel {
       StreamedColumn child = evaluate(bits);
       if (!threadIdx.x) {
         for (int k = 0; k < 2; ++k) sums[k].add(child.x[k], weight, 0.);
+        if (final) check.add(bits, weight);
         count += 2;
       }
     }
-    if (!threadIdx.x) for (int k = 0; k < 2; ++k) column.x[k+2] = sums[k].value();
+    if (!threadIdx.x) for (int k = 0; k < 2; ++k) column.x[k+2] =
+        final && check.zero() ? KrylovValue{rc(0.,0.), log(0.), log(0.)} : sums[k].value();
     return count;
   }
 };
@@ -197,8 +243,9 @@ struct StreamedModel {
 extern "C" __global__ void streamed_stabilized(
     int d, int count, unsigned long long warm, unsigned long long interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
-    unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent,
+    unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff,
     unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride) {
+  constexpr bool independent = streamed_independent;
   const size_t id = blockIdx.x;
   const int words = canonical_words(ns);
   table = reinterpret_cast<KrylovValue*>(reinterpret_cast<double*>(table) + id*power_stride);
@@ -212,8 +259,8 @@ extern "C" __global__ void streamed_stabilized(
   const double* potential = basis + 1 + 6*int(*basis);
   __shared__ StreamedCache cache;
   if (!threadIdx.x && !independent) cache.clear();
-  const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential,
-                            reinterpret_cast<rcx*>(table + 4ULL*count), &cache};
+  const StreamedModel model{planes, ns, nq, d, h, basis, potential,
+                            reinterpret_cast<rcx*>(table + 4ULL*count), &cache, result + 3};
   const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];
@@ -232,12 +279,21 @@ extern "C" __global__ void streamed_stabilized(
     for (int attempt = 0; attempt < 1024; ++attempt) {
       sector.initial(coeff ? rng : bootstrap, occ);
       current = model.evaluate(streamed_bits(occ, ns));
+      if (independent && coeff) model.image(streamed_bits(occ, ns), current, coeff != nullptr);
       density = current.density(d, independent, (coeff || independent) ? result : nullptr, coeff);
       if (!coeff || isfinite(density)) break;
     }
   }
   if (coeff && !isfinite(density)) {
-    if (!tid) result[36] = log(0.);
+    if (!tid) {
+      result[36] = independent ? density : log(0.);
+      if (trace) {
+        const CanonicalBits bits = streamed_bits(occ, ns);
+        for (int w = 0; w < words; ++w) trace[w] = bits.word[w];
+        trace[words] = rng.state;
+        trace[words+1] = rng.draws;
+      }
+    }
     return;
   }
   if (!coeff && !independent && !resume) {
@@ -268,11 +324,13 @@ extern "C" __global__ void streamed_stabilized(
     StabilizedRng proposed = rng;
     double u = sector.propose(proposed, occ, trial);
     StreamedColumn next = model.evaluate(streamed_bits(trial, ns));
+    if (independent && coeff) model.image(streamed_bits(trial, ns), next, true);
     double g = next.density(d, independent, result, coeff);
     if (coeff && isnan(g)) {
+      if (independent) rng = proposed;
       if (!tid) {
         if (trace) {
-          const CanonicalBits bits = streamed_bits(occ, ns);
+          const CanonicalBits bits = streamed_bits(independent ? trial : occ, ns);
           for (int w = 0; w < words; ++w) trace[w] = bits.word[w];
           trace[words] = rng.state;
           trace[words+1] = rng.draws;
@@ -287,9 +345,9 @@ extern "C" __global__ void streamed_stabilized(
       density = g;
     }
     if (!step.measure()) continue;
-    if (independent) {
-      int terms = model.image(streamed_bits(occ, ns), current);
-      if (!tid && !coeff) result[3] += terms;
+    if (independent && !coeff) {
+      int terms = model.image(streamed_bits(occ, ns), current, coeff != nullptr);
+      if (!tid) result[3] += terms;
     }
     if (tid) continue;
     const int sample = step.sample;
@@ -303,8 +361,8 @@ extern "C" __global__ void streamed_stabilized(
       for (int k = 0; k < 4; ++k) table[4ULL*sample+k] = current.x[k];
       series[sample] = density;
     } else {
-      KrylovValue p = krylov_combine(current.x, coeff, result, d);
-      KrylovValue h = krylov_combine(current.x + (independent ? 2 : 1), coeff, result, d);
+      KrylovValue p = canonical_combine(current.x, coeff, result, d);
+      KrylovValue h = canonical_combine(current.x + (independent ? 2 : 1), coeff, result, d);
       rcx local = rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
       series[sample] = local.re;
       mean += local.re;

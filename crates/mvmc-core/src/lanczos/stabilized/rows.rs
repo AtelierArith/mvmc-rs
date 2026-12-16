@@ -36,13 +36,23 @@ struct Term {
 }
 
 impl Term {
+    fn new(ops: &[(usize, usize)], weight: C) -> Self {
+        let mut moves = [(0, 0); 2];
+        moves[..ops.len()].copy_from_slice(ops);
+        Self {
+            moves,
+            count: ops.len(),
+            weight,
+        }
+    }
+
     fn ops(&self) -> &[(usize, usize)] {
         &self.moves[..self.count]
     }
 }
 
 /// Classic fixed-sector operator strings in source-independent C row order.
-/// Independent Ls operators retain their separate input order and counts.
+/// The independent operator uses [IndependentRows].
 pub struct ClassicRows(Vec<Term>);
 
 impl ClassicRows {
@@ -54,13 +64,7 @@ impl ClassicRows {
             weight: C::ZERO,
         }];
         visit_canonical_terms(data, false, |ops, weight| {
-            let mut moves = [(0, 0); 2];
-            moves[..ops.len()].copy_from_slice(ops);
-            terms.push(Term {
-                moves,
-                count: ops.len(),
-                weight,
-            });
+            terms.push(Term::new(ops, weight));
         });
         terms.sort_unstable_by(|a, b| compare_destinations(a.ops(), b.ops()));
         Self(terms)
@@ -118,4 +122,92 @@ pub(super) fn apply_bra(
         }
     }
     Some((y, weight))
+}
+
+/// The bounded H′ of the independent estimator. The physical H stream
+/// remains unmerged and retains every applied term in input order.
+pub struct IndependentRows {
+    terms: Vec<Term>,
+    groups: Vec<std::ops::Range<usize>>,
+}
+
+impl IndependentRows {
+    /// For a validated independent model, precompute destination order and the canonical tie-break of C
+    /// bounded_krylov_engine.c:228–266, 709–719. Sorting stably preserves
+    /// the last tie-break (source index). The coefficient bits here are
+    /// unsigned keys from the input Hamiltonian, before conjugation.
+    pub fn new(data: &ExpertModeData) -> Self {
+        let mut terms = Vec::new();
+        super::canonical::visit_raw_terms(data, true, |ops, weight| {
+            if weight != C::ZERO {
+                terms.push(Term::new(ops, weight));
+            }
+        });
+        terms.sort_by_key(|t| {
+            (
+                t.count,
+                t.moves,
+                t.weight.re.to_bits(),
+                t.weight.im.to_bits(),
+            )
+        });
+        for t in &mut terms {
+            // C applies operators right to left and conjugates the coefficient.
+            t.moves[..t.count].reverse();
+            for pair in &mut t.moves[..t.count] {
+                *pair = (pair.1, pair.0);
+            }
+            t.weight = t.weight.conj();
+        }
+        terms.sort_by(|a, b| compare_destinations(a.ops(), b.ops()));
+        let mut groups = Vec::new();
+        let mut start = 0;
+        for group in terms.chunk_by(|a, b| compare_destinations(a.ops(), b.ops()).is_eq()) {
+            groups.push(start..start + group.len());
+            start += group.len();
+        }
+        Self { terms, groups }
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &[Term]> {
+        self.groups.iter().map(|range| &self.terms[range.clone()])
+    }
+
+    /// For device packing. The boolean marks the start of a new destination.
+    /// Apply the (from, to) moves in order and merge only applicable weights
+    /// after computing each fermion sign for the current configuration.
+    pub fn terms(&self) -> impl Iterator<Item = (bool, &[(usize, usize)], C)> {
+        self.groups().flat_map(|g| {
+            g.iter()
+                .enumerate()
+                .map(|(i, t)| (i == 0, t.ops(), t.weight))
+        })
+    }
+
+    /// Visit one contribution per nonzero merged destination of a sorted
+    /// occupation list. Different operator strings can reach the same state.
+    pub fn visit_row(&self, x: &[usize], mut visit: impl FnMut(&[usize], C)) -> Result<(), String> {
+        use super::hamiltonian::sum;
+        let mut weights = Vec::new();
+        for group in self.groups() {
+            weights.clear();
+            let mut dest = None;
+            for term in group {
+                if let Some((y, w)) = apply_bra(x, term.ops(), term.weight) {
+                    weights.push(w);
+                    dest = Some(y);
+                }
+            }
+            if let Some(y) = dest {
+                let w = C::new(
+                    sum(weights.iter().map(|w| w.re))?,
+                    sum(weights.iter().map(|w| w.im))?,
+                );
+                if w != C::ZERO {
+                    visit(&y, w);
+                }
+            }
+        }
+        Ok(())
+    }
 }

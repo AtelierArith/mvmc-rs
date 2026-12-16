@@ -17,7 +17,7 @@ pub struct ClassicHamiltonian {
 
 // C add_real. Keep the two components separate and reject intermediate
 // overflow even if the remaining terms would cancel it.
-fn sum(values: impl Iterator<Item = f64>) -> Result<f64, String> {
+pub(super) fn sum(values: impl Iterator<Item = f64>) -> Result<f64, String> {
     let (mut total, mut correction) = (0.0_f64, 0.0);
     for x in values {
         let next = total + x;
@@ -91,29 +91,9 @@ fn pairs<T>(
 }
 
 impl ClassicHamiltonian {
-    /// Validate the raw domain before eliminating any zero rows.
-    pub fn new(data: &ExpertModeData) -> Result<Self, String> {
-        let ns = data.modpara.nsite;
-        let pure_spin = data.modpara.nex_update_path == 2;
-        let bad = |i: i64| !(0..ns).contains(&i);
-        if data
-            .transfer_terms
-            .iter()
-            .any(|t| bad(t.site1) || bad(t.site2))
-            || data.coulomb_intra_terms.iter().any(|t| bad(t.site))
-        {
-            return Err("invalid stabilized Hamiltonian site".into());
-        }
-        if data.transfer_terms.iter().any(|t| t.spin1 != t.spin2)
-            || (pure_spin
-                && (!data.transfer_terms.is_empty() || !data.coulomb_intra_terms.is_empty()))
-            || (!pure_spin && !data.exchange_terms.is_empty())
-            || !data.pair_hop_terms.is_empty()
-            || !data.inter_all_terms.is_empty()
-            || !data.n_body_inter_all.is_empty()
-        {
-            return Err("unsupported stabilized Hamiltonian for this spin sector".into());
-        }
+    // The independent driver also constructs a classic bridge for proposals.
+    // Only the physical Trans table enters that bridge.
+    pub(crate) fn compact_transfer(data: &ExpertModeData) -> Result<Vec<TransferTerm>, String> {
         let rows = compact(
             data.transfer_terms
                 .iter()
@@ -138,6 +118,33 @@ impl ClassicHamiltonian {
                 value,
             });
         }
+        Ok(transfer)
+    }
+
+    /// Validate the raw domain before eliminating any zero rows.
+    pub fn new(data: &ExpertModeData) -> Result<Self, String> {
+        let ns = data.modpara.nsite;
+        let pure_spin = data.modpara.nex_update_path == 2;
+        let bad = |i: i64| !(0..ns).contains(&i);
+        if data
+            .transfer_terms
+            .iter()
+            .any(|t| bad(t.site1) || bad(t.site2))
+            || data.coulomb_intra_terms.iter().any(|t| bad(t.site))
+        {
+            return Err("invalid stabilized Hamiltonian site".into());
+        }
+        if data.transfer_terms.iter().any(|t| t.spin1 != t.spin2)
+            || (pure_spin
+                && (!data.transfer_terms.is_empty() || !data.coulomb_intra_terms.is_empty()))
+            || (!pure_spin && !data.exchange_terms.is_empty())
+            || !data.pair_hop_terms.is_empty()
+            || !data.inter_all_terms.is_empty()
+            || !data.n_body_inter_all.is_empty()
+        {
+            return Err("unsupported stabilized Hamiltonian for this spin sector".into());
+        }
+        let transfer = Self::compact_transfer(data)?;
         let intra = compact(
             data.coulomb_intra_terms
                 .iter()

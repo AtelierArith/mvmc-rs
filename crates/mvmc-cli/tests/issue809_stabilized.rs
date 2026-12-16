@@ -232,3 +232,70 @@ fn stabilized_cancelled_final_proposal_stops_without_a_report() {
         run("real", order, None, None, Change::Cancel);
     }
 }
+
+#[test]
+fn stabilized_independent_distinguishes_absent_and_cancelled_images() {
+    for independent_lanczos::Case {
+        name,
+        dir,
+        restart,
+        control,
+    } in independent_lanczos::cases()
+    {
+        // The constant energy in same amplifies roundoff in the ESS. Its draws are checked in mvmc-core.
+        if name == "same" {
+            continue;
+        }
+        let work = Work(
+            std::env::temp_dir().join(format!("mvmc-independent-{name}-{}", std::process::id())),
+        );
+        fs::create_dir(&work.0).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+            .current_dir(&work.0)
+            .arg("-e")
+            .arg(dir.join("namelist.def"))
+            .arg(restart)
+            .args(["--out-dir", "output"])
+            .output()
+            .unwrap();
+        let expected = fs::read_to_string(control.join("status.txt")).unwrap();
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.status.success(),
+            expected.trim() == "0",
+            "{name}: {msg}"
+        );
+        let report = work.0.join("output/zvo_pl_out_001.dat");
+        if result.status.success() {
+            let mut reference = fs::read_to_string(control.join("zvo_pl_out_001.dat")).unwrap();
+            if dir != control {
+                // Physical term counts come directly from the failing C run.
+                let count = fs::read_to_string(dir.join("terms.txt")).unwrap();
+                let (prefix, _) = reference.trim_end().rsplit_once(' ').unwrap();
+                reference = format!("{prefix} {count}");
+            }
+            // Same well-conditioned fit and integer row counts as #809.
+            numerical_comparison::assert_numeric_text(
+                &fs::read_to_string(report).unwrap(),
+                &reference,
+                2e-12,
+                2e-13,
+                &[8, 11],
+                name,
+            );
+        } else {
+            assert!(
+                msg.contains(if name == "asymmetric" {
+                    "non-Hermitian"
+                } else {
+                    "independent power-Lanczos failed: nonfinite value"
+                }),
+                "{name}: {msg}"
+            );
+            assert!(!report.exists() || fs::read(report).unwrap().is_empty());
+        }
+    }
+}
+
+#[path = "../../../tests/support/independent_lanczos.rs"]
+mod independent_lanczos;

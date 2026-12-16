@@ -125,6 +125,8 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 
 20. **Charge RBM with no hidden bias** (#1045). C 1.5.0 may crash during optimization when only the couplings are defined. Rust computes only the coupling derivatives on CPU and GPU. [Julia-mVMC#134](https://github.com/tmisawa/Julia-mVMC/issues/134)
 
+21. **Exact cancellation in independent Lanczos** (#1167). C 1.5.0 can report a nonfinite value after adding N↑ − N↓ in a balanced sector. CPU and CUDA accept a zero physical row when every applicable term reaches the same configuration and the coefficients sum exactly to zero with no rounding at any addition. Unresolved near cancellations still fail. [Julia-mVMC#140](https://github.com/tmisawa/Julia-mVMC/issues/140)
+
 ## 11.6 What this manual did not verify
 
 MPI execution (no launcher was available), macOS behaviour, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,
