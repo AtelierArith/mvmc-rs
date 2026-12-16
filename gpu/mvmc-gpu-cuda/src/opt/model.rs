@@ -410,9 +410,6 @@ impl Model {
         if data.backflow.is_some() && nopt > 0 && !backflow_opttrans {
             return Err("resident BackFlow OptTrans requires FSZ and a single sector".into());
         }
-        if data.backflow.is_some() && layout.n_dh2 + layout.n_dh4 > 0 {
-            return Err("resident BackFlow does not support DH2/DH4 projections".into());
-        }
         if fsz && (data.has_rbm_terms() || data.count_rbm_parameters() > 0) {
             return Err("resident GPU FSZ does not support RBM".into());
         }

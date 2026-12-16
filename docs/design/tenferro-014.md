@@ -32,6 +32,12 @@ restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 
+[BackFlow with DH2 and DH4](../../tests/fixtures/backflow_dh_1117) reuses
+the resident occupation counts and sparse move deltas. These integer
+lookups feed the same derivative columns as ordinary DH projections.
+Direct SR retains tenferro contractions. The CG variant reuses the guarded
+products below.
+
 [Sample reweighting](gpu-resident-physcal.md#sample-reweighting-1110) scales
 rows before the existing tenferro direct SR contractions on CPU and CUDA.
 GC reuses the CUDA scaling kernel. CG keeps its device stop flag and uses

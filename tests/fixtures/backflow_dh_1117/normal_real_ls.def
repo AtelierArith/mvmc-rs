@@ -1,0 +1,12 @@
+ModPara ../backflow_805/inputs/modpara_ls.def
+LocSpin ../backflow_805/inputs/locspn.def
+Trans ../backflow_805/inputs/trans.def
+Orbital ../backflow_805/inputs/orbitalidx.def
+TransSym ../backflow_805/inputs/qptransidx.def
+BF ../backflow_805/inputs/bf.def
+BFRange ../backflow_805/inputs/rangebf.def
+OneBodyG ../backflow_805/inputs/greenone.def
+TwoBodyG ../backflow_805/inputs/greentwo.def
+CoulombIntra ../backflow_805/inputs/coulombintra.def
+DH2 dh2.def
+DH4 dh4.def
