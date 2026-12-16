@@ -216,8 +216,7 @@ impl TenferroMeasurement {
         timer.start(71);
         let ip = input.ip;
         if !data.transfer_terms.is_empty() && ip.norm() != 0.0 {
-            let transfer_energy = self.transfer_energy(input)?;
-            e += Complex64::new(transfer_energy, 0.0);
+            e.re = self.fold_transfers(e.re, input)?;
         }
         timer.stop(71);
         observables::add_two_body_energy(
@@ -234,8 +233,12 @@ impl TenferroMeasurement {
         Ok(e)
     }
 
-    /// The real `CalH1` transfer energy through the tensor `new_ip` table (fast-path class).
-    fn transfer_energy(&mut self, input: &mut MeasurementInput<'_>) -> Result<f64, StageError> {
+    /// Continue the real diagonal fold using the tensor `new_ip` table.
+    fn fold_transfers(
+        &mut self,
+        energy: f64,
+        input: &mut MeasurementInput<'_>,
+    ) -> Result<f64, StageError> {
         let data = input.data;
         let ctx = transfer_context(
             data,
@@ -245,7 +248,7 @@ impl TenferroMeasurement {
             input.ele_num,
         )?;
         let new_ip = self.transfer_new_ip(input, &ctx)?;
-        Ok(fold_transfer_energy(input, &ctx, &new_ip))
+        Ok(fold_transfer_energy(energy, input, &ctx, &new_ip))
     }
 
     /// Batched `new_ip` ratio table: for every active transfer term `t`,
@@ -640,14 +643,14 @@ fn transfer_context(
     })
 }
 
-/// The term-ordered transfer energy from a `new_ip` ratio table (the C fold):
-/// `-sum_terms value * (immediate | proj_ratio * new_ip / ip)`.
+/// Serial C `calham_real.c` keeps `myEnergy` across the diagonal and transfer
+/// loops. Only the Green ratios are independent of the preceding terms.
 fn fold_transfer_energy(
+    mut energy: f64,
     input: &MeasurementInput<'_>,
     ctx: &TransferContext,
     new_ip: &[f64],
 ) -> f64 {
-    let mut transfer_energy = 0.0;
     for (term, outcome) in input.state.transfer_cache.terms.iter().zip(&ctx.outcomes) {
         let g1 = match *outcome {
             TermOutcome::Immediate(value) => value,
@@ -655,9 +658,9 @@ fn fold_transfer_energy(
                 ctx.active[index].proj_ratio * new_ip[index] / input.ip.re
             }
         };
-        transfer_energy -= term.value.re * g1;
+        energy -= term.value.re * g1;
     }
-    transfer_energy
+    energy
 }
 
 #[cfg(test)]

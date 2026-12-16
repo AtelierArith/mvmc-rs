@@ -290,3 +290,78 @@ fn tenferro_measurement_adds_two_body_terms_in_c_order() {
         "tenferro Slater derivative with PairHop",
     );
 }
+
+// C 1.5.0 calham_real.c:93–147 keeps myEnergy across the Coulomb and
+// Transfer loops. On this sample both density Green functions are one.
+// (2^54 - 2^54) - 1 = -1, whereas a separate (-2^54 - 1) rounds to -2^54.
+#[test]
+fn real_transfers_continue_the_diagonal_fold() {
+    use mvmc_core::threading;
+    use mvmc_expert_parsers::{CoulombInterTerm, Spin, TransferTerm};
+
+    if std::env::var_os("MVMC_TEST_TRANSFER_FOLD").is_none() {
+        for workers in ["1", "4"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "real_transfers_continue_the_diagonal_fold",
+                    "--nocapture",
+                ])
+                .env("MVMC_TEST_TRANSFER_FOLD", "1")
+                .env("MVMC_RS_INNER_THREADS", workers)
+                .env("MVMC_RS_INNER_THRESHOLD", "2")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{workers} workers");
+        }
+        return;
+    }
+    threading::install(|| {
+        let mut sample = hubbard_sample();
+        let large = (1_u64 << 54) as f64;
+        sample.data.coulomb_intra_terms.clear();
+        sample.data.coulomb_inter_terms = vec![CoulombInterTerm {
+            site1: 0,
+            site2: 1,
+            value: large,
+        }];
+        sample.data.transfer_terms = [(0, large), (2, 1.0)]
+            .map(|(site, value)| TransferTerm {
+                site1: site,
+                site2: site,
+                spin1: Spin::Up,
+                spin2: Spin::Up,
+                value: Complex64::new(value, 0.0),
+            })
+            .to_vec();
+
+        let observer = threading::start_observation();
+        let (fast, tensor) = measure_both(&mut sample);
+        // A density term needs no inverse table. Remove the real Pfaffians
+        // to force the generic transfer loop on the same occupations.
+        sample.state.slater_matrix.pf_m_real.clear();
+        let generic = calculate_local_energy(
+            sample.ip,
+            &sample.data,
+            &mut sample.state,
+            &sample.ele_idx,
+            &sample.ele_cfg,
+            &sample.ele_num,
+            &[],
+        );
+        let observed = observer.finish();
+        if threading::inner_thread_config().threads > 1 {
+            assert!(observed.parallel_term_items >= 4, "{observed:?}");
+        } else {
+            assert_eq!(observed.parallel_term_items, 0);
+        }
+        for (name, value) in [
+            ("fast", fast.local_energy),
+            ("tensor", tensor.local_energy),
+            ("generic", generic),
+        ] {
+            // The ordered operations use exactly representable integers.
+            numerical_comparison::assert_close(value.re, -1.0, f64::EPSILON, 0.0, name);
+        }
+    });
+}
