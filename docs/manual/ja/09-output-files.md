@@ -20,12 +20,12 @@
 | `zqp_opt.dat` | yes | – | 常に(最後に) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` かつブロックが空でない |
 | `zvo_SRinfo.dat` | CG のみ | – | `NSRCG != 0` |
-| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosEstimatorMode=0` |
+| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosMode=0` または `NLanczosEstimatorMode=0` |
 | `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
 | `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` にエントリがある |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` にエントリがある |
-| `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` にエントリがある |
+| `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` にエントリがあり、`NLanczosEstimatorMode=0` |
 | `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` にエントリがある |
 | `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |

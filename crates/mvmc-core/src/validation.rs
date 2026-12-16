@@ -79,6 +79,20 @@ fn validate_modpara(p: &ModParaParameters, backflow: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Controls shared by optimization and PhysCal on CPU and CUDA.
+fn validate_model_controls(data: &ExpertModeData) -> Result<(), String> {
+    let p = &data.modpara;
+    validate_modpara(p, data.backflow.is_some())?;
+    mvmc_expert_parsers::validate_projected_updates(data)?;
+    mvmc_expert_parsers::validate_grand_canonical(data)?;
+    // C 1.5.0 readdef.c:1141,1456 skips the indirect Green index table
+    // for estimator 1 and rejects a positive row count even at NLanczosMode=0.
+    if p.lanczos_estimator_mode == 1 && !data.green_two_ex_terms.is_empty() {
+        return Err("NLanczosEstimatorMode=1 does not support TwoBodyGEx Green functions".into());
+    }
+    Ok(())
+}
+
 /// Reject the orbital/`2Sz` combinations that mVMC C rejects while reading ModPara.
 ///
 /// C `ReadDefFileNInt` (readdef.c:689-701) requires general orbitals
@@ -125,7 +139,7 @@ pub fn validate_ex_update_path(path: i64) -> Result<(), String> {
 ///
 /// C readdef.c rejects unsupported sections and unknown keywords before
 /// `NVMCCalMode` selects a calculation. `TwoBodyGEx` is read in every mode
-/// and only consumed by PhysCal, so optimization accepts and ignores it.
+/// and only consumed by PhysCal after the estimator check in `validate_model_controls`.
 fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<(), String> {
     if !data.twist.is_empty() {
         if data.lattice.is_none() {
@@ -250,7 +264,6 @@ fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<()
             "SpinJastrow" if data.spinjastrow_params.is_empty() => {
                 return Err("SpinJastrow requires a loaded definition".into());
             }
-            // C reads TwoBodyGEx in every mode and only uses it for PhysCal.
             "AnomalousG" | "AnomalousTerm" if p.grand_canonical => {}
             "BF"
             | "BFRange"
@@ -393,9 +406,7 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     }
     let complex = crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
-    validate_modpara(p, data.backflow.is_some())?;
-    mvmc_expert_parsers::validate_projected_updates(data)?;
-    mvmc_expert_parsers::validate_grand_canonical(data)?;
+    validate_model_controls(data)?;
     validate_orbital_two_sz(data)?;
     if p.lanczos_mode > 0 {
         return Err(
@@ -563,16 +574,11 @@ pub fn prepare_phys_cal(
             data.input_errors.join("; ")
         ));
     }
-    validate_modpara(p, data.backflow.is_some())?;
-    mvmc_expert_parsers::validate_projected_updates(data)?;
-    mvmc_expert_parsers::validate_grand_canonical(data)?;
+    validate_model_controls(data)?;
     if p.lanczos_guide_eps > 0.0 && (complex || data.i_flg_orbital_general != 0 || has_rbm(data)) {
         return Err("DLanczosGuideEps > 0 requires real normal orbitals without RBM".into());
     }
     let stabilized = p.lanczos_mode == 1 && p.lanczos_estimator_mode == 1;
-    if stabilized && !data.green_two_ex_terms.is_empty() {
-        return Err("stabilized Lanczos excludes TwoBodyGEx".into());
-    }
     if data.independent_lanczos() {
         if !stabilized
             || p.lanczos_step != 1

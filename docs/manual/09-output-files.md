@@ -20,12 +20,12 @@ Summary of what is written ("opt" = parameter optimization, "phys" = PhysCal):
 | `zqp_opt.dat` | yes | – | always (at the end) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` and the block is not empty |
 | `zvo_SRinfo.dat` | CG only | – | `NSRCG != 0` |
-| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosEstimatorMode=0` |
+| `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosMode=0` or `NLanczosEstimatorMode=0` |
 | `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
 | `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
 | `zvo_cisajs_NNN.dat` | – | yes | `OneBodyG` has entries |
 | `zvo_cisajscktalt_NNN.dat` | – | yes | `TwoBodyG` has entries |
-| `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` has entries |
+| `zvo_cisajscktaltex_NNN.dat` | – | yes | `TwoBodyGEx` has entries and `NLanczosEstimatorMode=0` |
 | `zvo_NBodyG_NNN.dat` | – | yes | `NBodyG` has entries |
 | `zvo_ls_out_NNN.dat`, `zvo_ls_qqqq_NNN.dat` | – | yes | `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` |
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
