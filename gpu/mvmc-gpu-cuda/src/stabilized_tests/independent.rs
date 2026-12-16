@@ -3,6 +3,31 @@ use super::*;
 use std::{fs, path::Path};
 
 #[test]
+fn stabilized_independent_dispatch_checks_both_operators_before_expansion() {
+    let mut data = half_filled_input("namelist_independent.def");
+    // 120 masks per spin fit the compact sector cutoff. Each of the
+    // 14,400 keys can have up to one triple per input string.
+    data.modpara.nelec = 2;
+    let mut diagonal = data.transfer_terms[0];
+    diagonal.site2 = diagonal.site1;
+    data.transfer_terms = vec![diagonal];
+    let small = CanonicalLanczos::prepare(data.clone()).unwrap();
+    assert!(!small.streamed);
+    assert_eq!(small.keys, 120 * 120);
+    for prime in [false, true] {
+        let mut large = data.clone();
+        if prime {
+            large.ls_transfer_terms = vec![diagonal; 1700];
+        } else {
+            large.transfer_terms = vec![diagonal; 1700];
+        }
+        let model = CanonicalLanczos::prepare(large).unwrap();
+        assert!(model.streamed);
+        assert_eq!(model.keys, data.modpara.nvmc_sample as usize);
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA for independent physical rows"]
 fn stabilized_independent_cancellation_matches_c() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
