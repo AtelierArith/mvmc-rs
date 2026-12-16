@@ -2,6 +2,7 @@
 //! on the host. The optional C tape is a single upload for reference replay.
 use super::{invalid, GeneralGcEndpoints, GeneralGcProposal, GeneralGcWalkers, THREADS};
 use mvmc_core::state::{PhysicalQuantities, SlaterElmFlat, VmcOptimizationState};
+use mvmc_core::InitialDef;
 use mvmc_expert_parsers::{ExpertModeData, Spin};
 use num_complex::Complex64;
 use sfmt19937::Sfmt19937Rng;
@@ -67,13 +68,28 @@ pub(super) struct Chain {
     coefficients: DeviceBuffer,
 }
 
+fn is_overlay(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "ingutzwiller"
+            | "injastrow"
+            | "inspinjastrow"
+            | "indh2"
+            | "indh4"
+            | "inorbital"
+            | "inorbitalantiparallel"
+            | "inorbitalgeneral"
+    )
+}
+
 impl Plan {
     pub(super) fn initialize(
         &self,
         data: &mut ExpertModeData,
-        initial: &Path,
+        namelist: &Path,
+        initial: InitialDef,
     ) -> std::result::Result<(VmcOptimizationState, Sfmt19937Rng), String> {
-        let rng = self.load_parameters(data, initial)?;
+        let rng = self.load_parameters(data, namelist, initial)?;
         let mut state = VmcOptimizationState::zeros(
             self.sites,
             self.initial / 2,
@@ -95,7 +111,8 @@ impl Plan {
     fn load_parameters(
         &self,
         data: &mut ExpertModeData,
-        initial: &Path,
+        namelist: &Path,
+        initial: InitialDef,
     ) -> std::result::Result<Sfmt19937Rng, String> {
         use mvmc_expert_parsers::utils::{
             parameter_init::init_parameter, qp_weight::init_qp_weight,
@@ -103,9 +120,19 @@ impl Plan {
         data.modpara.rnd_seed = i64::from(self.seed);
         let mut rng = Sfmt19937Rng::new(self.seed);
         init_parameter(data, &mut rng)?;
-        if !mvmc_core::initial_params::read_initial_def(data, initial).map_err(|e| e.to_string())? {
-            return Err("GC requires valid initial parameters".into());
+        initial.load(data, namelist)?;
+        // vmcmain.c loads In* sections after the optional record. Paths
+        // remain relative to the namelist even for an external restart.
+        let base = namelist.parent().unwrap_or(Path::new("."));
+        for (key, file) in &data.namelist {
+            if is_overlay(key) && !base.join(file).is_file() {
+                return Err(format!(
+                    "missing {key} parameter file: {}",
+                    base.join(file).display()
+                ));
+            }
         }
+        mvmc_expert_parsers::utils::read_input_parameters::apply_input_parameters(data, namelist)?;
         init_qp_weight(data);
         Ok(rng)
     }
@@ -148,6 +175,9 @@ impl Plan {
             return Err("CUDA GC requires translation planes, positive sampling counts and no Lanczos or split".into());
         }
         for (name, _) in &data.namelist {
+            if is_overlay(name) {
+                continue;
+            }
             if !matches!(
                 name.to_ascii_lowercase().as_str(),
                 "modpara"
@@ -756,14 +786,16 @@ impl Plan {
                 "GC restored state is zero without a pair-function change",
             ));
         }
-        if status & 8 != 0 {
-            return Err(invalid("GC SR produced a nonfinite log derivative"));
-        }
         if status & 2 != 0 {
             return Err(invalid("GC random tape exhausted during bounded draws"));
         }
+        // Later kernels can flag nonfinite derivatives after startup has
+        // already failed. Report the first failure without a host barrier.
         if status & 4 != 0 {
             return Err(invalid("GC initial sectors exhausted at zero amplitude"));
+        }
+        if status & 8 != 0 {
+            return Err(invalid("GC SR produced a nonfinite log derivative"));
         }
         if status != 0 || values.iter().any(|x: &f64| !x.is_finite()) {
             return Err(invalid("invalid GC endpoint or measurement"));
@@ -817,8 +849,8 @@ pub fn run_gc_physcal_input(
 ) -> std::result::Result<(), String> {
     let plan = Plan::new(input.data(), sampling)?;
     if input.data().modpara.n_data_qty_smp <= 0 {
-        let (mut data, _) = input.into_parts();
-        plan.load_parameters(&mut data, initial)?;
+        let (mut data, namelist) = input.into_parts();
+        plan.load_parameters(&mut data, &namelist, InitialDef::Path(initial.to_owned()))?;
         return Ok(());
     }
     crate::opt::with_runtime(device, |backend| {
@@ -834,8 +866,9 @@ fn execute_physcal(
     sampling: GcSampling,
     plan: Plan,
 ) -> std::result::Result<(), String> {
-    let (mut data, _) = input.into_parts();
-    let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
+    let (mut data, namelist) = input.into_parts();
+    let (mut state, mut rng) =
+        plan.initialize(&mut data, &namelist, InitialDef::Path(initial.to_owned()))?;
     let mut chain = None;
     for bin in 0..data.modpara.n_data_qty_smp.max(0) as usize {
         let (v, wc) = with_kernel_exec(backend, "gc.physcal", |exec| {
@@ -892,6 +925,42 @@ fn execute_physcal(
 }
 
 #[test]
+fn gc_initial_overlays_preserve_rng_and_validate_required_files() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let source = fixtures.join("gc_811/general");
+    let list = source.join("namelist.def");
+    let mut baseline =
+        mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&list, false).unwrap();
+    let plan = Plan::new(&baseline, GcSampling::CReplay).unwrap();
+    let mut changed = baseline.clone();
+    let mut a = plan
+        .load_parameters(&mut baseline, &list, InitialDef::None)
+        .unwrap();
+    let overlay_list = fixtures.join("gc_1201/overlay/namelist.def");
+    changed
+        .namelist
+        .push(("InGutzwiller".into(), "in_gutz.def".into()));
+    changed
+        .namelist
+        .push(("InOrbitalGeneral".into(), "in_orb.def".into()));
+    let restart = InitialDef::Path(source.join("initial.def"));
+    let mut b = plan
+        .load_parameters(&mut changed, &overlay_list, restart.clone())
+        .unwrap();
+    // Both overrides use exactly representable or directly parsed values.
+    assert!((changed.gutzwiller_terms[0].value.re - 0.4).abs() <= f64::EPSILON);
+    assert!((changed.slater_params[0].re + 0.5625).abs() <= f64::EPSILON);
+    for _ in 0..64 {
+        assert_eq!(a.gen_rand32(), b.gen_rand32());
+    }
+    let missing = InitialDef::Path(source.join("missing.def"));
+    assert!(plan
+        .load_parameters(&mut changed, &overlay_list, missing)
+        .is_err());
+    assert!(plan.load_parameters(&mut changed, &list, restart).is_err());
+}
+
+#[test]
 fn gc_clock_seed_is_shared_by_sfmt_and_the_resident_plan() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
     let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
@@ -905,8 +974,20 @@ fn gc_clock_seed_is_shared_by_sfmt_and_the_resident_plan() {
     fixed.modpara.rnd_seed = i64::from(plan.seed);
     let replay = Plan::new(&fixed, GcSampling::CReplay).unwrap();
     let initial = root.join("initial.def");
-    let mut clock_rng = plan.load_parameters(&mut data, &initial).unwrap();
-    let mut replay_rng = replay.load_parameters(&mut fixed, &initial).unwrap();
+    let mut clock_rng = plan
+        .load_parameters(
+            &mut data,
+            &root.join("namelist.def"),
+            InitialDef::Path(initial.clone()),
+        )
+        .unwrap();
+    let mut replay_rng = replay
+        .load_parameters(
+            &mut fixed,
+            &root.join("namelist.def"),
+            InitialDef::Path(initial),
+        )
+        .unwrap();
     assert_eq!(data.modpara.rnd_seed, fixed.modpara.rnd_seed);
     for _ in 0..64 {
         assert_eq!(clock_rng.gen_rand32(), replay_rng.gen_rand32());
@@ -975,7 +1056,11 @@ fn gc_restore_mixed_rows_follow_c_tape() {
         data.modpara.nvmc_sample *= 2;
         let mut plan = Plan::new(&data, GcSampling::Xorwow { walkers: 2 }).unwrap();
         let (state, rng) = plan
-            .initialize(&mut data, &path.join("initial.def"))
+            .initialize(
+                &mut data,
+                &input.join("namelist.def"),
+                InitialDef::Path(path.join("initial.def")),
+            )
             .unwrap();
         let run = |backend: &mut CudaEngine, plan: &Plan, unchanged: bool| {
             with_kernel_exec(backend, "test.gc.restore", |exec| {
@@ -1069,7 +1154,7 @@ fn gc_restore_triplet_uses_nearest_permitted_sector() {
     data.modpara.gc_init_nelec = 4;
     let plan = Plan::new(&data, GcSampling::CReplay).unwrap();
     let (mut state, mut rng) = plan
-        .initialize(&mut data, &input.join("initial.def"))
+        .initialize(&mut data, &input.join("namelist.def"), InitialDef::Auto)
         .unwrap();
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let reference = std::fs::read_to_string(path.join("state.txt")).unwrap();
@@ -1154,7 +1239,13 @@ fn gc_reweight_preserves_rng_and_weights_all_observables() {
             data.modpara.reweight = reweight;
             data.modpara.nvmc_sample = samples;
             let plan = Plan::new(&data, GcSampling::CReplay).unwrap();
-            let (state, mut rng) = plan.initialize(&mut data, &initial).unwrap();
+            let (state, mut rng) = plan
+                .initialize(
+                    &mut data,
+                    &root.join("namelist.def"),
+                    InitialDef::Path(initial.clone()),
+                )
+                .unwrap();
             with_kernel_exec(&mut backend, "gc.reweight", |exec| {
                 let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
                 let mut trace = Vec::new();
@@ -1224,7 +1315,7 @@ fn gc_reweight_keeps_xorwow_measurements_resident() {
         data.modpara.reweight = reweight;
         let plan = Plan::new(&data, GcSampling::Xorwow { walkers: 8 }).unwrap();
         let (state, _) = plan
-            .initialize(&mut data, &root.join("initial.def"))
+            .initialize(&mut data, &root.join("namelist.def"), InitialDef::Auto)
             .unwrap();
         let before = raw_exec_counters();
         let start = std::time::Instant::now();

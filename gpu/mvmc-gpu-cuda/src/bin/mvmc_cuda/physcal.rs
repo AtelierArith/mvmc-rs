@@ -928,6 +928,101 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn gc_initialization_matches_c_without_restart_and_with_overlays() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let check = |actual: &Path, expected: &Path, file: &str, eps: f64| {
+            let read = |dir: &Path| {
+                fs::read_to_string(dir.join(file))
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|v| v.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let (a, b) = (read(actual), read(expected));
+            assert_eq!(a.len(), b.len());
+            // Same bounds as the three-step GC CLI tests for particle counts,
+            // local energy reductions and the regularized dense solve.
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!(
+                    (x - y).abs() <= eps * (1. + 10. * y.abs()),
+                    "{file}[{i}] {x} vs {y}"
+                );
+            }
+        };
+        for case in ["general", "s1", "ap", "overlay"] {
+            let dir = std::env::temp_dir().join(format!("gc-init-{case}-{}", std::process::id()));
+            let source =
+                fixtures
+                    .join("gc_811")
+                    .join(if case == "overlay" { "general" } else { case });
+            let expected = fixtures.join("gc_1201").join(case);
+            copy_fixture_files(&source, &dir);
+            fs::remove_file(dir.join("initial.def")).unwrap();
+            let restart = source.join("initial.def");
+            if case == "overlay" {
+                for name in ["in_gutz.def", "in_orb.def"] {
+                    fs::copy(expected.join(name), dir.join(name)).unwrap();
+                }
+                for list in ["namelist.def", "namelist_opt.def"] {
+                    let path = dir.join(list);
+                    let text = fs::read_to_string(&path).unwrap();
+                    fs::write(
+                        path,
+                        format!("{text}\nInGutzwiller in_gutz.def\nInOrbitalGeneral in_orb.def\n"),
+                    )
+                    .unwrap();
+                }
+                let out = dir.join("phys");
+                run(&[
+                    dir.join("namelist.def").into(),
+                    restart.clone().into(),
+                    out.clone().into(),
+                    "--gc-c-replay".into(),
+                ])
+                .unwrap();
+                check(&out, &expected, "zvo_out_001.dat", 1e-13);
+                check(&out, &expected, "zvo_gc.dat", 1e-14);
+            }
+            let optimize = |name: &str, replay: bool| {
+                let mut args = vec![dir.join("namelist_opt.def").into(), dir.join(name).into()];
+                if case == "overlay" {
+                    args.push(restart.clone().into());
+                }
+                if replay {
+                    args.push("--gc-c-replay".into());
+                } else {
+                    args.extend(["--walkers".into(), "8".into()]);
+                }
+                super::super::opt::run(&args)
+            };
+            let result = optimize("opt", true);
+            if case == "ap" {
+                let failure = result.unwrap_err();
+                assert!(
+                    failure.contains("initial sectors exhausted at zero amplitude"),
+                    "{failure}"
+                );
+                assert!(!dir.join("opt/zqp_opt.dat").exists());
+            } else {
+                result.unwrap();
+                check(&dir.join("opt"), &expected, "zqp_opt.dat", 1e-12);
+                check(&dir.join("opt"), &expected, "zvo_gc.dat", 1e-14);
+                optimize("first", false).unwrap();
+                optimize("repeat", false).unwrap();
+                check(
+                    &dir.join("repeat"),
+                    &dir.join("first"),
+                    "zqp_opt.dat",
+                    1e-12,
+                );
+                check(&dir.join("repeat"), &dir.join("first"), "zvo_gc.dat", 1e-14);
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn gc_cli_dispatches_replay_and_resident_walkers() {
         let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/ap");
         let out = std::env::temp_dir().join(format!("gc-cli-{}", std::process::id()));
