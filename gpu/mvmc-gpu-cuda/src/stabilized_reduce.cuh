@@ -4,13 +4,19 @@ extern "C" __global__ void combine_stabilized_pilot(double* output, int chains, 
                                                       int stride, int powers) {
   const int k = threadIdx.x;
   if (k >= powers) return;
-  double total = log(0.);
+  // C power_lanczos_stabilized.c:1308-1342 reduces maxima first. A
+  // local log followed by log_add loses small chains at large exponents.
+  double peak = log(0.);
+  for (int c = 0; c < chains; ++c)
+    peak = fmax(peak, output[size_t(c)*stride + k]);
+  double total = 0.;
   for (int c = 0; c < chains; ++c) {
-    const double x = output[size_t(c)*stride + k];
-    if (x != log(0.)) total = fmax(total, x) + log1p(exp(-fabs(total-x)));
+    double* row = output + size_t(c)*stride;
+    if (row[k] != log(0.)) total += row[4+k] * exp(row[k] - peak);
+    row[4+k] = 0.; // Final GC energies accumulate into these slots.
   }
   const double samples = double(chains) * (count < 256 ? count : 256);
-  const double scale = total == log(0.) ? 0. : 0.5 * (log(samples) - total);
+  const double scale = peak == log(0.) ? 0. : -0.5 * (peak + log(total) - log(samples));
   for (int c = 0; c < chains; ++c) output[size_t(c)*stride + k] = scale;
 }
 

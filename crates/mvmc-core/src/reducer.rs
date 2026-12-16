@@ -60,6 +60,22 @@ pub trait Reducer {
         }
     }
 
+    /// Componentwise maximum over the definition group. The pilot needs
+    /// at most four peaks. Native MPI reducers use a direct all-reduce.
+    fn allreduce_max_f64(&self, values: &mut [f64]) -> Result<(), String> {
+        if values.is_empty() || self.reduction_size() == 1 {
+            return Ok(());
+        }
+        if let Some(rows) = self.gather_f64_to_root(values)? {
+            for row in rows.chunks_exact(values.len()) {
+                for (peak, &value) in values.iter_mut().zip(row) {
+                    *peak = peak.max(value);
+                }
+            }
+        }
+        self.broadcast_f64(0, values)
+    }
+
     /// In-place sum-reduction across all ranks.
     fn allreduce_sum_f64(&self, buf: &mut [f64]);
     /// In-place sum-reduction across all ranks (complex variant).

@@ -5,6 +5,8 @@ pub(crate) mod bounded;
 #[cfg(test)]
 mod cancellation_tests;
 mod canonical;
+mod pilot;
+use pilot::Pilot;
 mod products;
 mod rows;
 pub(crate) use rows::compare_destinations;
@@ -295,7 +297,7 @@ impl Schedule {
     fn stream(&self, domain: u64) -> Rng {
         Rng::new(self.seed, self.chain, domain)
     }
-    fn pilot(&self, model: &dyn Model) -> Result<(Chain, Vec<f64>), String> {
+    fn pilot(&self, model: &dyn Model) -> Result<(Chain, Option<Pilot>), String> {
         if self.independent {
             let x = model.initial(&mut self.stream(0x494e44424f4f5431))?;
             let values = model.evaluate(&x, 1)?;
@@ -305,7 +307,7 @@ impl Schedule {
                     values,
                     rng: self.stream(0x494e44434f454631),
                 },
-                vec![0.; 2],
+                None,
             ));
         }
         let x = model.initial(&mut self.stream(0x504c424f4f545354))?;
@@ -318,16 +320,16 @@ impl Schedule {
         let mut log_scale = vec![0.; self.n + 1];
         log_scale[0] = 0.5 * EPS.ln();
         chain.advance(model, &log_scale, EPS, self.warm.min(256))?;
-        let mut sums = vec![f64::NEG_INFINITY; self.n + 1];
+        let mut pilot = Pilot::new(self.n + 1);
         for _ in 0..self.samples.min(256) {
             chain.advance(model, &log_scale, EPS, 1)?;
-            if self.leader {
-                for (s, z) in sums.iter_mut().zip(&chain.values) {
-                    *s = log_add(*s, 2. * z.log_abs());
+            for (k, z) in chain.values.iter().enumerate() {
+                if !z.is_zero() {
+                    pilot.add(k, 2. * z.log_abs())?;
                 }
             }
         }
-        Ok((chain, sums))
+        Ok((chain, Some(pilot)))
     }
     fn matrices(
         &self,
@@ -769,27 +771,11 @@ pub(crate) fn run(
     let mut numbers = p
         .grand_canonical
         .then(|| crate::gc::stabilized::Numbers::new(p.nsite as usize, blocks));
-    let (chain, mut log_scale) = collective_result(schedule.pilot(model), r, "Lanczos pilot")?;
-    if !independent {
-        // Gather at most four log sums per rank. Followers contributed log(0).
-        if let Some(rows) = r.gather_f64_to_root(&log_scale)? {
-            log_scale.fill(f64::NEG_INFINITY);
-            for row in rows.chunks_exact(n + 1) {
-                for (s, v) in log_scale.iter_mut().zip(row) {
-                    *s = log_add(*s, *v);
-                }
-            }
-            let log_count = ((samples.min(256) * chains) as f64).ln();
-            for x in &mut log_scale {
-                *x = if *x == f64::NEG_INFINITY {
-                    0.
-                } else {
-                    0.5 * (log_count - *x)
-                };
-            }
-        }
-        r.broadcast_f64(0, &mut log_scale)?;
-    }
+    let (chain, pilot) = collective_result(schedule.pilot(model), r, "Lanczos pilot")?;
+    let log_scale = match pilot {
+        Some(pilot) => pilot.scales(samples.min(256), chains, leader, r)?,
+        None => vec![0.; n],
+    };
     let (mut matrices, mut terms) = collective_result(
         schedule.matrices(model, chain, &log_scale),
         r,

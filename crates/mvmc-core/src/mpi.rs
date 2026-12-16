@@ -18,6 +18,18 @@ use crate::reducer::Reducer;
 /// same boundary is required for QQQQ/Green buffers on larger systems.
 const MPI_REDUCTION_CHUNK_LEN: usize = 1 << 20;
 
+fn allreduce_f64(
+    comm: &::mpi::topology::SimpleCommunicator,
+    values: &mut [f64],
+    op: ::mpi::collective::SystemOperation,
+) {
+    for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
+        let mut reduced = vec![0.; chunk.len()];
+        comm.all_reduce_into(&*chunk, &mut reduced, op);
+        chunk.copy_from_slice(&reduced);
+    }
+}
+
 /// `MPI_Gather` of equal-length rows to rank 0 of `comm`, in rank order: `Some` on rank 0,
 /// `None` elsewhere. Every rank must pass the same length.
 ///
@@ -307,14 +319,21 @@ impl Reducer for MpiContext {
         }
     }
 
+    fn allreduce_max_f64(&self, values: &mut [f64]) -> Result<(), String> {
+        allreduce_f64(
+            &self.world,
+            values,
+            ::mpi::collective::SystemOperation::max(),
+        );
+        Ok(())
+    }
+
     fn allreduce_sum_f64(&self, values: &mut [f64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let mut reduced = vec![0.0; chunk.len()];
-            self.world
-                .all_reduce_into(&*chunk, &mut reduced, SystemOperation::sum());
-            chunk.copy_from_slice(&reduced);
-        }
+        allreduce_f64(
+            &self.world,
+            values,
+            ::mpi::collective::SystemOperation::sum(),
+        );
     }
 
     fn allreduce_sum_c64(&self, values: &mut [Complex64]) {
@@ -487,14 +506,21 @@ impl Reducer for MpiGroupContext {
         }
     }
 
+    fn allreduce_max_f64(&self, values: &mut [f64]) -> Result<(), String> {
+        allreduce_f64(
+            &self.global_communicator,
+            values,
+            ::mpi::collective::SystemOperation::max(),
+        );
+        Ok(())
+    }
+
     fn allreduce_sum_f64(&self, values: &mut [f64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let mut reduced = vec![0.0; chunk.len()];
-            self.global_communicator
-                .all_reduce_into(&*chunk, &mut reduced, SystemOperation::sum());
-            chunk.copy_from_slice(&reduced);
-        }
+        allreduce_f64(
+            &self.global_communicator,
+            values,
+            ::mpi::collective::SystemOperation::sum(),
+        );
     }
 
     fn allreduce_sum_c64(&self, values: &mut [Complex64]) {

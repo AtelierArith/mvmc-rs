@@ -818,7 +818,9 @@ stage to fit in a signed 32-bit integer.
 The compact path shares the endpoint table. The streamed path gives
 each chain a separate scratch matrix and saved columns. For the ordinary
 basis, the device saves the pilot configuration and RNG state, combines
-the log sums in chain order and resumes each chain at the new scale.
+the scaled sums in chain order using one common maximum per power and
+resumes each chain at the new scale. [Pilot controls](../krylov_1183/README.md)
+cover empty powers, unequal chains and weak contributions.
 The independent first step has no pilot. Each chain writes partial
 matrices and energies for the blocks it intersects in the concatenated
 sample order. CUDA reduces these and the individual effective counts

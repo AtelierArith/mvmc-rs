@@ -308,7 +308,7 @@ __device__ void gc_pl_failed(double* output, rcx* blocks, int nblocks, int pilot
   if (!threadIdx.x) {
     output[3] = -1.;
     if (pilot_only) {
-      for (int k = 0; k < 3; ++k) output[k] = log(0.);
+      for (int k = 0; k < 3; ++k) KrylovPilot{}.save(output, k);
     }
   }
   if (pilot_only) return;
@@ -397,8 +397,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
         for (int w = 0; w < words; ++w) checkpoint[w] = __longlong_as_double(key.word[w]);
         checkpoint[words] = __longlong_as_double(chain.state);
         checkpoint[words+1] = __longlong_as_double(chain.draws);
-        for (int k = 0; k < 3; ++k)
-          output[k] = pilot[k].sum == 0. ? log(0.) : pilot[k].peak + log(pilot[k].sum);
+        for (int k = 0; k < 3; ++k) pilot[k].save(output, k);
       } else if (!tid) {
         for (int k = 0; k < 3; ++k) output[k] = pilot[k].scale(length);
       }
