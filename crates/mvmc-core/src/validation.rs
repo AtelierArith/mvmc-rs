@@ -547,6 +547,12 @@ fn validate_krylov_model(data: &ExpertModeData) -> Result<(), String> {
 
 /// Validate PhysCal input combinations that are independent of the reducer.
 pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
+    prepare_phys_cal(data).map(|_| ())
+}
+
+pub(crate) fn prepare_phys_cal(
+    data: &ExpertModeData,
+) -> Result<Option<crate::lanczos::ClassicHamiltonian>, String> {
     let complex = crate::run::get_all_complex_flag(data)?;
     let p = &data.modpara;
     if !data.input_errors.is_empty() {
@@ -668,7 +674,9 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    (stabilized && !p.grand_canonical && !data.independent_lanczos())
+        .then(|| crate::lanczos::ClassicHamiltonian::new(data))
+        .transpose()
 }
 
 #[cfg(test)]

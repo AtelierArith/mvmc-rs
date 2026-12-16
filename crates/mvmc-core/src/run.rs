@@ -830,10 +830,11 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     // stage initializes the pin itself, so selecting the device backend would change the
     // measurement's summation order and its last bits (issue #517).
     crate::serial_blas::initialize();
-    let all_complex = collective_result(
-        crate::validation::validate_phys_cal(data)
-            .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
-            .and_then(|()| get_all_complex_flag(data)),
+    let (all_complex, mut classic) = collective_result(
+        crate::validation::prepare_phys_cal(data).and_then(|model| {
+            crate::validation::validate_reducer_rank(data, reducer)?;
+            Ok((get_all_complex_flag(data)?, model))
+        }),
         reducer,
         "PhysCal validation",
     )?;
@@ -922,8 +923,15 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                     reducer,
                     "Lanczos time file",
                 )?;
-                let moments =
-                    crate::lanczos::stabilized::run(data, state, sample, output_dir, reducer)?;
+                if let Some(h) = &mut classic {
+                    h.swap_terms(data);
+                }
+                let result =
+                    crate::lanczos::stabilized::run(data, state, sample, output_dir, reducer);
+                if let Some(h) = &mut classic {
+                    h.swap_terms(data);
+                }
+                let moments = result?;
                 state.energy.etot = moments.energy;
                 state.energy.etot2 = moments.second;
                 state.energy.wc = moments.weight.into();

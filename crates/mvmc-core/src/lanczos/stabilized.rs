@@ -2,7 +2,9 @@
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
 mod canonical;
+mod hamiltonian;
 pub use canonical::{visit_canonical_row, visit_canonical_terms, StabilizedPlanes};
+pub use hamiltonian::ClassicHamiltonian;
 mod scaled;
 mod solver;
 use crate::{reducer::Reducer, run::collective_result, state::VmcOptimizationState};

@@ -207,6 +207,13 @@ It writes only `<CDataFileHead>_pl_out_NNN.dat` using the shared CPU
 formatter. It processes bins in order starting at `NDataIdxStart`.
 Green windows are unavailable.
 
+For the ordinary canonical Hamiltonian, CPU and CUDA share the
+[C model preparation](../../tests/fixtures/krylov_1133/README.md).
+Sort directed transfers by site and spin and normalize the site order of
+undirected pairs. Sum duplicate coefficients with compensation in sorted
+order, discard zeros and require exact conjugate reverse transfers.
+Independent Ls operators retain their separate input order.
+
 The driver accepts balanced normal orbitals on two or more sites for mobile
 electrons or pure spins. Each bin uses one chain
 by default. The `--chains N` option combines N chains in a single fit.
