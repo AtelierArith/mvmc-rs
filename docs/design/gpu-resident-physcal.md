@@ -212,6 +212,12 @@ For the ordinary canonical Hamiltonian, CPU and CUDA share the
 Sort directed transfers by site and spin and normalize the site order of
 undirected pairs. Sum duplicate coefficients with compensation in sorted
 order, discard zeros and require exact conjugate reverse transfers.
+The bounded evaluator merges [coincident diagonal weights](../../tests/fixtures/stabilized_809/README.md)
+before amplitude scaling and inserts their sum at the source configuration.
+For [mobile hops and spin exchange](../../tests/fixtures/krylov_1142/README.md),
+CPU and CUDA compare changes to occupation words starting at word zero.
+The first differing unsigned word determines the destination order.
+Thus a diagonal contribution can fall between two off-diagonal terms.
 Independent Ls operators retain their separate input order.
 
 The driver accepts balanced normal orbitals on two or more sites for mobile

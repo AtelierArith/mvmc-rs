@@ -279,7 +279,7 @@ rescaling and 6.75e-14 for the mixed case on witch.
 ## Ten-site checks for #970
 
 Before #975, at ten sites the device allocated 96 MiB for the powers and 24 MiB for
-density and local energy. The model adds 16 MiB for diagonal data, 8 MiB
+density and local energy. The original model added 16 MiB for diagonal data, 8 MiB
 plus one double per operator offset table, 24 bytes per sparse term and
 the weighted Slater planes. The two cases below have 63,504 and 100
 balanced configurations. Both use the shared tenferro fit on the CPU.
@@ -471,9 +471,11 @@ original bounds with maximum absolute difference 1.74e−12.
 For B > 1024 the ordinary mobile driver uploads Slater planes, weights, ordered
 operator strings from the shared CPU visitor and projection and potential terms.
 Each block follows one chain. It evaluates a proposed configuration by walking
-the nonzero paths through H in depth-first order. It adds each diagonal term
-last, after all hopping terms, using the same scaled sums and cooperative
-Pfaffian as the compact evaluator. The CPU tenferro fit consumes the same
+the nonzero paths through H in depth-first order. Since [#1142](../krylov_1142/README.md),
+the diagonal is visited at the source position in unsigned word order.
+The streamed driver can reuse the parent Pfaffian for the diagonal. Compact
+rows store the diagonal as a sparse entry and keep one log projection per key.
+The CPU tenferro fit consumes the same
 block matrices. Device storage for four complex phase/log triples and a guide
 per saved sample costs 104 bytes per sample, independent of B². Work per
 proposal grows with the number of reachable paths up to depth two or three.
