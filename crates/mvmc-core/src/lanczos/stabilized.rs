@@ -1,6 +1,9 @@
 //! C 1.5.0 power_lanczos_stabilized.c. A positive guide samples the entire
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
+mod bounded;
+#[cfg(test)]
+mod cancellation_tests;
 mod canonical;
 mod rows;
 pub(crate) use rows::compare_destinations;
@@ -18,6 +21,7 @@ use std::path::Path;
 
 const EPS: f64 = 1. / (1u64 << 40) as f64;
 const GAMMA: u64 = 0x9e3779b97f4a7c15;
+#[derive(Clone, Copy)]
 pub(crate) struct Rng(u64, #[cfg(test)] u64);
 fn mix(x: u64) -> u64 {
     let x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -55,6 +59,28 @@ impl Rng {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FinalValue {
+    Resolved(Amplitude, C),
+    NumericZero(&'static str),
+}
+
+impl FinalValue {
+    fn accept(self, current: Amplitude, u: f64) -> Result<(bool, Amplitude, C), String> {
+        if !(0.0..1.0).contains(&u) {
+            return Err("invalid Lanczos acceptance uniform".into());
+        }
+        match self {
+            Self::NumericZero(reason) => Err(reason.into()),
+            Self::Resolved(a, _) if a.is_zero() => Ok((false, a, C::ZERO)),
+            Self::Resolved(a, e) if a.is_finite() && e.is_finite() => {
+                Ok((u.ln() < 2. * (a.log_abs() - current.log_abs()), a, e))
+            }
+            _ => Err("nonfinite final local energy".into()),
+        }
+    }
+}
+
 pub(crate) trait Model {
     fn initial(&self, rng: &mut Rng) -> Result<Vec<usize>, String>;
     fn bootstrap(&self, _attempt: usize, rng: &mut Rng) -> Result<Vec<usize>, String> {
@@ -65,8 +91,9 @@ pub(crate) trait Model {
     fn image(&self, _x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
         (v[1..].to_vec(), 0)
     }
-    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<Vec<Amplitude>, String> {
-        self.evaluate(x, coeff.len())
+    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<FinalValue, String>;
+    fn transactional_draws(&self) -> bool {
+        false
     }
     fn refine(
         &self,
@@ -138,7 +165,12 @@ struct Final {
     amp: Amplitude,
     energy: C,
 }
-fn combine(model: &dyn Model, x: &[usize], coeff: &[Amplitude], v: &[Amplitude]) -> (Amplitude, C) {
+pub(crate) fn combine(
+    model: &dyn Model,
+    x: &[usize],
+    coeff: &[Amplitude],
+    v: &[Amplitude],
+) -> FinalValue {
     let sum = |values: &[Amplitude]| {
         let mut total = Amplitude::ZERO;
         for (&c, &a) in coeff.iter().zip(values) {
@@ -147,17 +179,15 @@ fn combine(model: &dyn Model, x: &[usize], coeff: &[Amplitude], v: &[Amplitude])
         total
     };
     let amp = sum(v);
-    (amp, sum(&model.image(x, v).0).ratio(amp))
+    FinalValue::Resolved(amp, sum(&model.image(x, v).0).ratio(amp))
 }
 impl Final {
     fn start(model: &dyn Model, rng: &mut Rng, coeff: &[Amplitude]) -> Result<Self, String> {
         for attempt in 0..1024 {
             let x = model.bootstrap(attempt, rng)?;
-            let values = match model.final_evaluate(&x, coeff) {
-                Err(e) if e == "GC numeric zero" => continue,
-                r => r?,
+            let FinalValue::Resolved(amp, energy) = model.final_evaluate(&x, coeff)? else {
+                continue;
             };
-            let (amp, energy) = combine(model, &x, coeff, &values);
             if !amp.is_zero() && amp.is_finite() && energy.is_finite() {
                 return Ok(Self { x, amp, energy });
             }
@@ -172,27 +202,42 @@ impl Final {
         steps: usize,
     ) -> Result<(), String> {
         for _ in 0..steps {
-            let x = model.propose(&self.x, rng)?;
-            let u = rng.uniform();
-            let trial = model
-                .final_evaluate(&x, coeff)
-                .map(|v| combine(model, &x, coeff, &v));
-            let (accept, amp, energy) = match trial {
-                Ok((a, e)) if !a.is_zero() && a.is_finite() && e.is_finite() => {
-                    (u.ln() < 2. * (a.log_abs() - self.amp.log_abs()), a, e)
+            // C commits the classic final-chain RNG only after a successful
+            // sampler step. GC and independent operators draw before evaluation.
+            let mut pending = *rng;
+            let draws = if model.transactional_draws() {
+                &mut pending
+            } else {
+                &mut *rng
+            };
+            let x = model.propose(&self.x, draws)?;
+            let u = draws.uniform();
+            let trial = model.final_evaluate(&x, coeff)?;
+            let decision = match trial {
+                FinalValue::Resolved(a, e) if !a.is_zero() && a.is_finite() && e.is_finite() => {
+                    trial.accept(self.amp, u)
                 }
-                Err(ref msg) if msg != "GC numeric zero" => return Err(msg.clone()),
                 _ => match model.refine(&self.x, &x, coeff, u)? {
-                    Some(refined) => refined,
-                    None => {
-                        let (a, _) = trial?;
-                        if !a.is_zero() {
-                            return Err("nonfinite final local energy".into());
-                        }
-                        continue;
-                    }
+                    Some(refined) => Ok(refined),
+                    None => trial.accept(self.amp, u),
                 },
             };
+            if model.transactional_draws() {
+                #[cfg(test)]
+                let before = *rng;
+                if decision.is_ok() {
+                    *rng = pending;
+                }
+                #[cfg(test)]
+                cancellation_tests::record(
+                    &self.x,
+                    &x,
+                    [before, pending, *rng],
+                    u,
+                    decision.is_err(),
+                );
+            }
+            let (accept, amp, energy) = decision?;
             if accept {
                 *self = Self { x, amp, energy };
             }

@@ -1,0 +1,8 @@
+absent	0	0	0	0.25	1	1	0	0
+ordinary	1	-1	1	0.25	0	0	0	1
+zero_energy	1	0	0	0.125	0	1	0	1
+exact_cancel	1	1	1	0.25	2	2	5	-1
+near_cancel	1	0.99999999999999911	0	0.25	2	0	5	-1
+resolved	1	0.99999999999909051	0	0.25	0	0	0	0
+cancel_numerator	2	1	1	0.25	0	2	5	-1
+invalid_draw	1	-1	1	1	0	0	1	-1
