@@ -18,7 +18,7 @@ use num_complex::Complex64 as C;
 pub use sampling::{initial_support, restored_spin_support};
 #[cfg(feature = "gc-refinement")]
 pub use stabilized::refine_stabilized_move;
-pub use stabilized::{stabilized_number_report, visit_stabilized_rows};
+pub use stabilized::{stabilized_number_report, visit_stabilized_rows, StabilizedHop};
 pub use wave::exact_zero as translation_sum_is_zero;
 use wave::Wave;
 
