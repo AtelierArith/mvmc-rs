@@ -32,6 +32,11 @@ restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 
+[Wide RBM families](gpu-resident-opt.md#rbm-correlation-factors-667-1037)
+use tenferro for direct SR. The ordered derivative sum for shared
+coefficients stays in the device kernel because the upstream CUDA
+additive scatter uses atomic additions for repeated indices.
+
 [BackFlow with DH2 and DH4](../../tests/fixtures/backflow_dh_1117) reuses
 the resident occupation counts and sparse move deltas. These integer
 lookups feed the same derivative columns as ordinary DH projections.

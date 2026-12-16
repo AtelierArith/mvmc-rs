@@ -578,7 +578,7 @@ fn resident_scope_accepts_rbm_factors() {
             10,
             true,
         ),
-        (minimal.clone(), 1, 1, false),
+        (minimal.clone(), 1, 0, false),
     ] {
         for model in [
             Model::prepare(&input, &cfg()).unwrap(),
@@ -1533,4 +1533,83 @@ fn resident_scope_accepts_complex_local_spins_for_opt_and_physcal() {
         }
     }
     fs::remove_dir_all(normal.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn resident_rbm_generic_neurons_scale_real_initialization_without_extra_fields() {
+    let input = edited(
+        "rbm-total",
+        &[
+            ("namelist.def", "", "ChargeRBM_PhysLayer chargerbm.def\n"),
+            ("chargerbm.def", "", CHARGE_RBM),
+            ("modpara.def", "", "\nNneuron 1\n"),
+        ],
+    );
+    let controls = input.with_file_name("modpara.def");
+    let source = fs::read_to_string(&controls).unwrap();
+    for complex in [false, true] {
+        if complex {
+            fs::write(
+                input.with_file_name("chargerbm.def"),
+                CHARGE_RBM.replace("ComplexType 0", "ComplexType 1"),
+            )
+            .unwrap();
+        }
+        let prepare = |n| {
+            fs::write(
+                &controls,
+                source.replace("Nneuron 1", &format!("Nneuron {n}")),
+            )
+            .unwrap();
+            Model::prepare(&input, &cfg()).unwrap()
+        };
+        let one = prepare(1);
+        let seven = prepare(7);
+        assert_eq!(one.complex, complex);
+        assert_eq!((seven.nrbm, seven.nneuron), (1, 0));
+        assert_eq!(one.rbm, seven.rbm);
+        // C parameter.c divides real RBM draws by the total. The complex
+        // radius and all subsequent Slater draws are independent of it.
+        let lanes = one.lanes();
+        let mut expected = one.parameters;
+        assert!(expected[one.nproj * lanes].abs() > 0.);
+        if !complex {
+            expected[one.nproj] /= 7.;
+        }
+        super::tests::close(
+            "Nneuron 7",
+            &seven.parameters,
+            &expected,
+            0.,
+            2. * f64::EPSILON,
+        );
+    }
+    fs::remove_dir_all(input.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn resident_rbm_validates_counts_before_table_allocation() {
+    for (_, input, _, _, _) in minimal_rbm_inputs("rbm-width") {
+        let model = Model::prepare(&input, &cfg()).unwrap();
+        fs::remove_dir_all(input.parent().unwrap()).unwrap();
+        for n in [-1, i64::from(i32::MAX), i64::MAX] {
+            let mut data = model.data.clone();
+            data.modpara.nneuron = n;
+            let err = Model::from_data(data, model.seed).err().unwrap();
+            assert!(err.contains("invalid RBM neuron count"), "{err}");
+        }
+        let mut data = model.data;
+        let mp = &mut data.modpara;
+        let width = [
+            &mut mp.nneuron_charge,
+            &mut mp.nneuron_spin,
+            &mut mp.nneuron_general,
+        ]
+        .into_iter()
+        .find(|n| **n > 0)
+        .unwrap();
+        *width = i64::from(i32::MAX);
+        let err = Model::from_data(data, model.seed).err().unwrap();
+        assert!(err.contains("RBM table header"), "{err}");
+    }
 }

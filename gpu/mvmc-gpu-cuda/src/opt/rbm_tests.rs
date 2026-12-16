@@ -10,9 +10,8 @@
 //! compared exactly. The hidden fields use the rounding bound of
 //! [`theta_bound`]; other FP64 bounds are stated at each assertion.
 //!
-//! The physics is C's complex normal path (`vmcmake.c`, `calham.c`,
-//! `vmccal.c`), which keeps the RBM factor in the Metropolis ratio and the
-//! local energy. C's real path omits both (see `resident_rbm.cuh`).
+//! C 1.5.0 uses the RBM factor in the Metropolis ratio and local energy
+//! for real as well as complex normal orbitals (#818).
 use super::dh_tests::{arrays, tape, worst, Cpu};
 use super::tests::{close, sr_backward_error};
 use super::*;
@@ -511,11 +510,77 @@ pub(crate) fn without_rbm(model: &Model) -> Cpu {
     Cpu::new(model, &parameters)
 }
 
+/// One neuron beyond the old per-family cap. Tie all but the final
+/// bias to expose a truncated last field in the derivative comparisons.
+/// Alternating site couplings keep the charge factor configuration-dependent.
+pub(super) fn wide_charge_model(config: &OptConfig, physcal: bool) -> Model {
+    use std::fmt::Write;
+
+    const H: usize = 4097;
+    let mut hidden = String::from("===\nChargeRBM_HiddenLayer 2\nComplexType 0\n===\n===\n");
+    let mut coupling = String::from("===\nChargeRBM_PhysHidden 2\nComplexType 0\n===\n===\n");
+    for h in 0..H {
+        writeln!(hidden, "{h} {}", usize::from(h == H - 1)).unwrap();
+        for site in 0..6 {
+            writeln!(coupling, "{site} {h} {}", site % 2).unwrap();
+        }
+    }
+    for table in [&mut hidden, &mut coupling] {
+        table.push_str("0 1\n1 1\n");
+    }
+    let path = super::scope_tests::edited(
+        if physcal {
+            "wide-rbm-phys"
+        } else {
+            "wide-rbm-opt"
+        },
+        &[
+            (
+                "namelist.def",
+                "",
+                "ChargeRBM_HiddenLayer bias.def\nChargeRBM_PhysHidden weights.def\n",
+            ),
+            ("bias.def", "", &hidden),
+            ("weights.def", "", &coupling),
+            (
+                "modpara.def",
+                "",
+                &format!("\nNneuronCharge {H}\nNneuron 7\n"),
+            ),
+        ],
+    );
+    let mut model = if physcal {
+        Model::prepare_physcal(&path, config, None).unwrap()
+    } else {
+        Model::prepare(&path, config).unwrap()
+    };
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert_eq!((model.ns, model.nrbm, model.nneuron), (6, 4, H));
+    // Small binary fractions keep each update exact. Only the mapped
+    // family has device fields, even with seven extra neutral slots in C.
+    let weights = [4., -13., 2., -1.].map(|x| x / 512.);
+    model.parameters[model.nproj..model.nproj + 4].copy_from_slice(&weights);
+    model
+}
+
+#[test]
+#[ignore = "requires CUDA for 4097 tied charge neurons"]
+fn resident_opt_rbm_wide_matches_cpu_c_order() {
+    let steps = 48;
+    let config = stage_config(steps);
+    let model = wide_charge_model(&config, false);
+    check_opt_model("wide-charge", steps, config, model);
+}
+
 fn assert_opt_stages(name: &str, steps_per_site: usize) {
     let probe = Model::prepare(&input(name), &stage_config(1)).unwrap();
     let steps = steps_per_site * probe.ns;
     let config = stage_config(steps);
     let model = Model::prepare(&input(name), &config).unwrap();
+    check_opt_model(name, steps, config, model);
+}
+
+fn check_opt_model(name: &str, steps: usize, config: OptConfig, model: Model) {
     assert!(model.nrbm > 0 && model.nneuron > 0);
     let walkers = 8;
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();

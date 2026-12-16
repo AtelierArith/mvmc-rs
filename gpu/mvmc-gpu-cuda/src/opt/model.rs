@@ -34,7 +34,7 @@ pub(super) struct Model {
     pub dh: Vec<i32>,
     /// RBM coefficients (C `NRBM`), stored between projection and Slater.
     pub nrbm: usize,
-    /// Hidden neurons: charge, then spin, then general (C `Nneuron`).
+    /// Device fields for mapped families in charge, spin, general order.
     pub nneuron: usize,
     /// Device RBM index tables (`resident_rbm.cuh`); empty without RBM.
     pub rbm: Vec<i32>,
@@ -992,23 +992,88 @@ fn rbm_tables(data: &ExpertModeData) -> Result<(Vec<i32>, usize), String> {
         };
     }
     let m = &data.modpara;
-    if m.nneuron != 0 {
-        return Err("resident GPU RBM requires Nneuron=0 (family neuron counts only)".into());
+    // C readdef.c adds Nneuron to the family counts. The shared real
+    // initializer has already used the whole sum as its divisor. MakeRBMCnt
+    // leaves the generic tail at zero, so each extra cosh is exactly one.
+    let mut total = 0_i32;
+    for count in [
+        m.nneuron,
+        m.nneuron_charge,
+        m.nneuron_spin,
+        m.nneuron_general,
+    ] {
+        total = i32::try_from(count)
+            .ok()
+            .filter(|&n| n >= 0)
+            .and_then(|n| total.checked_add(n))
+            .ok_or("invalid RBM neuron count")?;
     }
-    let ns = m.nsite as usize;
-    let neurons = [m.nneuron_charge, m.nneuron_spin, m.nneuron_general]
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-    if neurons.iter().any(|&n| n > 4096) {
-        return Err("invalid RBM neuron count".into());
+    let w = data.rbm_section_sizes();
+    let physical = w[..3].iter().sum::<usize>();
+    if physical > (i32::MAX - total) as usize {
+        return Err("RBM physical and hidden count exceeds C index range".into());
+    }
+    let ns = usize::try_from(m.nsite)
+        .ok()
+        .filter(|&n| n <= i32::MAX as usize / 4)
+        .ok_or("RBM site count exceeds CUDA index range")?;
+    let mut neurons = [m.nneuron_charge, m.nneuron_spin, m.nneuron_general].map(|n| n as usize);
+    // Families with neither bias nor coupling also produce only zeros.
+    for (family, count) in neurons.iter_mut().enumerate() {
+        if w[3 + family] == 0 && w[6 + family] == 0 {
+            *count = 0;
+        }
     }
     let h_total: usize = neurons.iter().sum();
-    let w = data.rbm_section_sizes();
+    // Device family and bias offsets use int. Couplings use size_t.
+    let header = 4 * ns + 2 * h_total;
+    if header > i32::MAX as usize {
+        return Err("RBM table header exceeds CUDA index range".into());
+    }
+    let [charge, spin, general] = neurons;
+    let expected = [
+        ns,
+        ns,
+        2 * ns,
+        charge,
+        spin,
+        general,
+        ns * charge,
+        ns * spin,
+        2 * ns * general,
+    ];
+    let actual = [
+        data.charge_rbm_phys_layer_terms.len(),
+        data.spin_rbm_phys_layer_terms.len(),
+        data.general_rbm_phys_layer_terms.len(),
+        data.charge_rbm_hidden_layer_terms.len(),
+        data.spin_rbm_hidden_layer_terms.len(),
+        data.general_rbm_hidden_layer_terms.len(),
+        data.charge_rbm_phys_hidden_terms.len(),
+        data.spin_rbm_phys_hidden_terms.len(),
+        data.general_rbm_phys_hidden_terms.len(),
+    ];
+    // Check cardinality before allocation. put() checks index range and
+    // uniqueness, so no second collection of all table offsets is needed.
+    for k in 0..9 {
+        let required = if w[k] == 0 { 0 } else { expected[k] };
+        if actual[k] != required {
+            return Err("resident GPU RBM requires complete section mappings".into());
+        }
+    }
     let mut offset = [0usize; 9];
     for k in 1..9 {
         offset[k] = offset[k - 1] + w[k - 1];
     }
     let first = [0, neurons[0], neurons[0] + neurons[1]];
-    let mut tab = vec![-1i32; 4 * ns + 2 * h_total + 2 * ns * h_total];
+    let len = (2 * ns)
+        .checked_mul(h_total)
+        .and_then(|cells| header.checked_add(cells))
+        .ok_or("RBM table size overflow")?;
+    let mut tab = Vec::new();
+    tab.try_reserve_exact(len)
+        .map_err(|_| format!("cannot allocate {len} RBM table entries"))?;
+    tab.resize(len, -1i32);
     let fail = |what: &str| format!("resident GPU RBM requires a complete {what} mapping");
     // One assignment per cell; `section` gives the relative index offset.
     let mut put = |cell: usize, section: usize, idx: i64, what: &str| -> Result<(), String> {
@@ -1034,35 +1099,20 @@ fn rbm_tables(data: &ExpertModeData) -> Result<(Vec<i32>, usize), String> {
         put(2 * ns + r + s * ns, 2, t.idx, "GeneralRBM_PhysLayer")?;
     }
     let bias = 4 * ns + h_total;
-    for (family, terms) in [
-        (
-            0,
-            data.charge_rbm_hidden_layer_terms
-                .iter()
-                .map(|t| (t.site, t.idx))
-                .collect::<Vec<_>>(),
-        ),
-        (
-            1,
-            data.spin_rbm_hidden_layer_terms
-                .iter()
-                .map(|t| (t.site, t.idx))
-                .collect(),
-        ),
-        (
-            2,
-            data.general_rbm_hidden_layer_terms
-                .iter()
-                .map(|t| (t.site, t.idx))
-                .collect(),
-        ),
-    ] {
-        for (h, idx) in terms {
-            let h = site(h, neurons[family]).ok_or_else(|| fail("RBM_HiddenLayer"))?;
-            put(bias + first[family] + h, 3 + family, idx, "RBM_HiddenLayer")?;
-        }
+    let mut put_bias = |family: usize, h, idx| {
+        let h = site(h, neurons[family]).ok_or_else(|| fail("RBM_HiddenLayer"))?;
+        put(bias + first[family] + h, 3 + family, idx, "RBM_HiddenLayer")
+    };
+    for t in &data.charge_rbm_hidden_layer_terms {
+        put_bias(0, t.site, t.idx)?;
     }
-    let coupling = |h: usize, rs: usize| 4 * ns + 2 * h_total + h * 2 * ns + rs;
+    for t in &data.spin_rbm_hidden_layer_terms {
+        put_bias(1, t.site, t.idx)?;
+    }
+    for t in &data.general_rbm_hidden_layer_terms {
+        put_bias(2, t.site, t.idx)?;
+    }
+    let coupling = |h: usize, rs: usize| header + h * 2 * ns + rs;
     for t in &data.charge_rbm_phys_hidden_terms {
         let r = site(t.site1, ns).ok_or_else(|| fail("ChargeRBM_PhysHidden"))?;
         let h = site(t.site2, neurons[0]).ok_or_else(|| fail("ChargeRBM_PhysHidden"))?;
@@ -1083,31 +1133,6 @@ fn rbm_tables(data: &ExpertModeData) -> Result<(Vec<i32>, usize), String> {
             t.idx,
             "GeneralRBM_PhysHidden",
         )?;
-    }
-    // Completeness of every present section (C rejects partial mappings).
-    let complete =
-        |cells: Vec<usize>, section: usize| w[section] == 0 || cells.iter().all(|&c| tab[c] >= 0);
-    let phys_hidden = |family: usize, width: usize| -> Vec<usize> {
-        (0..neurons[family])
-            .flat_map(|h| (0..width).map(move |rs| coupling(first[family] + h, rs)))
-            .collect()
-    };
-    let hidden = |family: usize| -> Vec<usize> {
-        (0..neurons[family])
-            .map(|h| bias + first[family] + h)
-            .collect()
-    };
-    if !complete((0..ns).collect(), 0)
-        || !complete((ns..2 * ns).collect(), 1)
-        || !complete((2 * ns..4 * ns).collect(), 2)
-        || !complete(hidden(0), 3)
-        || !complete(hidden(1), 4)
-        || !complete(hidden(2), 5)
-        || !complete(phys_hidden(0, ns), 6)
-        || !complete(phys_hidden(1, ns), 7)
-        || !complete(phys_hidden(2, 2 * ns), 8)
-    {
-        return Err("resident GPU RBM requires complete section mappings".into());
     }
     for (family, &count) in neurons.iter().enumerate() {
         for h in 0..count {

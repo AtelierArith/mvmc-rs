@@ -740,8 +740,8 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
 // C MakeRBMCnt. Each field uses the same ordered site fold in each lane.
 extern "C" __global__ void opt_rbm_theta(double* theta,const int* occ,const int* rbm,
     const double* rbmw,int ns,int nh,int batch,const int* error,int complex_mode) {
-  int k=blockIdx.x*blockDim.x+threadIdx.x;
-  if(k>=batch*nh || *error) return;
+  const size_t k=(size_t)blockIdx.x*blockDim.x+threadIdx.x;
+  if(k>=(size_t)batch*nh || *error) return;
   int w=k/nh,h=k%nh;
   const int* x=occ+(size_t)w*2*ns;
   if(complex_mode)
