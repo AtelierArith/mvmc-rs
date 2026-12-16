@@ -95,3 +95,38 @@ The [scaled measurement checks](MOMENTS.md) also compute the guide and
 final densities, Krylov amplitudes and moment blocks on the device from Expert inputs.
 The shared tenferro CPU fit supplies the coefficients and jackknife
 uncertainty. All 11 report fields are compared against C.
+
+## Diagonal cancellation across operators (#1137)
+
+Use a fresh real2 input prepared above and add the following before running
+the unmodified C executable and then the trace build.
+
+```bash
+sed -i '2s/17/21/' trans.def
+for i in 0 1 2 3; do
+    echo "$i 1 $i 1 18014398509481984 0"
+done >>trans.def
+echo 'Hund hund.def' >>namelist.def
+head -5 coulombintra.def | sed 's/CoulombIntra/Hund/g;2s/4/6/' >hund.def
+for i in 0 1 2 3; do
+    for ((j=i+1; j<4; j++)); do
+        echo "$i $j -18014398509481984"
+    done
+done >>hund.def
+```
+
+Each configuration has two down electrons and two aligned pairs, one
+of each spin. The four new transfers contribute −2 × 2⁵⁴ in total and
+the six Hund terms contribute +2 × 2⁵⁴. All new keys are distinct.
+Adding opposite shifts to both spin sectors would round away the original
+0.17 up-spin transfer on site zero during model compaction.
+
+The C bounded engine sorts the surviving terms by destination and
+canonical operator order, then compensates the sum of coincident weights
+before multiplying the amplitude (bounded_krylov_engine.c, merge_neighbors).
+Previously the Rust evaluator multiplied each diagonal transfer individually
+and summed the potential separately. The large terms erased small weights
+and the CLI rejected the resulting anti-Hermitian input at the 0.25 bound.
+The C runs on Linux x86_64 with GCC 13.3 and OpenBLAS 0.3.26 reproduced
+all 11 real2.dat fields and all 512 occupation, RNG state and draw-count
+records in state.txt. The same comparisons and bounds apply.

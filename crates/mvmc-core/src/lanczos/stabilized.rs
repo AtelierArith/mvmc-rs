@@ -4,7 +4,7 @@
 mod canonical;
 mod hamiltonian;
 pub use canonical::{visit_canonical_row, visit_canonical_terms, StabilizedPlanes};
-pub use hamiltonian::ClassicHamiltonian;
+pub use hamiltonian::{ClassicDiagonal, ClassicHamiltonian};
 mod scaled;
 mod solver;
 use crate::{reducer::Reducer, run::collective_result, state::VmcOptimizationState};
@@ -680,6 +680,7 @@ pub(crate) fn run(
         &gc
     } else {
         canonical = canonical::Canonical {
+            diagonal: (!independent).then(|| ClassicDiagonal::new(data)),
             data,
             planes: collective_result(
                 StabilizedPlanes::new(data, state),
@@ -824,7 +825,39 @@ fn stabilized_real_restart_uses_real_planes_and_checks_combined_weights() {
 
 #[test]
 fn stabilized_chains_follow_c_splitmix_state_and_occupations() {
-    check_c_stabilized_trace("stabilized_809/real2.dat", "stabilized_809/state.txt", None);
+    check_c_stabilized_trace(
+        "stabilized_809/real2.dat",
+        "stabilized_809/state.txt",
+        |_| {},
+    );
+}
+
+#[test]
+fn stabilized_diagonal_cancellation_preserves_c_splitmix_and_occupations() {
+    use mvmc_expert_parsers::{HundTerm, Spin, TransferTerm};
+    check_c_stabilized_trace(
+        "stabilized_809/real2.dat",
+        "stabilized_809/state.txt",
+        |data| {
+            let big = (1u64 << 54) as f64;
+            for i in 0..4 {
+                data.transfer_terms.push(TransferTerm {
+                    site1: i,
+                    spin1: Spin::Down,
+                    site2: i,
+                    spin2: Spin::Down,
+                    value: big.into(),
+                });
+                for j in i + 1..4 {
+                    data.hund_terms.push(HundTerm {
+                        site1: i,
+                        site2: j,
+                        value: -big,
+                    });
+                }
+            }
+        },
+    );
 }
 
 #[test]
@@ -833,7 +866,7 @@ fn stabilized_projection_retains_amplitudes_outside_binary64() {
         check_c_stabilized_trace(
             &format!("stabilized_range_817/{name}.dat"),
             &format!("stabilized_range_817/{name}.state"),
-            Some(projection),
+            |data| data.gutzwiller_terms[0].value = C::from(projection),
         );
     }
 }
@@ -874,7 +907,7 @@ fn stabilized_gc_projection_retains_amplitudes_outside_binary64() {
 }
 
 #[cfg(test)]
-fn check_c_stabilized_trace(output: &str, trace: &str, projection: Option<f64>) {
+fn check_c_stabilized_trace(output: &str, trace: &str, edit: impl FnOnce(&mut ExpertModeData)) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let base = root.join("lanczos2_809/real");
     let mut prepared = crate::prepare_phys_cal_from_namelist(
@@ -885,9 +918,7 @@ fn check_c_stabilized_trace(output: &str, trace: &str, projection: Option<f64>) 
     )
     .unwrap();
     prepared.data.modpara.lanczos_estimator_mode = 1;
-    if let Some(projection) = projection {
-        prepared.data.gutzwiller_terms[0].value = C::from(projection);
-    }
+    edit(&mut prepared.data);
     check_c_stabilized_run(prepared, &root.join(output), &root.join(trace), 512);
 }
 

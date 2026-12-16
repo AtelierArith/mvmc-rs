@@ -1,5 +1,5 @@
 //! C v1.5.0 classic_krylov_model.c, tested before any exclusion by occupancy.
-use mvmc_core::lanczos::{visit_canonical_terms, ClassicHamiltonian};
+use mvmc_core::lanczos::{visit_canonical_terms, ClassicDiagonal, ClassicHamiltonian};
 use mvmc_expert_parsers::{
     CoulombInterTerm, CoulombIntraTerm, ExchangeTerm, ExpertModeData, HundTerm, Spin, TransferTerm,
 };
@@ -33,8 +33,21 @@ fn check_model(name: &str, data: &mut ExpertModeData, status: &str, expected: Ve
             z,
         ));
     });
-    // The runtime evaluates density products separately. Expand them here
-    // in C spin order to compare the compacted site and pair coefficients.
+    // Reinsert the diagonal transfers moved to the sorted diagonal table
+    // to compare the original model order before bounded row evaluation.
+    let diagonal = ClassicDiagonal::new(data);
+    for (index, t) in data.transfer_terms.iter().enumerate() {
+        if t.site1 == t.site2 {
+            let orbital = t.site1 as usize + 4 * t.spin1.as_code() as usize;
+            let &(i, j, weight) = diagonal
+                .terms()
+                .iter()
+                .find(|&&(i, j, _)| i == orbital && j == orbital)
+                .unwrap();
+            actual.insert(index, (vec![i, j], C::from(weight)));
+        }
+    }
+    // Expand the density products in C spin order.
     let mut exchange = actual.split_off(data.transfer_terms.len());
     for t in &data.coulomb_intra_terms {
         let i = t.site as usize;

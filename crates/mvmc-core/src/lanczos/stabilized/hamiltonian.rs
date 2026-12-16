@@ -197,3 +197,58 @@ impl ClassicHamiltonian {
         swap(&mut self.exchange, &mut data.exchange_terms);
     }
 }
+
+/// Terms that return to the same configuration in the classic bounded
+/// Krylov engine. The two spin orbitals index the occupation vector.
+/// A single number operator uses the same orbital twice (n² = n).
+pub struct ClassicDiagonal(Vec<(usize, usize, f64)>);
+
+impl ClassicDiagonal {
+    /// Use after installing the compacted, validated classic Hamiltonian.
+    pub fn new(data: &ExpertModeData) -> Self {
+        let n = data.modpara.nsite as usize;
+        let mut terms = Vec::new();
+        for t in &data.transfer_terms {
+            if t.site1 == t.site2 {
+                let i = t.site1 as usize + n * t.spin1.as_code() as usize;
+                terms.push((i, i, -t.value.re));
+            }
+        }
+        // bounded_krylov_engine.c term_compare_model puts two operators
+        // before four, then compares orbital sequences and coefficient bits.
+        terms.sort_unstable_by_key(|&(i, _, _)| i);
+        let start = terms.len();
+        for t in &data.coulomb_intra_terms {
+            let i = t.site as usize;
+            terms.push((i, i + n, t.value));
+        }
+        for t in &data.coulomb_inter_terms {
+            for s in [0, n] {
+                for u in [0, n] {
+                    terms.push((t.site1 as usize + s, t.site2 as usize + u, t.value));
+                }
+            }
+        }
+        for t in &data.hund_terms {
+            for s in [0, n] {
+                terms.push((t.site1 as usize + s, t.site2 as usize + s, -t.value));
+            }
+        }
+        terms[start..].sort_unstable_by_key(|&(i, j, w)| (i, j, w.to_bits()));
+        Self(terms)
+    }
+
+    /// Ordered (orbital, orbital, signed coefficient) triples for device evaluation.
+    pub fn terms(&self) -> &[(usize, usize, f64)] {
+        &self.0
+    }
+
+    /// C merge_neighbors compensates the coincident weights before applying
+    /// the amplitude. Reducing the potential separately loses small residuals.
+    pub fn evaluate(&self, num: &[i64]) -> Result<f64, String> {
+        sum(self
+            .0
+            .iter()
+            .filter_map(|&(i, j, w)| (num[i] != 0 && num[j] != 0).then_some(w)))
+    }
+}
