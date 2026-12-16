@@ -826,7 +826,11 @@ impl CanonicalLanczos {
                 Ok((powers, trace, output, coeff, series, model))
             })
             .map_err(|e| e.to_string())?;
-        let fit = StabilizedFit::from_blocks(self.d, &matrices)?;
+        let fit = if self.independent {
+            StabilizedFit::from_independent_blocks(&matrices)?
+        } else {
+            StabilizedFit::from_blocks(self.d, &matrices)?
+        };
         let mut values = [0.; FINAL_LEN];
         with_raw_exec(engine, "stabilized.final", |exec| {
             let module = super::load_module(exec, &source, KERNELS)?;
