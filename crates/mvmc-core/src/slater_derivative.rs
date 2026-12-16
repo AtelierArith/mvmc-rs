@@ -12,6 +12,13 @@ use crate::state::SlaterMatrixData;
 
 type ComplexTensor = TypedTensor<Complex64>;
 
+/// Both SlaterElmDiff_fcmp and SlaterElmDiff_fsz form the double-complex
+/// reciprocal once, then multiply each derivative by it. Keep the C runtime
+/// quotient order even for real input because centering amplifies roundoff.
+pub(crate) fn inverse_overlap(ip: Complex64) -> Complex64 {
+    crate::c_complex::divide(Complex64::ONE, ip)
+}
+
 pub(crate) struct SlaterDerivativeScratch {
     /// Real-mode QP/orbital accumulation (`[qp][orbital]`): the real main
     /// calculation has no imaginary parts, so it never touches `qp_orbital`.
@@ -71,7 +78,7 @@ impl SlaterDerivativeScratch {
         self.qp_orbital_real.resize(len, 0.0);
     }
 
-    /// Real-mode counterpart of [`Self::reduce_qp_weighted_julia_into`]. The weights have
+    /// Real-mode counterpart of [`Self::reduce_qp_weighted_complex_into`]. The weights have
     /// zero imaginary parts (checked by the caller) and the buffer is real, so each
     /// complex term `w * b` has the real part `w.re * b` exactly and a zero imaginary
     /// part; folding the QP terms in the same order gives the identical real parts.
@@ -89,7 +96,7 @@ impl SlaterDerivativeScratch {
             "Slater derivative output must have real/imag slots for every orbital"
         );
         assert_eq!(weights.len(), self.n_qp_full);
-        let inv_ip = crate::julia_complex::reciprocal(ip);
+        let inv_ip = inverse_overlap(ip);
         for orbidx in 0..self.n_slater {
             let mut acc = 0.0;
             for (qpidx, weight) in weights.iter().enumerate() {
@@ -172,7 +179,7 @@ impl SlaterDerivativeScratch {
         Ok(weighted)
     }
 
-    pub(crate) fn reduce_qp_weighted_julia_into(
+    pub(crate) fn reduce_qp_weighted_complex_into(
         &mut self,
         engine: Option<&mut SerialEngine>,
         weights: &[Complex64],
@@ -188,7 +195,7 @@ impl SlaterDerivativeScratch {
         );
         assert_eq!(weights.len(), self.n_qp_full);
         let weighted_data = self.weighted_qp(engine, weights)?;
-        let inv_ip = crate::julia_complex::reciprocal(ip);
+        let inv_ip = inverse_overlap(ip);
         for (orbidx, &value) in weighted_data.iter().enumerate() {
             let acc = value * inv_ip;
             sr_opt_o[2 * orbidx] = acc;
@@ -456,7 +463,7 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
 
     timer.stop_diag(933, diag);
     timer.start_diag(934, diag);
-    scratch.reduce_qp_weighted_julia_into(
+    scratch.reduce_qp_weighted_complex_into(
         engine,
         &weights.qp_full_weight[..n_qp_full],
         ip,
@@ -697,7 +704,7 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
     }
     // FSZ accumulates both component columns before multiplying by inv(ip).
     // Rotating the normalized column later changes signed zeros.
-    let inv_ip = crate::julia_complex::reciprocal(ip);
+    let inv_ip = inverse_overlap(ip);
     if let Some(engine) = engine {
         // Rotate the weighted column before normalization, as in C.
         let sums = scratch.weighted_qp(Some(engine), &weights.qp_full_weight[..n_qp_full])?;
@@ -724,6 +731,51 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn slater_derivative_uses_c_overlap_reciprocal() {
+        // One orbital scales the entire overlap. For c = 1 + 3*2^-28,
+        // the exact normalized derivative is one. On GNU/Linux 1/c
+        // rounds so that c*(1/c) rounds to one, whereas c/(c*c)
+        // loses the low bit of c*c and gives a derivative of 1-2^-53.
+        // Compiler-rt uses the latter expression for this real input.
+        let c = 1. + 3. * 2.0_f64.powi(-28);
+        let ip = Complex64::new(c, 0.);
+        let mut scratch = SlaterDerivativeScratch::new();
+        scratch.ensure_shape(1, 1);
+        scratch.zero_qp_orbital_real(1);
+        scratch.qp_orbital_real[0] = c;
+        scratch.zero_qp_orbital();
+        scratch.add_qp_orbital(0, 0, ip);
+        let mut real = [Complex64::ZERO; 2];
+        let mut complex = [Complex64::ZERO; 2];
+        scratch.reduce_qp_weighted_real_into(&[Complex64::ONE], ip, &mut real);
+        scratch
+            .reduce_qp_weighted_complex_into(
+                Some(&mut SerialEngine::new()),
+                &[Complex64::ONE],
+                ip,
+                &mut complex,
+            )
+            .unwrap();
+        let expected = if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            0.
+        } else {
+            -1.
+        };
+        for out in [real, complex] {
+            let centered = 2.0_f64.powi(53) * (out[0].re - 1.);
+            crate::numerical_comparison::assert_close(
+                centered,
+                expected,
+                f64::EPSILON,
+                0.,
+                "centered Slater derivative",
+            );
+        }
+    }
+
     #[test]
     fn fsz_slater_derivative_includes_translated_opttrans_plane() {
         // For one pair (0 up, 1 down), identity selects orbital a and
@@ -853,8 +905,6 @@ mod tests {
         }
     }
 
-    use super::*;
-
     #[test]
     fn scratch_weighted_reduction_preserves_tensor_layout() {
         let mut scratch = SlaterDerivativeScratch::new();
@@ -889,7 +939,7 @@ mod tests {
         let mut sr_opt_o = vec![Complex64::new(0.0, 0.0); 4];
 
         scratch
-            .reduce_qp_weighted_julia_into(
+            .reduce_qp_weighted_complex_into(
                 Some(&mut SerialEngine::new()),
                 &weights,
                 ip,

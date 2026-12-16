@@ -691,3 +691,81 @@ fn rbm_measurement_uses_selected_fields_and_rightmost_hop_first() {
         );
     }
 }
+
+#[test]
+fn rbm_transfer_cancels_diagonal_before_sr() {
+    // Unit pairing before and after moving the up spin, one QP with
+    // weight 49 or 49i, and a neutral RBM factor. The C transfer routines divide
+    // the equal overlaps directly. Multiplying by a rounded reciprocal instead
+    // yields 1 - 2^-53 and leaves one unit of spurious local energy.
+    let scale = 2.0_f64.powi(53);
+    let mut data = ExpertModeData::new();
+    data.modpara.nsite = 2;
+    data.modpara.nelec = 1;
+    data.modpara.nsp_gauss_leg = 1;
+    data.modpara.nmp_trans = 1;
+    data.modpara.nneuron_charge = 1;
+    data.charge_rbm_hidden_layer_terms
+        .push(mvmc_expert_parsers::ChargeRBMHiddenLayerTerm {
+            site: 0,
+            idx: 0,
+            value: Complex64::ZERO,
+            is_complex: false,
+        });
+    data.coulomb_intra_terms
+        .push(mvmc_expert_parsers::CoulombIntraTerm {
+            site: 0,
+            value: scale,
+        });
+    data.transfer_terms.push(mvmc_expert_parsers::TransferTerm {
+        site1: 1,
+        spin1: Spin::Up,
+        site2: 0,
+        spin2: Spin::Up,
+        value: Complex64::new(scale, 0.),
+    });
+    for complex in [false, true] {
+        let ip = if complex {
+            49. * Complex64::I
+        } else {
+            49. * Complex64::ONE
+        };
+        data.para_qp_trans = vec![ip];
+        crate::qp::init_qp_weight(&mut data);
+        let mut state = VmcOptimizationState::zeros(2, 1, 0, 1, 1, 1, complex, false);
+        let tables = &mut state.slater_matrix;
+        if complex {
+            tables.pf_m[0] = Complex64::ONE;
+            tables.inv_m.qp_matrix_slice_mut(0).copy_from_slice(&[
+                Complex64::ZERO,
+                -Complex64::ONE,
+                Complex64::ONE,
+                Complex64::ZERO,
+            ]);
+            tables.slater_elm.set(0, 1, 2, Complex64::ONE);
+        } else {
+            tables.pf_m_real[0] = 1.;
+            tables
+                .inv_m_real
+                .qp_matrix_slice_mut(0)
+                .copy_from_slice(&[0., -1., 1., 0.]);
+            tables.slater_elm_real.set(0, 1, 2, 1.);
+        }
+        let e = calculate_local_energy(
+            ip,
+            &data,
+            &mut state,
+            &[0, 0],
+            &[0, -1, 0, -1],
+            &[1, 0, 1, 0],
+            &[],
+        );
+        crate::numerical_comparison::assert_close(
+            e.norm(),
+            0.,
+            f64::EPSILON,
+            0.,
+            format!("transfer cancellation for {ip}"),
+        );
+    }
+}
