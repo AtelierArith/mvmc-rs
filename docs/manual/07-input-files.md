@@ -218,7 +218,7 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 |----------|-----------------------|---------|
 | `ModPara`, `LocSpin`, `Trans`, `CoulombIntra`, `CoulombInter`, `Hund`, `Exchange`, `Gutzwiller`, `Jastrow`, `Orbital`, `OrbitalAntiParallel`, `OrbitalParallel`, `OrbitalGeneral`, `OneBodyG`, `TwoBodyG`, `TransSym` (alias `QPTrans`) | accepted | accepted |
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | accepted | accepted |
-| `TwoBodyGEx` | accepted and ignored | accepted and used in PhysCal |
+| `TwoBodyGEx` | ignored after validation | measured with `NLanczosEstimatorMode=0` |
 | any other `In…` keyword | rejected ("unsupported namelist section") | rejected |
 | `SpinJastrow`, `InSpinJastrow` | CPU and fixed-number resident CUDA | CPU and fixed-number resident CUDA |
 | `NBodyG` | parsed without measurement | measured for normal and general orbitals |
@@ -227,6 +227,12 @@ initialization or output; a rejected input exits with `error: ...` and non-zero 
 | unknown keywords | rejected | rejected |
 
 Optimization and PhysCal share the namelist admission check. See `crates/mvmc-cli/tests/issue366_physcal_admission.rs` for PhysCal rejection tests.
+
+With `NLanczosEstimatorMode=1`, both optimization and PhysCal reject a nonempty
+`TwoBodyGEx` definition even when `NLanczosMode=0`. The check uses the number
+of rows, so an empty definition is allowed. To measure factored Green functions,
+set `NLanczosEstimatorMode=0` or omit that key. This follows C mVMC 1.5.0
+`readdef.c` lines 1456–1462 and applies on both CPU and CUDA (#1175).
 
 ### ModPara values (`validate_supported_modpara`, `validate_sr_controls`; both entry points)
 

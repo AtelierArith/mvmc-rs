@@ -118,8 +118,8 @@ fn rejects_duplicate_mode2_one_body_entries_without_factored_green() {
 
 #[test]
 fn unported_sections_cannot_silently_change_the_model() {
-    // C reads TwoBodyGEx but never uses it during optimization, so it is
-    // accepted there. SpinJastrow requires its declared coefficient block.
+    // C accepts TwoBodyGEx with the default estimator and ignores it in
+    // optimization. SpinJastrow requires its declared coefficient block.
     let mut data = ExpertModeData::new();
     // Normal orbitals need 2Sz = 0 (C readdef.c:691-696).
     data.modpara.two_sz = 0;
@@ -138,6 +138,45 @@ fn unported_sections_cannot_silently_change_the_model() {
 }
 
 #[test]
+fn estimator_one_excludes_nonempty_factored_green_even_when_lanczos_is_off() {
+    use mvmc_core::validation::{validate_para_opt, validate_phys_cal};
+    // C 1.5.0 readdef.c:1456 tests the row count, including during Opt.
+    // Retain the section name and ordinary OneBodyG rows for the zero-row control.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for model in ["physcal_181/duplicate-reader", "gc_953"] {
+        let mut data =
+            mvmc_expert_parsers::parse_expert_mode_files(root.join(model).join("namelist.def"))
+                .unwrap();
+        assert_eq!(data.modpara.lanczos_mode, 0);
+        assert!(!data.green_two_ex_terms.is_empty());
+        for mode in [0, 1] {
+            data.modpara.vmc_calc_mode = mode;
+            let validate = if mode == 0 {
+                validate_para_opt
+            } else {
+                validate_phys_cal
+            };
+            data.modpara.lanczos_estimator_mode = 0;
+            validate(&data).unwrap();
+            data.modpara.lanczos_estimator_mode = 1;
+            let error = validate(&data).unwrap_err();
+            assert!(
+                error.contains("TwoBodyGEx") && error.contains("NLanczosEstimatorMode=1"),
+                "{error}"
+            );
+            let mut empty = data.clone();
+            empty.green_two_ex_terms.clear();
+            empty.canonicalize_green_two_ex();
+            validate(&empty).unwrap();
+        }
+        if !data.modpara.grand_canonical {
+            data.modpara.lanczos_mode = 1;
+            assert!(validate_phys_cal(&data).unwrap_err().contains("TwoBodyGEx"));
+        }
+    }
+}
+
+#[test]
 fn physcal_applies_the_same_namelist_admission_as_optimization() {
     // C readdef.c rejects incomplete BF/BFRange pairs and unknown keywords regardless of NVMCCalMode.
     for kind in ["BF", "BFRange", "SpinJastrow", "BogusSection", "InBogus"] {
@@ -151,7 +190,7 @@ fn physcal_applies_the_same_namelist_admission_as_optimization() {
         assert!(physcal.contains(kind), "{kind}: {physcal}");
         assert_eq!(physcal, optimization, "{kind}: modes must agree");
     }
-    // TwoBodyGEx is consumed only by PhysCal and stays admitted there.
+    // The default estimator also admits TwoBodyGEx during PhysCal.
     let mut data = ExpertModeData::new();
     // Normal orbitals need 2Sz = 0 (C readdef.c:691-696).
     data.modpara.two_sz = 0;

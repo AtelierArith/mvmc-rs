@@ -195,7 +195,7 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 |----------|-----------------------|---------|
 | `ModPara`, `LocSpin`, `Trans`, `CoulombIntra`, `CoulombInter`, `Hund`, `Exchange`, `Gutzwiller`, `Jastrow`, `Orbital`, `OrbitalAntiParallel`, `OrbitalParallel`, `OrbitalGeneral`, `OneBodyG`, `TwoBodyG`, `TransSym` (alias `QPTrans`) | 受理 | 受理 |
 | `PairHop`, `InterAll`, `DH2` (`DoublonHolon2Site`), `DH4` (`DoublonHolon4Site`), `OptTrans`, `InOptTrans`, all `{Charge,Spin,General}RBM_*`, `In{Gutzwiller,Jastrow,Orbital,OrbitalAntiParallel,OrbitalParallel,OrbitalGeneral,DH2,DH4}` (and aliases `InDoublonHolon*`), `In{Charge,Spin,General}RBM_*` | 受理 | 受理 |
-| `TwoBodyGEx` | 受理され無視される | 受理し、PhysCal で使用 |
+| `TwoBodyGEx` | 検証後は使用しない | `NLanczosEstimatorMode=0` のときに測定 |
 | その他の `In…` キーワード | 拒否("unsupported namelist section") | 拒否 |
 | `SpinJastrow`, `InSpinJastrow` | CPU と粒子数固定の常駐 CUDA で受理 | CPU と粒子数固定の常駐 CUDA で受理 |
 | `NBodyG` | 受理、測定なし | 通常・一般軌道で測定 |
@@ -204,6 +204,11 @@ Rust: `crates/mvmc-core/src/run.rs:1684` に記された "init → initial.def �
 | 未知のキーワード | 拒否 | 拒否 |
 
 最適化と PhysCal は共通のネームリスト検証を使います。PhysCal の拒否テストは `crates/mvmc-cli/tests/issue366_physcal_admission.rs` を参照してください。
+
+`NLanczosEstimatorMode=1` の場合、最適化と PhysCal はどちらも、`NLanczosMode=0` でも
+`TwoBodyGEx` のデータが 1 行以上ある入力を拒否します。データが 0 行の定義は受理します。
+因数分解したグリーン関数を測定するには、`NLanczosEstimatorMode=0` を指定するか、このキーを省略してください。
+CPU 版と CUDA 版はともに C mVMC 1.5.0 の `readdef.c` 1456–1462 行目の判定に従います（#1175）。
 
 ### ModPara の値(`validate_supported_modpara`, `validate_sr_controls`。両方のエントリポイント)
 
