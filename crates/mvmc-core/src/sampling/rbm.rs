@@ -728,162 +728,125 @@ pub fn log_rbm_val(ele_num: &[i64], cfg: &RbmConfig<'_>) -> Complex64 {
     z
 }
 
-/// Write RBM derivatives into a view starting after the projection block.
-/// Physical slots are assigned; hidden/coupling contributions accumulate,
-/// including shared indices. Short views remain untouched as in Julia.
+/// One C `RBMDiff` contribution in counter order. Hidden biases precede
+/// site couplings, with all up-spin sites before down-spin for General.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Feature {
+    Bias,
+    Charge(usize),
+    Spin(usize),
+    General(usize),
+}
+
+/// Canonicalize the sparse input once per measurement pass. The same
+/// coefficient can receive many contributions, so their order matters.
+pub(crate) struct RbmDiffPlan {
+    // (hidden counter relative to physical width, visible feature, coefficient)
+    terms: Vec<(usize, Feature, usize)>,
+    n_site: usize,
+    physical: usize,
+    total: usize,
+    neurons: usize,
+}
+
+impl RbmDiffPlan {
+    pub(crate) fn new(cfg: &RbmConfig<'_>) -> Self {
+        let widths = cfg.section_widths;
+        let physical = widths[..3].iter().sum();
+        let charge = cfg.n_charge_neuron();
+        let spin = cfg.n_spin_neuron();
+        let neurons = charge + spin + cfg.n_general_neuron();
+        let n_site = cfg.n_site;
+        let mut terms = Vec::new();
+        let mut push = |section: usize, base: usize, h: i64, feature: Feature, idx: i64| {
+            if h >= 0 && (idx as usize) < widths[section] {
+                let start: usize = widths[..section].iter().sum();
+                terms.push((base + h as usize, feature, start + idx as usize));
+            }
+        };
+        for t in cfg.charge_hidden {
+            push(3, 0, t.site, Feature::Bias, t.idx);
+        }
+        for t in cfg.spin_hidden {
+            push(4, charge, t.site, Feature::Bias, t.idx);
+        }
+        for t in cfg.general_hidden {
+            push(5, charge + spin, t.site, Feature::Bias, t.idx);
+        }
+        for t in cfg.charge_phys_hidden {
+            if (t.site1 as usize) < n_site {
+                push(6, 0, t.site2, Feature::Charge(t.site1 as usize), t.idx);
+            }
+        }
+        for t in cfg.spin_phys_hidden {
+            if (t.site1 as usize) < n_site {
+                push(7, charge, t.site2, Feature::Spin(t.site1 as usize), t.idx);
+            }
+        }
+        for t in cfg.general_phys_hidden {
+            if (t.site1 as usize) < n_site && (0..=1).contains(&t.spin) {
+                let rs = t.site1 as usize + t.spin as usize * n_site;
+                push(8, charge + spin, t.site2, Feature::General(rs), t.idx);
+            }
+        }
+        terms.sort_unstable_by_key(|&(h, feature, _)| (h, feature));
+        Self {
+            terms,
+            n_site,
+            physical,
+            total: widths.iter().sum(),
+            neurons,
+        }
+    }
+
+    pub(crate) fn write(&self, out: &mut [Complex64], cnt: &[Complex64], ele_num: &[i64]) {
+        if self.total == 0 || out.len() < 2 * self.total {
+            return;
+        }
+        out[..2 * self.total].fill(Complex64::ZERO);
+        for (index, &value) in cnt.iter().take(self.physical).enumerate() {
+            out[2 * index] = value;
+            out[2 * index + 1] = Complex64::I * value;
+        }
+
+        // Only ctanh calls are independent. C consumes one value per
+        // neuron, then accumulates tied slots serially in site order.
+        let available = self.neurons.min(cnt.len().saturating_sub(self.physical));
+        let tanh = |h: usize| rbm_math::tanh(cnt[self.physical + h]);
+        let pooled = crate::threading::collect_terms(available, 20, || (), |_, h| tanh(h));
+        let mut previous = None;
+        let mut value = Complex64::ZERO;
+        for &(h, feature, parameter) in &self.terms {
+            if h >= available {
+                break;
+            }
+            if previous != Some(h) {
+                value = pooled.as_ref().map_or_else(|| tanh(h), |values| values[h]);
+                previous = Some(h);
+            }
+            let xi = match feature {
+                Feature::Bias => 1,
+                Feature::Charge(r) => ele_num[r] + ele_num[r + self.n_site] - 1,
+                Feature::Spin(r) => ele_num[r] - ele_num[r + self.n_site],
+                Feature::General(rs) => 2 * ele_num[rs] - 1,
+            };
+            let delta = xi as f64 * value;
+            out[2 * parameter] += delta;
+            out[2 * parameter + 1] += Complex64::I * delta;
+        }
+    }
+}
+
+/// Write C 1.5.0 RBM derivatives after the projection block.
+/// Short output views remain untouched.
 pub fn set_rbm_diff(
     out: &mut [Complex64],
     cnt: &[Complex64],
     ele_num: &[i64],
     cfg: &RbmConfig<'_>,
 ) {
-    let widths = cfg.section_widths;
-    let total = widths.iter().sum::<usize>();
-    if total == 0 || out.len() < 2 * total {
-        return;
-    }
-    let physical = widths[..3].iter().sum::<usize>();
-    let hidden = widths[3..6].iter().sum::<usize>();
-    let neurons = [
-        cfg.n_charge_neuron(),
-        cfg.n_spin_neuron(),
-        cfg.n_general_neuron(),
-    ];
-    let cnt_offsets = [
-        physical,
-        physical + neurons[0],
-        physical + neurons[0] + neurons[1],
-    ];
-    let imaginary = Complex64::new(0.0, 1.0);
-    // C `rbm.c` evaluates the per-neuron `tanh` under `omp parallel for`. The pooled
-    // path computes every hidden counter's `tanh` concurrently; the accumulation into
-    // `out` below stays serial in term order (shared indices add in input order), so
-    // the result is identical to the serial path, which evaluates `tanh` per term.
-    let hidden_counters = neurons.iter().sum::<usize>();
-    let pooled_tanh = crate::threading::collect_terms(
-        hidden_counters,
-        20,
-        || (),
-        |_, k| cnt.get(physical + k).map(|&value| rbm_math::tanh(value)),
-    );
-    let tanh_of = |counter: usize, value: Complex64| -> Complex64 {
-        match &pooled_tanh {
-            Some(values) => values[counter - physical].unwrap_or_else(|| rbm_math::tanh(value)),
-            None => rbm_math::tanh(value),
-        }
-    };
-    for (index, &value) in cnt.iter().take(physical).enumerate() {
-        out[2 * index] = value;
-        out[2 * index + 1] = imaginary * value;
-    }
-    for term in cfg.charge_hidden {
-        let (hi, index) = (term.site, term.idx);
-        if hi < 0 || index < 0 || hi as usize >= neurons[0] || index as usize >= widths[3] {
-            continue;
-        }
-        let counter = cnt_offsets[0] + hi as usize;
-        let Some(&value) = cnt.get(counter) else {
-            continue;
-        };
-        let value = tanh_of(counter, value);
-        let parameter = physical + index as usize;
-        out[2 * parameter] += value;
-        out[2 * parameter + 1] += imaginary * value;
-    }
-    for term in cfg.spin_hidden {
-        let (hi, index) = (term.site, term.idx);
-        if hi < 0 || index < 0 || hi as usize >= neurons[1] || index as usize >= widths[4] {
-            continue;
-        }
-        let counter = cnt_offsets[1] + hi as usize;
-        let Some(&value) = cnt.get(counter) else {
-            continue;
-        };
-        let value = tanh_of(counter, value);
-        let parameter = physical + widths[3] + index as usize;
-        out[2 * parameter] += value;
-        out[2 * parameter + 1] += imaginary * value;
-    }
-    for term in cfg.general_hidden {
-        let (hi, index) = (term.site, term.idx);
-        if hi < 0 || index < 0 || hi as usize >= neurons[2] || index as usize >= widths[5] {
-            continue;
-        }
-        let counter = cnt_offsets[2] + hi as usize;
-        let Some(&value) = cnt.get(counter) else {
-            continue;
-        };
-        let value = tanh_of(counter, value);
-        let parameter = physical + widths[3] + widths[4] + index as usize;
-        out[2 * parameter] += value;
-        out[2 * parameter + 1] += imaginary * value;
-    }
-    for term in cfg.charge_phys_hidden {
-        let (ri, hi, index) = (term.site1, term.site2, term.idx);
-        if ri < 0
-            || ri as usize >= cfg.n_site
-            || hi < 0
-            || index < 0
-            || hi as usize >= neurons[0]
-            || index as usize >= widths[6]
-        {
-            continue;
-        }
-        let counter = cnt_offsets[0] + hi as usize;
-        let Some(&value) = cnt.get(counter) else {
-            continue;
-        };
-        let xi = (ele_num[ri as usize] + ele_num[ri as usize + cfg.n_site] - 1) as f64;
-        let value = xi * tanh_of(counter, value);
-        let parameter = physical + hidden + index as usize;
-        out[2 * parameter] += value;
-        out[2 * parameter + 1] += imaginary * value;
-    }
-    for term in cfg.spin_phys_hidden {
-        let (ri, hi, index) = (term.site1, term.site2, term.idx);
-        if ri < 0
-            || ri as usize >= cfg.n_site
-            || hi < 0
-            || index < 0
-            || hi as usize >= neurons[1]
-            || index as usize >= widths[7]
-        {
-            continue;
-        }
-        let counter = cnt_offsets[1] + hi as usize;
-        let Some(&value) = cnt.get(counter) else {
-            continue;
-        };
-        let xi = (ele_num[ri as usize] - ele_num[ri as usize + cfg.n_site]) as f64;
-        let value = xi * tanh_of(counter, value);
-        let parameter = physical + hidden + widths[6] + index as usize;
-        out[2 * parameter] += value;
-        out[2 * parameter + 1] += imaginary * value;
-    }
-    for term in cfg.general_phys_hidden {
-        let (ri, hi, index) = (term.site1, term.site2, term.idx);
-        if ri < 0
-            || ri as usize >= cfg.n_site
-            || hi < 0
-            || index < 0
-            || hi as usize >= neurons[2]
-            || index as usize >= widths[8]
-            || !(0..=1).contains(&term.spin)
-        {
-            continue;
-        }
-        let counter = cnt_offsets[2] + hi as usize;
-        let Some(&value) = cnt.get(counter) else {
-            continue;
-        };
-        let xi = (2 * ele_num[ri as usize + term.spin as usize * cfg.n_site] - 1) as f64;
-        let value = xi * tanh_of(counter, value);
-        let parameter = physical + hidden + widths[6] + widths[7] + index as usize;
-        out[2 * parameter] += value;
-        out[2 * parameter + 1] += imaginary * value;
-    }
+    RbmDiffPlan::new(cfg).write(out, cnt, ele_num);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
