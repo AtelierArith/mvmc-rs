@@ -1547,9 +1547,8 @@ pub(crate) fn refresh_transfer_cache(data: &ExpertModeData, state: &mut VmcOptim
     if state.transfer_cache.signature == signature {
         return;
     }
-    // The Julia real Transfer shortcut sums the section separately and is
-    // disabled for RBM. The generic RBM/C complex path adds each contribution
-    // directly to the diagonal energy; grouping that sum changes SR's HO.
+    // RBM requires the generic Green kernel. Both paths accumulate terms
+    // directly into the diagonal energy in serial C order.
     let all_real = !data.has_rbm_terms()
         && !state.all_complex
         && data.transfer_terms.iter().all(|term| term.value.im == 0.0);
@@ -1725,10 +1724,11 @@ pub(crate) fn calh1_direct_projection_ratio_moved(
 /// Serial real CalHamiltonian1 transfer section (Julia's CalH1 fast path, diagnostics
 /// 925/926/929/935/936): the per-term `green_func1` real kernel without its scratch
 /// copies, with the direct projection ratio and the fused `PfM2 + IP` kernel. Returns the
-/// transfer energy `-sum value * G1`, accumulated in term order exactly as the generic
-/// loop does. Requires `calh1_fast_path_available`.
+/// updated real energy with transfers folded into the diagonal in serial C
+/// order. Requires `calh1_fast_path_available`.
 #[allow(clippy::too_many_arguments)]
 fn calh1_real_fast<const TIMED: bool>(
+    mut energy: f64,
     ip: f64,
     data: &ExpertModeData,
     state: &VmcOptimizationState,
@@ -1755,7 +1755,6 @@ fn calh1_real_fast<const TIMED: bool>(
     let sm = &state.slater_matrix;
     timer.stop_diag(925, diag);
     timer.start_diag(926, diag);
-    let mut transfer_energy = 0.0;
     for term in &state.transfer_cache.terms {
         let _entry = observed.enter_item();
         let (ri, rj) = (term.site1, term.site2);
@@ -1800,10 +1799,10 @@ fn calh1_real_fast<const TIMED: bool>(
             timer.stop_diag(936, diag);
             proj_ratio * new_ip / ip
         };
-        transfer_energy -= term.value.re * g1;
+        energy -= term.value.re * g1;
     }
     timer.stop_diag(926, diag);
-    transfer_energy
+    energy
 }
 
 /// The serial CalH1 fast path applies to the real main calculation without RBM, with the
@@ -3609,7 +3608,6 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
     if !data.transfer_terms.is_empty() && ip.norm() > 0.0 {
         refresh_transfer_cache(data, state);
         let real_transfer = state.transfer_cache.all_real;
-        let mut transfer_energy = 0.0;
         // Keep the Julia-style reusable workspace in the optimization state.
         // Taking it out temporarily avoids aliasing the mutable state passed
         // to the Green kernel while preserving its capacities for the next
@@ -3690,10 +3688,10 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
         };
         if fast_transfer && !parallel_transfer {
             let combined = calh1_real_fast(
-                ip.re, data, state, ele_cfg, ele_idx, ele_num, &observed, timer,
+                e.re, ip.re, data, state, ele_cfg, ele_idx, ele_num, &observed, timer,
             );
             timer.start_diag(929, timer.diagnostics.calham1);
-            transfer_energy = combined;
+            e.re = combined;
             timer.stop_diag(929, timer.diagnostics.calham1);
         }
         let generic_terms = if fast_transfer && !parallel_transfer {
@@ -3733,15 +3731,10 @@ pub fn calculate_local_energy_timed<const TIMED: bool>(
             };
             timer.stop_diag(920, diag);
             if real_transfer {
-                transfer_energy -= term.value.re * g1.re;
+                e.re -= term.value.re * g1.re;
             } else {
                 e += -term.value * g1;
             }
-        }
-        // Julia's real Transfer path sums this section before adding it to
-        // the diagonal energy. Combining the two sums changes SR gradients.
-        if real_transfer {
-            e += Complex64::new(transfer_energy, 0.0);
         }
         green_scratch.skip_unused_proj = false;
         state.transfer_scratch = green_scratch;
