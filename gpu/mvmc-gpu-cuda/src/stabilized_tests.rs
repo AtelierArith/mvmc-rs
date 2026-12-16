@@ -889,6 +889,9 @@ fn stabilized_rejects_invalid_output_ranges() {
         let bins = crate::stabilized::Bins::new(&data).unwrap();
         assert_eq!(bins.indices().next(), None);
         assert!(bins.single().unwrap_err().contains("no stabilized bins"));
+        assert!(bins.execution_seed(Some(1)).is_err());
+        assert!(bins.block_layout(7, 0).is_err());
+        assert_eq!(bins.block_layout(7, 1).unwrap(), (0, 0));
     }
     data.modpara.n_data_qty_smp = 1;
     data.modpara.n_data_idx_start = i64::MAX;

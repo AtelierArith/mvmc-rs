@@ -182,12 +182,12 @@ impl GcLanczos {
         let orbitals = 2 * sites;
         let streamed = sites > limit.min(TABLE_SITES);
         let samples = usize::try_from(p.nvmc_sample).map_err(|_| "invalid GC sample count")?;
-        let (total, blocks) = StabilizedFit::block_layout(samples, chains, false)?;
+        let bins = crate::stabilized::Bins::new(&data)?;
+        let (total, blocks) = bins.block_layout(samples, chains)?;
         if total > i32::MAX as usize {
             return Err("GC NVMCSample × chains exceeds the CUDA index range".into());
         }
         let (warm, interval) = crate::stabilized::proposal_schedule(p)?;
-        let bins = crate::stabilized::Bins::new(&data)?;
         let general = data.i_flg_orbital_general != 0;
         let plane_width = 2 * (orbitals * orbitals + 1);
         let planes = p
@@ -356,10 +356,7 @@ impl GcLanczos {
         index: Option<i64>,
         mut trace: Option<&mut Diagnostics>,
     ) -> Result<GcLanczosReport, String> {
-        let seed = match index {
-            Some(index) => self.bins.seed(index),
-            None => self.bins.single()?,
-        };
+        let seed = self.bins.execution_seed(index)?;
         let mut matrices = vec![C::ZERO; self.blocks * 12];
         // One block cooperates on each requested endpoint in streamed mode.
         let states = if self.streamed {
