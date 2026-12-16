@@ -359,8 +359,19 @@ cargo run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked --bin mvmc-cuda 
   resident-opt "$input/namelist_opt.def" gc-opt --walkers 8 --steps 3
 ```
 
-The initial parameters default to the neighboring `initial.def`. Supply a
-parameter record after the output directory to override it. By default,
+With no explicit restart, Opt reads a neighboring `initial.def` if present
+and otherwise uses the SFMT initialization. Supply a parameter record
+after the output directory to override the default. A missing explicit
+record or a malformed record fails. PhysCal still requires its fixed
+parameters. Both commands apply InGutzwiller, InJastrow, InSpinJastrow,
+InDH2, InDH4 and matching InOrbital, InOrbitalAntiParallel or
+InOrbitalGeneral overrides after loading the record. Override paths are
+relative to the namelist. The [C controls](../../tests/fixtures/gc_1201/README.md)
+include a zero-amplitude start, two optimizations without a restart and
+a restart with explicit overrides. The Rust `run_gc_opt` API accepts the
+namelist path and an `InitialDef` selection.
+
+By default,
 one XORWOW walker supplies each requested sample. Fewer walkers must
 divide NVMCSample evenly. The interval in proposals must be a positive
 multiple of Nsite and warmup must be divisible by the interval.

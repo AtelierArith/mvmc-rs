@@ -346,7 +346,14 @@ pub fn run_gc_sr_step(
     if data.modpara.nsr_opt_itr_step != 1 {
         return Err("run_gc_sr_step requires NSROptItrStep=1".into());
     }
-    optimize(backend, data, initial, sampling, None)
+    optimize(
+        backend,
+        data,
+        namelist,
+        mvmc_core::InitialDef::Path(initial.to_owned()),
+        sampling,
+        None,
+    )
 }
 
 /// Run direct SR on resident GC chains, writing C-format history and the
@@ -354,24 +361,26 @@ pub fn run_gc_sr_step(
 pub fn run_gc_opt(
     device: usize,
     data: ExpertModeData,
-    initial: &Path,
+    namelist: &Path,
+    initial: mvmc_core::InitialDef,
     sampling: GcSampling,
     output: &Path,
 ) -> std::result::Result<GcSrStep, String> {
     opt::with_runtime(device, |backend| {
-        optimize(backend, data, initial, sampling, Some(output))
+        optimize(backend, data, namelist, initial, sampling, Some(output))
     })
 }
 
 fn optimize(
     backend: &mut CudaEngine,
     mut data: ExpertModeData,
-    initial: &Path,
+    namelist: &Path,
+    initial: mvmc_core::InitialDef,
     sampling: GcSampling,
     output: Option<&Path>,
 ) -> std::result::Result<GcSrStep, String> {
     let plan = sr_plan(&data, sampling)?;
-    let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
+    let (mut state, mut rng) = plan.initialize(&mut data, namelist, initial)?;
     let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
     let (mut sr, mut chain) = with_kernel_exec(backend, "gc.sr.init", |exec| {
         // The chain preflights both walker storage and dense SR before allocation.
@@ -545,7 +554,11 @@ mod tests {
         data.modpara.reweight = 1;
         let plan = sr_plan(&data, GcSampling::CReplay).unwrap();
         let (state, mut rng) = plan
-            .initialize(&mut data, &root.join("initial.def"))
+            .initialize(
+                &mut data,
+                &root.join("namelist_opt.def"),
+                mvmc_core::InitialDef::Auto,
+            )
             .unwrap();
         let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
         let mut sr = with_kernel_exec(&mut backend, "gc.reweight.sr", |exec| {

@@ -145,11 +145,6 @@ fn run_gc(cmd: Command) -> Result<(), String> {
     use mvmc_gpu_cuda::grand_canonical::{run_gc_opt, GcSampling};
     let (mut data, path) = cmd.input.into_parts();
     let c = cmd.config;
-    let initial = match c.initial_def {
-        InitialDef::Path(path) => path,
-        InitialDef::Auto => path.with_file_name("initial.def"),
-        InitialDef::None => return Err("GC requires initial parameters".into()),
-    };
     let m = &mut data.modpara;
     let ns = usize::try_from(m.nsite).map_err(|_| "invalid Nsite")?;
     let interval = c.interval.unwrap();
@@ -175,7 +170,7 @@ fn run_gc(cmd: Command) -> Result<(), String> {
     } else {
         (GcSampling::Xorwow { walkers }, "cuRAND XORWOW")
     };
-    let result = run_gc_opt(c.device, data, &initial, sampling, &cmd.output)?;
+    let result = run_gc_opt(c.device, data, &path, c.initial_def, sampling, &cmd.output)?;
     std::fs::write(cmd.output.join("sampling.txt"),format!("walkers {walkers}\nsteps {}\nwarmup {warmup}\ninterval {interval}\nseed {seed}\nrng {rng}\ndevice {}\nsolver direct\n",c.nsteps,c.device)).map_err(|e|e.to_string())?;
     println!(
         "Completed GC Opt with {walkers} walkers and {} steps, energy={:.17e}",
