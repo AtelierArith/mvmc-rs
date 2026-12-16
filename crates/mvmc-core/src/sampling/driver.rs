@@ -531,6 +531,9 @@ pub fn vmc_make_sample_real_engine<
                         repair.save_log_weight(sample, log_weight);
                     }
                 }
+                if use_rbm {
+                    state.electron_config.save_rbm(sample, &rbm_cnt_old);
+                }
                 if data.modpara.reweight == 1 {
                     state.electron_config.save_reweight(
                         data,
@@ -1052,10 +1055,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     .is_err(),
                 ) {
                     log_ip_old = sampling_log_ip_complex(&state.slater_matrix.pf_m, data, reducer);
-                    if use_rbm {
-                        rbm_cnt_old = crate::sampling::rbm::make_rbm_cnt(&tmp_ele_num, &rbm_cfg);
-                        rbm_cnt_new.resize(rbm_cnt_old.len(), Complex64::new(0.0, 0.0));
-                    }
+                    // C vmcmake.c keeps the accepted RBM fields across Pfaffian refreshes.
                 }
                 n_accept_window = 0;
                 timer.stop(34);
@@ -1082,6 +1082,9 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
                     .electron_config
                     .ele_proj_cnt_slice_mut(sample)
                     .copy_from_slice(&tmp_ele_proj_cnt);
+                if use_rbm {
+                    state.electron_config.save_rbm(sample, &rbm_cnt_old);
+                }
                 if data.modpara.reweight == 1 {
                     state.electron_config.save_reweight(
                         data,

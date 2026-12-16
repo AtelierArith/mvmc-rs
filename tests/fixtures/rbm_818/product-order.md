@@ -94,3 +94,5 @@ Record the first nonzero difference per group and the maximum over the
 phase for diagnosis only.
 
 [Follow-up #1122](https://github.com/AtelierArith/mvmc-rs/issues/1122) tracks the remaining saved-field differences during measurement.
+
+The [saved-field replay](measurement-fields.md) isolates both periodic refreshes and observation updates.

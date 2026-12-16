@@ -321,9 +321,18 @@ pub fn update_rbm_cnt_hopping(
     cfg: &RbmConfig<'_>,
 ) {
     let n = rbm_cnt_new.len().min(rbm_cnt_old.len());
-    if !std::ptr::eq(rbm_cnt_new.as_ptr(), rbm_cnt_old.as_ptr()) {
-        rbm_cnt_new[..n].copy_from_slice(&rbm_cnt_old[..n]);
-    }
+    rbm_cnt_new[..n].copy_from_slice(&rbm_cnt_old[..n]);
+    apply_hop(rbm_cnt_new, ri, rj, spin, cfg);
+}
+
+/// C UpdateRBMCnt with identical source and destination buffers.
+pub(crate) fn apply_hop(
+    rbm_cnt_new: &mut [Complex64],
+    ri: i64,
+    rj: i64,
+    spin: u8,
+    cfg: &RbmConfig<'_>,
+) {
     if ri == rj {
         return;
     }
