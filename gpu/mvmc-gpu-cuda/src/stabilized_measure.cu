@@ -174,7 +174,7 @@ extern "C" __global__ void final_stabilized(
     int d, int count, unsigned long long warm, unsigned long long interval, int width, double* series, int ns, int ne, int spin,
     int stride, const double* rank,
     unsigned long long seed, const KrylovValue* table, unsigned long long* trace,
-    double* result, const rcx* coeff, int independent) {
+    double* result, const rcx* coeff, int independent, const double* rows) {
   const StabilizedSector sector{ns, ne, spin != 0};
   const int keys = spin ? stride : stride * stride;
   const CanonicalIndex index{ns, stride, rank, spin != 0};
@@ -191,6 +191,14 @@ extern "C" __global__ void final_stabilized(
     const KrylovValue* x = table + 4*key;
     KrylovValue p = canonical_combine(x, coeff, scales, d);
     KrylovValue h = canonical_combine(x + (independent ? 2 : 1), coeff, scales, d);
+    if (independent && rc_zero(h.phase) && isfinite(h.log_error)) {
+      ExactRow<int> check;
+      for (int j = int(rows[key]); j < int(rows[key+1]); ++j) {
+        const double* entry = rows + keys + 1 + 3*j;
+        check.add(int(entry[0]), rc(entry[1], entry[2]));
+      }
+      if (check.zero()) h.log_error = log(0.);
+    }
     density[key] = canonical_density(p,h,independent);
     local[key] = rc_zero(p.phase) ? rc(0, 0)
         : rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));

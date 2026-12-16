@@ -876,6 +876,7 @@ impl CanonicalLanczos {
                             Arg::P(exec.ptr(&output)?),
                             Arg::P(exec.ptr(&coeff)?),
                             Arg::I(self.independent.into()),
+                            Arg::P(exec.ptr(&model)? + 8 * self.rows_offset as u64),
                         ],
                     )?;
                 }

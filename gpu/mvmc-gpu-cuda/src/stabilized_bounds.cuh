@@ -88,3 +88,28 @@ __device__ double canonical_density(KrylovValue p, KrylovValue h, bool independe
   if (rc_zero(h.phase) && isfinite(h.log_error)) return nan("");
   return 2*p.log_abs;
 }
+
+// Julia-mVMC #140. Only certify an identically vanishing physical row
+// when every applicable string has the same endpoint and every component
+// addition is exact. A small or rounded residual is insufficient.
+template<class Key> struct ExactRow {
+  Key dest = {};
+  rcx total = {};
+  bool seen = false, exact = true;
+
+  __device__ void component(double& a, double b) {
+    const double s = a + b;
+    const double y = s - a;
+    const double residual = (a - (s-y)) + (b-y);
+    exact &= isfinite(s) && residual == 0.;
+    a = s;
+  }
+  __device__ void add(const Key& key, rcx weight) {
+    if (!seen) dest = key;
+    seen = true;
+    exact &= dest == key;
+    component(total.re, weight.re);
+    component(total.im, weight.im);
+  }
+  __device__ bool zero() const { return seen && exact && rc_zero(total); }
+};

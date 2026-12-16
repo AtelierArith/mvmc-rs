@@ -8,8 +8,21 @@ fn stabilized_independent_cancellation_matches_c() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let mut unexpected = Vec::new();
-    for name in ["scaled", "mixed", "clean", "hollow", "resolved", "same"] {
-        let dir = fixtures.join("krylov_1165").join(name);
+    for name in [
+        "near_scaled",
+        "near_mixed",
+        "clean",
+        "hollow",
+        "resolved",
+        "same",
+    ] {
+        let dir = fixtures
+            .join(if name.starts_with("near_") {
+                "krylov_1167"
+            } else {
+                "krylov_1165"
+            })
+            .join(name);
         let restart = fixtures.join("lanczos2_809/real/zqp_opt.dat");
         let data = mvmc_core::ExpertInput::parse_namelist(dir.join("namelist.def"))
             .unwrap()
@@ -20,7 +33,7 @@ fn stabilized_independent_cancellation_matches_c() {
             let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
             let mut diag = Diagnostics::default();
             let outcome = model.execute(&mut engine, None, Some(&mut diag));
-            if matches!(name, "scaled" | "mixed") {
+            if name.starts_with("near_") {
                 let Some(err) = outcome.err() else {
                     unexpected.push((name, limit));
                     continue;
@@ -92,6 +105,53 @@ fn stabilized_independent_merged_basis_matches_c() {
                     &diag.trace
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA for exact physical cancellations"]
+fn stabilized_independent_exact_zero_uses_equivalent_control() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for name in ["compact", "balanced", "scaled", "mixed"] {
+        let dir = fixtures.join("krylov_1167").join(name);
+        let small = matches!(name, "compact" | "balanced");
+        let (control, restart) = if small {
+            (
+                fixtures.join("krylov_1167/compact"),
+                dir.join("initial.def"),
+            )
+        } else {
+            (
+                fixtures.join("krylov_1165/clean"),
+                fixtures.join("lanczos2_809/real/zqp_opt.dat"),
+            )
+        };
+        let data = mvmc_core::ExpertInput::parse_namelist(dir.join("namelist.def"))
+            .unwrap()
+            .prepare_phys_cal(Some(&restart), None, &mvmc_core::SingleProcessReducer)
+            .unwrap()
+            .data;
+        let expected =
+            report_fields(&fs::read_to_string(control.join("zvo_pl_out_001.dat")).unwrap());
+        let count = fs::read_to_string(dir.join("terms.txt"))
+            .unwrap()
+            .trim()
+            .parse::<i64>()
+            .unwrap();
+        let mut compact = None;
+        for limit in [64, 0] {
+            let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+            let mut diag = Diagnostics::default();
+            let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            let actual = report_fields(&report.format_report());
+            check_numeric(name, &actual[..11], &expected[..11]);
+            assert_eq!(report.streamed_row_terms, Some(count));
+            assert_eq!(
+                compact.get_or_insert_with(|| diag.trace.clone()),
+                &diag.trace
+            );
         }
     }
 }

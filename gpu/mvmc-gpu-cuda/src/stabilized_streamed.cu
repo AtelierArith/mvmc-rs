@@ -212,8 +212,9 @@ struct StreamedModel {
   // Apply H at coefficient measurements and every independent final
   // evaluation, including proposals rejected before the next measurement.
   // Count contributing strings before combining duplicate destinations.
-  __device__ int image(const CanonicalBits& root, StreamedColumn& column) const {
+  __device__ int image(const CanonicalBits& root, StreamedColumn& column, bool final) const {
     IndependentImage sums[2];
+    ExactRow<CanonicalBits> check;
     int count = 0;
     for (int j = 0; j < int(*h); ++j) {
       CanonicalBits bits = root;
@@ -222,10 +223,12 @@ struct StreamedModel {
       StreamedColumn child = evaluate(bits);
       if (!threadIdx.x) {
         for (int k = 0; k < 2; ++k) sums[k].add(child.x[k], weight, 0.);
+        if (final) check.add(bits, weight);
         count += 2;
       }
     }
-    if (!threadIdx.x) for (int k = 0; k < 2; ++k) column.x[k+2] = sums[k].value();
+    if (!threadIdx.x) for (int k = 0; k < 2; ++k) column.x[k+2] =
+        final && check.zero() ? KrylovValue{rc(0.,0.), log(0.), log(0.)} : sums[k].value();
     return count;
   }
 };
@@ -268,7 +271,7 @@ extern "C" __global__ void streamed_stabilized(
     for (int attempt = 0; attempt < 1024; ++attempt) {
       sector.initial(coeff ? rng : bootstrap, occ);
       current = model.evaluate(streamed_bits(occ, ns));
-      if (independent && coeff) model.image(streamed_bits(occ, ns), current);
+      if (independent && coeff) model.image(streamed_bits(occ, ns), current, coeff != nullptr);
       density = current.density(d, independent, (coeff || independent) ? result : nullptr, coeff);
       if (!coeff || isfinite(density)) break;
     }
@@ -313,7 +316,7 @@ extern "C" __global__ void streamed_stabilized(
     StabilizedRng proposed = rng;
     double u = sector.propose(proposed, occ, trial);
     StreamedColumn next = model.evaluate(streamed_bits(trial, ns));
-    if (independent && coeff) model.image(streamed_bits(trial, ns), next);
+    if (independent && coeff) model.image(streamed_bits(trial, ns), next, true);
     double g = next.density(d, independent, result, coeff);
     if (coeff && isnan(g)) {
       if (independent) rng = proposed;
@@ -335,7 +338,7 @@ extern "C" __global__ void streamed_stabilized(
     }
     if (!step.measure()) continue;
     if (independent && !coeff) {
-      int terms = model.image(streamed_bits(occ, ns), current);
+      int terms = model.image(streamed_bits(occ, ns), current, coeff != nullptr);
       if (!tid) result[3] += terms;
     }
     if (tid) continue;
