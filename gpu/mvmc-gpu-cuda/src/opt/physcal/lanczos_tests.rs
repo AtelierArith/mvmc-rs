@@ -14,6 +14,7 @@ mod second;
 mod sector;
 mod sector_tape;
 mod spin_complex;
+mod support;
 
 use super::*;
 use crate::opt::{

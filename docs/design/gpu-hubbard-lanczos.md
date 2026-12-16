@@ -44,6 +44,12 @@ Both modes stop on the C negative-discriminant and small-norm errors and
 leave empty estimate and moment files. A passing audit is a necessary
 condition only.
 
+The [five C support cases](../../tests/fixtures/krylov_1147/README.md)
+exercise the production CUDA moment and block reduction with supplied
+first-step powers. A nonfinite block standard error can make the audit
+invalid even when all the local powers and moment totals are finite.
+Both modes report that status before deciding whether to solve.
+
 ## Sampling
 
 Path 1 resolves `MVMC_SAMPLER_REPAIR` and `MVMC_SAMPLER_DRIFT_LOG` with

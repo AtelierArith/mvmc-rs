@@ -6,7 +6,8 @@ Each row of `order.tsv` gives the case, number of input samples, C status,
 valid sample count, block count, real M02, real M11 and standard error
 of their difference. All samples have unit weight. The three local powers
 are (1, h1, h2), with zero-based index i. Unless specified otherwise,
-h1 alternates +1 and −1 starting at +1, and h2 is 1.
+h1 repeats (+1, +1, +1, −1) and h2 is 1. This keeps H1 nonzero
+while preserving every M11 and M02 anchor.
 
 | Case | Input | C result |
 | --- | --- | --- |

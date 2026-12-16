@@ -8,7 +8,7 @@ static void run(enum Case which, const char *name, PowerLanczosSupportStatus exp
     const int n = which == SHORT ? 31 : 32;
     double rows[32 * POWER_LANCZOS_SUPPORT_SAMPLE_WIDTH];
     for (int i = 0; i < n; ++i) {
-        double h1 = i % 2 == 0 ? 1.0 : -1.0;
+        double h1 = i % 4 != 3 ? 1.0 : -1.0;
         double h2 = 1.0;
         if (which == MISMATCH) h2 = 2.0;
         if (which == NOISY && i < 8) h2 = 5.0;
