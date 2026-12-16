@@ -474,6 +474,28 @@ mod tests {
         copy_fixture_files(&fixture, work);
     }
 
+    #[test]
+    fn physcal_cli_rejects_missing_declared_overlay() {
+        let work = std::env::temp_dir().join(format!("gpu-missing-overlay-{}", std::process::id()));
+        copy_real_lanczos_input(&work);
+        let list = work.join("namelist.def");
+        let text = fs::read_to_string(&list).unwrap();
+        fs::write(&list, format!("{text}\nInGutzwiller absent.def\n")).unwrap();
+        let err = run(&[
+            list.into(),
+            work.join("zqp_opt.dat").into(),
+            work.join("out").into(),
+            "--walkers".into(),
+            "16".into(),
+        ])
+        .unwrap_err();
+        fs::remove_dir_all(work).unwrap();
+        assert!(
+            err.contains("InGutzwiller") && err.contains("absent.def"),
+            "{err}"
+        );
+    }
+
     fn copy_fixture_files(fixture: &Path, work: &Path) {
         fs::create_dir(work).unwrap();
         for entry in fs::read_dir(fixture).unwrap() {

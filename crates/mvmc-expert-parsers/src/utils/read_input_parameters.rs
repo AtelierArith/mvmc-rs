@@ -151,7 +151,7 @@ fn parse_scatter_records(
 }
 
 /// Read optional overlays after initial.def and before synchronization.
-/// Missing referenced files are skipped; applied records follow namelist order.
+/// Missing referenced files are skipped; applied records follow C keyword order.
 /// Supported factors are Gutzwiller, Jastrow and normal/AP/Parallel/General
 /// orbitals, DH2/DH4/OptTrans, and the nine indexed RBM sections.
 /// Projection/RBM records scatter sequentially into retained initialized values;
@@ -165,16 +165,27 @@ pub fn read_input_parameters(
     let namelist_path = namelist_path.as_ref();
     let content = read_def_file(namelist_path).map_err(|error| error.to_string())?;
     let entries = parse_namelist_content(&content);
-    apply_overlays(data, namelist_path, overlay_plan(&entries, namelist_path)?)
+    apply_overlays(
+        data,
+        namelist_path,
+        overlay_plan(&entries, namelist_path)?,
+        MissingFile::Skip,
+    )
 }
 
-/// Apply the In* entries from the original parse without reopening the namelist.
+/// Apply declared In* parameter files from the original parse. CPU and CUDA
+/// runners require each declared file, as in C 1.5.0 (GetInfoFromModPara).
 pub fn apply_input_parameters(
     data: &mut ExpertModeData,
     namelist_path: &Path,
 ) -> Result<(), String> {
     let plan = overlay_plan(&data.namelist, namelist_path)?;
-    apply_overlays(data, namelist_path, plan)
+    apply_overlays(data, namelist_path, plan, MissingFile::Reject)
+}
+
+enum MissingFile {
+    Skip,
+    Reject,
 }
 
 type OverlayPlan = Vec<(usize, String, String)>;
@@ -184,20 +195,16 @@ fn overlay_plan(entries: &[(String, String)], namelist_path: &Path) -> Result<Ov
     let mut seen = HashSet::new();
     for (kind, filename) in entries {
         let kind = crate::canonical_namelist_keyword(kind).unwrap_or(kind);
-        if !kind.starts_with("In") {
+        let Some(order) = overlay_order(kind) else {
             continue;
-        }
-        if overlay_order(kind).is_some() && !seen.insert(kind) {
+        };
+        if !seen.insert(kind) {
             return Err(format!(
                 "duplicate keyword {kind} in {}",
                 namelist_path.display()
             ));
         }
-        overlays.push((
-            overlay_order(kind).unwrap_or(usize::MAX),
-            kind.to_owned(),
-            filename.clone(),
-        ));
+        overlays.push((order, kind.to_owned(), filename.clone()));
     }
     overlays.sort_by_key(|(order, _, _)| *order);
     Ok(overlays)
@@ -207,12 +214,18 @@ fn apply_overlays(
     data: &mut ExpertModeData,
     namelist_path: &Path,
     overlays: OverlayPlan,
+    missing: MissingFile,
 ) -> Result<(), String> {
     let base_dir = namelist_path.parent().unwrap_or_else(|| Path::new("."));
     for (_, kind, filename) in overlays {
         let path = base_dir.join(filename);
         if !path.is_file() {
-            continue;
+            match missing {
+                MissingFile::Skip => continue,
+                MissingFile::Reject => {
+                    return Err(format!("missing {kind} parameter file: {}", path.display()))
+                }
+            }
         }
         match kind.as_str() {
             "InGutzwiller" | "InJastrow" | "InSpinJastrow" => {

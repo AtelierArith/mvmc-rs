@@ -123,15 +123,6 @@ impl Plan {
         initial.load(data, namelist)?;
         // vmcmain.c loads In* sections after the optional record. Paths
         // remain relative to the namelist even for an external restart.
-        let base = namelist.parent().unwrap_or(Path::new("."));
-        for (key, file) in &data.namelist {
-            if is_overlay(key) && !base.join(file).is_file() {
-                return Err(format!(
-                    "missing {key} parameter file: {}",
-                    base.join(file).display()
-                ));
-            }
-        }
         mvmc_expert_parsers::utils::read_input_parameters::apply_input_parameters(data, namelist)?;
         init_qp_weight(data);
         Ok(rng)

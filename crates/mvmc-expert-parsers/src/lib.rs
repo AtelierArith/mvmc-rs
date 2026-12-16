@@ -206,8 +206,8 @@ pub fn parse_expert_mode_files_with_opt_trans<P: AsRef<Path>>(
                     ),
                 });
             }
-            // Julia's parameter overlays are optional, including referenced
-            // files that are absent. Their reader handles them after seeding.
+            // Defer parameter files to the overlay reader. Runners require
+            // declared files, while Julia-style direct reads allow omissions.
             if file_type.starts_with("In") {
                 continue;
             }
