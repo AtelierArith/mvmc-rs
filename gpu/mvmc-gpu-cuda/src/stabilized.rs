@@ -421,6 +421,9 @@ impl CanonicalLanczos {
         if spin && m.lanczos_step == 2 && nq != 1 {
             return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
         }
+        if !independent {
+            mvmc_core::lanczos::ClassicHamiltonian::new(&data)?.swap_terms(&mut data);
+        }
         // Precompute diagonal factors in the same order as the CPU evaluator.
         // Every spin-site occupation key indexes two doubles, then the shared
         // Slater planes, complex projection weights and sparse operators follow.

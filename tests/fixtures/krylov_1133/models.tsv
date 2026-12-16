@@ -1,0 +1,193 @@
+case	ordered	mobile	ok
+trans	3	0	1	0	1	-2
+trans	0	1	0	1	3	2
+trans	1	0	3	0	18014398509481984	18014398509481984
+trans	1	0	3	0	1	2
+trans	1	0	3	0	-18014398509481984	-18014398509481984
+trans	0	1	0	1	-0	-2
+trans	2	0	2	0	7	0
+trans	0	0	0	0	4	0
+trans	1	1	2	1	-7	0
+trans	1	1	2	1	7	0
+intra	3	1
+intra	0	18014398509481984
+intra	1	1
+intra	0	1
+intra	0	-18014398509481984
+intra	1	-1
+inter	3	1	18014398509481984
+inter	2	0	0.5
+inter	1	3	1
+inter	1	3	-18014398509481984
+inter	2	2	0.25
+hund	2	0	1.25
+hund	0	2	-1
+hund	3	2	1
+hund	2	3	-1
+hund	0	0	-0.75
+term	-4	-0	0	0
+term	-3	-0	4	4
+term	-1	-2	1	3
+term	-7	-0	2	2
+term	-1	2	3	1
+term	1	0	0	0	4	4
+term	1	0	3	3	7	7
+term	0.5	0	0	0	2	2
+term	0.5	0	0	0	6	6
+term	0.5	0	4	4	2	2
+term	0.5	0	4	4	6	6
+term	1	0	1	1	3	3
+term	1	0	1	1	7	7
+term	1	0	5	5	3	3
+term	1	0	5	5	7	7
+term	0.25	0	2	2	2	2
+term	0.25	0	2	2	6	6
+term	0.25	0	6	6	2	2
+term	0.25	0	6	6	6	6
+term	0.75	0	0	0	0	0
+term	0.75	0	4	4	4	4
+term	-0.25	0	0	0	2	2
+term	-0.25	0	4	4	6	6
+end
+case	ordered_gc	gc	ok
+trans	3	0	1	0	1	-2
+trans	0	1	0	1	3	2
+trans	1	0	3	0	18014398509481984	18014398509481984
+trans	1	0	3	0	1	2
+trans	1	0	3	0	-18014398509481984	-18014398509481984
+trans	0	1	0	1	-0	-2
+trans	2	0	2	0	7	0
+trans	0	0	0	0	4	0
+trans	1	1	2	1	-7	0
+trans	1	1	2	1	7	0
+intra	3	1
+intra	0	18014398509481984
+intra	1	1
+intra	0	1
+intra	0	-18014398509481984
+intra	1	-1
+inter	3	1	18014398509481984
+inter	2	0	0.5
+inter	1	3	1
+inter	1	3	-18014398509481984
+inter	2	2	0.25
+hund	2	0	1.25
+hund	0	2	-1
+hund	3	2	1
+hund	2	3	-1
+hund	0	0	-0.75
+term	-4	-0	0	0
+term	-3	-0	4	4
+term	-1	-2	1	3
+term	-7	-0	2	2
+term	-1	2	3	1
+term	1	0	0	0	4	4
+term	1	0	3	3	7	7
+term	0.5	0	0	0	2	2
+term	0.5	0	0	0	6	6
+term	0.5	0	4	4	2	2
+term	0.5	0	4	4	6	6
+term	1	0	1	1	3	3
+term	1	0	1	1	7	7
+term	1	0	5	5	3	3
+term	1	0	5	5	7	7
+term	0.25	0	2	2	2	2
+term	0.25	0	2	2	6	6
+term	0.25	0	6	6	2	2
+term	0.25	0	6	6	6	6
+term	0.75	0	0	0	0	0
+term	0.75	0	4	4	4	4
+term	-0.25	0	0	0	2	2
+term	-0.25	0	4	4	6	6
+end
+case	oriented	spin	ok
+inter	3	1	18014398509481984
+inter	2	0	0.5
+inter	1	3	1
+inter	1	3	-18014398509481984
+inter	2	2	0.25
+hund	2	0	1.25
+hund	0	2	-1
+hund	3	2	1
+hund	2	3	-1
+hund	0	0	-0.75
+exchange	2	1	0.5
+exchange	3	0	-18014398509481984
+exchange	0	3	1
+exchange	3	0	18014398509481984
+exchange	1	2	-0.25
+term	0.5	0	0	0	2	2
+term	0.5	0	0	0	6	6
+term	0.5	0	4	4	2	2
+term	0.5	0	4	4	6	6
+term	1	0	1	1	3	3
+term	1	0	1	1	7	7
+term	1	0	5	5	3	3
+term	1	0	5	5	7	7
+term	0.25	0	2	2	2	2
+term	0.25	0	2	2	6	6
+term	0.25	0	6	6	2	2
+term	0.25	0	6	6	6	6
+term	0.75	0	0	0	0	0
+term	0.75	0	4	4	4	4
+term	-0.25	0	0	0	2	2
+term	-0.25	0	4	4	6	6
+term	1	0	0	3	7	4
+term	1	0	3	0	4	7
+term	0.25	0	1	2	6	5
+term	0.25	0	2	1	5	6
+end
+case	zero	mobile	ok
+trans	0	0	2	0	1	1
+trans	0	0	2	0	-1	-1
+end
+case	missing	mobile	nonhermitian
+trans	0	0	1	0	1	0
+end
+case	unequal	mobile	nonhermitian
+trans	0	0	1	0	1	0
+trans	1	0	0	0	1.0000000000000002	0
+end
+case	imaginary_diagonal	mobile	nonhermitian
+trans	1	1	1	1	3	8.6736173798840355e-19
+end
+case	spin_flip	mobile	unsupported
+trans	0	1	0	0	0	0
+end
+case	invalid_site	mobile	invalid
+trans	4	0	1	0	0	0
+end
+case	nan_transfer	mobile	invalid
+trans	0	1	0	1	nan	0
+end
+case	infinite_hund	mobile	invalid
+hund	0	1	inf
+end
+case	negative_pair_site	mobile	invalid
+inter	-1	2	0
+end
+case	sorted_overflow	mobile	nonfinite
+intra	1	1.7976931348623157e+308
+intra	1	-1.7976931348623157e+308
+intra	1	-1.7976931348623157e+308
+intra	1	1.7976931348623157e+308
+end
+case	mobile_exchange	mobile	unsupported
+exchange	2	1	0.5
+exchange	3	0	-18014398509481984
+exchange	0	3	1
+exchange	3	0	18014398509481984
+exchange	1	2	-0.25
+end
+case	spin_transfer	spin	unsupported
+trans	0	0	2	0	1	1
+trans	0	0	2	0	-1	-1
+end
+case	spin_intra	spin	unsupported
+intra	3	1
+intra	0	18014398509481984
+intra	1	1
+intra	0	1
+intra	0	-18014398509481984
+intra	1	-1
+end

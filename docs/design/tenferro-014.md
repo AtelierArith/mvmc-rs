@@ -14,6 +14,7 @@ from the subsequent sampled products. Both operations retain tenferro 0.14.
 
 | Call site | Decision |
 | --- | --- |
+| `lanczos/stabilized/hamiltonian.rs` | C checks exact Hermiticity after sorting and compensated summation. Keep this sparse host preparation before CUDA packing. The projected Slater tables and stabilized fit retain tenferro. |
 | `sampling/rbm.rs::log_rbm_ratio` | Keep the [serial C block products](../../tests/fixtures/rbm_1121/README.md). Each block needs its own principal log and a specific grouping of factors by eight. Only independent hidden factors run in parallel. |
 | `sampling/rbm.rs::RbmDiffPlan` | Map [shared derivatives](../../tests/fixtures/rbm_1129/README.md) once per measurement pass. Compute independent complex hyperbolic tangents in parallel and accumulate coefficients in C neuron and site order. A tensor reduction may regroup cancelling terms. Keep tenferro for SR products and solves. |
 | `observables.rs::with_rbm_hops` | Reuse the saved physical and hidden fields for Green functions and SR derivatives (#1122). Each sparse coupling update removes the source before adding the destination. A dense contraction from occupations would lose the walker history. |

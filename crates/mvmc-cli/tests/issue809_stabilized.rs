@@ -14,7 +14,7 @@ impl Drop for Work {
     }
 }
 
-fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64>) {
+fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64>, split: bool) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let base = fixtures.join("lanczos2_809").join(case);
     let oracle = fixtures.join("stabilized_809");
@@ -22,7 +22,7 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         .map(String::from)
         .unwrap_or_else(|| format!("{case}{step}"));
     let work = Work(std::env::temp_dir().join(format!(
-        "mvmc-pl-{name}-{file_seed:?}-{}",
+        "mvmc-pl-{name}-{file_seed:?}-{split}-{}",
         std::process::id()
     )));
     fs::create_dir(&work.0).unwrap();
@@ -53,6 +53,18 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         text = text.replace(line, &format!("RndSeed {seed}"));
     }
     fs::write(path, text).unwrap();
+    if split {
+        // The C model recovers the original coefficient of 1 via
+        // compensation. A naive sum drops it and removes one reverse hop.
+        let trans = work.0.join("trans.def");
+        let input = fs::read_to_string(&trans).unwrap();
+        let mut rows: Vec<_> = input.lines().collect();
+        assert_eq!(rows[1].split_whitespace().nth(1), Some("17"));
+        rows[1] = "NTransfer 19";
+        rows.insert(5, "1 0 0 0 18014398509481984 0");
+        rows.insert(7, "1 0 0 0 -18014398509481984 0");
+        fs::write(trans, rows.join("\n") + "\n").unwrap();
+    }
     if let Some(kind) = independent {
         fs::copy(oracle.join("interall.def"), work.0.join("interall.def")).unwrap();
         let file = if kind == "LsTrans" {
@@ -97,21 +109,21 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
 fn canonical_stabilized_both_orders() {
     for case in ["real", "complex", "projected", "spin"] {
         for step in 1..=2 {
-            run(case, step, None, None);
+            run(case, step, None, None, false);
         }
     }
 }
 #[test]
 fn independent_lanczos_operator() {
     for kind in ["LsTrans", "LsInterAll"] {
-        run("real", 1, Some(kind), None);
+        run("real", 1, Some(kind), None, false);
     }
 }
 
 #[test]
 fn canonical_stabilized_cli_seed_overrides_modpara_and_matches_c() {
     for seed in [42, -1] {
-        run("real", 2, None, Some(seed));
+        run("real", 2, None, Some(seed), false);
     }
 }
 
@@ -151,4 +163,9 @@ fn exhausted_final_bootstrap_writes_no_report() {
         &[8],
         "sparse8",
     );
+}
+
+#[test]
+fn stabilized_split_transfer_preserves_the_c_report() {
+    run("real", 2, None, None, true);
 }
