@@ -14,6 +14,33 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Stabilized Lanczos | [First step for one or more sites](gpu-gc-stabilized.md) via resident-physcal. |
 | Exact GC refinement | Optional `gc-refinement` feature for the stabilized first step. |
 
+## Replaying a clock seed (#1196)
+
+For ordinary GC PhysCal and dense SR, a negative RndSeed selects Unix
+seconds once, following C 1.5.0 readdef.c lines 3913–3915. Both commands
+print `remark: Seed = N` for this case. Set `--seed N` to replay with the
+same input, walker count and generator. GC Opt also writes the resolved
+seed in sampling.txt. The SFMT parameter initialization and XORWOW
+generator receive the same checked UInt32 value. With `--gc-c-replay`
+the SFMT stream continues after initialization. Library callers can
+resolve a seed with `resolve_resident_seed` and set it on the Expert input
+with `with_seed` before invoking the driver.
+
+On witch, changing RndSeed to -1 in the gc_811 general, ap and s1 fixtures
+gave six successful serial C runs (PhysCal and one Opt step). At the
+printed seed 1797455953, RTX 3060 C replay agreed with all six fields of
+each zvo_out record within 2.67e-15 absolute error. To repeat, copy the
+fixture definitions into a fresh directory, edit modpara.def or
+modpara_opt.def and run the corresponding C namelist with initial.def.
+Pass the seed from that run to the corresponding CUDA command.
+The regression below also replays the CUDA CLI's own clock value in a
+separate process for each generator and command.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  -E 'test(gc_cli_replays_the_announced_seed) | test(gc_clock_seed_is_shared)'
+```
+
 ## Device memory before GC sampling (#1194)
 
 Ordinary `resident-physcal` and dense `resident-opt` check available device
@@ -179,7 +206,7 @@ bounded draw rejections. Only the consumed prefix defines the trajectory.
 Exhaustion fails the run without writing files. Memory grows with the
 requested sweep count. No host check or refill occurs inside the loop.
 
-The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
+The runner accepts NVMCCalMode 1, NGrandCanonical 1,
 general pairing with 2Sz = -1 or antiparallel pairing with 2Sz = 0,
 no Lanczos, optional reweighting (#1110) and NSplitSize 1.
 For nonpositive NDataQtySmp, both C replay and XORWOW validate the model

@@ -41,6 +41,7 @@ pub enum GcSampling {
 }
 
 pub(super) struct Plan {
+    seed: u32,
     walkers: usize,
     sites: usize,
     initial: usize,
@@ -72,7 +73,7 @@ impl Plan {
         data: &mut ExpertModeData,
         initial: &Path,
     ) -> std::result::Result<(VmcOptimizationState, Sfmt19937Rng), String> {
-        let rng = Self::load_parameters(data, initial)?;
+        let rng = self.load_parameters(data, initial)?;
         let mut state = VmcOptimizationState::zeros(
             self.sites,
             self.initial / 2,
@@ -92,13 +93,15 @@ impl Plan {
     }
 
     fn load_parameters(
+        &self,
         data: &mut ExpertModeData,
         initial: &Path,
     ) -> std::result::Result<Sfmt19937Rng, String> {
         use mvmc_expert_parsers::utils::{
             parameter_init::init_parameter, qp_weight::init_qp_weight,
         };
-        let mut rng = Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+        data.modpara.rnd_seed = i64::from(self.seed);
+        let mut rng = Sfmt19937Rng::new(self.seed);
         init_parameter(data, &mut rng)?;
         if !mvmc_core::initial_params::read_initial_def(data, initial).map_err(|e| e.to_string())? {
             return Err("GC requires valid initial parameters".into());
@@ -137,14 +140,13 @@ impl Plan {
             || (p.vmc_calc_mode == 0 && p.n_data_qty_smp != 1)
             || p.nsplit_size != 1
             || p.nex_update_path != 0
-            || p.rnd_seed < 0
             || !(1..=23170).contains(&p.nsite)
             || !(-1..=2 * p.nsite).contains(&p.gc_init_nelec)
             || p.nvmc_warmup < 0
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC requires translation planes, positive sampling counts, nonnegative seed and no Lanczos or split".into());
+            return Err("CUDA GC requires translation planes, positive sampling counts and no Lanczos or split".into());
         }
         for (name, _) in &data.namelist {
             if !matches!(
@@ -355,6 +357,7 @@ impl Plan {
         }
         packed[nop] = i32::try_from(packed.len()).map_err(|_| "GC operator table too large")?;
         Ok(Self {
+            seed: crate::resolve_resident_seed(p.rnd_seed, None)?,
             walkers,
             sites,
             initial,
@@ -457,7 +460,7 @@ impl Plan {
             host.extend((0..words).map(|_| sfmt.gen_rand32()));
             (upload(exec, &host)?, None)
         } else {
-            let rng = DeviceRng::new(exec, data.modpara.rnd_seed as u64)?;
+            let rng = DeviceRng::new(exec, u64::from(self.seed))?;
             let tape = exec.alloc_bytes(4 * words)?;
             (tape, Some(rng))
         };
@@ -816,7 +819,7 @@ pub fn run_gc_physcal_input(
     let plan = Plan::new(input.data(), sampling)?;
     if input.data().modpara.n_data_qty_smp <= 0 {
         let (mut data, _) = input.into_parts();
-        Plan::load_parameters(&mut data, initial)?;
+        plan.load_parameters(&mut data, initial)?;
         return Ok(());
     }
     crate::opt::with_runtime(device, |backend| {
@@ -887,6 +890,35 @@ fn execute_physcal(
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[test]
+fn gc_clock_seed_is_shared_by_sfmt_and_the_resident_plan() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
+    let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+        root.join("namelist.def"),
+        false,
+    )
+    .unwrap();
+    data.modpara.rnd_seed = -1;
+    let plan = Plan::new(&data, GcSampling::Xorwow { walkers: 8 }).unwrap();
+    let mut fixed = data.clone();
+    fixed.modpara.rnd_seed = i64::from(plan.seed);
+    let replay = Plan::new(&fixed, GcSampling::CReplay).unwrap();
+    let initial = root.join("initial.def");
+    let mut clock_rng = plan.load_parameters(&mut data, &initial).unwrap();
+    let mut replay_rng = replay.load_parameters(&mut fixed, &initial).unwrap();
+    assert_eq!(data.modpara.rnd_seed, fixed.modpara.rnd_seed);
+    for _ in 0..64 {
+        assert_eq!(clock_rng.gen_rand32(), replay_rng.gen_rand32());
+    }
+    for seed in [0, u32::MAX] {
+        fixed.modpara.rnd_seed = i64::from(seed);
+        assert_eq!(Plan::new(&fixed, GcSampling::CReplay).unwrap().seed, seed);
+    }
+    fixed.modpara.rnd_seed += 1;
+    assert!(Plan::new(&fixed, GcSampling::CReplay).is_err());
+    assert!(crate::resolve_resident_seed(1, Some(-1)).is_err());
 }
 
 #[test]

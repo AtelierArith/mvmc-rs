@@ -8,7 +8,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "usage: mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]
-Options: --walkers N --steps N --seed S --device N --warmup N --interval N
+Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
+Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
 After one warmup, each SR step measures all walkers after each of N intervals.
 Warmup and interval overrides count proposals per walker.
@@ -167,8 +168,7 @@ fn run_gc(cmd: Command) -> Result<(), String> {
         .try_into()
         .map_err(|_| "warmup overflow")?;
     m.nsr_opt_itr_step = c.nsteps.try_into().map_err(|_| "steps overflow")?;
-    let seed = c.seed.unwrap_or(m.rnd_seed);
-    m.rnd_seed = seed;
+    let seed = m.rnd_seed;
     let walkers = c.walkers.unwrap();
     let (sampling, rng) = if cmd.replay {
         (GcSampling::CReplay, "SFMT replay")
@@ -189,7 +189,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         println!("{HELP}");
         return Ok(());
     }
-    let cmd = Command::parse(args)?;
+    let mut cmd = Command::parse(args)?;
+    let seed = super::cli_seed(cmd.input.data().modpara.rnd_seed, cmd.config.seed)?;
+    cmd.input = cmd.input.with_seed(seed);
     if cmd.input.data().modpara.grand_canonical {
         return run_gc(cmd);
     }

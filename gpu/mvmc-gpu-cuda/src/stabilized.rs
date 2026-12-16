@@ -203,10 +203,7 @@ impl Bins {
         if !(1..=i64::from(i32::MAX)).contains(&p.nsplit_size) {
             return Err("NSplitSize must be a positive 32-bit integer".into());
         }
-        let resolved =
-            mvmc_core::resolve_rnd_seed(p.rnd_seed, None, 0, &mvmc_core::SingleProcessReducer)?;
-        let base_seed =
-            u32::try_from(resolved).map_err(|_| "stabilized CUDA seed outside the UInt32 range")?;
+        let base_seed = crate::resolve_resident_seed(p.rnd_seed, None)?;
         // C vmcmain.c:1528 and CPU PhysCal perform no iterations for
         // nonpositive counts. Validate the last index only for nonempty runs.
         let first = p.n_data_idx_start;

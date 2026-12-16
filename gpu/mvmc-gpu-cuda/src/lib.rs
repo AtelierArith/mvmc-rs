@@ -24,6 +24,15 @@ pub mod versions;
 
 use tenferro_ext::raw_exec::{Fmad, RawExec, RawModule};
 
+/// Resolve a single-device seed before initializing SFMT and the resident generator.
+/// A negative input selects Unix seconds. An explicit override must fit in UInt32.
+/// Callers can pass the result to `ExpertInput::with_seed` to replay the run.
+pub fn resolve_resident_seed(rnd_seed: i64, seed_override: Option<i64>) -> Result<u32, String> {
+    let seed =
+        mvmc_core::resolve_rnd_seed(rnd_seed, seed_override, 0, &mvmc_core::SingleProcessReducer)?;
+    u32::try_from(seed).map_err(|_| format!("resident seed {seed} must fit UInt32"))
+}
+
 /// Load a module from tenferro's per-runtime CUDA cache.
 ///
 /// Every kernel source here is written for separately rounded products and sums: the batched

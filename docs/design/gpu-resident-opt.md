@@ -9,7 +9,8 @@ mvmc-cuda resident-physcal measure/namelist.def refined/zqp_opt.dat measured
 ```
 
 `resident-opt` (#728) uses `NVMCSample` walkers and `NSROptItrStep` steps.
-The input seed follows the library's `RndSeed` resolution. Default interval
+Both ensembles print the resolved seed when RndSeed is negative and
+`--seed` is absent. Use `--seed N` with the printed UInt32 value to replay. Default interval
 is `NVMCInterval * Nsite` proposals per walker; default warmup is
 `NVMCWarmUp * NVMCInterval * Nsite`. Options `--walkers`, `--steps`, `--seed`,
 `--device`, `--warmup` and `--interval` override these settings. The two length

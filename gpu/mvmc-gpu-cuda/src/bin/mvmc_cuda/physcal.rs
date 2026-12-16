@@ -37,7 +37,7 @@ on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) c
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
 Nonpositive NDataQtySmp validates stabilized inputs without running bins or writing reports.
-For stabilized inputs, --seed U32 overrides RndSeed before preparation. Without an
+For all inputs, --seed U32 overrides RndSeed before preparation. Without an
 override, a negative RndSeed selects a time-based seed and prints it for reuse.
 Stabilized inputs exclude --walkers, --green-windows and --gc-c-replay.
 --green-windows also exports window/operator/real/imaginary Green rows.";
@@ -101,15 +101,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return Err(format!("output already exists: {}", paths[2].display()));
     }
     let input = mvmc_core::ExpertInput::parse_namelist(&paths[0])?;
-    let input = match seed {
-        Some(value) => input.with_seed(value),
-        None => input,
-    };
+    let seed = super::cli_seed(input.data().modpara.rnd_seed, seed.map(i64::from))?;
+    let input = input.with_seed(seed);
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
-    if !stabilized && seed.is_some() {
-        return Err("--seed requires stabilized Lanczos PhysCal".into());
-    }
     if !stabilized && (chains.is_some() || mpi_ranks.is_some()) {
         let flag = if chains.is_some() {
             "--chains"
@@ -177,12 +172,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             }
             Ok(())
         };
-        let announce_seed = controls.rnd_seed < 0;
         let empty = controls.n_data_qty_smp <= 0;
-        let open = |base_seed: u32| -> Result<Option<CudaEngine>, String> {
-            if announce_seed {
-                println!("  remark: Seed = {base_seed}");
-            }
+        let open = || -> Result<Option<CudaEngine>, String> {
             if empty {
                 return Ok(None);
             }
@@ -194,7 +185,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input_with_chains(
                 input, &paths[1], count,
             )?;
-            let Some(mut engine) = open(model.base_seed())? else {
+            let Some(mut engine) = open()? else {
                 return Ok(());
             };
             return model.run_bins(&mut engine, |idx, r| {
@@ -204,7 +195,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input_with_chains(
             input, &paths[1], count,
         )?;
-        let Some(mut engine) = open(model.base_seed())? else {
+        let Some(mut engine) = open()? else {
             return Ok(());
         };
         return model.run_bins(&mut engine, |idx, r| write(idx, r.format_report(), None));
@@ -532,6 +523,11 @@ mod tests {
     fn lanczos_second_cli_retains_support_and_writes_centered_results() {
         let work = std::env::temp_dir().join(format!("gpu-lanczos2-{}", std::process::id()));
         copy_real_lanczos_input(&work);
+        let path = work.join("modpara.def");
+        let params = fs::read_to_string(&path).unwrap();
+        let clock = params.replace("RndSeed        2468", "RndSeed -1");
+        assert_ne!(clock, params);
+        fs::write(&path, &clock).unwrap();
         let invoke = |out: &Path, walkers: &str| {
             run(&[
                 work.join("namelist.def").into(),
@@ -539,6 +535,8 @@ mod tests {
                 out.into(),
                 "--walkers".into(),
                 walkers.into(),
+                "--seed".into(),
+                "2468".into(),
             ])
         };
         let strict = work.join("strict");
@@ -548,11 +546,13 @@ mod tests {
         let support = |out: &Path| fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
         assert!(support(&strict).contains("step=2 mode=strict result=inconclusive"));
 
-        let path = work.join("modpara.def");
-        let params = fs::read_to_string(&path).unwrap();
-        fs::write(path, format!("{params}\nNLanczosSupportMode 1\n")).unwrap();
+        fs::write(path, format!("{clock}\nNLanczosSupportMode 1\n")).unwrap();
         let out = work.join("experimental");
         invoke(&out, "256").unwrap();
+        assert!(fs::read_to_string(out.join("sampling.txt"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "seed 2468"));
         assert!(support(&out).contains("step=2 mode=experimental"));
         for (suffix, header, fields) in [
             ("out", "# mVMC ls2_out v1 ", 17),
@@ -1178,9 +1178,6 @@ mod tests {
             assert!(!out.exists());
         };
         for name in ["lanczos2_809/real/namelist.def", "gc_811/ap/namelist.def"] {
-            for seed in ["0", "4294967295"] {
-                reject(name, &["--seed", seed], "--seed requires stabilized");
-            }
             reject(name, &["--chains", "1"], "--chains requires stabilized");
             reject(
                 name,
