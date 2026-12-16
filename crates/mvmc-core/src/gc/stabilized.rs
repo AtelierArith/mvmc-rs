@@ -6,7 +6,10 @@ use super::{
     ExpertModeData, Reducer, VmcOptimizationState, Wave, C,
 };
 use crate::{
-    lanczos::stabilized::{combine, log_add, Amplitude, ClassicDiagonal, FinalValue, Model, Rng},
+    lanczos::stabilized::{
+        bounded::{self, Bounded, OrderedSum},
+        Amplitude, ClassicDiagonal, FinalValue, Model, Rng,
+    },
     sampling::projection::log_proj_val,
 };
 use std::{cell::Cell, collections::BTreeMap, fmt::Write, path::Path};
@@ -17,45 +20,6 @@ mod hops;
 pub use hops::StabilizedHop;
 #[cfg(feature = "gc-refinement")]
 mod refinement;
-
-/// A cancellation in a sum is distinct from a structural node. Carry
-/// mvmc_scaled_complex_sum_ordered's 32-epsilon disk through each row.
-#[derive(Clone, Copy)]
-struct Estimate {
-    value: Amplitude,
-    log_error: f64,
-}
-
-impl Default for Estimate {
-    fn default() -> Self {
-        Self {
-            value: Amplitude::ZERO,
-            log_error: f64::NEG_INFINITY,
-        }
-    }
-}
-
-impl Estimate {
-    fn add(&mut self, factor: C, child: Self) {
-        self.add_scaled(Amplitude::new(factor, 0.), child);
-    }
-
-    fn add_scaled(&mut self, factor: Amplitude, child: Self) {
-        let term = child.value.multiply_scaled(factor);
-        self.value.add(term);
-        self.log_error = log_add(
-            self.log_error,
-            log_add(
-                factor.log_abs() + child.log_error,
-                (32. * f64::EPSILON).ln() + term.log_abs(),
-            ),
-        );
-    }
-
-    fn unresolved(self) -> bool {
-        self.log_error > f64::NEG_INFINITY && self.value.log_abs() <= self.log_error
-    }
-}
 
 struct Grand<'a> {
     data: &'a ExpertModeData,
@@ -199,10 +163,10 @@ impl Grand<'_> {
         Ok(row)
     }
 
-    fn base(&self, x: &[usize], cnt: &[i64]) -> Estimate {
-        let mut psi = Estimate::default();
+    fn base(&self, x: &[usize], cnt: &[i64]) -> Result<Bounded, String> {
+        let mut psi = OrderedSum::EMPTY;
         if self.wave.forbidden(x) {
-            return psi;
+            return Ok(Bounded::ZERO);
         }
         for (qp, &w) in self
             .data
@@ -215,18 +179,9 @@ impl Grand<'_> {
         {
             let mut a = self.wave.occupied(qp, x);
             let value = Amplitude::pfaffian(&mut a, x.len());
-            psi.add(
-                w,
-                Estimate {
-                    value,
-                    ..Estimate::default()
-                },
-            );
+            psi.add_weight(Bounded::pfaffian(value, x.len() / 2), w);
         }
-        let proj = log_proj_val(cnt, self.data);
-        psi.value = psi.value.project(proj);
-        psi.log_error += proj;
-        psi
+        psi.finish()?.project(log_proj_val(cnt, self.data))
     }
 
     // Compute absolute amplitudes, never divide by an intermediate overlap.
@@ -235,37 +190,28 @@ impl Grand<'_> {
         &self,
         x: &[usize],
         order: usize,
-        cache: &mut BTreeMap<Vec<usize>, Vec<Estimate>>,
-    ) -> Result<Vec<Estimate>, String> {
+        cache: &mut BTreeMap<Vec<usize>, Vec<Bounded>>,
+    ) -> Result<Vec<Bounded>, String> {
         if let Some(v) = cache.get(x).filter(|v| v.len() > order) {
             return Ok(v[..=order].to_vec());
         }
         let (num, cnt) = counts(self.data, x);
-        let mut values = cache
-            .get(x)
-            .cloned()
-            .unwrap_or_else(|| vec![self.base(x, &cnt)]);
-        if values.len() <= order {
-            let first = values.len();
-            values.resize(order + 1, Estimate::default());
+        let mut values = match cache.get(x) {
+            Some(v) => v.clone(),
+            None => vec![self.base(x, &cnt)?],
+        };
+        let first = values.len();
+        let mut sums = vec![OrderedSum::EMPTY; order + 1 - first];
+        if first <= order {
             for (y, h) in self.row(x, &num)? {
                 let child = self.powers(&y, order - 1, cache)?;
-                for k in first..=order {
-                    values[k].add(h, child[k - 1]);
+                for (sum, &v) in sums.iter_mut().zip(&child[first - 1..]) {
+                    sum.add_weight(v, h);
                 }
             }
         }
-        if values
-            .iter()
-            .any(|v| !v.value.is_finite() || v.log_error.is_nan() || v.log_error == f64::INFINITY)
-        {
-            return Err("nonfinite GC Krylov amplitude".into());
-        }
-        for v in &mut values {
-            if v.unresolved() {
-                v.log_error = log_add(v.log_error, v.value.log_abs());
-                v.value = Amplitude::ZERO;
-            }
+        for sum in sums {
+            values.push(sum.finish()?);
         }
         cache.insert(x.to_vec(), values.clone());
         values.truncate(order + 1);
@@ -508,19 +454,7 @@ impl Model for Grand<'_> {
 
     fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<FinalValue, String> {
         let basis = self.powers(x, coeff.len(), &mut BTreeMap::new())?;
-        let combination = |from: usize| {
-            let mut z = Estimate::default();
-            for (&c, &v) in coeff.iter().zip(&basis[from..]) {
-                z.add_scaled(c, v);
-            }
-            z
-        };
-        let amplitude = combination(0);
-        if amplitude.unresolved() || (!amplitude.value.is_zero() && combination(1).unresolved()) {
-            return Ok(FinalValue::NumericZero("GC numeric zero"));
-        }
-        let values: Vec<_> = basis.into_iter().map(|v| v.value).collect();
-        combine(self, x, coeff, &values)
+        bounded::combine(&basis, coeff, "GC numeric zero")
     }
 
     #[cfg(feature = "gc-refinement")]

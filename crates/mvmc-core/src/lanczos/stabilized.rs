@@ -1,7 +1,7 @@
 //! C 1.5.0 power_lanczos_stabilized.c. A positive guide samples the entire
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
-mod bounded;
+pub(crate) mod bounded;
 #[cfg(test)]
 mod cancellation_tests;
 mod canonical;
@@ -170,25 +170,6 @@ struct Final {
     x: Vec<usize>,
     amp: Amplitude,
     energy: C,
-}
-pub(crate) fn combine(
-    model: &dyn Model,
-    x: &[usize],
-    coeff: &[Amplitude],
-    v: &[Amplitude],
-) -> Result<FinalValue, String> {
-    let sum = |values: &[Amplitude]| {
-        let mut total = Amplitude::ZERO;
-        for (&c, &a) in coeff.iter().zip(values) {
-            total.add(a.multiply_scaled(c));
-        }
-        total
-    };
-    let amp = sum(v);
-    Ok(FinalValue::Resolved(
-        amp,
-        sum(&model.image(x, v)?.0).ratio(amp),
-    ))
 }
 impl Final {
     fn start(model: &dyn Model, rng: &mut Rng, coeff: &[Amplitude]) -> Result<Self, String> {

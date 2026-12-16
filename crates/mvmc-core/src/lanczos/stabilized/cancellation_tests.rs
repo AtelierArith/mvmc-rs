@@ -16,7 +16,12 @@ fn stabilized_final_distinguishes_nodes_and_cancellation() {
         let coeff = [value("1"), value("-1")];
         let basis = [1, 2, 3].map(|i| Bounded::pfaffian(value(f[i]), 0));
         let u = f[4].parse::<f64>().unwrap();
-        let trial = bounded::combine(&basis, &coeff).unwrap();
+        let trial = bounded::combine(
+            &basis,
+            &coeff,
+            "stabilized power-Lanczos failed: amplitude failure",
+        )
+        .unwrap();
         let decision = trial.accept(value("2"), u);
         match f[7] {
             "0" => assert_eq!(decision.unwrap().0, f[8] == "1", "{line}"),
@@ -98,4 +103,94 @@ fn stabilized_final_cancellation_replays_c_draws() {
         assert_eq!(row.uniform, f[4].parse::<f64>().unwrap());
         assert_eq!(row.failed, get(7) == 5);
     }
+}
+
+// Above the 32-epsilon error disks, but the low bit disappears in 1 + residual.
+fn residual() -> f64 {
+    2f64.powi(-40) + 2f64.powi(-55)
+}
+
+#[test]
+fn stabilized_compensates_projection_and_rows_in_all_sectors() {
+    let mut data = ExpertModeData::new();
+    data.modpara.nsite = 4;
+    data.modpara.nelec = 1;
+    data.modpara.nmp_trans = 3;
+    data.modpara.nsp_gauss_leg = 1;
+    data.modpara.gc_init_nelec = 0;
+    data.para_qp_trans = vec![C::ONE; 3];
+    data.orbital_idx_matrix = Some(vec![vec![0; 4]; 4]);
+    data.orbital_sgn_matrix = Some(vec![vec![1; 4]; 4]);
+    crate::qp::init_qp_weight(&mut data);
+    let mut state = VmcOptimizationState::zeros(4, 1, 0, 1, 3, 1, true, false);
+    let table = &mut state.slater_matrix.slater_elm;
+    // At (0 up, 0 down), sum 1, residual, -1 over three QP planes.
+    // H moves the up electron to sites 1, 2, 3 with unit weights.
+    // Only plane zero contributes to each child, in the same order.
+    for (qp, a) in [1., residual(), -1.].into_iter().enumerate() {
+        for (plane, site) in [(qp, 0), (0, qp + 1)] {
+            table.set(plane, site, 4, C::from(a));
+            table.set(plane, 4, site, C::from(-a));
+        }
+        let site = qp as i64 + 1;
+        for (site1, site2) in [(0, site), (site, 0)] {
+            data.transfer_terms.push(TransferTerm {
+                site1,
+                spin1: Spin::Up,
+                site2,
+                spin2: Spin::Up,
+                value: -C::ONE,
+            });
+        }
+    }
+    let check = |model: &dyn Model| {
+        let v = model.evaluate(&[0, 4], 1).unwrap();
+        for z in v {
+            // One logarithm/exponential at log magnitude about -28.
+            assert!((z.as_complex() - residual()).norm() <= 32. * f64::EPSILON * residual());
+        }
+    };
+    let canonical = |data: &ExpertModeData| {
+        let independent = data.independent_lanczos();
+        check(&canonical::Canonical {
+            prime: independent.then(|| IndependentRows::new(data)),
+            classic: (!independent).then(|| (ClassicRows::new(data), ClassicDiagonal::new(data))),
+            data,
+            planes: StabilizedPlanes::new(data, &state).unwrap(),
+            cache: Default::default(),
+        });
+    };
+    canonical(&data);
+    data.ls_transfer_terms = data.transfer_terms.clone();
+    canonical(&data);
+    data.ls_transfer_terms.clear();
+    data.modpara.grand_canonical = true;
+    check(&crate::gc::stabilized::model(&data, &state).unwrap());
+}
+
+#[test]
+fn stabilized_polynomial_compensates_both_components_and_preserves_zero_disks() {
+    let exact = |z, scale| Bounded::pfaffian(Amplitude::new(z, scale), 0);
+    let coeff = [Amplitude::new(C::ONE, 0.); 3];
+    for scale in [-1000., 0., 1000.] {
+        // Equal common exponents may lie outside the range of exp.
+        let terms = [C::ONE, C::new(residual(), residual()), -C::ONE].map(|z| exact(z, scale));
+        let sum = bounded::sum(&terms, &coeff).unwrap();
+        let expected = C::new(residual(), residual());
+        // Two log scale alignments at absolute exponents up to 1000.
+        assert!((sum.value.materialize(-scale) - expected).norm() <= 4e-13 * expected.norm());
+    }
+    // A sub-ulp residual is unresolved. Both products and summation
+    // contribute 32 eps per unit magnitude, then the discarded center
+    // enlarges the radius. Even a zero center carries this into the next sum.
+    let small = 2f64.powi(-60);
+    let terms = [1., small, -1.].map(|x| exact(C::from(x), 0.));
+    let sum = bounded::sum(&terms, &coeff).unwrap();
+    assert!(sum.value.is_zero() && sum.unresolved());
+    let radius = 4. * bounded::ROUND + small;
+    assert!((sum.log_error.exp() - radius).abs() < 3e-14 * radius);
+    let next = bounded::sum(&[sum, exact(C::from(small), 0.)], &coeff[..2]).unwrap();
+    assert!(next.unresolved());
+    let zero = bounded::sum(&[Bounded::ZERO], &coeff[..1]).unwrap();
+    assert!(zero.value.is_zero() && !zero.unresolved());
 }
