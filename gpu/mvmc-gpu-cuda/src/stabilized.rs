@@ -443,6 +443,7 @@ impl CanonicalLanczos {
         // Precompute diagonal factors in the same order as the CPU evaluator.
         // Every spin-site occupation key indexes two doubles, then the shared
         // Slater planes, complex projection weights and sparse operators follow.
+        let diagonal = (!independent).then(|| mvmc_core::lanczos::ClassicDiagonal::new(&data));
         let mut packed = vec![0.; 2 * keys];
         let mut counts = vec![0; projection.n_proj];
         let mut num = vec![0; 2 * ns];
@@ -453,8 +454,9 @@ impl CanonicalLanczos {
             }
             mvmc_core::sampling::make_proj_cnt(&mut counts, &num, &data);
             packed[2 * key] = mvmc_core::sampling::log_proj_val(&counts, &data);
-            packed[2 * key + 1] =
-                mvmc_core::observables::calculate_hamiltonian_diagonal(&num, &data).re;
+            if let Some(diagonal) = &diagonal {
+                packed[2 * key + 1] = diagonal.evaluate(&num)?;
+            }
         }
         mvmc_core::qp::init_qp_weight(&mut data);
         let mut state = VmcOptimizationState::zeros(
@@ -484,7 +486,9 @@ impl CanonicalLanczos {
                 }
                 pack_strings(&data, ns, true, &mut packed)?;
             }
-            potential::pack(&data, &mut packed)?;
+            // Independent operators include all contributions in their strings.
+            let terms = diagonal.as_ref().map_or(&[][..], |d| d.terms());
+            potential::pack_layout(&data, &mut packed, Some(terms))?;
             0
         } else {
             // Use the CPU operator visitor for signs, Pauli zeros and ordering.
