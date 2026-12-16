@@ -47,36 +47,20 @@ __device__ KrylovValue canonical_combine(const KrylovValue* x, const rcx* coeff,
 // for the physical images H Psi and H H' Psi. A cancelled stream keeps
 // its error radius, including when the compensated center is zero.
 struct IndependentImage {
-  rcx sum = {}, correction = {};
-  double peak = log(0.), error = log(0.);
+  KrylovSum center;
+  double error = log(0.);
 
   __device__ void add(KrylovValue x, rcx weight, double scale) {
     if (rc_zero(weight)) return;
     const double mag = rc_abs(weight), w = log(mag) + scale;
     error = radius_sum(error, w + radius_sum(x.log_error, x.log_abs + log(krylov_round)));
-    if (rc_zero(x.phase)) return;
-    const double t = x.log_abs + w;
-    const rcx phase = rc_mul(x.phase, rc(weight.re/mag, weight.im/mag));
-    if (t > peak) {
-      const double factor = exp(peak-t);
-      sum = rc_scale(sum, factor);
-      correction = rc_scale(correction, factor);
-      peak = t;
-    }
-    const rcx term = rc_scale(phase, exp(t-peak));
-    const rcx next = rc_add(sum, term);
-    const rcx residual = rc_abs(sum) >= rc_abs(term)
-      ? rc_add(rc_sub(sum, next), term) : rc_add(rc_sub(term, next), sum);
-    correction = rc_add(correction, residual);
-    sum = next;
+    center.add(x, weight, scale, true);
   }
 
   __device__ KrylovValue value() const {
-    const rcx z = rc_add(sum, correction);
-    const double mag = rc_abs(z);
-    if (!mag) return {rc(0.,0.),log(0.),error};
-    const double t = peak + log(mag);
-    return {rc(z.re/mag,z.im/mag),t,radius_sum(error, t + log(4*krylov_round))};
+    KrylovValue x = center.value();
+    x.log_error = radius_sum(error, x.log_abs + log(4*krylov_round));
+    return x;
   }
 };
 

@@ -15,18 +15,22 @@ pub struct ClassicHamiltonian {
     exchange: Vec<ExchangeTerm>,
 }
 
+pub(super) fn add_real(sum: &mut f64, correction: &mut f64, value: f64) {
+    let next = *sum + value;
+    *correction += if sum.abs() >= value.abs() {
+        (*sum - next) + value
+    } else {
+        (value - next) + *sum
+    };
+    *sum = next;
+}
+
 // C add_real. Keep the two components separate and reject intermediate
 // overflow even if the remaining terms would cancel it.
 pub(super) fn sum(values: impl Iterator<Item = f64>) -> Result<f64, String> {
     let (mut total, mut correction) = (0.0_f64, 0.0);
     for x in values {
-        let next = total + x;
-        correction += if total.abs() >= x.abs() {
-            (total - next) + x
-        } else {
-            (x - next) + total
-        };
-        total = next;
+        add_real(&mut total, &mut correction, x);
         if !total.is_finite() || !correction.is_finite() {
             return Err("nonfinite stabilized coupling sum".into());
         }

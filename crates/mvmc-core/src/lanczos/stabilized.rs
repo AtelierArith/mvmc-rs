@@ -5,6 +5,7 @@ mod bounded;
 #[cfg(test)]
 mod cancellation_tests;
 mod canonical;
+mod products;
 mod rows;
 pub(crate) use rows::compare_destinations;
 pub use rows::{ClassicRows, IndependentRows};
@@ -357,7 +358,8 @@ impl Schedule {
         let n = self.n;
         let floor = EPS * if self.independent { 1. } else { (n + 1) as f64 };
         chain.advance(model, log_scale, floor, self.warm)?;
-        let mut m = vec![C::ZERO; self.blocks * 3 * n * n];
+        let width = 3 * n * n;
+        let mut m = vec![products::Sum::default(); self.blocks * width];
         for i in 0..self.samples {
             let log = chain.advance(model, log_scale, floor, self.interval)?;
             if !self.leader {
@@ -375,17 +377,16 @@ impl Schedule {
                 basis[k] = v[k].materialize(factor);
                 image[k] = h[k].materialize(factor);
             }
-            let start = self.block(i) * 3 * n * n;
-            for j in 0..n {
-                for k in 0..n {
-                    let idx = start + j + k * n;
-                    m[idx] += basis[j].conj() * basis[k];
-                    m[idx + n * n] += basis[j].conj() * image[k];
-                    m[idx + 2 * n * n] += image[j].conj() * image[k];
-                }
-            }
+            let start = self.block(i) * width;
+            products::accumulate(
+                &mut m[start..start + width],
+                &basis[..n],
+                &image[..n],
+                self.independent,
+            );
         }
-        Ok((m, terms))
+        // C folds compensation into each local block before the MPI reduction.
+        Ok((m.into_iter().map(products::Sum::value).collect(), terms))
     }
     fn measure(
         &self,

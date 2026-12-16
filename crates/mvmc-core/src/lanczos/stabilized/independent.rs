@@ -8,6 +8,16 @@ use super::{
 
 pub(super) const NONFINITE: &str = "independent power-Lanczos failed: nonfinite value";
 
+pub(super) fn add_complex(sum: &mut C, correction: &mut C, value: C) {
+    let next = *sum + value;
+    *correction += if sum.norm() >= value.norm() {
+        (*sum - next) + value
+    } else {
+        (value - next) + *sum
+    };
+    *sum = next;
+}
+
 struct Stream {
     sum: C,
     correction: C,
@@ -43,13 +53,7 @@ impl Stream {
             self.scale = log_abs;
         }
         let term = phase * (log_abs - self.scale).exp();
-        let next = self.sum + term;
-        self.correction += if self.sum.norm() >= term.norm() {
-            (self.sum - next) + term
-        } else {
-            (term - next) + self.sum
-        };
-        self.sum = next;
+        add_complex(&mut self.sum, &mut self.correction, term);
     }
 
     // accumulator_finish keeps even a small nonzero center until the
