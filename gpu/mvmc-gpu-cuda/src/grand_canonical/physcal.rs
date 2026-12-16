@@ -551,8 +551,7 @@ impl Plan {
         // SAFETY: one walker per block with its own scratch and bounded
         // tape column. Each sector is even and within the orbital capacity.
         unsafe {
-            exec.zero_bytes(exec.ptr(&sums)?, sums.byte_len())?;
-            exec.zero_bytes(exec.ptr(&error)?, 4)?;
+            // Only the chain's fresh counter is reused across bins.
             exec.zero_bytes(exec.ptr(fresh)?, 4)?;
             exec.launch(
                 module.function(KERNELS[0])?,

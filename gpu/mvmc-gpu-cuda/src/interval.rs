@@ -19,6 +19,8 @@
 use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer};
 use tenferro_tensor::Engine;
 
+#[cfg(test)]
+mod prepare_tests;
 pub(crate) mod resident;
 pub use resident::{ResidentFailure, ResidentInterval};
 
@@ -302,16 +304,10 @@ impl IntervalSampler {
         let n2 = geom.n2();
         let nplanes = w * nqp;
         let occ_host = occupancy(host.ele, &geom);
-        let logip_host: Vec<f64> = if upload_tables {
-            (0..w)
-                .map(|k| f64_log_ip(&host.pf[k * nqp..(k + 1) * nqp], host.weights))
-                .collect()
-        } else {
-            vec![0.0; w]
-        };
-        let zeros_i32 = vec![0i32; w];
-
         with_raw_exec(backend, "mvmc.interval.prepare", |exec| {
+            // Both RawExec allocation helpers use tenferro 0.14 alloc_output,
+            // which zero-fills on this stream even when reusing device memory.
+            // Counters and any tables awaiting a rebuild start at zero.
             let ele = exec.alloc_bytes(w * n * 4)?;
             let occ = exec.alloc_bytes(w * 2 * nsite * 4)?;
             let inv = exec.alloc_f64(w * nqp * n * n * lanes)?;
@@ -345,23 +341,18 @@ impl IntervalSampler {
                 exec.upload(exec.ptr(&ele)?, host.ele)?;
                 exec.upload(exec.ptr(&occ)?, &occ_host)?;
                 if upload_tables {
+                    let logip_host: Vec<_> = (0..w)
+                        .map(|k| f64_log_ip(&host.pf[k * nqp..(k + 1) * nqp], host.weights))
+                        .collect();
                     exec.upload(exec.ptr(&inv)?, host.inv)?;
                     exec.upload(exec.ptr(&pf)?, host.pf)?;
-                } else {
-                    exec.zero_bytes(exec.ptr(&inv)?, w * nqp * n * n * 8 * lanes)?;
-                    exec.zero_bytes(exec.ptr(&pf)?, w * nqp * 8 * lanes)?;
+                    exec.upload(exec.ptr(&logip)?, &logip_host)?;
                 }
-                exec.upload(exec.ptr(&aw)?, &zeros_i32)?;
-                exec.upload(exec.ptr(&logip)?, &logip_host)?;
                 exec.upload(exec.ptr(&slater)?, host.slater)?;
                 exec.upload(exec.ptr(&weights)?, host.weights)?;
                 exec.upload(exec.ptr(&gutz)?, host.gutz)?;
                 exec.upload(exec.ptr(&jast)?, host.jast)?;
                 exec.upload(exec.ptr(&params)?, host.params)?;
-                exec.upload(exec.ptr(&hop_off)?, &zeros_i32)?;
-                exec.upload(exec.ptr(&hops_done)?, &zeros_i32)?;
-                exec.upload(exec.ptr(&rebuild)?, &zeros_i32)?;
-                exec.upload(exec.ptr(&accepts)?, &zeros_i32)?;
             }
             Ok(Self {
                 geom,
@@ -417,9 +408,9 @@ impl IntervalSampler {
 
     /// Reset every walker to `hop_off = 0` (call before a fresh sweep over the same tape).
     pub fn reset_offsets<B: Engine + ?Sized>(&self, backend: &mut B) -> Result<(), String> {
-        let zeros = vec![0i32; self.geom.walkers];
         with_raw_exec(backend, "mvmc.interval.reset", |exec| unsafe {
-            exec.upload(exec.ptr(&self.hop_off)?, &zeros)
+            // This buffer survives sweeps, so it still needs an explicit reset.
+            exec.zero_bytes(exec.ptr(&self.hop_off)?, self.geom.walkers * 4)
         })
         .map_err(|e| e.to_string())
     }

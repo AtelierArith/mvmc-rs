@@ -450,7 +450,6 @@ impl GcLanczos {
                 // Streaming stores three values per sample and keeps errors local.
                 // Each statistical block holds 12 ordered complex sums.
                 unsafe {
-                    exec.zero_bytes(exec.ptr(&output)?, allocation * 8)?;
                     if !self.streamed {
                         exec.launch(
                             module.function("gc_pl_base")?,

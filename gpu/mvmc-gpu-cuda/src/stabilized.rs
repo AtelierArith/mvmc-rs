@@ -685,7 +685,6 @@ impl CanonicalLanczos {
                 // sampled chain has a disjoint series, result and optional
                 // checkpoint. Streamed powers use a separate stride per chain.
                 unsafe {
-                    exec.zero_bytes(exec.ptr(&output)?, FINAL_LEN * self.chains * 8)?;
                     exec.upload(exec.ptr(&model)?, &self.packed)?;
                     let trace_ptr = trace
                         .as_ref()
