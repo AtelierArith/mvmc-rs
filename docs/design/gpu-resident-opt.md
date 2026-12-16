@@ -480,6 +480,13 @@ real-path omission in C 1.4.0 is historical.
   2π from the principal logs cancel. The kernels apply the ratio to one- and
   two-move operators (right pair first), so energies, Green functions and the
   full-Pfaffian fallback include it.
+- For same-spin `c†ᵢ cⱼ c†ₖ cₗ`, C 1.5.0 `GreenFunc2` reduces a surviving
+  term with `j=k` to `l→i` and one with `i=l` to `j→k` with a minus sign
+  (#1124). The Pfaffian slot permutation supplies the sign. Both CUDA paths
+  apply only the reduced hop to the saved field. Passing through the shared
+  site can lose a unit bias when its charge coupling is 2⁵⁴. This local
+  choice of indices depends on fermionic operator order and needs no
+  tensor contraction, global scratch or additional tenferro launch.
 - `opt_rbm_diff` uses the C `RBMDiff` order for tied indices. Complex mode
   writes both O and i O to the stacked real and imaginary rows consumed by
   the tenferro SR products. After SR the gauge leaves RBM unchanged and

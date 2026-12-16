@@ -917,3 +917,152 @@ fn resident_charge_rbm_without_bias_has_only_coupling_derivatives() {
     })
     .unwrap();
 }
+
+// C 1.5.0 locgrn(_real).c reduces same-spin contractions before UpdateRBMCnt.
+// Test the production energy kernels directly with one exactly invertible plane.
+#[test]
+#[ignore = "requires CUDA for repeated-site RBM ratios"]
+fn resident_rbm_repeated_sites_use_one_hop() {
+    let mut all_errors = Vec::new();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for complex in [false, true] {
+        let bias = Complex64::new(1., if complex { 0.25 } else { 0. });
+        let lanes = if complex { 2 } else { 1 };
+        let (values, field) = with_raw_exec(&mut backend, "rbm.repeated", |exec| {
+            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+            let scalar = |x: &[f64]| {
+                let mut a = vec![0.; x.len() * lanes];
+                for (dst, &src) in a.chunks_exact_mut(lanes).zip(x) {
+                    dst[0] = src;
+                }
+                upload_f64(exec, &a)
+            };
+            // Up at 0,3 and down at 1,2. Site 1 contributes zero charge.
+            // Adding or subtracting its coupling in a spurious intermediate
+            // hop loses the real bias in binary64.
+            let cfg = upload(exec, &[0, 3, 1, 2])?;
+            let occ = upload(exec, &[1, 0, 0, 1, 0, 1, 1, 0])?;
+            let map = upload(exec, &[0, -1, -1, 1, -1, 2, 3, -1])?;
+            let ops = [
+                [2, 1, 0, 1, 0, 0, 2], // j=k, up 0->2
+                [1, 2, 1, 3, 1, 1, 2], // i=l, minus down 2->3
+                [2, 0, 0, 3, 2, 1, 2], // distinct spins, both hops required
+                [2, 0, 0, 0, 0, 0, 1], // direct up 0->2
+                [0, 0, 0, 0, 0, 0, 1], // occupied number operator
+                [1, 1, 0, 0, 0, 0, 1], // empty number operator
+            ];
+            let terms = ops.len();
+            let ops = upload(exec, &ops)?;
+            let mut table = vec![-1; 16];
+            table.extend([0, 0, 1, 2, 3, 4, -1, -1, -1, -1]);
+            let rbm = upload(exec, &table)?;
+            let mut wt = vec![0.; 5 * lanes];
+            wt[..lanes].copy_from_slice(&[bias.re, bias.im][..lanes]);
+            wt[2 * lanes] = 2f64.powi(54);
+            wt[3 * lanes] = 0.25;
+            wt[4 * lanes] = 0.5;
+            let weights = upload_f64(exec, &wt)?;
+            let theta = upload_f64(exec, &wt[..lanes])?;
+            // Pairing submatrix for the occupied slots is I₂, hence
+            // Pf([0,I;-I,0])=-1 and inverse [0,-I;I,0].
+            let mut slater = [0.; 64];
+            for (u, d) in [(0, 1), (2, 1), (2, 2), (3, 2), (3, 3)] {
+                slater[u * 8 + d + 4] = 1.;
+                slater[(d + 4) * 8 + u] = -1.;
+            }
+            let slater = scalar(&slater)?;
+            let inv = scalar(&[
+                0., 0., -1., 0., 0., 0., 0., -1., 1., 0., 0., 0., 0., 1., 0., 0.,
+            ])?;
+            let pf = scalar(&[-1.])?;
+            let one = scalar(&[1.])?;
+            let gutz = upload(exec, &[-1; 4])?;
+            let error = upload(exec, &[0])?;
+            let valid = upload(exec, &[1])?;
+            let out = exec.alloc_f64(terms * lanes)?;
+            let mut args = vec![
+                p(&out)?,
+                p(&ops)?,
+                p(&cfg)?,
+                p(&occ)?,
+                p(&map)?,
+                p(&pf)?,
+                p(&gutz)?,
+                Arg::P(0),
+                Arg::P(0),
+                p(&slater)?,
+                p(&one)?,
+                p(&inv)?,
+                p(&pf)?,
+                i(4),
+                i(2),
+                i(1),
+                i(0),
+                i(0),
+                i(terms),
+                i(1),
+                p(&error)?,
+                p(&valid)?,
+            ];
+            if complex {
+                args.extend([i(0), i(0)]);
+            }
+            args.extend([
+                Arg::P(0),
+                i(0),
+                i(0),
+                p(&rbm)?,
+                p(&weights)?,
+                p(&theta)?,
+                i(1),
+            ]);
+            if !complex {
+                args.extend([i(0), i(0)]);
+            }
+            args.push(Arg::P(0));
+            let name = if complex {
+                "opt_energy_terms_c"
+            } else {
+                "opt_energy_terms"
+            };
+            let mut values = vec![0f64; terms * lanes];
+            let mut field = vec![0f64; lanes];
+            // SAFETY: one warp per operator. Null tables are disabled by
+            // zero counts and absent Gutzwiller indices. One scalar per field.
+            unsafe {
+                exec.launch(
+                    module.function(name)?,
+                    (1, 1, 1),
+                    32 * terms as u32,
+                    0,
+                    &args,
+                )?;
+                exec.download(&mut values, exec.ptr(&out)?)?;
+                exec.download(&mut field, exec.ptr(&theta)?)?;
+            }
+            Ok((values, field))
+        })
+        .unwrap();
+        let read = |x: &[f64]| Complex64::new(x[0], if complex { x[1] } else { 0. });
+        // Each reduced pairing determinant is one. C GreenFunc2 introduces
+        // a minus for i=l and conjugates the complete ratio.
+        let mut errors = vec![];
+        for (v, (shift, sign)) in values.chunks_exact(lanes).zip([
+            (0.25, 1.),
+            (0.25, -1.),
+            (0.5, 1.),
+            (0.25, 1.),
+            (0., 1.),
+            (0., 0.),
+        ]) {
+            let want = ((bias + shift).cosh() / bias.cosh()).conj() * sign;
+            errors.push((read(v) - want).norm());
+        }
+        // Unit-conditioned plane, dyadic fields and one complex cosh ratio.
+        assert!((read(&field) - bias).norm() < f64::EPSILON);
+        eprintln!("complex={complex} {values:?} errors={errors:?}");
+        all_errors.extend(errors);
+    }
+    assert!(all_errors.iter().all(|&e| e < 64. * f64::EPSILON));
+}

@@ -185,11 +185,10 @@ __device__ rcx opt_rbm_log_ratio_c(const int* op, const int* payload, const int*
       z = rc_add(z, resident_rbm_log_cosh_ratio(moved, theta[h]));
     }
   } else {
-    const bool two = op[6] == 2;
-    const int ri[2] = {two ? op[4] : op[1], op[1]}, rj[2] = {two ? op[3] : op[0], op[0]};
-    const int spin[2] = {two ? op[5] : op[2], op[2]};
-    z = resident_rbm_hidden_delta(rbm, wt, theta, ns, nh, ri, rj, spin, two + 1, lane, 32);
-    if (!lane) z = rc_add(z, resident_rbm_phys_delta(rbm, wt, ns, ri, rj, spin, two + 1));
+    int ri[2], rj[2], spin[2];
+    const int hops = opt_rbm_hops(op, ri, rj, spin);
+    z = resident_rbm_hidden_delta(rbm, wt, theta, ns, nh, ri, rj, spin, hops, lane, 32);
+    if (!lane) z = rc_add(z, resident_rbm_phys_delta(rbm, wt, ns, ri, rj, spin, hops));
   }
   return rc_warp_sum(z);
 }
