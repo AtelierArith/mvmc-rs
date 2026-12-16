@@ -1512,6 +1512,7 @@ fn lanczos_repair_growth_and_zero_recovery() {
     // One up electron hops from 0 to 1. Perturb the cached Pfaffians only:
     // the inverse still gives the exact ratio, but a direct factor sees
     // the actual endpoint. The second component must survive a q=0 refresh.
+    let mut windows = Vec::new();
     for (name, old, end, drift, reference, floor, mask) in [
         ("none", 1., 2., 1., 1., 1., 0),
         ("reference", 1., 2., 1.5, 0.0001, 1., 1),
@@ -1583,7 +1584,9 @@ fn lanczos_repair_growth_and_zero_recovery() {
                 let mut data = [0f64; 16];
                 data[8..12].copy_from_slice(&[reference, 1., floor, 1.]);
                 let buf = exec.alloc_bytes(128)?;
+                // SAFETY: one i32 window counter and the 16-word history.
                 unsafe {
+                    exec.upload(exec.ptr(&r.sampler.aw)?, &[1i32])?;
                     exec.upload(exec.ptr(&buf)?, &data)?;
                 }
                 Ok(buf)
@@ -1596,6 +1599,13 @@ fn lanczos_repair_growth_and_zero_recovery() {
             continue;
         }
         let result = r.snapshot(&mut backend).unwrap();
+        // C vmcmake_real.c resets the window on either direct rebuild.
+        // A selective refresh alone still counts as one accepted move.
+        windows.push((
+            name,
+            result.aw[0],
+            if recovered || rollback { 0 } else { 2 },
+        ));
         let accepted = i32::from(!rollback);
         assert_eq!(
             result.ele,
@@ -1685,6 +1695,10 @@ fn lanczos_repair_growth_and_zero_recovery() {
         let logip = (result.pf[0] + result.pf[1]).abs().ln();
         assert!((result.logip[0] - logip).abs() < 1e-13, "{name}");
     }
+    assert!(
+        windows.iter().all(|(_, actual, want)| actual == want),
+        "case, actual, expected: {windows:?}"
+    );
 }
 
 #[test]

@@ -949,6 +949,7 @@ __device__ __forceinline__ void interval_hop_impl(
       }
     }
     if (mvw[5] && !mvw[7]) {
+      bool rebuilt_current = false;
       if (repair) {
         if (tid == 0) refresh = hist.select(pf_w, pfnew);
         __syncthreads();
@@ -988,6 +989,10 @@ __device__ __forceinline__ void interval_hop_impl(
               refresh = ok && !attempt && isinf(direct) && direct < 0.;
               if (ok && isfinite(direct)) {
                 hist.reset(pf_w);
+                // vmcmake_real.c resets nAccept on both direct recovery
+                // and rollback. Only thread zero owns the rebuild window.
+                window = 0;
+                rebuilt_current = true;
                 hist.count(6 + attempt);
                 out[0] = direct;
                 if (attempt) {
@@ -1006,7 +1011,7 @@ __device__ __forceinline__ void interval_hop_impl(
         else if (mvw[5]) {
           log_old = out[0];
           ++accepted;
-          if (++window > nsite) mvw[6] = 1;
+          if (!rebuilt_current && ++window > nsite) mvw[6] = 1;
         }
       }
       __syncthreads();

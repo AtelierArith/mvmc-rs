@@ -64,6 +64,9 @@ the pre-repair reference and resetting the minimum to the new value.
 Full factorization resets both. On a nonfinite repaired log overlap the
 block directly refactors the proposal. Only a successful factorization
 with zero total overlap rolls back both the configuration and tables.
+Both direct recovery and rollback reset the accepted-move counter for
+the periodic rebuild to zero, as in C 1.5.0 vmcmake_real.c. A recovered
+acceptance still counts toward the total accepted moves.
 A failed factorization stops the run even for finite total overlap.
 
 For the first Lanczos step, the initial candidate check also tests the
