@@ -254,6 +254,8 @@ impl CanonicalReport {
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     pub trace: Vec<u64>,
+    #[cfg(test)]
+    pub first_chain_energy: Option<Vec<f64>>,
     /// Shared compact table or the first chain’s streamed columns.
     pub powers: Vec<f64>,
     pub scales: Vec<f64>,
@@ -892,6 +894,11 @@ impl CanonicalLanczos {
                 exec.download(&mut values, exec.ptr(&output)?)?;
                 if let (Some(diag), Some(trace)) = (diagnostics.take(), trace.as_ref()) {
                     diag.trace.resize(trace_len, 0);
+                    #[cfg(test)]
+                    if let Some(energy) = &mut diag.first_chain_energy {
+                        energy.resize(self.samples, 0.);
+                        exec.download(energy, exec.ptr(&series)?)?;
+                    }
                     let mut bounded = vec![0.; self.keys * 16];
                     exec.download(&mut diag.trace, exec.ptr(trace)?)?;
                     exec.download(&mut bounded, exec.ptr(&powers)?)?;

@@ -28,12 +28,14 @@ initialization or a fatal error on a later proposal.
 
 ## CUDA checks
 
-The compact and streamed tests compare the failure mask, committed RNG state
-and draw count with the last C trace row. For same, the selected eigenvalue
-is −1 on every sampleable state. CUDA obtains a constant series, so test the
-analytic tau = 0.5 and ESS = 256 separately. C reports tau ≈ 0.608 and
-ESS ≈ 210.67 for its slightly varying series. The other report columns and
-all successful nonconstant cases use the checked-in C reports.
+The near_scaled and near_mixed controls in ../krylov_1167 compare the
+mask, committed RNG state and draw count at failure against C. The exact
+scaled and mixed cancellations follow the #1167 exception documented in
+docs/NUMERICAL_COMPARISONS.md and use the clean control. For same, check
+every local energy against the eigenvalue −1. C reports tau ≈ 0.608 and
+ESS ≈ 210.67. Roundoff in a nearly constant series can change both values,
+so the test independently evaluates the initial positive sequence for the
+measured CUDA series. The other report columns use the C reference.
 
 The streamed path evaluates both physical images at every final proposal
 to catch a failed candidate even when it would not be saved. Only coefficient

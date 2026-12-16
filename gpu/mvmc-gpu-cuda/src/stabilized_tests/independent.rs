@@ -31,7 +31,10 @@ fn stabilized_independent_cancellation_matches_c() {
             .data;
         for limit in [64, 0] {
             let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
-            let mut diag = Diagnostics::default();
+            let mut diag = Diagnostics {
+                first_chain_energy: (name == "same").then(Vec::new),
+                ..Diagnostics::default()
+            };
             let outcome = model.execute(&mut engine, None, Some(&mut diag));
             if name.starts_with("near_") {
                 let Some(err) = outcome.err() else {
@@ -53,12 +56,15 @@ fn stabilized_independent_cancellation_matches_c() {
                 let expected =
                     report_fields(&fs::read_to_string(dir.join("zvo_pl_out_001.dat")).unwrap());
                 if name == "same" {
-                    // H = H′, all sampleable states have E = -1. GPU energies
-                    // are constant. C has ulp-scale fluctuations around -1.
+                    // H = H′. Check every sample against the eigenvalue.
+                    // Roundoff around -1 changes the normalized autocorrelation.
                     let actual = report_fields(&report.format_report());
                     check_numeric(name, &actual[..6], &expected[..6]);
                     check_numeric(name, &actual[8..], &expected[8..]);
-                    check_numeric("constant chain", &actual[6..8], &[0.5, 256.]);
+                    let series = diag.first_chain_energy.unwrap();
+                    check_numeric("eigenstate", &series, &[-1.; 256]);
+                    let g = inefficiency(&series);
+                    check_numeric("Geyer", &actual[6..8], &[g / 2., 256. / g]);
                     assert!(report.fit.residual < 1e-12);
                     assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
                 } else {
@@ -154,4 +160,27 @@ fn stabilized_independent_exact_zero_uses_equivalent_control() {
             );
         }
     }
+}
+
+// Scalar initial-positive-sequence check for the measured chain. The
+// common covariance divisor cancels in the ratio.
+fn inefficiency(x: &[f64]) -> f64 {
+    if x.iter().all(|v| *v == x[0]) {
+        return 1.;
+    }
+    let mean = x.iter().sum::<f64>() / x.len() as f64;
+    let centered: Vec<_> = x.iter().map(|v| v - mean).collect();
+    let cov = |lag| {
+        centered
+            .iter()
+            .zip(centered.iter().skip(lag))
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+    };
+    let positive = (0..x.len())
+        .step_by(2)
+        .map(|k| cov(k) + cov(k + 1))
+        .take_while(|p| *p > 0.)
+        .sum::<f64>();
+    (2. * positive / cov(0) - 1.).max(1.)
 }
