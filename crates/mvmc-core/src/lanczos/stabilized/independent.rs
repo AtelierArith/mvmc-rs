@@ -85,13 +85,46 @@ pub(super) fn basis(model: &Canonical<'_>, x: &[usize]) -> Result<[Bounded; 2], 
     Ok([psi, image])
 }
 
-pub(super) fn image(model: &Canonical<'_>, x: &[usize]) -> Result<([Bounded; 2], usize), String> {
+// Julia-mVMC #140. The C stream can attach an error disk to a zero
+// operator row. Only discard it if a single destination factors out
+// and every addition of its signed coefficients is exact.
+#[derive(Default)]
+struct RowSum {
+    destination: Option<Vec<usize>>,
+    weight: C,
+}
+
+impl RowSum {
+    fn add(&mut self, y: &[usize], w: C) -> bool {
+        let first = self.destination.get_or_insert_with(|| y.to_vec());
+        if first != y {
+            return false;
+        }
+        // Knuth TwoSum, component by component. A lost low part is
+        // disqualifying even when subsequent terms round the sum to zero.
+        let next = self.weight + w;
+        let b = next - self.weight;
+        let a = next - b;
+        let residual = (self.weight - a) + (w - b);
+        self.weight = next;
+        next.is_finite() && residual == C::ZERO
+    }
+}
+
+pub(super) fn image(
+    model: &Canonical<'_>,
+    x: &[usize],
+    final_chain: bool,
+) -> Result<([Bounded; 2], usize), String> {
+    let mut exact = final_chain;
+    let mut row = RowSum::default();
     let mut r = [Stream::EMPTY, Stream::EMPTY];
     let mut status = Ok(());
     let count = visit_canonical_row(model.data, x, false, |y, w| {
         if status.is_err() {
             return;
         }
+        exact = exact && row.add(y, w);
         match basis(model, y) {
             Ok(values) => {
                 for (stream, value) in r.iter_mut().zip(values) {
@@ -102,7 +135,12 @@ pub(super) fn image(model: &Canonical<'_>, x: &[usize]) -> Result<([Bounded; 2],
         }
     });
     status?;
-    Ok((r.map(Stream::finish), 2 * count))
+    let values = if exact && row.weight == C::ZERO {
+        [Bounded::ZERO; 2]
+    } else {
+        r.map(Stream::finish)
+    };
+    Ok((values, 2 * count))
 }
 
 pub(super) fn final_value(
@@ -111,7 +149,7 @@ pub(super) fn final_value(
     coeff: &[Amplitude],
 ) -> Result<FinalValue, String> {
     let q = basis(model, x)?;
-    let (r, _) = image(model, x)?;
+    let (r, _) = image(model, x, true)?;
     let amp = bounded::sum(&q, coeff)?;
     let image = bounded::sum(&r, coeff)?;
     // Lines 832–845 and independent_driver.c:358. Both absent and
@@ -126,4 +164,16 @@ pub(super) fn final_value(
         amp.value,
         image.value.ratio(amp.value),
     ))
+}
+
+#[test]
+fn stabilized_exact_row_requires_one_destination_and_no_lost_bits() {
+    let mut row = RowSum::default();
+    assert!(row.add(&[1], C::new(1., -1.)));
+    assert!(!row.add(&[2], C::new(-1., 1.)));
+    for w in [C::from(2f64.powi(-54)), C::new(0., -2f64.powi(-54))] {
+        let mut row = RowSum::default();
+        assert!(row.add(&[1], C::new(1., -1.)));
+        assert!(!row.add(&[1], w));
+    }
 }

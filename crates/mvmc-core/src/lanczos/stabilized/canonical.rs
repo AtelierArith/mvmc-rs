@@ -206,7 +206,7 @@ impl Model for Canonical<'_> {
         if self.prime.is_none() {
             return Ok((v[1..].to_vec(), 0));
         }
-        let (image, count) = independent::image(self, x)?;
+        let (image, count) = independent::image(self, x, false)?;
         Ok((image.map(|r| r.value).to_vec(), count))
     }
 }

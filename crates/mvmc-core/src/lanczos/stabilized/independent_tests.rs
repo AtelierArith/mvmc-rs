@@ -29,22 +29,20 @@ pub(super) fn record(x: &[usize], rng: Rng, trial: FinalValue, uniform: Option<f
 
 #[test]
 fn stabilized_independent_cancellation_matches_c_final_draws() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let cancellation = ["scaled", "mixed", "clean", "hollow", "resolved", "same"];
-    let merges = ["split", "spectator", "zero", "directed"];
-    for (fixture, name) in cancellation
-        .into_iter()
-        .map(|n| ("krylov_1165", n))
-        .chain(merges.into_iter().map(|n| ("krylov_1166", n)))
+    for independent_lanczos::Case {
+        name,
+        dir,
+        restart,
+        control,
+    } in independent_lanczos::cases()
     {
-        let dir = root.join(fixture).join(name);
-        let prepared = crate::prepare_phys_cal_from_namelist(
-            dir.join("namelist.def"),
-            root.join("lanczos2_809/real/zqp_opt.dat"),
-            "real",
-            None,
-        )
-        .unwrap();
+        // The asymmetric model is rejected during input validation, before any draws.
+        if name == "asymmetric" {
+            continue;
+        }
+        let prepared =
+            crate::prepare_phys_cal_from_namelist(dir.join("namelist.def"), restart, "real", None)
+                .unwrap();
         TRACE.with_borrow_mut(|t| *t = Some(Vec::new()));
         let result = crate::run::vmc_phys_cal_with_reducer_and_callback(
             prepared,
@@ -53,7 +51,7 @@ fn stabilized_independent_cancellation_matches_c_final_draws() {
             None,
         );
         let rows = TRACE.with_borrow_mut(|t| t.take().unwrap());
-        let status = std::fs::read_to_string(dir.join("status.txt")).unwrap();
+        let status = std::fs::read_to_string(control.join("status.txt")).unwrap();
         if status.trim() == "1" {
             assert_eq!(
                 result.err().as_deref(),
@@ -63,7 +61,7 @@ fn stabilized_independent_cancellation_matches_c_final_draws() {
         } else {
             result.unwrap();
         }
-        let expected = std::fs::read_to_string(dir.join("trace.tsv")).unwrap();
+        let expected = std::fs::read_to_string(control.join("trace.tsv")).unwrap();
         assert_eq!(
             rows.len(),
             expected
@@ -159,3 +157,6 @@ fn stabilized_independent_groups_before_pauli_filter_and_compensates_after() {
         .visit_row(&[0, 3, 4, 5], |_, _| panic!())
         .is_err());
 }
+
+#[path = "../../../../../tests/support/independent_lanczos.rs"]
+mod independent_lanczos;

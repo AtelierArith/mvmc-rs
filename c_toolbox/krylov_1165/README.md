@@ -13,7 +13,7 @@ diff -ru --exclude=README.md tests/fixtures/krylov_1165 "$out"
 ```
 
 The generator verifies sources.sha256 relative to src/mVMC and inserts
-diagnostics before lines 358, 385 and 655 in a private copy of the complete
+diagnostics before lines 358, 385, 644 and 655 in a private copy of the complete
 power_lanczos_independent_driver.c. It recompiles that object and relinks
 with CMake's original flags and objects. The unmodified executable and the
 instrumented executable must agree on exit code and output file, including

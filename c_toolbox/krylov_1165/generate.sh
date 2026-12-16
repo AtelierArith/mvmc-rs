@@ -14,6 +14,7 @@ if [[ ${4:-} == 1166 ]]; then sha256sum -c "$here/../krylov_1166/sources.sha256"
 f=power_lanczos_independent_driver
 sed -e '1i#include <stdio.h>' \
     -e '358i\    fprintf(stderr,"eval %llu %d %d %d %d %d %d %d ",(unsigned long long)words[0],snapshot->amplitude.q[0].state,snapshot->amplitude.q[1].state,snapshot->amplitude.r[0].state,snapshot->amplitude.r[1].state,snapshot->phi.state,snapshot->h_phi.state,status);' \
+    -e '644i\        fprintf(stderr,"terms %llu\\n",(unsigned long long)physical_row_terms);' \
     -e '655i\            fprintf(stderr,"boot %llu %llu %d %d -\\n",(unsigned long long)final_rng.state,(unsigned long long)final_rng.draws,status,final_origin_is_node);' \
     -e '385i\        fprintf(stderr,"step %llu %llu %d %d %.17g\\n",(unsigned long long)rng->state,(unsigned long long)rng->draws,status,proposal_is_node,draw.uniform);' \
     "$f.c" >"$tmp/$f.c"
@@ -32,6 +33,8 @@ cases=(scaled mixed clean hollow same resolved)
 if [[ ${4:-} == 1166 ]]; then
     source "$here/../krylov_1166/cases.sh"
     cases=(clean split spectator zero directed asymmetric)
+elif [[ ${4:-} == 1167 ]]; then
+    cases=(scaled mixed near_scaled near_mixed compact balanced)
 fi
 for name in "${cases[@]}"; do
     mkdir "$out/$name"
@@ -40,8 +43,14 @@ for name in "${cases[@]}"; do
          $1!="Trans" && $1!="CoulombIntra" {print $1,"../../lanczos2_809/real/"$2}' \
         "$base/namelist.def" >namelist.def
     echo 'LsTrans ../ls.def' >>namelist.def
+    restart="$base/zqp_opt.dat"
     case "$name" in
-        mixed|clean|resolved|split|spectator|zero|directed|asymmetric)
+        compact|balanced)
+            x=0
+            if [[ "$name" == balanced ]]; then x=1; fi
+            source "$here/../krylov_1167/two_site.sh"
+            restart=initial.def ;;
+        near_mixed|mixed|clean|resolved|split|spectator|zero|directed|asymmetric)
             echo 'InterAll interall.def' >>namelist.def
             head -5 ../ls.def | sed '2cNInterAll 3' >interall.def
             cat >>interall.def <<'END'
@@ -49,15 +58,17 @@ for name in "${cases[@]}"; do
 1 0 1 0 3 0 3 0 2 0
 2 0 2 0 3 0 3 0 2 0
 END
-            if [[ "$name" == mixed || "$name" == resolved ]]; then
+            if [[ "$name" == mixed || "$name" == near_mixed || "$name" == resolved ]]; then
                 sed -i '2cNInterAll 5' interall.def
                 echo '0 0 0 0 2 0 2 0 1 0' >>interall.def
                 echo '0 0 0 0 2 0 2 0 -1 0' >>interall.def
                 if [[ "$name" == resolved ]]; then sed -i '9s/1 0$/2 0/' interall.def; fi
+                if [[ "$name" == near_mixed ]]; then sed -i '10s/-1 0$/-1.0000000000000002 0/' interall.def; fi
             fi ;;
-        scaled)
+        near_scaled|scaled)
             echo 'Trans trans.def' >>namelist.def
-            sed '6s/1.5/1/;7,9s/-0.5/-1/' ../ls.def >trans.def ;;
+            sed '6s/1.5/1/;7,9s/-0.5/-1/' ../ls.def >trans.def
+            if [[ "$name" == near_scaled ]]; then sed -i '7,9s/-1 0$/-1.0000000000000002 0/' trans.def; fi ;;
         hollow)
             echo 'Trans trans.def' >>namelist.def
             sed '2s/4/1/;6s/1.5/-1/;7,9d' ../ls.def >trans.def ;;
@@ -75,10 +86,10 @@ END
     for exe in "$build/vmc.out" "$tmp/probe.out"; do
         mkdir output
         code=0
-        "$exe" -e namelist.def "$base/zqp_opt.dat" >stdout 2>stderr || code=$?
+        "$exe" -e namelist.def "$restart" >stdout 2>stderr || code=$?
         echo "$code" >output/status.txt
         case "$name" in
-            mixed|scaled|asymmetric)
+            mixed|scaled|asymmetric|balanced|near_mixed|near_scaled)
                 test "$code" -eq 1
                 reason='nonfinite value'
                 if [[ "$name" == asymmetric ]]; then reason='non-Hermitian model'; fi
@@ -93,6 +104,10 @@ END
         cmp "vmc.out.output/$file" "probe.out.output/$file"
         if [[ -s vmc.out.output/$file ]]; then cp "vmc.out.output/$file" "$out/$name/"; fi
     done
+    if [[ ${4:-} == 1167 ]]; then
+        awk '/^terms / {print $2}' stderr >"$out/$name/terms.txt"
+        test -s "$out/$name/terms.txt"
+    fi
     if [[ "$name" == asymmetric ]]; then continue; fi
     if [[ ${4:-} == 1166 && "$name" != clean && "$name" != directed ]]; then
         cmp "$tmp/inputs/clean/stderr" stderr
