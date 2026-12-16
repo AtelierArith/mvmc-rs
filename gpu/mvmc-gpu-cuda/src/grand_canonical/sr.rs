@@ -38,7 +38,7 @@ pub(super) struct Dense {
 }
 
 impl Dense {
-    fn new(exec: &RawExec<'_, '_>, data: &ExpertModeData) -> Result<Self> {
+    pub(super) fn dimension(data: &ExpertModeData) -> Result<usize> {
         let p = &data.modpara;
         let samples = p.nvmc_sample as usize;
         let dim = data
@@ -54,6 +54,14 @@ impl Dense {
         if dim != 2 * (nproj + data.slater_params.len()) {
             return Err(invalid("expected projection and orbital GC parameters"));
         }
+        Ok(dim)
+    }
+
+    fn new(exec: &RawExec<'_, '_>, data: &ExpertModeData) -> Result<Self> {
+        let dim = Self::dimension(data)?;
+        let nproj = data.projection_layout().n_proj;
+        let p = &data.modpara;
+        let samples = p.nvmc_sample as usize;
         let ns = p.nsite as usize;
         let general = data.i_flg_orbital_general != 0;
         let gauss = p.nsp_gauss_leg as usize;
@@ -366,7 +374,9 @@ fn optimize(
     let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
     let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
     let (mut sr, mut chain) = with_kernel_exec(backend, "gc.sr.init", |exec| {
-        Ok((Dense::new(exec, &data)?, plan.chain(exec, &data, replay)?))
+        // The chain preflights both walker storage and dense SR before allocation.
+        let chain = plan.chain(exec, &data, replay)?;
+        Ok((Dense::new(exec, &data)?, chain))
     })
     .map_err(|e| e.to_string())?;
     let steps = data.modpara.nsr_opt_itr_step as usize;

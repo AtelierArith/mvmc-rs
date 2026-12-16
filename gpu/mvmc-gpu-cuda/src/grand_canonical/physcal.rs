@@ -10,6 +10,8 @@ use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer, DeviceRng, Raw
 use tenferro_gpu::cuda::CudaEngine;
 use tenferro_tensor::Result;
 
+mod memory;
+
 const SOURCE: &str = concat!(
     include_str!("../pfaffian_panel.cuh"),
     "\n",
@@ -395,7 +397,6 @@ impl Plan {
         replay: Option<&mut Sfmt19937Rng>,
     ) -> Result<Chain> {
         let count = self.walkers;
-        let state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
         let (sectors, projected, _) =
             mvmc_core::gc::initial_support(data).map_err(|e| invalid(&e))?;
         let spin = if data.i_flg_orbital_general != 0 {
@@ -403,7 +404,6 @@ impl Plan {
         } else {
             projected.map_or(-1, |s| s as i32)
         };
-        let sweeps = self.warm.max(1) + self.saved;
         // One column per walker. Reserve the longest possible bridge path,
         // all C startup attempts and extra rejected bounded draws. The
         // device detects exhaustion instead of discarding a rejection.
@@ -439,18 +439,14 @@ impl Plan {
         } else {
             100 * (2 * self.sites - 2).max(1)
         };
-        let capacity = self
-            .steps
-            .checked_mul(sweeps)
-            .and_then(|n| n.checked_mul(per_move))
-            .and_then(|n| n.checked_add(startup + if spin == -2 { 0 } else { 256 }))
-            .and_then(|n| n.checked_mul(if replay.is_some() { iterations } else { 1 }))
-            .filter(|&n| n <= i32::MAX as usize)
-            .ok_or_else(|| invalid("GC random tape too large"))?;
-        let words = capacity
-            .checked_mul(count)
-            .filter(|&n| n <= isize::MAX as usize / 4)
-            .ok_or_else(|| invalid("GC random tape allocation overflow"))?;
+        let tape = memory::Tape::new(
+            self,
+            per_move,
+            startup + if spin == -2 { 0 } else { 256 },
+            if replay.is_some() { iterations } else { 1 },
+        )?;
+        let words = self.preflight(data, tape, sectors.len())?;
+        let state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
         let cursors = exec.alloc_bytes(4 * count)?;
         // SFMT replay preserves every unused word between updates. The GPU
         // generator advances continuously and refills one bounded slab per step.
@@ -538,12 +534,7 @@ impl Plan {
         let m = model.as_mut().unwrap();
         let (spin, triplet) = (m.spin, m.triplet);
         let weighted = data.modpara.reweight == 1;
-        let fields = 7 + 2 * (self.nop - self.nh) + usize::from(weighted);
-        let local = if data.green_two_ex_indices.is_empty() {
-            0
-        } else {
-            data.green_one_terms.len()
-        };
+        let (fields, local) = self.measurement_shape(data);
         let total = fields
             .checked_add(2 * local)
             .ok_or_else(|| invalid("GC one-body scratch too large"))?

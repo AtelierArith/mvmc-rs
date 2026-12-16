@@ -1039,6 +1039,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA"]
+    fn gc_memory_preflight_rejects_walkers_before_upload() {
+        use tenferro_ext::raw_exec::raw_exec_counters;
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
+        let dir = std::env::temp_dir().join(format!("gc-budget-{}", std::process::id()));
+        copy_fixture_files(&fixture, &dir);
+        let out = dir.join("out");
+        for suffix in ["", "_opt"] {
+            let params = dir.join(format!("modpara{suffix}.def"));
+            // Over 2 TiB of tape, while each column still fits the CUDA index.
+            let text = fs::read_to_string(&params)
+                .unwrap()
+                .replace("NVMCWarmUp 8", "NVMCWarmUp 10000000")
+                .replace("NVMCSample 64", "NVMCSample 4096");
+            fs::write(params, text).unwrap();
+            let list = dir.join(format!("namelist{suffix}.def"));
+            let before = raw_exec_counters();
+            let error = if suffix.is_empty() {
+                run(&[
+                    list.into(),
+                    dir.join("initial.def").into(),
+                    out.clone().into(),
+                ])
+            } else {
+                super::super::opt::run(&[list.into(), out.clone().into()])
+            }
+            .unwrap_err();
+            assert_eq!((raw_exec_counters() - before).upload_calls, 0);
+            for expected in [
+                "CUDA out of memory: 4096 walkers, 4 sites, QP planes=1",
+                "require at least",
+                "bytes free",
+                "Largest walker count dividing NVMCSample",
+            ] {
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(!error.contains("unsupported operation"), "{error}");
+            assert!(!out.exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn physcal_cli_checks_empty_runs_without_cuda() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         for (case, list, parameters) in [
