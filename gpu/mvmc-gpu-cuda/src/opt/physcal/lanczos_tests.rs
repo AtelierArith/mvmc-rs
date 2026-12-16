@@ -9,6 +9,7 @@ mod fsz_singular;
 mod fsz_tape;
 mod guide;
 mod local;
+mod repair_tape;
 mod second;
 mod sector;
 mod sector_tape;
