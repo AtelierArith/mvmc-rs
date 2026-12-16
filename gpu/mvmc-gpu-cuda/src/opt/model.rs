@@ -365,9 +365,6 @@ impl Model {
         let weighted_moves =
             if let Some([exchange_weight, flip_weight, pair_weight]) = data.update_weights {
                 mvmc_expert_parsers::validate_update_weights(&data)?;
-                if flip_weight > 0.0 && nlocal == 0 {
-                    return Err("resident GPU LocalSpinFlip weight requires a local spin".into());
-                }
                 exchange = exchange_weight;
                 flip = flip_weight.min(1.0 - exchange_weight);
                 if pair_weight > 0.0 {

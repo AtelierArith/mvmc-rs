@@ -166,6 +166,11 @@ Spin flips require `OrbitalGeneral` with `2Sz=-1`. Pair flips also require
 one local spin per site, `Nsite>=2` and `Ncond=0`. Opposite-spin pairs
 are rejected. The time log adds `acc_psf` and `n_psf` for explicit weights.
 
+CPU and CUDA require at least one site with `LocSpin=1` for a positive
+`LocalSpinFlip` weight. With general orbitals and no explicit weights, this
+also applies to path 3 and to path 2 with `2Sz=-1`. For exchange alone on
+path 2, set `NUpdateWeight 1` and supply only `Exchange 1`.
+
 ### BackFlow inputs (C 1.5.0)
 
 For real or complex normal and general orbitals on CPU, add both lines to `namelist.def`.
