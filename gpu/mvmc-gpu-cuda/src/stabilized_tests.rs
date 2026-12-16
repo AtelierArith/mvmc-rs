@@ -1404,3 +1404,104 @@ fn stabilized_compact_bootstrap_exhaustion_matches_streamed_and_c() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires CUDA for canonical final chains"]
+fn stabilized_rejects_unresolved_final_cancellation() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut data = load(&cases()[0]);
+    data.coulomb_intra_terms.clear();
+    let up = data.transfer_terms[0];
+    for order in [1, 2] {
+        data.modpara.lanczos_step = order;
+        // C 1.5.0 krylov_1160/trans{1,2}.def, fixed up-spin populations.
+        data.transfer_terms = (0..4)
+            .map(|i| mvmc_expert_parsers::TransferTerm {
+                site1: i,
+                site2: i,
+                value: C::from(if i < order { 1.5 } else { -0.5 }),
+                ..up
+            })
+            .collect();
+        for limit in [64, 0] {
+            let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+            let mut diag = Diagnostics::default();
+            let err = model
+                .execute(&mut engine, None, Some(&mut diag))
+                .err()
+                .expect("unresolved final proposal");
+            assert!(err.contains("amplitude failure"), "{err}");
+            // Order two also fails, but the first unresolved endpoint can
+            // move with rounding of the nearly cancelling coefficients.
+            if order == 1 {
+                let row: Vec<_> = include_str!("../../../tests/fixtures/krylov_1160/order1.tsv")
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .split_whitespace()
+                    .collect();
+                let expected = [2, 10, 11].map(|i| row[i].parse::<u64>().unwrap());
+                let start = diag.trace.len() / 2;
+                assert_eq!(&diag.trace[start..start + 3], &expected);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA for C final-state controls"]
+fn stabilized_final_status_matches_c_controls() {
+    let rows: Vec<Vec<_>> = include_str!("../../../tests/fixtures/krylov_1160/controls.tsv")
+        .lines()
+        .map(|row| row.split_whitespace().collect())
+        .collect();
+    let mut values: Vec<f64> = rows
+        .iter()
+        .flat_map(|r| r[1..4].iter().map(|v| v.parse::<f64>().unwrap()))
+        .collect();
+    let source = crate::stabilized::canonical_kernel(4).0.into_owned()
+        + r#"
+extern "C" __global__ void final_status(double* rows) {
+    double* row = rows + 3*threadIdx.x;
+    KrylovValue v[3];
+    for (int i=0;i<3;++i) v[i] = {rc(row[i] == 0. ? 0. : copysign(1.,row[i]),0.),log(fabs(row[i])),log(0.)};
+    const rcx coeff[] = {rc(1.,0.),rc(-1.,0.)};
+    const double scale[] = {0.,0.};
+    KrylovValue p = canonical_combine(v,coeff,scale,2);
+    KrylovValue h = canonical_combine(v+1,coeff,scale,2);
+    row[0] = rc_zero(p.phase) ? (isfinite(p.log_error) ? 2 : 1) : 0;
+    row[1] = rc_zero(h.phase) ? (isfinite(h.log_error) ? 2 : 1) : 0;
+    row[2] = isnan(canonical_density(p,h)) ? 5 : 0;
+}
+"#;
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut engine, "stabilized.controls", |exec| {
+        let module = crate::load_module(exec, &source, &["final_status"])?;
+        let data = exec.alloc_f64(values.len())?;
+        let p = exec.ptr(&data)?;
+        // SAFETY: each thread replaces one row of three doubles.
+        unsafe {
+            exec.upload(p, &values)?;
+            exec.launch(
+                module.function("final_status")?,
+                (1, 1, 1),
+                rows.len() as u32,
+                0,
+                &[Arg::P(p)],
+            )?;
+            exec.download(&mut values, p)
+        }
+    })
+    .unwrap();
+    for (row, actual) in rows.iter().zip(values.as_chunks::<3>().0) {
+        let expected = [5, 6, 7].map(|i| row[i].parse::<i32>().unwrap());
+        let got = actual.map(|v| v as i32);
+        // The generated SplitMix draw is always below one. The C probe
+        // also exercises invalid caller-supplied draws in its acceptance API.
+        if row[0] == "invalid_draw" {
+            assert_eq!(got[..2], expected[..2]);
+            continue;
+        }
+        assert_eq!(got, expected, "{}", row[0]);
+    }
+}

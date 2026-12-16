@@ -15,8 +15,12 @@ struct StreamedColumn {
 
   __device__ double density(int d, bool independent, const double* scales, const rcx* coeff) const {
     double g = 0.;
-    if (!threadIdx.x) g = coeff ? 2 * krylov_combine(x, coeff, scales, d).log_abs
-                                : krylov_guide(x, independent ? 1 : d, scales, independent);
+    if (!threadIdx.x) {
+      if (!coeff) g = krylov_guide(x, independent ? 1 : d, scales, independent);
+      else if (independent) g = 2 * krylov_combine(x, coeff, scales, d).log_abs;
+      else g = canonical_density(canonical_combine(x, coeff, scales, d),
+                                 canonical_combine(x+1, coeff, scales, d));
+    }
     return streamed_broadcast(g);
   }
 };
@@ -32,7 +36,7 @@ struct StreamedCache {
   // Leave space for the shared Pfaffian matrix and vectors, reductions
   // and ESS. The largest occupation uses 512 words at the input limit.
   static constexpr int slots = canonical_side <= 32 ? 128 :
-                               canonical_side <= 128 ? 32 :
+                               canonical_side <= 128 ? 16 :
                                canonical_side <= 256 ? 8 :
                                canonical_side <= 512 ? 16 :
                                canonical_side <= 1024 ? 8 :
@@ -98,7 +102,7 @@ struct StreamedModel {
       CanonicalBits bits;
       int next;
       rcx weight;
-      KrylovSum sum[3];
+      CanonicalSum sum[3];
       KrylovValue base;
       double diagonal;
     };
@@ -128,11 +132,11 @@ struct StreamedModel {
           row.base = path[depth-1].base;
           row.diagonal = path[depth-1].diagonal;
         } else {
-          row.base = canonical_base(planes, nq, ns, row.bits, scratch);
+          row.base = canonical_base(planes, nq, ns, row.bits, scratch, independent);
           if (!threadIdx.x) {
             double projection;
             streamed_potential_words(potential, ns, row.bits.word, projection, row.diagonal);
-            row.base.log_abs += projection;
+            canonical_project(row.base, projection);
           }
         }
       }
@@ -159,7 +163,7 @@ struct StreamedModel {
       if (!threadIdx.x) {
         for (int k = 0; k < degree-depth; ++k) {
           if (diagonal_last) row.sum[k].add(column.x[k], rc(row.diagonal,0), 0.);
-          column.x[k+1] = row.sum[k].value();
+          column.x[k+1] = row.sum[k].value(independent);
         }
         if (!independent) cache->put(row.bits, degree-depth, column);
         if (depth) for (int k = 0; k <= degree-depth; ++k)
@@ -261,9 +265,23 @@ extern "C" __global__ void streamed_stabilized(
   rcx block = rc(0,0);
   double mean = 0.;
   for (StabilizedSchedule step(warm, interval); step.sample < count; step.advance()) {
-    double u = sector.propose(rng, occ, trial);
+    StabilizedRng proposed = rng;
+    double u = sector.propose(proposed, occ, trial);
     StreamedColumn next = model.evaluate(streamed_bits(trial, ns));
     double g = next.density(d, independent, result, coeff);
+    if (coeff && isnan(g)) {
+      if (!tid) {
+        if (trace) {
+          const CanonicalBits bits = streamed_bits(occ, ns);
+          for (int w = 0; w < words; ++w) trace[w] = bits.word[w];
+          trace[words] = rng.state;
+          trace[words+1] = rng.draws;
+        }
+        result[36] = g;
+      }
+      return;
+    }
+    rng = proposed;
     if (sector.commit(occ, trial, u, density, g)) {
       current = next;
       density = g;

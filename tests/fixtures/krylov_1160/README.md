@@ -58,3 +58,42 @@ The independent Ls driver has its own streaming basis and treats a
 cancelled proposal amplitude as a node (power_lanczos_independent_driver.c
 lines 355–386). GC can invoke exact refinement. Neither uses the classic
 commit-on-success rule.
+
+## Resident CUDA
+
+The compact and streamed canonical kernels carry the log radius through
+each QP sum, projection and Hamiltonian row. A column with four powers
+now uses 16 doubles (128 bytes) instead of 12. The 17–64 site streamed
+cache holds 16 entries to leave room for the bounded columns on RTX 3060.
+The diagnostic readback extracts the original triples. The production
+path keeps the extra fields on the device. Tenferro loads the kernels and
+solves the same small fit. A generic reduction cannot distinguish the
+structural and numerical zeros or implement the per-proposal failure rule.
+
+A failed trial leaves the current configuration and SplitMix state intact.
+The existing final statistics transfer carries the failure status. With
+diagnostics enabled the next trace row records the last committed state.
+The order-one regression checks the same occupation, state and draw count
+as the C failure in both kernels. Order two checks the failure independently
+of which cancellation crosses the threshold first. The CPU and CUDA CLIs
+write only completed stabilized reports. The C executable precreates an
+empty report for the failing bin.
+
+## Cost of tracking numerical zeros on RTX 3060
+
+Using the [completed powers procedure](../krylov_1142/README.md#reusing-completed-powers-on-rtx-3060-1145),
+alternate the baseline (f7dd1382) and integration build (da3ff0df, including
+#1157, #1158, #1159, #1162 and #1160) on device 0. These are medians of
+three measurements per build after one warmup, on a shared machine.
+
+| Input | Baseline | Integration |
+| --- | ---: | ---: |
+| real2 compact | 10.83 ms | 11.18 ms |
+| real2 forced streamed | 91.53 ms | 166.99 ms |
+| dense32 streamed | 2.453 s | 2.483 s |
+| mobile65 streamed | 2.852 s | 2.947 s |
+
+The forced small streamed case regresses substantially. Error radii require
+additional arithmetic and increase the size of diagnostic power columns from
+96 to 128 bytes. Production measurements above still use two uploads, two
+downloads and four synchronizations. No A100 measurements were taken.

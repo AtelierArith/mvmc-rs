@@ -4,6 +4,9 @@
 struct KrylovValue {
   rcx phase;
   double log_abs;
+#ifdef CANONICAL_BOUNDS
+  double log_error;
+#endif
 };
 
 struct KrylovPilot {

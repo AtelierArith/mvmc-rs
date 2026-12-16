@@ -189,9 +189,11 @@ extern "C" __global__ void final_stabilized(
   rcx* local = reinterpret_cast<rcx*>(density + keys);
   for (int key = tid; key < keys; key += blockDim.x) {
     const KrylovValue* x = table + 4*key;
-    KrylovValue p = krylov_combine(x, coeff, scales, d);
-    KrylovValue h = krylov_combine(x + (independent ? 2 : 1), coeff, scales, d);
-    density[key] = 2 * p.log_abs;
+    KrylovValue p = independent ? krylov_combine(x, coeff, scales, d)
+                                : canonical_combine(x, coeff, scales, d);
+    KrylovValue h = independent ? krylov_combine(x + 2, coeff, scales, d)
+                                : canonical_combine(x + 1, coeff, scales, d);
+    density[key] = independent ? 2 * p.log_abs : canonical_density(p,h);
     local[key] = rc_zero(p.phase) ? rc(0, 0)
         : rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
   }
@@ -209,8 +211,21 @@ extern "C" __global__ void final_stabilized(
     mean = initialized ? 0.0 : log(0.0);
     rcx block = rc(0, 0);
     for (StabilizedSchedule step(warm, interval); initialized && step.sample < count; step.advance()) {
-      double u = sector.propose(rng, occ, trial);
-      sector.commit(occ, trial, u, density[index.row(occ)], density[index.row(trial)]);
+      StabilizedRng proposed = rng;
+      double u = sector.propose(proposed, occ, trial);
+      double next = density[index.row(trial)];
+      if (isnan(next)) {
+        // Diagnostics record the last committed configuration and RNG.
+        if (trace) {
+          trace[0] = canonical_mask(occ, ns);
+          trace[1] = rng.state;
+          trace[2] = rng.draws;
+        }
+        mean = next;
+        break;
+      }
+      rng = proposed;
+      sector.commit(occ, trial, u, density[index.row(occ)], next);
       if (step.measure()) {
         const int key = index.row(occ);
         if (trace) {
