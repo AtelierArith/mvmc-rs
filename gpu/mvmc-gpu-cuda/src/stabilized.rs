@@ -52,6 +52,36 @@ macro_rules! canonical_source {
 // Keep its dimensions within the signed 32-bit CUDA indexing contract.
 pub(crate) const MAX_SITES: i64 = (i32::MAX as i64 / 8).isqrt();
 
+// This dispatch budget covers both offset tables and every possible
+// (destination, re, im) triple. It keeps each CUDA triple offset below
+// i32::MAX even before Pauli exclusions and H′ destination merging.
+fn independent_rows_fit(keys: usize, counts: [usize; 4]) -> bool {
+    const BUDGET: usize = 512 * 1024 * 1024;
+    let terms = counts.into_iter().fold(0usize, usize::saturating_add);
+    let offsets = keys.saturating_add(1).saturating_mul(2);
+    let triples = keys.saturating_mul(terms).saturating_mul(3);
+    offsets.saturating_add(triples) <= BUDGET / size_of::<f64>()
+}
+
+// Each saved state contributes the two physical images at its own key.
+fn check_independent_counter(max_row: usize, samples: usize) -> Result<(), String> {
+    if max_row as u128 * 2 * samples as u128 > (1u128 << 53) {
+        return Err("independent row term count exceeds exact double range".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_row_bounds_cover_large_inputs_without_allocating_the_sector() {
+    let keys = 924 * 924; // Nsite=12, Ne=6
+    assert!(independent_rows_fit(keys, [1, 1, 1, 1]));
+    assert!(!independent_rows_fit(keys, [1700, 0, 1, 0]));
+    assert!(!independent_rows_fit(keys, [1, 0, 0, 1700]));
+    assert!(!independent_rows_fit(keys, [usize::MAX, 1, 0, 0]));
+    assert!(check_independent_counter(1 << 22, 1 << 30).is_ok());
+    assert!(check_independent_counter((1 << 22) + 1, 1 << 30).is_err());
+}
+
 /// C checks the warm-up and each sweep separately, with size_t arithmetic.
 pub(crate) fn proposal_schedule(
     p: &mvmc_expert_parsers::ModParaParameters,
@@ -371,14 +401,24 @@ impl CanonicalLanczos {
         } else {
             (1..=ne.min(ns - ne)).fold(1usize, |v, i| v * (ns + 1 - i) / i)
         };
-        let streamed = stride == 0 || (!spin && stride > limit);
-        let keys = if streamed {
-            0
-        } else if spin {
+        let sector = if spin {
             stride
         } else {
-            stride * stride
+            stride.saturating_mul(stride)
         };
+        let streamed = stride == 0
+            || (!spin && stride > limit)
+            || (independent
+                && !independent_rows_fit(
+                    sector,
+                    [
+                        data.transfer_terms.len(),
+                        data.inter_all_terms.len(),
+                        data.ls_transfer_terms.len(),
+                        data.ls_inter_all_terms.len(),
+                    ],
+                ));
+        let keys = if streamed { 0 } else { sector };
         let mask_count = if streamed { 0 } else { 1usize << ns };
         let masks: Vec<_> = (0..mask_count)
             .filter(|m| m.count_ones() as usize == ne)
@@ -483,9 +523,7 @@ impl CanonicalLanczos {
             if independent {
                 // Two images per measured sample. Bound the exact counter
                 // before any occupation-dependent exclusions.
-                if terms as u128 * 2 * total as u128 > (1u128 << 53) {
-                    return Err("independent row term count exceeds exact double range".into());
-                }
+                check_independent_counter(terms, total)?;
                 pack_strings(&data, ns, basis.as_ref(), None, &mut packed)?;
             }
             // Independent operators include all contributions in their strings.
@@ -502,7 +540,9 @@ impl CanonicalLanczos {
                 let start = packed.len();
                 packed.resize(start + keys + 1, 0.);
                 let mut terms = 0usize;
+                let mut max_row = 0usize;
                 for key in 0usize..keys {
+                    let before = terms;
                     let bits = word(key);
                     let sites: Vec<_> = (0..2 * ns).filter(|i| bits & (1 << i) != 0).collect();
                     let mut invalid = false;
@@ -535,10 +575,11 @@ impl CanonicalLanczos {
                             .into(),
                     );
                     }
+                    max_row = max_row.max(terms - before);
                     packed[start + key + 1] = terms as f64;
                 }
-                if independent && !prime && terms as u128 * 2 * total as u128 > (1u128 << 53) {
-                    return Err("independent row term count exceeds exact double range".into());
+                if independent && !prime {
+                    check_independent_counter(max_row, total)?;
                 }
             }
             // Keep the rank and inverse maps in the single resident upload.

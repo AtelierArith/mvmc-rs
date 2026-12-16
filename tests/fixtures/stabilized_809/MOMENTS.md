@@ -495,7 +495,8 @@ From gpu/mvmc-gpu-cuda run
 
 ## Streamed independent first step for #987
 
-For B > 1024 the real independent driver uploads H and H′ together.
+For B > 1024 or when the independent row tables exceed the dispatch
+budget below, the real independent driver uploads H and H′ together.
 The bootstrap and coefficient streams use the independent domains and zero
 log scales. The sampler evaluates Ψ and H′Ψ on proposals. Only saved states
 require HΨ and HH′Ψ. Both images follow H in its original term order and
@@ -510,6 +511,40 @@ fit and final sampling, with two uploads (17,872 bytes), two downloads
 (3,368 bytes) and four synchronizations. This excludes input preparation
 and diagnostic downloads. The same test filter above also forces streaming
 for the four-site LsTrans and LsInterAll cases, checking 512 C triples each.
+
+### Independent row storage (#1185)
+
+Before enumerating any configurations, the CUDA driver bounds the two
+compact operator tables by `8 × (2 × (K + 1) + 3 × K × T)` bytes. Here
+K = B² and T counts all Trans, InterAll, LsTrans and LsInterAll entries.
+Each operator needs K + 1 offsets and each applicable term emits at most
+one triple per key. Saturating arithmetic sends arithmetic overflow and
+estimates above 512 MiB to the streamed evaluator. This conservative
+threshold leaves space for the other device arrays on a 12 GiB RTX 3060.
+It applies only to table selection. Streaming preserves input order and
+multiplicity in H, as in C 1.5.0 `power_lanczos_independent_driver.c`
+lines 498–517. H′ still groups equal destinations.
+
+For example, six electrons per spin on twelve sites give K = 924².
+Repeating a nonzero diagonal up-spin transfer at site zero 1,700 times
+produces 725,709,600 physical triples across the sector (17,417,030,400
+bytes). The host regression checks the estimate without allocating that
+table. The FP64 counter check uses twice the maximum physical row length
+times the total sample count across chains. Streaming bounds that length
+by the number of packed physical strings before Pauli exclusions.
+
+On RTX 3060 device 1 both paths reproduced the four-site C reports
+with maximum absolute errors of 8.53e-14 for LsTrans and 5.78e-15 for
+LsInterAll. The two compact uploads totaled 13,072 and 8,752 bytes
+respectively. Streaming reduced those totals to 2,976 and 2,352 bytes.
+Both paths downloaded 3,368 bytes in two calls with four synchronizations
+per run, excluding diagnostic replay.
+
+```sh
+cd gpu/mvmc-gpu-cuda
+cargo nextest run --locked --lib --run-ignored all -E \
+  'test(independent_row_bounds) | test(stabilized_independent_dispatch) | test(independent_operators_match_c)'
+```
 
 ## Signed OptTrans and complex restart weights (#1041)
 
