@@ -31,6 +31,7 @@ struct StreamedCache {
     CanonicalBits bits;
     StreamedColumn column;
     int degree;
+    int terms; // physical string count, including both images (#1172)
   };
   // Leave space for the shared Pfaffian matrix and vectors, reductions
   // and ESS. The largest occupation uses 512 words at the input limit.
@@ -61,12 +62,21 @@ struct StreamedCache {
     return true;
   }
 
-  __device__ void put(const CanonicalBits& key, int degree, const StreamedColumn& value) {
+  // Independent columns contain Psi, H′Psi, H Psi and H H′Psi.
+  // Only a complete four-entry column has a physical term count.
+  __device__ int image(const CanonicalBits& key, StreamedColumn& out) const {
+    if (!get(key, 3, out)) return -1;
+    return entries[index(key)].terms;
+  }
+
+  __device__ void put(const CanonicalBits& key, int degree, const StreamedColumn& value,
+                      int terms = 0) {
     Entry& e = entries[index(key)];
     if (e.degree > degree && e.bits == key) return;
     e.bits = key;
     e.column = value;
     e.degree = degree;
+    e.terms = terms;
   }
 };
 
@@ -156,17 +166,15 @@ struct StreamedModel {
     for (;;) {
       Frame& row = path[depth];
       if (!row.next) {
-        if (!independent) {
-          StreamedColumn saved = {};
-          const bool hit = !threadIdx.x && cache->get(row.bits, degree-depth, saved);
-          // The block must take the same branch before any Pfaffian barrier.
-          if (streamed_broadcast(hit)) {
-            if (!depth) return saved;
-            if (!threadIdx.x) for (int k = 0; k <= degree-depth; ++k)
-              path[depth-1].sum[k].add(saved.x[k], row.weight, 0.);
-            --depth;
-            continue;
-          }
+        StreamedColumn saved = {};
+        const bool hit = !threadIdx.x && cache->get(row.bits, degree-depth, saved);
+        // The block must take the same branch before any Pfaffian barrier.
+        if (streamed_broadcast(hit)) {
+          if (!depth) return saved;
+          if (!threadIdx.x) for (int k = 0; k <= degree-depth; ++k)
+            path[depth-1].sum[k].add(saved.x[k], row.weight, 0.);
+          --depth;
+          continue;
         }
         if (depth && row.bits == path[depth-1].bits) {
           row.base = path[depth-1].base;
@@ -207,7 +215,7 @@ struct StreamedModel {
           if (diagonal_last) row.sum[k].add(column.x[k], rc(row.diagonal,0), 0.);
           column.x[k+1] = row.sum[k].value();
         }
-        if (!independent) cache->put(row.bits, degree-depth, column);
+        cache->put(row.bits, degree-depth, column);
         if (depth) for (int k = 0; k <= degree-depth; ++k)
           path[depth-1].sum[k].add(column.x[k], row.weight, 0.);
       }
@@ -220,6 +228,10 @@ struct StreamedModel {
   // evaluation, including proposals rejected before the next measurement.
   // Count contributing strings before combining duplicate destinations.
   __device__ int image(const CanonicalBits& root, StreamedColumn& column, bool final) const {
+    // A separate launch clears the table before the final chain, so
+    // the exact-zero rule cannot leak into coefficient measurements.
+    const int cached = threadIdx.x ? -1 : cache->image(root, column);
+    if (streamed_broadcast(cached >= 0)) return cached; // Only lane zero consumes the count.
     IndependentImage sums[2];
     ExactRow<CanonicalBits> check;
     int count = 0;
@@ -236,6 +248,7 @@ struct StreamedModel {
     }
     if (!threadIdx.x) for (int k = 0; k < 2; ++k) column.x[k+2] =
         final && check.zero() ? KrylovValue{rc(0.,0.), log(0.), log(0.)} : sums[k].value();
+    if (!threadIdx.x) cache->put(root, 3, column, count);
     return count;
   }
 };
@@ -258,7 +271,7 @@ extern "C" __global__ void streamed_stabilized(
   const double* basis = independent ? h + 1 + 6*int(*h) : h;
   const double* potential = basis + 1 + 6*int(*basis);
   __shared__ StreamedCache cache;
-  if (!threadIdx.x && !independent) cache.clear();
+  if (!threadIdx.x) cache.clear();
   const StreamedModel model{planes, ns, nq, d, h, basis, potential,
                             reinterpret_cast<rcx*>(table + 4ULL*count), &cache, result + 3};
   const StabilizedSector sector{ns, ne, spin != 0};

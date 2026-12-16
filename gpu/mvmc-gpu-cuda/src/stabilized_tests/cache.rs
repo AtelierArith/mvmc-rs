@@ -12,7 +12,8 @@ __device__ bool matches_column(const StreamedColumn& column, int degree, int tag
     const KrylovValue& v = column.x[k];
     if (!(fabs(v.phase.re - (k&1 ? 0. : 1.)) <= 2.3e-16 &&
           fabs(v.phase.im - (k&1 ? -1. : 0.)) <= 2.3e-16 &&
-          fabs(v.log_abs - (tag+k)) <= 8e-15)) return false;
+          fabs(v.log_abs - (tag+k)) <= 8e-15 &&
+          fabs(v.log_error + (tag+k)) <= 8e-15)) return false;
   }
   return true;
 }
@@ -20,7 +21,7 @@ __device__ bool matches_column(const StreamedColumn& column, int degree, int tag
 __device__ StreamedColumn tagged_column(int tag) {
   StreamedColumn value = {};
   for (int k = 0; k < 4; ++k)
-    value.x[k] = {k&1 ? rc(0.,-1.) : rc(1.,0.), double(tag+k)};
+    value.x[k] = {k&1 ? rc(0.,-1.) : rc(1.,0.), double(tag+k), -double(tag+k)};
   return value;
 }
 
@@ -66,15 +67,25 @@ extern "C" __global__ void probe_streamed_cache(double* result) {
   result[9] = cache.get(y, 2, out);
   cache.clear();
   result[10] = cache.get(y, 0, out);
+  cache.put(x, 1, a);
+  result[11] = cache.image(x, out) == -1;
+  cache.put(x, 3, a, 42);
+  cache.put(x, 1, b);
+  result[12] = cache.image(x, out) == 42 && matches_column(out, 3, 10);
+  result[13] = cache.image(y, out) == -1;
+  cache.put(y, 3, b, 0);
+  result[14] = cache.image(y, out) == 0 && matches_column(out, 3, 20);
+  cache.clear();
+  result[15] = cache.image(y, out) == -1;
 }
 "#;
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let mut flags = [0.; 11];
+    let mut flags = [0.; 16];
     with_raw_exec(&mut engine, "stabilized.cache", |exec| {
         let module = crate::load_module(exec, &source, &["probe_streamed_cache"])?;
         let output = exec.alloc_f64(flags.len())?;
         // SAFETY: only thread zero operates on this block's cache. It writes
-        // eleven Boolean flags into the equally sized output allocation.
+        // sixteen Boolean flags into the equally sized output allocation.
         unsafe {
             exec.launch(
                 module.function("probe_streamed_cache")?,
@@ -89,6 +100,9 @@ extern "C" __global__ void probe_streamed_cache(double* result) {
     .unwrap();
     assert_eq!(
         flags.map(|flag| flag != 0.),
-        [false, true, false, true, true, true, false, false, true, false, false]
+        [
+            false, true, false, true, true, true, false, false, true, false, false, true, true,
+            true, true, true
+        ]
     );
 }
