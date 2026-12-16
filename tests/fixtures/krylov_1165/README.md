@@ -50,3 +50,45 @@ gpu/mvmc-gpu-cuda with cargo nextest run --locked --run-ignored all
 The accumulator needs the C-specific log error bound and compensation
 inside the chain kernel. It uses the existing tenferro GPU execution and
 storage without introducing a host reduction or a second matrix backend.
+
+## Reusing independent images on RTX 3060 (#1172)
+
+The coefficient and final kernels each start with a fresh per-chain table
+in CUDA shared memory. A full occupation match may reuse Ψ alone, the
+two basis entries, or the two basis entries and both physical images.
+Only the last form supplies a term count, which is added again on every
+coefficient measurement. A zero count is a cache hit for an empty row.
+The same stored column includes all four error radii. Final-only exact
+zero handling cannot alter a later coefficient sample.
+
+The cache uses the existing tenferro raw launch. Lookups occur between
+proposals inside one thread block and determine whether the block needs a
+Pfaffian evaluation. A separate tensor operation would need a kernel
+boundary at each lookup. No new global allocations or transfers are needed.
+The 16-site kernel class uses 128 slots of 144 bytes, including the count
+in existing alignment padding. On witch, readelf -SW on tenferro's NVRTC
+cubin shows .nv.shared.streamed_stabilized growing from 19,872 to 38,304
+bytes for independent operators. This may reduce occupancy for larger
+chain counts.
+
+On one RTX 3060 on witch, alternate 8fde97a1 and the cache change with
+the command below in gpu/mvmc-gpu-cuda. Discard one warmup per checkout
+to exclude cold compilation. A separate test ran on device 1. Times are
+milliseconds for model.run including the tenferro fit, excluding input
+preparation and diagnostic replay. Every run checks independent C data.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0 --success-output immediate \
+  -E 'test(stabilized_streamed_independent_operators_match_c) | test(stabilized_streamed_half_filling_matches_c)'
+```
+
+| Case | Parent runs | Cached runs | Median before → after | Upload / download bytes |
+| --- | --- | --- | --- | --- |
+| LsTrans forced streamed | 2462.06, 2425.39, 2429.19 | 206.16, 205.20, 190.87 | 2429.19 → 205.20 | 2976 / 3368 |
+| LsInterAll forced streamed | 504.51, 503.41, 502.83 | 73.37, 72.43, 71.64 | 503.41 → 72.43 | 2352 / 3368 |
+| 16-site independent | 976.85, 979.76, 977.10 | 533.74, 533.58, 534.50 | 977.10 → 533.74 | 17856 / 3368 |
+
+Both versions recorded two uploads, two downloads and four synchronizations.
+The benefit depends on revisiting configurations before their slots are evicted.
