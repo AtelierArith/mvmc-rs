@@ -989,6 +989,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA"]
+    fn stabilized_cli_measures_resident_traffic_against_c_reports() {
+        use tenferro_ext::raw_exec::raw_exec_counters;
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let out = std::env::temp_dir().join(format!("resident-traffic-{}", std::process::id()));
+        let energy = "zvo_pl_out_001.dat";
+        let number = "zvo_gc_pl_number_001.dat";
+        for (case, list, reports) in [
+            (
+                "stabilized_809/mobile16",
+                "namelist.def",
+                &[(energy, "order1.dat")][..],
+            ),
+            (
+                "krylov_1167/compact",
+                "namelist.def",
+                &[(energy, energy)][..],
+            ),
+            (
+                "gc_824/ap1",
+                "namelist_pl.def",
+                &[
+                    (energy, "expected_pl/zvo_pl_out_001.dat"),
+                    (number, "expected_pl/zvo_gc_pl_number_001.dat"),
+                ][..],
+            ),
+        ] {
+            let dir = fixtures.join(case);
+            let args =
+                [dir.join(list), dir.join("initial.def"), out.clone()].map(PathBuf::into_os_string);
+            let before = raw_exec_counters();
+            run(&args).unwrap();
+            let traffic = raw_exec_counters() - before;
+            eprintln!("{case} {traffic:?}");
+            // One upload and one download for each of the fit and final phases.
+            assert_eq!((traffic.upload_calls, traffic.download_calls), (2, 2));
+            assert_eq!(traffic.synchronizations, 4);
+            assert_eq!(fs::read_dir(&out).unwrap().count(), reports.len());
+            for &(file, reference) in reports {
+                check_stabilized_file(
+                    &fs::read_to_string(out.join(file)).unwrap(),
+                    &fs::read_to_string(dir.join(reference)).unwrap(),
+                );
+            }
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    #[test]
     fn physcal_cli_checks_empty_runs_without_cuda() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         for (case, list, parameters) in [

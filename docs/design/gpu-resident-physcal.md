@@ -238,7 +238,8 @@ and OptTrans planes, including antiperiodic signs and complex restart
 weights (#1041). The second step for pure spins requires one plane.
 Above 20 sites, both mobile and spin chains generate endpoint amplitudes
 on demand. At smaller sizes, mobile chains also switch to that path when
-one spin population has more than 1,024 possible masks. Compact spin
+one spin population has more than 1,024 possible masks. Independent
+operators also stream when the estimated row tables exceed 512 MiB (#1185). Compact spin
 chains store one row per balanced up-spin mask. The [24-site mobile](../../tests/fixtures/stabilized_809/mobile24/README.md)
 and [20-site spin](../../tests/fixtures/stabilized_809/spin20/README.md)
 checks use independent C 1.5.0 chains. Grand-canonical inputs share the
@@ -339,3 +340,55 @@ of one column in descending order. The reversal, negation and projected
 sum retain their original order. The device still needs a scaled Pfaffian
 with log magnitude and phase. The tenferro fit and upload boundaries
 are unchanged.
+
+## Stabilized CLI checks (#824)
+
+These single-bin examples exercise `NLanczosEstimatorMode=1` on witch
+(Linux x86_64, RTX 3060, tenferro 0.14.0, default features). Each uses 64
+samples per chain. Wall time covers one fresh dev-profile process from
+startup through file output and shutdown after one warm-up invocation.
+The transfer counts come from a separate test of the same CLI handler
+on the same inputs. Each case issued two uploads, two downloads and
+four explicit synchronizations through tenferro-ext. Counters exclude
+implicit provider and CUDA library operations.
+
+| Fixture | Driver | Wall time | Upload bytes | Download bytes |
+| --- | --- | ---: | ---: | ---: |
+| stabilized_809/mobile16 | Canonical order one | 1.25 s | 17,128 | 3,368 |
+| krylov_1167/compact | Independent order one | 0.43 s | 560 | 3,368 |
+| gc_824/ap1 | Grand canonical order one | 0.29 s | 520 | 3,776 |
+
+The CPU tenferro solver fits the reduced matrices between the coefficient
+and final chains. The device retains the sampled configurations. The test
+compares all energy reports and the GC particle report with C 1.5.0.
+Separate checks compare [orders one and two, scaled moments, subnormal
+products and exact RNG traces](../../tests/fixtures/stabilized_809/MOMENTS.md),
+[chain reductions](../../tests/fixtures/krylov_1183/README.md) and
+[GC refinement](gpu-gc-stabilized.md#accepted-refinements-1098).
+See [wide lattice limits](#wider-stabilized-lattices-1101) for the
+difference between representable indices and tested inputs.
+
+For nonpositive NDataQtySmp, model and restart checks still apply. The
+drivers skip sample partitioning and the CLI exits before CUDA discovery.
+With one or more bins the C block partition rules apply.
+
+Run from `gpu/mvmc-gpu-cuda` with the CUDA environment configured.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=0
+cargo build --locked --bin mvmc-cuda
+set -eu
+root=$(mktemp -d)
+echo "$root"
+for case in stabilized_809/mobile16 krylov_1167/compact gc_824/ap1; do
+  dir=../../tests/fixtures/$case
+  list=namelist.def
+  if [ "$case" = gc_824/ap1 ]; then list=namelist_pl.def; fi
+  for rep in warm timed; do
+    /usr/bin/time -f "$case $rep %e s" target/debug/mvmc-cuda resident-physcal \
+      "$dir/$list" "$dir/initial.def" "$root/${case##*/}-$rep"
+  done
+done
+CUDA_VISIBLE_DEVICES=1 cargo nextest run --locked --run-ignored all \
+  --test-threads 1 --success-output immediate -E 'test(stabilized_cli_measures)'
+```

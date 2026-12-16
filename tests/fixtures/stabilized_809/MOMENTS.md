@@ -118,9 +118,10 @@ sample, and computes the initial positive sequence using one lane per lag.
 It returns 16 block sums and the effective sample count. The same host
 statistics code as in the CPU runner combines these sums and the fitted
 second moment. The validation trace and scales are retrieved for checks.
-Across the sampling kernels the RNG makes 2,688 proposals. Generating Krylov
-amplitudes from arbitrary inputs, grand-canonical
-sampling and multi-bin execution remain open. The resident-physcal CLI uses this driver for the supported stabilized inputs.
+Across the sampling kernels the RNG makes 2,688 proposals. The [CLI checks](../../../docs/design/gpu-resident-physcal.md#stabilized-cli-checks-824)
+exercise amplitude construction from Expert inputs. Both canonical and
+[grand-canonical drivers](../../../docs/design/gpu-gc-stabilized.md#indexed-bins)
+support multiple bins.
 
 ```sh
 CUDA_VISIBLE_DEVICES=1 cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml \
@@ -203,13 +204,15 @@ including the sparse row tables. Both calls downloaded 3,368 bytes in
 two transfers and synchronized four times. The maximum absolute errors
 over all fields were 8.53e-14 and 1.43e-13 respectively.
 
-## Balanced sectors on two through sixteen sites
+## Balanced sectors and compact tables
 
 The canonical driver uses fixed-population masks and sparse signed
 operator rows. The compact mobile table allows 1,024 masks per spin and 1,048,576 pairs. Larger mobile sectors use the streamed evaluator below.
-Pure spin systems use one mask per configuration (up to 12,870 masks).
+Pure spin systems use one mask per configuration (up to 184,756 at 20 sites).
+Above 20 sites both paths stream. Independent operators can select streaming
+earlier when their estimated row tables exceed 512 MiB (#1185).
 Normal orbitals, equal nonzero spin populations below full filling, mobile
-electrons or pure local spins and positive NDataQtySmp are required. Mixed
+electrons or pure local spins are required. Nonpositive NDataQtySmp yields no bins. Mixed
 local spins, PairHop, backflow, RBM and spin-flip proposals are
 excluded. Pure-spin inputs can declare [exchange-only update weights](multichain/README.md) (#1083). Signed OptTrans sectors are supported (#1041). The pure-spin
 second step requires exactly one full projection plane. The compact table reuses the core diagonal and projection counters at setup.
