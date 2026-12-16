@@ -127,3 +127,30 @@ fn one_rank_audits_its_own_rows() {
         Err(support_failure_message(SupportMode::Strict, &expected))
     );
 }
+
+#[test]
+fn first_step_rank_count_gathers_only_valid_rows_on_the_output_root() {
+    let comm = ThreadComm::new(2);
+    std::thread::scope(|scope| {
+        for rank in 0..2 {
+            let reducer = ThreadReducer::new(comm.clone(), rank, 0);
+            scope.spawn(move || {
+                let mut data = crate::ExpertModeData::new();
+                data.modpara.lanczos_mode = 1;
+                let mut state = crate::VmcOptimizationState::zeros(2, 1, 0, 0, 1, 1, true, false);
+                let mut phys = crate::state::PhysicalQuantities::zeros(0, 0, 0);
+                // Each rank has a different number of skipped rows. The
+                // moment weights are also distinct from the valid count.
+                for i in 0..2050 {
+                    let weight = if i < 2047 + 2 * rank { 0.5 } else { 0. };
+                    phys.lanczos_support
+                        .push(record_support_sample_real(&[1., 1., 1.], weight).unwrap());
+                }
+                state.phys_quantities = Some(phys);
+                super::check_lanczos_support(&data, &mut state, 0, None, &reducer).unwrap();
+                let count = state.phys_quantities.unwrap().lanczos_sample_count;
+                assert_eq!(count, if rank == 0 { 4096 } else { 0 });
+            });
+        }
+    });
+}

@@ -349,16 +349,23 @@ fn run_with_env(
             );
             return;
         }
-        if sc.class == "c_singular" && !result.status.success() {
-            // C's alpha is singular here; whether Rust's moments fall into one of the two
-            // classes for which C returns -1 is roundoff-dependent. mVMC develop stops the
-            // run on those classes (#743), so a stop must name the alpha failure. The
-            // writer and both classes have deterministic tests in mvmc-core.
+        if sc.class == "c_singular" {
+            // Both real and complex C 1.5.0 wrappers pass the support
+            // audit and reject the rank-one first bin of this exact state.
+            assert!(!result.status.success(), "{name} stage {index}");
             let stderr = String::from_utf8_lossy(&result.stderr);
             assert!(
                 stderr.contains(mvmc_core::io::LANCZOS_ALPHA_FAILURE),
                 "{name} stage {index}: {stderr}"
             );
+            let support = fs::read_to_string(out.join("zvo_ls_support_007.dat")).unwrap();
+            assert!(support.contains("result=pass"), "{support}");
+            for suffix in ["out", "qqqq"] {
+                assert!(fs::read(out.join(format!("zvo_ls_{suffix}_007.dat")))
+                    .unwrap()
+                    .is_empty());
+            }
+            assert!(!out.join("zvo_ls_support_008.dat").exists());
             return;
         }
         assert!(
@@ -487,22 +494,13 @@ fn run_with_env(
         let reference = fs::read_to_string(dir.join("expected").join(&file)).unwrap();
         let produced = fs::read_to_string(out.join(&file)).unwrap();
         if file.starts_with("zvo_ls_") && reference.is_empty() {
-            // C PhysCalLanczos returned -1 (illegal alpha) and left zero-byte files.
-            // Whether Rust's moments land on the same side of the negative-discriminant
-            // test is roundoff-dependent, so this is asserted only for ordinary
-            // scenarios; the writer contract has its own synthetic test.
-            if sc.class != "c_singular" {
-                assert!(
-                    produced.is_empty(),
-                    "{name}/{file}: C leaves this file empty"
-                );
-            }
+            assert!(
+                produced.is_empty(),
+                "{name}/{file}: C leaves this file empty"
+            );
             continue;
         }
-        if !check_numbers
-            || sc.class == "c_defect_fsz_rbm"
-            || (file.starts_with("zvo_ls_") && sc.class == "c_singular")
-        {
+        if !check_numbers || sc.class == "c_defect_fsz_rbm" {
             continue;
         }
         let (absolute, relative) = tolerance(name, &file);

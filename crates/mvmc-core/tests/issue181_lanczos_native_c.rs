@@ -36,6 +36,15 @@ fn scenario_class(name: &str) -> String {
 /// (no sampling roundoff, so no alpha amplification).
 fn lanczos_formula(name: &str) {
     let class = scenario_class(name);
+    // These serial C fixtures have unit weights and no skipped samples.
+    let count = fs::read_to_string(root().join(name).join("inputs/modpara.def"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("NVMCSample"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     let dir = root().join(name).join("expected");
     let mut checked = 0;
     for entry in fs::read_dir(&dir).unwrap().flatten() {
@@ -53,10 +62,9 @@ fn lanczos_formula(name: &str) {
             assert!(out.is_empty());
             continue;
         }
-        let result = mvmc_core::lanczos::lanczos_energy(&moments);
+        let result = mvmc_core::lanczos::lanczos_energy(&moments, count);
         if out.is_empty() {
-            let error = result.expect_err("C returned -1 for these moments");
-            assert!(error.is_c_early_return(), "{name}/{file}: {error:?}");
+            result.expect_err("C returned -1 for these moments");
             checked += 1;
             continue;
         }
@@ -111,17 +119,15 @@ native_lanczos! {
 }
 
 #[test]
-fn lanczos_failure_leaves_every_ls_file_empty_and_stops_like_c_develop() {
-    // C PhysCalLanczos_* returns -1 when CalculateEne fails (negative discriminant)
-    // before any fprintf; InitFilePhysCal had already created all zvo_ls_* files.
-    // mVMC develop then stops the run (vmcmain.c:1116-1128, #743); 1.4.0 continued.
+fn lanczos_failure_leaves_every_ls_file_empty_and_stops_like_c_150() {
+    // C 1.5.0 rejects the negative sampled variance before writing the LS files.
     let mut data = mvmc_expert_parsers::ExpertModeData::new();
     data.modpara.nsite = 2;
     data.modpara.lanczos_mode = 2;
     data.modpara.n_data_idx_start = 7;
     let mut state = mvmc_core::VmcOptimizationState::zeros(2, 1, 0, 0, 1, 1, true, false);
     let mut phys = mvmc_core::state::PhysicalQuantities::zeros(0, 0, 0);
-    // Moments of the lanczos.rs negative-discriminant unit test.
+    // The rank test precedes the discriminant test.
     for (slot, value) in [
         (2, -2.152457446309748),
         (3, -2.9568890514902515),
@@ -136,7 +142,7 @@ fn lanczos_failure_leaves_every_ls_file_empty_and_stops_like_c_develop() {
     let _ = fs::remove_dir_all(&out);
     fs::create_dir_all(&out).unwrap();
     let error = mvmc_core::io::output_phys_data(&data, &state, 0, Some(&out), false)
-        .expect_err("develop stops on a failed alpha");
+        .expect_err("C stops on a failed alpha");
     assert_eq!(error.to_string(), mvmc_core::io::LANCZOS_ALPHA_FAILURE);
     for file in [
         "zvo_ls_out_007.dat",
@@ -151,4 +157,22 @@ fn lanczos_failure_leaves_every_ls_file_empty_and_stops_like_c_develop() {
     // The ordinary moment/OneBody/direct files are still written.
     assert!(out.join("zvo_out_007.dat").exists());
     let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn output_free_first_step_stops_on_rank_one_after_support_pass() {
+    // Replayed with the C 1.5.0 serial executable, seed 1. Both wrappers
+    // stop in bin 007 after 100 valid rows and a successful support check.
+    for mode in ["real", "cmp"] {
+        let dir = root().join(format!("heisenberg_{mode}_lanczos1_exact_state"));
+        let prep = mvmc_core::prepare_phys_cal_from_namelist(
+            dir.join("inputs/namelist.def"),
+            dir.join("zqp_opt.dat"),
+            mode,
+            Some(1),
+        )
+        .unwrap();
+        let err = mvmc_core::vmc_phys_cal(prep).expect_err("singular first step");
+        assert_eq!(err.to_string(), mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+    }
 }

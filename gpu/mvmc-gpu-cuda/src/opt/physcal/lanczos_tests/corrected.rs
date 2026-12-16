@@ -636,7 +636,9 @@ fn lanczos_complex_rbm_corrected_matches_dressed_endpoints() {
             )
             .unwrap();
         }
-        let alpha = lanczos_energy(&moments.map(|z| z / 256.)).unwrap().alpha;
+        let alpha = lanczos_energy(&moments.map(|z| z / 256.), rows.len())
+            .unwrap()
+            .alpha;
         assert!(alpha.abs() > 1e-5);
         close("RBM alpha", &[first.estimate.alpha], &[alpha], 5e-11, 5e-11);
         let mut sums = [

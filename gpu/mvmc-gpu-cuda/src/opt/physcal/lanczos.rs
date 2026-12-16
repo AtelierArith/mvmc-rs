@@ -135,15 +135,10 @@ fn solve(
         return Err("near-zero guide has no finite positive measurement weight".into());
     }
     let moments = std::array::from_fn(|j| sums[j] / weight);
-    let estimate = match lanczos_energy(&moments.map(Complex64::from)) {
-        Ok(e) => e,
-        Err(e) if e.is_c_early_return() => return Err(mvmc_core::io::LANCZOS_ALPHA_FAILURE.into()),
-        Err(_) => LanczosEnergy {
-            energy: f64::NAN,
-            variance: f64::NAN,
-            alpha: f64::NAN,
-        },
-    };
+    // C 1.5.0 counts valid support records across the bin. Guide weights
+    // and the effective sample count can differ from that integer.
+    let estimate = lanczos_energy(&moments.map(Complex64::from), support.sample_count)
+        .map_err(|_| mvmc_core::io::LANCZOS_ALPHA_FAILURE.to_owned())?;
     Ok(FirstStep {
         index,
         moments,

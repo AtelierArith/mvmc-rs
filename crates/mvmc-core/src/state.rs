@@ -1143,6 +1143,8 @@ pub struct PhysicalQuantities {
     /// (develop `PowerLanczosSupportSampleData`, `NVMCSample` rows, #743). A sample that
     /// is not measured keeps a zero row, which the audit does not count.
     pub lanczos_support: Vec<crate::lanczos::support::SupportSample>,
+    /// Valid rows across the definition group on the output root, zero elsewhere.
+    pub lanczos_sample_count: usize,
     /// Near-zero guide diagnostics for the current PhysCal bin.
     pub(crate) guide: Option<crate::lanczos::guide::GuideStats>,
     pub(crate) lanczos_accounting: LanczosAccounting,
@@ -1227,6 +1229,7 @@ impl PhysicalQuantities {
             phys_twist: Vec::new(),
             phys_cis_ajs_ckt_alt_dc: vec![Complex64::new(0.0, 0.0); n_cis_ajs_ckt_alt_dc],
             lanczos_support: Vec::new(),
+            lanczos_sample_count: 0,
             lanczos_accounting: LanczosAccounting::default(),
             guide: None,
             lanczos2_samples: Vec::new(),

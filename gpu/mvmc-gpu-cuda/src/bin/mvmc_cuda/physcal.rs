@@ -214,6 +214,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     });
     let mut support = None;
     let mut drift = None;
+    let mut ordinary = None;
     let run = run_gpu_phys_cal_with_diagnostics(
         input,
         PhysCalConfig {
@@ -227,10 +228,19 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             Ok(())
         },
         |summary| drift = Some(summary),
+        |bin| ordinary = Some(bin),
     );
     if let Err(error) = &run {
-        write_lanczos_failure(&paths[2], &head, support, drift, labels.is_some(), error)
-            .map_err(|e| e.to_string())?;
+        write_lanczos_failure(
+            &paths[2],
+            &head,
+            support,
+            drift,
+            ordinary.as_ref(),
+            labels.is_some(),
+            error,
+        )
+        .map_err(|e| e.to_string())?;
     }
     let result = run?;
     write_result(&paths[2], &result, &head, labels.as_ref()).map_err(|e| e.to_string())?;
@@ -251,15 +261,20 @@ fn write_lanczos_failure(
     head: &str,
     support: Option<(i64, String, Option<String>)>,
     drift: Option<BackflowDrift>,
+    ordinary: Option<&PhysCalResult>,
     corrected: bool,
     error: &str,
 ) -> std::io::Result<()> {
     if drift.is_none() && support.is_none() {
         return Ok(());
     }
-    fs::create_dir(output)?;
-    if let Some(summary) = drift {
-        write_backflow_drift(output, summary)?;
+    if let Some(bin) = ordinary {
+        write_result(output, bin, head, None)?;
+    } else {
+        fs::create_dir(output)?;
+        if let Some(summary) = drift {
+            write_backflow_drift(output, summary)?;
+        }
     }
     // Rejection counts can invalidate the bin before the support audit.
     let Some((index, support, guide)) = support else {
@@ -518,7 +533,7 @@ mod tests {
             rebuild_rejects: 5,
             nonfinite_rejects: 6,
         };
-        write_lanczos_failure(&out, "zvo", None, Some(drift), false, "rejected").unwrap();
+        write_lanczos_failure(&out, "zvo", None, Some(drift), None, false, "rejected").unwrap();
         let log = fs::read_to_string(out.join("sampler_drift_gpu.dat")).unwrap();
         assert!(
             log.ends_with("Q 0 64 1 1.25000000000000000e+00 4 3 2 0 0 0\nB 0 5 6\n"),
@@ -604,6 +619,7 @@ mod tests {
                 "test",
                 Some((7, "support\n".into(), Some("guide\n".into()))),
                 None,
+                None,
                 corrected,
                 mvmc_core::io::LANCZOS_ALPHA_FAILURE,
             )
@@ -628,13 +644,9 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires CUDA for first-step corrected Green functions"]
-    fn lanczos_corrected_cli_writes_c_operator_labels_and_real_pairs() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
-        let dir = std::env::temp_dir().join(format!("gpu-corrected-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        for source in [&fixture, &fixture.join("corrected")] {
+    fn copy_corrected_input(fixture: &Path, dir: &Path) {
+        fs::create_dir(dir).unwrap();
+        for source in [fixture, &fixture.join("corrected")] {
             for entry in fs::read_dir(source).unwrap() {
                 let entry = entry.unwrap();
                 if entry.path().extension().is_some_and(|ext| ext == "def") {
@@ -642,6 +654,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for first-step coefficient failure"]
+    fn lanczos_rank_one_cli_retains_ordinary_bin() {
+        // C 1.5.0 vmcmain.c writes the ordinary bin before the solve.
+        // H = -N is constant for this two-electron fixture.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+        let dir = std::env::temp_dir().join(format!("gpu-rank-one-{}", std::process::id()));
+        copy_corrected_input(&fixture, &dir);
+        let input = dir.join("namelist.def");
+        let names = fs::read_to_string(&input).unwrap();
+        fs::write(
+            &input,
+            names
+                .lines()
+                .filter(|l| !l.contains("CoulombIntra"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let mut trans = String::from("====\nNTransfer 8\n====\n====\n====\n");
+        for i in 0..4 {
+            for s in 0..2 {
+                trans.push_str(&format!("{i} {s} {i} {s} 1.0 0.0\n"));
+            }
+        }
+        fs::write(dir.join("trans.def"), trans).unwrap();
+        let out = dir.join("out");
+        let err = run(&[
+            input.into(),
+            fixture.join("zqp_opt.dat").into(),
+            out.clone().into(),
+            "--walkers".into(),
+            "256".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(err, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+        assert!(fs::read_to_string(out.join("zvo_ls_support_001.dat"))
+            .unwrap()
+            .contains("result=pass"));
+        for (file, expected) in [("energy.dat", -2.), ("energy_second_moment.dat", 4.)] {
+            let value = fs::read_to_string(out.join(file))
+                .unwrap()
+                .trim()
+                .parse::<f64>()
+                .unwrap();
+            assert!((value - expected).abs() <= 4. * f64::EPSILON);
+        }
+        for file in ["green_one.dat", "green_two.dat", "green_two_ex.dat"] {
+            assert!(fs::metadata(out.join(file)).unwrap().len() > 0);
+        }
+        for suffix in ["out", "qqqq", "cisajs", "cisajscktalt", "cisajscktaltex"] {
+            assert_eq!(
+                fs::metadata(out.join(format!("zvo_ls_{suffix}_001.dat")))
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for first-step corrected Green functions"]
+    fn lanczos_corrected_cli_writes_c_operator_labels_and_real_pairs() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+        let dir = std::env::temp_dir().join(format!("gpu-corrected-{}", std::process::id()));
+        copy_corrected_input(&fixture, &dir);
         let params = dir.join("modpara.def");
         let controls = fs::read_to_string(&params)
             .unwrap()

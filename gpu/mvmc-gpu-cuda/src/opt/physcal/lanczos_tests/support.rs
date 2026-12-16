@@ -109,18 +109,14 @@ fn lanczos_support_reports_all_c_outcomes_in_both_modes() {
                 assert!(result
                     .unwrap_err()
                     .contains(&format!("support {}", cpu.status.name())));
+            } else if case == "invalid" {
+                // Warning mode reaches the C 1.5.0 solver, which rejects
+                // this nonfinite stationary equation after reporting.
+                assert_eq!(result.unwrap_err(), mvmc_core::io::LANCZOS_ALPHA_FAILURE);
             } else {
                 let step = result.unwrap();
                 assert_eq!(step.support.status, cpu.status);
-                if case == "invalid" {
-                    assert!(
-                        step.estimate.energy.is_nan()
-                            && step.estimate.alpha.is_nan()
-                            && step.estimate.variance.is_nan()
-                    );
-                } else {
-                    assert!(step.estimate.energy.is_finite());
-                }
+                assert!(step.estimate.energy.is_finite());
             }
         }
     }

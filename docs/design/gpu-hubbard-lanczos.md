@@ -40,9 +40,10 @@ use the default `CDataFileHead` prefix `zvo`.
 
 Strict mode (0, the default) requires a passing support audit. Fewer than
 32 samples are inconclusive. Experimental mode (1) warns and continues.
-Both modes stop on the C negative-discriminant and small-norm errors and
-leave empty estimate and moment files. A passing audit is a necessary
-condition only.
+Both modes stop on any [C 1.5.0 coefficient failure](../../tests/fixtures/krylov_1151/README.md)
+and leave empty estimate and moment files. The shared CPU solver uses
+the count of valid samples in the bin for the rank check, even with
+guide weights. A passing support audit alone cannot guarantee a solution.
 
 The [five C support cases](../../tests/fixtures/krylov_1147/README.md)
 exercise the production CUDA moment and block reduction with supplied

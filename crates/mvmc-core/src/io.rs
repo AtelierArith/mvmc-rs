@@ -293,10 +293,9 @@ pub fn varbin_para_bytes(parameters: &[Complex64]) -> Vec<u8> {
         .collect()
 }
 
-/// C `physcal_lanczos.c:66` (develop): the message of a failed alpha, after which develop
-/// stops the run (#743).
+/// C 1.5.0 `PhysCalLanczos_real` and `PhysCalLanczos_fcmp` stop on every solver error.
 pub const LANCZOS_ALPHA_FAILURE: &str =
-    "Error: Lanczos method is failed due to illegal value of alpha.";
+    "Error: singular or non-finite first-step Lanczos solution.";
 
 /// Write `{CDataFileHead}_ls_support_NNN.dat` of PhysCal bin `sample` (develop
 /// `FileLSSupport`, initfile.c:203-204, #743). `text` is
@@ -535,22 +534,22 @@ pub fn output_phys_data(
             )?;
         }
         let qqqq_path = path_of(&format!("{head}_ls_qqqq_{index:03}.dat"));
-        let lanczos = crate::lanczos::lanczos_energy(&phys.phys_lanczos_qqqq);
-        if let Err(error) = lanczos {
-            if error.is_c_early_return() {
-                // C PhysCalLanczos_* returns -1 ("illegal value of alpha") before
-                // any fprintf: InitFilePhysCal already created every zvo_ls_* file,
-                // so all of them stay empty. mVMC develop then stops the run
-                // (vmcmain.c:1116-1128, `50b01ea7`, #743); 1.4.0 continued.
-                output_lanczos_alpha_failure(
-                    output_dir.unwrap_or(Path::new(".")),
-                    head,
-                    index,
-                    data.modpara.lanczos_mode > 1,
-                )?;
-                return Err(io::Error::other(LANCZOS_ALPHA_FAILURE));
-            }
-        }
+        let Ok(crate::lanczos::LanczosEnergy {
+            energy,
+            variance,
+            alpha,
+        }) = crate::lanczos::lanczos_energy(&phys.phys_lanczos_qqqq, phys.lanczos_sample_count)
+        else {
+            // C opens the LS files before solving and preserves ordinary
+            // output and the guide diagnostic on failure.
+            output_lanczos_alpha_failure(
+                output_dir.unwrap_or(Path::new(".")),
+                head,
+                index,
+                data.modpara.lanczos_mode > 1,
+            )?;
+            return Err(io::Error::other(LANCZOS_ALPHA_FAILURE));
+        };
         let mut qqqq_file = io::BufWriter::new(File::create(qqqq_path)?);
         for value in &phys.phys_lanczos_qqqq {
             write!(qqqq_file, "{}  ", CDouble(value.re))?;
@@ -558,10 +557,6 @@ pub fn output_phys_data(
         writeln!(qqqq_file)?;
         qqqq_file.flush()?;
 
-        let (energy, variance, alpha) = match lanczos {
-            Ok(result) => (result.energy, result.variance, result.alpha),
-            Err(_) => (f64::NAN, f64::NAN, f64::NAN),
-        };
         let ls_path = path_of(&format!("{head}_ls_out_{index:03}.dat"));
         let mut ls_file = io::BufWriter::new(File::create(ls_path)?);
         write!(
@@ -1177,6 +1172,12 @@ mod tests {
             );
         }
         data.modpara.lanczos_mode = 2;
+        // C 1.5.0 zero-mean case with two independent basis vectors.
+        let phys = state.phys_quantities.as_mut().unwrap();
+        phys.lanczos_sample_count = 16;
+        for j in [3, 10, 15] {
+            phys.phys_lanczos_qqqq[j] = Complex64::ONE;
+        }
         output_phys_data(&data, &state, 0, Some(&dir), false).unwrap();
         for suffix in ["ls_cisajs", "ls_cisajscktalt", "ls_cisajscktaltex"] {
             assert_eq!(
