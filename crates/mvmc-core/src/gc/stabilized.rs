@@ -281,6 +281,8 @@ impl Grand<'_> {
 /// Resolve a device first-step cancellation with the same exact evaluator as
 /// the CPU sampler. Masks pack the up then down occupations, low word first.
 /// The returned log magnitude is in the scaled device basis.
+/// Use the same compacted classic Hamiltonian as the device sampler.
+/// Refinement evaluates those rounded coefficients in exact arithmetic.
 #[cfg(feature = "gc-refinement")]
 pub fn refine_stabilized_move(
     data: &ExpertModeData,
@@ -400,6 +402,8 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
 /// Visit sorted Fock states once during device preparation. Each callback
 /// receives its projection log, selection-rule mask and ordered Hamiltonian
 /// row with coincident targets combined in C order.
+/// For a production GC input, install the classic Hamiltonian returned by
+/// [crate::validation::prepare_phys_cal] before visiting any rows.
 pub fn visit_stabilized_rows(
     data: &ExpertModeData,
     state: &VmcOptimizationState,

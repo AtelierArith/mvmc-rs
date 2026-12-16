@@ -1,3 +1,5 @@
+#[path = "lanczos_tests/compaction.rs"]
+mod compaction;
 use super::*;
 use std::{fs, path::PathBuf, time::Instant};
 use tenferro_ext::raw_exec::raw_exec_counters;

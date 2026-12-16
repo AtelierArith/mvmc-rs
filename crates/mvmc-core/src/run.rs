@@ -509,6 +509,23 @@ impl ExpertInput {
         self,
         opt_para_path: &Path,
     ) -> Result<(ExpertModeData, usize), String> {
+        self.load_fixed_phys_cal_with_model(opt_para_path)
+            .map(|(data, consumed, _)| (data, consumed))
+    }
+
+    /// Like [Self::load_fixed_phys_cal], retaining the prepared classic Lanczos
+    /// Hamiltonian for device backends. The original input rows remain intact.
+    pub fn load_fixed_phys_cal_with_model(
+        self,
+        opt_para_path: &Path,
+    ) -> Result<
+        (
+            ExpertModeData,
+            usize,
+            Option<crate::lanczos::ClassicHamiltonian>,
+        ),
+        String,
+    > {
         let ExpertInput {
             mut data,
             namelist_path,
@@ -520,8 +537,8 @@ impl ExpertInput {
         observe_physcal_lifecycle("overlaid", &data, None, Some(n_para_consumed));
         sync_modified_parameter(&mut data, false);
         observe_physcal_lifecycle("synchronized", &data, None, Some(n_para_consumed));
-        crate::validation::validate_phys_cal(&data)?;
-        Ok((data, n_para_consumed))
+        let model = crate::validation::prepare_phys_cal(&data)?;
+        Ok((data, n_para_consumed, model))
     }
 
     /// Optimize the inspected definitions with the chosen communicator.

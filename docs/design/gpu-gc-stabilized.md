@@ -11,6 +11,12 @@ diagonal interactions and energy-only measurements. General complex
 orbitals and antiparallel orbitals with or without spin projection
 use the same driver.
 
+Both CPU and CUDA check Hermiticity twice, first with transfer sums in
+input order and again after sorting and compensated summation. The
+[duplicate transfer cases](../../tests/fixtures/krylov_1134/README.md)
+show why either check alone can accept an invalid input. Both compact
+and streamed CUDA evaluation use the validated coefficients.
+
 ## Integration
 
 Run the command from the repository root with a new output directory.
