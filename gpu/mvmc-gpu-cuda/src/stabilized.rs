@@ -226,6 +226,26 @@ impl Bins {
     pub(crate) fn seed(&self, index: i64) -> u64 {
         mvmc_core::lanczos::stabilized_seed(i64::from(self.base_seed), index, self.independent)
     }
+    pub(crate) fn block_layout(
+        &self,
+        samples: usize,
+        chains: usize,
+    ) -> Result<(usize, usize), String> {
+        // C checks the sample partition inside the bin loop. An empty
+        // range needs no samples or blocks, but still needs valid chains.
+        if self.count == 0 && chains > 0 {
+            return Ok((0, 0));
+        }
+        StabilizedFit::block_layout(samples, chains, self.independent)
+    }
+
+    pub(crate) fn execution_seed(&self, index: Option<i64>) -> Result<u64, String> {
+        match index {
+            Some(i) if self.count > 0 => Ok(self.seed(i)),
+            _ => self.single(),
+        }
+    }
+
     pub(crate) fn single(&self) -> Result<u64, String> {
         if self.count == 0 {
             return Err("no stabilized bins to report".into());
@@ -448,7 +468,8 @@ impl CanonicalLanczos {
         };
         let samples = usize::try_from(m.nvmc_sample).map_err(|_| "negative sample count")?;
         // Global block boundaries and offsets are signed device indices.
-        let (total, blocks) = StabilizedFit::block_layout(samples, chains, independent)?;
+        let bins = crate::stabilized::Bins::new(&data)?;
+        let (total, blocks) = bins.block_layout(samples, chains)?;
         if total > i32::MAX as usize {
             return Err("NVMCSample × chains exceeds the CUDA index range".into());
         }
@@ -467,7 +488,6 @@ impl CanonicalLanczos {
             return Err("unsupported stabilized canonical interaction or correlator".into());
         }
         let d = m.lanczos_step as usize + 1;
-        let bins = crate::stabilized::Bins::new(&data)?;
         // C NQPFull repeats the fixed spin/momentum planes for each
         // optimized translation. Check the declaration before Slater setup
         // so its sector count and the restart weight count cannot diverge.
@@ -642,10 +662,7 @@ impl CanonicalLanczos {
         index: Option<i64>,
         mut diagnostics: Option<&mut Diagnostics>,
     ) -> Result<CanonicalReport, String> {
-        let seed = match index {
-            Some(index) => self.bins.seed(index),
-            None => self.bins.single()?,
-        };
+        let seed = self.bins.execution_seed(index)?;
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         // Compile the larger shared matrix only for sectors that use it.
         let (mut source, shared_ne) = canonical_kernel(self.ns);

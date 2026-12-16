@@ -1006,23 +1006,35 @@ mod tests {
             let original = fs::read_to_string(&params).unwrap();
             let args =
                 [dir.join(list), dir.join("initial.def"), out.clone()].map(PathBuf::into_os_string);
-            for count in [-1, 0] {
+            let write_counts = |count: i64, short: bool| {
                 let mut text = String::new();
                 for line in original.lines() {
                     if line.starts_with("NDataQtySmp") {
                         text.push_str(&format!("NDataQtySmp {count}"));
+                    } else if short && line.starts_with("NVMCSample") {
+                        text.push_str("NVMCSample 7");
                     } else {
                         text.push_str(line);
                     }
                     text.push('\n');
                 }
                 fs::write(&params, text).unwrap();
+            };
+            for count in [-1, 0] {
+                write_counts(count, false);
                 run(&args).unwrap();
                 if case.starts_with("gc_811/") {
                     let mut replay = args.to_vec();
                     replay.push("--gc-c-replay".into());
                     run(&replay).unwrap();
                 }
+                assert!(!out.exists());
+            }
+            if !case.starts_with("gc_811/") {
+                write_counts(1, true);
+                assert!(run(&args).unwrap_err().contains("Lanczos"));
+                write_counts(0, true);
+                run(&args).unwrap();
                 assert!(!out.exists());
             }
             fs::remove_file(dir.join("initial.def")).unwrap();
