@@ -55,10 +55,17 @@ fn prepare(work: &Path) -> std::path::PathBuf {
 }
 
 fn run(work: &Path, drift_log: Option<&str>) -> std::process::Output {
-    let namelist = prepare(work);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mvmc"));
+    prepare(work);
+    run_prepared(work, Command::new(env!("CARGO_BIN_EXE_mvmc")), drift_log)
+}
+
+fn run_prepared(
+    work: &Path,
+    mut command: Command,
+    drift_log: Option<&str>,
+) -> std::process::Output {
     command
-        .arg(namelist)
+        .arg(work.join("in/namelist.def"))
         .arg("--physcal")
         .arg(fixture().join("zqp_opt.dat"))
         .args(["--seed", "1", "--mode", "real", "--out-dir"])
@@ -150,6 +157,104 @@ fn drift_log_off_writes_no_file() {
         .contains("Sampler component repair: on; growth=1000; drift_log=0"));
     assert!(!work.join(drift_file_name(0)).exists());
     let _ = fs::remove_dir_all(work);
+}
+
+fn assert_drift_failure(work: &Path, result: std::process::Output, operation: &str) {
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stderr}");
+    assert_ne!(result.status.code(), Some(124), "MPI timeout: {stderr}");
+    assert!(
+        stderr.contains(&format!("{operation} drift summary")),
+        "{stderr}"
+    );
+    // C 1.5.0 has not produced support or observable data when the
+    // log fails. Some output files may already have been opened empty.
+    for file in fs::read_dir(work.join("out")).unwrap().flatten() {
+        if !file.file_name().to_string_lossy().contains("_time_") {
+            assert_eq!(file.metadata().unwrap().len(), 0, "{file:?}");
+        }
+    }
+}
+
+#[test]
+fn blocked_drift_path_stops_before_sampling() {
+    let work = work_dir("blocked");
+    fs::create_dir(work.join(drift_file_name(0))).unwrap();
+    assert_drift_failure(&work, run(&work, None), "open");
+    assert_eq!(
+        fs::metadata(work.join("out/zvo_time_001.dat"))
+            .unwrap()
+            .len(),
+        0
+    );
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn first_bin_flush_error_precedes_support_failure() {
+    let work = work_dir("full");
+    prepare_short_bin(&work);
+    std::os::unix::fs::symlink("/dev/full", work.join(drift_file_name(0))).unwrap();
+    let result = run_prepared(&work, Command::new(env!("CARGO_BIN_EXE_mvmc")), None);
+    assert_drift_failure(&work, result, "write");
+    fs::remove_dir_all(work).unwrap();
+}
+
+fn prepare_short_bin(work: &Path) {
+    prepare(work);
+    let path = work.join("in/modpara.def");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(path, text.replace("NVMCSample 100", "NVMCSample 8")).unwrap();
+}
+
+#[test]
+fn support_failure_keeps_the_measured_bin_without_final_total() {
+    let work = work_dir("support");
+    prepare_short_bin(&work);
+    let result = run_prepared(&work, Command::new(env!("CARGO_BIN_EXE_mvmc")), None);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("support inconclusive"), "{stderr}");
+    let text = fs::read_to_string(work.join(drift_file_name(0))).unwrap();
+    let rows: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    // C 1.5.0 vmccal.c SamplerRepairCloseBin runs before the support audit.
+    assert_eq!(rows.len(), 3, "{text}");
+    let q: Vec<_> = rows[0].split_whitespace().collect();
+    assert_eq!(&q[..4], ["Q", "0", "8", "0"]);
+    // C 1.5.0 serial, seed 1. The largest drift (~4.3e-9) is
+    // below the first 1e-6 reporting threshold on both backends.
+    assert!((0.0..1e-6).contains(&q[4].parse::<f64>().unwrap()));
+    assert_eq!(&q[5..], ["0", "0", "0", "118", "34", "66"]);
+    assert_eq!(rows[1], "Z 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0");
+    assert_eq!(rows[2], "R 0 0 0 0 0");
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "requires a live MPI launcher; run explicitly in the MPI verification environment"]
+fn drift_failure_on_nonroot_stops_the_group_before_output() {
+    for operation in [
+        "open",
+        #[cfg(target_os = "linux")]
+        "write",
+    ] {
+        let work = work_dir(&format!("mpi-{operation}"));
+        prepare(&work);
+        let path = work.join(drift_file_name(1));
+        if operation == "open" {
+            fs::create_dir(path).unwrap();
+        } else {
+            #[cfg(target_os = "linux")]
+            std::os::unix::fs::symlink("/dev/full", path).unwrap();
+        }
+        let mut command = mpi::cli_command("60s");
+        command.args(["-n", "2", env!("CARGO_BIN_EXE_mvmc")]);
+        let result = run_prepared(&work, command, None);
+        assert_drift_failure(&work, result, operation);
+        fs::remove_dir_all(work).unwrap();
+    }
 }
 
 /// MultiDef (`-m 2`) at 3 and 4 ranks: the drift files carry the `MPI_COMM_WORLD` rank, as

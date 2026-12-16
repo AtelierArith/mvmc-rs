@@ -906,9 +906,20 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
         |name| std::env::var_os(name),
     )?;
     let iterations = data.modpara.n_data_qty_smp.max(0) as usize;
-    // Every exit from the bins, including an error, writes the drift records first: C
-    // flushes `sampler_drift_rNNNN.dat` before `MPI_Abort` (#743).
+    // SamplerRepairInit opens the per-rank log before any sampling. Every
+    // rank resolves the same logging switch, even when only one path fails.
     let logging = repair.logging();
+    let mut drift = if logging {
+        collective_result(
+            output_dir
+                .map(|dir| SamplerDrift::open(dir, reducer.world_rank(), data.backflow.is_some()))
+                .transpose(),
+            reducer,
+            "open sampler drift summary",
+        )?
+    } else {
+        None
+    };
     let mut notify =
         |sample: usize, data: &ExpertModeData, energy: Complex64| -> Result<(), String> {
             let callback_error = callback
@@ -987,12 +998,16 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                     .map(|_| ())
             };
             timer.stop(3);
-            let sample_error = sample_result.as_ref().err().cloned();
-            if reducer.any_failure(sample_error.is_some()) {
-                return Err(sample_error
-                    .unwrap_or_else(|| format!("sample {sample} failed on another MPI rank")));
-            }
-            sample_result?;
+            // Keep exceptional events and any recovery-failure flush even
+            // when the sampler stops before the measurement loop.
+            let logged = drift
+                .as_mut()
+                .map_or(Ok(()), |file| file.write_records(&repair.take_records()));
+            collective_result(
+                logged.and(sample_result),
+                reducer,
+                &format!("sample {sample}"),
+            )?;
             if use_fsz && !all_complex {
                 sync_real_fsz_shadow(state);
             }
@@ -1025,10 +1040,18 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             }
             timer.stop(4);
             timer.start(21);
-            if data.backflow.is_some() && repair.logging() {
-                // C closes the bin before rejection and support checks, even
-                // if either one subsequently aborts the measurement.
+            if logging {
+                // C 1.5.0 vmccal.c and backflow_vmc.c both close the bin
+                // before the rejection, support and alpha checks.
                 repair.set_bin(-1);
+                let records = repair.take_records();
+                collective_result(
+                    drift
+                        .as_mut()
+                        .map_or(Ok(()), |file| file.write_records(&records)),
+                    reducer,
+                    "write sampler drift summary",
+                )?;
             }
             let checked_lanczos =
                 (use_fsz || data.backflow.is_some()) && data.modpara.lanczos_mode == 1;
@@ -1109,25 +1132,17 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
         }
         Ok(())
     })();
-    // C `SamplerRepairFinalize` after the last bin; after a failure, only what C had
-    // flushed (no rows of the failing bin, no `F` row).
-    let records = if bins.is_ok() {
-        repair.finalize()
-    } else {
-        repair.take_records()
-    };
-    let drift = if logging {
-        write_sampler_drift(
-            &records,
-            output_dir,
-            reducer.world_rank(),
-            data.backflow.is_some(),
-        )
-    } else {
-        Ok(())
-    };
     bins?;
-    drift?;
+    if logging {
+        // Only a successful run has the final F row.
+        collective_result(
+            drift
+                .as_mut()
+                .map_or(Ok(()), |file| file.write_records(&repair.finalize())),
+            reducer,
+            "finalize sampler drift summary",
+        )?;
+    }
     if let Some(mut files) = run_files.take() {
         files
             .output_time(iterations as i64, &state.electron_config.counter)
@@ -1137,42 +1152,58 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     Ok(iterations)
 }
 
-/// Write C's `sampler_drift_rNNNN.dat` (develop sampler_repair.c:145-151, #743): the header
-/// and `records` in order. C writes it in its working directory, outside `output/`; Rust
-/// writes it in the parent of the output directory, which is that place when C runs in the
-/// input directory. Without an output directory nothing is written.
-///
-/// In MultiDef mode (`-m N`) the names equal C's, but the place differs on the ranks that
-/// do not lead a group: C changes directory on the leaders only, so their files stay in the
-/// launch directory, while Rust writes every file in its group's directory (see
-/// [`crate::multidef::change_directory`]).
-fn write_sampler_drift(
-    records: &[crate::sampling::repair::DriftRecord],
-    output_dir: Option<&std::path::Path>,
-    world_rank: usize,
-    backflow: bool,
-) -> Result<(), String> {
-    use std::io::Write as _;
-    let Some(output_dir) = output_dir else {
-        return Ok(());
-    };
-    let dir = output_dir.parent().unwrap_or(output_dir);
-    let path = dir.join(crate::sampling::repair::drift_file_name(world_rank));
-    let mut text = String::from(crate::sampling::repair::DRIFT_FILE_HEADER);
-    if backflow {
-        text.push_str("# B bin lanczosRejectRebuild lanczosRejectNonfinite\n");
-    }
-    for record in records {
-        text.push_str(&crate::sampling::repair::format_drift_record(record));
-    }
-    std::fs::File::create(&path)
-        .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.flush()))
-        .map_err(|error| {
+/// Each rank writes beside its group's output directory. MultiDef keeps
+/// world-rank names even on non-leaders (see crate::multidef::change_directory).
+struct SamplerDrift {
+    path: std::path::PathBuf,
+    writer: std::io::BufWriter<std::fs::File>,
+}
+
+impl SamplerDrift {
+    fn open(output_dir: &Path, world_rank: usize, backflow: bool) -> Result<Self, String> {
+        use std::io::Write;
+        let dir = output_dir.parent().unwrap_or(output_dir);
+        let path = dir.join(crate::sampling::repair::drift_file_name(world_rank));
+        let file = std::fs::File::create(&path).map_err(|error| {
             format!(
-                "Error: sampler repair: cannot write drift summary {}: {error}",
+                "Error: sampler repair: cannot open drift summary {}: {error}",
                 path.display()
             )
-        })
+        })?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer
+            .write_all(crate::sampling::repair::DRIFT_FILE_HEADER.as_bytes())
+            .map_err(|error| error.to_string())?;
+        if backflow {
+            writeln!(
+                writer,
+                "# B bin lanczosRejectRebuild lanczosRejectNonfinite"
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(Self { path, writer })
+    }
+
+    fn write_records(
+        &mut self,
+        records: &[crate::sampling::repair::DriftRecord],
+    ) -> Result<(), String> {
+        use std::io::Write;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let failure = |error| {
+            format!(
+                "Error: sampler repair: cannot write drift summary {}: {error}",
+                self.path.display()
+            )
+        };
+        for record in records {
+            let text = crate::sampling::repair::format_drift_record(record);
+            self.writer.write_all(text.as_bytes()).map_err(failure)?;
+        }
+        self.writer.flush().map_err(failure)
+    }
 }
 
 /// C's INFO for a failed measurement refactor (`CalculateMAll_real`): the zero pivot row,
