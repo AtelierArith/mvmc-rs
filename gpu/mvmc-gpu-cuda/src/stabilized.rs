@@ -707,7 +707,6 @@ impl CanonicalLanczos {
                                 Arg::I(self.ns),
                                 Arg::I(self.stride),
                                 Arg::I(self.spin.into()),
-                                Arg::I(self.independent.into()),
                                 Arg::P(
                                     exec.ptr(&model)?
                                         + 8 * (self.index_offset + (1 << self.ns)) as u64,
@@ -906,6 +905,9 @@ impl CanonicalLanczos {
         })
         .map_err(|e| e.to_string())?;
         let effective_samples = values[FINAL_LEN - 1];
+        if self.independent && effective_samples.is_nan() {
+            return Err("independent power-Lanczos failed: nonfinite value".into());
+        }
         if effective_samples.is_nan() {
             return Err("stabilized power-Lanczos amplitude failure".into());
         }

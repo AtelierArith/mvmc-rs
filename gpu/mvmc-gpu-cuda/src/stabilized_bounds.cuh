@@ -18,10 +18,10 @@ struct CanonicalSum {
     error = radius_sum(error, term + w);
   }
 
-  __device__ KrylovValue value(bool independent = false) const {
+  __device__ KrylovValue value() const {
     KrylovValue x = center.value();
     x.log_error = error;
-    if (!independent && isfinite(error) && x.log_abs <= error) {
+    if (isfinite(error) && x.log_abs <= error) {
       x.log_error = radius_sum(error,x.log_abs);
       x.phase = rc(0.,0.);
       x.log_abs = log(0.);
@@ -43,10 +43,48 @@ __device__ KrylovValue canonical_combine(const KrylovValue* x, const rcx* coeff,
   return total.value();
 }
 
+// power_lanczos_independent.c:147-214 uses a different accumulator
+// for the physical images H Psi and H H' Psi. A cancelled stream keeps
+// its error radius, including when the compensated center is zero.
+struct IndependentImage {
+  rcx sum = {}, correction = {};
+  double peak = log(0.), error = log(0.);
+
+  __device__ void add(KrylovValue x, rcx weight, double scale) {
+    if (rc_zero(weight)) return;
+    const double mag = rc_abs(weight), w = log(mag) + scale;
+    error = radius_sum(error, w + radius_sum(x.log_error, x.log_abs + log(krylov_round)));
+    if (rc_zero(x.phase)) return;
+    const double t = x.log_abs + w;
+    const rcx phase = rc_mul(x.phase, rc(weight.re/mag, weight.im/mag));
+    if (t > peak) {
+      const double factor = exp(peak-t);
+      sum = rc_scale(sum, factor);
+      correction = rc_scale(correction, factor);
+      peak = t;
+    }
+    const rcx term = rc_scale(phase, exp(t-peak));
+    const rcx next = rc_add(sum, term);
+    const rcx residual = rc_abs(sum) >= rc_abs(term)
+      ? rc_add(rc_sub(sum, next), term) : rc_add(rc_sub(term, next), sum);
+    correction = rc_add(correction, residual);
+    sum = next;
+  }
+
+  __device__ KrylovValue value() const {
+    const rcx z = rc_add(sum, correction);
+    const double mag = rc_abs(z);
+    if (!mag) return {rc(0.,0.),log(0.),error};
+    const double t = peak + log(mag);
+    return {rc(z.re/mag,z.im/mag),t,radius_sum(error, t + log(4*krylov_round))};
+  }
+};
+
 // -inf is a structural node, NaN is an unresolved trial. The bootstrap
 // retries either. A proposal at the latter must stop the final chain.
-__device__ double canonical_density(KrylovValue p, KrylovValue h) {
-  if (rc_zero(p.phase)) return isfinite(p.log_error) ? nan("") : log(0.);
+__device__ double canonical_density(KrylovValue p, KrylovValue h, bool independent = false) {
+  // Independent chains also reject unresolved Phi as a node.
+  if (rc_zero(p.phase)) return !independent && isfinite(p.log_error) ? nan("") : log(0.);
   if (rc_zero(h.phase) && isfinite(h.log_error)) return nan("");
   return 2*p.log_abs;
 }

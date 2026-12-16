@@ -1,0 +1,58 @@
+//! C independent H and H′ cancellation policy (#1165).
+use super::*;
+use std::{fs, path::Path};
+
+#[test]
+#[ignore = "requires CUDA for independent physical rows"]
+fn stabilized_independent_cancellation_matches_c() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut unexpected = Vec::new();
+    for name in ["scaled", "mixed", "clean", "hollow", "resolved", "same"] {
+        let dir = fixtures.join("krylov_1165").join(name);
+        let restart = fixtures.join("lanczos2_809/real/zqp_opt.dat");
+        let data = mvmc_core::ExpertInput::parse_namelist(dir.join("namelist.def"))
+            .unwrap()
+            .prepare_phys_cal(Some(&restart), None, &mvmc_core::SingleProcessReducer)
+            .unwrap()
+            .data;
+        for limit in [64, 0] {
+            let model = CanonicalLanczos::prepare_with_limit(data.clone(), limit).unwrap();
+            let mut diag = Diagnostics::default();
+            let outcome = model.execute(&mut engine, None, Some(&mut diag));
+            if matches!(name, "scaled" | "mixed") {
+                let Some(err) = outcome.err() else {
+                    unexpected.push((name, limit));
+                    continue;
+                };
+                assert!(err.contains("nonfinite value"), "{name}: {err}");
+                let trace = fs::read_to_string(dir.join("trace.tsv")).unwrap();
+                let row: Vec<_> = trace.lines().last().unwrap().split_whitespace().collect();
+                let expected = [1, 10, 11].map(|i| row[i].parse::<u64>().unwrap());
+                let start = diag.trace.len() / 2;
+                assert_eq!(
+                    &diag.trace[start..start + 3],
+                    &expected,
+                    "{name}, limit={limit}"
+                );
+            } else {
+                let report = outcome.unwrap();
+                let expected =
+                    report_fields(&fs::read_to_string(dir.join("zvo_pl_out_001.dat")).unwrap());
+                if name == "same" {
+                    // H = H′, all sampleable states have E = -1. GPU energies
+                    // are constant. C has ulp-scale fluctuations around -1.
+                    let actual = report_fields(&report.format_report());
+                    check_numeric(name, &actual[..6], &expected[..6]);
+                    check_numeric(name, &actual[8..], &expected[8..]);
+                    check_numeric("constant chain", &actual[6..8], &[0.5, 256.]);
+                    assert!(report.fit.residual < 1e-12);
+                    assert_eq!(report.streamed_row_terms, Some(expected[11] as i64));
+                } else {
+                    check_independent_report(name, &report, &expected);
+                }
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "unexpected success {unexpected:?}");
+}

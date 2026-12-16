@@ -25,3 +25,26 @@ uniform (a dash at initialization). State 0 is finite, 1 absent and 2 a
 numerical zero. The driver converts evaluator status 5 on a node into
 success (0). Status 6 means a nonfinite result and causes a retry during
 initialization or a fatal error on a later proposal.
+
+## CUDA checks
+
+The compact and streamed tests compare the failure mask, committed RNG state
+and draw count with the last C trace row. For same, the selected eigenvalue
+is −1 on every sampleable state. CUDA obtains a constant series, so test the
+analytic tau = 0.5 and ESS = 256 separately. C reports tau ≈ 0.608 and
+ESS ≈ 210.67 for its slightly varying series. The other report columns and
+all successful nonconstant cases use the checked-in C reports.
+
+The streamed path evaluates both physical images at every final proposal
+to catch a failed candidate even when it would not be saved. Only coefficient
+measurements contribute to streamed_row_terms. On an RTX 3060, single test
+observations of stabilized_streamed_independent_operators_match_c changed
+from 1.245 s to 2.473 s for LsTrans and 0.211 s to 0.538 s for LsInterAll.
+These shared-host observations are indicative only. Both versions used two
+uploads, two downloads and four synchronizations per run. Reproduce in
+gpu/mvmc-gpu-cuda with cargo nextest run --locked --run-ignored all
+--test-threads 1 --success-output immediate -E
+'test(stabilized_streamed_independent_operators_match_c)'.
+The accumulator needs the C-specific log error bound and compensation
+inside the chain kernel. It uses the existing tenferro GPU execution and
+storage without introducing a host reduction or a second matrix backend.
