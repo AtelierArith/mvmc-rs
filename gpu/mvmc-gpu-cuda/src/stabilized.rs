@@ -600,7 +600,12 @@ impl CanonicalLanczos {
         };
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         // Compile the larger shared matrix only for sectors that use it.
-        let (source, shared_ne) = canonical_kernel(self.ns);
+        let (mut source, shared_ne) = canonical_kernel(self.ns);
+        if self.streamed && self.independent {
+            source
+                .to_mut()
+                .insert_str(0, "#define MVMC_INDEPENDENT_CHAIN\n");
+        }
         let total = self.chains * self.samples;
         let trace_len = 2 * total * self.trace_width();
         let grid = (self.chains as u32, 1, 1);
@@ -660,7 +665,6 @@ impl CanonicalLanczos {
                     Arg::P(output),
                     Arg::P(blocks),
                     Arg::P(coeff),
-                    Arg::I(self.independent.into()),
                     Arg::P(checkpoint),
                     Arg::I(pilot),
                     Arg::L(power_stride as i64),

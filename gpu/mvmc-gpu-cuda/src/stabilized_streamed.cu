@@ -93,10 +93,17 @@ struct BasisWeight {
 
 // Depth-first evaluation of Psi ... H^d Psi. One stack frame per power,
 // preserving row order even when different paths reach the same endpoint.
+// Compile the two chain contracts separately. Classic chains never
+// evaluate an independent physical image or merge H′ destinations.
+#ifdef MVMC_INDEPENDENT_CHAIN
+constexpr bool streamed_independent = true;
+#else
+constexpr bool streamed_independent = false;
+#endif
 struct StreamedModel {
   const double* planes;
   int ns, nq, d;
-  bool independent;
+  static constexpr bool independent = streamed_independent;
   const double* h;
   const double* basis;
   const double* potential;
@@ -236,8 +243,9 @@ struct StreamedModel {
 extern "C" __global__ void streamed_stabilized(
     int d, int count, unsigned long long warm, unsigned long long interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
-    unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff, int independent,
+    unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff,
     unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride) {
+  constexpr bool independent = streamed_independent;
   const size_t id = blockIdx.x;
   const int words = canonical_words(ns);
   table = reinterpret_cast<KrylovValue*>(reinterpret_cast<double*>(table) + id*power_stride);
@@ -251,7 +259,7 @@ extern "C" __global__ void streamed_stabilized(
   const double* potential = basis + 1 + 6*int(*basis);
   __shared__ StreamedCache cache;
   if (!threadIdx.x && !independent) cache.clear();
-  const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential,
+  const StreamedModel model{planes, ns, nq, d, h, basis, potential,
                             reinterpret_cast<rcx*>(table + 4ULL*count), &cache, result + 3};
   const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
