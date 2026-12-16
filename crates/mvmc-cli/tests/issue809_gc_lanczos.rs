@@ -15,14 +15,31 @@ fn run(case: &str, mode: &str) {
         })
         .join(case);
     let expected = inputs.join(format!("expected_{mode}"));
-    let output =
-        std::env::temp_dir().join(format!("mvmc-809-gc-{case}-{mode}-{}", std::process::id()));
+    check(case, mode, &inputs, &inputs.join("initial.def"), &expected);
+}
+
+#[test]
+fn coincident_diagonal_matches_c_reports() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for case in ["ap", "general"] {
+        let inputs = root.join("krylov_1138").join(case);
+        let initial = root.join("gc_811").join(case).join("initial.def");
+        check(case, "pl", &inputs, &initial, &inputs);
+    }
+}
+
+fn check(case: &str, mode: &str, inputs: &Path, initial: &Path, expected: &Path) {
+    let output = std::env::temp_dir().join(format!(
+        "mvmc-809-gc-{case}-{mode}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     fs::create_dir(&output).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
         .current_dir(&output)
         .arg("-e")
         .arg(inputs.join(format!("namelist_{mode}.def")))
-        .arg(inputs.join("initial.def"))
+        .arg(initial)
         .arg("--out-dir")
         .arg(&output)
         .env("OPENBLAS_NUM_THREADS", "1")

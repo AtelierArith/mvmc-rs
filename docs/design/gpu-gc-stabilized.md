@@ -17,6 +17,12 @@ input order and again after sorting and compensated summation. The
 show why either check alone can accept an invalid input. Both compact
 and streamed CUDA evaluation use the validated coefficients.
 
+[Coincident diagonal weights](../../tests/fixtures/krylov_1138/README.md)
+share the ordered ClassicDiagonal descriptors with the fixed-sector
+estimator. Compact rows use CPU evaluation. Streamed rows accumulate
+the occupied terms on the device before multiplying the amplitude.
+Exact refinement converts each signed weight to a rational first.
+
 ## Integration
 
 Run the command from the repository root with a new output directory.
