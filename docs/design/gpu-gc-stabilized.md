@@ -4,7 +4,7 @@
 covers the broader stabilized estimator. This driver handles [one or more sites](gpu-resident-physcal.md#wider-stabilized-lattices-1101)
 in Expert inputs with NGrandCanonical 1, NVMCCalMode 1, NLanczosMode 1,
 NLanczosStep 1 and NLanczosEstimatorMode 1. It requires
-positive NDataQtySmp and positive NSplitSize. The [base seed](gpu-resident-physcal.md#stabilized-seeds-1081)
+positive NSplitSize. The [base seed](gpu-resident-physcal.md#stabilized-seeds-1081)
 is shared across indexed bins. The CPU GC validator checks the
 operator restrictions, including spin-conserving Hermitian Trans,
 diagonal interactions and energy-only measurements. General complex
@@ -175,9 +175,13 @@ The refinement count is available as `GcLanczosReport::refinements`.
 
 ## Indexed bins
 
-Both stabilized drivers accept positive NDataQtySmp with a representable
+For positive NDataQtySmp both stabilized drivers require a representable
 final file index. Use `run_bins` to receive one completed report at a time.
 The single-report `run` checks that exactly one bin was requested.
+For zero or negative counts (#1184), the bin iterator is empty. The CLI
+validates the restart and model, then returns without opening a device or
+writing indexed reports. This follows the loop in C v1.5.0 vmcmain.c
+(line 1528). Empty directories and timing files are outside this check.
 The CLI prepares the host model once. Every bin rebuilds its device tables,
 runs the pilot and both chains, and performs its own tenferro fit.
 The CPU and GPU use the same seed function for the output index and

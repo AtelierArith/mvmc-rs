@@ -36,6 +36,7 @@ For stabilized Lanczos in either ensemble, --chains N runs N independent chains 
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
+Nonpositive NDataQtySmp validates stabilized inputs without running bins or writing reports.
 For stabilized inputs, --seed U32 overrides RndSeed before preparation. Without an
 override, a negative RndSeed selects a time-based seed and prints it for reuse.
 Stabilized inputs exclude --walkers, --green-windows and --gc-c-replay.
@@ -177,28 +178,36 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             Ok(())
         };
         let announce_seed = controls.rnd_seed < 0;
-        let open = |base_seed: u32| {
+        let empty = controls.n_data_qty_smp <= 0;
+        let open = |base_seed: u32| -> Result<Option<CudaEngine>, String> {
             if announce_seed {
                 println!("  remark: Seed = {base_seed}");
             }
+            if empty {
+                return Ok(None);
+            }
             let devices = cuda_devices().map_err(|e| e.to_string())?;
             let id = devices.first().ok_or("no visible CUDA devices")?.id();
-            CudaEngine::open(id).map_err(|e| e.to_string())
+            CudaEngine::open(id).map(Some).map_err(|e| e.to_string())
         };
         if controls.grand_canonical {
             let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input_with_chains(
                 input, &paths[1], count,
             )?;
-            return model.run_bins(&mut open(model.base_seed())?, |idx, r| {
+            let Some(mut engine) = open(model.base_seed())? else {
+                return Ok(());
+            };
+            return model.run_bins(&mut engine, |idx, r| {
                 write(idx, r.format_report(), Some(r.number_report))
             });
         }
         let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input_with_chains(
             input, &paths[1], count,
         )?;
-        return model.run_bins(&mut open(model.base_seed())?, |idx, r| {
-            write(idx, r.format_report(), None)
-        });
+        let Some(mut engine) = open(model.base_seed())? else {
+            return Ok(());
+        };
+        return model.run_bins(&mut engine, |idx, r| write(idx, r.format_report(), None));
     }
     let head = if controls.c_data_file_head.is_empty() {
         "zvo".to_owned()
@@ -976,6 +985,42 @@ mod tests {
                 check_stabilized_file(&got, &want);
             }
             fs::remove_dir_all(out).unwrap();
+        }
+    }
+
+    #[test]
+    fn stabilized_cli_checks_empty_runs_without_cuda() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for (case, list, parameters) in [
+            ("stabilized_809/mobile16", "namelist.def", "modpara.def"),
+            ("krylov_1167/compact", "namelist.def", "mod.def"),
+            ("gc_824/ap1", "namelist_pl.def", "modpara_pl.def"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("empty-bins-{}", std::process::id()));
+            copy_fixture_files(&fixtures.join(case), &dir);
+            let out = dir.join("out");
+            let params = dir.join(parameters);
+            let original = fs::read_to_string(&params).unwrap();
+            let args =
+                [dir.join(list), dir.join("initial.def"), out.clone()].map(PathBuf::into_os_string);
+            for count in [-1, 0] {
+                let mut text = String::new();
+                for line in original.lines() {
+                    if line.starts_with("NDataQtySmp") {
+                        text.push_str(&format!("NDataQtySmp {count}"));
+                    } else {
+                        text.push_str(line);
+                    }
+                    text.push('\n');
+                }
+                fs::write(&params, text).unwrap();
+                run(&args).unwrap();
+                assert!(!out.exists());
+            }
+            fs::remove_file(dir.join("initial.def")).unwrap();
+            assert!(run(&args).is_err());
+            assert!(!out.exists());
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 

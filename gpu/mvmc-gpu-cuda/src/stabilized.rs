@@ -160,7 +160,8 @@ const MAX_BLOCKS: usize = 16;
 const FINAL_LEN: usize = 4 + 2 * MAX_BLOCKS + 1;
 
 pub(crate) struct Bins {
-    range: std::ops::RangeInclusive<i64>,
+    first: i64,
+    count: i64,
     pub(crate) base_seed: u32,
     independent: bool,
 }
@@ -176,15 +177,18 @@ impl Bins {
             mvmc_core::resolve_rnd_seed(p.rnd_seed, None, 0, &mvmc_core::SingleProcessReducer)?;
         let base_seed =
             u32::try_from(resolved).map_err(|_| "stabilized CUDA seed outside the UInt32 range")?;
-        if p.n_data_qty_smp <= 0 {
-            return Err("stabilized bin count must be positive".into());
-        }
+        // C vmcmain.c:1528 and CPU PhysCal perform no iterations for
+        // nonpositive counts. Validate the last index only for nonempty runs.
         let first = p.n_data_idx_start;
-        let last = first
-            .checked_add(p.n_data_qty_smp - 1)
-            .ok_or("stabilized output index overflow")?;
+        let count = p.n_data_qty_smp.max(0);
+        if count > 0 {
+            first
+                .checked_add(count - 1)
+                .ok_or("stabilized output index overflow")?;
+        }
         Ok(Self {
-            range: first..=last,
+            first,
+            count,
             base_seed,
             independent: data.independent_lanczos(),
         })
@@ -193,13 +197,16 @@ impl Bins {
         mvmc_core::lanczos::stabilized_seed(i64::from(self.base_seed), index, self.independent)
     }
     pub(crate) fn single(&self) -> Result<u64, String> {
-        if self.range.start() != self.range.end() {
+        if self.count == 0 {
+            return Err("no stabilized bins to report".into());
+        }
+        if self.count > 1 {
             return Err("multiple stabilized bins require run_bins".into());
         }
-        Ok(self.seed(*self.range.start()))
+        Ok(self.seed(self.first))
     }
-    pub(crate) fn indices(&self) -> std::ops::RangeInclusive<i64> {
-        self.range.clone()
+    pub(crate) fn indices(&self) -> impl Iterator<Item = i64> + '_ {
+        (0..self.count).map(|offset| self.first + offset)
     }
 }
 
