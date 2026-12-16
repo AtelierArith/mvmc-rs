@@ -20,6 +20,20 @@ println!("{}", result.energy);
 The explicit `warmup` and `interval` lengths count proposals per walker.
 Omitted settings follow `NVMCSample`, `NDataQtySmp`, `NVMCWarmUp` and
 `NVMCInterval`; the last two use the same site-count conversion as Julia GPU.
+For ordinary canonical PhysCal, `PhysCalConfig::nsamples` overrides the
+file count in either direction. A nonpositive NDataQtySmp or an explicit
+zero-window override leaves no measurements (#1199). The CLI checks the
+input, parameters, operators and walker count, then exits successfully
+without opening a device or creating an output directory. The diagnostic
+API `run_gpu_phys_cal_with_diagnostics` returns `Ok(None)` without invoking
+callbacks. The aggregate APIs return `no PhysCal windows to average`.
+
+This follows the loop at C 1.5.0 vmcmain.c line 1528. With the
+[lanczos2_809 real fixture](../../tests/fixtures/lanczos2_809/real),
+ordinary PhysCal and Lanczos orders one and two produced only timing
+files at counts -1 and 0. All three produced measurements at count 1.
+The resident CLI omits the C timing files.
+
 Each window advances all walkers, measures energy and all requested one-body,
 direct two-body and product-side Green functions, then adds the ensemble mean.
 The returned arrays follow the shared Rust parser's operator order and are

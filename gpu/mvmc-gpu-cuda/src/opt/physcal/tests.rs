@@ -26,6 +26,27 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn physcal_explicit_zero_windows_skip_cuda_and_diagnostics() {
+    let cfg = PhysCalConfig {
+        nsamples: Some(0),
+        device: usize::MAX,
+        ..config()
+    };
+    let input = || mvmc_core::ExpertInput::parse_namelist(input()).unwrap();
+    let report = run_gpu_phys_cal_with_diagnostics(
+        input(),
+        cfg.clone(),
+        |_, _, _| panic!("unexpected support"),
+        |_| panic!("unexpected drift"),
+        |_| panic!("unexpected partial bin"),
+    )
+    .unwrap();
+    assert!(report.is_none());
+    let err = run_gpu_phys_cal_with_support(input(), cfg, |_, _, _| unreachable!()).unwrap_err();
+    assert_eq!(err, "no PhysCal windows to average");
+}
+
+#[test]
 fn physcal_operator_validation_precedes_cuda_allocation() {
     let cfg = OptConfig {
         seed: Some(79),
