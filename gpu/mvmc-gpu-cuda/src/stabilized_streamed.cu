@@ -21,6 +21,52 @@ struct StreamedColumn {
   }
 };
 
+// One table per chain and kernel launch. Only thread zero reads and
+// writes entries. A miss simply evaluates the original ordered row.
+struct StreamedCache {
+  struct Entry {
+    CanonicalBits bits;
+    StreamedColumn column;
+    int degree;
+  };
+  // Leave space for the shared Pfaffian matrix and vectors, reductions
+  // and ESS. The largest occupation uses 512 words at the input limit.
+  static constexpr int slots = canonical_side <= 32 ? 128 :
+                               canonical_side <= 128 ? 32 :
+                               canonical_side <= 256 ? 8 :
+                               canonical_side <= 512 ? 16 :
+                               canonical_side <= 1024 ? 8 :
+                               4096 / sizeof(Entry) ? 4096 / sizeof(Entry) : 1;
+  Entry entries[slots];
+
+  __device__ void clear() {
+    for (int i = 0; i < slots; ++i) entries[i].degree = -1;
+  }
+
+  static __device__ int index(const CanonicalBits& key) {
+    CanonicalWord hash = 0;
+    for (int w = 0; w < CanonicalBits::size; ++w)
+      hash = (hash ^ key.word[w]) * 0x9e3779b97f4a7c15ULL;
+    hash = (hash ^ (hash >> 32)) * 0x9e3779b97f4a7c15ULL;
+    return unsigned(hash >> 32) % slots;
+  }
+
+  __device__ bool get(const CanonicalBits& key, int degree, StreamedColumn& out) const {
+    const Entry& e = entries[index(key)];
+    if (e.degree < degree || !(e.bits == key)) return false;
+    out = e.column;
+    return true;
+  }
+
+  __device__ void put(const CanonicalBits& key, int degree, const StreamedColumn& value) {
+    Entry& e = entries[index(key)];
+    if (e.degree > degree && e.bits == key) return;
+    e.bits = key;
+    e.column = value;
+    e.degree = degree;
+  }
+};
+
 // Same Pauli exclusions and signs for the H and H′ strings.
 __device__ bool streamed_term(const double* t, CanonicalBits& bits, rcx& weight) {
   int parity = 0;
@@ -41,6 +87,7 @@ struct StreamedModel {
   const double* basis;
   const double* potential;
   rcx* scratch;
+  StreamedCache* cache;
 
   __device__ StreamedColumn evaluate(const CanonicalBits& root) const {
     // Ordinary columns use H through degree d. Independent proposals
@@ -65,6 +112,18 @@ struct StreamedModel {
     for (;;) {
       Frame& row = path[depth];
       if (!row.next) {
+        if (!independent) {
+          StreamedColumn saved = {};
+          const bool hit = !threadIdx.x && cache->get(row.bits, degree-depth, saved);
+          // The block must take the same branch before any Pfaffian barrier.
+          if (streamed_broadcast(hit)) {
+            if (!depth) return saved;
+            if (!threadIdx.x) for (int k = 0; k <= degree-depth; ++k)
+              path[depth-1].sum[k].add(saved.x[k], row.weight, 0.);
+            --depth;
+            continue;
+          }
+        }
         if (depth && row.bits == path[depth-1].bits) {
           row.base = path[depth-1].base;
           row.diagonal = path[depth-1].diagonal;
@@ -102,6 +161,7 @@ struct StreamedModel {
           if (diagonal_last) row.sum[k].add(column.x[k], rc(row.diagonal,0), 0.);
           column.x[k+1] = row.sum[k].value();
         }
+        if (!independent) cache->put(row.bits, degree-depth, column);
         if (depth) for (int k = 0; k <= degree-depth; ++k)
           path[depth-1].sum[k].add(column.x[k], row.weight, 0.);
       }
@@ -146,8 +206,10 @@ extern "C" __global__ void streamed_stabilized(
   const double* h = planes + 2ULL*(4*ns*ns+1)*nq;
   const double* basis = independent ? h + 1 + 6*int(*h) : h;
   const double* potential = basis + 1 + 6*int(*basis);
+  __shared__ StreamedCache cache;
+  if (!threadIdx.x && !independent) cache.clear();
   const StreamedModel model{planes, ns, nq, d, independent != 0, h, basis, potential,
-                            reinterpret_cast<rcx*>(table + 4ULL*count)};
+                            reinterpret_cast<rcx*>(table + 4ULL*count), &cache};
   const StabilizedSector sector{ns, ne, spin != 0};
   const int tid = threadIdx.x;
   int occ[canonical_side], trial[canonical_side];

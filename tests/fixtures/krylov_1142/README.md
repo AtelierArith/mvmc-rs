@@ -56,3 +56,53 @@ measurement. These are single observations.
 Compact rows now include a three-double entry per nonzero diagonal
 and drop one double per key from the projection table. The streamed
 format adds a six-double marker for the diagonal position.
+
+## Reusing completed powers on RTX 3060 (#1145)
+
+Run the following from gpu/mvmc-gpu-cuda with cuTENSOR and one visible
+device. Warm the tenferro module cache on both checkouts first. Alternate
+the parent (13ea41dd) and the cache implementation three times on that
+same device. The baseline checkout used a4f2fac5 with the same Git tree
+as 13ea41dd. A separate test was running on device 1.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0 --success-output immediate \
+  -E 'test(coincident_diagonal_replays_c) | test(stabilized_dense32_matches_c) | test(stabilized_mobile65_matches_c)'
+```
+
+Times in seconds on witch include the tenferro fit. They exclude model
+preparation and cold compilation. The tiny real2 case forces streaming
+to expose repeated endpoints. Its normal compact path uses a different
+kernel. All timed runs passed the C checks.
+
+| Input | Parent runs | Cached runs | Median before → after | Upload / download bytes |
+| --- | --- | --- | --- | --- |
+| real2 Hund, forced streamed | 16.9642, 16.9101, 17.0609 | 0.09298, 0.09334, 0.09426 | 16.9642 → 0.09334 | 2480 / 7208 |
+| dense32 | 3.3174, 3.3228, 3.3628 | 2.5263, 2.6117, 2.5981 | 3.3228 → 2.5981 | 66664 / 1832 |
+| mobile65 | 3.8254, 3.8686, 3.9167 | 2.9343, 2.9727, 2.9851 | 3.8686 → 2.9727 | 272336 / 1064 |
+
+All measurements used two uploads, two downloads and four host
+synchronizations. The compact real2 medians were 12.38 and 12.31 ms.
+The improvement depends on reuse. The 256-thread variant needs two
+block barriers per lookup to share the hit decision. Cold module
+compilation can dominate a first call.
+
+The table uses static shared memory per block. The values below come
+from the size field of `.nv.shared.streamed_stabilized` in the tenferro
+NVRTC cubin on RTX 3060, inspected with `readelf -SW`. The total
+includes the existing Pfaffian and reduction buffers.
+
+| Sites in test | Slots | Cache bytes | Total static shared bytes |
+| ---: | ---: | ---: | ---: |
+| 4 | 128 | 14336 | 34208 |
+| 32 | 32 | 3584 | 44960 |
+| 65 | 8 | 1088 | 48608 |
+| 256 | 16 | 2688 | 47136 |
+| 513 | 17 | 4080 | 48528 |
+
+The table adds no global scratch or host transfers. Each entry holds all
+occupation words, four phase/log triples and a degree with alignment
+padding. The independent operator path bypasses lookup and insertion
+while sharing the static kernel allocation.

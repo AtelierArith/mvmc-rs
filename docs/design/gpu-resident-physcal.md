@@ -220,6 +220,13 @@ The first differing unsigned word determines the destination order.
 Thus a diagonal contribution can fall between two off-diagonal terms.
 Independent Ls operators retain their separate input order.
 
+[Streamed power reuse](../../tests/fixtures/krylov_1142/README.md#reusing-completed-powers-on-rtx-3060-1145)
+uses a per-block table cleared at the start of each chain launch. Thread
+zero checks all occupation words and the completed degree before reusing
+a column. Hash collisions can evict an entry. A miss traverses the same
+ordered row. Scaling, coefficients and RNG remain outside the table.
+Independent Ls operators bypass the table.
+
 The driver accepts balanced normal orbitals on two or more sites for mobile
 electrons or pure spins. Each bin uses one chain
 by default. The `--chains N` option combines N chains in a single fit.
