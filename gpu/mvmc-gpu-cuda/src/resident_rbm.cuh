@@ -1,11 +1,8 @@
 // RBM correlation factors on resident walkers (#667, #572 milestone 3).
 //
-// Physics: C rbm.c on the complex normal path (vmcmake.c, calham.c, calgrn.c,
-// vmccal.c), restricted to real coefficients, where every quantity is real.
-// C's real path (vmcmake_real.c, calham_real.c) omits the RBM factor from
-// the Metropolis ratio and the local energy, and RBMDiff then reads RBMCnt
-// that vmcmake_real.c never saves. The resident path keeps the factor in
-// the wave function everywhere, as the complex C path does.
+// C 1.5.0 vmcmake_real.c and vmcmake.c both include the RBM ratio.
+// Only families with mapped hidden fields need device storage. Generic
+// Nneuron slots remain zero in MakeRBMCnt and contribute a unit factor.
 //
 // The complex kernels reuse these scalar updates with stride=2 for each
 // component of the interleaved weights.

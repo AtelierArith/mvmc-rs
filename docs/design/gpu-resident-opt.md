@@ -454,14 +454,13 @@ See `gpu/mvmc-gpu-cuda/tests/fixtures/dh/README.md` for inputs, bounds and timin
 
 Julia GPU rejects RBM (`ext/cuda_state.jl:40`), so this is new functionality
 validated against the Rust CPU C-order kernels. The sampler keeps the Julia GPU
-tape contract. The physics is C `rbm.c` on the complex normal path
-(`vmcmake.c`, `calham.c`, `calgrn.c`, `vmccal.c`) with real or complex coefficients. C's real path omits the RBM factor from sampling and
-the local energy, and its `RBMDiff` reads unsaved counters
-(tmisawa/Julia-mVMC#59); the resident path does not reproduce that.
+tape contract. C 1.5.0 includes the RBM factor in sampling and local
+energy for both real and complex normal orbitals (#818). The earlier
+real-path omission in C 1.4.0 is historical.
 
 - The parameter layout is C's: projection, RBM (`NRBM`, nine sections in C
   order), Slater, optional OptTrans. RBM requires normal orbitals without
-  BackFlow and the family neuron counts with `Nneuron=0`. Complex PhysCal
+  BackFlow. Generic `Nneuron` adds neutral fields (#1119). Complex PhysCal
   also supports first-step Lanczos modes 1 and 2 (#1039). Every
   present section must be completely mapped, as the C readers require.
 - Index tables (physical counters per site, family, hidden coefficient and
@@ -486,9 +485,10 @@ the local energy, and its `RBMDiff` reads unsaved counters
   the tenferro SR products. After SR the gauge leaves RBM unchanged and
   refreshes both lanes of the device coefficients before rebuilding fields.
 
-The CUDA backend of tenferro 0.13.0 uses `t4a-cuda-kernels` 0.4.0.
-Its `UnaryOp::Tanh` accepts only F32 and F64. The resident derivative
-kernel evaluates complex tanh with scaled sinh and cosine terms, then
+The CUDA backend of tenferro 0.14.0 exposes `tanh_read` and `scatter_read`.
+The locked `t4a-cuda-kernels` 0.5.1 additive scatter uses atomic additions
+for repeated indices (`cuda/src/gather_scatter.cu`). The resident derivative
+kernel evaluates complex tanh with scaled sinh and cosine terms and
 accumulates tied coefficients in C order without another device buffer.
 The Opt and PhysCal `complex_tests` combine the L16 inputs with all nine
 RBM sections, including imaginary coefficients, and check supplied proposals
@@ -496,6 +496,14 @@ and nonzero phases against the CPU. The full-endpoint test checks one-,
 two- and three-hop operators with independent recounts.
 
 See `gpu/mvmc-gpu-cuda/tests/fixtures/rbm/README.md` for inputs, bounds and timings.
+
+[Additional and wide neurons](../../tests/fixtures/rbm_818/neuron-counts.md)
+cover initialization, C RNG checks and a 4097-neuron charge layer. The
+real initializer divides by the sum of all four neuron counts. Only
+families with hidden biases or couplings need device fields. The
+allocation estimate includes the index table, separate coefficient
+buffer and each walker’s hidden fields. The CUDA field kernel uses a
+size_t linear index and checks the x grid size before allocation.
 
 ### OptTrans weights (#674)
 

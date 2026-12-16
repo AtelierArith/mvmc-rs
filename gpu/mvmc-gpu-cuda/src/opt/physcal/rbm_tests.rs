@@ -3,7 +3,7 @@
 //! Per-walker Hamiltonian and Green operator values of GPU-sampled
 //! configurations are compared with mvmc-core's `calculate_local_energy`,
 //! `green_func1` and `green_func2` (C `GreenFunc1`/`GreenFunc2` with the RBM
-//! ratio of `UpdateRBMCnt`/`RBMRatio`, as on C's complex normal path). The
+//! ratio of `UpdateRBMCnt`/`RBMRatio`, as on C 1.5.0's normal paths). The
 //! supplied-tape trajectory uses PhysCal's immediate inverse updates.
 use super::*;
 use crate::opt::dh_tests::{arrays, tape, Cpu};
@@ -176,11 +176,28 @@ fn assert_values(
     );
 }
 
+#[test]
+#[ignore = "requires CUDA for 4097 tied charge neurons"]
+fn resident_physcal_rbm_wide_matches_cpu_c_order() {
+    check_physcal("wide-charge", 48, |cfg| {
+        Ok(crate::opt::rbm_tests::wide_charge_model(cfg, true))
+    });
+}
+
 fn assert_physcal(name: &str) {
+    let probe = Model::prepare_physcal(&input(name), &OptConfig::default(), None).unwrap();
+    check_physcal(name, 8 * probe.ns.min(16), |cfg| {
+        Model::prepare_physcal(&input(name), cfg, None)
+    });
+}
+
+fn check_physcal(
+    name: &str,
+    steps: usize,
+    prepare: impl FnOnce(&OptConfig) -> Result<Model, String>,
+) {
     let walkers = 8;
     with_runtime(0, |backend| {
-        let probe = Model::prepare_physcal(&input(name), &OptConfig::default(), None)?;
-        let steps = 8 * probe.ns.min(16);
         let sampling = OptConfig {
             walkers: Some(walkers),
             nsteps: 1,
@@ -190,7 +207,7 @@ fn assert_physcal(name: &str) {
             initial_def: InitialDef::None,
             ..Default::default()
         };
-        let model = Model::prepare_physcal(&input(name), &sampling, None)?;
+        let model = prepare(&sampling)?;
         assert!(model.nrbm > 0);
         let mut cpu = Cpu::new(&model, &model.parameters);
         let mut plain = without_rbm(&model);

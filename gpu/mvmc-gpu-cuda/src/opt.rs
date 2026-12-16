@@ -520,6 +520,13 @@ impl State {
                 return Err(format!("resident GPU {name} ({n}) exceeds {}", i32::MAX));
             }
         }
+        // opt_rbm_theta assigns one thread per mapped field. Its linear
+        // index is size_t, but CUDA limits the x grid to INT_MAX blocks.
+        if w.checked_mul(model.nneuron)
+            .is_none_or(|n| n.div_ceil(128) > i32::MAX as usize)
+        {
+            return Err("resident GPU RBM field grid exceeds CUDA launch range".into());
+        }
         let samples = config.sample_count(w)?;
         let n = 2 * model.ne;
         let lanes = model.lanes();

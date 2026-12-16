@@ -40,6 +40,12 @@ impl Budget {
         if n >= 128 && !m.complex {
             walker += 8 * q * (8 * n + 9);
         }
+        if !m.rbm.is_empty() {
+            // ResidentInterval::set_rbm keeps the index table, a separate
+            // copy of the coefficients and at least one field per walker.
+            fixed += 4 * m.rbm.len() as u128 + 8 * lanes * m.nrbm as u128;
+            walker += 8 * lanes * m.nneuron.max(1) as u128;
+        }
         if m.repair.enabled || m.repair.logging {
             fixed += 64;
             walker += if m.data.backflow.is_some() { 8 } else { 32 * q };
@@ -195,6 +201,28 @@ mod tests {
         let input = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../benchmark/hubbard_chain/inputs/hubbard_chain_L128/namelist.def");
         Model::prepare(&input, config).unwrap()
+    }
+
+    #[test]
+    fn memory_accounts_for_rbm_tables_weights_and_hidden_fields() {
+        let mut m = model(&OptConfig::default());
+        for complex in [false, true] {
+            m.complex = complex;
+            m.rbm.clear();
+            let base = Budget::new(geometry(64), &m, false, 0, 1).unwrap();
+            m.nrbm = 5;
+            let bytes = if complex { 16 } else { 8 };
+            for h in [0usize, 4097] {
+                m.nneuron = h;
+                m.rbm.resize(4 * m.ns + (2 + 2 * m.ns) * h, -1);
+                let actual = Budget::new(geometry(64), &m, false, 0, 1).unwrap();
+                assert_eq!(
+                    actual.fixed - base.fixed,
+                    4 * m.rbm.len() as u128 + 5 * bytes
+                );
+                assert_eq!(actual.walker - base.walker, bytes * h.max(1) as u128);
+            }
+        }
     }
 
     #[test]
