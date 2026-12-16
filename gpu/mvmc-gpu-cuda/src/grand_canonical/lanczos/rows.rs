@@ -1,8 +1,8 @@
 //! Compact GC Hamiltonian rows. A fixed transition order works for every
 //! source mask, including states outside the support of the pair function.
 use mvmc_core::{ExpertModeData, VmcOptimizationState};
+#[cfg(test)]
 use num_complex::Complex64 as C;
-use std::collections::BTreeMap;
 
 pub(super) fn pack(
     data: &ExpertModeData,
@@ -30,7 +30,6 @@ pub(super) fn pack(
             .ok_or("missing GC translation weights")?,
     )?;
     let diagonal = mvmc_core::lanczos::ClassicDiagonal::new(data);
-    let mut hops = BTreeMap::<(usize, usize), C>::new();
     for t in &data.transfer_terms {
         if !(0..data.modpara.nsite).contains(&t.site1)
             || !(0..data.modpara.nsite).contains(&t.site2)
@@ -38,39 +37,23 @@ pub(super) fn pack(
         {
             return Err("invalid GC transfer".into());
         }
-        let to = 1 + (t.site1 as usize + ns * t.spin1.as_code() as usize);
-        let from = 1 + (t.site2 as usize + ns * t.spin2.as_code() as usize);
-        // H[x,y] = conj(H[y,x]). The common crossing sign of a directed
-        // pair can be applied after folding its duplicates in input order.
-        let value = -t.value.conj();
-        if to != from {
-            *hops.entry((to, from)).or_default() += value;
-        }
     }
-    hops.retain(|_, z| *z != C::ZERO);
-    // For a fixed source, removing 'from' and adding 'to' changes
-    // the ordered bit list at exactly those two labels. An earlier
-    // insertion sorts first, an earlier removal last. At equal first
-    // label the other endpoint breaks ties in the opposite direction.
-    hops.insert((0, 0), C::ZERO);
-    let mut ordered: Vec<_> = hops.into_iter().collect();
-    ordered.sort_unstable_by_key(|&((to, from), _)| {
-        if to < from {
-            (0, to, usize::MAX - from)
-        } else if to == from {
-            (1, 0, 0)
-        } else {
-            (2, usize::MAX - from, to)
-        }
-    });
+    let ordered = mvmc_core::gc::StabilizedHop::ordered(data);
     model.extend([
         mode,
         f64::from(triplet),
         f64::from(empty_zero),
         ordered.len() as f64,
     ]);
-    for ((to, from), z) in ordered {
-        model.extend([from as f64, to as f64, z.re, z.im]);
+    for hop in ordered {
+        let (to, from) = hop.orbitals;
+        // CUDA uses one-based labels with zero reserved for the diagonal.
+        let (from, to) = if from == to {
+            (0, 0)
+        } else {
+            (from + 1, to + 1)
+        };
+        model.extend([from as f64, to as f64, hop.weight.re, hop.weight.im]);
     }
     crate::stabilized::potential::pack(data, model, diagonal.terms())
 }
@@ -89,7 +72,7 @@ fn stabilized_gc_streamed_rows_follow_cpu_visitor() {
         "\n",
         include_str!("../../stabilized_potential.cuh"),
         "\n",
-        "\nconstexpr int gc_side = 8;\n",
+        "\nconstexpr int gc_side = 134;\n",
         include_str!("../../stabilized_occupation.cuh"),
         "\n",
         include_str!("../lanczos_rows.cuh"),
@@ -112,9 +95,27 @@ extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
   }
   row[2] = count;
 }
+extern "C" __global__ void probe_wide(const double* p, double* output) {
+  GcRow g(p, 67, GcMask{{2,33,16}});
+  GcMask y;
+  rcx z;
+  int n = 0;
+  while (g.next(y,z)) {
+    if (n == 15) { output[0] = -1.; return; }
+    double* entry = output + 1 + 8*n++;
+    for (int w = 0; w < 3; ++w) {
+      entry[2*w] = unsigned(y.word[w]);
+      entry[2*w+1] = unsigned(y.word[w] >> 32);
+    }
+    entry[6] = z.re;
+    entry[7] = z.im;
+  }
+  output[0] = n;
+}
 "#
     );
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    check_wide_order(&mut engine, SOURCE);
     for general in [true, false] {
         let mut data = ExpertModeData::new();
         data.modpara.nsite = 4;
@@ -231,5 +232,70 @@ extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
             },
         )
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+fn check_wide_order(engine: &mut tenferro_gpu::cuda::CudaEngine, source: &str) {
+    use mvmc_expert_parsers::{Spin, TransferTerm};
+    use tenferro_ext::raw_exec::{with_raw_exec, Arg};
+    let text = include_str!("../../../../../tests/fixtures/krylov_1140/order.tsv");
+    let expected: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("67\t"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(expected.len(), 15);
+    let mut data = ExpertModeData::new();
+    data.modpara.nsite = 67;
+    data.modpara.gc_init_nelec = 4;
+    data.modpara.nmp_trans = 1;
+    data.modpara.nsp_gauss_leg = 1;
+    data.i_flg_orbital_general = 1;
+    data.para_qp_trans = vec![C::ONE];
+    let spin = |i| if i < 67 { Spin::Up } else { Spin::Down };
+    for row in expected.iter().rev() {
+        let from = row[1].parse::<i64>().unwrap();
+        let to = row[2].parse::<i64>().unwrap();
+        data.transfer_terms.push(TransferTerm {
+            site1: to % 67,
+            spin1: spin(to),
+            site2: from % 67,
+            spin2: spin(from),
+            value: -C::ONE,
+        });
+    }
+    let state = VmcOptimizationState::zeros(67, 4, 0, 0, 1, 0, true, true);
+    let mut packed = Vec::new();
+    pack(&data, &state, &mut packed).unwrap();
+    let mut actual = [0.; 121];
+    with_raw_exec(engine, "gc.lanczos.wide_order", |exec| {
+        let module = crate::load_module(exec, source, &["probe_wide"])?;
+        let input = exec.alloc_f64(packed.len())?;
+        let output = exec.alloc_f64(actual.len())?;
+        // SAFETY: one thread writes the count and at most 15 eight-double records.
+        unsafe {
+            exec.upload(exec.ptr(&input)?, &packed)?;
+            exec.launch(
+                module.function("probe_wide")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[Arg::P(exec.ptr(&input)?), Arg::P(exec.ptr(&output)?)],
+            )?;
+            exec.download(&mut actual, exec.ptr(&output)?)
+        }
+    })
+    .unwrap();
+    assert_eq!(actual[0] as usize, expected.len());
+    for (entry, row) in actual[1..].as_chunks::<8>().0.iter().zip(expected) {
+        for w in 0..3 {
+            let word = entry[2 * w] as u64 | ((entry[2 * w + 1] as u64) << 32);
+            assert_eq!(word, row[4 + w].parse::<u64>().unwrap(), "{row:?}");
+        }
+        assert!(
+            (C::new(entry[6], entry[7]) - C::from(row[3].parse::<f64>().unwrap())).norm()
+                <= f64::EPSILON
+        );
     }
 }

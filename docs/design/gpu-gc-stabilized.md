@@ -226,20 +226,19 @@ cargo nextest run --locked --features gc-refinement --run-ignored all --no-captu
 ## Streamed powers on 11 or more sites (#989, #1057)
 
 One CUDA block follows the chain through the ordered Hamiltonian rows needed for
-Ψ, HΨ and H²Ψ. For fixed particle count the lexicographically first list of
-occupied sites has the largest bit-reversed mask. A hop adds a constant to
-that reversed mask. The host sorts by this change once and combines duplicate
-hops in input order. CUDA applies occupancy tests, fermion signs, projection
+Ψ, HΨ and H²Ψ. The [bounded C evaluator](../../tests/fixtures/krylov_1140/README.md)
+compares unsigned occupation words in ascending word index. For a valid
+hop, subtract the removed bit and add the inserted bit in their respective
+words. Every candidate starts from the same source, so sorting by those
+signed changes once on the host gives the destination order for any
+source mask. CUDA applies occupancy tests, fermion signs, projection
 and diagonal terms on demand. The diagonal retains its place in the row.
 The same resident Pfaffian and cancellation bounds serve both drivers.
 
 The device saves three phase/log triples per coefficient sample, plus one
 eight-byte scratch slot per sample for row indices and later the energy
 series. It recomputes fitted amplitudes in the final chain. No allocation
-scales with the 4^L joint masks. To order the targets,
-the host compares the first changed label, then the second in opposite
-order. Insertions at the earliest label come before the diagonal and
-removals at the earliest label come after it. A record holds two
+scales with the 4^L joint masks. A record holds two
 one-based labels and a complex coefficient. CUDA removes the source
 and counts occupied orbitals below both endpoints across all words
 before inserting the target. An explicit initialization flag allows

@@ -13,6 +13,8 @@ use std::{cell::Cell, collections::BTreeMap, fmt::Write, path::Path};
 
 #[cfg(test)]
 mod diagonal_tests;
+mod hops;
+pub use hops::StabilizedHop;
 #[cfg(feature = "gc-refinement")]
 mod refinement;
 
@@ -58,6 +60,8 @@ impl Estimate {
 struct Grand<'a> {
     data: &'a ExpertModeData,
     diagonal: ClassicDiagonal,
+    // The exact-only device fallback never needs to sort the bounded rows.
+    hops: std::cell::OnceCell<Vec<StabilizedHop>>,
     wave: Wave<'a>,
     chain: Chain,
     sectors: Vec<usize>,
@@ -82,6 +86,7 @@ fn grand<'a>(
     Ok(Grand {
         data,
         diagonal: ClassicDiagonal::new(data),
+        hops: Default::default(),
         wave,
         chain,
         selected: Cell::new(sectors[0]),
@@ -175,33 +180,22 @@ impl Grand<'_> {
         x
     }
 
-    /// Off-diagonal H[x,y] = conj(H[y,x]). A hop removes an occupied j, then inserts i
-    /// into the reduced sorted list. Fermionic phases count both crossings.
-    fn transfers(&self, x: &[usize], num: &[i64], mut apply: impl FnMut(Vec<usize>, C)) {
-        let n = self.chain.sites;
-        for t in &self.data.transfer_terms {
-            let i = t.site1 as usize + n * t.spin1.as_code() as usize;
-            let j = t.site2 as usize + n * t.spin2.as_code() as usize;
-            if num[j] == 0 || num[i] != 0 {
-                continue;
+    fn row(&self, x: &[usize], num: &[i64]) -> Result<Vec<(Vec<usize>, C)>, String> {
+        let mut row = Vec::new();
+        let ordered = self.hops.get_or_init(|| StabilizedHop::ordered(self.data));
+        for hop in ordered {
+            if hop.orbitals == (0, 0) {
+                let diagonal = self.diagonal.evaluate(num)?;
+                if diagonal != 0. {
+                    row.push((x.to_vec(), C::from(diagonal)));
+                }
+            } else if let Some((y, weight)) = hop.apply(x, num) {
+                if !weight.is_finite() {
+                    return Err("nonfinite GC Krylov transfer".into());
+                }
+                row.push((y, weight));
             }
-            let mut y = x.to_vec();
-            let a = y.partition_point(|&k| k < j);
-            y.remove(a);
-            let b = y.partition_point(|&k| k < i);
-            y.insert(b, i);
-            let sign = if (a + b).is_multiple_of(2) { -1. } else { 1. };
-            apply(y, sign * t.value.conj());
         }
-    }
-
-    fn row(&self, x: &[usize], num: &[i64]) -> Result<BTreeMap<Vec<usize>, C>, String> {
-        let mut row = BTreeMap::new();
-        let diagonal = self.diagonal.evaluate(num)?;
-        if diagonal != 0. {
-            row.insert(x.to_vec(), C::from(diagonal));
-        }
-        self.transfers(x, num, |y, h| *row.entry(y).or_default() += h);
         Ok(row)
     }
 
@@ -255,9 +249,6 @@ impl Grand<'_> {
             let first = values.len();
             values.resize(order + 1, Estimate::default());
             for (y, h) in self.row(x, &num)? {
-                if h == C::ZERO {
-                    continue;
-                }
                 let child = self.powers(&y, order - 1, cache)?;
                 for k in first..=order {
                     values[k].add(h, child[k - 1]);
@@ -412,7 +403,7 @@ pub fn visit_stabilized_rows(
     data: &ExpertModeData,
     state: &VmcOptimizationState,
     states: impl IntoIterator<Item = Vec<usize>>,
-    mut visit: impl FnMut(f64, bool, BTreeMap<Vec<usize>, C>),
+    mut visit: impl FnMut(f64, bool, Vec<(Vec<usize>, C)>),
 ) -> Result<(), String> {
     let model = grand(data, state)?;
     for x in states {

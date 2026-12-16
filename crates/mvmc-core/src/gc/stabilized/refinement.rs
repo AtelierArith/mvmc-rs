@@ -1,7 +1,7 @@
 //! Pure Rust counterpart of krylov_refinement.cpp. Keep binary64 inputs
 //! exact, collect equal real exponents before evaluating, then enclose
 //! exponentials at increasing precision without consuming another draw.
-use super::{counts, Amplitude, Grand, C};
+use super::{counts, Amplitude, Grand, StabilizedHop, C};
 use num_complex::Complex;
 use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -148,12 +148,8 @@ impl Engine<'_> {
             if !diag.is_zero() {
                 accumulate(&mut out, &self.evaluate(x, k - 1)?, &Z::from(diag))?;
             }
-            let mut hops = Vec::new();
-            self.model.transfers(x, &num, |y, h| hops.push((y, h)));
-            for (y, h) in hops {
-                if h != C::ZERO {
-                    accumulate(&mut out, &self.evaluate(&y, k - 1)?, &exact(h)?)?;
-                }
+            for (y, h) in StabilizedHop::transfers(data).filter_map(|hop| hop.apply(x, &num)) {
+                accumulate(&mut out, &self.evaluate(&y, k - 1)?, &exact(h)?)?;
             }
             out
         };

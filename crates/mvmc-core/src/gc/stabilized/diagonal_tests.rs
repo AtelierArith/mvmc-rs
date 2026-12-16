@@ -51,7 +51,8 @@ fn stabilized_gc_diagonal_compensates_transfers_and_hund_before_scaling() {
             assert!(rows[1].is_empty());
         } else {
             assert_eq!(rows[1].len(), 1);
-            assert!((rows[1][&vec![0, 1]] - C::ONE).norm() <= f64::EPSILON);
+            assert_eq!(rows[1][0].0, [0, 1]);
+            assert!((rows[1][0].1 - C::ONE).norm() <= f64::EPSILON);
         }
     }
 }
