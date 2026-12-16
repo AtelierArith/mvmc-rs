@@ -550,7 +550,9 @@ pub fn validate_phys_cal(data: &ExpertModeData) -> Result<(), String> {
     prepare_phys_cal(data).map(|_| ())
 }
 
-pub(crate) fn prepare_phys_cal(
+/// Validate PhysCal and retain the compacted operator for stabilized classic
+/// models. The GC input-order check must precede the classic check.
+pub fn prepare_phys_cal(
     data: &ExpertModeData,
 ) -> Result<Option<crate::lanczos::ClassicHamiltonian>, String> {
     let complex = crate::run::get_all_complex_flag(data)?;
@@ -674,7 +676,7 @@ pub(crate) fn prepare_phys_cal(
             }
         }
     }
-    (stabilized && !p.grand_canonical && !data.independent_lanczos())
+    (stabilized && !data.independent_lanczos())
         .then(|| crate::lanczos::ClassicHamiltonian::new(data))
         .transpose()
 }

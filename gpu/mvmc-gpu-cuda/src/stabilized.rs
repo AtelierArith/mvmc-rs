@@ -290,8 +290,8 @@ impl CanonicalLanczos {
         restart: &Path,
         chains: usize,
     ) -> Result<Self, String> {
-        let (data, _) = input.load_fixed_phys_cal(restart)?;
-        Self::prepare_chains(data, 1024, chains)
+        let (data, _, model) = input.load_fixed_phys_cal_with_model(restart)?;
+        Self::build(data, model, 1024, chains)
     }
 
     #[cfg(test)]
@@ -304,8 +304,18 @@ impl CanonicalLanczos {
         Self::prepare_chains(data, limit, 1)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_chains(
+        data: ExpertModeData,
+        limit: usize,
+        chains: usize,
+    ) -> Result<Self, String> {
+        Self::build(data, None, limit, chains)
+    }
+
+    fn build(
         mut data: ExpertModeData,
+        model: Option<mvmc_core::lanczos::ClassicHamiltonian>,
         limit: usize,
         chains: usize,
     ) -> Result<Self, String> {
@@ -422,7 +432,13 @@ impl CanonicalLanczos {
             return Err("NLanczosStep=2 pure-spin mode currently requires NQPFull=1".into());
         }
         if !independent {
-            mvmc_core::lanczos::ClassicHamiltonian::new(&data)?.swap_terms(&mut data);
+            // Reuse the tables validated during restart loading. Direct tests
+            // construct models without going through the file reader.
+            let mut model = match model {
+                Some(model) => model,
+                None => mvmc_core::lanczos::ClassicHamiltonian::new(&data)?,
+            };
+            model.swap_terms(&mut data);
         }
         // Precompute diagonal factors in the same order as the CPU evaluator.
         // Every spin-site occupation key indexes two doubles, then the shared

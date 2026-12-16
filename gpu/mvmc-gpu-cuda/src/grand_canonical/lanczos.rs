@@ -129,8 +129,8 @@ impl GcLanczos {
         restart: &Path,
         chains: usize,
     ) -> Result<Self, String> {
-        let (data, _) = input.load_fixed_phys_cal(restart)?;
-        Self::prepare_chains(data, TABLE_SITES, chains)
+        let (data, _, model) = input.load_fixed_phys_cal_with_model(restart)?;
+        Self::build(data, model, TABLE_SITES, chains)
     }
 
     #[cfg(test)]
@@ -143,8 +143,14 @@ impl GcLanczos {
         Self::prepare_chains(data, limit, 1)
     }
 
-    fn prepare_chains(
+    #[cfg(test)]
+    fn prepare_chains(data: ExpertModeData, limit: usize, chains: usize) -> Result<Self, String> {
+        Self::build(data, None, limit, chains)
+    }
+
+    fn build(
         mut data: ExpertModeData,
+        model: Option<mvmc_core::lanczos::ClassicHamiltonian>,
         limit: usize,
         chains: usize,
     ) -> Result<Self, String> {
@@ -162,7 +168,16 @@ impl GcLanczos {
                     .into(),
             );
         }
-        mvmc_core::validation::validate_phys_cal(&data)?;
+        // Both row representations and optional refinement use the model
+        // prepared at load time. Direct programmatic inputs still need both checks.
+        let mut model = match model {
+            Some(model) => model,
+            None => mvmc_core::validation::prepare_phys_cal(&data)?
+                .ok_or("missing stabilized GC model")?,
+        };
+        model.swap_terms(&mut data);
+        drop(model);
+        let p = &data.modpara;
         let sites = p.nsite as usize;
         let orbitals = 2 * sites;
         let streamed = sites > limit.min(TABLE_SITES);
