@@ -232,3 +232,48 @@ fn stabilized_cancelled_final_proposal_stops_without_a_report() {
         run("real", order, None, None, Change::Cancel);
     }
 }
+
+#[test]
+fn stabilized_independent_distinguishes_absent_and_cancelled_images() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for name in ["scaled", "mixed", "clean", "hollow", "resolved"] {
+        let dir = root.join("krylov_1165").join(name);
+        let work = Work(
+            std::env::temp_dir().join(format!("mvmc-independent-{name}-{}", std::process::id())),
+        );
+        fs::create_dir(&work.0).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+            .current_dir(&work.0)
+            .arg("-e")
+            .arg(dir.join("namelist.def"))
+            .arg(root.join("lanczos2_809/real/zqp_opt.dat"))
+            .args(["--out-dir", "output"])
+            .output()
+            .unwrap();
+        let expected = fs::read_to_string(dir.join("status.txt")).unwrap();
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.status.success(),
+            expected.trim() == "0",
+            "{name}: {msg}"
+        );
+        let report = work.0.join("output/zvo_pl_out_001.dat");
+        if result.status.success() {
+            // Same well-conditioned fit and integer row counts as #809.
+            numerical_comparison::assert_numeric_text(
+                &fs::read_to_string(report).unwrap(),
+                &fs::read_to_string(dir.join("zvo_pl_out_001.dat")).unwrap(),
+                2e-12,
+                2e-13,
+                &[8, 11],
+                name,
+            );
+        } else {
+            assert!(
+                msg.contains("independent power-Lanczos failed: nonfinite value"),
+                "{name}: {msg}"
+            );
+            assert!(!report.exists() || fs::read(report).unwrap().is_empty());
+        }
+    }
+}

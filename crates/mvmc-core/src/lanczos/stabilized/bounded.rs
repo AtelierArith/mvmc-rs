@@ -4,12 +4,12 @@
 //! and another 32 eps times the sum of magnitudes per row (line 1678).
 use super::{log_add, Amplitude, FinalValue, C};
 
-const ROUND: f64 = 32. * f64::EPSILON;
+pub(super) const ROUND: f64 = 32. * f64::EPSILON;
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounded {
     pub value: Amplitude,
-    log_error: f64,
+    pub(super) log_error: f64,
 }
 
 impl Bounded {
@@ -54,7 +54,7 @@ impl Bounded {
         }
     }
 
-    fn unresolved(self) -> bool {
+    pub(super) fn unresolved(self) -> bool {
         self.log_error.is_finite() && self.value.log_abs() <= self.log_error
     }
 
@@ -71,17 +71,18 @@ impl Bounded {
     }
 }
 
+pub(super) fn sum(values: &[Bounded], coeff: &[Amplitude]) -> Result<Bounded, String> {
+    let mut total = Bounded::ZERO;
+    for (&value, &factor) in values.iter().zip(coeff) {
+        total.add(value, factor);
+    }
+    total.finish()?;
+    Ok(total)
+}
+
 pub(super) fn combine(values: &[Bounded], coeff: &[Amplitude]) -> Result<FinalValue, String> {
-    let sum = |values: &[Bounded]| -> Result<Bounded, String> {
-        let mut total = Bounded::ZERO;
-        for (&value, &factor) in values.iter().zip(coeff) {
-            total.add(value, factor);
-        }
-        total.finish()?;
-        Ok(total)
-    };
-    let amp = sum(values)?;
-    let h = sum(&values[1..])?;
+    let amp = sum(values, coeff)?;
+    let h = sum(&values[1..], coeff)?;
     if amp.unresolved() || (!amp.value.is_zero() && h.unresolved()) {
         return Ok(FinalValue::NumericZero(
             "stabilized power-Lanczos failed: amplitude failure",

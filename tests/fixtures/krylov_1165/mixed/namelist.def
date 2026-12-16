@@ -1,0 +1,7 @@
+ModPara ../modpara.def
+LocSpin ../../lanczos2_809/real/locspn.def
+Gutzwiller ../../lanczos2_809/real/gutzwilleridx.def
+Orbital ../../lanczos2_809/real/orbitalidx.def
+TransSym ../../lanczos2_809/real/qptransidx.def
+LsTrans ../ls.def
+InterAll interall.def

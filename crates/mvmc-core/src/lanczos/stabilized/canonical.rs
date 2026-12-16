@@ -57,7 +57,7 @@ pub(super) struct Canonical<'a> {
 }
 
 impl Canonical<'_> {
-    fn powers(&self, x: &[usize], order: usize) -> Result<Vec<Bounded>, String> {
+    pub(super) fn powers(&self, x: &[usize], order: usize) -> Result<Vec<Bounded>, String> {
         if let Some(values) = self.cache.borrow().get(x) {
             if values.len() > order {
                 return Ok(values[..=order].to_vec());
@@ -206,7 +206,7 @@ impl Model for Canonical<'_> {
     fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<FinalValue, String> {
         if self.classic.is_none() {
             // Independent Ls operators use their own streamed H and H′ rows.
-            return Ok(combine(self, x, coeff, &self.basis(x)));
+            return independent::final_value(self, x, coeff);
         }
         bounded::combine(&self.powers(x, coeff.len())?, coeff)
     }

@@ -9,6 +9,9 @@ mod rows;
 pub(crate) use rows::compare_destinations;
 pub use rows::ClassicRows;
 mod hamiltonian;
+mod independent;
+#[cfg(test)]
+mod independent_tests;
 pub use canonical::{visit_canonical_row, visit_canonical_terms, StabilizedPlanes};
 pub use hamiltonian::{ClassicDiagonal, ClassicHamiltonian};
 mod scaled;
@@ -63,6 +66,7 @@ impl Rng {
 pub(crate) enum FinalValue {
     Resolved(Amplitude, C),
     NumericZero(&'static str),
+    IndependentNonfinite,
 }
 
 impl FinalValue {
@@ -71,6 +75,7 @@ impl FinalValue {
             return Err("invalid Lanczos acceptance uniform".into());
         }
         match self {
+            Self::IndependentNonfinite => Err(independent::NONFINITE.into()),
             Self::NumericZero(reason) => Err(reason.into()),
             Self::Resolved(a, _) if a.is_zero() => Ok((false, a, C::ZERO)),
             Self::Resolved(a, e) if a.is_finite() && e.is_finite() => {
@@ -185,8 +190,17 @@ impl Final {
     fn start(model: &dyn Model, rng: &mut Rng, coeff: &[Amplitude]) -> Result<Self, String> {
         for attempt in 0..1024 {
             let x = model.bootstrap(attempt, rng)?;
-            let FinalValue::Resolved(amp, energy) = model.final_evaluate(&x, coeff)? else {
-                continue;
+            // The independent C driver retries failed starts and preserves
+            // the last status if all attempts fail (lines 645–659).
+            let trial = model.final_evaluate(&x, coeff)?;
+            #[cfg(test)]
+            independent_tests::record(&x, *rng, trial, None);
+            let (amp, energy) = match trial {
+                FinalValue::Resolved(a, e) => (a, e),
+                FinalValue::IndependentNonfinite if attempt == 1023 => {
+                    return Err(independent::NONFINITE.into())
+                }
+                _ => continue,
             };
             if !amp.is_zero() && amp.is_finite() && energy.is_finite() {
                 return Ok(Self { x, amp, energy });
@@ -213,6 +227,8 @@ impl Final {
             let x = model.propose(&self.x, draws)?;
             let u = draws.uniform();
             let trial = model.final_evaluate(&x, coeff)?;
+            #[cfg(test)]
+            independent_tests::record(&x, *draws, trial, Some(u));
             let decision = match trial {
                 FinalValue::Resolved(a, e) if !a.is_zero() && a.is_finite() && e.is_finite() => {
                     trial.accept(self.amp, u)
