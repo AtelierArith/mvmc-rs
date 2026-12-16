@@ -128,7 +128,11 @@ CUDA_VISIBLE_DEVICES=0 gpu/mvmc-gpu-cuda/target/release/mvmc-cuda \
   resident-physcal namelist.def zqp_opt.dat new-output --green-windows
 ```
 
-This uses the sampling lengths and seed from the input. `new-output` must not
+The default sampling lengths and seed come from the input. In every
+PhysCal mode, `--seed N` overrides RndSeed with a UInt32 value. A negative
+RndSeed without an override selects Unix seconds and prints the chosen
+seed. See [GC replay](gpu-grand-canonical.md#replaying-a-clock-seed-1196).
+`new-output` must not
 exist. `energy.dat`, `green_one.dat`, `green_two.dat` and `green_two_ex.dat`
 contain one real FP64 mean per line in the parsed order above.
 `green_one_imag.dat`, `green_two_imag.dat` and `green_two_ex_imag.dat` contain

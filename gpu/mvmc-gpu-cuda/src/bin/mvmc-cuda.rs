@@ -6,7 +6,15 @@ mod opt;
 #[path = "mvmc_cuda/physcal.rs"]
 mod physcal;
 
-const USAGE: &str = "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]\n       mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]";
+const USAGE: &str = "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows]\n       mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]";
+
+fn cli_seed(rnd_seed: i64, seed_override: Option<i64>) -> Result<u32, String> {
+    let seed = mvmc_gpu_cuda::resolve_resident_seed(rnd_seed, seed_override)?;
+    if rnd_seed < 0 && seed_override.is_none() {
+        println!("  remark: Seed = {seed}");
+    }
+    Ok(seed)
+}
 
 /// Dispatch one subcommand; only the resident GPU subcommands exist.
 fn run(args: &[std::ffi::OsString]) -> Result<(), String> {

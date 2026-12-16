@@ -1,5 +1,5 @@
 //! Setup-only host model. No walker optimizer state is allocated here.
-use mvmc_core::{ExpertInput, ExpertModeData, SingleProcessReducer};
+use mvmc_core::{ExpertInput, ExpertModeData};
 use mvmc_expert_parsers::utils::{
     parameter_init::init_parameter, read_input_parameters::apply_input_parameters,
 };
@@ -280,11 +280,9 @@ impl Model {
                     .into(),
             );
         }
-        let seed = mvmc_core::resolve_rnd_seed(m.rnd_seed, config.seed, 0, &SingleProcessReducer)?;
-        data.modpara.rnd_seed = seed;
-        let seed32 =
-            u32::try_from(seed).map_err(|_| "parameter initialization seed must fit UInt32")?;
-        let mut rng = sfmt19937::Sfmt19937Rng::new(seed32);
+        let seed = crate::resolve_resident_seed(m.rnd_seed, config.seed)?;
+        data.modpara.rnd_seed = i64::from(seed);
+        let mut rng = sfmt19937::Sfmt19937Rng::new(seed);
         init_parameter(&mut data, &mut rng).map_err(str::to_string)?;
         config.initial_def.load(&mut data, &path)?;
         if let Some(opt_para) = opt_para {
@@ -303,9 +301,9 @@ impl Model {
         mvmc_core::sync::sync_modified_parameter_local(&mut data, !physcal);
         mvmc_core::qp::init_qp_weight(&mut data);
         if physcal {
-            Self::from_data_with_derivatives(data, seed as u64, false)
+            Self::from_data_with_derivatives(data, u64::from(seed), false)
         } else {
-            Self::from_data(data, seed as u64)
+            Self::from_data(data, u64::from(seed))
         }
     }
 
