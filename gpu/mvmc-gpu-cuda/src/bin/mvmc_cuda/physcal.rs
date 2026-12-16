@@ -989,12 +989,15 @@ mod tests {
     }
 
     #[test]
-    fn stabilized_cli_checks_empty_runs_without_cuda() {
+    fn physcal_cli_checks_empty_runs_without_cuda() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         for (case, list, parameters) in [
             ("stabilized_809/mobile16", "namelist.def", "modpara.def"),
             ("krylov_1167/compact", "namelist.def", "mod.def"),
             ("gc_824/ap1", "namelist_pl.def", "modpara_pl.def"),
+            ("gc_811/ap", "namelist.def", "modpara.def"),
+            ("gc_811/general", "namelist.def", "modpara.def"),
+            ("gc_811/s1", "namelist.def", "modpara.def"),
         ] {
             let dir = std::env::temp_dir().join(format!("empty-bins-{}", std::process::id()));
             copy_fixture_files(&fixtures.join(case), &dir);
@@ -1015,6 +1018,11 @@ mod tests {
                 }
                 fs::write(&params, text).unwrap();
                 run(&args).unwrap();
+                if case.starts_with("gc_811/") {
+                    let mut replay = args.to_vec();
+                    replay.push("--gc-c-replay".into());
+                    run(&replay).unwrap();
+                }
                 assert!(!out.exists());
             }
             fs::remove_file(dir.join("initial.def")).unwrap();

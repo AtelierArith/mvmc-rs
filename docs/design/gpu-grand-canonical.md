@@ -135,7 +135,12 @@ requested sweep count. No host check or refill occurs inside the loop.
 
 The runner accepts a nonnegative seed, NVMCCalMode 1, NGrandCanonical 1,
 general pairing with 2Sz = -1 or antiparallel pairing with 2Sz = 0,
-no Lanczos, optional reweighting (#1110), NSplitSize 1 and positive NDataQtySmp. The Hamiltonian
+no Lanczos, optional reweighting (#1110) and NSplitSize 1.
+For nonpositive NDataQtySmp, both C replay and XORWOW validate the model
+and restart and produce no measurements (#1189). The CLI skips device
+discovery. C 1.5.0 writes only timing files for these runs, which the
+resident CLI omits. Positive counts require a representable last index.
+The Hamiltonian
 may contain Trans, CoulombIntra, CoulombInter, Hund, PairHop, Exchange,
 InterAll, NBodyInterAll and AnomalousTerm subject to CPU GC validation.
 The allowlist rejects other interactions and measurements before sampling.

@@ -70,15 +70,7 @@ impl Plan {
         data: &mut ExpertModeData,
         initial: &Path,
     ) -> std::result::Result<(VmcOptimizationState, Sfmt19937Rng), String> {
-        use mvmc_expert_parsers::utils::{
-            parameter_init::init_parameter, qp_weight::init_qp_weight,
-        };
-        let mut rng = Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
-        init_parameter(data, &mut rng)?;
-        if !mvmc_core::initial_params::read_initial_def(data, initial).map_err(|e| e.to_string())? {
-            return Err("GC requires valid initial parameters".into());
-        }
-        init_qp_weight(data);
+        let rng = Self::load_parameters(data, initial)?;
         let mut state = VmcOptimizationState::zeros(
             self.sites,
             self.initial / 2,
@@ -96,6 +88,23 @@ impl Plan {
         }
         Ok((state, rng))
     }
+
+    fn load_parameters(
+        data: &mut ExpertModeData,
+        initial: &Path,
+    ) -> std::result::Result<Sfmt19937Rng, String> {
+        use mvmc_expert_parsers::utils::{
+            parameter_init::init_parameter, qp_weight::init_qp_weight,
+        };
+        let mut rng = Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+        init_parameter(data, &mut rng)?;
+        if !mvmc_core::initial_params::read_initial_def(data, initial).map_err(|e| e.to_string())? {
+            return Err("GC requires valid initial parameters".into());
+        }
+        init_qp_weight(data);
+        Ok(rng)
+    }
+
     pub(super) fn new(
         data: &ExpertModeData,
         sampling: GcSampling,
@@ -105,8 +114,8 @@ impl Plan {
             return Err("CUDA GC PhysCal requires NVMCCalMode=1".into());
         }
         let p = &data.modpara;
-        if p.n_data_qty_smp <= 0
-            || p.n_data_idx_start
+        if p.n_data_qty_smp > 0
+            && p.n_data_idx_start
                 .checked_add(p.n_data_qty_smp - 1)
                 .is_none()
         {
@@ -419,7 +428,7 @@ impl Plan {
         let iterations = if data.modpara.vmc_calc_mode == 0 {
             data.modpara.nsr_opt_itr_step as usize
         } else {
-            data.modpara.n_data_qty_smp as usize
+            data.modpara.n_data_qty_smp.max(0) as usize
         };
         let startup = if iterations <= 1 {
             startup
@@ -814,6 +823,11 @@ pub fn run_gc_physcal_input(
     device: usize,
 ) -> std::result::Result<(), String> {
     let plan = Plan::new(input.data(), sampling)?;
+    if input.data().modpara.n_data_qty_smp <= 0 {
+        let (mut data, _) = input.into_parts();
+        Plan::load_parameters(&mut data, initial)?;
+        return Ok(());
+    }
     crate::opt::with_runtime(device, |backend| {
         execute_physcal(backend, input, initial, output, sampling, plan)
     })
@@ -830,7 +844,7 @@ fn execute_physcal(
     let (mut data, _) = input.into_parts();
     let (mut state, mut rng) = plan.initialize(&mut data, initial)?;
     let mut chain = None;
-    for bin in 0..data.modpara.n_data_qty_smp as usize {
+    for bin in 0..data.modpara.n_data_qty_smp.max(0) as usize {
         let (v, wc) = with_kernel_exec(backend, "gc.physcal", |exec| {
             if chain.is_none() {
                 let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
@@ -898,8 +912,10 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     data.modpara.n_data_idx_start = i64::MAX;
     assert!(Plan::new(&data, GcSampling::CReplay).is_err());
     data.modpara.n_data_idx_start = 1;
-    data.modpara.n_data_qty_smp = 0;
-    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    for count in [i64::MIN, -1, 0] {
+        data.modpara.n_data_qty_smp = count;
+        Plan::new(&data, GcSampling::CReplay).unwrap();
+    }
     data.modpara.n_data_qty_smp = 1;
     for walkers in [0, 3, 65] {
         assert!(Plan::new(&data, GcSampling::Xorwow { walkers }).is_err());
