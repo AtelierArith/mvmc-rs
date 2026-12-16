@@ -1,7 +1,7 @@
 //! C 1.5.0 power_lanczos_independent.c uses a bounded H′ basis and a
 //! streaming H image. Physical terms keep their input order and multiplicity.
 use super::{
-    bounded::{self, Bounded, ROUND},
+    bounded::{self, Bounded, OrderedSum, ROUND},
     canonical::Canonical,
     log_add, visit_canonical_row, Amplitude, FinalValue, C,
 };
@@ -76,17 +76,20 @@ impl Stream {
 }
 
 pub(super) fn basis(model: &Canonical<'_>, x: &[usize]) -> Result<[Bounded; 2], String> {
-    let base = |y: &[usize]| model.powers(y, 0).expect("order zero has no Hamiltonian")[0];
-    let mut psi = base(x);
-    psi.finish()?;
-    let mut image = Bounded::ZERO;
+    let psi = model.powers(x, 0)?[0];
+    let mut image = OrderedSum::EMPTY;
+    let mut status = Ok(());
     model
         .prime
         .as_ref()
         .expect("independent H′")
-        .visit_row(x, |y, w| image.add_weight(base(y), w))?;
-    image.finish()?;
-    Ok([psi, image])
+        .visit_row(x, |y, w| {
+            if status.is_ok() {
+                status = model.powers(y, 0).map(|base| image.add_weight(base[0], w));
+            }
+        })?;
+    status?;
+    Ok([psi, image.finish()?])
 }
 
 // Julia-mVMC #140. The C stream can attach an error disk to a zero

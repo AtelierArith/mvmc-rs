@@ -59,22 +59,6 @@ impl Amplitude {
         Self::new(self.value * rhs.value, self.scale + rhs.scale)
     }
 
-    pub(crate) fn add(&mut self, rhs: Self) {
-        if self.is_zero() {
-            *self = rhs;
-        } else if !rhs.is_zero() {
-            if self.scale == rhs.scale {
-                *self = Self::new(self.value + rhs.value, self.scale);
-                return;
-            }
-            let scale = self.scale.max(rhs.scale);
-            *self = Self::new(
-                self.value * (self.scale - scale).exp() + rhs.value * (rhs.scale - scale).exp(),
-                scale,
-            );
-        }
-    }
-
     pub(crate) fn materialize(self, log: f64) -> C {
         super::rescale(self.value, self.scale + log)
     }

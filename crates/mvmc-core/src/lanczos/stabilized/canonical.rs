@@ -1,5 +1,5 @@
 //! Fixed-sector proposals and absolute H^k amplitudes on sorted Fock states.
-use super::bounded::Bounded;
+use super::bounded::{Bounded, OrderedSum};
 use super::*;
 use crate::observables::spin_code;
 use crate::sampling::projection::{log_proj_val, make_proj_cnt};
@@ -81,7 +81,7 @@ impl Canonical<'_> {
         }
         let mut counts = vec![0; data.projection_layout().n_proj];
         make_proj_cnt(&mut counts, &num, data);
-        let mut result = vec![Bounded::ZERO; order + 1];
+        let mut projection = OrderedSum::EMPTY;
         let mut m = Vec::with_capacity(x.len() * x.len());
         for (qp, w) in self.planes.weights().iter().enumerate() {
             m.clear();
@@ -90,18 +90,18 @@ impl Canonical<'_> {
                     m.push(-self.planes.element(qp, i, j));
                 }
             }
-            result[0].add_weight(
+            projection.add_weight(
                 Bounded::pfaffian(Amplitude::pfaffian(&mut m, x.len()), x.len() / 2),
                 *w,
             );
         }
-        if self.classic.is_some() {
-            result[0].finish()?;
-        }
-        result[0].project(log_proj_val(&counts, data));
+        let base = projection.finish()?.project(log_proj_val(&counts, data))?;
+        let mut result = Vec::with_capacity(order + 1);
+        result.push(base);
         if order == 0 {
             return Ok(result);
         }
+        let mut sums = vec![OrderedSum::EMPTY; order];
         let (rows, diagonal) = self.classic.as_ref().ok_or("missing classic row model")?;
         let diag = diagonal.evaluate(&num)?;
         let mut status = Ok(());
@@ -112,8 +112,7 @@ impl Canonical<'_> {
             // The diagonal must use completed lower powers, not the partial
             // row sum. At depth one the bare amplitude is already available.
             if order == 1 && x == y {
-                let v = result[0];
-                result[1].add_weight(v, weight);
+                sums[0].add_weight(base, weight);
                 return;
             }
             let child = match self.powers(y, order - 1) {
@@ -123,13 +122,13 @@ impl Canonical<'_> {
                     return;
                 }
             };
-            for (z, v) in result[1..].iter_mut().zip(child) {
+            for (z, v) in sums.iter_mut().zip(child) {
                 z.add_weight(v, weight);
             }
         });
         status?;
-        for value in &mut result[1..] {
-            value.finish()?;
+        for sum in sums {
+            result.push(sum.finish()?);
         }
         Ok(result)
     }
@@ -200,7 +199,11 @@ impl Model for Canonical<'_> {
             // Independent Ls operators use their own streamed H and H′ rows.
             return independent::final_value(self, x, coeff);
         }
-        bounded::combine(&self.powers(x, coeff.len())?, coeff)
+        bounded::combine(
+            &self.powers(x, coeff.len())?,
+            coeff,
+            "stabilized power-Lanczos failed: amplitude failure",
+        )
     }
     fn image(&self, x: &[usize], v: &[Amplitude]) -> Result<(Vec<Amplitude>, usize), String> {
         if self.prime.is_none() {
