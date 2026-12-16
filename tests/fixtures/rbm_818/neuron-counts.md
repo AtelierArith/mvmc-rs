@@ -1,5 +1,8 @@
 # Additional and tied RBM neurons (#1119)
 
+See the [#1121 replay](product-order.md) for the comparison after matching
+the C block products. The figures below record the earlier #1119 baseline.
+
 C v1.5.0 adds `Nneuron` to the three named widths in `readdef.c`.
 `InitParameter` divides the real random coefficients by this total.
 The complex branch uses an unscaled random radius and phase.
