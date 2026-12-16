@@ -438,17 +438,17 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
   // range. Empty intersections write zero for the ordered reduction.
   const long long offset = (long long)id * count;
   for (int idx = tid; idx < 12*nblocks; idx += blockDim.x) {
-    rcx part = rc(0.,0.);
+    KrylovBlockSum part;
     const long long begin = (long long)(idx/12)*width - offset;
     const long long end = begin + width;
     for (long long i = begin < 0 ? 0 : begin; i < end && i < count; ++i) {
       int k = saved[i];
       const KrylovValue* column = table + 3ULL*k;
       double guide = cached ? guides[k] : krylov_guide(column, 2, output);
-      part = rc_add(part,krylov_moment(column, output, guide,
-                                       idx%2, (idx/2)%2, (idx/4)%3, 1));
+      part.add(krylov_moment(column, output, guide,
+                                       idx%2, (idx/2)%2, (idx/4)%3, 1), false);
     }
-    blocks[idx] = part;
+    blocks[idx] = part.value();
   }
 }
 

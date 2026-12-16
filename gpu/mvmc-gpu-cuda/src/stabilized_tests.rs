@@ -2,6 +2,7 @@
 mod cache;
 mod compaction;
 mod independent;
+mod moments;
 mod multichain;
 mod spin20;
 mod wide;

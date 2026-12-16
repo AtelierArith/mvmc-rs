@@ -47,7 +47,7 @@ __device__ KrylovValue canonical_combine(const KrylovValue* x, const rcx* coeff,
 // for the physical images H Psi and H H' Psi. A cancelled stream keeps
 // its error radius, including when the compensated center is zero.
 struct IndependentImage {
-  rcx sum = {}, correction = {};
+  KrylovBlockSum center;
   double peak = log(0.), error = log(0.);
 
   __device__ void add(KrylovValue x, rcx weight, double scale) {
@@ -59,20 +59,15 @@ struct IndependentImage {
     const rcx phase = rc_mul(x.phase, rc(weight.re/mag, weight.im/mag));
     if (t > peak) {
       const double factor = exp(peak-t);
-      sum = rc_scale(sum, factor);
-      correction = rc_scale(correction, factor);
+      center.sum = rc_scale(center.sum, factor);
+      center.correction = rc_scale(center.correction, factor);
       peak = t;
     }
-    const rcx term = rc_scale(phase, exp(t-peak));
-    const rcx next = rc_add(sum, term);
-    const rcx residual = rc_abs(sum) >= rc_abs(term)
-      ? rc_add(rc_sub(sum, next), term) : rc_add(rc_sub(term, next), sum);
-    correction = rc_add(correction, residual);
-    sum = next;
+    center.add(rc_scale(phase, exp(t-peak)), true);
   }
 
   __device__ KrylovValue value() const {
-    const rcx z = rc_add(sum, correction);
+    const rcx z = center.value();
     const double mag = rc_abs(z);
     if (!mag) return {rc(0.,0.),log(0.),error};
     const double t = peak + log(mag);

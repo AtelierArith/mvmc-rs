@@ -61,14 +61,14 @@ __device__ void canonical_moments(int count, int width, int d, const int* sample
   for (int idx = tid; idx < bins * 3 * d * d; idx += blockDim.x) {
     int i = idx % d, j = idx / d % d;
     int kind = idx / (d*d) % 3, block = idx / (3*d*d);
-    rcx part = rc(0, 0);
+    KrylovBlockSum part;
     const long long begin = (long long)width * block - offset;
     const long long end = begin + width;
     for (long long slot = begin < 0 ? 0 : begin; slot < end && slot < count; ++slot) {
       int key = samples ? samples[slot] : slot;
-      part = rc_add(part, krylov_moment(table + 4ULL*key, scales, guide[key], i, j, kind, shift));
+      part.add(krylov_moment(table + 4ULL*key, scales, guide[key], i, j, kind, shift), shift == 2);
     }
-    blocks[idx] = part;
+    blocks[idx] = part.value();
   }
 }
 

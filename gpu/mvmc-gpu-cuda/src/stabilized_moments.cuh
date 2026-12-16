@@ -42,6 +42,29 @@ __device__ double krylov_guide(const KrylovValue* x, int d, const double* scale,
   return g;
 }
 
+// Compensate each chain's local block before reducing across chains.
+// C krylov_streaming_statistics.c compares component magnitudes separately.
+// power_lanczos_independent_driver.c uses one complex norm comparison.
+struct KrylovBlockSum {
+  rcx sum = {}, correction = {};
+
+  __device__ static double residual(double a, double b, double next) {
+    return fabs(a) >= fabs(b) ? (a-next)+b : (b-next)+a;
+  }
+
+  __device__ void add(rcx term, bool independent) {
+    const rcx next = rc_add(sum, term);
+    const rcx delta = independent
+        ? (rc_abs(sum) >= rc_abs(term)
+           ? rc_add(rc_sub(sum, next), term) : rc_add(rc_sub(term, next), sum))
+        : rc(residual(sum.re, term.re, next.re), residual(sum.im, term.im, next.im));
+    correction = rc_add(correction, delta);
+    sum = next;
+  }
+
+  __device__ rcx value() const { return rc_add(sum, correction); }
+};
+
 // The C matrix measurement normalizes each product before taking exp.
 // An unweighted outer product can overflow even for bounded moments.
 // The basis is (Psi ... H^(d-1) Psi), and H shifts its index by one.
