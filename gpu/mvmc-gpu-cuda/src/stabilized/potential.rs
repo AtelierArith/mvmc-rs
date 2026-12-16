@@ -2,16 +2,11 @@
 //! integer counts are complete before the ordered binary64 dot product.
 use mvmc_core::ExpertModeData;
 
-pub(crate) fn pack(data: &ExpertModeData, packed: &mut Vec<f64>) -> Result<(), String> {
-    pack_layout(data, packed, None)
-}
-
-// Canonical rows use a single list of signed orbital triples instead of
-// the three site-based families. The GC packer keeps its existing layout.
-pub(super) fn pack_layout(
+// Both stabilized engines consume the same signed orbital triples.
+pub(crate) fn pack(
     data: &ExpertModeData,
     packed: &mut Vec<f64>,
-    diagonal: Option<&[(usize, usize, f64)]>,
+    diagonal: &[(usize, usize, f64)],
 ) -> Result<(), String> {
     let ns = usize::try_from(data.modpara.nsite)
         .ok()
@@ -19,23 +14,13 @@ pub(super) fn pack_layout(
         .ok_or("invalid streamed site count")?;
     let l = data.projection_layout();
     let start = packed.len();
-    let [intra, inter, hund] = match diagonal {
-        Some(terms) => [terms.len(), 0, 0],
-        None => [
-            data.coulomb_intra_terms.len(),
-            data.coulomb_inter_terms.len(),
-            data.hund_terms.len(),
-        ],
-    };
     for count in [
         l.n_gutzwiller,
         l.n_jastrow,
         l.n_spinjastrow,
         l.n_dh2,
         l.n_dh4,
-        intra,
-        inter,
-        hund,
+        diagonal.len(),
     ] {
         packed
             .push(i32::try_from(count).map_err(|_| "streamed potential count exceeds i32")? as f64);
@@ -96,30 +81,11 @@ pub(super) fn pack_layout(
     packed.extend(params[l.dh2_offset..].iter().map(|v| v.re));
     packed.extend(crate::dh::tables(data, ns)?.into_iter().map(f64::from));
 
-    if let Some(terms) = diagonal {
-        for &(i, j, value) in terms {
-            if i >= 2 * ns || j >= 2 * ns {
-                return Err("invalid diagonal orbital".into());
-            }
-            packed.extend([i as f64, j as f64, value]);
+    for &(i, j, value) in diagonal {
+        if i >= 2 * ns || j >= 2 * ns {
+            return Err("invalid diagonal orbital".into());
         }
-    } else {
-        let site = |i: i64| {
-            if (0..data.modpara.nsite).contains(&i) {
-                Ok(i as f64)
-            } else {
-                Err("invalid diagonal potential site")
-            }
-        };
-        for t in &data.coulomb_intra_terms {
-            packed.extend([site(t.site)?, t.value]);
-        }
-        for t in &data.coulomb_inter_terms {
-            packed.extend([site(t.site1)?, site(t.site2)?, t.value]);
-        }
-        for t in &data.hund_terms {
-            packed.extend([site(t.site1)?, site(t.site2)?, t.value]);
-        }
+        packed.extend([i as f64, j as f64, value]);
     }
     if !packed[start..].iter().all(|v| v.is_finite()) {
         return Err("nonfinite streamed potential".into());
@@ -151,7 +117,7 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
     if ((key >> (4*(i/ns)+(i%ns)%4)) & 1) bits[i/64] |= 1ULL << (i%64);
   }
   streamed_potential_words(p, ns, bits, y[4*key], y[4*key+1]);
-  streamed_potential_words<true>(p+offset, ns, bits, y[4*key+2], y[4*key+3]);
+  streamed_potential_words(p+offset, ns, bits, y[4*key+2], y[4*key+3]);
 }
 "#
     );
@@ -216,7 +182,8 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
 
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut packed = Vec::new();
-    pack(&data, &mut packed).unwrap();
+    let base = mvmc_core::lanczos::ClassicDiagonal::new(&data);
+    pack(&data, &mut packed, base.terms()).unwrap();
     let offset = packed.len() as i32;
     // Equal and opposite contributions on the same orbital must cancel
     // even when its down-spin bit lies in a different word from bit zero.
@@ -237,7 +204,7 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
         value: -big,
     });
     let diagonal = mvmc_core::lanczos::ClassicDiagonal::new(&data);
-    pack_layout(&data, &mut packed, Some(diagonal.terms())).unwrap();
+    pack(&data, &mut packed, diagonal.terms()).unwrap();
     let mut actual = [0f64; 1024];
     with_raw_exec(&mut engine, "stabilized.potential", |exec| {
         let module = crate::load_module(exec, SOURCE, &["probe"])?;
@@ -273,7 +240,7 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
         mvmc_core::sampling::make_proj_cnt(&mut counts, &occ, &data);
         let proj = mvmc_core::sampling::log_proj_val(&counts, &data);
         let diag = mvmc_core::observables::calculate_hamiltonian_diagonal(&occ, &data).re;
-        // Compare both layouts to the unshifted diagonal for every mask.
+        // Compare both models to the unshifted diagonal for every mask.
         for (&a, b) in row.iter().zip([proj, diag, proj, diag]) {
             assert!(
                 (a - b).abs() <= 8. * f64::EPSILON * b.abs().max(1.),

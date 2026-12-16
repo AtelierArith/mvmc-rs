@@ -4,8 +4,8 @@ struct GcRow {
   double projection, diagonal;
   bool forbidden;
   GcMask source;
-  const double *onsite, *cursor;
-  int nsite_terms, remaining;
+  const double *cursor;
+  int remaining;
 
   __device__ GcRow(const double *metadata, int ns, GcMask key) : source(key) {
     const int spin = int(metadata[0]);
@@ -18,10 +18,8 @@ struct GcRow {
               || (spin != -2 && 2*key.below(ns) != count)
               || (spin >= 0 && metadata[1] && ((count/2 ^ spin) & 1))
               || (spin > 0 && singles < 2*spin);
-    nsite_terms = int(metadata[3]);
-    remaining = int(metadata[4]);
-    onsite = metadata + 5;
-    cursor = onsite + 3ULL*nsite_terms;
+    remaining = int(metadata[3]);
+    cursor = metadata + 4;
     streamed_potential_words(cursor + 4*remaining, ns, key.word, projection, diagonal);
   }
 
@@ -33,9 +31,6 @@ struct GcRow {
       target = source;
       if (!p[0]) {
         weight = rc(diagonal,0.);
-        const double *q = onsite;
-        for (int i = 0; i < nsite_terms; ++i, q += 3)
-          if (source.occupied(int(q[0])-1)) weight = rc_add(weight, rc(q[1],q[2]));
         if (rc_zero(weight)) continue;
       } else {
         int parity = 0;

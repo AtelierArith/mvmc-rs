@@ -71,7 +71,7 @@ struct StreamedModel {
       column.x[0] = canonical_base(planes, nq, ns, row.bits, scratch);
       if (!threadIdx.x) {
         double projection, diagonal;
-        streamed_potential_words<true>(potential, ns, row.bits.word, projection, diagonal);
+        streamed_potential_words(potential, ns, row.bits.word, projection, diagonal);
         column.x[0].log_abs += projection;
         for (int k = 0; k < degree-depth; ++k) {
           if (!independent) row.sum[k].add(column.x[k], rc(diagonal,0), 0.);
