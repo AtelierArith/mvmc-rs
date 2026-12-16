@@ -137,7 +137,6 @@ impl Plan {
         if !p.grand_canonical
             || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.lanczos_mode != 0
-            || (p.vmc_calc_mode == 0 && p.n_data_qty_smp != 1)
             || p.nsplit_size != 1
             || p.nex_update_path != 0
             || !(1..=23170).contains(&p.nsite)
