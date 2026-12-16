@@ -25,7 +25,10 @@ macro_rules! canonical_source {
             "\n",
             include_str!("stabilized_chain.cuh"),
             "\n",
+            "#define CANONICAL_BOUNDS 1\n",
             include_str!("stabilized_moments.cuh"),
+            "\n",
+            include_str!("stabilized_bounds.cuh"),
             "\n",
             include_str!("stabilized_occupation.cuh"),
             "\n",
@@ -605,7 +608,8 @@ impl CanonicalLanczos {
         } else {
             0
         };
-        let power_stride = self.keys * 12 + scratch;
+        // Four powers with phase, log magnitude and log error radius.
+        let power_stride = self.keys * 16 + scratch;
         let power_len = if self.streamed {
             power_stride * self.chains
         } else {
@@ -703,6 +707,7 @@ impl CanonicalLanczos {
                                 Arg::I(self.ns),
                                 Arg::I(self.stride),
                                 Arg::I(self.spin.into()),
+                                Arg::I(self.independent.into()),
                                 Arg::P(
                                     exec.ptr(&model)?
                                         + 8 * (self.index_offset + (1 << self.ns)) as u64,
@@ -883,9 +888,16 @@ impl CanonicalLanczos {
                 exec.download(&mut values, exec.ptr(&output)?)?;
                 if let (Some(diag), Some(trace)) = (diagnostics.take(), trace.as_ref()) {
                     diag.trace.resize(trace_len, 0);
-                    diag.powers.resize(self.keys * 12, 0.);
+                    let mut bounded = vec![0.; self.keys * 16];
                     exec.download(&mut diag.trace, exec.ptr(trace)?)?;
-                    exec.download(&mut diag.powers, exec.ptr(&powers)?)?;
+                    exec.download(&mut bounded, exec.ptr(&powers)?)?;
+                    diag.powers = bounded
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|v| &v[..3])
+                        .copied()
+                        .collect();
                     diag.scales = values[..self.d + 1].to_vec();
                     diag.matrices = matrices;
                 }
@@ -894,6 +906,9 @@ impl CanonicalLanczos {
         })
         .map_err(|e| e.to_string())?;
         let effective_samples = values[FINAL_LEN - 1];
+        if effective_samples.is_nan() {
+            return Err("stabilized power-Lanczos amplitude failure".into());
+        }
         if !effective_samples.is_finite() || effective_samples <= 0. {
             return Err("failed stabilized final chain".into());
         }

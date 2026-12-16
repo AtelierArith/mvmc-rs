@@ -19,6 +19,7 @@ enum Change {
     None,
     Split,
     Hund,
+    Cancel,
 }
 
 fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64>, change: Change) {
@@ -60,6 +61,18 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         text = text.replace(line, &format!("RndSeed {seed}"));
     }
     fs::write(path, text).unwrap();
+    if matches!(change, Change::Cancel) {
+        fs::copy(
+            fixtures.join(format!("krylov_1160/trans{step}.def")),
+            work.0.join("trans.def"),
+        )
+        .unwrap();
+        let list = work.0.join("namelist.def");
+        let text = fs::read_to_string(&list)
+            .unwrap()
+            .replace("CoulombIntra  coulombintra.def", "");
+        fs::write(list, text).unwrap();
+    }
     if matches!(change, Change::Split) {
         // The C model recovers the original coefficient of 1 via
         // compensation. A naive sum drops it and removes one reverse hop.
@@ -111,6 +124,16 @@ fn run(case: &str, step: usize, independent: Option<&str>, file_seed: Option<i64
         .args(["-e", "namelist.def", "zqp_opt.dat", "--out-dir", "output"])
         .output()
         .unwrap();
+    if matches!(change, Change::Cancel) {
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("amplitude failure"),
+            "{name}: {msg}"
+        );
+        let report = work.0.join("output/zvo_pl_out_001.dat");
+        assert!(!report.exists() || fs::read(report).unwrap().is_empty());
+        return;
+    }
     assert!(
         result.status.success(),
         "{name}: {}",
@@ -201,4 +224,11 @@ fn stabilized_split_transfer_preserves_the_c_report() {
 #[test]
 fn stabilized_diagonal_transfer_and_hund_cancel_before_multiplication() {
     run("real", 2, None, None, Change::Hund);
+}
+
+#[test]
+fn stabilized_cancelled_final_proposal_stops_without_a_report() {
+    for order in [1, 2] {
+        run("real", order, None, None, Change::Cancel);
+    }
 }

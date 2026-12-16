@@ -6,7 +6,7 @@ use super::{
     ExpertModeData, Reducer, VmcOptimizationState, Wave, C,
 };
 use crate::{
-    lanczos::stabilized::{log_add, Amplitude, ClassicDiagonal, Model, Rng},
+    lanczos::stabilized::{combine, log_add, Amplitude, ClassicDiagonal, FinalValue, Model, Rng},
     sampling::projection::log_proj_val,
 };
 use std::{cell::Cell, collections::BTreeMap, fmt::Write, path::Path};
@@ -506,7 +506,7 @@ impl Model for Grand<'_> {
             .collect())
     }
 
-    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<Vec<Amplitude>, String> {
+    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<FinalValue, String> {
         let basis = self.powers(x, coeff.len(), &mut BTreeMap::new())?;
         let combination = |from: usize| {
             let mut z = Estimate::default();
@@ -517,9 +517,10 @@ impl Model for Grand<'_> {
         };
         let amplitude = combination(0);
         if amplitude.unresolved() || (!amplitude.value.is_zero() && combination(1).unresolved()) {
-            return Err("GC numeric zero".into());
+            return Ok(FinalValue::NumericZero("GC numeric zero"));
         }
-        Ok(basis.into_iter().map(|v| v.value).collect())
+        let values: Vec<_> = basis.into_iter().map(|v| v.value).collect();
+        Ok(combine(self, x, coeff, &values))
     }
 
     #[cfg(feature = "gc-refinement")]

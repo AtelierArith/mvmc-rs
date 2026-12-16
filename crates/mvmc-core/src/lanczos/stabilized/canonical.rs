@@ -1,4 +1,5 @@
 //! Fixed-sector proposals and absolute H^k amplitudes on sorted Fock states.
+use super::bounded::Bounded;
 use super::*;
 use crate::observables::spin_code;
 use crate::sampling::projection::{log_proj_val, make_proj_cnt};
@@ -49,14 +50,14 @@ impl<'a> StabilizedPlanes<'a> {
 pub(super) struct Canonical<'a> {
     // Each bin has immutable orbitals and coefficients. Bound the memoized
     // powers by both the number of entries and the size of a Fock key.
-    pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Amplitude>>>,
+    pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Bounded>>>,
     pub data: &'a ExpertModeData,
     pub classic: Option<(ClassicRows, ClassicDiagonal)>,
     pub planes: StabilizedPlanes<'a>,
 }
 
 impl Canonical<'_> {
-    fn powers(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
+    fn powers(&self, x: &[usize], order: usize) -> Result<Vec<Bounded>, String> {
         if let Some(values) = self.cache.borrow().get(x) {
             if values.len() > order {
                 return Ok(values[..=order].to_vec());
@@ -64,13 +65,13 @@ impl Canonical<'_> {
         }
         let result = self.compute(x, order)?;
         let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 4 * 1024 * 1024 / (160 + 8 * x.len()) {
+        if cache.len() >= 4 * 1024 * 1024 / (192 + 8 * x.len()) {
             cache.clear();
         }
         cache.insert(x.to_vec(), result.clone());
         Ok(result)
     }
-    fn compute(&self, x: &[usize], order: usize) -> Result<Vec<Amplitude>, String> {
+    fn compute(&self, x: &[usize], order: usize) -> Result<Vec<Bounded>, String> {
         let data = self.data;
         let n = data.modpara.nsite as usize;
         let mut num = vec![0; 2 * n];
@@ -79,7 +80,7 @@ impl Canonical<'_> {
         }
         let mut counts = vec![0; data.projection_layout().n_proj];
         make_proj_cnt(&mut counts, &num, data);
-        let mut result = vec![Amplitude::ZERO; order + 1];
+        let mut result = vec![Bounded::ZERO; order + 1];
         let mut m = Vec::with_capacity(x.len() * x.len());
         for (qp, w) in self.planes.weights().iter().enumerate() {
             m.clear();
@@ -88,9 +89,15 @@ impl Canonical<'_> {
                     m.push(-self.planes.element(qp, i, j));
                 }
             }
-            result[0].add(Amplitude::pfaffian(&mut m, x.len()).multiply(*w));
+            result[0].add_weight(
+                Bounded::pfaffian(Amplitude::pfaffian(&mut m, x.len()), x.len() / 2),
+                *w,
+            );
         }
-        result[0] = result[0].project(log_proj_val(&counts, data));
+        if self.classic.is_some() {
+            result[0].finish()?;
+        }
+        result[0].project(log_proj_val(&counts, data));
         if order == 0 {
             return Ok(result);
         }
@@ -104,8 +111,8 @@ impl Canonical<'_> {
             // The diagonal must use completed lower powers, not the partial
             // row sum. At depth one the bare amplitude is already available.
             if order == 1 && x == y {
-                let v = result[0].multiply(weight);
-                result[1].add(v);
+                let v = result[0];
+                result[1].add_weight(v, weight);
                 return;
             }
             let child = match self.powers(y, order - 1) {
@@ -116,17 +123,20 @@ impl Canonical<'_> {
                 }
             };
             for (z, v) in result[1..].iter_mut().zip(child) {
-                z.add(v.multiply(weight));
+                z.add_weight(v, weight);
             }
         });
         status?;
+        for value in &mut result[1..] {
+            value.finish()?;
+        }
         Ok(result)
     }
 
     fn basis(&self, x: &[usize]) -> [Amplitude; 2] {
         // The independent basis only computes bare amplitudes. No classic
         // row is evaluated, so the diagonal sum cannot overflow here.
-        let base = |x: &[usize]| self.powers(x, 0).expect("order zero has no Hamiltonian")[0];
+        let base = |x: &[usize]| self.powers(x, 0).expect("order zero has no Hamiltonian")[0].value;
         let mut q = [base(x), Amplitude::ZERO];
         visit_canonical_row(self.data, x, true, |y, w| q[1].add(base(y).multiply(w)));
         q
@@ -184,7 +194,21 @@ impl Model for Canonical<'_> {
         if self.data.independent_lanczos() {
             return Ok(self.basis(x).to_vec());
         }
-        self.powers(x, order)
+        Ok(self
+            .powers(x, order)?
+            .into_iter()
+            .map(|v| v.value)
+            .collect())
+    }
+    fn transactional_draws(&self) -> bool {
+        self.classic.is_some()
+    }
+    fn final_evaluate(&self, x: &[usize], coeff: &[Amplitude]) -> Result<FinalValue, String> {
+        if self.classic.is_none() {
+            // Independent Ls operators use their own streamed H and H′ rows.
+            return Ok(combine(self, x, coeff, &self.basis(x)));
+        }
+        bounded::combine(&self.powers(x, coeff.len())?, coeff)
     }
     fn image(&self, x: &[usize], v: &[Amplitude]) -> (Vec<Amplitude>, usize) {
         if !self.data.independent_lanczos() {
