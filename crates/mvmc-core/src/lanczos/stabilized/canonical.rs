@@ -51,7 +51,7 @@ pub(super) struct Canonical<'a> {
     // powers by both the number of entries and the size of a Fock key.
     pub cache: std::cell::RefCell<std::collections::BTreeMap<Vec<usize>, Vec<Amplitude>>>,
     pub data: &'a ExpertModeData,
-    pub diagonal: Option<ClassicDiagonal>,
+    pub classic: Option<(ClassicRows, ClassicDiagonal)>,
     pub planes: StabilizedPlanes<'a>,
 }
 
@@ -94,14 +94,18 @@ impl Canonical<'_> {
         if order == 0 {
             return Ok(result);
         }
-        let diag = self
-            .diagonal
-            .as_ref()
-            .ok_or("missing classic diagonal")?
-            .evaluate(&num)?;
+        let (rows, diagonal) = self.classic.as_ref().ok_or("missing classic row model")?;
+        let diag = diagonal.evaluate(&num)?;
         let mut status = Ok(());
-        visit_canonical_row(self.data, x, false, |y, weight| {
+        rows.visit_row(x, diag, |y, weight| {
             if status.is_err() {
+                return;
+            }
+            // The diagonal must use completed lower powers, not the partial
+            // row sum. At depth one the bare amplitude is already available.
+            if order == 1 && x == y {
+                let v = result[0].multiply(weight);
+                result[1].add(v);
                 return;
             }
             let child = match self.powers(y, order - 1) {
@@ -116,12 +120,6 @@ impl Canonical<'_> {
             }
         });
         status?;
-        if diag != 0. {
-            for k in 1..=order {
-                let v = result[k - 1].multiply(diag.into());
-                result[k].add(v);
-            }
-        }
         Ok(result)
     }
 
@@ -212,19 +210,8 @@ pub fn visit_canonical_row(
     mut apply: impl FnMut(&[usize], C),
 ) -> usize {
     let mut terms = 0;
-    visit_canonical_terms(data, prime, |ops: &[(usize, usize)], mut weight: C| {
-        let mut y = x.to_vec();
-        // Apply the adjoint string to the bra, counting each crossing.
-        for &(a, b) in ops {
-            let Ok(i) = y.binary_search(&a) else { return };
-            y.remove(i);
-            let Err(j) = y.binary_search(&b) else { return };
-            y.insert(j, b);
-            if (i + j) % 2 != 0 {
-                weight = -weight;
-            }
-        }
-        if weight != C::ZERO {
+    visit_canonical_terms(data, prime, |ops, weight| {
+        if let Some((y, weight)) = rows::apply_bra(x, ops, weight) {
             terms += 1;
             apply(&y, weight);
         }

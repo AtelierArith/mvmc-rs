@@ -2,6 +2,9 @@
 //! Krylov basis, including configurations on nodes of the original state.
 //! A fresh stream measures the energy of the fitted linear combination.
 mod canonical;
+mod rows;
+pub(crate) use rows::compare_destinations;
+pub use rows::ClassicRows;
 mod hamiltonian;
 pub use canonical::{visit_canonical_row, visit_canonical_terms, StabilizedPlanes};
 pub use hamiltonian::{ClassicDiagonal, ClassicHamiltonian};
@@ -680,7 +683,7 @@ pub(crate) fn run(
         &gc
     } else {
         canonical = canonical::Canonical {
-            diagonal: (!independent).then(|| ClassicDiagonal::new(data)),
+            classic: (!independent).then(|| (ClassicRows::new(data), ClassicDiagonal::new(data))),
             data,
             planes: collective_result(
                 StabilizedPlanes::new(data, state),
