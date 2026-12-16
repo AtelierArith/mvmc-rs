@@ -2459,6 +2459,11 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     state.sr_opt.sr_opt_o_store.fill(Complex64::new(0.0, 0.0));
     state.sr_opt.sr_opt_o_store_real.fill(0.0);
     let n_rbm = data.count_rbm_parameters();
+    let rbm_diff = (!use_fsz && n_rbm > 0 && data.modpara.vmc_calc_mode == 0).then(|| {
+        let cfg = crate::sampling::rbm::RbmConfig::from(data);
+        let plan = crate::sampling::rbm::RbmDiffPlan::new(&cfg);
+        (cfg, plan)
+    });
     let n_orb_total = n_slater(data);
     let pool = crate::state::ThreadedPfaPackWorkspace::new(n_size, 1);
 
@@ -3096,15 +3101,13 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                     );
                     // Normal Julia main-calculation reserves all RBM derivative slots.
                     // Its FSZ main-calculation places Slater immediately after projection.
-                    if !use_fsz && n_rbm > 0 {
-                        let cfg = crate::sampling::rbm::RbmConfig::from(data);
-                        let cnt = state.electron_config.rbm_fields(&ele_num, &cfg);
+                    if let Some((cfg, plan)) = &rbm_diff {
+                        let cnt = state.electron_config.rbm_fields(&ele_num, cfg);
                         let offset = 2 * (1 + n_proj);
-                        crate::sampling::rbm::set_rbm_diff(
+                        plan.write(
                             &mut state.sr_opt.sr_opt_o[offset..offset + 2 * n_rbm],
                             &cnt,
                             &ele_num,
-                            &cfg,
                         );
                     }
                     let slater_offset =

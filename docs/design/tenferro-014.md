@@ -15,6 +15,7 @@ from the subsequent sampled products. Both operations retain tenferro 0.14.
 | Call site | Decision |
 | --- | --- |
 | `sampling/rbm.rs::log_rbm_ratio` | Keep the [serial C block products](../../tests/fixtures/rbm_1121/README.md). Each block needs its own principal log and a specific grouping of factors by eight. Only independent hidden factors run in parallel. |
+| `sampling/rbm.rs::RbmDiffPlan` | Map [shared derivatives](../../tests/fixtures/rbm_1129/README.md) once per measurement pass. Compute independent complex hyperbolic tangents in parallel and accumulate coefficients in C neuron and site order. A tensor reduction may regroup cancelling terms. Keep tenferro for SR products and solves. |
 | `observables.rs::with_rbm_hops` | Reuse the saved physical and hidden fields for Green functions and SR derivatives (#1122). Each sparse coupling update removes the source before adding the destination. A dense contraction from occupations would lose the walker history. |
 | `slater_derivative.rs::inverse_overlap` | Retain tenferro sector and QP contractions and the dense Cholesky solve. Form the C reciprocal once outside the contractions. [Charge replay](../../tests/fixtures/rbm_818/dense-sr.md) isolates input roundoff from solve differences. |
 | `mvmc-core/src/sr/tenferro.rs`, `tenferro_measurement.rs` | Keep serial engines and borrowed contractions. The [lock-free dot path](https://github.com/tensor4all/tenferro-rs/pull/2964) is upstream. Remeasure the CG operand order and AVX cleanup before dropping the workarounds from #753. |

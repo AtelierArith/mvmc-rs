@@ -826,6 +826,26 @@ fn resident_rbm_minimal_family_tables_run_on_cuda() {
                 let weights = &m.parameters[m.nproj..m.nproj + m.nrbm];
                 let what = format!("{label} physcal={physcal}");
                 assert_theta_close(&what, m, weights, &theta, &expected, &[0; 8]);
+                // Without a coupling table, only the defined bias contributes
+                // to each slot (C v1.5.0 bug tmisawa/Julia-mVMC#139).
+                if !physcal {
+                    let gpu = measure(backend, &state);
+                    let mut cpu = Cpu::new(m, &m.parameters);
+                    for (w, walker) in ele.chunks_exact(n).enumerate() {
+                        let host = cpu.evaluate(walker);
+                        for (h, weight) in weights.iter().enumerate() {
+                            let p = m.nproj + h;
+                            let derivative = weight.tanh();
+                            // One real tanh on the same bias in each implementation.
+                            for actual in [host.derivatives[p], gpu.derivatives[w * m.np + p]] {
+                                assert!(
+                                    (actual - derivative).abs() <= 4. * f64::EPSILON,
+                                    "{label} walker {w} bias {h}: {actual} vs {derivative}"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })
             .unwrap();
