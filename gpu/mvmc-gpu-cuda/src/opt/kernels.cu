@@ -282,6 +282,23 @@ __device__ double opt_delta_moves(const int* occ,const int* gutz,const int* jast
   return result;
 }
 
+// Called after opt_resolve has checked the occupancies and handled constants.
+// C GreenFunc2 reduces same-spin j=k and i=l to GreenFunc1. Routing the
+// hidden field through the intermediate site can round away the saved bias.
+// The i=l sign is already in the permutation of the Pfaffian slots.
+__device__ inline int opt_rbm_hops(const int* op, int* ri, int* rj, int* spin) {
+  ri[0] = op[1]; rj[0] = op[0]; spin[0] = op[2];
+  if (op[6] != 2) return 1;
+  if (op[2] == op[5]) {
+    if (op[1] == op[3]) { ri[0] = op[4]; return 1; }
+    if (op[0] == op[4]) { rj[0] = op[3]; return 1; }
+  }
+  // Two independent hops, right before left.
+  ri[1] = ri[0]; rj[1] = rj[0]; spin[1] = spin[0];
+  ri[0] = op[4]; rj[0] = op[3]; spin[0] = op[5];
+  return 2;
+}
+
 __device__ double opt_delta(const int* occ,const int* gutz,const int* jast,
     const double* params,const int* op,int ns,int ng,int nj,int lane,
     const int* dh,int n2,int n4,const int* rbm,const double* rbmw,const double* theta_w,int nh) {
@@ -291,11 +308,10 @@ __device__ double opt_delta(const int* occ,const int* gutz,const int* jast,
   // C calham.c/calgrn.c: UpdateRBMCnt for the right pair, then the left pair,
   // and the RBM ratio of the moved configuration (LogRBMRatio).
   if(rbm!=nullptr) {
-    const int two=op[6]==2;
-    const int ri[2]={two?op[4]:op[1],op[1]},rj[2]={two?op[3]:op[0],op[0]};
-    const int sp[2]={two?op[5]:op[2],op[2]};
-    result+=resident_rbm_hidden_delta(rbm,rbmw,theta_w,ns,nh,ri,rj,sp,two+1,lane,32);
-    if(!lane) result+=resident_rbm_phys_delta(rbm,rbmw,ns,ri,rj,sp,two+1);
+    int ri[2],rj[2],sp[2];
+    const int hops=opt_rbm_hops(op,ri,rj,sp);
+    result+=resident_rbm_hidden_delta(rbm,rbmw,theta_w,ns,nh,ri,rj,sp,hops,lane,32);
+    if(!lane) result+=resident_rbm_phys_delta(rbm,rbmw,ns,ri,rj,sp,hops);
   }
   return opt_warp_sum(result);
 }
