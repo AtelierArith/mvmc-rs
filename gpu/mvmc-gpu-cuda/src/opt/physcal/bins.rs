@@ -5,10 +5,12 @@ use mvmc_core::state::{PhysicalQuantities, VmcOptimizationState};
 /// Write canonical PhysCal reports using the C index range and sample count.
 /// A bin contains NVMCSample / walkers windows. Keep the chain across bins and
 /// warm it once, as in the resident window interface. Return the bins written.
+/// With `binary`, each bin writes a C 1.5.0 parameter record instead of text.
 pub fn run_gpu_phys_cal_bins(
     input: mvmc_core::ExpertInput,
     config: PhysCalConfig,
     output: &Path,
+    binary: bool,
 ) -> Result<usize, String> {
     let p = &input.data().modpara;
     if p.grand_canonical
@@ -75,7 +77,7 @@ pub fn run_gpu_phys_cal_bins(
             measure
                 .validate_means(&state, &values)
                 .map_err(|e| format!("PhysCal bin {bin}: {e}"))?;
-            measure.write_bin(&values, &state, &mut report, bin, output)?;
+            measure.write_bin(&values, &state, &mut report, bin, output, binary)?;
         }
         Ok(bins as usize)
     })
@@ -118,6 +120,7 @@ impl Measurement {
         report: &mut VmcOptimizationState,
         bin: usize,
         output: &Path,
+        binary: bool,
     ) -> Result<(), String> {
         let data = &state.model.data;
         let m = &data.modpara;
@@ -135,7 +138,7 @@ impl Measurement {
         });
         let write_ordinary = |report: &mut VmcOptimizationState| {
             self.decode_bin(&values[..self.lanczos_offset], state, report)?;
-            mvmc_core::io::output_phys_observables(data, report, bin, output)
+            mvmc_core::io::output_phys_observables(data, report, bin, output, binary)
                 .map_err(|e| e.to_string())
         };
         let (first, second) = match solution {

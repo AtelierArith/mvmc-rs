@@ -412,11 +412,16 @@ and Rust's moves them, so no multi-step `-o` C trajectory is compared.
 
 ## C `-b` varbin parameter blocks (#347)
 
-C's `-b` output (`vmcmain.c:660`) is `fwrite(Para, sizeof(double), NPara, FileVar)` on a
+C 1.5.0 uses `sizeof(*Para)` (`vmcmain.c:1668`) and writes all complex parameters,
+matching the CPU and resident indexed PhysCal writers. The
+[1.5.0 fixtures](../tests/fixtures/varbin_1235/README.md) check both native header
+integers and the complete interleaved payload of fixed file inputs.
+
+C 1.4.0's `-b` output (`vmcmain.c:660`) is `fwrite(Para, sizeof(double), NPara, FileVar)` on a
 `double complex` array, which writes only `NPara` doubles: the first `ceil(NPara/2)`
 parameters (the last cut to its real part for odd `NPara`). Rust deliberately differs and
 writes all `2*NPara` doubles per block under the same header. The comparison against the
-unmodified C `vmc.out` therefore uses:
+unmodified 1.4.0 `vmc.out` therefore uses:
 
 - header (`NPara`, step count): bytes exact;
 - block data: C's `NPara` doubles against the leading `NPara` doubles of Rust's block. PhysCal

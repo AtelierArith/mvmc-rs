@@ -93,7 +93,8 @@ fn entries(dir: &Path) -> Vec<String> {
 }
 
 /// Decoded `_varbin_` file: `(NPara, step count, blocks)`. `full` selects Rust's
-/// `2*NPara`-double blocks; C's blocks hold `NPara` doubles (vmcmain.c:660).
+/// `2*NPara`-double blocks. These C 1.4.0 fixtures hold `NPara` doubles
+/// (vmcmain.c:660). C 1.5.0 writes the full block (#1235).
 fn read_varbin(path: &Path, full: bool) -> (i32, i32, Vec<Vec<f64>>) {
     let bytes = fs::read(path).unwrap();
     let n_para = i32::from_ne_bytes(bytes[0..4].try_into().unwrap());
@@ -132,7 +133,7 @@ fn assert_blocks_match_c(rust: &Path, c_name: &str, expect_n_para: i32) {
         fs::read(c_expected(c_name)).unwrap()[..8]
     );
     assert_eq!(blocks.len(), c_blocks.len());
-    // C's block is the first NPara doubles of Rust's complete 2*NPara block.
+    // C 1.4.0's block is the first NPara doubles of Rust's complete 2*NPara block.
     assert!(blocks
         .iter()
         .all(|block| block.len() == 2 * n_para as usize));
@@ -316,7 +317,7 @@ fn binary_mode_optimizer_matches_c_varbin_layout() {
         assert!(names.contains(&"zvo_SRinfo.dat".to_owned()));
         assert!(names.contains(&"zvo_time_001.dat".to_owned()));
         assert_blocks_match_c(&out.join("zvo_varbin_001.dat"), c_name, n_para);
-        // Size: 8-byte header and one 2*NPara-double block per step (C stores NPara doubles).
+        // Size: 8-byte header and one 2*NPara-double block per step (C 1.4.0 stores NPara doubles).
         let size = fs::metadata(out.join("zvo_varbin_001.dat")).unwrap().len();
         assert_eq!(size, 8 + 4 * 16 * n_para as u64);
     }
@@ -394,7 +395,7 @@ fn binary_mode_physcal_matches_c_varbin_files() {
             fs::read(&rust).unwrap()[..8],
             fs::read(c_expected(&c_name)).unwrap()[..8]
         );
-        // Fixed parameters come from the file, not from a computation: C's NPara doubles
+        // Fixed parameters come from the file, not from a computation: C 1.4.0's NPara doubles
         // equal the leading NPara doubles of Rust's complete block, exactly.
         assert_eq!(rust_blocks[0].len(), 2 * n_para as usize);
         assert_eq!(rust_blocks[0][..n_para as usize], c_blocks[0][..]);

@@ -6,7 +6,7 @@ mod opt;
 #[path = "mvmc_cuda/physcal.rs"]
 mod physcal;
 
-const USAGE: &str = "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins] [--walkers N]\n       mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]";
+const USAGE: &str = "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins [-b]] [--walkers N]\n       mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]";
 
 fn cli_seed(rnd_seed: i64, seed_override: Option<i64>) -> Result<u32, String> {
     let seed = mvmc_gpu_cuda::resolve_resident_seed(rnd_seed, seed_override)?;

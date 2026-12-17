@@ -159,6 +159,15 @@ bin. A start of 7 and count of 3 produce indices 007, 008 and 009.
 The shared C-format writer emits indexed `out`, `var` and requested Green and
 Twist files. This mode excludes `--green-windows` and library window overrides.
 
+For binary parameters, use `resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --c-bins -b`.
+Each bin writes `HEAD_varbin_NNN.dat` in place of `HEAD_var_NNN.dat`.
+The other reports keep their text formats. The header contains two native
+32-bit integers, `NPara` and 1. Each parameter follows as two native doubles
+in real, imaginary order, including zero imaginary parts in real models.
+The [real and complex C fixtures](../../tests/fixtures/varbin_1235/README.md)
+cover both indexed records. The resident PhysCal CLI rejects `-b` without
+`--c-bins` before sampling.
+
 For classical Lanczos (`NLanczosEstimatorMode=0`), each bin gets a separate
 support audit and solve. Mode 1 writes `ls_qqqq` and `ls_out`, or
 `ls2_moment` and `ls2_out` for the second step. Mode 2 additionally
