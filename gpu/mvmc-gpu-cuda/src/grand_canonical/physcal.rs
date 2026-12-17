@@ -88,6 +88,7 @@ fn is_overlay(key: &str) -> bool {
             | "indh4"
             | "inorbital"
             | "inorbitalantiparallel"
+            | "inorbitalparallel"
             | "inorbitalgeneral"
     )
 }
@@ -208,6 +209,7 @@ impl Plan {
                     | "nbodyg"
                     | "orbitalantiparallel"
                     | "orbital"
+                    | "orbitalparallel"
                     | "orbitalgeneral"
                     | "transsym"
             ) {

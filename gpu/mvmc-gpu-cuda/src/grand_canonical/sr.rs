@@ -493,12 +493,13 @@ mod tests {
     #[ignore = "CUDA, one dense GC SR step vs mVMC 1.5.0"]
     fn gc_dense_sr_matches_c() {
         let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-        for kind in [
-            "gc_811/general",
-            "gc_811/ap",
-            "gc_811/s1",
-            "gc_952",
-            "gc_824/general16",
+        for (kind, list, record) in [
+            ("gc_811/general", "namelist_opt.def", "zqp_opt.dat"),
+            ("gc_811/general", "namelist_split_opt.def", "zqp_split.dat"),
+            ("gc_811/ap", "namelist_opt.def", "zqp_opt.dat"),
+            ("gc_811/s1", "namelist_opt.def", "zqp_opt.dat"),
+            ("gc_952", "namelist_opt.def", "zqp_opt.dat"),
+            ("gc_824/general16", "namelist_opt.def", "zqp_opt.dat"),
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures")
@@ -508,13 +509,13 @@ mod tests {
                 let start = std::time::Instant::now();
                 let result = run_gc_sr_step(
                     backend,
-                    &path.join("namelist_opt.def"),
+                    &path.join(list),
                     &path.join("initial.def"),
                     sampling,
                 )
                 .unwrap();
                 eprintln!(
-                    "{kind} {sampling:?} {:?} {:?}",
+                    "{kind}/{list} {sampling:?} {:?} {:?}",
                     start.elapsed(),
                     raw_exec_counters() - before
                 );
@@ -528,7 +529,7 @@ mod tests {
                     .map(|x| x.parse::<f64>().unwrap())
                     .collect::<Vec<_>>()
             };
-            let c = read("zqp_opt.dat");
+            let c = read(record);
             let number = read("zvo_gc.dat");
             assert_eq!(c.len(), 6 + 3 * result.parameters.len());
             let close = |x: f64, y: f64, eps: f64| {
@@ -550,7 +551,7 @@ mod tests {
                 close(z.im, row[1], 1e-12);
                 worst = worst.max((z.re - row[0]).abs()).max((z.im - row[1]).abs());
             }
-            eprintln!("{kind} max component error {worst:e}");
+            eprintln!("{kind}/{list} max component error {worst:e}");
             let sampling = GcSampling::Xorwow { walkers: 8 };
             let a = run(&mut backend, sampling);
             let b = run(&mut backend, sampling);

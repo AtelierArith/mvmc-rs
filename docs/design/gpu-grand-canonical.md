@@ -397,12 +397,18 @@ and otherwise uses the SFMT initialization. Supply a parameter record
 after the output directory to override the default. A missing explicit
 record or a malformed record fails. PhysCal still requires its fixed
 parameters. Both commands apply InGutzwiller, InJastrow, InSpinJastrow,
-InDH2, InDH4 and matching InOrbital, InOrbitalAntiParallel or
+InDH2, InDH4 and matching InOrbital, InOrbitalAntiParallel, InOrbitalParallel or
 InOrbitalGeneral overrides after loading the record. Override paths are
 relative to the namelist. The [C controls](../../tests/fixtures/gc_1201/README.md)
 include a zero-amplitude start, two optimizations without a restart and
 a restart with explicit overrides. The Rust `run_gc_opt` API accepts the
 namelist path and an `InitialDef` selection.
+
+General GC pairing with `2Sz=-1` accepts `OrbitalGeneral` or the combination
+of `OrbitalAntiParallel` (alias `Orbital`) and `OrbitalParallel`. The
+[split-table replay](../../tests/fixtures/gc_811/README.md#split-orbital-tables-1213)
+covers both aliases, the parallel override and stabilized PhysCal. The shared
+parser expands the two tables before the resident kernels run.
 
 By default,
 one XORWOW walker supplies each requested sample. Fewer walkers must
