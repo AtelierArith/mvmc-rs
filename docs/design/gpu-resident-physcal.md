@@ -149,7 +149,7 @@ CUDA_VISIBLE_DEVICES=0 gpu/mvmc-gpu-cuda/target/release/mvmc-cuda \
   resident-physcal namelist.def zqp_opt.dat new-output --c-bins --walkers 4
 ```
 
-For fixed-particle `NVMCCalMode=1`, `NLanczosMode=0`, opt in with `--c-bins`
+For fixed-particle `NVMCCalMode=1`, ordinary or classical Lanczos, opt in with `--c-bins`
 or `mvmc_gpu_cuda::physcal::run_gpu_phys_cal_bins`. The C index range starts at
 `NDataIdxStart` and spans `NDataQtySmp` bins. Nonpositive counts validate the
 input and parameters without opening CUDA or creating the output directory.
@@ -158,6 +158,27 @@ For example, 16 samples and four walkers use four consecutive windows per
 bin. A start of 7 and count of 3 produce indices 007, 008 and 009.
 The shared C-format writer emits indexed `out`, `var` and requested Green and
 Twist files. This mode excludes `--green-windows` and library window overrides.
+
+For classical Lanczos (`NLanczosEstimatorMode=0`), each bin gets a separate
+support audit and solve. Mode 1 writes `ls_qqqq` and `ls_out`, or
+`ls2_moment` and `ls2_out` for the second step. Mode 2 additionally
+writes the first-step corrected Green functions. The usual restrictions
+on orbitals, update paths and guiding still apply. A strict support stop
+keeps the failed bin's support diagnostic. A first-step alpha failure also
+keeps the ordinary measurements, any guide diagnostic and empty Lanczos
+result files. Processing stops at the failing bin. Earlier results remain
+intact. Stabilized estimators have their own indexed runner.
+
+For example, run from the repository root with `mvmc-cuda` on PATH.
+
+```sh
+input=tests/fixtures/native_c_physcal_181/hubbard_lanczos1
+mvmc-cuda resident-physcal "$input/inputs/namelist.def" "$input/zqp_opt.dat" run --c-bins --walkers 25
+```
+
+Here the support reports at indices 007 and 008 each cover 100 samples
+across four windows. Without `--c-bins`, the resident interface pools
+all requested windows in one Lanczos solve at the starting index.
 
 Warmup runs once. The same resident XORWOW walkers, caches and RNG states
 continue across bins. These files match C's bin indexing and sample count.
@@ -182,6 +203,12 @@ complex norm, per-walker factored Green products and error handling in
 on the tenferro stream with the same walker reduction order. For general
 orbitals, one extra block accumulates the spin imbalance and its square
 from occupations, sharing the two-component reduction used by Twist.
+Classical Lanczos reuses the ordered reduction of powers, support blocks,
+weights and corrected operator products on that stream. Bin boundaries
+reset the packed sums with tenferro's device zero operation. Each bin
+transfers its compact moments together with its ordinary observables.
+An axis sum cannot express validity filtering and support-block assignment
+in accepted sample order.
 
 ### Resident window output
 

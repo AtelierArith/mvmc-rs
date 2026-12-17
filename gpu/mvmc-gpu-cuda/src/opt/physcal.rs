@@ -5,6 +5,7 @@
 
 use super::*;
 mod bins;
+mod reports;
 pub use bins::run_gpu_phys_cal_bins;
 mod corrected;
 mod drift;
@@ -750,10 +751,6 @@ impl Measurement {
         let guided = state.resident.guide_scale > 0.;
         let checked_rows =
             (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
-        let weighted_lanczos = self
-            .lanczos
-            .as_ref()
-            .is_some_and(|ls| ls.weighted.is_some());
         let measured = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let mut error = [0i32];
             let lanes = state.model.lanes();
@@ -796,40 +793,7 @@ impl Measurement {
                 summary = Some(BackflowDrift::read(&output[self.output_len..]));
                 output.truncate(self.output_len);
             }
-            if checked_rows {
-                let family = if state.model.fsz { "FSZ" } else { "BackFlow" };
-                let stats = &output[self.lanczos_offset + lanczos::OUTPUT..];
-                let (checked, rejected) = (stats[0] as i64, stats[1] as i64);
-                for row in stats[2..8]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .take(rejected as usize)
-                {
-                    let sample = row[0] as usize;
-                    let cause = if row[1] > 0. {
-                        "numerical candidate rebuild"
-                    } else {
-                        "non-finite local vector"
-                    };
-                    eprintln!("warning: {family} Lanczos rejected {cause} rank:0 sample:{sample}.");
-                }
-                mvmc_core::lanczos::validate_lanczos_counts(checked, rejected, !state.model.fsz)
-                    .map_err(gpu_error)?;
-                if rejected > 0 {
-                    eprintln!("warning: {family} Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
-                }
-            }
-            // The minimum diagnostic weight remains +inf if no weight could
-            // be measured. Leave that field for the C diagnostic formatter.
-            if output.iter().enumerate().any(|(j, x)| {
-                !x.is_finite()
-                    && !(guided
-                        && j == self.lanczos_offset + lanczos::OUTPUT + 6
-                        && *x == f64::INFINITY)
-            }) {
-                return Err(gpu_error("GPU PhysCal produced nonfinite means"));
-            }
+            self.validate_means(state, &output)?;
             let mean_len = self.operators.rows() * lanes;
             let (ordinary, twist) = output[..self.lanczos_offset].split_at_mut(self.twist_offset);
             let (means, windows) = ordinary.split_at_mut(mean_len);
@@ -923,77 +887,125 @@ impl Measurement {
             drift_report(DriftReport::Sampler(counts));
         }
         let (mut result, weight) = measured.map_err(|e| e.to_string())?;
-        if self.lanczos.is_some() {
-            let m = &state.model.data.modpara;
-            let mode =
-                mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
-                    .ok_or("invalid NLanczosSupportMode")?;
-            let sums = &output[self.lanczos_offset..];
-            if m.lanczos_step == 2 {
-                result.second = Some(second::finish(
-                    m.n_data_idx_start,
-                    mode,
-                    result.walkers * result.nsamples,
-                    sums,
-                    !state.model.complex,
-                    report,
-                )?);
-                return Ok(result);
+        match self.finish_lanczos(
+            state,
+            state.model.data.modpara.n_data_idx_start,
+            &output,
+            weight,
+            report,
+        ) {
+            Ok((first, second)) => {
+                result.lanczos = first;
+                result.second = second;
             }
-            let count = if weighted_lanczos {
-                sums[lanczos::OUTPUT + 8] as usize
-            } else {
-                result.walkers * result.nsamples
-            };
-            let extra = &sums[lanczos::OUTPUT..];
-            let solution = if state.model.complex {
-                lanczos::finish_complex(
-                    m.n_data_idx_start,
-                    mode,
-                    count,
-                    sums,
-                    weighted_lanczos.then_some(weight),
-                    report,
-                )
-            } else if weighted_lanczos {
-                lanczos::finish_weighted(
-                    m.n_data_idx_start,
-                    mode,
-                    m.lanczos_guide_eps,
-                    weight,
-                    sums,
-                    report,
-                )
-            } else {
-                lanczos::finish(m.n_data_idx_start, mode, count, sums, |i, s| {
-                    report(i, s, None)
-                })
-            };
-            let mut first = match solution {
-                Ok(first) => first,
-                Err(error) => {
-                    if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
-                        on_alpha_failure(result);
-                    }
-                    return Err(error);
+            Err(error) => {
+                if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
+                    on_alpha_failure(result);
                 }
-            };
-            if m.lanczos_mode == 2 {
-                first.corrected = Some(CorrectedGreen::finish(
-                    &first,
-                    &self.operators,
-                    &extra[usize::from(weighted_lanczos) * lanczos::WEIGHTED_OUTPUT
-                        + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT..],
-                    if weighted_lanczos {
-                        weight
-                    } else {
-                        count as f64
-                    },
-                    state.model.complex,
-                ));
+                return Err(error);
             }
-            result.lanczos = Some(first);
         }
         Ok(result)
+    }
+
+    fn validate_means(&self, state: &State, output: &[f64]) -> tenferro_tensor::Result<()> {
+        let guided = state.resident.guide_scale > 0.;
+        let checked_rows =
+            (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
+        if checked_rows {
+            let family = if state.model.fsz { "FSZ" } else { "BackFlow" };
+            let stats = &output[self.lanczos_offset + lanczos::OUTPUT..];
+            let (checked, rejected) = (stats[0] as i64, stats[1] as i64);
+            for row in stats[2..8]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(rejected as usize)
+            {
+                let sample = row[0] as usize;
+                let cause = if row[1] > 0. {
+                    "numerical candidate rebuild"
+                } else {
+                    "non-finite local vector"
+                };
+                eprintln!("warning: {family} Lanczos rejected {cause} rank:0 sample:{sample}.");
+            }
+            mvmc_core::lanczos::validate_lanczos_counts(checked, rejected, !state.model.fsz)
+                .map_err(gpu_error)?;
+            if rejected > 0 {
+                eprintln!("warning: {family} Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
+            }
+        }
+        // The minimum diagnostic weight remains +inf if no weight could
+        // be measured. Leave that field for the C diagnostic formatter.
+        if output.iter().enumerate().any(|(j, x)| {
+            !x.is_finite()
+                && !(guided
+                    && j == self.lanczos_offset + lanczos::OUTPUT + 6
+                    && *x == f64::INFINITY)
+        }) {
+            return Err(gpu_error("GPU PhysCal produced nonfinite means"));
+        }
+
+        Ok(())
+    }
+
+    fn finish_lanczos(
+        &self,
+        state: &State,
+        index: i64,
+        output: &[f64],
+        weight: f64,
+        report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+    ) -> Result<(Option<FirstStep>, Option<SecondStep>), String> {
+        let Some(ls) = &self.lanczos else {
+            return Ok((None, None));
+        };
+        let weighted_lanczos = ls.weighted.is_some();
+        let samples = state.resident.sampler.geom.walkers * state.steps;
+        let m = &state.model.data.modpara;
+        let mode = mvmc_core::lanczos::support::SupportMode::from_modpara(m.lanczos_support_mode)
+            .ok_or("invalid NLanczosSupportMode")?;
+        let sums = &output[self.lanczos_offset..];
+        if m.lanczos_step == 2 {
+            let second = second::finish(index, mode, samples, sums, !state.model.complex, report)?;
+            return Ok((None, Some(second)));
+        }
+        let count = if weighted_lanczos {
+            sums[lanczos::OUTPUT + 8] as usize
+        } else {
+            samples
+        };
+        let extra = &sums[lanczos::OUTPUT..];
+        let solution = if state.model.complex {
+            lanczos::finish_complex(
+                index,
+                mode,
+                count,
+                sums,
+                weighted_lanczos.then_some(weight),
+                report,
+            )
+        } else if weighted_lanczos {
+            lanczos::finish_weighted(index, mode, m.lanczos_guide_eps, weight, sums, report)
+        } else {
+            lanczos::finish(index, mode, count, sums, |i, s| report(i, s, None))
+        };
+        let mut first = solution?;
+        if m.lanczos_mode == 2 {
+            first.corrected = Some(CorrectedGreen::finish(
+                &first,
+                &self.operators,
+                &extra[usize::from(weighted_lanczos) * lanczos::WEIGHTED_OUTPUT
+                    + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT..],
+                if weighted_lanczos {
+                    weight
+                } else {
+                    count as f64
+                },
+                state.model.complex,
+            ));
+        }
+        Ok((Some(first), None))
     }
 }

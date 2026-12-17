@@ -331,6 +331,28 @@ pub fn output_phys_data(
     output_dir: Option<&Path>,
     binary: bool,
 ) -> io::Result<()> {
+    output_phys_data_inner(data, state, sample, output_dir, binary, true)
+}
+
+/// Write the ordinary indexed observables when the resident GPU provides its
+/// own reduced Lanczos moments, support audit and solution.
+pub fn output_phys_observables(
+    data: &ExpertModeData,
+    state: &VmcOptimizationState,
+    sample: usize,
+    output_dir: &Path,
+) -> io::Result<()> {
+    output_phys_data_inner(data, state, sample, Some(output_dir), false, false)
+}
+
+fn output_phys_data_inner(
+    data: &ExpertModeData,
+    state: &VmcOptimizationState,
+    sample: usize,
+    output_dir: Option<&Path>,
+    binary: bool,
+    include_lanczos: bool,
+) -> io::Result<()> {
     let Some(phys) = state.phys_quantities.as_ref() else {
         return Ok(());
     };
@@ -514,6 +536,9 @@ pub fn output_phys_data(
         write_rows("cisajscktalt", direct_rows, true)?;
     }
 
+    if !include_lanczos {
+        return Ok(());
+    }
     if data.modpara.lanczos_step == 2 && data.modpara.lanczos_mode > 0 {
         let (result, moment) = crate::lanczos::second::output(
             &phys.lanczos2_moment,
