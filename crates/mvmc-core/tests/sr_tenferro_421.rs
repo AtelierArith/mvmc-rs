@@ -184,7 +184,8 @@ fn cg_case(complex: bool) {
     let mut expected = vec![0.0; n];
     COrderSr::default().cg_local_product(&samples_view(1), &x, &mut expected);
     let mut backend = tenferro();
-    let mut actual = vec![0.0; n];
+    // The product must overwrite stale solver scratch, never accumulate it.
+    let mut actual = vec![f64::NAN; n];
     backend
         .cg_local_product(&samples_view(1), &x, &mut actual)
         .unwrap();

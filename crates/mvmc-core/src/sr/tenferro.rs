@@ -37,8 +37,8 @@ use num_complex::Complex64;
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    Conj, DotGeneralAccumulation, DotGeneralConfig, DotGeneralOptions, TensorViewMut, TensorWrite,
-    TypedTensor, TypedTensorView, TypedTensorViewMut,
+    AsView, Conj, DotGeneralAccumulation, DotGeneralConfig, DotGeneralOptions, TensorViewMut,
+    TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::tenferro_engine::{SerialEngine, StageError};
@@ -445,9 +445,15 @@ impl TenferroSr {
             // tenferro 0.13 runs `O^T x` (contracting the leading axis of the matrix operand)
             // 2-3x slower than the same product with the vector first (issue #753).
             let y = xt.dot_general(op, dot(0, 0), engine)?;
-            let zt = op.dot_general(&y, dot(1, 0), engine)?;
-            z.copy_from_slice(zt.host_data()?);
-            Ok(())
+            // Overwrite the caller's output on every iteration, including when
+            // the sample operand was already cached.
+            let out = TypedTensorViewMut::from_col_major(&vector, z)?;
+            engine.dot_general_read_into(
+                op.as_read(),
+                y.as_read(),
+                &dot(1, 0),
+                TensorWrite::from_view(TensorViewMut::F64(out)),
+            )
         })
     }
 }
