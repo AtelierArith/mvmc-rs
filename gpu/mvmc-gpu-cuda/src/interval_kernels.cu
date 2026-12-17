@@ -586,7 +586,29 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
 //
 // Shared memory: aligned n ints, nqp+1 doubles, reusable ratio/update scratch, 8 ints.
 // ---------------------------------------------------------------------------------------------
-template <bool resident = false, bool allow_projected = false>
+// In a split hop both ranks replay one tape packet. Only candidate Pfaffians
+// cross devices, in contiguous [plane][walker] order. Full factorizations
+// still run on both ranks to keep each walker's validity and logip identical.
+struct IntervalPartition {
+  double* candidates;
+  int begin, end;
+  bool consume;
+};
+
+__device__ inline void interval_restore_move(
+    int* ele, int* occ, int nsite, int fsz, int msa, int from, int to,
+    int exchange, int partner, int pfrom, int pto) {
+  ele[msa] = fsz ? from : from % nsite;
+  occ[from] = 1;
+  occ[to] = 0;
+  if (exchange) {
+    ele[partner] = fsz ? pfrom : pfrom % nsite;
+    occ[pfrom] = 1;
+    occ[pto] = 0;
+  }
+}
+
+template <bool resident = false, bool allow_projected = false, bool partitioned = false>
 __device__ __forceinline__ void interval_hop_impl(
     int* ele, int* occ, double* inv, double* pf, int* aw, double* logip,
     const double* slater, const double* weights, const int* gutz, const int* jast,
@@ -598,7 +620,8 @@ __device__ __forceinline__ void interval_hop_impl(
     const int* rbm = nullptr, const double* rbmw = nullptr, double* theta = nullptr,
     int nneuron = 0, int fsz = 0, int spin_free = 0, double flip_fraction = 0.0,
     int projected_words = 0, int projected_path = 0, int weighted_moves = 0,
-    double *history = nullptr, int repair = 0, int logging = 0, double guide_scale = 0.) {
+    double *history = nullptr, int repair = 0, int logging = 0, double guide_scale = 0.,
+    IntervalPartition part = {nullptr, 0, 0, false}) {
   extern __shared__ char smem_raw[];
   int* rs = reinterpret_cast<int*>(smem_raw);
   double* sh = reinterpret_cast<double*>(rs + ((n + 1) & ~1));
@@ -668,7 +691,9 @@ __device__ __forceinline__ void interval_hop_impl(
   int accepted = 0;
   int need_rebuild = 0;
   mvw[6] = 0;
-  const int start = hop_off[w];
+  const int begin = partitioned ? part.begin : 0;
+  const int end = partitioned ? part.end : nqp;
+  const int start = partitioned ? 0 : hop_off[w];
   for (int hop = start; hop < total_hops; ++hop) {
     const unsigned int* t = tape_w + (size_t)hop * tape_stride;
     if (tid == 0) {
@@ -703,6 +728,11 @@ __device__ __forceinline__ void interval_hop_impl(
     const int pair_site = weighted_moves == 2 && fsz && exchange && ri == rj
         ? pfrom % nsite : -1;
     if (!mvw[0]) {
+      if (partitioned && !part.consume) {
+        for (int q = begin + tid; q < end; q += nt)
+          part.candidates[(size_t)q * gridDim.x + w] = 0.;
+        return;
+      }
       // Invalid proposals are frequent with local spins and exchanges: every
       // thread must read this step's move before thread 0 writes the next one.
       __syncthreads();
@@ -731,9 +761,15 @@ __device__ __forceinline__ void interval_hop_impl(
       pending = 0;
     }
 
-    if (resident && (!s_rank || (exchange && !fast_exchange))) {
+    if (partitioned && part.consume) {
+      // Preserve the original signed accumulation order, including zero
+      // partial sums. No local denominator or rank-local accept decision.
+      for (int q = tid; q < nqp; q += nt)
+        pfnew[q] = part.candidates[(size_t)q * gridDim.x + w];
+      __syncthreads();
+    } else if (resident && (!s_rank || (exchange && !fast_exchange))) {
       // Julia cooperative_overlap! or a local-spin exchange: full Pfaffians.
-      for (int q = 0; q < nqp; ++q) {
+      for (int q = begin; q < end; ++q) {
         resident_gather(fac_w, rs, n, -1, -1, tab, q, n2);
         const double p = resident_block_pfaffian(fac_w, n, scratch, scratch + n);
         if (tid == 0) pfnew[q] = p;
@@ -742,9 +778,9 @@ __device__ __forceinline__ void interval_hop_impl(
     } else if (resident && fast_exchange) {
       // C CalculateNewPfMTwo2_real: rank-two ratio from the stored inverse.
       const int rsa = rs[msa], rsb = rs[partner];
-      for (int base = 0; base < nqp; base += qp_groups) {
+      for (int base = begin; base < end; base += qp_groups) {
         const int q = base + group;
-        const bool active = q < nqp;
+        const bool active = q < end;
         double* invq = active ? inv_w + (size_t)q * n * n : inv_w;
         interval_exchange_ratio(invq, tab, q, rs, n, n2, msa, partner, rsa, rsb,
                                 v1, v2, v3, v4, group_tid, group_threads, active,
@@ -753,7 +789,7 @@ __device__ __forceinline__ void interval_hop_impl(
       __syncthreads();
     } else {
       const int lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
-      for (int q = warp; q < nqp; q += nwarp) {
+      for (int q = begin + warp; q < end; q += nwarp) {
         const double* invq = inv_w + (size_t)q * n * n;
         double* sc = scratch + (size_t)warp * n;
         const int rsa = rs[msa];
@@ -774,6 +810,14 @@ __device__ __forceinline__ void interval_hop_impl(
         __syncwarp();  // lane 0 must finish reading before the next QP reuses scratch
       }
       __syncthreads();
+    }
+
+    if (partitioned && !part.consume) {
+      for (int q = begin + tid; q < end; q += nt)
+        part.candidates[(size_t)q * gridDim.x + w] = pfnew[q];
+      if (tid == 0)
+        interval_restore_move(ele_w, occ_w, nsite, fsz, msa, from, to, exchange, partner, pfrom, pto);
+      return;
     }
 
     // Doublon-holon change of a hop (resident only; an exchange keeps every
@@ -853,14 +897,7 @@ __device__ __forceinline__ void interval_hop_impl(
       if (accept) {
         out[0] = log_new;
       } else {
-        ele_w[msa] = fsz ? from : ri;
-        occ_w[from] = 1;
-        occ_w[to] = 0;
-        if (exchange) {
-          ele_w[partner] = fsz ? pfrom : pfrom % nsite;
-          occ_w[pfrom] = 1;
-          occ_w[pto] = 0;
-        }
+        interval_restore_move(ele_w, occ_w, nsite, fsz, msa, from, to, exchange, partner, pfrom, pto);
       }
     }
     __syncthreads();
@@ -910,9 +947,9 @@ __device__ __forceinline__ void interval_hop_impl(
       __syncthreads();
     } else if (mvw[5] && fast_exchange) {
       // C UpdateMAllTwo_real: rank-two inverse update per plane.
-      for (int base = 0; base < nqp; base += qp_groups) {
+      for (int base = begin; base < end; base += qp_groups) {
         const int q = base + group;
-        const bool active = q < nqp;
+        const bool active = q < end;
         double* invq = active ? inv_w + (size_t)q * n * n : inv_w;
         interval_exchange_update(invq, tab, q, rs, n, n2, msa, partner, to, pto,
                                  from, pfrom, v1, v2, v3, v4, shv + group,
@@ -921,9 +958,9 @@ __device__ __forceinline__ void interval_hop_impl(
       }
       __syncthreads();
     } else if (mvw[5]) {
-      for (int base = 0; base < nqp; base += qp_groups) {
+      for (int base = begin; base < end; base += qp_groups) {
         const int q = base + group;
-        const bool active = q < nqp;
+        const bool active = q < end;
         double* invq = active ? inv_w + (size_t)q * n * n : inv_w;
         if (queue)
           interval_delayed_update(invq,delay_w+(active?q:0)*packet,sites,pending,tab,q,rs,n,n2,msa,

@@ -7,6 +7,8 @@ use super::{
 use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer, DeviceRng, RawExec, RawModule};
 use tenferro_tensor::Engine;
 
+mod split;
+
 #[cfg(test)]
 mod tests;
 

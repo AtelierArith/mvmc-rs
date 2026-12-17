@@ -30,6 +30,34 @@ extern "C" __global__ void interval_resident_hop(
   if (threadIdx.x == 0) total_accepts[blockIdx.x] += accepts[blockIdx.x];
 }
 
+// One packet per walker. The caller offsets tape to this hop and transports
+// both owned slices before consuming. The producer leaves chain state intact.
+extern "C" __global__ void interval_resident_split_hop(
+    int* ele, int* occ, double* inv, double* pf, int* aw, double* logip,
+    const double* slater, const double* weights, const int* gutz, const int* jast,
+    const double* params, const unsigned int* tape, int* hop_off,
+    int n, int ne, int nsite, int nqp, int qp_groups, int ngutz, int nproj,
+    int* hops_done, int* rebuild, int* accepts, int* total_accepts, int* error,
+    int* valid, double* fac, double* work, double exchange_fraction, int weighted_moves,
+    double* candidates, int begin, int end, int consume) {
+  __shared__ int failed;
+  if (threadIdx.x == 0) failed = atomicAdd(error, 0);
+  __syncthreads();
+  if (failed) {
+    if (!consume)
+      for (int q = begin + threadIdx.x; q < end; q += blockDim.x)
+        candidates[(size_t)q * gridDim.x + blockIdx.x] = 0.;
+    return;
+  }
+  interval_hop_impl<true, false, true>(
+      ele, occ, inv, pf, aw, logip, slater, weights, gutz, jast, params, tape,
+      1, hop_off, n, ne, nsite, nqp, qp_groups, ngutz, nproj, exchange_fraction,
+      hops_done, rebuild, accepts, nullptr, nullptr, valid, fac, work, error,
+      nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0.,
+      0, 0, weighted_moves, nullptr, 0, 0, 0., {candidates, begin, end, consume != 0});
+  if (consume && threadIdx.x == 0) total_accepts[blockIdx.x] += accepts[blockIdx.x];
+}
+
 // Assemble and factor only a requested walker. No host-generated compact index
 // list and no copying resident inverses/Pfaffians back for a rebuild. `ne` is
 // the first slot with the down-spin offset: Ne for normal walkers, 2Ne for FSZ

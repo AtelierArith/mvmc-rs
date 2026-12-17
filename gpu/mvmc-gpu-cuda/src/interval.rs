@@ -72,6 +72,7 @@ pub const INTERVAL_KERNELS: &[&str] = &[
     "interval_commit",
     "pfinv_f64",
     "interval_resident_hop",
+    "interval_resident_split_hop",
     "interval_resident_factor",
     "interval_resident_commit",
     "interval_paired_factor",
