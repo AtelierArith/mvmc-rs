@@ -1,0 +1,104 @@
+//! Common resident two-device sampling contract for Opt and PhysCal.
+use super::*;
+use std::ops::Range;
+use tenferro_ext::raw_exec::{DeviceExchange, ExchangeMetrics};
+use tenferro_gpu::cuda::CudaDeviceId;
+
+pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
+    let (walkers, _, _) = State::sampling_lengths(model, config)?;
+    let p = &model.data.modpara;
+    if walkers < 2 || model.nq < 2 {
+        return Err("NSplitSize=2 requires at least two QP planes and walkers >= 2".into());
+    }
+    if model.complex
+        || model.fsz
+        || model.nopt != 0
+        || model.nrbm != 0
+        || model.n2 + model.n4 != 0
+        || model.localspins.contains(&1)
+        || model.weighted_moves != 0
+        || !matches!(p.nex_update_path, 0 | 1)
+        || p.lanczos_mode != 0
+        || p.lanczos_guide_eps != 0.
+        || p.reweight != 0
+        || !model.data.twist.is_empty()
+        || model.repair.enabled
+        || model.repair.logging
+    {
+        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with path 0 or 1, without local spins, update weights, OptTrans, DH, RBM, Twist or reweighting".into());
+    }
+    walkers
+        .checked_mul(model.nq)
+        .and_then(|v| v.checked_mul(8))
+        .ok_or("NSplitSize=2 projection exchange size overflow")?;
+    Ok(walkers)
+}
+
+pub(super) fn devices(config: &OptConfig) -> Result<[CudaDeviceId; 2], String> {
+    let devices = cuda_devices().map_err(|e| e.to_string())?;
+    let devices = devices
+        .get(config.device..)
+        .and_then(|s| s.get(..2))
+        .ok_or("NSplitSize=2 requires two visible CUDA devices")?;
+    if devices[0].uuid() == devices[1].uuid()
+        || devices[0].compute_capability() != devices[1].compute_capability()
+    {
+        return Err(
+            "NSplitSize=2 requires distinct CUDA devices of the same compute capability".into(),
+        );
+    }
+
+    Ok([devices[0].id(), devices[1].id()])
+}
+
+pub(super) fn sample(
+    exec: &RawExec<'_, '_>,
+    live: &mut ResidentInterval,
+    endpoint: DeviceExchange,
+    owned: Range<usize>,
+    packet: &DeviceBuffer,
+    lengths: [usize; 2],
+    supplied: Option<&[u32]>,
+) -> tenferro_tensor::Result<ExchangeMetrics> {
+    let g = live.sampler.geom;
+    let other = if owned.start == 0 {
+        owned.end..g.nqp
+    } else {
+        0..owned.start
+    };
+    let bytes = |q: Range<usize>| q.start * g.walkers * 8..q.end * g.walkers * 8;
+    let mut link = endpoint.bind(exec, bytes(owned.clone()), bytes(other))?;
+    let mut words = supplied;
+    for hops in lengths {
+        if hops == 0 {
+            live.enqueue_random(exec, 0)?;
+            continue;
+        }
+        let mut done = 0;
+        while done < hops {
+            let chunk = (hops - done).min(live.split_tape_capacity());
+            let input = words.map(|all| {
+                let (head, tail) = all.split_at(5 * g.walkers * chunk);
+                words = Some(tail);
+                head
+            });
+            live.fill_split_tape(exec, chunk, input)?;
+            for offset in 0..chunk {
+                live.enqueue_split_hop(
+                    exec,
+                    offset,
+                    owned.clone(),
+                    packet,
+                    false,
+                    done + offset == 0,
+                )?;
+                link.exchange(packet)?;
+                live.enqueue_split_hop(exec, offset, owned.clone(), packet, true, false)?;
+            }
+            done += chunk;
+        }
+    }
+    let metrics = link.metrics();
+    link.finish()?;
+    Ok(metrics)
+}

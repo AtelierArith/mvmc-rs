@@ -250,7 +250,7 @@ impl Model {
         config: &OptConfig,
         physcal: bool,
         opt_para: Option<&Path>,
-        indexed: bool,
+        allow_split: bool,
     ) -> Result<Self, String> {
         let (mut data, path) = input.into_parts();
         if physcal {
@@ -289,12 +289,12 @@ impl Model {
         // NExUpdatePath=3 (KondoGC local spin flips) needs general orbitals.
         let paths = if fsz { 0..=3 } else { 0..=2 };
         if !(paths.contains(&m.nex_update_path) || (4..=6).contains(&m.nex_update_path))
-            || !(m.nsplit_size == 1 || (indexed && physcal && m.nsplit_size == 2))
+            || !(m.nsplit_size == 1 || (allow_split && m.nsplit_size == 2))
             || (!fsz && m.two_sz != 0)
         {
             return Err(
                 "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-5, 6 with normal orbitals), NSplitSize=1 \
-                 (2 for supported --c-bins), and general orbitals for 2Sz != 0"
+                 (2 for supported direct Opt and --c-bins), and general orbitals for 2Sz != 0"
                     .into(),
             );
         }

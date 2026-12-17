@@ -3,9 +3,10 @@
 //! and random streams. Only the owning rank's inverse is current between
 //! rebuilds. Measurement must therefore use a separate full-plane shard.
 use super::*;
+use crate::opt::partition::sample;
 use mvmc_core::parallel::partition_range;
 use std::{ops::Range, sync::mpsc::sync_channel};
-use tenferro_ext::raw_exec::{DeviceExchange, ExchangeMetrics};
+use tenferro_ext::raw_exec::DeviceExchange;
 
 mod measure;
 #[cfg(all(test, feature = "two-gpu-tests"))]
@@ -14,34 +15,10 @@ mod tape_tests;
 mod tests;
 
 fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
-    let (walkers, _, _) = State::sampling_lengths(model, config)?;
-    let p = &model.data.modpara;
-    if config.nsteps != 1 || walkers < 2 || model.nq < 2 {
-        return Err(
-            "NSplitSize=2 requires at least two QP planes and --walkers=NVMCSample >= 2".into(),
-        );
+    if config.nsteps != 1 {
+        return Err("NSplitSize=2 requires --walkers=NVMCSample".into());
     }
-    if model.complex
-        || model.fsz
-        || model.nopt != 0
-        || model.nrbm != 0
-        || model.n2 + model.n4 != 0
-        || model.localspins.contains(&1)
-        || model.weighted_moves != 0
-        || !matches!(p.nex_update_path, 0 | 1)
-        || p.lanczos_mode != 0
-        || p.reweight != 0
-        || !model.data.twist.is_empty()
-        || model.repair.enabled
-        || model.repair.logging
-    {
-        return Err("NSplitSize=2 supports ordinary real normal-orbital --c-bins with path 0 or 1, without local spins, update weights, OptTrans, DH, RBM, Twist or reweighting".into());
-    }
-    walkers
-        .checked_mul(model.nq)
-        .and_then(|v| v.checked_mul(8))
-        .ok_or("NSplitSize=2 projection exchange size overflow")?;
-    Ok(walkers)
+    partition::validate(model, config)
 }
 
 pub(super) fn run(
@@ -55,25 +32,14 @@ pub(super) fn run(
     if bins == 0 {
         return Ok(0);
     }
-    let devices = cuda_devices().map_err(|e| e.to_string())?;
-    let devices = devices
-        .get(config.device..)
-        .and_then(|s| s.get(..2))
-        .ok_or("NSplitSize=2 requires two visible CUDA devices")?;
-    if devices[0].uuid() == devices[1].uuid()
-        || devices[0].compute_capability() != devices[1].compute_capability()
-    {
-        return Err(
-            "NSplitSize=2 requires distinct CUDA devices of the same compute capability".into(),
-        );
-    }
+    let [root_device, peer_device] = partition::devices(&config)?;
     // The channels carry a fresh stream link and one compact measurement
     // per bin. Disconnecting either channel also unblocks a failed peer.
     let (send_link, receive_link) = sync_channel(0);
     let (send_result, receive_result) = sync_channel(0);
     let peer_config = config.clone();
     let peer_model = model.clone();
-    let peer_device = devices[1].id();
+
     std::thread::scope(|scope| {
         let peer = scope.spawn(move || -> Result<(), String> {
             let mut engine = CudaEngine::open(peer_device).map_err(|e| e.to_string())?;
@@ -88,7 +54,7 @@ pub(super) fn run(
             Ok(())
         });
         let root = (move || -> Result<(), String> {
-            let mut engine = CudaEngine::open(devices[0].id()).map_err(|e| e.to_string())?;
+            let mut engine = CudaEngine::open(root_device).map_err(|e| e.to_string())?;
             let mut worker = Worker::new(&mut engine, model, &config, 0, walkers)?;
             for bin in 0..bins {
                 let [local, remote] = DeviceExchange::pair();
@@ -189,56 +155,4 @@ impl Worker {
         }
         Ok(values)
     }
-}
-
-fn sample(
-    exec: &RawExec<'_, '_>,
-    live: &mut ResidentInterval,
-    endpoint: DeviceExchange,
-    owned: Range<usize>,
-    packet: &DeviceBuffer,
-    lengths: [usize; 2],
-    supplied: Option<&[u32]>,
-) -> tenferro_tensor::Result<ExchangeMetrics> {
-    let g = live.sampler.geom;
-    let other = if owned.start == 0 {
-        owned.end..g.nqp
-    } else {
-        0..owned.start
-    };
-    let bytes = |q: Range<usize>| q.start * g.walkers * 8..q.end * g.walkers * 8;
-    let mut link = endpoint.bind(exec, bytes(owned.clone()), bytes(other))?;
-    let mut words = supplied;
-    for hops in lengths {
-        if hops == 0 {
-            live.enqueue_random(exec, 0)?;
-            continue;
-        }
-        let mut done = 0;
-        while done < hops {
-            let chunk = (hops - done).min(live.split_tape_capacity());
-            let input = words.map(|all| {
-                let (head, tail) = all.split_at(5 * g.walkers * chunk);
-                words = Some(tail);
-                head
-            });
-            live.fill_split_tape(exec, chunk, input)?;
-            for offset in 0..chunk {
-                live.enqueue_split_hop(
-                    exec,
-                    offset,
-                    owned.clone(),
-                    packet,
-                    false,
-                    done + offset == 0,
-                )?;
-                link.exchange(packet)?;
-                live.enqueue_split_hop(exec, offset, owned.clone(), packet, true, false)?;
-            }
-            done += chunk;
-        }
-    }
-    let metrics = link.metrics();
-    link.finish()?;
-    Ok(metrics)
 }

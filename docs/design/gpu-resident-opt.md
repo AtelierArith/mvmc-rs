@@ -17,6 +17,45 @@ is `NVMCInterval * Nsite` proposals per walker; default warmup is
 overrides count proposals, not sweeps. `sampling.txt` records resolved lengths,
 seed, device, solver and cuRAND XORWOW. Output directories must be new.
 
+### Two-device direct Opt (#1244)
+
+With `NSplitSize=2` in modpara, run
+`CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-opt namelist.def optimized --seed 79`.
+The two visible devices starting at `--device` must be distinct and have the
+same compute capability. The CLI records both ordinals in `sampling.txt`.
+The ordinary API and the restart API share the driver.
+
+This mode supports fixed-particle real normal orbitals, direct SR
+(`NSRCG=0`), one sample per walker, at least two walkers and two projection
+planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
+apply, including paths 0 and 1. Each sampler keeps a full replica and uses
+immediate updates. The extra observation state increases device memory use.
+
+After synchronized proposals, each device refactors all planes for its own
+C SplitLoop range of walkers. The peer sends contiguous raw log derivative
+and energy columns to the root in walker order. The root captures energy
+before the update, forms global means and uses tenferro 0.14
+`dot_general_read_into` for Gram and HO with the same unavailable-backend
+fallback as the single-device driver. A single global direct solve preserves
+between-range covariance. The root records the post-gauge parameters and
+broadcasts them to refresh the peer's projection and Slater tables. Both
+devices rebuild their sampler at the step boundary. The peer reports any
+final refresh failure before the runner returns.
+
+`MVMC_GPU_SPLIT_METRICS=1` prints explicit raw traffic for each step. On
+two RTX 3060 cards with 33 walkers, four planes, 17 parameters and four
+proposals after warmup, each worker used six uploads, six downloads,
+12 event waits and five stream synchronizations per step. The root uploaded
+4,568 bytes and downloaded 2,256 bytes. The peer transferred the reverse.
+The first step with 128 extra warmup proposals used 134 transfers in each
+direction and the same five synchronizations. Setup and result transfers
+are outside these counts. The host coordinates submissions and stages DMA
+without reading proposals or solving SR.
+
+Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
+`cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_opt)' --test-threads 1`.
+They exercise a 1+2 plane split and 16+17 walker split.
+
 ### Multiple samples per walker ([#741](https://github.com/AtelierArith/mvmc-rs/issues/741))
 
 For canonical Opt, `--samples-per-walker N` takes a positive integer and

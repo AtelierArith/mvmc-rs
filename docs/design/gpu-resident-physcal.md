@@ -316,7 +316,7 @@ Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
 planes and one window per bin with at least two walkers. Use path 0 or 1 with
 no local spins, weighted moves, OptTrans, DH, RBM, Twist, reweighting or
-sampler repair. Other resident fixed-particle modes still use one device.
+sampler repair. For direct Opt see [two-device optimization](gpu-resident-opt.md#two-device-direct-opt-1244).
 
 Each device initializes the full chain with the same XORWOW seed and fills
 the same proposal tape. On each hop each device computes its own contiguous

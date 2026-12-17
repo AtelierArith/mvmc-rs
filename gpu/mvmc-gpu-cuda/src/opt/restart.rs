@@ -20,7 +20,7 @@ pub fn run_gpu_para_opt_with_restart(
     input: mvmc_core::ExpertInput,
     config: OptConfig,
 ) -> Result<OptResult, String> {
-    let mut model = Model::prepare_input(input, &config, false, None)?;
+    let mut model = Model::prepare_for_execution(input, &config, false, None, true)?;
     let p = &model.data.modpara;
     if !(1..=p.nsr_opt_itr_step).contains(&p.nsr_opt_itr_smp) {
         return Err("expected 1 <= NSROptItrSmp <= NSROptItrStep".into());

@@ -1,8 +1,9 @@
-//! Single-owner, device-resident variational optimization (Julia GPU contract).
+//! Device-resident variational optimization (Julia GPU contract).
 //!
-//! Setup uploads one model, then configuration initialization, sampling, local
+//! On a single GPU, setup uploads one model, then configuration initialization, sampling, local
 //! energy/derivatives, direct or CG SR, and parameter refresh execute on one stream.
-//! Only initialization status and final parameters/energy history are downloaded.
+//! The two-device direct solver exchanges proposal planes, observation columns
+//! and post-gauge parameters through pinned memory.
 
 #[cfg(test)]
 mod antiperiodic_tests;
@@ -23,7 +24,9 @@ mod fsz_tests;
 mod localspin_tests;
 mod memory;
 mod model;
+mod partition;
 mod restart;
+mod split;
 pub use restart::{run_gpu_para_opt_with_restart, OptRestart};
 #[cfg(test)]
 mod multi_tests;
@@ -94,6 +97,7 @@ pub(crate) const SOURCE: &str = concat!(
 );
 pub(crate) const KERNELS: &[&str] = &[
     "opt_fill",
+    "opt_merge_error",
     "opt_initial",
     "opt_initial_commit",
     "opt_slater",
@@ -276,11 +280,14 @@ pub fn run_gpu_para_opt(
     input: mvmc_core::ExpertInput,
     config: OptConfig,
 ) -> Result<OptResult, String> {
-    let model = Model::prepare_input(input, &config, false, None)?;
+    let model = Model::prepare_for_execution(input, &config, false, None, true)?;
     run_model(model, config)
 }
 
 fn run_model(model: Model, config: OptConfig) -> Result<OptResult, String> {
+    if model.data.modpara.nsplit_size == 2 {
+        return split::run(model, config);
+    }
     with_runtime(config.device, |engine| {
         let mut state = State::prepare(engine, model, &config)?;
         state.initialize(engine)?;
@@ -2062,6 +2069,35 @@ impl State {
         .map_err(|e| e.to_string())
     }
 
+    fn tensor_products<B: Engine + ?Sized>(
+        &mut self,
+        backend: &mut B,
+    ) -> tenferro_tensor::Result<()> {
+        if self.tenferro_products {
+            if let Err(error) = self.direct_tensor_products(backend) {
+                if !tensor_product_unavailable(&error) {
+                    return Err(error);
+                }
+                self.tenferro_products = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_direct(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        step: usize,
+    ) -> tenferro_tensor::Result<()> {
+        if !self.tenferro_products {
+            self.direct_raw_products(exec)?;
+        }
+        self.solve_direct(exec, module, step)?;
+        self.apply_update(exec, module)?;
+        self.record_restart(exec, module, step)
+    }
+
     fn run_with_tensor_products<B: Engine + ?Sized>(
         &mut self,
         backend: &mut B,
@@ -2081,24 +2117,12 @@ impl State {
                         self.direct_means(exec, &module)
                     })?;
                 }
-                if self.tenferro_products {
-                    if let Err(error) = self.direct_tensor_products(backend) {
-                        if !tensor_product_unavailable(&error) {
-                            return Err(error);
-                        }
-                        self.tenferro_products = false;
-                    }
-                }
+                self.tensor_products(backend)?;
                 // SAFETY: same resident owners and terminal sync as above.
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.update", |exec| {
                         let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-                        if !self.tenferro_products {
-                            self.direct_raw_products(exec)?;
-                        }
-                        self.solve_direct(exec, &module, step)?;
-                        self.apply_update(exec, &module)?;
-                        self.record_restart(exec, &module, step)
+                        self.finish_direct(exec, &module, step)
                     })?;
                 }
             }

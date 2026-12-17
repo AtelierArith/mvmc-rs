@@ -1,0 +1,178 @@
+//! C VMCMainCal evaluates a contiguous range of saved samples with all QPs.
+//! Gather raw O and E in sample order so the root can use its usual tenferro
+//! contractions and one global normalization, including for uneven ranges.
+use super::*;
+use mvmc_core::parallel::partition_range;
+use tenferro_ext::raw_exec::{at, at8};
+
+pub(super) struct Shard {
+    state: State,
+    rank: usize,
+    walkers: usize,
+    first: usize,
+    packet: DeviceBuffer,
+}
+
+impl Shard {
+    pub(super) fn prepare(
+        engine: &mut CudaEngine,
+        mut model: Model,
+        config: &OptConfig,
+        rank: usize,
+        walkers: usize,
+    ) -> Result<Self, String> {
+        if rank >= 2 || walkers < 2 || model.complex || model.data.modpara.reweight != 0 {
+            return Err("split Opt requires two nonempty unweighted real sample ranges".into());
+        }
+        let range = partition_range(walkers, 2, rank);
+        let local = OptConfig {
+            walkers: Some(range.len()),
+            nsteps: 1,
+            samples_per_walker: 1,
+            warmup: Some(0),
+            interval: Some(0),
+            ..config.clone()
+        };
+        // Only the root live state solves SR and records restart windows.
+        // Allocate just the O columns in addition to the observation buffers,
+        // avoiding a second square Gram matrix and Cholesky workspace.
+        model.restart_steps = 0;
+        let mut state = State::prepare_with_derivatives(engine, model, &local, false)?;
+        let np = state.model.np;
+        let peer_rows = partition_range(walkers, 2, 1).len();
+        // Packet layout is [status0: i32, status1: i32, O1: f64[], E1: f64[]].
+        // The root sends only its status. Its samples stay on the device.
+        let bytes = (np + 1)
+            .checked_mul(peer_rows)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(size_of::<f64>()))
+            .ok_or("split Opt observation packet size overflow")?;
+        let (derivatives, packet) = with_raw_exec(engine, "mvmc.opt.split.measure", |exec| {
+            Ok((exec.alloc_f64(np * range.len())?, exec.alloc_bytes(bytes)?))
+        })
+        .map_err(|error| error.to_string())?;
+        state.buffers.derivatives = derivatives;
+        Ok(Self {
+            state,
+            rank,
+            walkers,
+            first: range.start,
+            packet,
+        })
+    }
+
+    pub(super) fn gather(
+        &mut self,
+        exec: &RawExec<'_, '_>,
+        live: &State,
+        endpoint: DeviceExchange,
+    ) -> tenferro_tensor::Result<ExchangeMetrics> {
+        let shard = &self.state;
+        let source = &live.resident.sampler;
+        let target = &shard.resident.sampler;
+        let np = shard.model.np;
+        let root = self.rank == 0;
+        if source.geom.walkers != self.walkers
+            || source.geom.n != target.geom.n
+            || source.geom.nsite != target.geom.nsite
+            || source.geom.nproj != target.geom.nproj
+            || live.buffers.parameters.byte_len() != shard.buffers.parameters.byte_len()
+            || (root
+                && (live.buffers.derivatives.byte_len() != 8 * np * self.walkers
+                    || live.buffers.local_energy.byte_len() != 8 * self.walkers))
+        {
+            return Err(gpu_error("split Opt observation geometry mismatch"));
+        }
+
+        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let b = &shard.buffers;
+        let status = exec.ptr(&shard.resident.error)?;
+        let error = exec.ptr(&live.resident.error)?;
+        // SAFETY: both states belong to this device. The shard range lies
+        // within the replicated walker-major i32 labels. The model and its
+        // projection table have the same layout on both states.
+        unsafe {
+            exec.copy_device(status, error, size_of::<i32>())?;
+            exec.copy_device(
+                exec.ptr(&target.ele)?,
+                at(exec.ptr(&source.ele)?, self.first * target.geom.n),
+                target.ele.byte_len(),
+            )?;
+            exec.copy_device(
+                exec.ptr(&b.parameters)?,
+                exec.ptr(&live.buffers.parameters)?,
+                b.parameters.byte_len(),
+            )?;
+            if target.geom.nproj != 0 {
+                exec.copy_device(
+                    exec.ptr(&target.params)?,
+                    exec.ptr(&source.params)?,
+                    target.params.byte_len(),
+                )?;
+            }
+        }
+        // A live rank updated only its own QP range. Recompute every plane
+        // from the current Slater coefficients before deriving occupations,
+        // overlaps, cofactors, log derivatives and local energies.
+        shard.slater(exec, &module)?;
+        shard.rebuild_all(exec, &module)?;
+        shard.observe(exec, &module)?;
+
+        let packet = exec.ptr(&self.packet)?;
+        let peer_rows = partition_range(self.walkers, 2, 1).len();
+        let peer_o = at8(packet, 1);
+        let peer_e = at8(packet, 1 + np * peer_rows);
+        let left = 0..size_of::<i32>();
+        let right = left.end..self.packet.byte_len();
+        let mut link = if root {
+            endpoint.bind(exec, left, right)?
+        } else {
+            endpoint.bind(exec, right, left)?
+        };
+        // SAFETY: each shard holds one real O column and one E per walker.
+        // Rank 0 fills the prefix directly. The packet holds the exact
+        // rank 1 suffix after two status words, including any odd walker.
+        unsafe {
+            exec.copy_device(at(packet, self.rank), status, size_of::<i32>())?;
+            let (o, e) = if root {
+                (
+                    exec.ptr(&live.buffers.derivatives)?,
+                    exec.ptr(&live.buffers.local_energy)?,
+                )
+            } else {
+                (peer_o, peer_e)
+            };
+            exec.copy_device(o, exec.ptr(&b.derivatives)?, b.derivatives.byte_len())?;
+            exec.copy_device(e, exec.ptr(&b.local_energy)?, b.local_energy.byte_len())?;
+        }
+        link.exchange(&self.packet)?;
+        // SAFETY: the exchange orders packet reads on this stream. The root
+        // arrays span both ranges. Restart energy and E² use the same full
+        // local_energy table as the global SR right-hand side.
+        unsafe {
+            if root {
+                exec.copy_device(
+                    at8(exec.ptr(&live.buffers.derivatives)?, np * shard.samples),
+                    peer_o,
+                    8 * np * peer_rows,
+                )?;
+                exec.copy_device(
+                    at8(exec.ptr(&live.buffers.local_energy)?, shard.samples),
+                    peer_e,
+                    8 * peer_rows,
+                )?;
+            }
+            exec.copy_device(error, status, size_of::<i32>())?;
+            exec.launch(
+                module.function("opt_merge_error")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[Arg::P(error), Arg::P(at(packet, 1 - self.rank))],
+            )?;
+        }
+        let metrics = link.metrics();
+        link.finish()?;
+        Ok(metrics)
+    }
+}
