@@ -188,3 +188,60 @@ fn resident_cholesky_public_api_comparison() {
     );
     raw_solves(&mut engine, &[1.0, 0.0, 0.0, -1.0], &[1.0, 1.0], [2, 0]);
 }
+
+#[test]
+#[ignore = "requires CUDA, cuBLAS and cuSOLVER"]
+fn tenferro_owns_vendor_handles_across_raw_scopes() {
+    use tenferro_ext::raw_exec::{with_kernel_exec, Op};
+    fn product(engine: &mut CudaEngine) {
+        with_raw_exec(engine, "resource.product", |exec| {
+            let a = exec.alloc_f64(2)?;
+            let dot = exec.alloc_f64(1)?;
+            let mut result = [0.0_f64];
+            // SAFETY: the device column and scalar span the full product,
+            // and the download completes before the host array is read.
+            unsafe {
+                let x = exec.ptr(&a)?;
+                let y = exec.ptr(&dot)?;
+                exec.upload(x, &[2.0_f64, 3.0])?;
+                exec.dgemm(Op::T, Op::N, 1, 1, 2, 1., x, 2, x, 2, 0., y, 1)?;
+                exec.download(&mut result, y)?;
+            }
+            assert!((result[0] - 13.).abs() < 1e-14);
+            Ok(())
+        })
+        .unwrap();
+    }
+    fn solve(engine: &mut CudaEngine) {
+        let result = raw_solves(engine, &[4., 1., 1., 3.], &[6., 7.], [0, 0]);
+        assert!((result[0] - 1.).abs() < 1e-14 && (result[1] - 2.).abs() < 1e-14);
+    }
+    let device = cuda_devices().unwrap()[0].id();
+    let mut a = CudaEngine::open(device).unwrap();
+    let mut b = CudaEngine::open(device).unwrap();
+    with_kernel_exec(&mut a, "resource.kernel_only", |_| Ok(())).unwrap();
+    assert_eq!(a.vendor_resource_inits(), 0);
+    product(&mut a);
+    assert_eq!(a.vendor_resource_inits(), 1);
+    solve(&mut a);
+    assert_eq!(a.vendor_resource_inits(), 2);
+    assert_eq!(b.vendor_resource_stats().entries, 0);
+    product(&mut b);
+    assert_eq!(b.vendor_resource_inits(), 1);
+
+    // Moving an engine to another host thread must reuse both resources.
+    std::thread::spawn(move || {
+        product(&mut a);
+        solve(&mut a);
+        assert_eq!(a.vendor_resource_inits(), 2);
+        a.clear_vendor_resources();
+        assert_eq!(a.vendor_resource_stats().entries, 0);
+        solve(&mut a);
+        product(&mut a);
+        assert_eq!(a.vendor_resource_inits(), 4);
+    })
+    .join()
+    .unwrap();
+    product(&mut b);
+    assert_eq!(b.vendor_resource_inits(), 1);
+}

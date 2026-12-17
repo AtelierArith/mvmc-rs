@@ -60,6 +60,12 @@ scope and `device.rs`) are not vendored; see the origin commit above.
   scope's stream and tenferro retains the module until its launches retire.
   The interval tests check separate caches for different runtime owners
   and contraction modes.
+* Since #1217, tenferro `Session::resource` stores the cuBLAS and
+  cuSOLVER handles separately per engine. Both bind to the current stream.
+  Kernel-only scopes skip cuBLAS, and cuSOLVER is created on the first
+  Cholesky request. Each handle retains its CUDA runtime and uses
+  `with_current_context` for destruction, even after a worker-thread change.
+  Finish asynchronous submissions before calling `clear_vendor_resources`.
 * The CUDA Pfaffian kernels still supply paired skew pivots, per-plane
   validity and the inverse sign used by the sampler. The public 0.14
   tensor API lacks a matching batched CUDA operation
