@@ -64,9 +64,17 @@ pub fn run_gpu_phys_cal_bins(
         let mut report =
             VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, state.model.complex, state.model.fsz);
         for bin in 0..bins as usize {
-            let values = measure
+            let (values, drift) = measure
                 .run_bin(engine, &mut state, bin == 0)
                 .map_err(|error| format!("PhysCal bin {bin}: {error}"))?;
+            if let Some(drift) = drift {
+                drift
+                    .write_indexed(output, bin as i64)
+                    .map_err(|e| e.to_string())?;
+            }
+            measure
+                .validate_means(&state, &values)
+                .map_err(|e| format!("PhysCal bin {bin}: {e}"))?;
             measure.write_bin(&values, &state, &mut report, bin, output)?;
         }
         Ok(bins as usize)
@@ -79,10 +87,10 @@ impl Measurement {
         engine: &mut B,
         state: &mut State,
         first: bool,
-    ) -> Result<Vec<f64>, String> {
+    ) -> Result<(Vec<f64>, Option<DriftReport>), String> {
         debug_assert!(self.output == Output::IndexedBin);
-        let mut output = vec![0.; self.output_len];
-        with_raw_exec(engine, "mvmc.physcal.bin", |exec| {
+        let mut output = vec![0.; self.means.byte_len() / size_of::<f64>()];
+        let drift = with_raw_exec(engine, "mvmc.physcal.bin", |exec| {
             let base = exec.ptr(&self.means)?;
             // SAFETY: reset the packed accumulators, including any drift tail.
             unsafe {
@@ -90,27 +98,17 @@ impl Measurement {
             }
             if first {
                 state.resident.enqueue_random(exec, state.warmup)?;
+            } else if state.resident.repair.logging {
+                Self::reset_drift(exec, state)?;
             }
             for window in 0..state.steps {
                 state.resident.enqueue_random(exec, state.interval)?;
                 self.observe(exec, state, window)?;
             }
-            let mut error = [0i32];
-            // SAFETY: status is one i32, and output covers only the packed
-            // bin, excluding the optional diagnostics tail.
-            unsafe {
-                exec.download(&mut error, exec.ptr(&state.resident.error)?)?;
-                if let Some(failure) = ResidentFailure::from_status(error[0]) {
-                    return Err(gpu_error(format!("GPU PhysCal failed: {failure}")));
-                }
-                exec.download(&mut output, base)?;
-            }
-            Ok(())
+            self.download_measurement(exec, state, &mut output)
         })
         .map_err(|e| e.to_string())?;
-        self.validate_means(state, &output)
-            .map_err(|e| e.to_string())?;
-        Ok(output)
+        Ok((output, drift))
     }
 
     fn write_bin(
@@ -256,7 +254,8 @@ fn indexed_fsz_bins_measure_occupations_on_device() {
         let mut report = VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, false, true);
         for bin in 0..3 {
             let before = raw_exec_counters();
-            let values = measure.run_bin(engine, &mut state, bin == 0)?;
+            let (values, drift) = measure.run_bin(engine, &mut state, bin == 0)?;
+            assert!(drift.is_none());
             measure.decode_bin(&values, &state, &mut report)?;
             let traffic = raw_exec_counters() - before;
             assert_eq!((traffic.upload_calls, traffic.download_calls), (0, 2));
@@ -274,4 +273,98 @@ fn indexed_fsz_bins_measure_occupations_on_device() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; indexed drift counter reset and unchanged chain"]
+fn indexed_drift_preserves_sampler_and_transfer_counts() {
+    use crate::opt::{complex_tests::download, scope_tests::edited_from, tests::close};
+    use tenferro_ext::raw_exec::raw_exec_counters;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let repair = edited_from(
+        &root.join("lanczos2_809/real/namelist.def"),
+        "indexed-drift",
+        &[
+            ("modpara.def", "NLanczosStep    2", "NLanczosStep    1"),
+            ("modpara.def", "NExUpdatePath  0", "NExUpdatePath  1"),
+        ],
+    );
+    for (list, params, is_repair) in [
+        (repair.clone(), "zqp_opt.dat", true),
+        (
+            root.join("backflow_805/inputs/namelist.def"),
+            "init.dat",
+            false,
+        ),
+    ] {
+        with_runtime(0, |engine| {
+            let config = OptConfig {
+                walkers: Some(8),
+                nsteps: 2,
+                warmup: Some(8),
+                interval: Some(4),
+                seed: Some(79),
+                ..Default::default()
+            };
+            let mut run = |logging: bool| {
+                let mut model =
+                    Model::prepare_physcal(&list, &config, Some(&list.with_file_name(params)))?;
+                assert_eq!(model.repair.enabled, is_repair);
+                model.repair.logging = logging;
+                let ops = Operators::prepare(&model)?;
+                let mut state = State::prepare_with_derivatives(engine, model, &config, false)?;
+                state.resident.delayed_updates = false;
+                state.initialize(engine)?;
+                let measure = Measurement::prepare_output(engine, ops, &state, Output::IndexedBin)?;
+                let mut values = Vec::new();
+                for bin in 0..2 {
+                    if is_repair && logging && bin == 1 {
+                        let sentinel = [1u64 << 50; 8];
+                        with_raw_exec(engine, "test.indexed.drift.inject", |exec| {
+                            let history = state.resident.history.as_ref().unwrap();
+                            // SAFETY: only the eight u64 bin counters are overwritten.
+                            unsafe { exec.upload(exec.ptr(history)?, &sentinel) }
+                        })
+                        .map_err(|e| e.to_string())?;
+                    }
+                    let before = raw_exec_counters();
+                    let (rows, drift) = measure.run_bin(engine, &mut state, bin == 0)?;
+                    let traffic = raw_exec_counters() - before;
+                    assert_eq!((traffic.upload_calls, traffic.download_calls), (0, 2));
+                    assert_eq!(
+                        traffic.download_bytes,
+                        4 + 8 * measure.output_len as u64 + if logging { 64 } else { 0 }
+                    );
+                    match (logging, is_repair, drift) {
+                        (false, _, None) => {}
+                        (true, true, Some(DriftReport::Sampler(counts))) => {
+                            assert!(counts.iter().all(|&x| x < 1u64 << 50))
+                        }
+                        (true, false, Some(DriftReport::Backflow(row))) => {
+                            assert_eq!(row.samples, 16)
+                        }
+                        _ => panic!("unexpected drift summary {drift:?}"),
+                    }
+                    values.extend(rows);
+                }
+                let cfg = state.resident.snapshot(engine)?.ele;
+                let next = with_raw_exec(engine, "test.indexed.drift.next", |exec| {
+                    let mut tape = exec.alloc_bytes(16 * 4)?;
+                    state.resident.rng.fill_u32(exec, &mut tape, 16)?;
+                    download::<u32>(exec, &tape, 16)
+                })
+                .map_err(|e| e.to_string())?;
+                Ok::<_, String>((cfg, next, values))
+            };
+            let (cfg, next, values) = run(false)?;
+            let (logged, words, rows) = run(true)?;
+            assert_eq!(cfg, logged);
+            assert_eq!(next, words);
+            // Same FP64 observation and reduction order as the window logging test.
+            close("indexed logging", &rows, &values, 1e-13, 1e-13);
+            Ok(())
+        })
+        .unwrap();
+    }
+    std::fs::remove_dir_all(repair.parent().unwrap()).unwrap();
 }

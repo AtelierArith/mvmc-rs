@@ -746,53 +746,18 @@ impl Measurement {
         on_alpha_failure: impl FnOnce(PhysCalResult),
     ) -> Result<PhysCalResult, String> {
         let mut output = vec![0.0f64; self.means.byte_len() / size_of::<f64>()];
-        let mut summary = None;
-        let mut counters = None;
+        let mut drift = None;
         let guided = state.resident.guide_scale > 0.;
         let checked_rows =
             (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
         let measured = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
-            let mut error = [0i32];
             let lanes = state.model.lanes();
-
-            // SAFETY: allocations have these exact lengths, execution has
-            // completed before the public API returns host observations. A
-            // failed run exposes only the status word.
-            unsafe {
-                exec.download(&mut error, exec.ptr(&state.resident.error)?)?;
-            }
-            if let Some(failure) = ResidentFailure::from_status(error[0]) {
-                return Err(gpu_error(format!("GPU PhysCal failed: {failure}")));
-            }
-            let base = exec.ptr(&self.means)?;
-            if state.resident.repair.logging {
-                // Sampler history and BackFlow logging are mutually exclusive.
-                // Copy the eight u64 counters verbatim to the reserved tail
-                // on the same tenferro stream before the single result read.
-                assert!(self.drift.is_none());
-                assert_eq!(output.len() - self.output_len, 8);
-                let history = state.resident.history.as_ref().expect("logged sampler");
-                // SAFETY: history starts with 64 bytes of counters. Both
-                // allocations remain live through the following download.
-                unsafe {
-                    exec.copy_device(base + (8 * self.output_len) as u64, exec.ptr(history)?, 64)?;
-                }
-            }
-            // SAFETY: output spans the means allocation including any drift tail.
-            unsafe {
-                exec.download(&mut output, base)?;
-            }
-            if state.resident.repair.logging {
-                // Decode before checking floating-point data for finiteness.
-                counters = Some(std::array::from_fn(|i| {
-                    output[self.output_len + i].to_bits()
-                }));
-                output.truncate(self.output_len);
-            }
-            if self.drift.is_some() {
-                summary = Some(BackflowDrift::read(&output[self.output_len..]));
-                output.truncate(self.output_len);
-            }
+            drift = self.download_measurement(exec, state, &mut output)?;
+            let (summary, counters) = match drift {
+                Some(DriftReport::Sampler(counts)) => (None, Some(counts)),
+                Some(DriftReport::Backflow(row)) => (Some(row), None),
+                None => (None, None),
+            };
             self.validate_means(state, &output)?;
             let mean_len = self.operators.rows() * lanes;
             let (ordinary, twist) = output[..self.lanczos_offset].split_at_mut(self.twist_offset);
@@ -881,10 +846,8 @@ impl Measurement {
                 total_weight,
             ))
         });
-        if let Some(summary) = summary {
-            drift_report(DriftReport::Backflow(summary));
-        } else if let Some(counts) = counters {
-            drift_report(DriftReport::Sampler(counts));
+        if let Some(report) = drift {
+            drift_report(report);
         }
         let (mut result, weight) = measured.map_err(|e| e.to_string())?;
         match self.finish_lanczos(

@@ -1,6 +1,6 @@
 //! PhysCal CLI and window output, kept outside the timed library API.
 use mvmc_gpu_cuda::physcal::{
-    run_gpu_phys_cal_with_diagnostics, BackflowDrift, DriftReport, PhysCalConfig, PhysCalResult,
+    run_gpu_phys_cal_with_diagnostics, DriftReport, PhysCalConfig, PhysCalResult,
 };
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -26,6 +26,7 @@ green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 Normal BackFlow writes GPU drift summaries to sampler_drift_gpu.dat by default for
 first-step Lanczos. Set MVMC_SAMPLER_DRIFT_LOG=0 or 1 to override.
+With --c-bins, sampler and BackFlow summaries use zero-based bin ordinals.
 Real first-step NLanczosMode=1,2 (including spin and Kondo systems) exports HEAD_ls_{support,qqqq,out}_NNN.dat.
 NLanczosStep=2 supports path 0 hopping and path 2 pure-spin exchange (NQPFull=1).
 It writes HEAD_ls_support_NNN.dat
@@ -301,10 +302,7 @@ fn write_lanczos_failure(
     } else {
         fs::create_dir(output)?;
         if let Some(summary) = drift {
-            match summary {
-                DriftReport::Backflow(row) => write_backflow_drift(output, row)?,
-                DriftReport::Sampler(counts) => write_sampler_drift(output, counts)?,
-            }
+            summary.write_window(output)?;
         }
     }
     // Rejection counts can invalidate the bin before the support audit.
@@ -324,34 +322,6 @@ fn write_lanczos_failure(
     Ok(())
 }
 
-fn write_backflow_drift(output: &Path, drift: BackflowDrift) -> std::io::Result<()> {
-    use mvmc_core::sampling::repair::{format_drift_record, DriftRecord};
-    // All resident windows contribute to one bin. BackFlow has no component
-    // repair, so the last three Q counters stay zero, as in C.
-    let counts = format_drift_record(&DriftRecord::Backflow {
-        bin: 0,
-        rejected: [drift.rebuild_rejects, drift.nonfinite_rejects],
-    });
-    fs::write(
-        output.join("sampler_drift_gpu.dat"),
-        format!(
-            "# GPU BackFlow measurement summary\n\
-             # Q bin samples nonfinite maxAbsDrift gt1e6 gt1e3 gt1 accepts refreshAccepts components\n\
-             # B bin lanczosRejectRebuild lanczosRejectNonfinite\n\
-             Q 0 {} {} {} {} {} {} 0 0 0\n{counts}",
-            drift.samples, drift.nonfinite, mvmc_core::io::format_c_e(drift.max_abs_drift, 17),
-            drift.gt1e6, drift.gt1e3, drift.gt1,
-        ),
-    )
-}
-
-fn write_sampler_drift(output: &Path, counts: [u64; 8]) -> std::io::Result<()> {
-    let [accepts, components, reference, step, minimum, invalid, recovered, rollback] = counts;
-    fs::write(output.join("sampler_drift_gpu.dat"), format!(
-        "# refresh_accepts components reference step minimum invalid_proposals recovered rollback\n{accepts} {components} {reference} {step} {minimum} {invalid} {recovered} {rollback}\n"
-    ))
-}
-
 fn write_result(
     output: &Path,
     result: &PhysCalResult,
@@ -360,9 +330,9 @@ fn write_result(
 ) -> std::io::Result<()> {
     fs::create_dir(output)?;
     if let Some(summary) = result.backflow_drift {
-        write_backflow_drift(output, summary)?;
+        DriftReport::Backflow(summary).write_window(output)?;
     } else if let Some(counts) = result.sampler_drift {
-        write_sampler_drift(output, counts)?;
+        DriftReport::Sampler(counts).write_window(output)?;
     }
     if let Some(ls) = &result.second {
         ls.write_report(output, head)?;
@@ -458,7 +428,7 @@ fn write_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mvmc_gpu_cuda::physcal::{EnergyWindow, GreenWindow};
+    use mvmc_gpu_cuda::physcal::{BackflowDrift, EnergyWindow, GreenWindow};
 
     fn copy_real_lanczos_input(work: &Path) {
         let fixture =
@@ -771,6 +741,30 @@ mod tests {
             fs::write(&path, input.replace("NDataQtySmp    1", "NDataQtySmp    2")).unwrap();
             invoke("bins", true).unwrap();
             let bins = work.join("bins");
+            let log = bins.join("sampler_drift_gpu.dat");
+            match tag {
+                "backflow" => {
+                    let text = fs::read_to_string(log).unwrap();
+                    assert_eq!(text.lines().count(), 7);
+                    for bin in 0..2 {
+                        assert!(text.contains(&format!("\nQ {bin} 64 ")));
+                        assert!(text.contains(&format!("\nB {bin} ")));
+                    }
+                }
+                "repair" => {
+                    let text = fs::read_to_string(log).unwrap();
+                    assert_eq!(text.lines().count(), 3);
+                    assert!(text.starts_with("# bin refresh_accepts "));
+                    let first =
+                        fs::read_to_string(work.join("window/sampler_drift_gpu.dat")).unwrap();
+                    assert_eq!(
+                        text.lines().nth(1).unwrap(),
+                        format!("0 {}", first.lines().nth(1).unwrap())
+                    );
+                    assert!(text.lines().nth(2).unwrap().starts_with("1 "));
+                }
+                _ => assert!(!log.exists()),
+            }
             // Two one-window bins must continue the same resident trajectory,
             // even when repair or guide weights span the boundary.
             let pooled = mvmc_gpu_cuda::physcal::run_gpu_phys_cal_from_namelist(
@@ -866,6 +860,28 @@ mod tests {
             .map(|v| v.parse().unwrap())
             .collect();
         assert_eq!(counts.len(), 8);
+        let path = work.join("modpara.def");
+        let params = fs::read_to_string(&path)
+            .unwrap()
+            .replace("NVMCSample      256", "NVMCSample      16")
+            .replace("NDataQtySmp    1", "NDataQtySmp    2");
+        fs::write(path, params).unwrap();
+        let indexed = work.join("indexed");
+        let err = run(&[
+            work.join("namelist.def").into(),
+            work.join("zqp_opt.dat").into(),
+            indexed.clone().into(),
+            "--c-bins".into(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("support inconclusive"), "{err}");
+        let indexed_log = fs::read_to_string(indexed.join("sampler_drift_gpu.dat")).unwrap();
+        assert_eq!(indexed_log.lines().count(), 2);
+        assert_eq!(
+            indexed_log.lines().nth(1).unwrap(),
+            format!("0 {}", log.lines().nth(1).unwrap())
+        );
+        assert!(!indexed.join("zvo_ls_support_002.dat").exists());
         fs::remove_dir_all(work).unwrap();
     }
 
@@ -1150,6 +1166,26 @@ mod tests {
                 0
             );
         }
+        // Component repair is enabled for unguided mode 1, exchange path 1.
+        let path = dir.join("modpara.def");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("NLanczosMode 2", "NLanczosMode 1")
+            .replace("NExUpdatePath  0", "NExUpdatePath  1");
+        fs::write(path, text).unwrap();
+        let repaired = dir.join("repaired");
+        let error = run(&[
+            dir.join("namelist.def").into(),
+            fixture.join("zqp_opt.dat").into(),
+            repaired.clone().into(),
+            "--c-bins".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+        let log = fs::read_to_string(repaired.join("sampler_drift_gpu.dat")).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("\n0 "));
+        assert!(!repaired.join("zvo_ls_support_002.dat").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
