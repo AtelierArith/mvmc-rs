@@ -48,6 +48,16 @@ pub(crate) fn load_module<'s>(
     exec.module(source, kernels, Fmad::Disabled)
 }
 
+/// Same arithmetic policy as [load_module], with one handle per fixed
+/// kernel bundle per raw scope for repeated sampling and measurement.
+fn resident_module<'s>(
+    exec: &RawExec<'_, 's>,
+    source: &'static str,
+    kernels: &'static [&'static str],
+) -> tenferro_tensor::Result<std::rc::Rc<RawModule<'s>>> {
+    exec.static_module(source, kernels, Fmad::Disabled)
+}
+
 #[cfg(test)]
 mod fmad_tests {
     use super::load_module;

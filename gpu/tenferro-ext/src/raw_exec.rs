@@ -15,6 +15,7 @@
 //! context-bound and are intentionally retained until process exit.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use cudarc::cublas::{result as cublas, sys as cublas_sys};
 use cudarc::driver::{result as driver, sys as driver_sys};
@@ -237,11 +238,21 @@ impl Mat {
     }
 }
 
+// Keep only session handles, never compiled artifacts or cross-session
+// pointers. The CUDA runtime owns the artifact and loaded-module caches.
+struct StaticModule<'s> {
+    source: &'static str,
+    kernels: &'static [&'static str],
+    fmad: Fmad,
+    module: Rc<RawModule<'s>>,
+}
+
 /// The execution context of one raw scope (see the module docs).
 pub struct RawExec<'r, 's> {
     // Session::module mutates the scope's retirement keepalives. Restrict
     // that borrow to acquisition so callers can use multiple modules together.
     raw: RefCell<&'r mut Session<'s>>,
+    modules: RefCell<Vec<StaticModule<'s>>>,
     identity: CudaRuntimeIdentity,
     context: driver_sys::CUcontext,
     stream: u64,
@@ -346,6 +357,34 @@ impl<'r, 's> RawExec<'r, 's> {
             handle,
             runtime: self.identity.clone(),
         })
+    }
+
+    /// Share a fixed kernel bundle across iterations in this raw scope.
+    /// Each call to Session::module retains a resource until retirement,
+    /// even for runtime cache hits. Long streams need one such record per
+    /// bundle. Dynamic sources can still use [Self::module].
+    pub fn static_module(
+        &self,
+        source: &'static str,
+        kernels: &'static [&'static str],
+        fmad: Fmad,
+    ) -> tenferro_tensor::Result<Rc<RawModule<'s>>> {
+        let mut modules = self.modules.borrow_mut();
+        if let Some(entry) = modules.iter().find(|entry| {
+            entry.fmad == fmad
+                && (std::ptr::eq(entry.source, source) || entry.source == source)
+                && (std::ptr::eq(entry.kernels, kernels) || entry.kernels == kernels)
+        }) {
+            return Ok(Rc::clone(&entry.module));
+        }
+        let module = Rc::new(self.module(source, kernels, fmad)?);
+        modules.push(StaticModule {
+            source,
+            kernels,
+            fmad,
+            module: Rc::clone(&module),
+        });
+        Ok(module)
     }
 
     /// Enqueue `function` with grid/block geometry and dynamic shared memory.
@@ -713,6 +752,7 @@ where
                     .map_err(|error| backend(label, format!("cuCtxGetCurrent: {error}")))?;
                 let mut exec = RawExec {
                     raw: RefCell::new(raw),
+                    modules: RefCell::new(Vec::new()),
                     identity,
                     context,
                     stream,

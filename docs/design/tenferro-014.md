@@ -89,3 +89,21 @@ retain the convergence flag and covariance correction.
   `tenferro_linalg::provider::LinalgBackend`. Track transfers and waits as
   well as solve time. The cuRAND generator in `raw_exec/rng.rs` must preserve
   Julia GPU's interleaved XORWOW stream across steps.
+
+### Long canonical streams (#1212)
+
+In tenferro 0.14 every `Session::module` call retains a loaded module
+through stream retirement, including cache hits. Calling it per window
+or tape chunk exceeded the pending record limit for long resident runs.
+`RawExec::static_module` shares the session handle for equal source,
+kernel exports and FMAD mode. Its handles live in a single raw scope.
+Compilation, disk artifacts and runtime module ownership remain with
+tenferro. Dynamically generated sources continue to use `Session::module`
+directly through `RawExec::module`.
+
+On RTX 3060, `long_canonical_streams_share_tenferro_modules` runs
+1,100 PhysCal windows and a single Opt step with 1,100 samples from
+one walker. Both sampling regions use zero uploads, zero downloads and
+one final wait. The test compares every energy, the overall mean and
+the next 16 XORWOW words. Output and diagnostic downloads occur after
+the measured regions.

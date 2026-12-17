@@ -923,7 +923,7 @@ impl State {
     fn initialize<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
         let w = self.resident.sampler.geom.walkers;
         with_raw_exec(backend, "mvmc.opt.initial_model", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
             self.slater(exec, &module)?;
             unsafe {
                 exec.launch(
@@ -942,8 +942,8 @@ impl State {
         .map_err(|e| e.to_string())?;
         for _ in 0..100 {
             let remaining = with_raw_exec(backend, "mvmc.opt.initialize", |exec| {
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
-                let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
                 let m = &self.model;
                 let words = w * (2 * m.ne + 2 * m.ns + 16);
                 self.resident
@@ -1049,7 +1049,7 @@ impl State {
             if remaining == 0 {
                 if self.model.repair.enabled {
                     with_raw_exec(backend, "mvmc.repair.initialize", |exec| {
-                        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
                         self.rebuild_all(exec, &module)
                     })
                     .map_err(|e| e.to_string())?;
@@ -1375,7 +1375,7 @@ impl State {
             let g = sampler.geom;
             // The committed refresh leaves the same detached factor buffers.
             if !refresh {
-                let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
                 if self.model.complex {
                     self.resident
                         .enqueue_complex_factor(exec, &interval, &reweight.rebuild_all)?;
@@ -2006,7 +2006,7 @@ impl State {
                 &[Arg::P(exec.ptr(&s.rebuild)?), i(1), i(w)],
             )?;
         }
-        let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
         self.resident.enqueue_rebuild(exec, &interval)
     }
 
@@ -2035,7 +2035,7 @@ impl State {
         // One raw scope for the complete warmup/optimization series. No intermediate
         // host reads, transfers, or per-step stream synchronization.
         with_raw_exec(backend, "mvmc.opt.run", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
             self.resident.enqueue_random(exec, self.warmup)?;
             for step in 0..self.steps {
                 self.sample_step(exec, &module)?;
@@ -2056,7 +2056,7 @@ impl State {
                 // The terminal sync below also executes after a submission error.
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.observe", |exec| {
-                        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
                         if step == 0 {
                             self.resident.enqueue_random(exec, self.warmup)?;
                         }
@@ -2075,7 +2075,7 @@ impl State {
                 // SAFETY: same resident owners and terminal sync as above.
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.update", |exec| {
-                        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
                         if !self.tenferro_products {
                             self.direct_raw_products(exec)?;
                         }

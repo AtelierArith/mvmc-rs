@@ -832,3 +832,30 @@ fn resident_l128_sampling_transfer_benchmark() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn static_modules_preserve_source_exports_and_fmad_within_a_scope() {
+    use std::rc::Rc;
+    const BOTH: &str = r#"
+        extern "C" __global__ void first() {}
+        extern "C" __global__ void second() {}
+    "#;
+    const FIRST: &str = r#"extern "C" __global__ void first() {}"#;
+    let mut engine = backend();
+    with_raw_exec(&mut engine, "modules.static", |exec| {
+        let a = exec.static_module(BOTH, &["first"], Fmad::Disabled)?;
+        let again = exec.static_module(BOTH, &["first"], Fmad::Disabled)?;
+        assert!(Rc::ptr_eq(&a, &again));
+        let b = exec.static_module(BOTH, &["second"], Fmad::Disabled)?;
+        b.function("second")?;
+        assert!(a.function("second").is_err());
+        let c = exec.static_module(FIRST, &["first"], Fmad::Disabled)?;
+        let d = exec.static_module(BOTH, &["first"], Fmad::Enabled)?;
+        for other in [b, c, d] {
+            assert!(!Rc::ptr_eq(&a, &other));
+        }
+        Ok(())
+    })
+    .unwrap();
+}
