@@ -86,6 +86,34 @@ bytes. The peer transferred the reverse. The broadcast accounted for
 228 bytes from the root (28 doubles and one status word) and four bytes
 from the peer. Setup and final result downloads are outside these counts.
 
+#### Doublon-holon factors on two devices (#1252)
+
+Both samplers use the single-device DH2 and DH4 neighbor tables and
+log-ratio calculation. An exchange leaves the charge at each site
+unchanged. Each observation state recomputes the projection counts from
+its saved labels. The root applies the DH gauge before broadcasting the
+parameters. No DH counters cross devices during sampling.
+
+To reproduce the run above with both factors, start with the files from
+`tests/fixtures/dh/hubbard_dh_L16` under the CUDA crate. Copy
+`opttrans.def` from `hubbard_opttrans_L16`, append `OptTrans opttrans.def`
+to `namelist.def`, and make the same two modpara changes. With the same
+command, step 20 on two RTX 3060 cards used 16 uploads and 16 downloads
+and five stream synchronizations per GPU. Sampling exchanged 38,016
+bytes each way per GPU. Including observation gathering and parameter
+broadcast, the root uploaded 58,840 bytes and downloaded 38,432 bytes.
+The peer transferred the reverse.
+
+For indexed PhysCal set `NVMCCalMode 1`, `NVMCSample 99` and
+`NDataQtySmp 2` in that input and run the following command.
+
+```sh
+MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-physcal namelist.def out/zqp_opt.dat bins --walkers 33 --c-bins -b
+```
+
+The second bin took 48 uploads (152,064 bytes), 50 downloads (152,236
+bytes) and four stream synchronizations per device.
+
 #### Multiple windows on two devices (#1246)
 
 Use `--walkers W --samples-per-walker K` to collect W × K samples per

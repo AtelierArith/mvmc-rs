@@ -9,6 +9,8 @@ use mvmc_core::parallel::partition_range;
 use std::{ops::Range, sync::mpsc::sync_channel};
 use tenferro_ext::raw_exec::DeviceExchange;
 
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod dh;
 mod measure;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod tape_tests;

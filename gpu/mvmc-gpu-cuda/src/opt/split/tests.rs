@@ -1,4 +1,4 @@
-//! Two-device public direct Opt and C restart window parity (#1244, #1246, #1250).
+//! Two-device public direct Opt and C restart window parity (#1244, #1246, #1250, #1252).
 use super::*;
 use crate::opt::{complex_tests::download, dh_tests::Cpu, scope_tests::edited_from, tests::close};
 use mvmc_core::{ExpertInput, OptDataPoint};
@@ -88,6 +88,46 @@ pub(super) fn opttrans_input(tag: &str, update: usize, ranks: usize) -> PathBuf 
     path
 }
 
+pub(super) fn dh_input(tag: &str, update: usize, ranks: usize, dh2: bool, dh4: bool) -> PathBuf {
+    assert!(dh2 || dh4);
+    let path = if dh2 && dh4 {
+        opttrans_input(tag, update, ranks)
+    } else {
+        input(tag, update, ranks)
+    };
+    // Activate the sole Gutzwiller coefficient. C's DH gauges require
+    // every Gutzwiller flag and all flags of the corresponding DH block.
+    let gutz = path.with_file_name("gutzwilleridx.def");
+    let body = fs::read_to_string(&gutz).unwrap();
+    let (records, flag) = body.trim_end().rsplit_once('\n').unwrap();
+    assert_eq!(flag.split_whitespace().collect::<Vec<_>>(), ["0", "0"]);
+    fs::write(gutz, format!("{records}\n0 1\n")).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut names = fs::read_to_string(&path).unwrap().trim_end().to_owned();
+    for (active, size) in [(dh2, 2), (dh4, 4)] {
+        if !active {
+            continue;
+        }
+        let table = format!("dh{size}.def");
+        let initial = format!("indh{size}.def");
+        fs::copy(
+            fixtures.join("guide_809/projected").join(&table),
+            path.with_file_name(&table),
+        )
+        .unwrap();
+        fs::copy(
+            fixtures
+                .join("physcal_181/hubbard_chain_dh_overlays/inputs")
+                .join(&initial),
+            path.with_file_name(&initial),
+        )
+        .unwrap();
+        names.push_str(&format!("\nDH{size} {table}\nInDH{size} {initial}"));
+    }
+    fs::write(&path, names + "\n").unwrap();
+    path
+}
+
 #[test]
 fn two_gpu_opt_rejects_cg_and_invalid_sample_counts_before_device_selection() {
     let path = input("split-opt-preflight", 0, 2);
@@ -158,6 +198,18 @@ fn cpu_step(
         let e = cpu.evaluate(walker);
         if let Some((_, derivatives)) = &device {
             let row = &derivatives[sample * model.np..(sample + 1) * model.np];
+            // Projection derivatives are integer occupancies, including
+            // the DH bins selected by the C-order neighbor tables.
+            close(
+                "projection derivatives",
+                &row[..model.nproj],
+                &e.derivatives[..model.nproj],
+                1e-14,
+                0.,
+            );
+        }
+        if let Some((_, derivatives)) = device.as_ref().filter(|_| model.nopt != 0) {
+            let row = &derivatives[sample * model.np..(sample + 1) * model.np];
             // Two-electron, freshly factored planes. CPU opt_trans_diff
             // uses a complex division by the same signed overlap.
             close(
@@ -206,7 +258,9 @@ fn cpu_step(
         mvmc_core::sr::stochastic_opt_real(&mut cpu.data, &mut cpu.state),
         0
     );
-    mvmc_core::sync::sync_modified_parameter_local(&mut cpu.data, model.shift);
+    // Opt enables correlation shifts. The independent DH2/DH4 flag checks
+    // still apply when there is no Jastrow and model.shift is false.
+    mvmc_core::sync::sync_modified_parameter_local(&mut cpu.data, true);
     OptDataPoint {
         energy: Complex64::new(gram[n], 0.),
         energy_squared: Complex64::new(gram[n * width + n], 0.),
@@ -278,6 +332,25 @@ pub(super) fn observe_window(
     )
 }
 
+fn check_dh_gauge(model: &Model, parameters: &[f64]) {
+    let mut start = model.ng + model.nj;
+    for (sites, width) in [(model.n2, 6), (model.n4, 10)] {
+        if sites == 0 {
+            continue;
+        }
+        assert_eq!(sites, 1);
+        let bins = &parameters[start..start + width];
+        // C centers the holon and doublon groups separately. Each group
+        // has at most five terms and is at unit scale on this fixture.
+        for offset in 0..2 {
+            let sum = bins[offset..].iter().step_by(2).sum::<f64>();
+            assert!(sum.abs() < 1e-13, "DH gauge sum {sum} in {bins:?}");
+        }
+        start += width;
+    }
+    assert_eq!(start, model.nproj);
+}
+
 fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     let model = Model::prepare(path, cfg).unwrap();
     assert_eq!((model.ne, model.nq), (1, 3 * model.nopt.max(1)));
@@ -306,7 +379,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                     WALKERS * 2,
                 )?);
             }
-            let device = if state.model.nopt > 0 {
+            let device = if state.model.nopt + state.model.n2 + state.model.n4 > 0 {
                 Some((
                     download::<f64>(exec, &scratch.resident.sampler.weights, state.model.nq)?,
                     download::<f64>(exec, &state.buffers.derivatives, samples * state.model.np)?,
@@ -338,6 +411,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
             5e-11,
             5e-11,
         );
+        check_dh_gauge(&state.model, &parameters);
         points.push(point);
     }
     let result = state.result(&mut engine).unwrap();
@@ -403,7 +477,7 @@ fn same(actual: &OptResult, expected: &OptResult) {
 #[ignore = "requires two matching CUDA devices for direct Opt and restart parity"]
 fn two_gpu_opt_and_restart_repeat_twenty_steps() {
     for (update, windows) in [(0, 1), (1, 1), (0, 3), (1, 3)] {
-        check_runs(update, windows, false);
+        check_runs(update, windows, Projection::Base);
     }
 }
 
@@ -411,24 +485,63 @@ fn two_gpu_opt_and_restart_repeat_twenty_steps() {
 #[ignore = "requires two matching CUDA devices for signed OptTrans and restart parity"]
 fn two_gpu_opttrans_and_restart_repeat_twenty_steps() {
     for update in [0, 1] {
-        check_runs(update, 3, true);
+        check_runs(update, 3, Projection::OptTrans);
     }
 }
 
-fn check_runs(update: usize, windows: usize, opttrans: bool) {
+#[test]
+#[ignore = "requires two matching CUDA devices for DH direct SR and restart parity"]
+fn two_gpu_dh_and_restart_repeat_twenty_steps() {
+    for update in [0, 1] {
+        for projection in [Projection::Dh2, Projection::Dh4, Projection::DhBothOptTrans] {
+            check_runs(update, 3, projection);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Projection {
+    Base,
+    OptTrans,
+    Dh2,
+    Dh4,
+    DhBothOptTrans,
+}
+
+fn check_runs(update: usize, windows: usize, projection: Projection) {
     let cfg = OptConfig {
         samples_per_walker: windows,
         ..config()
     };
-    let fixture = if opttrans { opttrans_input } else { input };
-    let one = fixture(&format!("opt-one-{update}-{windows}-{opttrans}"), update, 1);
-    let two = fixture(&format!("opt-two-{update}-{windows}-{opttrans}"), update, 2);
+    let dh2 = matches!(projection, Projection::Dh2 | Projection::DhBothOptTrans);
+    let dh4 = matches!(projection, Projection::Dh4 | Projection::DhBothOptTrans);
+    let opttrans = matches!(
+        projection,
+        Projection::OptTrans | Projection::DhBothOptTrans
+    );
+    let fixture = |ranks| {
+        let tag = format!("opt-{ranks}-{update}-{windows}-{projection:?}");
+        if dh2 || dh4 {
+            dh_input(&tag, update, ranks, dh2, dh4)
+        } else if opttrans {
+            opttrans_input(&tag, update, ranks)
+        } else {
+            input(&tag, update, ranks)
+        }
+    };
+    let one = fixture(1);
+    let two = fixture(2);
     let (reference, cpu, final_squared) = single(&one, &cfg);
+    let model = Model::prepare(&one, &cfg).unwrap();
+    assert_eq!((model.shift_dh2, model.shift_dh4), (dh2, dh4));
+    assert_eq!(
+        model.nproj,
+        1 + 6 * usize::from(dh2) + 10 * usize::from(dh4)
+    );
     if opttrans {
-        let model = Model::prepare(&one, &cfg).unwrap();
         assert_eq!(
             (model.np, model.nopt, model.fix.len(), model.nq),
-            (20, 3, 3, 9)
+            (model.nproj + 19, 3, 3, 9)
         );
         let tail = model.np - model.nopt;
         assert_eq!(&model.flags[tail..], &[1, 1, 1]);
@@ -451,6 +564,19 @@ fn check_runs(update: usize, windows: usize, opttrans: bool) {
     let ordinary = run_gpu_para_opt_from_namelist(&two, cfg.clone()).unwrap();
     assert!(ordinary.restart.is_none());
     same(&ordinary, &reference);
+    check_dh_gauge(&model, &ordinary.parameters);
+    let mut start = 1;
+    for width in [6 * model.n2, 10 * model.n4].into_iter().filter(|&n| n > 0) {
+        let range = start..start + width;
+        assert!(
+            ordinary.parameters[range.clone()]
+                .iter()
+                .zip(&model.parameters[range])
+                .any(|(after, before)| (after - before).abs() > 1e-8),
+            "DH block at {start} did not move during SR"
+        );
+        start += width;
+    }
     let restart = || {
         run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(&two).unwrap(), cfg.clone())
             .unwrap()

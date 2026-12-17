@@ -39,6 +39,7 @@ extern "C" __global__ void interval_resident_split_hop(
     int n, int ne, int nsite, int nqp, int qp_groups, int ngutz, int nproj,
     int* hops_done, int* rebuild, int* accepts, int* total_accepts, int* error,
     int* valid, double* fac, double* work, double exchange_fraction, int weighted_moves,
+    const int* dh, int n2dh, int n4dh,
     double* candidates, int begin, int end, int consume) {
   __shared__ int failed;
   if (threadIdx.x == 0) failed = atomicAdd(error, 0);
@@ -53,7 +54,7 @@ extern "C" __global__ void interval_resident_split_hop(
       ele, occ, inv, pf, aw, logip, slater, weights, gutz, jast, params, tape,
       1, hop_off, n, ne, nsite, nqp, qp_groups, ngutz, nproj, exchange_fraction,
       hops_done, rebuild, accepts, nullptr, nullptr, valid, fac, work, error,
-      nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0.,
+      nullptr, dh, n2dh, n4dh, nullptr, nullptr, nullptr, 0, 0, 0, 0.,
       0, 0, weighted_moves, nullptr, 0, 0, 0., {candidates, begin, end, consume != 0});
   if (consume && threadIdx.x == 0) total_accepts[blockIdx.x] += accepts[blockIdx.x];
 }
