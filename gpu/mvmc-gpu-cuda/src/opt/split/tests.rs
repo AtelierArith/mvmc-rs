@@ -1,4 +1,4 @@
-//! Two-device public direct Opt and C restart window parity (#1244).
+//! Two-device public direct Opt and C restart window parity (#1244, #1246).
 use super::*;
 use crate::opt::{complex_tests::download, dh_tests::Cpu, scope_tests::edited_from, tests::close};
 use mvmc_core::{ExpertInput, OptDataPoint};
@@ -70,15 +70,22 @@ pub(super) fn input(tag: &str, update: usize, ranks: usize) -> PathBuf {
 }
 
 #[test]
-fn two_gpu_opt_rejects_cg_and_multiple_windows_before_device_selection() {
+fn two_gpu_opt_rejects_cg_and_invalid_sample_counts_before_device_selection() {
     let path = input("split-opt-preflight", 0, 2);
     let mut cfg = OptConfig {
         device: usize::MAX,
-        samples_per_walker: 2,
         ..config()
     };
+    for windows in [0, i32::MAX as usize / WALKERS + 1, usize::MAX] {
+        cfg.samples_per_walker = windows;
+        let expected = cfg.sample_count(WALKERS).unwrap_err();
+        let error = run_gpu_para_opt_from_namelist(&path, cfg.clone()).unwrap_err();
+        assert!(error.contains(&expected), "{error}");
+    }
+    // The sample count itself fits i32, but its 17 derivative columns do not.
+    cfg.samples_per_walker = i32::MAX as usize / WALKERS;
     let error = run_gpu_para_opt_from_namelist(&path, cfg.clone()).unwrap_err();
-    assert!(error.contains("NSplitSize=2 Opt"), "{error}");
+    assert!(error.contains("samples × SR dimension"), "{error}");
     cfg.samples_per_walker = 1;
     let file = path.with_file_name("modpara.def");
     let text = fs::read_to_string(&file).unwrap();
@@ -100,20 +107,21 @@ fn cpu_step(model: &Model, parameters: &[f64], labels: &[i32]) -> OptDataPoint {
     let mut cpu = Cpu::new(model, parameters);
     let n = model.np + 1;
     let width = n + 1;
-    let mut columns = Vec::with_capacity(width * WALKERS);
+    let samples = labels.len() / 2;
+    let mut columns = Vec::with_capacity(width * samples);
     for walker in labels.as_chunks::<2>().0 {
         let e = cpu.evaluate(walker);
         columns.push(1.);
         columns.extend(e.derivatives);
         columns.push(e.energy);
     }
-    assert_eq!(columns.len(), width * WALKERS);
+    assert_eq!(columns.len(), width * samples);
     let mut gram = vec![0.; width * width];
     mvmc_core::sr::tenferro::TenferroSr::new()
-        .gram_real(&columns, width, WALKERS, &mut gram)
+        .gram_real(&columns, width, samples, &mut gram)
         .unwrap();
     for value in &mut gram {
-        *value /= WALKERS as f64;
+        *value /= samples as f64;
     }
     let sr = &mut cpu.state.sr_opt;
     for (dst, src) in sr.sr_opt_oo_real[..n * n]
@@ -135,16 +143,79 @@ fn cpu_step(model: &Model, parameters: &[f64], labels: &[i32]) -> OptDataPoint {
     }
 }
 
-// The split measurement refactors its own complete planes. Match that
-// boundary on one device while retaining a single, unsplit sample matrix.
-fn single(path: &Path) -> (OptResult, Vec<f64>, f64) {
-    let cfg = config();
-    let model = Model::prepare(path, &cfg).unwrap();
+pub(super) fn detached(engine: &mut CudaEngine, live: &State) -> State {
+    let cfg = OptConfig {
+        walkers: Some(live.resident.sampler.geom.walkers),
+        nsteps: 1,
+        interval: Some(0),
+        warmup: Some(0),
+        ..Default::default()
+    };
+    let mut model = live.model.clone();
+    model.restart_steps = 0;
+    State::prepare(engine, model, &cfg).unwrap()
+}
+
+// Rebuild all planes from a copy of the full unsplit configuration.
+// The sampling inverse, rebuild window and random stream must survive
+// unchanged into the next measurement interval.
+pub(super) fn observe_window(
+    exec: &RawExec<'_, '_>,
+    live: &State,
+    detached: &State,
+    start: usize,
+) -> tenferro_tensor::Result<()> {
+    let source = &live.resident.sampler;
+    let target = &detached.resident.sampler;
+    assert_eq!(source.geom.walkers, detached.samples);
+    assert!(start
+        .checked_add(detached.samples)
+        .is_some_and(|end| end <= live.samples));
+    let copy = |dst: &DeviceBuffer, src: &DeviceBuffer, offset: usize| {
+        assert!(offset
+            .checked_add(src.byte_len())
+            .is_some_and(|end| end <= dst.byte_len()));
+        // SAFETY: live and detached have separate allocations on this
+        // engine and the complete source fits at the checked byte offset.
+        unsafe {
+            exec.copy_device(
+                exec.ptr(dst)? + offset as u64,
+                exec.ptr(src)?,
+                src.byte_len(),
+            )
+        }
+    };
+    copy(&detached.resident.error, &live.resident.error, 0)?;
+    copy(&target.ele, &source.ele, 0)?;
+    copy(&target.params, &source.params, 0)?;
+    copy(&detached.buffers.parameters, &live.buffers.parameters, 0)?;
+    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+    detached.slater(exec, &module)?;
+    detached.rebuild_all(exec, &module)?;
+    detached.observe(exec, &module)?;
+    copy(&live.resident.error, &detached.resident.error, 0)?;
+    copy(
+        &live.buffers.derivatives,
+        &detached.buffers.derivatives,
+        start * live.model.np * size_of::<f64>(),
+    )?;
+    copy(
+        &live.buffers.local_energy,
+        &detached.buffers.local_energy,
+        start * size_of::<f64>(),
+    )
+}
+
+fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
+    let model = Model::prepare(path, cfg).unwrap();
     assert_eq!((model.ne, model.nq), (1, 3));
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let mut state = State::prepare(&mut engine, model, &cfg).unwrap();
+    let mut state = State::prepare(&mut engine, model, cfg).unwrap();
     state.resident.delayed_updates = false;
     state.initialize(&mut engine).unwrap();
+    let scratch = detached(&mut engine, &state);
+    let samples = WALKERS * cfg.samples_per_walker;
+    assert_eq!(state.samples, samples);
     let mut parameters = state.model.parameters.clone();
     let mut points = Vec::new();
     for step in 0..STEPS {
@@ -153,12 +224,19 @@ fn single(path: &Path) -> (OptResult, Vec<f64>, f64) {
             if step == 0 {
                 state.resident.enqueue_random(exec, state.warmup)?;
             }
-            state.resident.enqueue_random(exec, state.interval)?;
-            state.rebuild_all(exec, &module)?;
-            state.observe(exec, &module)?;
+            let mut labels = Vec::with_capacity(2 * samples);
+            for start in (0..samples).step_by(WALKERS) {
+                state.resident.enqueue_random(exec, state.interval)?;
+                observe_window(exec, &state, &scratch, start)?;
+                labels.extend(download::<i32>(
+                    exec,
+                    &state.resident.sampler.ele,
+                    WALKERS * 2,
+                )?);
+            }
             state.capture_energy(exec, &module, step)?;
             state.direct_means(exec, &module)?;
-            download::<i32>(exec, &state.resident.sampler.ele, WALKERS * 2)
+            Ok(labels)
         })
         .unwrap();
         let point = cpu_step(&state.model, &parameters, &labels);
@@ -210,7 +288,7 @@ fn same(actual: &OptResult, expected: &OptResult) {
     assert_eq!(actual.seed, expected.seed);
     assert_eq!(
         (actual.walkers, actual.samples_per_step),
-        (WALKERS, WALKERS)
+        (WALKERS, expected.samples_per_step)
     );
     assert!(
         actual.cg_iterations.is_empty()
@@ -244,15 +322,20 @@ fn same(actual: &OptResult, expected: &OptResult) {
 #[test]
 #[ignore = "requires two matching CUDA devices for direct Opt and restart parity"]
 fn two_gpu_opt_and_restart_repeat_twenty_steps() {
-    for update in [0, 1] {
-        let one = input(&format!("opt-one-{update}"), update, 1);
-        let two = input(&format!("opt-two-{update}"), update, 2);
-        let (reference, cpu, final_squared) = single(&one);
-        let ordinary = run_gpu_para_opt_from_namelist(&two, config()).unwrap();
+    for (update, windows) in [(0, 1), (1, 1), (0, 3), (1, 3)] {
+        let cfg = OptConfig {
+            samples_per_walker: windows,
+            ..config()
+        };
+        let one = input(&format!("opt-one-{update}-{windows}"), update, 1);
+        let two = input(&format!("opt-two-{update}-{windows}"), update, 2);
+        let (reference, cpu, final_squared) = single(&one, &cfg);
+        assert_eq!(reference.samples_per_step, WALKERS * windows);
+        let ordinary = run_gpu_para_opt_from_namelist(&two, cfg.clone()).unwrap();
         assert!(ordinary.restart.is_none());
         same(&ordinary, &reference);
         let restart = || {
-            run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(&two).unwrap(), config())
+            run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(&two).unwrap(), cfg.clone())
                 .unwrap()
         };
         let first = restart();

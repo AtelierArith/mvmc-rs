@@ -37,10 +37,10 @@ impl Links {
 pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> {
     let walkers = partition::validate(&model, &config)?;
     let p = &model.data.modpara;
-    if p.vmc_calc_mode != 0 || p.nsrcg != 0 || config.samples_per_walker != 1 || config.nsteps == 0
-    {
-        return Err("NSplitSize=2 Opt requires NVMCCalMode=0, NSRCG=0, positive steps and one sample per walker".into());
+    if p.vmc_calc_mode != 0 || p.nsrcg != 0 || config.nsteps == 0 {
+        return Err("NSplitSize=2 Opt requires NVMCCalMode=0, NSRCG=0, and positive steps".into());
     }
+    State::checked_geometry(&model, &config)?;
     let [root_id, peer_id] = partition::devices(&config)?;
     let mut replica = model.clone();
     replica.restart_steps = 0;
@@ -99,6 +99,7 @@ struct Worker {
     packet: DeviceBuffer,
     broadcast: broadcast::Broadcast,
     rank: usize,
+    windows: usize,
 }
 
 impl Worker {
@@ -109,7 +110,12 @@ impl Worker {
         rank: usize,
         walkers: usize,
     ) -> Result<Self, String> {
-        let mut live = State::prepare_with_derivatives(engine, model, config, rank == 0)?;
+        // Only the root retains the full step's derivative and energy columns.
+        let mut local = config.clone();
+        if rank != 0 {
+            local.samples_per_walker = 1;
+        }
+        let mut live = State::prepare_with_derivatives(engine, model, &local, rank == 0)?;
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
         let packet = with_raw_exec(engine, "mvmc.opt.split.packet", |exec| {
@@ -124,6 +130,7 @@ impl Worker {
             packet,
             broadcast,
             rank,
+            windows: config.samples_per_walker,
         })
     }
 
@@ -133,28 +140,41 @@ impl Worker {
         sampling: DeviceExchange,
         observations: DeviceExchange,
         step: usize,
-        supplied: Option<&[u32]>,
+        mut supplied: Option<&[u32]>,
     ) -> TensorResult<(ExchangeMetrics, ExchangeMetrics)> {
         with_raw_exec(engine, "mvmc.opt.split.observe", |exec| {
             let live = &mut self.live;
-            let lengths = [if step == 0 { live.warmup } else { 0 }, live.interval];
             let owned = partition_range(live.model.nq, 2, self.rank);
-            let proposals = partition::sample(
-                exec,
-                &mut live.resident,
-                sampling,
-                owned,
-                &self.packet,
-                lengths,
-                supplied,
-            )?;
-            let columns = self.shard.gather(exec, live, observations)?;
+            let mut proposals = partition::bind(exec, &live.resident, sampling, owned.clone())?;
+            let mut columns = self.shard.bind(exec, observations)?;
+            let walkers = live.resident.sampler.geom.walkers;
+            for window in 0..self.windows {
+                let warmup = if step == 0 && window == 0 {
+                    live.warmup
+                } else {
+                    0
+                };
+                partition::advance(
+                    exec,
+                    &mut live.resident,
+                    &mut proposals,
+                    owned.clone(),
+                    &self.packet,
+                    [warmup, live.interval],
+                    &mut supplied,
+                )?;
+                self.shard
+                    .gather(exec, live, &mut columns, window * walkers)?;
+            }
+            let traffic = (proposals.metrics(), columns.metrics());
+            proposals.finish()?;
+            columns.finish()?;
             if self.rank == 0 {
                 let module = crate::resident_module(exec, SOURCE, KERNELS)?;
                 live.capture_energy(exec, &module, step)?;
                 live.direct_means(exec, &module)?;
             }
-            Ok((proposals, columns))
+            Ok(traffic)
         })
     }
 

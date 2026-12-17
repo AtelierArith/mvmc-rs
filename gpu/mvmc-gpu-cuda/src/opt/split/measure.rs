@@ -3,7 +3,7 @@
 //! contractions and one global normalization, including for uneven ranges.
 use super::*;
 use mvmc_core::parallel::partition_range;
-use tenferro_ext::raw_exec::{at, at8};
+use tenferro_ext::raw_exec::{at, at8, ExchangeLink};
 
 pub(super) struct Shard {
     state: State,
@@ -61,25 +61,47 @@ impl Shard {
         })
     }
 
+    /// Reuse the same pinned slots and events for all windows in this SR step.
+    pub(super) fn bind<'a, 'r, 's>(
+        &self,
+        exec: &'a RawExec<'r, 's>,
+        endpoint: DeviceExchange,
+    ) -> TensorResult<ExchangeLink<'a, 'r, 's>> {
+        let left = 0..size_of::<i32>();
+        let right = left.end..self.packet.byte_len();
+        if self.rank == 0 {
+            endpoint.bind(exec, left, right)
+        } else {
+            endpoint.bind(exec, right, left)
+        }
+    }
+
     pub(super) fn gather(
         &mut self,
         exec: &RawExec<'_, '_>,
         live: &State,
-        endpoint: DeviceExchange,
-    ) -> tenferro_tensor::Result<ExchangeMetrics> {
+        link: &mut ExchangeLink<'_, '_, '_>,
+        start: usize,
+    ) -> TensorResult<()> {
         let shard = &self.state;
         let source = &live.resident.sampler;
         let target = &shard.resident.sampler;
         let np = shard.model.np;
         let root = self.rank == 0;
-        if source.geom.walkers != self.walkers
+        // Only the root holds all windows. The peer reuses one local packet.
+        let end = start
+            .checked_add(self.walkers)
+            .ok_or_else(|| gpu_error("split Opt sample offset overflow"))?;
+        if !start.is_multiple_of(self.walkers)
+            || source.geom.walkers != self.walkers
             || source.geom.n != target.geom.n
             || source.geom.nsite != target.geom.nsite
             || source.geom.nproj != target.geom.nproj
             || live.buffers.parameters.byte_len() != shard.buffers.parameters.byte_len()
             || (root
-                && (live.buffers.derivatives.byte_len() != 8 * np * self.walkers
-                    || live.buffers.local_energy.byte_len() != 8 * self.walkers))
+                && (end > live.samples
+                    || live.buffers.derivatives.byte_len() != 8 * np * live.samples
+                    || live.buffers.local_energy.byte_len() != 8 * live.samples))
         {
             return Err(gpu_error("split Opt observation geometry mismatch"));
         }
@@ -122,22 +144,15 @@ impl Shard {
         let peer_rows = partition_range(self.walkers, 2, 1).len();
         let peer_o = at8(packet, 1);
         let peer_e = at8(packet, 1 + np * peer_rows);
-        let left = 0..size_of::<i32>();
-        let right = left.end..self.packet.byte_len();
-        let mut link = if root {
-            endpoint.bind(exec, left, right)?
-        } else {
-            endpoint.bind(exec, right, left)?
-        };
         // SAFETY: each shard holds one real O column and one E per walker.
-        // Rank 0 fills the prefix directly. The packet holds the exact
+        // Rank 0 fills this window's prefix directly. The packet holds the exact
         // rank 1 suffix after two status words, including any odd walker.
         unsafe {
             exec.copy_device(at(packet, self.rank), status, size_of::<i32>())?;
             let (o, e) = if root {
                 (
-                    exec.ptr(&live.buffers.derivatives)?,
-                    exec.ptr(&live.buffers.local_energy)?,
+                    at8(exec.ptr(&live.buffers.derivatives)?, np * start),
+                    at8(exec.ptr(&live.buffers.local_energy)?, start),
                 )
             } else {
                 (peer_o, peer_e)
@@ -151,13 +166,14 @@ impl Shard {
         // local_energy table as the global SR right-hand side.
         unsafe {
             if root {
+                let suffix = start + shard.samples;
                 exec.copy_device(
-                    at8(exec.ptr(&live.buffers.derivatives)?, np * shard.samples),
+                    at8(exec.ptr(&live.buffers.derivatives)?, np * suffix),
                     peer_o,
                     8 * np * peer_rows,
                 )?;
                 exec.copy_device(
-                    at8(exec.ptr(&live.buffers.local_energy)?, shard.samples),
+                    at8(exec.ptr(&live.buffers.local_energy)?, suffix),
                     peer_e,
                     8 * peer_rows,
                 )?;
@@ -171,8 +187,6 @@ impl Shard {
                 &[Arg::P(error), Arg::P(at(packet, 1 - self.rank))],
             )?;
         }
-        let metrics = link.metrics();
-        link.finish()?;
-        Ok(metrics)
+        Ok(())
     }
 }

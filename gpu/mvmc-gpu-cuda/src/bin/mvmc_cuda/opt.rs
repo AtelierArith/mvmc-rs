@@ -12,7 +12,8 @@ Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
 Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
 NSplitSize=2 uses --device and the next visible device for real normal direct Opt
-with path 0 or 1, one sample per walker, at least two walkers and two planes.
+with path 0 or 1, at least two walkers and two planes. Each interval adds one
+sample per walker to the shared SR step.
 After one warmup, each SR step measures all walkers after each of N intervals.
 Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;

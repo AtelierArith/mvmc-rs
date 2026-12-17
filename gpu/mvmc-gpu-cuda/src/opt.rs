@@ -541,16 +541,14 @@ impl State {
         Ok((w, interval, warmup))
     }
 
-    fn prepare_with_derivatives<B: Engine + ?Sized>(
-        backend: &mut B,
-        model: Model,
+    fn checked_geometry(
+        model: &Model,
         config: &OptConfig,
-        derivatives: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<(IntervalGeometry, usize, usize, usize), String> {
         if config.nsteps == 0 {
             return Err("resident GPU walkers and step count must be positive".into());
         }
-        let (w, interval, warmup) = Self::sampling_lengths(&model, config)?;
+        let (w, interval, warmup) = Self::sampling_lengths(model, config)?;
         // opt_rbm_theta assigns one thread per mapped field. Its linear
         // index is size_t, but CUDA limits the x grid to INT_MAX blocks.
         if w.checked_mul(model.nneuron)
@@ -616,6 +614,20 @@ impl State {
                 "GPU sampler shared memory ({shared} bytes) exceeds 49152 bytes"
             ));
         }
+        Ok((geom, samples, interval, warmup))
+    }
+
+    fn prepare_with_derivatives<B: Engine + ?Sized>(
+        backend: &mut B,
+        model: Model,
+        config: &OptConfig,
+        derivatives: bool,
+    ) -> Result<Self, String> {
+        let (geom, samples, interval, warmup) = Self::checked_geometry(&model, config)?;
+        let w = geom.walkers;
+        let n = geom.n;
+        let lanes = model.lanes();
+        let sr = model.sr_dimension();
         memory::preflight(
             backend,
             geom,
