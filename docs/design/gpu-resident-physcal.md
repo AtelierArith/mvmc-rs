@@ -314,7 +314,7 @@ Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
-planes and one window per bin with at least two walkers. Use path 0 or 1 with
+planes and at least two walkers dividing `NVMCSample`. Use path 0 or 1 with
 no local spins, weighted moves, OptTrans, DH, RBM, Twist, reweighting or
 sampler repair. For direct Opt see [two-device optimization](gpu-resident-opt.md#two-device-direct-opt-1244).
 
@@ -348,6 +348,46 @@ following explicit raw calls include both sampling and measurement per GPU.
 
 The extra two downloads return status and packed measurements (260 bytes).
 Initial device setup is outside these counts.
+
+### Multiple windows per indexed bin (#1248)
+
+Use `--walkers W` with `--c-bins` or `--c-bins -b`. Each bin contains
+`NVMCSample / W` windows. Both ranks warm up once before the first window
+of the first bin. After each interval the measurement state refactors every
+plane for the rank's local walkers. The live samplers retain their incremental
+inverses except at the normal recovery and periodic rebuild points. Spin
+projection and SpinJastrow additionally refresh both live samplers at each
+window, as in the single-device runner.
+
+The same device buffers accumulate energy, its second moment, spin moments
+and Green functions across all windows. A failure in any window remains
+visible at the terminal status check. Each device returns a single packed
+result per successful bin. The writer weights the accumulated sums by
+the two walker counts and divides by the number of windows. For odd W
+the second rank owns one additional walker in every window.
+
+To reproduce the memory comparison, copy
+`benchmark/cpu_scaling_l128/inputs/phys` to a scratch directory and set
+`NSplitSize 2`, `NVMCSample 129` and `NDataQtySmp 2` in modpara.def. Run
+from that directory with the CUDA libraries configured.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+for w in 129 43; do
+  mvmc-cuda resident-physcal namelist.def zqp_opt.dat "out$w" \
+    --seed 79 --walkers "$w" --c-bins
+done
+```
+
+On Linux with two RTX 3060 cards the largest observed process memory
+was the same on each device. Polling `nvidia-smi` with 100 ms sleeps may
+miss short peaks. Transfer counts are per device for the second bin,
+after warmup. The two layouts have different walker trajectories.
+
+| Walkers × windows | MiB per GPU | Upload calls / bytes | Download calls / bytes | Event waits | Stream synchronizations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 129 × 1 | 928 | 128 / 528,384 | 130 / 536,620 | 256 | 4 |
+| 43 × 3 | 406 | 384 / 528,384 | 386 / 536,620 | 768 | 4 |
 
 Run the supplied-tape, bin and partition checks together with
 `--features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_)' --test-threads 1`.

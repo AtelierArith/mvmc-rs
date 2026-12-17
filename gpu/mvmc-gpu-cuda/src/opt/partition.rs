@@ -1,7 +1,7 @@
 //! Common resident two-device sampling contract for Opt and PhysCal.
 use super::*;
 use std::ops::Range;
-use tenferro_ext::raw_exec::{DeviceExchange, ExchangeLink, ExchangeMetrics};
+use tenferro_ext::raw_exec::{DeviceExchange, ExchangeLink};
 use tenferro_gpu::cuda::CudaDeviceId;
 
 pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
@@ -51,6 +51,7 @@ pub(super) fn devices(config: &OptConfig) -> Result<[CudaDeviceId; 2], String> {
     Ok([devices[0].id(), devices[1].id()])
 }
 
+#[cfg(all(test, feature = "two-gpu-tests"))]
 pub(super) fn sample(
     exec: &RawExec<'_, '_>,
     live: &mut ResidentInterval,
@@ -59,7 +60,7 @@ pub(super) fn sample(
     packet: &DeviceBuffer,
     lengths: [usize; 2],
     mut supplied: Option<&[u32]>,
-) -> tenferro_tensor::Result<ExchangeMetrics> {
+) -> tenferro_tensor::Result<tenferro_ext::raw_exec::ExchangeMetrics> {
     let mut link = bind(exec, live, endpoint, owned.clone())?;
     advance(exec, live, &mut link, owned, packet, lengths, &mut supplied)?;
     let metrics = link.metrics();

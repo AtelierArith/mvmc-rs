@@ -13,7 +13,7 @@ For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed
 (out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
 Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
 NSplitSize=2 uses two visible GPUs for ordinary real normal --c-bins with path 0 or 1,
-at least two projection planes and --walkers equal to NVMCSample (at least two).
+at least two projection planes and at least two walkers dividing NVMCSample.
 --walkers defaults to NVMCSample and must divide it. Without --c-bins each
 resident window measures one configuration per walker.
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
