@@ -724,6 +724,28 @@ fn resident_opt_fsz_opttrans_matches_cpu_c_order() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[test]
+fn fsz_rejects_impossible_local_spin_flip_before_cuda_setup() {
+    let path = super::scope_tests::edited_from(
+        &input("hubbard_fsz_L16"),
+        "fsz-no-local-spin",
+        &[("modpara.def", "NExUpdatePath  1", "NExUpdatePath  2")],
+    );
+    let config = stage_config(1);
+    let err = Model::prepare(&path, &config).err().unwrap();
+    assert!(err.contains("LocalSpinFlip"), "{err}");
+    let list = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{list}\nInUpdateWeight weights.def\n")).unwrap();
+    let weights = path.with_file_name("weights.def");
+    let header = "=\nNUpdateWeight 1\n=\n=\n=\n";
+    std::fs::write(&weights, format!("{header}LocalSpinFlip 1\n")).unwrap();
+    let err = Model::prepare(&path, &config).err().unwrap();
+    assert!(err.contains("LocalSpinFlip"), "{err}");
+    std::fs::write(weights, format!("{header}Exchange 1\n")).unwrap();
+    Model::prepare(&path, &config).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
 /// Combine the two L16 fixtures without changing the FSZ orbital basis or
 /// the nonzero DH weights and neighbor maps of the normal-orbital input.
 pub(crate) fn with_fsz_dh(tag: &str, fixed: bool, run: impl FnOnce(&Path)) {

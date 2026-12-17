@@ -201,6 +201,24 @@ fn validate_namelist_sections(data: &ExpertModeData, complex: bool) -> Result<()
     }
     mvmc_expert_parsers::validate_backflow(data)?;
     mvmc_expert_parsers::validate_update_weights(data)?;
+    // FSZ draws until it finds a localized electron (Julia-mVMC #143).
+    // Explicit weights replace the entire legacy move distribution.
+    let local_flip = match data.update_weights {
+        Some(weights) => weights[1] > 0.0,
+        None => p.nex_update_path == 3 || (p.nex_update_path == 2 && p.two_sz == -1),
+    };
+    if data.i_flg_orbital_general != 0
+        && local_flip
+        && !data
+            .locspin_terms
+            .iter()
+            .any(|term| term.spin_value == 1 && (0..p.nsite).contains(&term.site))
+    {
+        return Err(format!(
+            "NExUpdatePath={} selects LocalSpinFlip but no site has LocSpin=1",
+            p.nex_update_path
+        ));
+    }
     // C 1.5.0 ReadDefFileNInt restricts real RBM. The Rust extension for
     // complex FSZ and RBM is documented under #403.
     if !complex && has_rbm(data) {
@@ -744,6 +762,12 @@ mod tests {
             (2, 3, true, true),
         ] {
             data.modpara.nlocspin = local;
+            data.locspin_terms = (0..local)
+                .map(|site| mvmc_expert_parsers::LocSpinTerm {
+                    site,
+                    spin_value: 1,
+                })
+                .collect();
             data.modpara.nex_update_path = path;
             data.i_flg_orbital_general = general.into();
             data.modpara.vmc_calc_mode = 0;
@@ -755,6 +779,38 @@ mod tests {
                 } else {
                     let error = result.unwrap_err();
                     assert!(error.contains("NExUpdatePath"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fsz_local_spin_flip_requires_a_localized_site_before_sampling() {
+        let mut data = mvmc_expert_parsers::ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        data.modpara.nmp_trans = 1;
+        data.i_flg_orbital_general = 1;
+        for (path, two_sz, weights, valid) in [
+            (2, -1, None, false),
+            (3, -1, None, false),
+            (3, 0, None, false),
+            (2, -1, Some([0., 1., 0.]), false),
+            (2, -1, Some([1., 0., 0.]), true),
+            (2, 0, None, true),
+        ] {
+            data.modpara.nex_update_path = path;
+            data.modpara.two_sz = two_sz;
+            data.update_weights = weights;
+            data.modpara.vmc_calc_mode = 0;
+            let opt = super::validate_para_opt(&data);
+            data.modpara.vmc_calc_mode = 1;
+            for result in [opt, super::validate_phys_cal(&data)] {
+                if valid {
+                    result.unwrap();
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(err.contains("LocalSpinFlip"), "{err}");
                 }
             }
         }
