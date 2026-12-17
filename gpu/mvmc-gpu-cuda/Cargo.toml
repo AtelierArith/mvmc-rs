@@ -16,6 +16,7 @@ edition = "2021"
 publish = false
 
 [features]
+two-gpu-tests = []
 gc-refinement = ["mvmc-core/gc-refinement"]
 
 [dependencies]

@@ -308,6 +308,45 @@ Transfer counters cover explicit raw-execution operations; they do not count
 every operation inside native CUDA libraries. The benchmark report records the
 full warmed API boundary, which includes Rust's internal state teardown.
 
+## Two-device partition validation (#1236)
+
+The ordinary resident runner still requires `NSplitSize=1`. This optional
+hardware test checks the two work distributions used by C 1.5.0 on two
+physical CUDA devices. It opens a tenferro engine per device and requires
+distinct UUIDs and PCI addresses. The command fails on a single GPU.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 cargo nextest run --locked \
+  --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --lib --features two-gpu-tests \
+  --run-ignored only -E 'test(two_gpu_physcal_partitions_match_cpu)' --success-output final
+```
+
+The test replays the first 17 saved configurations from
+`tests/fixtures/guide_809/corrected/four/state.txt` with the matching restart
+and ordinary PhysCal (`NLanczosMode=0`). It compares each result with both
+the Rust C-order CPU path and a full batch on GPU 0.
+
+* For the sampling overlap (`vmcmake_real.c:90`), both devices receive the
+  same ordered labels. Each builds two of the four translation planes.
+  The test checks individual Pfaffians and signed weighted partial overlaps
+  before adding the two device contributions on the host.
+* For measurement (`vmccal.c:261–289`), each device rebuilds all four planes.
+  C's partition assigns the first eight configurations to GPU 0 and the
+  remaining nine to GPU 1. The test checks exact label order, per-sample
+  energy and all three Green families, plus the device means and second
+  energy moment for each batch.
+
+The 4×4 Pfaffians and four-term sums use absolute and relative tolerances
+of `1e-13` for factorization and addition order. The CPU preflight bounds
+the Frobenius condition number below 60 and the full overlap magnitude
+above 3. The fresh-inverse error scale `16 × 4 × 60 × ε ≈ 8.5e-13`
+motivates `1e-12` absolute and relative bounds for the observables.
+The test prints explicit raw-execution transfers and synchronizations
+for setup, replay, measurement, and diagnostics. Measurement itself must
+use one scope with no host transfers. Each device has its own worker thread and
+diagnostics return to the host. Distributed RNG, collective updates,
+and concurrent sampling remain outside this test.
+
 ## Stabilized Power-Lanczos
 
 Run `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR` with

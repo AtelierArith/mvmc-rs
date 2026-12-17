@@ -261,7 +261,7 @@ pub(super) fn add_projection(path: &Path, kind: &str) {
     .unwrap();
 }
 
-fn four_electron_input(tag: &str) -> PathBuf {
+pub(in crate::opt::physcal) fn four_electron_input(tag: &str) -> PathBuf {
     let path = input_path(tag);
     for file in ["greentwo.def", "modpara.def", "zqp_opt.dat"] {
         fs::copy(fixture().join("four").join(file), path.with_file_name(file)).unwrap();

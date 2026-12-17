@@ -45,7 +45,7 @@ fn values(backend: &mut CudaEngine, state: &State, measurement: &Measurement) ->
 }
 
 /// CPU operator values of one walker: energy, OneBodyG, TwoBodyG.
-fn cpu_rows(cpu: &mut Cpu, model: &Model, walker: &[i32]) -> (Vec<f64>, f64) {
+pub(super) fn cpu_rows(cpu: &mut Cpu, model: &Model, walker: &[i32]) -> (Vec<f64>, f64) {
     let e = cpu.evaluate(walker);
     let (idx, ele_cfg, num) = arrays(walker, model.ns, model.ne);
     let z = Complex64::new(e.ip, 0.);
