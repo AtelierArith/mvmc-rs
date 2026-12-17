@@ -2,7 +2,7 @@ mod bf_general;
 mod bf_nodes;
 mod bf_normal;
 mod complex_dh;
-mod corrected;
+pub(super) mod corrected;
 mod fsz;
 mod fsz_reject;
 mod fsz_singular;

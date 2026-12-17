@@ -25,6 +25,8 @@ pub use second::SecondStep;
 pub(super) const SECOND_OUTPUT: usize = second::OUTPUT;
 #[cfg(test)]
 mod lanczos_tests;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod two_gpu;
 use num_complex::Complex64;
 use std::path::PathBuf;
 
