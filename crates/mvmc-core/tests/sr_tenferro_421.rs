@@ -51,11 +51,12 @@ fn real_gram_matches_c_order_within_dot_product_bound() {
     for &(n, samples) in &[(5usize, 3usize), (24, 60), (40, 200), (3, 2)] {
         let store = random(n * samples, 17 + n as u64);
         let mut expected = vec![0.0; n * n];
-        let mut actual = vec![0.0; n * n];
+        let mut actual = vec![f64::NAN; n * n + 1];
         c_order_gram_real(&store, n, samples, &mut expected);
         tenferro()
             .gram_real(&store, n, samples, &mut actual)
             .unwrap();
+        assert!(actual[n * n].is_nan());
         for j in 0..n {
             for i in 0..n {
                 let abs_sum: f64 = (0..samples)
@@ -85,7 +86,11 @@ fn complex_gram_matches_sequential_c_order_within_dot_product_bound() {
             .map(|(&a, &b)| Complex64::new(a, b))
             .collect();
         let expected = c_order_gram_complex(&store, n, samples);
-        let actual = tenferro().gram_complex(&store, n, samples).unwrap();
+        let mut actual = vec![Complex64::new(f64::NAN, f64::NAN); n * n + 1];
+        tenferro()
+            .gram_complex(&store, n, samples, &mut actual)
+            .unwrap();
+        assert!(actual[n * n].re.is_nan() && actual[n * n].im.is_nan());
         for j in 0..n {
             for i in 0..n {
                 let abs_sum: f64 = (0..samples)

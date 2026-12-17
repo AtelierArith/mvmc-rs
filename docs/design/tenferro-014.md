@@ -72,6 +72,36 @@ logical CPU 8 and the last two used CPU 16.
 The shared host showed large timing variation in both variants. Small cases
 sometimes slowed down. These measurements do not establish a general speedup.
 
+### Stored SR Gram output (#1221)
+
+Real Gram finalization uses `dot_general_read_into` on the first `n²` entries
+of the solver buffer, then mirrors the upper triangle as in C. Complex
+finalization uses `dot_general_read_into_accum` with overwrite semantics and
+`rhs_conj = true` for column-major `O Oᴴ`. This removes the explicit copy of the
+real product and both copies of the complex product. The non-store complex
+path keeps separate multiplication and addition for exact cancellation (#917).
+
+Run the same example with the core sources from `97cab386` and with borrowed
+outputs. The example times full finalization after five warmups. Each number
+is the median ns per Gram matrix over 11 batches of 200 products for 40 × 200
+and 10 for 256 × 128. Dimensions count components and samples.
+
+```sh
+cargo build --locked --profile test-fast -p mvmc-core --example gram_benchmark
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 16 target/test-fast/examples/gram_benchmark
+```
+
+On the same CPU and toolchain as #1218, each pair ran in forward and reverse
+order on logical CPU 16, then on CPU 12. The shared host showed substantial
+timing variation, so these results establish no general speedup.
+
+| Components × samples | Input | Owned output (ns) | Borrowed output (ns) |
+| --- | --- | --- | --- |
+| 40 × 200 | Real | 34985, 58781, 34671, 34163 | 54643, 54855, 31333, 32018 |
+| 40 × 200 | Complex | 98958, 153427, 96516, 95366 | 152521, 154044, 97107, 140673 |
+| 256 × 128 | Real | 1349555, 2155187, 1321289, 1307380 | 2094889, 2014156, 1341087, 1819670 |
+| 256 × 128 | Complex | 7590214, 7473798, 5015254, 4910688 | 7305284, 7216323, 4729685, 4715744 |
+
 ## Resident CUDA
 
 [Grand-canonical SR cofactors](gpu-grand-canonical.md#paired-cofactor-benchmark-1208)
