@@ -1,7 +1,7 @@
 //! Common resident two-device sampling contract for Opt and PhysCal.
 use super::*;
 use std::ops::Range;
-use tenferro_ext::raw_exec::{DeviceExchange, ExchangeMetrics};
+use tenferro_ext::raw_exec::{DeviceExchange, ExchangeLink, ExchangeMetrics};
 use tenferro_gpu::cuda::CudaDeviceId;
 
 pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
@@ -58,8 +58,21 @@ pub(super) fn sample(
     owned: Range<usize>,
     packet: &DeviceBuffer,
     lengths: [usize; 2],
-    supplied: Option<&[u32]>,
+    mut supplied: Option<&[u32]>,
 ) -> tenferro_tensor::Result<ExchangeMetrics> {
+    let mut link = bind(exec, live, endpoint, owned.clone())?;
+    advance(exec, live, &mut link, owned, packet, lengths, &mut supplied)?;
+    let metrics = link.metrics();
+    link.finish()?;
+    Ok(metrics)
+}
+
+pub(super) fn bind<'a, 'r, 's>(
+    exec: &'a RawExec<'r, 's>,
+    live: &ResidentInterval,
+    endpoint: DeviceExchange,
+    owned: Range<usize>,
+) -> tenferro_tensor::Result<ExchangeLink<'a, 'r, 's>> {
     let g = live.sampler.geom;
     let other = if owned.start == 0 {
         owned.end..g.nqp
@@ -67,8 +80,20 @@ pub(super) fn sample(
         0..owned.start
     };
     let bytes = |q: Range<usize>| q.start * g.walkers * 8..q.end * g.walkers * 8;
-    let mut link = endpoint.bind(exec, bytes(owned.clone()), bytes(other))?;
-    let mut words = supplied;
+    endpoint.bind(exec, bytes(owned), bytes(other))
+}
+
+// Reuse the same stream-ordered slots across all windows of a step.
+pub(super) fn advance(
+    exec: &RawExec<'_, '_>,
+    live: &mut ResidentInterval,
+    link: &mut ExchangeLink<'_, '_, '_>,
+    owned: Range<usize>,
+    packet: &DeviceBuffer,
+    lengths: [usize; 2],
+    words: &mut Option<&[u32]>,
+) -> tenferro_tensor::Result<()> {
+    let g = live.sampler.geom;
     for hops in lengths {
         if hops == 0 {
             live.enqueue_random(exec, 0)?;
@@ -79,7 +104,7 @@ pub(super) fn sample(
             let chunk = (hops - done).min(live.split_tape_capacity());
             let input = words.map(|all| {
                 let (head, tail) = all.split_at(5 * g.walkers * chunk);
-                words = Some(tail);
+                *words = Some(tail);
                 head
             });
             live.fill_split_tape(exec, chunk, input)?;
@@ -98,7 +123,5 @@ pub(super) fn sample(
             done += chunk;
         }
     }
-    let metrics = link.metrics();
-    link.finish()?;
-    Ok(metrics)
+    Ok(())
 }

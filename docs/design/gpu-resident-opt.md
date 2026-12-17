@@ -26,7 +26,7 @@ same compute capability. The CLI records both ordinals in `sampling.txt`.
 The ordinary API and the restart API share the driver.
 
 This mode supports fixed-particle real normal orbitals, direct SR
-(`NSRCG=0`), one sample per walker, at least two walkers and two projection
+(`NSRCG=0`), at least two walkers and two projection
 planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
 apply, including paths 0 and 1. Each sampler keeps a full replica and uses
 immediate updates. The extra observation state increases device memory use.
@@ -55,6 +55,50 @@ without reading proposals or solving SR.
 Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
 `cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_opt)' --test-threads 1`.
 They exercise a 1+2 plane split and 16+17 walker split.
+
+#### Multiple windows on two devices (#1246)
+
+Use `--walkers W --samples-per-walker K` to collect W × K samples per
+SR step. After a single initial warmup, each window advances the same live
+chains by one interval. A separate observation state refactors the current
+labels on each device. Its factors never replace the sampler's cached
+inverses. The root appends both ranges in walker order at offset W × window.
+The peer reuses its packet and local sample storage. The root keeps all
+derivative and energy columns for the global tenferro contractions. Both
+devices reuse pinned transfer slots and events across windows. The solve,
+restart capture and parameter broadcast run once per step.
+
+For a fixed sample count, fewer walkers reduce sampler and observation
+memory per device. Both devices still hold complete sampler replicas and the
+root's SR matrix and sample columns retain their full size. Changing W
+also changes the chains and the assignment of random words. Compare
+numerical results with the same W and K on both implementations.
+
+For example, copy `benchmark/hubbard_chain/inputs/hubbard_chain_L64` to a
+scratch directory, change `NSplitSize` to 2 and run there with two RTX 3060
+devices visible and the CUDA libraries configured.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+for k in 1 3; do
+  mvmc-cuda resident-opt namelist.def "out$k" --seed 79 --steps 3 \
+    --warmup 8 --interval 4 --walkers "$((513 / k))" --samples-per-walker "$k"
+done
+```
+
+The following Linux measurements use the maximum observed per-process
+`nvidia-smi` memory sample per GPU, polling with 100 ms sleeps during each
+run. Shorter allocation peaks may be missed. Transfer counts cover the
+final step, excluding setup and warmup.
+
+| W × K | Root MiB | Peer MiB | Root upload / download bytes | Uploads and downloads per direction per GPU | Stream synchronizations per GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 513 × 1 | 1,054 | 928 | 865,456 / 68,776 | 6 | 5 |
+| 171 × 3 | 530 | 406 | 868,576 / 68,784 | 16 | 5 |
+
+The peer transfers the reverse byte counts. With an odd walker count the
+peer receives one additional walker per window. This accounts for a small
+increase in column transfers alongside the additional status exchanges.
 
 ### Multiple samples per walker ([#741](https://github.com/AtelierArith/mvmc-rs/issues/741))
 

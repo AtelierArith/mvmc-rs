@@ -19,11 +19,20 @@ struct Trace {
     products: Option<Products>,
 }
 
-fn replay(model: Model, cfg: &OptConfig, rank: usize, links: Option<Links>) -> Trace {
+fn replay(
+    model: Model,
+    cfg: &OptConfig,
+    rank: usize,
+    links: Option<Links>,
+    supplied: bool,
+) -> Trace {
     let walkers = cfg.walkers.unwrap();
     let mut engine = CudaEngine::open(partition::devices(cfg).unwrap()[rank]).unwrap();
     let mut worker = Worker::new(&mut engine, model, cfg, rank, walkers).unwrap();
-    let words = tape(walkers, worker.live.interval);
+    let windows = cfg.samples_per_walker;
+    let samples = walkers * windows;
+    let hops = worker.live.interval;
+    let words = tape(samples, hops);
     let parameters = if let Some(links) = links {
         let (sampling, gather) = worker
             .observe(
@@ -31,21 +40,28 @@ fn replay(model: Model, cfg: &OptConfig, rank: usize, links: Option<Links>) -> T
                 links.sampling,
                 links.observations,
                 0,
-                Some(&words),
+                supplied.then_some(words.as_slice()),
             )
             .unwrap();
-        assert_eq!(sampling.exchanges, worker.live.interval as u64);
-        assert_eq!(gather.exchanges, 1);
+        assert_eq!(sampling.exchanges, (hops * windows) as u64);
+        assert_eq!(gather.exchanges, windows as u64);
         Some(links.parameters)
     } else {
         let live = &mut worker.live;
-        live.resident
-            .advance_with_tape(&mut engine, &words)
+        let detached = tests::detached(&mut engine, live);
+        for (window, chunk) in words.chunks_exact(walkers * hops * 5).enumerate() {
+            if supplied {
+                live.resident.advance_with_tape(&mut engine, chunk).unwrap();
+            } else {
+                live.resident.advance(&mut engine).unwrap();
+            }
+            with_raw_exec(&mut engine, "split.baseline.window", |exec| {
+                tests::observe_window(exec, live, &detached, window * walkers)
+            })
             .unwrap();
+        }
         with_raw_exec(&mut engine, "split.baseline", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-            live.rebuild_all(exec, &module)?;
-            live.observe(exec, &module)?;
             live.direct_means(exec, &module)
         })
         .unwrap();
@@ -65,8 +81,8 @@ fn replay(model: Model, cfg: &OptConfig, rank: usize, links: Option<Links>) -> T
                     live.direct_raw_products(exec)?;
                 }
                 Ok(Products {
-                    o: download(exec, &b.derivatives, walkers * np)?,
-                    e: download(exec, &b.local_energy, walkers)?,
+                    o: download(exec, &b.derivatives, samples * np)?,
+                    e: download(exec, &b.local_energy, samples)?,
                     gram: download(exec, &b.gram, np * np)?,
                     ho: download(exec, &b.ho, np)?,
                     means: download(exec, &b.mean, np + 1)?,
@@ -98,7 +114,7 @@ fn replay(model: Model, cfg: &OptConfig, rank: usize, links: Option<Links>) -> T
             let variance = download::<f64>(exec, &b.variance, np)?;
             let cutoff = download::<f64>(exec, &b.cutoff, 1)?[0];
             let mp = &live.model.data.modpara;
-            let n = walkers as f64;
+            let n = samples as f64;
             let cov = |i: usize, j: usize| p.gram[j * np + i] / n - p.means[i] * p.means[j];
             let threshold =
                 (0..np).map(|i| cov(i, i).abs()).fold(0., f64::max) * mp.dsr_opt_red_cut;
@@ -152,21 +168,35 @@ fn replay(model: Model, cfg: &OptConfig, rank: usize, links: Option<Links>) -> T
 #[test]
 #[ignore = "requires two CUDA devices"]
 fn two_gpu_opt_supplied_tape_matches_direct_stages() {
+    // End a fresh run at each window boundary to inspect the live labels
+    // and acceptance counters without a production per-window download.
+    for windows in 1..=3 {
+        for supplied in [false, true] {
+            compare(windows, supplied);
+        }
+    }
+}
+
+fn compare(windows: usize, supplied: bool) {
     let path = tests::input("two-gpu-opt-tape", 1, 1);
     let cfg = OptConfig {
+        samples_per_walker: windows,
         warmup: Some(0),
         nsteps: 1,
         ..tests::config()
     };
     let model = Model::prepare(&path, &cfg).unwrap();
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    let baseline = replay(model.clone(), &cfg, 0, None);
+    let baseline = replay(model.clone(), &cfg, 0, None, supplied);
     let [a, b] = Links::pair();
     let replica = model.clone();
     let [left, right] = std::thread::scope(|scope| {
         let cfg = &cfg;
-        let peer = scope.spawn(move || replay(replica, cfg, 1, Some(b)));
-        [replay(model, cfg, 0, Some(a)), peer.join().unwrap()]
+        let peer = scope.spawn(move || replay(replica, cfg, 1, Some(b), supplied));
+        [
+            replay(model, cfg, 0, Some(a), supplied),
+            peer.join().unwrap(),
+        ]
     });
     assert!(baseline.accepted.iter().any(|&a| a > 0));
     for trace in [&left, &right] {
@@ -184,7 +214,7 @@ fn two_gpu_opt_supplied_tape_matches_direct_stages() {
     }
     let (a, b) = (left.products.unwrap(), baseline.products.unwrap());
     assert_eq!(a.active, b.active);
-    // Two-electron full refactors and identical order over 33 samples.
+    // Two-electron full refactors and identical order over up to 99 samples.
     for (name, actual, expected) in [
         ("O", a.o, b.o),
         ("E", a.e, b.e),
@@ -194,4 +224,45 @@ fn two_gpu_opt_supplied_tape_matches_direct_stages() {
     ] {
         close(name, &actual, &expected, 1e-13, 1e-13);
     }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices"]
+fn two_gpu_opt_preserves_peer_error_across_windows() {
+    let path = tests::input("two-gpu-opt-sticky", 0, 1);
+    let cfg = OptConfig {
+        samples_per_walker: 3,
+        nsteps: 1,
+        ..tests::config()
+    };
+    let model = Model::prepare(&path, &cfg).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let devices = partition::devices(&cfg).unwrap();
+    let run = |rank: usize, links: Links| {
+        let mut engine = CudaEngine::open(devices[rank]).unwrap();
+        let mut worker =
+            Worker::new(&mut engine, model.clone(), &cfg, rank, cfg.walkers.unwrap()).unwrap();
+        if rank == 1 {
+            with_raw_exec(&mut engine, "split.inject", |exec| {
+                // SAFETY: one i32, matching RESIDENT_ENERGY in resident_status.cuh.
+                unsafe { exec.upload(exec.ptr(&worker.live.resident.error)?, &[2i32]) }
+            })
+            .unwrap();
+        }
+        let (_, metrics) = worker
+            .observe(&mut engine, links.sampling, links.observations, 0, None)
+            .unwrap();
+        assert_eq!(metrics.exchanges, 3);
+        let status = with_raw_exec(&mut engine, "split.sticky", |exec| {
+            download::<i32>(exec, &worker.live.resident.error, 1)
+        })
+        .unwrap();
+        assert_eq!(status, [2]);
+    };
+    let [local, remote] = Links::pair();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| run(1, remote));
+        run(0, local);
+        peer.join().unwrap();
+    });
 }
