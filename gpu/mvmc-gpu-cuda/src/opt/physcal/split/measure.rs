@@ -26,10 +26,9 @@ impl Shard {
         let range = partition_range(walkers, 2, rank);
         let operators = Operators::prepare(&full_model)?;
         // This state never draws a proposal. The live configuration supplies
-        // the initial positions every bin, so no warmup or proposal tape is needed.
+        // the initial positions every window, so no warmup or proposal tape is needed.
         let local = OptConfig {
             walkers: Some(range.len()),
-            nsteps: 1,
             samples_per_walker: 1,
             warmup: Some(0),
             interval: Some(0),
@@ -56,6 +55,7 @@ impl Shard {
         &self,
         exec: &RawExec<'_, '_>,
         live: &State,
+        window: usize,
     ) -> tenferro_tensor::Result<()> {
         let source = &live.resident.sampler;
         let target = &self.state.resident.sampler;
@@ -66,6 +66,7 @@ impl Shard {
             return Err(gpu_error("split PhysCal sampler geometry mismatch"));
         }
         let means = &self.measurement.means;
+        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
         // SAFETY: both states belong to this device. The C sample range
         // lies within the replicated walker-major i32 position table. Each
         // local walker occupies exactly n slots. Error words are one i32.
@@ -75,24 +76,32 @@ impl Shard {
                 tenferro_ext::raw_exec::at(exec.ptr(&source.ele)?, self.first * target.geom.n),
                 target.ele.byte_len(),
             )?;
-            exec.copy_device(
-                exec.ptr(&self.state.resident.error)?,
-                exec.ptr(&live.resident.error)?,
-                size_of::<i32>(),
-            )?;
-            exec.zero_bytes(exec.ptr(means)?, means.byte_len())?;
+            let status = exec.ptr(&self.state.resident.error)?;
+            let sampler = exec.ptr(&live.resident.error)?;
+            if window == 0 {
+                exec.copy_device(status, sampler, size_of::<i32>())?;
+                exec.zero_bytes(exec.ptr(means)?, means.byte_len())?;
+            } else {
+                // A successful later hop must preserve an earlier measurement
+                // failure until the terminal bin download checks the shard.
+                exec.launch(
+                    module.function("opt_merge_error")?,
+                    (1, 1, 1),
+                    1,
+                    0,
+                    &[Arg::P(status), Arg::P(sampler)],
+                )?;
+            }
         }
 
         // Measurement::observe rebuilds real spin-projected and SpinJastrow
         // tables before opt_counts. For every other real input explicitly
-        // replace the previous bin's factors first. opt_counts derives the
+        // replace the previous window's factors first. opt_counts derives the
         // occupations, lookup, projectors and signed overlap from this shard.
-        let model = &self.state.model;
-        if model.nj == model.ncharge && model.data.modpara.nsp_gauss_leg <= 1 {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        if !Measurement::refresh_real(&self.state.model) {
             self.state.rebuild_all(exec, &module)?;
         }
-        self.measurement.observe(exec, &self.state, 0)
+        self.measurement.observe(exec, &self.state, window)
     }
 
     /// Terminal bin boundary. Only a status word and packed means leave the device.
@@ -146,6 +155,48 @@ fn combine_means(local: &mut [f64], other: &[f64], walkers: usize) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "two-gpu-tests")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn two_gpu_physcal_keeps_earlier_shard_error() {
+        let path = super::super::tests::input("split-sticky", 3, 0, 1);
+        let config = OptConfig {
+            walkers: Some(17),
+            nsteps: 3,
+            seed: Some(79),
+            ..Default::default()
+        };
+        let model = Model::prepare_for_execution(
+            mvmc_core::ExpertInput::parse_namelist(&path).unwrap(),
+            &config,
+            true,
+            Some(&path.with_file_name("zqp_opt.dat")),
+            true,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let worker = super::super::Worker::new(&mut engine, model, &config, 0, 17).unwrap();
+        let shard = &worker.shard;
+        let error = with_raw_exec(&mut engine, "split.inject", |exec| {
+            shard.enqueue(exec, &worker.live, 0)?;
+            let code = [ResidentFailure::Energy.code().unwrap()];
+            // SAFETY: inject one i32 into the shard's own status word.
+            unsafe {
+                exec.upload(exec.ptr(&shard.state.resident.error)?, &code)?;
+            }
+            for window in 1..3 {
+                shard.enqueue(exec, &worker.live, window)?;
+            }
+            shard.download(exec)
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("nonfinite local energy"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn split_bin_weights_the_longer_second_range() {

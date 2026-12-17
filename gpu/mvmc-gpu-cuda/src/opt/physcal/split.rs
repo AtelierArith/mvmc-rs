@@ -3,6 +3,7 @@
 //! and random streams. Only the owning rank's inverse is current between
 //! rebuilds. Measurement must therefore use a separate full-plane shard.
 use super::*;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 use crate::opt::partition::sample;
 use mvmc_core::parallel::partition_range;
 use std::{ops::Range, sync::mpsc::sync_channel};
@@ -15,9 +16,7 @@ mod tape_tests;
 mod tests;
 
 fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
-    if config.nsteps != 1 {
-        return Err("NSplitSize=2 requires --walkers=NVMCSample".into());
-    }
+    State::checked_geometry(model, config)?;
     partition::validate(model, config)
 }
 
@@ -119,30 +118,46 @@ impl Worker {
         endpoint: DeviceExchange,
         bin: usize,
     ) -> Result<Vec<f64>, String> {
+        self.bin_with_tape(engine, endpoint, bin, None)
+    }
+
+    fn bin_with_tape(
+        &mut self,
+        engine: &mut CudaEngine,
+        endpoint: DeviceExchange,
+        bin: usize,
+        mut supplied: Option<&[u32]>,
+    ) -> Result<Vec<f64>, String> {
         use tenferro_ext::raw_exec::raw_exec_counters;
         let before = raw_exec_counters();
         let (values, metrics) = with_raw_exec(engine, "mvmc.physcal.split", |exec| {
-            let lengths = [
-                if bin == 0 { self.live.warmup } else { 0 },
-                self.live.interval,
-            ];
-            let metrics = sample(
-                exec,
-                &mut self.live.resident,
-                endpoint,
-                self.owned.clone(),
-                &self.packet,
-                lengths,
-                None,
-            )?;
-            // Match the refresh boundary of ordinary resident PhysCal. All
-            // ranks rebuild all planes on the same positions at this point.
-            let m = &self.live.model;
-            if m.nj != m.ncharge || m.data.modpara.nsp_gauss_leg > 1 {
-                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-                self.live.rebuild_all(exec, &module)?;
+            let mut link =
+                partition::bind(exec, &self.live.resident, endpoint, self.owned.clone())?;
+            for window in 0..self.live.steps {
+                let warmup = if bin == 0 && window == 0 {
+                    self.live.warmup
+                } else {
+                    0
+                };
+                partition::advance(
+                    exec,
+                    &mut self.live.resident,
+                    &mut link,
+                    self.owned.clone(),
+                    &self.packet,
+                    [warmup, self.live.interval],
+                    &mut supplied,
+                )?;
+                // Keep both replicas on the single-device refresh schedule.
+                // Unprojected chains retain their incremental inverses.
+                if Measurement::refresh_real(&self.live.model) {
+                    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                    self.live.rebuild_all(exec, &module)?;
+                }
+                self.shard.enqueue(exec, &self.live, window)?;
             }
-            self.shard.enqueue(exec, &self.live)?;
+            let metrics = link.metrics();
+            link.finish()?;
             Ok((self.shard.download(exec)?, metrics))
         })
         .map_err(|e| format!("PhysCal split bin {bin}: {e}"))?;
@@ -156,3 +171,6 @@ impl Worker {
         Ok(values)
     }
 }
+
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod windows;

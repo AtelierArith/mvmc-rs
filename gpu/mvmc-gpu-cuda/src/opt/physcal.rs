@@ -372,6 +372,16 @@ impl Operators {
         self.n_energy + self.n_one + self.n_two + self.n_body + 2 * self.n_ex
     }
 
+    fn checked_entries(&self, walkers: usize, spin_row: bool) -> Result<usize, String> {
+        if self.rows() + usize::from(spin_row) > i32::MAX as usize {
+            return Err("GPU PhysCal output capacity exceeded".into());
+        }
+        walkers
+            .checked_mul(self.terms())
+            .filter(|&v| v <= i32::MAX as usize)
+            .ok_or_else(|| "GPU PhysCal operator capacity exceeded".into())
+    }
+
     fn rows(&self) -> usize {
         1 + self.n_one + self.n_two + self.n_body + self.n_ex
     }
@@ -436,17 +446,10 @@ impl Measurement {
         output: Output,
     ) -> Result<Self, String> {
         let w = state.resident.sampler.geom.walkers;
-        let terms = operators.terms();
         let rows = operators.rows();
         let lanes = state.model.lanes();
-        let entries = w
-            .checked_mul(terms)
-            .filter(|&v| v <= i32::MAX as usize)
-            .ok_or("GPU PhysCal operator capacity exceeded")?;
         let spin_row = output == Output::IndexedBin && state.model.fsz;
-        if rows + usize::from(spin_row) > i32::MAX as usize {
-            return Err("GPU PhysCal output capacity exceeded".into());
-        }
+        let entries = operators.checked_entries(w, spin_row)?;
         // The packed result holds aggregate numerators, window records and Twist.
         // A weighted window stores its total weight after the energy fields.
         let first = state.model.data.modpara.lanczos_mode > 0;
@@ -543,6 +546,10 @@ impl Measurement {
         .map_err(|e| e.to_string())
     }
 
+    fn refresh_real(model: &Model) -> bool {
+        !model.complex && (model.nj != model.ncharge || model.data.modpara.nsp_gauss_leg > 1)
+    }
+
     fn observe(
         &self,
         exec: &RawExec<'_, '_>,
@@ -556,8 +563,7 @@ impl Measurement {
         // rank updates (#746). Refresh on device, as for SpinJastrow
         // (#851) and first Lanczos, before forming any Green ratios.
         let model = &state.model;
-        let refresh_real =
-            !model.complex && (model.nj != model.ncharge || model.data.modpara.nsp_gauss_leg > 1);
+        let refresh_real = Self::refresh_real(model);
         let weighted = self.lanczos.as_ref().and_then(|ls| ls.weighted.as_ref());
         let guide = weighted.filter(|_| state.resident.guide_scale > 0.);
         if let Some(g) = guide {

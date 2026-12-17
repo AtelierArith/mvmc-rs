@@ -55,6 +55,8 @@ pub fn run_gpu_phys_cal_bins(
     let ops = Operators::prepare(&model)?;
     State::sampling_lengths(&model, &sampling)?;
     if model.data.modpara.nsplit_size == 2 {
+        // The second rank owns the extra walker for an odd split.
+        ops.checked_entries(walkers.div_ceil(2), false)?;
         return split::run(model, sampling, bins as usize, output, binary);
     }
     if bins == 0 {
