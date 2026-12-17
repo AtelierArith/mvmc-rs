@@ -30,6 +30,7 @@ pub(super) struct Dense {
     index: DeviceBuffer,
     scale: DeviceBuffer,
     derivatives: DeviceBuffer,
+    cofactors: Option<DeviceBuffer>,
     energy: DeviceBuffer,
     gram: DeviceBuffer,
     ho: DeviceBuffer,
@@ -57,7 +58,16 @@ impl Dense {
         Ok(dim)
     }
 
-    fn new(exec: &RawExec<'_, '_>, data: &ExpertModeData) -> Result<Self> {
+    // One complex square plus a vector for pivots and permutation per
+    // walker. The validated GC width is at most 46340 spin orbitals.
+    pub(super) fn cofactor_bytes(width: usize) -> usize {
+        if width < 8 {
+            return 0;
+        }
+        size_of::<Complex64>() * width * (width + 1)
+    }
+
+    fn new(exec: &RawExec<'_, '_>, data: &ExpertModeData, walkers: usize) -> Result<Self> {
         let dim = Self::dimension(data)?;
         let nproj = data.projection_layout().n_proj;
         let p = &data.modpara;
@@ -109,7 +119,12 @@ impl Dense {
                 }
             }
         }
+        let bytes = Self::cofactor_bytes(2 * ns)
+            .checked_mul(walkers)
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| invalid("GC cofactor scratch exceeds address capacity"))?;
         Ok(Self {
+            cofactors: (bytes != 0).then(|| exec.alloc_bytes(bytes)).transpose()?,
             samples,
             dim,
             index: upload(exec, &index)?,
@@ -127,7 +142,7 @@ impl Dense {
         })
     }
 
-    pub(super) fn args(&self, exec: &RawExec<'_, '_>, first: usize) -> Result<[Arg; 7]> {
+    pub(super) fn args(&self, exec: &RawExec<'_, '_>, first: usize) -> Result<[Arg; 8]> {
         let p = |x| exec.ptr(x).map(Arg::P);
         Ok([
             p(&self.index)?,
@@ -137,6 +152,11 @@ impl Dense {
             Arg::I(self.dim as i32),
             Arg::I(self.samples as i32),
             Arg::I(first as i32),
+            self.cofactors
+                .as_ref()
+                .map(p)
+                .transpose()?
+                .unwrap_or(Arg::P(0)),
         ])
     }
 
@@ -385,7 +405,7 @@ fn optimize(
     let (mut sr, mut chain) = with_kernel_exec(backend, "gc.sr.init", |exec| {
         // The chain preflights both walker storage and dense SR before allocation.
         let chain = plan.chain(exec, &data, replay)?;
-        Ok((Dense::new(exec, &data)?, chain))
+        Ok((Dense::new(exec, &data, plan.walkers)?, chain))
     })
     .map_err(|e| e.to_string())?;
     let steps = data.modpara.nsr_opt_itr_step as usize;
@@ -473,7 +493,13 @@ mod tests {
     #[ignore = "CUDA, one dense GC SR step vs mVMC 1.5.0"]
     fn gc_dense_sr_matches_c() {
         let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-        for kind in ["gc_811/general", "gc_811/ap", "gc_811/s1", "gc_952"] {
+        for kind in [
+            "gc_811/general",
+            "gc_811/ap",
+            "gc_811/s1",
+            "gc_952",
+            "gc_824/general16",
+        ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures")
                 .join(kind);
@@ -512,7 +538,7 @@ mod tests {
                 )
             };
             // Match the CPU CLI tolerances for the 64-sample GC C fixtures:
-            // integer counts, 8x8 Pfaffian ratios and one regularized update.
+            // integer counts, Pfaffian ratios and one regularized update.
             close(result.number[0], number[0], 1e-14);
             close(result.number[1], number[1], 1e-14);
             close(result.energy.re, c[0], 1e-13);
@@ -562,7 +588,7 @@ mod tests {
             .unwrap();
         let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
         let mut sr = with_kernel_exec(&mut backend, "gc.reweight.sr", |exec| {
-            let sr = Dense::new(exec, &data)?;
+            let sr = Dense::new(exec, &data, plan.walkers)?;
             let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
             let (_, wc) = plan.run_inner(
                 exec,

@@ -315,10 +315,18 @@ with an open CUDA engine, an Opt namelist, initial parameters and a
 `NSROptItrSmp=1`. It returns the pre-update energy, energy norm squared,
 first two particle moments and updated complex parameters in C order.
 
-The measurement kernel evaluates signed Pfaffian minors for each occupied
-pair, including singular individual projection planes. The cost per plane
-grows as the fifth power of the particle count. It uses the existing
-Pfaffian scratch and both label orders from the translated Slater table.
+For eight or more occupied labels the measurement kernel factors each
+regular plane once. The signed minor at (i,j) equals
+`-Pf(S) * inv(S)[i,j]` for the gathered skew matrix S. Both label
+orders feed the original parameter accumulation loop. The factorization,
+inverse and residual check cost O(n³) per plane. For a failed solve, a
+weak pivot, nonfinite arithmetic or a zero Pfaffian, direct signed
+minors preserve nonzero derivatives of singular components. Smaller
+planes also use direct minors. This fallback costs O(n⁵).
+
+For width W = 2 × Nsite of at least eight, GC Opt reserves another
+16 × W × (W + 1) bytes per walker, shared across quadrature planes and
+included in the memory preflight. Ordinary PhysCal needs no extra buffer.
 The stacked derivative rows hold real and imaginary parts. The stacked
 energy uses the negative imaginary part so the force contracts to
 `Re(E O)` as in C. A common orbital normalization would alter relative
@@ -346,6 +354,31 @@ tables. It excludes sampling storage, solve workspace and provider overhead.
 | General | 7.64e-16 | 18.031 | 4480 | 676 | 126432 |
 | AP | 0 | 19.615 | 4512 | 372 | 52560 |
 | S=1 | 4.45e-16 | 82.205 | 31032 | 340 | 57648 |
+
+### Paired cofactor benchmark (#1208)
+
+On witch (Linux x86_64, RTX 3060 device 0, Rust 1.99.1, CUDA crate test
+profile), `gc_inverse_cofactors_match_signed_minors` compares complex
+skew planes with forced pivot permutations against all explicit signed
+minors. It also checks fallback selection for zero and weak pivots.
+Run from `gpu/mvmc-gpu-cuda` with
+`cargo nextest run --locked --run-ignored all --success-output immediate -E 'test(gc_inverse_cofactors)'`.
+
+| Occupied labels | Signed minors | Shared factors and residual |
+| ---: | ---: | ---: |
+| 16 | 3.025 ms | 0.090 ms |
+| 32 | 36.105 ms | 0.322 ms |
+
+Each entry averages ten warmed launches of one block including the
+gather and one final stream wait. Timing excludes transfers, module
+compilation, allocation, parameter accumulation and the rest of the SR
+step. The [16-site replay](../../tests/fixtures/gc_824/README.md#one-step-optimization-on-general16-1208)
+exercises the full step on 64 samples with 12 to 26 occupied labels.
+The maximum absolute error over real and imaginary components of 497
+updated parameters was 2.054e-15 against serial C 1.5.0. C replay used
+13 uploads (66,648 bytes), three downloads (8,020 bytes) and six explicit
+waits. Eight XORWOW walkers used 12 uploads (43,636 bytes) with the same
+downloads and waits.
 
 ## Multi-step dense SR
 

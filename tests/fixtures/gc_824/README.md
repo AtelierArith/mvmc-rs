@@ -249,3 +249,27 @@ grep '^trace ' trace | cut -d' ' -f2- > "$base.state"
 grep '^request ' trace | cut -d' ' -f2- > "$base.requests"
 grep -E '^(scales|coeff |moment)' trace > "$base.moments"
 ```
+
+## One-step optimization on general16 (#1208)
+
+The `general16/namelist_opt.def` input uses the same initial record and
+orbital table as the stabilized run. It sets calculation mode, Lanczos
+mode and estimator mode to zero and uses a nonzero SR step of 0.003.
+The reference is the unmodified serial C v1.5.0 executable at the revision
+and build settings above. In a fresh directory, set VMC to its absolute path
+and FIXTURE to the absolute path of `general16`, then run
+
+```sh
+cp "$FIXTURE"/*.def .
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MVMC_GC_STATE_DUMP=state.txt \
+  "$VMC" -e namelist_opt.def initial.def
+mkdir expected_opt
+cp output/zqp_opt.dat zvo_gc.dat expected_opt/
+sed -i 's/ *$//' expected_opt/zqp_opt.dat
+awk '$1=="SAMPLE" {print $3}' state.txt.rank0 | sort -n | uniq -c
+```
+
+All 64 samples have 12 to 26 occupied labels. The output covers both
+particle moments, the complex energy, its second moment and the updated
+497 complex parameters after the 993-dimensional regularized solve.
+The dump is only needed to check sector sizes.
