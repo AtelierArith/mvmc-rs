@@ -251,11 +251,12 @@ set `NLanczosEstimatorMode=0` or omit that key. This follows C mVMC 1.5.0
 | SR-CG with a negative `DSROptStepDt` | rejected with the C 1.4.0 error (no diagonalization mode for CG) |
 | `reweight 1` | CPU and CUDA support normal orbitals, general orbitals and GC. BackFlow requires normal orbitals |
 
-### Parameter optimization (`validate_para_opt`, `crates/mvmc-core/src/validation.rs:108-241`)
+### Parameter optimization (`validate_para_opt`, `crates/mvmc-core/src/validation.rs`)
 
 | Condition | Result |
 |-----------|--------|
-| `NLanczosMode > 0` | rejected ("use PhysCal") |
+| `NLanczosMode=1` or `2`, classical first step | For supported normal orbitals C 1.5.0, CPU and resident CUDA run ordinary SR and write no Lanczos measurements. See [the C regression](../../tests/fixtures/opt_lanczos_1228/README.md). |
+| Positive `NLanczosMode` with general orbitals, a stabilized estimator, guide sampling or second step | Requires PhysCal. The same applies to independent `LsTrans` or `LsInterAll` operators. Existing model restrictions on RBM, BackFlow and N-body operators still apply. |
 | `NVMCCalMode != 0` | rejected for the optimization entry point ("cannot run parameter optimization; use fixed-parameter PhysCal"); `NVMCCalMode 1` selects PhysCal with an optional parameter file ([8.1](08-running.md#selecting-the-calculation)) |
 | normal (not general) orbitals with `2Sz != 0`, including the -1 default of a ModPara without `2Sz`; general orbitals with an odd `2Sz` other than -1 (C `readdef.c:691-699`) | rejected (also in PhysCal) |
 | `InterAll` site outside $0\ldots N_s-1$, spin not in {0,1}, or (normal orbitals or fixed `2Sz`) with a spin-changing pair ($\sigma_1\ne\sigma_2$ or $\sigma_3\ne\sigma_4$) | rejected |

@@ -2509,9 +2509,10 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let sr_opt_size = state.sr_opt.sr_opt_size;
     let eps = data.modpara.lanczos_guide_eps;
     let mut guide = (eps > 0.0).then(crate::lanczos::guide::GuideStats::default);
-    let checked_lanczos = (use_fsz || data.backflow.is_some())
-        && data.modpara.vmc_calc_mode == 1
-        && data.modpara.lanczos_mode == 1;
+    // vmccal.c evaluates the higher powers only in the PhysCal branch.
+    let measure_lanczos = data.modpara.vmc_calc_mode == 1 && data.modpara.lanczos_mode > 0;
+    let checked_lanczos =
+        measure_lanczos && (use_fsz || data.backflow.is_some()) && data.modpara.lanczos_mode == 1;
     let fsz_lanczos = use_fsz && checked_lanczos;
     let mut accounting = crate::state::LanczosAccounting::default();
     let rank = reducer.rank();
@@ -2523,7 +2524,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         phys.lanczos_support.clear();
         phys.lanczos_sample_count = 0;
         phys.lanczos2_samples.clear();
-        if data.modpara.lanczos_mode > 0 {
+        if measure_lanczos {
             phys.lanczos_support.resize(
                 n_vmc_sample,
                 [0.0; crate::lanczos::support::SUPPORT_SAMPLE_WIDTH],
@@ -2962,7 +2963,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         None if accounting.fatal.is_some() => return,
                         None => continue,
                     }
-                } else if data.modpara.lanczos_mode > 0 && !use_fsz {
+                } else if measure_lanczos && !use_fsz {
                     let candidate = crate::observables::calculate_lanczos_h2_transfer(
                         e,
                         ip,
@@ -3082,7 +3083,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
                         &ele_num,
                         &ele_proj_cnt,
                     );
-                    let lanczos_green = if data.modpara.lanczos_mode > 1 {
+                    let lanczos_green = if measure_lanczos && data.modpara.lanczos_mode > 1 {
                         Some(crate::observables::calculate_lanczos_green(
                             e,
                             ip,

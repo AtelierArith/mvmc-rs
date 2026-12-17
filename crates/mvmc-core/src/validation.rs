@@ -426,16 +426,22 @@ pub fn validate_para_opt(data: &ExpertModeData) -> Result<(), String> {
     let p = &data.modpara;
     validate_model_controls(data)?;
     validate_orbital_two_sz(data)?;
-    if p.lanczos_mode > 0 {
-        return Err(
-            "NLanczosMode > 0 is not supported for parameter optimization; use PhysCal".into(),
-        );
-    }
     if p.vmc_calc_mode != 0 {
         return Err(format!(
             "NVMCCalMode={} cannot run parameter optimization; use fixed-parameter PhysCal",
             p.vmc_calc_mode
         ));
+    }
+    // C 1.5.0 vmcmain.c dispatches by NVMCCalMode. Normal-orbital
+    // optimization ignores a classical first-step request. Keep the input
+    // intact for the RBM, BackFlow and N-body checks below.
+    if p.lanczos_mode > 0 {
+        if data.i_flg_orbital_general != 0 {
+            return Err("FSZ Lanczos requires NVMCCalMode=1".into());
+        }
+        if p.lanczos_estimator_mode == 1 {
+            return Err("NLanczosEstimatorMode=1 with Lanczos requires NVMCCalMode=1".into());
+        }
     }
     validate_inter_all(data)?;
     validate_hamiltonian_mode(data, complex)?;

@@ -243,6 +243,11 @@ impl Model {
     ) -> Result<Self, String> {
         let (mut data, path) = input.into_parts();
         if physcal {
+            // Ordinary windows can reuse an optimization model. Lanczos
+            // requires a measurement declaration before resolving repair.
+            if data.modpara.lanczos_mode != 0 && data.modpara.vmc_calc_mode != 1 {
+                return Err("resident Lanczos PhysCal requires NVMCCalMode=1".into());
+            }
             mvmc_core::validation::validate_phys_cal(&data)?;
         } else {
             mvmc_core::validation::validate_para_opt(&data)?;
