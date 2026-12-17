@@ -30,7 +30,15 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("physcal.cu"),
 );
-const KERNELS: &[&str] = &["gc_start", "gc_check", "gc_measure", "gc_means", "gc_step"];
+const KERNELS: &[&str] = &[
+    "gc_start",
+    "gc_check",
+    "gc_measure",
+    "gc_means",
+    "gc_step",
+    super::endpoints::KERNEL,
+    super::KERNELS[1],
+];
 
 /// How to initialize and advance GC chains from RndSeed.
 #[derive(Clone, Copy, Debug)]
@@ -623,6 +631,10 @@ impl Plan {
         } else {
             self.warm
         };
+        // Each module acquisition retains a tenferro resource until this
+        // scope ends. Reuse both functions across all sweeps and moves.
+        let evaluate = module.function(super::endpoints::KERNEL)?;
+        let commit = module.function(super::KERNELS[1])?;
         for sweep in 0..warm + self.saved {
             let warm_group = if resume && self.warm == 0 && sweep == 0 {
                 0 // only restored walkers
@@ -657,7 +669,9 @@ impl Plan {
                         ],
                     )?;
                 }
-                GeneralGcProposal(state).evaluate_and_commit(exec, m)?;
+                let proposal = GeneralGcProposal(state);
+                proposal.evaluate_with(exec, m, evaluate)?;
+                proposal.commit_with(exec, m.values(), commit)?;
                 // SAFETY: one decision per walker and one sticky i32 flag.
                 unsafe {
                     exec.launch(

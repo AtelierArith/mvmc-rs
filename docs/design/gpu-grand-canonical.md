@@ -498,3 +498,27 @@ The GC Lanczos restriction on reweighting remains in force.
 The eight-walker GC replay on RTX 3060 measured eight uploads (3676 bytes),
 two synchronizations and a single result download with either setting.
 The weight sum increased the download from 576 to 584 bytes.
+
+### Long resident sweeps (#1209)
+
+The GC sampling scope acquires one tenferro module for startup, proposals,
+endpoint evaluation, commit and measurement. Reacquiring endpoint and
+commit modules per move retained a pending resource for each acquisition
+through the end of the scope. A 1,152-move replay exceeded the default
+1,024-record budget. Borrowing functions from the same module keeps
+the resource count independent of the move count.
+
+The regression `gc_long_replay_reuses_modules_across_moves` uses
+[gc_811/general](../../tests/fixtures/gc_811/README.md) with only
+`NVMCInterval` set to 4. To regenerate the two reference rows from the
+serial C v1.5.0 build described there, copy the general definition files
+to an empty directory and run
+
+```sh
+sed -i 's/^NVMCInterval 1$/NVMCInterval 4/' modpara.def
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$VMC" -e namelist.def initial.def
+cat output/zvo_out_001.dat zvo_gc.dat
+```
+
+On witch, RTX 3060, the 64-sample C replay took one raw scope, nine
+uploads (23,008 bytes), one download (576 bytes) and two explicit waits.

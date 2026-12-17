@@ -782,3 +782,71 @@ fn gc_physcal_continues_stream_across_bins() {
     }
     fs::remove_dir_all(work).unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA, 1152 moves in one GC measurement scope"]
+fn gc_long_replay_reuses_modules_across_moves() {
+    use std::fs;
+    let root = model_path(false);
+    let work = std::env::temp_dir().join(format!("gc-long-replay-{}", std::process::id()));
+    fs::create_dir_all(&work).unwrap();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "def") {
+            fs::copy(&path, work.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let params = work.join("modpara.def");
+    let text = fs::read_to_string(&params).unwrap();
+    assert!(text.contains("NVMCInterval 1"));
+    fs::write(params, text.replace("NVMCInterval 1", "NVMCInterval 4")).unwrap();
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let out = work.join("output");
+    let before = raw_exec_counters();
+    run_gc_physcal(
+        &mut backend,
+        &work.join("namelist.def"),
+        &work.join("initial.def"),
+        &out,
+        GcSampling::CReplay,
+    )
+    .unwrap();
+    let traffic = raw_exec_counters() - before;
+    eprintln!("long GC replay {traffic:?}");
+    assert_eq!(
+        (
+            traffic.upload_calls,
+            traffic.download_calls,
+            traffic.synchronizations
+        ),
+        (9, 1, 2)
+    );
+    // C 1.5.0 serial, gc_811/general with only NVMCInterval changed to 4.
+    // Same 64-sample error bounds as check_physcal above.
+    let energy = fs::read_to_string(out.join("zvo_out_001.dat")).unwrap();
+    let moments = fs::read_to_string(out.join("zvo_gc.dat")).unwrap();
+    fs::remove_dir_all(work).unwrap();
+    for (row, expected, abs, rel) in [
+        (
+            &energy,
+            &[-4.692041079543993, -0.24815906569829163, 29.518625749859968][..],
+            1e-13,
+            1e-12,
+        ),
+        (
+            &moments,
+            &[3.40625, 14.0625, 2.4599609375][..],
+            1e-14,
+            1e-14,
+        ),
+    ] {
+        let mut values = row.split_whitespace();
+        for &want in expected {
+            let got = values.next().unwrap().parse::<f64>().unwrap();
+            assert!(
+                numerical_comparison::within(got, want, abs, rel),
+                "{got} vs {want}"
+            );
+        }
+    }
+}
