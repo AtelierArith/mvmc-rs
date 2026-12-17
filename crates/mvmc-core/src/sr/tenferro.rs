@@ -37,8 +37,8 @@ use num_complex::Complex64;
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    AsView, Conj, DotGeneralAccumulation, DotGeneralConfig, DotGeneralOptions, TensorViewMut,
-    TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
+    AsView, DotGeneralAccumulation, DotGeneralConfig, TensorViewMut, TensorWrite, TypedTensor,
+    TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::tenferro_engine::{SerialEngine, StageError};
@@ -330,9 +330,13 @@ impl TenferroSr {
         self.engine.exec(|engine| {
             // OO[i,j] = sum_s O[i,s] O[j,s]: contract the sample axis of both operands.
             let o = TypedTensorView::from_col_major(&product.lhs, &store[..n * samples])?;
-            let gram = o.dot_general(&o, product.dot, engine)?;
-            out[..n * n].copy_from_slice(gram.host_data()?);
-            Ok(())
+            let out = TypedTensorViewMut::from_col_major(&[n, n], &mut out[..n * n])?;
+            engine.dot_general_read_into(
+                o.as_read(),
+                o.as_read(),
+                &product.dot,
+                TensorWrite::from_view(TensorViewMut::F64(out)),
+            )
         })?;
         // GEMM does not guarantee exact symmetry; C copies one triangle of the product.
         // Symmetrize the same way so downstream S is exactly symmetric.
@@ -350,14 +354,24 @@ impl TenferroSr {
         store: &[Complex64],
         n: usize,
         samples: usize,
-    ) -> Result<Vec<Complex64>, StageError> {
+        out: &mut [Complex64],
+    ) -> Result<(), StageError> {
         let product = SrProduct::gram(n, samples);
         self.engine.exec(|engine| {
             // G[i,j] = sum_s O[i,s] conj(O[j,s]).
             let o = TypedTensorView::from_col_major(&product.lhs, &store[..n * samples])?;
-            let conj_rhs = DotGeneralOptions::default().rhs(Conj::Yes);
-            let gram = o.dot_general_with(&o, product.dot, &conj_rhs, engine)?;
-            Ok(gram.host_data()?.to_vec())
+            let out = TypedTensorViewMut::from_col_major(&[n, n], &mut out[..n * n])?;
+            let overwrite = DotGeneralAccumulation {
+                rhs_conj: true,
+                ..DotGeneralAccumulation::overwrite(o.as_read().dtype())?
+            };
+            engine.dot_general_read_into_accum(
+                o.as_read(),
+                o.as_read(),
+                &product.dot,
+                overwrite,
+                TensorWrite::from_view(TensorViewMut::C64(out)),
+            )
         })
     }
 

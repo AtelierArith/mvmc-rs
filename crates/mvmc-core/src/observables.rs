@@ -335,7 +335,7 @@ pub fn calculate_oo_store_real(
     );
 }
 
-/// Finalize real O*O^T with Julia's BLAS GEMM path, preserving extra buffer slots.
+/// Finalize real O*O^T with tenferro, preserving extra buffer slots.
 /// SR-CG writes just the first two blocks, in sample order as in Julia.
 pub fn finalize_oo_store_real(
     sr_opt_oo: &mut [f64],
@@ -457,16 +457,15 @@ pub fn finalize_oo_store(
 
     // Sample order of the Gram sum: see the module docs of `sr::tenferro` (`dot_general` may
     // reassociate C's sequential per-entry sum).
-    let gram = crate::sr::tenferro::shared()
+    crate::sr::tenferro::shared()
         .gram_complex(
             &sr_opt_o_store
                 [options.sample_start * size_2..(options.sample_start + sample_size) * size_2],
             size_2,
             sample_size,
+            sr_opt_oo,
         )
         .expect("SR store Gram must run");
-    // The Gram is already column-major `G[i + j n] = sum_s O[i,s] conj(O[j,s])`, C's layout.
-    sr_opt_oo[..size_2 * size_2].copy_from_slice(&gram);
 }
 
 /// Diagonal-only Hamiltonian terms (no off-diagonal Green-function calls).
