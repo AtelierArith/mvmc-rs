@@ -55,6 +55,12 @@ fn resident_backflow_reweighted_sr_and_physcal_match_cpu() {
         let mut energy_squared = 0.0;
         let mut green = 0.0;
         let measurement = Measurement::prepare(backend, operators, &state, true)?;
+        let indexed = Measurement::prepare_output(
+            backend,
+            Operators::prepare(&state.model)?,
+            &state,
+            Output::IndexedBin,
+        )?;
         for window in 0..state.steps {
             let expected: Vec<_> = evaluations
                 .iter()
@@ -82,6 +88,7 @@ fn resident_backflow_reweighted_sr_and_physcal_match_cpu() {
                     exec.upload(exec.ptr(&state.resident.sampler.logip)?, &log)?;
                 }
                 measurement.observe(exec, &state, window)?;
+                indexed.observe(exec, &state, window)?;
                 let weights = download::<f64>(
                     exec,
                     &state.buffers.reweight.as_ref().unwrap().weights,
@@ -144,6 +151,25 @@ fn resident_backflow_reweighted_sr_and_physcal_match_cpu() {
         );
         assert!((result.energy_second_moment - energy_squared / wc).abs() < 5e-13);
         assert!((result.green_one[0] - green / wc).abs() < 2e-14);
+
+        // The two windows have different totals. Indexed bins must combine
+        // raw numerators, including |E|², before dividing by the bin weight.
+        let packed = with_raw_exec(backend, "reweight.bin", |exec| {
+            download::<f64>(exec, &indexed.means, indexed.output_len)
+        })
+        .map_err(|e| e.to_string())?;
+        let mut report =
+            mvmc_core::state::VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, true, false);
+        indexed.decode_bin(&packed, &state, &mut report)?;
+        assert!((report.energy.wc.re - wc).abs() <= 2e-13 * wc);
+        assert!((report.energy.etot - local_energy / wc).norm() < 3e-13);
+        assert!((report.energy.etot2.re - energy_squared / wc).abs() < 5e-13);
+        let greens = report.phys_quantities.unwrap();
+        assert!((greens.phys_cis_ajs[0].re - green / wc).abs() < 2e-14);
+        for (j, value) in greens.phys_cis_ajs_ckt_alt_dc.iter().enumerate() {
+            let expected = Complex64::new(result.green_two[j], result.green_two_imag[j]);
+            assert!((*value - expected).norm() <= 8. * f64::EPSILON * expected.norm().max(1.));
+        }
         Ok(())
     })
     .unwrap();
