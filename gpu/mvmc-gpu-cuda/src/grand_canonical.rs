@@ -10,7 +10,7 @@ pub use sr::{run_gc_opt, run_gc_sr_step, GcSrStep};
 mod endpoints;
 pub use endpoints::GeneralGcEndpoints;
 
-use tenferro_ext::raw_exec::{Arg, DeviceBuffer, DeviceRng, RawExec};
+use tenferro_ext::raw_exec::{Arg, DeviceBuffer, DeviceRng, Function, RawExec};
 use tenferro_tensor::{Error, Result};
 
 const SOURCE: &str = include_str!("grand_canonical.cu");
@@ -177,18 +177,27 @@ impl GeneralGcProposal<'_> {
     /// The f64 endpoint rows contain old log magnitude and phase, new log
     /// magnitude and phase, and the log projection ratio.
     pub fn commit(self, exec: &RawExec<'_, '_>, endpoints: &DeviceBuffer) -> Result<()> {
+        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        self.commit_with(exec, endpoints, module.function(KERNELS[1])?)
+    }
+
+    fn commit_with(
+        self,
+        exec: &RawExec<'_, '_>,
+        endpoints: &DeviceBuffer,
+        commit: Function<'_, '_>,
+    ) -> Result<()> {
         let state = self.0;
         if endpoints.byte_len() != state.walkers as usize * 5 * size_of::<f64>() {
             return Err(invalid(
                 "acceptance requires five f64 endpoint values per walker",
             ));
         }
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
         let p = |buffer| exec.ptr(buffer).map(Arg::P);
         // SAFETY: each thread addresses one validated walker and endpoint row.
         unsafe {
             exec.launch(
-                module.function(KERNELS[1])?,
+                commit,
                 ((state.walkers as u32).div_ceil(THREADS), 1, 1),
                 THREADS,
                 0,

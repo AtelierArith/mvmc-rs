@@ -3,7 +3,7 @@ use super::{invalid, GeneralGcProposal, GeneralGcWalkers, THREADS};
 use mvmc_core::state::SlaterElmFlat;
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
-use tenferro_ext::raw_exec::{Arg, DeviceBuffer, RawExec};
+use tenferro_ext::raw_exec::{Arg, DeviceBuffer, Function, RawExec};
 use tenferro_tensor::Result;
 
 const SOURCE: &str = concat!(
@@ -15,7 +15,7 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("endpoints.cu"),
 );
-const KERNEL: &str = "gc_general_endpoints";
+pub(super) const KERNEL: &str = "gc_general_endpoints";
 
 /// Fixed pairing planes and per-walker endpoint scratch. Rebuild
 /// this object after changing the variational parameters or the walker count.
@@ -225,17 +225,27 @@ impl GeneralGcProposal<'_> {
         exec: &RawExec<'_, '_>,
         model: &mut GeneralGcEndpoints,
     ) -> Result<()> {
+        let module = crate::load_module(exec, SOURCE, &[KERNEL])?;
+        self.evaluate_with(exec, model, module.function(KERNEL)?)?;
+        self.commit(exec, model.values())
+    }
+
+    pub(super) fn evaluate_with(
+        &self,
+        exec: &RawExec<'_, '_>,
+        model: &mut GeneralGcEndpoints,
+        evaluate: Function<'_, '_>,
+    ) -> Result<()> {
         let state = &self.0;
         if state.walkers != model.walkers || state.orbitals != model.orbitals {
             return Err(invalid("GC endpoint workspace dimensions mismatch"));
         }
-        let module = crate::load_module(exec, SOURCE, &[KERNEL])?;
         let p = |buffer| exec.ptr(buffer).map(Arg::P);
         // SAFETY: validated index tables, one owned scratch plane per block,
         // and an even count at most orbitals for each of the two rows.
         unsafe {
             exec.launch(
-                module.function(KERNEL)?,
+                evaluate,
                 (state.walkers as u32, 1, 1),
                 THREADS,
                 0,
@@ -258,8 +268,7 @@ impl GeneralGcProposal<'_> {
                     Arg::I(model.spin),
                     Arg::I(i32::from(model.triplet)),
                 ],
-            )?;
+            )
         }
-        self.commit(exec, model.values())
     }
 }
