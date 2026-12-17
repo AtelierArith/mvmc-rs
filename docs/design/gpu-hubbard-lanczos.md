@@ -60,6 +60,9 @@ warmup and measurement counts over all walkers. Its eight fields count
 accepts with refresh, refreshed components, the three triggers (which
 can overlap), zero or nonfinite proposed amplitudes, direct recoveries
 and rollbacks. This GPU summary omits C's individual event records.
+[Indexed bins](gpu-resident-physcal.md#indexed-canonical-bins-1216)
+prefix each row with its zero-based bin number and include warmup only
+in the first row. BackFlow uses the same bin numbering for Q and B.
 
 C 1.5.0 closes the bin in `vmccal.c` before testing support. To reproduce,
 copy the inputs and restart from `tests/fixtures/lanczos2_809/real`.

@@ -192,8 +192,22 @@ size. Reweighted windows contribute raw weighted sums, including
 `weight * |E|²`, and zero-weight windows contribute zero. Each bin requires
 positive total weight. Only the status word and packed aggregates return
 to the host per successful bin. The C writer uses the loaded parameters.
-Resident window histories and GPU drift sidecars belong to the default
-window interface.
+With logging enabled, `sampler_drift_gpu.dat` records one summary per
+completed bin. Its bin field starts at zero, independently of
+`NDataIdxStart`, as in C's `SamplerRepairSetBin`. Component repair adds
+the bin ordinal before the eight counters used by the window report.
+Normal BackFlow emits a Q and B row per bin. The logging switches and
+defaults match the [window interface](gpu-hubbard-lanczos.md#sampling).
+Diagnostics are written before the support audit and alpha solve, so a
+failure retains the last measured bin's summary. The window interface
+keeps its original single summary and optional window histories.
+
+Only bin zero includes warmup. Each subsequent bin clears the eight
+component counters in the first 64 bytes of the device history, preserving
+per-walker references, minima, cached factors and XORWOW state. BackFlow
+summaries reset with the other measurement accumulators. Both logging
+paths add 64 bytes to the existing tenferro result download without
+additional host transfers or synchronizations.
 
 Tenferro 0.14's CUDA `TensorReduction::reduce_sum_read` and
 `reduce_sum_squares_read` accept a tensor and axes. Both produce a new
