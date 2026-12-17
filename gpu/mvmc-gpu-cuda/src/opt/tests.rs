@@ -1182,3 +1182,83 @@ fn resident_tenferro_products_preserve_opt_results_and_device_status() {
         );
     }
 }
+
+// Same four-site restart as the C 1.5.0 CPU regression for #1228.
+fn opt_lanczos_input(mode: i32) -> std::path::PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lanczos2_809/real/namelist.def");
+    scope_tests::edited_from(
+        &src,
+        &format!("opt-lanczos-{mode}"),
+        &[
+            ("modpara.def", "NVMCCalMode     1", "NVMCCalMode 0"),
+            (
+                "modpara.def",
+                "NLanczosMode    1",
+                &format!("NLanczosMode {mode}"),
+            ),
+            (
+                "modpara.def",
+                "NLanczosStep    2",
+                "NLanczosStep 1\nNLanczosSupportMode 1",
+            ),
+            ("modpara.def", "NExUpdatePath  0", "NExUpdatePath 1"),
+            ("modpara.def", "NVMCSample      256", "NVMCSample 64"),
+        ],
+    )
+}
+
+#[test]
+fn resident_lanczos_checks_calculation_mode_before_repair() {
+    let cfg = OptConfig::default();
+    for mode in 0..=2 {
+        let path = opt_lanczos_input(mode);
+        let restart = path.with_file_name("zqp_opt.dat");
+        let model = Model::prepare(&path, &cfg).unwrap();
+        assert!(!model.repair.enabled);
+        let phys = Model::prepare_physcal(&path, &cfg, Some(&restart));
+        if mode == 0 {
+            // Ordinary resident windows also accept an optimization model.
+            phys.unwrap();
+        } else {
+            let message = phys.err().expect("Lanczos on Opt input");
+            assert!(message.contains("NVMCCalMode=1"), "{message}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA; same XORWOW samples, energies and SR update with dormant Lanczos"]
+fn resident_opt_ignores_classical_lanczos() {
+    let run = |mode| {
+        let path = opt_lanczos_input(mode);
+        let cfg = OptConfig {
+            initial_def: InitialDef::Path(path.with_file_name("zqp_opt.dat")),
+            nsteps: 1,
+            ..Default::default()
+        };
+        let result = run_gpu_para_opt_from_namelist(&path, cfg).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        result
+    };
+    let plain = run(0);
+    assert_eq!((plain.seed, plain.samples_per_step), (2468, 64));
+    for mode in [1, 2] {
+        let got = run(mode);
+        assert_eq!(
+            (got.seed, got.samples_per_step),
+            (plain.seed, plain.samples_per_step)
+        );
+        // All three runs take the same path. Allow roundoff at the final
+        // normalization and reporting boundary.
+        close("energy", &got.energies, &plain.energies, 1e-13, 1e-13);
+        close(
+            "SR update",
+            &got.parameters,
+            &plain.parameters,
+            1e-13,
+            1e-13,
+        );
+    }
+}

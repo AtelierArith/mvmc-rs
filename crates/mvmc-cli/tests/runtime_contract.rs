@@ -1301,3 +1301,58 @@ fn physcal_cli_rejects_missing_declared_overlay() {
         "{err}"
     );
 }
+
+#[test]
+fn classical_lanczos_controls_leave_opt_on_the_c150_sr_path() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let source = fixtures.join("lanczos2_809/real");
+    let expected = fixtures.join("opt_lanczos_1228");
+    let dir = TestDir::new("opt-lanczos");
+    for entry in fs::read_dir(&source).unwrap().flatten() {
+        if entry.path().is_file() {
+            fs::copy(entry.path(), dir.0.join(entry.file_name())).unwrap();
+        }
+    }
+    for mode in 0..=2 {
+        let controls = fs::read_to_string(source.join("modpara.def"))
+            .unwrap()
+            .replace("NVMCCalMode     1", "NVMCCalMode 0")
+            .replace("NLanczosMode    1", &format!("NLanczosMode {mode}"))
+            .replace("NLanczosStep    2", "NLanczosStep 1\nNLanczosSupportMode 1")
+            .replace("NExUpdatePath  0", "NExUpdatePath 1")
+            .replace("NVMCSample      256", "NVMCSample 64");
+        fs::write(dir.0.join("modpara.def"), controls).unwrap();
+        let out = dir.0.join(format!("out-{mode}"));
+        let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+            .current_dir(&dir.0)
+            .args(["namelist.def", "zqp_opt.dat", "--out-dir"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "mode {mode}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(out.join("zvo_SRinfo.dat").is_file());
+        assert!(!fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains("_ls_")));
+        for (actual, reference) in [
+            ("zvo_out.dat", "zvo_out_001.dat"),
+            ("zqp_opt.dat", "zqp_opt.dat"),
+        ] {
+            // Single SR solve and normalization with different BLAS kernels.
+            // The Linux C/Rust restart difference was at most 5.56e-17.
+            numerical_comparison::assert_numeric_text(
+                &fs::read_to_string(out.join(actual)).unwrap(),
+                &fs::read_to_string(expected.join(reference)).unwrap(),
+                1e-13,
+                1e-13,
+                &[],
+                format!("NLanczosMode={mode} {actual}"),
+            );
+        }
+    }
+}

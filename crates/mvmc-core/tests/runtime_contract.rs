@@ -14,10 +14,11 @@ fn rejects_modpara_solver_controls_instead_of_discarding_them() {
         ("NSplitSize -1", "NSplitSize must be >= 1"),
         ("NLanczosMode 3", "NLanczosMode must be"),
         ("NLanczosMode -1", "NLanczosMode must be"),
-        ("NLanczosMode 1", "parameter optimization"),
+        ("NLanczosMode 1\nNLanczosEstimatorMode 1", "NVMCCalMode=1"),
         ("NSRCG 3\nNStore 0", "invalid in mVMC C"),
         ("NVMCCalMode 1", "PhysCal"),
         ("NSplitSize 2", "MPI group communicator"),
+        ("NSplitSize 2\nNLanczosMode 1", "MPI group communicator"),
         ("NVMCSample -1", "NVMCSample must be positive"),
         ("NExUpdatePath -1", "NExUpdatePath = -1 is not supported"),
     ] {
@@ -599,11 +600,11 @@ fn grouped_runtime_matrix_rejects_only_c_undefined_sr_cg() {
 
     data.modpara.lanczos_mode = 1;
     mvmc_core::validation::validate_phys_cal(&data).unwrap();
+    // C 1.5.0 ignores a classical first-step request in grouped Opt.
+    mvmc_core::validation::validate_para_opt(&data).unwrap();
+    data.i_flg_orbital_general = 1;
     let error = mvmc_core::validation::validate_para_opt(&data).unwrap_err();
-    assert!(
-        error.contains("Lanczos") || error.contains("NLanczosMode"),
-        "{error}"
-    );
+    assert!(error.contains("FSZ Lanczos"), "{error}");
 }
 
 #[test]
@@ -682,4 +683,35 @@ fn ex_update_path_validator_accepts_only_ported_paths() {
             );
         }
     }
+}
+
+#[test]
+fn optimization_validates_lanczos_controls_before_ignoring_the_estimator() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lanczos2_809/real/namelist.def");
+    let mut data = mvmc_expert_parsers::parse_expert_mode_files(path).unwrap();
+    data.modpara.vmc_calc_mode = 0;
+    data.modpara.lanczos_step = 1;
+    mvmc_core::validation::validate_para_opt(&data).unwrap();
+
+    let reject = |name: &str, change: fn(&mut ExpertModeData)| {
+        let mut input = data.clone();
+        change(&mut input);
+        let error = mvmc_core::validation::validate_para_opt(&input).unwrap_err();
+        assert!(error.contains(name), "{name}: {error}");
+    };
+    reject("NLanczosSupportMode", |d| {
+        d.modpara.lanczos_support_mode = 2
+    });
+    reject("NLanczosStep=2", |d| d.modpara.lanczos_step = 2);
+    reject("DLanczosGuideEps", |d| d.modpara.lanczos_guide_eps = 0.1);
+    reject("NLanczosEstimatorMode", |d| {
+        d.modpara.lanczos_estimator_mode = 1
+    });
+    reject("LsTrans", |d| {
+        d.ls_transfer_terms = d.transfer_terms.clone()
+    });
+    reject("LsInterAll", |d| {
+        d.namelist.push(("LsInterAll".into(), "ls.def".into()))
+    });
 }

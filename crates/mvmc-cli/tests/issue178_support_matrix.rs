@@ -164,14 +164,14 @@ fn grouped_matrix_rejections_reach_actual_cli_before_output_creation() {
             "heisenberg_chain_real",
             false,
             false,
-            vec![("NLanczosMode", 1)],
+            vec![("NLanczosMode", 3)],
             "NLanczosMode",
         ),
         (
             "heisenberg_chain_real",
             false,
             false,
-            vec![("NLanczosMode", 2)],
+            vec![("NLanczosMode", -1)],
             "NLanczosMode",
         ),
         (
@@ -293,5 +293,35 @@ fn parse_fixed_initial_and_overlay_failures_reach_cli_status_without_output() {
         assert!(!output.exists());
         assert_eq!(fs::read(&input).unwrap(), before);
         assert_eq!(fs::read(&fixed).unwrap(), fixed_before);
+    }
+}
+
+#[test]
+fn normal_spin_optimization_ignores_classical_lanczos_modes() {
+    for mode in [1, 2] {
+        let root = Owned::new();
+        let (input, fixed) = input(
+            &root.0,
+            "heisenberg_chain_real",
+            false,
+            &[("NLanczosMode", mode)],
+        );
+        let out = root.0.join("output");
+        let result = command(&input, &fixed, &out, false, false)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "mode {mode}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(out.join("zqp_opt.dat").is_file());
+        for entry in fs::read_dir(&out).unwrap() {
+            assert!(!entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("_ls_"));
+        }
     }
 }
