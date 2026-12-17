@@ -549,3 +549,35 @@ The real case reports a support mismatch. Strict mode stops after the
 support report and the experimental result is a biased diagnostic only.
 The complex case passes the support check. Separate native sampler tests
 check XORWOW repeatability and endpoint powers through order three.
+
+## Projected 8×8 AP/P square on RTX 3060 (#747)
+
+The test `lanczos_repair_tape_square_ap_p` uses the
+[fixed L8 input](../../gpu/mvmc-gpu-cuda/tests/fixtures/antiperiodic/README.md)
+with 64 electrons, 32 QP planes and all 512 hopping terms. It selects
+first-step Lanczos and experimental support reporting. Run from
+`gpu/mvmc-gpu-cuda` with CUDA configured.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate -E 'test(lanczos_repair_tape_square_ap_p)'
+```
+
+Seed 79 initializes 32 walkers with no warmup. Each walker receives one
+five-word proposal. CPU replay and CUDA accepted the same 13 moves with
+repair disabled and enabled. The smallest log-acceptance margin was 0.110.
+The CPU rebuilds each allowed first-hop configuration from its electron
+labels and evaluates its local energy to obtain the second power. The
+device uses tiled two-hop operators. The test also checks all 16 moments,
+the four pairs of block anchors and the final solve. The measurement
+scope had zero uploads or downloads and one terminal synchronization.
+
+| Quantity | CPU C-order endpoints | RTX 3060 endpoints |
+|---|---:|---:|
+| Energy | −70.854514673327 | −70.854514673339 |
+| Normalized variance | 0.08858083597254 | 0.08858083597264 |
+| Alpha | 0.15636537365463 | 0.15636537365540 |
+
+Both support audits passed. Both paths use the same host solver. These
+are deterministic checks of a short supplied tape. They do not establish
+equilibrated means, A100 performance or statistical agreement with a C run.
