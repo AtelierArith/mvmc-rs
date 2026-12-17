@@ -17,9 +17,7 @@ impl Broadcast {
         rank: usize,
     ) -> Result<Self, String> {
         let model = &live.model;
-        // The only derived coefficients in this scope are the projection
-        // prefix and Slater tables. OptTrans and RBM need additional refreshes.
-        if rank > 1 || model.complex || model.nopt != 0 || model.nrbm != 0 {
+        if rank > 1 || model.complex || model.nrbm != 0 {
             return Err("invalid two-device real Opt broadcast geometry".into());
         }
         let bytes = live
@@ -91,6 +89,26 @@ impl Broadcast {
                 exec.copy_device(parameters, base, bytes)?;
                 if prefix != 0 {
                     exec.copy_device(exec.ptr(projection)?, base, prefix)?;
+                }
+                // The model validates np >= nopt and nq == nopt * nfix.
+                // Reuse the gauge kernel's signed product on the same stream
+                // without transferring an expanded plane table.
+                let m = &live.model;
+                if m.nopt > 0 {
+                    exec.launch(
+                        module.function("opt_peer_weights")?,
+                        (1, 1, 1),
+                        1,
+                        0,
+                        &[
+                            Arg::P(exec.ptr(&live.resident.sampler.weights)?),
+                            Arg::P(tenferro_ext::raw_exec::at8(parameters, m.np - m.nopt)),
+                            Arg::P(exec.ptr(&live.buffers.fix)?),
+                            i(m.nopt),
+                            i(m.fix.len()),
+                            Arg::P(error),
+                        ],
+                    )?;
                 }
             }
         }

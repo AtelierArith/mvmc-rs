@@ -300,7 +300,7 @@ fn assert_stage(
         }
         // Distinct sector overlaps: the derivative columns are not degenerate.
         spread = spread.max(high - low);
-        // sum_i OptTrans_i O_i = 1 for each sample (C's layout breaks this, #370).
+        // sum_i OptTrans_i O_i = 1 for each sample (C 1.5 fixes the earlier layout, #370).
         assert!(
             (sum - 1.0).abs() <= 1e-10 * c.max(1.0),
             "{name} {stage} walker {w}: sum_i OptTrans_i O_i = {sum}"
@@ -461,8 +461,8 @@ fn resident_opt_opttrans_l128_matches_cpu_c_order() {
 /// an intervening differently seeded run, with zero explicit transfers and one
 /// stream synchronization for the whole warmup/optimization series. The
 /// OptTrans weights move and stay normalized. With the OptTrans flags cleared
-/// (C's effective `-o` contract: `GetInfoOptTrans` never writes the OptTrans
-/// component flags, `readdef.c:2814`) they keep their initial values.
+/// they keep their initial values. This control emulates the historical
+/// inactive flags. C 1.5 sets the real OptTrans flags in GetInfoOptTrans.
 #[test]
 #[ignore = "requires CUDA; 20-step OptTrans repeatability, transfers and timing"]
 fn resident_opt_opttrans_repeats_twenty_steps() {

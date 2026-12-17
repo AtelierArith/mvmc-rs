@@ -315,8 +315,11 @@ Set `NSplitSize=2` in modpara and run
 Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
 planes and at least two walkers dividing `NVMCSample`. Use path 0 or 1 with
-no local spins, weighted moves, OptTrans, DH, RBM, Twist, reweighting or
-sampler repair. For direct Opt see [two-device optimization](gpu-resident-opt.md#two-device-direct-opt-1244).
+no local spins, weighted moves, DH, RBM, Twist, reweighting or sampler repair.
+Real OptTrans is supported (#1250). The normalized restart weights stay
+fixed on both samplers and both observation states. A contiguous split
+may cut through an OptTrans sector. Each owned plane uses its full signed
+weight before the common overlap is reduced. For direct Opt see [two-device optimization](gpu-resident-opt.md#two-device-direct-opt-1244).
 
 Each device initializes the full chain with the same XORWOW seed and fills
 the same proposal tape. On each hop each device computes its own contiguous

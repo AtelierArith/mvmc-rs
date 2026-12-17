@@ -2,8 +2,10 @@
 use super::*;
 use crate::interval::IntervalResults;
 use crate::opt::{
-    complex_tests::download, dh_tests::tape,
-    physcal::lanczos_tests::corrected::four_electron_input, scope_tests::with_spinjastrow,
+    complex_tests::download,
+    dh_tests::{tape, Cpu},
+    physcal::lanczos_tests::corrected::four_electron_input,
+    scope_tests::with_spinjastrow,
     tests::close,
 };
 use std::fs;
@@ -105,7 +107,7 @@ fn split(
     (bins, next_words(engine, &mut worker.live))
 }
 
-fn compare(path: &Path, spin: bool, supplied: bool) {
+fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
     let config = OptConfig {
         walkers: Some(WALKERS),
         nsteps: WINDOWS,
@@ -123,7 +125,11 @@ fn compare(path: &Path, spin: bool, supplied: bool) {
         fs::write(&restart, fields.join(" ") + "\n").unwrap();
     }
     let model = Model::prepare_physcal(path, &config, Some(&restart)).unwrap();
-    assert_eq!(model.nq, 3);
+    assert_eq!(model.nq, if opttrans { 9 } else { 3 });
+    let mut cpu = opttrans.then(|| {
+        check_opttrans(&model);
+        Cpu::new(&model, &model.parameters)
+    });
     assert_eq!(model.nj != model.ncharge, spin);
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
     let weights = model.weights.clone();
@@ -187,6 +193,21 @@ fn compare(path: &Path, spin: bool, supplied: bool) {
                 .map(|row| row.iter().zip(&weights).map(|(p, w)| p * w).sum::<f64>())
                 .collect::<Vec<_>>()
         };
+        if let Some(cpu) = &mut cpu {
+            let expected: Vec<_> = root
+                .snapshot
+                .ele
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|row| {
+                    let sites = row.iter().map(|&r| i64::from(r)).collect::<Vec<_>>();
+                    cpu.factor(&sites)
+                })
+                .collect();
+            // Full CPU refactor against the nine incrementally updated planes.
+            close("CPU signed overlap", &signed(&pf), &expected, 1e-12, 1e-12);
+        }
         close(
             "signed overlap",
             &signed(&pf),
@@ -197,8 +218,8 @@ fn compare(path: &Path, spin: bool, supplied: bool) {
     }
 }
 
-fn run(spin: bool, supplied: bool) {
-    let path = four_electron_input(&format!("split-windows-{spin}-{supplied}"));
+fn input(tag: &str, spin: bool) -> PathBuf {
+    let path = four_electron_input(tag);
     let controls = path.with_file_name("modpara.def");
     let input = fs::read_to_string(&controls)
         .unwrap()
@@ -224,10 +245,15 @@ fn run(spin: bool, supplied: bool) {
         .filter(|line| line.split_whitespace().next() != Some("3"))
         .collect();
     fs::write(qp, lines.join("\n") + "\n").unwrap();
+    path
+}
+
+fn run(spin: bool, supplied: bool) {
+    let path = input(&format!("split-windows-{spin}-{supplied}"), spin);
     if spin {
-        with_spinjastrow(&path, |file| compare(file, true, supplied));
+        with_spinjastrow(&path, |file| compare(file, true, supplied, false));
     } else {
-        compare(&path, false, supplied);
+        compare(&path, false, supplied, false);
     }
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
@@ -244,4 +270,159 @@ fn two_gpu_three_windows_generated_xorwow() {
 fn two_gpu_three_windows_supplied_tape() {
     run(false, true);
     run(true, true);
+}
+
+fn opttrans_input(tag: &str) -> PathBuf {
+    let path = input(tag, false);
+    let controls = path.with_file_name("modpara.def");
+    let content = fs::read_to_string(&controls).unwrap();
+    fs::write(controls, content.replace("NMPTrans 3", "NMPTrans -3")).unwrap();
+
+    // Use antiperiodic translations in both tables. The second sector
+    // crosses the device partition and the third is not a cyclic shift.
+    let fixed = path.with_file_name("qptransidx.def");
+    let table = fs::read_to_string(&fixed).unwrap();
+    let signed: String = table
+        .lines()
+        .map(|row| {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            match fields.as_slice() {
+                [t, from, to, "1"]
+                    if from.parse::<usize>().unwrap() > to.parse::<usize>().unwrap() =>
+                {
+                    format!("{t} {from} {to} -1\n")
+                }
+                _ => format!("{row}\n"),
+            }
+        })
+        .collect();
+    fs::write(fixed, signed).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/guide_809/projected/opttrans.def");
+    let table = fs::read_to_string(source)
+        .unwrap()
+        .replace("1 3 0 1", "1 3 0 -1");
+    fs::write(path.with_file_name("opttrans.def"), table).unwrap();
+    let list = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{list}\nOptTrans opttrans.def\n")).unwrap();
+    let restart = path.with_file_name("zqp_opt.dat");
+    let record = fs::read_to_string(&restart).unwrap();
+    fs::write(
+        restart,
+        format!("{} 1 0 0 -0.21875 0 0 0.3125 0 0\n", record.trim_end()),
+    )
+    .unwrap();
+    path
+}
+
+fn check_opttrans(model: &Model) {
+    assert_eq!(model.nopt, 3);
+    assert_eq!(
+        mvmc_core::qp::translated_site(&model.data, 3, 1, 0, true),
+        (0, -1)
+    );
+    assert_eq!(
+        mvmc_core::qp::translated_site(&model.data, 3, 0, 1, true),
+        (0, -1)
+    );
+    let expected: Vec<_> = [1., -0.21875, 0.3125]
+        .into_iter()
+        .flat_map(|w| [w, 0.5 * w, -0.25 * w])
+        .collect();
+    close(
+        "sector-major weights",
+        &model.weights,
+        &expected,
+        0.,
+        f64::EPSILON,
+    );
+}
+
+#[test]
+fn two_gpu_opttrans_signed_planes_cpu() {
+    let path = opttrans_input("split-windows-opttrans-cpu");
+    let restart = path.with_file_name("zqp_opt.dat");
+    let model = Model::prepare_physcal(&path, &OptConfig::default(), Some(&restart)).unwrap();
+    check_opttrans(&model);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_opttrans_three_windows_both_tapes() {
+    let path = opttrans_input("split-windows-opttrans");
+    for supplied in [false, true] {
+        compare(&path, false, supplied, true);
+    }
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
+    let path = opttrans_input("split-windows-opttrans-indexed");
+    let run = |dir: &str| {
+        let out = path.with_file_name(dir);
+        fs::create_dir(&out).unwrap();
+        let config = PhysCalConfig {
+            walkers: Some(WALKERS),
+            seed: Some(79),
+            warmup: Some(WARMUP),
+            interval: Some(INTERVAL),
+            opt_para: Some(path.with_file_name("zqp_opt.dat")),
+            ..Default::default()
+        };
+        let input = mvmc_core::ExpertInput::parse_namelist(&path).unwrap();
+        assert_eq!(
+            run_gpu_phys_cal_bins(input, config, &out, false).unwrap(),
+            2
+        );
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 10);
+        out
+    };
+    let single = run("single");
+    let controls = path.with_file_name("modpara.def");
+    let content = fs::read_to_string(&controls).unwrap();
+    assert!(content.contains("NSplitSize     1"));
+    fs::write(
+        controls,
+        content.replace("NSplitSize     1", "NSplitSize 2"),
+    )
+    .unwrap();
+    let split = run("split");
+    let repeat = run("repeat");
+    for index in 1..=2 {
+        for (suffix, count) in [
+            ("out", 6),
+            ("var", 3 * (2 + 17 + 3)),
+            ("cisajs", 9 * 6),
+            ("cisajscktalt", 11 * 10),
+            ("cisajscktaltex", 7 * 2),
+        ] {
+            let read = |dir: &Path| {
+                let file = dir.join(format!("zvo_{suffix}_{index:03}.dat"));
+                let values: Vec<f64> = fs::read_to_string(file)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|s| s.parse().unwrap())
+                    .collect();
+                assert_eq!(values.len(), count);
+                values
+            };
+            let actual = read(&split);
+            // Same full refactor vs incremental bound as the in-memory comparison.
+            close(suffix, &actual, &read(&single), 1e-12, 1e-12);
+            close(suffix, &actual, &read(&repeat), 1e-14, 1e-14);
+            if suffix == "var" {
+                close(
+                    "OptTrans record",
+                    &actual[count - 9..],
+                    &[1., 0., 0., -0.21875, 0., 0., 0.3125, 0., 0.],
+                    1e-14,
+                    1e-14,
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
