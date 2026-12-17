@@ -121,3 +121,57 @@ fn lanczos_support_reports_all_c_outcomes_in_both_modes() {
         }
     }
 }
+
+#[test]
+fn first_step_normalizes_moments_and_corrected_green_with_c_reciprocal() {
+    // Forty equally weighted powers, alternating +1 and -1, give H1=H3=0
+    // and H2=H4=1. Both anchors are one in each eight-sample block.
+    let mut sums = [0.; lanczos::OUTPUT];
+    for j in [0, 3, 5, 6, 9, 10, 12, 15] {
+        sums[j] = 40.;
+    }
+    sums[16..26].fill(8.);
+    let first = lanczos::finish(1, SupportMode::Strict, 40, &sums, |_, _| Ok(())).unwrap();
+    let tol = 8. * f64::EPSILON;
+    assert!((first.estimate.alpha + 1.).abs() <= tol);
+    assert!((first.estimate.energy + 1.).abs() <= tol);
+    assert!((first.moments[3] - 1.).abs() <= tol);
+    let ops = Operators {
+        ops: vec![],
+        n_energy: 0,
+        n_one: 1,
+        n_two: 0,
+        n_body: 0,
+        n_ex: 0,
+    };
+    // In C average.c, 3 * invW cancels (1 * invW + 2 * invW)
+    // for invW = 1/40. Dividing the terms separately loses that
+    // cancellation. Scale by an exact power of two to expose it.
+    // Only the fourth block survives, with denominator 1 + alpha² = 2.
+    let scale = 2_f64.powi(55);
+    let real = [3. * scale, scale, 2. * scale, 40.];
+    let complex = real.map(|v| [v, -v]);
+    for (values, is_complex) in [(&real[..], false), (complex.as_flattened(), true)] {
+        let green = CorrectedGreen::finish(&first, &ops, values, 40., is_complex);
+        assert!((green.one[0] - 0.5).abs() <= tol);
+        if is_complex {
+            assert!((green.one_imag[0] + 0.5).abs() <= tol);
+        }
+    }
+}
+
+#[test]
+fn first_step_normalizes_before_testing_the_singular_alpha_equation() {
+    // Twenty-three local powers (1,3,9) followed by ten (1,0,0).
+    // The normalized H2² and H1*H3 agree in C's reciprocal order,
+    // so CalculateEne must stop at the singular alpha equation.
+    let mut sums = [0.; lanczos::OUTPUT];
+    sums[0] = 33.;
+    for (j, sum) in sums[1..16].iter_mut().enumerate() {
+        *sum = 23. * 3_f64.powi((j + 1).count_ones() as i32);
+    }
+    // The four blocks contain 9, 8, 6 and 0 nonzero powers.
+    sums[16..24].copy_from_slice(&[81., 81., 72., 72., 54., 54., 0., 0.]);
+    let error = lanczos::finish(1, SupportMode::Strict, 33, &sums, |_, _| Ok(())).unwrap_err();
+    assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+}
