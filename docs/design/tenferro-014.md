@@ -40,6 +40,38 @@ triangle via transpose, corrects the Pfaffian sign and distinguishes the
 true batch inverse from the negated sampler inverse. A failed provider call
 restores the input before C-order recovery for the pivot status.
 
+### Sampled SR-CG output (#1218)
+
+`TenferroSr::cg_local_product` keeps the vector-first contraction from #753.
+The second contraction uses `dot_general_read_into` to overwrite the solver
+vector, removing the explicit output tensor and slice copy. The intermediate
+vector still belongs to tenferro. Complex inputs stack the real and imaginary
+columns, so the contraction uses twice the listed sample count.
+
+Build the same example with `src/sr/tenferro.rs` from `6ecd7e84` and with
+the borrowed output. Run each pair in forward and reverse order.
+
+```sh
+cargo build --locked --profile test-fast -p mvmc-core --example cg_product_benchmark
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 8 target/test-fast/examples/cg_product_benchmark
+```
+
+Each number is the median time in ns per product over 11 batches following
+20 warmups. The example checks that each operand is uploaded once.
+Measurements used Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1 and tenferro
+0.14.0's serial native CPU engine. The first two runs per variant used
+logical CPU 8 and the last two used CPU 16.
+
+| Components × samples | Input | Products per batch | Owned output (ns) | Borrowed output (ns) |
+| --- | --- | ---: | --- | --- |
+| 37 × 90 | Real | 4000 | 15021, 14806, 15230, 13996 | 21213, 14592, 15909, 15232 |
+| 37 × 90 | Complex | 4000 | 22195, 22289, 21393, 24072 | 36170, 22531, 23136, 24497 |
+| 256 × 1024 | Real | 200 | 561608, 548566, 555439, 550980 | 1227493, 509584, 513688, 522211 |
+| 256 × 1024 | Complex | 200 | 1078669, 1084851, 1140914, 2356390 | 2513940, 1009377, 1023421, 1068824 |
+
+The shared host showed large timing variation in both variants. Small cases
+sometimes slowed down. These measurements do not establish a general speedup.
+
 ## Resident CUDA
 
 [Grand-canonical SR cofactors](gpu-grand-canonical.md#paired-cofactor-benchmark-1208)
