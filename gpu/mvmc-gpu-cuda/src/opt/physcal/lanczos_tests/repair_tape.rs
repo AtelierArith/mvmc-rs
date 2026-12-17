@@ -4,6 +4,13 @@ use super::*;
 use crate::opt::tests::close;
 use mvmc_core::sampling::repair::{repair_kappa, RepairSettings, SamplerRepair};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Fixture {
+    Small,
+    SingleBond,
+    Square,
+}
+
 const WALKERS: usize = 32;
 const STEPS: usize = 12;
 
@@ -90,7 +97,7 @@ fn check_measurement(
     state: &State,
     cpu: &mut Cpu,
     cfg: &[i32],
-    wide: bool,
+    fixture: Fixture,
 ) -> Result<(), String> {
     let ops = Operators::prepare(&state.model)?;
     let m = Measurement::prepare(backend, ops, state, false)?;
@@ -117,11 +124,13 @@ fn check_measurement(
     let mut moments = [Complex64::ZERO; 16];
     let mut blocks = [0.; 8];
     for (w, row) in cfg.chunks_exact(2 * state.model.ne).enumerate() {
-        let (a, b) = if wide {
-            wide_powers(cpu, row)
-        } else {
-            let ip = amplitude(cpu, row);
-            (power(cpu, row, 1) / ip, power(cpu, row, 2) / ip)
+        let (a, b) = match fixture {
+            Fixture::Square => square_powers(cpu, row),
+            Fixture::SingleBond => wide_powers(cpu, row),
+            Fixture::Small => {
+                let ip = amplitude(cpu, row);
+                (power(cpu, row, 1) / ip, power(cpu, row, 2) / ip)
+            }
         };
         // Same endpoint bounds as the Hubbard tape. The wide input has
         // just one bond and its reverse and never chains rank updates.
@@ -141,6 +150,36 @@ fn check_measurement(
     // Products through fourth order and ordered sums of 32 samples.
     close("QQQQ", &actual[..16], &moments.map(|z| z.re), 5e-11, 5e-11);
     close("M02/M11 blocks", &actual[16..24], &blocks, 5e-11, 5e-11);
+    if fixture == Fixture::Square {
+        let mut reference = [0.; 24];
+        reference[..16].copy_from_slice(&moments.map(|z| z.re));
+        reference[16..].copy_from_slice(&blocks);
+        let finish = |sums: &[f64]| {
+            lanczos::finish(1, SupportMode::Experimental, WALKERS, sums, |_, _| Ok(()))
+        };
+        let cpu = finish(&reference)?;
+        let gpu = finish(actual)?;
+        assert_eq!(gpu.support.status, cpu.support.status);
+        assert_eq!((gpu.support.sample_count, gpu.support.block_count), (32, 4));
+        let values =
+            |r: &lanczos::FirstStep| [r.estimate.energy, r.estimate.variance, r.estimate.alpha];
+        eprintln!(
+            "repair={} status={:?} E, variance, alpha: GPU {:?}, CPU {:?}",
+            state.model.repair.enabled,
+            gpu.support.status,
+            values(&gpu),
+            values(&cpu)
+        );
+        // Compare the selected root and normalized variance at the same
+        // bounds as the moments feeding the shared CPU solve.
+        close(
+            "square estimate",
+            &values(&gpu),
+            &values(&cpu),
+            5e-11,
+            5e-11,
+        );
+    }
     Ok(())
 }
 
@@ -148,7 +187,7 @@ fn replay(
     backend: &mut CudaEngine,
     path: &Path,
     params: Option<&Path>,
-    wide: bool,
+    fixture: Fixture,
 ) -> Result<(), String> {
     let config = OptConfig {
         walkers: Some(WALKERS),
@@ -158,7 +197,7 @@ fn replay(
         seed: Some(79),
         ..Default::default()
     };
-    let words = tape(WALKERS, if wide { 1 } else { STEPS });
+    let words = tape(WALKERS, if fixture == Fixture::Small { STEPS } else { 1 });
     let mut baseline = None;
     for enabled in [false, true] {
         let mut model = Model::prepare_physcal(path, &config, params)?;
@@ -172,9 +211,15 @@ fn replay(
         state.resident.delayed_updates = false;
         state.initialize(backend)?;
         let geom = state.resident.sampler.geom;
-        if wide {
+        if fixture == Fixture::SingleBond {
             assert_eq!((geom.n, geom.nqp), (64, 1));
             assert!(geom.block().min(128) as usize / geom.qp_groups() > 32);
+        }
+        if fixture == Fixture::Square {
+            assert_eq!(
+                (geom.n, geom.nqp, state.model.data.modpara.nmp_trans),
+                (64, 32, -4)
+            );
         }
         let mut cfg = state.resident.snapshot(backend)?.ele;
         assert_eq!(&cfg, baseline.get_or_insert_with(|| cfg.clone()));
@@ -199,7 +244,7 @@ fn replay(
                 1,
                 // A rejected small-system endpoint may have a zero pivot.
                 |cpu, row| {
-                    if wide {
+                    if fixture != Fixture::Small {
                         direct(cpu, row)
                     } else {
                         overlap(cpu, row)
@@ -207,6 +252,13 @@ fn replay(
                 },
             );
             assert!(margin > 1e-9);
+            if fixture == Fixture::Square {
+                eprintln!(
+                    "square accepted={} margin={margin:e}",
+                    accepted.iter().sum::<i32>()
+                );
+                assert!(accepted.contains(&1) && accepted.contains(&0));
+            }
             state.resident.advance_with_tape(backend, packet)?;
             let snap = state.resident.snapshot(backend)?;
             assert_eq!(snap.ele, next);
@@ -233,12 +285,12 @@ fn replay(
             }
             cfg = next;
         }
-        if enabled && geom.nqp > 1 {
+        if enabled && geom.nqp > 1 && fixture == Fixture::Small {
             let refreshed: u64 = histories.iter().map(SamplerRepair::refresh_total).sum();
             eprintln!("SP component refreshes: {refreshed}");
             assert!(refreshed > 0, "no SP refresh");
         }
-        if wide {
+        if fixture == Fixture::SingleBond {
             // Ensure the off-diagonal T and T² terms contribute.
             assert!(cfg.chunks_exact(geom.n).any(|row| row[..geom.ne]
                 .iter()
@@ -246,7 +298,7 @@ fn replay(
                 .count()
                 == 1));
         }
-        check_measurement(backend, &state, &mut cpu, &cfg, wide)?;
+        check_measurement(backend, &state, &mut cpu, &cfg, fixture)?;
     }
     Ok(())
 }
@@ -261,12 +313,73 @@ fn lanczos_repair_tape_matches_cpu() {
             let text = fs::read_to_string(&file).unwrap();
             fs::write(file, text.replace("NExUpdatePath  0", "NExUpdatePath  1")).unwrap();
             let params = (!sp).then(|| path.with_file_name("zqp_opt.dat"));
-            replay(backend, &path, params.as_deref(), false)?;
+            replay(backend, &path, params.as_deref(), Fixture::Small)?;
             fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
         Ok(())
     })
     .unwrap();
+}
+
+// Rebuild each first-hop endpoint on CPU. The second action uses the CPU
+// local energy there, independent of the device's two-hop inverse formula.
+fn square_powers(cpu: &mut Cpu, row: &[i32]) -> (f64, f64) {
+    fn endpoint(cpu: &mut Cpu, row: &[i32]) -> (f64, f64) {
+        let (idx, cfg, num) = arrays(row, 64, 32);
+        let cnt = cpu.counts(&num);
+        let ip = cpu.factor(&idx);
+        let energy = mvmc_core::observables::calculate_local_energy(
+            ip.into(),
+            &cpu.data,
+            &mut cpu.state,
+            &idx,
+            &cfg,
+            &num,
+            &cnt,
+        );
+        (
+            ip * mvmc_core::sampling::log_proj_val(&cnt, &cpu.data).exp(),
+            energy.re,
+        )
+    }
+
+    let (psi, h1) = endpoint(cpu, row);
+    let (_, _, num) = arrays(row, 64, 32);
+    let mut h2 = mvmc_core::observables::calculate_hamiltonian_diagonal(&num, &cpu.data).re * h1;
+    for t in cpu.data.transfer_terms.clone() {
+        let mut moved = row.to_vec();
+        let base = 32 * t.spin1.as_code() as usize;
+        let spin = &mut moved[base..base + 32];
+        if spin.contains(&(t.site1 as i32)) {
+            continue;
+        }
+        if let Some(slot) = spin.iter_mut().find(|s| **s == t.site2 as i32) {
+            *slot = t.site1 as i32;
+            let (phi, local) = endpoint(cpu, &moved);
+            h2 -= t.value.re * (phi / psi) * local;
+        }
+    }
+    (h1, h2)
+}
+
+#[test]
+#[ignore = "requires CUDA; L8 AP/P projected Hubbard powers with and without repair"]
+fn lanczos_repair_tape_square_ap_p() {
+    let path = edited_from(
+        &crate::opt::antiperiodic_tests::square_input(),
+        "ls-square-ap",
+        &[(
+            "modpara.def",
+            "NLanczosMode   0",
+            "NLanczosMode   1\nNLanczosSupportMode 1",
+        )],
+    );
+    let params = path.with_file_name("zqp_opt.dat");
+    with_runtime(0, |backend| {
+        replay(backend, &path, Some(&params), Fixture::Square)
+    })
+    .unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 // With one Hermitian up-spin bond (t=1), T^2 returns to the source
@@ -313,7 +426,10 @@ fn lanczos_repair_tape_multiwarp_measurement() {
         rows.replace("NTransfer     256", "NTransfer       2") + "\n",
     )
     .unwrap();
-    with_runtime(0, |backend| replay(backend, &path, None, true)).unwrap();
+    with_runtime(0, |backend| {
+        replay(backend, &path, None, Fixture::SingleBond)
+    })
+    .unwrap();
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
