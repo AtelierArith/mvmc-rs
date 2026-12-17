@@ -603,7 +603,7 @@ impl ResidentInterval {
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
-        let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let module = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         // Starting window <= nsite. The first rebuild may be after one hop;

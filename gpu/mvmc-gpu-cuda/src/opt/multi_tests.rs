@@ -4,7 +4,7 @@ use super::tests::{close, sr_backward_error};
 use super::*;
 use tenferro_ext::raw_exec::raw_exec_counters;
 
-fn continuation(engine: &mut CudaEngine, state: &mut State) -> Vec<u32> {
+pub(super) fn continuation(engine: &mut CudaEngine, state: &mut State) -> Vec<u32> {
     with_raw_exec(engine, "multi.continuation", |exec| {
         let mut data = exec.alloc_bytes(16 * 4)?;
         state.resident.rng.fill_u32(exec, &mut data, 16)?;

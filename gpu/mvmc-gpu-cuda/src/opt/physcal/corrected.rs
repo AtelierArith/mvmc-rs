@@ -121,8 +121,8 @@ impl Device {
         window: usize,
         ls: &lanczos::Device,
     ) -> tenferro_tensor::Result<()> {
-        let module = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
-        let operators = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let operators = crate::resident_module(exec, SOURCE, KERNELS)?;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let grid = |n: usize| (n.div_ceil(128) as u32, 1, 1);
         let w = state.resident.sampler.geom.walkers;

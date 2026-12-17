@@ -605,3 +605,82 @@ fn resident_tape_chunks_match_single_fill() {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires CUDA, more windows than the default pending resource budget"]
+fn long_canonical_streams_share_tenferro_modules() {
+    use crate::opt::{
+        complex_tests::download, multi_tests::continuation, scope_tests::edited_from,
+    };
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lanczos2_809/real/namelist.def");
+    let path = edited_from(
+        &source,
+        "long-canonical",
+        &[
+            ("modpara.def", "NLanczosMode    1", "NLanczosMode    0"),
+            ("modpara.def", "NLanczosStep    2", "NLanczosStep    1"),
+        ],
+    );
+    let restart = path.with_file_name("zqp_opt.dat");
+    let windows = 1100;
+    let mut cfg = OptConfig {
+        walkers: Some(1),
+        nsteps: windows,
+        ..Default::default()
+    };
+    let model = Model::prepare_physcal(&path, &cfg, Some(&restart)).unwrap();
+    let ops = Operators::prepare(&model).unwrap();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut phys = State::prepare_with_derivatives(&mut engine, model, &cfg, false).unwrap();
+    phys.resident.delayed_updates = false;
+    phys.initialize(&mut engine).unwrap();
+    let mut measurement = Measurement::prepare(&mut engine, ops, &phys, false).unwrap();
+    let check_traffic = |before| {
+        let t = raw_exec_counters() - before;
+        assert_eq!(
+            (t.upload_calls, t.download_calls, t.synchronizations),
+            (0, 0, 1)
+        );
+    };
+    let before = raw_exec_counters();
+    measurement.run(&mut engine, &mut phys).unwrap();
+    check_traffic(before);
+    let result = measurement.result(&mut engine, &phys).unwrap();
+    assert_eq!(result.energy_windows.len(), windows);
+
+    let params = path.with_file_name("modpara.def");
+    let text = std::fs::read_to_string(&params).unwrap();
+    std::fs::write(
+        params,
+        text.replace("NVMCCalMode     1", "NVMCCalMode     0"),
+    )
+    .unwrap();
+    cfg.nsteps = 1;
+    cfg.samples_per_walker = windows;
+    cfg.initial_def = InitialDef::Path(restart);
+    let model = Model::prepare(&path, &cfg).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let mut opt = State::prepare(&mut engine, model, &cfg).unwrap();
+    opt.initialize(&mut engine).unwrap();
+    let before = raw_exec_counters();
+    opt.run(&mut engine).unwrap();
+    check_traffic(before);
+    let step = opt.result(&mut engine).unwrap();
+    assert_eq!(step.samples_per_step, windows);
+    // One walker, same restart and proposal stream. Compare every saved
+    // energy before the two different reductions, then the RNG continuation.
+    let energies = with_raw_exec(&mut engine, "long.energies", |exec| {
+        download::<f64>(exec, &opt.buffers.local_energy, windows)
+    })
+    .unwrap();
+    for (window, energy) in result.energy_windows.iter().zip(energies) {
+        close(window.energy, energy);
+    }
+    close(result.energy, step.energies[0]);
+    assert_eq!(
+        continuation(&mut engine, &mut phys),
+        continuation(&mut engine, &mut opt)
+    );
+}

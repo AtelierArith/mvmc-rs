@@ -515,7 +515,7 @@ impl Measurement {
         window: usize,
     ) -> tenferro_tensor::Result<()> {
         debug_assert!(window < state.steps);
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
         // C VMCMainCal refactors sampled positions before measuring. A
         // carried plane can dominate the spin-projected overlap after
         // rank updates (#746). Refresh on device, as for SpinJastrow
@@ -608,7 +608,7 @@ impl Measurement {
         }
         // SAFETY: all dimensions were checked before allocation.
         unsafe {
-            let reduce = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+            let reduce = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
             exec.launch(
                 reduce.function(if state.model.complex {
                     "physcal_reduce_c"
