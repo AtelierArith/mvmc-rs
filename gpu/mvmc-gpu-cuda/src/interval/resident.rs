@@ -560,10 +560,30 @@ impl ResidentInterval {
         .map_err(|e| e.to_string())
     }
 
-    fn tape(&self) -> (&DeviceBuffer, usize) {
+    pub(crate) fn tape(&self) -> (&DeviceBuffer, usize) {
         self.projected_tape
             .as_ref()
             .map_or((&self.sampler.tape, 5), |t| (&t.buffer, t.words_per_move))
+    }
+
+    /// A hop contains one complete proposal packet for every walker.
+    /// tape_hops validated the byte stride at allocation time.
+    pub(crate) fn tape_geometry(&self) -> (usize, usize) {
+        let (buffer, width) = self.tape();
+        let stride = self.sampler.geom.walkers * width;
+        (stride, buffer.byte_len() / size_of::<u32>() / stride)
+    }
+
+    fn fill_random_tape(
+        &mut self,
+        exec: &RawExec<'_, '_>,
+        words: usize,
+    ) -> tenferro_tensor::Result<()> {
+        let tape = self
+            .projected_tape
+            .as_mut()
+            .map_or(&mut self.sampler.tape, |p| &mut p.buffer);
+        self.rng.fill_u32(exec, tape, words)
     }
 
     pub(crate) fn enqueue_random(
@@ -577,16 +597,10 @@ impl ResidentInterval {
         }
         // Fill complete hops in the original word/walker/hop order. One
         // tenferro stream orders cuRAND, sampling, rebuilds and the next fill.
-        let (buffer, width) = self.tape();
-        let words_per_hop = self.sampler.geom.walkers * width;
-        let capacity = buffer.byte_len() / 4 / words_per_hop;
+        let (words_per_hop, capacity) = self.tape_geometry();
         for first in (0..hops).step_by(capacity) {
             let chunk = capacity.min(hops - first);
-            let tape = self
-                .projected_tape
-                .as_mut()
-                .map_or(&mut self.sampler.tape, |p| &mut p.buffer);
-            self.rng.fill_u32(exec, tape, chunk * words_per_hop)?;
+            self.fill_random_tape(exec, chunk * words_per_hop)?;
             self.enqueue_hops_chunk(exec, chunk, first == 0)?;
         }
         Ok(())

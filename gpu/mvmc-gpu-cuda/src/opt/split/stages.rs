@@ -18,6 +18,7 @@ struct Products {
 }
 
 struct Trace {
+    packets: Vec<u32>,
     labels: Vec<i32>,
     accepted: Vec<i32>,
     next: Vec<u32>,
@@ -62,6 +63,59 @@ fn local_packets(m: &Model, initial: &[i32], words: &mut [u32]) {
     }
 }
 
+// One up and one down on four sites. Include both an occupied retry
+// followed by a legal destination, and an empty destination only beyond
+// the C retry cap. Set u=0 at the actual decision word for valid moves.
+fn projected_packets(path: i32, initial: &[i32], words: &mut [u32]) -> (Vec<i32>, Vec<i32>) {
+    let (start, width) = match path {
+        4 => (2, 21),
+        5 => (3, 22),
+        6 => (1, 20),
+        _ => unreachable!(),
+    };
+    assert_eq!(words.len(), initial.len() / 2 * width);
+    let mut labels = initial.to_vec();
+    let mut counts = Vec::new();
+    for (w, (row, packet)) in labels
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(words.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let spin = w % 2;
+        let empty = (0..4).find(|r| !row.contains(r)).unwrap();
+        packet.fill(0);
+        if path == 5 && w % 3 == 0 {
+            packet[2] = (spin as u32) << 31;
+            row.swap(0, 1);
+            counts.push(1);
+            continue;
+        }
+        if path == 5 {
+            packet[0] = u32::MAX;
+        }
+        if path != 6 {
+            packet[start - 1] = (spin as u32) << 31;
+        }
+        if w % 3 == 1 {
+            packet[start..width - 2].fill(row[0] as u32);
+            packet[width - 2] = empty as u32;
+            counts.push(0);
+        } else {
+            packet[start] = row[0] as u32;
+            packet[start + 1] = empty as u32;
+            if path == 6 {
+                row.fill(empty);
+            } else {
+                row[spin] = empty;
+            }
+            counts.push(1);
+        }
+    }
+    (labels, counts)
+}
+
 fn replay(
     model: Model,
     cfg: &OptConfig,
@@ -75,7 +129,16 @@ fn replay(
     let windows = cfg.samples_per_walker;
     let samples = walkers * windows;
     let hops = worker.live.interval;
-    let mut words = tape(samples, hops);
+    let projected = worker.live.model.projected_path;
+    let width = worker.live.resident.tape().1;
+    let length = samples * hops * width;
+    let mut words = tape(length.div_ceil(5), 1);
+    words.truncate(length);
+    let expected_move = (projected != 0 && supplied && windows == 1).then(|| {
+        let initial = worker.live.resident.snapshot(&mut engine).unwrap().ele;
+        tests::assert_projected(&worker.live.model, &initial);
+        projected_packets(projected, &initial, &mut words)
+    });
     let local = worker.live.model.localspins.contains(&1);
     let initial = ((local || worker.live.model.nrbm > 0) && (supplied || windows == 1))
         .then(|| worker.live.resident.snapshot(&mut engine).unwrap().ele);
@@ -101,7 +164,7 @@ fn replay(
     } else {
         let live = &mut worker.live;
         let detached = tests::detached(&mut engine, live);
-        for (window, chunk) in words.chunks_exact(walkers * hops * 5).enumerate() {
+        for (window, chunk) in words.chunks_exact(walkers * hops * width).enumerate() {
             if supplied {
                 live.resident.advance_with_tape(&mut engine, chunk).unwrap();
             } else {
@@ -122,6 +185,28 @@ fn replay(
     let live = &mut worker.live;
     let labels = live.resident.snapshot(&mut engine).unwrap().ele;
     let accepted = live.resident.accepted(&mut engine).unwrap();
+    let packets = if projected != 0 {
+        tests::assert_projected(&live.model, &labels);
+        if let Some((expected, counts)) = expected_move {
+            assert_eq!(labels, expected);
+            assert_eq!(accepted, counts);
+        }
+        // These tiny intervals fit in one tape allocation. Inspect the
+        // entire final window, including unused candidate retry words.
+        let len = walkers * hops * width;
+        let (buffer, _) = live.resident.tape();
+        assert!(len * 4 <= buffer.byte_len());
+        let last = with_raw_exec(&mut engine, "split.projected.packets", |exec| {
+            download::<u32>(exec, buffer, len)
+        })
+        .unwrap();
+        if supplied {
+            assert_eq!(last, words[length - len..]);
+        }
+        last
+    } else {
+        Vec::new()
+    };
     let theta = hidden_fields(&mut engine, live);
     if local {
         assert_local_spins(&live.model, &labels);
@@ -313,17 +398,17 @@ fn replay(
             );
         }
     }
-    if let Some(p) = products.as_ref().filter(|_| local) {
+    if let Some(p) = products.as_ref().filter(|_| local || projected != 0) {
         let m = &live.model;
         let mut cpu = Cpu::new(m, &m.parameters);
         // The final full-plane columns use the live labels before the SR
-        // update. Compare the four signed planes with fresh CPU factors.
+        // update. Compare the signed planes with fresh CPU factors.
         for (w, row) in labels.chunks_exact(2 * m.ne).enumerate() {
             let sample = samples - walkers + w;
             let e = cpu.evaluate(row);
-            close("local-spin E", &[p.e[sample]], &[e.energy], 1e-12, 1e-12);
+            close("constrained E", &[p.e[sample]], &[e.energy], 1e-12, 1e-12);
             close(
-                "local-spin O",
+                "constrained O",
                 &p.o[sample * np..][..np],
                 &e.derivatives,
                 1e-12,
@@ -377,6 +462,7 @@ fn replay(
         }
     }
     Trace {
+        packets,
         labels,
         accepted,
         next,
@@ -424,7 +510,7 @@ fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
         ..tests::config()
     };
     let model = Model::prepare(&path, &cfg).unwrap();
-    if supplied && windows == 1 && model.localspins.contains(&1) {
+    if supplied && windows == 1 && (model.localspins.contains(&1) || model.projected_path != 0) {
         cfg.interval = Some(1);
     }
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -441,6 +527,7 @@ fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
     });
     assert!(baseline.accepted.iter().any(|&a| a > 0));
     for trace in [&left, &right] {
+        assert_eq!(trace.packets, baseline.packets);
         assert_eq!(trace.labels, baseline.labels);
         assert_eq!(trace.accepted, baseline.accepted);
         assert_eq!(trace.next, baseline.next);
@@ -534,6 +621,22 @@ fn two_gpu_dh_direct_stages() {
                 3,
                 supplied,
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices for projected packets and direct SR"]
+fn two_gpu_projected_direct_stages() {
+    for update in 4..=6 {
+        for supplied in [true, false] {
+            for windows in [1, 3] {
+                compare(
+                    tests::projected_input("two-gpu-projected-stages", update, 1),
+                    windows,
+                    supplied,
+                );
+            }
         }
     }
 }

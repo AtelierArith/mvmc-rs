@@ -64,13 +64,16 @@ fn single(
         Measurement::prepare_output(engine, operators, &state, Output::IndexedBin).unwrap();
     let rbm = state.model.nrbm > 0;
     let local = state.model.localspins.contains(&1);
-    let mut reference = (rbm || local || state.model.n2 + state.model.n4 > 0)
+    let projected = state.model.projected_path != 0;
+    let width = packet_width(&state.model);
+    assert_eq!(state.resident.tape().1, width);
+    let mut reference = (rbm || local || projected || state.model.n2 + state.model.n4 > 0)
         .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
         let mut expected = vec![0.; measure.operators.rows() + 1];
-        let initial = if !rbm && !local && reference.is_some() && supplied.is_some() {
+        let initial = if !rbm && !local && !projected && reference.is_some() && supplied.is_some() {
             Some(state.resident.snapshot(engine).unwrap().ele)
         } else {
             None
@@ -88,7 +91,7 @@ fn single(
                 live.sampler.total_hops = hops;
                 let start = (rbm || local).then(|| live.snapshot(engine).unwrap().ele);
                 if let Some(words) = supplied {
-                    let (head, tail) = words.split_at(5 * WALKERS * hops);
+                    let (head, tail) = words.split_at(width * WALKERS * hops);
                     live.advance_with_tape(engine, head).unwrap();
                     supplied = Some(tail);
                 } else {
@@ -97,7 +100,7 @@ fn single(
                 if let (Some(start), Some(cpu)) = (start, &mut reference) {
                     // Both the generated and supplied packets fit in a single fill.
                     let words = with_raw_exec(engine, "split.window.tape", |exec| {
-                        download::<u32>(exec, &live.sampler.tape, 5 * WALKERS * hops)
+                        download::<u32>(exec, live.tape().0, width * WALKERS * hops)
                     })
                     .unwrap();
                     if local {
@@ -133,6 +136,7 @@ fn single(
             }
             if let Some(cpu) = &mut reference {
                 let current = state.resident.snapshot(engine).unwrap();
+                assert_sector(&state.model, &current.ele);
                 accumulate_cpu(cpu, &current.ele, &mut expected);
             }
             with_raw_exec(engine, "test.windows.observe", |exec| {
@@ -210,13 +214,20 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
     if opttrans {
         check_opttrans(&model);
     }
-    let mut cpu = (opttrans || model.localspins.contains(&1) || model.n2 + model.n4 > 0)
+    let mut cpu = (opttrans
+        || model.projected_path != 0
+        || model.localspins.contains(&1)
+        || model.n2 + model.n4 > 0)
         .then(|| Cpu::new(&model, &model.parameters));
     assert_eq!(model.nj != model.ncharge, spin);
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
     let weights = model.weights.clone();
-    let words = tape(WALKERS, WARMUP + 2 * WINDOWS * INTERVAL);
-    let (a, b) = words.split_at(5 * WALKERS * (WARMUP + WINDOWS * INTERVAL));
+    let width = packet_width(&model);
+    let nwords = width * WALKERS * (WARMUP + 2 * WINDOWS * INTERVAL);
+    // The existing deterministic generator emits five words per packet.
+    let mut words = tape(1, nwords.div_ceil(5));
+    words.truncate(nwords);
+    let (a, b) = words.split_at(width * WALKERS * (WARMUP + WINDOWS * INTERVAL));
     let tapes = [supplied.then_some(a), supplied.then_some(b)];
 
     let [root, peer] = partition::devices(&config).unwrap();
@@ -241,7 +252,7 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
             .shard
             .combine(&mut root.values, &peer.values)
             .unwrap();
-        // Four-electron incremental vs detached factors, and a short sum
+        // Small incremental vs detached factors, and a short sum
         // over two unequal sample slices. Same bound as the one-window case.
         close(
             "E, Greens, second moment, weight and spin",
@@ -255,6 +266,7 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
             if worker.live.model.localspins.contains(&1) {
                 assert_local_spins(&worker.live.model, &actual.snapshot.ele);
             }
+            assert_sector(&worker.live.model, &actual.snapshot.ele);
             assert_eq!(actual.snapshot.ele, base.snapshot.ele);
             assert_eq!(actual.snapshot.aw, base.snapshot.aw);
             assert_eq!(actual.accepts, base.accepts);
@@ -292,9 +304,7 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
             let expected: Vec<_> = root
                 .snapshot
                 .ele
-                .as_chunks::<4>()
-                .0
-                .iter()
+                .chunks_exact(2 * worker.live.model.ne)
                 .map(|row| {
                     let sites = row.iter().map(|&r| i64::from(r)).collect::<Vec<_>>();
                     cpu.factor(&sites)
@@ -541,9 +551,10 @@ fn check_indexed(path: &Path, correlations: &[f64], opttrans: bool) {
 
 fn accumulate_cpu(cpu: &mut Cpu, labels: &[i32], sums: &mut [f64]) {
     use mvmc_core::observables::{green_func1, green_func2};
-    for row in labels.as_chunks::<4>().0 {
+    let ne = cpu.data.modpara.nelec as usize;
+    for row in labels.chunks_exact(2 * ne) {
         let sample = cpu.evaluate(row);
-        let (idx, cfg, num) = arrays(row, 4, 2);
+        let (idx, cfg, num) = arrays(row, 4, ne);
         let ip = num_complex::Complex64::new(sample.ip, 0.);
         let data = &cpu.data;
         let one = |i: i64, j: i64, s, t| {
@@ -885,6 +896,121 @@ fn two_gpu_local_spin_cpu_moves() {
 fn two_gpu_local_spin_three_windows_both_tapes_and_indexed_bins() {
     for (all, explicit) in LOCAL_CASES {
         let path = local_input(all, explicit, "indexed");
+        for supplied in [false, true] {
+            compare(&path, false, supplied, false);
+        }
+        check_indexed(&path, &[], false);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+// Independent four-site packet sizes. Count the slot, source spin (4/5),
+// exchange selector (5), 4²+2 destination attempts, and Metropolis word.
+fn packet_width(model: &Model) -> usize {
+    assert_eq!(model.ns, 4);
+    match model.projected_path {
+        0 => 5,
+        4 => 21,
+        5 => 22,
+        6 => 20,
+        path => panic!("unexpected projected path {path}"),
+    }
+}
+
+fn assert_sector(model: &Model, labels: &[i32]) {
+    if model.projected_path == 0 {
+        return;
+    }
+    assert_eq!(labels.len(), WALKERS * 2 * model.ne);
+    for row in labels.chunks_exact(2 * model.ne) {
+        let (up, down) = row.split_at(model.ne);
+        for site in 0..4 {
+            let n_up = up.iter().filter(|&&r| r == site).count();
+            let n_down = down.iter().filter(|&&r| r == site).count();
+            if model.projected_path == 6 {
+                assert_eq!(n_up, n_down, "unpaired site {site} in {row:?}");
+                assert!(n_up <= 1);
+            } else {
+                assert!(n_up + n_down <= 1, "doublon at {site} in {row:?}");
+            }
+        }
+    }
+}
+
+const PROJECTED_CASES: [(i32, usize); 4] = [(4, 2), (5, 2), (5, 4), (6, 4)];
+
+fn projected_input(tag: &str, update: i32, electrons: usize) -> PathBuf {
+    let path = input(
+        &format!("split-projected-{tag}-{update}-{electrons}"),
+        false,
+    );
+    let controls = path.with_file_name("modpara.def");
+    let text = fs::read_to_string(&controls)
+        .unwrap()
+        .replace("Ncond 4", &format!("Ncond {electrons}"))
+        .replace("NExUpdatePath 0", &format!("NExUpdatePath {update}"));
+    fs::write(controls, text).unwrap();
+    // Retain one-electron transfers to exercise forbidden matrix elements.
+    // Include spin exchange for the t-J sector and pair motion for doublons.
+    let (key, file) = if update == 6 {
+        ("PairHop", "pairhop.def")
+    } else {
+        ("Exchange", "exchange.def")
+    };
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809/double_hops");
+    fs::copy(source.join(file), path.with_file_name(file)).unwrap();
+    let names = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{names}\n{key} {file}\n")).unwrap();
+    path
+}
+
+#[test]
+fn two_gpu_projected_windows_cpu_sectors() {
+    for (update, electrons) in PROJECTED_CASES {
+        let path = projected_input("cpu", update, electrons);
+        let restart = path.with_file_name("zqp_opt.dat");
+        let model = Model::prepare_physcal(&path, &OptConfig::default(), Some(&restart)).unwrap();
+        assert_eq!(model.projected_path, update);
+        assert_eq!(model.ne * 2, electrons);
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        // Check every reachable unordered spin population. Permuting labels
+        // only changes the Pfaffian sign. No test configuration is a node.
+        let mut count = 0;
+        for up in 0u32..16 {
+            for down in 0u32..16 {
+                if up.count_ones() as usize != model.ne
+                    || down.count_ones() as usize != model.ne
+                    || if update == 6 {
+                        up != down
+                    } else {
+                        up & down != 0
+                    }
+                {
+                    continue;
+                }
+                let labels: Vec<i64> = [up, down]
+                    .into_iter()
+                    .flat_map(|mask| (0..4).filter(move |&site| mask & (1u32 << site) != 0))
+                    .collect();
+                let ip = cpu.factor(&labels);
+                assert!(
+                    ip.abs() > 1e-2 && ip.is_finite(),
+                    "case {update}: {labels:?}, {ip}"
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, if electrons == 2 { 12 } else { 6 });
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_projected_three_windows_both_tapes_and_indexed_bins() {
+    for (update, electrons) in PROJECTED_CASES {
+        let path = projected_input("indexed", update, electrons);
         for supplied in [false, true] {
             compare(&path, false, supplied, false);
         }
