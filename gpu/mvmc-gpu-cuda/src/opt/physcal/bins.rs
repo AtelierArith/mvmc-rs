@@ -2,7 +2,7 @@
 use super::*;
 use mvmc_core::state::{PhysicalQuantities, VmcOptimizationState};
 
-/// Write ordinary canonical PhysCal reports using the C index range and sample count.
+/// Write canonical PhysCal reports using the C index range and sample count.
 /// A bin contains NVMCSample / walkers windows. Keep the chain across bins and
 /// warm it once, as in the resident window interface. Return the bins written.
 pub fn run_gpu_phys_cal_bins(
@@ -11,8 +11,13 @@ pub fn run_gpu_phys_cal_bins(
     output: &Path,
 ) -> Result<usize, String> {
     let p = &input.data().modpara;
-    if p.grand_canonical || p.lanczos_mode != 0 || p.vmc_calc_mode != 1 {
-        return Err("--c-bins requires ordinary fixed-particle PhysCal".into());
+    if p.grand_canonical
+        || (p.lanczos_mode != 0 && p.lanczos_estimator_mode != 0)
+        || p.vmc_calc_mode != 1
+    {
+        return Err(
+            "--c-bins requires ordinary or classical Lanczos fixed-particle PhysCal".into(),
+        );
     }
     if config.nsamples.is_some() || config.window_greens {
         return Err("--c-bins excludes window overrides and --green-windows".into());
@@ -59,11 +64,10 @@ pub fn run_gpu_phys_cal_bins(
         let mut report =
             VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, state.model.complex, state.model.fsz);
         for bin in 0..bins as usize {
-            measure
-                .run_bin(engine, &mut state, bin == 0, &mut report)
+            let values = measure
+                .run_bin(engine, &mut state, bin == 0)
                 .map_err(|error| format!("PhysCal bin {bin}: {error}"))?;
-            mvmc_core::io::output_phys_data(&state.model.data, &report, bin, Some(output), false)
-                .map_err(|e| e.to_string())?;
+            measure.write_bin(&values, &state, &mut report, bin, output)?;
         }
         Ok(bins as usize)
     })
@@ -75,8 +79,7 @@ impl Measurement {
         engine: &mut B,
         state: &mut State,
         first: bool,
-        report: &mut VmcOptimizationState,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<f64>, String> {
         debug_assert!(self.output == Output::IndexedBin);
         let mut output = vec![0.; self.output_len];
         with_raw_exec(engine, "mvmc.physcal.bin", |exec| {
@@ -105,7 +108,73 @@ impl Measurement {
             Ok(())
         })
         .map_err(|e| e.to_string())?;
-        self.decode_bin(&output, state, report)
+        self.validate_means(state, &output)
+            .map_err(|e| e.to_string())?;
+        Ok(output)
+    }
+
+    fn write_bin(
+        &self,
+        values: &[f64],
+        state: &State,
+        report: &mut VmcOptimizationState,
+        bin: usize,
+        output: &Path,
+    ) -> Result<(), String> {
+        let data = &state.model.data;
+        let m = &data.modpara;
+        let head = if m.c_data_file_head.is_empty() {
+            "zvo"
+        } else {
+            &m.c_data_file_head
+        };
+        let index = m.n_data_idx_start + bin as i64;
+        let weight = values[self.operators.rows() * state.model.lanes() + 1];
+        let mut diagnostic = None;
+        let solution = self.finish_lanczos(state, index, values, weight, |_, support, guide| {
+            diagnostic = Some((support.to_owned(), guide.map(str::to_owned)));
+            Ok(())
+        });
+        let write_ordinary = |report: &mut VmcOptimizationState| {
+            self.decode_bin(&values[..self.lanczos_offset], state, report)?;
+            mvmc_core::io::output_phys_observables(data, report, bin, output)
+                .map_err(|e| e.to_string())
+        };
+        let (first, second) = match solution {
+            Ok(pair) => pair,
+            Err(error) => {
+                // Strict support failures retain the audit only. A failed alpha
+                // solve also preserves the ordinary bin and C's empty LS files.
+                if let Some((support, guide)) = diagnostic {
+                    mvmc_core::io::output_lanczos_support(data, bin, output, &support)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(line) = guide {
+                        std::fs::write(output.join(format!("{head}_nzguide_{index:03}.dat")), line)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
+                    write_ordinary(report)?;
+                    mvmc_core::io::output_lanczos_alpha_failure(
+                        output,
+                        head,
+                        index,
+                        m.lanczos_mode == 2,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                return Err(error);
+            }
+        };
+        write_ordinary(report)?;
+        if let Some(ls) = first {
+            ls.write_report(output, head, &data.green_one_terms, &data.green_two_terms)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(ls) = second {
+            ls.write_report(output, head).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub(super) fn decode_bin(
@@ -132,7 +201,7 @@ impl Measurement {
         report.energy.etot2 = (moments[0] / divisor).into();
         report.energy.sztot = (moments[2] / divisor).into();
         report.energy.sztot2 = (moments[3] / divisor).into();
-        report.energy.wc = if state.buffers.reweight.is_some() {
+        report.energy.wc = if self.energy_stride == 4 {
             divisor
         } else {
             divisor * state.resident.sampler.geom.walkers as f64
@@ -187,7 +256,8 @@ fn indexed_fsz_bins_measure_occupations_on_device() {
         let mut report = VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, false, true);
         for bin in 0..3 {
             let before = raw_exec_counters();
-            measure.run_bin(engine, &mut state, bin == 0, &mut report)?;
+            let values = measure.run_bin(engine, &mut state, bin == 0)?;
+            measure.decode_bin(&values, &state, &mut report)?;
             let traffic = raw_exec_counters() - before;
             assert_eq!((traffic.upload_calls, traffic.download_calls), (0, 2));
             let cfg = state.resident.snapshot(engine)?.ele;

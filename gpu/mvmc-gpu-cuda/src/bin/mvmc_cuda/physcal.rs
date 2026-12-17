@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str =
     "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
-For ordinary fixed-particle inputs --c-bins writes C-style indexed output
-(out, var, requested Greens and Twist) with NVMCSample configurations per bin.
+For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed output
+(out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
 --walkers defaults to NVMCSample and must divide it. Without --c-bins each
 resident window measures one configuration per walker.
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
@@ -365,52 +365,18 @@ fn write_result(
         write_sampler_drift(output, counts)?;
     }
     if let Some(ls) = &result.second {
-        let path = |suffix: &str| output.join(format!("{head}_{suffix}_{:03}.dat", ls.index));
-        fs::write(
-            path("ls_support"),
-            mvmc_core::lanczos::support::format_support_diagnostic(2, ls.mode, &ls.support),
-        )?;
-        fs::write(path("ls2_out"), &ls.output_text)?;
-        fs::write(path("ls2_moment"), &ls.moment_text)?;
+        ls.write_report(output, head)?;
     }
     if let Some(ls) = &result.lanczos {
-        use mvmc_core::lanczos::support::{format_c_space_e18, format_support_diagnostic};
-        let path = |suffix: &str| output.join(format!("{head}_ls_{suffix}_{:03}.dat", ls.index));
-        fs::write(
-            path("support"),
-            format_support_diagnostic(1, ls.mode, &ls.support),
+        if ls.corrected.is_some() && labels.is_none() {
+            return Err(std::io::Error::other("missing Lanczos operator labels"));
+        }
+        ls.write_report(
+            output,
+            head,
+            labels.map_or(&[], |x| &x.one),
+            labels.map_or(&[], |x| &x.two),
         )?;
-        if let Some(line) = &ls.guide {
-            fs::write(
-                output.join(format!("{head}_nzguide_{:03}.dat", ls.index)),
-                line,
-            )?;
-        }
-        let mut q = BufWriter::new(File::create(path("qqqq"))?);
-        for z in ls.moments {
-            write!(q, "{}  ", format_c_space_e18(z))?;
-        }
-        writeln!(q)?;
-        q.flush()?;
-        let e = ls.estimate;
-        let mut file = File::create(path("out"))?;
-        for z in [e.energy, e.variance, e.alpha] {
-            write!(file, "{}  ", format_c_space_e18(z))?;
-        }
-        if let Some(green) = &ls.corrected {
-            let labels =
-                labels.ok_or_else(|| std::io::Error::other("missing Lanczos operator labels"))?;
-            let [one, two, factored] = green.complex_values();
-            mvmc_core::io::output_lanczos_greens(
-                output,
-                head,
-                ls.index,
-                green.complex,
-                (&labels.one, &one),
-                (&labels.two, &two),
-                &factored,
-            )?;
-        }
     }
     for (name, values) in [
         ("energy.dat", std::slice::from_ref(&result.energy)),
@@ -670,6 +636,191 @@ mod tests {
             err.contains("InGutzwiller") && err.contains("absent.def"),
             "{err}"
         );
+    }
+
+    fn bin_numbers(dir: &Path, suffix: &str, idx: i64) -> Vec<f64> {
+        fs::read_to_string(dir.join(format!("zvo_{suffix}_{idx:03}.dat")))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(|v| v.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; reported two-bin Lanczos fixture and continuous XORWOW"]
+    fn lanczos_c_bins_preserve_indices_and_stream() {
+        use mvmc_gpu_cuda::physcal::run_gpu_phys_cal_from_namelist;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/native_c_physcal_181/hubbard_lanczos1");
+        let list = dir.join("inputs/namelist.def");
+        let params = dir.join("zqp_opt.dat");
+        for walkers in [100, 25] {
+            let width = 100 / walkers;
+            let pooled = run_gpu_phys_cal_from_namelist(
+                &list,
+                PhysCalConfig {
+                    walkers: Some(walkers),
+                    nsamples: Some(2 * width),
+                    opt_para: Some(params.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut previous: Option<Vec<f64>> = None;
+            for repeat in 0..2 {
+                let out = std::env::temp_dir()
+                    .join(format!("ls-bins-{walkers}-{repeat}-{}", std::process::id()));
+                run(&[
+                    list.clone().into(),
+                    params.clone().into(),
+                    out.clone().into(),
+                    "--c-bins".into(),
+                    "--walkers".into(),
+                    walkers.to_string().into(),
+                ])
+                .unwrap();
+                let mut current = Vec::new();
+                for (idx, windows) in (7..=8).zip(pooled.energy_windows.chunks_exact(width)) {
+                    assert_eq!(bin_numbers(&out, "ls_support", idx)[0] as usize, 100);
+                    let energy = bin_numbers(&out, "out", idx)[0];
+                    let expected = windows.iter().map(|w| w.energy).sum::<f64>() / width as f64;
+                    // Identical walkers, with only a short ordered sum over windows.
+                    assert!((energy - expected).abs() <= 1e-13 * (1. + expected.abs()));
+                    let moments = bin_numbers(&out, "ls_qqqq", idx);
+                    assert_eq!(moments.len(), 16);
+                    current.extend(moments);
+                    current.extend(bin_numbers(&out, "ls_out", idx));
+                }
+                if let Some(last) = previous {
+                    for (&x, y) in current.iter().zip(last) {
+                        assert!((x - y).abs() <= 1e-13 * (1. + x.abs()));
+                    }
+                }
+                previous = Some(current);
+                fs::remove_dir_all(out).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; corrected Green, guide, BackFlow and second-step bin reductions"]
+    fn lanczos_c_bins_reuse_audited_window_reductions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        for (tag, fixture, walkers, files) in [
+            (
+                "corrected",
+                "guide_809",
+                256,
+                &[
+                    "ls_qqqq",
+                    "ls_out",
+                    "ls_cisajs",
+                    "ls_cisajscktalt",
+                    "ls_cisajscktaltex",
+                ][..],
+            ),
+            ("repair", "lanczos2_809/real", 256, &["ls_qqqq", "ls_out"]),
+            ("guide", "guide_809", 256, &["ls_qqqq", "ls_out", "nzguide"]),
+            (
+                "backflow",
+                "backflow_805/inputs",
+                64,
+                &["ls_qqqq", "ls_out"],
+            ),
+            (
+                "second",
+                "lanczos2_809/real",
+                256,
+                &["ls2_out", "ls2_moment"],
+            ),
+        ] {
+            let work = std::env::temp_dir().join(format!("ls-multi-{tag}-{}", std::process::id()));
+            let source = root.join(fixture);
+            if tag == "corrected" {
+                copy_corrected_input(&source, &work);
+            } else {
+                copy_fixture_files(&source, &work);
+            }
+            let (list, params, controls) = if tag == "backflow" {
+                ("namelist_ls.def", "init.dat", "modpara_ls.def")
+            } else {
+                ("namelist.def", "zqp_opt.dat", "modpara.def")
+            };
+            let path = work.join(controls);
+            let mut input = fs::read_to_string(&path).unwrap();
+            if tag == "repair" {
+                input = input
+                    .replace("NLanczosStep    2", "NLanczosStep    1")
+                    .replace("NExUpdatePath  0", "NExUpdatePath  1");
+                fs::write(&path, &input).unwrap();
+            }
+            let invoke = |out: &str, indexed: bool| {
+                let mut args = vec![
+                    work.join(list).into(),
+                    source.join(params).into(),
+                    work.join(out).into(),
+                ];
+                if indexed {
+                    args.push("--c-bins".into());
+                }
+                run(&args)
+            };
+            invoke("window", false).unwrap();
+            fs::write(&path, input.replace("NDataQtySmp    1", "NDataQtySmp    2")).unwrap();
+            invoke("bins", true).unwrap();
+            let bins = work.join("bins");
+            // Two one-window bins must continue the same resident trajectory,
+            // even when repair or guide weights span the boundary.
+            let pooled = mvmc_gpu_cuda::physcal::run_gpu_phys_cal_from_namelist(
+                work.join(list),
+                PhysCalConfig {
+                    opt_para: Some(source.join(params)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for idx in [1, 2] {
+                let expected = pooled.energy_windows[idx as usize - 1].energy;
+                let energy = bin_numbers(&bins, "out", idx)[0];
+                assert!(
+                    (energy - expected).abs() <= 1e-13 * (1. + expected.abs()),
+                    "{tag} {idx}"
+                );
+                assert_eq!(bin_numbers(&bins, "ls_support", idx)[0] as usize, walkers);
+                for &file in files {
+                    let actual = bin_numbers(&bins, file, idx);
+                    assert!(!actual.is_empty(), "{tag}: {file}");
+                    if idx == 1 {
+                        let reference = bin_numbers(&work.join("window"), file, 1);
+                        assert_eq!(actual.len(), reference.len());
+                        // Same first-bin measurements and solver, independent launches.
+                        for (x, y) in actual.into_iter().zip(reference) {
+                            assert!(
+                                (x - y).abs() <= 1e-12 * (1. + y.abs()),
+                                "{tag}: {file}: {x} vs {y}"
+                            );
+                        }
+                    }
+                }
+            }
+            if tag == "guide" {
+                fs::write(
+                    &path,
+                    input
+                        .replace("NDataQtySmp    1", "NDataQtySmp    2")
+                        .replace("NVMCSample      256", "NVMCSample      31"),
+                )
+                .unwrap();
+                assert!(invoke("strict", true)
+                    .unwrap_err()
+                    .contains("support inconclusive"));
+                assert!(work.join("strict/zvo_ls_support_001.dat").is_file());
+                assert_eq!(fs::read_dir(work.join("strict")).unwrap().count(), 1);
+            }
+            fs::remove_dir_all(work).unwrap();
+        }
     }
 
     fn copy_fixture_files(fixture: &Path, work: &Path) {
@@ -969,6 +1120,31 @@ mod tests {
         for suffix in ["out", "qqqq", "cisajs", "cisajscktalt", "cisajscktaltex"] {
             assert_eq!(
                 fs::metadata(out.join(format!("zvo_ls_{suffix}_001.dat")))
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+        let indexed = dir.join("indexed");
+        let path = dir.join("modpara.def");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("NDataQtySmp    1", "NDataQtySmp    2");
+        fs::write(path, text).unwrap();
+        let error = run(&[
+            dir.join("namelist.def").into(),
+            fixture.join("zqp_opt.dat").into(),
+            indexed.clone().into(),
+            "--c-bins".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+        assert!((bin_numbers(&indexed, "out", 1)[0] + 2.).abs() <= 4. * f64::EPSILON);
+        assert!(indexed.join("zvo_ls_support_001.dat").is_file());
+        assert!(!indexed.join("zvo_ls_support_002.dat").exists());
+        for suffix in ["out", "qqqq", "cisajs", "cisajscktalt", "cisajscktaltex"] {
+            assert_eq!(
+                fs::metadata(indexed.join(format!("zvo_ls_{suffix}_001.dat")))
                     .unwrap()
                     .len(),
                 0
