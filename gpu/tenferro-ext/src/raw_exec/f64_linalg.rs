@@ -1,13 +1,28 @@
 //! FP64 BLAS and resident direct solves on the raw scope's stream.
 use super::{backend, cublas, DevPtr, Op, RawExec};
 use cudarc::cusolver::{result as solver, sys};
-use std::cell::RefCell;
-use tenferro_gpu::cuda::CudaRuntimeIdentity;
+use std::sync::Arc;
+use tenferro_gpu::cuda::CudaRuntime;
 
-thread_local! {
-    // Like RawExec's BLAS cache: a thread/runtime-owned handle. Avoid destruction
-    // after CUDA context teardown at thread exit.
-    static SOLVERS: RefCell<Vec<(CudaRuntimeIdentity, usize)>> = const { RefCell::new(Vec::new()) };
+struct Solver {
+    handle: sys::cusolverDnHandle_t,
+    runtime: CudaRuntime,
+}
+
+// SAFETY: only an exclusive engine session may invoke this private handle.
+// Its retained runtime activates the creation context for destruction.
+unsafe impl Send for Solver {}
+unsafe impl Sync for Solver {}
+
+impl Drop for Solver {
+    fn drop(&mut self) {
+        let _ = self
+            .runtime
+            .with_current_context("raw_exec::solver_drop", || {
+                // SAFETY: last owner, with the creation context current.
+                unsafe { solver::dn_destroy(self.handle) }
+            });
+    }
 }
 
 impl RawExec<'_, '_> {
@@ -32,12 +47,12 @@ impl RawExec<'_, '_> {
         c: DevPtr,
         ldc: usize,
     ) -> tenferro_tensor::Result<()> {
-        if self.blas.is_null() {
+        let Some(blas) = &self.blas else {
             return Err(backend(
                 "raw_exec::dgemm",
                 "scope was opened without cuBLAS",
             ));
-        }
+        };
         if [m, n, k, lda, ldb, ldc]
             .iter()
             .any(|&v| v > i32::MAX as usize)
@@ -52,7 +67,7 @@ impl RawExec<'_, '_> {
         }
         unsafe {
             cublas::dgemm(
-                self.blas,
+                blas.handle,
                 op_a.sys(),
                 op_b.sys(),
                 m as i32,
@@ -71,27 +86,19 @@ impl RawExec<'_, '_> {
         .map_err(|e| backend("raw_exec::dgemm", e.to_string()))
     }
 
-    fn solver(&self) -> tenferro_tensor::Result<sys::cusolverDnHandle_t> {
-        let identity = self.identity.clone();
-        let cached = SOLVERS.with(|cache| {
-            cache
-                .borrow()
-                .iter()
-                .find(|(id, _)| *id == identity)
-                .map(|(_, h)| *h)
-        });
-        let handle = match cached {
-            Some(handle) => handle as sys::cusolverDnHandle_t,
-            None => {
-                let handle = solver::dn_create()
-                    .map_err(|e| backend("raw_exec::solver", format!("{e:?}")))?;
-                SOLVERS.with(|cache| cache.borrow_mut().push((identity, handle as usize)));
-                handle
-            }
-        };
-        unsafe { solver::dn_set_stream(handle, self.stream as sys::cudaStream_t) }
+    fn solver(&self) -> tenferro_tensor::Result<Arc<Solver>> {
+        let solver = Arc::clone(&*self.raw.borrow().resource(|| {
+            let handle =
+                solver::dn_create().map_err(|e| backend("raw_exec::solver", format!("{e:?}")))?;
+            Ok(Arc::new(Solver {
+                handle,
+                runtime: self.runtime.clone(),
+            }))
+        })?);
+        // SAFETY: this session exclusively submits to the retained runtime.
+        unsafe { solver::dn_set_stream(solver.handle, self.stream as sys::cudaStream_t) }
             .map_err(|e| backend("raw_exec::solver", format!("{e:?}")))?;
-        Ok(handle)
+        Ok(solver)
     }
 
     /// Required FP64 workspace for an upper Cholesky factorization.
@@ -111,7 +118,7 @@ impl RawExec<'_, '_> {
         let mut count = 0;
         unsafe {
             sys::cusolverDnDpotrf_bufferSize(
-                self.solver()?,
+                self.solver()?.handle,
                 sys::cublasFillMode_t::CUBLAS_FILL_MODE_UPPER,
                 n as i32,
                 matrix as *mut f64,
@@ -145,11 +152,11 @@ impl RawExec<'_, '_> {
                 "invalid matrix/workspace dimension",
             ));
         }
-        let handle = self.solver()?;
+        let solver = self.solver()?;
         let uplo = sys::cublasFillMode_t::CUBLAS_FILL_MODE_UPPER;
         unsafe {
             sys::cusolverDnDpotrf(
-                handle,
+                solver.handle,
                 uplo,
                 n as i32,
                 matrix as *mut f64,
@@ -161,7 +168,7 @@ impl RawExec<'_, '_> {
             .result()
             .map_err(|e| backend("raw_exec::dpotrf", format!("{e:?}")))?;
             sys::cusolverDnDpotrs(
-                handle,
+                solver.handle,
                 uplo,
                 n as i32,
                 1,

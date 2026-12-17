@@ -11,16 +11,17 @@
 //! to kernels as 64-bit scalars, which is ABI-identical to a pointer parameter.
 //!
 //! Tenferro caches compiled modules on the owning runtime and retains each
-//! launch through retirement on the raw stream. The legacy cuBLAS handles remain
-//! context-bound and are intentionally retained until process exit.
+//! launch through retirement on the raw stream. The engine also owns the
+//! cuBLAS and cuSOLVER handles through tenferro's vendor resource store.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use cudarc::cublas::{result as cublas, sys as cublas_sys};
 use cudarc::driver::{result as driver, sys as driver_sys};
 use tenferro_gpu::cuda::raw::{with_cuda_engine, ModuleHandle, ModuleOptions, Session};
-use tenferro_gpu::cuda::CudaRuntimeIdentity;
+use tenferro_gpu::cuda::{CudaRuntime, CudaRuntimeIdentity};
 use tenferro_tensor::{
     DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorWrite, TypedTensor,
 };
@@ -182,8 +183,29 @@ impl<'s> RawModule<'s> {
     }
 }
 
-thread_local! {
-    static BLAS: RefCell<Vec<(CudaRuntimeIdentity, usize)>> = const { RefCell::new(Vec::new()) };
+// The engine can migrate to another worker. Retain the runtime itself
+// because its stream and context must still exist when the engine drops
+// its vendor resources or explicitly clears them.
+struct Blas {
+    handle: cublas_sys::cublasHandle_t,
+    runtime: CudaRuntime,
+}
+
+// SAFETY: the handle is private to one engine. The engine serializes raw
+// sessions and only the active session can access the handle. Final release
+// activates the owning context, including on a different host thread.
+unsafe impl Send for Blas {}
+unsafe impl Sync for Blas {}
+
+impl Drop for Blas {
+    fn drop(&mut self) {
+        let _ = self
+            .runtime
+            .with_current_context("raw_exec::blas_drop", || {
+                // SAFETY: last owner, with the creation context current.
+                unsafe { cublas::destroy_handle(self.handle) }
+            });
+    }
 }
 
 /// cuBLAS transpose flag.
@@ -256,7 +278,8 @@ pub struct RawExec<'r, 's> {
     identity: CudaRuntimeIdentity,
     context: driver_sys::CUcontext,
     stream: u64,
-    blas: cublas_sys::cublasHandle_t,
+    runtime: &'r CudaRuntime,
+    blas: Option<Arc<Blas>>,
 }
 
 impl<'r, 's> RawExec<'r, 's> {
@@ -458,14 +481,14 @@ impl<'r, 's> RawExec<'r, 's> {
         if m == 0 || n == 0 {
             return Ok(());
         }
-        if self.blas.is_null() {
+        let Some(blas) = &self.blas else {
             return Err(backend("raw_exec::gemm", "scope was opened without cuBLAS"));
-        }
+        };
         // SAFETY: forwarded caller contract; alpha/beta are host scalars
         // (pointer mode host, the handle default).
         unsafe {
             cublas::sgemm(
-                self.blas,
+                blas.handle,
                 op_a.sys(),
                 op_b.sys(),
                 m as i32,
@@ -507,16 +530,16 @@ impl<'r, 's> RawExec<'r, 's> {
         if m == 0 || n == 0 || batch == 0 {
             return Ok(());
         }
-        if self.blas.is_null() {
+        let Some(blas) = &self.blas else {
             return Err(backend(
                 "raw_exec::gemm_batched",
                 "scope was opened without cuBLAS",
             ));
-        }
+        };
         // SAFETY: forwarded caller contract.
         unsafe {
             cublas::sgemm_strided_batched(
-                self.blas,
+                blas.handle,
                 op_a.sys(),
                 op_b.sys(),
                 m as i32,
@@ -637,24 +660,6 @@ impl<'r, 's> RawExec<'r, 's> {
     }
 }
 
-fn blas_handle(
-    identity: CudaRuntimeIdentity,
-) -> tenferro_tensor::Result<cublas_sys::cublasHandle_t> {
-    if let Some(handle) = BLAS.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(id, _)| *id == identity)
-            .map(|(_, handle)| *handle)
-    }) {
-        return Ok(handle as cublas_sys::cublasHandle_t);
-    }
-    let handle = cublas::create_handle()
-        .map_err(|error| backend("tenferro-ext::raw_exec", format!("cublasCreate: {error}")))?;
-    BLAS.with(|cache| cache.borrow_mut().push((identity, handle as usize)));
-    Ok(handle)
-}
-
 /// Run `f` in one raw scope on the session's CUDA stream (see the module
 /// docs). Errors when the session is not a CUDA session.
 ///
@@ -691,7 +696,8 @@ where
 /// # Safety
 /// The caller must retain every allocation used by queued operations until
 /// the same stream completes, including on error. Tenferro retains loaded
-/// modules through retirement. Do not enqueue operations that depend on
+/// modules through retirement. Keep the engine's vendor resources until
+/// queued BLAS and solver calls finish. Do not enqueue operations that depend on
 /// temporary host memory.
 pub unsafe fn enqueue_raw_exec<B, R>(
     session: &mut B,
@@ -733,18 +739,28 @@ where
 {
     let result = with_cuda_engine(session, |cuda| {
         let identity = cuda.runtime_identity();
+        let runtime = cuda.runtime().clone();
         cuda.with_raw(label, |raw| {
             Ok((|| -> tenferro_tensor::Result<R> {
                 // SAFETY: the stream handle is used only inside this scope.
                 let stream = raw.stream().raw_handle();
                 let blas = if use_blas {
-                    let handle = blas_handle(identity.clone())?;
+                    // Clone the owner and release the vendor-store guard before
+                    // the scope can request a second resource (e.g. cuSOLVER).
+                    let blas = Arc::clone(&*raw.resource(|| {
+                        let handle = cublas::create_handle()
+                            .map_err(|error| backend(label, format!("cublasCreate: {error}")))?;
+                        Ok(Arc::new(Blas {
+                            handle,
+                            runtime: runtime.clone(),
+                        }))
+                    })?);
                     // SAFETY: valid handle and the scope's captured stream.
-                    unsafe { cublas::set_stream(handle, stream as cublas_sys::cudaStream_t) }
+                    unsafe { cublas::set_stream(blas.handle, stream as cublas_sys::cudaStream_t) }
                         .map_err(|error| backend(label, format!("cublasSetStream: {error}")))?;
-                    handle
+                    Some(blas)
                 } else {
-                    std::ptr::null_mut()
+                    None
                 };
                 let mut context = std::ptr::null_mut();
                 // SAFETY: the provider has entered the captured stream's context.
@@ -755,6 +771,7 @@ where
                     modules: RefCell::new(Vec::new()),
                     identity,
                     context,
+                    runtime: &runtime,
                     stream,
                     blas,
                 };
