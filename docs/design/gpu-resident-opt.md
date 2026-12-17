@@ -56,6 +56,36 @@ Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
 `cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_opt)' --test-threads 1`.
 They exercise a 1+2 plane split and 16+17 walker split.
 
+#### Signed OptTrans on two devices (#1250)
+
+Both devices use C 1.5.0 sector-major ordering, including when a split
+cuts through a sector. A rank can have zero partial overlap. Only the
+full signed sum enters the Metropolis decision. The derivative of a
+zero-weight sector still uses its fixed-weight Pfaffian sum.
+
+The root normalizes the OptTrans coefficients once and includes them in
+the existing post-gauge parameter broadcast. The peer uses the same CUDA
+product as the root to rebuild the signed weights from the parameter tail
+and fixed weights before refreshing its sampler. At the start of each
+step each device copies the current weights into its detached measurement
+state. This adds no host read or expanded weight table transfer. The
+global SR products continue to use tenferro 0.14.
+
+On two RTX 3060 cards, copy the `hubbard_opttrans_L16` fixture from
+`gpu/mvmc-gpu-cuda/tests/fixtures/opttrans`, set `NSplitSize 2` and
+`NSROptItrSmp 3`, then run from that directory with both GPUs visible.
+
+```sh
+MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-opt namelist.def out \
+  --seed 79 --walkers 33 --samples-per-walker 3 --warmup 8 --interval 4 --steps 20
+```
+
+The final step used 16 uploads and 16 downloads per GPU, with five stream
+synchronizations. The root uploaded 49,864 bytes and downloaded 38,256
+bytes. The peer transferred the reverse. The broadcast accounted for
+228 bytes from the root (28 doubles and one status word) and four bytes
+from the peer. Setup and final result downloads are outside these counts.
+
 #### Multiple windows on two devices (#1246)
 
 Use `--walkers W --samples-per-walker K` to collect W × K samples per

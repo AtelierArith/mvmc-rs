@@ -718,6 +718,20 @@ __device__ inline void opt_shift_dh(double* params, int ng, int dh_start,
   if(g!=0) for(int p=0;p<ng;++p) params[Stride*p]=__dadd_rn(params[Stride*p],g);
 }
 
+// C 1.5 UpdateQPWeight (qp.c:232). QPFix is the fast index. Both
+// samplers receive the same normalized OptTrans tail, including its signs.
+__device__ inline void opt_update_weights(double* weights,const double* opt,
+    const double* fix,int nopt,int nfix) {
+  for(int i=0;i<nopt;++i) for(int j=0;j<nfix;++j)
+    weights[i*nfix+j]=__dmul_rn(opt[i],fix[j]);
+}
+
+extern "C" __global__ void opt_peer_weights(double* weights,const double* opt,
+    const double* fix,int nopt,int nfix,const int* error) {
+  if(!threadIdx.x && !blockIdx.x && !*error)
+    opt_update_weights(weights,opt,fix,nopt,nfix);
+}
+
 // C SyncModifiedParameter (parameter.c:134-176): shiftDH2/shiftDH4 move each
 // d/h generator's mean into the Gutzwiller factors, then shiftGJ. The flags
 // follow C SetFlagShift; the Rust C-order sync_modified_parameter matches.
@@ -748,8 +762,7 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
       const double ratio=__ddiv_rn(1.0,xmax);
       for(int i=0;i<nopt;++i) params[trans+i]=__dmul_rn(params[trans+i],ratio);
     }
-    for(int i=0;i<nopt;++i) for(int j=0;j<nfix;++j)
-      weights[i*nfix+j]=__dmul_rn(params[trans+i],fix[j]);
+    opt_update_weights(weights,params+trans,fix,nopt,nfix);
   }
 }
 

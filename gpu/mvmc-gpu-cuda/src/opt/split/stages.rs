@@ -106,7 +106,7 @@ fn replay(
         .unwrap();
     }
     let live = &mut worker.live;
-    let (next, parameters) = with_raw_exec(&mut engine, "split.after", |exec| {
+    let (next, parameters, weights) = with_raw_exec(&mut engine, "split.after", |exec| {
         let b = &live.buffers;
         assert_eq!(download::<i32>(exec, &live.resident.error, 1)?, [0]);
         if let Some(p) = &mut products {
@@ -153,9 +153,55 @@ fn replay(
         Ok((
             download::<u32>(exec, &buf, 64)?,
             download::<f64>(exec, &b.parameters, np)?,
+            download::<f64>(exec, &live.resident.sampler.weights, live.model.nq)?,
         ))
     })
     .unwrap();
+    if live.model.nopt > 0 {
+        let cpu = crate::opt::dh_tests::Cpu::new(&live.model, &parameters);
+        let expected: Vec<_> = cpu
+            .data
+            .qp_weights
+            .as_ref()
+            .unwrap()
+            .qp_full_weight
+            .iter()
+            .map(|z| z.re)
+            .collect();
+        // One real product per plane after the gauge, with signed fixed
+        // weights in the fastest dimension (C 1.5 qp.c UpdateQPWeight).
+        close(
+            "post-gauge QP weights",
+            &weights,
+            &expected,
+            0.,
+            f64::EPSILON,
+        );
+        assert!(weights
+            .iter()
+            .zip(&live.model.weights)
+            .any(|(x, y)| (x - y).abs() > 1e-10));
+        if let Some(p) = &products {
+            let tail = np - live.model.nopt;
+            let opt = &live.model.parameters[tail..];
+            for row in p.o.chunks_exact(np) {
+                let terms = opt.iter().zip(&row[tail..]).map(|(w, o)| w * o);
+                // Three sectors, three fixed translations each. Account
+                // for cancellation when summing the sector overlaps.
+                let scale = terms.clone().map(f64::abs).sum::<f64>().max(1.);
+                assert!((terms.sum::<f64>() - 1.).abs() <= 64. * f64::EPSILON * scale);
+            }
+            if opt[2] == 0. {
+                assert!(live.model.weights[4..].iter().all(|&w| w == 0.));
+                for sector in 1..=2 {
+                    assert!(p
+                        .o
+                        .chunks_exact(np)
+                        .any(|row| row[tail + sector].abs() > 1e-6));
+                }
+            }
+        }
+    }
     Trace {
         labels,
         accepted,
@@ -172,13 +218,29 @@ fn two_gpu_opt_supplied_tape_matches_direct_stages() {
     // and acceptance counters without a production per-window download.
     for windows in 1..=3 {
         for supplied in [false, true] {
-            compare(windows, supplied);
+            compare(tests::input("two-gpu-opt-tape", 1, 1), windows, supplied);
         }
     }
 }
 
-fn compare(windows: usize, supplied: bool) {
-    let path = tests::input("two-gpu-opt-tape", 1, 1);
+#[test]
+#[ignore = "requires two CUDA devices"]
+fn two_gpu_opttrans_weights_and_derivatives() {
+    for supplied in [false, true] {
+        let path = tests::opttrans_input("two-gpu-opttrans-tape", 1, 1);
+        if supplied {
+            let file = path.with_file_name("opttrans.def");
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Rank 1 owns planes 4..9 in the last two sectors. Its
+            // partial sum vanishes, but both derivatives are still needed.
+            assert!(text.contains("1 -0.75\n2 0.5\n"));
+            std::fs::write(file, text.replace("1 -0.75\n2 0.5\n", "1 0\n2 0\n")).unwrap();
+        }
+        compare(path, 3, supplied);
+    }
+}
+
+fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
     let cfg = OptConfig {
         samples_per_walker: windows,
         warmup: Some(0),

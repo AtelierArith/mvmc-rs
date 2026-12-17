@@ -97,6 +97,7 @@ impl Shard {
             || source.geom.n != target.geom.n
             || source.geom.nsite != target.geom.nsite
             || source.geom.nproj != target.geom.nproj
+            || source.weights.byte_len() != target.weights.byte_len()
             || live.buffers.parameters.byte_len() != shard.buffers.parameters.byte_len()
             || (root
                 && (end > live.samples
@@ -125,6 +126,15 @@ impl Shard {
                 exec.ptr(&live.buffers.parameters)?,
                 b.parameters.byte_len(),
             )?;
+            // The detached state starts with the original input weights.
+            // Refresh once per SR step after the preceding gauge broadcast.
+            if start == 0 && shard.model.nopt > 0 {
+                exec.copy_device(
+                    exec.ptr(&target.weights)?,
+                    exec.ptr(&source.weights)?,
+                    source.weights.byte_len(),
+                )?;
+            }
             if target.geom.nproj != 0 {
                 exec.copy_device(
                     exec.ptr(&target.params)?,

@@ -1,4 +1,4 @@
-//! Two-device public direct Opt and C restart window parity (#1244, #1246).
+//! Two-device public direct Opt and C restart window parity (#1244, #1246, #1250).
 use super::*;
 use crate::opt::{complex_tests::download, dh_tests::Cpu, scope_tests::edited_from, tests::close};
 use mvmc_core::{ExpertInput, OptDataPoint};
@@ -69,6 +69,25 @@ pub(super) fn input(tag: &str, update: usize, ranks: usize) -> PathBuf {
     path
 }
 
+pub(super) fn opttrans_input(tag: &str, update: usize, ranks: usize) -> PathBuf {
+    let path = input(tag, update, ranks);
+    // Three optimized sectors times three fixed translations. The 4+5
+    // split falls inside the negative-weight sector on both ranks.
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/guide_809/projected/opttrans.def"),
+        path.with_file_name("opttrans.def"),
+    )
+    .unwrap();
+    let names = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{}\nOptTrans opttrans.def\n", names.trim_end()),
+    )
+    .unwrap();
+    path
+}
+
 #[test]
 fn two_gpu_opt_rejects_cg_and_invalid_sample_counts_before_device_selection() {
     let path = input("split-opt-preflight", 0, 2);
@@ -103,14 +122,66 @@ fn two_gpu_opt_rejects_cg_and_invalid_sample_counts_before_device_selection() {
 // energies. A single tenferro Gram of [1, O, E] includes OO, HO and |E|².
 // Restart each CPU step at the incoming single-device parameters so any
 // error is localized to that update, independently of later proposals.
-fn cpu_step(model: &Model, parameters: &[f64], labels: &[i32]) -> OptDataPoint {
+fn cpu_step(
+    model: &Model,
+    parameters: &[f64],
+    labels: &[i32],
+    device: Option<(Vec<f64>, Vec<f64>)>,
+) -> OptDataPoint {
     let mut cpu = Cpu::new(model, parameters);
+    let tail = model.np - model.nopt;
+    if let Some((weights, _)) = &device {
+        // Cpu::new unpacks this step's parameters and regenerates
+        // QPFullWeight. Each entry takes one real multiply on both paths.
+        let expected: Vec<_> = cpu
+            .data
+            .qp_weights
+            .as_ref()
+            .unwrap()
+            .qp_full_weight
+            .iter()
+            .map(|z| z.re)
+            .collect();
+        close(
+            "detached sector weights",
+            weights,
+            &expected,
+            0.,
+            f64::EPSILON,
+        );
+    }
     let n = model.np + 1;
     let width = n + 1;
     let samples = labels.len() / 2;
     let mut columns = Vec::with_capacity(width * samples);
-    for walker in labels.as_chunks::<2>().0 {
+    for (sample, walker) in labels.as_chunks::<2>().0.iter().enumerate() {
         let e = cpu.evaluate(walker);
+        if let Some((_, derivatives)) = &device {
+            let row = &derivatives[sample * model.np..(sample + 1) * model.np];
+            // Two-electron, freshly factored planes. CPU opt_trans_diff
+            // uses a complex division by the same signed overlap.
+            close(
+                "OptTrans log derivatives",
+                &row[tail..],
+                &e.derivatives[tail..],
+                1e-12,
+                1e-12,
+            );
+            let terms = parameters[tail..]
+                .iter()
+                .zip(&e.derivatives[tail..])
+                .map(|(x, d)| x * d);
+            // Euler's identity for the overlap, linear in OptTrans. Scale
+            // the absolute floor by cancellation between signed sectors.
+            let scale = terms.clone().map(f64::abs).sum::<f64>();
+            close(
+                "OptTrans Euler identity",
+                &[terms.sum()],
+                &[1.],
+                1e-13 * scale,
+                1e-13,
+            );
+        }
         columns.push(1.);
         columns.extend(e.derivatives);
         columns.push(e.energy);
@@ -188,6 +259,7 @@ pub(super) fn observe_window(
     copy(&detached.resident.error, &live.resident.error, 0)?;
     copy(&target.ele, &source.ele, 0)?;
     copy(&target.params, &source.params, 0)?;
+    copy(&target.weights, &source.weights, 0)?;
     copy(&detached.buffers.parameters, &live.buffers.parameters, 0)?;
     let module = crate::resident_module(exec, SOURCE, KERNELS)?;
     detached.slater(exec, &module)?;
@@ -208,7 +280,7 @@ pub(super) fn observe_window(
 
 fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     let model = Model::prepare(path, cfg).unwrap();
-    assert_eq!((model.ne, model.nq), (1, 3));
+    assert_eq!((model.ne, model.nq), (1, 3 * model.nopt.max(1)));
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut state = State::prepare(&mut engine, model, cfg).unwrap();
     state.resident.delayed_updates = false;
@@ -219,7 +291,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     let mut parameters = state.model.parameters.clone();
     let mut points = Vec::new();
     for step in 0..STEPS {
-        let labels = with_raw_exec(&mut engine, "split.opt.reference.observe", |exec| {
+        let (labels, device) = with_raw_exec(&mut engine, "split.opt.reference.observe", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
             if step == 0 {
                 state.resident.enqueue_random(exec, state.warmup)?;
@@ -234,12 +306,20 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                     WALKERS * 2,
                 )?);
             }
+            let device = if state.model.nopt > 0 {
+                Some((
+                    download::<f64>(exec, &scratch.resident.sampler.weights, state.model.nq)?,
+                    download::<f64>(exec, &state.buffers.derivatives, samples * state.model.np)?,
+                ))
+            } else {
+                None
+            };
             state.capture_energy(exec, &module, step)?;
             state.direct_means(exec, &module)?;
-            Ok(labels)
+            Ok((labels, device))
         })
         .unwrap();
-        let point = cpu_step(&state.model, &parameters, &labels);
+        let point = cpu_step(&state.model, &parameters, &labels, device);
         state.tensor_products(&mut engine).unwrap();
         parameters = with_raw_exec(&mut engine, "split.opt.reference.update", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
@@ -248,7 +328,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
         })
         .unwrap();
         let expected: Vec<_> = point.parameters.iter().map(|z| z.re).collect();
-        // A 17-component centered Gram is rank deficient before the 1%
+        // The centered Gram is rank deficient before the 1%
         // diagonal stabilization. Allow amplification of reduction roundoff
         // by the shifted solve and gauge, without carrying it to later steps.
         close(
@@ -323,42 +403,78 @@ fn same(actual: &OptResult, expected: &OptResult) {
 #[ignore = "requires two matching CUDA devices for direct Opt and restart parity"]
 fn two_gpu_opt_and_restart_repeat_twenty_steps() {
     for (update, windows) in [(0, 1), (1, 1), (0, 3), (1, 3)] {
-        let cfg = OptConfig {
-            samples_per_walker: windows,
-            ..config()
-        };
-        let one = input(&format!("opt-one-{update}-{windows}"), update, 1);
-        let two = input(&format!("opt-two-{update}-{windows}"), update, 2);
-        let (reference, cpu, final_squared) = single(&one, &cfg);
-        assert_eq!(reference.samples_per_step, WALKERS * windows);
-        let ordinary = run_gpu_para_opt_from_namelist(&two, cfg.clone()).unwrap();
-        assert!(ordinary.restart.is_none());
-        same(&ordinary, &reference);
-        let restart = || {
-            run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(&two).unwrap(), cfg.clone())
-                .unwrap()
-        };
-        let first = restart();
-        let repeat = restart();
-        same(&first, &ordinary);
-        same(&repeat, &first);
-        let snapshot = |result: OptResult| {
-            let r = result.restart.unwrap();
-            assert_eq!(r.steps, WINDOW);
-            close(
-                "CPU final energy diagnostics",
-                &[r.final_energy_imag, r.final_energy_squared],
-                &[0., final_squared],
-                1e-12,
-                1e-12,
-            );
-            r.triples.into_flattened()
-        };
-        let record = snapshot(first);
-        close("CPU C-order restart", &record, &cpu, 5e-11, 5e-11);
-        close("repeat restart", &snapshot(repeat), &record, 1e-12, 1e-12);
-        for path in [one, two] {
-            fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        }
+        check_runs(update, windows, false);
+    }
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for signed OptTrans and restart parity"]
+fn two_gpu_opttrans_and_restart_repeat_twenty_steps() {
+    for update in [0, 1] {
+        check_runs(update, 3, true);
+    }
+}
+
+fn check_runs(update: usize, windows: usize, opttrans: bool) {
+    let cfg = OptConfig {
+        samples_per_walker: windows,
+        ..config()
+    };
+    let fixture = if opttrans { opttrans_input } else { input };
+    let one = fixture(&format!("opt-one-{update}-{windows}-{opttrans}"), update, 1);
+    let two = fixture(&format!("opt-two-{update}-{windows}-{opttrans}"), update, 2);
+    let (reference, cpu, final_squared) = single(&one, &cfg);
+    if opttrans {
+        let model = Model::prepare(&one, &cfg).unwrap();
+        assert_eq!(
+            (model.np, model.nopt, model.fix.len(), model.nq),
+            (20, 3, 3, 9)
+        );
+        let tail = model.np - model.nopt;
+        assert_eq!(&model.flags[tail..], &[1, 1, 1]);
+        close(
+            "initial signed OptTrans",
+            &model.parameters[tail..],
+            &[1. / 3., -1., 2. / 3.],
+            0.,
+            2. * f64::EPSILON,
+        );
+        assert!(
+            reference.parameters[tail..]
+                .iter()
+                .zip(&model.parameters[tail..])
+                .any(|(after, before)| (after - before).abs() > 1e-8),
+            "OptTrans did not move during SR"
+        );
+    }
+    assert_eq!(reference.samples_per_step, WALKERS * windows);
+    let ordinary = run_gpu_para_opt_from_namelist(&two, cfg.clone()).unwrap();
+    assert!(ordinary.restart.is_none());
+    same(&ordinary, &reference);
+    let restart = || {
+        run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(&two).unwrap(), cfg.clone())
+            .unwrap()
+    };
+    let first = restart();
+    let repeat = restart();
+    same(&first, &ordinary);
+    same(&repeat, &first);
+    let snapshot = |result: OptResult| {
+        let r = result.restart.unwrap();
+        assert_eq!(r.steps, WINDOW);
+        close(
+            "CPU final energy diagnostics",
+            &[r.final_energy_imag, r.final_energy_squared],
+            &[0., final_squared],
+            1e-12,
+            1e-12,
+        );
+        r.triples.into_flattened()
+    };
+    let record = snapshot(first);
+    close("CPU C-order restart", &record, &cpu, 5e-11, 5e-11);
+    close("repeat restart", &snapshot(repeat), &record, 1e-12, 1e-12);
+    for path in [one, two] {
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
