@@ -1,7 +1,7 @@
 //! Opt CLI: resolve input controls outside the timed library API, then export
-//! final parameters in C's six-diagnostic / parameter-triple record layout.
+//! averaged and final parameters in C's six-diagnostic / parameter-triple record layout.
 use mvmc_core::{io::CDouble, InitialDef};
-use mvmc_gpu_cuda::opt::{run_gpu_para_opt, OptConfig, OptResult};
+use mvmc_gpu_cuda::opt::{run_gpu_para_opt_with_restart, OptConfig, OptResult};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -20,7 +20,8 @@ Canonical sampler matrices use 32 bytes × electrons² × planes per walker
 (64 bytes for complex mode). The startup check reports a lower bound.
 Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
-Canonical output: zqp_opt.dat, zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
+Canonical output: zqp_opt.dat (last NSROptItrSmp steps, capped by --steps),
+zqp_final.dat (final step only), zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
 GC writes the C history, GC moments and averaged restart. Use --gc-c-replay
 for a single SFMT reference chain. GC intervals are whole multiples of
 Nsite and warmup is a whole number of intervals.";
@@ -190,7 +191,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     if cmd.input.data().modpara.grand_canonical {
         return run_gc(cmd);
     }
-    let result = run_gpu_para_opt(cmd.input, cmd.config.clone())?;
+    let result = run_gpu_para_opt_with_restart(cmd.input, cmd.config.clone())?;
     write_result(&cmd.output, &cmd.config, &result).map_err(|e| e.to_string())?;
     println!(
         "Completed resident Opt: {} walkers, {} samples per step, {} steps; energy={:.17e}",
@@ -203,9 +204,20 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
 }
 
 fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::io::Result<()> {
+    let restart = result.restart.as_ref().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing Opt restart statistics",
+        )
+    })?;
     let steps = result.energies.len();
     let cg_steps = result.cg_iterations.len();
     if steps == 0
+        || !(1..=steps).contains(&restart.steps)
+        || restart.triples.len() != result.parameters.len() + 2
+        || restart.triples.iter().flatten().any(|x| !x.is_finite())
+        || !restart.final_energy_imag.is_finite()
+        || !restart.final_energy_squared.is_finite()
         || steps != config.nsteps
         || result.samples_per_step == 0
         || result.walkers.checked_mul(config.samples_per_walker) != Some(result.samples_per_step)
@@ -228,30 +240,34 @@ fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::i
     // Atomic directory creation protects an existing run, including a race
     // between the preflight check and completion of the GPU call.
     fs::create_dir(output)?;
-    let mut parameters = BufWriter::new(File::create(output.join("zqp_opt.dat"))?);
-    // The API has no energy second moment or uncertainty. NaN diagnostics
-    // explicitly mean unavailable; C's ReadInitParameter ignores these six fields.
-    write!(
-        parameters,
-        "{} {} {} {} {} {} ",
-        CDouble(result.energies[steps - 1]),
-        CDouble(0.),
-        CDouble(f64::NAN),
-        CDouble(f64::NAN),
-        CDouble(0.),
-        CDouble(f64::NAN)
-    )?;
-    for (&re, &im) in result.parameters.iter().zip(&result.parameters_imag) {
-        write!(
-            parameters,
-            "{} {} {} ",
-            CDouble(re),
-            CDouble(im),
-            CDouble(0.)
-        )?;
-    }
-    writeln!(parameters)?;
-    parameters.flush()?;
+    let record = |name: &str, rows: &mut dyn Iterator<Item = [f64; 3]>| {
+        let mut file = BufWriter::new(File::create(output.join(name))?);
+        for [re, im, deviation] in rows {
+            write!(
+                file,
+                "{} {} {} ",
+                CDouble(re),
+                CDouble(im),
+                CDouble(deviation)
+            )?;
+        }
+        writeln!(file)?;
+        file.flush()
+    };
+    record("zqp_opt.dat", &mut restart.triples.iter().copied())?;
+    let mut snapshot = [
+        [result.energies[steps - 1], restart.final_energy_imag, 0.],
+        [restart.final_energy_squared, 0., 0.],
+    ]
+    .into_iter()
+    .chain(
+        result
+            .parameters
+            .iter()
+            .zip(&result.parameters_imag)
+            .map(|(&re, &im)| [re, im, 0.]),
+    );
+    record("zqp_final.dat", &mut snapshot)?;
     let mut history = BufWriter::new(File::create(output.join("zvo_out.dat"))?);
     let mut sr = BufWriter::new(File::create(output.join("zvo_SRinfo.dat"))?);
     writeln!(history, "# step energy_total_before_update")?;
@@ -275,10 +291,10 @@ fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::i
     history.flush()?;
     sr.flush()?;
     fs::write(output.join("sampling.txt"), format!(
-        "walkers {}\nsamples_per_walker {}\nsamples_per_step {}\nsteps {steps}\nwarmup {}\ninterval {}\nseed {}\nrng cuRAND XORWOW\ndevice {}\nsolver {}\nenergy_second_moment unavailable\nparameter_uncertainty unavailable\n",
+        "walkers {}\nsamples_per_walker {}\nsamples_per_step {}\nsteps {steps}\nwarmup {}\ninterval {}\nseed {}\nrng cuRAND XORWOW\ndevice {}\nsolver {}\nrestart_window {}\n",
         result.walkers, config.samples_per_walker, result.samples_per_step,
         config.warmup.unwrap(), config.interval.unwrap(), result.seed, config.device,
-        if result.cg_iterations.is_empty() { "direct" } else { "cg" }
+        if result.cg_iterations.is_empty() { "direct" } else { "cg" }, restart.steps
     ))
 }
 
@@ -469,6 +485,18 @@ mod tests {
         let real_projection_width = data.projection_layout().dh2_offset;
         let result = OptResult {
             energies: vec![-12.25, -12.5, -12.5],
+            restart: Some(mvmc_gpu_cuda::opt::OptRestart {
+                steps: 3,
+                triples: [
+                    [-12.416666666666666, 0., 0.14433756729740643],
+                    [160., 0., 2.],
+                ]
+                .into_iter()
+                .chain((0..n).map(|k| [k as f64, 0., 0.5]))
+                .collect(),
+                final_energy_imag: 0.,
+                final_energy_squared: 162.,
+            }),
             parameters: (0..n).map(|k| 0.125 + k as f64 / 17.).collect(),
             parameters_imag: (0..n)
                 .map(|k| {
@@ -495,7 +523,35 @@ mod tests {
             ..Default::default()
         };
         write_result(&output, &config, &result).unwrap();
-        let params = output.join("zqp_opt.dat");
+        let averaged = output.join("zqp_opt.dat");
+        assert_eq!(
+            mvmc_core::read_opt_para_file(&mut data, &averaged).unwrap(),
+            n
+        );
+        for (k, z) in mvmc_core::pack_parameters(&data)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert!((z.re - k as f64).abs() < 1e-15 && z.im.abs() < 1e-15);
+        }
+        let fields: Vec<f64> = fs::read_to_string(&averaged)
+            .unwrap()
+            .split_whitespace()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        assert_eq!(fields.len(), 6 + 3 * n);
+        for (triple, expected) in fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&result.restart.as_ref().unwrap().triples)
+        {
+            for (a, b) in triple.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-15);
+            }
+        }
+        let params = output.join("zqp_final.dat");
         assert_eq!(
             fs::read_to_string(&params)
                 .unwrap()
@@ -593,7 +649,7 @@ mod tests {
         run(&args).unwrap();
         let mut data = mvmc_expert_parsers::parse_expert_mode_files(input()).unwrap();
         let params = output.join("zqp_opt.dat");
-        mvmc_core::read_opt_para_file(&mut data, &params).unwrap();
+        mvmc_core::read_opt_para_file(&mut data, output.join("zqp_final.dat")).unwrap();
         for (actual, expected) in mvmc_core::pack_parameters(&data)
             .unwrap()
             .iter()

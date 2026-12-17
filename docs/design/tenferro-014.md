@@ -169,3 +169,18 @@ one walker. Both sampling regions use zero uploads, zero downloads and
 one final wait. The test compares every energy, the overall mean and
 the next 16 XORWOW words. Output and diagnostic downloads occur after
 the measured regions.
+
+### Canonical Opt restart records (#1215)
+
+The CLI uses tenferro 0.14 device tensors for a column-major
+`[2, NPara + 2, count]` history and a packed summary. These allocations
+add `8 * ((NPara + 2) * (2 * count + 3) + 2)` bytes to preflight. A
+single extra final download and wait returns `8 * (3 * (NPara + 2) + 2)`
+bytes. The retained steps add no host transfers or RNG draws.
+
+Two kernels use tenferro's resident module and stream. One reduces
+the signed SR energy lanes before SR scaling, skipping rejected samples
+before reading their energies. The other gathers synchronized parameters
+and performs C's chronological mean and centered deviation passes on
+the last step. Generic reductions would need separate masking, lane
+conversion and packing, and could reorder the chronological sums.
