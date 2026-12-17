@@ -23,6 +23,8 @@ mod fsz_tests;
 mod localspin_tests;
 mod memory;
 mod model;
+mod restart;
+pub use restart::{run_gpu_para_opt_with_restart, OptRestart};
 #[cfg(test)]
 mod multi_tests;
 #[cfg(test)]
@@ -80,6 +82,8 @@ pub(crate) const SOURCE: &str = concat!(
     "\n",
     include_str!("opt/kernels.cu"),
     "\n",
+    include_str!("opt/restart.cu"),
+    "\n",
     include_str!("opt/fsz_lanczos.cu"),
     "\n",
     include_str!("opt/complex.cu"),
@@ -105,6 +109,8 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_cofactors",
     "opt_energy",
     "opt_means",
+    "opt_window_energy",
+    "opt_window_record",
     "opt_variance",
     "opt_cutoff",
     "opt_system",
@@ -228,6 +234,8 @@ impl Default for OptConfig {
 #[derive(Debug)]
 pub struct OptResult {
     pub energies: Vec<f64>,
+    /// Populated only by [`run_gpu_para_opt_with_restart`].
+    pub restart: Option<OptRestart>,
     /// Real parts of the final parameters (all of them for real inputs).
     pub parameters: Vec<f64>,
     /// Imaginary parts of the final parameters: zeros for real inputs,
@@ -269,6 +277,10 @@ pub fn run_gpu_para_opt(
     config: OptConfig,
 ) -> Result<OptResult, String> {
     let model = Model::prepare_input(input, &config, false, None)?;
+    run_model(model, config)
+}
+
+fn run_model(model: Model, config: OptConfig) -> Result<OptResult, String> {
     with_runtime(config.device, |engine| {
         let mut state = State::prepare(engine, model, &config)?;
         state.initialize(engine)?;
@@ -319,6 +331,7 @@ struct Buffers {
     workspace_len: usize,
     reweight: Option<ReweightBuffers>,
     history: DeviceBuffer,
+    restart: Option<restart::Window>,
     initial_tape: DeviceBuffer,
     initial_scratch: DeviceBuffer,
     candidate: DeviceBuffer,
@@ -750,6 +763,7 @@ impl State {
                     None
                 },
                 history: exec.alloc_f64(config.nsteps)?,
+                restart: restart::Window::allocate(exec, &model)?,
                 initial_tape: alloc_i32(w * (n + 2 * model.ns + 16))?,
                 initial_scratch: alloc_i32(w * (n + model.ns))?,
                 candidate: alloc_i32(w)?,
@@ -2039,7 +2053,9 @@ impl State {
             self.resident.enqueue_random(exec, self.warmup)?;
             for step in 0..self.steps {
                 self.sample_step(exec, &module)?;
+                self.capture_energy(exec, &module, step)?;
                 self.update(exec, &module, step)?;
+                self.record_restart(exec, &module, step)?;
             }
             Ok(())
         })
@@ -2061,6 +2077,7 @@ impl State {
                             self.resident.enqueue_random(exec, self.warmup)?;
                         }
                         self.sample_step(exec, &module)?;
+                        self.capture_energy(exec, &module, step)?;
                         self.direct_means(exec, &module)
                     })?;
                 }
@@ -2080,7 +2097,8 @@ impl State {
                             self.direct_raw_products(exec)?;
                         }
                         self.solve_direct(exec, &module, step)?;
-                        self.apply_update(exec, &module)
+                        self.apply_update(exec, &module)?;
+                        self.record_restart(exec, &module, step)
                     })?;
                 }
             }
@@ -2153,6 +2171,12 @@ impl State {
                 }
             }
             Ok(OptResult {
+                restart: self
+                    .buffers
+                    .restart
+                    .as_ref()
+                    .map(|w| w.download(exec, &self.model))
+                    .transpose()?,
                 energies,
                 parameters,
                 parameters_imag,

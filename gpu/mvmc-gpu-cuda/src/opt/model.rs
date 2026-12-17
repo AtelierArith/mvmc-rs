@@ -24,6 +24,8 @@ pub(super) struct Model {
     /// All projection parameters: `ng + nj + 6*n2 + 10*n4`.
     pub nproj: usize,
     pub np: usize,
+    /// Number of final steps retained for C restart statistics, zero for timed runs.
+    pub restart_steps: usize,
     pub parameters: Vec<f64>,
     pub flags: Vec<i32>,
     /// C SetFlagShift: FlagShiftGJ, FlagShiftDH2, FlagShiftDH4.
@@ -915,6 +917,7 @@ impl Model {
             mvmc_core::sampling::repair::RepairSettings::OFF
         };
         Ok(Self {
+            restart_steps: 0,
             data,
             repair,
             seed,

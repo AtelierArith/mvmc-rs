@@ -31,6 +31,9 @@ impl Budget {
         } else {
             8
         };
+        if m.restart_steps != 0 {
+            fixed += super::restart::bytes(m.np, m.restart_steps)?;
+        }
         if m.data.modpara.nsrcg == 0 {
             fixed += 8 * sr * sr;
         }

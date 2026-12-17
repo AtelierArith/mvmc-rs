@@ -137,17 +137,22 @@ The optional `INITPARA` has the CPU CLI's initial-parameter role: it loads a
 C record before explicit `In*.def` overlays and parameter normalization.
 Without it, the library's automatic `initial.def` behavior applies.
 
-`zqp_opt.dat` is one C-layout record: six diagnostic fields followed by
-`(real, imaginary, deviation)` triples in projection/RBM/Slater/OptTrans order.
-It stores the **final** parameter vector, not an average over optimization
-steps. Each component uses C's 18-digit scientific format and round-trips
-through the shared C-compatible readers. Deviation slots are zero placeholders
-for this single snapshot; parameter uncertainties are unavailable.
-The first diagnostic is the last measured energy (before the final update).
-The API does not return its imaginary part, second moment or sampling errors:
-the imaginary placeholder is zero and unavailable moment/error diagnostics
-are `NaN`. C's `ReadInitParameter` and the Rust parameter readers ignore these six
-diagnostics. They must not be used to estimate an energy variance.
+Canonical `zqp_opt.dat` follows C 1.5.0 `vmcmain.c` and `avevar.c`.
+Each retained step pairs its pre-update energy and second moment
+`<|E_local|²>` with its synchronized parameters **after** the SR update.
+The record contains those two quantities followed by the parameters in
+projection/RBM/Slater/OptTrans order. Each quantity uses three C 18-digit
+scientific fields for the real mean, imaginary mean and sample standard
+deviation. The deviation uses squared complex distances from the mean and
+divisor `count - 1`, with zero for a single step. The input must satisfy
+`1 <= NSROptItrSmp <= NSROptItrStep`. The window covers the last
+`NSROptItrSmp` steps, capped by the actual step count for shortened CLI
+runs. See `restart_window` in `sampling.txt`.
+
+`zqp_final.dat` uses the same layout for the final step alone. Both files
+can serve as restart inputs. The CLI calls `run_gpu_para_opt_with_restart`
+to obtain `OptResult.restart`. The standard library entry points leave
+this field empty and avoid the window storage and summary download.
 
 `zvo_out.dat` has a header and rows `(zero_based_step, energy_total_before_update)`.
 `zvo_SRinfo.dat` has a header and rows
