@@ -94,6 +94,7 @@ impl Shard {
             }
         }
 
+        partition::copy_rbm_theta(exec, live, &self.state, self.first)?;
         // Measurement::observe rebuilds real spin-projected and SpinJastrow
         // tables before opt_counts. For every other real input explicitly
         // replace the previous window's factors first. opt_counts derives the

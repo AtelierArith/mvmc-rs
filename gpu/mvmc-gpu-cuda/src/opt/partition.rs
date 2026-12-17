@@ -1,7 +1,7 @@
 //! Common resident two-device sampling contract for Opt and PhysCal.
 use super::*;
 use std::ops::Range;
-use tenferro_ext::raw_exec::{DeviceExchange, ExchangeLink};
+use tenferro_ext::raw_exec::{at8, DeviceExchange, ExchangeLink};
 use tenferro_gpu::cuda::CudaDeviceId;
 
 pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
@@ -12,7 +12,6 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     }
     if model.complex
         || model.fsz
-        || model.nrbm != 0
         || model.localspins.contains(&1)
         || model.weighted_moves != 0
         || !matches!(p.nex_update_path, 0 | 1)
@@ -23,13 +22,46 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with path 0 or 1, without local spins, update weights, RBM, Twist or reweighting".into());
+        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with path 0 or 1, without local spins, update weights, Twist or reweighting".into());
     }
     walkers
         .checked_mul(model.nq)
         .and_then(|v| v.checked_mul(8))
         .ok_or("NSplitSize=2 projection exchange size overflow")?;
     Ok(walkers)
+}
+
+/// C saves the incremental RBM fields together with each configuration.
+/// Preserve that history when measuring a contiguous walker range on this GPU.
+pub(super) fn copy_rbm_theta(
+    exec: &RawExec<'_, '_>,
+    live: &State,
+    shard: &State,
+    first: usize,
+) -> tenferro_tensor::Result<()> {
+    let (source, target) = match (&live.resident.rbm, &shard.resident.rbm) {
+        (None, None) => return Ok(()),
+        (Some(a), Some(b)) if a.nneuron == b.nneuron => (a, b),
+        _ => return Err(gpu_error("split RBM field geometry mismatch")),
+    };
+    // Physical-only RBMs allocate a sentinel which is never initialized.
+    if source.nneuron == 0 {
+        return Ok(());
+    }
+    let walkers = live.resident.sampler.geom.walkers;
+    let local = shard.resident.sampler.geom.walkers;
+    if first > walkers || local > walkers - first {
+        return Err(gpu_error("invalid split RBM walker range"));
+    }
+    // SAFETY: set_rbm allocates one FP64 field per walker and neuron
+    // for these real states. The checked range contains exactly local rows.
+    unsafe {
+        exec.copy_device(
+            exec.ptr(&target.theta)?,
+            at8(exec.ptr(&source.theta)?, first * source.nneuron),
+            target.theta.byte_len(),
+        )
+    }
 }
 
 pub(super) fn devices(config: &OptConfig) -> Result<[CudaDeviceId; 2], String> {

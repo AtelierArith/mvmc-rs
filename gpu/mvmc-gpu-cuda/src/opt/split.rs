@@ -8,6 +8,32 @@ use tenferro_tensor::Result as TensorResult;
 mod broadcast;
 mod measure;
 
+/// Mirror the real RBM block after the post-gauge parameter vector arrives
+/// on the peer or a detached observation state (C RBM = Para + NProj).
+fn refresh_rbm_weights(exec: &RawExec<'_, '_>, state: &State) -> TensorResult<()> {
+    let Some(rbm) = &state.resident.rbm else {
+        return Ok(());
+    };
+    let params = &state.buffers.parameters;
+    let offset = state.model.nproj;
+    let bytes = rbm.weights.byte_len();
+    if offset + state.model.nrbm > state.model.np
+        || bytes != state.model.nrbm * size_of::<f64>()
+        || params.byte_len() != state.model.np * size_of::<f64>()
+    {
+        return Err(gpu_error("split Opt RBM parameter layout mismatch"));
+    }
+    // SAFETY: the checked coefficient block fits both real buffers and
+    // its full-vector copy precedes this operation on the same stream.
+    unsafe {
+        exec.copy_device(
+            exec.ptr(&rbm.weights)?,
+            tenferro_ext::raw_exec::at8(exec.ptr(params)?, offset),
+            bytes,
+        )
+    }
+}
+
 struct Links {
     sampling: DeviceExchange,
     observations: DeviceExchange,

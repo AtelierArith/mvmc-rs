@@ -114,6 +114,27 @@ MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-physcal namelist.def out/zqp_opt.dat
 The second bin took 48 uploads (152,064 bytes), 50 downloads (152,236
 bytes) and four stream synchronizations per device.
 
+#### Real RBM on two devices (#1253)
+
+The two samplers use the single-device charge, spin and general RBM
+kernels. Each measurement window copies the incremental hidden fields
+for its walker range within the same GPU. This preserves the rounding
+history of accepted updates. Physical-only factors need no field copy.
+After SR, both devices refresh the weights from the parameter vector and
+recompute the fields for their current labels. The detached observation
+states refresh their weights at the start of the next step. Neither field
+updates nor measurement snapshots require extra host communication.
+The global Gram and energy products still use tenferro.
+
+For the same Opt and indexed PhysCal commands and modpara changes as
+above, start with `tests/fixtures/rbm/hubbard_rbm_L16` in the CUDA crate
+and use its original namelist. On two RTX 3060 cards, step 20 had 16
+uploads and 16 downloads per GPU and five stream synchronizations. The
+root uploaded 54,304 bytes and downloaded 13,496 bytes. The peer transferred
+the reverse. Sampling accounted for 12,672 bytes in each direction per GPU.
+The second PhysCal bin used 48 uploads (50,688 bytes), 50 downloads
+(50,860 bytes) and four stream synchronizations per device.
+
 #### Multiple windows on two devices (#1246)
 
 Use `--walkers W --samples-per-walker K` to collect W × K samples per

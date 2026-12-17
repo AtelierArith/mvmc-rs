@@ -143,6 +143,10 @@ impl Shard {
                 )?;
             }
         }
+        if start == 0 {
+            refresh_rbm_weights(exec, shard)?;
+        }
+        partition::copy_rbm_theta(exec, live, shard, self.first)?;
         // A live rank updated only its own QP range. Recompute every plane
         // from the current Slater coefficients before deriving occupations,
         // overlaps, cofactors, log derivatives and local energies.
