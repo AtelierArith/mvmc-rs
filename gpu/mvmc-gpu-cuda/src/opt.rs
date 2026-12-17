@@ -376,6 +376,8 @@ fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> tenferro_tensor::Res
     )
 }
 
+// Some tests construct short-lived pageable inputs inside the raw closure.
+#[cfg(test)]
 fn upload_f64(exec: &RawExec<'_, '_>, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
     upload_into(exec, exec.alloc_f64(values.len())?, values)
 }
@@ -735,25 +737,29 @@ impl State {
             } else {
                 0
             };
+            // SAFETY: all fields borrow the immutable model through the end
+            // of this synchronizing raw scope, including on submission errors.
+            let upload_field =
+                |field: fn(&Model) -> &[f64]| unsafe { exec.upload_f64(field(&model)) };
             Ok(Buffers {
-                parameters: std::sync::Arc::new(upload_f64(exec, &model.parameters)?),
+                parameters: std::sync::Arc::new(upload_field(|m| &m.parameters)?),
                 flags: upload(exec, &model.flags)?,
                 pa: upload(exec, &model.pa)?,
                 pb: upload(exec, &model.pb)?,
                 sa: upload(exec, &model.sa)?,
                 sb: upload(exec, &model.sb)?,
-                cs: upload_f64(exec, &model.cs)?,
-                cc: upload_f64(exec, &model.cc)?,
-                ss: upload_f64(exec, &model.ss)?,
+                cs: upload_field(|m| &m.cs)?,
+                cc: upload_field(|m| &m.cc)?,
+                ss: upload_field(|m| &m.ss)?,
                 columns: upload(exec, &model.columns)?,
                 xyz: upload(exec, &model.coordinates)?,
-                coefficients: upload_f64(exec, &model.coefficients)?,
+                coefficients: upload_field(|m| &m.coefficients)?,
                 operators: upload(
                     exec,
                     &[model.operators.as_slice(), model.nbody.as_slice()].concat(),
                 )?,
-                energies: upload_f64(exec, &model.energies)?,
-                fix: upload_f64(exec, &model.fix)?,
+                energies: upload_field(|m| &m.energies)?,
+                fix: upload_field(|m| &m.fix)?,
                 lookup: alloc_i32(w * 2 * model.ns)?,
                 counts: alloc_i32(w * geom.nproj)?,
                 ratio_planes: (model.nq > 1 && model.backflow.is_empty())

@@ -24,6 +24,11 @@ device-resident interval sampler (issue #547).
   adapt [tenferro 0.14 raw modules](https://github.com/tensor4all/tenferro-rs/pull/3037).
   `copy_device` and `synchronize` delegate to the same session. The adapter
   also exposes `alloc`, `ptr`, `upload`, `download` and `zero`.
+* `RawExec::upload_f64` uses tenferro 0.14's `alloc_output_uninit` for a
+  complete FP64 transfer and calls `assume_init` only after the copy is
+  enqueued on the owning stream. The caller keeps the host slice alive
+  and unchanged through stream completion. Empty inputs retain the
+  zero-filled sentinel. Use `alloc_f64` for partial writes and scratch.
 * SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
   fallback handles unsupported or unavailable contraction backends.
 * `DeviceBuffer` — tenferro-owned resident tensors with a logical byte length for
@@ -100,3 +105,26 @@ counter changes for each scope separately.
 
 The other tests cover the full interval, optimization and measurement modules,
 the FMA-enabled control and cache separation across runtime owners.
+
+## Full FP64 upload measurements (#1257)
+
+Run from `gpu/mvmc-gpu-cuda` on an idle device.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --features two-gpu-tests \
+  --lib --run-ignored all -E 'test(full_f64_upload_setup_timing)' \
+  --success-output immediate --test-threads 1 --retries 0
+```
+
+Each batch allocates and uploads 16 buffers and waits once. After a warmup
+pair, the test alternates the order of the two methods and reports the
+median of 11 batches per method. Three separate runs on an RTX 3060 gave
+the following batch times in microseconds, rounded to one decimal place.
+
+| FP64 values per buffer | Zero-filled then uploaded | Fully overwritten tenferro output |
+| ---: | ---: | ---: |
+| 256 | 109.4, 119.7, 113.9 | 75.0, 90.2, 78.0 |
+| 131072 | 1646.5, 1676.8, 1676.9 | 1497.9, 1546.1, 1554.9 |
+
+Transfer counts and bytes are unchanged. The timings cover allocation,
+upload and synchronization only. They exclude sampling and optimization.

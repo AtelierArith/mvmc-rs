@@ -471,14 +471,13 @@ impl ResidentInterval {
         self.rbm = Some(
             with_raw_exec(backend, "mvmc.resident.rbm", |exec| {
                 let t = exec.alloc_bytes(tables.len() * 4)?;
-                let w = exec.alloc_f64(weights.len())?;
                 let theta = exec.alloc_f64(fields)?;
-                // SAFETY: allocated with exactly the table/coefficient sizes;
-                // theta is written by the MakeRBMCnt kernel before any read.
-                unsafe {
+                // SAFETY: the table buffer has the exact host length. Both
+                // borrowed inputs outlive this synchronizing setup scope.
+                let w = unsafe {
                     exec.upload(exec.ptr(&t)?, tables)?;
-                    exec.upload(exec.ptr(&w)?, weights)?;
-                }
+                    exec.upload_f64(weights)?
+                };
                 Ok(ResidentRbm {
                     tables: t,
                     weights: w,
