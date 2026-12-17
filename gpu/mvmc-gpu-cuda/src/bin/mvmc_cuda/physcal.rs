@@ -8,7 +8,11 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
+For ordinary fixed-particle inputs --c-bins writes C-style indexed output
+(out, var, requested Greens and Twist) with NVMCSample configurations per bin.
+--walkers defaults to NVMCSample and must divide it. Without --c-bins each
+resident window measures one configuration per walker.
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
@@ -54,6 +58,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let mut seed = None;
     let mut replay = false;
     let mut window_greens = false;
+    let mut c_bins = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -69,6 +74,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 );
             }
             Some("--green-windows") => window_greens = true,
+            Some("--c-bins") => c_bins = true,
             Some("--gc-c-replay") => replay = true,
             Some(flag @ ("--walkers" | "--chains" | "--mpi-ranks")) => {
                 let count = match flag {
@@ -112,6 +118,26 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             "--mpi-ranks"
         };
         return Err(format!("{flag} requires stabilized Lanczos PhysCal"));
+    }
+    if c_bins {
+        if replay || chains.is_some() || mpi_ranks.is_some() {
+            return Err("--c-bins excludes --gc-c-replay, --chains and --mpi-ranks".into());
+        }
+        let samples = controls.nvmc_sample;
+        let written = mvmc_gpu_cuda::physcal::run_gpu_phys_cal_bins(
+            input,
+            PhysCalConfig {
+                opt_para: Some(paths[1].clone()),
+                walkers,
+                window_greens,
+                ..Default::default()
+            },
+            &paths[2],
+        )?;
+        if written > 0 {
+            println!("Completed {written} indexed PhysCal bins of {samples} samples");
+        }
+        return Ok(());
     }
     if controls.grand_canonical && controls.lanczos_mode == 0 {
         use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
@@ -472,6 +498,156 @@ mod tests {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanczos2_809/real");
         copy_fixture_files(&fixture, work);
+    }
+
+    fn ordinary_bin_input(dir: &Path, qty: i64) -> Vec<OsString> {
+        copy_real_lanczos_input(dir);
+        let controls = dir.join("modpara.def");
+        let text = fs::read_to_string(&controls)
+            .unwrap()
+            .replace("NLanczosMode    1", "NLanczosMode    0")
+            .replace("NLanczosStep    2", "NLanczosStep    1")
+            .replace("NDataIdxStart  1", "NDataIdxStart  7")
+            .replace("NDataQtySmp    1", &format!("NDataQtySmp    {qty}"))
+            .replace("NVMCSample      256", "NVMCSample      16");
+        fs::write(controls, text).unwrap();
+        let list = dir.join("namelist.def");
+        let green =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/backflow_805/inputs");
+        for file in ["greenone.def", "greentwo.def"] {
+            fs::copy(green.join(file), dir.join(file)).unwrap();
+        }
+        let text = fs::read_to_string(&list).unwrap();
+        fs::write(
+            &list,
+            format!("{text}\nOneBodyG greenone.def\nTwoBodyG greentwo.def\n"),
+        )
+        .unwrap();
+        vec![
+            list.into(),
+            dir.join("zqp_opt.dat").into(),
+            dir.join("out").into(),
+            "--c-bins".into(),
+            "--walkers".into(),
+            "4".into(),
+        ]
+    }
+
+    #[test]
+    fn ordinary_c_bins_validate_empty_input_without_cuda() {
+        for qty in [0, -1] {
+            let dir =
+                std::env::temp_dir().join(format!("gpu-bins-empty-{}-{qty}", std::process::id()));
+            let mut args = ordinary_bin_input(&dir, qty);
+            run(&args).unwrap();
+            args.push("--green-windows".into());
+            assert!(run(&args).unwrap_err().contains("--green-windows"));
+            args.pop();
+            args[5] = "3".into();
+            assert!(run(&args).unwrap_err().contains("divisor"));
+            args[5] = "4".into();
+            fs::remove_file(dir.join("zqp_opt.dat")).unwrap();
+            assert!(run(&args).is_err());
+            assert!(!dir.join("out").exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; C bin indices, counts, continuous XORWOW and Green rows"]
+    fn ordinary_c_bins_match_contiguous_resident_windows() {
+        use mvmc_gpu_cuda::physcal::run_gpu_phys_cal_from_namelist;
+        let dir = std::env::temp_dir().join(format!("gpu-bins-{}", std::process::id()));
+        let mut args = ordinary_bin_input(&dir, 3);
+        let read = |path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    line.split_ascii_whitespace()
+                        .map(|s| s.parse::<f64>().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for walkers in [4, 16] {
+            let width = 16 / walkers;
+            let reference = run_gpu_phys_cal_from_namelist(
+                &args[0],
+                PhysCalConfig {
+                    walkers: Some(walkers),
+                    nsamples: Some(3 * width),
+                    window_greens: true,
+                    opt_para: Some(dir.join("zqp_opt.dat")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            args[5] = walkers.to_string().into();
+            for repeat in 0..2 {
+                let out = dir.join(format!("out-{walkers}-{repeat}"));
+                args[2] = out.clone().into();
+                run(&args).unwrap();
+                assert_eq!(fs::read_dir(&out).unwrap().count(), 12);
+                for bin in 0..3 {
+                    let file = |suffix: &str| out.join(format!("zvo_{suffix}_{:03}.dat", 7 + bin));
+                    assert!(file("var").is_file());
+                    let range = bin * width..(bin + 1) * width;
+                    let es = &reference.energy_windows[range.clone()];
+                    let gs = &reference.green_windows.as_ref().unwrap()[range];
+                    // Same reduction tree and order, plus C text formatting.
+                    let check = |x: f64, sum: f64| {
+                        let expected = sum / width as f64;
+                        assert!(
+                            (x - expected).abs() <= 16. * f64::EPSILON * expected.abs().max(1.),
+                            "{x} vs {expected}"
+                        );
+                    };
+                    let energy = read(file("out"));
+                    assert_eq!(energy.len(), 1);
+                    check(energy[0][0], es.iter().map(|e| e.energy).sum());
+                    check(energy[0][1], es.iter().map(|e| e.energy_imag).sum());
+                    check(
+                        energy[0][2],
+                        es.iter().map(|e| e.energy_second_moment).sum(),
+                    );
+                    for (name, labels, terms) in [
+                        ("cisajs", 4, "greenone.def"),
+                        ("cisajscktalt", 8, "greentwo.def"),
+                    ] {
+                        let rows = read(file(name));
+                        let input = fs::read_to_string(dir.join(terms)).unwrap();
+                        assert_eq!(rows.len(), input.lines().skip(5).count());
+                        for (j, (row, label)) in rows.iter().zip(input.lines().skip(5)).enumerate()
+                        {
+                            let ids: Vec<i64> = label
+                                .split_ascii_whitespace()
+                                .map(|s| s.parse().unwrap())
+                                .collect();
+                            assert_eq!(
+                                row[..labels].iter().map(|v| *v as i64).collect::<Vec<_>>(),
+                                ids
+                            );
+                            check(
+                                row[labels],
+                                gs.iter()
+                                    .map(|g| {
+                                        if labels == 4 {
+                                            g.green_one[j]
+                                        } else {
+                                            g.green_two[j]
+                                        }
+                                    })
+                                    .sum(),
+                            );
+                            check(row[labels + 1], 0.);
+                        }
+                    }
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

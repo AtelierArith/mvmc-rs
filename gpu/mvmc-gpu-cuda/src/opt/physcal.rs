@@ -4,6 +4,8 @@
 //! replace the CPU/C-order or legacy single-SFMT-chain `vmc_phys_cal` runner.
 
 use super::*;
+mod bins;
+pub use bins::run_gpu_phys_cal_bins;
 mod corrected;
 mod drift;
 pub use corrected::CorrectedGreen;
@@ -377,6 +379,12 @@ struct TwistBuffers {
     count: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Output {
+    Windows { greens: bool },
+    IndexedBin,
+}
+
 struct Measurement {
     drift: Option<drift::Source>,
     operators: Operators,
@@ -389,7 +397,7 @@ struct Measurement {
     lanczos: Option<lanczos::Device>,
     output_len: usize,
     energy_stride: usize,
-    window_greens: bool,
+    output: Output,
 }
 
 impl Measurement {
@@ -407,6 +415,22 @@ impl Measurement {
         state: &State,
         window_greens: bool,
     ) -> Result<Self, String> {
+        Self::prepare_output(
+            backend,
+            operators,
+            state,
+            Output::Windows {
+                greens: window_greens,
+            },
+        )
+    }
+
+    fn prepare_output<B: Engine + ?Sized>(
+        backend: &mut B,
+        operators: Operators,
+        state: &State,
+        output: Output,
+    ) -> Result<Self, String> {
         let w = state.resident.sampler.geom.walkers;
         let terms = operators.terms();
         let rows = operators.rows();
@@ -415,7 +439,8 @@ impl Measurement {
             .checked_mul(terms)
             .filter(|&v| v <= i32::MAX as usize)
             .ok_or("GPU PhysCal operator capacity exceeded")?;
-        if rows > i32::MAX as usize {
+        let spin_row = output == Output::IndexedBin && state.model.fsz;
+        if rows + usize::from(spin_row) > i32::MAX as usize {
             return Err("GPU PhysCal output capacity exceeded".into());
         }
         // The packed result holds aggregate numerators, window records and Twist.
@@ -427,14 +452,20 @@ impl Measurement {
                     || state.resident.backflow.is_some()
                     || state.buffers.reweight.is_some()));
         let energy_stride = 3 + usize::from(state.buffers.reweight.is_some() || weighted);
-        let window_width = if window_greens { (rows - 1) * lanes } else { 0 };
         let twist_count = state.model.data.twist.len();
         if twist_count > i32::MAX as usize {
             return Err("GPU PhysCal Twist operator capacity exceeded".into());
         }
-        let twist_offset = state
-            .steps
-            .checked_mul(energy_stride + window_width)
+        // Indexed bins accumulate E², normalization, Sz and Sz² directly
+        // after the observable numerators, independent of the window count.
+        let records = match output {
+            Output::IndexedBin => Some(4),
+            Output::Windows { greens } => {
+                let width = if greens { (rows - 1) * lanes } else { 0 };
+                state.steps.checked_mul(energy_stride + width)
+            }
+        };
+        let twist_offset = records
             .and_then(|n| n.checked_add(rows * lanes))
             .ok_or("GPU PhysCal window capacity exceeded")?;
         let lanczos_offset = twist_offset
@@ -502,7 +533,7 @@ impl Measurement {
                     .transpose()?,
                 output_len,
                 energy_stride,
-                window_greens,
+                output,
             })
         })
         .map_err(|e| e.to_string())
@@ -563,8 +594,10 @@ impl Measurement {
         let rows = self.operators.rows();
         let lanes = state.model.lanes();
         let base = exec.ptr(&self.means)?;
-        let energy_out = base + ((rows * lanes + self.energy_stride * window) * 8) as u64;
-        let green_out = if self.window_greens && rows > 1 {
+        let indexed = self.output == Output::IndexedBin;
+        let record = if indexed { 0 } else { window };
+        let energy_out = base + ((rows * lanes + self.energy_stride * record) * 8) as u64;
+        let green_out = if matches!(self.output, Output::Windows { greens: true }) && rows > 1 {
             base + ((rows * lanes + self.energy_stride * state.steps + window * (rows - 1) * lanes)
                 * 8) as u64
         } else {
@@ -615,7 +648,7 @@ impl Measurement {
                 } else {
                     "physcal_reduce"
                 })?,
-                (self.operators.rows() as u32, 1, 1),
+                (rows as u32 + u32::from(indexed && model.fsz), 1, 1),
                 256,
                 0,
                 &[
@@ -632,6 +665,12 @@ impl Measurement {
                     Arg::P(green_out),
                     sample_weights,
                     sample_total,
+                    if indexed {
+                        p(&state.resident.sampler.occ)?
+                    } else {
+                        Arg::P(0)
+                    },
+                    i(model.ns),
                 ],
             )?;
             if let Some(twist) = &self.twist {
@@ -837,17 +876,18 @@ impl Measurement {
                 .map(|row| if weighted { row[2] * row[3] } else { row[2] })
                 .sum::<f64>()
                 / divisor;
-            let green_windows = self.window_greens.then(|| {
-                let width = (self.operators.rows() - 1) * lanes;
-                if width == 0 {
-                    vec![GreenWindow::default(); state.steps]
-                } else {
-                    windows[energy_len..]
-                        .chunks_exact(width)
-                        .map(|v| GreenWindow::from_flat(v, &self.operators, lanes))
-                        .collect()
-                }
-            });
+            let green_windows =
+                matches!(self.output, Output::Windows { greens: true }).then(|| {
+                    let width = (self.operators.rows() - 1) * lanes;
+                    if width == 0 {
+                        vec![GreenWindow::default(); state.steps]
+                    } else {
+                        windows[energy_len..]
+                            .chunks_exact(width)
+                            .map(|v| GreenWindow::from_flat(v, &self.operators, lanes))
+                            .collect()
+                    }
+                });
             Ok((
                 PhysCalResult {
                     sampler_drift: counters,

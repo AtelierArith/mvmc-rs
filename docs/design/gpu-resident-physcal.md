@@ -142,6 +142,49 @@ CUDA_VISIBLE_DEVICES=0 gpu/mvmc-gpu-cuda/target/release/mvmc-cuda \
   resident-physcal namelist.def zqp_opt.dat new-output --green-windows
 ```
 
+### Indexed canonical bins (#1216)
+
+```bash
+CUDA_VISIBLE_DEVICES=0 gpu/mvmc-gpu-cuda/target/release/mvmc-cuda \
+  resident-physcal namelist.def zqp_opt.dat new-output --c-bins --walkers 4
+```
+
+For fixed-particle `NVMCCalMode=1`, `NLanczosMode=0`, opt in with `--c-bins`
+or `mvmc_gpu_cuda::physcal::run_gpu_phys_cal_bins`. The C index range starts at
+`NDataIdxStart` and spans `NDataQtySmp` bins. Nonpositive counts validate the
+input and parameters without opening CUDA or creating the output directory.
+The walker count defaults to `NVMCSample` and must be a positive divisor.
+For example, 16 samples and four walkers use four consecutive windows per
+bin. A start of 7 and count of 3 produce indices 007, 008 and 009.
+The shared C-format writer emits indexed `out`, `var` and requested Green and
+Twist files. This mode excludes `--green-windows` and library window overrides.
+
+Warmup runs once. The same resident XORWOW walkers, caches and RNG states
+continue across bins. These files match C's bin indexing and sample count.
+The trajectories follow the Julia GPU contract, so changing the walker count
+can change the measurements. The CPU single-chain SFMT runner remains
+available for C-order replay.
+
+The GPU keeps one bin of observable numerators, the second energy moment,
+the normalization and both spin moments. Unweighted windows have equal
+size. Reweighted windows contribute raw weighted sums, including
+`weight * |E|²`, and zero-weight windows contribute zero. Each bin requires
+positive total weight. Only the status word and packed aggregates return
+to the host per successful bin. The C writer uses the loaded parameters.
+Resident window histories and GPU drift sidecars belong to the default
+window interface.
+
+Tenferro 0.14's CUDA `TensorReduction::reduce_sum_read` and
+`reduce_sum_squares_read` accept a tensor and axes. Both produce a new
+tensor. Neither directly expresses the fused term-order energy, weighted
+complex norm, per-walker factored Green products and error handling in
+`physcal_reduce` and `physcal_reduce_c`. The bin path reuses these kernels
+on the tenferro stream with the same walker reduction order. For general
+orbitals, one extra block accumulates the spin imbalance and its square
+from occupations, sharing the two-component reduction used by Twist.
+
+### Resident window output
+
 The default sampling lengths and seed come from the input. In every
 PhysCal mode, `--seed N` overrides RndSeed with a UInt32 value. A negative
 RndSeed without an override selects Unix seconds and prints the chosen

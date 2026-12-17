@@ -6,15 +6,60 @@ __device__ double physcal_warp_sum(double x) {
   return __shfl_sync(0xffffffff, x, 0);
 }
 
+// One 256-thread block adds two real moments or one complex observable.
+__device__ void physcal_add_pair(double* dst, double first, double second,
+    int walkers, const double* weights) {
+  __shared__ double partial[16];
+  int tid=threadIdx.x;
+  first=physcal_warp_sum(first);
+  second=physcal_warp_sum(second);
+  if (tid%32==0) {
+    partial[tid/32]=first;
+    partial[8+tid/32]=second;
+  }
+  __syncthreads();
+  if (tid<32) {
+    first=physcal_warp_sum(tid<8?partial[tid]:0.);
+    second=physcal_warp_sum(tid<8?partial[8+tid]:0.);
+    if (!tid) {
+      dst[0]+=weights?first:first/walkers;
+      dst[1]+=weights?second:second/walkers;
+    }
+  }
+}
+
+// General orbitals can change the spin sector. One extra block owns both
+// spin moments for indexed bins. Mirror calculate_sz and the same weighted
+// numerator / unweighted window-mean convention as the energy and Greens.
+__device__ void physcal_bin_spin(double* bin, const int* occ, int sites,
+    int walkers, const double* weights) {
+  int tid=threadIdx.x;
+  double first=0., second=0.;
+  for (int w=tid; w<walkers; w+=blockDim.x) {
+    const double weight=weights?weights[w]:1.;
+    if (weight==0.) continue;
+    const int* row=occ+(size_t)w*2*sites;
+    int sz=0;
+    for (int j=0; j<sites; ++j) sz+=row[j]-row[j+sites];
+    first+=weight*sz;
+    second+=weight*sz*sz;
+  }
+  physcal_add_pair(bin+2,first,second,walkers,weights);
+}
+
 extern "C" __global__ void physcal_reduce(double* means, const double* values,
     const double* coefficients, int energy_terms, int greens, int ex,
     int terms, int walkers, int* error, double* window_energy, double* window_greens,
-    const double* weights, const double* total) {
+    const double* weights, const double* total, const int* bin_occ, int sites) {
   int row=blockIdx.x, tid=threadIdx.x;
   __shared__ int status;
   if (!tid) status=*error;
   __syncthreads();
   if (status) return;
+  if (bin_occ && row>greens+ex) {
+    physcal_bin_spin(window_energy,bin_occ,sites,walkers,weights);
+    return;
+  }
   __shared__ double partial[16];
   double sum=0, square=0;
   for (int w=tid; w<walkers; w+=blockDim.x) {
@@ -47,7 +92,10 @@ extern "C" __global__ void physcal_reduce(double* means, const double* values,
       // An all-node window contributes nothing to the bin.
       const double mean=divisor>0?sum/divisor:0.;
       means[row]+=total?sum:mean;
-      if (row==0) {
+      if (row==0 && bin_occ) {
+        window_energy[0]+=total?square:square/divisor;
+        window_energy[1]+=total?divisor:1.;
+      } else if (row==0) {
         window_energy[0]=mean; window_energy[1]=0;
         window_energy[2]=divisor>0?square/divisor:0.;
         if (total) window_energy[3]=divisor;
@@ -64,12 +112,16 @@ extern "C" __global__ void physcal_reduce(double* means, const double* values,
 extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
     const double* coefficients, int energy_terms, int greens, int ex,
     int terms, int walkers, int* error, double* window_energy, double* window_greens,
-    const double* sample_weights, const double* sample_total) {
+    const double* sample_weights, const double* sample_total, const int* bin_occ, int sites) {
   int row=blockIdx.x, tid=threadIdx.x;
   __shared__ int status;
   if (!tid) status=*error;
   __syncthreads();
   if (status) return;
+  if (bin_occ && row>greens+ex) {
+    physcal_bin_spin(window_energy,bin_occ,sites,walkers,sample_weights);
+    return;
+  }
   __shared__ double partial[24];
   double re=0, im=0, square=0;
   for (int w=tid; w<walkers; w+=blockDim.x) {
@@ -114,7 +166,10 @@ extern "C" __global__ void physcal_reduce_c(double* means, const double* values,
       const double mr=divisor ? re/divisor : 0., mi=divisor ? im/divisor : 0.;
       means[2*row]+=sample_total?re:mr;
       means[2*row+1]+=sample_total?im:mi;
-      if (row==0) {
+      if (row==0 && bin_occ) {
+        window_energy[0]+=sample_total?square:square/divisor;
+        window_energy[1]+=sample_total?divisor:1.;
+      } else if (row==0) {
         window_energy[0]=mr; window_energy[1]=mi; window_energy[2]=divisor ? square/divisor : 0.;
         if (sample_total) window_energy[3]=divisor;
       }
@@ -133,7 +188,6 @@ __device__ void twist_sum(double* means, const int* occupations,
   __syncthreads();
   if (status) return;
 
-  __shared__ double real_partial[8], imag_partial[8];
   double real=0.0, imag=0.0;
   for (int w=tid; w<walkers; w+=blockDim.x) {
     double weight=weights?weights[w]:1.0;
@@ -148,21 +202,7 @@ __device__ void twist_sum(double* means, const int* occupations,
     real+=weight*cosine;
     imag+=weight*sine;
   }
-  real=physcal_warp_sum(real);
-  imag=physcal_warp_sum(imag);
-  if (tid%32==0) {
-    real_partial[tid/32]=real;
-    imag_partial[tid/32]=imag;
-  }
-  __syncthreads();
-  if (tid<32) {
-    real=physcal_warp_sum(tid<8?real_partial[tid]:0.0);
-    imag=physcal_warp_sum(tid<8?imag_partial[tid]:0.0);
-    if (!tid) {
-      means[2*(size_t)row]+=weights?real:real/(double)walkers;
-      means[2*(size_t)row+1]+=weights?imag:imag/(double)walkers;
-    }
-  }
+  physcal_add_pair(means+2*(size_t)row,real,imag,walkers,weights);
 }
 
 extern "C" __global__ void physcal_twist(double* means, const int* occupations,
