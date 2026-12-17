@@ -57,7 +57,6 @@ impl ResidentInterval {
         if s.complex
             || self.fsz
             || self.localspins.is_some()
-            || self.rbm.is_some()
             || self.projected_tape.is_some()
             || self.backflow.is_some()
             || self.repair.enabled
@@ -84,6 +83,7 @@ impl ResidentInterval {
         let (threads, groups, shared) = launch_geometry(g);
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
+        let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
         let tape = exec.ptr(&s.tape)? + (offset * g.walkers * 5 * 4) as u64;
         // SAFETY: one validated tape packet per walker and one full
         // [plane][walker] buffer. The caller orders both transports between
@@ -132,6 +132,10 @@ impl ResidentInterval {
                     self.dh_ptr(exec)?,
                     i(self.dh_tables.0),
                     i(self.dh_tables.1),
+                    rbm,
+                    rbmw,
+                    theta,
+                    nneuron,
                     p(exchange)?,
                     i(owned.start),
                     i(owned.end),

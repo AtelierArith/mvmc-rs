@@ -1,6 +1,11 @@
 //! Supplied packets isolate the two partitions from cuRAND and SR feedback.
 use super::*;
-use crate::opt::{complex_tests::download, dh_tests::tape, tests::close};
+use crate::opt::{
+    complex_tests::download,
+    dh_tests::{tape, Cpu},
+    rbm_tests,
+    tests::close,
+};
 
 struct Products {
     o: Vec<f64>,
@@ -17,6 +22,16 @@ struct Trace {
     next: Vec<u32>,
     parameters: Vec<f64>,
     products: Option<Products>,
+    theta: Vec<f64>,
+    refreshed: Vec<f64>,
+}
+
+fn hidden_fields(engine: &mut CudaEngine, state: &State) -> Vec<f64> {
+    if state.model.nneuron == 0 {
+        Vec::new()
+    } else {
+        rbm_tests::device_theta(engine, state)
+    }
 }
 
 fn replay(
@@ -33,6 +48,8 @@ fn replay(
     let samples = walkers * windows;
     let hops = worker.live.interval;
     let words = tape(samples, hops);
+    let initial = (worker.live.model.nrbm > 0 && (supplied || windows == 1))
+        .then(|| worker.live.resident.snapshot(&mut engine).unwrap().ele);
     let parameters = if let Some(links) = links {
         let (sampling, gather) = worker
             .observe(
@@ -70,6 +87,38 @@ fn replay(
     let live = &mut worker.live;
     let labels = live.resident.snapshot(&mut engine).unwrap().ele;
     let accepted = live.resident.accepted(&mut engine).unwrap();
+    let theta = hidden_fields(&mut engine, live);
+    if let Some(initial) = initial {
+        // One generated interval leaves its packet intact. For multiple
+        // supplied windows the concatenated tape replays the whole chain.
+        let packets = if supplied {
+            words
+        } else {
+            with_raw_exec(&mut engine, "split.rbm.generated", |exec| {
+                download::<u32>(exec, &live.resident.sampler.tape, walkers * hops * 5)
+            })
+            .unwrap()
+        };
+        let m = &live.model;
+        let mut cpu = Cpu::new(m, &m.parameters);
+        let expected = rbm_tests::replay(&mut cpu, m, &initial, &packets, walkers, hops * windows);
+        assert_eq!(labels, expected.cfg);
+        if windows == 1 {
+            assert_eq!(accepted, expected.accepted);
+        } else if supplied {
+            assert!(expected.flips > 0, "RBM did not affect any proposal");
+        }
+        if m.nneuron > 0 {
+            rbm_tests::assert_theta_close(
+                "sampled theta",
+                m,
+                &m.parameters[m.nproj..m.nproj + m.nrbm],
+                &theta,
+                &expected.theta,
+                &rbm_tests::accepted_moves(&expected.accepted),
+            );
+        }
+    }
     let np = live.model.np;
     let mut products = None;
     if rank == 0 {
@@ -157,6 +206,38 @@ fn replay(
         ))
     })
     .unwrap();
+    let refreshed = hidden_fields(&mut engine, live);
+    if let Some(rbm) = &live.resident.rbm {
+        let m = &live.model;
+        let updated = &parameters[m.nproj..m.nproj + m.nrbm];
+        let replica = with_raw_exec(&mut engine, "split.rbm.weights", |exec| {
+            download::<f64>(exec, &rbm.weights, m.nrbm)
+        })
+        .unwrap();
+        close("published RBM weights", &replica, updated, 1e-14, 1e-14);
+        assert!(
+            updated
+                .iter()
+                .zip(&m.parameters[m.nproj..])
+                .any(|(a, b)| (a - b).abs() > 1e-9),
+            "first SR step left RBM unchanged"
+        );
+        if m.nneuron > 0 {
+            let mut cpu = Cpu::new(m, &parameters);
+            let fresh: Vec<_> = labels
+                .chunks_exact(2 * m.ne)
+                .flat_map(|row| cpu.evaluate(row).theta)
+                .collect();
+            rbm_tests::assert_theta_close(
+                "post-update MakeRBMCnt",
+                m,
+                updated,
+                &refreshed,
+                &fresh,
+                &vec![0; walkers],
+            );
+        }
+    }
     if live.model.nopt > 0 {
         let cpu = crate::opt::dh_tests::Cpu::new(&live.model, &parameters);
         let expected: Vec<_> = cpu
@@ -208,6 +289,8 @@ fn replay(
         next,
         parameters,
         products,
+        theta,
+        refreshed,
     }
 }
 
@@ -265,6 +348,22 @@ fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
         assert_eq!(trace.labels, baseline.labels);
         assert_eq!(trace.accepted, baseline.accepted);
         assert_eq!(trace.next, baseline.next);
+        // Identical update order for at most twelve proposals and a fresh
+        // bias plus four charge couplings after the first global solve.
+        close(
+            "theta after proposals",
+            &trace.theta,
+            &baseline.theta,
+            1e-13,
+            1e-13,
+        );
+        close(
+            "theta after SR",
+            &trace.refreshed,
+            &baseline.refreshed,
+            1e-12,
+            1e-12,
+        );
         // Matched full refresh and the same regularized global solve.
         close(
             "parameters",
@@ -339,6 +438,22 @@ fn two_gpu_dh_direct_stages() {
                 3,
                 supplied,
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices for real RBM packets and refreshed fields"]
+fn two_gpu_rbm_direct_stages() {
+    for hidden in [true, false] {
+        for supplied in [true, false] {
+            for windows in [1, 3] {
+                compare(
+                    tests::rbm_input("two-gpu-rbm-stages", 1, 1, hidden),
+                    windows,
+                    supplied,
+                );
+            }
         }
     }
 }

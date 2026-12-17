@@ -1,6 +1,9 @@
 //! Two-device public direct Opt and C restart window parity (#1244, #1246, #1250, #1252).
 use super::*;
-use crate::opt::{complex_tests::download, dh_tests::Cpu, scope_tests::edited_from, tests::close};
+use crate::opt::{
+    complex_tests::download, dh_tests::Cpu, rbm_tests::assert_theta_close,
+    scope_tests::edited_from, tests::close,
+};
 use mvmc_core::{ExpertInput, OptDataPoint};
 use num_complex::Complex64;
 use std::{fs, path::PathBuf};
@@ -128,6 +131,46 @@ pub(super) fn dh_input(tag: &str, update: usize, ranks: usize, dh2: bool, dh4: b
     path
 }
 
+pub(super) fn rbm_input(tag: &str, update: usize, ranks: usize, hidden: bool) -> PathBuf {
+    let path = input(tag, update, ranks);
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/rbm_818/charge-normal");
+    let mut names = fs::read_to_string(&path).unwrap().trim_end().to_owned();
+    let file = path.with_file_name("modpara.def");
+    // The initializer uses the declared count as a divisor. Without
+    // hidden mappings this family is neutral and CUDA stores no fields.
+    let controls = fs::read_to_string(&file).unwrap();
+    fs::write(file, format!("{}\nNneuronCharge 1\n", controls.trim_end())).unwrap();
+    for (section, suffix, initial) in [
+        ("PhysLayer", "phys", &[0.125, -0.125][..]),
+        ("HiddenLayer", "hidden", &[0.1875][..]),
+        ("PhysHidden", "coupling", &[0.15625, -0.125][..]),
+    ] {
+        if !hidden && suffix != "phys" {
+            continue;
+        }
+        let file = format!("charge_rbm_{suffix}.def");
+        let original = fs::read_to_string(fixture.join(&file)).unwrap();
+        // Restrict the ten-site alternating map to four sites, preserving
+        // the two tied parameter flags after the site records.
+        let rows: Vec<_> = original
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| (suffix == "hidden" || !(9..15).contains(&i)).then_some(line))
+            .collect();
+        fs::write(path.with_file_name(&file), rows.join("\n") + "\n").unwrap();
+        let key = format!("ChargeRBM_{section}");
+        let mut overlay = format!("===\n{key} {}\n===\n===\n===\n", initial.len());
+        for (i, x) in initial.iter().enumerate() {
+            overlay.push_str(&format!("{i} {x} 0\n"));
+        }
+        fs::write(path.with_file_name(format!("in_{file}")), overlay).unwrap();
+        names.push_str(&format!("\n{key} {file}\nIn{key} in_{file}"));
+    }
+    fs::write(&path, names + "\n").unwrap();
+    path
+}
+
 #[test]
 fn two_gpu_opt_rejects_cg_and_invalid_sample_counts_before_device_selection() {
     let path = input("split-opt-preflight", 0, 2);
@@ -167,6 +210,8 @@ fn cpu_step(
     parameters: &[f64],
     labels: &[i32],
     device: Option<(Vec<f64>, Vec<f64>)>,
+    theta: &[f64],
+    hops: usize,
 ) -> OptDataPoint {
     let mut cpu = Cpu::new(model, parameters);
     let tail = model.np - model.nopt;
@@ -195,9 +240,34 @@ fn cpu_step(
     let samples = labels.len() / 2;
     let mut columns = Vec::with_capacity(width * samples);
     for (sample, walker) in labels.as_chunks::<2>().0.iter().enumerate() {
-        let e = cpu.evaluate(walker);
+        let h = model.nneuron;
+        let cached = &theta[sample * h..(sample + 1) * h];
+        let e = cpu.evaluate_with(walker, (h > 0).then_some(cached));
+        if h > 0 {
+            // Upper bound the number of accepted updates since the last
+            // SR refresh by all proposed moves through this window.
+            assert_theta_close(
+                "measurement cache",
+                model,
+                &parameters[model.nproj..model.nproj + model.nrbm],
+                cached,
+                &e.theta,
+                &[hops],
+            );
+        }
         if let Some((_, derivatives)) = &device {
             let row = &derivatives[sample * model.np..(sample + 1) * model.np];
+            if model.nrbm > 0 {
+                let rbm = model.nproj..model.nproj + model.nrbm;
+                // Four physical terms and at most one tanh per coefficient.
+                close(
+                    "RBM derivatives",
+                    &row[rbm.clone()],
+                    &e.derivatives[rbm],
+                    1e-13,
+                    1e-13,
+                );
+            }
             // Projection derivatives are integer occupancies, including
             // the DH bins selected by the C-order neighbor tables.
             close(
@@ -314,6 +384,13 @@ pub(super) fn observe_window(
     copy(&target.ele, &source.ele, 0)?;
     copy(&target.params, &source.params, 0)?;
     copy(&target.weights, &source.weights, 0)?;
+    if let Some(r) = &live.resident.rbm {
+        let observer = detached.resident.rbm.as_ref().unwrap();
+        copy(&observer.weights, &r.weights, 0)?;
+        if r.nneuron > 0 {
+            copy(&observer.theta, &r.theta, 0)?;
+        }
+    }
     copy(&detached.buffers.parameters, &live.buffers.parameters, 0)?;
     let module = crate::resident_module(exec, SOURCE, KERNELS)?;
     detached.slater(exec, &module)?;
@@ -364,35 +441,53 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     let mut parameters = state.model.parameters.clone();
     let mut points = Vec::new();
     for step in 0..STEPS {
-        let (labels, device) = with_raw_exec(&mut engine, "split.opt.reference.observe", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-            if step == 0 {
-                state.resident.enqueue_random(exec, state.warmup)?;
-            }
-            let mut labels = Vec::with_capacity(2 * samples);
-            for start in (0..samples).step_by(WALKERS) {
-                state.resident.enqueue_random(exec, state.interval)?;
-                observe_window(exec, &state, &scratch, start)?;
-                labels.extend(download::<i32>(
-                    exec,
-                    &state.resident.sampler.ele,
-                    WALKERS * 2,
-                )?);
-            }
-            let device = if state.model.nopt + state.model.n2 + state.model.n4 > 0 {
-                Some((
-                    download::<f64>(exec, &scratch.resident.sampler.weights, state.model.nq)?,
-                    download::<f64>(exec, &state.buffers.derivatives, samples * state.model.np)?,
-                ))
-            } else {
-                None
-            };
-            state.capture_energy(exec, &module, step)?;
-            state.direct_means(exec, &module)?;
-            Ok((labels, device))
-        })
-        .unwrap();
-        let point = cpu_step(&state.model, &parameters, &labels, device);
+        let (labels, device, theta) =
+            with_raw_exec(&mut engine, "split.opt.reference.observe", |exec| {
+                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                if step == 0 {
+                    state.resident.enqueue_random(exec, state.warmup)?;
+                }
+                let mut labels = Vec::with_capacity(2 * samples);
+                let mut theta = Vec::with_capacity(samples * state.model.nneuron);
+                for start in (0..samples).step_by(WALKERS) {
+                    state.resident.enqueue_random(exec, state.interval)?;
+                    observe_window(exec, &state, &scratch, start)?;
+                    if let Some(r) = &state.resident.rbm {
+                        if r.nneuron > 0 {
+                            theta.extend(download::<f64>(exec, &r.theta, WALKERS * r.nneuron)?);
+                        }
+                    }
+                    labels.extend(download::<i32>(
+                        exec,
+                        &state.resident.sampler.ele,
+                        WALKERS * 2,
+                    )?);
+                }
+                let device = if state.model.nopt
+                    + state.model.n2
+                    + state.model.n4
+                    + state.model.nrbm
+                    > 0
+                {
+                    Some((
+                        download::<f64>(exec, &scratch.resident.sampler.weights, state.model.nq)?,
+                        download::<f64>(
+                            exec,
+                            &state.buffers.derivatives,
+                            samples * state.model.np,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
+                state.capture_energy(exec, &module, step)?;
+                state.direct_means(exec, &module)?;
+                Ok((labels, device, theta))
+            })
+            .unwrap();
+        let hops =
+            state.interval * cfg.samples_per_walker + if step == 0 { state.warmup } else { 0 };
+        let point = cpu_step(&state.model, &parameters, &labels, device, &theta, hops);
         state.tensor_products(&mut engine).unwrap();
         parameters = with_raw_exec(&mut engine, "split.opt.reference.update", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
@@ -499,8 +594,19 @@ fn two_gpu_dh_and_restart_repeat_twenty_steps() {
     }
 }
 
+#[test]
+#[ignore = "requires two matching CUDA devices for real RBM and restart parity"]
+fn two_gpu_rbm_and_restart_repeat_twenty_steps() {
+    for update in [0, 1] {
+        check_runs(update, 3, Projection::Rbm);
+    }
+    check_runs(1, 3, Projection::PhysicalOnly);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Projection {
+    Rbm,
+    PhysicalOnly,
     Base,
     OptTrans,
     Dh2,
@@ -521,7 +627,9 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     );
     let fixture = |ranks| {
         let tag = format!("opt-{ranks}-{update}-{windows}-{projection:?}");
-        if dh2 || dh4 {
+        if matches!(projection, Projection::Rbm | Projection::PhysicalOnly) {
+            rbm_input(&tag, update, ranks, matches!(projection, Projection::Rbm))
+        } else if dh2 || dh4 {
             dh_input(&tag, update, ranks, dh2, dh4)
         } else if opttrans {
             opttrans_input(&tag, update, ranks)
@@ -533,6 +641,21 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     let two = fixture(2);
     let (reference, cpu, final_squared) = single(&one, &cfg);
     let model = Model::prepare(&one, &cfg).unwrap();
+    if matches!(projection, Projection::Rbm | Projection::PhysicalOnly) {
+        let hidden = matches!(projection, Projection::Rbm);
+        assert_eq!(
+            (model.nrbm, model.nneuron),
+            if hidden { (5, 1) } else { (2, 0) }
+        );
+        let rbm = model.nproj..model.nproj + model.nrbm;
+        assert!(
+            reference.parameters[rbm.clone()]
+                .iter()
+                .zip(&model.parameters[rbm])
+                .any(|(a, b)| (a - b).abs() > 1e-8),
+            "RBM parameters did not move"
+        );
+    }
     assert_eq!((model.shift_dh2, model.shift_dh4), (dh2, dh4));
     assert_eq!(
         model.nproj,

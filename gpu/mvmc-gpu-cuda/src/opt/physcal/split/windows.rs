@@ -5,6 +5,7 @@ use crate::opt::{
     complex_tests::download,
     dh_tests::{arrays, replay, tape, Cpu},
     physcal::lanczos_tests::corrected::four_electron_input,
+    rbm_tests,
     scope_tests::with_spinjastrow,
     tests::close,
 };
@@ -19,6 +20,7 @@ struct Bin {
     values: Vec<f64>,
     snapshot: IntervalResults,
     accepts: Vec<i32>,
+    theta: Vec<f64>,
 }
 
 fn checkpoint(engine: &mut CudaEngine, state: &mut State, values: Vec<f64>) -> Bin {
@@ -27,6 +29,11 @@ fn checkpoint(engine: &mut CudaEngine, state: &mut State, values: Vec<f64>) -> B
         snapshot: state.resident.snapshot(engine).unwrap(),
         // The resident API reports the final interval of the bin.
         accepts: state.resident.accepted(engine).unwrap(),
+        theta: if state.model.nrbm > 0 {
+            rbm_tests::device_theta(engine, state)
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -54,12 +61,14 @@ fn single(
     state.initialize(engine).unwrap();
     let measure =
         Measurement::prepare_output(engine, operators, &state, Output::IndexedBin).unwrap();
-    let mut dh = (state.model.n2 + state.model.n4 > 0)
+    let rbm = state.model.nrbm > 0;
+    let mut reference = (rbm || state.model.n2 + state.model.n4 > 0)
         .then(|| Cpu::new(&state.model, &state.model.parameters));
+    let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
         let mut expected = vec![0.; measure.operators.rows() + 1];
-        let initial = if dh.is_some() && supplied.is_some() {
+        let initial = if !rbm && reference.is_some() && supplied.is_some() {
             Some(state.resident.snapshot(engine).unwrap().ele)
         } else {
             None
@@ -75,6 +84,7 @@ fn single(
             for hops in [warmup, INTERVAL].into_iter().filter(|&n| n != 0) {
                 let live = &mut state.resident;
                 live.sampler.total_hops = hops;
+                let start = rbm.then(|| live.snapshot(engine).unwrap().ele);
                 if let Some(words) = supplied {
                     let (head, tail) = words.split_at(5 * WALKERS * hops);
                     live.advance_with_tape(engine, head).unwrap();
@@ -82,8 +92,34 @@ fn single(
                 } else {
                     live.advance(engine).unwrap();
                 }
+                if let (Some(start), Some(cpu)) = (start, &mut reference) {
+                    // Both the generated and supplied packets fit in a single fill.
+                    let words = with_raw_exec(engine, "split.rbm.tape", |exec| {
+                        download::<u32>(exec, &live.sampler.tape, 5 * WALKERS * hops)
+                    })
+                    .unwrap();
+                    let expected =
+                        rbm_tests::replay(cpu, &state.model, &start, &words, WALKERS, hops);
+                    assert_eq!(live.snapshot(engine).unwrap().ele, expected.cfg);
+                    assert_eq!(live.accepted(engine).unwrap(), expected.accepted);
+                    assert!(
+                        expected.margin > 1e-8,
+                        "RBM decision margin {}",
+                        expected.margin
+                    );
+                    flips += expected.flips;
+                    let m = &state.model;
+                    rbm_tests::assert_theta_close(
+                        "CPU replay",
+                        m,
+                        &m.parameters[m.nproj..m.nproj + m.nrbm],
+                        &rbm_tests::device_theta(engine, &state),
+                        &expected.theta,
+                        &rbm_tests::accepted_moves(&expected.accepted),
+                    );
+                }
             }
-            if let Some(cpu) = &mut dh {
+            if let Some(cpu) = &mut reference {
                 let current = state.resident.snapshot(engine).unwrap();
                 accumulate_cpu(cpu, &current.ele, &mut expected);
             }
@@ -100,11 +136,11 @@ fn single(
         .unwrap();
         assert!((values[measure.operators.rows() + 1] - WINDOWS as f64).abs() <= f64::EPSILON);
         let sample = checkpoint(engine, &mut state, values);
-        if let Some(cpu) = &mut dh {
+        if let Some(cpu) = &mut reference {
             // CPU full refactors vs incremental GPU factors and short sums of
             // five walkers, with the same bounds as the detached measurement.
             close(
-                "DH CPU E, Green families and E²",
+                "CPU E, Green families and E²",
                 &sample.values[..expected.len()],
                 &expected,
                 1e-12,
@@ -117,6 +153,9 @@ fn single(
             }
         }
         bins.push(sample);
+    }
+    if rbm {
+        assert!(flips > 0, "RBM must affect Metropolis decisions");
     }
     (bins, next_words(engine, &mut state))
 }
@@ -204,6 +243,16 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
             assert_eq!(actual.snapshot.ele, base.snapshot.ele);
             assert_eq!(actual.snapshot.aw, base.snapshot.aw);
             assert_eq!(actual.accepts, base.accepts);
+            if !base.theta.is_empty() {
+                // Dyadic inputs keep these four-site fields exactly representable.
+                close(
+                    "RBM hidden fields",
+                    &actual.theta,
+                    &base.theta,
+                    f64::EPSILON,
+                    f64::EPSILON,
+                );
+            }
             close(
                 "log overlap",
                 &actual.snapshot.logip,
@@ -396,7 +445,7 @@ fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-fn check_indexed(path: &Path, dh: &[f64], opttrans: bool) {
+fn check_indexed(path: &Path, correlations: &[f64], opttrans: bool) {
     let run = |dir: &str| {
         let out = path.with_file_name(dir);
         fs::create_dir(&out).unwrap();
@@ -430,7 +479,10 @@ fn check_indexed(path: &Path, dh: &[f64], opttrans: bool) {
     for index in 1..=2 {
         for (suffix, count) in [
             ("out", 6),
-            ("var", 3 * (2 + 17 + dh.len() + 3 * usize::from(opttrans))),
+            (
+                "var",
+                3 * (2 + 17 + correlations.len() + 3 * usize::from(opttrans)),
+            ),
             ("cisajs", 9 * 6),
             ("cisajscktalt", 11 * 10),
             ("cisajscktaltex", 7 * 2),
@@ -449,10 +501,10 @@ fn check_indexed(path: &Path, dh: &[f64], opttrans: bool) {
             // Same full refactor vs incremental bound as the in-memory comparison.
             close(suffix, &actual, &read(&single), 1e-12, 1e-12);
             close(suffix, &actual, &read(&repeat), 1e-14, 1e-14);
-            if suffix == "var" && !dh.is_empty() {
-                let triples: Vec<_> = dh.iter().flat_map(|&x| [x, 0., 0.]).collect();
+            if suffix == "var" && !correlations.is_empty() {
+                let triples: Vec<_> = correlations.iter().flat_map(|&x| [x, 0., 0.]).collect();
                 close(
-                    "DH restart",
+                    "correlation parameters in restart",
                     &actual[9..9 + triples.len()],
                     &triples,
                     1e-14,
@@ -598,6 +650,116 @@ fn two_gpu_dh_three_windows_both_tapes_and_indexed_bins() {
             compare(&path, false, supplied, dh2 && dh4);
         }
         check_indexed(&path, &coefficients, dh2 && dh4);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+// Physical (2+2+4), hidden (1+1+1), then coupling (2+2+4) blocks.
+// Small dyadic coefficients exercise all families without introducing a
+// rounding difference between carried and freshly reconstructed fields.
+const RBM: [f64; 19] = [
+    0.125, -0.125, 0.25, -0.25, 0.375, -0.125, 0.0625, -0.3125, -0.25, 0.125, 0.375, 0.25, -0.125,
+    -0.375, 0.125, 0.5, -0.25, 0.125, -0.375,
+];
+
+fn rbm_input(tag: &str, update: usize) -> PathBuf {
+    let path = input(tag, false);
+    let controls = path.with_file_name("modpara.def");
+    let mut text = fs::read_to_string(&controls)
+        .unwrap()
+        .replace("NExUpdatePath 0", &format!("NExUpdatePath {update}"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/rbm_818");
+    let mut names = fs::read_to_string(&path).unwrap();
+    for (family, case) in [
+        ("Charge", "charge-normal"),
+        ("Spin", "spin-normal"),
+        ("General", "general-exchange"),
+    ] {
+        text.push_str(&format!("\nNneuron{family} 1\n"));
+        for (section, table) in [
+            ("PhysLayer", "phys"),
+            ("HiddenLayer", "hidden"),
+            ("PhysHidden", "coupling"),
+        ] {
+            let name = format!("{}_rbm_{table}.def", family.to_lowercase());
+            let source = fs::read_to_string(root.join(case).join(&name)).unwrap();
+            // Restrict the ten-site C tables to sites 0..4. All tied parameter
+            // and flag indices are in 0..4 too, so the flag rows stay intact.
+            let rows = source
+                .lines()
+                .filter(|line| {
+                    line.split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_none_or(|i| i < 4)
+                })
+                .collect::<Vec<_>>();
+            fs::write(path.with_file_name(&name), rows.join("\n") + "\n").unwrap();
+            names.push_str(&format!("\n{family}RBM_{section} {name}\n"));
+        }
+    }
+    fs::write(controls, text).unwrap();
+    fs::write(&path, names).unwrap();
+    let restart = path.with_file_name("zqp_opt.dat");
+    let record = fs::read_to_string(&restart).unwrap();
+    let mut fields: Vec<_> = record.split_whitespace().map(str::to_owned).collect();
+    fields.splice(9..9, RBM.iter().map(|x| format!("{x} 0 0")));
+    fs::write(restart, fields.join(" ") + "\n").unwrap();
+    path
+}
+
+#[test]
+fn two_gpu_rbm_restart_layout_and_cpu_replay() {
+    let path = rbm_input("split-rbm-cpu", 1);
+    let restart = path.with_file_name("zqp_opt.dat");
+    let model = Model::prepare_physcal(&path, &OptConfig::default(), Some(&restart)).unwrap();
+    assert_eq!((model.nrbm, model.nneuron), (RBM.len(), 3));
+    close(
+        "RBM input",
+        &model.parameters[1..1 + RBM.len()],
+        &RBM,
+        0.,
+        f64::EPSILON,
+    );
+    let mut cpu = Cpu::new(&model, &model.parameters);
+    let initial = [0, 1, 2, 3].repeat(WALKERS);
+    let steps = WARMUP + WINDOWS * INTERVAL;
+    let result = rbm_tests::replay(
+        &mut cpu,
+        &model,
+        &initial,
+        &tape(WALKERS, steps),
+        WALKERS,
+        steps,
+    );
+    assert!(result.flips > 0);
+    let fresh: Vec<_> = result
+        .cfg
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|row| cpu.evaluate(row).theta)
+        .collect();
+    rbm_tests::assert_theta_close(
+        "recount",
+        &model,
+        &RBM,
+        &result.theta,
+        &fresh,
+        &rbm_tests::accepted_moves(&result.accepted),
+    );
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_rbm_three_windows_both_tapes_and_indexed_bins() {
+    for update in [0, 1] {
+        let path = rbm_input(&format!("split-rbm-{update}"), update);
+        for supplied in [false, true] {
+            compare(&path, false, supplied, false);
+        }
+        check_indexed(&path, &RBM, false);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

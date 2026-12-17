@@ -17,7 +17,7 @@ impl Broadcast {
         rank: usize,
     ) -> Result<Self, String> {
         let model = &live.model;
-        if rank > 1 || model.complex || model.nrbm != 0 {
+        if rank > 1 || model.complex {
             return Err("invalid two-device real Opt broadcast geometry".into());
         }
         let bytes = live
@@ -115,6 +115,8 @@ impl Broadcast {
         if !self.root {
             // Match the tail of State::apply_update without applying the
             // gauge twice. Keep the configurations and XORWOW stream intact.
+            refresh_rbm_weights(exec, live)?;
+            live.rbm_theta(exec, &module)?;
             live.slater(exec, &module)?;
             live.rebuild_all(exec, &module)?;
         }
