@@ -1,0 +1,30 @@
+{
+  "source_commit": "7b93c39227faf8e48b34474677e9bafac6823b32",
+  "source_directory": "benchmark/square_hubbard_a100/inputs/ap_p_L16_U8_SP/",
+  "source_files_sha256": {
+    "coulombintra.def": "aeaff2a6f2446d4efc8a69d6117e18cdf68592666a6c2b9a4e7252cd9760b0b7",
+    "gutzwilleridx.def": "dd01d063efa88da1263fc81c628cf157c9deb375095e6cdc5d5f2ddafae4e0fa",
+    "jastrowidx.def": "c01b5498f2797351d96f1bf9cb6dc4571959abe65719677e033a3c9965964729",
+    "locspn.def": "7ad53adf18947836702a32b7ae7d0bceb557333b557203f8c359b46a9f6fa803",
+    "modpara.def": "14f137edac9282c4a1d85592bd15fa1a6c6cc4e0fb1a4ed7f906c1c3ef9adf3f",
+    "namelist.def": "17a048e21dd4b71167ee20af5f1452f2019d04ab37a0cdea217c8de7bf693c1f",
+    "orbitalidx.def": "778ad358fbde9f21b6a3890d77dbab95219feb2896648967abae9fc253d4f347",
+    "qptransidx.def": "2a3241d4bb57342f94b13fe0448cd75a9217cba8972d84ed423606b35f136991",
+    "trans.def": "6d16cf3bd024cf8410937f48cb6c32e0f44055cebe2f14a49d11d2391362049f",
+    "zqp_opt.dat": "98d901afe59a4b088f513fea158094d207412e54c96f206cc3a673e9f0c0cfbe"
+  },
+  "fixture_files_sha256": {
+    "coulombintra.def": "aeaff2a6f2446d4efc8a69d6117e18cdf68592666a6c2b9a4e7252cd9760b0b7",
+    "gutzwilleridx.def": "dd01d063efa88da1263fc81c628cf157c9deb375095e6cdc5d5f2ddafae4e0fa",
+    "jastrowidx.def": "c01b5498f2797351d96f1bf9cb6dc4571959abe65719677e033a3c9965964729",
+    "locspn.def": "7ad53adf18947836702a32b7ae7d0bceb557333b557203f8c359b46a9f6fa803",
+    "modpara.def": "14f137edac9282c4a1d85592bd15fa1a6c6cc4e0fb1a4ed7f906c1c3ef9adf3f",
+    "namelist.def": "036602b564e378904546ef20ca48d27e052b892f5c3f4d08b51d16c9cac95a19",
+    "orbitalidx.def": "778ad358fbde9f21b6a3890d77dbab95219feb2896648967abae9fc253d4f347",
+    "qptransidx.def": "2a3241d4bb57342f94b13fe0448cd75a9217cba8972d84ed423606b35f136991",
+    "trans.def": "6d16cf3bd024cf8410937f48cb6c32e0f44055cebe2f14a49d11d2391362049f",
+    "zqp_opt.dat": "34c2beb115aad0515ddb3f27eb1410e5f9761a9e5eb67bf6ea69db48735af500"
+  },
+  "transformation": "Remove the two generated Green requests from namelist.def and trailing blanks from zqp_opt.dat.",
+  "numerical_reference": "CPU C-order kernels on the same GPU walker. The benchmark supplies physical input only."
+}
