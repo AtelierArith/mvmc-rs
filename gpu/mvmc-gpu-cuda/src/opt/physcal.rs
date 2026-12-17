@@ -8,6 +8,8 @@ mod bins;
 mod reports;
 mod split;
 pub use bins::run_gpu_phys_cal_bins;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+pub(in crate::opt) use split::windows::add_twist;
 mod corrected;
 mod drift;
 pub use corrected::CorrectedGreen;

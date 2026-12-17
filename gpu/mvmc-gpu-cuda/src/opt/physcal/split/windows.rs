@@ -73,6 +73,7 @@ fn single(
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
         let mut expected = vec![0.; measure.operators.rows() + 1];
+        let mut polarization = [0.; 4];
         let initial = if !rbm && !local && !projected && reference.is_some() && supplied.is_some() {
             Some(state.resident.snapshot(engine).unwrap().ele)
         } else {
@@ -139,6 +140,10 @@ fn single(
                 assert_sector(&state.model, &current.ele);
                 accumulate_cpu(cpu, &current.ele, &mut expected);
             }
+            if measure.twist.is_some() {
+                let current = state.resident.snapshot(engine).unwrap();
+                accumulate_twist(&current.ele, &mut polarization);
+            }
             with_raw_exec(engine, "test.windows.observe", |exec| {
                 measure.observe(exec, &state, window)
             })
@@ -151,6 +156,17 @@ fn single(
         })
         .unwrap();
         assert!((values[measure.operators.rows() + 1] - WINDOWS as f64).abs() <= f64::EPSILON);
+        if measure.twist.is_some() {
+            // As in resident_twist_repeats_without_sampling_transfers, allow
+            // the CPU/CUDA trigonometric and short-sum rounding differences.
+            close(
+                "CPU polarization",
+                &values[measure.twist_offset..],
+                &polarization,
+                5e-14,
+                5e-14,
+            );
+        }
         let sample = checkpoint(engine, &mut state, values);
         if let Some(cpu) = &mut reference {
             // CPU full refactors vs incremental GPU factors and short sums of
@@ -193,6 +209,10 @@ fn split(
 }
 
 fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
+    compare_bins(path, spin, supplied, opttrans);
+}
+
+fn compare_bins(path: &Path, spin: bool, supplied: bool, opttrans: bool) -> (Vec<Bin>, Vec<u32>) {
     let config = OptConfig {
         walkers: Some(WALKERS),
         nsteps: WINDOWS,
@@ -321,6 +341,7 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
             1e-12,
         );
     }
+    (left, l_rng)
 }
 
 fn input(tag: &str, spin: bool) -> PathBuf {
@@ -471,6 +492,10 @@ fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
 }
 
 fn check_indexed(path: &Path, correlations: &[f64], opttrans: bool) {
+    check_records(path, correlations, opttrans, None);
+}
+
+fn check_records(path: &Path, correlations: &[f64], opttrans: bool, twist: Option<&[Bin]>) {
     let run = |dir: &str| {
         let out = path.with_file_name(dir);
         fs::create_dir(&out).unwrap();
@@ -487,7 +512,10 @@ fn check_indexed(path: &Path, correlations: &[f64], opttrans: bool) {
             run_gpu_phys_cal_bins(input, config, &out, false).unwrap(),
             2
         );
-        assert_eq!(fs::read_dir(&out).unwrap().count(), 10);
+        assert_eq!(
+            fs::read_dir(&out).unwrap().count(),
+            if twist.is_some() { 12 } else { 10 }
+        );
         out
     };
     let single = run("single");
@@ -511,7 +539,10 @@ fn check_indexed(path: &Path, correlations: &[f64], opttrans: bool) {
             ("cisajs", 9 * 6),
             ("cisajscktalt", 11 * 10),
             ("cisajscktaltex", 7 * 2),
-        ] {
+        ]
+        .into_iter()
+        .chain(twist.map(|_| ("twist", 8)))
+        {
             let read = |dir: &Path| {
                 let file = dir.join(format!("zvo_{suffix}_{index:03}.dat"));
                 let values: Vec<f64> = fs::read_to_string(file)
@@ -526,6 +557,23 @@ fn check_indexed(path: &Path, correlations: &[f64], opttrans: bool) {
             // Same full refactor vs incremental bound as the in-memory comparison.
             close(suffix, &actual, &read(&single), 1e-12, 1e-12);
             close(suffix, &actual, &read(&repeat), 1e-14, 1e-14);
+            if suffix == "twist" {
+                // The packed complex sums have already been checked against
+                // CPU phases. Divide before computing magnitude and argument.
+                let values = &twist.unwrap()[index - 1].values;
+                let expected: Vec<_> = values[values.len() - 4..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|&[x, y]| {
+                        let re = x / WINDOWS as f64;
+                        let im = y / WINDOWS as f64;
+                        [re, im, re.hypot(im), im.atan2(re)]
+                    })
+                    .collect();
+                close("indexed Twist", &actual, &expected, 5e-14, 5e-14);
+                assert!(actual[1] > 0. && actual[5] < 0.);
+            }
             if suffix == "var" && !correlations.is_empty() {
                 let triples: Vec<_> = correlations.iter().flat_map(|&x| [x, 0., 0.]).collect();
                 close(
@@ -1016,5 +1064,78 @@ fn two_gpu_projected_three_windows_both_tapes_and_indexed_bins() {
         }
         check_indexed(&path, &[], false);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+/// Four-site chain. Rows are intentionally neither grouped by Twist nor
+/// ordered by site. Each operator couples only to one of the spin species.
+pub(in crate::opt) fn add_twist(path: &Path) {
+    use std::fmt::Write;
+    let list = fs::read_to_string(path).unwrap();
+    fs::write(
+        path,
+        format!("{list}\nLattice lattice.def\nTwist twist.def\n"),
+    )
+    .unwrap();
+    fs::write(
+        path.with_file_name("lattice.def"),
+        "===\nNLattice 4 1 1 1\n===\n===\n===\n0 0 0 0 0\n1 1 0 0 0\n2 2 0 0 0\n3 3 0 0 0\n",
+    )
+    .unwrap();
+    let mut rows = String::from("===\nNTwist 2\n===\n===\n===\n");
+    for site in [2, 0, 3, 1] {
+        for spin in [1, 0] {
+            let positive = if spin == 1 { 0.0625 } else { 0. };
+            let negative = if spin == 0 { -0.03125 } else { 0. };
+            writeln!(rows, "1 {site} {spin} {negative} 0 0").unwrap();
+            writeln!(rows, "0 {site} {spin} {positive} 0 0").unwrap();
+        }
+    }
+    fs::write(path.with_file_name("twist.def"), rows).unwrap();
+}
+
+// C calgrn.c uses exp(2*pi*i*turns) for every sample. Use the four electron
+// labels directly so a mismatch in packed indices or spin ordering is visible.
+fn accumulate_twist(labels: &[i32], sums: &mut [f64; 4]) {
+    assert_eq!(labels.len(), WALKERS * 4);
+    for &[u, v, d, e] in labels.as_chunks::<4>().0 {
+        let turns = [f64::from(d + e) / 16., -f64::from(u + v) / 32.];
+        for (pair, phase) in sums.as_chunks_mut::<2>().0.iter_mut().zip(turns) {
+            let (im, re) = (std::f64::consts::TAU * phase).sin_cos();
+            pair[0] += re / WALKERS as f64;
+            pair[1] += im / WALKERS as f64;
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_twist_signed_three_windows_both_tapes_and_indexed_bins() {
+    let plain = input("split-twist-baseline", false);
+    let path = input("split-twist", false);
+    add_twist(&path);
+    for supplied in [true, false] {
+        let (baseline, words) = compare_bins(&plain, false, supplied, false);
+        let (twisted, next) = compare_bins(&path, false, supplied, false);
+        assert_eq!(words, next);
+        for (base, actual) in baseline.iter().zip(&twisted) {
+            assert_eq!(base.snapshot.ele, actual.snapshot.ele);
+            assert_eq!(base.accepts, actual.accepts);
+            assert_eq!(base.snapshot.aw, actual.snapshot.aw);
+            assert_eq!(actual.values.len(), base.values.len() + 4);
+            close(
+                "unmodified E and Greens",
+                &actual.values[..base.values.len()],
+                &base.values,
+                1e-14,
+                1e-14,
+            );
+        }
+        if !supplied {
+            check_records(&path, &[], false, Some(&twisted));
+        }
+    }
+    for file in [plain, path] {
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 }
