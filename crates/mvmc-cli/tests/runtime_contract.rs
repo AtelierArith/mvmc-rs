@@ -1279,3 +1279,25 @@ fn paired_zero_translation_cli_rejects_and_signed_units_remain_valid() {
         }
     }
 }
+
+#[test]
+fn physcal_cli_rejects_missing_declared_overlay() {
+    let dir = TestDir::new("missing-overlay");
+    let (namelist, fixed) = copy_physcal_fixture(&dir);
+    let text = fs::read_to_string(&namelist).unwrap();
+    fs::write(&namelist, format!("{text}\nInGutzwiller absent.def\n")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+        .args(["--physcal"])
+        .arg(fixed)
+        .arg(namelist)
+        .args(["--seed", "1", "--mode", "real", "--opt-trans", "--out-dir"])
+        .arg(dir.0.join("out"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        err.contains("InGutzwiller") && err.contains("absent.def"),
+        "{err}"
+    );
+}

@@ -46,6 +46,10 @@ As in C (`vmcmain.c:177-182`, `:252-260`) the optional second positional argumen
 - `NVMCCalMode=0`: the **initial** parameters. They are loaded after the initialization draws and before the `In*` overlays (C `InitParameter` → `ReadInitParameter` → `ReadInputParameters`). Rust loads it as `--initial-def <path>`; giving both is an error, and a missing file is an error (C prints a message and continues).
 - `NVMCCalMode=1`: the **fixed** parameters ([8.2](#82-physical-quantities-with-fixed-parameters)); `--physcal <PATH>` is an alias.
 
+CPU and CUDA runs require every parameter file declared with an `In*` keyword
+such as `InGutzwiller` or `InOrbital`. Relative paths resolve from the namelist
+directory. Omit the keyword to keep the initialized or restarted values.
+
 ### MultiDef mode (`-m`)
 
 `mvmc -m N DirListFile NameListFile [OptParaFile]` ports the C `vmc.out -m N` option (`initMultiDefMode`, `vmcmain.c:737-810`). It runs `N` independent calculations inside one MPI launch, each in its own directory with its own definition files.

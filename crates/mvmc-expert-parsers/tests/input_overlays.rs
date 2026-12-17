@@ -1,5 +1,7 @@
 //! Julia test_read_input_parameters.jl cases for currently supported factors.
-use mvmc_expert_parsers::utils::read_input_parameters::read_input_parameters;
+use mvmc_expert_parsers::utils::read_input_parameters::{
+    apply_input_parameters, read_input_parameters,
+};
 use mvmc_expert_parsers::{ExpertModeData, OrbitalTerm};
 use num_complex::Complex64;
 use std::fs;
@@ -151,5 +153,31 @@ fn orbital_overlay_preserves_unmapped_internal_and_trailing_declared_slots() {
         ]
     );
     assert_eq!(data.orbital_terms, mappings);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn runner_requires_declared_parameter_files_only_in_c_order() {
+    let dir = directory("required");
+    let mut d = data();
+    d.namelist = vec![
+        ("InterAll".into(), "interaction.def".into()),
+        ("InUpdateWeight".into(), "weights.def".into()),
+    ];
+    let list = dir.join("namelist.def");
+    apply_input_parameters(&mut d, &list).unwrap();
+    d.namelist.push(("InOrbital".into(), "missing.def".into()));
+    d.namelist.push(("ingutzwiller".into(), ".".into()));
+    let error = apply_input_parameters(&mut d, &list).unwrap_err();
+    assert!(
+        error.contains("missing InGutzwiller parameter file"),
+        "{error}"
+    );
+    d.namelist.pop();
+    let error = apply_input_parameters(&mut d, &list).unwrap_err();
+    assert!(
+        error.contains("InOrbital") && error.contains("missing.def"),
+        "{error}"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
