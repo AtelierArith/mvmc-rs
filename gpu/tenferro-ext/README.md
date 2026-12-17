@@ -23,8 +23,9 @@ device-resident interval sampler (issue #547).
 * `RawExec` — `module()` and `launch(function, grid, block, shared, args)`
   adapt [tenferro 0.14 raw modules](https://github.com/tensor4all/tenferro-rs/pull/3037).
   `copy_device` and `synchronize` delegate to the same session. The adapter
-  also exposes `alloc`, `ptr`, `upload`, `download`, `zero`, `gemm` and
-  `gemm_batched`.
+  also exposes `alloc`, `ptr`, `upload`, `download` and `zero`.
+* SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
+  fallback handles unsupported or unavailable contraction backends.
 * `DeviceBuffer` — tenferro-owned resident tensors with a logical byte length for
   the raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
   Each session validates the tensor allocation before passing its address to a

@@ -241,25 +241,6 @@ pub enum Arg {
     D(f64),
 }
 
-/// One strided-batched GEMM operand: base address, leading dimension and
-/// batch stride (floats).
-#[derive(Clone, Copy, Debug)]
-pub struct Mat {
-    /// Base device address.
-    pub ptr: DevPtr,
-    /// Leading dimension (floats).
-    pub ld: usize,
-    /// Batch stride (floats).
-    pub stride: usize,
-}
-
-impl Mat {
-    /// An operand with leading dimension `ld` and batch stride `stride`.
-    pub fn new(ptr: DevPtr, ld: usize, stride: usize) -> Self {
-        Self { ptr, ld, stride }
-    }
-}
-
 // Keep only session handles, never compiled artifacts or cross-session
 // pointers. The CUDA runtime owns the artifact and loaded-module caches.
 struct StaticModule<'s> {
@@ -453,113 +434,6 @@ impl<'r, 's> RawExec<'r, 's> {
                 &mut params,
             )
         }
-    }
-
-    /// `C = alpha op(A) op(B) + beta C` for column-major `C` `(m, n)`.
-    ///
-    /// # Safety
-    ///
-    /// Operand addresses and leading dimensions must describe in-range device
-    /// memory that stays valid until the scope synchronizes.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm(
-        &self,
-        op_a: Op,
-        op_b: Op,
-        m: usize,
-        n: usize,
-        k: usize,
-        alpha: f32,
-        a: DevPtr,
-        lda: usize,
-        b: DevPtr,
-        ldb: usize,
-        beta: f32,
-        c: DevPtr,
-        ldc: usize,
-    ) -> tenferro_tensor::Result<()> {
-        if m == 0 || n == 0 {
-            return Ok(());
-        }
-        let Some(blas) = &self.blas else {
-            return Err(backend("raw_exec::gemm", "scope was opened without cuBLAS"));
-        };
-        // SAFETY: forwarded caller contract; alpha/beta are host scalars
-        // (pointer mode host, the handle default).
-        unsafe {
-            cublas::sgemm(
-                blas.handle,
-                op_a.sys(),
-                op_b.sys(),
-                m as i32,
-                n as i32,
-                k as i32,
-                &alpha,
-                a as *const f32,
-                lda.max(1) as i32,
-                b as *const f32,
-                ldb.max(1) as i32,
-                &beta,
-                c as *mut f32,
-                ldc.max(1) as i32,
-            )
-        }
-        .map_err(|error| backend("tenferro-ext::raw_exec::gemm", error.to_string()))
-    }
-
-    /// Strided-batched [`Self::gemm`].
-    ///
-    /// # Safety
-    ///
-    /// As [`Self::gemm`], for every batch member.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm_batched(
-        &self,
-        op_a: Op,
-        op_b: Op,
-        m: usize,
-        n: usize,
-        k: usize,
-        alpha: f32,
-        a: Mat,
-        b: Mat,
-        beta: f32,
-        c: Mat,
-        batch: usize,
-    ) -> tenferro_tensor::Result<()> {
-        if m == 0 || n == 0 || batch == 0 {
-            return Ok(());
-        }
-        let Some(blas) = &self.blas else {
-            return Err(backend(
-                "raw_exec::gemm_batched",
-                "scope was opened without cuBLAS",
-            ));
-        };
-        // SAFETY: forwarded caller contract.
-        unsafe {
-            cublas::sgemm_strided_batched(
-                blas.handle,
-                op_a.sys(),
-                op_b.sys(),
-                m as i32,
-                n as i32,
-                k as i32,
-                &alpha,
-                a.ptr as *const f32,
-                a.ld.max(1) as i32,
-                a.stride as i64,
-                b.ptr as *const f32,
-                b.ld.max(1) as i32,
-                b.stride as i64,
-                &beta,
-                c.ptr as *mut f32,
-                c.ld.max(1) as i32,
-                c.stride as i64,
-                batch as i32,
-            )
-        }
-        .map_err(|error| backend("tenferro-ext::raw_exec::gemm_batched", error.to_string()))
     }
 
     /// Copy host data to `dst` in stream order. Pageable sources are staged
