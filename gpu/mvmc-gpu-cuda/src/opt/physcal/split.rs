@@ -15,6 +15,8 @@ mod dh;
 mod local;
 mod measure;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod projected;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod tape_tests;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod tests;

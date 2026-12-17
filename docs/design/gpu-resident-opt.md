@@ -28,7 +28,7 @@ The ordinary API and the restart API share the driver.
 This mode supports fixed-particle real normal orbitals, direct SR
 (`NSRCG=0`), at least two walkers and two projection
 planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
-apply, including paths 0, 1 and 2. Each sampler keeps a full replica and uses
+apply, including paths 0–2 and 4–6. Each sampler keeps a full replica and uses
 immediate updates. The extra observation state increases device memory use.
 
 After synchronized proposals, each device refactors all planes for its own
@@ -163,6 +163,54 @@ With the same commands and the original `kondo_chain_L64` inputs, the
 largest absolute energy difference was 1.97 × 10⁻¹². The final step also
 used 16 uploads, 16 downloads and five stream synchronizations per device.
 The second PhysCal bin used 384 uploads and 386 downloads per device.
+
+#### Projected proposals on two devices (#1260)
+
+Both devices use the [projected packet format](gpu-resident-model-support.md#projected-update-paths-46)
+of the single-device sampler. The same packet is read when producing and
+consuming a proposal. Packet width controls the number of complete hops
+per fill, the cuRAND draw count and each hop offset. Only the candidate
+Pfaffians cross devices. The sampler checks supplied lengths before the
+first exchange and rejects a positive interval with no space for one hop.
+
+To reproduce the four-site checks, copy `tests/fixtures/projected_update_809/tj`
+for paths 4 and 5 and `pair` for path 6. Edit both `modpara_opt.def` and
+`modpara.def` in each copy. Set `NExUpdatePath` to the target path,
+`NLanczosMode 0`, `NSplitSize 2`, `NSROptItrStep 20`, `NSROptItrSmp 3`,
+`NVMCSample 99` and `NDataQtySmp 2`. For the pair fixture set `NMPTrans 2`
+and use two copies of the identity translation, each weighted 0.5
+(`NQPTrans 2` in `qptransidx.def`). This preserves the original overlap.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+mvmc-cuda resident-opt namelist_opt.def out initial.def --seed 79 \
+  --walkers 33 --samples-per-walker 3 --warmup 8 --interval 4 --steps 20
+mvmc-cuda resident-physcal namelist.def out/zqp_opt.dat bins --walkers 33 --c-bins -b
+```
+
+On two RTX 3060 cards, step 20 used 16 uploads, 16 downloads and five
+stream synchronizations per device. The second PhysCal bin used 12
+uploads, 14 downloads and four synchronizations per device. The table
+compares energy histories against a separate run with `NSplitSize 1`.
+Sampling bytes are per GPU in each direction for the last Opt step.
+
+| Path | Words per proposal | Sampling bytes | Maximum absolute energy difference |
+| --- | ---: | ---: | ---: |
+| 4 | 21 | 12,672 | 1.96 × 10⁻¹⁴ |
+| 5 | 22 | 12,672 | 5.33 × 10⁻¹⁵ |
+| 6 | 20 | 3,168 | 2.44 × 10⁻⁹ |
+
+For path 6, `two_gpu_pair_refactor_trajectory` isolates the rounding
+difference on one GPU. The ordinary optimizer measures with incrementally
+updated inverses. A split worker must refactor the full set of planes on
+a detached copy. With the same labels the first step's maximum differences
+were 1.33 × 10⁻¹⁵ in local energies and 1.11 × 10⁻¹⁶ in derivatives.
+The SR update amplified parameter differences from 1.49 × 10⁻¹¹ to
+1.75 × 10⁻⁹ at zero-based step 10. The two observation schedules retained
+the same configurations through all 60 windows. With detached refactoring
+on both sides, the single-device reference and split optimizer agree
+within the existing 10⁻¹² absolute and relative bounds on energies and
+final parameters.
 
 #### Multiple windows on two devices (#1246)
 
@@ -459,7 +507,7 @@ inverse residual, supplied-tape and complete Opt numerical checks under #550.
 The current runner requires Gutzwiller/Jastrow projection, `NExUpdatePath`
 0, 1 or 2 (3 with general orbitals), or [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
 for real or complex orbitals without local spins or BackFlow. General orbitals allow paths 4 and 5.
-Path 6 requires normal orbitals. Execution is serial. Normal orbitals
+Path 6 requires normal orbitals. For two devices see [direct Opt](#two-device-direct-opt-1244). Normal orbitals
 need `2Sz=0` and conserved spin in each operator pair. SR is direct (`NSRCG=0`) or C's conjugate
 gradient (`NSRCG≠0`, #670). Local spins (#660), DH2/DH4 doublon-holon
 factors (#665), RBM factors (#667, #1037) and OptTrans weights (#674, #1031) are

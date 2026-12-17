@@ -208,9 +208,24 @@ pub(super) fn local_input(tag: &str, update: usize, ranks: usize, explicit: bool
             ),
         ],
     );
-    // Use the C fixture orbitals so every two-up/two-down minor is
-    // nonsingular. Skip six diagnostic fields and the fixed Gutzwiller triple.
-    let raw = fs::read_to_string(base.join("zqp_opt.dat")).unwrap();
+    apply_orbitals(&path);
+    if explicit {
+        let mut names = fs::read_to_string(&path).unwrap();
+        names.push_str("InUpdateWeight weights.def\n");
+        fs::write(
+            path.with_file_name("weights.def"),
+            "===\nNUpdateWeight 1\n===\n===\n===\nExchange 7\n",
+        )
+        .unwrap();
+        fs::write(&path, names).unwrap();
+    }
+    path
+}
+
+// Use the nonsingular C fixture orbitals. Skip six diagnostic fields
+// and the fixed Gutzwiller triple.
+fn apply_orbitals(path: &Path) {
+    let raw = fs::read_to_string(path.with_file_name("zqp_opt.dat")).unwrap();
     let fields: Vec<_> = raw.split_whitespace().collect();
     assert_eq!(fields.len(), 9 + 16 * 3);
     let mut orbital = String::from("===\nNOrbitalIdx 16\n===\n===\n===\n");
@@ -218,18 +233,56 @@ pub(super) fn local_input(tag: &str, update: usize, ranks: usize, explicit: bool
         orbital.push_str(&format!("{idx} {} {}\n", row[0], row[1]));
     }
     fs::write(path.with_file_name("inorbital.def"), orbital).unwrap();
-    let mut names = fs::read_to_string(&path).unwrap();
+    let mut names = fs::read_to_string(path).unwrap();
     names.push_str("\nInOrbital inorbital.def\n");
-    if explicit {
-        names.push_str("InUpdateWeight weights.def\n");
-        fs::write(
-            path.with_file_name("weights.def"),
-            "===\nNUpdateWeight 1\n===\n===\n===\nExchange 7\n",
+    fs::write(path, names).unwrap();
+}
+
+pub(super) fn projected_input(tag: &str, update: usize, ranks: usize) -> PathBuf {
+    let path = input(tag, update, ranks);
+    apply_orbitals(&path);
+    if update == 6 {
+        // Single-particle hopping vanishes in the pair sector. Include
+        // the four-site C pair Hamiltonian to exercise nontrivial SR.
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/projected_update_809/pair/pairhopp.def"),
+            path.with_file_name("pairhopp.def"),
         )
         .unwrap();
+        let mut names = fs::read_to_string(&path).unwrap();
+        names.push_str("PairHop pairhopp.def\n");
+        fs::write(&path, names).unwrap();
     }
-    fs::write(&path, names).unwrap();
     path
+}
+
+pub(super) fn assert_projected(model: &Model, labels: &[i32]) {
+    assert_eq!(model.ne, 1);
+    for [up, down] in labels.as_chunks::<2>().0 {
+        assert_eq!(up == down, model.projected_path == 6, "{up} {down}");
+    }
+}
+
+#[test]
+fn two_gpu_opt_projected_initial_planes_are_nonsingular() {
+    for update in 4..=6 {
+        let path = projected_input("split-projected-planes", update, 1);
+        let model = Model::prepare(&path, &config()).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(model.projected_path, update as i32);
+        assert_eq!((model.ns, model.ne, model.nq), (4, 1, 3));
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        for up in 0..4 {
+            for down in 0..4 {
+                let idx = [up, down];
+                assert!(cpu.factor(&idx).abs() > 1e-6, "{idx:?}");
+                assert!(cpu.state.slater_matrix.pf_m_real[..3]
+                    .iter()
+                    .all(|pf| pf.abs() > 1e-6));
+            }
+        }
+    }
 }
 
 #[test]
@@ -354,6 +407,9 @@ fn cpu_step(
     if local {
         assert_local_spins(model, labels);
     }
+    if model.projected_path != 0 {
+        assert_projected(model, labels);
+    }
     let mut columns = Vec::with_capacity(width * samples);
     for (sample, walker) in labels.chunks_exact(electrons).enumerate() {
         let h = model.nneuron;
@@ -373,9 +429,9 @@ fn cpu_step(
         }
         if let Some((_, derivatives)) = &device {
             let row = &derivatives[sample * model.np..(sample + 1) * model.np];
-            if local {
-                // Four freshly factored planes and a signed overlap division.
-                close("local-spin derivatives", row, &e.derivatives, 1e-12, 1e-12);
+            if local || model.projected_path != 0 {
+                // Up to four fresh planes and a signed overlap division.
+                close("constrained derivatives", row, &e.derivatives, 1e-12, 1e-12);
             }
             if model.nrbm > 0 {
                 let rbm = model.nproj..model.nproj + model.nrbm;
@@ -593,6 +649,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                     )?);
                 }
                 let device = if local
+                    || state.model.projected_path != 0
                     || state.model.nopt + state.model.n2 + state.model.n4 + state.model.nrbm > 0
                 {
                     Some((
@@ -737,8 +794,17 @@ fn two_gpu_local_spins_and_restart_repeat_twenty_steps() {
     check_runs(2, 3, Projection::ExchangeOnly);
 }
 
+#[test]
+#[ignore = "requires two matching CUDA devices for projected direct SR and restart parity"]
+fn two_gpu_projected_and_restart_repeat_twenty_steps() {
+    for update in 4..=6 {
+        check_runs(update, 3, Projection::Projected);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Projection {
+    Projected,
     Local,
     ExchangeOnly,
     Rbm,
@@ -763,7 +829,9 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     );
     let fixture = |ranks| {
         let tag = format!("opt-{ranks}-{update}-{windows}-{projection:?}");
-        if matches!(projection, Projection::Local | Projection::ExchangeOnly) {
+        if matches!(projection, Projection::Projected) {
+            projected_input(&tag, update, ranks)
+        } else if matches!(projection, Projection::Local | Projection::ExchangeOnly) {
             local_input(
                 &tag,
                 update,
@@ -784,6 +852,15 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     let two = fixture(2);
     let (reference, cpu, final_squared) = single(&one, &cfg);
     let model = Model::prepare(&one, &cfg).unwrap();
+    if matches!(projection, Projection::Projected) {
+        assert!(
+            reference.parameters[model.nproj..]
+                .iter()
+                .zip(&model.parameters[model.nproj..])
+                .any(|(a, b)| (a - b).abs() > 1e-8),
+            "path {update} left all orbitals unchanged"
+        );
+    }
     if matches!(projection, Projection::Rbm | Projection::PhysicalOnly) {
         let hidden = matches!(projection, Projection::Rbm);
         assert_eq!(
@@ -869,4 +946,105 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     for path in [one, two] {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices for the four-electron projected pair trajectory"]
+fn two_gpu_pair_refactor_trajectory() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/projected_update_809/pair");
+    let path = edited_from(
+        &base.join("namelist_opt.def"),
+        "split-pair-trajectory",
+        &[
+            ("modpara_opt.def", "NMPTrans       1", "NMPTrans 2"),
+            ("modpara_opt.def", "NSROptItrStep  2", "NSROptItrStep 20"),
+            ("modpara_opt.def", "NSROptItrSmp   1", "NSROptItrSmp 3"),
+        ],
+    )
+    .with_file_name("namelist_opt.def");
+    fs::write(path.with_file_name("qptransidx.def"),"====\nNQPTrans 2\n====\ntranslations\n====\n0 0.5\n1 0.5\n0 0 0\n0 1 1\n0 2 2\n0 3 3\n1 0 0\n1 1 1\n1 2 2\n1 3 3\n").unwrap();
+    let cfg = OptConfig {
+        samples_per_walker: 3,
+        initial_def: InitialDef::Auto,
+        ..config()
+    };
+    let model = Model::prepare(&path, &cfg).unwrap();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    // Compare the two measurement schedules on one GPU before testing
+    // the partition. The ordinary run observes its incremental inverse.
+    // The split run must refactor every plane on a detached copy.
+    let mut states = [(); 2].map(|_| {
+        let mut s = State::prepare(&mut engine, model.clone(), &cfg).unwrap();
+        s.resident.delayed_updates = false;
+        s.initialize(&mut engine).unwrap();
+        s
+    });
+    let scratch = detached(&mut engine, &states[1]);
+    for step in 0..STEPS {
+        let mut obs = Vec::new();
+        for (idx, s) in states.iter_mut().enumerate() {
+            obs.push(
+                with_raw_exec(&mut engine, "test.pair.observe", |exec| {
+                    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                    if step == 0 {
+                        s.resident.enqueue_random(exec, s.warmup)?;
+                    }
+                    let mut labels = vec![];
+                    let mut packets = vec![];
+                    for start in (0..s.samples).step_by(WALKERS) {
+                        s.resident.enqueue_random(exec, s.interval)?;
+                        labels.extend(download::<i32>(exec, &s.resident.sampler.ele, 4 * WALKERS)?);
+                        let (buffer, width) = s.resident.tape();
+                        packets.extend(download::<u32>(
+                            exec,
+                            buffer,
+                            width * WALKERS * s.interval,
+                        )?);
+                        if idx == 0 {
+                            s.sample_start = start;
+                            s.observe(exec, &module)?;
+                            s.sample_start = 0;
+                        } else {
+                            observe_window(exec, s, &scratch, start)?;
+                        }
+                    }
+                    s.capture_energy(exec, &module, step)?;
+                    s.direct_means(exec, &module)?;
+                    Ok((
+                        (labels, packets),
+                        download::<f64>(exec, &s.buffers.local_energy, s.samples)?,
+                        download::<f64>(exec, &s.buffers.derivatives, s.samples * s.model.np)?,
+                    ))
+                })
+                .unwrap(),
+            );
+            s.tensor_products(&mut engine).unwrap();
+            with_raw_exec(&mut engine, "test.pair.update", |exec| {
+                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                s.finish_direct(exec, &module, step)
+            })
+            .unwrap();
+        }
+        assert_eq!(obs[0].0, obs[1].0, "labels and packets at step {step}");
+        if step == 0 {
+            // Before SR feeds different rounding back into the parameters,
+            // use the existing four-electron observation bounds.
+            close("pair energy", &obs[0].1, &obs[1].1, 1e-12, 1e-12);
+            close("pair derivatives", &obs[0].2, &obs[1].2, 1e-12, 1e-12);
+        }
+    }
+    let expected = states[1].result(&mut engine).unwrap();
+    let file = path.with_file_name("modpara_opt.def");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)
+            .unwrap()
+            .replace("NSplitSize     1", "NSplitSize 2"),
+    )
+    .unwrap();
+    assert!(fs::read_to_string(&file).unwrap().contains("NSplitSize 2"));
+    let split = run_gpu_para_opt_from_namelist(&path, cfg).unwrap();
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    same(&split, &expected);
 }

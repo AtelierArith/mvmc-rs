@@ -12,7 +12,7 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     }
     if model.complex
         || model.fsz
-        || !matches!(p.nex_update_path, 0..=2)
+        || !matches!(p.nex_update_path, 0..=2 | 4..=6)
         || p.lanczos_mode != 0
         || p.lanczos_guide_eps != 0.
         || p.reweight != 0
@@ -20,7 +20,7 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with path 0, 1 or 2, without Twist or reweighting".into());
+        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with paths 0–2 or 4–6, without Twist or reweighting".into());
     }
     walkers
         .checked_mul(model.nq)
@@ -122,7 +122,8 @@ pub(super) fn advance(
     lengths: [usize; 2],
     words: &mut Option<&[u32]>,
 ) -> tenferro_tensor::Result<()> {
-    let g = live.sampler.geom;
+    let (stride, capacity) = live.tape_geometry();
+    check_tape(lengths, stride, capacity, words.as_deref())?;
     for hops in lengths {
         if hops == 0 {
             live.enqueue_random(exec, 0)?;
@@ -130,9 +131,9 @@ pub(super) fn advance(
         }
         let mut done = 0;
         while done < hops {
-            let chunk = (hops - done).min(live.split_tape_capacity());
+            let chunk = (hops - done).min(capacity);
             let input = words.map(|all| {
-                let (head, tail) = all.split_at(5 * g.walkers * chunk);
+                let (head, tail) = all.split_at(stride * chunk);
                 *words = Some(tail);
                 head
             });
@@ -153,4 +154,41 @@ pub(super) fn advance(
         }
     }
     Ok(())
+}
+
+// Check both phases before drawing or submitting the first exchange. A
+// supplied tape can also contain later observation windows.
+fn check_tape(
+    lengths: [usize; 2],
+    stride: usize,
+    capacity: usize,
+    words: Option<&[u32]>,
+) -> tenferro_tensor::Result<()> {
+    if lengths != [0, 0] && capacity == 0 {
+        return Err(gpu_error("split sampler has no room for a complete hop"));
+    }
+    if let Some(words) = words {
+        let needed = lengths[0]
+            .checked_add(lengths[1])
+            .and_then(|n| n.checked_mul(stride))
+            .ok_or_else(|| gpu_error("split tape size overflow"))?;
+        if words.len() < needed {
+            return Err(gpu_error("incomplete supplied split tape"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "two-gpu-tests")]
+fn two_gpu_projected_tape_bounds() {
+    // Four-site path 5 uses 22 words per walker. Two-hop chunks split
+    // a three-hop interval, leaving the next window untouched.
+    let words = [0; 22 * 3 * 5];
+    let stride = 22 * 3;
+    check_tape([1, 3], stride, 2, Some(&words)).unwrap();
+    assert!(check_tape([1, 3], stride, 2, Some(&words[..4 * stride - 1])).is_err());
+    assert!(check_tape([1, usize::MAX], stride, 2, Some(&words)).is_err());
+    assert!(check_tape([0, 1], stride, 0, None).is_err());
+    check_tape([0, 0], stride, 0, None).unwrap();
 }

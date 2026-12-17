@@ -269,7 +269,8 @@ synchronization counts, and the additional 24 bytes per energy window.
 
 For real and complex orbitals, [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
 are available without local spins or BackFlow. General orbitals allow paths 4 and 5.
-Path 6 requires normal orbitals. These paths require `NLanczosMode=0` and `NSplitSize=1`.
+Path 6 requires normal orbitals. These paths require `NLanczosMode=0`. Real normal orbitals also
+support `NSplitSize=2` in [indexed bins](#two-device-indexed-bins-1242).
 
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
 operators whose individual pairs conserve spin, `NExUpdatePath` 0, 1 or 2 with optional local spins
@@ -314,12 +315,14 @@ Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
-planes and at least two walkers dividing `NVMCSample`. Use path 0, 1 or 2 with
+planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 with
 no Twist, reweighting or sampler repair. With local spins, use path 1 or 2. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
 from hopping. Exchanges on paths 1 and 2 preserve local single occupancy.
 Path 2 supports the default exchange rule or exchange-only `InUpdateWeight`
-(#1256). C 1.5.0 excludes real RBM on path 2.
+(#1256). Real RBM requires path 0 or 1. For [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46),
+use no local spins, BackFlow or RBM. The two ranks share the same packet
+width and retry rules as [two-device Opt](gpu-resident-opt.md#projected-proposals-on-two-devices-1260).
 Real DH2 and DH4 factors (#1252) and real RBM factors (#1253) can be
 combined with signed OptTrans (#1250). Each measurement uses the cached RBM
 fields of the corresponding live walkers. The normalized restart weights stay

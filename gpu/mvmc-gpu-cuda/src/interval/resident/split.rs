@@ -5,11 +5,6 @@ use super::*;
 use std::ops::Range;
 
 impl ResidentInterval {
-    /// Number of complete five-word proposal packets per walker in one fill.
-    pub(crate) fn split_tape_capacity(&self) -> usize {
-        self.sampler.tape.byte_len() / (5 * 4 * self.sampler.geom.walkers)
-    }
-
     /// Use the same cuRAND fill sizes and packet order as enqueue_random.
     /// A supplied chunk bypasses the generator for deterministic comparisons.
     pub(crate) fn fill_split_tape(
@@ -18,14 +13,14 @@ impl ResidentInterval {
         hops: usize,
         supplied: Option<&[u32]>,
     ) -> tenferro_tensor::Result<()> {
-        if hops == 0 || hops > self.split_tape_capacity() {
+        let (stride, capacity) = self.tape_geometry();
+        if hops == 0 || hops > capacity {
             return Err(tenferro_tensor::Error::unsupported(
                 "split sampler",
                 "invalid tape chunk length",
             ));
         }
-        let words = hops * self.sampler.geom.walkers * 5;
-        let tape = &mut self.sampler.tape;
+        let words = hops * stride;
         if let Some(data) = supplied {
             if data.len() != words {
                 return Err(tenferro_tensor::Error::unsupported(
@@ -33,10 +28,10 @@ impl ResidentInterval {
                     "incorrect supplied tape length",
                 ));
             }
-            // SAFETY: a whole number of bounded five-word packets.
-            unsafe { exec.upload(exec.ptr(tape)?, data) }
+            // SAFETY: a whole number of bounded packets.
+            unsafe { exec.upload(exec.ptr(self.tape().0)?, data) }
         } else {
-            self.rng.fill_u32(exec, tape, words)
+            self.fill_random_tape(exec, words)
         }
     }
 
@@ -56,7 +51,6 @@ impl ResidentInterval {
         let g = s.geom;
         if s.complex
             || self.fsz
-            || self.projected_tape.is_some()
             || self.backflow.is_some()
             || self.repair.enabled
             || self.repair.logging
@@ -68,9 +62,10 @@ impl ResidentInterval {
                 "requires ordinary real normal immediate updates",
             ));
         }
+        let (stride, capacity) = self.tape_geometry();
         if owned.is_empty()
             || owned.end > g.nqp
-            || offset >= self.split_tape_capacity()
+            || offset >= capacity
             || exchange.byte_len() != g.walkers * g.nqp * 8
         {
             return Err(tenferro_tensor::Error::unsupported(
@@ -83,7 +78,7 @@ impl ResidentInterval {
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
-        let tape = exec.ptr(&s.tape)? + (offset * g.walkers * 5 * 4) as u64;
+        let tape = exec.ptr(self.tape().0)? + (offset * stride * size_of::<u32>()) as u64;
         // SAFETY: one validated tape packet per walker and one full
         // [plane][walker] buffer. The caller orders both transports between
         // phases on the execution stream. All remaining buffers and the
@@ -136,6 +131,8 @@ impl ResidentInterval {
                     rbmw,
                     theta,
                     nneuron,
+                    i(self.projected_tape.as_ref().map_or(0, |t| t.words_per_move)),
+                    Arg::I(self.projected_tape.as_ref().map_or(0, |t| t.path)),
                     p(exchange)?,
                     i(owned.start),
                     i(owned.end),
