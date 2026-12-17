@@ -823,3 +823,7 @@ extern "C" __global__ void opt_rbm_diff(double* O,const int* occ,const double* t
       atomicCAS(error,0,RESIDENT_DERIVATIVES);
   }
 }
+
+extern "C" __global__ void opt_merge_error(int* error, const int* peer) {
+  if (*peer) atomicCAS(error, 0, *peer);
+}

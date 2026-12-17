@@ -11,6 +11,8 @@ const HELP: &str = "usage: mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITP
 Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
 Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
+NSplitSize=2 uses --device and the next visible device for real normal direct Opt
+with path 0 or 1, one sample per walker, at least two walkers and two planes.
 After one warmup, each SR step measures all walkers after each of N intervals.
 Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;
@@ -191,8 +193,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     if cmd.input.data().modpara.grand_canonical {
         return run_gc(cmd);
     }
+    let split = cmd.input.data().modpara.nsplit_size == 2;
     let result = run_gpu_para_opt_with_restart(cmd.input, cmd.config.clone())?;
-    write_result(&cmd.output, &cmd.config, &result).map_err(|e| e.to_string())?;
+    write_result(&cmd.output, &cmd.config, &result, split).map_err(|e| e.to_string())?;
     println!(
         "Completed resident Opt: {} walkers, {} samples per step, {} steps; energy={:.17e}",
         result.walkers,
@@ -203,7 +206,12 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::io::Result<()> {
+fn write_result(
+    output: &Path,
+    config: &OptConfig,
+    result: &OptResult,
+    split: bool,
+) -> std::io::Result<()> {
     let restart = result.restart.as_ref().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -290,8 +298,13 @@ fn write_result(output: &Path, config: &OptConfig, result: &OptResult) -> std::i
     }
     history.flush()?;
     sr.flush()?;
+    let peer = if split {
+        format!("NSplitSize 2\npeer_device {}\n", config.device + 1)
+    } else {
+        String::new()
+    };
     fs::write(output.join("sampling.txt"), format!(
-        "walkers {}\nsamples_per_walker {}\nsamples_per_step {}\nsteps {steps}\nwarmup {}\ninterval {}\nseed {}\nrng cuRAND XORWOW\ndevice {}\nsolver {}\nrestart_window {}\n",
+        "walkers {}\nsamples_per_walker {}\nsamples_per_step {}\nsteps {steps}\nwarmup {}\ninterval {}\nseed {}\nrng cuRAND XORWOW\ndevice {}\nsolver {}\nrestart_window {}\n{peer}",
         result.walkers, config.samples_per_walker, result.samples_per_step,
         config.warmup.unwrap(), config.interval.unwrap(), result.seed, config.device,
         if result.cg_iterations.is_empty() { "direct" } else { "cg" }, restart.steps
@@ -522,7 +535,7 @@ mod tests {
             interval: Some(16),
             ..Default::default()
         };
-        write_result(&output, &config, &result).unwrap();
+        write_result(&output, &config, &result, false).unwrap();
         let averaged = output.join("zqp_opt.dat");
         assert_eq!(
             mvmc_core::read_opt_para_file(&mut data, &averaged).unwrap(),
@@ -594,7 +607,7 @@ mod tests {
             sampling.contains("walkers 8\nsamples_per_walker 3\nsamples_per_step 24\nsteps 3\n")
         );
         assert!(sampling.contains("warmup 0\ninterval 16\nseed 79\nrng cuRAND XORWOW"));
-        assert!(write_result(&output, &config, &result).is_err());
+        assert!(write_result(&output, &config, &result, false).is_err());
         fs::remove_dir_all(output).unwrap();
     }
 
