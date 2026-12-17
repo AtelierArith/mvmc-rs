@@ -8,8 +8,17 @@ use num_complex::Complex64;
 #[test]
 #[ignore = "requires CUDA; reported square AP/P configuration and PhysCal second moment"]
 fn resident_physcal_square_ap_p_matches_cpu_configuration() {
-    use crate::opt::antiperiodic_tests::{assert_square_snapshot, square_config, square_input};
-    let path = square_input();
+    check_square_physcal(crate::opt::antiperiodic_tests::square_input());
+}
+
+#[test]
+#[ignore = "requires CUDA; 256-site AP/P configuration and PhysCal second moment"]
+fn resident_physcal_square_ap_p_l16_matches_cpu_configuration() {
+    check_square_physcal(crate::opt::antiperiodic_tests::square_l16_input());
+}
+
+fn check_square_physcal(path: std::path::PathBuf) {
+    use crate::opt::antiperiodic_tests::{assert_square_snapshot, square_config};
     let config = square_config();
     let model =
         Model::prepare_physcal(&path, &config, Some(&path.with_file_name("zqp_opt.dat"))).unwrap();

@@ -67,3 +67,37 @@ cargo nextest run --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --locked \
 The A100 L8/L16 rerun against the reported C bin statistics remains a separate,
 unverified acceptance item of #730; these per-configuration checks do not
 replace it. #727 remains the open A100 benchmark tracker.
+
+## 16×16 square with U=8
+
+`ap_p_L16_U8_SP` comes from the same commit and benchmark input directory
+as the L8 fixture. All ten source files matched the SHA-256 values in
+`cases.json` before extraction. See [the manifest](provenance-l16.json)
+for both sets of hashes. The extraction omits the same two Green requests
+and removes trailing whitespace in `zqp_opt.dat`. Opt and PhysCal use the
+same one-walker controls described above. The host check covers 32 negative
+translation signs and both orbital sign tables on all 32 planes.
+
+Run from the standalone CUDA crate with the CUDA libraries configured.
+
+```sh
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --success-output immediate -E 'test(square_ap_p) | test(antiperiodic)'
+```
+
+On RTX 3060 (Linux x86_64, seed 79), all Slater entries matched the CPU
+C-order construction. PhysCal first differed in the Pfaffians, with maximum
+absolute difference 172.625 and projected overlap difference 2.703125
+on a magnitude of 1.3853 × 10¹⁴. Opt had zero observed overlap difference.
+Absolute local-energy differences were 7.33 × 10⁻¹² in Opt and 1.16 × 10⁻¹⁰
+in PhysCal. Removing the translation signs on the CPU changed the energy
+by about 0.475 on this configuration.
+
+The worst plane condition estimate of 3.37 × 10⁷ makes the conservative
+forward bound larger than the relative overlap guard. For L16 only we
+take the smaller of the forward bound and 10⁻¹¹ times the absolute overlap
+or the sum of absolute energy contributions, respectively. This leaves
+over two orders of magnitude above the observed scaled differences for
+FP64 reduction and factorization order changes while resolving the sign
+defect. The L8 bounds are unchanged. These checks do not estimate a sampled
+mean or its statistical uncertainty.
