@@ -13,7 +13,6 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     if model.complex
         || model.fsz
         || model.nrbm != 0
-        || model.n2 + model.n4 != 0
         || model.localspins.contains(&1)
         || model.weighted_moves != 0
         || !matches!(p.nex_update_path, 0 | 1)
@@ -24,7 +23,7 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with path 0 or 1, without local spins, update weights, DH, RBM, Twist or reweighting".into());
+        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with path 0 or 1, without local spins, update weights, RBM, Twist or reweighting".into());
     }
     walkers
         .checked_mul(model.nq)

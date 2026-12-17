@@ -3,7 +3,7 @@ use super::*;
 use crate::interval::IntervalResults;
 use crate::opt::{
     complex_tests::download,
-    dh_tests::{tape, Cpu},
+    dh_tests::{arrays, replay, tape, Cpu},
     physcal::lanczos_tests::corrected::four_electron_input,
     scope_tests::with_spinjastrow,
     tests::close,
@@ -54,8 +54,17 @@ fn single(
     state.initialize(engine).unwrap();
     let measure =
         Measurement::prepare_output(engine, operators, &state, Output::IndexedBin).unwrap();
+    let mut dh = (state.model.n2 + state.model.n4 > 0)
+        .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
+        let mut expected = vec![0.; measure.operators.rows() + 1];
+        let initial = if dh.is_some() && supplied.is_some() {
+            Some(state.resident.snapshot(engine).unwrap().ele)
+        } else {
+            None
+        };
+        let tape = supplied;
         with_raw_exec(engine, "test.windows.clear", |exec| {
             // SAFETY: reset the full packed aggregate before the first sample.
             unsafe { exec.zero_bytes(exec.ptr(&measure.means)?, measure.means.byte_len()) }
@@ -74,6 +83,10 @@ fn single(
                     live.advance(engine).unwrap();
                 }
             }
+            if let Some(cpu) = &mut dh {
+                let current = state.resident.snapshot(engine).unwrap();
+                accumulate_cpu(cpu, &current.ele, &mut expected);
+            }
             with_raw_exec(engine, "test.windows.observe", |exec| {
                 measure.observe(exec, &state, window)
             })
@@ -86,7 +99,24 @@ fn single(
         })
         .unwrap();
         assert!((values[measure.operators.rows() + 1] - WINDOWS as f64).abs() <= f64::EPSILON);
-        bins.push(checkpoint(engine, &mut state, values));
+        let sample = checkpoint(engine, &mut state, values);
+        if let Some(cpu) = &mut dh {
+            // CPU full refactors vs incremental GPU factors and short sums of
+            // five walkers, with the same bounds as the detached measurement.
+            close(
+                "DH CPU E, Green families and E²",
+                &sample.values[..expected.len()],
+                &expected,
+                1e-12,
+                1e-12,
+            );
+            if let (Some(start), Some(words)) = (initial, tape) {
+                let hops = words.len() / (5 * WALKERS);
+                let (labels, _, _) = replay(cpu, &state.model, &start, words, WALKERS, hops);
+                assert_eq!(labels, sample.snapshot.ele, "CPU replay for bin {bin}");
+            }
+        }
+        bins.push(sample);
     }
     (bins, next_words(engine, &mut state))
 }
@@ -126,10 +156,11 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
     }
     let model = Model::prepare_physcal(path, &config, Some(&restart)).unwrap();
     assert_eq!(model.nq, if opttrans { 9 } else { 3 });
-    let mut cpu = opttrans.then(|| {
+    if opttrans {
         check_opttrans(&model);
-        Cpu::new(&model, &model.parameters)
-    });
+    }
+    let mut cpu =
+        (opttrans || model.n2 + model.n4 > 0).then(|| Cpu::new(&model, &model.parameters));
     assert_eq!(model.nj != model.ncharge, spin);
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
     let weights = model.weights.clone();
@@ -205,7 +236,7 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
                     cpu.factor(&sites)
                 })
                 .collect();
-            // Full CPU refactor against the nine incrementally updated planes.
+            // Full CPU refactor against the incrementally updated planes.
             close("CPU signed overlap", &signed(&pf), &expected, 1e-12, 1e-12);
         }
         close(
@@ -361,6 +392,11 @@ fn two_gpu_opttrans_three_windows_both_tapes() {
 #[ignore = "requires two CUDA devices with matching compute capability"]
 fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
     let path = opttrans_input("split-windows-opttrans-indexed");
+    check_indexed(&path, &[], true);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+fn check_indexed(path: &Path, dh: &[f64], opttrans: bool) {
     let run = |dir: &str| {
         let out = path.with_file_name(dir);
         fs::create_dir(&out).unwrap();
@@ -372,7 +408,7 @@ fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
             opt_para: Some(path.with_file_name("zqp_opt.dat")),
             ..Default::default()
         };
-        let input = mvmc_core::ExpertInput::parse_namelist(&path).unwrap();
+        let input = mvmc_core::ExpertInput::parse_namelist(path).unwrap();
         assert_eq!(
             run_gpu_phys_cal_bins(input, config, &out, false).unwrap(),
             2
@@ -394,7 +430,7 @@ fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
     for index in 1..=2 {
         for (suffix, count) in [
             ("out", 6),
-            ("var", 3 * (2 + 17 + 3)),
+            ("var", 3 * (2 + 17 + dh.len() + 3 * usize::from(opttrans))),
             ("cisajs", 9 * 6),
             ("cisajscktalt", 11 * 10),
             ("cisajscktaltex", 7 * 2),
@@ -413,7 +449,17 @@ fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
             // Same full refactor vs incremental bound as the in-memory comparison.
             close(suffix, &actual, &read(&single), 1e-12, 1e-12);
             close(suffix, &actual, &read(&repeat), 1e-14, 1e-14);
-            if suffix == "var" {
+            if suffix == "var" && !dh.is_empty() {
+                let triples: Vec<_> = dh.iter().flat_map(|&x| [x, 0., 0.]).collect();
+                close(
+                    "DH restart",
+                    &actual[9..9 + triples.len()],
+                    &triples,
+                    1e-14,
+                    1e-14,
+                );
+            }
+            if suffix == "var" && opttrans {
                 close(
                     "OptTrans record",
                     &actual[count - 9..],
@@ -424,5 +470,134 @@ fn two_gpu_opttrans_indexed_bins_match_single_and_repeat() {
             }
         }
     }
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+fn accumulate_cpu(cpu: &mut Cpu, labels: &[i32], sums: &mut [f64]) {
+    use mvmc_core::observables::{green_func1, green_func2};
+    for row in labels.as_chunks::<4>().0 {
+        let sample = cpu.evaluate(row);
+        let (idx, cfg, num) = arrays(row, 4, 2);
+        let ip = num_complex::Complex64::new(sample.ip, 0.);
+        let data = &cpu.data;
+        let one = |i: i64, j: i64, s, t| {
+            green_func1(
+                i as usize,
+                j as usize,
+                s,
+                t,
+                ip,
+                data,
+                &cpu.state,
+                &idx,
+                &cfg,
+                &num,
+                &sample.counts,
+            )
+            .re
+        };
+        let mut values = vec![sample.energy];
+        for t in &data.green_one_terms {
+            values.push(one(t.site1, t.site2, t.spin1.as_code(), t.spin2.as_code()));
+        }
+        for t in &data.green_two_terms {
+            values.push(
+                green_func2(
+                    t.site1 as usize,
+                    t.site2 as usize,
+                    t.site3 as usize,
+                    t.site4 as usize,
+                    t.spin1.as_code(),
+                    t.spin3.as_code(),
+                    ip,
+                    data,
+                    &cpu.state,
+                    &idx,
+                    &cfg,
+                    &num,
+                    &sample.counts,
+                )
+                .re,
+            );
+        }
+        for t in &data.green_two_ex_terms {
+            values.push(
+                one(t.site1, t.site2, t.spin1.as_code(), t.spin2.as_code())
+                    * one(t.site3, t.site4, t.spin3.as_code(), t.spin4.as_code()),
+            );
+        }
+        values.push(sample.energy * sample.energy);
+        assert_eq!(values.len(), sums.len());
+        for (sum, x) in sums.iter_mut().zip(values) {
+            *sum += x / WALKERS as f64;
+        }
+    }
+}
+
+fn dh_input(tag: &str, dh2: bool, dh4: bool) -> (PathBuf, Vec<f64>) {
+    let path = if dh2 && dh4 {
+        opttrans_input(tag)
+    } else {
+        input(tag, false)
+    };
+    let mut names = fs::read_to_string(&path).unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809/projected");
+    let mut coefficients = Vec::new();
+    for (enabled, key, file, range) in [
+        (dh2, "DH2", "dh2.def", 1..=6),
+        (dh4, "DH4", "dh4.def", 7..=16),
+    ] {
+        if enabled {
+            fs::copy(source.join(file), path.with_file_name(file)).unwrap();
+            names.push_str(&format!("\n{key} {file}\n"));
+            // Different magnitudes and signs make a misplaced DH offset observable.
+            coefficients.extend(range.map(|k| f64::from(if k % 2 == 0 { -k } else { k }) / 64.));
+        }
+    }
+    fs::write(&path, names).unwrap();
+    if dh4 {
+        let controls = path.with_file_name("modpara.def");
+        let text = fs::read_to_string(&controls).unwrap();
+        fs::write(controls, text.replace("NExUpdatePath 0", "NExUpdatePath 1")).unwrap();
+    }
+    let restart = path.with_file_name("zqp_opt.dat");
+    let text = fs::read_to_string(&restart).unwrap();
+    let mut fields: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
+    fields.splice(9..9, coefficients.iter().map(|x| format!("{x} 0 0")));
+    fs::write(&restart, fields.join(" ") + "\n").unwrap();
+    (path, coefficients)
+}
+
+#[test]
+fn two_gpu_dh_restart_layout_cpu() {
+    for (dh2, dh4) in [(true, false), (false, true), (true, true)] {
+        let (path, coefficients) = dh_input("split-dh-cpu", dh2, dh4);
+        let restart = path.with_file_name("zqp_opt.dat");
+        let model = Model::prepare_physcal(&path, &OptConfig::default(), Some(&restart)).unwrap();
+        assert_eq!((model.n2, model.n4), (usize::from(dh2), usize::from(dh4)));
+        close(
+            "DH coefficients",
+            &model.parameters[1..model.nproj],
+            &coefficients,
+            0.,
+            f64::EPSILON,
+        );
+        if dh2 && dh4 {
+            check_opttrans(&model);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_dh_three_windows_both_tapes_and_indexed_bins() {
+    for (dh2, dh4) in [(true, false), (false, true), (true, true)] {
+        let (path, coefficients) = dh_input(&format!("split-dh-{dh2}-{dh4}"), dh2, dh4);
+        for supplied in [false, true] {
+            compare(&path, false, supplied, dh2 && dh4);
+        }
+        check_indexed(&path, &coefficients, dh2 && dh4);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }

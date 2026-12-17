@@ -57,7 +57,6 @@ impl ResidentInterval {
         if s.complex
             || self.fsz
             || self.localspins.is_some()
-            || self.dh.is_some()
             || self.rbm.is_some()
             || self.projected_tape.is_some()
             || self.backflow.is_some()
@@ -130,6 +129,9 @@ impl ResidentInterval {
                     p(&s.pfinv_w)?,
                     Arg::D(self.exchange_fraction),
                     Arg::I(self.weighted_moves),
+                    self.dh_ptr(exec)?,
+                    i(self.dh_tables.0),
+                    i(self.dh_tables.1),
                     p(exchange)?,
                     i(owned.start),
                     i(owned.end),

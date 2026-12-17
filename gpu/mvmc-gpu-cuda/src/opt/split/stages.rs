@@ -328,3 +328,17 @@ fn two_gpu_opt_preserves_peer_error_across_windows() {
         peer.join().unwrap();
     });
 }
+
+#[test]
+#[ignore = "requires two CUDA devices"]
+fn two_gpu_dh_direct_stages() {
+    for (dh2, dh4) in [(true, false), (false, true), (true, true)] {
+        for supplied in [false, true] {
+            compare(
+                tests::dh_input("two-gpu-dh-stages", 1, 1, dh2, dh4),
+                3,
+                supplied,
+            );
+        }
+    }
+}
