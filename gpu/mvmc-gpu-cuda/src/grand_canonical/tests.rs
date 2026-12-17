@@ -439,11 +439,17 @@ fn general_gc_physcal_matches_c_outputs() {
         ("gc_811/ap", 1408),
         ("gc_811/s1", 1664),
     ] {
-        check_physcal(case, bytes);
+        check_physcal(case, bytes, "namelist.def");
     }
 }
 
-fn check_physcal(case: &str, bytes: u64) {
+#[test]
+#[ignore = "requires CUDA, split AP and parallel tables with an explicit parallel overlay"]
+fn gc_split_physcal_matches_general_c_outputs() {
+    check_physcal("gc_811/general", 576, "namelist_split.def");
+}
+
+fn check_physcal(case: &str, bytes: u64, list: &str) {
     use std::{fs, time::Instant};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
@@ -463,14 +469,7 @@ fn check_physcal(case: &str, bytes: u64) {
         let out = work.join(i.to_string());
         let before = raw_exec_counters();
         let start = Instant::now();
-        run_gc_physcal(
-            &mut backend,
-            &root.join("namelist.def"),
-            &initial,
-            &out,
-            sampling,
-        )
-        .unwrap();
+        run_gc_physcal(&mut backend, &root.join(list), &initial, &out, sampling).unwrap();
         let traffic = raw_exec_counters() - before;
         eprintln!(
             "GC PhysCal {case} {sampling:?} {:?} {traffic:?}",

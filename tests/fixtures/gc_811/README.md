@@ -102,3 +102,44 @@ dependency on C or MPFR. The original proposal and acceptance draw are
 reused. Exhausted refinement precision or unrepresentable local energies
 are errors. The [range checks](../stabilized_range_817/README.md) include
 an extreme-projection case with and without a refined calculation.
+
+## Split orbital tables (#1213)
+
+The three `general/namelist_split*.def` inputs replace the single General
+table with two tables for the same APBC model. `ap.def` takes the 16
+opposite-spin entries of `orbitalidxgen.def`, preserving the sites, index
+and boundary sign. `parallel.def` takes the six up-up pairs, subtracting
+16 from each index. The parallel format assigns two consecutive coefficients
+per pair, up-up then down-down. The first 16 orbital coefficients retain
+their original indices.
+
+Keep the original `initial.def` to exercise the override. For pair k from
+0 through 5, `inparallel.def` takes the real and imaginary parts of
+orbital coefficients 16+k and 22+k from that record and assigns them
+local indices 2k and 2k+1. Removing the override changes the serial C
+PhysCal real energy from -5.15252561 to -4.46250189. Opt uses the
+`Orbital` alias and both PhysCal runs use `OrbitalAntiParallel`.
+
+Reproduction uses the unmodified serial C 1.5.0 executable and Linux
+build above. From `general/`, with VMC set to its absolute path, run
+
+```sh
+work=$(mktemp -d)
+cp *.def "$work/"
+(
+  cd "$work"
+  export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+  for mode in '' _opt _pl; do
+    MVMC_GC_STATE_DUMP="state$mode" "$VMC" -e "namelist_split$mode.def" initial.def
+    mv output "c$mode"
+  done
+)
+sed 's/ *$//' "$work/c_opt/zqp_opt.dat" >expected_opt/zqp_split.dat
+```
+
+The 64 active label sequences from `state.rank0` and `state_opt.rank0`
+match `expected/state.txt` exactly. PhysCal and stabilized Lanczos reuse
+the original C references for the same wavefunction. The split Opt
+reference preserves the interleaved parameter order. CUDA tests check
+the particle moments, energies, Green functions, updated parameters and
+stabilized SplitMix trace with the same bounds as the General input.

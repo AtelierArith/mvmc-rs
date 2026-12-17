@@ -316,6 +316,30 @@ fn check_refinement(streamed: bool) {
 }
 
 #[test]
+#[ignore = "requires CUDA, split orbitals in stabilized GC"]
+fn stabilized_gc_split_matches_general_c_replay() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let input = model("general", "namelist_split_pl.def", None).unwrap();
+    let mut diag = Diagnostics::default();
+    let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
+    let expected = read(fixtures().join("gc_824/general.state"))
+        .split_whitespace()
+        .map(|s| s.parse::<u64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(diag.trace, expected);
+    let dir = fixtures().join("gc_811/general/expected_pl");
+    assert_numeric_text(
+        &report.format_report(),
+        &read(dir.join("zvo_pl_out_001.dat")),
+        ABS,
+        REL,
+        &[],
+        "split",
+    );
+    check_numbers("split", &dir, &report);
+}
+
+#[test]
 fn stabilized_gc_checks_table_bounds_before_enumeration() {
     let root = fixtures().join("gc_811/general");
     for sites in [0, crate::stabilized::MAX_SITES + 1] {
