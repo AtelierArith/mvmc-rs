@@ -21,9 +21,11 @@ impl CorrectedGreen {
         complex: bool,
     ) -> Self {
         let moments = first.moments.map(Complex64::from);
+        // Keep the same reciprocal multiplication as the QQQQ moments.
+        let inverse_weight = 1.0 / weight;
         let mut blocks = sums
             .chunks_exact(1 + usize::from(complex))
-            .map(|v| Complex64::new(v[0], if complex { v[1] } else { 0. }) / weight);
+            .map(|v| Complex64::new(v[0], if complex { v[1] } else { 0. }) * inverse_weight);
         let mut family = |n| {
             let qgq = blocks.by_ref().take(4 * n).collect::<Vec<_>>();
             mvmc_core::io::lanczos_phys_values(&moments, &qgq, n, first.estimate.alpha)

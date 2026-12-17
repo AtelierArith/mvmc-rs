@@ -134,7 +134,10 @@ fn solve(
     if weight <= 0. || !weight.is_finite() {
         return Err("near-zero guide has no finite positive measurement weight".into());
     }
-    let moments = std::array::from_fn(|j| sums[j] / weight);
+    // C average.c forms invW once. Rounding each quotient separately can
+    // change the singularity check in CalculateEne.
+    let inverse_weight = 1.0 / weight;
+    let moments = std::array::from_fn(|j| sums[j] * inverse_weight);
     // C 1.5.0 counts valid support records across the bin. Guide weights
     // and the effective sample count can differ from that integer.
     let estimate = lanczos_energy(&moments.map(Complex64::from), support.sample_count)
