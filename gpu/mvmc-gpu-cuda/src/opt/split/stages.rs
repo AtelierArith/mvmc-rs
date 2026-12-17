@@ -2,7 +2,8 @@
 use super::*;
 use crate::opt::{
     complex_tests::download,
-    dh_tests::{tape, Cpu},
+    dh_tests::{replay_with, tape, Cpu},
+    localspin_tests::assert_local_spins,
     rbm_tests,
     tests::close,
 };
@@ -34,6 +35,33 @@ fn hidden_fields(engine: &mut CudaEngine, state: &State) -> Vec<f64> {
     }
 }
 
+// Target a singly occupied local site on every walker. On path 1 use
+// alternate walkers to attempt forbidden hops. Otherwise exchange with a
+// singly occupied opposite-spin partner at u=0. Both sectors have ne slots.
+fn local_packets(m: &Model, initial: &[i32], words: &mut [u32]) {
+    let ne = m.ne;
+    for (w, labels) in initial.chunks_exact(2 * ne).enumerate() {
+        let i = labels
+            .iter()
+            .position(|&r| m.localspins[r as usize] == 1)
+            .unwrap();
+        let spin = i / ne;
+        let same = &labels[spin * ne..][..ne];
+        let partner = labels[(1 - spin) * ne..][..ne]
+            .iter()
+            .position(|r| !same.contains(r))
+            .unwrap();
+        let forbidden = m.data.modpara.nex_update_path == 1 && w % 2 == 0;
+        words[5 * w..][..5].copy_from_slice(&[
+            (i % ne) as u32,
+            (spin as u32) << 31,
+            partner as u32,
+            if forbidden { u32::MAX } else { 0 },
+            0,
+        ]);
+    }
+}
+
 fn replay(
     model: Model,
     cfg: &OptConfig,
@@ -47,9 +75,16 @@ fn replay(
     let windows = cfg.samples_per_walker;
     let samples = walkers * windows;
     let hops = worker.live.interval;
-    let words = tape(samples, hops);
-    let initial = (worker.live.model.nrbm > 0 && (supplied || windows == 1))
+    let mut words = tape(samples, hops);
+    let local = worker.live.model.localspins.contains(&1);
+    let initial = ((local || worker.live.model.nrbm > 0) && (supplied || windows == 1))
         .then(|| worker.live.resident.snapshot(&mut engine).unwrap().ele);
+    if let Some(before) = initial.as_deref().filter(|_| local) {
+        assert_local_spins(&worker.live.model, before);
+        if supplied {
+            local_packets(&worker.live.model, before, &mut words);
+        }
+    }
     let parameters = if let Some(links) = links {
         let (sampling, gather) = worker
             .observe(
@@ -88,35 +123,75 @@ fn replay(
     let labels = live.resident.snapshot(&mut engine).unwrap().ele;
     let accepted = live.resident.accepted(&mut engine).unwrap();
     let theta = hidden_fields(&mut engine, live);
+    if local {
+        assert_local_spins(&live.model, &labels);
+    }
     if let Some(initial) = initial {
         // One generated interval leaves its packet intact. For multiple
         // supplied windows the concatenated tape replays the whole chain.
         let packets = if supplied {
             words
         } else {
-            with_raw_exec(&mut engine, "split.rbm.generated", |exec| {
+            with_raw_exec(&mut engine, "split.generated", |exec| {
                 download::<u32>(exec, &live.resident.sampler.tape, walkers * hops * 5)
             })
             .unwrap()
         };
         let m = &live.model;
         let mut cpu = Cpu::new(m, &m.parameters);
-        let expected = rbm_tests::replay(&mut cpu, m, &initial, &packets, walkers, hops * windows);
-        assert_eq!(labels, expected.cfg);
-        if windows == 1 {
-            assert_eq!(accepted, expected.accepted);
-        } else if supplied {
-            assert!(expected.flips > 0, "RBM did not affect any proposal");
-        }
-        if m.nneuron > 0 {
-            rbm_tests::assert_theta_close(
-                "sampled theta",
+        if local {
+            let (expected, counts, _) = replay_with(
+                &mut cpu,
                 m,
-                &m.parameters[m.nproj..m.nproj + m.nrbm],
-                &theta,
-                &expected.theta,
-                &rbm_tests::accepted_moves(&expected.accepted),
+                &initial,
+                &packets,
+                walkers,
+                hops * windows,
+                |cpu, e| cpu.factor(&e.iter().map(|&r| i64::from(r)).collect::<Vec<_>>()),
             );
+            assert_eq!(labels, expected);
+            if windows == 1 {
+                assert_eq!(accepted, counts);
+                if supplied {
+                    assert_eq!(hops, 1);
+                    let n = 2 * m.ne;
+                    for (w, (before, after)) in initial
+                        .chunks_exact(n)
+                        .zip(labels.chunks_exact(n))
+                        .enumerate()
+                    {
+                        if m.data.modpara.nex_update_path == 1 && w % 2 == 0 {
+                            assert_eq!(accepted[w], 0);
+                            assert_eq!(before, after);
+                        } else {
+                            assert_eq!(accepted[w], 1);
+                            assert!(before
+                                .iter()
+                                .zip(after)
+                                .any(|(&a, &b)| a != b && m.localspins[a as usize] == 1));
+                        }
+                    }
+                }
+            }
+        } else {
+            let expected =
+                rbm_tests::replay(&mut cpu, m, &initial, &packets, walkers, hops * windows);
+            assert_eq!(labels, expected.cfg);
+            if windows == 1 {
+                assert_eq!(accepted, expected.accepted);
+            } else if supplied {
+                assert!(expected.flips > 0, "RBM did not affect any proposal");
+            }
+            if m.nneuron > 0 {
+                rbm_tests::assert_theta_close(
+                    "sampled theta",
+                    m,
+                    &m.parameters[m.nproj..m.nproj + m.nrbm],
+                    &theta,
+                    &expected.theta,
+                    &rbm_tests::accepted_moves(&expected.accepted),
+                );
+            }
         }
     }
     let np = live.model.np;
@@ -238,6 +313,24 @@ fn replay(
             );
         }
     }
+    if let Some(p) = products.as_ref().filter(|_| local) {
+        let m = &live.model;
+        let mut cpu = Cpu::new(m, &m.parameters);
+        // The final full-plane columns use the live labels before the SR
+        // update. Compare the four signed planes with fresh CPU factors.
+        for (w, row) in labels.chunks_exact(2 * m.ne).enumerate() {
+            let sample = samples - walkers + w;
+            let e = cpu.evaluate(row);
+            close("local-spin E", &[p.e[sample]], &[e.energy], 1e-12, 1e-12);
+            close(
+                "local-spin O",
+                &p.o[sample * np..][..np],
+                &e.derivatives,
+                1e-12,
+                1e-12,
+            );
+        }
+    }
     if live.model.nopt > 0 {
         let cpu = crate::opt::dh_tests::Cpu::new(&live.model, &parameters);
         let expected: Vec<_> = cpu
@@ -324,13 +417,16 @@ fn two_gpu_opttrans_weights_and_derivatives() {
 }
 
 fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
-    let cfg = OptConfig {
+    let mut cfg = OptConfig {
         samples_per_walker: windows,
         warmup: Some(0),
         nsteps: 1,
         ..tests::config()
     };
     let model = Model::prepare(&path, &cfg).unwrap();
+    if supplied && windows == 1 && model.localspins.contains(&1) {
+        cfg.interval = Some(1);
+    }
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let baseline = replay(model.clone(), &cfg, 0, None, supplied);
     let [a, b] = Links::pair();
@@ -375,7 +471,7 @@ fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
     }
     let (a, b) = (left.products.unwrap(), baseline.products.unwrap());
     assert_eq!(a.active, b.active);
-    // Two-electron full refactors and identical order over up to 99 samples.
+    // Small full refactors and identical order over up to 99 samples.
     for (name, actual, expected) in [
         ("O", a.o, b.o),
         ("E", a.e, b.e),
@@ -438,6 +534,22 @@ fn two_gpu_dh_direct_stages() {
                 3,
                 supplied,
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices for local-spin proposals and direct SR"]
+fn two_gpu_local_spin_direct_stages() {
+    for (update, explicit) in [(1, false), (2, false), (2, true)] {
+        for supplied in [true, false] {
+            for windows in [1, 3] {
+                compare(
+                    tests::local_input("two-gpu-local-stages", update, 1, explicit),
+                    windows,
+                    supplied,
+                );
+            }
         }
     }
 }

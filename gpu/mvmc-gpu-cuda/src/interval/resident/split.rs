@@ -56,7 +56,6 @@ impl ResidentInterval {
         let g = s.geom;
         if s.complex
             || self.fsz
-            || self.localspins.is_some()
             || self.projected_tape.is_some()
             || self.backflow.is_some()
             || self.repair.enabled
@@ -127,6 +126,7 @@ impl ResidentInterval {
                     p(&self.valid)?,
                     p(&s.planes)?,
                     p(&s.pfinv_w)?,
+                    self.localspin_ptr(exec)?,
                     Arg::D(self.exchange_fraction),
                     Arg::I(self.weighted_moves),
                     self.dh_ptr(exec)?,

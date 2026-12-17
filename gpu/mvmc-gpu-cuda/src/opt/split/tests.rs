@@ -1,8 +1,8 @@
 //! Two-device public direct Opt and C restart window parity (#1244, #1246, #1250, #1252).
 use super::*;
 use crate::opt::{
-    complex_tests::download, dh_tests::Cpu, rbm_tests::assert_theta_close,
-    scope_tests::edited_from, tests::close,
+    complex_tests::download, dh_tests::Cpu, localspin_tests::assert_local_spins,
+    rbm_tests::assert_theta_close, scope_tests::edited_from, tests::close,
 };
 use mvmc_core::{ExpertInput, OptDataPoint};
 use num_complex::Complex64;
@@ -171,6 +171,117 @@ pub(super) fn rbm_input(tag: &str, update: usize, ranks: usize, hidden: bool) ->
     path
 }
 
+pub(super) fn local_input(tag: &str, update: usize, ranks: usize, explicit: bool) -> PathBuf {
+    let case = match update {
+        1 if !explicit => "kondo",
+        2 => "spin",
+        _ => panic!("invalid local-spin test case"),
+    };
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/guide_809/local/{case}/corrected"
+    ));
+    let path = edited_from(
+        &base.join("namelist.def"),
+        tag,
+        &[
+            ("modpara.def", "NVMCCalMode     1", "NVMCCalMode 0"),
+            ("modpara.def", "NLanczosMode 2", "NLanczosMode 0"),
+            (
+                "modpara.def",
+                "NSplitSize     1",
+                &format!("NSplitSize {ranks}"),
+            ),
+            (
+                "modpara.def",
+                "NSROptItrStep  1",
+                &format!("NSROptItrStep {STEPS}"),
+            ),
+            (
+                "modpara.def",
+                "NSROptItrSmp   1",
+                &format!("NSROptItrSmp {WINDOW}"),
+            ),
+            (
+                "modpara.def",
+                "NVMCSample      256",
+                &format!("NVMCSample {WALKERS}"),
+            ),
+        ],
+    );
+    // Use the C fixture orbitals so every two-up/two-down minor is
+    // nonsingular. Skip six diagnostic fields and the fixed Gutzwiller triple.
+    let raw = fs::read_to_string(base.join("zqp_opt.dat")).unwrap();
+    let fields: Vec<_> = raw.split_whitespace().collect();
+    assert_eq!(fields.len(), 9 + 16 * 3);
+    let mut orbital = String::from("===\nNOrbitalIdx 16\n===\n===\n===\n");
+    for (idx, row) in fields[9..].as_chunks::<3>().0.iter().enumerate() {
+        orbital.push_str(&format!("{idx} {} {}\n", row[0], row[1]));
+    }
+    fs::write(path.with_file_name("inorbital.def"), orbital).unwrap();
+    let mut names = fs::read_to_string(&path).unwrap();
+    names.push_str("\nInOrbital inorbital.def\n");
+    if explicit {
+        names.push_str("InUpdateWeight weights.def\n");
+        fs::write(
+            path.with_file_name("weights.def"),
+            "===\nNUpdateWeight 1\n===\n===\n===\nExchange 7\n",
+        )
+        .unwrap();
+    }
+    fs::write(&path, names).unwrap();
+    path
+}
+
+#[test]
+fn two_gpu_opt_local_spin_initial_planes_are_nonsingular() {
+    for (update, explicit) in [(1, false), (2, false), (2, true)] {
+        let path = local_input("split-local-planes", update, 1, explicit);
+        let model = Model::prepare(&path, &config()).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let all = i32::from(update == 2);
+        assert_eq!(model.localspins, [1, 1, all, all]);
+        assert_eq!(model.weighted_moves, i32::from(explicit));
+        assert_eq!((model.ne, model.nq), (2, 4));
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        // All 36 pairs of spin sectors, a superset of the valid local
+        // fillings. The C fixture has no node or singular translation here.
+        let pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        for (a, b) in pairs {
+            for (c, d) in pairs {
+                let idx = [a, b, c, d];
+                assert!(cpu.factor(&idx).abs() > 1e-6, "{idx:?}");
+                assert!(cpu.kappa(&idx).is_finite(), "{idx:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn two_gpu_opt_rejects_rbm_exchange_and_normal_spin_flips_before_device_selection() {
+    let rbm = rbm_input("split-invalid-rbm", 2, 2, true);
+    let flip = local_input("split-invalid-flip", 2, 2, true);
+    fs::write(
+        flip.with_file_name("weights.def"),
+        "===\nNUpdateWeight 2\n===\n===\n===\nExchange 7\nLocalSpinFlip 1\n",
+    )
+    .unwrap();
+    for (path, expected) in [
+        (rbm, "real-valued RBM does not support NExUpdatePath=2"),
+        (
+            flip,
+            "LocalSpinFlip with NExUpdatePath=2 requires 2Sz=-1 and OrbitalGeneral",
+        ),
+    ] {
+        let cfg = OptConfig {
+            device: usize::MAX,
+            ..config()
+        };
+        let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn two_gpu_opt_rejects_cg_and_invalid_sample_counts_before_device_selection() {
     let path = input("split-opt-preflight", 0, 2);
@@ -237,9 +348,14 @@ fn cpu_step(
     }
     let n = model.np + 1;
     let width = n + 1;
-    let samples = labels.len() / 2;
+    let electrons = 2 * model.ne;
+    let samples = labels.len() / electrons;
+    let local = model.localspins.contains(&1);
+    if local {
+        assert_local_spins(model, labels);
+    }
     let mut columns = Vec::with_capacity(width * samples);
-    for (sample, walker) in labels.as_chunks::<2>().0.iter().enumerate() {
+    for (sample, walker) in labels.chunks_exact(electrons).enumerate() {
         let h = model.nneuron;
         let cached = &theta[sample * h..(sample + 1) * h];
         let e = cpu.evaluate_with(walker, (h > 0).then_some(cached));
@@ -257,6 +373,10 @@ fn cpu_step(
         }
         if let Some((_, derivatives)) = &device {
             let row = &derivatives[sample * model.np..(sample + 1) * model.np];
+            if local {
+                // Four freshly factored planes and a signed overlap division.
+                close("local-spin derivatives", row, &e.derivatives, 1e-12, 1e-12);
+            }
             if model.nrbm > 0 {
                 let rbm = model.nproj..model.nproj + model.nrbm;
                 // Four physical terms and at most one tanh per coefficient.
@@ -430,7 +550,16 @@ fn check_dh_gauge(model: &Model, parameters: &[f64]) {
 
 fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     let model = Model::prepare(path, cfg).unwrap();
-    assert_eq!((model.ne, model.nq), (1, 3 * model.nopt.max(1)));
+    let local = model.localspins.contains(&1);
+    let electrons = 2 * model.ne;
+    assert_eq!(
+        (model.ne, model.nq),
+        if local {
+            (2, 4)
+        } else {
+            (1, 3 * model.nopt.max(1))
+        }
+    );
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut state = State::prepare(&mut engine, model, cfg).unwrap();
     state.resident.delayed_updates = false;
@@ -447,7 +576,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                 if step == 0 {
                     state.resident.enqueue_random(exec, state.warmup)?;
                 }
-                let mut labels = Vec::with_capacity(2 * samples);
+                let mut labels = Vec::with_capacity(electrons * samples);
                 let mut theta = Vec::with_capacity(samples * state.model.nneuron);
                 for start in (0..samples).step_by(WALKERS) {
                     state.resident.enqueue_random(exec, state.interval)?;
@@ -460,14 +589,11 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                     labels.extend(download::<i32>(
                         exec,
                         &state.resident.sampler.ele,
-                        WALKERS * 2,
+                        WALKERS * electrons,
                     )?);
                 }
-                let device = if state.model.nopt
-                    + state.model.n2
-                    + state.model.n4
-                    + state.model.nrbm
-                    > 0
+                let device = if local
+                    || state.model.nopt + state.model.n2 + state.model.n4 + state.model.nrbm > 0
                 {
                     Some((
                         download::<f64>(exec, &scratch.resident.sampler.weights, state.model.nq)?,
@@ -603,8 +729,18 @@ fn two_gpu_rbm_and_restart_repeat_twenty_steps() {
     check_runs(1, 3, Projection::PhysicalOnly);
 }
 
+#[test]
+#[ignore = "requires two matching CUDA devices for local-spin direct SR and restart parity"]
+fn two_gpu_local_spins_and_restart_repeat_twenty_steps() {
+    check_runs(1, 3, Projection::Local);
+    check_runs(2, 3, Projection::Local);
+    check_runs(2, 3, Projection::ExchangeOnly);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Projection {
+    Local,
+    ExchangeOnly,
     Rbm,
     PhysicalOnly,
     Base,
@@ -627,7 +763,14 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     );
     let fixture = |ranks| {
         let tag = format!("opt-{ranks}-{update}-{windows}-{projection:?}");
-        if matches!(projection, Projection::Rbm | Projection::PhysicalOnly) {
+        if matches!(projection, Projection::Local | Projection::ExchangeOnly) {
+            local_input(
+                &tag,
+                update,
+                ranks,
+                matches!(projection, Projection::ExchangeOnly),
+            )
+        } else if matches!(projection, Projection::Rbm | Projection::PhysicalOnly) {
             rbm_input(&tag, update, ranks, matches!(projection, Projection::Rbm))
         } else if dh2 || dh4 {
             dh_input(&tag, update, ranks, dh2, dh4)

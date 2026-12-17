@@ -3,7 +3,8 @@ use super::*;
 use crate::interval::IntervalResults;
 use crate::opt::{
     complex_tests::download,
-    dh_tests::{arrays, replay, tape, Cpu},
+    dh_tests::{arrays, replay, replay_with, tape, Cpu},
+    localspin_tests::assert_local_spins,
     physcal::lanczos_tests::corrected::four_electron_input,
     rbm_tests,
     scope_tests::with_spinjastrow,
@@ -62,13 +63,14 @@ fn single(
     let measure =
         Measurement::prepare_output(engine, operators, &state, Output::IndexedBin).unwrap();
     let rbm = state.model.nrbm > 0;
-    let mut reference = (rbm || state.model.n2 + state.model.n4 > 0)
+    let local = state.model.localspins.contains(&1);
+    let mut reference = (rbm || local || state.model.n2 + state.model.n4 > 0)
         .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
         let mut expected = vec![0.; measure.operators.rows() + 1];
-        let initial = if !rbm && reference.is_some() && supplied.is_some() {
+        let initial = if !rbm && !local && reference.is_some() && supplied.is_some() {
             Some(state.resident.snapshot(engine).unwrap().ele)
         } else {
             None
@@ -84,7 +86,7 @@ fn single(
             for hops in [warmup, INTERVAL].into_iter().filter(|&n| n != 0) {
                 let live = &mut state.resident;
                 live.sampler.total_hops = hops;
-                let start = rbm.then(|| live.snapshot(engine).unwrap().ele);
+                let start = (rbm || local).then(|| live.snapshot(engine).unwrap().ele);
                 if let Some(words) = supplied {
                     let (head, tail) = words.split_at(5 * WALKERS * hops);
                     live.advance_with_tape(engine, head).unwrap();
@@ -94,10 +96,20 @@ fn single(
                 }
                 if let (Some(start), Some(cpu)) = (start, &mut reference) {
                     // Both the generated and supplied packets fit in a single fill.
-                    let words = with_raw_exec(engine, "split.rbm.tape", |exec| {
+                    let words = with_raw_exec(engine, "split.window.tape", |exec| {
                         download::<u32>(exec, &live.sampler.tape, 5 * WALKERS * hops)
                     })
                     .unwrap();
+                    if local {
+                        assert_local_spins(&state.model, &start);
+                        let (labels, accepted, margin) =
+                            replay_local(cpu, &state.model, &start, &words, hops);
+                        assert_eq!(live.snapshot(engine).unwrap().ele, labels);
+                        assert_eq!(live.accepted(engine).unwrap(), accepted);
+                        assert!(margin > 1e-8, "local-spin decision margin {margin}");
+                        assert_local_spins(&state.model, &labels);
+                        continue;
+                    }
                     let expected =
                         rbm_tests::replay(cpu, &state.model, &start, &words, WALKERS, hops);
                     assert_eq!(live.snapshot(engine).unwrap().ele, expected.cfg);
@@ -198,8 +210,8 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
     if opttrans {
         check_opttrans(&model);
     }
-    let mut cpu =
-        (opttrans || model.n2 + model.n4 > 0).then(|| Cpu::new(&model, &model.parameters));
+    let mut cpu = (opttrans || model.localspins.contains(&1) || model.n2 + model.n4 > 0)
+        .then(|| Cpu::new(&model, &model.parameters));
     assert_eq!(model.nj != model.ncharge, spin);
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
     let weights = model.weights.clone();
@@ -240,6 +252,9 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
         );
         let mut pf = vec![0.; WALKERS * weights.len()];
         for (rank, actual) in [&*root, &peer].into_iter().enumerate() {
+            if worker.live.model.localspins.contains(&1) {
+                assert_local_spins(&worker.live.model, &actual.snapshot.ele);
+            }
             assert_eq!(actual.snapshot.ele, base.snapshot.ele);
             assert_eq!(actual.snapshot.aw, base.snapshot.aw);
             assert_eq!(actual.accepts, base.accepts);
@@ -760,6 +775,120 @@ fn two_gpu_rbm_three_windows_both_tapes_and_indexed_bins() {
             compare(&path, false, supplied, false);
         }
         check_indexed(&path, &RBM, false);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+fn replay_local(
+    cpu: &mut Cpu,
+    model: &Model,
+    start: &[i32],
+    words: &[u32],
+    hops: usize,
+) -> (Vec<i32>, Vec<i32>, f64) {
+    replay_with(cpu, model, start, words, WALKERS, hops, |cpu, row| {
+        let sites: Vec<_> = row.iter().map(|&r| i64::from(r)).collect();
+        cpu.factor(&sites)
+    })
+}
+
+// Sites 0 and 1 are local in both systems. The mixed case allows hopping
+// between 2 and 3. Exchange couples local and itinerant sites in that case.
+fn local_input(all: bool, explicit: bool, tag: &str) -> PathBuf {
+    let path = input(&format!("split-local-{tag}-{all}-{explicit}"), false);
+    let controls = path.with_file_name("modpara.def");
+    let text = fs::read_to_string(&controls)
+        .unwrap()
+        .replace("Ncond 4", if all { "Ncond 0" } else { "Ncond 2" })
+        .replace(
+            "NExUpdatePath 0",
+            if all {
+                "NExUpdatePath 2"
+            } else {
+                "NExUpdatePath 1"
+            },
+        );
+    fs::write(controls, text).unwrap();
+    let header = "===\n===\n===\n";
+    let nlocal = if all { 4 } else { 2 };
+    let flag = usize::from(all);
+    fs::write(
+        path.with_file_name("locspn.def"),
+        format!("===\nNlocalSpin {nlocal}\n{header}0 1\n1 1\n2 {flag}\n3 {flag}\n"),
+    )
+    .unwrap();
+    let mut names = fs::read_to_string(&path)
+        .unwrap()
+        .replace("Trans  trans.def", "Exchange exchange.def");
+    fs::write(
+        path.with_file_name("exchange.def"),
+        format!("===\nNExchange 2\n{header}0 2 0.3125\n1 3 -0.1875\n"),
+    )
+    .unwrap();
+    if !all {
+        names.push_str("\nTrans trans.def\n");
+        fs::write(
+            path.with_file_name("trans.def"),
+            format!(
+                "===\nNTransfer 4\n{header}2 0 3 0 1 0\n3 0 2 0 1 0\n2 1 3 1 1 0\n3 1 2 1 1 0\n"
+            ),
+        )
+        .unwrap();
+    }
+    if explicit {
+        names.push_str("\nInUpdateWeight weights.def\n");
+        fs::write(
+            path.with_file_name("weights.def"),
+            format!("===\nNUpdateWeight 1\n{header}Exchange 3\n"),
+        )
+        .unwrap();
+    }
+    fs::write(&path, names).unwrap();
+    path
+}
+
+const LOCAL_CASES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+
+#[test]
+fn two_gpu_local_spin_cpu_moves() {
+    for (all, explicit) in LOCAL_CASES {
+        let path = local_input(all, explicit, "cpu");
+        let restart = path.with_file_name("zqp_opt.dat");
+        let model = Model::prepare_physcal(&path, &OptConfig::default(), Some(&restart)).unwrap();
+        assert_eq!(model.localspins, [1, 1, i32::from(all), i32::from(all)]);
+        assert_eq!(model.weighted_moves, i32::from(explicit));
+        assert_eq!(model.data.exchange_terms.len(), 2);
+        let mut cpu = Cpu::new(&model, &model.parameters);
+        // First pick site 0 with the maximum move word. On path 1 a hop
+        // from that localized site is forbidden even at u=0. Path 2 exchanges
+        // with site 1. Then explicitly exchange the same pair on both paths.
+        let start = [0, 2, 1, 3].repeat(WALKERS);
+        let mut words = [0, 0, 0, u32::MAX, 0].repeat(WALKERS);
+        words.extend([0; 5 * WALKERS]);
+        let (labels, accepted, _) = replay_local(&mut cpu, &model, &start, &words, 2);
+        assert_eq!(accepted, [if all { 2 } else { 1 }; WALKERS]);
+        assert_eq!(
+            labels,
+            if all {
+                start
+            } else {
+                [1, 2, 0, 3].repeat(WALKERS)
+            }
+        );
+        assert_local_spins(&model, &labels);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires two CUDA devices with matching compute capability"]
+fn two_gpu_local_spin_three_windows_both_tapes_and_indexed_bins() {
+    for (all, explicit) in LOCAL_CASES {
+        let path = local_input(all, explicit, "indexed");
+        for supplied in [false, true] {
+            compare(&path, false, supplied, false);
+        }
+        check_indexed(&path, &[], false);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

@@ -12,9 +12,11 @@ Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
 Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
 NSplitSize=2 uses --device and the next visible device for real normal direct Opt
-with path 0 or 1, at least two walkers and two planes. Each interval adds one
+with path 0, 1 or 2, at least two walkers and two planes. Each interval adds one
 sample per walker to the shared SR step.
-Real DH2, DH4 and RBM factors are supported. OptTrans weights are optimized in this mode and included in restart records.
+Local spins require path 1 or 2, pure spins require 2 (exchange only).
+Real RBM requires path 0 or 1. DH2 and DH4 are supported.
+OptTrans weights are optimized in this mode and included in restart records.
 After one warmup, each SR step measures all walkers after each of N intervals.
 Warmup and interval overrides count proposals per walker.
 Defaults: NVMCSample walkers, NSROptItrStep steps, RndSeed;

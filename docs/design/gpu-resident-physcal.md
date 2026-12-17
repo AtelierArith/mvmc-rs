@@ -314,8 +314,12 @@ Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
-planes and at least two walkers dividing `NVMCSample`. Use path 0 or 1 with
-no local spins, weighted moves, Twist, reweighting or sampler repair.
+planes and at least two walkers dividing `NVMCSample`. Use path 0, 1 or 2 with
+no Twist, reweighting or sampler repair. With local spins, use path 1 or 2. If
+`NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
+from hopping. Exchanges on paths 1 and 2 preserve local single occupancy.
+Path 2 supports the default exchange rule or exchange-only `InUpdateWeight`
+(#1256). C 1.5.0 excludes real RBM on path 2.
 Real DH2 and DH4 factors (#1252) and real RBM factors (#1253) can be
 combined with signed OptTrans (#1250). Each measurement uses the cached RBM
 fields of the corresponding live walkers. The normalized restart weights stay

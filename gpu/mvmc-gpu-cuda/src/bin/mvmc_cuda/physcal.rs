@@ -12,9 +12,11 @@ const HELP: &str =
 For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed output
 (out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
 Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
-NSplitSize=2 uses two visible GPUs for ordinary real normal --c-bins with path 0 or 1,
+NSplitSize=2 uses two visible GPUs for ordinary real normal --c-bins with path 0, 1 or 2,
 at least two projection planes and at least two walkers dividing NVMCSample.
-Real DH2, DH4 and RBM factors are supported. OptTrans weights are fixed at their input values for these indexed bins.
+Local spins require path 1 or 2, pure spins require 2 (exchange only).
+Real RBM requires path 0 or 1. DH2 and DH4 are supported.
+OptTrans weights are fixed at their input values for these indexed bins.
 --walkers defaults to NVMCSample and must divide it. Without --c-bins each
 resident window measures one configuration per walker.
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
