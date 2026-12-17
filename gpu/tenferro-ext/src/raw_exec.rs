@@ -26,6 +26,8 @@ use tenferro_tensor::{
     DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorWrite, TypedTensor,
 };
 
+mod exchange;
+pub use exchange::{DeviceExchange, ExchangeLink, ExchangeMetrics};
 mod rng;
 pub use rng::DeviceRng;
 mod f64_linalg;

@@ -50,9 +50,13 @@ pub fn run_gpu_phys_cal_bins(
         seed: config.seed,
         initial_def: config.initial_def,
     };
-    let model = Model::prepare_input(input, &sampling, true, config.opt_para.as_deref())?;
+    let model =
+        Model::prepare_for_execution(input, &sampling, true, config.opt_para.as_deref(), true)?;
     let ops = Operators::prepare(&model)?;
     State::sampling_lengths(&model, &sampling)?;
+    if model.data.modpara.nsplit_size == 2 {
+        return split::run(model, sampling, bins as usize, output, binary);
+    }
     if bins == 0 {
         return Ok(0);
     }
@@ -113,7 +117,7 @@ impl Measurement {
         Ok((output, drift))
     }
 
-    fn write_bin(
+    pub(super) fn write_bin(
         &self,
         values: &[f64],
         state: &State,

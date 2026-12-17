@@ -6,6 +6,7 @@
 use super::*;
 mod bins;
 mod reports;
+mod split;
 pub use bins::run_gpu_phys_cal_bins;
 mod corrected;
 mod drift;

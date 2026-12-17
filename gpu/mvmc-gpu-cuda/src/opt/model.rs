@@ -7,6 +7,7 @@ use std::path::Path;
 
 use super::OptConfig;
 
+#[derive(Clone)]
 pub(super) struct Model {
     pub data: ExpertModeData,
     pub repair: mvmc_core::sampling::repair::RepairSettings,
@@ -241,6 +242,16 @@ impl Model {
         physcal: bool,
         opt_para: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::prepare_for_execution(input, config, physcal, opt_para, false)
+    }
+
+    pub(super) fn prepare_for_execution(
+        input: ExpertInput,
+        config: &OptConfig,
+        physcal: bool,
+        opt_para: Option<&Path>,
+        indexed: bool,
+    ) -> Result<Self, String> {
         let (mut data, path) = input.into_parts();
         if physcal {
             // Ordinary windows can reuse an optimization model. Lanczos
@@ -278,12 +289,12 @@ impl Model {
         // NExUpdatePath=3 (KondoGC local spin flips) needs general orbitals.
         let paths = if fsz { 0..=3 } else { 0..=2 };
         if !(paths.contains(&m.nex_update_path) || (4..=6).contains(&m.nex_update_path))
-            || m.nsplit_size != 1
+            || !(m.nsplit_size == 1 || (indexed && physcal && m.nsplit_size == 2))
             || (!fsz && m.two_sz != 0)
         {
             return Err(
-                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-5, 6 with normal orbitals), serial \
-                 execution, and general orbitals for 2Sz != 0"
+                "resident GPU requires NExUpdatePath<=2 (3 with general orbitals, 4-5, 6 with normal orbitals), NSplitSize=1 \
+                 (2 for supported --c-bins), and general orbitals for 2Sz != 0"
                     .into(),
             );
         }

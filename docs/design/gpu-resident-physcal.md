@@ -308,9 +308,53 @@ Transfer counters cover explicit raw-execution operations; they do not count
 every operation inside native CUDA libraries. The benchmark report records the
 full warmed API boundary, which includes Rust's internal state teardown.
 
+## Two-device indexed bins (#1242)
+
+Set `NSplitSize=2` in modpara and run
+`CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
+Use two distinct devices of the same compute capability. This path requires
+ordinary real normal orbitals, fixed particle number, at least two projection
+planes and one window per bin with at least two walkers. Use path 0 or 1 with
+no local spins, weighted moves, OptTrans, DH, RBM, Twist, reweighting or
+sampler repair. Other resident fixed-particle modes still use one device.
+
+Each device initializes the full chain with the same XORWOW seed and fills
+the same proposal tape. On each hop each device computes its own contiguous
+plane range. Both devices sum the exchanged candidates in original plane
+order before applying the same decision. A zero partial sum is allowed.
+Periodic and singularity recovery rebuilds refresh both full replicas.
+For measurement each device refactors every plane for its own range of
+saved configurations. The writer combines means weighted by range length.
+
+Set `MVMC_GPU_SPLIT_METRICS=1` to print raw transfer and synchronization
+counts per device and bin. The exchange uses tenferro 0.14 device buffers
+and streams. Its cross-device copy API would acquire both active runtime
+locks and allocate a new tensor. The extension instead stages contiguous
+ranges through portable pinned memory. For W walkers and Q planes, each
+hop across both ranks downloads 8WQ bytes and uploads 8WQ bytes. Each rank
+uses two event waits and two host submission handshakes per hop. The host
+never evaluates acceptance. Each active link drains once at bin end before
+releasing staging memory. Full replicas and a separate measurement state
+increase memory use. Throughput depends on link latency and compute cost.
+
+On two RTX 3060 cards with the corrected four-electron input from #809
+(`NLanczosMode=0`, 17 walkers, four planes, two bins, `--c-bins -b`), the
+following explicit raw calls include both sampling and measurement per GPU.
+
+| Bin | Hops | Upload calls / bytes | Download calls / bytes | Event waits | Stream synchronizations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| With warmup | 132 | 132 / 35,904 | 134 / 36,164 | 264 | 4 |
+| Following | 4 | 4 / 1,088 | 6 / 1,348 | 8 | 4 |
+
+The extra two downloads return status and packed measurements (260 bytes).
+Initial device setup is outside these counts.
+
+Run the supplied-tape, bin and partition checks together with
+`--features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_)' --test-threads 1`.
+
 ## Two-device partition validation (#1236)
 
-The ordinary resident runner still requires `NSplitSize=1`. This optional
+This optional
 hardware test checks the two work distributions used by C 1.5.0 on two
 physical CUDA devices. It opens a tenferro engine per device and requires
 distinct UUIDs and PCI addresses. The command fails on a single GPU.
