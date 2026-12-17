@@ -497,6 +497,10 @@ impl Measurement {
                 0
             })
             .ok_or("GPU Lanczos output capacity exceeded")?;
+        let twist_tables = (twist_count > 0)
+            .then(|| crate::twist::tables(&state.model.data, state.model.ns))
+            .transpose()
+            .map_err(|e| gpu_error(e).to_string())?;
         with_raw_exec(backend, "mvmc.physcal.prepare", |exec| {
             let ops = upload(exec, &operators.ops)?;
             let values = exec.alloc_f64(entries * lanes)?;
@@ -514,13 +518,11 @@ impl Measurement {
                 .checked_add(tail)
                 .ok_or_else(|| gpu_error("GPU drift output capacity exceeded"))?;
             let means = exec.alloc_f64(capacity)?;
-            let twist = if twist_count > 0 {
-                let data = &state.model.data;
-                let (indices, phases) =
-                    crate::twist::tables(data, state.model.ns).map_err(gpu_error)?;
+            let twist = if let Some((indices, phases)) = &twist_tables {
                 Some(TwistBuffers {
-                    indices: upload(exec, &indices)?,
-                    phases: upload_f64(exec, &phases)?,
+                    indices: upload(exec, indices)?,
+                    // SAFETY: twist_tables lives across the synchronizing scope.
+                    phases: unsafe { exec.upload_f64(phases)? },
                     count: twist_count,
                 })
             } else {

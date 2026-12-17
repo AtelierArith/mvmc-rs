@@ -735,7 +735,8 @@ impl CanonicalLanczos {
         let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, &source, KERNELS)?;
-                let model = exec.alloc_f64(self.packed.len())?;
+                // SAFETY: the packed model outlives this synchronizing scope.
+                let model = unsafe { exec.upload_f64(&self.packed)? };
                 let powers = exec.alloc_f64(power_len)?;
                 let series = exec.alloc_f64(series_len)?;
                 // Occupation words, SplitMix state and draw count.
@@ -761,7 +762,6 @@ impl CanonicalLanczos {
                 // sampled chain has a disjoint series, result and optional
                 // checkpoint. Streamed powers use a separate stride per chain.
                 unsafe {
-                    exec.upload(exec.ptr(&model)?, &self.packed)?;
                     let trace_ptr = trace
                         .as_ref()
                         .map(|b| exec.ptr(b))

@@ -1262,3 +1262,89 @@ fn resident_opt_ignores_classical_lanczos() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires CUDA for tenferro full FP64 uploads"]
+fn full_f64_upload_round_trips_across_raw_scopes() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [0, 1, 513, 4099, 513, 0] {
+        let input: Vec<_> = (0..n).map(|i| (f64::from(i) - 11.) / 64.).collect();
+        let before = raw_exec_counters();
+        let data = with_raw_exec(&mut engine, "test.upload_f64.write", |exec| {
+            // SAFETY: input remains borrowed until the scope synchronizes.
+            unsafe { exec.upload_f64(&input) }
+        })
+        .unwrap();
+        let traffic = raw_exec_counters() - before;
+        assert_eq!(data.byte_len(), std::mem::size_of_val(input.as_slice()));
+        assert_eq!(traffic.upload_calls, u64::from(n != 0));
+        assert_eq!(traffic.upload_bytes, data.byte_len() as u64);
+        assert_eq!(traffic.download_calls, 0);
+        assert_eq!(traffic.synchronizations, 1);
+
+        let mut output = vec![f64::NAN; input.len()];
+        with_raw_exec(&mut engine, "test.upload_f64.read", |exec| {
+            let ptr = exec.ptr(&data)?;
+            assert_ne!(ptr, 0, "empty arguments still require a sentinel");
+            // SAFETY: the host and device slices have the same byte length.
+            unsafe { exec.download(&mut output, ptr) }
+        })
+        .unwrap();
+        // No arithmetic occurs during either copy.
+        close("FP64 round trip", &output, &input, 0., 0.);
+    }
+
+    // Partial uploads must still use initialized storage, even on pool reuse.
+    let mut partial = [f64::NAN; 3];
+    with_raw_exec(&mut engine, "test.upload_f64.partial", |exec| {
+        let data = upload_into(exec, exec.alloc_f64(3)?, &[3.5_f64])?;
+        // SAFETY: the allocation covers all three host elements.
+        unsafe { exec.download(&mut partial, exec.ptr(&data)?) }
+    })
+    .unwrap();
+    close("partial FP64 upload", &partial, &[3.5, 0., 0.], 0., 0.);
+}
+
+#[test]
+#[ignore = "requires CUDA for paired FP64 setup measurements"]
+fn full_f64_upload_setup_timing() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [256, 131_072] {
+        let input = vec![1.25; n];
+        let mut batches = [Vec::new(), Vec::new()];
+        // Alternate order after warming both paths. Each scope includes one
+        // terminal wait for all 16 allocations and copies in that batch.
+        for round in 0..12 {
+            for mode in [round % 2, 1 - round % 2] {
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                with_raw_exec(&mut engine, "test.upload_f64.setup", |exec| {
+                    for _ in 0..16 {
+                        let data = if mode == 0 {
+                            upload_into(exec, exec.alloc_f64(n)?, &input)?
+                        } else {
+                            // SAFETY: input outlives every timed scope.
+                            unsafe { exec.upload_f64(&input)? }
+                        };
+                        std::hint::black_box(data);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let elapsed = start.elapsed();
+                let traffic = raw_exec_counters() - before;
+                assert_eq!(traffic.upload_calls, 16);
+                assert_eq!(traffic.upload_bytes, (16 * n * 8) as u64);
+                assert_eq!(traffic.synchronizations, 1);
+                if round > 0 {
+                    batches[mode].push(elapsed);
+                }
+            }
+        }
+        let [old, new] = batches.each_mut().map(|times| {
+            times.sort_unstable();
+            times[times.len() / 2]
+        });
+        eprintln!("16 FP64 uploads × {n} elements, median zero-filled={old:?}, full={new:?}");
+    }
+}

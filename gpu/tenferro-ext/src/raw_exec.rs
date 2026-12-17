@@ -297,6 +297,35 @@ impl<'r, 's> RawExec<'r, 's> {
         })
     }
 
+    /// Create a dense FP64 buffer from a complete host slice. Only publish the
+    /// tensor after the stream has accepted a write covering every element.
+    ///
+    /// # Safety
+    /// Keep the source alive and unchanged until the upload completes.
+    pub unsafe fn upload_f64(&self, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
+        if values.is_empty() {
+            // The logical length is zero, but kernels still get a non-null
+            // initialized sentinel. No host transfer is needed.
+            return self.alloc_f64(0);
+        }
+        let output = self
+            .raw
+            .borrow()
+            .alloc_output_uninit::<f64>(&[values.len()])?;
+        // SAFETY: source lifetime is guaranteed by the caller. The allocation
+        // has exactly values.len() FP64 elements. The copy and all subsequent
+        // uses are ordered on this session's stream. On submission failure
+        // the uninitialized output is dropped without exposing its storage.
+        let storage = unsafe {
+            self.upload(output.raw_ptr() as DevPtr, values)?;
+            output.assume_init()?
+        };
+        Ok(DeviceBuffer {
+            storage: BufferStorage::F64(storage),
+            bytes: std::mem::size_of_val(values),
+        })
+    }
+
     pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self
             .raw
