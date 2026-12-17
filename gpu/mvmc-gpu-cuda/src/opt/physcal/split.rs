@@ -11,6 +11,8 @@ use tenferro_ext::raw_exec::DeviceExchange;
 
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod dh;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod local;
 mod measure;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod tape_tests;

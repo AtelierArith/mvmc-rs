@@ -28,7 +28,7 @@ The ordinary API and the restart API share the driver.
 This mode supports fixed-particle real normal orbitals, direct SR
 (`NSRCG=0`), at least two walkers and two projection
 planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
-apply, including paths 0 and 1. Each sampler keeps a full replica and uses
+apply, including paths 0, 1 and 2. Each sampler keeps a full replica and uses
 immediate updates. The extra observation state increases device memory use.
 
 After synchronized proposals, each device refactors all planes for its own
@@ -134,6 +134,35 @@ root uploaded 54,304 bytes and downloaded 13,496 bytes. The peer transferred
 the reverse. Sampling accounted for 12,672 bytes in each direction per GPU.
 The second PhysCal bin used 48 uploads (50,688 bytes), 50 downloads
 (50,860 bytes) and four stream synchronizations per device.
+
+#### Local spins and exchange sampling (#1256)
+
+For mixed local and itinerant electrons use path 1 (hop or exchange) or
+path 2 (exchange). When all electrons are localized, C 1.5.0 requires
+path 2. The existing input checks also restrict explicit `InUpdateWeight`
+to exchange alone for normal orbitals. Real RBM excludes path 2.
+
+Both ranks pass the existing local-spin mask to the same proposal kernel.
+A hop from a localized electron is rejected. The destination rank counts
+only vacant itinerant sites of that spin. A valid exchange interchanges
+opposite spins without changing the charge on either site. The mask stays
+on each GPU throughout sampling.
+
+Repeat the DH example's commands and modpara changes with the original
+namelist in `tests/fixtures/localspin/heisenberg_chain_L64` under the CUDA
+crate and set `NVMCWarmUp 0` for PhysCal. On two RTX 3060 cards the last
+Opt step used 16 uploads, 16 downloads and five stream synchronizations
+per device. The root uploaded 52,672 bytes and downloaded 13,464 bytes.
+The peer transferred the reverse. Sampling used 12,672 bytes each way per
+GPU. The largest absolute energy difference across the 20 steps compared
+with `NSplitSize 1` was 1.42 × 10⁻¹³. The second PhysCal bin used 192
+uploads (202,752 bytes), 194 downloads (202,940 bytes) and four stream
+synchronizations per GPU.
+
+With the same commands and the original `kondo_chain_L64` inputs, the
+largest absolute energy difference was 1.97 × 10⁻¹². The final step also
+used 16 uploads, 16 downloads and five stream synchronizations per device.
+The second PhysCal bin used 384 uploads and 386 downloads per device.
 
 #### Multiple windows on two devices (#1246)
 
