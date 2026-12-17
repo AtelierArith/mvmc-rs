@@ -11,6 +11,8 @@ use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer, DeviceRng, Raw
 use tenferro_gpu::cuda::CudaEngine;
 use tenferro_tensor::Result;
 
+#[cfg(test)]
+mod cofactor_tests;
 mod memory;
 
 const SOURCE: &str = concat!(
@@ -51,7 +53,7 @@ pub enum GcSampling {
 
 pub(super) struct Plan {
     seed: u32,
-    walkers: usize,
+    pub(super) walkers: usize,
     sites: usize,
     initial: usize,
     steps: usize,
@@ -700,6 +702,7 @@ impl Plan {
                     Arg::I(0),
                     Arg::I(0),
                     Arg::I(0),
+                    Arg::P(0),
                 ]
             };
             // SAFETY: one block per walker, pair products stay within the
@@ -741,6 +744,7 @@ impl Plan {
                         sr_args[4],
                         sr_args[5],
                         sr_args[6],
+                        sr_args[7],
                         if weighted {
                             ptr(m.values())?
                         } else {

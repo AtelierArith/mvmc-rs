@@ -110,6 +110,7 @@ impl Plan {
             + 4;
         if p.vmc_calc_mode == 0 {
             let dim = Dense::dimension(data)? as u128;
+            walker += Dense::cofactor_bytes(width as usize) as u128;
             // Derivative map, scale, derivative and energy rows, Gram, HO, means.
             fixed += 12 * planes * width * width
                 + 8 * (2 * samples as u128 * (dim + 1) + dim * dim + 2 * dim + 1);

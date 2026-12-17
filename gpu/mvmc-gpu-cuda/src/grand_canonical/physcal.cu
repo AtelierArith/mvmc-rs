@@ -34,7 +34,7 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     rcx* scratch, int orbitals, int nterms, int nproj, int spin_offset,
     const rcx* weights, int planes, int empty_zero, int spin, int triplet, const int* ops, const rcx* coefficients,
     int nh, int nop, int nlocal, double* sums, int* error,
-    const int* index, const double* scale, double* D, double* E, int dim, int samples, int first,
+    const int* index, const double* scale, double* D, double* E, int dim, int samples, int first, rcx* cofactors,
     const double* endpoints, const int* decisions, double* sample_weights) {
   const size_t w = blockIdx.x;
   const bool lead = threadIdx.x == 0;
@@ -89,7 +89,8 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     out[6] += weight * n * n;
   }
   if (D) gc_derivatives(sorted, occ, n, slater, terms, nterms, nproj, spin_offset,
-      orbitals, A, ip, weights, planes, index, scale, D, dim, samples, first + w, error);
+      orbitals, A, ip, weights, planes, index, scale, D, dim, samples, first + w, error,
+      cofactors ? cofactors + w * orbitals * (orbitals + 1) : nullptr);
   __shared__ int sign, changed, count;
   rcx energy = rc(0., 0.);
   for (int k = 0; k < nop; ++k) {

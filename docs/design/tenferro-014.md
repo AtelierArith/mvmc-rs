@@ -42,6 +42,13 @@ restores the input before C-order recovery for the pivot status.
 
 ## Resident CUDA
 
+[Grand-canonical SR cofactors](gpu-grand-canonical.md#paired-cofactor-benchmark-1208)
+reuse the paired panel factorization from resident Pfaffian/inverse
+rebuilds. Each CUDA block owns a different particle count inside the
+measurement kernel. Colmat's CPU `pfaffian_inverse` and the tenferro 0.14
+host tensor API cannot perform this operation inside the block. Keep
+the existing tenferro module, allocation, device tensors and SR contractions.
+
 [Wide RBM families](gpu-resident-opt.md#rbm-correlation-factors-667-1037)
 use tenferro for direct SR. The ordered derivative sum for shared
 coefficients stays in the device kernel because the upstream CUDA
