@@ -225,8 +225,8 @@ pub fn output_data(
     )?;
 
     if binary {
-        // C initfile.c:63-71 writes the header at InitFile; outputData appends
-        // one Para block per step (vmcmain.c:660). Step 0 creates the file.
+        // C 1.5.0 InitFile writes the header and outputData appends
+        // one Para block per step (vmcmain.c:1668). Step 0 creates the file.
         let index = data.modpara.n_data_idx_start;
         let path = output_path(&format!("{head}_varbin_{index:03}.dat"), output_dir)?;
         let mut file = open_step_file(&path, mode_first)?;
@@ -267,7 +267,7 @@ pub fn output_data(
 /// Every C `Para[0..NPara]` slot in declared order.
 use crate::sync::pack_variational_parameters as all_parameters;
 
-/// C `-b` header (`initfile.c:68-69`, `:88-89`): native-endian `int NPara`
+/// C 1.5.0 `-b` header (`initfile.c:79-80`, `:115-116`): native-endian `int NPara`
 /// then `int NSROptItrStep` (PhysCal writes 1).
 pub fn write_varbin_header(out: &mut impl Write, n_para: usize, n_steps: i64) -> io::Result<()> {
     let n_para = i32::try_from(n_para)
@@ -281,10 +281,8 @@ pub fn write_varbin_header(out: &mut impl Write, n_para: usize, n_steps: i64) ->
 /// Bytes of one `-b` parameter block: all `NPara` complex parameters as interleaved
 /// native-endian `f64` (re, im), `2 * NPara` doubles.
 ///
-/// Intentional difference from C: `fwrite(Para, sizeof(double), NPara, FileVar)`
-/// (`vmcmain.c:660`) writes only `NPara` doubles of the `double complex Para[NPara]`
-/// array, i.e. the first `ceil(NPara/2)` parameters. The header shape is C's; the block
-/// is complete. The leading `NPara` doubles equal C's block.
+/// Matches C 1.5.0 (`vmcmain.c:1668`, `sizeof(*Para)`). C 1.4.0
+/// (`vmcmain.c:660`, `sizeof(double)`) wrote only the first `NPara` doubles.
 pub fn varbin_para_bytes(parameters: &[Complex64]) -> Vec<u8> {
     parameters
         .iter()
@@ -341,8 +339,9 @@ pub fn output_phys_observables(
     state: &VmcOptimizationState,
     sample: usize,
     output_dir: &Path,
+    binary: bool,
 ) -> io::Result<()> {
-    output_phys_data_inner(data, state, sample, Some(output_dir), false, false)
+    output_phys_data_inner(data, state, sample, Some(output_dir), binary, false)
 }
 
 fn output_phys_data_inner(
@@ -418,7 +417,7 @@ fn output_phys_data_inner(
     )?;
     out.flush()?;
     if binary {
-        // C InitFilePhysCal (initfile.c:91-95): header (NPara, 1), one Para block.
+        // C 1.5.0 InitFilePhysCal (initfile.c:115-116) writes (NPara, 1).
         let mut var = io::BufWriter::new(File::create(path_of(&format!(
             "{head}_varbin_{index:03}.dat"
         )))?);
@@ -1032,7 +1031,7 @@ mod tests {
 
     #[test]
     fn varbin_block_holds_every_complex_parameter_interleaved() {
-        // C writes only the first NPara doubles; the port writes all 2*NPara.
+        // C 1.5.0 and Rust both write all 2*NPara doubles.
         let parameters = [
             Complex64::new(1.0, 2.0),
             Complex64::new(3.0, 4.0),

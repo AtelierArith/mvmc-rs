@@ -8,9 +8,10 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins [-b]] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
 For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed output
 (out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
+Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
 --walkers defaults to NVMCSample and must divide it. Without --c-bins each
 resident window measures one configuration per walker.
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
@@ -60,6 +61,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let mut replay = false;
     let mut window_greens = false;
     let mut c_bins = false;
+    let mut binary = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -76,6 +78,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             }
             Some("--green-windows") => window_greens = true,
             Some("--c-bins") => c_bins = true,
+            Some("-b") => binary = true,
             Some("--gc-c-replay") => replay = true,
             Some(flag @ ("--walkers" | "--chains" | "--mpi-ranks")) => {
                 let count = match flag {
@@ -97,6 +100,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             Some(s) if s.starts_with("--") => return Err(HELP.into()),
             _ => paths.push(PathBuf::from(arg)),
         }
+    }
+    if binary && !c_bins {
+        return Err("-b requires --c-bins".into());
     }
     if chains.is_some() && mpi_ranks.is_some() {
         return Err("choose either --chains or --mpi-ranks".into());
@@ -134,6 +140,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 ..Default::default()
             },
             &paths[2],
+            binary,
         )?;
         if written > 0 {
             println!("Completed {written} indexed PhysCal bins of {samples} samples");
@@ -476,6 +483,8 @@ mod tests {
                 std::env::temp_dir().join(format!("gpu-bins-empty-{}-{qty}", std::process::id()));
             let mut args = ordinary_bin_input(&dir, qty);
             run(&args).unwrap();
+            args.push("-b".into());
+            run(&args).unwrap();
             args.push("--green-windows".into());
             assert!(run(&args).unwrap_err().contains("--green-windows"));
             args.pop();
@@ -486,6 +495,120 @@ mod tests {
             assert!(run(&args).is_err());
             assert!(!dir.join("out").exists());
             fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn binary_requires_fixed_particle_c_bins_before_sampling() {
+        let mut args = vec!["in".into(), "params".into(), "out".into(), "-b".into()];
+        assert!(run(&args).unwrap_err().contains("-b requires --c-bins"));
+        args.push("--c-bins".into());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let out = std::env::temp_dir().join(format!("gpu-binary-invalid-{}", std::process::id()));
+        args[2] = out.clone().into();
+        for case in ["gc_811/ap", "stabilized_809/sparse8"] {
+            args[0] = root.join(case).join("namelist.def").into();
+            let error = run(&args).unwrap_err();
+            assert!(error.contains("fixed-particle"), "{error}");
+            assert!(!out.exists());
+        }
+    }
+
+    const BINARY_CASES: [(&str, i32); 2] =
+        [("hubbard_chain_dh_real", 35), ("heisenberg_chain_cmp", 14)];
+
+    fn check_binary_bins(out: &Path, case: &str, n: i32) {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../tests/fixtures/varbin_1235/{case}.dat"));
+        let expected = fs::read(fixture).unwrap();
+        for idx in ["007", "008"] {
+            let bytes = fs::read(out.join(format!("zvo_varbin_{idx}.dat"))).unwrap();
+            assert!(!out.join(format!("zvo_var_{idx}.dat")).exists());
+            assert_eq!(bytes.len(), 8 + n as usize * 16);
+            assert_eq!(&bytes[..4], &n.to_ne_bytes());
+            assert_eq!(&bytes[4..8], &1_i32.to_ne_bytes());
+            // C and Rust rescale the fixed Slater vector before output.
+            // Allow rounding of hypot, the reciprocal and the final product.
+            assert_eq!(bytes.len(), expected.len());
+            for (actual, field) in bytes[8..]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(expected[8..].as_chunks::<8>().0)
+            {
+                let got = f64::from_ne_bytes(*actual);
+                let want = f64::from_le_bytes(*field);
+                assert!(
+                    (got - want).abs() <= 4. * f64::EPSILON * want.abs(),
+                    "{case} {idx}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_bin_writer_matches_native_parameters_without_cuda() {
+        use mvmc_core::state::{PhysicalQuantities, VmcOptimizationState};
+        for (case, n) in BINARY_CASES {
+            let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/native_c_physcal_181")
+                .join(case);
+            let (mut data, _) =
+                mvmc_core::ExpertInput::parse_namelist(input.join("inputs/namelist.def"))
+                    .unwrap()
+                    .into_parts();
+            mvmc_core::read_opt_para_file(&mut data, input.join("zqp_opt.dat")).unwrap();
+            mvmc_core::sync::sync_modified_parameter_local(&mut data, false);
+            let mut report = VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, false, false);
+            report.phys_quantities = Some(PhysicalQuantities::zeros(0, 0, 0));
+            let out = std::env::temp_dir().join(format!("gpu-host-{case}-{}", std::process::id()));
+            for bin in 0..2 {
+                mvmc_core::io::output_phys_observables(&data, &report, bin, &out, true).unwrap();
+            }
+            check_binary_bins(&out, case, n);
+            fs::remove_dir_all(out).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for indexed real and complex PhysCal"]
+    fn indexed_binary_bins_match_native_parameters_and_preserve_reports() {
+        for (case, n) in BINARY_CASES {
+            let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/native_c_physcal_181")
+                .join(case);
+            let root =
+                std::env::temp_dir().join(format!("gpu-binary-{case}-{}", std::process::id()));
+            let text = root.join("text");
+            let binary = root.join("binary");
+            let mut args = vec![
+                input.join("inputs/namelist.def").into(),
+                input.join("zqp_opt.dat").into(),
+                text.clone().into(),
+                "--c-bins".into(),
+                "--walkers".into(),
+                "25".into(),
+            ];
+            run(&args).unwrap();
+            args[2] = binary.clone().into();
+            args.push("-b".into());
+            run(&args).unwrap();
+            check_binary_bins(&binary, case, n);
+            for idx in [7, 8] {
+                assert!(text.join(format!("zvo_var_{idx:03}.dat")).is_file());
+                assert!(!text.join(format!("zvo_varbin_{idx:03}.dat")).exists());
+                for suffix in ["out", "cisajs", "cisajscktalt", "cisajscktaltex"] {
+                    let expected = bin_numbers(&text, suffix, idx);
+                    let actual = bin_numbers(&binary, suffix, idx);
+                    assert!(!expected.is_empty());
+                    assert_eq!(actual.len(), expected.len());
+                    // Both runs share the seed, walker count and reduction order.
+                    for (x, y) in actual.into_iter().zip(expected) {
+                        assert!((x - y).abs() <= f64::EPSILON * y.abs().max(1.));
+                    }
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
         }
     }
 
