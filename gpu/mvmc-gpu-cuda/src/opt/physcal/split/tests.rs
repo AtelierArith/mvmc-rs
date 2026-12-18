@@ -56,7 +56,12 @@ fn add_spinjastrow(path: &Path) {
     fs::write(restart, fields.join(" ") + "\n").unwrap();
 }
 
-fn run_bins(path: &Path, dir: &str, walkers: usize, binary: bool) -> Result<PathBuf, String> {
+pub(super) fn run_bins(
+    path: &Path,
+    dir: &str,
+    walkers: usize,
+    binary: bool,
+) -> Result<PathBuf, String> {
     let out = path.with_file_name(dir);
     fs::create_dir(&out).unwrap();
     let config = PhysCalConfig {
@@ -94,7 +99,7 @@ fn two_gpu_bins_reject_invalid_walkers() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-fn values(dir: &Path, suffix: &str, index: usize, count: usize) -> Vec<f64> {
+pub(super) fn values(dir: &Path, suffix: &str, index: usize, count: usize) -> Vec<f64> {
     let file = dir.join(format!("zvo_{suffix}_{index:03}.dat"));
     let data: Vec<_> = fs::read_to_string(&file)
         .unwrap()

@@ -320,11 +320,12 @@ extern "C" __global__ void ls_add_c(rcx* powers, const rcx* pairs, const rcx* co
 // In QQQQ order j=10 holds H² and j=3 holds H times H. Store the block
 // anchors in C support order (M02, M11), matching ls_weighted_rows.
 extern "C" __global__ void ls_accumulate(double* out, const double* powers, int walkers,
-    int window, int steps, int* error, const double* weights, int complex_mode) {
+    int window, int steps, int* error, const double* weights, int complex_mode,
+    int window_walkers, int first_walker) {
   int j=threadIdx.x;
   if (*error) return;
   double sum=window?out[j]:0;
-  long long n=(long long)steps*walkers;
+  long long n=(long long)steps*window_walkers;
   int blocks=n>=128?16:(int)(n/8);
   if (!weights && !window) {
     out[16+2*j]=0; out[17+2*j]=0;
@@ -354,7 +355,8 @@ extern "C" __global__ void ls_accumulate(double* out, const double* powers, int 
     }
     sum+=term;
     if (!weights && blocks>=4 && (j==3 || j==10)) {
-      int b=(int)((((long long)window*walkers+w)*blocks)/n);
+      long long sample=(long long)window*window_walkers+first_walker+w;
+      int b=(int)((sample*blocks)/n);
       out[16+2*b+(j==3)]+=term;
       if (complex_mode && j==10) out[49+b]+=im2;
     }

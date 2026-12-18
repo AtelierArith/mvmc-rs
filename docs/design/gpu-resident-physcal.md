@@ -392,6 +392,41 @@ following explicit raw calls include both sampling and measurement per GPU.
 The extra two downloads return status and packed measurements (260 bytes).
 Initial device setup is outside these counts.
 
+### Two-device first Lanczos step (#1281)
+
+For real normal orbitals, `--c-bins` supports `NSplitSize 2` with
+`NLanczosMode 1`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
+`DLanczosGuideEps 0` and `reweight 0`. Use the ordinary two-device
+requirements above. C restricts sampler repair to a single split.
+Guided and reweighted rows, complex or general orbitals, BackFlow,
+corrected Greens and higher steps are outside this split Lanczos path.
+
+Both devices refresh the live sampler at the measurement boundary.
+Each observation shard computes H and H² on all projection planes for
+its walkers. The fused CUDA reduction indexes support blocks using
+`window * walkers + first_walker + local_index` in the full ensemble.
+The root combines ordinary means in proportion to the walker counts and
+adds the 16 raw QQQQ entries and the M02 and M11 block sums directly.
+The shared bin writer performs one support check and one fit. A strict
+support failure writes only the diagnostic. A singular fit preserves the
+ordinary output and empty Lanczos files and stops before the next bin.
+
+To reproduce the RTX 3060 check, copy `tests/fixtures/guide_809` and
+set `DLanczosGuideEps 0`, `NVMCSample 99`, `NDataQtySmp 2`. Run with
+`NSplitSize 1` and `2` in turn using fresh output directories.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-physcal \
+  namelist.def zqp_opt.dat out --walkers 33 --c-bins --seed 79
+```
+
+The largest absolute differences over both bins were 1.14 × 10⁻¹³ for
+QQQQ and 2.05 × 10⁻¹⁴ for the three fitted output fields, rounded up.
+After warmup each device used 12 uploads (6,336 bytes), 14 downloads
+(6,764 bytes) and four synchronizations per bin. The existing tenferro
+exchange sends the proposal planes. Only the terminal download carries
+the extra 48 doubles per device for Lanczos.
+
 ### Complex normal orbitals on two devices (#1267)
 
 For indexed PhysCal each rank sends both FP64 components of every owned

@@ -219,6 +219,9 @@ impl WeightedRows {
 }
 
 pub(super) struct Device {
+    // Support blocks use window-major ordinals across both observation shards.
+    pub(super) window_walkers: usize,
+    pub(super) first_walker: usize,
     second_rows: Option<DeviceBuffer>,
     canonical_bf: bool,
     real_bf_fsz: bool,
@@ -267,6 +270,8 @@ impl Device {
             0
         };
         Ok(Self {
+            window_walkers: w,
+            first_walker: 0,
             canonical_bf: bf && !state.model.fsz && mvmc_core::lanczos::canonical_backflow(data),
             real_bf_fsz: bf
                 && state.model.fsz
@@ -608,6 +613,8 @@ impl Device {
                     p(&state.resident.error)?,
                     weights,
                     Arg::I(state.model.complex.into()),
+                    i(self.window_walkers),
+                    i(self.first_walker),
                 ],
             )?;
         }

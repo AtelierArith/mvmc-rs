@@ -27,6 +27,8 @@ fn accumulate(engine: &mut CudaEngine, powers: &[f64]) -> Vec<f64> {
                     Arg::P(exec.ptr(&error)?),
                     Arg::P(0),
                     Arg::I(0),
+                    Arg::I(walkers as i32),
+                    Arg::I(0),
                 ],
             )?;
         }
