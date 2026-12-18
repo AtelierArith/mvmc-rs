@@ -45,7 +45,11 @@ fn two_gpu_fsz_complex_signed_both_tapes_and_indexed_bins() {
 }
 
 pub(super) fn check_indexed(path: &Path, walkers: usize) {
-    let model = Model::prepare_physcal(path, &OptConfig::default(), None).unwrap();
+    check_records(path, walkers, None);
+}
+
+pub(super) fn check_records(path: &Path, walkers: usize, restart: Option<&Path>) -> bool {
+    let model = Model::prepare_physcal(path, &OptConfig::default(), restart).unwrap();
     let data = &model.data;
     assert_eq!(data.modpara.nvmc_sample as usize, 3 * walkers);
     let files = [
@@ -64,6 +68,7 @@ pub(super) fn check_indexed(path: &Path, walkers: usize) {
             warmup: Some(0),
             interval: Some(13),
             initial_def: InitialDef::None,
+            opt_para: restart.map(Path::to_path_buf),
             ..Default::default()
         };
         let input = mvmc_core::ExpertInput::parse_namelist(path).unwrap();
@@ -94,6 +99,7 @@ pub(super) fn check_indexed(path: &Path, walkers: usize) {
     let partitioned = run("partitioned", 2);
     let repeat = run("repeat", 2);
     fs::write(file, raw).unwrap();
+    let mut imaginary = false;
     for index in 1..=2 {
         for (suffix, count) in files {
             if count == 0 {
@@ -110,6 +116,15 @@ pub(super) fn check_indexed(path: &Path, walkers: usize) {
                 values
             };
             let actual = read(&partitioned);
+            if suffix == "out" {
+                imaginary |= actual[1].abs() > 1e-10;
+            }
+            if matches!(suffix, "cisajs" | "cisajscktalt") {
+                let stride = if suffix == "cisajs" { 6 } else { 10 };
+                imaginary |= actual
+                    .chunks_exact(stride)
+                    .any(|row| row[stride - 1].abs() > 1e-10);
+            }
             // The detached split observer refactors all planes, while the
             // single-device observer can use the incremental inverse.
             close(&name, &actual, &read(&single), 1e-12, 1e-12);
@@ -127,4 +142,5 @@ pub(super) fn check_indexed(path: &Path, walkers: usize) {
             }
         }
     }
+    imaginary
 }

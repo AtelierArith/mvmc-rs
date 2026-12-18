@@ -56,7 +56,11 @@ impl ResidentInterval {
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
-        if self.backflow.is_some()
+        // BackFlow uses the complex kernel even for real inputs. Its producer
+        // restores labels and occupations after evaluating the owned planes.
+        // On acceptance the consumer refactors every plane on each device
+        // before publishing the new inverse and Pfaffian tables.
+        if (self.backflow.is_some() && !s.complex)
             || self.repair.enabled
             || self.repair.logging
             || self.guide_scale != 0.
@@ -64,7 +68,7 @@ impl ResidentInterval {
         {
             return Err(tenferro_tensor::Error::unsupported(
                 "split sampler",
-                "requires ordinary immediate updates without BackFlow",
+                "requires ordinary immediate updates and complex storage for BackFlow",
             ));
         }
         let (stride, capacity) = self.tape_geometry();

@@ -117,7 +117,7 @@ and [C reference generation instructions](../tests/fixtures/backflow_805/README.
 
 | C 1.5.0 feature | CPU and MPI | Resident CUDA |
 | --- | --- | --- |
-| BackFlow optimization and PhysCal | Real and complex, normal and general orbitals | Real and complex, both orbital families, `NSPGaussLeg=1`, Gutzwiller, Jastrow and DH2/DH4, periodic and antiperiodic translations. Direct SR and [SR-CG](design/gpu-resident-opt.md#backflow-sr-cg-1113) for Opt. |
+| BackFlow optimization and PhysCal | Real and complex, normal and general orbitals | Real and complex, both orbital families, `NSPGaussLeg=1`, Gutzwiller, Jastrow and DH2/DH4, periodic and antiperiodic translations. [Two-device indexed PhysCal](design/gpu-resident-physcal.md#backflow-on-two-devices-1275) supports both families. Direct SR and [SR-CG](design/gpu-resident-opt.md#backflow-sr-cg-1113) for Opt. |
 | BackFlow with active OptTrans, DH2/DH4 or `reweight=1` | See the orbital and reweight restrictions above | Normal-orbital reweighting is supported. General orbitals support a single active OptTrans sector. [DH2 and DH4](../tests/fixtures/backflow_dh_1117) work with both orbital families. |
 | N-body interactions and Green functions | Normal and general orbitals | Normal and general orbitals, including complex BackFlow. Interactions and BackFlow measurements require complex parameters. |
 | Grand-canonical sampling and anomalous terms | Even-particle paths, including complex general and anti-parallel orbitals | [Resident GC support](design/gpu-grand-canonical.md) |

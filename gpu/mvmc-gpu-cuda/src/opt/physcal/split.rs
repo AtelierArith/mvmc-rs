@@ -10,6 +10,10 @@ use std::{ops::Range, sync::mpsc::sync_channel};
 use tenferro_ext::raw_exec::DeviceExchange;
 
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod backflow;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod bf_records;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod dh;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod fsz;

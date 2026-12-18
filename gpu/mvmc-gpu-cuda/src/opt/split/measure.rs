@@ -99,10 +99,7 @@ impl Shard {
             .ok_or_else(|| gpu_error("split Opt sample offset overflow"))?;
         if !start.is_multiple_of(self.walkers)
             || source.geom.walkers != self.walkers
-            || source.geom.n != target.geom.n
-            || source.geom.nsite != target.geom.nsite
             || source.geom.nproj != target.geom.nproj
-            || live.model.fsz != shard.model.fsz
             || live.model.lanes() != lanes
             || live.model.sr_dimension() != width
             || source.weights.byte_len() != target.weights.byte_len()
@@ -119,17 +116,11 @@ impl Shard {
         let b = &shard.buffers;
         let status = exec.ptr(&shard.resident.error)?;
         let error = exec.ptr(&live.resident.error)?;
-        // SAFETY: both states belong to this device. The shard range lies
-        // within the replicated walker-major i32 labels. FSZ labels carry
-        // their own spin offsets even after a spin flip. The model and its
+        partition::copy_configuration(exec, live, shard, self.first)?;
+        // SAFETY: both states belong to this device. The model and its
         // projection table have the same layout on both states.
         unsafe {
             exec.copy_device(status, error, size_of::<i32>())?;
-            exec.copy_device(
-                exec.ptr(&target.ele)?,
-                at(exec.ptr(&source.ele)?, self.first * target.geom.n),
-                target.ele.byte_len(),
-            )?;
             exec.copy_device(
                 exec.ptr(&b.parameters)?,
                 exec.ptr(&live.buffers.parameters)?,

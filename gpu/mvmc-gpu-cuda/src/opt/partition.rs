@@ -1,7 +1,7 @@
 //! Common resident two-device sampling contract for Opt and PhysCal.
 use super::*;
 use std::ops::Range;
-use tenferro_ext::raw_exec::{at8, DeviceExchange, ExchangeLink};
+use tenferro_ext::raw_exec::{at, at8, DeviceExchange, ExchangeLink};
 use tenferro_gpu::cuda::CudaDeviceId;
 
 pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
@@ -12,19 +12,58 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     }
     // Model preparation already checks the orbital, update path and local
     // spin combination. Both ranks use the same proposal and decision rules.
-    if model.data.backflow.is_some()
-        || p.lanczos_mode != 0
+    if p.lanczos_mode != 0
         || p.lanczos_guide_eps != 0.
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 excludes BackFlow, Lanczos and sampler repair".into());
+        return Err("NSplitSize=2 excludes Lanczos and sampler repair".into());
     }
     walkers
         .checked_mul(model.nq)
         .and_then(|v| v.checked_mul(8 * model.lanes()))
         .ok_or("NSplitSize=2 projection exchange size overflow")?;
     Ok(walkers)
+}
+
+/// Copy the contiguous C sample range before factoring the detached state.
+/// FSZ positions already include the spin offset. BackFlow also reads the
+/// spin occupations while gathering the matrix, before opt_counts runs.
+pub(super) fn copy_configuration(
+    exec: &RawExec<'_, '_>,
+    live: &State,
+    shard: &State,
+    first: usize,
+) -> tenferro_tensor::Result<()> {
+    let source = &live.resident.sampler;
+    let target = &shard.resident.sampler;
+    let g = target.geom;
+    if first > source.geom.walkers
+        || g.walkers > source.geom.walkers - first
+        || source.geom.n != g.n
+        || source.geom.nsite != g.nsite
+        || live.model.fsz != shard.model.fsz
+        || live.resident.backflow.is_some() != shard.resident.backflow.is_some()
+    {
+        return Err(gpu_error("invalid split configuration range or layout"));
+    }
+    // SAFETY: the checked range spans complete walker rows. The sampler
+    // allocates n position and 2*nsite occupation i32 entries per walker.
+    unsafe {
+        exec.copy_device(
+            exec.ptr(&target.ele)?,
+            at(exec.ptr(&source.ele)?, first * g.n),
+            target.ele.byte_len(),
+        )?;
+        if live.resident.backflow.is_some() {
+            exec.copy_device(
+                exec.ptr(&target.occ)?,
+                at(exec.ptr(&source.occ)?, first * 2 * g.nsite),
+                target.occ.byte_len(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// C saves the incremental RBM fields together with each configuration.

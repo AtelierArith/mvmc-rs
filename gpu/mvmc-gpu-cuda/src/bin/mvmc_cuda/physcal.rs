@@ -12,7 +12,8 @@ const HELP: &str =
 For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed output
 (out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
 Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
-NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins without BackFlow.
+NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins.
+BackFlow uses one spin-quadrature point and excludes RBM, projected moves and FSZ reweighting.
 Normal orbitals support paths 0-2 and 4-6. General orbitals support paths 0-5.
 Both require at least two projection planes and at least two walkers dividing NVMCSample.
 Twist uses the Lattice site coordinates and writes one indexed file per bin.
