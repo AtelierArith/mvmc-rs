@@ -212,6 +212,31 @@ on both sides, the single-device reference and split optimizer agree
 within the existing 10⁻¹² absolute and relative bounds on energies and
 final parameters.
 
+#### Reweighting on two devices (#1263)
+
+Set `reweight 1` to use the [sample weight calculation](gpu-resident-physcal.md#sample-reweighting-1110)
+on each observation range. The peer appends its filtered FP64 weights
+to the same packet as the derivative columns and energies. The root sums
+all weights across both ranks and all windows before computing weighted
+means, the tenferro Gram and HO products, and the restart diagnostics.
+One rank or window may contribute zero weight. A zero total fails the step.
+
+For the four-site Twist input in [two-device indexed bins](gpu-resident-physcal.md#two-device-indexed-bins-1242),
+set `NVMCCalMode 0`, `NSROptItrStep 20`, `NSROptItrSmp 3` and
+`NSplitSize 2`. Compare `reweight 0` and `reweight 1` in separate directories.
+
+```sh
+MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-opt namelist.def out zqp_opt.dat \
+  --seed 79 --walkers 33 --samples-per-walker 3 --warmup 8 --interval 4 --steps 20
+```
+
+On two RTX 3060 cards, the root received 7,764 bytes of observation
+data per step instead of 7,356. The 408 additional bytes hold 17 weights
+per window for three windows. Step 20 used 16 uploads, 16 downloads
+and five stream synchronizations per GPU in both runs. Sampling exchanged
+6,336 bytes each way per GPU. Switch back to `NVMCCalMode 1` and pass
+`out/zqp_opt.dat` to PhysCal to check the indexed output.
+
 #### Multiple windows on two devices (#1246)
 
 Use `--walkers W --samples-per-walker K` to collect W × K samples per

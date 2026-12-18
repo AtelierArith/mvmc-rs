@@ -12,6 +12,8 @@ use crate::opt::{
 };
 use std::fs;
 
+mod weighted;
+
 const WALKERS: usize = 5;
 const WINDOWS: usize = 3;
 const WARMUP: usize = 17;
@@ -67,14 +69,23 @@ fn single(
     let projected = state.model.projected_path != 0;
     let width = packet_width(&state.model);
     assert_eq!(state.resident.tape().1, width);
-    let mut reference = (rbm || local || projected || state.model.n2 + state.model.n4 > 0)
-        .then(|| Cpu::new(&state.model, &state.model.parameters));
+    let weighted = state.buffers.reweight.is_some();
+    let mut reference =
+        (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0)
+            .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
         let mut expected = vec![0.; measure.operators.rows() + 1];
         let mut polarization = [0.; 4];
-        let initial = if !rbm && !local && !projected && reference.is_some() && supplied.is_some() {
+        let mut total = 0.;
+        let initial = if !weighted
+            && !rbm
+            && !local
+            && !projected
+            && reference.is_some()
+            && supplied.is_some()
+        {
             Some(state.resident.snapshot(engine).unwrap().ele)
         } else {
             None
@@ -135,14 +146,20 @@ fn single(
                     );
                 }
             }
-            if let Some(cpu) = &mut reference {
+            if reference.is_some() || measure.twist.is_some() {
                 let current = state.resident.snapshot(engine).unwrap();
                 assert_sector(&state.model, &current.ele);
-                accumulate_cpu(cpu, &current.ele, &mut expected);
-            }
-            if measure.twist.is_some() {
-                let current = state.resident.snapshot(engine).unwrap();
-                accumulate_twist(&current.ele, &mut polarization);
+                let mut weights = [1. / WALKERS as f64; WALKERS];
+                if let Some(cpu) = &mut reference {
+                    if weighted {
+                        weights = weighted::sample_weights(cpu, &current);
+                        total += weights.iter().sum::<f64>();
+                    }
+                    accumulate_cpu(cpu, &current.ele, &weights, &mut expected);
+                }
+                if measure.twist.is_some() {
+                    accumulate_twist(&current.ele, &weights, &mut polarization);
+                }
             }
             with_raw_exec(engine, "test.windows.observe", |exec| {
                 measure.observe(exec, &state, window)
@@ -155,7 +172,13 @@ fn single(
             measure.download_measurement(exec, &state, &mut values)
         })
         .unwrap();
-        assert!((values[measure.operators.rows() + 1] - WINDOWS as f64).abs() <= f64::EPSILON);
+        let weight = values[measure.operators.rows() + 1];
+        if weighted {
+            // Detached GPU vs CPU refactor of the signed overlap in exp(2 Δlog).
+            close("CPU bin weight", &[weight], &[total], 1e-12, 1e-12);
+        } else {
+            assert!((weight - WINDOWS as f64).abs() <= f64::EPSILON);
+        }
         if measure.twist.is_some() {
             // As in resident_twist_repeats_without_sampling_transfers, allow
             // the CPU/CUDA trigonometric and short-sum rounding differences.
@@ -561,13 +584,14 @@ fn check_records(path: &Path, correlations: &[f64], opttrans: bool, twist: Optio
                 // The packed complex sums have already been checked against
                 // CPU phases. Divide before computing magnitude and argument.
                 let values = &twist.unwrap()[index - 1].values;
+                let divisor = values[values.len() - 7]; // Wc, Sz, Sz², then two complex twists.
                 let expected: Vec<_> = values[values.len() - 4..]
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .flat_map(|&[x, y]| {
-                        let re = x / WINDOWS as f64;
-                        let im = y / WINDOWS as f64;
+                        let re = x / divisor;
+                        let im = y / divisor;
                         [re, im, re.hypot(im), im.atan2(re)]
                     })
                     .collect();
@@ -597,10 +621,10 @@ fn check_records(path: &Path, correlations: &[f64], opttrans: bool, twist: Optio
     }
 }
 
-fn accumulate_cpu(cpu: &mut Cpu, labels: &[i32], sums: &mut [f64]) {
+fn accumulate_cpu(cpu: &mut Cpu, labels: &[i32], weights: &[f64; WALKERS], sums: &mut [f64]) {
     use mvmc_core::observables::{green_func1, green_func2};
     let ne = cpu.data.modpara.nelec as usize;
-    for row in labels.chunks_exact(2 * ne) {
+    for (row, weight) in labels.chunks_exact(2 * ne).zip(weights) {
         let sample = cpu.evaluate(row);
         let (idx, cfg, num) = arrays(row, 4, ne);
         let ip = num_complex::Complex64::new(sample.ip, 0.);
@@ -654,7 +678,7 @@ fn accumulate_cpu(cpu: &mut Cpu, labels: &[i32], sums: &mut [f64]) {
         values.push(sample.energy * sample.energy);
         assert_eq!(values.len(), sums.len());
         for (sum, x) in sums.iter_mut().zip(values) {
-            *sum += x / WALKERS as f64;
+            *sum += x * weight;
         }
     }
 }
@@ -1096,14 +1120,14 @@ pub(in crate::opt) fn add_twist(path: &Path) {
 
 // C calgrn.c uses exp(2*pi*i*turns) for every sample. Use the four electron
 // labels directly so a mismatch in packed indices or spin ordering is visible.
-fn accumulate_twist(labels: &[i32], sums: &mut [f64; 4]) {
+fn accumulate_twist(labels: &[i32], weights: &[f64; WALKERS], sums: &mut [f64; 4]) {
     assert_eq!(labels.len(), WALKERS * 4);
-    for &[u, v, d, e] in labels.as_chunks::<4>().0 {
+    for (&[u, v, d, e], weight) in labels.as_chunks::<4>().0.iter().zip(weights) {
         let turns = [f64::from(d + e) / 16., -f64::from(u + v) / 32.];
         for (pair, phase) in sums.as_chunks_mut::<2>().0.iter_mut().zip(turns) {
             let (im, re) = (std::f64::consts::TAU * phase).sin_cos();
-            pair[0] += re / WALKERS as f64;
-            pair[1] += im / WALKERS as f64;
+            pair[0] += re * weight;
+            pair[1] += im * weight;
         }
     }
 }

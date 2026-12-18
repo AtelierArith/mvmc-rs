@@ -67,6 +67,13 @@ impl Shard {
         }
         let means = &self.measurement.means;
         let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        // Snapshot before the scheduled spin-projection or SpinJastrow refresh.
+        // Propagate a failed live refresh even on the final window of the bin.
+        self.state.copy_sampled_logs(exec, live, self.first)?;
+        let refresh = Measurement::refresh_real(&live.model);
+        if refresh {
+            live.rebuild_all(exec, &module)?;
+        }
         // SAFETY: both states belong to this device. The C sample range
         // lies within the replicated walker-major i32 position table. Each
         // local walker occupies exactly n slots. Error words are one i32.
@@ -95,11 +102,9 @@ impl Shard {
         }
 
         partition::copy_rbm_theta(exec, live, &self.state, self.first)?;
-        // Measurement::observe rebuilds real spin-projected and SpinJastrow
-        // tables before opt_counts. For every other real input explicitly
-        // replace the previous window's factors first. opt_counts derives the
-        // occupations, lookup, projectors and signed overlap from this shard.
-        if !Measurement::refresh_real(&self.state.model) {
+        // Measurement::observe handles scheduled refreshes and detached
+        // reweighting. Only ordinary unweighted rows still need fresh factors.
+        if !refresh && self.state.buffers.reweight.is_none() {
             self.state.rebuild_all(exec, &module)?;
         }
         self.measurement.observe(exec, &self.state, window)
@@ -121,7 +126,19 @@ impl Shard {
         {
             return Err("invalid split PhysCal result on rank zero".into());
         }
-        combine_means(local, other, self.walkers)
+        if self.state.buffers.reweight.is_some() {
+            // physcal_reduce accumulates raw weighted numerators and Wc.
+            // Either range can be empty. decode_bin checks the global divisor.
+            for (left, right) in local.iter_mut().zip(other) {
+                *left += right;
+                if !left.is_finite() {
+                    return Err("nonfinite combined split PhysCal measurement".into());
+                }
+            }
+            Ok(())
+        } else {
+            combine_means(local, other, self.walkers)
+        }
     }
 
     pub(super) fn write(
@@ -132,8 +149,8 @@ impl Shard {
         output: &Path,
         binary: bool,
     ) -> Result<(), String> {
-        // decode_bin uses the walker count to recover Wc from the number
-        // of windows. Only the live state has the full width of this bin.
+        // For unweighted runs decode_bin uses the full walker count to
+        // recover Wc from the number of windows.
         self.measurement
             .write_bin(values, live, &mut self.report, bin, output, binary)
     }
@@ -161,7 +178,19 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn two_gpu_physcal_keeps_earlier_shard_error() {
+        for weighted in [false, true] {
+            check_sticky_error(weighted);
+        }
+    }
+
+    #[cfg(feature = "two-gpu-tests")]
+    fn check_sticky_error(weighted: bool) {
         let path = super::super::tests::input("split-sticky", 3, 0, 1);
+        if weighted {
+            let file = path.with_file_name("modpara.def");
+            let controls = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(file, format!("{controls}\nreweight 1\n")).unwrap();
+        }
         let config = OptConfig {
             walkers: Some(17),
             nsteps: 3,
@@ -180,6 +209,7 @@ mod tests {
         let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
         let worker = super::super::Worker::new(&mut engine, model, &config, 0, 17).unwrap();
         let shard = &worker.shard;
+        assert_eq!(shard.state.buffers.reweight.is_some(), weighted);
         let error = with_raw_exec(&mut engine, "split.inject", |exec| {
             shard.enqueue(exec, &worker.live, 0)?;
             let code = [ResidentFailure::Energy.code().unwrap()];

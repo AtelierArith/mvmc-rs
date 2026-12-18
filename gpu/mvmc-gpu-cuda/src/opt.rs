@@ -1386,6 +1386,35 @@ impl State {
         }
     }
 
+    // C saves the sampling log amplitude before refactoring each configuration.
+    // Both split estimators need that history even when the live chain refreshes.
+    fn copy_sampled_logs(
+        &self,
+        exec: &RawExec<'_, '_>,
+        live: &State,
+        first: usize,
+    ) -> tenferro_tensor::Result<()> {
+        match (&self.buffers.reweight, &live.buffers.reweight) {
+            (None, None) => return Ok(()),
+            (Some(_), Some(_)) => {}
+            _ => return Err(gpu_error("split reweight settings differ")),
+        }
+        let source = &live.resident.sampler;
+        let target = &self.resident.sampler;
+        if first > source.geom.walkers || target.geom.walkers > source.geom.walkers - first {
+            return Err(gpu_error("invalid split reweight walker range"));
+        }
+        // SAFETY: both samplers store one FP64 log per walker on this device.
+        // The checked range corresponds to the shard's contiguous label rows.
+        unsafe {
+            exec.copy_device(
+                exec.ptr(&target.logip)?,
+                tenferro_ext::raw_exec::at8(exec.ptr(&source.logip)?, first),
+                target.logip.byte_len(),
+            )
+        }
+    }
+
     fn prepare_observation(
         &self,
         exec: &RawExec<'_, '_>,
@@ -1515,12 +1544,22 @@ impl State {
         module: &RawModule,
         require_positive: bool,
     ) -> tenferro_tensor::Result<()> {
-        let Some(reweight) = &self.buffers.reweight else {
-            return Ok(());
-        };
         if self.sample_start + self.resident.sampler.geom.walkers < self.samples {
             return Ok(());
         }
+        self.finish_all_weights(exec, module, require_positive)
+    }
+
+    // A split Opt root assembles all windows without advancing sample_start.
+    fn finish_all_weights(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        require_positive: bool,
+    ) -> tenferro_tensor::Result<()> {
+        let Some(reweight) = &self.buffers.reweight else {
+            return Ok(());
+        };
         let p = |b| exec.ptr(b).map(Arg::P);
         // SAFETY: every sample now has its final weight, including skipped energies.
         unsafe {
@@ -1541,6 +1580,16 @@ impl State {
     }
 
     fn observe(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {
+        self.observe_rows(exec, module)?;
+        self.finish_weights(exec, module, true)
+    }
+
+    // A split sample range can have zero weight even when the entire step is valid.
+    fn observe_rows(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
         self.prepare_observation(exec, module, false)?;
         let b = &self.buffers;
         let m = &self.model;
@@ -1551,8 +1600,7 @@ impl State {
             self.cofactors(exec, module)?;
         }
         if m.complex {
-            self.observe_complex(exec, module)?;
-            return self.finish_weights(exec, module, true);
+            return self.observe_complex(exec, module);
         }
         unsafe {
             exec.launch(
@@ -1614,7 +1662,7 @@ impl State {
                 ],
             )?;
         }
-        self.finish_weights(exec, module, true)
+        Ok(())
     }
 
     fn rbm_diff(&self, exec: &RawExec<'_, '_>, module: &RawModule) -> tenferro_tensor::Result<()> {

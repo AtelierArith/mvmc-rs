@@ -15,11 +15,10 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
         || !matches!(p.nex_update_path, 0..=2 | 4..=6)
         || p.lanczos_mode != 0
         || p.lanczos_guide_eps != 0.
-        || p.reweight != 0
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with paths 0–2 or 4–6, without reweighting".into());
+        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with paths 0–2 or 4–6, without Lanczos or sampler repair".into());
     }
     walkers
         .checked_mul(model.nq)

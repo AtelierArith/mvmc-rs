@@ -9,6 +9,8 @@ use crate::opt::{
 };
 
 struct Products {
+    weights: Vec<f64>,
+    total: f64,
     o: Vec<f64>,
     e: Vec<f64>,
     gram: Vec<f64>,
@@ -290,6 +292,16 @@ fn replay(
                     live.direct_raw_products(exec)?;
                 }
                 Ok(Products {
+                    weights: if let Some(r) = &b.reweight {
+                        download(exec, &r.weights, samples)?
+                    } else {
+                        Vec::new()
+                    },
+                    total: if let Some(r) = &b.reweight {
+                        download::<f64>(exec, &r.total, 1)?[0]
+                    } else {
+                        samples as f64
+                    },
                     o: download(exec, &b.derivatives, samples * np)?,
                     e: download(exec, &b.local_energy, samples)?,
                     gram: download(exec, &b.gram, np * np)?,
@@ -323,7 +335,7 @@ fn replay(
             let variance = download::<f64>(exec, &b.variance, np)?;
             let cutoff = download::<f64>(exec, &b.cutoff, 1)?[0];
             let mp = &live.model.data.modpara;
-            let n = samples as f64;
+            let n = p.total;
             let cov = |i: usize, j: usize| p.gram[j * np + i] / n - p.means[i] * p.means[j];
             let threshold =
                 (0..np).map(|i| cov(i, i).abs()).fold(0., f64::max) * mp.dsr_opt_red_cut;
@@ -558,8 +570,10 @@ fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
     }
     let (a, b) = (left.products.unwrap(), baseline.products.unwrap());
     assert_eq!(a.active, b.active);
+    close("effective weight", &[a.total], &[b.total], 1e-13, 1e-13);
     // Small full refactors and identical order over up to 99 samples.
     for (name, actual, expected) in [
+        ("weights", a.weights, b.weights),
         ("O", a.o, b.o),
         ("E", a.e, b.e),
         ("Gram", a.gram, b.gram),
@@ -573,7 +587,25 @@ fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
 #[test]
 #[ignore = "requires two CUDA devices"]
 fn two_gpu_opt_preserves_peer_error_across_windows() {
-    let path = tests::input("two-gpu-opt-sticky", 0, 1);
+    sticky(tests::input("two-gpu-opt-sticky", 0, 1));
+}
+
+#[test]
+#[ignore = "requires two CUDA devices for reweighted packets and direct SR"]
+fn two_gpu_reweighted_direct_stages() {
+    for supplied in [true, false] {
+        for windows in [1, 3] {
+            compare(
+                tests::reweight_input("two-gpu-weighted-stages", 1, 1),
+                windows,
+                supplied,
+            );
+        }
+    }
+    sticky(tests::reweight_input("two-gpu-weighted-sticky", 1, 1));
+}
+
+fn sticky(path: std::path::PathBuf) {
     let cfg = OptConfig {
         samples_per_walker: 3,
         nsteps: 1,

@@ -21,8 +21,8 @@ impl Shard {
         rank: usize,
         walkers: usize,
     ) -> Result<Self, String> {
-        if rank >= 2 || walkers < 2 || model.complex || model.data.modpara.reweight != 0 {
-            return Err("split Opt requires two nonempty unweighted real sample ranges".into());
+        if rank >= 2 || walkers < 2 || model.complex {
+            return Err("split Opt requires two nonempty real sample ranges".into());
         }
         let range = partition_range(walkers, 2, rank);
         let local = OptConfig {
@@ -40,9 +40,9 @@ impl Shard {
         let mut state = State::prepare_with_derivatives(engine, model, &local, false)?;
         let np = state.model.np;
         let peer_rows = partition_range(walkers, 2, 1).len();
-        // Packet layout is [status0: i32, status1: i32, O1: f64[], E1: f64[]].
+        // Two i32 statuses followed by FP64 O1, E1 and optional filtered weights.
         // The root sends only its status. Its samples stay on the device.
-        let bytes = (np + 1)
+        let bytes = (np + 1 + usize::from(state.buffers.reweight.is_some()))
             .checked_mul(peer_rows)
             .and_then(|n| n.checked_add(1))
             .and_then(|n| n.checked_mul(size_of::<f64>()))
@@ -147,17 +147,21 @@ impl Shard {
             refresh_rbm_weights(exec, shard)?;
         }
         partition::copy_rbm_theta(exec, live, shard, self.first)?;
-        // A live rank updated only its own QP range. Recompute every plane
-        // from the current Slater coefficients before deriving occupations,
-        // overlaps, cofactors, log derivatives and local energies.
+        // Each live rank updated only its own QP range. Reweighting already
+        // factors every plane in detached scratch during observe_rows. A
+        // committed rebuild here would erase the sampled log amplitude.
         shard.slater(exec, &module)?;
-        shard.rebuild_all(exec, &module)?;
-        shard.observe(exec, &module)?;
+        shard.copy_sampled_logs(exec, live, self.first)?;
+        if b.reweight.is_none() {
+            shard.rebuild_all(exec, &module)?;
+        }
+        shard.observe_rows(exec, &module)?;
 
         let packet = exec.ptr(&self.packet)?;
         let peer_rows = partition_range(self.walkers, 2, 1).len();
         let peer_o = at8(packet, 1);
         let peer_e = at8(packet, 1 + np * peer_rows);
+        let peer_weights = at8(peer_e, peer_rows);
         // SAFETY: each shard holds one real O column and one E per walker.
         // Rank 0 fills this window's prefix directly. The packet holds the exact
         // rank 1 suffix after two status words, including any odd walker.
@@ -173,6 +177,16 @@ impl Shard {
             };
             exec.copy_device(o, exec.ptr(&b.derivatives)?, b.derivatives.byte_len())?;
             exec.copy_device(e, exec.ptr(&b.local_energy)?, b.local_energy.byte_len())?;
+            // One weight per sample, after the local energy validity filter.
+            // The checked root range spans this window and both shard lengths.
+            if let (Some(local), Some(full)) = (&b.reweight, &live.buffers.reweight) {
+                let dst = if root {
+                    at8(exec.ptr(&full.weights)?, start)
+                } else {
+                    peer_weights
+                };
+                exec.copy_device(dst, exec.ptr(&local.weights)?, local.weights.byte_len())?;
+            }
         }
         link.exchange(&self.packet)?;
         // SAFETY: the exchange orders packet reads on this stream. The root
@@ -191,6 +205,13 @@ impl Shard {
                     peer_e,
                     8 * peer_rows,
                 )?;
+                if let Some(full) = &live.buffers.reweight {
+                    exec.copy_device(
+                        at8(exec.ptr(&full.weights)?, suffix),
+                        peer_weights,
+                        8 * peer_rows,
+                    )?;
+                }
             }
             exec.copy_device(error, status, size_of::<i32>())?;
             exec.launch(

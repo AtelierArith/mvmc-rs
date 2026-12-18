@@ -154,12 +154,6 @@ impl Worker {
                     [warmup, self.live.interval],
                     &mut supplied,
                 )?;
-                // Keep both replicas on the single-device refresh schedule.
-                // Unprojected chains retain their incremental inverses.
-                if Measurement::refresh_real(&self.live.model) {
-                    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-                    self.live.rebuild_all(exec, &module)?;
-                }
                 self.shard.enqueue(exec, &self.live, window)?;
             }
             let metrics = link.metrics();
