@@ -555,15 +555,15 @@ fn print_orb(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                     "{}  {}  {}  {}\n",
                     cfmt::d(isite as i32, 5),
                     cfmt::d(jsite as i32, 5),
-                    cfmt::d(s.Orb[isite][jsite], 5),
-                    cfmt::d(s.AntiOrb[isite][jsite], 5)
+                    cfmt::d(s.Orb[(isite, jsite)], 5),
+                    cfmt::d(s.AntiOrb[(isite, jsite)], 5)
                 ));
             } else {
                 t.push_str(&format!(
                     "{}  {}  {}\n",
                     cfmt::d(isite as i32, 5),
                     cfmt::d(jsite as i32, 5),
-                    cfmt::d(s.Orb[isite][jsite], 5)
+                    cfmt::d(s.Orb[(isite, jsite)], 5)
                 ));
             }
         }
@@ -573,7 +573,7 @@ fn print_orb(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     }
     o.write_file("orbitalidx.def", &t)?;
     o.print("    orbitalidx.def is written.\n");
-    s.Orb = Vec::new();
+    s.Orb = crate::vals::Square::filled(0, 0);
     Ok(())
 }
 
@@ -587,9 +587,9 @@ fn print_orb_para(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     for iorb in 0..s.NOrb {
         for isite in 0..nsite {
             for jsite in 0..nsite {
-                if orb_gc[isite][jsite] == iorb {
-                    orb_gc[jsite][isite] = orb_gc[isite][jsite];
-                    reverse[jsite][isite] = -reverse[isite][jsite];
+                if orb_gc[(isite, jsite)] == iorb {
+                    orb_gc[(jsite, isite)] = orb_gc[(isite, jsite)];
+                    reverse[(jsite, isite)] = -reverse[(isite, jsite)];
                 }
             }
         }
@@ -597,24 +597,20 @@ fn print_orb_para(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     let mut norb_gc = 0i32;
     for isite in 0..nsite {
         for jsite in 0..isite {
-            if orb_gc[isite][jsite] >= 0 {
-                let iorb_gc = orb_gc[isite][jsite];
+            if orb_gc[(isite, jsite)] >= 0 {
+                let iorb_gc = orb_gc[(isite, jsite)];
                 norb_gc -= 1;
-                for row in orb_gc.iter_mut() {
-                    for v in row.iter_mut() {
-                        if *v == iorb_gc {
-                            *v = norb_gc;
-                        }
+                for v in orb_gc.as_mut_slice() {
+                    if *v == iorb_gc {
+                        *v = norb_gc;
                     }
                 }
             }
         }
     }
     norb_gc = -norb_gc;
-    for row in orb_gc.iter_mut() {
-        for v in row.iter_mut() {
-            *v = -1 - *v;
-        }
+    for v in orb_gc.as_mut_slice() {
+        *v = -1 - *v;
     }
 
     let mut t = String::new();
@@ -632,8 +628,8 @@ fn print_orb_para(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 "{}  {}  {}  {}\n",
                 cfmt::d(isite as i32, 5),
                 cfmt::d(jsite as i32, 5),
-                cfmt::d(orb_gc[isite][jsite], 5),
-                cfmt::d(reverse[isite][jsite], 5)
+                cfmt::d(orb_gc[(isite, jsite)], 5),
+                cfmt::d(reverse[(isite, jsite)], 5)
             ));
         }
     }
@@ -661,15 +657,15 @@ fn print_orb_para(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                     "{}  0  {}  1  {}  {}\n",
                     cfmt::d(isite as i32, 5),
                     cfmt::d(jsite as i32, 5),
-                    cfmt::d(s.Orb[isite][jsite], 5),
-                    cfmt::d(s.AntiOrb[isite][jsite], 5)
+                    cfmt::d(s.Orb[(isite, jsite)], 5),
+                    cfmt::d(s.AntiOrb[(isite, jsite)], 5)
                 ));
             } else {
                 t.push_str(&format!(
                     "{}  0  {}  1  {}  1\n",
                     cfmt::d(isite as i32, 5),
                     cfmt::d(jsite as i32, 5),
-                    cfmt::d(s.Orb[isite][jsite], 5)
+                    cfmt::d(s.Orb[(isite, jsite)], 5)
                 ));
             }
         }
@@ -685,15 +681,15 @@ fn print_orb_para(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 "{}  0  {}  0  {}  {}\n",
                 cfmt::d(isite as i32, 5),
                 cfmt::d(jsite as i32, 5),
-                cfmt::d(orb_gc[isite][jsite] + s.NOrb, 5),
-                cfmt::d(reverse[isite][jsite], 5)
+                cfmt::d(orb_gc[(isite, jsite)] + s.NOrb, 5),
+                cfmt::d(reverse[(isite, jsite)], 5)
             ));
             t.push_str(&format!(
                 "{}  1  {}  1  {}  {}\n",
                 cfmt::d(isite as i32, 5),
                 cfmt::d(jsite as i32, 5),
-                cfmt::d(orb_gc[isite][jsite] + s.NOrb + norb_gc, 5),
-                cfmt::d(reverse[isite][jsite], 5)
+                cfmt::d(orb_gc[(isite, jsite)] + s.NOrb + norb_gc, 5),
+                cfmt::d(reverse[(isite, jsite)], 5)
             ));
         }
     }
@@ -720,7 +716,7 @@ fn print_gutzwiller(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     if s.NMPTrans.abs() == 1 || s.NMPTrans == NAN_I {
         let mut ng = if s.model == "hubbard" { 0 } else { -1 };
         for isite in 0..nsite {
-            gutz[isite] = s.Orb[isite][isite];
+            gutz[isite] = s.Orb[(isite, isite)];
         }
         for isite in 0..nsite {
             if s.locspinflag[isite] != 0 {

@@ -5,7 +5,7 @@ use super::{exit, Out, Res, C64};
 use std::collections::HashSet;
 
 type Parsed<T> = Result<T, &'static str>;
-pub(super) type Block = Vec<Vec<C64>>;
+pub(super) type Block = crate::vals::Square<C64>;
 pub(super) type Matrix = (Vec<[i32; 3]>, Vec<Block>);
 
 pub(super) struct Reader<'a> {
@@ -152,13 +152,13 @@ impl<'a> Reader<'a> {
         if pairs > self.rest.len() {
             return Err("unexpected end of file");
         }
-        let mut seen = vec![false; pairs];
+        let mut seen = crate::vals::Square::filled(bands, false);
         let mut translations = Vec::new();
         let mut blocks = Vec::new();
         for _ in 0..count {
-            seen.fill(false);
+            seen.as_mut_slice().fill(false);
             let mut r = [0; 3];
-            let mut block = vec![vec![C64::real(0.); sites]; sites];
+            let mut block = Block::filled(sites, C64::real(0.));
             for entry in 0..pairs {
                 let mut row = self.record()?;
                 let mut ints = [0; 5];
@@ -182,11 +182,11 @@ impl<'a> Reader<'a> {
                     return Err("orbital index outside 1..num_wann");
                 }
                 let (i, j) = (i as usize - 1, j as usize - 1);
-                if std::mem::replace(&mut seen[i * bands + j], true) {
+                if std::mem::replace(&mut seen[(i, j)], true) {
                     return Err("duplicate orbital pair in matrix block");
                 }
                 if i < sites && j < sites {
-                    block[i][j] = C64::real_plus(re, C64::I.scale(im));
+                    block[(i, j)] = C64::real_plus(re, C64::I.scale(im));
                 }
             }
             translations.push(r);
@@ -202,5 +202,21 @@ impl<'a> Reader<'a> {
             return Err("duplicate R block");
         }
         Ok((translations, blocks))
+    }
+}
+
+#[test]
+fn shuffled_pairs_fill_complex_columns() {
+    let mut reader = Reader {
+        rest: b"test\n2\n1\n1\n0 0 0 1 2 12 -2\n0 0 0 1 1 11 0\n0 0 0 2 2 22 0\n0 0 0 2 1 21 3\n",
+        line: 0,
+    };
+    let (_, blocks) = reader.matrix(2).unwrap();
+    let expected = [(11., 0.), (21., 3.), (12., -2.), (22., 0.)];
+    let values = blocks[0].as_slice();
+    assert_eq!(values.len(), expected.len());
+    for (value, (re, im)) in values.iter().zip(expected) {
+        assert!((value.re - re).abs() <= f64::EPSILON);
+        assert!((value.im - im).abs() <= f64::EPSILON);
     }
 }
