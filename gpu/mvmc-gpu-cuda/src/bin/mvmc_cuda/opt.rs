@@ -16,6 +16,7 @@ with paths 0-2 or 4-6, at least two walkers and two planes. Each interval adds o
 sample per walker to the shared SR step.
 Local spins require path 1 or 2, pure spins require 2 (exchange only).
 Real RBM requires path 0 or 1. DH2 and DH4 are supported.
+Twist operators are measured in PhysCal only.
 OptTrans weights are optimized in this mode and included in restart records.
 After one warmup, each SR step measures all walkers after each of N intervals.
 Warmup and interval overrides count proposals per walker.

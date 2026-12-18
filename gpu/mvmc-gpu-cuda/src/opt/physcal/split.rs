@@ -179,4 +179,4 @@ impl Worker {
 }
 
 #[cfg(all(test, feature = "two-gpu-tests"))]
-mod windows;
+pub(super) mod windows;

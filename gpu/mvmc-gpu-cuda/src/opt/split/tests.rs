@@ -949,6 +949,136 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
 }
 
 #[test]
+fn two_gpu_opt_twist_requires_lattice_before_device_selection() {
+    let path = input("opt-twist-invalid", 1, 2);
+    crate::opt::physcal::add_twist(&path);
+    let cfg = OptConfig {
+        device: usize::MAX,
+        ..config()
+    };
+    let model = Model::prepare_for_execution(
+        ExpertInput::parse_namelist(&path).unwrap(),
+        &cfg,
+        false,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(model.data.twist.len(), 2);
+    assert_eq!(partition::validate(&model, &cfg).unwrap(), WALKERS);
+    let (_, phases) = crate::twist::tables(&model.data, model.ns).unwrap();
+    for (turns, sign) in phases.chunks_exact(2 * model.ns).zip([1., -1.]) {
+        assert!(turns
+            .iter()
+            .any(|&x| sign * (std::f64::consts::TAU * x).sin() > 1e-3));
+    }
+    let names = fs::read_to_string(&path).unwrap();
+    let missing = names
+        .lines()
+        .filter(|line| line.split_whitespace().next() != Some("Lattice"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, missing).unwrap();
+    let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
+    assert!(
+        error.contains("Twist requires a Lattice definition"),
+        "{error}"
+    );
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+// Inspect the first global direct SR solve before later stochastic decisions
+// can hide a change in the sampler or in the gathered columns.
+fn twist_step(path: &Path, cfg: &OptConfig) -> (Vec<i32>, Vec<u32>, Vec<f64>) {
+    let model = Model::prepare_for_execution(
+        ExpertInput::parse_namelist(path).unwrap(),
+        cfg,
+        false,
+        None,
+        true,
+    )
+    .unwrap();
+    let devices = partition::devices(cfg).unwrap();
+    let [root, peer] = Links::pair();
+    std::thread::scope(|scope| {
+        let replica = model.clone();
+        let other = scope.spawn(move || {
+            let mut engine = CudaEngine::open(devices[1]).unwrap();
+            let mut worker = Worker::new(&mut engine, replica, cfg, 1, WALKERS).unwrap();
+            worker.step(&mut engine, peer, 0).unwrap();
+        });
+        let mut engine = CudaEngine::open(devices[0]).unwrap();
+        let mut worker = Worker::new(&mut engine, model, cfg, 0, WALKERS).unwrap();
+        worker.step(&mut engine, root, 0).unwrap();
+        other.join().unwrap();
+        let live = &mut worker.live;
+        let labels = live.resident.snapshot(&mut engine).unwrap().ele;
+        with_raw_exec(&mut engine, "split.opt.twist", |exec| {
+            let mut buf = exec.alloc_bytes(256)?;
+            live.resident.rng.fill_u32(exec, &mut buf, 64)?;
+            let next = download::<u32>(exec, &buf, 64)?;
+            let b = &live.buffers;
+            let n = live.model.np;
+            let mut sr = Vec::new();
+            for (buffer, len) in [
+                (&b.gram, n * n),
+                (&b.ho, n),
+                (&b.mean, n + 1),
+                (&b.parameters, n),
+            ] {
+                sr.extend(download::<f64>(exec, buffer, len)?);
+            }
+            Ok((labels, next, sr))
+        })
+        .unwrap()
+    })
+}
+
+#[test]
+#[ignore = "requires two CUDA devices for Twist and direct SR"]
+fn two_gpu_opt_twist_preserves_direct_sr_and_restart() {
+    let path = input("opt-twist", 1, 2);
+    let cfg = OptConfig {
+        samples_per_walker: 3,
+        ..config()
+    };
+    let restart = || {
+        run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(&path).unwrap(), cfg.clone())
+            .unwrap()
+    };
+    let plain_step = twist_step(&path, &cfg);
+    let plain = restart();
+    crate::opt::physcal::add_twist(&path);
+    let measured_step = twist_step(&path, &cfg);
+    assert_eq!(measured_step.0, plain_step.0);
+    assert_eq!(measured_step.1, plain_step.1);
+    // Twist is a PhysCal observable. Direct Opt keeps identical reduction
+    // order and the usual fixed-seed repeatability bound.
+    close("Twist SR", &measured_step.2, &plain_step.2, 1e-12, 1e-12);
+    let measured = restart();
+    same(&measured, &plain);
+    same(&run_gpu_para_opt_from_namelist(&path, cfg).unwrap(), &plain);
+    let a = measured.restart.unwrap();
+    let b = plain.restart.unwrap();
+    assert_eq!((a.steps, b.steps), (WINDOW, WINDOW));
+    close(
+        "Twist restart",
+        a.triples.as_flattened(),
+        b.triples.as_flattened(),
+        1e-12,
+        1e-12,
+    );
+    close(
+        "Twist final diagnostics",
+        &[a.final_energy_imag, a.final_energy_squared],
+        &[b.final_energy_imag, b.final_energy_squared],
+        1e-12,
+        1e-12,
+    );
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
 #[ignore = "requires two CUDA devices for the four-electron projected pair trajectory"]
 fn two_gpu_pair_refactor_trajectory() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))

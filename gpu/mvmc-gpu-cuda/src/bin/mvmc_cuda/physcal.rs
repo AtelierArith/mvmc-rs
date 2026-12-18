@@ -14,6 +14,7 @@ For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed
 Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
 NSplitSize=2 uses two visible GPUs for ordinary real normal --c-bins with paths 0-2 or 4-6,
 at least two projection planes and at least two walkers dividing NVMCSample.
+Twist uses the Lattice site coordinates and writes one indexed file per bin.
 Local spins require path 1 or 2, pure spins require 2 (exchange only).
 Real RBM requires path 0 or 1. DH2 and DH4 are supported.
 OptTrans weights are fixed at their input values for these indexed bins.

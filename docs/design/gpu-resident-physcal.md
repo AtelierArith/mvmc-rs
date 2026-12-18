@@ -316,7 +316,7 @@ Set `NSplitSize=2` in modpara and run
 Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
 planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 with
-no Twist, reweighting or sampler repair. With local spins, use path 1 or 2. If
+no reweighting or sampler repair. With local spins, use path 1 or 2. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
 from hopping. Exchanges on paths 1 and 2 preserve local single occupancy.
 Path 2 supports the default exchange rule or exchange-only `InUpdateWeight`
@@ -329,6 +329,24 @@ fields of the corresponding live walkers. The normalized restart weights stay
 fixed on both samplers and both observation states. A contiguous split
 may cut through an OptTrans sector. Each owned plane uses its full signed
 weight before the common overlap is reduced. For direct Opt see [two-device optimization](gpu-resident-opt.md#two-device-direct-opt-1244).
+
+With `Lattice` and `Twist` (#1262), each measurement shard evaluates the
+complex phase on its own walkers. The bin writer combines the real and
+imaginary means in proportion to the number of walkers on each device.
+It computes magnitude and phase after combining the two means and writes
+`zvo_twist_001.dat`, `zvo_twist_002.dat` and so on for the default prefix.
+Direct Opt accepts the same input and leaves the observables to PhysCal.
+
+On two RTX 3060 cards, the four-site `guide_809` input with `NLanczosMode 0`,
+no guide epsilon, 33 walkers, `NVMCSample 99`, `NVMCWarmUp 2` and two bins
+used a four-site chain with coordinates 0 through 3. Operator 0 used
+1/16 along x for down spins and operator 1 used −1/32 for up spins,
+with all other coefficients zero. With `MVMC_GPU_SPLIT_METRICS=1`
+and `--walkers 33 --c-bins -b`, the second bin downloaded 6,412 bytes
+per device compared with 6,380 without Twist. Both runs used 12 uploads,
+14 downloads and four stream synchronizations per GPU. The largest
+absolute difference from the single-device run over both bins and all
+four columns was 2.23 × 10⁻¹⁶.
 
 Each device initializes the full chain with the same XORWOW seed and fills
 the same proposal tape. On each hop each device computes its own contiguous
