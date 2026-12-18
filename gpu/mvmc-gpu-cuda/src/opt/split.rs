@@ -1,6 +1,7 @@
 //! Two-device direct Opt. Each sampler owns a plane range. Each observation
 //! shard instead owns a walker range. Only the root owns the global SR solve.
 use super::*;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 use mvmc_core::parallel::partition_range;
 use tenferro_ext::raw_exec::{raw_exec_counters, DeviceExchange, ExchangeMetrics};
 use tenferro_tensor::Result as TensorResult;
@@ -145,10 +146,7 @@ impl Worker {
         let mut live = State::prepare_with_derivatives(engine, model, &local, rank == 0)?;
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
-        let packet = with_raw_exec(engine, "mvmc.opt.split.packet", |exec| {
-            exec.alloc_f64(live.model.nq * walkers * live.model.lanes())
-        })
-        .map_err(|e| e.to_string())?;
+        let packet = partition::packet(engine, &live.model, walkers)?;
         let shard = measure::Shard::prepare(engine, live.model.clone(), config, rank, walkers)?;
         let broadcast = broadcast::Broadcast::prepare(engine, &live, rank)?;
         Ok(Self {
@@ -171,7 +169,7 @@ impl Worker {
     ) -> TensorResult<(ExchangeMetrics, ExchangeMetrics)> {
         with_raw_exec(engine, "mvmc.opt.split.observe", |exec| {
             let live = &mut self.live;
-            let owned = partition_range(live.model.nq, 2, self.rank);
+            let owned = partition::planes(live.model.nq, self.rank);
             let mut proposals = partition::bind(exec, &live.resident, sampling, owned.clone())?;
             let mut columns = self.shard.bind(exec, observations)?;
             let walkers = live.resident.sampler.geom.walkers;

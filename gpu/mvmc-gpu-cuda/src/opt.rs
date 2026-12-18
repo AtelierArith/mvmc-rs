@@ -1043,7 +1043,9 @@ impl State {
                         factor_args.push(p(&s.occ)?);
                     } else {
                         factor_args.push(Arg::I(
-                            (m.data.modpara.lanczos_mode > 0 && m.data.modpara.vmc_calc_mode == 1)
+                            ((m.data.modpara.lanczos_mode > 0
+                                && m.data.modpara.vmc_calc_mode == 1)
+                                || (m.nq == 1 && m.data.modpara.vmc_calc_mode == 0))
                                 .into(),
                         ));
                     }

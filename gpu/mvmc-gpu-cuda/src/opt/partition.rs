@@ -7,8 +7,8 @@ use tenferro_gpu::cuda::CudaDeviceId;
 pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
     let (walkers, _, _) = State::sampling_lengths(model, config)?;
     let p = &model.data.modpara;
-    if walkers < 2 || model.nq == 0 || (model.nq == 1 && p.vmc_calc_mode != 1) {
-        return Err("NSplitSize=2 requires walkers >= 2 and at least one QP plane for PhysCal or two for Opt".into());
+    if walkers < 2 || model.nq == 0 {
+        return Err("NSplitSize=2 requires walkers >= 2 and at least one QP plane".into());
     }
     // Model preparation already checks the orbital, update path and local
     // spin combination. Both ranks use the same proposal and decision rules.
@@ -43,6 +43,28 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
         .and_then(|v| v.checked_mul(8 * model.lanes()))
         .ok_or("NSplitSize=2 projection exchange size overflow")?;
     Ok(walkers)
+}
+
+/// Both samplers evaluate a lone plane locally. The observation shards
+/// still partition walkers and share one reduction or SR solve.
+pub(super) fn planes(nq: usize, rank: usize) -> Range<usize> {
+    if nq == 1 {
+        0..1
+    } else {
+        mvmc_core::parallel::partition_range(nq, 2, rank)
+    }
+}
+
+pub(super) fn packet(
+    engine: &mut CudaEngine,
+    model: &Model,
+    walkers: usize,
+) -> Result<DeviceBuffer, String> {
+    let count = if model.nq == 1 { 0 } else { model.nq };
+    with_raw_exec(engine, "split.packet", |exec| {
+        exec.alloc_f64(count * walkers * model.lanes())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Copy the contiguous C sample range before factoring the detached state.

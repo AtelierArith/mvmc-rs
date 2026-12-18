@@ -26,7 +26,7 @@ same compute capability. The CLI records both ordinals in `sampling.txt`.
 The ordinary API and the restart API share the driver.
 
 This mode supports fixed-particle real and complex normal and general orbitals, direct SR
-(`NSRCG=0`), at least two walkers and two projection
+(`NSRCG=0`), at least two walkers and one or more projection
 planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
 apply, including paths 0–2 and 4–6 for normal orbitals and 0–5 for general orbitals. Each sampler keeps a full replica and uses
 immediate updates. The extra observation state increases device memory use.
@@ -55,6 +55,35 @@ without reading proposals or solving SR.
 Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
 `cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_)' --test-threads 1`.
 They exercise a 1+2 plane split and 16+17 walker split.
+
+#### Single-plane direct Opt (#1302)
+
+With one plane both devices run the same local sampler (#1298). Each
+observes its own walker range. Derivative gathering, tenferro Gram and
+energy products, the global direct solve and parameter broadcast are
+unchanged. There is no proposal traffic between devices.
+
+For real single-plane Opt on either device count, initialization uses the
+real Lanczos inverse check (#1304). On the four-site real input, occupying
+sites 0 and 1 with both spins gave a rounded Pfaffian of −1.78 × 10⁻¹⁵
+and a maximum inverse entry of 2.25 × 10¹⁵ before the first proposal.
+Retry the initial draw if the rounding bound for a unit diagonal entry
+of A times its inverse reaches one. The bound is the absolute dot product
+sum times n u / (1 − n u), with u = 2⁻⁵³. This leaves subsequent rebuilds
+and acceptance decisions unchanged.
+
+Using the [C 1.5.0 input variants](../../tests/fixtures/lanczos2_809/GROUPED_OPT.md)
+with 99 GPU samples, run resident-opt with
+`--walkers 33 --samples-per-walker 3 --seed 79`. Across real and complex
+inputs, both NStore settings and both reweight settings, the largest
+absolute difference in numeric output between one and two RTX 3060s was
+below 1.34 × 10⁻¹⁵ over three steps and 4.89 × 10⁻¹⁵ over three more
+from each run's restart file. Each device made four uploads, four
+downloads and four synchronizations per step. The root uploaded 7,360
+bytes for real and 28,576 for complex input, plus 408 with reweighting.
+It downloaded 152 and 288 bytes respectively. The peer reversed these
+directions.
+
 
 #### BackFlow on two devices (#1277)
 
@@ -1267,11 +1296,12 @@ recovery of the accepted Julia GPU reference (Julia-mVMC `7314015`):
 
 - **Validity.** A device mask `valid[w][q]` marks a plane valid when its
   factorization has no zero pivot and a finite nonzero Pfaffian
-  (`cuda_batched_inverse.jl:68`). The tests are exact; there is no conditioning
+  (`cuda_batched_inverse.jl:68`). The rebuild tests are exact and have no conditioning
   threshold. An invalid plane publishes `Pf = 0`, and no all-valid path reads its
   inverse storage. A rebuild publishes a walker whenever its total overlap is
   finite and nonzero. Initialization still resamples walkers with any invalid
-  plane (`cuda_initial_sampling.jl:118-153`).
+  plane (`cuda_initial_sampling.jl:118-153`). Initial real single-plane Opt also
+  checks inverse conditioning (#1304).
 - **Hops.** All-valid walkers use the inverse ratio and rank-two updates.
   - An accept whose candidate Pfaffian in some plane is zero or nonfinite
     refactors the walker inside the hop kernel instead of updating

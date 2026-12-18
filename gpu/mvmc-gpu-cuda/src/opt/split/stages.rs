@@ -10,6 +10,7 @@ use crate::opt::{
 
 mod complex;
 mod fsz;
+mod one_plane;
 
 struct Products {
     weights: Vec<f64>,
@@ -158,6 +159,9 @@ fn replay(
         (general && links.is_none()).then(|| fsz::Reference::new(&mut engine, &mut worker.live));
     let mut cpu = (!general && worker.live.model.complex && links.is_none())
         .then(|| complex::Reference::new(&mut engine, &mut worker.live));
+    let mut real_cpu =
+        (worker.live.model.nq == 1 && !general && !worker.live.model.complex && links.is_none())
+            .then(|| one_plane::Reference::new(&mut engine, &mut worker.live));
     let parameters = if let Some(links) = links {
         let (sampling, gather) = worker
             .observe(
@@ -168,7 +172,11 @@ fn replay(
                 supplied.then_some(words.as_slice()),
             )
             .unwrap();
-        assert_eq!(sampling.exchanges, (hops * windows) as u64);
+        if worker.live.model.nq == 1 {
+            assert_eq!(sampling, ExchangeMetrics::default());
+        } else {
+            assert_eq!(sampling.exchanges, (hops * windows) as u64);
+        }
         assert_eq!(gather.exchanges, windows as u64);
         Some(links.parameters)
     } else {
@@ -181,6 +189,9 @@ fn replay(
                 live.resident.advance(&mut engine).unwrap();
             }
             if let Some(cpu) = &mut cpu {
+                cpu.window(&mut engine, live);
+            }
+            if let Some(cpu) = &mut real_cpu {
                 cpu.window(&mut engine, live);
             }
             if let Some(cpu) = &mut general_cpu {
@@ -201,7 +212,7 @@ fn replay(
     let live = &mut worker.live;
     let labels = live.resident.snapshot(&mut engine).unwrap().ele;
     let accepted = live.resident.accepted(&mut engine).unwrap();
-    let packets = if projected != 0 || live.model.complex || general {
+    let packets = if projected != 0 || live.model.complex || general || live.model.nq == 1 {
         if projected != 0 {
             tests::assert_projected(&live.model, &labels);
         }
@@ -360,6 +371,9 @@ fn replay(
             }
             if let Some(cpu) = &cpu {
                 cpu.check(&live.model, p, &x);
+            }
+            if let Some(cpu) = &real_cpu {
+                cpu.check(p);
             }
             if let Some(cpu) = &general_cpu {
                 cpu.check(&live.model, p, &x);

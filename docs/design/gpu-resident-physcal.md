@@ -568,7 +568,7 @@ per-hop transfers without duplicating terms in the wave function. The
 two GPUs still measure disjoint walker ranges. In the classical second
 step they exchange one FP64 energy sum each per bin before centering.
 This includes [pure-spin exchange on path 2](gpu-hubbard-lanczos.md#second-step-exchange-1024).
-Two-device direct Opt still requires two or more planes (#1302).
+The [single-plane direct Opt driver](gpu-resident-opt.md#single-plane-direct-opt-1302) uses the same sampler.
 
 The [C MPI comparison](../../tests/fixtures/lanczos2_809/GROUPED.md)
 covers the empty projection rank. GPU tests replay the 512 saved C rows
