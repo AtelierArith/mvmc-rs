@@ -2,7 +2,7 @@
 use super::*;
 use crate::opt::{physcal::projected_tests::upload_saved_samples, tests::close};
 
-fn input_path(complex: bool) -> PathBuf {
+pub(in crate::opt::physcal) fn input_path(complex: bool) -> PathBuf {
     let root = fsz::fixture();
     let kind = if complex { "complex" } else { "real" };
     let path = edited_from(

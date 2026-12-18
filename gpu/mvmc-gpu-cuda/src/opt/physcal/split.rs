@@ -24,6 +24,12 @@ mod fsz;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod fsz_complex;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod fsz_pl_records;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod fsz_pl_reject;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod fsz_pl_tape;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod guide_records;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod guide_tape;

@@ -173,8 +173,19 @@ impl Shard {
         let mut values = vec![0.; self.measurement.output_len];
         self.measurement
             .download_measurement(exec, &self.state, &mut values)?;
-        self.measurement.validate_means(&self.state, &values)?;
+        // The C rejection limit is collective. An empty shard can still
+        // contribute to a valid bin on the other device.
+        self.measurement.validate_finite(&self.state, &values)?;
         Ok(values)
+    }
+
+    #[cfg(all(test, feature = "two-gpu-tests"))]
+    pub(super) fn inject_nonfinite(&mut self, local_index: usize) {
+        self.measurement
+            .lanczos
+            .as_mut()
+            .unwrap()
+            .inject_fsz_nonfinite = Some(local_index);
     }
 
     pub(super) fn combine(&self, local: &mut [f64], other: &[f64]) -> Result<(), String> {
@@ -195,7 +206,14 @@ impl Shard {
         combine_means(&mut local[..means], &other[..means], self.walkers)?;
         let guided = self.state.resident.guide_scale > 0.;
         let stats = self.measurement.lanczos_offset + lanczos::OUTPUT;
+        let checked = self.state.model.fsz && self.measurement.lanczos.is_some();
+        if checked {
+            merge_rejections(&mut local[stats..], &other[stats..], self.walkers);
+        }
         for (j, (left, right)) in local.iter_mut().zip(other).enumerate().skip(means) {
+            if checked && (stats + 2..stats + 8).contains(&j) {
+                continue;
+            }
             // The guide counters and weight moments are additive. An empty
             // range can retain +inf for the minimum until the global audit.
             if guided && j == stats + 6 {
@@ -210,6 +228,11 @@ impl Shard {
             if !left.is_finite() {
                 return Err("nonfinite combined split PhysCal measurement".into());
             }
+        }
+        if checked {
+            self.measurement
+                .validate_means(&self.state, local)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -226,6 +249,34 @@ impl Shard {
         // recover Wc from the number of windows.
         self.measurement
             .write_bin(values, live, &mut self.report, bin, output, binary)
+    }
+}
+
+// Each shard records the first three rejections in local sample order.
+// Recover window-major indices before selecting the global first three.
+// The separate checked/rejected counters are summed with other bin totals.
+fn merge_rejections(left: &mut [f64], right: &[f64], walkers: usize) {
+    let mut entries = [(usize::MAX, 0.); 6];
+    for (rank, stats) in [&*left, right].into_iter().enumerate() {
+        let range = partition_range(walkers, 2, rank);
+        for (i, &[index, reason]) in stats[2..8]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(stats[1] as usize)
+            .enumerate()
+        {
+            let index = index as usize;
+            let global = index / range.len() * walkers + range.start + index % range.len();
+            entries[3 * rank + i] = (global, reason);
+        }
+    }
+    entries.sort_unstable_by_key(|&(index, _)| index);
+    for (slot, (index, reason)) in left[2..8].as_chunks_mut::<2>().0.iter_mut().zip(entries) {
+        if index == usize::MAX {
+            break;
+        }
+        *slot = [index as f64, reason];
     }
 }
 
@@ -248,6 +299,15 @@ fn combine_means(local: &mut [f64], other: &[f64], walkers: usize) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_bin_orders_rejections_across_uneven_windows() {
+        // With 2+3 walkers the shard-local samples 1,2,5 are global
+        // samples 1,5,11. The peer contributes 2,4,8 in between.
+        let mut root = [6., 3., 1., 0., 2., 1., 5., 1.];
+        merge_rejections(&mut root, &[9., 3., 0., 1., 2., 0., 3., 0.], 5);
+        assert_eq!(&root[2..], &[1., 0., 2., 1., 4., 0.]);
+    }
 
     #[cfg(feature = "two-gpu-tests")]
     #[test]

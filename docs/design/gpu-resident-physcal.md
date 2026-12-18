@@ -398,8 +398,8 @@ For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
 `NLanczosMode 1` or `2`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
 optional reweighting or guide sampling as described below. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
-General orbitals, BackFlow,
-and higher steps are outside this split Lanczos path.
+General orbitals support mode 1 as described below. BackFlow and higher
+steps are outside this split Lanczos path.
 
 Both devices refresh the live sampler at the measurement boundary.
 Each observation shard computes H and H² on all projection planes for
@@ -504,6 +504,35 @@ the two bins, respectively. The largest absolute differences were below
 1.43 × 10⁻¹⁴ in the guide diagnostics and 4.09 × 10⁻¹⁴ in the fitted
 results. Each device used 13 uploads (6,348 bytes), 15 downloads
 (6,992 bytes) and five synchronizations in the second bin.
+
+#### General-orbital Lanczos (#1291)
+
+Use classical mode 1 and path 0 with [the FSZ restrictions](gpu-hubbard-lanczos.md#fsz-numerical-rejection-1006).
+Fixed and free spin sectors support real and complex inputs. The free
+sector permits spin-changing Transfer. Reweighting, guide sampling,
+OptTrans, RBM, Twist and BackFlow are excluded here.
+
+The existing tenferro device exchange supplies valid row counts for
+support blocks. The host combines checked and rejected counts across
+devices before applying the 1% limit. A device with no surviving rows
+can contribute to a valid bin. The first three diagnostics retain their
+causes in global window and walker order, including uneven splits.
+
+On two RTX 3060s, compare the four fixed/free and real/complex combinations
+in [fsz_lanczos_809](../../tests/fixtures/fsz_lanczos_809) using the complex
+orbital file for the additional complex fixed case. Set NMPTrans to −2
+with identity and a one-site translation (weights 1 and 0.375, negative
+wrap sign), NVMCSample to 99, NDataQtySmp to 2 and NLanczosSupportMode
+to 1. Run resident-physcal with `--walkers 33 --c-bins --seed 79` for
+NSplitSize 1 and 2. The largest absolute differences in finite QQQQ,
+support and fitted fields were below 5.69 × 10⁻¹⁴, 1.07 × 10⁻¹⁴ and
+5.78 × 10⁻¹⁵ respectively. Both runs flagged the second real fixed bin
+as biased-diagnostic-only (M02 ≈ 7.679, M11 ≈ 1.876). Its fit is
+unreliable. All other bins passed the experimental support check.
+
+In bin two each device issued 13 uploads, 15 downloads and five
+synchronizations. Upload/download bytes were 3,180/3,920 for real
+and 6,348/7,328 for complex inputs.
 
 ### Complex normal orbitals on two devices (#1267)
 
