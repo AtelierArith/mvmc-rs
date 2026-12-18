@@ -394,11 +394,11 @@ Initial device setup is outside these counts.
 
 ### Two-device first Lanczos step (#1281)
 
-For real normal orbitals, `--c-bins` supports `NSplitSize 2` with
+For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
 `NLanczosMode 1`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
 `DLanczosGuideEps 0` and `reweight 0`. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
-Guided and reweighted rows, complex or general orbitals, BackFlow,
+Guided and reweighted rows, general orbitals, BackFlow,
 corrected Greens and higher steps are outside this split Lanczos path.
 
 Both devices refresh the live sampler at the measurement boundary.
@@ -426,6 +426,22 @@ After warmup each device used 12 uploads (6,336 bytes), 14 downloads
 (6,764 bytes) and four synchronizations per bin. The existing tenferro
 exchange sends the proposal planes. Only the terminal download carries
 the extra 48 doubles per device for Lanczos.
+
+#### Complex normal orbitals (#1283)
+
+The same global block index selects the imaginary M02 sums. These use
+the imaginary part of H² before conjugation. The peer transfers the
+total and 16 block entries in the terminal download. The existing
+tenferro exchange and fused reduction need no additional synchronization.
+
+For the complex CLI check use `guide_809/complex` with its sibling inputs,
+`TransSym ../qptransidx.def`, `NMPTrans 4`, `NLanczosMode 1` and
+`NLanczosSupportMode 1`. Use the same two 99-sample bins and seed as
+above. Both runs reported an inconclusive second bin in experimental
+mode. The largest absolute differences were 7.11 × 10⁻¹⁵ for QQQQ,
+4.89 × 10⁻¹⁵ for finite support fields and 5.56 × 10⁻¹⁶ for fitted
+output. Each device used 12 uploads (12,672 bytes), 14 downloads
+(13,676 bytes) and four synchronizations in the second bin.
 
 ### Complex normal orbitals on two devices (#1267)
 
