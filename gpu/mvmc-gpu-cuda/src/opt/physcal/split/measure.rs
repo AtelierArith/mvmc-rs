@@ -82,7 +82,7 @@ impl Shard {
         // Propagate a failed live refresh even on the final window of the bin.
         self.state.copy_sampled_logs(exec, live, self.first)?;
         // Match the single-device refresh before the next sampling interval.
-        let refresh = Measurement::refresh_real(&live.model) || self.measurement.lanczos.is_some();
+        let refresh = self.measurement.refresh_sampler(live);
         if refresh {
             live.rebuild_all(exec, &module)?;
         }
@@ -206,7 +206,7 @@ impl Shard {
         combine_means(&mut local[..means], &other[..means], self.walkers)?;
         let guided = self.state.resident.guide_scale > 0.;
         let stats = self.measurement.lanczos_offset + lanczos::OUTPUT;
-        let checked = self.state.model.fsz && self.measurement.lanczos.is_some();
+        let checked = self.measurement.checks_rows(&self.state);
         if checked {
             merge_rejections(&mut local[stats..], &other[stats..], self.walkers);
         }

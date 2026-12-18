@@ -555,6 +555,18 @@ impl Measurement {
         !model.complex && (model.nj != model.ncharge || model.data.modpara.nsp_gauss_leg > 1)
     }
 
+    fn refresh_sampler(&self, state: &State) -> bool {
+        // Weighted BackFlow refactors a detached copy and keeps the live
+        // sampler's log amplitude and accepted move count across windows.
+        Self::refresh_real(&state.model)
+            || (self.lanczos.is_some()
+                && !(state.resident.backflow.is_some() && state.buffers.reweight.is_some()))
+    }
+
+    fn checks_rows(&self, state: &State) -> bool {
+        self.lanczos.is_some() && (state.model.fsz || state.resident.backflow.is_some())
+    }
+
     fn observe(
         &self,
         exec: &RawExec<'_, '_>,
@@ -568,7 +580,6 @@ impl Measurement {
         // rank updates (#746). Refresh on device, as for SpinJastrow
         // (#851) and first Lanczos, before forming any Green ratios.
         let model = &state.model;
-        let refresh_real = Self::refresh_real(model);
         let weighted = self.lanczos.as_ref().and_then(|ls| ls.weighted.as_ref());
         let guide = weighted.filter(|_| state.resident.guide_scale > 0.);
         if let Some(g) = guide {
@@ -585,12 +596,7 @@ impl Measurement {
                 )?;
             }
         }
-        // Preserve the existing BackFlow detached path. Ordinary reweighting
-        // leaves the refresh schedule unchanged, including the accept counter.
-        let refresh = refresh_real
-            || (self.lanczos.is_some()
-                && !(state.resident.backflow.is_some() && state.buffers.reweight.is_some()));
-        state.prepare_observation(exec, &module, refresh)?;
+        state.prepare_observation(exec, &module, self.refresh_sampler(state))?;
         if let Some(drift) = &self.drift {
             drift.observe(exec, state, self.drift_ptr(exec)?, window)?;
         }
@@ -762,8 +768,7 @@ impl Measurement {
         let mut output = vec![0.0f64; self.means.byte_len() / size_of::<f64>()];
         let mut drift = None;
         let guided = state.resident.guide_scale > 0.;
-        let checked_rows =
-            (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
+        let checked_rows = self.checks_rows(state);
         let measured = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let lanes = state.model.lanes();
             drift = self.download_measurement(exec, state, &mut output)?;

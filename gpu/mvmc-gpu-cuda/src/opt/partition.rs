@@ -27,10 +27,9 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
             || !matches!(p.lanczos_mode, 1 | 2)
             || p.lanczos_step != 1
             || p.lanczos_estimator_mode != 0
-            || (model.fsz && p.lanczos_mode != 1)
-            || model.data.backflow.is_some())
+            || ((model.fsz || model.data.backflow.is_some()) && p.lanczos_mode != 1))
     {
-        return Err("NSplitSize=2 Lanczos requires classical first-step PhysCal without BackFlow, mode 1 for general orbitals or mode 1 or 2 for normal orbitals".into());
+        return Err("NSplitSize=2 Lanczos requires classical first-step PhysCal, mode 1 for BackFlow or general orbitals and mode 1 or 2 otherwise".into());
     }
     walkers
         .checked_mul(model.nq)

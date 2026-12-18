@@ -12,6 +12,12 @@ use tenferro_ext::raw_exec::DeviceExchange;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod backflow;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod bf_pl_records;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod bf_pl_reject;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod bf_pl_tape;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 pub(in crate::opt) mod bf_records;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod corrected_records;
