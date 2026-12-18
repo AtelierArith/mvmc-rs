@@ -99,6 +99,12 @@ impl Budget {
         })
     }
 
+    fn include_cg(&mut self, layout: &super::cg::Layout) {
+        let (fixed, walker) = layout.bytes();
+        self.fixed += fixed;
+        self.walker += walker;
+    }
+
     fn per_walker(&self, count: usize) -> Result<u128, String> {
         let capacity = tape_hops(count, self.hops, self.words)?;
         Ok(self.walker + 4 * self.words as u128 * capacity as u128)
@@ -137,9 +143,13 @@ pub(super) fn preflight<B: Engine + ?Sized>(
     m: &Model,
     derivatives: bool,
     hops: usize,
+    cg: Option<&super::cg::Layout>,
     windows: usize,
 ) -> Result<(), String> {
-    let budget = Budget::new(g, m, derivatives, hops, windows)?;
+    let mut budget = Budget::new(g, m, derivatives, hops, windows)?;
+    if let Some(layout) = cg {
+        budget.include_cg(layout);
+    }
     // SAFETY: query the active tenferro CUDA context only. No allocations,
     // borrowed pointers or queued operations outlive this scope.
     let (free, _) = unsafe {
@@ -252,6 +262,55 @@ mod tests {
             32 * 8 * (4 * 256 * 256 + 2 - (8 * 256 + 9)) + 8
         );
         assert_eq!(complex.fixed - real.fixed, 8 * 32 * 512 * 512);
+    }
+
+    #[test]
+    fn memory_cg_tracks_vectors_traces_windows_and_step_status() {
+        let config = OptConfig {
+            nsteps: 7,
+            samples_per_walker: 3,
+            ..Default::default()
+        };
+        for (complex, input_complex) in [(false, false), (true, true), (true, false)] {
+            let mut m = if input_complex {
+                Model::prepare(
+                    &Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/complex/hubbard_complex_L16/namelist.def"),
+                    &config,
+                )
+                .unwrap()
+            } else {
+                model(&config)
+            };
+            m.data.modpara.nsrcg = 2;
+            m.complex = complex;
+            let lanes = if complex { 2u128 } else { 1 };
+            let components = lanes * m.np as u128;
+            for (max_iter, fallback) in [(0, false), (123, true)] {
+                m.data.modpara.nsr_opt_cg_max_iter = max_iter;
+                m.data.modpara.nsrcg_fallback = fallback;
+                let limit = if max_iter > 0 {
+                    123
+                } else if input_complex {
+                    components
+                } else {
+                    m.np as u128
+                };
+                let layout = super::super::cg::Layout::new(&m, &config).unwrap();
+                let traces = if fallback { 2 } else { 1 };
+                let g = geometry(64);
+                let mut budget = Budget::new(g, &m, true, 0, 3).unwrap();
+                let before = (budget.fixed, budget.walker);
+                budget.include_cg(&layout);
+                assert_eq!(
+                    (budget.fixed - before.0, budget.walker - before.1),
+                    (
+                        60 * components + 96 + 8 * 7 + 8 * traces * (limit + 1),
+                        8 * lanes * 3
+                    )
+                );
+            }
+        }
     }
 
     #[test]

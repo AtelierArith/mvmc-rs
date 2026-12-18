@@ -73,24 +73,61 @@ pub(super) fn rescale_block(
     (nproj > 0 && start >= nproj && end > start).then_some((start, end))
 }
 
-impl CgBuffers {
-    pub fn allocate(
-        exec: &RawExec<'_, '_>,
-        np: usize,
-        rows: usize,
-        steps: usize,
-        limit: usize,
-        fallback: bool,
-    ) -> tenferro_tensor::Result<Self> {
-        let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
+/// Dimensions shared by preflight and allocation, including both solve traces.
+pub(super) struct Layout {
+    np: usize,
+    rows_per_walker: usize,
+    steps: usize,
+    limit: usize,
+    trace: usize,
+}
+
+impl Layout {
+    pub fn new(m: &super::Model, config: &super::OptConfig) -> Result<Self, String> {
+        let p = &m.data.modpara;
+        let np = m.sr_dimension();
+        let limit = iteration_limit(
+            p.nsr_opt_cg_max_iter,
+            if m.real_backflow_cg() { m.np } else { np },
+        )?;
         Ok(Self {
+            np,
+            rows_per_walker: m.lanes() * config.samples_per_walker,
+            steps: config.nsteps,
+            limit,
+            trace: (limit + 1) * (1 + usize::from(p.nsrcg_fallback)),
+        })
+    }
+
+    pub fn bytes(&self) -> (u128, u128) {
+        let np = self.np as u128;
+        // Six vectors, O diagonal, solver state, residuals, active indices,
+        // integer state and two per-step status arrays. Only y scales with walkers.
+        let fixed = 8 * (7 * np + 8 + self.trace as u128) + 4 * (np + 8 + 2 * self.steps as u128);
+        (fixed, 8 * self.rows_per_walker as u128)
+    }
+
+    pub fn allocate(
+        &self,
+        exec: &RawExec<'_, '_>,
+        walkers: usize,
+    ) -> tenferro_tensor::Result<CgBuffers> {
+        let Self {
+            np,
+            rows_per_walker,
+            steps,
+            limit,
+            trace,
+        } = *self;
+        let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
+        Ok(CgBuffers {
             vec: exec.alloc_f64(6 * np)?,
             active: alloc_i32(np)?,
             st: exec.alloc_f64(8)?,
             ist: alloc_i32(8)?,
-            y: exec.alloc_f64(rows)?,
+            y: exec.alloc_f64(rows_per_walker * walkers)?,
             oodiag: exec.alloc_f64(np)?,
-            trace: exec.alloc_f64((limit + 1) * (1 + usize::from(fallback)))?,
+            trace: exec.alloc_f64(trace)?,
             iterations: alloc_i32(steps)?,
             fallback: alloc_i32(steps)?,
             limit,

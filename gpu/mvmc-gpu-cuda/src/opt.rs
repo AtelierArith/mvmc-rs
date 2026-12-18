@@ -635,12 +635,16 @@ impl State {
         let n = geom.n;
         let lanes = model.lanes();
         let sr = model.sr_dimension();
+        let cg_layout = (derivatives && model.data.modpara.nsrcg != 0)
+            .then(|| cg::Layout::new(&model, config))
+            .transpose()?;
         memory::preflight(
             backend,
             geom,
             &model,
             derivatives,
             warmup.max(interval),
+            cg_layout.as_ref(),
             if derivatives {
                 config.samples_per_walker
             } else {
@@ -703,20 +707,8 @@ impl State {
             &model.parameters[lanes * model.nproj..lanes * (model.nproj + model.nrbm)],
             model.nneuron,
         )?;
-        let cg_limit = if derivatives && model.data.modpara.nsrcg != 0 {
-            Some(cg::iteration_limit(
-                model.data.modpara.nsr_opt_cg_max_iter,
-                if model.real_backflow_cg() {
-                    model.np
-                } else {
-                    sr
-                },
-            )?)
-        } else {
-            None
-        };
         let tenferro_products = derivatives
-            && cg_limit.is_none()
+            && cg_layout.is_none()
             && tenferro_products_available(backend).map_err(|error| error.to_string())?;
         let buffers = with_raw_exec(backend, "mvmc.opt.prepare", |exec| {
             // SR runs on C's 2*NPara real components in complex mode, on the
@@ -798,20 +790,10 @@ impl State {
                 initial_scratch: alloc_i32(w * (n + model.ns))?,
                 candidate: alloc_i32(w)?,
                 remaining: alloc_i32(1)?,
-                cg: match cg_limit {
-                    Some(limit) => {
-                        let fallback = model.data.modpara.nsrcg_fallback;
-                        Some(cg::CgBuffers::allocate(
-                            exec,
-                            np,
-                            lanes * samples,
-                            config.nsteps,
-                            limit,
-                            fallback,
-                        )?)
-                    }
-                    None => None,
-                },
+                cg: cg_layout
+                    .as_ref()
+                    .map(|layout| layout.allocate(exec, w))
+                    .transpose()?,
             })
         })
         .map_err(|e| e.to_string())?;
