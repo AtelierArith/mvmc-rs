@@ -197,6 +197,8 @@ impl Worker {
             columns.finish()?;
             if self.rank == 0 {
                 let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                // All windows and both ranks now share one physical sample order.
+                live.finish_all_weights(exec, &module, true)?;
                 live.capture_energy(exec, &module, step)?;
                 live.direct_means(exec, &module)?;
             }
@@ -239,3 +241,6 @@ mod tests;
 
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod stages;
+
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod weighted;

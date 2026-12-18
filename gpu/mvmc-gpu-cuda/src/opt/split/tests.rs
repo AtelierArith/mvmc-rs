@@ -72,6 +72,16 @@ pub(super) fn input(tag: &str, update: usize, ranks: usize) -> PathBuf {
     path
 }
 
+pub(super) fn reweight_input(tag: &str, update: usize, ranks: usize) -> PathBuf {
+    let path = input(tag, update, ranks);
+    apply_orbitals(&path);
+    let controls = path.with_file_name("modpara.def");
+    let text = fs::read_to_string(&controls).unwrap();
+    fs::write(controls, format!("{}\nreweight 1\n", text.trim_end())).unwrap();
+    crate::opt::physcal::add_twist(&path);
+    path
+}
+
 pub(super) fn opttrans_input(tag: &str, update: usize, ranks: usize) -> PathBuf {
     let path = input(tag, update, ranks);
     // Three optimized sectors times three fixed translations. The 4+5
@@ -376,6 +386,7 @@ fn cpu_step(
     device: Option<(Vec<f64>, Vec<f64>)>,
     theta: &[f64],
     hops: usize,
+    sample_weights: Option<&[f64]>,
 ) -> OptDataPoint {
     let mut cpu = Cpu::new(model, parameters);
     let tail = model.np - model.nopt;
@@ -480,17 +491,27 @@ fn cpu_step(
                 1e-13,
             );
         }
-        columns.push(1.);
-        columns.extend(e.derivatives);
-        columns.push(e.energy);
+        let root = sample_weights.map_or(1., |weights| weights[sample].sqrt());
+        columns.push(root);
+        columns.extend(e.derivatives.into_iter().map(|d| root * d));
+        columns.push(root * e.energy);
     }
     assert_eq!(columns.len(), width * samples);
     let mut gram = vec![0.; width * width];
     mvmc_core::sr::tenferro::TenferroSr::new()
         .gram_real(&columns, width, samples, &mut gram)
         .unwrap();
+    let total = sample_weights.map_or(samples as f64, |w| w.iter().sum());
+    cpu_update(&mut cpu, model.np, gram, total)
+}
+
+// Raw augmented Gram of sqrt(w) [1, O, E] from the CPU tenferro path.
+pub(super) fn cpu_update(cpu: &mut Cpu, np: usize, mut gram: Vec<f64>, total: f64) -> OptDataPoint {
+    let n = np + 1;
+    let width = n + 1;
+    assert!(total > 0.);
     for value in &mut gram {
-        *value /= samples as f64;
+        *value /= total;
     }
     let sr = &mut cpu.state.sr_opt;
     for (dst, src) in sr.sr_opt_oo_real[..n * n]
@@ -532,10 +553,19 @@ pub(super) fn detached(engine: &mut CudaEngine, live: &State) -> State {
 // unchanged into the next measurement interval.
 pub(super) fn observe_window(
     exec: &RawExec<'_, '_>,
-    live: &State,
+    live: &mut State,
     detached: &State,
     start: usize,
 ) -> tenferro_tensor::Result<()> {
+    if live.buffers.reweight.is_some() {
+        // Single-device reweighting already factors in detached scratch.
+        // Use the native window offsets, preserving the sampled log overlap.
+        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        live.sample_start = start;
+        let result = live.observe(exec, &module);
+        live.sample_start = 0;
+        return result;
+    }
     let source = &live.resident.sampler;
     let target = &detached.resident.sampler;
     assert_eq!(source.geom.walkers, detached.samples);
@@ -626,7 +656,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     let mut parameters = state.model.parameters.clone();
     let mut points = Vec::new();
     for step in 0..STEPS {
-        let (labels, device, theta) =
+        let (labels, device, theta, weights) =
             with_raw_exec(&mut engine, "split.opt.reference.observe", |exec| {
                 let module = crate::resident_module(exec, SOURCE, KERNELS)?;
                 if step == 0 {
@@ -636,7 +666,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                 let mut theta = Vec::with_capacity(samples * state.model.nneuron);
                 for start in (0..samples).step_by(WALKERS) {
                     state.resident.enqueue_random(exec, state.interval)?;
-                    observe_window(exec, &state, &scratch, start)?;
+                    observe_window(exec, &mut state, &scratch, start)?;
                     if let Some(r) = &state.resident.rbm {
                         if r.nneuron > 0 {
                             theta.extend(download::<f64>(exec, &r.theta, WALKERS * r.nneuron)?);
@@ -665,12 +695,26 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
                 };
                 state.capture_energy(exec, &module, step)?;
                 state.direct_means(exec, &module)?;
-                Ok((labels, device, theta))
+                let weights = state
+                    .buffers
+                    .reweight
+                    .as_ref()
+                    .map(|r| download::<f64>(exec, &r.weights, samples))
+                    .transpose()?;
+                Ok((labels, device, theta, weights))
             })
             .unwrap();
         let hops =
             state.interval * cfg.samples_per_walker + if step == 0 { state.warmup } else { 0 };
-        let point = cpu_step(&state.model, &parameters, &labels, device, &theta, hops);
+        let point = cpu_step(
+            &state.model,
+            &parameters,
+            &labels,
+            device,
+            &theta,
+            hops,
+            weights.as_deref(),
+        );
         state.tensor_products(&mut engine).unwrap();
         parameters = with_raw_exec(&mut engine, "split.opt.reference.update", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
@@ -802,8 +846,15 @@ fn two_gpu_projected_and_restart_repeat_twenty_steps() {
     }
 }
 
+#[test]
+#[ignore = "requires two CUDA devices for reweighted direct SR and restart parity"]
+fn two_gpu_reweighted_and_restart_repeat_twenty_steps() {
+    check_runs(1, 3, Projection::Reweighted);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Projection {
+    Reweighted,
     Projected,
     Local,
     ExchangeOnly,
@@ -829,7 +880,9 @@ fn check_runs(update: usize, windows: usize, projection: Projection) {
     );
     let fixture = |ranks| {
         let tag = format!("opt-{ranks}-{update}-{windows}-{projection:?}");
-        if matches!(projection, Projection::Projected) {
+        if matches!(projection, Projection::Reweighted) {
+            reweight_input(&tag, update, ranks)
+        } else if matches!(projection, Projection::Projected) {
             projected_input(&tag, update, ranks)
         } else if matches!(projection, Projection::Local | Projection::ExchangeOnly) {
             local_input(
@@ -1104,12 +1157,14 @@ fn two_gpu_pair_refactor_trajectory() {
     // Compare the two measurement schedules on one GPU before testing
     // the partition. The ordinary run observes its incremental inverse.
     // The split run must refactor every plane on a detached copy.
-    let mut states = [(); 2].map(|_| {
+    // Keep the two large sampler states off the test thread stack.
+    let mut states = Vec::with_capacity(2);
+    for _ in 0..2 {
         let mut s = State::prepare(&mut engine, model.clone(), &cfg).unwrap();
         s.resident.delayed_updates = false;
         s.initialize(&mut engine).unwrap();
-        s
-    });
+        states.push(s);
+    }
     let scratch = detached(&mut engine, &states[1]);
     for step in 0..STEPS {
         let mut obs = Vec::new();

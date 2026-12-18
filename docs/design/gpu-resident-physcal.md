@@ -316,7 +316,7 @@ Set `NSplitSize=2` in modpara and run
 Use two distinct devices of the same compute capability. This path requires
 ordinary real normal orbitals, fixed particle number, at least two projection
 planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 with
-no reweighting or sampler repair. With local spins, use path 1 or 2. If
+no sampler repair. With local spins, use path 1 or 2. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
 from hopping. Exchanges on paths 1 and 2 preserve local single occupancy.
 Path 2 supports the default exchange rule or exchange-only `InUpdateWeight`
@@ -331,7 +331,7 @@ may cut through an OptTrans sector. Each owned plane uses its full signed
 weight before the common overlap is reduced. For direct Opt see [two-device optimization](gpu-resident-opt.md#two-device-direct-opt-1244).
 
 With `Lattice` and `Twist` (#1262), each measurement shard evaluates the
-complex phase on its own walkers. The bin writer combines the real and
+complex phase on its own walkers. For unweighted inputs the bin writer combines the real and
 imaginary means in proportion to the number of walkers on each device.
 It computes magnitude and phase after combining the two means and writes
 `zvo_twist_001.dat`, `zvo_twist_002.dat` and so on for the default prefix.
@@ -348,13 +348,25 @@ per device compared with 6,380 without Twist. Both runs used 12 uploads,
 absolute difference from the single-device run over both bins and all
 four columns was 2.23 × 10⁻¹⁶.
 
+With `reweight 1` (#1263), each device saves its assigned walkers' sampled
+log overlaps before any live refresh. The measurement state recomputes
+the overlap on all planes. Each rank accumulates weighted numerators for
+energy, moments, Green functions and Twist alongside the sum of weights.
+The root adds both sets of sums and divides once after the last window.
+A range or window with zero weight contributes zero. A whole bin without
+positive weight fails. With the four-site Twist input above and the
+[weighted Opt restart](gpu-resident-opt.md#reweighting-on-two-devices-1263),
+the second bin still used 12 uploads and 14 downloads per GPU (6,336 and
+6,412 bytes respectively), with four stream synchronizations.
+
 Each device initializes the full chain with the same XORWOW seed and fills
 the same proposal tape. On each hop each device computes its own contiguous
 plane range. Both devices sum the exchanged candidates in original plane
 order before applying the same decision. A zero partial sum is allowed.
 Periodic and singularity recovery rebuilds refresh both full replicas.
 For measurement each device refactors every plane for its own range of
-saved configurations. The writer combines means weighted by range length.
+saved configurations. For unweighted inputs the writer combines means
+weighted by range length.
 
 Set `MVMC_GPU_SPLIT_METRICS=1` to print raw transfer and synchronization
 counts per device and bin. The exchange uses tenferro 0.14 device buffers
