@@ -12,8 +12,15 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     }
     // Model preparation already checks the orbital, update path and local
     // spin combination. Both ranks use the same proposal and decision rules.
-    if p.lanczos_guide_eps != 0. || model.repair.enabled || model.repair.logging {
-        return Err("NSplitSize=2 excludes guided sampling and sampler repair".into());
+    if model.repair.enabled || model.repair.logging {
+        return Err("NSplitSize=2 excludes sampler repair and drift logging".into());
+    }
+    if p.lanczos_guide_eps != 0.
+        && (p.lanczos_mode != 1 || model.complex || model.nrbm != 0 || p.reweight != 0)
+    {
+        return Err(
+            "NSplitSize=2 guided Lanczos requires real mode 1 without RBM or reweighting".into(),
+        );
     }
     if p.lanczos_mode != 0
         && (p.vmc_calc_mode != 1
