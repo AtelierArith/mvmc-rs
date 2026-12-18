@@ -63,9 +63,9 @@ For stabilized Lanczos in either ensemble, --chains N runs N independent chains 
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
---two-gpu distributes canonical stabilized table amplitudes over two matching GPUs.
-It requires NSplitSize=2 and excludes --c-bins. Streamed sectors split whole chains
-and require at least two chains.
+--two-gpu distributes canonical stabilized measurements over two matching GPUs.
+It requires NSplitSize=2 and excludes --c-bins. Streamed sectors split chains
+or jackknife blocks within a single replicated chain.
 Nonpositive NDataQtySmp validates inputs without running bins or writing reports.
 For all inputs, --seed U32 overrides RndSeed before preparation. Without an
 override, a negative RndSeed selects a time-based seed and prints it for reuse.

@@ -300,6 +300,18 @@ fn two_gpu_stabilized_single_chain_and_indexed_bins() {
         .unwrap();
     assert_eq!(index, 2);
     let streamed = CanonicalLanczos::prepare_chains(data, 0, 1).unwrap();
-    let err = streamed.run_bins_two_gpu(|_, _| panic!()).unwrap_err();
-    assert!(err.contains("at least two chains"), "{err}");
+    let mut index = 0;
+    streamed
+        .run_bins_two_gpu(|idx, r| {
+            assert_eq!(idx, expected[index].0);
+            check_numeric(
+                "single-streamed",
+                &report_fields(&r.format_report()),
+                &expected[index].1,
+            );
+            index += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(index, 2);
 }

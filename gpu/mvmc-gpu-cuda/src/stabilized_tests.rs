@@ -645,16 +645,16 @@ fn stabilized_variable_sampling_matches_c() {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_independent_operators_match_c() {
-    check_independent_operators(false);
+    check_independent_operators(false, false);
 }
 
 #[test]
 #[ignore = "requires CUDA; forced streaming of both independent C operators"]
 fn stabilized_streamed_independent_operators_match_c() {
-    check_independent_operators(true);
+    check_independent_operators(true, false);
 }
 
-fn check_independent_operators(streamed: bool) {
+fn check_independent_operators(streamed: bool, pair: bool) {
     use std::{fs, path::Path};
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let input = fixtures.join("lanczos2_809/real");
@@ -705,7 +705,7 @@ fn check_independent_operators(streamed: bool) {
                 .split_whitespace()
                 .map(|n| n.parse().unwrap())
                 .collect::<Vec<_>>();
-            let (report, _) = streamed_replay(&mut engine, &model, 2, &trace, kind);
+            let (report, _) = streamed_replay_mode(&mut engine, &model, 2, &trace, kind, pair);
             check_independent_report(kind, &report, &expected);
             continue;
         }
@@ -1129,6 +1129,17 @@ fn streamed_replay(
     trace: &[u64],
     name: &str,
 ) -> (CanonicalReport, Diagnostics) {
+    streamed_replay_mode(engine, model, d, trace, name, false)
+}
+
+fn streamed_replay_mode(
+    engine: &mut CudaEngine,
+    model: &CanonicalLanczos,
+    d: usize,
+    trace: &[u64],
+    name: &str,
+    pair: bool,
+) -> (CanonicalReport, Diagnostics) {
     assert!(model.streamed);
     let before = raw_exec_counters();
     let start = std::time::Instant::now();
@@ -1150,7 +1161,18 @@ fn streamed_replay(
     );
     assert_eq!(model.keys, report.samples);
     let mut diag = Diagnostics::default();
-    let replay = model.execute(engine, None, Some(&mut diag)).unwrap();
+    let replay = if pair {
+        model
+            .execute_pair(
+                engine,
+                cuda_devices().unwrap()[1].id(),
+                None,
+                Some(&mut diag),
+            )
+            .unwrap()
+    } else {
+        model.execute(engine, None, Some(&mut diag)).unwrap()
+    };
     assert_eq!(diag.powers.len(), 12 * report.samples);
     let width = model.trace_width();
     assert_eq!(trace.len(), 2 * width * report.samples);
@@ -1168,7 +1190,7 @@ fn streamed_replay(
         &report_fields(&replay.format_report()),
         &report_fields(&report.format_report()),
     );
-    (report, diag)
+    (if pair { replay } else { report }, diag)
 }
 
 fn report_fields(text: &str) -> Vec<f64> {
