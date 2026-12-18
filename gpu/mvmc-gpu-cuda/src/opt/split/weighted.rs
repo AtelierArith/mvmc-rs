@@ -54,16 +54,22 @@ fn samples(model: &Model, walkers: usize, empty: bool) -> Samples {
     }
 }
 
-fn gather(engine: &mut CudaEngine, worker: &mut Worker, endpoint: DeviceExchange, rows: &Samples) {
+pub(super) fn gather(
+    engine: &mut CudaEngine,
+    worker: &mut Worker,
+    endpoint: DeviceExchange,
+    labels: &[i32],
+    logs: &[f64],
+    weights: &[f64],
+) {
     with_raw_exec(engine, "split.weighted.gather", |exec| {
         let live = &worker.live;
         let s = &live.resident.sampler;
         let walkers = s.geom.walkers;
         let mut link = worker.shard.bind(exec, endpoint)?;
-        for (window, (labels, logs)) in rows
-            .labels
+        for (window, (labels, logs)) in labels
             .chunks_exact(2 * walkers)
-            .zip(rows.logs.chunks_exact(walkers))
+            .zip(logs.chunks_exact(walkers))
             .enumerate()
         {
             // SAFETY: one initialized pair and one FP64 log per walker.
@@ -84,12 +90,12 @@ fn gather(engine: &mut CudaEngine, worker: &mut Worker, endpoint: DeviceExchange
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
             live.finish_all_weights(exec, &module, true)?;
             let weighted = live.buffers.reweight.as_ref().unwrap();
-            let weights = download::<f64>(exec, &weighted.weights, live.samples)?;
+            let actual = download::<f64>(exec, &weighted.weights, live.samples)?;
             let total = download::<f64>(exec, &weighted.total, 1)?;
             // Reconstructing weights requires a fresh signed overlap, log
             // and exponential. Bound their rounding independently of SR.
-            close("effective weights", &weights, &rows.weights, 1e-13, 1e-13);
-            let sum = rows.weights.iter().sum::<f64>();
+            close("effective weights", &actual, weights, 1e-13, 1e-13);
+            let sum = weights.iter().sum::<f64>();
             close("total weight", &total, &[sum], 1e-13, 1e-13);
             let status = download::<i32>(exec, &live.resident.error, 1)?[0];
             if sum == 0. {
@@ -171,7 +177,14 @@ fn two_gpu_reweighted_global_normalization() {
         let run = |rank: usize, links: Links| {
             let mut engine = CudaEngine::open(devices[rank]).unwrap();
             let mut worker = Worker::new(&mut engine, model.clone(), &cfg, rank, walkers).unwrap();
-            gather(&mut engine, &mut worker, links.observations, &rows);
+            gather(
+                &mut engine,
+                &mut worker,
+                links.observations,
+                &rows.labels,
+                &rows.logs,
+                &rows.weights,
+            );
             if empty {
                 return None;
             }

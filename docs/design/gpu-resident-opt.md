@@ -25,7 +25,7 @@ The two visible devices starting at `--device` must be distinct and have the
 same compute capability. The CLI records both ordinals in `sampling.txt`.
 The ordinary API and the restart API share the driver.
 
-This mode supports fixed-particle real normal orbitals, direct SR
+This mode supports fixed-particle real and complex normal orbitals, direct SR
 (`NSRCG=0`), at least two walkers and two projection
 planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
 apply, including paths 0–2 and 4–6. Each sampler keeps a full replica and uses
@@ -55,6 +55,41 @@ without reading proposals or solving SR.
 Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
 `cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_opt)' --test-threads 1`.
 They exercise a 1+2 plane split and 16+17 walker split.
+
+#### Complex normal orbitals on two devices (#1269)
+
+For P complex parameters, the global direct solve uses 2P real slots.
+Each rank computes its own derivative and local energy rows. The root
+places the real rows for every window before the imaginary rows, preserving
+the single-device layout `[Re O; Im O]` and `[Re E; -Im E]`. A sample has
+one weight shared by both rows. The same tenferro contractions produce
+the real Gram matrix and the energy product for the global solve.
+
+After normalization the root sends the interleaved complex parameters.
+Both samplers use the real projection components and the same complex
+product for OptTrans. The RBM block retains both components. The peer
+rebuilds its tables without repeating normalization. Split SR-CG remains
+excluded by C 1.5.0 (`readdef.c`, lines 1949–1956).
+
+To compare one and two RTX 3060s, copy
+`gpu/mvmc-gpu-cuda/tests/fixtures/complex/hubbard_complex_L16`. Set
+`NMPTrans -2`, `NSPGaussLeg 1`, `NSROptItrSmp 3`, `NVMCSample 99` and
+`NDataQtySmp 2`. In `qptransidx.def` change row `1 0 3 1` to `1 0 3 -1`.
+Use `NSplitSize 1` and `NSplitSize 2`, then repeat with `reweight 1`,
+choosing a new output directory for each run.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-opt namelist.def out \
+  --seed 79 --walkers 33 --samples-per-walker 3 --warmup 8 --interval 4 --steps 20
+```
+
+Across both weighting modes, maximum absolute differences were below
+2.23e-15 for the 20 energies and 2.49e-14 for the final and averaged
+restart fields. At step 20, each GPU used 16 uploads, 16 downloads and
+five stream synchronizations. Each sent and received 6,336 sampling
+bytes. The peer sent 41,628 observation bytes, or 42,036 with reweighting
+(17 weights per window). The root returned 404 bytes for the 25 complex
+parameters and its status.
 
 #### Signed OptTrans on two devices (#1250)
 

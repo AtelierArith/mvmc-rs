@@ -1,5 +1,5 @@
 //! Publish the single global SR update after root's gauge normalization.
-//! The packet is [np real parameters, root i32 status, peer i32 status].
+//! The packet is [np real or complex parameters, root i32 status, peer i32 status].
 //! Only the root sends parameters. Both workers retain their first failure.
 
 use super::*;
@@ -17,8 +17,10 @@ impl Broadcast {
         rank: usize,
     ) -> Result<Self, String> {
         let model = &live.model;
-        if rank > 1 || model.complex {
-            return Err("invalid two-device real Opt broadcast geometry".into());
+        if rank > 1
+            || live.buffers.parameters.byte_len() != size_of_val(model.parameters.as_slice())
+        {
+            return Err("invalid two-device Opt broadcast geometry".into());
         }
         let bytes = live
             .buffers
@@ -87,14 +89,38 @@ impl Broadcast {
             )?;
             if !self.root {
                 exec.copy_device(parameters, base, bytes)?;
-                if prefix != 0 {
+                let m = &live.model;
+                if m.complex {
+                    // The interleaved parameter vector is already normalized.
+                    // Only its real projection lanes enter the sampler.
+                    exec.launch(
+                        module.function("opt_peer_tables_c")?,
+                        (1, 1, 1),
+                        1,
+                        0,
+                        &[
+                            Arg::P(parameters),
+                            Arg::P(exec.ptr(projection)?),
+                            i(m.np),
+                            i(m.nproj),
+                            Arg::P(exec.ptr(&live.resident.sampler.weights)?),
+                            if m.nopt == 0 {
+                                Arg::P(0)
+                            } else {
+                                Arg::P(exec.ptr(&live.buffers.fix)?)
+                            },
+                            i(m.nq),
+                            i(m.nopt),
+                            Arg::P(error),
+                        ],
+                    )?;
+                } else if prefix != 0 {
                     exec.copy_device(exec.ptr(projection)?, base, prefix)?;
                 }
                 // The model validates np >= nopt and nq == nopt * nfix.
                 // Reuse the gauge kernel's signed product on the same stream
                 // without transferring an expanded plane table.
-                let m = &live.model;
-                if m.nopt > 0 {
+                if !m.complex && m.nopt > 0 {
                     exec.launch(
                         module.function("opt_peer_weights")?,
                         (1, 1, 1),

@@ -383,6 +383,26 @@ extern "C" __global__ void opt_energy_c(double* energies, const rcx* values,
   else if (!rc_finite(e)) atomicCAS(error, 0, RESIDENT_ENERGY);
 }
 
+// Both devices consume the same post-gauge parameters. The sampler uses
+// real projection fields and complex products for the signed QP weights.
+__device__ inline void opt_tables_c(const double* params, double* projection,
+    int np, int nproj, rcx* weights, const rcx* fix, int nq, int nopt) {
+  if (nopt) {
+    const rcx* opt = reinterpret_cast<const rcx*>(params) + (np - nopt);
+    const int nfix = nq / nopt;
+    for (int i = 0; i < nopt; ++i)
+      for (int j = 0; j < nfix; ++j)
+        weights[i * nfix + j] = rc_mul(opt[i], fix[j]);
+  }
+  for (int p = 0; p < nproj; ++p) projection[p] = params[2 * p];
+}
+
+extern "C" __global__ void opt_peer_tables_c(const double* params, double* projection,
+    int np, int nproj, rcx* weights, const rcx* fix, int nq, int nopt, const int* error) {
+  if (!threadIdx.x && !blockIdx.x && !*error)
+    opt_tables_c(params, projection, np, nproj, weights, fix, nq, nopt);
+}
+
 // C SyncModifiedParameter for complex parameters (parameter.c:134-176),
 // as the Rust C-order sync: shiftGJ subtracts the mean real Gutzwiller and
 // Jastrow part from the real parts; Slater is scaled by D_AmpMax / max|z|
@@ -420,16 +440,12 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
   if (nopt) {
     // C SyncModifiedParameter normalizes OptTrans independently of Slater.
     rcx* opt = reinterpret_cast<rcx*>(params) + slater_end;
-    const int nfix = nq / nopt;
     double amplitude = 0.0;
     for (int i = 0; i < nopt; ++i)
       amplitude = fmax(amplitude, hypot(opt[i].re, opt[i].im));
     const double scale = amplitude > 0.0 ? 1.0 / amplitude : 1.0;
-    for (int i = 0; i < nopt; ++i) {
+    for (int i = 0; i < nopt; ++i)
       opt[i] = rc_scale(opt[i], scale);
-      for (int j = 0; j < nfix; ++j)
-        weights[i * nfix + j] = rc_mul(opt[i], opt_trans_fix[j]);
-    }
   }
-  for (int p = 0; p < nproj; ++p) projection[p] = params[2 * p];
+  opt_tables_c(params, projection, np, nproj, weights, opt_trans_fix, nq, nopt);
 }

@@ -400,8 +400,8 @@ the original plane order before deciding a move. The sampler updates only
 the owned inverses between full rebuilds. The detached measurement states
 refactor all planes. Real and imaginary components of the first moment and
 the second moment of the energy are reduced separately. The second moment
-uses the squared modulus of each sample. Two-device Opt still requires
-real normal orbitals.
+uses the squared modulus of each sample. See [complex direct Opt](gpu-resident-opt.md#complex-normal-orbitals-on-two-devices-1269)
+for the matching optimization driver.
 
 The test `two_gpu_complex_signed_three_windows_both_tapes_and_indexed_bins`
 uses three planes, an antiperiodic sign and two unequal walker ranges.

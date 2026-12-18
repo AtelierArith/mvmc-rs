@@ -8,22 +8,23 @@ use tenferro_tensor::Result as TensorResult;
 mod broadcast;
 mod measure;
 
-/// Mirror the real RBM block after the post-gauge parameter vector arrives
+/// Mirror the RBM block after the post-gauge parameter vector arrives
 /// on the peer or a detached observation state (C RBM = Para + NProj).
 fn refresh_rbm_weights(exec: &RawExec<'_, '_>, state: &State) -> TensorResult<()> {
     let Some(rbm) = &state.resident.rbm else {
         return Ok(());
     };
     let params = &state.buffers.parameters;
-    let offset = state.model.nproj;
+    let lanes = state.model.lanes();
+    let offset = state.model.nproj * lanes;
     let bytes = rbm.weights.byte_len();
-    if offset + state.model.nrbm > state.model.np
-        || bytes != state.model.nrbm * size_of::<f64>()
-        || params.byte_len() != state.model.np * size_of::<f64>()
+    if state.model.nproj + state.model.nrbm > state.model.np
+        || bytes != state.model.nrbm * lanes * size_of::<f64>()
+        || params.byte_len() != state.model.np * lanes * size_of::<f64>()
     {
         return Err(gpu_error("split Opt RBM parameter layout mismatch"));
     }
-    // SAFETY: the checked coefficient block fits both real buffers and
+    // SAFETY: the checked coefficient block fits both buffers and
     // its full-vector copy precedes this operation on the same stream.
     unsafe {
         exec.copy_device(
@@ -61,9 +62,6 @@ impl Links {
 }
 
 pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> {
-    if model.complex {
-        return Err("NSplitSize=2 Opt requires real normal orbitals without BackFlow".into());
-    }
     let walkers = partition::validate(&model, &config)?;
     let p = &model.data.modpara;
     if p.vmc_calc_mode != 0 || p.nsrcg != 0 || config.nsteps == 0 {
@@ -148,7 +146,7 @@ impl Worker {
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
         let packet = with_raw_exec(engine, "mvmc.opt.split.packet", |exec| {
-            exec.alloc_f64(live.model.nq * walkers)
+            exec.alloc_f64(live.model.nq * walkers * live.model.lanes())
         })
         .map_err(|e| e.to_string())?;
         let shard = measure::Shard::prepare(engine, live.model.clone(), config, rank, walkers)?;
