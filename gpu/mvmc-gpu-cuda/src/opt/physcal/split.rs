@@ -106,7 +106,7 @@ impl Worker {
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
         let packet = with_raw_exec(engine, "split.packet", |exec| {
-            exec.alloc_f64(live.model.nq * walkers)
+            exec.alloc_f64(live.model.nq * walkers * live.model.lanes())
         })
         .map_err(|e| e.to_string())?;
         let shard = measure::Shard::prepare(engine, live.model.clone(), config, rank, walkers)?;

@@ -10,7 +10,7 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     if walkers < 2 || model.nq < 2 {
         return Err("NSplitSize=2 requires at least two QP planes and walkers >= 2".into());
     }
-    if model.complex
+    if model.data.backflow.is_some()
         || model.fsz
         || !matches!(p.nex_update_path, 0..=2 | 4..=6)
         || p.lanczos_mode != 0
@@ -18,11 +18,11 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 supports ordinary real normal-orbital sampling with paths 0–2 or 4–6, without Lanczos or sampler repair".into());
+        return Err("NSplitSize=2 supports normal orbitals on paths 0–2 or 4–6 without BackFlow, Lanczos or sampler repair".into());
     }
     walkers
         .checked_mul(model.nq)
-        .and_then(|v| v.checked_mul(8))
+        .and_then(|v| v.checked_mul(8 * model.lanes()))
         .ok_or("NSplitSize=2 projection exchange size overflow")?;
     Ok(walkers)
 }
@@ -37,7 +37,11 @@ pub(super) fn copy_rbm_theta(
 ) -> tenferro_tensor::Result<()> {
     let (source, target) = match (&live.resident.rbm, &shard.resident.rbm) {
         (None, None) => return Ok(()),
-        (Some(a), Some(b)) if a.nneuron == b.nneuron => (a, b),
+        (Some(a), Some(b))
+            if a.nneuron == b.nneuron && live.model.lanes() == shard.model.lanes() =>
+        {
+            (a, b)
+        }
         _ => return Err(gpu_error("split RBM field geometry mismatch")),
     };
     // Physical-only RBMs allocate a sentinel which is never initialized.
@@ -49,12 +53,15 @@ pub(super) fn copy_rbm_theta(
     if first > walkers || local > walkers - first {
         return Err(gpu_error("invalid split RBM walker range"));
     }
-    // SAFETY: set_rbm allocates one FP64 field per walker and neuron
-    // for these real states. The checked range contains exactly local rows.
+    // SAFETY: set_rbm stores one or two FP64 lanes per walker and neuron.
+    // The checked range contains exactly local rows.
     unsafe {
         exec.copy_device(
             exec.ptr(&target.theta)?,
-            at8(exec.ptr(&source.theta)?, first * source.nneuron),
+            at8(
+                exec.ptr(&source.theta)?,
+                first * source.nneuron * live.model.lanes(),
+            ),
             target.theta.byte_len(),
         )
     }
@@ -106,7 +113,8 @@ pub(super) fn bind<'a, 'r, 's>(
     } else {
         0..owned.start
     };
-    let bytes = |q: Range<usize>| q.start * g.walkers * 8..q.end * g.walkers * 8;
+    let stride = g.walkers * (1 + usize::from(live.sampler.complex)) * size_of::<f64>();
+    let bytes = |q: Range<usize>| q.start * stride..q.end * stride;
     endpoint.bind(exec, bytes(owned), bytes(other))
 }
 

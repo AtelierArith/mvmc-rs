@@ -80,6 +80,8 @@ pub const INTERVAL_KERNELS: &[&str] = &[
     "interval_resident_complete",
     "interval_complex_hop",
     "interval_complex_hop_warp",
+    "interval_complex_split_hop",
+    "interval_complex_split_hop_warp",
     "interval_complex_factor",
     "interval_complex_commit",
     "fmad_probe",

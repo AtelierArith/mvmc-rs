@@ -12,6 +12,7 @@ use crate::opt::{
 };
 use std::fs;
 
+pub(super) mod complex;
 mod weighted;
 
 const WALKERS: usize = 5;
@@ -70,13 +71,17 @@ fn single(
     let width = packet_width(&state.model);
     assert_eq!(state.resident.tape().1, width);
     let weighted = state.buffers.reweight.is_some();
+    let mut complex = state
+        .model
+        .complex
+        .then(|| complex::Reference::new(&state.model));
     let mut reference =
         (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0)
             .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
-        let mut expected = vec![0.; measure.operators.rows() + 1];
+        let mut expected = vec![0.; measure.operators.rows() * state.model.lanes() + 1];
         let mut polarization = [0.; 4];
         let mut total = 0.;
         let initial = if !weighted
@@ -101,7 +106,8 @@ fn single(
             for hops in [warmup, INTERVAL].into_iter().filter(|&n| n != 0) {
                 let live = &mut state.resident;
                 live.sampler.total_hops = hops;
-                let start = (rbm || local).then(|| live.snapshot(engine).unwrap().ele);
+                let start =
+                    (rbm || local || complex.is_some()).then(|| live.snapshot(engine).unwrap().ele);
                 if let Some(words) = supplied {
                     let (head, tail) = words.split_at(width * WALKERS * hops);
                     live.advance_with_tape(engine, head).unwrap();
@@ -109,7 +115,9 @@ fn single(
                 } else {
                     live.advance(engine).unwrap();
                 }
-                if let (Some(start), Some(cpu)) = (start, &mut reference) {
+                if let (Some(start), Some(cpu)) = (&start, &mut complex) {
+                    cpu.replay(engine, &mut state, start, hops);
+                } else if let (Some(start), Some(cpu)) = (start, &mut reference) {
                     // Both the generated and supplied packets fit in a single fill.
                     let words = with_raw_exec(engine, "split.window.tape", |exec| {
                         download::<u32>(exec, live.tape().0, width * WALKERS * hops)
@@ -146,10 +154,13 @@ fn single(
                     );
                 }
             }
-            if reference.is_some() || measure.twist.is_some() {
+            if reference.is_some() || complex.is_some() || measure.twist.is_some() {
                 let current = state.resident.snapshot(engine).unwrap();
                 assert_sector(&state.model, &current.ele);
                 let mut weights = [1. / WALKERS as f64; WALKERS];
+                if let Some(cpu) = &mut complex {
+                    cpu.accumulate(&state.model, &current.ele, &mut expected);
+                }
                 if let Some(cpu) = &mut reference {
                     if weighted {
                         weights = weighted::sample_weights(cpu, &current);
@@ -172,7 +183,19 @@ fn single(
             measure.download_measurement(exec, &state, &mut values)
         })
         .unwrap();
-        let weight = values[measure.operators.rows() + 1];
+        let weight = values[expected.len()];
+        if complex.is_some() {
+            // Compare both lanes and mean |E|² before bin normalization.
+            close(
+                "complex CPU bin",
+                &values[..expected.len()],
+                &expected,
+                1e-12,
+                1e-12,
+            );
+            assert!(expected[1].abs() > 1e-8);
+            assert!(expected[3..].iter().step_by(2).any(|v| v.abs() > 1e-8));
+        }
         if weighted {
             // Detached GPU vs CPU refactor of the signed overlap in exp(2 Δlog).
             close("CPU bin weight", &[weight], &[total], 1e-12, 1e-12);
@@ -211,6 +234,12 @@ fn single(
     }
     if rbm {
         assert!(flips > 0, "RBM must affect Metropolis decisions");
+    }
+    if let Some(cpu) = complex {
+        assert!(
+            cpu.flips > 0,
+            "imaginary projection weights must affect decisions"
+        );
     }
     (bins, next_words(engine, &mut state))
 }
@@ -265,6 +294,8 @@ fn compare_bins(path: &Path, spin: bool, supplied: bool, opttrans: bool) -> (Vec
     assert_eq!(model.nj != model.ncharge, spin);
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
     let weights = model.weights.clone();
+    let lanes = model.lanes();
+    let nq = model.nq;
     let width = packet_width(&model);
     let nwords = width * WALKERS * (WARMUP + 2 * WINDOWS * INTERVAL);
     // The existing deterministic generator emits five words per packet.
@@ -331,13 +362,17 @@ fn compare_bins(path: &Path, spin: bool, supplied: bool, opttrans: bool) -> (Vec
                 1e-12,
             );
             for walker in 0..WALKERS {
-                for q in partition_range(weights.len(), 2, rank) {
-                    let k = walker * weights.len() + q;
-                    pf[k] = actual.snapshot.pf[k];
+                for q in partition_range(nq, 2, rank) {
+                    let k = (walker * nq + q) * lanes;
+                    pf[k..k + lanes].copy_from_slice(&actual.snapshot.pf[k..k + lanes]);
                 }
             }
         }
         close("owned Pfaffians", &pf, &base.snapshot.pf, 1e-12, 1e-12);
+        if worker.live.model.complex {
+            complex::check_overlap(&worker.live.model, &root.snapshot.ele, &pf);
+            continue;
+        }
         let signed = |p: &[f64]| {
             p.chunks_exact(weights.len())
                 .map(|row| row.iter().zip(&weights).map(|(p, w)| p * w).sum::<f64>())
@@ -421,7 +456,7 @@ fn two_gpu_three_windows_supplied_tape() {
     run(true, true);
 }
 
-fn opttrans_input(tag: &str) -> PathBuf {
+fn signed_input(tag: &str) -> PathBuf {
     let path = input(tag, false);
     let controls = path.with_file_name("modpara.def");
     let content = fs::read_to_string(&controls).unwrap();
@@ -446,6 +481,11 @@ fn opttrans_input(tag: &str) -> PathBuf {
         })
         .collect();
     fs::write(fixed, signed).unwrap();
+    path
+}
+
+fn opttrans_input(tag: &str) -> PathBuf {
+    let path = signed_input(tag);
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/guide_809/projected/opttrans.def");
     let table = fs::read_to_string(source)
