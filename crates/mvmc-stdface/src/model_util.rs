@@ -8,7 +8,7 @@ use crate::cexpr;
 use crate::cfmt;
 use crate::out::{exit, Out, Res};
 use crate::outf;
-use crate::vals::{StdIntList, NAN_I};
+use crate::vals::{Square, StdIntList, NAN_I};
 
 const DEFAULT_TAG: &str = "  ######  DEFAULT VALUE IS USED  ######";
 
@@ -1029,8 +1029,8 @@ fn fold_site_sub(s: &StdIntList, icell_v: [i32; 3]) -> ([i32; 3], [i32; 3]) {
 /// `StdFace_Proj`: quantum-number projection, `qptransidx.def`.
 pub fn proj(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     let nsite = s.nsite as usize;
-    let mut sym = vec![vec![0i32; nsite]; nsite];
-    let mut anti = vec![vec![0i32; nsite]; nsite];
+    let mut sym = Square::filled(nsite, 0i32);
+    let mut anti = Square::filled(nsite, 0i32);
     let n_uc = s.NsiteUC;
     s.NSym = 0;
     for icell in 0..s.NCell as usize {
@@ -1052,13 +1052,13 @@ pub fn proj(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                             let phase = s.AntiPeriod[0] * n_box[0]
                                 + s.AntiPeriod[1] * n_box[1]
                                 + s.AntiPeriod[2] * n_box[2];
-                            sym[nsym][(jc * n_uc + jsite) as usize] = kc * n_uc + jsite;
-                            anti[nsym][(jc * n_uc + jsite) as usize] = phase;
+                            sym[(nsym, (jc * n_uc + jsite) as usize)] = kc * n_uc + jsite;
+                            anti[(nsym, (jc * n_uc + jsite) as usize)] = phase;
                             if s.model == "kondo" {
                                 let half = s.nsite / 2;
-                                sym[nsym][(half + jc * n_uc + jsite) as usize] =
+                                sym[(nsym, (half + jc * n_uc + jsite) as usize)] =
                                     half + kc * n_uc + jsite;
-                                anti[nsym][(half + jc * n_uc + jsite) as usize] = phase;
+                                anti[(nsym, (half + jc * n_uc + jsite) as usize)] = phase;
                             }
                         }
                     }
@@ -1078,13 +1078,13 @@ pub fn proj(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     }
     for isym in 0..s.NSym as usize {
         for jsite in 0..nsite {
-            anti[isym][jsite] = if anti[isym][jsite] % 2 == 0 { 1 } else { -1 };
+            anti[(isym, jsite)] = if anti[(isym, jsite)] % 2 == 0 { 1 } else { -1 };
             t.push_str(&format!(
                 "{}  {}  {}  {}\n",
                 cfmt::d(isym as i32, 5),
                 cfmt::d(jsite as i32, 5),
-                cfmt::d(sym[isym][jsite], 5),
-                cfmt::d(anti[isym][jsite], 5)
+                cfmt::d(sym[(isym, jsite)], 5),
+                cfmt::d(anti[(isym, jsite)], 5)
             ));
         }
     }
@@ -1167,10 +1167,10 @@ fn init_site_sub(o: &mut Out, s: &mut StdIntList) -> Res<()> {
 pub fn generate_orb(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     init_site_sub(o, s)?;
     let nsite = s.nsite as usize;
-    s.Orb = vec![vec![0; nsite]; nsite];
-    s.AntiOrb = vec![vec![0; nsite]; nsite];
+    s.Orb = Square::filled(nsite, 0);
+    s.AntiOrb = Square::filled(nsite, 0);
     let ncell = s.NCell as usize;
-    let mut cell_done = vec![vec![false; ncell]; ncell];
+    let mut cell_done = Square::filled(ncell, false);
     let n_uc = s.NsiteUC;
     let half = s.nsite / 2;
     let kondo = s.model == "kondo";
@@ -1215,39 +1215,39 @@ pub fn generate_orb(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 for jsite in 0..n_uc {
                     let (a2, b2) = (ix(ic2 * n_uc + isite), ix(jc2 * n_uc + jsite));
                     let (a, b) = (ix(ic * n_uc + isite), ix(jc * n_uc + jsite));
-                    if !cell_done[icell2][jcell2] {
-                        s.Orb[a2][b2] = iorb;
-                        s.AntiOrb[a2][b2] = anti;
+                    if !cell_done[(icell2, jcell2)] {
+                        s.Orb[(a2, b2)] = iorb;
+                        s.AntiOrb[(a2, b2)] = anti;
                         iorb += 1;
                     }
-                    s.Orb[a][b] = s.Orb[a2][b2];
-                    s.AntiOrb[a][b] = anti;
+                    s.Orb[(a, b)] = s.Orb[(a2, b2)];
+                    s.AntiOrb[(a, b)] = anti;
                     if kondo {
                         let (ah2, ah) =
                             (ix(half + ic2 * n_uc + isite), ix(half + ic * n_uc + isite));
                         let (bh2, bh) =
                             (ix(half + jc2 * n_uc + jsite), ix(half + jc * n_uc + jsite));
-                        if !cell_done[icell2][jcell2] {
-                            s.Orb[ah2][b2] = iorb;
-                            s.AntiOrb[ah2][b2] = anti;
+                        if !cell_done[(icell2, jcell2)] {
+                            s.Orb[(ah2, b2)] = iorb;
+                            s.AntiOrb[(ah2, b2)] = anti;
                             iorb += 1;
-                            s.Orb[a2][bh2] = iorb;
-                            s.AntiOrb[a2][bh2] = anti;
+                            s.Orb[(a2, bh2)] = iorb;
+                            s.AntiOrb[(a2, bh2)] = anti;
                             iorb += 1;
-                            s.Orb[ah2][bh2] = iorb;
-                            s.AntiOrb[ah2][bh2] = anti;
+                            s.Orb[(ah2, bh2)] = iorb;
+                            s.AntiOrb[(ah2, bh2)] = anti;
                             iorb += 1;
                         }
-                        s.Orb[ah][b] = s.Orb[ah2][b2];
-                        s.AntiOrb[ah][b] = anti;
-                        s.Orb[a][bh] = s.Orb[a2][bh2];
-                        s.AntiOrb[a][bh] = anti;
-                        s.Orb[ah][bh] = s.Orb[ah2][bh2];
-                        s.AntiOrb[ah][bh] = anti;
+                        s.Orb[(ah, b)] = s.Orb[(ah2, b2)];
+                        s.AntiOrb[(ah, b)] = anti;
+                        s.Orb[(a, bh)] = s.Orb[(a2, bh2)];
+                        s.AntiOrb[(a, bh)] = anti;
+                        s.Orb[(ah, bh)] = s.Orb[(ah2, bh2)];
+                        s.AntiOrb[(ah, bh)] = anti;
                     }
                 }
             }
-            cell_done[icell2][jcell2] = true;
+            cell_done[(icell2, jcell2)] = true;
         }
     }
     s.NOrb = iorb;
@@ -1257,19 +1257,19 @@ pub fn generate_orb(o: &mut Out, s: &mut StdIntList) -> Res<()> {
 /// `PrintJastrow`: `jastrowidx.def`.
 pub fn print_jastrow(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     let nsite = s.nsite as usize;
-    let mut jastrow = vec![vec![0i32; nsite]; nsite];
+    let mut jastrow = Square::filled(nsite, 0i32);
     let n_jastrow: i32;
     if s.NMPTrans.abs() == 1 || s.NMPTrans == NAN_I {
         for isite in 0..nsite {
             for jsite in 0..nsite {
-                jastrow[isite][jsite] = s.Orb[isite][jsite];
+                jastrow[(isite, jsite)] = s.Orb[(isite, jsite)];
             }
         }
         for iorb in 0..s.NOrb {
             for isite in 0..nsite {
                 for jsite in 0..nsite {
-                    if jastrow[isite][jsite] == iorb {
-                        jastrow[jsite][isite] = jastrow[isite][jsite];
+                    if jastrow[(isite, jsite)] == iorb {
+                        jastrow[(jsite, isite)] = jastrow[(isite, jsite)];
                     }
                 }
             }
@@ -1278,47 +1278,41 @@ pub fn print_jastrow(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         for isite in 0..nsite {
             if s.locspinflag[isite] != 0 {
                 for jsite in 0..nsite {
-                    jastrow[isite][jsite] = -1;
-                    jastrow[jsite][isite] = -1;
+                    jastrow[(isite, jsite)] = -1;
+                    jastrow[(jsite, isite)] = -1;
                 }
                 continue;
             }
             for jsite in 0..isite {
-                if jastrow[isite][jsite] >= 0 {
-                    let ijastrow = jastrow[isite][jsite];
+                if jastrow[(isite, jsite)] >= 0 {
+                    let ijastrow = jastrow[(isite, jsite)];
                     nj -= 1;
-                    for row in jastrow.iter_mut() {
-                        for v in row.iter_mut() {
-                            if *v == ijastrow {
-                                *v = nj;
-                            }
+                    for v in jastrow.as_mut_slice() {
+                        if *v == ijastrow {
+                            *v = nj;
                         }
                     }
                 }
             }
         }
         n_jastrow = -nj;
-        for row in jastrow.iter_mut() {
-            for v in row.iter_mut() {
-                *v = -1 - *v;
-            }
+        for v in jastrow.as_mut_slice() {
+            *v = -1 - *v;
         }
     } else {
         let mut nj;
         if s.model == "spin" {
             nj = 1;
-            for row in jastrow.iter_mut() {
-                for v in row.iter_mut() {
-                    *v = 0;
-                }
+            for v in jastrow.as_mut_slice() {
+                *v = 0;
             }
         } else {
             nj = 0;
             if s.model == "kondo" {
                 for isite in 0..nsite {
                     for jsite in 0..nsite / 2 {
-                        jastrow[isite][jsite] = 0;
-                        jastrow[jsite][isite] = 0;
+                        jastrow[(isite, jsite)] = 0;
+                        jastrow[(jsite, isite)] = 0;
                     }
                 }
                 nj += 1;
@@ -1350,8 +1344,8 @@ pub fn print_jastrow(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                             let pair = find_site(
                                 s, ic[0], ic[1], ic[2], dc[0], dc[1], dc[2], isite_uc, jsite_uc,
                             );
-                            jastrow[pair.isite as usize][pair.jsite as usize] = nj;
-                            jastrow[pair.jsite as usize][pair.isite as usize] = nj;
+                            jastrow[(pair.isite as usize, pair.jsite as usize)] = nj;
+                            jastrow[(pair.jsite as usize, pair.isite as usize)] = nj;
                         }
                         nj += 1;
                     }
@@ -1375,7 +1369,7 @@ pub fn print_jastrow(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 "{}  {}  {}\n",
                 cfmt::d(isite as i32, 5),
                 cfmt::d(jsite as i32, 5),
-                cfmt::d(jastrow[isite][jsite], 5)
+                cfmt::d(jastrow[(isite, jsite)], 5)
             ));
         }
     }

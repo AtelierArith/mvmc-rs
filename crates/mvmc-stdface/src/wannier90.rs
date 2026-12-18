@@ -13,7 +13,7 @@ use crate::model_util as mu;
 use crate::out::{exit, Out, Res};
 use crate::outf;
 mod reader;
-use crate::vals::{StdIntList, NAN_I};
+use crate::vals::{Square, StdIntList, NAN_I};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DcMode {
@@ -131,7 +131,7 @@ fn read_w90(
     for iwsc in 0..n_wsc {
         for iwan in 0..nsite_uc {
             for jwan in 0..nsite_uc {
-                let z = mat_tot[iwsc][iwan][jwan];
+                let z = mat_tot[iwsc][(iwan, jwan)];
                 let mut dtmp = [z.re, z.im];
                 // Euclid length
                 let mut d_r = [0.0f64; 3];
@@ -155,7 +155,7 @@ fn read_w90(
                 {
                     dtmp = [0.0, 0.0];
                 }
-                mat_tot[iwsc][iwan][jwan] =
+                mat_tot[iwsc][(iwan, jwan)] =
                     C64::real_plus(dtmp[0], C64::I.scale(dtmp[1])).scale(lambda);
             }
         }
@@ -167,7 +167,7 @@ fn read_w90(
             {
                 for iwan in 0..nsite_uc {
                     for jwan in 0..nsite_uc {
-                        mat_tot[iwsc][iwan][jwan] = C64::real(0.0);
+                        mat_tot[iwsc][(iwan, jwan)] = C64::real(0.0);
                     }
                 }
             }
@@ -175,7 +175,7 @@ fn read_w90(
         if indx_tot[iwsc] == [0, 0, 0] {
             for iwan in 0..nsite_uc {
                 for jwan in 0..iwan {
-                    mat_tot[iwsc][iwan][jwan] = C64::real(0.0);
+                    mat_tot[iwsc][(iwan, jwan)] = C64::real(0.0);
                 }
             }
         }
@@ -216,8 +216,8 @@ fn read_w90(
     for iwsc in 0..n_wsc {
         for iwan in 0..nsite_uc {
             for jwan in 0..nsite_uc {
-                mat_tot[iwsc][iwan][jwan] = mat_tot[iwsc][iwan][jwan].scale(weight_tot[iwsc]);
-                if cutoff < mat_tot[iwsc][iwan][jwan].abs() {
+                mat_tot[iwsc][(iwan, jwan)] = mat_tot[iwsc][(iwan, jwan)].scale(weight_tot[iwsc]);
+                if cutoff < mat_tot[iwsc][(iwan, jwan)].abs() {
                     outf!(
                         o,
                         "        {}{}{}{}{}{}{}\n",
@@ -226,8 +226,8 @@ fn read_w90(
                         cfmt::d(indx_tot[iwsc][2], 5),
                         cfmt::d(iwan as i32, 5),
                         cfmt::d(jwan as i32, 5),
-                        cfmt::f(mat_tot[iwsc][iwan][jwan].re, 12, 6),
-                        cfmt::f(mat_tot[iwsc][iwan][jwan].im, 12, 6)
+                        cfmt::f(mat_tot[iwsc][(iwan, jwan)].re, 12, 6),
+                        cfmt::f(mat_tot[iwsc][(iwan, jwan)].im, 12, 6)
                     );
                     indices.push([
                         indx_tot[iwsc][0],
@@ -236,7 +236,7 @@ fn read_w90(
                         iwan as i32,
                         jwan as i32,
                     ]);
-                    values.push(mat_tot[iwsc][iwan][jwan]);
+                    values.push(mat_tot[iwsc][(iwan, jwan)]);
                 }
             }
         }
@@ -258,7 +258,7 @@ impl DenMat {
     fn get(&self, r: [i32; 3], i: i32, j: i32) -> C64 {
         self.0
             .get(&r)
-            .map_or(C64::real(0.), |b| b[i as usize][j as usize])
+            .map_or(C64::real(0.), |b| b[(i as usize, j as usize)])
     }
 }
 
@@ -310,24 +310,24 @@ fn print_uhf_initial(
     let nsite = s.nsite as usize;
     // C defect: `IniGuess` is allocated with malloc and only partly assigned before it is
     // read; zero-initialised here.
-    let mut ini = vec![vec![C64::real(0.0); nsite]; nsite];
+    let mut ini = Square::filled(nsite, C64::real(0.0));
     for kcell in 0..s.NCell as usize {
         let [iw, il, ih] = s.Cell[kcell];
         for isite in 0..s.NsiteUC {
             let jsite = (isite + s.NsiteUC * kcell as i32) as usize;
-            ini[jsite][jsite] = den.get([0, 0, 0], isite, isite);
+            ini[(jsite, jsite)] = den.get([0, 0, 0], isite, isite);
         }
         // Coulomb integral (U), then exchange integral (J)
         for family in [1usize, 2] {
             for t in &tuj_indx[family] {
                 let pair = mu::find_site(s, iw, il, ih, t[0], t[1], t[2], t[3], t[4]);
                 let d = den.get([t[0], t[1], t[2]], t[3], t[4]);
-                ini[pair.isite as usize][pair.jsite as usize] = d;
-                ini[pair.jsite as usize][pair.isite as usize] = d.conj();
+                ini[(pair.isite as usize, pair.jsite as usize)] = d;
+                ini[(pair.jsite as usize, pair.isite as usize)] = d.conj();
             }
         }
     }
-    let n_ini = ini.iter().flatten().filter(|c| c.abs() > 1.0e-6).count();
+    let n_ini = ini.as_slice().iter().filter(|c| c.abs() > 1.0e-6).count();
     let mut t = String::new();
     t.push_str("======================== \n");
     t.push_str(&format!(
@@ -339,7 +339,7 @@ fn print_uhf_initial(
     t.push_str("======================== \n");
     for isite in 0..nsite {
         for jsite in 0..nsite {
-            if ini[isite][jsite].abs() > 1.0e-6 {
+            if ini[(isite, jsite)].abs() > 1.0e-6 {
                 for ispin in 0..2 {
                     t.push_str(&format!(
                         "{} {} {} {} {} {}\n",
@@ -347,8 +347,8 @@ fn print_uhf_initial(
                         cfmt::d(ispin, 5),
                         cfmt::d(isite as i32, 5),
                         cfmt::d(ispin, 5),
-                        cfmt::f(0.5 * ini[isite][jsite].re, 25, 15),
-                        cfmt::f(0.5 * ini[isite][jsite].im, 25, 15)
+                        cfmt::f(0.5 * ini[(isite, jsite)].re, 25, 15),
+                        cfmt::f(0.5 * ini[(isite, jsite)].im, 25, 15)
                     ));
                 }
             }

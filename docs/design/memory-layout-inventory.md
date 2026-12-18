@@ -47,6 +47,8 @@ keeps the C order when selecting representative pairs and checking file records.
 
 | Path | Object | Layout |
 |---|---|---|
+| `crates/mvmc-stdface/src/wannier90/reader.rs`, `wannier90.rs` (#1326) | Wannier90 cell blocks, duplicate-pair mask, initial density | Each `vals::Square` stores `i + size * j`. The mask covers all file bands, each retained block covers the requested site prefix and initial density covers all lattice sites. Translation vectors select blocks in file order or by sparse density lookup. |
+| `crates/mvmc-stdface/src/{model_util,stdface_main}.rs` (#1326) | Symmetry maps and phases, orbital classes and signs, cell visitation, general orbitals and Jastrow classes | Column-major `symmetry + Nsite * site`, `i + Nsite * j` or `i + Ncell * j`. Only uniform replacements and counts scan raw storage. C loops still determine representatives, class numbers and output order. |
 | `crates/mvmc-uhf/src/{hf,lib,linalg,output}.rs` | UHF Hamiltonian, Green function, eigensolver work matrices, occupied eigenvectors and orbital output scratch | column-major `row + col * leading_dimension`; tenferro consumes this layout directly. C observable and orbital files retain their existing record order. |
 | `crates/mvmc-uhf/src/{definition,output}.rs` | UHF `OrbitalIdx` and `OrbitalSgn` | column-major `row + col * (2*Nsite)`; the output accumulation follows C file record order. |
 | `crates/mvmc-core/src/state.rs` | `InvMColMajor<T>` (`inv_m`, `inv_m_real`) | column-major `[QP][mi+si*Ne][mj+sj*Ne]` plus one pad slot per QP; `qp * (n_size^2 + 1) + row + col * n_size` |
@@ -80,6 +82,8 @@ keeps the C order when selecting representative pairs and checking file records.
 | Path | Object | Reason |
 |---|---|---|
 | `gpu/mvmc-gpu-cuda/src/pfaffian_panel.cuh` | `B = L^-1` scratch reusing `A` | row-major inside one kernel for coalesced accesses; not a stored layout |
+| `crates/mvmc-stdface/src` (#1326) | Wannier90 records and generated Expert text | Read printed orbital pairs in any order. Emit records in C order, including directed pairs and conjugates. Coordinate triples and variable lists of fixed-arity interaction records keep their field order. |
+| `crates/mvmc-stdface/src/vals.rs` (#1326) | Fixed 3×3 geometry, cutoff and spin-coupling arrays | Small fixed-size helpers keep C axis indexing for named parameters and lattice formulas. |
 | `crates/mvmc-expert-parsers/src/parsers/doublon_holon.rs` | `(definition, site)` seen matrix | already column-major, mirrors Julia's `findfirst` order |
 | `crates/mvmc-greenr2k/src/lib.rs` | `[[f64; 3]; 3]` lattice vectors | fixed-size 3x3 helper, transpose is the mathematics |
 | `crates/sfmt19937`, `threading.rs` (`GAP_COUNTS`), parser `qptrans.rs`, `opt_flag.rs`, `rbm.rs` (`2 * index + 1`) | interleaved real/imag pairs, RNG blocks, counters | not matrices |

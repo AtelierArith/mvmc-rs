@@ -7,6 +7,53 @@
 
 use crate::ccomplex::C64;
 
+/// Dense column-major table indexed by logical (row, column).
+#[derive(Clone, Debug)]
+pub struct Square<T> {
+    size: usize,
+    values: Vec<T>,
+}
+
+impl<T> Square<T> {
+    pub fn filled(size: usize, value: T) -> Self
+    where
+        T: Clone,
+    {
+        let len = size.checked_mul(size).expect("StdFace table size overflow");
+        Self {
+            size,
+            values: vec![value; len],
+        }
+    }
+
+    fn offset(&self, (row, col): (usize, usize)) -> usize {
+        assert!(row < self.size && col < self.size);
+        row + self.size * col
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.values
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.values
+    }
+}
+
+impl<T> std::ops::Index<(usize, usize)> for Square<T> {
+    type Output = T;
+    fn index(&self, pair: (usize, usize)) -> &T {
+        &self.values[self.offset(pair)]
+    }
+}
+
+impl<T> std::ops::IndexMut<(usize, usize)> for Square<T> {
+    fn index_mut(&mut self, pair: (usize, usize)) -> &mut T {
+        let index = self.offset(pair);
+        &mut self.values[index]
+    }
+}
+
 /// `NaN_i`: the "not specified" marker of integer inputs.
 pub const NAN_I: i32 = 2147483647;
 /// The "not specified" marker of string inputs.
@@ -331,9 +378,9 @@ pub struct StdIntList {
     pub rboxsub: [[i32; 3]; 3],
     // --- 2-body part of the trial wavefunction ---
     /// Orbital index `[nsite][nsite]`.
-    pub Orb: Vec<Vec<i32>>,
+    pub Orb: Square<i32>,
     /// Anti-periodic switch `[nsite][nsite]`.
-    pub AntiOrb: Vec<Vec<i32>>,
+    pub AntiOrb: Square<i32>,
     /// Number of independent orbital indices.
     pub NOrb: i32,
     /// Number of translation symmetries.
@@ -504,8 +551,8 @@ impl StdIntList {
             NCellsub: 0,
             boxsub: [[nan_i; 3]; 3],
             rboxsub: [[0; 3]; 3],
-            Orb: Vec::new(),
-            AntiOrb: Vec::new(),
+            Orb: Square::filled(0, 0),
+            AntiOrb: Square::filled(0, 0),
             NOrb: 0,
             NSym: 0,
         }
