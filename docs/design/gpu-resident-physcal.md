@@ -938,7 +938,7 @@ The peer transfers its completed base rows once per bin. The root forms
 the sparse powers and runs the sampler. Both devices hold the full model
 and table storage.
 
-Streamed sectors require at least two chains (#1309). Each GPU evaluates a
+With two or more streamed chains each GPU evaluates a
 contiguous group with global chain IDs for RNG and block placement.
 Both combine the pooled pilot scales before resuming their chains.
 The root reduces the block matrices in chain order and applies the CPU
@@ -948,6 +948,18 @@ rows, including effective samples and independent row counts. No chain
 changes device during a bin. The implementation uses tenferro-ext
 `DeviceExchange` between stages and keeps all sample data on device
 outside diagnostic tests.
+
+With one streamed chain (#1309), both devices replay the full pilot and
+Markov chain in lockstep RNG order. They divide whole jackknife blocks
+for the coefficient matrices and final energy sums. The root uses its
+full series for the effective sample count, and counts independent row
+terms once. The two exchanges transfer only the peer’s completed moment
+blocks and energy sums with one scalar each in reverse. There is no
+per-proposal communication. This duplicates sampling and endpoint
+evaluation, so it provides no guaranteed speedup.
+For the C mobile65 fixture on two RTX 3060 cards, the peer sent 384
+bytes of coefficient moments and 32 bytes of energy sums. It received
+eight bytes per exchange. Both GPUs used two event waits per exchange.
 
 Run from `gpu/mvmc-gpu-cuda` with `MVMC_GPU_SPLIT_METRICS=1` and
 `cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_stabilized)' --success-output immediate --test-threads 1`.

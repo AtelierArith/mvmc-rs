@@ -673,7 +673,13 @@ impl CanonicalLanczos {
     ) -> Result<Option<CanonicalReport>, String> {
         use split::FitChannel;
         let peer = worker.as_ref().is_some_and(split::Worker::is_peer);
-        let chains = if self.streamed && worker.is_some() {
+        let shared_chain = self.streamed && self.chains == 1 && worker.is_some();
+        let block_range = if shared_chain {
+            mvmc_core::parallel::partition_range(self.blocks, 2, usize::from(peer))
+        } else {
+            0..self.blocks
+        };
+        let chains = if self.streamed && worker.is_some() && !shared_chain {
             mvmc_core::parallel::partition_range(self.chains, 2, usize::from(peer))
         } else {
             0..self.chains
@@ -751,6 +757,8 @@ impl CanonicalLanczos {
                     Arg::L(power_stride as i64),
                     Arg::I(chains.start as i32),
                     Arg::I(chains.end as i32),
+                    Arg::I(block_range.start as i32),
+                    Arg::I(block_range.end as i32),
                 ]
             };
         let (powers, trace, output, coeff, series, model) =
@@ -890,7 +898,16 @@ impl CanonicalLanczos {
                         }
                     }
                     if let Some(w) = &mut worker {
-                        w.exchange(exec, &blocks, false, self.chains)?;
+                        w.exchange(
+                            exec,
+                            &blocks,
+                            false,
+                            if shared_chain {
+                                self.blocks
+                            } else {
+                                self.chains
+                            },
+                        )?;
                     }
                     if !peer {
                         if self.chains > 1 {
@@ -984,9 +1001,13 @@ impl CanonicalLanczos {
                     )?;
                 }
                 if let Some(w) = &mut worker {
-                    w.exchange(exec, &output, false, self.chains)?;
-                    if let Some(trace) = &trace {
-                        w.exchange(exec, trace, false, self.chains)?;
+                    if shared_chain {
+                        w.energies(exec, &output, self.blocks)?;
+                    } else {
+                        w.exchange(exec, &output, false, self.chains)?;
+                        if let Some(trace) = &trace {
+                            w.exchange(exec, trace, false, self.chains)?;
+                        }
                     }
                     if peer {
                         return Ok(());

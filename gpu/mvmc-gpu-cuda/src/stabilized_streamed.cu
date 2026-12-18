@@ -257,7 +257,7 @@ extern "C" __global__ void streamed_stabilized(
     int d, int count, unsigned long long warm, unsigned long long interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
     unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff,
-    unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride, int first, int end) {
+    unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride, int first, int end, int first_bin, int end_bin) {
   constexpr bool independent = streamed_independent;
   // Global block indices also select the moment and jackknife rows.
   const size_t id = blockIdx.x;
@@ -376,19 +376,26 @@ extern "C" __global__ void streamed_stabilized(
       for (int k = 0; k < 4; ++k) table[4ULL*sample+k] = current.x[k];
       series[sample] = density;
     } else {
+      // A shared single chain has identical proposals on both GPUs. The
+      // root needs the complete energy series for the chronological ESS.
+      // Only the owner adds a sample to its jackknife block.
+      const int bin = (id*count + sample)/width;
+      const bool owned = bin >= first_bin && bin < end_bin;
+      if (!owned && first_bin) continue;
       KrylovValue p = canonical_combine(current.x, coeff, result, d);
       KrylovValue h = canonical_combine(current.x + (independent ? 2 : 1), coeff, result, d);
       rcx local = rc_scale(rc_div(h.phase, p.phase), exp(h.log_abs - p.log_abs));
       series[sample] = local.re;
       mean += local.re;
-      canonical_energy(count, width, sample, local, block, result);
+      if (owned) canonical_energy(count, width, sample, local, block, result);
     }
   }
   __syncthreads();
   if (coeff) {
+    if (first_bin) return;
     mean = streamed_broadcast(mean);
     stabilized_ess(count, series, mean/count, result);
   } else {
-    canonical_moments(count, width, d, nullptr, table, result, series, blocks, independent ? 2 : 1);
+    canonical_moments(count, width, d, nullptr, table, result, series, blocks, independent ? 2 : 1, first_bin, end_bin);
   }
 }

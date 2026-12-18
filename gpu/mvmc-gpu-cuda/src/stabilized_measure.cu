@@ -50,14 +50,15 @@ __device__ void canonical_energy(int count, int width, int sample, rcx local,
 }
 
 __device__ void canonical_moments(int count, int width, int d, const int* samples,
-    const KrylovValue* table, const double* scales, const double* guide, rcx* blocks, int shift) {
+    const KrylovValue* table, const double* scales, const double* guide, rcx* blocks, int shift, int first_bin=0, int end_bin=-1) {
   const int tid = threadIdx.x;
   const int bins = (size_t(gridDim.x)*count) / width;
   const long long offset = (long long)blockIdx.x * count;
   blocks += size_t(blockIdx.x) * bins * 3 * d * d;
   // Each block holds column-major S, raw K and H^2.
   // The full unsymmetrized K is required for the GEVP diagnostic.
-  for (int idx = tid; idx < bins * 3 * d * d; idx += blockDim.x) {
+  const int last = end_bin < 0 ? bins : end_bin;
+  for (int idx = first_bin*3*d*d + tid; idx < last * 3 * d * d; idx += blockDim.x) {
     int i = idx % d, j = idx / d % d;
     int kind = idx / (d*d) % 3, block = idx / (3*d*d);
     KrylovBlockSum part;

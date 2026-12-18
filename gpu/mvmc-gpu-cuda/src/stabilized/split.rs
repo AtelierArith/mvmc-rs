@@ -34,6 +34,29 @@ impl Worker {
         let cut = mvmc_core::parallel::partition_range(chains, 2, 1).start;
         let high = cut * (buffer.byte_len() / chains)..buffer.byte_len();
         let low = 0..if pilot { high.start } else { 8 };
+        self.exchange_ranges(exec, buffer, low, high)
+    }
+
+    // In one-chain replay each GPU already holds the full trajectory. Only
+    // the peer's upper jackknife blocks are needed for the final energies.
+    pub fn energies(
+        &mut self,
+        exec: &RawExec<'_, '_>,
+        buffer: &DeviceBuffer,
+        blocks: usize,
+    ) -> tenferro_tensor::Result<()> {
+        let upper = mvmc_core::parallel::partition_range(blocks, 2, 1);
+        let energy = |i| 8 * (4 + 2 * i);
+        self.exchange_ranges(exec, buffer, 0..8, energy(upper.start)..energy(upper.end))
+    }
+
+    fn exchange_ranges(
+        &mut self,
+        exec: &RawExec<'_, '_>,
+        buffer: &DeviceBuffer,
+        low: std::ops::Range<usize>,
+        high: std::ops::Range<usize>,
+    ) -> tenferro_tensor::Result<()> {
         let (send, recv) = if self.is_peer() {
             (high, low)
         } else {
@@ -77,17 +100,12 @@ impl CanonicalLanczos {
         index: Option<i64>,
         diagnostics: Option<&mut Diagnostics>,
     ) -> Result<CanonicalReport, String> {
-        if self.streamed && self.chains < 2 {
-            return Err(
-                "two-device streamed canonical Lanczos requires at least two chains".into(),
-            );
-        }
         if !self.streamed && self.keys < 2 {
             return Err(
                 "two-device canonical Lanczos requires at least two occupation keys".into(),
             );
         }
-        let trace = diagnostics.is_some();
+        let trace = diagnostics.is_some() && self.chains > 1;
         let (tx, rx) = mpsc::channel();
         let [root, peer] = DeviceExchange::pair();
         std::thread::scope(|scope| {

@@ -171,11 +171,14 @@ fn stabilized_half256_matches_c() {
 }
 
 fn check_wide(name: &str, ns: usize, ne: usize) {
+    check_wide_mode(name, ns, ne, false);
+}
+fn check_wide_mode(name: &str, ns: usize, ne: usize, pair: bool) {
     let (model, trace, root) = model_and_trace(name, ns, ne);
     let read =
         |suffix: &str| std::fs::read_to_string(root.join(format!("order1.{suffix}"))).unwrap();
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let (report, diag) = streamed_replay(&mut engine, &model, 2, &trace, name);
+    let (report, diag) = streamed_replay_mode(&mut engine, &model, 2, &trace, name, pair);
     let powers = read("powers");
     assert_eq!(powers.lines().count(), 2);
     for (i, row) in [0, report.samples - 1].into_iter().zip(powers.lines()) {
@@ -275,4 +278,18 @@ fn check_half_jackknife(diag: &Diagnostics, text: &str, got: &[f64], want: &[f64
     let condition = leave.iter().map(|v| v[1]).fold(0., f64::max);
     assert!((got[3] - want[3]).abs() <= 256. * f64::EPSILON * condition);
     check_numeric("variance SE propagation", &[got[3] - want[3]], &[shift]);
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_single_streamed_chain_matches_c() {
+    check_independent_operators(true, true);
+    for (name, ns, ne) in [
+        ("mobile24", 24, 12),
+        ("spin32", 32, 16),
+        ("mobile65", 65, 32),
+    ] {
+        check_wide_mode(name, ns, ne, true);
+    }
 }
