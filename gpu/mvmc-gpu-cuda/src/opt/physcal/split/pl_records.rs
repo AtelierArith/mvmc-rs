@@ -69,7 +69,19 @@ fn support(dir: &Path, index: usize) -> (String, Vec<f64>) {
 #[test]
 #[ignore = "requires two matching CUDA devices for first-step indexed Lanczos"]
 fn two_gpu_lanczos_indexed_records() {
-    let path = windows::lanczos_input("split-pl-records");
+    check_records(windows::lanczos_input("split-pl-records"), false);
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for complex first-step indexed Lanczos"]
+fn two_gpu_lanczos_complex_indexed_records() {
+    check_records(
+        windows::complex_lanczos_input("split-pl-complex-records"),
+        true,
+    );
+}
+
+fn check_records(path: PathBuf, complex: bool) {
     // 12 support blocks cross the 16/17 walker partition and window boundaries.
     controls(&path, "NVMCSample", 99);
     let split = run_bins(&path, "split", 33, false).unwrap();
@@ -82,6 +94,7 @@ fn two_gpu_lanczos_indexed_records() {
     )
     .unwrap();
     assert!(!model.repair.enabled);
+    assert_eq!(model.complex, complex);
     let single = run_bins(&path, "single", 33, false).unwrap();
     for dir in [&single, &split, &repeat] {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 16);
@@ -120,6 +133,18 @@ fn two_gpu_lanczos_indexed_records() {
             );
         }
         let (header, row) = support(&split, index);
+        if complex {
+            // QQQQ stores only the real part. The support report also
+            // needs Im M02, whereas M11 is the mean squared modulus.
+            assert!(row[5].abs() > 1e-8, "bin {index} lacks imaginary M02");
+            close(
+                "Im M11 and Im delta2",
+                &[row[7], row[9]],
+                &[0., row[5]],
+                1e-14,
+                1e-14,
+            );
+        }
         for (dir, tol) in [(&single, 5e-11), (&repeat, f64::EPSILON)] {
             let (expected, data) = support(dir, index);
             assert_eq!(header, expected);
@@ -132,7 +157,16 @@ fn two_gpu_lanczos_indexed_records() {
 #[test]
 #[ignore = "requires two matching CUDA devices for first-step Lanczos failure output"]
 fn two_gpu_lanczos_indexed_stops() {
-    let path = windows::lanczos_input("split-pl-stop");
+    check_stops(windows::lanczos_input("split-pl-stop"));
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for complex first-step Lanczos failure output"]
+fn two_gpu_lanczos_complex_indexed_stops() {
+    check_stops(windows::complex_lanczos_input("split-pl-complex-stop"));
+}
+
+fn check_stops(path: PathBuf) {
     // Fifteen samples cannot supply enough blocks for strict support.
     controls(&path, "NLanczosSupportMode", 0);
     let err = run_bins(&path, "strict", 5, false).unwrap_err();

@@ -14,7 +14,7 @@ use std::fs;
 
 pub(super) mod complex;
 mod pl;
-pub(super) use pl::lanczos_input;
+pub(super) use pl::{complex_lanczos_input, lanczos_input};
 mod weighted;
 
 const WALKERS: usize = 5;
@@ -80,14 +80,13 @@ fn single(
     let mut reference =
         (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0)
             .then(|| Cpu::new(&state.model, &state.model.parameters));
-    let mut powers = measure
-        .lanczos
-        .is_some()
+    let mut powers = (measure.lanczos.is_some() && !state.model.complex)
         .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
-        let mut moments = [0.; lanczos::OUTPUT];
+        let mut moments =
+            vec![0.; lanczos::OUTPUT + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT];
         let mut expected = vec![0.; measure.operators.rows() * state.model.lanes() + 1];
         let mut polarization = [0.; 4];
         let mut total = 0.;
@@ -173,6 +172,9 @@ fn single(
                 let mut weights = [1. / WALKERS as f64; WALKERS];
                 if let Some(cpu) = &mut complex {
                     cpu.accumulate(&state.model, &current.ele, &mut expected);
+                    if measure.lanczos.is_some() {
+                        pl::accumulate_complex(&cpu.cpu, &current.ele, window, &mut moments);
+                    }
                 }
                 if let Some(cpu) = &mut reference {
                     if weighted {
@@ -196,7 +198,7 @@ fn single(
             measure.download_measurement(exec, &state, &mut values)
         })
         .unwrap();
-        if powers.is_some() {
+        if measure.lanczos.is_some() {
             pl::check(&values[measure.lanczos_offset..], &moments);
         }
         let weight = values[expected.len()];

@@ -5,7 +5,14 @@ use crate::opt::physcal::lanczos_tests::power;
 const STEPS: usize = 7;
 
 pub(in crate::opt::physcal::split) fn lanczos_input(tag: &str) -> PathBuf {
-    let path = signed_input(tag);
+    enable_lanczos(signed_input(tag))
+}
+
+pub(in crate::opt::physcal::split) fn complex_lanczos_input(tag: &str) -> PathBuf {
+    enable_lanczos(complex::input(tag))
+}
+
+fn enable_lanczos(path: PathBuf) -> PathBuf {
     let file = path.with_file_name("modpara.def");
     let text = fs::read_to_string(&file)
         .unwrap()
@@ -62,6 +69,11 @@ pub(super) fn accumulate(cpu: &Cpu, labels: &[i32], window: usize, out: &mut [f6
 }
 
 pub(super) fn check(actual: &[f64], expected: &[f64]) {
+    if expected.len() > lanczos::OUTPUT {
+        assert!(expected[lanczos::OUTPUT..lanczos::OUTPUT + 5]
+            .iter()
+            .all(|v| v.abs() > 1e-8));
+    }
     assert!(expected[17..24].iter().step_by(2).all(|&m11| m11 > 0.));
     // Match the independent Laplace endpoint bound in check_endpoint_powers.
     for (j, (&x, &y)) in actual.iter().zip(expected).enumerate() {
@@ -76,7 +88,10 @@ pub(super) fn check(actual: &[f64], expected: &[f64]) {
 #[test]
 #[ignore = "requires two matching CUDA devices"]
 fn two_gpu_lanczos_signed_moments_blocks_and_rng() {
-    let path = lanczos_input("split-pl-signed");
+    check_both_tapes(lanczos_input("split-pl-signed"));
+}
+
+fn check_both_tapes(path: PathBuf) {
     let file = path.with_file_name("modpara.def");
     let text = fs::read_to_string(&file)
         .unwrap()
@@ -86,4 +101,36 @@ fn two_gpu_lanczos_signed_moments_blocks_and_rng() {
         compare_windows(&path, false, supplied, false, STEPS);
     }
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+pub(super) fn accumulate_complex(
+    cpu: &crate::opt::complex_tests::Cpu,
+    labels: &[i32],
+    window: usize,
+    out: &mut [f64],
+) {
+    use crate::opt::physcal::lanczos_tests::complex_dh;
+    let mut moments = [Complex64::ZERO; 16];
+    for (w, &[a, b, c, d]) in labels.as_chunks::<4>().0.iter().enumerate() {
+        let row = [a, b, c + 4, d + 4];
+        let h = |order| complex_dh::power(&cpu.data, &cpu.state, row, order);
+        let norm = h(0);
+        let (h1, h2) = (h(1) / norm, h(2) / norm);
+        mvmc_core::lanczos::accumulate_lanczos_qqqq(&mut moments, 1., h1, h2, true).unwrap();
+        let block = (window * WALKERS + w) * 4 / (STEPS * WALKERS);
+        out[16 + 2 * block] += h2.re;
+        out[17 + 2 * block] += h1.norm_sqr();
+        // The diagnostic uses M02, whereas QQQQ[10] uses its conjugate.
+        out[lanczos::OUTPUT] += h2.im;
+        out[lanczos::OUTPUT + 1 + block] += h2.im;
+    }
+    for (sum, value) in out.iter_mut().zip(moments) {
+        *sum += value.re;
+    }
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_complex_lanczos_signed_moments_blocks_and_rng() {
+    check_both_tapes(complex_lanczos_input("split-pl-complex"));
 }

@@ -36,7 +36,7 @@ pub(in crate::opt::physcal::split) fn input(tag: &str) -> PathBuf {
 }
 
 pub(super) struct Reference {
-    cpu: Cpu,
+    pub(super) cpu: Cpu,
     real: Cpu,
     pub(super) flips: usize,
 }

@@ -8,7 +8,7 @@ use crate::opt::{
 };
 use mvmc_core::{ExpertModeData, VmcOptimizationState};
 
-pub(super) fn power(
+pub(in crate::opt::physcal) fn power(
     data: &ExpertModeData,
     state: &VmcOptimizationState,
     row: [i32; 4],
