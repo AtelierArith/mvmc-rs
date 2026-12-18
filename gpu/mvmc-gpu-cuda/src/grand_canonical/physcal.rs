@@ -14,7 +14,7 @@ use tenferro_tensor::Result;
 #[cfg(test)]
 mod cofactor_tests;
 mod memory;
-mod split;
+pub(super) mod split;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod split_records;
 
@@ -71,7 +71,7 @@ pub(super) struct Plan {
 }
 
 pub(super) struct Chain {
-    group: Option<(usize, tenferro_ext::raw_exec::DeviceExchange)>,
+    pub(super) group: Option<(usize, tenferro_ext::raw_exec::DeviceExchange)>,
     state: GeneralGcWalkers,
     tape: DeviceBuffer,
     cursors: DeviceBuffer,
@@ -107,6 +107,10 @@ impl Plan {
         initial: InitialDef,
     ) -> std::result::Result<(VmcOptimizationState, Sfmt19937Rng), String> {
         let rng = self.load_parameters(data, namelist, initial)?;
+        Ok((self.initial_state(data), rng))
+    }
+
+    pub(super) fn initial_state(&self, data: &mut ExpertModeData) -> VmcOptimizationState {
         let mut state = VmcOptimizationState::zeros(
             self.sites,
             self.initial / 2,
@@ -122,7 +126,7 @@ impl Plan {
         } else {
             mvmc_core::slater_update::update_slater_elm_fsz(data, &mut state);
         }
-        Ok((state, rng))
+        state
     }
 
     fn load_parameters(
@@ -172,7 +176,7 @@ impl Plan {
         if !p.grand_canonical
             || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.lanczos_mode != 0
-            || !(p.nsplit_size == 1 || (p.nsplit_size == 2 && p.vmc_calc_mode == 1))
+            || !matches!(p.nsplit_size, 1 | 2)
             || p.nex_update_path != 0
             || !(1..=23170).contains(&p.nsite)
             || !(-1..=2 * p.nsite).contains(&p.gc_init_nelec)
@@ -180,7 +184,7 @@ impl Plan {
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC requires translation planes, positive sampling counts, no Lanczos and NSplitSize=1 (or 2 for PhysCal)".into());
+            return Err("CUDA GC requires translation planes, positive sampling counts, no Lanczos and NSplitSize=1 or 2".into());
         }
         for (name, _) in &data.namelist {
             if is_overlay(name) {
@@ -547,6 +551,9 @@ impl Plan {
             ops,
             coefficients,
         } = chain;
+        // Release the peer on any error before the first plane exchange,
+        // even when the caller retains this chain across SR steps.
+        let group = group.take();
         let capacity = tape.byte_len() / 4 / count;
         if let Some(rng) = rng {
             rng.fill_u32(exec, tape, capacity * count)?;
@@ -649,7 +656,7 @@ impl Plan {
         let commit = module.function(super::KERNELS[1])?;
         let samples = self.saved * count;
         let grouped = group.is_some();
-        let (owned, mut planes) = if let Some((rank, endpoint)) = group.take() {
+        let (owned, mut planes) = if let Some((rank, endpoint)) = group {
             let owned = mvmc_core::parallel::partition_range(samples, 2, rank);
             let planes = super::endpoints::Split::new(exec, m, count, rank, endpoint, &module)?;
             (owned, planes)
@@ -822,7 +829,7 @@ impl Plan {
                     },
                 ],
             )?;
-            if let Some(d) = sr {
+            if let Some(d) = sr.filter(|_| !grouped) {
                 d.means(exec, &error)?;
             }
             exec.download(&mut values, exec.ptr(&result)?)?;
@@ -1060,7 +1067,7 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     data.modpara.nsplit_size = 2;
     Plan::new(&data, GcSampling::CReplay).unwrap();
     data.modpara.vmc_calc_mode = 0;
-    assert!(Plan::sampling(&data, GcSampling::CReplay).is_err());
+    Plan::sampling(&data, GcSampling::CReplay).unwrap();
     data.modpara.vmc_calc_mode = 1;
     data.modpara.nsplit_size = 3;
     assert!(Plan::new(&data, GcSampling::CReplay).is_err());

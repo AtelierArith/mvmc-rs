@@ -248,7 +248,7 @@ the measurement ranges partition the whole bin in sweep and walker order.
 Each device evaluates all planes for its assigned samples. The host adds
 the observable numerators and total weights before dividing, including
 when one device has no saved rows. Both chains continue across bins.
-Dense GC SR still requires NSplitSize 1. The stabilized GC runner uses
+[Dense GC SR](#two-device-dense-gc-sr-1301) also supports two GPUs. The stabilized GC runner uses
 its own [chain grouping](gpu-gc-stabilized.md#multiple-chains-1075).
 
 For the two RTX 3060 measurements copy `tests/fixtures/gc_811` and
@@ -515,6 +515,46 @@ valid row and its cursor at every save.
 labels after an antisymmetric update forbids the saved and requested
 particle count. The [reference](../../tests/fixtures/gc_822/s1_restore/README.md)
 is a C cold start with the equivalent ordered sectors and tape.
+
+### Two-device dense GC SR (#1301)
+
+Set `NSplitSize 2` and `NSRCG 0` for either GC sampling mode. Use the
+[same device selection and proposal exchange](#two-device-gc-physcal-1295)
+as PhysCal. The [C 1.5.0 MPI comparisons](../../tests/fixtures/gc_822/GROUPED_OPT.md)
+cover one and two ranks, both NStore settings and restarts.
+
+Both devices retain their chains and tapes between updates. On each step
+the peer sends its suffix of unscaled derivative and energy columns
+(real and imaginary stacks) and any sample weights through DeviceExchange.
+A single saved sample belongs to the root and needs no gather. Both
+devices budget a full dense workspace and, for a nonempty peer suffix,
+a packet with one acknowledgement word and the peer columns.
+
+Only the root computes the global means, applies square-root weights and
+forms Gram and energy products with tenferro 0.14. It uses the same
+factorization and solve as one GPU. The host combines the two observable
+sums and their weights, writes the history and passes the resulting
+parameter vector to both Slater updates before the next proposal.
+No individual derivative columns are read by host code.
+
+For the RTX 3060 check, copy each of `gc_811/{general,ap,s1}`. In
+`modpara_opt.def` set NSROptItrStep 3, NSROptItrSmp 2, NStore 0,
+NVMCSample 15 and reweight 1. Set NMPTrans to −4 for general orbitals.
+For each split size run `resident-opt namelist_opt.def OUT --walkers 5`
+and repeat with a fresh output directory and `OUT/zqp_opt.dat` as input.
+Across all three inputs the maximum absolute difference in output fields
+between one and two devices was below 2.67e−15 and below 3.11e−15 after
+restart. The following counts cover sampling through solve on step 1
+(zero based) with `MVMC_GPU_SPLIT_METRICS=1`, excluding setup.
+
+| Input | Device | Upload calls / bytes | Download calls / bytes | Synchronizations |
+| --- | --- | ---: | ---: | ---: |
+| general | root | 24 / 20332 | 21 / 5816 | 9 |
+| general | peer | 21 / 9500 | 19 / 15116 | 5 |
+| ap | root | 8 / 6716 | 5 / 392 | 8 |
+| ap | peer | 5 / 1204 | 3 / 5132 | 4 |
+| s1 | root | 24 / 42148 | 21 / 20840 | 9 |
+| s1 | peer | 21 / 37196 | 19 / 25100 | 5 |
 
 ## Multiple PhysCal bins
 
