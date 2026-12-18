@@ -273,7 +273,7 @@ fn check_packets(model: Model, cfg: OptConfig, packets: Packets) {
 }
 
 // Two identical half-weight translations preserve the C overlap.
-fn duplicate_identity(file: &Path) {
+pub(super) fn duplicate_identity(file: &Path) {
     fs::write(file.with_file_name("qptransidx.def"),
         "====\nNQPTrans 2\n====\ntranslations\n====\n0 0.5\n1 0.5\n0 0 0\n0 1 1\n0 2 2\n0 3 3\n1 0 0\n1 1 1\n1 2 2\n1 3 3\n"
     ).unwrap();

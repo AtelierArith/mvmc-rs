@@ -314,7 +314,7 @@ full warmed API boundary, which includes Rust's internal state teardown.
 Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
-real or complex normal or general orbitals without BackFlow, fixed particle number, at least two projection
+real or complex normal or general orbitals, fixed particle number, at least two projection
 planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 for normal orbitals and 0–5 for general orbitals with
 no sampler repair. With local spins, use path 1 or 2, or path 3 for KondoGC. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
@@ -489,6 +489,53 @@ gave a maximum absolute difference below 2.85e-14 across the indexed files.
 In the second bin each GPU used 48 uploads, 50 downloads, 96 event waits
 and four stream synchronizations. KondoGC transferred 12,672 bytes up and
 12,836 down. Complex Hubbard transferred 25,344 up and 25,796 down.
+
+### BackFlow on two devices (#1275)
+
+Ordinary indexed bins support real and complex BackFlow on both orbital
+families. Use one spin-quadrature point and at least two projection planes.
+The existing BackFlow restrictions still apply, including no RBM or
+projected moves, reweighting only on normal orbitals and OptTrans only
+for a single general-orbital sector. Split Opt and Lanczos remain excluded.
+
+BackFlow uses complex device storage for real inputs too. The proposal
+kernel gathers the occupation-dependent matrix for each owned plane and
+restores the old labels and occupations before the exchange. On acceptance
+each device refactors all planes for the new state. Before measurement
+each device copies both positions and spin occupations of its walker
+range to its local observation state. The occupation copy stays on the
+device. It must precede factorization since the BackFlow matrix reads
+occupations before the observation kernel computes its counts.
+
+The `two_gpu_backflow` tests use independent CPU replay and a single GPU
+for signed normal and FSZ inputs. They also compare repeated indexed files
+with DH2 and DH4 for real and complex inputs. The sticky error test injects
+a failure before a later window with and without reweighting.
+
+To reproduce on two RTX 3060s, copy the fixture directories below from
+`tests/fixtures`, retaining `backflow_fsz_809` next to
+`backflow_opttrans_809`. Set `NVMCSample 99` and `NDataQtySmp 2` in
+each listed control file. Run each case with `NSplitSize 1` and
+`NSplitSize 2`, using a fresh output directory each time.
+
+| Directory | Controls | Namelist | Parameters |
+| --- | --- | --- | --- |
+| backflow_805/inputs | modpara_ap.def | namelist_ap_complex.def | complex.dat |
+| backflow_opttrans_809 | modpara_phys.def | namelist_phys.def | initial.dat |
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+mvmc-cuda resident-physcal "$namelist" "$parameters" out --c-bins --walkers 33 --seed 79
+```
+
+Repeat the first case with `reweight 1`. Across all three comparisons the
+largest absolute Green difference was below 1.12e-16. The largest absolute
+difference overall was below 1.37e-12 in the fourth energy output field
+near 831 for general orbitals. In the second bin each GPU used 12 uploads,
+14 downloads, 24 event waits and four stream synchronizations. The
+four-plane normal case transferred 12,672 bytes up and 12,916 down with
+either weighting mode. The two-plane general case transferred 6,336 up
+and 6,580 down.
 
 ### Multiple windows per indexed bin (#1248)
 

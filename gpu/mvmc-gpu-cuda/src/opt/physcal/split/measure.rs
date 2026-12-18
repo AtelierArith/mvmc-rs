@@ -59,12 +59,7 @@ impl Shard {
         live: &State,
         window: usize,
     ) -> tenferro_tensor::Result<()> {
-        let source = &live.resident.sampler;
-        let target = &self.state.resident.sampler;
-        if source.geom.walkers != self.walkers
-            || source.geom.n != target.geom.n
-            || source.geom.nsite != target.geom.nsite
-            || live.model.fsz != self.state.model.fsz
+        if live.resident.sampler.geom.walkers != self.walkers
             || live.model.lanes() != self.state.model.lanes()
         {
             return Err(gpu_error("split PhysCal sampler geometry mismatch"));
@@ -78,16 +73,9 @@ impl Shard {
         if refresh {
             live.rebuild_all(exec, &module)?;
         }
-        // SAFETY: both states belong to this device. The C sample range
-        // lies within the replicated walker-major i32 position table. Each
-        // local walker occupies exactly n slots. FSZ slots already include
-        // the spin offset, including after flips. Error words are one i32.
+        partition::copy_configuration(exec, live, &self.state, self.first)?;
+        // SAFETY: each state has one i32 status word on this device.
         unsafe {
-            exec.copy_device(
-                exec.ptr(&target.ele)?,
-                tenferro_ext::raw_exec::at(exec.ptr(&source.ele)?, self.first * target.geom.n),
-                target.ele.byte_len(),
-            )?;
             let status = exec.ptr(&self.state.resident.error)?;
             let sampler = exec.ptr(&live.resident.error)?;
             if window == 0 {
@@ -187,6 +175,12 @@ mod tests {
     fn two_gpu_physcal_keeps_earlier_shard_error() {
         for weighted in [false, true] {
             let path = super::super::tests::input("split-sticky", 3, 0, 1);
+            check_sticky_error(&path, weighted);
+            let path = super::super::bf_records::input(
+                "sticky",
+                super::super::bf_records::DH,
+                "normal_real.dat",
+            );
             check_sticky_error(&path, weighted);
         }
         let path = super::super::windows::complex::input("split-sticky-complex");

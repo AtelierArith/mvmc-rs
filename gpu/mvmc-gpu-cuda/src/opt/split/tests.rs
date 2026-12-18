@@ -1258,3 +1258,24 @@ mod complex;
 pub(super) use complex::complex_input;
 
 mod fsz;
+
+#[test]
+fn two_gpu_backflow_opt_fails_before_device_selection() {
+    let path = edited_from(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/backflow_805/inputs/namelist_ap_complex.def"),
+        "split-backflow-opt",
+        &[
+            ("modpara_ap.def", "NVMCCalMode    1", "NVMCCalMode 0"),
+            ("modpara_ap.def", "NSplitSize     1", "NSplitSize 2"),
+        ],
+    )
+    .with_file_name("namelist_ap_complex.def");
+    let cfg = OptConfig {
+        device: usize::MAX,
+        ..config()
+    };
+    let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
+    assert!(error.contains("Opt does not support BackFlow"), "{error}");
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

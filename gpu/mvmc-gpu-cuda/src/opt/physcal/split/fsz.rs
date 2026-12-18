@@ -112,6 +112,10 @@ fn single<C: FszOverlap>(
 }
 
 pub(super) fn compare(path: &Path, supplied: bool) {
+    compare_input(path, None, supplied);
+}
+
+pub(super) fn compare_input(path: &Path, initial: Option<&Path>, supplied: bool) {
     let config = OptConfig {
         walkers: Some(WALKERS),
         nsteps: WINDOWS,
@@ -121,15 +125,21 @@ pub(super) fn compare(path: &Path, supplied: bool) {
         initial_def: InitialDef::None,
         ..Default::default()
     };
-    let model = Model::prepare_physcal(path, &config, None).unwrap();
-    assert!(model.fsz);
+    let model = Model::prepare_physcal(path, &config, initial).unwrap();
+    if initial.is_some() {
+        assert!(model.data.backflow.is_some());
+    } else {
+        assert!(model.fsz);
+    }
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
     let words = tape(WALKERS, 2 * WINDOWS * INTERVAL);
     let (first, second) = words.split_at(words.len() / 2);
     let tapes = [supplied.then_some(first), supplied.then_some(second)];
     let [root, peer] = partition::devices(&config).unwrap();
     let mut engine = CudaEngine::open(root).unwrap();
-    let (reference, rng) = if model.complex {
+    let (reference, rng) = if !model.fsz {
+        super::backflow::single(&mut engine, model.clone(), &config, tapes)
+    } else if model.complex {
         single(
             &mut engine,
             model.clone(),
@@ -174,7 +184,7 @@ pub(super) fn compare(path: &Path, supplied: bool) {
             .combine(&mut root.values, &peer.values)
             .unwrap();
         close(
-            "FSZ split means and moments",
+            "split means and moments",
             &root.values,
             &base.values,
             1e-12,
@@ -185,7 +195,7 @@ pub(super) fn compare(path: &Path, supplied: bool) {
             assert_eq!(actual.accepts, base.accepts);
             assert_eq!(actual.snapshot.aw, base.snapshot.aw);
             close(
-                "FSZ overlap",
+                "split overlap",
                 &actual.snapshot.logip,
                 &base.snapshot.logip,
                 1e-12,
