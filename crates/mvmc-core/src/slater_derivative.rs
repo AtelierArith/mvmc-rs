@@ -211,12 +211,19 @@ impl Default for SlaterDerivativeScratch {
     }
 }
 
+/// Column-major `[msi, msj, translation]`. Inverse entries keep their separate
+/// C derivative convention, with msj as the first index.
+#[inline]
+pub(crate) fn trans_orb_offset(n: usize, trans: usize, msi: usize, msj: usize) -> usize {
+    msi + n * (msj + n * trans)
+}
+
 /// Translation/orbital scatter tables of one sample, built identically by the C-order kernel
 /// and the tenferro measurement stage (issue #518).
 pub(crate) struct TransOrbTables {
-    /// `trans_orb_idx[t][msi][msj]` flattened (`-1` = no orbital).
+    /// Orbital index by electron pair and translation (`-1` = no orbital).
     pub trans_orb_idx: Vec<i64>,
-    /// `trans_orb_sgn[t][msi][msj]` flattened (interaction sign).
+    /// Interaction sign in the same layout.
     pub trans_orb_sgn: Vec<i64>,
     /// QP sectors per Gaussian-Legendre point (`NSPGaussLeg`).
     pub n_sp_gauss_leg: usize,
@@ -255,7 +262,6 @@ pub(crate) fn build_trans_orb_tables(data: &ExpertModeData, ele_idx: &[i64]) -> 
     let mut trans_orb_sgn = vec![1_i64; n_trans * n_size * n_size];
     let (sector_tri, sector_sgn) = build_sector_translation(data, ele_idx);
     for trans_idx in 0..n_trans {
-        let base = trans_idx * n_size * n_size;
         let sbase = trans_idx * n_size;
         for msi in 0..n_size {
             let tri = sector_tri[sbase + msi];
@@ -271,7 +277,7 @@ pub(crate) fn build_trans_orb_tables(data: &ExpertModeData, ele_idx: &[i64]) -> 
                     continue;
                 }
                 let trj = trj as usize;
-                let idx = base + msi * n_size + msj;
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
                 trans_orb_idx[idx] = row_idx[trj];
                 trans_orb_sgn[idx] = sgni * sector_sgn[sbase + msj] * row_sgn[trj];
             }
@@ -360,11 +366,9 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
     // input; `build_trans_orb_tables` reuses the cached matrices instead of rebuilding them
     // from the term list for every sample.
     let tables = build_trans_orb_tables(data, ele_idx);
-    let trans_orb_idx = tables.trans_orb_idx;
-    let trans_orb_sgn = tables.trans_orb_sgn;
     debug_assert_eq!(
         tables.n_trans * tables.n_size * tables.n_size,
-        trans_orb_idx.len()
+        tables.trans_orb_idx.len()
     );
 
     timer.stop_diag(932, diag);
@@ -379,13 +383,28 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
         && real_slater_weights(weights, n_qp_full, n_sp_gauss_leg)
     {
         scratch.zero_qp_orbital_real(n_slater * n_qp_full);
-        accumulate_slater_diff_real(
+        // Adjacent Gauss points share a map. Read each strided entry once for
+        // four independent planes while retaining C addition order within each.
+        let available = weights
+            .spgl_cos_sin
+            .len()
+            .min(weights.spgl_cos_cos.len())
+            .min(weights.spgl_sin_sin.len());
+        let scatter = if available >= n_sp_gauss_leg
+            && n_sp_gauss_leg.is_multiple_of(4)
+            && n_qp_full.is_multiple_of(4)
+        {
+            accumulate_slater_diff_real::<4>
+        } else {
+            accumulate_slater_diff_real::<1>
+        };
+        scatter(
             scratch,
             weights,
             slater_matrix,
-            &trans_orb_idx,
-            &trans_orb_sgn,
-            (n_qp_full, n_sp_gauss_leg, n_mp_trans, n_slater, n_elec),
+            &tables,
+            n_qp_full,
+            available,
             complete_maps,
         );
         timer.stop_diag(933, diag);
@@ -412,49 +431,52 @@ pub(crate) fn slater_elm_diff_with_scratch_timed<const TIMED: bool>(
         let cs = pf * weights.spgl_cos_sin[spidx];
         let cc = pf * weights.spgl_cos_cos[spidx];
         let ss = pf * weights.spgl_sin_sin[spidx];
-        let tbase = trans_idx * n_size * n_size;
         let inv_plane = slater_matrix.inv_m.qp_matrix_slice(qpidx);
 
         for msi in 0..n_elec {
             for msj in 0..n_elec {
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
                 accumulate_slater_diff(
                     scratch,
                     qpidx,
                     n_slater,
-                    trans_orb_idx[tbase + msi * n_size + msj],
-                    trans_orb_sgn[tbase + msi * n_size + msj],
+                    tables.trans_orb_idx[idx],
+                    tables.trans_orb_sgn[idx],
                     inv_plane[msj + msi * n_size] * cs,
                 );
             }
             for msj in n_elec..n_size {
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
                 accumulate_slater_diff(
                     scratch,
                     qpidx,
                     n_slater,
-                    trans_orb_idx[tbase + msi * n_size + msj],
-                    trans_orb_sgn[tbase + msi * n_size + msj],
+                    tables.trans_orb_idx[idx],
+                    tables.trans_orb_sgn[idx],
                     -inv_plane[msj + msi * n_size] * cc,
                 );
             }
         }
         for msi in n_elec..n_size {
             for msj in 0..n_elec {
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
                 accumulate_slater_diff(
                     scratch,
                     qpidx,
                     n_slater,
-                    trans_orb_idx[tbase + msi * n_size + msj],
-                    trans_orb_sgn[tbase + msi * n_size + msj],
+                    tables.trans_orb_idx[idx],
+                    tables.trans_orb_sgn[idx],
                     inv_plane[msj + msi * n_size] * ss,
                 );
             }
             for msj in n_elec..n_size {
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
                 accumulate_slater_diff(
                     scratch,
                     qpidx,
                     n_slater,
-                    trans_orb_idx[tbase + msi * n_size + msj],
-                    trans_orb_sgn[tbase + msi * n_size + msj],
+                    tables.trans_orb_idx[idx],
+                    tables.trans_orb_sgn[idx],
                     -inv_plane[msj + msi * n_size] * cs,
                 );
             }
@@ -533,60 +555,68 @@ pub(crate) fn complete_translation_maps(data: &ExpertModeData) -> bool {
 
 /// Real-mode `accumulate_slater_diff` over all QPs: same loop order and the same
 /// per-term products as the complex path on real data (`(+-inv) * c * sign`).
-fn accumulate_slater_diff_real(
+fn accumulate_slater_diff_real<const LANES: usize>(
     scratch: &mut SlaterDerivativeScratch,
     weights: &mvmc_expert_parsers::types::QuantumProjectionWeights,
     slater_matrix: &SlaterMatrixData,
-    trans_orb_idx: &[i64],
-    trans_orb_sgn: &[i64],
-    dims: (usize, usize, usize, usize, usize),
+    tables: &TransOrbTables,
+    n_qp_full: usize,
+    available: usize,
     complete_maps: bool,
 ) {
-    let (n_qp_full, n_sp_gauss_leg, n_mp_trans, n_slater, n_elec) = dims;
-    let n_size = 2 * n_elec;
-    // C's SlaterElmDiff_fcmp distributes independent QP planes. Keep
-    // every plane's scatter additions and the later weighted QP fold in their
-    // original order; only the independent planes run on separate workers.
+    let TransOrbTables {
+        n_sp_gauss_leg,
+        n_mp_trans,
+        n_slater,
+        n_size,
+        ..
+    } = *tables;
+    let n_elec = n_size / 2;
     crate::threading::for_each_chunk_mut(
         &mut scratch.qp_orbital_real[..n_qp_full * n_slater],
-        n_slater,
-        crate::threading::scaled_cost_ns(n_size, 8 * n_size * n_size),
-        |qpidx, out| {
+        LANES * n_slater,
+        crate::threading::scaled_cost_ns(n_size, LANES * 8 * n_size * n_size),
+        |group, out| {
+            let qpidx = group * LANES;
+            if qpidx % n_sp_gauss_leg >= available {
+                return;
+            }
             let trans_idx = qpidx / n_sp_gauss_leg;
             if !complete_maps && trans_idx >= n_mp_trans {
                 return;
             }
-            let spidx = qpidx % n_sp_gauss_leg;
-            if spidx >= weights.spgl_cos_sin.len()
-                || spidx >= weights.spgl_cos_cos.len()
-                || spidx >= weights.spgl_sin_sin.len()
-            {
-                return;
-            }
-            let pf = slater_matrix.pf_m_real[qpidx];
-            let cs = pf * weights.spgl_cos_sin[spidx].re;
-            let cc = pf * weights.spgl_cos_cos[spidx].re;
-            let ss = pf * weights.spgl_sin_sin[spidx].re;
-            let tbase = trans_idx * n_size * n_size;
-            let inv_plane = slater_matrix.inv_m_real.qp_matrix_slice(qpidx);
+            let plane = |q: usize| {
+                let sp = q % n_sp_gauss_leg;
+                let pf = slater_matrix.pf_m_real[q];
+                let cs = pf * weights.spgl_cos_sin[sp].re;
+                let cc = pf * weights.spgl_cos_cos[sp].re;
+                let ss = pf * weights.spgl_sin_sin[sp].re;
+                (
+                    slater_matrix.inv_m_real.qp_matrix_slice(q),
+                    [(cs, cc), (ss, cs)],
+                )
+            };
+            let planes: [_; LANES] = std::array::from_fn(|k| plane(qpidx + k));
             for msi in 0..n_size {
-                let idx_row = &trans_orb_idx[tbase + msi * n_size..tbase + (msi + 1) * n_size];
-                let sgn_row = &trans_orb_sgn[tbase + msi * n_size..tbase + (msi + 1) * n_size];
-                // Block coefficients (C `SlaterElmDiff`): up-up cs, up-down -cc,
-                // down-up ss, down-down -cs.
-                let (first, second) = if msi < n_elec { (cs, cc) } else { (ss, cs) };
+                let spin = usize::from(msi >= n_elec);
+                let i = msi * n_size;
                 for msj in 0..n_size {
-                    let orbidx = idx_row[msj];
-                    if orbidx < 0 || orbidx as usize >= n_slater {
+                    let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
+                    let orb = tables.trans_orb_idx[idx] as usize;
+                    if orb >= n_slater {
                         continue;
                     }
-                    let inv = inv_plane[msj + msi * n_size];
-                    let value = if msj < n_elec {
-                        inv * first
-                    } else {
-                        -inv * second
+                    let sign = tables.trans_orb_sgn[idx] as f64;
+                    let term = |x: f64, (up, down): (f64, f64)| {
+                        if msj < n_elec {
+                            x * up
+                        } else {
+                            -x * down
+                        }
                     };
-                    out[orbidx as usize] += value * sgn_row[msj] as f64;
+                    for (lane, (inv, coef)) in planes.iter().enumerate() {
+                        out[lane * n_slater + orb] += term(inv[i + msj], coef[spin]) * sign;
+                    }
                 }
             }
         },
@@ -670,7 +700,7 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
                     continue;
                 }
                 let trj = trj_site + sj as usize * n_site;
-                let idx = trans_idx * n_size * n_size + msi * n_size + msj;
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
                 trans_orb_idx[idx] = orbital_idx[tri][trj];
                 trans_orb_sgn[idx] = sgni * sgnj * orbital_sgn[tri][trj];
             }
@@ -689,12 +719,12 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
         }
         let pf = slater_matrix.pf_m[qpidx];
         let inv_plane = slater_matrix.inv_m.qp_matrix_slice(qpidx);
-        let tbase = trans_idx * n_size * n_size;
         for msi in 0..n_size {
             for msj in 0..n_size {
-                let orbidx = trans_orb_idx[tbase + msi * n_size + msj];
+                let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
+                let orbidx = trans_orb_idx[idx];
                 if orbidx >= 0 && (orbidx as usize) < n_slater {
-                    let sign = trans_orb_sgn[tbase + msi * n_size + msj];
+                    let sign = trans_orb_sgn[idx];
                     let value =
                         -inv_plane[msj + msi * n_size] * pf * Complex64::new(sign as f64, 0.0);
                     scratch.add_qp_orbital(qpidx, orbidx as usize, value);
@@ -732,6 +762,37 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translated_orbitals_are_column_major_with_translation_last() {
+        use mvmc_expert_parsers::types::QPTransEntry;
+
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        data.modpara.n_orbital_idx = 4;
+        data.modpara.nmp_trans = -2;
+        data.qp_trans_entries = vec![
+            QPTransEntry {
+                weight: Complex64::ONE,
+                site_map: vec![0, 1],
+                site_sign: vec![1, 1],
+            },
+            QPTransEntry {
+                weight: Complex64::ONE,
+                site_map: vec![1, 0],
+                site_sign: vec![1, -1],
+            },
+        ];
+        data.orbital_idx_matrix = Some(vec![vec![0, 1], vec![2, 3]]);
+        data.orbital_sgn_matrix = Some(vec![vec![1, -1], vec![1, 1]]);
+
+        // The second translation swaps both sites and changes the sign of
+        // each off-diagonal pair. Check raw storage independently of the reader.
+        let tables = build_trans_orb_tables(&data, &[0, 1]);
+        assert_eq!(tables.trans_orb_idx, [0, 2, 1, 3, 3, 1, 2, 0]);
+        assert_eq!(tables.trans_orb_sgn, [1, 1, -1, 1, 1, 1, -1, 1]);
+    }
 
     #[test]
     fn slater_derivative_uses_c_overlap_reciprocal() {

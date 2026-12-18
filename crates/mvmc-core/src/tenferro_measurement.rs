@@ -409,15 +409,15 @@ impl TenferroMeasurement {
             .exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, nn, inv.as_slice()))?;
         // `a` is [4, n*n, T] (batch axis last): element (block, k, trans).
         for trans in (0..sectors).filter(|&t| active(t)) {
-            let base = trans * nn;
             for msi in 0..n_size {
                 for msj in 0..n_size {
-                    let orbidx = tables.trans_orb_idx[base + msi * n_size + msj];
+                    let idx = slater_derivative::trans_orb_offset(n_size, trans, msi, msj);
+                    let orbidx = tables.trans_orb_idx[idx];
                     if orbidx < 0 || orbidx as usize >= n_slater {
                         continue;
                     }
                     let block = usize::from(msi >= n_elec) * 2 + usize::from(msj >= n_elec);
-                    let sign = tables.trans_orb_sgn[base + msi * n_size + msj] as f64;
+                    let sign = tables.trans_orb_sgn[idx] as f64;
                     // The C kernel's index `plane[msj + msi * n_size]`.
                     let k = msj + n_size * msi;
                     acc[orbidx as usize] += a[block + 4 * (k + nn * trans)] * sign;
