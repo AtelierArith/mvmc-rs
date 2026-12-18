@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--green-windows | --c-bins [-b]] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--two-gpu] [--green-windows | --c-bins [-b]] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
 For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed output
 (out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
 Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
@@ -63,6 +63,9 @@ For stabilized Lanczos in either ensemble, --chains N runs N independent chains 
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
+--two-gpu distributes canonical stabilized table amplitudes over two matching GPUs.
+It requires NSplitSize=2 and excludes --c-bins. Streamed sectors split whole chains
+and require at least two chains.
 Nonpositive NDataQtySmp validates inputs without running bins or writing reports.
 For all inputs, --seed U32 overrides RndSeed before preparation. Without an
 override, a negative RndSeed selects a time-based seed and prints it for reuse.
@@ -83,6 +86,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let mut window_greens = false;
     let mut c_bins = false;
     let mut binary = false;
+    let mut two_gpu = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -97,6 +101,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                         .ok_or("--seed requires an unsigned 32-bit integer")?,
                 );
             }
+            Some("--two-gpu") => two_gpu = true,
             Some("--green-windows") => window_greens = true,
             Some("--c-bins") => c_bins = true,
             Some("-b") => binary = true,
@@ -139,6 +144,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let input = input.with_seed(seed);
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
+    if two_gpu && (!stabilized || controls.grand_canonical || controls.nsplit_size != 2 || c_bins) {
+        return Err("--two-gpu requires canonical stabilized Lanczos with NSplitSize=2 and excludes --c-bins".into());
+    }
     if !stabilized && (chains.is_some() || mpi_ranks.is_some()) {
         let flag = if chains.is_some() {
             "--chains"
@@ -250,6 +258,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         let model = mvmc_gpu_cuda::stabilized::CanonicalLanczos::from_input_with_chains(
             input, &paths[1], count,
         )?;
+        if two_gpu && !empty {
+            return model.run_bins_two_gpu(|idx, r| write(idx, r.format_report(), None));
+        }
         let Some(mut engine) = open()? else {
             return Ok(());
         };

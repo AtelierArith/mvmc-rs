@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod order;
 pub(crate) mod potential;
+mod split;
 use std::path::Path;
 
 use mvmc_core::lanczos::{StabilizedFit, StabilizedStatistics};
@@ -657,8 +658,26 @@ impl CanonicalLanczos {
         &self,
         engine: &mut CudaEngine,
         index: Option<i64>,
-        mut diagnostics: Option<&mut Diagnostics>,
+        diagnostics: Option<&mut Diagnostics>,
     ) -> Result<CanonicalReport, String> {
+        self.execute_worker(engine, index, diagnostics, None)
+            .map(Option::unwrap)
+    }
+
+    fn execute_worker(
+        &self,
+        engine: &mut CudaEngine,
+        index: Option<i64>,
+        mut diagnostics: Option<&mut Diagnostics>,
+        mut worker: Option<split::Worker>,
+    ) -> Result<Option<CanonicalReport>, String> {
+        use split::FitChannel;
+        let peer = worker.as_ref().is_some_and(split::Worker::is_peer);
+        let chains = if self.streamed && worker.is_some() {
+            mvmc_core::parallel::partition_range(self.chains, 2, usize::from(peer))
+        } else {
+            0..self.chains
+        };
         let seed = self.bins.execution_seed(index)?;
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         // Compile the larger shared matrix only for sectors that use it.
@@ -730,6 +749,8 @@ impl CanonicalLanczos {
                     Arg::P(checkpoint),
                     Arg::I(pilot),
                     Arg::L(power_stride as i64),
+                    Arg::I(chains.start as i32),
+                    Arg::I(chains.end as i32),
                 ]
             };
         let (powers, trace, output, coeff, series, model) =
@@ -768,23 +789,14 @@ impl CanonicalLanczos {
                         .transpose()?
                         .unwrap_or(0);
                     if !self.streamed {
-                        exec.launch(
-                            module.function("stabilized_base")?,
-                            (self.keys as u32, 1, 1),
-                            32,
-                            0,
-                            &[
-                                Arg::P(exec.ptr(&model)?),
-                                Arg::I(self.nq),
-                                Arg::I(self.ns),
-                                Arg::I(self.stride),
-                                Arg::I(self.spin.into()),
-                                Arg::P(
-                                    exec.ptr(&model)?
-                                        + 8 * (self.index_offset + (1 << self.ns)) as u64,
-                                ),
-                                Arg::P(exec.ptr(&powers)?),
-                            ],
+                        self.build_table(
+                            exec,
+                            &module,
+                            &model,
+                            &powers,
+                            worker
+                                .take()
+                                .map(|mut worker| (0, worker.link.take().unwrap())),
                         )?;
                         for level in 0..self.d {
                             exec.launch(
@@ -859,6 +871,9 @@ impl CanonicalLanczos {
                             )?;
                         }
                         if pilot == 1 {
+                            if let Some(w) = &mut worker {
+                                w.exchange(exec, &output, true, self.chains)?;
+                            }
                             exec.launch(
                                 module.function("combine_stabilized_pilot")?,
                                 (1, 1, 1),
@@ -874,25 +889,41 @@ impl CanonicalLanczos {
                             )?;
                         }
                     }
-                    if self.chains > 1 {
-                        exec.launch(
-                            module.function("reduce_stabilized")?,
-                            (1, 1, 1),
-                            256,
-                            0,
-                            &reduction(exec.ptr(&blocks)?, matrix_len as i32, 0),
-                        )?;
+                    if let Some(w) = &mut worker {
+                        w.exchange(exec, &blocks, false, self.chains)?;
                     }
-                    exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                    if !peer {
+                        if self.chains > 1 {
+                            exec.launch(
+                                module.function("reduce_stabilized")?,
+                                (1, 1, 1),
+                                256,
+                                0,
+                                &reduction(exec.ptr(&blocks)?, matrix_len as i32, 0),
+                            )?;
+                        }
+                        exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                    }
                 }
                 Ok((powers, trace, output, coeff, series, model))
             })
             .map_err(|e| e.to_string())?;
-        let fit = if self.independent {
-            StabilizedFit::from_independent_blocks(&matrices)?
-        } else {
-            StabilizedFit::from_blocks(self.d, &matrices)?
-        };
+        let (fit, coefficients) =
+            if let Some(FitChannel::Peer(rx)) = worker.as_ref().map(|w| &w.side) {
+                (None, rx.recv().map_err(|_| "stabilized root fit failed")?)
+            } else {
+                let fit = if self.independent {
+                    StabilizedFit::from_independent_blocks(&matrices)?
+                } else {
+                    StabilizedFit::from_blocks(self.d, &matrices)?
+                };
+                if let Some(FitChannel::Root(tx)) = worker.as_ref().map(|w| &w.side) {
+                    tx.send(fit.coeff.clone())
+                        .map_err(|_| "stabilized peer closed")?;
+                }
+                let coefficients = fit.coeff.clone();
+                (Some(fit), coefficients)
+            };
         let mut values = [0.; FINAL_LEN];
         with_raw_exec(engine, "stabilized.final", |exec| {
             let module = super::load_module(exec, &source, KERNELS)?;
@@ -900,7 +931,7 @@ impl CanonicalLanczos {
             // produce up to 16 complex energies and an effective sample count.
             // Each trace row has the occupation words, RNG state and draw count.
             unsafe {
-                exec.upload(exec.ptr(&coeff)?, &fit.coeff)?;
+                exec.upload(exec.ptr(&coeff)?, &coefficients)?;
                 let trace_ptr = trace
                     .as_ref()
                     .map(|b| exec.ptr(b))
@@ -952,6 +983,15 @@ impl CanonicalLanczos {
                         ],
                     )?;
                 }
+                if let Some(w) = &mut worker {
+                    w.exchange(exec, &output, false, self.chains)?;
+                    if let Some(trace) = &trace {
+                        w.exchange(exec, trace, false, self.chains)?;
+                    }
+                    if peer {
+                        return Ok(());
+                    }
+                }
                 if self.chains > 1 {
                     exec.launch(
                         module.function("reduce_stabilized")?,
@@ -986,6 +1026,9 @@ impl CanonicalLanczos {
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+        let Some(fit) = fit else {
+            return Ok(None);
+        };
         let effective_samples = values[FINAL_LEN - 1];
         if self.independent && (effective_samples.is_nan() || !values[3].is_finite()) {
             return Err("independent power-Lanczos failed: nonfinite value".into());
@@ -1003,7 +1046,7 @@ impl CanonicalLanczos {
             .map(|&[re, im]| num_complex::Complex64::new(re, im))
             .collect::<Vec<_>>();
         let statistics = fit.statistics(&energies, total)?;
-        Ok(CanonicalReport {
+        Ok(Some(CanonicalReport {
             chains: self.chains,
             samples: self.samples,
             blocks: self.blocks,
@@ -1012,7 +1055,7 @@ impl CanonicalLanczos {
             effective_samples,
             streamed_row_terms: self.independent.then_some(values[3] as i64),
             tau_int: 0.5 * total as f64 / effective_samples,
-        })
+        }))
     }
 }
 

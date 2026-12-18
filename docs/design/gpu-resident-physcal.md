@@ -903,7 +903,7 @@ electrons or pure spins. Each bin uses one chain
 by default. The `--chains N` option combines N chains in a single fit.
 Alternatively, `--mpi-ranks R` computes the number of chains from the
 [C group layout](../../tests/fixtures/stabilized_809/multichain/README.md)
-as ceil(R / NSplitSize). Both options use one GPU without starting MPI. The
+as ceil(R / NSplitSize). Both options default to one GPU without starting MPI. The
 compact and streamed paths use the full set of spin, fixed translation
 and OptTrans planes, including antiperiodic signs and complex restart
 weights (#1041). The second step for pure spins requires one plane.
@@ -919,6 +919,47 @@ Orders one and two use the physical Hamiltonian. An independent operator
 requires order one. The chains use C's
 domain-separated generators. See [tested inputs, sampling controls and
 timings](../../tests/fixtures/stabilized_809/MOMENTS.md) for details.
+
+### Two-device stabilized canonical Lanczos (#1296)
+
+Use `resident-physcal NAMELIST PARAMS OUT --two-gpu --mpi-ranks 4`
+with `NSplitSize 2` and two matching visible devices. This example gives
+two chains. A partial final MPI group still counts as one chain. The
+flag also accepts an explicit `--chains N` in place of `--mpi-ranks`.
+Ordinary canonical and GC modes exclude this flag.
+
+C 1.5.0 [vmcmain.c](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/vmcmain.c#L259-L261)
+assigns projection ranges within each chain, also for independent
+operators (lines 827–828). Here every occupied configuration retains
+the full ordered projection sum. This keeps its scale and absolute error
+radius recurrence intact. The compact path splits the occupation
+table into contiguous ranges, including when there is only one chain.
+The peer transfers its completed base rows once per bin. The root forms
+the sparse powers and runs the sampler. Both devices hold the full model
+and table storage.
+
+Streamed sectors require at least two chains (#1309). Each GPU evaluates a
+contiguous group with global chain IDs for RNG and block placement.
+Both combine the pooled pilot scales before resuming their chains.
+The root reduces the block matrices in chain order and applies the CPU
+tenferro `StabilizedFit` once for the bin. Both devices receive those
+coefficients before the final stage. The root combines the ordered final
+rows, including effective samples and independent row counts. No chain
+changes device during a bin. The implementation uses tenferro-ext
+`DeviceExchange` between stages and keeps all sample data on device
+outside diagnostic tests.
+
+Run from `gpu/mvmc-gpu-cuda` with `MVMC_GPU_SPLIT_METRICS=1` and
+`cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_stabilized)' --success-output immediate --test-threads 1`.
+The [MPI fixtures](../../tests/fixtures/stabilized_809/multichain/README.md)
+cover spin exchange, two spin quadrature planes, independent LsTrans,
+three chains sharing jackknife blocks and wide streamed occupations.
+On two RTX 3060s the 36-key compact case transferred 2,304 bytes from
+the peer and eight in reverse per bin. With two streamed chains and
+order two, each device sent 296 bytes for pilot pooling. The peer then
+sent 6,912 bytes for the moments and 296 for the final report with
+eight bytes returned per exchange. Each transfer pair used two event
+waits per device. Diagnostic traces add a separate test-only transfer.
 
 ### Stabilized seeds (#1081)
 
