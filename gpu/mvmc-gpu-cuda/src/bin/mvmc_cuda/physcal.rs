@@ -15,7 +15,8 @@ Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
 NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins.
 Classical NLanczosMode=1 or 2 on two GPUs supports the first step for real or complex normal
 orbitals without BackFlow or sampler repair. Reweighting is supported.
-Classical step 2 supports real or complex normal hopping on path 0 in mode 1
+Classical step 2 supports real or complex normal hopping on path 0
+or single-plane pure-spin exchange on path 2 in mode 1
 without BackFlow, reweighting or guide weights.
 Positive DLanczosGuideEps requires real mode 1 without RBM or reweighting.
 General orbitals support classical first-step mode 1 on path 0 with diagonal and
@@ -23,7 +24,8 @@ Transfer terms, without Twist, OptTrans, RBM, reweighting or guide weights.
 BackFlow supports first-step mode 1 with diagonal and Transfer terms for both orbital families.
 BackFlow uses one spin-quadrature point and excludes RBM, projected moves and FSZ reweighting.
 Normal orbitals support paths 0-2 and 4-6. General orbitals support paths 0-5.
-Both require at least two projection planes and at least two walkers dividing NVMCSample.
+Both require at least two walkers dividing NVMCSample. With one projection
+plane, both GPUs sample locally and split the measurements.
 Twist uses the Lattice site coordinates and writes one indexed file per bin.
 With reweight=1, the bin uses the total weight across both devices.
 Mixed local spins allow paths 1 and 2, plus 3 for KondoGC. Pure spins require 2.

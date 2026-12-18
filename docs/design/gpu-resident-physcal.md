@@ -314,8 +314,8 @@ full warmed API boundary, which includes Rust's internal state teardown.
 Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
-real or complex normal or general orbitals, fixed particle number, at least two projection
-planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 for normal orbitals and 0–5 for general orbitals with
+real or complex normal or general orbitals, fixed particle number, at least one projection
+plane and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 for normal orbitals and 0–5 for general orbitals with
 no sampler repair. With local spins, use path 1 or 2, or path 3 for KondoGC. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
 from hopping. Exchanges on paths 1 and 2 preserve local single occupancy.
@@ -560,13 +560,49 @@ The other eleven bins passed the experimental check. In the second bin
 each device used 13 uploads (6,348 bytes), 15 downloads (7,328 bytes)
 and five synchronizations in all cases.
 
+### Single-plane PhysCal (#1298)
+
+With NQPFull 1 each GPU evaluates the same single plane with the ordinary
+sampler. Both consume the same sequence of proposals. This removes all
+per-hop transfers without duplicating terms in the wave function. The
+two GPUs still measure disjoint walker ranges. In the classical second
+step they exchange one FP64 energy sum each per bin before centering.
+This includes [pure-spin exchange on path 2](gpu-hubbard-lanczos.md#second-step-exchange-1024).
+Two-device direct Opt still requires two or more planes (#1302).
+
+The [C MPI comparison](../../tests/fixtures/lanczos2_809/GROUPED.md)
+covers the empty projection rank. GPU tests replay the 512 saved C rows
+for each spin case across 64 windows and check the strict stop for real
+exchange. Ordinary tests check CPU proposals, supplied and generated
+tapes, two bins and continued random streams on uneven walker ranges.
+
+For the RTX 3060 comparison copy the real, complex, spin and spin_complex
+cases from [lanczos2_809](../../tests/fixtures/lanczos2_809). Set
+NVMCSample to 99 and NDataQtySmp to 2. For real and complex use
+NLanczosMode 0, NLanczosStep 1 and reweight 1. Keep the spin cases at
+step 2 with experimental support. Compare NSplitSize 1 and 2 using
+`resident-physcal namelist.def zqp_opt.dat OUTPUT --walkers 33 --c-bins --seed 79`.
+Maximum absolute differences were below 1.78 × 10⁻¹⁵ in ordinary output,
+1.16 × 10⁻¹⁴ in the centered matrix and 7.04 × 10⁻¹⁴ in solver output.
+The second real spin bin reported a support mismatch on both runs.
+Its fit is diagnostic only. The other three spin bins passed.
+
+Per device in the second bin, all proposal exchange counts were zero.
+The following totals include the bin reduction and result download.
+
+| Case | Upload calls / bytes | Download calls / bytes | Synchronizations |
+| --- | ---: | ---: | ---: |
+| Real | 0 / 0 | 2 / 44 | 3 |
+| Complex | 0 / 0 | 2 / 52 | 3 |
+| Spin | 1 / 8 | 3 / 1,404 | 4 |
+| Complex spin | 1 / 8 | 3 / 1,412 | 4 |
+
 ### Two-device second-step hopping (#1294)
 
 For real or complex normal orbitals use `NSplitSize 2` and `--c-bins`
 with the [classical second-step hopping controls](gpu-hubbard-lanczos.md#second-step-hopping-1023).
-This requires path 0, mode 1, at least two planes, no BackFlow, no guide
-weights and no reweighting. Pure-spin exchange requires one projection
-plane and remains a single-device case.
+This requires path 0, mode 1, no BackFlow, no guide weights and no reweighting.
+For pure-spin exchange use [a single plane](#single-plane-physcal-1298) and path 2.
 
 Each device keeps three complex powers per local sample. At the end of
 the bin the existing tenferro device exchange sends one FP64 energy sum
@@ -706,7 +742,7 @@ and four stream synchronizations. KondoGC transferred 12,672 bytes up and
 ### BackFlow on two devices (#1275)
 
 Ordinary indexed bins support real and complex BackFlow on both orbital
-families. Use one spin-quadrature point and at least two projection planes.
+families. Use one spin-quadrature point.
 The existing BackFlow restrictions still apply, including no RBM or
 projected moves, reweighting only on normal orbitals and OptTrans only
 for a single general-orbital sector. [Split direct Opt](gpu-resident-opt.md#backflow-on-two-devices-1277) supports the same inputs. For Lanczos, see [first-step BackFlow](#first-step-backflow-1293).

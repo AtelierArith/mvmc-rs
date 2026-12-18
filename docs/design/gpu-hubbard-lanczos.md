@@ -538,6 +538,8 @@ XORWOW repeatability on the native sampler.
 
 ## Second-step exchange (#1024)
 
+For two GPUs see [single-plane PhysCal](gpu-resident-physcal.md#single-plane-physcal-1298).
+
 For pure spins, use the same second-step settings with `NExUpdatePath=2`,
 one electron per site, all sites local and `NQPFull=1`. Real and complex
 normal orbitals support diagonal terms including Hund and off-diagonal

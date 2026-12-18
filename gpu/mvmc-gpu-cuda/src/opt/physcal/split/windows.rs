@@ -14,6 +14,7 @@ use std::fs;
 
 pub(super) mod complex;
 mod corrected;
+mod one_plane;
 mod pl;
 pub(super) use pl::{complex_lanczos_input, lanczos_input};
 mod weighted;
@@ -79,7 +80,12 @@ fn single(
         .complex
         .then(|| complex::Reference::new(&state.model));
     let mut reference = (!state.model.complex
-        && (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0))
+        && (state.model.nq == 1
+            || weighted
+            || rbm
+            || local
+            || projected
+            || state.model.n2 + state.model.n4 > 0))
         .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut powers = (measure.lanczos.is_some() && !state.model.complex)
         .then(|| Cpu::new(&state.model, &state.model.parameters));
@@ -98,6 +104,7 @@ fn single(
         let mut polarization = [0.; 4];
         let mut total = 0.;
         let initial = if !weighted
+            && state.model.n2 + state.model.n4 > 0
             && !rbm
             && !local
             && !projected
@@ -119,8 +126,9 @@ fn single(
             for hops in [warmup, INTERVAL].into_iter().filter(|&n| n != 0) {
                 let live = &mut state.resident;
                 live.sampler.total_hops = hops;
-                let start = (rbm || local || complex.is_some() || powers.is_some())
-                    .then(|| live.snapshot(engine).unwrap().ele);
+                let start =
+                    (rbm || local || state.model.nq == 1 || complex.is_some() || powers.is_some())
+                        .then(|| live.snapshot(engine).unwrap().ele);
                 if let Some(words) = supplied {
                     let (head, tail) = words.split_at(width * WALKERS * hops);
                     live.advance_with_tape(engine, head).unwrap();
@@ -138,13 +146,13 @@ fn single(
                         download::<u32>(exec, live.tape().0, width * WALKERS * hops)
                     })
                     .unwrap();
-                    if local {
+                    if local || state.model.nq == 1 {
                         assert_local_spins(&state.model, &start);
                         let (labels, accepted, margin) =
                             replay_local(cpu, &state.model, &start, &words, hops);
                         assert_eq!(live.snapshot(engine).unwrap().ele, labels);
                         assert_eq!(live.accepted(engine).unwrap(), accepted);
-                        assert!(margin > 1e-8, "local-spin decision margin {margin}");
+                        assert!(margin > 1e-8, "decision margin {margin}");
                         assert_local_spins(&state.model, &labels);
                         continue;
                     }
@@ -280,10 +288,15 @@ fn single(
         assert!(flips > 0, "RBM must affect Metropolis decisions");
     }
     if let Some(cpu) = complex {
-        assert!(
-            cpu.flips > 0,
-            "imaginary projection weights must affect decisions"
-        );
+        if state.model.nq == 1 {
+            // A single projection weight cancels in every ratio.
+            assert_eq!(cpu.flips, 0);
+        } else {
+            assert!(
+                cpu.flips > 0,
+                "imaginary projection weights must affect decisions"
+            );
+        }
     }
     (bins, next_words(engine, &mut state))
 }
@@ -319,6 +332,16 @@ fn compare_windows(
     opttrans: bool,
     windows: usize,
 ) -> (Vec<Bin>, Vec<u32>) {
+    compare_planes(path, spin, supplied, if opttrans { 9 } else { 3 }, windows)
+}
+
+fn compare_planes(
+    path: &Path,
+    spin: bool,
+    supplied: bool,
+    planes: usize,
+    windows: usize,
+) -> (Vec<Bin>, Vec<u32>) {
     let config = OptConfig {
         walkers: Some(WALKERS),
         nsteps: windows,
@@ -343,11 +366,13 @@ fn compare_windows(
         true,
     )
     .unwrap();
-    assert_eq!(model.nq, if opttrans { 9 } else { 3 });
+    assert_eq!(model.nq, planes);
+    let opttrans = planes == 9;
     if opttrans {
         check_opttrans(&model);
     }
     let mut cpu = (opttrans
+        || (planes == 1 && !model.complex)
         || model.projected_path != 0
         || model.localspins.contains(&1)
         || model.n2 + model.n4 > 0)
