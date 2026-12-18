@@ -94,7 +94,8 @@ impl Dense {
             .ok_or_else(|| invalid("missing GC orbital signs"))?;
         let mut index = Vec::new();
         let mut scale = Vec::new();
-        // C GC gradient sums both orders of each occupied orbital pair.
+        // Contiguous [a, b, q] planes. The device still accumulates both
+        // orientations of each occupied pair in C order.
         for q in 0..w.qp_full_weight.len() {
             let spin = q % gauss;
             let cs = w.spgl_cos_sin[spin].re;
@@ -106,10 +107,10 @@ impl Dense {
                 let (site, sign) = mvmc_core::qp::translated_site(data, r % ns, 0, q / gauss, true);
                 (if general { site + r / ns * ns } else { site }, sign)
             };
-            for a in 0..2 * ns {
-                let (i, si) = map(a);
-                for b in 0..2 * ns {
-                    let (j, sj) = map(b);
+            for b in 0..2 * ns {
+                let (j, sj) = map(b);
+                for a in 0..2 * ns {
+                    let (i, si) = map(a);
                     let slot = indices[i][j] as usize;
                     if a == b {
                         index.push(0);
@@ -526,6 +527,56 @@ mod tests {
         data.modpara.nsr_opt_itr_step = 1;
         data.modpara.nsrcg = 1;
         assert!(sr_plan(&data, GcSampling::CReplay).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for the uploaded GC derivative maps"]
+    fn gc_dense_sr_maps_use_column_major_orbital_planes() {
+        use super::super::tests::download;
+        use crate::numerical_comparison::assert_close;
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/gc_811/s1/namelist_opt.def");
+        let mut data =
+            mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&file, false).unwrap();
+        let plan = sr_plan(&data, GcSampling::CReplay).unwrap();
+        plan.initialize(&mut data, &file, mvmc_core::InitialDef::Auto)
+            .unwrap();
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let (index, scale) = with_kernel_exec(&mut backend, "gc.sr.maps", |exec| {
+            let sr = Dense::new(exec, &data, 1)?;
+            Ok((
+                download::<i32>(exec, &sr.index)?,
+                download::<f64>(exec, &sr.scale)?,
+            ))
+        })
+        .unwrap();
+        // s1 uses the identity translation and orbital slot 4*i+j. The
+        // opposite spin blocks have distinct slots and rotation factors.
+        let first = data.projection_layout().n_proj;
+        let w = data.qp_weights.as_ref().unwrap();
+        assert_eq!(index.len(), 8 * 8 * 16);
+        assert_eq!(scale.len(), index.len());
+        for q in 0..16 {
+            let up_down = 1 + 8 * (6 + 8 * q);
+            let down_up = 6 + 8 * (1 + 8 * q);
+            assert_eq!(index[up_down] as usize, 2 * (first + 6));
+            assert_eq!(index[down_up] as usize, 2 * (first + 9));
+            // Only multiplication by unit signs separates these weights.
+            assert_close(
+                scale[up_down],
+                w.spgl_cos_cos[q].re,
+                0.,
+                f64::EPSILON,
+                "up-down",
+            );
+            assert_close(
+                scale[down_up],
+                -w.spgl_sin_sin[q].re,
+                0.,
+                f64::EPSILON,
+                "down-up",
+            );
+        }
     }
 
     #[test]
