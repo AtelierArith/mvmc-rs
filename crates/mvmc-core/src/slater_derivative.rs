@@ -249,37 +249,37 @@ pub(crate) fn build_trans_orb_tables(data: &ExpertModeData, ele_idx: &[i64]) -> 
     // The orbital index/sign matrices are fixed by the input; reuse the cached ones
     // instead of rebuilding them from the term list for every sample.
     let built;
-    let (orbital_idx, orbital_sgn): (&[Vec<i64>], &[Vec<i64>]) =
-        match (&data.orbital_idx_matrix, &data.orbital_sgn_matrix) {
-            (Some(idx), Some(sgn)) if idx.len() >= n_site && sgn.len() >= n_site => (idx, sgn),
-            _ => {
-                built = data.build_orbital_matrices();
-                (&built.0, &built.1)
-            }
-        };
+    let (orbital_idx, orbital_sgn) = match (&data.orbital_idx_matrix, &data.orbital_sgn_matrix) {
+        (Some(idx), Some(sgn)) if idx.size() >= n_site && sgn.size() >= n_site => (idx, sgn),
+        _ => {
+            built = data.build_orbital_matrices();
+            (&built.0, &built.1)
+        }
+    };
     let n_trans = n_mp_trans * data.n_qp_opt_trans.max(1) as usize;
     let mut trans_orb_idx = vec![-1_i64; n_trans * n_size * n_size];
     let mut trans_orb_sgn = vec![1_i64; n_trans * n_size * n_size];
     let (sector_tri, sector_sgn) = build_sector_translation(data, ele_idx);
     for trans_idx in 0..n_trans {
         let sbase = trans_idx * n_size;
-        for msi in 0..n_size {
-            let tri = sector_tri[sbase + msi];
-            if tri < 0 {
+        // Each cell is assigned once. Build columns contiguously and keep the
+        // derivative accumulation below in C order.
+        for msj in 0..n_size {
+            let trj = sector_tri[sbase + msj];
+            if trj < 0 {
                 continue;
             }
-            let sgni = sector_sgn[sbase + msi];
-            let (tri, sgni) = (tri as usize, sgni);
-            let (row_idx, row_sgn) = (&orbital_idx[tri], &orbital_sgn[tri]);
-            for msj in 0..n_size {
-                let trj = sector_tri[sbase + msj];
-                if trj < 0 {
+            let sgnj = sector_sgn[sbase + msj];
+            let indices = orbital_idx.column(trj as usize);
+            let signs = orbital_sgn.column(trj as usize);
+            for msi in 0..n_size {
+                let tri = sector_tri[sbase + msi];
+                if tri < 0 {
                     continue;
                 }
-                let trj = trj as usize;
                 let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
-                trans_orb_idx[idx] = row_idx[trj];
-                trans_orb_sgn[idx] = sgni * sector_sgn[sbase + msj] * row_sgn[trj];
+                trans_orb_idx[idx] = indices[tri as usize];
+                trans_orb_sgn[idx] = sector_sgn[sbase + msi] * sgnj * signs[tri as usize];
             }
         }
     }
@@ -546,10 +546,9 @@ pub(crate) fn complete_translation_maps(data: &ExpertModeData) -> bool {
         && [&data.orbital_idx_matrix, &data.orbital_sgn_matrix]
             .iter()
             .all(|matrix| {
-                matrix.as_ref().is_some_and(|matrix| {
-                    matrix.len() >= n_site
-                        && matrix.iter().take(n_site).all(|row| row.len() >= n_site)
-                })
+                matrix
+                    .as_ref()
+                    .is_some_and(|matrix| matrix.size() >= n_site)
             })
 }
 
@@ -701,8 +700,8 @@ pub(crate) fn slater_elm_diff_fsz_with_scratch(
                 }
                 let trj = trj_site + sj as usize * n_site;
                 let idx = trans_orb_offset(n_size, trans_idx, msi, msj);
-                trans_orb_idx[idx] = orbital_idx[tri][trj];
-                trans_orb_sgn[idx] = sgni * sgnj * orbital_sgn[tri][trj];
+                trans_orb_idx[idx] = orbital_idx[(tri, trj)];
+                trans_orb_sgn[idx] = sgni * sgnj * orbital_sgn[(tri, trj)];
             }
         }
     }
@@ -784,8 +783,14 @@ mod tests {
                 site_sign: vec![1, -1],
             },
         ];
-        data.orbital_idx_matrix = Some(vec![vec![0, 1], vec![2, 3]]);
-        data.orbital_sgn_matrix = Some(vec![vec![1, -1], vec![1, 1]]);
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(vec![
+            vec![0, 1],
+            vec![2, 3],
+        ]));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(vec![
+            vec![1, -1],
+            vec![1, 1],
+        ]));
 
         // The second translation swaps both sites and changes the sign of
         // each off-diagonal pair. Check raw storage independently of the reader.
@@ -856,8 +861,8 @@ mod tests {
         let mut index = vec![vec![-1; 4]; 4];
         index[0][3] = 0;
         index[1][2] = 1;
-        data.orbital_idx_matrix = Some(index);
-        data.orbital_sgn_matrix = Some(vec![vec![1; 4]; 4]);
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(index));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(4, 1));
         crate::qp::init_qp_weight(&mut data);
         let mut matrix = SlaterMatrixData::zeros(2, 2, 1, true);
         for (q, pf) in [2., 4.].into_iter().enumerate() {

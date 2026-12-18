@@ -111,14 +111,14 @@ impl Dense {
                 let (j, sj) = map(b);
                 for a in 0..2 * ns {
                     let (i, si) = map(a);
-                    let slot = indices[i][j] as usize;
+                    let slot = indices[(i, j)] as usize;
                     if a == b {
                         index.push(0);
                         scale.push(0.);
                     } else if slot < data.slater_params.len() {
                         let rotation = if general { 1. } else { alpha[a / ns][b / ns] };
                         index.push((2 * (nproj + slot)) as i32);
-                        scale.push(rotation * (si * sj * signs[i][j]) as f64);
+                        scale.push(rotation * (si * sj * signs[(i, j)]) as f64);
                     } else {
                         return Err(invalid("invalid GC derivative index"));
                     }

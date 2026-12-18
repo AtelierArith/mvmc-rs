@@ -37,7 +37,7 @@ fn directional_jastrow_mapping_matches_actual_c_reader() {
             .map(|v| v.parse().unwrap())
             .collect();
         assert_eq!(
-            matrix.into_iter().flatten().collect::<Vec<_>>(),
+            matrix.rows().flatten().copied().collect::<Vec<_>>(),
             expected,
             "{} direction/index assignments",
             header[0]
@@ -151,7 +151,11 @@ fn namelist_jastrow_geometry_and_declared_flag_count_match_c_acceptance() {
                 .map(|v| v.parse().unwrap())
                 .collect();
             assert_eq!(
-                data.jastrow_idx.into_iter().flatten().collect::<Vec<_>>(),
+                data.jastrow_idx
+                    .rows()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>(),
                 expected_matrix,
                 "{}",
                 header[0]

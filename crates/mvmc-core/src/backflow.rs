@@ -123,8 +123,8 @@ impl<'a> Pairing<'a> {
             };
             // BFValidateSeamTransforms guarantees phase(Ti,Tk)=si*sk*phase(i,k).
             // Both center signs cancel against the QP endpoint signs.
-            let sign = scale * left.phase * right.phase * sk * sl * signs[u][v];
-            visit(indices[u][v] as usize, parameter, sign as f64);
+            let sign = scale * left.phase * right.phase * sk * sl * signs[(u, v)];
+            visit(indices[(u, v)] as usize, parameter, sign as f64);
         };
         for xn in 0..4 {
             let left = self.counts.group(i, spin, xn);
@@ -718,8 +718,10 @@ mod tests {
         data.modpara.nsp_gauss_leg = 1;
         data.modpara.nmp_trans = -2;
         data.modpara.n_orbital_idx = 16;
-        data.orbital_idx_matrix = Some((0..4).map(|i| (4 * i..4 * i + 4).collect()).collect());
-        data.orbital_sgn_matrix = Some(vec![vec![1; 4]; 4]);
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(
+            (0..4).map(|i| (4 * i..4 * i + 4).collect()).collect(),
+        ));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(4, 1));
         data.slater_params = (0..16)
             .map(|k| Complex64::new(((k * 7 + 1) % 11) as f64, k as f64 / 8.0))
             .collect();
@@ -915,8 +917,8 @@ mod tests {
                 k += 1;
             }
         }
-        data.orbital_idx_matrix = Some(indices);
-        data.orbital_sgn_matrix = Some(signs);
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(indices));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(signs));
         data.slater_params = (0..28)
             .map(|k| Complex64::new(((k * 7 + 1) % 11) as f64, k as f64 / 8.0))
             .collect();

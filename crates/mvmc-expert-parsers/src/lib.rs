@@ -16,11 +16,13 @@ pub mod constants;
 pub mod definition;
 mod lattice_twist;
 pub use lattice_twist::{LatticeDefinition, TwistTerm};
+mod index_table;
 pub mod orbital_flags;
 pub mod orbital_mode;
 pub mod parsers;
 pub mod rbm_flags;
 pub mod types;
+pub use index_table::IndexTable;
 pub mod utils;
 
 pub use definition::{load_hamiltonian_definition, HamiltonianDefinitionKind};
@@ -737,10 +739,7 @@ fn parse_file_by_type(
             }
             data.spinjastrow_params =
                 vec![num_complex::Complex64::ZERO; section.n_jastrow_idx as usize];
-            let nsite = section.idx_matrix.len();
-            data.spinjastrow_idx = (0..nsite)
-                .flat_map(|col| section.idx_matrix.iter().map(move |row| row[col]))
-                .collect();
+            data.spinjastrow_idx = section.idx_matrix.into_vec();
             let layout = data.projection_layout();
             ensure_optimization_flags_size(data, 2 * layout.n_proj);
             for (index, flag) in section.opt_flags {

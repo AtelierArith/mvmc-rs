@@ -108,8 +108,9 @@ fn every_namelist_permutation_preserves_c_ap_parallel_layout_and_boundary_signs(
             assert_eq!(
                 data.orbital_idx_matrix
                     .unwrap()
-                    .into_iter()
+                    .rows()
                     .flatten()
+                    .copied()
                     .collect::<Vec<_>>(),
                 indices,
                 "{header} {order:?}"
@@ -117,8 +118,9 @@ fn every_namelist_permutation_preserves_c_ap_parallel_layout_and_boundary_signs(
             assert_eq!(
                 data.orbital_sgn_matrix
                     .unwrap()
-                    .into_iter()
+                    .rows()
                     .flatten()
+                    .copied()
                     .collect::<Vec<_>>(),
                 signs,
                 "{header} {order:?}"

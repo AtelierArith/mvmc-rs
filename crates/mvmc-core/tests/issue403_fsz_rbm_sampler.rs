@@ -56,9 +56,11 @@ fn model(with_rbm: bool) -> (ExpertModeData, VmcOptimizationState) {
         is_complex: false,
     }];
     data.n_jastrow_idx = 1;
-    data.jastrow_idx = (0..N_SITE)
-        .map(|i| (0..N_SITE).map(|j| if i == j { -1 } else { 0 }).collect())
-        .collect();
+    data.jastrow_idx = mvmc_expert_parsers::IndexTable::from_rows(
+        (0..N_SITE)
+            .map(|i| (0..N_SITE).map(|j| if i == j { -1 } else { 0 }).collect())
+            .collect(),
+    );
     data.jastrow_terms = vec![JastrowTerm {
         site1: 0,
         site2: 1,

@@ -166,9 +166,11 @@ fn direct_projection_tables_match_indexed_lookups_bitwise() {
         })
         .collect();
     data.n_jastrow_idx = 3;
-    data.jastrow_idx = (0..n)
-        .map(|a| (0..n).map(|b| ((a * 3 + b * 5) % 5) as i64 - 1).collect())
-        .collect();
+    data.jastrow_idx = mvmc_expert_parsers::IndexTable::from_rows(
+        (0..n)
+            .map(|a| (0..n).map(|b| ((a * 3 + b * 5) % 5) as i64 - 1).collect())
+            .collect(),
+    );
     data.jastrow_terms = [0.1, -0.45, 0.8]
         .into_iter()
         .map(|v| mvmc_expert_parsers::JastrowTerm {
@@ -191,7 +193,7 @@ fn direct_projection_tables_match_indexed_lookups_bitwise() {
         if a == b {
             return 0.0;
         }
-        let index = data.jastrow_idx[a.min(b)][a.max(b)];
+        let index = data.jastrow_idx[(a.min(b), a.max(b))];
         if index < 0 || index as usize >= 3 {
             0.0
         } else {
@@ -245,7 +247,7 @@ fn direct_projection_tables_match_indexed_lookups_bitwise() {
         }
     }
     // Inconsistent indices fall back to the generic ratio.
-    data.jastrow_idx.truncate(n - 1);
+    data.jastrow_idx = mvmc_expert_parsers::IndexTable::filled(n - 1, 0);
     assert!(build_direct_projection_tables(&data).is_none());
 }
 

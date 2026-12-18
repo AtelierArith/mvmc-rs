@@ -222,10 +222,10 @@ pub fn make_proj_cnt(proj_cnt: &mut [i64], ele_num: &[i64], data: &ExpertModeDat
                 continue;
             }
             for rj in (ri + 1)..n_site {
-                if ri >= jastrow_idx.len() || rj >= jastrow_idx[ri].len() {
+                if ri >= jastrow_idx.size() || rj >= jastrow_idx.size() {
                     continue;
                 }
-                let idx = jastrow_idx[ri][rj];
+                let idx = jastrow_idx[(ri, rj)];
                 if idx < 0 {
                     continue;
                 }
@@ -413,10 +413,10 @@ pub fn update_proj_cnt_fsz(
     if !jastrow_idx.is_empty() {
         let get_idx = |ra: usize, rb: usize| -> i64 {
             let (a, b) = if ra < rb { (ra, rb) } else { (rb, ra) };
-            if a >= jastrow_idx.len() || b >= jastrow_idx[a].len() {
+            if a >= jastrow_idx.size() || b >= jastrow_idx.size() {
                 -1
             } else {
-                jastrow_idx[a][b]
+                jastrow_idx[(a, b)]
             }
         };
 
@@ -598,10 +598,8 @@ pub fn projection_tables(data: &ExpertModeData) -> Result<ProjectionTables, Stri
     if njast > 0 {
         for b in 0..n_site {
             for a in 0..=b {
-                if let Some(row) = data.jastrow_idx.get(a) {
-                    if let Some(&idx) = row.get(b) {
-                        jast[a + n_site * b] = idx as i32;
-                    }
+                if let Some(&idx) = data.jastrow_idx.get(a, b) {
+                    jast[a + n_site * b] = idx as i32;
                 }
             }
         }
@@ -642,12 +640,12 @@ mod tests {
             is_complex: false,
         }];
         data.n_jastrow_idx = 1;
-        data.jastrow_idx = vec![
+        data.jastrow_idx = mvmc_expert_parsers::IndexTable::from_rows(vec![
             vec![-1, 0, 0, 0],
             vec![0, -1, 0, 0],
             vec![0, 0, -1, 0],
             vec![0, 0, 0, -1],
-        ];
+        ]);
         data.jastrow_terms = vec![JastrowTerm {
             site1: 0,
             site2: 1,

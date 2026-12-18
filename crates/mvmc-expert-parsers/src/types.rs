@@ -6,6 +6,7 @@
 //! simple term structs, DH2/DH4 definitions, nine RBM mappings and
 //! `ExpertModeData`), plus C v1.5.0 BackFlow.
 
+use crate::IndexTable;
 use num_complex::Complex64;
 
 /// Structured result of Julia-compatible consistency validation.
@@ -1016,8 +1017,8 @@ pub struct ExpertModeData {
     pub jastrow_terms: Vec<JastrowTerm>,
     /// `NJastrowIdx`.
     pub n_jastrow_idx: i64,
-    /// `JastrowIdx[ri+1, rj+1]` (row-major; -1 for unset diagonals).
-    pub jastrow_idx: Vec<Vec<i64>>,
+    /// `JastrowIdx[ri+1, rj+1]` (column-major, -1 for unset diagonals).
+    pub jastrow_idx: IndexTable,
     /// SpinJastrow coefficients in declared class order.
     pub spinjastrow_params: Vec<Complex64>,
     /// SpinJastrow site-pair to class lookup, column-major (`i + Nsite*j`).
@@ -1117,13 +1118,13 @@ pub struct ExpertModeData {
     /// Optimized-translation per-site signs, indexed by sector and site.
     pub qp_opt_trans_sgn: Vec<Vec<i64>>,
 
-    /// `OrbitalIdx[ri+1, rj+1] = idx` lookup matrix (row-major). General
+    /// `OrbitalIdx[ri+1, rj+1] = idx` lookup matrix (column-major). General
     /// orbitals use `2*nsite` rows and columns, including spin offsets;
     /// normal orbitals use `nsite`. Built after parsing or on demand by
     /// [`ExpertModeData::ensure_orbital_idx_matrix`].
-    pub orbital_idx_matrix: Option<Vec<Vec<i64>>>,
+    pub orbital_idx_matrix: Option<IndexTable>,
     /// `OrbitalSgn[ri+1, rj+1]`, same shape as `orbital_idx_matrix`.
-    pub orbital_sgn_matrix: Option<Vec<Vec<i64>>>,
+    pub orbital_sgn_matrix: Option<IndexTable>,
 
     /// C `OptFlag[2*i + component]` integer flags for real/imaginary parts.
     /// Initialization tests the real flag against >0; SR and gauge selection
@@ -1513,14 +1514,14 @@ impl ExpertModeData {
     /// Normal definitions fill only explicitly listed cells. General
     /// definitions use spin-site indices and fill their antisymmetric
     /// counterpart; AP/P definitions use the recorded AP block boundary.
-    pub fn build_orbital_matrices(&self) -> (Vec<Vec<i64>>, Vec<Vec<i64>>) {
+    pub fn build_orbital_matrices(&self) -> (IndexTable, IndexTable) {
         let nsite = self.modpara.nsite.max(0) as usize;
         let general = self.i_flg_orbital_general != 0;
         let pure_general =
             general && self.i_flg_orbital_anti_parallel == 0 && self.i_flg_orbital_parallel == 0;
         let size = if general { 2 * nsite } else { nsite };
-        let mut idx = vec![vec![0_i64; size]; size];
-        let mut sgn = vec![vec![0_i64; size]; size];
+        let mut idx = IndexTable::filled(size, 0);
+        let mut sgn = IndexTable::filled(size, 0);
         let ap_count = if self.i_flg_orbital_anti_parallel == 1 && self.i_flg_orbital_parallel == 1
         {
             self.n_orbital_anti_parallel
@@ -1547,23 +1548,21 @@ impl ExpertModeData {
                     rj += nsite;
                 }
             }
-            idx[ri][rj] = term.idx;
-            sgn[ri][rj] = term.sign;
+            idx[(ri, rj)] = term.idx;
+            sgn[(ri, rj)] = term.sign;
             if general && ri != rj {
-                idx[rj][ri] = term.idx;
-                sgn[rj][ri] = -term.sign;
+                idx[(rj, ri)] = term.idx;
+                sgn[(rj, ri)] = -term.sign;
             }
         }
         if self.modpara.nmp_trans >= 0 {
             if general {
-                for (i, row) in sgn.iter_mut().enumerate() {
-                    row[..i].fill(-1);
-                    row[i + 1..].fill(1);
+                for (i, col) in sgn.as_mut_slice().chunks_mut(size.max(1)).enumerate() {
+                    col[..i].fill(1);
+                    col[i + 1..].fill(-1);
                 }
             } else {
-                for row in &mut sgn {
-                    row.fill(1);
-                }
+                sgn.as_mut_slice().fill(1);
             }
         }
         (idx, sgn)

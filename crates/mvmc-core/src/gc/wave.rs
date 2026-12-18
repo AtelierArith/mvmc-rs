@@ -233,8 +233,8 @@ impl<'a> Wave<'a> {
                     let (v, sj) = map(b);
                     let scale = if general { 1. } else { alpha[a / n][b / n] };
                     if scale != 0. {
-                        buffer[indices[u][v] as usize] +=
-                            g[i * labels.len() + j] * scale * (si * sj * signs[u][v]) as f64;
+                        buffer[indices[(u, v)] as usize] +=
+                            g[i * labels.len() + j] * scale * (si * sj * signs[(u, v)]) as f64;
                     }
                 }
             }
@@ -406,8 +406,11 @@ mod tests {
         data.modpara.nsite = 2;
         data.modpara.nmp_trans = 2;
         data.modpara.nsp_gauss_leg = 1;
-        data.orbital_idx_matrix = Some(vec![vec![0, 1], vec![2, 3]]);
-        data.orbital_sgn_matrix = Some(vec![vec![1; 2]; 2]);
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(vec![
+            vec![0, 1],
+            vec![2, 3],
+        ]));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(2, 1));
         data.slater_params = vec![C::ZERO, C::ZERO, C::ZERO, z];
         data.para_qp_trans = vec![C::ONE; 2];
         data.qp_trans_entries = [vec![0, 1], vec![1, 0]]

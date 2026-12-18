@@ -30,16 +30,17 @@ Section 3 records the current layout for any buffer that also appears there.
 | `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor` and as C's `InvM` (`invM_i = invM + msi*Nsize`); the two names differ by a transpose, which skew symmetry turns into a sign. Naming only; the `updates.rs` module doc says so (it used to describe a separate "no-pad row-major flat layout"). |
 | `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `Triangle::Upper` (C's upper triangle of the column-major plane); `pfapack::faer_pfaffian` presents the transposed view to colmat, returns `Pf(A)` and writes `A^-T = -A^-1` | `crates/pfapack/src/faer_pfaffian.rs` (`Triangle::Upper => from_column_major_slice(..).transpose()`; replaced `InputLayout::RowMajor`). The input is the M plane built by `calculate_m_all` (C's `invM`), not the Slater table; the row-major view makes colmat’s strict lower triangle C's authoritative upper triangle (finding 4). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | column-major `[msi, msj, translation]` with `msi + n_size * (msj + n_size * translation)` (#1315), including FSZ | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
-| `crates/mvmc-core/src/sampling/projection.rs` | Jastrow index table `jast` | row-major `jast[a * n_site + b]` | projection counts. Symmetric index table. |
+| `crates/mvmc-core/src/sampling/projection.rs` | Jastrow index table `jast` | column-major `jast[a + n_site * b]` | Copies the canonical upper triangle and leaves missing slots at −1. |
 
-## 2. Nested (`Vec<Vec<_>>`) index tables
+## 2. Expert index tables (#1319)
 
-These are not flat buffers; their outer index is the row. #754 converts them last.
+The parser owns one flat `IndexTable` per square map. Its logical row iterator
+keeps the C order when selecting representative pairs and checking file records.
 
-| Path | Object | Layout today |
+| Path | Object | Layout and consumers |
 |---|---|---|
-| `crates/mvmc-expert-parsers/src/types.rs` | `jastrow_idx: Vec<Vec<i64>>` (`JastrowIdx[ri][rj]`) | nested, row first (symmetric) |
-| `crates/mvmc-expert-parsers/src/types.rs` | `orbital_idx_matrix: Option<Vec<Vec<i64>>>` (`OrbitalIdx[ri][rj]`) | nested, row first |
+| `crates/mvmc-expert-parsers/src/parsers/jastrow.rs`, `types.rs` | `JastrowSection::idx_matrix`, `ExpertModeData::jastrow_idx` | Column-major `ri + Nsite * rj`. SpinJastrow takes ownership of the same flat storage. GPU Opt narrows slots in storage order. GC endpoints and CPU projection use logical site pairs. |
+| `crates/mvmc-expert-parsers/src/types.rs` | `orbital_idx_matrix`, `orbital_sgn_matrix` | Column-major `ri + width * rj` where width is Nsite for normal orbitals and twice Nsite for general orbitals. Slater updates, translated derivatives, BackFlow, GC, GPU Opt and GC SR preserve directed lookup and sign. |
 
 ## 3. Already column-major (trailing batch)
 
@@ -105,8 +106,8 @@ These are not flat buffers; their outer index is the row. #754 converts them las
    This sign convention is independent of the Slater table layout.
 5. The sampler updates and Lanczos nodal inverse use C names for indices into
    column-major `InvM` bytes. Both read the existing plane directly. UHF matrices
-   and orbital lookup tables are column-major. The Expert index tables above
-   remain conversion targets.
+   and orbital lookup tables are column-major. Expert index tables follow the
+   same convention (#1319).
 
 ## Rank-one sampler timing (#1316)
 

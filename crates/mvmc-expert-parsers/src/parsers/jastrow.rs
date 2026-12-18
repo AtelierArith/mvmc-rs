@@ -18,7 +18,7 @@ pub struct JastrowSection {
     /// Raw flags assigned by pair order, ignoring printed labels.
     pub opt_flags: BTreeMap<i64, i64>,
     /// Symmetric site-to-parameter table (mVMC 1.4.0); the diagonal is -1.
-    pub idx_matrix: Vec<Vec<i64>>,
+    pub idx_matrix: crate::IndexTable,
 }
 
 /// Parse five physical headers, Nsite*(Nsite-1) directed triples and flag pairs.
@@ -76,13 +76,10 @@ pub fn parse_jastrow_content(content: &str, nsite: i64) -> io::Result<JastrowSec
     // for an unread pair; every directed pair exactly once, with the same class
     // for (i,j) and (j,i). The table is then symmetric.
     const UNREAD: i64 = -2;
-    let mut idx_matrix: Vec<Vec<i64>> = (0..nsite)
-        .map(|i| {
-            (0..nsite)
-                .map(|j| if i == j { -1 } else { UNREAD })
-                .collect()
-        })
-        .collect();
+    let mut idx_matrix = crate::IndexTable::filled(nsite, UNREAD);
+    for i in 0..nsite {
+        idx_matrix[(i, i)] = -1;
+    }
     for (row, triple) in fields[..mapping_fields]
         .as_chunks::<3>()
         .0
@@ -110,13 +107,13 @@ pub fn parse_jastrow_content(content: &str, nsite: i64) -> io::Result<JastrowSec
             )));
         }
         let (i, j) = (site1 as usize, site2 as usize);
-        if idx_matrix[i][j] != UNREAD {
+        if idx_matrix[(i, j)] != UNREAD {
             return Err(invalid(&format!(
                 "Jastrow pair ({i},{j}) is duplicated at row {row}"
             )));
         }
-        idx_matrix[i][j] = idx;
-        let reverse = idx_matrix[j][i];
+        idx_matrix[(i, j)] = idx;
+        let reverse = idx_matrix[(j, i)];
         if reverse != UNREAD && reverse != idx {
             let (a, b) = (i.min(j), i.max(j));
             return Err(invalid(&format!(
@@ -126,7 +123,7 @@ pub fn parse_jastrow_content(content: &str, nsite: i64) -> io::Result<JastrowSec
     }
     // Nsite*(Nsite-1) distinct directed pairs cover the table, so nothing is
     // missing here; C checks it explicitly after the loop.
-    debug_assert!(idx_matrix.iter().flatten().all(|&idx| idx != UNREAD));
+    debug_assert!(idx_matrix.as_slice().iter().all(|&idx| idx != UNREAD));
     let mut opt_flags = BTreeMap::new();
     for (index, pair) in fields[mapping_fields..]
         .as_chunks::<2>()
@@ -141,8 +138,8 @@ pub fn parse_jastrow_content(content: &str, nsite: i64) -> io::Result<JastrowSec
     // Site metadata is a deterministic representative; kernels use idx_matrix.
     let mut representatives = vec![(0, 1); n_jastrow_idx as usize];
     let mut assigned = vec![false; n_jastrow_idx as usize];
-    for (site1, row) in idx_matrix.iter().enumerate() {
-        for (site2, &idx) in row.iter().enumerate() {
+    for (site1, row) in idx_matrix.rows().enumerate() {
+        for (site2, &idx) in row.enumerate() {
             if idx >= 0 && !assigned[idx as usize] {
                 representatives[idx as usize] = (site1 as i64, site2 as i64);
                 assigned[idx as usize] = true;

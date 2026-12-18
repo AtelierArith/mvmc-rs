@@ -611,7 +611,7 @@ impl Model {
                             return Err("invalid orbital/translation mapping".into());
                         }
                         let (i, j) = (ti + (rsi / ns) * ns, tj + (rsj / ns) * ns);
-                        let (a, b) = (oi[i][j], oi[j][i]);
+                        let (a, b) = (oi[(i, j)], oi[(j, i)]);
                         if a < 0 || b < 0 || a as usize >= slater_end || b as usize >= slater_end {
                             return Err("invalid general orbital mapping".into());
                         }
@@ -624,8 +624,8 @@ impl Model {
                         }
                         pa.push(a as i32);
                         pb.push(b as i32);
-                        sa.push((os[i][j] * gi * gj) as i32);
-                        sb.push((os[j][i] * gi * gj) as i32);
+                        sa.push((os[(i, j)] * gi * gj) as i32);
+                        sb.push((os[(j, i)] * gi * gj) as i32);
                     }
                 }
             }
@@ -637,19 +637,19 @@ impl Model {
                 for ri in 0..ns {
                     let (i, si) = mvmc_core::qp::translated_site(&data, ri, opt, mp, true);
                     let (j, sj) = mvmc_core::qp::translated_site(&data, rj, opt, mp, true);
-                    if i >= ns || j >= ns || oi[i][j] < 0 || oi[j][i] < 0 {
+                    if i >= ns || j >= ns || oi[(i, j)] < 0 || oi[(j, i)] < 0 {
                         return Err("invalid orbital/translation mapping".into());
                     }
                     // C setmemory.c: Slater = Para + NProj + NRBM + NProjBF.
-                    let a = data.slater_offset() + oi[i][j] as usize;
-                    let b = data.slater_offset() + oi[j][i] as usize;
+                    let a = data.slater_offset() + oi[(i, j)] as usize;
+                    let b = data.slater_offset() + oi[(j, i)] as usize;
                     if a >= slater_end || b >= slater_end {
                         return Err("orbital parameter outside declared layout".into());
                     }
                     pa.push(a as i32);
                     pb.push(b as i32);
-                    sa.push((os[i][j] * si * sj) as i32);
-                    sb.push((os[j][i] * si * sj) as i32);
+                    sa.push((os[(i, j)] * si * sj) as i32);
+                    sb.push((os[(j, i)] * si * sj) as i32);
                 }
             }
         }
@@ -733,11 +733,12 @@ impl Model {
         let mut jast = if layout.n_jastrow == 0 {
             vec![-1; ns * ns]
         } else {
-            if data.jastrow_idx.len() != ns || data.jastrow_idx.iter().any(|row| row.len() != ns) {
+            if data.jastrow_idx.size() != ns {
                 return Err("projection index dimensions mismatch".into());
             }
-            (0..ns)
-                .flat_map(|col| data.jastrow_idx.iter().map(move |row| &row[col]))
+            data.jastrow_idx
+                .as_slice()
+                .iter()
                 .map(|&i| i32::try_from(i).map_err(|_| "Jastrow index out of range"))
                 .collect::<Result<Vec<_>, _>>()?
         };

@@ -18,14 +18,14 @@ fn normal_orbital_boundary_signs_and_unmapped_cells_match_julia() {
         data.ensure_orbital_idx_matrix();
         let indices = data.orbital_idx_matrix.unwrap();
         let signs = data.orbital_sgn_matrix.unwrap();
-        assert_eq!(indices[0][1], 2);
-        assert_eq!(indices[1][0], 0, "Julia leaves unmapped indices at zero");
+        assert_eq!(indices[(0, 1)], 2);
+        assert_eq!(indices[(1, 0)], 0, "Julia leaves unmapped indices at zero");
         if count > 0 {
-            assert!(signs.iter().flatten().all(|&sign| sign == 1));
+            assert!(signs.rows().flatten().all(|&sign| sign == 1));
         } else {
-            assert_eq!(signs[0][1], -1);
-            assert_eq!(signs[1][0], 0, "normal orbitals are not mirrored");
-            assert_eq!(signs[3][3], 0);
+            assert_eq!(signs[(0, 1)], -1);
+            assert_eq!(signs[(1, 0)], 0, "normal orbitals are not mirrored");
+            assert_eq!(signs[(3, 3)], 0);
         }
     }
 }

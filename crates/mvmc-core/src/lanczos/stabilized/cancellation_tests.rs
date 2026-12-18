@@ -119,8 +119,8 @@ fn stabilized_compensates_projection_and_rows_in_all_sectors() {
     data.modpara.nsp_gauss_leg = 1;
     data.modpara.gc_init_nelec = 0;
     data.para_qp_trans = vec![C::ONE; 3];
-    data.orbital_idx_matrix = Some(vec![vec![0; 4]; 4]);
-    data.orbital_sgn_matrix = Some(vec![vec![1; 4]; 4]);
+    data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::filled(4, 0));
+    data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(4, 1));
     crate::qp::init_qp_weight(&mut data);
     let mut state = VmcOptimizationState::zeros(4, 1, 0, 1, 3, 1, true, false);
     let table = &mut state.slater_matrix.slater_elm;
