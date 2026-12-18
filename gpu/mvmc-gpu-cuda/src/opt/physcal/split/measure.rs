@@ -64,6 +64,7 @@ impl Shard {
         if source.geom.walkers != self.walkers
             || source.geom.n != target.geom.n
             || source.geom.nsite != target.geom.nsite
+            || live.model.fsz != self.state.model.fsz
             || live.model.lanes() != self.state.model.lanes()
         {
             return Err(gpu_error("split PhysCal sampler geometry mismatch"));
@@ -79,7 +80,8 @@ impl Shard {
         }
         // SAFETY: both states belong to this device. The C sample range
         // lies within the replicated walker-major i32 position table. Each
-        // local walker occupies exactly n slots. Error words are one i32.
+        // local walker occupies exactly n slots. FSZ slots already include
+        // the spin offset, including after flips. Error words are one i32.
         unsafe {
             exec.copy_device(
                 exec.ptr(&target.ele)?,

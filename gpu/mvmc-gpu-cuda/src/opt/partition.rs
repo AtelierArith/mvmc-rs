@@ -10,15 +10,15 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     if walkers < 2 || model.nq < 2 {
         return Err("NSplitSize=2 requires at least two QP planes and walkers >= 2".into());
     }
+    // Model preparation already checks the orbital, update path and local
+    // spin combination. Both ranks use the same proposal and decision rules.
     if model.data.backflow.is_some()
-        || model.fsz
-        || !matches!(p.nex_update_path, 0..=2 | 4..=6)
         || p.lanczos_mode != 0
         || p.lanczos_guide_eps != 0.
         || model.repair.enabled
         || model.repair.logging
     {
-        return Err("NSplitSize=2 supports normal orbitals on paths 0–2 or 4–6 without BackFlow, Lanczos or sampler repair".into());
+        return Err("NSplitSize=2 excludes BackFlow, Lanczos and sampler repair".into());
     }
     walkers
         .checked_mul(model.nq)

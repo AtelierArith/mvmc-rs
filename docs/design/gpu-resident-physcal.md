@@ -269,7 +269,7 @@ synchronization counts, and the additional 24 bytes per energy window.
 
 For real and complex orbitals, [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
 are available without local spins or BackFlow. General orbitals allow paths 4 and 5.
-Path 6 requires normal orbitals. These paths require `NLanczosMode=0`. Real and complex normal orbitals also
+Path 6 requires normal orbitals. These paths require `NLanczosMode=0`. Normal and general orbitals also
 support `NSplitSize=2` in [indexed bins](#two-device-indexed-bins-1242).
 
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
@@ -314,9 +314,9 @@ full warmed API boundary, which includes Rust's internal state teardown.
 Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
-real or complex normal orbitals without BackFlow, fixed particle number, at least two projection
-planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 with
-no sampler repair. With local spins, use path 1 or 2. If
+real or complex normal or general orbitals without BackFlow, fixed particle number, at least two projection
+planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 for normal orbitals and 0–5 for general orbitals with
+no sampler repair. With local spins, use path 1 or 2, or path 3 for KondoGC. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
 from hopping. Exchanges on paths 1 and 2 preserve local single occupancy.
 Path 2 supports the default exchange rule or exchange-only `InUpdateWeight`
@@ -442,6 +442,53 @@ Change only the calculation mode and split size for indexed PhysCal.
 For six planes and 128 hops the largest absolute Green difference was
 below 5.22e-14. The second moment differed by 9.10e-11 at a scale of
 1.09e4 (relative difference below 8.4e-15).
+
+### General orbitals on two devices (#1271)
+
+Real and complex FSZ measurements retain the spin-orbital labels
+`site + spin * Nsite` in the saved configurations. For free spin
+(`2Sz=-1`) an accepted move can change the spin. The indexed reduction
+computes the first and second moments of `n_up - n_down` on the device.
+Path 3 selects hopping, exchange and local spin flips with probabilities
+1/2, 1/4 and 1/4 for the default KondoGC input. Pure spins require path 2.
+Projected paths 4 and 5 exclude local spins and RBM and retain the C
+retry cap. Path 6 requires normal orbitals. Split Opt still requires
+normal orbitals.
+
+The `two_gpu_fsz` tests compare supplied and generated packets, labels,
+acceptance counts, the next XORWOW words and measurements with a single
+GPU. CPU replay independently evaluates proposals and sampled rows,
+including Green operators, the energy second moment and both spin moments.
+Signed complex OptTrans, fixed `2Sz=2` and KondoGC use nine walkers
+split into four and five, three windows per bin and two bins.
+
+For the CLI check copy each of `kondo_fsz_kgc`, `kondo_fsz_2sz2`,
+`heisenberg_fsz_L16`, `hubbard_fsz_L16` and `hubbard_fsz_complex_L16`
+from `gpu/mvmc-gpu-cuda/tests/fixtures/fsz`. From each scratch directory
+create a restart on one GPU.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+mvmc-cuda resident-opt namelist.def opt --walkers 33 --steps 2 --warmup 8 --interval 4 --seed 79
+```
+
+Set `NVMCCalMode 1`, `NVMCSample 99` and `NDataQtySmp 2`. Run with
+`NSplitSize 1` and `NSplitSize 2` using separate output directories.
+
+```sh
+mvmc-cuda resident-physcal namelist.def opt/zqp_opt.dat out --c-bins --walkers 33 --seed 79
+```
+
+On two RTX 3060s the largest absolute difference was 1.33e-11 or less
+for the energy second moment near 84 in the second real Hubbard bin.
+The split observer refactors detached configurations while the unweighted
+single-device observer uses incremental inverses. Repeating that input
+with `reweight 1` on both runs, which refactors both sets of observations,
+gave a maximum absolute difference below 2.85e-14 across the indexed files.
+
+In the second bin each GPU used 48 uploads, 50 downloads, 96 event waits
+and four stream synchronizations. KondoGC transferred 12,672 bytes up and
+12,836 down. Complex Hubbard transferred 25,344 up and 25,796 down.
 
 ### Multiple windows per indexed bin (#1248)
 

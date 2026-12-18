@@ -128,10 +128,7 @@ fn input(path: usize, ne: usize, tag: &str) -> (Model, OptConfig, Packets) {
         file = file.with_file_name("namelist_tj5full.def");
     }
     if path == 6 {
-        // Two identical half-weight translations preserve the C overlap.
-        fs::write(file.with_file_name("qptransidx.def"),
-            "====\nNQPTrans 2\n====\ntranslations\n====\n0 0.5\n1 0.5\n0 0 0\n0 1 1\n0 2 2\n0 3 3\n1 0 0\n1 1 1\n1 2 2\n1 3 3\n"
-        ).unwrap();
+        duplicate_identity(&file);
     }
     let cfg = OptConfig {
         walkers: Some(walkers),
@@ -241,32 +238,100 @@ fn run(
 fn two_gpu_projected_supplied_c_packets_and_next_rng() {
     for (path, ne) in CASES {
         let (model, cfg, packets) = input(path, ne, "split-projected-tape");
-        let [root, _] = partition::devices(&cfg).unwrap();
-        let next = {
-            let mut engine = CudaEngine::open(root).unwrap();
-            let mut fresh =
-                Worker::new(&mut engine, model.clone(), &cfg, 0, packets.accepts.len()).unwrap();
-            // Supplied proposals consume no XORWOW. Each generated proposal
-            // reserves the entire packet regardless of rejection or early exit.
-            let _ = draw(
-                &mut engine,
-                &mut fresh.live,
-                (HOPS - 1) * packets.tape.len(),
-            );
-            let _ = draw(&mut engine, &mut fresh.live, packets.tape.len());
-            draw(&mut engine, &mut fresh.live, 32)
-        };
-        let single = run(model.clone(), &cfg, &packets, 0, None);
-        assert_eq!(single.next, next);
-        let [a, b] = DeviceExchange::pair();
-        let [c, d] = DeviceExchange::pair();
-        let other = model.clone();
-        std::thread::scope(|scope| {
-            let cfg = &cfg;
-            let packets = &packets;
-            let peer = scope.spawn(move || run(other, cfg, packets, 1, Some([b, d])));
-            assert_eq!(run(model, cfg, packets, 0, Some([a, c])), single);
-            assert_eq!(peer.join().unwrap(), single);
-        });
+        check_packets(model, cfg, packets);
+    }
+}
+
+fn check_packets(model: Model, cfg: OptConfig, packets: Packets) {
+    let [root, _] = partition::devices(&cfg).unwrap();
+    let next = {
+        let mut engine = CudaEngine::open(root).unwrap();
+        let mut fresh =
+            Worker::new(&mut engine, model.clone(), &cfg, 0, packets.accepts.len()).unwrap();
+        // Supplied proposals consume no XORWOW. Each generated proposal
+        // reserves the entire packet regardless of rejection or early exit.
+        let _ = draw(
+            &mut engine,
+            &mut fresh.live,
+            (HOPS - 1) * packets.tape.len(),
+        );
+        let _ = draw(&mut engine, &mut fresh.live, packets.tape.len());
+        draw(&mut engine, &mut fresh.live, 32)
+    };
+    let single = run(model.clone(), &cfg, &packets, 0, None);
+    assert_eq!(single.next, next);
+    let [a, b] = DeviceExchange::pair();
+    let [c, d] = DeviceExchange::pair();
+    let other = model.clone();
+    std::thread::scope(|scope| {
+        let cfg = &cfg;
+        let packets = &packets;
+        let peer = scope.spawn(move || run(other, cfg, packets, 1, Some([b, d])));
+        assert_eq!(run(model, cfg, packets, 0, Some([a, c])), single);
+        assert_eq!(peer.join().unwrap(), single);
+    });
+}
+
+// Two identical half-weight translations preserve the C overlap.
+fn duplicate_identity(file: &Path) {
+    fs::write(file.with_file_name("qptransidx.def"),
+        "====\nNQPTrans 2\n====\ntranslations\n====\n0 0.5\n1 0.5\n0 0 0\n0 1 1\n0 2 2\n0 3 3\n1 0 0\n1 1 1\n1 2 2\n1 3 3\n"
+    ).unwrap();
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_fsz_projected_retry_and_spin_packets() {
+    for kind in ["real", "complex"] {
+        for fixed in [false, true] {
+            for path in [4, 5] {
+                let file = super::super::projected_tests::fsz_input(kind, fixed, path);
+                let controls = file.with_file_name("modpara.def");
+                let raw = fs::read_to_string(&controls).unwrap();
+                fs::write(controls, raw.replace("NMPTrans       1", "NMPTrans 2")).unwrap();
+                duplicate_identity(&file);
+                let cfg = OptConfig {
+                    walkers: Some(3),
+                    seed: Some(891),
+                    warmup: Some(0),
+                    interval: Some(HOPS),
+                    initial_def: InitialDef::None,
+                    nsteps: 1,
+                    ..Default::default()
+                };
+                let model =
+                    Model::prepare_physcal(&file, &cfg, Some(&file.with_file_name("initial.def")))
+                        .unwrap();
+                fs::remove_dir_all(file.parent().unwrap()).unwrap();
+                assert_eq!(validate(&model, &cfg).unwrap(), 3);
+                // As in replay_fsz, retry occupied site 0. Only free-spin
+                // packets carry a destination spin. Attempt 18 is too late.
+                let selector = usize::from(path == 5);
+                let stride = if fixed { 1 } else { 2 };
+                let width = 2 + 18 * stride + selector;
+                let mut tape = vec![0u32; 3 * width];
+                for (packet, attempt) in tape.chunks_exact_mut(width).zip([1, 16, 17]) {
+                    if path == 5 {
+                        packet[0] = 1 << 31;
+                    }
+                    let pos = selector + 1 + attempt * stride;
+                    packet[pos] = 2;
+                    if !fixed {
+                        packet[pos + 1] = 1 << 31;
+                    }
+                }
+                let dest = if fixed { 2 } else { 6 };
+                check_packets(
+                    model,
+                    cfg,
+                    Packets {
+                        initial: [0, 5].repeat(3),
+                        expected: vec![dest, 5, dest, 5, 0, 5],
+                        accepts: vec![1, 1, 0],
+                        tape,
+                    },
+                );
+            }
+        }
     }
 }

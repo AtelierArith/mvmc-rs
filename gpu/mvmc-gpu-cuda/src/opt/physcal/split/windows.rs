@@ -20,14 +20,14 @@ const WINDOWS: usize = 3;
 const WARMUP: usize = 17;
 const INTERVAL: usize = 7;
 
-struct Bin {
-    values: Vec<f64>,
-    snapshot: IntervalResults,
-    accepts: Vec<i32>,
+pub(super) struct Bin {
+    pub(super) values: Vec<f64>,
+    pub(super) snapshot: IntervalResults,
+    pub(super) accepts: Vec<i32>,
     theta: Vec<f64>,
 }
 
-fn checkpoint(engine: &mut CudaEngine, state: &mut State, values: Vec<f64>) -> Bin {
+pub(super) fn checkpoint(engine: &mut CudaEngine, state: &mut State, values: Vec<f64>) -> Bin {
     Bin {
         values,
         snapshot: state.resident.snapshot(engine).unwrap(),
@@ -41,7 +41,7 @@ fn checkpoint(engine: &mut CudaEngine, state: &mut State, values: Vec<f64>) -> B
     }
 }
 
-fn next_words(engine: &mut CudaEngine, state: &mut State) -> Vec<u32> {
+pub(super) fn next_words(engine: &mut CudaEngine, state: &mut State) -> Vec<u32> {
     with_raw_exec(engine, "test.split.windows.next", |exec| {
         let mut words = exec.alloc_bytes(16 * 4)?;
         state.resident.rng.fill_u32(exec, &mut words, 16)?;
@@ -244,7 +244,7 @@ fn single(
     (bins, next_words(engine, &mut state))
 }
 
-fn split(
+pub(super) fn split(
     engine: &mut CudaEngine,
     worker: &mut Worker,
     endpoints: [DeviceExchange; 2],

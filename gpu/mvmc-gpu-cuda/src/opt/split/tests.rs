@@ -1256,3 +1256,19 @@ fn two_gpu_pair_refactor_trajectory() {
 
 mod complex;
 pub(super) use complex::complex_input;
+
+#[test]
+fn two_gpu_opt_rejects_general_orbitals_before_device_selection() {
+    let path = edited_from(
+        &crate::opt::scope_tests::fsz_input("kondo_fsz_kgc"),
+        "split-fsz-opt-preflight",
+        &[("modpara.def", "NSplitSize     1", "NSplitSize 2")],
+    );
+    let cfg = OptConfig {
+        device: usize::MAX,
+        ..config()
+    };
+    let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
+    assert!(error.contains("Opt requires normal orbitals"), "{error}");
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
