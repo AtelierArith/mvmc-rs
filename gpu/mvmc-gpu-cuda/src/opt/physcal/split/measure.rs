@@ -42,10 +42,12 @@ impl Shard {
         .map_err(|error| error.to_string())?;
         let measurement =
             Measurement::prepare_output(engine, operators, &state, Output::IndexedBin)?;
+        let report =
+            VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, state.model.complex, state.model.fsz);
         Ok(Self {
             state,
             measurement,
-            report: VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, false, false),
+            report,
             first: range.start,
             walkers,
         })
@@ -62,6 +64,7 @@ impl Shard {
         if source.geom.walkers != self.walkers
             || source.geom.n != target.geom.n
             || source.geom.nsite != target.geom.nsite
+            || live.model.lanes() != self.state.model.lanes()
         {
             return Err(gpu_error("split PhysCal sampler geometry mismatch"));
         }
@@ -156,8 +159,10 @@ impl Shard {
     }
 }
 
-// physcal_reduce produces unweighted means, including E², and one
-// normalization slot per window. C SplitLoop gives the odd walker to rank 1.
+// Reduce real and imaginary lanes independently. The energy second moment
+// already contains the mean of |E|², which cannot be recovered from mean E.
+// Both kernels supply one normalization slot per window. C SplitLoop gives
+// the odd walker to rank 1.
 fn combine_means(local: &mut [f64], other: &[f64], walkers: usize) -> Result<(), String> {
     let n0 = partition_range(walkers, 2, 0).len();
     let n1 = walkers - n0;
@@ -179,13 +184,15 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn two_gpu_physcal_keeps_earlier_shard_error() {
         for weighted in [false, true] {
-            check_sticky_error(weighted);
+            let path = super::super::tests::input("split-sticky", 3, 0, 1);
+            check_sticky_error(&path, weighted);
         }
+        let path = super::super::windows::complex::input("split-sticky-complex");
+        check_sticky_error(&path, false);
     }
 
     #[cfg(feature = "two-gpu-tests")]
-    fn check_sticky_error(weighted: bool) {
-        let path = super::super::tests::input("split-sticky", 3, 0, 1);
+    fn check_sticky_error(path: &Path, weighted: bool) {
         if weighted {
             let file = path.with_file_name("modpara.def");
             let controls = std::fs::read_to_string(&file).unwrap();
@@ -198,7 +205,7 @@ mod tests {
             ..Default::default()
         };
         let model = Model::prepare_for_execution(
-            mvmc_core::ExpertInput::parse_namelist(&path).unwrap(),
+            mvmc_core::ExpertInput::parse_namelist(path).unwrap(),
             &config,
             true,
             Some(&path.with_file_name("zqp_opt.dat")),
@@ -227,6 +234,18 @@ mod tests {
             error.to_string().contains("nonfinite local energy"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn split_bin_pools_complex_energy_and_its_second_moment() {
+        // Two walkers with E = 3i and three with E = 1 - 2i. Imaginary parts
+        // cancel only after pooling, while their squares still contribute.
+        let mut left = [0., 3., 9., 1., 0., 0.];
+        combine_means(&mut left, &[1., -2., 5., 1., 0., 0.], 5).unwrap();
+        for (got, want) in left.into_iter().zip([0.6_f64, 0., 6.6, 1., 0., 0.]) {
+            // The exact integer numerators are divided by five once.
+            assert!((got - want).abs() <= f64::EPSILON * want.abs().max(1.));
+        }
     }
 
     #[test]

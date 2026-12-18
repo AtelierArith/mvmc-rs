@@ -1233,3 +1233,19 @@ fn two_gpu_pair_refactor_trajectory() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
     same(&split, &expected);
 }
+
+#[test]
+fn two_gpu_opt_rejects_complex_before_device_selection() {
+    let path = edited_from(
+        &crate::opt::complex_tests::input("hubbard_complex_L16"),
+        "split-complex-opt-preflight",
+        &[("modpara.def", "NSplitSize     1", "NSplitSize 2")],
+    );
+    let cfg = OptConfig {
+        device: usize::MAX,
+        ..config()
+    };
+    let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
+    assert!(error.contains("NSplitSize=2 Opt requires real"), "{error}");
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

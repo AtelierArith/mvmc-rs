@@ -119,9 +119,23 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
     spin_free, flip_fraction, bf_data, bf_params, tape_width, projected_path, \
     rbm, rbmw, theta, nneuron
 
-template <bool WarpUpdates>
-__device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAMS) {
-  if (*error) return;  // block-uniform; previous launch owns the error flag
+template <bool WarpUpdates, bool Partitioned = false>
+__device__ __forceinline__ void interval_complex_hop_body(
+    MVMC_COMPLEX_HOP_PARAMS, rcx* candidates = nullptr,
+    int first = 0, int last = 0, int consume = 0) {
+  const int begin = Partitioned ? first : 0;
+  const int end = Partitioned ? last : nqp;
+  if (Partitioned) {
+    __shared__ int failed;
+    if (threadIdx.x == 0) failed = atomicAdd(error, 0);
+    __syncthreads();
+    if (failed) {
+      if (!consume)
+        for (int q = begin + threadIdx.x; q < end; q += blockDim.x)
+          candidates[(size_t)q * gridDim.x + blockIdx.x] = rc(0., 0.);
+      return;
+    }
+  } else if (*error) return;
   const int nt = blockDim.x;
   // The host selects the specialized entry and its matching scratch layout.
   const bool warp_updates = WarpUpdates;
@@ -159,7 +173,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
   double log_old = logip[w];
   int window = aw[w], advanced = 0, accepted = 0, need_rebuild = 0;
   if (tid == 0) mvw[6] = 0;
-  const int start = hop_off[w];
+  const int start = Partitioned ? 0 : hop_off[w];
   for (int hop = start; hop < total_hops; ++hop) {
     const unsigned int* t = tape_w + (size_t)hop * tape_stride;
     if (tid == 0) {
@@ -184,6 +198,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
     const int from = s_from, to = s_to, pfrom = s_pfrom, pto = s_pto;
     const int ri = from % nsite, rj = to % nsite;
     if (!mvw[0]) {
+      if (Partitioned && !consume) {
+        for (int q = begin + tid; q < end; q += nt)
+          candidates[(size_t)q * gridDim.x + w] = rc(0., 0.);
+        return;
+      }
       __syncthreads();
       ++advanced;
       continue;
@@ -201,9 +220,14 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
     __syncthreads();
     for (int j = tid; j < n; j += nt) rs[j] = ele_w[j] + (j >= split ? nsite : 0);
     __syncthreads();
-    if (bf_data || !s_rank || exchange) {
-      // Full candidate Pfaffians of every plane (Julia cooperative_overlap!).
-      for (int q = 0; q < nqp; ++q) {
+    if (Partitioned && consume) {
+      // Preserve both complex lanes and sum in the ordinary projection order.
+      for (int q = tid; q < nqp; q += nt)
+        pfnew[q] = candidates[(size_t)q * gridDim.x + w];
+      __syncthreads();
+    } else if (bf_data || !s_rank || exchange) {
+      // Full candidate Pfaffians of each owned plane.
+      for (int q = begin; q < end; ++q) {
         if (bf_data) bf.gather(fac_w, occ_w, rs, n, -1, -1, q);
         else rc_gather(fac_w, rs, n, -1, -1, slater, q, n2);
         const rcx p = rc_block_pfaffian(fac_w, n, scratch, scratch + n);
@@ -213,7 +237,7 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
     } else {
       // C CalculateNewPfM2: pfMNew = -pfM sum_j invM[a][j] sltE[a][j].
       const int lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
-      for (int q = warp; q < nqp; q += nwarp) {
+      for (int q = begin + warp; q < end; q += nwarp) {
         const rcx* inv_row = inv_w + (size_t)q * n * n + (size_t)msa * n;
         const rcx* row = slater + ((size_t)q * n2 + rs[msa]) * n2;
         rcx ratio = rc(0.0, 0.0);
@@ -222,6 +246,13 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
         if (lane == 0) pfnew[q] = rc_neg(rc_mul(ratio, pf_w[q]));
       }
       __syncthreads();
+    }
+    if (Partitioned && !consume) {
+      for (int q = begin + tid; q < end; q += nt)
+        candidates[(size_t)q * gridDim.x + w] = pfnew[q];
+      if (tid == 0)
+        interval_restore_move(ele_w, occ_w, nsite, fsz, msa, from, to, exchange, partner, pfrom, pto);
+      return;
     }
     // Candidate Pfaffians are complete. Reuse their scratch until the
     // acceptance decision. Exchanges and on-site flips preserve charge.
@@ -334,11 +365,11 @@ __device__ __forceinline__ void interval_complex_hop_body(MVMC_COMPLEX_HOP_PARAM
       if (warp_updates) {
         const int warp = tid >> 5;
         rcx* vectors = scratch + (size_t)warp * 3 * n;
-        for (int q = warp; q < nqp; q += nt >> 5)
+        for (int q = begin + warp; q < end; q += nt >> 5)
           interval_complex_update<true>(inv_w + (size_t)q * n * n, pf_w + q, slater, q, rs,
                                         n, n2, msa, vectors, vectors + n, vectors + 2 * n);
       } else {
-        for (int q = 0; q < nqp; ++q)
+        for (int q = begin; q < end; ++q)
           interval_complex_update<false>(inv_w + (size_t)q * n * n, pf_w + q, slater, q, rs,
                                          n, n2, msa, v1, v2, v3);
       }
@@ -372,6 +403,18 @@ extern "C" __global__ void interval_complex_hop(MVMC_COMPLEX_HOP_PARAMS) {
 
 extern "C" __global__ void interval_complex_hop_warp(MVMC_COMPLEX_HOP_PARAMS) {
   interval_complex_hop_body<true>(MVMC_COMPLEX_HOP_FORWARD);
+}
+
+// As for the real split sampler, only the consumer updates the chain.
+// Full refactors publish every plane to keep rank and validity identical.
+extern "C" __global__ void interval_complex_split_hop(
+    MVMC_COMPLEX_HOP_PARAMS, rcx* candidates, int first, int last, int consume) {
+  interval_complex_hop_body<false, true>(MVMC_COMPLEX_HOP_FORWARD, candidates, first, last, consume);
+}
+
+extern "C" __global__ void interval_complex_split_hop_warp(
+    MVMC_COMPLEX_HOP_PARAMS, rcx* candidates, int first, int last, int consume) {
+  interval_complex_hop_body<true, true>(MVMC_COMPLEX_HOP_FORWARD, candidates, first, last, consume);
 }
 #undef MVMC_COMPLEX_HOP_PARAMS
 #undef MVMC_COMPLEX_HOP_FORWARD

@@ -1,8 +1,15 @@
-//! Two-device ordinary real PhysCal. Only the owned inverse/Pfaffian
+//! Two-device ordinary normal-orbital sampling. Only the owned inverse/Pfaffian
 //! planes are current between full rebuilds. Measurements must refactor
 //! the saved labels separately, using every plane.
 use super::*;
 use std::ops::Range;
+
+pub(super) struct ComplexHop<'a> {
+    pub(super) tape: u64,
+    pub(super) exchange: &'a DeviceBuffer,
+    pub(super) owned: Range<usize>,
+    pub(super) consume: bool,
+}
 
 impl ResidentInterval {
     /// Use the same cuRAND fill sizes and packet order as enqueue_random.
@@ -49,8 +56,7 @@ impl ResidentInterval {
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
-        if s.complex
-            || self.fsz
+        if self.fsz
             || self.backflow.is_some()
             || self.repair.enabled
             || self.repair.logging
@@ -59,14 +65,14 @@ impl ResidentInterval {
         {
             return Err(tenferro_tensor::Error::unsupported(
                 "split sampler",
-                "requires ordinary real normal immediate updates",
+                "requires ordinary normal immediate updates",
             ));
         }
         let (stride, capacity) = self.tape_geometry();
         if owned.is_empty()
             || owned.end > g.nqp
             || offset >= capacity
-            || exchange.byte_len() != g.walkers * g.nqp * 8
+            || exchange.byte_len() != g.walkers * g.nqp * 8 * (1 + usize::from(s.complex))
         {
             return Err(tenferro_tensor::Error::unsupported(
                 "split sampler",
@@ -74,11 +80,26 @@ impl ResidentInterval {
             ));
         }
         let module = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let tape = exec.ptr(self.tape().0)? + (offset * stride * size_of::<u32>()) as u64;
+        if s.complex {
+            return self.enqueue_complex_hops(
+                exec,
+                &module,
+                1,
+                1,
+                reset_accepts,
+                Some(ComplexHop {
+                    tape,
+                    exchange,
+                    owned,
+                    consume,
+                }),
+            );
+        }
         let (threads, groups, shared) = launch_geometry(g);
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
-        let tape = exec.ptr(self.tape().0)? + (offset * stride * size_of::<u32>()) as u64;
         // SAFETY: one validated tape packet per walker and one full
         // [plane][walker] buffer. The caller orders both transports between
         // phases on the execution stream. All remaining buffers and the

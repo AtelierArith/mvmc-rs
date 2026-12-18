@@ -269,7 +269,7 @@ synchronization counts, and the additional 24 bytes per energy window.
 
 For real and complex orbitals, [projected paths 4–6](gpu-resident-model-support.md#projected-update-paths-46)
 are available without local spins or BackFlow. General orbitals allow paths 4 and 5.
-Path 6 requires normal orbitals. These paths require `NLanczosMode=0`. Real normal orbitals also
+Path 6 requires normal orbitals. These paths require `NLanczosMode=0`. Real and complex normal orbitals also
 support `NSplitSize=2` in [indexed bins](#two-device-indexed-bins-1242).
 
 Supported inputs are real normal orbitals, Gutzwiller/Jastrow projections,
@@ -314,7 +314,7 @@ full warmed API boundary, which includes Rust's internal state teardown.
 Set `NSplitSize=2` in modpara and run
 `CUDA_VISIBLE_DEVICES=0,1 mvmc-cuda resident-physcal namelist.def zqp_opt.dat output --c-bins`.
 Use two distinct devices of the same compute capability. This path requires
-ordinary real normal orbitals, fixed particle number, at least two projection
+real or complex normal orbitals without BackFlow, fixed particle number, at least two projection
 planes and at least two walkers dividing `NVMCSample`. Use paths 0–2 or 4–6 with
 no sampler repair. With local spins, use path 1 or 2. If
 `NLocalSpin = 2*Ne`, only path 2 is valid. Path 1 excludes local sites
@@ -373,7 +373,8 @@ counts per device and bin. The exchange uses tenferro 0.14 device buffers
 and streams. Its cross-device copy API would acquire both active runtime
 locks and allocate a new tensor. The extension instead stages contiguous
 ranges through portable pinned memory. For W walkers and Q planes, each
-hop across both ranks downloads 8WQ bytes and uploads 8WQ bytes. Each rank
+hop across both ranks transfers 8WQ bytes in each direction for real orbitals
+and 16WQ for complex orbitals. Each rank
 uses two event waits and two host submission handshakes per hop. The host
 never evaluates acceptance. Each active link drains once at bin end before
 releasing staging memory. Full replicas and a separate measurement state
@@ -390,6 +391,57 @@ following explicit raw calls include both sampling and measurement per GPU.
 
 The extra two downloads return status and packed measurements (260 bytes).
 Initial device setup is outside these counts.
+
+### Complex normal orbitals on two devices (#1267)
+
+For indexed PhysCal each rank sends both FP64 components of every owned
+candidate Pfaffian. The consumers apply the complex projection weights in
+the original plane order before deciding a move. The sampler updates only
+the owned inverses between full rebuilds. The detached measurement states
+refactor all planes. Real and imaginary components of the first moment and
+the second moment of the energy are reduced separately. The second moment
+uses the squared modulus of each sample. Two-device Opt still requires
+real normal orbitals.
+
+The test `two_gpu_complex_signed_three_windows_both_tapes_and_indexed_bins`
+uses three planes, an antiperiodic sign and two unequal walker ranges.
+It compares supplied and generated proposals with one GPU and evaluates
+overlaps, energy and Green functions with the CPU complex implementation.
+It also checks indexed output on repeated runs. The CPU evaluation uses
+the sampled configurations, so this does not imply C/SFMT trajectory parity.
+
+To reproduce the CLI measurement on two RTX 3060s, copy
+`gpu/mvmc-gpu-cuda/tests/fixtures/complex/hubbard_complex_L16` to a
+scratch directory. Set `NMPTrans -2` and `NSPGaussLeg 1`. Generate the
+restart before changing the boundary sign.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+mvmc-cuda resident-opt namelist.def opt --seed 79 --walkers 33 --steps 2 --warmup 8 --interval 4
+```
+
+In `qptransidx.def` change row `1 0 3 1` to `1 0 3 -1`. Set
+`NVMCCalMode 1`, `NVMCSample 99`, `NDataQtySmp 2`. Run with
+`NSplitSize 1` and `NSplitSize 2` in turn, using a fresh output
+directory for each run. Repeat both with `reweight 1`.
+
+```sh
+mvmc-cuda resident-physcal namelist.def opt/zqp_opt.dat out --c-bins --walkers 33 --seed 79
+```
+
+The largest absolute difference between one and two devices across
+both bins and both weighting modes was below 1.53e-16 in the three Green
+files and 2.85e-14 overall. On each GPU the second bin used 48 uploads
+(25,344 bytes), 50 downloads (25,764 bytes), 96 event waits and four
+stream synchronizations in both weighting modes.
+
+For the warp kernel, use the L128 fixture with `NSPGaussLeg 3`,
+`NVMCWarmUp 0`, `NVMCSample 3`, three walkers and seed 79. Generate
+the restart with one Opt step, one warmup hop and one interval hop.
+Change only the calculation mode and split size for indexed PhysCal.
+For six planes and 128 hops the largest absolute Green difference was
+below 5.22e-14. The second moment differed by 9.10e-11 at a scale of
+1.09e4 (relative difference below 8.4e-15).
 
 ### Multiple windows per indexed bin (#1248)
 
