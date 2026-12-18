@@ -1260,7 +1260,7 @@ fn resident_scope_accepts_fsz_general_orbitals() {
                 let host = state
                     .slater_matrix
                     .slater_elm
-                    .get(k / (n2 * n2), (k / n2) % n2, k % n2);
+                    .get(k / (n2 * n2), k % n2, (k / n2) % n2);
                 assert_eq!(host.im, 0.0);
                 assert!(
                     (device - host.re).abs() <= f64::EPSILON * host.re.abs(),
@@ -1287,7 +1287,7 @@ fn resident_scope_accepts_fsz_general_orbitals() {
                         let [row, col, q] = model.coordinates[3 * e..3 * e + 3] else {
                             unreachable!()
                         };
-                        let k = (q as usize * n2 + row as usize) * n2 + col as usize;
+                        let k = row as usize + n2 * (col as usize + n2 * q as usize);
                         rebuilt[k] += value * model.coefficients[e];
                     }
                 }
@@ -1295,7 +1295,7 @@ fn resident_scope_accepts_fsz_general_orbitals() {
                     let host = state
                         .slater_matrix
                         .slater_elm
-                        .get(k / (n2 * n2), (k / n2) % n2, k % n2)
+                        .get(k / (n2 * n2), k % n2, (k / n2) % n2)
                         .re;
                     assert!(
                         (value - host).abs() <= 4.0 * f64::EPSILON * host.abs(),
@@ -1456,7 +1456,7 @@ fn resident_scope_accepts_complex_fsz() {
                 let host = state
                     .slater_matrix
                     .slater_elm
-                    .get(k / (n2 * n2), (k / n2) % n2, k % n2);
+                    .get(k / (n2 * n2), k % n2, (k / n2) % n2);
                 assert!(
                     (device - host).norm() <= f64::EPSILON * host.norm(),
                     "{input:?} entry {k}: {device} vs {host}"

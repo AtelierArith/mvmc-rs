@@ -4,7 +4,7 @@ __device__ rcx opt_single_ratio(const rcx* inverse_row, const rcx* slater_row,
     const int* e, int n, int split, int ns, int lane) {
   rcx sum=rc(0.,0.);
   for (int j=lane;j<n;j+=32)
-    sum=rc_add(sum,rc_mul(inverse_row[j],slater_row[e[j]+(j>=split?ns:0)]));
+    sum=rc_add(sum,rc_mul(inverse_row[j],slater_row[(size_t)(e[j]+(j>=split?ns:0))*(2*ns)]));
   return rc_neg(rc_warp_sum(sum));
 }
 
@@ -58,7 +58,7 @@ __device__ void fsz_lanczos_candidates(double* eligible,
       T ip{};
       for (int q=0;q<nq;++q) {
         const T* row=inv+(plane+q)*n*n+(size_t)slot*n;
-        const T* s=slater+((size_t)q*n2+dst)*n2;
+        const T* s=slater+(size_t)q*n2*n2+dst;
         T ratio=opt_single_ratio(row,s,cfg,n,n,ns,tid);
         ip=fsz_accumulate(ip,qp[q],ratio,pf[plane+q]);
       }

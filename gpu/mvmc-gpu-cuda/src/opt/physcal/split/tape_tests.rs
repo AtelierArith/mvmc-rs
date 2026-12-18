@@ -65,8 +65,8 @@ fn reset(engine: &mut CudaEngine, state: &State) {
     for up in 0..4 {
         for down in 0..4 {
             for (q, p) in entries(up, down).into_iter().enumerate() {
-                slater[q * 64 + 8 * up + 4 + down] = p;
-                slater[q * 64 + 8 * (4 + down) + up] = -p;
+                slater[q * 64 + up + 8 * (4 + down)] = p;
+                slater[q * 64 + 4 + down + 8 * up] = -p;
             }
         }
     }

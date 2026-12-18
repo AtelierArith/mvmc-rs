@@ -94,18 +94,18 @@ pub fn update_slater_elm(data: &mut ExpertModeData, state: &mut VmcOptimizationS
                     let rsj0 = rj;
                     let rsj1 = rj + n_site;
                     if all_complex {
-                        plane[rsi0 * n_site2 + rsj0] = -(slt_ij - slt_ji) * cs;
-                        plane[rsi0 * n_site2 + rsj1] = slt_ij * cc + slt_ji * ss;
-                        plane[rsi1 * n_site2 + rsj0] = -slt_ij * ss - slt_ji * cc;
-                        plane[rsi1 * n_site2 + rsj1] = (slt_ij - slt_ji) * cs;
+                        plane[rsi0 + n_site2 * rsj0] = -(slt_ij - slt_ji) * cs;
+                        plane[rsi0 + n_site2 * rsj1] = slt_ij * cc + slt_ji * ss;
+                        plane[rsi1 + n_site2 * rsj0] = -slt_ij * ss - slt_ji * cc;
+                        plane[rsi1 + n_site2 * rsj1] = (slt_ij - slt_ji) * cs;
                     } else {
                         let cs = cs.re;
                         let cc = cc.re;
                         let ss = ss.re;
-                        plane[rsi0 * n_site2 + rsj0] = -(slt_ij - slt_ji) * cs;
-                        plane[rsi0 * n_site2 + rsj1] = slt_ij * cc + slt_ji * ss;
-                        plane[rsi1 * n_site2 + rsj0] = -slt_ij * ss - slt_ji * cc;
-                        plane[rsi1 * n_site2 + rsj1] = (slt_ij - slt_ji) * cs;
+                        plane[rsi0 + n_site2 * rsj0] = -(slt_ij - slt_ji) * cs;
+                        plane[rsi0 + n_site2 * rsj1] = slt_ij * cc + slt_ji * ss;
+                        plane[rsi1 + n_site2 * rsj0] = -slt_ij * ss - slt_ji * cc;
+                        plane[rsi1 + n_site2 * rsj1] = (slt_ij - slt_ji) * cs;
                     }
                 }
             }
@@ -189,7 +189,7 @@ pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizat
                             } else {
                                 Complex64::new(0.0, 0.0)
                             };
-                            plane[rsi * n_site2 + rsj] = slt_ij - slt_ji;
+                            plane[rsi + n_site2 * rsj] = slt_ij - slt_ji;
                         }
                     }
                 }
@@ -315,8 +315,13 @@ mod tests {
             .iter()
             .map(|pair| Complex64::new(pair[0], pair[1]))
             .collect::<Vec<_>>();
+        // C serializes the four-site-spin matrix one row at a time.
+        let slater = &state.slater_matrix.slater_elm;
+        let c_order: Vec<_> = (0..4)
+            .flat_map(|i| (0..4).map(move |j| slater.get(0, i, j)))
+            .collect();
         crate::numerical_comparison::assert_values_close(
-            components(state.slater_matrix.slater_elm.as_slice()),
+            components(&c_order),
             components(&matrix),
             32.0 * f64::EPSILON,
             32.0 * f64::EPSILON,

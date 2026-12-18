@@ -8,7 +8,7 @@
 //!
 //! | Rust item | Upstream Julia |
 //! |---|---|
-//! | [`SlaterElmFlat`] | `slater_elm` (row-major `[QPidx][ri+si*Nsite][rj+sj*Nsite]`) |
+//! | [`SlaterElmFlat`] | `slater_elm` (column-major `[ri+si*Nsite, rj+sj*Nsite, QPidx]`) |
 //! | [`InvMColMajor`] | `inv_m` (column-major `[QPidx][mi+si*Ne][mj+sj*Ne]` + per-QP pad slot) |
 //! | [`EnergyData`] | `EnergyData` |
 //! | [`SROptData`] | `SROptData` |
@@ -20,11 +20,8 @@
 //! | [`PhysicalQuantities`] | `PhysicalQuantities` |
 //! | [`VmcOptimizationState`] | `VMCOptimizationState` |
 //!
-//! The two newtypes wrap compact tenferro host tensors so that
-//! `SlaterElmFlat<T>` (row-major) and `InvMColMajor<T>` (column-major)
-//! never get accidentally exchanged. See `calculate_m_all.jl` and
-//! `vmc_sampling.jl:3236` for the upstream comments that fix the
-//! storage convention.
+//! Both newtypes wrap column-major tenferro host tensors. The Slater table
+//! uses site and spin indices. Inverse planes use electron indices and a pad slot.
 
 use std::sync::Mutex;
 
@@ -36,15 +33,9 @@ use tenferro_tensor::{TensorScalar, TypedTensor};
 // Storage-order newtypes
 // ---------------------------------------------------------------------------
 
-/// Slater-element table, **row-major** in `(ri + si * Nsite, rj + sj * Nsite)`
-/// inside one QP plane, `n_qp_full * (2*n_site)^2` entries.
-///
-/// This is C's `SlaterElm` byte for byte (`sltE[rsi*Nsite2+rsj]`, `slater.c`), and the
-/// consumers sweep it by contiguous rows `sltE + rsi*Nsite2` as C does (`calculate_m_all`,
-/// the sampler's `slt_vec`). It stays row-major on purpose (issue #754): a column-major copy
-/// would make those sweeps strided, or turn them into negated column reads (the table is
-/// antisymmetric) whose signed zeros differ from C's. The colmat rebuild reads the M/inverse
-/// planes (upper triangle, as C), not this table.
+/// Column-major Slater elements with shape `[2*Nsite, 2*Nsite, NQP]`.
+/// The two orbital indices are ri + si*Nsite and rj + sj*Nsite, respectively.
+/// Store both orientations directly so a lookup preserves C signed zeros.
 #[derive(Debug)]
 pub struct SlaterElmFlat<T> {
     data: TypedTensor<T>,
@@ -58,7 +49,7 @@ impl<T: TensorScalar + Default> SlaterElmFlat<T> {
         let n_site2 = 2 * n_site;
         Self {
             data: TypedTensor::from_vec_col_major(
-                vec![n_site2 * n_site2, n_qp_full],
+                vec![n_site2, n_site2, n_qp_full],
                 vec![T::default(); n_qp_full * n_site2 * n_site2],
             )
             .expect("SlaterElmFlat shape and data length must match"),
@@ -97,14 +88,14 @@ impl<T: TensorScalar> SlaterElmFlat<T> {
         self.as_slice().is_empty()
     }
 
-    /// Row-major linear index, **0-based**. `row = ri + si * n_site`,
-    /// `col = rj + sj * n_site` (C's `rsi * Nsite2 + rsj`).
+    /// Column-major linear index, **0-based**. `row = ri + si * n_site`,
+    /// `col = rj + sj * n_site`.
     #[inline]
     fn idx(&self, qp: usize, row: usize, col: usize) -> usize {
         debug_assert!(qp < self.n_qp_full);
         debug_assert!(row < self.n_site2);
         debug_assert!(col < self.n_site2);
-        (qp * self.n_site2 + row) * self.n_site2 + col
+        row + self.n_site2 * (col + self.n_site2 * qp)
     }
 
     /// Read `slater_elm[qp][row, col]`.
@@ -132,7 +123,7 @@ impl<T: TensorScalar> SlaterElmFlat<T> {
             .expect("SlaterElmFlat::as_mut_slice requires host-backed storage")
     }
 
-    /// Borrow a single QP plane (length `n_site2 * n_site2`, row-major).
+    /// Borrow a single QP plane (length `n_site2 * n_site2`, column-major).
     pub fn qp_slice(&self, qp: usize) -> &[T] {
         let stride = self.n_site2 * self.n_site2;
         let start = qp * stride;
@@ -1337,21 +1328,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slater_elm_flat_row_major_indexing() {
+    fn slater_elm_flat_column_major_indexing() {
         let n_qp_full = 2;
         let n_site = 3;
         let n_site2 = 2 * n_site;
         let mut a = SlaterElmFlat::<f64>::zeros(n_qp_full, n_site);
         a.set(0, 1, 4, 11.0);
         a.set(1, 5, 2, 22.0);
-        // Row-major linearisation matches `(qp * n_site2 + row) * n_site2 + col`.
-        let first = n_site2 + 4;
-        let second = (n_site2 + 5) * n_site2 + 2;
+        // Column-major linearisation matches `row + n_site2 * (col + n_site2 * qp)`.
+        let first = 1 + n_site2 * 4;
+        let second = 5 + n_site2 * (2 + n_site2);
         assert_eq!(a.as_slice()[first], 11.0);
         assert_eq!(a.as_slice()[second], 22.0);
         assert_eq!(a.get(0, 1, 4), 11.0);
         assert_eq!(a.get(1, 5, 2), 22.0);
         assert_eq!(a.qp_slice(0).len(), n_site2 * n_site2);
+        a.set(0, 4, 1, -0.0);
+        assert!(a.get(0, 4, 1).is_sign_negative());
+        assert!(a.get(0, 1, 4).is_sign_positive());
         assert_eq!(a.qp_slice(1).len(), n_site2 * n_site2);
     }
 
@@ -1376,16 +1370,16 @@ mod tests {
     }
 
     #[test]
-    fn slater_elm_vec_layout_preserves_qp_row_major_planes() {
+    fn slater_elm_vec_layout_preserves_qp_column_major_planes() {
         let mut a = SlaterElmFlat::<f64>::zeros(2, 3);
         let n_site2 = 6;
         a.set(0, 1, 4, 11.0);
         a.set(1, 5, 2, 22.0);
 
-        assert_eq!(a.as_slice()[n_site2 + 4], 11.0);
-        assert_eq!(a.as_slice()[(n_site2 + 5) * n_site2 + 2], 22.0);
-        assert_eq!(a.qp_slice(0)[n_site2 + 4], 11.0);
-        assert_eq!(a.qp_slice(1)[5 * n_site2 + 2], 22.0);
+        assert_eq!(a.as_slice()[1 + n_site2 * 4], 11.0);
+        assert_eq!(a.as_slice()[5 + n_site2 * (2 + n_site2)], 22.0);
+        assert_eq!(a.qp_slice(0)[1 + n_site2 * 4], 11.0);
+        assert_eq!(a.qp_slice(1)[5 + 2 * n_site2], 22.0);
         assert_eq!(a.get(0, 1, 4), 11.0);
         assert_eq!(a.get(1, 5, 2), 22.0);
     }

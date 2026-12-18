@@ -290,7 +290,7 @@ impl TenferroMeasurement {
                 for ((a_t, b_t), act) in a_col.iter_mut().zip(b_col.iter_mut()).zip(active) {
                     let site = if msj == act.msa { act.ri } else { occupied };
                     *a_t = inv_plane[act.msa * n_size + msj];
-                    *b_t = slater_plane[act.rsa * n_site2 + site + spin_offset];
+                    *b_t = slater_plane[act.rsa + n_site2 * (site + spin_offset)];
                 }
             }
         }

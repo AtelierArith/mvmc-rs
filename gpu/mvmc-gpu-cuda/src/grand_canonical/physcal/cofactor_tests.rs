@@ -43,8 +43,8 @@ fn plane(n: usize, isolated: Option<f64>) -> Vec<C> {
                     ((i * 5 + j) % 9) as f64 - 4.,
                 ) / 2048.
             };
-            x[i * n + j] = z;
-            x[j * n + i] = -z;
+            x[i + n * j] = z;
+            x[j + n * i] = -z;
         }
     }
     x

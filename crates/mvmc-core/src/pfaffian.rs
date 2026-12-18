@@ -15,7 +15,7 @@
 //! the C-order pipeline below. A failed call restores the original input first.
 //! Both paths preserve upper-triangle authority and the stored negative inverse.
 //!
-//! 1. Build `inv_m[msj, msi] = -slater_elm[ rsi*n_site2 + rsj ]`
+//! 1. Build `inv_m[msj, msi] = -slater_elm[ rsi + n_site2*rsj ]`
 //!    (column-major store; the explicit transpose mirrors the
 //!    "store column-major" comment in `calculate_m_all.jl`).
 //! 2. Bail with [`CalcMAllError::AllZero`] if the assembled matrix is
@@ -1213,10 +1213,10 @@ pub(crate) fn assemble_inv_m_real_plane(
     n_size: usize,
     n_site2: usize,
 ) -> Result<Option<f64>, CalcMAllError> {
-    // Plane/row slices instead of per-element `get`/`set` (each of which re-resolves
+    // Plane slices instead of per-element `get`/`set` (each of which re-resolves
     // the tensor storage); same visiting order, so an out-of-range site leaves the same
     // partially written plane as before.
-    let slater = slater_elm.as_slice();
+    let slater = slater_elm.qp_slice(qp);
     // Fast path: the spin-shifted source indices depend only on the electron slot, so
     // resolve and validate them once per plane instead of once per matrix entry. When
     // every index is in range the plane is the same; otherwise fall through to the
@@ -1243,19 +1243,17 @@ pub(crate) fn assemble_inv_m_real_plane(
             // without one serial max dependency per entry.
             let mut acc = [0.0_f64; 4];
             for (&rsi, out) in cols.iter().zip(plane.chunks_exact_mut(n_size)) {
-                let start = (qp * n_site2 + rsi) * n_site2;
-                let row = &slater[start..start + n_site2];
                 let (out4, out_tail) = out.as_chunks_mut::<4>();
                 let (cols4, cols_tail) = cols.as_chunks::<4>();
                 for (o, c) in out4.iter_mut().zip(cols4) {
                     for k in 0..4 {
-                        let v = -row[c[k]];
+                        let v = -slater[rsi + n_site2 * c[k]];
                         o[k] = v;
                         acc[k] = acc[k].max(v * v);
                     }
                 }
                 for (o, &rsj) in out_tail.iter_mut().zip(cols_tail) {
-                    let v = -row[rsj];
+                    let v = -slater[rsi + n_site2 * rsj];
                     *o = v;
                     acc[0] = acc[0].max(v * v);
                 }
@@ -1270,8 +1268,6 @@ pub(crate) fn assemble_inv_m_real_plane(
         if rsi < 0 || rsi >= n_site2 as i64 {
             return Err(CalcMAllError::SiteOutOfRange { qp, site: rsi });
         }
-        let start = (qp * n_site2 + rsi as usize) * n_site2;
-        let row = &slater[start..start + n_site2];
         for msj in 0..n_size {
             let sj = msj / ne;
             let rj = ele_idx[msj];
@@ -1280,7 +1276,7 @@ pub(crate) fn assemble_inv_m_real_plane(
                 return Err(CalcMAllError::SiteOutOfRange { qp, site: rsj });
             }
             // Upstream stores column-major: inv_m[msj, msi] = -value.
-            plane[msj + msi * n_size] = -row[rsj as usize];
+            plane[msj + msi * n_size] = -slater[rsi as usize + n_site2 * rsj as usize];
         }
     }
     Ok(None)
@@ -1296,10 +1292,10 @@ fn assemble_inv_m_complex_plane(
     n_size: usize,
     n_site2: usize,
 ) -> Result<(), CalcMAllError> {
-    // Plane/row slices instead of per-element `get`/`set` (each of which re-resolves
+    // Plane slices instead of per-element `get`/`set` (each of which re-resolves
     // the tensor storage); same visiting order, so an out-of-range site leaves the same
     // partially written plane as before.
-    let slater = slater_elm.as_slice();
+    let slater = slater_elm.qp_slice(qp);
     for msi in 0..n_size {
         let si = msi / ne;
         let ri = ele_idx[msi];
@@ -1307,8 +1303,6 @@ fn assemble_inv_m_complex_plane(
         if rsi < 0 || rsi >= n_site2 as i64 {
             return Err(CalcMAllError::SiteOutOfRange { qp, site: rsi });
         }
-        let start = (qp * n_site2 + rsi as usize) * n_site2;
-        let row = &slater[start..start + n_site2];
         for msj in 0..n_size {
             let sj = msj / ne;
             let rj = ele_idx[msj];
@@ -1317,7 +1311,7 @@ fn assemble_inv_m_complex_plane(
                 return Err(CalcMAllError::SiteOutOfRange { qp, site: rsj });
             }
             // Upstream stores column-major: inv_m[msj, msi] = -value.
-            plane[msj + msi * n_size] = -row[rsj as usize];
+            plane[msj + msi * n_size] = -slater[rsi as usize + n_site2 * rsj as usize];
         }
     }
     Ok(())

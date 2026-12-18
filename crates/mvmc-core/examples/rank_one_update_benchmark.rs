@@ -12,8 +12,13 @@ fn benchmark() {
     let mut slater = SlaterElmFlat::<f64>::zeros(nq, n);
     // Deterministic data, independent of the production SFMT stream. Reset the
     // inverse before each update so repeated calls do not accumulate conditioning.
-    for (i, x) in slater.as_mut_slice().iter_mut().enumerate() {
-        *x = ((i * 13 % 101) as f64 - 50.0) / 101.0;
+    for q in 0..nq {
+        for row in 0..2 * n {
+            for col in 0..2 * n {
+                let i = (q * 2 * n + row) * 2 * n + col;
+                slater.set(q, row, col, ((i * 13 % 101) as f64 - 50.) / 101.);
+            }
+        }
     }
     let initial: Vec<f64> = (0..nq * stride)
         .map(|i| ((i * 17 % 97) as f64 - 48.0) / 97.0)

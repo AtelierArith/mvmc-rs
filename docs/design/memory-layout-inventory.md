@@ -26,7 +26,7 @@ Section 3 records the current layout for any buffer that also appears there.
 
 | Path | Object | Layout today | Consumers / notes |
 |---|---|---|---|
-| `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` (`slater_elm`, `slater_elm_real`) | row-major `[QP][ri+si*Nsite][rj+sj*Nsite]`, index `(qp * n_site2 + row) * n_site2 + col` | `slater_update.rs` (`plane[rsi * n_site2 + rsj]`), `pfaffian.rs` (`calculate_m_all`: reads a row, writes `inv_m`), `sampling/updates.rs` (`slt_vec` rows). Wraps a column-major tenferro host tensor, so the row-major meaning is a newtype convention on top of column-major storage. Byte-identical to C's `sltE[rsi*Nsite2+rsj]`; kept row-major (finding 4). |
+| `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` | column-major `[2L, 2L, NQP]` (#1316) | `slater_update.rs` stores each signed value directly. BackFlow, sampler and measurement readers use `row + 2L * (col + 2L * qp)`. |
 | `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor` and as C's `InvM` (`invM_i = invM + msi*Nsize`); the two names differ by a transpose, which skew symmetry turns into a sign. Naming only; the `updates.rs` module doc says so (it used to describe a separate "no-pad row-major flat layout"). |
 | `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `Triangle::Upper` (C's upper triangle of the column-major plane); `pfapack::faer_pfaffian` presents the transposed view to colmat, returns `Pf(A)` and writes `A^-T = -A^-1` | `crates/pfapack/src/faer_pfaffian.rs` (`Triangle::Upper => from_column_major_slice(..).transpose()`; replaced `InputLayout::RowMajor`). The input is the M plane built by `calculate_m_all` (C's `invM`), not the Slater table; the row-major view makes colmat’s strict lower triangle C's authoritative upper triangle (finding 4). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | column-major `[msi, msj, translation]` with `msi + n_size * (msj + n_size * translation)` (#1315), including FSZ | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
@@ -66,6 +66,7 @@ These are not flat buffers; their outer index is the row. #754 converts them las
 | `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
 | `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |
 | `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `pfaffian_batched.cu` | resident matrices and Pfaffian planes | column-major `A(r,c) = A[r + c*n]` |
+| `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `interval_kernels.cu`, `interval_delayed.cu` | Ordinary and GC Slater planes (#1316) | `SLT` uses the host column-major layout. Both spin sectors and QP planes retain their logical indices. The sparse derivative scatter keeps the C traversal order. |
 | `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs`, `sr.cu` | GC orbital indices and derivative scales (#1314) | Column-major `[2L, 2L, NQP]` for both i32 and f64 maps. The CUDA gather uses `a + 2L * (b + 2L * q)` for each ordered pair. |
 | `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs`, `sr/split.rs` | GC derivatives and local energies (#1301) | Column-major `[dim, 2 * samples]` and `[2 * samples, 1]`. Both real and imaginary stacks retain global sample order through the gather and tenferro products. |
 | `gpu/mvmc-gpu-cuda/src/stabilized.rs`, `stabilized_pfaffian.cuh` | Canonical and GC stabilized Slater batches (#1103) | Complex column-major `[2L, 2L, NQP]` followed by `NQP` complex weights. The host packs directly from the CPU tables. Both CUDA drivers read `row + 2L * (column + 2L * qp)` in compact and streamed runs. |
@@ -93,14 +94,10 @@ These are not flat buffers; their outer index is the row. #754 converts them las
    (`calculateOO_Store`, `ZGEMM('N', 'C', ...)`, and the per-sample `calculateOO`) and the
    Rust non-store path store `G`. Every consumer reads only the real part, so no result
    changed; #759 made the store path a plain copy in C's orientation.
-4. `SlaterElmFlat` is not converted (checked for the second step of #754). Its bytes are
-   C's `SlaterElm` (`sltE[rsi*Nsite2+rsj]`, `slater.c`), and C and Rust read it by contiguous
-   rows (`sltE_i = sltE + rsi*Nsite2` in `matrix.c`, `calculate_m_all`, the sampler's
-   `slt_vec`). Moving the bytes to column-major keeps every value but makes those row sweeps
-   strided; reading a column of the antisymmetric table and negating it instead changes
-   signed zeros against C. No consumer pays a copy or sign fix for the row-major order: the
-   tenferro measurement stage gathers single entries with `get` into its own column-major
-   operands. The resident GC path uploads the original Slater table.
+4. #1316 supersedes the layout decision in #762. Host and device consumers read
+   the logical Slater entry directly, preserving signed zeros. Real sampler
+   proposals reuse the same column offsets across QP planes. Fixture readers
+   convert serialized C rows on input. The GC upload uses the host layout.
    The colmat rebuild operates on the assembled column-major M plane.
    `Triangle::Upper` exposes C’s authoritative upper triangle to the lower-triangle
    reader in `pfaffian_inverse` through a transposed view. The adapter applies
@@ -110,3 +107,30 @@ These are not flat buffers; their outer index is the row. #754 converts them las
    column-major `InvM` bytes. Both read the existing plane directly. UHF matrices
    and orbital lookup tables are column-major. The Expert index tables above
    remain conversion targets.
+
+## Rank-one sampler timing (#1316)
+
+The synthetic eight-plane real update includes resetting the inverse for
+each call. The benchmark initializes the same logical entries on both
+revisions. On witch (Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1), the
+medians of nine runs per revision were as follows. These measurements
+cover the update in isolation.
+
+| Size | 2ab8dbfa ns/call | 8e8cca63 ns/call |
+| ---: | ---: | ---: |
+| 16 | 5294.736 | 4665.837 |
+| 32 | 16756.159 | 14672.986 |
+| 64 | 65725.955 | 57593.744 |
+| 128 | 264456.786 | 230238.891 |
+| 256 | 1113465.396 | 991365.949 |
+
+Build in each checkout and alternate the executables in ABBA order four
+times, then AB once, for each size.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MVMC_RS_INNER_THREADS=1
+cargo build --locked --profile test-fast -p mvmc-core --example rank_one_update_benchmark
+for n in 16 32 64 128 256; do
+    taskset -c 11 target/test-fast/examples/rank_one_update_benchmark "$n" "$((15000000/n/n+300))"
+done
+```

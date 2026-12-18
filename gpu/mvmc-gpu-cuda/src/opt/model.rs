@@ -603,10 +603,10 @@ impl Model {
                 let translated = (0..ns)
                     .map(|r| mvmc_core::qp::translated_site(&data, r, opt, mp, true))
                     .collect::<Vec<_>>();
-                for rsi in 0..2 * ns {
-                    let (ti, gi) = translated[rsi % ns];
-                    for rsj in 0..2 * ns {
-                        let (tj, gj) = translated[rsj % ns];
+                for rsj in 0..2 * ns {
+                    let (tj, gj) = translated[rsj % ns];
+                    for rsi in 0..2 * ns {
+                        let (ti, gi) = translated[rsi % ns];
                         if ti >= ns || tj >= ns {
                             return Err("invalid orbital/translation mapping".into());
                         }
@@ -633,8 +633,8 @@ impl Model {
         for q in 0..if fsz { 0 } else { nq } {
             let opt = q / (nsp * nmp);
             let mp = (q % (nsp * nmp)) / nsp;
-            for ri in 0..ns {
-                for rj in 0..ns {
+            for rj in 0..ns {
+                for ri in 0..ns {
                     let (i, si) = mvmc_core::qp::translated_site(&data, ri, opt, mp, true);
                     let (j, sj) = mvmc_core::qp::translated_site(&data, rj, opt, mp, true);
                     if i >= ns || j >= ns || oi[i][j] < 0 || oi[j][i] < 0 {
@@ -671,6 +671,7 @@ impl Model {
             0
         } {
             let (q, row, col) = (k / (width * width), (k / width) % width, k % width);
+            let k = row + width * (col + width * q);
             let (a, b) = (pa[k] as usize, pb[k] as usize);
             let xa = sa[k] as f64 - if a == b { sb[k] as f64 } else { 0. };
             if xa != 0. {
@@ -685,7 +686,7 @@ impl Model {
                 for ri in 0..ns {
                     for colspin in 0..2 {
                         for rj in 0..ns {
-                            let k = (q * ns + ri) * ns + rj;
+                            let k = ri + ns * (rj + ns * q);
                             let (a, b) = (pa[k] as usize, pb[k] as usize);
                             let (row, col) = ((ri + rs * ns) as i32, (rj + colspin * ns) as i32);
                             let x = unit(

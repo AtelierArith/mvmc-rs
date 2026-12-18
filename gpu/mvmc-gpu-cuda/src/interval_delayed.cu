@@ -4,7 +4,7 @@
 // Each walker owns its vector packet and uses the factorization output as a
 // second inverse buffer during sampling; the two lifetimes never overlap.
 #ifndef SLT
-#define SLT(tab, qp, row, col, n2) ((tab)[(((size_t)(qp) * (n2)) + (row)) * (n2) + (col)])
+#define SLT(tab, qp, row, col, n2) ((tab)[(row) + (n2) * ((col) + (size_t)(qp) * (n2))])
 #endif
 enum { INTERVAL_DELAY = 4 };
 
@@ -29,21 +29,21 @@ __device__ double interval_delayed_entry(const double* inv, const double* data,
 
 __device__ void interval_delayed_ratio(const double* inv, double* data,
     const int* sites, int count, const double* row, const int* rs,
-    int n, int a, int lane, double pf, double* candidate) {
+    int n, int n2, int a, int lane, double pf, double* candidate) {
   double ratio=0.;
-  for (int j=lane; j<n; j+=32) ratio=fma(inv[(size_t)a*n+j],row[rs[j]],ratio);
+  for (int j=lane; j<n; j+=32) ratio=fma(inv[(size_t)a*n+j],row[(size_t)rs[j]*n2],ratio);
   ratio=interval_warp_sum(ratio);
   const double* u=data;const double* v=u+INTERVAL_DELAY*n;
   double* dots=data+2*INTERVAL_DELAY*n;
   for (int k=0; k<count; ++k) {
     double udot=0.,vdot=0.;
     for (int j=lane; j<n; j+=32) {
-      double x=row[rs[j]];
+      double x=row[(size_t)rs[j]*n2];
       udot=fma(u[k*n+j],x,udot);vdot=fma(v[k*n+j],x,vdot);
     }
     udot=interval_warp_sum(udot);vdot=interval_warp_sum(vdot);
     if (!lane) {
-      udot+=row[rs[sites[k]]];dots[2*k]=udot;dots[2*k+1]=vdot;
+      udot+=row[(size_t)rs[sites[k]]*n2];dots[2*k]=udot;dots[2*k+1]=vdot;
       ratio=fma(u[k*n+a],vdot,fma(-v[k*n+a],udot,ratio));
       if (a==sites[k]) ratio+=vdot;
     }

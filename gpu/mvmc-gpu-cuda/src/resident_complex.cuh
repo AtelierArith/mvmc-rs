@@ -13,7 +13,7 @@
 #ifndef MVMC_RESIDENT_COMPLEX
 #define MVMC_RESIDENT_COMPLEX
 #ifndef SLT
-#define SLT(tab, qp, row, col, n2) ((tab)[(((size_t)(qp) * (n2)) + (row)) * (n2) + (col)])
+#define SLT(tab, qp, row, col, n2) ((tab)[(row) + (n2) * ((col) + (size_t)(qp) * (n2))])
 #endif
 
 struct rcx {

@@ -279,16 +279,16 @@ pub fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrix
             for a in 0..2 * n {
                 for b in a + 1..2 * n {
                     let z = pairing.value_fsz(a % n, b % n, a / n, b / n);
-                    plane[a * (2 * n) + b] = z;
-                    plane[b * (2 * n) + a] = -z;
+                    plane[a + 2 * n * b] = z;
+                    plane[b + 2 * n * a] = -z;
                 }
             }
             continue;
         }
         for i in 0..n {
             for j in 0..n {
-                plane[i * (2 * n) + n + j] = pairing.value(i, j, 0);
-                plane[(i + n) * (2 * n) + j] = pairing.value(i, j, 1);
+                plane[i + 2 * n * (n + j)] = pairing.value(i, j, 0);
+                plane[i + n + 2 * n * j] = pairing.value(i, j, 1);
             }
         }
     }

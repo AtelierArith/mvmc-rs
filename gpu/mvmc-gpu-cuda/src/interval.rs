@@ -156,7 +156,7 @@ pub struct IntervalHost<'a> {
     pub inv: &'a [f64],
     /// Pfaffians `[walkers][nqp]`.
     pub pf: &'a [f64],
-    /// Slater table `[nqp][n2][n2]`.
+    /// Column-major Slater table `[n2, n2, nqp]` (row, column, QP).
     pub slater: &'a [f64],
     /// QP weights `[nqp]`.
     pub weights: &'a [f64],
@@ -763,6 +763,54 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn assemble_reads_column_major_slater_without_skew_shortcuts() {
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        // Inspect assembly before factorization. Distinct, deliberately non-skew
+        // entries distinguish indexing mistakes from the physical minus sign.
+        let mut table = std::array::from_fn::<_, 32, _>(|i| i as f64);
+        table[5] = 0.;
+        table[21] = -0.;
+        let mut actual = [0f64; 8];
+        with_raw_exec(&mut backend, "interval.assemble.layout", |exec| {
+            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let walker = exec.alloc_bytes(4)?;
+            let ele = exec.alloc_bytes(8)?;
+            let planes = exec.alloc_f64(8)?;
+            let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+            // SAFETY: one walker, two electrons on spin-sites 1 and 2,
+            // two 4x4 Slater planes, and two 2x2 result planes.
+            unsafe {
+                let slater = exec.upload_f64(&table)?;
+                exec.upload(exec.ptr(&walker)?, &[0i32])?;
+                exec.upload(exec.ptr(&ele)?, &[1i32, 0])?;
+                exec.launch(
+                    module.function("interval_assemble")?,
+                    (2, 1, 1),
+                    32,
+                    0,
+                    &[
+                        p(&walker)?,
+                        p(&ele)?,
+                        p(&slater)?,
+                        p(&planes)?,
+                        Arg::I(2),
+                        Arg::I(1),
+                        Arg::I(2),
+                        Arg::I(2),
+                    ],
+                )?;
+                exec.download(&mut actual, exec.ptr(&planes)?)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Exact integer sentinels and unary negation only.
+        assert_eq!(actual, [-0., -9., -6., -10., 0., -25., -22., -26.]);
+        assert!(actual[0].is_sign_negative() && actual[4].is_sign_positive());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn failed_rebuild_preserves_all_resident_tables() {
         let devices = cuda_devices().unwrap();
         let mut backend = CudaEngine::open(devices[0].id()).unwrap();
@@ -778,8 +826,8 @@ mod tests {
         // Walker 0 selects a nonsingular plane; walker 1 selects a zero plane.
         // Resident sentinels deliberately distinguish the old and attempted new state.
         let mut slater = vec![0.0; 16];
-        slater[2] = 2.0;
-        slater[8] = -2.0;
+        slater[8] = 2.0;
+        slater[2] = -2.0;
         let inv = vec![11.0; 8];
         let host = IntervalHost {
             ele: &[0, 0, 1, 1],

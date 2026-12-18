@@ -72,8 +72,8 @@ fn hubbard_sample() -> Sample {
         for i in 0..n_2site {
             for j in 0..i {
                 let value = next();
-                plane[i * n_2site + j] = value;
-                plane[j * n_2site + i] = -value;
+                plane[i + n_2site * j] = value;
+                plane[j + n_2site * i] = -value;
             }
         }
     }

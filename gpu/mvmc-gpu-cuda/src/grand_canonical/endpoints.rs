@@ -94,7 +94,7 @@ fn projection_terms(data: &ExpertModeData, sites: usize) -> Result<Vec<[i32; 3]>
 }
 
 impl GeneralGcEndpoints {
-    /// Upload the prepared, row-major Slater table and real projection
+    /// Upload the prepared, column-major Slater table and real projection
     /// parameters once. The active sector may subsequently vary from vacuum
     /// to full filling. This stage accepts general pairing with translation projection.
     pub fn new(

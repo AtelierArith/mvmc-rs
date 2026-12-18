@@ -22,15 +22,15 @@ extern "C" __global__ void opt_slater_c(rcx* slater, const rcx* params, const in
     const double* ss, int ns, int nq) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= ns * ns * nq) return;
-  int q = k / (ns * ns), r = (k / ns) % ns, c = k % ns, n2 = 2 * ns;
+  int q = k / (ns * ns), r = k % ns, c = (k / ns) % ns, n2 = 2 * ns;
   const rcx a = rc_scale(params[pa[k]], (double)sa[k]);
   const rcx b = rc_scale(params[pb[k]], (double)sb[k]);
   const rcx d = rc_sub(a, b);
   rcx* s = slater + (size_t)q * n2 * n2;
-  s[r * n2 + c] = rc_neg(rc_scale(d, cs[q]));
-  s[r * n2 + c + ns] = rc_add(rc_scale(a, cc[q]), rc_scale(b, ss[q]));
-  s[(r + ns) * n2 + c] = rc_sub(rc_neg(rc_scale(a, ss[q])), rc_scale(b, cc[q]));
-  s[(r + ns) * n2 + c + ns] = rc_scale(d, cs[q]);
+  s[r + c * n2] = rc_neg(rc_scale(d, cs[q]));
+  s[r + (c + ns) * n2] = rc_add(rc_scale(a, cc[q]), rc_scale(b, ss[q]));
+  s[r + ns + c * n2] = rc_sub(rc_neg(rc_scale(a, ss[q])), rc_scale(b, cc[q]));
+  s[r + ns + (c + ns) * n2] = rc_scale(d, cs[q]);
 }
 
 // C UpdateSlaterElm_fsz with complex parameters (#714 (c)): every entry of the
@@ -235,15 +235,15 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
     int ra = da + (a >= split ? ns : 0), rk = dk + (k >= split ? ns : 0);
     rcx ratio;
     if (k < 0) {
-      ratio = opt_single_ratio(M + a * n, S + (size_t)ra * n2, e, n, split, ns, lane);
+      ratio = opt_single_ratio(M + a * n, S + ra, e, n, split, ns, lane);
     } else {
       rcx pa = rc(0, 0), pb = rc(0, 0), qa = rc(0, 0), qb = rc(0, 0), bma = rc(0, 0);
       for (int i = lane; i < n; i += 32) {
         int ri = opt_site(e, i, a, k, da, dk) + (i >= split ? ns : 0);
-        rcx av = S[ra * n2 + ri], bv = S[rk * n2 + ri], tmp = rc(0, 0);
+        rcx av = S[ra + ri * n2], bv = S[rk + ri * n2], tmp = rc(0, 0);
         for (int j = 0; j < n; ++j) {
           int rj = opt_site(e, j, a, k, da, dk) + (j >= split ? ns : 0);
-          tmp = rc_add(tmp, rc_mul(M[i * n + j], S[ra * n2 + rj]));
+          tmp = rc_add(tmp, rc_mul(M[i * n + j], S[ra + rj * n2]));
         }
         bma = rc_add(bma, rc_mul(bv, tmp));
         pa = rc_add(pa, rc_mul(M[i * n + a], av));
@@ -256,7 +256,7 @@ extern "C" __global__ void opt_energy_terms_c(rcx* values, const int* ops, const
       qa = rc_warp_sum(qa);
       qb = rc_warp_sum(qb);
       bma = rc_warp_sum(bma);
-      ratio = rc_add(rc_add(rc_mul(M[a * n + k], S[rk * n2 + ra]), rc_mul(M[a * n + k], bma)),
+      ratio = rc_add(rc_add(rc_mul(M[a * n + k], S[rk + ra * n2]), rc_mul(M[a * n + k], bma)),
                      rc_sub(rc_mul(pa, qb), rc_mul(pb, qa)));
     }
     newip = rc_add(newip, rc_mul(weights[q], rc_mul(ratio, pf[w * nq + q])));

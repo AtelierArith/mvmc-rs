@@ -113,18 +113,11 @@ fn interval_shared_tape_matches_julia_gpu() {
     let mut backend = CudaEngine::open(devices[0].id()).expect("cuda backend");
 
     let n = fx.npair;
-    let n2 = 2 * fx.nsite;
 
     // Initial state from the fixture, through the same host Pfaffian path the sampler uses.
-    // Julia dumps `slater` in column-major (row fastest): index = row + n2*col + n2^2*q.
+    // The Julia fixture and SlaterElmFlat both store [row, column, QP] compactly.
     let mut slater = SlaterElmFlat::<f64>::zeros(fx.nqp, fx.nsite);
-    for q in 0..fx.nqp {
-        for col in 0..n2 {
-            for row in 0..n2 {
-                slater.set(q, row, col, fx.slater[row + n2 * col + n2 * n2 * q]);
-            }
-        }
-    }
+    slater.as_mut_slice().copy_from_slice(&fx.slater);
     let ele_i64: Vec<i64> = fx.ele.iter().map(|&v| v as i64).collect();
     let mut inv = InvMColMajor::<f64>::zeros(fx.nqp, fx.ne);
     let mut pf = vec![0.0f64; fx.nqp];

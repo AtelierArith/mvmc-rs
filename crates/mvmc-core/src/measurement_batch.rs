@@ -351,8 +351,8 @@ mod tests {
                         .wrapping_mul(6364136223846793005)
                         .wrapping_add(1442695040888963407);
                     let v = ((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5;
-                    plane[i * n2 + j] = v;
-                    plane[j * n2 + i] = -v;
+                    plane[i + n2 * j] = v;
+                    plane[j + n2 * i] = -v;
                 }
             }
         }
