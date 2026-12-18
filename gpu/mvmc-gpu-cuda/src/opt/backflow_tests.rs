@@ -241,7 +241,7 @@ fn resident_backflow_normal_and_general_match_cpu() {
             assert_stage(name, "after tape", &mut cpu, &state, &mut backend);
         }
         let m = &state.model;
-        let (update, energy, derivatives, after) =
+        let (update, energy, derivatives, after, cutoff) =
             with_raw_exec(&mut backend, "backflow.sr", |exec| {
                 let module = crate::load_module(exec, SOURCE, KERNELS)?;
                 state.observe(exec, &module)?;
@@ -254,10 +254,34 @@ fn resident_backflow_normal_and_general_match_cpu() {
                     energy,
                     derivatives,
                     download::<f64>(exec, &state.buffers.parameters, 2 * m.np)?,
+                    download::<f64>(exec, &state.buffers.cutoff, 1)?[0],
                 ))
             })
             .unwrap();
         state.resident.check_status(&mut backend).unwrap();
+        if m.real_backflow() {
+            // Independently center the real columns. Imaginary padding must
+            // contribute nothing, even before the optimization flags apply.
+            let mut largest = 0f64;
+            let mut scale = 0f64;
+            for p in 0..m.np {
+                let rows = derivatives[..2 * walkers * m.np].chunks_exact(2 * m.np);
+                let values = rows.map(|row| row[2 * p]);
+                let mean = values.clone().sum::<f64>() / walkers as f64;
+                for x in values.clone() {
+                    scale = scale.max(x * x);
+                }
+                let variance = values.map(|x| (x - mean).powi(2)).sum::<f64>() / walkers as f64;
+                largest = largest.max(variance);
+            }
+            let ratio = m.data.modpara.dsr_opt_red_cut;
+            // Cover both 12-row reductions and covariance subtraction.
+            let bound = 8. * walkers as f64 * f64::EPSILON * scale * ratio;
+            assert!(
+                (cutoff - largest * ratio).abs() <= bound,
+                "{name}: {cutoff}"
+            );
+        }
         let residual = complex_sr_backward_error(m, &derivatives, &energy, &update);
         assert!(residual < 1e-11, "{name}: SR backward error {residual:e}");
         assert_eq!(complex(&after)[m.nproj].im, 0.);

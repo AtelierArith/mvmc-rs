@@ -660,7 +660,7 @@ pub(crate) fn assert_stage(
             let o = Complex64::new(re[2 * p], im[2 * p]);
             assert_eq!(
                 [re[2 * p + 1], im[2 * p + 1]],
-                if m.data.backflow.is_some() && p == m.nproj {
+                if m.real_backflow() || (m.data.backflow.is_some() && p == m.nproj) {
                     [0.0, 0.0]
                 } else {
                     [-o.im, o.re]
@@ -671,11 +671,16 @@ pub(crate) fn assert_stage(
                 (2 * p, o),
                 (2 * p + 1, Complex64::new(re[2 * p + 1], im[2 * p + 1])),
             ] {
-                let d = (gpu - e.derivatives[slot]).norm();
+                let expected = if m.real_backflow() && slot % 2 == 1 {
+                    Complex64::default()
+                } else {
+                    e.derivatives[slot]
+                };
+                let d = (gpu - expected).norm();
                 assert!(
                     d <= 1e-13 + budget * largest,
                     "{name} {stage} walker {w} Slater slot {slot}: {gpu} vs {}",
-                    e.derivatives[slot]
+                    expected
                 );
                 derivative_error = derivative_error.max(d / (budget * largest / 16.0));
             }
