@@ -49,30 +49,73 @@ pub(super) fn replay_interval(
     assert!(margin > 1e-8, "Lanczos acceptance margin {margin}");
 }
 
-pub(super) fn accumulate(cpu: &Cpu, labels: &[i32], window: usize, out: &mut [f64]) {
-    // 35 rows give four support blocks. Neither local range reaches 32,
-    // so a shard-local support calculation would miss all four.
+pub(super) fn accumulate(
+    cpu: &Cpu,
+    labels: &[i32],
+    window: usize,
+    weights: Option<&[f64; WALKERS]>,
+    out: &mut [f64],
+) {
+    sum(labels, window, weights, out, false, |row, order| {
+        power(cpu, &row, order).into()
+    });
+}
+
+pub(super) fn accumulate_complex(
+    cpu: &crate::opt::complex_tests::Cpu,
+    labels: &[i32],
+    window: usize,
+    weights: Option<&[f64; WALKERS]>,
+    out: &mut [f64],
+) {
+    use crate::opt::physcal::lanczos_tests::complex_dh;
+    sum(labels, window, weights, out, true, |[a, b, c, d], order| {
+        complex_dh::power(&cpu.data, &cpu.state, [a, b, c + 4, d + 4], order)
+    });
+}
+
+fn sum(
+    labels: &[i32],
+    window: usize,
+    weights: Option<&[f64; WALKERS]>,
+    out: &mut [f64],
+    complex: bool,
+    power: impl Fn([i32; 4], usize) -> Complex64,
+) {
+    // 35 valid rows give four support blocks. Neither shard reaches 32.
     let mut moments = [Complex64::ZERO; 16];
-    for (w, sites) in labels.as_chunks::<4>().0.iter().enumerate() {
-        let amplitude = power(cpu, sites, 0);
-        let h = power(cpu, sites, 1) / amplitude;
-        let h2 = power(cpu, sites, 2) / amplitude;
-        mvmc_core::lanczos::accumulate_lanczos_qqqq(&mut moments, 1., h.into(), h2.into(), false)
-            .unwrap();
+    for (w, &row) in labels.as_chunks::<4>().0.iter().enumerate() {
+        let norm = power(row, 0);
+        let (h1, h2) = (power(row, 1) / norm, power(row, 2) / norm);
         let block = (window * WALKERS + w) * 4 / (STEPS * WALKERS);
-        out[16 + 2 * block] += h2;
-        out[17 + 2 * block] += h * h;
+        let weight = weights.map_or(1., |values| values[w]);
+        assert!(weight.is_finite() && weight > 0.);
+        mvmc_core::lanczos::accumulate_lanczos_qqqq(&mut moments, weight, h1, h2, complex).unwrap();
+        out[16 + 2 * block] += weight * h2.re;
+        out[17 + 2 * block] += weight * h1.norm_sqr();
+        if weights.is_some() {
+            let stats = &mut out[lanczos::OUTPUT..];
+            stats[8] += 1.;
+            stats[9] += weight;
+            stats[10] += weight * weight;
+            stats[11 + block] += weight;
+        }
+        if complex {
+            // The diagnostic uses M02, whereas QQQQ[10] uses its conjugate.
+            let offset = out.len() - lanczos::COMPLEX_OUTPUT;
+            out[offset] += weight * h2.im;
+            out[offset + 1 + block] += weight * h2.im;
+        }
     }
     for (sum, value) in out.iter_mut().zip(moments) {
         *sum += value.re;
     }
 }
 
-pub(super) fn check(actual: &[f64], expected: &[f64]) {
-    if expected.len() > lanczos::OUTPUT {
-        assert!(expected[lanczos::OUTPUT..lanczos::OUTPUT + 5]
-            .iter()
-            .all(|v| v.abs() > 1e-8));
+pub(super) fn check(actual: &[f64], expected: &[f64], complex: bool) {
+    if complex {
+        let offset = expected.len() - lanczos::COMPLEX_OUTPUT;
+        assert!(expected[offset..offset + 5].iter().all(|v| v.abs() > 1e-8));
     }
     assert!(expected[17..24].iter().step_by(2).all(|&m11| m11 > 0.));
     // Match the independent Laplace endpoint bound in check_endpoint_powers.
@@ -103,29 +146,21 @@ pub(super) fn check_both_tapes(path: PathBuf) {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-pub(super) fn accumulate_complex(
-    cpu: &crate::opt::complex_tests::Cpu,
-    labels: &[i32],
-    window: usize,
-    out: &mut [f64],
-) {
-    use crate::opt::physcal::lanczos_tests::complex_dh;
-    let mut moments = [Complex64::ZERO; 16];
-    for (w, &[a, b, c, d]) in labels.as_chunks::<4>().0.iter().enumerate() {
-        let row = [a, b, c + 4, d + 4];
-        let h = |order| complex_dh::power(&cpu.data, &cpu.state, row, order);
-        let norm = h(0);
-        let (h1, h2) = (h(1) / norm, h(2) / norm);
-        mvmc_core::lanczos::accumulate_lanczos_qqqq(&mut moments, 1., h1, h2, true).unwrap();
-        let block = (window * WALKERS + w) * 4 / (STEPS * WALKERS);
-        out[16 + 2 * block] += h2.re;
-        out[17 + 2 * block] += h1.norm_sqr();
-        // The diagnostic uses M02, whereas QQQQ[10] uses its conjugate.
-        out[lanczos::OUTPUT] += h2.im;
-        out[lanczos::OUTPUT + 1 + block] += h2.im;
-    }
-    for (sum, value) in out.iter_mut().zip(moments) {
-        *sum += value.re;
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_lanczos_reweighted_signed_powers_corrected_and_rng() {
+    for mode in [1, 2] {
+        for path in [
+            lanczos_input("split-pl-real-weighted"),
+            complex_lanczos_input("split-pl-complex-weighted"),
+        ] {
+            let file = path.with_file_name("modpara.def");
+            let text = fs::read_to_string(&file)
+                .unwrap()
+                .replace("NLanczosMode 1", &format!("NLanczosMode {mode}"));
+            fs::write(file, format!("{text}\nreweight 1\n")).unwrap();
+            check_both_tapes(path);
+        }
     }
 }
 

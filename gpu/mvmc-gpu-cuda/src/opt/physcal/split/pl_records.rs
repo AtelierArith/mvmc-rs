@@ -33,12 +33,11 @@ fn two_gpu_lanczos_split_scope() {
     assert!(!model.repair.enabled && !model.repair.logging);
     assert_eq!(model.data.modpara.nsplit_size, 2);
     assert_eq!(validate(&model, &config).unwrap(), 5);
-    for (mode, step, weight) in [(3, 1, 0), (1, 2, 0), (1, 1, 1)] {
+    for (mode, step) in [(3, 1), (1, 2)] {
         let mut changed = model.clone();
         let p = &mut changed.data.modpara;
         p.lanczos_mode = mode;
         p.lanczos_step = step;
-        p.reweight = weight;
         let err = validate(&changed, &config).unwrap_err();
         assert!(err.contains("Lanczos"), "{err}");
     }
@@ -211,4 +210,35 @@ fn check_stops(path: PathBuf) {
         assert!(values(&dir, suffix, 1, 0).is_empty());
     }
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+pub(super) fn reweighted(path: PathBuf) -> PathBuf {
+    let file = path.with_file_name("modpara.def");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(file, format!("{text}\nreweight 1\n")).unwrap();
+    let input = mvmc_core::ExpertInput::parse_namelist(&path).unwrap();
+    assert_eq!(input.data().modpara.reweight, 1);
+    path
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for reweighted Lanczos"]
+fn two_gpu_lanczos_reweighted_indexed_records() {
+    check_records(
+        reweighted(windows::lanczos_input("split-pl-weighted")),
+        false,
+    );
+    check_records(
+        reweighted(windows::complex_lanczos_input("split-pl-complex-weighted")),
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for reweighted Lanczos failure output"]
+fn two_gpu_lanczos_reweighted_indexed_stops() {
+    check_stops(reweighted(windows::lanczos_input("split-pl-weighted-stop")));
+    check_stops(reweighted(windows::complex_lanczos_input(
+        "split-pl-complex-weighted-stop",
+    )));
 }

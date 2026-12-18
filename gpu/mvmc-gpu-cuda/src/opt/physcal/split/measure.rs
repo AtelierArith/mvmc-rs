@@ -3,6 +3,7 @@
 use super::super::*;
 use mvmc_core::parallel::partition_range;
 use mvmc_core::state::VmcOptimizationState;
+use tenferro_ext::raw_exec::DeviceExchange;
 
 pub(super) struct Shard {
     state: State,
@@ -45,6 +46,13 @@ impl Shard {
         if let Some(ls) = &mut measurement.lanczos {
             ls.window_walkers = walkers;
             ls.first_walker = range.start;
+            if let Some(weighted) = &mut ls.weighted {
+                let counts = with_raw_exec(engine, "split.support.counts", |exec| {
+                    exec.alloc_bytes(2 * state.steps * size_of::<i32>())
+                })
+                .map_err(|error| error.to_string())?;
+                weighted.split_counts = Some(counts);
+            }
         }
         let report =
             VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, state.model.complex, state.model.fsz);
@@ -86,6 +94,11 @@ impl Shard {
             if window == 0 {
                 exec.copy_device(status, sampler, size_of::<i32>())?;
                 exec.zero_bytes(exec.ptr(means)?, means.byte_len())?;
+                // A sticky device error can skip later rows. Never exchange
+                // stale or uninitialized counts while propagating that error.
+                if let Some((_, counts)) = self.support_packet() {
+                    exec.zero_bytes(exec.ptr(counts)?, counts.byte_len())?;
+                }
             } else {
                 // A successful later hop must preserve an earlier measurement
                 // failure until the terminal bin download checks the shard.
@@ -106,6 +119,53 @@ impl Shard {
             self.state.rebuild_all(exec, &module)?;
         }
         self.measurement.observe(exec, &self.state, window)
+    }
+
+    fn support_packet(&self) -> Option<(&lanczos::WeightedRows, &DeviceBuffer)> {
+        let weighted = self.measurement.lanczos.as_ref()?.weighted.as_ref()?;
+        Some((weighted, weighted.split_counts.as_ref()?))
+    }
+
+    /// Exchange one valid count per window after filtering. Keep the raw
+    /// powers and weights on their original devices for the block reduction.
+    pub(super) fn pool_support(
+        &self,
+        exec: &RawExec<'_, '_>,
+        endpoint: DeviceExchange,
+    ) -> tenferro_tensor::Result<()> {
+        let Some((weighted, counts)) = self.support_packet() else {
+            return Ok(());
+        };
+        let rank = usize::from(self.first != 0);
+        let bytes = self.state.steps * size_of::<i32>();
+        let range = |r: usize| r * bytes..(r + 1) * bytes;
+        let mut link = endpoint.bind(exec, range(rank), range(1 - rank))?;
+        link.exchange(counts)?;
+        let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        // SAFETY: both count ranges are populated on this stream. The local
+        // row buffer covers all windows, and the full sample count fits i32.
+        unsafe {
+            exec.launch(
+                module.function("ls_split_support")?,
+                (1, 1, 1),
+                1,
+                0,
+                &[
+                    Arg::P(tenferro_ext::raw_exec::at8(
+                        exec.ptr(&self.measurement.means)?,
+                        self.measurement.lanczos_offset,
+                    )),
+                    Arg::P(exec.ptr(&weighted.rows)?),
+                    i(self.state.resident.sampler.geom.walkers),
+                    i(self.state.steps),
+                    Arg::I(self.state.model.complex.into()),
+                    Arg::P(exec.ptr(counts)?),
+                    i(rank),
+                    Arg::P(exec.ptr(&self.state.resident.error)?),
+                ],
+            )?;
+        }
+        link.finish()
     }
 
     /// Terminal bin boundary. Only a status word and packed means leave the device.

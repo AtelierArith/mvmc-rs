@@ -2,8 +2,13 @@
 use super::*;
 use crate::opt::physcal::lanczos_tests::{complex_dh, power};
 
-pub(super) fn accumulate(cpu: &Cpu, labels: &[i32], out: &mut [f64]) {
-    sum(&cpu.data, labels, out, 1, |row, order| {
+pub(super) fn accumulate(
+    cpu: &Cpu,
+    labels: &[i32],
+    weights: Option<&[f64; WALKERS]>,
+    out: &mut [f64],
+) {
+    sum(&cpu.data, labels, weights, out, 1, |row, order| {
         power(cpu, &row, order).into()
     });
 }
@@ -11,9 +16,10 @@ pub(super) fn accumulate(cpu: &Cpu, labels: &[i32], out: &mut [f64]) {
 pub(super) fn accumulate_complex(
     cpu: &crate::opt::complex_tests::Cpu,
     labels: &[i32],
+    weights: Option<&[f64; WALKERS]>,
     out: &mut [f64],
 ) {
-    sum(&cpu.data, labels, out, 2, |[a, b, c, d], order| {
+    sum(&cpu.data, labels, weights, out, 2, |[a, b, c, d], order| {
         complex_dh::power(&cpu.data, &cpu.state, [a, b, c + 4, d + 4], order)
     });
 }
@@ -21,6 +27,7 @@ pub(super) fn accumulate_complex(
 fn sum(
     data: &mvmc_core::ExpertModeData,
     labels: &[i32],
+    weights: Option<&[f64; WALKERS]>,
     out: &mut [f64],
     lanes: usize,
     psi: impl Fn([i32; 4], usize) -> Complex64,
@@ -28,7 +35,8 @@ fn sum(
     if out.is_empty() {
         return;
     }
-    for &row in labels.as_chunks::<4>().0 {
+    for (w, &row) in labels.as_chunks::<4>().0.iter().enumerate() {
+        let weight = weights.map_or(1., |v| v[w]);
         let norm = psi(row, 0);
         // Apply the rightmost hop first. Preserve slot labels and divide
         // both endpoints by the original amplitude, even at a moved node.
@@ -70,9 +78,9 @@ fn sum(
             for left in 0..2 {
                 for (right, &factor) in q.iter().enumerate() {
                     let mut add = |z: Complex64| {
-                        *dst.next().unwrap() += z.re;
+                        *dst.next().unwrap() += weight * z.re;
                         if lanes == 2 {
-                            *dst.next().unwrap() += z.im;
+                            *dst.next().unwrap() += weight * z.im;
                         }
                     };
                     match family {

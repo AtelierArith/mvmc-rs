@@ -157,7 +157,8 @@ pub(super) struct WeightedRows {
     pub(super) weights: DeviceBuffer,
     pub(super) total: DeviceBuffer,
     saved: Option<DeviceBuffer>,
-    rows: DeviceBuffer,
+    pub(super) rows: DeviceBuffer,
+    pub(super) split_counts: Option<DeviceBuffer>,
 }
 
 impl WeightedRows {
@@ -298,6 +299,7 @@ impl Device {
                         .then(|| exec.alloc_f64(w))
                         .transpose()?,
                     rows: exec.alloc_f64((2 + lanes) * w * state.steps)?,
+                    split_counts: None,
                 })
             } else {
                 None
@@ -593,6 +595,8 @@ impl Device {
                         Arg::I(self.real_bf_fsz.into()),
                         measurement.drift_ptr(exec)?,
                         Arg::I((state.resident.guide_scale > 0.).into()),
+                        g.split_counts.as_ref().map_or(Ok(Arg::P(0)), p)?,
+                        Arg::I((self.first_walker > 0).into()),
                     ],
                 )?;
                 p(&g.weights)?

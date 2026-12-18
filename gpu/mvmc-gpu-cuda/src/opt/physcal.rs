@@ -88,6 +88,7 @@ pub(crate) const PHYS_KERNELS: &[&str] = &[
     "ls_green_sum",
     "ls_guide_weights",
     "ls_weighted_rows",
+    "ls_split_support",
     "physcal_twist_guided",
     "ls_products",
     "ls_triples",

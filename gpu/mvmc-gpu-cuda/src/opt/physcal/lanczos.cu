@@ -71,11 +71,57 @@ extern "C" __global__ void ls_guide_weights(double* stats, double* weights,
   }
 }
 
+// Number only valid rows. In split bins the two shards alternate in
+// window-major order, so each device needs just the peer's window counts.
+__device__ void ls_support_blocks(double* out, const double* rows, int walkers,
+    int steps, int complex_mode, const int* counts, int rank) {
+  int stride=3+complex_mode, local=0, other=0;
+  const int* peer=counts?counts+(1-rank)*steps:nullptr;
+  if (counts) {
+    for (int t=0;t<steps;++t) {
+      local+=counts[rank*steps+t];
+      other+=peer[t];
+    }
+  } else {
+    for (int k=0;k<walkers*steps;++k) local+=rows[stride*(size_t)k]>0.;
+  }
+  int count=local+other, blocks=min(count/8,16);
+  out[56]=local;
+  for (int k=57;k<75;++k) out[k]=0.;
+  for (int k=16;k<48;++k) out[k]=0.;
+  if (blocks<4) return;
+  int ordinal=0;
+  for (int t=0;t<steps;++t) {
+    if (peer && rank) ordinal+=peer[t];
+    for (int w=0;w<walkers;++w) {
+      const double* row=rows+stride*((size_t)t*walkers+w);
+      double weight=row[0];
+      if (weight==0.) continue;
+      int b=(int)((long long)ordinal*blocks/count);
+      ++ordinal;
+      out[57]+=weight;
+      out[58]+=weight*weight;
+      out[59+b]+=weight;
+      out[16+2*b]+=row[1];
+      out[17+2*b]+=row[2];
+      if (complex_mode) out[76+b]+=row[3];
+    }
+    if (peer && !rank) ordinal+=peer[t];
+  }
+}
+
+extern "C" __global__ void ls_split_support(double* out, const double* rows,
+    int walkers, int steps, int complex_mode, const int* counts, int rank,
+    const int* error) {
+  if (!*error) ls_support_blocks(out,rows,walkers,steps,complex_mode,counts,rank);
+}
+
 // Guided H2 failures remove only the QQQQ and support rows (vmccal.c).
 // FSZ and BackFlow failures remove the entire sample before any observable is summed.
 extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double* total,
     double* rows, double* powers, int walkers, int window, int steps, int* error,
-    int check_rows, int inject, int complex_mode, int real_bf_fsz, double* drift, int guided) {
+    int check_rows, int inject, int complex_mode, int real_bf_fsz, double* drift, int guided,
+    int* counts, int rank) {
   if (*error) return;
   double* stats=out+48;
   // Complex storage adds Im M02 for the bin and for each of its 16 blocks.
@@ -83,6 +129,7 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
   double* imag=out+75;
   if (complex_mode && !window) for (int i=0;i<17;++i) imag[i]=0.;
   if (!guided && !window) for (int i=0;i<8;++i) stats[i]=0.;
+  int valid=0;
   *total=0.;
   for (int w=0;w<walkers;++w) {
     double* row=rows+stride*((size_t)window*walkers+w);
@@ -126,6 +173,7 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
       ++stats[3]; continue;
     }
     row[0]=weight;
+    ++valid;
     row[1]=weight*h2;
     row[2]=weight*h1*h1;
     if (complex_mode) {
@@ -134,30 +182,9 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
       imag[0]+=row[3];
     }
   }
-  if (window+1!=steps) return;
-  // C partitions by the ordinal among valid samples. Their count becomes
-  // known only at the end of the bin. No support rows leave the device.
-  int n=walkers*steps, count=0;
-  for (int k=0;k<n;++k) count+=rows[stride*(size_t)k]>0.;
-  int blocks=min(count/8,16);
-  out[56]=count;
-  for (int k=57;k<75;++k) out[k]=0.;
-  for (int k=16;k<48;++k) out[k]=0.;
-  if (blocks<4) return;
-  int ordinal=0;
-  for (int k=0;k<n;++k) {
-    const double* row=rows+stride*(size_t)k;
-    double weight=row[0];
-    if (weight==0.) continue;
-    int b=(int)((long long)ordinal*blocks/count);
-    ++ordinal;
-    out[57]+=weight;
-    out[58]+=weight*weight;
-    out[59+b]+=weight;
-    out[16+2*b]+=row[1];
-    out[17+2*b]+=row[2];
-    if (complex_mode) imag[1+b]+=row[3];
-  }
+  if (counts) counts[rank*steps+window]=valid;
+  else if (window+1==steps)
+    ls_support_blocks(out,rows,walkers,steps,complex_mode,nullptr,0);
 }
 
 // Normal triples store sites and a common spin. FSZ triples already
