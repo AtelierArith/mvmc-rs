@@ -23,6 +23,8 @@ mod fsz_complex;
 mod local;
 mod measure;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod pl_records;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod projected;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod tape_tests;
@@ -58,7 +60,11 @@ pub(super) fn run(
             let mut engine = CudaEngine::open(peer_device).map_err(|e| e.to_string())?;
             let mut worker = Worker::new(&mut engine, peer_model, &peer_config, 1, walkers)?;
             for bin in 0..bins {
-                let endpoint = receive_link.recv().map_err(|_| "root stopped before bin")?;
+                // The root can stop after a global support or alpha failure.
+                // Channel closure cancels later bins without a second error.
+                let Ok(endpoint) = receive_link.recv() else {
+                    return Ok(());
+                };
                 let values = worker.bin(&mut engine, endpoint, bin)?;
                 send_result
                     .send(values)

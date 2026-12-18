@@ -1,4 +1,4 @@
-//! Three windows per bin, two consecutive bins, odd walker and plane counts.
+//! Multiple windows per bin, two consecutive bins, odd walker and plane counts.
 use super::*;
 use crate::interval::IntervalResults;
 use crate::opt::{
@@ -13,6 +13,8 @@ use crate::opt::{
 use std::fs;
 
 pub(super) mod complex;
+mod pl;
+pub(super) use pl::lanczos_input;
 mod weighted;
 
 const WALKERS: usize = 5;
@@ -78,9 +80,14 @@ fn single(
     let mut reference =
         (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0)
             .then(|| Cpu::new(&state.model, &state.model.parameters));
+    let mut powers = measure
+        .lanczos
+        .is_some()
+        .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
+        let mut moments = [0.; lanczos::OUTPUT];
         let mut expected = vec![0.; measure.operators.rows() * state.model.lanes() + 1];
         let mut polarization = [0.; 4];
         let mut total = 0.;
@@ -101,13 +108,13 @@ fn single(
             unsafe { exec.zero_bytes(exec.ptr(&measure.means)?, measure.means.byte_len()) }
         })
         .unwrap();
-        for window in 0..WINDOWS {
+        for window in 0..config.nsteps {
             let warmup = if bin == 0 && window == 0 { WARMUP } else { 0 };
             for hops in [warmup, INTERVAL].into_iter().filter(|&n| n != 0) {
                 let live = &mut state.resident;
                 live.sampler.total_hops = hops;
-                let start =
-                    (rbm || local || complex.is_some()).then(|| live.snapshot(engine).unwrap().ele);
+                let start = (rbm || local || complex.is_some() || powers.is_some())
+                    .then(|| live.snapshot(engine).unwrap().ele);
                 if let Some(words) = supplied {
                     let (head, tail) = words.split_at(width * WALKERS * hops);
                     live.advance_with_tape(engine, head).unwrap();
@@ -117,6 +124,8 @@ fn single(
                 }
                 if let (Some(start), Some(cpu)) = (&start, &mut complex) {
                     cpu.replay(engine, &mut state, start, hops);
+                } else if let (Some(start), Some(cpu)) = (&start, &mut powers) {
+                    pl::replay_interval(engine, &mut state, start, hops, cpu);
                 } else if let (Some(start), Some(cpu)) = (start, &mut reference) {
                     // Both the generated and supplied packets fit in a single fill.
                     let words = with_raw_exec(engine, "split.window.tape", |exec| {
@@ -154,6 +163,10 @@ fn single(
                     );
                 }
             }
+            if let Some(cpu) = &powers {
+                let labels = state.resident.snapshot(engine).unwrap().ele;
+                pl::accumulate(cpu, &labels, window, &mut moments);
+            }
             if reference.is_some() || complex.is_some() || measure.twist.is_some() {
                 let current = state.resident.snapshot(engine).unwrap();
                 assert_sector(&state.model, &current.ele);
@@ -183,6 +196,9 @@ fn single(
             measure.download_measurement(exec, &state, &mut values)
         })
         .unwrap();
+        if powers.is_some() {
+            pl::check(&values[measure.lanczos_offset..], &moments);
+        }
         let weight = values[expected.len()];
         if complex.is_some() {
             // Compare both lanes and mean |E|² before bin normalization.
@@ -200,7 +216,7 @@ fn single(
             // Detached GPU vs CPU refactor of the signed overlap in exp(2 Δlog).
             close("CPU bin weight", &[weight], &[total], 1e-12, 1e-12);
         } else {
-            assert!((weight - WINDOWS as f64).abs() <= f64::EPSILON);
+            assert!((weight - config.nsteps as f64).abs() <= f64::EPSILON);
         }
         if measure.twist.is_some() {
             // As in resident_twist_repeats_without_sampling_transfers, allow
@@ -265,9 +281,19 @@ fn compare(path: &Path, spin: bool, supplied: bool, opttrans: bool) {
 }
 
 fn compare_bins(path: &Path, spin: bool, supplied: bool, opttrans: bool) -> (Vec<Bin>, Vec<u32>) {
+    compare_windows(path, spin, supplied, opttrans, WINDOWS)
+}
+
+fn compare_windows(
+    path: &Path,
+    spin: bool,
+    supplied: bool,
+    opttrans: bool,
+    windows: usize,
+) -> (Vec<Bin>, Vec<u32>) {
     let config = OptConfig {
         walkers: Some(WALKERS),
-        nsteps: WINDOWS,
+        nsteps: windows,
         warmup: Some(WARMUP),
         interval: Some(INTERVAL),
         seed: Some(79),
@@ -281,7 +307,14 @@ fn compare_bins(path: &Path, spin: bool, supplied: bool, opttrans: bool) -> (Vec
         fields.splice(9..9, ["0.125", "0", "0", "-0.0625", "0", "0"]);
         fs::write(&restart, fields.join(" ") + "\n").unwrap();
     }
-    let model = Model::prepare_physcal(path, &config, Some(&restart)).unwrap();
+    let model = Model::prepare_for_execution(
+        mvmc_core::ExpertInput::parse_namelist(path).unwrap(),
+        &config,
+        true,
+        Some(&restart),
+        true,
+    )
+    .unwrap();
     assert_eq!(model.nq, if opttrans { 9 } else { 3 });
     if opttrans {
         check_opttrans(&model);
@@ -297,11 +330,11 @@ fn compare_bins(path: &Path, spin: bool, supplied: bool, opttrans: bool) -> (Vec
     let lanes = model.lanes();
     let nq = model.nq;
     let width = packet_width(&model);
-    let nwords = width * WALKERS * (WARMUP + 2 * WINDOWS * INTERVAL);
+    let nwords = width * WALKERS * (WARMUP + 2 * windows * INTERVAL);
     // The existing deterministic generator emits five words per packet.
     let mut words = tape(1, nwords.div_ceil(5));
     words.truncate(nwords);
-    let (a, b) = words.split_at(width * WALKERS * (WARMUP + WINDOWS * INTERVAL));
+    let (a, b) = words.split_at(width * WALKERS * (WARMUP + windows * INTERVAL));
     let tapes = [supplied.then_some(a), supplied.then_some(b)];
 
     let [root, peer] = partition::devices(&config).unwrap();

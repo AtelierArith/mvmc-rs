@@ -112,7 +112,7 @@ fn overlap(cpu: &Cpu, cfg: &[i32]) -> f64 {
         .sum::<f64>()
 }
 
-fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
+pub(super) fn power(cpu: &Cpu, cfg: &[i32], order: usize) -> f64 {
     if order == 0 {
         return amplitude(cpu, cfg);
     }

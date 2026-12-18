@@ -40,8 +40,12 @@ impl Shard {
             state.slater(exec, &module)
         })
         .map_err(|error| error.to_string())?;
-        let measurement =
+        let mut measurement =
             Measurement::prepare_output(engine, operators, &state, Output::IndexedBin)?;
+        if let Some(ls) = &mut measurement.lanczos {
+            ls.window_walkers = walkers;
+            ls.first_walker = range.start;
+        }
         let report =
             VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, state.model.complex, state.model.fsz);
         Ok(Self {
@@ -69,7 +73,8 @@ impl Shard {
         // Snapshot before the scheduled spin-projection or SpinJastrow refresh.
         // Propagate a failed live refresh even on the final window of the bin.
         self.state.copy_sampled_logs(exec, live, self.first)?;
-        let refresh = Measurement::refresh_real(&live.model);
+        // Match the single-device refresh before the next sampling interval.
+        let refresh = Measurement::refresh_real(&live.model) || self.measurement.lanczos.is_some();
         if refresh {
             live.rebuild_all(exec, &module)?;
         }
@@ -119,19 +124,22 @@ impl Shard {
         {
             return Err("invalid split PhysCal result on rank zero".into());
         }
-        if self.state.buffers.reweight.is_some() {
-            // physcal_reduce accumulates raw weighted numerators and Wc.
-            // Either range can be empty. decode_bin checks the global divisor.
-            for (left, right) in local.iter_mut().zip(other) {
-                *left += right;
-                if !left.is_finite() {
-                    return Err("nonfinite combined split PhysCal measurement".into());
-                }
-            }
-            Ok(())
+        // Ordinary unweighted entries are means. Lanczos QQQQ and support
+        // blocks are sums, as are all reweighted numerators and Wc. Pool
+        // those before write_bin performs the single global support check.
+        let means = if self.state.buffers.reweight.is_some() {
+            0
         } else {
-            combine_means(local, other, self.walkers)
+            self.measurement.lanczos_offset
+        };
+        combine_means(&mut local[..means], &other[..means], self.walkers)?;
+        for (left, right) in local[means..].iter_mut().zip(&other[means..]) {
+            *left += right;
+            if !left.is_finite() {
+                return Err("nonfinite combined split PhysCal measurement".into());
+            }
         }
+        Ok(())
     }
 
     pub(super) fn write(
