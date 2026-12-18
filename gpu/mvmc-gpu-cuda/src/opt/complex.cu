@@ -97,7 +97,7 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     const rcx* weights, const rcx* overlaps, int np, int nproj, int ns, int ne, int nq,
     int batch, int* error, const int* valid, const int* bf_data, const rcx* bf_params,
     const int* cfg, const int* occ, int fsz, const double* sample_weights,
-    const rcx* opt_trans_fix, int nopt, int samples, int nrbm, int real_cg) {
+    const rcx* opt_trans_fix, int nopt, int samples, int nrbm, int real_input) {
   int lane = threadIdx.x % 32;
   unsigned int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (index >= np * batch || *error) return;
@@ -159,8 +159,8 @@ extern "C" __global__ void opt_derivatives_c(double* D, const int* counts, const
     re[0] = o.re;
     // BackFlow stores complex pairs even for C's real solver. Padding
     // must not introduce fictitious variances in the global diagonal cut.
-    const bool fixed_imag = real_cg || (bf_data && p == bf_data[0]);
-    im[0] = real_cg ? 0.0 : o.im;
+    const bool fixed_imag = real_input || (bf_data && p == bf_data[0]);
+    im[0] = real_input ? 0.0 : o.im;
     re[1] = fixed_imag ? 0.0 : -o.im;
     im[1] = fixed_imag ? 0.0 : o.re;
     if (!rc_finite(o)) atomicCAS(error, 0, RESIDENT_DERIVATIVES);

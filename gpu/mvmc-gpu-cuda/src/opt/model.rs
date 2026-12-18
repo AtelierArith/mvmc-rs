@@ -213,8 +213,12 @@ impl Model {
             .collect()
     }
 
+    pub fn real_backflow(&self) -> bool {
+        self.complex && !self.input_complex
+    }
+
     pub fn real_backflow_cg(&self) -> bool {
-        self.complex && !self.input_complex && self.data.modpara.nsrcg != 0
+        self.real_backflow() && self.data.modpara.nsrcg != 0
     }
 
     /// Device SR storage dimension: `np` real parameters, or C's `2*NPara` in complex mode.

@@ -1753,7 +1753,7 @@ impl State {
                     i(m.nopt),
                     i(self.samples),
                     i(m.nrbm),
-                    Arg::I(m.real_backflow_cg().into()),
+                    Arg::I(m.real_backflow().into()),
                 ],
             )?;
             self.rbm_diff(exec, module)?;
