@@ -35,7 +35,15 @@ impl Shard {
             interval: Some(0),
             ..config.clone()
         };
-        let state = State::prepare_with_derivatives(engine, full_model, &local, false)?;
+        let state = State::prepare_buffers(
+            engine,
+            full_model,
+            &local,
+            crate::opt::memory::Run::Bin {
+                walkers,
+                rank: Some(rank),
+            },
+        )?;
         with_raw_exec(engine, "mvmc.physcal.split.slater", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
             state.slater(exec, &module)

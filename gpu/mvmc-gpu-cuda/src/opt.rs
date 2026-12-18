@@ -630,6 +630,25 @@ impl State {
         config: &OptConfig,
         derivatives: bool,
     ) -> Result<Self, String> {
+        Self::prepare_buffers(
+            backend,
+            model,
+            config,
+            if derivatives {
+                memory::Run::Opt
+            } else {
+                memory::Run::Measurement
+            },
+        )
+    }
+
+    fn prepare_buffers<B: Engine + ?Sized>(
+        backend: &mut B,
+        model: Model,
+        config: &OptConfig,
+        run: memory::Run,
+    ) -> Result<Self, String> {
+        let derivatives = matches!(run, memory::Run::Opt);
         let (geom, samples, interval, warmup) = Self::checked_geometry(&model, config)?;
         let w = geom.walkers;
         let n = geom.n;
@@ -642,7 +661,7 @@ impl State {
             backend,
             geom,
             &model,
-            derivatives,
+            run,
             warmup.max(interval),
             cg_layout.as_ref(),
             if derivatives {
