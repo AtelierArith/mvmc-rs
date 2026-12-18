@@ -29,8 +29,8 @@ __device__ KrylovValue canonical_base(const double* planes, int nq, int ns, cons
 
 // The host validates 2 <= ns <= canonical_side / 2. Each warp handles a single Fock key.
 extern "C" __global__ void stabilized_base(
-    const double* model, int nq, int ns, int stride, int spin, const double* masks, KrylovValue* table) {
-  const int key = blockIdx.x;
+    const double* model, int nq, int ns, int stride, int spin, const double* masks, KrylovValue* table, int first) {
+  const int key = first + blockIdx.x;
   if (threadIdx.x < 4) table[4*key + threadIdx.x] = {rc(0, 0), log(0.)};
   __syncthreads();
   const unsigned up = unsigned(masks[key % stride]);

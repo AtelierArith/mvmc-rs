@@ -257,9 +257,11 @@ extern "C" __global__ void streamed_stabilized(
     int d, int count, unsigned long long warm, unsigned long long interval, int width, int ns, int ne, int nq, int spin,
     unsigned long long seed, const double* planes, KrylovValue* table, double* series,
     unsigned long long* trace, double* result, rcx* blocks, const rcx* coeff,
-    unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride) {
+    unsigned long long* checkpoint, int pilot_only, unsigned long long power_stride, int first, int end) {
   constexpr bool independent = streamed_independent;
+  // Global block indices also select the moment and jackknife rows.
   const size_t id = blockIdx.x;
+  if (id < first || id >= end) return;
   const int words = canonical_words(ns);
   table = reinterpret_cast<KrylovValue*>(reinterpret_cast<double*>(table) + id*power_stride);
   series += id * count;

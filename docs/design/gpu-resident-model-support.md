@@ -312,7 +312,7 @@ sent and 472 received for complex orbitals.
 
 ## Explicit path-2 update weights
 
-For stabilized Lanczos, path 2 permits [exchange-only weights](../../tests/fixtures/stabilized_809/multichain/README.md).
+For [stabilized canonical Lanczos on one or two GPUs](gpu-resident-physcal.md#two-device-stabilized-canonical-lanczos-1296), path 2 permits [exchange-only weights](../../tests/fixtures/stabilized_809/multichain/README.md).
 The stabilized sampler uses its SplitMix64 proposal stream for both orders.
 The weight declaration consumes no extra draws.
 

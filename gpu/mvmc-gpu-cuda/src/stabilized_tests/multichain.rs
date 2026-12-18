@@ -146,6 +146,17 @@ fn stabilized_grouped_rejects_invalid_controls() {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_multichain_matches_c_mpi() {
+    check_multichain(false);
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_multichain_matches_c_mpi() {
+    check_multichain(true);
+}
+
+fn check_multichain(pair: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (name, chains) in [
         ("real2", 2),
@@ -157,7 +168,10 @@ fn stabilized_multichain_matches_c_mpi() {
         ("mobile65", 2),
         ("mobile512", 2),
     ] {
-        let data = input(name);
+        let mut data = input(name);
+        if pair {
+            data.modpara.nsplit_size = 2;
+        }
         if name == "real2qp" {
             assert_eq!(data.modpara.nsp_gauss_leg, 2);
         }
@@ -211,7 +225,18 @@ fn stabilized_multichain_matches_c_mpi() {
                 (16 * 3 * d * d * report.blocks + 37 * 8) as u64
             );
             let mut diag = Diagnostics::default();
-            let replay = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            let replay = if pair {
+                model
+                    .execute_pair(
+                        &mut engine,
+                        cuda_devices().unwrap()[1].id(),
+                        None,
+                        Some(&mut diag),
+                    )
+                    .unwrap()
+            } else {
+                model.execute(&mut engine, None, Some(&mut diag)).unwrap()
+            };
             assert_eq!(diag.trace.len(), trace.len());
             for (i, (actual, want)) in diag
                 .trace
@@ -241,4 +266,40 @@ fn stabilized_multichain_matches_c_mpi() {
             );
         }
     }
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_single_chain_and_indexed_bins() {
+    let mut data = input("real2qp");
+    data.modpara.n_data_idx_start = 3;
+    data.modpara.nvmc_sample = 512;
+    data.modpara.n_data_qty_smp = 2;
+    let model = CanonicalLanczos::prepare_chains(data.clone(), 1024, 1).unwrap();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut expected = Vec::new();
+    model
+        .run_bins(&mut engine, |idx, report| {
+            expected.push((idx, report_fields(&report.format_report())));
+            Ok(())
+        })
+        .unwrap();
+    let mut index = 0;
+    model
+        .run_bins_two_gpu(|idx, report| {
+            assert_eq!(idx, expected[index].0);
+            check_numeric(
+                "single-chain",
+                &report_fields(&report.format_report()),
+                &expected[index].1,
+            );
+            index += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(index, 2);
+    let streamed = CanonicalLanczos::prepare_chains(data, 0, 1).unwrap();
+    let err = streamed.run_bins_two_gpu(|_, _| panic!()).unwrap_err();
+    assert!(err.contains("at least two chains"), "{err}");
 }
