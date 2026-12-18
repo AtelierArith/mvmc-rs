@@ -47,6 +47,12 @@ mod pl_records;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod projected;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod second_c;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod second_records;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod second_tape;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod tape_tests;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod tests;

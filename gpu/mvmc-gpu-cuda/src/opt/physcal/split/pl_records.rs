@@ -33,7 +33,11 @@ fn two_gpu_lanczos_split_scope() {
     assert!(!model.repair.enabled && !model.repair.logging);
     assert_eq!(model.data.modpara.nsplit_size, 2);
     assert_eq!(validate(&model, &config).unwrap(), 5);
-    for (mode, step) in [(3, 1), (1, 2)] {
+    let mut second = model.clone();
+    second.data.modpara.lanczos_step = 2;
+    assert_eq!(second.data.modpara.nex_update_path, 0);
+    assert_eq!(validate(&second, &config).unwrap(), 5);
+    for (mode, step) in [(3, 1), (2, 2)] {
         let mut changed = model.clone();
         let p = &mut changed.data.modpara;
         p.lanczos_mode = mode;

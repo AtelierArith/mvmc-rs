@@ -25,11 +25,18 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     if p.lanczos_mode != 0
         && (p.vmc_calc_mode != 1
             || !matches!(p.lanczos_mode, 1 | 2)
-            || p.lanczos_step != 1
+            || !matches!(p.lanczos_step, 1 | 2)
+            || (p.lanczos_step == 2
+                && (p.lanczos_mode != 1
+                    || p.nex_update_path != 0
+                    || model.fsz
+                    || model.data.backflow.is_some()
+                    || p.reweight != 0
+                    || p.lanczos_guide_eps != 0.))
             || p.lanczos_estimator_mode != 0
             || ((model.fsz || model.data.backflow.is_some()) && p.lanczos_mode != 1))
     {
-        return Err("NSplitSize=2 Lanczos requires classical first-step PhysCal, mode 1 for BackFlow or general orbitals and mode 1 or 2 otherwise".into());
+        return Err("NSplitSize=2 Lanczos requires classical PhysCal. Step 1 requires mode 1 for BackFlow or general orbitals and mode 1 or 2 otherwise. Step 2 requires normal path 0 mode 1 without BackFlow, reweighting or guide weights".into());
     }
     walkers
         .checked_mul(model.nq)

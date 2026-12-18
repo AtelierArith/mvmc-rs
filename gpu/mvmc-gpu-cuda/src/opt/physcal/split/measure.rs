@@ -126,17 +126,55 @@ impl Shard {
         Some((weighted, weighted.split_counts.as_ref()?))
     }
 
-    /// Exchange one valid count per window after filtering. Keep the raw
-    /// powers and weights on their original devices for the block reduction.
+    /// Exchange either a second-step energy sum or the valid counts after
+    /// filtering. Raw powers and weights stay on their original devices.
     pub(super) fn pool_support(
         &self,
         exec: &RawExec<'_, '_>,
         endpoint: DeviceExchange,
     ) -> tenferro_tensor::Result<()> {
+        let rank = usize::from(self.first != 0);
+        if let Some(rows) = self
+            .measurement
+            .lanczos
+            .as_ref()
+            .and_then(|ls| ls.second_rows.as_ref())
+        {
+            // Until centering, the first two output slots hold the two
+            // local energy sums. Each rank sends exactly one FP64 value.
+            let offset = self.measurement.lanczos_offset;
+            let range = |r: usize| (offset + r) * 8..(offset + r + 1) * 8;
+            let mut link = endpoint.bind(exec, range(rank), range(1 - rank))?;
+            link.exchange(&self.measurement.means)?;
+            let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+            // SAFETY: the exchange initialized both slots on this stream.
+            // Rows hold three complex powers per local walker and window.
+            unsafe {
+                exec.launch(
+                    module.function("ls_split_second")?,
+                    (1, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(tenferro_ext::raw_exec::at8(
+                            exec.ptr(&self.measurement.means)?,
+                            offset,
+                        )),
+                        Arg::P(exec.ptr(rows)?),
+                        i(self.state.resident.sampler.geom.walkers),
+                        i(self.walkers),
+                        i(self.first),
+                        i(self.state.steps),
+                        Arg::I(self.state.model.complex.into()),
+                        Arg::P(exec.ptr(&self.state.resident.error)?),
+                    ],
+                )?;
+            }
+            return link.finish();
+        }
         let Some((weighted, counts)) = self.support_packet() else {
             return Ok(());
         };
-        let rank = usize::from(self.first != 0);
         let bytes = self.state.steps * size_of::<i32>();
         let range = |r: usize| r * bytes..(r + 1) * bytes;
         let mut link = endpoint.bind(exec, range(rank), range(1 - rank))?;
@@ -210,7 +248,16 @@ impl Shard {
         if checked {
             merge_rejections(&mut local[stats..], &other[stats..], self.walkers);
         }
-        for (j, (left, right)) in local.iter_mut().zip(other).enumerate().skip(means) {
+        // Both second-step shards already used the same shift and global
+        // normalization. Retain one shift and add the Gram contributions.
+        let second =
+            self.state.model.data.modpara.lanczos_step == 2 && self.measurement.lanczos.is_some();
+        for (j, (left, right)) in local
+            .iter_mut()
+            .zip(other)
+            .enumerate()
+            .skip(means + usize::from(second))
+        {
             if checked && (stats + 2..stats + 8).contains(&j) {
                 continue;
             }

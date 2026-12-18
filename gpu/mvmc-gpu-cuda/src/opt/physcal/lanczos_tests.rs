@@ -10,7 +10,7 @@ mod fsz_tape;
 mod guide;
 mod local;
 mod repair_tape;
-mod second;
+pub(super) mod second;
 mod sector;
 mod sector_tape;
 mod spin_complex;

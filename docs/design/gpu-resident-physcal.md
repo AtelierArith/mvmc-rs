@@ -398,8 +398,8 @@ For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
 `NLanczosMode 1` or `2`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
 optional reweighting or guide sampling as described below. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
-General orbitals and BackFlow support mode 1 as described below. Higher
-steps are outside this split Lanczos path.
+General orbitals and BackFlow support mode 1 as described below. See also
+[second-step hopping](#two-device-second-step-hopping-1294).
 
 Both devices refresh the live sampler at the measurement boundary.
 Each observation shard computes H and H² on all projection planes for
@@ -559,6 +559,51 @@ support for the second real general bin. Its fit is diagnostic only.
 The other eleven bins passed the experimental check. In the second bin
 each device used 13 uploads (6,348 bytes), 15 downloads (7,328 bytes)
 and five synchronizations in all cases.
+
+### Two-device second-step hopping (#1294)
+
+For real or complex normal orbitals use `NSplitSize 2` and `--c-bins`
+with the [classical second-step hopping controls](gpu-hubbard-lanczos.md#second-step-hopping-1023).
+This requires path 0, mode 1, at least two planes, no BackFlow, no guide
+weights and no reweighting. Pure-spin exchange requires one projection
+plane and remains a single-device case.
+
+Each device keeps three complex powers per local sample. At the end of
+the bin the existing tenferro device exchange sends one FP64 energy sum
+in each direction using the first two moment slots. Both devices compute
+the same shift before centering their rows. Each Gram contribution uses
+the global sample count. The host retains one shift and adds the Gram
+and diagnostic contributions before the shared support check and solve.
+The device maps each support block boundary to a local row count by
+counting full windows and the portion of the last window owned by the
+shard. This preserves the original block membership for uneven splits.
+
+The `two_gpu_lanczos_second` tests replay the 256 saved C configurations
+in [projected](../../tests/fixtures/lanczos2_809/projected) across 32
+windows. They also compare CPU powers through H³, signed real and
+complex projections, generated and supplied proposals, RNG continuation,
+multiple bins and the strict support stop.
+
+For the RTX 3060 CLI run use the real and complex cases from
+[lanczos2_809](../../tests/fixtures/lanczos2_809). Take the first three
+translations of the projected case with weights 1, 0.5 and −0.25.
+Set NMPTrans to 3, NVMCSample to 99, NDataQtySmp to 2 and
+NLanczosSupportMode to 1. Compare NSplitSize 1 and 2 with
+`resident-physcal namelist.def zqp_opt.dat OUTPUT --walkers 33 --c-bins --seed 79`.
+Maximum absolute differences were below 2.28 × 10⁻¹³ in the Gram entries,
+8.89 × 10⁻¹⁵ in support fields and 4.22 × 10⁻¹⁵ in the solver output.
+Both first bins had inconclusive support on one and two devices. Their
+fits are diagnostic only. Both second bins passed the experimental check.
+
+Each device used 13 uploads, 15 downloads and five synchronizations in
+the second bin, including the additional 8 bytes each way for centering.
+
+| Input | Owned planes | Upload bytes | Download bytes |
+| --- | ---: | ---: | ---: |
+| Real | 1 | 6,344 | 4,572 |
+| Real | 2 | 3,176 | 7,740 |
+| Complex | 1 | 12,680 | 7,748 |
+| Complex | 2 | 6,344 | 14,084 |
 
 ### Complex normal orbitals on two devices (#1267)
 
