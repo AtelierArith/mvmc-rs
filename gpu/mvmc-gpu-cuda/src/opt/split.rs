@@ -62,6 +62,9 @@ impl Links {
 }
 
 pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> {
+    if model.fsz {
+        return Err("NSplitSize=2 Opt requires normal orbitals".into());
+    }
     let walkers = partition::validate(&model, &config)?;
     let p = &model.data.modpara;
     if p.vmc_calc_mode != 0 || p.nsrcg != 0 || config.nsteps == 0 {

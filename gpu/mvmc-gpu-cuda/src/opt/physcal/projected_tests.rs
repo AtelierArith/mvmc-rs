@@ -673,7 +673,7 @@ fn replay_path56(backend: &mut CudaEngine, state: &mut State) {
     }
 }
 
-fn fsz_input(kind: &str, fixed: bool, path: usize) -> PathBuf {
+pub(super) fn fsz_input(kind: &str, fixed: bool, path: usize) -> PathBuf {
     let file = format!("namelist_{kind}.def");
     let mut edits = Vec::new();
     if fixed {

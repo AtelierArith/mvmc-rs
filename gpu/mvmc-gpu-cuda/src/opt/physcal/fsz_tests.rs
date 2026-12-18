@@ -35,7 +35,7 @@ fn download<T: Copy + Default>(
 
 /// CPU rows of one walker: energy, OneBodyG, TwoBodyG, TwoBodyGEx, and the
 /// Frobenius condition number.
-fn cpu_rows(cpu: &mut Cpu, model: &Model, walker: &[i32]) -> (Vec<f64>, f64) {
+pub(super) fn cpu_rows(cpu: &mut Cpu, model: &Model, walker: &[i32]) -> (Vec<f64>, f64) {
     let e = cpu.evaluate(walker);
     let (idx, spn, ele_cfg, num) = arrays(walker, model.ns);
     let ip = Complex64::new(e.ip, 0.);
