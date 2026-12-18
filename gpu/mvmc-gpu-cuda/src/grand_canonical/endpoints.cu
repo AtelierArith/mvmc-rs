@@ -44,19 +44,16 @@ __device__ double gc_ratio(const int* old_occ, const int* new_occ, const int* te
   return 0.0; // only thread zero consumes the result
 }
 
-// Accumulate in C projection order with one scratch plane. rc_gather
-// reads -S[col,row] = S[row,col], including C's (-1)^(n/2) conversion.
-// Mask proven symmetry zeros only after reduction and preserve nonfinite sums.
-__device__ rcx gc_ip(const int* labels, const int* occ, int n, const rcx* slater, int orbitals,
-    rcx* A, const rcx* weights, int planes, int empty_zero, int spin, int triplet) {
-  rcx ip = rc(0., 0.);
+__device__ rcx gc_plane(const int* labels, int n, const rcx* slater,
+    int orbitals, rcx* A, int q) {
   rcx* vec = A + (size_t)orbitals * orbitals;
-  for (int q = 0; q < planes; ++q) {
-    rc_gather(A, labels, n, -1, -1, slater, q, orbitals);
-    const rcx pf = n ? rc_block_pfaffian(A, n, vec, vec + n) : rc(1., 0.);
-    ip = rc_add(ip, rc_mul(weights[q], pf));
-    __syncthreads();
-  }
+  rc_gather(A, labels, n, -1, -1, slater, q, orbitals);
+  return n ? rc_block_pfaffian(A, n, vec, vec + n) : rc(1., 0.);
+}
+
+// Mask proven symmetry zeros only after reduction and preserve nonfinite sums.
+__device__ rcx gc_apply_symmetry(rcx ip, const int* occ, int n, int orbitals,
+    int empty_zero, int spin, int triplet) {
   if (!rc_finite(ip)) return ip;
   if (empty_zero && (n == 0 || n == orbitals)) return rc(0., 0.);
   // -2 is general, -1 is antiparallel without spin integration, S >= 0
@@ -71,6 +68,19 @@ __device__ rcx gc_ip(const int* labels, const int* occ, int n, const rcx* slater
         (triplet && (n / 2) % 2 != spin % 2)) return rc(0., 0.);
   }
   return ip;
+}
+
+// Accumulate in C projection order with one scratch plane. rc_gather
+// reads -S[col,row] = S[row,col], including C's (-1)^(n/2) conversion.
+__device__ rcx gc_ip(const int* labels, const int* occ, int n, const rcx* slater, int orbitals,
+    rcx* A, const rcx* weights, int planes, int empty_zero, int spin, int triplet) {
+  rcx ip = rc(0., 0.);
+  for (int q = 0; q < planes; ++q) {
+    const rcx pf = gc_plane(labels, n, slater, orbitals, A, q);
+    ip = rc_add(ip, rc_mul(weights[q], pf));
+    __syncthreads();
+  }
+  return gc_apply_symmetry(ip, occ, n, orbitals, empty_zero, spin, triplet);
 }
 
 // One block per walker. No inverse is needed for an endpoint, including
@@ -99,5 +109,50 @@ extern "C" __global__ void gc_general_endpoints(const int* current, const int* c
       out[2 * side] = log(rc_abs(ip));
       out[2 * side + 1] = atan2(ip.im, ip.re);
     }
+  }
+}
+
+// C VMCMakeSampleGC partitions projection planes. Each packet slice
+// contains both endpoint Pfaffians for all walkers of one plane.
+extern "C" __global__ void gc_split_planes(const int* current, const int* candidate,
+    const rcx* slater, rcx* scratch, rcx* packet, int orbitals, int first, int end) {
+  const size_t w = blockIdx.x;
+  const size_t offset = w * (1 + 2 * (size_t)orbitals);
+  rcx* A = scratch + w * orbitals * (orbitals + 2);
+  for (int side = 0; side < 2; ++side) {
+    const int* row = (side ? candidate : current) + offset;
+    for (int q = first; q < end; ++q) {
+      const rcx pf = gc_plane(row + 1, row[0], slater, orbitals, A, q);
+      if (!threadIdx.x) packet[2 * ((size_t)q * gridDim.x + w) + side] = pf;
+      __syncthreads();
+    }
+  }
+}
+
+// Reproduce gc_ip's weighted sum in the original plane order, including
+// the phases of zero endpoints and the final symmetry filter.
+extern "C" __global__ void gc_split_reduce(const int* current, const int* candidate,
+    const rcx* packet, const int* terms, const double* parameters, int* difference,
+    double* endpoints, int orbitals, int nterms, int nproj, int spin_offset,
+    const rcx* weights, int planes, int empty_zero, int spin, int triplet) {
+  const size_t w = blockIdx.x;
+  const size_t offset = w * (1 + 2 * (size_t)orbitals);
+  const int* from = current + offset;
+  const int* to = candidate + offset;
+  const double ratio = gc_ratio(from + 1 + orbitals, to + 1 + orbitals, terms,
+      parameters, difference + w * nproj, orbitals, nterms, nproj, spin_offset);
+  if (threadIdx.x) return;
+  double* out = endpoints + 5 * w;
+  out[4] = ratio;
+  for (int side = 0; side < 2; ++side) {
+    const int* row = side ? to : from;
+    rcx ip = rc(0., 0.);
+    for (int q = 0; q < planes; ++q) {
+      const rcx pf = packet[2 * ((size_t)q * gridDim.x + w) + side];
+      ip = rc_add(ip, rc_mul(weights[q], pf));
+    }
+    ip = gc_apply_symmetry(ip, row + 1 + orbitals, row[0], orbitals, empty_zero, spin, triplet);
+    out[2 * side] = log(rc_abs(ip));
+    out[2 * side + 1] = atan2(ip.im, ip.re);
   }
 }

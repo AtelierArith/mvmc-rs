@@ -208,7 +208,7 @@ requested sweep count. No host check or refill occurs inside the loop.
 
 The runner accepts NVMCCalMode 1, NGrandCanonical 1,
 general pairing with 2Sz = -1 or antiparallel pairing with 2Sz = 0,
-no Lanczos, optional reweighting (#1110) and NSplitSize 1.
+no Lanczos, optional reweighting (#1110) and NSplitSize 1 or [2](#two-device-gc-physcal-1295).
 For nonpositive NDataQtySmp, both C replay and XORWOW validate the model
 and restart and produce no measurements (#1189). The CLI skips device
 discovery. C 1.5.0 writes only timing files for these runs, which the
@@ -229,6 +229,49 @@ on the same stream. No dense contraction is needed. The last kernel
 adds walker sums in index order, normalizes and packs the sticky error
 flag into the download. The CPU output writer emits the usual indexed
 data and parameter files and zvo_gc.dat.
+
+### Two-device GC PhysCal (#1295)
+
+Set `NSplitSize 2` for ordinary indexed GC measurements on two visible
+GPUs with the same compute capability. Both devices use the same initial
+parameters, seed and walker columns. Keep the walker count unchanged
+when comparing with one GPU. Each proposal partitions the projection
+planes between devices. The tenferro extension's DeviceExchange exchanges
+the complex old and proposed Pfaffians in plane order before each device
+computes the weighted overlaps, symmetry zeros and acceptance decision.
+A single plane is evaluated locally by each device without an exchange.
+Each device budgets an extra 32 bytes per walker per plane when splitting
+multiple planes.
+
+Following [C 1.5.0 MPI grouping](../../tests/fixtures/gc_822/GROUPED.md),
+the measurement ranges partition the whole bin in sweep and walker order.
+Each device evaluates all planes for its assigned samples. The host adds
+the observable numerators and total weights before dividing, including
+when one device has no saved rows. Both chains continue across bins.
+Dense GC SR still requires NSplitSize 1. The stabilized GC runner uses
+its own [chain grouping](gpu-gc-stabilized.md#multiple-chains-1075).
+
+For the two RTX 3060 measurements copy `tests/fixtures/gc_811` and
+`tests/fixtures/gc_822` together. In `gc_822/projected/modpara.def`
+set NDataQtySmp to 2 and append `reweight 1`. Run the following from
+`gc_822/projected` for NSplitSize 1 and 2 with fresh output directories.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1
+mvmc-cuda resident-physcal namelist.def ../../gc_811/general/initial.def replay --gc-c-replay
+mvmc-cuda resident-physcal namelist.def ../../gc_811/general/initial.def walkers --walkers 8
+```
+
+The largest absolute differences in numeric file fields between one
+and two devices were below 8.89 × 10⁻¹⁶ for SFMT and 7.11 × 10⁻¹⁵
+for XORWOW. Per-device counts in the second bin include staged proposal
+transfers, the restart check and terminal totals. Each run used four
+synchronizations per device.
+
+| Stream | Upload calls | Upload bytes | Download calls | Download bytes |
+| --- | ---: | ---: | ---: | ---: |
+| SFMT | 260 | 16,640 | 262 | 17,340 |
+| XORWOW | 36 | 18,432 | 38 | 19,132 |
 
 ### PhysCal verification
 

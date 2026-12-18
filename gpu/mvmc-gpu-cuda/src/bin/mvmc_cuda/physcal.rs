@@ -34,6 +34,8 @@ resident window measures one configuration per walker.
 Ordinary grand-canonical inputs use XORWOW with NVMCSample samples per indexed bin and
 NVMCSample walkers by default. --walkers must divide NVMCSample.
 For a single C reference stream use --gc-c-replay instead.
+NSplitSize=2 shares the ordinary GC ensemble across two matching GPUs,
+splitting proposal planes and saved observations. GC dense SR requires one device.
 Warmup and interval each allow up to 2147483647 proposals per walker.
 Canonical sampler matrices use 32 bytes × electrons² × planes per walker
 (64 bytes for complex mode). The startup check reports a lower bound.

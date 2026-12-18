@@ -35,8 +35,9 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
     const rcx* weights, int planes, int empty_zero, int spin, int triplet, const int* ops, const rcx* coefficients,
     int nh, int nop, int nlocal, double* sums, int* error,
     const int* index, const double* scale, double* D, double* E, int dim, int samples, int first, rcx* cofactors,
-    const double* endpoints, const int* decisions, double* sample_weights) {
-  const size_t w = blockIdx.x;
+    const double* endpoints, const int* decisions, double* sample_weights,
+    int begin, int walkers) {
+  const size_t w = begin + blockIdx.x;
   const bool lead = threadIdx.x == 0;
   const size_t stride = 1 + 2 * (size_t)orbitals;
   const int* row = current + w * stride;
@@ -49,7 +50,7 @@ extern "C" __global__ void gc_measure(const int* current, int* candidate,
   double* out = sums + w * fields;
   // A separate per-walker tail holds unaveraged one-body values. Only
   // the lead thread reads and writes its row, in operator order.
-  rcx* local = reinterpret_cast<rcx*>(sums + gridDim.x * fields) + w * nlocal;
+  rcx* local = reinterpret_cast<rcx*>(sums + walkers * fields) + w * nlocal;
   __shared__ int reorder;
   int up = 0;
   if (lead) {
