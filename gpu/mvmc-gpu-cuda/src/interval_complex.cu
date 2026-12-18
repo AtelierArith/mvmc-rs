@@ -239,9 +239,9 @@ __device__ __forceinline__ void interval_complex_hop_body(
       const int lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
       for (int q = begin + warp; q < end; q += nwarp) {
         const rcx* inv_row = inv_w + (size_t)q * n * n + (size_t)msa * n;
-        const rcx* row = slater + ((size_t)q * n2 + rs[msa]) * n2;
+        const rcx* row = slater + (size_t)q * n2 * n2 + rs[msa];
         rcx ratio = rc(0.0, 0.0);
-        for (int j = lane; j < n; j += 32) ratio = rc_add(ratio, rc_mul(inv_row[j], row[rs[j]]));
+        for (int j = lane; j < n; j += 32) ratio = rc_add(ratio, rc_mul(inv_row[j], row[(size_t)rs[j] * n2]));
         ratio = rc_warp_sum(ratio);
         if (lane == 0) pfnew[q] = rc_neg(rc_mul(ratio, pf_w[q]));
       }

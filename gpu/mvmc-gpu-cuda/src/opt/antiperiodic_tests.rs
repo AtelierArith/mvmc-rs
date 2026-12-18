@@ -74,7 +74,7 @@ fn check_square_signs(path: std::path::PathBuf, sites: usize, negative: usize) {
                 for s in 0..model.ns {
                     let (i, a) = mvmc_core::qp::translated_site(&expected, r, 0, q / 8, true);
                     let (j, b) = mvmc_core::qp::translated_site(&expected, s, 0, q / 8, true);
-                    let k = (q * model.ns + r) * model.ns + s;
+                    let k = r + model.ns * (s + model.ns * q);
                     assert_eq!(model.sa[k], (signs[i][j] * a * b) as i32);
                     assert_eq!(model.sb[k], (signs[j][i] * a * b) as i32);
                 }
@@ -120,7 +120,7 @@ pub(crate) fn assert_square_snapshot(
     for q in 0..state.model.nq {
         for r in 0..width {
             for c in 0..width {
-                let a = slater[(q * width + r) * width + c];
+                let a = slater[r + width * (c + width * q)];
                 let b = cpu.state.slater_matrix.slater_elm_real.get(q, r, c);
                 let d = (a - b).abs();
                 if d > 0. && first_slater.is_none() {
@@ -288,7 +288,7 @@ fn resident_antiperiodic_tables_preserve_input_signs() {
                 for s in 0..model.ns {
                     let (i, a) = mvmc_core::qp::translated_site(&data, r, 0, q / nsp, true);
                     let (j, b) = mvmc_core::qp::translated_site(&data, s, 0, q / nsp, true);
-                    let k = (q * model.ns + r) * model.ns + s;
+                    let k = r + model.ns * (s + model.ns * q);
                     assert_eq!(model.sa[k], (os[i][j] * a * b) as i32);
                     assert_eq!(model.sb[k], (os[j][i] * a * b) as i32);
                     negative += usize::from(a * b < 0);
@@ -350,7 +350,7 @@ fn resident_antiperiodic_fsz_and_opttrans_tables_preserve_signs() {
                             true,
                         );
                         let (i, j) = (i + r / model.ns * model.ns, j + s / model.ns * model.ns);
-                        let k = (q * width + r) * width + s;
+                        let k = r + width * (s + width * q);
                         assert_eq!(model.sa[k], (os[i][j] * a * b) as i32);
                         assert_eq!(model.sb[k], (os[j][i] * a * b) as i32);
                         negative += usize::from(a * b < 0);

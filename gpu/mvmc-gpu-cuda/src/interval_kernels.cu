@@ -1,5 +1,5 @@
 #ifndef SLT
-#define SLT(tab, qp, row, col, n2) ((tab)[(((size_t)(qp) * (n2)) + (row)) * (n2) + (col)])
+#define SLT(tab, qp, row, col, n2) ((tab)[(row) + (n2) * ((col) + (size_t)(qp) * (n2))])
 #endif
 
 // Device-resident interval sampler (issue #547).
@@ -793,12 +793,12 @@ __device__ __forceinline__ void interval_hop_impl(
         const double* invq = inv_w + (size_t)q * n * n;
         double* sc = scratch + (size_t)warp * n;
         const int rsa = rs[msa];
-        const double* row = tab + (((size_t)q * n2) + rsa) * n2;
+        const double* row = tab + (size_t)q * n2 * n2 + rsa;
         const double* inv_row = invq + (size_t)msa * n;
         if (queue) {
-          interval_delayed_ratio(invq,delay_w+q*packet,sites,pending,row,rs,n,msa,lane,pf_w[q],pfnew+q);
+          interval_delayed_ratio(invq,delay_w+q*packet,sites,pending,row,rs,n,n2,msa,lane,pf_w[q],pfnew+q);
         } else {
-          for (int j = lane; j < n; j += 32) sc[j] = inv_row[j] * row[rs[j]];
+          for (int j = lane; j < n; j += 32) sc[j] = inv_row[j] * row[(size_t)rs[j] * n2];
           __syncwarp();
           if (lane == 0) {
             double ratio = 0.0;

@@ -19,6 +19,8 @@ use mvmc_expert_parsers::{
     JastrowTerm, PairHopTerm, Spin, TransferTerm,
 };
 use num_complex::Complex64;
+#[path = "support/slater_fixture.rs"]
+mod slater_fixture;
 
 #[path = "../../../tests/support/historical_orbital_model.rs"]
 mod historical_orbital_model;
@@ -98,7 +100,7 @@ fn normal_complex_interall_matches_native_c_green_kernels_and_ordered_sums() {
         data.gutzwiller_terms[0].value = projection[0];
         data.jastrow_terms[0].value = projection[1];
         let mut state = VmcOptimizationState::zeros(4, 2, 2, 0, 2, 1, true, false);
-        let slater = complex_bits(lines.next().unwrap());
+        let slater = slater_fixture::column_major(complex_bits(lines.next().unwrap()));
         let pf = complex_bits(lines.next().unwrap());
         let inverse = complex_bits(lines.next().unwrap());
         state
@@ -217,7 +219,7 @@ fn normal_real_interall_matches_native_c_green_kernels_and_ordered_sums() {
         data.gutzwiller_terms[0].value.re = projection.re;
         data.jastrow_terms[0].value.re = projection.im;
         let mut state = VmcOptimizationState::zeros(4, 2, 2, 0, 2, 1, false, false);
-        let slater = complex_bits(lines.next().unwrap());
+        let slater = slater_fixture::column_major(complex_bits(lines.next().unwrap()));
         let pf = complex_bits(lines.next().unwrap());
         let inverse = complex_bits(lines.next().unwrap());
         for (dst, src) in state
@@ -389,7 +391,7 @@ fn check_native_fsz_green<const REAL: bool>() {
         data.jastrow_terms[0].value = parameters[1];
         data.i_flg_orbital_general = 1;
         let mut state = VmcOptimizationState::zeros(4, 2, 2, 0, 2, 1, complex, true);
-        let slater = complex_bits(lines.next().unwrap());
+        let slater = slater_fixture::column_major(complex_bits(lines.next().unwrap()));
         state
             .slater_matrix
             .slater_elm
@@ -618,7 +620,7 @@ fn check_native_fsz_hamiltonian<const REAL: bool>() {
         data.gutzwiller_terms[0].value = parameters[0];
         data.jastrow_terms[0].value = parameters[1];
         let mut state = VmcOptimizationState::zeros(4, 2, 2, 0, 2, 1, !REAL, true);
-        let slater = complex_bits(lines.next().unwrap());
+        let slater = slater_fixture::column_major(complex_bits(lines.next().unwrap()));
         state
             .slater_matrix
             .slater_elm

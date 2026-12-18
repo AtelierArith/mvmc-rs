@@ -118,14 +118,14 @@ extern "C" __global__ void opt_slater(double* slater, const double* params,
     const double* cs, const double* cc, const double* ss, int ns, int nq) {
   int k=blockIdx.x*blockDim.x+threadIdx.x;
   if (k>=ns*ns*nq) return;
-  int q=k/(ns*ns), r=(k/ns)%ns, c=k%ns, n2=2*ns;
+  int q=k/(ns*ns), r=k%ns, c=(k/ns)%ns, n2=2*ns;
   double a=__dmul_rn(params[pa[k]],(double)sa[k]), b=__dmul_rn(params[pb[k]],(double)sb[k]);
   double d=__dsub_rn(a,b);
   double* s=slater+(size_t)q*n2*n2;
-  s[r*n2+c]=-__dmul_rn(d,cs[q]);
-  s[r*n2+c+ns]=__dadd_rn(__dmul_rn(a,cc[q]),__dmul_rn(b,ss[q]));
-  s[(r+ns)*n2+c]=__dsub_rn(-__dmul_rn(a,ss[q]),__dmul_rn(b,cc[q]));
-  s[(r+ns)*n2+c+ns]=__dmul_rn(d,cs[q]);
+  s[r+c*n2]=-__dmul_rn(d,cs[q]);
+  s[r+(c+ns)*n2]=__dadd_rn(__dmul_rn(a,cc[q]),__dmul_rn(b,ss[q]));
+  s[r+ns+c*n2]=__dsub_rn(-__dmul_rn(a,ss[q]),__dmul_rn(b,cc[q]));
+  s[r+ns+(c+ns)*n2]=__dmul_rn(d,cs[q]);
 }
 
 // C UpdateSlaterElm_fsz (slater_fsz.c:31-106): every entry of the general
@@ -435,7 +435,7 @@ extern "C" __global__ void opt_ratio_planes(int* usable, const int* valid,
     const int i = k / n, j = k % n;
     const int r = e[i] + (i >= split ? ns : 0);
     const int c = e[j] + (j >= split ? ns : 0);
-    const size_t pos = ((size_t)q * (2*ns) + r) * (2*ns) + c;
+    const size_t pos = r + (2*ns) * (c + (size_t)q * (2*ns));
     for (int part = 0; part < lanes; ++part) {
       a = fmax(a, fabs(slater[pos * lanes + part]));
       b = fmax(b, fabs(inv[((size_t)plane * n*n + k) * lanes + part]));
@@ -458,7 +458,7 @@ __device__ int opt_all_valid(const int* valid,int w,int nq) {
 __device__ double opt_single_ratio(const double* inverse_row, const double* slater_row,
     const int* e, int n, int split, int ns, int lane) {
   double sum=0;
-  for (int j=lane;j<n;j+=32) sum+=inverse_row[j]*slater_row[e[j]+(j>=split?ns:0)];
+  for (int j=lane;j<n;j+=32) sum+=inverse_row[j]*slater_row[(size_t)(e[j]+(j>=split?ns:0))*(2*ns)];
   return -opt_warp_sum(sum);
 }
 
@@ -492,21 +492,21 @@ extern "C" __global__ void opt_energy_terms(double* values,const int* ops,
     int ra=da+(a>=split?ns:0),rk=dk+(k>=split?ns:0);
     double ratio=0;
     if(k<0) {
-      ratio=opt_single_ratio(M+a*n,S+(size_t)ra*n2,e,n,split,ns,lane);
+      ratio=opt_single_ratio(M+a*n,S+ra,e,n,split,ns,lane);
     } else {
       double pa=0,pb=0,qa=0,qb=0,bma=0;
       for(int i=lane;i<n;i+=32) {
         int ri=opt_site(e,i,a,k,da,dk)+(i>=split?ns:0);
-        double av=S[ra*n2+ri],bv=S[rk*n2+ri],tmp=0;
+        double av=S[ra+ri*n2],bv=S[rk+ri*n2],tmp=0;
         for(int j=0;j<n;++j) {
           int rj=opt_site(e,j,a,k,da,dk)+(j>=split?ns:0);
-          tmp+=M[i*n+j]*S[ra*n2+rj];
+          tmp+=M[i*n+j]*S[ra+rj*n2];
         }
         bma+=bv*tmp; pa+=M[i*n+a]*av; pb+=M[i*n+k]*av;
         qa+=M[i*n+a]*bv; qb+=M[i*n+k]*bv;
       }
       pa=opt_warp_sum(pa);pb=opt_warp_sum(pb);qa=opt_warp_sum(qa);qb=opt_warp_sum(qb);bma=opt_warp_sum(bma);
-      ratio=M[a*n+k]*S[rk*n2+ra]+M[a*n+k]*bma+pa*qb-pb*qa;
+      ratio=M[a*n+k]*S[rk+ra*n2]+M[a*n+k]*bma+pa*qb-pb*qa;
     }
     newip+=weights[q]*(ratio*pf[w*nq+q]);
   }

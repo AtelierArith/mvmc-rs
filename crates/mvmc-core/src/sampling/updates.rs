@@ -66,6 +66,33 @@ pub fn calculate_new_pf_m2_complex_flat(
         },
     );
 }
+// All QPs gather the same logical Slater row. Resolve the host tensor
+// once and fold the column stride into the per-electron offsets once.
+fn slater_row_offsets<'a>(
+    stack: &'a mut [usize; 128],
+    n_elec: usize,
+    n_site: usize,
+    row: usize,
+    width: usize,
+    site: impl Fn(usize) -> i64,
+) -> std::borrow::Cow<'a, [usize]> {
+    let n = 2 * n_elec;
+    let offset = |j| row + width * (site(j) as usize + if j < n_elec { 0 } else { n_site });
+    if n <= stack.len() {
+        for (j, slot) in stack[..n].iter_mut().enumerate() {
+            *slot = offset(j);
+        }
+        std::borrow::Cow::Borrowed(&stack[..n])
+    } else {
+        std::borrow::Cow::Owned((0..n).map(offset).collect())
+    }
+}
+
+fn slater_planes<'a>(slater: &'a SlaterElmFlat<f64>) -> impl Fn(usize) -> &'a [f64] {
+    let stride = slater.n_site2() * slater.n_site2();
+    let data = slater.as_slice();
+    move |qp| &data[qp * stride..(qp + 1) * stride]
+}
 
 /// Real normal-mode `calculate_new_pf_m2_real!`.
 ///
@@ -92,25 +119,11 @@ pub fn calculate_new_pf_m2_real_flat(
     let rsa = ele_idx[msa] as usize + (spin as usize) * n_site;
     let end = qp_end.min(pf_m.len());
     // Column of the Slater row for every electron slot (same for all QPs).
-    let mut rsj_stack = [0usize; 128];
-    let rsj_heap;
-    let rsj: &[usize] = if n_size <= rsj_stack.len() {
-        for (msj, slot) in rsj_stack[..n_size].iter_mut().enumerate() {
-            *slot = ele_idx[msj] as usize + if msj < n_elec { 0 } else { n_site };
-        }
-        &rsj_stack[..n_size]
-    } else {
-        rsj_heap = (0..n_size)
-            .map(|msj| ele_idx[msj] as usize + if msj < n_elec { 0 } else { n_site })
-            .collect::<Vec<_>>();
-        &rsj_heap
-    };
-    let n_site2 = slater_elm.n_site2();
-    let slater = slater_elm.as_slice();
-    let row_of = |qp: usize| {
-        let start = (qp * n_site2 + rsa) * n_site2;
-        &slater[start..start + n_site2]
-    };
+    let mut stack = [0; 128];
+    let offsets = slater_row_offsets(&mut stack, n_elec, n_site, rsa, slater_elm.n_site2(), |j| {
+        ele_idx[j]
+    });
+    let plane_of = slater_planes(slater_elm);
     let inv_of = |qp: usize| {
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
@@ -123,11 +136,11 @@ pub fn calculate_new_pf_m2_real_flat(
         BLOCK,
         |first, out| {
             if out.len() == BLOCK {
-                let rows = [
-                    row_of(first),
-                    row_of(first + 1),
-                    row_of(first + 2),
-                    row_of(first + 3),
+                let planes = [
+                    plane_of(first),
+                    plane_of(first + 1),
+                    plane_of(first + 2),
+                    plane_of(first + 3),
                 ];
                 let invs = [
                     inv_of(first),
@@ -136,9 +149,9 @@ pub fn calculate_new_pf_m2_real_flat(
                     inv_of(first + 3),
                 ];
                 let mut ratio = [0.0_f64; BLOCK];
-                for (msj, &col) in rsj.iter().enumerate() {
+                for (msj, &offset) in offsets.iter().enumerate() {
                     for k in 0..BLOCK {
-                        ratio[k] += invs[k][msj] * rows[k][col];
+                        ratio[k] += invs[k][msj] * planes[k][offset];
                     }
                 }
                 for k in 0..BLOCK {
@@ -147,10 +160,10 @@ pub fn calculate_new_pf_m2_real_flat(
             } else {
                 for (k, slot) in out.iter_mut().enumerate() {
                     let qp = first + k;
-                    let (row, inv) = (row_of(qp), inv_of(qp));
+                    let (plane, inv) = (plane_of(qp), inv_of(qp));
                     let mut ratio = 0.0;
-                    for (msj, &col) in rsj.iter().enumerate() {
-                        ratio += inv[msj] * row[col];
+                    for (msj, &offset) in offsets.iter().enumerate() {
+                        ratio += inv[msj] * plane[offset];
                     }
                     *slot = -ratio * pf_m[qp];
                 }
@@ -191,25 +204,16 @@ pub fn calculate_new_pf_m2_ip_real_flat(
         }
     };
     let rsa = site_of(msa) as usize + (spin as usize) * n_site;
-    let mut rsj_stack = [0usize; 128];
-    let rsj_heap;
-    let rsj: &[usize] = if n_size <= rsj_stack.len() {
-        for (msj, slot) in rsj_stack[..n_size].iter_mut().enumerate() {
-            *slot = site_of(msj) as usize + if msj < n_elec { 0 } else { n_site };
-        }
-        &rsj_stack[..n_size]
-    } else {
-        rsj_heap = (0..n_size)
-            .map(|msj| site_of(msj) as usize + if msj < n_elec { 0 } else { n_site })
-            .collect::<Vec<_>>();
-        &rsj_heap
-    };
-    let n_site2 = slater_elm.n_site2();
-    let slater = slater_elm.as_slice();
-    let row_of = |qp: usize| {
-        let start = (qp * n_site2 + rsa) * n_site2;
-        &slater[start..start + n_site2]
-    };
+    let mut stack = [0; 128];
+    let offsets = slater_row_offsets(
+        &mut stack,
+        n_elec,
+        n_site,
+        rsa,
+        slater_elm.n_site2(),
+        site_of,
+    );
+    let plane_of = slater_planes(slater_elm);
     let inv_of = |qp: usize| {
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
@@ -221,11 +225,11 @@ pub fn calculate_new_pf_m2_ip_real_flat(
         let mut new_pf = [0.0_f64; BLOCK];
         let count = (n_qp - first).min(BLOCK);
         if count == BLOCK {
-            let rows = [
-                row_of(first),
-                row_of(first + 1),
-                row_of(first + 2),
-                row_of(first + 3),
+            let planes = [
+                plane_of(first),
+                plane_of(first + 1),
+                plane_of(first + 2),
+                plane_of(first + 3),
             ];
             let invs = [
                 inv_of(first),
@@ -234,9 +238,9 @@ pub fn calculate_new_pf_m2_ip_real_flat(
                 inv_of(first + 3),
             ];
             let mut ratio = [0.0_f64; BLOCK];
-            for (msj, &col) in rsj.iter().enumerate() {
+            for (msj, &offset) in offsets.iter().enumerate() {
                 for k in 0..BLOCK {
-                    ratio[k] += invs[k][msj] * rows[k][col];
+                    ratio[k] += invs[k][msj] * planes[k][offset];
                 }
             }
             for k in 0..BLOCK {
@@ -245,10 +249,10 @@ pub fn calculate_new_pf_m2_ip_real_flat(
         } else {
             for (k, slot) in new_pf[..count].iter_mut().enumerate() {
                 let qp = first + k;
-                let (row, inv) = (row_of(qp), inv_of(qp));
+                let (plane, inv) = (plane_of(qp), inv_of(qp));
                 let mut ratio = 0.0;
-                for (msj, &col) in rsj.iter().enumerate() {
-                    ratio += inv[msj] * row[col];
+                for (msj, &offset) in offsets.iter().enumerate() {
+                    ratio += inv[msj] * plane[offset];
                 }
                 *slot = -ratio * pf_m[qp];
             }
@@ -603,6 +607,11 @@ pub fn update_m_all_real_flat(
     let n_size = 2 * n_elec;
     let msa = ma + (spin as usize) * n_elec;
     let rsa = ele_idx[msa] as usize + (spin as usize) * n_site;
+    let mut stack = [0; 128];
+    let offsets = slater_row_offsets(&mut stack, n_elec, n_site, rsa, slater_elm.n_site2(), |j| {
+        ele_idx[j]
+    });
+    let plane_of = slater_planes(slater_elm);
     crate::threading::qp_update(
         pf_m,
         inv_m_flat,
@@ -632,7 +641,10 @@ pub fn update_m_all_real_flat(
             };
             let (slt_vec, rest) = storage.split_at_mut(n_size);
             let (vec1, vec2) = rest.split_at_mut(n_size);
-            fill_slt_vec_normal_real(qp, rsa, ele_idx, slater_elm, slt_vec, n_site, n_elec);
+            let plane = plane_of(qp);
+            for (slot, &offset) in slt_vec.iter_mut().zip(offsets.iter()) {
+                *slot = plane[offset];
+            }
             let base = 0;
             update_one_real(base, msa, window, slt_vec, vec1, vec2, n_size, pf);
         },
@@ -1062,29 +1074,6 @@ fn fill_slt_vec_normal_complex(
     }
 }
 
-fn fill_slt_vec_normal_real(
-    qp: usize,
-    rsa: usize,
-    ele_idx: &[i64],
-    slater: &SlaterElmFlat<f64>,
-    slt_vec: &mut [f64],
-    n_site: usize,
-    n_elec: usize,
-) {
-    let n_size = 2 * n_elec;
-    let n_site2 = slater.n_site2();
-    let start = (qp * n_site2 + rsa) * n_site2;
-    let row = &slater.as_slice()[start..start + n_site2];
-    for (msj, slot) in slt_vec[..n_size].iter_mut().enumerate() {
-        let rsj = if msj < n_elec {
-            ele_idx[msj] as usize
-        } else {
-            ele_idx[msj] as usize + n_site
-        };
-        *slot = row[rsj];
-    }
-}
-
 fn fill_slt_vec_fsz_complex(
     qp: usize,
     rsa: usize,
@@ -1244,18 +1233,20 @@ unsafe fn update_one_real_avx2(
     // every element, exactly as the column-by-column C loop. Holding a block of
     // vec1 in registers across all columns (instead of loading and storing vec1
     // for each column) keeps that per-element order and is bitwise identical.
+    // Advance the column pointer by its fixed stride. Only the final,
+    // unused advance can leave the allocation, so use wrapping_add.
     let column0 = inv.as_ptr();
     let sign = _mm256_set1_pd(-0.0);
     let mut i = 0;
     while i + 16 <= n {
         let (mut a0, mut a1) = (_mm256_setzero_pd(), _mm256_setzero_pd());
         let (mut a2, mut a3) = (_mm256_setzero_pd(), _mm256_setzero_pd());
-        for (j, &slt) in slt_vec[..n].iter().enumerate() {
+        let mut c = column0.add(i);
+        for &slt in &slt_vec[..n] {
             // Elements i..i+16 of column j lie within the n*n matrix slice.
             // Toggle the sign before multiplication, matching the scalar
             // unary minus including zero.
             let s = _mm256_set1_pd(slt);
-            let c = column0.add(j * n + i);
             let x0 = _mm256_xor_pd(_mm256_loadu_pd(c), sign);
             let x1 = _mm256_xor_pd(_mm256_loadu_pd(c.add(4)), sign);
             let x2 = _mm256_xor_pd(_mm256_loadu_pd(c.add(8)), sign);
@@ -1264,6 +1255,7 @@ unsafe fn update_one_real_avx2(
             a1 = _mm256_add_pd(a1, _mm256_mul_pd(x1, s));
             a2 = _mm256_add_pd(a2, _mm256_mul_pd(x2, s));
             a3 = _mm256_add_pd(a3, _mm256_mul_pd(x3, s));
+            c = c.wrapping_add(n);
         }
         let out = vec1.as_mut_ptr().add(i);
         _mm256_storeu_pd(out, a0);
@@ -1274,9 +1266,11 @@ unsafe fn update_one_real_avx2(
     }
     while i + 4 <= n {
         let mut a = _mm256_setzero_pd();
-        for (j, &slt) in slt_vec[..n].iter().enumerate() {
-            let x = _mm256_xor_pd(_mm256_loadu_pd(column0.add(j * n + i)), sign);
+        let mut c = column0.add(i);
+        for &slt in &slt_vec[..n] {
+            let x = _mm256_xor_pd(_mm256_loadu_pd(c), sign);
             a = _mm256_add_pd(a, _mm256_mul_pd(x, _mm256_set1_pd(slt)));
+            c = c.wrapping_add(n);
         }
         _mm256_storeu_pd(vec1.as_mut_ptr().add(i), a);
         i += 4;
@@ -1297,16 +1291,16 @@ unsafe fn update_one_real_avx2(
     for (msi, row) in inv.chunks_exact_mut(n).enumerate() {
         let v1i = _mm256_set1_pd(vec1[msi]);
         let v2i = _mm256_set1_pd(vec2[msi]);
-        let mut j = 0;
-        while j + 4 <= n {
+        let lanes = n / 4;
+        for chunk in 0..lanes {
+            let j = chunk * 4;
             let x = _mm256_loadu_pd(row.as_ptr().add(j));
             let v1 = _mm256_loadu_pd(vec1.as_ptr().add(j));
             let v2 = _mm256_loadu_pd(vec2.as_ptr().add(j));
             let delta = _mm256_sub_pd(_mm256_mul_pd(v1i, v2), _mm256_mul_pd(v1, v2i));
             _mm256_storeu_pd(row.as_mut_ptr().add(j), _mm256_add_pd(x, delta));
-            j += 4;
         }
-        for k in j..n {
+        for k in lanes * 4..n {
             row[k] += vec1[msi] * vec2[k] - vec1[k] * vec2[msi];
         }
         row[msa] -= vec2[msi];

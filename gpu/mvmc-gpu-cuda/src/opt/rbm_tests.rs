@@ -988,8 +988,8 @@ fn resident_rbm_repeated_sites_use_one_hop() {
             // Pf([0,I;-I,0])=-1 and inverse [0,-I;I,0].
             let mut slater = [0.; 64];
             for (u, d) in [(0, 1), (2, 1), (2, 2), (3, 2), (3, 3)] {
-                slater[u * 8 + d + 4] = 1.;
-                slater[(d + 4) * 8 + u] = -1.;
+                slater[u + 8 * (d + 4)] = 1.;
+                slater[d + 4 + 8 * u] = -1.;
             }
             let slater = scalar(&slater)?;
             let inv = scalar(&[

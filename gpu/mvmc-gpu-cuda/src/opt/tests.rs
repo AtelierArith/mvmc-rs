@@ -494,7 +494,7 @@ fn cpu_plane_pfaffian(slater: &[f64], ns: usize, q: usize, sites: &[usize]) -> f
     let mut plane = vec![0.; m * m];
     for c in 0..m {
         for r in 0..m {
-            plane[r + c * m] = -slater[q * 4 * ns * ns + sites[c] * 2 * ns + sites[r]];
+            plane[r + c * m] = -slater[q * 4 * ns * ns + sites[c] + 2 * ns * sites[r]];
         }
     }
     let cpu = pfaffian_inverse_batched(&Backend::CpuPfapack, &plane, m, 1, 1).unwrap();
@@ -580,8 +580,8 @@ fn resident_opt_nodal_derivatives_match_cpu_minors() {
     // QP plane 0. Every walker occupying r0 has an invalid plane 0.
     let r0 = before.5[0] as usize;
     for x in 0..2 * ns {
-        slater[r0 * 2 * ns + x] = 0.;
-        slater[x * 2 * ns + r0] = 0.;
+        slater[r0 + 2 * ns * x] = 0.;
+        slater[x + 2 * ns * r0] = 0.;
     }
     let after = observe_with(&mut backend, &mut state, Some(&slater), None);
     assert_eq!(after.5, before.5, "observation does not move walkers");

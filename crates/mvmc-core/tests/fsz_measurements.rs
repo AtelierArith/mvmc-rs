@@ -7,6 +7,8 @@ use mvmc_core::{ExpertModeData, VmcOptimizationState};
 use mvmc_expert_parsers::utils::qp_weight::init_qp_weight;
 use mvmc_expert_parsers::{GreenOneTerm, GreenTwoTerm, GutzwillerTerm, JastrowTerm, Spin};
 use num_complex::Complex64;
+#[path = "support/slater_fixture.rs"]
+mod slater_fixture;
 
 #[test]
 fn supported_fsz_native_fixture_covers_worker_processes_without_new_goldens() {
@@ -185,7 +187,9 @@ fn fsz_measurements_match_native_c_locals_and_ordered_weighted_accumulators() {
             .slater_matrix
             .slater_elm
             .as_mut_slice()
-            .copy_from_slice(&complexes(lines.next().unwrap()));
+            .copy_from_slice(&slater_fixture::column_major(complexes(
+                lines.next().unwrap(),
+            )));
         state
             .slater_matrix
             .pf_m

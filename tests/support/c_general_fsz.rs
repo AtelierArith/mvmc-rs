@@ -90,14 +90,12 @@ fn six_column_general_slater_and_derivatives_match_actual_c_fsz_kernels() {
         }
         update_slater_elm_fsz(&mut data, &mut state);
         let expected_slater = complexes(record[6]);
+        let slater = &state.slater_matrix.slater_elm;
+        let n = 2 * nsite;
+        let c_order = (0..slater.len()).map(|i| slater.get(i / (n * n), i / n % n, i % n));
         // QP Slater construction is a short signed, weighted sum.
         numerical_comparison::assert_values_close(
-            state
-                .slater_matrix
-                .slater_elm
-                .as_slice()
-                .iter()
-                .flat_map(|z| [z.re, z.im]),
+            c_order.flat_map(|z| [z.re, z.im]),
             expected_slater.iter().flat_map(|z| [z.re, z.im]),
             16.0 * f64::EPSILON,
             16.0 * f64::EPSILON,

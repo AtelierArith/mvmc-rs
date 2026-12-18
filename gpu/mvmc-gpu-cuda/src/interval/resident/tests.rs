@@ -99,7 +99,7 @@ fn delayed_updates_flush_partial_queues_and_rebuild_boundaries() {
                             let ri = cfg[walker * n + i] as usize + if i >= n / 2 { ns } else { 0 };
                             let rj = cfg[walker * n + j] as usize + if j >= n / 2 { ns } else { 0 };
                             matrices[(walker * nq + q) * n * n + i + j * n] =
-                                slater[q * 4 * ns * ns + ri * 2 * ns + rj];
+                                slater[q * 4 * ns * ns + ri + 2 * ns * rj];
                         }
                     }
                 }
@@ -253,8 +253,7 @@ fn paired_rebuild_matches_cpu_and_preserves_failed_or_masked_walkers() {
             second.copy_from_slice(first);
         }
         let cpu = pfaffian_inverse_batched(&Backend::CpuPfapack, &planes, n, nq, 1).unwrap();
-        // Slater is row-major; CPU factorization planes are column-major.
-        let slater: Vec<_> = planes.iter().map(|x| -x).collect();
+        // For the identity configuration the Slater and factorization planes coincide.
         let ele: Vec<_> = (0..g.walkers * n).map(|i| (i % g.ne) as i32).collect();
         let initial_inv = vec![0.; g.walkers * nq * n * n];
         let initial_pf = vec![1.; g.walkers * nq];
@@ -272,7 +271,7 @@ fn paired_rebuild_matches_cpu_and_preserves_failed_or_masked_walkers() {
             ele: &ele,
             inv: &initial_inv,
             pf: &initial_pf,
-            slater: &slater,
+            slater: &planes,
             weights: &weights,
             gutz: &gutz,
             jast: &jast,
@@ -323,7 +322,7 @@ fn paired_rebuild_matches_cpu_and_preserves_failed_or_masked_walkers() {
             }
             // Both the paired attempt and its conventional retry must fail on
             // a singular matrix, without publishing over the previous tables.
-            unsafe { exec.zero_bytes(exec.ptr(&r.slater)?, slater.len()*8)?; }
+            unsafe { exec.zero_bytes(exec.ptr(&r.slater)?, planes.len()*8)?; }
             resident.enqueue_rebuild(exec, &module)?;
             let mut failed_inv = vec![0.; inv.len()];
             let mut failed_pf = vec![0.; pf.len()];
@@ -358,8 +357,8 @@ fn failed_rebuild_is_latched_and_cannot_publish_results() {
     let mut slater = vec![0.0f64; 16];
     for i in 0..4 {
         for j in 0..i {
-            slater[4 * i + j] = 1.;
-            slater[4 * j + i] = -1.;
+            slater[i + 4 * j] = 1.;
+            slater[j + 4 * i] = -1.;
         }
     }
     let inv = [0., -1., 1., 0., 0., -1., 1., 0.];
@@ -466,7 +465,7 @@ fn status_codes_match_cuda_header() {
 }
 
 /// Column-major skew planes of the electron sites `cfg` (`[walker][n]`), as
-/// gathered by `interval_resident_factor` from a row-major Slater table.
+/// gathered by `interval_resident_factor` from a column-major Slater table.
 fn gather_planes(cfg: &[i32], slater: &[f64], n: usize, ns: usize, nq: usize) -> Vec<f64> {
     let (w, ne) = (cfg.len() / n, n / 2);
     let mut matrices = vec![0.; w * nq * n * n];
@@ -477,7 +476,7 @@ fn gather_planes(cfg: &[i32], slater: &[f64], n: usize, ns: usize, nq: usize) ->
                     let ri = cfg[walker * n + i] as usize + if i >= ne { ns } else { 0 };
                     let rj = cfg[walker * n + j] as usize + if j >= ne { ns } else { 0 };
                     matrices[(walker * nq + q) * n * n + i + j * n] =
-                        slater[q * 4 * ns * ns + ri * 2 * ns + rj];
+                        slater[q * 4 * ns * ns + ri + 2 * ns * rj];
                 }
             }
         }
@@ -546,8 +545,8 @@ fn accepted_hop_with_singular_candidate_plane_recovers_per_plane() {
         // occupies it exactly singular in the selected planes.
         for q in 0..if all_planes { nq } else { 1 } {
             for r in 0..2 * ns {
-                slater[q * 4 * ns * ns + ne * 2 * ns + r] = 0.;
-                slater[q * 4 * ns * ns + r * 2 * ns + ne] = 0.;
+                slater[q * 4 * ns * ns + ne + 2 * ns * r] = 0.;
+                slater[q * 4 * ns * ns + r + 2 * ns * ne] = 0.;
             }
         }
         let ele: Vec<_> = (0..w * n).map(|i| (i % ne) as i32).collect();
@@ -1131,20 +1130,20 @@ fn dense_refactor_matches_known_pfaffians_and_inverses() {
         // Independent inverses: (Q D Q^T)^-1 = Q D' Q^T with d' = -1/d.
         let mut oracles = vec![vec![0f64; n * n]; 3];
         for b in 0..count {
-            // Q = H_1 ... H_r, rows-major dense; b=0 is the identity.
+            // Q = H_1 ... H_r, column-major dense; b=0 is the identity.
             let reflections = if b == 0 { 0 } else { 3 };
             let mut q = vec![0f64; n * n];
             for i in 0..n {
-                q[i * n + i] = 1.;
+                q[i + n * i] = 1.;
             }
             for _ in 0..reflections {
                 let v: Vec<f64> = (0..n).map(|_| uniform()).collect();
                 let vv = v.iter().map(|x| x * x).sum::<f64>();
                 // Q <- Q (I - 2 v v^T / v^T v)
                 for i in 0..n {
-                    let dot = (0..n).map(|k| q[i * n + k] * v[k]).sum::<f64>();
+                    let dot = (0..n).map(|k| q[i + n * k] * v[k]).sum::<f64>();
                     for j in 0..n {
-                        q[i * n + j] -= 2. * dot * v[j] / vv;
+                        q[i + n * j] -= 2. * dot * v[j] / vv;
                     }
                 }
             }
@@ -1164,19 +1163,19 @@ fn dense_refactor_matches_known_pfaffians_and_inverses() {
                     let mut x = 0.;
                     for k in 0..n / 2 {
                         x += ds[k]
-                            * (q[i * n + 2 * k] * q[j * n + 2 * k + 1]
-                                - q[i * n + 2 * k + 1] * q[j * n + 2 * k]);
+                            * (q[i + n * (2 * k)] * q[j + n * (2 * k + 1)]
+                                - q[i + n * (2 * k + 1)] * q[j + n * (2 * k)]);
                     }
-                    a[i * n + j] = x;
+                    a[i + n * j] = x;
                 }
             }
             if b < 3 {
                 for i in 0..n {
                     for j in 0..n {
-                        oracles[b][i * n + j] = (0..n / 2)
+                        oracles[b][i + n * j] = (0..n / 2)
                             .map(|k| {
-                                -(q[i * n + 2 * k] * q[j * n + 2 * k + 1]
-                                    - q[i * n + 2 * k + 1] * q[j * n + 2 * k])
+                                -(q[i + n * (2 * k)] * q[j + n * (2 * k + 1)]
+                                    - q[i + n * (2 * k + 1)] * q[j + n * (2 * k)])
                                     / ds[k]
                             })
                             .sum::<f64>();
@@ -1185,10 +1184,10 @@ fn dense_refactor_matches_known_pfaffians_and_inverses() {
             }
             for i in 0..n {
                 for j in 0..n {
-                    table[b * n * n + i * n + j] = if b == 3 {
+                    table[b * n * n + i + n * j] = if b == 3 {
                         0.
                     } else {
-                        0.5 * (a[i * n + j] - a[j * n + i])
+                        0.5 * (a[i + n * j] - a[j + n * i])
                     };
                 }
             }
@@ -1250,11 +1249,11 @@ fn dense_refactor_matches_known_pfaffians_and_inverses() {
                 .fold(0f64, f64::max)
         };
         for b in 0..3 {
-            // Column-major A(r,c) = table[r*n+c] (identity sites, skew table);
+            // Column-major A(r,c) = table[r+c*n] (identity sites, skew table);
             // X = -inv is the published A^-1.
-            let a = |r: usize, c: usize| table[b * n * n + r * n + c];
+            let a = |r: usize, c: usize| table[b * n * n + r + n * c];
             let x = |r: usize, c: usize| -inv[b * n * n + r + c * n];
-            let oracle = |r: usize, c: usize| oracles[b][r * n + c];
+            let oracle = |r: usize, c: usize| oracles[b][r + n * c];
             let residual =
                 infnorm(&|r, c| (0..n).map(|k| a(r, k) * x(k, c)).sum::<f64>() - f64::from(r == c))
                     / (infnorm(&a) * infnorm(&x));
@@ -1352,7 +1351,7 @@ fn mixed_singular_rebuild_publishes_valid_planes() {
         let full = 2 * ns;
         let mut q = vec![0f64; full * full];
         for i in 0..full {
-            q[i * full + i] = 1.;
+            q[i + full * i] = 1.;
         }
         for _ in 0..4 {
             let v: Vec<f64> = (0..full)
@@ -1360,9 +1359,9 @@ fn mixed_singular_rebuild_publishes_valid_planes() {
                 .collect();
             let vv = v.iter().map(|x| x * x).sum::<f64>();
             for i in 0..full {
-                let dot = (0..full).map(|k| q[i * full + k] * v[k]).sum::<f64>();
+                let dot = (0..full).map(|k| q[i + full * k] * v[k]).sum::<f64>();
                 for j in 0..full {
-                    q[i * full + j] -= 2. * dot * v[j] / vv;
+                    q[i + full * j] -= 2. * dot * v[j] / vv;
                 }
             }
         }
@@ -1370,10 +1369,10 @@ fn mixed_singular_rebuild_publishes_valid_planes() {
         let mut a = vec![0f64; full * full];
         for i in 0..full {
             for j in 0..full {
-                a[i * full + j] = (0..full / 2)
+                a[i + full * j] = (0..full / 2)
                     .map(|k| {
-                        q[i * full + 2 * k] * q[j * full + 2 * k + 1]
-                            - q[i * full + 2 * k + 1] * q[j * full + 2 * k]
+                        q[i + full * (2 * k)] * q[j + full * (2 * k + 1)]
+                            - q[i + full * (2 * k + 1)] * q[j + full * (2 * k)]
                     })
                     .sum::<f64>();
             }
@@ -1381,7 +1380,7 @@ fn mixed_singular_rebuild_publishes_valid_planes() {
         let mut slater = vec![0f64; nq * full * full];
         for i in 0..full {
             for j in 0..full {
-                slater[i * full + j] = 0.5 * (a[i * full + j] - a[j * full + i]);
+                slater[i + full * j] = 0.5 * (a[i + full * j] - a[j + full * i]);
             }
         }
         // Random distinct sites per spin and walker (partial Fisher-Yates).
@@ -1544,8 +1543,8 @@ fn lanczos_repair_growth_and_zero_recovery() {
         for (q, a, b) in [(0, old, 1.), (1, 1., end)] {
             for (i, x) in [(0, a), (1, b)] {
                 let j = 2 + if exchange { 1 - i } else { 0 };
-                slater[q * 16 + i * 4 + j] = x;
-                slater[q * 16 + j * 4 + i] = -x;
+                slater[q * 16 + i + 4 * j] = x;
+                slater[q * 16 + j + 4 * i] = -x;
             }
         }
         let factor = |cfg: &[i32]| {
