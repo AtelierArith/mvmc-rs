@@ -88,7 +88,7 @@ extern "C" __global__ void interval_resident_factor(
   if (check_initial) {
     // A rounded nonzero pivot at a node can yield a finite but unusable
     // inverse. Check the unit diagonal of A A^-1 before initializing the
-    // first Lanczos walk. gamma_n bounds rounding in the n-term dot.
+    // Lanczos or single-plane Opt walk. gamma_n bounds rounding in the n-term dot.
     __syncthreads();
     const double nu = n * (1. / 9007199254740992.);
     const double gamma = nu / (1. - nu);

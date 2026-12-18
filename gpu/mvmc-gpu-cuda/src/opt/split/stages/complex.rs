@@ -130,6 +130,10 @@ fn two_gpu_complex_direct_stages() {
 #[ignore = "requires two CUDA devices for complex weighted SR"]
 fn two_gpu_complex_global_weights() {
     let path = tests::complex_input("two-gpu-complex-weights", 1, 1, true);
+    check_global_weights(path);
+}
+
+pub(super) fn check_global_weights(path: std::path::PathBuf) {
     let cfg = OptConfig {
         nsteps: 1,
         samples_per_walker: 3,

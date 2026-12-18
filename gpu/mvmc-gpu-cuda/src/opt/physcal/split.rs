@@ -5,6 +5,7 @@
 use super::*;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 use crate::opt::partition::sample;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 use mvmc_core::parallel::partition_range;
 use std::{ops::Range, sync::mpsc::sync_channel};
 use tenferro_ext::raw_exec::DeviceExchange;
@@ -151,19 +152,11 @@ impl Worker {
         rank: usize,
         walkers: usize,
     ) -> Result<Self, String> {
-        let owned = if model.nq == 1 {
-            0..1
-        } else {
-            partition_range(model.nq, 2, rank)
-        };
+        let owned = partition::planes(model.nq, rank);
         let mut live = State::prepare_with_derivatives(engine, model, config, false)?;
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
-        let packet = with_raw_exec(engine, "split.packet", |exec| {
-            let planes = if live.model.nq == 1 { 0 } else { live.model.nq };
-            exec.alloc_f64(planes * walkers * live.model.lanes())
-        })
-        .map_err(|e| e.to_string())?;
+        let packet = partition::packet(engine, &live.model, walkers)?;
         let shard = measure::Shard::prepare(engine, live.model.clone(), config, rank, walkers)?;
         Ok(Self {
             live,

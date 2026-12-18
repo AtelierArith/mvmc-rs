@@ -1258,7 +1258,9 @@ fn two_gpu_pair_refactor_trajectory() {
 }
 
 mod complex;
+mod one_plane;
 pub(super) use complex::complex_input;
+pub(super) use one_plane::one_plane_input;
 
 mod backflow;
 mod fsz;

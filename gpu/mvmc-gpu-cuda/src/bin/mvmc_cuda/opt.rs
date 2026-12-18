@@ -13,8 +13,8 @@ Without --seed a negative RndSeed selects Unix seconds and prints the seed for r
 Canonical only: --samples-per-walker N (positive, default 1).
 NSplitSize=2 uses --device and the next visible device for real or complex direct Opt
 including BackFlow. Normal orbitals allow paths 0-2 and 4-6, general orbitals 0-5.
-At least two walkers and two planes are required. Each interval adds one
-sample per walker to the shared SR step.
+At least two walkers are required. Both GPUs evaluate a single projection
+plane locally. Each interval adds one sample per walker to the shared SR step.
 Mixed local spins allow paths 1 and 2, plus 3 for KondoGC. Pure spins require 2.
 Real RBM requires path 0 or 1. DH2 and DH4 are supported.
 Twist operators are measured in PhysCal only.
