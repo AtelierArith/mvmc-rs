@@ -32,8 +32,10 @@ struct ResidentBackflow {
     int width = fsz ? 2 * ns : ns;
     int u = fsz ? k + s * ns : (s == 0 ? k : l);
     int v = fsz ? l + t * ns : (s == 0 ? l : k);
-    const int a = orb[2 * (u * width + v)];
-    sign *= orb[2 * (u * width + v) + 1];
+    // Model packs interleaved (parameter, sign) pairs in Slater plane order.
+    const size_t slot = 2 * (u + (size_t)width * v);
+    const int a = orb[slot];
+    sign *= orb[slot + 1];
     rcx coefficient = p < 0 ? rc(1., 0.) : params[p];
     if (p == data[0]) coefficient.im = 0.;
     if (derivative < 0) return rc_scale(rc_mul(coefficient, params[a]), sign);
