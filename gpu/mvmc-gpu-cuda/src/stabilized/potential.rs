@@ -51,7 +51,7 @@ pub(crate) fn pack(
     let mut pairs = vec![Vec::new(); l.n_jastrow + l.n_spinjastrow];
     for i in 0..ns {
         for j in i + 1..ns {
-            let charge = data.jastrow_idx.get(i).and_then(|row| row.get(j));
+            let charge = data.jastrow_idx.get(i, j);
             let spin = data.spinjastrow_idx.get(i + ns * j);
             for (classes, index) in [(0..l.n_jastrow, charge), (l.n_jastrow..pairs.len(), spin)] {
                 if let Some(&k) = index.filter(|&&k| k >= 0 && !classes.is_empty()) {
@@ -137,7 +137,7 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
         value: C::from(-0.31),
         is_complex: false,
     }];
-    data.jastrow_idx = vec![vec![0; ns]; ns];
+    data.jastrow_idx = mvmc_expert_parsers::IndexTable::filled(ns, 0);
     data.spinjastrow_idx = vec![-1; ns * ns];
     data.spinjastrow_idx[ns] = 0;
     data.spinjastrow_idx[ns * ns - 2] = 1;

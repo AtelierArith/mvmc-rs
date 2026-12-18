@@ -24,8 +24,8 @@ pub(super) fn spin_symmetry(data: &ExpertModeData) -> Result<(bool, bool), Strin
         .as_ref()
         .ok_or("missing GC orbital signs")?;
     let entry = |i: usize, j: usize| {
-        let k = *indices.get(i)?.get(j)?;
-        let sign = *signs.get(i)?.get(j)?;
+        let k = *indices.get(i, j)?;
+        let sign = *signs.get(i, j)?;
         let z = *data.slater_params.get(k as usize)?;
         (matches!(sign, -1 | 1) && z.is_finite()).then_some(z * sign as f64)
     };

@@ -79,13 +79,13 @@ pub fn update_slater_elm(data: &mut ExpertModeData, state: &mut VmcOptimizationS
                         continue;
                     }
                     let qpsgn = sgni * sgnj;
-                    let idx_ij = orb_idx[tri][trj];
-                    let idx_ji = orb_idx[trj][tri];
+                    let idx_ij = orb_idx[(tri, trj)];
+                    let idx_ji = orb_idx[(trj, tri)];
                     if idx_ij < 0 || idx_ji < 0 {
                         continue;
                     }
-                    let sgn_ij = orb_sgn[tri][trj] * qpsgn;
-                    let sgn_ji = orb_sgn[trj][tri] * qpsgn;
+                    let sgn_ij = orb_sgn[(tri, trj)] * qpsgn;
+                    let sgn_ji = orb_sgn[(trj, tri)] * qpsgn;
                     let slt_ij = slater[idx_ij as usize] * sgn_ij as f64;
                     let slt_ji = slater[idx_ji as usize] * sgn_ji as f64;
 
@@ -171,11 +171,11 @@ pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizat
                             let rsj = rj + sj * n_site;
                             let tri_s = tri + si * n_site;
                             let trj_s = trj + sj * n_site;
-                            let idx_ij = orbital_idx[tri_s][trj_s];
-                            let idx_ji = orbital_idx[trj_s][tri_s];
+                            let idx_ij = orbital_idx[(tri_s, trj_s)];
+                            let idx_ji = orbital_idx[(trj_s, tri_s)];
                             let slt_ij = if idx_ij >= 0 && (idx_ij as usize) < slater.len() {
                                 slater[idx_ij as usize]
-                                    * orbital_sgn[tri_s][trj_s] as f64
+                                    * orbital_sgn[(tri_s, trj_s)] as f64
                                     * sgni as f64
                                     * sgnj as f64
                             } else {
@@ -183,7 +183,7 @@ pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizat
                             };
                             let slt_ji = if idx_ji >= 0 && (idx_ji as usize) < slater.len() {
                                 slater[idx_ji as usize]
-                                    * orbital_sgn[trj_s][tri_s] as f64
+                                    * orbital_sgn[(trj_s, tri_s)] as f64
                                     * sgni as f64
                                     * sgnj as f64
                             } else {
@@ -198,7 +198,7 @@ pub fn update_slater_elm_fsz(data: &mut ExpertModeData, state: &mut VmcOptimizat
     );
 }
 
-type OrbitalMatrix<'a> = Cow<'a, [Vec<i64>]>;
+type OrbitalMatrix<'a> = Cow<'a, mvmc_expert_parsers::IndexTable>;
 
 pub(crate) fn build_orbital_idx_sgn_matrices_fsz(
     data: &ExpertModeData,
@@ -206,7 +206,7 @@ pub(crate) fn build_orbital_idx_sgn_matrices_fsz(
 ) -> (OrbitalMatrix<'_>, OrbitalMatrix<'_>, Vec<Complex64>) {
     debug_assert_eq!(n_site, data.modpara.nsite.max(0) as usize);
     let (orbital_idx, orbital_sgn) = match (&data.orbital_idx_matrix, &data.orbital_sgn_matrix) {
-        (Some(idx), Some(sgn)) => (Cow::Borrowed(idx.as_slice()), Cow::Borrowed(sgn.as_slice())),
+        (Some(idx), Some(sgn)) => (Cow::Borrowed(idx), Cow::Borrowed(sgn)),
         _ => {
             let (idx, sgn) = data.build_orbital_matrices();
             (Cow::Owned(idx), Cow::Owned(sgn))
@@ -346,20 +346,20 @@ mod tests {
                 sign: -1,
             }];
             let (indices, signs, values) = build_orbital_idx_sgn_matrices_fsz(&data, 2);
-            assert_eq!(indices[2][3], 1);
-            assert_eq!(indices[3][2], 1);
-            assert_eq!(indices[0][3], 0);
+            assert_eq!(indices[(2, 3)], 1);
+            assert_eq!(indices[(3, 2)], 1);
+            assert_eq!(indices[(0, 3)], 0);
             assert_eq!(values[1], Complex64::new(0.3, 0.2));
             if nmp > 0 {
-                for (i, row) in signs.iter().enumerate() {
-                    for (j, &sign) in row.iter().enumerate() {
+                for (i, row) in signs.rows().enumerate() {
+                    for (j, &sign) in row.enumerate() {
                         assert_eq!(sign, (j as i64 - i as i64).signum());
                     }
                 }
             } else {
-                assert_eq!(signs[2][3], -1);
-                assert_eq!(signs[3][2], 1);
-                assert_eq!(signs[0][3], 0);
+                assert_eq!(signs[(2, 3)], -1);
+                assert_eq!(signs[(3, 2)], 1);
+                assert_eq!(signs[(0, 3)], 0);
             }
             data.modpara.nsp_gauss_leg = 1;
             data.para_qp_trans = vec![Complex64::new(1.0, 0.0)];
@@ -450,10 +450,10 @@ mod tests {
             })
             .collect();
         let (indices, signs, _) = build_orbital_idx_sgn_matrices_fsz(&data, 2);
-        assert_eq!(indices[0][3], 1);
-        assert_eq!(indices[3][0], 1);
-        assert_eq!(signs[3][0], -1);
-        assert_eq!(indices[0][1], 7);
-        assert_eq!(indices[2][3], 8);
+        assert_eq!(indices[(0, 3)], 1);
+        assert_eq!(indices[(3, 0)], 1);
+        assert_eq!(signs[(3, 0)], -1);
+        assert_eq!(indices[(0, 1)], 7);
+        assert_eq!(indices[(2, 3)], 8);
     }
 }

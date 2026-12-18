@@ -286,8 +286,8 @@ fn gc_refinement_uses_both_spins_at_the_highest_site() {
         data.modpara.nmp_trans = 1;
         data.modpara.nsp_gauss_leg = 1;
         data.para_qp_trans = vec![C::ONE];
-        data.orbital_idx_matrix = Some(vec![vec![0; n]; n]);
-        data.orbital_sgn_matrix = Some(vec![vec![1; n]; n]);
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::filled(n, 0));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(n, 1));
         crate::qp::init_qp_weight(&mut data);
         data.coulomb_intra_terms.push(CoulombIntraTerm {
             site: n as i64 - 1,

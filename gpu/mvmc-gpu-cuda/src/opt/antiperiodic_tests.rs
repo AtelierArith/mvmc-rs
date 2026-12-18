@@ -75,8 +75,8 @@ fn check_square_signs(path: std::path::PathBuf, sites: usize, negative: usize) {
                     let (i, a) = mvmc_core::qp::translated_site(&expected, r, 0, q / 8, true);
                     let (j, b) = mvmc_core::qp::translated_site(&expected, s, 0, q / 8, true);
                     let k = r + model.ns * (s + model.ns * q);
-                    assert_eq!(model.sa[k], (signs[i][j] * a * b) as i32);
-                    assert_eq!(model.sb[k], (signs[j][i] * a * b) as i32);
+                    assert_eq!(model.sa[k], (signs[(i, j)] * a * b) as i32);
+                    assert_eq!(model.sb[k], (signs[(j, i)] * a * b) as i32);
                 }
             }
         }
@@ -289,8 +289,8 @@ fn resident_antiperiodic_tables_preserve_input_signs() {
                     let (i, a) = mvmc_core::qp::translated_site(&data, r, 0, q / nsp, true);
                     let (j, b) = mvmc_core::qp::translated_site(&data, s, 0, q / nsp, true);
                     let k = r + model.ns * (s + model.ns * q);
-                    assert_eq!(model.sa[k], (os[i][j] * a * b) as i32);
-                    assert_eq!(model.sb[k], (os[j][i] * a * b) as i32);
+                    assert_eq!(model.sa[k], (os[(i, j)] * a * b) as i32);
+                    assert_eq!(model.sb[k], (os[(j, i)] * a * b) as i32);
                     negative += usize::from(a * b < 0);
                 }
             }
@@ -351,8 +351,8 @@ fn resident_antiperiodic_fsz_and_opttrans_tables_preserve_signs() {
                         );
                         let (i, j) = (i + r / model.ns * model.ns, j + s / model.ns * model.ns);
                         let k = r + width * (s + width * q);
-                        assert_eq!(model.sa[k], (os[i][j] * a * b) as i32);
-                        assert_eq!(model.sb[k], (os[j][i] * a * b) as i32);
+                        assert_eq!(model.sa[k], (os[(i, j)] * a * b) as i32);
+                        assert_eq!(model.sb[k], (os[(j, i)] * a * b) as i32);
                         negative += usize::from(a * b < 0);
                     }
                 }

@@ -1509,10 +1509,10 @@ fn transfer_cache_signature(data: &ExpertModeData, all_complex: bool) -> u64 {
     for &index in &data.gutzwiller_idx {
         mix(index as u64);
     }
-    mix(data.jastrow_idx.len() as u64);
+    mix(data.jastrow_idx.size() as u64);
     mix(data.n_jastrow_idx as u64);
     mix(data.spinjastrow_params.len() as u64);
-    for row in &data.jastrow_idx {
+    for row in data.jastrow_idx.rows() {
         mix(row.len() as u64);
         for &index in row {
             mix(index as u64);
@@ -1559,13 +1559,7 @@ pub(crate) fn refresh_transfer_cache(data: &ExpertModeData, state: &mut VmcOptim
         && data.doublon_holon_4site_indices.is_empty()
         && data.doublon_holon_4site_params.is_empty()
         && (data.n_gutzwiller_idx == 0 || data.gutzwiller_idx.len() >= n_site)
-        && (data.n_jastrow_idx == 0
-            || (data.jastrow_idx.len() >= n_site
-                && data
-                    .jastrow_idx
-                    .iter()
-                    .take(n_site)
-                    .all(|row| row.len() >= n_site)));
+        && (data.n_jastrow_idx == 0 || data.jastrow_idx.size() >= n_site);
     state.transfer_cache.terms = data
         .transfer_terms
         .iter()
@@ -1615,9 +1609,7 @@ fn build_direct_projection_tables(
         || ng > data.gutzwiller_terms.len()
         || nj > data.jastrow_terms.len()
         || (ng > 0 && data.gutzwiller_idx.len() < n)
-        || (nj > 0
-            && (data.jastrow_idx.len() < n
-                || data.jastrow_idx.iter().take(n).any(|row| row.len() < n)))
+        || (nj > 0 && data.jastrow_idx.size() < n)
     {
         return None;
     }
@@ -1641,7 +1633,7 @@ fn build_direct_projection_tables(
                 if row == col {
                     continue;
                 }
-                let index = data.jastrow_idx[row.min(col)][row.max(col)];
+                let index = data.jastrow_idx[(row.min(col), row.max(col))];
                 if index >= 0 && (index as usize) < nj {
                     jastrow[row + n * col] = data.jastrow_terms[index as usize].value.re;
                 }

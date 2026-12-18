@@ -128,16 +128,16 @@ extern "C" __global__ void probe_wide(const double* p, double* output) {
         // triplet under the antiparallel S=1 projector.
         data.para_qp_trans = vec![C::ONE, -C::ONE];
         data.slater_params = vec![C::ZERO, C::ONE];
-        data.orbital_idx_matrix = Some(
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(
             (0..4)
                 .map(|i| (0..4).map(|j| i64::from(i != j)).collect())
                 .collect(),
-        );
-        data.orbital_sgn_matrix = Some(
+        ));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(
             (0..4)
                 .map(|i| (0..4).map(|j| if i > j { -1 } else { 1 }).collect())
                 .collect(),
-        );
+        ));
         data.gutzwiller_terms.push(GutzwillerTerm {
             site: 0,
             value: C::from(0.23),

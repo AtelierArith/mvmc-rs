@@ -663,12 +663,12 @@ mod tests {
             is_complex: false,
         });
         data.n_jastrow_idx = 1;
-        data.jastrow_idx = vec![
+        data.jastrow_idx = mvmc_expert_parsers::IndexTable::from_rows(vec![
             vec![-1, 0, 0, 0],
             vec![0, -1, 0, 0],
             vec![0, 0, -1, 0],
             vec![0, 0, 0, -1],
-        ];
+        ]);
         data.jastrow_terms.push(JastrowTerm {
             site1: 0,
             site2: 1,

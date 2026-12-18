@@ -11,8 +11,8 @@ fn setup(n: usize) -> (ExpertModeData, VmcOptimizationState) {
     data.modpara.nmp_trans = 1;
     data.modpara.nsp_gauss_leg = 1;
     data.para_qp_trans = vec![1.0.into()];
-    data.orbital_idx_matrix = Some(vec![vec![0; n]; n]);
-    data.orbital_sgn_matrix = Some(vec![vec![1; n]; n]);
+    data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::filled(n, 0));
+    data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(n, 1));
     init_qp_weight(&mut data);
     let state = VmcOptimizationState::zeros(n, 1, 0, 1, 1, 1, true, false);
     (data, state)

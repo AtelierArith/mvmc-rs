@@ -30,7 +30,7 @@ fn data(case: &str) -> ExpertModeData {
     d.n_gutzwiller_idx = 1;
     d.n_jastrow_idx = 1;
     d.gutzwiller_idx = vec![0; 4];
-    d.jastrow_idx = vec![vec![0; 4]; 4];
+    d.jastrow_idx = mvmc_expert_parsers::IndexTable::filled(4, 0);
     d.gutzwiller_terms = (0..4)
         .map(|site| GutzwillerTerm {
             site,

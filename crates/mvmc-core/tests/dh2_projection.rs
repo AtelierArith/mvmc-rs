@@ -21,12 +21,12 @@ fn model() -> ExpertModeData {
         })
         .collect();
     d.n_jastrow_idx = 4;
-    d.jastrow_idx = vec![
+    d.jastrow_idx = mvmc_expert_parsers::IndexTable::from_rows(vec![
         vec![-1, 0, 1, 2],
         vec![0, -1, 2, 1],
         vec![1, 2, -1, 0],
         vec![2, 1, 0, -1],
-    ];
+    ]);
     d.jastrow_terms = (0..3)
         .map(|i| JastrowTerm {
             site1: 0,

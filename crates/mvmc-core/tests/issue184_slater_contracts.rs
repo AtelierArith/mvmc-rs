@@ -31,11 +31,11 @@ fn declared_slater_slots_and_duplicate_mapping_preserve_coefficients() {
         data.ensure_orbital_idx_matrix();
         let idx = data.orbital_idx_matrix.as_ref().unwrap();
         let signs = data.orbital_sgn_matrix.as_ref().unwrap();
-        assert_eq!(idx.len(), 3);
-        assert!(idx.iter().all(|row| row.len() == 3));
-        assert_eq!((idx[0][1], idx[1][2], idx[2][0]), (0, 2, 2));
+        assert_eq!(idx.size(), 3);
+        assert!(idx.rows().all(|row| row.len() == 3));
+        assert_eq!((idx[(0, 1)], idx[(1, 2)], idx[(2, 0)]), (0, 2, 2));
         assert_eq!(
-            (signs[0][1], signs[1][2], signs[2][0]),
+            (signs[(0, 1)], signs[(1, 2)], signs[(2, 0)]),
             (1, if nmp < 0 { -1 } else { 1 }, 1)
         );
         assert_eq!(data.slater_params, before);
@@ -49,8 +49,14 @@ fn supplied_orbital_cache_is_preserved_and_missing_weights_leave_state_unchanged
     // state, not data-cache atomicity (the cache is prepared before the return).
     let mut data = ExpertModeData::new();
     data.modpara.nsite = 2;
-    data.orbital_idx_matrix = Some(vec![vec![0, 0], vec![0, 0]]);
-    data.orbital_sgn_matrix = Some(vec![vec![1, -1], vec![-1, 1]]);
+    data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(vec![
+        vec![0, 0],
+        vec![0, 0],
+    ]));
+    data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(vec![
+        vec![1, -1],
+        vec![-1, 1],
+    ]));
     let indices = data.orbital_idx_matrix.clone();
     let signs = data.orbital_sgn_matrix.clone();
     assert!(data.qp_weights.is_none());

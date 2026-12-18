@@ -47,9 +47,7 @@ fn projection_terms(data: &ExpertModeData, sites: usize) -> Result<Vec<[i32; 3]>
         return Err(invalid("GC endpoints require real DH projections"));
     }
     if layout.n_gutzwiller != 0 && data.gutzwiller_idx.len() != sites
-        || layout.n_jastrow != 0
-            && (data.jastrow_idx.len() != sites
-                || data.jastrow_idx.iter().any(|row| row.len() != sites))
+        || layout.n_jastrow != 0 && data.jastrow_idx.size() != sites
         || layout.n_spinjastrow != 0 && data.spinjastrow_idx.len() != sites * sites
     {
         return Err(invalid("GC projection index dimensions mismatch"));
@@ -74,7 +72,7 @@ fn projection_terms(data: &ExpertModeData, sites: usize) -> Result<Vec<[i32; 3]>
                 push(
                     i,
                     j,
-                    data.jastrow_idx[i][j],
+                    data.jastrow_idx[(i, j)],
                     layout.n_jastrow,
                     layout.jastrow_offset,
                 )?;

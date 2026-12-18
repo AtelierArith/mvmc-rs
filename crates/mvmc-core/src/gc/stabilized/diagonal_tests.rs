@@ -9,8 +9,8 @@ fn one_site(up: f64, down: f64, intra: f64) -> (ExpertModeData, VmcOptimizationS
     data.modpara.nmp_trans = 1;
     data.modpara.nsp_gauss_leg = 1;
     data.para_qp_trans = vec![C::ONE];
-    data.orbital_idx_matrix = Some(vec![vec![0]]);
-    data.orbital_sgn_matrix = Some(vec![vec![1]]);
+    data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::filled(1, 0));
+    data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(1, 1));
     crate::qp::init_qp_weight(&mut data);
     for (spin, value) in [(Spin::Up, up), (Spin::Down, down)] {
         data.transfer_terms.push(TransferTerm {

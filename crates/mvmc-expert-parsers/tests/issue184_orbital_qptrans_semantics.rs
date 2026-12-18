@@ -64,13 +64,13 @@ fn normal_and_general_orbital_signs_follow_complete_c_reader_contract() {
         let bundle = Bundle::new(4, nmp, "Orbital", &definition);
         let data = bundle.parse();
         let (_, signs) = data.build_orbital_matrices();
-        assert_eq!(signs.len(), 4);
-        assert!(signs.iter().all(|row| row.len() == 4));
-        assert_eq!(signs[0][0], 1);
-        assert_eq!(signs[0][1], if nmp > 0 { 1 } else { -1 });
-        assert_eq!(signs[1][2], 1);
+        assert_eq!(signs.size(), 4);
+        assert!(signs.rows().all(|row| row.len() == 4));
+        assert_eq!(signs[(0, 0)], 1);
+        assert_eq!(signs[(0, 1)], if nmp > 0 { 1 } else { -1 });
+        assert_eq!(signs[(1, 2)], 1);
         if nmp > 0 {
-            assert!(signs.iter().flatten().all(|&sign| sign == 1));
+            assert!(signs.rows().flatten().all(|&sign| sign == 1));
         }
     }
     // C GetInfoOrbitalGeneral requires all six upper-triangle pairs for Nsite2.
@@ -94,14 +94,14 @@ fn normal_and_general_orbital_signs_follow_complete_c_reader_contract() {
         let bundle = Bundle::new(2, nmp, "OrbitalGeneral", &definition);
         let data = bundle.parse();
         let (_, signs) = data.build_orbital_matrices();
-        assert_eq!(signs.len(), 4);
-        assert!(signs.iter().all(|row| row.len() == 4));
-        assert_eq!(signs[0][1], 1);
-        assert_eq!(signs[1][0], -1);
-        assert_eq!(signs[2][3], if nmp > 0 { 1 } else { -1 });
-        for (i, row) in signs.iter().enumerate() {
-            for (j, &sign) in row.iter().enumerate().skip(i + 1) {
-                assert_eq!(signs[j][i], -sign);
+        assert_eq!(signs.size(), 4);
+        assert!(signs.rows().all(|row| row.len() == 4));
+        assert_eq!(signs[(0, 1)], 1);
+        assert_eq!(signs[(1, 0)], -1);
+        assert_eq!(signs[(2, 3)], if nmp > 0 { 1 } else { -1 });
+        for (i, row) in signs.rows().enumerate() {
+            for (j, &sign) in row.enumerate().skip(i + 1) {
+                assert_eq!(signs[(j, i)], -sign);
             }
         }
     }
@@ -152,9 +152,9 @@ fn original_heisenberg_sixteen_site_orbital_sample_has_periodic_signs() {
     assert_eq!(data.orbital_terms.len(), 16 * 16);
     assert_eq!(data.modpara.n_orbital_idx, 64);
     let (_, signs) = data.build_orbital_matrices();
-    assert_eq!(signs.len(), 16);
-    assert!(signs.iter().all(|row| row.len() == 16));
-    assert!(signs.iter().flatten().all(|&sign| sign == 1));
+    assert_eq!(signs.size(), 16);
+    assert!(signs.rows().all(|row| row.len() == 16));
+    assert!(signs.rows().flatten().all(|&sign| sign == 1));
 }
 
 #[test]

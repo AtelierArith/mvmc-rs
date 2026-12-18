@@ -68,7 +68,7 @@ fn complete_six_column_general_rows_flags_and_matrices_match_c() {
             .orbital_idx_matrix
             .as_ref()
             .unwrap()
-            .iter()
+            .rows()
             .flatten()
             .copied()
             .collect();
@@ -76,7 +76,7 @@ fn complete_six_column_general_rows_flags_and_matrices_match_c() {
             .orbital_sgn_matrix
             .as_ref()
             .unwrap()
-            .iter()
+            .rows()
             .flatten()
             .copied()
             .collect();
