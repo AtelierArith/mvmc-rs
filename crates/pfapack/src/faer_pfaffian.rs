@@ -1,6 +1,6 @@
-//! Non-destructive panelized Pfaffians with reusable caller-owned scratch.
+//! Panelized Pfaffians with reusable caller-owned scratch.
 //!
-//! The strict lower triangle is authoritative. Complex matrices must satisfy
+//! The sampler adapter accepts strict upper entries. Complex matrices must satisfy
 //! `A[j,i] = -A[i,j]`, without conjugation. Unlike the scalar reference API,
 //! odd dimensions, zero pivots and numerical failures are explicit errors.
 //! Sequential execution avoids creating a competing team inside QP workers.
@@ -70,29 +70,6 @@ impl ComplexPfaffianWorkspace {
     }
 }
 
-/// Which strict triangle of the compact column-major input defines the skew matrix.
-///
-/// colmat reads a strict lower triangle. [`Triangle::Upper`] presents the transposed view to it
-/// (no copy): with `U` the skew matrix defined by the strict upper triangle, colmat factors
-/// `U^T = -U`, so the Pfaffian is corrected by `Pf(-U) = (-1)^(n/2) Pf(U)` (an exact sign
-/// flip) and the inverse output is `(-U)^-1 = U^-T = -U^-1`. This is the triangle the
-/// reference PfaPack `UPLO = 'U'` routines (and C mVMC) read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Triangle {
-    /// Strict lower triangle of `A`; outputs `Pf(A)` and `A^-1`.
-    Lower,
-    /// Strict upper triangle of `U`; outputs `Pf(U)` and `U^-T = -U^-1`.
-    Upper,
-}
-
-fn input_matrix<T>(a: &[T], n: usize, triangle: Triangle) -> MatRef<'_, T> {
-    let matrix = MatRef::from_column_major_slice(a, n, n);
-    match triangle {
-        Triangle::Lower => matrix,
-        Triangle::Upper => matrix.transpose(),
-    }
-}
-
 // The provider retains paired factors and uses its triangular inverse/GEMM.
 // One reusable scratch allocation covers the complete rebuild; no second
 // factorization, inverse skew projection or team construction is needed.
@@ -121,34 +98,75 @@ macro_rules! inverse_workspace {
                 self.n
             }
 
-            /// Compute the Pfaffian and an inverse from one strict triangle of `a`.
-            ///
-            /// `a` and `out` are compact column-major. The chosen [`Triangle`]
-            /// defines both outputs (see there for the `Upper` inverse sign).
-            /// Input is preserved; `out` is unspecified on error. Nonfinite
-            /// inverses are errors even when the Pfaffian itself is finite.
-            /// Panics unless both slices have exactly `n*n` entries.
+            /// Compute Pf(A) and A^-1 from the strict lower triangle.
+            /// Both buffers are compact column-major with n*n entries.
+            /// The input is preserved. The output is unspecified on error.
             pub fn compute(
                 &mut self,
                 a: &[$scalar],
                 out: &mut [$scalar],
-                triangle: Triangle,
             ) -> Result<$scalar, PfaffianError> {
                 let n = self.n;
                 assert_eq!(a.len(), n * n);
                 assert_eq!(out.len(), n * n);
-                let value = pfaffian_inverse(
-                    input_matrix(a, n, triangle),
+                pfaffian_inverse(
+                    MatRef::from_column_major_slice(a, n, n),
                     MatMut::from_column_major_slice_mut(out, n, n),
                     Par::Seq,
                     MemStack::new(&mut self.memory),
-                )?;
-                // Pf(-U) = (-1)^(n/2) Pf(U): undo the sign of the transposed view.
-                Ok(if triangle == Triangle::Upper && (n / 2) % 2 == 1 {
-                    -value
-                } else {
-                    value
-                })
+                )
+            }
+
+            /// Return Pf(A) and replace A with A^-1, negated for the sampler.
+            ///
+            /// C uses the strict upper triangle. Expand its skew counterpart
+            /// into the strict lower triangle read by colmat, without conjugation.
+            /// Both scratch planes and the input have n*n column-major entries.
+            /// The caller can reject the result before publication via `accept`.
+            /// Failure leaves the complete input intact for C-order recovery.
+            pub fn rebuild_upper<const NEGATIVE_INVERSE: bool>(
+                &mut self,
+                plane: &mut [$scalar],
+                lower: &mut [$scalar],
+                inverse: &mut [$scalar],
+                accept: impl FnOnce($scalar) -> bool,
+            ) -> Result<$scalar, PfaffianError> {
+                let n = self.n;
+                assert_eq!(plane.len(), n * n);
+                assert_eq!(lower.len(), n * n);
+                // Read four source columns in parallel so that both the input
+                // streams and each four-entry destination run are contiguous.
+                let mut first = 0;
+                while first + 4 <= n {
+                    let src = &plane[first * n..(first + 4) * n];
+                    let (a, rest) = src.split_at(n);
+                    let (b, rest) = rest.split_at(n);
+                    let (c, d) = rest.split_at(n);
+                    for col in 0..first {
+                        let offset = first + col * n;
+                        lower[offset..offset + 4]
+                            .copy_from_slice(&[-a[col], -b[col], -c[col], -d[col]]);
+                    }
+                    for row in first..first + 4 {
+                        for col in first..row {
+                            lower[row + col * n] = -plane[col + row * n];
+                        }
+                    }
+                    first += 4;
+                }
+                for row in first..n {
+                    for col in 0..row {
+                        lower[row + col * n] = -plane[col + row * n];
+                    }
+                }
+                let pf = self.compute(lower, inverse)?;
+                if !accept(pf) {
+                    return Err(PfaffianError::NumericalFailure);
+                }
+                for (dst, &src) in plane.iter_mut().zip(inverse.iter()) {
+                    *dst = if NEGATIVE_INVERSE { -src } else { src };
+                }
+                Ok(pf)
             }
         }
 
@@ -208,10 +226,8 @@ mod tests {
             let expected_real =
                 crate::pfaffian_ltl_real(&mut crate::SqMat::new(&mut scalar_real, n));
             for _ in 0..2 {
-                let pf = complex_ws.compute(&a, &mut inv, Triangle::Lower).unwrap();
-                let pf_real = real_ws
-                    .compute(&real, &mut inv_real, Triangle::Lower)
-                    .unwrap();
+                let pf = complex_ws.compute(&a, &mut inv).unwrap();
+                let pf_real = real_ws.compute(&real, &mut inv_real).unwrap();
                 assert!((pf - expected).norm() <= 1e-12 * expected.norm().max(1.0));
                 assert!((pf_real - expected_real).abs() <= 1e-12 * expected_real.abs().max(1.0));
                 for j in 0..n {
@@ -239,7 +255,7 @@ mod tests {
         let mut out = [0.0; 16];
         let mut ws = RealPfaffianInverseWorkspace::new(4);
         assert!(matches!(
-            ws.compute(&[0.0; 16], &mut out, Triangle::Lower),
+            ws.compute(&[0.0; 16], &mut out),
             Err(PfaffianError::ZeroPivot { .. })
         ));
         let mut a = [0.0; 16];
@@ -248,17 +264,17 @@ mod tests {
         a[11] = -1e-200;
         a[14] = 1e-200;
         assert_eq!(
-            ws.compute(&a, &mut out, Triangle::Lower),
+            ws.compute(&a, &mut out),
             Err(PfaffianError::NumericalFailure)
         );
         let mut tiny = RealPfaffianInverseWorkspace::new(2);
         assert_eq!(
-            tiny.compute(&[0.0, -1e-320, 1e-320, 0.0], &mut [0.0; 4], Triangle::Lower),
+            tiny.compute(&[0.0, -1e-320, 1e-320, 0.0], &mut [0.0; 4]),
             Err(PfaffianError::NonFiniteInverse)
         );
         a[1] = f64::NAN;
         assert_eq!(
-            ws.compute(&a, &mut out, Triangle::Lower),
+            ws.compute(&a, &mut out),
             Err(PfaffianError::NumericalFailure)
         );
     }
@@ -331,6 +347,67 @@ mod tests {
     }
 
     #[test]
+    fn upper_rebuild_pivots_without_conjugating_and_preserves_failed_input() {
+        // Pairing (0,2) and (1,3) forces a pivot and one permutation sign.
+        // The imaginary parts distinguish skew from Hermitian completion.
+        for n in [4, 6] {
+            let mut real_ws = RealPfaffianInverseWorkspace::new(n);
+            let mut complex_ws = ComplexPfaffianInverseWorkspace::new(n);
+            let mut real_lower = vec![f64::NAN; n * n];
+            let mut real_inv = real_lower.clone();
+            let mut lower = vec![Complex64::new(f64::NAN, 1.0); n * n];
+            let mut inv = lower.clone();
+            let mut input = vec![Complex64::ZERO; n * n];
+            for j in 0..n {
+                for i in j..n {
+                    input[i + j * n] = Complex64::new(11.0 + i as f64, -3.0);
+                }
+            }
+            let edges = [
+                (0, 2, Complex64::new(2., 1.)),
+                (1, 3, Complex64::new(3., -1.)),
+                (4, 5, Complex64::new(-4., 2.)),
+            ];
+            let mut expected = -Complex64::ONE;
+            let mut expected_real = -1.;
+            for &(i, j, value) in &edges[..n / 2] {
+                input[i + j * n] = value;
+                expected *= value;
+                expected_real *= value.re;
+            }
+            let mut real: Vec<_> = input.iter().map(|z| z.re).collect();
+            let mut complex = input.clone();
+            let pf = real_ws
+                .rebuild_upper::<true>(&mut real, &mut real_lower, &mut real_inv, |_| true)
+                .unwrap();
+            let zpf = complex_ws
+                .rebuild_upper::<true>(&mut complex, &mut lower, &mut inv, |_| true)
+                .unwrap();
+            // At most three independent complex pivots and reciprocals.
+            assert!((pf - expected_real).abs() <= 1e-14 * expected_real.abs());
+            assert!((zpf - expected).norm() <= 1e-14 * expected.norm());
+            for &(i, j, value) in &edges[..n / 2] {
+                assert!((real[i + j * n] * value.re - 1.).abs() < 1e-14);
+                assert!((complex[i + j * n] * value - Complex64::ONE).norm() < 1e-14);
+            }
+            for bad in [0., f64::INFINITY] {
+                input[2 * n] = Complex64::new(bad, 0.);
+                let original: Vec<_> = input.iter().map(|z| z.re).collect();
+                real.copy_from_slice(&original);
+                complex.copy_from_slice(&input);
+                assert!(real_ws
+                    .rebuild_upper::<true>(&mut real, &mut real_lower, &mut real_inv, |_| true)
+                    .is_err());
+                assert!(complex_ws
+                    .rebuild_upper::<true>(&mut complex, &mut lower, &mut inv, |_| true)
+                    .is_err());
+                assert_eq!(real, original);
+                assert_eq!(complex, input);
+            }
+        }
+    }
+
+    #[test]
     fn upper_triangle_gives_pf_and_negated_inverse() {
         // U defined by its strict upper triangle; the lower half holds unrelated values that
         // must be ignored. Lower-mode on the full skew U is the independent reference.
@@ -351,11 +428,13 @@ mod tests {
             }
             let mut ws = RealPfaffianInverseWorkspace::new(n);
             let (mut inv, mut inv_upper) = (vec![0.0; n * n], vec![0.0; n * n]);
-            let pf = ws.compute(&skew, &mut inv, Triangle::Lower).unwrap();
-            let pf_upper = ws.compute(&upper, &mut inv_upper, Triangle::Upper).unwrap();
-            // Same factorization up to exact negations of every operand.
+            let pf = ws.compute(&skew, &mut inv).unwrap();
+            let pf_upper = ws
+                .rebuild_upper::<true>(&mut upper, &mut skew, &mut inv_upper, |_| true)
+                .unwrap();
+            // Both inputs describe the same skew matrix.
             assert!((pf_upper - pf).abs() <= 1e-13 * pf.abs(), "n={n}");
-            for (u, l) in inv_upper.iter().zip(&inv) {
+            for (u, l) in upper.iter().zip(&inv) {
                 assert!((u + l).abs() <= 1e-12 * l.abs().max(1.0), "n={n}");
             }
         }

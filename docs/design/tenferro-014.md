@@ -35,10 +35,13 @@ tensor API still lacks a batched skew factorization with per-plane status
 ([upstream request](https://github.com/tensor4all/tenferro-rs/issues/2991)).
 [#1048](https://github.com/AtelierArith/mvmc-rs/issues/1048) replaces the
 Git fork with the published colmat dependency. CPU rebuilds and batched real
-measurements use the same provider selection. The adapter reads the upper
-triangle via transpose, corrects the Pfaffian sign and distinguishes the
-true batch inverse from the negated sampler inverse. A failed provider call
-restores the input before C-order recovery for the pivot status.
+measurements use the same provider selection. Ordinary sampling gathers the
+strict lower entries directly from Slater columns according to C’s authoritative
+upper triangle of M (#1321). A failure rebuilds C’s full input from the original
+Slater table. For preassembled FSZ and batch inputs, the adapter expands the
+strict upper triangle into existing scratch without conjugation and leaves
+the original input intact on failure. Colmat produces the true inverse and
+Pfaffian together. Only the sampler negates the inverse on success.
 
 ### Sampled SR-CG output (#1218)
 

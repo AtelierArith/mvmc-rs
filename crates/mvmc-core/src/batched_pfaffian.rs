@@ -1,6 +1,6 @@
 //! Batched Pfaffian and inverse of the real, non-FSZ measurement (issues #613, #785).
 //!
-//! Each worker uses the same real rebuild as the sampler, including the colmat
+//! Each worker shares the sampler’s provider selection, including the colmat
 //! dispatch at n >= 128 and C-order recovery on provider failure (#1048).
 //! The bounded inner Rayon pool distributes independent planes in input order.
 
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn large_batch_preserves_upper_authority_inverse_sign_and_c_failure_status() {
-        // Both parities of n/2 exercise the sign of the transposed colmat input.
+        // Both parities of n/2 must return the Pfaffian of the same skew completion.
         // Use 2x2 blocks with exactly representable Pfaffians and reciprocals.
         for n in [128, 130] {
             let nn = n * n;

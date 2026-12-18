@@ -5,6 +5,52 @@ see [the #733 report](../gpu_followup_733/README.md). It adds about 1.095x
 complex Opt and 1.094x complex PhysCal throughput on the recorded RTX 3060
 workload, with unchanged explicit transfer counters.
 
+## Ordinary CPU sampler rebuilds (#1321)
+
+The benchmark runs one QP of `calc_m_all_real` or `calc_m_all_complex`
+with a deterministic site permutation, diagonally strengthened skew pairs
+and a reusable workspace. Each call includes Slater assembly, colmat
+`pfaffian_inverse` and publication of the negated inverse. The new path
+gathers only the required entries from Slater columns. The baseline
+`d570631b` assembles the entire plane and copies it for recovery.
+For reproduction, published commit `3f7ff4a5` contains the identical source tree apart from a documentation edit.
+The independent `faer_rebuild_bench --upper` mode measures the adapter for
+already assembled planes, including input reset. It excludes Slater assembly.
+
+Linux x86_64 on a shared Xeon E5-2699 v3, rustc 1.99.1, OpenBLAS 0.3.26,
+colmat 0.36.0. Release profile, default mvmc-core features. The table gives
+median microseconds per call from four runs per revision, alternating in
+ABBA order twice. Each process warms each size once and times at least
+350 ms per size. These measurements cover one successful rebuild.
+
+| Type | Order | d570631b (µs) | #1321 (µs) |
+|---|---:|---:|---:|
+| f64 | 128 | 450.9 | 405.1 |
+| f64 | 256 | 2995.4 | 2688.0 |
+| f64 | 512 | 21198.0 | 17954.9 |
+| c64 | 64 | 210.1 | 176.8 |
+| c64 | 128 | 1061.5 | 933.7 |
+| c64 | 256 | 6392.8 | 5613.4 |
+| c64 | 512 | 42947.5 | 38263.4 |
+
+For the baseline, copy `crates/mvmc-core/examples/sampler_rebuild.rs` to
+the same path at `3f7ff4a5`. Build each checkout separately. Alternate the
+two binaries with the same environment and CPU affinity.
+
+```sh
+cargo build --release --locked -p mvmc-core --example sampler_rebuild
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 11 target/release/examples/sampler_rebuild
+```
+
+The ordinary sampler saved 10–16% per rebuild on this input. Preassembled
+planes still pay for skew completion and inverse publication. In a separate
+paired probe we compiled both adapter sources into the same release example,
+reset the plane before each call, and timed the old input backup plus
+`Triangle::Upper` against `rebuild_upper::<true>`. Across eight runs with
+250 ms per variant and size, median paired time ratios ranged from 1.002
+to 1.020 at the production sizes above. The largest difference was real
+order 128. This probe excludes FSZ assembly and real measurement batching.
+
 ## Published colmat 0.36.0 CPU rebuilds (#1048, 2026-12-15)
 
 The CPU adapter now uses colmat's shared-factor `pfaffian_inverse`. The real

@@ -28,7 +28,7 @@ Section 3 records the current layout for any buffer that also appears there.
 |---|---|---|---|
 | `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` | column-major `[2L, 2L, NQP]` (#1316) | `slater_update.rs` stores each signed value directly. BackFlow, sampler and measurement readers use `row + 2L * (col + 2L * qp)`. |
 | `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor` and as C's `InvM` (`invM_i = invM + msi*Nsize`); the two names differ by a transpose, which skew symmetry turns into a sign. Naming only; the `updates.rs` module doc says so (it used to describe a separate "no-pad row-major flat layout"). |
-| `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input (`faer_rebuild_real`, `faer_rebuild_complex`) | read as `Triangle::Upper` (C's upper triangle of the column-major plane); `pfapack::faer_pfaffian` presents the transposed view to colmat, returns `Pf(A)` and writes `A^-T = -A^-1` | `crates/pfapack/src/faer_pfaffian.rs` (`Triangle::Upper => from_column_major_slice(..).transpose()`; replaced `InputLayout::RowMajor`). The input is the M plane built by `calculate_m_all` (C's `invM`), not the Slater table; the row-major view makes colmat’s strict lower triangle C's authoritative upper triangle (finding 4). |
+| `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input | column-major scratch with strict lower entries derived from C’s strict upper triangle of M | Ordinary sampling gathers directly from Slater columns. FSZ and batch inputs use `pfapack::faer_pfaffian::rebuild_upper`. Both use colmat’s `pfaffian_inverse` (#1321). |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | column-major `[msi, msj, translation]` with `msi + n_size * (msj + n_size * translation)` (#1315), including FSZ | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
 | `crates/mvmc-core/src/sampling/projection.rs` | Jastrow index table `jast` | column-major `jast[a + n_site * b]` | Copies the canonical upper triangle and leaves missing slots at −1. |
 
@@ -99,11 +99,11 @@ keeps the C order when selecting representative pairs and checking file records.
    the logical Slater entry directly, preserving signed zeros. Real sampler
    proposals reuse the same column offsets across QP planes. Fixture readers
    convert serialized C rows on input. The GC upload uses the host layout.
-   The colmat rebuild operates on the assembled column-major M plane.
-   `Triangle::Upper` exposes C’s authoritative upper triangle to the lower-triangle
-   reader in `pfaffian_inverse` through a transposed view. The adapter applies
-   `Pf(-A) = (-1)^(n/2) Pf(A)` and returns the sampler’s negated inverse.
-   This sign convention is independent of the Slater table layout.
+   For #1321 the ordinary sampler reads `-M[col,row] = Slater[site(row),site(col)]`
+   directly for `row > col` into column-major scratch. FSZ and batch paths copy
+   the skew counterpart from the strict upper triangle of an assembled M plane
+   without conjugation. Colmat computes `Pf(A)` and `A^-1` together. The sampler
+   explicitly negates the inverse on success. The batch returns the true inverse.
 5. The sampler updates and Lanczos nodal inverse use C names for indices into
    column-major `InvM` bytes. Both read the existing plane directly. UHF matrices
    and orbital lookup tables are column-major. Expert index tables follow the

@@ -6,9 +6,7 @@ use colmat::reborrow::{Reborrow, ReborrowMut};
 use colmat::{MatMut, MatRef, Par};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
 use num_complex::Complex64;
-use pfapack::faer_pfaffian::{
-    ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace, Triangle,
-};
+use pfapack::faer_pfaffian::{ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace};
 use pfapack::{PivotIndex1Based, SqMat};
 use std::hint::black_box;
 use std::time::Instant;
@@ -128,7 +126,7 @@ fn check() {
     let pf_c = run_colmat(&inp, n, &mut mem, &mut lu, &mut out, &mut p, &mut pi);
     let mut ws = RealPfaffianInverseWorkspace::new(n);
     let mut outc = vec![0.0; n * n];
-    let pf_f = ws.compute(&inp, &mut outc, Triangle::Lower).unwrap();
+    let pf_f = ws.compute(&inp, &mut outc).unwrap();
     let mut a = inp.clone();
     let mut work = vec![0.0; n * n];
     let mut vt = vec![0.0; n - 1];
@@ -176,7 +174,7 @@ fn main() {
                 black_box(&out);
             }));
             rc.push(median_us(reps, || {
-                black_box(ws.compute(&inp, &mut outc, Triangle::Lower).unwrap());
+                black_box(ws.compute(&inp, &mut outc).unwrap());
                 black_box(&outc);
             }));
         }
@@ -214,7 +212,7 @@ fn main() {
                 black_box(&out);
             }));
             rc.push(median_us(reps, || {
-                black_box(ws.compute(&inp, &mut outc, Triangle::Lower).unwrap());
+                black_box(ws.compute(&inp, &mut outc).unwrap());
                 black_box(&outc);
             }));
         }
