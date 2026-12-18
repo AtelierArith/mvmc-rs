@@ -254,7 +254,13 @@ impl ExchangeLink<'_, '_, '_> {
     }
 
     /// Drain once at the end of a series and propagate local or peer failure.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_into_endpoint().map(drop)
+    }
+
+    /// Drain both streams and recover the endpoint for a different packet
+    /// layout. Both workers must rebind after the same number of exchanges.
+    pub fn finish_into_endpoint(mut self) -> Result<DeviceExchange> {
         let endpoint = self
             .endpoint
             .take()
@@ -266,7 +272,7 @@ impl ExchangeLink<'_, '_, '_> {
         if !matches!(endpoint.meet(Message::Finished)?, Message::Finished) {
             return Err(error("ranks submitted different numbers of exchanges"));
         }
-        Ok(())
+        Ok(endpoint)
     }
 }
 

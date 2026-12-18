@@ -81,15 +81,29 @@ impl Reference {
         self.flips += expected.flips;
     }
 
-    pub(super) fn accumulate(&mut self, model: &Model, labels: &[i32], sums: &mut [f64]) {
+    pub(super) fn sample_weights(&mut self, snapshot: &IntervalResults) -> [f64; WALKERS] {
+        let rows = snapshot.ele.as_chunks::<4>().0;
+        std::array::from_fn(|w| {
+            let ip = self.cpu.factor(&rows[w].map(i64::from));
+            (2. * (ip.norm().ln() - snapshot.logip[w])).exp()
+        })
+    }
+
+    pub(super) fn accumulate(
+        &mut self,
+        model: &Model,
+        labels: &[i32],
+        weights: &[f64; WALKERS],
+        sums: &mut [f64],
+    ) {
         let (second, rows) = sums.split_last_mut().unwrap();
-        for walker in labels.chunks_exact(2 * model.ne) {
+        for (walker, &weight) in labels.chunks_exact(2 * model.ne).zip(weights) {
             let (expected, _) = self.cpu.rows(model, walker);
             assert_eq!(rows.len(), 2 * expected.len());
-            *second += expected[0].norm_sqr() / WALKERS as f64;
+            *second += expected[0].norm_sqr() * weight;
             for (pair, z) in rows.as_chunks_mut::<2>().0.iter_mut().zip(expected) {
-                pair[0] += z.re / WALKERS as f64;
-                pair[1] += z.im / WALKERS as f64;
+                pair[0] += z.re * weight;
+                pair[1] += z.im * weight;
             }
         }
     }

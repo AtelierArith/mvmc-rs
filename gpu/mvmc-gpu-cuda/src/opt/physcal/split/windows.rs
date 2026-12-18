@@ -78,16 +78,20 @@ fn single(
         .model
         .complex
         .then(|| complex::Reference::new(&state.model));
-    let mut reference =
-        (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0)
-            .then(|| Cpu::new(&state.model, &state.model.parameters));
+    let mut reference = (!state.model.complex
+        && (weighted || rbm || local || projected || state.model.n2 + state.model.n4 > 0))
+        .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut powers = (measure.lanczos.is_some() && !state.model.complex)
         .then(|| Cpu::new(&state.model, &state.model.parameters));
     let mut flips = 0;
     let mut bins = Vec::new();
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
-        let mut moments =
-            vec![0.; lanczos::OUTPUT + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT];
+        let mut moments = vec![
+            0.;
+            lanczos::OUTPUT
+                + usize::from(weighted) * lanczos::WEIGHTED_OUTPUT
+                + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT
+        ];
         let mut qgq =
             vec![0.; super::super::corrected::output_size(&state, &measure.operators).unwrap()];
         let mut expected = vec![0.; measure.operators.rows() * state.model.lanes() + 1];
@@ -165,27 +169,42 @@ fn single(
                     );
                 }
             }
-            if let Some(cpu) = &powers {
-                let labels = state.resident.snapshot(engine).unwrap().ele;
-                pl::accumulate(cpu, &labels, window, &mut moments);
-                corrected::accumulate(cpu, &labels, &mut qgq);
-            }
-            if reference.is_some() || complex.is_some() || measure.twist.is_some() {
+            if powers.is_some()
+                || reference.is_some()
+                || complex.is_some()
+                || measure.twist.is_some()
+            {
                 let current = state.resident.snapshot(engine).unwrap();
                 assert_sector(&state.model, &current.ele);
-                let mut weights = [1. / WALKERS as f64; WALKERS];
+                let weights = if !weighted {
+                    [1. / WALKERS as f64; WALKERS]
+                } else if let Some(cpu) = &mut complex {
+                    cpu.sample_weights(&current)
+                } else {
+                    weighted::sample_weights(reference.as_mut().unwrap(), &current)
+                };
+                total += weights.iter().sum::<f64>();
+                // Ordinary unweighted measurements store window means, whereas
+                // unit-weight Lanczos rows contribute raw sums to a single fit.
+                let ls_weights = weighted.then_some(&weights);
+                if let Some(cpu) = &powers {
+                    pl::accumulate(cpu, &current.ele, window, ls_weights, &mut moments);
+                    corrected::accumulate(cpu, &current.ele, ls_weights, &mut qgq);
+                }
                 if let Some(cpu) = &mut complex {
-                    cpu.accumulate(&state.model, &current.ele, &mut expected);
+                    cpu.accumulate(&state.model, &current.ele, &weights, &mut expected);
                     if measure.lanczos.is_some() {
-                        pl::accumulate_complex(&cpu.cpu, &current.ele, window, &mut moments);
-                        corrected::accumulate_complex(&cpu.cpu, &current.ele, &mut qgq);
+                        pl::accumulate_complex(
+                            &cpu.cpu,
+                            &current.ele,
+                            window,
+                            ls_weights,
+                            &mut moments,
+                        );
+                        corrected::accumulate_complex(&cpu.cpu, &current.ele, ls_weights, &mut qgq);
                     }
                 }
                 if let Some(cpu) = &mut reference {
-                    if weighted {
-                        weights = weighted::sample_weights(cpu, &current);
-                        total += weights.iter().sum::<f64>();
-                    }
                     accumulate_cpu(cpu, &current.ele, &weights, &mut expected);
                 }
                 if measure.twist.is_some() {
@@ -205,7 +224,7 @@ fn single(
         .unwrap();
         if measure.lanczos.is_some() {
             let (raw, green) = values[measure.lanczos_offset..].split_at(moments.len());
-            pl::check(raw, &moments);
+            pl::check(raw, &moments, state.model.complex);
             close("CPU QGQ", green, &qgq, 5e-11, 5e-11);
         }
         let weight = values[expected.len()];

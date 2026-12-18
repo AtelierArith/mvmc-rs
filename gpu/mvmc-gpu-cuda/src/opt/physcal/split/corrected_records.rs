@@ -1,5 +1,5 @@
 //! Corrected Green records from one fit across two uneven observation shards.
-use super::pl_records::{controls, support};
+use super::pl_records::{controls, reweighted, support};
 use super::tests::{run_bins, values};
 use super::*;
 use crate::opt::tests::close;
@@ -81,6 +81,21 @@ fn two_gpu_lanczos_corrected_real_records() {
 fn two_gpu_lanczos_corrected_complex_records() {
     check_corrected(
         &windows::complex_lanczos_input("split-pl-complex-greens"),
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for reweighted corrected first-step Greens"]
+fn two_gpu_lanczos_reweighted_corrected_records() {
+    check_corrected(
+        &reweighted(windows::lanczos_input("split-pl-weighted-greens")),
+        false,
+    );
+    check_corrected(
+        &reweighted(windows::complex_lanczos_input(
+            "split-pl-complex-weighted-greens",
+        )),
         true,
     );
 }

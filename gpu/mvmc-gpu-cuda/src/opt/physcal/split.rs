@@ -18,6 +18,8 @@ mod corrected_records;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod dh;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod filtered;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod fsz;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod fsz_complex;
@@ -35,7 +37,15 @@ mod tests;
 
 fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
     State::checked_geometry(model, config)?;
-    partition::validate(model, config)
+    let walkers = partition::validate(model, config)?;
+    if model.data.modpara.lanczos_mode != 0
+        && walkers
+            .checked_mul(config.nsteps)
+            .is_none_or(|n| n > i32::MAX as usize)
+    {
+        return Err("GPU Lanczos sample capacity exceeded".into());
+    }
+    Ok(walkers)
 }
 
 pub(super) fn run(
@@ -173,7 +183,8 @@ impl Worker {
                 self.shard.enqueue(exec, &self.live, window)?;
             }
             let metrics = link.metrics();
-            link.finish()?;
+            self.shard
+                .pool_support(exec, link.finish_into_endpoint()?)?;
             Ok((self.shard.download(exec)?, metrics))
         })
         .map_err(|e| format!("PhysCal split bin {bin}: {e}"))?;

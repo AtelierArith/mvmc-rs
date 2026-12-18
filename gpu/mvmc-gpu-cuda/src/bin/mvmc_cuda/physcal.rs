@@ -14,7 +14,7 @@ For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed
 Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
 NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins.
 Classical NLanczosMode=1 or 2 on two GPUs supports the first step for real or complex normal
-orbitals without BackFlow, guide weights, reweighting or sampler repair.
+orbitals without BackFlow, guide weights or sampler repair. Reweighting is supported.
 BackFlow uses one spin-quadrature point and excludes RBM, projected moves and FSZ reweighting.
 Normal orbitals support paths 0-2 and 4-6. General orbitals support paths 0-5.
 Both require at least two projection planes and at least two walkers dividing NVMCSample.

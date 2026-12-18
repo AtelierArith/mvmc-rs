@@ -396,9 +396,9 @@ Initial device setup is outside these counts.
 
 For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
 `NLanczosMode 1` or `2`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
-`DLanczosGuideEps 0` and `reweight 0`. Use the ordinary two-device
+`DLanczosGuideEps 0` and `reweight 0` or `1`. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
-Guided and reweighted rows, general orbitals, BackFlow,
+Guided sampling, general orbitals, BackFlow,
 and higher steps are outside this split Lanczos path.
 
 Both devices refresh the live sampler at the measurement boundary.
@@ -457,6 +457,33 @@ absolute difference across the three corrected Green files and both
 bins was below 1.12 × 10⁻¹⁶. In bin two each GPU downloaded 15,404 bytes.
 The 27 complex observables accounted for the additional 1,728 bytes.
 Upload bytes, call counts and synchronization counts stayed the same.
+
+#### Reweighted Lanczos bins (#1287)
+
+Set `reweight 1` for either mode above. Each device saves the sampler
+log overlap before refreshing the live and observation matrices. A row
+with zero weight occupies no position in the support blocks. For example,
+a window with two valid walkers on rank zero and three on rank one advances
+the next window's first ordinal by five, even if both ranks filtered rows.
+
+At the end of a bin the tenferro exchange endpoint is rebound to a pair
+of count arrays. Each device sends one 32-bit valid count per window.
+Both then know the global count and the position of each local range
+among valid samples. Each GPU reduces its resident rows into the same
+block layout. The root adds the resulting block weights, M02, M11,
+weight sums, QQQQ and any Q G Q terms before running the support audit
+and fit. Either rank can have zero valid rows. The filter tests use
+17 walkers and seven windows, including a completely empty window and
+cases where every row on one device underflows.
+
+Repeat the real mode 1 and complex mode 2 CLI checks above with
+`reweight 1`. For 33 walkers and three windows, each device added a
+12-byte transfer in each direction, 216 bytes of support metadata in
+the terminal download and one synchronization. The second bin used
+13 uploads, 15 downloads and five synchronizations per GPU. The largest
+absolute differences from one GPU were below 1.14 × 10⁻¹³ for QQQQ,
+2.14 × 10⁻¹⁴ for fitted output and 1.12 × 10⁻¹⁶ for corrected Greens.
+Both complex runs reported inconclusive support for the second bin.
 
 ### Complex normal orbitals on two devices (#1267)
 
