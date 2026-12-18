@@ -2,10 +2,10 @@
 use super::*;
 use std::fs;
 
-pub(super) const DH: &str = "backflow_dh_1117/normal_real.def";
+pub(in crate::opt) const DH: &str = "backflow_dh_1117/normal_real.def";
 const AP: &str = "backflow_805/inputs/namelist_ap_complex.def";
 const OPT: &str = "backflow_opttrans_809/namelist_phys.def";
-const CASES: [(&str, &str); 6] = [
+pub(in crate::opt) const CASES: [(&str, &str); 6] = [
     (DH, "normal_real.dat"),
     ("backflow_dh_1117/normal_complex.def", "normal_complex.dat"),
     ("backflow_dh_1117/general_real.def", "general_real.dat"),
@@ -17,7 +17,7 @@ const CASES: [(&str, &str); 6] = [
     (OPT, "initial.dat"),
 ];
 
-pub(super) fn input(tag: &str, name: &str, restart: &str) -> PathBuf {
+pub(in crate::opt) fn input(tag: &str, name: &str, restart: &str) -> PathBuf {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(name);

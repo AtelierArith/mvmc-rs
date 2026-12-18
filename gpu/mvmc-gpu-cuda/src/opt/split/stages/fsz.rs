@@ -91,7 +91,7 @@ impl Reference {
                 (o, e)
             }
             Rows::Complex(_, rows) => {
-                let (mut o, mut e) = complex::columns(rows);
+                let (mut o, mut e) = complex::columns(m, rows);
                 let weights = (!p.weights.is_empty()).then_some(p.weights.as_slice());
                 complex::check_solve(m, &o, &e, update, weights);
                 if let Some(weights) = weights {

@@ -346,9 +346,18 @@ fn replay(
     let live = &mut worker.live;
     let (next, parameters, weights) = with_raw_exec(&mut engine, "split.after", |exec| {
         let b = &live.buffers;
+        let parameters = download::<f64>(exec, &b.parameters, np)?;
         assert_eq!(download::<i32>(exec, &live.resident.error, 1)?, [0]);
         if let Some(p) = &mut products {
             let x = download::<f64>(exec, &b.rhs, np)?;
+            if live.model.data.backflow.is_some() && live.model.n2 > 0 {
+                crate::opt::backflow_tests::check_dh_update(
+                    "split BackFlow",
+                    &live.model,
+                    &x,
+                    &parameters,
+                );
+            }
             if let Some(cpu) = &cpu {
                 cpu.check(&live.model, p, &x);
             }
@@ -396,7 +405,7 @@ fn replay(
         live.resident.rng.fill_u32(exec, &mut buf, 64)?;
         Ok((
             download::<u32>(exec, &buf, 64)?,
-            download::<f64>(exec, &b.parameters, np)?,
+            parameters,
             download::<f64>(exec, &live.resident.sampler.weights, live.model.nq * lanes)?,
         ))
     })
@@ -540,8 +549,18 @@ fn two_gpu_opttrans_weights_and_derivatives() {
 }
 
 fn compare(path: std::path::PathBuf, windows: usize, supplied: bool) {
+    compare_with_initial(path, windows, supplied, InitialDef::None);
+}
+
+fn compare_with_initial(
+    path: std::path::PathBuf,
+    windows: usize,
+    supplied: bool,
+    initial_def: InitialDef,
+) {
     let mut cfg = OptConfig {
         samples_per_walker: windows,
+        initial_def,
         warmup: Some(0),
         nsteps: 1,
         ..tests::config()
@@ -726,6 +745,19 @@ fn two_gpu_rbm_direct_stages() {
                     supplied,
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for BackFlow direct SR"]
+fn two_gpu_backflow_direct_stages() {
+    for supplied in [true, false] {
+        for (name, restart) in crate::opt::physcal::split::bf_records::CASES {
+            let weighted = name.contains("normal_complex") || name.contains("namelist_ap");
+            let path = tests::backflow_input("stages", name, restart, weighted);
+            let initial = InitialDef::Path(path.with_file_name("zqp_opt.dat"));
+            compare_with_initial(path, 3, supplied, initial);
         }
     }
 }

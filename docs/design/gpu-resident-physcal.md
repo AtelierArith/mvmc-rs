@@ -496,7 +496,7 @@ Ordinary indexed bins support real and complex BackFlow on both orbital
 families. Use one spin-quadrature point and at least two projection planes.
 The existing BackFlow restrictions still apply, including no RBM or
 projected moves, reweighting only on normal orbitals and OptTrans only
-for a single general-orbital sector. Split Opt and Lanczos remain excluded.
+for a single general-orbital sector. [Split direct Opt](gpu-resident-opt.md#backflow-on-two-devices-1277) supports the same inputs. Split Lanczos remains excluded.
 
 BackFlow uses complex device storage for real inputs too. The proposal
 kernel gathers the occupation-dependent matrix for each owned plane and

@@ -588,6 +588,9 @@ pub(super) fn observe_window(
     };
     copy(&detached.resident.error, &live.resident.error, 0)?;
     copy(&target.ele, &source.ele, 0)?;
+    if live.resident.backflow.is_some() {
+        copy(&target.occ, &source.occ, 0)?;
+    }
     copy(&target.params, &source.params, 0)?;
     copy(&target.weights, &source.weights, 0)?;
     if let Some(r) = &live.resident.rbm {
@@ -1257,25 +1260,43 @@ fn two_gpu_pair_refactor_trajectory() {
 mod complex;
 pub(super) use complex::complex_input;
 
+mod backflow;
 mod fsz;
+pub(super) use backflow::backflow_input;
 
-#[test]
-fn two_gpu_backflow_opt_fails_before_device_selection() {
-    let path = edited_from(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/backflow_805/inputs/namelist_ap_complex.def"),
-        "split-backflow-opt",
-        &[
-            ("modpara_ap.def", "NVMCCalMode    1", "NVMCCalMode 0"),
-            ("modpara_ap.def", "NSplitSize     1", "NSplitSize 2"),
-        ],
-    )
-    .with_file_name("namelist_ap_complex.def");
-    let cfg = OptConfig {
-        device: usize::MAX,
-        ..config()
-    };
-    let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
-    assert!(error.contains("Opt does not support BackFlow"), "{error}");
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+fn check_restart(
+    path: &Path,
+    cfg: &OptConfig,
+    expected: &OptResult,
+    triples: &[f64],
+    diagnostics: &[f64; 2],
+) {
+    let file = path.with_file_name("modpara.def");
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("NSplitSize 1"));
+    fs::write(file, raw.replace("NSplitSize 1", "NSplitSize 2")).unwrap();
+    let mut previous: Option<Vec<f64>> = None;
+    for _ in 0..2 {
+        let actual =
+            run_gpu_para_opt_with_restart(ExpertInput::parse_namelist(path).unwrap(), cfg.clone())
+                .unwrap();
+        same(&actual, expected);
+        let r = actual.restart.unwrap();
+        assert_eq!(r.steps, WINDOW);
+        // Same 99-sample reduction and three-step CPU record comparison
+        // as the complex normal-orbital restart test.
+        close(
+            "energy moments",
+            &[r.final_energy_imag, r.final_energy_squared],
+            diagnostics,
+            1e-12,
+            1e-12,
+        );
+        let record = r.triples.into_flattened();
+        close("CPU restart", &record, triples, 1e-12, 1e-12);
+        if let Some(ref first) = previous {
+            close("repeat restart", &record, first, 1e-12, 1e-12);
+        }
+        previous = Some(record);
+    }
 }

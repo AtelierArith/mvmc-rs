@@ -109,7 +109,7 @@ fn resident_backflow_places_dh_before_backflow_and_slater() {
     }
 }
 
-fn check_dh_update(name: &str, m: &Model, update: &[f64], after: &[f64]) {
+pub(super) fn check_dh_update(name: &str, m: &Model, update: &[f64], after: &[f64]) {
     for (label, mut block) in [
         ("DH2", m.ng..m.ng + 6),
         ("DH4", m.ng + 6..m.nproj),

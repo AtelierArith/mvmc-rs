@@ -56,6 +56,36 @@ Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
 `cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_)' --test-threads 1`.
 They exercise a 1+2 plane split and 16+17 walker split.
 
+#### BackFlow on two devices (#1277)
+
+Use the [same inputs as indexed PhysCal](gpu-resident-physcal.md#backflow-on-two-devices-1275)
+with `NVMCCalMode 0` and `NSRCG 0`. Each device copies its walkers' spin
+occupations before rebuilding the observation matrices. The existing
+parameter broadcast includes every BackFlow coefficient. The peer uses
+the updated vector directly when rebuilding its sampling matrices.
+Both real and complex inputs use the complex tenferro Gram and energy
+products. Real input leaves imaginary derivative columns zero (#1278).
+
+For an RTX 3060 pair, copy `tests/fixtures/backflow_805/inputs` and use
+`namelist_ap_complex.def` with `complex.dat`. Set `NSROptItrStep 20`,
+`NSROptItrSmp 3`, `NVMCSample 99` and compare `NSplitSize 1` and `2`.
+Repeat with `reweight 1`. For general orbitals use
+`backflow_opttrans_809/namelist_phys.def` and `initial.dat` without
+reweighting. Give each run a fresh output directory.
+
+```sh
+MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-opt namelist_ap_complex.def out complex.dat \
+  --walkers 33 --samples-per-walker 3 --warmup 8 --interval 4 --steps 20 --seed 79
+```
+
+The largest absolute differences across all three comparisons were
+5.11 × 10⁻¹⁵ for the energy history and 1.15 × 10⁻¹³ across both restart
+records (rounded up). In the last ordinary AP step the root uploaded
+55,936 bytes and downloaded 13,104 bytes in 16 calls each, with five
+synchronizations. Reweighting added 408 upload bytes for the peer's
+51 weights. The general case used 70,816 and 6,976 bytes respectively
+with the same call and synchronization counts.
+
 #### General orbitals on two devices (#1273)
 
 For real and complex general orbitals (FSZ), each saved label includes

@@ -62,9 +62,6 @@ impl Links {
 }
 
 pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> {
-    if model.data.backflow.is_some() {
-        return Err("NSplitSize=2 Opt does not support BackFlow".into());
-    }
     let walkers = partition::validate(&model, &config)?;
     let p = &model.data.modpara;
     if p.vmc_calc_mode != 0 || p.nsrcg != 0 || config.nsteps == 0 {
