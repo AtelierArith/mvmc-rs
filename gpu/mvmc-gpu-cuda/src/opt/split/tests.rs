@@ -1157,12 +1157,14 @@ fn two_gpu_pair_refactor_trajectory() {
     // Compare the two measurement schedules on one GPU before testing
     // the partition. The ordinary run observes its incremental inverse.
     // The split run must refactor every plane on a detached copy.
-    let mut states = [(); 2].map(|_| {
+    // Keep the two large sampler states off the test thread stack.
+    let mut states = Vec::with_capacity(2);
+    for _ in 0..2 {
         let mut s = State::prepare(&mut engine, model.clone(), &cfg).unwrap();
         s.resident.delayed_updates = false;
         s.initialize(&mut engine).unwrap();
-        s
-    });
+        states.push(s);
+    }
     let scratch = detached(&mut engine, &states[1]);
     for step in 0..STEPS {
         let mut obs = Vec::new();
