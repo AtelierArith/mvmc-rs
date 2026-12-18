@@ -126,9 +126,13 @@ pub(super) fn copy_rbm_theta(
 }
 
 pub(super) fn devices(config: &OptConfig) -> Result<[CudaDeviceId; 2], String> {
+    matching_devices(config.device)
+}
+
+pub(crate) fn matching_devices(first: usize) -> Result<[CudaDeviceId; 2], String> {
     let devices = cuda_devices().map_err(|e| e.to_string())?;
     let devices = devices
-        .get(config.device..)
+        .get(first..)
         .and_then(|s| s.get(..2))
         .ok_or("NSplitSize=2 requires two visible CUDA devices")?;
     if devices[0].uuid() == devices[1].uuid()

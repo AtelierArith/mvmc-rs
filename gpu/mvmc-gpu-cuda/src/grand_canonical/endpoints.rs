@@ -6,6 +6,9 @@ use num_complex::Complex64;
 use tenferro_ext::raw_exec::{Arg, DeviceBuffer, Function, RawExec};
 use tenferro_tensor::Result;
 
+mod split;
+pub(super) use split::Split;
+
 const SOURCE: &str = concat!(
     include_str!("../pfaffian_panel.cuh"),
     "\n",

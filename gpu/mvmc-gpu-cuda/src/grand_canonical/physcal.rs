@@ -14,6 +14,9 @@ use tenferro_tensor::Result;
 #[cfg(test)]
 mod cofactor_tests;
 mod memory;
+mod split;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod split_records;
 
 const SOURCE: &str = concat!(
     include_str!("../pfaffian_panel.cuh"),
@@ -40,6 +43,8 @@ const KERNELS: &[&str] = &[
     "gc_step",
     super::endpoints::KERNEL,
     super::KERNELS[1],
+    "gc_split_planes",
+    "gc_split_reduce",
 ];
 
 /// How to initialize and advance GC chains from RndSeed.
@@ -66,6 +71,7 @@ pub(super) struct Plan {
 }
 
 pub(super) struct Chain {
+    group: Option<(usize, tenferro_ext::raw_exec::DeviceExchange)>,
     state: GeneralGcWalkers,
     tape: DeviceBuffer,
     cursors: DeviceBuffer,
@@ -166,7 +172,7 @@ impl Plan {
         if !p.grand_canonical
             || p.nmp_trans.unsigned_abs() > data.para_qp_trans.len() as u64
             || p.lanczos_mode != 0
-            || p.nsplit_size != 1
+            || !(p.nsplit_size == 1 || (p.nsplit_size == 2 && p.vmc_calc_mode == 1))
             || p.nex_update_path != 0
             || !(1..=23170).contains(&p.nsite)
             || !(-1..=2 * p.nsite).contains(&p.gc_init_nelec)
@@ -174,7 +180,7 @@ impl Plan {
             || p.nvmc_interval <= 0
             || p.nvmc_sample <= 0
         {
-            return Err("CUDA GC requires translation planes, positive sampling counts and no Lanczos or split".into());
+            return Err("CUDA GC requires translation planes, positive sampling counts, no Lanczos and NSplitSize=1 (or 2 for PhysCal)".into());
         }
         for (name, _) in &data.namelist {
             if is_overlay(name) {
@@ -497,6 +503,7 @@ impl Plan {
             (tape, Some(rng))
         };
         Ok(Chain {
+            group: None,
             state,
             tape,
             cursors,
@@ -528,6 +535,7 @@ impl Plan {
     ) -> Result<(Vec<f64>, f64)> {
         let count = self.walkers;
         let Chain {
+            group,
             state,
             tape,
             cursors,
@@ -639,6 +647,15 @@ impl Plan {
         // scope ends. Reuse both functions across all sweeps and moves.
         let evaluate = module.function(super::endpoints::KERNEL)?;
         let commit = module.function(super::KERNELS[1])?;
+        let samples = self.saved * count;
+        let grouped = group.is_some();
+        let (owned, mut planes) = if let Some((rank, endpoint)) = group.take() {
+            let owned = mvmc_core::parallel::partition_range(samples, 2, rank);
+            let planes = super::endpoints::Split::new(exec, m, count, rank, endpoint, &module)?;
+            (owned, planes)
+        } else {
+            (0..samples, None)
+        };
         for sweep in 0..warm + self.saved {
             let warm_group = if resume && self.warm == 0 && sweep == 0 {
                 0 // only restored walkers
@@ -674,7 +691,11 @@ impl Plan {
                     )?;
                 }
                 let proposal = GeneralGcProposal(state);
-                proposal.evaluate_with(exec, m, evaluate)?;
+                if let Some(planes) = &mut planes {
+                    planes.evaluate(exec, proposal.0, m)?;
+                } else {
+                    proposal.evaluate_with(exec, m, evaluate)?;
+                }
                 proposal.commit_with(exec, m.values(), commit)?;
                 // SAFETY: one decision per walker and one sticky i32 flag.
                 unsafe {
@@ -693,6 +714,14 @@ impl Plan {
             // Save the committed row and both endpoint logs before proposal
             // scratch is reused by gc_measure. The production hook is empty.
             on_save(exec, state, cursors, m)?;
+            // C vmccal_gc.c partitions the saved rows, independently of
+            // the proposal plane ranges. A rank can own an empty window.
+            let base = (sweep - warm) * count;
+            let begin = owned.start.saturating_sub(base).min(count);
+            let end = owned.end.saturating_sub(base).min(count);
+            if begin == end {
+                continue;
+            }
             let sr_args = if let Some(sr) = sr {
                 sr.args(exec, (sweep - warm) * count)?
             } else {
@@ -712,7 +741,7 @@ impl Plan {
             unsafe {
                 exec.launch(
                     module.function(KERNELS[2])?,
-                    (count as u32, 1, 1),
+                    ((end - begin) as u32, 1, 1),
                     THREADS,
                     0,
                     &[
@@ -758,9 +787,14 @@ impl Plan {
                         } else {
                             Arg::P(0)
                         },
+                        Arg::I(begin as i32),
+                        walkers,
                     ],
                 )?;
             }
+        }
+        if let Some(planes) = planes {
+            planes.finish()?;
         }
         let mut values = vec![0.; fields + 1];
         // SAFETY: each field reads one column of sums. The result has one
@@ -777,8 +811,10 @@ impl Plan {
                     ptr(&result)?,
                     Arg::I(fields as i32),
                     walkers,
-                    Arg::D(data.modpara.nvmc_sample as f64),
-                    Arg::I(i32::from(weighted)),
+                    // With divisor one, gc_means returns raw sums including
+                    // the final weight field. Normalize once after pooling.
+                    Arg::D(if grouped { 1. } else { samples as f64 }),
+                    Arg::I(i32::from(weighted && !grouped)),
                     if let Some(d) = sr {
                         d.weight_args(exec)?[1]
                     } else {
@@ -814,9 +850,9 @@ impl Plan {
         let wc = if weighted {
             values.pop().unwrap()
         } else {
-            data.modpara.nvmc_sample as f64
+            owned.len() as f64
         };
-        if wc <= 0. {
+        if !grouped && wc <= 0. {
             return Err(invalid("GC measurement has zero total weight"));
         }
         Ok((values, wc))
@@ -878,61 +914,60 @@ fn execute_physcal(
     plan: Plan,
 ) -> std::result::Result<(), String> {
     let (mut data, namelist) = input.into_parts();
-    let (mut state, mut rng) =
+    let (mut state, rng) =
         plan.initialize(&mut data, &namelist, InitialDef::Path(initial.to_owned()))?;
-    let mut chain = None;
+    let mut worker = split::Worker::new(&plan, &data, sampling, rng);
+    if data.modpara.nsplit_size == 2 {
+        return split::run(backend, worker, &mut state, output);
+    }
     for bin in 0..data.modpara.n_data_qty_smp.max(0) as usize {
-        let (v, wc) = with_kernel_exec(backend, "gc.physcal", |exec| {
-            if chain.is_none() {
-                let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
-                chain = Some(plan.chain(exec, &data, replay)?);
-            }
-            plan.run_inner(
-                exec,
-                &data,
-                &state.slater_matrix.slater_elm,
-                chain.as_mut().unwrap(),
-                bin != 0,
-                None,
-                |_, _, _, _| Ok(()),
-            )
-        })
-        .map_err(|e| format!("GC bin {bin}: {e}"))?;
-        state.energy.wc = wc.into();
-        state.energy.etot = Complex64::new(v[0], v[1]);
-        state.energy.etot2 = v[2].into();
-        state.energy.sztot = v[3].into();
-        state.energy.sztot2 = v[4].into();
-        state.gc.number = [v[5], v[6]];
-        state
-            .gc
-            .anomalous
-            .resize(data.anomalous_g.len(), Complex64::ZERO);
-        let mut phys = PhysicalQuantities::zeros(
-            data.green_one_terms.len(),
-            data.green_two_ex_indices.len(),
-            data.green_two_terms.len(),
-        );
-        phys.phys_n_body_g
-            .resize(data.n_body_g.len(), Complex64::ZERO);
-        phys.phys_twist.resize(data.twist.len(), Complex64::ZERO);
-        for (dst, &[re, im]) in phys
-            .phys_cis_ajs
-            .iter_mut()
-            .chain(&mut phys.phys_cis_ajs_ckt_alt)
-            .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
-            .chain(&mut phys.phys_n_body_g)
-            .chain(&mut state.gc.anomalous)
-            .chain(&mut phys.phys_twist)
-            .zip(v[7..].as_chunks::<2>().0)
-        {
-            *dst = Complex64::new(re, im);
-        }
-        state.phys_quantities = Some(phys);
-        mvmc_core::io::output_phys_data(&data, &state, bin, Some(output), false)
-            .map_err(|e| e.to_string())?;
+        let (v, wc) = worker.bin(backend, &state.slater_matrix.slater_elm, bin, None)?;
+        write_bin(&data, &mut state, bin, output, &v, wc)?;
     }
     Ok(())
+}
+
+fn write_bin(
+    data: &ExpertModeData,
+    state: &mut VmcOptimizationState,
+    bin: usize,
+    output: &Path,
+    v: &[f64],
+    wc: f64,
+) -> std::result::Result<(), String> {
+    state.energy.wc = wc.into();
+    state.energy.etot = Complex64::new(v[0], v[1]);
+    state.energy.etot2 = v[2].into();
+    state.energy.sztot = v[3].into();
+    state.energy.sztot2 = v[4].into();
+    state.gc.number = [v[5], v[6]];
+    state
+        .gc
+        .anomalous
+        .resize(data.anomalous_g.len(), Complex64::ZERO);
+    let mut phys = PhysicalQuantities::zeros(
+        data.green_one_terms.len(),
+        data.green_two_ex_indices.len(),
+        data.green_two_terms.len(),
+    );
+    phys.phys_n_body_g
+        .resize(data.n_body_g.len(), Complex64::ZERO);
+    phys.phys_twist.resize(data.twist.len(), Complex64::ZERO);
+    for (dst, &[re, im]) in phys
+        .phys_cis_ajs
+        .iter_mut()
+        .chain(&mut phys.phys_cis_ajs_ckt_alt)
+        .chain(&mut phys.phys_cis_ajs_ckt_alt_dc)
+        .chain(&mut phys.phys_n_body_g)
+        .chain(&mut state.gc.anomalous)
+        .chain(&mut phys.phys_twist)
+        .zip(v[7..].as_chunks::<2>().0)
+    {
+        *dst = Complex64::new(re, im);
+    }
+    state.phys_quantities = Some(phys);
+    mvmc_core::io::output_phys_data(data, state, bin, Some(output), false)
+        .map_err(|e| e.to_string())
 }
 
 #[test]
@@ -1022,6 +1057,14 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
     .unwrap();
     Plan::new(&data, GcSampling::CReplay).unwrap();
     data.modpara.n_data_qty_smp = 2;
+    data.modpara.nsplit_size = 2;
+    Plan::new(&data, GcSampling::CReplay).unwrap();
+    data.modpara.vmc_calc_mode = 0;
+    assert!(Plan::sampling(&data, GcSampling::CReplay).is_err());
+    data.modpara.vmc_calc_mode = 1;
+    data.modpara.nsplit_size = 3;
+    assert!(Plan::new(&data, GcSampling::CReplay).is_err());
+    data.modpara.nsplit_size = 1;
     Plan::new(&data, GcSampling::CReplay).unwrap();
     data.modpara.n_data_idx_start = i64::MAX;
     assert!(Plan::new(&data, GcSampling::CReplay).is_err());

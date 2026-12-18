@@ -97,6 +97,9 @@ impl Plan {
         let mut walker = 8 * (1 + 2 * width) + 12 + 16 + 4 + 16 + 4 + 4;
         // Endpoint complex scratch, projection differences and five outputs.
         walker += 16 * width * (width + 2) + 4 * proj + 40;
+        if p.nsplit_size == 2 && planes > 1 {
+            walker += 32 * planes;
+        }
         walker += 8 * (fields + 2 * local) as u128 + 4 * tape.startup as u128;
 
         // Spin sectors, fresh counter, operators, sample tape, Slater planes,

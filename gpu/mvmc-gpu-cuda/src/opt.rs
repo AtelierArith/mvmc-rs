@@ -25,6 +25,7 @@ mod localspin_tests;
 mod memory;
 mod model;
 mod partition;
+pub(crate) use partition::matching_devices;
 mod restart;
 mod split;
 pub use restart::{run_gpu_para_opt_with_restart, OptRestart};
