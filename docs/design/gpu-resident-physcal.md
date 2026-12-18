@@ -398,7 +398,7 @@ For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
 `NLanczosMode 1` or `2`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
 optional reweighting or guide sampling as described below. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
-General orbitals support mode 1 as described below. BackFlow and higher
+General orbitals and BackFlow support mode 1 as described below. Higher
 steps are outside this split Lanczos path.
 
 Both devices refresh the live sampler at the measurement boundary.
@@ -510,7 +510,7 @@ results. Each device used 13 uploads (6,348 bytes), 15 downloads
 Use classical mode 1 and path 0 with [the FSZ restrictions](gpu-hubbard-lanczos.md#fsz-numerical-rejection-1006).
 Fixed and free spin sectors support real and complex inputs. The free
 sector permits spin-changing Transfer. Reweighting, guide sampling,
-OptTrans, RBM, Twist and BackFlow are excluded here.
+OptTrans, RBM and Twist are excluded here. See below for BackFlow.
 
 The existing tenferro device exchange supplies valid row counts for
 support blocks. The host combines checked and rejected counts across
@@ -533,6 +533,32 @@ unreliable. All other bins passed the experimental support check.
 In bin two each device issued 13 uploads, 15 downloads and five
 synchronizations. Upload/download bytes were 3,180/3,920 for real
 and 6,348/7,328 for complex inputs.
+
+#### First-step BackFlow (#1293)
+
+Use [BackFlow on two devices](#backflow-on-two-devices-1275) with
+classical mode 1 and diagonal and Transfer terms. General orbitals
+require path 0 and unit weights. Normal orbitals permit reweighting.
+Measurement then refactors detached configurations and leaves the live
+log amplitudes and acceptance counters intact. Drift logging requires a
+single split. Both orbital families pool numerical exclusions over the
+whole bin, using the existing tenferro exchange of valid counts per
+window to assign global support blocks.
+
+For the two RTX 3060 comparison, use the four `*_ls.def` inputs in
+[backflow_dh_1117](../../tests/fixtures/backflow_dh_1117) and their matching
+parameter files. Apply the signed two-plane projection, sample count,
+bin count, support mode and command options from [#1291](#general-orbital-lanczos-1291).
+For both orbital families use the signed `rangebf_ap.def` from
+`backflow_805/inputs`. Repeat both normal cases with `reweight 1`.
+
+Across six cases the maximum absolute differences between one and two
+devices were below 3.98 × 10⁻¹³ in QQQQ, 4.98 × 10⁻¹⁴ in finite support
+fields and 8.44 × 10⁻¹⁵ in the fits. Both runs reported inconclusive
+support for the second real general bin. Its fit is diagnostic only.
+The other eleven bins passed the experimental check. In the second bin
+each device used 13 uploads (6,348 bytes), 15 downloads (7,328 bytes)
+and five synchronizations in all cases.
 
 ### Complex normal orbitals on two devices (#1267)
 
@@ -638,7 +664,7 @@ Ordinary indexed bins support real and complex BackFlow on both orbital
 families. Use one spin-quadrature point and at least two projection planes.
 The existing BackFlow restrictions still apply, including no RBM or
 projected moves, reweighting only on normal orbitals and OptTrans only
-for a single general-orbital sector. [Split direct Opt](gpu-resident-opt.md#backflow-on-two-devices-1277) supports the same inputs. Split Lanczos remains excluded.
+for a single general-orbital sector. [Split direct Opt](gpu-resident-opt.md#backflow-on-two-devices-1277) supports the same inputs. For Lanczos, see [first-step BackFlow](#first-step-backflow-1293).
 
 BackFlow uses complex device storage for real inputs too. The proposal
 kernel gathers the occupation-dependent matrix for each owned plane and

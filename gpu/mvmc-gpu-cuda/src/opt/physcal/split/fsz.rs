@@ -142,7 +142,11 @@ pub(super) fn compare_model(model: Model, config: OptConfig, supplied: bool) {
     let [root, peer] = partition::devices(&config).unwrap();
     let mut engine = CudaEngine::open(root).unwrap();
     let (reference, rng) = if model.data.modpara.lanczos_mode == 1 {
-        super::fsz_pl_tape::single(&mut engine, model.clone(), &config, tapes)
+        if model.data.backflow.is_some() {
+            super::bf_pl_tape::single(&mut engine, model.clone(), &config, tapes)
+        } else {
+            super::fsz_pl_tape::single(&mut engine, model.clone(), &config, tapes)
+        }
     } else if !model.fsz {
         super::backflow::single(&mut engine, model.clone(), &config, tapes)
     } else if model.complex {

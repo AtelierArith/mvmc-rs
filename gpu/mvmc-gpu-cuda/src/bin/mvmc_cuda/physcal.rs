@@ -17,7 +17,8 @@ Classical NLanczosMode=1 or 2 on two GPUs supports the first step for real or co
 orbitals without BackFlow or sampler repair. Reweighting is supported.
 Positive DLanczosGuideEps requires real mode 1 without RBM or reweighting.
 General orbitals support classical first-step mode 1 on path 0 with diagonal and
-Transfer terms, without BackFlow, Twist, OptTrans, RBM, reweighting or guide weights.
+Transfer terms, without Twist, OptTrans, RBM, reweighting or guide weights.
+BackFlow supports first-step mode 1 with diagonal and Transfer terms for both orbital families.
 BackFlow uses one spin-quadrature point and excludes RBM, projected moves and FSZ reweighting.
 Normal orbitals support paths 0-2 and 4-6. General orbitals support paths 0-5.
 Both require at least two projection planes and at least two walkers dividing NVMCSample.
@@ -40,7 +41,7 @@ Outputs: energy.dat, energy_imag.dat, energy_second_moment.dat, energy_windows.d
 green_one.dat, green_two.dat, green_two_ex.dat, their _imag.dat sidecars,
 optional green_n_body.dat (real imaginary), sampling.txt, and twist.dat when requested.
 Normal BackFlow writes GPU drift summaries to sampler_drift_gpu.dat by default for
-first-step Lanczos. Set MVMC_SAMPLER_DRIFT_LOG=0 or 1 to override.
+first-step Lanczos with NSplitSize=1. Set MVMC_SAMPLER_DRIFT_LOG=0 or 1 to override.
 With --c-bins, sampler and BackFlow summaries use zero-based bin ordinals.
 Real first-step NLanczosMode=1,2 (including spin and Kondo systems) exports HEAD_ls_{support,qqqq,out}_NNN.dat.
 NLanczosStep=2 supports path 0 hopping and path 2 pure-spin exchange (NQPFull=1).
