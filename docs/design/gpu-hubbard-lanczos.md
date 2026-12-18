@@ -501,6 +501,8 @@ singular rebuilds from exact cancellation at an invertible projection.
 
 ## Second-step hopping (#1023)
 
+For NSplitSize 2 see [two-device centering and support blocks](gpu-resident-physcal.md#two-device-second-step-hopping-1294).
+
 Use `NLanczosStep=2`, `NLanczosMode=1`, `NLanczosEstimatorMode=0`,
 `NExUpdatePath=0` and `reweight=0` for real or complex normal orbitals
 with diagonal interactions and spin-conserving Transfer. The same restrictions
@@ -522,7 +524,7 @@ transfer includes 169 extra doubles for the shift, moments and support sums.
 The CPU applies the common support checks and calls the same solver as CPU
 PhysCal. Its moment transform and quadratic forms use tenferro broadcast
 products. LAPACK SYGV or HEGV supplies the generalized eigenpair and the
-status used to retry with regularization. The ordinary tenferro 0.13 eigh
+status used to retry with regularization. The ordinary tenferro 0.14 eigh
 interface accepts only one matrix. The device Gram reduction retains the
 sample order used for cancellation-sensitive entries before the rank test.
 

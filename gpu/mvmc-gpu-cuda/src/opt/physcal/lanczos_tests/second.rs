@@ -4,13 +4,13 @@ use super::*;
 
 use crate::numerical_comparison::{assert_close, assert_numeric_text, assert_values_close};
 
-fn fixture(case: &str) -> PathBuf {
+pub(in crate::opt::physcal) fn fixture(case: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/lanczos2_809")
         .join(case)
 }
 
-fn samples(root: &Path, count: usize) -> Vec<i32> {
+pub(in crate::opt::physcal) fn samples(root: &Path, count: usize) -> Vec<i32> {
     let saved = fs::read_to_string(root.join("expected/state.txt")).unwrap();
     let ele: Vec<i32> = saved
         .lines()
@@ -24,7 +24,7 @@ fn samples(root: &Path, count: usize) -> Vec<i32> {
 }
 
 // Only the shift is numerical in the moment header. Keep matrix labels exact.
-fn moment(text: &str) -> (f64, String) {
+pub(in crate::opt::physcal) fn moment(text: &str) -> (f64, String) {
     let (prefix, rest) = text.split_once("basis_shift=").unwrap();
     let (shift, fields) = rest.split_once(' ').unwrap();
     (

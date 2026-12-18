@@ -223,7 +223,7 @@ pub(super) struct Device {
     // Support blocks use window-major ordinals across both observation shards.
     pub(super) window_walkers: usize,
     pub(super) first_walker: usize,
-    second_rows: Option<DeviceBuffer>,
+    pub(super) second_rows: Option<DeviceBuffer>,
     canonical_bf: bool,
     real_bf_fsz: bool,
     pub(super) ops: DeviceBuffer,
@@ -490,6 +490,8 @@ impl Device {
                         i(state.steps),
                         Arg::I(state.model.complex.into()),
                         p(&state.resident.error)?,
+                        Arg::I((self.window_walkers != w).into()),
+                        Arg::I((self.first_walker > 0).into()),
                     ],
                 );
             }

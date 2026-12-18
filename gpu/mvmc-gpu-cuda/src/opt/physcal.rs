@@ -94,6 +94,7 @@ pub(crate) const PHYS_KERNELS: &[&str] = &[
     "ls_triples",
     "ls_third_add",
     "ls_second_moments",
+    "ls_split_second",
     "ls_begin",
     "ls_begin_c",
     "ls_add_c",

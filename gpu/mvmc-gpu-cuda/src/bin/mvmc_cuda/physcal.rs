@@ -15,6 +15,8 @@ Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
 NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins.
 Classical NLanczosMode=1 or 2 on two GPUs supports the first step for real or complex normal
 orbitals without BackFlow or sampler repair. Reweighting is supported.
+Classical step 2 supports real or complex normal hopping on path 0 in mode 1
+without BackFlow, reweighting or guide weights.
 Positive DLanczosGuideEps requires real mode 1 without RBM or reweighting.
 General orbitals support classical first-step mode 1 on path 0 with diagonal and
 Transfer terms, without Twist, OptTrans, RBM, reweighting or guide weights.
