@@ -99,6 +99,7 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_fill",
     "opt_merge_error",
     "opt_peer_weights",
+    "opt_peer_tables_c",
     "opt_initial",
     "opt_initial_commit",
     "opt_slater",

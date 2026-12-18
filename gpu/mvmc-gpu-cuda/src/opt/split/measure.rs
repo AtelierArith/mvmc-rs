@@ -3,7 +3,7 @@
 //! contractions and one global normalization, including for uneven ranges.
 use super::*;
 use mvmc_core::parallel::partition_range;
-use tenferro_ext::raw_exec::{at, at8, ExchangeLink};
+use tenferro_ext::raw_exec::{at, at8, DevPtr, ExchangeLink};
 
 pub(super) struct Shard {
     state: State,
@@ -21,8 +21,8 @@ impl Shard {
         rank: usize,
         walkers: usize,
     ) -> Result<Self, String> {
-        if rank >= 2 || walkers < 2 || model.complex {
-            return Err("split Opt requires two nonempty real sample ranges".into());
+        if rank >= 2 || walkers < 2 {
+            return Err("split Opt requires two nonempty sample ranges".into());
         }
         let range = partition_range(walkers, 2, rank);
         let local = OptConfig {
@@ -38,17 +38,21 @@ impl Shard {
         // avoiding a second square Gram matrix and Cholesky workspace.
         model.restart_steps = 0;
         let mut state = State::prepare_with_derivatives(engine, model, &local, false)?;
-        let np = state.model.np;
+        let width = state.model.sr_dimension();
+        let lanes = state.model.lanes();
         let peer_rows = partition_range(walkers, 2, 1).len();
         // Two i32 statuses followed by FP64 O1, E1 and optional filtered weights.
         // The root sends only its status. Its samples stay on the device.
-        let bytes = (np + 1 + usize::from(state.buffers.reweight.is_some()))
+        let bytes = (lanes * (width + 1) + usize::from(state.buffers.reweight.is_some()))
             .checked_mul(peer_rows)
             .and_then(|n| n.checked_add(1))
             .and_then(|n| n.checked_mul(size_of::<f64>()))
             .ok_or("split Opt observation packet size overflow")?;
         let (derivatives, packet) = with_raw_exec(engine, "mvmc.opt.split.measure", |exec| {
-            Ok((exec.alloc_f64(np * range.len())?, exec.alloc_bytes(bytes)?))
+            Ok((
+                exec.alloc_f64(width * lanes * range.len())?,
+                exec.alloc_bytes(bytes)?,
+            ))
         })
         .map_err(|error| error.to_string())?;
         state.buffers.derivatives = derivatives;
@@ -86,7 +90,8 @@ impl Shard {
         let shard = &self.state;
         let source = &live.resident.sampler;
         let target = &shard.resident.sampler;
-        let np = shard.model.np;
+        let width = shard.model.sr_dimension();
+        let lanes = shard.model.lanes();
         let root = self.rank == 0;
         // Only the root holds all windows. The peer reuses one local packet.
         let end = start
@@ -97,12 +102,14 @@ impl Shard {
             || source.geom.n != target.geom.n
             || source.geom.nsite != target.geom.nsite
             || source.geom.nproj != target.geom.nproj
+            || live.model.lanes() != lanes
+            || live.model.sr_dimension() != width
             || source.weights.byte_len() != target.weights.byte_len()
             || live.buffers.parameters.byte_len() != shard.buffers.parameters.byte_len()
             || (root
                 && (end > live.samples
-                    || live.buffers.derivatives.byte_len() != 8 * np * live.samples
-                    || live.buffers.local_energy.byte_len() != 8 * live.samples))
+                    || live.buffers.derivatives.byte_len() != 8 * lanes * width * live.samples
+                    || live.buffers.local_energy.byte_len() != 8 * lanes * live.samples))
         {
             return Err(gpu_error("split Opt observation geometry mismatch"));
         }
@@ -160,23 +167,43 @@ impl Shard {
         let packet = exec.ptr(&self.packet)?;
         let peer_rows = partition_range(self.walkers, 2, 1).len();
         let peer_o = at8(packet, 1);
-        let peer_e = at8(packet, 1 + np * peer_rows);
-        let peer_weights = at8(peer_e, peer_rows);
-        // SAFETY: each shard holds one real O column and one E per walker.
+        let peer_e = at8(peer_o, width * lanes * peer_rows);
+        let peer_weights = at8(peer_e, lanes * peer_rows);
+        // The complex SR kernels stack [Re O; Im O] and [Re E; -Im E].
+        // The stride between halves changes from the shard's sample count
+        // to the full ensemble across all windows. Keep weights scalar.
+        let store = |o: DevPtr, e: DevPtr, first: usize, rows: usize| -> TensorResult<()> {
+            let dst_o = exec.ptr(&live.buffers.derivatives)?;
+            let dst_e = exec.ptr(&live.buffers.local_energy)?;
+            for lane in 0..lanes {
+                let dst = lane * live.samples + first;
+                let src = lane * rows;
+                // SAFETY: the checked window spans both contiguous ranges.
+                // Each source is a complete shard or its packed peer copy.
+                unsafe {
+                    exec.copy_device(
+                        at8(dst_o, dst * width),
+                        at8(o, src * width),
+                        8 * rows * width,
+                    )?;
+                    exec.copy_device(at8(dst_e, dst), at8(e, src), 8 * rows)?;
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: the packet fits all lanes of O and E and any scalar weights.
         // Rank 0 fills this window's prefix directly. The packet holds the exact
         // rank 1 suffix after two status words, including any odd walker.
         unsafe {
             exec.copy_device(at(packet, self.rank), status, size_of::<i32>())?;
-            let (o, e) = if root {
-                (
-                    at8(exec.ptr(&live.buffers.derivatives)?, np * start),
-                    at8(exec.ptr(&live.buffers.local_energy)?, start),
-                )
+            let o = exec.ptr(&b.derivatives)?;
+            let e = exec.ptr(&b.local_energy)?;
+            if root {
+                store(o, e, start, shard.samples)?;
             } else {
-                (peer_o, peer_e)
-            };
-            exec.copy_device(o, exec.ptr(&b.derivatives)?, b.derivatives.byte_len())?;
-            exec.copy_device(e, exec.ptr(&b.local_energy)?, b.local_energy.byte_len())?;
+                exec.copy_device(peer_o, o, b.derivatives.byte_len())?;
+                exec.copy_device(peer_e, e, b.local_energy.byte_len())?;
+            }
             // One weight per sample, after the local energy validity filter.
             // The checked root range spans this window and both shard lengths.
             if let (Some(local), Some(full)) = (&b.reweight, &live.buffers.reweight) {
@@ -195,16 +222,7 @@ impl Shard {
         unsafe {
             if root {
                 let suffix = start + shard.samples;
-                exec.copy_device(
-                    at8(exec.ptr(&live.buffers.derivatives)?, np * suffix),
-                    peer_o,
-                    8 * np * peer_rows,
-                )?;
-                exec.copy_device(
-                    at8(exec.ptr(&live.buffers.local_energy)?, suffix),
-                    peer_e,
-                    8 * peer_rows,
-                )?;
+                store(peer_o, peer_e, suffix, peer_rows)?;
                 if let Some(full) = &live.buffers.reweight {
                     exec.copy_device(
                         at8(exec.ptr(&full.weights)?, suffix),

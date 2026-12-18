@@ -8,6 +8,8 @@ use crate::opt::{
     tests::close,
 };
 
+mod complex;
+
 struct Products {
     weights: Vec<f64>,
     total: f64,
@@ -150,6 +152,8 @@ fn replay(
             local_packets(&worker.live.model, before, &mut words);
         }
     }
+    let mut cpu = (worker.live.model.complex && links.is_none())
+        .then(|| complex::Reference::new(&mut engine, &mut worker.live));
     let parameters = if let Some(links) = links {
         let (sampling, gather) = worker
             .observe(
@@ -172,6 +176,9 @@ fn replay(
             } else {
                 live.resident.advance(&mut engine).unwrap();
             }
+            if let Some(cpu) = &mut cpu {
+                cpu.window(&mut engine, live);
+            }
             with_raw_exec(&mut engine, "split.baseline.window", |exec| {
                 tests::observe_window(exec, live, &detached, window * walkers)
             })
@@ -187,8 +194,10 @@ fn replay(
     let live = &mut worker.live;
     let labels = live.resident.snapshot(&mut engine).unwrap().ele;
     let accepted = live.resident.accepted(&mut engine).unwrap();
-    let packets = if projected != 0 {
-        tests::assert_projected(&live.model, &labels);
+    let packets = if projected != 0 || live.model.complex {
+        if projected != 0 {
+            tests::assert_projected(&live.model, &labels);
+        }
         if let Some((expected, counts)) = expected_move {
             assert_eq!(labels, expected);
             assert_eq!(accepted, counts);
@@ -281,7 +290,8 @@ fn replay(
             }
         }
     }
-    let np = live.model.np;
+    let np = live.model.sr_dimension();
+    let lanes = live.model.lanes();
     let mut products = None;
     if rank == 0 {
         live.tensor_products(&mut engine).unwrap();
@@ -302,8 +312,8 @@ fn replay(
                     } else {
                         samples as f64
                     },
-                    o: download(exec, &b.derivatives, samples * np)?,
-                    e: download(exec, &b.local_energy, samples)?,
+                    o: download(exec, &b.derivatives, samples * np * lanes)?,
+                    e: download(exec, &b.local_energy, samples * lanes)?,
                     gram: download(exec, &b.gram, np * np)?,
                     ho: download(exec, &b.ho, np)?,
                     means: download(exec, &b.mean, np + 1)?,
@@ -332,6 +342,9 @@ fn replay(
         assert_eq!(download::<i32>(exec, &live.resident.error, 1)?, [0]);
         if let Some(p) = &mut products {
             let x = download::<f64>(exec, &b.rhs, np)?;
+            if let Some(cpu) = &cpu {
+                cpu.check(&live.model, p, &x);
+            }
             let variance = download::<f64>(exec, &b.variance, np)?;
             let cutoff = download::<f64>(exec, &b.cutoff, 1)?[0];
             let mp = &live.model.data.modpara;
@@ -374,7 +387,7 @@ fn replay(
         Ok((
             download::<u32>(exec, &buf, 64)?,
             download::<f64>(exec, &b.parameters, np)?,
-            download::<f64>(exec, &live.resident.sampler.weights, live.model.nq)?,
+            download::<f64>(exec, &live.resident.sampler.weights, live.model.nq * lanes)?,
         ))
     })
     .unwrap();

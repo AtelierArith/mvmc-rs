@@ -11,7 +11,7 @@ const HELP: &str = "usage: mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITP
 Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
 Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
-NSplitSize=2 uses --device and the next visible device for real normal direct Opt
+NSplitSize=2 uses --device and the next visible device for real or complex normal direct Opt
 with paths 0-2 or 4-6, at least two walkers and two planes. Each interval adds one
 sample per walker to the shared SR step.
 Local spins require path 1 or 2, pure spins require 2 (exchange only).

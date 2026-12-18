@@ -603,16 +603,36 @@ pub(super) fn observe_window(
     detached.rebuild_all(exec, &module)?;
     detached.observe(exec, &module)?;
     copy(&live.resident.error, &detached.resident.error, 0)?;
-    copy(
-        &live.buffers.derivatives,
-        &detached.buffers.derivatives,
-        start * live.model.np * size_of::<f64>(),
-    )?;
-    copy(
-        &live.buffers.local_energy,
-        &detached.buffers.local_energy,
-        start * size_of::<f64>(),
-    )
+    // Complex O and E use separate stacked real and imaginary planes.
+    for (dst, src, width) in [
+        (
+            &live.buffers.derivatives,
+            &detached.buffers.derivatives,
+            live.model.sr_dimension(),
+        ),
+        (
+            &live.buffers.local_energy,
+            &detached.buffers.local_energy,
+            1,
+        ),
+    ] {
+        let stride = width * size_of::<f64>();
+        let lanes = live.model.lanes();
+        assert_eq!(src.byte_len(), lanes * detached.samples * stride);
+        assert_eq!(dst.byte_len(), lanes * live.samples * stride);
+        for lane in 0..lanes {
+            // SAFETY: the window fits in each destination plane, and each
+            // source plane contains exactly detached.samples initialized rows.
+            unsafe {
+                exec.copy_device(
+                    exec.ptr(dst)? + ((lane * live.samples + start) * stride) as u64,
+                    exec.ptr(src)? + (lane * detached.samples * stride) as u64,
+                    detached.samples * stride,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_dh_gauge(model: &Model, parameters: &[f64]) {
@@ -1234,18 +1254,5 @@ fn two_gpu_pair_refactor_trajectory() {
     same(&split, &expected);
 }
 
-#[test]
-fn two_gpu_opt_rejects_complex_before_device_selection() {
-    let path = edited_from(
-        &crate::opt::complex_tests::input("hubbard_complex_L16"),
-        "split-complex-opt-preflight",
-        &[("modpara.def", "NSplitSize     1", "NSplitSize 2")],
-    );
-    let cfg = OptConfig {
-        device: usize::MAX,
-        ..config()
-    };
-    let error = run_gpu_para_opt_from_namelist(&path, cfg).unwrap_err();
-    assert!(error.contains("NSplitSize=2 Opt requires real"), "{error}");
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
+mod complex;
+pub(super) use complex::complex_input;
