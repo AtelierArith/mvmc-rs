@@ -1,13 +1,12 @@
 //! Compare complete Pfaffian/inverse rebuilds with reusable scratch.
 //! Run with OPENBLAS_NUM_THREADS=1 cargo run --release -p pfapack
 //! --example faer_rebuild_bench --features 'faer-backend blas-backend'.
+//! Append `-- --upper` to time sampler rebuilds including the input reset.
 
 #[cfg(feature = "faer-backend")]
 fn main() {
     use num_complex::Complex64;
-    use pfapack::faer_pfaffian::{
-        ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace, Triangle,
-    };
+    use pfapack::faer_pfaffian::{ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace};
     use pfapack::{PivotIndex1Based, SqMat};
     use std::hint::black_box;
     use std::time::{Duration, Instant};
@@ -23,10 +22,14 @@ fn main() {
         start.elapsed().as_secs_f64() * 1e6 / reps as f64
     }
 
+    let upper = std::env::args().any(|arg| arg == "--upper");
     println!("dtype,n,reference_us,faer_shared_inverse_us,speedup");
     macro_rules! bench {
         ($t:ty, $ws:ty, $make:expr, $factor:path, $pfa:path, $inv:path, $label:literal) => {
             for n in [16, 32, 64, 128, 256, 512] {
+                if upper && n < 64 {
+                    continue;
+                }
                 let zero = <$t>::default();
                 let mut input = vec![zero; n * n];
                 for j in 0..n {
@@ -56,7 +59,15 @@ fn main() {
                 let mut ws = <$ws>::new(n);
                 let mut out = vec![zero; n * n];
                 let candidate = timing(|| {
-                    black_box(ws.compute(&input, &mut out, Triangle::Lower).unwrap());
+                    if upper {
+                        out.copy_from_slice(&input);
+                        black_box(
+                            ws.rebuild_upper::<true>(&mut out, &mut a, &mut work, |_| true)
+                                .unwrap(),
+                        );
+                    } else {
+                        black_box(ws.compute(&input, &mut out).unwrap());
+                    }
                     black_box(&out);
                 });
                 println!(

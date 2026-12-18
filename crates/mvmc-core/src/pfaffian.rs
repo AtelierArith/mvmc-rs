@@ -12,7 +12,7 @@
 //! `faer-pfaffian` feature, real matrices of order >=128 and complex matrices
 //! of order >=64 share a panelized colmat factorization for Pfaffian and inverse.
 //! Each worker retains its scratch; smaller matrices and failed colmat calls use
-//! the C-order pipeline below. A failed call restores the original input first.
+//! the C-order pipeline below. Failed calls recover from the original input.
 //! Both paths preserve upper-triangle authority and the stored negative inverse.
 //!
 //! 1. Build `inv_m[msj, msi] = -slater_elm[ rsi + n_site2*rsj ]`
@@ -31,7 +31,8 @@
 //! See `matrix.c:285-387` for the C reference the upstream Julia port
 //! traces back to.
 //!
-//! The batched real measurement and per-sample callers share `rebuild_real`.
+//! Preassembled real measurements and FSZ share `rebuild_real`. Ordinary sampling
+//! gathers colmat input directly from Slater columns before C-order fallback.
 //! The batch requests the true inverse and applies mVMC's sign when storing it.
 
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -901,7 +902,7 @@ fn calc_m_all_child_fsz_real(
             );
         }
     }
-    invert_real(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
+    invert_real::<true>(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
 }
 
 // ---------------------------------------------------------------------------
@@ -940,6 +941,31 @@ fn calc_m_all_plane_real<const NATIVE_STATUS: bool>(
     let n_size = 2 * ne;
     let n_site2 = 2 * n_site;
 
+    #[cfg(feature = "faer-pfaffian")]
+    if n_size >= REAL_COLMAT_MIN {
+        ensure_workspace_real(ws, n_size);
+        let lower = &mut ws.buf_m_real[..n_size * n_size];
+        if gather_slater_lower(
+            lower,
+            slater_elm.qp_slice(qp),
+            ele_idx,
+            n_site,
+            n_size,
+            NATIVE_STATUS,
+            |x| x * x >= MIN_ABS2,
+        ) {
+            let provider = real_provider(&mut ws.faer_real, n_size);
+            if let Ok(pf) = provider.compute(lower, plane) {
+                for x in plane {
+                    *x = -*x;
+                }
+                *pf_slot = pf;
+                return Ok(());
+            }
+        }
+        // A failed provider may have written part of the inverse. Reassemble
+        // both halves from the unmodified Slater table before C recovery.
+    }
     let fused_max_abs2 =
         assemble_inv_m_real_plane(qp, ele_idx, slater_elm, plane, n_site, ne, n_size, n_site2)?;
     if !NATIVE_STATUS {
@@ -949,7 +975,7 @@ fn calc_m_all_plane_real<const NATIVE_STATUS: bool>(
         }
     }
 
-    invert_real(qp, plane, n_size, pf_slot, ws)
+    invert_real::<false>(qp, plane, n_size, pf_slot, ws)
 }
 
 // C v1.5.0 matrix.c fullSkewPairedPivots*. Full SKTRF can report a zero
@@ -978,14 +1004,19 @@ fn factor_real(
     Ok((utu2pfa_real(a, pivots), recovered))
 }
 
-fn invert_real(
+fn invert_real<const FSZ: bool>(
     qp: usize,
     plane: &mut [f64],
     n_size: usize,
     pf_slot: &mut f64,
     ws: &mut PfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
-    *pf_slot = rebuild_real::<true>(plane, n_size, ws).map_err(|error| match error {
+    *pf_slot = if FSZ {
+        rebuild_real::<true>(plane, n_size, ws)
+    } else {
+        rebuild_real_c::<true>(plane, n_size, ws)
+    }
+    .map_err(|error| match error {
         RealRebuildError::ZeroPivot(info) => CalcMAllError::ZeroPivot { qp, info },
         RealRebuildError::NonFinite(_) => CalcMAllError::NonFinitePfaffian { qp },
     })?;
@@ -1005,16 +1036,22 @@ pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
     n_size: usize,
     ws: &mut PfaPackWorkspace,
 ) -> Result<f64, RealRebuildError> {
-    ensure_workspace_real(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
-    if let Some(value) = faer_rebuild_real(plane, n_size, ws) {
-        if !NEGATIVE_INVERSE {
-            for x in plane {
-                *x = -*x;
-            }
+    if n_size >= REAL_COLMAT_MIN {
+        ensure_workspace_real(ws, n_size);
+        if let Some(value) = faer_rebuild_real::<NEGATIVE_INVERSE>(plane, n_size, ws) {
+            return Ok(value);
         }
-        return Ok(value);
     }
+    rebuild_real_c::<NEGATIVE_INVERSE>(plane, n_size, ws)
+}
+
+fn rebuild_real_c<const NEGATIVE_INVERSE: bool>(
+    plane: &mut [f64],
+    n_size: usize,
+    ws: &mut PfaPackWorkspace,
+) -> Result<f64, RealRebuildError> {
+    ensure_workspace_real(ws, n_size);
     let (pf_value, recovered) =
         factor_real(&mut SqMat::new(plane, n_size), &mut ws.pivots[..n_size])
             .map_err(RealRebuildError::ZeroPivot)?;
@@ -1076,6 +1113,31 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
     let n_size = 2 * ne;
     let n_site2 = 2 * n_site;
 
+    #[cfg(feature = "faer-pfaffian")]
+    if n_size >= COMPLEX_COLMAT_MIN {
+        ensure_workspace_complex(ws, n_size);
+        let lower = &mut ws.buf_m_complex[..n_size * n_size];
+        if gather_slater_lower(
+            lower,
+            slater_elm.qp_slice(qp),
+            ele_idx,
+            n_site,
+            n_size,
+            NATIVE_STATUS,
+            |z| z.norm_sqr() >= MIN_ABS2,
+        ) {
+            let provider = complex_provider(&mut ws.faer_complex, n_size);
+            if let Ok(pf) = provider.compute(lower, plane) {
+                if !NATIVE_STATUS || (pf.re + pf.im).is_finite() {
+                    for x in plane {
+                        *x = -*x;
+                    }
+                    *pf_slot = pf;
+                    return Ok(());
+                }
+            }
+        }
+    }
     assemble_inv_m_complex_plane(qp, ele_idx, slater_elm, plane, n_site, ne, n_size, n_site2)?;
     if !NATIVE_STATUS && max_abs2_complex(plane) < MIN_ABS2 {
         return Err(CalcMAllError::AllZero { qp });
@@ -1093,13 +1155,11 @@ fn invert_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool, const FSZ: bo
 ) -> Result<(), CalcMAllError> {
     ensure_workspace_complex(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
-    if let Some(value) = faer_rebuild_complex(plane, n_size, ws) {
-        // Native normal status uses C's finite check on the component sum.
-        if !NATIVE_STATUS || (value.re + value.im).is_finite() {
+    if FSZ {
+        if let Some(value) = faer_rebuild_complex::<NATIVE_STATUS>(plane, n_size, ws) {
             *pf_slot = value;
             return Ok(());
         }
-        plane.copy_from_slice(&ws.buf_m_complex[..n_size * n_size]);
     }
     let (pf_value, recovered) = {
         let mut a = SqMat::new(&mut *plane, n_size);
@@ -1366,69 +1426,118 @@ fn max_abs2_complex(plane: &[Complex64]) -> f64 {
         .fold(0.0_f64, |max_abs2, v| max_abs2.max(v.norm_sqr()))
 }
 
+// M[i,j] = -Slater[site(j),site(i)]. For row > col, colmat reads
+// -M[col,row] = Slater[site(row),site(col)]. Gather just these entries,
+// walking each Slater column once. Never use M's ignored lower triangle.
+// Invalid sites and inconclusive all-zero checks take the original assembly
+// path so it can preserve partial writes and diagnose the whole input.
+#[cfg(feature = "faer-pfaffian")]
+fn gather_slater_lower<T: Copy>(
+    lower: &mut [T],
+    slater: &[T],
+    ele_idx: &[i64],
+    n_site: usize,
+    n: usize,
+    mut nonzero: bool,
+    above_cutoff: impl Fn(T) -> bool,
+) -> bool {
+    if ele_idx.len() != n {
+        return false;
+    }
+    let stride = 2 * n_site;
+    let site = |i: usize| (ele_idx[i] + if i >= n / 2 { n_site as i64 } else { 0 }) as usize;
+    if (0..n).any(|i| site(i) >= stride) {
+        return false;
+    }
+    for (j, output) in lower.chunks_exact_mut(n).enumerate() {
+        let offset = site(j) * stride;
+        let column = &slater[offset..offset + stride];
+        for i in j + 1..n {
+            output[i] = column[site(i)];
+        }
+        if !nonzero {
+            nonzero = output[j + 1..].iter().any(|&x| above_cutoff(x));
+        }
+    }
+    nonzero
+}
+
 // ---------------------------------------------------------------------------
 // Workspace sizing helpers (lazy grow if the pool was created for a
 // smaller `n_size`).
 // ---------------------------------------------------------------------------
 
-// Preserve the C boundary on provider errors: INFO's row, partially published
-// factor storage, and zero-product underflow all
-// depend on the reference factorization. The original plane is restored before
-// taking that path. C reads the original upper triangle, so does `Triangle::Upper`;
-// its inverse output `-A^-1` is already the sampler's convention and the Pfaffian
-// comes back as Pf(A). This also preserves C's upper authority for buffers whose
-// ignored half is not skew.
 #[cfg(feature = "faer-pfaffian")]
-fn faer_rebuild_real(plane: &mut [f64], n: usize, ws: &mut PfaPackWorkspace) -> Option<f64> {
-    // Shared-factor probes gain 1.26/1.48/1.49x at n=128/256/512; n=64 is
-    // only 1.09x on the shared host. Retain the small-matrix reference path.
-    if n < 128 {
-        return None;
+const REAL_COLMAT_MIN: usize = 128;
+#[cfg(feature = "faer-pfaffian")]
+const COMPLEX_COLMAT_MIN: usize = 64;
+#[cfg(feature = "faer-pfaffian")]
+fn real_provider(
+    slot: &mut Option<pfapack::faer_pfaffian::RealPfaffianInverseWorkspace>,
+    n: usize,
+) -> &mut pfapack::faer_pfaffian::RealPfaffianInverseWorkspace {
+    if slot.as_ref().is_none_or(|w| w.n() != n) {
+        *slot = Some(pfapack::faer_pfaffian::RealPfaffianInverseWorkspace::new(n));
     }
-    if ws.faer_real.as_ref().is_none_or(|w| w.n() != n) {
-        ws.faer_real = Some(pfapack::faer_pfaffian::RealPfaffianInverseWorkspace::new(n));
-    }
-    let input = &mut ws.buf_m_real[..n * n];
-    input.copy_from_slice(plane);
-    match ws.faer_real.as_mut().unwrap().compute(
-        input,
-        plane,
-        pfapack::faer_pfaffian::Triangle::Upper,
-    ) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            plane.copy_from_slice(input);
-            None
-        }
-    }
+    slot.as_mut().unwrap()
 }
 
 #[cfg(feature = "faer-pfaffian")]
-fn faer_rebuild_complex(
+fn complex_provider(
+    slot: &mut Option<pfapack::faer_pfaffian::ComplexPfaffianInverseWorkspace>,
+    n: usize,
+) -> &mut pfapack::faer_pfaffian::ComplexPfaffianInverseWorkspace {
+    if slot.as_ref().is_none_or(|w| w.n() != n) {
+        *slot = Some(pfapack::faer_pfaffian::ComplexPfaffianInverseWorkspace::new(n));
+    }
+    slot.as_mut().unwrap()
+}
+
+// Preserve the C boundary on provider errors: INFO's row, partially published
+// factor storage, and zero-product underflow all
+// depend on the reference factorization. The shared provider reads the skew
+// completion of C’s upper triangle and publishes the requested inverse only on success.
+// Recovery sees the exact original plane, even if its ignored half is inconsistent.
+#[cfg(feature = "faer-pfaffian")]
+fn faer_rebuild_real<const NEGATIVE_INVERSE: bool>(
+    plane: &mut [f64],
+    n: usize,
+    ws: &mut PfaPackWorkspace,
+) -> Option<f64> {
+    // Shared-factor probes gain 1.26/1.48/1.49x at n=128/256/512; n=64 is
+    // only 1.09x on the shared host. Retain the small-matrix reference path.
+    if n < REAL_COLMAT_MIN {
+        return None;
+    }
+    real_provider(&mut ws.faer_real, n)
+        .rebuild_upper::<NEGATIVE_INVERSE>(
+            plane,
+            &mut ws.buf_m_real[..n * n],
+            &mut ws.m_work_real[..n * n],
+            |_| true,
+        )
+        .ok()
+}
+
+#[cfg(feature = "faer-pfaffian")]
+fn faer_rebuild_complex<const NATIVE_STATUS: bool>(
     plane: &mut [Complex64],
     n: usize,
     ws: &mut PfaPackWorkspace,
 ) -> Option<Complex64> {
     // Complex full rebuilds first improve at n=64 in the matched probe.
-    if n < 64 {
+    if n < COMPLEX_COLMAT_MIN {
         return None;
     }
-    if ws.faer_complex.as_ref().is_none_or(|w| w.n() != n) {
-        ws.faer_complex = Some(pfapack::faer_pfaffian::ComplexPfaffianInverseWorkspace::new(n));
-    }
-    let input = &mut ws.buf_m_complex[..n * n];
-    input.copy_from_slice(plane);
-    match ws.faer_complex.as_mut().unwrap().compute(
-        input,
-        plane,
-        pfapack::faer_pfaffian::Triangle::Upper,
-    ) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            plane.copy_from_slice(input);
-            None
-        }
-    }
+    complex_provider(&mut ws.faer_complex, n)
+        .rebuild_upper::<true>(
+            plane,
+            &mut ws.buf_m_complex[..n * n],
+            &mut ws.m_work_complex[..n * n],
+            // Native normal status checks the component sum before publication.
+            |pf| !NATIVE_STATUS || (pf.re + pf.im).is_finite(),
+        )
+        .ok()
 }
 
 fn ensure_workspace_real(ws: &mut PfaPackWorkspace, n_size: usize) {
@@ -1482,7 +1591,7 @@ mod tests {
             }
             let input = real;
             let mut pf = -42.0;
-            let result = invert_real(0, &mut real, 6, &mut pf, &mut ws);
+            let result = invert_real::<false>(0, &mut real, 6, &mut pf, &mut ws);
             let expected = if first == 0.0 {
                 Err(CalcMAllError::ZeroPivot { qp: 0, info: 4 })
             } else if first < 1.0 {
@@ -1523,7 +1632,93 @@ mod tests {
 
     #[cfg(feature = "faer-pfaffian")]
     #[test]
-    fn faer_rebuild_preserves_upper_authority_and_transpose_sign() {
+    fn direct_slater_gather_preserves_upper_pairs_and_c_failure_input() {
+        // An odd pair count with a spin boundary inside a pair. Every
+        // ignored diagonal/lower entry of M disagrees with skew symmetry.
+        let n = 130;
+        let ne = n / 2;
+        let sites: Vec<_> = (0..n).map(|i| ((17 * i) % n) as i64).collect();
+        let site = |i: usize| sites[i] as usize + n * (i / ne);
+        let mut real = SlaterElmFlat::zeros(1, n);
+        let mut complex = SlaterElmFlat::zeros(1, n);
+        let edge = Complex64::new(1., 0.25);
+        for j in 0..n {
+            for i in 0..=j {
+                real.set(0, site(i), site(j), 11.);
+                complex.set(0, site(i), site(j), Complex64::new(11., -3.));
+            }
+            if j % 2 == 1 {
+                real.set(0, site(j), site(j - 1), 1.);
+                complex.set(0, site(j), site(j - 1), edge);
+            }
+        }
+        let mut ws = PfaPackWorkspace::new(n, PfaPackMode::Both);
+        let mut plane = vec![0.; n * n];
+        let mut z = vec![Complex64::ZERO; n * n];
+        let mut pf = 0.;
+        let mut zpf = Complex64::ZERO;
+        calc_m_all_plane_real::<false>(0, &sites, &real, &mut plane, &mut pf, n, ne, &mut ws)
+            .unwrap();
+        calc_m_all_plane_complex::<true, false>(
+            0, &sites, &complex, &mut z, &mut zpf, n, ne, &mut ws,
+        )
+        .unwrap();
+        assert!(ws.faer_real.is_some() && ws.faer_complex.is_some());
+        // 65 independent block products, no cancellation.
+        assert!((pf + 1.).abs() < 1e-13);
+        let expected = (-edge).powu(ne as u32);
+        assert!((zpf - expected).norm() < 1e-13 * expected.norm());
+        for j in (1..n).step_by(2) {
+            assert!((plane[j - 1 + j * n] + 1.).abs() < 1e-13);
+            assert!((z[j - 1 + j * n] * edge + Complex64::ONE).norm() < 1e-13);
+        }
+        // Missing first pivot. C must see the complete assembled M,
+        // including the ignored half, even after a failed colmat call.
+        real.set(0, site(1), site(0), 0.);
+        let result =
+            calc_m_all_plane_real::<false>(0, &sites, &real, &mut plane, &mut pf, n, ne, &mut ws);
+        assert!(matches!(
+            result,
+            Err(CalcMAllError::ZeroPivot { qp: 0, .. })
+        ));
+        for j in 0..n {
+            // DSKR2 clears updated diagonal entries and leaves the strict lower half.
+            for i in j + 1..n {
+                assert_eq!(plane[i + j * n], -11.);
+            }
+        }
+    }
+
+    #[cfg(feature = "faer-pfaffian")]
+    #[test]
+    fn faer_rebuild_leaves_original_for_native_component_sum_failure() {
+        // The 31 real pivots and one complex pivot give (1 + i) * 1.5 * 2^1023.
+        // Both components are finite but their sum overflows.
+        let n = 64;
+        let mut input = vec![Complex64::ZERO; n * n];
+        for j in 0..n {
+            for i in j..n {
+                input[i + j * n] = Complex64::new(11., 2.);
+            }
+            if j % 2 == 1 {
+                input[j - 1 + j * n] = if j == 1 {
+                    Complex64::new(1.5, 1.5)
+                } else {
+                    Complex64::new(2f64.powi(33), 0.)
+                };
+            }
+        }
+        let mut ws = PfaPackWorkspace::new(n, PfaPackMode::Both);
+        let mut plane = input.clone();
+        assert!(faer_rebuild_complex::<true>(&mut plane, n, &mut ws).is_none());
+        assert_eq!(plane, input);
+        let pf = faer_rebuild_complex::<false>(&mut plane, n, &mut ws).unwrap();
+        assert!(pf.is_finite() && (pf.re + pf.im).is_infinite());
+    }
+
+    #[cfg(feature = "faer-pfaffian")]
+    #[test]
+    fn faer_rebuild_preserves_upper_authority_and_sampler_sign() {
         for n in [64, 66, 128, 130] {
             // Upper tridiagonal edges alternate 2,1. Pf=2^(n/2), and
             // (-A^-1)[i,j]=2^(-(j-i+1)/2) for even i < odd j.
@@ -1550,7 +1745,7 @@ mod tests {
             };
             let mut real = input.clone();
             if n >= 128 {
-                let pf = faer_rebuild_real(&mut real, n, &mut ws).unwrap();
+                let pf = faer_rebuild_real::<true>(&mut real, n, &mut ws).unwrap();
                 assert!((pf - expected_pf).abs() <= 1e-13 * expected_pf);
                 for j in 0..n {
                     for i in 0..n {
@@ -1561,7 +1756,7 @@ mod tests {
                     }
                 }
             } else {
-                assert!(faer_rebuild_real(&mut real, n, &mut ws).is_none());
+                assert!(faer_rebuild_real::<true>(&mut real, n, &mut ws).is_none());
                 assert_eq!(real, input, "small reference input must remain untouched");
             }
             let edge = Complex64::new(2.0, 0.5);
@@ -1581,7 +1776,7 @@ mod tests {
                     Complex64::new(x, imaginary)
                 })
                 .collect();
-            let pf = faer_rebuild_complex(&mut complex, n, &mut ws).unwrap();
+            let pf = faer_rebuild_complex::<false>(&mut complex, n, &mut ws).unwrap();
             let expected_complex_pf = edge.powu((n / 2) as u32);
             assert!((pf - expected_complex_pf).norm() <= 1e-13 * expected_complex_pf.norm());
             for j in 0..n {
@@ -1613,7 +1808,7 @@ mod tests {
         }
         let mut plane = input.clone();
         let mut ws = PfaPackWorkspace::new(n, PfaPackMode::Both);
-        let value = faer_rebuild_real(&mut plane, n, &mut ws).unwrap();
+        let value = faer_rebuild_real::<true>(&mut plane, n, &mut ws).unwrap();
         let expected = 2.0f64.powi((n / 2) as i32);
         assert!((value - expected).abs() <= 1e-14 * expected);
         assert!(
@@ -1629,13 +1824,13 @@ mod tests {
             }
         }
         let mut singular = vec![0.0; n * n];
-        assert!(faer_rebuild_real(&mut singular, n, &mut ws).is_none());
+        assert!(faer_rebuild_real::<true>(&mut singular, n, &mut ws).is_none());
         assert!(
             singular.iter().all(|&x| x == 0.0),
             "fallback receives the original input"
         );
         let mut complex: Vec<_> = input.iter().map(|&x| Complex64::new(x, 0.0)).collect();
-        let pf = faer_rebuild_complex(&mut complex, n, &mut ws).unwrap();
+        let pf = faer_rebuild_complex::<false>(&mut complex, n, &mut ws).unwrap();
         assert!((pf - Complex64::new(expected, 0.0)).norm() <= 1e-14 * expected);
         assert!(ws.faer_complex.is_some());
         for (actual, real) in complex.iter().zip(plane) {

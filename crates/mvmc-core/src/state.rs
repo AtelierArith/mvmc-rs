@@ -876,7 +876,7 @@ pub enum PfaPackMode {
 /// Pre-allocated workspace for Pfaffian + inverse (`PfaPackWorkspace`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PfaPackWorkspace {
-    /// Lazy reusable colmat rebuild scratch (the C-order buffers remain references).
+    /// Lazy reusable colmat rebuild scratch.
     #[cfg(feature = "faer-pfaffian")]
     pub(crate) faer_real: Option<pfapack::faer_pfaffian::RealPfaffianInverseWorkspace>,
     /// Lazy reusable complex colmat rebuild scratch.
@@ -886,14 +886,14 @@ pub struct PfaPackWorkspace {
     pub buf_m_real: Vec<f64>,
     /// `n_size - 1`-length tridiagonal scratch (real).
     pub v_t_real: Vec<f64>,
-    /// `n_size`-side square scratch for `utu2inv!` (real).
+    /// `n_size`-side square scratch for `utu2inv!` or the pending colmat inverse (real).
     pub m_work_real: Vec<f64>,
 
     /// `n_size`-side square scratch (complex).
     pub buf_m_complex: Vec<Complex64>,
     /// `n_size - 1`-length tridiagonal scratch (complex).
     pub v_t_complex: Vec<Complex64>,
-    /// `n_size`-side square scratch for `utu2inv!` (complex).
+    /// `n_size`-side square scratch for `utu2inv!` or the pending colmat inverse (complex).
     pub m_work_complex: Vec<Complex64>,
 
     /// 1-based pivot indices shared by the real and complex paths.
