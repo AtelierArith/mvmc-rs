@@ -492,8 +492,12 @@ The [startup check](../../gpu/mvmc-gpu-cuda/src/opt/memory.rs) estimates
 a lower bound before allocating the walker arrays. It includes the common
 Slater table, Pfaffians, delayed updates where allocated, repair history,
 proposal tape, initialization arrays, derivative and energy rows, and
-the direct SR Gram matrix. The check queries CUDA free memory once in
-the active tenferro context. The tenferro 0.13 engine has no public
+the direct SR Gram matrix or SR-CG buffers (#1330). CG includes the active
+indices, solver vectors and status, one residual trace per possible solve
+(two with fallback), and one FP64 entry per stacked sample row. The trace
+length is the iteration limit plus one, even if CG converges early.
+The check queries CUDA free memory once in
+the active tenferro context. The tenferro 0.14 engine has no public
 free-memory query. The driver query queues no work and adds no explicit
 stream wait. Actual allocation still uses tenferro.
 
