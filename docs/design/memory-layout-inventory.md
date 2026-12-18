@@ -64,6 +64,7 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-core/src/tenferro_measurement.rs` | tenferro measurement operands (`[terms, n_qp, n_size]`, `[4, sp_len]`, `[sp_len, n_size, n_size]`, `[b, s] x [s, m, n]`) | column-major |
 | `crates/mvmc-core/src/sr/tenferro.rs`, `sr/cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
 | `crates/mvmc-core/src/lanczos/second.rs` | 4×4 moment and basis transform, 3×3 overlap, Hamiltonian and H² | column-major through accumulation, reduction and LAPACK. The moment writer emits the C header's row order. |
+| `crates/mvmc-core/src/gc/stabilized/refinement.rs` | Exact occupied Slater matrix (#1325) | Column-major `row + n * col` in label order. C 1.5.0 tests both directions for exact skew symmetry before pivoting. Complex rational arithmetic preserves binary64 inputs and cancellations during the acceptance decision. |
 | `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse and small skew matrix | The inverse uses the existing `InvMColMajor` plane. The small matrix writes both triangles in the orientation C passes to `DSKPFA`, with an explicit sign for the authoritative upper triangle. |
 | `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
 | `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |

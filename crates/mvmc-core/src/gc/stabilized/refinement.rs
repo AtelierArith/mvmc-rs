@@ -2,6 +2,7 @@
 //! exact, collect equal real exponents before evaluating, then enclose
 //! exponentials at increasing precision without consuming another draw.
 use super::{counts, Amplitude, Grand, StabilizedHop, C};
+use crate::state::SlaterElmFlat;
 use num_complex::Complex;
 use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -29,29 +30,52 @@ fn check(z: &Z) -> Result<(), String> {
     Ok(())
 }
 
-fn pfaffian(mut a: Vec<Vec<Z>>) -> Result<Z, String> {
-    let n = a.len();
+/// C krylov_refinement.cpp:244–251 gathers S itself in occupied-label
+/// order. Read both directions independently even at a near cancellation.
+fn occupied(slater: &SlaterElmFlat<C>, qp: usize, labels: &[usize]) -> Result<Vec<Z>, String> {
+    let n = labels.len();
+    let mut a = Vec::with_capacity(n * n);
+    for &col in labels {
+        for &row in labels {
+            a.push(exact(slater.get(qp, row, col))?);
+        }
+    }
+    Ok(a)
+}
+
+/// Exact rational pivots preserve cancellations that decide whether the
+/// refinement can certify an acceptance comparison without another draw.
+fn pfaffian(mut a: Vec<Z>, n: usize) -> Result<Z, String> {
+    let at = |row: usize, col: usize| row + n * col;
+    for j in 0..n {
+        if !a[at(j, j)].is_zero() || (j + 1..n).any(|k| !(&a[at(j, k)] + &a[at(k, j)]).is_zero()) {
+            return Err("GC refinement requires an exactly skew-symmetric Slater matrix".into());
+        }
+    }
     let mut pf = Z::one();
     for j in (0..n).step_by(2) {
-        let Some(pivot) = (j + 1..n).find(|&k| !a[j][k].is_zero()) else {
+        let Some(pivot) = (j + 1..n).find(|&k| !a[at(j, k)].is_zero()) else {
             return Ok(Z::zero());
         };
         if pivot != j + 1 {
-            a.swap(j + 1, pivot);
-            for row in &mut a {
-                row.swap(j + 1, pivot);
+            for col in 0..n {
+                a.swap(at(j + 1, col), at(pivot, col));
+            }
+            for row in 0..n {
+                a.swap(at(row, j + 1), at(row, pivot));
             }
             pf = -pf;
         }
-        let d = a[j][j + 1].clone();
+        let d = a[at(j, j + 1)].clone();
         pf *= &d;
         check(&pf)?;
         for k in j + 2..n {
             for l in k + 1..n {
-                let delta = (&a[j][k] * &a[j + 1][l] - &a[j][l] * &a[j + 1][k]) / &d;
-                a[k][l] -= delta;
-                check(&a[k][l])?;
-                a[l][k] = -&a[k][l];
+                let delta =
+                    (&a[at(j, k)] * &a[at(j + 1, l)] - &a[at(j, l)] * &a[at(j + 1, k)]) / &d;
+                a[at(k, l)] -= delta;
+                check(&a[at(k, l)])?;
+                a[at(l, k)] = -&a[at(k, l)];
             }
         }
     }
@@ -106,15 +130,8 @@ impl Engine<'_> {
             .iter()
             .enumerate()
         {
-            let mut a = vec![vec![Z::zero(); x.len()]; x.len()];
-            // Column-major -Slater, transposed, equals Slater.
-            let flat = self.model.wave.occupied(qp, x);
-            for (i, row) in a.iter_mut().enumerate() {
-                for (j, item) in row.iter_mut().enumerate() {
-                    *item = exact(flat[i * x.len() + j])?;
-                }
-            }
-            sum += exact(w)? * pfaffian(a)?;
+            let a = occupied(self.model.wave.slater(), qp, x)?;
+            sum += exact(w)? * pfaffian(a, x.len())?;
             check(&sum)?;
         }
         if !sum.is_zero() {
@@ -356,11 +373,38 @@ mod tests {
 
     #[test]
     fn exact_nonadjacent_pivot_preserves_pfaffian_sign() {
-        let mut a = vec![vec![Z::zero(); 4]; 4];
+        let mut a = vec![Z::zero(); 16];
         for (i, j, v) in [(0, 2, 2.), (1, 3, 3.)] {
-            a[i][j] = exact(C::from(v)).unwrap();
-            a[j][i] = -&a[i][j];
+            a[i + 4 * j] = exact(C::from(v)).unwrap();
+            a[j + 4 * i] = -&a[i + 4 * j];
         }
-        assert_eq!(pfaffian(a).unwrap(), exact(C::from(-6.)).unwrap());
+        assert_eq!(pfaffian(a, 4).unwrap(), exact(C::from(-6.)).unwrap());
+    }
+
+    #[test]
+    fn exact_gather_preserves_both_directions_before_testing_skew() {
+        let mut table = SlaterElmFlat::zeros(2, 2);
+        let z = C::new(1., 2.);
+        let reverse = C::new(-1. - f64::EPSILON, -2.);
+        table.set(1, 3, 0, z);
+        table.set(1, 0, 3, reverse);
+        let a = occupied(&table, 1, &[3, 0]).unwrap();
+        assert_eq!(
+            a,
+            [
+                Z::zero(),
+                exact(reverse).unwrap(),
+                exact(z).unwrap(),
+                Z::zero()
+            ]
+        );
+        assert!(pfaffian(a, 2).is_err());
+        table.set(1, 0, 3, -z);
+        assert_eq!(
+            pfaffian(occupied(&table, 1, &[3, 0]).unwrap(), 2).unwrap(),
+            exact(z).unwrap()
+        );
+        table.set(1, 3, 3, C::from(f64::MIN_POSITIVE));
+        assert!(pfaffian(occupied(&table, 1, &[3, 0]).unwrap(), 2).is_err());
     }
 }
