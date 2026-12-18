@@ -566,10 +566,12 @@ fn run_cli_status() -> i32 {
     // MultiDef mode (vmcmain.c:193-198): split the world, enter this group's directory.
     // The group communicator then plays the role of MPI_COMM_WORLD for the whole run.
     #[cfg(feature = "mpi")]
-    let mpi_group = match (multi_def, &dir_list) {
+    let (mpi_group, drift_dir) = match (multi_def, &dir_list) {
         (Some(n), Some(list)) => init_multi_def(n, list, mpi_world.as_ref()),
-        _ => None,
+        _ => (None, None),
     };
+    #[cfg(not(feature = "mpi"))]
+    let drift_dir = None;
     #[cfg(feature = "mpi")]
     let mpi_context: Option<&mvmc_core::mpi::MpiContext> =
         mpi_group.as_ref().or(mpi_world.as_ref());
@@ -914,7 +916,7 @@ fn run_cli_status() -> i32 {
                 input,
                 parameter_file.as_deref(),
                 seed_arg,
-                &out_dir,
+                (&out_dir, drift_dir),
                 binary_arg,
                 (reducer, job),
                 flags,
@@ -924,7 +926,7 @@ fn run_cli_status() -> i32 {
                 input,
                 parameter_file.as_deref(),
                 seed_arg,
-                &out_dir,
+                (&out_dir, drift_dir),
                 binary_arg,
                 (reducer, job),
                 flags,
@@ -1078,14 +1080,15 @@ fn init_multi_def(n: i64, dir_list: &Path) {
 /// C `initMultiDefMode` (`vmcmain.c:737-810`): split the world into `n` groups, read the
 /// directory list on rank 0, give group `g` the `g`-th name and change into it. Returns
 /// the group communicator (`comm0`), or `None` for a serial launch (a one-rank world,
-/// where only `-m 1` is valid). Failures exit with status 1 on every rank, as C's
+/// where only `-m 1` is valid), plus the launch directory for non-leader drift logs.
+/// Failures exit with status 1 on every rank, as C's
 /// `exit(EXIT_FAILURE)` / `MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE)`.
 #[cfg(feature = "mpi")]
 fn init_multi_def(
     n: i64,
     dir_list: &Path,
     world: Option<&mvmc_core::mpi::MpiContext>,
-) -> Option<mvmc_core::mpi::MpiContext> {
+) -> (Option<mvmc_core::mpi::MpiContext>, Option<PathBuf>) {
     use mvmc_core::multidef;
     let (rank, size) = world.map_or((0, 1), |context| (context.rank(), context.world_size()));
     match multidef::check_world(size, n) {
@@ -1156,9 +1159,21 @@ fn init_multi_def(
     }
 
     let group_index = multidef::group_of_rank(rank, size, n);
-    let changed = multidef::change_directory(&names[group_index]);
+    // C 1.5.0 vmcmain.c:1929-1944 changes directory only on group leaders.
+    // Every Rust rank reads group inputs, so preserve the launch directory
+    // for the other ranks' sampler logs before entering the group directory.
+    let mut drift_dir = None;
+    let changed = (|| {
+        if group.as_ref().is_some_and(|context| context.rank() != 0) {
+            drift_dir =
+                Some(std::env::current_dir().map_err(|error| {
+                    format!("cannot determine MultiDef launch directory: {error}")
+                })?);
+        }
+        multidef::change_directory(&names[group_index])
+    })();
     if let Err(message) = &changed {
-        if group.as_ref().is_none_or(|context| context.rank() == 0) {
+        if drift_dir.is_none() {
             eprintln!("{message}");
         }
     }
@@ -1169,7 +1184,7 @@ fn init_multi_def(
     if any_failed {
         process::exit(1);
     }
-    group
+    (group, drift_dir)
 }
 
 /// Validate the NVMCCalMode dispatch (`vmcmain.c:306-321`). The positional `initpara` is
@@ -1193,7 +1208,7 @@ fn run_physcal<const TIMED: bool>(
     input: mvmc_core::ExpertInput,
     fixed_params: Option<&Path>,
     seed: Option<i64>,
-    output_dir: &Path,
+    (output_dir, drift_dir): (&Path, Option<PathBuf>),
     binary_output: bool,
     reducers: (&dyn mvmc_core::Reducer, Option<&dyn mvmc_core::Reducer>),
     flags: mvmc_core::c_timer::TimerEnv,
@@ -1215,6 +1230,7 @@ fn run_physcal<const TIMED: bool>(
         println!("  remark: Seed = {}", preparation.data.modpara.rnd_seed);
     }
     preparation.binary_output = binary_output;
+    preparation.drift_dir = drift_dir;
     timer.stop(13);
     timer.stop(1);
     timer.start(2);

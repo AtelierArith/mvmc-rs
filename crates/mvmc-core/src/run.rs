@@ -369,6 +369,8 @@ pub struct PhysCalPreparation {
     pub rng: Sfmt19937Rng,
     /// Number of fixed parameter slots consumed by the record.
     pub n_para_consumed: usize,
+    /// Optional per-rank directory for sampler logs in MultiDef runs.
+    pub drift_dir: Option<std::path::PathBuf>,
     /// C `-b` (`FlagBinary`): write `_varbin_` files instead of `_var_` text files.
     pub binary_output: bool,
     /// True when the C `InitParameter` draw block was already consumed by
@@ -666,6 +668,7 @@ fn prepare_phys_cal_input<R: Reducer + ?Sized>(
             data,
             rng,
             n_para_consumed: 0,
+            drift_dir: None,
             binary_output: false,
             initialization_consumed: true,
         });
@@ -683,6 +686,7 @@ fn prepare_phys_cal_input<R: Reducer + ?Sized>(
         data,
         rng,
         n_para_consumed,
+        drift_dir: None,
         binary_output: false,
         initialization_consumed: false,
     })
@@ -768,6 +772,7 @@ pub fn vmc_phys_cal_with_reducer_and_callback_timed<
         callback,
         timer,
         PhysCalRunOptions {
+            drift_dir: preparation.drift_dir.as_deref(),
             binary_output: preparation.binary_output,
             initialization_consumed: preparation.initialization_consumed,
         },
@@ -822,7 +827,9 @@ pub fn vmc_phys_cal_in_place<R: Reducer + ReducerAsDyn + ?Sized>(
 
 /// Output and initialization controls for the PhysCal driver.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PhysCalRunOptions {
+pub struct PhysCalRunOptions<'a> {
+    /// Override the default log location beside the output directory.
+    pub drift_dir: Option<&'a Path>,
     /// C `-b`: write `_varbin_` files instead of `_var_` text files.
     pub binary_output: bool,
     /// The C `InitParameter` draw block was already consumed by the caller.
@@ -839,7 +846,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     reducer: &R,
     mut callback: Option<&mut PhysCalCallback<'_>>,
     timer: &mut CTimer<TIMED>,
-    options: PhysCalRunOptions,
+    options: PhysCalRunOptions<'_>,
 ) -> Result<usize, String> {
     // Pin BLAS to one thread for the deterministic serial policy, as `vmc_para_opt_timed` does
     // (#524). Without this the host measurement would run with whatever OpenBLAS threading
@@ -912,7 +919,12 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     let mut drift = if logging {
         collective_result(
             output_dir
-                .map(|dir| SamplerDrift::open(dir, reducer.world_rank(), data.backflow.is_some()))
+                .map(|dir| {
+                    let logs = options
+                        .drift_dir
+                        .unwrap_or_else(|| dir.parent().unwrap_or(dir));
+                    SamplerDrift::open(logs, reducer.world_rank(), data.backflow.is_some())
+                })
                 .transpose(),
             reducer,
             "open sampler drift summary",
@@ -1152,17 +1164,15 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     Ok(iterations)
 }
 
-/// Each rank writes beside its group's output directory. MultiDef keeps
-/// world-rank names even on non-leaders (see crate::multidef::change_directory).
+/// MultiDef keeps world-rank names even on non-leaders.
 struct SamplerDrift {
     path: std::path::PathBuf,
     writer: std::io::BufWriter<std::fs::File>,
 }
 
 impl SamplerDrift {
-    fn open(output_dir: &Path, world_rank: usize, backflow: bool) -> Result<Self, String> {
+    fn open(dir: &Path, world_rank: usize, backflow: bool) -> Result<Self, String> {
         use std::io::Write;
-        let dir = output_dir.parent().unwrap_or(output_dir);
         let path = dir.join(crate::sampling::repair::drift_file_name(world_rank));
         let file = std::fs::File::create(&path).map_err(|error| {
             format!(

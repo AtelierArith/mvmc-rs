@@ -257,15 +257,14 @@ fn drift_failure_on_nonroot_stops_the_group_before_output() {
     }
 }
 
-/// MultiDef (`-m 2`) at 3 and 4 ranks: the drift files carry the `MPI_COMM_WORLD` rank, as
-/// native C develop `98478590` does for the same inputs (ranks 0, 2 lead the groups at both
-/// world sizes; it was run by hand, Linux aarch64, Open MPI 4.1.4). C leaves the files of
-/// the other ranks in the launch directory, Rust writes them in the group's directory.
+/// C 1.5.0 fbe4d1da, Linux x86_64 MPICH, OMP_NUM_THREADS=OPENBLAS_NUM_THREADS=1.
+/// Run `mpiexec -n 3 vmc.out -m 2 dirs.txt namelist.def zqp_opt.dat` and repeat
+/// with four ranks in a fresh directory. Only group leaders change directory.
 #[cfg(feature = "mpi")]
 #[test]
 #[ignore = "requires a live MPI launcher; run explicitly in the MPI verification environment"]
 fn multidef_drift_files_are_named_after_the_world_rank() {
-    for (world, a_ranks) in [(3_usize, 2_usize), (4, 2)] {
+    for world in [3_usize, 4] {
         let work = work_dir(&format!("multidef-{world}"));
         for dir in ["a", "b"] {
             prepare(&work.join(dir));
@@ -293,7 +292,8 @@ fn multidef_drift_files_are_named_after_the_world_rank() {
             "{world} ranks: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        for (dir, ranks) in [("a", 0..a_ranks), ("b", a_ranks..world)] {
+        let followers = if world == 3 { vec![1] } else { vec![1, 3] };
+        for (dir, ranks) in [("a", vec![0]), ("b", vec![2]), (".", followers)] {
             let mut names: Vec<String> = fs::read_dir(work.join(dir))
                 .unwrap()
                 .flatten()
@@ -301,7 +301,7 @@ fn multidef_drift_files_are_named_after_the_world_rank() {
                 .filter(|name| name.starts_with("sampler_drift_"))
                 .collect();
             names.sort();
-            let expected: Vec<String> = ranks.map(drift_file_name).collect();
+            let expected: Vec<String> = ranks.into_iter().map(drift_file_name).collect();
             assert_eq!(names, expected, "{world} ranks, group {dir}");
         }
         let _ = fs::remove_dir_all(work);
