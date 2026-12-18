@@ -51,6 +51,35 @@ reset the plane before each call, and timed the old input backup plus
 to 1.020 at the production sizes above. The largest difference was real
 order 128. This probe excludes FSZ assembly and real measurement batching.
 
+## GC component cofactor timing (#1324)
+
+An isolated `Wave::cofactors` probe ran on a shared Linux x86_64 Xeon
+E5-2699 v3 with rustc 1.99.1, `test-fast`, OpenBLAS 0.3.26, one thread
+and CPU 11. It used one QP, labels `0..n`, and independent skew pairs
+with upper entries `1 + i·j/n` for odd zero-based column `j`. Removing
+the first pair gave rank `n-2`. Each process reused a serial tenferro
+engine, warmed once, then timed at least 250 ms per case. Entries are
+median microseconds per call over eight processes per revision in ABBA
+order repeated four times. The measurement includes occupied matrix
+assembly and excludes orbital accumulation and the SR solve.
+
+| n | Rank | 13f1062f (µs) | #1324 (µs) |
+|---:|---:|---:|---:|
+| 4 | n | 34.1 | 40.4 |
+| 8 | n | 47.2 | 52.1 |
+| 32 | n | 262.0 | 260.6 |
+| 64 | n | 1000.4 | 979.7 |
+| 128 | n | 5096.6 | 5117.6 |
+| 8 | n−2 | 29.2 | 23.4 |
+| 16 | n−2 | 544.3 | 413.4 |
+
+On this host, dispatching tenferro scaling cost about 5–6 µs on the
+small regular cases. The larger regular cases were within 2.1% of the
+baseline. Signed minors repeatedly gather occupied matrices and benefited
+from borrowing one Slater plane per gather. Concurrent builds made the
+first timing series noisy, so the table uses a fresh series after the
+workspace tests. The figures describe this probe only.
+
 ## Published colmat 0.36.0 CPU rebuilds (#1048, 2026-12-15)
 
 The CPU adapter now uses colmat's shared-factor `pfaffian_inverse`. The real
