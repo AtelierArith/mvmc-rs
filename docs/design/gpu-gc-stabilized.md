@@ -456,3 +456,49 @@ trace downloads. Each made two uploads (9,208 and 1,552 bytes respectively),
 39 downloads totaling 5,728 bytes and 41 synchronizations. The refined
 log magnitude and local energy return as kernel arguments. The tenferro
 fit stays fixed throughout the final chain.
+
+## Two-device stabilized GC (#1312)
+
+Use `resident-physcal NAMELIST PARAMS OUT --two-gpu --mpi-ranks 5`
+with `NSplitSize 2` and two matching visible devices. The example uses
+three chains, including the partial last group. Without `--two-gpu`
+the grouped replay stays on one device. This applies to compact and
+streamed inputs with the same optional `gc-refinement` feature.
+
+Each GPU owns a contiguous range of global chain IDs. The two pilot
+ranges are exchanged before the ordered log-scale reduction. The root
+gathers the unnormalized moment matrices and performs one tenferro fit.
+The peer receives those coefficients for the final stage. Upon completion
+or suspension the root gathers the final rows, which include the energy
+blocks, particle histograms, number moments, effective sample counts and
+checkpoints. If exact refinement is required, the peer also transfers
+its energy history workspace once. The root can then resume any suspended
+chain in C order. There is no device exchange per proposal. Diagnostic
+tests separately transfer trace words. Both GPUs keep full workspace
+capacity. With just one chain both GPUs reproduce the pilot and coefficient
+trajectory and divide the moment matrices by jackknife block. The root
+runs the final chain.
+
+Enable `MVMC_GPU_SPLIT_METRICS=1` and run in `gpu/mvmc-gpu-cuda` with
+and without `,gc-refinement` in the feature list.
+
+```sh
+cargo nextest run --locked --features two-gpu-tests,gc-refinement --lib \
+  --run-ignored all --success-output immediate --test-threads 1 \
+  -E 'test(two_gpu_stabilized_gc)'
+```
+
+Two RTX 3060 cards ran the four-site AP case with 256 samples per chain,
+eight warmup sweeps and two indexed bins. Raw counters per bin without
+diagnostic traces or refinement include model uploads and fit transfers.
+
+| Chains | Path | GPU | Uploads (bytes) | Downloads (bytes) | Synchronizations |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1 | Compact | Root | 3 (18,160) | 3 (3,832) | 5 |
+| 1 | Compact | Peer | 2 (16,600) | 1 (1,536) | 2 |
+| 2 | Compact | Root | 5 (21,376) | 5 (4,680) | 7 |
+| 2 | Compact | Peer | 5 (17,480) | 3 (4,752) | 5 |
+| 2 | Streamed | Root | 5 (7,376) | 5 (4,680) | 7 |
+| 2 | Streamed | Peer | 5 (3,480) | 3 (4,752) | 5 |
+| 3 | Streamed | Root | 5 (12,128) | 5 (4,680) | 7 |
+| 3 | Streamed | Peer | 5 (3,480) | 3 (9,504) | 5 |
