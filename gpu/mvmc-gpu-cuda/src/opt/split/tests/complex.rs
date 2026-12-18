@@ -87,9 +87,9 @@ fn two_gpu_complex_opt_inputs() {
 }
 
 // Use the same detached observation schedule as split Opt but no transfers
-// or partitioning. Independently assemble complex C restart records on CPU
+// or partitioning. Independently assemble C restart records on CPU
 // from the raw (unscaled) conjugated energies and post-gauge parameters.
-fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [f64; 2]) {
+pub(super) fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [f64; 2]) {
     let model = Model::prepare(path, cfg).unwrap();
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut state = State::prepare(&mut engine, model, cfg).unwrap();
@@ -97,7 +97,17 @@ fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [f64; 2]) {
     state.initialize(&mut engine).unwrap();
     let scratch = detached(&mut engine, &state);
     let samples = state.samples;
-    let mut output = mvmc_core::VmcOptimizationState::zeros(0, 0, 0, 0, 0, 0, true, false);
+    let lanes = state.model.lanes();
+    let mut output = mvmc_core::VmcOptimizationState::zeros(
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        state.model.complex,
+        state.model.fsz,
+    );
     for step in 0..STEPS {
         let (energy, weights) = with_raw_exec(&mut engine, "split.complex.reference", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
@@ -108,7 +118,7 @@ fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [f64; 2]) {
                 state.resident.enqueue_random(exec, state.interval)?;
                 observe_window(exec, &mut state, &scratch, start)?;
             }
-            let energy = download::<f64>(exec, &state.buffers.local_energy, 2 * samples)?;
+            let energy = download::<f64>(exec, &state.buffers.local_energy, lanes * samples)?;
             let weights = match &state.buffers.reweight {
                 Some(r) => download::<f64>(exec, &r.weights, samples)?,
                 None => vec![1.; samples],
@@ -121,7 +131,7 @@ fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [f64; 2]) {
         let params = with_raw_exec(&mut engine, "split.complex.post_gauge", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
             state.finish_direct(exec, &module, step)?;
-            download::<f64>(exec, &state.buffers.parameters, 2 * state.model.np)
+            download::<f64>(exec, &state.buffers.parameters, lanes * state.model.np)
         })
         .unwrap();
         if step >= STEPS - WINDOW {
@@ -132,14 +142,23 @@ fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [f64; 2]) {
                 if weight == 0. {
                     continue;
                 }
-                let e = Complex64::new(energy[w], -energy[w + samples]);
+                let im = if state.model.complex {
+                    -energy[w + samples]
+                } else {
+                    0.
+                };
+                let e = Complex64::new(energy[w], im);
                 mean += weight * e;
                 second += weight * e.norm_sqr();
             }
             output.opt_data.push(OptDataPoint {
                 energy: mean / total,
                 energy_squared: Complex64::new(second / total, 0.),
-                parameters: crate::opt::complex_tests::complex(&params),
+                parameters: if state.model.complex {
+                    crate::opt::complex_tests::complex(&params)
+                } else {
+                    params.into_iter().map(Complex64::from).collect()
+                },
             });
         }
     }

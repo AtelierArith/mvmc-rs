@@ -11,10 +11,11 @@ const HELP: &str = "usage: mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITP
 Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
 Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
-NSplitSize=2 uses --device and the next visible device for real or complex normal direct Opt
-with paths 0-2 or 4-6, at least two walkers and two planes. Each interval adds one
+NSplitSize=2 uses --device and the next visible device for real or complex direct Opt
+without BackFlow. Normal orbitals allow paths 0-2 and 4-6, general orbitals 0-5.
+At least two walkers and two planes are required. Each interval adds one
 sample per walker to the shared SR step.
-Local spins require path 1 or 2, pure spins require 2 (exchange only).
+Mixed local spins allow paths 1 and 2, plus 3 for KondoGC. Pure spins require 2.
 Real RBM requires path 0 or 1. DH2 and DH4 are supported.
 Twist operators are measured in PhysCal only.
 With reweight=1, all windows share one total weight across both devices.

@@ -9,6 +9,7 @@ use crate::opt::{
 };
 
 mod complex;
+mod fsz;
 
 struct Products {
     weights: Vec<f64>,
@@ -143,7 +144,8 @@ fn replay(
         tests::assert_projected(&worker.live.model, &initial);
         projected_packets(projected, &initial, &mut words)
     });
-    let local = worker.live.model.localspins.contains(&1);
+    let general = worker.live.model.fsz;
+    let local = !general && worker.live.model.localspins.contains(&1);
     let initial = ((local || worker.live.model.nrbm > 0) && (supplied || windows == 1))
         .then(|| worker.live.resident.snapshot(&mut engine).unwrap().ele);
     if let Some(before) = initial.as_deref().filter(|_| local) {
@@ -152,7 +154,9 @@ fn replay(
             local_packets(&worker.live.model, before, &mut words);
         }
     }
-    let mut cpu = (worker.live.model.complex && links.is_none())
+    let mut general_cpu =
+        (general && links.is_none()).then(|| fsz::Reference::new(&mut engine, &mut worker.live));
+    let mut cpu = (!general && worker.live.model.complex && links.is_none())
         .then(|| complex::Reference::new(&mut engine, &mut worker.live));
     let parameters = if let Some(links) = links {
         let (sampling, gather) = worker
@@ -179,6 +183,9 @@ fn replay(
             if let Some(cpu) = &mut cpu {
                 cpu.window(&mut engine, live);
             }
+            if let Some(cpu) = &mut general_cpu {
+                cpu.window(&mut engine, live);
+            }
             with_raw_exec(&mut engine, "split.baseline.window", |exec| {
                 tests::observe_window(exec, live, &detached, window * walkers)
             })
@@ -194,7 +201,7 @@ fn replay(
     let live = &mut worker.live;
     let labels = live.resident.snapshot(&mut engine).unwrap().ele;
     let accepted = live.resident.accepted(&mut engine).unwrap();
-    let packets = if projected != 0 || live.model.complex {
+    let packets = if projected != 0 || live.model.complex || general {
         if projected != 0 {
             tests::assert_projected(&live.model, &labels);
         }
@@ -345,6 +352,9 @@ fn replay(
             if let Some(cpu) = &cpu {
                 cpu.check(&live.model, p, &x);
             }
+            if let Some(cpu) = &general_cpu {
+                cpu.check(&live.model, p, &x);
+            }
             let variance = download::<f64>(exec, &b.variance, np)?;
             let cutoff = download::<f64>(exec, &b.cutoff, 1)?[0];
             let mp = &live.model.data.modpara;
@@ -441,7 +451,9 @@ fn replay(
             );
         }
     }
-    if live.model.nopt > 0 {
+    if general && live.model.nopt > 0 {
+        fsz::check_weights(&mut engine, live, &parameters);
+    } else if live.model.nopt > 0 {
         let cpu = crate::opt::dh_tests::Cpu::new(&live.model, &parameters);
         let expected: Vec<_> = cpu
             .data
