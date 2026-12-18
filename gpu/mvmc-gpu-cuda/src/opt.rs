@@ -270,7 +270,7 @@ pub struct OptResult {
 /// Complex normal-orbital inputs (Gutzwiller/Jastrow, complex QP weights and
 /// coefficients, exchanges and projected paths 4–6) use C's complex path with direct SR or SR-CG (#678, #1109).
 /// With two devices, direct SR also supports real and complex general
-/// orbitals, including KondoGC spin flips. BackFlow requires one device.
+/// orbitals, including KondoGC spin flips. Both orbital families support BackFlow.
 /// Unsupported modes fail before allocating CUDA state.
 pub fn run_gpu_para_opt_from_namelist(
     path: impl AsRef<Path>,

@@ -48,7 +48,7 @@ impl Reference {
     }
 
     pub(super) fn check(&self, m: &Model, p: &Products, update: &[f64]) {
-        let (o, e) = columns(&self.values);
+        let (o, e) = columns(m, &self.values);
         // Unit effective weights follow from the fresh two-electron factors.
         // Keep the two real stacks separate, including the sign of Im E.
         if !p.weights.is_empty() {
@@ -66,7 +66,7 @@ impl Reference {
     }
 }
 
-pub(super) fn columns(rows: &[cx::Evaluation]) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn columns(m: &Model, rows: &[cx::Evaluation]) -> (Vec<f64>, Vec<f64>) {
     let mut o = Vec::new();
     let mut e = Vec::new();
     for row in rows {
@@ -77,7 +77,13 @@ pub(super) fn columns(rows: &[cx::Evaluation]) -> (Vec<f64>, Vec<f64>) {
         o.extend(row.derivatives.iter().map(|z| z.im));
         e.push(-row.energy.im);
     }
-    assert!(e[rows.len()..].iter().any(|x| x.abs() > 1e-6));
+    // The CPU builds the complete holomorphic derivative pair even for
+    // real BackFlow. Only Re O for the real slots enters the real solve.
+    if m.real_backflow() {
+        let (re, im) = o.split_at_mut(rows.len() * m.sr_dimension());
+        re.iter_mut().skip(1).step_by(2).for_each(|x| *x = 0.);
+        im.fill(0.);
+    }
     (o, e)
 }
 
@@ -91,7 +97,19 @@ pub(super) fn check_solve(
     // Same normalized residual as the single-device complex direct solve.
     let residual = weighted_complex_sr_backward_error(m, o, e, update, weights);
     assert!(residual < 1e-11, "complex SR residual {residual:e}");
-    assert!(update.iter().skip(1).step_by(2).any(|x| x.abs() > 1e-8));
+    // Real BackFlow still uses the complex device layout, with all imaginary
+    // parameter directions disabled by the input flags.
+    if !m.real_backflow() {
+        assert!(e[e.len() / 2..].iter().any(|x| x.abs() > 1e-6));
+        assert!(update.iter().skip(1).step_by(2).any(|x| x.abs() > 1e-8));
+    } else {
+        assert!(e[e.len() / 2..].iter().all(|x| x.abs() <= 1e-12));
+        assert!(update
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .all(|x| x.abs() <= f64::EPSILON));
+    }
 }
 
 #[test]
@@ -132,7 +150,7 @@ fn two_gpu_complex_global_weights() {
         .iter()
         .map(|r| cpu.evaluate(r))
         .collect();
-    let (o, e) = columns(&rows);
+    let (o, e) = columns(&model, &rows);
     for empty in [false, true] {
         // Only the peer contributes at first, then neither, then only the root.
         let (weights, logs): (Vec<_>, Vec<_>) = rows

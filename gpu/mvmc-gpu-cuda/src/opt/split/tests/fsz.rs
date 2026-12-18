@@ -59,36 +59,7 @@ fn two_gpu_fsz_opt_and_restart_repeat_twenty_steps() {
                         .step_by(model.lanes())
                 )
                 .any(|(a, b)| (a - b).abs() > 1e-8));
-            let file = path.with_file_name("modpara.def");
-            let raw = fs::read_to_string(&file).unwrap();
-            assert!(raw.contains("NSplitSize 1"));
-            fs::write(file, raw.replace("NSplitSize 1", "NSplitSize 2")).unwrap();
-            let mut previous: Option<Vec<f64>> = None;
-            for _ in 0..2 {
-                let actual = run_gpu_para_opt_with_restart(
-                    ExpertInput::parse_namelist(&path).unwrap(),
-                    cfg.clone(),
-                )
-                .unwrap();
-                same(&actual, &expected);
-                let r = actual.restart.unwrap();
-                assert_eq!(r.steps, WINDOW);
-                // Same 99-sample reduction and three-step CPU record comparison
-                // as the complex normal-orbital restart test.
-                close(
-                    "FSZ energy moments",
-                    &[r.final_energy_imag, r.final_energy_squared],
-                    &diagnostics,
-                    1e-12,
-                    1e-12,
-                );
-                let record = r.triples.into_flattened();
-                close("FSZ CPU restart", &record, &triples, 1e-12, 1e-12);
-                if let Some(ref first) = previous {
-                    close("FSZ repeat restart", &record, first, 1e-12, 1e-12);
-                }
-                previous = Some(record);
-            }
+            check_restart(&path, &cfg, &expected, &triples, &diagnostics);
             fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
     }
