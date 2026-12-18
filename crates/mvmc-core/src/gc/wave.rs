@@ -126,12 +126,16 @@ impl<'a> Wave<'a> {
         false
     }
 
+    pub(super) fn slater(&self) -> &crate::state::SlaterElmFlat<C> {
+        &self.matrix.slater_elm
+    }
+
     /// Column-major X = -SlaterElm[labels, labels]. C converts Pf(X)
     /// back to Pf(SlaterElm) by (-1)^(N/2). Label order stays unchanged.
     pub(super) fn occupied(&self, qp: usize, labels: &[usize]) -> Vec<C> {
         let mut x = Vec::with_capacity(labels.len() * labels.len());
-        let slater = self.matrix.slater_elm.qp_slice(qp);
-        let stride = self.matrix.slater_elm.n_site2();
+        let slater = self.slater().qp_slice(qp);
+        let stride = self.slater().n_site2();
         for &j in labels {
             let column = &slater[j * stride..(j + 1) * stride];
             for &i in labels {
