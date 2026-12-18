@@ -5,7 +5,7 @@ pub(super) mod complex_dh;
 pub(super) mod corrected;
 mod fsz;
 mod fsz_reject;
-mod fsz_singular;
+pub(super) mod fsz_singular;
 mod fsz_tape;
 mod guide;
 mod local;

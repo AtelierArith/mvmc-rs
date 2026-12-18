@@ -12,8 +12,8 @@ use crate::opt::{
 use mvmc_core::observables::calculate_sz;
 use num_complex::Complex64;
 
-const WALKERS: usize = 9;
-const INTERVAL: usize = 13;
+pub(super) const WALKERS: usize = 9;
+pub(super) const INTERVAL: usize = 13;
 const WINDOWS: usize = 3;
 
 fn single<C: FszOverlap>(
@@ -131,13 +131,19 @@ pub(super) fn compare_input(path: &Path, initial: Option<&Path>, supplied: bool)
     } else {
         assert!(model.fsz);
     }
+    compare_model(model, config, supplied);
+}
+
+pub(super) fn compare_model(model: Model, config: OptConfig, supplied: bool) {
     assert_eq!(validate(&model, &config).unwrap(), WALKERS);
-    let words = tape(WALKERS, 2 * WINDOWS * INTERVAL);
+    let words = tape(WALKERS, 2 * config.nsteps * INTERVAL);
     let (first, second) = words.split_at(words.len() / 2);
     let tapes = [supplied.then_some(first), supplied.then_some(second)];
     let [root, peer] = partition::devices(&config).unwrap();
     let mut engine = CudaEngine::open(root).unwrap();
-    let (reference, rng) = if !model.fsz {
+    let (reference, rng) = if model.data.modpara.lanczos_mode == 1 {
+        super::fsz_pl_tape::single(&mut engine, model.clone(), &config, tapes)
+    } else if !model.fsz {
         super::backflow::single(&mut engine, model.clone(), &config, tapes)
     } else if model.complex {
         single(

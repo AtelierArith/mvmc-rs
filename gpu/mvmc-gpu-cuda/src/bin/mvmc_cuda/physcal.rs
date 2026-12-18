@@ -16,6 +16,8 @@ NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins.
 Classical NLanczosMode=1 or 2 on two GPUs supports the first step for real or complex normal
 orbitals without BackFlow or sampler repair. Reweighting is supported.
 Positive DLanczosGuideEps requires real mode 1 without RBM or reweighting.
+General orbitals support classical first-step mode 1 on path 0 with diagonal and
+Transfer terms, without BackFlow, Twist, OptTrans, RBM, reweighting or guide weights.
 BackFlow uses one spin-quadrature point and excludes RBM, projected moves and FSZ reweighting.
 Normal orbitals support paths 0-2 and 4-6. General orbitals support paths 0-5.
 Both require at least two projection planes and at least two walkers dividing NVMCSample.

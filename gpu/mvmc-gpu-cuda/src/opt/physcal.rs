@@ -886,10 +886,11 @@ impl Measurement {
     }
 
     fn validate_means(&self, state: &State, output: &[f64]) -> tenferro_tensor::Result<()> {
-        let guided = state.resident.guide_scale > 0.;
-        let checked_rows =
-            (state.model.fsz || state.resident.backflow.is_some()) && self.lanczos.is_some();
-        if checked_rows {
+        if let Some(ls) = self
+            .lanczos
+            .as_ref()
+            .filter(|_| state.model.fsz || state.resident.backflow.is_some())
+        {
             let family = if state.model.fsz { "FSZ" } else { "BackFlow" };
             let stats = &output[self.lanczos_offset + lanczos::OUTPUT..];
             let (checked, rejected) = (stats[0] as i64, stats[1] as i64);
@@ -905,7 +906,11 @@ impl Measurement {
                 } else {
                     "non-finite local vector"
                 };
-                eprintln!("warning: {family} Lanczos rejected {cause} rank:0 sample:{sample}.");
+                let rank =
+                    usize::from(sample % ls.window_walkers >= state.resident.sampler.geom.walkers);
+                eprintln!(
+                    "warning: {family} Lanczos rejected {cause} rank:{rank} sample:{sample}."
+                );
             }
             mvmc_core::lanczos::validate_lanczos_counts(checked, rejected, !state.model.fsz)
                 .map_err(gpu_error)?;
@@ -913,6 +918,11 @@ impl Measurement {
                 eprintln!("warning: {family} Lanczos rejected {rejected}/{checked} samples due to non-finite local vectors or numerical candidate rebuild failures.");
             }
         }
+        self.validate_finite(state, output)
+    }
+
+    fn validate_finite(&self, state: &State, output: &[f64]) -> tenferro_tensor::Result<()> {
+        let guided = state.resident.guide_scale > 0.;
         // The minimum diagnostic weight remains +inf if no weight could
         // be measured. Leave that field for the C diagnostic formatter.
         if output.iter().enumerate().any(|(j, x)| {

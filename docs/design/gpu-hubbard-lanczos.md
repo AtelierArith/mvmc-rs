@@ -11,7 +11,8 @@ InterAll. Real inputs support Gutzwiller, Jastrow, DH2 and DH4 factors, OptTrans
 momentum projection. Complex inputs use the restrictions below. The measurement requires `NLanczosStep=1`,
 `NLanczosEstimatorMode=0`, `DLanczosGuideEps>=0` and the same
 Hamiltonian on both sides. Only real normal mode 1 accepts a positive guide epsilon.
-Use one split except for [two-device real and complex normal first-step bins](gpu-resident-physcal.md#two-device-first-lanczos-step-1281).
+Use one split except for [two-device real and complex normal first-step bins](gpu-resident-physcal.md#two-device-first-lanczos-step-1281)
+and [general-orbital mode 1 bins](gpu-resident-physcal.md#general-orbital-lanczos-1291).
 Sampler repair defaults on for real normal unguided mode 1 with path 1 and one split. Other paths
 reject repair. Normal BackFlow has separate measurement logging. The runner accepts update
 paths 0–2 and 4–6 subject to the local-spin and sector rules below.
@@ -385,6 +386,7 @@ with no accepted rows. The host checks the totals once before reporting.
 Zero checked rows or more than 1% rejected stops measurement. The
 [C fault injection](../../tests/fixtures/fsz_lanczos_809/README.md) checks
 that 1/100 warns and retains 99 rows while 1/99 stops.
+With two devices the same threshold applies to the combined bin (#1291).
 
 ## Complex general orbitals (#1011)
 
