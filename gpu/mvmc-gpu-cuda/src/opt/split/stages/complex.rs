@@ -66,7 +66,7 @@ impl Reference {
     }
 }
 
-fn columns(rows: &[cx::Evaluation]) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn columns(rows: &[cx::Evaluation]) -> (Vec<f64>, Vec<f64>) {
     let mut o = Vec::new();
     let mut e = Vec::new();
     for row in rows {
@@ -81,7 +81,13 @@ fn columns(rows: &[cx::Evaluation]) -> (Vec<f64>, Vec<f64>) {
     (o, e)
 }
 
-fn check_solve(m: &Model, o: &[f64], e: &[f64], update: &[f64], weights: Option<&[f64]>) {
+pub(super) fn check_solve(
+    m: &Model,
+    o: &[f64],
+    e: &[f64],
+    update: &[f64],
+    weights: Option<&[f64]>,
+) {
     // Same normalized residual as the single-device complex direct solve.
     let residual = weighted_complex_sr_backward_error(m, o, e, update, weights);
     assert!(residual < 1e-11, "complex SR residual {residual:e}");

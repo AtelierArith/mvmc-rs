@@ -452,8 +452,8 @@ computes the first and second moments of `n_up - n_down` on the device.
 Path 3 selects hopping, exchange and local spin flips with probabilities
 1/2, 1/4 and 1/4 for the default KondoGC input. Pure spins require path 2.
 Projected paths 4 and 5 exclude local spins and RBM and retain the C
-retry cap. Path 6 requires normal orbitals. Split Opt still requires
-normal orbitals.
+retry cap. Path 6 requires normal orbitals. See also
+[two-device FSZ optimization](gpu-resident-opt.md#general-orbitals-on-two-devices-1273).
 
 The `two_gpu_fsz` tests compare supplied and generated packets, labels,
 acceptance counts, the next XORWOW words and measurements with a single

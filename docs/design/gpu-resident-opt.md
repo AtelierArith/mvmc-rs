@@ -25,10 +25,10 @@ The two visible devices starting at `--device` must be distinct and have the
 same compute capability. The CLI records both ordinals in `sampling.txt`.
 The ordinary API and the restart API share the driver.
 
-This mode supports fixed-particle real and complex normal orbitals, direct SR
+This mode supports fixed-particle real and complex normal and general orbitals, direct SR
 (`NSRCG=0`), at least two walkers and two projection
 planes. The [two-device PhysCal sampling restrictions](gpu-resident-physcal.md#two-device-indexed-bins-1242)
-apply, including paths 0–2 and 4–6. Each sampler keeps a full replica and uses
+apply, including paths 0–2 and 4–6 for normal orbitals and 0–5 for general orbitals. Each sampler keeps a full replica and uses
 immediate updates. The extra observation state increases device memory use.
 
 After synchronized proposals, each device refactors all planes for its own
@@ -53,8 +53,48 @@ are outside these counts. The host coordinates submissions and stages DMA
 without reading proposals or solving SR.
 
 Run the feature-gated checks from `gpu/mvmc-gpu-cuda` with
-`cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_opt)' --test-threads 1`.
+`cargo nextest run --locked --features two-gpu-tests --lib --run-ignored all -E 'test(two_gpu_)' --test-threads 1`.
 They exercise a 1+2 plane split and 16+17 walker split.
+
+#### General orbitals on two devices (#1273)
+
+For real and complex general orbitals (FSZ), each saved label includes
+the spin offset. Each observation shard uses those labels to reconstruct
+the full spin-orbital matrix and its derivatives. KondoGC path 3 can
+change local spins. The orbital and filling restrictions for paths 0–5
+are the same as for [indexed PhysCal](gpu-resident-physcal.md#general-orbitals-on-two-devices-1271).
+The root reuses the normal driver’s tenferro contractions and direct solve.
+A signed OptTrans sector may span both devices.
+
+The `two_gpu_fsz_direct_stages` test replays supplied and generated
+proposals on the CPU, compares energy and derivative rows and checks
+the SR residual. The 20-step restart test covers real and complex
+signed OptTrans, with and without reweighting. It compares repeated runs
+against a single GPU with detached observations and the CPU restart writer.
+
+For the two RTX 3060 comparison, copy each of the five L16 and Kondo
+fixtures listed in the [FSZ PhysCal check](gpu-resident-physcal.md#general-orbitals-on-two-devices-1271).
+Keep optimization mode, set `NSROptItrSmp 3` and `NVMCSample 99`, and
+run each with `NSplitSize 1` and `NSplitSize 2`. Repeat with `reweight 1`
+using a fresh output directory each time.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 MVMC_GPU_SPLIT_METRICS=1 mvmc-cuda resident-opt namelist.def out \
+  --seed 79 --walkers 33 --samples-per-walker 3 --warmup 8 --interval 4 --steps 20
+```
+
+Across the five inputs, absolute differences between one and two devices
+were below 1.23e-12 for the 20 energies and 1.79e-12 for final and averaged
+restart fields. The largest differences occurred on unweighted real Hubbard.
+The single GPU can use incremental inverses while the split observer
+refactors each configuration. With reweighting both observers refactor
+and the reported fields agreed to the printed precision.
+
+At step 20 each GPU used 16 uploads, 16 downloads and five stream
+synchronizations. For KondoGC the peer sent 22,860 observation bytes
+and the root returned 444 parameter and status bytes. For complex Hubbard
+the corresponding counts were 90,588 and 884 bytes. Reweighting added
+408 observation bytes in each case.
 
 #### Complex normal orbitals on two devices (#1269)
 
