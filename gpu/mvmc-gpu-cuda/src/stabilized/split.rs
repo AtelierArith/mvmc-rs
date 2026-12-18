@@ -7,12 +7,12 @@ use tenferro_gpu::cuda::CudaDeviceId;
 use num_complex::Complex64;
 use std::sync::mpsc;
 
-pub(super) enum FitChannel {
+pub(crate) enum FitChannel {
     Root(mpsc::Sender<Vec<Complex64>>),
     Peer(mpsc::Receiver<Vec<Complex64>>),
 }
 
-pub(super) struct Worker {
+pub(crate) struct Worker {
     pub side: FitChannel,
     pub link: Option<DeviceExchange>,
 }
@@ -50,7 +50,7 @@ impl Worker {
         self.exchange_ranges(exec, buffer, 0..8, energy(upper.start)..energy(upper.end))
     }
 
-    fn exchange_ranges(
+    pub(crate) fn exchange_ranges(
         &mut self,
         exec: &RawExec<'_, '_>,
         buffer: &DeviceBuffer,

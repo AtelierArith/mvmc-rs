@@ -115,6 +115,17 @@ fn stabilized_gc_rejects_ordinary_physcal() {
 #[test]
 #[ignore = "requires CUDA; C GC Lanczos moments, ordered RNG and projection range"]
 fn stabilized_gc_reports_and_splitmix_match_c() {
+    check_single(false);
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_gc_single_matches_c() {
+    check_single(true);
+}
+
+fn check_single(pair: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (case, range) in [
         ("general", None),
@@ -162,9 +173,20 @@ fn stabilized_gc_reports_and_splitmix_match_c() {
         for &streamed in modes {
             let input = model(case, list, range.map(|p| (p.1, streamed))).unwrap();
             assert_eq!(input.streamed, streamed);
-            for _ in 0..2 {
+            for i in 0..2 {
                 let mut diag = Diagnostics::default();
-                let report = input.execute(&mut engine, None, Some(&mut diag)).unwrap();
+                let report = if pair && i == 1 {
+                    input
+                        .execute_pair(
+                            &mut engine,
+                            cuda_devices().unwrap()[1].id(),
+                            None,
+                            Some(&mut diag),
+                        )
+                        .unwrap()
+                } else {
+                    input.execute(&mut engine, None, Some(&mut diag)).unwrap()
+                };
                 for (i, (actual, expected)) in diag
                     .trace
                     .as_chunks::<3>()
@@ -741,6 +763,17 @@ fn stabilized_gc_rejects_invalid_chain_layouts() {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_gc_multichain_matches_c_mpi() {
+    check_grouped(false);
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_gc_multichain_matches_c_mpi() {
+    check_grouped(true);
+}
+
+fn check_grouped(pair: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (case, name, chains) in [
         ("ap", "ap", 2),
@@ -748,6 +781,9 @@ fn stabilized_gc_multichain_matches_c_mpi() {
         ("s1", "s1x3", 3),
     ] {
         let mut data = mpi_data(case, "namelist_pl.def", 32);
+        if pair {
+            data.modpara.nsplit_size = 2;
+        }
         // Five C ranks in groups of two, including one partial group.
         if case == "s1" {
             data.modpara.nsplit_size = 2;
@@ -756,12 +792,12 @@ fn stabilized_gc_multichain_matches_c_mpi() {
         for limit in [TABLE_SITES, 0] {
             let input = GcLanczos::prepare_chains(data.clone(), limit, chains).unwrap();
             assert_eq!(input.streamed, limit == 0);
-            check_mpi(&mut engine, &input, name);
+            check_mpi(&mut engine, &input, name, pair);
         }
     }
 }
 
-fn check_mpi(engine: &mut CudaEngine, input: &GcLanczos, name: &str) -> Diagnostics {
+fn check_mpi(engine: &mut CudaEngine, input: &GcLanczos, name: &str, pair: bool) -> Diagnostics {
     let base = fixtures().join("gc_824/multichain");
     let expected = |suffix: &str| read(base.join(format!("{name}.{suffix}")));
     let trace = (0..input.chains)
@@ -792,7 +828,24 @@ fn check_mpi(engine: &mut CudaEngine, input: &GcLanczos, name: &str) -> Diagnost
             + (4 + 2 * (input.words() - 1)) * 8 * report.refinements) as u64
     );
     let mut diag = Diagnostics::default();
-    let replay = input.execute(engine, None, Some(&mut diag)).unwrap();
+    let replay = if pair {
+        let before = raw_exec_counters();
+        let replay = input
+            .execute_pair(
+                engine,
+                cuda_devices().unwrap()[1].id(),
+                None,
+                Some(&mut diag),
+            )
+            .unwrap();
+        eprintln!(
+            "paired {name} root with diagnostics {:?}",
+            raw_exec_counters() - before
+        );
+        replay
+    } else {
+        input.execute(engine, None, Some(&mut diag)).unwrap()
+    };
     let width = input.words() + 2;
     assert_eq!(trace.len(), 2 * input.chains * input.samples * width);
     assert_eq!(diag.trace.len(), trace.len());
@@ -845,16 +898,34 @@ fn expected_requests(requests: &str, sites: usize) -> Vec<RefinementRequest> {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_gc_multichain_refinement_resumes_only_the_requesting_chain() {
+    check_grouped_refinement(false);
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_gc_multichain_refinement() {
+    check_grouped_refinement(true);
+}
+
+fn check_grouped_refinement(pair: bool) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut data = mpi_data("s1", "namelist_refine.def", 64);
     data.modpara.nsplit_size = 2;
     for limit in [TABLE_SITES, 0] {
         let input = GcLanczos::prepare_chains(data.clone(), limit, 2).unwrap();
         #[cfg(not(feature = "gc-refinement"))]
-        assert!(matches!(input.run(&mut engine),Err(e) if e.contains("requires refinement")));
+        {
+            let result = if pair {
+                input.execute_pair(&mut engine, cuda_devices().unwrap()[1].id(), None, None)
+            } else {
+                input.run(&mut engine)
+            };
+            assert!(matches!(result,Err(e) if e.contains("requires refinement")));
+        }
         #[cfg(feature = "gc-refinement")]
         {
-            let diag = check_mpi(&mut engine, &input, "refine");
+            let diag = check_mpi(&mut engine, &input, "refine", pair);
             for chain in 0..2 {
                 let text =
                     read(fixtures().join(format!("gc_824/multichain/refine.{chain}.requests")));
@@ -876,6 +947,17 @@ fn stabilized_gc_multichain_refinement_resumes_only_the_requesting_chain() {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_gc_multichain_multiword_matches_c_mpi() {
+    check_multiword(false);
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_gc_multiword_matches_c_mpi() {
+    check_multiword(true);
+}
+
+fn check_multiword(pair: bool) {
     let root = fixtures().join("gc_824/general65");
     let input = GcLanczos::from_input_with_chains(
         ExpertInput::parse_namelist(root.join("namelist_pl.def")).unwrap(),
@@ -886,7 +968,7 @@ fn stabilized_gc_multichain_multiword_matches_c_mpi() {
     assert_eq!(input.words(), 3);
     assert_eq!(input.blocks, 8);
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    check_mpi(&mut engine, &input, "general65");
+    check_mpi(&mut engine, &input, "general65", pair);
 }
 
 #[test]
@@ -966,5 +1048,47 @@ fn stabilized_gc_wide_schedule_checks_only_the_warmup_product() {
         data.modpara.nvmc_warmup = warm;
         data.modpara.nvmc_interval = interval;
         assert!(GcLanczos::prepare(data.clone()).is_err());
+    }
+}
+
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two matching CUDA devices"]
+fn two_gpu_stabilized_gc_indexed_bins_and_traffic() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for chains in [1, 2, 3] {
+        let mut data = mpi_data("ap", "namelist_pl.def", 256);
+        data.modpara.nsplit_size = 2;
+        data.modpara.n_data_qty_smp = 2;
+        for limit in [TABLE_SITES, 0] {
+            let model = GcLanczos::prepare_chains(data.clone(), limit, chains).unwrap();
+            let mut expected = Vec::new();
+            model
+                .run_bins(&mut engine, |idx, r| {
+                    expected.push((idx, r));
+                    Ok(())
+                })
+                .unwrap();
+            let mut next = 0;
+            eprintln!("indexed chains={chains} streamed={}", model.streamed);
+            model
+                .run_bins_two_gpu(|idx, r| {
+                    let (index, reference) = &expected[next];
+                    assert_eq!(*index, idx);
+                    assert_numeric_text(
+                        &r.format_report(),
+                        &reference.format_report(),
+                        ABS,
+                        REL,
+                        &[8],
+                        "indexed GC",
+                    );
+                    check_number_text("indexed GC", &reference.number_report, &r);
+                    next += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(next, 2);
+        }
     }
 }

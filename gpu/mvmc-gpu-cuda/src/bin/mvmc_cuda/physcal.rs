@@ -63,7 +63,7 @@ For stabilized Lanczos in either ensemble, --chains N runs N independent chains 
 on one GPU (default 1). Alternatively, --mpi-ranks N uses ceil(N / NSplitSize) chains
 on the same GPU without launching MPI. N and NSplitSize must be positive 32-bit integers.
 Each chain contributes NVMCSample samples per bin. The chains share one coefficient fit.
---two-gpu distributes canonical stabilized measurements over two matching GPUs.
+--two-gpu distributes stabilized measurements over two matching GPUs.
 It requires NSplitSize=2 and excludes --c-bins. Streamed sectors split chains
 or jackknife blocks within a single replicated chain.
 Nonpositive NDataQtySmp validates inputs without running bins or writing reports.
@@ -144,8 +144,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let input = input.with_seed(seed);
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
-    if two_gpu && (!stabilized || controls.grand_canonical || controls.nsplit_size != 2 || c_bins) {
-        return Err("--two-gpu requires canonical stabilized Lanczos with NSplitSize=2 and excludes --c-bins".into());
+    if two_gpu && (!stabilized || controls.nsplit_size != 2 || c_bins) {
+        return Err(
+            "--two-gpu requires stabilized Lanczos with NSplitSize=2 and excludes --c-bins".into(),
+        );
     }
     if !stabilized && (chains.is_some() || mpi_ranks.is_some()) {
         let flag = if chains.is_some() {
@@ -248,6 +250,11 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             let model = mvmc_gpu_cuda::grand_canonical::GcLanczos::from_input_with_chains(
                 input, &paths[1], count,
             )?;
+            if two_gpu && !empty {
+                return model.run_bins_two_gpu(|idx, r| {
+                    write(idx, r.format_report(), Some(r.number_report))
+                });
+            }
             let Some(mut engine) = open()? else {
                 return Ok(());
             };

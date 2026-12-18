@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod order;
 pub(crate) mod potential;
-mod split;
+pub(crate) mod split;
 use std::path::Path;
 
 use mvmc_core::lanczos::{StabilizedFit, StabilizedStatistics};

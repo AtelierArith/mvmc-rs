@@ -926,7 +926,7 @@ Use `resident-physcal NAMELIST PARAMS OUT --two-gpu --mpi-ranks 4`
 with `NSplitSize 2` and two matching visible devices. This example gives
 two chains. A partial final MPI group still counts as one chain. The
 flag also accepts an explicit `--chains N` in place of `--mpi-ranks`.
-Ordinary canonical and GC modes exclude this flag.
+Ordinary canonical and GC modes exclude this flag. See also [two-device stabilized GC](gpu-gc-stabilized.md#two-device-stabilized-gc-1312).
 
 C 1.5.0 [vmcmain.c](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/vmcmain.c#L259-L261)
 assigns projection ranges within each chain, also for independent

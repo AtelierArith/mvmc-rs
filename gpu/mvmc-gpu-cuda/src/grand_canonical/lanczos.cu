@@ -318,8 +318,9 @@ __device__ void gc_pl_failed(double* output, rcx* blocks, int nblocks, int pilot
 extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table,
     int ns, int count, unsigned long long warm, unsigned long long interval, int width, GcWord seed, double* series,
     double* output, rcx* blocks, GcWord* trace, int nq,
-    int series_stride, int output_stride, int pilot_only) {
+    int series_stride, int output_stride, int first_chain, int end_chain, int first_block, int end_block, int pilot_only) {
   const size_t id = blockIdx.x;
+  if (id < first_chain || id >= end_chain) return;
   const int nblocks = (size_t(gridDim.x)*count) / width;
   const int words = (2*ns+63)/64;
   const bool resume = gridDim.x > 1 && !pilot_only;
@@ -436,7 +437,7 @@ extern "C" __global__ void gc_pl_measure(const double* model, KrylovValue* table
   // Intersect each global jackknife block with this chain's sample
   // range. Empty intersections write zero for the ordered reduction.
   const long long offset = (long long)id * count;
-  for (int idx = tid; idx < 12*nblocks; idx += blockDim.x) {
+  for (int idx = first_block*12 + tid; idx < 12*end_block; idx += blockDim.x) {
     KrylovBlockSum part;
     const long long begin = (long long)(idx/12)*width - offset;
     const long long end = begin + width;

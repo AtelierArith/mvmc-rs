@@ -1,11 +1,14 @@
 //! Resident first-step stabilized GC Lanczos with compact or streamed powers.
 mod rows;
+mod split;
 use super::physcal::upload;
+use crate::stabilized::split::{FitChannel, Worker};
 use mvmc_core::{
     lanczos::{StabilizedFit, StabilizedStatistics},
     ExpertInput, ExpertModeData, VmcOptimizationState,
 };
 use num_complex::Complex64 as C;
+use split::{Handoff, Rank};
 use std::path::Path;
 use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer};
 use tenferro_gpu::cuda::CudaEngine;
@@ -354,8 +357,32 @@ impl GcLanczos {
         &self,
         engine: &mut CudaEngine,
         index: Option<i64>,
-        mut trace: Option<&mut Diagnostics>,
+        trace: Option<&mut Diagnostics>,
     ) -> Result<GcLanczosReport, String> {
+        self.execute_worker(engine, index, trace, None)
+            .map(Option::unwrap)
+    }
+
+    fn execute_worker(
+        &self,
+        engine: &mut CudaEngine,
+        index: Option<i64>,
+        mut trace: Option<&mut Diagnostics>,
+        mut rank: Option<Rank>,
+    ) -> Result<Option<GcLanczosReport>, String> {
+        let peer = rank.as_ref().is_some_and(|r| r.worker.is_peer());
+        let assigned = |n| mvmc_core::parallel::partition_range(n, 2, usize::from(peer));
+        let shared = self.chains == 1 && rank.is_some();
+        let chains = if self.chains > 1 && rank.is_some() {
+            assigned(self.chains)
+        } else {
+            0..self.chains
+        };
+        let bins = if shared {
+            assigned(self.blocks)
+        } else {
+            0..self.blocks
+        };
         let seed = self.bins.execution_seed(index)?;
         let mut matrices = vec![C::ZERO; self.blocks * 12];
         // One block cooperates on each requested endpoint in streamed mode.
@@ -443,6 +470,12 @@ impl GcLanczos {
                 ]);
                 args.push(streamed_planes);
                 args.extend(strides);
+                args.extend([
+                    Arg::I(chains.start as i32),
+                    Arg::I(chains.end as i32),
+                    Arg::I(bins.start as i32),
+                    Arg::I(bins.end as i32),
+                ]);
                 // SAFETY: Compact tables have three values and bounds per key.
                 // Streaming stores three values per sample and keeps errors local.
                 // Each statistical block holds 12 ordered complex sums.
@@ -474,6 +507,9 @@ impl GcLanczos {
                         args.push(Arg::I(1));
                         exec.launch(module.function("gc_pl_measure")?, grid, threads, 0, &args)?;
                         args.pop();
+                        if let Some(r) = &mut rank {
+                            r.rows(exec, &output, self.chains, output_stride, true)?;
+                        }
                         exec.launch(
                             module.function("combine_stabilized_pilot")?,
                             (1, 1, 1),
@@ -490,35 +526,63 @@ impl GcLanczos {
                     }
                     args.push(Arg::I(0));
                     exec.launch(module.function("gc_pl_measure")?, grid, threads, 0, &args)?;
-                    if self.chains > 1 {
-                        exec.launch(
-                            module.function("reduce_stabilized")?,
-                            (1, 1, 1),
-                            256,
-                            0,
-                            &[
-                                ptr(&blocks)?,
-                                Arg::I(self.chains as i32),
-                                Arg::I((2 * matrices.len()) as i32),
-                                Arg::I(0),
-                                Arg::I(0),
-                            ],
+                    if let Some(r) = &mut rank {
+                        r.worker.exchange(
+                            exec,
+                            &blocks,
+                            false,
+                            if shared { self.blocks } else { self.chains },
                         )?;
                     }
-                    exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                    if !peer {
+                        if self.chains > 1 {
+                            exec.launch(
+                                module.function("reduce_stabilized")?,
+                                (1, 1, 1),
+                                256,
+                                0,
+                                &[
+                                    ptr(&blocks)?,
+                                    Arg::I(self.chains as i32),
+                                    Arg::I((2 * matrices.len()) as i32),
+                                    Arg::I(0),
+                                    Arg::I(0),
+                                ],
+                            )?;
+                        }
+                        exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                    }
                 }
                 Ok((model, table, errors, series, output, debug))
             })
             .map_err(|e| e.to_string())?;
-        if matrices.iter().any(|z| !z.is_finite()) {
-            return Err("nonfinite GC amplitude or exhausted spin sectors".into());
+        // One replicated chain splits the ordered moment blocks. Only the
+        // root runs its final chain, including any exact refinement.
+        if shared {
+            if peer {
+                return Ok(None);
+            }
+            rank = None;
         }
-        let fit = StabilizedFit::from_blocks(2, &matrices)?;
+        let (fit, coefficients) =
+            if let Some(FitChannel::Peer(rx)) = rank.as_ref().map(|r| &r.worker.side) {
+                (None, rx.recv().map_err(|_| "GC root fit failed")?)
+            } else {
+                if matrices.iter().any(|z| !z.is_finite()) {
+                    return Err("nonfinite GC amplitude or exhausted spin sectors".into());
+                }
+                let fit = StabilizedFit::from_blocks(2, &matrices)?;
+                if let Some(FitChannel::Root(tx)) = rank.as_ref().map(|r| &r.worker.side) {
+                    tx.send(fit.coeff.clone()).map_err(|_| "GC peer closed")?;
+                }
+                let coefficients = fit.coeff.clone();
+                (Some(fit), coefficients)
+            };
         let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
             let module = crate::load_module(exec, &source, KERNELS)?;
-            let coeff = upload(exec, &fit.coeff)?;
+            let coeff = upload(exec, &coefficients)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             if !self.streamed {
                 // SAFETY: each thread reads its three powers and error bounds
@@ -556,7 +620,7 @@ impl GcLanczos {
             args.push(Arg::I(i32::from(cfg!(feature = "gc-refinement"))));
             args.extend([streamed_planes, ptr(&coeff)?]);
             let fixed = args.len();
-            let mut chain = 0;
+            let mut chain = chains.start;
             let mut resume = [Arg::I(0), Arg::D(0.), Arg::D(0.), Arg::D(0.)];
             loop {
                 args.truncate(fixed);
@@ -568,11 +632,31 @@ impl GcLanczos {
                 unsafe {
                     exec.launch(
                         module.function("gc_pl_final")?,
-                        if refinements == 0 { grid } else { (1, 1, 1) },
+                        if refinements == 0 {
+                            (chains.len() as u32, 1, 1)
+                        } else {
+                            (1, 1, 1)
+                        },
                         threads,
                         0,
                         &args,
                     )?;
+                    // Gather the complete live checkpoints once. On suspension
+                    // the root resumes all pending chains in global rank order.
+                    if refinements == 0 {
+                        if let Some(r) = &mut rank {
+                            r.rows(exec, &output, self.chains, output_stride, false)?;
+                            if let Some(buffer) = &debug {
+                                r.worker.exchange(exec, buffer, false, self.chains)?;
+                            }
+                            if let Handoff::Peer(rx) = &r.handoff {
+                                if rx.recv().unwrap_or(false) {
+                                    r.worker.exchange(exec, &series, false, self.chains)?;
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
                     // Most runs need only one download. After a suspension
                     // read just the two keys, draw and status until completion.
                     if self.chains > 1 {
@@ -597,6 +681,22 @@ impl GcLanczos {
                         exec.download(&mut result, base)?;
                     }
                 }
+                if refinements == 0 {
+                    if let Some(Rank {
+                        worker,
+                        handoff: Handoff::Root(tx),
+                    }) = &mut rank
+                    {
+                        // Only suspended exact-mode runs need the prefix
+                        // of the energy history for the final ESS.
+                        let suspended = cfg!(feature = "gc-refinement") && result[36] <= -2.;
+                        tx.send(suspended)
+                            .map_err(|_| super::invalid("GC peer closed"))?;
+                        if suspended {
+                            worker.exchange(exec, &series, false, self.chains)?;
+                        }
+                    }
+                }
                 if result[36] > -2. {
                     break;
                 }
@@ -605,7 +705,9 @@ impl GcLanczos {
                 if chain >= self.chains || !result[36].is_finite() {
                     return Err(super::invalid("invalid GC refinement chain"));
                 }
-                let decision = self.refine(&fit, &result).map_err(|e| super::invalid(&e))?;
+                let decision = self
+                    .refine(fit.as_ref().unwrap(), &result)
+                    .map_err(|e| super::invalid(&e))?;
                 if let Some(dst) = trace.as_deref_mut() {
                     // SplitMix uses the high 53 bits of the draw.
                     let [current, trial] = Self::request_masks(&result, self.words());
@@ -637,6 +739,9 @@ impl GcLanczos {
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+        let Some(fit) = fit else {
+            return Ok(None);
+        };
         let effective_samples = result[36];
         if effective_samples <= 0. || !effective_samples.is_finite() {
             return Err("failed GC Lanczos final chain".into());
@@ -676,7 +781,7 @@ impl GcLanczos {
             self.samples,
             physical,
         )?;
-        Ok(GcLanczosReport {
+        Ok(Some(GcLanczosReport {
             chains: self.chains,
             samples: self.samples,
             blocks: self.blocks,
@@ -686,7 +791,7 @@ impl GcLanczos {
             tau_int: total as f64 / (2. * effective_samples),
             number_report,
             refinements,
-        })
+        }))
     }
 }
 
