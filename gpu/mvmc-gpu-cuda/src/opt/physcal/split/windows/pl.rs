@@ -91,7 +91,7 @@ fn two_gpu_lanczos_signed_moments_blocks_and_rng() {
     check_both_tapes(lanczos_input("split-pl-signed"));
 }
 
-fn check_both_tapes(path: PathBuf) {
+pub(super) fn check_both_tapes(path: PathBuf) {
     let file = path.with_file_name("modpara.def");
     let text = fs::read_to_string(&file)
         .unwrap()

@@ -13,6 +13,7 @@ use crate::opt::{
 use std::fs;
 
 pub(super) mod complex;
+mod corrected;
 mod pl;
 pub(super) use pl::{complex_lanczos_input, lanczos_input};
 mod weighted;
@@ -87,6 +88,8 @@ fn single(
     for (bin, mut supplied) in tapes.into_iter().enumerate() {
         let mut moments =
             vec![0.; lanczos::OUTPUT + usize::from(state.model.complex) * lanczos::COMPLEX_OUTPUT];
+        let mut qgq =
+            vec![0.; super::super::corrected::output_size(&state, &measure.operators).unwrap()];
         let mut expected = vec![0.; measure.operators.rows() * state.model.lanes() + 1];
         let mut polarization = [0.; 4];
         let mut total = 0.;
@@ -165,6 +168,7 @@ fn single(
             if let Some(cpu) = &powers {
                 let labels = state.resident.snapshot(engine).unwrap().ele;
                 pl::accumulate(cpu, &labels, window, &mut moments);
+                corrected::accumulate(cpu, &labels, &mut qgq);
             }
             if reference.is_some() || complex.is_some() || measure.twist.is_some() {
                 let current = state.resident.snapshot(engine).unwrap();
@@ -174,6 +178,7 @@ fn single(
                     cpu.accumulate(&state.model, &current.ele, &mut expected);
                     if measure.lanczos.is_some() {
                         pl::accumulate_complex(&cpu.cpu, &current.ele, window, &mut moments);
+                        corrected::accumulate_complex(&cpu.cpu, &current.ele, &mut qgq);
                     }
                 }
                 if let Some(cpu) = &mut reference {
@@ -199,7 +204,9 @@ fn single(
         })
         .unwrap();
         if measure.lanczos.is_some() {
-            pl::check(&values[measure.lanczos_offset..], &moments);
+            let (raw, green) = values[measure.lanczos_offset..].split_at(moments.len());
+            pl::check(raw, &moments);
+            close("CPU QGQ", green, &qgq, 5e-11, 5e-11);
         }
         let weight = values[expected.len()];
         if complex.is_some() {

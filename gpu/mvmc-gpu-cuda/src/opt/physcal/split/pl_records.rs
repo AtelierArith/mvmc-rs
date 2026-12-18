@@ -4,7 +4,7 @@ use super::*;
 use crate::opt::tests::close;
 use std::fs;
 
-fn controls(path: &Path, key: &str, value: usize) {
+pub(super) fn controls(path: &Path, key: &str, value: usize) {
     let file = path.with_file_name("modpara.def");
     let text = fs::read_to_string(&file).unwrap();
     let old = text
@@ -33,7 +33,7 @@ fn two_gpu_lanczos_split_scope() {
     assert!(!model.repair.enabled && !model.repair.logging);
     assert_eq!(model.data.modpara.nsplit_size, 2);
     assert_eq!(validate(&model, &config).unwrap(), 5);
-    for (mode, step, weight) in [(2, 1, 0), (1, 2, 0), (1, 1, 1)] {
+    for (mode, step, weight) in [(3, 1, 0), (1, 2, 0), (1, 1, 1)] {
         let mut changed = model.clone();
         let p = &mut changed.data.modpara;
         p.lanczos_mode = mode;
@@ -45,7 +45,7 @@ fn two_gpu_lanczos_split_scope() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-fn support(dir: &Path, index: usize) -> (String, Vec<f64>) {
+pub(super) fn support(dir: &Path, index: usize) -> (String, Vec<f64>) {
     let text = fs::read_to_string(dir.join(format!("zvo_ls_support_{index:03}.dat"))).unwrap();
     let mut lines = text.lines();
     let header = lines.next().unwrap().to_owned();

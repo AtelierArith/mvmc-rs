@@ -395,11 +395,11 @@ Initial device setup is outside these counts.
 ### Two-device first Lanczos step (#1281)
 
 For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
-`NLanczosMode 1`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
+`NLanczosMode 1` or `2`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
 `DLanczosGuideEps 0` and `reweight 0`. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
 Guided and reweighted rows, general orbitals, BackFlow,
-corrected Greens and higher steps are outside this split Lanczos path.
+and higher steps are outside this split Lanczos path.
 
 Both devices refresh the live sampler at the measurement boundary.
 Each observation shard computes H and H² on all projection planes for
@@ -442,6 +442,21 @@ mode. The largest absolute differences were 7.11 × 10⁻¹⁵ for QQQQ,
 4.89 × 10⁻¹⁵ for finite support fields and 5.56 × 10⁻¹⁶ for fitted
 output. Each device used 12 uploads (12,672 bytes), 14 downloads
 (13,676 bytes) and four synchronizations in the second bin.
+
+#### Corrected Green functions (#1284)
+
+With `NLanczosMode 2` each shard reuses the existing H² tile to compute
+H G. It returns four unnormalized Q G Q terms per requested observable
+in the same terminal download. The bin writer computes one alpha for
+all walkers before evaluating the corrected Green functions. The CPU
+endpoint tests check the right-to-left application of both hops and the
+different conjugation conventions for direct and factored two-body terms.
+
+Repeat the complex check above with `NLanczosMode 2`. The largest
+absolute difference across the three corrected Green files and both
+bins was below 1.12 × 10⁻¹⁶. In bin two each GPU downloaded 15,404 bytes.
+The 27 complex observables accounted for the additional 1,728 bytes.
+Upload bytes, call counts and synchronization counts stayed the same.
 
 ### Complex normal orbitals on two devices (#1267)
 

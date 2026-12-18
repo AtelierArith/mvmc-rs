@@ -17,14 +17,14 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
     }
     if p.lanczos_mode != 0
         && (p.vmc_calc_mode != 1
-            || p.lanczos_mode != 1
+            || !matches!(p.lanczos_mode, 1 | 2)
             || p.lanczos_step != 1
             || p.lanczos_estimator_mode != 0
             || p.reweight != 0
             || model.fsz
             || model.data.backflow.is_some())
     {
-        return Err("NSplitSize=2 Lanczos requires normal orbitals without BackFlow and unweighted classical first-step PhysCal with NLanczosMode=1".into());
+        return Err("NSplitSize=2 Lanczos requires normal orbitals without BackFlow and unweighted classical first-step PhysCal with NLanczosMode=1 or 2".into());
     }
     walkers
         .checked_mul(model.nq)

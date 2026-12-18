@@ -14,6 +14,8 @@ mod backflow;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 pub(in crate::opt) mod bf_records;
 #[cfg(all(test, feature = "two-gpu-tests"))]
+mod corrected_records;
+#[cfg(all(test, feature = "two-gpu-tests"))]
 mod dh;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod fsz;
