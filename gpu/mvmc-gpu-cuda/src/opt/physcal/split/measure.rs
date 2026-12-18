@@ -187,13 +187,25 @@ impl Shard {
         // Ordinary unweighted entries are means. Lanczos QQQQ and support
         // blocks are sums, as are all reweighted numerators and Wc. Pool
         // those before write_bin performs the single global support check.
-        let means = if self.state.buffers.reweight.is_some() {
+        let means = if self.measurement.energy_stride == 4 {
             0
         } else {
             self.measurement.lanczos_offset
         };
         combine_means(&mut local[..means], &other[..means], self.walkers)?;
-        for (left, right) in local[means..].iter_mut().zip(&other[means..]) {
+        let guided = self.state.resident.guide_scale > 0.;
+        let stats = self.measurement.lanczos_offset + lanczos::OUTPUT;
+        for (j, (left, right)) in local.iter_mut().zip(other).enumerate().skip(means) {
+            // The guide counters and weight moments are additive. An empty
+            // range can retain +inf for the minimum until the global audit.
+            if guided && j == stats + 6 {
+                *left = left.min(*right);
+                continue;
+            }
+            if guided && j == stats + 7 {
+                *left = left.max(*right);
+                continue;
+            }
             *left += right;
             if !left.is_finite() {
                 return Err("nonfinite combined split PhysCal measurement".into());

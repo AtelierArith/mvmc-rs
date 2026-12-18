@@ -396,9 +396,9 @@ Initial device setup is outside these counts.
 
 For real and complex normal orbitals, `--c-bins` supports `NSplitSize 2` with
 `NLanczosMode 1` or `2`, `NLanczosStep 1`, `NLanczosEstimatorMode 0`,
-`DLanczosGuideEps 0` and `reweight 0` or `1`. Use the ordinary two-device
+optional reweighting or guide sampling as described below. Use the ordinary two-device
 requirements above. C restricts sampler repair to a single split.
-Guided sampling, general orbitals, BackFlow,
+General orbitals, BackFlow,
 and higher steps are outside this split Lanczos path.
 
 Both devices refresh the live sampler at the measurement boundary.
@@ -484,6 +484,26 @@ the terminal download and one synchronization. The second bin used
 absolute differences from one GPU were below 1.14 × 10⁻¹³ for QQQQ,
 2.14 × 10⁻¹⁴ for fitted output and 1.12 × 10⁻¹⁶ for corrected Greens.
 Both complex runs reported inconclusive support for the second bin.
+
+#### Guided first step (#1289)
+
+For real normal orbitals in mode 1, set `DLanczosGuideEps` to a positive
+value and leave `reweight` off. As in C, this excludes RBM and BackFlow.
+The consumer evaluates the guide floor after the two devices exchange
+all candidate planes. This permits a move through an exact cancellation
+of nonzero signed contributions. A configuration at such a node carries
+zero measurement weight. Both measurement shards copy their sampled log
+overlaps before the live refresh. The same valid-count exchange as in
+reweighted bins gives the support blocks. The root sums the guide counts
+and weight moments and takes the minimum weight and maximum cancellation
+ratio across both ranges.
+
+Repeat the real 33-walker check above using `DLanczosGuideEps 0.125` and
+`NLanczosSupportMode 1`. Both runs counted 28 and 24 guided rows in
+the two bins, respectively. The largest absolute differences were below
+1.43 × 10⁻¹⁴ in the guide diagnostics and 4.09 × 10⁻¹⁴ in the fitted
+results. Each device used 13 uploads (6,348 bytes), 15 downloads
+(6,992 bytes) and five synchronizations in the second bin.
 
 ### Complex normal orbitals on two devices (#1267)
 

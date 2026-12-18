@@ -1397,10 +1397,13 @@ impl State {
         live: &State,
         first: usize,
     ) -> tenferro_tensor::Result<()> {
-        match (&self.buffers.reweight, &live.buffers.reweight) {
-            (None, None) => return Ok(()),
-            (Some(_), Some(_)) => {}
-            _ => return Err(gpu_error("split reweight settings differ")),
+        let needs_log =
+            |state: &State| state.buffers.reweight.is_some() || state.resident.guide_scale > 0.;
+        if needs_log(self) != needs_log(live) {
+            return Err(gpu_error("split sampled log requirements differ"));
+        }
+        if !needs_log(self) {
+            return Ok(());
         }
         let source = &live.resident.sampler;
         let target = &self.resident.sampler;

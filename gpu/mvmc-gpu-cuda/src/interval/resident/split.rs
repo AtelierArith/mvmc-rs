@@ -1,4 +1,4 @@
-//! Two-device ordinary fixed-particle sampling. Only the owned inverse/Pfaffian
+//! Two-device fixed-particle sampling. Only the owned inverse/Pfaffian
 //! planes are current between full rebuilds. Measurements must refactor
 //! the saved labels separately, using every plane.
 use super::*;
@@ -63,12 +63,13 @@ impl ResidentInterval {
         if (self.backflow.is_some() && !s.complex)
             || self.repair.enabled
             || self.repair.logging
-            || self.guide_scale != 0.
+            || (self.guide_scale != 0. && (s.complex || self.fsz || self.rbm.is_some()))
             || self.delayed_updates
         {
             return Err(tenferro_tensor::Error::unsupported(
                 "split sampler",
-                "requires ordinary immediate updates and complex storage for BackFlow",
+                "requires immediate updates without repair, complex storage for BackFlow, \
+                 and real normal orbitals without RBM for guided sampling",
             ));
         }
         let (stride, capacity) = self.tape_geometry();
@@ -164,6 +165,7 @@ impl ResidentInterval {
                     i(owned.start),
                     i(owned.end),
                     Arg::I(consume.into()),
+                    Arg::D(self.guide_scale),
                 ],
             )?;
         }

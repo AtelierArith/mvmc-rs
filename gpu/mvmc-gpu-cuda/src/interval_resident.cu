@@ -32,6 +32,7 @@ extern "C" __global__ void interval_resident_hop(
 
 // One packet per walker. The caller offsets tape to this hop and transports
 // both owned slices before consuming. The producer leaves chain state intact.
+// Apply the guide floor only after the consumer has every signed plane.
 extern "C" __global__ void interval_resident_split_hop(
     int* ele, int* occ, double* inv, double* pf, int* aw, double* logip,
     const double* slater, const double* weights, const int* gutz, const int* jast,
@@ -42,7 +43,8 @@ extern "C" __global__ void interval_resident_split_hop(
     const int* dh, int n2dh, int n4dh,
     const int* rbm, const double* rbmw, double* theta, int nneuron,
     int fsz, int spin_free, double flip_fraction,
-    int projected_words, int projected_path, double* candidates, int begin, int end, int consume) {
+    int projected_words, int projected_path, double* candidates, int begin, int end, int consume,
+    double guide_scale) {
   __shared__ int failed;
   if (threadIdx.x == 0) failed = atomicAdd(error, 0);
   __syncthreads();
@@ -57,7 +59,8 @@ extern "C" __global__ void interval_resident_split_hop(
       1, hop_off, n, ne, nsite, nqp, qp_groups, ngutz, nproj, exchange_fraction,
       hops_done, rebuild, accepts, nullptr, nullptr, valid, fac, work, error,
       loc, dh, n2dh, n4dh, rbm, rbmw, theta, nneuron, fsz, spin_free, flip_fraction,
-      projected_words, projected_path, weighted_moves, nullptr, 0, 0, 0., {candidates, begin, end, consume != 0});
+      projected_words, projected_path, weighted_moves, nullptr, 0, 0, guide_scale,
+      {candidates, begin, end, consume != 0});
   if (consume && threadIdx.x == 0) total_accepts[blockIdx.x] += accepts[blockIdx.x];
 }
 
