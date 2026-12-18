@@ -96,7 +96,7 @@ __device__ void gc_derivatives(const int* labels, const int* occ, int n,
             const rcx cofactor = rc_mul(weights[q], value);
             for (int side = 0; side < 2; ++side) {
               const int a = labels[side ? j : i], b = labels[side ? i : j];
-              const size_t t = ((size_t)q * orbitals + a) * orbitals + b;
+              const size_t t = a + (size_t)orbitals * (b + (size_t)orbitals * q);
               const int k = index[t];
               const rcx z = rc_scale(cofactor, side ? -scale[t] : scale[t]);
               re[k] += z.re;
