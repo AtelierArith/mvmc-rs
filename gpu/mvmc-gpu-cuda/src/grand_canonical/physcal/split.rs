@@ -66,7 +66,10 @@ impl<'a> Worker<'a> {
     }
 }
 
-fn pool((mut a, wa): Bin, (b, wb): Bin) -> std::result::Result<Bin, String> {
+pub(in crate::grand_canonical) fn pool(
+    (mut a, wa): Bin,
+    (b, wb): Bin,
+) -> std::result::Result<Bin, String> {
     let weight = wa + wb;
     if a.len() != b.len() || !weight.is_finite() || weight <= 0. {
         return Err("invalid GC split measurement or total weight".into());

@@ -13,7 +13,7 @@ Without --seed a negative RndSeed selects Unix seconds and prints the seed for r
 Canonical only: --samples-per-walker N (positive, default 1).
 NSplitSize=2 uses --device and the next visible device for real or complex direct Opt
 including BackFlow. Normal orbitals allow paths 0-2 and 4-6, general orbitals 0-5.
-At least two walkers are required. Both GPUs evaluate a single projection
+Canonical Opt requires at least two walkers. Both GPUs evaluate a single projection
 plane locally. Each interval adds one sample per walker to the shared SR step.
 Mixed local spins allow paths 1 and 2, plus 3 for KondoGC. Pure spins require 2.
 Real RBM requires path 0 or 1. DH2 and DH4 are supported.
@@ -31,6 +31,7 @@ Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
 Canonical output: zqp_opt.dat (last NSROptItrSmp steps, capped by --steps),
 zqp_final.dat (final step only), zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
+GC also supports NSplitSize=2 for direct SR, including one replay walker.
 GC writes the C history, GC moments and averaged restart. Use --gc-c-replay
 for a single SFMT reference chain. GC intervals are whole multiples of
 Nsite and warmup is a whole number of intervals.";
@@ -180,8 +181,13 @@ fn run_gc(cmd: Command) -> Result<(), String> {
     } else {
         (GcSampling::Xorwow { walkers }, "cuRAND XORWOW")
     };
+    let peer = if m.nsplit_size == 2 {
+        format!("NSplitSize 2\npeer_device {}\n", c.device + 1)
+    } else {
+        String::new()
+    };
     let result = run_gc_opt(c.device, data, &path, c.initial_def, sampling, &cmd.output)?;
-    std::fs::write(cmd.output.join("sampling.txt"),format!("walkers {walkers}\nsteps {}\nwarmup {warmup}\ninterval {interval}\nseed {seed}\nrng {rng}\ndevice {}\nsolver direct\n",c.nsteps,c.device)).map_err(|e|e.to_string())?;
+    std::fs::write(cmd.output.join("sampling.txt"),format!("walkers {walkers}\nsteps {}\nwarmup {warmup}\ninterval {interval}\nseed {seed}\nrng {rng}\ndevice {}\nsolver direct\n{peer}",c.nsteps,c.device)).map_err(|e|e.to_string())?;
     println!(
         "Completed GC Opt with {walkers} walkers and {} steps, energy={:.17e}",
         c.nsteps, result.energy.re

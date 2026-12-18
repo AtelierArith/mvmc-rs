@@ -120,6 +120,11 @@ impl Plan {
             if p.reweight == 1 {
                 fixed += 8 * (samples as u128 + 1);
             }
+            if p.nsplit_size == 2 && samples > 1 {
+                let peer = mvmc_core::parallel::partition_range(samples, 2, 1);
+                fixed +=
+                    8 * (1 + peer.len() as u128 * (2 * (dim + 1) + u128::from(p.reweight == 1)));
+            }
         }
         // Called inside with_kernel_exec, on the context selected by tenferro.
         const OP: &str = "GC memory preflight";

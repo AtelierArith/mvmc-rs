@@ -1,5 +1,8 @@
 //! Resident dense GC optimization. Keep the measured derivative rows in
 //! tenferro tensors through both contractions and the direct SR solve.
+mod split;
+#[cfg(all(test, feature = "two-gpu-tests"))]
+mod split_tests;
 use super::{
     invalid,
     physcal::{upload, Plan},
@@ -7,9 +10,11 @@ use super::{
 };
 use crate::opt;
 use mvmc_core::sr::tenferro::SrProduct;
+use mvmc_core::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
 use std::path::Path;
+use tenferro_ext::raw_exec::raw_exec_counters;
 use tenferro_ext::raw_exec::{
     dot_general_f64_into, with_kernel_exec, with_raw_exec, Arg, DeviceBuffer, RawExec,
 };
@@ -400,35 +405,62 @@ fn optimize(
     output: Option<&Path>,
 ) -> std::result::Result<GcSrStep, String> {
     let plan = sr_plan(&data, sampling)?;
-    let (mut state, mut rng) = plan.initialize(&mut data, namelist, initial)?;
-    let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
-    let (mut sr, mut chain) = with_kernel_exec(backend, "gc.sr.init", |exec| {
-        // The chain preflights both walker storage and dense SR before allocation.
-        let chain = plan.chain(exec, &data, replay)?;
-        Ok((Dense::new(exec, &data, plan.walkers)?, chain))
-    })
-    .map_err(|e| e.to_string())?;
+    let (mut state, rng) = plan.initialize(&mut data, namelist, initial)?;
+    let replay = matches!(sampling, GcSampling::CReplay).then_some(rng);
+    let mut worker = split::Worker::new(backend, &plan, &data, replay.clone())?;
+    if data.modpara.nsplit_size == 2 {
+        let [_, peer] = opt::matching_devices(backend.runtime().device_ordinal())?;
+        return split::with_peer(peer, &plan, data.clone(), replay, |p| {
+            series(
+                backend,
+                &plan,
+                &mut worker,
+                data,
+                &mut state,
+                output,
+                Some(p),
+            )
+        });
+    }
+    series(backend, &plan, &mut worker, data, &mut state, output, None)
+}
+
+fn series(
+    backend: &mut CudaEngine,
+    plan: &Plan,
+    worker: &mut split::Worker,
+    mut data: ExpertModeData,
+    state: &mut VmcOptimizationState,
+    output: Option<&Path>,
+    mut peer: Option<split::Peer>,
+) -> std::result::Result<GcSrStep, String> {
     let steps = data.modpara.nsr_opt_itr_step as usize;
     let window = steps - data.modpara.nsr_opt_itr_smp as usize;
     if let Some(path) = output {
         std::fs::create_dir(path).map_err(|e| e.to_string())?;
     }
     for step in 0..steps {
-        let (v, wc) = with_kernel_exec(backend, "gc.sr.sample", |exec| {
-            plan.run_inner(
-                exec,
-                &data,
-                &state.slater_matrix.slater_elm,
-                &mut chain,
-                step != 0,
-                Some(&sr),
-                |_, _, _, _| Ok(()),
-            )
-        })
-        .map_err(|e| format!("GC sample step {step}: {e}"))?;
+        let before = raw_exec_counters();
+        let group = peer
+            .as_mut()
+            .map(|p| p.start().map(|links| (0, links)))
+            .transpose()?;
+        let local = worker.sample(backend, plan, &data, state, step, group)?;
+        let sr = &mut worker.sr;
+        let (v, wc) = if let Some(p) = &peer {
+            p.finish(backend, sr, local)?
+        } else {
+            local
+        };
         sr.products(backend).map_err(|e| e.to_string())?;
         let parameters = with_raw_exec(backend, "gc.sr.solve", |exec| sr.solve(exec, &data))
             .map_err(|e| format!("GC SR step {step}: {e}"))?;
+        if peer.is_some() && std::env::var_os("MVMC_GPU_SPLIT_METRICS").is_some() {
+            eprintln!(
+                "GC SR step={step} rank=0 total={:?}",
+                raw_exec_counters() - before
+            );
+        }
         state.energy.wc = wc.into();
         state.energy.etot = Complex64::new(v[0], v[1]);
         state.energy.etot2 = v[2].into();
@@ -438,16 +470,16 @@ fn optimize(
         // C writes history with pre-update parameters, and stores the
         // post-update parameters with the same energy in the final window.
         if output.is_some() {
-            mvmc_core::io::output_data(&data, &state, step, output, false)
+            mvmc_core::io::output_data(&data, state, step, output, false)
                 .map_err(|e| e.to_string())?;
         }
         mvmc_core::unpack_parameters(&mut data, &parameters).map_err(|e| e.to_string())?;
         if output.is_some() && step >= window {
-            mvmc_core::io::store_opt_data(&data, &mut state, step - window);
+            mvmc_core::io::store_opt_data(&data, state, step - window);
         }
         if step + 1 == steps {
             if output.is_some() {
-                mvmc_core::io::output_opt_data(&data, &state, output).map_err(|e| e.to_string())?;
+                mvmc_core::io::output_opt_data(&data, state, output).map_err(|e| e.to_string())?;
             }
             return Ok(GcSrStep {
                 energy: state.energy.etot,
@@ -456,13 +488,20 @@ fn optimize(
                 parameters,
             });
         }
-        if data.i_flg_orbital_general == 0 {
-            mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
-        } else {
-            mvmc_core::slater_update::update_slater_elm_fsz(&mut data, &mut state);
+        if let Some(p) = &mut peer {
+            p.parameters = Some(parameters);
         }
+        refresh(&mut data, state);
     }
     unreachable!("validated positive NSROptItrStep")
+}
+
+fn refresh(data: &mut ExpertModeData, state: &mut VmcOptimizationState) {
+    if data.i_flg_orbital_general == 0 {
+        mvmc_core::slater_update::update_slater_elm(data, state);
+    } else {
+        mvmc_core::slater_update::update_slater_elm_fsz(data, state);
+    }
 }
 
 #[cfg(test)]
