@@ -7,8 +7,8 @@ use tenferro_gpu::cuda::CudaDeviceId;
 pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
     let (walkers, _, _) = State::sampling_lengths(model, config)?;
     let p = &model.data.modpara;
-    if walkers < 2 || model.nq < 2 {
-        return Err("NSplitSize=2 requires at least two QP planes and walkers >= 2".into());
+    if walkers < 2 || model.nq == 0 || (model.nq == 1 && p.vmc_calc_mode != 1) {
+        return Err("NSplitSize=2 requires walkers >= 2 and at least one QP plane for PhysCal or two for Opt".into());
     }
     // Model preparation already checks the orbital, update path and local
     // spin combination. Both ranks use the same proposal and decision rules.
@@ -28,7 +28,7 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
             || !matches!(p.lanczos_step, 1 | 2)
             || (p.lanczos_step == 2
                 && (p.lanczos_mode != 1
-                    || p.nex_update_path != 0
+                    || !(p.nex_update_path == 0 || (p.nex_update_path == 2 && model.nq == 1))
                     || model.fsz
                     || model.data.backflow.is_some()
                     || p.reweight != 0
@@ -36,7 +36,7 @@ pub(super) fn validate(model: &Model, config: &OptConfig) -> Result<usize, Strin
             || p.lanczos_estimator_mode != 0
             || ((model.fsz || model.data.backflow.is_some()) && p.lanczos_mode != 1))
     {
-        return Err("NSplitSize=2 Lanczos requires classical PhysCal. Step 1 requires mode 1 for BackFlow or general orbitals and mode 1 or 2 otherwise. Step 2 requires normal path 0 mode 1 without BackFlow, reweighting or guide weights".into());
+        return Err("NSplitSize=2 Lanczos requires classical PhysCal. Step 1 requires mode 1 for BackFlow or general orbitals and mode 1 or 2 otherwise. Step 2 requires normal hopping or single-plane pure-spin exchange in mode 1 without BackFlow, reweighting or guide weights".into());
     }
     walkers
         .checked_mul(model.nq)
@@ -163,13 +163,43 @@ pub(super) fn sample(
     Ok(metrics)
 }
 
+// With one plane, both replicas can advance locally with the ordinary
+// sampler. Keep the endpoint available for the bin reduction.
+pub(super) enum Proposals<'a, 'r, 's> {
+    Local(DeviceExchange),
+    Shared(ExchangeLink<'a, 'r, 's>),
+}
+
+impl Proposals<'_, '_, '_> {
+    pub(super) fn metrics(&self) -> tenferro_ext::raw_exec::ExchangeMetrics {
+        match self {
+            Self::Local(_) => Default::default(),
+            Self::Shared(link) => link.metrics(),
+        }
+    }
+
+    pub(super) fn finish_into_endpoint(self) -> tenferro_tensor::Result<DeviceExchange> {
+        match self {
+            Self::Local(endpoint) => Ok(endpoint),
+            Self::Shared(link) => link.finish_into_endpoint(),
+        }
+    }
+
+    pub(super) fn finish(self) -> tenferro_tensor::Result<()> {
+        self.finish_into_endpoint().map(drop)
+    }
+}
+
 pub(super) fn bind<'a, 'r, 's>(
     exec: &'a RawExec<'r, 's>,
     live: &ResidentInterval,
     endpoint: DeviceExchange,
     owned: Range<usize>,
-) -> tenferro_tensor::Result<ExchangeLink<'a, 'r, 's>> {
+) -> tenferro_tensor::Result<Proposals<'a, 'r, 's>> {
     let g = live.sampler.geom;
+    if g.nqp == 1 {
+        return Ok(Proposals::Local(endpoint));
+    }
     let other = if owned.start == 0 {
         owned.end..g.nqp
     } else {
@@ -177,14 +207,16 @@ pub(super) fn bind<'a, 'r, 's>(
     };
     let stride = g.walkers * (1 + usize::from(live.sampler.complex)) * size_of::<f64>();
     let bytes = |q: Range<usize>| q.start * stride..q.end * stride;
-    endpoint.bind(exec, bytes(owned), bytes(other))
+    endpoint
+        .bind(exec, bytes(owned), bytes(other))
+        .map(Proposals::Shared)
 }
 
 // Reuse the same stream-ordered slots across all windows of a step.
 pub(super) fn advance(
     exec: &RawExec<'_, '_>,
     live: &mut ResidentInterval,
-    link: &mut ExchangeLink<'_, '_, '_>,
+    link: &mut Proposals<'_, '_, '_>,
     owned: Range<usize>,
     packet: &DeviceBuffer,
     lengths: [usize; 2],
@@ -206,6 +238,11 @@ pub(super) fn advance(
                 head
             });
             live.fill_split_tape(exec, chunk, input)?;
+            let Proposals::Shared(link) = link else {
+                live.enqueue_hops_chunk(exec, chunk, done == 0)?;
+                done += chunk;
+                continue;
+            };
             for offset in 0..chunk {
                 live.enqueue_split_hop(
                     exec,

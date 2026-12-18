@@ -610,7 +610,7 @@ impl ResidentInterval {
         self.enqueue_hops_chunk(exec, hops, true)
     }
 
-    fn enqueue_hops_chunk(
+    pub(crate) fn enqueue_hops_chunk(
         &self,
         exec: &RawExec<'_, '_>,
         hops: usize,

@@ -1,4 +1,4 @@
-//! Replay the projected C 1.5.0 configurations in their saved order.
+//! Replay the projected and pure-spin C 1.5.0 configurations in their saved order.
 use super::*;
 use crate::numerical_comparison::{assert_close, assert_numeric_text};
 use crate::opt::physcal::lanczos_tests::second::{fixture, moment, samples};
@@ -6,7 +6,6 @@ use crate::opt::scope_tests::edited_from;
 use std::fs;
 
 const WALKERS: usize = 8;
-const WINDOWS: usize = 32;
 
 fn measure(
     gpu: &mut CudaEngine,
@@ -31,16 +30,28 @@ fn measure(
 #[test]
 #[ignore = "requires two matching CUDA devices for projected C second-step samples"]
 fn two_gpu_lanczos_second_replays_projected_c_bin() {
-    let root = fixture("projected");
-    let labels = samples(&root, WALKERS * WINDOWS);
+    replay("projected", 32, true, 4);
+}
+
+#[test]
+#[ignore = "requires two matching CUDA devices for pure-spin C second-step samples"]
+fn two_gpu_lanczos_second_replays_spin_c_bins() {
+    replay("spin", 64, false, 1);
+    replay("spin_complex", 64, true, 1);
+}
+
+fn replay(case: &str, windows: usize, complex: bool, nq: usize) {
+    let root = fixture(case);
+    let labels = samples(&root, WALKERS * windows);
     let path = edited_from(
         &root.join("namelist.def"),
-        "split-second-c",
-        &[("modpara.def", "NSplitSize     1", "NSplitSize 2")],
+        &format!("split-second-c-{case}"),
+        &[],
     );
+    pl_records::controls(&path, "NSplitSize", 2);
     let config = OptConfig {
         walkers: Some(WALKERS),
-        nsteps: WINDOWS,
+        nsteps: windows,
         warmup: Some(0),
         interval: Some(0),
         seed: Some(79),
@@ -54,8 +65,8 @@ fn two_gpu_lanczos_second_replays_projected_c_bin() {
         true,
     )
     .unwrap();
-    assert!(model.complex);
-    assert_eq!(model.nq, 4);
+    assert_eq!(model.complex, complex);
+    assert_eq!(model.nq, nq);
     validate(&model, &config).unwrap();
     let [root_id, peer] = partition::devices(&config).unwrap();
     let mut gpu = CudaEngine::open(root_id).unwrap();
@@ -78,7 +89,7 @@ fn two_gpu_lanczos_second_replays_projected_c_bin() {
         .write(&worker.live, &values, 0, &out, false)
         .unwrap();
 
-    // Each 16-row support block spans two windows and both devices.
+    // Each support block spans multiple windows and both devices.
     // Use the same #809 bounds as the single-GPU C replay for the sixth
     // degree Gram entries and the conditioned 3x3 solve.
     let read = |dir: &Path, suffix: &str| {
@@ -101,6 +112,25 @@ fn two_gpu_lanczos_second_replays_projected_c_bin() {
             bound,
             exact,
             suffix,
+        );
+    }
+    if case == "spin" {
+        worker.live.model.data.modpara.lanczos_support_mode = 0;
+        let strict = path.with_file_name("strict");
+        fs::create_dir(&strict).unwrap();
+        let error = worker
+            .shard
+            .write(&worker.live, &values, 0, &strict, false)
+            .unwrap_err();
+        assert!(error.contains("power-Lanczos support mismatch"), "{error}");
+        assert_eq!(fs::read_dir(&strict).unwrap().count(), 1);
+        assert_numeric_text(
+            &read(&strict, "ls_support"),
+            &fs::read_to_string(reference.join("strict_support.dat")).unwrap(),
+            2e-12,
+            2e-12,
+            &[0, 1],
+            "spin strict support",
         );
     }
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
