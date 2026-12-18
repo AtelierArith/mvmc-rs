@@ -43,6 +43,30 @@ strict upper triangle into existing scratch without conjugation and leaves
 the original input intact on failure. Colmat produces the true inverse and
 Pfaffian together. Only the sampler negates the inverse on success.
 
+### Grand-canonical CPU cofactors (#1324)
+
+The GC derivative has a different acceptance rule from ordinary sampling.
+[mVMC 1.5.0](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/absolute_pfaffian.c#L600-L650)
+uses the upper-triangle partial ZSKTRF factors to test the smallest pivot
+magnitude divided by the largest matrix entry against `64 n ε`. A tiny
+nonzero pivot can select signed Pfaffian minors even when an inverse exists.
+The [C probe](../../tests/fixtures/gc_1324/README.md) checks regular,
+rank-two and weak-pivot components, including nonzero derivatives at zero
+Pfaffian.
+
+[Colmat 0.36](https://docs.rs/colmat/0.36.0/colmat/linalg/pfaffian/fn.pfaffian_inverse.html)
+reads the strict lower triangle and returns the Pfaffian and inverse.
+It reports zero pivots and arithmetic failures but does not expose the
+scaled minimum pivot from C's upper partial factorization. On the probe's
+weak matrix, colmat returns `-2e-20 - 1e-20i` and a finite inverse with
+an entry of magnitude `1e20`. C chooses `PFONLY` and signed minors. Calling colmat after
+ZSKTRF would repeat the skew factorization. Keep the GC gate and use
+tenferro `inv` on accepted components. Its borrowed inverse feeds
+`dot_general_read_into` for the nonconjugated residual check, then
+`scale_read_into` overwrites that scratch with the cofactors. The diagonal
+is explicitly zeroed. Both derivative paths use column-major scratch and
+retain C's ordered orbital accumulation.
+
 ### Sampled SR-CG output (#1218)
 
 `TenferroSr::cg_local_product` keeps the vector-first contraction from #753.

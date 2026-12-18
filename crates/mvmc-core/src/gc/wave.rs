@@ -7,7 +7,8 @@ use num_complex::Complex64 as C;
 use pfapack::{PivotIndex1Based, SqMat};
 use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{
-    DotGeneralConfig, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+    ContractionScalar, DotGeneralConfig, TensorRead, TensorView, TensorViewMut, TensorWrite,
+    TypedTensorView, TypedTensorViewMut,
 };
 
 /// gc_exact_sum.c compares integer sums of positive and negative binary64
@@ -129,9 +130,12 @@ impl<'a> Wave<'a> {
     /// back to Pf(SlaterElm) by (-1)^(N/2). Label order stays unchanged.
     pub(super) fn occupied(&self, qp: usize, labels: &[usize]) -> Vec<C> {
         let mut x = Vec::with_capacity(labels.len() * labels.len());
+        let slater = self.matrix.slater_elm.qp_slice(qp);
+        let stride = self.matrix.slater_elm.n_site2();
         for &j in labels {
+            let column = &slater[j * stride..(j + 1) * stride];
             for &i in labels {
-                x.push(-self.matrix.slater_elm.get(qp, i, j));
+                x.push(-column[i]);
             }
         }
         x
@@ -159,7 +163,7 @@ impl<'a> Wave<'a> {
         self.pf(labels).norm().ln()
     }
 
-    /// Per-component Pfaffian cofactors. A singular projection component
+    /// Column-major Pfaffian cofactors per component. A singular projection component
     /// can have a nonzero derivative even when its Pfaffian vanishes.
     fn cofactors(&self, engine: &mut SerialEngine, qp: usize, labels: &[usize]) -> Vec<C> {
         let n = labels.len();
@@ -168,11 +172,21 @@ impl<'a> Wave<'a> {
         let (pf, regular) = factor(&mut scratch, n);
         if regular {
             if let Some(tensor) = inverse(engine, &x, n, &mut scratch) {
-                let inv = tensor.host_data().expect("validated CPU inverse");
-                for i in 0..n {
-                    for j in 0..n {
-                        scratch[i * n + j] = if i == j { C::ZERO } else { inv[i + j * n] * pf };
-                    }
+                // Reuse the residual buffer in tenferro's column order. The
+                // skew derivative has an exact zero diagonal even when the
+                // numerical inverse has tiny diagonal entries.
+                engine
+                    .exec(|e| {
+                        let dst = TypedTensorViewMut::from_col_major(&[n, n], &mut scratch)?;
+                        e.scale_read_into(
+                            ContractionScalar::C64(pf),
+                            TensorRead::from_view(TensorView::C64(tensor.as_view())),
+                            TensorWrite::from_view(TensorViewMut::C64(dst)),
+                        )
+                    })
+                    .expect("validated dense CPU cofactor buffers");
+                for diagonal in scratch.iter_mut().step_by(n + 1) {
+                    *diagonal = C::ZERO;
                 }
                 return scratch;
             }
@@ -188,8 +202,8 @@ impl<'a> Wave<'a> {
                 let mut a = self.occupied(qp, &minor);
                 let pf = factor(&mut a, n - 2).0;
                 let value = if (i + j).is_multiple_of(2) { -pf } else { pf };
-                scratch[i * n + j] = value;
-                scratch[j * n + i] = -value;
+                scratch[i + j * n] = value;
+                scratch[j + i * n] = -value;
             }
         }
         scratch
@@ -227,6 +241,7 @@ impl<'a> Wave<'a> {
             };
             let g = self.cofactors(engine, qp, labels);
             buffer.fill(C::ZERO);
+            // Keep the C row-first traversal for repeated orbital indices.
             for (i, &a) in labels.iter().enumerate() {
                 let (u, si) = map(a);
                 for (j, &b) in labels.iter().enumerate() {
@@ -234,7 +249,7 @@ impl<'a> Wave<'a> {
                     let scale = if general { 1. } else { alpha[a / n][b / n] };
                     if scale != 0. {
                         buffer[indices[(u, v)] as usize] +=
-                            g[i * labels.len() + j] * scale * (si * sj * signs[(u, v)]) as f64;
+                            g[i + j * labels.len()] * scale * (si * sj * signs[(u, v)]) as f64;
                     }
                 }
             }
@@ -284,7 +299,6 @@ fn inverse(
         .exec(|e| {
             let a = TypedTensorView::from_col_major(&[n, n], x)?;
             let tensor = a.inv(e)?;
-            let inv = TypedTensorView::from_col_major(&[n, n], tensor.host_data()?)?;
             // Reuse the destroyed Pfaffian factors for A * inv(A), with
             // neither operand conjugated. The caller then writes cofactors.
             let out = TypedTensorViewMut::from_col_major(&[n, n], product)?;
@@ -296,7 +310,7 @@ fn inverse(
             };
             e.dot_general_read_into(
                 a.into_tensor_read()?,
-                inv.into_tensor_read()?,
+                TensorRead::from_view(TensorView::C64(tensor.as_view())),
                 &contract,
                 TensorWrite::from_view(TensorViewMut::C64(out)),
             )?;
@@ -329,6 +343,65 @@ fn acceptable_residual(product: &[C], n: usize, scale: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cofactors_match_c_regular_rank_two_and_weak_projection_components() {
+        // GCComponentGradient in mVMC 1.5 writes logical rows, whereas
+        // tenferro and our cofactor scratch store contiguous columns.
+        let mut rows = include_str!("../../../../tests/fixtures/gc_1324/cofactors.txt").lines();
+        let labels = [2, 0, 3, 1];
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nmp_trans = 1;
+        data.modpara.nsp_gauss_leg = 1;
+        data.para_qp_trans = vec![C::ONE];
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::filled(2, 0));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(2, 1));
+        crate::qp::init_qp_weight(&mut data);
+        let mut engine = SerialEngine::new();
+        let parse = |s: &str| {
+            let (re, im) = s.split_once(' ').unwrap();
+            C::new(re.parse().unwrap(), im.parse().unwrap())
+        };
+        for tail in [
+            [C::new(3., -1.), C::new(2., 2.), C::new(1., 1.)],
+            [C::ZERO; 3],
+            [C::ZERO, C::ZERO, C::from(1e-20)],
+        ] {
+            let mut matrix = SlaterMatrixData::zeros(1, 2, 2, true);
+            let mut upper = [C::new(2., 1.), C::new(1., -2.), C::new(-1., 1.)]
+                .into_iter()
+                .chain(tail);
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    let z = upper.next().unwrap();
+                    matrix.slater_elm.set(0, i, j, z);
+                    matrix.slater_elm.set(0, j, i, -z);
+                }
+            }
+            let wave = Wave::new(&data, &matrix).unwrap();
+            let (state, pf) = rows.next().unwrap().split_once(' ').unwrap();
+            let (actual, regular) = factor(&mut wave.occupied(0, &labels), 4);
+            assert_eq!(regular, state == "INVERSE");
+            let expected = parse(pf);
+            // The 4x4 case uses two complex pivots and a small LU solve.
+            // A relative bound keeps the weak nonzero entries distinguishable
+            // from zero. The singular case has exact zero minors.
+            let tol = 64. * f64::EPSILON;
+            assert!((actual - expected).norm() <= tol * expected.norm());
+            let g = wave.cofactors(&mut engine, 0, &labels);
+            for i in 0..4 {
+                for j in 0..4 {
+                    let expected = parse(rows.next().unwrap());
+                    assert!(
+                        (g[i + j * 4] - expected).norm() <= tol * expected.norm(),
+                        "{state} ({i},{j})"
+                    );
+                }
+            }
+        }
+        assert!(rows.next().is_none());
+    }
 
     #[test]
     fn inverse_preserves_complex_orientation_and_weak_pivots_use_minors() {
