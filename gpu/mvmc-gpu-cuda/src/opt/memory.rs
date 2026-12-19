@@ -68,6 +68,7 @@ impl Budget {
         };
         if m.restart_steps != 0 {
             fixed += super::restart::bytes(m.np, m.restart_steps)?;
+            fixed += 8 * m.sr_dimension() as u128 * m.history_steps as u128;
         }
         if m.data.modpara.nsrcg == 0 {
             fixed += 8 * sr * sr;

@@ -2,12 +2,16 @@
 use super::{
     i, run_model, Arg, DeviceBuffer, Model, OptConfig, OptResult, RawExec, RawModule, State,
 };
+use num_complex::Complex64;
+use tenferro_ext::raw_exec::at8;
 use tenferro_tensor::Result as TensorResult;
 
 /// The C restart record and the two extra diagnostics for the final snapshot.
 #[derive(Debug)]
 pub struct OptRestart {
     pub steps: usize,
+    /// Optional step-major parameters used to sample each step, before SR.
+    pub parameter_history: Option<Vec<Complex64>>,
     /// (real mean, imaginary mean, sample deviation) for E, |E|², then each parameter.
     pub triples: Vec<[f64; 3]>,
     pub final_energy_imag: f64,
@@ -20,12 +24,36 @@ pub fn run_gpu_para_opt_with_restart(
     input: mvmc_core::ExpertInput,
     config: OptConfig,
 ) -> Result<OptResult, String> {
+    collect(input, config, false)
+}
+
+/// Collect pre-update C parameter records as well as the post-update restart.
+pub fn run_gpu_para_opt_with_history(
+    input: mvmc_core::ExpertInput,
+    config: OptConfig,
+) -> Result<OptResult, String> {
+    collect(input, config, true)
+}
+
+fn collect(
+    input: mvmc_core::ExpertInput,
+    config: OptConfig,
+    history: bool,
+) -> Result<OptResult, String> {
     let mut model = Model::prepare_for_execution(input, &config, false, None, true)?;
     let p = &model.data.modpara;
     if !(1..=p.nsr_opt_itr_step).contains(&p.nsr_opt_itr_smp) {
         return Err("expected 1 <= NSROptItrSmp <= NSROptItrStep".into());
     }
     model.restart_steps = config.nsteps.min(p.nsr_opt_itr_smp as usize);
+    if history {
+        let steps = i32::try_from(config.nsteps).map_err(|_| "step count exceeds C int")?;
+        i32::try_from(model.np).map_err(|_| "NPara exceeds C int")?;
+        if 16 * model.np as u128 * steps as u128 > isize::MAX as u128 {
+            return Err("parameter history exceeds host address range".into());
+        }
+        model.history_steps = config.nsteps;
+    }
     run_model(model, config)
 }
 
@@ -40,6 +68,7 @@ pub(super) fn bytes(np: usize, count: usize) -> Result<u128, String> {
 pub(super) struct Window {
     rows: DeviceBuffer,
     summary: DeviceBuffer,
+    history: Option<DeviceBuffer>,
 }
 
 impl Window {
@@ -49,6 +78,9 @@ impl Window {
         }
         let width = model.np + 2;
         Ok(Some(Self {
+            history: (model.history_steps > 0)
+                .then(|| exec.alloc_f64_tensor(&[model.sr_dimension(), model.history_steps]))
+                .transpose()?,
             rows: exec.alloc_f64_tensor(&[2, width, model.restart_steps])?,
             summary: exec.alloc_f64(3 * width + 2)?,
         }))
@@ -65,7 +97,23 @@ impl Window {
         unsafe {
             exec.download(&mut fields, exec.ptr(&self.summary)?)?;
         }
+        let parameter_history = if let Some(history) = &self.history {
+            let mut values = vec![0.; model.sr_dimension() * model.history_steps];
+            // SAFETY: every step filled its column before the final download.
+            unsafe {
+                exec.download(&mut values, exec.ptr(history)?)?;
+            }
+            Some(
+                values
+                    .chunks_exact(model.lanes())
+                    .map(|p| Complex64::new(p[0], if model.complex { p[1] } else { 0. }))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Ok(OptRestart {
+            parameter_history,
             steps: model.restart_steps,
             triples: fields[..len].as_chunks::<3>().0.to_vec(),
             final_energy_imag: fields[len],
@@ -86,6 +134,25 @@ impl State {
         module: &RawModule,
         step: usize,
     ) -> TensorResult<()> {
+        // C vmcmain.c:1409 emits outputData before the SR solve at 1456.
+        // Keep the entire series on device, independently of the restart tail.
+        if let Some(history) = self
+            .buffers
+            .restart
+            .as_ref()
+            .and_then(|w| w.history.as_ref())
+        {
+            let width = self.model.sr_dimension();
+            // SAFETY: the root owns one column per step and a separate live
+            // vector of the same width. Both stay alive through the run.
+            unsafe {
+                exec.copy_device(
+                    at8(exec.ptr(history)?, step * width),
+                    exec.ptr(&self.buffers.parameters)?,
+                    width * 8,
+                )?;
+            }
+        }
         let Some((window, slot)) = self.window(step) else {
             return Ok(());
         };

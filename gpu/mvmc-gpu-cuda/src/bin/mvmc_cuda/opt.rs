@@ -1,14 +1,16 @@
 //! Opt CLI: resolve input controls outside the timed library API, then export
 //! averaged and final parameters in C's six-diagnostic / parameter-triple record layout.
 use mvmc_core::{io::CDouble, InitialDef};
-use mvmc_gpu_cuda::opt::{run_gpu_para_opt_with_restart, OptConfig, OptResult};
+use mvmc_gpu_cuda::opt::{
+    run_gpu_para_opt_with_history, run_gpu_para_opt_with_restart, OptConfig, OptResult,
+};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "usage: mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]
-Options: --walkers N --steps N --seed U32 --device N --warmup N --interval N
+Options: -b --walkers N --steps N --seed U32 --device N --warmup N --interval N
 Without --seed a negative RndSeed selects Unix seconds and prints the seed for reuse.
 Canonical only: --samples-per-walker N (positive, default 1).
 NSplitSize=2 uses --device and the next visible device for real or complex direct Opt
@@ -29,6 +31,7 @@ Canonical sampler matrices use 32 bytes × electrons² × planes per walker
 (64 bytes for complex mode). The startup check reports a lower bound.
 Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 (or one ensemble hop if larger). Projected packets have variable widths.
+-b also writes HEAD_varbin_NNN.dat with each canonical step's pre-SR parameters.
 Canonical output: zqp_opt.dat (last NSROptItrSmp steps, capped by --steps),
 zqp_final.dat (final step only), zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
 GC also supports NSplitSize=2 for direct SR, including one replay walker.
@@ -41,6 +44,7 @@ struct Command {
     output: PathBuf,
     config: OptConfig,
     replay: bool,
+    binary: bool,
 }
 
 impl Command {
@@ -49,7 +53,13 @@ impl Command {
         let mut overrides = Vec::new();
         let mut i = 0;
         let mut replay = false;
+        let mut binary = false;
         while i < args.len() {
+            if args[i] == "-b" {
+                binary = true;
+                i += 1;
+                continue;
+            }
             if args[i].to_string_lossy().starts_with("--") {
                 let flag = args[i].to_str().ok_or("invalid option name")?;
                 if flag == "--gc-c-replay" {
@@ -143,7 +153,11 @@ impl Command {
         if replay && config.walkers != Some(1) {
             return Err("--gc-c-replay requires one walker".into());
         }
+        if binary && m.grand_canonical {
+            return Err("-b requires fixed-particle Opt".into());
+        }
         Ok(Self {
+            binary,
             replay,
             input,
             output: paths[1].clone(),
@@ -207,8 +221,27 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return run_gc(cmd);
     }
     let split = cmd.input.data().modpara.nsplit_size == 2;
-    let result = run_gpu_para_opt_with_restart(cmd.input, cmd.config.clone())?;
+    let binary_name = if cmd.binary {
+        let control = &cmd.input.data().modpara;
+        let head = control.c_data_file_head.as_str();
+        let head = if head.is_empty() { "zvo" } else { head };
+        if Path::new(head).file_name() != Some(head.as_ref()) {
+            return Err("CDataFileHead must be a file prefix within the output directory".into());
+        }
+        Some(format!("{head}_varbin_{:03}.dat", control.n_data_idx_start))
+    } else {
+        None
+    };
+    let execute = if cmd.binary {
+        run_gpu_para_opt_with_history
+    } else {
+        run_gpu_para_opt_with_restart
+    };
+    let result = execute(cmd.input, cmd.config.clone())?;
     write_result(&cmd.output, &cmd.config, &result, split).map_err(|e| e.to_string())?;
+    if let Some(name) = binary_name {
+        write_binary(&cmd.output.join(name), &result).map_err(|e| e.to_string())?;
+    }
     println!(
         "Completed resident Opt: {} walkers, {} samples per step, {} steps; energy={:.17e}",
         result.walkers,
@@ -217,6 +250,28 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         result.energies.last().unwrap()
     );
     Ok(())
+}
+
+fn write_binary(path: &Path, result: &OptResult) -> std::io::Result<()> {
+    let n = result.parameters.len();
+    let steps = result.energies.len();
+    let history = result
+        .restart
+        .as_ref()
+        .and_then(|r| r.parameter_history.as_ref())
+        .filter(|rows| n.checked_mul(steps) == Some(rows.len()))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "incomplete Opt parameter history",
+            )
+        })?;
+    let mut file = BufWriter::new(File::create_new(path)?);
+    mvmc_core::io::write_varbin_header(&mut file, n, steps as i64)?;
+    for row in history.chunks(n.max(1)) {
+        file.write_all(&mvmc_core::io::varbin_para_bytes(row))?;
+    }
+    file.flush()
 }
 
 fn write_result(
@@ -509,10 +564,11 @@ mod tests {
         let mut data = mvmc_expert_parsers::parse_expert_mode_files(input()).unwrap();
         let n = data.count_variational_parameters();
         let real_projection_width = data.projection_layout().dh2_offset;
-        let result = OptResult {
+        let mut result = OptResult {
             energies: vec![-12.25, -12.5, -12.5],
             restart: Some(mvmc_gpu_cuda::opt::OptRestart {
                 steps: 3,
+                parameter_history: None,
                 triples: [
                     [-12.416666666666666, 0., 0.14433756729740643],
                     [160., 0., 2.],
@@ -621,6 +677,21 @@ mod tests {
         );
         assert!(sampling.contains("warmup 0\ninterval 16\nseed 79\nrng cuRAND XORWOW"));
         assert!(write_result(&output, &config, &result, false).is_err());
+        let path = output.join("test_varbin_007.dat");
+        assert!(write_binary(&path, &result).is_err());
+        let rows: Vec<_> = (0..n * 3)
+            .map(|i| num_complex::Complex64::new(i as f64, -(i as f64)))
+            .collect();
+        result.restart.as_mut().unwrap().parameter_history = Some(rows);
+        write_binary(&path, &result).unwrap();
+        let raw = fs::read(path).unwrap();
+        assert_eq!(raw.len(), 8 + 16 * n * 3);
+        assert_eq!(&raw[..4], &(n as i32).to_ne_bytes());
+        assert_eq!(&raw[4..8], &3i32.to_ne_bytes());
+        for (i, entry) in raw[8..].chunks_exact(16).enumerate() {
+            assert_eq!(&entry[..8], &(i as f64).to_ne_bytes());
+            assert_eq!(&entry[8..], &(-(i as f64)).to_ne_bytes());
+        }
         fs::remove_dir_all(output).unwrap();
     }
 
@@ -648,6 +719,105 @@ mod tests {
         let history = fs::read_to_string(output.join("zvo_out.dat")).unwrap();
         assert_eq!(history.lines().count(), 3);
         fs::remove_dir_all(output).unwrap();
+    }
+
+    fn binary_series(ranks: usize, complex: bool) {
+        let root = scratch("varbin");
+        fs::create_dir(&root).unwrap();
+        for entry in fs::read_dir(input().parent().unwrap()).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().is_some_and(|s| s == "def") {
+                fs::copy(&file, root.join(file.file_name().unwrap())).unwrap();
+            }
+        }
+        let modpara = root.join("modpara.def");
+        let controls = fs::read_to_string(&modpara)
+            .unwrap()
+            .replace("NSplitSize     1", &format!("NSplitSize {ranks}"))
+            .replace("NDataIdxStart  1", "NDataIdxStart  7")
+            .replace("NSROptItrSmp   30", "NSROptItrSmp   1");
+        fs::write(modpara, controls).unwrap();
+        if complex {
+            let orbitals = root.join("orbitalidx.def");
+            let contents = fs::read_to_string(&orbitals)
+                .unwrap()
+                .replace("ComplexType          0", "ComplexType 1");
+            fs::write(orbitals, contents).unwrap();
+        }
+        let path = root.join("namelist.def");
+        let out = root.join("out");
+        let args: Vec<OsString> = vec![
+            path.clone().into(),
+            out.clone().into(),
+            "-b".into(),
+            "--steps".into(),
+            "2".into(),
+            "--walkers".into(),
+            "8".into(),
+            "--seed".into(),
+            "79".into(),
+            "--warmup".into(),
+            "0".into(),
+            "--interval".into(),
+            "0".into(),
+        ];
+        let cmd = Command::parse(&args).unwrap();
+        assert_eq!(cmd.input.data().modpara.nsplit_size, ranks as i64);
+        let mut data = mvmc_expert_parsers::parse_expert_mode_files(&path).unwrap();
+        let mut rng = sfmt19937::Sfmt19937Rng::new(79);
+        mvmc_expert_parsers::utils::parameter_init::init_parameter(&mut data, &mut rng).unwrap();
+        mvmc_core::sync::sync_modified_parameter_local(&mut data, true);
+        let initial = mvmc_core::pack_parameters(&data).unwrap();
+        let n = initial.len();
+        let mut config = cmd.config;
+        config.nsteps = 1;
+        let first = run_gpu_para_opt_with_restart(cmd.input, config).unwrap();
+        assert!(first.restart.unwrap().parameter_history.is_none());
+        run(&args).unwrap();
+        let raw = fs::read(out.join("zvo_varbin_007.dat")).unwrap();
+        assert_eq!(raw.len(), 8 + 2 * 16 * n);
+        assert_eq!(&raw[..4], &(n as i32).to_ne_bytes());
+        assert_eq!(&raw[4..8], &2i32.to_ne_bytes());
+        assert!(!out.join("zvo_var_007.dat").exists());
+        assert!(out.join("zqp_opt.dat").is_file());
+        assert!(out.join("zqp_final.dat").is_file());
+        let updated = first
+            .parameters
+            .into_iter()
+            .zip(first.parameters_imag)
+            .map(|(re, im)| num_complex::Complex64::new(re, im));
+        // One row before the first solve, then its post-gauge result.
+        // Compare components at roundoff scale for this repeat of the same solve.
+        for (entry, param) in raw[8..]
+            .chunks_exact(16)
+            .zip(initial.into_iter().chain(updated))
+        {
+            for (bytes, expected) in entry.chunks_exact(8).zip([param.re, param.im]) {
+                let value = f64::from_ne_bytes(bytes.try_into().unwrap());
+                assert!(
+                    (value - expected).abs() <= 32. * f64::EPSILON * (1. + expected.abs()),
+                    "{value} vs {expected}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn opt_binary_pre_sr_history() {
+        for complex in [false, true] {
+            binary_series(1, complex);
+        }
+    }
+
+    #[cfg(feature = "two-gpu-tests")]
+    #[test]
+    #[ignore = "requires two CUDA devices"]
+    fn two_gpu_opt_binary_pre_sr_history() {
+        for complex in [false, true] {
+            binary_series(2, complex);
+        }
     }
 
     #[test]

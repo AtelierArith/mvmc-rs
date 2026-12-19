@@ -72,6 +72,7 @@ pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> 
     let [root_id, peer_id] = partition::devices(&config)?;
     let mut replica = model.clone();
     replica.restart_steps = 0;
+    replica.history_steps = 0;
     let (send, receive) = std::sync::mpsc::sync_channel(0);
     std::thread::scope(|scope| {
         let cfg = &config;

@@ -28,7 +28,7 @@ mod partition;
 pub(crate) use partition::matching_devices;
 mod restart;
 mod split;
-pub use restart::{run_gpu_para_opt_with_restart, OptRestart};
+pub use restart::{run_gpu_para_opt_with_history, run_gpu_para_opt_with_restart, OptRestart};
 #[cfg(test)]
 mod multi_tests;
 #[cfg(test)]
