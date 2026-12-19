@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(raw.len(), 8 + 16 * n * 3);
         assert_eq!(&raw[..4], &(n as i32).to_ne_bytes());
         assert_eq!(&raw[4..8], &3i32.to_ne_bytes());
-        for (i, entry) in raw[8..].chunks_exact(16).enumerate() {
+        for (i, entry) in raw[8..].as_chunks::<16>().0.iter().enumerate() {
             assert_eq!(&entry[..8], &(i as f64).to_ne_bytes());
             assert_eq!(&entry[8..], &(-(i as f64)).to_ne_bytes());
         }
@@ -789,11 +789,13 @@ mod tests {
         // One row before the first solve, then its post-gauge result.
         // Compare components at roundoff scale for this repeat of the same solve.
         for (entry, param) in raw[8..]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .zip(initial.into_iter().chain(updated))
         {
-            for (bytes, expected) in entry.chunks_exact(8).zip([param.re, param.im]) {
-                let value = f64::from_ne_bytes(bytes.try_into().unwrap());
+            for (bytes, expected) in entry.as_chunks::<8>().0.iter().zip([param.re, param.im]) {
+                let value = f64::from_ne_bytes(*bytes);
                 assert!(
                     (value - expected).abs() <= 32. * f64::EPSILON * (1. + expected.abs()),
                     "{value} vs {expected}"

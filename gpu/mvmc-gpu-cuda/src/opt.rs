@@ -241,7 +241,7 @@ impl Default for OptConfig {
 #[derive(Debug)]
 pub struct OptResult {
     pub energies: Vec<f64>,
-    /// Populated only by [`run_gpu_para_opt_with_restart`].
+    /// Populated by [`run_gpu_para_opt_with_restart`] or [`run_gpu_para_opt_with_history`].
     pub restart: Option<OptRestart>,
     /// Real parts of the final parameters (all of them for real inputs).
     pub parameters: Vec<f64>,

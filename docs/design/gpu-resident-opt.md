@@ -17,6 +17,23 @@ is `NVMCInterval * Nsite` proposals per walker; default warmup is
 overrides count proposals, not sweeps. `sampling.txt` records resolved lengths,
 seed, device, solver and cuRAND XORWOW. Output directories must be new.
 
+### Fixed-particle binary parameter history (#1353)
+
+Use `mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR --steps 2 -b` to add
+`HEAD_varbin_NNN.dat`. HEAD is `CDataFileHead` (default `zvo`), and NNN
+is the zero-padded `NDataIdxStart`. Two native 32-bit integers give
+`NPara` and the actual step count including any override. Each step
+contains all parameters in C order as native real and imaginary doubles.
+Real calculations emit zero imaginary components.
+
+C 1.5.0 calls `outputData` before the SR solve in `vmcmain.c`. The first
+record therefore contains the initialized, synchronized parameters.
+The post-update restart files and energy report are unchanged. On one
+or two devices the solver rank copies a column into a tenferro tensor
+before each solve and downloads the history once at completion. Budget
+8 bytes per parameter per step for real models or 16 for complex models
+on the solver device. The default run does not allocate this tensor.
+
 ### Two-device direct Opt (#1244)
 
 With `NSplitSize=2` in modpara, run
