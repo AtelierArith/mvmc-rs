@@ -66,34 +66,6 @@ pub fn calculate_new_pf_m2_complex_flat(
         },
     );
 }
-// All QPs gather the same logical Slater row. Resolve the host tensor
-// once and fold the column stride into the per-electron offsets once.
-#[inline(always)]
-fn slater_row_offsets<'a>(
-    stack: &'a mut [usize; 128],
-    n_elec: usize,
-    n_site: usize,
-    row: usize,
-    width: usize,
-    site: impl Fn(usize) -> i64,
-) -> std::borrow::Cow<'a, [usize]> {
-    let n = 2 * n_elec;
-    let offset = |j| row + width * (site(j) as usize + if j < n_elec { 0 } else { n_site });
-    if n <= stack.len() {
-        for (j, slot) in stack[..n].iter_mut().enumerate() {
-            *slot = offset(j);
-        }
-        std::borrow::Cow::Borrowed(&stack[..n])
-    } else {
-        std::borrow::Cow::Owned((0..n).map(offset).collect())
-    }
-}
-
-fn slater_planes<'a>(slater: &'a SlaterElmFlat<f64>) -> impl Fn(usize) -> &'a [f64] {
-    let stride = slater.n_site2() * slater.n_site2();
-    let data = slater.as_slice();
-    move |qp| &data[qp * stride..(qp + 1) * stride]
-}
 
 // Fill the shared QP offsets in electron order, folding in any virtual
 // hop. The callers initialize only 32 stack slots on small problems.
@@ -664,11 +636,13 @@ pub fn update_m_all_real_flat(
     let n_size = 2 * n_elec;
     let msa = ma + (spin as usize) * n_elec;
     let rsa = ele_idx[msa] as usize + (spin as usize) * n_site;
-    let mut stack = [0; 128];
-    let offsets = slater_row_offsets(&mut stack, n_elec, n_site, rsa, slater_elm.n_site2(), |j| {
-        ele_idx[j]
-    });
-    let plane_of = slater_planes(slater_elm);
+    let stack: &mut [i64] = if n_size <= 32 {
+        &mut [0; 32]
+    } else {
+        &mut [0; 128]
+    };
+    let (skew, offsets, plane_of) =
+        proposal_rows(stack, slater_elm, n_elec, n_site, ele_idx, None, rsa);
     crate::threading::qp_update(
         pf_m,
         inv_m_flat,
@@ -699,8 +673,18 @@ pub fn update_m_all_real_flat(
             let (slt_vec, rest) = storage.split_at_mut(n_size);
             let (vec1, vec2) = rest.split_at_mut(n_size);
             let plane = plane_of(qp);
-            for (slot, &offset) in slt_vec.iter_mut().zip(offsets.iter()) {
-                *slot = plane[offset];
+            // As in the proposal, the row only enters sums starting at +0.
+            // For a verified skew plane the opposite column yields the same
+            // contributions, including the result of adding either zero sign.
+            let entries = slt_vec.iter_mut().zip(offsets.iter());
+            if skew {
+                for (slot, &offset) in entries {
+                    *slot = -plane[offset as usize];
+                }
+            } else {
+                for (slot, &offset) in entries {
+                    *slot = plane[offset as usize];
+                }
             }
             let base = 0;
             update_one_real(base, msa, window, slt_vec, vec1, vec2, n_size, pf);
@@ -1286,8 +1270,42 @@ fn update_one_real_scalar(
     }
 }
 
-/// AVX2 evaluates independent elements of one column in parallel. The outer contraction
-/// order and all mul/sub/add operations remain the scalar C algorithm; no FMA.
+/// Contract V groups of four independent rows. The sum for each row starts
+/// at +0 and visits the columns in C order, without fused multiply-add.
+///
+/// # Safety
+/// AVX2 must be available. The caller provides an n by n column-major
+/// matrix with n = slt.len() and at least 4 * V rows starting at `first`
+/// in both the matrix and the output.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn contract_real_rows<const V: usize>(
+    inv: &[f64],
+    slt: &[f64],
+    out: &mut [f64],
+    first: usize,
+) {
+    use std::arch::x86_64::*;
+    let sign = _mm256_set1_pd(-0.0);
+    let mut sums = [_mm256_setzero_pd(); V];
+    let mut column = inv.as_ptr().add(first);
+    for &value in slt {
+        let s = _mm256_set1_pd(value);
+        for (k, sum) in sums.iter_mut().enumerate() {
+            let x = _mm256_loadu_pd(column.add(4 * k));
+            *sum = _mm256_add_pd(*sum, _mm256_mul_pd(_mm256_xor_pd(x, sign), s));
+        }
+        // Only the final unused advance can leave the allocation.
+        column = column.wrapping_add(slt.len());
+    }
+    let dst = out.as_mut_ptr().add(first);
+    for (k, sum) in sums.into_iter().enumerate() {
+        _mm256_storeu_pd(dst.add(4 * k), sum);
+    }
+}
+
+/// The two stages keep the scalar operation order within every element.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn update_one_real_avx2(
@@ -1300,51 +1318,21 @@ unsafe fn update_one_real_avx2(
     pf: &mut f64,
 ) {
     use std::arch::x86_64::*;
-    assert!(inv.len() >= n * n && slt_vec.len() >= n && vec1.len() >= n);
-    // vec1[i] = sum_j -inv[i + n*j] * slt[j], accumulated from +0.0 in increasing j for
-    // every element, exactly as the column-by-column C loop. Holding a block of
-    // vec1 in registers across all columns (instead of loading and storing vec1
-    // for each column) keeps that per-element order and is bitwise identical.
-    // Advance the column pointer by its fixed stride. Only the final,
-    // unused advance can leave the allocation, so use wrapping_add.
-    let column0 = inv.as_ptr();
-    let sign = _mm256_set1_pd(-0.0);
+    assert!(n > 0 && n.checked_mul(n) == Some(inv.len()));
+    assert!(slt_vec.len() == n && vec1.len() == n && vec2.len() == n);
+    // Process 32 rows per traversal to reuse the Slater broadcasts and
+    // make longer contiguous reads. Each smaller block fits within n.
     let mut i = 0;
-    while i + 16 <= n {
-        let (mut a0, mut a1) = (_mm256_setzero_pd(), _mm256_setzero_pd());
-        let (mut a2, mut a3) = (_mm256_setzero_pd(), _mm256_setzero_pd());
-        let mut c = column0.add(i);
-        for &slt in &slt_vec[..n] {
-            // Elements i..i+16 of column j lie within the n*n matrix slice.
-            // Toggle the sign before multiplication, matching the scalar
-            // unary minus including zero.
-            let s = _mm256_set1_pd(slt);
-            let x0 = _mm256_xor_pd(_mm256_loadu_pd(c), sign);
-            let x1 = _mm256_xor_pd(_mm256_loadu_pd(c.add(4)), sign);
-            let x2 = _mm256_xor_pd(_mm256_loadu_pd(c.add(8)), sign);
-            let x3 = _mm256_xor_pd(_mm256_loadu_pd(c.add(12)), sign);
-            a0 = _mm256_add_pd(a0, _mm256_mul_pd(x0, s));
-            a1 = _mm256_add_pd(a1, _mm256_mul_pd(x1, s));
-            a2 = _mm256_add_pd(a2, _mm256_mul_pd(x2, s));
-            a3 = _mm256_add_pd(a3, _mm256_mul_pd(x3, s));
-            c = c.wrapping_add(n);
-        }
-        let out = vec1.as_mut_ptr().add(i);
-        _mm256_storeu_pd(out, a0);
-        _mm256_storeu_pd(out.add(4), a1);
-        _mm256_storeu_pd(out.add(8), a2);
-        _mm256_storeu_pd(out.add(12), a3);
+    while i + 32 <= n {
+        contract_real_rows::<8>(inv, slt_vec, vec1, i);
+        i += 32;
+    }
+    if i + 16 <= n {
+        contract_real_rows::<4>(inv, slt_vec, vec1, i);
         i += 16;
     }
     while i + 4 <= n {
-        let mut a = _mm256_setzero_pd();
-        let mut c = column0.add(i);
-        for &slt in &slt_vec[..n] {
-            let x = _mm256_xor_pd(_mm256_loadu_pd(c), sign);
-            a = _mm256_add_pd(a, _mm256_mul_pd(x, _mm256_set1_pd(slt)));
-            c = c.wrapping_add(n);
-        }
-        _mm256_storeu_pd(vec1.as_mut_ptr().add(i), a);
+        contract_real_rows::<1>(inv, slt_vec, vec1, i);
         i += 4;
     }
     for k in i..n {
@@ -1360,22 +1348,41 @@ unsafe fn update_one_real_avx2(
     for (v2, &x) in vec2.iter_mut().zip(&inv[msa * n..(msa + 1) * n]) {
         *v2 = x * inv_vec1_a;
     }
-    for (msi, column) in inv.chunks_exact_mut(n).enumerate() {
-        let v1i = _mm256_set1_pd(vec1[msi]);
-        let v2i = _mm256_set1_pd(vec2[msi]);
-        let lanes = n / 4;
-        for chunk in 0..lanes {
+    // A four-column group shares each pair of vector loads. All delta
+    // terms use the completed vec1 and vec2. Each inverse entry is updated
+    // independently, then its row correction precedes the column correction.
+    let full = n / 4 * 4;
+    let mut groups = inv.chunks_exact_mut(4 * n);
+    for (group, columns) in groups.by_ref().enumerate() {
+        let first = group * 4;
+        let left: [_; 4] = std::array::from_fn(|k| _mm256_set1_pd(vec1[first + k]));
+        let right: [_; 4] = std::array::from_fn(|k| _mm256_set1_pd(vec2[first + k]));
+        for chunk in 0..n / 4 {
             let j = chunk * 4;
-            let x = _mm256_loadu_pd(column.as_ptr().add(j));
             let v1 = _mm256_loadu_pd(vec1.as_ptr().add(j));
             let v2 = _mm256_loadu_pd(vec2.as_ptr().add(j));
-            let delta = _mm256_sub_pd(_mm256_mul_pd(v1i, v2), _mm256_mul_pd(v1, v2i));
-            _mm256_storeu_pd(column.as_mut_ptr().add(j), _mm256_add_pd(x, delta));
+            for k in 0..4 {
+                // j+4 <= n and this slice holds exactly four columns.
+                let p = columns.as_mut_ptr().add(k * n + j);
+                let x = _mm256_loadu_pd(p);
+                let delta = _mm256_sub_pd(_mm256_mul_pd(left[k], v2), _mm256_mul_pd(v1, right[k]));
+                _mm256_storeu_pd(p, _mm256_add_pd(x, delta));
+            }
         }
-        for k in lanes * 4..n {
-            column[k] += vec1[msi] * vec2[k] - vec1[k] * vec2[msi];
+        for k in 0..4 {
+            let col = first + k;
+            for r in 0..n % 4 {
+                let j = full + r;
+                columns[k * n + j] += vec1[col] * vec2[j] - vec1[j] * vec2[col];
+            }
+            columns[k * n + msa] -= vec2[col];
         }
-        column[msa] -= vec2[msi];
+    }
+    for (col, column) in (full..n).zip(groups.into_remainder().chunks_exact_mut(n)) {
+        for (j, x) in column.iter_mut().enumerate() {
+            *x += vec1[col] * vec2[j] - vec1[j] * vec2[col];
+        }
+        column[msa] -= vec2[col];
     }
     for (x, &v2) in inv[msa * n..(msa + 1) * n].iter_mut().zip(vec2.iter()) {
         *x += v2;
@@ -2179,67 +2186,96 @@ mod tests {
     #[test]
     fn real_update_inline_and_heap_workspaces_match_scalar_reference() {
         let mut seed = 19;
-        for n_size in [4, 64, 128, 130] {
-            let n_elec = n_size / 2;
-            let n_site = n_size;
-            let n_qp = 2;
-            let stride = n_size * n_size + 1;
-            let mut slater = SlaterElmFlat::<f64>::zeros(n_qp, n_site);
+        for n in [4, 64, 128, 130] {
+            let mut slater = SlaterElmFlat::<f64>::zeros(2, n);
             for value in slater.as_mut_slice() {
                 *value = pseudo_random(&mut seed);
             }
-            let mut ele_idx: Vec<i64> = (0..n_size).map(|i| (i % n_elec) as i64).collect();
-            let ma = n_elec - 1;
-            ele_idx[ma] = (n_site - 1) as i64;
-            let mut actual: Vec<f64> = (0..n_qp * stride)
-                .map(|_| pseudo_random(&mut seed))
+            check_accepted_hop(&slater, n, 0, &mut seed);
+        }
+    }
+
+    #[test]
+    fn accepted_hop_uses_logical_rows_for_both_spins_after_skew_changes() {
+        let mut seed = 29;
+        for n in [14, 16, 18, 32, 34, 128, 130, 256] {
+            let mut slater = SlaterElmFlat::<f64>::zeros(2, n);
+            for qp in 0..2 {
+                for j in 0..2 * n {
+                    for i in 0..j {
+                        let x = pseudo_random(&mut seed);
+                        slater.set(qp, i, j, x);
+                        slater.set(qp, j, i, -x);
+                    }
+                }
+            }
+            for spin in [0, 1] {
+                check_accepted_hop(&slater, n, spin, &mut seed);
+                // Break skew symmetry in the row read by the accepted hop.
+                let row = n - 1 + spin as usize * n;
+                let value = slater.get(1, row, 0);
+                slater.set(1, row, 0, value + 1.0);
+                check_accepted_hop(&slater, n, spin, &mut seed);
+                slater.set(1, row, 0, value);
+            }
+        }
+    }
+
+    fn check_accepted_hop(slater: &SlaterElmFlat<f64>, n_size: usize, spin: u8, seed: &mut u64) {
+        let n_elec = n_size / 2;
+        let n_site = n_size;
+        let n_qp = slater.n_qp_full();
+        let stride = n_size * n_size + 1;
+        let mut ele_idx: Vec<i64> = (0..n_size).map(|i| (i % n_elec) as i64).collect();
+        let ma = n_elec - 1;
+        let msa = ma + spin as usize * n_elec;
+        ele_idx[msa] = (n_site - 1) as i64;
+        let mut actual: Vec<f64> = (0..n_qp * stride).map(|_| pseudo_random(seed)).collect();
+        let mut expected = actual.clone();
+        let mut pf_actual = vec![1.25; n_qp];
+        let mut pf_expected = pf_actual.clone();
+        for qp in 0..n_qp {
+            let row = ele_idx[msa] as usize + spin as usize * n_site;
+            let slt: Vec<f64> = (0..n_size)
+                .map(|j| {
+                    let col = ele_idx[j] as usize + if j < n_elec { 0 } else { n_site };
+                    slater.get(qp, row, col)
+                })
                 .collect();
-            let mut expected = actual.clone();
-            let mut pf_actual = vec![1.25; n_qp];
-            let mut pf_expected = pf_actual.clone();
-            for qp in 0..n_qp {
-                let row = ele_idx[ma] as usize;
-                let slt: Vec<f64> = (0..n_size)
-                    .map(|j| {
-                        let col = ele_idx[j] as usize + if j < n_elec { 0 } else { n_site };
-                        slater.get(qp, row, col)
-                    })
-                    .collect();
-                reference_update_one_real(
-                    ma,
-                    &mut expected[qp * stride..qp * stride + n_size * n_size],
-                    &slt,
-                    n_size,
-                    &mut pf_expected[qp],
-                );
-            }
-            update_m_all_real_flat(
-                ma,
-                0,
-                &ele_idx,
-                &slater,
-                &mut actual,
-                stride,
-                &mut pf_actual,
-                0,
-                n_qp,
-                n_site,
-                n_elec,
+            reference_update_one_real(
+                msa,
+                &mut expected[qp * stride..qp * stride + n_size * n_size],
+                &slt,
+                n_size,
+                &mut pf_expected[qp],
             );
-            // No reordered arithmetic: a small roundoff budget, not a statistical comparison.
-            for (a, b) in actual
-                .iter()
-                .zip(&expected)
-                .chain(pf_actual.iter().zip(&pf_expected))
-            {
-                crate::numerical_comparison::assert_close(
-                    *a,
-                    *b,
-                    64.0 * f64::EPSILON,
-                    64.0 * f64::EPSILON,
-                    "private update workspace",
-                );
-            }
+        }
+        update_m_all_real_flat(
+            ma,
+            spin,
+            &ele_idx,
+            slater,
+            &mut actual,
+            stride,
+            &mut pf_actual,
+            0,
+            n_qp,
+            n_site,
+            n_elec,
+        );
+        // The index-based reference follows the C order. Keep the existing roundoff bound.
+        for (a, b) in actual
+            .iter()
+            .zip(&expected)
+            .chain(pf_actual.iter().zip(&pf_expected))
+        {
+            crate::numerical_comparison::assert_close(
+                *a,
+                *b,
+                64.0 * f64::EPSILON,
+                64.0 * f64::EPSILON,
+                "private update workspace",
+            );
         }
     }
 }
