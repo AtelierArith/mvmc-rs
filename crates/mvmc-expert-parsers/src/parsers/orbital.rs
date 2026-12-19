@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+use crate::index_table::pair_slot;
 use crate::types::OrbitalTerm;
 use crate::utils::file::read_def_file;
 
@@ -266,7 +267,8 @@ pub(crate) fn parse_gc_anti(
         if !antiperiodic {
             term.sign = 1;
         }
-        if std::mem::replace(&mut seen[(term.site1 * nsite + term.site2) as usize], true) {
+        let slot = pair_slot(nsite as usize, term.site1 as usize, term.site2 as usize);
+        if std::mem::replace(&mut seen[slot], true) {
             return Err(invalid("duplicate GC anti-parallel orbital pair"));
         }
     }

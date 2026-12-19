@@ -1,5 +1,6 @@
 //! C v1.5.0 backflow.c definition readers and geometry checks.
 
+use crate::index_table::pair_slot;
 use crate::utils::parameter_init::all_complex_flag;
 use crate::{Backflow, BackflowBond, ExpertModeData};
 use std::collections::HashSet;
@@ -125,7 +126,7 @@ fn read_bf(content: &str, bf: &mut Backflow, complex: bool) -> Result<(), String
             if index(fields.next())? != 0 {
                 return Err("nonzero BF group".into());
             }
-            let slot = position(i, a)? * bonds + position(j, b)?;
+            let slot = pair_slot(bonds, position(i, a)?, position(j, b)?);
             if seen[slot] {
                 return Err("duplicated BF entry".into());
             }
