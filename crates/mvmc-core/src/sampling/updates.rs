@@ -68,6 +68,7 @@ pub fn calculate_new_pf_m2_complex_flat(
 }
 // All QPs gather the same logical Slater row. Resolve the host tensor
 // once and fold the column stride into the per-electron offsets once.
+#[inline(always)]
 fn slater_row_offsets<'a>(
     stack: &'a mut [usize; 128],
     n_elec: usize,
@@ -92,6 +93,90 @@ fn slater_planes<'a>(slater: &'a SlaterElmFlat<f64>) -> impl Fn(usize) -> &'a [f
     let stride = slater.n_site2() * slater.n_site2();
     let data = slater.as_slice();
     move |qp| &data[qp * stride..(qp + 1) * stride]
+}
+
+// The same occupied indices apply to each QP. Fill the two spin
+// sectors separately, then patch the one virtual hop if needed.
+#[inline]
+fn proposal_rows<'a, 'b>(
+    stack: &'a mut [usize],
+    slater: &'b SlaterElmFlat<f64>,
+    n_elec: usize,
+    n_site: usize,
+    ele_idx: &[i64],
+    moved: Option<(usize, i64)>,
+    row: usize,
+) -> (
+    bool,
+    std::borrow::Cow<'a, [usize]>,
+    impl Fn(usize) -> &'b [f64],
+) {
+    let skew = slater.skew_for_proposals();
+    let width = slater.n_site2();
+    let data = slater.as_slice();
+    let (base, len) = if skew {
+        (row * width, width)
+    } else {
+        (0, width * width)
+    };
+    let plane_of = move |q| {
+        let start = q * width * width + base;
+        &data[start..start + len]
+    };
+    let n = 2 * n_elec;
+    let fill = |buf: &mut [usize]| {
+        let (up, down) = buf.split_at_mut(n_elec);
+        for (dst, &x) in up.iter_mut().zip(&ele_idx[..n_elec]) {
+            *dst = x as usize;
+        }
+        for (dst, &x) in down.iter_mut().zip(&ele_idx[n_elec..n]) {
+            *dst = x as usize + n_site;
+        }
+        if let Some((j, site)) = moved.filter(|&(j, _)| j < n) {
+            buf[j] = site as usize + if j < n_elec { 0 } else { n_site };
+        }
+        if !skew {
+            for x in buf {
+                *x = row + width * *x;
+            }
+        }
+    };
+    let offsets = if n <= stack.len() {
+        fill(&mut stack[..n]);
+        std::borrow::Cow::Borrowed(&stack[..n])
+    } else {
+        let mut v = vec![0; n];
+        fill(&mut v);
+        std::borrow::Cow::Owned(v)
+    };
+    (skew, offsets, plane_of)
+}
+
+// The occupied labels are irregular, so a tenferro gather would materialize
+// all selected entries. Fold them directly from the tensor's host storage
+// in C electron order, with an explicit minus sign for a skew column.
+#[inline(always)]
+fn proposal_dot<const N: usize>(
+    skew: bool,
+    offsets: &[usize],
+    invs: [&[f64]; N],
+    planes: [&[f64]; N],
+) -> [f64; N] {
+    let mut ratio = [0.; N];
+    if skew {
+        for (j, &offset) in offsets.iter().enumerate() {
+            for k in 0..N {
+                ratio[k] -= invs[k][j] * planes[k][offset];
+            }
+        }
+    } else {
+        for (j, &offset) in offsets.iter().enumerate() {
+            for k in 0..N {
+                ratio[k] += invs[k][j] * planes[k][offset];
+            }
+        }
+    }
+    ratio
 }
 
 /// Real normal-mode `calculate_new_pf_m2_real!`.
@@ -120,10 +205,8 @@ pub fn calculate_new_pf_m2_real_flat(
     let end = qp_end.min(pf_m.len());
     // Column of the Slater row for every electron slot (same for all QPs).
     let mut stack = [0; 128];
-    let offsets = slater_row_offsets(&mut stack, n_elec, n_site, rsa, slater_elm.n_site2(), |j| {
-        ele_idx[j]
-    });
-    let plane_of = slater_planes(slater_elm);
+    let (skew, offsets, plane_of) =
+        proposal_rows(&mut stack, slater_elm, n_elec, n_site, ele_idx, None, rsa);
     let inv_of = |qp: usize| {
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
@@ -148,12 +231,7 @@ pub fn calculate_new_pf_m2_real_flat(
                     inv_of(first + 2),
                     inv_of(first + 3),
                 ];
-                let mut ratio = [0.0_f64; BLOCK];
-                for (msj, &offset) in offsets.iter().enumerate() {
-                    for k in 0..BLOCK {
-                        ratio[k] += invs[k][msj] * planes[k][offset];
-                    }
-                }
+                let ratio = proposal_dot(skew, &offsets, invs, planes);
                 for k in 0..BLOCK {
                     out[k] = -ratio[k] * pf_m[first + k];
                 }
@@ -161,10 +239,7 @@ pub fn calculate_new_pf_m2_real_flat(
                 for (k, slot) in out.iter_mut().enumerate() {
                     let qp = first + k;
                     let (plane, inv) = (plane_of(qp), inv_of(qp));
-                    let mut ratio = 0.0;
-                    for (msj, &offset) in offsets.iter().enumerate() {
-                        ratio += inv[msj] * plane[offset];
-                    }
+                    let [ratio] = proposal_dot(skew, &offsets, [inv], [plane]);
                     *slot = -ratio * pf_m[qp];
                 }
             }
@@ -205,15 +280,15 @@ pub fn calculate_new_pf_m2_ip_real_flat(
     };
     let rsa = site_of(msa) as usize + (spin as usize) * n_site;
     let mut stack = [0; 128];
-    let offsets = slater_row_offsets(
+    let (skew, offsets, plane_of) = proposal_rows(
         &mut stack,
+        slater_elm,
         n_elec,
         n_site,
+        ele_idx,
+        Some(moved),
         rsa,
-        slater_elm.n_site2(),
-        site_of,
     );
-    let plane_of = slater_planes(slater_elm);
     let inv_of = |qp: usize| {
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
@@ -237,12 +312,7 @@ pub fn calculate_new_pf_m2_ip_real_flat(
                 inv_of(first + 2),
                 inv_of(first + 3),
             ];
-            let mut ratio = [0.0_f64; BLOCK];
-            for (msj, &offset) in offsets.iter().enumerate() {
-                for k in 0..BLOCK {
-                    ratio[k] += invs[k][msj] * planes[k][offset];
-                }
-            }
+            let ratio = proposal_dot(skew, &offsets, invs, planes);
             for k in 0..BLOCK {
                 new_pf[k] = -ratio[k] * pf_m[first + k];
             }
@@ -250,10 +320,7 @@ pub fn calculate_new_pf_m2_ip_real_flat(
             for (k, slot) in new_pf[..count].iter_mut().enumerate() {
                 let qp = first + k;
                 let (plane, inv) = (plane_of(qp), inv_of(qp));
-                let mut ratio = 0.0;
-                for (msj, &offset) in offsets.iter().enumerate() {
-                    ratio += inv[msj] * plane[offset];
-                }
+                let [ratio] = proposal_dot(skew, &offsets, [inv], [plane]);
                 *slot = -ratio * pf_m[qp];
             }
         }
@@ -1627,6 +1694,76 @@ fn two_hop_bilinear_fsz_real(inv: &[f64], base: usize, n: usize, a: &[f64], b: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skew_proposals_follow_logical_rows_after_mutation() {
+        let mut slater = SlaterElmFlat::<f64>::zeros(5, 5);
+        for qp in 0..5 {
+            for i in 0..10 {
+                for j in 0..10 {
+                    slater.set(qp, i, j, (i as f64 - j as f64) / (10 + qp) as f64);
+                }
+            }
+        }
+        let inv: Vec<_> = (0..85).map(|i| (i % 9) as f64 / 10.).collect();
+        let check = |table: &SlaterElmFlat<f64>| {
+            let mut out = [0.; 5];
+            calculate_new_pf_m2_real_flat(
+                1,
+                1,
+                &mut out,
+                &[4, 0, 3, 2],
+                table,
+                &inv,
+                17,
+                &[1.; 5],
+                0,
+                5,
+                5,
+                2,
+            );
+            let fused = calculate_new_pf_m2_ip_real_flat(
+                1,
+                1,
+                (3, 2),
+                &[4, 0, 3, 1],
+                table,
+                &inv,
+                17,
+                &[1.; 5],
+                &[Complex64::new(1., 0.); 5],
+                5,
+                2,
+            );
+            let mut total = 0.;
+            // Four bounded products per QP and five additions for the overlap.
+            let near =
+                |x: f64, y: f64| assert!((x - y).abs() <= 32. * f64::EPSILON * (1. + y.abs()));
+            for (q, &got) in out.iter().enumerate() {
+                let mut ratio = 0.;
+                for (j, col) in [4, 0, 8, 7].into_iter().enumerate() {
+                    ratio += inv[17 * q + 12 + j] * table.get(q, 7, col);
+                }
+                near(got, -ratio);
+                total -= ratio;
+            }
+            near(fused, total);
+        };
+        assert!(slater.skew_for_proposals());
+        check(&slater);
+        let mut copy = slater.clone();
+        copy.set(4, 7, 4, 0.75);
+        assert!(!copy.skew_for_proposals());
+        check(&copy);
+        assert!(slater.skew_for_proposals());
+        slater.qp_slice_mut(0)[0] = 1.;
+        assert!(!slater.skew_for_proposals());
+        slater.as_mut_slice()[0] = -0.;
+        assert!(slater.skew_for_proposals());
+        slater.set(0, 1, 0, f64::INFINITY);
+        slater.set(0, 0, 1, f64::NEG_INFINITY);
+        assert!(!slater.skew_for_proposals());
+    }
+
     /// Straight indexed transcription of the pre-#207 kernels (the C loop order); the
     /// slice-based and QP-blocked versions must reproduce them bit for bit.
     fn reference_update_one_real(
