@@ -21,7 +21,7 @@ runs:
         EXPECTED_ARCH: ${{ inputs.arch }}
       shell: bash
       run: test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
-    - name: Install Linux numerical libraries and MPI
+    - name: Install Linux MPI dependencies
       if: runner.os == 'Linux'
       shell: bash
       run: |
@@ -32,13 +32,12 @@ runs:
           sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
         fi
         sudo apt-get "${sources[@]}" update --error-on=any
-        sudo apt-get "${sources[@]}" install -y libopenblas-dev liblapack-dev libclang-dev libmpich-dev mpich pkg-config
-    - name: Install macOS numerical libraries and MPI
+        sudo apt-get "${sources[@]}" install -y libclang-dev libmpich-dev mpich pkg-config
+    - name: Install macOS MPI dependencies
       if: runner.os == 'macOS'
       shell: bash
       run: |
-        brew install openblas mpich
-        echo "PKG_CONFIG_PATH=$(brew --prefix openblas)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+        brew install mpich
         echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
     - uses: dtolnay/rust-toolchain@stable
       with:
@@ -79,6 +78,4 @@ runs:
         uname -a
         rustc -Vv
         if command -v cargo-nextest >/dev/null; then cargo nextest --version; fi
-        pkg-config --modversion openblas
-        echo "Requested OpenBLAS core: $OPENBLAS_CORETYPE"
         mpicc -show

@@ -1,6 +1,6 @@
 //! Compare complete Pfaffian/inverse rebuilds with reusable scratch.
-//! Run with OPENBLAS_NUM_THREADS=1 cargo run --release -p pfapack
-//! --example faer_rebuild_bench --features 'faer-backend blas-backend'.
+//! Run with cargo run --release -p pfapack
+//! --example faer_rebuild_bench --features 'faer-backend'.
 
 #[cfg(feature = "faer-backend")]
 fn main() {

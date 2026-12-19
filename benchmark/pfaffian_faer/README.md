@@ -1,5 +1,11 @@
 # Pfaffian backend measurements (#731)
 
+See the [#1372 CPU comparison](rust-only-1372.md) for the transition to Rust kernels.
+
+The timings below predate #1372. Current builds use Rust triangular kernels
+for the PfaPack baseline. To reproduce the OpenBLAS baseline, use the
+original revision and feature flags recorded with the measurement.
+
 For the subsequent CUDA optimization relative to the merged #732 baseline,
 see [the #733 report](../gpu_followup_733/README.md). It adds about 1.095x
 complex Opt and 1.094x complex PhysCal throughput on the recorded RTX 3060
@@ -105,7 +111,7 @@ example. Each run warms up once and times calls for at least 250 ms.
 | c64 | 512 | 119240.671 | 37989.011 | 3.14 |
 
 ```sh
-cargo build --release -p pfapack --example faer_rebuild_bench --features 'faer-backend blas-backend'
+cargo build --release -p pfapack --example faer_rebuild_bench --features 'faer-backend'
 for sample in 1 2 3; do
     OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 27 target/release/examples/faer_rebuild_bench
 done
@@ -181,7 +187,7 @@ t4a-faer is the registry release 0.32.0.
 
 ```sh
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cargo run --release -p pfapack \
-  --example faer_rebuild_bench --features 'faer-backend blas-backend'
+  --example faer_rebuild_bench --features 'faer-backend'
 ```
 
 `cpu-rebuild-probe-20261111.csv` compares the existing BLAS-enabled

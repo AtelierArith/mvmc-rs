@@ -33,7 +33,13 @@ A user manual that starts from the theory (variational Monte Carlo, the Pfaffian
 
 ## Quick start
 
-The reference implementations under `extern/` are git submodules. Initialize them after cloning (or clone with `--recursive`), otherwise the reference/parity tests and the Julia/C comparison tooling cannot find their sources:
+The Rust workspace builds and tests without external BLAS or LAPACK.
+Install a stable Rust toolchain and Cargo Nextest. The optional MPI feature
+requires MPI and libclang. Live C and Julia comparisons have their own
+[native dependencies](docs/DEVELOPMENT.md#reference-runner-setup-julia-and-c).
+
+Normal Rust tests use committed fixtures. For live comparisons against Julia or C,
+initialize the reference implementations under `extern/` after cloning (or clone with `--recursive`).
 
 ```bash
 git submodule update --init --recursive
@@ -224,39 +230,18 @@ cargo run -p xtask -- bench-hubbard --steps 300 --reps 3 --warmups 1 --threads 1
 
 The committed Expert inputs live in `benchmark/hubbard_chain/inputs/` with their `StdFace.def` and provenance (see `benchmark/hubbard_chain/README.md`), so no C/StdFace rebuild is needed. Unlike `bench-julia`, this task invokes the Rust `mvmc-cli` binary and matches the two sides on the internal `run_para_opt_from_namelist` wall clock (Julia JIT and process startup are excluded). It writes per-repetition CSV (`target/bench/hubbard_chain.csv`) and a Markdown report (`target/bench/hubbard_chain_report.md`) with median timings, `speedup = julia / rust`, and full-precision `|ΔE|` per size.
 
-## pfapack BLAS backend
+## CPU linear algebra
 
-`crates/pfapack` ships two interchangeable kernel implementations selected at compile time:
-
-| Feature | Default | Rank-2 update (`pfaffian_ltl!`) | `dsktf2` rank-2 | trtri / trmm | scal | Bit parity vs Julia |
-|---|---|---|---|---|---|---|
-| (none) | standalone pfapack only | scalar | scalar (upper-triangular only) | scalar | scalar | deterministic scalar reference; may differ from Julia |
-| `blas-backend` | mvmc-core / CLI | `dger` / `zgeru` ×2 | scalar (preserves lower triangle) | `dtrtri` / `dtrmm` (`ztrtri` / `ztrmm`) | `dscal` / `zscal` | exact-bit gates against Julia 1.13.1 |
-
-Why a hybrid in BLAS mode? Julia's `julia_dsktf2!` itself replaces `BLAS.ger!` with an upper-triangle-only scalar loop because the LTL output contract preserves the strict lower triangle. We mirror that operation order so the `tests/fixtures/pfapack/` golden diff passes in both backends. The dense Pfaffian rank-2 update, the unit-upper trtri, and the trmm Mᵀ · A pass are the actual hot path for `vmc_sampling` and are dispatched to BLAS.
-
-The optimizer always enables the BLAS/LAPACK backend, including small matrices. Scalar shortcuts can change the inputs to SR-CG by a few ulps and significantly change its truncated solution. Standalone pfapack retains its scalar reference backend. On macOS, install Homebrew OpenBLAS first for the standard optimizer and SR-CG BLAS/LAPACK kernels:
-
-```bash
-brew install openblas
-```
-
-`openblas` is keg-only on macOS; the Rust build scripts add the Homebrew library path automatically for the optimizer. On Linux, install the system OpenBLAS/LAPACK package, for example `libopenblas-dev` on Debian/Ubuntu.
-
-The ordinary complex optimizer follows Julia's `julia_zsktf2_turbo!` operation order. FSZ follows its separate ordinary LTL and direct-division inverse path; on macOS that reference path uses Accelerate. The Rust implementation selects those numerical kernels without calling a native PfaPack wrapper.
-
-Standard SR-CG (`NSRCG=1`) has exact-bit Julia 1.13.1 gates for the real, complex, FSZ Heisenberg and real Hubbard examples: runs of 1, 2, 3, and 50 optimizer steps check final parameters, energy, every saved configuration, the next full SFMT block, and the complete SRinfo output. The fixed-input gate also checks every CG iterate through both the 20th and 40th residual refreshes. Run the reference checks with:
-
-```bash
-julia +1.13.1 --project=extern/Julia-mVMC scripts/check_sr_cg_fixed_parity.jl
-julia +1.13.1 --project=extern/Julia-mVMC scripts/check_sr_cg_fixed_parity.jl --sampled
-julia +1.13.1 --project=extern/Julia-mVMC scripts/check_sr_cg_runner_parity.jl --case=real
-julia +1.13.1 --project=extern/Julia-mVMC scripts/check_sr_cg_runner_parity.jl --case=cmp
-julia +1.13.1 --project=extern/Julia-mVMC scripts/check_sr_cg_runner_parity.jl --case=fsz
-julia +1.13.1 --project=extern/Julia-mVMC scripts/check_sr_cg_runner_parity.jl --case=hubbard
-```
-
-Direct SR (`NSRCG=0`) checks the same models with `NStore=0` and `NStore=1`. Real stored Gram construction follows Julia's SYRK dispatch and upper-triangle copy; complex construction preserves its sequential sample sum. Projection ratios and Metropolis probabilities use Julia's Float64 exponential. The direct solver's sampled matrices, gradients, factors, and solutions also have exact-bit fixtures. See `tests/fixtures/sr_direct/README.md` for settings and the `scripts/check_sr_direct_runner_parity.jl` reference commands.
+- [PfaPack](crates/pfapack/src/backend.rs) implements rank updates, scaling,
+  triangular inversion and multiplication in Rust. The default
+  [Pfaffian rebuild](crates/mvmc-core/src/pfaffian.rs) uses colmat for larger
+  matrices and retains the small-matrix kernels as a fallback.
+- The [second Lanczos step](crates/mvmc-core/src/lanczos/second.rs) uses colmat
+  to solve real and complex 3×3 generalized eigenvalue problems.
+- [Stochastic reconfiguration](crates/mvmc-core/src/sr/tenferro.rs) uses
+  tenferro for the Gram product, Cholesky solve and CG matrix-vector product.
+  [Independent scalar tests](crates/mvmc-core/tests/support/c_order_sr.rs)
+  reproduce the reduction order used to generate the C solver fixtures.
 
 Pure `OrbitalGeneral` uses combined spin-site coordinates in its cached `2*Nsite` index/sign matrices, shared by FSZ Slater updates and derivatives. Explicit General and equivalent AP/P inputs have exact-bit matrix/derivative checks and same-seed 50-step direct-SR/CG gates. See [the General fixtures](tests/fixtures/orbital_general/README.md) for inputs and reference commands. Real FSZ execution remains tracked by issue #43.
 

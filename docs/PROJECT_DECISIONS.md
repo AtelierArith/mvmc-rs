@@ -9,6 +9,19 @@ history.
 
 Add new decisions here, not in private notes.
 
+## External BLAS and LAPACK (2026-12-19)
+
+[Issue #1372](https://github.com/AtelierArith/mvmc-rs/issues/1372) tracks removal
+of external BLAS and LAPACK dependencies from the Rust workspace, including
+optional features and tests. This lets contributors run Rust tests with
+the Rust toolchain and committed fixtures.
+
+Cover the small-matrix and fallback Pfaffian paths, the real and complex
+3×3 generalized eigenproblems in the second Lanczos step, and the independent
+SR test calculations. Preserve the C numerical and failure contracts. Verify
+the default build and release tests on a clean host without these libraries
+and check the linked dependencies of the CLI and test binaries.
+
 ## C 1.5.0 Expert features (2026-12-12)
 
 Resident CUDA BackFlow follows the C 1.5.0 pairing and derivative definitions

@@ -98,8 +98,7 @@ def fixture(root, packages, plan, family):
                         "julia_runtime": {"status": "NotRun", "version": None, "blas": None},
                         "declarations": declarations})
     put(evidence / "metadata.json", metadata)
-    put(evidence / "backend.json", {"actual_threads": 1, "actual_config": "OpenBLAS 0.3.26 synthetic",
-                                   "actual_core": "Haswell", "library_sha256": "c" * 64})
+    put(evidence / "backend.json", {"provider": "rust", "external_blas": False})
     put(evidence / "selection.json", {"synthetic": True})
     # Independent literal command receipts, not subprocess/model execution.
     calls = {"general": ["general"], "lanczos": [f"{m}-{c}" for m in audit.MODELS for c in ("real", "cmp")],
@@ -163,6 +162,10 @@ def fixture(root, packages, plan, family):
     put(evidence / "metadata.json", metadata)
     for name in ("linkage.txt", "rust-version.stdout", "nextest-version.stdout", "reference-revisions.stdout"):
         (evidence / name).write_text("synthetic infrastructure evidence only\n")
+    linkage = "libc.so.6 => /lib/libc.so.6 (0x123)\n"
+    (evidence / "linkage.txt").write_text(linkage)
+    if family == "thread":
+        (evidence / "executed-thread-linkage.txt").write_text(linkage)
     if family == "mpi":
         mpi_fixture(evidence)
     elif family == "general":
@@ -796,8 +799,8 @@ class AggregationContract(unittest.TestCase):
             ("family-ledger.json", lambda data: data["families"]["general"].update(started_driver_invocations=2)),
             ("family-ledger.json", lambda data: data["families"]["general"].update(numeric_reference_comparisons=8)),
             ("source.after.json", lambda data: data.update(extra="e" * 64)),
-            ("backend.json", lambda data: data.update(actual_threads=2)),
-            ("backend.json", lambda data: data.update(actual_config="OpenBLAS unknown")),
+            ("backend.json", lambda data: data.update(external_blas=True)),
+            ("backend.json", lambda data: data.update(provider="unknown")),
         ]
         for name, mutation in mutations:
             with tempfile.TemporaryDirectory() as tmp:

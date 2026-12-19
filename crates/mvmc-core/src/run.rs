@@ -848,12 +848,6 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
     timer: &mut CTimer<TIMED>,
     options: PhysCalRunOptions<'_>,
 ) -> Result<usize, String> {
-    // Pin BLAS to one thread for the deterministic serial policy, as `vmc_para_opt_timed` does
-    // (#524). Without this the host measurement would run with whatever OpenBLAS threading
-    // happens to be active: the C-order path leaves the default pool, while the CUDA sampler
-    // stage initializes the pin itself, so selecting the device backend would change the
-    // measurement's summation order and its last bits (issue #517).
-    crate::serial_blas::initialize();
     let (all_complex, mut classic) = collective_result(
         crate::validation::prepare_phys_cal(data).and_then(|model| {
             crate::validation::validate_reducer_rank(data, reducer)?;
@@ -1485,10 +1479,6 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     mut options: OptimizationOptions<'_>,
     timer: &mut CTimer<TIMED>,
 ) -> Result<(), String> {
-    // Pin BLAS to one thread for the deterministic serial policy. The C-order path initialises
-    // this on its first Cholesky solve; the resident SR path (#452) never reaches it, so OpenBLAS
-    // would otherwise keep its default pool busy-waiting for the whole run (issue #517).
-    crate::serial_blas::initialize();
     let all_complex = collective_result(
         crate::validation::validate_sr_controls(&data.modpara)
             .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))

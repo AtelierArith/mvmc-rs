@@ -14,25 +14,12 @@ fn benchmark(world: &MpiContext) -> Result<(), String> {
     if groups == 0 || warmups == 0 || reps == 0 || ranks != world.world_size() {
         return Err("positive counts and matching MPI world required".into());
     }
-    #[cfg(mvmc_blas_openblas)]
-    let blas_threads = {
-        unsafe extern "C" {
-            fn openblas_get_num_threads() -> std::ffi::c_int;
-        }
-        unsafe { openblas_get_num_threads() }
-    };
-    #[cfg(not(mvmc_blas_openblas))]
-    let blas_threads = 0;
-    if blas_threads != 1 {
-        return Err("benchmark requires OpenBLAS with one thread per rank".into());
-    }
     println!("WORLD {} {}", world.rank(), ranks);
     println!(
         "THREADS {} {}",
         world.rank(),
         mvmc_core::threading::inner_thread_config().threads
     );
-    println!("BLAS_THREADS {} {}", world.rank(), blas_threads);
     for iteration in 0..warmups + reps {
         let output = PathBuf::from(&args[5]).join(format!("run-{iteration}"));
         world.barrier();

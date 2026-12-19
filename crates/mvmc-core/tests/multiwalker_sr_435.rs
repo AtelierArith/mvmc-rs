@@ -76,7 +76,6 @@ fn run_para_opt_multichain(cfg: &ParaOptMultiChainConfig) -> Result<Vec<ParaOptW
     if cfg.walkers == 0 {
         return Err("multi-walker optimization needs at least one walker".to_string());
     }
-    mvmc_core::initialize_serial_blas();
     let comm = ThreadComm::new(cfg.walkers);
     let results: Vec<Result<ParaOptWalker, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..cfg.walkers)

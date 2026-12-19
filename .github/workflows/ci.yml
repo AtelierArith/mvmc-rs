@@ -17,10 +17,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  OPENBLAS_NUM_THREADS: '1'
   OMP_NUM_THREADS: '1'
-  MKL_NUM_THREADS: '1'
-  BLIS_NUM_THREADS: '1'
 
 jobs:
   build-policy:
@@ -41,14 +38,12 @@ jobs:
     name: Tests (${{ matrix.platform.name }}, ${{ matrix.configuration.name }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: ${{ matrix.platform.cache == 'linux-x86_64' && matrix.configuration.cache == 'all-features' && 90 || 45 }}
-    env:
-      OPENBLAS_CORETYPE: ${{ matrix.platform.blas_core }}
     strategy:
       fail-fast: false
       matrix:
         platform:
-          - { name: Linux x86_64, os: ubuntu-24.04, arch: X64, blas_core: HASWELL, cache: linux-x86_64 }
-          - { name: macOS ARM64, os: macos-15, arch: ARM64, blas_core: NEOVERSEN1, cache: macos-arm64 }
+          - { name: Linux x86_64, os: ubuntu-24.04, arch: X64, cache: linux-x86_64 }
+          - { name: macOS ARM64, os: macos-15, arch: ARM64, cache: macos-arm64 }
         configuration:
           - { name: Default features — serial, args: '', cache: default }
           - { name: All features — MPI, args: --all-features, cache: all-features }
@@ -107,7 +102,6 @@ jobs:
         env:
           MVMC_RS_THREADED_182: '1'
           MVMC_DIAG_605: '1'
-          OPENBLAS_NUM_THREADS: '1'
           TMPDIR: /tmp
         run: >-
           cargo nextest run -p mvmc-core --test threaded_issue182 --locked --cargo-profile ci
@@ -123,6 +117,15 @@ jobs:
           feature_args=()
           if test -n "$FEATURE_ARGS"; then feature_args+=("$FEATURE_ARGS"); fi
           cargo nextest run --workspace "${feature_args[@]}" --locked --cargo-profile ci --no-fail-fast --retries 0
+      - name: Check CLI and test linkage
+        env:
+          FEATURE_ARGS: ${{ matrix.configuration.args }}
+        run: |
+          set -eo pipefail
+          cargo test --workspace $FEATURE_ARGS --locked --profile ci --no-run --message-format=json |
+            python3 scripts/check_rust_linkage.py
+          cargo build -p mvmc-cli $FEATURE_ARGS --locked --profile ci --message-format=json |
+            python3 scripts/check_rust_linkage.py
       - name: Fail if tests left files in the working tree
         run: |
           set -euo pipefail
@@ -158,13 +161,11 @@ jobs:
     name: Lint — fmt and Clippy (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
-    env:
-      OPENBLAS_CORETYPE: ${{ matrix.platform.blas_core }}
     strategy:
       fail-fast: false
       matrix:
         platform:
-          - { name: Linux x86_64, os: ubuntu-24.04, arch: X64, blas_core: HASWELL, cache: linux-x86_64 }
+          - { name: Linux x86_64, os: ubuntu-24.04, arch: X64, cache: linux-x86_64 }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -185,13 +186,11 @@ jobs:
     name: Documentation — doctests and build (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
-    env:
-      OPENBLAS_CORETYPE: ${{ matrix.platform.blas_core }}
     strategy:
       fail-fast: false
       matrix:
         platform:
-          - { name: Linux x86_64, os: ubuntu-24.04, arch: X64, blas_core: HASWELL, cache: linux-x86_64 }
+          - { name: Linux x86_64, os: ubuntu-24.04, arch: X64, cache: linux-x86_64 }
     steps:
       - uses: actions/checkout@v5
         with:

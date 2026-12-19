@@ -33,12 +33,8 @@
 //!   Fortran `IPIV` convention that the post-decomposition routines
 //!   (`utu2pfa` / `utu2inv`) rely on.
 
-// Pure-Rust default forbids unsafe. The `blas-backend` feature turns the
-// `backend` module into a thin FFI shim around the `blas` / `lapack`
-// crates, which require `unsafe`; that module overrides the deny with
-// its own `#![allow(unsafe_code)]`.
-#![cfg_attr(not(feature = "blas-backend"), forbid(unsafe_code))]
-#![cfg_attr(feature = "blas-backend", deny(unsafe_code))]
+// Only the runtime-dispatched SIMD kernels opt into unsafe intrinsics.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod mat;

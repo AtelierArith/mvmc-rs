@@ -297,9 +297,9 @@ where
 }
 
 #[inline]
-fn should_use_panel_trmmt(n: usize, c_real: bool) -> bool {
+fn should_use_panel_trmmt(n: usize) -> bool {
     const PANEL: usize = 64;
-    (c_real || cfg!(not(feature = "blas-backend"))) && PANEL > 1 && PANEL < n
+    PANEL < n
 }
 
 fn fill_lower_from_upper_skew<T>(a: &mut [T], n: usize)
@@ -355,8 +355,7 @@ pub fn utu2inv_complex(
     utu2inv_generic::<Complex64>(a, pivots, vt, m_work, None, false);
 }
 
-/// Inverse arithmetic used by Julia's FSZ runtime: direct tridiagonal
-/// divisions and its native BLAS provider, without a PfaPack wrapper call.
+/// FSZ inverse with direct tridiagonal divisions and Rust triangular kernels.
 /// `divide` specifies the caller's platform complex division arithmetic;
 /// the ordinary PfaPack inverse keeps its separate scalar reference path.
 pub fn utu2inv_complex_fsz(
@@ -475,7 +474,7 @@ fn utu2inv_generic<T>(
         solve_sktd::<T>(vt, m, a);
     }
 
-    let panel_trmmt = should_use_panel_trmmt(n, c_real);
+    let panel_trmmt = should_use_panel_trmmt(n);
     if panel_trmmt {
         // Mirrors deps/invert.tcc::utu2inv: for large matrices, compute only
         // the upper-triangular part of M^T * A by 64-column panels, then
@@ -545,15 +544,12 @@ fn swap_columns<T>(data: &mut [T], n: usize, x: usize, y: usize) {
 /// column-major `b` -> `c`. Four columns advance together: the columns are
 /// independent, so their serial division chains overlap. Every entry is produced by
 /// the same sequence of operations as [`solve_sktd_direct`] with `x / y`.
-#[cfg_attr(
-    all(feature = "blas-backend", target_arch = "x86_64"),
-    allow(unsafe_code)
-)]
+#[cfg_attr(target_arch = "x86_64", allow(unsafe_code))]
 pub(crate) fn solve_sktd_c_real_f64(vt: &[f64], b: &[f64], c: &mut [f64], n: usize) {
     debug_assert!(n >= 2 && b.len() >= n * n && c.len() >= n * n && vt.len() >= n - 1);
     #[allow(unused_mut)]
     let mut done = 0;
-    #[cfg(all(feature = "blas-backend", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     if n >= 8 && n.is_multiple_of(2) && std::arch::is_x86_feature_detected!("avx2") {
         done = n / 8 * 8;
         assert!(b.len() >= n * n && c.len() >= n * n && vt.len() >= n - 1);
@@ -618,7 +614,7 @@ fn solve_sktd_c_real_f64_columns(vt: &[f64], b: &[f64], c: &mut [f64], n: usize)
 /// eight) columns: two four-column vectors advance together. Lanes are columns, so
 /// every entry sees the same IEEE subtract/add, multiply and division as the
 /// scalar recurrence (no FMA, no reciprocal); vector division is correctly rounded.
-#[cfg(all(feature = "blas-backend", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
 unsafe fn solve_sktd_c_real_f64_avx2(vt: &[f64], b: &[f64], c: &mut [f64], n: usize, cols: usize) {
@@ -678,7 +674,6 @@ unsafe fn solve_sktd_c_real_f64_avx2(vt: &[f64], b: &[f64], c: &mut [f64], n: us
 // Local trtri_uu / trmm_left_upper_unit_transpose helpers were
 // replaced by `backend::trtri_uu_inplace` and `backend::trmm_lutu`.
 // See `crates/pfapack/src/backend.rs` for the two implementations
-// (pure-Rust default, BLAS / LAPACK when `--features blas-backend`).
 
 #[cfg(test)]
 mod tests {

@@ -17,12 +17,6 @@ on:
       - '.github/workflows/pfapack-backends.yml'
 permissions:
   contents: read
-env:
-  OPENBLAS_NUM_THREADS: '1'
-  OMP_NUM_THREADS: '1'
-  MKL_NUM_THREADS: '1'
-  BLIS_NUM_THREADS: '1'
-  OPENBLAS_CORETYPE: HASWELL
 jobs:
   pfapack:
     name: PfaPack Linux ${{ matrix.name }}
@@ -34,12 +28,8 @@ jobs:
         include:
           - name: default
             features: ''
-          - name: blas-backend
-            features: 'blas-backend'
           - name: faer-backend
             features: 'faer-backend'
-          - name: faer-backend + blas-backend
-            features: 'faer-backend blas-backend'
     steps:
       - uses: actions/checkout@v5
         with:

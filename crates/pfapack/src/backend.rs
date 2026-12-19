@@ -1,18 +1,4 @@
-//! Thin BLAS-2 / LAPACK backend layer used by the LTL and Pfaffian
-//! kernels.
-//!
-//! The pfapack crate ships two interchangeable implementations:
-//!
-//! * **default (no feature)** — pure Rust scalar loops that mirror the
-//!   upstream Julia loop ordering and produce bit-deterministic
-//!   output across platforms. Suitable for golden tests and
-//!   environments without a system BLAS.
-//! * **`blas-backend` feature** — dispatches the hot routines to the
-//!   `blas` / `lapack` crates (= whatever BLAS / LAPACK the leaf
-//!   binary links against). This is what Julia uses by default via
-//!   `LinearAlgebra`. Bit-level results may differ in the last 1-2
-//!   ULPs depending on the backend's reduction order.
-//!
+//! Pure Rust matrix kernels for LTL and Pfaffian calculations.
 //! Only the four kernels actually invoked by `pfaffian.rs`, `ltl.rs`,
 //! and `utu2.rs` are exposed:
 //!
@@ -23,17 +9,9 @@
 //! | [`trtri_uu_inplace`] | `LAPACK.trtri!('U','U', view)` | unit-upper triangular inverse |
 //! | [`trmm_lutu`] | `BLAS.trmm!('L','U','T','U', 1.0, M, A)` | `A ← Mᵀ · A` |
 //!
-//! The `skew-tridiagonal` solve from `sktdsmx!` has no BLAS analogue
-//! and stays scalar in both backends.
-
-#![cfg_attr(feature = "blas-backend", allow(unsafe_code))]
-
 use num_complex::Complex64;
 
-/// Generic scalar field trait covered by the BLAS backend.
-///
-/// `f64` uses `dger / dscal / dtrmm / dtrtri`.
-/// `Complex64` uses `zgeru / zscal / ztrmm / ztrtri`.
+/// Scalar types supported by the matrix kernels.
 pub trait BlasScalar:
     Copy
     + core::ops::Neg<Output = Self>
@@ -86,14 +64,6 @@ impl BlasScalar for f64 {
     }
 }
 impl BlasScalar for Complex64 {
-    #[cfg(all(target_os = "macos", feature = "blas-backend"))]
-    fn fsz_trtri(a: &mut [Self], lda: usize, n: usize) {
-        accelerate_fsz::trtri(a, lda, n);
-    }
-    #[cfg(all(target_os = "macos", feature = "blas-backend"))]
-    fn fsz_trmm(m: &[Self], a: &mut [Self], n: usize) {
-        accelerate_fsz::trmm(m, a, n);
-    }
     fn julia_inv(self) -> Self {
         crate::julia_complex::reciprocal(self)
     }
@@ -115,9 +85,7 @@ impl BlasScalar for Complex64 {
 // major buffer with leading dimension `lda`. `x` and `y` are length-n_rows
 // vectors stored contiguously in their own column of that buffer (stride 1).
 //
-// The default scalar implementation walks the dense (n_rows × n_cols)
-// block; the BLAS implementation issues two `dger` / `zgeru` calls so
-// the heavy lifting goes through the platform BLAS.
+// The scalar implementation walks the dense block.
 
 // `skr2_neg` (offset-based variant) was the original entry point but
 // is currently unused: every caller has to gather `x` / `y` from
@@ -228,7 +196,6 @@ fn idx(lda: usize, row: usize, col: usize) -> usize {
     col * lda + row
 }
 
-#[cfg(not(feature = "blas-backend"))]
 #[inline]
 fn scalar_trtri_uu_impl<T>(a: &mut [T], lda: usize, row0: usize, col0: usize, n: usize)
 where
@@ -268,7 +235,6 @@ where
     }
 }
 
-#[cfg(not(feature = "blas-backend"))]
 #[inline]
 fn scalar_trmmt_panel_cols<T>(n: usize) -> usize {
     const MIN_PANEL: usize = 8;
@@ -283,7 +249,6 @@ fn scalar_trmmt_panel_cols<T>(n: usize) -> usize {
     panel
 }
 
-#[cfg(not(feature = "blas-backend"))]
 #[inline]
 fn scalar_trmmt_upper_lutu_impl<T>(m: &[T], a: &mut [T], n: usize)
 where
@@ -315,7 +280,6 @@ where
 // Pure-Rust default implementations (also serve as the reference oracle).
 // ---------------------------------------------------------------------------
 
-#[cfg(not(feature = "blas-backend"))]
 mod scalar_impl {
     use super::*;
 
@@ -379,165 +343,7 @@ mod scalar_impl {
     scalar_impls!(Complex64);
 }
 
-// ---------------------------------------------------------------------------
-// BLAS / LAPACK implementations (feature = "blas-backend").
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "blas-backend")]
-mod blas_impl {
-    use super::*;
-
-    /// Translate a usize `lda` to BLAS `i32`. Matrices we feed in are
-    /// small (`n <= a few hundred`); we still guard against the rare
-    /// case of `n` exceeding `i32::MAX`.
-    #[inline]
-    fn as_i32(v: usize, what: &str) -> i32 {
-        i32::try_from(v)
-            .unwrap_or_else(|_| panic!("pfapack BLAS backend: {what} = {v} does not fit in i32"))
-    }
-
-    impl BlasKernels for f64 {
-        fn skr2_neg_vec(
-            a: &mut [f64],
-            lda: usize,
-            a_row0: usize,
-            a_col0: usize,
-            n: usize,
-            alpha: f64,
-            x: &[f64],
-            y: &[f64],
-        ) {
-            let n_i = as_i32(n, "n");
-            let lda_i = as_i32(lda, "lda");
-            let a_off = a_col0 * lda + a_row0;
-            let a_view = &mut a[a_off..a_off + (n - 1) * lda + n];
-            unsafe {
-                blas::dger(n_i, n_i, alpha, x, 1, y, 1, a_view, lda_i);
-                blas::dger(n_i, n_i, -alpha, y, 1, x, 1, a_view, lda_i);
-            }
-        }
-
-        fn scal_strided(x: &mut [f64], n: usize, alpha: f64) {
-            let n_i = as_i32(n, "n");
-            // SAFETY: x has at least `n` contiguous f64 entries by the caller's contract.
-            unsafe { blas::dscal(n_i, alpha, x, 1) };
-        }
-
-        fn trtri_uu(a: &mut [f64], lda: usize, row0: usize, col0: usize, n: usize) {
-            let n_i = as_i32(n, "n");
-            let lda_i = as_i32(lda, "lda");
-            let mut info: i32 = 0;
-            let a_off = col0 * lda + row0;
-            let view = &mut a[a_off..a_off + (n - 1) * lda + n];
-            // SAFETY: `view` covers the (n × n) block with leading dim `lda`.
-            unsafe { lapack::dtrtri(b'U', b'U', n_i, view, lda_i, &mut info) };
-            if info != 0 {
-                panic!("pfapack BLAS backend: dtrtri failed with INFO={info}");
-            }
-        }
-
-        fn trmm_lutu(m: &[f64], a: &mut [f64], n: usize) {
-            let n_i = as_i32(n, "n");
-            unsafe {
-                blas::dtrmm(b'L', b'U', b'T', b'U', n_i, n_i, 1.0, m, n_i, a, n_i);
-            }
-        }
-
-        fn trmmt_upper_lutu(m: &[f64], a: &mut [f64], n: usize) {
-            const PANEL: usize = 64;
-            if n <= PANEL {
-                scalar_trmm_lutu_impl(m, a, n);
-                return;
-            }
-            let lda_i = as_i32(n, "lda");
-            for panel_col in (0..n).step_by(PANEL) {
-                let nloc = PANEL.min(n - panel_col);
-                let rows = panel_col + nloc;
-                let rows_i = as_i32(rows, "rows");
-                let nloc_i = as_i32(nloc, "nloc");
-                let b = &mut a[panel_col * n..];
-                unsafe {
-                    blas::dtrmm(
-                        b'L', b'U', b'T', b'U', rows_i, nloc_i, 1.0, m, lda_i, b, lda_i,
-                    );
-                }
-            }
-        }
-    }
-
-    impl BlasKernels for Complex64 {
-        fn skr2_neg_vec(
-            a: &mut [Complex64],
-            lda: usize,
-            a_row0: usize,
-            a_col0: usize,
-            n: usize,
-            alpha: Complex64,
-            x: &[Complex64],
-            y: &[Complex64],
-        ) {
-            let n_i = as_i32(n, "n");
-            let lda_i = as_i32(lda, "lda");
-            let a_off = a_col0 * lda + a_row0;
-            let a_view = &mut a[a_off..a_off + (n - 1) * lda + n];
-            unsafe {
-                blas::zgeru(n_i, n_i, alpha, x, 1, y, 1, a_view, lda_i);
-                blas::zgeru(n_i, n_i, -alpha, y, 1, x, 1, a_view, lda_i);
-            }
-        }
-
-        fn scal_strided(x: &mut [Complex64], n: usize, alpha: Complex64) {
-            let n_i = as_i32(n, "n");
-            unsafe { blas::zscal(n_i, alpha, x, 1) };
-        }
-
-        fn trtri_uu(a: &mut [Complex64], lda: usize, row0: usize, col0: usize, n: usize) {
-            let n_i = as_i32(n, "n");
-            let lda_i = as_i32(lda, "lda");
-            let mut info: i32 = 0;
-            let a_off = col0 * lda + row0;
-            let view = &mut a[a_off..a_off + (n - 1) * lda + n];
-            unsafe { lapack::ztrtri(b'U', b'U', n_i, view, lda_i, &mut info) };
-            if info != 0 {
-                panic!("pfapack BLAS backend: ztrtri failed with INFO={info}");
-            }
-        }
-
-        fn trmm_lutu(m: &[Complex64], a: &mut [Complex64], n: usize) {
-            let n_i = as_i32(n, "n");
-            // For complex 'T' = transpose (no conjugate). Julia's call
-            // `BLAS.trmm!('L','U','T','U', 1.0, M, A)` likewise uses 'T'.
-            let one = Complex64::new(1.0, 0.0);
-            unsafe {
-                blas::ztrmm(b'L', b'U', b'T', b'U', n_i, n_i, one, m, n_i, a, n_i);
-            }
-        }
-
-        fn trmmt_upper_lutu(m: &[Complex64], a: &mut [Complex64], n: usize) {
-            const PANEL: usize = 64;
-            if n <= PANEL {
-                scalar_trmm_lutu_impl(m, a, n);
-                return;
-            }
-            let lda_i = as_i32(n, "lda");
-            let one = Complex64::new(1.0, 0.0);
-            for panel_col in (0..n).step_by(PANEL) {
-                let nloc = PANEL.min(n - panel_col);
-                let rows = panel_col + nloc;
-                let rows_i = as_i32(rows, "rows");
-                let nloc_i = as_i32(nloc, "nloc");
-                let b = &mut a[panel_col * n..];
-                unsafe {
-                    blas::ztrmm(
-                        b'L', b'U', b'T', b'U', rows_i, nloc_i, one, m, lda_i, b, lda_i,
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "blas-backend"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -662,138 +468,5 @@ mod tests {
         trmm_lutu::<Complex64>(&m, &mut got, n);
 
         assert_complex_slices_close(&got, &want);
-    }
-}
-
-// Julia's macOS FSZ native inverse links Accelerate, whereas its pure-Julia
-// inverse goes through libblastrampoline/OpenBLAS. Resolve the former's symbols
-// from its own library handle so OpenBLAS cannot interpose LP64 symbols.
-#[cfg(all(target_os = "macos", feature = "blas-backend"))]
-mod accelerate_fsz {
-    use num_complex::Complex64;
-    use std::ffi::{c_char, c_int, c_void};
-    use std::sync::OnceLock;
-    type Trtri = unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const i32,
-        *mut Complex64,
-        *const i32,
-        *mut i32,
-    );
-    type Trmm = unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const i32,
-        *const i32,
-        *const Complex64,
-        *const Complex64,
-        *const i32,
-        *mut Complex64,
-        *const i32,
-    );
-    unsafe extern "C" {
-        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-    fn kernels() -> &'static (Trtri, Trmm) {
-        static KERNELS: OnceLock<(Trtri, Trmm)> = OnceLock::new();
-        KERNELS.get_or_init(|| unsafe {
-            let handle = dlopen(
-                c"/System/Library/Frameworks/Accelerate.framework/Accelerate".as_ptr(),
-                2 | 4,
-            );
-            assert!(
-                !handle.is_null(),
-                "Cannot load Julia FSZ reference BLAS provider"
-            );
-            let trtri = dlsym(handle, c"ztrtri_".as_ptr());
-            let trmm = dlsym(handle, c"ztrmm_".as_ptr());
-            assert!(
-                !trtri.is_null() && !trmm.is_null(),
-                "Missing FSZ reference BLAS kernels"
-            );
-            (
-                std::mem::transmute::<*mut c_void, Trtri>(trtri),
-                std::mem::transmute::<*mut c_void, Trmm>(trmm),
-            )
-        })
-    }
-    pub(super) fn trtri(a: &mut [Complex64], lda: usize, n: usize) {
-        if n < 2 {
-            return;
-        }
-        let ni = i32::try_from(n).unwrap();
-        let ld = i32::try_from(lda).unwrap();
-        assert!(lda >= n, "FSZ trtri leading dimension is too small");
-        let required = lda
-            .checked_mul(n)
-            .and_then(|offset| offset.checked_add(n))
-            .expect("FSZ trtri matrix size overflow");
-        assert!(a.len() >= required, "FSZ trtri matrix buffer is too short");
-        let mut info = 0;
-        // SAFETY: the checked buffer contains the n*n submatrix at column 1
-        // with leading lda >= n; both dimensions fit the LP64 ABI.
-        unsafe {
-            kernels().0(
-                c"U".as_ptr(),
-                c"U".as_ptr(),
-                &ni,
-                a.as_mut_ptr().add(lda),
-                &ld,
-                &mut info,
-            );
-        }
-        assert_eq!(info, 0, "FSZ trtri failed");
-    }
-    pub(super) fn trmm(m: &[Complex64], a: &mut [Complex64], n: usize) {
-        if n == 0 {
-            return;
-        }
-        let ni = i32::try_from(n).unwrap();
-        let required = n.checked_mul(n).expect("FSZ trmm matrix size overflow");
-        assert!(
-            m.len() >= required && a.len() >= required,
-            "FSZ trmm matrix buffer is too short"
-        );
-        let one = Complex64::new(1., 0.);
-        // SAFETY: both nonaliasing matrices have n*n entries and leading n.
-        unsafe {
-            kernels().1(
-                c"L".as_ptr(),
-                c"U".as_ptr(),
-                c"T".as_ptr(),
-                c"U".as_ptr(),
-                &ni,
-                &ni,
-                &one,
-                m.as_ptr(),
-                &ni,
-                a.as_mut_ptr(),
-                &ni,
-            );
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        #[should_panic(expected = "FSZ trtri matrix buffer is too short")]
-        fn trtri_rejects_short_buffer_before_ffi() {
-            let mut a = [Complex64::new(0.0, 0.0); 4];
-            trtri(&mut a, 2, 2);
-        }
-
-        #[test]
-        #[should_panic(expected = "FSZ trmm matrix buffer is too short")]
-        fn trmm_rejects_short_buffer_before_ffi() {
-            let m = [Complex64::new(0.0, 0.0); 3];
-            let mut a = [Complex64::new(0.0, 0.0); 4];
-            trmm(&m, &mut a, 2);
-        }
     }
 }

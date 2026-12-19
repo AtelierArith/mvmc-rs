@@ -8,7 +8,7 @@ export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 limit=${MPI179_TIMEOUT:-30}
 out=$(mktemp -d /tmp/mvmc-issue179-evidence.XXXXXX)
 printf '%s\n' "$out"
-{ git -c safe.directory="$PWD" rev-parse HEAD; git -c safe.directory="$PWD" diff --stat; rustc -Vv; mpirun --version; uname -a; pkg-config --modversion openblas || true; } > "$out/provenance.txt"
+{ git -c safe.directory="$PWD" rev-parse HEAD; git -c safe.directory="$PWD" diff --stat; rustc -Vv; mpirun --version; uname -a; } > "$out/provenance.txt"
 git -c safe.directory="$PWD" ls-files --cached --others --exclude-standard -z -- crates scripts Cargo.toml Cargo.lock rust-toolchain.toml .cargo | sort -zu | xargs -0 sha256sum > "$out/source-sha256.txt"
 sha256sum "$out/source-sha256.txt" >> "$out/provenance.txt"
 if [[ ${MPI179_PREPARE_ONLY:-0} != 1 ]]; then
