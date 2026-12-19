@@ -300,13 +300,24 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     // ----- stage 2: Pfaffian ---------------------------------------------------------------
 
-    fn pfaffian(&mut self, a: &Tensor, pivs: &[Tensor]) -> R<Tensor> {
-        let (n, p) = (self.n, self.p);
+    // Both stages use the same superdiagonal A[i, i+1, :]. Extract it from
+    // the shifted factor before the triangular solve assumes a unit diagonal.
+    fn superdiagonal(&mut self, shifted: &Tensor) -> R<Vec<Tensor>> {
+        let p = self.p;
+        let entries = self.s().extract_diagonal_read(shifted.as_read(), 0, 1)?;
+        (0..self.n - 1)
+            .map(|i| {
+                let row = self.sl(&entries, &[i, 0], &[i + 1, p])?;
+                self.rs(&row, &[p])
+            })
+            .collect()
+    }
+
+    fn pfaffian(&mut self, entries: &[Tensor], pivs: &[Tensor]) -> R<Tensor> {
+        let p = self.p;
         let mut pf = self.full(&[p], 1.0)?;
-        for i in (0..n - 1).step_by(2) {
-            let e = self.sl(a, &[i, i + 1, 0], &[i + 1, i + 2, p])?;
-            let e = self.rs(&e, &[p])?;
-            pf = self.mul(&pf, &e)?;
+        for e in entries.iter().step_by(2) {
+            pf = self.mul(&pf, e)?;
         }
         let mut sign = self.full(&[p], 1.0)?;
         for (k, piv) in pivs.iter().enumerate() {
@@ -320,11 +331,9 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     // ----- stage 3: inverse ----------------------------------------------------------------
 
-    fn inverse(&mut self, a: &Tensor, pivs: &[Tensor]) -> R<Tensor> {
+    fn inverse(&mut self, s: &Tensor, entries: &[Tensor], pivs: &[Tensor]) -> R<Tensor> {
         let (n, p) = (self.n, self.p);
         let m = n - 1;
-        // X = (I + N)^-1 for the unit upper-triangular S = A[0..m, 1..n].
-        let s = self.sl(a, &[0, 1, 0], &[m, n, p])?;
         // The diagonal of this shifted slice stores the skew-tridiagonal entries,
         // not the implicit ones in the unit upper factor. Keep the stable solve
         // from #466 across all planes in a single tenferro call.
@@ -340,12 +349,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let mm = self.update(&mpad, &one, [m as i64, m as i64, 0])?;
 
         // vt[i] = -A[i, i+1].
-        let mut vt = Vec::with_capacity(m);
-        for i in 0..m {
-            let e = self.sl(a, &[i, i + 1, 0], &[i + 1, i + 2, p])?;
-            let e = self.rs(&e, &[p])?;
-            vt.push(self.neg(&e)?);
-        }
+        let vt = entries.iter().map(|e| self.neg(e)).collect::<R<Vec<_>>>()?;
         // Skew-tridiagonal solve C = T^-1 M, rows as [n(cols), P] vectors.
         let row = |ops: &mut Self, t: &Tensor, i: usize| -> R<Tensor> {
             let r = ops.sl(t, &[i, 0, 0], &[i + 1, n, p])?;
@@ -354,17 +358,16 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let bvec = |ops: &mut Self, v: &Tensor| ops.bc(v, &[n, p], &[1]);
         let mut rows: Vec<Option<Tensor>> = (0..n).map(|_| None).collect();
         let b0 = row(self, &mm, 0)?;
-        let d0 = bvec(self, &vt[0])?; // vt[0] = -T0; divide by -vt[0] = T0 handled below
-        let nd0 = self.neg(&d0)?;
-        rows[1] = Some(self.div(&b0, &nd0)?);
+        // Forward denominators are the unnegated superdiagonal entries.
+        let d0 = bvec(self, &entries[0])?;
+        rows[1] = Some(self.div(&b0, &d0)?);
         for i in (2..n).step_by(2) {
             let bi = row(self, &mm, i)?;
             let v = bvec(self, &vt[i - 1])?;
             let pv = self.mul(rows[i - 1].as_ref().expect("odd row computed"), &v)?;
             let num = self.sub(&bi, &pv)?;
-            let d = bvec(self, &vt[i])?;
-            let nd = self.neg(&d)?;
-            rows[i + 1] = Some(self.div(&num, &nd)?);
+            let d = bvec(self, &entries[i])?;
+            rows[i + 1] = Some(self.div(&num, &d)?);
         }
         let bl = row(self, &mm, n - 1)?;
         let dl = bvec(self, &vt[n - 2])?;
@@ -480,8 +483,10 @@ fn solve<T: PfScalar>(
         _marker: PhantomData,
     };
     let (a, pivs, info) = ops.ltl(planes)?;
-    let pf_raw = ops.pfaffian(&a, &pivs)?;
-    let inv_raw = ops.inverse(&a, &pivs)?;
+    let shifted = ops.sl(&a, &[0, 1, 0], &[n - 1, n, p])?;
+    let entries = ops.superdiagonal(&shifted)?;
+    let pf_raw = ops.pfaffian(&entries, &pivs)?;
+    let inv_raw = ops.inverse(&shifted, &entries, &pivs)?;
 
     // Status and masking: zero pivot -> info, else non-finite pf -> -1, else 0.
     let zero_f = ops.fullf(&[p], 0.0)?;

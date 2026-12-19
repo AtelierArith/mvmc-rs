@@ -211,3 +211,37 @@ fn native_applies_distinct_row_and_column_permutations_per_plane() {
     check::<f64>();
     check::<Complex64>();
 }
+
+#[test]
+fn single_shifted_entry_keeps_the_plane_axis_and_complex_phase() {
+    fn check<T: TestScalar>() {
+        let mut planes = [T::zero(); 12];
+        let values = [T::from_pair(2.0, -3.0), T::zero(), T::from_pair(-4.0, 1.0)];
+        for (plane, &value) in planes.as_chunks_mut::<4>().0.iter_mut().zip(&values) {
+            plane[2] = value;
+            plane[1] = -value;
+        }
+        let out = pfaffian_inverse_batched(&Backend::TenferroNative, &planes, 2, 1, 3).unwrap();
+        assert_eq!(
+            out.status.as_slice(),
+            &[
+                PlaneStatus::Ok,
+                PlaneStatus::ZeroPivot { row: 1 },
+                PlaneStatus::Ok
+            ]
+        );
+        for (i, &expected) in values.iter().enumerate() {
+            // One complex product by unity and one division in each inverse row.
+            let tol = 8.0 * f64::EPSILON;
+            assert!((out.pf[i] - expected).modulus() <= tol * (1.0 + expected.modulus()));
+            let range = i * 4..i * 4 + 4;
+            if i == 1 {
+                assert!(out.inv[range].iter().all(|z| z.modulus() <= tol));
+            } else {
+                assert!(identity_residual(&planes[range.clone()], &out.inv[range], 2) <= tol);
+            }
+        }
+    }
+    check::<f64>();
+    check::<Complex64>();
+}

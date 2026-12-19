@@ -958,6 +958,29 @@ substitution has the stability of `dtrtri`: n = 128 now gives residual 1e-14..3e
 difference to pfapack 4e-15..2e-14, in both dtypes; the `16 n eps cond` bound is unchanged and
 `native_inverse_is_stable_at_large_n_real_and_complex` also bounds the residual.
 
+**Shared superdiagonal (#1359).** The CPU reference now calls tenferro
+0.14's `extract_diagonal_read` on the shifted upper factor once. The
+Pfaffian multiplies every other entry in order. The inverse reuses the
+same entries as forward denominators and their negatives in the recurrence.
+This saves `n - 1 + n/2` session calls per batch. The timings are comparable
+on the shared host. The resident CUDA kernels are unchanged.
+
+For `7a24056e` and `79eb43f6`, use the #914 inputs and complete API calls
+described below with `test-fast`, rustc 1.99.1 and serial tenferro CPU 0.14
+on witch (Linux x86_64, Xeon E5-2699 v3, CPU 13). Time with `Instant` after
+one warmup. Average 50, 8 and 3 calls for orders 2, 16 and 64 respectively.
+The table gives the median milliseconds per call over five processes per
+revision (ABBA, ABBA, AB). Collect session counts separately.
+
+| n | P | dtype | operations before → after | ms before → after |
+| --- | --- | --- | --- | --- |
+| 2 | 8 | f64 | 127 → 125 | 0.765 → 0.765 |
+| 2 | 8 | c64 | 133 → 131 | 0.846 → 0.840 |
+| 16 | 8 | f64 | 1457 → 1434 | 8.677 → 8.671 |
+| 16 | 8 | c64 | 1547 → 1524 | 9.916 → 9.925 |
+| 64 | 2 | f64 | 6017 → 5922 | 41.093 → 41.211 |
+| 64 | 2 | c64 | 6395 → 6300 | 54.088 → 53.908 |
+
 For #914 we measured complete `Backend::TenferroNative` calls before
 (`0fdaa5c1`) and after switching to the batched triangular solve.
 Use `testkit::random_planes(n, P, 11 + n as u64)` and call
