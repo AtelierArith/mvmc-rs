@@ -202,9 +202,18 @@ __device__ rcx rc_block_pfaffian_unblocked(rcx* A, int n, rcx* tau, rcx* u,
     const rcx pivot = A[k + (size_t)(k + 1) * n];
     if (tid == 0) {
       if (log_scale) {
-        const double a = rc_abs(pivot);
-        *log_scale += log(a);
-        s_pf = rc_mul(s_pf, rc(pivot.re / a, pivot.im / a));
+        // A finite pivot can have an unrepresentable norm (#1391). Halve
+        // both components for the phase and restore the factor in log space.
+        rcx z = pivot;
+        double a = rc_abs(z);
+        if (isinf(a) && rc_finite(z)) {
+          z = rc_scale(z, 0.5);
+          a = rc_abs(z);
+          *log_scale += log(a) + log(2.0);
+        } else {
+          *log_scale += log(a);
+        }
+        s_pf = rc_mul(s_pf, rc(z.re / a, z.im / a));
       } else {
         s_pf = rc_mul(s_pf, pivot);
       }

@@ -112,6 +112,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finite_complex_pivot_keeps_phase_and_log_when_its_norm_overflows() {
+        // The occupied block is -S in column-major order. Its single
+        // oriented pivot z matches the two-particle CUDA endpoint (#1391).
+        let h = 1.5 * (2. / f64::MIN_POSITIVE);
+        let z = C::new(h, h);
+        let mut block = [C::ZERO, z, -z, C::ZERO];
+        let value = Amplitude::pfaffian(&mut block, 2);
+        assert!(value.is_finite() && !value.is_zero());
+        let (mantissa, _) = value.parts();
+        let phase = mantissa / mantissa.norm();
+        let unit = std::f64::consts::FRAC_1_SQRT_2;
+        let expected = 1023.5 * std::f64::consts::LN_2 + 1.5f64.ln();
+        // One unit-vector normalization and two logs plus their sum.
+        assert!((phase - C::new(unit, unit)).norm() <= 4. * f64::EPSILON);
+        assert!((value.log_abs() - expected).abs() <= 4. * f64::EPSILON * expected);
+    }
+
+    #[test]
     fn pfaffian_pivot_product_retains_sign_and_phase_at_both_exponent_extremes() {
         for scale in [1e-170_f64, 1e160] {
             let mut block = [C::ZERO; 16];
