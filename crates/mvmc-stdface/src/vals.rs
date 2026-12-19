@@ -211,31 +211,31 @@ pub struct StdIntList {
     /// `J''`.
     pub JppAll: f64,
     /// `Jx`, `Jxy`, ...
-    pub J: [[f64; 3]; 3],
+    pub J: Mat3<f64>,
     /// `J'x`, ...
-    pub Jp: [[f64; 3]; 3],
+    pub Jp: Mat3<f64>,
     /// `J0x`, ...
-    pub J0: [[f64; 3]; 3],
+    pub J0: Mat3<f64>,
     /// `J0'x`, ...
-    pub J0p: [[f64; 3]; 3],
+    pub J0p: Mat3<f64>,
     /// `J0''x`, ...
-    pub J0pp: [[f64; 3]; 3],
+    pub J0pp: Mat3<f64>,
     /// `J1x`, ...
-    pub J1: [[f64; 3]; 3],
+    pub J1: Mat3<f64>,
     /// `J1'x`, ...
-    pub J1p: [[f64; 3]; 3],
+    pub J1p: Mat3<f64>,
     /// `J1''x`, ...
-    pub J1pp: [[f64; 3]; 3],
+    pub J1pp: Mat3<f64>,
     /// `J2x`, ...
-    pub J2: [[f64; 3]; 3],
+    pub J2: Mat3<f64>,
     /// `J2'x`, ...
-    pub J2p: [[f64; 3]; 3],
+    pub J2p: Mat3<f64>,
     /// `J2''x`, ...
-    pub J2pp: [[f64; 3]; 3],
+    pub J2pp: Mat3<f64>,
     /// `J''x`, ...
-    pub Jpp: [[f64; 3]; 3],
-    /// Single-ion anisotropy; only `D[2][2]` is used.
-    pub D: [[f64; 3]; 3],
+    pub Jpp: Mat3<f64>,
+    /// Single-ion anisotropy; only `D[(2, 2)]` is used.
+    pub D: Mat3<f64>,
     /// Longitudinal field.
     pub h: f64,
     /// Transverse field (x).
@@ -341,11 +341,11 @@ pub struct StdIntList {
     /// `cutoff_JR`.
     pub cutoff_JR: [i32; 3],
     /// `cutoff_tVec`.
-    pub cutoff_tVec: [[f64; 3]; 3],
+    pub cutoff_tVec: Mat3<f64>,
     /// `cutoff_UVec`.
-    pub cutoff_UVec: [[f64; 3]; 3],
+    pub cutoff_UVec: Mat3<f64>,
     /// `cutoff_JVec`.
-    pub cutoff_JVec: [[f64; 3]; 3],
+    pub cutoff_JVec: Mat3<f64>,
     /// `lambda`.
     pub lambda: f64,
     /// `lambda_U`.
@@ -431,9 +431,9 @@ impl StdIntList {
         let nan = f64::NAN;
         let nan_c = C64::real(nan);
         let nan_i = NAN_I;
-        let nan33 = [[nan; 3]; 3];
-        let mut d = [[0.0; 3]; 3];
-        d[2][2] = nan;
+        let nan33 = Mat3::filled(nan);
+        let mut d = Mat3::filled(0.0);
+        d[(2, 2)] = nan;
         let pi = (-1.0f64).acos();
         Self {
             NaN_i: nan_i,
@@ -607,8 +607,8 @@ mod tests {
         assert!(s.a.is_nan() && s.t.re.is_nan());
         assert_eq!(s.L, NAN_I);
         assert_eq!(s.model, "****");
-        assert!(s.D[2][2].is_nan());
-        assert_eq!(s.D[0][0], 0.0);
+        assert!(s.D[(2, 2)].is_nan());
+        assert_eq!(s.D[(0, 0)], 0.0);
         assert_eq!(s.pi, std::f64::consts::PI);
     }
 }

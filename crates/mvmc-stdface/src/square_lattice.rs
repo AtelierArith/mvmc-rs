@@ -54,7 +54,7 @@ fn body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<()> {
     mu::print_val_d(o, "Gamma_y", &mut s.Gamma_y, 0.0);
     if s.model == "spin" {
         mu::print_val_i(o, "2S", &mut s.S2, 1);
-        mu::print_val_d(o, "D", &mut s.D[2][2], 0.0);
+        mu::print_val_d(o, "D", &mut s.D[(2, 2)], 0.0);
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J0, s.J0All, "J0")?;
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J1, s.J1All, "J1")?;
         mu::input_spin_nn(o, &s.Jp, s.JpAll, &mut s.J0p, s.J0pAll, "J0'")?;
@@ -99,7 +99,7 @@ fn body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<()> {
         mu::not_used_j(o, "J0", s.J0All, &s.J0)?;
         mu::not_used_j(o, "J1", s.J1All, &s.J1)?;
         mu::not_used_j(o, "J'", s.JpAll, &s.Jp)?;
-        mu::not_used_d(o, "D", s.D[2][2])?;
+        mu::not_used_d(o, "D", s.D[(2, 2)])?;
         if s.model == "hubbard" {
             mu::not_used_i(o, "2S", s.S2)?;
             mu::not_used_j(o, "J", s.JAll, &s.J)?;

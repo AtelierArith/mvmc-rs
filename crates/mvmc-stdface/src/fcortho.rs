@@ -53,7 +53,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
 
     if s.model == "spin" {
         mu::print_val_i(o, "2S", &mut s.S2, 1);
-        mu::print_val_d(o, "D", &mut s.D[2][2], 0.0);
+        mu::print_val_d(o, "D", &mut s.D[(2, 2)], 0.0);
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J0, s.J0All, "J0")?;
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J1, s.J1All, "J1")?;
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J2, s.J2All, "J2")?;
@@ -117,7 +117,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::not_used_j(o, "J'", s.JpAll, &s.Jp)?;
         mu::not_used_j(o, "J''", s.JppAll, &s.Jpp)?;
         crate::lattice3d::reject_third_spin(o, s)?;
-        mu::not_used_d(o, "D", s.D[2][2])?;
+        mu::not_used_d(o, "D", s.D[(2, 2)])?;
 
         if s.model == "hubbard" {
             mu::not_used_i(o, "2S", s.S2)?;
