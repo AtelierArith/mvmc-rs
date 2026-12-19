@@ -159,7 +159,7 @@ impl Worker {
             config,
             crate::opt::memory::Run::Bin {
                 walkers,
-                rank: None,
+                phase: crate::opt::memory::BinPhase::Combined(rank),
             },
         )?;
         live.resident.delayed_updates = false;

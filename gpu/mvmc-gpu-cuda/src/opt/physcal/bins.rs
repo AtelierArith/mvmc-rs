@@ -69,7 +69,7 @@ pub fn run_gpu_phys_cal_bins(
             &sampling,
             crate::opt::memory::Run::Bin {
                 walkers,
-                rank: None,
+                phase: crate::opt::memory::BinPhase::Single,
             },
         )?;
         state.resident.delayed_updates = false;
