@@ -193,9 +193,9 @@ impl TransferScratch {
             } else {
                 0.
             };
-            for msj in 0..n_size {
+            for (msj, &occupied) in input.ele_idx[..n_size].iter().enumerate() {
                 let spin_offset = if msj < ctx.n_elec { 0 } else { ctx.n_site };
-                let occupied = input.ele_idx[msj] as usize;
+                let occupied = occupied as usize;
                 // Every QP uses the same moved-site substitution and the same
                 // local indices. Only cache the pair when another plane reuses it.
                 let pair = |act: &ActiveTerm| {
