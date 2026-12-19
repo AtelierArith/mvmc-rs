@@ -99,7 +99,43 @@ fn batched_extreme_2x2_pivots() {
 #[test]
 #[ignore = "requires CUDA"]
 fn sampling_refactor_extreme_2x2_pivots() {
-    check_kernel("refactor_2x2", true);
+    check_kernel("refactor_small", true);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn finite_4x4_quotient_with_overflowing_smith_numerator() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let a = Z::new(1.5 * H, 1.5 * H);
+    for (b, q) in [
+        (Z::new(1.5 * H, 0.75 * H), Z::new(1.2, 0.4)),
+        (Z::new(0.75 * H, 1.5 * H), Z::new(1.2, -0.4)),
+    ] {
+        // The scores tie at infinity. The first pivot b gives Pf = b and
+        // A^-1[1,3] = a/b. The Smith denominator is finite (1.875 H)
+        // but the real numerator overflows (2.25 H) in both branches.
+        let mut input = [Z::ZERO; 16];
+        for (r, c, value) in [(0, 1, b), (0, 2, a), (2, 3, Z::ONE)] {
+            input[r + 4 * c] = value;
+            input[c + 4 * r] = -value;
+        }
+        for (kernel, valid, sign) in [("refactor_small", 1, -1.), ("pfinv_c64", 0, 1.)] {
+            let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&input), 4, 2);
+            assert_eq!(status, [valid], "{kernel} pf={pf:?}");
+            let p = Z::new(pf[0], pf[1]);
+            assert!(
+                ((p - b) / H).norm() <= 8. * f64::EPSILON,
+                "{kernel} pf={pf:?}"
+            );
+            let i = 2 * (1 + 4 * 3);
+            let actual = Z::new(inv[i], inv[i + 1]) * sign;
+            assert!(
+                (actual - q).norm() <= 16. * f64::EPSILON,
+                "{kernel} {actual:?}"
+            );
+            assert!(((b / H) * actual - a / H).norm() <= 32. * f64::EPSILON);
+        }
+    }
 }
 
 #[test]

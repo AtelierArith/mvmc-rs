@@ -27,12 +27,12 @@ extern "C" __global__ void pfinv_reference_f64(double* a,double* w,double* out,d
 extern "C" __global__ void pfinv_reference_c64(rcx* a,rcx* w,rcx* out,rcx* pf,int* st,int n) {
   PfinvComplexPanelOps::reference(a,w,out,pf,st,n);
 }
-// Exercise the sampling fallback on one 2x2 plane per walker.
-extern "C" __global__ void refactor_2x2(rcx* a,rcx* w,rcx* out,rcx* pf,int* valid,int n) {
-  __shared__ rcx work[4], vec[4];
-  const int rs[] = {0, 1};
-  const int q = blockIdx.x;
-  rc_refactor_walker(out+4*q,pf+q,valid+q,rs,a+4*q,n,1,n,w+4*q,work,vec);
+// Exercise the sampling fallback on one 2x2 or 4x4 plane per walker.
+extern "C" __global__ void refactor_small(rcx* a,rcx* w,rcx* out,rcx* pf,int* valid,int n) {
+  __shared__ rcx work[16], vec[8];
+  const int rs[] = {0, 1, 2, 3};
+  const int q = blockIdx.x, base = q*n*n;
+  rc_refactor_walker(out+base,pf+q,valid+q,rs,a+base,n,1,n,w+base,work,vec);
 }
 extern "C" __global__ void pivot_probe(rcx* a,rcx*,rcx*,rcx*,int* st,int n) {
   const int q = blockIdx.x;

@@ -908,15 +908,22 @@ so a successful rebuild could store an infinite log overlap. C 1.5.0's
 computes `clog(ip)` directly. With a single rank and one unit weight,
 the real part agrees with `1023.5 log(2) + log(1.5)`, about 709.8416044.
 
-The block reduction now checks each input component and keeps the original
+The numerator can overflow independently. Set `H = 2^1023` and take a
+4×4 skew matrix with upper entries `A01 = b = (1.5+0.75i) H`,
+`A02 = a = (1.5+1.5i) H`, `A23 = 1` and all other upper entries zero.
+Then `Pf = b` and `(A^-1)13 = a/b = 1.2+0.4i`. The pivot scores tie at
+infinity. With the first pivot b, Smith's denominator is finite at
+`1.875 H` but the real numerator reaches `2.25 H`. A denominator-only
+guard left the sampling refactor with a NaN Pfaffian and an invalid plane.
+
+The block reduction checks each input component and keeps the original
 first-index tie rule for all scores, including infinity. FP64 division
-halves the two terms of Smith's denominator and the numerator only when
-the denominator overflows. This preserves ordinary arithmetic when just
-the IZAMAX score overflows. For a norm that overflows despite finite
+halves the terms of the numerator and denominator only if a Smith sum
+or difference overflows. For a norm that overflows despite finite
 components, the sampler computes the log of the half-scaled overlap and
-adds log(2). Initialization, proposal, refactor and commit
-use the same log function. The projection order and ordinary arithmetic stay
-unchanged. The host calls tenferro 0.15's CUDA
+adds log(2). Initialization, proposal, refactor and commit use the same
+log function. The projection order and ordinary arithmetic stay unchanged.
+The host calls tenferro 0.15's CUDA
 [`TensorElementwise::div_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-gpu/src/cuda/structural.rs#L4828)
 on device tensors. It cannot divide register values inside an executing
 CUDA block, so the kernels share `rc_div` in the existing tenferro raw
@@ -930,12 +937,15 @@ cargo nextest run --locked --lib --run-ignored all --test-threads 1 \
   -E 'test(pfaffian::rebuild_tests::extreme::)'
 ```
 
-The regression checks each component against the analytic value with an
+The 2×2 regression checks each component against the analytic value with an
 8ε relative bound and two minimum subnormal quanta, then checks the diagonal
 residual of `A A^-1` against 16ε. The log check allows 4ε relative error
 for the rounded norm, log and addition. Tests cover both inverse signs,
 true NaN and infinity, zero pivots, cross-warp ties, and preservation of
-the last valid walker when a commit fails.
+the last valid walker when a commit fails. The 4×4 test covers both
+branches of Smith division. It bounds the unit-scale inverse entry error
+by 16ε and the residual `|(b/H) (A^-1)13 - a/H|` by 32ε to allow for
+the additional complex multiply and subtraction.
 
 The timing test `ordinary_complex_rebuild_traffic_and_latency` measures
 one resident rebuild of 64 walkers with two projections per walker.
@@ -956,13 +966,12 @@ per rebuild with the minimum and maximum process medians in parentheses.
 
 | n | A | B | Change |
 |---:|---:|---:|---:|
-| 16 | 286.35 (286.15–286.39) | 293.35 (293.25–293.43) | +2.44% |
-| 64 | 4090.09 (4048.31–4090.41) | 4096.93 (4075.85–4097.72) | +0.17% |
-| 128 | 24033.71 (23911.43–24037.14) | 24074.71 (23952.81–24079.53) | +0.17% |
+| 16 | 286.05 (286.02–286.11) | 285.73 (285.72–285.74) | −0.11% |
+| 64 | 4088.28 (4067.63–4088.89) | 4074.88 (4054.17–4075.10) | −0.33% |
+| 128 | 24031.10 (23909.96–24031.78) | 23997.80 (23965.85–23998.37) | −0.14% |
 
-The extra checks cost about 7 µs for n = 16. For n = 64 and 128 the
-observed ranges overlap. Both versions issued zero transfers and zero
-synchronizations in the enqueue loop.
+The medians differ by less than 0.4% on this shared host. Both versions
+issued zero transfers and zero synchronizations in the enqueue loop.
 
 #### Historical standalone CUDA gate
 
