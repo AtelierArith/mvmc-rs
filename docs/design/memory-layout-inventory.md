@@ -249,3 +249,51 @@ also measured a gap there (629 / 646 and 548 / 570 ns), and at 32
 for fused overlap (300 / 313 ns). The shared host and different
 repetition counts limit precision. These measurements do not establish
 a speedup for every sampler loop in #754.
+
+### Bulk label preparation (#1350)
+
+Keep the occupied labels as i64 through the copy, patch the virtual
+hop once, and shift the down-spin half by the site count. Only the
+index into the tenferro storage needs a conversion to usize. This
+leaves the floating-point loop and the order of all QPs unchanged.
+
+The same nine paired runs on witch gave these medians in ns/call
+for `2ab8dbfa` / `29d5443c` (the test and comment in the latter
+commit have no effect on the timed example).
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 282 / 275 | 202 / 204 | 4564 / 2275 | 5510 / 4843 | 22470 / 10708 |
+| 32 | 372 / 352 | 300 / 287 | 10779 / 5624 | 17790 / 14969 | 83767 / 37345 |
+| 64 | 602 / 549 | 523 / 486 | 28289 / 19735 | 69374 / 58093 | 319297 / 143250 |
+| 128 | 979 / 950 | 930 / 887 | 84879 / 67668 | 277527 / 234741 | 1310767 / 580022 |
+| 256 | 1762 / 1605 | 1802 / 1609 | 268371 / 234319 | 1146151 / 970861 | 4884784 / 2144291 |
+
+The proposal-only repeat with `15000000/n` calls also improved both
+medians at 32 (357 / 346 and 284 / 276) and 64 (624 / 578 and
+541 / 495). The 16-electron fused overlap was close in both runs
+(202 / 204 and 200 / 202). Four of nine pairs in the first run
+favored the new code and five favored the baseline. There is no
+demonstrated improvement in that case.
+
+### Direct weighted accumulation (#1350)
+
+At `a1e096e8`, full four-QP blocks and the scalar remainder accumulate
+the weighted values directly, in QP order, up to the smaller of the
+Pfaffian and weight counts. The arithmetic within each QP is unchanged.
+The same nine paired processes on witch measured the following median
+ns/call against `2ab8dbfa`.
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 283 / 280 | 197 / 189 | 4419 / 2352 | 5092 / 4339 | 20867 / 10136 |
+| 32 | 332 / 330 | 270 / 253 | 8909 / 5541 | 15994 / 12903 | 70305 / 31808 |
+| 64 | 572 / 519 | 510 / 454 | 24781 / 18107 | 63625 / 51838 | 274037 / 123281 |
+| 128 | 924 / 899 | 897 / 816 | 79412 / 77043 | 271844 / 218916 | 1113704 / 497055 |
+| 256 | 1784 / 1605 | 1728 / 1579 | 290025 / 285764 | 1078925 / 912453 | 4397526 / 1936292 |
+
+All 25 medians were at or below the corresponding baseline. In the
+proposal-only run the fused medians at 16, 32 and 64 were 176 / 174,
+251 / 234 and 460 / 430. Small differences on this shared host should
+be treated as comparable performance. Both runs exclude the initial
+skew check and cover real normal-mode sampling.
