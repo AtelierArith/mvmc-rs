@@ -50,6 +50,7 @@ use crate::observables;
 use crate::slater_derivative;
 use crate::state::VmcOptimizationState;
 use crate::tenferro_engine::{SerialEngine, StageError};
+use crate::threading;
 use mvmc_expert_parsers::ExpertModeData;
 
 /// The interleaved `[re, im, re, im, ...]` `f64` storage of a complex slice.
@@ -453,10 +454,11 @@ struct ActiveTerm {
 }
 
 /// How a transfer term contributes to the energy: an immediate real `g1` (density or zero)
-/// or a deferred tensor-table lookup.
-enum TermOutcome {
+/// or a deferred tensor-table lookup. A deferred term carries its operands
+/// until it gets a compact, input-ordered index in the active table.
+enum TermOutcome<T> {
     Immediate(f64),
-    Deferred(usize),
+    Deferred(T),
 }
 
 /// Term classification and dimensions of one sample's transfer energy.
@@ -465,7 +467,7 @@ struct TransferContext {
     n_elec: usize,
     n_size: usize,
     n_qp: usize,
-    outcomes: Vec<TermOutcome>,
+    outcomes: Vec<TermOutcome<usize>>,
     active: Vec<ActiveTerm>,
 }
 
@@ -593,22 +595,28 @@ fn transfer_context(
                 .to_string(),
         )
     })?;
-    let mut outcomes = Vec::with_capacity(state.transfer_cache.terms.len());
-    let mut active: Vec<ActiveTerm> = Vec::new();
-    for term in &state.transfer_cache.terms {
+    let terms = &state.transfer_cache.terms;
+    // Only independent host work runs on the inner pool. Each active hop
+    // scans the Jastrow columns once, independent of the number of QPs.
+    let cost = threading::scaled_cost_ns(n_size, n_site * threading::ELEMENT_COST_NS);
+    let parallel = threading::inner_parallel_work(terms.len(), cost);
+    let _scope = threading::profile_scope(parallel, terms.len());
+    let observed = threading::observe_kernel(threading::ObservedWork::Term, parallel);
+    let classify = |term: &crate::state::TransferTermMetadata| {
+        let _entry = observed.enter_item();
         let (ri, rj) = (term.site1, term.site2);
         let (spin_create, spin_annihilate) = (term.spin1, term.spin2);
         let dst = ri + spin_create as usize * n_site;
         let src = rj + spin_annihilate as usize * n_site;
         if spin_create == spin_annihilate && ri == rj {
-            outcomes.push(TermOutcome::Immediate(ele_num[src] as f64));
+            Ok(TermOutcome::Immediate(ele_num[src] as f64))
         } else if spin_create != spin_annihilate
             || ele_num[dst] == 1
             || ele_num[src] == 0
             || ele_cfg[src] < 0
             || !observables::sector_allows_hop(data, ele_num, dst, src)
         {
-            outcomes.push(TermOutcome::Immediate(0.0));
+            Ok(TermOutcome::Immediate(0.0))
         } else {
             let mj = ele_cfg[src] as usize;
             let msa = mj + spin_annihilate as usize * n_elec;
@@ -624,13 +632,41 @@ fn transfer_context(
                 ele_num,
                 tables,
             );
-            outcomes.push(TermOutcome::Deferred(active.len()));
-            active.push(ActiveTerm {
+            Ok(TermOutcome::Deferred(ActiveTerm {
                 msa,
                 rsa: ri + spin_annihilate as usize * n_site,
                 ri,
                 proj_ratio,
-            });
+            }))
+        }
+    };
+    let mut outcomes = Vec::with_capacity(terms.len());
+    let mut active = Vec::new();
+    let mut record = |outcome| {
+        outcomes.push(match outcome {
+            TermOutcome::Immediate(value) => TermOutcome::Immediate(value),
+            TermOutcome::Deferred(term) => {
+                active.push(term);
+                TermOutcome::Deferred(active.len() - 1)
+            }
+        });
+    };
+    if parallel {
+        // Ordered blocks preserve both the first configuration error and
+        // the serial order of the tenferro inputs and final energy fold.
+        for block in threading::static_blocks(terms.len(), |start, end| {
+            terms[start..end]
+                .iter()
+                .map(classify)
+                .collect::<Result<Vec<_>, _>>()
+        }) {
+            for term in block? {
+                record(term);
+            }
+        }
+    } else {
+        for term in terms {
+            record(classify(term)?);
         }
     }
     Ok(TransferContext {

@@ -1890,17 +1890,10 @@ fn run_para_opt_input<R: Reducer + ReducerAsDyn + ?Sized>(
     reducer: &R,
     preflight: Option<&dyn Reducer>,
 ) -> Result<RunSummary, String> {
-    // No rank should wait for input when another has rejected the run options.
-    let input = collective_result(
-        validate_run_options(&config),
-        reducer,
-        "optimization configuration",
-    )
-    .and_then(|()| load(config.enable_opt_trans));
     let flags = TimerEnv::from_env();
     if flags.enabled() {
         run_para_opt_timed(
-            input,
+            load,
             config,
             reducer,
             preflight,
@@ -1909,7 +1902,7 @@ fn run_para_opt_input<R: Reducer + ReducerAsDyn + ?Sized>(
         )
     } else {
         run_para_opt_timed(
-            input,
+            load,
             config,
             reducer,
             preflight,
@@ -1928,13 +1921,8 @@ pub fn run_para_opt_from_namelist_observed<R: Reducer + ReducerAsDyn + ?Sized>(
     config: RunConfig,
     reducer: &R,
 ) -> Result<(RunSummary, VmcOptimizationState, Sfmt19937Rng), String> {
-    collective_result(
-        validate_run_options(&config),
-        reducer,
-        "optimization configuration",
-    )?;
     run_para_opt_timed(
-        ExpertInput::parse(namelist_path, config.enable_opt_trans),
+        |enable_opt_trans| ExpertInput::parse(namelist_path, enable_opt_trans),
         config,
         reducer,
         None,
@@ -2033,7 +2021,7 @@ fn prepare_para_opt<const TIMED: bool, R: Reducer + ?Sized>(
 }
 
 fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
-    input: Result<ExpertInput, String>,
+    load: impl FnOnce(bool) -> Result<ExpertInput, String>,
     config: RunConfig,
     reducer: &R,
     preflight: Option<&dyn Reducer>,
@@ -2042,7 +2030,14 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
 ) -> Result<(RunSummary, VmcOptimizationState, Sfmt19937Rng), String> {
     timer.reset();
     timer.diagnostics = flags;
-    let prepared = prepare_para_opt(input, &config, reducer, timer);
+    // A group that rejected the options skips the parse agreement but must
+    // still report its failure to other MultiDef groups at the job boundary.
+    let prepared = collective_result(
+        validate_run_options(&config),
+        reducer,
+        "optimization configuration",
+    )
+    .and_then(|()| prepare_para_opt(load(config.enable_opt_trans), &config, reducer, timer));
     let (mut data, effective_nsmp, mut rng) = match preflight {
         Some(world) => collective_result(prepared, world, "MultiDef parameter preparation"),
         None => prepared,
