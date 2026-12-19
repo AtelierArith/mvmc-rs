@@ -87,7 +87,7 @@ pub(super) fn run(
     backend: &mut CudaEngine,
     mut root: Worker<'_>,
     state: &mut VmcOptimizationState,
-    output: &Path,
+    output: GcOutput<'_>,
 ) -> std::result::Result<(), String> {
     let [_, peer] = crate::opt::matching_devices(backend.runtime().device_ordinal())?;
     let data = root.data;

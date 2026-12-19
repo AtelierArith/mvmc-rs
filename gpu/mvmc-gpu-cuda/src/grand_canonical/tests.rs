@@ -469,7 +469,17 @@ fn check_physcal(case: &str, bytes: u64, list: &str) {
         let out = work.join(i.to_string());
         let before = raw_exec_counters();
         let start = Instant::now();
-        run_gc_physcal(&mut backend, &root.join(list), &initial, &out, sampling).unwrap();
+        run_gc_physcal(
+            &mut backend,
+            &root.join(list),
+            &initial,
+            GcOutput {
+                directory: &out,
+                binary: false,
+            },
+            sampling,
+        )
+        .unwrap();
         let traffic = raw_exec_counters() - before;
         eprintln!(
             "GC PhysCal {case} {sampling:?} {:?} {traffic:?}",
@@ -735,7 +745,10 @@ fn gc_physcal_continues_stream_across_bins() {
             &mut backend,
             &work.join("namelist.def"),
             &work.join("initial.def"),
-            &out,
+            GcOutput {
+                directory: &out,
+                binary: false,
+            },
             sampling,
         )
         .unwrap();
@@ -806,7 +819,10 @@ fn gc_long_replay_reuses_modules_across_moves() {
         &mut backend,
         &work.join("namelist.def"),
         &work.join("initial.def"),
-        &out,
+        GcOutput {
+            directory: &out,
+            binary: false,
+        },
         GcSampling::CReplay,
     )
     .unwrap();

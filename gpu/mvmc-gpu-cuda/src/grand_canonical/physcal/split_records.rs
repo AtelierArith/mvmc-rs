@@ -61,7 +61,17 @@ fn check(case: &str, sampling: GcSampling, weighted: bool, samples: usize) {
         let input = mvmc_core::ExpertInput::parse_namelist(&list).unwrap();
         assert_eq!(input.data().modpara.nsplit_size, split);
         assert_eq!(input.data().modpara.reweight, i64::from(weighted));
-        run_gc_physcal_input(input, &initial, &work.join(dir), sampling, 0).unwrap();
+        run_gc_physcal_input(
+            input,
+            &initial,
+            GcOutput {
+                directory: &work.join(dir),
+                binary: false,
+            },
+            sampling,
+            0,
+        )
+        .unwrap();
     }
     let mut files = vec!["zvo_gc.dat".to_owned()];
     for idx in start..start + 2 {

@@ -1,5 +1,5 @@
 //! Dedicated GC PhysCal CLI. Select the device with CUDA_VISIBLE_DEVICES.
-use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal, GcSampling};
+use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal, GcOutput, GcSampling};
 use tenferro_ext::raw_exec::raw_exec_counters;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
@@ -26,7 +26,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut backend,
         namelist.as_ref(),
         initial.as_ref(),
-        output.as_ref(),
+        GcOutput {
+            directory: output.as_ref(),
+            binary: false,
+        },
         sampling,
     )?;
     eprintln!(
