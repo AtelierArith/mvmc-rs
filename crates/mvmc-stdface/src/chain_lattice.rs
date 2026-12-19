@@ -27,10 +27,10 @@ fn chain_body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<(
     mu::print_val_d(o, "a", &mut s.a, 1.0);
     mu::print_val_d(o, "Wlength", &mut s.length[0], s.a);
     mu::print_val_d(o, "Llength", &mut s.length[1], s.a);
-    mu::print_val_d(o, "Wx", &mut s.direct[0][0], s.length[0]);
-    mu::print_val_d(o, "Wy", &mut s.direct[0][1], 0.0);
-    mu::print_val_d(o, "Lx", &mut s.direct[1][0], 0.0);
-    mu::print_val_d(o, "Ly", &mut s.direct[1][1], s.length[1]);
+    mu::print_val_d(o, "Wx", &mut s.direct[(0, 0)], s.length[0]);
+    mu::print_val_d(o, "Wy", &mut s.direct[(0, 1)], 0.0);
+    mu::print_val_d(o, "Lx", &mut s.direct[(1, 0)], 0.0);
+    mu::print_val_d(o, "Ly", &mut s.direct[(1, 1)], s.length[1]);
 
     mu::print_val_d(o, "phase0", &mut s.phase[0], 0.0);
     mu::not_used_d(o, "phase1", s.phase[1])?;

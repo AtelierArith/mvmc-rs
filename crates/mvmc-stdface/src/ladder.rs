@@ -25,23 +25,23 @@ fn ladder_body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<
     mu::print_val_d(o, "a", &mut s.a, 1.0);
     mu::print_val_d(o, "Wlength", &mut s.length[0], s.a);
     mu::print_val_d(o, "Llength", &mut s.length[1], s.a);
-    mu::print_val_d(o, "Wx", &mut s.direct[0][0], s.length[0]);
-    mu::print_val_d(o, "Wy", &mut s.direct[0][1], 0.0);
-    mu::print_val_d(o, "Lx", &mut s.direct[1][0], 0.0);
-    mu::print_val_d(o, "Ly", &mut s.direct[1][1], s.length[1]);
+    mu::print_val_d(o, "Wx", &mut s.direct[(0, 0)], s.length[0]);
+    mu::print_val_d(o, "Wy", &mut s.direct[(0, 1)], 0.0);
+    mu::print_val_d(o, "Lx", &mut s.direct[(1, 0)], 0.0);
+    mu::print_val_d(o, "Ly", &mut s.direct[(1, 1)], s.length[1]);
 
     mu::required_val_i(o, "L", s.L)?;
     mu::required_val_i(o, "W", s.W)?;
     // C checks only a0W, a0L, a1W, a1L; all nine box entries are unused here (#404).
-    mu::not_used_i(o, "a0W", s.box_[0][0])?;
-    mu::not_used_i(o, "a0L", s.box_[0][1])?;
-    mu::not_used_i(o, "a0H", s.box_[0][2])?;
-    mu::not_used_i(o, "a1W", s.box_[1][0])?;
-    mu::not_used_i(o, "a1L", s.box_[1][1])?;
-    mu::not_used_i(o, "a1H", s.box_[1][2])?;
-    mu::not_used_i(o, "a2W", s.box_[2][0])?;
-    mu::not_used_i(o, "a2L", s.box_[2][1])?;
-    mu::not_used_i(o, "a2H", s.box_[2][2])?;
+    mu::not_used_i(o, "a0W", s.box_[(0, 0)])?;
+    mu::not_used_i(o, "a0L", s.box_[(0, 1)])?;
+    mu::not_used_i(o, "a0H", s.box_[(0, 2)])?;
+    mu::not_used_i(o, "a1W", s.box_[(1, 0)])?;
+    mu::not_used_i(o, "a1L", s.box_[(1, 1)])?;
+    mu::not_used_i(o, "a1H", s.box_[(1, 2)])?;
+    mu::not_used_i(o, "a2W", s.box_[(2, 0)])?;
+    mu::not_used_i(o, "a2L", s.box_[(2, 1)])?;
+    mu::not_used_i(o, "a2H", s.box_[(2, 2)])?;
 
     mu::print_val_d(o, "phase0", &mut s.phase[0], 0.0);
     mu::not_used_d(o, "phase1", s.phase[1])?;
@@ -53,8 +53,8 @@ fn ladder_body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<
     // C replaces Wx by NsiteUC after printing it, ignoring `a`/`Wx`/`Wy`. The printed Wx is the
     // spacing of the legs, so the cell vector is NsiteUC times it (identical for the default
     // Wx = a = 1; corrected, #404).
-    s.direct[0][0] *= s.NsiteUC as f64;
-    s.direct[0][1] *= s.NsiteUC as f64;
+    s.direct[(0, 0)] *= s.NsiteUC as f64;
+    s.direct[(0, 1)] *= s.NsiteUC as f64;
     mu::init_site(o, s, gp, 2)?;
     for isite in 0..s.NsiteUC as usize {
         s.tau[isite] = [isite as f64 / s.NsiteUC as f64, 0.0, 0.0];

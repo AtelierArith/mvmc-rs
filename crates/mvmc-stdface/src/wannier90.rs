@@ -80,9 +80,9 @@ fn geometry_w90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         outf!(
             o,
             "      {} {} {}\n",
-            cfmt::f(s.direct[ii][0], 10, 5),
-            cfmt::f(s.direct[ii][1], 10, 5),
-            cfmt::f(s.direct[ii][2], 10, 5)
+            cfmt::f(s.direct[(ii, 0)], 10, 5),
+            cfmt::f(s.direct[(ii, 1)], 10, 5),
+            cfmt::f(s.direct[(ii, 2)], 10, 5)
         );
     }
     o.print("    Wannier centres:\n");
@@ -137,7 +137,7 @@ fn read_w90(
                 let mut d_r = [0.0f64; 3];
                 for ii in 0..3 {
                     for jj in 0..3 {
-                        d_r[ii] += s.direct[jj][ii]
+                        d_r[ii] += s.direct[(jj, ii)]
                             * (s.tau[jwan][jj] - s.tau[iwan][jj] + indx_tot[iwsc][jj] as f64);
                     }
                 }
@@ -423,7 +423,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     }
     for i in 0..3 {
         for j in 0..3 {
-            if s.box_[i][j] == NAN_I {
+            if s.box_[(i, j)] == NAN_I {
                 continue;
             }
             let name = format!("cutoff_tVec[{i}][{j}]");
@@ -431,7 +431,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 o,
                 &name,
                 &mut s.cutoff_tVec[i][j],
-                s.box_[i][j] as f64 * 0.5,
+                s.box_[(i, j)] as f64 * 0.5,
             );
         }
     }
@@ -456,7 +456,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     mu::print_val_i(o, "cutoff_UR[2]", &mut s.cutoff_UR[2], 0);
     for i in 0..3 {
         for j in 0..3 {
-            if s.box_[i][j] == NAN_I {
+            if s.box_[(i, j)] == NAN_I {
                 continue;
             }
             let name = format!("cutoff_UVec[{i}][{j}]");
@@ -464,7 +464,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 o,
                 &name,
                 &mut s.cutoff_UVec[i][j],
-                s.box_[i][j] as f64 * 0.5,
+                s.box_[(i, j)] as f64 * 0.5,
             );
         }
     }
@@ -489,7 +489,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     mu::print_val_i(o, "cutoff_JR[2]", &mut s.cutoff_JR[2], 0);
     for i in 0..3 {
         for j in 0..3 {
-            if s.box_[i][j] == NAN_I {
+            if s.box_[(i, j)] == NAN_I {
                 continue;
             }
             let name = format!("cutoff_JVec[{i}][{j}]");
@@ -497,7 +497,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                 o,
                 &name,
                 &mut s.cutoff_JVec[i][j],
-                s.box_[i][j] as f64 * 0.5,
+                s.box_[(i, j)] as f64 * 0.5,
             );
         }
     }
