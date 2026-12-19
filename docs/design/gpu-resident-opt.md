@@ -51,7 +51,7 @@ immediate updates. The extra observation state increases device memory use.
 After synchronized proposals, each device refactors all planes for its own
 C SplitLoop range of walkers. The peer sends contiguous raw log derivative
 and energy columns to the root in walker order. The root captures energy
-before the update, forms global means and uses tenferro 0.14
+before the update, forms global means and uses tenferro
 `dot_general_read_into` for Gram and HO with the same unavailable-backend
 fallback as the single-device driver. A single global direct solve preserves
 between-range covariance. The root records the post-gauge parameters and
@@ -220,7 +220,7 @@ product as the root to rebuild the signed weights from the parameter tail
 and fixed weights before refreshing its sampler. At the start of each
 step each device copies the current weights into its detached measurement
 state. This adds no host read or expanded weight table transfer. The
-global SR products continue to use tenferro 0.14.
+global SR products continue to use tenferro.
 
 On two RTX 3060 cards, copy the `hubbard_opttrans_L16` fixture from
 `gpu/mvmc-gpu-cuda/tests/fixtures/opttrans`, set `NSplitSize 2` and
@@ -513,10 +513,11 @@ the direct SR Gram matrix or SR-CG buffers (#1330). CG includes the active
 indices, solver vectors and status, one residual trace per possible solve
 (two with fallback), and one FP64 entry per stacked sample row. The trace
 length is the iteration limit plus one, even if CG converges early.
-The check queries CUDA free memory once in
-the active tenferro context. The tenferro 0.14 engine has no public
-free-memory query. The driver query queues no work and adds no explicit
-stream wait. Actual allocation still uses tenferro.
+Each check reads `CudaRuntime::memory_info().device_free_bytes` on the
+selected device, outside its raw scope. Opt creates the cached cuBLAS
+handle first so its memory is already charged. Allocator reservations
+are excluded from the free budget. The query adds no explicit stream
+wait. See the [0.15 API audit](tenferro-015.md).
 
 On failure the message gives the largest smaller walker count within
 this estimate. For canonical `--c-bins`, it considers only divisors of
@@ -661,7 +662,7 @@ device, avoiding repeated compilation on consecutive API calls. RNG and model
 arrays belong to individual calls and are not stored in this cache. Tests
 interleave seeds and device ordinals to check isolation.
 
-On Linux the first successful device open enters a tenferro 0.14 raw
+On Linux the first successful device open enters a tenferro raw
 scope via `with_current_context` before registering the engine cache
 for thread-local destruction (#1106). This lets cuTENSOR destroy plans
 while tenferro can still track raw scopes. An invalid device lookup
@@ -926,7 +927,7 @@ real-path omission in C 1.4.0 is historical.
   the tenferro SR products. After SR the gauge leaves RBM unchanged and
   refreshes both lanes of the device coefficients before rebuilding fields.
 
-The CUDA backend of tenferro 0.14.0 exposes `tanh_read` and `scatter_read`.
+The CUDA backend of tenferro 0.15.0 exposes `tanh_read` and `scatter_read`.
 The locked `t4a-cuda-kernels` 0.5.1 additive scatter uses atomic additions
 for repeated indices (`cuda/src/gather_scatter.cu`). The resident derivative
 kernel evaluates complex tanh with scaled sinh and cosine terms and

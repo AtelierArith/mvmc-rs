@@ -1,5 +1,5 @@
 //! Lower bound on simultaneously live buffers before walker allocation (#741).
-use super::{enqueue_raw_exec, Engine, IntervalGeometry, Model};
+use super::{enqueue_raw_exec, with_cuda_engine, Engine, IntervalGeometry, Model};
 use crate::interval::resident::{projected_width, tape_hops};
 
 #[derive(Clone, Copy)]
@@ -247,6 +247,18 @@ fn largest_divisor(
     Ok(best)
 }
 
+/// The resident path keeps a cuBLAS handle for the lifetime of each engine.
+/// Charge it before measuring both the cold baseline and the walker budget.
+pub(super) fn free_bytes<B: Engine + ?Sized>(backend: &mut B) -> Result<usize, String> {
+    with_cuda_engine(backend, |cuda| {
+        // SAFETY: opening this scope creates the cached handle. No work is queued.
+        unsafe { enqueue_raw_exec(cuda, "mvmc.resident.memory", |_| Ok(())) }?;
+        crate::device_free_bytes(cuda)
+    })
+    .ok_or("mvmc.resident.memory: CUDA execution session required")?
+    .map_err(|e| e.to_string())
+}
+
 pub(super) fn preflight<B: Engine + ?Sized>(
     backend: &mut B,
     g: IntervalGeometry,
@@ -260,15 +272,7 @@ pub(super) fn preflight<B: Engine + ?Sized>(
     if let Some(layout) = cg {
         budget.include_cg(layout);
     }
-    // SAFETY: query the active tenferro CUDA context only. No allocations,
-    // borrowed pointers or queued operations outlive this scope.
-    let (free, _) = unsafe {
-        enqueue_raw_exec(backend, "mvmc.resident.memory", |_| {
-            cudarc::driver::result::mem_get_info()
-                .map_err(|e| tenferro_tensor::Error::unsupported("mem_get_info", e.to_string()))
-        })
-    }
-    .map_err(|e| e.to_string())?;
+    let free = free_bytes(backend)?;
     let bin = match run {
         Run::Bin { walkers, phase } => Some(BinBudget {
             model: m,

@@ -128,12 +128,8 @@ pub(super) fn run(
             }
             Ok(())
         })();
-        let other = peer.join().map_err(|_| "CUDA peer worker panicked")?;
-        match (root, other) {
-            (Err(a), Err(b)) => Err(format!("NSplitSize=2 root: {a}, peer: {b}")),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-            _ => Ok(bins),
-        }
+        crate::split_result(root, peer.join(), "CUDA peer worker panicked")?;
+        Ok(bins)
     })
 }
 
@@ -217,7 +213,7 @@ impl Worker {
                 .pool_support(exec, link.finish_into_endpoint()?)?;
             Ok((self.shard.download(exec)?, metrics))
         })
-        .map_err(|e| format!("PhysCal split bin {bin}: {e}"))?;
+        .map_err(|e| format!("PhysCal split bin {bin}: {}", crate::cuda_error(e)))?;
         if std::env::var_os("MVMC_GPU_SPLIT_METRICS").is_some() {
             eprintln!(
                 "split bin={bin} qp={:?} {metrics:?} total={:?}",

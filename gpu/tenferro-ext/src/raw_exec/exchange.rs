@@ -1,12 +1,12 @@
 //! Two-rank exchange on the current tenferro streams.
 //!
-//! tenferro-gpu 0.14 CudaRuntime::copy_to locks both runtimes and allocates
+//! tenferro-gpu 0.15 CudaRuntime::copy_to locks both runtimes and allocates
 //! a new tensor. Both locks are already held by our long-lived raw scopes.
 //! Session::copy_bytes only accepts local pointers. Use portable pinned DMA
 //! for disjoint packet ranges, including on devices without direct peer access.
 //! The CPU exchanges submission notifications only, never packet contents.
 
-use super::{backend, count, driver, driver_sys as sys, DeviceBuffer, RawExec};
+use super::{backend, count, driver, driver_error, driver_sys as sys, DeviceBuffer, RawExec};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::null_mut;
@@ -19,7 +19,15 @@ fn error(message: impl Into<String>) -> tenferro_tensor::Error {
 }
 
 fn cuda(e: driver::DriverError) -> tenferro_tensor::Error {
-    error(e.to_string())
+    driver_error("tenferro-ext::raw_exec::DeviceExchange", e, None)
+}
+
+fn allocation_error(e: driver::DriverError, bytes: usize) -> tenferro_tensor::Error {
+    driver_error(
+        "tenferro-ext::raw_exec::DeviceExchange::malloc_host",
+        e,
+        Some(bytes),
+    )
 }
 
 /// One worker's traffic. Each exchange uses one download and one upload,
@@ -147,7 +155,7 @@ impl Slot {
         // The first use is a device write covering the entire allocation.
         slot.pinned =
             unsafe { driver::malloc_host(slot.send.len(), sys::CU_MEMHOSTALLOC_PORTABLE) }
-                .map_err(cuda)?;
+                .map_err(|e| allocation_error(e, slot.send.len()))?;
         let flags = sys::CUevent_flags::CU_EVENT_DISABLE_TIMING;
         slot.ready = driver::event::create(flags).map_err(cuda)?;
         slot.consumed = driver::event::create(flags).map_err(cuda)?;
@@ -292,6 +300,31 @@ impl Drop for ExchangeLink<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_allocations_keep_the_driver_error_and_requested_size() {
+        use std::error::Error as _;
+        use sys::CUresult::{CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_OUT_OF_MEMORY};
+        use tenferro_tensor::ErrorKind;
+
+        for (code, kind, bytes) in [
+            (CUDA_ERROR_OUT_OF_MEMORY, ErrorKind::OutOfMemory, Some(4096)),
+            (CUDA_ERROR_INVALID_VALUE, ErrorKind::RuntimeState, None),
+        ] {
+            let error = allocation_error(driver::DriverError(code), 4096);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.requested_bytes(), bytes);
+            let cause = error
+                .source()
+                .unwrap()
+                .downcast_ref::<driver::DriverError>()
+                .unwrap();
+            assert_eq!(cause.0, code);
+        }
+        let error = cuda(driver::DriverError(CUDA_ERROR_OUT_OF_MEMORY));
+        assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+        assert_eq!(error.requested_bytes(), None);
+    }
 
     #[test]
     fn exchange_disconnect_unblocks_worker_during_submission() {

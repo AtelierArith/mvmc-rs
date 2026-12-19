@@ -147,20 +147,12 @@ fn resident_projected_path4_repeats_without_window_transfers() {
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let path = input();
     let mut run = || {
-        let free = |backend: &mut CudaEngine| {
-            with_raw_exec(backend, "projected.mem_get_info", |_| {
-                cudarc::driver::result::mem_get_info()
-                    .map(|(bytes, _)| bytes)
-                    .map_err(|e| tenferro_tensor::Error::unsupported("mem_get_info", e.to_string()))
-            })
-            .unwrap()
-        };
-        let free_before = free(&mut backend);
+        let free_before = memory::free_bytes(&mut backend).unwrap();
         let start_total = Instant::now();
         let total_before = raw_exec_counters();
         let (mut state, mut measurement) = initialize(&mut backend, &path, 64, 20);
         let init_traffic = raw_exec_counters() - total_before;
-        let free_resident = free(&mut backend);
+        let free_resident = memory::free_bytes(&mut backend).unwrap();
         let before = raw_exec_counters();
         let start = Instant::now();
         measurement.run(&mut backend, &mut state).unwrap();

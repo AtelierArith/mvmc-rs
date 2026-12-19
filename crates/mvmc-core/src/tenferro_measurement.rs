@@ -54,11 +54,12 @@ use crate::tenferro_engine::{SerialEngine, StageError};
 use crate::threading;
 use mvmc_expert_parsers::ExpertModeData;
 
-/// The interleaved `[re, im, re, im, ...]` `f64` storage of a complex slice.
-fn complex_as_interleaved(values: &[Complex64]) -> &[f64] {
-    // SAFETY: `Complex<f64>` is `#[repr(C)]` with fields `re`, `im`, so a slice of `len`
-    // complex values is `2 len` contiguous, aligned `f64`s with the same lifetime.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f64>(), 2 * values.len()) }
+/// Borrow the real component of each QP weight without materializing a vector.
+fn real_qp_weights(values: &[Complex64]) -> tenferro_tensor::Result<TypedTensorView<'_, f64>> {
+    let shape = [values.len()];
+    let lanes = TypedTensorView::from_col_major(&shape, values)?.as_real_view()?;
+    // Select lane zero of [component, QP], keeping the QP stride for the dot.
+    TypedTensorView::from_slice(shape, [lanes.strides()[1]], 0, lanes.as_slice()?)
 }
 
 /// Inputs of one saved-sample measurement. The runner's working Slater tables
@@ -153,7 +154,7 @@ impl TransferScratch {
         let shape = [terms, n_qp];
         let count = terms * n_qp;
         // Keep the single contiguous dot for one output. For multiple outputs,
-        // tenferro 0.14 reduces a contiguous [electron, term, QP] tensor with a
+        // tenferro 0.15 reduces a contiguous [electron, term, QP] tensor with a
         // different addition tree. Stream [term, QP] products in electron order.
         let single = count == 1;
         let tile = [if single { n_size } else { 1 }, terms, n_qp];
@@ -365,14 +366,11 @@ impl TenferroMeasurement {
             .qp_weights
             .as_ref()
             .expect("n_qp > 0 requires QP weights");
-        let weights = complex_as_interleaved(&weights.qp_full_weight[..n_qp]);
+        let w_t = real_qp_weights(&weights.qp_full_weight[..n_qp])?;
         let pf = &input.state.slater_matrix.pf_m_real[..n_qp];
         self.engine.exec_cpu(|engine| {
             let ratio = self.transfer.ratios(engine, input, ctx)?;
             let pf_t = TypedTensorView::from_col_major(&[n_qp], pf)?;
-            // The real parts of the complex QP weights, read in place (stride 2 over the
-            // interleaved re/im pairs), not rebuilt per sample.
-            let w_t = TypedTensorView::from_slice([n_qp], [2_isize], 0, weights)?;
             // `new_pf = -(ratio * pf)` then `new_ip = sum_qp w * new_pf`: the C grouping,
             // with only the QP summation order left to the tensor reduction.
             let new_pf = ratio.mul(&pf_t, engine)?.neg(engine)?;
@@ -773,6 +771,23 @@ mod layout_tests {
     }
 
     #[test]
+    fn real_qp_weights_borrow_each_real_lane_in_place() {
+        let weights = [
+            Complex64::new(-0., 17.),
+            Complex64::new(4., f64::NAN),
+            Complex64::new(-3., 19.),
+        ];
+        for n in 1..=weights.len() {
+            let view = real_qp_weights(&weights[..n]).unwrap();
+            assert_eq!(view.shape(), &[n]);
+            assert_eq!(view.strides(), &[2]);
+            for (q, weight) in weights[..n].iter().enumerate() {
+                assert!(std::ptr::eq(view.get(&[q]).unwrap(), &weight.re));
+            }
+        }
+    }
+
+    #[test]
     fn transfer_panels_keep_qp_last_and_preserve_the_electron_reduction() {
         let data = ExpertModeData::new();
         let mut state = VmcOptimizationState::zeros(17, 16, 0, 0, 5, 1, false, false);
@@ -839,7 +854,7 @@ mod layout_tests {
             assert_eq!(scratch.ratio.len(), count);
             // With multiple outputs, 2^60 + 1 rounds to 2^60 before
             // cancellation in slot 16. For the original one-output dot,
-            // tenferro 0.14 (strided-basic 0.18) combines slots 0 and 16
+            // tenferro 0.15 (strided-basic 0.18) combines slots 0 and 16
             // in one lane, so slot 1 survives. The moved slot contributes
             // exactly 2 in both cases. Reordering either path is visible.
             for q in 0..n_qp {

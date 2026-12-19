@@ -18,12 +18,12 @@ faer-pfaffian = ["pfapack/faer-backend"]
 [dependencies]
 sfmt19937 = { workspace = true }
 pfapack = { workspace = true }
-colmat = { version = "0.36.0", default-features = false, features = ["std", "linalg"] }
+colmat = { workspace = true }
 mvmc-expert-parsers = { workspace = true }
 tenferro-tensor = { workspace = true }
 tenferro-cpu = { workspace = true }
 tenferro-linalg = { workspace = true }
-tenferro-runtime = { version = "0.14.0", default-features = false }
+tenferro-runtime = { workspace = true }
 num-complex = { workspace = true }
 num-rational = { version = "0.4", optional = true }
 num-traits = { version = "0.2", optional = true }

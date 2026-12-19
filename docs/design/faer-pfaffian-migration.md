@@ -22,7 +22,7 @@ factorization.
 0.36.0 release adds `pfaffian_inverse_scratch` and `pfaffian_inverse`
 ([colmat-rs#389](https://github.com/tensor4all/colmat-rs/issues/389)).
 A single pivoted reduction serves the Pfaffian and triangular inverse.
-The 0.14.0 tenferro CPU and linalg crates depend on this provider but expose
+The 0.15.0 tenferro CPU and linalg crates depend on this provider but expose
 no Pfaffian operation. A generic inverse or solve would factor the matrix
 again and would provide neither the Pfaffian sign nor C pivot information.
 The public colmat API keeps the paired factors private, so it cannot replace

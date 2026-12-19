@@ -1,5 +1,5 @@
 //! FP64 BLAS and resident direct solves on the raw scope's stream.
-use super::{backend, cublas, DevPtr, Op, RawExec};
+use super::{backend, cublas, status, DevPtr, Op, RawExec};
 use cudarc::cusolver::{result as solver, sys};
 use std::sync::Arc;
 use tenferro_gpu::cuda::CudaRuntime;
@@ -83,13 +83,12 @@ impl RawExec<'_, '_> {
                 ldc as i32,
             )
         }
-        .map_err(|e| backend("raw_exec::dgemm", e.to_string()))
+        .map_err(status::blas("raw_exec::dgemm"))
     }
 
     fn solver(&self) -> tenferro_tensor::Result<Arc<Solver>> {
         let solver = Arc::clone(&*self.raw.borrow().resource(|| {
-            let handle =
-                solver::dn_create().map_err(|e| backend("raw_exec::solver", format!("{e:?}")))?;
+            let handle = solver::dn_create().map_err(status::solver("cusolverDnCreate"))?;
             Ok(Arc::new(Solver {
                 handle,
                 runtime: self.runtime.clone(),
@@ -97,7 +96,7 @@ impl RawExec<'_, '_> {
         })?);
         // SAFETY: this session exclusively submits to the retained runtime.
         unsafe { solver::dn_set_stream(solver.handle, self.stream as sys::cudaStream_t) }
-            .map_err(|e| backend("raw_exec::solver", format!("{e:?}")))?;
+            .map_err(status::solver("cusolverDnSetStream"))?;
         Ok(solver)
     }
 
@@ -127,7 +126,7 @@ impl RawExec<'_, '_> {
             )
             .result()
         }
-        .map_err(|e| backend("raw_exec::dpotrf_workspace", format!("{e:?}")))?;
+        .map_err(status::solver("raw_exec::dpotrf_workspace"))?;
         usize::try_from(count)
             .map_err(|_| backend("raw_exec::dpotrf_workspace", "negative workspace size"))
     }
@@ -166,7 +165,7 @@ impl RawExec<'_, '_> {
                 info as *mut i32,
             )
             .result()
-            .map_err(|e| backend("raw_exec::dpotrf", format!("{e:?}")))?;
+            .map_err(status::solver("raw_exec::dpotrf"))?;
             sys::cusolverDnDpotrs(
                 solver.handle,
                 uplo,
@@ -179,7 +178,7 @@ impl RawExec<'_, '_> {
                 (info + 4) as *mut i32,
             )
             .result()
-            .map_err(|e| backend("raw_exec::dpotrs", format!("{e:?}")))?;
+            .map_err(status::solver("raw_exec::dpotrs"))?;
         }
         Ok(())
     }

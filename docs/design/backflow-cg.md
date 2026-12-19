@@ -2,8 +2,9 @@
 
 Two one-step plain CG solves changed outcome between C mVMC 1.5.0 and
 mvmc-rs. Replaying the sampled operators isolated the changes to rounding
-in the factorization and matrix-vector products. Keep tenferro 0.14.0 for
-the LU solves and sampled products, with the original C stopping rules.
+in the factorization and matrix-vector products. The measurements below
+used tenferro 0.14.0. The [0.15 migration](tenferro-015.md) retains the
+tenferro LU solves and sampled products with the original C stopping rules.
 
 ## Reproduce the runs
 

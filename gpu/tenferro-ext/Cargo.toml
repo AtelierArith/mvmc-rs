@@ -11,8 +11,8 @@ publish = false
 # upstream name and license so a future update can be diffed against the source.
 
 [dependencies]
-tenferro-tensor = { version = "0.14.0", default-features = false }
-tenferro-gpu = { version = "0.14.0", features = ["cuda"] }
-# Same version and feature set as the sibling `mvmc-gpu-cuda` crate (one cudarc in the lock).
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false }
+tenferro-gpu = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", features = ["cuda"] }
+# Use the same cudarc version as tenferro-gpu for the raw CUDA libraries.
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cublas", "cusolver", "curand", "dynamic-loading", "cuda-12080"] }
 rayon = "1"

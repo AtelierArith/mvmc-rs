@@ -3,8 +3,9 @@
 use mvmc_core::pfaffian::calc_m_all_real;
 use mvmc_core::state::{InvMColMajor, SlaterElmFlat, ThreadedPfaPackWorkspace};
 use mvmc_gpu_cuda::interval::{IntervalGeometry, IntervalHost, IntervalSampler, ResidentInterval};
-use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, DeviceRng, Fmad};
+use tenferro_ext::raw_exec::{raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceRng, Fmad};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
+use tenferro_tensor::ErrorKind;
 
 fn backend() -> CudaEngine {
     let devices = cuda_devices().expect("CUDA discovery");
@@ -149,6 +150,47 @@ fn nonfinite_proposal_overlap_preserves_walker_state() {
 
 #[test]
 #[ignore = "requires CUDA"]
+fn refused_resident_allocations_preserve_tenferro_errors() {
+    use std::error::Error as _;
+
+    let mut engine = backend();
+    // Exceed the device's *total* memory in one request. The pool must
+    // refuse it without reserving any large host or device buffers.
+    let total = engine.runtime().memory_info().unwrap().device_total_bytes;
+    let bytes = (usize::try_from(total).unwrap() + 1).next_multiple_of(1 << 30);
+    let before = engine.runtime().stats().unwrap();
+    for result in [
+        with_kernel_exec(&mut engine, "refuse.f32", |exec| exec.alloc(bytes / 4)),
+        with_kernel_exec(&mut engine, "refuse.f64", |exec| exec.alloc_f64(bytes / 8)),
+        with_kernel_exec(&mut engine, "refuse.tensor", |exec| {
+            exec.alloc_f64_tensor(&[2, bytes / 16])
+        }),
+        // The physical request rounds the logical length up to an i32 word.
+        with_kernel_exec(&mut engine, "refuse.bytes", |exec| {
+            exec.alloc_bytes(bytes - 1)
+        }),
+    ] {
+        let error = result.expect_err("allocation exceeds device capacity");
+        assert_eq!(error.kind(), ErrorKind::OutOfMemory, "{error:?}");
+        assert_eq!(error.requested_bytes(), Some(bytes));
+        assert!(error.source().is_some(), "missing CUDA cause: {error:?}");
+    }
+    let after = engine.runtime().stats().unwrap();
+    assert_eq!(after.live_allocations, before.live_allocations);
+    assert_eq!(after.live_bytes, before.live_bytes);
+
+    let mut actual = [f64::NAN; 2];
+    with_kernel_exec(&mut engine, "refuse.recover", |exec| {
+        let values = exec.alloc_f64(actual.len())?;
+        // SAFETY: the destination fits the allocation and outlives the scope.
+        unsafe { exec.download(&mut actual, exec.ptr(&values)?) }
+    })
+    .unwrap();
+    assert_eq!(actual, [0.0; 2]);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     let device = cuda_devices().unwrap()[0].id();
     let mut owner = CudaEngine::open(device).unwrap();
@@ -170,7 +212,10 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
 
     with_raw_exec(&mut foreign, "tensor.foreign", |exec| {
         let mut foreign_tape = exec.alloc_bytes(16)?;
-        assert!(exec.ptr(&values).is_err());
+        assert_eq!(
+            exec.ptr(&values).unwrap_err().kind(),
+            ErrorKind::RuntimeState
+        );
         assert!(rng.fill_u32(exec, &mut tape, 4).is_err());
         assert!(rng.fill_u32(exec, &mut foreign_tape, 4).is_err());
         Ok(())

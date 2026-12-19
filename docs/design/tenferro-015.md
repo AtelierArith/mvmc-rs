@@ -1,0 +1,113 @@
+# tenferro 0.14 to 0.15 audit (#1376)
+
+The [release](https://github.com/tensor4all/tenferro-rs/releases/tag/v0.15.0)
+and [source comparison](https://github.com/tensor4all/tenferro-rs/compare/v0.14.0...v0.15.0)
+cover 411 changed files between commits `07639ed5` and `9ddd2c10`.
+The annotated 0.14 tag object is `06db5f6a`.
+The [previous audit](tenferro-014.md) records the 0.14 experiments.
+
+The root workspace, `gpu/mvmc-gpu-cuda` including `gpu/tenferro-ext`, and
+`benchmark/pfapack_compare` use the same upstream tag. During the migration
+the registry offered 0.15.0 for the CPU and tensor crates but only 0.14.0
+for GPU and linalg. All three locks pin the same Git commit so the stages
+share tensor types. They also follow the upstream CPU lock updates to
+`tcontract-kernel` 0.18.1 and `t4a-private-gemm-x86` 0.1.33. The isolated
+0.13 reproducer under `benchmark/tenferro_measure_direct/mwe` stays pinned.
+
+## Changes in mVMC
+
+| Path | API and behavior |
+|---|---|
+| `crates/mvmc-core/src/sr/tenferro.rs` | Cache a `TypedTensor::zeros` projection alongside the sampled SR-CG operand. Both `xᵀ O` and `O y` use `dot_general_read_into` in one engine borrow. Each iteration overwrites the projection and the caller's output. |
+| `crates/mvmc-gpu/src/tenferro_native.rs` | For complex pivots the CPU tensor reference borrows a real view and calls [`reduce_abs_sum_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-cpu/src/reduction.rs) on the two lanes of each entry. This preserves the BLAS IZAMAX ranking and first tie. A complex modulus would select a different pivot. |
+| `crates/mvmc-gpu/src/{scalar,tenferro_native}.rs` | Use `Tensor::from_vec_col_major` and `into_vec_col_major` to transfer ownership of Pfaffian and inverse buffers. Borrow status values in place. Remove the unused mutable and reverse lane adapters. |
+| `crates/mvmc-core/src/tenferro_measurement.rs`, `crates/mvmc-gpu/src/scalar.rs` | [`TypedTensorView::as_real_view`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-tensor/src/types/typed/reinterpret.rs) replaces the local pointer casts. The QP contraction reads the real component with its original stride. The CUDA test and benchmark inputs borrow adjacent real and imaginary lanes. |
+| `gpu/mvmc-gpu-cuda/src/{opt/memory,grand_canonical/physcal/memory}.rs` | Use the current device's [`CudaRuntime::memory_info`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-gpu/src/cuda/runtime/memory_info.rs) before entering the allocation scope. Re-entering an active raw scope would fail. Opt charges the cached cuBLAS handle first. Each shard uses its own free memory. The budget excludes idle reservations and retains the existing bin divisibility constraint. |
+| `gpu/tenferro-ext/src/raw_exec.rs` | Raw scopes return the original tenferro error. Failed device and pinned exchange allocations retain the out-of-memory category, byte count and underlying CUDA error. Direct driver calls in the runner crate now occur only in the profiling example and PCI identity test. |
+| `gpu/tenferro-ext/src/raw_exec/{status,rng,f64_linalg}.rs` | cuBLAS, cuSOLVER, cuRAND and context acquisition report `Error::out_of_memory` for allocation failures and `Error::runtime_state_source` for other CUDA statuses. These calls preserve the cudarc cause and leave the unknown allocation size unset. |
+| Split Opt, stabilized and grand-canonical runners | Collect both worker results before returning. A peer disconnect during an allocation failure now includes the allocating worker's diagnostic. |
+
+The old complex pivot implementation extracted the imaginary part using
+`Re(i z)`. Its `0 * Re(z)` becomes NaN when the real part is infinite.
+A plain absolute sum would turn that case into infinity and can change
+the first zero-pivot index. A tenferro `axpby_read_into_accum` retains this
+term. The tests cover non-finite inputs independently of finite ties.
+
+## Where the contract matters
+
+| Capability reviewed | Decision |
+|---|---|
+| Pfaffian and inverse | The 0.15 tensor API still lacks the paired operation with per-plane status. The [CPU rebuild](faer-pfaffian-migration.md) uses colmat 0.36.0 `pfaffian_inverse` and reusable scratch. The CUDA path keeps the shared skew factorization, signs and failure flags on device. |
+| Complex division | The tensor reference already uses tenferro division, backed by [scaled complex division](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-cpu/src/light_kernel.rs) in `strided-basic`. The tenferro API does not expose that scalar helper. Keep the scalar pfapack reference for single quotients in the sampler and its separately rounded reciprocal. |
+| LU and eigenproblems | BackFlow needs a row permutation, determinant sign and first zero pivot from partial pivoting. Complex full-pivot LU also permutes columns. The second Lanczos step uses colmat's generalized self-adjoint eigensolver. UHF and stabilized ordinary Hermitian solves already use tenferro. |
+| Gather and axpby | CUDA's faster single-axis gather cannot combine the two occupied indices, skew sign and masked updates in the resident kernels. The SR-CG kernels read coefficients and control flags on device. A host coefficient would require a round trip inside the iteration. |
+| Extension fusion, activations and FFT | The new fusion stages concern traced extensions. These runners use direct eager calls and raw CUDA sessions. Complex RBM derivatives and ordered eight-factor log products need complex hyperbolic functions. The new activations target real tensors. The greenr2k transform accepts arbitrary momentum paths and already uses tenferro products. In-place CUDA FFT requires a regular transform grid. |
+| Random primitives | The new CPU algorithms are Philox and Threefry. CPU parity requires SFMT and the resident GPU reference uses cuRAND XORWOW. Keep both generators and their draw order. |
+| Device and file APIs | The new ROCm runtime lacks the contractions and solver dispatch required by the resident path. The mVMC file contract uses Expert and C output records, with no HDF5 hyperslab store. |
+
+## Repeated sampled products
+
+On witch (Xeon E5-2699 v3, Linux x86_64, rustc 1.99.1), we measured
+three builds with the same column-major layout. A uses tenferro 0.14
+on the parent tree. B uses the 0.15 integration with only
+`crates/mvmc-core/src/sr/tenferro.rs` restored from that parent.
+C uses the complete 0.15 integration. A and B allocate the projection
+with `dot_general`. C reuses it through `dot_general_read_into`.
+All three overwrite the final product. Times are ns per
+`cg_local_product` call. The last column isolates projection reuse.
+
+| Components × samples | Data | A, 0.14 | B, 0.15 allocated | C, 0.15 cached | C/B − 1 |
+|---|---|---:|---:|---:|---:|
+| 37 × 90 | real | 14,280 | 14,044.5 | 12,573 | −10.48% |
+| 37 × 90 | complex | 22,207.5 | 21,905.5 | 19,897 | −9.17% |
+| 256 × 1,024 | real | 496,345.5 | 494,473.5 | 500,029 | +1.12% |
+| 256 × 1,024 | complex | 973,750 | 975,924 | 991,134.5 | +1.56% |
+
+For each checkout, build and run the benchmark with the same affinity.
+
+```sh
+cargo build --locked --profile test-fast -p mvmc-core --example cg_product_benchmark
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MVMC_RS_INNER_THREADS=1 \
+  taskset -c 8 target/test-fast/examples/cg_product_benchmark
+```
+
+Run the six orders ABC, CBA, BCA, ACB, CAB and BAC eight times.
+Each process warms up for 20 products and reports a median of 11 batches
+(4,000 calls each for the small inputs, 200 for the large ones). The
+table gives the median of all 48 process medians per version. The first
+12 observations suggested a 3.17% real and 3.36% complex increase for
+the large case. They are included in the 48 observations.
+
+For a second summary, compute C/B − 1 within each permutation and then
+take the median. These paired changes are −10.94% and −9.66% for the
+small real and complex inputs, and −0.52% and −0.22% for the large ones.
+Only the small inputs show a consistent speedup on this shared host.
+
+## Verification
+
+Use `cargo metadata --locked --format-version 1 --all-features` from
+each active workspace to inspect the resolved sources. The deterministic
+checks include the following commands from the repository root.
+
+```sh
+cargo nextest run --locked --cargo-profile test-fast -p mvmc-gpu
+cargo nextest run --locked --cargo-profile test-fast -p mvmc-core --lib \
+  --test measurement_tenferro_518 --test sr_tenferro_421 \
+  -E 'test(tenferro_measurement::layout_tests) | binary(measurement_tenferro_518) | binary(sr_tenferro_421)'
+cargo nextest run --manifest-path gpu/tenferro-ext/Cargo.toml --lib
+cd gpu/mvmc-gpu-cuda
+cargo nextest run --locked --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0
+cargo nextest run --locked --all-features --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0
+```
+
+The independent `tenferro-ext` manifest generates a local lockfile on its
+first standalone run. This step exercises the vendor status, pinned
+allocation and disconnection tests that dependency builds omit. The CUDA runner
+uses its own committed lockfile and requires two visible physical devices.
+The allocation test
+requests more than the device's total memory, checks the reported size
+and cause, and verifies a subsequent small allocation on the same engine.
+The [layout checks](memory-layout-inventory.md#how-to-check-the-layout)
+separate raw copies and RNG state from numerical error bounds.

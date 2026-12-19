@@ -157,12 +157,11 @@ fn columns(sampling: GcSampling) {
     let run = |device: CudaDeviceId, group: Option<(usize, [[DeviceExchange; 2]; 2])>| {
         let mut backend = CudaEngine::open(device).unwrap();
         let mut rng = rng.clone();
+        let free = crate::device_free_bytes(&backend).unwrap();
         let (sr, mut chain) = with_kernel_exec(&mut backend, "gc.sr.trace.init", |exec| {
             let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut rng);
-            Ok((
-                Dense::new(exec, &data, 1)?,
-                plan.chain(exec, &data, replay)?,
-            ))
+            let chain = plan.chain(exec, free, &data, replay)?;
+            Ok((Dense::new(exec, &data, 1)?, chain))
         })
         .unwrap();
         let rank = group.as_ref().map(|x| x.0);

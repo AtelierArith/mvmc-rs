@@ -102,9 +102,7 @@ impl GcLanczos {
             if metrics {
                 eprintln!("GC stabilized root {:?}", raw_exec_counters() - before);
             }
-            let other = handle.join().map_err(|_| "GC stabilized peer panicked")?;
-            let report = report?;
-            other?;
+            let report = crate::split_result(report, handle.join(), "GC stabilized peer panicked")?;
             Ok(report.expect("root returns the bin report"))
         })
     }

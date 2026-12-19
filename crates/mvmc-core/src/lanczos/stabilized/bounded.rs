@@ -2,7 +2,7 @@
 //! The coefficients of H and the fitted polynomial are exact inputs.
 //! C absolute_pfaffian.c adds 32 eps per finite product (line 1560)
 //! and another 32 eps times the sum of magnitudes per row (line 1678).
-//! Tenferro 0.14 handles the dense fit. Its reductions have no contract
+//! Tenferro handles the dense fit. Its reductions have no contract
 //! for ordered componentwise compensation, including the magnitude sum
 //! that decides whether the center is resolved. The independent physical
 //! H stream uses a different complex-norm rule in independent.rs.

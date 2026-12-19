@@ -39,9 +39,18 @@ impl<'a> Worker<'a> {
             .as_ref()
             .filter(|_| std::env::var_os("MVMC_GPU_SPLIT_METRICS").is_some())
             .map(|(r, _)| (*r, raw_exec_counters()));
+        let free = self
+            .chain
+            .is_none()
+            .then(|| crate::device_free_bytes(backend))
+            .transpose()
+            .map_err(|e| format!("GC bin {bin}: GC memory preflight: {e}"))?;
         let values = with_kernel_exec(backend, "gc.physcal", |exec| {
-            if self.chain.is_none() {
-                self.chain = Some(self.plan.chain(exec, self.data, self.replay.as_mut())?);
+            if let Some(free) = free {
+                self.chain = Some(
+                    self.plan
+                        .chain(exec, free, self.data, self.replay.as_mut())?,
+                );
             }
             let chain = self.chain.as_mut().unwrap();
             chain.group = group;
@@ -55,7 +64,7 @@ impl<'a> Worker<'a> {
                 |_, _, _, _| Ok(()),
             )
         })
-        .map_err(|e| format!("GC bin {bin}: {e}"))?;
+        .map_err(|e| format!("GC bin {bin}: {}", crate::cuda_error(e)))?;
         if let Some((rank, before)) = metrics {
             eprintln!(
                 "GC split bin={bin} rank={rank} total={:?}",
@@ -129,8 +138,7 @@ pub(super) fn run(
         drop(send);
         drop(results);
         drop(root);
-        thread.join().map_err(|_| "GC peer panicked")??;
-        result
+        crate::split_result(result, thread.join(), "GC peer panicked")
     })
 }
 
@@ -174,11 +182,12 @@ fn check_trace(sampling: GcSampling) {
         let mut bins = Vec::new();
         let mut chain = None;
         let mut links = group.map(|(r, links)| links.into_iter().map(move |link| (r, link)));
+        let free = crate::device_free_bytes(&gpu).unwrap();
         for bin in 0..2 {
             let result = with_kernel_exec(&mut gpu, "gc.split.trace", |exec| {
                 if chain.is_none() {
                     let replay = matches!(sampling, GcSampling::CReplay).then_some(&mut tape);
-                    chain = Some(plan.chain(exec, &data, replay)?);
+                    chain = Some(plan.chain(exec, free, &data, replay)?);
                 }
                 let chain = chain.as_mut().unwrap();
                 chain.group = links.as_mut().and_then(Iterator::next);

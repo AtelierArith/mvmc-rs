@@ -19,8 +19,7 @@
 //! fixtures with the tolerances of `docs/NUMERICAL_COMPARISONS.md`; bit identity with C is not
 //! a production requirement (`docs/PROJECT_DECISIONS.md`).
 //!
-//! The CPU engine uses tenferro's `native` provider. The `blas` provider is not selected
-//! or validated by this workspace.
+//! The serial CPU engine uses tenferro's contraction and linear algebra kernels.
 //!
 //! # Gram summation order
 //!
@@ -142,6 +141,8 @@ struct CgOperand {
     samples: usize,
     complex: bool,
     tensor: TypedTensor<f64>,
+    /// One entry per sample column, overwritten by xᵀ O on each iteration.
+    projection: TypedTensor<f64>,
 }
 
 /// Counters for profiling and tests (calls per stage, uploads of cached operands).
@@ -449,19 +450,27 @@ impl TenferroSr {
                 samples: m.samples,
                 complex,
                 tensor,
+                projection: TypedTensor::zeros([cols])?,
             });
             self.stats.cg_uploads += 1;
         }
         let vector = [m.components];
-        let op = &self.cg.as_ref().expect("operand just cached").tensor;
+        let cached = self.cg.as_mut().expect("operand just cached");
+        let op = &cached.tensor;
+        let y = &mut cached.projection;
         self.engine.exec(|engine| {
             let xt = TypedTensorView::from_col_major(&vector, &x[..m.components])?;
             // y = x^T O -> [cols]; z = O y -> [components]: one engine borrow per product.
             // tenferro 0.13 runs `O^T x` (contracting the leading axis of the matrix operand)
             // 2-3x slower than the same product with the vector first (issue #753).
-            let y = xt.dot_general(op, dot(0, 0), engine)?;
-            // Overwrite the caller's output on every iteration, including when
-            // the sample operand was already cached.
+            // Both products overwrite borrowed storage. Reuse the projection
+            // while the local sample block and its column count are unchanged.
+            engine.dot_general_read_into(
+                xt.into_tensor_read()?,
+                op.as_read(),
+                &dot(0, 0),
+                TensorWrite::from_view(TensorViewMut::F64(y.as_view_mut())),
+            )?;
             let out = TypedTensorViewMut::from_col_major(&vector, z)?;
             engine.dot_general_read_into(
                 op.as_read(),

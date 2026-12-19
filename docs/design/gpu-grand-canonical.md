@@ -556,7 +556,7 @@ devices budget a full dense workspace and, for a nonempty peer suffix,
 a packet with one acknowledgement word and the peer columns.
 
 Only the root computes the global means, applies square-root weights and
-forms Gram and energy products with tenferro 0.14. It uses the same
+forms Gram and energy products with tenferro. It uses the same
 factorization and solve as one GPU. The host combines the two observable
 sums and their weights, writes the history and passes the resulting
 parameter vector to both Slater updates before the next proposal.

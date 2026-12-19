@@ -90,7 +90,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Backend {
     /// pfapack per plane, one thread.
     CpuPfapack,
-    /// Batched tenferro tensor operations on `CpuEngine` (faer provider).
+    /// Batched tenferro tensor operations on a serial `CpuEngine`.
     TenferroNative,
 }
 
