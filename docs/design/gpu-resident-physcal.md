@@ -165,8 +165,8 @@ The other reports keep their text formats. The header contains two native
 32-bit integers, `NPara` and 1. Each parameter follows as two native doubles
 in real, imaginary order, including zero imaginary parts in real models.
 The [real and complex C fixtures](../../tests/fixtures/varbin_1235/README.md)
-cover both indexed records. The resident PhysCal CLI rejects `-b` without
-`--c-bins` before sampling.
+cover both indexed records. The fixed-particle PhysCal CLI rejects `-b` without
+`--c-bins` before sampling. [Ordinary GC](gpu-grand-canonical.md#binary-parameters-1358) takes `-b` directly.
 
 For classical Lanczos (`NLanczosEstimatorMode=0`), each bin gets a separate
 support audit and solve. Mode 1 writes `ls_qqqq` and `ls_out`, or

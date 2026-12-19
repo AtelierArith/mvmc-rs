@@ -6,7 +6,7 @@ mod split_tests;
 use super::{
     invalid,
     physcal::{upload, Plan},
-    GcSampling,
+    GcOutput, GcSampling,
 };
 use crate::opt;
 use mvmc_core::sr::tenferro::SrProduct;
@@ -390,7 +390,7 @@ pub fn run_gc_opt(
     namelist: &Path,
     initial: mvmc_core::InitialDef,
     sampling: GcSampling,
-    output: &Path,
+    output: GcOutput<'_>,
 ) -> std::result::Result<GcSrStep, String> {
     opt::with_runtime(device, |backend| {
         optimize(backend, data, namelist, initial, sampling, Some(output))
@@ -403,7 +403,7 @@ fn optimize(
     namelist: &Path,
     initial: mvmc_core::InitialDef,
     sampling: GcSampling,
-    output: Option<&Path>,
+    output: Option<GcOutput<'_>>,
 ) -> std::result::Result<GcSrStep, String> {
     let plan = sr_plan(&data, sampling)?;
     let (mut state, rng) = plan.initialize(&mut data, namelist, initial)?;
@@ -432,13 +432,13 @@ fn series(
     worker: &mut split::Worker,
     mut data: ExpertModeData,
     state: &mut VmcOptimizationState,
-    output: Option<&Path>,
+    output: Option<GcOutput<'_>>,
     mut peer: Option<split::Peer>,
 ) -> std::result::Result<GcSrStep, String> {
     let steps = data.modpara.nsr_opt_itr_step as usize;
     let window = steps - data.modpara.nsr_opt_itr_smp as usize;
     if let Some(path) = output {
-        std::fs::create_dir(path).map_err(|e| e.to_string())?;
+        std::fs::create_dir(path.directory).map_err(|e| e.to_string())?;
     }
     for step in 0..steps {
         let before = raw_exec_counters();
@@ -470,8 +470,8 @@ fn series(
         state.gc.number = [v[5], v[6]];
         // C writes history with pre-update parameters, and stores the
         // post-update parameters with the same energy in the final window.
-        if output.is_some() {
-            mvmc_core::io::output_data(&data, state, step, output, false)
+        if let Some(files) = output {
+            mvmc_core::io::output_data(&data, state, step, Some(files.directory), files.binary)
                 .map_err(|e| e.to_string())?;
         }
         mvmc_core::unpack_parameters(&mut data, &parameters).map_err(|e| e.to_string())?;
@@ -479,8 +479,9 @@ fn series(
             mvmc_core::io::store_opt_data(&data, state, step - window);
         }
         if step + 1 == steps {
-            if output.is_some() {
-                mvmc_core::io::output_opt_data(&data, state, output).map_err(|e| e.to_string())?;
+            if let Some(files) = output {
+                mvmc_core::io::output_opt_data(&data, state, Some(files.directory))
+                    .map_err(|e| e.to_string())?;
             }
             return Ok(GcSrStep {
                 energy: state.energy.etot,

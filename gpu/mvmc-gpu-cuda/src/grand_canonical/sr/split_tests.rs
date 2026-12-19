@@ -66,7 +66,18 @@ fn series(kind: &str, sampling: GcSampling, samples: i64) {
                 InitialDef::Auto
             };
             let dir = work.join(format!("{stage}{split}"));
-            let result = run_gc_opt(0, input, &list, initial, sampling, &dir).unwrap();
+            let result = run_gc_opt(
+                0,
+                input,
+                &list,
+                initial,
+                sampling,
+                GcOutput {
+                    directory: &dir,
+                    binary: false,
+                },
+            )
+            .unwrap();
             (result, dir)
         };
         let (single, reference) = run(1);

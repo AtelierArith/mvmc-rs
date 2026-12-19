@@ -1,6 +1,6 @@
 //! Indexed GC PhysCal. Initialization and per-bin output run
 //! on the host. The optional C tape is a single upload for reference replay.
-use super::{invalid, GeneralGcEndpoints, GeneralGcProposal, GeneralGcWalkers, THREADS};
+use super::{invalid, GcOutput, GeneralGcEndpoints, GeneralGcProposal, GeneralGcWalkers, THREADS};
 use mvmc_core::state::{PhysicalQuantities, SlaterElmFlat, VmcOptimizationState};
 use mvmc_core::InitialDef;
 use mvmc_expert_parsers::{ExpertModeData, Spin};
@@ -885,7 +885,7 @@ pub fn run_gc_physcal(
     backend: &mut CudaEngine,
     namelist: &Path,
     initial: &Path,
-    output: &Path,
+    output: GcOutput<'_>,
     sampling: GcSampling,
 ) -> std::result::Result<(), String> {
     let input = mvmc_core::ExpertInput::parse_namelist(namelist)?;
@@ -897,7 +897,7 @@ pub fn run_gc_physcal(
 pub fn run_gc_physcal_input(
     input: mvmc_core::ExpertInput,
     initial: &Path,
-    output: &Path,
+    output: GcOutput<'_>,
     sampling: GcSampling,
     device: usize,
 ) -> std::result::Result<(), String> {
@@ -916,7 +916,7 @@ fn execute_physcal(
     backend: &mut CudaEngine,
     input: mvmc_core::ExpertInput,
     initial: &Path,
-    output: &Path,
+    output: GcOutput<'_>,
     sampling: GcSampling,
     plan: Plan,
 ) -> std::result::Result<(), String> {
@@ -938,7 +938,7 @@ fn write_bin(
     data: &ExpertModeData,
     state: &mut VmcOptimizationState,
     bin: usize,
-    output: &Path,
+    output: GcOutput<'_>,
     v: &[f64],
     wc: f64,
 ) -> std::result::Result<(), String> {
@@ -973,7 +973,7 @@ fn write_bin(
         *dst = Complex64::new(re, im);
     }
     state.phys_quantities = Some(phys);
-    mvmc_core::io::output_phys_data(data, state, bin, Some(output), false)
+    mvmc_core::io::output_phys_data(data, state, bin, Some(output.directory), output.binary)
         .map_err(|e| e.to_string())
 }
 

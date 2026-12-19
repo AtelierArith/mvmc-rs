@@ -8,10 +8,10 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str =
-    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--two-gpu] [--green-windows | --c-bins [-b]] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
+    "usage: mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--seed U32] [--two-gpu] [--green-windows | --c-bins] [-b] [--walkers N | --gc-c-replay | --chains N | --mpi-ranks N]
 For ordinary and classical Lanczos fixed-particle inputs --c-bins writes indexed output
 (out, var, requested Greens, Twist and per-bin Lanczos results) with NVMCSample configurations per bin.
-Add -b to --c-bins to replace each text var file with a C 1.5.0 varbin record.
+Add -b to --c-bins or ordinary GC to replace each text var file with a C 1.5.0 varbin record.
 NSplitSize=2 uses two visible GPUs for ordinary real or complex --c-bins.
 Classical NLanczosMode=1 or 2 on two GPUs supports the first step for real or complex normal
 orbitals without BackFlow or sampler repair. Reweighting is supported.
@@ -127,9 +127,6 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             _ => paths.push(PathBuf::from(arg)),
         }
     }
-    if binary && !c_bins {
-        return Err("-b requires --c-bins".into());
-    }
     if chains.is_some() && mpi_ranks.is_some() {
         return Err("choose either --chains or --mpi-ranks".into());
     }
@@ -144,6 +141,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let input = input.with_seed(seed);
     let controls = &input.data().modpara;
     let stabilized = controls.lanczos_estimator_mode == 1 && controls.lanczos_mode != 0;
+    let ordinary_gc = controls.grand_canonical && controls.lanczos_mode == 0;
+    if binary && !(c_bins || ordinary_gc) {
+        return Err("-b requires --c-bins or ordinary grand-canonical PhysCal".into());
+    }
     if two_gpu && (!stabilized || controls.nsplit_size != 2 || c_bins) {
         return Err(
             "--two-gpu requires stabilized Lanczos with NSplitSize=2 and excludes --c-bins".into(),
@@ -178,8 +179,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         }
         return Ok(());
     }
-    if controls.grand_canonical && controls.lanczos_mode == 0 {
-        use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcSampling};
+    if ordinary_gc {
+        use mvmc_gpu_cuda::grand_canonical::{run_gc_physcal_input, GcOutput, GcSampling};
         if window_greens || (replay && walkers.is_some()) {
             return Err(
                 "GC PhysCal excludes Green windows and combining --walkers with --gc-c-replay"
@@ -199,7 +200,16 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 ),
             }
         };
-        return run_gc_physcal_input(input, &paths[1], &paths[2], sampling, 0);
+        return run_gc_physcal_input(
+            input,
+            &paths[1],
+            GcOutput {
+                directory: &paths[2],
+                binary,
+            },
+            sampling,
+            0,
+        );
     }
     if replay {
         return Err("--gc-c-replay requires ordinary grand-canonical PhysCal".into());
@@ -524,6 +534,9 @@ mod tests {
             run(&args).unwrap();
             args.push("-b".into());
             run(&args).unwrap();
+            let mut no_bins = args.clone();
+            no_bins.remove(3);
+            assert!(run(&no_bins).unwrap_err().contains("-b requires --c-bins"));
             args.push("--green-windows".into());
             assert!(run(&args).unwrap_err().contains("--green-windows"));
             args.pop();
@@ -538,15 +551,24 @@ mod tests {
     }
 
     #[test]
-    fn binary_requires_fixed_particle_c_bins_before_sampling() {
-        let mut args = vec!["in".into(), "params".into(), "out".into(), "-b".into()];
-        assert!(run(&args).unwrap_err().contains("-b requires --c-bins"));
-        args.push("--c-bins".into());
+    fn binary_requires_c_bins_or_ordinary_gc_before_sampling() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let out = std::env::temp_dir().join(format!("gpu-binary-invalid-{}", std::process::id()));
-        args[2] = out.clone().into();
-        for case in ["gc_811/ap", "stabilized_809/sparse8"] {
-            args[0] = root.join(case).join("namelist.def").into();
+        for list in [
+            "gc_811/ap/namelist_pl.def",
+            "stabilized_809/sparse8/namelist.def",
+            "gc_811/ap/namelist.def",
+        ] {
+            let mut args = vec![
+                root.join(list).into(),
+                "params".into(),
+                out.clone().into(),
+                "-b".into(),
+            ];
+            if list != "gc_811/ap/namelist.def" {
+                assert!(run(&args).unwrap_err().contains("-b requires --c-bins"));
+            }
+            args.push("--c-bins".into());
             let error = run(&args).unwrap_err();
             assert!(error.contains("fixed-particle"), "{error}");
             assert!(!out.exists());

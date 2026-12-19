@@ -14,6 +14,21 @@ The standard resident commands select the GC runner for NGrandCanonical=1.
 | Stabilized Lanczos | [First step for one or more sites](gpu-gc-stabilized.md) via resident-physcal. |
 | Exact GC refinement | Optional `gc-refinement` feature for the stabilized first step. |
 
+## Binary parameters (#1358)
+
+For ordinary GC, pass `-b` to `resident-opt` or `resident-physcal` directly.
+GC PhysCal already uses indexed bins. The fixed-particle `--c-bins` flag
+does not apply. Library calls take `GcOutput { directory, binary }`.
+Both single-device and split runs use the shared CPU record writers.
+
+Opt replaces `HEAD_var.dat` with `HEAD_varbin_NNN.dat` starting at
+`NDataIdxStart`, with one pre-update record per effective step. PhysCal
+replaces each indexed text parameter file with one binary record. The
+GC moments, other measurements and averaged restart retain their original
+formats. The [C reference](../../tests/fixtures/gc_1358/README.md) covers
+three optimization steps and bins 007 and 008. Stabilized Lanczos skips
+parameter output in C and rejects `-b` in the resident CLI.
+
 ## Replaying a clock seed (#1196)
 
 For ordinary GC PhysCal and dense SR, a negative RndSeed selects Unix

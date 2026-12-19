@@ -13,6 +13,14 @@ pub use endpoints::GeneralGcEndpoints;
 use tenferro_ext::raw_exec::{Arg, DeviceBuffer, DeviceRng, Function, RawExec};
 use tenferro_tensor::{Error, Result};
 
+/// Output directory and parameter record format for ordinary grand-canonical runs.
+#[derive(Clone, Copy)]
+pub struct GcOutput<'a> {
+    pub directory: &'a std::path::Path,
+    /// Emit native C varbin records instead of text parameter histories.
+    pub binary: bool,
+}
+
 const SOURCE: &str = include_str!("grand_canonical.cu");
 const KERNELS: &[&str] = &["gc_general_propose", "gc_general_commit"];
 const THREADS: u32 = 128;

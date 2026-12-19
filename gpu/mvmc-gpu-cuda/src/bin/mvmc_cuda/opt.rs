@@ -35,6 +35,7 @@ Ordinary proposals use 20 bytes per walker in a reusable 64 MiB tape
 Canonical output: zqp_opt.dat (last NSROptItrSmp steps, capped by --steps),
 zqp_final.dat (final step only), zvo_out.dat, zvo_SRinfo.dat, sampling.txt.
 GC also supports NSplitSize=2 for direct SR, including one replay walker.
+GC uses -b to replace the text parameter history with an indexed varbin file.
 GC writes the C history, GC moments and averaged restart. Use --gc-c-replay
 for a single SFMT reference chain. GC intervals are whole multiples of
 Nsite and warmup is a whole number of intervals.";
@@ -153,9 +154,6 @@ impl Command {
         if replay && config.walkers != Some(1) {
             return Err("--gc-c-replay requires one walker".into());
         }
-        if binary && m.grand_canonical {
-            return Err("-b requires fixed-particle Opt".into());
-        }
         Ok(Self {
             binary,
             replay,
@@ -167,7 +165,7 @@ impl Command {
 }
 
 fn run_gc(cmd: Command) -> Result<(), String> {
-    use mvmc_gpu_cuda::grand_canonical::{run_gc_opt, GcSampling};
+    use mvmc_gpu_cuda::grand_canonical::{run_gc_opt, GcOutput, GcSampling};
     let (mut data, path) = cmd.input.into_parts();
     let c = cmd.config;
     let m = &mut data.modpara;
@@ -200,7 +198,17 @@ fn run_gc(cmd: Command) -> Result<(), String> {
     } else {
         String::new()
     };
-    let result = run_gc_opt(c.device, data, &path, c.initial_def, sampling, &cmd.output)?;
+    let result = run_gc_opt(
+        c.device,
+        data,
+        &path,
+        c.initial_def,
+        sampling,
+        GcOutput {
+            directory: &cmd.output,
+            binary: cmd.binary,
+        },
+    )?;
     std::fs::write(cmd.output.join("sampling.txt"),format!("walkers {walkers}\nsteps {}\nwarmup {warmup}\ninterval {interval}\nseed {seed}\nrng {rng}\ndevice {}\nsolver direct\n{peer}",c.nsteps,c.device)).map_err(|e|e.to_string())?;
     println!(
         "Completed GC Opt with {walkers} walkers and {} steps, energy={:.17e}",
@@ -217,9 +225,6 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let mut cmd = Command::parse(args)?;
     let seed = super::cli_seed(cmd.input.data().modpara.rnd_seed, cmd.config.seed)?;
     cmd.input = cmd.input.with_seed(seed);
-    if cmd.input.data().modpara.grand_canonical {
-        return run_gc(cmd);
-    }
     let split = cmd.input.data().modpara.nsplit_size == 2;
     let binary_name = if cmd.binary {
         let control = &cmd.input.data().modpara;
@@ -232,6 +237,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     } else {
         None
     };
+    if cmd.input.data().modpara.grand_canonical {
+        return run_gc(cmd);
+    }
     let execute = if cmd.binary {
         run_gpu_para_opt_with_history
     } else {
