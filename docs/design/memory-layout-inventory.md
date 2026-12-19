@@ -198,3 +198,30 @@ for n in 16 32 64 128 256; do
     done
 done
 ```
+
+## Real sampler column reads (#1346)
+
+The same harness and ABBA schedule on witch gave the following medians
+in ns/call for `2ab8dbfa` / `86dc8641`. Run the reproduction above with
+these two revisions. Skip the copy when the example is already present.
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 282 / 319 | 204 / 247 | 4798 / 2350 | 5549 / 4857 | 22912 / 11046 |
+| 32 | 348 / 388 | 285 / 321 | 10104 / 5586 | 17813 / 15086 | 80147 / 35903 |
+| 64 | 584 / 570 | 512 / 498 | 27915 / 19152 | 69501 / 58466 | 307335 / 134647 |
+| 128 | 958 / 924 | 895 / 866 | 80041 / 64757 | 278519 / 234130 | 1211151 / 532785 |
+| 256 | 1794 / 1675 | 1762 / 1589 | 263119 / 236416 | 1141131 / 982601 | 4833907 / 2150187 |
+
+After each mutable borrow, the next real proposal or exchange checks
+the Slater planes for finite, exactly skew entries. A successful check
+allows a contiguous column read with an explicit sign in the contraction.
+An uncontracted exchange entry keeps the original zero sign. Arbitrary
+tables use direct row reads. Both paths borrow tenferro host storage.
+In tenferro 0.14, `gather_read` writes a separate output and
+`dot_general` does not guarantee the serial C addition order.
+
+Warmup excludes the initial check, which costs O(NQP × sites²) in
+the skew case. The results cover repeated calls between table changes.
+Exchange and accepted updates improved at every size. Single-electron
+proposals and fused overlap still took longer at 16 and 32.
