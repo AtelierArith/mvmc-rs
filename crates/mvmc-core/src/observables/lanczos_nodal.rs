@@ -95,8 +95,6 @@ impl NodalContext<'_> {
         let n_site = self.n_site();
         let n_elec = self.n_elec();
         let n_qp = self.state.slater_matrix.pf_m.len();
-        let n_size = 2 * n_elec;
-        let stride = n_size * n_size + 1;
         let mut new_idx = self.ele_idx.to_vec();
         for &(slot, site) in hops {
             new_idx[slot] = site as i64;
@@ -115,7 +113,7 @@ impl NodalContext<'_> {
                         &new_idx,
                         &slater.slater_elm_real,
                         slater.inv_m_real.as_slice(),
-                        stride,
+                        slater.inv_m_real.qp_stride(),
                         &slater.pf_m_real,
                         0,
                         n_qp,
@@ -135,7 +133,7 @@ impl NodalContext<'_> {
                         &new_idx,
                         &slater.slater_elm_real,
                         slater.inv_m_real.as_slice(),
-                        stride,
+                        slater.inv_m_real.qp_stride(),
                         &slater.pf_m_real,
                         0,
                         n_qp,
@@ -159,7 +157,7 @@ impl NodalContext<'_> {
                         &new_idx,
                         &slater.slater_elm,
                         slater.inv_m.as_slice(),
-                        stride,
+                        slater.inv_m.qp_stride(),
                         &slater.pf_m,
                         0,
                         n_qp,
@@ -179,7 +177,7 @@ impl NodalContext<'_> {
                         &new_idx,
                         &slater.slater_elm,
                         slater.inv_m.as_slice(),
-                        stride,
+                        slater.inv_m.qp_stride(),
                         &slater.pf_m,
                         0,
                         n_qp,
@@ -377,7 +375,6 @@ impl NodalContext<'_> {
         };
         let slater = &self.state.slater_matrix;
         let n_size = 2 * n_elec;
-        let stride = n_size * n_size + 1;
         let mut pf_new = vec![Complex64::new(0.0, 0.0); n_qp];
         for qp in 0..n_qp {
             pf_new[qp] = if real {
@@ -389,7 +386,7 @@ impl NodalContext<'_> {
                         n_site,
                         n_elec,
                         &slater.slater_elm_real,
-                        &slater.inv_m_real.as_slice()[qp * stride..qp * stride + n_size * n_size],
+                        slater.inv_m_real.qp_matrix_slice(qp),
                         slater.pf_m_real[qp],
                     ),
                     0.0,
@@ -406,7 +403,7 @@ impl NodalContext<'_> {
                         new_idx[slot] as usize + spin * n_site
                     },
                     &slater.slater_elm,
-                    &slater.inv_m.as_slice()[qp * stride..qp * stride + n_size * n_size],
+                    slater.inv_m.qp_matrix_slice(qp),
                     slater.pf_m[qp],
                 )
             };
@@ -763,9 +760,8 @@ thread_local! {
 }
 
 /// Assemble the skew update in C's column-major order. Each moved electron
-/// contributes a column of V. C reads inv[i * nsize + j] as element (i,j),
-/// so its inner product uses the transpose of our column-major inverse.
-/// Both transposes below are nonconjugating, including for FSZ.
+/// contributes a column of V. The contractions are Y = InvMᵀ V and
+/// G = Yᵀ V. Both transposes are nonconjugating, including for FSZ.
 fn child_matrix<T>(
     qp: usize,
     msa: &[usize],

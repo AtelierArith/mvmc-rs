@@ -447,11 +447,7 @@ pub fn finalize_oo_store(
         return;
     }
     if sample_size == 0 {
-        for i in 0..size_2 {
-            for j in 0..size_2 {
-                sr_opt_oo[i * size_2 + j] = Complex64::new(0.0, 0.0);
-            }
-        }
+        sr_opt_oo[..size_2 * size_2].fill(Complex64::ZERO);
         return;
     }
 
@@ -852,8 +848,7 @@ fn green_func2_impl<const C_KERNEL: bool>(
     // the updated electron positions, from which `rsa` and `rsb` are
     // derived inside `calculate_new_pf_m_two2_real_flat`.
     if !state.slater_matrix.pf_m_real.is_empty() {
-        let n_size = 2 * n_elec;
-        let inv_stride = n_size * n_size + 1;
+        let inv_stride = state.slater_matrix.inv_m_real.qp_stride();
         let mut pf_m_new_real = vec![0.0_f64; n_qp_full];
         calculate_new_pf_m_two2_real_flat::<C_KERNEL>(
             mi,
@@ -881,7 +876,6 @@ fn green_func2_impl<const C_KERNEL: bool>(
         };
     }
 
-    let n_size = 2 * n_elec;
     let mut new_pf = vec![Complex64::new(0.0, 0.0); n_qp_full];
     calculate_new_pf_m_two2_complex_flat(
         mi,
@@ -892,7 +886,7 @@ fn green_func2_impl<const C_KERNEL: bool>(
         &my_ele_idx,
         &state.slater_matrix.slater_elm,
         state.slater_matrix.inv_m.as_slice(),
-        n_size * n_size + 1,
+        state.slater_matrix.inv_m.qp_stride(),
         &state.slater_matrix.pf_m,
         0,
         n_qp_full,
@@ -1160,7 +1154,6 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY:
         let z = crate::backflow::fsz::overlap(data, &my_ele_idx, &my_ele_num, &my_ele_spn);
         return crate::c_complex::divide(proj_ratio * z, ip).conj();
     }
-    let n_size = 2 * n_elec;
     if C_REAL {
         let mut new_pf = vec![0.0; n_qp_full];
         calculate_new_pf_m2_fsz_real_flat(
@@ -1171,7 +1164,7 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY:
             &my_ele_spn,
             &state.slater_matrix.slater_elm_real,
             state.slater_matrix.inv_m_real.as_slice(),
-            n_size * n_size + 1,
+            state.slater_matrix.inv_m_real.qp_stride(),
             &state.slater_matrix.pf_m_real,
             0,
             n_qp_full,
@@ -1197,7 +1190,7 @@ fn green_func1_fsz_impl<const C_KERNEL: bool, const C_REAL: bool, const PF_ONLY:
         &my_ele_spn,
         &state.slater_matrix.slater_elm,
         state.slater_matrix.inv_m.as_slice(),
-        n_size * n_size + 1,
+        state.slater_matrix.inv_m.qp_stride(),
         &state.slater_matrix.pf_m,
         0,
         n_qp_full,
@@ -1733,7 +1726,7 @@ fn calh1_real_fast<const TIMED: bool>(
     timer.start_diag(925, diag);
     let n_site = data.modpara.nsite as usize;
     let n_elec = data.modpara.nelec as usize;
-    let inv_stride = (2 * n_elec).pow(2) + 1;
+    let inv_stride = state.slater_matrix.inv_m_real.qp_stride();
     let tables = state
         .transfer_cache
         .direct_tables
@@ -1860,7 +1853,7 @@ fn calh1_real_fast_green(
         ele_idx,
         &sm.slater_elm_real,
         sm.inv_m_real.as_slice(),
-        (2 * n_elec).pow(2) + 1,
+        sm.inv_m_real.qp_stride(),
         &sm.pf_m_real,
         weights,
         n_site,
@@ -2066,9 +2059,6 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
             crate::backflow::overlap(data, &scratch.ele_idx, &scratch.ele_num, state.all_complex);
         return crate::c_complex::divide(proj_ratio * new_ip, ip).conj();
     }
-    // The main-calculation state keeps one pad slot per QP; Julia's
-    // wrapper compacts the same inverse planes before its Green helper.
-    let inv_stride = (2 * n_elec).pow(2) + 1;
     if !state.slater_matrix.pf_m_real.is_empty() {
         scratch.new_pf_real.resize(n_qp_full, 0.0);
         scratch.new_pf_real.fill(0.0);
@@ -2080,7 +2070,7 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
             &scratch.ele_idx,
             &state.slater_matrix.slater_elm_real,
             state.slater_matrix.inv_m_real.as_slice(),
-            inv_stride,
+            state.slater_matrix.inv_m_real.qp_stride(),
             &state.slater_matrix.pf_m_real,
             0,
             n_qp_full,
@@ -2108,7 +2098,7 @@ fn green_func1_impl<const TIMED: bool, const TRANSFER: bool, const C_KERNEL: boo
         &scratch.ele_idx,
         &state.slater_matrix.slater_elm,
         state.slater_matrix.inv_m.as_slice(),
-        inv_stride,
+        state.slater_matrix.inv_m.qp_stride(),
         &state.slater_matrix.pf_m,
         0,
         n_qp_full,
@@ -2520,8 +2510,12 @@ fn lanczos_move_tables(
         .filter(|&slot| ele_idx[slot] != moved_idx[slot])
         .collect();
     let split = |slot: usize| (slot % n_elec, (slot / n_elec) as u8);
-    let stride = (2 * n_elec).pow(2) + 1;
     let slater = &mut task.slater_matrix;
+    let stride = if all_complex {
+        slater.inv_m.qp_stride()
+    } else {
+        slater.inv_m_real.qp_stride()
+    };
     match diffs.as_slice() {
         [] => true,
         &[slot] => {

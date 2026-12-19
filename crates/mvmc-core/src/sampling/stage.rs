@@ -41,7 +41,7 @@ pub struct StageGeom {
 /// Host tables a stage may read or update in place. A device-resident stage ignores `inv_m`
 /// (it holds the inverses itself) and writes `pf_m` only after a recomputation.
 pub struct StageTables<'a> {
-    /// Slater orbital table `[NQP][2 Nsite][2 Nsite]`.
+    /// Slater orbital table `[2 Nsite, 2 Nsite, NQP]`.
     pub slater_elm: &'a SlaterElmFlat<f64>,
     /// Host inverse table, mVMC convention (`invM = -X^-1`).
     pub inv_m: &'a mut InvMColMajor<f64>,
@@ -54,7 +54,7 @@ pub struct StageTables<'a> {
 /// Host tables of a single-component rebuild: [`StageTables`] without the Pfaffian vector,
 /// which the sampler repair holds while it rebuilds components (#743).
 pub struct ComponentTables<'a> {
-    /// Slater orbital table `[NQP][2 Nsite][2 Nsite]`.
+    /// Slater orbital table `[2 Nsite, 2 Nsite, NQP]`.
     pub slater_elm: &'a SlaterElmFlat<f64>,
     /// Host inverse table, mVMC convention (`invM = -X^-1`).
     pub inv_m: &'a mut InvMColMajor<f64>,

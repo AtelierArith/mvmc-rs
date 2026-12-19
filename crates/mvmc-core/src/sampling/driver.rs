@@ -282,7 +282,7 @@ pub fn vmc_make_sample_real_engine<
         )));
     }
 
-    let inv_stride = n_size * n_size + 1;
+    let inv_stride = state.slater_matrix.inv_m_real.qp_stride();
     let geom = StageGeom {
         n_site,
         n_elec,
@@ -299,7 +299,7 @@ pub fn vmc_make_sample_real_engine<
     let mut tmp_ele_proj_cnt = state.electron_config.tmp_ele_proj_cnt.clone();
 
     let mut burn_flag = state.electron_config.counter[9] != 0;
-    let pool = ThreadedPfaPackWorkspace::new(state.workspace.n_size, 1);
+    let pool = ThreadedPfaPackWorkspace::new(n_size, 1);
     let initialization = (|| {
         // Sync the real-mode Slater table from the complex master.
         // Both tables use the same flat layout. Borrow once so the content version
@@ -636,7 +636,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
     let mut tmp_ele_proj_cnt = state.electron_config.tmp_ele_proj_cnt.clone();
 
     let mut burn_flag = state.electron_config.counter[9] != 0;
-    let pool = ThreadedPfaPackWorkspace::new(state.workspace.n_size, 1);
+    let pool = ThreadedPfaPackWorkspace::new(n_size, 1);
     let initialization = (|| {
         if burn_flag {
             state.electron_config.restore_burn();
@@ -724,7 +724,7 @@ pub fn vmc_make_sample_with_reducer_timed<const TIMED: bool, R: Reducer + ?Sized
     let mut rbm_cnt_old = crate::sampling::rbm::make_rbm_cnt(&tmp_ele_num, &rbm_cfg);
     let mut rbm_cnt_new = vec![Complex64::new(0.0, 0.0); rbm_cnt_old.len()];
 
-    let inv_stride = n_size * n_size + 1;
+    let inv_stride = state.slater_matrix.inv_m.qp_stride();
     let mut pf_m_new = vec![Complex64::new(0.0, 0.0); n_qp_full];
     let mut proj_cnt_new = vec![0_i64; tmp_ele_proj_cnt.len()];
     let n_out_step = if burn_flag {
@@ -1286,7 +1286,7 @@ pub fn vmc_make_sample_fsz_with_reducer_timed<const TIMED: bool, R: Reducer + ?S
         burn_flag = false;
     }
 
-    let inv_stride = n_size * n_size + 1;
+    let inv_stride = state.slater_matrix.inv_m.qp_stride();
     let mut pf_m_new = vec![Complex64::new(0.0, 0.0); n_qp_full];
     let mut proj_cnt_new = vec![0_i64; tmp_ele_proj_cnt.len()];
     // Issue #403: C's FSZ code has no RBM factor at all (a C defect, see the manual's

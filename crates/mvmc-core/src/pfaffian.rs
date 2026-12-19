@@ -415,7 +415,7 @@ where
         // Publish with the compute partition, so each worker copies the planes it just
         // produced (still in its cache) and the next per-QP region finds them there.
         // `InvMColMajor` stores each `n_size^2` plane followed by one pad slot.
-        let stride = inv_m.n_size() * inv_m.n_size() + 1;
+        let stride = inv_m.qp_stride();
         debug_assert_eq!(plane_len + 1, stride);
         let table = &mut inv_m.as_mut_slice()[qp_start * stride..];
         let table_len = (count * stride).min(table.len());
@@ -789,7 +789,7 @@ pub fn calc_m_all_fsz_real(
     assert!(qp_start <= qp_end && qp_end <= matrix.pf_m_real.len());
     assert!(qp_end <= matrix.inv_m_real.n_qp_full());
     assert_eq!(matrix.inv_m_real.n_size(), 2 * n_elec);
-    let stride = (2 * n_elec).pow(2) + 1;
+    let stride = matrix.inv_m.qp_stride();
     let backup_pf = matrix.pf_m[qp_start..qp_end].to_vec();
     let backup_inv = matrix.inv_m.as_slice()[qp_start * stride..qp_end * stride].to_vec();
     calc_m_all_fsz_complex(
@@ -2079,7 +2079,7 @@ mod tests {
         let n_qp_full = 1;
         let mut slater = SlaterElmFlat::<f64>::zeros(n_qp_full, n_site);
         // Place a single non-zero pair in slater_elm so the assembled
-        // (column-major) matrix is the 2x2 skew block [[0, -a], [a, 0]].
+        // matrix is the 2x2 skew block [[0, a], [-a, 0]].
         // ele_idx[0]=0 (up electron on site 0) -> rsi=0,
         // ele_idx[1]=0 (down electron on site 0) -> rsi=0+1*n_site=2.
         // So we want slater_elm[0, 2] = a (for msi=0, msj=1).
@@ -2095,14 +2095,8 @@ mod tests {
             &ele_idx, &slater, &mut inv_m, &mut pf, 0, n_qp_full, n_site, n_elec, &pool,
         )
         .expect("real kernel succeeds on the 2x2 skew block");
-        // The assembled column-major matrix is M = -slater[transposed].
-        // For our slater_elm[0, 2] = a / [2, 0] = -a, the assembled M
-        // (stored as inv_m[msj, msi] = -slater[rsi, rsj]) gives the
-        // value at (row=0, col=1) = -slater_elm[2, 0] = -(-a) = a; the
-        // skew structure forces M = [[0, a], [-a, 0]].
-        //
-        // Pf(M) = a. After utu2inv we get M^{-1} = (1/a) * [[0, 1], [-1, 0]];
-        // the final sign flip yields the published inv_m = -M^{-1}.
+        // M[0, 1] = -slater_elm[2, 0] = a. Hence Pf(M) = a and
+        // M^{-1} = [[0, -1], [1, 0]] / a. InvMColMajor holds -M^{-1}.
         assert_relative_eq!(pf[0], a, max_relative = 1e-15);
         assert_relative_eq!(inv_m.get(0, 0, 0), 0.0, epsilon = 1e-15);
         assert_relative_eq!(inv_m.get(0, 0, 1), 1.0 / a, max_relative = 1e-15);

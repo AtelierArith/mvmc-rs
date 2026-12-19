@@ -54,7 +54,7 @@ pub struct BlockCtx<'a, G: SamplingRng, R: Reducer + ?Sized> {
     pub rng: &'a mut G,
     /// Shared sizes of this walker (`StageGeom`).
     pub geom: StageGeom,
-    /// Slater orbital table `[NQP][2 Nsite][2 Nsite]`.
+    /// Slater orbital table `[2 Nsite, 2 Nsite, NQP]`.
     pub slater_elm: &'a SlaterElmFlat<f64>,
     /// Host inverse table, mVMC convention.
     pub inv_m: &'a mut InvMColMajor<f64>,

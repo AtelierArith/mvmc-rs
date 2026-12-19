@@ -9,7 +9,7 @@
 //! | Rust item | Upstream Julia |
 //! |---|---|
 //! | [`SlaterElmFlat`] | `slater_elm` (column-major `[ri+si*Nsite, rj+sj*Nsite, QPidx]`) |
-//! | [`InvMColMajor`] | `inv_m` (column-major `[QPidx][mi+si*Ne][mj+sj*Ne]` + per-QP pad slot) |
+//! | [`InvMColMajor`] | `inv_m` (column-major `[mi+si*Ne, mj+sj*Ne, QPidx]` + per-QP pad slot) |
 //! | [`EnergyData`] | `EnergyData` |
 //! | [`SROptData`] | `SROptData` |
 //! | [`ElectronConfiguration`] | `ElectronConfiguration` |
@@ -188,10 +188,9 @@ impl<T: TensorScalar + PartialEq> PartialEq for SlaterElmFlat<T> {
 /// inside one QP plane, with the upstream `+1` pad slot per QP that
 /// `vmc_sampling.jl:3236` reserves for the Pfaffian buffer.
 ///
-/// Sign meaning (issue #754): with `A` the skew matrix that `calculate_m_all` writes into a
-/// plane before the rebuild (C's `invM`, upper triangle authoritative), the rebuilt plane holds
-/// `-A^-1` column-major, so `A * plane = -I`. This is C's `InvM`: C and the sampler read it with
-/// the row names `inv[msi * n_size + msj]`, which by skew symmetry is `A^-1[msi, msj]`.
+/// For the occupied skew matrix `A` (upper triangle authoritative), the rebuilt
+/// plane holds `-A^-1`, so `A * plane = -I`. A move of electron `msi` uses column
+/// `msi`. Its entry at row `msj` equals `A^-1[msi, msj]` by skew symmetry.
 #[derive(Debug)]
 pub struct InvMColMajor<T> {
     data: TypedTensor<T>,
@@ -248,6 +247,13 @@ impl<T: TensorScalar> InvMColMajor<T> {
         self.n_size
     }
 
+    /// Distance between adjacent QP columns of the compact tenferro tensor.
+    /// Each column stores a square inverse followed by one reserved slot.
+    #[inline]
+    pub(crate) fn qp_stride(&self) -> usize {
+        self.data.shape()[0]
+    }
+
     /// Total entries, including the per-QP pad slot.
     pub fn len(&self) -> usize {
         self.raw().len()
@@ -266,7 +272,7 @@ impl<T: TensorScalar> InvMColMajor<T> {
         debug_assert!(qp < self.n_qp_full);
         debug_assert!(row < self.n_size);
         debug_assert!(col < self.n_size);
-        qp * (self.n_size * self.n_size + 1) + row + col * self.n_size
+        qp * self.qp_stride() + row + col * self.n_size
     }
 
     /// Read `inv_m[qp][row, col]`.
@@ -301,31 +307,25 @@ impl<T: TensorScalar> InvMColMajor<T> {
     /// Borrow one QP plane as a contiguous column-major slice of length
     /// `n_size * n_size` (the pad slot is dropped).
     pub fn qp_matrix_slice(&self, qp: usize) -> &[T] {
-        let stride = self.n_size * self.n_size + 1;
-        let start = qp * stride;
-        let end = start + self.n_size * self.n_size;
-        &self.raw()[start..end]
+        let stride = self.qp_stride();
+        &self.raw()[qp * stride..(qp + 1) * stride - 1]
     }
 
     /// Mutably borrow one QP plane (matrix portion only). This is the full-overwrite writer
     /// of the recompute kernels: it does not read the old contents.
     pub fn qp_matrix_slice_mut(&mut self, qp: usize) -> &mut [T] {
-        let stride = self.n_size * self.n_size + 1;
-        let start = qp * stride;
-        let end = start + self.n_size * self.n_size;
-        &mut self.raw_mut()[start..end]
+        let stride = self.qp_stride();
+        &mut self.raw_mut()[qp * stride..(qp + 1) * stride - 1]
     }
 
     /// Read the Pfaffian-pad slot for one QP.
     pub fn pad_slot(&self, qp: usize) -> T {
-        let stride = self.n_size * self.n_size + 1;
-        self.raw()[qp * stride + self.n_size * self.n_size]
+        self.raw()[(qp + 1) * self.qp_stride() - 1]
     }
 
     /// Write the Pfaffian-pad slot for one QP.
     pub fn set_pad_slot(&mut self, qp: usize, value: T) {
-        let stride = self.n_size * self.n_size + 1;
-        let k = qp * stride + self.n_size * self.n_size;
+        let k = (qp + 1) * self.qp_stride() - 1;
         self.raw_mut()[k] = value;
     }
 }
@@ -1057,19 +1057,10 @@ impl std::fmt::Debug for ThreadedPfaPackWorkspace {
 // Sampling workspace
 // ---------------------------------------------------------------------------
 
-/// Pre-allocated scratch for the sampling hot loop (`SamplingWorkspace`).
+/// Scratch for the sampling hot loop. The active inverse and Pfaffians
+/// live in [`SlaterMatrixData`] throughout sampling and measurement.
 #[derive(Debug)]
 pub struct SamplingWorkspace {
-    /// Real per-QP `inv_m` scratch shaped `[n_size, n_size, n_qp_full]`.
-    pub inv_m_real_temp: Vec<f64>,
-    /// Real per-QP Pfaffian scratch (length `n_qp_full`).
-    pub pf_m_real_temp: Vec<f64>,
-
-    /// Complex per-QP `inv_m` scratch shaped `[n_size, n_size, n_qp_full]`.
-    pub inv_m_temp: Vec<Complex64>,
-    /// Complex per-QP Pfaffian scratch.
-    pub pf_m_temp: Vec<Complex64>,
-
     /// Per-sample projection scratch (length `n_proj`).
     pub proj_cnt_new: Vec<i64>,
     /// Per-sample new real Pfaffian scratch (length `n_qp_full`).
@@ -1092,13 +1083,7 @@ pub struct SamplingWorkspace {
 impl SamplingWorkspace {
     /// Mirror of `SamplingWorkspace(n_size, n_qp_full, n_proj, n_site)`.
     pub fn zeros(n_size: usize, n_qp_full: usize, n_proj: usize, n_site: usize) -> Self {
-        let scratch_real = vec![0.0; n_size * n_size * n_qp_full];
-        let scratch_cplx = vec![Complex64::new(0.0, 0.0); n_size * n_size * n_qp_full];
         Self {
-            inv_m_real_temp: scratch_real,
-            pf_m_real_temp: vec![0.0; n_qp_full],
-            inv_m_temp: scratch_cplx,
-            pf_m_temp: vec![Complex64::new(0.0, 0.0); n_qp_full],
             proj_cnt_new: vec![0; n_proj],
             pf_m_new_real: vec![0.0; n_qp_full],
             pf_m_new: vec![Complex64::new(0.0, 0.0); n_qp_full],
@@ -1383,6 +1368,9 @@ mod tests {
         a.set_pad_slot(1, 99.0);
         // Column-major linearisation matches `qp * (n_size^2 + 1) + row + col * n_size`.
         let stride = n_size * n_size + 1;
+        assert_eq!(a.qp_stride(), stride);
+        assert_eq!(a.data.strides(), &[1, stride as isize]);
+        assert_eq!(InvMColMajor::<f64>::zeros(0, n_elec).qp_stride(), stride);
         let first = 1 + 4 * n_size;
         let second = stride + 5 + 2 * n_size;
         assert_eq!(a.as_slice()[first], 11.0);
