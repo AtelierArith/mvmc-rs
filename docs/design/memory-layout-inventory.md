@@ -336,3 +336,34 @@ proposal-only run the fused medians at 16, 32 and 64 were 176 / 174,
 251 / 234 and 460 / 430. Small differences on this shared host should
 be treated as comparable performance. Both runs exclude the initial
 skew check and cover real normal-mode sampling.
+
+### Sampler check after the layout audit (#754)
+
+The real normal-mode benchmark above was repeated on witch (Linux x86_64,
+Xeon E5-2699 v3, rustc 1.99.1, `test-fast`, CPU 11, one inner worker).
+The baseline is `2ab8dbfa`. To reconstruct the candidate CPU sources,
+merge `7f6537c3` into `1ccd5b1c` in a separate checkout. Its `crates`
+tree is `de223313a3ed9fd4aca2da31280daaefa87d2c2a`. The subsequent
+Clippy edit enumerates the same occupied sites in the measurement stage.
+This benchmark times proposals and accepted updates between Slater changes.
+
+A preliminary nine-pair run on this shared host had mixed results for
+hop proposals at 32 and 128 electrons (+4.5% and +0.7% by medians).
+For the integration run we repeated the complete schedule above three
+times at **every** size. Each entry gives the baseline / candidate
+median in ns per call over those 27 pairs. Each process uses
+`15000000/n/n + 300` iterations and the same example source.
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 283 / 279 | 208 / 198 | 4688 / 2295 | 5477 / 4743 | 23310 / 11132 |
+| 32 | 362 / 359 | 298 / 275 | 10765 / 5794 | 18005 / 15144 | 85705 / 38735 |
+| 64 | 607 / 587 | 541 / 500 | 28812 / 19810 | 69390 / 57910 | 330512 / 147502 |
+| 128 | 964 / 945 | 927 / 833 | 82985 / 65266 | 290260 / 243931 | 1308230 / 565928 |
+| 256 | 1850 / 1666 | 1827 / 1585 | 275331 / 239176 | 1156532 / 1025933 | 5007376 / 2278066 |
+
+All 25 candidate medians were at or below baseline. Each cell also had
+at least 18 of 27 pairs at or below baseline. Small differences, including
+the 32-electron hop, are comparable performance on this host. These
+measurements exclude the initial skew check and do not cover FSZ,
+complex proposals or an entire optimization run.
