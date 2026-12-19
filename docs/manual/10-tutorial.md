@@ -87,14 +87,14 @@ Final-window means (30 steps): [-8.607008448725692, 0.0]
 ```
 
 The window mean of the energy is $-8.6070$, i.e. $-0.5379$ per site; the last single step ($-0.5419$) is not an average and fluctuates.
-Files written (`ls -l`): `zvo_out.dat` (46 500 bytes, 300 rows), `zvo_var.dat` (1.7 MB, 300 rows of 306 numbers),
+Files written (`ls -l`): `zvo_out_001.dat` (46 500 bytes, 300 rows), `zvo_var_001.dat` (1.7 MB, 300 rows of 306 numbers),
 `zqp_opt.dat`, `zqp_gutzwiller_opt.dat`, `zqp_jastrow_opt.dat`, `zqp_orbital_opt.dat`. The direct SR solver writes no `zvo_SRinfo.dat`
 ([9.4](09-output-files.md#94-solver-information-zvo_srinfodat)).
 
-### Convergence: `zvo_out.dat`
+### Convergence: `zvo_out_001.dat`
 
 Columns are $\operatorname{Re}\langle H\rangle$, $\operatorname{Im}\langle H\rangle$, $\langle\lvert E_{\rm loc}\rvert^2\rangle$, relative variance, $\langle S_z\rangle$, $\langle S_z^2\rangle$
-([9.1](09-output-files.md#91-energy-per-step-zvo_outdat-opt-and-zvo_out_nnndat-phys)). Selected rows:
+([9.1](09-output-files.md#91-energy-per-step-zvo_out_nnndat)). Selected rows:
 
 | Step (1-based) | $\langle H\rangle$ | $\langle H\rangle/N_s$ | relative variance |
 |----------------|--------------------|------------------------|-------------------|
@@ -230,7 +230,7 @@ $E_{\rm LS}=-8.8934$ ($-0.5558$ per site), the relative variance dropped from $2
 - **Timers.** `MVMC_C_TIMER=1 mvmc hubbard_L16/namelist.def --nsteps 30 --nsmp 5 --out-dir out_t` additionally writes `zvo_CalcTimer.dat`
   ([9.5](09-output-files.md#95-timers)); for this model most of the time is in `hopping update` and `UpdateMAll`.
 - **Rejected input.** C 1.5.0 and Rust reject `NSRCG 3` with any `NStore`. Use `NSRCG 2` for diagonally scaled CG and set `NSplitSize 1`.
-- **Reproducibility.** Running the same command twice with `--seed 5` gives byte-identical `zvo_out.dat`.
+- **Reproducibility.** Running the same command twice with `--seed 5` gives byte-identical `zvo_out_001.dat`.
 
 The example programs (`cargo run -p mvmc-cli --example hubbard_chain`, `heisenberg_chain_real`, `heisenberg_chain_cmp`, `heisenberg_chain_fsz`) run the inputs of the Julia reference
 (`extern/Julia-mVMC/examples/inputs`, found through the submodule or `JULIA_MVMC_ROOT`) for a few SR steps (`JULIA_MVMC_EXAMPLE_STEPS`, `MVMC_OUT_DIR`); they were not run for this manual **(unverified)**.

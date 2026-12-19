@@ -212,15 +212,6 @@ mod mpi_run {
         out
     }
 
-    /// Rust names the ParaOpt files without C's `_001` data-index suffix.
-    fn rust_name(case: &Case, c_name: &str) -> String {
-        if case.phys {
-            c_name.to_owned()
-        } else {
-            c_name.replace("_001", "")
-        }
-    }
-
     /// Rust versus C. Observed Rust-vs-C scaled maxima, ungrouped and grouped
     /// alike: PhysCal 2.4e-11 (complex FSZ, NQPFull = 2), ParaOpt 7e-10.
     fn c_reference_tolerance(case: &Case) -> f64 {
@@ -265,7 +256,7 @@ mod mpi_run {
                 if world.is_root() {
                     let reference = c_dir(&case, ranks, width);
                     for name in file_names(&reference) {
-                        let actual = out.join(rust_name(&case, &name));
+                        let actual = out.join(&name);
                         if case.compare_c {
                             let diff = scaled_difference(&actual, &reference.join(&name));
                             assert!(
@@ -288,8 +279,7 @@ mod mpi_run {
                             &SingleProcessReducer,
                         );
                         for name in file_names(&reference) {
-                            let rust = rust_name(&case, &name);
-                            let diff = scaled_difference(&out.join(&rust), &serial.join(&rust));
+                            let diff = scaled_difference(&out.join(&name), &serial.join(&name));
                             assert!(
                                 diff <= serial_tolerance(&case),
                                 "{} world {ranks}: grouped vs serial Rust {name} scaled diff {diff:e}",

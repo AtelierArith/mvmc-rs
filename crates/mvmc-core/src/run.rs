@@ -2217,14 +2217,7 @@ mod mpi_tests;
 fn read_run_summary(data: &ExpertModeData, output_dir: &Path) -> Result<RunSummary, String> {
     let nsteps = data.modpara.nsr_opt_itr_step as usize;
     let nsmp = data.modpara.nsr_opt_itr_smp as usize;
-    // Issue #48 requires configured-head readback; Julia v0.5.0 hardcodes
-    // zvo here despite honoring CDataFileHead in its writer.
-    let head = if data.modpara.c_data_file_head.is_empty() {
-        "zvo"
-    } else {
-        &data.modpara.c_data_file_head
-    };
-    let path = output_dir.join(format!("{head}_out.dat"));
+    let path = output_dir.join(crate::io::opt_filename(data, "out"));
     let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let lines: Vec<_> = text.lines().map(|line| line.trim().to_owned()).collect();
     if lines.len() < nsteps {

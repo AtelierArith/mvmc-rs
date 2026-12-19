@@ -398,7 +398,7 @@ fn complex_fsz_twenty_step_optimization_is_repeatable() {
     let (second, repeated) = run("second");
     assert!(energy.is_finite());
     assert_eq!(energy.to_bits(), repeated.to_bits());
-    for name in ["zvo_out.dat", "zqp_opt.dat", "zvo_var.dat"] {
+    for name in ["zvo_out_001.dat", "zqp_opt.dat", "zvo_var_001.dat"] {
         assert_eq!(
             std::fs::read(first.join(name)).unwrap(),
             std::fs::read(second.join(name)).unwrap(),

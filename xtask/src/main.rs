@@ -973,16 +973,20 @@ fn run_rust_hubbard_once(
             model.name
         )
     })?;
-    // Prefer the full-precision zvo_out.dat value; the CLI prints only 10 decimals.
+    // Prefer the full-precision zvo_out_NNN.dat value; the CLI prints only 10 decimals.
     let energy =
         read_rust_energy_per_site(out_root, &namelist).or_else(|| parse_rust_final_energy(&stdout));
     Ok((seconds, energy, output))
 }
 
-/// Read the last `zvo_out.dat` row, divide the total energy by `Nsite`, and
+/// Read the last `zvo_out_NNN.dat` row, divide the total energy by `Nsite`, and
 /// return the energy per site at full printed precision.
 fn read_rust_energy_per_site(out_root: &Path, namelist: &Path) -> Option<f64> {
-    let text = fs::read_to_string(out_root.join("zvo_out.dat")).ok()?;
+    let text = fs::read_to_string(out_root.join(format!(
+        "zvo_out_{:03}.dat",
+        modpara_value::<i64>(namelist, "NDataIdxStart").unwrap_or(0)
+    )))
+    .ok()?;
     let last = text.lines().rfind(|line| !line.trim().is_empty())?;
     let etot = last.split_whitespace().next()?.parse::<f64>().ok()?;
     let nsite = modpara_nsite(namelist)?;
@@ -1002,7 +1006,7 @@ fn modpara_nvmc_sample(namelist: &Path) -> Option<usize> {
     modpara_value(namelist, "NVMCSample")
 }
 
-fn modpara_value(namelist: &Path, key: &str) -> Option<usize> {
+fn modpara_value<T: std::str::FromStr>(namelist: &Path, key: &str) -> Option<T> {
     let dir = namelist.parent()?;
     let namelist_text = fs::read_to_string(namelist).ok()?;
     let modpara_name = namelist_text.lines().find_map(|line| {
@@ -1513,7 +1517,7 @@ fn run_rust_physcal(
         let (seconds, _output) =
             run_rust_physcal_once(&binary, &namelist, &opt_params, model.mode, &out, config)?;
         // PhysCal writes one indexed `zvo_out_NNN.dat` per sample; the
-        // optimization reader's non-indexed `zvo_out.dat` does not exist here.
+        // optimization history is a single file at the starting index.
         let energy = read_rust_physcal_energy_per_site(&out, &namelist);
         measurements.push(Measurement {
             implementation: "rust",
@@ -2243,7 +2247,7 @@ fn parse_rust_physcal_seconds(stdout: &str) -> Option<f64> {
 /// Read the last indexed `zvo_out_NNN.dat` sample row and divide by `Nsite`.
 ///
 /// PhysCal writes one indexed file per sample, unlike the optimization path's
-/// single `zvo_out.dat`.
+/// single `zvo_out_NNN.dat`.
 fn read_rust_physcal_energy_per_site(out_root: &Path, namelist: &Path) -> Option<f64> {
     let mut entries: Vec<PathBuf> = fs::read_dir(out_root)
         .ok()?
@@ -2662,7 +2666,7 @@ fn print_bench_help() {
     println!("  --julia-root <DIR>   Julia-mVMC checkout [default: ../extern/Julia-mVMC]");
     println!("  --julia-bin <PATH>   Julia executable or pinned binary [default: julia +1.13.1]");
     println!("  --csv <PATH>         CSV output [default: target/bench/julia_vs_rust.csv]");
-    println!("  --keep-output        keep per-run zvo_out.dat / zqp_opt.dat files");
+    println!("  --keep-output        keep per-run zvo_out_NNN.dat / zqp_opt.dat files");
 }
 
 fn print_hubbard_help() {

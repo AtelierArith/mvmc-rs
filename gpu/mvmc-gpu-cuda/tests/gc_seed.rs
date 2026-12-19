@@ -55,11 +55,7 @@ fn gc_cli_replays_the_announced_seed() {
                     let settings = fs::read_to_string(out.join("sampling.txt")).unwrap();
                     assert!(settings.lines().any(|l| l == format!("seed {resolved}")));
                 }
-                let file = if opt {
-                    "zvo_out.dat"
-                } else {
-                    "zvo_out_001.dat"
-                };
+                let file = "zvo_out_001.dat";
                 let fields = fs::read_to_string(out.join(file))
                     .unwrap()
                     .split_whitespace()

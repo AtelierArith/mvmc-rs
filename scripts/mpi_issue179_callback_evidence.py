@@ -35,7 +35,7 @@ def validate(directory, ranks, failure_rank):
         for key in ("d:initial-rng", "d:rng"):
             if len(rows.get(key, [])) != 624:
                 raise ValueError(f"rank {rank}: missing RNG state")
-    for filename in ("zvo_out.dat", "zvo_var.dat"):
+    for filename in ("zvo_out_001.dat", "zvo_var_001.dat"):
         lines = (directory / filename).read_text().splitlines()
         if len(lines) != 1 or not lines[0].split() or any(
                 not math.isfinite(float(value)) for value in lines[0].split()):

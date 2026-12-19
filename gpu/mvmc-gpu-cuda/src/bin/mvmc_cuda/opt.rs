@@ -233,7 +233,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         if Path::new(head).file_name() != Some(head.as_ref()) {
             return Err("CDataFileHead must be a file prefix within the output directory".into());
         }
-        Some(format!("{head}_varbin_{:03}.dat", control.n_data_idx_start))
+        Some(mvmc_core::io::opt_filename(cmd.input.data(), "varbin"))
     } else {
         None
     };
@@ -469,7 +469,7 @@ mod tests {
                 "zqp_opt.dat",
             ] {
                 let expected = read(root.join("gc_822/opt_series").join(kind).join(file));
-                let check = |name: &str| read(dir.join(name).join(file.replace("_001", "")));
+                let check = |name: &str| read(dir.join(name).join(file));
                 // Match the one-step bounds for 8x8 Pfaffian ratios and
                 // regularized solves, including the two-record deviation.
                 let eps = match file {

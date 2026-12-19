@@ -35,7 +35,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 対応外・条件付き入力 | Julia と C の入力規約は異なります | CPU の通常軌道と一般軌道で SpinJastrow を利用可能。大正準集団では `NSPGaussLeg=1` が必要。常駐 CUDA 版では粒子数固定の場合に SpinJastrow を利用可能。C で未定義のグループ化 CG は拒否。詳細は [7.5](07-input-files.md#75-サポートされる入力と拒否される入力) |
 | 高水準ランナー | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `RunConfig` を伴う `run::run_para_opt_from_namelist`(同じ引数)。CLIはこれをラップします |
 | `1e-14` のスレーター振幅カットオフ | 従来のJuliaのテーブル構築で適用 | 適用**しません**(Cは宣言された値を読み込みます、`slater_update.rs:46`) |
-| 最適化中の出力名 | `zvo_out.dat`, `zvo_var.dat` | 同じ(Cとは異なります、[9.1](09-output-files.md#91-ステップごとのエネルギー-zvo_outdat-opt-と-zvo_out_nnndat-phys)) |
+| 最適化中の出力名 | `zvo_out.dat`, `zvo_var.dat` | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` |
 | Juliaの複素数の除算 | Juliaのカーネルで使用 | Juliaの演算順序が保たれる箇所では移植されています(`julia_complex`)。Cの演算順序が必要な箇所ではC方式の変種(`c_complex`、`*_c_compat`)。実数の `exp`、`log`、`hypot`、`sin/cos` は C と同じくプラットフォームの libm を使います |
 
 ## 11.3 Cリファレンスとの既知の相違
@@ -50,8 +50,8 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 |---|------|---|------|
 | 1 | ドライバーのオプション | `-b -h -m -o -F -e -s -v` | `-b -h -m -o -F -e -s -v` と位置引数 `initpara` は実装済み(`-m` は、C が `N` で割る `N <= 0` を拒否、[MultiDef モード](08-running.md#multidef-モード-m))、Rust 独自の長いオプションあり([8.1](08-running.md#81-mvmcコマンド)) |
 | 2 | Standardモード / StdFace | 組み込み(`-s`) | [7.6](07-input-files.md#76-standard-モードstdface)の格子について `mvmc -s` / `--dry-run`。他は未移植。C の格子ルーチンの明らかな不具合は再現せず修正([7.6](07-input-files.md#76-standard-モードstdface)) |
-| 3 | 最適化中の `zvo_out`/`zvo_var` | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | `zvo_out.dat`, `zvo_var.dat` |
-| 4 | `zvo_SRinfo.dat` | 直接法とCGの両方のソルバーで書き出し | CGのみ |
+| 3 | 最適化中の `zvo_out`/`zvo_var` | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` |
+| 4 | `zvo_SRinfo.dat` | 直接法とCGの両方のソルバーで書き出し | 直接法と CG |
 | 5 | `zvo_time_NNN.dat`, `zvo_varbin_NNN.dat` | 書き出し(`-b` でバイナリ) | どちらも書き出し(`-b` は C のヘッダーで、C の切り詰められたブロックの代わりに完全な `2*NPara` ブロック。[8.1](08-running.md#バイナリ出力-b)) |
 | 6 | タイマーファイルの接頭辞 | `CDataFileHead` | 常に `zvo` |
 | 7 | `modpara.def` のパーサーの既定値 | `SetDefaultValuesModPara` | `ModParaParameters::default`([7.2](07-input-files.md#72-modparadef)) |
@@ -107,7 +107,7 @@ C 1.5.0 では実数 RBM に対応し、OptTrans の SR レイアウトを修正
 4. **`--help` のテキスト**は、既定の出力ディレクトリが「namelist parent dir」であると述べていますが、コードは `<namelist parent>/output` を使います(観測)。
 5. **`--mode`** は検証されるだけのラベルであり、一致しないラベル(たとえば実数モデルでの `--mode fsz`)も黙って受け付けられます(観測)。
 6. **タイマーのファイル名**は `CDataFileHead` を無視します([9.5](09-output-files.md#95-タイマー))。
-7. **直接法ソルバーの `zvo_SRinfo.dat`** は書き出されません([9.4](09-output-files.md#94-ソルバー情報-zvo_srinfodat))。
+7. 直接法の zvo_SRinfo.dat は反復回数を含む CG の info 列を省きます。
 8. **(C 1.4.0) 実数モードでのOptTransの微分のレイアウト**(決定は #370 に記録)。C の `calculateOptTransDiff`(`vmccal.c:652`)は `double complex *` のポインタオフセット付きで呼ばれる(`vmccal.c:475`)ため、微分 *i* はパラメータスロット *i* ではなく複素スロット `offset + i` に書かれます。`NQPOptTrans = 3` の実数モード実行では、ネイティブCのステップ1オペランド(`tests/fixtures/c_order_sr_operands/opt_real-cg-store0.txt`、観測)で、微分1が欠落し、微分2が微分1のスロットに入り、最後のスロットは0になります。Rust の `opt_trans_diff`(`observables.rs:957`)は数学的に正しいレイアウトを保ち、`real_mode_opttrans_derivatives_use_their_own_slots`(`sum_i w_i O_i = 1`)で固定されています。この欠陥は tmisawa/Julia-mVMC#55 として報告済みで、各オペランド配列の影響を受ける末尾2要素はC比較から除外しています([NUMERICAL_COMPARISONS](../../NUMERICAL_COMPARISONS.md))。複素モードは調べていません。
 9. **Lanczos法の失敗時の出力**が異なります([6.2](06-theory-observables-lanczos.md#62-1ステップ-lanczos-波動関数))。
 10. **Rustの `modpara.def` の既定値**はCと異なります([7.2](07-input-files.md#72-modparadef))。したがって、キーを省略した実行の結果は、2つのプログラム間で互換ではありません。

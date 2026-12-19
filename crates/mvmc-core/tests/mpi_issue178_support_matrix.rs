@@ -466,7 +466,7 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
                 );
                 if group.is_output_root() {
                     assert_eq!(
-                        fs::read_to_string(out.join("zvo_out.dat"))
+                        fs::read_to_string(out.join("zvo_out_001.dat"))
                             .unwrap()
                             .lines()
                             .count(),
@@ -487,7 +487,7 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
                 println!("ISSUE178_OPT_CALLBACK rank={} width={width} bad_rank={bad_rank} callbacks={calls} error={error:?} words={} raw={:?} cursor={} config={:?}",
                 world.rank(), rng.words_consumed(), rng.state_snapshot().0, rng.state_snapshot().1, state.electron_config);
             }
-            // Only the output root writes: block its actual zvo_out.dat with a
+            // Only the output root writes: block its actual zvo_out_001.dat with a
             // directory. Peers have valid paths; their local filesystem cannot fail.
             let mut data = loaded("heisenberg_chain_real", false);
             data.modpara.nsplit_size = width as i64;
@@ -497,7 +497,7 @@ fn public_grouped_matrix_and_paraopt_callback_output_failures() {
             let mut rng = Sfmt19937Rng::new(11272 + group.seed_offset() as u32);
             let out = local.join(format!("output-error-{trial}-{width}"));
             let setup = if group.is_output_root() {
-                fs::create_dir(&out).and_then(|()| fs::create_dir(out.join("zvo_out.dat")))
+                fs::create_dir(&out).and_then(|()| fs::create_dir(out.join("zvo_out_001.dat")))
             } else {
                 Ok(())
             };

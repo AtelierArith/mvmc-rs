@@ -116,7 +116,7 @@ a summary; the exact text of the tutorial run is shown in [chapter 10](10-tutori
 
 - `Completed N SR steps in T s` — wall-clock time of the run phase.
 - `Final energy / site` — real part of the **last step's** $\langle H\rangle$ divided by `Nsite` (noisy; one step only).
-- `Final-window means (n steps): [a, b]` — the means of the real and imaginary parts of $\langle H\rangle$ over the last `n = NSROptItrSmp` rows of `zvo_out.dat`.
+- `Final-window means (n steps): [a, b]` — the means of the real and imaginary parts of $\langle H\rangle$ over the last `n = NSROptItrSmp` rows of `zvo_out_NNN.dat`.
 
 The banner line `mode : NVMCCalMode=...` prints the value read from `modpara.def`.
 
@@ -281,7 +281,7 @@ The values of `MVMC_C_TIMER` and the `*_DIAG` variables are compared with the li
 ## 8.6 Reproducibility
 
 Two runs of the same binary with the same inputs, seed and process layout produce byte-identical output files; the tutorial run was repeated with
-`--seed 5` and `cmp` reported identical `zvo_out.dat` **(observed)**. Different BLAS providers, platforms or thread layouts may change
+`--seed 5` and `cmp` reported identical `zvo_out_NNN.dat` **(observed)**. Different BLAS providers, platforms or thread layouts may change
 floating-point sums in the last bits and, through the Metropolis test, subsequent configurations; this is expected and is why cross-implementation
 comparisons use tolerances ([11.4](11-compatibility.md#114-numerical-comparison-policy)).
 

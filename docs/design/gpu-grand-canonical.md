@@ -21,7 +21,17 @@ GC PhysCal already uses indexed bins. The fixed-particle `--c-bins` flag
 does not apply. Library calls take `GcOutput { directory, binary }`.
 Both single-device and split runs use the shared CPU record writers.
 
-Opt replaces `HEAD_var.dat` with `HEAD_varbin_NNN.dat` starting at
+Opt writes the energy and text parameter histories at NDataIdxStart,
+using HEAD_out_NNN.dat and HEAD_var_NNN.dat. HEAD_SRinfo.dat is
+unindexed. Dense GC SR uses the existing tenferro solve and reports
+the C active count, cutoff counts, variance extrema and signed largest
+update. One device reduction on the coordinator exports six doubles
+(48 bytes) per step when files are requested. No active components
+produce a header without a solve row. CG is outside the GC runner's scope.
+The fixed-particle resident optimizer retains its separate two-column
+energy log and CG diagnostics described in [resident Opt](gpu-resident-opt.md).
+
+Opt replaces `HEAD_var_NNN.dat` with `HEAD_varbin_NNN.dat` starting at
 `NDataIdxStart`, with one pre-update record per effective step. PhysCal
 replaces each indexed text parameter file with one binary record. The
 GC moments, other measurements and averaged restart retain their original

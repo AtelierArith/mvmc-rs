@@ -118,12 +118,7 @@ fn check_run(suffix: &str, parameters: &str, physcal: bool, flag: &str, drift: O
         counters.split_whitespace().collect::<Vec<_>>()
     );
     let compare = |reference_dir: &Path, file: &str, absolute, relative| {
-        let name = if !physcal && file == "zvo_out_001.dat" {
-            "zvo_out.dat"
-        } else {
-            file
-        };
-        let actual = fs::read_to_string(output.join(name)).unwrap();
+        let actual = fs::read_to_string(output.join(file)).unwrap();
         let reference = fs::read_to_string(reference_dir.join(file)).unwrap();
         numerical_comparison::assert_numeric_text(
             actual.trim(),

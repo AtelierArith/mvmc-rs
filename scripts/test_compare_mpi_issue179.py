@@ -106,7 +106,7 @@ class EvidenceChecks(unittest.TestCase):
 
     def test_actual_cli_root_gate_propagates_mismatch_and_malformed_data(self):
         source = Path(__file__).with_name("verify_mpi_issue179.sh").read_text()
-        match = re.search(r'awk -v atol=.*?\'(.*?)\' "\$dir/output/zvo_out.dat"', source, re.S)
+        match = re.search(r'awk -v atol=.*?\'(.*?)\' "\$dir/output/zvo_out_001.dat"', source, re.S)
         self.assertIsNotNone(match, "root gate changed; update this observation boundary")
         with tempfile.TemporaryDirectory() as directory:
             a, b = Path(directory) / "rust", Path(directory) / "julia"

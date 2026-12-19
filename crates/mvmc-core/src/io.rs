@@ -1,8 +1,8 @@
-//! `zvo_out.dat` / `zqp_opt.dat` / `zvo_var.dat` writers.
+//! `zvo_out_NNN.dat` / `zqp_opt.dat` / `zvo_var_NNN.dat` writers.
 //!
 //! Port target: `MVMCOptimizers.jl/src/data_io.jl`. The byte-for-byte
 //! tolerance vs. C `%.18e` is documented in `docs/PORTING_PLAN.md`
-//! Risks section -- short version: parse-then-compare for `zvo_out.dat`
+//! Risks section -- short version: parse-then-compare for `zvo_out_NNN.dat`
 //! (integration tests already do this), exact byte-diff for
 //! `zqp_opt.dat` via a small `format_c_double` helper.
 
@@ -175,7 +175,14 @@ fn output_gc(state: &VmcOptimizationState, dir: Option<&Path>, first: bool) -> i
     )
 }
 
-/// Append (or overwrite, when `step == 0`) one `zvo_out.dat` row.
+/// C InitFile uses a signed, zero-padded starting index on all Opt histories.
+pub fn opt_filename(data: &ExpertModeData, kind: &str) -> String {
+    let head = data.modpara.c_data_file_head.as_str();
+    let head = if head.is_empty() { "zvo" } else { head };
+    format!("{head}_{kind}_{:03}.dat", data.modpara.n_data_idx_start)
+}
+
+/// Append (or overwrite, when `step == 0`) one `zvo_out_NNN.dat` row.
 /// Mirrors `output_data!(data, state, step; output_dir=...)`.
 ///
 /// With `binary` (C `-b`, `FlagBinary`) no `_var` text file is written; the
@@ -188,12 +195,6 @@ pub fn output_data(
     output_dir: Option<&Path>,
     binary: bool,
 ) -> io::Result<()> {
-    let head = if data.modpara.c_data_file_head.is_empty() {
-        "zvo".to_string()
-    } else {
-        data.modpara.c_data_file_head.clone()
-    };
-
     let etot = state.energy.etot;
     let etot2 = state.energy.etot2;
     let variance = if etot.norm() > 1.0e-14 {
@@ -209,7 +210,7 @@ pub fn output_data(
         output_gc(state, output_dir, mode_first)?;
     }
 
-    let out_path = output_path(&format!("{head}_out.dat"), output_dir)?;
+    let out_path = output_path(&opt_filename(data, "out"), output_dir)?;
     let mut out_file = open_step_file(&out_path, mode_first)?;
     writeln!(
         out_file,
@@ -227,8 +228,7 @@ pub fn output_data(
     if binary {
         // C 1.5.0 InitFile writes the header and outputData appends
         // one Para block per step (vmcmain.c:1668). Step 0 creates the file.
-        let index = data.modpara.n_data_idx_start;
-        let path = output_path(&format!("{head}_varbin_{index:03}.dat"), output_dir)?;
+        let path = output_path(&opt_filename(data, "varbin"), output_dir)?;
         let mut file = open_step_file(&path, mode_first)?;
         let parameters = all_parameters(data);
         if mode_first {
@@ -238,7 +238,7 @@ pub fn output_data(
         return Ok(());
     }
 
-    let var_path = output_path(&format!("{head}_var.dat"), output_dir)?;
+    let var_path = output_path(&opt_filename(data, "var"), output_dir)?;
     let mut var_file = open_step_file(&var_path, mode_first)?;
     write!(
         var_file,

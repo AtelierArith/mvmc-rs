@@ -281,8 +281,8 @@ fn callbacks_observe_post_sync_parameters_and_do_not_change_rng_trajectory() {
         base_state.electron_config.ele_idx
     );
     assert_eq!(
-        fs::read(dir.join("zvo_out.dat")).unwrap(),
-        fs::read(base_dir.join("zvo_out.dat")).unwrap()
+        fs::read(dir.join("zvo_out_001.dat")).unwrap(),
+        fs::read(base_dir.join("zvo_out_001.dat")).unwrap()
     );
     let mut hash = 0xcbf29ce484222325_u64;
     for _ in 0..624 {
@@ -397,7 +397,7 @@ fn sampling_only_stops_after_one_output_and_before_sr_or_final_parameters() {
     assert_eq!(calls, [(0, state.energy.etot, 0)]);
     assert_eq!(before, data.slater_params);
     assert_eq!(
-        fs::read_to_string(dir.join("zvo_out.dat"))
+        fs::read_to_string(dir.join("zvo_out_001.dat"))
             .unwrap()
             .lines()
             .count(),
@@ -670,8 +670,8 @@ fn enabled_sections_preserve_parameters_samples_energy_and_rng() {
         assert_eq!(base_state.energy, state.energy);
         assert_eq!(base_state.opt_data, state.opt_data);
         assert_eq!(
-            fs::read(base_dir.join("zvo_out.dat")).unwrap(),
-            fs::read(dir.join("zvo_out.dat")).unwrap()
+            fs::read(base_dir.join("zvo_out_001.dat")).unwrap(),
+            fs::read(dir.join("zvo_out_001.dat")).unwrap()
         );
         for _ in 0..624 {
             assert_eq!(base_rng.gen_rand32(), rng.gen_rand32());
@@ -1581,8 +1581,8 @@ fn nstore_controls_production_buffers_without_changing_sampling() {
         assert_eq!(direct_state.electron_config, stored_state.electron_config);
         assert_eq!(direct_state.energy, stored_state.energy);
         assert_eq!(
-            fs::read(direct_dir.join("zvo_out.dat")).unwrap(),
-            fs::read(stored_dir.join("zvo_out.dat")).unwrap()
+            fs::read(direct_dir.join("zvo_out_001.dat")).unwrap(),
+            fs::read(stored_dir.join("zvo_out_001.dat")).unwrap()
         );
         for _ in 0..624 {
             assert_eq!(direct_rng.gen_rand32(), stored_rng.gen_rand32());

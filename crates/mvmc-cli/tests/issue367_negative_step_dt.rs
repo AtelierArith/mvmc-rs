@@ -59,7 +59,7 @@ fn negative_step_dt_runs_like_the_positive_step_and_reports_diagonalization_mode
     assert!(!String::from_utf8_lossy(&positive.stderr).contains("Diagonalization Mode"));
     // Same control path, same operands: deterministic runs must reproduce
     // exactly (only the sign handling differs, and it is removed).
-    for file in ["zvo_out.dat", "zqp_opt.dat"] {
+    for file in ["zvo_out_001.dat", "zqp_opt.dat"] {
         assert_eq!(
             fs::read_to_string(negative_out.join(file)).unwrap(),
             fs::read_to_string(positive_out.join(file)).unwrap(),

@@ -802,7 +802,7 @@ fn multi_step_multi_walker_runs_are_repeatable_and_walkers_agree() {
                 );
             }
             assert_eq!(walkers[0].summary.zvo_first_n.len(), 4, "{model}");
-            let zvo = fs::read(dir.join("out/zvo_out.dat")).unwrap();
+            let zvo = fs::read(dir.join("out/zvo_out_001.dat")).unwrap();
             let rngs: Vec<_> = walkers.iter().map(|w| w.rng.state_snapshot()).collect();
             let energies: Vec<_> = walkers.iter().map(|w| w.state.energy.etot).collect();
             outputs.push((zvo, rngs, energies));

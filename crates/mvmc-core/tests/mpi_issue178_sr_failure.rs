@@ -170,7 +170,7 @@ fn exercise(
         assert_eq!(callbacks, 1);
     }
     if reducer.is_output_root() {
-        let text = fs::read_to_string(out.join("zvo_out.dat")).unwrap();
+        let text = fs::read_to_string(out.join("zvo_out_001.dat")).unwrap();
         assert_eq!(text.lines().count(), 1, "measurement output precedes SR");
         assert_eq!(out.join("zqp_opt.dat").exists(), !collective_failure);
     } else {

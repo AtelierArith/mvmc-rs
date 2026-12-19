@@ -12,7 +12,7 @@ class RepeatEvidenceTests(unittest.TestCase):
         self.roots = [Path(self.temp.name) / name for name in ("first", "second")]
         for root in self.roots:
             root.mkdir()
-            for name in ("rank-0.txt", "rank-1.txt", "zvo_out.dat", "zvo_var.dat", "zqp_opt.dat"):
+            for name in ("rank-0.txt", "rank-1.txt", "zvo_out_001.dat", "zvo_var_001.dat", "zqp_opt.dat"):
                 (root / name).write_text("protocol-test-only\n")
 
     def check(self, cg=0, exits=(0, 0)):
@@ -34,7 +34,7 @@ class RepeatEvidenceTests(unittest.TestCase):
             self.check()
 
     def test_changed_output_fails(self):
-        (self.roots[1] / "zvo_var.dat").write_text("changed\n")
+        (self.roots[1] / "zvo_var_001.dat").write_text("changed\n")
         with self.assertRaisesRegex(ValueError, "mismatch"):
             self.check()
 

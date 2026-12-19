@@ -15,11 +15,11 @@
 
 | ファイル | opt | phys | 条件 |
 |------|-----|------|-----------|
-| `zvo_out.dat` | yes | – | 常に |
-| `zvo_var.dat` | yes | – | 常に |
+| `zvo_out_NNN.dat` | yes | – | 常に |
+| `zvo_var_NNN.dat` | yes | – | 通常（-b 指定時は varbin） |
 | `zqp_opt.dat` | yes | – | 常に(最後に) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` かつブロックが空でない |
-| `zvo_SRinfo.dat` | CG のみ | – | `NSRCG != 0` |
+| `zvo_SRinfo.dat` | yes | – | 直接法と CG |
 | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosMode=0` または `NLanczosEstimatorMode=0` |
 | `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
 | `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
@@ -31,7 +31,7 @@
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | タイマー用環境変数 ([8.5](08-running.md#85-環境変数)) |
 
-## 9.1 ステップごとのエネルギー: `zvo_out.dat` (opt) と `zvo_out_NNN.dat` (phys)
+## 9.1 ステップごとのエネルギー `zvo_out_NNN.dat`
 
 SR ステップごとに1行(opt。ファイルはステップ0で切り詰められ、以降は追記されます)、または1行のみ(phys)です。6列からなります。
 
@@ -56,9 +56,10 @@ C の書式は `"% .18e % .18e  % .18e % .18e %.18e %.18e\n"` で、3列目の�
 > - C: `InitFile` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:33`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
 > - Rust: `output_phys_data` — `crates/mvmc-core/src/io.rs:259`
-> - 整合性: (**命名の違い**) 最適化では、C はデータインデックス付きでファイルを書き出します(`zvo_out_001.dat` と `zvo_var_001.dat`、`initfile.c:60,64`、`NDataIdxStart`)。Rust は**インデックスなしの `zvo_out.dat` と `zvo_var.dat`** を書き出します(Julia の規約、`io.rs:113,128`)。PhysCal のファイルは両者ともインデックス付きです。最適化出力の分散列は、$\lvert\langle H\rangle\rvert\le10^{-14}$ のとき `0.0` になります(`io.rs:103`)。
 
-## 9.2 ステップごとのパラメータ: `zvo_var.dat` と `zvo_var_NNN.dat`
+最適化では全ステップを開始番号 NDataIdxStart のファイルに保存し、PhysCal ではビンごとに番号を進めます。最適化では、エネルギー平均の絶対値が 1e-14 以下の場合に分散列を 0.0 とします。
+
+## 9.2 ステップごとのパラメータ `zvo_var_NNN.dat`
 
 1ステップにつき1行です。行は $\operatorname{Re}\langle H\rangle,\ \operatorname{Im}\langle H\rangle,\ 0.0,\ \operatorname{Re}\langle H^2\rangle,\ \operatorname{Im}\langle H^2\rangle,\ 0.0$ で始まり、続いて
 [3.1](03-theory-wavefunction.md#パラメータのレイアウト)のレイアウト(射影、RBM、BackFlow、Slater、OptTrans。未割り当てスロットと予約スロットも書き出されます)に従うパラメータベクトルの**すべての**エントリについて、3つ組
@@ -100,7 +101,7 @@ NGutzwillerIdx  4
 
 ## 9.4 ソルバー情報: `zvo_SRinfo.dat`
 
-**CG** ソルバー(`NSRCG != 0`)のみが書き出します。1行のヘッダーに続いて、SR ステップごとに1行です。
+直接法は8列で、CG は末尾に info 列を追加します。以下は CG の例です。
 
 ```text
 #Npara Msize optCut diagCut sDiagMax  sDiagMin    absRmax       imax info
@@ -117,7 +118,7 @@ C のマニュアルによれば、実数モードのパラメータの虚部成
 > - C: `StochasticOpt` (writes the direct-solver row) — `extern/mVMC-1.4.0/src/mVMC/stcopt.c:33`
 > - C: `InitFile` (header, opened for every optimization) — `extern/mVMC-1.4.0/src/mVMC/initfile.c:33`
 > - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:101`
-> - 整合性: (**相違**) C は*直接法*ソルバーでも `zvo_SRinfo.dat` を書き出します(`stcopt.c:157`、反復回数の列なし)。Rust は CG の経路でのみ書き出します(`crates/mvmc-core/src/sr/cg.rs:208-241`、接頭辞は `CDataFileHead`)。直接法ソルバーの実行では `zvo_SRinfo.dat` は生成されません **(観測)**。Rust では、ヘッダー行はファイルが新規または空の場合にのみ書き出されます。
+
 
 ## 9.5 タイマー
 
@@ -198,9 +199,7 @@ PhysCal のサンプルごとに1度書き出され、ファイルはインデ�
 |--------|---------|------|
 | `zvo_time_NNN.dat` | ステップごとのサンプリング進捗、採択率、タイムスタンプ(`OutputTime`) | 書き出さない |
 | `zvo_varbin_NNN.dat` | `zvo_var` のバイナリ版(`-b`) | `-b` で書き出す([8.1](08-running.md#バイナリ出力-b)) |
-| 直接法ソルバーの `zvo_SRinfo.dat` | [9.4](#94-ソルバー情報-zvo_srinfodat) を参照 | 書き出さない |
 | `zvo_ls_qcisajsq_*`, `zvo_ls_qcisajscktaltq_*` | `_DEBUG` ビルドのみ | 書き出さない |
-| 最適化中の `zvo_out_NNN.dat`/`zvo_var_NNN.dat` | インデックス接尾辞 | `zvo_out.dat`/`zvo_var.dat` として書き出す |
 
 ## 9.9 後処理: `greenr2k` (グリーン関数のフーリエ変換)
 

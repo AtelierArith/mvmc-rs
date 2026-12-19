@@ -86,7 +86,7 @@ fn check(case: &str, mut command: Command) {
         }
     }
 
-    let history = fs::read_to_string(run.join("out/zvo_var.dat")).unwrap();
+    let history = fs::read_to_string(run.join("out/zvo_var_001.dat")).unwrap();
     assert_eq!(history.lines().count(), 4);
     let mut rows = history
         .lines()

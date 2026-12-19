@@ -72,11 +72,11 @@ $$
 $$
 
 Note that the second moment stored as `Etot2` (the column called $\langle H^2\rangle$
-in `zvo_out.dat`) is $\langle F^\dagger F\rangle=\langle\lvert E_{\rm loc}\rvert^2\rangle$, **not**
+in `zvo_out_NNN.dat`) is $\langle F^\dagger F\rangle=\langle\lvert E_{\rm loc}\rvert^2\rangle$, **not**
 $\langle F(x,H^2)\rangle$. The C manual explains why: the product form is
 numerically more stable and gives a non-negative variance for a finite sample
 ([C manual, *Power Lanczos method*](../../extern/mVMC-1.4.0/doc/en/source/algorithm.rst)).
-The relative variance written to `zvo_out.dat` is
+The relative variance written to `zvo_out_NNN.dat` is
 
 $$
 \text{variance}=\operatorname{Re}\frac{\langle H^2\rangle_{\rm est}-\langle H\rangle^2}{\langle H\rangle^2}.
@@ -233,6 +233,6 @@ moved configuration is obtained with the two-electron update of
 
 ## 2.6 Quantities that need only the diagonal
 
-`Sz` accumulators (`sztot`, `sztot2`, the last two columns of `zvo_out.dat`) are
+`Sz` accumulators (`sztot`, `sztot2`, the last two columns of `zvo_out_NNN.dat`) are
 computed from `eleNum` by `calculate_sz` (`crates/mvmc-core/src/observables.rs:192`).
 For the sz-conserved path they are identically zero.

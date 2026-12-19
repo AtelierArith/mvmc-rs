@@ -42,12 +42,7 @@ fn run(case: &str, opt: bool) {
         String::from_utf8_lossy(&result.stderr)
     );
     let compare = |file: &str, abs: f64, rel: f64| {
-        let name = if opt && file == "zvo_out_001.dat" {
-            "zvo_out.dat"
-        } else {
-            file
-        };
-        let path = output.join(name);
+        let path = output.join(file);
         let actual =
             fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let reference = fs::read_to_string(expected.join(file)).unwrap();

@@ -67,7 +67,7 @@ for ((rank=0;rank<world;rank++));do
    fixed-short)printf '0 0 0 0 0 0\n' > "$dir/fixed.dat" ;;
    fixed-token)printf '0 0 invalid 0 0 0\n' > "$dir/fixed.dat" ;;
    output)mkdir "$dir/output"
-    if ((phys));then mkdir "$dir/output/zvo_out_001.dat";else mkdir "$dir/output/zvo_out.dat";fi ;;
+    mkdir "$dir/output/zvo_out_001.dat" ;;
   esac
  fi
  local_diag="$diagnostic"

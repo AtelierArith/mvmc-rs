@@ -319,7 +319,7 @@ def main():
                     workers = [int(n) for _, _, n in re.findall(r"^EXECUTION (\d+) (\d+) (\d+)$", text, re.MULTILINE)]
                     for rep, seconds, energy in measurements:
                         out = cell / impl / f"run-{args.warmups + rep - 1}"
-                        values = (out / "zvo_out.dat").read_text().splitlines()
+                        values = (out / ("zvo_out_001.dat" if impl == "rust" else "zvo_out.dat")).read_text().splitlines()
                         if len(values) != args.steps or not (out / "zqp_opt.dat").is_file():
                             raise RuntimeError(f"incomplete outputs: {out}")
                         row = dict(model=f"L{size}", implementation=impl, ranks=ranks, threads=threads, blas_threads=1, rep=rep,

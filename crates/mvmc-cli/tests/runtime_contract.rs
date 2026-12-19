@@ -493,7 +493,7 @@ fn nonfinite_sr_failure_stops_after_step_zero_with_nonzero_exit() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("direct SR failed at step 0"), "{error}");
     assert_eq!(
-        fs::read_to_string(out_dir.join("zvo_out.dat"))
+        fs::read_to_string(out_dir.join("zvo_out_001.dat"))
             .unwrap()
             .lines()
             .count(),
@@ -572,8 +572,8 @@ fn timer_environment_controls_reports_without_changing_numerical_output() {
     assert!(!legacy.join("zvo_CalcTimer.dat").exists());
     assert!(!legacy.join("zvo_CalcTimerDiag.dat").exists());
     assert_numeric_output(
-        &fs::read_to_string(legacy.join("zvo_out.dat")).unwrap(),
-        &fs::read_to_string(baseline.join("zvo_out.dat")).unwrap(),
+        &fs::read_to_string(legacy.join("zvo_out_001.dat")).unwrap(),
+        &fs::read_to_string(baseline.join("zvo_out_001.dat")).unwrap(),
         false,
         "obsolete timer variable",
     );
@@ -598,15 +598,15 @@ fn timer_environment_controls_reports_without_changing_numerical_output() {
         assert!(diag.join("zvo_CalcTimer.dat").is_file());
         assert!(diag.join("zvo_CalcTimerDiag.dat").is_file());
         assert_numeric_output(
-            &fs::read_to_string(diag.join("zvo_out.dat")).unwrap(),
-            &fs::read_to_string(baseline.join("zvo_out.dat")).unwrap(),
+            &fs::read_to_string(diag.join("zvo_out_001.dat")).unwrap(),
+            &fs::read_to_string(baseline.join("zvo_out_001.dat")).unwrap(),
             false,
             "diag observation output",
         );
     }
     assert_numeric_output(
-        &fs::read_to_string(enabled.join("zvo_out.dat")).unwrap(),
-        &fs::read_to_string(baseline.join("zvo_out.dat")).unwrap(),
+        &fs::read_to_string(enabled.join("zvo_out_001.dat")).unwrap(),
+        &fs::read_to_string(baseline.join("zvo_out_001.dat")).unwrap(),
         false,
         "enabled observation output",
     );
@@ -762,8 +762,8 @@ fn check_cli_and_library_model(
     let summary = mvmc_core::run_para_opt_from_namelist(namelist, config).unwrap();
     assert_eq!(summary.status, 0);
     for name in [
-        "zvo_out.dat",
-        "zvo_var.dat",
+        "zvo_out_001.dat",
+        "zvo_var_001.dat",
         "zqp_opt.dat",
         "zqp_gutzwiller_opt.dat",
         "zqp_jastrow_opt.dat",
@@ -792,7 +792,7 @@ fn check_cli_and_library_model(
             );
         }
     }
-    fs::read_to_string(out.join("zvo_out.dat")).unwrap()
+    fs::read_to_string(out.join("zvo_out_001.dat")).unwrap()
 }
 
 #[test]
@@ -1070,7 +1070,7 @@ fn opttrans_sr_failure_reaches_cli_status_and_preserves_failure_boundary() {
         "{}",
         String::from_utf8_lossy(&successful.stderr)
     );
-    for name in ["zvo_out.dat", "zvo_var.dat"] {
+    for name in ["zvo_out_001.dat", "zvo_var_001.dat"] {
         let actual = fs::read_to_string(out.join(name)).unwrap();
         assert_eq!(
             actual.lines().count(),
@@ -1269,13 +1269,7 @@ fn paired_zero_translation_cli_rejects_and_signed_units_remain_valid() {
             assert!(!out.exists());
         } else {
             assert!(result.status.success(), "{stderr}");
-            assert!(out
-                .join(if physcal {
-                    "zvo_out_001.dat"
-                } else {
-                    "zvo_out.dat"
-                })
-                .is_file());
+            assert!(out.join("zvo_out_001.dat").is_file());
         }
     }
 }
@@ -1340,7 +1334,7 @@ fn classical_lanczos_controls_leave_opt_on_the_c150_sr_path() {
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().contains("_ls_")));
         for (actual, reference) in [
-            ("zvo_out.dat", "zvo_out_001.dat"),
+            ("zvo_out_001.dat", "zvo_out_001.dat"),
             ("zqp_opt.dat", "zqp_opt.dat"),
         ] {
             // Single SR solve and normalization with different BLAS kernels.

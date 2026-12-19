@@ -15,7 +15,7 @@ class CallbackEvidenceTests(unittest.TestCase):
                      "d:trace-events": [1], "d:trace-000000": checkpoint,
                      "d:initial-rng": [0] * 624, "d:rng": [0] * 624}
         self.write(self.rows)
-        for filename in ("zvo_out.dat", "zvo_var.dat"):
+        for filename in ("zvo_out_001.dat", "zvo_var_001.dat"):
             (self.root / filename).write_text("0\n")
 
     def write(self, rows):
@@ -59,7 +59,7 @@ class CallbackEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(self.root, 2, 0)
         self.write(self.rows)
-        (self.root / "zvo_out.dat").write_text("0\n0\n")
+        (self.root / "zvo_out_001.dat").write_text("0\n0\n")
         with self.assertRaises(ValueError):
             validate(self.root, 2, 0)
 

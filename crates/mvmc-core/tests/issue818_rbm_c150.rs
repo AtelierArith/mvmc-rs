@@ -56,7 +56,7 @@ fn real_and_mixed_rbm_match_c_sampling_and_dense_sr() {
         // Same configurations and draws, with rounding in complex logarithms,
         // Pfaffian updates, and the amplified differences in the one-step SR solve.
         for (actual, reference, abs, rel) in [
-            ("zvo_out.dat", "energy.dat", 5e-13, 1e-13),
+            ("zvo_out_001.dat", "energy.dat", 5e-13, 1e-13),
             (
                 "zqp_opt.dat",
                 "restart.dat",
