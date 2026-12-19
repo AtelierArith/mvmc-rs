@@ -1,5 +1,52 @@
 use super::*;
 
+#[test]
+fn failed_options_agree_once_per_group_and_reach_the_multidef_job() {
+    #[derive(Default)]
+    struct Agreements(std::cell::RefCell<Vec<bool>>);
+
+    impl Reducer for Agreements {
+        fn any_failure(&self, failed: bool) -> bool {
+            self.0.borrow_mut().push(failed);
+            true // One rank rejected its options.
+        }
+        fn allreduce_sum_f64(&self, _: &mut [f64]) {
+            panic!("unexpected measurement");
+        }
+        fn allreduce_sum_c64(&self, _: &mut [Complex64]) {
+            panic!("unexpected measurement");
+        }
+        fn allreduce_sum_i64(&self, _: &mut [i64]) {
+            panic!("unexpected counter reduction");
+        }
+    }
+
+    for local_failure in [true, false] {
+        for multi_def in [true, false] {
+            let group = Agreements::default();
+            let job = Agreements::default();
+            let config = RunConfig::new(if local_failure { 0 } else { 1 }, "real");
+            let error = run_para_opt_input(
+                |_| panic!("must not parse input after an option error"),
+                config,
+                &group,
+                multi_def.then_some(&job as &dyn Reducer),
+            )
+            .unwrap_err();
+            assert_eq!(group.0.into_inner(), [local_failure]);
+            assert_eq!(job.0.into_inner(), vec![true; usize::from(multi_def)]);
+            if local_failure {
+                assert!(error.contains("nsteps must be positive"), "{error}");
+            } else {
+                assert!(
+                    error.contains("optimization configuration failed on another MPI rank"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ScalingReducer {
     world: usize,
