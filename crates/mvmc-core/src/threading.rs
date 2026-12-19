@@ -201,14 +201,14 @@ pub const DEFAULT_MIN_PARALLEL_WORK_NS: u64 = 100_000;
 /// The gate for *hot* regions when the driver runs inside the pool ([`install`] around a
 /// whole run, as the `mvmc` binary does with `MVMC_RS_INNER_THREADS > 1`, issue #479).
 ///
-/// A hoisted driver is itself a pool worker: it never sleeps on a latch and joins by running or
-/// stealing jobs, and the idle workers stay in Rayon's spin window between nearby regions, so a
-/// broadcast costs about 3 us (against 7-18 us from outside). That holds only for regions that
-/// follow each other within about 30 us, the per-hop regions of the sampler loop ([`hot_scope`]);
-/// 40 us keeps its sub-microsecond regions serial.
+/// A hoisted driver is a pool worker. It joins by running or stealing jobs
+/// without sleeping on a latch. Idle workers stay in Rayon's spin window
+/// between regions that follow each other within about 30 us. In the sampler's
+/// per-hop loop (`hot_scope`), broadcasts cost about 3 us (7–18 us from outside).
+/// The 40 us threshold keeps sub-microsecond regions serial.
 pub const HOISTED_MIN_PARALLEL_WORK_NS: u64 = 40_000;
 
-/// The gate for *cold* regions (everything outside [`hot_scope`], notably the Pfaffian
+/// The gate for *cold* regions (everything outside `hot_scope`, notably the Pfaffian
 /// recomputation and the measurement kernels) when the driver runs inside the pool.
 /// The original 400 us gate was calibrated on a Xeon host with expensive worker wakeups.
 /// On the Ryzen Linux reference for #492 it keeps profitable L32 Pfaffian and measurement
@@ -379,7 +379,7 @@ pub fn inner_parallel_work(items: usize, cost_ns: usize) -> bool {
 }
 
 /// [`inner_parallel_work`] for regions that run after long serial phases (the workers are
-/// asleep): never uses the hot gate of a [`hot_scope`].
+/// asleep). This path never uses the hot gate of a `hot_scope`.
 pub fn inner_parallel_work_cold(items: usize, cost_ns: usize) -> bool {
     parallel_work(items, cost_ns, true)
 }
