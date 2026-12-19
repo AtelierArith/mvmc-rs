@@ -27,7 +27,7 @@ Section 3 records the current layout for any buffer that also appears there.
 | Path | Object | Layout today | Consumers / notes |
 |---|---|---|---|
 | `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` | column-major `[2L, 2L, NQP]` (#1316) | `slater_update.rs` stores each signed value directly. BackFlow, sampler and measurement readers use `row + 2L * (col + 2L * qp)`. |
-| `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | sampler rank-1/rank-2 updates of the inverse (`update_one_real*`, `calculate_new_pf_m*`) | the buffer is an `InvMColMajor` plane (`inv_stride = n_size * n_size + 1` in `driver.rs`), but the kernels index it with C's names, `inv[msi * n_size + msj]`, i.e. row-major in C's `(msi, msj)` and the transpose of the column-major meaning | same bytes as `InvMColMajor` and as C's `InvM` (`invM_i = invM + msi*Nsize`); the two names differ by a transpose, which skew symmetry turns into a sign. Naming only; the `updates.rs` module doc says so (it used to describe a separate "no-pad row-major flat layout"). |
+| `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | rank-one and rank-two updates | `InvMColMajor` with `inv_stride = n_size * n_size + 1` | `msj + n_size * msi` addresses row `msj` of column `msi`. See the type in `state.rs` for the inverse sign convention. |
 | `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input | column-major scratch with strict lower entries derived from C’s strict upper triangle of M | Ordinary sampling gathers directly from Slater columns. FSZ and batch inputs use `pfapack::faer_pfaffian::rebuild_upper`. Both use colmat’s `pfaffian_inverse` (#1321). |
 | `crates/mvmc-core/src/gc/wave.rs` | GC occupied matrix, inverse residual and Pfaffian cofactors (#1324) | Column-major `[ncur, ncur]` throughout, using `i + ncur * j`. | Keep the occupied label order. The tenferro scaling and signed-minor paths write the same orientation. `gradient` visits row `i` then column `j` in C order for repeated orbital indices. |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | column-major `[msi, msj, translation]` with `msi + n_size * (msj + n_size * translation)` (#1315), including FSZ | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
@@ -75,9 +75,9 @@ keeps the C order when selecting representative pairs and checking file records.
 | `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs`, `sr.cu` | GC orbital indices and derivative scales (#1314) | Column-major `[2L, 2L, NQP]` for both i32 and f64 maps. The CUDA gather uses `a + 2L * (b + 2L * q)` for each ordered pair. |
 | `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs`, `sr/split.rs` | GC derivatives and local energies (#1301) | Column-major `[dim, 2 * samples]` and `[2 * samples, 1]`. Both real and imaginary stacks retain global sample order through the gather and tenferro products. |
 | `gpu/mvmc-gpu-cuda/src/stabilized.rs`, `stabilized_pfaffian.cuh` | Canonical and GC stabilized Slater batches (#1103) | Complex column-major `[2L, 2L, NQP]` followed by `NQP` complex weights. The host packs directly from the CPU tables. Both CUDA drivers read `row + 2L * (column + 2L * qp)` in compact and streamed runs. |
-| `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | cuBLAS GEMM operands | column-major; `push_transposed` builds column-major operands from row-major inputs |
+| `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | cuBLAS GEMM operands | `push_transposed` takes a column-major matrix and writes its transpose in column-major storage. The mVMC kernels do not use `push_stacked`. |
 
-## 4. Documented exceptions (stay as they are)
+## 4. Fixed matrices, I/O records and kernel scratch
 
 | Path | Object | Reason |
 |---|---|---|
@@ -90,9 +90,9 @@ keeps the C order when selecting representative pairs and checking file records.
 
 ## 5. Findings for the conversion steps
 
-1. The walker buffers are already `[.., n_sample]` column-major. Step 3 of #754 therefore
-   reduces to fixing the "row-major" wording in `sampling/driver.rs` and checking the
-   measurement-batch boundary (`ele_idx [n, B]`), not to a data conversion.
+1. Walker buffers have a trailing sample axis. The measurement batch reads
+   each sample's padded inverse slots in place, with the same column stride
+   and QP order as the sampler. No reorder is needed at the boundary.
 2. Lanczos now stores the nodal skew matrix and second-step moments and pencil
    directly in the column-major orientation used by the solvers. The nodal builder
    writes the two triangle entries with explicit opposite signs. The second step
@@ -102,8 +102,9 @@ keeps the C order when selecting representative pairs and checking file records.
    Rust non-store path store `G`. Every consumer reads only the real part, so no result
    changed; #759 made the store path a plain copy in C's orientation.
 4. #1316 supersedes the layout decision in #762. Host and device consumers read
-   the logical Slater entry directly, preserving signed zeros. Real sampler
-   proposals reuse the same column offsets across QP planes. Fixture readers
+   logical Slater entries. For verified skew planes, real proposals contract
+   the opposite column with an explicit sign (#1346). The uncontracted
+   exchange entry retains its original zero sign. Fixture readers
    convert serialized C rows on input. The GC upload uses the host layout.
    For #1321 the ordinary sampler reads `-M[col,row] = Slater[site(row),site(col)]`
    directly for `row > col` into column-major scratch. FSZ and batch paths copy
