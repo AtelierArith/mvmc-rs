@@ -460,10 +460,8 @@ __device__ inline void pfinv_plane_f64(double* A, double* W, double* OUT, double
           const int j0 = (mb << 6) + (ty << 2);
           const double* wi = W + (size_t)i0 * n;
           const double* cj = A + (size_t)j0 * n;
-          double g[4][4] = {{0.0, 0.0, 0.0, 0.0},
-                             {0.0, 0.0, 0.0, 0.0},
-                             {0.0, 0.0, 0.0, 0.0},
-                             {0.0, 0.0, 0.0, 0.0}};
+          // Column-major register tile with the same row p and column q as OUT.
+          double g[16] = {};
           // k blocks of 4: every column pair is fetched with two double2 loads, so each load
           // moves 32 contiguous bytes (16 column loads + 16 FMA per 64 multiplies) and the
           // accumulation order per output stays k = 0,1,2,3.
@@ -500,7 +498,7 @@ __device__ inline void pfinv_plane_f64(double* A, double* W, double* OUT, double
 #pragma unroll
               for (int p = 0; p < 4; ++p)
 #pragma unroll
-                for (int q = 0; q < 4; ++q) g[p][q] = g[p][q] + wv[p] * cv[q];
+                for (int q = 0; q < 4; ++q) g[p + 4*q] = g[p + 4*q] + wv[p] * cv[q];
             }
           }
           const int ris[4] = {inv[i0], inv[i0 + 1], inv[i0 + 2], inv[i0 + 3]};
@@ -509,8 +507,8 @@ __device__ inline void pfinv_plane_f64(double* A, double* W, double* OUT, double
             for (int q = 0; q < 4; ++q) {
               const int i = i0 + p, j = j0 + q;
               if (i > j) continue;
-              OUT[ris[p] + (size_t)cis[q] * n] = g[p][q];
-              if (i < j) OUT[cis[q] + (size_t)ris[p] * n] = 0.0 - g[p][q];
+              OUT[ris[p] + (size_t)cis[q] * n] = g[p + 4*q];
+              if (i < j) OUT[cis[q] + (size_t)ris[p] * n] = 0.0 - g[p + 4*q];
             }
           }
         }
