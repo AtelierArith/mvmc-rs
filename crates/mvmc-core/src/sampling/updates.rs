@@ -294,43 +294,32 @@ pub fn calculate_new_pf_m2_ip_real_flat(
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
     };
-    let n_qp = pf_m.len();
+    let n_qp = pf_m.len().min(qp_weights.len());
     let mut ip = 0.0;
     let mut first = 0;
-    while first < n_qp {
-        let mut new_pf = [0.0_f64; BLOCK];
-        let count = (n_qp - first).min(BLOCK);
-        if count == BLOCK {
-            let planes = [
-                plane_of(first),
-                plane_of(first + 1),
-                plane_of(first + 2),
-                plane_of(first + 3),
-            ];
-            let invs = [
-                inv_of(first),
-                inv_of(first + 1),
-                inv_of(first + 2),
-                inv_of(first + 3),
-            ];
-            let ratio = proposal_dot(skew, &offsets, invs, planes);
-            for k in 0..BLOCK {
-                new_pf[k] = -ratio[k] * pf_m[first + k];
-            }
-        } else {
-            for (k, slot) in new_pf[..count].iter_mut().enumerate() {
-                let qp = first + k;
-                let (plane, inv) = (plane_of(qp), inv_of(qp));
-                let [ratio] = proposal_dot(skew, &offsets, [inv], [plane]);
-                *slot = -ratio * pf_m[qp];
-            }
+    while first + BLOCK <= n_qp {
+        let planes = [
+            plane_of(first),
+            plane_of(first + 1),
+            plane_of(first + 2),
+            plane_of(first + 3),
+        ];
+        let invs = [
+            inv_of(first),
+            inv_of(first + 1),
+            inv_of(first + 2),
+            inv_of(first + 3),
+        ];
+        let ratio = proposal_dot(skew, &offsets, invs, planes);
+        let weights = &qp_weights[first..first + BLOCK];
+        for k in 0..BLOCK {
+            ip += weights[k].re * (-ratio[k] * pf_m[first + k]);
         }
-        for (k, &value) in new_pf[..count].iter().enumerate() {
-            if let Some(weight) = qp_weights.get(first + k) {
-                ip += weight.re * value;
-            }
-        }
-        first += count;
+        first += BLOCK;
+    }
+    for qp in first..n_qp {
+        let [ratio] = proposal_dot(skew, &offsets, [inv_of(qp)], [plane_of(qp)]);
+        ip += qp_weights[qp].re * (-ratio * pf_m[qp]);
     }
     ip
 }
