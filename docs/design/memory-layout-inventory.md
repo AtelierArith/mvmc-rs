@@ -367,3 +367,78 @@ at least 18 of 27 pairs at or below baseline. Small differences, including
 the 32-electron hop, are comparable performance on this host. These
 measurements exclude the initial skew check and do not cover FSZ,
 complex proposals or an entire optimization run.
+
+### Accepted real hops in optimized builds (#1397)
+
+The `test-fast` results above use the project's checked kernel profile.
+With `--release` the same benchmark exposed slower accepted hops at all
+five sizes. The other four operations improved. The first column below
+reproduces that result on the merged CUDA head. The next two columns
+isolate the two changes. Each percentage is the change in the accepted
+hop median against `2ab8dbfa`, from nine alternating pairs.
+
+| N | Before (`b02a217c`) | Reuse proposal gather | Gather and AVX2 blocks |
+|---:|---:|---:|---:|
+| 16 | +1.10% | +2.79% | −8.10% |
+| 32 | +7.26% | +3.05% | −9.11% |
+| 64 | +4.77% | +0.31% | −9.69% |
+| 128 | +5.08% | −1.80% | −10.21% |
+| 256 | +2.73% | −3.24% | −14.24% |
+
+For an accepted hop the previous gather always read a strided Slater
+row. At N=256 the stride between consecutive sites in that row is
+4,096 bytes. When the existing skew check succeeds, the negated opposite
+column gives the same contributions with a stride of eight bytes. Each
+coefficient enters a sum starting at positive zero. The exchange path
+still reads its uncontracted entry directly. A mutable borrow invalidates
+the skew check and arbitrary tables retain direct row reads.
+
+The AVX2 contraction accumulates up to 32 independent rows per pass
+through the columns. Four inverse columns share each pair of vector
+loads in the update. Each element retains the C multiply, subtract and
+add order. The row correction still precedes the column correction.
+Short blocks finish with the same indexed expressions. This is an
+in-place update of a padded plane. A general matrix product could
+reassociate the ordered sum, and a separate tensor gather would
+materialize the irregular site selection on every accepted move.
+The scalar implementation remains the portable fallback.
+
+#### Matched measurements
+
+Use the `sampler_moves` source from `b151fb84` in both checkouts.
+The baseline is `2ab8dbfa` and the candidate is `b151fb84`.
+Run the command sequence under [real sampler move timings](#real-sampler-move-timings-1342)
+in each profile on witch (Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1).
+For the optimized run, replace `--profile test-fast` with `--release`
+and use `target/release/examples/sampler_moves`. Use CPU 11 and one inner,
+OpenBLAS and OpenMP thread. Repeat the full ABBA × 4 followed by AB
+sequence three times for each size, with `15000000/n/n+300` iterations
+per process. Each cell gives the baseline / candidate median over the
+27 pairs in ns per call, rounded for display.
+
+**Test-fast profile**
+
+| N | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 274 / 266 | 199 / 185 | 4472 / 2242 | 5524 / 4046 | 21833 / 10473 |
+| 32 | 344 / 340 | 282 / 260 | 10054 / 5541 | 17841 / 11120 | 80457 / 36102 |
+| 64 | 600 / 572 | 536 / 499 | 28890 / 20181 | 70668 / 43201 | 326348 / 144737 |
+| 128 | 929 / 905 | 891 / 830 | 79798 / 63619 | 280216 / 167584 | 1220716 / 539719 |
+| 256 | 1809 / 1715 | 1830 / 1673 | 267325 / 237830 | 1156472 / 745663 | 4912124 / 2223526 |
+
+**Release profile**
+
+| N | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 267 / 243 | 204 / 175 | 2729 / 2093 | 1986 / 1778 | 15824 / 10570 |
+| 32 | 351 / 318 | 296 / 246 | 7033 / 5346 | 6433 / 5714 | 56890 / 38486 |
+| 64 | 577 / 549 | 549 / 455 | 21168 / 18017 | 27175 / 24635 | 224471 / 147960 |
+| 128 | 935 / 860 | 951 / 750 | 67218 / 60418 | 110210 / 99658 | 887494 / 580416 |
+| 256 | 1724 / 1625 | 1731 / 1480 | 234331 / 220985 | 547005 / 471107 | 3522661 / 2318584 |
+
+Both profiles have lower candidate medians in all 25 cells. For accepted
+hops the reduction ranges from 26.77% to 40.19% in `test-fast` and from
+9.35% to 13.88% in `release`. Every accepted-hop size had at least 24 of
+27 pairs at or below baseline in the optimized run. Small differences in
+other cells are comparable performance on this shared host. As above,
+the tests cover real normal-mode moves after the first skew check.
