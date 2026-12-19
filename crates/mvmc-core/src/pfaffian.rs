@@ -1127,14 +1127,13 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
             |z| z.norm_sqr() >= MIN_ABS2,
         ) {
             let provider = complex_provider(&mut ws.faer_complex, n_size);
+            // colmat's pfaffian_inverse already rejects nonfinite components.
             if let Ok(pf) = provider.compute(lower, plane) {
-                if !NATIVE_STATUS || (pf.re + pf.im).is_finite() {
-                    for x in plane {
-                        *x = -*x;
-                    }
-                    *pf_slot = pf;
-                    return Ok(());
+                for x in plane {
+                    *x = -*x;
                 }
+                *pf_slot = pf;
+                return Ok(());
             }
         }
     }
@@ -1143,10 +1142,10 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
         return Err(CalcMAllError::AllZero { qp });
     }
 
-    invert_complex::<C_COMPAT, NATIVE_STATUS, false>(qp, plane, n_size, pf_slot, ws)
+    invert_complex::<C_COMPAT, false>(qp, plane, n_size, pf_slot, ws)
 }
 
-fn invert_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool, const FSZ: bool>(
+fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
     qp: usize,
     plane: &mut [Complex64],
     n_size: usize,
@@ -1156,7 +1155,7 @@ fn invert_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool, const FSZ: bo
     ensure_workspace_complex(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
     if FSZ {
-        if let Some(value) = faer_rebuild_complex::<NATIVE_STATUS>(plane, n_size, ws) {
+        if let Some(value) = faer_rebuild_complex(plane, n_size, ws) {
             *pf_slot = value;
             return Ok(());
         }
@@ -1174,11 +1173,9 @@ fn invert_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool, const FSZ: bo
             .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
         (utu2pfa_complex(&a, &ws.pivots[..n_size]), recovered)
     };
-    if if NATIVE_STATUS && !recovered {
-        !(pf_value.re + pf_value.im).is_finite()
-    } else {
-        !pf_value.re.is_finite() || !pf_value.im.is_finite()
-    } {
+    // C matrix.c adds the two components on the ordinary path. That sum
+    // can overflow even when both components and the inverse are finite (#1381).
+    if !pf_value.is_finite() {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
 
@@ -1222,26 +1219,24 @@ fn calc_m_all_child_fsz_complex(
     assemble_inv_m_fsz_complex(
         qp, ele_idx, ele_spn, slater_elm, inv_m, n_size, n_site, n_site2,
     )?;
-    invert_complex::<false, true, true>(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
+    invert_complex::<false, true>(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
 }
 
 // Julia's FSZ native C++ inverse uses the platform complex division runtime.
 // GNU/Linux uses libgcc's Smith ratio; macOS ARM uses compiler-rt's FMA
-// quotient. Intel macOS retains the independently verified archived arithmetic.
-#[cfg(any(
-    all(target_os = "linux", target_env = "gnu"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+// quotient. Intel macOS retains its archived arithmetic for ordinary divisors.
 fn fsz_inverse_divide(a: Complex64, b: Complex64) -> Complex64 {
-    crate::c_complex::divide(a, b)
-}
-
-#[cfg(not(any(
-    all(target_os = "linux", target_env = "gnu"),
-    all(target_os = "macos", target_arch = "aarch64")
-)))]
-fn fsz_inverse_divide(a: Complex64, b: Complex64) -> Complex64 {
-    a / b
+    // On other platforms the unscaled quotient would turn 1/b into zero
+    // when only the squared norm of a finite divisor overflows.
+    if cfg!(any(
+        all(target_os = "linux", target_env = "gnu"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )) || (b.is_finite() && b.norm_sqr().is_infinite())
+    {
+        crate::c_complex::divide(a, b)
+    } else {
+        a / b
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,7 +1515,7 @@ fn faer_rebuild_real<const NEGATIVE_INVERSE: bool>(
 }
 
 #[cfg(feature = "faer-pfaffian")]
-fn faer_rebuild_complex<const NATIVE_STATUS: bool>(
+fn faer_rebuild_complex(
     plane: &mut [Complex64],
     n: usize,
     ws: &mut PfaPackWorkspace,
@@ -1534,8 +1529,7 @@ fn faer_rebuild_complex<const NATIVE_STATUS: bool>(
             plane,
             &mut ws.buf_m_complex[..n * n],
             &mut ws.m_work_complex[..n * n],
-            // Native normal status checks the component sum before publication.
-            |pf| !NATIVE_STATUS || (pf.re + pf.im).is_finite(),
+            Complex64::is_finite,
         )
         .ok()
 }
@@ -1610,9 +1604,9 @@ mod tests {
                 let mut z = input.map(Complex64::from);
                 let mut zpf = Complex64::from(-42.0);
                 let status = if fsz {
-                    invert_complex::<false, true, true>(0, &mut z, 6, &mut zpf, &mut ws)
+                    invert_complex::<false, true>(0, &mut z, 6, &mut zpf, &mut ws)
                 } else {
-                    invert_complex::<true, true, false>(0, &mut z, 6, &mut zpf, &mut ws)
+                    invert_complex::<true, false>(0, &mut z, 6, &mut zpf, &mut ws)
                 };
                 assert_eq!(status, expected);
                 assert!((zpf - expected_pf).norm() < 1e-14);
@@ -1689,11 +1683,116 @@ mod tests {
         }
     }
 
+    #[test]
+    fn normal_and_fsz_accept_finite_pfaffians_with_overflowing_component_sum() {
+        // Independent skew pairs give Pf = (1 + i) * 2^1023, either in one
+        // pair or as the product of (1 + i) and 31 real factors of 2^33.
+        let scale = 2.0_f64.powi(1023);
+        for n in [2, 64] {
+            let ne = n / 2;
+            let sites: Vec<_> = (0..n).map(|i| (i % ne) as i64).collect();
+            let spins: Vec<_> = (0..n).map(|i| (i / ne) as i64).collect();
+            let first = if n == 2 { scale } else { 1.0 };
+            let mut slater = SlaterElmFlat::zeros(1, ne);
+            for i in (0..n).step_by(2) {
+                let edge = if i == 0 {
+                    Complex64::new(first, first)
+                } else {
+                    Complex64::from(2.0_f64.powi(33))
+                };
+                slater.set(0, i, i + 1, edge);
+                slater.set(0, i + 1, i, -edge);
+            }
+            for fsz in [false, true] {
+                let pool = ThreadedPfaPackWorkspace::new(n, 1);
+                let mut inv = InvMColMajor::zeros(1, ne);
+                let mut pf = [Complex64::ZERO];
+                if fsz {
+                    calc_m_all_fsz_complex(
+                        &sites, &spins, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                    )
+                    .unwrap();
+                } else {
+                    let info = calc_m_all_complex_native_info(
+                        &sites, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                    )
+                    .unwrap();
+                    assert_eq!(info, 0, "n={n}");
+                }
+                assert!(pf[0].norm().is_finite() && (pf[0].re + pf[0].im).is_infinite());
+                // Powers of two are exact. Check the sampler sign by multiplying
+                // the inverse back by each pair, including the subnormal 1/Pf.
+                let tol = 4. * f64::EPSILON;
+                assert!((pf[0].re / scale - 1.).abs() <= tol);
+                assert!((pf[0].im / scale - 1.).abs() <= tol);
+                for i in 0..n {
+                    let k = i ^ 1;
+                    for j in 0..n {
+                        let product = slater.get(0, i, k) * inv.get(0, k, j);
+                        assert!(
+                            (product + f64::from(i == j)).norm() <= tol,
+                            "n={n}, fsz={fsz}, ({i},{j})"
+                        );
+                    }
+                }
+                #[cfg(feature = "faer-pfaffian")]
+                if n >= COMPLEX_COLMAT_MIN {
+                    let ws = pool.take();
+                    // The scalar fallback writes one-based pivots.
+                    assert!(ws.faer_complex.is_some() && ws.pivots.iter().all(|p| p.0 == 0));
+                    pool.release(ws);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonfinite_complex_product_preserves_native_info_and_fsz_publication() {
+        // The C reproducer in tmisawa/Julia-mVMC#145 has no zero separator.
+        // Its Pfaffian is the product of the odd superdiagonal edges, here
+        // (1-i) * 2^1023, (1+i) * 2^1023 and 2^1024. Only the last fails.
+        let mut slater = SlaterElmFlat::zeros(4, 3);
+        let s = 2.0_f64.powi(341);
+        for (qp, re, im) in [(1, 1., -1.), (2, 1., 1.), (3, 2., 0.)] {
+            for i in 0..5 {
+                let value = if i == 4 {
+                    Complex64::new(re * s, im * s)
+                } else {
+                    Complex64::from(s)
+                };
+                slater.set(qp, i, i + 1, value);
+                slater.set(qp, i + 1, i, -value);
+            }
+        }
+        let pool = ThreadedPfaPackWorkspace::new(6, 1);
+        let sites = [0, 1, 2, 0, 1, 2];
+        let spins = [0, 0, 0, 1, 1, 1];
+        let mut inv = InvMColMajor::zeros(4, 3);
+        let mut pf = [Complex64::from(-42.); 4];
+        let before = pf;
+        assert_eq!(
+            calc_m_all_fsz_complex(&sites, &spins, &slater, &mut inv, &mut pf, 1, 4, 3, 3, &pool),
+            Err(CalcMAllError::NonFinitePfaffian { qp: 3 })
+        );
+        assert_eq!(pf, before);
+        assert!(inv.as_slice().iter().all(|&x| x == Complex64::ZERO));
+        assert_eq!(
+            calc_m_all_complex_native_info(&sites, &slater, &mut inv, &mut pf, 1, 4, 3, 3, &pool),
+            Ok(3)
+        );
+        assert_eq!(pf[0], before[0]);
+        assert_eq!(pf[3], before[3]);
+        for (qp, im) in [(1, -1.), (2, 1.)] {
+            let scaled = pf[qp] / 2.0_f64.powi(1023);
+            assert!((scaled - Complex64::new(1., im)).norm() <= 4. * f64::EPSILON);
+        }
+    }
+
     #[cfg(feature = "faer-pfaffian")]
     #[test]
-    fn faer_rebuild_leaves_original_for_native_component_sum_failure() {
-        // The 31 real pivots and one complex pivot give (1 + i) * 1.5 * 2^1023.
-        // Both components are finite but their sum overflows.
+    fn faer_rebuild_preserves_original_on_nonfinite_complex_product() {
+        // Even the modulus of (1+i) * 1.5 * 2^1023 overflows, but the
+        // components are finite. Increasing the real factor to 2 overflows it.
         let n = 64;
         let mut input = vec![Complex64::ZERO; n * n];
         for j in 0..n {
@@ -1710,10 +1809,14 @@ mod tests {
         }
         let mut ws = PfaPackWorkspace::new(n, PfaPackMode::Both);
         let mut plane = input.clone();
-        assert!(faer_rebuild_complex::<true>(&mut plane, n, &mut ws).is_none());
+        let pf = faer_rebuild_complex(&mut plane, n, &mut ws).unwrap();
+        assert!(pf.is_finite() && pf.norm().is_infinite() && (pf.re + pf.im).is_infinite());
+        let scaled = pf / 2.0_f64.powi(1023);
+        assert!((scaled - Complex64::new(1.5, 1.5)).norm() <= 4. * f64::EPSILON);
+        input[n].re = 2.;
+        plane.copy_from_slice(&input);
+        assert!(faer_rebuild_complex(&mut plane, n, &mut ws).is_none());
         assert_eq!(plane, input);
-        let pf = faer_rebuild_complex::<false>(&mut plane, n, &mut ws).unwrap();
-        assert!(pf.is_finite() && (pf.re + pf.im).is_infinite());
     }
 
     #[cfg(feature = "faer-pfaffian")]
@@ -1776,7 +1879,7 @@ mod tests {
                     Complex64::new(x, imaginary)
                 })
                 .collect();
-            let pf = faer_rebuild_complex::<false>(&mut complex, n, &mut ws).unwrap();
+            let pf = faer_rebuild_complex(&mut complex, n, &mut ws).unwrap();
             let expected_complex_pf = edge.powu((n / 2) as u32);
             assert!((pf - expected_complex_pf).norm() <= 1e-13 * expected_complex_pf.norm());
             for j in 0..n {
@@ -1830,7 +1933,7 @@ mod tests {
             "fallback receives the original input"
         );
         let mut complex: Vec<_> = input.iter().map(|&x| Complex64::new(x, 0.0)).collect();
-        let pf = faer_rebuild_complex::<false>(&mut complex, n, &mut ws).unwrap();
+        let pf = faer_rebuild_complex(&mut complex, n, &mut ws).unwrap();
         assert!((pf - Complex64::new(expected, 0.0)).norm() <= 1e-14 * expected);
         assert!(ws.faer_complex.is_some());
         for (actual, real) in complex.iter().zip(plane) {

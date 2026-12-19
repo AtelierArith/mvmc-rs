@@ -127,6 +127,8 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 
 21. **Exact cancellation in independent Lanczos** (#1167). C 1.5.0 can report a nonfinite value after adding N↑ − N↓ in a balanced sector. CPU and CUDA accept a zero physical row when every applicable term reaches the same configuration and the coefficients sum exactly to zero with no rounding at any addition. Unresolved near cancellations still fail. [Julia-mVMC#140](https://github.com/tmisawa/Julia-mVMC/issues/140)
 
+22. **Complex Pfaffians near the floating-point limit** (#1381). C 1.5.0 can reject a successful factorization when the sum of the real and imaginary parts overflows. Rust checks each component separately in both normal and FSZ rebuilds. A NaN or infinity in either component still causes failure. [Julia-mVMC#145](https://github.com/tmisawa/Julia-mVMC/issues/145)
+
 ## 11.6 What this manual did not verify
 
 MPI execution (no launcher was available), macOS behaviour, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,
