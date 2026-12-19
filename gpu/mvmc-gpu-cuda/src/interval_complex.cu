@@ -25,8 +25,8 @@
 // a slot then needs no spin offset (split = n).
 
 // Complex C UpdateMAll_child_fcmp for one QP plane, by its block or one warp:
-// vec1 = -invM^T sltE_a, PfM *= -vec1[a], vec2 = invM_a / -vec1[a],
-// invM += vec1 vec2^T - vec2 vec1^T with the unit-vector corrections.
+// vec1 = -invM sltE_a, PfM *= -vec1[a], vec2 = invM(:,a) / -vec1[a],
+// invM += vec2 vec1^T - vec1 vec2^T with the unit-vector corrections.
 template <bool Warp>
 __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* tab, int qp,
                                                const int* rs, int n, int n2, int msa, rcx* v1,
@@ -70,7 +70,7 @@ __device__ inline void interval_complex_update(rcx* invq, rcx* pfq, const rcx* t
 }
 
 // One block per walker. State per walker: ele [n], occ [2 nsite], inv
-// [nqp][n*n] (invM = -X^-1), pf [nqp], aw (accepts since rebuild), logip
+// [n, n, nqp] (invM = -X^-1), pf [nqp], aw (accepts since rebuild), logip
 // (log|ip| with the 1e-100 floor). Dynamic shared memory: aligned n ints,
 // nqp complex candidate Pfaffians, 3n complex vectors per update group, 8 ints.
 #define MVMC_COMPLEX_HOP_PARAMS \
@@ -236,13 +236,13 @@ __device__ __forceinline__ void interval_complex_hop_body(
       }
       __syncthreads();
     } else {
-      // C CalculateNewPfM2: pfMNew = -pfM sum_j invM[a][j] sltE[a][j].
+      // C CalculateNewPfM2: pfMNew = -pfM sum_j invM(j,a) sltE(a,j).
       const int lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
       for (int q = begin + warp; q < end; q += nwarp) {
-        const rcx* inv_row = inv_w + (size_t)q * n * n + (size_t)msa * n;
+        const rcx* inv_col = inv_w + (size_t)q * n * n + (size_t)msa * n;
         const rcx* row = slater + (size_t)q * n2 * n2 + rs[msa];
         rcx ratio = rc(0.0, 0.0);
-        for (int j = lane; j < n; j += 32) ratio = rc_add(ratio, rc_mul(inv_row[j], row[(size_t)rs[j] * n2]));
+        for (int j = lane; j < n; j += 32) ratio = rc_add(ratio, rc_mul(inv_col[j], row[(size_t)rs[j] * n2]));
         ratio = rc_warp_sum(ratio);
         if (lane == 0) pfnew[q] = rc_neg(rc_mul(ratio, pf_w[q]));
       }

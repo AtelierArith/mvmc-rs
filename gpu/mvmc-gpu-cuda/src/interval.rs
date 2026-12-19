@@ -153,11 +153,11 @@ impl IntervalGeometry {
 
 /// Host state uploaded by [`IntervalSampler::prepare`].
 pub struct IntervalHost<'a> {
-    /// Configuration `[walkers][n]` (site index per electron slot).
+    /// Column-major configuration `[n, walkers]` (site index per electron slot).
     pub ele: &'a [i32],
-    /// mVMC inverse `[walkers][nqp][n*n]` (`invM = -X^-1`).
+    /// Column-major mVMC inverse `[n, n, nqp, walkers]` (`invM = -X^-1`).
     pub inv: &'a [f64],
-    /// Pfaffians `[walkers][nqp]`.
+    /// Pfaffians `[nqp, walkers]`.
     pub pf: &'a [f64],
     /// Column-major Slater table `[n2, n2, nqp]` (row, column, QP).
     pub slater: &'a [f64],
@@ -171,11 +171,11 @@ pub struct IntervalHost<'a> {
     pub params: &'a [f64],
 }
 
-/// Host-visible results of all walkers, in walker-major order. The inverse remains resident.
+/// Host-visible results with one contiguous column per walker. The inverse remains resident.
 pub struct IntervalResults {
-    /// Electron sites `[walkers][n]`.
+    /// Electron sites `[n, walkers]`.
     pub ele: Vec<i32>,
-    /// Pfaffians `[walkers][nqp]` (interleaved re, im pairs for complex tables).
+    /// Pfaffians `[nqp, walkers]` (interleaved re, im pairs for complex tables).
     pub pf: Vec<f64>,
     /// Accepted moves since each walker's last rebuild.
     pub aw: Vec<i32>,
