@@ -287,7 +287,7 @@ __device__ __forceinline__ void interval_complex_hop_body(
     if (tid == 0) {
       rcx ip_new = rc(0.0, 0.0);
       for (int q = 0; q < nqp; ++q) ip_new = rc_add(ip_new, rc_mul(weights[q], pfnew[q]));
-      const double log_new = log(rc_abs(ip_new) + 1e-100);
+      const double log_new = rc_log_ip(ip_new);
       // Exchanges and spin flips can change magnetization at fixed charge.
       // A doublon moves both charges to the same destination, preserving
       // zero magnetization and changing the two endpoint charges by two.
@@ -356,7 +356,7 @@ __device__ __forceinline__ void interval_complex_hop_body(
           atomicCAS(error, 0, RESIDENT_REBUILD);
           mvw[6] = 2;
         } else {
-          log_old = log(rc_abs(ip) + 1e-100);
+          log_old = rc_log_ip(ip);
           window = 0;
         }
         s_rank = all;
@@ -462,7 +462,7 @@ extern "C" __global__ void interval_complex_commit(
     for (int q = 0; q < nqp; ++q) ip = rc_add(ip, rc_mul(weights[q], PF[w * nqp + q]));
     good = rc_finite(ip) && !rc_zero(ip);
     if (backflow) for (int q = 0; q < nqp; ++q) good &= ST[w * nqp + q] == 0;
-    log_overlap = log(rc_abs(ip) + 1e-100);
+    log_overlap = rc_log_ip(ip);
     if (!good) atomicCAS(error, 0, RESIDENT_REBUILD);
   }
   __syncthreads();

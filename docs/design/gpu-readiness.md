@@ -895,6 +895,86 @@ read-only. There are no pinned or asynchronous transfers (rates in 11.4).
 
 ### 11.3 Accuracy
 
+#### Finite complex pivots in the resident sampler (#1383)
+
+On an RTX 3060 at `763e8205`, the 2×2 skew plane with upper entry
+`z = (1+i) 2^1023` exposed two failures. The sampling refactor rejected the
+first pivot because its IZAMAX score overflowed. The normal resident rebuild
+and standalone `pfinv_c64` returned success and Pfaffian `z`, but Smith's
+denominator overflowed and the inverse was zero. The true reciprocal is
+`(1-i) 2^-1024`. With `1.5 z`, the overlap's Euclidean norm also overflows,
+so a successful rebuild could store an infinite log overlap. C 1.5.0's
+[`CalculateLogIP_fcmp`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/qp.c#L146-L163)
+computes `clog(ip)` directly. With a single rank and one unit weight,
+the real part agrees with `1023.5 log(2) + log(1.5)`, about 709.8416044.
+
+The numerator can overflow independently. Set `H = 2^1023` and take a
+4×4 skew matrix with upper entries `A01 = b = (1.5+0.75i) H`,
+`A02 = a = (1.5+1.5i) H`, `A23 = 1` and all other upper entries zero.
+Then `Pf = b` and `(A^-1)13 = a/b = 1.2+0.4i`. The pivot scores tie at
+infinity. With the first pivot b, Smith's denominator is finite at
+`1.875 H` but the real numerator reaches `2.25 H`. A denominator-only
+guard left the sampling refactor with a NaN Pfaffian and an invalid plane.
+
+The block reduction checks each input component and keeps the original
+first-index tie rule for all scores, including infinity. FP64 division
+halves the terms of the numerator and denominator only if a Smith sum
+or difference overflows. For a norm that overflows despite finite
+components, the sampler computes the log of the half-scaled overlap and
+adds log(2). Initialization, proposal, refactor and commit use the same
+log function. The projection order and ordinary arithmetic stay unchanged.
+The tenferro 0.15 CUDA API exposes
+[`TensorElementwise::div_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-gpu/src/cuda/structural.rs#L4828)
+for host calls on device tensors. It cannot divide register values inside an executing
+CUDA block, so the kernels share `rc_div` in the existing tenferro raw
+session.
+
+Run the following from `gpu/mvmc-gpu-cuda` on one CUDA device.
+
+```sh
+cargo nextest run --locked --lib --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0 --success-output immediate \
+  -E 'test(pfaffian::rebuild_tests::extreme::)'
+```
+
+The 2×2 regression checks each component against the analytic value with an
+8ε relative bound and two minimum subnormal quanta, then checks the diagonal
+residual of `A A^-1` against 16ε. The log check allows 4ε relative error
+for the rounded norm, log and addition. Tests cover both inverse signs,
+true NaN and infinity, zero pivots, cross-warp ties, and preservation of
+the last valid walker when a commit fails. The 4×4 test covers both
+branches of Smith division. It bounds the unit-scale inverse entry error
+by 16ε and the residual `|(b/H) (A^-1)13 - a/H|` by 32ε to allow for
+the additional complex multiply and subtraction.
+
+The timing test `ordinary_complex_rebuild_traffic_and_latency` measures
+one resident rebuild of 64 walkers with two projections per walker.
+For a control on `763e8205`, copy only `pfaffian_rebuild_tests.rs` and
+`pfaffian_extreme_tests.rs` into `gpu/mvmc-gpu-cuda/src` in a separate
+checkout. Run the command above with the filter
+`test(ordinary_complex_rebuild_traffic_and_latency)` in each checkout.
+Each process discards a warm-up batch and takes the median of nine
+batches of 100, 40 or 12 rebuilds for n = 16, 64 or 128. Synchronization
+brackets each batch. Status downloads occur after the timed region.
+The test requires zero host transfers and synchronizations inside the
+enqueue loop.
+
+On Linux x86_64 with an RTX 3060 (driver 580.196.07), rustc 1.99.1 and
+tenferro 0.14.0, five processes per version ran in ABBA ABBA AB order.
+A is `763e8205` and B includes the range checks. Times are medians in µs
+per rebuild with the minimum and maximum process medians in parentheses.
+
+| n | A | B | Change |
+|---:|---:|---:|---:|
+| 16 | 286.05 (286.02–286.11) | 285.73 (285.72–285.74) | −0.11% |
+| 64 | 4088.28 (4067.63–4088.89) | 4074.88 (4054.17–4075.10) | −0.33% |
+| 128 | 24031.10 (23909.96–24031.78) | 23997.80 (23965.85–23998.37) | −0.14% |
+
+The medians differ by less than 0.4% on this shared host. Both versions
+issued zero transfers and zero synchronizations in the enqueue loop.
+
+#### Historical standalone CUDA gate
+
 Historical (gate removed in #643): `gpu/mvmc-gpu-cuda/tests/pfaffian_gate.rs` (32 random planes per size, NQP = 8, B = 4; RTX 3060), GPU
 against `CpuPfapack`. `observed/allowed` is the worst of the inverse and Pfaffian relative errors
 divided by `16 * n * eps * cond_F(A)` (`cond_F = |A|_F |A^-1|_F` of that plane), the standard
