@@ -2,7 +2,7 @@
 //! chain fixture and verifies the run pipeline (Slater rebuild,
 //! sampling driver, observables, weighted averages, SR, IO writer).
 //!
-//! This smoke test checks a `zvo_out.dat` row with finite energy.
+//! This smoke test checks a `zvo_out_001.dat` row with finite energy.
 //! Separate numerical kernel and runner regressions compare against independent
 //! references with explicit bounds and exact RNG/sampling controls.
 
@@ -41,8 +41,8 @@ fn heisenberg_chain_real_runs_one_sr_step() {
         },
     )
     .expect("run completes");
-    let zvo = out_dir.join("zvo_out.dat");
-    let content = fs::read_to_string(&zvo).expect("zvo_out.dat written");
+    let zvo = out_dir.join("zvo_out_001.dat");
+    let content = fs::read_to_string(&zvo).expect("zvo_out_001.dat written");
     let line = content.lines().next().expect("at least one line");
     let first_token = line
         .split_whitespace()

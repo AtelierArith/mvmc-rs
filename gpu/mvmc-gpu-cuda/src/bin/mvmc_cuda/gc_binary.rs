@@ -26,6 +26,8 @@ fn input(split: usize, bins: i32) -> PathBuf {
                 .replace("NDataQtySmp    1", &format!("NDataQtySmp    {bins}"));
         } else {
             text = text
+                .replace("CDataFileHead  zvo", "CDataFileHead  custom")
+                .replace("NDataIdxStart  1", "NDataIdxStart  7")
                 .replace("NSROptItrStep 1", "NSROptItrStep 3")
                 .replace("NSROptItrSmp 1", "NSROptItrSmp 2");
         }
@@ -91,8 +93,28 @@ fn series(split: usize) {
         "-b".into(),
     ])
     .unwrap();
-    check(&opt_dir.join("zvo_varbin_001.dat"), 1, 3);
-    assert!(!opt_dir.join("zvo_var.dat").exists());
+    check(&opt_dir.join("custom_varbin_007.dat"), 1, 3);
+    assert!(!opt_dir.join("custom_var_007.dat").exists());
+    assert!(opt_dir.join("custom_out_007.dat").is_file());
+    let actual = fs::read_to_string(opt_dir.join("custom_SRinfo.dat")).unwrap();
+    let reference = include_str!("../../../../../tests/fixtures/gc_1360/zvo_SRinfo.dat");
+    assert_eq!(actual.lines().next(), reference.lines().next());
+    assert_eq!(actual.lines().count(), 4);
+    for (got, want) in actual.lines().zip(reference.lines()).skip(1) {
+        let fields: Vec<_> = got.split_whitespace().collect();
+        assert_eq!(fields.len(), 8);
+        for (i, (a, b)) in fields.iter().zip(want.split_whitespace()).enumerate() {
+            if (4..=6).contains(&i) {
+                // C prints six significant digits. Allow one last-place
+                // rounding step for a product on a decimal boundary.
+                let x = a.parse::<f64>().unwrap();
+                let y = b.parse::<f64>().unwrap();
+                assert!((x - y).abs() <= 1e-13 + 1e-5 * y.abs(), "{actual}");
+            } else {
+                assert_eq!(*a, b);
+            }
+        }
+    }
     assert!(opt_dir.join("zqp_opt.dat").exists());
     let phys_dir = dir.join("phys");
     physcal::run(&[

@@ -120,6 +120,7 @@ pub(crate) const KERNELS: &[&str] = &[
     "opt_window_record",
     "opt_variance",
     "opt_cutoff",
+    "gc_sr_info",
     "opt_system",
     "opt_update",
     "opt_gauge",

@@ -1,4 +1,4 @@
-//! Phase 7 stretch: 10-step `zvo_out.dat` parity for `heisenberg_chain_cmp`.
+//! Phase 7 stretch: 10-step `zvo_out_001.dat` parity for `heisenberg_chain_cmp`.
 //!
 //! The complex driver exercises the rank-2 `update_m_all_two_complex_flat`
 //! pathway as well as `green_func2`'s `conj(z/ip)` sign convention.
@@ -50,7 +50,7 @@ fn heisenberg_chain_cmp_zvo_out_first10_matches_reference() {
     )
     .expect("10-step cmp run completes");
 
-    let got = fs::read_to_string(out_dir.join("zvo_out.dat")).expect("zvo_out.dat written");
+    let got = fs::read_to_string(out_dir.join("zvo_out_001.dat")).expect("zvo_out_001.dat written");
     let expected = fs::read_to_string(reference).expect("reference readable");
     let got_rows = parse_rows(&got);
     let expected_rows = parse_rows(&expected);

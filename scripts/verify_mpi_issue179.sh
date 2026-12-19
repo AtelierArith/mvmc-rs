@@ -77,7 +77,7 @@ run_cell() {
     if (( rc == 124 || rc == 137 )); then status=TIMEOUT; bad=1
     elif [[ $expected != success ]]; then
         if (( rc != 0 )) && grep -Eiq "$pattern" "$dir/launch.log"; then status=REJECTION; else status=FAIL; bad=1; fi
-    elif (( rc == 0 )) && [[ -s "$dir/output/zvo_out.dat" ]]; then status=EXECUTION_ONLY
+    elif (( rc == 0 )) && [[ -s "$dir/output/zvo_out_001.dat" ]]; then status=EXECUTION_ONLY
     elif (( rc != 0 )) && grep -Eiq 'unsupported|not supported|NSplitSize.*(requires|with|not)' "$dir/launch.log"; then status=UNSUPPORTED; bad=1
     else status=FAIL; bad=1; fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$ranks" "$mode" "$split" "$cg" "$store" "$projection" "$expected" "$status" "$rc" | tee -a "$out/matrix.tsv"
@@ -89,7 +89,7 @@ run_cell() {
         # An explicitly requested reference must have an executable comparison
         # gate. Bounds are supplied only after investigating the first divergence;
         # root-output agreement alone never upgrades EXECUTION_ONLY to parity.
-        if [[ -s "$dir/output/zvo_out.dat" && -s "$dir/julia-output/zvo_out.dat" ]]; then
+        if [[ -s "$dir/output/zvo_out_001.dat" && -s "$dir/julia-output/zvo_out.dat" ]]; then
             local cmp_rc=0
             if [[ -z ${MPI179_ROOT_ATOL:-} || -z ${MPI179_ROOT_RTOL:-} || ! -s ${MPI179_JUSTIFICATION:-/dev/null} ]]; then
                 echo 'root output numerical bounds and justification required' > "$dir/root-comparison-status.txt"
@@ -100,7 +100,7 @@ run_cell() {
                 NR==FNR {if(!NF) {bad=1;exit 1}; for(i=1;i<=NF;i++) {if(!number($i)) {bad=1;exit 1}; x[FNR,i]=$i}; cols[FNR]=NF; rows=FNR;next}
                 {if (NF!=cols[FNR]) {print "shape mismatch",FNR;exit 1}
                  for(i=1;i<=NF;i++) {if(!number($i)) {bad=1;exit 1}; d=$i-x[FNR,i]; if(d<0)d=-d; ax=x[FNR,i];if(ax<0)ax=-ax;ay=$i;if(ay<0)ay=-ay;print FNR,i,x[FNR,i],$i,d; if(d>atol+rtol*(ax>ay?ax:ay)) bad=1}}
-                END {if(bad || FNR!=rows || rows!=1) {print "malformed/row mismatch";exit 1}}' "$dir/output/zvo_out.dat" "$dir/julia-output/zvo_out.dat" > "$dir/root-output-deltas.txt" || cmp_rc=$?
+                END {if(bad || FNR!=rows || rows!=1) {print "malformed/row mismatch";exit 1}}' "$dir/output/zvo_out_001.dat" "$dir/julia-output/zvo_out.dat" > "$dir/root-output-deltas.txt" || cmp_rc=$?
             if (( cmp_rc != 0 )); then bad=1; fi
         else
             echo 'missing root output comparison' > "$dir/root-output-deltas.txt"

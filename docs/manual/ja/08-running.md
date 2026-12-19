@@ -111,7 +111,7 @@ CLI は各 MPI ランクで Expert 入力を一度だけ解析します。計算
 
 - `Completed N SR steps in T s` — 実行フェーズの実時間。
 - `Final energy / site` — **最後のステップ**の $\langle H\rangle$ の実部を `Nsite` で割ったもの(ノイズを含みます。1 ステップのみ)。
-- `Final-window means (n steps): [a, b]` — `zvo_out.dat` の最後の `n = NSROptItrSmp` 行にわたる $\langle H\rangle$ の実部と虚部の平均。
+- `Final-window means (n steps): [a, b]` — `zvo_out_NNN.dat` の最後の `n = NSROptItrSmp` 行にわたる $\langle H\rangle$ の実部と虚部の平均。
 
 バナー行 `mode : NVMCCalMode=...` は `modpara.def` から読み込んだ値を表示します。
 
@@ -270,7 +270,7 @@ GPU ゲートは、`mvmc` のオプションではない変数も使います: `
 ## 8.6 再現性
 
 同じバイナリを同じ入力、シード、プロセス配置で 2 回実行すると、バイト単位で同一の出力ファイルが得られます。チュートリアルの実行は
-`--seed 5` で繰り返され、`cmp` は `zvo_out.dat` が同一であると報告しました **(観測)**。BLAS プロバイダー、プラットフォーム、スレッド配置が異なると、
+`--seed 5` で繰り返され、`cmp` は `zvo_out_NNN.dat` が同一であると報告しました **(観測)**。BLAS プロバイダー、プラットフォーム、スレッド配置が異なると、
 浮動小数点の和の下位ビットが変わることがあり、メトロポリス判定を通じて後続の配置も変わりえます。これは想定された挙動であり、実装間の
 比較で許容誤差を用いる理由でもあります([11.4](11-compatibility.md#114-数値比較ポリシー))。
 

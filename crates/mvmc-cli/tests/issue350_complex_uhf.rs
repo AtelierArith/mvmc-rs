@@ -137,7 +137,7 @@ fn uhf_orbitals_feed_the_optimizer() {
             "{label}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        fs::read_to_string(dir.0.join(&out).join("zvo_out.dat")).unwrap()
+        fs::read_to_string(dir.0.join(&out).join("zvo_out_001.dat")).unwrap()
     };
     let random_start = run_vmc("random", &namelist);
     let uhf_start = run_vmc(

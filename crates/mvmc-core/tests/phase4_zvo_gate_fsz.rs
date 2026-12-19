@@ -1,4 +1,4 @@
-//! FSZ stretch gate: 10-step `zvo_out.dat` parity for `heisenberg_chain_fsz`.
+//! FSZ stretch gate: 10-step `zvo_out_001.dat` parity for `heisenberg_chain_fsz`.
 
 use std::fs;
 
@@ -47,7 +47,7 @@ fn heisenberg_chain_fsz_zvo_out_first10_matches_reference() {
     )
     .expect("10-step fsz run completes");
 
-    let got = fs::read_to_string(out_dir.join("zvo_out.dat")).expect("zvo_out.dat written");
+    let got = fs::read_to_string(out_dir.join("zvo_out_001.dat")).expect("zvo_out_001.dat written");
     let expected = fs::read_to_string(reference).expect("reference readable");
     let got_rows = parse_rows(&got);
     let expected_rows = parse_rows(&expected);

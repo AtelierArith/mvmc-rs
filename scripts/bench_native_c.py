@@ -77,17 +77,6 @@ def output_files(directory):
         and "_time_" not in p.name
         and p.name != "zvo_SRinfo.dat"
     }
-    settings = {
-        parts[0]: parts[1]
-        for line in (directory / "modpara.def").read_text().splitlines()
-        if len(parts := line.split()) >= 2
-    }
-    if settings.get("NVMCCalMode") == "0":
-        index = int(settings.get("NDataIdxStart", "0"))
-        for stem in ("zvo_out", "zvo_var"):
-            name = stem + ".dat"
-            if name in files:
-                files[f"{stem}_{index:03}.dat"] = files.pop(name)
     return files
 
 

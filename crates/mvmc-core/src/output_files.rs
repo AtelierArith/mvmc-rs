@@ -49,6 +49,15 @@ pub struct SrInfoRow {
     pub cg_info: Option<i64>,
 }
 
+/// Create the unindexed C optimizer diagnostic without opening a timing log.
+pub fn create_sr_info(dir: &Path, data: &ExpertModeData) -> io::Result<BufWriter<File>> {
+    let head = data.modpara.c_data_file_head.as_str();
+    let head = if head.is_empty() { "zvo" } else { head };
+    let mut file = BufWriter::new(File::create(dir.join(format!("{head}_SRinfo.dat")))?);
+    file.write_all(sr_info_header(data.modpara.sr_flag, data.modpara.nsrcg != 0).as_bytes())?;
+    Ok(file)
+}
+
 /// Header of `_SRinfo.dat` (`initfile.c:46-58`); `SRFlag==1` is diagonalization
 /// mode. mVMC 1.4.0 adds the ` info` column title for SR-CG (`NSRCG != 0`),
 /// which cannot be combined with diagonalization mode.
@@ -236,11 +245,7 @@ impl RunFiles {
             data.modpara.n_data_idx_start
         )))?;
         let sr_info = if kind == RunKind::ParaOpt {
-            let mut file = BufWriter::new(File::create(dir.join(format!("{head}_SRinfo.dat")))?);
-            file.write_all(
-                sr_info_header(data.modpara.sr_flag, data.modpara.nsrcg != 0).as_bytes(),
-            )?;
-            Some(file)
+            Some(create_sr_info(dir, data)?)
         } else {
             None
         };

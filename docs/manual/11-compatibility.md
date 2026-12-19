@@ -35,7 +35,7 @@ Chapters 2-6 give the line-level map for every equation.
 | Unsupported or conditional inputs | Julia and C have different input contracts | CPU supports SpinJastrow for normal and general orbitals. Grand-canonical runs require `NSPGaussLeg=1`. Resident CUDA supports SpinJastrow at fixed particle number. Grouped CG is undefined in C and rejected. See [7.5](07-input-files.md#75-supported-and-rejected-inputs) |
 | High-level runner | `run_para_opt_from_namelist(...; nsteps, mode, nsmp, output_dir, seed, initial_def)` | `run::run_para_opt_from_namelist` with `RunConfig` (same arguments); CLI wraps it |
 | `1e-14` Slater amplitude cutoff | applied in the historical Julia table build | **not** applied (C reads the declared value, `slater_update.rs:46`) |
-| Output names during optimization | `zvo_out.dat`, `zvo_var.dat` | same (differs from C, [9.1](09-output-files.md#91-energy-per-step-zvo_outdat-opt-and-zvo_out_nnndat-phys)) |
+| Output names during optimization | `zvo_out.dat`, `zvo_var.dat` | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` |
 | Julia complex division | used by Julia kernels | ported (`julia_complex`) where Julia order is kept; C-style variants (`c_complex`, `*_c_compat`) where C order is required. Real `exp`, `log`, `hypot`, `sin/cos` use the platform libm as C does |
 
 ## 11.3 Known differences from the C reference
@@ -50,8 +50,8 @@ Differences that a user can observe:
 |---|------|---|------|
 | 1 | Driver options | `-b -h -m -o -F -e -s -v` | `-b -h -m -o -F -e -s -v` and the positional `initpara` are implemented (`-m` rejects `N <= 0`, where C divides by `N`, [MultiDef mode](08-running.md#multidef-mode--m)); extra Rust long options ([8.1](08-running.md#81-the-mvmc-command)) |
 | 2 | Standard mode / StdFace | built in (`-s`) | `mvmc -s` / `--dry-run` for the lattices in [7.6](07-input-files.md#76-standard-mode-stdface); the others are not yet ported; clear C lattice defects are corrected, not reproduced ([7.6](07-input-files.md#76-standard-mode-stdface)) |
-| 3 | `zvo_out`/`zvo_var` during optimization | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | `zvo_out.dat`, `zvo_var.dat` |
-| 4 | `zvo_SRinfo.dat` | written for the direct and CG solvers | CG only |
+| 3 | `zvo_out`/`zvo_var` during optimization | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` |
+| 4 | `zvo_SRinfo.dat` | written for the direct and CG solvers | direct and CG |
 | 5 | `zvo_time_NNN.dat`, `zvo_varbin_NNN.dat` | written (binary with `-b`) | both written (`-b`: C header, complete `2*NPara` blocks instead of C's truncated ones, [8.1](08-running.md#binary-output--b)) |
 | 6 | Timer file prefix | `CDataFileHead` | always `zvo` |
 | 7 | Parser defaults of `modpara.def` | `SetDefaultValuesModPara` | `ModParaParameters::default` ([7.2](07-input-files.md#72-modparadef)) |
@@ -107,7 +107,7 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 4. **`--help` text** claims the default output directory is "namelist parent dir"; the code uses `<namelist parent>/output` (observed).
 5. **`--mode`** is only a validated label; a mismatching label (for example `--mode fsz` on a real model) is silently accepted (observed).
 6. **Timer file name** ignores `CDataFileHead` ([9.5](09-output-files.md#95-timers)).
-7. **Direct-solver `zvo_SRinfo.dat`** is not written ([9.4](09-output-files.md#94-solver-information-zvo_srinfodat)).
+7. Direct SR writes zvo_SRinfo.dat without the CG iteration column.
 8. **(C 1.4.0) OptTrans derivative layout in real mode** (decision recorded in #370). C `calculateOptTransDiff` (`vmccal.c:652`) is called with a `double complex *` pointer offset (`vmccal.c:475`), so derivative *i* lands at complex slot `offset + i`, not at parameter slot *i*. In a real-mode run with `NQPOptTrans = 3` the native step-1 operands (`tests/fixtures/c_order_sr_operands/opt_real-cg-store0.txt`, observed) show derivative 1 missing, derivative 2 stored in the slot of derivative 1 and the last slot zero. Rust `opt_trans_diff` (`observables.rs:957`) keeps the mathematically correct layout, pinned by `real_mode_opttrans_derivatives_use_their_own_slots` (`sum_i w_i O_i = 1`). The defect is reported as tmisawa/Julia-mVMC#55; the two affected trailing entries of every operand array are excluded from the C comparison ([NUMERICAL_COMPARISONS](../NUMERICAL_COMPARISONS.md)). Complex mode was not examined.
 9. **Lanczos failure output** differs ([6.2](06-theory-observables-lanczos.md#62-the-single-step-lanczos-wave-function)).
 10. **Rust `modpara.def` defaults** differ from C ([7.2](07-input-files.md#72-modparadef)); results of a run that omits keys are therefore not interchangeable between the two programs.

@@ -77,8 +77,8 @@ pub fn example_nsteps() -> usize {
 /// rust/
 /// └── output/
 ///     ├── heisenberg_chain_real/
-///     │   ├── zvo_out.dat
-///     │   ├── zvo_var.dat
+///     │   ├── zvo_out_001.dat
+///     │   ├── zvo_var_001.dat
 ///     │   └── zqp_opt.dat
 ///     ├── heisenberg_chain_cmp/
 ///     ├── heisenberg_chain_fsz/

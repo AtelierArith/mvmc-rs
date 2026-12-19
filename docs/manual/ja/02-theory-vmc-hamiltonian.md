@@ -65,9 +65,9 @@ $$
 
 を累積します。
 
-`Etot2` として保存される 2 次モーメント(`zvo_out.dat` で $\langle H^2\rangle$ と呼ばれる列)は $\langle F^\dagger F\rangle=\langle\lvert E_{\rm loc}\rvert^2\rangle$ であり、$\langle F(x,H^2)\rangle$ では**ない**ことに注意してください。C マニュアルはその理由を説明しています。積の形のほうが数値的に安定で、有限個のサンプルに対して非負の分散を与えるためです
+`Etot2` として保存される 2 次モーメント(`zvo_out_NNN.dat` で $\langle H^2\rangle$ と呼ばれる列)は $\langle F^\dagger F\rangle=\langle\lvert E_{\rm loc}\rvert^2\rangle$ であり、$\langle F(x,H^2)\rangle$ では**ない**ことに注意してください。C マニュアルはその理由を説明しています。積の形のほうが数値的に安定で、有限個のサンプルに対して非負の分散を与えるためです
 ([Cマニュアル, *パワー Lanczos 法*](../../../extern/mVMC-1.4.0/doc/en/source/algorithm.rst))。
-`zvo_out.dat` に書き出される相対分散は
+`zvo_out_NNN.dat` に書き出される相対分散は
 
 $$
 \text{variance}=\operatorname{Re}\frac{\langle H^2\rangle_{\rm est}-\langle H\rangle^2}{\langle H\rangle^2}.
@@ -197,4 +197,4 @@ $G^{(2)}$ では、インデックスが一致する場合は $G^{(1)}$ また�
 
 ## 2.6 対角成分のみで求まる量
 
-`Sz` の累積量(`sztot`, `sztot2`, `zvo_out.dat` の最後の 2 列)は、`calculate_sz` (`crates/mvmc-core/src/observables.rs:192`) により `eleNum` から計算されます。sz 保存経路では、これらは恒等的にゼロです。
+`Sz` の累積量(`sztot`, `sztot2`, `zvo_out_NNN.dat` の最後の 2 列)は、`calculate_sz` (`crates/mvmc-core/src/observables.rs:192`) により `eleNum` から計算されます。sz 保存経路では、これらは恒等的にゼロです。

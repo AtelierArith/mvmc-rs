@@ -23,7 +23,7 @@ class PrefixEvidenceTests(unittest.TestCase):
                 (root / f"launch{repeat}.exit").write_text("0\n")
                 directory = root / f"repeat{repeat}"
                 directory.mkdir(exist_ok=True)
-                for name in ("zvo_out.dat", "zvo_var.dat", "zqp_opt.dat"):
+                for name in ("zvo_out_001.dat", "zvo_var_001.dat", "zqp_opt.dat"):
                     (directory / name).write_text("checker-protocol-only\n")
                 for rank in range(ranks):
                     rows = {"steps": [steps], "status": [0], "requested-width": [width],

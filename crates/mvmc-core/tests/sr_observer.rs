@@ -276,7 +276,7 @@ fn actual_sampling_outputs_configurations_and_rng_are_unchanged_by_capture() {
             .map(observer::CaptureGuard::finish)
             .unwrap_or_default();
         let words: Vec<_> = (0..624).map(|_| rng.gen_rand32()).collect();
-        let streams: Vec<_> = ["zvo_out.dat", "zvo_var.dat", "zqp_opt.dat"]
+        let streams: Vec<_> = ["zvo_out_001.dat", "zvo_var_001.dat", "zqp_opt.dat"]
             .iter()
             .map(|name| std::fs::read_to_string(output.0.join(name)).unwrap())
             .collect();

@@ -47,12 +47,8 @@ fn check(kind: &str, spin: &str, mode: &str) {
         "{tag}"
     );
     let compare = |file: &str, abs, rel| {
-        let actual = match (mode, file) {
-            ("opt", "zvo_out_001.dat") => "zvo_out.dat",
-            _ => file,
-        };
         numerical_comparison::assert_numeric_text(
-            fs::read_to_string(output.join(actual)).unwrap().trim(),
+            fs::read_to_string(output.join(file)).unwrap().trim(),
             fs::read_to_string(expected.join(file)).unwrap().trim(),
             abs,
             rel,

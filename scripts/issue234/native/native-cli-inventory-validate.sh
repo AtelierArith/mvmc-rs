@@ -6,14 +6,14 @@ if ! test -f "$file" || test -L "$file";then exit 1;fi
 actual=$(<"$file")
 if ((rank!=0));then
  if [[ $name == output-* ]] && ((rank==bad));then
-  if ((phys));then want='zvo_out_001.dat d';else want='zvo_out.dat d';fi
+  want='zvo_out_001.dat d'
  else want='';fi
 elif ((status==0));then
  if ((phys));then
   want=$'zvo_cisajs_001.dat f\nzvo_cisajscktalt_001.dat f\nzvo_cisajscktaltex_001.dat f\nzvo_out_001.dat f\nzvo_var_001.dat f'
- else want=$'zqp_opt.dat f\nzvo_out.dat f\nzvo_var.dat f';fi
+ else want=$'zqp_opt.dat f\nzvo_out_001.dat f\nzvo_var_001.dat f';fi
 elif [[ $name == output-* ]];then
- if ((phys));then want='zvo_out_001.dat d';else want='zvo_out.dat d';fi
+ want='zvo_out_001.dat d'
 else want='';fi
 if [[ -z "$want" ]];then
  matches=0;if test ! -s "$file";then matches=1;fi

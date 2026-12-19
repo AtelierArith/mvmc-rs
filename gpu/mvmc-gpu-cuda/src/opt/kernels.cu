@@ -680,6 +680,25 @@ extern "C" __global__ void opt_system(double* gram,double* rhs,const double* ho,
   }
 }
 
+// Dense GC embeds inactive components as identity rows. Report the
+// compact C stcopt.c indices and first maximum without transferring the
+// variance and update vectors. The solver has already applied the cut.
+extern "C" __global__ void gc_sr_info(double* out, const double* variance,
+    const double* cutoff, const int* flags, const double* update, int np) {
+  if (threadIdx.x || blockIdx.x) return;
+  int fixed=0, cut=0, imax=-1;
+  double high=variance[0], low=variance[0];
+  for (int i=0; i<np; ++i) {
+    high=fmax(high,variance[i]);
+    low=fmin(low,variance[i]);
+    if (!flags[i]) ++fixed;
+    else if (variance[i]<*cutoff) ++cut;
+    else if (imax<0 || fabs(update[imax])<fabs(update[i])) imax=i;
+  }
+  out[0]=fixed; out[1]=cut; out[2]=high; out[3]=low;
+  out[4]=imax<0 ? 0 : update[imax]; out[5]=imax;
+}
+
 extern "C" __global__ void opt_update(double* params,const double* update,
     const int* info,int* error,int np) {
   if(info[0] || info[1]) {if(!threadIdx.x && !blockIdx.x) atomicCAS(error,0,RESIDENT_SR);return;}

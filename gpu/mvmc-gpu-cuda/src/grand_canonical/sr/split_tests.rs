@@ -4,7 +4,7 @@ use crate::numerical_comparison::{assert_close, assert_numeric_text, assert_valu
 use mvmc_core::InitialDef;
 use std::fs;
 
-fn check_records(actual: &Path, expected: &Path, c_reference: bool) {
+fn check_records(actual: &Path, expected: &Path) {
     // Same bounds as gc_resident_opt_series_matches_c for particle moments,
     // 8x8 Pfaffian ratios and the two-step regularized SR restart window.
     for (file, eps) in [
@@ -13,10 +13,8 @@ fn check_records(actual: &Path, expected: &Path, c_reference: bool) {
         ("zvo_var_001.dat", 1e-12),
         ("zqp_opt.dat", 1e-12),
     ] {
-        let name = file.replace("_001", "");
-        let record = fs::read_to_string(actual.join(&name)).unwrap();
-        let reference =
-            fs::read_to_string(expected.join(if c_reference { file } else { &name })).unwrap();
+        let record = fs::read_to_string(actual.join(file)).unwrap();
+        let reference = fs::read_to_string(expected.join(file)).unwrap();
         assert_eq!(
             record.lines().count(),
             if file == "zqp_opt.dat" { 1 } else { 3 }
@@ -27,7 +25,7 @@ fn check_records(actual: &Path, expected: &Path, c_reference: bool) {
             eps,
             10. * eps,
             &[],
-            actual.join(name).display(),
+            actual.join(file).display(),
         );
     }
 }
@@ -82,16 +80,12 @@ fn series(kind: &str, sampling: GcSampling, samples: i64) {
         };
         let (single, reference) = run(1);
         let (split, actual) = run(2);
-        check_records(&actual, &reference, false);
+        check_records(&actual, &reference);
         if replay && !restart {
-            check_records(
-                &actual,
-                &fixtures.join("gc_822/opt_series").join(kind),
-                true,
-            );
+            check_records(&actual, &fixtures.join("gc_822/opt_series").join(kind));
         }
         // Inactive components retain their initial value even across three solves.
-        let history = fs::read_to_string(actual.join("zvo_var.dat")).unwrap();
+        let history = fs::read_to_string(actual.join("zvo_var_001.dat")).unwrap();
         let first: Vec<f64> = history
             .lines()
             .next()

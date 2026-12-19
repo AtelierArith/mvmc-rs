@@ -636,10 +636,12 @@ mod mpi_matrix {
                         return Err("same-input repeat differs".into());
                     }
                     if world.is_root() {
-                        let a = local.join(format!("{model}-{solver}-{width}-a/out/zvo_out.dat"));
-                        let b = local.join(format!("{model}-{solver}-{width}-b/out/zvo_out.dat"));
+                        let a =
+                            local.join(format!("{model}-{solver}-{width}-a/out/zvo_out_001.dat"));
+                        let b =
+                            local.join(format!("{model}-{solver}-{width}-b/out/zvo_out_001.dat"));
                         if fs::read(&a).unwrap() != fs::read(&b).unwrap() {
-                            return Err("zvo_out.dat repeat differs".into());
+                            return Err("zvo_out_001.dat repeat differs".into());
                         }
                     }
                     Ok(())
@@ -648,7 +650,7 @@ mod mpi_matrix {
                 if solver == "d0" && width == ranks {
                     // Collective part done; root alone compares with a serial chain.
                     let group_out =
-                        local.join(format!("{model}-{solver}-{width}-a/out/zvo_out.dat"));
+                        local.join(format!("{model}-{solver}-{width}-a/out/zvo_out_001.dat"));
                     if world.is_root() {
                         let mut serial = cell.clone();
                         serial.width = 1;
@@ -667,7 +669,7 @@ mod mpi_matrix {
                             // Observed grouped-vs-serial maxima: <= 7e-10 (FSZ), <= 3e-13 else.
                             let diff = scaled_file_difference(
                                 &group_out,
-                                &local.join(format!("{model}-serial/out/zvo_out.dat")),
+                                &local.join(format!("{model}-serial/out/zvo_out_001.dat")),
                             );
                             if diff <= 1e-8 {
                                 Ok(())

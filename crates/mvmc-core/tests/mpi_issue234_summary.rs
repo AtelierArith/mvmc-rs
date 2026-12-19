@@ -81,7 +81,7 @@ impl Reducer for ReadbackFault<'_> {
         if root && self.enabled && !self.fired.get() && self.out.join("zqp_opt.dat").is_file() {
             // Fresh directory; final parameter file proves all numerical steps
             // and root output completed. Inject only a subsequent readback fault.
-            fs::remove_file(self.out.join("zvo_out.dat")).unwrap();
+            fs::remove_file(self.out.join("zvo_out_001.dat")).unwrap();
             self.fired.set(true);
         }
         root
@@ -191,11 +191,11 @@ fn exercise_summary() {
                 let error = result.unwrap_err();
                 if world.is_root() {
                     assert!(reducer.fired.get());
-                    assert!(!out.join("zvo_out.dat").exists());
-                    let expected = fs::read_to_string(out.join("zvo_out.dat")).unwrap_err();
+                    assert!(!out.join("zvo_out_001.dat").exists());
+                    let expected = fs::read_to_string(out.join("zvo_out_001.dat")).unwrap_err();
                     assert_eq!(expected.kind(), std::io::ErrorKind::NotFound);
                     assert_eq!(error, expected.to_string());
-                    assert_eq!(inventory(&out), ["zqp_opt.dat", "zvo_var.dat"]);
+                    assert_eq!(inventory(&out), ["zqp_opt.dat", "zvo_var_001.dat"]);
                     assert_eq!(
                         fs::read(out.join("zqp_opt.dat")).unwrap(),
                         root_parameters.as_ref().unwrap().clone()
@@ -215,7 +215,7 @@ fn exercise_summary() {
                 if world.is_root() {
                     assert_eq!(
                         inventory(&out),
-                        ["zqp_opt.dat", "zvo_out.dat", "zvo_var.dat"]
+                        ["zqp_opt.dat", "zvo_out_001.dat", "zvo_var_001.dat"]
                     );
                     assert_eq!(summary.zvo_first_n.len(), 1);
                     assert_eq!(summary.ctest_values.len(), 2);

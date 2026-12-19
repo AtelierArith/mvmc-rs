@@ -11,7 +11,7 @@ def validate(first, second, ranks, cg, first_exit, second_exit):
     names = [f"rank-{rank}.txt" for rank in range(ranks)]
     if cg:
         names += [f"cg-rank-{rank}.txt" for rank in range(ranks)]
-    names += ["zvo_out.dat", "zvo_var.dat", "zqp_opt.dat"]
+    names += ["zvo_out_001.dat", "zvo_var_001.dat", "zqp_opt.dat"]
     if cg:
         names.append("zvo_SRinfo.dat")
     for name in names:

@@ -87,14 +87,14 @@ Final-window means (30 steps): [-8.607008448725692, 0.0]
 ```
 
 エネルギーのウィンドウ平均は $-8.6070$、すなわち1サイトあたり $-0.5379$ です。最後の1ステップ($-0.5419$)は平均ではなく、揺らぎます。
-書き出されたファイル(`ls -l`)は、`zvo_out.dat`(46 500 バイト、300行)、`zvo_var.dat`(1.7 MB、306個の数値からなる300行)、
+書き出されたファイル(`ls -l`)は、`zvo_out_001.dat`(46 500 バイト、300行)、`zvo_var_001.dat`(1.7 MB、306個の数値からなる300行)、
 `zqp_opt.dat`、`zqp_gutzwiller_opt.dat`、`zqp_jastrow_opt.dat`、`zqp_orbital_opt.dat` です。直接法の SR ソルバーは `zvo_SRinfo.dat` を書き出しません
 ([9.4](09-output-files.md#94-ソルバー情報-zvo_srinfodat))。
 
-### 収束: `zvo_out.dat`
+### 収束: `zvo_out_001.dat`
 
 列は $\operatorname{Re}\langle H\rangle$、$\operatorname{Im}\langle H\rangle$、$\langle\lvert E_{\rm loc}\rvert^2\rangle$、相対分散、$\langle S_z\rangle$、$\langle S_z^2\rangle$ です
-([9.1](09-output-files.md#91-ステップごとのエネルギー-zvo_outdat-opt-と-zvo_out_nnndat-phys))。抜粋した行:
+([9.1](09-output-files.md#91-ステップごとのエネルギー-zvo_out_nnndat))。抜粋した行:
 
 | ステップ (1始まり) | $\langle H\rangle$ | $\langle H\rangle/N_s$ | 相対分散 |
 |----------------|--------------------|------------------------|-------------------|
@@ -230,7 +230,7 @@ $E_{\rm LS}=-8.8934$(1サイトあたり $-0.5558$)で、相対分散は $2.4\ti
 - **タイマー。** `MVMC_C_TIMER=1 mvmc hubbard_L16/namelist.def --nsteps 30 --nsmp 5 --out-dir out_t` は、追加で `zvo_CalcTimer.dat` を書き出します
   ([9.5](09-output-files.md#95-タイマー))。このモデルでは、時間の大部分が `hopping update` と `UpdateMAll` にかかります。
 - **拒否される入力。** C 1.5.0 と Rust は `NStore` の値にかかわらず `NSRCG 3` を拒否します。対角スケーリング付き CG では `NSRCG 2` と `NSplitSize 1` を指定します。
-- **再現性。** 同じコマンドを `--seed 5` で2回実行すると、バイト単位で同一の `zvo_out.dat` が得られます。
+- **再現性。** 同じコマンドを `--seed 5` で2回実行すると、バイト単位で同一の `zvo_out_001.dat` が得られます。
 
 サンプルプログラム(`cargo run -p mvmc-cli --example hubbard_chain`、`heisenberg_chain_real`、`heisenberg_chain_cmp`、`heisenberg_chain_fsz`)は、Julia リファレンスの入力
 (`extern/Julia-mVMC/examples/inputs`。サブモジュールまたは `JULIA_MVMC_ROOT` 経由で検出)を数 SR ステップだけ実行します(`JULIA_MVMC_EXAMPLE_STEPS`、`MVMC_OUT_DIR`)。これらはこのマニュアルのためには実行していません **(未検証)**。

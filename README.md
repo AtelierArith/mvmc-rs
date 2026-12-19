@@ -10,7 +10,7 @@ This Cargo workspace is the Rust port of [Julia-mVMC](https://github.com/tmisawa
 
 | Gate | Tolerance | Result |
 |---|---|---|
-| 10-step `zvo_out.dat` vs. C reference (all 4 models) | 1e-8 | match |
+| 10-step `zvo_out_NNN.dat` vs. C reference (all 4 models) | 1e-8 | match |
 | 50-step regression vs. Julia reference (all 4 models) | 1e-8 | match |
 
 See [`docs/PORTING_PLAN.md`](docs/PORTING_PLAN.md) for the full phased plan, the module-by-module mapping, the bit-parity strategy, and the open / answered clarifications.
@@ -71,7 +71,7 @@ Environment:
   MVMC_NSTEPS       Same as --nsteps (CLI flag takes precedence)
 ```
 
-`NVMCCalMode` in `modpara.def` selects the calculation (0: optimisation, 1: PhysCal) and must agree with `--physcal`. Serial, MPI (`--features mpi`) and grouped (`NSplitSize`) execution, the timer/diagnostic and inner-thread environment variables (`MVMC_C_TIMER`, `MVMC_*_DIAG`, `MVMC_RS_INNER_THREADS`, `MVMC_RS_INNER_THRESHOLD`) and every output file (`zvo_out.dat`, `zvo_var.dat`, `zqp_*_opt.dat`, `zvo_SRinfo.dat`, `zvo_cisajs*`, `zvo_ls_*`, `zvo_CalcTimer*.dat`) are described in the [user manual](docs/manual/README.md) ([running](docs/manual/08-running.md), [outputs](docs/manual/09-output-files.md)).
+`NVMCCalMode` in `modpara.def` selects the calculation (0: optimisation, 1: PhysCal) and must agree with `--physcal`. Serial, MPI (`--features mpi`) and grouped (`NSplitSize`) execution, the timer/diagnostic and inner-thread environment variables (`MVMC_C_TIMER`, `MVMC_*_DIAG`, `MVMC_RS_INNER_THREADS`, `MVMC_RS_INNER_THRESHOLD`) and every output file (`zvo_out_NNN.dat`, `zvo_var_NNN.dat`, `zqp_*_opt.dat`, `zvo_SRinfo.dat`, `zvo_cisajs*`, `zvo_ls_*`, `zvo_CalcTimer*.dat`) are described in the [user manual](docs/manual/README.md) ([running](docs/manual/08-running.md), [outputs](docs/manual/09-output-files.md)).
 
 ## PhysCal
 
@@ -156,8 +156,8 @@ Output files are written under `output/<model>/`:
 ```
 output/
 ├── heisenberg_chain_real/
-│   ├── zvo_out.dat    # energy per SR step (6 columns)
-│   ├── zvo_var.dat    # variational parameter evolution
+│   ├── zvo_out_NNN.dat    # energy per SR step (6 columns)
+│   ├── zvo_var_NNN.dat    # variational parameter evolution
 │   └── zqp_opt.dat    # final optimised parameters
 ├── heisenberg_chain_cmp/
 ├── heisenberg_chain_fsz/
@@ -207,7 +207,7 @@ Options:
 --model <NAME>       benchmark one model; repeatable
 --julia-root <DIR>   Julia-mVMC checkout (default: extern/Julia-mVMC)
 --csv <PATH>         CSV output (default: target/bench/julia_vs_rust.csv)
---keep-output        keep per-run zvo_out.dat / zqp_opt.dat files
+--keep-output        keep per-run zvo_out_NNN.dat / zqp_opt.dat files
 ```
 
 The Julia side is timed inside one Julia process per model after optional warmup, so Julia startup and first-call JIT cost are excluded from measured repetitions. The Rust side runs prebuilt release example binaries directly (no Cargo timing). The summary reports median / min times and prints `speedup = julia / rust`, so values above `1.0x` mean Rust was faster.

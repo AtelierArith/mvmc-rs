@@ -25,7 +25,7 @@ for ranks in 2 4; do
             count=$(grep -F -c "$message" "$output/world$ranks.log" || true)
             [[ $count == 1 ]] || vrc=1
         done
-        for name in zvo_out.dat zvo_var.dat; do
+        for name in zvo_out_001.dat zvo_var_001.dat; do
             file="$output/world$ranks/$name"
             [[ -s $file ]] && [[ $(wc -l < "$file") == 1 ]] || vrc=1
         done

@@ -54,15 +54,11 @@ fn compare_rng(mut rng: Sfmt19937Rng, dump: &str, case: &str) {
     assert_eq!(next, fields(dump, "next624"), "{case} SFMT");
 }
 
-fn compare_output(case: &Path, output: &Path, optimization: bool) {
+fn compare_output(case: &Path, output: &Path) {
     for item in fs::read_dir(case.join("expected")).unwrap() {
         let item = item.unwrap();
         let name = item.file_name();
-        let actual = if optimization && name == "zvo_out_001.dat" {
-            output.join("zvo_out.dat")
-        } else {
-            output.join(&name)
-        };
+        let actual = output.join(&name);
         let expected = fs::read_to_string(item.path()).unwrap();
         let actual = fs::read_to_string(actual).unwrap();
         // Up to 8x8 Pfaffian ratios on 64 or 256 samples. The two-step
@@ -95,7 +91,7 @@ fn canonical_and_gc_physcal_match_c_with_spinjastrow() {
         let output = Output::new(case);
         let result =
             vmc_phys_cal_with_reducer(prepared, Some(&output.0), &SingleProcessReducer).unwrap();
-        compare_output(&base, &output.0, false);
+        compare_output(&base, &output.0);
         let states = fs::read_to_string(base.join("state.txt")).unwrap();
         if case == "gc" {
             let labels: Vec<_> = states
@@ -150,7 +146,7 @@ fn canonical_and_gc_spinjastrow_sr_match_c_restart_records() {
         config.initial_def = InitialDef::Path(base.join("initial.dat"));
         config.output_dir = Some(output.0.clone());
         run_para_opt_from_namelist(base.join("namelist.def"), config).unwrap();
-        compare_output(&base, &output.0, true);
+        compare_output(&base, &output.0);
     }
 }
 

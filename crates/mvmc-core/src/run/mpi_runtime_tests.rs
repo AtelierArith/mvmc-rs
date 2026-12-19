@@ -350,7 +350,7 @@ fn negative_clock_and_asymmetric_runner_failures() {
         assert_eq!(data.projection_parameters(), before.projection_parameters());
         assert!(!sr_output.join("zqp_opt.dat").exists());
         assert_eq!(
-            std::fs::read_to_string(sr_output.join("zvo_out.dat"))
+            std::fs::read_to_string(sr_output.join("zvo_out_001.dat"))
                 .unwrap()
                 .lines()
                 .count(),

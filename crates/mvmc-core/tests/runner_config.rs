@@ -134,8 +134,8 @@ fn broken_auto_file_can_be_explicitly_skipped_and_custom_heads_are_read_back() {
     assert!(!dir.join("outputs").exists());
     config.initial_def = InitialDef::None;
     let summary = run_para_opt_from_namelist(dir.join("namelist.def"), config).unwrap();
-    assert!(summary.output_dir.join("custom_out.dat").is_file());
-    assert!(!summary.output_dir.join("zvo_out.dat").exists());
+    assert!(summary.output_dir.join("custom_out_001.dat").is_file());
+    assert!(!summary.output_dir.join("zvo_out_001.dat").exists());
     assert_eq!(summary.zvo_first_n.len(), 1);
     numerical_comparison::assert_close(
         summary.ctest_values[0],

@@ -9,10 +9,12 @@ use super::{
     GcOutput, GcSampling,
 };
 use crate::opt;
+use mvmc_core::output_files::{create_sr_info, format_sr_info_row, SrInfoRow};
 use mvmc_core::sr::tenferro::SrProduct;
 use mvmc_core::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
+use std::io::Write;
 use std::path::Path;
 use tenferro_ext::raw_exec::raw_exec_counters;
 use tenferro_ext::raw_exec::{
@@ -234,7 +236,12 @@ impl Dense {
         }
     }
 
-    fn solve(&self, exec: &RawExec<'_, '_>, data: &ExpertModeData) -> Result<Vec<Complex64>> {
+    fn solve(
+        &self,
+        exec: &RawExec<'_, '_>,
+        data: &ExpertModeData,
+        report: bool,
+    ) -> Result<(Vec<Complex64>, Option<SrInfoRow>)> {
         let n = self.dim;
         let mp = &data.modpara;
         let module = crate::load_module(exec, opt::SOURCE, opt::KERNELS)?;
@@ -255,7 +262,9 @@ impl Dense {
         let [_, total] = self.weight_args(exec)?;
         let variance = exec.alloc_f64(n)?;
         let cutoff = exec.alloc_f64(1)?;
-        let history = exec.alloc_f64(1)?;
+        // Reuse the cutoff kernel's unused energy slot after the solve.
+        let history = exec.alloc_f64(if report { 6 } else { 1 })?;
+        let mut stats = [0.0f64; 6];
         let rhs = exec.alloc_f64(n)?;
         let info = exec.alloc_bytes(8)?;
         let error = exec.alloc_bytes(4)?;
@@ -341,9 +350,39 @@ impl Dense {
                     status[0]
                 )));
             }
+            if report {
+                exec.launch(
+                    module.function("gc_sr_info")?,
+                    (1, 1, 1),
+                    1,
+                    0,
+                    &[
+                        p(&history)?,
+                        p(&variance)?,
+                        p(&cutoff)?,
+                        p(&flags)?,
+                        p(&rhs)?,
+                        np,
+                    ],
+                )?;
+                exec.download(&mut stats, exec.ptr(&history)?)?;
+            }
             exec.download(&mut values, exec.ptr(&params)?)?;
         }
-        Ok(values)
+        let [fixed, cut, s_diag_max, s_diag_min, r_max, i_max] = stats;
+        // CPU direct SR produces only the header when no component is active.
+        let row = (report && i_max >= 0.).then_some(SrInfoRow {
+            n_para: values.len() as i64,
+            n_smat: n as i64 - fixed as i64 - cut as i64,
+            opt_num: fixed as i64,
+            cut_num: cut as i64,
+            s_diag_max,
+            s_diag_min,
+            r_max,
+            i_max: i_max as i64,
+            cg_info: None,
+        });
+        Ok((values, row))
     }
 }
 
@@ -437,9 +476,12 @@ fn series(
 ) -> std::result::Result<GcSrStep, String> {
     let steps = data.modpara.nsr_opt_itr_step as usize;
     let window = steps - data.modpara.nsr_opt_itr_smp as usize;
-    if let Some(path) = output {
+    let mut diagnostics = if let Some(path) = output {
         std::fs::create_dir(path.directory).map_err(|e| e.to_string())?;
-    }
+        Some(create_sr_info(path.directory, &data).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     for step in 0..steps {
         let before = raw_exec_counters();
         let group = peer
@@ -454,8 +496,10 @@ fn series(
             local
         };
         sr.products(backend).map_err(|e| e.to_string())?;
-        let parameters = with_raw_exec(backend, "gc.sr.solve", |exec| sr.solve(exec, &data))
-            .map_err(|e| format!("GC SR step {step}: {e}"))?;
+        let (parameters, row) = with_raw_exec(backend, "gc.sr.solve", |exec| {
+            sr.solve(exec, &data, diagnostics.is_some())
+        })
+        .map_err(|e| format!("GC SR step {step}: {e}"))?;
         if peer.is_some() && std::env::var_os("MVMC_GPU_SPLIT_METRICS").is_some() {
             eprintln!(
                 "GC SR step={step} rank=0 total={:?}",
@@ -474,11 +518,19 @@ fn series(
             mvmc_core::io::output_data(&data, state, step, Some(files.directory), files.binary)
                 .map_err(|e| e.to_string())?;
         }
+        if let (Some(writer), Some(row)) = (&mut diagnostics, row) {
+            writer
+                .write_all(format_sr_info_row(&row).as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
         mvmc_core::unpack_parameters(&mut data, &parameters).map_err(|e| e.to_string())?;
         if output.is_some() && step >= window {
             mvmc_core::io::store_opt_data(&data, state, step - window);
         }
         if step + 1 == steps {
+            if let Some(writer) = &mut diagnostics {
+                writer.flush().map_err(|e| e.to_string())?;
+            }
             if let Some(files) = output {
                 mvmc_core::io::output_opt_data(&data, state, Some(files.directory))
                     .map_err(|e| e.to_string())?;
@@ -706,7 +758,7 @@ mod tests {
         .unwrap();
         sr.products(&mut backend).unwrap();
         let values = with_raw_exec(&mut backend, "gc.reweight.solve", |exec| {
-            sr.solve(exec, &data)
+            sr.solve(exec, &data, false).map(|(v, _)| v)
         })
         .unwrap();
         let expected: Vec<f64> = std::fs::read_to_string(root.join("expected_opt/zqp_opt.dat"))

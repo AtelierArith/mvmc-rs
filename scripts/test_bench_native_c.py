@@ -35,7 +35,7 @@ class NumericalComparison(unittest.TestCase):
 
 
 class OutputSetComparison(unittest.TestCase):
-    def test_optimization_filename_mapping_preserves_data_index(self):
+    def test_optimization_requires_actual_indexed_filename(self):
         from bench_native_c import compare_outputs
 
         with tempfile.TemporaryDirectory() as scratch:
@@ -46,9 +46,8 @@ class OutputSetComparison(unittest.TestCase):
                 (d / "modpara.def").write_text("NVMCCalMode 0\nNDataIdxStart 7\n")
                 (d / "output" / filename).write_text("1.0 0.0\n")
             result = compare_outputs(root / "c", root / "rust", None, None)
-            self.assertFalse(result["missing"])
-            self.assertFalse(result["extra"])
-            self.assertIn("zvo_out_007.dat", result["files"])
+            self.assertIn("zvo_out_007.dat", result["missing"])
+            self.assertIn("zvo_out.dat", result["extra"])
 
     def test_missing_and_extra_files_are_reported(self):
         from bench_native_c import compare_outputs

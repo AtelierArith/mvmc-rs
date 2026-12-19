@@ -283,6 +283,56 @@ fn flush_interval_follows_c_strtol_rules() {
 }
 
 #[test]
+fn opt_history_uses_configured_head_and_index_in_text_and_binary_modes() {
+    for index in [0, 7, -1] {
+        let work = Work::new();
+        let opt = opt_inputs(&work);
+        let control = opt.join("modpara.def");
+        let text = fs::read_to_string(&control)
+            .unwrap()
+            .replace("NDataIdxStart 1", &format!("NDataIdxStart {index}"))
+            .replace("CDataFileHead  zvo", "CDataFileHead  other")
+            .replace("NSROptItrStep  4", "NSROptItrStep  2");
+        fs::write(control, text).unwrap();
+        let list = opt.join("namelist.def");
+        for binary in [false, true] {
+            let out = work.path(if binary { "bin" } else { "text" });
+            let mut args = vec![list.to_str().unwrap(), "--out-dir", out.to_str().unwrap()];
+            if binary {
+                args.insert(0, "-b");
+            }
+            let result = mvmc(&work.0, &args);
+            assert!(result.status.success(), "{}", stderr(&result));
+            assert_eq!(
+                fs::read_to_string(out.join(format!("other_out_{index:03}.dat")))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                2
+            );
+            assert_eq!(
+                out.join(format!("other_var_{index:03}.dat")).is_file(),
+                !binary
+            );
+            assert_eq!(
+                out.join(format!("other_varbin_{index:03}.dat")).is_file(),
+                binary
+            );
+            assert!(!out.join("other_out.dat").exists());
+            assert!(!out.join("other_var.dat").exists());
+            assert_eq!(
+                fs::read_to_string(out.join("other_SRinfo.dat"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                3
+            );
+            assert!(out.join("zqp_opt.dat").exists());
+        }
+    }
+}
+
+#[test]
 fn binary_mode_optimizer_matches_c_varbin_layout() {
     for (namelist_name, c_name, n_para) in [
         ("namelist.def", "opt_even_zvo_varbin_001.dat", 14),
@@ -313,7 +363,7 @@ fn binary_mode_optimizer_matches_c_varbin_layout() {
             "{names:?}"
         );
         assert!(!names.contains(&"zvo_var.dat".to_owned()));
-        assert!(names.contains(&"zvo_out.dat".to_owned()));
+        assert!(names.contains(&"zvo_out_001.dat".to_owned()));
         assert!(names.contains(&"zvo_SRinfo.dat".to_owned()));
         assert!(names.contains(&"zvo_time_001.dat".to_owned()));
         assert_blocks_match_c(&out.join("zvo_varbin_001.dat"), c_name, n_para);
@@ -342,7 +392,7 @@ fn binary_mode_blocks_contain_every_text_parameter() {
     assert!(text.status.success() && bin.status.success());
     assert!(!entries(&text_out).iter().any(|n| n.contains("varbin")));
     let (n_para, _, blocks) = read_varbin(&bin_out.join("zvo_varbin_001.dat"), true);
-    let var = fs::read_to_string(text_out.join("zvo_var.dat")).unwrap();
+    let var = fs::read_to_string(text_out.join("zvo_var_001.dat")).unwrap();
     for (step, line) in var.lines().enumerate() {
         // Six energy diagnostics, then (re, im, 0.0) per parameter.
         let values: Vec<f64> = line

@@ -138,7 +138,7 @@ fn projected_two_step_sr_matches_native_parameters() {
             String::from_utf8_lossy(&run.stderr)
         );
         for (actual, reference, bound) in [
-            ("zvo_out.dat", "zvo_out_001.dat", 2e-13),
+            ("zvo_out_001.dat", "zvo_out_001.dat", 2e-13),
             // The small diagonal shift amplifies rounding in the 16-variable pair solve.
             ("zqp_opt.dat", "zqp_opt.dat", 2e-12),
         ] {

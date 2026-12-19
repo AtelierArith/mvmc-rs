@@ -15,11 +15,11 @@ Summary of what is written ("opt" = parameter optimization, "phys" = PhysCal):
 
 | File | opt | phys | Condition |
 |------|-----|------|-----------|
-| `zvo_out.dat` | yes | – | always |
-| `zvo_var.dat` | yes | – | always |
+| `zvo_out_NNN.dat` | yes | – | always |
+| `zvo_var_NNN.dat` | yes | – | text mode (-b selects varbin) |
 | `zqp_opt.dat` | yes | – | always (at the end) |
 | `zqp_<block>_opt.dat` | yes | – | `NSROptItrSmp > 1` and the block is not empty |
-| `zvo_SRinfo.dat` | CG only | – | `NSRCG != 0` |
+| `zvo_SRinfo.dat` | yes | – | direct and CG |
 | `zvo_out_NNN.dat`, `zvo_var_NNN.dat` | – | yes | `NLanczosMode=0` or `NLanczosEstimatorMode=0` |
 | `zvo_pl_out_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1` |
 | `zvo_gc_pl_number_NNN.dat` | – | yes | `NLanczosMode=1, NLanczosEstimatorMode=1, NGrandCanonical=1` |
@@ -31,7 +31,7 @@ Summary of what is written ("opt" = parameter optimization, "phys" = PhysCal):
 | `zvo_ls_cisajs_NNN.dat`, `zvo_ls_cisajscktalt_NNN.dat`, `zvo_ls_cisajscktaltex_NNN.dat` | – | yes | `NLanczosMode = 2` |
 | `zvo_CalcTimer.dat`, `zvo_CalcTimerDiag.dat` | yes | yes | timer environment variables ([8.5](08-running.md#85-environment-variables)) |
 
-## 9.1 Energy per step: `zvo_out.dat` (opt) and `zvo_out_NNN.dat` (phys)
+## 9.1 Energy per step `zvo_out_NNN.dat`
 
 One row per SR step (opt; the file is truncated at step 0 and appended afterwards) or a single row (phys). Six columns:
 
@@ -56,9 +56,10 @@ columns 5 and 6 (`vmcmain.c:642`); Rust reproduces it byte for byte. Example (fi
 > - C: `InitFile` — `extern/mVMC-1.4.0/src/mVMC/initfile.c:33`
 > - Rust: `output_data` — `crates/mvmc-core/src/io.rs:142`
 > - Rust: `output_phys_data` — `crates/mvmc-core/src/io.rs:259`
-> - Parity (**naming difference**): for optimization C writes the files with the data index, `zvo_out_001.dat` and `zvo_var_001.dat` (`initfile.c:60,64`, `NDataIdxStart`); Rust writes **`zvo_out.dat` and `zvo_var.dat` without the index** (Julia convention, `io.rs:113,128`). PhysCal files carry the index in both. The variance column is `0.0` in the optimization output when $\lvert\langle H\rangle\rvert\le10^{-14}$ (`io.rs:103`).
 
-## 9.2 Parameters per step: `zvo_var.dat` and `zvo_var_NNN.dat`
+Opt keeps every step in the file at NDataIdxStart. PhysCal increments the index for each bin. When the magnitude of the mean energy is at most 1e-14, the optimization variance column is 0.0.
+
+## 9.2 Parameters per step `zvo_var_NNN.dat`
 
 One line per step. It starts with $\operatorname{Re}\langle H\rangle,\ \operatorname{Im}\langle H\rangle,\ 0.0,\ \operatorname{Re}\langle H^2\rangle,\ \operatorname{Im}\langle H^2\rangle,\ 0.0$ followed by one triple
 `Re Im 0.0` for **every** entry of the parameter vector in the layout of
@@ -101,7 +102,7 @@ of the DH blocks is the number of patterns, while the row count is $6\times$ (DH
 
 ## 9.4 Solver information: `zvo_SRinfo.dat`
 
-Written by the **CG** solver only (`NSRCG != 0`), one row per SR step after a one-line header:
+Direct SR writes eight columns. CG appends the info column shown below.
 
 ```text
 #Npara Msize optCut diagCut sDiagMax  sDiagMin    absRmax       imax info
@@ -118,7 +119,7 @@ The C manual notes that imaginary components of real-mode parameters are counted
 > - C: `StochasticOpt` (writes the direct-solver row) — `extern/mVMC-1.4.0/src/mVMC/stcopt.c:33`
 > - C: `InitFile` (header, opened for every optimization) — `extern/mVMC-1.4.0/src/mVMC/initfile.c:33`
 > - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:101`
-> - Parity (**difference**): C also writes `zvo_SRinfo.dat` for the *direct* solver (`stcopt.c:157`, columns without the iteration count); Rust writes it only in the CG path (`crates/mvmc-core/src/sr/cg.rs:208-241`, prefix from `CDataFileHead`). A direct-solver run produces no `zvo_SRinfo.dat` **(observed)**. In Rust the header line is written only if the file is new or empty.
+
 
 ## 9.5 Timers
 
@@ -199,9 +200,7 @@ For `NLanczosMode > 0, NLanczosStep=1, NLanczosEstimatorMode=0` ([6.2](06-theory
 |--------|---------|------|
 | `zvo_time_NNN.dat` | per-step sampling progress, acceptance ratios and time stamps (`OutputTime`) | written |
 | `zvo_varbin_NNN.dat` | binary variant of `zvo_var` (`-b`) | written with `-b` ([8.1](08-running.md#binary-output--b)) |
-| `zvo_SRinfo.dat` for the direct solver | see [9.4](#94-solver-information-zvo_srinfodat) | not written |
 | `zvo_ls_qcisajsq_*`, `zvo_ls_qcisajscktaltq_*` | `_DEBUG` builds only | not written |
-| `zvo_out_NNN.dat`/`zvo_var_NNN.dat` during optimization | index suffix | written as `zvo_out.dat`/`zvo_var.dat` |
 
 ## 9.9 Post-processing: `greenr2k` (Fourier transform of the Green functions)
 
