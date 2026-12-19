@@ -74,7 +74,7 @@ fn ladder_body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<
 
     if s.model == "spin" {
         mu::print_val_i(o, "2S", &mut s.S2, 1);
-        mu::print_val_d(o, "D", &mut s.D[2][2], 0.0);
+        mu::print_val_d(o, "D", &mut s.D[(2, 2)], 0.0);
         mu::input_spin(o, &mut s.J0, s.J0All, "J0")?;
         mu::input_spin(o, &mut s.J1, s.J1All, "J1")?;
         mu::input_spin(o, &mut s.J2, s.J2All, "J2")?;
@@ -116,7 +116,7 @@ fn ladder_body(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>) -> Res<
         // C spells these "J1p"/"J2p"; corrected to match the spin branch (#404).
         mu::not_used_j(o, "J1'", s.J1pAll, &s.J1p)?;
         mu::not_used_j(o, "J2'", s.J2pAll, &s.J2p)?;
-        mu::not_used_d(o, "D", s.D[2][2])?;
+        mu::not_used_d(o, "D", s.D[(2, 2)])?;
 
         if s.model == "hubbard" {
             mu::not_used_i(o, "2S", s.S2)?;

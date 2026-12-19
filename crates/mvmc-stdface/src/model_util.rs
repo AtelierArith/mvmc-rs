@@ -99,30 +99,23 @@ pub fn intr(
 }
 
 /// `StdFace_GeneralJ`: a 3x3 spin coupling between spins `Si2/2` and `Sj2/2`.
-pub fn general_j(
-    s: &mut StdIntList,
-    j: &[[f64; 3]; 3],
-    si2: i32,
-    sj2: i32,
-    isite: i32,
-    jsite: i32,
-) {
+pub fn general_j(s: &mut StdIntList, j: &Mat3<f64>, si2: i32, sj2: i32, isite: i32, jsite: i32) {
     let mut z_general = true;
     let mut ex_general = true;
     if si2 == 1 || sj2 == 1 {
         z_general = false;
-        s.Hund.push(-0.5 * j[2][2]);
+        s.Hund.push(-0.5 * j[(2, 2)]);
         s.HundIndx.push([isite, jsite]);
-        s.Cinter.push(-0.25 * j[2][2]);
+        s.Cinter.push(-0.25 * j[(2, 2)]);
         s.CinterIndx.push([isite, jsite]);
-        if j[0][1].abs() < 0.000001
-            && j[1][0].abs() < 0.000001
-            && (j[0][0] - j[1][1]).abs() < 0.000001
+        if j[(0, 1)].abs() < 0.000001
+            && j[(1, 0)].abs() < 0.000001
+            && (j[(0, 0)] - j[(1, 1)]).abs() < 0.000001
         {
             ex_general = false;
-            s.Ex.push(-0.25 * (j[0][0] + j[1][1]));
+            s.Ex.push(-0.25 * (j[(0, 0)] + j[(1, 1)]));
             s.ExIndx.push([isite, jsite]);
-            s.PairLift.push(0.25 * (j[0][0] - j[1][1]));
+            s.PairLift.push(0.25 * (j[(0, 0)] - j[(1, 1)]));
             s.PLIndx.push([isite, jsite]);
         }
     }
@@ -133,7 +126,7 @@ pub fn general_j(
         for jspin in 0..=sj2 {
             let sjz = sj - jspin as f64;
             if z_general {
-                let intr0 = cexpr::general_j_zz(j[2][2], siz, sjz);
+                let intr0 = cexpr::general_j_zz(j[(2, 2)], siz, sjz);
                 intr(
                     s, intr0, isite, ispin, isite, ispin, jsite, jspin, jsite, jspin,
                 );
@@ -346,12 +339,12 @@ pub fn not_used_c(o: &mut Out, valname: &str, val: C64) -> Res<()> {
 }
 
 /// `StdFace_NotUsed_J`.
-pub fn not_used_j(o: &mut Out, valname: &str, j_all: f64, j: &[[f64; 3]; 3]) -> Res<()> {
+pub fn not_used_j(o: &mut Out, valname: &str, j_all: f64, j: &Mat3<f64>) -> Res<()> {
     let suffix = [["x", "xy", "xz"], ["yx", "y", "yz"], ["zx", "zy", "z"]];
     not_used_d(o, valname, j_all)?;
     for i1 in 0..3 {
         for i2 in 0..3 {
-            not_used_d(o, &format!("{valname}{}", suffix[i1][i2]), j[i1][i2])?;
+            not_used_d(o, &format!("{valname}{}", suffix[i1][i2]), j[(i1, i2)])?;
         }
     }
     Ok(())
@@ -756,9 +749,9 @@ const J_SUFFIX: [[&str; 3]; 3] = [["x", "xy", "xz"], ["yx", "y", "yz"], ["zx", "
 /// `StdFace_InputSpinNN`: nearest-neighbour spin coupling input and defaults.
 pub fn input_spin_nn(
     o: &mut Out,
-    j: &[[f64; 3]; 3],
+    j: &Mat3<f64>,
     j_all: f64,
-    j0: &mut [[f64; 3]; 3],
+    j0: &mut Mat3<f64>,
     j0_all: f64,
     j0name: &str,
 ) -> Res<()> {
@@ -769,16 +762,16 @@ pub fn input_spin_nn(
     for i1 in 0..3 {
         for i2 in 0..3 {
             let jn = J_SUFFIX[i1][i2];
-            if !j_all.is_nan() && !j[i1][i2].is_nan() {
+            if !j_all.is_nan() && !j[(i1, i2)].is_nan() {
                 outf!(o, "\n ERROR! J{jn} conflict !\n\n");
                 return exit(-1);
-            } else if !j0_all.is_nan() && !j[i1][i2].is_nan() {
+            } else if !j0_all.is_nan() && !j[(i1, i2)].is_nan() {
                 outf!(o, "\n ERROR! {j0name} and J{jn} conflict !\n\n");
                 return exit(-1);
-            } else if !j0_all.is_nan() && !j0[i1][i2].is_nan() {
+            } else if !j0_all.is_nan() && !j0[(i1, i2)].is_nan() {
                 outf!(o, "\n ERROR! {j0name} and {j0name}{jn} conflict !\n\n");
                 return exit(-1);
-            } else if !j0[i1][i2].is_nan() && !j_all.is_nan() {
+            } else if !j0[(i1, i2)].is_nan() && !j_all.is_nan() {
                 outf!(o, "\n ERROR! {j0name}{jn} conflict !\n\n");
                 return exit(-1);
             }
@@ -788,7 +781,7 @@ pub fn input_spin_nn(
         for i2 in 0..3 {
             for i3 in 0..3 {
                 for i4 in 0..3 {
-                    if !j0[i1][i2].is_nan() && !j[i3][i4].is_nan() {
+                    if !j0[(i1, i2)].is_nan() && !j[(i3, i4)].is_nan() {
                         outf!(
                             o,
                             "\n ERROR! {j0name}{} and J{} conflict !\n\n",
@@ -804,39 +797,39 @@ pub fn input_spin_nn(
     for i1 in 0..3 {
         for i2 in 0..3 {
             let jn = J_SUFFIX[i1][i2];
-            if !j0[i1][i2].is_nan() {
+            if !j0[(i1, i2)].is_nan() {
                 outf!(
                     o,
                     "  {}{jn} = {}\n",
                     cfmt::s(j0name, 14),
-                    cfmt::f_left(j0[i1][i2], 10, 5)
+                    cfmt::f_left(j0[(i1, i2)], 10, 5)
                 );
-            } else if !j[i1][i2].is_nan() {
-                j0[i1][i2] = j[i1][i2];
+            } else if !j[(i1, i2)].is_nan() {
+                j0[(i1, i2)] = j[(i1, i2)];
                 outf!(
                     o,
                     "  {}{jn} = {}\n",
                     cfmt::s(j0name, 14),
-                    cfmt::f_left(j0[i1][i2], 10, 5)
+                    cfmt::f_left(j0[(i1, i2)], 10, 5)
                 );
             } else if i1 == i2 && !j0_all.is_nan() {
-                j0[i1][i2] = j0_all;
+                j0[(i1, i2)] = j0_all;
                 outf!(
                     o,
                     "  {}{jn} = {}\n",
                     cfmt::s(j0name, 14),
-                    cfmt::f_left(j0[i1][i2], 10, 5)
+                    cfmt::f_left(j0[(i1, i2)], 10, 5)
                 );
             } else if i1 == i2 && !j_all.is_nan() {
-                j0[i1][i2] = j_all;
+                j0[(i1, i2)] = j_all;
                 outf!(
                     o,
                     "  {}{jn} = {}\n",
                     cfmt::s(j0name, 14),
-                    cfmt::f_left(j0[i1][i2], 10, 5)
+                    cfmt::f_left(j0[(i1, i2)], 10, 5)
                 );
             } else {
-                j0[i1][i2] = 0.0;
+                j0[(i1, i2)] = 0.0;
             }
         }
     }
@@ -844,10 +837,10 @@ pub fn input_spin_nn(
 }
 
 /// `StdFace_InputSpin`: spin coupling beyond nearest neighbour.
-pub fn input_spin(o: &mut Out, jp: &mut [[f64; 3]; 3], jp_all: f64, jpname: &str) -> Res<()> {
+pub fn input_spin(o: &mut Out, jp: &mut Mat3<f64>, jp_all: f64, jpname: &str) -> Res<()> {
     for i1 in 0..3 {
         for i2 in 0..3 {
-            if !jp_all.is_nan() && !jp[i1][i2].is_nan() {
+            if !jp_all.is_nan() && !jp[(i1, i2)].is_nan() {
                 outf!(
                     o,
                     "\n ERROR! {jpname} and {jpname}{} conflict !\n\n",
@@ -860,23 +853,23 @@ pub fn input_spin(o: &mut Out, jp: &mut [[f64; 3]; 3], jp_all: f64, jpname: &str
     for i1 in 0..3 {
         for i2 in 0..3 {
             let jn = J_SUFFIX[i1][i2];
-            if !jp[i1][i2].is_nan() {
+            if !jp[(i1, i2)].is_nan() {
                 outf!(
                     o,
                     "  {}{jn} = {}\n",
                     cfmt::s(jpname, 14),
-                    cfmt::f_left(jp[i1][i2], 10, 5)
+                    cfmt::f_left(jp[(i1, i2)], 10, 5)
                 );
             } else if i1 == i2 && !jp_all.is_nan() {
-                jp[i1][i2] = jp_all;
+                jp[(i1, i2)] = jp_all;
                 outf!(
                     o,
                     "  {}{jn} = {}\n",
                     cfmt::s(jpname, 14),
-                    cfmt::f_left(jp[i1][i2], 10, 5)
+                    cfmt::f_left(jp[(i1, i2)], 10, 5)
                 );
             } else {
-                jp[i1][i2] = 0.0;
+                jp[(i1, i2)] = 0.0;
             }
         }
     }

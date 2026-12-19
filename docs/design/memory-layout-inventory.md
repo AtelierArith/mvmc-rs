@@ -83,7 +83,7 @@ keeps the C order when selecting representative pairs and checking file records.
 |---|---|---|
 | `gpu/mvmc-gpu-cuda/src/pfaffian_panel.cuh` | `B = L^-1` scratch reusing `A` | row-major inside one kernel for coalesced accesses; not a stored layout |
 | `crates/mvmc-stdface/src` (#1326) | Wannier90 records and generated Expert text | Read printed orbital pairs in any order. Emit records in C order, including directed pairs and conjugates. Coordinate triples and variable lists of fixed-arity interaction records keep their field order. |
-| `crates/mvmc-stdface/src/vals.rs` (#1326) | Fixed 3×3 geometry, cutoff and spin-coupling arrays | Small fixed-size helpers keep C axis indexing for named parameters and lattice formulas. |
+| `crates/mvmc-stdface/src/vals.rs` (#1340, #1341) | Fixed 3×3 geometry, supercell, spin coupling and Wannier cutoff matrices | `Mat3<T>` stores `row + 3 * column`. Input keywords and output formulas retain logical indices. The Wannier inverse keeps the C cofactor and summation order. |
 | `crates/mvmc-expert-parsers/src/parsers/doublon_holon.rs` | `(definition, site)` seen matrix | already column-major, mirrors Julia's `findfirst` order |
 | `crates/mvmc-greenr2k/src/lib.rs` (#1339) | Direct, reciprocal and supercell matrices | Column-major `[vector][component]` with each vector contiguous. The reciprocal basis uses tenferro `transpose_view([1, 0])` followed by `inv`. Nearest images and Fourier paths read components in the original summation order. |
 | `crates/sfmt19937`, `threading.rs` (`GAP_COUNTS`), parser `qptrans.rs`, `opt_flag.rs`, `rbm.rs` (`2 * index + 1`) | interleaved real/imag pairs, RNG blocks, counters | not matrices |

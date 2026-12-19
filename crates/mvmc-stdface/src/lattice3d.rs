@@ -8,7 +8,7 @@
 use crate::ccomplex::C64;
 use crate::model_util as mu;
 use crate::out::{Out, Res};
-use crate::vals::StdIntList;
+use crate::vals::{Mat3, StdIntList};
 
 /// One bond: `StdFace_FindSite(.., iW, iL, iH, dW, dL, dH, isiteUC, jsiteUC, ..)` followed by
 /// `GeneralJ(J, S2, S2)` for the spin model or `Hopping(Cphase * t)` and `Coulomb(V)` otherwise.
@@ -18,7 +18,7 @@ pub(crate) fn bond(
     cell: [i32; 3],
     d: [i32; 3],
     uc: [i32; 2],
-    j: [[f64; 3]; 3],
+    j: Mat3<f64>,
     t: C64,
     v: f64,
 ) {

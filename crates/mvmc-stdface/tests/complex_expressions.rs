@@ -12,6 +12,7 @@ use std::path::Path;
 
 use mvmc_stdface::ccomplex::C64;
 use mvmc_stdface::cexpr;
+use mvmc_stdface::vals::Mat3;
 
 #[derive(Default)]
 struct Digests {
@@ -80,11 +81,11 @@ fn run_grid(d: &mut Digests) {
         for &b in &g {
             for &c in &g {
                 for &e in &g {
-                    let mut j = [[0.0; 3]; 3];
-                    j[0][0] = a;
-                    j[1][1] = b;
-                    j[0][1] = c;
-                    j[1][0] = e;
+                    let mut j = Mat3::filled(0.0);
+                    j[(0, 0)] = a;
+                    j[(1, 1)] = b;
+                    j[(0, 1)] = c;
+                    j[(1, 0)] = e;
                     for &(si, siz) in &spins {
                         for &(sj, sjz) in &spins {
                             let inp = [a, b, c, e, si, siz, sj, sjz];
@@ -104,11 +105,11 @@ fn run_grid(d: &mut Digests) {
         for &b in &g {
             for &(si, siz) in &spins {
                 for &(sj, sjz) in &spins {
-                    let mut j = [[0.0; 3]; 3];
-                    j[0][2] = a;
-                    j[1][2] = b;
-                    j[2][0] = a;
-                    j[2][1] = b;
+                    let mut j = Mat3::filled(0.0);
+                    j[(0, 2)] = a;
+                    j[(1, 2)] = b;
+                    j[(2, 0)] = a;
+                    j[(2, 1)] = b;
                     let inp = [a, b, si, siz, sj, sjz];
                     let pz = cexpr::general_j_pz(&j, si, siz, sjz);
                     d.emit("gj_pz", &inp, pz);
