@@ -13,6 +13,84 @@ use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 pub(crate) use wide::cyclic_input;
 
+#[test]
+#[ignore = "requires CUDA"]
+fn stabilized_canonical_scaled_phase() {
+    // Canonical restart synchronization rescales the Slater parameters.
+    // Supply a packed plane to test the same scaled primitive as GC, with
+    // a zero, a nonfinite pivot, and an ordinary pivot as controls.
+    let big = 1.5 * (2. / f64::MIN_POSITIVE);
+    let mut model = vec![0.; 4];
+    crate::stabilized::pack_planes(&mut model, 4, &[C::ONE], |_, row, col| {
+        let z = match (row.min(col), row.max(col)) {
+            (0, 2) => C::new(big, -big),
+            (0, 3) => C::new(f64::INFINITY, 1.),
+            (1, 3) => C::new(3., 4.),
+            _ => C::ZERO,
+        };
+        if row > col {
+            -z
+        } else {
+            z
+        }
+    });
+    let source = crate::stabilized::canonical_kernel(2).0;
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut values = [0f64; 4 * 4 * 4];
+    with_raw_exec(&mut engine, "stabilized.scaled_phase", |exec| {
+        let module = crate::load_module(exec, &source, &["stabilized_base"])?;
+        let table = exec.alloc_f64(values.len())?;
+        // SAFETY: two masks per spin on two sites give four keys. Every key
+        // initializes four powers, each containing phase, log and log error.
+        unsafe {
+            let packed = exec.upload_f64(&model)?;
+            let masks = exec.upload_f64(&[1., 2.])?;
+            let before = raw_exec_counters();
+            exec.launch(
+                module.function("stabilized_base")?,
+                (4, 1, 1),
+                32,
+                0,
+                &[
+                    Arg::P(exec.ptr(&packed)?),
+                    Arg::I(1),
+                    Arg::I(2),
+                    Arg::I(2),
+                    Arg::I(0),
+                    Arg::P(exec.ptr(&masks)?),
+                    Arg::P(exec.ptr(&table)?),
+                    Arg::I(0),
+                ],
+            )?;
+            assert_eq!(raw_exec_counters() - before, Default::default());
+            exec.download(&mut values, exec.ptr(&table)?)
+        }
+    })
+    .unwrap();
+    let [large, node, invalid, ordinary] = values.as_chunks::<16>().0 else {
+        unreachable!()
+    };
+    assert!(node[0].abs() + node[1].abs() <= f64::EPSILON && node[2] == f64::NEG_INFINITY);
+    assert!(invalid[..3].iter().all(|v| !v.is_finite()), "{invalid:?}");
+    let unit = std::f64::consts::FRAC_1_SQRT_2;
+    for (actual, phase, log) in [
+        (ordinary, C::new(0.6, 0.8), 5f64.ln()),
+        (
+            large,
+            C::new(unit, -unit),
+            1023.5 * std::f64::consts::LN_2 + 1.5f64.ln(),
+        ),
+    ] {
+        // Pivot and one-term sum normalization plus the two log additions.
+        assert!(
+            (C::new(actual[0], actual[1]) - phase).norm() <= 8. * f64::EPSILON,
+            "got {:?}, expected {phase} log {log}",
+            &actual[..3]
+        );
+        assert!((actual[2] - log).abs() <= 8. * f64::EPSILON * log.abs());
+    }
+}
+
 const SOURCE: &str = concat!(
     include_str!("stabilized_chain.cuh"),
     "\n",
