@@ -271,6 +271,7 @@ Recorded instances:
 | `GetInfoOptTrans` writes `OptFlag[NProj + NOrbitalIdx + i]`: undoubled index, no RBM offset (`readdef.c:1327-1328, 2814`), so OptTrans weights are never optimized | #676 (replaces the #100 emulation) | Julia-mVMC#94 | OptTrans real components optimized; no stray flags |
 | ComplexUHF 1.3.0 ignores `ReadDefFileError` on short definition files (fixed upstream in 1.4.0 #81, which Rust follows; no longer a deviation under 1.4.0) | #680 | — | error before running |
 | `getUpdateType` returns `NONE` for `NExUpdatePath` outside the defined paths, so the sampler never moves (C 1.5.0 `vmcmake.c:908–944`) | #681 | [Julia-mVMC#133](https://github.com/tmisawa/Julia-mVMC/issues/133) | values other than 0-6 rejected before any output. CPU paths 4-6 use C 1.5.0 sector projection for ordinary and first-step Lanczos measurements (#809) |
+| C 1.5.0 `SyncModifiedParameter` loses finite Slater or OptTrans amplitudes when the magnitude or normalization factor overflows (`parameter.c:223–246`) | #1392 | [Julia-mVMC#146](https://github.com/tmisawa/Julia-mVMC/issues/146) | Rescale the affected finite block before normalization. Keep the grand-canonical Slater bypass and normalize OptTrans independently. |
 
 Other C defects reported upstream are Julia-mVMC#56 (NSRCG≥2 with NStore=0
 undefined behaviour), #57 (Ne=0 admitted), and #58–#63.

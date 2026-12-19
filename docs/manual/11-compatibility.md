@@ -76,6 +76,7 @@ Differences that a user can observe:
 | 26 | `reweight 1` | C 1.5.0 uses the ratio of recomputed to sampled probabilities | CPU and CUDA support ordinary Opt and PhysCal. See [input restrictions](07-input-files.md) for Lanczos and BackFlow. |
 | 27 | Jastrow reader | 1.4.0 requires every directed pair once and the same class for $(i,j)$ and $(j,i)$, then symmetrises | same checks; the stored table is symmetric |
 | 28 | `zvo_CalcTimer.dat` (PhysCal) | 1.4.0 adds `addPhysTwist [54]` | same line (always 0; twist operators are not ported) |
+| 29 | Finite restart amplitudes (#1392) | 1.5.0 can erase Slater coefficients or produce NaN OptTrans weights when the magnitude or multiplier overflows ([reproducer](https://github.com/tmisawa/Julia-mVMC/issues/146)) | CPU and CUDA rescale the affected block before normalization. Grand-canonical Slater coefficients are left unchanged. |
 
 ## 11.4 Numerical comparison policy
 
