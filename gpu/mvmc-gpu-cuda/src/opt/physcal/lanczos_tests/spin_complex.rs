@@ -101,7 +101,11 @@ fn lanczos_second_spin_complex_replays_exchange_packets_and_endpoint_powers() {
                 );
             }
         }
-        assert!(powers.chunks_exact(3).any(|h| h[2].im.abs() > 1e-5));
+        assert!(powers
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|h| h[2].im.abs() > 1e-5));
         Ok(())
     })
     .unwrap();

@@ -358,7 +358,7 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             .map_err(|e| e.to_string())?;
             if interaction == PairOnly {
                 // Require a nontrivial H² measurement with no Transfer terms.
-                assert!(powers.chunks_exact(2).any(|h| h[1].abs() > 1e-12));
+                assert!(powers.as_chunks::<2>().0.iter().any(|h| h[1].abs() > 1e-12));
             }
             check_endpoint_powers(
                 &cpu,

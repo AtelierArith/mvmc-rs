@@ -137,7 +137,9 @@ fn check_h2_without_hops(
             download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 2 * 256)
         })
         .unwrap()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|h| h[1])
         .collect::<Vec<_>>()
     };
