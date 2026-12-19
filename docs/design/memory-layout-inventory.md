@@ -117,7 +117,7 @@ keeps the C order when selecting representative pairs and checking file records.
 
 ## Rank-one sampler timing (#1316)
 
-The synthetic eight-plane real update includes resetting the inverse for
+The synthetic eight-plane real update resets the inverse before timing
 each call. The benchmark initializes the same logical entries on both
 revisions. On witch (Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1), the
 medians of nine runs per revision were as follows. These measurements
@@ -139,5 +139,62 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MVMC_RS_INNER_THREADS=1
 cargo build --locked --profile test-fast -p mvmc-core --example rank_one_update_benchmark
 for n in 16 32 64 128 256; do
     taskset -c 11 target/test-fast/examples/rank_one_update_benchmark "$n" "$((15000000/n/n+300))"
+done
+```
+
+## Real sampler move timings (#1342)
+
+The [sampler_moves example](../../crates/mvmc-core/examples/sampler_moves.rs)
+times single-hop proposals, fused single-hop overlap, exchange proposals
+and both accepted updates independently. It uses eight QP planes and
+half-filled configurations. The occupied up/down block is identity plus
+a constant matrix on each plane. Moving the up electron scales its row
+by 5/4. An exchange also scales the down column by 3/4. This allows
+checking the Pfaffians, weighted overlap and all updated inverse entries
+analytically, without invoking the different rebuild implementations.
+Each update resets the inverse and Pfaffians outside the timed region.
+
+Each cell gives the median nanoseconds per call before / after conversion
+(`2ab8dbfa` / `c5ba38c5`), rounded to the nearest ns. On witch, Linux
+x86_64, Xeon E5-2699 v3, rustc 1.99.1, each process warmed each operation
+100 times, then reported its mean time. Nine processes ran per revision
+and size on the same logical CPU, alternating ABBA four times then AB.
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 277 / 311 | 201 / 264 | 4541 / 4588 | 5554 / 4770 | 22286 / 23059 |
+| 32 | 350 / 513 | 290 / 491 | 10419 / 10195 | 17841 / 14421 | 80631 / 81589 |
+| 64 | 573 / 1576 | 507 / 1549 | 28009 / 31466 | 70154 / 55595 | 313798 / 317211 |
+| 128 | 906 / 2950 | 866 / 2956 | 84062 / 92018 | 281175 / 228348 | 1254923 / 1270372 |
+| 256 | 1897 / 19623 | 1863 / 19661 | 305027 / 376611 | 1217243 / 1007349 | 5062913 / 5693569 |
+
+The accepted hop got faster at every size. Both single-hop proposal
+paths regressed in all nine paired runs at each size from 64 to 256.
+At 256 the proposal and fused overlap each took over ten times as long.
+In `sampling/updates.rs`, `slater_row_offsets` now gathers a fixed row
+at a stride of `2*n` doubles between consecutive sites (4096 bytes at
+256). At 256 the offsets also exceed the 128-slot stack buffer, but
+the slowdown is already visible at 64 and 128. Exchange proposals and
+updates both gather two such rows in `fill_vecs_normal_real` and also
+perform quadratic work. The host was shared, so small differences are
+inconclusive. This isolated real benchmark leaves the sampler performance
+criterion of #754 open. It does not measure FSZ, complex inputs or whole
+Monte Carlo trajectories.
+
+To reproduce, set A and B to separate checkouts of the two revisions
+and run from a checkout containing the example.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MVMC_RS_INNER_THREADS=1
+src=crates/mvmc-core/examples/sampler_moves.rs
+for dir in "$A" "$B"; do
+    cp "$src" "$dir/$src"
+    (cd "$dir" && cargo build --locked --profile test-fast -p mvmc-core --example sampler_moves)
+done
+for n in 16 32 64 128 256; do
+    for dir in "$A" "$B" "$B" "$A" "$A" "$B" "$B" "$A" "$A" "$B" "$B" "$A" "$A" "$B" "$B" "$A" "$A" "$B"; do
+        echo "$dir"
+        taskset -c 11 "$dir/target/test-fast/examples/sampler_moves" "$n" "$((15000000/n/n+300))"
+    done
 done
 ```
