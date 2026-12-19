@@ -134,6 +134,8 @@ fn contract_into(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
 /// One inverse and Slater gather panel plus their accumulated products.
 #[derive(Default)]
 struct TransferScratch {
+    /// Inverse and Slater offsets for one electron, column-major [2, term].
+    offsets: Vec<[usize; 2]>,
     inverse: Vec<f64>,
     slater: Vec<f64>,
     ratio: Vec<f64>,
@@ -156,6 +158,8 @@ impl TransferScratch {
         let single = count == 1;
         let tile = [if single { n_size } else { 1 }, terms, n_qp];
         let len = tile[0] * count;
+        self.offsets
+            .resize(if n_qp > 1 { terms } else { 0 }, [0; 2]);
         self.inverse.resize(len, 0.);
         self.slater.resize(len, 0.);
         self.ratio.resize(count, 0.);
@@ -192,14 +196,33 @@ impl TransferScratch {
             for msj in 0..n_size {
                 let spin_offset = if msj < ctx.n_elec { 0 } else { ctx.n_site };
                 let occupied = input.ele_idx[msj] as usize;
+                // Every QP uses the same moved-site substitution and the same
+                // local indices. Only cache the pair when another plane reuses it.
+                let pair = |act: &ActiveTerm| {
+                    let site = if msj == act.msa { act.ri } else { occupied };
+                    [
+                        msj + n_size * act.msa,
+                        act.rsa + n_site2 * (site + spin_offset),
+                    ]
+                };
+                for (offset, act) in self.offsets.iter_mut().zip(&ctx.active) {
+                    *offset = pair(act);
+                }
                 for (qp, (inv_plane, slater_plane)) in planes.clone().enumerate() {
                     let start = if single { msj } else { terms * qp };
                     let a = &mut self.inverse[start..start + terms];
                     let b = &mut self.slater[start..start + terms];
-                    for ((a_t, b_t), act) in a.iter_mut().zip(b).zip(&ctx.active) {
-                        let site = if msj == act.msa { act.ri } else { occupied };
-                        *a_t = inv_plane[msj + n_size * act.msa];
-                        *b_t = slater_plane[act.rsa + n_site2 * (site + spin_offset)];
+                    if n_qp == 1 {
+                        for (t, act) in ctx.active.iter().enumerate() {
+                            let [i, j] = pair(act);
+                            a[t] = inv_plane[i];
+                            b[t] = slater_plane[j];
+                        }
+                    } else {
+                        for (t, &[i, j]) in self.offsets.iter().enumerate() {
+                            a[t] = inv_plane[i];
+                            b[t] = slater_plane[j];
+                        }
                     }
                 }
                 if !single || msj + 1 == n_size {
@@ -814,6 +837,7 @@ mod layout_tests {
             };
             scratch.ratios(&mut engine, &input, &ctx).unwrap();
             let count = terms * n_qp;
+            assert_eq!(scratch.offsets.len(), if n_qp == 1 { 0 } else { terms });
             assert_eq!(scratch.inverse.len(), if count == 1 { 32 } else { count });
             assert_eq!(scratch.slater.len(), scratch.inverse.len());
             assert_eq!(scratch.ratio.len(), count);
