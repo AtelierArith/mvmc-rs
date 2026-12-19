@@ -225,3 +225,26 @@ Warmup excludes the initial check, which costs O(NQP × sites²) in
 the skew case. The results cover repeated calls between table changes.
 Exchange and accepted updates improved at every size. Single-electron
 proposals and fused overlap still took longer at 16 and 32.
+
+### Smaller offset buffers
+
+At `7d6801f3` the proposal setup initializes 32 offsets for up to 32
+electrons and prepares occupied labels in one pass. With the same
+baseline, machine, repetitions and alternating order as above, the
+median ns/call were as follows.
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 275 / 268 | 203 / 201 | 4509 / 2431 | 5504 / 4625 | 21942 / 10449 |
+| 32 | 351 / 341 | 283 / 282 | 10065 / 6106 | 17637 / 14249 | 80003 / 35945 |
+| 64 | 573 / 591 | 506 / 526 | 27552 / 19910 | 68624 / 55410 | 313282 / 137531 |
+| 128 | 950 / 937 | 896 / 890 | 79698 / 64018 | 284246 / 228127 | 1221592 / 541171 |
+| 256 | 1780 / 1757 | 1828 / 1732 | 270565 / 233584 | 1152144 / 968973 | 4913491 / 2176772 |
+
+The large regression from strided reads is gone. At 64 electrons the
+hop and fused medians were still 3–4% higher. A follow-up using only
+`hop` and `fused` in the example loop and `15000000/n` repetitions
+also measured a gap there (629 / 646 and 548 / 570 ns), and at 32
+for fused overlap (300 / 313 ns). The shared host and different
+repetition counts limit precision. These measurements do not establish
+a speedup for every sampler loop in #754.
