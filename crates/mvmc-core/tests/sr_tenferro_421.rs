@@ -149,6 +149,28 @@ fn cholesky_solve_matches_c_order_and_has_small_residual() {
 }
 
 #[test]
+fn cholesky_nonfinite_result_preserves_rhs_and_subsequent_solves() {
+    let mut sr = tenferro();
+    // A finite, positive pivot can still overflow in the triangular solve.
+    let mut rhs = [f64::MAX, 17.0];
+    assert!(sr.cholesky_solve(&[0.25], &mut rhs, 1).is_err());
+    assert_eq!(rhs, [f64::MAX, 17.0]);
+
+    for n in [1, 8, 2, 8] {
+        let mut s = vec![0.; n * n];
+        for d in s.iter_mut().step_by(n + 1) {
+            *d = 4.;
+        }
+        let mut rhs = vec![3.; n + 1];
+        sr.cholesky_solve(&s, &mut rhs, n).unwrap();
+        for &v in &rhs[..n] {
+            assert!((v - 0.75).abs() <= 2. * EPS);
+        }
+        assert_eq!(rhs[n], 3.);
+    }
+}
+
+#[test]
 fn non_positive_definite_fails_like_c_order() {
     let n = 3;
     let s = vec![1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0]; // eigenvalue -1
