@@ -457,13 +457,10 @@ where
     }
     d.block_count = block_count;
 
-    let zero = Complex64::new(0.0, 0.0);
-    let (mut total_m02, mut total_m11, mut total_m03, mut total_m12) = (zero, zero, zero, zero);
+    let mut totals = [Complex64::ZERO; 4];
     let mut block_weight = [0.0_f64; SUPPORT_MAX_BLOCKS];
-    let mut block_m02 = [zero; SUPPORT_MAX_BLOCKS];
-    let mut block_m11 = [zero; SUPPORT_MAX_BLOCKS];
-    let mut block_m03 = [zero; SUPPORT_MAX_BLOCKS];
-    let mut block_m12 = [zero; SUPPORT_MAX_BLOCKS];
+    // One contiguous column per block, in the same order as the device sums.
+    let mut blocks = [[Complex64::ZERO; 4]; SUPPORT_MAX_BLOCKS];
     let (mut sum_weight, mut sum_weight_squared) = (0.0_f64, 0.0_f64);
     let mut valid_index = 0_usize;
     for sample in samples {
@@ -474,24 +471,23 @@ where
         let block = (valid_index * block_count / valid_count).min(block_count - 1);
         sum_weight += weight;
         sum_weight_squared += weight * weight;
-        total_m02 += sample_value(sample, M02);
-        total_m11 += sample_value(sample, M11);
-        total_m03 += sample_value(sample, M03);
-        total_m12 += sample_value(sample, M12);
+        let moments = [M02, M11, M03, M12].map(|k| sample_value(sample, k));
+        for (total, value) in totals.iter_mut().zip(moments) {
+            *total += value;
+        }
         block_weight[block] += weight;
-        block_m02[block] += sample_value(sample, M02);
-        block_m11[block] += sample_value(sample, M11);
-        block_m03[block] += sample_value(sample, M03);
-        block_m12[block] += sample_value(sample, M12);
+        for (sum, value) in blocks[block].iter_mut().zip(moments) {
+            *sum += value;
+        }
         valid_index += 1;
     }
     finish_support(
         d,
         sum_weight,
         sum_weight_squared,
-        [total_m02, total_m11, total_m03, total_m12],
+        totals,
         &block_weight,
-        [&block_m02, &block_m11, &block_m03, &block_m12],
+        &blocks[..block_count],
     )
 }
 
@@ -517,7 +513,8 @@ pub fn analyze_unit_support_blocks<T: Copy + Into<Complex64>, const N: usize>(
 
 /// Analyze M02, M11 and optional M03, M12 device sums with positive weights.
 /// Exclude zero and skipped rows before partitioning by valid ordinal.
-/// The weight pair contains the sum and the sum of squares.
+/// The weight pair contains the sum and the sum of squares. The device
+/// supplies one column per block in a compact `[N, block_count]` table.
 pub fn analyze_weighted_support_blocks<T: Copy + Into<Complex64>, const N: usize>(
     samples: usize,
     weight_sums: [f64; 2],
@@ -539,32 +536,26 @@ pub fn analyze_weighted_support_blocks<T: Copy + Into<Complex64>, const N: usize
         return d;
     }
     d.block_count = count;
-    let mut sums = [Complex64::ZERO; 4];
-    let mut anchors = [[Complex64::ZERO; SUPPORT_MAX_BLOCKS]; 4];
-    for (j, total) in totals.into_iter().enumerate() {
-        sums[j] = total.into();
-        for (b, block) in blocks.iter().enumerate() {
-            anchors[j][b] = block[j].into();
-        }
-    }
-    finish_support(
-        d,
-        weight_sums[0],
-        weight_sums[1],
-        sums,
-        weights,
-        anchors.each_ref(),
-    )
+    finish_support(d, weight_sums[0], weight_sums[1], totals, weights, blocks)
 }
 
-fn finish_support(
+fn finish_support<T: Copy + Into<Complex64>, const N: usize>(
     mut d: SupportDiagnostic,
     sum_weight: f64,
     sum_weight_squared: f64,
-    [total_m02, total_m11, total_m03, total_m12]: [Complex64; 4],
+    totals: [T; N],
     block_weight: &[f64; SUPPORT_MAX_BLOCKS],
-    [block_m02, block_m11, block_m03, block_m12]: [&[Complex64; SUPPORT_MAX_BLOCKS]; 4],
+    blocks: &[[T; N]],
 ) -> SupportDiagnostic {
+    // The first step omits M03 and M12. Promote just the current column.
+    let moments = |column: [T; N]| {
+        let mut values = [Complex64::ZERO; 4];
+        for (value, sum) in values.iter_mut().zip(column) {
+            *value = sum.into();
+        }
+        values
+    };
+    let [total_m02, total_m11, total_m03, total_m12] = moments(totals);
     let block_count = d.block_count;
     let zero = Complex64::ZERO;
     if !sum_weight.is_finite()
@@ -601,21 +592,14 @@ fn finish_support(
 
     let mut block_delta2 = [zero; SUPPORT_MAX_BLOCKS];
     let mut block_delta3 = [zero; SUPPORT_MAX_BLOCKS];
-    for block in 0..block_count {
-        if not_positive(block_weight[block])
-            || ![
-                block_m02[block],
-                block_m11[block],
-                block_m03[block],
-                block_m12[block],
-            ]
-            .into_iter()
-            .all(finite)
-        {
+    for (block, &column) in blocks.iter().enumerate() {
+        let values = moments(column);
+        if not_positive(block_weight[block]) || !values.into_iter().all(finite) {
             return d;
         }
-        block_delta2[block] = (block_m02[block] - block_m11[block]) / block_weight[block];
-        block_delta3[block] = (block_m03[block] - block_m12[block]) / block_weight[block];
+        let [m02, m11, m03, m12] = values;
+        block_delta2[block] = (m02 - m11) / block_weight[block];
+        block_delta3[block] = (m03 - m12) / block_weight[block];
     }
     d.standard_error2 = complex_block_standard_error(&block_delta2[..block_count]);
     d.standard_error3 = complex_block_standard_error(&block_delta3[..block_count]);
@@ -766,6 +750,44 @@ mod tests {
             "third anchor block error",
         );
         assert_close(got.score3, expected.score3, 1e-15, 0., "third anchor score");
+    }
+
+    #[test]
+    fn weighted_device_columns_keep_four_moments_across_five_blocks() {
+        // Eight copies of (1, 2, k, 10-k) with weight k in each block k=1..5.
+        // Each device column holds (M02, M11, M03, M12). The block differences
+        // are k-4 and 10-3k, so the squared standard errors are 1/2 and 9/2.
+        let columns = [
+            [8., 32., 72., 16.],
+            [32., 64., 128., 64.],
+            [72., 96., 168., 144.],
+            [128., 128., 192., 256.],
+            [200., 160., 200., 400.],
+        ];
+        let mut weights = [0.; SUPPORT_MAX_BLOCKS];
+        weights[..5].copy_from_slice(&[8., 16., 24., 32., 40.]);
+        let device = analyze_weighted_support_blocks(
+            40,
+            [120., 440.],
+            [440., 480., 760., 880.],
+            &columns,
+            &weights,
+        );
+        let rows: Vec<_> = (0..40)
+            .map(|i| {
+                let k = (i / 8 + 1) as f64;
+                record_support_sample_real(&[1., 2., k, 10. - k], k).unwrap()
+            })
+            .collect();
+        for d in [device, analyze_support(&rows, true)] {
+            assert_eq!(d.block_count, 5);
+            // Exact integer sums followed by division, subtraction and square root.
+            let tol = 8. * f64::EPSILON;
+            assert_close(d.delta2.re, -1. / 3., tol, 0., "weighted M02-M11");
+            assert_close(d.delta3.re, -1., tol, 0., "weighted M03-M12");
+            assert_close(d.standard_error2, 0.5_f64.sqrt(), tol, 0., "block error 2");
+            assert_close(d.standard_error3, 4.5_f64.sqrt(), tol, 0., "block error 3");
+        }
     }
 
     #[test]
