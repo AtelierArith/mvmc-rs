@@ -924,7 +924,7 @@ impl CanonicalLanczos {
                 }
                 Ok((powers, trace, output, coeff, series, model))
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(crate::cuda_error)?;
         let (fit, coefficients) =
             if let Some(FitChannel::Peer(rx)) = worker.as_ref().map(|w| &w.side) {
                 (None, rx.recv().map_err(|_| "stabilized root fit failed")?)
@@ -1046,7 +1046,7 @@ impl CanonicalLanczos {
             }
             Ok(())
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::cuda_error)?;
         let Some(fit) = fit else {
             return Ok(None);
         };

@@ -555,7 +555,7 @@ impl GcLanczos {
                 }
                 Ok((model, table, errors, series, output, debug))
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(crate::cuda_error)?;
         // One replicated chain splits the ordered moment blocks. Only the
         // root runs its final chain, including any exact refinement.
         if shared {
@@ -738,7 +738,7 @@ impl GcLanczos {
             }
             Ok(())
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::cuda_error)?;
         let Some(fit) = fit else {
             return Ok(None);
         };

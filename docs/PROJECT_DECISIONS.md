@@ -492,6 +492,12 @@ To apply it:
 - File upstream tenferro requests only case by case, with owner approval.
   Otherwise prefer in-repo kernels.
 
+The [0.15 audit](design/tenferro-015.md) records the 2026-12-19 request
+to prefer equivalent upstream APIs across CPU and CUDA (#1376). Use a
+single tenferro release for the workspace, CUDA adapter and active
+Pfaffian benchmark. Preserve the reference generators, operation order
+and device ownership when selecting an API.
+
 ## Pfaffian backend direction (2026-11-11)
 
 The owner requests adopting tensor4all/faer's accelerated Pfaffian calculation
@@ -513,7 +519,7 @@ faster large-real path. The matched CPU/GPU results and unchanged RNG/transfer
 contracts are recorded in `benchmark/pfaffian_faer/README.md`. As of #1048 (2026-12-15),
 the CPU provider is the published `colmat` 0.36.0. It supplies the shared
 Pfaffian and inverse operation requested in tensor4all/colmat-rs#389. tenferro
-0.14 uses this library but exposes no Pfaffian tensor operation. The CPU
+0.15 uses this library but exposes no Pfaffian tensor operation. The CPU
 adapter calls colmat directly and preserves the existing dispatch thresholds,
 sign conventions and C-order error recovery.
 

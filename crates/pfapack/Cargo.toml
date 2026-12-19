@@ -12,8 +12,8 @@ publish = false
 
 [dependencies]
 num-complex = { workspace = true }
-# Shared-factor Pfaffian and inverse from the same provider as tenferro 0.14.
-colmat = { version = "0.36.0", default-features = false, features = ["std", "linalg"], optional = true }
+# Shared-factor Pfaffian and inverse from the same provider as tenferro 0.15.
+colmat = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }

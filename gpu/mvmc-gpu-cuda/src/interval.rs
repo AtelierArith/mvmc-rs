@@ -311,7 +311,7 @@ impl IntervalSampler {
         let nplanes = w * nqp;
         let occ_host = occupancy(host.ele, &geom);
         with_raw_exec(backend, "mvmc.interval.prepare", |exec| {
-            // Both RawExec allocation helpers use tenferro 0.14 alloc_output,
+            // Both RawExec allocation helpers use tenferro 0.15 alloc_output,
             // which zero-fills on this stream even when reusing device memory.
             // Counters and any tables awaiting a rebuild start at zero.
             let ele = exec.alloc_bytes(w * n * 4)?;

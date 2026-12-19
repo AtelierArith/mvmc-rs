@@ -7,6 +7,8 @@
 //! Engines keep weights and scratch resident in tenferro-owned tensors.
 //! [`DeviceBuffer`] records the logical length for the raw kernel ABI.
 //! Each session validates the allocation domain when borrowing its address.
+//! Propagate tenferro errors directly so callers can inspect the requested byte
+//! count and the CUDA cause of a refused allocation.
 //! Tenferro orders deallocation after work on the same stream. Addresses are passed
 //! to kernels as 64-bit scalars, which is ABI-identical to a pointer parameter.
 //!
@@ -31,6 +33,7 @@ pub use exchange::{DeviceExchange, ExchangeLink, ExchangeMetrics};
 mod rng;
 pub use rng::DeviceRng;
 mod f64_linalg;
+mod status;
 
 /// Traffic issued through `RawExec` on the calling host thread. These counters do
 /// not include transfers or implicit barriers inside CUDA libraries or the provider.
@@ -93,6 +96,20 @@ pub fn at8(base: DevPtr, index: usize) -> DevPtr {
 
 fn backend(op: &'static str, message: impl Into<String>) -> tenferro_tensor::Error {
     tenferro_tensor::Error::unsupported(op, message.into())
+}
+
+/// Raw driver calls outside tenferro's allocator have the same error contract.
+/// Only an explicit allocation has a known requested size.
+fn driver_error(
+    op: &'static str,
+    error: driver::DriverError,
+    bytes: Option<usize>,
+) -> tenferro_tensor::Error {
+    if error.0 == driver_sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+        tenferro_tensor::Error::out_of_memory(op, bytes, error)
+    } else {
+        tenferro_tensor::Error::runtime_state_source(op, error)
+    }
 }
 
 /// Resident tensor storage with the logical byte length seen by kernels.
@@ -273,11 +290,7 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self
-            .raw
-            .borrow()
-            .alloc_output::<f32>(&[floats.max(1)])
-            .map_err(|e| backend("tenferro-ext::raw_exec::alloc", e.to_string()))?;
+        let storage = self.raw.borrow().alloc_output::<f32>(&[floats.max(1)])?;
         Ok(DeviceBuffer {
             storage: BufferStorage::F32(storage),
             bytes: 4 * floats,
@@ -286,11 +299,7 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate a zero-filled dense f64 buffer.
     pub fn alloc_f64(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self
-            .raw
-            .borrow()
-            .alloc_output::<f64>(&[n.max(1)])
-            .map_err(|e| backend("tenferro-ext::raw_exec::alloc_f64", e.to_string()))?;
+        let storage = self.raw.borrow().alloc_output::<f64>(&[n.max(1)])?;
         Ok(DeviceBuffer {
             storage: BufferStorage::F64(storage),
             bytes: 8 * n,
@@ -327,11 +336,7 @@ impl<'r, 's> RawExec<'r, 's> {
     }
 
     pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self
-            .raw
-            .borrow()
-            .alloc_output::<f64>(shape)
-            .map_err(|e| backend("tenferro-ext::raw_exec::alloc_f64", e.to_string()))?;
+        let storage = self.raw.borrow().alloc_output::<f64>(shape)?;
         Ok(DeviceBuffer {
             bytes: 8 * shape.iter().product::<usize>(),
             storage: BufferStorage::F64Tensor(Tensor::from_typed(storage)),
@@ -340,7 +345,7 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate zero-filled storage for a byte-oriented kernel argument.
     ///
-    /// Tenferro 0.14 lacks a byte or u32 tensor, so use aligned i32 words as
+    /// Tenferro lacks a byte or u32 tensor, so use aligned i32 words as
     /// storage. In particular the cuRAND tape uses those words without any
     /// numeric conversion. Round up the allocation while reporting only its
     /// logical size. A zero-length argument still gets a non-null sentinel.
@@ -348,8 +353,7 @@ impl<'r, 's> RawExec<'r, 's> {
         let storage = self
             .raw
             .borrow()
-            .alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])
-            .map_err(|e| backend("tenferro-ext::raw_exec::alloc_bytes", e.to_string()))?;
+            .alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])?;
         Ok(DeviceBuffer {
             storage: BufferStorage::I32(storage),
             bytes: nbytes,
@@ -358,18 +362,14 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// The device address of `buffer`, valid for use on this scope's stream.
     pub fn ptr(&self, buffer: &DeviceBuffer) -> tenferro_tensor::Result<DevPtr> {
-        let fail = |error: tenferro_tensor::Error| {
-            backend("tenferro-ext::raw_exec::ptr", error.to_string())
-        };
         let raw = self.raw.borrow();
         let pointer = match &buffer.storage {
-            BufferStorage::F32(tensor) => raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
-            BufferStorage::F64(tensor) => raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
+            BufferStorage::F32(tensor) => raw.tensor_mut(tensor)?.raw_ptr(),
+            BufferStorage::F64(tensor) => raw.tensor_mut(tensor)?.raw_ptr(),
             BufferStorage::F64Tensor(tensor) => raw
-                .tensor_mut(tensor.as_typed::<f64>().expect("FP64 storage"))
-                .map_err(fail)?
+                .tensor_mut(tensor.as_typed::<f64>().expect("FP64 storage"))?
                 .raw_ptr(),
-            BufferStorage::I32(tensor) => raw.tensor_mut(tensor).map_err(fail)?.raw_ptr(),
+            BufferStorage::I32(tensor) => raw.tensor_mut(tensor)?.raw_ptr(),
         };
         Ok(pointer as DevPtr)
     }
@@ -479,7 +479,7 @@ impl<'r, 's> RawExec<'r, 's> {
         }
         // SAFETY: forwarded caller contract.
         unsafe { driver::memcpy_htod_async(dst, data, self.stream as driver_sys::CUstream) }
-            .map_err(|error| backend("tenferro-ext::raw_exec::upload", error.to_string()))?;
+            .map_err(|error| driver_error("tenferro-ext::raw_exec::upload", error, None))?;
         count(|c| {
             c.upload_calls += 1;
             c.upload_bytes += std::mem::size_of_val(data) as u64;
@@ -500,7 +500,7 @@ impl<'r, 's> RawExec<'r, 's> {
         if !out.is_empty() {
             // SAFETY: forwarded caller contract.
             unsafe { driver::memcpy_dtoh_async(out, src, self.stream as driver_sys::CUstream) }
-                .map_err(|error| backend("tenferro-ext::raw_exec::download", error.to_string()))?;
+                .map_err(|error| driver_error("tenferro-ext::raw_exec::download", error, None))?;
             count(|c| {
                 c.download_calls += 1;
                 c.download_bytes += std::mem::size_of_val(out) as u64;
@@ -530,7 +530,7 @@ impl<'r, 's> RawExec<'r, 's> {
         }
         // SAFETY: forwarded caller contract.
         unsafe { driver::memset_d8_async(dst, 0, nbytes, self.stream as driver_sys::CUstream) }
-            .map_err(|error| backend("tenferro-ext::raw_exec::zero", error.to_string()))
+            .map_err(|error| driver_error("tenferro-ext::raw_exec::zero", error, None))
     }
 
     /// Enqueue a device-to-device copy on the engine's stream.
@@ -642,60 +642,56 @@ fn with_raw_exec_impl<B, R>(
 where
     B: Engine + ?Sized,
 {
-    let result = with_cuda_engine(session, |cuda| {
+    with_cuda_engine(session, |cuda| {
         let identity = cuda.runtime_identity();
         let runtime = cuda.runtime().clone();
         cuda.with_raw(label, |raw| {
-            Ok((|| -> tenferro_tensor::Result<R> {
-                // SAFETY: the stream handle is used only inside this scope.
-                let stream = raw.stream().raw_handle();
-                let blas = if use_blas {
-                    // Clone the owner and release the vendor-store guard before
-                    // the scope can request a second resource (e.g. cuSOLVER).
-                    let blas = Arc::clone(&*raw.resource(|| {
-                        let handle = cublas::create_handle()
-                            .map_err(|error| backend(label, format!("cublasCreate: {error}")))?;
-                        Ok(Arc::new(Blas {
-                            handle,
-                            runtime: runtime.clone(),
-                        }))
-                    })?);
-                    // SAFETY: valid handle and the scope's captured stream.
-                    unsafe { cublas::set_stream(blas.handle, stream as cublas_sys::cudaStream_t) }
-                        .map_err(|error| backend(label, format!("cublasSetStream: {error}")))?;
-                    Some(blas)
-                } else {
-                    None
-                };
-                let mut context = std::ptr::null_mut();
-                // SAFETY: the provider has entered the captured stream's context.
-                unsafe { driver_sys::cuCtxGetCurrent(&mut context).result() }
-                    .map_err(|error| backend(label, format!("cuCtxGetCurrent: {error}")))?;
-                let mut exec = RawExec {
-                    raw: RefCell::new(raw),
-                    modules: RefCell::new(Vec::new()),
-                    identity,
-                    context,
-                    runtime: &runtime,
-                    stream,
-                    blas,
-                };
-                count(|c| c.scopes += 1);
-                let result = f(&mut exec);
-                if !wait {
-                    return result;
-                }
-                let synced = exec.synchronize();
-                match result {
-                    Ok(value) => synced.map(|()| value),
-                    Err(error) => Err(error),
-                }
-            })())
+            // SAFETY: the stream handle is used only inside this scope.
+            let stream = raw.stream().raw_handle();
+            let blas = if use_blas {
+                // Clone the owner and release the vendor-store guard before
+                // the scope can request a second resource (e.g. cuSOLVER).
+                let blas = Arc::clone(&*raw.resource(|| {
+                    let handle = cublas::create_handle().map_err(status::blas("cublasCreate"))?;
+                    Ok(Arc::new(Blas {
+                        handle,
+                        runtime: runtime.clone(),
+                    }))
+                })?);
+                // SAFETY: valid handle and the scope's captured stream.
+                unsafe { cublas::set_stream(blas.handle, stream as cublas_sys::cudaStream_t) }
+                    .map_err(status::blas("cublasSetStream"))?;
+                Some(blas)
+            } else {
+                None
+            };
+            let mut context = std::ptr::null_mut();
+            // SAFETY: the provider has entered the captured stream's context.
+            unsafe { driver_sys::cuCtxGetCurrent(&mut context).result() }.map_err(|error| {
+                driver_error("tenferro-ext::raw_exec::cuCtxGetCurrent", error, None)
+            })?;
+            let mut exec = RawExec {
+                raw: RefCell::new(raw),
+                modules: RefCell::new(Vec::new()),
+                identity,
+                context,
+                runtime: &runtime,
+                stream,
+                blas,
+            };
+            count(|c| c.scopes += 1);
+            let result = f(&mut exec);
+            if !wait {
+                return result;
+            }
+            let synced = exec.synchronize();
+            match result {
+                Ok(value) => synced.map(|()| value),
+                Err(error) => Err(error),
+            }
         })
-        .map_err(|error| backend(label, error.to_string()))?
     })
-    .ok_or_else(|| backend(label, "CUDA execution session required"))?;
-    result
+    .ok_or_else(|| backend(label, "CUDA execution session required"))?
 }
 
 /// Alignment of arena entries (floats; 256 bytes, enough for vector loads

@@ -24,6 +24,97 @@ pub mod versions;
 
 use tenferro_ext::raw_exec::{Fmad, RawExec, RawModule};
 
+/// Keep the allocation size when a split worker returns a string. The device
+/// allocator includes it in the cause, but the pinned host driver error omits it.
+fn cuda_error(error: tenferro_tensor::Error) -> String {
+    let message = error.to_string();
+    if let Some(bytes) = error.requested_bytes() {
+        let size = format!("{bytes} bytes");
+        if !message.contains(&size) {
+            return format!("{message} (requested {size})");
+        }
+    }
+    message
+}
+
+#[test]
+fn split_oom_diagnostic_retains_requested_bytes_and_cause() {
+    use tenferro_tensor::Error;
+    let allocation = |bytes| {
+        Error::out_of_memory(
+            "pinned exchange",
+            bytes,
+            std::io::Error::other("driver exhausted"),
+        )
+    };
+    let error = cuda_error(allocation(Some(4096)));
+    assert!(error.contains("pinned exchange"));
+    assert!(error.contains("driver exhausted"));
+    assert!(error.contains("4096 bytes"));
+
+    let device = Error::out_of_memory(
+        "device",
+        Some(4096),
+        std::io::Error::other("out of device memory while requesting 4096 bytes"),
+    );
+    for error in [
+        allocation(None),
+        device,
+        Error::runtime_state("worker", "disconnected"),
+    ] {
+        let original = error.to_string();
+        assert_eq!(cuda_error(error), original);
+    }
+}
+
+/// An allocation failure on either device can disconnect its partner.
+/// Keep the original diagnostic even when the partner also returns an error.
+fn split_result<T, U>(
+    root: Result<T, String>,
+    peer: std::thread::Result<Result<U, String>>,
+    panic_message: &str,
+) -> Result<T, String> {
+    match (root, peer.unwrap_or_else(|_| Err(panic_message.into()))) {
+        (Err(a), Err(b)) => Err(format!("NSplitSize=2 root: {a}, peer: {b}")),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Ok(result), Ok(_)) => Ok(result),
+    }
+}
+
+#[test]
+fn split_preserves_both_allocation_and_disconnect_diagnostics() {
+    let combine = split_result::<usize, ()>;
+    let oom = "out of memory allocating 4096 bytes";
+    let closed = "peer disconnected";
+    for (root, peer) in [(oom, closed), (closed, oom)] {
+        let error = combine(Err(root.into()), Ok(Err(peer.into())), "panic").unwrap_err();
+        assert_eq!(error, format!("NSplitSize=2 root: {root}, peer: {peer}"));
+    }
+    assert_eq!(combine(Ok(2), Ok(Ok(())), "panic"), Ok(2));
+    assert_eq!(
+        combine(Err(oom.into()), Ok(Ok(())), "panic").unwrap_err(),
+        oom
+    );
+    assert_eq!(
+        combine(Ok(2), Ok(Err(oom.into())), "panic").unwrap_err(),
+        oom
+    );
+    assert_eq!(
+        combine(Ok(2), Err(Box::new(())), "peer panic").unwrap_err(),
+        "peer panic"
+    );
+}
+
+/// Read the selected device before entering a raw scope. The runtime holds a
+/// non-reentrant submission lock in that scope. Budgets use driver-free memory
+/// only, without adding the allocator's idle reservations.
+fn device_free_bytes(engine: &tenferro_gpu::cuda::CudaEngine) -> tenferro_tensor::Result<usize> {
+    let free = engine.runtime().memory_info()?.device_free_bytes;
+    usize::try_from(free).map_err(|_| {
+        tenferro_tensor::Error::runtime_state("CUDA memory", "free byte count exceeds usize")
+    })
+}
+
 /// Resolve a single-device seed before initializing SFMT and the resident generator.
 /// A negative input selects Unix seconds. An explicit override must fit in UInt32.
 /// Callers can pass the result to `ExpertInput::with_seed` to replay the run.

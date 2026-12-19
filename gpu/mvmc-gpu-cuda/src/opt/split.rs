@@ -83,7 +83,7 @@ pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> 
                 let links = receive.recv().map_err(|_| "root stopped before Opt step")?;
                 worker
                     .step(&mut engine, links, step)
-                    .map_err(|e| format!("peer step {step}: {e}"))?;
+                    .map_err(|e| format!("peer step {step}: {}", crate::cuda_error(e)))?;
             }
             // A failed final refresh has no next gather to notify the root.
             with_raw_exec(&mut engine, "mvmc.opt.split.status", |exec| {
@@ -110,15 +110,11 @@ pub(super) fn run(model: Model, config: OptConfig) -> Result<OptResult, String> 
                     .map_err(|_| "peer stopped before Opt step")?;
                 worker
                     .step(&mut engine, local, step)
-                    .map_err(|e| format!("root step {step}: {e}"))?;
+                    .map_err(|e| format!("root step {step}: {}", crate::cuda_error(e)))?;
             }
             worker.live.result(&mut engine)
         })();
-        match (root, peer.join().map_err(|_| "CUDA Opt peer panicked")?) {
-            (Err(a), Err(b)) => Err(format!("NSplitSize=2 root: {a}, peer: {b}")),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-            (Ok(result), Ok(())) => Ok(result),
-        }
+        crate::split_result(root, peer.join(), "CUDA Opt peer panicked")
     })
 }
 

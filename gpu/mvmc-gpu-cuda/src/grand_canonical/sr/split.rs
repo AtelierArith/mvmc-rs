@@ -23,8 +23,10 @@ impl Worker {
         data: &ExpertModeData,
         mut replay: Option<Sfmt19937Rng>,
     ) -> std::result::Result<Self, String> {
+        let free =
+            crate::device_free_bytes(backend).map_err(|e| format!("GC memory preflight: {e}"))?;
         with_kernel_exec(backend, "gc.sr.init", |exec| {
-            let chain = plan.chain(exec, data, replay.as_mut())?;
+            let chain = plan.chain(exec, free, data, replay.as_mut())?;
             Ok(Self {
                 sr: Dense::new(exec, data, plan.walkers)?,
                 chain,
@@ -61,7 +63,7 @@ impl Worker {
             }
             Ok(bin)
         })
-        .map_err(|e| format!("GC sample step {step}: {e}"))
+        .map_err(|e| format!("GC sample step {step}: {}", crate::cuda_error(e)))
     }
 }
 
@@ -237,7 +239,6 @@ pub(super) fn with_peer(
             results,
             parameters: None,
         });
-        thread.join().map_err(|_| "GC SR peer panicked")??;
-        result
+        crate::split_result(result, thread.join(), "GC SR peer panicked")
     })
 }

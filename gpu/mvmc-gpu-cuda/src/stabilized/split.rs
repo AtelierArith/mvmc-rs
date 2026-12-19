@@ -133,7 +133,7 @@ impl CanonicalLanczos {
                     let powers = exec.alloc_f64(self.keys * 16)?;
                     self.build_table(exec, &module, &model, &powers, Some((1, peer)))
                 })
-                .map_err(|e| e.to_string())
+                .map_err(crate::cuda_error)
             });
             let result = self.execute_worker(
                 engine,
@@ -144,8 +144,8 @@ impl CanonicalLanczos {
                     link: Some(root),
                 }),
             );
-            worker.join().map_err(|_| "stabilized peer panicked")??;
-            result.map(Option::unwrap)
+            crate::split_result(result, worker.join(), "stabilized peer panicked")
+                .map(Option::unwrap)
         })
     }
 

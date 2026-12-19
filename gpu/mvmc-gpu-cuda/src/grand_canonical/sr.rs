@@ -726,9 +726,10 @@ mod tests {
             )
             .unwrap();
         let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let free = crate::device_free_bytes(&backend).unwrap();
         let mut sr = with_kernel_exec(&mut backend, "gc.reweight.sr", |exec| {
+            let mut chain = plan.chain(exec, free, &data, Some(&mut rng))?;
             let sr = Dense::new(exec, &data, plan.walkers)?;
-            let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
             let (_, wc) = plan.run_inner(
                 exec,
                 &data,

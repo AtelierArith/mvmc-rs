@@ -25,23 +25,22 @@ mvmc-core = { path = "../../crates/mvmc-core", default-features = false }
 mvmc-expert-parsers = { path = "../../crates/mvmc-expert-parsers" }
 sfmt19937 = { path = "../../crates/sfmt19937" }
 # Keep all tenferro crates aligned with the root workspace and tenferro-ext.
-tenferro-gpu = { version = "0.14.0", features = ["cuda"] }
+tenferro-gpu = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", features = ["cuda"] }
 # Adapted vendored copy of AtelierArith/tenferro-decision-rs `tenferro-ext`; only its
 # single-stream raw CUDA execution helper (`with_raw_exec`/`RawExec`) is compiled
 # (issue #547). See gpu/tenferro-ext/README.md.
 tenferro-ext = { path = "../tenferro-ext" }
-tenferro-tensor = { version = "0.14.0", default-features = false }
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false }
 num-complex = "0.4"
 libloading = "0.8"
-# Same version and features as tenferro-gpu's own cudarc (one copy in the lock); the resident
-# PhysCal worker uses its driver API to report the active device context.
-cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cublas", "cusolver", "curand", "dynamic-loading", "cuda-12080"] }
 
 [dev-dependencies]
+# Direct driver calls are confined to the profiling example and the PCI identity test.
+cudarc = { version = "0.19", default-features = false, features = ["driver", "dynamic-loading", "cuda-12080"] }
 # CPU batched Pfaffian reference of the resident interval tests.
 mvmc-gpu = { path = "../../crates/mvmc-gpu" }
 # Public CUDA Cholesky comparison (issue #860).
-tenferro-linalg = { version = "0.14.0", default-features = false, features = ["cuda", "dtype-f64"] }
+tenferro-linalg = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false, features = ["cuda", "dtype-f64"] }
 
 # Linking tenferro can exhaust hosted-runner disk: keep debuginfo off.
 [profile.dev]

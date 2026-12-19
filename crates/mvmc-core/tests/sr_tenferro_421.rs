@@ -208,47 +208,46 @@ fn cg_case(complex: bool) {
         samples,
         version,
     };
-    let mut expected = vec![0.0; n];
-    COrderSr::default().cg_local_product(&samples_view(1), &x, &mut expected);
     let mut backend = tenferro();
-    // The product must overwrite stale solver scratch, never accumulate it.
+    let mut expected = vec![0.0; n];
     let mut actual = vec![f64::NAN; n];
-    backend
-        .cg_local_product(&samples_view(1), &x, &mut actual)
-        .unwrap();
-    // z_i = sum_s O_is (sum_j O_js x_j): inner length n, outer length samples (x2 when complex).
-    let blocks: Vec<&[f64]> = if complex {
-        vec![&real, &imag]
-    } else {
-        vec![&real]
-    };
-    for i in 0..n {
-        let abs_sum: f64 = blocks
-            .iter()
-            .map(|o| {
-                (0..samples)
-                    .map(|s| {
-                        o[i + s * n].abs()
-                            * (0..n).map(|j| (o[j + s * n] * x[j]).abs()).sum::<f64>()
-                    })
-                    .sum::<f64>()
-            })
-            .sum();
-        let bound = 2.0 * (gamma(n) + gamma(samples * blocks.len())) * abs_sum;
-        numerical_comparison::assert_close(
-            actual[i],
-            expected[i],
-            bound,
-            0.0,
-            format!("cg complex={complex} z[{i}]"),
-        );
-    }
-    // Constant operand cache: the same version uploads once, a new version uploads again.
-    for _ in 0..4 {
+    // Reverse the search vector between iterations. Both products must
+    // overwrite stale scratch, even with the same cached sample columns.
+    let reversed: Vec<_> = x.iter().rev().copied().collect();
+    for input in [&x, &reversed, &x, &reversed, &x] {
+        COrderSr::default().cg_local_product(&samples_view(1), input, &mut expected);
         backend
-            .cg_local_product(&samples_view(1), &x, &mut actual)
+            .cg_local_product(&samples_view(1), input, &mut actual)
             .unwrap();
+        // z_i = sum_s O_is (sum_j O_js x_j): inner length n, outer length samples (x2 when complex).
+        let blocks: Vec<&[f64]> = if complex {
+            vec![&real, &imag]
+        } else {
+            vec![&real]
+        };
+        for i in 0..n {
+            let abs_sum: f64 = blocks
+                .iter()
+                .map(|o| {
+                    (0..samples)
+                        .map(|s| {
+                            o[i + s * n].abs()
+                                * (0..n).map(|j| (o[j + s * n] * input[j]).abs()).sum::<f64>()
+                        })
+                        .sum::<f64>()
+                })
+                .sum();
+            let bound = 2.0 * (gamma(n) + gamma(samples * blocks.len())) * abs_sum;
+            numerical_comparison::assert_close(
+                actual[i],
+                expected[i],
+                bound,
+                0.0,
+                format!("cg complex={complex} z[{i}]"),
+            );
+        }
     }
+    // The same version uploads once, a new version uploads again.
     assert_eq!(backend.stats().cg_products, 5);
     assert_eq!(backend.stats().cg_uploads, 1);
     backend

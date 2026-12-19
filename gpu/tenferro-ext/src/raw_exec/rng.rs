@@ -1,7 +1,9 @@
 //! cuRAND library stream used by Julia's `CUDA.rand(UInt32, ...)`.
 //! This is the library's interleaved XORWOW sequence, not `curand_init` per walker.
 
-use super::{backend, driver, driver_sys, CudaRuntimeIdentity, DeviceBuffer, RawExec};
+use super::{
+    backend, driver, driver_error, driver_sys, status, CudaRuntimeIdentity, DeviceBuffer, RawExec,
+};
 use cudarc::curand::{result as curand, sys};
 
 /// Independently owned cuRAND generator, retaining its device's primary context.
@@ -26,22 +28,18 @@ impl DeviceRng {
         let ctx = unsafe {
             driver_sys::cuCtxGetDevice(&mut device)
                 .result()
-                .map_err(|e| backend("DeviceRng", e.to_string()))?;
-            driver::primary_ctx::retain(device).map_err(|e| backend("DeviceRng", e.to_string()))?
+                .map_err(|e| driver_error("DeviceRng::cuCtxGetDevice", e, None))?;
+            driver::primary_ctx::retain(device)
+                .map_err(|e| driver_error("DeviceRng::cuDevicePrimaryCtxRetain", e, None))?
         };
-        let handle = match curand::create_generator() {
-            Ok(handle) => handle,
-            Err(e) => {
+        let handle = curand::create_generator()
+            .inspect_err(|_| {
                 // SAFETY: balances the retain above, no live generator.
                 unsafe {
                     let _ = driver::primary_ctx::release(device);
                 }
-                return Err(backend(
-                    "DeviceRng",
-                    format!("curandCreateGenerator: {e:?}"),
-                ));
-            }
-        };
+            })
+            .map_err(status::rand("DeviceRng::curandCreateGenerator"))?;
         let mut rng = Self {
             handle,
             ctx,
@@ -62,7 +60,7 @@ impl DeviceRng {
         // SAFETY: a live exclusively borrowed generator on its retained context.
         unsafe {
             curand::set_stream(self.handle, exec.stream as sys::cudaStream_t)
-                .map_err(|e| backend("DeviceRng", format!("curandSetStream: {e:?}")))
+                .map_err(status::rand("DeviceRng::curandSetStream"))
         }
     }
 
@@ -74,7 +72,7 @@ impl DeviceRng {
             curand::set_seed(self.handle, seed)
                 .and_then(|()| curand::set_offset(self.handle, 0))
                 .and_then(|()| sys::curandGenerateSeeds(self.handle).result())
-                .map_err(|e| backend("DeviceRng", format!("seed cuRAND: {e:?}")))
+                .map_err(status::rand("DeviceRng::reseed"))
         }
     }
 
@@ -97,7 +95,7 @@ impl DeviceRng {
         // SAFETY: the session checked the buffer's domain and retained its
         // storage. cuRAND writes the requested words on that session's stream.
         unsafe { curand::generate::uniform_u32(self.handle, ptr as *mut u32, words) }
-            .map_err(|e| backend("DeviceRng", format!("curandGenerate: {e:?}")))
+            .map_err(status::rand("DeviceRng::curandGenerate"))
     }
 }
 

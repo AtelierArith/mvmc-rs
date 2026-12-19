@@ -419,12 +419,13 @@ impl Plan {
     pub(super) fn run(
         &self,
         exec: &RawExec<'_, '_>,
+        free: usize,
         data: &ExpertModeData,
         slater: &SlaterElmFlat<Complex64>,
         replay: Option<&mut Sfmt19937Rng>,
         mut on_save: impl FnMut(&RawExec<'_, '_>, &GeneralGcWalkers, &DeviceBuffer) -> Result<()>,
     ) -> Result<Vec<f64>> {
-        let mut chain = self.chain(exec, data, replay)?;
+        let mut chain = self.chain(exec, free, data, replay)?;
         self.run_inner(
             exec,
             data,
@@ -437,9 +438,11 @@ impl Plan {
         .map(|(v, _)| v)
     }
 
+    /// Use the free-byte count queried on this device just before the raw scope.
     pub(super) fn chain(
         &self,
         exec: &RawExec<'_, '_>,
+        free: usize,
         data: &ExpertModeData,
         replay: Option<&mut Sfmt19937Rng>,
     ) -> Result<Chain> {
@@ -492,7 +495,7 @@ impl Plan {
             startup + if spin == -2 { 0 } else { 256 },
             if replay.is_some() { iterations } else { 1 },
         )?;
-        let words = self.preflight(data, tape, sectors.len())?;
+        let words = self.preflight(data, tape, sectors.len(), free)?;
         let state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
         let cursors = exec.alloc_bytes(4 * count)?;
         // SFMT replay preserves every unused word between updates. The GPU
@@ -1126,8 +1129,9 @@ fn gc_restore_mixed_rows_follow_c_tape() {
             )
             .unwrap();
         let run = |backend: &mut CudaEngine, plan: &Plan, unchanged: bool| {
+            let free = crate::device_free_bytes(backend).unwrap();
             with_kernel_exec(backend, "test.gc.restore", |exec| {
-                let mut chain = plan.chain(exec, &data, Some(&mut rng.clone()))?;
+                let mut chain = plan.chain(exec, free, &data, Some(&mut rng.clone()))?;
                 chain.state = GeneralGcWalkers::new(exec, 4, &[&node, &valid])?;
                 let mut tape = rng.clone();
                 let words: Vec<_> = (0..chain.tape.byte_len() / 8)
@@ -1222,8 +1226,9 @@ fn gc_restore_triplet_uses_nearest_permitted_sector() {
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let reference = std::fs::read_to_string(path.join("state.txt")).unwrap();
     let mut rows = reference.lines().filter_map(|s| s.strip_prefix("SAMPLE "));
+    let free = crate::device_free_bytes(&backend).unwrap();
     with_kernel_exec(&mut backend, "test.gc.triplet", |exec| {
-        let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
+        let mut chain = plan.chain(exec, free, &data, Some(&mut rng))?;
         chain.state = GeneralGcWalkers::new(exec, 4, &[&[0, 1, 4, 6]])?;
         chain.cursors = upload(exec, &[0i32])?;
         chain.burn_hash = mvmc_core::gc::burn_hash(&data);
@@ -1309,8 +1314,9 @@ fn gc_reweight_preserves_rng_and_weights_all_observables() {
                     InitialDef::Path(initial.clone()),
                 )
                 .unwrap();
+            let free = crate::device_free_bytes(&backend).unwrap();
             with_kernel_exec(&mut backend, "gc.reweight", |exec| {
-                let mut chain = plan.chain(exec, &data, Some(&mut rng))?;
+                let mut chain = plan.chain(exec, free, &data, Some(&mut rng))?;
                 let mut trace = Vec::new();
                 let (means, wc) = plan.run_inner(
                     exec,
@@ -1382,8 +1388,9 @@ fn gc_reweight_keeps_xorwow_measurements_resident() {
             .unwrap();
         let before = raw_exec_counters();
         let start = std::time::Instant::now();
+        let free = crate::device_free_bytes(&backend).unwrap();
         let (v, wc) = with_kernel_exec(&mut backend, "gc.multi.reweight", |exec| {
-            let mut chain = plan.chain(exec, &data, None)?;
+            let mut chain = plan.chain(exec, free, &data, None)?;
             plan.run_inner(
                 exec,
                 &data,

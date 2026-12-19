@@ -2,7 +2,7 @@
 
 use num_complex::Complex64;
 use pfapack::SqMat;
-use tenferro_tensor::{Tensor, TypedTensor};
+use tenferro_tensor::TypedTensorView;
 
 use crate::cpu::PlaneWorkspace;
 use crate::PlaneStatus;
@@ -26,8 +26,6 @@ pub(crate) mod private {
             n: usize,
             ws: &mut PlaneWorkspace<Self>,
         ) -> (Self, PlaneStatus);
-        fn make_tensor(shape: Vec<usize>, data: Vec<Self>) -> tenferro_tensor::Result<Tensor>;
-        fn read_vec(read: &Tensor) -> tenferro_tensor::Result<Vec<Self>>;
         fn from_parts(re: f64, im: f64) -> Self;
         fn re(self) -> f64;
         fn im(self) -> f64;
@@ -40,14 +38,6 @@ use private::Impl;
 pub trait PfScalar: Impl {
     /// Reinterpret as `f64` lanes (`[re]` or `[re, im]`) for device transfers.
     fn as_f64_lanes(data: &[Self]) -> &[f64];
-    /// Mutable lane view.
-    fn as_f64_lanes_mut(data: &mut [Self]) -> &mut [f64];
-    /// Rebuild a typed buffer from raw `f64` lanes.
-    ///
-    /// For `f64` this is the identity and reuses the allocation; for `Complex64` each pair of
-    /// lanes becomes one complex element. Used by the CUDA batch engine to return its native
-    /// `f64` lane results without a redundant second allocation and copy.
-    fn from_f64_lanes(data: Vec<f64>) -> Vec<Self>;
     /// The additive identity.
     fn zero_value() -> Self;
     /// `f64` lanes per element: 1 for `f64`, 2 for `Complex64`.
@@ -84,14 +74,6 @@ impl Impl for f64 {
         pfapack::utu2inv_real(&mut sm, &ws.pivots, &mut ws.vt, &mut m);
         (value, PlaneStatus::Ok)
     }
-    fn make_tensor(shape: Vec<usize>, data: Vec<f64>) -> tenferro_tensor::Result<Tensor> {
-        Ok(Tensor::from_typed::<f64>(TypedTensor::from_vec_col_major(
-            shape, data,
-        )?))
-    }
-    fn read_vec(read: &Tensor) -> tenferro_tensor::Result<Vec<f64>> {
-        Ok(read.as_slice::<f64>()?.to_vec())
-    }
     fn from_parts(re: f64, _im: f64) -> Self {
         re
     }
@@ -111,12 +93,6 @@ impl PfScalar for f64 {
         1
     }
     fn as_f64_lanes(data: &[f64]) -> &[f64] {
-        data
-    }
-    fn as_f64_lanes_mut(data: &mut [f64]) -> &mut [f64] {
-        data
-    }
-    fn from_f64_lanes(data: Vec<f64>) -> Vec<f64> {
         data
     }
 }
@@ -155,14 +131,6 @@ impl Impl for Complex64 {
         pfapack::utu2inv_complex(&mut sm, &ws.pivots, &mut ws.vt, &mut m);
         (value, PlaneStatus::Ok)
     }
-    fn make_tensor(shape: Vec<usize>, data: Vec<Complex64>) -> tenferro_tensor::Result<Tensor> {
-        Ok(Tensor::from_typed::<Complex64>(
-            TypedTensor::from_vec_col_major(shape, data)?,
-        ))
-    }
-    fn read_vec(read: &Tensor) -> tenferro_tensor::Result<Vec<Complex64>> {
-        Ok(read.as_slice::<Complex64>()?.to_vec())
-    }
     fn from_parts(re: f64, im: f64) -> Self {
         Complex64::new(re, im)
     }
@@ -182,18 +150,28 @@ impl PfScalar for Complex64 {
         2
     }
     fn as_f64_lanes(data: &[Complex64]) -> &[f64] {
-        // SAFETY: Complex<f64> is `#[repr(C)]` with two f64 fields (no padding).
-        unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<f64>(), data.len() * 2) }
+        TypedTensorView::from_col_major(&[data.len()], data)
+            .and_then(|z| z.as_real_view())
+            .and_then(|lanes| lanes.as_slice())
+            .expect("a contiguous complex host slice has two interleaved f64 lanes per entry")
     }
-    fn as_f64_lanes_mut(data: &mut [Complex64]) -> &mut [f64] {
-        // SAFETY: same layout argument as `as_f64_lanes`.
-        unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f64>(), data.len() * 2) }
-    }
-    fn from_f64_lanes(data: Vec<f64>) -> Vec<Complex64> {
-        data.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| Complex64::new(c[0], c[1]))
-            .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complex_lanes_borrow_the_requested_host_range_in_interleaved_order() {
+        let values = [
+            Complex64::ZERO,
+            Complex64::new(1., -2.),
+            Complex64::new(-3., 4.),
+        ];
+        let input = &values[1..];
+        let lanes = Complex64::as_f64_lanes(input);
+        assert_eq!(lanes.as_ptr(), input.as_ptr().cast::<f64>());
+        assert_eq!(lanes, &[1., -2., -3., 4.]);
+        assert!(Complex64::as_f64_lanes(&[]).is_empty());
     }
 }

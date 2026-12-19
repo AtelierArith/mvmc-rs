@@ -607,9 +607,11 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
         let mut sweep = 0;
         let mut cursor = 0;
         let mut tape = rng.clone();
+        let free = crate::device_free_bytes(&backend).unwrap();
         with_raw_exec(&mut backend, "test.gc.ap", |exec| {
             plan.run(
                 exec,
+                free,
                 &data,
                 &state.slater_matrix.slater_elm,
                 Some(&mut tape),
@@ -665,9 +667,11 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
                 .slater_elm
                 .as_mut_slice()
                 .fill(num_complex::Complex64::ZERO);
+            let free = crate::device_free_bytes(&backend).unwrap();
             let failure = with_raw_exec(&mut backend, "test.gc.exhausted", |exec| {
                 plan.run(
                     exec,
+                    free,
                     &data,
                     &state.slater_matrix.slater_elm,
                     None,
@@ -684,9 +688,11 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
         let parallel = physcal::Plan::new(&data, GcSampling::Xorwow { walkers: 8 }).unwrap();
         let mut chain = || {
             let mut trace = Vec::new();
+            let free = crate::device_free_bytes(&backend).unwrap();
             with_raw_exec(&mut backend, "test.gc.repeat", |exec| {
                 parallel.run(
                     exec,
+                    free,
                     &data,
                     &state.slater_matrix.slater_elm,
                     None,

@@ -21,10 +21,22 @@ device-resident interval sampler (issue #547).
 * `with_raw_exec(session, label, |exec| ...)` — runs a whole workload inside one
   `CudaEngine::with_raw` scope on tenferro's captured stream.
 * `RawExec` — `module()` and `launch(function, grid, block, shared, args)`
-  adapt [tenferro 0.14 raw modules](https://github.com/tensor4all/tenferro-rs/pull/3037).
+  adapt the [raw module API introduced in tenferro 0.14](https://github.com/tensor4all/tenferro-rs/pull/3037).
   `copy_device` and `synchronize` delegate to the same session. The adapter
   also exposes `alloc`, `ptr`, `upload`, `download` and `zero`.
-* `RawExec::upload_f64` uses tenferro 0.14's `alloc_output_uninit` for a
+* Since #1376, raw scopes, allocation and pointer validation propagate the
+  original tenferro error. A refused allocation retains
+  `ErrorKind::OutOfMemory`, `requested_bytes()` and the CUDA cause. The
+  `resident_interval` test `refused_resident_allocations_preserve_tenferro_errors`
+  exercises all four allocation entry points and reuses the engine after failure.
+  Pinned host allocations in `DeviceExchange` also report their requested size
+  on memory exhaustion. The driver remains available as the error source.
+  Context acquisition and cuBLAS, cuSOLVER and cuRAND calls keep their
+  original cudarc errors too. An internal allocation failure has
+  `ErrorKind::OutOfMemory` and `requested_bytes() == None` because those
+  libraries omit the allocation size. Other status failures have
+  `ErrorKind::RuntimeState`.
+* `RawExec::upload_f64` uses tenferro's `alloc_output_uninit` for a
   complete FP64 transfer and calls `assume_init` only after the copy is
   enqueued on the owning stream. The caller keeps the host slice alive
   and unchanged through stream completion. Empty inputs retain the
@@ -73,7 +85,7 @@ scope and `device.rs`) are not vendored; see the origin commit above.
   `with_current_context` for destruction, even after a worker-thread change.
   Finish asynchronous submissions before calling `clear_vendor_resources`.
 * The CUDA Pfaffian kernels still supply paired skew pivots, per-plane
-  validity and the inverse sign used by the sampler. The public 0.14
+  validity and the inverse sign used by the sampler. The public 0.15
   tensor API lacks a matching batched CUDA operation
   ([upstream request](https://github.com/tensor4all/tenferro-rs/issues/2991)).
   The FP64 solver exposes device status, and cuRAND preserves the Julia

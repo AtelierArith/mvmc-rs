@@ -1,21 +1,21 @@
-//! Tensor-native batched Pfaffian and inverse on tenferro `CpuEngine` (faer provider).
+//! Tensor-native batched Pfaffian and inverse on tenferro `CpuEngine`.
 //!
-//! This is a reference for how a device-portable formulation looks, not a fast CPU path. All
-//! state lives in tenferro tensors with the plane axis `P = NQP * B` trailing (`[n, n, P]`
-//! matrices, `[n, P]` vectors, `[P]` scalars); every step is expressed with whole-batch
-//! elementwise/structural/reduction/`dot_general` ops, with no per-plane host loop.
+//! This CPU reference uses a host view of complex pivot candidates. The resident
+//! CUDA implementation has its own device kernels. The plane axis `P = NQP * B`
+//! trails in tenferro tensors (`[n, n, P]` matrices, `[n, P]` vectors, `[P]` scalars).
+//! Each operation runs on the whole batch.
 //!
 //! Algorithm (mirrors `pfapack::dsktf2` + `utu2pfa` + `utu2inv`):
 //!
 //! 1. LTL^T with partial pivoting. For `k0 = n-1 .. 1` the pivot row is the first argmax of
-//!    `|A[0..kk, k0]|` (`kk = k0 - 1`), found with `reduce_max` + `compare` + `select` +
+//!    `|A[0..=kk, k0]|` (`kk = k0 - 1`, complex score `|Re| + |Im|`),
+//!    found with `reduce_max` + `compare` + `select` +
 //!    `reduce_min` (there is no argmax op: tensor4all/tenferro-rs#1976). The row/column swap
 //!    is a full congruence `A <- P A P^T` with batch-varying `kp`, expressed with one-hot
 //!    masks, `select` and `reduce_sum` (there is no in-place row/column swap with
 //!    batch-varying indices: tensor4all/tenferro-rs#2008). The skew rank-2 update uses the same
-//!    elementwise operation order as pfapack (`(c + x t1) - y t2`), so the factor and hence the
-//!    real Pfaffian are bit-identical to pfapack for real planes (complex differs only through
-//!    the division convention).
+//!    elementwise operation order as pfapack (`(c + x t1) - y t2`). Numerical checks
+//!    allow for rounding, including differences in complex division.
 //! 2. Pfaffian: sequential product of `A[i, i+1]` times the pivot sign.
 //! 3. Inverse: solve the whole batch of unit upper-triangular systems with tenferro,
 //!    then apply the skew-tridiagonal solve by row recurrences over `[n, P]` slices and
@@ -31,11 +31,10 @@ use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{Diag, LinalgOps, TriangularSolveOptions, Uplo};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    AsView, CompareDir, DType, DotGeneralConfig, Engine, GatherConfig, PadConfig, SliceConfig,
-    Tensor, TypedTensor,
+    AsView, CompareDir, ContractionScalar, DType, DotGeneralConfig, Engine, GatherConfig,
+    PadConfig, SliceConfig, Tensor, TensorRead, TensorWrite, TypedTensorView,
 };
 
-use crate::scalar::private::Impl;
 use crate::{BatchOutput, Error, PfScalar, PlaneStatus};
 
 type R<X> = tenferro_tensor::Result<X>;
@@ -58,7 +57,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
     // ----- constants and shape plumbing -------------------------------------------------
 
     fn scalar(&mut self, v: f64) -> R<Tensor> {
-        T::make_tensor(vec![], vec![T::from_parts(v, 0.0)])
+        Tensor::from_vec_col_major([], vec![T::from_parts(v, 0.0)])
     }
 
     /// `T`-typed tensor filled with `v`.
@@ -69,7 +68,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     /// `f64` tensor filled with `v`.
     fn fullf(&mut self, shape: &[usize], v: f64) -> R<Tensor> {
-        let c = <f64 as Impl>::make_tensor(vec![], vec![v])?;
+        let c = Tensor::from_vec_col_major([], vec![v])?;
         c.broadcast_in_dim(shape, &[], self.s())
     }
 
@@ -113,7 +112,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     /// `f64` index vector `0..len` broadcast along a trailing plane axis: `[len, P]`.
     fn iota_p(&mut self, len: usize) -> R<Tensor> {
-        let v = <f64 as Impl>::make_tensor(vec![len], (0..len).map(|i| i as f64).collect())?;
+        let v = Tensor::from_vec_col_major([len], (0..len).map(|i| i as f64).collect())?;
         let p = self.p;
         v.broadcast_in_dim(&[len, p], &[0], self.s())
     }
@@ -170,21 +169,30 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         if !T::IS_COMPLEX {
             return t.abs(self.s());
         }
-        let shape = t.shape().to_vec();
-        let re = t.cast(DType::F64, self.s())?;
-        let i_unit = {
-            let c = self.scalar_complex(0.0, 1.0)?;
-            c.broadcast_in_dim(&shape, &[], self.s())?
-        };
-        let iz = self.mul(t, &i_unit)?;
-        let im = iz.cast(DType::F64, self.s())?;
-        let are = re.abs(self.s())?;
-        let aim = im.abs(self.s())?;
-        are.add(&aim, self.s())
-    }
-
-    fn scalar_complex(&mut self, re: f64, im: f64) -> R<Tensor> {
-        T::make_tensor(vec![], vec![T::from_parts(re, im)])
+        // Reduce only the two real lanes of each entry. Applying abs to a
+        // complex input would rank pivots by their Euclidean modulus.
+        let lanes = t.as_real_view()?;
+        // Reuse lane zero of the compact [component, row, plane] column
+        // for the exceptional-value correction, without a per-column cast.
+        let real = TypedTensorView::from_slice(
+            t.shape(),
+            &lanes.strides()[1..],
+            0,
+            lanes.as_slice::<f64>()?,
+        )?;
+        let mut sums = self
+            .s()
+            .reduce_abs_sum_read(TensorRead::from_view(lanes), &[0])?;
+        // The previous imaginary-lane extraction took Re(i z), including
+        // the product 0 * Re(z). Retain its NaN for infinite real parts
+        // so that the first zero-pivot diagnostic stays unchanged.
+        self.s().axpby_read_into_accum(
+            ContractionScalar::F64(0.),
+            real.into_tensor_read()?,
+            ContractionScalar::F64(1.),
+            TensorWrite::from_tensor(&mut sums),
+        )?;
+        Ok(sums)
     }
 
     /// Finite-value predicate of a `[P]` `T` tensor, as bool `[P]`.
@@ -440,7 +448,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         }
         // Q[i, c, P] = (i == idx[c, P]).
         let i3 = {
-            let v = <f64 as Impl>::make_tensor(vec![n], (0..n).map(|i| i as f64).collect())?;
+            let v = Tensor::from_vec_col_major([n], (0..n).map(|i| i as f64).collect())?;
             v.broadcast_in_dim(&[n, n, p], &[0], self.s())?
         };
         let idx3 = self.bc(&idx, &[n, n, p], &[1, 2])?;
@@ -459,10 +467,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         // [2,n,p] stores the same (source, plane) pairs for both gathers.
         let source = idx.cast(DType::I64, self.s())?;
         let source = self.rs(&source, &[1, n, p])?;
-        let planes = Tensor::from_typed(TypedTensor::from_vec_col_major(
-            vec![p],
-            (0..p as i64).collect(),
-        )?);
+        let planes = Tensor::from_vec_col_major([p], (0..p as i64).collect())?;
         let plane = self.bc(&planes, &[1, n, p], &[2])?;
         let pairs = Tensor::concatenate(&[&source, &plane], 0, self.s())?;
         let gather = |axis: usize| {
@@ -529,15 +534,16 @@ pub(crate) fn run<T: PfScalar>(
     n: usize,
     count: usize,
 ) -> crate::Result<BatchOutput<T>> {
-    let input = T::make_tensor(vec![n, n, count], planes.to_vec()).map_err(backend_err)?;
+    let input = Tensor::from_vec_col_major([n, n, count], planes.to_vec()).map_err(backend_err)?;
     let mut backend = CpuEngine::serial();
     let (pf, inv, status) = solve::<T>(&mut backend, n, count, input).map_err(backend_err)?;
-    let pf = T::read_vec(&pf).map_err(backend_err)?;
-    let inv = T::read_vec(&inv).map_err(backend_err)?;
-    let status = <f64 as Impl>::read_vec(&status)
+    let (_, pf) = pf.into_vec_col_major::<T>().map_err(backend_err)?;
+    let (_, inv) = inv.into_vec_col_major::<T>().map_err(backend_err)?;
+    let status = status
+        .as_slice::<f64>()
         .map_err(backend_err)?
-        .into_iter()
-        .map(|c| PlaneStatus::from_code(c as i32))
+        .iter()
+        .map(|&c| PlaneStatus::from_code(c as i32))
         .collect();
     Ok((pf, inv, status))
 }
@@ -546,6 +552,68 @@ pub(crate) fn run<T: PfScalar>(
 mod tests {
     use super::*;
     use num_complex::Complex64;
+
+    #[test]
+    fn complex_pivots_use_izamax_and_keep_the_first_tie_in_each_plane() {
+        let (n, p) = (4, 3);
+        let mut engine = CpuEngine::serial();
+        let mut ops = Ops::<Complex64> {
+            sess: &mut engine,
+            ops: 0,
+            n,
+            p,
+            _marker: PhantomData,
+        };
+        let mut planes = vec![Complex64::ZERO; n * n * p];
+        // |−3| + |4| beats 6 and ties 7. The Euclidean modulus is only 5.
+        for (plane, upper) in planes.chunks_exact_mut(n * n).zip([
+            [(-3., 4.), (6., 0.), (0., 0.)],
+            [(0., 1.), (-3., 4.), (0., -7.)],
+            [(0., -0.), (-0., 0.), (0., 0.)],
+        ]) {
+            for (i, (re, im)) in upper.into_iter().enumerate() {
+                plane[i + n * 3] = Complex64::new(re, im);
+                plane[3 + n * i] = -plane[i + n * 3];
+            }
+        }
+        let (_, pivots, info) = ops
+            .ltl(Tensor::from_vec_col_major(vec![n, n, p], planes).unwrap())
+            .unwrap();
+        // Pivot indices are integer metadata. A zero column skips the swap.
+        assert_eq!(pivots[2].as_slice::<f64>().unwrap(), [0., 1., 2.]);
+        assert_eq!(info.as_slice::<f64>().unwrap()[2], 3.);
+    }
+
+    #[test]
+    fn complex_pivot_magnitudes_preserve_nonfinite_lane_semantics() {
+        let mut engine = CpuEngine::serial();
+        let mut ops = Ops::<Complex64> {
+            sess: &mut engine,
+            ops: 0,
+            n: 4,
+            p: 2,
+            _marker: PhantomData,
+        };
+        let col = Tensor::from_vec_col_major(
+            vec![3, 2],
+            vec![
+                Complex64::new(f64::NAN, 3.),
+                Complex64::new(2., f64::NAN),
+                Complex64::new(f64::INFINITY, 1.),
+                Complex64::new(f64::NEG_INFINITY, 0.),
+                Complex64::new(-2., f64::NEG_INFINITY),
+                Complex64::new(f64::MAX, -f64::MAX),
+            ],
+        )
+        .unwrap();
+        let mag = ops.magnitude(&col).unwrap();
+        assert_eq!(mag.shape(), col.shape());
+        let mag = mag.as_slice::<f64>().unwrap();
+        assert!(mag[..4].iter().all(|x| x.is_nan()));
+        assert!(mag[4..]
+            .iter()
+            .all(|x| x.is_infinite() && x.is_sign_positive()));
+    }
 
     #[test]
     fn ltl_updates_strict_upper_and_skips_a_late_zero_pivot_per_plane() {
@@ -576,9 +644,9 @@ mod tests {
                     a[j + n * i] = -a[i + n * j];
                 }
             }
-            let input = T::make_tensor(vec![n, n, p], planes.clone()).unwrap();
+            let input = Tensor::from_vec_col_major([n, n, p], planes.clone()).unwrap();
             let (a, _, info) = ops.ltl(input).unwrap();
-            let rows = <f64 as Impl>::read_vec(&info).unwrap();
+            let rows = info.as_slice::<f64>().unwrap();
             assert_eq!(
                 rows.iter().map(|&r| r as i32).collect::<Vec<_>>(),
                 [0, 2, 0]
@@ -591,7 +659,7 @@ mod tests {
             }
             // Small dyadic inputs, one complex product and addition, and
             // scaling by a power of two. Allow roundoff in both components.
-            for (actual, expected) in T::read_vec(&a).unwrap().into_iter().zip(planes) {
+            for (&actual, expected) in a.as_slice::<T>().unwrap().iter().zip(planes) {
                 assert!((actual - expected).modulus() <= 8.0 * f64::EPSILON);
             }
         }
@@ -613,11 +681,12 @@ mod tests {
             };
             let order = |i: usize, k: usize| (i + 3 + k) % n;
             let indices = (0..n * p).map(|i| order(i % n, i / n) as f64).collect();
-            let idx = <f64 as Impl>::make_tensor(vec![n, p], indices).unwrap();
+            let idx = Tensor::from_vec_col_major([n, p], indices).unwrap();
             let entry = |i: usize| T::from_parts(i as f64, -(i as f64));
-            let w = T::make_tensor(vec![n, n, p], (0..n * n * p).map(entry).collect()).unwrap();
+            let w =
+                Tensor::from_vec_col_major([n, n, p], (0..n * n * p).map(entry).collect()).unwrap();
             let result = ops.permute_inverse(w, idx).unwrap();
-            for (offset, &value) in T::read_vec(&result).unwrap().iter().enumerate() {
+            for (offset, &value) in result.as_slice::<T>().unwrap().iter().enumerate() {
                 let k = offset / (n * n);
                 let i = order(offset % n, k);
                 let j = order((offset / n) % n, k);

@@ -553,15 +553,7 @@ fn resident_backflow_physcal_green_matches_cpu() {
             initial_def: InitialDef::None,
             ..Default::default()
         };
-        let free = |backend: &mut CudaEngine| {
-            with_raw_exec(backend, "backflow.mem_get_info", |_| {
-                cudarc::driver::result::mem_get_info()
-                    .map(|(free, _)| free)
-                    .map_err(|e| tenferro_tensor::Error::unsupported("mem_get_info", e.to_string()))
-            })
-            .map_err(|e| e.to_string())
-        };
-        let baseline = free(backend)?;
+        let baseline = memory::free_bytes(backend)?;
         let model = Model::prepare_physcal(&path, &sampling, settings.opt_para.as_deref())?;
         let operators = Operators::prepare(&model)?;
         let mut state = State::prepare_with_derivatives(backend, model, &sampling, false)?;
@@ -582,7 +574,7 @@ fn resident_backflow_physcal_green_matches_cpu() {
         let start = std::time::Instant::now();
         measurement.run(backend, &mut state)?;
         let traffic = raw_exec_counters() - before;
-        let driver_delta = baseline.saturating_sub(free(backend)?);
+        let driver_delta = baseline.saturating_sub(memory::free_bytes(backend)?);
         assert_eq!(
             (
                 traffic.upload_calls,

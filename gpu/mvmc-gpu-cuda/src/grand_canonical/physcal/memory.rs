@@ -84,6 +84,7 @@ impl Plan {
         data: &ExpertModeData,
         tape: Tape,
         sectors: usize,
+        free: usize,
     ) -> Result<usize> {
         let words = tape.words(self.saved, self.walkers)?;
         let samples = self.saved * self.walkers;
@@ -126,10 +127,7 @@ impl Plan {
                     8 * (1 + peer.len() as u128 * (2 * (dim + 1) + u128::from(p.reweight == 1)));
             }
         }
-        // Called inside with_kernel_exec, on the context selected by tenferro.
         const OP: &str = "GC memory preflight";
-        let (free, _) = cudarc::driver::result::mem_get_info()
-            .map_err(|e| Error::backend_failure(OP, e.to_string()))?;
         let required = fixed + self.walkers as u128 * walker;
         if required > free as u128 {
             let max = Budget { fixed, walker }.largest(free, samples, &tape);
@@ -140,6 +138,49 @@ impl Plan {
         }
         Ok(words)
     }
+}
+
+#[test]
+fn gc_memory_preflight_checks_each_device_above_four_gib() {
+    let mut data = ExpertModeData::new();
+    let p = &mut data.modpara;
+    p.grand_canonical = true;
+    p.vmc_calc_mode = 1;
+    p.nsite = 4096;
+    p.nvmc_sample = 12;
+    p.nvmc_interval = 1;
+    p.nvmc_warmup = 0;
+    p.nsplit_size = 2;
+    p.nmp_trans = 1;
+    p.nsp_gauss_leg = 3;
+    p.nex_update_path = 0;
+    data.para_qp_trans = vec![num_complex::Complex64::ONE];
+    let plan = Plan::sampling(&data, super::GcSampling::Xorwow { walkers: 4 }).unwrap();
+    let check = |free| plan.preflight(&data, Tape::new(&plan, 4, 8, 1).unwrap(), 2, free);
+
+    // Three 8192² complex planes plus fixed tables, four chains with one
+    // scratch plane each. The budget check allocates no device memory.
+    let required = 3_222_012_036 + 4 * 1_074_200_864;
+    assert_eq!(check(required).unwrap(), 4 * (8 + 4 * 4096 * 4));
+    let error = check(required - 1).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::BackendFailure {
+            op: "GC memory preflight",
+            ..
+        }
+    ));
+    let message = error.to_string();
+    let free = required - 1;
+    assert!(
+        message.contains(&format!("{required} bytes, {free} bytes free")),
+        "{message}"
+    );
+    assert!(message.contains("within this budget: 3 ("), "{message}");
+    assert!(check(0)
+        .unwrap_err()
+        .to_string()
+        .contains("within this budget: 0 ("));
 }
 
 #[test]
