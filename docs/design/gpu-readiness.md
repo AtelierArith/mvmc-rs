@@ -957,6 +957,7 @@ agree with pfapack to 1e-14) nor the bound or the condition estimate (`cond ~ 1e
 substitution has the stability of `dtrtri`: n = 128 now gives residual 1e-14..3e-14 and
 difference to pfapack 4e-15..2e-14, in both dtypes; the `16 n eps cond` bound is unchanged and
 `native_inverse_is_stable_at_large_n_real_and_complex` also bounds the residual.
+
 **Shared superdiagonal (#1359).** The CPU reference now calls tenferro
 0.14's `extract_diagonal_read` on the shifted upper factor once. The
 Pfaffian multiplies every other entry in order. The inverse reuses the
@@ -979,7 +980,6 @@ revision (ABBA, ABBA, AB). Collect session counts separately.
 | 16 | 8 | c64 | 1547 → 1524 | 9.916 → 9.925 |
 | 64 | 2 | f64 | 6017 → 5922 | 41.093 → 41.211 |
 | 64 | 2 | c64 | 6395 → 6300 | 54.088 → 53.908 |
-
 
 For #914 we measured complete `Backend::TenferroNative` calls before
 (`0fdaa5c1`) and after switching to the batched triangular solve.
