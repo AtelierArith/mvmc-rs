@@ -249,3 +249,29 @@ also measured a gap there (629 / 646 and 548 / 570 ns), and at 32
 for fused overlap (300 / 313 ns). The shared host and different
 repetition counts limit precision. These measurements do not establish
 a speedup for every sampler loop in #754.
+
+### Bulk label preparation (#1350)
+
+Keep the occupied labels as i64 through the copy, patch the virtual
+hop once, and shift the down-spin half by the site count. Only the
+index into the tenferro storage needs a conversion to usize. This
+leaves the floating-point loop and the order of all QPs unchanged.
+
+The same nine paired runs on witch gave these medians in ns/call
+for `2ab8dbfa` / `29d5443c` (the test and comment in the latter
+commit have no effect on the timed example).
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 282 / 275 | 202 / 204 | 4564 / 2275 | 5510 / 4843 | 22470 / 10708 |
+| 32 | 372 / 352 | 300 / 287 | 10779 / 5624 | 17790 / 14969 | 83767 / 37345 |
+| 64 | 602 / 549 | 523 / 486 | 28289 / 19735 | 69374 / 58093 | 319297 / 143250 |
+| 128 | 979 / 950 | 930 / 887 | 84879 / 67668 | 277527 / 234741 | 1310767 / 580022 |
+| 256 | 1762 / 1605 | 1802 / 1609 | 268371 / 234319 | 1146151 / 970861 | 4884784 / 2144291 |
+
+The proposal-only repeat with `15000000/n` calls also improved both
+medians at 32 (357 / 346 and 284 / 276) and 64 (624 / 578 and
+541 / 495). The 16-electron fused overlap was close in both runs
+(202 / 204 and 200 / 202). Four of nine pairs in the first run
+favored the new code and five favored the baseline. There is no
+demonstrated improvement in that case.
