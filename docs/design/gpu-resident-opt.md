@@ -504,7 +504,11 @@ stream wait. Actual allocation still uses tenferro.
 On failure the message gives the largest smaller walker count within
 this estimate. For canonical `--c-bins`, it considers only divisors of
 `NVMCSample`, recomputing window buffers and tape capacity for each
-candidate. A split run reports global walker counts of at least two,
+candidate. On two devices, the initial check includes the full sampler
+plus the local measurement shard. The latter duplicates fixed tables,
+uses its own range of walkers, and needs no proposal tape. A second check
+uses current free memory just before allocating the shard.
+A split run reports global walker counts of at least two,
 even when the failed allocation is for a local measurement shard. Zero
 means no candidate fits. Each device reports its own upper bound based
 on currently free memory. Allow room for model

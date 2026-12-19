@@ -41,7 +41,7 @@ impl Shard {
             &local,
             crate::opt::memory::Run::Bin {
                 walkers,
-                rank: Some(rank),
+                phase: crate::opt::memory::BinPhase::Shard(rank),
             },
         )?;
         with_raw_exec(engine, "mvmc.physcal.split.slater", |exec| {

@@ -2,13 +2,31 @@
 use super::{enqueue_raw_exec, Engine, IntervalGeometry, Model};
 use crate::interval::resident::{projected_width, tape_hops};
 
+#[derive(Clone, Copy)]
+pub(super) enum BinPhase {
+    Single,
+    /// Both states must fit before allocating the live sampler.
+    Combined(usize),
+    /// The live sampler is already charged against CUDA free memory.
+    Shard(usize),
+}
+
+impl BinPhase {
+    fn local(self, global: usize) -> usize {
+        match self {
+            Self::Shard(rank) => mvmc_core::parallel::partition_range(global, 2, rank).len(),
+            _ => global,
+        }
+    }
+}
+
 pub(super) enum Run {
     Opt,
     Measurement,
-    /// Global count and, for a detached two-device measurement, its rank.
+    /// Global count and the allocations still to be made on this device.
     Bin {
         walkers: usize,
-        rank: Option<usize>,
+        phase: BinPhase,
     },
 }
 
@@ -16,7 +34,7 @@ struct BinBudget<'a> {
     model: &'a Model,
     walkers: usize,
     windows: usize,
-    rank: Option<usize>,
+    phase: BinPhase,
 }
 
 struct Budget {
@@ -127,6 +145,17 @@ impl Budget {
         Ok(self.walker + 4 * self.words as u128 * capacity as u128)
     }
 
+    fn required(&self, count: usize, phase: BinPhase) -> Result<u128, String> {
+        let mut bytes = self.fixed + count as u128 * self.per_walker(count)?;
+        if let BinPhase::Combined(rank) = phase {
+            // The detached state replicates the full tables, with only its
+            // partition of walkers and no warmup or interval proposal tape.
+            let local = BinPhase::Shard(rank).local(count);
+            bytes += self.fixed + local as u128 * self.walker;
+        }
+        Ok(bytes)
+    }
+
     fn check(
         &self,
         g: IntervalGeometry,
@@ -134,8 +163,7 @@ impl Budget {
         bin: Option<BinBudget<'_>>,
     ) -> Result<(), String> {
         let mut count = g.walkers;
-        let mut cost = self.per_walker(count)?;
-        let required = self.fixed + count as u128 * cost;
+        let required = self.required(count, bin.as_ref().map_or(BinPhase::Single, |b| b.phase))?;
         if required <= free as u128 {
             return Ok(());
         }
@@ -143,7 +171,7 @@ impl Budget {
             model,
             walkers,
             windows,
-            rank,
+            phase,
         }) = bin
         {
             let samples = walkers.checked_mul(windows).ok_or("bin sample overflow")?;
@@ -152,9 +180,7 @@ impl Budget {
                 walkers,
                 model.data.modpara.nsplit_size == 2,
                 |global, steps| {
-                    let local = rank.map_or(global, |r| {
-                        mvmc_core::parallel::partition_range(global, 2, r).len()
-                    });
+                    let local = phase.local(global);
                     let candidate = Self::new(
                         IntervalGeometry {
                             walkers: local,
@@ -165,14 +191,12 @@ impl Budget {
                         self.hops,
                         steps,
                     )?;
-                    Ok(
-                        candidate.fixed + local as u128 * candidate.per_walker(local)?
-                            <= free as u128,
-                    )
+                    Ok(candidate.required(local, phase)? <= free as u128)
                 },
             )?;
             return Err(format!("CUDA out of memory: {walkers} walkers ({count} local), {} electrons, QP planes={} require at least {required} bytes, {free} bytes free. Largest smaller --walkers divisor of NVMCSample={samples} within this device budget: {best} (additional workspaces excluded)", g.n,g.nqp));
         }
+        let mut cost = self.per_walker(count)?;
         let available = (free as u128).saturating_sub(self.fixed);
         // Tape capacity per walker increases in steps as count decreases.
         // Total bytes can fall at a step, so a binary search would be wrong.
@@ -245,11 +269,11 @@ pub(super) fn preflight<B: Engine + ?Sized>(
     }
     .map_err(|e| e.to_string())?;
     let bin = match run {
-        Run::Bin { walkers, rank } => Some(BinBudget {
+        Run::Bin { walkers, phase } => Some(BinBudget {
             model: m,
             walkers,
             windows,
-            rank,
+            phase,
         }),
         _ => None,
     };
@@ -316,17 +340,30 @@ mod tests {
         m.data.modpara.lanczos_guide_eps = 0.125;
         let samples = 120;
         let walkers = 60;
-        for (split, rank) in [(1, None), (2, None), (2, Some(0)), (2, Some(1))] {
+        use BinPhase::*;
+        for (split, phase) in [
+            (1, Single),
+            (2, Combined(0)),
+            (2, Combined(1)),
+            (2, Shard(0)),
+            (2, Shard(1)),
+        ] {
             m.data.modpara.nsplit_size = split;
-            let local = |w: usize| match rank {
-                None => w,
-                Some(0) => w / 2,
+            let local = |w: usize| match phase {
+                Single | Combined(_) => w,
+                Shard(0) => w / 2,
                 _ => w.div_ceil(2),
             };
             let required = |w: usize| {
                 let n = local(w);
                 let budget = Budget::new(geometry(n), &m, false, 100_000, samples / w).unwrap();
-                budget.fixed + n as u128 * budget.per_walker(n).unwrap()
+                let mut total = budget.fixed + n as u128 * budget.per_walker(n).unwrap();
+                if let Combined(rank) = phase {
+                    let size = (w + rank) / 2;
+                    let shard = Budget::new(geometry(size), &m, false, 0, samples / w).unwrap();
+                    total += shard.fixed + size as u128 * shard.per_walker(size).unwrap();
+                }
+                total
             };
             let g = geometry(local(walkers));
             let budget = Budget::new(g, &m, false, 100_000, 2).unwrap();
@@ -344,7 +381,7 @@ mod tests {
                                 model: &m,
                                 walkers,
                                 windows: 2,
-                                rank,
+                                phase,
                             }),
                         )
                         .unwrap_err();
