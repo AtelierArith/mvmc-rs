@@ -8,11 +8,10 @@
 //! 3. the Cholesky solve of `S x = g` (`sr.rs`),
 //! 4. the sampled CG matrix-vector product (`sr/cg.rs`).
 //!
-//! [`TenferroSr`] runs 1, 3 and 4 through tenferro's direct API (`dot_general`, `cholesky`,
-//! `triangular_solve`) on one process-wide CPU engine ([`shared`]), so the engine and the
-//! constant CG operands are never rebuilt per call. Stage 2 is a gather of the active block with
-//! one product and one subtraction per entry; it runs as the scalar loop [`assemble_s_g`] in C
-//! order.
+//! [`TenferroSr`] uses tenferro contractions, Cholesky factorization and triangular
+//! solves for stages 1, 3 and 4. The process shares a CPU engine and reuses the
+//! constant CG operands across calls. In stage 2, [`assemble_s_g`] gathers the
+//! active block in C order with one product and one subtraction per entry.
 //!
 //! The former C-order implementation (BLAS `dgemm`/`dgemv`, LAPACK `dpotrf`/`dpotrs`, the
 //! sequential complex Gram sum) is a test reference only
