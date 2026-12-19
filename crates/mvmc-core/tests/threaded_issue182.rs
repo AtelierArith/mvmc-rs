@@ -16,6 +16,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Barrier;
 
+use mvmc_core::sr::observer::{DirectMode, DirectSolveObservation, NormalizedObservation};
 use mvmc_core::threading::{
     inner_parallel_enabled, inner_thread_config, inner_worker_count, install, start_observation,
 };
@@ -1199,11 +1200,129 @@ fn fresh_output_root() -> std::path::PathBuf {
     output_root
 }
 
+// C DPOSV stops at the first nonpositive leading minor. Check the original
+// upper triangle independently of tenferro's Cholesky using extended-precision
+// Schur complements (unpivoted LDLᵀ). These systems have at most 19 unknowns.
+fn nonpositive_minor(matrix: &[f64], n: usize) -> Option<i32> {
+    use qd::Quad;
+    let mut a: Vec<_> = matrix.iter().copied().map(Quad::from_f64).collect();
+    for k in 0..n {
+        let pivot = a[k + n * k];
+        assert!(pivot.is_finite());
+        if pivot <= Quad::ZERO {
+            return Some((k + 1) as i32);
+        }
+        for j in k + 1..n {
+            let scale = a[k + n * j] / pivot;
+            for i in k + 1..=j {
+                let update = a[k + n * i] * scale;
+                a[i + n * j] -= update;
+            }
+        }
+    }
+    None
+}
+
+// When all saved configurations coincide, the true covariance is zero.
+// Cancellation in OO - <O><O> then determines the active mask and INFO.
+// Reapply stcopt.c and stcopt_dposv.c to the pre-SR normalized moments
+// instead of assuming a dimension or pivot from a past BLAS run.
+fn check_hubbard_direct_step(
+    data: &ExpertModeData,
+    moments: &NormalizedObservation,
+    solve: &DirectSolveObservation,
+) -> Option<i32> {
+    assert_eq!(moments.mode, DirectMode::Real);
+    assert_eq!(solve.mode, DirectMode::Real);
+    assert_eq!(solve.not_solved, None);
+    assert_eq!(solve.flags, data.optimization_flags);
+    assert_eq!(solve.triangle, 'U');
+    let ld = data.count_variational_parameters() + 1;
+    let (oo, ho) = (&moments.oo_real, &moments.ho_real);
+    assert!(oo[..ld * ld].iter().chain(ho).all(|v| v.is_finite()));
+    let cov = |i: usize, j: usize| oo[i * ld + j] - oo[i] * oo[j];
+    let max = (1..ld).map(|i| cov(i, i)).fold(0.0_f64, f64::max);
+    let cut = data.modpara.dsr_opt_red_cut * max;
+    let active: Vec<_> = (1..ld)
+        .filter(|&i| data.optimization_flags[2 * (i - 1)] == 1 && cov(i, i) >= cut)
+        .collect();
+    let n = active.len();
+    assert!(n > 0);
+    assert_eq!(solve.dimension, n);
+    assert_eq!(
+        solve.active_indices,
+        active.iter().map(|&i| 2 * (i - 1)).collect::<Vec<_>>()
+    );
+    assert_eq!(solve.matrix.len(), n * n);
+    assert_eq!(solve.rhs.len(), n);
+    assert_eq!(solve.increment.len(), n);
+    // The expressions share the same rounded moments and C operation order.
+    // Allow one rounding per operation, with no absolute floor hiding tiny S.
+    let rel = 4.0 * f64::EPSILON;
+    for (row, &i) in active.iter().enumerate() {
+        let force = -2.0 * data.modpara.dsr_opt_step_dt * (ho[i] - ho[0] * oo[i]);
+        numerical_comparison::assert_close(solve.rhs[row], force, 0.0, rel, "SR force");
+        for (col, &j) in active.iter().enumerate() {
+            let mut entry = cov(i, j);
+            if i == j {
+                entry *= 1.0 + data.modpara.dsr_opt_sta_del;
+            }
+            numerical_comparison::assert_close(
+                solve.matrix[row + col * n],
+                entry,
+                0.0,
+                rel,
+                "SR covariance",
+            );
+        }
+    }
+    if let Some(info) = nonpositive_minor(&solve.matrix, n) {
+        // For the repeated configuration, <Oi Oj> = <Oi><Oj>. Three sums
+        // of identical terms plus products and normalization cost at most
+        // 4 * samples roundings for these 31–33 sample runs.
+        let roundoff = 4.0 * data.modpara.nvmc_sample as f64 * f64::EPSILON;
+        for i in 1..ld {
+            for j in 1..ld {
+                numerical_comparison::assert_close(
+                    oo[i + ld * j],
+                    oo[i] * oo[j],
+                    0.0,
+                    roundoff,
+                    "constant derivatives",
+                );
+            }
+        }
+        return Some(info);
+    }
+    assert_eq!(solve.status, Some(0));
+    assert_eq!(solve.factor_info, Some(0));
+    assert_eq!(solve.solve_info, Some(0));
+    // Same normwise backward-error bound as sr_tenferro_421.
+    let s_norm = solve
+        .matrix
+        .chunks_exact(n)
+        .map(|col| col.iter().map(|x| x.abs()).sum::<f64>())
+        .fold(0.0_f64, f64::max);
+    let x_norm = solve
+        .increment
+        .iter()
+        .map(|x| x.abs())
+        .fold(0.0_f64, f64::max);
+    let bound = 8.0 * n as f64 * f64::EPSILON * s_norm * x_norm;
+    for (i, &b) in solve.rhs.iter().enumerate() {
+        let ax: f64 = (0..n)
+            .map(|j| solve.matrix[i + j * n] * solve.increment[j])
+            .sum();
+        numerical_comparison::assert_close(ax, b, bound, 0.0, "SR residual");
+    }
+    None
+}
+
 fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all: bool) {
     let output_root = fresh_output_root();
     let mut diagnostic_failures = Vec::new();
     let mut executed_optimization_cases = 0;
-    let mut verified_rejections = 0;
+    let mut verified_hubbard_runs = 0;
     for (model, real_fsz) in [
         ("heisenberg_chain_real", false),
         ("heisenberg_chain_cmp", false),
@@ -1301,29 +1420,17 @@ fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all
                     complex(&format!("{label}-step{step}-energy"), &[energy]);
                     Ok(())
                 };
-                // Developer-only observation of the ORIGINAL solve, including
-                // its failure buffers; never reconstruct a system from outputs.
-                // Retained original operands were independently replayed by
-                // native C DPOSV on all six captured worker/repeat operands.
-                // Only these case/step/INFO tuples are verified rejections.
-                let rejection = if steps == 20 && model == "hubbard_chain_real" && cg == 0 {
-                    match (size, store) {
-                        (32, 0) => Some((10, 2)),
-                        (32, 1) => Some((10, 4)),
-                        (33, 1) => Some((16, 2)),
-                        _ => None,
-                    }
+                let check_direct = steps == 20 && model == "hubbard_chain_real" && cg == 0;
+                let capture = if check_direct && !diagnostic_collect_all {
+                    Some(mvmc_core::sr::observer::capture_with_normalized().unwrap())
                 } else {
-                    None
+                    (diagnostic_collect_all && cg == 0
+                        || std::env::var_os("ISSUE182_SR_DIAGNOSTICS").is_some()
+                            && model == "hubbard_chain_real"
+                            && size == 32
+                            && cg == 0)
+                        .then(|| mvmc_core::sr::observer::capture().unwrap())
                 };
-                let verified_non_spd = rejection.is_some();
-                let capture = (diagnostic_collect_all && cg == 0
-                    || verified_non_spd
-                    || std::env::var_os("ISSUE182_SR_DIAGNOSTICS").is_some()
-                        && model == "hubbard_chain_real"
-                        && size == 32
-                        && cg == 0)
-                    .then(|| mvmc_core::sr::observer::capture().unwrap());
                 executed_optimization_cases += 1;
                 let trace_moves = std::env::var_os("MVMC_EXPERIMENT_TRACE_MOVES").is_some()
                     && size == 32
@@ -1371,10 +1478,32 @@ fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all
                         diagnostic_failures.push(format!("{label}: {error}"));
                     }
                 }
-                if let Some(capture) = capture {
+                let mut verified_non_spd = false;
+                if let Some(mut capture) = capture {
+                    let moments = capture.take_normalized();
                     let records = capture.finish();
-                    if verified_non_spd && !diagnostic_collect_all {
-                        let (failed_step, factor_info) = rejection.unwrap();
+                    let rejection = if check_direct && !diagnostic_collect_all {
+                        verified_hubbard_runs += 1;
+                        assert_eq!(moments.len(), records.len());
+                        let failure = moments.iter().zip(&records).enumerate().find_map(
+                            |(step, (frame, record))| {
+                                assert_eq!(frame.step, step);
+                                check_hubbard_direct_step(&data, frame, record)
+                                    .map(|info| (step, info))
+                            },
+                        );
+                        if size == 32 && store == 0 {
+                            assert!(failure.is_some(), "missing non-SPD boundary in {label}");
+                        }
+                        if failure.is_none() {
+                            assert_eq!(records.len(), steps as usize);
+                            assert_eq!(completed_steps, (0..steps as usize).collect::<Vec<_>>());
+                        }
+                        failure
+                    } else {
+                        None
+                    };
+                    if let Some((failed_step, factor_info)) = rejection {
                         assert_eq!(result.as_ref().unwrap_err(), &format!("vmc_para_opt: direct SR failed at step {failed_step} (local status 1); parameters were not updated"));
                         assert_eq!(completed_steps, (0..failed_step).collect::<Vec<_>>());
                         let bits = |values: &[C]| {
@@ -1389,11 +1518,8 @@ fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all
                             "failed SR must not update last successful post-sync parameters"
                         );
                         assert_eq!(records.len(), failed_step + 1);
-                        assert!(records[..failed_step].iter().all(|r| r.status == Some(0)));
                         let failed = &records[failed_step];
                         case_observation::retain_sr_dimension(&label, failed.dimension);
-                        assert_eq!(failed.dimension, 5);
-                        assert_eq!(failed.triangle, 'U');
                         assert_eq!(failed.status, Some(1));
                         assert_eq!(failed.factor_info, Some(factor_info));
                         assert_eq!(
@@ -1409,14 +1535,14 @@ fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all
                                 .collect::<Vec<_>>(),
                             "failed POTRF must leave RHS untouched, including signed zero"
                         );
-                        if factor_info == 2 {
-                            assert!(
-                                failed.matrix[0] * failed.matrix[6]
-                                    - failed.matrix[5] * failed.matrix[5]
-                                    < 0.0
-                            );
-                        }
-                        verified_rejections += 1;
+                        let sites = &state.electron_config.ele_idx;
+                        let width = 2 * data.modpara.nelec as usize;
+                        assert_eq!(sites.len(), samples * width);
+                        assert!(
+                            sites.chunks_exact(width).all(|s| s == &sites[..width]),
+                            "{label}: unexpected non-SPD failure with distinct samples"
+                        );
+                        verified_non_spd = true;
                         discrete(
                             &format!("{label}-outcome"),
                             format!("verified-non-spd-step{failed_step}-info{factor_info}"),
@@ -1586,8 +1712,8 @@ fn runner_matrix(steps: i64, failure_boundary_only: bool, diagnostic_collect_all
         );
         if !diagnostic_collect_all {
             assert_eq!(
-                verified_rejections, 3,
-                "all independently verified rejections must execute"
+                verified_hubbard_runs, 6,
+                "both direct paths at every QP size"
             );
         }
     }
