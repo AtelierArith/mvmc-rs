@@ -2,7 +2,7 @@
 //! `Pyrochlore.c`): the bond helper and the `lattice.xsf` / geometry epilogue.
 //!
 //! The C files repeat the same `if (spin) GeneralJ else { Hopping; Coulomb }` block for every
-//! bond; [`bond`] is that block.
+//! bond. The `bond` helper implements that block.
 #![allow(non_snake_case)]
 
 use crate::ccomplex::C64;

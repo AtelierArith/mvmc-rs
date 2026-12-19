@@ -1,45 +1,49 @@
-//! `mvmc` — Julia-mVMC → Rust port command-line driver.
+//! The `mvmc` command-line driver for optimisation, measurements and orbital initialisation.
 //!
-//! Phase 5: wires `mvmc_core::run_para_opt_from_namelist` to a CLI so
-//! the binary can reproduce the Julia `examples/*.jl` workflow from the
-//! terminal.
+//! # Usage
 //!
-//! Usage (C `vmc.out \[option\] NameListFile \[OptParaFile\]`):
-//!   mvmc \[options\] <namelist.def> \[initpara\]
-//!   mvmc -s \[options\] <stan.in>             (Standard mode: StdFace, then run)
-//!   mvmc --dry-run <stan.in>                (vmcdry.out: generate the Expert files)
-//!   mvmc uhf <namelist.def> \[OptParaFile\]   (C ComplexUHF initial-orbital tool)
+//! ```text
+//! mvmc [options] <namelist.def> [initpara]
+//! mvmc -s [options] <stan.in>
+//! mvmc --dry-run <stan.in>
+//! mvmc uhf <namelist.def> [OptParaFile]
+//! mvmc -m N <dirlist> <namelist.def> [initpara]
+//! ```
 //!
-//! C options (`vmcmain.c:83-165`, getopt `"bhm:oF:esv"`):
-//!   -b                Binary parameter output (`_varbin_` files instead of `_var_`)
-//!   -F <N>            Flush _time_/_SRinfo files every N steps (N >= 1)
-//!   -o                Enable C optimized-translation mode
-//!   -e                Expert mode (accepted; the only mode until StdFace, #353)
-//!   -v                Print the version and exit
-//!   -h                Print usage and exit
-//!   -s                Standard mode: StdFace generates the Expert files from <stan.in>
-//!   -m <N>            MultiDef mode: `mvmc -m N <dirlist> <namelist.def> [initpara]` splits the
-//!                     MPI world into N groups (div/mod rule), each running <namelist.def> in the
-//!                     directory named by its line of <dirlist> (#348). `-e` and `-s` after `-m`
-//!                     cancel it, as in C.
+//! The first form follows C `vmc.out [option] NameListFile [OptParaFile]`.
+//! The optional `initpara` file supplies initial parameters for `NVMCCalMode=0`
+//! or fixed parameters for `NVMCCalMode=1`. Standard mode runs StdFace before
+//! the calculation. Use `--dry-run` to generate only the Expert files, or
+//! `uhf` to run the ComplexUHF initial-orbital tool.
 //!
-//! Positional `initpara`: the fixed parameter file for NVMCCalMode=1 (optional, as in
-//! C) and the initial parameter file for NVMCCalMode=0.
+//! # C options
 //!
-//! Rust extensions:
-//!   --nsteps <N>      SR optimisation steps  [default: value in modpara.def]
-//!   --out-dir <DIR>   Output directory       [default: <namelist parent dir>/output]
-//!   --seed <N>        RNG seed override      [default: RndSeed in modpara.def]
-//!   --nsmp <N>        Final averaging window [default: NSROptItrSmp]
-//!   --mode <MODE>     Sanity check real/cmp/fsz; a mismatch with the input is an error
-//!   --initial-def <auto|none|PATH> Starting parameter file [default: auto]
-//!   --physcal <PATH>  Alias of the positional fixed parameter file (NVMCCalMode=1)
-//!   --flush-interval, --opt-trans, --help, --version: long forms of -F, -o, -h, -v
+//! These follow `vmcmain.c:83-165` (getopt `bhm:oF:esv`).
 //!
-//! Environment:
-//!   MVMC_NSTEPS       Same as --nsteps (CLI flag takes precedence)
+//! - `-b` writes binary `_varbin_` parameter files.
+//! - `-F <N>` flushes the `_time_` and `_SRinfo` files every N steps (N ≥ 1).
+//! - `-o` enables optimised translations.
+//! - `-e` selects Expert mode.
+//! - `-s` selects Standard mode.
+//! - `-m <N>` splits the MPI world into N groups using the quotient and remainder
+//!   rule. Each group runs the same namelist in the directory on its line of
+//!   `<dirlist>` (#348). A subsequent `-e` or `-s` cancels MultiDef mode.
+//! - `-v` prints the version and exits.
+//! - `-h` prints usage and exits.
 //!
-//! Mirror of `extern/Julia-mVMC/examples/heisenberg_chain_real.jl` et al.
+//! # Rust extensions
+//!
+//! - `--nsteps <N>` overrides the SR step count (`NSROptItrStep` in `modpara.def`).
+//!   The CLI flag takes precedence over the `MVMC_NSTEPS` environment variable.
+//! - `--out-dir <DIR>` changes the default output directory `<namelist parent dir>/output`.
+//! - `--seed <N>` overrides `RndSeed` in `modpara.def`.
+//! - `--nsmp <N>` overrides the final averaging window `NSROptItrSmp`.
+//! - `--mode <MODE>` checks `real`, `cmp` or `fsz` against the input and rejects a mismatch.
+//! - `--initial-def <auto|none|PATH>` selects the starting parameter file (default `auto`).
+//! - `--physcal <PATH>` supplies the positional fixed parameter file for `NVMCCalMode=1`.
+//!
+//! The long forms of `-s`, `-e`, `-F`, `-o`, `-h` and `-v` are `--standard`,
+//! `--expert`, `--flush-interval`, `--opt-trans`, `--help` and `--version`.
 
 use std::path::{Path, PathBuf};
 use std::process;
