@@ -737,6 +737,28 @@ __device__ inline void opt_shift_dh(double* params, int ng, int dh_start,
   if(g!=0) for(int p=0;p<ng;++p) params[Stride*p]=__dadd_rn(params[Stride*p],g);
 }
 
+// Match the host rescale_amplitudes for each independent gauge block.
+// Only the exceptional path modifies the block before the final product.
+template <int Stride>
+__device__ inline double opt_gauge_scale(double* block, int count, double peak, double target) {
+  const double ratio = peak > 0.0 ? __ddiv_rn(target, peak) : 1.0;
+  if (isfinite(peak) && isfinite(ratio)) return ratio;
+  for (int i = 0; i < Stride * count; ++i)
+    if (!isfinite(block[i])) return ratio;
+
+  // Halving finite components bounds hypot by MAX/sqrt(2). Scaling up
+  // by 2^1022 brings even the smallest subnormal to 2^-52.
+  const double factor = isinf(peak) ? 0.5 : ldexp(1.0, 1022);
+  double scaled = 0.0;
+  for (int i = 0; i < count; ++i) {
+    double* z = block + Stride * i;
+    z[0] = __dmul_rn(z[0], factor);
+    if (Stride == 2) z[1] = __dmul_rn(z[1], factor);
+    scaled = fmax(scaled, Stride == 2 ? hypot(z[0], z[1]) : fabs(z[0]));
+  }
+  return __ddiv_rn(target, scaled);
+}
+
 // C 1.5 UpdateQPWeight (qp.c:232). QPFix is the fast index. Both
 // samplers receive the same normalized OptTrans tail, including its signs.
 __device__ inline void opt_update_weights(double* weights,const double* opt,
@@ -767,7 +789,7 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
   if(shift) {for(int p=0;p<gj;++p) average=__dadd_rn(average,params[p]);average/=gj;}
   // C rescales only Slater (Para + NProj + NRBM); RBM is left unchanged.
   for(int p=slater;p<trans;++p) largest=fmax(largest,fabs(params[p]));
-  double scale=largest>0?4.0/largest:1.0;
+  const double scale=opt_gauge_scale<1>(params+slater,trans-slater,largest,4.0);
   for(int p=0;p<gj;++p) params[p]=__dsub_rn(params[p],average);
   for(int p=0;p<nproj;++p) projection[p]=params[p];
   if(rbmw) for(int p=0;p<nrbm;++p) rbmw[p]=params[nproj+p];
@@ -778,7 +800,7 @@ extern "C" __global__ void opt_gauge(double* params,double* projection,
     double xmax=0;
     for(int i=0;i<nopt;++i) xmax=fmax(xmax,fabs(params[trans+i]));
     if(xmax>0) {
-      const double ratio=__ddiv_rn(1.0,xmax);
+      const double ratio=opt_gauge_scale<1>(params+trans,nopt,xmax,1.0);
       for(int i=0;i<nopt;++i) params[trans+i]=__dmul_rn(params[trans+i],ratio);
     }
     opt_update_weights(weights,params+trans,fix,nopt,nfix);

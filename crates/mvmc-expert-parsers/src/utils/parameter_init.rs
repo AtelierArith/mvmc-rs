@@ -292,11 +292,46 @@ pub fn sync_modified_parameter(data: &mut ExpertModeData, shift_correlations: bo
             xmax = abs_val;
         }
     }
-    if xmax > 0.0 {
-        let ratio = D_AMP_MAX / xmax;
-        for value in &mut data.slater_params {
-            *value *= ratio;
+    rescale_amplitudes(&mut data.slater_params, xmax, D_AMP_MAX);
+}
+
+/// Normalize OptTrans independently of the Slater gauge, including in GC mode.
+pub fn normalize_opt_trans(weights: &mut [Complex64]) {
+    let mut xmax = 0.0_f64;
+    for value in weights.iter() {
+        let amplitude = super::c_math::hypot(value.re, value.im);
+        if amplitude.is_nan() {
+            return;
         }
+        xmax = xmax.max(amplitude);
+    }
+    rescale_amplitudes(weights, xmax, 1.0);
+}
+
+fn rescale_amplitudes(values: &mut [Complex64], xmax: f64, target: f64) {
+    if xmax == 0.0 {
+        return;
+    }
+    let mut ratio = target / xmax;
+    // C 1.5.0 can lose a finite gauge to an overflowing norm or reciprocal
+    // (#1392). Keep the original quotient and multiplication in ordinary cases.
+    if (xmax.is_infinite() || ratio.is_infinite()) && values.iter().all(|z| z.is_finite()) {
+        // Halving bounds a finite complex norm by MAX / sqrt(2). At the
+        // other extreme even the smallest subnormal becomes 2^-52.
+        let scale = if xmax.is_infinite() {
+            0.5
+        } else {
+            1.0 / f64::MIN_POSITIVE
+        };
+        let mut peak = 0.0_f64;
+        for value in values.iter_mut() {
+            *value *= scale;
+            peak = peak.max(super::c_math::hypot(value.re, value.im));
+        }
+        ratio = target / peak;
+    }
+    for value in values {
+        *value *= ratio;
     }
 }
 
