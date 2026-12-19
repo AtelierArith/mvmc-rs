@@ -33,6 +33,13 @@ template <typename R> __device__ inline Cx<R> operator/(Cx<R> a, Cx<R> b) {
   }
 }
 
+// Keep FP64 small planes and reference fallbacks on the same range-safe
+// division as the resident panel and sampling refactor (#1383).
+template <> __device__ inline Cx<double> operator/(Cx<double> a, Cx<double> b) {
+  const rcx z = rc_div(rc(a.re, a.im), rc(b.re, b.im));
+  return {z.re, z.im};
+}
+
 template <typename T> struct Tr {  // real scalar
   typedef T R;
   __device__ static T make(R re, R) { return re; }

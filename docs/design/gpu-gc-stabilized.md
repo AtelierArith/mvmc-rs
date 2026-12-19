@@ -99,6 +99,43 @@ aggregates, including the effective sample count. The error bounds,
 powers and scales stay on the same CUDA engine across this boundary.
 There is no per-hop host transfer.
 
+### Pivot phase at the binary64 limit (#1391)
+
+The [shared CUDA routine](../../gpu/mvmc-gpu-cuda/src/resident_complex.cuh)
+normalizes each nonzero pivot before updating the Pfaffian phase. If the
+components are finite but their norm overflows, it halves both components,
+computes the phase at that scale and adds log(2) to the log magnitude.
+Ordinary pivots keep the original arithmetic, including tiny magnitudes
+below the sampler's additive floor. The operation uses registers in a
+running block. The CUDA tensor operations `abs_read` and `log_read` in
+tenferro 0.15 require host dispatch. No extra launch, transfer or
+synchronization is needed in the factorization.
+
+On RTX 3060, `gc_pl_base` at `649e7ffa` returned zero phase and −∞ log
+magnitude at the allowed key 17 (occupied orbitals 0 and 4) in both
+[four-site inputs](../../tests/fixtures/gc_811/README.md). The
+[tests](../../gpu/mvmc-gpu-cuda/src/grand_canonical/lanczos_scaled_tests.rs)
+replace the first Slater coefficient in a temporary restart. For an
+occupied pivot z the AP file uses z at fields 16–17 (one-based). The
+general file uses z/2 at fields 37–38 because the reversed entry has
+the opposite sign. At z = (1.5+1.5i) × 2^1023,
+the analytic phase is (1+i)/√2. The CPU log magnitude is
+709.8416044112122 before projection. The single doublon adds 0.08 for
+AP and zero for general. The canonical test supplies a packed plane to
+`stabilized_base` because canonical restart synchronization rescales
+the orbital coefficients. It checks zero and nonfinite controls as well.
+
+Run the CPU and CUDA regressions from the repository root.
+
+```sh
+cargo nextest run --locked --cargo-profile test-fast -p mvmc-core --lib \
+  -E 'test(finite_complex_pivot_keeps_phase_and_log)'
+cd gpu/mvmc-gpu-cuda
+cargo nextest run --locked --lib --run-ignored all --test-threads 1 \
+  --no-fail-fast --retries 0 \
+  -E 'test(scaled_phase) | test(gc_restarts_reach_a_finite_pivot)'
+```
+
 ## Four-site baseline on witch
 
 Use an available GPU and a CUDA toolkit library path. Example from the

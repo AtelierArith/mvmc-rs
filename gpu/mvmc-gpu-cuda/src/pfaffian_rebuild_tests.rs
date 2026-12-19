@@ -7,6 +7,9 @@ use num_complex::Complex64;
 use tenferro_ext::raw_exec::{with_raw_exec, Arg};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
+#[path = "pfaffian_extreme_tests.rs"]
+mod extreme;
+
 const SOURCE: &str = concat!(
     include_str!("pfaffian_panel.cuh"),
     "\n",
@@ -23,6 +26,18 @@ extern "C" __global__ void pfinv_reference_f64(double* a,double* w,double* out,d
 }
 extern "C" __global__ void pfinv_reference_c64(rcx* a,rcx* w,rcx* out,rcx* pf,int* st,int n) {
   PfinvComplexPanelOps::reference(a,w,out,pf,st,n);
+}
+// Exercise the sampling fallback on one 2x2 or 4x4 plane per walker.
+extern "C" __global__ void refactor_small(rcx* a,rcx* w,rcx* out,rcx* pf,int* valid,int n) {
+  __shared__ rcx work[16], vec[8];
+  const int rs[] = {0, 1, 2, 3};
+  const int q = blockIdx.x, base = q*n*n;
+  rc_refactor_walker(out+base,pf+q,valid+q,rs,a+base,n,1,n,w+base,work,vec);
+}
+extern "C" __global__ void pivot_probe(rcx* a,rcx*,rcx*,rcx*,int* st,int n) {
+  const int q = blockIdx.x;
+  const int pivot = rc_block_argmax(a+q*n*n,0,n);
+  if (threadIdx.x == 0) st[q] = pivot;
 }
 "#
 );
@@ -50,7 +65,7 @@ fn rebuild(
 ) -> (Vec<f64>, Vec<f64>, Vec<i32>) {
     let count = input.len() / (n * n * lanes);
     with_raw_exec(engine, "pfaffian.rebuild.probe", |exec| {
-        let module = crate::load_module(exec, SOURCE, &["pfinv_f64", "pfinv_c64"])?;
+        let module = crate::load_module(exec, SOURCE, &[kernel])?;
         let a = exec.alloc_f64(input.len())?;
         let w = exec.alloc_f64(input.len())?;
         let out = exec.alloc_f64(input.len())?;

@@ -41,20 +41,43 @@ __device__ __forceinline__ rcx rc_mul(rcx a, rcx b) {
 __device__ __forceinline__ rcx rc_scale(rcx a, double s) {
   return rc(__dmul_rn(a.re, s), __dmul_rn(a.im, s));
 }
+// Each Smith term is bounded by an input component because |r| <= 1.
+// A sum can still overflow, even for a finite quotient. Only then, halve
+// both sides before repeating the affected arithmetic (#1383).
+__device__ __forceinline__ rcx rc_smith_result(rcx x, rcx y, double u, double v) {
+  double re = __dadd_rn(x.re, y.re), im = __dsub_rn(x.im, y.im);
+  double d = __dadd_rn(u, v);
+  if (isinf(d) || isinf(re) || isinf(im)) {
+    x = rc_scale(x, 0.5);
+    y = rc_scale(y, 0.5);
+    re = __dadd_rn(x.re, y.re);
+    im = __dsub_rn(x.im, y.im);
+    d = __dadd_rn(__dmul_rn(u, 0.5), __dmul_rn(v, 0.5));
+  }
+  return rc(__ddiv_rn(re, d), __ddiv_rn(im, d));
+}
 __device__ inline rcx rc_div(rcx a, rcx b) {
   if (fabs(b.re) >= fabs(b.im)) {
-    const double r = __ddiv_rn(b.im, b.re), d = __dadd_rn(b.re, __dmul_rn(b.im, r));
-    return rc(__ddiv_rn(__dadd_rn(a.re, __dmul_rn(a.im, r)), d),
-              __ddiv_rn(__dsub_rn(a.im, __dmul_rn(a.re, r)), d));
+    const double r = __ddiv_rn(b.im, b.re);
+    return rc_smith_result(a, rc_scale(rc(a.im, a.re), r), b.re, __dmul_rn(b.im, r));
   }
-  const double r = __ddiv_rn(b.re, b.im), d = __dadd_rn(__dmul_rn(b.re, r), b.im);
-  return rc(__ddiv_rn(__dadd_rn(__dmul_rn(a.re, r), a.im), d),
-            __ddiv_rn(__dsub_rn(__dmul_rn(a.im, r), a.re), d));
+  const double r = __ddiv_rn(b.re, b.im);
+  return rc_smith_result(rc_scale(a, r), rc(a.im, a.re), __dmul_rn(b.re, r), b.im);
 }
 __device__ __forceinline__ double rc_abs1(rcx a) { return fabs(a.re) + fabs(a.im); }
 __device__ __forceinline__ double rc_abs(rcx a) { return hypot(a.re, a.im); }
 __device__ __forceinline__ bool rc_finite(rcx a) { return isfinite(a.re) && isfinite(a.im); }
 __device__ __forceinline__ bool rc_zero(rcx a) { return a.re == 0.0 && a.im == 0.0; }
+
+// The sampler caches log(|ip| + 1e-100). If the norm itself overflows
+// for finite components, halving makes it representable and the floor
+// is far below one ulp. Keep the original rounding for ordinary overlaps.
+__device__ inline double rc_log_ip(rcx ip) {
+  const double magnitude = rc_abs(ip);
+  if (isinf(magnitude) && rc_finite(ip))
+    return log(rc_abs(rc_scale(ip, 0.5))) + log(2.0);
+  return log(magnitude + 1e-100);
+}
 
 // Fixed-order warp reduction of both components; every lane receives the sum.
 __device__ inline rcx rc_warp_sum(rcx x) {
@@ -93,8 +116,11 @@ __device__ int rc_block_argmax(const rcx* x, int begin, int end) {
   double best = -1.0;
   int index = end, nonfinite = 0;
   for (int i = begin + tid; i < end; i += blockDim.x) {
-    const double v = rc_abs1(x[i]);
-    nonfinite |= !isfinite(v);
+    // Finite components can give an infinite IZAMAX score. Keep that
+    // score (including first-index ties) and reject only nonfinite entries.
+    const rcx z = x[i];
+    const double v = rc_abs1(z);
+    nonfinite |= !rc_finite(z);
     if (v > best) {
       best = v;
       index = i;
@@ -176,9 +202,18 @@ __device__ rcx rc_block_pfaffian_unblocked(rcx* A, int n, rcx* tau, rcx* u,
     const rcx pivot = A[k + (size_t)(k + 1) * n];
     if (tid == 0) {
       if (log_scale) {
-        const double a = rc_abs(pivot);
-        *log_scale += log(a);
-        s_pf = rc_mul(s_pf, rc(pivot.re / a, pivot.im / a));
+        // A finite pivot can have an unrepresentable norm (#1391). Halve
+        // both components for the phase and restore the factor in log space.
+        rcx z = pivot;
+        double a = rc_abs(z);
+        if (isinf(a) && rc_finite(z)) {
+          z = rc_scale(z, 0.5);
+          a = rc_abs(z);
+          *log_scale += log(a) + log(2.0);
+        } else {
+          *log_scale += log(a);
+        }
+        s_pf = rc_mul(s_pf, rc(z.re / a, z.im / a));
       } else {
         s_pf = rc_mul(s_pf, pivot);
       }
