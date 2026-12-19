@@ -229,6 +229,7 @@ pub(super) struct Device {
     pub(super) ops: DeviceBuffer,
     pub(super) values: DeviceBuffer,
     corrected: Option<corrected::Device>,
+    // [H, H²] or [H, H², H³] in one contiguous column per walker.
     pub(super) powers: DeviceBuffer,
     pub(super) tile: usize,
     pub(super) weighted: Option<WeightedRows>,
@@ -322,6 +323,7 @@ impl Device {
         let nt = model::lanczos_actions(data);
         let nd = measurement.operators.n_energy - nt;
         let grid = (w.div_ceil(128) as u32, 1, 1);
+        let power_count = 2 + usize::from(self.second_rows.is_some());
         let c = &state.buffers.energies;
         // Degrees one and two reuse the measured Green functions and H²
         // pair tiles. Only the cubic term needs another endpoint evaluation.
@@ -385,6 +387,7 @@ impl Device {
                     i(nt),
                     i(measurement.operators.terms()),
                     i(w),
+                    i(power_count),
                     p(&state.resident.error)?,
                     mask,
                 ],
@@ -436,6 +439,7 @@ impl Device {
                         i(first),
                         i(count),
                         i(w),
+                        i(power_count),
                         p(&state.resident.error)?,
                         mask,
                     ],

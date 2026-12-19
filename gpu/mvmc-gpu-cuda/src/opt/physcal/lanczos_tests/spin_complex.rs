@@ -93,7 +93,7 @@ fn lanczos_second_spin_complex_replays_exchange_packets_and_endpoint_powers() {
                 // Real exchange and Hund coefficients. Conjugate the
                 // endpoint ratio once as in C GreenFuncN, including H³.
                 let expected = (endpoint(&cpu, *row, k) / ip).conj();
-                let got = powers[(k - 1) * W + w];
+                let got = powers[3 * w + (k - 1)];
                 // Same four-site contraction budget as the real replay.
                 assert!(
                     (got - expected).norm() <= 2e-11 * expected.norm().max(1.),
@@ -101,7 +101,7 @@ fn lanczos_second_spin_complex_replays_exchange_packets_and_endpoint_powers() {
                 );
             }
         }
-        assert!(powers[2 * W..].iter().any(|z| z.im.abs() > 1e-5));
+        assert!(powers.chunks_exact(3).any(|h| h[2].im.abs() > 1e-5));
         Ok(())
     })
     .unwrap();

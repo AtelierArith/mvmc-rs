@@ -76,7 +76,7 @@ extern "C" __global__ void ls_green_sum(double* out, const double* local,
       rcx left=j<one || factored ? rc_conj(g[a]) : g[a];
       rcx moved=j<one || factored ? rc_conj(h[a]) : h[a];
       rcx v=factored?g[b]:rc(1.,0.);
-      rcx u=factored?h[b]:reinterpret_cast<const rcx*>(powers)[w];
+      rcx u=factored?h[b]:reinterpret_cast<const rcx*>(powers)[2*(size_t)w];
       // C vmccal.c calculateQCACAQDC weights the power before multiplying
       // by the direct two-body value. The other families weight the left side.
       if (j<one || factored) {
@@ -102,7 +102,7 @@ extern "C" __global__ void ls_green_sum(double* out, const double* local,
     if (weight==0.) continue;
     const double* g=local+(size_t)w*stride+energy;
     const double* h=hg+(size_t)w*greens;
-    double v=factored?g[b]:1., u=factored?h[b]:powers[w];
+    double v=factored?g[b]:1., u=factored?h[b]:powers[2*(size_t)w];
     double left=g[a], moved=h[a];
     if (j<one || factored) {
       left*=weight;

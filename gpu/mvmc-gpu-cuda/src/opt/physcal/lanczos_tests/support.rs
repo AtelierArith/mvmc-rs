@@ -8,7 +8,7 @@ fn accumulate(engine: &mut CudaEngine, powers: &[f64]) -> Vec<f64> {
         let input = exec.alloc_f64(powers.len())?;
         let output = exec.alloc_f64(lanczos::OUTPUT)?;
         let error = exec.alloc_bytes(4)?;
-        // SAFETY: one thread per moment, two walker planes, one window and
+        // SAFETY: one thread per moment, two powers per walker, one window and
         // 16 pairs of block sums after the 16 unweighted real moments.
         unsafe {
             exec.upload(exec.ptr(&input)?, powers)?;
@@ -47,23 +47,24 @@ fn lanczos_support_reports_all_c_outcomes_in_both_modes() {
         let fields: Vec<_> = line.split_whitespace().collect();
         let case = fields[0];
         let n: usize = fields[1].parse().unwrap();
-        let mut powers = vec![1.; 2 * n];
+        let mut powers = Vec::with_capacity(2 * n);
         let mut rows = Vec::new();
         for i in 0..n {
             // All moments remain finite. Only the support audit squares
             // the residual of the first block's M11 near 2^600.
-            powers[i] = match case {
+            let h1 = match case {
                 "invalid" if i < 8 => 2f64.powi(300),
                 "invalid" => 0.,
                 _ if i % 4 != 3 => 1.,
                 _ => -1.,
             };
-            powers[n + i] = match case {
+            let h2 = match case {
                 "mismatch" => 2.,
                 "noisy" if i < 8 => 5.,
                 _ => 1.,
             };
-            rows.push(record_support_sample_real(&[1., powers[i], powers[n + i]], 1.).unwrap());
+            powers.extend([h1, h2]);
+            rows.push(record_support_sample_real(&[1., h1, h2], 1.).unwrap());
         }
         let cpu = analyze_support(&rows, false);
         let sums = accumulate(&mut engine, &powers);

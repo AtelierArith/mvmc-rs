@@ -136,7 +136,7 @@ fn check_measurement(
         // just one bond and its reverse and never chains rank updates.
         close(
             "walker h1,h2",
-            &[powers[w], powers[w + WALKERS]],
+            &powers[2 * w..2 * w + 2],
             &[a, b],
             2e-11,
             2e-11,

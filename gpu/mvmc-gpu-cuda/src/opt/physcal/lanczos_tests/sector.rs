@@ -137,12 +137,15 @@ fn check_h2_without_hops(
             download::<f64>(exec, &m.lanczos.as_ref().unwrap().powers, 2 * 256)
         })
         .unwrap()
+        .chunks_exact(2)
+        .map(|h| h[1])
+        .collect::<Vec<_>>()
     };
     // The retained products are identical and in the same summation order.
     close(
         "projected H²",
-        &powers(backend, measured)[256..],
-        &powers(backend, &reduced)[256..],
+        &powers(backend, measured),
+        &powers(backend, &reduced),
         1e-13,
         1e-13,
     );

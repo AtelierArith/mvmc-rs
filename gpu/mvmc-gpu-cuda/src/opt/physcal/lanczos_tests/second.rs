@@ -269,7 +269,7 @@ fn repeat_endpoint_powers(case: &str) {
                 let ip = amplitude(&cpu, row);
                 for k in 1..=3 {
                     let expected = power(&cpu, row, k) / ip;
-                    let value = powers[(k - 1) * W + j];
+                    let value = powers[3 * j + (k - 1)];
                     assert!(
                         (value - expected).abs() <= 2e-11 * expected.abs().max(1.),
                         "walker {j}, H^{k}: {value} vs {expected}"
@@ -332,7 +332,7 @@ fn lanczos_second_diagonal_only_has_cubic_local_power_without_transfer_tiles() {
                 .map(|&i| 0.35 * f64::from(i + 1))
                 .sum();
             for (k, expected) in [d, d * d, d * d * d].into_iter().enumerate() {
-                assert_close(powers[k * N + j], expected, 1e-14, 1e-14, "diagonal power");
+                assert_close(powers[3 * j + k], expected, 1e-14, 1e-14, "diagonal power");
             }
         }
         let step = m.result(backend, &state)?.second.unwrap();

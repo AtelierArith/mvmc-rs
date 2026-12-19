@@ -135,7 +135,7 @@ extern "C" __global__ void ls_weighted_rows(double* out, double* weights, double
     double* row=rows+stride*((size_t)window*walkers+w);
     row[0]=0.;
     if (weights[w]==0.) continue;
-    const size_t a=(1+complex_mode)*(size_t)w, b=a+(1+complex_mode)*(size_t)walkers;
+    const size_t a=2*(1+complex_mode)*(size_t)w, b=a+(1+complex_mode);
     double h1=powers[a], h2=powers[b];
     double im1=complex_mode?powers[a+1]:0., im2=complex_mode?powers[b+1]:0.;
     if (!isfinite(h1) || !isfinite(im1)) {
@@ -237,10 +237,10 @@ __device__ double ls_diagonal(const int* x, int ns, const int* ops, const T* coe
   return d;
 }
 
-// Lane w owns both powers for one walker.
+// Lane w owns a column of two powers, or three for the second step.
 extern "C" __global__ void ls_begin(double* powers, const double* values, const double* coeff,
     const int* ops, const int* occ, int ns, int intra, int inter, int nd, int nt,
-    int stride, int walkers, const int* error, const double* mask) {
+    int stride, int walkers, int power_count, const int* error, const double* mask) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error || (mask && !mask[w])) return;
   const double* v=values+(size_t)w*stride;
@@ -267,8 +267,8 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
     }
     h2+=coeff[a]*(moved*v[a]);
   }
-  powers[w]=h1;
-  powers[walkers+w]=h2;
+  powers[(size_t)w*power_count]=h1;
+  powers[(size_t)w*power_count+1]=h2;
 }
 
 // Complex powers use the interleaved layout of opt_energy_terms_c.
@@ -276,7 +276,7 @@ extern "C" __global__ void ls_begin(double* powers, const double* values, const 
 // until the moment products. A spin flip can change both occupations.
 extern "C" __global__ void ls_begin_c(rcx* powers, const rcx* values, const rcx* coeff,
     const int* ops, const int* occ, int ns, int intra, int inter, int nd, int nt,
-    int stride, int walkers, const int* error, const double* mask) {
+    int stride, int walkers, int power_count, const int* error, const double* mask) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error || (mask && !mask[w])) return;
   const rcx* v=values+(size_t)w*stride;
@@ -289,8 +289,8 @@ extern "C" __global__ void ls_begin_c(rcx* powers, const rcx* values, const rcx*
     double moved=ls_diagonal(x,ns,ops,coeff,intra,inter,nd,ops+7*(size_t)a);
     h2=rc_add(h2,rc_mul(coeff[a],rc_scale(v[a],moved)));
   }
-  powers[w]=h1;
-  powers[walkers+w]=h2;
+  powers[(size_t)w*power_count]=h1;
+  powers[(size_t)w*power_count+1]=h2;
 }
 
 // C calHCA/calHCACA project the right operator before H acts. Testing the
@@ -310,10 +310,10 @@ __device__ bool ls_allowed(const int* x, int ns, int path, const int* op) {
 
 extern "C" __global__ void ls_add(double* powers, const double* pairs, const double* coeff,
     const int* ops, const int* occ, int ns, int path, int nd, int nt, int first, int count,
-    int walkers, const int* error, const double* mask) {
+    int walkers, int power_count, const int* error, const double* mask) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error || (mask && !mask[w])) return;
-  double sum=powers[walkers+w];
+  double sum=powers[(size_t)w*power_count+1];
   bool allowed=true;
   for (int i=0;i<count;++i) {
     int t=first+i;
@@ -323,16 +323,16 @@ extern "C" __global__ void ls_add(double* powers, const double* pairs, const dou
     if (!allowed) continue;
     sum+=coeff[t/nt]*(coeff[t%nt]*pairs[(size_t)w*count+i]);
   }
-  powers[walkers+w]=sum;
+  powers[(size_t)w*power_count+1]=sum;
 }
 
 // The intermediate sector restriction also applies to complex normal orbitals.
 extern "C" __global__ void ls_add_c(rcx* powers, const rcx* pairs, const rcx* coeff,
     const int* ops, const int* occ, int ns, int path, int nd, int nt, int first, int count,
-    int walkers, const int* error, const double* mask) {
+    int walkers, int power_count, const int* error, const double* mask) {
   int w=blockIdx.x*blockDim.x+threadIdx.x;
   if (w>=walkers || *error || (mask && !mask[w])) return;
-  rcx sum=powers[walkers+w];
+  rcx sum=powers[(size_t)w*power_count+1];
   bool allowed=true;
   for (int i=0;i<count;++i) {
     int t=first+i;
@@ -341,7 +341,7 @@ extern "C" __global__ void ls_add_c(rcx* powers, const rcx* pairs, const rcx* co
     if (!allowed) continue;
     sum=rc_add(sum,rc_mul(coeff[t/nt],rc_mul(coeff[t%nt],pairs[(size_t)w*count+i])));
   }
-  powers[walkers+w]=sum;
+  powers[(size_t)w*power_count+1]=sum;
 }
 
 // In QQQQ order j=10 holds H² and j=3 holds H times H. Store the block
@@ -367,15 +367,15 @@ extern "C" __global__ void ls_accumulate(double* out, const double* powers, int 
     if (weight==0.) continue;
     double term, im2=0.;
     if (complex_mode) {
-      const rcx* h=reinterpret_cast<const rcx*>(powers);
-      const rcx q[4]={rc(1.,0.),h[w],h[w],h[walkers+w]};
+      const rcx* h=reinterpret_cast<const rcx*>(powers)+2*(size_t)w;
+      const rcx q[4]={rc(1.,0.),h[0],h[0],h[1]};
       // C prints Re QQQQ. Its support test needs the full complex M02.
       term=rc_mul(rc_scale(rc_conj(q[2*(j/8)+(j/2)%2]),weight),q[2*((j/4)%2)+j%2]).re;
       // M02 is H², while QQQQ[10] contains its conjugate.
       im2=q[3].im;
       if (!weights && j==10) out[48]+=im2;
     } else {
-      double h1=powers[w], h2=powers[walkers+w];
+      double h1=powers[2*(size_t)w], h2=powers[2*(size_t)w+1];
       if (weights && !isfinite(h2)) continue;
       double q[4]={1,h1,h1,h2};
       term=weight*q[2*(j/8)+(j/2)%2]*q[2*((j/4)%2)+j%2];
