@@ -264,10 +264,14 @@ fn drift_failure_on_nonroot_stops_the_group_before_output() {
 #[test]
 #[ignore = "requires a live MPI launcher; run explicitly in the MPI verification environment"]
 fn multidef_drift_files_are_named_after_the_world_rank() {
-    for world in [3_usize, 4] {
-        let work = work_dir(&format!("multidef-{world}"));
+    for (world, short) in [(3_usize, false), (4, false), (4, true)] {
+        let work = work_dir(&format!("multidef-{world}-{short}"));
         for dir in ["a", "b"] {
-            prepare(&work.join(dir));
+            if short {
+                prepare_short_bin(&work.join(dir));
+            } else {
+                prepare(&work.join(dir));
+            }
             // `prepare` writes `<dir>/in`; a group runs in its own directory.
             for entry in fs::read_dir(work.join(dir).join("in")).unwrap().flatten() {
                 fs::copy(entry.path(), work.join(dir).join(entry.file_name())).unwrap();
@@ -288,10 +292,22 @@ fn multidef_drift_files_are_named_after_the_world_rank() {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() != short,
             "{world} ranks: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if short {
+            assert_ne!(
+                output.status.code(),
+                Some(124),
+                "MPI support audit timed out"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("support inconclusive"), "{stderr}");
+        }
+        if world == 4 {
+            check_support_groups(&work, short);
+        }
         let followers = if world == 3 { vec![1] } else { vec![1, 3] };
         for (dir, ranks) in [("a", vec![0]), ("b", vec![2]), (".", followers)] {
             let mut names: Vec<String> = fs::read_dir(work.join(dir))
@@ -305,5 +321,51 @@ fn multidef_drift_files_are_named_after_the_world_rank() {
             assert_eq!(names, expected, "{world} ranks, group {dir}");
         }
         let _ = fs::remove_dir_all(work);
+    }
+}
+
+#[cfg(feature = "mpi")]
+fn check_support_groups(work: &Path, short: bool) {
+    // C 1.5.0 fbe4d1da, MPICH 4.2.0. Two groups with two ranks
+    // each. Only sixteen pooled samples in a short bin fail strict support.
+    let (status, rows) = if short {
+        ("inconclusive", "16")
+    } else {
+        ("pass", "200")
+    };
+    for group in ["a", "b"] {
+        let out = work.join(group).join("output");
+        let first = fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
+        assert!(
+            first
+                .lines()
+                .next()
+                .unwrap()
+                .contains(&format!("mode=strict result={status} ")),
+            "{first}"
+        );
+        assert_eq!(
+            first.lines().nth(2).unwrap().split_whitespace().next(),
+            Some(rows)
+        );
+        assert_eq!(out.join("zvo_ls_support_002.dat").exists(), !short);
+    }
+    if short {
+        // Every rank closed the measured bin, then stopped before bin 2 and the final total.
+        for (rank, dir) in ["a", ".", "b", "."].into_iter().enumerate() {
+            let drift = fs::read_to_string(work.join(dir).join(drift_file_name(rank))).unwrap();
+            let rows: Vec<_> = drift.lines().filter(|s| !s.starts_with('#')).collect();
+            assert_eq!(rows.len(), 3, "{drift}");
+            let q: Vec<_> = rows[0].split_whitespace().collect();
+            assert_eq!(&q[..4], ["Q", "0", "8", "0"]);
+            // Both C maxima are below 1e-9. Use C's first drift count threshold.
+            assert!((0.0..1e-6).contains(&q[4].parse::<f64>().unwrap()));
+            let counts = if rank % 2 == 0 {
+                ["117", "20", "36"]
+            } else {
+                ["200", "44", "75"]
+            };
+            assert_eq!(&q[8..], counts);
+        }
     }
 }
