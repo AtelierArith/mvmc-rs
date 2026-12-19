@@ -41,13 +41,22 @@ __device__ __forceinline__ rcx rc_mul(rcx a, rcx b) {
 __device__ __forceinline__ rcx rc_scale(rcx a, double s) {
   return rc(__dmul_rn(a.re, s), __dmul_rn(a.im, s));
 }
+// The terms of Smith's denominator are each bounded by the larger
+// component of b, but their sum can overflow. Only in that case, halve
+// both terms and the numerator to preserve a finite reciprocal (#1383).
+__device__ __forceinline__ double rc_divisor(rcx& a, double x, double y) {
+  const double d = __dadd_rn(x, y);
+  if (!isinf(d)) return d;
+  a = rc_scale(a, 0.5);
+  return __dadd_rn(__dmul_rn(x, 0.5), __dmul_rn(y, 0.5));
+}
 __device__ inline rcx rc_div(rcx a, rcx b) {
   if (fabs(b.re) >= fabs(b.im)) {
-    const double r = __ddiv_rn(b.im, b.re), d = __dadd_rn(b.re, __dmul_rn(b.im, r));
+    const double r = __ddiv_rn(b.im, b.re), d = rc_divisor(a, b.re, __dmul_rn(b.im, r));
     return rc(__ddiv_rn(__dadd_rn(a.re, __dmul_rn(a.im, r)), d),
               __ddiv_rn(__dsub_rn(a.im, __dmul_rn(a.re, r)), d));
   }
-  const double r = __ddiv_rn(b.re, b.im), d = __dadd_rn(__dmul_rn(b.re, r), b.im);
+  const double r = __ddiv_rn(b.re, b.im), d = rc_divisor(a, __dmul_rn(b.re, r), b.im);
   return rc(__ddiv_rn(__dadd_rn(__dmul_rn(a.re, r), a.im), d),
             __ddiv_rn(__dsub_rn(__dmul_rn(a.im, r), a.re), d));
 }
@@ -55,6 +64,16 @@ __device__ __forceinline__ double rc_abs1(rcx a) { return fabs(a.re) + fabs(a.im
 __device__ __forceinline__ double rc_abs(rcx a) { return hypot(a.re, a.im); }
 __device__ __forceinline__ bool rc_finite(rcx a) { return isfinite(a.re) && isfinite(a.im); }
 __device__ __forceinline__ bool rc_zero(rcx a) { return a.re == 0.0 && a.im == 0.0; }
+
+// The sampler caches log(|ip| + 1e-100). If the norm itself overflows
+// for finite components, halving makes it representable and the floor
+// is far below one ulp. Keep the original rounding for ordinary overlaps.
+__device__ inline double rc_log_ip(rcx ip) {
+  const double magnitude = rc_abs(ip);
+  if (isinf(magnitude) && rc_finite(ip))
+    return log(rc_abs(rc_scale(ip, 0.5))) + log(2.0);
+  return log(magnitude + 1e-100);
+}
 
 // Fixed-order warp reduction of both components; every lane receives the sum.
 __device__ inline rcx rc_warp_sum(rcx x) {
@@ -93,8 +112,11 @@ __device__ int rc_block_argmax(const rcx* x, int begin, int end) {
   double best = -1.0;
   int index = end, nonfinite = 0;
   for (int i = begin + tid; i < end; i += blockDim.x) {
-    const double v = rc_abs1(x[i]);
-    nonfinite |= !isfinite(v);
+    // Finite components can give an infinite IZAMAX score. Keep that
+    // score (including first-index ties) and reject only nonfinite entries.
+    const rcx z = x[i];
+    const double v = rc_abs1(z);
+    nonfinite |= !rc_finite(z);
     if (v > best) {
       best = v;
       index = i;

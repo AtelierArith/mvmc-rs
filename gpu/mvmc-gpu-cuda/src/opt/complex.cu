@@ -69,7 +69,7 @@ extern "C" __global__ void opt_initial_commit_c(int* pending, const int* candida
     inv[base + k] = rc_neg(out[base + k]);
   for (int q = threadIdx.x; q < nq; q += blockDim.x) pf[w * nq + q] = newpf[w * nq + q];
   if (!threadIdx.x) {
-    logip[w] = log(rc_abs(ip) + 1e-100);
+    logip[w] = rc_log_ip(ip);
     aw[w] = 0;
     pending[w] = 0;
   }
