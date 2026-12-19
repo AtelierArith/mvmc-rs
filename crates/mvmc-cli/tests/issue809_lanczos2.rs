@@ -97,6 +97,9 @@ fn check(case: &str, strict_mismatch: bool) {
         support,
     );
     if strict_mismatch {
+        for suffix in ["out", "var", "ls2_out", "ls2_moment"] {
+            assert!(!output.join(format!("zvo_{suffix}_001.dat")).exists());
+        }
         return;
     }
     let file = "zvo_ls2_moment_001.dat";
@@ -149,4 +152,71 @@ fn step_two_complex_exchange_matches_c() {
 #[test]
 fn step_two_exchange_fails_strict_support_audit() {
     check("spin", true);
+}
+
+#[test]
+fn empty_hamiltonian_stops_at_second_solve_with_or_without_files() {
+    // Replayed with C 1.5.0 fbe4d1da. A zero Hamiltonian passes support
+    // but gives a vanishing diagonal for the shifted H|psi> vector.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+    let work = Work(std::env::temp_dir().join(format!("mvmc-1337-{}", std::process::id())));
+    fs::create_dir(&work.0).unwrap();
+    for name in [
+        "locspn.def",
+        "gutzwilleridx.def",
+        "orbitalidx.def",
+        "qptransidx.def",
+    ] {
+        fs::copy(fixture.join(name), work.0.join(name)).unwrap();
+    }
+    fs::write(
+        work.0.join("namelist.def"),
+        "ModPara modpara.def\n\
+         LocSpin locspn.def\n\
+         Gutzwiller gutzwilleridx.def\n\
+         Orbital orbitalidx.def\n\
+         TransSym qptransidx.def\n",
+    )
+    .unwrap();
+    let controls = fs::read_to_string(fixture.join("corrected/modpara.def")).unwrap();
+    fs::write(
+        work.0.join("modpara.def"),
+        controls
+            .replace("NLanczosMode 2", "NLanczosMode 1")
+            .replace("NLanczosStep 1", "NLanczosStep 2")
+            .replace("NDataQtySmp    1", "NDataQtySmp 2"),
+    )
+    .unwrap();
+    let prepare = || {
+        mvmc_core::prepare_phys_cal_from_namelist(
+            work.0.join("namelist.def"),
+            fixture.join("zqp_opt.dat"),
+            "real",
+            Some(2468),
+        )
+        .unwrap()
+    };
+    let output = work.0.join("output");
+    let expected = "Error: Lanczos2 output failed: Lanczos2 shifted overlap has a \
+                    non-positive diagonal (LAPACK info=0).";
+    assert_eq!(mvmc_core::vmc_phys_cal(prepare()).unwrap_err(), expected);
+    assert_eq!(
+        mvmc_core::vmc_phys_cal_to_dir(prepare(), &output).unwrap_err(),
+        expected
+    );
+    assert!(fs::read_to_string(output.join("zvo_ls_support_001.dat"))
+        .unwrap()
+        .contains("result=pass"));
+    for suffix in ["out", "var", "ls2_out", "ls2_moment"] {
+        let path = output.join(format!("zvo_{suffix}_001.dat"));
+        assert_eq!(
+            fs::metadata(path).unwrap().len() == 0,
+            suffix.starts_with("ls2")
+        );
+    }
+    assert!(fs::read_dir(&output).unwrap().all(|f| !f
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with("_002.dat")));
 }

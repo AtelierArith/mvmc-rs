@@ -876,6 +876,7 @@ impl Measurement {
             &output,
             weight,
             report,
+            || {},
         ) {
             Ok((first, second)) => {
                 result.lanczos = first;
@@ -950,6 +951,7 @@ impl Measurement {
         output: &[f64],
         weight: f64,
         report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+        on_second_failure: impl FnOnce(),
     ) -> Result<(Option<FirstStep>, Option<SecondStep>), String> {
         let Some(ls) = &self.lanczos else {
             return Ok((None, None));
@@ -961,7 +963,15 @@ impl Measurement {
             .ok_or("invalid NLanczosSupportMode")?;
         let sums = &output[self.lanczos_offset..];
         if m.lanczos_step == 2 {
-            let second = second::finish(index, mode, samples, sums, !state.model.complex, report)?;
+            let second = second::finish(
+                index,
+                mode,
+                samples,
+                sums,
+                !state.model.complex,
+                report,
+                on_second_failure,
+            )?;
             return Ok((None, Some(second)));
         }
         let count = if weighted_lanczos {

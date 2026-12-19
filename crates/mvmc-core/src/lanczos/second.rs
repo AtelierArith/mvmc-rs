@@ -411,10 +411,7 @@ fn solve(m: &Moment, basis_shift: f64, real: bool) -> Result<Estimate, SolveFail
     })
 }
 
-/// Solve the second-step generalized eigenproblem and format C's
-/// `ls2_out` and `ls2_moment` files, in that order. Supply normalized
-/// column-major Gram moments of the powers of `H - shift`.
-pub fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String, String), String> {
+fn solution(moment: &Moment, shift: f64, real: bool) -> Result<(Moment, Estimate), String> {
     let m = if real {
         moment.map(|z| C::from(z.re))
     } else {
@@ -423,6 +420,19 @@ pub fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String, String
     let result = solve(&m, shift, real).map_err(|SolveFailure(reason, info)| {
         format!("Error: Lanczos2 output failed: {reason} (LAPACK info={info}).")
     })?;
+    Ok((m, result))
+}
+
+/// Output-free runs still stop on the same failed solve as C.
+pub(crate) fn validate_solution(moment: &Moment, shift: f64, real: bool) -> Result<(), String> {
+    solution(moment, shift, real).map(|_| ())
+}
+
+/// Solve the second-step generalized eigenproblem and format C's
+/// `ls2_out` and `ls2_moment` files, in that order. Supply normalized
+/// column-major Gram moments of the powers of `H - shift`.
+pub fn output(moment: &Moment, shift: f64, real: bool) -> Result<(String, String), String> {
+    let (m, result) = solution(moment, shift, real)?;
     let mut out = String::from(concat!(
         "# mVMC ls2_out v1 E sigma2_over_E2 c0_re c0_im c1_re c1_im c2_re c2_im ",
         "alpha1_re alpha1_im alpha2_re alpha2_im solve_flag epsilon shift ",
