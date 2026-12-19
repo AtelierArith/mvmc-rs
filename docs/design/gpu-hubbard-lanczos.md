@@ -591,3 +591,25 @@ scope had zero uploads or downloads and one terminal synchronization.
 Both support audits passed. Both paths use the same host solver. These
 are deterministic checks of a short supplied tape. They do not establish
 equilibrated means, A100 performance or statistical agreement with a C run.
+
+## Empty Hamiltonian and first-step failure (#1336)
+
+C 1.5.0 (`fbe4d1da`) accepts a Hamiltonian with no terms. For an
+independent check, overlay the definitions from
+[`guide_809/corrected`](../../tests/fixtures/guide_809/corrected)
+on the [base input](../../tests/fixtures/guide_809), remove the Trans
+and CoulombIntra declarations, and keep the base `zqp_opt.dat`.
+Use two bins of 256 samples with strict support. Test modes 1 and 2,
+with and without the three Green requests. Run the C executable with
+`-e namelist.def zqp_opt.dat` and one or two MPI ranks matching
+NSplitSize. For CUDA use `resident-physcal namelist.def zqp_opt.dat OUT
+--c-bins --walkers 64` with the same split size.
+
+In all eight cases on Linux x86_64 with MPICH 4.2.0 and on RTX 3060,
+the first bin passes support and the singular alpha solve stops the run.
+The ordinary result retains zero energy and second moment, undefined
+normalized variance and any requested Green functions. The Lanczos
+result files are empty. Rust stops before opening bin two. C can truncate
+the next bin when MPI_Abort returns on MPICH
+([upstream report and standalone reproducer](https://github.com/tmisawa/Julia-mVMC/issues/144)).
+The CUDA tests matching `empty_hamiltonian` check these boundaries.

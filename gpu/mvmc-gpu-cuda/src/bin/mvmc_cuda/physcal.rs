@@ -1245,6 +1245,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA for empty-H first-step diagnostics"]
+    fn lanczos_c_bins_empty_hamiltonian() {
+        empty_hamiltonian_bins(1);
+    }
+
+    #[cfg(feature = "two-gpu-tests")]
+    #[test]
+    #[ignore = "requires two CUDA devices for empty-H first-step diagnostics"]
+    fn two_gpu_lanczos_c_bins_empty_hamiltonian() {
+        empty_hamiltonian_bins(2);
+    }
+
+    fn empty_hamiltonian_bins(split: usize) {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+        let dir = std::env::temp_dir().join(format!("gpu-zero-h-{split}-{}", std::process::id()));
+        copy_corrected_input(&fixture, &dir);
+        let input = dir.join("namelist.def");
+        let names = fs::read_to_string(&input).unwrap();
+        let controls = dir.join("modpara.def");
+        let text = fs::read_to_string(&controls)
+            .unwrap()
+            .replace("NSplitSize     1", &format!("NSplitSize {split}"))
+            .replace("NDataQtySmp    1", "NDataQtySmp 2");
+        for mode in [1, 2] {
+            fs::write(
+                &controls,
+                text.replace("NLanczosMode 2", &format!("NLanczosMode {mode}")),
+            )
+            .unwrap();
+            for greens in [false, true] {
+                let list = names
+                    .lines()
+                    .filter(|line| {
+                        !matches!(
+                            line.split_whitespace().next(),
+                            Some("Trans" | "CoulombIntra")
+                        ) && (greens || !line.contains("BodyG"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                fs::write(&input, list + "\n").unwrap();
+                let out = dir.join(format!("out-{mode}-{greens}"));
+                let error = run(&[
+                    input.clone().into(),
+                    fixture.join("zqp_opt.dat").into(),
+                    out.clone().into(),
+                    "--c-bins".into(),
+                    "--walkers".into(),
+                    "64".into(),
+                ])
+                .unwrap_err();
+                assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+                let report = fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
+                assert!(report.contains("result=pass"));
+                assert_eq!(bin_numbers(&out, "ls_support", 1)[0] as usize, 256);
+                let values = bin_numbers(&out, "out", 1);
+                // No summands in E or H². Allow roundoff at unit scale.
+                // The normalized variance is undefined (0/0).
+                assert!(values[..3].iter().all(|x| x.abs() <= f64::EPSILON));
+                assert!(values[3].is_nan());
+                assert!(out.join("zvo_var_001.dat").is_file());
+                assert_eq!(out.join("zvo_cisajs_001.dat").exists(), greens);
+                for suffix in ["out", "qqqq", "cisajs", "cisajscktalt", "cisajscktaltex"] {
+                    let file = out.join(format!("zvo_ls_{suffix}_001.dat"));
+                    if mode == 2 || matches!(suffix, "out" | "qqqq") {
+                        assert_eq!(fs::metadata(file).unwrap().len(), 0);
+                    } else {
+                        assert!(!file.exists());
+                    }
+                }
+                // Do not reproduce the C/MPICH fallthrough (Julia-mVMC #144).
+                assert!(fs::read_dir(&out).unwrap().all(|f| !f
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with("_002.dat")));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires CUDA for first-step coefficient failure"]
     fn lanczos_rank_one_cli_retains_ordinary_bin() {
         // C 1.5.0 vmcmain.c writes the ordinary bin before the solve.

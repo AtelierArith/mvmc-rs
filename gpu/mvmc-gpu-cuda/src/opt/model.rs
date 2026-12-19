@@ -914,7 +914,6 @@ impl Model {
                 || (nrbm != 0 && (!complex || m.lanczos_step != 1))
                 || data.independent_lanczos()
                 || !data.n_body_inter_all.is_empty()
-                || energies.is_empty()
                 || nt.checked_mul(nt).is_none_or(|n| n > i32::MAX as usize)
             {
                 return Err("resident GPU Lanczos supports RBM only with complex normal orbitals at the first step. Normal orbitals support first-step modes 1 and 2, and second-step hopping or pure-spin exchange in mode 1. BackFlow and general orbitals require mode 1 with diagonal and Transfer terms. General orbitals require path 0.".into());
