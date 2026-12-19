@@ -41,6 +41,7 @@ pub struct SlaterElmFlat<T> {
     data: TypedTensor<T>,
     n_qp_full: usize,
     n_site2: usize, // 2 * n_site
+    real_skew: std::sync::OnceLock<bool>,
 }
 
 impl<T: TensorScalar + Default> SlaterElmFlat<T> {
@@ -55,6 +56,7 @@ impl<T: TensorScalar + Default> SlaterElmFlat<T> {
             .expect("SlaterElmFlat shape and data length must match"),
             n_qp_full,
             n_site2,
+            real_skew: Default::default(),
         }
     }
 }
@@ -118,6 +120,7 @@ impl<T: TensorScalar> SlaterElmFlat<T> {
 
     /// Mutably borrow the whole backing storage.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.real_skew.take();
         self.data
             .host_data_mut()
             .expect("SlaterElmFlat::as_mut_slice requires host-backed storage")
@@ -140,6 +143,25 @@ impl<T: TensorScalar> SlaterElmFlat<T> {
     }
 }
 
+impl SlaterElmFlat<f64> {
+    /// Only skew planes allow a proposal dot product to use the opposite
+    /// column. Arbitrary tables can be supplied via the public setters.
+    pub(crate) fn skew_for_proposals(&self) -> bool {
+        *self.real_skew.get_or_init(|| {
+            let n = self.n_site2;
+            n > 0
+                && self.as_slice().chunks_exact(n * n).all(|a| {
+                    (0..n).all(|j| {
+                        (0..=j).all(|i| {
+                            let x = a[i + n * j];
+                            x.is_finite() && x == -a[j + n * i]
+                        })
+                    })
+                })
+        })
+    }
+}
+
 impl<T: TensorScalar> Clone for SlaterElmFlat<T> {
     fn clone(&self) -> Self {
         Self {
@@ -149,6 +171,7 @@ impl<T: TensorScalar> Clone for SlaterElmFlat<T> {
                 .expect("SlaterElmFlat requires host-backed tenferro storage"),
             n_qp_full: self.n_qp_full,
             n_site2: self.n_site2,
+            real_skew: self.real_skew.clone(),
         }
     }
 }
