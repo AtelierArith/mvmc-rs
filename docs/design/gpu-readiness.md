@@ -923,9 +923,9 @@ or difference overflows. For a norm that overflows despite finite
 components, the sampler computes the log of the half-scaled overlap and
 adds log(2). Initialization, proposal, refactor and commit use the same
 log function. The projection order and ordinary arithmetic stay unchanged.
-The host calls tenferro 0.15's CUDA
+The tenferro 0.15 CUDA API exposes
 [`TensorElementwise::div_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.0/crates/tenferro-gpu/src/cuda/structural.rs#L4828)
-on device tensors. It cannot divide register values inside an executing
+for host calls on device tensors. It cannot divide register values inside an executing
 CUDA block, so the kernels share `rc_div` in the existing tenferro raw
 session.
 
