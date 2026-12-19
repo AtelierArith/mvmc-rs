@@ -189,9 +189,12 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     /// Finite-value predicate of a `[P]` `T` tensor, as bool `[P]`.
     fn is_finite(&mut self, t: &Tensor) -> R<Tensor> {
-        let mag = t.abs(self.s())?;
-        let max = self.fullf(&[self.p], f64::MAX)?;
-        self.cmp(&mag, &max, CompareDir::Le)
+        // Match Tr::finite in pfaffian_batched.cu. Each finite component
+        // subtracts to zero, while NaN and either infinity yield NaN.
+        // A complex modulus can overflow even when both components fit.
+        let diff = self.sub(t, t)?;
+        let zero = self.full(&[self.p], 0.)?;
+        self.cmp(&diff, &zero, CompareDir::Eq)
     }
 
     // ----- stage 1: LTL^T ----------------------------------------------------------------
@@ -611,5 +614,44 @@ mod tests {
         }
         check::<f64>(512);
         check::<Complex64>(256);
+    }
+
+    #[test]
+    fn finiteness_checks_each_pfaffian_component() {
+        fn check<T: PfScalar>(values: &[T], expected: &[bool]) {
+            let mut engine = CpuEngine::serial();
+            let mut ops = Ops::<T> {
+                sess: &mut engine,
+                ops: 0,
+                n: 6,
+                p: values.len(),
+                _marker: PhantomData,
+            };
+            let pf = Tensor::from_vec_col_major([values.len()], values.to_vec()).unwrap();
+            let finite = ops.is_finite(&pf).unwrap();
+            assert_eq!(finite.as_slice::<bool>().unwrap(), expected);
+        }
+        check(
+            &[
+                f64::MAX,
+                -f64::MAX,
+                -0.,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            &[true, true, true, false, false, false],
+        );
+        check(
+            &[
+                Complex64::new(f64::MAX, -f64::MAX),
+                Complex64::new(f64::NAN, 1.),
+                Complex64::new(1., f64::NAN),
+                Complex64::new(f64::INFINITY, 1.),
+                Complex64::new(1., f64::NEG_INFINITY),
+                Complex64::new(-0., 0.),
+            ],
+            &[true, false, false, false, false, true],
+        );
     }
 }
