@@ -298,9 +298,10 @@ struct Geometry {
 }
 
 fn reciprocal(engine: &mut CpuEngine, direct: &[[f64; 3]; 3]) -> Result<[[f64; 3]; 3], Error> {
-    // The columns of transpose(direct) are the three contiguous Rust rows.
+    // B = (Aᵀ)⁻¹. Both matrices store contiguous lattice vectors [vector][component].
     let error = || Error::Other("singular lattice vectors in geometry file".to_string());
     let view = TypedTensorView::from_col_major(&[3, 3], direct.as_flattened())
+        .and_then(|a| a.transpose_view([1, 0]))
         .map_err(|e| Error::Other(e.to_string()))?;
     let inverse = view.inv(engine).map_err(|_| error())?;
     let data = inverse
@@ -309,8 +310,8 @@ fn reciprocal(engine: &mut CpuEngine, direct: &[[f64; 3]; 3]) -> Result<[[f64; 3
     if !data.iter().all(|x| x.is_finite()) {
         return Err(error());
     }
-    Ok(std::array::from_fn(|i| {
-        std::array::from_fn(|j| data[i + 3 * j])
+    Ok(std::array::from_fn(|j| {
+        std::array::from_fn(|i| data[i + 3 * j])
     }))
 }
 
@@ -337,23 +338,20 @@ fn read_geometry(
     let ints = |rec: &mut Records, n: usize| -> Result<Vec<i64>, Error> {
         rec.read(n)?.iter().map(|t| parse_int(t, &name)).collect()
     };
-    // direct[c][v]: component c of lattice vector v (Fortran direct(1:3, v)).
+    // direct[v][c]: component c of lattice vector v (Fortran direct(1:3, v)).
     let mut direct = [[0.0f64; 3]; 3];
-    for v in 0..3 {
-        let row = reals(&mut rec, 3)?;
-        for c in 0..3 {
-            direct[c][v] = row[c];
-        }
+    for column in &mut direct {
+        column.copy_from_slice(&reals(&mut rec, 3)?);
     }
     con.list(|r| {
         r.str("    Direct LATTICE VECTOR :");
     })?;
-    for v in 0..3 {
+    for column in &direct {
         con.line(&format!(
             "    {}{}{}",
-            fmt_f(15, 10, direct[0][v]),
-            fmt_f(15, 10, direct[1][v]),
-            fmt_f(15, 10, direct[2][v])
+            fmt_f(15, 10, column[0]),
+            fmt_f(15, 10, column[1]),
+            fmt_f(15, 10, column[2])
         ))?;
     }
     let phase_deg = reals(&mut rec, 3)?;
@@ -370,23 +368,20 @@ fn read_geometry(
     for c in 0..3 {
         phase0[c] = phase_deg[c] * std::f64::consts::PI / 180.0;
     }
-    // box[c][v]: component c of supercell vector v (Fortran box(1:3, v)).
+    // boxm[v][c]: component c of supercell vector v (Fortran box(1:3, v)).
     let mut boxm = [[0i64; 3]; 3];
-    for v in 0..3 {
-        let row = ints(&mut rec, 3)?;
-        for c in 0..3 {
-            boxm[c][v] = row[c];
-        }
+    for column in &mut boxm {
+        column.copy_from_slice(&ints(&mut rec, 3)?);
     }
     con.list(|r| {
         r.str("    Supercell Index :");
     })?;
-    for v in 0..3 {
+    for column in &boxm {
         con.line(&format!(
             "{}{}{}",
-            fmt_i(8, boxm[0][v]),
-            fmt_i(8, boxm[1][v]),
-            fmt_i(8, boxm[2][v])
+            fmt_i(8, column[0]),
+            fmt_i(8, column[1]),
+            fmt_i(8, column[2])
         ))?;
     }
     // R-vector and orbital index.
@@ -461,12 +456,12 @@ fn read_geometry(
     con.list(|r| {
         r.str("    Reciplocal lattice vector :");
     })?;
-    for j in 0..3 {
+    for column in &recipr {
         con.line(&format!(
             "    {}{}{}",
-            fmt_f(15, 10, recipr[0][j]),
-            fmt_f(15, 10, recipr[1][j]),
-            fmt_f(15, 10, recipr[2][j])
+            fmt_f(15, 10, column[0]),
+            fmt_f(15, 10, column[1]),
+            fmt_f(15, 10, column[2])
         ))?;
     }
     // Move each R-vector to the nearest images (periodic boundary conditions).
@@ -485,13 +480,13 @@ fn read_geometry(
                     let mut irv0 = [0i64; 3];
                     for c in 0..3 {
                         irv0[c] = irv1[ir][c]
-                            + (boxm[c][0] * ii[0] + boxm[c][1] * ii[1] + boxm[c][2] * ii[2]);
+                            + (boxm[0][c] * ii[0] + boxm[1][c] * ii[1] + boxm[2][c] * ii[2]);
                     }
                     let mut rrv = [0.0f64; 3];
                     for c in 0..3 {
-                        rrv[c] = direct[c][0] * irv0[0] as f64
-                            + direct[c][1] * irv0[1] as f64
-                            + direct[c][2] * irv0[2] as f64;
+                        rrv[c] = direct[0][c] * irv0[0] as f64
+                            + direct[1][c] * irv0[1] as f64
+                            + direct[2][c] * irv0[2] as f64;
                     }
                     let lenrv = (rrv[0] * rrv[0] + rrv[1] * rrv[1] + rrv[2] * rrv[2]).sqrt();
                     if lenrv < lenrv0 - 1.0e-6 {
@@ -1091,7 +1086,7 @@ fn output_cor(
         }
         let mut dk_cart = [0.0f64; 3];
         for i in 0..3 {
-            dk_cart[i] = g.recipr[i][0] * dk[0] + g.recipr[i][1] * dk[1] + g.recipr[i][2] * dk[2];
+            dk_cart[i] = g.recipr[0][i] * dk[0] + g.recipr[1][i] * dk[1] + g.recipr[2][i] * dk[2];
         }
         let klength = (dk_cart[0] * dk_cart[0] + dk_cart[1] * dk_cart[1] + dk_cart[2] * dk_cart[2])
             .sqrt()
@@ -1301,8 +1296,8 @@ fn output_cor(
         rec.int(norb as i64);
         text.push_str(&rec.finish());
         text.push('\n');
-        for j in 0..3 {
-            text.push_str(&single(&[g.recipr[0][j], g.recipr[1][j], g.recipr[2][j]]));
+        for column in &g.recipr {
+            text.push_str(&single(column));
         }
         for iorb in 0..norb {
             for ik in ikk..nk {
@@ -1390,6 +1385,25 @@ mod tests {
                         <= 8. * f64::EPSILON * expected_err.norm().max(1.)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn honeycomb_reciprocal_vectors_are_contiguous_columns() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/greenr2k/honeycomb_mvmc/inputs");
+        let mut engine = CpuEngine::serial();
+        let mut con = Console {
+            out: &mut Vec::new(),
+        };
+        let geometry = read_geometry(&mut engine, &dir, "geometry.dat", 8, &mut con).unwrap();
+        // Dual to (1,0,0), (1/2,√3/2,0), (0,0,1). The off-diagonal
+        // component distinguishes a stored column from a strided vector.
+        let y = 1. / 3_f64.sqrt();
+        let expected = [1., -y, 0., 0., 2. * y, 0., 0., 0., 1.];
+        for (&got, want) in geometry.recipr.as_flattened().iter().zip(expected) {
+            // Allow the input rounding and a well-conditioned 3×3 solve.
+            assert!((got - want).abs() <= 8. * f64::EPSILON);
         }
     }
 

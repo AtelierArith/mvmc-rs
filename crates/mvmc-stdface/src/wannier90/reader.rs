@@ -106,10 +106,16 @@ impl<'a> Reader<'a> {
     pub(super) fn geometry(
         &mut self,
         cells: i32,
-        direct: &mut [[f64; 3]; 3],
+        direct: &mut crate::vals::Mat3<f64>,
     ) -> Parsed<Vec<[f64; 3]>> {
-        for v in direct {
-            *v = self.point("nonfinite lattice vector")?;
+        for i in 0..3 {
+            for (j, component) in self
+                .point("nonfinite lattice vector")?
+                .into_iter()
+                .enumerate()
+            {
+                direct[(i, j)] = component;
+            }
         }
         let sites = self.positive()?;
         if cells <= 0 || sites.checked_mul(cells).is_none() || sites.checked_mul(sites).is_none() {
@@ -219,4 +225,16 @@ fn shuffled_pairs_fill_complex_columns() {
         assert!((value.re - re).abs() <= f64::EPSILON);
         assert!((value.im - im).abs() <= f64::EPSILON);
     }
+}
+
+#[test]
+fn geometry_preserves_record_order_in_column_major_storage() {
+    let mut reader = Reader {
+        rest: b"1 2 3\n0 4 5\n0 0 6\n1\n0 0 0\n",
+        line: 0,
+    };
+    let mut direct = crate::vals::Mat3::filled(f64::NAN);
+    reader.geometry(1, &mut direct).unwrap();
+    // The values are parsed input tokens, with no computed quantities.
+    assert_eq!(direct.as_slice(), &[1., 0., 0., 2., 4., 0., 3., 5., 6.]);
 }

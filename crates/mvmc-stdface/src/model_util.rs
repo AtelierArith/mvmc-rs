@@ -8,7 +8,7 @@ use crate::cexpr;
 use crate::cfmt;
 use crate::out::{exit, Out, Res};
 use crate::outf;
-use crate::vals::{Square, StdIntList, NAN_I};
+use crate::vals::{Mat3, Square, StdIntList, NAN_I};
 
 const DEFAULT_TAG: &str = "  ######  DEFAULT VALUE IS USED  ######";
 
@@ -381,7 +381,7 @@ pub fn fold_site(s: &StdIntList, icell_v: [i32; 3]) -> ([i32; 3], [i32; 3]) {
     let mut frac = [0i32; 3];
     for ii in 0..3 {
         for jj in 0..3 {
-            frac[ii] += s.rbox[ii][jj] * icell_v[jj];
+            frac[ii] += s.rbox[(ii, jj)] * icell_v[jj];
         }
     }
     let mut n_box = [0i32; 3];
@@ -394,7 +394,7 @@ pub fn fold_site(s: &StdIntList, icell_v: [i32; 3]) -> ([i32; 3], [i32; 3]) {
     let mut fold = [0i32; 3];
     for ii in 0..3 {
         for jj in 0..3 {
-            fold[ii] += s.box_[jj][ii] * frac[jj];
+            fold[ii] += s.box_[(jj, ii)] * frac[jj];
         }
         fold[ii] = (fold[ii] + s.NCell * 1000) / s.NCell - 1000;
     }
@@ -404,7 +404,7 @@ pub fn fold_site(s: &StdIntList, icell_v: [i32; 3]) -> ([i32; 3], [i32; 3]) {
 /// `StdFace_InitSite`: super-cell setup. `gp` is the optional `lattice.gp` buffer (`fp`).
 pub fn init_site(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>, dim: i32) -> Res<()> {
     o.print("\n  @ Super-Lattice setting\n\n");
-    let box_set = s.box_.iter().flatten().any(|&b| b != NAN_I);
+    let box_set = s.box_.as_slice().iter().any(|&b| b != NAN_I);
     let lwh_set = s.L != NAN_I || s.W != NAN_I || s.Height != NAN_I;
     if lwh_set && box_set {
         o.print("\nERROR ! (L, W, Height) and (a0W, ..., a2H) conflict !\n\n");
@@ -413,27 +413,27 @@ pub fn init_site(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>, dim: 
         print_val_i(o, "L", &mut s.L, 1);
         print_val_i(o, "W", &mut s.W, 1);
         print_val_i(o, "Height", &mut s.Height, 1);
-        s.box_ = [[0; 3]; 3];
-        s.box_[0][0] = s.W;
-        s.box_[1][1] = s.L;
-        s.box_[2][2] = s.Height;
+        s.box_ = Mat3::filled(0);
+        s.box_[(0, 0)] = s.W;
+        s.box_[(1, 1)] = s.L;
+        s.box_[(2, 2)] = s.Height;
     } else {
-        print_val_i(o, "a0W", &mut s.box_[0][0], 1);
-        print_val_i(o, "a0L", &mut s.box_[0][1], 0);
-        print_val_i(o, "a0H", &mut s.box_[0][2], 0);
-        print_val_i(o, "a1W", &mut s.box_[1][0], 0);
-        print_val_i(o, "a1L", &mut s.box_[1][1], 1);
-        print_val_i(o, "a1H", &mut s.box_[1][2], 0);
-        print_val_i(o, "a2W", &mut s.box_[2][0], 0);
-        print_val_i(o, "a2L", &mut s.box_[2][1], 0);
-        print_val_i(o, "a2H", &mut s.box_[2][2], 1);
+        print_val_i(o, "a0W", &mut s.box_[(0, 0)], 1);
+        print_val_i(o, "a0L", &mut s.box_[(0, 1)], 0);
+        print_val_i(o, "a0H", &mut s.box_[(0, 2)], 0);
+        print_val_i(o, "a1W", &mut s.box_[(1, 0)], 0);
+        print_val_i(o, "a1L", &mut s.box_[(1, 1)], 1);
+        print_val_i(o, "a1H", &mut s.box_[(1, 2)], 0);
+        print_val_i(o, "a2W", &mut s.box_[(2, 0)], 0);
+        print_val_i(o, "a2L", &mut s.box_[(2, 1)], 0);
+        print_val_i(o, "a2H", &mut s.box_[(2, 2)], 1);
     }
     if dim == 2 {
-        s.direct[0][2] = 0.0;
-        s.direct[1][2] = 0.0;
-        s.direct[2][0] = 0.0;
-        s.direct[2][1] = 0.0;
-        s.direct[2][2] = 1.0;
+        s.direct[(0, 2)] = 0.0;
+        s.direct[(1, 2)] = 0.0;
+        s.direct[(2, 0)] = 0.0;
+        s.direct[(2, 1)] = 0.0;
+        s.direct[(2, 2)] = 1.0;
     }
     if dim == 2 {
         s.phase[2] = 0.0;
@@ -450,8 +450,8 @@ pub fn init_site(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>, dim: 
     s.tau = vec![[0.0; 3]; s.NsiteUC.max(0) as usize];
     s.NCell = 0;
     for ii in 0..3 {
-        s.NCell += s.box_[0][ii] * s.box_[1][(ii + 1) % 3] * s.box_[2][(ii + 2) % 3]
-            - s.box_[0][ii] * s.box_[1][(ii + 2) % 3] * s.box_[2][(ii + 1) % 3];
+        s.NCell += s.box_[(0, ii)] * s.box_[(1, (ii + 1) % 3)] * s.box_[(2, (ii + 2) % 3)]
+            - s.box_[(0, ii)] * s.box_[(1, (ii + 2) % 3)] * s.box_[(2, (ii + 1) % 3)];
     }
     outf!(o, "   Number of Cell = {}\n", s.NCell.abs());
     if s.NCell == 0 {
@@ -459,16 +459,14 @@ pub fn init_site(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>, dim: 
     }
     for ii in 0..3 {
         for jj in 0..3 {
-            s.rbox[ii][jj] = s.box_[(ii + 1) % 3][(jj + 1) % 3]
-                * s.box_[(ii + 2) % 3][(jj + 2) % 3]
-                - s.box_[(ii + 1) % 3][(jj + 2) % 3] * s.box_[(ii + 2) % 3][(jj + 1) % 3];
+            s.rbox[(ii, jj)] = s.box_[((ii + 1) % 3, (jj + 1) % 3)]
+                * s.box_[((ii + 2) % 3, (jj + 2) % 3)]
+                - s.box_[((ii + 1) % 3, (jj + 2) % 3)] * s.box_[((ii + 2) % 3, (jj + 1) % 3)];
         }
     }
     if s.NCell < 0 {
-        for row in s.rbox.iter_mut() {
-            for v in row.iter_mut() {
-                *v = -*v;
-            }
+        for v in s.rbox.as_mut_slice() {
+            *v = -*v;
         }
         s.NCell = -s.NCell;
     }
@@ -480,7 +478,7 @@ pub fn init_site(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>, dim: 
                     let n_box = [n0, n1, n2];
                     let mut edge = 0;
                     for jj in 0..3 {
-                        edge += n_box[jj] * s.box_[jj][ii];
+                        edge += n_box[jj] * s.box_[(jj, ii)];
                     }
                     if edge < bound[ii][0] {
                         bound[ii][0] = edge;
@@ -509,10 +507,10 @@ pub fn init_site(o: &mut Out, s: &mut StdIntList, gp: &mut Option<String>, dim: 
         let d = s.direct;
         let bx = s.box_;
         let mut pos = [[0.0f64; 2]; 4];
-        pos[1][0] = d[0][0] * bx[0][0] as f64 + d[1][0] * bx[0][1] as f64;
-        pos[1][1] = d[0][1] * bx[0][0] as f64 + d[1][1] * bx[0][1] as f64;
-        pos[2][0] = d[0][0] * bx[1][0] as f64 + d[1][0] * bx[1][1] as f64;
-        pos[2][1] = d[0][1] * bx[1][0] as f64 + d[1][1] * bx[1][1] as f64;
+        pos[1][0] = d[(0, 0)] * bx[(0, 0)] as f64 + d[(1, 0)] * bx[(0, 1)] as f64;
+        pos[1][1] = d[(0, 1)] * bx[(0, 0)] as f64 + d[(1, 1)] * bx[(0, 1)] as f64;
+        pos[2][0] = d[(0, 0)] * bx[(1, 0)] as f64 + d[(1, 0)] * bx[(1, 1)] as f64;
+        pos[2][1] = d[(0, 1)] * bx[(1, 0)] as f64 + d[(1, 1)] * bx[(1, 1)] as f64;
         pos[3][0] = pos[1][0] + pos[2][0];
         pos[3][1] = pos[1][1] + pos[2][1];
         let mut xmin = 0.0f64;
@@ -655,12 +653,12 @@ pub fn set_label(
     let d = s.direct;
     // First print the reversed one.
     let pair = find_site(s, iw, il, 0, -diw, -dil, 0, jsite_uc, isite_uc);
-    let xi = d[0][0] * (iw as f64 + s.tau[ju][0]) + d[1][0] * (il as f64 + s.tau[ju][1]);
-    let yi = d[0][1] * (iw as f64 + s.tau[ju][0]) + d[1][1] * (il as f64 + s.tau[ju][1]);
-    let xj =
-        d[0][0] * ((iw - diw) as f64 + s.tau[iu][0]) + d[1][0] * ((il - dil) as f64 + s.tau[iu][1]);
-    let yj =
-        d[0][1] * ((iw - diw) as f64 + s.tau[iu][0]) + d[1][1] * ((il - dil) as f64 + s.tau[iu][1]);
+    let xi = d[(0, 0)] * (iw as f64 + s.tau[ju][0]) + d[(1, 0)] * (il as f64 + s.tau[ju][1]);
+    let yi = d[(0, 1)] * (iw as f64 + s.tau[ju][0]) + d[(1, 1)] * (il as f64 + s.tau[ju][1]);
+    let xj = d[(0, 0)] * ((iw - diw) as f64 + s.tau[iu][0])
+        + d[(1, 0)] * ((il - dil) as f64 + s.tau[iu][1]);
+    let yj = d[(0, 1)] * ((iw - diw) as f64 + s.tau[iu][0])
+        + d[(1, 1)] * ((il - dil) as f64 + s.tau[iu][1]);
     if let Some(fp) = gp.as_mut() {
         gp_label(fp, pair.isite, xi, yi);
         gp_label(fp, pair.jsite, xj, yj);
@@ -677,12 +675,12 @@ pub fn set_label(
     }
     // Then the normal one; these differ when the bond crosses the boundary.
     let pair = find_site(s, iw, il, 0, diw, dil, 0, isite_uc, jsite_uc);
-    let xi = d[1][0] * (il as f64 + s.tau[iu][1]) + d[0][0] * (iw as f64 + s.tau[iu][0]);
-    let yi = d[1][1] * (il as f64 + s.tau[iu][1]) + d[0][1] * (iw as f64 + s.tau[iu][0]);
-    let xj =
-        d[0][0] * ((iw + diw) as f64 + s.tau[ju][0]) + d[1][0] * ((il + dil) as f64 + s.tau[ju][1]);
-    let yj =
-        d[0][1] * ((iw + diw) as f64 + s.tau[ju][0]) + d[1][1] * ((il + dil) as f64 + s.tau[ju][1]);
+    let xi = d[(1, 0)] * (il as f64 + s.tau[iu][1]) + d[(0, 0)] * (iw as f64 + s.tau[iu][0]);
+    let yi = d[(1, 1)] * (il as f64 + s.tau[iu][1]) + d[(0, 1)] * (iw as f64 + s.tau[iu][0]);
+    let xj = d[(0, 0)] * ((iw + diw) as f64 + s.tau[ju][0])
+        + d[(1, 0)] * ((il + dil) as f64 + s.tau[ju][1]);
+    let yj = d[(0, 1)] * ((iw + diw) as f64 + s.tau[ju][0])
+        + d[(1, 1)] * ((il + dil) as f64 + s.tau[ju][1]);
     if let Some(fp) = gp.as_mut() {
         gp_label(fp, pair.isite, xi, yi);
         gp_label(fp, pair.jsite, xj, yj);
@@ -712,7 +710,7 @@ pub fn print_xsf(o: &mut Out, s: &StdIntList) -> Res<()> {
         let mut vec = [0.0f64; 3];
         for jj in 0..3 {
             for kk in 0..3 {
-                vec[jj] += s.box_[ii][kk] as f64 * s.direct[kk][jj];
+                vec[jj] += s.box_[(ii, kk)] as f64 * s.direct[(kk, jj)];
             }
         }
         t.push_str(&format!(
@@ -739,7 +737,7 @@ pub fn print_xsf(o: &mut Out, s: &StdIntList) -> Res<()> {
             let mut vec = [0.0f64; 3];
             for jj in 0..3 {
                 for kk in 0..3 {
-                    vec[jj] += (s.Cell[icell][kk] as f64 + s.tau[isite][kk]) * s.direct[kk][jj];
+                    vec[jj] += (s.Cell[icell][kk] as f64 + s.tau[isite][kk]) * s.direct[(kk, jj)];
                 }
             }
             t.push_str(&format!(
@@ -945,9 +943,9 @@ pub fn print_geometry(o: &mut Out, s: &StdIntList) -> Res<()> {
     for ii in 0..3 {
         t.push_str(&format!(
             "{} {} {}\n",
-            cfmt::e(s.direct[ii][0], 25, 15),
-            cfmt::e(s.direct[ii][1], 25, 15),
-            cfmt::e(s.direct[ii][2], 25, 15)
+            cfmt::e(s.direct[(ii, 0)], 25, 15),
+            cfmt::e(s.direct[(ii, 1)], 25, 15),
+            cfmt::e(s.direct[(ii, 2)], 25, 15)
         ));
     }
     t.push_str(&format!(
@@ -959,7 +957,9 @@ pub fn print_geometry(o: &mut Out, s: &StdIntList) -> Res<()> {
     for ii in 0..3 {
         t.push_str(&format!(
             "{} {} {}\n",
-            s.box_[ii][0], s.box_[ii][1], s.box_[ii][2]
+            s.box_[(ii, 0)],
+            s.box_[(ii, 1)],
+            s.box_[(ii, 2)]
         ));
     }
     let n_uc = s.NsiteUC;
@@ -1006,7 +1006,7 @@ fn fold_site_sub(s: &StdIntList, icell_v: [i32; 3]) -> ([i32; 3], [i32; 3]) {
     let mut frac = [0i32; 3];
     for ii in 0..3 {
         for jj in 0..3 {
-            frac[ii] += s.rboxsub[ii][jj] * icell_v[jj];
+            frac[ii] += s.rboxsub[(ii, jj)] * icell_v[jj];
         }
     }
     let mut n_box = [0i32; 3];
@@ -1019,7 +1019,7 @@ fn fold_site_sub(s: &StdIntList, icell_v: [i32; 3]) -> ([i32; 3], [i32; 3]) {
     let mut fold = [0i32; 3];
     for ii in 0..3 {
         for jj in 0..3 {
-            fold[ii] += s.boxsub[jj][ii] * frac[jj];
+            fold[ii] += s.boxsub[(jj, ii)] * frac[jj];
         }
         fold[ii] = (fold[ii] + s.NCellsub * 1000) / s.NCellsub - 1000;
     }
@@ -1095,7 +1095,7 @@ pub fn proj(o: &mut Out, s: &mut StdIntList) -> Res<()> {
 
 /// `StdFace_InitSiteSub`: sub-lattice shape and commensurability check.
 fn init_site_sub(o: &mut Out, s: &mut StdIntList) -> Res<()> {
-    let boxsub_set = s.boxsub.iter().flatten().any(|&b| b != NAN_I);
+    let boxsub_set = s.boxsub.as_slice().iter().any(|&b| b != NAN_I);
     let lwh_set = s.Lsub != NAN_I || s.Wsub != NAN_I || s.Hsub != NAN_I;
     if lwh_set && boxsub_set {
         o.print("\nERROR ! (Lsub, Wsub, Hsub) and (a0Wsub, ..., a2Hsub) conflict !\n\n");
@@ -1104,10 +1104,10 @@ fn init_site_sub(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         print_val_i(o, "Lsub", &mut s.Lsub, 1);
         print_val_i(o, "Wsub", &mut s.Wsub, 1);
         print_val_i(o, "Hsub", &mut s.Hsub, 1);
-        s.boxsub = [[0; 3]; 3];
-        s.boxsub[0][0] = s.Wsub;
-        s.boxsub[1][1] = s.Lsub;
-        s.boxsub[2][2] = s.Hsub;
+        s.boxsub = Mat3::filled(0);
+        s.boxsub[(0, 0)] = s.Wsub;
+        s.boxsub[(1, 1)] = s.Lsub;
+        s.boxsub[(2, 2)] = s.Hsub;
     } else {
         let names = [
             ["a0Wsub", "a0Lsub", "a0Hsub"],
@@ -1116,14 +1116,14 @@ fn init_site_sub(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         ];
         for ii in 0..3 {
             for jj in 0..3 {
-                print_val_i(o, names[ii][jj], &mut s.boxsub[ii][jj], s.box_[ii][jj]);
+                print_val_i(o, names[ii][jj], &mut s.boxsub[(ii, jj)], s.box_[(ii, jj)]);
             }
         }
     }
     s.NCellsub = 0;
     for ii in 0..3 {
-        s.NCellsub += s.boxsub[0][ii] * s.boxsub[1][(ii + 1) % 3] * s.boxsub[2][(ii + 2) % 3]
-            - s.boxsub[0][ii] * s.boxsub[1][(ii + 2) % 3] * s.boxsub[2][(ii + 1) % 3];
+        s.NCellsub += s.boxsub[(0, ii)] * s.boxsub[(1, (ii + 1) % 3)] * s.boxsub[(2, (ii + 2) % 3)]
+            - s.boxsub[(0, ii)] * s.boxsub[(1, (ii + 2) % 3)] * s.boxsub[(2, (ii + 1) % 3)];
     }
     outf!(
         o,
@@ -1135,16 +1135,14 @@ fn init_site_sub(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     }
     for ii in 0..3 {
         for jj in 0..3 {
-            s.rboxsub[ii][jj] = s.boxsub[(ii + 1) % 3][(jj + 1) % 3]
-                * s.boxsub[(ii + 2) % 3][(jj + 2) % 3]
-                - s.boxsub[(ii + 1) % 3][(jj + 2) % 3] * s.boxsub[(ii + 2) % 3][(jj + 1) % 3];
+            s.rboxsub[(ii, jj)] = s.boxsub[((ii + 1) % 3, (jj + 1) % 3)]
+                * s.boxsub[((ii + 2) % 3, (jj + 2) % 3)]
+                - s.boxsub[((ii + 1) % 3, (jj + 2) % 3)] * s.boxsub[((ii + 2) % 3, (jj + 1) % 3)];
         }
     }
     if s.NCellsub < 0 {
-        for row in s.rboxsub.iter_mut() {
-            for v in row.iter_mut() {
-                *v = -*v;
-            }
+        for v in s.rboxsub.as_mut_slice() {
+            *v = -*v;
         }
         s.NCellsub = -s.NCellsub;
     }
@@ -1152,7 +1150,7 @@ fn init_site_sub(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         for jj in 0..3 {
             let mut prod = 0i32;
             for kk in 0..3 {
-                prod += s.rboxsub[ii][kk] * s.box_[jj][kk];
+                prod += s.rboxsub[(ii, kk)] * s.box_[(jj, kk)];
             }
             if prod % s.NCellsub != 0 {
                 o.print("\n ERROR ! Sublattice is INCOMMENSURATE !\n\n");
@@ -1384,4 +1382,25 @@ pub fn print_jastrow(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     o.write_file("jastrowidx.def", &t)?;
     o.print("    jastrowidx.def is written.\n");
     Ok(())
+}
+
+#[test]
+fn left_handed_skew_cell_folds_in_column_major_storage() {
+    let mut s = StdIntList::reset_vals();
+    let mut o = Out::new(".");
+    s.box_[(0, 0)] = 2;
+    s.box_[(0, 1)] = 1;
+    s.box_[(1, 1)] = -3;
+    init_site(&mut o, &mut s, &mut None, 3).unwrap();
+    init_site_sub(&mut o, &mut s).unwrap();
+
+    // Primitive translations (2,1,0), (0,-3,0), (0,0,1) have signed volume -6.
+    assert_eq!(s.NCell, 6);
+    assert_eq!(s.box_.as_slice(), &[2, 0, 0, 1, -3, 0, 0, 0, 1]);
+    assert_eq!(s.rbox.as_slice(), &[3, 1, 0, 0, -2, 0, 0, 0, 6]);
+    assert_eq!(s.boxsub, s.box_);
+    assert_eq!(s.rboxsub, s.rbox);
+    let expected = ([2, -1, -1], [1, -1, 0]);
+    assert_eq!(fold_site(&s, [5, 4, -1]), expected);
+    assert_eq!(fold_site_sub(&s, [5, 4, -1]), expected);
 }
