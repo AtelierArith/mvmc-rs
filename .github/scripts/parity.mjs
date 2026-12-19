@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 const parent = 1352;
 export const required = [
   1339, 1340, 1341, 1342, 1346, 1350, 1359, 1356,
-  1336, 1337, 1353, 1358, 1360, 1355, 1354, 1357,
+  1336, 1337, 1353, 1358, 1360, 1355, 1365, 1354, 1357,
 ];
 
 export function reconcile(issue, children) {

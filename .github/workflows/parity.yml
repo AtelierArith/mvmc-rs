@@ -24,7 +24,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'issues' || github.event.issue.number == 1352 ||
        (github.event.action != 'edited' &&
-        contains(fromJSON('[1339,1340,1341,1342,1346,1350,1359,1356,1336,1337,1353,1358,1360,1355,1354,1357]'), github.event.issue.number)))
+        contains(fromJSON('[1339,1340,1341,1342,1346,1350,1359,1356,1336,1337,1353,1358,1360,1355,1365,1354,1357]'), github.event.issue.number)))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
