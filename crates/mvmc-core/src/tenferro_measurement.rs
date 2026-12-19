@@ -9,15 +9,15 @@
 //! * Local energy: the diagonal Hamiltonian terms stay scalar on the host; the transfer
 //!   (one-body) energy follows the C `CalHamiltonian1` fast path. Its per-term `new_ip`
 //!   ratio is the C-order expression
-//!   `new_ip = -sum_qp w_qp * pf_qp * (sum_msj inv_qp[msa,msj] * S_qp[rsa,rsj])`,
-//!   evaluated for every Hamiltonian term at once as batched dot products over the
-//!   electron-slot axis (`dot_general` with the term and QP axes as batch dimensions). The
+//!   `new_ip = -sum_qp w_qp * pf_qp * (sum_msj inv_qp[msj,msa] * S_qp[rsa,rsj])`,
+//!   evaluated for all active terms in `[term, QP]` panels, one electron slot at a time.
+//!   Each `dot_general` accumulates products into a panel with both axes batched. The
 //!   per-term projection ratio and the term-ordered `-value * proj_ratio * new_ip / ip`
 //!   accumulation are unchanged host code.
 //! * Slater derivative: `SlaterElmDiff`'s per-QP scatter
-//!   `qp_orbital[qp,o] += (+-inv_qp[msj,msi]) * pf_qp * sp_qp * sgn`, followed by the QP
-//!   fold `acc[o] = sum_qp weight_qp * qp_orbital[qp,o]`, is re-associated into per-sector
-//!   QP reductions `A[block,msi,msj] = sum_qp weight*pf*sp * inv_qp[msi,msj]` (one batched
+//!   `qp_orbital[o,qp] += (+-inv_qp[msj,msi]) * pf_qp * sp_qp * sgn`, followed by the QP
+//!   fold `acc[o] = sum_qp weight_qp * qp_orbital[o,qp]`, is re-associated into per-sector
+//!   QP reductions `A[block,msj,msi] = sum_qp weight*pf*sp * inv_qp[msj,msi]` (one batched
 //!   `dot_general` of `[4, sp, T]` with a strided zero-copy view `[sp, n*n, T]` of the inverse
 //!   planes, the translation sectors `T` as the batch axis) plus the host scatter over the
 //!   orbital index table. The final normalization shares the C Slater reciprocal.
@@ -34,21 +34,22 @@
 //!
 //! # Numerical contract
 //!
-//! The tensor contractions re-associate sums that the C-order kernels evaluate as
-//! sequential chains: the QP fold of the Slater derivative and the electron-slot dot
-//! product of `new_ip`. Deviations are bounded by the reordering terms
+//! The QP fold of the Slater derivative and a single contiguous transfer dot
+//! can re-associate sums evaluated sequentially in C. Multiple transfer outputs
+//! accumulate in electron-slot order. Deviations are bounded by the reordering terms
 //! (`n * eps * sum |a b|`), validated against the C-order kernels with explicit
 //! tolerances in `crates/mvmc-core/tests/measurement_tenferro_518.rs`. The C 1.4.0 fixtures stay
 //! the numerical authority; since #778 this stage is the only production measurement.
 
 use num_complex::Complex64;
+use tenferro_cpu::{CpuEngine, DotLayout, PreparedDot};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{DotGeneralConfig, Engine, TypedTensorView};
 
 use crate::c_timer::CTimer;
 use crate::observables;
 use crate::slater_derivative;
-use crate::state::VmcOptimizationState;
+use crate::state::{InvMColMajor, VmcOptimizationState};
 use crate::tenferro_engine::{SerialEngine, StageError};
 use crate::threading;
 use mvmc_expert_parsers::ExpertModeData;
@@ -91,17 +92,7 @@ pub struct MeasurementOutput {
     pub slater_diff: Vec<Complex64>,
 }
 
-/// Batched contraction over the trailing axis of `[batch..., k]` operands.
-fn batched_dot(lhs_dim: usize, batch: usize) -> DotGeneralConfig {
-    DotGeneralConfig {
-        lhs_contracting_dims: [lhs_dim].into_iter().collect(),
-        rhs_contracting_dims: [lhs_dim].into_iter().collect(),
-        lhs_batch_dims: (0..batch).collect(),
-        rhs_batch_dims: (0..batch).collect(),
-    }
-}
-
-/// Per-sector QP reduction `A[trans, block, k] = sum_s w[block, s, trans] * plane_qp[k]` with
+/// Per-sector QP reduction `A[block, k, trans] = sum_s w[block, s, trans] * plane_qp[k]` with
 /// `qp = trans * n_sp + s`, read in place from padded `InvMColMajor` storage (plane stride
 /// `nn + 1`) through a strided view. Returns the column-major `[4, nn, T]` result: `dot_general`
 /// keeps the free axes in order and puts the batch axis last.
@@ -110,15 +101,15 @@ fn sector_qp_reduction(
     w: &[f64],
     n_sp: usize,
     sectors: usize,
-    nn: usize,
-    inv_storage: &[f64],
+    inv: &InvMColMajor<f64>,
 ) -> tenferro_tensor::Result<Vec<f64>> {
-    let plane_stride = nn + 1;
+    let nn = inv.n_size() * inv.n_size();
+    let plane_stride = inv.qp_stride();
     let w_shape = [4, n_sp, sectors];
     let inv_shape = [n_sp, nn, sectors];
     let inv_strides = [plane_stride as isize, 1, (n_sp * plane_stride) as isize];
     let w_t = TypedTensorView::from_col_major(&w_shape, w)?;
-    let inv_t = TypedTensorView::from_slice(inv_shape, inv_strides, 0, inv_storage)?;
+    let inv_t = TypedTensorView::from_slice(inv_shape, inv_strides, 0, inv.as_slice())?;
     // Contract the QP axis, batch over the sector axis.
     let config = DotGeneralConfig {
         lhs_contracting_dims: [1].into_iter().collect(),
@@ -140,14 +131,94 @@ fn contract_into(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
     }
 }
 
+/// One inverse and Slater gather panel plus their accumulated products.
+#[derive(Default)]
+struct TransferScratch {
+    inverse: Vec<f64>,
+    slater: Vec<f64>,
+    ratio: Vec<f64>,
+    plan: Option<([usize; 3], PreparedDot<f64>)>,
+}
+
+impl TransferScratch {
+    fn ratios(
+        &mut self,
+        engine: &mut CpuEngine,
+        input: &MeasurementInput<'_>,
+        ctx: &TransferContext,
+    ) -> tenferro_tensor::Result<TypedTensorView<'_, f64>> {
+        let (terms, n_qp, n_size) = (ctx.active.len(), ctx.n_qp, ctx.n_size);
+        let shape = [terms, n_qp];
+        let count = terms * n_qp;
+        // Keep the single contiguous dot for one output. For multiple outputs,
+        // tenferro 0.14 reduces a contiguous [electron, term, QP] tensor with a
+        // different addition tree. Stream [term, QP] products in electron order.
+        let single = count == 1;
+        let tile = [if single { n_size } else { 1 }, terms, n_qp];
+        let len = tile[0] * count;
+        self.inverse.resize(len, 0.);
+        self.slater.resize(len, 0.);
+        self.ratio.resize(count, 0.);
+        let slater = &input.state.slater_matrix.slater_elm_real;
+        let inv = &input.state.slater_matrix.inv_m_real;
+        let n_site2 = slater.n_site2();
+        let inv_stride = inv.qp_stride();
+        let slater_stride = n_site2 * n_site2;
+        let planes = inv.as_slice()[..n_qp * inv_stride]
+            .chunks_exact(inv_stride)
+            .zip(slater.as_slice()[..n_qp * slater_stride].chunks_exact(slater_stride));
+        engine.with_exec(|exec| -> tenferro_tensor::Result<()> {
+            if self.plan.as_ref().is_none_or(|(dims, _)| dims != &tile) {
+                let dot = DotGeneralConfig {
+                    lhs_contracting_dims: [0].into_iter().collect(),
+                    rhs_contracting_dims: [0].into_iter().collect(),
+                    lhs_batch_dims: (1..3).collect(),
+                    rhs_batch_dims: (1..3).collect(),
+                };
+                let operands = DotLayout::col_major(&tile);
+                let output = DotLayout::col_major(&shape);
+                let plan = PreparedDot::new(exec, operands.clone(), operands, output, &dot)?;
+                self.plan = Some((tile, plan));
+            }
+            let (_, plan) = self.plan.as_ref().expect("prepared transfer tile");
+            // tcontract 0.22's inner_product starts strided dots below 16 outputs
+            // from zero. Larger batches start at the first product.
+            let mut beta = if (2..16).contains(&count) {
+                self.ratio.fill(0.);
+                1.
+            } else {
+                0.
+            };
+            for msj in 0..n_size {
+                let spin_offset = if msj < ctx.n_elec { 0 } else { ctx.n_site };
+                let occupied = input.ele_idx[msj] as usize;
+                for (qp, (inv_plane, slater_plane)) in planes.clone().enumerate() {
+                    let start = if single { msj } else { terms * qp };
+                    let a = &mut self.inverse[start..start + terms];
+                    let b = &mut self.slater[start..start + terms];
+                    for ((a_t, b_t), act) in a.iter_mut().zip(b).zip(&ctx.active) {
+                        let site = if msj == act.msa { act.ri } else { occupied };
+                        *a_t = inv_plane[msj + n_size * act.msa];
+                        *b_t = slater_plane[act.rsa + n_site2 * (site + spin_offset)];
+                    }
+                }
+                if !single || msj + 1 == n_size {
+                    plan.execute_in(exec, 1., &self.inverse, &self.slater, beta, &mut self.ratio)?;
+                    beta = 1.;
+                }
+            }
+            Ok(())
+        })??;
+        TypedTensorView::from_col_major(&shape, &self.ratio)
+    }
+}
+
 /// Measurement stage (local energy + Slater derivative) through tenferro's direct API on one
 /// CPU engine.
 pub struct TenferroMeasurement {
     engine: SerialEngine,
-    /// CalH1 gather operands `[terms, n_qp, n_size]`, kept between samples: a fresh pair per
-    /// sample is large enough to be mapped and zero-faulted by the allocator on every call,
-    /// which cost more than the contraction (#753).
-    new_ip_operands: (Vec<f64>, Vec<f64>),
+    /// Reuse the CalH1 operand and result panels across slots and samples (#753).
+    transfer: TransferScratch,
     /// Scratch of the C-order Slater derivative, for the samples outside the tensor class.
     slater_scratch: slater_derivative::SlaterDerivativeScratch,
 }
@@ -163,7 +234,7 @@ impl TenferroMeasurement {
     pub fn new() -> Self {
         Self {
             engine: SerialEngine::new(),
-            new_ip_operands: Default::default(),
+            transfer: Default::default(),
             slater_scratch: slater_derivative::SlaterDerivativeScratch::new(),
         }
     }
@@ -253,7 +324,7 @@ impl TenferroMeasurement {
     }
 
     /// Batched `new_ip` ratio table: for every active transfer term `t`,
-    /// `new_ip[t] = -sum_qp w_qp * pf_qp * (sum_msj inv_qp[msa_t,msj] * S_qp[rsa_t,rsj])`,
+    /// `new_ip[t] = -sum_qp w_qp * pf_qp * (sum_msj inv_qp[msj,msa_t] * S_qp[rsa_t,rsj])`,
     /// with the moved slot's column `msj == msa_t` reading the destination row `rsa_t` and
     /// every other column `msj` reading the unmoved `ele_idx`.
     fn transfer_new_ip(
@@ -265,36 +336,7 @@ impl TenferroMeasurement {
         if active.is_empty() || ctx.n_qp == 0 {
             return Ok(vec![0.0; active.len()]);
         }
-        let (terms, n_qp, n_size, n_elec, n_site) =
-            (active.len(), ctx.n_qp, ctx.n_size, ctx.n_elec, ctx.n_site);
-        // Column-major [terms, n_qp, n_size]: index = t + terms * (qp + n_qp * msj). Every
-        // element is written below, so the reused buffers need no clearing.
-        let (mut a, mut b) = std::mem::take(&mut self.new_ip_operands);
-        a.resize(terms * n_qp * n_size, 0.0);
-        b.resize(terms * n_qp * n_size, 0.0);
-        a.truncate(terms * n_qp * n_size);
-        b.truncate(terms * n_qp * n_size);
-        let slater = &input.state.slater_matrix.slater_elm_real;
-        let inv = &input.state.slater_matrix.inv_m_real;
-        let n_site2 = slater.n_site2();
-        // Planes borrowed once (each `get` would re-borrow the host storage), and the term
-        // axis innermost so the writes are contiguous.
-        let inv_planes: Vec<&[f64]> = (0..n_qp).map(|qp| inv.qp_matrix_slice(qp)).collect();
-        let slater_planes: Vec<&[f64]> = (0..n_qp).map(|qp| slater.qp_slice(qp)).collect();
-        for msj in 0..n_size {
-            let spin_offset = if msj < n_elec { 0 } else { n_site };
-            let occupied = input.ele_idx[msj] as usize;
-            for qp in 0..n_qp {
-                let (inv_plane, slater_plane) = (inv_planes[qp], slater_planes[qp]);
-                let start = terms * (qp + n_qp * msj);
-                let (a_col, b_col) = (&mut a[start..start + terms], &mut b[start..start + terms]);
-                for ((a_t, b_t), act) in a_col.iter_mut().zip(b_col.iter_mut()).zip(active) {
-                    let site = if msj == act.msa { act.ri } else { occupied };
-                    *a_t = inv_plane[act.msa * n_size + msj];
-                    *b_t = slater_plane[act.rsa + n_site2 * (site + spin_offset)];
-                }
-            }
-        }
+        let n_qp = ctx.n_qp;
         let weights = input
             .data
             .qp_weights
@@ -302,24 +344,18 @@ impl TenferroMeasurement {
             .expect("n_qp > 0 requires QP weights");
         let weights = complex_as_interleaved(&weights.qp_full_weight[..n_qp]);
         let pf = &input.state.slater_matrix.pf_m_real[..n_qp];
-        let (cube, qp_shape, weight_shape, weight_stride) =
-            ([terms, n_qp, n_size], [n_qp], [n_qp], [2_isize]);
-        let new_ip = self.engine.exec(|engine| {
-            let a_t = TypedTensorView::from_col_major(&cube, &a)?;
-            let b_t = TypedTensorView::from_col_major(&cube, &b)?;
-            let ratio = a_t.dot_general(&b_t, batched_dot(2, 2), engine)?;
-            let pf_t = TypedTensorView::from_col_major(&qp_shape, pf)?;
+        self.engine.exec_cpu(|engine| {
+            let ratio = self.transfer.ratios(engine, input, ctx)?;
+            let pf_t = TypedTensorView::from_col_major(&[n_qp], pf)?;
             // The real parts of the complex QP weights, read in place (stride 2 over the
             // interleaved re/im pairs), not rebuilt per sample.
-            let w_t = TypedTensorView::from_slice(weight_shape, weight_stride, 0, weights)?;
+            let w_t = TypedTensorView::from_slice([n_qp], [2_isize], 0, weights)?;
             // `new_pf = -(ratio * pf)` then `new_ip = sum_qp w * new_pf`: the C grouping,
             // with only the QP summation order left to the tensor reduction.
             let new_pf = ratio.mul(&pf_t, engine)?.neg(engine)?;
             let new_ip = new_pf.dot_general(&w_t, contract_into(1, 0), engine)?;
             Ok(new_ip.host_data()?.to_vec())
-        });
-        self.new_ip_operands = (a, b);
-        new_ip
+        })
     }
 
     /// Slater-parameter derivative vector (the real QP-folded `SlaterElmDiff`).
@@ -375,7 +411,7 @@ impl TenferroMeasurement {
             ));
         }
         let active = |trans: usize| complete_maps || trans < tables.n_mp_trans;
-        // Column-major [4, n_sp, T]: block = (msi block) * 2 + (msj block) with the C
+        // Column-major [4, n_sp, T]. The spin pair follows InvM[row=msj, col=msi] with the C
         // `SlaterElmDiff` coefficients cs / -cc / ss / -cs. Skipped sectors, QPs past
         // `n_qp_full` and missing spin-projection weights stay zero.
         let mut w = vec![0.0_f64; 4 * n_sp * sectors];
@@ -407,7 +443,7 @@ impl TenferroMeasurement {
         // storage (plane stride `n*n + 1`). One batched contraction over the QP axis.
         let a = self
             .engine
-            .exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, nn, inv.as_slice()))?;
+            .exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, inv))?;
         // `a` is [4, n*n, T] (batch axis last): element (block, k, trans).
         for trans in (0..sectors).filter(|&t| active(t)) {
             for msi in 0..n_size {
@@ -417,7 +453,7 @@ impl TenferroMeasurement {
                     if orbidx < 0 || orbidx as usize >= n_slater {
                         continue;
                     }
-                    let block = usize::from(msi >= n_elec) * 2 + usize::from(msj >= n_elec);
+                    let block = usize::from(msj >= n_elec) + 2 * usize::from(msi >= n_elec);
                     let sign = tables.trans_orb_sgn[idx] as f64;
                     // The C kernel's index `plane[msj + msi * n_size]`.
                     let k = msj + n_size * msi;
@@ -713,6 +749,90 @@ mod layout_tests {
         }
     }
 
+    #[test]
+    fn transfer_panels_keep_qp_last_and_preserve_the_electron_reduction() {
+        let data = ExpertModeData::new();
+        let mut state = VmcOptimizationState::zeros(17, 16, 0, 0, 5, 1, false, false);
+        let matrix = &mut state.slater_matrix;
+        let large = 2_f64.powi(60);
+        matrix.inv_m_real.as_mut_slice().fill(f64::NAN);
+        matrix.slater_elm_real.as_mut_slice().fill(f64::NAN);
+        for q in 0..5 {
+            // Directed, asymmetric probes. Unused rows, columns and pads stay NaN.
+            for t in 0..5 {
+                let slot = 18 + t;
+                for row in 0..32 {
+                    // The first dot also runs on its own. Keep that sum exact
+                    // for any contiguous reduction strategy on the host.
+                    let x = match row {
+                        0 if q == 0 && t == 0 => 2.,
+                        16 if q == 0 && t == 0 => 4.,
+                        0 => large,
+                        1 => 1.,
+                        16 => -large,
+                        31 => (10 * q + t) as f64,
+                        i if i == slot => 1.,
+                        _ => 0.,
+                    };
+                    matrix.inv_m_real.set(q, row, slot, x);
+                }
+            }
+            for col in 0..34 {
+                matrix
+                    .slater_elm_real
+                    .set(q, 33, col, if col == 33 { 2. } else { 1. });
+            }
+        }
+        let ele_idx: Vec<i64> = (0..16).chain(0..16).collect();
+        let input = MeasurementInput {
+            data: &data,
+            state: &mut state,
+            ip: Complex64::ONE,
+            ele_idx: &ele_idx,
+            ele_cfg: &[],
+            ele_num: &[],
+            ele_proj_cnt: &[],
+            ele_spn: &[],
+        };
+        let mut engine = CpuEngine::serial();
+        let mut scratch = TransferScratch::default();
+        for (terms, n_qp) in [(3, 5), (3, 5), (4, 4), (1, 1), (5, 4), (2, 1), (1, 2)] {
+            let ctx = TransferContext {
+                n_site: 17,
+                n_elec: 16,
+                n_size: 32,
+                n_qp,
+                outcomes: Vec::new(),
+                active: (0..terms)
+                    .map(|t| ActiveTerm {
+                        msa: 18 + t,
+                        rsa: 33,
+                        ri: 16,
+                        proj_ratio: 1.,
+                    })
+                    .collect(),
+            };
+            scratch.ratios(&mut engine, &input, &ctx).unwrap();
+            let count = terms * n_qp;
+            assert_eq!(scratch.inverse.len(), if count == 1 { 32 } else { count });
+            assert_eq!(scratch.slater.len(), scratch.inverse.len());
+            assert_eq!(scratch.ratio.len(), count);
+            // The first dot includes 2 + 1 + 4. In every other dot 2^60 + 1
+            // rounds to 2^60 before cancellation in slot 16. The remaining
+            // small integers and the moved-slot contribution 2 are exact.
+            for q in 0..n_qp {
+                for t in 0..terms {
+                    let expected = (10 * q + t + 2) as f64 + if q == 0 && t == 0 { 7. } else { 0. };
+                    let actual = scratch.ratio[t + terms * q];
+                    assert!(
+                        (actual - expected).abs() <= f64::EPSILON,
+                        "{terms}×{n_qp} ({t},{q}) {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
     /// `[b, s] x [s, m, n] -> [b, m, n]` keeps the free dimensions in order (column-major).
     #[test]
     fn contract_into_keeps_free_dimension_order() {
@@ -755,10 +875,12 @@ mod layout_tests {
             let mut next = lcg(202_605_180);
             let w: Vec<f64> = (0..4 * n_sp * sectors).map(|_| next()).collect();
             // Padded storage; the pad slots hold values that must never be read.
-            let storage: Vec<f64> = (0..n_sp * sectors * (nn + 1))
-                .map(|k| if k % (nn + 1) == nn { f64::NAN } else { next() })
-                .collect();
-            let a = sector_qp_reduction(&mut engine, &w, n_sp, sectors, nn, &storage).unwrap();
+            let mut inv = InvMColMajor::zeros(n_sp * sectors, n / 2);
+            for (k, x) in inv.as_mut_slice().iter_mut().enumerate() {
+                *x = if k % (nn + 1) == nn { f64::NAN } else { next() };
+            }
+            let a = sector_qp_reduction(&mut engine, &w, n_sp, sectors, &inv).unwrap();
+            let storage = inv.as_slice();
             assert_eq!(a.len(), sectors * 4 * nn);
             for trans in 0..sectors {
                 for block in 0..4 {
