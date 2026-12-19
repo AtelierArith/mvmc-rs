@@ -613,3 +613,14 @@ result files are empty. Rust stops before opening bin two. C can truncate
 the next bin when MPI_Abort returns on MPICH
 ([upstream report and standalone reproducer](https://github.com/tmisawa/Julia-mVMC/issues/144)).
 The CUDA tests matching `empty_hamiltonian` check these boundaries.
+
+## Empty Hamiltonian and second-step failure (#1337)
+
+For the same input use `NLanczosMode 1` and `NLanczosStep 2`. Without
+Green requests, the single-rank C 1.5.0 run passes support and reports
+a non-positive diagonal in the shifted overlap (LAPACK info 0). The
+ordinary `out`, `var` and support files survive alongside zero-byte
+`ls2_out` and `ls2_moment` files. CPU and indexed CUDA runs preserve
+those files and stop before bin two. A strict support stop in Rust
+retains only the audit among these files. CPU runs without an output
+directory also perform the solve and return the same error.

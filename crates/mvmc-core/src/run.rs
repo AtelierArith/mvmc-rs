@@ -1113,6 +1113,17 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                     )
                     .err()
                     .map(|error| error.to_string())
+                } else if data.modpara.lanczos_mode > 0 && data.modpara.lanczos_step == 2 {
+                    let phys = state
+                        .phys_quantities
+                        .as_ref()
+                        .expect("audited PhysCal state");
+                    crate::lanczos::second::validate_solution(
+                        &phys.lanczos2_moment,
+                        state.energy.etot.re,
+                        !state.all_complex,
+                    )
+                    .err()
                 } else if data.modpara.lanczos_mode > 0 && data.modpara.lanczos_step == 1 {
                     // Output-free library runs must reject the same invalid
                     // first-step solutions as the C output wrappers.

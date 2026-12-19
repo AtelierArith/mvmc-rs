@@ -24,6 +24,7 @@ pub(super) fn finish(
     sums: &[f64],
     real: bool,
     report: impl FnOnce(i64, &str, Option<&str>) -> Result<(), String>,
+    on_solve_failure: impl FnOnce(),
 ) -> Result<SecondStep, String> {
     if sums.len() != OUTPUT {
         return Err("invalid GPU Lanczos2 reduction length".into());
@@ -47,7 +48,8 @@ pub(super) fn finish(
         eprintln!("{message}");
     }
     let moment = std::array::from_fn(|j| Complex64::new(sums[1 + 2 * j], sums[2 + 2 * j]));
-    let (output_text, moment_text) = second_step_output(&moment, sums[0], real)?;
+    let (output_text, moment_text) =
+        second_step_output(&moment, sums[0], real).inspect_err(|_| on_solve_failure())?;
     Ok(SecondStep {
         index,
         support,
@@ -75,12 +77,20 @@ mod tests {
             row.copy_from_slice(&[n, 0., n, 0., 2. * n, 0., n, 0.]);
         }
         let mut diagnostic = String::new();
-        let error = finish(9, SupportMode::Strict, 32, &sums, true, |i, text, guide| {
-            assert_eq!(i, 9);
-            assert!(guide.is_none());
-            diagnostic.push_str(text);
-            Ok(())
-        })
+        let error = finish(
+            9,
+            SupportMode::Strict,
+            32,
+            &sums,
+            true,
+            |i, text, guide| {
+                assert_eq!(i, 9);
+                assert!(guide.is_none());
+                diagnostic.push_str(text);
+                Ok(())
+            },
+            || panic!("strict support must stop before the solve"),
+        )
         .unwrap_err();
         assert!(
             diagnostic.contains("step=2 mode=strict result=mismatch"),

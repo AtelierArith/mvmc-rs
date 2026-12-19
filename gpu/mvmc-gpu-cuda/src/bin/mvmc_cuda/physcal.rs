@@ -1245,14 +1245,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA for empty-H first-step diagnostics"]
+    #[ignore = "requires CUDA for empty-H Lanczos diagnostics"]
     fn lanczos_c_bins_empty_hamiltonian() {
         empty_hamiltonian_bins(1);
     }
 
     #[cfg(feature = "two-gpu-tests")]
     #[test]
-    #[ignore = "requires two CUDA devices for empty-H first-step diagnostics"]
+    #[ignore = "requires two CUDA devices for empty-H Lanczos diagnostics"]
     fn two_gpu_lanczos_c_bins_empty_hamiltonian() {
         empty_hamiltonian_bins(2);
     }
@@ -1268,10 +1268,11 @@ mod tests {
             .unwrap()
             .replace("NSplitSize     1", &format!("NSplitSize {split}"))
             .replace("NDataQtySmp    1", "NDataQtySmp 2");
-        for mode in [1, 2] {
+        for (step, mode) in [(1, 1), (1, 2), (2, 1)] {
             fs::write(
                 &controls,
-                text.replace("NLanczosMode 2", &format!("NLanczosMode {mode}")),
+                text.replace("NLanczosMode 2", &format!("NLanczosMode {mode}"))
+                    .replace("NLanczosStep 1", &format!("NLanczosStep {step}")),
             )
             .unwrap();
             for greens in [false, true] {
@@ -1286,7 +1287,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 fs::write(&input, list + "\n").unwrap();
-                let out = dir.join(format!("out-{mode}-{greens}"));
+                let out = dir.join(format!("out-{step}-{mode}-{greens}"));
                 let error = run(&[
                     input.clone().into(),
                     fixture.join("zqp_opt.dat").into(),
@@ -1296,7 +1297,11 @@ mod tests {
                     "64".into(),
                 ])
                 .unwrap_err();
-                assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+                if step == 2 {
+                    assert_eq!(error, "Error: Lanczos2 output failed: Lanczos2 shifted overlap has a non-positive diagonal (LAPACK info=0).");
+                } else {
+                    assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
+                }
                 let report = fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
                 assert!(report.contains("result=pass"));
                 assert_eq!(bin_numbers(&out, "ls_support", 1)[0] as usize, 256);
@@ -1309,7 +1314,15 @@ mod tests {
                 assert_eq!(out.join("zvo_cisajs_001.dat").exists(), greens);
                 for suffix in ["out", "qqqq", "cisajs", "cisajscktalt", "cisajscktaltex"] {
                     let file = out.join(format!("zvo_ls_{suffix}_001.dat"));
-                    if mode == 2 || matches!(suffix, "out" | "qqqq") {
+                    if step == 1 && (mode == 2 || matches!(suffix, "out" | "qqqq")) {
+                        assert_eq!(fs::metadata(file).unwrap().len(), 0);
+                    } else {
+                        assert!(!file.exists());
+                    }
+                }
+                for suffix in ["out", "moment"] {
+                    let file = out.join(format!("zvo_ls2_{suffix}_001.dat"));
+                    if step == 2 {
                         assert_eq!(fs::metadata(file).unwrap().len(), 0);
                     } else {
                         assert!(!file.exists());

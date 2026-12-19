@@ -539,17 +539,18 @@ fn output_phys_data_inner(
         return Ok(());
     }
     if data.modpara.lanczos_step == 2 && data.modpara.lanczos_mode > 0 {
+        // Like C InitFilePhysCal, open both files before
+        // PhysCalLanczos2 solves, even when the overlap is singular.
+        let (mut out, mut moments) =
+            create_lanczos2_files(output_dir.unwrap_or(Path::new(".")), head, index)?;
         let (result, moment) = crate::lanczos::second::output(
             &phys.lanczos2_moment,
             state.energy.etot.re,
             !state.all_complex,
         )
         .map_err(io::Error::other)?;
-        fs::write(path_of(&format!("{head}_ls2_out_{index:03}.dat")), result)?;
-        fs::write(
-            path_of(&format!("{head}_ls2_moment_{index:03}.dat")),
-            moment,
-        )?;
+        out.write_all(result.as_bytes())?;
+        moments.write_all(moment.as_bytes())?;
     } else if data.modpara.lanczos_mode > 0 {
         if let Some(guide) = phys.guide {
             fs::write(
@@ -642,6 +643,14 @@ pub fn output_lanczos_alpha_failure(
         }
     }
     Ok(())
+}
+
+/// Create or truncate C's indexed second-step files before emitting a solution.
+pub fn create_lanczos2_files(dir: &Path, head: &str, index: i64) -> io::Result<(File, File)> {
+    Ok((
+        File::create(dir.join(format!("{head}_ls2_out_{index:03}.dat")))?,
+        File::create(dir.join(format!("{head}_ls2_moment_{index:03}.dat")))?,
+    ))
 }
 
 /// Write first-step NLanczosMode=2 observables in C operator order and layout.

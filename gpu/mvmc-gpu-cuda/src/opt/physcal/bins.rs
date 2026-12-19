@@ -146,10 +146,18 @@ impl Measurement {
         let index = m.n_data_idx_start + bin as i64;
         let weight = values[self.operators.rows() * state.model.lanes() + 1];
         let mut diagnostic = None;
-        let solution = self.finish_lanczos(state, index, values, weight, |_, support, guide| {
-            diagnostic = Some((support.to_owned(), guide.map(str::to_owned)));
-            Ok(())
-        });
+        let mut second_failed = false;
+        let solution = self.finish_lanczos(
+            state,
+            index,
+            values,
+            weight,
+            |_, support, guide| {
+                diagnostic = Some((support.to_owned(), guide.map(str::to_owned)));
+                Ok(())
+            },
+            || second_failed = true,
+        );
         let write_ordinary = |report: &mut VmcOptimizationState| {
             self.decode_bin(&values[..self.lanczos_offset], state, report)?;
             mvmc_core::io::output_phys_observables(data, report, bin, output, binary)
@@ -158,7 +166,7 @@ impl Measurement {
         let (first, second) = match solution {
             Ok(pair) => pair,
             Err(error) => {
-                // Strict support failures retain the audit only. A failed alpha
+                // Strict support failures retain the audit only. A failed Lanczos
                 // solve also preserves the ordinary bin and C's empty LS files.
                 if let Some((support, guide)) = diagnostic {
                     mvmc_core::io::output_lanczos_support(data, bin, output, &support)
@@ -168,7 +176,11 @@ impl Measurement {
                             .map_err(|e| e.to_string())?;
                     }
                 }
-                if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
+                if second_failed {
+                    write_ordinary(report)?;
+                    mvmc_core::io::create_lanczos2_files(output, head, index)
+                        .map_err(|e| e.to_string())?;
+                } else if error == mvmc_core::io::LANCZOS_ALPHA_FAILURE {
                     write_ordinary(report)?;
                     mvmc_core::io::output_lanczos_alpha_failure(
                         output,
