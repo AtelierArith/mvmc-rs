@@ -502,7 +502,12 @@ free-memory query. The driver query queues no work and adds no explicit
 stream wait. Actual allocation still uses tenferro.
 
 On failure the message gives the largest smaller walker count within
-this estimate. Treat that count as an upper bound. Allow room for model
+this estimate. For canonical `--c-bins`, it considers only divisors of
+`NVMCSample`, recomputing window buffers and tape capacity for each
+candidate. A split run reports global walker counts of at least two,
+even when the failed allocation is for a local measurement shard. Zero
+means no candidate fits. Each device reports its own upper bound based
+on currently free memory. Allow room for model
 tables, observable buffers, solver workspace, driver overhead and other
 processes. Tape capacity is recalculated for each candidate because
 smaller ensembles can hold more complete hops. Increasing the number of

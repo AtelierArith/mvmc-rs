@@ -153,7 +153,15 @@ impl Worker {
         walkers: usize,
     ) -> Result<Self, String> {
         let owned = partition::planes(model.nq, rank);
-        let mut live = State::prepare_with_derivatives(engine, model, config, false)?;
+        let mut live = State::prepare_buffers(
+            engine,
+            model,
+            config,
+            crate::opt::memory::Run::Bin {
+                walkers,
+                rank: None,
+            },
+        )?;
         live.resident.delayed_updates = false;
         live.initialize(engine)?;
         let packet = partition::packet(engine, &live.model, walkers)?;

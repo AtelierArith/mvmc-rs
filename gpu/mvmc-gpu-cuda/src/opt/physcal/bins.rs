@@ -63,7 +63,15 @@ pub fn run_gpu_phys_cal_bins(
         return Ok(0);
     }
     with_runtime(config.device, |engine| {
-        let mut state = State::prepare_with_derivatives(engine, model, &sampling, false)?;
+        let mut state = State::prepare_buffers(
+            engine,
+            model,
+            &sampling,
+            crate::opt::memory::Run::Bin {
+                walkers,
+                rank: None,
+            },
+        )?;
         state.resident.delayed_updates = false;
         state.initialize(engine)?;
         let measure = Measurement::prepare_output(engine, ops, &state, Output::IndexedBin)?;

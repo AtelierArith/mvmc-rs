@@ -2,6 +2,23 @@
 use super::{enqueue_raw_exec, Engine, IntervalGeometry, Model};
 use crate::interval::resident::{projected_width, tape_hops};
 
+pub(super) enum Run {
+    Opt,
+    Measurement,
+    /// Global count and, for a detached two-device measurement, its rank.
+    Bin {
+        walkers: usize,
+        rank: Option<usize>,
+    },
+}
+
+struct BinBudget<'a> {
+    model: &'a Model,
+    walkers: usize,
+    windows: usize,
+    rank: Option<usize>,
+}
+
 struct Budget {
     fixed: u128,
     walker: u128,
@@ -110,12 +127,51 @@ impl Budget {
         Ok(self.walker + 4 * self.words as u128 * capacity as u128)
     }
 
-    fn check(&self, g: IntervalGeometry, free: usize) -> Result<(), String> {
+    fn check(
+        &self,
+        g: IntervalGeometry,
+        free: usize,
+        bin: Option<BinBudget<'_>>,
+    ) -> Result<(), String> {
         let mut count = g.walkers;
         let mut cost = self.per_walker(count)?;
         let required = self.fixed + count as u128 * cost;
         if required <= free as u128 {
             return Ok(());
+        }
+        if let Some(BinBudget {
+            model,
+            walkers,
+            windows,
+            rank,
+        }) = bin
+        {
+            let samples = walkers.checked_mul(windows).ok_or("bin sample overflow")?;
+            let best = largest_divisor(
+                samples,
+                walkers,
+                model.data.modpara.nsplit_size == 2,
+                |global, steps| {
+                    let local = rank.map_or(global, |r| {
+                        mvmc_core::parallel::partition_range(global, 2, r).len()
+                    });
+                    let candidate = Self::new(
+                        IntervalGeometry {
+                            walkers: local,
+                            ..g
+                        },
+                        model,
+                        false,
+                        self.hops,
+                        steps,
+                    )?;
+                    Ok(
+                        candidate.fixed + local as u128 * candidate.per_walker(local)?
+                            <= free as u128,
+                    )
+                },
+            )?;
+            return Err(format!("CUDA out of memory: {walkers} walkers ({count} local), {} electrons, QP planes={} require at least {required} bytes, {free} bytes free. Largest smaller --walkers divisor of NVMCSample={samples} within this device budget: {best} (additional workspaces excluded)", g.n,g.nqp));
         }
         let available = (free as u128).saturating_sub(self.fixed);
         // Tape capacity per walker increases in steps as count decreases.
@@ -137,16 +193,45 @@ impl Budget {
     }
 }
 
+// Only on OOM. Each divisor changes both proposal tape capacity and the
+// number of windows retained by guided, second-step and reweighted bins.
+fn largest_divisor(
+    samples: usize,
+    walkers: usize,
+    split: bool,
+    mut fits: impl FnMut(usize, usize) -> Result<bool, String>,
+) -> Result<usize, String> {
+    let mut best = 0;
+    let minimum = 1 + usize::from(split);
+    for d in 1..=samples.isqrt().min(walkers - 1) {
+        if !samples.is_multiple_of(d) {
+            continue;
+        }
+        for n in [d, samples / d] {
+            let steps = samples / n;
+            if n >= minimum
+                && n > best
+                && n < walkers
+                && steps <= i32::MAX as usize
+                && fits(n, steps)?
+            {
+                best = n;
+            }
+        }
+    }
+    Ok(best)
+}
+
 pub(super) fn preflight<B: Engine + ?Sized>(
     backend: &mut B,
     g: IntervalGeometry,
     m: &Model,
-    derivatives: bool,
+    run: Run,
     hops: usize,
     cg: Option<&super::cg::Layout>,
     windows: usize,
 ) -> Result<(), String> {
-    let mut budget = Budget::new(g, m, derivatives, hops, windows)?;
+    let mut budget = Budget::new(g, m, matches!(run, Run::Opt), hops, windows)?;
     if let Some(layout) = cg {
         budget.include_cg(layout);
     }
@@ -159,7 +244,16 @@ pub(super) fn preflight<B: Engine + ?Sized>(
         })
     }
     .map_err(|e| e.to_string())?;
-    budget.check(g, free)
+    let bin = match run {
+        Run::Bin { walkers, rank } => Some(BinBudget {
+            model: m,
+            walkers,
+            windows,
+            rank,
+        }),
+        _ => None,
+    };
+    budget.check(g, free, bin)
 }
 
 #[cfg(test)]
@@ -193,17 +287,17 @@ mod tests {
             };
             let required = |w: usize| budget.fixed + w as u128 * budget.per_walker(w).unwrap();
             let need = required(g.walkers) as usize;
-            budget.check(g, need).unwrap();
+            budget.check(g, need, None).unwrap();
             for free in [0, 100, 1 << 25, 1 << 26, need - 1] {
                 if free >= need {
-                    budget.check(g, free).unwrap();
+                    budget.check(g, free, None).unwrap();
                     continue;
                 }
                 let count = (1..g.walkers)
                     .rev()
                     .find(|&w| required(w) <= free as u128)
                     .unwrap_or(0);
-                let error = budget.check(g, free).unwrap_err();
+                let error = budget.check(g, free, None).unwrap_err();
                 assert!(error.contains(&format!("budget: {count} (")), "{error}");
                 assert!(error.contains(&format!("{need} bytes, {free} bytes free")));
             }
@@ -214,6 +308,57 @@ mod tests {
         let input = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../benchmark/hubbard_chain/inputs/hubbard_chain_L128/namelist.def");
         Model::prepare(&input, config).unwrap()
+    }
+
+    #[test]
+    fn memory_indexed_bins_recompute_windows_and_local_ownership() {
+        let mut m = model(&OptConfig::default());
+        m.data.modpara.lanczos_guide_eps = 0.125;
+        let samples = 120;
+        let walkers = 60;
+        for (split, rank) in [(1, None), (2, None), (2, Some(0)), (2, Some(1))] {
+            m.data.modpara.nsplit_size = split;
+            let local = |w: usize| match rank {
+                None => w,
+                Some(0) => w / 2,
+                _ => w.div_ceil(2),
+            };
+            let required = |w: usize| {
+                let n = local(w);
+                let budget = Budget::new(geometry(n), &m, false, 100_000, samples / w).unwrap();
+                budget.fixed + n as u128 * budget.per_walker(n).unwrap()
+            };
+            let g = geometry(local(walkers));
+            let budget = Budget::new(g, &m, false, 100_000, 2).unwrap();
+            for cap in [2, 3, 5, 8, 15, 20, 24, 30] {
+                for free in [required(cap) - 1, required(cap)] {
+                    let expected = (split as usize..walkers)
+                        .rev()
+                        .find(|&n| samples % n == 0 && required(n) <= free)
+                        .unwrap_or(0);
+                    let error = budget
+                        .check(
+                            g,
+                            free as usize,
+                            Some(BinBudget {
+                                model: &m,
+                                walkers,
+                                windows: 2,
+                                rank,
+                            }),
+                        )
+                        .unwrap_err();
+                    assert!(
+                        error.contains(&format!("device budget: {expected} (")),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            largest_divisor(24_000, 24_000, false, |n, _| Ok(n <= 2872)).unwrap(),
+            2400
+        );
     }
 
     #[test]
