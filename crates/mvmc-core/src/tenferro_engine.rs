@@ -35,6 +35,14 @@ impl SerialEngine {
         &mut self,
         f: impl FnOnce(&mut dyn Engine) -> tenferro_tensor::Result<T>,
     ) -> Result<T, StageError> {
+        self.exec_cpu(|cpu| f(cpu))
+    }
+
+    /// CPU-specific entry for replaying prepared dots in a single execution scope.
+    pub(crate) fn exec_cpu<T>(
+        &mut self,
+        f: impl FnOnce(&mut CpuEngine) -> tenferro_tensor::Result<T>,
+    ) -> Result<T, StageError> {
         let result = f(&mut self.0);
         clear_upper_vector_state();
         Ok(result?)

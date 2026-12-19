@@ -41,6 +41,26 @@ pub fn exact_zero(values: &[C]) -> Result<bool, String> {
     Ok(zero)
 }
 
+/// Spin factors for one GC orbital derivative plane on CPU and CUDA.
+/// The coefficient of the directed pair `(a, b)` is at `spin(a) + 2 * spin(b)`.
+/// General orbitals already include both spin labels in their indices.
+pub fn orbital_spin_factors(
+    weights: &QuantumProjectionWeights,
+    spin: usize,
+    general: bool,
+) -> [f64; 4] {
+    if general {
+        return [1.; 4];
+    }
+    let cs = weights.spgl_cos_sin[spin].re;
+    [
+        -cs,
+        -weights.spgl_sin_sin[spin].re,
+        weights.spgl_cos_cos[spin].re,
+        cs,
+    ]
+}
+
 pub(super) struct Wave<'a> {
     data: &'a ExpertModeData,
     matrix: &'a SlaterMatrixData,
@@ -227,12 +247,7 @@ impl<'a> Wave<'a> {
         let indices = self.data.orbital_idx_matrix.as_ref().unwrap();
         let signs = self.data.orbital_sgn_matrix.as_ref().unwrap();
         for (qp, &w) in self.weights.qp_full_weight.iter().enumerate() {
-            let spin = qp % gauss;
-            let cs = self.weights.spgl_cos_sin[spin].re;
-            let alpha = [
-                [-cs, self.weights.spgl_cos_cos[spin].re],
-                [-self.weights.spgl_sin_sin[spin].re, cs],
-            ];
+            let alpha = orbital_spin_factors(self.weights, qp % gauss, general);
             let map = |x: usize| {
                 let (site, sign) = crate::qp::translated_site(
                     self.data,
@@ -250,7 +265,7 @@ impl<'a> Wave<'a> {
                 let (u, si) = map(a);
                 for (j, &b) in labels.iter().enumerate() {
                     let (v, sj) = map(b);
-                    let scale = if general { 1. } else { alpha[a / n][b / n] };
+                    let scale = alpha[a / n + 2 * (b / n)];
                     if scale != 0. {
                         buffer[indices[(u, v)] as usize] +=
                             g[i + j * labels.len()] * scale * (si * sj * signs[(u, v)]) as f64;
@@ -474,6 +489,42 @@ mod tests {
         assert!(!exact_zero(&[z, C::new(0., f64::from_bits(1)), -z]).unwrap());
         assert!(!exact_zero(&[C::ONE, C::from(0.5 * f64::EPSILON), -C::ONE]).unwrap());
         assert!(exact_zero(&[C::from(f64::INFINITY)]).is_err());
+    }
+
+    #[test]
+    fn directed_spin_factors_keep_both_gradient_orientations() {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nmp_trans = 1;
+        data.modpara.nsp_gauss_leg = 1;
+        data.para_qp_trans = vec![C::ONE];
+        data.slater_params = vec![C::ZERO, C::new(1., 1.), C::new(1., 5.), C::ZERO];
+        data.orbital_idx_matrix = Some(mvmc_expert_parsers::IndexTable::from_rows(vec![
+            vec![0, 1],
+            vec![2, 3],
+        ]));
+        data.orbital_sgn_matrix = Some(mvmc_expert_parsers::IndexTable::filled(2, 1));
+        crate::qp::init_qp_weight(&mut data);
+        let weights = data.qp_weights.as_mut().unwrap();
+        weights.spgl_cos_cos[0] = C::from(0.75);
+        weights.spgl_sin_sin[0] = C::from(0.25);
+        weights.spgl_cos_sin[0] = C::from(3_f64.sqrt() / 4.);
+        // For one up/down pair the Pfaffian is z = 3/4 f01 + 1/4 f10.
+        // Reversing the labels negates both Pf and its derivative.
+        let z = C::new(1., 2.);
+        let mut matrix = SlaterMatrixData::zeros(1, 2, 1, true);
+        matrix.slater_elm.set(0, 0, 3, z);
+        matrix.slater_elm.set(0, 3, 0, -z);
+        let wave = Wave::new(&data, &matrix).unwrap();
+        for labels in [[0, 3], [3, 0]] {
+            let grad = wave.gradient(&mut SerialEngine::new(), &labels, wave.pf(&labels));
+            for (j, factor) in [0., 0.75, 0.25, 0.].into_iter().enumerate() {
+                // One 2x2 solve, one product and one complex division.
+                let d = C::from(factor) / z;
+                assert!((grad[2 * j] - d).norm() <= 16. * f64::EPSILON);
+                assert!((grad[2 * j + 1] - C::I * d).norm() <= 16. * f64::EPSILON);
+            }
+        }
     }
 
     #[test]

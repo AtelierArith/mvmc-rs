@@ -83,6 +83,64 @@ fn data() -> ExpertModeData {
 }
 
 #[test]
+fn sampler_and_measurement_exchange_padded_planes_without_reordering() {
+    // Only literal storage and copies are compared exactly (#190, #754).
+    // Use asymmetric tags so neither skew symmetry nor equal QPs hide a swap.
+    let mut state = VmcOptimizationState::zeros(5, 2, 0, 0, 3, 2, false, true);
+    let mut batch = crate::measurement_batch::MeasurementBatchWorkspace::default();
+    batch.configure(4, 3, 2, false);
+    batch.configure(4, 3, 2, true);
+    let tables = &mut state.slater_matrix;
+    let real_ptr = tables.inv_m_real.as_slice().as_ptr();
+    let complex_ptr = tables.inv_m.as_slice().as_ptr();
+    let pf_ptr = tables.pf_m_real.as_ptr();
+    let complex_pf_ptr = tables.pf_m.as_ptr();
+    let tags = [0x8000_0000_0000_0000, 1, 0x7ff8_0000_0000_0754];
+    for (qp, bits) in tags.into_iter().enumerate() {
+        tables.inv_m_real.set(qp, 1, 3, f64::from_bits(bits));
+        tables.inv_m_real.set(qp, 3, 1, 7.5);
+        tables.inv_m_real.set_pad_slot(qp, -2.5);
+        tables.pf_m_real[qp] = f64::from_bits(bits);
+    }
+    sync_real_fsz_shadow(&mut state);
+    for slot in [1, 0, 1] {
+        for complex in [false, true] {
+            swap_batch_tables(
+                &mut state,
+                &mut batch.real,
+                &mut batch.complex,
+                slot,
+                complex,
+            );
+        }
+        let real = &batch.real[slot];
+        let complex = &batch.complex[slot];
+        assert_eq!(real.inv.as_slice().as_ptr(), real_ptr);
+        assert_eq!(complex.inv.as_slice().as_ptr(), complex_ptr);
+        assert_eq!(real.pf.as_ptr(), pf_ptr);
+        assert_eq!(complex.pf.as_ptr(), complex_pf_ptr);
+        for (qp, bits) in tags.into_iter().enumerate() {
+            let offset = 17 * qp + 1 + 4 * 3;
+            assert_eq!(real.inv.as_slice()[offset].to_bits(), bits);
+            assert_eq!(complex.inv.as_slice()[offset].re.to_bits(), bits);
+            assert_eq!(complex.inv.get(qp, 3, 1), Complex64::new(7.5, 0.0));
+            assert_eq!(complex.inv.pad_slot(qp), Complex64::new(-2.5, 0.0));
+            assert_eq!(real.pf[qp].to_bits(), bits);
+            assert_eq!(complex.pf[qp].re.to_bits(), bits);
+        }
+        for complex in [true, false] {
+            swap_batch_tables(
+                &mut state,
+                &mut batch.real,
+                &mut batch.complex,
+                slot,
+                complex,
+            );
+        }
+    }
+}
+
+#[test]
 fn real_fsz_shadow_copies_inverse_pads_and_preserves_unmatched_tail() {
     let mut state = VmcOptimizationState::zeros(2, 1, 0, 0, 1, 1, false, true);
     state.slater_matrix.inv_m_real.as_mut_slice().fill(3.0);

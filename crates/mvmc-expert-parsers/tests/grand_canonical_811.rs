@@ -150,6 +150,15 @@ fn gc_anti_parallel_orbitals_use_printed_flag_indices_and_unique_pairs() {
     .unwrap();
     let original = parse_expert_mode_files(fixture("ap").join("namelist.def")).unwrap();
     assert_eq!(reordered.optimization_flags, original.optimization_flags);
+    let indices = reordered.orbital_idx_matrix.as_ref().unwrap();
+    assert_eq!(indices.column(1), &[1, 5, 9, 13]);
+    let duplicate = changed("ap", "orbitalidx.def", |s| {
+        s.replace("\n1 0 4\n", "\n0 1 4\n")
+    });
+    assert!(duplicate
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate GC anti-parallel orbital pair"));
     for (from, to) in [
         ("0 0 0\n", "0 1 0\n"),
         ("ComplexType 1", "ComplexType 2"),

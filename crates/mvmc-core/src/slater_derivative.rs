@@ -20,8 +20,8 @@ pub(crate) fn inverse_overlap(ip: Complex64) -> Complex64 {
 }
 
 pub(crate) struct SlaterDerivativeScratch {
-    /// Real-mode QP/orbital accumulation (`[qp][orbital]`): the real main
-    /// calculation has no imaginary parts, so it never touches `qp_orbital`.
+    /// Real-mode accumulation in `[orbital, qp]` order. Real measurements
+    /// leave the complex `qp_orbital` buffer untouched.
     qp_orbital_real: Vec<f64>,
     qp_orbital: Option<ComplexTensor>,
     weighted_orbital: Option<ComplexTensor>,

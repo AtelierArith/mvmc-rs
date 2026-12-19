@@ -13,7 +13,8 @@
 //!    per-sample consumers run.
 //!
 //! Stage B keeps the C accumulation order (energy, `HO`, `OO`, Green sums are all
-//! sample-ordered sums), and no RNG is involved, so every output byte is independent of `B`.
+//! sample-ordered sums), and no RNG is involved. The slot exchange preserves every
+//! stored bit, including the pad of each inverse plane.
 //! `B = 1` is exactly the former serial order.
 //!
 //! # Buffers
@@ -122,10 +123,11 @@ pub fn stage_a_pfaffian(
             continue;
         }
         let set = &mut batch.real[slot];
+        let stride = set.inv.qp_stride();
         set.inv.overwrite_matrices(|inverse_storage| {
             crate::threading::for_each_chunk_pair_mut(
                 inverse_storage,
-                nn + 1,
+                stride,
                 &mut set.pf,
                 1,
                 crate::threading::scaled_cost_ns(n, nn),
@@ -367,6 +369,37 @@ mod tests {
             batch.status[slot] = SlotStatus::Ready;
         }
         batch
+    }
+
+    #[test]
+    fn stage_a_rebuilds_only_active_matrices_and_preserves_each_qp_pad() {
+        // Slot, QP and electron counts are distinct. A reused, partially filled
+        // batch must leave the inactive slot and *every* pad untouched.
+        let mut batch = setup(2, 3, &[vec![0, 2, 1, 3], vec![3, 1, 0, 2]]);
+        let slater = skew_slater(3, 4);
+        // Use distinct quiet NaN payloads as opaque padding markers.
+        let pads = [[0, 1, 2], [3, 4, 5]].map(|slot| slot.map(|i| 0x7ff8_0000_0000_0100 + i));
+        for (set, pad) in batch.real.iter_mut().zip(pads) {
+            for (qp, bits) in pad.into_iter().enumerate() {
+                set.inv.set_pad_slot(qp, f64::from_bits(bits));
+            }
+        }
+        batch.real[0].inv.set(2, 1, 3, -0.0);
+        batch.real[0].pf[2] = -0.0;
+        batch.status.fill(SlotStatus::Skipped);
+        stage_a_pfaffian(&slater, &mut batch, &[1], 4, 2, 3);
+        assert_eq!(batch.status, [SlotStatus::Skipped, SlotStatus::Ready]);
+        assert_eq!(
+            batch.real[0].inv.get(2, 1, 3).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(batch.real[0].pf[2].to_bits(), (-0.0_f64).to_bits());
+        for (set, pad) in batch.real.iter().zip(pads) {
+            for (qp, bits) in pad.into_iter().enumerate() {
+                // Inspect the raw column boundary independently of the setter.
+                assert_eq!(set.inv.as_slice()[16 + 17 * qp].to_bits(), bits);
+            }
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 # Memory-layout inventory (issue #754)
 
-This is the inventory step of #754 ("Store every dense numeric array column-major"). It
-lists every buffer with a two-dimensional or higher meaning, its current memory layout and
-its consumers, so that the conversion steps of #754 have a checked-in starting point.
+This inventory tracks the dense storage and consumers covered by #754.
+Shapes list the fastest axis first. For example, a compact plane of side
+`n` in a batch of walkers uses `i + n*(j + n*(qp + NQP*walker))`.
+The CPU inverse reserves one extra element after each square plane.
 
 - Initial snapshot: `main` at `d3806087` (2026-12-09). The Lanczos entries
   record the later conversion to column-major storage.
@@ -20,14 +21,12 @@ Naming: "row-major `(r, c)`" means element `(r, c)` of an `R x C` matrix sits at
 "column-major" means it sits at `r + c * R`. "C order" elsewhere in this repository is the
 operation order of C mVMC, not a memory layout.
 
-## 1. Row-major dense storage at the initial audit
-
-Section 3 records the current layout for any buffer that also appears there.
+## 1. Sampler, derivatives and projection tables
 
 | Path | Object | Layout today | Consumers / notes |
 |---|---|---|---|
 | `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` | column-major `[2L, 2L, NQP]` (#1316) | `slater_update.rs` stores each signed value directly. BackFlow, sampler and measurement readers use `row + 2L * (col + 2L * qp)`. |
-| `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | rank-one and rank-two updates | `InvMColMajor` with `inv_stride = n_size * n_size + 1` | `msj + n_size * msi` addresses row `msj` of column `msi`. See the type in `state.rs` for the inverse sign convention. |
+| `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | rank-one and rank-two updates | `InvMColMajor::qp_stride()` gives the leading dimension of the packed tenferro tensor. | `msj + n_size * msi` addresses row `msj` of column `msi`. See the type in `state.rs` for the inverse sign convention. |
 | `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input | column-major scratch with strict lower entries derived from C’s strict upper triangle of M | Ordinary sampling gathers directly from Slater columns. FSZ and batch inputs use `pfapack::faer_pfaffian::rebuild_upper`. Both use colmat’s `pfaffian_inverse` (#1321). |
 | `crates/mvmc-core/src/gc/wave.rs` | GC occupied matrix, inverse residual and Pfaffian cofactors (#1324) | Column-major `[ncur, ncur]` throughout, using `i + ncur * j`. | Keep the occupied label order. The tenferro scaling and signed-minor paths write the same orientation. `gradient` visits row `i` then column `j` in C order for repeated orbital indices. |
 | `crates/mvmc-core/src/slater_derivative.rs` | `TransOrbTables::{trans_orb_idx, trans_orb_sgn}` | column-major `[msi, msj, translation]` with `msi + n_size * (msj + n_size * translation)` (#1315), including FSZ | `slater_derivative.rs` (derivative loops), `tenferro_measurement.rs` (tenferro measurement). Integer tables, but they drive the numeric gather. |
@@ -42,8 +41,11 @@ keeps the C order when selecting representative pairs and checking file records.
 |---|---|---|
 | `crates/mvmc-expert-parsers/src/parsers/jastrow.rs`, `types.rs` | `JastrowSection::idx_matrix`, `ExpertModeData::jastrow_idx` | Column-major `ri + Nsite * rj`. SpinJastrow takes ownership of the same flat storage. GPU Opt narrows slots in storage order. GC endpoints and CPU projection use logical site pairs. |
 | `crates/mvmc-expert-parsers/src/types.rs` | `orbital_idx_matrix`, `orbital_sgn_matrix` | Column-major `ri + width * rj` where width is Nsite for normal orbitals and twice Nsite for general orbitals. Slater updates, translated derivatives, BackFlow, GC, GPU Opt and GC SR preserve directed lookup and sign. |
+| `crates/mvmc-expert-parsers/src/{index_table,parsers/orbital,parsers/backflow}.rs` | Directed pair validation | The same `pair_slot` indexes lookup tables and duplicate masks. BackFlow numbers a bond by `neighbor_slot + range * center` before pairing two bonds. |
+| `crates/mvmc-expert-parsers/src/{parsers/qptrans,lattice_twist}.rs` | Input coverage masks | The forward and inverse checks use `[site, translation]`. Twist checks use `[site, spin, operator]`. |
+| `crates/mvmc-expert-parsers/src/utils/qp_weight.rs` | Fixed and full projection weights | `leg + n_leg * translation`, then `fix + nqp_fix * opt_trans`. |
 
-## 3. Already column-major (trailing batch)
+## 3. Column-major storage and trailing batches
 
 | Path | Object | Layout |
 |---|---|---|
@@ -51,9 +53,9 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-stdface/src/{model_util,stdface_main}.rs` (#1326) | Symmetry maps and phases, orbital classes and signs, cell visitation, general orbitals and Jastrow classes | Column-major `symmetry + Nsite * site`, `i + Nsite * j` or `i + Ncell * j`. Only uniform replacements and counts scan raw storage. C loops still determine representatives, class numbers and output order. |
 | `crates/mvmc-uhf/src/{hf,lib,linalg,output}.rs` | UHF Hamiltonian, Green function, eigensolver work matrices, occupied eigenvectors and orbital output scratch | column-major `row + col * leading_dimension`; tenferro consumes this layout directly. C observable and orbital files retain their existing record order. |
 | `crates/mvmc-uhf/src/{definition,output}.rs` | UHF `OrbitalIdx` and `OrbitalSgn` | column-major `row + col * (2*Nsite)`; the output accumulation follows C file record order. |
-| `crates/mvmc-core/src/state.rs` | `InvMColMajor<T>` (`inv_m`, `inv_m_real`) | column-major `[QP][mi+si*Ne][mj+sj*Ne]` plus one pad slot per QP; `qp * (n_size^2 + 1) + row + col * n_size` |
-| `crates/mvmc-core/src/state.rs` | `SamplingWorkspace::{inv_m_real_temp, inv_m_temp}` | `[n_size, n_size, n_qp_full]`; the sampler copies its planes into the padded `InvMColMajor` planes above |
-| `crates/mvmc-core/src/state.rs` | `ElectronConfiguration::{ele_idx, ele_cfg, ele_num, ele_spn, ele_proj_cnt}` (and `burn_*`) | `[sample][mi + si * n_elec]`, `[sample][ri + si * n_site]`, `[sample][proj]`: column-major `[n, 2, n_sample]` / `[n_proj, n_sample]` with the walker axis trailing. The indexing is the trailing-batch column-major layout; the doc comment of `vmc_make_sample_real` (`sampling/driver.rs`) used to call it row-major. |
+| `crates/mvmc-core/src/state.rs` | `InvMColMajor<T>` (`inv_m`, `inv_m_real`) | `[n_size² + 1, NQP]` with offset `row + col * n_size + qp * qp_stride()`. Sampling works directly in these padded planes. Removed the unused unpadded real and complex tables and their companion Pfaffian vectors from `SamplingWorkspace`. |
+| `crates/mvmc-core/src/gc/wave.rs`, `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs` | Orbital spin factors | Both GC gradients use `orbital_spin_factors` with `spin(a) + 2 * spin(b)`. The two off-diagonal coefficients have different signs. |
+| `crates/mvmc-core/src/state.rs` | `ElectronConfiguration` saved samples | `ele_idx` and FSZ `ele_spn` use `[electron slot, sample]`. In normal mode the slot is `mi + n_elec * spin`. `ele_cfg` and `ele_num` use `[site, spin, sample]`, `ele_proj_cnt` uses `[projection, sample]` and `sampled_rbm` uses `[field, sample]`. The burn-in and temporary buffers hold one configuration each. |
 | `crates/mvmc-core/src/sampling/initial.rs`, `sampling/projection.rs`, `observables/green_measurements.rs` | per-walker views of the buffers above | `ele_idx[mi + si * n_elec]`, `ele_cfg[ri + si * n_site]`, `ele_num[r + s * n_site]` |
 | `crates/mvmc-expert-parsers/src/{lib,types}.rs`, `crates/mvmc-core/src/sampling/projection.rs` | SpinJastrow site-pair classes | column-major `i + j*Nsite`; the shared Jastrow parser validates records first and projection counts use the canonical upper triangle in C loop order. |
 | `crates/mvmc-core/src/state.rs` | `SROptData::{sr_opt_o_store, sr_opt_o_store_real}` | column-major `[component, sample]` (`o[i + sample * n]`) |
@@ -63,9 +65,11 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-core/src/slater_derivative.rs`, `tenferro_measurement.rs` | reads of an `inv_m` plane at `inv_plane[msj + msi * n_size]` | reads element `(msj, msi)` of the column-major plane, the C kernel's index; documented at the read site in `tenferro_measurement.rs` |
 | `crates/mvmc-core/src/sampling/projection.rs`, `gpu/mvmc-gpu-cuda/src/{interval.rs,interval_kernels.cu,opt/model.rs,opt/kernels.cu}` | packed charge Jastrow class maps | column-major `a + b*Nsite`. Interval packs the canonical upper triangle and resident consumers use the same triangle. |
 | `crates/mvmc-core/src/measurement_batch.rs`, `batched_pfaffian.rs` | per-sample CPU slots `[n*n + 1, NQP]`; Pfaffian/inverse planes `[n, n, planes]` | column-major, batch trailing |
-| `crates/mvmc-core/src/tenferro_measurement.rs` | tenferro measurement operands (`[terms, n_qp, n_size]`, `[4, sp_len]`, `[sp_len, n_size, n_size]`, `[b, s] x [s, m, n]`) | column-major |
-| `crates/mvmc-core/src/sr/tenferro.rs`, `sr/cg.rs`, `sr.rs`, `sr_observer.rs` | SR stores, Gram, S, Cholesky input | column-major |
-| `crates/mvmc-core/src/lanczos/second.rs` | 4×4 moment and basis transform, 3×3 overlap, Hamiltonian and H² | column-major through accumulation, reduction and LAPACK. The moment writer emits the C header's row order. |
+| `crates/mvmc-core/src/tenferro_measurement.rs` | `TransferScratch` | For multiple outputs, two `[1, term, QP]` panels feed a tenferro `PreparedDot` that accumulates into `[term, QP]` in electron order. A `[2, term]` table holds inverse and Slater offsets shared by multiple QPs. A single output retains the original contiguous dot on `[n_size, 1, 1]`. |
+| `crates/mvmc-core/src/tenferro_measurement.rs` | Slater derivative | The weights `[4, sp, sector]` contract with the padded inverse view `[sp, n_size², sector]` to give `[4, n_size², sector]`. Each sector preserves the input order of its spin projections. |
+| `crates/mvmc-core/src/sr/{tenferro,cg,observer}.rs`, `sr.rs` | SR stores, Gram, S, Cholesky input | The feature index is contiguous within each sample. Gram, S and the captured Cholesky input use `row + leading_dimension * col`. |
+| `crates/mvmc-core/src/lanczos/second.rs` | 4×4 moment and basis transform, 3×3 overlap, Hamiltonian and H² | column-major through accumulation, reduction and the colmat generalized eigenproblem. The moment writer emits the C header's row order. |
+| `crates/mvmc-core/src/lanczos/support.rs`, `state.rs` | Lanczos power samples and support sums | Each sample has one vector of local powers and a weight. CPU and device block sums share `[moment, block]` order. Each block contains M02 and M11, followed by M03 and M12 for the second step. |
 | `crates/mvmc-core/src/gc/stabilized/refinement.rs` | Exact occupied Slater matrix (#1325) | Column-major `row + n * col` in label order. C 1.5.0 tests both directions for exact skew symmetry before pivoting. Complex rational arithmetic preserves binary64 inputs and cancellations during the acceptance decision. |
 | `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse and small skew matrix | The inverse uses the existing `InvMColMajor` plane. The small matrix writes both triangles in the orientation C passes to `DSKPFA`, with an explicit sign for the authoritative upper triangle. |
 | `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
@@ -85,7 +89,8 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-stdface/src` (#1326) | Wannier90 records and generated Expert text | Read printed orbital pairs in any order. Emit records in C order, including directed pairs and conjugates. Coordinate triples and variable lists of fixed-arity interaction records keep their field order. |
 | `crates/mvmc-stdface/src/vals.rs` (#1340, #1341) | Fixed 3×3 geometry, supercell, spin coupling and Wannier cutoff matrices | `Mat3<T>` stores `row + 3 * column`. Input keywords and output formulas retain logical indices. The Wannier inverse keeps the C cofactor and summation order. |
 | `crates/mvmc-expert-parsers/src/parsers/doublon_holon.rs` | `(definition, site)` seen matrix | already column-major, mirrors Julia's `findfirst` order |
-| `crates/mvmc-greenr2k/src/lib.rs` (#1339) | Direct, reciprocal and supercell matrices | Column-major `[vector][component]` with each vector contiguous. The reciprocal basis uses tenferro `transpose_view([1, 0])` followed by `inv`. Nearest images and Fourier paths read components in the original summation order. |
+| `crates/mvmc-greenr2k/src/lib.rs` (#1339) | Direct, reciprocal and supercell matrices | Column-major `[component, vector]` with each vector contiguous. The reciprocal basis uses tenferro `transpose_view([1, 0])` followed by `inv`. Nearest images and Fourier paths read components in the original summation order. |
+| `crates/mvmc-greenr2k/src/lib.rs`, `src/bin/respack2wan90.rs` | Correlator indices, Fourier tables and Wannier records | `Indx` uses `[nr, 8, l, r]` and `Cor` uses `[nr, 6, jo, io, w]`. The charged and neutral phase matrices `[nk, nr]` give products `[nk, 6, jo, io, w]`. Wannier matrix records use `(i-1) + n*(j-1)`. |
 | `crates/sfmt19937`, `threading.rs` (`GAP_COUNTS`), parser `qptrans.rs`, `opt_flag.rs`, `rbm.rs` (`2 * index + 1`) | interleaved real/imag pairs, RNG blocks, counters | not matrices |
 
 ## 5. Findings for the conversion steps
@@ -110,11 +115,36 @@ keeps the C order when selecting representative pairs and checking file records.
    directly for `row > col` into column-major scratch. FSZ and batch paths copy
    the skew counterpart from the strict upper triangle of an assembled M plane
    without conjugation. Colmat computes `Pf(A)` and `A^-1` together. The sampler
-   explicitly negates the inverse on success. The batch returns the true inverse.
+   explicitly negates the inverse on success. The batched factorization returns
+   the true inverse and stage A negates it when writing each padded slot.
 5. The sampler updates and Lanczos nodal inverse use C names for indices into
    column-major `InvM` bytes. Both read the existing plane directly. UHF matrices
    and orbital lookup tables are column-major. Expert index tables follow the
    same convention (#1319).
+6. The old `accel_validation.rs` pair enumeration disappeared with the
+   stage backend in #788. It has no remaining dense storage.
+
+### How to check the layout
+
+The checks distinguish data movement from arithmetic, following
+[the project comparison policy](../NUMERICAL_COMPARISONS.md#comparison-rules).
+
+- `sampler_and_measurement_exchange_padded_planes_without_reordering`
+  checks the allocation addresses of both inverse and Pfaffian tables
+  after repeated exchanges. The real-to-complex FSZ copy carries literal
+  negative zero, a subnormal and a NaN payload through three different QPs.
+- `stage_a_rebuilds_only_active_matrices_and_preserves_each_qp_pad`
+  checks opaque pad bits in both active and skipped slots during a rebuild.
+- `transfer_panels_keep_qp_last_and_preserve_the_electron_reduction`
+  checks gather offsets, cancellation and a change of plan at 15 and 16
+  outputs, including reuse of the scratch on subsequent samples.
+- `weighted_device_columns_keep_four_moments_across_five_blocks`
+  checks unequal block weights and distinct real moments without
+  reconstructing a second copy of the device table.
+- The existing C, supplied-tape and RNG tests check the numerical signs,
+  proposal order, decisions and saved samples. Computed values keep the
+  original error bounds. The storage tests do not use calculated
+  floating-point values as bitwise references.
 
 ## Rank-one sampler timing (#1316)
 

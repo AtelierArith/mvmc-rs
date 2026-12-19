@@ -104,6 +104,10 @@ fn compact_and_explicit_bf_tables_have_one_validated_representation() {
         equivalent.backflow.unwrap().ranges,
         data.backflow.unwrap().ranges
     );
+    // The reverse ordered pair is distinct. Repeating it must fail.
+    let duplicate = explicit.replace("\n0 3 0 3 0\n", "\n3 0 3 0 0\n");
+    case.write("bf.def", &duplicate);
+    assert!(case.parse().unwrap_err().contains("duplicated BF entry"));
     for bad in [
         explicit.replace("0 0 0 0 0", "0 0 0 1 0"),
         explicit.replace("0 0 0 0 0", "0 0 0 0 1"),

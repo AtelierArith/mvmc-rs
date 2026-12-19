@@ -120,7 +120,7 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
     let mut ele_spn = config.tmp_ele_spn.clone();
     let mut proj_cnt_new = vec![0; n_proj];
     let mut pf_m_new = vec![0.0; n_qp_full];
-    let stride = n_size * n_size + 1;
+    let stride = state.slater_matrix.inv_m_real.qp_stride();
     let n_out_step = if burn_flag {
         n_sample + 1
     } else {

@@ -2,6 +2,14 @@
 
 use std::ops::{Index, IndexMut};
 
+/// Directed site or bond pairs use the same layout in lookup tables and
+/// duplicate checks. The first endpoint is contiguous.
+#[inline]
+pub(crate) fn pair_slot(size: usize, row: usize, col: usize) -> usize {
+    assert!(row < size && col < size);
+    row + size * col
+}
+
 /// A square table with the first logical index contiguous. The entry
 /// `(row, col)` is at `row + size * col`, including for directed maps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,7 +73,7 @@ impl IndexTable {
     /// Read a logical entry if both coordinates exist.
     #[inline]
     pub fn get(&self, row: usize, col: usize) -> Option<&i64> {
-        (row < self.size && col < self.size).then(|| &self.values[row + self.size * col])
+        (row < self.size && col < self.size).then(|| &self[(row, col)])
     }
 
     /// Traverse logical rows in C file order.
@@ -79,16 +87,14 @@ impl Index<(usize, usize)> for IndexTable {
 
     #[inline]
     fn index(&self, (row, col): (usize, usize)) -> &Self::Output {
-        assert!(row < self.size && col < self.size);
-        &self.values[row + self.size * col]
+        &self.values[pair_slot(self.size, row, col)]
     }
 }
 
 impl IndexMut<(usize, usize)> for IndexTable {
     #[inline]
     fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut Self::Output {
-        assert!(row < self.size && col < self.size);
-        &mut self.values[row + self.size * col]
+        &mut self.values[pair_slot(self.size, row, col)]
     }
 }
 
