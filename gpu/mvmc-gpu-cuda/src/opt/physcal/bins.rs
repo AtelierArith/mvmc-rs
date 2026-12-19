@@ -166,9 +166,16 @@ impl Measurement {
         let (first, second) = match solution {
             Ok(pair) => pair,
             Err(error) => {
-                // Strict support failures retain the audit only. A failed Lanczos
-                // solve also preserves the ordinary bin and C's empty LS files.
+                // C opens indexed files before the audit. Later solve failures
+                // also preserve ordinary numerical results.
                 if let Some((support, guide)) = diagnostic {
+                    if !second_failed
+                        && error != mvmc_core::io::LANCZOS_ALPHA_FAILURE
+                        && m.lanczos_support_mode == 0
+                    {
+                        mvmc_core::io::output_lanczos_support_stop(data, bin, output, binary)
+                            .map_err(|e| e.to_string())?;
+                    }
                     mvmc_core::io::output_lanczos_support(data, bin, output, &support)
                         .map_err(|e| e.to_string())?;
                     if let Some(line) = guide {

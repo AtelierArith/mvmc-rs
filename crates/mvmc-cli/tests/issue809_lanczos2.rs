@@ -98,7 +98,12 @@ fn check(case: &str, strict_mismatch: bool) {
     );
     if strict_mismatch {
         for suffix in ["out", "var", "ls2_out", "ls2_moment"] {
-            assert!(!output.join(format!("zvo_{suffix}_001.dat")).exists());
+            assert_eq!(
+                fs::metadata(output.join(format!("zvo_{suffix}_001.dat")))
+                    .unwrap()
+                    .len(),
+                0
+            );
         }
         return;
     }

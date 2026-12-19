@@ -1092,7 +1092,14 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
             // C `CheckPowerLanczosSupport(comm_parent)`, the last step of
             // `WeightAverageWorkSpace` (develop average.c:420), before the bin's output (#743).
             if data.modpara.lanczos_mode > 0 {
-                check_lanczos_support(data, state, sample, output_dir, reducer)?;
+                check_lanczos_support(
+                    data,
+                    state,
+                    sample,
+                    output_dir,
+                    options.binary_output,
+                    reducer,
+                )?;
             }
             if let Some(guide) = state
                 .phys_quantities
@@ -1253,6 +1260,7 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
     state: &mut VmcOptimizationState,
     bin: usize,
     output_dir: Option<&std::path::Path>,
+    binary: bool,
     reducer: &R,
 ) -> Result<(), String> {
     use crate::lanczos::support::{format_support_diagnostic, SupportMode};
@@ -1304,13 +1312,21 @@ fn check_lanczos_support<R: Reducer + ?Sized>(
             // rank zero only. Weights and skipped rows can differ by rank.
             phys.lanczos_sample_count = diagnostic.sample_count;
             match output_dir {
-                Some(dir) if reducer.is_output_root() => crate::io::output_lanczos_support(
-                    data,
-                    bin,
-                    dir,
-                    &format_support_diagnostic(data.modpara.lanczos_step, mode, diagnostic),
-                )
-                .map_err(|error| error.to_string()),
+                Some(dir) if reducer.is_output_root() => {
+                    if mode == SupportMode::Strict
+                        && diagnostic.status != crate::lanczos::support::SupportStatus::Pass
+                    {
+                        crate::io::output_lanczos_support_stop(data, bin, dir, binary)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    crate::io::output_lanczos_support(
+                        data,
+                        bin,
+                        dir,
+                        &format_support_diagnostic(data.modpara.lanczos_step, mode, diagnostic),
+                    )
+                    .map_err(|error| error.to_string())
+                }
                 _ => Ok(()),
             }
         },

@@ -995,7 +995,15 @@ mod tests {
                     .unwrap_err()
                     .contains("support inconclusive"));
                 assert!(work.join("strict/zvo_ls_support_001.dat").is_file());
-                assert_eq!(fs::read_dir(work.join("strict")).unwrap().count(), 1);
+                for suffix in ["out", "var", "ls_out", "ls_qqqq", "nzguide"] {
+                    assert_eq!(
+                        fs::metadata(work.join(format!("strict/zvo_{suffix}_001.dat")))
+                            .unwrap()
+                            .len(),
+                        0
+                    );
+                }
+                assert_eq!(fs::read_dir(work.join("strict")).unwrap().count(), 6);
             }
             fs::remove_dir_all(work).unwrap();
         }
@@ -1264,6 +1272,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA for indexed strict support stops"]
+    fn lanczos_c_bins_strict_corrected_headers() {
+        strict_corrected(1);
+    }
+
+    #[cfg(feature = "two-gpu-tests")]
+    #[test]
+    #[ignore = "requires two CUDA devices for indexed strict support stops"]
+    fn two_gpu_lanczos_c_bins_strict_corrected_headers() {
+        strict_corrected(2);
+    }
+
+    fn strict_corrected(split: usize) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+        let work =
+            std::env::temp_dir().join(format!("strict-corrected-{split}-{}", std::process::id()));
+        copy_corrected_input(&source, &work);
+        let path = work.join("modpara.def");
+        let input = fs::read_to_string(&path)
+            .unwrap()
+            .replace("NVMCSample      256", "NVMCSample      8")
+            .replace("NDataQtySmp    1", "NDataQtySmp    2")
+            .replace("NSplitSize     1", &format!("NSplitSize {split}"));
+        fs::write(path, input).unwrap();
+        let out = work.join("output");
+        let error = run(&[
+            work.join("namelist.def").into(),
+            source.join("zqp_opt.dat").into(),
+            out.clone().into(),
+            "--c-bins".into(),
+            "-b".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("support inconclusive"), "{error}");
+        // C v1.5.0 InitFilePhysCal writes the two native integers before sampling.
+        assert_eq!(
+            fs::read(out.join("zvo_varbin_001.dat")).unwrap(),
+            [17_i32.to_ne_bytes(), 1_i32.to_ne_bytes()].concat()
+        );
+        for suffix in [
+            "out",
+            "ls_qqqq",
+            "ls_out",
+            "cisajs",
+            "cisajscktalt",
+            "cisajscktaltex",
+            "ls_cisajs",
+            "ls_cisajscktalt",
+            "ls_cisajscktaltex",
+        ] {
+            let file = out.join(format!("zvo_{suffix}_001.dat"));
+            assert_eq!(fs::metadata(&file).unwrap().len(), 0, "{file:?}");
+        }
+        assert!(out.join("zvo_ls_support_001.dat").is_file());
+        assert!(!out.join("zvo_var_001.dat").exists());
+        assert!(!out.join("zvo_out_002.dat").exists());
+        fs::remove_dir_all(work).unwrap();
     }
 
     #[test]

@@ -178,7 +178,16 @@ fn check_stops(path: PathBuf) {
         "{err}"
     );
     let strict = path.with_file_name("strict");
-    assert_eq!(fs::read_dir(&strict).unwrap().count(), 1);
+    super::tests::strict_files(
+        &strict,
+        &[
+            "ls_out",
+            "ls_qqqq",
+            "cisajs",
+            "cisajscktalt",
+            "cisajscktaltex",
+        ],
+    );
     assert!(strict.join("zvo_ls_support_001.dat").is_file());
 
     // H = -N gives a rank-one Krylov basis. The C alpha stop keeps the
