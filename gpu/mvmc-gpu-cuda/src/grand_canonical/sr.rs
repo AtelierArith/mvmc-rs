@@ -99,12 +99,7 @@ impl Dense {
         // Contiguous [a, b, q] planes. The device still accumulates both
         // orientations of each occupied pair in C order.
         for q in 0..w.qp_full_weight.len() {
-            let spin = q % gauss;
-            let cs = w.spgl_cos_sin[spin].re;
-            let alpha = [
-                [-cs, w.spgl_cos_cos[spin].re],
-                [-w.spgl_sin_sin[spin].re, cs],
-            ];
+            let alpha = mvmc_core::gc::orbital_spin_factors(w, q % gauss, general);
             let map = |r: usize| {
                 let (site, sign) = mvmc_core::qp::translated_site(data, r % ns, 0, q / gauss, true);
                 (if general { site + r / ns * ns } else { site }, sign)
@@ -118,7 +113,7 @@ impl Dense {
                         index.push(0);
                         scale.push(0.);
                     } else if slot < data.slater_params.len() {
-                        let rotation = if general { 1. } else { alpha[a / ns][b / ns] };
+                        let rotation = alpha[a / ns + 2 * (b / ns)];
                         index.push((2 * (nproj + slot)) as i32);
                         scale.push(rotation * (si * sj * signs[(i, j)]) as f64);
                     } else {

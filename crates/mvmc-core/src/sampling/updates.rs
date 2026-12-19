@@ -1270,13 +1270,13 @@ fn update_one_real_scalar(
     for (v2, &x) in vec2.iter_mut().zip(&inv[msa * n_size..(msa + 1) * n_size]) {
         *v2 = x * inv_vec1_a;
     }
-    for (msi, row) in inv.chunks_exact_mut(n_size).enumerate() {
+    for (msi, column) in inv.chunks_exact_mut(n_size).enumerate() {
         let vec1_i = vec1[msi];
         let vec2_i = vec2[msi];
-        for ((x, &vec1_j), &vec2_j) in row.iter_mut().zip(vec1.iter()).zip(vec2.iter()) {
+        for ((x, &vec1_j), &vec2_j) in column.iter_mut().zip(vec1.iter()).zip(vec2.iter()) {
             *x += vec1_i * vec2_j - vec1_j * vec2_i;
         }
-        row[msa] -= vec2_i;
+        column[msa] -= vec2_i;
     }
     for (x, &v2) in inv[msa * n_size..(msa + 1) * n_size]
         .iter_mut()
@@ -1286,7 +1286,7 @@ fn update_one_real_scalar(
     }
 }
 
-/// AVX2 evaluates independent row elements in parallel. The outer contraction
+/// AVX2 evaluates independent elements of one column in parallel. The outer contraction
 /// order and all mul/sub/add operations remain the scalar C algorithm; no FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1301,7 +1301,7 @@ unsafe fn update_one_real_avx2(
 ) {
     use std::arch::x86_64::*;
     assert!(inv.len() >= n * n && slt_vec.len() >= n && vec1.len() >= n);
-    // vec1[i] = sum_j -invM[j][i] * slt[j], accumulated from +0.0 in increasing j for
+    // vec1[i] = sum_j -inv[i + n*j] * slt[j], accumulated from +0.0 in increasing j for
     // every element, exactly as the column-by-column C loop. Holding a block of
     // vec1 in registers across all columns (instead of loading and storing vec1
     // for each column) keeps that per-element order and is bitwise identical.
@@ -1360,22 +1360,22 @@ unsafe fn update_one_real_avx2(
     for (v2, &x) in vec2.iter_mut().zip(&inv[msa * n..(msa + 1) * n]) {
         *v2 = x * inv_vec1_a;
     }
-    for (msi, row) in inv.chunks_exact_mut(n).enumerate() {
+    for (msi, column) in inv.chunks_exact_mut(n).enumerate() {
         let v1i = _mm256_set1_pd(vec1[msi]);
         let v2i = _mm256_set1_pd(vec2[msi]);
         let lanes = n / 4;
         for chunk in 0..lanes {
             let j = chunk * 4;
-            let x = _mm256_loadu_pd(row.as_ptr().add(j));
+            let x = _mm256_loadu_pd(column.as_ptr().add(j));
             let v1 = _mm256_loadu_pd(vec1.as_ptr().add(j));
             let v2 = _mm256_loadu_pd(vec2.as_ptr().add(j));
             let delta = _mm256_sub_pd(_mm256_mul_pd(v1i, v2), _mm256_mul_pd(v1, v2i));
-            _mm256_storeu_pd(row.as_mut_ptr().add(j), _mm256_add_pd(x, delta));
+            _mm256_storeu_pd(column.as_mut_ptr().add(j), _mm256_add_pd(x, delta));
         }
         for k in lanes * 4..n {
-            row[k] += vec1[msi] * vec2[k] - vec1[k] * vec2[msi];
+            column[k] += vec1[msi] * vec2[k] - vec1[k] * vec2[msi];
         }
-        row[msa] -= vec2[msi];
+        column[msa] -= vec2[msi];
     }
     for (x, &v2) in inv[msa * n..(msa + 1) * n].iter_mut().zip(vec2.iter()) {
         *x += v2;
@@ -1645,19 +1645,15 @@ fn two_ratio_real<const FSZ: bool>(
 /// `calculateNewPfMTwo_child_real` (`extern/mVMC-1.4.0/src/mVMC/pfupdate_two_real.c:169-180`):
 ///
 /// ```text
-/// for i: tmp = 0; for j: tmp += M[i][j] * a[j];   bMa += b[i] * tmp;
+/// for i: tmp = 0; for j: tmp += inv[j + n*i] * a[j];   bMa += b[i] * tmp;
 /// ```
 ///
-/// Every row is a sequential left-to-right sum of separately rounded products and the rows are
-/// accumulated in order: no fused multiply-add and no lane-split partial sums (C built for the
-/// default x86-64 target contracts nothing; only an FMA-enabled C build such as
-/// `-march=native` would differ, see `c_toolbox/two_hop_bilinear_449/README.md`). Rust never
-/// contracts `a * b + c`, so this is bit-identical to the C order on every platform.
+/// For each stored column i, accumulate separately rounded products in increasing j.
+/// This matches the default x86-64 C build. An FMA-enabled C build such as
+/// `-march=native` can differ (see `c_toolbox/two_hop_bilinear_449/README.md`).
 ///
-/// Speed: the inner sum of one row is a serial dependency chain, so four rows are evaluated
-/// side by side (four independent chains, each still sequential in `j`), and `bMa` is then
-/// accumulated over the rows in their original order. The association of every result is
-/// unchanged, hence the result is bit-identical to the plain nested loop (tested).
+/// Four independent column sums run side by side. Fold them into `bMa` in increasing i
+/// to preserve the association of the nested loop.
 ///
 /// Julia's `@turbo` version used four inner lanes and six outer accumulators with FMA
 /// (issue #449; the archived Julia values remain a historical comparison with a reordering
@@ -1666,16 +1662,16 @@ fn two_hop_bilinear_c_order(inv: &[f64], base: usize, n: usize, a: &[f64], b: &[
     let mut b_ma = 0.0;
     let mut i = 0;
     while i + 4 <= n {
-        let r0 = &inv[base + i * n..base + i * n + n];
-        let r1 = &inv[base + (i + 1) * n..base + (i + 1) * n + n];
-        let r2 = &inv[base + (i + 2) * n..base + (i + 2) * n + n];
-        let r3 = &inv[base + (i + 3) * n..base + (i + 3) * n + n];
+        let c0 = &inv[base + i * n..base + i * n + n];
+        let c1 = &inv[base + (i + 1) * n..base + (i + 1) * n + n];
+        let c2 = &inv[base + (i + 2) * n..base + (i + 2) * n + n];
+        let c3 = &inv[base + (i + 3) * n..base + (i + 3) * n + n];
         let (mut t0, mut t1, mut t2, mut t3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         for (j, &aj) in a[..n].iter().enumerate() {
-            t0 += r0[j] * aj;
-            t1 += r1[j] * aj;
-            t2 += r2[j] * aj;
-            t3 += r3[j] * aj;
+            t0 += c0[j] * aj;
+            t1 += c1[j] * aj;
+            t2 += c2[j] * aj;
+            t3 += c3[j] * aj;
         }
         b_ma += b[i] * t0;
         b_ma += b[i + 1] * t1;
@@ -1684,10 +1680,10 @@ fn two_hop_bilinear_c_order(inv: &[f64], base: usize, n: usize, a: &[f64], b: &[
         i += 4;
     }
     while i < n {
-        let row = &inv[base + i * n..base + i * n + n];
+        let column = &inv[base + i * n..base + i * n + n];
         let mut tmp = 0.0;
         for (j, &aj) in a[..n].iter().enumerate() {
-            tmp += row[j] * aj;
+            tmp += column[j] * aj;
         }
         b_ma += b[i] * tmp;
         i += 1;
@@ -2122,7 +2118,7 @@ mod tests {
         assert!(cases >= 100, "{cases}");
     }
 
-    /// The four-row interleaving is the plain nested loop, for every size and a base offset.
+    /// The four-column interleaving is the plain nested loop, for every size and a base offset.
     #[test]
     fn two_hop_bilinear_interleaving_matches_the_plain_nested_loop_bitwise() {
         let mut seed = 99;
