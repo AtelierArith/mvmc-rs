@@ -16,6 +16,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("../resident_dh.cuh"),
     "\n",
+    include_str!("../split_planes.cuh"),
+    "\n",
     include_str!("endpoints.cu"),
 );
 pub(super) const KERNEL: &str = "gc_general_endpoints";

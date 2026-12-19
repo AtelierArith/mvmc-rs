@@ -587,7 +587,7 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
 // Shared memory: aligned n ints, nqp+1 doubles, reusable ratio/update scratch, 8 ints.
 // ---------------------------------------------------------------------------------------------
 // In a split hop both ranks replay one tape packet. Only candidate Pfaffians
-// cross devices, in contiguous [plane][walker] order. Full factorizations
+// cross devices, in [local planes, walkers] slices. Full factorizations
 // still run on both ranks to keep each walker's validity and logip identical.
 struct IntervalPartition {
   double* candidates;
@@ -730,7 +730,7 @@ __device__ __forceinline__ void interval_hop_impl(
     if (!mvw[0]) {
       if (partitioned && !part.consume) {
         for (int q = begin + tid; q < end; q += nt)
-          part.candidates[(size_t)q * gridDim.x + w] = 0.;
+          part.candidates[split_owned_slot(q, begin, end)] = 0.;
         return;
       }
       // Invalid proposals are frequent with local spins and exchanges: every
@@ -764,8 +764,9 @@ __device__ __forceinline__ void interval_hop_impl(
     if (partitioned && part.consume) {
       // Preserve the original signed accumulation order, including zero
       // partial sums. No local denominator or rank-local accept decision.
+      const int cut = begin == 0 ? end : begin;
       for (int q = tid; q < nqp; q += nt)
-        pfnew[q] = part.candidates[(size_t)q * gridDim.x + w];
+        pfnew[q] = part.candidates[split_plane_slot(q, cut, nqp)];
       __syncthreads();
     } else if (resident && (!s_rank || (exchange && !fast_exchange))) {
       // Julia cooperative_overlap! or a local-spin exchange: full Pfaffians.
@@ -814,7 +815,7 @@ __device__ __forceinline__ void interval_hop_impl(
 
     if (partitioned && !part.consume) {
       for (int q = begin + tid; q < end; q += nt)
-        part.candidates[(size_t)q * gridDim.x + w] = pfnew[q];
+        part.candidates[split_owned_slot(q, begin, end)] = pfnew[q];
       if (tid == 0)
         interval_restore_move(ele_w, occ_w, nsite, fsz, msa, from, to, exchange, partner, pfrom, pto);
       return;

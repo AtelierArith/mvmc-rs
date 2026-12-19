@@ -27,6 +27,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("../resident_dh.cuh"),
     "\n",
+    include_str!("../split_planes.cuh"),
+    "\n",
     include_str!("endpoints.cu"),
     "\n",
     include_str!("sampling.cu"),

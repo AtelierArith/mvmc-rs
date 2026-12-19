@@ -112,8 +112,8 @@ extern "C" __global__ void gc_general_endpoints(const int* current, const int* c
   }
 }
 
-// C VMCMakeSampleGC partitions projection planes. Each packet slice
-// contains both endpoint Pfaffians for all walkers of one plane.
+// C VMCMakeSampleGC partitions projection planes. Each walker owns a
+// column of endpoint pairs in its rank's slice of the exchange buffer.
 extern "C" __global__ void gc_split_planes(const int* current, const int* candidate,
     const rcx* slater, rcx* scratch, rcx* packet, int orbitals, int first, int end) {
   const size_t w = blockIdx.x;
@@ -123,7 +123,7 @@ extern "C" __global__ void gc_split_planes(const int* current, const int* candid
     const int* row = (side ? candidate : current) + offset;
     for (int q = first; q < end; ++q) {
       const rcx pf = gc_plane(row + 1, row[0], slater, orbitals, A, q);
-      if (!threadIdx.x) packet[2 * ((size_t)q * gridDim.x + w) + side] = pf;
+      if (!threadIdx.x) packet[2 * split_owned_slot(q, first, end) + side] = pf;
       __syncthreads();
     }
   }
@@ -134,7 +134,7 @@ extern "C" __global__ void gc_split_planes(const int* current, const int* candid
 extern "C" __global__ void gc_split_reduce(const int* current, const int* candidate,
     const rcx* packet, const int* terms, const double* parameters, int* difference,
     double* endpoints, int orbitals, int nterms, int nproj, int spin_offset,
-    const rcx* weights, int planes, int empty_zero, int spin, int triplet) {
+    const rcx* weights, int planes, int cut, int empty_zero, int spin, int triplet) {
   const size_t w = blockIdx.x;
   const size_t offset = w * (1 + 2 * (size_t)orbitals);
   const int* from = current + offset;
@@ -148,7 +148,7 @@ extern "C" __global__ void gc_split_reduce(const int* current, const int* candid
     const int* row = side ? to : from;
     rcx ip = rc(0., 0.);
     for (int q = 0; q < planes; ++q) {
-      const rcx pf = packet[2 * ((size_t)q * gridDim.x + w) + side];
+      const rcx pf = packet[2 * split_plane_slot(q, cut, planes) + side];
       ip = rc_add(ip, rc_mul(weights[q], pf));
     }
     ip = gc_apply_symmetry(ip, row + 1 + orbitals, row[0], orbitals, empty_zero, spin, triplet);

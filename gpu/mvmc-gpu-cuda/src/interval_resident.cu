@@ -51,7 +51,7 @@ extern "C" __global__ void interval_resident_split_hop(
   if (failed) {
     if (!consume)
       for (int q = begin + threadIdx.x; q < end; q += blockDim.x)
-        candidates[(size_t)q * gridDim.x + blockIdx.x] = 0.;
+        candidates[split_owned_slot(q, begin, end)] = 0.;
     return;
   }
   interval_hop_impl<true, true, true>(

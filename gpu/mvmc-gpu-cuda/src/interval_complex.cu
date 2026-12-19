@@ -132,7 +132,7 @@ __device__ __forceinline__ void interval_complex_hop_body(
     if (failed) {
       if (!consume)
         for (int q = begin + threadIdx.x; q < end; q += blockDim.x)
-          candidates[(size_t)q * gridDim.x + blockIdx.x] = rc(0., 0.);
+          candidates[split_owned_slot(q, begin, end)] = rc(0., 0.);
       return;
     }
   } else if (*error) return;
@@ -200,7 +200,7 @@ __device__ __forceinline__ void interval_complex_hop_body(
     if (!mvw[0]) {
       if (Partitioned && !consume) {
         for (int q = begin + tid; q < end; q += nt)
-          candidates[(size_t)q * gridDim.x + w] = rc(0., 0.);
+          candidates[split_owned_slot(q, begin, end)] = rc(0., 0.);
         return;
       }
       __syncthreads();
@@ -222,8 +222,9 @@ __device__ __forceinline__ void interval_complex_hop_body(
     __syncthreads();
     if (Partitioned && consume) {
       // Preserve both complex lanes and sum in the ordinary projection order.
+      const int cut = begin == 0 ? end : begin;
       for (int q = tid; q < nqp; q += nt)
-        pfnew[q] = candidates[(size_t)q * gridDim.x + w];
+        pfnew[q] = candidates[split_plane_slot(q, cut, nqp)];
       __syncthreads();
     } else if (bf_data || !s_rank || exchange) {
       // Full candidate Pfaffians of each owned plane.
@@ -249,7 +250,7 @@ __device__ __forceinline__ void interval_complex_hop_body(
     }
     if (Partitioned && !consume) {
       for (int q = begin + tid; q < end; q += nt)
-        candidates[(size_t)q * gridDim.x + w] = pfnew[q];
+        candidates[split_owned_slot(q, begin, end)] = pfnew[q];
       if (tid == 0)
         interval_restore_move(ele_w, occ_w, nsite, fsz, msa, from, to, exchange, partner, pfrom, pto);
       return;

@@ -1,4 +1,4 @@
-//! Plane-major packets keep the complete projection order on both devices.
+//! Each rank exchanges one contiguous [endpoint, local planes, walkers] slice.
 use super::*;
 use mvmc_core::parallel::partition_range;
 use tenferro_ext::raw_exec::{DeviceExchange, ExchangeLink, RawModule};
@@ -69,6 +69,11 @@ impl<'a, 'r, 's> Split<'a, 'r, 's> {
         }
         let p = |buffer| exec.ptr(buffer).map(Arg::P);
         let grid = (self.walkers as u32, 1, 1);
+        let cut = if self.first == 0 {
+            self.end
+        } else {
+            self.first
+        };
         // SAFETY: each walker owns one scratch plane. Each owned plane
         // has two complex packet entries per walker. The stream waits for
         // the peer slice before reading the complete packet and filling
@@ -110,6 +115,7 @@ impl<'a, 'r, 's> Split<'a, 'r, 's> {
                     Arg::I(m.spin_offset),
                     p(&m.weights)?,
                     Arg::I(m.planes),
+                    Arg::I(cut),
                     Arg::I(i32::from(m.empty_zero)),
                     Arg::I(m.spin),
                     Arg::I(i32::from(m.triplet)),
@@ -121,4 +127,77 @@ impl<'a, 'r, 's> Split<'a, 'r, 's> {
     pub(in crate::grand_canonical) fn finish(self) -> Result<()> {
         self.link.finish()
     }
+}
+
+#[test]
+#[ignore = "requires CUDA for the GC endpoint packet before reduction"]
+fn split_endpoint_pairs_keep_each_walkers_planes_together() {
+    use crate::grand_canonical::tests::download;
+    use crate::numerical_comparison::assert_close;
+    use tenferro_ext::raw_exec::with_raw_exec;
+    use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
+
+    // Each 2x2 Pfaffian equals its tagged Slater entry. The up-spin
+    // position selects the endpoint, the down-spin position the walker.
+    let mut host = SlaterElmFlat::<Complex64>::zeros(5, 2);
+    let mut expected = vec![];
+    for rank in 0..2 {
+        for w in 0..2 {
+            for q in partition_range(5, 2, rank) {
+                for side in 0..2 {
+                    let z = Complex64::new((q + 1) as f64, (2 * w + side) as f64);
+                    host.set(q, side, 2 + w, z);
+                    host.set(q, 2 + w, side, -z);
+                    expected.push(z);
+                }
+            }
+        }
+    }
+    let mut gpu = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut gpu, "gc.split.packet", |exec| {
+        let from = GeneralGcWalkers::new(exec, 2, &[&[0, 2], &[0, 3]])?;
+        let to = GeneralGcWalkers::new(exec, 2, &[&[1, 2], &[1, 3]])?;
+        let matrix = exec.alloc_f64(2 * host.len())?;
+        let scratch = exec.alloc_f64(2 * 2 * 4 * (4 + 2))?;
+        let packet = exec.alloc_f64(2 * expected.len())?;
+        let module = crate::load_module(exec, SOURCE, &["gc_split_planes"])?;
+        let p = |b| exec.ptr(b).map(Arg::P);
+        // SAFETY: each walker has four orbitals, one complex 4x4 scratch
+        // plane plus two vectors and two complex entries per projection.
+        unsafe {
+            exec.upload(exec.ptr(&matrix)?, host.as_slice())?;
+            for rank in 0..2 {
+                let owned = partition_range(5, 2, rank);
+                exec.launch(
+                    module.function("gc_split_planes")?,
+                    (2, 1, 1),
+                    THREADS,
+                    0,
+                    &[
+                        p(from.current())?,
+                        p(to.current())?,
+                        p(&matrix)?,
+                        p(&scratch)?,
+                        p(&packet)?,
+                        Arg::I(4),
+                        Arg::I(owned.start as i32),
+                        Arg::I(owned.end as i32),
+                    ],
+                )?;
+            }
+        }
+        let values = download::<Complex64>(exec, &packet)?;
+        // A single complex pivot with unit initial product.
+        for (actual, target) in values.iter().zip(expected) {
+            assert_close(
+                (*actual - target).norm(),
+                0.,
+                4. * f64::EPSILON,
+                0.,
+                "GC packet",
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
 }
