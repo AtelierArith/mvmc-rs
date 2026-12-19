@@ -2,6 +2,111 @@ use super::*;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 #[test]
+#[ignore = "requires CUDA to inspect both rank slices before a split hop commits"]
+fn split_candidates_store_plane_then_walker_within_each_rank() {
+    use crate::numerical_comparison::assert_values_close;
+    use mvmc_core::parallel::partition_range;
+
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let g = IntervalGeometry {
+        walkers: 3,
+        n: 2,
+        ne: 1,
+        nsite: 3,
+        nqp: 5,
+        ngutz: 0,
+        nproj: 0,
+    };
+    // The zero tape proposes moving up-spin 0 to 1. Each down spin labels
+    // its walker. A two-electron Pfaffian is the single upper entry.
+    // Walker 0 has a zero candidate, walker 1 a zero left shard only.
+    let candidate = |w: usize, q: usize| {
+        let x = if w == 0 || (w == 1 && q < 2) {
+            0.
+        } else {
+            (10 * w + q) as f64
+        };
+        [x, -0.5 * x]
+    };
+    for complex in [false, true] {
+        let lanes = 1 + usize::from(complex);
+        let len = g.walkers * g.nqp * lanes;
+        let mut slater = vec![0.; g.n2() * g.n2() * g.nqp * lanes];
+        let mut weights = vec![0.; g.nqp * lanes];
+        for q in 0..g.nqp {
+            weights[lanes * q] = (q + 1) as f64;
+            for w in 0..g.walkers {
+                let down = g.nsite + w;
+                for (up, z) in [[1., 0.], candidate(w, q)].into_iter().enumerate() {
+                    for l in 0..lanes {
+                        slater[lanes * (up + g.n2() * (down + g.n2() * q)) + l] = z[l];
+                        slater[lanes * (down + g.n2() * (up + g.n2() * q)) + l] = -z[l];
+                    }
+                }
+            }
+        }
+        let host = IntervalHost {
+            ele: &[0, 0, 0, 1, 0, 2],
+            inv: &[],
+            pf: &[],
+            slater: &slater,
+            weights: &weights,
+            gutz: &[-1; 3],
+            jast: &[-1; 9],
+            params: &[],
+        };
+        let sampler =
+            IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 1, complex).unwrap();
+        let mut live = ResidentInterval::from_sampler(&mut backend, sampler, 754).unwrap();
+        live.delayed_updates = false;
+        with_raw_exec(&mut backend, "split.packet.layout", |exec| {
+            let module = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let packet = exec.alloc_f64(len)?;
+            // SAFETY: one rebuild flag per walker.
+            unsafe { exec.upload(exec.ptr(&live.sampler.rebuild)?, &[1i32; 3])? };
+            live.enqueue_rebuild(exec, &module)?;
+            live.fill_split_tape(exec, 1, Some(&[0u32; 15]))?;
+            // Both producers restore the chain, so one device can fill both
+            // contiguous slices before the consumer reads the complete packet.
+            let mut expected = vec![];
+            for r in 0..2 {
+                let owned = partition_range(g.nqp, 2, r);
+                live.enqueue_split_hop(exec, 0, owned.clone(), &packet, false, true)?;
+                for w in 0..g.walkers {
+                    for q in owned.clone() {
+                        expected.extend_from_slice(&candidate(w, q)[..lanes]);
+                    }
+                }
+            }
+            live.enqueue_split_hop(exec, 0, 2..5, &packet, true, false)?;
+            let mut actual = vec![0f64; len];
+            let mut labels = [0i32; 6];
+            let mut logs = [0f64; 3];
+            let mut error = [0i32];
+            // SAFETY: exact packet, label, log overlap and status extents.
+            unsafe {
+                exec.download(&mut actual, exec.ptr(&packet)?)?;
+                exec.download(&mut labels, exec.ptr(&live.sampler.ele)?)?;
+                exec.download(&mut logs, exec.ptr(&live.sampler.logip)?)?;
+                exec.download(&mut error, exec.ptr(&live.error)?)?;
+            }
+            assert_eq!(error, [0]);
+            // The n=2 ratio uses a unit pivot and one nonzero product.
+            let eps = 8. * f64::EPSILON;
+            assert_values_close(actual, expected, eps, eps, "split Pfaffian packet");
+            assert_eq!(labels, [0, 0, 1, 1, 1, 2]);
+            // Weighted totals for the original walker and two accepted hops.
+            // Allow another rounding step for the complex norm and logarithm.
+            let scale = if complex { 1.25f64.sqrt() } else { 1. };
+            let expected = [15., 158. * scale, 340. * scale].map(f64::ln);
+            assert_values_close(logs, expected, eps, eps, "split overlap");
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn complex_rbm_indices_address_coefficients_instead_of_individual_lanes() {
     // One site and one general neuron with a hidden bias only.
     let mut tables = [-1, -1, -1, -1, 2, 0, -1, -1];

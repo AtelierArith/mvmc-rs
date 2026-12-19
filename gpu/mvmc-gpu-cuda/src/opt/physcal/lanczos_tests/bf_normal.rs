@@ -292,7 +292,7 @@ fn lanczos_backflow_strict_stop_matches_cpu_packet_replay() {
                     h2 -= t.value * next.energy * (next.ip / base.ip).conj();
                 }
             }
-            for (a, b) in [(powers[k], base.energy), (powers[w + k], h2)] {
+            for (a, b) in [(powers[2 * k], base.energy), (powers[2 * k + 1], h2)] {
                 // Same four-site contraction budget as the C sample replay.
                 assert!(
                     (a - b).norm() <= 5e-11 * (1. + b.norm()),

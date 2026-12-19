@@ -227,7 +227,7 @@ fn check_powers(backend: &mut CudaEngine, m: &Measurement, cpu: &Exact, cfg: &[i
         // of the device's merged spin-changing move deltas.
         let norm = cpu.power(row, 0);
         for k in 1..=2 {
-            let actual = powers[(k - 1) * rows.len() + walker];
+            let actual = powers[2 * walker + (k - 1)];
             let expected = cpu.power(row, k) / norm;
             // Same bound as the canonical Laplace endpoint test.
             // Up to 20² two-hop paths and a single four-slot plane.

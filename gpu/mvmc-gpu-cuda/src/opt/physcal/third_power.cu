@@ -32,10 +32,10 @@ __device__ void ls3_store(rcx& dst, rcx x) { dst=x; }
 template<class T>
 __device__ void ls3_fold(T* powers, const T* values, const T* coeff,
     const int* ops, const int* x, int ns, int intra, int inter, int nd, int nt,
-    int degree, long long first, int count, int stride, int walkers, int w) {
-  T& target=powers[2*(size_t)walkers+w];
+    int degree, long long first, int count, int stride, int w) {
+  T& target=powers[3*(size_t)w+2];
   const double d=degree==3 ? 0. : ls_diagonal(x,ns,ops,coeff,intra,inter,nd,nullptr);
-  rcx sum=degree==1 ? rc_scale(ls3_value(powers[walkers+w]),d) : ls3_value(target);
+  rcx sum=degree==1 ? rc_scale(ls3_value(powers[3*(size_t)w+1]),d) : ls3_value(target);
   for (int k=0;k<count;++k) {
     long long t=first+k;
     const int c=nd+t%nt, b=nd+(t/nt)%nt, a=nd+(t/nt/nt);
@@ -68,7 +68,7 @@ extern "C" __global__ void ls_third_add(double* powers, const double* values,
   const int* x=occ+(size_t)w*2*ns;
   if (complex_mode)
     ls3_fold(reinterpret_cast<rcx*>(powers),reinterpret_cast<const rcx*>(values),
-        reinterpret_cast<const rcx*>(coeff),ops,x,ns,intra,inter,nd,nt,degree,first,count,stride,walkers,w);
+        reinterpret_cast<const rcx*>(coeff),ops,x,ns,intra,inter,nd,nt,degree,first,count,stride,w);
   else
-    ls3_fold(powers,values,coeff,ops,x,ns,intra,inter,nd,nt,degree,first,count,stride,walkers,w);
+    ls3_fold(powers,values,coeff,ops,x,ns,intra,inter,nd,nt,degree,first,count,stride,w);
 }

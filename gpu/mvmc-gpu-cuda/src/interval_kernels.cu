@@ -64,7 +64,7 @@
 // caller rejects complex FSZ.
 
 // ---------------------------------------------------------------------------------------------
-// One-electron rank-one ratio for one QP plane: r = -pf_qp * sum_j inv[msa*n+j] * S[rsa][rs[j]].
+// One-electron ratio in one QP plane: r = -pf_qp * sum_j inv(j,msa) * S(rsa,rs[j]).
 // `rs[j]` is the candidate site index (spin offset included). Parallel products, serial sum.
 // ---------------------------------------------------------------------------------------------
 // ---------------------------------------------------------------------------------------------
@@ -98,9 +98,9 @@ __device__ inline void interval_hop_update(double* invq, const double* tab, int 
     const int warp = tid >> 5, lane = tid & 31, nwarp = nt >> 5;
     for (int i = warp; i < n; i += nwarp) {
       const double vi1 = v1[i], vi2 = v2[i];
-      const int rowoff = i * n;
+      const int coloff = i * n;
       for (int j = lane; j < n; j += 32) {
-        const int e = rowoff + j;
+        const int e = coloff + j;
         double x = invq[e];
         x += vi1 * v2[j] - v1[j] * vi2;
         if (j == msa) x -= vi2;
@@ -115,7 +115,7 @@ __device__ inline void interval_hop_update(double* invq, const double* tab, int 
 // ---------------------------------------------------------------------------------------------
 // Two-electron (exchange) ratio for one QP plane from the stored inverse, C
 // `calculateNewPfMTwo_child_real`: vecA/vecB are the post-move Slater rows of
-// the two electrons, vecP = inv * vecA and vecQ = inv * vecB.
+// the two electrons. Dot column i of inv with vecA and vecB to get vecP[i] and vecQ[i].
 // ---------------------------------------------------------------------------------------------
 __device__ inline void interval_exchange_ratio(
     const double* invq, const double* tab, int qp, const int* rs,
@@ -131,11 +131,11 @@ __device__ inline void interval_exchange_ratio(
   __syncthreads();
   if (active) {
     for (int i = tid; i < n; i += nt) {
-      const double* row = invq + (size_t)i * n;
+      const double* col = invq + (size_t)i * n;
       double p = 0.0, q = 0.0;
       for (int j = 0; j < n; ++j) {
-        p += row[j] * vecA[j];
-        q += row[j] * vecB[j];
+        p += col[j] * vecA[j];
+        q += col[j] * vecB[j];
       }
       vecP[i] = p;
       vecQ[i] = q;
@@ -177,11 +177,11 @@ __device__ inline void interval_exchange_update(
   __syncthreads();
   if (active) {
     for (int i = tid; i < n; i += nt) {
-      const double* row = invq + (size_t)i * n;
+      const double* col = invq + (size_t)i * n;
       double p = 0.0, q = 0.0;
       for (int j = 0; j < n; ++j) {
-        p += row[j] * vecA[j];
-        q += row[j] * vecB[j];
+        p += col[j] * vecA[j];
+        q += col[j] * vecB[j];
       }
       vecP[i] = p;
       vecQ[i] = q;
@@ -221,19 +221,19 @@ __device__ inline void interval_exchange_update(
     for (int i = tid; i < n; i += nt) {
       const double p_i = vecP[i], q_i = vecQ[i];
       const double s_i = vecA[i], t_i = vecB[i];
-      double* row = invq + (size_t)i * n;
+      double* col = invq + (size_t)i * n;
       for (int j = 0; j < n; ++j) {
         const double p_j = vecP[j], q_j = vecQ[j];
         const double s_j = vecA[j], t_j = vecB[j];
-        row[j] += a * (q_i * t_j - q_j * t_i)
+        col[j] += a * (q_i * t_j - q_j * t_i)
                 + b * (q_i * s_j - q_j * s_i)
                 + c * (p_i * t_j - p_j * t_i)
                 + d * (p_i * s_j - p_j * s_i)
                 + e * det * (s_i * t_j - s_j * t_i)
                 + f * inv_det * (p_i * q_j - q_i * p_j);
       }
-      row[msa] += -c * t_i - d * s_i - f * inv_det * q_i;
-      row[msb] += -a * t_i - b * s_i + f * inv_det * p_i;
+      col[msa] += -c * t_i - d * s_i - f * inv_det * q_i;
+      col[msb] += -a * t_i - b * s_i + f * inv_det * p_i;
     }
   }
   __syncthreads();
@@ -572,10 +572,10 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
 // The fused interval kernel. One block per walker; `threads` should be >= n (clamped).
 //
 // State (per walker, resident across calls):
-//   ele  [W][n]          configuration (site index per electron slot)
-//   occ  [W][2*nsite]    occupancy (ele_num)
-//   inv  [W][nqp][n*n]   mVMC inverse (invM = -X^-1)
-//   pf   [W][nqp]        Pfaffians
+//   ele  [n, W]          configuration (site index per electron slot)
+//   occ  [2*nsite, W]    occupancy (ele_num)
+//   inv  [n, n, nqp, W]  mVMC inverse (invM = -X^-1)
+//   pf   [nqp, W]        Pfaffians
 //   aw   [W]             accepted moves since the last rebuild (in/out)
 //   logip[W]             cached log|inner product| (in/out)
 //
@@ -587,7 +587,7 @@ __device__ inline ResidentMove resident_propose(const unsigned int* t, const int
 // Shared memory: aligned n ints, nqp+1 doubles, reusable ratio/update scratch, 8 ints.
 // ---------------------------------------------------------------------------------------------
 // In a split hop both ranks replay one tape packet. Only candidate Pfaffians
-// cross devices, in contiguous [plane][walker] order. Full factorizations
+// cross devices, in [local planes, walkers] slices. Full factorizations
 // still run on both ranks to keep each walker's validity and logip identical.
 struct IntervalPartition {
   double* candidates;
@@ -730,7 +730,7 @@ __device__ __forceinline__ void interval_hop_impl(
     if (!mvw[0]) {
       if (partitioned && !part.consume) {
         for (int q = begin + tid; q < end; q += nt)
-          part.candidates[(size_t)q * gridDim.x + w] = 0.;
+          part.candidates[split_owned_slot(q, begin, end)] = 0.;
         return;
       }
       // Invalid proposals are frequent with local spins and exchanges: every
@@ -764,8 +764,9 @@ __device__ __forceinline__ void interval_hop_impl(
     if (partitioned && part.consume) {
       // Preserve the original signed accumulation order, including zero
       // partial sums. No local denominator or rank-local accept decision.
+      const int cut = begin == 0 ? end : begin;
       for (int q = tid; q < nqp; q += nt)
-        pfnew[q] = part.candidates[(size_t)q * gridDim.x + w];
+        pfnew[q] = part.candidates[split_plane_slot(q, cut, nqp)];
       __syncthreads();
     } else if (resident && (!s_rank || (exchange && !fast_exchange))) {
       // Julia cooperative_overlap! or a local-spin exchange: full Pfaffians.
@@ -794,11 +795,11 @@ __device__ __forceinline__ void interval_hop_impl(
         double* sc = scratch + (size_t)warp * n;
         const int rsa = rs[msa];
         const double* row = tab + (size_t)q * n2 * n2 + rsa;
-        const double* inv_row = invq + (size_t)msa * n;
+        const double* inv_col = invq + (size_t)msa * n;
         if (queue) {
           interval_delayed_ratio(invq,delay_w+q*packet,sites,pending,row,rs,n,n2,msa,lane,pf_w[q],pfnew+q);
         } else {
-          for (int j = lane; j < n; j += 32) sc[j] = inv_row[j] * row[(size_t)rs[j] * n2];
+          for (int j = lane; j < n; j += 32) sc[j] = inv_col[j] * row[(size_t)rs[j] * n2];
           __syncwarp();
           if (lane == 0) {
             double ratio = 0.0;
@@ -814,7 +815,7 @@ __device__ __forceinline__ void interval_hop_impl(
 
     if (partitioned && !part.consume) {
       for (int q = begin + tid; q < end; q += nt)
-        part.candidates[(size_t)q * gridDim.x + w] = pfnew[q];
+        part.candidates[split_owned_slot(q, begin, end)] = pfnew[q];
       if (tid == 0)
         interval_restore_move(ele_w, occ_w, nsite, fsz, msa, from, to, exchange, partner, pfrom, pto);
       return;

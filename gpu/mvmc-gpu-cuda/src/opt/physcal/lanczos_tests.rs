@@ -358,7 +358,7 @@ fn lanczos_hubbard_matches_full_endpoint_recomputation() {
             .map_err(|e| e.to_string())?;
             if interaction == PairOnly {
                 // Require a nontrivial H² measurement with no Transfer terms.
-                assert!(powers[w..].iter().any(|v| v.abs() > 1e-12));
+                assert!(powers.as_chunks::<2>().0.iter().any(|h| h[1].abs() > 1e-12));
             }
             check_endpoint_powers(
                 &cpu,
@@ -388,7 +388,7 @@ fn check_endpoint_powers(cpu: &Cpu, cfg: &[i32], powers: &[f64], sums: &[f64], c
         let b = power(cpu, row, 2) / ip;
         // Up to six electrons and twelve QP planes. H² can now
         // move four electrons. Keep the original Pfaffian bound.
-        for (x, y) in [(powers[walker], a), (powers[w + walker], b)] {
+        for (x, y) in [(powers[2 * walker], a), (powers[2 * walker + 1], b)] {
             assert!(
                 (x - y).abs() <= 2e-11 * y.abs().max(1.),
                 "{case} {row:?} got {x} expected {y}"

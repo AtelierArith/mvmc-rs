@@ -10,7 +10,7 @@ __device__ size_t ls_local_prefix(size_t end, size_t width, size_t first, size_t
 __device__ void ls_center_second(double* out, rcx* rows, size_t walkers,
     size_t width, size_t first, int steps, int complex_mode, int* error) {
   const int tid=threadIdx.x;
-  __shared__ double transform[4][4];
+  __shared__ double transform[16];
   const size_t n=walkers*steps, total=width*steps;
   const double inv=1./(double)total;
   if (!tid) {
@@ -22,7 +22,7 @@ __device__ void ls_center_second(double* out, rcx* rows, size_t walkers,
     for (int k=0;k<4;++k) {
       for (int j=0;j<=k;++j) {
         const double binomial=(j==0 || j==k) ? 1. : (double)k;
-        transform[k][j]=binomial*pow(-shift,(double)(k-j));
+        transform[k+4*j]=binomial*pow(-shift,(double)(k-j));
       }
     }
   }
@@ -61,8 +61,8 @@ __device__ void ls_center_second(double* out, rcx* rows, size_t walkers,
     for (int k=1;k<=3;++k) {
       rcx z=rc(0.,0.);
       for (int j=0;j<=k;++j) {
-        z.re=fma(transform[k][j],h[j].re,z.re);
-        if (complex_mode) z.im=fma(transform[k][j],h[j].im,z.im);
+        z.re=fma(transform[k+4*j],h[j].re,z.re);
+        if (complex_mode) z.im=fma(transform[k+4*j],h[j].im,z.im);
       }
       if (!rc_finite(z)) atomicCAS(error,0,RESIDENT_ENERGY);
       row[k-1]=z;
@@ -101,7 +101,7 @@ extern "C" __global__ void ls_second_moments(double* out, rcx* rows,
   for (size_t w=tid;w<(size_t)walkers;w+=blockDim.x) {
     rcx* row=rows+3*((size_t)window*walkers+w);
     for (int k=0;k<3;++k) {
-      const size_t j=(size_t)k*walkers+w;
+      const size_t j=3*w+k;
       row[k]=complex_mode ? reinterpret_cast<const rcx*>(powers)[j] : rc(powers[j],0.);
       if (!rc_finite(row[k])) atomicCAS(error,0,RESIDENT_ENERGY);
     }

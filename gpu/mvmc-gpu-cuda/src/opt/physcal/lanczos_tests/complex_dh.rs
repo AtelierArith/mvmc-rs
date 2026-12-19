@@ -304,7 +304,7 @@ fn check_endpoints(cases: &[(bool, bool)]) {
                 let norm = power(&data, &cpu, rs, 0);
                 for k in 1..=order {
                     let expected = power(&data, &cpu, rs, k) / norm;
-                    let got = powers[(k - 1) * walkers + w];
+                    let got = powers[order * w + (k - 1)];
                     // Same four-site endpoint bound as the spin and FSZ tests.
                     assert!(
                         (got - expected).norm() <= 2e-11 * expected.norm().max(1.),
@@ -360,7 +360,7 @@ fn lanczos_complex_rbm_matches_rebuilt_pair_endpoints() {
             let norm = h(0);
             let (h1, h2) = (h(1) / norm, h(2) / norm);
             pair_changed |= (h1 - power(&no_pair, &cpu.state, row, 1) / norm).norm() > 1e-4;
-            for (got, expected) in [(powers[w], h1), (powers[w + walkers], h2)] {
+            for (got, expected) in [(powers[2 * w], h1), (powers[2 * w + 1], h2)] {
                 // Same bound as the four-electron full endpoint tests above.
                 assert!(
                     (got - expected).norm() <= 2e-11 * expected.norm().max(1.),
@@ -489,7 +489,7 @@ fn lanczos_backflow_dh_matches_full_endpoint_recounts() {
                     let norm = power(&data, &cpu, rs, 0);
                     for k in 1..=2 {
                         let expected = power(&data, &cpu, rs, k) / norm;
-                        let got = powers[(k - 1) * 64 + w];
+                        let got = powers[2 * w + (k - 1)];
                         // Same four-site bound as the complex DH endpoint test.
                         assert!(
                             (got - expected).norm() <= 2e-11 * expected.norm().max(1.),

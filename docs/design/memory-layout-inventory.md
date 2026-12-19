@@ -78,6 +78,8 @@ keeps the C order when selecting representative pairs and checking file records.
 | `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `interval_kernels.cu`, `interval_delayed.cu` | Ordinary and GC Slater planes (#1316) | `SLT` uses the host column-major layout. Both spin sectors and QP planes retain their logical indices. The sparse derivative scatter keeps the C traversal order. |
 | `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs`, `sr.cu` | GC orbital indices and derivative scales (#1314) | Column-major `[2L, 2L, NQP]` for both i32 and f64 maps. The CUDA gather uses `a + 2L * (b + 2L * q)` for each ordered pair. |
 | `gpu/mvmc-gpu-cuda/src/grand_canonical/sr.rs`, `sr/split.rs` | GC derivatives and local energies (#1301) | Column-major `[dim, 2 * samples]` and `[2 * samples, 1]`. Both real and imaginary stacks retain global sample order through the gather and tenferro products. |
+| `gpu/mvmc-gpu-cuda/src/split_planes.cuh`, `interval*.cu`, `grand_canonical/endpoints.cu` | Two-device proposal packets | Each rank owns a contiguous slice `[local QP, walker]` for real or complex fixed-particle proposals, or `[endpoint, local QP, walker]` for GC. Both devices consume the two slices in global QP order. |
+| `gpu/mvmc-gpu-cuda/src/opt/physcal/{lanczos,corrected,third_power,second_moments}.cu` | Resident Lanczos powers | One walker owns a contiguous column of two powers in step one or three powers in step two. Complex scalars use adjacent real and imaginary lanes. Corrected Green functions use step one only. The 4×4 shift transform uses `k + 4*j`. |
 | `gpu/mvmc-gpu-cuda/src/stabilized.rs`, `stabilized_pfaffian.cuh` | Canonical and GC stabilized Slater batches (#1103) | Complex column-major `[2L, 2L, NQP]` followed by `NQP` complex weights. The host packs directly from the CPU tables. Both CUDA drivers read `row + 2L * (column + 2L * qp)` in compact and streamed runs. |
 | `gpu/tenferro-ext/src/raw_exec.rs`, `raw_exec/f64_linalg.rs` | cuBLAS GEMM operands | `push_transposed` takes a column-major matrix and writes its transpose in column-major storage. The mVMC kernels do not use `push_stacked`. |
 
@@ -86,6 +88,7 @@ keeps the C order when selecting representative pairs and checking file records.
 | Path | Object | Reason |
 |---|---|---|
 | `gpu/mvmc-gpu-cuda/src/pfaffian_panel.cuh` | `B = L^-1` scratch reusing `A` | row-major inside one kernel for coalesced accesses; not a stored layout |
+| `gpu/mvmc-gpu-cuda/src/pfaffian_batched.cu` | 4×4 register tile | The thread accumulates entry `(p, q)` at `p + 4*q` and writes it to its original position in the inverse. |
 | `crates/mvmc-stdface/src` (#1326) | Wannier90 records and generated Expert text | Read printed orbital pairs in any order. Emit records in C order, including directed pairs and conjugates. Coordinate triples and variable lists of fixed-arity interaction records keep their field order. |
 | `crates/mvmc-stdface/src/vals.rs` (#1340, #1341) | Fixed 3×3 geometry, supercell, spin coupling and Wannier cutoff matrices | `Mat3<T>` stores `row + 3 * column`. Input keywords and output formulas retain logical indices. The Wannier inverse keeps the C cofactor and summation order. |
 | `crates/mvmc-expert-parsers/src/parsers/doublon_holon.rs` | `(definition, site)` seen matrix | already column-major, mirrors Julia's `findfirst` order |
@@ -141,6 +144,12 @@ The checks distinguish data movement from arithmetic, following
 - `weighted_device_columns_keep_four_moments_across_five_blocks`
   checks unequal block weights and distinct real moments without
   reconstructing a second copy of the device table.
+- `split_candidates_store_plane_then_walker_within_each_rank` and
+  `split_endpoint_pairs_keep_each_walkers_planes_together` inspect the
+  CUDA packets before reduction. For `B` walkers, the plane at global
+  index `q` in a rank's range `[first, end)` occupies
+  `first*B + (q-first) + (end-first)*walker`. GC stores two endpoints
+  at each such position. The rank offset and transfer length are unchanged.
 - The existing C, supplied-tape and RNG tests check the numerical signs,
   proposal order, decisions and saved samples. Computed values keep the
   original error bounds. The storage tests do not use calculated
@@ -327,3 +336,34 @@ proposal-only run the fused medians at 16, 32 and 64 were 176 / 174,
 251 / 234 and 460 / 430. Small differences on this shared host should
 be treated as comparable performance. Both runs exclude the initial
 skew check and cover real normal-mode sampling.
+
+### Sampler check after the layout audit (#754)
+
+The real normal-mode benchmark above was repeated on witch (Linux x86_64,
+Xeon E5-2699 v3, rustc 1.99.1, `test-fast`, CPU 11, one inner worker).
+The baseline is `2ab8dbfa`. To reconstruct the candidate CPU sources,
+merge `7f6537c3` into `1ccd5b1c` in a separate checkout. Its `crates`
+tree is `de223313a3ed9fd4aca2da31280daaefa87d2c2a`. The subsequent
+Clippy edit enumerates the same occupied sites in the measurement stage.
+This benchmark times proposals and accepted updates between Slater changes.
+
+A preliminary nine-pair run on this shared host had mixed results for
+hop proposals at 32 and 128 electrons (+4.5% and +0.7% by medians).
+For the integration run we repeated the complete schedule above three
+times at **every** size. Each entry gives the baseline / candidate
+median in ns per call over those 27 pairs. Each process uses
+`15000000/n/n + 300` iterations and the same example source.
+
+| Size | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 283 / 279 | 208 / 198 | 4688 / 2295 | 5477 / 4743 | 23310 / 11132 |
+| 32 | 362 / 359 | 298 / 275 | 10765 / 5794 | 18005 / 15144 | 85705 / 38735 |
+| 64 | 607 / 587 | 541 / 500 | 28812 / 19810 | 69390 / 57910 | 330512 / 147502 |
+| 128 | 964 / 945 | 927 / 833 | 82985 / 65266 | 290260 / 243931 | 1308230 / 565928 |
+| 256 | 1850 / 1666 | 1827 / 1585 | 275331 / 239176 | 1156532 / 1025933 | 5007376 / 2278066 |
+
+All 25 candidate medians were at or below baseline. Each cell also had
+at least 18 of 27 pairs at or below baseline. Small differences, including
+the 32-electron hop, are comparable performance on this host. These
+measurements exclude the initial skew check and do not cover FSZ,
+complex proposals or an entire optimization run.

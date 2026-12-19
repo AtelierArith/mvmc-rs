@@ -1,6 +1,6 @@
 // Julia-mVMC 47452f9, cuda_delayed_sampling.jl: four-update queue, retaining
 // the unit-vector correction separately:
-// M += u v^T - v u^T + e_a v^T - v e_a^T. Every return flushes the queue.
+// M += v u^T - u v^T + v e_a^T - e_a v^T. Every return flushes the queue.
 // Each walker owns its vector packet and uses the factorization output as a
 // second inverse buffer during sampling; the two lifetimes never overlap.
 #ifndef SLT
@@ -14,17 +14,18 @@ __device__ double interval_warp_sum(double value) {
 }
 
 __device__ double interval_delayed_entry(const double* inv, const double* data,
-    const int* sites, int count, int i, int j, int n) {
-  if (i==j) return 0.;
-  int row=min(i,j),col=max(i,j);
-  double value=inv[(size_t)row*n+col];
+    const int* sites, int count, int col, int row, int n) {
+  if (col==row) return 0.;
+  // Accumulate the lower triangle, negating for the upper entry.
+  const int c=min(col,row),r=max(col,row);
+  double value=inv[r+(size_t)c*n];
   const double* u=data;const double* v=u+INTERVAL_DELAY*n;
   for (int k=0; k<count; ++k) {
-    value=fma(u[k*n+row],v[k*n+col],fma(-u[k*n+col],v[k*n+row],value));
-    if (col==sites[k]) value-=v[k*n+row];
-    if (row==sites[k]) value+=v[k*n+col];
+    value=fma(u[k*n+c],v[k*n+r],fma(-u[k*n+r],v[k*n+c],value));
+    if (r==sites[k]) value-=v[k*n+c];
+    if (c==sites[k]) value+=v[k*n+r];
   }
-  return i<j?value:-value;
+  return col<row?value:-value;
 }
 
 __device__ void interval_delayed_ratio(const double* inv, double* data,

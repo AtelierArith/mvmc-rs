@@ -75,6 +75,7 @@ impl ResidentInterval {
         let (stride, capacity) = self.tape_geometry();
         if owned.is_empty()
             || owned.end > g.nqp
+            || (owned.start != 0 && owned.end != g.nqp)
             || offset >= capacity
             || exchange.byte_len() != g.walkers * g.nqp * 8 * (1 + usize::from(s.complex))
         {
@@ -104,8 +105,8 @@ impl ResidentInterval {
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
-        // SAFETY: one validated tape packet per walker and one full
-        // [plane][walker] buffer. The caller orders both transports between
+        // SAFETY: one validated tape packet per walker and two contiguous
+        // [local planes, walkers] slices. The caller orders both transports between
         // phases on the execution stream. All remaining buffers and the
         // launch geometry match the ordinary resident sampler.
         unsafe {
