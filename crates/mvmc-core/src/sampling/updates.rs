@@ -504,7 +504,7 @@ pub fn calculate_new_pf_m_two2_real_flat<const SCALAR: bool>(
         |(vec_a, vec_b), qp| {
             let inv_base = qp * inv_stride;
             fill_vecs_normal_real(
-                qp, rsa, rsb, ele_idx, slater_elm, vec_a, vec_b, n_site, n_elec,
+                qp, rsa, rsb, msa, ele_idx, slater_elm, vec_a, vec_b, n_site, n_elec,
             );
             let ratio =
                 two_ratio_real::<SCALAR>(msa, msb, inv_m_flat, inv_base, n_size, vec_a, vec_b);
@@ -897,6 +897,7 @@ pub fn update_m_all_two_real_flat(
                 qp,
                 rsa,
                 rsb,
+                msa,
                 ele_idx,
                 slater_elm,
                 &mut work.vec_s,
@@ -1066,6 +1067,7 @@ fn fill_vecs_normal_real(
     qp: usize,
     rsa: usize,
     rsb: usize,
+    msa: usize,
     ele_idx: &[i64],
     slater: &SlaterElmFlat<f64>,
     vec_a: &mut [f64],
@@ -1073,15 +1075,28 @@ fn fill_vecs_normal_real(
     n_site: usize,
     n_elec: usize,
 ) {
-    let n_size = 2 * n_elec;
-    for msi in 0..n_size {
-        let rsi = if msi < n_elec {
-            ele_idx[msi] as usize
-        } else {
-            ele_idx[msi] as usize + n_site
-        };
-        vec_a[msi] = slater.get(qp, rsa, rsi);
-        vec_b[msi] = slater.get(qp, rsb, rsi);
+    // Gather directly from the tenferro host plane in C electron order.
+    // Both vectors feed sums starting at +0, which absorb either zero
+    // sign. The one uncontracted entry below must retain its direct sign.
+    let plane = slater.qp_slice(qp);
+    let width = slater.n_site2();
+    let sites = &ele_idx[..2 * n_elec];
+    let orbital = |i: usize, site: i64| site as usize + if i < n_elec { 0 } else { n_site };
+    if slater.skew_for_proposals() {
+        let a = &plane[rsa * width..][..width];
+        let b = &plane[rsb * width..][..width];
+        for (i, &site) in sites.iter().enumerate() {
+            let index = orbital(i, site);
+            vec_a[i] = -a[index];
+            vec_b[i] = -b[index];
+        }
+        vec_b[msa] = plane[rsb + width * rsa];
+    } else {
+        for (i, &site) in sites.iter().enumerate() {
+            let offset = width * orbital(i, site);
+            vec_a[i] = plane[rsa + offset];
+            vec_b[i] = plane[rsb + offset];
+        }
     }
 }
 
@@ -1498,52 +1513,58 @@ fn update_two_real(
     work: &mut TwoUpdateWorkReal,
     pf: &mut f64,
 ) {
+    // Independent C-order products share the inverse load. Keep both
+    // accumulators local until the end of the original j traversal.
+    let p = &mut work.vec_p[..n_size];
+    let q = &mut work.vec_q[..n_size];
+    let s = &mut work.vec_s[..n_size];
+    let t = &mut work.vec_t[..n_size];
     for i in 0..n_size {
-        work.vec_p[i] = 0.0;
-        work.vec_q[i] = 0.0;
-    }
-    for i in 0..n_size {
+        let mut pi = 0.;
+        let mut qi = 0.;
+        let column = &inv[base + i * n_size..][..n_size];
         for j in 0..n_size {
-            let inv_ij = inv[base + i * n_size + j];
-            work.vec_p[i] += inv_ij * work.vec_s[j];
-            work.vec_q[i] += inv_ij * work.vec_t[j];
+            pi += column[j] * s[j];
+            qi += column[j] * t[j];
         }
+        p[i] = pi;
+        q[i] = qi;
     }
 
     let mut bma = 0.0;
     for i in 0..n_size {
-        bma += work.vec_t[i] * work.vec_p[i];
+        bma += t[i] * p[i];
     }
     let inv_ab = inv[base + msa * n_size + msb];
-    let ratio = inv_ab * work.vec_t[msa] + inv_ab * bma + work.vec_p[msa] * work.vec_q[msb]
-        - work.vec_p[msb] * work.vec_q[msa];
+    let ratio = inv_ab * t[msa] + inv_ab * bma + p[msa] * q[msb] - p[msb] * q[msa];
     *pf *= ratio;
 
-    let a = -work.vec_p[msa];
-    let b = work.vec_p[msb];
-    let c = work.vec_q[msa];
-    let d = -work.vec_q[msb];
-    let e = -bma - work.vec_t[msa];
+    let a = -p[msa];
+    let b = p[msb];
+    let c = q[msa];
+    let d = -q[msb];
+    let e = -bma - t[msa];
     let f = inv_ab;
     let det = a * d - b * c - e * f;
     let inv_det = 1.0 / det;
 
     for i in 0..n_size {
-        work.vec_s[i] = inv_det * inv[base + msa * n_size + i];
-        work.vec_t[i] = inv_det * inv[base + msb * n_size + i];
+        s[i] = inv_det * inv[base + msa * n_size + i];
+        t[i] = inv_det * inv[base + msb * n_size + i];
     }
 
     for i in 0..n_size {
-        let p_i = work.vec_p[i];
-        let q_i = work.vec_q[i];
-        let s_i = work.vec_s[i];
-        let t_i = work.vec_t[i];
+        let p_i = p[i];
+        let q_i = q[i];
+        let s_i = s[i];
+        let t_i = t[i];
+        let column = &mut inv[base + i * n_size..][..n_size];
         for j in 0..n_size {
-            let p_j = work.vec_p[j];
-            let q_j = work.vec_q[j];
-            let s_j = work.vec_s[j];
-            let t_j = work.vec_t[j];
-            inv[base + i * n_size + j] += a * (q_i * t_j - q_j * t_i)
+            let p_j = p[j];
+            let q_j = q[j];
+            let s_j = s[j];
+            let t_j = t[j];
+            column[j] += a * (q_i * t_j - q_j * t_i)
                 + b * (q_i * s_j - q_j * s_i)
                 + c * (p_i * t_j - p_j * t_i)
                 + d * (p_i * s_j - p_j * s_i)
@@ -1554,10 +1575,10 @@ fn update_two_real(
         inv[base + i * n_size + msb] += -a * t_i - b * s_i + f * inv_det * p_i;
     }
     for j in 0..n_size {
-        let p_j = work.vec_p[j];
-        let q_j = work.vec_q[j];
-        let s_j = work.vec_s[j];
-        let t_j = work.vec_t[j];
+        let p_j = p[j];
+        let q_j = q[j];
+        let s_j = s[j];
+        let t_j = t[j];
         inv[base + msa * n_size + j] += c * t_j + d * s_j + f * inv_det * q_j;
         inv[base + msb * n_size + j] += a * t_j + b * s_j - f * inv_det * p_j;
     }
@@ -2014,6 +2035,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn exchange_gather_preserves_asymmetry_and_uncontracted_zero_sign() {
+        let mut slater = SlaterElmFlat::<f64>::zeros(2, 3);
+        slater.set(1, 2, 3, -0.);
+        slater.set(1, 2, 5, 7.);
+        slater.set(1, 5, 2, -7.);
+        slater.set(1, 3, 2, -0.);
+        slater.set(1, 2, 1, -0.);
+        slater.set(1, 1, 2, -0.);
+        slater.set(1, 3, 3, -0.);
+        let mut a = [0.; 4];
+        let mut b = [0.; 4];
+        for skew in [true, false] {
+            if !skew {
+                // The opposite column now has different values from
+                // the requested row on both sides of the exchange.
+                slater.set(1, 2, 5, 11.);
+                slater.set(1, 3, 2, 9.);
+            }
+            assert_eq!(slater.skew_for_proposals(), skew);
+            fill_vecs_normal_real(1, 2, 3, 0, &[2, 1, 0, 2], &slater, &mut a, &mut b, 3, 2);
+            for (row, values) in [(2, a), (3, b)] {
+                for (col, value) in [2, 1, 3, 5].into_iter().zip(values) {
+                    let expected = slater.get(1, row, col);
+                    if !skew || (row == 3 && col == 2) {
+                        assert_eq!(value.is_sign_negative(), expected.is_sign_negative());
+                    }
+                    assert!((value - expected).abs() <= f64::EPSILON);
+                }
+            }
+        }
+    }
 
     /// The kernel equals the values of the authoritative C loops (compiled without FMA from
     /// `pfupdate_two_real.c:169-180`, `c_toolbox/two_hop_bilinear_449`) bit for bit.
