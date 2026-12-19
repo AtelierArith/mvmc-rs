@@ -106,7 +106,10 @@ jobs:
         run: >-
           cargo nextest run -p mvmc-core --test threaded_issue182 --locked --cargo-profile ci
           --run-ignored only --no-fail-fast --retries 0
-          -E 'test(runner_workers_preserve_rng_configurations_direct_store_cg_and_physcal)'
+          -E 'test(runner_workers_preserve_rng_configurations_direct_store_cg_and_physcal)
+          | test(transfer_site_executes_actual_jobs_at_threshold)
+          | test(direct_sr_non_spd_boundary_repeats_workers_one_two_four)
+          | test(runner_twenty_step_workers_repeat_supported_outcomes_and_physcal)'
       - name: Run unit and integration tests
         env:
           FEATURE_ARGS: ${{ matrix.configuration.args }}
