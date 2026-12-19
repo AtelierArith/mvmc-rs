@@ -60,3 +60,44 @@ fn issue179_collectives() {
     }
     assert_eq!(half.rank(), world.rank() % (world.world_size() / 2));
 }
+
+/// Exercise the actual ten-column support layout independently of sampling.
+/// A group of two receives 2^20 + 4 doubles by default, so the final
+/// collective starts inside a row. Larger local sizes expose RSS scaling.
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "launch this exact test with mpirun -n 2 or -n 4"]
+fn multidef_support_rows() {
+    use mvmc_core::{lanczos::support::SUPPORT_SAMPLE_WIDTH, mpi::MpiContext, reducer::Reducer};
+
+    let world = MpiContext::initialize().unwrap();
+    assert!(matches!(world.world_size(), 2 | 4));
+    let definition = world.split_multi_def(world.world_size() / 2).unwrap();
+    let group = definition.split_groups(1).unwrap();
+    let rows = std::env::var("MVMC_TEST_SUPPORT_ROWS")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(52_429);
+    let length = rows * SUPPORT_SAMPLE_WIDTH;
+    let local: Vec<_> = (0..length)
+        .map(|i| (world.rank() * length + i) as f64)
+        .collect();
+    let gathered = group.gather_f64_to_root(&local).unwrap();
+    assert_eq!(group.world_rank(), world.rank());
+    if definition.rank() == 0 {
+        let values = gathered.expect("definition leader missing support rows");
+        assert_eq!(values.len(), 2 * length);
+        for (i, &value) in values.iter().enumerate() {
+            // These are copied integer labels, not computed observables.
+            assert_eq!(value, (world.rank() * length + i) as f64);
+        }
+    } else {
+        assert!(gathered.is_none());
+    }
+    // Record peak resident memory without a platform-dependent assertion.
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(peak) = status.lines().find(|s| s.starts_with("VmHWM:")) {
+            eprintln!("rank={} rows={rows} {peak}", world.rank());
+        }
+    }
+}
