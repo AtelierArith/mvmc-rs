@@ -36,7 +36,7 @@ def run(command, log, env, timeout=1800):
     return log.read_text()
 
 
-def parse_measurements(text, ranks, reps, threads=None, require_parallel=True, require_native_blas=False):
+def parse_measurements(text, ranks, reps, threads=None, require_parallel=True, require_native_blas=False, rust=False):
     worlds = re.findall(r"^WORLD (\d+) (\d+)$", text, re.MULTILINE)
     if sorted((int(r), int(n)) for r, n in worlds) != [(r, ranks) for r in range(ranks)]:
         raise ValueError("actual MPI ranks/world sizes do not match requested world")
@@ -45,7 +45,7 @@ def parse_measurements(text, ranks, reps, threads=None, require_parallel=True, r
         if sorted((int(r), int(n)) for r, n in actual) != [(r, threads) for r in range(ranks)]:
             raise ValueError("actual computation thread counts do not match request")
         blas = re.findall(r"^BLAS_THREADS (\d+) (\d+)$", text, re.MULTILINE)
-        if sorted((int(r), int(n)) for r, n in blas) != [(r, 1) for r in range(ranks)]:
+        if not rust and sorted((int(r), int(n)) for r, n in blas) != [(r, 1) for r in range(ranks)]:
             raise ValueError("actual BLAS threads are not one per process")
         if require_native_blas:
             native = re.findall(r"^NATIVE_BLAS_THREADS (\d+) (\d+)$", text, re.MULTILINE)
@@ -118,7 +118,7 @@ def write_report(output, rows, policy, warmups, rust_threshold=None):
     lines = ["# Julia versus Rust MPI benchmark", "",
              f"Sample policy: `{policy}`. SR steps: {', '.join(map(str, steps))}. "
              f"Measured repetitions/cell: {', '.join(map(str, repetitions))}. Warmups: {warmups}.",
-             "Times are medians in seconds. Computation threads vary by configuration; BLAS is fixed to one thread per rank.",
+             "Times are medians in seconds. Computation threads vary by configuration; Julia BLAS is fixed to one thread per rank.",
              "Rust dispatch: " + ("production automatic work gates." if rust_threshold is None
                                    else f"explicit item threshold {rust_threshold}."),
              "Internal timings use the slowest rank, with barriers before/after the production runner.",
@@ -213,7 +213,7 @@ def main():
     env = os.environ.copy()
     env.update({name: "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
                "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "JULIA_NUM_THREADS", "MVMC_RS_INNER_THREADS")})
-    env.update(MPICC=str(prefix / "bin/mpicc"), MVMC_BLAS_PROVIDER="openblas",
+    env.update(MPICC=str(prefix / "bin/mpicc"),
                JULIA_MVMC_MPI="1", JULIA_MVMC_INNER_THREADS="1", JULIA_MVMC_PFAPACK_THREADS="0")
     # UCX reads this while libmpi is loaded, before MPI.jl's __init__.
     # Julia uses SIGSEGV internally for threaded GC safepoints.
@@ -230,7 +230,7 @@ def main():
                   "environment": {key: value for key, value in env.items()
                                   if key in {"CARGO_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
                                              "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "KACHE_CONFIG",
-                                             "MPICC", "LIBCLANG_PATH", "LD_LIBRARY_PATH", "MVMC_BLAS_PROVIDER",
+                                             "MPICC", "LIBCLANG_PATH", "LD_LIBRARY_PATH",
                                              "MVMC_RS_INNER_THREADS", "MVMC_RS_INNER_THRESHOLD", "JULIA_DEPOT_PATH", "JULIA_PROJECT", "JULIA_NUM_GC_THREADS",
                                              "JULIA_MVMC_MPI", "JULIA_MVMC_INNER_THREADS", "JULIA_MVMC_PFAPACK_THREADS"}
                                   or key.startswith(("CARGO_PROFILE_RELEASE_", "UCX_"))
@@ -315,14 +315,14 @@ def main():
                     text = run(command, cell / f"{impl}.log", cell_env, args.timeout)
                     measurements = parse_measurements(text, ranks, args.reps, threads,
                                                       require_parallel=impl == "julia" or args.rust_inner_threshold is not None,
-                                                      require_native_blas=impl == "julia")
+                                                      require_native_blas=impl == "julia", rust=impl == "rust")
                     workers = [int(n) for _, _, n in re.findall(r"^EXECUTION (\d+) (\d+) (\d+)$", text, re.MULTILINE)]
                     for rep, seconds, energy in measurements:
                         out = cell / impl / f"run-{args.warmups + rep - 1}"
                         values = (out / ("zvo_out_001.dat" if impl == "rust" else "zvo_out.dat")).read_text().splitlines()
                         if len(values) != args.steps or not (out / "zqp_opt.dat").is_file():
                             raise RuntimeError(f"incomplete outputs: {out}")
-                        row = dict(model=f"L{size}", implementation=impl, ranks=ranks, threads=threads, blas_threads=1, rep=rep,
+                        row = dict(model=f"L{size}", implementation=impl, ranks=ranks, threads=threads, blas_threads=None if impl == "rust" else 1, rep=rep,
                                    steps=args.steps, samples_per_rank=samples, total_samples_per_step=samples*ranks,
                                    seconds=seconds, final_energy_per_site=energy,
                                    observed_workers_min=min(workers), observed_workers_max=max(workers))

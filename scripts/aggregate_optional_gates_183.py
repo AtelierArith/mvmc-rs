@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+from check_rust_linkage import validate_linkage
 import optional_mpi_provider_183 as mpi_provider
 import optional_fixture_metadata_183 as fixture_metadata
 import optional_reference_provenance_183 as reference_provenance
@@ -394,10 +395,12 @@ def validate_package(package, family, plan):
     if family == "mpi":
         mpi_provider.validate_package(evidence, read_json)
     backend = read_json(evidence / "backend.json")
-    if type(backend.get("actual_threads")) is not int or backend["actual_threads"] != 1 or not re.match(r"^OpenBLAS \d+\.\d+\.\d+(?:\s|$)", backend.get("actual_config", "")) or not backend.get("actual_core"):
-        raise ValueError("actual single-thread backend identity absent")
-    if not re.fullmatch(r"[0-9a-f]{64}", backend.get("library_sha256", "")):
-        raise ValueError("backend library digest absent")
+    inventories = ["linkage.txt"]
+    if family == "thread":
+        inventories.append("executed-thread-linkage.txt")
+    for name in inventories:
+        if backend != validate_linkage(regular(evidence / name).read_text()):
+            raise ValueError("backend metadata disagrees with linked dependencies")
     if family == "lanczos":
         fixture_metadata.validate(read_json(evidence / "metadata.json").get("fixture_modpara"),
                                   read_json(evidence / "fixtures.before.json"))

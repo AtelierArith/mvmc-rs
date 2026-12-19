@@ -18,14 +18,14 @@ Rust ワークスペースは、本マニュアル全体で用いる階層的な
 | 公開 Rust API の形、ランナーの構造、ライフサイクル、テスト構成 | Julia 移植版 `extern/Julia-mVMC` |
 | 浮動小数点の比較 | 明示的な絶対/相対許容誤差。ビット単位の比較は行わない([11.4](11-compatibility.md#114-数値比較ポリシー)を参照) |
 
-本プロジェクトは*純粋な Rust* 実装です。BLAS/LAPACK(OpenBLAS)にはリンクしますが、mVMC や PFAPACK に対する C や Fortran の外部関数依存はなく、Rust のビルドとテストに `c_toolbox/` は不要です。
+Rust 版のビルドとテストでは外部 BLAS・LAPACK や C 版の mVMC、PFAPACK、`c_toolbox/` は不要です。C・Julia との比較には別途ライブラリが必要な場合があります。
 
 ## 1.2 ワークスペース構成
 
 | クレート | 役割 |
 |-------|------|
 | `crates/sfmt19937` | C 互換のシード設定、32 ビット乱数、`genrand_real2` 変換を備えた SFMT-19937 乱数生成器(`Sfmt19937Rng`, `crates/sfmt19937/src/lib.rs:74`) |
-| `crates/pfapack` | パフィアン、歪対称 LTL 分解、逆行列カーネル(`pfaffian_ltl_real`, `zsktf2_c_compat`, `utu2inv_complex`)。スカラーバックエンドと BLAS バックエンドを持ちます |
+| `crates/pfapack` | パフィアン、歪対称 LTL 分解、逆行列カーネル(`pfaffian_ltl_real`, `zsktf2_c_compat`, `utu2inv_complex`)。スカラー実装と colmat を使います |
 | `crates/mvmc-expert-parsers` | Expertモードのファイルパーサー、`ExpertModeData`、パラメータ初期化、量子射影の重み |
 | `crates/mvmc-core` | VMC エンジン本体: サンプリング、物理量、SR、Lanczos、出力、MPI リデューサー、検証 |
 | `crates/mvmc-cli` | `mvmc` バイナリと 4 つのサンプルプログラム |
@@ -51,34 +51,15 @@ Rust ワークスペースは、本マニュアル全体で用いる階層的な
 ## 1.4 動作要件
 
 - 最近の安定版 Rust ツールチェーン。`rust-toolchain.toml` は `rustfmt` と `clippy` を含む `stable` チャンネルを選択します。固定された MSRV はありません。
-- **LP64 インターフェースの BLAS と LAPACK プロバイダ**。既定は OpenBLAS で、`mvmc-core`・`mvmc-uhf`・`pfapack` のビルドスクリプトが取り込む `build_support/blas_provider.rs` が `cargo:rustc-link-lib=dylib=openblas` を出力します。Linux ではシステムパッケージ(Debian/Ubuntu では `libopenblas-dev liblapack-dev`)をインストールしてください。macOS では `brew install openblas` を実行します。この formula は keg-only であり、ビルドスクリプトが Homebrew のライブラリパス(Apple Silicon では `/opt/homebrew/opt/openblas`、Intel では `/usr/local/opt/openblas`)を追加します。他のプロバイダはビルド時の環境変数 `MVMC_BLAS_PROVIDER` で選びます([1.4.1](#141-blaslapack-プロバイダの選択))。
-- `mpi` フィーチャーを使う場合: C コンパイララッパーを備えた MPI 実装と `libclang`(`mpi` クレートがバインディングを生成します)。CI のセットアップアクションは、Ubuntu では `libopenblas-dev liblapack-dev libclang-dev libmpich-dev mpich pkg-config` を、macOS では `openblas mpich` をインストールします
+- `mpi` フィーチャーを使う場合: C コンパイララッパーを備えた MPI 実装と `libclang`(`mpi` クレートがバインディングを生成します)。CI のセットアップアクションは、Ubuntu では `libclang-dev libmpich-dev mpich pkg-config` を、macOS では `mpich` をインストールします
   (`.github/actions/setup-rust-ci/action.yml`)。
 - Linux x86_64 が数値のリファレンスプラットフォームです。Dev Container が用意されており([docs/DEV_CONTAINER.md](../../DEV_CONTAINER.md))、macOS は移植性の確認に使われます([docs/NUMERICAL_COMPARISONS.md](../../NUMERICAL_COMPARISONS.md))。
-
-### 1.4.1 BLAS/LAPACK プロバイダの選択
-
-| `MVMC_BLAS_PROVIDER` | リンク | 備考 |
-|---|---|---|
-| `openblas`(既定、未設定でも同じ) | `-lopenblas` | Linux の数値リファレンス環境。直列 SR 経路では実行時スレッド数を 1 に固定(`openblas_set_num_threads`)。 |
-| `accelerate` | `-framework Accelerate` | macOS のみ。実行時のスレッド設定は呼びません。 |
-| `mkl` | `-lmkl_rt`(`MKLROOT/lib`、`MKLROOT/lib/intel64` を探索) | oneMKL の単一動的ライブラリ(LP64)。SR 経路で `MKL_Set_Num_Threads(1)` を呼びます。CI では未検証。 |
-| `netlib` | `-lblas -llapack` | リファレンス BLAS/LAPACK(同名のシンボルを提供するライブラリ)。 |
-
-```sh
-# 既定: OpenBLAS
-cargo build --release -p mvmc-cli
-# macOS Accelerate
-MVMC_BLAS_PROVIDER=accelerate cargo build --release -p mvmc-cli
-```
-
-変数は `cargo` 呼び出し全体に設定してください。値を変えるとビルドスクリプトが再実行されます。数値リファレンスは Linux + OpenBLAS(`Haswell`/`Zen` カーネル)で、他のプロバイダや OpenBLAS カーネルの結果は文書化された範囲内で一致します(テストの `kernel_class`、[docs/NUMERICAL_COMPARISONS.md](../../NUMERICAL_COMPARISONS.md) の「BLAS provider and kernel matrix」)。リファレンスカーネルを持たないプロバイダでのテストは、そこで説明している条件数を考慮した検査を使います。
 
 ## 1.5 Cargoフィーチャー
 
 | フィーチャー | 対象 | 意味 |
 |---------|-------|---------|
-| `blas-backend` | `pfapack` | パフィアンカーネルに BLAS/LAPACK ルーチン(`dger`, `zgeru`, `dtrtri`, `dtrmm`, `dscal`, ...)を使用します。**`mvmc-core` は常にこれを有効にします**(`crates/mvmc-core/Cargo.toml` の `pfapack = { features = ["blas-backend"] }`)。そのため、オプティマイザーは常に BLAS/LAPACK バックエンドを使います。単体の `pfapack` クレートは、デフォルトではスカラーのリファレンスバックエンドを使います。 |
+| `faer-pfaffian` | `mvmc-core`、`mvmc-cli` | 大きな行列のパフィアンと逆行列の再計算に colmat を使います（既定で有効）。 |
 | `mpi` | `mvmc-core`, `mvmc-cli` | MPI サポート(`MpiContext`, `MpiGroupContext`)をコンパイルします。これがない場合、ランチャーが検出したマルチランク実行は、`--features mpi` で再ビルドするよう求めるエラーで拒否されます。 |
 
 ## 1.6 ビルドとスモークテスト

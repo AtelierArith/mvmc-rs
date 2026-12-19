@@ -72,7 +72,7 @@ done < "$out/tools.sha256"
 ! grep -q 'not found' "$out/tools.ldd.txt"
 awk '$2=="=>"&&substr($3,1,1)=="/"{print $3}substr($1,1,1)=="/"{print $1}' "$out/tools.ldd.txt" | sort -u | xargs -r sha256sum > "$out/tool-providers.sha256"
 test -s "$out/tool-providers.sha256"
-{ uname -a;rustc -Vv;cargo -V;cargo nextest --version;mpicc -show;mpiexec -version;pkg-config --modversion openblas; } > "$out/environment.txt" 2>&1
+{ uname -a;rustc -Vv;cargo -V;cargo nextest --version;mpicc -show;mpiexec -version; } > "$out/environment.txt" 2>&1
 mpichversion > "$out/mpichversion.txt" 2>&1
 dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' mpich libmpich12 libmpich-dev libpmix2 > "$out/mpi-packages.txt"
 for name in PMI_RANK PMI_SIZE PMI_FD PMI_VERSION PMI_SUBVERSION PMIX_RANK MPIR_CVAR_PMI_VERSION MPICH_PMI_VERSION MPIR_PARAM_PMI_VERSION;do
@@ -85,7 +85,7 @@ for name in PMI_PORT PMIX_NAMESPACE PMIX_SERVER_URI PMIX_SERVER_URI2 PMIX_SERVER
  if [[ -v $name ]];then present=true;else present=false;fi
  printf '%s present=%s\n' "$name" "$present"
 done >> "$out/launcher-pmi-env.txt"
-{ cc --version;ld --version;rustc --print sysroot;pkg-config --cflags --libs openblas; } > "$out/compiler-backend.txt" 2>&1
+{ cc --version;ld --version;rustc --print sysroot; } > "$out/compiler-backend.txt" 2>&1
 printf 'RUSTC_WRAPPER=%s\nRUSTC_WORKSPACE_WRAPPER=%s\nCARGO_TARGET_DIR=%s\n' "${RUSTC_WRAPPER-}" "${RUSTC_WORKSPACE_WRAPPER-}" "$CARGO_TARGET_DIR" > "$out/compiler-settings.txt"
 mpiexec -help > "$out/hydra-help.txt" 2>&1
 for flag in -disable-auto-cleanup -outfile-pattern -errfile-pattern;do rg -q -- "$flag" "$out/hydra-help.txt";done

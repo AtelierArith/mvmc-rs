@@ -17,7 +17,8 @@ faer-pfaffian = ["pfapack/faer-backend"]
 
 [dependencies]
 sfmt19937 = { workspace = true }
-pfapack = { workspace = true, features = ["blas-backend"] }
+pfapack = { workspace = true }
+colmat = { version = "0.36.0", default-features = false, features = ["std", "linalg"] }
 mvmc-expert-parsers = { workspace = true }
 tenferro-tensor = { workspace = true }
 tenferro-cpu = { workspace = true }
@@ -27,8 +28,6 @@ num-complex = { workspace = true }
 num-rational = { version = "0.4", optional = true }
 num-traits = { version = "0.2", optional = true }
 qd = { version = "0.8", default-features = false }
-blas = { workspace = true }
-lapack = { workspace = true }
 tracing = { workspace = true }
 rayon = { workspace = true }
 spindle = "=0.2.6"

@@ -1,5 +1,5 @@
 //! Issues #421, #775: the production tenferro SR stages against the C-order reference
-//! (`support/c_order_sr.rs`, the former production implementation).
+//! (`support/c_order_sr.rs`, independent scalar Rust implementation).
 //!
 //! Every bound below is derived from the operation, not tuned:
 //!

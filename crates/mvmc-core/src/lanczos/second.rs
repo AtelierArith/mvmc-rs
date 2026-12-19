@@ -183,57 +183,43 @@ fn lowest_eigenpair(
     epsilon: f64,
     real: bool,
 ) -> Result<(f64, Vector), i32> {
-    let mut a = *h;
+    use colmat::{
+        linalg::solvers::{LltError, SelfAdjointGevdError},
+        MatRef, Par, Side,
+    };
+
     let mut b = *s;
     for i in 0..3 {
         b[4 * i] += epsilon;
     }
-    let mut values = [0.; 3];
-    let mut info = 0;
-    // SAFETY: both pencils use 3x3 column-major matrices with leading
-    // dimension 3. The three eigenvalues, 64 work entries and 3*n-2
-    // real scratch entries match the C SYGV/HEGV calls.
-    unsafe {
-        if real {
-            let mut x = a.map(|z| z.re);
-            let mut y = b.map(|z| z.re);
-            lapack::dsygv(
-                &[1],
-                b'V',
-                b'U',
-                3,
-                &mut x,
-                3,
-                &mut y,
-                3,
-                &mut values,
-                &mut [0.; 64],
-                64,
-                &mut info,
-            );
-            a = x.map(C::from);
-        } else {
-            lapack::zhegv(
-                &[1],
-                b'V',
-                b'U',
-                3,
-                &mut a,
-                3,
-                &mut b,
-                3,
-                &mut values,
-                &mut [C::ZERO; 64],
-                64,
-                &mut [0.; 7],
-                &mut info,
-            );
-        }
+    // Both triangles have already been projected to Hermitian form. Colmat
+    // reads the lower triangle and returns eigenpairs in increasing order.
+    macro_rules! solve {
+        ($a:expr, $b:expr) => {{
+            let a = MatRef::from_column_major_slice($a, 3, 3);
+            let b = MatRef::from_column_major_slice($b, 3, 3);
+            match a.self_adjoint_generalized_eigen(b, Par::Seq) {
+                Ok(eigen) => Ok((eigen.values()[0],
+                    std::array::from_fn(|i| C::from(eigen.U()[(i, 0)])))),
+                Err(SelfAdjointGevdError::NoConvergence) => Err(1),
+                Err(SelfAdjointGevdError::NonPositiveDefinite) => {
+                    // The generalized solver discards the pivot. Recover it
+                    // only on failure for C's INFO = n + one-based pivot.
+                    match b.llt(Side::Lower, Par::Seq) {
+                        Err(LltError::NonPositivePivot { index }) => Err(4 + index as i32),
+                        Ok(_) => unreachable!("identical overlap factorization succeeded"),
+                    }
+                }
+            }
+        }};
     }
-    if info != 0 {
-        return Err(info);
+    if real {
+        let x = h.map(|z| z.re);
+        let y = b.map(|z| z.re);
+        solve!(&x, &y)
+    } else {
+        solve!(h, &b)
     }
-    Ok((values[0], [a[0], a[1], a[2]]))
 }
 
 /// Undo a change of polynomial basis, in the same triangular sum order as C.
@@ -544,7 +530,7 @@ mod tests {
             let got = values(&actual);
             let want = values(&reference);
             assert_eq!(got.len(), want.len());
-            // Three-dimensional LAPACK eigenvectors and quadratic forms
+            // Three-dimensional eigenvectors and quadratic forms
             // on the same input, using the C exact-spectrum tolerance.
             for (i, (x, y)) in got.iter().zip(want).enumerate() {
                 assert!(
@@ -585,6 +571,20 @@ mod tests {
         assert!((m[9] - C::new(-3.5, 4.)).norm() < 1e-15);
         assert!((m[6] - m[9].conj()).norm() < 1e-15);
         assert!((m[12] - C::new(6.5, 1.75)).norm() < 1e-15);
+    }
+
+    #[test]
+    fn overlap_failure_identifies_the_first_nonpositive_pivot() {
+        for real in [true, false] {
+            for pivot in 0..3 {
+                let mut overlap = [C::ZERO; 9];
+                for j in 0..pivot {
+                    overlap[4 * j] = C::ONE;
+                }
+                let info = lowest_eigenpair(&[C::ZERO; 9], &overlap, 0., real).unwrap_err();
+                assert_eq!(info, 4 + pivot as i32);
+            }
+        }
     }
 
     #[test]

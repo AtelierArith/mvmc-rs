@@ -42,8 +42,11 @@ def execute(command, log, env, timeout, cwd=ROOT):
     return log.read_text()
 
 
-def validate_metadata(text, ranks, threads, native=False):
-    for label, value in (("WORLD", ranks), ("THREADS", threads), ("BLAS_THREADS", 1)):
+def validate_metadata(text, ranks, threads, native=False, rust=False):
+    required = [("WORLD", ranks), ("THREADS", threads)]
+    if not rust:
+        required.append(("BLAS_THREADS", 1))
+    for label, value in required:
         actual = re.findall(rf"^{label} (\d+) (\d+)$", text, re.M)
         if sorted((int(a), int(b)) for a, b in actual) != [(r, value) for r in range(ranks)]:
             raise ValueError(f"invalid {label} evidence")
@@ -53,8 +56,8 @@ def validate_metadata(text, ranks, threads, native=False):
             raise ValueError("native BLAS must use one thread per rank")
 
 
-def measurements(text, ranks, threads, reps, groups=None, native=False):
-    validate_metadata(text, ranks, threads, native)
+def measurements(text, ranks, threads, reps, groups=None, native=False, rust=False):
+    validate_metadata(text, ranks, threads, native, rust)
     values = [(int(rep), float(seconds), float(result)) for rep, seconds, result
               in re.findall(r"^BENCH (\d+) (\S+) (\S+)$", text, re.M)]
     if [rep for rep, _, _ in values] != list(range(1, reps + 1)):
@@ -129,7 +132,7 @@ def main():
                OMP_NUM_THREADS="1", JULIA_NUM_THREADS=f"{args.threads},0", JULIA_NUM_GC_THREADS="1",
                MVMC_RS_INNER_THREADS=str(args.threads), JULIA_MVMC_MPI="1",
                JULIA_MVMC_INNER_THREADS="1", JULIA_MVMC_PFAPACK_THREADS="0",
-               MPICC=str(prefix / "bin/mpicc"), MVMC_BLAS_PROVIDER="openblas",
+               MPICC=str(prefix / "bin/mpicc"),
                UCX_ERROR_SIGNALS="SIGILL,SIGBUS,SIGFPE", UCX_MEMTYPE_CACHE="no")
     env["LD_LIBRARY_PATH"] = str(prefix / "lib") + ":" + env.get("LD_LIBRARY_PATH", "")
     for key in ("LD_PRELOAD", "MVMC_C_TIMER", "MVMC_TIMER", "MVMC_CALHAM1_DIAG",
@@ -256,7 +259,7 @@ def main():
                     command += [str(count), str(args.warmups), str(args.reps), dest, str(args.ranks)]
                     text = execute(command, dest / "run.log", env, args.timeout)
                     values = measurements(text, args.ranks, args.threads, args.reps,
-                                          groups=args.groups if mode == "PhysCal" else None, native=impl == "Julia")
+                                          groups=args.groups if mode == "PhysCal" else None, native=impl == "Julia", rust=impl == "Rust")
                     if mode == "Opt":
                         for rep, _, _ in values:
                             work = dest / f"run-{args.warmups + rep - 1}"

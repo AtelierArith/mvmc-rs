@@ -48,16 +48,6 @@ tenferro-cpu = { version = "0.14.0", default-features = false, features = ["dtyp
 # API, so neither `tenferro-ad` nor the `autodiff` feature is needed (#753).
 tenferro-linalg = { version = "0.14.0", default-features = false, features = ["dtype-f64", "dtype-c64"] }
 
-# --- BLAS / LAPACK plumbing.
-#
-# Library crates depend on the API wrapper crates (`blas`, `lapack`) only;
-# the concrete backend implementation (`openblas-src`, `mkl-src`,
-# `accelerate-src`, ...) is selected at the binary leaf in Phase 2 once
-# we actually link against BLAS / LAPACK symbols. In Phase 0 the skeleton
-# doesn't call into BLAS yet, so no backend crate is wired up.
-lapack = "0.19"
-blas = "0.22"
-
 # --- ergonomics ---
 thiserror = "1"
 tracing = "0.1"

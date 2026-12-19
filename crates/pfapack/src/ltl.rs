@@ -186,13 +186,11 @@ where
             //
             // We mirror that here: a single `dger` would touch the lower
             // triangle, which `utu2pfa` doesn't care about but the golden
-            // diff does, so the scalar form preserves this storage contract
-            // backend even when `--features blas-backend` is on.
+            // diff does, so the scalar form preserves this storage contract.
             let lda = a.lda();
             T::update_rank2_mode(a.as_mut_slice(), lda, kk0, k0, alpha, turbo, c_order);
 
-            // Julia: BLAS.scal!(k-2, alpha, A[1:k-2, k], 1) — backend
-            // route: dscal / zscal when BLAS is on, plain loop otherwise.
+            // Scale the active column prefix.
             let n_sub = kk0;
             let data = a.as_mut_slice();
             let col_k0 = k0 * lda;
@@ -384,7 +382,7 @@ fn update_upper_rank2_f64(data: &mut [f64], lda: usize, kk0: usize, k0: usize, a
 /// per-element sequence `(a + x*t1) - y*t2` (separate multiplies and adds, no
 /// fused multiply-add), four lanes at a time; the column tail uses masked
 /// loads/stores so no element is touched twice.
-#[cfg(all(feature = "blas-backend", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 unsafe fn update_upper_rank2_f64_c_order_avx2(
@@ -473,12 +471,9 @@ unsafe fn update_upper_rank2_f64_c_order_avx2(
 
 /// C `DSKR2` column update: first addition, then subtraction.
 #[inline]
-#[cfg_attr(
-    all(feature = "blas-backend", target_arch = "x86_64"),
-    allow(unsafe_code)
-)]
+#[cfg_attr(target_arch = "x86_64", allow(unsafe_code))]
 fn update_upper_rank2_f64_c_order(data: &mut [f64], lda: usize, kk0: usize, k0: usize, alpha: f64) {
-    #[cfg(all(feature = "blas-backend", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             check_update_upper_rank2_args(data, lda, kk0, k0);

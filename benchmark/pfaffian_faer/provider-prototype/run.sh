@@ -22,7 +22,7 @@ edition = "2021"
 [workspace]
 [dependencies]
 faer = { package = "t4a-faer", path = "$pf_work/faer/faer", default-features = false, features = ["std", "linalg"] }
-pfapack = { path = "$pf_repo/crates/pfapack", features = ["blas-backend"] }
+pfapack = { path = "$pf_repo/crates/pfapack" }
 num-complex = "0.4"
 [features]
 default = ["faer-backend"]

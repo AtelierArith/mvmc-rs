@@ -4,6 +4,9 @@ For a Linux x86_64 environment with Rust, nextest, kache, uv, BLAS/LAPACK and
 MPI already configured, open the repository's [Dev Container](DEV_CONTAINER.md).
 Its Cargo targets and caches are isolated from host macOS artifacts.
 
+Native Rust builds and tests require no external BLAS or LAPACK installation.
+The Dev Container includes these libraries for live reference comparisons.
+
 Use `cargo nextest run` for Rust unit and integration tests. Start with a
 targeted test while changing code, then run the workspace regressions. Run
 documentation tests separately:
@@ -17,10 +20,9 @@ cargo test --workspace --locked --doc
 
 ## Reference runner setup (Julia and C)
 
-Normal Rust tests read committed fixtures and do not need Julia, the C sources or
-the native reference libraries. The `extern/` submodules, Julia 1.13 and the
-OpenBLAS/LAPACK development packages are only required to run the live
-Rust-vs-Julia benchmarks (`xtask bench-julia`, `bench-hubbard`, `bench-physcal`,
+Normal Rust tests read committed fixtures and do not need Julia or the C reference
+sources. Set up the `extern/` submodules and Julia 1.13 for the live Rust-vs-Julia
+benchmarks (`xtask bench-julia`, `bench-hubbard`, `bench-physcal`,
 `bench-physcal-hubbard`) and the reference scripts.
 
 ```sh
@@ -41,9 +43,7 @@ julia +1.13 --project=extern/Julia-mVMC -e 'using Pkg; Pkg.build()'
 On a host without `make`/`gfortran`, `Pkg.build()` fails; install them (for
 example `sudo apt-get install -y build-essential gfortran libopenblas-dev
 liblapack-dev`) or build `libsfmt.so`/`libltl2inv.so` directly as
-`SFMT.jl/deps/build.jl` and `PfaPack.jl/deps/build.jl` do. The Rust optimizer
-links `-lopenblas`, so the same OpenBLAS/LAPACK packages satisfy both sides on
-Linux; macOS uses Homebrew OpenBLAS (see the top-level README). Keep BLAS threads
+`SFMT.jl/deps/build.jl` and `PfaPack.jl/deps/build.jl` do. Keep BLAS threads
 pinned (`--threads 1` or the `*_NUM_THREADS=1` variables) for comparable runs.
 Build parallelism is separate: the Dev Container uses available CPUs for builds,
 and `.devcontainer/build.sh` shares an optional `MVMC_BUILD_JOBS` limit across

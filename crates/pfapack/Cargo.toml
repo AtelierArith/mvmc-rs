@@ -12,34 +12,12 @@ publish = false
 
 [dependencies]
 num-complex = { workspace = true }
-blas = { workspace = true, optional = true }
-lapack = { workspace = true, optional = true }
 # Shared-factor Pfaffian and inverse from the same provider as tenferro 0.14.
 colmat = { version = "0.36.0", default-features = false, features = ["std", "linalg"], optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
-# Tests link a real BLAS / LAPACK backend only when the user enables
-# `--features blas-backend`. On macOS we link the system Accelerate
-# framework via a build script (see build.rs). On other platforms the
-# user must provide the symbols (e.g. via `LD_PRELOAD` or by adding
-# `openblas-src`).
 
-# ---------------------------------------------------------------------------
-# Feature flags
-#
-# default (no extra features):
-#   Pure-Rust scalar port matching the upstream Julia loop ordering. Bit
-#   deterministic across platforms.
-#
-# blas-backend:
-#   Dispatch the BLAS-2 rank-2 update (skr2 = two ger calls), trtri, and
-#   trmm to a real BLAS / LAPACK backend. This is what Julia-mVMC does
-#   by default via LinearAlgebra. Expects unresolved BLAS / LAPACK
-#   symbols to be satisfied by the leaf binary (e.g. mvmc-cli linking
-#   openblas-src or accelerate-src).
-# ---------------------------------------------------------------------------
 [features]
 default = []
-blas-backend = ["dep:blas", "dep:lapack"]
 faer-backend = ["dep:colmat"]

@@ -9,7 +9,7 @@ This repository is a Rust port of mVMC organized as a Cargo workspace. Core crat
 - `cargo check --workspace`: type-check the full workspace.
 - `cargo nextest run -p <crate> -E 'test(<name>)'`: run short targeted development tests.
 - `cargo nextest run --workspace --cargo-profile test-fast`: run all Rust unit and integration tests with optimized kernels and development checks.
-- `cargo nextest run -p pfapack --features 'faer-backend blas-backend'`: test optimized PfaPack backends.
+- `cargo nextest run -p pfapack --features faer-backend`: test optimized PfaPack backends.
 - `cargo test --workspace --doc`: run documentation tests separately.
 - `cargo clippy --workspace --all-targets -- -D warnings`: lint all workspace targets.
 - `cargo fmt --all --check`: verify formatting.
@@ -61,7 +61,7 @@ The normal development/test profiles omit debug information and strip symbols. U
 
 Accumulate reusable C comparison programs and useful extracted C source in `c_toolbox/`. Keep their upstream origin, source SHA-256 hashes, extraction boundaries, compiler options and reproduction commands documented. Preserve the authoritative vendored source in `extern/`; use the toolbox for probes and supporting code. Distinguish standalone kernel checks from full C executable/MPI/sampling validation.
 
-Rust builds and tests must remain independent of `c_toolbox/`. Do not compile, invoke or read toolbox programs from Cargo build scripts or Rust tests. Generate C-derived expected values separately and check them into `tests/fixtures/` with provenance. Normal Rust tests must run using those fixtures without `c_toolbox/`, rebuilding the C reference, or invoking C/Julia oracle programs; preserve ordinary Rust compiler/linker and BLAS/LAPACK requirements. Toolbox checks and fixture regeneration are explicit, optional developer commands.
+Rust builds and tests must remain independent of `c_toolbox/`. Do not compile, invoke or read toolbox programs from Cargo build scripts or Rust tests. Generate C-derived expected values separately and check them into `tests/fixtures/` with provenance. Normal Rust tests must run using those fixtures without `c_toolbox/`, rebuilding the C reference, or invoking C/Julia oracle programs; preserve ordinary Rust compiler and linker requirements. Toolbox checks and fixture regeneration are explicit, optional developer commands.
 
 ### Deterministic Reference Parity
 
@@ -81,7 +81,7 @@ Julia-side verification may accept numerical calculation error with explicit, ju
 
 Create an issue describing the problem, scope and acceptance criteria before starting new implementation work. If the related issue is already closed but work remains, create a follow-up issue and link the earlier issue. Implement and validate against that open issue, then reference it in the pull request.
 
-Recent history uses short imperative commit subjects such as `Optimize utu2 inverse slice access` and `Add SIMD plus BLAS benchmark variant`. Keep commits focused and avoid mixing generated benchmark artifacts with code changes unless the report is requested. Pull requests should describe the numerical behavior changed, list commands run, mention enabled features such as `blas-backend` or `faer-backend`, and link related issues. Every pull request body must explicitly identify the related issue with `Closes #...` when it completes the issue or `Related to #...` when the issue remains open. Include benchmark report paths when performance claims are made.
+Recent history uses short imperative commit subjects such as `Optimize utu2 inverse slice access` and `Add SIMD plus BLAS benchmark variant`. Keep commits focused and avoid mixing generated benchmark artifacts with code changes unless the report is requested. Pull requests should describe the numerical behavior changed, list commands run, mention enabled features such as `mpi` or `faer-backend`, and link related issues. Every pull request body must explicitly identify the related issue with `Closes #...` when it completes the issue or `Related to #...` when the issue remains open. Include benchmark report paths when performance claims are made.
 
 For the issue #56 implementation work, commit each validated implementation milestone, create a pull request, and merge it into `main` before starting the next milestone on a new branch. This workflow is authorized by the user; do not ask for confirmation at each commit, pull request, or merge. Keep issues open until their full acceptance criteria have been implemented and verified.
 

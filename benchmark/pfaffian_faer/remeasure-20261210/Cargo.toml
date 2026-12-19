@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-pfapack = { path = "../../../crates/pfapack", features = ["faer-backend", "blas-backend"] }
+pfapack = { path = "../../../crates/pfapack", features = ["faer-backend"] }
 colmat = { version = "=0.34.0", default-features = false, features = ["std", "linalg"] }
 dyn-stack = "0.13.2"
 num-complex = "0.4"
