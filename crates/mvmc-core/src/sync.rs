@@ -4,7 +4,9 @@
 //! today; takes `&dyn Reducer` so Phase 7 can drop in an MPI impl without
 //! touching the call sites.
 
-use mvmc_expert_parsers::utils::parameter_init::sync_modified_parameter as sync_inner;
+use mvmc_expert_parsers::utils::parameter_init::{
+    normalize_opt_trans, sync_modified_parameter as sync_inner,
+};
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
 
@@ -96,21 +98,7 @@ pub(crate) fn unpack_variational_parameters(data: &mut ExpertModeData, values: &
 /// Correlation shifts can be disabled independently of Slater/OptTrans rescaling.
 pub fn sync_modified_parameter_local(data: &mut ExpertModeData, shift_correlations: bool) {
     sync_inner(data, shift_correlations);
-    let mut xmax = 0.0_f64;
-    for value in &data.opt_trans {
-        let amplitude = mvmc_expert_parsers::utils::c_math::hypot(value.re, value.im);
-        if amplitude.is_nan() {
-            xmax = f64::NAN;
-            break;
-        }
-        xmax = xmax.max(amplitude);
-    }
-    if xmax > 0.0 {
-        let ratio = 1.0 / xmax;
-        for value in &mut data.opt_trans {
-            *value *= ratio;
-        }
-    }
+    normalize_opt_trans(&mut data.opt_trans);
 }
 
 #[cfg(test)]

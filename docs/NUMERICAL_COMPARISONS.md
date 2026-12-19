@@ -639,6 +639,29 @@ Binary fractions make this six-site sum exact. The absolute bound of
 four machine epsilons covers one tanh evaluation per coupling using the
 existing single-term RBM derivative bound.
 
+## Finite restart parameters at the limits of binary64 (#1392)
+
+In C 1.5.0, `SyncModifiedParameter` first takes the largest magnitude
+and forms the common multiplier (4 divided by the maximum for canonical
+Slater, 1 divided by the maximum for OptTrans). A finite orbital
+$(1.5+1.5i)2^{1023}$ has a magnitude outside binary64. The multiplier
+becomes zero. With a single real orbital $2^{-1022}$ or a real OptTrans
+weight $2^{-1024}$, the multiplier overflows instead.
+
+The [standalone reproducer and unmodified four-site C run](https://github.com/tmisawa/Julia-mVMC/issues/146)
+show the first divergence before sampling. Both Slater restarts exhaust
+the initialization loop. The tiny OptTrans run exits successfully with
+six NaNs. Exclude those failed values from C comparisons. For these
+finite inputs, test the normalized phase and relative coefficients
+analytically. The respective maxima must be $2\sqrt{2}(1+i)$, 4 and 1
+for the three single-value cases. The four-site controls have energy
+$-2.5$. See `crates/mvmc-core/tests/parameter_gauge_range.rs`.
+
+CPU and CUDA rescale the finite block by a power of two only on overflow.
+Keep the ordinary quotient and multiplication, the all-zero behavior and
+the grand-canonical Slater bypass. OptTrans is independent of that bypass.
+This exception does not change any RNG contract or ordinary fixture bound.
+
 ## BLAS provider and kernel matrix (#455)
 
 > Historical measurements before #1372. The Rust workspace now uses native Rust kernels.

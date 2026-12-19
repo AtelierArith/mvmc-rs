@@ -76,6 +76,7 @@ Rustへの移植は、**Juliaの設計**(公開API、ランナーの構造、ラ
 | 26 | `reweight 1` | C 1.5.0 は測定時とサンプリング時の確率の比で重み付け | CPU・CUDA の通常の Opt と PhysCal で対応。Lanczos と BackFlow は[入力の制約](07-input-files.md)を参照。 |
 | 27 | Jastrow のリーダー | 1.4.0 はすべての有向ペアがちょうど1回、$(i,j)$ と $(j,i)$ が同じクラスであることを要求し、対称化する | 同じ検査。保存する表は対称 |
 | 28 | `zvo_CalcTimer.dat`(PhysCal) | 1.4.0 は `addPhysTwist [54]` を追加 | 同じ行(ツイスト演算子は未移植のため常に 0) |
+| 29 | 有限の再開パラメータ (#1392) | 1.5.0 では絶対値や正規化係数がオーバーフローすると Slater 係数が全てゼロになったり OptTrans の重みが NaN になったりする（[再現例](https://github.com/tmisawa/Julia-mVMC/issues/146)） | CPU・CUDA とも対象の係数群を事前にスケーリングしてから正規化する。大正準の Slater 係数は変更しない。 |
 
 ## 11.4 数値比較ポリシー
 
