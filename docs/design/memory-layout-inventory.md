@@ -26,6 +26,8 @@ operation order of C mVMC, not a memory layout.
 | Path | Object | Layout today | Consumers / notes |
 |---|---|---|---|
 | `crates/mvmc-core/src/state.rs` | `SlaterElmFlat<T>` | column-major `[2L, 2L, NQP]` (#1316) | `slater_update.rs` stores each signed value directly. BackFlow, sampler and measurement readers use `row + 2L * (col + 2L * qp)`. |
+| `crates/mvmc-core/src/backflow.rs`, `backflow/fsz.rs` | BackFlow `ProposalBlocks` | `[n, n, local QP]` at `i + n * (j + n * (qp - first_qp))` | The normal block stores up rows and down columns with `n = Ne`. A skew trial embeds this block in the upper right of a matrix with leading dimension `2 * Ne`. FSZ forms both triangles over all occupied slots. |
+| `gpu/mvmc-gpu-cuda/src/opt/model.rs`, `resident_backflow.cuh` | BackFlow orbital indices and signs | `[2, width, width, NQP]` after the header, site offsets and three-field bond records | `ResidentBackflow` reads a pair at `2 * (u + width * (v + width * qp))` relative to the first orbital. The width is `Nsite` in normal mode and `2 * Nsite` in FSZ. |
 | `crates/mvmc-core/src/sampling/updates.rs`, `sampling/driver.rs` | rank-one and rank-two updates | `InvMColMajor::qp_stride()` gives the leading dimension of the packed tenferro tensor. | `msj + n_size * msi` addresses row `msj` of column `msi`. See the type in `state.rs` for the inverse sign convention. |
 | `crates/mvmc-core/src/pfaffian.rs` | colmat rebuild input | column-major scratch with strict lower entries derived from C’s strict upper triangle of M | Ordinary sampling gathers directly from Slater columns. FSZ and batch inputs use `pfapack::faer_pfaffian::rebuild_upper`. Both use colmat’s `pfaffian_inverse` (#1321). |
 | `crates/mvmc-core/src/gc/wave.rs` | GC occupied matrix, inverse residual and Pfaffian cofactors (#1324) | Column-major `[ncur, ncur]` throughout, using `i + ncur * j`. | Keep the occupied label order. The tenferro scaling and signed-minor paths write the same orientation. `gradient` visits row `i` then column `j` in C order for repeated orbital indices. |
@@ -66,13 +68,17 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-core/src/sampling/projection.rs`, `gpu/mvmc-gpu-cuda/src/{interval.rs,interval_kernels.cu,opt/model.rs,opt/kernels.cu}` | packed charge Jastrow class maps | column-major `a + b*Nsite`. Interval packs the canonical upper triangle and resident consumers use the same triangle. |
 | `crates/mvmc-core/src/measurement_batch.rs`, `batched_pfaffian.rs` | per-sample CPU slots `[n*n + 1, NQP]`; Pfaffian/inverse planes `[n, n, planes]` | column-major, batch trailing |
 | `crates/mvmc-core/src/tenferro_measurement.rs` | `TransferScratch` | For multiple outputs, two `[1, term, QP]` panels feed a tenferro `PreparedDot` that accumulates into `[term, QP]` in electron order. A `[2, term]` table holds inverse and Slater offsets shared by multiple QPs. A single output retains the original contiguous dot on `[n_size, 1, 1]`. |
-| `crates/mvmc-core/src/tenferro_measurement.rs` | Slater derivative | The weights `[4, sp, sector]` contract with the padded inverse view `[sp, n_size², sector]` to give `[4, n_size², sector]`. Each sector preserves the input order of its spin projections. |
+| `crates/mvmc-core/src/tenferro_measurement.rs` | Slater derivative | Weights `[4, sp, sector]` contract with a borrowed inverse view `[sp, n_size², sector]` to give `[4, n_size², sector]`. With `stride = n_size² + 1`, view strides `[stride, 1, sp * stride]` address the padded `[stride, NQP]` storage directly. |
 | `crates/mvmc-core/src/sr/{tenferro,cg,observer}.rs`, `sr.rs` | SR stores, Gram, S, Cholesky input | The feature index is contiguous within each sample. Gram, S and the captured Cholesky input use `row + leading_dimension * col`. |
 | `crates/mvmc-core/src/lanczos/second.rs` | 4×4 moment and basis transform, 3×3 overlap, Hamiltonian and H² | column-major through accumulation, reduction and the colmat generalized eigenproblem. The moment writer emits the C header's row order. |
 | `crates/mvmc-core/src/lanczos/support.rs`, `state.rs` | Lanczos power samples and support sums | Each sample has one vector of local powers and a weight. CPU and device block sums share `[moment, block]` order. Each block contains M02 and M11, followed by M03 and M12 for the second step. |
 | `crates/mvmc-core/src/gc/stabilized/refinement.rs` | Exact occupied Slater matrix (#1325) | Column-major `row + n * col` in label order. C 1.5.0 tests both directions for exact skew symmetry before pivoting. Complex rational arithmetic preserves binary64 inputs and cancellations during the acceptance decision. |
 | `crates/mvmc-core/src/observables/lanczos_nodal.rs` | nodal inverse and small skew matrix | The inverse uses the existing `InvMColMajor` plane. The small matrix writes both triangles in the orientation C passes to `DSKPFA`, with an explicit sign for the authoritative upper triangle. |
-| `crates/pfapack/src/*` | every matrix (`mat.rs` `Mat`, `ltl.rs`, `utu2.rs`, `backend.rs`) | column-major, `lda == n` |
+| `crates/mvmc-core/src/{lanczos,state,observables,io}.rs` | First-step QQQQ and QPhysQ | `accumulate_lanczos_qqqq` uses `rj + 2 * (ri + 2 * (rp + 2 * rq))`. The local `lslca` table is `[operator, sector]`. One-body and both two-body outputs use `index + nphys * (rp + 2 * rq)` with the count for each operator list. File writers preserve these block numbers. |
+| `crates/mvmc-core/src/lanczos/stabilized/canonical.rs` | Occupied Pfaffian input | Each QP reuses one `[n, n]` matrix. The outer loop selects column `j` and the inner loop writes `-Slater(qp, x[i], x[j])` at `i + n * j`. |
+| `crates/mvmc-core/src/lanczos/stabilized.rs`, `stabilized/products.rs` | Compensated Krylov products | `[n, n, 3, blocks]` at `j + n * (k + n * (matrix + 3 * block))`. Each block holds basis–basis, basis–image and image–image products in that order. The local correction is folded into each sum before reduction. |
+| `crates/mvmc-core/src/gc/stabilized.rs` | Number moments in `Numbers::blocks` | The count, sum of particle numbers and sum of their squares are consecutive within each block. The MPI reduction reads `[3, blocks]` at `moment + 3 * block`. |
+| `crates/pfapack/src/{mat,ltl,utu2,backend}.rs` | `SqMat` and factorization work matrices | `row + lda * col`. `SqMat::new` uses `lda = n`. The padded view accepts `lda >= n` with unit row stride. |
 | `crates/mvmc-gpu/src/*` | `[n, n, NQP, B]` planes, testkit matrices | column-major, plane `p = q + NQP * b` |
 | `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `pfaffian_batched.cu` | resident matrices and Pfaffian planes | column-major `A(r,c) = A[r + c*n]` |
 | `gpu/mvmc-gpu-cuda/src/resident_dense.cuh`, `resident_complex.cuh`, `interval_kernels.cu`, `interval_delayed.cu` | Ordinary and GC Slater planes (#1316) | `SLT` uses the host column-major layout. Both spin sectors and QP planes retain their logical indices. The sparse derivative scatter keeps the C traversal order. |
@@ -87,7 +93,8 @@ keeps the C order when selecting representative pairs and checking file records.
 
 | Path | Object | Reason |
 |---|---|---|
-| `gpu/mvmc-gpu-cuda/src/pfaffian_panel.cuh` | `B = L^-1` scratch reusing `A` | row-major inside one kernel for coalesced accesses; not a stored layout |
+| `gpu/mvmc-gpu-cuda/src/pfaffian_panel.cuh` | `B = L^-1` scratch reusing `A` | `resident_panel_inverse` uses row-major scratch for coalesced access across columns within the kernel. |
+| `crates/mvmc-core/src/backflow.rs` | Sparse BackFlow groups and coefficient numbering | `Counts::group` addresses the offset table at `channel + 4 * (spin + 2 * site)`, with a final sentinel. The one-dimensional `parameter_index` preserves C's `BFSetupIndex` numbering of unordered pairs. |
 | `gpu/mvmc-gpu-cuda/src/pfaffian_batched.cu` | 4×4 register tile | The thread accumulates entry `(p, q)` at `p + 4*q` and writes it to its original position in the inverse. |
 | `crates/mvmc-stdface/src` (#1326) | Wannier90 records and generated Expert text | Read printed orbital pairs in any order. Emit records in C order, including directed pairs and conjugates. Coordinate triples and variable lists of fixed-arity interaction records keep their field order. |
 | `crates/mvmc-stdface/src/vals.rs` (#1340, #1341) | Fixed 3×3 geometry, supercell, spin coupling and Wannier cutoff matrices | `Mat3<T>` stores `row + 3 * column`. Input keywords and output formulas retain logical indices. The Wannier inverse keeps the C cofactor and summation order. |
@@ -367,3 +374,78 @@ at least 18 of 27 pairs at or below baseline. Small differences, including
 the 32-electron hop, are comparable performance on this host. These
 measurements exclude the initial skew check and do not cover FSZ,
 complex proposals or an entire optimization run.
+
+### Accepted real hops in optimized builds (#1397)
+
+The `test-fast` results above use the project's checked kernel profile.
+With `--release` the same benchmark exposed slower accepted hops at all
+five sizes. The other four operations improved. The first column below
+reproduces that result on the merged CUDA head. The next two columns
+isolate the two changes. Each percentage is the change in the accepted
+hop median against `2ab8dbfa`, from nine alternating pairs.
+
+| N | Before (`b02a217c`) | Reuse proposal gather | Gather and AVX2 blocks |
+|---:|---:|---:|---:|
+| 16 | +1.10% | +2.79% | −8.10% |
+| 32 | +7.26% | +3.05% | −9.11% |
+| 64 | +4.77% | +0.31% | −9.69% |
+| 128 | +5.08% | −1.80% | −10.21% |
+| 256 | +2.73% | −3.24% | −14.24% |
+
+For an accepted hop the previous gather always read a strided Slater
+row. At N=256 the stride between consecutive sites in that row is
+4,096 bytes. When the existing skew check succeeds, the negated opposite
+column gives the same contributions with a stride of eight bytes. Each
+coefficient enters a sum starting at positive zero. The exchange path
+still reads its uncontracted entry directly. A mutable borrow invalidates
+the skew check and arbitrary tables retain direct row reads.
+
+The AVX2 contraction accumulates up to 32 independent rows per pass
+through the columns. Four inverse columns share each pair of vector
+loads in the update. Each element retains the C multiply, subtract and
+add order. The row correction still precedes the column correction.
+Short blocks finish with the same indexed expressions. This is an
+in-place update of a padded plane. A general matrix product could
+reassociate the ordered sum, and a separate tensor gather would
+materialize the irregular site selection on every accepted move.
+The scalar implementation remains the portable fallback.
+
+#### Matched measurements
+
+Use the `sampler_moves` source from `b151fb84` in both checkouts.
+The baseline is `2ab8dbfa` and the candidate is `b151fb84`.
+Run the command sequence under [real sampler move timings](#real-sampler-move-timings-1342)
+in each profile on witch (Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1).
+For the optimized run, replace `--profile test-fast` with `--release`
+and use `target/release/examples/sampler_moves`. Use CPU 11 and one inner,
+OpenBLAS and OpenMP thread. Repeat the full ABBA × 4 followed by AB
+sequence three times for each size, with `15000000/n/n+300` iterations
+per process. Each cell gives the baseline / candidate median over the
+27 pairs in ns per call, rounded for display.
+
+**Test-fast profile**
+
+| N | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 274 / 266 | 199 / 185 | 4472 / 2242 | 5524 / 4046 | 21833 / 10473 |
+| 32 | 344 / 340 | 282 / 260 | 10054 / 5541 | 17841 / 11120 | 80457 / 36102 |
+| 64 | 600 / 572 | 536 / 499 | 28890 / 20181 | 70668 / 43201 | 326348 / 144737 |
+| 128 | 929 / 905 | 891 / 830 | 79798 / 63619 | 280216 / 167584 | 1220716 / 539719 |
+| 256 | 1809 / 1715 | 1830 / 1673 | 267325 / 237830 | 1156472 / 745663 | 4912124 / 2223526 |
+
+**Release profile**
+
+| N | Hop proposal | Fused overlap | Exchange proposal | Accepted hop | Accepted exchange |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 267 / 243 | 204 / 175 | 2729 / 2093 | 1986 / 1778 | 15824 / 10570 |
+| 32 | 351 / 318 | 296 / 246 | 7033 / 5346 | 6433 / 5714 | 56890 / 38486 |
+| 64 | 577 / 549 | 549 / 455 | 21168 / 18017 | 27175 / 24635 | 224471 / 147960 |
+| 128 | 935 / 860 | 951 / 750 | 67218 / 60418 | 110210 / 99658 | 887494 / 580416 |
+| 256 | 1724 / 1625 | 1731 / 1480 | 234331 / 220985 | 547005 / 471107 | 3522661 / 2318584 |
+
+Both profiles have lower candidate medians in all 25 cells. For accepted
+hops the reduction ranges from 26.77% to 40.19% in `test-fast` and from
+9.35% to 13.88% in `release`. Every accepted-hop size had at least 24 of
+27 pairs at or below baseline in the optimized run. Small differences in
+other cells are comparable performance on this shared host. As above,
+the tests cover real normal-mode moves after the first skew check.
