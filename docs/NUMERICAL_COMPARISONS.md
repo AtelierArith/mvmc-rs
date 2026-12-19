@@ -744,6 +744,25 @@ see the 16 failures again. The optional `BLAS matrix` workflow (`workflow_dispat
 suite on macOS ARM64 with Homebrew OpenBLAS (native kernel, pinned and default threads) and on
 Linux with the native kernel.
 
+### Finite complex Pfaffians at the binary64 range boundary (#1381)
+
+After a successful factorization, [C 1.5.0 `matrix.c:97`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/matrix.c#L85-L111)
+tests the sum of the Pfaffian components. The sum can overflow even for
+a well-conditioned matrix. The [standalone reproducer and native probe](https://github.com/tmisawa/Julia-mVMC/issues/145)
+use a 6×6 skew tridiagonal matrix with superdiagonal `[s, s, s, s, (1+i)s]`
+and `s = 2^341`. Its Pfaffian is `(1+i) 2^1023`. Both components and the
+modulus fit in binary64. The native factorization returned INFO=0 and the
+maximum absolute entry of the inverse residual was zero. C rejected this
+case but accepted its complex conjugate. Replacing the final entry by
+`2s` overflows the Pfaffian itself and must still fail.
+
+Exclude only the erroneous rejection and the consequent missing outputs
+from the C comparison. Test the analytic Pfaffian one component at a time,
+and check the inverse against the identity with the sampler's stored sign.
+The normal and FSZ rebuilds use the same component-wise finite check as
+the C recovery branch. Pivot status, true nonfinite rejection and existing
+comparison bounds stay unchanged.
+
 ### Independent Lanczos and exact physical zeros (#1167)
 
 In C 1.5.0 `power_lanczos_independent.c:187–203,838–845`, a zero center

@@ -261,6 +261,7 @@ Recorded instances:
 
 | C defect | mvmc-rs | Upstream report | Rust behaviour |
 |---|---|---|---|
+| C 1.5.0 rejects a finite complex Pfaffian when the sum of its components overflows (`matrix.c:97`, INFO=0) | #1381 | [Julia-mVMC#145](https://github.com/tmisawa/Julia-mVMC/issues/145) | Check each component, as in C's recovery path. Both components and the modulus can be finite even when their sum overflows. |
 | C 1.5.0 `calHCACA1` uses pre-move RBM counters in the moved Hamiltonian (`lslocgrn.c:736`) | #1039 | [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132) | Use the moved fields, consistent with `calHCA1` and full endpoint sums. |
 | C 1.5.0 `RBMDiff` uses an unset index when the charge hidden bias is omitted (`rbm.c:343–377`) | #1045 | [Julia-mVMC#134](https://github.com/tmisawa/Julia-mVMC/issues/134) | CPU and GPU accumulate only defined terms. |
 | Full `SKTRF` INFO flags an even-index tridiagonal separator although the skew matrix is invertible; `matrix.c:264-265` treats it as a failed plane | #731 (default faer size dispatch) | [Julia-mVMC#98](https://github.com/tmisawa/Julia-mVMC/issues/98) | C 1.5.0 fixed this. #809 checks paired pivots in real and complex normal and FSZ paths, including batched real calculations. Singular inputs still fail. |
