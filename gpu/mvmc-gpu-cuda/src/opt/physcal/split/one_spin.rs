@@ -73,7 +73,7 @@ fn two_gpu_lanczos_second_spin_strict_stop() {
                 "{error}"
             );
             let out = path.with_file_name(dir);
-            assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+            super::tests::strict_files(&out, &["ls2_out", "ls2_moment"]);
             let audit = fs::read_to_string(out.join("zvo_ls_support_001.dat")).unwrap();
             assert!(audit.starts_with(
                 "# mVMC power_lanczos_support v1 step=2 mode=strict result=inconclusive"

@@ -92,7 +92,7 @@ fn two_gpu_lanczos_guided_strict_stop() {
             "{error}"
         );
         let dir = path.with_file_name(name);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        super::tests::strict_files(&dir, &["ls_out", "ls_qqqq", "nzguide"]);
         let report = fs::read_to_string(dir.join("zvo_ls_support_001.dat")).unwrap();
         assert!(
             report.contains("mode=strict result=inconclusive"),

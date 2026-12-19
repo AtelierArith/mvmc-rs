@@ -123,7 +123,7 @@ fn replay(case: &str, windows: usize, complex: bool, nq: usize) {
             .write(&worker.live, &values, 0, &strict, false)
             .unwrap_err();
         assert!(error.contains("power-Lanczos support mismatch"), "{error}");
-        assert_eq!(fs::read_dir(&strict).unwrap().count(), 1);
+        super::tests::strict_files(&strict, &["ls2_out", "ls2_moment"]);
         assert_numeric_text(
             &read(&strict, "ls_support"),
             &fs::read_to_string(reference.join("strict_support.dat")).unwrap(),

@@ -295,15 +295,8 @@ pub fn varbin_para_bytes(parameters: &[Complex64]) -> Vec<u8> {
 pub const LANCZOS_ALPHA_FAILURE: &str =
     "Error: singular or non-finite first-step Lanczos solution.";
 
-/// Write `{CDataFileHead}_ls_support_NNN.dat` of PhysCal bin `sample` (develop
-/// `FileLSSupport`, initfile.c:203-204, #743). `text` is
-/// [`crate::lanczos::support::format_support_diagnostic`].
-pub fn output_lanczos_support(
-    data: &ExpertModeData,
-    sample: usize,
-    output_dir: &Path,
-    text: &str,
-) -> io::Result<()> {
+// C formats signed indices with %03d. Reject overflow before opening any files.
+fn physcal_bin(data: &ExpertModeData, sample: usize) -> io::Result<(&str, i64)> {
     let head = if data.modpara.c_data_file_head.is_empty() {
         "zvo"
     } else {
@@ -315,6 +308,57 @@ pub fn output_lanczos_support(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "PhysCal output index overflow")
         })?;
+    Ok((head, index))
+}
+
+/// C 1.5 InitFilePhysCal opens these files before the support audit.
+/// A strict stop leaves only the parameter header in binary mode.
+pub fn output_lanczos_support_stop(
+    data: &ExpertModeData,
+    sample: usize,
+    dir: &Path,
+    binary: bool,
+) -> io::Result<()> {
+    let (head, index) = physcal_bin(data, sample)?;
+    fs::create_dir_all(dir)?;
+    let empty = |suffix: &str| File::create(dir.join(format!("{head}_{suffix}_{index:03}.dat")));
+    empty("out")?;
+    if binary {
+        write_varbin_header(&mut empty("varbin")?, all_parameters(data).len(), 1)?;
+    } else {
+        empty("var")?;
+    }
+    for (requested, suffix) in [
+        (!data.green_one_terms.is_empty(), "cisajs"),
+        (!data.green_two_ex_terms.is_empty(), "cisajscktaltex"),
+        (!data.green_two_terms.is_empty(), "cisajscktalt"),
+        (!data.twist.is_empty(), "twist"),
+        (!data.n_body_g.is_empty(), "NBodyG"),
+        (!data.anomalous_g.is_empty(), "anomalousg"),
+        (data.modpara.lanczos_guide_eps > 0., "nzguide"),
+    ] {
+        if requested {
+            empty(suffix)?;
+        }
+    }
+    if data.modpara.lanczos_step == 2 {
+        create_lanczos2_files(dir, head, index)?;
+    } else {
+        output_lanczos_alpha_failure(dir, head, index, data.modpara.lanczos_mode == 2)?;
+    }
+    Ok(())
+}
+
+/// Write `{CDataFileHead}_ls_support_NNN.dat` of PhysCal bin `sample` (develop
+/// `FileLSSupport`, initfile.c:203-204, #743). `text` is
+/// [`crate::lanczos::support::format_support_diagnostic`].
+pub fn output_lanczos_support(
+    data: &ExpertModeData,
+    sample: usize,
+    output_dir: &Path,
+    text: &str,
+) -> io::Result<()> {
+    let (head, index) = physcal_bin(data, sample)?;
     fs::create_dir_all(output_dir)?;
     let mut file = File::create(output_dir.join(format!("{head}_ls_support_{index:03}.dat")))?;
     file.write_all(text.as_bytes())?;
@@ -355,19 +399,7 @@ fn output_phys_data_inner(
     let Some(phys) = state.phys_quantities.as_ref() else {
         return Ok(());
     };
-    let head = if data.modpara.c_data_file_head.is_empty() {
-        "zvo"
-    } else {
-        data.modpara.c_data_file_head.as_str()
-    };
-    // C accepts a signed NDataIdxStart and formats idx with %03d (e.g. -01).
-    // Reject overflow before creating files instead of clamping or wrapping.
-    let index = i64::try_from(sample)
-        .ok()
-        .and_then(|sample| data.modpara.n_data_idx_start.checked_add(sample))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "PhysCal output index overflow")
-        })?;
+    let (head, index) = physcal_bin(data, sample)?;
     // C InitFilePhysCal opens out/var with "w" for EVERY indexed sample;
     // outputData writes all declared coefficients, including DH/RBM/OptTrans.
     // Do not route this through the Julia optimizer's shared append files.
