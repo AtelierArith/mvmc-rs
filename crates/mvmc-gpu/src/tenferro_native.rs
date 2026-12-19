@@ -196,9 +196,26 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     // ----- stage 1: LTL^T ----------------------------------------------------------------
 
+    /// Reconstruct each skew plane from the authoritative strict upper triangle.
+    /// Borrow its ordinary transpose, keeping the trailing plane axis in place.
+    fn skew_from_upper(&mut self, a: &Tensor) -> R<Tensor> {
+        let upper = a
+            .triu(1, self.s())?
+            .into_typed::<T>()
+            .map_err(|err| err.into_parts().1)?;
+        let lower = upper.as_view().transpose_view([1, 0, 2])?;
+        self.s()
+            .sub_read(upper.as_read(), lower.into_tensor_read()?)
+    }
+
     /// Returns `(A_factored, pivots (n x [P] f64, 0-based), info [P] f64 (1-based row, 0 = ok))`.
     fn ltl(&mut self, mut a: Tensor) -> R<(Tensor, Vec<Tensor>, Tensor)> {
         let (n, p) = (self.n, self.p);
+        // A whole-row/column swap can move unchecked lower entries into
+        // the active upper triangle. The sole 2x2 pivot never swaps.
+        if n > 2 {
+            a = self.skew_from_upper(&a)?;
+        }
         let zeros3 = self.full(&[n, n, p], 0.0)?;
         let iota_n = self.iota_p(n)?;
         let mut info = self.fullf(&[p], 0.0)?;
@@ -273,11 +290,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 let acc = self.add(&blk, &xt)?;
                 let u = self.sub(&acc, &yt)?;
 
-                // triu acts on the leading matrix axes. Skew symmetry uses
-                // the ordinary transpose even for complex planes.
-                let upper = u.triu(1, self.s())?;
-                let ut = upper.transpose(&[1, 0, 2], self.s())?;
-                let unew = self.sub(&upper, &ut)?;
+                let unew = self.skew_from_upper(&u)?;
                 let a3 = self.update(&a2, &unew, [0, 0, 0])?;
                 // Multipliers: column k0, rows 0..kk scaled by alpha.
                 let xs = self.mul(&x, &alpha_k)?;

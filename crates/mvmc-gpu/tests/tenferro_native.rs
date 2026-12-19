@@ -212,6 +212,101 @@ fn native_applies_distinct_row_and_column_permutations_per_plane() {
     check::<Complex64>();
 }
 
+fn check_upper_input<T: TestScalar>() {
+    // The first pivot swaps rows and columns 0 and 2. A full swap of
+    // the input would bring the ignored A[2,1] into A[0,1] (#1388).
+    let base = [
+        0., -1., -2., -8., 1., 0., -3., -4., 2., 3., 0., -5., 8., 4., 5., 0.,
+    ];
+    let scales = [1., -2., 4., 0.5].map(|s| T::from_pair(s, 0.5 * s));
+    let full = scales.map(|s| base.map(|v| T::from_pair(v, 0.) * s));
+    let mut input = full;
+    for j in 0..4 {
+        for i in j..4 {
+            input[0][i + 4 * j] = T::zero();
+            input[2][i + 4 * j] = T::from_pair(f64::NAN, f64::NAN);
+        }
+    }
+    // This stale entry used to change the unscaled Pfaffian to 13
+    // without reporting a failure. Plane 3 is a fully populated control.
+    input[1][2 + 4] = T::from_pair(-2., 0.) * scales[1];
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        let out = pfaffian_inverse_batched(&backend, input.as_flattened(), 4, 2, 2).unwrap();
+        assert_eq!(out.status, [PlaneStatus::Ok; 4], "{backend:?}");
+        for (p, s) in scales.into_iter().enumerate() {
+            // Pf(s A) = s² (1*5 - 2*4 + 8*3). Allow eight roundings for
+            // the dyadic pivot update and the final complex product.
+            let expected = T::from_pair(21., 0.) * s * s;
+            let tolerance = 8. * f64::EPSILON * expected.modulus();
+            assert!(
+                (out.pf[p] - expected).modulus() <= tolerance,
+                "{backend:?} plane {p}"
+            );
+            let inv = &out.inv[16 * p..16 * (p + 1)];
+            assert!(inv.iter().all(|v| v.modulus().is_finite()));
+            // The four-by-four skew inverse has the same six coefficients
+            // up to signs and a divisor of 21, so cond_F = 238/21 < 12
+            // for every scale. Apply the 4 eps cond bound of #466.
+            let residual = identity_residual(&full[p], inv, 4);
+            assert!(
+                residual <= 4. * f64::EPSILON * 12.,
+                "{backend:?} plane {p}: {residual:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn upper_input_ignores_lower_and_diagonal_before_real_pivot_swaps() {
+    check_upper_input::<f64>();
+}
+
+#[test]
+fn upper_input_uses_an_ordinary_transpose_for_complex_pivot_swaps() {
+    check_upper_input::<Complex64>();
+}
+
+#[test]
+fn upper_input_preserves_failure_statuses_and_empty_batches() {
+    fn check<T: TestScalar>() {
+        let ignored = T::from_pair(f64::NAN, f64::NAN);
+        let values = [
+            T::one(),
+            T::zero(),
+            T::from_pair(f64::NAN, 0.),
+            T::from_pair(f64::INFINITY, 0.),
+        ];
+        // A skew tridiagonal with upper entries (z, 1, 1) has Pf = z.
+        let planes = values.map(|z| {
+            let mut a = [ignored; 16];
+            a[4] = z;
+            a[8..10].copy_from_slice(&[T::zero(), T::one()]);
+            a[12..15].copy_from_slice(&[T::zero(), T::zero(), T::one()]);
+            a
+        });
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, planes.as_flattened(), 4, 2, 2).unwrap();
+            assert_eq!(
+                out.status,
+                [
+                    PlaneStatus::Ok,
+                    PlaneStatus::ZeroPivot { row: 1 },
+                    PlaneStatus::NonFinite,
+                    PlaneStatus::NonFinite,
+                ],
+                "{backend:?}"
+            );
+            assert!(out.inv[16..].iter().all(|&v| v == T::zero()));
+            for (nqp, batch) in [(0, 1), (1, 0), (0, 0)] {
+                let out = pfaffian_inverse_batched::<T>(&backend, &[], 4, nqp, batch).unwrap();
+                assert!(out.pf.is_empty() && out.inv.is_empty() && out.status.is_empty());
+            }
+        }
+    }
+    check::<f64>();
+    check::<Complex64>();
+}
+
 #[test]
 fn single_shifted_entry_keeps_the_plane_axis_and_complex_phase() {
     fn check<T: TestScalar>() {
