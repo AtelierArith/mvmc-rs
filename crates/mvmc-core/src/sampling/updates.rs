@@ -95,9 +95,9 @@ fn slater_planes<'a>(slater: &'a SlaterElmFlat<f64>) -> impl Fn(usize) -> &'a [f
     move |qp| &data[qp * stride..(qp + 1) * stride]
 }
 
-// The same occupied indices apply to each QP. Fill the two spin
-// sectors separately, then patch the one virtual hop if needed.
-#[inline]
+// Fill the shared QP offsets in electron order, folding in any virtual
+// hop. The callers initialize only 32 stack slots on small problems.
+#[inline(always)]
 fn proposal_rows<'a, 'b>(
     stack: &'a mut [usize],
     slater: &'b SlaterElmFlat<f64>,
@@ -119,21 +119,19 @@ fn proposal_rows<'a, 'b>(
     } else {
         (0, width * width)
     };
+    let stride = width * width;
     let plane_of = move |q| {
-        let start = q * width * width + base;
+        let start = q * stride + base;
         &data[start..start + len]
     };
     let n = 2 * n_elec;
     let fill = |buf: &mut [usize]| {
-        let (up, down) = buf.split_at_mut(n_elec);
-        for (dst, &x) in up.iter_mut().zip(&ele_idx[..n_elec]) {
-            *dst = x as usize;
-        }
-        for (dst, &x) in down.iter_mut().zip(&ele_idx[n_elec..n]) {
-            *dst = x as usize + n_site;
-        }
-        if let Some((j, site)) = moved.filter(|&(j, _)| j < n) {
-            buf[j] = site as usize + if j < n_elec { 0 } else { n_site };
+        for (i, dst) in buf.iter_mut().enumerate() {
+            let site = match moved {
+                Some((j, site)) if i == j => site,
+                _ => ele_idx[i],
+            };
+            *dst = site as usize + if i < n_elec { 0 } else { n_site };
         }
         if !skew {
             for x in buf {
@@ -204,9 +202,13 @@ pub fn calculate_new_pf_m2_real_flat(
     let rsa = ele_idx[msa] as usize + (spin as usize) * n_site;
     let end = qp_end.min(pf_m.len());
     // Column of the Slater row for every electron slot (same for all QPs).
-    let mut stack = [0; 128];
+    let stack: &mut [usize] = if n_size <= 32 {
+        &mut [0; 32]
+    } else {
+        &mut [0; 128]
+    };
     let (skew, offsets, plane_of) =
-        proposal_rows(&mut stack, slater_elm, n_elec, n_site, ele_idx, None, rsa);
+        proposal_rows(stack, slater_elm, n_elec, n_site, ele_idx, None, rsa);
     let inv_of = |qp: usize| {
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
@@ -279,16 +281,13 @@ pub fn calculate_new_pf_m2_ip_real_flat(
         }
     };
     let rsa = site_of(msa) as usize + (spin as usize) * n_site;
-    let mut stack = [0; 128];
-    let (skew, offsets, plane_of) = proposal_rows(
-        &mut stack,
-        slater_elm,
-        n_elec,
-        n_site,
-        ele_idx,
-        Some(moved),
-        rsa,
-    );
+    let stack: &mut [usize] = if n_size <= 32 {
+        &mut [0; 32]
+    } else {
+        &mut [0; 128]
+    };
+    let (skew, offsets, plane_of) =
+        proposal_rows(stack, slater_elm, n_elec, n_site, ele_idx, Some(moved), rsa);
     let inv_of = |qp: usize| {
         let start = qp * inv_stride + msa * n_size;
         &inv_m_flat[start..start + n_size]
