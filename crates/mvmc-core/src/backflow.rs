@@ -320,7 +320,7 @@ fn factor(
     qp: usize,
 ) -> Result<Complex64, CalcMAllError> {
     use tenferro_linalg::{LinalgOps, TriangularSolveOptions, Uplo};
-    use tenferro_tensor::TypedTensorView;
+    use tenferro_tensor::{Dest, TypedTensorView, TypedTensorViewMut};
     let invert = mode != FactorMode::Proposal;
     assert_eq!(f.len(), n * n);
     if n == 0 {
@@ -337,7 +337,8 @@ fn factor(
             ENGINE.with_borrow_mut(|engine| {
                 engine.exec(|e| {
                     let shape = [n, n];
-                    let a = TypedTensorView::from_col_major(&shape, $block)?;
+                    let block = $block;
+                    let a = TypedTensorView::from_col_major(&shape, block)?;
                     let lu = a.lu(e)?;
                     let u = lu.u.host_data()?;
                     let mut det = Complex64::from(lu.parity.host_data()?[0]);
@@ -360,10 +361,9 @@ fn factor(
                     if invert {
                         let y = lu.l.triangular_solve(&lu.p, e)?;
                         let upper = TriangularSolveOptions::default().uplo(Uplo::Upper);
-                        let x = lu.u.triangular_solve_with(&y, &upper, e)?;
-                        for (dst, &src) in f.iter_mut().zip(x.host_data()?) {
-                            *dst = src.into();
-                        }
+                        // LU owns the factors. Reuse the compact input after the pivot check.
+                        let dst = TypedTensorViewMut::from_col_major(&shape, block)?;
+                        lu.u.triangular_solve_into(&y, &upper, e, Dest::overwrite(dst))?;
                     }
                     Ok(Ok(det))
                 })
@@ -371,10 +371,16 @@ fn factor(
         }};
     }
     let pf = if complex {
-        factor_typed!(&*f)
+        factor_typed!(&mut *f)
     } else {
-        let real: Vec<_> = f.iter().map(|z| z.re).collect();
-        factor_typed!(&real)
+        let mut real: Vec<_> = f.iter().map(|z| z.re).collect();
+        let result = factor_typed!(&mut real[..]);
+        if invert && matches!(result, Ok(Ok(_))) {
+            for (dst, src) in f.iter_mut().zip(real) {
+                *dst = src.into();
+            }
+        }
+        result
     }
     .map_err(|_| CalcMAllError::InputShape {
         reason: "tenferro BackFlow block factorization failed",
@@ -504,6 +510,8 @@ impl ProposalBlocks {
 
 /// C CalculatePfM_BF_from_workspace calls complex ZSKPFA('U','P'), even
 /// for real parameters. A zero paired pivot means a zero contribution.
+/// The lower-first colmat reduction changes a trial decision even with
+/// identity padding at n >= 64 (see the #1356 audit).
 fn skew_pfaffian(f: &mut [Complex64], pivots: &mut [pfapack::PivotIndex1Based]) -> Complex64 {
     let mut mat = pfapack::SqMat::new(f, pivots.len());
     if pfapack::ltl::zsktf2_partial(&mut mat, pivots).is_err() {
@@ -859,6 +867,37 @@ mod tests {
         data.backflow.as_mut().unwrap().force_canonical_nonfsz = false;
         data.qp_trans_entries[0].site_sign[1] = -1;
         assert_eq!(trial_mode(&data), Evaluation::Skew);
+    }
+
+    #[test]
+    fn padded_canonical_trial_preserves_the_c_weak_pivot() {
+        // The additional columns of F are uncoupled unit pairs. C's upper
+        // elimination strips those first, leaving the #809 two-pair block.
+        let expected_log: f64 =
+            include_str!("../../../tests/fixtures/backflow_nodes_809/decisions.txt")
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+        for n in [4, 64, 128] {
+            let h = n / 2;
+            let mut f = vec![Complex64::ZERO; n * n];
+            for i in 2..h {
+                f[i + (h + i) * n] = Complex64::ONE;
+            }
+            for j in h..h + 2 {
+                f[j * n..j * n + 2].fill(3.0.into());
+            }
+            f[1 + (h + 1) * n] = 3.0_f64.next_up().into();
+            let pf = skew_pfaffian(&mut f, &mut vec![pfapack::PivotIndex1Based(0); n]);
+            // Unit pairs change only the sign (-1)^(h*(h-1)/2).
+            assert_eq!(pf.re.is_sign_negative(), (h * (h - 1) / 2) % 2 == 1);
+            assert!(
+                (pf.norm().ln() - expected_log).abs() < 3e-14,
+                "n={n}: {pf:?}"
+            );
+        }
     }
 
     #[test]

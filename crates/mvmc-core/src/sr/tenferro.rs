@@ -391,8 +391,7 @@ impl TenferroSr {
             let l = a.cholesky(engine)?;
             let y = l.triangular_solve(&b, engine)?;
             let transposed = TriangularSolveOptions::default().op(MatOp::Transpose);
-            let x = l.triangular_solve_with(&y, &transposed, engine)?;
-            Ok(x.host_data()?.to_vec())
+            l.triangular_solve_with(&y, &transposed, engine)
         });
         match solved {
             Ok(x) => {
@@ -400,8 +399,11 @@ impl TenferroSr {
                 // substitution only then.
                 crate::sr::observer::lapack_status(true, 0);
                 crate::sr::observer::lapack_status(false, 0);
+                // Borrow the tenferro result instead of allocating an intermediate Vec.
+                // A nonfinite solution must leave the caller's RHS unchanged.
+                let x = x.host_data().map_err(|_| ())?;
                 if x.iter().all(|v| v.is_finite()) {
-                    rhs[..n].copy_from_slice(&x);
+                    rhs[..n].copy_from_slice(x);
                     Ok(())
                 } else {
                     Err(())
