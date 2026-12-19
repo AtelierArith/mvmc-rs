@@ -13,7 +13,7 @@ use crate::model_util as mu;
 use crate::out::{exit, Out, Res};
 use crate::outf;
 mod reader;
-use crate::vals::{Square, StdIntList, NAN_I};
+use crate::vals::{Mat3, Square, StdIntList, NAN_I};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DcMode {
@@ -24,37 +24,37 @@ enum DcMode {
 }
 
 /// `_calc_inverse_matrix`.
-fn calc_inverse_matrix(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut det = m[0][0] * m[1][1] * m[2][2];
-    det += m[1][0] * m[2][1] * m[0][2];
-    det += m[2][0] * m[0][1] * m[1][2];
-    det -= m[2][0] * m[1][1] * m[0][2];
-    det -= m[1][0] * m[0][1] * m[2][2];
-    det -= m[0][0] * m[2][1] * m[1][2];
-    let mut inv = [[0.0f64; 3]; 3];
-    inv[0][0] = m[1][1] * m[2][2] - m[1][2] * m[2][1];
-    inv[0][1] = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
-    inv[0][2] = m[0][1] * m[1][2] - m[0][2] * m[1][1];
-    inv[1][0] = -(m[1][0] * m[2][2] - m[2][0] * m[1][2]);
-    inv[1][1] = m[0][0] * m[2][2] - m[0][2] * m[2][0];
-    inv[1][2] = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
-    inv[2][0] = m[1][0] * m[2][1] - m[2][0] * m[1][1];
-    inv[2][1] = -(m[0][0] * m[2][1] - m[2][0] * m[0][1]);
-    inv[2][2] = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    for row in inv.iter_mut() {
-        for v in row.iter_mut() {
-            *v /= det;
+fn calc_inverse_matrix(m: &Mat3<f64>) -> Mat3<f64> {
+    let mut det = m[(0, 0)] * m[(1, 1)] * m[(2, 2)];
+    det += m[(1, 0)] * m[(2, 1)] * m[(0, 2)];
+    det += m[(2, 0)] * m[(0, 1)] * m[(1, 2)];
+    det -= m[(2, 0)] * m[(1, 1)] * m[(0, 2)];
+    det -= m[(1, 0)] * m[(0, 1)] * m[(2, 2)];
+    det -= m[(0, 0)] * m[(2, 1)] * m[(1, 2)];
+    let mut inv = Mat3::filled(0.0);
+    inv[(0, 0)] = m[(1, 1)] * m[(2, 2)] - m[(1, 2)] * m[(2, 1)];
+    inv[(0, 1)] = -(m[(0, 1)] * m[(2, 2)] - m[(0, 2)] * m[(2, 1)]);
+    inv[(0, 2)] = m[(0, 1)] * m[(1, 2)] - m[(0, 2)] * m[(1, 1)];
+    inv[(1, 0)] = -(m[(1, 0)] * m[(2, 2)] - m[(2, 0)] * m[(1, 2)]);
+    inv[(1, 1)] = m[(0, 0)] * m[(2, 2)] - m[(0, 2)] * m[(2, 0)];
+    inv[(1, 2)] = -(m[(0, 0)] * m[(1, 2)] - m[(0, 2)] * m[(1, 0)]);
+    inv[(2, 0)] = m[(1, 0)] * m[(2, 1)] - m[(2, 0)] * m[(1, 1)];
+    inv[(2, 1)] = -(m[(0, 0)] * m[(2, 1)] - m[(2, 0)] * m[(0, 1)]);
+    inv[(2, 2)] = m[(0, 0)] * m[(1, 1)] - m[(0, 1)] * m[(1, 0)];
+    for i in 0..3 {
+        for j in 0..3 {
+            inv[(i, j)] /= det;
         }
     }
     inv
 }
 
 /// `_check_in_box`.
-fn check_in_box(rvec: &[i32; 3], inv: &[[f64; 3]; 3]) -> bool {
+fn check_in_box(rvec: &[i32; 3], inv: &Mat3<f64>) -> bool {
     let mut judge = [0.0f64; 3];
     for i in 0..3 {
         for j in 0..3 {
-            judge[i] += rvec[j] as f64 * inv[j][i];
+            judge[i] += rvec[j] as f64 * inv[(j, i)];
         }
     }
     judge[0].abs() <= 1.0 && judge[1].abs() <= 1.0 && judge[2].abs() <= 1.0
@@ -109,7 +109,7 @@ fn read_w90(
     filename: &str,
     cutoff: f64,
     cutoff_r: &[i32; 3],
-    cutoff_rvec: &[[f64; 3]; 3],
+    cutoff_rvec: &Mat3<f64>,
     cutoff_length: f64,
     lambda: f64,
 ) -> Res<Terms> {
@@ -118,14 +118,14 @@ fn read_w90(
         return Ok((Vec::new(), Vec::new()));
     };
     let nsite_uc = s.NsiteUC.max(0) as usize;
-    let flg_vec = cutoff_rvec[0][0] != NAN_I as f64;
+    let flg_vec = cutoff_rvec[(0, 0)] != NAN_I as f64;
     let (indx_tot, mut mat_tot) =
         reader::read(o, filename, &data, |reader| reader.matrix(nsite_uc))?;
     let n_wsc = indx_tot.len();
     let inverse_rvec = if flg_vec {
         calc_inverse_matrix(cutoff_rvec)
     } else {
-        [[0.0; 3]; 3]
+        Mat3::filled(0.0)
     };
 
     for iwsc in 0..n_wsc {
@@ -430,7 +430,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
             mu::print_val_d(
                 o,
                 &name,
-                &mut s.cutoff_tVec[i][j],
+                &mut s.cutoff_tVec[(i, j)],
                 s.box_[(i, j)] as f64 * 0.5,
             );
         }
@@ -463,7 +463,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
             mu::print_val_d(
                 o,
                 &name,
-                &mut s.cutoff_UVec[i][j],
+                &mut s.cutoff_UVec[(i, j)],
                 s.box_[(i, j)] as f64 * 0.5,
             );
         }
@@ -496,7 +496,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
             mu::print_val_d(
                 o,
                 &name,
-                &mut s.cutoff_JVec[i][j],
+                &mut s.cutoff_JVec[(i, j)],
                 s.box_[(i, j)] as f64 * 0.5,
             );
         }
@@ -557,7 +557,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     let zero_den = DenMat::default();
     let den = den_mat.as_ref().unwrap_or(&zero_den);
     let (t_val, u_val, j_val) = (&t_val, &u_val, &j_val);
-    let mut jtmp = [[0.0f64; 3]; 3];
+    let mut jtmp = Mat3::filled(0.0);
 
     // (5) Set Transfer & Interaction
     for kcell in 0..s.NCell {
@@ -592,7 +592,7 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
                     };
                     for ii in 0..3 {
                         // 2.0 * t * conj(t) * (1.0 / Uspin[i] + 1.0 / Uspin[j])
-                        jtmp[ii][ii] = (t_val[it].scale(2.0) * t_val[it].conj())
+                        jtmp[(ii, ii)] = (t_val[it].scale(2.0) * t_val[it].conj())
                             .scale(1.0 / ua + 1.0 / ub)
                             .re;
                     }
@@ -727,4 +727,19 @@ pub fn std_face_wannier90(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     }
     o.write_file("wan2site.dat", &t)?;
     Ok(())
+}
+
+#[test]
+fn skew_cutoff_uses_rows_as_basis_vectors() {
+    // C tests r * inverse(cutoff). For rows (1,2,0), (0,1,0), (0,0,1)
+    // both the first vector and its negative are on the boundary.
+    let mut cutoff = Mat3::filled(0.);
+    for i in 0..3 {
+        cutoff[(i, i)] = 1.;
+    }
+    cutoff[(0, 1)] = 2.;
+    let inv = calc_inverse_matrix(&cutoff);
+    assert!(check_in_box(&[1, 2, 0], &inv));
+    assert!(check_in_box(&[-1, -2, 0], &inv));
+    assert!(!check_in_box(&[1, 0, 0], &inv));
 }

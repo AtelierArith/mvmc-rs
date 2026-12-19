@@ -57,7 +57,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     crate::lattice3d::reject_directional_third(o, s)?;
     if s.model == "spin" {
         mu::print_val_i(o, "2S", &mut s.S2, 1);
-        mu::print_val_d(o, "D", &mut s.D[2][2], 0.0);
+        mu::print_val_d(o, "D", &mut s.D[(2, 2)], 0.0);
         // C passes J (not J') as the default of the primed couplings of this lattice.
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J0, s.J0All, "J0")?;
         mu::input_spin_nn(o, &s.J, s.JAll, &mut s.J1, s.J1All, "J1")?;
@@ -118,7 +118,7 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
         mu::not_used_j(o, "J2'", s.J2pAll, &s.J2p)?;
         mu::not_used_j(o, "J'", s.JpAll, &s.Jp)?;
         mu::not_used_j(o, "J''", s.JppAll, &s.Jpp)?;
-        mu::not_used_d(o, "D", s.D[2][2])?;
+        mu::not_used_d(o, "D", s.D[(2, 2)])?;
 
         if s.model == "hubbard" {
             mu::not_used_i(o, "2S", s.S2)?;
