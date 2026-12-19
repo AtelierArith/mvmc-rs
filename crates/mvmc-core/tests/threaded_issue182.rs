@@ -6,6 +6,8 @@
 mod case_observation;
 #[path = "support/ctest_provenance.rs"]
 mod ctest_provenance;
+#[path = "support/direct_sr.rs"]
+mod direct_sr;
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
 mod support;
@@ -1200,29 +1202,6 @@ fn fresh_output_root() -> std::path::PathBuf {
     output_root
 }
 
-// C DPOSV stops at the first nonpositive leading minor. Check the original
-// upper triangle independently of tenferro's Cholesky using extended-precision
-// Schur complements (unpivoted LDLᵀ). These systems have at most 19 unknowns.
-fn nonpositive_minor(matrix: &[f64], n: usize) -> Option<i32> {
-    use qd::Quad;
-    let mut a: Vec<_> = matrix.iter().copied().map(Quad::from_f64).collect();
-    for k in 0..n {
-        let pivot = a[k + n * k];
-        assert!(pivot.is_finite());
-        if pivot <= Quad::ZERO {
-            return Some((k + 1) as i32);
-        }
-        for j in k + 1..n {
-            let scale = a[k + n * j] / pivot;
-            for i in k + 1..=j {
-                let update = a[k + n * i] * scale;
-                a[i + n * j] -= update;
-            }
-        }
-    }
-    None
-}
-
 // When all saved configurations coincide, the true covariance is zero.
 // Cancellation in OO - <O><O> then determines the active mask and INFO.
 // Reapply stcopt.c and stcopt_dposv.c to the pre-SR normalized moments
@@ -1238,45 +1217,24 @@ fn check_hubbard_direct_step(
     assert_eq!(solve.flags, data.optimization_flags);
     assert_eq!(solve.triangle, 'U');
     let ld = data.count_variational_parameters() + 1;
-    let (oo, ho) = (&moments.oo_real, &moments.ho_real);
-    assert!(oo[..ld * ld].iter().chain(ho).all(|v| v.is_finite()));
-    let cov = |i: usize, j: usize| oo[i * ld + j] - oo[i] * oo[j];
-    let max = (1..ld).map(|i| cov(i, i)).fold(0.0_f64, f64::max);
-    let cut = data.modpara.dsr_opt_red_cut * max;
-    let active: Vec<_> = (1..ld)
-        .filter(|&i| data.optimization_flags[2 * (i - 1)] == 1 && cov(i, i) >= cut)
-        .collect();
-    let n = active.len();
-    assert!(n > 0);
+    let oo = &moments.oo_real;
+    let (indices, matrix, rhs) = direct_sr::real_system(data, oo, &moments.ho_real);
+    let n = indices.len();
     assert_eq!(solve.dimension, n);
-    assert_eq!(
-        solve.active_indices,
-        active.iter().map(|&i| 2 * (i - 1)).collect::<Vec<_>>()
-    );
-    assert_eq!(solve.matrix.len(), n * n);
-    assert_eq!(solve.rhs.len(), n);
+    assert_eq!(solve.active_indices, indices);
     assert_eq!(solve.increment.len(), n);
     // The expressions share the same rounded moments and C operation order.
     // Allow one rounding per operation, with no absolute floor hiding tiny S.
     let rel = 4.0 * f64::EPSILON;
-    for (row, &i) in active.iter().enumerate() {
-        let force = -2.0 * data.modpara.dsr_opt_step_dt * (ho[i] - ho[0] * oo[i]);
-        numerical_comparison::assert_close(solve.rhs[row], force, 0.0, rel, "SR force");
-        for (col, &j) in active.iter().enumerate() {
-            let mut entry = cov(i, j);
-            if i == j {
-                entry *= 1.0 + data.modpara.dsr_opt_sta_del;
-            }
-            numerical_comparison::assert_close(
-                solve.matrix[row + col * n],
-                entry,
-                0.0,
-                rel,
-                "SR covariance",
-            );
-        }
-    }
-    if let Some(info) = nonpositive_minor(&solve.matrix, n) {
+    numerical_comparison::assert_values_close(solve.rhs.iter().copied(), rhs, 0.0, rel, "SR force");
+    numerical_comparison::assert_values_close(
+        solve.matrix.iter().copied(),
+        matrix,
+        0.0,
+        rel,
+        "SR covariance",
+    );
+    if let Some(info) = direct_sr::nonpositive_minor(&solve.matrix, n) {
         // For the repeated configuration, <Oi Oj> = <Oi><Oj>. Three sums
         // of identical terms plus products and normalization cost at most
         // 4 * samples roundings for these 31–33 sample runs.

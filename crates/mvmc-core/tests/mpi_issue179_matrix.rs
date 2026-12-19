@@ -30,6 +30,9 @@
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
+#[path = "support/direct_sr.rs"]
+mod direct_sr;
+
 #[derive(Clone)]
 #[cfg_attr(not(feature = "mpi"), allow(dead_code))]
 struct Cell {
@@ -43,6 +46,13 @@ struct Cell {
     width: usize,
     c_sr_error: bool,
     overrides: Vec<(String, String)>,
+}
+
+fn inputs(cell: &Cell) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/physcal_181")
+        .join(&cell.dir)
+        .join("inputs")
 }
 
 fn cells() -> Vec<Cell> {
@@ -243,6 +253,42 @@ fn c_fixtures_have_the_group_and_solver_invariants_of_the_c_contract() {
     assert!(grouped_store_defects >= 8, "{grouped_store_defects}");
 }
 
+#[test]
+fn three_sample_c_systems_fail_at_the_third_pivot() {
+    // Reconstruct from the archived C moments and the input flags and SR
+    // controls. The cell overrides only change sampling, grouping and mode.
+    let all = cells();
+    for (id, components) in [
+        ("real-d0-r2w2-s3", [10, 14, 20, 22, 26]),
+        ("real-d0-r4w4-s3", [10, 12, 14, 20, 26]),
+    ] {
+        let cell = all.iter().find(|c| c.id == id).unwrap();
+        assert!(cell.c_sr_error, "{id}");
+        let data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
+            inputs(cell).join("namelist.def"),
+            cell.opttrans,
+        )
+        .unwrap();
+        let (_, dump) = operands(cell);
+        let real = |name: &str| dump[name].iter().map(|v| v.0).collect::<Vec<_>>();
+        let (active, matrix, rhs) = direct_sr::real_system(&data, &real("oo"), &real("ho"));
+        assert_eq!(active, components, "{id}");
+        assert_eq!(
+            direct_sr::nonpositive_minor(&matrix, active.len()),
+            Some(3),
+            "{id}"
+        );
+        let mut update = rhs.clone();
+        assert!(
+            mvmc_core::sr::tenferro::TenferroSr::new()
+                .cholesky_solve(&matrix, &mut update, active.len())
+                .is_err(),
+            "{id}"
+        );
+        assert_eq!(update, rhs, "{id}: failed factorization overwrote the RHS");
+    }
+}
+
 #[cfg(feature = "mpi")]
 mod mpi_matrix {
     use super::*;
@@ -260,10 +306,7 @@ mod mpi_matrix {
     const REL: f64 = 1e-12;
 
     fn prepare(cell: &Cell, dest: &Path, solver: &str) -> PathBuf {
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/physcal_181")
-            .join(&cell.dir)
-            .join("inputs");
+        let source = inputs(cell);
         fs::create_dir_all(dest).unwrap();
         for entry in fs::read_dir(source).unwrap() {
             let entry = entry.unwrap();
@@ -395,6 +438,9 @@ mod mpi_matrix {
         let group = world.split_groups(cell.width)?;
         let dest = local.join(&cell.id);
         let cg_grouped = cell.solver == "cg" && cell.width > 1;
+        let capture = cell
+            .c_sr_error
+            .then(|| mvmc_core::sr::observer::capture_with_normalized().unwrap());
         let outcome = run(cell, &dest, &cell.solver, &group);
         if cg_grouped {
             // C is undefined here (stored O read from unwritten memory): rejected.
@@ -405,15 +451,42 @@ mod mpi_matrix {
                 Err(format!("wrong rejection: {error}"))
             };
         }
-        if cell.c_sr_error {
-            // C reports "Error: StcOpt" for this tiny sample count; Rust must fail too.
-            return match outcome {
-                Err(error) if error.to_lowercase().contains("sr") || error.contains("solve") => {
-                    Ok(())
-                }
-                Err(error) => Err(format!("unexpected error text: {error}")),
-                Ok(_) => Err("C fails the SR solve here; Rust succeeded".into()),
+        if let Some(mut capture) = capture {
+            let error = outcome
+                .err()
+                .ok_or("C fails the SR solve here; Rust succeeded")?;
+            if error != "vmc_para_opt: direct SR failed at step 0 (local status 1); parameters were not updated" {
+                return Err(format!("unexpected direct SR error: {error}"));
+            }
+            let moments = capture.take_normalized();
+            let solves = capture.finish();
+            let ([step], [solve]) = (moments.as_slice(), solves.as_slice()) else {
+                return Err("expected exactly one SR step and one factorization".into());
             };
+            let (energy, expected) = operands(cell);
+            if step.step != 0 || !close(step.energy[1].re, energy) {
+                return Err(format!(
+                    "step {} energy {} vs C {energy}",
+                    step.step, step.energy[1]
+                ));
+            }
+            for (name, values) in [("ho", &step.ho_real), ("oo", &step.oo_real)] {
+                let actual: Vec<_> = values.iter().map(|&x| Complex64::new(x, 0.0)).collect();
+                compare_operand(cell, name, &actual, &expected[name], expected["ho"].len())?;
+            }
+            // The largest C variance is 1.39e-17. A change in rounding of the
+            // sampled inverse can change the active set. Check the actual
+            // system's first nonpositive pivot independently on every rank.
+            let pivot = direct_sr::nonpositive_minor(&solve.matrix, solve.dimension)
+                .ok_or("direct SR failed with a positive-definite matrix")?;
+            if (solve.status, solve.factor_info, solve.solve_info) != (Some(1), Some(pivot), None)
+                || solve.increment != solve.rhs
+            {
+                return Err(format!(
+                    "expected failed pivot {pivot} without substitution: {solve:?}"
+                ));
+            }
+            return Ok(());
         }
         let ((state, rng), all_complex) = outcome?;
         let store_defect = cell.solver == "d1" && cell.width > 1;
