@@ -785,11 +785,7 @@ mod layout_tests {
             for t in 0..5 {
                 let slot = 18 + t;
                 for row in 0..32 {
-                    // The first dot also runs on its own. Keep that sum exact
-                    // for any contiguous reduction strategy on the host.
                     let x = match row {
-                        0 if q == 0 && t == 0 => 2.,
-                        16 if q == 0 && t == 0 => 4.,
                         0 => large,
                         1 => 1.,
                         16 => -large,
@@ -841,12 +837,14 @@ mod layout_tests {
             assert_eq!(scratch.inverse.len(), if count == 1 { 32 } else { count });
             assert_eq!(scratch.slater.len(), scratch.inverse.len());
             assert_eq!(scratch.ratio.len(), count);
-            // The first dot includes 2 + 1 + 4. In every other dot 2^60 + 1
-            // rounds to 2^60 before cancellation in slot 16. The remaining
-            // small integers and the moved-slot contribution 2 are exact.
+            // With multiple outputs, 2^60 + 1 rounds to 2^60 before
+            // cancellation in slot 16. For the original one-output dot,
+            // tenferro 0.14 (strided-basic 0.18) combines slots 0 and 16
+            // in one lane, so slot 1 survives. The moved slot contributes
+            // exactly 2 in both cases. Reordering either path is visible.
             for q in 0..n_qp {
                 for t in 0..terms {
-                    let expected = (10 * q + t + 2) as f64 + if q == 0 && t == 0 { 7. } else { 0. };
+                    let expected = (10 * q + t + 2 + usize::from(count == 1)) as f64;
                     let actual = scratch.ratio[t + terms * q];
                     assert!(
                         (actual - expected).abs() <= f64::EPSILON,
