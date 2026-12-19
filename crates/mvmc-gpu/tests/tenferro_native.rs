@@ -100,6 +100,76 @@ fn native_reports_non_finite_plane() {
     assert_ne!(out.status[1], PlaneStatus::Ok);
 }
 
+#[test]
+fn native_keeps_finite_complex_pfaffians_whose_norm_overflows() {
+    // #1380: Pf of a skew tridiagonal is the product of alternating upper
+    // entries, here 2^1023 times the last coefficient. In plane 0 only
+    // the norm overflows. Plane 2 overflows in the product itself.
+    let n = 6;
+    let s = 2_f64.powi(341);
+    let last = [
+        Complex64::new(1.5, -1.5),
+        Complex64::ZERO,
+        Complex64::new(2., 0.),
+        Complex64::new(1., 1.),
+    ];
+    let mut planes = vec![Complex64::ZERO; last.len() * n * n];
+    for (a, &coefficient) in planes.chunks_exact_mut(n * n).zip(&last) {
+        for i in 0..n - 1 {
+            let entry = if i == n - 2 {
+                coefficient * s
+            } else {
+                s.into()
+            };
+            a[i + n * (i + 1)] = entry;
+            a[i + 1 + n * i] = -entry;
+        }
+    }
+    // Plane 1 has a zero last column. Its first zero pivot must take
+    // precedence even though the remaining product contains NaN.
+    planes[n * n + n] = Complex64::new(f64::NAN, 0.);
+    planes[n * n + 1] = -planes[n * n + n];
+
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        let out = pfaffian_inverse_batched(&backend, &planes, n, 2, 2).unwrap();
+        assert_eq!(
+            out.status,
+            [
+                PlaneStatus::Ok,
+                PlaneStatus::ZeroPivot { row: 5 },
+                PlaneStatus::NonFinite,
+                PlaneStatus::Ok,
+            ],
+            "{backend:?}"
+        );
+        for p in [0, 3] {
+            // Compare components separately. Allow two roundings per
+            // complex product, including the final multiplication by sign.
+            let expected = last[p] * 2_f64.powi(1023);
+            let pf = out.pf[p];
+            assert!((pf.re - expected.re).abs() <= 8. * f64::EPSILON * expected.re.abs());
+            assert!((pf.im - expected.im).abs() <= 8. * f64::EPSILON * expected.im.abs());
+            let a = &planes[p * n * n..][..n * n];
+            let inv = &out.inv[p * n * n..][..n * n];
+            assert!(inv.iter().all(|x| x.is_finite()));
+            // Apply the #466 identity residual bound with cond_F < 16.
+            // A/s has Frobenius norm <= sqrt(17), and its inverse has
+            // at most 12 nonzero entries of modulus <= 1.
+            let residual = identity_residual(a, inv, n);
+            assert!(
+                residual <= 4. * f64::EPSILON * 16.,
+                "{backend:?} p={p}: {residual:e}"
+            );
+        }
+        assert!(out.pf[1].norm() <= f64::EPSILON);
+        assert!(!out.pf[2].is_finite());
+        // Successful inverse entries are O(1/s). Check the masks on that scale.
+        assert!(out.inv[n * n..3 * n * n]
+            .iter()
+            .all(|z| z.norm() <= f64::EPSILON / s));
+    }
+}
+
 /// Issue #466: the tensor-native inverse must be as stable as pfapack at large `n`.
 ///
 /// The former repeated-squaring expansion of the unit-triangular inverse had an identity
