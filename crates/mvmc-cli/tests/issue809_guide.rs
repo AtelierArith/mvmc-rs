@@ -93,3 +93,56 @@ fn check(batch: &str, tiny: bool) {
     }
     fs::remove_dir_all(work).unwrap();
 }
+
+#[test]
+fn strict_guide_keeps_only_the_binary_header_and_empty_results() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/guide_809");
+    let work = std::env::temp_dir().join(format!("guide-1365-{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    for entry in fs::read_dir(&fixture).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            fs::copy(entry.path(), work.join(entry.file_name())).unwrap();
+        }
+    }
+    let path = work.join("modpara.def");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        text.replace("NVMCSample      256", "NVMCSample      31"),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_mvmc"))
+        .current_dir(&work)
+        .args([
+            "-b",
+            "-e",
+            "namelist.def",
+            "zqp_opt.dat",
+            "--out-dir",
+            "output",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && stderr.contains("support inconclusive"),
+        "{stderr}"
+    );
+    let out = work.join("output");
+    for suffix in ["nzguide", "ls_qqqq", "ls_out", "out"] {
+        assert_eq!(
+            fs::metadata(out.join(format!("zvo_{suffix}_001.dat")))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    // C v1.5.0, guide_809, 31 samples: NPara=17, one record declared.
+    assert_eq!(
+        fs::read(out.join("zvo_varbin_001.dat")).unwrap(),
+        [17_i32.to_ne_bytes(), 1_i32.to_ne_bytes()].concat()
+    );
+    assert!(!out.join("zvo_var_001.dat").exists());
+    fs::remove_dir_all(work).unwrap();
+}

@@ -621,6 +621,33 @@ Green requests, the single-rank C 1.5.0 run passes support and reports
 a non-positive diagonal in the shifted overlap (LAPACK info 0). The
 ordinary `out`, `var` and support files survive alongside zero-byte
 `ls2_out` and `ls2_moment` files. CPU and indexed CUDA runs preserve
-those files and stop before bin two. A strict support stop in Rust
-retains only the audit among these files. CPU runs without an output
+those files and stop before bin two. A strict support stop
+retains the diagnostic and the files described below. CPU runs without an output
 directory also perform the solve and return the same error.
+
+## Strict support stops in indexed output (#1365)
+
+C v1.5.0 (`fbe4d1da`, `InitFilePhysCal` in `src/mVMC/initfile.c`) opens
+the indexed files before checking support. On a strict mismatch or
+inconclusive result the CPU CLI and CUDA `--c-bins` retain the support
+report. The ordinary results and requested Green files are empty. So
+are the step-one `ls_out` and `ls_qqqq` or step-two `ls2_out` and
+`ls2_moment` files. Mode 2 also opens three corrected Green files.
+A positive guide epsilon leaves an empty `nzguide` file. With `-b`,
+`varbin` contains just two native integers (parameter count and 1).
+A subsequent bin is not opened. Non-indexed resident output keeps its
+separate diagnostic contract.
+
+To reproduce on Linux with MPICH 4.2.0, copy each fixture into a fresh
+directory with an empty `output` subdirectory. Run C
+`vmc.out -e namelist.def zqp_opt.dat` with one rank, one OpenMP thread
+and one OpenBLAS thread. Repeat in another directory with `-b` before
+`-e`. Inspect file lengths with `wc -c output/*` and the header with
+`od -An -td4 output/*varbin*`.
+
+- In `tests/fixtures/guide_809`, set `NVMCSample 31`. The header is 17, 1.
+- For mode 2, overlay the `corrected/*.def` files on the original
+  guide fixture and set `NVMCSample 8`. The same header and six empty
+  Green files were observed.
+- In `tests/fixtures/lanczos2_809/spin`, set `NLanczosSupportMode 0`.
+  The 512-sample support mismatch leaves both step-two files empty.

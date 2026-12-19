@@ -236,3 +236,13 @@ fn two_gpu_bins_match_single_and_repeat() {
         }
     }
 }
+
+/// InitFilePhysCal creates all requested files before the strict audit.
+pub(super) fn strict_files(dir: &Path, extras: &[&str]) {
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 3 + extras.len());
+    assert!(dir.join("zvo_ls_support_001.dat").is_file());
+    for suffix in ["out", "var"].into_iter().chain(extras.iter().copied()) {
+        let file = dir.join(format!("zvo_{suffix}_001.dat"));
+        assert_eq!(fs::metadata(&file).unwrap().len(), 0, "{file:?}");
+    }
+}

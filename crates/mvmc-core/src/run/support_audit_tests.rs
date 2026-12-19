@@ -147,7 +147,7 @@ fn first_step_rank_count_gathers_only_valid_rows_on_the_output_root() {
                         .push(record_support_sample_real(&[1., 1., 1.], weight).unwrap());
                 }
                 state.phys_quantities = Some(phys);
-                super::check_lanczos_support(&data, &mut state, 0, None, &reducer).unwrap();
+                super::check_lanczos_support(&data, &mut state, 0, None, false, &reducer).unwrap();
                 let count = state.phys_quantities.unwrap().lanczos_sample_count;
                 assert_eq!(count, if rank == 0 { 4096 } else { 0 });
             });

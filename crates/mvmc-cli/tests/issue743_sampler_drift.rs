@@ -216,6 +216,16 @@ fn support_failure_keeps_the_measured_bin_without_final_total() {
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("support inconclusive"), "{stderr}");
+    for suffix in ["out", "var", "ls_out", "ls_qqqq"] {
+        let out = work.join("out");
+        assert_eq!(
+            fs::metadata(out.join(format!("zvo_{suffix}_001.dat")))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(!out.join(format!("zvo_{suffix}_002.dat")).exists());
+    }
     let text = fs::read_to_string(work.join(drift_file_name(0))).unwrap();
     let rows: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
     // C 1.5.0 vmccal.c SamplerRepairCloseBin runs before the support audit.

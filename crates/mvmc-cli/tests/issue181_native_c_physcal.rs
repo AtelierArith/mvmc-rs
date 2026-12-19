@@ -180,12 +180,10 @@ fn nodal_neel_lanczos_stops_on_support_mismatch_in_strict_mode() {
             check_support_file(&out.join(support[0]), "strict"),
             "mismatch"
         );
-        assert!(
-            !files
-                .iter()
-                .any(|file| file.starts_with("zvo_ls_qqqq_") || file.starts_with("zvo_ls_out_")),
-            "{name}: no Lanczos output after the stop: {files:?}"
-        );
+        for suffix in ["ls_qqqq", "ls_out", "out", "var"] {
+            let path = out.join(support[0].replace("ls_support", suffix));
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0, "{path:?}");
+        }
     }
 }
 
