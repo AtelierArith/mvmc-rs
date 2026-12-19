@@ -100,13 +100,13 @@ impl<T: TensorScalar> SlaterElmFlat<T> {
         row + self.n_site2 * (col + self.n_site2 * qp)
     }
 
-    /// Read `slater_elm[qp][row, col]`.
+    /// Read `slater_elm[row, col, qp]`.
     #[inline]
     pub fn get(&self, qp: usize, row: usize, col: usize) -> T {
         self.as_slice()[self.idx(qp, row, col)]
     }
 
-    /// Write `slater_elm[qp][row, col] = value`.
+    /// Write `slater_elm[row, col, qp] = value`.
     #[inline]
     pub fn set(&mut self, qp: usize, row: usize, col: usize, value: T) {
         let k = self.idx(qp, row, col);
@@ -275,13 +275,13 @@ impl<T: TensorScalar> InvMColMajor<T> {
         qp * self.qp_stride() + row + col * self.n_size
     }
 
-    /// Read `inv_m[qp][row, col]`.
+    /// Read `inv_m[row, col, qp]` in the padded plane.
     #[inline]
     pub fn get(&self, qp: usize, row: usize, col: usize) -> T {
         self.raw()[self.idx(qp, row, col)]
     }
 
-    /// Write `inv_m[qp][row, col] = value`.
+    /// Write `inv_m[row, col, qp] = value` in the padded plane.
     #[inline]
     pub fn set(&mut self, qp: usize, row: usize, col: usize, value: T) {
         let k = self.idx(qp, row, col);
@@ -521,23 +521,23 @@ pub struct ElectronConfiguration {
     n_site2: usize,
     n_proj: usize,
 
-    /// `[sample][mi + si * n_elec]`.
+    /// Occupied sites in `[electron slot, sample]` order.
     pub ele_idx: Vec<i64>,
-    /// `[sample][ri + si * n_site]`.
+    /// Electron labels in `[site, spin, sample]` order.
     pub ele_cfg: Vec<i64>,
-    /// `[sample][ri + si * n_site]`.
+    /// Occupancies in `[site, spin, sample]` order.
     pub ele_num: Vec<i64>,
-    /// `[sample][proj]`.
+    /// Projection counts in `[projection, sample]` order.
     pub ele_proj_cnt: Vec<i64>,
     /// Saved log weight for drift, reweighting or near-zero guides.
     pub(crate) sampled_log_weight: Vec<f64>,
     /// Twice Re(LogWeightRBM) of the saved counters, shared by both log weights.
     pub(crate) sampled_rbm_log_weight: Vec<f64>,
-    /// C RBMCnt[sample][field], excluding implicit neutral padding.
+    /// RBM counters in `[field, sample]` order, excluding implicit neutral padding.
     sampled_rbm: Vec<Complex64>,
     /// Set only while evaluating a normal sample in the measurement loop.
     pub(crate) rbm_sample: Option<usize>,
-    /// `[sample][mi + si * n_elec]`, only for FSZ mode.
+    /// Spins in `[electron slot, sample]` order, only for FSZ mode.
     pub ele_spn: Vec<i64>,
 
     /// Single-sample scratch index buffer.
