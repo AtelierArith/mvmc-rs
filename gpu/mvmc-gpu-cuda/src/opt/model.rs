@@ -27,6 +27,7 @@ pub(super) struct Model {
     pub np: usize,
     /// Number of final steps retained for C restart statistics, zero for timed runs.
     pub restart_steps: usize,
+    pub history_steps: usize,
     pub parameters: Vec<f64>,
     pub flags: Vec<i32>,
     /// C SetFlagShift: FlagShiftGJ, FlagShiftDH2, FlagShiftDH4.
@@ -939,6 +940,7 @@ impl Model {
         };
         Ok(Self {
             restart_steps: 0,
+            history_steps: 0,
             data,
             repair,
             seed,
