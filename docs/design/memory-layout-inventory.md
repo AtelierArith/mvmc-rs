@@ -85,7 +85,7 @@ keeps the C order when selecting representative pairs and checking file records.
 | `crates/mvmc-stdface/src` (#1326) | Wannier90 records and generated Expert text | Read printed orbital pairs in any order. Emit records in C order, including directed pairs and conjugates. Coordinate triples and variable lists of fixed-arity interaction records keep their field order. |
 | `crates/mvmc-stdface/src/vals.rs` (#1326) | Fixed 3×3 geometry, cutoff and spin-coupling arrays | Small fixed-size helpers keep C axis indexing for named parameters and lattice formulas. |
 | `crates/mvmc-expert-parsers/src/parsers/doublon_holon.rs` | `(definition, site)` seen matrix | already column-major, mirrors Julia's `findfirst` order |
-| `crates/mvmc-greenr2k/src/lib.rs` | `[[f64; 3]; 3]` lattice vectors | fixed-size 3x3 helper, transpose is the mathematics |
+| `crates/mvmc-greenr2k/src/lib.rs` (#1339) | Direct, reciprocal and supercell matrices | Column-major `[vector][component]` with each vector contiguous. The reciprocal basis uses tenferro `transpose_view([1, 0])` followed by `inv`. Nearest images and Fourier paths read components in the original summation order. |
 | `crates/sfmt19937`, `threading.rs` (`GAP_COUNTS`), parser `qptrans.rs`, `opt_flag.rs`, `rbm.rs` (`2 * index + 1`) | interleaved real/imag pairs, RNG blocks, counters | not matrices |
 
 ## 5. Findings for the conversion steps
