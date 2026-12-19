@@ -6,6 +6,44 @@
 #![allow(non_snake_case)]
 
 use crate::ccomplex::C64;
+/// Fixed 3×3 column-major table. The logical indices follow StdFace's (row, column).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat3<T> {
+    columns: [[T; 3]; 3],
+}
+
+impl<T> Mat3<T> {
+    pub const fn filled(value: T) -> Self
+    where
+        T: Copy,
+    {
+        Self {
+            columns: [[value; 3]; 3],
+        }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.columns.as_flattened()
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.columns.as_flattened_mut()
+    }
+}
+
+impl<T> std::ops::Index<(usize, usize)> for Mat3<T> {
+    type Output = T;
+
+    fn index(&self, (row, col): (usize, usize)) -> &T {
+        &self.columns[col][row]
+    }
+}
+
+impl<T> std::ops::IndexMut<(usize, usize)> for Mat3<T> {
+    fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut T {
+        &mut self.columns[col][row]
+    }
+}
 
 /// Dense column-major table indexed by logical (row, column).
 #[derive(Clone, Debug)]
@@ -80,11 +118,11 @@ pub struct StdIntList {
     /// Sites along the third axis.
     pub Height: i32,
     /// Unit direct lattice vectors.
-    pub direct: [[f64; 3]; 3],
+    pub direct: Mat3<f64>,
     /// Super-cell shape (`box` in C).
-    pub box_: [[i32; 3]; 3],
+    pub box_: Mat3<i32>,
     /// Inverse of `box` (times `NCell`).
-    pub rbox: [[i32; 3]; 3],
+    pub rbox: Mat3<i32>,
     /// Number of unit cells in the super-cell.
     pub NCell: i32,
     /// Cell positions in fractional coordinates.
@@ -373,9 +411,9 @@ pub struct StdIntList {
     /// Cells in the sub-lattice.
     pub NCellsub: i32,
     /// Sub-lattice shape.
-    pub boxsub: [[i32; 3]; 3],
+    pub boxsub: Mat3<i32>,
     /// Inverse of `boxsub` (times `NCellsub`).
-    pub rboxsub: [[i32; 3]; 3],
+    pub rboxsub: Mat3<i32>,
     // --- 2-body part of the trial wavefunction ---
     /// Orbital index `[nsite][nsite]`.
     pub Orb: Square<i32>,
@@ -406,9 +444,9 @@ impl StdIntList {
             W: nan_i,
             L: nan_i,
             Height: nan_i,
-            direct: nan33,
-            box_: [[nan_i; 3]; 3],
-            rbox: [[0; 3]; 3],
+            direct: Mat3::filled(nan),
+            box_: Mat3::filled(nan_i),
+            rbox: Mat3::filled(0),
             NCell: 0,
             Cell: Vec::new(),
             NsiteUC: 0,
@@ -549,8 +587,8 @@ impl StdIntList {
             Wsub: nan_i,
             Hsub: nan_i,
             NCellsub: 0,
-            boxsub: [[nan_i; 3]; 3],
-            rboxsub: [[0; 3]; 3],
+            boxsub: Mat3::filled(nan_i),
+            rboxsub: Mat3::filled(0),
             Orb: Square::filled(0, 0),
             AntiOrb: Square::filled(0, 0),
             NOrb: 0,

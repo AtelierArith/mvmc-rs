@@ -27,15 +27,15 @@ fn body(o: &mut Out, s: &mut StdIntList) -> Res<()> {
     mu::print_val_d(o, "Wlength", &mut s.length[0], s.a);
     mu::print_val_d(o, "Llength", &mut s.length[1], s.a);
     mu::print_val_d(o, "Hlength", &mut s.length[2], s.a);
-    mu::print_val_d(o, "Wx", &mut s.direct[0][0], s.length[0]);
-    mu::print_val_d(o, "Wy", &mut s.direct[0][1], 0.0);
-    mu::print_val_d(o, "Wz", &mut s.direct[0][2], 0.0);
-    mu::print_val_d(o, "Lx", &mut s.direct[1][0], 0.0);
-    mu::print_val_d(o, "Ly", &mut s.direct[1][1], s.length[1]);
-    mu::print_val_d(o, "Lz", &mut s.direct[1][2], 0.0);
-    mu::print_val_d(o, "Hx", &mut s.direct[2][0], 0.0);
-    mu::print_val_d(o, "Hy", &mut s.direct[2][1], 0.0);
-    mu::print_val_d(o, "Hz", &mut s.direct[2][2], s.length[2]);
+    mu::print_val_d(o, "Wx", &mut s.direct[(0, 0)], s.length[0]);
+    mu::print_val_d(o, "Wy", &mut s.direct[(0, 1)], 0.0);
+    mu::print_val_d(o, "Wz", &mut s.direct[(0, 2)], 0.0);
+    mu::print_val_d(o, "Lx", &mut s.direct[(1, 0)], 0.0);
+    mu::print_val_d(o, "Ly", &mut s.direct[(1, 1)], s.length[1]);
+    mu::print_val_d(o, "Lz", &mut s.direct[(1, 2)], 0.0);
+    mu::print_val_d(o, "Hx", &mut s.direct[(2, 0)], 0.0);
+    mu::print_val_d(o, "Hy", &mut s.direct[(2, 1)], 0.0);
+    mu::print_val_d(o, "Hz", &mut s.direct[(2, 2)], s.length[2]);
 
     mu::print_val_d(o, "phase0", &mut s.phase[0], 0.0);
     mu::print_val_d(o, "phase1", &mut s.phase[1], 0.0);
