@@ -431,7 +431,8 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
     if (a > largest) largest = a;
   }
   if (largest > 0) {
-    const double ratio = 4.0 / largest;
+    const double ratio = opt_gauge_scale<2>(
+        params + 2 * slater_offset, slater_end - slater_offset, largest, 4.0);
     for (int p = slater_offset; p < slater_end; ++p) {
       params[2 * p] = __dmul_rn(params[2 * p], ratio);
       params[2 * p + 1] = __dmul_rn(params[2 * p + 1], ratio);
@@ -443,7 +444,7 @@ extern "C" __global__ void opt_gauge_c(double* params, double* projection, int n
     double amplitude = 0.0;
     for (int i = 0; i < nopt; ++i)
       amplitude = fmax(amplitude, hypot(opt[i].re, opt[i].im));
-    const double scale = amplitude > 0.0 ? 1.0 / amplitude : 1.0;
+    const double scale = opt_gauge_scale<2>(params + 2 * slater_end, nopt, amplitude, 1.0);
     for (int i = 0; i < nopt; ++i)
       opt[i] = rc_scale(opt[i], scale);
   }

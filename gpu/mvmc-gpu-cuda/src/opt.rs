@@ -21,6 +21,8 @@ mod fsz_complex_tests;
 #[cfg(test)]
 mod fsz_tests;
 #[cfg(test)]
+mod gauge_tests;
+#[cfg(test)]
 mod localspin_tests;
 mod memory;
 mod model;
@@ -2003,6 +2005,18 @@ impl State {
         exec: &RawExec<'_, '_>,
         module: &RawModule,
     ) -> tenferro_tensor::Result<()> {
+        self.update_parameters(exec, module)?;
+        // C VMCMakeSample rebuilds rbmCnt with the new coefficients (vmcmake.c:72-79).
+        self.rbm_theta(exec, module)?;
+        self.slater(exec, module)?;
+        self.rebuild_all(exec, module)
+    }
+
+    fn update_parameters(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+    ) -> tenferro_tensor::Result<()> {
         let b = &self.buffers;
         let m = &self.model;
         let np = m.sr_dimension();
@@ -2081,11 +2095,8 @@ impl State {
                     ],
                 )?;
             }
-            // C VMCMakeSample rebuilds rbmCnt with the new coefficients (vmcmake.c:72-79).
-            self.rbm_theta(exec, module)?;
-            self.slater(exec, module)?;
         }
-        self.rebuild_all(exec, module)
+        Ok(())
     }
 
     fn rebuild_all(
