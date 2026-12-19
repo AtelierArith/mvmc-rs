@@ -9,7 +9,7 @@ Julia/1.3.0 prefix fixtures were removed in #702 (#695, #689).
 
 Never called by Cargo or normal CI. Runs the ignored ctest gates for the requested
 models, records the same provenance classes as the bounded families (exact head,
-profile/features, actual linked BLAS getter, threads, seeds, steps, fixture hashes)
+profile/features, linked library inventory, threads, seeds, steps, fixture hashes)
 and classifies the terminal status. Only `Pass` exits 0; Unsupported, MissingFixture,
 Unverified and Failure all exit non-zero. Fixtures are never generated here.
 """
@@ -126,14 +126,13 @@ def run(selection, output):
                   if "parity gate" in line or "UNVERIFIED" in line
                   or line.startswith("ctest-upstream result")]
     result = {"status": status, "verdict_gate": VERDICT_GATE[1], "verdict_exit_code": verdict_code,
-              "head": head, "selection": selection, "blas": backend,
-              "threads": backend["actual_threads"], "profile": "test-fast",
+              "head": head, "selection": selection, "backend": backend,
+              "profile": "test-fast",
               "features": "default", "gate_lines": gate_lines}
     gates.write_json(output / "status.json", result)
     summary = [f"### Long ctest gate: **{status}**", f"- selection: `{selection}`",
                f"- head: `{head}`", "- profile/features: test-fast / default",
-               f"- BLAS: {backend['actual_config']} core={backend['actual_core']} "
-               f"threads={backend['actual_threads']}"]
+               f"- Linear algebra: {backend['provider']}"]
     for entry in metadata["per_model"]:
         summary.append(f"- {entry['model']}: upstream_reference="
                        f"{entry['upstream_reference_present']}")

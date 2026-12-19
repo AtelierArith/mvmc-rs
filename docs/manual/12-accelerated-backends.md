@@ -30,7 +30,7 @@ The legacy C-order/SFMT GPU route (`MVMC_RS_SR_BACKEND`/`MVMC_RS_MEASURE_PF_BACK
 
 Nothing changes: `cargo build --release -p mvmc-cli`. The accelerated code that needs no GPU (the `mvmc-gpu` crate, the tenferro CPU stages) is part of the normal workspace and its tests run in normal CI.
 
-The tenferro CPU stages run on serial engines, with one shared SR engine per process (issue #775): C-order SR ran its BLAS calls on one thread, and inner CPU threading stays on the mVMC Rayon pool (`MVMC_RS_INNER_THREADS`). The former tenferro thread-team settings (`MVMC_RS_TENFERRO_THREADS`, `MVMC_RS_TENFERRO_WORKER_BUDGET`, `MVMC_RS_TENFERRO_SPIN_POLLS`, `MVMC_RS_TENFERRO_TEAM_LIFETIME`, `MVMC_EXPERIMENT_SHARED_CPU_TEAM`) were removed and are no longer read. Set BLAS threads deliberately, for example `OPENBLAS_NUM_THREADS=1`.
+The tenferro CPU stages run on serial engines, with one shared SR engine per process (issue #775): C-order SR ran its BLAS calls on one thread, and inner CPU threading stays on the mVMC Rayon pool (`MVMC_RS_INNER_THREADS`). The former tenferro thread-team settings (`MVMC_RS_TENFERRO_THREADS`, `MVMC_RS_TENFERRO_WORKER_BUDGET`, `MVMC_RS_TENFERRO_SPIN_POLLS`, `MVMC_RS_TENFERRO_TEAM_LIFETIME`, `MVMC_EXPERIMENT_SHARED_CPU_TEAM`) were removed and are no longer read.
 
 ```bash
 cargo nextest run -p mvmc-gpu --cargo-profile test-fast          # batched Pfaffian CPU variants
@@ -40,18 +40,17 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
 
 ### Experimental Linux MPI CPU placement
 
-For a single hoisted CLI rank, count its inner participants (including its driver); the tenferro Engine is serial and adds no workers. Keep every optimizer caller runnable for collectives. Set BLAS=1 and account separately for runtime helpers, external pools, physical-core allocation and quota.
+For a single hoisted CLI rank, count its inner participants (including its driver); the tenferro Engine is serial and adds no workers. Keep every optimizer caller runnable for collectives. Account separately for runtime helpers, external pools, physical-core allocation and quota.
 
 `MVMC_RS_MPI_CPUS_PER_RANK=N` assigns each rank a disjoint set of `N` logical CPUs within its node, respecting its initial affinity. Use a Linux MPI build and a multi-rank launch. The configured inner participants must fit `N`. For example:
 
 ```bash
 cargo build --release -p mvmc-cli --features mpi
 MVMC_RS_MPI_CPUS_PER_RANK=2 MVMC_RS_INNER_THREADS=1 \
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 mpirun -n 4 target/release/mvmc namelist.def
 ```
 
-All ranks must use the same placement setting. Impossible assignments or inconsistent controls stop collectively before input/output. Affinity is applied to the MPI calling thread and every existing mvmc inner Rayon worker; future threads inherit their creator's mask. Existing MPI/BLAS threads are unaffected. This option does not inspect cgroup CPU quotas, distinguish SMT siblings, or cap externally created threads. Set BLAS threads separately. The library guard restores the original caller and inner-worker affinities on drop; explicit `restore()` reports restoration errors. No performance benefit is established by this option alone.
+All ranks must use the same placement setting. Impossible assignments or inconsistent controls stop collectively before input/output. Affinity is applied to the MPI calling thread and every existing mvmc inner Rayon worker; future threads inherit their creator's mask. Existing MPI threads are unaffected. This option does not inspect cgroup CPU quotas, distinguish SMT siblings, or cap externally created threads. The library guard restores the original caller and inner-worker affinities on drop; explicit `restore()` reports restoration errors. No performance benefit is established by this option alone.
 
 ### The standalone GPU workspace
 
@@ -81,7 +80,7 @@ scripts/run_cuda_gate.sh docker                          # NVIDIA CUDA toolkit i
 MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 ```
 
-- `docker` is the default when `docker` exists. The default image is `tenferro-benchmark-cuda:full-verify-20260822`; override with `MVMC_RS_CUDA_IMAGE`. The host `~/.rustup` and `~/.cargo` are mounted so the image needs no Rust toolchain; the script installs OpenBLAS/LAPACK inside the container (as root) and then drops to your user id so `target/` files keep host ownership. Cargo targets go to `gpu/mvmc-gpu-cuda/target`.
+- `docker` is the default when `docker` exists. The default image is `tenferro-benchmark-cuda:full-verify-20260822`; override with `MVMC_RS_CUDA_IMAGE`. The host `~/.rustup` and `~/.cargo` are mounted so the image needs no Rust toolchain. The script runs with your user and group IDs so `target/` files keep host ownership. Cargo targets go to `gpu/mvmc-gpu-cuda/target`.
 - **Fail-closed.** `nvidia-smi -L` must list a device before any test runs; no device is a hard failure, never a pass.
 - **Log.** The test log is written to `gpu/mvmc-gpu-cuda/results/cuda-gate.log` (override with `MVMC_RS_CUDA_GATE_OUT`; the directory is git-ignored).
 - **CI.** The optional-gates workflow input `cuda_gate` dispatches the job `cuda-gate` on a self-hosted runner (`self-hosted, linux, x64, gpu`; placeholder labels), which calls `scripts/run_cuda_gate.sh native`. Hosted runners have no GPU, so default CI never runs it ([OPTIONAL_GATES_DISPATCH.md](../OPTIONAL_GATES_DISPATCH.md)).

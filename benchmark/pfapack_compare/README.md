@@ -20,15 +20,6 @@ Run Rust scalar backend:
 cargo run --release --manifest-path benchmark/pfapack_compare/Cargo.toml --offline
 ```
 
-Run Rust BLAS/LAPACK backend. On macOS this links Homebrew OpenBLAS
-when `/opt/homebrew/opt/openblas` or `/usr/local/opt/openblas` exists,
-and falls back to Accelerate otherwise.
-
-```sh
-cargo run --release --manifest-path benchmark/pfapack_compare/Cargo.toml \
-  --features pfapack/blas-backend --offline
-```
-
 Run all benchmark variants and generate a Markdown report:
 
 ```sh

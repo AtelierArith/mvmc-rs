@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 import run_optional_gates_183 as gate
 
@@ -188,44 +188,19 @@ class OptionalGateContract(unittest.TestCase):
                     self.assertIsNone(ledger["general"]["numeric_reference_comparisons"])
                     self.assertEqual(ledger["general"]["helper_tests"], 0)
 
-    def test_backend_runtime_api_library_config_and_threads_fail_closed(self):
-        def library(config=b"OpenBLAS 0.3.26 test", core=b"Haswell", threads=1):
-            result = Mock(spec=[])
-            result.openblas_get_config = Mock(return_value=config)
-            result.openblas_get_corename = Mock(return_value=core)
-            result.openblas_get_num_threads = Mock(return_value=threads)
-            return result
+    def test_rust_backend_rejects_external_providers_and_missing_libraries(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            libpath = root / "libopenblas.so"
-            libpath.write_bytes(b"mock library; no native code executed")
-            linkage = f"libopenblas.so => {libpath}\n"
-            with patch.object(subprocess, "check_output", return_value=linkage), \
-                    patch.object(gate.ctypes, "CDLL", return_value=library()):
-                self.assertEqual(gate.backend(root / "binary", root / "ldd")['actual_threads'], 1)
-            for output in ("", "libopenblas.so => not found\n",
-                           linkage + f"libopenblas_other.so => {root / 'other.so'}\n"):
-                with patch.object(subprocess, "check_output", return_value=output), \
-                        patch.object(gate.ctypes, "CDLL") as load:
+            inventory = Path(tmp) / "ldd"
+            libc = "libc.so.6 => /lib/libc.so.6 (0x123)\n"
+            with patch.object(subprocess, "check_output", return_value=libc):
+                self.assertEqual(gate.backend("binary", inventory),
+                                 {"provider": "rust", "external_blas": False})
+                self.assertEqual(inventory.read_text(), libc)
+            for output in ("", libc + "libmpi.so => not found", libc + "libopenblas.so.0",
+                           libc + "liblapack.so", libc + "libmkl_rt.so"):
+                with patch.object(subprocess, "check_output", return_value=output):
                     with self.assertRaises(ValueError):
-                        gate.backend(root / "binary", root / "ldd")
-                    load.assert_not_called()
-            missing_apis = []
-            for api in ("openblas_get_config", "openblas_get_corename", "openblas_get_num_threads"):
-                missing = library()
-                delattr(missing, api)
-                missing_apis.append(missing)
-            for bad in (*missing_apis, object(), library(config=None), library(core=None),
-                        library(config=b"OpenBLAS unknown"), library(config=b""),
-                        library(core=b""), library(threads=0), library(threads=2)):
-                with patch.object(subprocess, "check_output", return_value=linkage), \
-                        patch.object(gate.ctypes, "CDLL", return_value=bad):
-                    with self.assertRaises(ValueError):
-                        gate.backend(root / "binary", root / "ldd")
-            with patch.object(subprocess, "check_output", return_value=linkage), \
-                    patch.object(gate.ctypes, "CDLL", side_effect=OSError("load failed")):
-                with self.assertRaises(OSError):
-                    gate.backend(root / "binary", root / "ldd")
+                        gate.backend("binary", inventory)
 
     def test_failed_selected_rust_markers_not_unrelated_compile_words(self):
         identity = gate.GENERAL[0]

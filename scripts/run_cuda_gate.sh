@@ -44,16 +44,12 @@ case "$mode" in
     ;;
   docker)
     image="${MVMC_RS_CUDA_IMAGE:-tenferro-benchmark-cuda:full-verify-20260822}"
-    # The image has no OpenBLAS/LAPACK (mvmc-core links them), so install them as root and
-    # then drop to the invoking user for the build so target/ files keep host ownership.
-    docker run --rm --gpus all \
+    docker run --rm --user "$(id -u):$(id -g)" --gpus all \
       -e HOME="$HOME" \
       -e CARGO_TARGET_DIR=/work/gpu/mvmc-gpu-cuda/target \
       -v "$HOME/.rustup:$HOME/.rustup" -v "$HOME/.cargo:$HOME/.cargo" \
       -v "$root:/work" -w /work "$image" \
-      bash -lc "apt-get update -qq >/dev/null && apt-get install -y -qq libopenblas-dev liblapack-dev >/dev/null \
-        && exec setpriv --reuid=$(id -u) --regid=$(id -g) --clear-groups bash -c \
-        'export PATH=$HOME/.cargo/bin:\$PATH; $inner $*'" 2>&1 | tee "$out"
+      bash -c "export PATH=$HOME/.cargo/bin:\$PATH; $inner $*" 2>&1 | tee "$out"
     ;;
   *) echo "usage: $0 [native|docker]" >&2; exit 2 ;;
 esac

@@ -36,22 +36,21 @@ cargo nextest run -p mvmc-core --cargo-profile test-fast \
   -E 'binary(sr_tenferro_421) | binary(measurement_tenferro_518) | binary(multiwalker_sr_435)'
 ```
 
-tenferro の CPU ステージは、逐次エンジンで実行し、SR 用のエンジンをプロセスごとに 1 つ共有します(#775)。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は mVMC の Rayon プール(`MVMC_RS_INNER_THREADS`)に統一しています。以前の tenferro スレッドチームの設定(`MVMC_RS_TENFERRO_THREADS`、`MVMC_RS_TENFERRO_WORKER_BUDGET`、`MVMC_RS_TENFERRO_SPIN_POLLS`、`MVMC_RS_TENFERRO_TEAM_LIFETIME`、`MVMC_EXPERIMENT_SHARED_CPU_TEAM`)は削除し、もう読みません。BLAS のスレッド数は `OPENBLAS_NUM_THREADS=1` などで明示してください。
+tenferro の CPU ステージは、逐次エンジンで実行し、SR 用のエンジンをプロセスごとに 1 つ共有します(#775)。C 順序の SR は BLAS を 1 スレッドで実行しており、内部の CPU 並列は mVMC の Rayon プール(`MVMC_RS_INNER_THREADS`)に統一しています。以前の tenferro スレッドチームの設定(`MVMC_RS_TENFERRO_THREADS`、`MVMC_RS_TENFERRO_WORKER_BUDGET`、`MVMC_RS_TENFERRO_SPIN_POLLS`、`MVMC_RS_TENFERRO_TEAM_LIFETIME`、`MVMC_EXPERIMENT_SHARED_CPU_TEAM`)は削除し、もう読みません。
 
 ### 実験的な Linux MPI CPU 割当
 
-CLI の単一ランクでは、driver を含む内部参加数を数えます。tenferro の Engine は逐次でワーカーを追加しません。collective のため全 optimizer 呼び出しスレッドを実行可能に保ってください。BLAS は 1 スレッドとし、ランタイム補助スレッド・外部プール・物理コアの割当・quota は別途考慮します。
+CLI の単一ランクでは、driver を含む内部参加数を数えます。tenferro の Engine は逐次でワーカーを追加しません。collective のため全 optimizer 呼び出しスレッドを実行可能に保ってください。ランタイム補助スレッド・外部プール・物理コアの割当・quota は別途考慮します。
 
 `MVMC_RS_MPI_CPUS_PER_RANK=N` は、各ランクの初期 affinity の範囲内で、同一ノードのランク間で重複しない `N` 個の論理 CPU を割り当てます。Linux の MPI ビルドを複数ランクで起動してください。内部並列の参加数が `N` 以下である必要があります。
 
 ```bash
 cargo build --release -p mvmc-cli --features mpi
 MVMC_RS_MPI_CPUS_PER_RANK=2 MVMC_RS_INNER_THREADS=1 \
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 mpirun -n 4 target/release/mvmc namelist.def
 ```
 
-割当設定は全ランクで揃えてください。割当不能や設定の不一致は入出力前に全ランクでエラーになります。MPI 呼び出しスレッドと既存の mvmc 内部 Rayon ワーカーの affinity を変更し、その後の生成スレッドに継承させます。既存の MPI・BLAS スレッドには適用しません。cgroup の CPU quota、SMT の物理コア共有、外部生成スレッドの上限は扱わないため、BLAS のスレッド数も別途設定してください。ライブラリの guard は破棄時に呼び出しスレッドと内部ワーカーを元の affinity に戻し、明示的な `restore()` では復元エラーを確認できます。この設定だけで高速化を保証するものではありません。
+割当設定は全ランクで揃えてください。割当不能や設定の不一致は入出力前に全ランクでエラーになります。MPI 呼び出しスレッドと既存の mvmc 内部 Rayon ワーカーの affinity を変更し、その後の生成スレッドに継承させます。既存の MPI スレッドには適用しません。cgroup の CPU quota、SMT の物理コア共有、外部生成スレッドの上限は扱いません。ライブラリの guard は破棄時に呼び出しスレッドと内部ワーカーを元の affinity に戻し、明示的な `restore()` では復元エラーを確認できます。この設定だけで高速化を保証するものではありません。
 
 ### 単体 GPU ワークスペース
 
@@ -80,7 +79,7 @@ scripts/run_cuda_gate.sh docker                          # NVIDIA CUDA ツール
 MVMC_RS_CUDA_IMAGE=my/cuda:tag scripts/run_cuda_gate.sh docker
 ```
 
-- `docker` が存在すれば `docker` がデフォルトです。デフォルトのイメージは `tenferro-benchmark-cuda:full-verify-20260822` で、`MVMC_RS_CUDA_IMAGE` で変更できます。ホストの `~/.rustup` と `~/.cargo` をマウントするのでイメージに Rust ツールチェインは不要です。スクリプトはコンテナ内で(root として)OpenBLAS/LAPACK をインストールし、その後ユーザー ID に切り替えるので、`target/` のファイルはホストの所有権のままです。Cargo のターゲットは `gpu/mvmc-gpu-cuda/target` に置かれます。
+- `docker` が存在すれば `docker` がデフォルトです。デフォルトのイメージは `tenferro-benchmark-cuda:full-verify-20260822` で、`MVMC_RS_CUDA_IMAGE` で変更できます。ホストの `~/.rustup` と `~/.cargo` をマウントするのでイメージに Rust ツールチェインは不要です。ホストのユーザー ID とグループ ID でコンテナを実行するので、`target/` のファイルはホストの所有権のままです。Cargo のターゲットは `gpu/mvmc-gpu-cuda/target` に置かれます。
 - **フェイルクローズド。** テストの前に `nvidia-smi -L` がデバイスを列挙できなければなりません。デバイスがなければハードな失敗で、合格にはなりません。
 - **ログ。** テストログは `gpu/mvmc-gpu-cuda/results/cuda-gate.log` に書かれます(`MVMC_RS_CUDA_GATE_OUT` で変更可能。このディレクトリは git の無視対象です)。
 - **CI。** optional-gates ワークフローの入力 `cuda_gate` が、セルフホストランナー(`self-hosted, linux, x64, gpu`。ラベルは仮置き)上でジョブ `cuda-gate` を起動し、`scripts/run_cuda_gate.sh native` を呼びます。ホステッドランナーには GPU がないため、デフォルトの CI では実行されません([OPTIONAL_GATES_DISPATCH.md](../../OPTIONAL_GATES_DISPATCH.md))。

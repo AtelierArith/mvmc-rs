@@ -2,20 +2,6 @@
 use mvmc_core::{mpi::MpiContext, Reducer, RunConfig};
 use std::{path::PathBuf, time::Instant};
 
-fn blas_thread_count() -> Result<std::ffi::c_int, String> {
-    #[cfg(mvmc_blas_openblas)]
-    {
-        unsafe extern "C" {
-            fn openblas_get_num_threads() -> std::ffi::c_int;
-        }
-        Ok(unsafe { openblas_get_num_threads() })
-    }
-    #[cfg(not(mvmc_blas_openblas))]
-    {
-        Err("this optional benchmark requires the OpenBLAS provider".into())
-    }
-}
-
 fn benchmark(world: &MpiContext) -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 6 {
@@ -29,11 +15,6 @@ fn benchmark(world: &MpiContext) -> Result<(), String> {
         );
     }
     let steps = i64::try_from(steps).map_err(|e| e.to_string())?;
-    let blas_threads = blas_thread_count()?;
-    if blas_threads != 1 {
-        return Err("BLAS must use one thread per process".into());
-    }
-    println!("BLAS_THREADS {} {}", world.rank(), blas_threads);
     println!("WORLD {} {}", world.rank(), world.world_size());
     println!(
         "THREADS {} {}",

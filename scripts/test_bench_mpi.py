@@ -27,6 +27,10 @@ class EvidenceTests(unittest.TestCase):
     def test_requires_actual_threads_blas_and_kernel_workers(self):
         valid = "WORLD 0 1\nTHREADS 0 4\nBLAS_THREADS 0 1\nEXECUTION 0 20 4\nBENCH 1 2.5 -0.3\n"
         self.assertEqual(parse_measurements(valid, 1, 1, 4), [(1, 2.5, -0.3)])
+        rust = valid.replace("BLAS_THREADS 0 1\n", "")
+        self.assertEqual(parse_measurements(rust, 1, 1, 4, rust=True), [(1, 2.5, -0.3)])
+        with self.assertRaises(ValueError):
+            parse_measurements(rust, 1, 1, 4)
         for bad in (valid.replace("THREADS 0 4", "THREADS 0 1"),
                     valid.replace("BLAS_THREADS 0 1", "BLAS_THREADS 0 4"),
                     valid.replace("EXECUTION 0 20 4", "EXECUTION 0 20 1"),

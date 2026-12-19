@@ -24,7 +24,6 @@ echo "Evidence: $out"
     mpichversion
     mpiexec --version
     gcc --version
-    pkg-config --modversion openblas
     command -v jq
     jq --version
     printf 'C command: %s -std=c11 -O2 -Wall -Wextra -Werror c_toolbox/mpi_issue196_world.c -o %s/world\n' "${MPICC:-mpicc}" "$out"

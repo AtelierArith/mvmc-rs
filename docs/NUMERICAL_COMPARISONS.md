@@ -641,6 +641,12 @@ existing single-term RBM derivative bound.
 
 ## BLAS provider and kernel matrix (#455)
 
+> Historical measurements before #1372. The Rust workspace now uses native Rust kernels.
+> The independent CG test reproduces the C fixture reduction order using four
+> fused multiply-add lanes for the transposed product and even/odd partial sums
+> per four columns for the forward product. It checks the reference at every
+> iteration limit on all hosts without detecting a linked BLAS provider.
+
 PR #444 reported 16 local failures (SR-CG and direct-SR prefix tests and the
 `heisenberg_chain_fsz` PhysCal record) that CI did not show. They reproduce exactly, and only,
 when the linked BLAS does not use the arithmetic of the kernels the archived references were

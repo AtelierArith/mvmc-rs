@@ -1,6 +1,4 @@
 //! Sampled SR operator contracts from Julia test_unit_stochastic_opt.jl.
-#[path = "../../../tests/support/blas_kernel.rs"]
-mod blas_kernel;
 #[path = "support/c_order_sr.rs"]
 mod c_order_sr;
 #[path = "../../../tests/support/numerical_comparison.rs"]
@@ -505,42 +503,31 @@ fn cg_fixed_input_matches_c_through_residual_refresh() {
             } else {
                 5
             };
-            // The C-order reference (`support/c_order_sr.rs`, OpenBLAS `dgemv`) keeps the
-            // forward comparison through the 20-step refreshes at every limit on the hosts
-            // whose kernel reproduces the C trajectory.
-            let reference = (matches!(
-                blas_kernel::kernel_class(),
-                blas_kernel::KernelClass::Reference
-            ) && !fallback)
-                .then(|| {
-                    let mut c_order = c_order_sr::COrderSr::default();
-                    op.solve_with_product(
-                        variant,
-                        &mut |m, x, z| {
-                            c_order.cg_local_product(m, x, z);
-                            Ok(())
-                        },
-                        &g,
-                        1.0 / samples as f64,
-                        1e-5,
-                        0.0,
-                        limit,
-                        &mvmc_core::SingleProcessReducer,
-                    )
-                    .unwrap()
-                });
-            if let Some(reference) = &reference {
-                assert_eq!(
-                    reference.status, status,
-                    "{name} limit {limit}: C-order reference status"
-                );
-            }
-            let mut compared = Vec::new();
+            // The Rust reference explicitly implements the fixture's GEMV
+            // reduction order, so check all refreshes on every CPU.
+            let mut c_order = c_order_sr::COrderSr::default();
+            let reference = op
+                .solve_with_product(
+                    variant,
+                    &mut |m, x, z| {
+                        c_order.cg_local_product(m, x, z);
+                        Ok(())
+                    },
+                    &g,
+                    1.0 / samples as f64,
+                    1e-5,
+                    0.0,
+                    limit,
+                    &mvmc_core::SingleProcessReducer,
+                )
+                .unwrap();
+            assert_eq!(
+                reference.status, status,
+                "{name} limit {limit}: C-order reference status"
+            );
+            let mut compared = vec![("c-order reference", &reference)];
             if limit <= forward_limit {
                 compared.push(("production", &result));
-            }
-            if let Some(reference) = &reference {
-                compared.push(("c-order reference", reference));
             }
             for (implementation, result) in compared {
                 for (stage, actual, expected) in [

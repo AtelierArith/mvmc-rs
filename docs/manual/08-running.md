@@ -180,8 +180,7 @@ OpenMP 3.0x, spin-pool prototype 2.7x); inputs whose regions are below the gates
 FSZ, RBM) run as before, within about 3 % (the driver runs on a pool thread). Rayon cannot keep the workers awake between
 distant regions, which is what limits PhysCal and the 32-site input
 ([benchmark results](../../benchmark/cpu_round/README.md)).
-Dense linear algebra (`dgemv`, `dpotrf`, Pfaffian kernels) runs in OpenBLAS, whose own thread count is controlled by the usual
-`OPENBLAS_NUM_THREADS`/`OMP_NUM_THREADS` variables (not read by `mvmc-rs`; the project's benchmarks pin them to 1).
+The Rust CPU kernels require no BLAS thread settings. Use `MVMC_RS_INNER_THREADS` for mVMC parallelism.
 
 ## 8.4 MPI and grouped execution
 
@@ -264,7 +263,6 @@ Failures are agreed collectively, so a failing rank makes all ranks stop rather 
 | `MVMC_RS_INNER_GAP_SITE_PROFILE` | `threading::dispatch_gap_sites` | `1` also groups same-thread top-level gap histograms by the next call site and hot/cold state. It enables the aggregate gap profile; a shared table adds significant diagnostic overhead. It does not measure global serial time or worker idle time. |
 | `MVMC_RS_MPI_RANK`, `MVMC_RS_MPI_SIZE`, `OMPI_COMM_WORLD_*`, `PMI_*`, `PMIX_*` | `LaunchContext::from_env` | launcher detection ([8.4](#84-mpi-and-grouped-execution)) |
 | `JULIA_MVMC_ROOT`, `JULIA_MVMC_EXAMPLE_STEPS`, `MVMC_OUT_DIR` | `cargo run --example ...` programs only | location of `extern/Julia-mVMC` inputs, step count, output root (default `output/<model>/`) |
-| `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, ... | OpenBLAS (not read by `mvmc-rs`) | BLAS threading |
 
 The GPU gate uses further variables that are not options of `mvmc`: `MVMC_RS_CUDA_IMAGE` (docker image of `scripts/run_cuda_gate.sh`) and `MVMC_RS_CUDA_GATE_OUT` (gate log path); see [12.3](12-accelerated-backends.md#123-building-and-running).
 

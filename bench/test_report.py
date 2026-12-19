@@ -13,6 +13,10 @@ class ReportTests(unittest.TestCase):
     def test_rejects_missing_rank_and_incomplete_group(self):
         text = "WORLD 0 1\nTHREADS 0 4\nBLAS_THREADS 0 1\nBENCH 1 2.5 3\n"
         self.assertEqual(runner.measurements(text, 1, 4, 1, groups=3), [(1, 2.5, 3.0)])
+        rust = text.replace("BLAS_THREADS 0 1\n", "")
+        self.assertEqual(runner.measurements(rust, 1, 4, 1, rust=True), [(1, 2.5, 3.0)])
+        with self.assertRaises(ValueError):
+            runner.measurements(rust, 1, 4, 1)
         with self.assertRaises(ValueError):
             runner.measurements(text, 2, 4, 1)
         with self.assertRaises(ValueError):

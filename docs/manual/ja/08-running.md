@@ -169,8 +169,7 @@ C コードとまったく同じように乱数を消費します。独立な作
 8 ワーカーの Hubbard 鎖では 64 サイトの最適化で 2.0 倍(4 ワーカーで 1.7 倍。C の OpenMP は 3.0 倍、スピンプールの試作は 2.7 倍)になり、
 ゲート未満の領域しかない入力(32 サイト、PhysCal、Heisenberg、Kondo、FSZ、RBM)は、ドライバーがプールのスレッドで動くため 3 % 程度の範囲でこれまでどおりです。
 Rayon は離れた領域の間でワーカーを起こしたままにできず、それが PhysCal と 32 サイトの入力を制限します([ベンチマーク結果](../../../benchmark/cpu_round/README.md))。
-密な線形代数(`dgemv`, `dpotrf`, パフィアンカーネル)は OpenBLAS で実行され、そのスレッド数は通常の
-`OPENBLAS_NUM_THREADS`/`OMP_NUM_THREADS` 変数で制御されます(`mvmc-rs` は読み取りません。プロジェクトのベンチマークでは 1 に固定しています)。
+Rust 版の CPU カーネルでは BLAS のスレッド設定は不要です。mVMC 内部の並列度は `MVMC_RS_INNER_THREADS` で指定します。
 
 ## 8.4 MPIとグループ実行
 
@@ -253,7 +252,6 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 | `MVMC_RS_INNER_GAP_SITE_PROFILE` | `threading::dispatch_gap_sites` | `1` にすると、同じスレッドの最上位スコープ間の間隔を、次の呼び出し箇所と hot/cold 別にも集計します。全体の間隔集計も有効になり、共有テーブルへの記録負荷が加わります。全体の逐次時間やワーカーの待機時間ではありません。 |
 | `MVMC_RS_MPI_RANK`, `MVMC_RS_MPI_SIZE`, `OMPI_COMM_WORLD_*`, `PMI_*`, `PMIX_*` | `LaunchContext::from_env` | ランチャーの検出([8.4](#84-mpiとグループ実行)) |
 | `JULIA_MVMC_ROOT`, `JULIA_MVMC_EXAMPLE_STEPS`, `MVMC_OUT_DIR` | `cargo run --example ...` プログラムのみ | `extern/Julia-mVMC` の入力の場所、ステップ数、出力ルート(デフォルトは `output/<model>/`) |
-| `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, ... | OpenBLAS(`mvmc-rs` は読み取りません) | BLAS のスレッド設定 |
 
 GPU ゲートは、`mvmc` のオプションではない変数も使います: `MVMC_RS_CUDA_IMAGE`(`scripts/run_cuda_gate.sh` の docker イメージ)、`MVMC_RS_CUDA_GATE_OUT`(ゲートのログのパス)。[12.3](12-accelerated-backends.md#123-ビルドと実行)を参照。
 

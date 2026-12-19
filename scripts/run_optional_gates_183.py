@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Explicit Linux-only offline-reference gates; never called by Cargo/normal CI."""
 import argparse
-import ctypes
+from check_rust_linkage import validate_linkage
 import hashlib
 import json
 import os
@@ -181,33 +181,10 @@ def fixture_files(family):
 
 
 def backend(binary, linkage):
-    """Query the actually linked Linux OpenBLAS library, not env/pkg-config alone."""
+    """Save and validate the actual Linux dependency inventory."""
     output = subprocess.check_output(["ldd", str(binary)], text=True)
     linkage.write_text(output)
-    paths = {line.split("=>", 1)[1].split()[0] for line in output.splitlines()
-             if "openblas" in line.lower() and "=>" in line and "not found" not in line}
-    if len(paths) != 1:
-        raise ValueError("cannot identify exactly one linked OpenBLAS backend")
-    path = paths.pop()
-    library = ctypes.CDLL(path)
-    def call(names, restype):
-        for name in names:
-            function = getattr(library, name, None)
-            if function is not None:
-                function.argtypes = []
-                function.restype = restype
-                return function()
-        raise ValueError("linked backend lacks runtime version/configuration API")
-    raw_config = call(("openblas_get_config", "openblas_get_config64_"), ctypes.c_char_p)
-    raw_core = call(("openblas_get_corename", "openblas_get_corename64_"), ctypes.c_char_p)
-    if not isinstance(raw_config, bytes) or not isinstance(raw_core, bytes):
-        raise ValueError("backend configuration/core API returned no string")
-    config, core = raw_config.decode(), raw_core.decode()
-    threads = call(("openblas_get_num_threads", "openblas_get_num_threads64_"), ctypes.c_int)
-    if not re.match(r"^OpenBLAS \d+\.\d+\.\d+(?:\s|$)", config) or not core.strip() or threads != 1:
-        raise ValueError("actual backend version or single-thread configuration unverified")
-    return {"library": path, "library_sha256": digest_files([Path(path)])[path],
-            "actual_config": config, "actual_core": core, "actual_threads": threads}
+    return validate_linkage(output)
 
 
 def write_json(path, value):
@@ -352,10 +329,6 @@ def run(family, output, excluded=()):
                 "MVMC_RS_INNER_THREADS": "1", "MVMC_RS_INNER_THRESHOLD": "32"})
     for key in ("MVMC_RS_THREADED_ARCHIVE", "MVMC_RS_THREADED_FILTER"):
         env.pop(key, None)
-    # The read-only ctypes backend observer runs in this driver, not a child;
-    # initialize its library with the same requested thread settings as gates.
-    for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
-        os.environ[key] = env[key]
     # A dedicated CI target is mandatory; never silently reuse another checkout.
     commands = []
     completed = []
