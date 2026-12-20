@@ -3,7 +3,7 @@
 mod numerical_comparison;
 use mvmc_core::observables::{calculate_green_func_fsz, weight_average_green_func_fsz};
 use mvmc_core::state::PhysicalQuantities;
-use mvmc_core::{ExpertModeData, VmcOptimizationState};
+use mvmc_core::{threading, ExpertModeData, VmcOptimizationState};
 use mvmc_expert_parsers::utils::qp_weight::init_qp_weight;
 use mvmc_expert_parsers::{GreenOneTerm, GreenTwoTerm, GutzwillerTerm, JastrowTerm, Spin};
 use num_complex::Complex64;
@@ -14,14 +14,12 @@ mod slater_fixture;
 fn supported_fsz_native_fixture_covers_worker_processes_without_new_goldens() {
     // Same independently acquired 12-case native fixture and existing budgets.
     // Each process owns OnceLock configuration; no in-process environment edits.
-    for (workers, forced_threshold) in [
-        (1, false),
-        (2, false),
-        (4, false),
-        (1, true),
-        (2, true),
-        (4, true),
-    ] {
+    // Force direct entries alone, both entry lists, then the nested QPs as well.
+    let thresholds = [None, Some(128), Some(32), Some(1)];
+    for (workers, threshold) in [1, 2, 4]
+        .into_iter()
+        .flat_map(|n| thresholds.map(|t| (n, t)))
+    {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -31,25 +29,27 @@ fn supported_fsz_native_fixture_covers_worker_processes_without_new_goldens() {
                 "--test-threads=1",
             ])
             .env("MVMC_RS_INNER_THREADS", workers.to_string())
+            .env_remove("MVMC_RS_INNER_MIN_SIZE")
+            .env_remove("MVMC_RS_INNER_MIN_WORK_NS")
             .env("OPENBLAS_NUM_THREADS", "1")
             .env("OMP_NUM_THREADS", "1")
             .env("MKL_NUM_THREADS", "1")
             .env("BLIS_NUM_THREADS", "1");
-        if forced_threshold {
-            command.env("MVMC_RS_INNER_THRESHOLD", "32");
+        if let Some(threshold) = threshold {
+            command.env("MVMC_RS_INNER_THRESHOLD", threshold.to_string());
         } else {
             command.env_remove("MVMC_RS_INNER_THRESHOLD");
         }
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
-            "native fixture workers={workers}, forced_threshold={forced_threshold}:\n{}\n{}",
+            "native fixture workers={workers}, threshold={threshold:?}:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
         println!(
-            "native_fixture_worker={workers} forced_threshold={forced_threshold}\n{}",
+            "native_fixture_worker={workers} threshold={threshold:?}\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
     }
@@ -85,6 +85,52 @@ fn check_measurements(actual: &[Complex64], expected: &[Complex64], context: &st
         2e-13,
         context,
     );
+}
+
+// Apply c†c pairs right to left on the fixture's spin orbitals. A blocked
+// operator or one restoring the initial occupations needs no Pfaffian update.
+fn active_updates(data: &ExpertModeData, num: &[i64]) -> [usize; 2] {
+    let changed = |pairs: &[(i64, Spin, i64, Spin)]| {
+        let mut occupied: [i64; 8] = num.try_into().unwrap();
+        for &(i, s, j, t) in pairs.iter().rev() {
+            let from = j as usize + 4 * usize::from(t.as_code());
+            let to = i as usize + 4 * usize::from(s.as_code());
+            if occupied[from] == 0 {
+                return 0;
+            }
+            occupied[from] = 0;
+            if occupied[to] != 0 {
+                return 0;
+            }
+            occupied[to] = 1;
+        }
+        occupied
+            .iter()
+            .zip(num)
+            .filter(|(new, old)| new < old)
+            .count()
+    };
+    let mut calls = [0; 3];
+    for t in &data.green_one_terms {
+        calls[changed(&[(t.site1, t.spin1, t.site2, t.spin2)])] += 1;
+    }
+    for (index, t) in data.green_two_terms.iter().enumerate() {
+        let moved = changed(&[
+            (t.site1, t.spin1, t.site2, t.spin2),
+            (t.site3, t.spin3, t.site4, t.spin4),
+        ]);
+        if index >= 4096 {
+            // Extra copies of 73 (blocked hop to up-2) and 3072 (two densities).
+            assert_eq!(moved, 0, "duplicate term {index}");
+        }
+        calls[moved] += 1;
+    }
+    // Four occupied and four vacant orbitals give 16 hops, 2*4*16 density/hop
+    // products and 16*15 hop pairs excluding reversals. Of the latter, 16*3*3
+    // move two distinct electrons to two originally vacant orbitals.
+    let updates = [calls[1], calls[2]];
+    assert_eq!(updates, [16 + 128 + (240 - 144), 144]);
+    updates
 }
 
 #[test]
@@ -173,6 +219,7 @@ fn fsz_measurements_match_native_c_locals_and_ordered_weighted_accumulators() {
         for original in [73, 3072] {
             data.green_two_terms.push(data.green_two_terms[original]);
         }
+        let [single, double] = active_updates(&data, &num);
         data.green_two_ex_indices = vec![
             (0, 0),
             (19, 35),
@@ -184,6 +231,19 @@ fn fsz_measurements_match_native_c_locals_and_ordered_weighted_accumulators() {
             (0, 0),
         ];
         let mut state = VmcOptimizationState::zeros(4, 2, 2, 0, 2, 1, complex, true);
+        // Both modes use the complex FSZ one- and two-electron qp_fill costs.
+        let n_qp = state.slater_matrix.pf_m.len();
+        assert_eq!(n_qp, 2);
+        let parallel_qps = |calls, cost| {
+            if threading::inner_parallel_work(n_qp, threading::scaled_cost_ns(idx.len(), cost)) {
+                n_qp * calls
+            } else {
+                0
+            }
+        };
+        let qp_items = n_qp * (single + double);
+        let parallel_qp_items =
+            parallel_qps(single, 8 * idx.len()) + parallel_qps(double, 16 * idx.len());
         state.phys_quantities = Some(PhysicalQuantities::zeros(64, 8, 4098));
         state
             .slater_matrix
@@ -225,27 +285,24 @@ fn fsz_measurements_match_native_c_locals_and_ordered_weighted_accumulators() {
             let expected_weighted_one = complexes(lines.next().unwrap());
             let expected_weighted_direct = complexes(lines.next().unwrap());
             let expected_factored = complexes(lines.next().unwrap());
-            let observer = mvmc_core::threading::start_observation();
+            let observer = threading::start_observation();
             calculate_green_func_fsz(
                 &data, &mut state, weight, ip, &idx, &cfg, &num, &cnt, &spins,
             );
             let observed = observer.finish();
-            let p1 = mvmc_core::threading::inner_parallel_work(
-                64,
-                mvmc_core::threading::green_cost_ns(idx.len(), 1),
-            );
-            let p2 = mvmc_core::threading::inner_parallel_work(
-                4098,
-                mvmc_core::threading::green_cost_ns(idx.len(), 2),
-            );
+            let p1 = threading::inner_parallel_work(64, threading::green_cost_ns(idx.len(), 1));
+            let p2 = threading::inner_parallel_work(4098, threading::green_cost_ns(idx.len(), 2));
             let parallel_items = (if p1 { 64 } else { 0 }) + (if p2 { 4098 } else { 0 });
             assert_eq!(observed.parallel_entry_items, parallel_items);
             assert_eq!(observed.serial_entry_items, 4162 - parallel_items);
-            assert_eq!(observed.worker_entries, parallel_items);
-            let workers = mvmc_core::threading::inner_thread_config().threads;
+            assert_eq!(observed.executed_qp_items, qp_items);
+            assert_eq!(observed.parallel_qp_items, parallel_qp_items);
+            assert_eq!(observed.serial_qp_items, qp_items - parallel_qp_items);
+            assert_eq!(observed.worker_entries, parallel_items + parallel_qp_items);
+            let workers = threading::inner_thread_config().threads;
             assert!(observed.worker_ids.iter().all(|&id| id < workers));
             assert_eq!(observed.distinct_workers, observed.worker_ids.len());
-            if parallel_items > 0 {
+            if parallel_items + parallel_qp_items > 0 {
                 assert!(observed.distinct_workers > 0);
             } else {
                 assert!(observed.worker_ids.is_empty());
