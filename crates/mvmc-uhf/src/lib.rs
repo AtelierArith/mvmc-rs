@@ -51,6 +51,9 @@ pub enum UhfError {
     /// tenferro reported a failed Green product.
     #[error("UHF Green product: {0}")]
     GreenProduct(#[from] tenferro_tensor::Error),
+    /// tenferro reported a failed Green-function update.
+    #[error("UHF Green mixing: {0}")]
+    GreenMixing(#[source] tenferro_tensor::Error),
     /// tenferro reported a failed orbital pairing product.
     #[error("UHF orbital pair product: {0}")]
     OrbitalPairProduct(#[source] tenferro_tensor::Error),
@@ -150,7 +153,7 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
         hf::makeham(&def, &mut state);
         hf::diag(&def, &mut state, &mut engine)?;
         hf::green(&def, &mut state, &mut engine)?;
-        hf::cal_energy(&def, &mut state);
+        hf::cal_energy(&def, &mut state, &mut engine)?;
         let line = format!(
             " {}  {} {} {}",
             step,
@@ -171,12 +174,13 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
         println!("\nHartree-Fock calculation is finished at {step} step. \n");
         println!("########Finish: Hartree-Fock calculation ###########");
         println!("\n########Start: Calculation of Physical Quantities ###########");
-        output::output(&def, &state, &mut rng, base, &mut engine)?;
-        println!("########Finish: Calculation of Physical Quantities ###########");
     } else {
         println!("\n!! Hartree-Fock calculation is not finished at {step}  step!! ");
         println!("\n!! Green functions at the last step are output (these are not converged )!!! ");
-        output::output(&def, &state, &mut rng, base, &mut engine)?;
+    }
+    output::output(&def, &state, &mut rng, base, &mut engine)?;
+    if converged {
+        println!("########Finish: Calculation of Physical Quantities ###########");
     }
     Ok(UhfReport {
         converged,
@@ -184,8 +188,8 @@ pub fn run(namelist: &Path, options: &UhfOptions) -> Result<UhfReport, UhfError>
         energy: state.energy,
         num: state.num,
         rest: state.rest,
-        green: state.g.clone(),
-        eigen_values: state.eigen_values.clone(),
+        green: state.g,
+        eigen_values: state.eigen_values,
         definition: def,
     })
 }

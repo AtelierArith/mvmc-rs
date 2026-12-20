@@ -25,8 +25,7 @@ written, C `return -1`) and 1 for input errors.
 2. Loop `step = 0 .. IterationMax-1`: `makeham` (Transfer, CoulombIntra,
    CoulombInter, Hund, Exchange, PairHop, InterAll Hartree-Fock decoupling),
    `diag` (tenferro Hermitian eigendecomposition of the upper triangle), `green`
-   (a serial tenferro contraction of `R_SLT` and `L_SLT`, with the conjugation
-   already stored in `R_SLT` as in C), `cal_energy`
+   (a serial tenferro contraction of `conj(U) Uᵀ` on the occupied columns), `cal_energy`
    (energy from the un-mixed new `G`, residual
    `sqrt(sum|G_old-G|^2)/(2 Nsite^2)`, particle number, then linear mixing with
    `Mix`). Stop when `rest < 0.1^EPS` (`EPS` successive multiplications by
@@ -41,7 +40,13 @@ written, C `return -1`) and 1 for input errors.
 The `*_opt.dat` files are read by the Rust optimizer through the
 `InOrbital` namelist key, as in `samples/tutorial_1.3/run_uhf.sh`.
 
-Each run reuses its tenferro engine and both Green buffers. The contraction may
+Each run reuses its tenferro engine and both Green buffers. The Rust state
+stores one column-major basis in `HfState::occupied`. C's `R_SLT` and
+`L_SLT` correspond to its conjugate and transpose. The contraction applies
+the conjugation on the left. `hf::cal_energy` takes the same CPU engine
+and returns a `Result`. After the ordered trace and residual, it mixes
+the real and imaginary lanes together in a single real AXPBY operation.
+The contraction may
 sum over occupied orbitals in a different order from C's `zgemm`. The complex
 Green function, per-step energy and residual, and convergence step are checked
 against the existing independent C fixtures.
@@ -63,17 +68,19 @@ precision for these inputs.
 
 ### Orbital export contractions
 
-The anti-parallel export contracts the occupied spin blocks with a plain
-transpose. General and anti-parallel-plus-parallel output forms the product of
-the conjugated even and odd columns, then subtracts its transpose. C subtracts
+The anti-parallel export diagonalizes strided spin blocks of the Hamiltonian
+and contracts their occupied columns with a plain transpose. General and
+anti-parallel-plus-parallel output uses strided views of the even and odd
+columns of `U = conj(R_SLT)` and subtracts the product's transpose. C subtracts
 each adjacent orbital pair's contributions before accumulating. The contraction
 changes that grouping and can round differently. The existing orbital projector
 and SFMT noise comparisons pass for all ten C fixtures. An unmodified C 1.5.0
 UHF build reproduced the eight stored orbital files of the anti-parallel,
 anti-parallel-plus-parallel and general sample inputs byte for byte.
 
-The following measurements isolate orbital matrix assembly, including operand
-packing and output allocation. They exclude diagonalization and file output.
+The following measurements predate the borrowed views in #1404. They isolate
+orbital matrix assembly, including operand packing and output allocation.
+They exclude diagonalization and file output.
 The test used complex synthetic inputs with half filling, Rust 1.99.1
 `test-fast`, one CPU pinned on a Linux x86_64 Xeon E5-2699 v3, and a serial
 tenferro engine. Each result is the median of seven interleaved warmed samples.

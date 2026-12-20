@@ -6,7 +6,8 @@ use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{EighOptions, LinalgOps, Uplo};
 use tenferro_tensor::{
-    DotGeneralConfig, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+    AsView, ContractionScalar, DType, DotGeneralAccumulation, DotGeneralConfig, Engine,
+    StridedSliceSpec, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::UhfError;
@@ -18,9 +19,20 @@ pub fn eigh_upper(
     n: usize,
     a: &[Complex64],
 ) -> Result<(Vec<f64>, Vec<Complex64>), UhfError> {
-    let matrix = TypedTensorView::from_col_major(&[n, n], a).map_err(UhfError::Eigensolve)?;
+    eigh_upper_strided(engine, n, n, a)
+}
+
+/// Diagonalize an n × n block starting at `a[0]`, with `ld` elements between columns.
+pub(crate) fn eigh_upper_strided(
+    engine: &mut CpuEngine,
+    n: usize,
+    ld: usize,
+    a: &[Complex64],
+) -> Result<(Vec<f64>, Vec<Complex64>), UhfError> {
+    let matrix = TypedTensorView::from_slice([n, n], [1, ld as isize], 0, a)
+        .map_err(UhfError::Eigensolve)?;
     for col in 0..n {
-        let column = &a[col * n..][..=col];
+        let column = &a[col * ld..][..=col];
         // Hermitian eigensolvers ignore the imaginary part of the diagonal.
         if !column[col].re.is_finite() || column[..col].iter().any(|z| !z.is_finite()) {
             return Err(UhfError::Eigensolve(
@@ -46,41 +58,58 @@ pub fn eigh_upper(
     Ok((values, vectors))
 }
 
-/// Compute `G = R * L` over the occupied orbital axis and write into `out`.
-/// All three buffers use column-major storage. `R` already stores the
-/// conjugated occupied eigenvectors.
+/// C stores `R_SLT = conj(U)` and `L_SLT = Uᵀ`. Both operands borrow U here.
 pub(crate) fn green_product(
     engine: &mut CpuEngine,
     rows: usize,
     occupied: usize,
-    r: &[Complex64],
-    l: &[Complex64],
+    vectors: &[Complex64],
     out: &mut [Complex64],
 ) -> tenferro_tensor::Result<()> {
-    let r = TypedTensorView::from_col_major(&[rows, occupied], r)?;
-    let l = TypedTensorView::from_col_major(&[occupied, rows], l)?;
-    occupied_product_into(engine, rows, r, l, 0, out)
+    let basis = TypedTensorView::from_col_major(&[rows, occupied], vectors)?;
+    occupied_product_into(engine, &basis, &basis, true, out)
+}
+
+/// Mix real and imaginary components independently, as for C real coefficients.
+pub(crate) fn mix_green(
+    engine: &mut CpuEngine,
+    mix: f64,
+    previous: &[Complex64],
+    current: &mut [Complex64],
+) -> tenferro_tensor::Result<()> {
+    let old = TypedTensorView::from_col_major(&[previous.len()], previous)?.as_real_view()?;
+    let mut new = TypedTensorViewMut::from_col_major(&[current.len()], current)?;
+    engine.axpby_read_into_accum(
+        ContractionScalar::F64(1.0 - mix),
+        old.into_tensor_read()?,
+        ContractionScalar::F64(mix),
+        TensorWrite::from_view(TensorViewMut::F64(new.as_real_view_mut()?)),
+    )
 }
 
 fn occupied_product_into(
     engine: &mut CpuEngine,
-    rows: usize,
-    left: TypedTensorView<'_, Complex64>,
-    right: TypedTensorView<'_, Complex64>,
-    right_axis: usize,
+    left: &TypedTensorView<'_, Complex64>,
+    right: &TypedTensorView<'_, Complex64>,
+    lhs_conj: bool,
     out: &mut [Complex64],
 ) -> tenferro_tensor::Result<()> {
+    let rows = left.shape()[0];
     let out = TypedTensorViewMut::from_col_major(&[rows, rows], out)?;
     let contract = DotGeneralConfig {
         lhs_contracting_dims: [1].into_iter().collect(),
-        rhs_contracting_dims: [right_axis].into_iter().collect(),
+        rhs_contracting_dims: [1].into_iter().collect(),
         lhs_batch_dims: Default::default(),
         rhs_batch_dims: Default::default(),
     };
-    engine.dot_general_read_into(
-        left.into_tensor_read()?,
-        right.into_tensor_read()?,
+    engine.dot_general_read_into_accum(
+        left.as_read(),
+        right.as_read(),
         &contract,
+        DotGeneralAccumulation {
+            lhs_conj,
+            ..DotGeneralAccumulation::overwrite(DType::C64)?
+        },
         TensorWrite::from_view(TensorViewMut::C64(out)),
     )
 }
@@ -96,28 +125,28 @@ pub(crate) fn orbital_pair_product(
     let mut out = vec![Complex64::ZERO; rows * rows];
     if occupied != 0 {
         let shape = [rows, occupied];
-        let lhs = TypedTensorView::from_col_major(&shape, &left[..rows * occupied])?;
-        let rhs = TypedTensorView::from_col_major(&shape, &right[..rows * occupied])?;
-        occupied_product_into(engine, rows, lhs, rhs, 1, &mut out)?;
+        let lhs = TypedTensorView::from_col_major(&shape, left)?;
+        let rhs = TypedTensorView::from_col_major(&shape, right)?;
+        occupied_product_into(engine, &lhs, &rhs, false, &mut out)?;
     }
     Ok(out)
 }
 
-/// The general-orbital export pairs conjugated adjacent eigenvectors.
+/// The general export pairs adjacent columns of `conj(R_SLT) = U`.
 pub(crate) fn antisymmetric_orbital_pair_product(
     engine: &mut CpuEngine,
     rows: usize,
     pairs: usize,
     vectors: &[Complex64],
 ) -> tenferro_tensor::Result<Vec<Complex64>> {
-    let mut even = Vec::with_capacity(rows * pairs);
-    let mut odd = Vec::with_capacity(rows * pairs);
-    for pair in vectors[..2 * rows * pairs].chunks_exact(2 * rows) {
-        let (u, v) = pair.split_at(rows);
-        even.extend(u.iter().map(|z| z.conj()));
-        odd.extend(v.iter().map(|z| z.conj()));
+    let mut out = vec![Complex64::ZERO; rows * rows];
+    if pairs == 0 {
+        return Ok(out);
     }
-    let mut out = orbital_pair_product(engine, rows, pairs, &even, &odd)?;
+    let basis = TypedTensorView::from_col_major(&[rows, 2 * pairs], vectors)?;
+    let even = basis.slice_axis_view(1, StridedSliceSpec::new(0, None, 2))?;
+    let odd = basis.slice_axis_view(1, StridedSliceSpec::new(1, None, 2))?;
+    occupied_product_into(engine, &even, &odd, false, &mut out)?;
     // C subtracts the two products of each pair before summing. Contract the
     // even/odd columns once and subtract its transpose, preserving skew symmetry.
     for col in 0..rows {
@@ -146,8 +175,9 @@ mod tests {
             .collect();
         let mut engine = CpuEngine::serial();
         let ap = orbital_pair_product(&mut engine, rows, pairs, &vectors, &vectors[8..]).unwrap();
-        let general =
-            antisymmetric_orbital_pair_product(&mut engine, rows, pairs, &vectors).unwrap();
+        // The C formula below consumes R_SLT. Rust keeps U = conj(R_SLT).
+        let basis: Vec<_> = vectors.iter().map(|z| z.conj()).collect();
+        let general = antisymmetric_orbital_pair_product(&mut engine, rows, pairs, &basis).unwrap();
         for j in 0..rows {
             for i in 0..rows {
                 let p = i + rows * j;
@@ -172,6 +202,62 @@ mod tests {
         assert!(empty
             .into_iter()
             .all(|z| z == Complex64::ZERO && z.re.is_sign_positive() && z.im.is_sign_positive()));
+    }
+
+    #[test]
+    fn green_conjugates_the_left_basis_and_mixes_each_lane() {
+        let mut engine = CpuEngine::serial();
+        // Rectangular occupied basis with complex off-diagonal products.
+        let basis = [
+            Complex64::I,
+            Complex64::ONE,
+            Complex64::new(-1.0, 2.0),
+            Complex64::new(1.0, 2.0),
+            -Complex64::I,
+            Complex64::new(2.0, 1.0),
+        ];
+        let mut g = [Complex64::new(f64::NAN, f64::NAN); 9];
+        green_product(&mut engine, 3, 2, &basis, &mut g).unwrap();
+        let mut expected = [Complex64::ZERO; 9];
+        for j in 0..3 {
+            for i in 0..3 {
+                let index = i + 3 * j;
+                expected[index] = basis[i].conj() * basis[j] + basis[i + 3].conj() * basis[j + 3];
+                // Two products of entries with magnitude below three, then a sum.
+                assert!((g[index] - expected[index]).norm() <= 64.0 * f64::EPSILON);
+            }
+        }
+        let previous = [Complex64::new(-0.25, 1.75); 9];
+        mix_green(&mut engine, 0.25, &previous, &mut g).unwrap();
+        for (z, value) in g.iter().zip(expected) {
+            let mixed = 0.75 * previous[0] + 0.25 * value;
+            assert!((*z - mixed).norm() <= 64.0 * f64::EPSILON);
+        }
+        // Zero times a nonfinite lane must not contaminate its finite neighbor.
+        let mut z = [Complex64::new(2.0, f64::INFINITY)];
+        mix_green(&mut engine, 0.0, &previous[..1], &mut z).unwrap();
+        assert!((z[0].re - previous[0].re).abs() <= f64::EPSILON);
+        assert!(z[0].im.is_nan());
+    }
+
+    #[test]
+    fn spin_block_ignores_the_other_spin_and_checks_the_strided_upper_triangle() {
+        let mut engine = CpuEngine::serial();
+        let mut ham = [Complex64::new(f64::NAN, f64::NAN); 16];
+        // Upper triangle of the down block is [[2, i], [_, 2]].
+        ham[10] = Complex64::new(2.0, f64::NAN);
+        ham[14] = Complex64::I;
+        ham[15] = 2.0.into();
+        let (ev, _) = eigh_upper_strided(&mut engine, 2, 4, &ham[10..]).unwrap();
+        for (got, want) in ev.iter().zip([1.0, 3.0]) {
+            // Well-separated eigenvalues of a block with norm three.
+            assert!((got - want).abs() <= 32.0 * f64::EPSILON);
+        }
+        ham[14] = Complex64::new(0.0, f64::NAN);
+        assert!(matches!(
+            eigh_upper_strided(&mut engine, 2, 4, &ham[10..]),
+            Err(UhfError::Eigensolve(_))
+        ));
     }
 
     #[test]
