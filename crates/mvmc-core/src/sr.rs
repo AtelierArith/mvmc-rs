@@ -7,8 +7,6 @@
 //! factorization reports LAPACK's INFO and never substitutes. Diagonal stabilization is
 //! applied during matrix construction, before factorisation.
 
-#![allow(clippy::needless_range_loop)]
-
 pub mod accumulator;
 pub mod cg;
 pub mod observer;
@@ -20,7 +18,8 @@ use num_complex::Complex64;
 
 use crate::c_timer::CTimer;
 use crate::output_files::SrInfoRow;
-use crate::state::VmcOptimizationState;
+use crate::state::{SROptData, VmcOptimizationState};
+use tenferro::RealView;
 
 /// Select the actual component flag, as C's stcOptInit does. OptTrans weights
 /// carry their own real-component flags (#676); no remapping happens here.
@@ -59,81 +58,12 @@ pub fn stochastic_opt_real_with_sr_info_timed<const TIMED: bool>(
     timer: &mut CTimer<TIMED>,
     sr_info: &mut Option<SrInfoRow>,
 ) -> i32 {
-    let n_proj = data.projection_layout().n_proj;
-    let n_para = data.count_variational_parameters();
-    if n_para == 0 {
-        observer::not_solved(
-            data,
-            observer::DirectMode::Real,
-            observer::NotSolvedReason::NoParameters,
-        );
-        return 0;
-    }
-    data.ensure_optimization_flags(n_para);
-
-    let sr_opt_size = state.sr_opt.sr_opt_size;
-    if !state.sr_opt.sr_opt_oo_real.is_empty() {
-        // Real fast-path: SROptOO_real lives in the dedicated real buffer.
-        timer.start(50);
-        let (s_diag, smat_to_para_idx) = collect_active_real(data, state, n_para, sr_opt_size);
-        timer.stop(50);
-        if smat_to_para_idx.is_empty() {
-            observer::not_solved(
-                data,
-                observer::DirectMode::Real,
-                observer::NotSolvedReason::NoActiveComponents,
-            );
-            return 0;
-        }
-        let n_smat = smat_to_para_idx.len();
-        timer.start(51);
-        timer.start(56);
-        let mut s = vec![0.0_f64; n_smat * n_smat];
-        let mut g = vec![0.0_f64; n_smat];
-        tenferro::assemble_s_g(
-            &tenferro::SrAssembleInput {
-                oo: tenferro::RealView::Real(&state.sr_opt.sr_opt_oo_real),
-                ho: tenferro::RealView::Real(&state.sr_opt.sr_opt_ho_real),
-                map: &smat_to_para_idx,
-                ld: sr_opt_size,
-                offset: 1,
-                sta_del: data.modpara.dsr_opt_sta_del,
-                step_dt: data.modpara.dsr_opt_step_dt,
-            },
-            &mut s,
-            &mut g,
-        );
-        timer.stop(56);
-        timer.start(57);
-        let observation =
-            observer::before_solve(data, &s, &g, &smat_to_para_idx, observer::DirectMode::Real);
-        let result = tenferro::shared().cholesky_solve(&s, &mut g, n_smat);
-        observer::after_solve(observation, &g, &result);
-        timer.stop(57);
-        timer.stop(51);
-        if result.is_err() {
-            return 1;
-        }
-        *sr_info = Some(direct_real_sr_info(
-            data,
-            &s_diag,
-            &smat_to_para_idx,
-            &g,
-            n_para,
-        ));
-        timer.start(52);
-        apply_parameter_update(data, &smat_to_para_idx, &g, n_proj);
-        timer.stop(52);
-        0
-    } else {
-        stochastic_opt_complex_with_sr_info_timed(data, state, timer, sr_info)
-    }
+    direct_step(data, state, timer, sr_info, SrMode::Real)
 }
 
 /// Complex-mode SR step. The `O† O` matrix lives in
 /// `sr_opt_oo` with logical leading dimension `2 * sr_opt_size`; the
-/// upstream code only uses the real diagonal/off-diagonal block of
-/// `(2*i, 2*j)` for the SR matrix entries.
+/// system is assembled from the real parts of both component derivatives.
 pub fn stochastic_opt_complex(data: &mut ExpertModeData, state: &mut VmcOptimizationState) -> i32 {
     stochastic_opt_complex_timed(data, state, &mut CTimer::<false>::new())
 }
@@ -154,112 +84,149 @@ pub fn stochastic_opt_complex_with_sr_info_timed<const TIMED: bool>(
     timer: &mut CTimer<TIMED>,
     sr_info: &mut Option<SrInfoRow>,
 ) -> i32 {
-    let n_proj = data.projection_layout().n_proj;
+    direct_step(data, state, timer, sr_info, SrMode::Complex)
+}
+
+/// Storage layout for direct and sampled SR moments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrMode {
+    /// One derivative per real parameter.
+    Real,
+    /// Two derivatives per parameter, in real/imaginary order.
+    Complex,
+}
+
+impl SrMode {
+    fn width(self) -> usize {
+        match self {
+            Self::Real => 1,
+            Self::Complex => 2,
+        }
+    }
+
+    /// Index in the alternating real/imaginary parameter flags and direct SR report.
+    fn component(self, index: usize) -> usize {
+        match self {
+            Self::Real => 2 * index,
+            Self::Complex => index,
+        }
+    }
+
+    /// The SR system uses only the real parts, including for complex moments.
+    fn moments(self, sr: &SROptData) -> (RealView<'_>, RealView<'_>) {
+        match self {
+            Self::Real => (
+                RealView::Real(&sr.sr_opt_oo_real),
+                RealView::Real(&sr.sr_opt_ho_real),
+            ),
+            Self::Complex => (
+                RealView::ReOfComplex(&sr.sr_opt_oo),
+                RealView::ReOfComplex(&sr.sr_opt_ho),
+            ),
+        }
+    }
+
+    fn apply_update(self, data: &mut ExpertModeData, mapping: &[usize], solution: &[f64]) {
+        let n_proj = data.projection_layout().n_proj;
+        for (&index, &value) in mapping.iter().zip(solution) {
+            let component = self.component(index);
+            let (re, im) = if component.is_multiple_of(2) {
+                (value, 0.0)
+            } else {
+                (0.0, value)
+            };
+            update_parameter_value(data, component / 2, re, im, n_proj);
+        }
+    }
+}
+
+fn direct_step<const TIMED: bool>(
+    data: &mut ExpertModeData,
+    state: &VmcOptimizationState,
+    timer: &mut CTimer<TIMED>,
+    sr_info: &mut Option<SrInfoRow>,
+    requested: SrMode,
+) -> i32 {
     let n_para = data.count_variational_parameters();
     if n_para == 0 {
-        observer::not_solved(
-            data,
-            observer::DirectMode::Complex,
-            observer::NotSolvedReason::NoParameters,
-        );
+        observer::not_solved(data, requested, observer::NotSolvedReason::NoParameters);
         return 0;
     }
     data.ensure_optimization_flags(n_para);
+    // A real caller can also provide moments in the complex workspace.
+    let mode = match requested {
+        SrMode::Real if state.sr_opt.sr_opt_oo_real.is_empty() => SrMode::Complex,
+        _ => requested,
+    };
+    let offset = mode.width();
+    let ld = offset * state.sr_opt.sr_opt_size;
+    let (oo, ho) = mode.moments(&state.sr_opt);
 
     timer.start(50);
-    let sr_opt_size = state.sr_opt.sr_opt_size;
-    let lda_oo = 2 * sr_opt_size;
-    let mut s_diag = vec![0.0_f64; 2 * n_para];
-    // C stcopt.c:83 `omp parallel for` over `pi`: one producer per element.
-    crate::threading::for_each_mut(&mut s_diag, 3, |pi, value| {
-        let oo_idx_diag = (pi + 2) * lda_oo + (pi + 2);
-        let oo_idx_0 = pi + 2;
-        if oo_idx_diag < state.sr_opt.sr_opt_oo.len() && oo_idx_0 < state.sr_opt.sr_opt_oo.len() {
-            *value = state.sr_opt.sr_opt_oo[oo_idx_diag].re
-                - state.sr_opt.sr_opt_oo[oo_idx_0].re.powi(2);
+    // C stcopt.c:83 assigns one iteration to each stored component.
+    let mut diagonal = vec![0.0; offset * n_para];
+    crate::threading::for_each_mut(&mut diagonal, 3, |pi, variance| {
+        let idx = pi + offset;
+        if let (Some(second), Some(mean)) = (oo.get(idx * ld + idx), oo.get(idx)) {
+            *variance = second - mean.powi(2);
         }
     });
-    let s_diag_max = if s_diag.iter().any(|v| v.is_nan()) {
+    // Real storage omits imaginary components whose zero variances participate in the cut.
+    let initial = if mode == SrMode::Real {
+        0.0
+    } else {
+        f64::NEG_INFINITY
+    };
+    let max = if diagonal.iter().any(|x| x.is_nan()) {
         f64::NAN
     } else {
-        s_diag.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        diagonal.iter().copied().fold(initial, f64::max)
     };
-    let cut = s_diag_max * data.modpara.dsr_opt_red_cut;
-
-    let mut smat_to_para_idx: Vec<usize> = Vec::new();
-    for pi in 0..(2 * n_para) {
-        let opt = component_is_optimized(data, pi);
-        if !opt {
+    let cut = max * data.modpara.dsr_opt_red_cut;
+    let mut mapping = Vec::new();
+    for (index, &variance) in diagonal.iter().enumerate() {
+        if !component_is_optimized(data, mode.component(index)) || variance < cut {
             continue;
         }
-        if s_diag[pi] < cut {
-            continue;
-        }
-        smat_to_para_idx.push(pi);
+        mapping.push(index);
     }
-    let n_smat = smat_to_para_idx.len();
     timer.stop(50);
-    if n_smat == 0 {
-        observer::not_solved(
-            data,
-            observer::DirectMode::Complex,
-            observer::NotSolvedReason::NoActiveComponents,
-        );
+    let n = mapping.len();
+    if n == 0 {
+        observer::not_solved(data, mode, observer::NotSolvedReason::NoActiveComponents);
         return 0;
     }
 
     timer.start(51);
     timer.start(56);
-    let mut s = vec![0.0_f64; n_smat * n_smat];
-    let mut g = vec![0.0_f64; n_smat];
+    let mut s = vec![0.0; n * n];
+    let mut g = vec![0.0; n];
     tenferro::assemble_s_g(
         &tenferro::SrAssembleInput {
-            oo: tenferro::RealView::ReOfComplex(&state.sr_opt.sr_opt_oo),
-            ho: tenferro::RealView::ReOfComplex(&state.sr_opt.sr_opt_ho),
-            map: &smat_to_para_idx,
-            ld: lda_oo,
-            offset: 2,
+            oo,
+            ho,
+            map: &mapping,
+            ld,
+            offset,
             sta_del: data.modpara.dsr_opt_sta_del,
             step_dt: data.modpara.dsr_opt_step_dt,
         },
         &mut s,
         &mut g,
     );
-
     timer.stop(56);
     timer.start(57);
-    let observation = observer::before_solve(
-        data,
-        &s,
-        &g,
-        &smat_to_para_idx,
-        observer::DirectMode::Complex,
-    );
-    let result = tenferro::shared().cholesky_solve(&s, &mut g, n_smat);
+    let observation = observer::before_solve(data, &s, &g, &mapping, mode);
+    let result = tenferro::shared().cholesky_solve(&s, &mut g, n);
     observer::after_solve(observation, &g, &result);
     timer.stop(57);
     timer.stop(51);
     if result.is_err() {
         return 1;
     }
-    *sr_info = Some(direct_complex_sr_info(
-        data,
-        &s_diag,
-        &smat_to_para_idx,
-        &g,
-        n_para,
-    ));
+    *sr_info = Some(direct_sr_info(data, mode, &diagonal, &mapping, &g));
     timer.start(52);
-    for (si, &pi) in smat_to_para_idx.iter().enumerate() {
-        let r = g[si];
-        if pi % 2 == 0 {
-            let para_idx = pi / 2;
-            update_parameter_value(data, para_idx, r, 0.0, n_proj);
-        } else {
-            let para_idx = (pi - 1) / 2;
-            update_parameter_value(data, para_idx, 0.0, r, n_proj);
-        }
-    }
+    mode.apply_update(data, &mapping, &g);
     timer.stop(52);
     0
 }
@@ -275,114 +242,52 @@ fn largest_magnitude(solution: &[f64]) -> (f64, usize) {
     (solution[imax], imax)
 }
 
-/// Row for the complex layout: C index space is `0..2*NPara` (`stcopt.c:60-157`).
-fn direct_complex_sr_info(
+/// C reports each real and imaginary component, including the implicit zeros
+/// in a real solve. Preserve the strict comparisons and the first maximum.
+fn direct_sr_info(
     data: &ExpertModeData,
-    s_diag: &[f64],
-    smat_to_para_idx: &[usize],
+    mode: SrMode,
+    diagonal: &[f64],
+    mapping: &[usize],
     solution: &[f64],
-    n_para: usize,
 ) -> SrInfoRow {
-    let s_max = s_diag
-        .iter()
-        .copied()
-        .fold(s_diag[0], |m, v| if v > m { v } else { m });
-    let s_min = s_diag
-        .iter()
-        .copied()
-        .fold(s_diag[0], |m, v| if v < m { v } else { m });
+    let n_para = diagonal.len() / mode.width();
+    let variance = |component: usize| match mode {
+        SrMode::Real if component % 2 == 1 => 0.0,
+        SrMode::Real => diagonal[component / 2],
+        SrMode::Complex => diagonal[component],
+    };
+    let mut s_max = diagonal[0];
+    let mut s_min = diagonal[0];
+    for pi in 1..2 * n_para {
+        let v = variance(pi);
+        if v > s_max {
+            s_max = v;
+        }
+        if v < s_min {
+            s_min = v;
+        }
+    }
     let cut = s_max * data.modpara.dsr_opt_red_cut;
     let (mut opt_num, mut cut_num) = (0, 0);
-    for (pi, &diag) in s_diag.iter().enumerate() {
+    for pi in 0..2 * n_para {
         if !component_is_optimized(data, pi) {
             opt_num += 1;
-        } else if diag < cut {
+        } else if variance(pi) < cut {
             cut_num += 1;
         }
     }
     let (r_max, imax) = largest_magnitude(solution);
     SrInfoRow {
         n_para: n_para as i64,
-        n_smat: smat_to_para_idx.len() as i64,
+        n_smat: mapping.len() as i64,
         opt_num,
         cut_num,
         s_diag_max: s_max,
         s_diag_min: s_min,
         r_max,
-        i_max: smat_to_para_idx[imax] as i64,
+        i_max: mode.component(mapping[imax]) as i64,
         cg_info: None,
-    }
-}
-
-/// Row for the real fast path. C expands the real matrix into the complex
-/// layout (index `2*pi` real, `2*pi+1` imaginary with zero variance).
-fn direct_real_sr_info(
-    data: &ExpertModeData,
-    s_diag: &[f64],
-    smat_to_para_idx: &[usize],
-    solution: &[f64],
-    n_para: usize,
-) -> SrInfoRow {
-    let expanded: Vec<f64> = s_diag.iter().flat_map(|&v| [v, 0.0]).collect();
-    let doubled: Vec<usize> = smat_to_para_idx.iter().map(|&pi| 2 * pi).collect();
-    direct_complex_sr_info(data, &expanded, &doubled, solution, n_para)
-}
-
-fn collect_active_real(
-    data: &ExpertModeData,
-    state: &VmcOptimizationState,
-    n_para: usize,
-    sr_opt_size: usize,
-) -> (Vec<f64>, Vec<usize>) {
-    let mut s_diag = vec![0.0_f64; n_para];
-    crate::threading::for_each_mut(&mut s_diag, 3, |pi, value| {
-        let idx_diag = (pi + 1) * sr_opt_size + (pi + 1);
-        let idx_0 = pi + 1;
-        if idx_diag < state.sr_opt.sr_opt_oo_real.len() && idx_0 < state.sr_opt.sr_opt_oo_real.len()
-        {
-            *value =
-                state.sr_opt.sr_opt_oo_real[idx_diag] - state.sr_opt.sr_opt_oo_real[idx_0].powi(2);
-        }
-    });
-    select_active_real(data, n_para, s_diag)
-}
-
-/// The active-component selection of the real direct SR (`stcopt.c` redundancy cut) from the
-/// component variances `s_diag`.
-fn select_active_real(
-    data: &ExpertModeData,
-    n_para: usize,
-    s_diag: Vec<f64>,
-) -> (Vec<f64>, Vec<usize>) {
-    // Julia's real-to-complex layout includes zero imaginary variances.
-    let s_diag_max = if s_diag.iter().any(|v| v.is_nan()) {
-        f64::NAN
-    } else {
-        s_diag.iter().copied().fold(0.0_f64, f64::max)
-    };
-    let cut = s_diag_max * data.modpara.dsr_opt_red_cut;
-    let mut smat_to_para_idx: Vec<usize> = Vec::new();
-    for pi in 0..n_para {
-        let opt_real = component_is_optimized(data, 2 * pi);
-        if !opt_real {
-            continue;
-        }
-        if s_diag[pi] < cut {
-            continue;
-        }
-        smat_to_para_idx.push(pi);
-    }
-    (s_diag, smat_to_para_idx)
-}
-
-fn apply_parameter_update(
-    data: &mut ExpertModeData,
-    smat_to_para_idx: &[usize],
-    g: &[f64],
-    n_proj: usize,
-) {
-    for (si, &pi) in smat_to_para_idx.iter().enumerate() {
-        update_parameter_value(data, pi, g[si], 0.0, n_proj);
     }
 }
 
@@ -497,6 +402,33 @@ mod original_parameter_delta_tests {
 mod tests {
     use super::*;
     use mvmc_expert_parsers::OrbitalTerm;
+
+    #[test]
+    fn real_info_counts_zero_imaginary_variances_and_keeps_first_maximum() {
+        let mut data = ExpertModeData::new();
+        data.modpara.dsr_opt_red_cut = 0.5;
+        data.optimization_flags = vec![0, 1, 1, 0, 1, 1];
+        let row = direct_sr_info(&data, SrMode::Real, &[2., 5., 5.], &[1, 2], &[-3., 3.]);
+        assert_eq!(
+            (row.n_para, row.n_smat, row.opt_num, row.cut_num),
+            (3, 2, 2, 2)
+        );
+        assert_eq!(row.i_max, 2);
+        assert!((row.r_max + 3.).abs() <= f64::EPSILON);
+        assert!(row.s_diag_min.abs() <= f64::EPSILON);
+        assert!((row.s_diag_max - 5.).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn direct_info_keeps_c_comparison_order_for_nan() {
+        let data = ExpertModeData::new();
+        let info = |diagonal: &[f64]| direct_sr_info(&data, SrMode::Complex, diagonal, &[0], &[1.]);
+        let first = info(&[f64::NAN, 2.]);
+        assert!(first.s_diag_min.is_nan() && first.s_diag_max.is_nan());
+        let later = info(&[2., f64::NAN]);
+        assert!((later.s_diag_min - 2.).abs() <= f64::EPSILON);
+        assert!((later.s_diag_max - 2.).abs() <= f64::EPSILON);
+    }
 
     #[test]
     fn rbm_sr_updates_preserve_unmapped_declared_slots_and_following_slater_offset() {

@@ -89,14 +89,15 @@ $$
 > - C: `StochasticOpt` (cut, diag shift via `stcOptInit`, solve, update) — `extern/mVMC-1.4.0/src/mVMC/stcopt.c:33`
 > - C: `stcOptInit` (builds $S$ and $g$) — `extern/mVMC-1.4.0/src/mVMC/stcopt_dposv.c:53`
 > - C: `stcOptMain` (LAPACK `dposv`) — `extern/mVMC-1.4.0/src/mVMC/stcopt_dposv.c:33`
-> - Rust: `stochastic_opt_real_timed` — `crates/mvmc-core/src/sr.rs:44`
-> - Rust: `stochastic_opt_complex_timed` — `crates/mvmc-core/src/sr.rs:147`
-> - Rust: `assemble_s_g` (S and g assembly, real and complex layouts) — `crates/mvmc-core/src/sr/tenferro.rs:108`
-> - Rust: `collect_active_real` — `crates/mvmc-core/src/sr.rs:340`
-> - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:27`
-> - Rust: `cholesky_solve` (`TenferroSr`, LAPACK INFO on failure) — `crates/mvmc-core/src/sr/tenferro.rs:317`
-> - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:418`
-> - 整合性: `S[idx] = OO[(pi+2)*(2*size)+(pj+2)].re - OO[pi+2].re*OO[pj+2].re` および `S[ii] *= 1+DSROptStaDel`(`stcopt_dposv.c:69-74`)、`g[si] = -DSROptStepDt*2.0*(HO[pi+2].re - HO[0].re*OO[pi+2].re)`(`stcopt_dposv.c:81`)です。Rust の `build_s_g_complex` は同じ式を同じ順序で評価します(実モードではインデックスオフセットが2ではなく1)。実モードでは C は実行列を虚部ゼロの複素配置に埋め込むため、$S_{\max}$ にはゼロの虚部分散が含まれます。Rust の `collect_active_real` も同じ理由で `0.0` から畳み込みます。Rust は LAPACK の `dpotrf_`/`dpotrs_`(上三角のコレスキー分解。`sr.rs:45-52` で宣言)で解き、C は `dposv('U')` を使います。$S$ が正定値でない場合、Rust は更新を拒否し(`cholesky_solve` が `Err` を返す)、C は `dposv` の `info` を返します。C が直接ソルバー向けに書き出す $\texttt{zvo\_SRinfo.dat}$ の行(`stcopt.c:157`)は、Rust では書き出し**ません**([9](09-output-files.md))。
+> - Rust: `stochastic_opt_real_timed` — `crates/mvmc-core/src/sr.rs:43`
+> - Rust: `stochastic_opt_complex_timed` — `crates/mvmc-core/src/sr.rs:72`
+> - Rust: `direct_step` — `crates/mvmc-core/src/sr.rs:143`
+> - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:26`
+> - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:117`
+> - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:436`
+> - Rust: `direct_sr_info` — `crates/mvmc-core/src/sr.rs:247`
+> - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:314`
+> - 整合性: 実数と複素数で共通の `direct_step` が最適化対象を選び、`assemble_s_g` が $S'$ と $g$ を組み立てます。先頭の定数成分を実数では1個、複素数では2個飛ばします。実数モードの最大分散には、C が虚部に埋めるゼロも含めます。tenferro で $S'=LL^T$ と分解し、2回の三角求解を行います。分解が失敗すると、オブザーバーに最初の失敗位置を記録し、パラメータを維持します。求解に成功すると、直接法の行を `zvo_SRinfo.dat` に出力します（[9.4](09-output-files.md#94-ソルバー情報-zvo_srinfodat)）。
 
 ## 5.3 $\mathrm{OO}$ と $\mathrm{HO}$ の累積と `NStore` オプション
 
@@ -134,7 +135,7 @@ $$
 S'x=\frac1W\sum_s O^{(s)}\big(O^{(s)T}x\big)\;-\;\langle O\rangle\,\big(\langle O\rangle\!\cdot\!x\big)\;+\;\texttt{DSROptStaDel}\;\mathrm{diag}(S)\,x ,
 $$
 
-(複素モードではサンプル行列が実部と虚部に分かれ、`dgemv` が2組になります。ベクトルは $2N_{\rm para}$ 個の実要素を持ちます)。
+複素モードでは、サンプル行列の実部と虚部にこの積を個別に適用します。カット前のベクトルは実数 $2N_{\rm para}$ 成分です。
 標準的な CG 漸化式で $S'x=g$ を解きます。
 
 $$
@@ -174,10 +175,7 @@ $10^{-10}$ 未満のとき、または射影パラメータや Slater パラメ�
 
 カットと力は直接ソルバーと同一です([5.2](#52-sr方程式))。カットに使う対角要素は
 $\mathrm{OO}_{aa}-\mathrm{OO}_{0a}^2$ です。CG の状態値(反復回数、または負の失敗コード)は `zvo_SRinfo.dat` の最終列に出力されます。
-Rust では CG に対して `NSplitSize = 1` のみサポートされます(グループ CG は C で未定義)([7.5](07-input-files.md#75-サポートされる入力と拒否される入力))。
-SR-CG は負の `DSROptStepDt`(対角化モード)と組み合わせられません。C 1.4.0 は中断するため、この入力は拒否されます。
-活性集合が空($n_S=0$)のとき C 1.4.0 は $-(0+1)$ を報告して既定では中断し、`r[0]` を範囲外で読みます。
-Rust はこのステップを厳密な何もしない処理として飛ばします([11.3](11-compatibility.md#113-cリファレンスとの既知の相違))。
+C 1.5.0 と同様、CG には `NSplitSize = 1` と非負の `DSROptStepDt` が必要です。活性集合が空 ($n_S=0$) の場合、全ランクで求解と更新を省略します。警告は1度だけ表示し、`zvo_SRinfo.dat` に最大増分 0、添字 −1、状態値 0 を出力します。
 
 > **実装**
 > - C: `StochasticOptCG` (wrapper selecting real/complex) — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg.c:56`
@@ -187,12 +185,15 @@ Rust はこのステップを厳密な何もしない処理として飛ばしま
 > - C: `fn_operate_by_S` — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:598`
 > - C: `fn_StochasticOptCG_Init` — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:670`
 > - C: `fn_Rescale4SRCG` — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:772`
-> - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:201`
-> - Rust: `solve_variant_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:623`
-> - Rust: `apply_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:897`
-> - Rust: `sequential_dot` — `crates/mvmc-core/src/sr/cg.rs:492`
-> - Rust: `SampledSrOperator` — `crates/mvmc-core/src/sr/cg.rs:538`
-> - 整合性: ここは演算順序が最も重要になる箇所です。C は `cg_thresh = DSROptCGTol*DSROptCGTol * (double)nSmat * (double)nSmat`(`stcopt_cg_impl.c:492`)を計算し、漸化式は `beta = xdot(r,r)/delta; delta = beta*delta;` です。古い $\delta$ は $r\!\cdot\!r$ で置き換えられ*ません*(`stcopt_cg_impl.c:565-575`)。Rust は両方を再現します(`crates/mvmc-core/src/sr/cg.rs:346`、`crates/mvmc-core/src/sr/cg.rs:387`: "C:336 rounds the quotient and then multiplies it by the old norm")。内積は BLAS の `ddot` ではなく逐次(`sequential_dot`)で、積は C と同じ `dgemv` の組を使います。このため CG は FMA と縮約順序に敏感であり、打ち切られた CG の結果はビット単位の整合ではなく許容誤差のゲートで検証します。
+> - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:199`
+> - Rust: `solve_variant_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:631`
+> - Rust: `apply_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:819`
+> - Rust: `sequential_dot` — `crates/mvmc-core/src/sr/cg.rs:497`
+> - Rust: `SampledSrOperator` — `crates/mvmc-core/src/sr/cg.rs:545`
+> - Rust: `cg_local_product` — `crates/mvmc-core/src/sr/tenferro.rs:476`
+> - Rust: `cg_axpby` — `crates/mvmc-core/src/sr/tenferro.rs:235`
+> - Rust: `cg_divide` — `crates/mvmc-core/src/sr/tenferro.rs:254`
+> - 整合性: 内積は `sequential_dot` で順に加算します。通常の CG は $\beta$ の丸め後に $\delta$ を掛け、DiagScale は新しい内積を使います。20反復ごとに残差を再計算します。各ランクで tenferro の2段の縮約によりサンプル積を求め、MPI で合算した後、重み、平均、対角シフトを反映します。ベクトル更新と対角前処理は128成分以上で tenferro の `axpby_read_into_accum` と `div_read_into` を使います。短いベクトルにはスカラー演算を使います。
 > - 整合性: 対角シフトは、行列を修正するのではなく `z += sdiag[si]*DSROptStaDel*x[si]`(`stcopt_cg_impl.c:662`)として現れます。$\langle O\rangle\cdot x$ には `xdot` を使います。サンプル積の MPI 縮約は、大域的な重み、平均、シフトの補正より前に行われます(`apply_with_reducer` のドキュメント)。
 
 ## 5.5 最適化ループと最終平均ウィンドウ

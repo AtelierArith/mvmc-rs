@@ -1,6 +1,7 @@
 //! Sampled SR-CG: the C 1.4.0 `StochasticOptCG` step and its CG solvers.
 
 use super::tenferro::{cg_axpby, cg_divide};
+use super::SrMode;
 use crate::output_files::{RunFiles, SrInfoRow};
 use crate::{reducer::Reducer, ExpertModeData, VmcOptimizationState};
 use std::io;
@@ -157,8 +158,7 @@ struct SlaterRescale {
 /// `None` where C `Rescale4SRCG` returns without rescaling.
 fn slater_rescale(
     data: &ExpertModeData,
-    oo: &[f64],
-    size: usize,
+    variance: &[f64],
     offset: usize,
     n_para: usize,
 ) -> Option<SlaterRescale> {
@@ -170,12 +170,8 @@ fn slater_rescale(
     if n_proj == 0 || n_proj >= n_para || n_slater == 0 {
         return None;
     }
-    // r[pi] = OO[pi+OFFSET] - O[pi+OFFSET]^2: the diagonal of S, before the cut.
-    let r: Vec<f64> = (0..offset * n_para)
-        .map(|pi| oo[size + pi + offset] - oo[pi + offset] * oo[pi + offset])
-        .collect();
-    let proj_max = get_absmax(0, offset * n_proj, &r);
-    let mut slater_max = get_absmax(offset * slt_start, offset * slt_end, &r);
+    let proj_max = get_absmax(0, offset * n_proj, variance);
+    let mut slater_max = get_absmax(offset * slt_start, offset * slt_end, variance);
     if proj_max < 1e-10 {
         return None;
     }
@@ -216,10 +212,14 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
     reducer: &R,
     warned_no_active: &mut bool,
 ) -> io::Result<i32> {
-    let n_proj = data.projection_layout().n_proj;
     let n_para = data.count_variational_parameters();
     let complex = crate::run::get_all_complex_flag(data).map_err(io::Error::other)?;
-    let offset = if complex { 2 } else { 1 };
+    let mode = if complex {
+        SrMode::Complex
+    } else {
+        SrMode::Real
+    };
+    let offset = mode.width();
     let full = offset * n_para;
     if full == 0 {
         return Err(io::Error::new(
@@ -227,44 +227,33 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
             "SR-CG requires a nonempty parameter variance array",
         ));
     }
-    if data.optimization_flags.is_empty() {
-        data.optimization_flags = vec![1; 2 * n_para];
-    }
+    data.ensure_optimization_flags(n_para);
     let root = reducer.rank() == 0;
     let size = offset * state.sr_opt.sr_opt_size;
-    let mut oo: Vec<f64> = if complex {
-        state.sr_opt.sr_opt_oo.iter().map(|z| z.re).collect()
-    } else {
-        state.sr_opt.sr_opt_oo_real.clone()
-    };
-    let mut ho: Vec<f64> = if complex {
-        state.sr_opt.sr_opt_ho.iter().map(|z| z.re).collect()
-    } else {
-        state.sr_opt.sr_opt_ho_real.clone()
-    };
-    // stcopt_cg.c:58-65: RescaleSmat rescales the averaged operands, the stored
-    // samples (below) and the Slater parameters before StochasticOptCG.
+    // CG needs only the leading means and second moments, even when OO has
+    // enough space for the full direct solver matrix.
+    let (oo, ho) = mode.moments(&state.sr_opt);
+    let mut variance: Vec<f64> = (offset..offset + full)
+        .map(|idx| oo.get(size + idx).unwrap_or(0.0) - oo.get(idx).unwrap_or(0.0).powi(2))
+        .collect();
+    // stcopt_cg.c:58-65 rescales the moments, derivatives, stored samples
+    // and Slater parameters. Keep the averaged inputs borrowed and unmodified.
     let rescale = if data.modpara.rescale_smat {
-        slater_rescale(data, &oo, size, offset, n_para)
+        slater_rescale(data, &variance, offset, n_para)
     } else {
         None
     };
-    if let Some(rescale) = &rescale {
-        for i in rescale.components.clone() {
-            oo[size + i + offset] *= rescale.oo_ratio;
-            oo[i + offset] *= rescale.o_ratio;
-            ho[i + offset] *= rescale.o_ratio;
+    if let Some(r) = &rescale {
+        for pi in r.components.clone() {
+            let idx = pi + offset;
+            // Rescale before subtracting the squared mean, as in C.
+            let mean = oo.at(idx) * r.o_ratio;
+            variance[pi] = oo.at(size + idx) * r.oo_ratio - mean.powi(2);
         }
         for value in &mut data.slater_params {
-            *value /= rescale.o_ratio;
+            *value /= r.o_ratio;
         }
     }
-    let variance: Vec<f64> = (0..full)
-        .map(|pi| {
-            let idx = pi + offset;
-            oo.get(size + idx).copied().unwrap_or(0.0) - oo.get(idx).copied().unwrap_or(0.0).powi(2)
-        })
-        .collect();
     let (maximum, minimum) = if variance.iter().any(|v| v.is_nan()) {
         (f64::NAN, f64::NAN)
     } else {
@@ -278,8 +267,7 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
     let mut opt_cut = 0;
     let mut diag_cut = 0;
     for (pi, &v) in variance.iter().enumerate() {
-        let flag = if complex { pi } else { 2 * pi };
-        if !crate::sr::component_is_optimized(data, flag) {
+        if !super::component_is_optimized(data, mode.component(pi)) {
             opt_cut += 1;
         } else if v < threshold {
             diag_cut += 1;
@@ -317,25 +305,29 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
     let mut operator = SampledSrOperator::new(mapping.len(), samples, complex);
     let mut gradient = vec![0.0; mapping.len()];
     let dt = 2.0 * data.modpara.dsr_opt_step_dt;
+    let factor = |pi: usize| match &rescale {
+        Some(r) if r.components.contains(&pi) => Some(r.o_ratio),
+        _ => None,
+    };
     // stcopt_cg_impl.c:733-744 `omp parallel for` over the active components `si`.
     crate::threading::for_each_mut(&mut operator.mean, 2, |si, value| {
-        *value = oo[mapping[si] + offset]
+        let pi = mapping[si];
+        let mean = oo.at(pi + offset);
+        *value = factor(pi).map_or(mean, |f| mean * f);
     });
     crate::threading::for_each_mut(&mut operator.diagonal, 2, |si, value| {
         *value = variance[mapping[si]]
     });
     crate::threading::for_each_mut(&mut gradient, 4, |si, value| {
-        let idx = mapping[si] + offset;
-        *value = -dt * (ho[idx] - ho[0] * oo[idx]);
+        let pi = mapping[si];
+        let derivative = ho.at(pi + offset);
+        let derivative = factor(pi).map_or(derivative, |f| derivative * f);
+        *value = -dt * (derivative - ho.at(0) * operator.mean[si]);
     });
     let n_active = mapping.len();
     if samples > 0 {
         // RescaleSmat multiplies the stored Slater components in place
         // (stcopt_cg_impl.c:856-862); the factor is applied while copying.
-        let factor = |pi: usize| match &rescale {
-            Some(r) if r.components.contains(&pi) => Some(r.o_ratio),
-            _ => None,
-        };
         // Sample `s` owns the contiguous window `s * n_active ..` of the sample matrices.
         let fill = |s: usize, real: &mut [f64], imag: &mut [f64]| {
             for (si, &pi) in mapping.iter().enumerate() {
@@ -471,14 +463,9 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
         }
     }
     if let Some(files) = files {
-        let mut imax = 0;
-        for i in 1..result.solution.len() {
-            if result.solution[imax].abs() < result.solution[i].abs() {
-                imax = i;
-            }
-        }
+        let (r_max, imax) = super::largest_magnitude(&result.solution);
         files.write_sr_info(&SrInfoRow {
-            r_max: result.solution[imax],
+            r_max,
             i_max: mapping[imax] as i64,
             cg_info: Some(info),
             ..sr_info
@@ -497,15 +484,7 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
         }
         return Ok(1);
     }
-    for (&pi, &x) in mapping.iter().zip(&result.solution) {
-        let para = if complex { pi / 2 } else { pi };
-        let (re, im) = if complex && pi % 2 != 0 {
-            (0.0, x)
-        } else {
-            (x, 0.0)
-        };
-        crate::sr::update_parameter_value(data, para, re, im, n_proj);
-    }
+    mode.apply_update(data, &mapping, &result.solution);
     Ok(0)
 }
 

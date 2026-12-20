@@ -564,16 +564,16 @@ fn issue179_state() {
             recording.discrete(
                 &format!("{key}-complex"),
                 &[i64::from(
-                    observation.mode == mvmc_core::sr::observer::DirectMode::Complex,
+                    observation.mode == mvmc_core::sr::SrMode::Complex,
                 )],
             );
             recording.complex(&format!("{key}-energy"), &observation.energy);
             match observation.mode {
-                mvmc_core::sr::observer::DirectMode::Complex => {
+                mvmc_core::sr::SrMode::Complex => {
                     recording.complex(&format!("{key}-oo"), &observation.oo);
                     recording.complex(&format!("{key}-ho"), &observation.ho);
                 }
-                mvmc_core::sr::observer::DirectMode::Real => {
+                mvmc_core::sr::SrMode::Real => {
                     recording.real(&format!("{key}-oo"), &observation.oo_real);
                     recording.real(&format!("{key}-ho"), &observation.ho_real);
                 }

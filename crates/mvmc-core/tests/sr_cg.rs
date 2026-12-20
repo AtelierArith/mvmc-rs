@@ -665,6 +665,78 @@ fn rescale_smat_reparametrizes_the_slater_block_without_changing_the_update() {
 }
 
 #[test]
+fn missing_sampled_second_moment_is_zero_at_the_cut() {
+    let (mut data, mut state) = two_parameter_case([1., 1., 4.]);
+    data.modpara.dsr_opt_red_cut = 0.1;
+    // The missing second moment gives a negative Slater variance after
+    // subtracting the mean squared. Its derivative must never be read.
+    state.sr_opt.sr_opt_oo_real.truncate(5);
+    state.sr_opt.sr_opt_ho_real.truncate(2);
+    assert_eq!(
+        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
+        0
+    );
+    // Only S = 2/3 and g = 1/6 remain. This scalar solve is well-conditioned.
+    numerical_comparison::assert_values_close(
+        [data.gutzwiller_terms[0].value.re, data.slater_params[0].re],
+        [0.75, 10.],
+        16. * f64::EPSILON,
+        16. * f64::EPSILON,
+        "short sampled OO",
+    );
+}
+
+#[test]
+fn complex_cg_rescales_only_the_slater_moments_and_preserves_input() {
+    use mvmc_core::{sr::cg::stochastic_opt_cg, VmcOptimizationState};
+    use num_complex::Complex64 as C;
+
+    let (mut data, _) = two_parameter_case([1.0, 1.0, 4.0]);
+    data.orbital_terms[0].is_complex = true;
+    data.optimization_flags = vec![1, 0, 0, 1];
+    let mut state = VmcOptimizationState::zeros(1, 1, 1, 2, 1, 3, true, false);
+    state.energy.wc = C::from(3.);
+    let sr = &mut state.sr_opt;
+    // The two active derivatives are (1, -1, 0) and (1+i, 1-i, 4).
+    // Only real parts of averaged moments, but both sample lanes, contribute.
+    sr.sr_opt_oo.fill(C::new(f64::NAN, f64::NAN));
+    for (i, re) in [1., 0., 0., 0., 0., 2., 1., 0., 2. / 3., 0., 0., 20. / 3.]
+        .into_iter()
+        .enumerate()
+    {
+        sr.sr_opt_oo[i].re = re;
+    }
+    for (i, re) in [7. / 3., 0., -1. / 3., 0., 0., 19. / 3.]
+        .into_iter()
+        .enumerate()
+    {
+        sr.sr_opt_ho[i] = C::new(re, f64::NAN);
+    }
+    for (s, p) in [1., -1., 0.].into_iter().enumerate() {
+        sr.sr_opt_o_store[6 * s + 2] = C::from(p);
+        sr.sr_opt_o_store[6 * s + 5] = C::new([1., 1., 4.][s], p);
+    }
+
+    // S = diag(2/3, 8/3), g = (1/6, -5/6). The Slater scale is 1/2.
+    // Solve again unscaled on the same input. Two CG steps with condition
+    // number <= 4 and O(10) terms fit the bound used by the real case.
+    for (rescale, scale) in [(true, 0.5), (false, 1.0)] {
+        let mut params = data.clone();
+        params.modpara.rescale_smat = rescale;
+        assert_eq!(stochastic_opt_cg(&mut params, &state, None).unwrap(), 0);
+        let g = params.gutzwiller_terms[0].value;
+        let slater = params.slater_params[0];
+        numerical_comparison::assert_values_close(
+            [g.re, g.im, slater.re, slater.im],
+            [0.75, 0., 10. / scale, -5. / 16. / scale],
+            1e-12,
+            1e-12,
+            "complex Slater scaling and component mask",
+        );
+    }
+}
+
+#[test]
 fn nsrcg_fallback_retries_with_diag_scale_and_reports_the_first_failure() {
     // Slater O = (1, 1, 4) is uncorrelated with the projection O, so S is
     // diagonal, diag(2/3, 2). Plain CG needs two iterations and fails at the

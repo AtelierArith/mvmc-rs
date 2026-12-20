@@ -1,7 +1,7 @@
 //! Observer invariance tests, not independent numerical reference generation.
 #[path = "../../../tests/support/numerical_comparison.rs"]
 mod numerical_comparison;
-use mvmc_core::sr::{observer, stochastic_opt_complex, stochastic_opt_real};
+use mvmc_core::sr::{observer, stochastic_opt_complex, stochastic_opt_real, SrMode};
 use mvmc_core::{ExpertModeData, VmcOptimizationState};
 use num_complex::Complex64;
 
@@ -36,6 +36,17 @@ fn solve(complex: bool, data: &mut ExpertModeData, state: &mut VmcOptimizationSt
     } else {
         stochastic_opt_real(data, state)
     }
+}
+
+#[test]
+fn real_entry_point_falls_back_to_the_available_complex_moments() {
+    let (mut data, mut state) = problem(true, false);
+    let guard = observer::capture().unwrap();
+    assert_eq!(stochastic_opt_real(&mut data, &mut state), 0);
+    let records = guard.finish();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].mode, SrMode::Complex);
+    assert_eq!(records[0].active_indices, [0, 2]);
 }
 
 #[test]
@@ -330,9 +341,7 @@ fn actual_sampling_outputs_configurations_and_rng_are_unchanged_by_capture() {
             .collect::<Vec<_>>(),
         vec![0, 1]
     );
-    assert!(normalized
-        .iter()
-        .all(|record| record.mode == observer::DirectMode::Real));
+    assert!(normalized.iter().all(|record| record.mode == SrMode::Real));
     assert!(normalized
         .iter()
         .all(|record| record.energy.len() == 5 && !record.oo_real.is_empty()));

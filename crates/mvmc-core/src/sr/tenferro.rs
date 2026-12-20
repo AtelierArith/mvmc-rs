@@ -51,6 +51,14 @@ pub enum RealView<'a> {
 }
 
 impl RealView<'_> {
+    /// Optional access when a moment can be absent during active-set selection.
+    pub(super) fn get(self, index: usize) -> Option<f64> {
+        match self {
+            Self::Real(v) => v.get(index).copied(),
+            Self::ReOfComplex(v) => v.get(index).map(|z| z.re),
+        }
+    }
+
     /// Element `index` (real part for complex data).
     #[inline]
     pub fn at(&self, index: usize) -> f64 {
