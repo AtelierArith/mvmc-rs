@@ -1871,10 +1871,9 @@ pub fn run_para_opt_from_namelist(
 
 /// Run optimization with a caller-provided all-reduce backend.
 ///
-/// The MPI-enabled application initializes [`crate::mpi::MpiContext`] and
-/// passes it here.  Keeping initialization outside the library preserves MPI
-/// ownership and allows ordinary Rust callers to continue using the serial
-/// entry point without linking an MPI implementation.
+/// With the `mpi` feature, the application initializes `mpi::MpiContext` and
+/// passes it as the [`Reducer`]. The application retains MPI ownership.
+/// Serial callers can use [`run_para_opt_from_namelist`] without linking MPI.
 pub fn run_para_opt_from_namelist_with_reducer<R: Reducer + ReducerAsDyn + ?Sized>(
     namelist_path: impl AsRef<Path>,
     config: RunConfig,
