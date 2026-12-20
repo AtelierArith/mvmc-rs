@@ -160,11 +160,12 @@ fn make_orbital_file(
     let occupied = def.ne.max(0) as usize;
     if mode == OrbitalOutputMode::AntiParallel {
         // The diagonal spin blocks share the full Hamiltonian's column stride.
-        let (_, slt_u) = linalg::eigh_upper_strided(engine, ns, n2, &state.ham)?;
+        let slt_u = linalg::eigh_upper_strided(engine, ns, n2, &state.ham)?.vectors;
         let down = &state.ham[ns * (n2 + 1)..];
-        let (_, slt_d) = linalg::eigh_upper_strided(engine, ns, n2, down)?;
-        let ap_fij = linalg::orbital_pair_product(engine, ns, occupied, &slt_u, &slt_d)
-            .map_err(UhfError::OrbitalPairProduct)?;
+        let slt_d = linalg::eigh_upper_strided(engine, ns, n2, down)?.vectors;
+        let ap_fij =
+            linalg::orbital_pair_product(engine, ns, occupied, slt_u.as_slice(), slt_d.as_slice())
+                .map_err(UhfError::OrbitalPairProduct)?;
         output_anti_parallel(def, &ap_fij, ns, false, rng, base, "fij")?;
     } else {
         let fij = linalg::antisymmetric_orbital_pair_product(engine, n2, occupied, &state.occupied)
