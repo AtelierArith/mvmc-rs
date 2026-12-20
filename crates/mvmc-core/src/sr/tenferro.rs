@@ -35,8 +35,8 @@ use num_complex::Complex64;
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    AsView, DotGeneralAccumulation, DotGeneralConfig, TensorViewMut, TensorWrite, TypedTensor,
-    TypedTensorView, TypedTensorViewMut,
+    AsView, DotGeneralAccumulation, DotGeneralConfig, TensorRead, TensorView, TensorViewMut,
+    TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::tenferro_engine::{contract_axis, SerialEngine, StageError};
@@ -203,6 +203,61 @@ pub(crate) fn shared() -> MutexGuard<'static, TenferroSr> {
         .get_or_init(|| Mutex::new(TenferroSr::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// The solve benchmark (#1402) shows that validating views for 3–4 kernels
+// per iteration can double the cost at n=8 and still costs over 10% at n=96.
+// Keep short updates in one loop each, with the same coefficients and order.
+pub(super) const CG_TENSOR_MIN: usize = 128;
+
+// The CG vectors are contiguous. Supply the unit stride and erase the view
+// directly to avoid rebuilding the same layout on each update.
+fn vector_read(x: &[f64]) -> tenferro_tensor::Result<TensorRead<'_>> {
+    let view = TypedTensorView::from_slice([x.len()], [1], 0, x)?;
+    Ok(TensorRead::from_view(TensorView::F64(view)))
+}
+
+fn vector_write(y: &mut [f64]) -> tenferro_tensor::Result<TensorWrite<'_>> {
+    let view = TypedTensorViewMut::from_slice([y.len()], [1], 0, y)?;
+    Ok(TensorWrite::from_view(TensorViewMut::F64(view)))
+}
+
+/// One borrowed CG update. Release the shared engine before any product
+/// callbacks, observer calls or collective waits.
+pub(super) fn cg_axpby(alpha: f64, x: &[f64], beta: f64, y: &mut [f64]) -> Result<(), String> {
+    use tenferro_tensor::ContractionScalar::F64;
+
+    if y.len() < CG_TENSOR_MIN {
+        assert_eq!(x.len(), y.len());
+        for (y, &x) in y.iter_mut().zip(x) {
+            *y = alpha * x + beta * *y;
+        }
+        return Ok(());
+    }
+    shared()
+        .engine
+        .exec(|engine| {
+            engine.axpby_read_into_accum(F64(alpha), vector_read(x)?, F64(beta), vector_write(y)?)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// DiagScale uses direct IEEE division, including near overflow.
+pub(super) fn cg_divide(r: &[f64], divisor: &[f64], out: &mut [f64]) -> Result<(), String> {
+    if out.len() < CG_TENSOR_MIN {
+        assert_eq!(out.len(), r.len());
+        assert_eq!(out.len(), divisor.len());
+        for ((y, &x), &d) in out.iter_mut().zip(r).zip(divisor) {
+            *y = x / d;
+        }
+        return Ok(());
+    }
+    shared()
+        .engine
+        .exec(|engine| {
+            engine.div_read_into(vector_read(r)?, vector_read(divisor)?, vector_write(out)?)
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Fresh version for the constant-operand cache ([`CgSamples::version`]).
