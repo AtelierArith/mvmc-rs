@@ -27,7 +27,9 @@ mod localspin_tests;
 mod memory;
 mod model;
 mod partition;
+mod products;
 pub(crate) use partition::matching_devices;
+pub(crate) use products::DirectSr;
 mod restart;
 mod split;
 pub use restart::{run_gpu_para_opt_with_history, run_gpu_para_opt_with_restart, OptRestart};
@@ -53,12 +55,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use tenferro_ext::raw_exec::{
-    dot_general_f64_into, enqueue_raw_exec, with_raw_exec, Arg, DeviceBuffer, Op, RawExec,
-    RawModule,
+    enqueue_raw_exec, with_raw_exec, Arg, DeviceBuffer, RawExec, RawModule,
 };
 use tenferro_gpu::cuda::raw::with_cuda_engine;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
-use tenferro_gpu::gpu::GpuError;
 use tenferro_tensor::{Engine, Tensor, TensorDot, TensorRead, TensorWrite};
 
 pub(crate) const SOURCE: &str = concat!(
@@ -422,77 +422,7 @@ fn tenferro_products_available<B: Engine + ?Sized>(
         )
     })
     .ok_or_else(|| gpu_error("CUDA execution session required"))?;
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if tensor_product_unavailable(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) fn tensor_product_unavailable(error: &tenferro_tensor::Error) -> bool {
-    match error {
-        tenferro_tensor::Error::Unsupported { .. } => true,
-        tenferro_tensor::Error::RuntimeStateSource { source, .. } => matches!(
-            source.downcast_ref::<GpuError>(),
-            Some(GpuError::Unavailable { .. })
-        ),
-        _ => false,
-    }
-}
-
-// Lower the shared tenferro dot configuration on the active CUDA stream. Calling
-// back into the engine here would leave the raw scope and synchronize the device.
-pub(crate) fn sr_product(
-    exec: &RawExec<'_, '_>,
-    product: mvmc_core::sr::tenferro::SrProduct,
-    lhs: &DeviceBuffer,
-    rhs: &DeviceBuffer,
-    out: &DeviceBuffer,
-) -> tenferro_tensor::Result<()> {
-    let mvmc_core::sr::tenferro::SrProduct {
-        lhs: a,
-        rhs: b,
-        dot,
-    } = product;
-    let shape = tenferro_tensor::backend::dot_general_output_shape(&a, &b, &dot, "SR product")?;
-    let ([1], [axis @ (0 | 1)], [m, n]) = (
-        dot.lhs_contracting_dims.as_slice(),
-        dot.rhs_contracting_dims.as_slice(),
-        shape.as_slice(),
-    ) else {
-        return Err(gpu_error("unsupported SR contraction"));
-    };
-    let fits = |buffer: &DeviceBuffer, [rows, cols]: [usize; 2]| {
-        rows.checked_mul(cols)
-            .is_some_and(|len| len <= buffer.byte_len() / size_of::<f64>())
-    };
-    if !fits(lhs, a)
-        || !fits(rhs, b)
-        || !fits(out, [*m, *n])
-        || std::ptr::eq(out, lhs)
-        || std::ptr::eq(out, rhs)
-    {
-        return Err(gpu_error("invalid resident SR buffers"));
-    }
-    let op = if *axis == 1 { Op::T } else { Op::N };
-    // SAFETY: the checked FP64 spans belong to the resident state for the entire scope.
-    unsafe {
-        exec.dgemm(
-            Op::N,
-            op,
-            *m,
-            *n,
-            a[1],
-            1.,
-            exec.ptr(lhs)?,
-            a[0],
-            exec.ptr(rhs)?,
-            b[0],
-            0.,
-            exec.ptr(out)?,
-            *m,
-        )
-    }
+    products::tensor_supported(result)
 }
 
 impl State {
@@ -1862,47 +1792,14 @@ impl State {
         Ok(())
     }
 
-    fn direct_raw_products(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<()> {
-        let b = &self.buffers;
-        let np = self.model.sr_dimension();
-        let rows = self.model.lanes() * self.samples;
-        sr_product(
-            exec,
-            SrProduct::gram(np, rows),
-            &b.derivatives,
-            &b.derivatives,
-            &b.gram,
-        )?;
-        sr_product(
-            exec,
-            SrProduct::energy(np, rows),
-            &b.derivatives,
-            &b.local_energy,
-            &b.ho,
-        )
+    fn direct_products(&self) -> DirectSr {
+        DirectSr::new(self.model.sr_dimension(), self.model.lanes(), self.samples)
     }
 
-    fn direct_tensor_products<B: Engine + ?Sized>(
-        &mut self,
-        backend: &mut B,
-    ) -> tenferro_tensor::Result<()> {
-        let b = &mut self.buffers;
-        let np = self.model.sr_dimension();
-        let rows = self.model.lanes() * self.samples;
-        dot_general_f64_into(
-            backend,
-            &b.derivatives,
-            &b.derivatives,
-            &SrProduct::gram(np, rows).dot,
-            &mut b.gram,
-        )?;
-        dot_general_f64_into(
-            backend,
-            &b.derivatives,
-            &b.local_energy,
-            &SrProduct::energy(np, rows).dot,
-            &mut b.ho,
-        )
+    fn direct_raw_products(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<()> {
+        let b = &self.buffers;
+        self.direct_products()
+            .raw(exec, [&b.derivatives, &b.local_energy], [&b.gram, &b.ho])
     }
 
     /// Assemble masked covariance and factor it in place. The factor/solve
@@ -2163,12 +2060,13 @@ impl State {
         backend: &mut B,
     ) -> tenferro_tensor::Result<()> {
         if self.tenferro_products {
-            if let Err(error) = self.direct_tensor_products(backend) {
-                if !tensor_product_unavailable(&error) {
-                    return Err(error);
-                }
-                self.tenferro_products = false;
-            }
+            let products = self.direct_products();
+            let b = &mut self.buffers;
+            self.tenferro_products = products.tensor(
+                backend,
+                [&b.derivatives, &b.local_energy],
+                [&mut b.gram, &mut b.ho],
+            )?;
         }
         Ok(())
     }
