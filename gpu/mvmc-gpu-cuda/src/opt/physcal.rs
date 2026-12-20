@@ -130,6 +130,15 @@ pub struct EnergyWindow {
     pub energy_second_moment: f64,
 }
 
+fn twist_means(
+    lanes: &[f64],
+    divisor: f64,
+) -> tenferro_tensor::Result<impl Iterator<Item = Complex64> + '_> {
+    Ok(crate::complex_pairs(lanes)?
+        .iter()
+        .map(move |&z| z / divisor))
+}
+
 /// One window's Green-function means, in parsed operator order.
 #[derive(Debug, Default, Clone)]
 pub struct GreenWindow {
@@ -803,12 +812,7 @@ impl Measurement {
             } else {
                 total_weight
             };
-            let twist = twist
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| Complex64::new(pair[0], pair[1]) / divisor)
-                .collect();
+            let twist = twist_means(twist, divisor)?.collect();
             for mean in means.iter_mut() {
                 *mean /= divisor;
             }

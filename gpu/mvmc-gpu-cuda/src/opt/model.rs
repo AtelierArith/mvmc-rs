@@ -443,7 +443,7 @@ impl Model {
             return Err("resident GPU parameters must be finite and real".into());
         }
         let parameters: Vec<_> = if complex {
-            packed.iter().flat_map(|p| [p.re, p.im]).collect()
+            crate::interleaved(&packed)?.to_vec()
         } else {
             packed.iter().map(|p| p.re).collect()
         };
@@ -518,9 +518,6 @@ impl Model {
         let nsector = data.n_qp_opt_trans.max(1) as usize;
         let nq = nsp * nmp * nsector;
         let weights = data.qp_weights.as_ref().ok_or("missing QP weights")?;
-        if weights.qp_full_weight.len() != nq {
-            return Err("QP weight geometry mismatch".into());
-        }
         let real = |x: num_complex::Complex64| {
             if x.im == 0.0 && x.re.is_finite() {
                 Ok(x.re)
@@ -528,49 +525,38 @@ impl Model {
                 Err("complex or nonfinite GPU model coefficient".to_string())
             }
         };
-        // Complex mode takes C's complex QPFullWeight (CalculateIP_fcmp); the
-        // real path keeps rejecting complex weights.
         let finite = |x: num_complex::Complex64| x.re.is_finite() && x.im.is_finite();
-        let qw = if complex {
-            if !weights.qp_full_weight.iter().copied().all(finite) {
-                return Err("nonfinite GPU QP weight".into());
-            }
-            weights
-                .qp_full_weight
-                .iter()
-                .flat_map(|x| [x.re, if input_complex { x.im } else { 0. }])
-                .collect()
-        } else {
-            weights
-                .qp_full_weight
-                .iter()
-                .copied()
-                .map(real)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        // C UpdateQPWeight rebuilds the full weights from these after every
-        // parameter update (qp.c:130-148).
-        let fix = if nopt > 0 {
-            if weights.qp_fix_weight.len() * nopt != nq {
+        let qp_lanes = |values: &[num_complex::Complex64], copies: usize, error: &str| {
+            if values.len().checked_mul(copies) != Some(nq) {
                 return Err("QP weight geometry mismatch".into());
             }
-            if complex {
-                if !weights.qp_fix_weight.iter().copied().all(finite) {
-                    return Err("nonfinite GPU fixed QP weight".into());
-                }
-                weights
-                    .qp_fix_weight
-                    .iter()
-                    .flat_map(|x| [x.re, if input_complex { x.im } else { 0.0 }])
-                    .collect()
-            } else {
-                weights
-                    .qp_fix_weight
+            if !complex {
+                return values
                     .iter()
                     .copied()
                     .map(real)
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect::<Result<Vec<_>, _>>();
             }
+            if !values.iter().copied().all(finite) {
+                return Err(error.to_owned());
+            }
+            if input_complex {
+                // C CalculateIP_fcmp uses both components.
+                Ok(crate::interleaved(values)?.to_vec())
+            } else {
+                // Real BackFlow uses complex storage but only the real weight.
+                Ok(values.iter().flat_map(|x| [x.re, 0.]).collect())
+            }
+        };
+        let qw = qp_lanes(&weights.qp_full_weight, 1, "nonfinite GPU QP weight")?;
+        // C UpdateQPWeight rebuilds the full weights from these after every
+        // parameter update (qp.c:130-148).
+        let fix = if nopt > 0 {
+            qp_lanes(
+                &weights.qp_fix_weight,
+                nopt,
+                "nonfinite GPU fixed QP weight",
+            )?
         } else {
             vec![]
         };

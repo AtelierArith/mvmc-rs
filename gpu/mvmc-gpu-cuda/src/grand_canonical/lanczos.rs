@@ -229,9 +229,7 @@ impl GcLanczos {
         if weights.len() != planes as usize {
             return Err("GC plane count mismatch".into());
         }
-        crate::stabilized::pack_planes(&mut model, orbitals, weights, |q, row, col| {
-            state.slater_matrix.slater_elm.get(q, row, col)
-        });
+        crate::stabilized::pack_planes(&mut model, &state.slater_matrix, true, weights)?;
         if streamed {
             rows::pack(&data, &state, &mut model)?;
         } else {
@@ -746,13 +744,8 @@ impl GcLanczos {
         if effective_samples <= 0. || !effective_samples.is_finite() {
             return Err("failed GC Lanczos final chain".into());
         }
-        let energies = result[4..4 + 2 * self.blocks]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[re, im]| C::new(re, im))
-            .collect::<Vec<_>>();
-        let statistics = fit.statistics(&energies, total)?;
+        let energies = crate::stabilized::block_energies(&result, self.blocks)?;
+        let statistics = fit.statistics(energies, total)?;
         let peak = fit
             .coeff
             .iter()

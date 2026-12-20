@@ -258,8 +258,9 @@ impl Measurement {
         {
             *dst = z;
         }
-        for (dst, row) in phys.phys_twist.iter_mut().zip(twist.as_chunks::<2>().0) {
-            *dst = Complex64::new(row[0], row[1]) / divisor;
+        let means = twist_means(twist, divisor).map_err(crate::cuda_error)?;
+        for (dst, z) in phys.phys_twist.iter_mut().zip(means) {
+            *dst = z;
         }
         Ok(())
     }

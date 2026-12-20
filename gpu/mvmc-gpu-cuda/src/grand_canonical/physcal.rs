@@ -965,7 +965,8 @@ fn write_bin(
     phys.phys_n_body_g
         .resize(data.n_body_g.len(), Complex64::ZERO);
     phys.phys_twist.resize(data.twist.len(), Complex64::ZERO);
-    for (dst, &[re, im]) in phys
+    let measurements = crate::complex_pairs(&v[7..]).map_err(crate::cuda_error)?;
+    for (dst, &z) in phys
         .phys_cis_ajs
         .iter_mut()
         .chain(&mut phys.phys_cis_ajs_ckt_alt)
@@ -973,9 +974,9 @@ fn write_bin(
         .chain(&mut phys.phys_n_body_g)
         .chain(&mut state.gc.anomalous)
         .chain(&mut phys.phys_twist)
-        .zip(v[7..].as_chunks::<2>().0)
+        .zip(measurements)
     {
-        *dst = Complex64::new(re, im);
+        *dst = z;
     }
     state.phys_quantities = Some(phys);
     mvmc_core::io::output_phys_data(data, state, bin, Some(output.directory), output.binary)
