@@ -54,7 +54,15 @@ function trace_decision(weight, draw)
     # Exact integer image of the actual SFMT real2 draw, not a second draw.
     push!(sampling_events, [7, Int(weight > draw), Int(draw * 4294967296.0)])
 end
+# Rust reduces only two sampled moment columns. Julia can retain a dense
+# workspace, so verify every unused entry before comparing the active region.
+const cg_oo_length = Ref(0)
 function record(key, values)
+    count = cg_oo_length[]
+    if count > 0 && key in ("n:local-oo", "n:local-oo-real", "n:reduced-oo", "n:reduced-oo-real")
+        all(iszero, @view(values[count+1:end])) || error("unexpected CG OO tail in $key")
+        values = @view(values[1:count])
+    end
     isempty(values) && return
     if sample_step[]>0 && (occursin(":local-",key) || occursin(":reduced-",key))
         parts=split(key,":";limit=2)
@@ -77,7 +85,10 @@ function local_state(data,state)
     cg_product_call[] = 0
     e = state.energy
     record("n:local-energy", [e.wc,e.etot,e.etot2,e.sztot,e.sztot2])
-    active = MVMCOptimizers.get_all_complex_flag(data) ?
+    complex_mode = MVMCOptimizers.get_all_complex_flag(data)
+    width = state.sr_opt.sr_opt_size * (complex_mode ? 2 : 1)
+    cg_oo_length[] = data.modpara.nsrcg == 0 ? 0 : 2 * width
+    active = complex_mode ?
         (("oo", :sr_opt_oo), ("ho", :sr_opt_ho)) :
         (("oo-real", :sr_opt_oo_real), ("ho-real", :sr_opt_ho_real))
     for (key, name) in active

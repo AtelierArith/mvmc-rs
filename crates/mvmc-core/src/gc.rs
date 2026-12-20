@@ -188,6 +188,10 @@ pub(crate) fn measure<R: Reducer + ?Sized>(
     };
     let n = data.modpara.nsite as usize;
     let sr = &mut state.sr_opt;
+    // GC optimization requires direct SR even for caller-supplied state.
+    if data.modpara.vmc_calc_mode == 0 {
+        sr.ensure_direct_moments();
+    }
     let store = data.modpara.nstore_o != 0 && data.modpara.vmc_calc_mode == 0;
     if store {
         sr.sr_opt_o_store.fill(C::ZERO);

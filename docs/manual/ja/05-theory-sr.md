@@ -101,14 +101,20 @@ $$
 
 ## 5.3 $\mathrm{OO}$ と $\mathrm{HO}$ の累積と `NStore` オプション
 
-`NSRCG = 0` かつ `NStore = 0` の場合、各サンプルで全行列のランク1更新を行います。
-`calculateOO`(複素、明示的ループ)または `calculateOO_real`(`DGER`)を使い、
-$\mathrm{OO}\mathrel{+}=w\,O\,O^{\dagger}$、$\mathrm{HO}\mathrel{+}=wE_{\rm loc}O$ となります(サンプルあたりのコストは $O(N_p^2)$)。
-`NStore = 1`(デフォルト)または `NSRCG = 1` の場合は、スケールされたサンプル $\sqrt wO_s$ を保存し
-(`SROptO_Store`)、サンプリングループの後に行列–行列積で一度だけ行列を形成します
-(`calculateOO_Store`, `calculateOO_Store_real`)。この方法は
-$O(N_pN_{\rm smp})$ の追加メモリを要しますが、はるかに高速で、CG ソルバーでは必須です。MPI ランクにわたって、累積量は
-合計され、総重み $W$ で割られます(`WeightAverageSROpt`)。
+直接法（`NSRCG = 0`）では、`NStore = 0` のとき、各サンプルで $wO O^\dagger$ を加算します。
+`NStore = 1` のときは $\sqrt{w_s}O_s$ を保存し、ステップごとに一度だけ tenferro でグラム行列を作ります。
+どちらも $\mathrm{HO}$ に $wE_{\rm loc}O$ を加算します。
+
+CG（`NSRCG = 1` または `2`）では `NStore` にかかわらず、反復中の行列ベクトル積のためにサンプルを保存します。
+成分数を実数モードで $d=N_{\rm para}+1$、複素モードで $d=2(N_{\rm para}+1)$ とします。
+各ランクが $\mathrm{OO}$ に保持するのは、$\sum_s w_s O_{is}$ と $\sum_s w_s|O_{is}|^2$ の2列です。
+MPI ではこの2列と $\mathrm{HO}$ の合計 $3d$ 個の値を実数または複素数として合算し、全体の重み $W$ で割ります。
+サンプルの保存には別途 $O(dN_{\rm smp})$ のメモリを使います。
+
+CG から直接法に切り替えるときは、サンプルを再測定して成分間の積を求めます。
+Rust の `stochastic_opt_real` と `stochastic_opt_complex` は
+$\mathrm{OO}$ に $d^2$ 個、$\mathrm{HO}$ に $d$ 個の要素を必要とします。
+どちらかが不足すると、パラメータを変更せずに `1` を返します。予備の2列は不要です。
 
 > **実装**
 > - C: `calculateOO` — `extern/mVMC-1.4.0/src/mVMC/vmccal.c:814`
@@ -117,15 +123,19 @@ $O(N_pN_{\rm smp})$ の追加メモリを要しますが、はるかに高速で
 > - C: `calculateOO_Store_real` — `extern/mVMC-1.4.0/src/mVMC/vmccal.c:669`
 > - C: `WeightAverageSROpt` — `extern/mVMC-1.4.0/src/mVMC/average.c:78`
 > - C: `WeightAverageSROpt_real` — `extern/mVMC-1.4.0/src/mVMC/average.c:115`
-> - Rust: `calculate_oo` — `crates/mvmc-core/src/observables.rs:250`
-> - Rust: `calculate_oo_real` — `crates/mvmc-core/src/observables.rs:219`
-> - Rust: `calculate_oo_store` — `crates/mvmc-core/src/observables.rs:368`
-> - Rust: `calculate_oo_store_real` — `crates/mvmc-core/src/observables.rs:297`
-> - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:394`
-> - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:31`
-> - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:50`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
-> - 整合性: C は保存するサンプルを `sqrt(w)` でスケールし(`SROptO_Store[...] = sqrtw*SROptO[...]`、`vmccal.c:250,257`)、グラム積はステップごとに一度だけ形成します。実数の保存行列については、Rust は Julia の SYRK ディスパッチと上三角コピーに従います。複素の保存積は逐次的なサンプル和を保ちます(`sr_store_gram_julia`、`observables.rs:497`。テスト `stored_direct_sr_gram_matches_sampled_julia_values`、`real_gram_matches_julia_generic_and_syrk_dispatch_boundary`)。これらの浮動小数点の総和順序は BLAS プロバイダーによって異なるため、許容誤差付きで比較されます。`vmcmain.c` が `WeightAverageSROpt` の一方の分岐を選ぶのと同様に、MPI で縮約されるのはアクティブな分岐(実または複素)だけです。
+> - Rust: `calculate_oo` — `crates/mvmc-core/src/observables.rs:272`
+> - Rust: `calculate_oo_real` — `crates/mvmc-core/src/observables.rs:249`
+> - Rust: `calculate_oo_store` — `crates/mvmc-core/src/observables.rs:388`
+> - Rust: `calculate_oo_store_real` — `crates/mvmc-core/src/observables.rs:315`
+> - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:414`
+> - Rust: `finalize_oo_store_real` — `crates/mvmc-core/src/observables.rs:340`
+> - Rust: `gram_real` — `crates/mvmc-core/src/sr/tenferro.rs:376`
+> - Rust: `gram_complex` — `crates/mvmc-core/src/sr/tenferro.rs:406`
+> - Rust: `with_storage` — `crates/mvmc-core/src/state.rs:478`
+> - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:46`
+> - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:63`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2161`
+> - 整合性: C 1.5.0 の `setmemory.c` と `average.c` に合わせ、CG の累積配列を線形サイズで確保します。再重み付け時、第一モーメントには定数成分に保存した $\sqrt{w_s}$ をもう一度掛けます。無効なサンプルの列はゼロのままです。
 
 ## 5.4 共役勾配法ソルバー(`NSRCG = 1`)
 

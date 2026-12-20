@@ -66,7 +66,12 @@ fn check_shifted(data: &ExpertModeData, state: &mut VmcOptimizationState, row: u
     logs[0] += std::f64::consts::LN_2 * 2.;
     logs[1] -= std::f64::consts::LN_2;
     remeasure(data, state).unwrap();
-    reduce_accumulators(state, &SingleProcessReducer, state.all_complex);
+    reduce_accumulators(
+        state,
+        &SingleProcessReducer,
+        state.all_complex,
+        SrStorage::for_run(data),
+    );
     weight_average_we(state);
     let e = &state.energy;
     close(e.wc.re, data.modpara.nvmc_sample as f64 + 0.25);
@@ -156,6 +161,8 @@ fn reweight_rbm_matches_c_and_skips_nonfinite_samples_before_cg() {
         // contribute zero even if the previous measurement filled its slot.
         data.modpara.nsrcg = 0;
         for store in [0, 1] {
+            // Both paths must support switching directly from compact CG storage.
+            state.sr_opt = sr.clone();
             data.modpara.nstore_o = store;
             remeasure(&data, &mut state).unwrap();
             let dense = &state.sr_opt;
@@ -178,6 +185,37 @@ fn reweight_rbm_matches_c_and_skips_nonfinite_samples_before_cg() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn gc_direct_remeasures_samples_with_reused_compact_sr_storage() {
+    let input = ExpertInput::parse_namelist(fixtures().join("gc_811/ap/namelist_opt.def")).unwrap();
+    let (mut data, _, mut rng) = prepare_para_opt(
+        Ok(input),
+        &RunConfig::new(1, "cmp"),
+        &SingleProcessReducer,
+        &mut CTimer::<false>::new(),
+    )
+    .unwrap();
+    sync_modified(&mut data, &SingleProcessReducer);
+    init_qp_weight(&mut data);
+    let mut state = state_from_data(&data).unwrap();
+    update_slater_elm(&mut data, &mut state);
+    crate::gc::sample(&data, &mut state, &mut rng).unwrap();
+    let n = state.sr_opt.sr_opt_size;
+    let samples = state.gc.samples.len();
+    assert!(state.all_complex && data.modpara.grand_canonical && n > 1);
+    for store in [0, 1] {
+        // GC always uses direct SR, even if the supplied workspace was
+        // originally allocated for canonical CG of the same width.
+        state.sr_opt = SROptData::with_storage(n, samples, true, SrStorage::Sampled);
+        data.modpara.nstore_o = store;
+        remeasure(&data, &mut state).unwrap();
+        assert_eq!(state.sr_opt.sr_opt_oo.len(), 2 * n * (2 * n + 2));
+        close(state.sr_opt.sr_opt_oo[0].re, samples as f64);
+        close(state.sr_opt.sr_opt_ho[0].re, state.energy.etot.re);
+        close(state.sr_opt.sr_opt_ho[0].im, state.energy.etot.im);
     }
 }
 

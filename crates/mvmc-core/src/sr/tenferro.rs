@@ -51,6 +51,13 @@ pub enum RealView<'a> {
 }
 
 impl RealView<'_> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Real(v) => v.len(),
+            Self::ReOfComplex(v) => v.len(),
+        }
+    }
+
     /// Optional access when a moment can be absent during active-set selection.
     pub(super) fn get(self, index: usize) -> Option<f64> {
         match self {
