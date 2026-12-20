@@ -1,5 +1,42 @@
 //! Optional live MPI protocol checks, independent of the numerical runner.
 #[cfg(feature = "mpi")]
+fn check_complex_collectives(
+    comm: &dyn mvmc_core::reducer::Reducer,
+    rank: usize,
+    size: usize,
+    length: usize,
+) {
+    use num_complex::Complex64;
+    // Group reducers can have a different sampling rank. The broadcast and
+    // accumulator root are ranks in the full (possibly MultiDef) communicator.
+    let base = comm.world_rank() - rank;
+    let root = size - 1;
+    let guard = Complex64::new(-17., 23.);
+    let mut storage = vec![guard; length + 2];
+    let buf = &mut storage[1..1 + length];
+    if rank == root {
+        for (i, z) in buf.iter_mut().enumerate() {
+            *z = Complex64::new((i + base + root) as f64, -(i as f64));
+        }
+    }
+    comm.broadcast_c64(root, buf);
+    for (i, z) in buf.iter_mut().enumerate() {
+        assert!((z.re - (i + base + root) as f64).abs() <= f64::EPSILON);
+        assert!((z.im + i as f64).abs() <= f64::EPSILON && z.im.is_sign_negative());
+        *z = Complex64::new((i + base + rank) as f64, rank as f64 - 0.5);
+    }
+    comm.allreduce_sum_c64(buf);
+    let ranks = size * (size - 1) / 2;
+    for (i, z) in buf.iter().enumerate() {
+        // Integers and halves below 2^53, with at most four ranks.
+        assert!((z.re - (size * (i + base) + ranks) as f64).abs() <= f64::EPSILON);
+        assert!((z.im - (ranks as f64 - 0.5 * size as f64)).abs() <= f64::EPSILON);
+    }
+    assert_eq!(storage[0], guard);
+    assert_eq!(storage[length + 1], guard);
+}
+
+#[cfg(feature = "mpi")]
 #[test]
 #[ignore = "launch this exact test with mpirun -n 2 or -n 4"]
 fn issue179_collectives() {
@@ -8,13 +45,27 @@ fn issue179_collectives() {
     let world = MpiContext::initialize().unwrap();
     assert!(matches!(world.world_size(), 2 | 4));
     let group = world.split_groups(2).unwrap();
-    for reducer in [&world as &dyn Reducer, &group as &dyn Reducer] {
+    let rank = world.rank();
+    let n = world.world_size();
+    for (reducer, width) in [(&world as &dyn Reducer, 1), (&group as &dyn Reducer, 2)] {
         // All ranks enter the same empty collectives before nonempty work.
         reducer.allreduce_sum_f64(&mut []);
         reducer.allreduce_sum_c64(&mut []);
         reducer.allreduce_sum_i64(&mut []);
-        let rank = world.rank();
-        let n = world.world_size();
+        // Only comm2 roots receive the reduced statistics. Short buffers
+        // must keep their actual MPI count and never touch the next slot.
+        for len in [0, 2, 6, 7] {
+            let mut counters = [1; 8];
+            reducer.reduce_counters(&mut counters[..len]);
+            let expected = if rank < width { n / width } else { 1 };
+            for (i, &value) in counters.iter().enumerate() {
+                assert_eq!(value, if i < len.min(6) { expected as i64 } else { 1 });
+            }
+        }
+        // Two complete 2^20-double chunks plus a partial final chunk.
+        for len in [0, 1, (1 << 20) + 3] {
+            check_complex_collectives(reducer, rank, n, len);
+        }
         let mut counts = [if rank < 3 { 1 } else { 0 }, rank as i64];
         reducer.allreduce_sum_i64(&mut counts);
         assert_eq!(counts, [n.min(3) as i64, (n * (n - 1) / 2) as i64]);
@@ -52,11 +103,22 @@ fn issue179_collectives() {
         }
         assert_eq!(reducer.world_rank(), rank);
     }
+    // Sampling only sums the two ranks sharing comm1, across a chunk boundary.
+    let start = world.rank() - group.rank();
+    for len in [0, 1, (1 << 19) + 1] {
+        let mut pairs = vec![Complex64::new(world.rank() as f64, -0.5); len];
+        group.sampling_sum_c64(&mut pairs);
+        assert!(pairs.iter().all(|z| {
+            (z.re - (2 * start + 1) as f64).abs() <= f64::EPSILON
+                && (z.im + 1.).abs() <= f64::EPSILON
+        }));
+    }
     // A MultiDef group keeps C's MPI_COMM_WORLD rank (#743); its own ranks restart at 0.
     let half = world.split_multi_def(2).unwrap();
     let half_group = half.split_groups(1).unwrap();
     for reducer in [&half as &dyn Reducer, &half_group as &dyn Reducer] {
         assert_eq!(reducer.world_rank(), world.rank());
+        check_complex_collectives(reducer, half.rank(), half.world_size(), 7);
     }
     assert_eq!(half.rank(), world.rank() % (world.world_size() / 2));
 }

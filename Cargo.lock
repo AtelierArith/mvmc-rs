@@ -639,6 +639,7 @@ dependencies = [
  "conv",
  "libffi",
  "mpi-sys",
+ "num-complex",
  "once_cell",
  "smallvec",
  "thiserror 2.0.18",
