@@ -292,9 +292,7 @@ pub fn rebuild(data: &ExpertModeData, ele_num: &[i64], matrix: &mut SlaterMatrix
             }
         }
     }
-    for (out, z) in matrix.slater_elm_real.as_mut_slice().iter_mut().zip(slater) {
-        *out = z.re;
-    }
+    matrix.refresh_real_slater();
 }
 
 // C BFStableFactor uses (-1)^(Ne*(Ne-1)/2) det F for the normal block.
@@ -312,6 +310,49 @@ enum FactorMode {
     GeneralInverse,
 }
 
+// C checks the first zero pivot even when the determinant itself is unused.
+// A proposal stops before solving, so its occupied block stays untouched.
+fn finish_lu<T: tenferro_linalg::LinalgScalar + Into<Complex64>>(
+    lu: &mut tenferro_linalg::Lu<tenferro_tensor::TypedTensor<T>>,
+    mode: FactorMode,
+    qp: usize,
+    engine: &mut dyn tenferro_tensor::Engine,
+    output: Option<&mut [T]>,
+) -> tenferro_tensor::Result<Result<Complex64, CalcMAllError>> {
+    use tenferro_linalg::{LinalgOps, TriangularSolveOptions, Uplo};
+    use tenferro_tensor::{Dest, TypedTensorViewMut};
+    let n = lu.u.shape()[0];
+    let u = lu.u.host_data()?;
+    let mut det = lu.parity.host_data()?[0].into();
+    for i in 0..n {
+        let diag = u[i * (n + 1)].into();
+        if diag == Complex64::ZERO {
+            return Ok(if mode == FactorMode::Proposal {
+                Ok(Complex64::ZERO)
+            } else {
+                Err(CalcMAllError::ZeroPivot { qp, info: i + 1 })
+            });
+        }
+        if mode != FactorMode::GeneralInverse {
+            det *= diag;
+        }
+    }
+    if n & 2 != 0 {
+        det = -det;
+    }
+    if mode != FactorMode::Proposal {
+        let y = lu.l.triangular_solve(&lu.p, engine)?;
+        let upper = TriangularSolveOptions::default().uplo(Uplo::Upper);
+        // After L Y = P, the compact P buffer is free for the real inverse.
+        let dst = match output {
+            Some(block) => Dest::overwrite(TypedTensorViewMut::from_col_major(&[n, n], block)?),
+            None => Dest::overwrite(&mut lu.p),
+        };
+        lu.u.triangular_solve_into(&y, &upper, engine, dst)?;
+    }
+    Ok(Ok(det))
+}
+
 fn factor(
     f: &mut [Complex64],
     n: usize,
@@ -319,8 +360,8 @@ fn factor(
     mode: FactorMode,
     qp: usize,
 ) -> Result<Complex64, CalcMAllError> {
-    use tenferro_linalg::{LinalgOps, TriangularSolveOptions, Uplo};
-    use tenferro_tensor::{Dest, TypedTensorView, TypedTensorViewMut};
+    use tenferro_linalg::LinalgOps;
+    use tenferro_tensor::TypedTensorView;
     let invert = mode != FactorMode::Proposal;
     assert_eq!(f.len(), n * n);
     if n == 0 {
@@ -331,60 +372,28 @@ fn factor(
     if f.iter().any(|z| !z.is_finite()) {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
-    // Instantiate the same operations for the two concrete tensor dtypes.
-    macro_rules! factor_typed {
-        ($block:expr) => {{
-            ENGINE.with_borrow_mut(|engine| {
-                engine.exec(|e| {
-                    let shape = [n, n];
-                    let block = $block;
-                    let a = TypedTensorView::from_col_major(&shape, block)?;
-                    let lu = a.lu(e)?;
-                    let u = lu.u.host_data()?;
-                    let mut det = Complex64::from(lu.parity.host_data()?[0]);
-                    for i in 0..n {
-                        let diag = Complex64::from(u[i * (n + 1)]);
-                        if diag == Complex64::ZERO {
-                            return Ok(if invert {
-                                Err(CalcMAllError::ZeroPivot { qp, info: i + 1 })
-                            } else {
-                                Ok(Complex64::ZERO)
-                            });
-                        }
-                        if mode != FactorMode::GeneralInverse {
-                            det *= diag;
+    let shape = [n, n];
+    let pf = ENGINE
+        .with_borrow_mut(|engine| {
+            engine.exec(|e| {
+                if complex {
+                    let mut lu = TypedTensorView::from_col_major(&shape, &*f)?.lu(e)?;
+                    finish_lu(&mut lu, mode, qp, e, Some(f))
+                } else {
+                    let mut lu = crate::tenferro_engine::real_part_view(&shape, f)?.lu(e)?;
+                    let result = finish_lu(&mut lu, mode, qp, e, None)?;
+                    if invert && result.is_ok() {
+                        for (dst, &x) in f.iter_mut().zip(lu.p.host_data()?) {
+                            *dst = x.into();
                         }
                     }
-                    if n & 2 != 0 {
-                        det = -det;
-                    }
-                    if invert {
-                        let y = lu.l.triangular_solve(&lu.p, e)?;
-                        let upper = TriangularSolveOptions::default().uplo(Uplo::Upper);
-                        // LU owns the factors. Reuse the compact input after the pivot check.
-                        let dst = TypedTensorViewMut::from_col_major(&shape, block)?;
-                        lu.u.triangular_solve_into(&y, &upper, e, Dest::overwrite(dst))?;
-                    }
-                    Ok(Ok(det))
-                })
+                    Ok(result)
+                }
             })
-        }};
-    }
-    let pf = if complex {
-        factor_typed!(&mut *f)
-    } else {
-        let mut real: Vec<_> = f.iter().map(|z| z.re).collect();
-        let result = factor_typed!(&mut real[..]);
-        if invert && matches!(result, Ok(Ok(_))) {
-            for (dst, src) in f.iter_mut().zip(real) {
-                *dst = src.into();
-            }
-        }
-        result
-    }
-    .map_err(|_| CalcMAllError::InputShape {
-        reason: "tenferro BackFlow block factorization failed",
-    })??;
+        })
+        .map_err(|_| CalcMAllError::InputShape {
+            reason: "tenferro BackFlow block factorization failed",
+        })??;
     if !pf.is_finite() || (invert && f.iter().any(|z| !z.is_finite())) {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
@@ -790,8 +799,54 @@ mod tests {
                 }
             }
             let mut swap = [Complex64::ZERO, z, Complex64::ONE, Complex64::ZERO];
+            let original = swap;
             let pf = factor(&mut swap, 2, complex, FactorMode::Proposal, 0).unwrap();
             assert!((pf - z).norm() < 8. * f64::EPSILON);
+            assert_eq!(swap, original);
+        }
+    }
+
+    #[test]
+    fn real_lu_reads_the_real_lane_and_clears_imaginary_parts_on_commit() {
+        let original = [2., 1., -1., 2.].map(|x| Complex64::new(x, 7.));
+        let mut f = original;
+        let pf = factor(&mut f, 2, false, FactorMode::Proposal, 0).unwrap();
+        assert!((pf + 5.).norm() < 16. * f64::EPSILON);
+        assert_eq!(f, original);
+
+        let pf = factor(&mut f, 2, false, FactorMode::Committed, 0).unwrap();
+        assert!((pf + 5.).norm() < 16. * f64::EPSILON);
+        // F = [[2,-1],[1,2]], F^-1 = [[2,1],[-1,2]] / 5, in column-major order.
+        for (z, x) in f.into_iter().zip([0.4, -0.2, 0.2, 0.4]) {
+            assert!((z.re - x).abs() < 8. * f64::EPSILON);
+            assert_eq!(z.im, 0.);
+            assert!(z.im.is_sign_positive());
+        }
+    }
+
+    #[test]
+    fn occupied_lu_checks_nonfinite_inputs_and_skips_unused_determinants() {
+        for complex in [false, true] {
+            let mut f = [Complex64::new(2., f64::NAN)];
+            assert!(matches!(
+                factor(&mut f, 1, complex, FactorMode::Proposal, 3),
+                Err(CalcMAllError::NonFinitePfaffian { qp: 3 })
+            ));
+            // The determinant overflows while every individual pivot, its
+            // squared modulus and its reciprocal remain in range.
+            let large = Complex64::from(1e120);
+            let mut f = [Complex64::ZERO; 9];
+            for i in [0, 4, 8] {
+                f[i] = large;
+            }
+            assert!(matches!(
+                factor(&mut f, 3, complex, FactorMode::Proposal, 4),
+                Err(CalcMAllError::NonFinitePfaffian { qp: 4 })
+            ));
+            factor(&mut f, 3, complex, FactorMode::GeneralInverse, 4).unwrap();
+            for i in [0, 4, 8] {
+                assert!((f[i] * large - 1.).norm() < 8. * f64::EPSILON);
+            }
         }
     }
 

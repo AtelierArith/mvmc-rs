@@ -301,19 +301,7 @@ pub fn vmc_make_sample_real_engine<
     let mut burn_flag = state.electron_config.counter[9] != 0;
     let pool = ThreadedPfaPackWorkspace::new(n_size, 1);
     let initialization = (|| {
-        // Sync the real-mode Slater table from the complex master.
-        // Both tables use the same flat layout. Borrow once so the content version
-        // advances once per table update, rather than contending on its global atomic
-        // for every element of every walker (issue #550).
-        for (dst, src) in state
-            .slater_matrix
-            .slater_elm_real
-            .as_mut_slice()
-            .iter_mut()
-            .zip(state.slater_matrix.slater_elm.as_slice())
-        {
-            *dst = src.re;
-        }
+        state.slater_matrix.refresh_real_slater();
 
         if burn_flag {
             state.electron_config.restore_burn();

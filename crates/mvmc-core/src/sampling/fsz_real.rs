@@ -55,15 +55,7 @@ pub fn vmc_make_sample_fsz_real_with_reducer<R: Reducer + ?Sized>(
     let pool = ThreadedPfaPackWorkspace::new(n_size, 1);
     init_loc_spn(&mut state.workspace.loc_spn, data);
     let loc_spn = state.workspace.loc_spn.clone();
-    for (dst, src) in state
-        .slater_matrix
-        .slater_elm_real
-        .as_mut_slice()
-        .iter_mut()
-        .zip(state.slater_matrix.slater_elm.as_slice())
-    {
-        *dst = src.re;
-    }
+    state.slater_matrix.refresh_real_slater();
     // Rust compresses Julia's reserved counter slot 10; slot 9 is the
     // Julia counter[11] burn marker, shared with the existing Rust drivers.
     let mut burn_flag = state.electron_config.counter[9] != 0;
