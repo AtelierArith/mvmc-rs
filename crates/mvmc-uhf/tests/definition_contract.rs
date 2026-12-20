@@ -91,6 +91,46 @@ fn message(result: Result<mvmc_uhf::UhfDefinition, UhfError>) -> String {
 const GOOD: &str = "Ncond 4\n2Sz 0\n";
 
 #[test]
+fn odd_occupations_reuse_the_same_hamiltonian_without_stale_columns() {
+    use mvmc_uhf::hf::{diag, green, HfState};
+
+    let dir = base("odd-occupations", "Ncond 3\n", "");
+    dir.write(
+        "namelist.def",
+        "ModPara modpara.def\nLocSpin locspn.def\nTrans trans.def\n",
+    );
+    let mut state = HfState::new(&definition(&dir).unwrap());
+    let mut engine = tenferro_cpu::CpuEngine::serial();
+    let n = state.n2;
+    // The upper triangle defines a 2x2 block with eigenvalues -1 and 1.
+    // Its lowest eigenvector is (1, i)/sqrt(2). The next site has energy 0.
+    state.ham[n] = Complex64::I;
+    for i in 3..n {
+        state.ham[i * (n + 1)] = Complex64::from(i as f64);
+    }
+    for count in [3, 1, 3] {
+        dir.write("modpara.def", &modpara(&format!("Ncond {count}\n")));
+        let def = definition(&dir).unwrap();
+        assert_eq!(def.nsize, count);
+        diag(&def, &mut state, &mut engine).unwrap();
+        assert_eq!(state.occupied.len(), n * count);
+        green(&def, &mut state, &mut engine).unwrap();
+        let trace: Complex64 = (0..n).map(|i| state.g[i * (n + 1)]).sum();
+        let off_diagonal = if count == 1 { 0.5 } else { 0.0 };
+        // Unit-scale 2x2 block, at most three orthonormal columns.
+        assert!((trace - count as f64).norm() < 32.0 * f64::EPSILON);
+        assert!((state.g[n] - Complex64::I * off_diagonal).norm() < 32.0 * f64::EPSILON);
+        assert!((state.g[1] + Complex64::I * off_diagonal).norm() < 32.0 * f64::EPSILON);
+    }
+    let mut mismatched = definition(&dir).unwrap();
+    mismatched.nsite += 1;
+    assert!(matches!(
+        diag(&mismatched, &mut state, &mut engine),
+        Err(UhfError::Definition(_))
+    ));
+}
+
+#[test]
 fn defaults_and_modpara_keys_follow_c() {
     let dir = base("defaults", GOOD, "");
     let def = definition(&dir).unwrap();

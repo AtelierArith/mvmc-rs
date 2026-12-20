@@ -227,15 +227,22 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
 }
 
 /// `diag()`: diagonalise the upper triangle of `Ham` and keep the occupied columns.
+/// At fixed site count the same state can be reused for a different filling.
 pub fn diag(
     def: &UhfDefinition,
     state: &mut HfState,
     engine: &mut CpuEngine,
 ) -> Result<(), UhfError> {
     let n2 = state.n2;
+    if def.nsite.checked_mul(2) != Some(n2) || def.nsize > n2 {
+        return Err(UhfError::Definition(
+            "UHF state dimensions do not match the Hamiltonian or filling".into(),
+        ));
+    }
     let (values, vectors) = linalg::eigh_upper(engine, n2, &state.ham)?;
     state.eigen_values = values;
-    state.occupied.copy_from_slice(&vectors[..n2 * def.nsize]);
+    state.occupied.clear();
+    state.occupied.extend_from_slice(&vectors[..n2 * def.nsize]);
     Ok(())
 }
 
