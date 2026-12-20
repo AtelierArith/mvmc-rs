@@ -1017,13 +1017,13 @@ tensor-native backend against pfapack (real Pfaffian bit-identical, inverse rela
 
 `TenferroNative` shows what a device-portable tenferro formulation looks like: all state in
 tensors with the plane axis trailing, no per-plane host loop, one session per call. It uses
-pfapack's pivot rule and elementwise update order (so the real Pfaffian is bit-identical) and
+pfapack's pivot rule and the Fortran DSKR2 and ZSKR2 update order and
 replaces the sequential kernels by whole-batch operations: the pivot search by `reduce_max` +
 `compare` + `select` + `reduce_min`, the batch-varying row/column swap by one-hot `select`
 masks and `reduce_sum`, the skew rank-2 update by broadcast elementwise operations with the
 block re-skewed through `U = triu(1)` and `U - Uᵀ` (#1159), the unit upper-triangular inverse by
 a single batched `triangular_solve_with` using `Uplo::Upper` and `Diag::Unit` (#914),
-the skew-tridiagonal solve by row recurrences over `[n, P]` slices, and the final
+the skew-tridiagonal solve by row recurrences over `[1, n, P]` slices, and the final
 pivot permutations by plane-indexed `gather` or batched one-hot `dot_general`.
 
 Stability (issue #466). The first version expanded the unit upper-triangular inverse as
@@ -1081,8 +1081,9 @@ The resident CUDA sampler does not use this reference backend.
 | 128 | 2 | f64 | 14624 → 13488 | 431.36 → 424.10 |
 | 128 | 2 | c64 | 15386 → 14250 | 642.20 → 618.30 |
 
-The final symmetric permutation (#918) takes six session operations with
-indexed gathers and eight with dense one-hot products. Two gathers cost
+The final symmetric permutation originally took six session operations with
+indexed gathers and eight with dense one-hot products (#918). After #1419
+these take five and four session operations respectively. Two gathers cost
 O(n² P) and reuse the same `[2,n,P]` source-index and plane pairs. They
 require the CPU `dtype-i64` feature even for i32 inputs because tenferro
 0.13 normalizes indices to i64. The general gather kernel costs more per
@@ -1175,6 +1176,57 @@ timings as a check for regressions only.
 | 64 | 2 | c64 | 7082 → 6395 | 69.18 → 55.11 |
 | 128 | 2 | f64 | 13488 → 12097 | 215.01 → 167.31 |
 | 128 | 2 | c64 | 14250 → 12859 | 408.18 → 293.10 |
+
+#### Broadcast read views on the CPU reference (#1419)
+
+In tenferro 0.15.1, explicit `broadcast_in_dim` on `CpuEngine` copies into
+an owned output. Binary arithmetic, `compare` and `where_select` already
+align trailing axes through zero-stride read views. Each `[P]` operand
+therefore works across all rows and columns. In the rank-2 update a
+`[k, 1, P]` column times a `[k, P]` row produces the required outer product.
+`Tensor::try_reshape_in_place` changes singleton axes on compact host
+results. The update still evaluates `(A + x t1) - y t2` in that order.
+The single-plane regression checks both the Pfaffian and an inverse entry
+on a 4×4 input where grouping the two products first loses the real part.
+
+For the dense permutation path each complete batch used `23n - 5` explicit
+broadcasts and `14n - 14` session reshapes. Only one explicit broadcast
+remains to initialize the per-plane permutation. The gather path also
+expands the plane indices for concatenation. The measured session count
+decreases by `37n - 20` on every dense case below. It counts calls through
+`Ops::s`, excluding host constructors and metadata changes.
+
+We used serial tenferro 0.15.0 on a shared Linux x86_64 Xeon E5-2699 v3
+with rustc 1.99.1. A is `646d75b7` with the same benchmark example copied
+in and B includes #1419. Use the #914 inputs and run ABBA three times per
+case. Each process warms up once, then averages 50, 8, 3 or 1 complete
+calls for n = 2, 16, 64 or 128 respectively. The table gives medians over
+six processes per version. Peak RSS covers the entire process, including
+the warmup. It rose slightly on the smallest cases. The f64 timings at
+n = 16 overlap (8.03–8.34 and 7.89–8.20 ms). The resident CUDA sampler
+does not call this CPU backend.
+
+| n | P | dtype | session calls A → B | ms/call A → B | peak KiB A → B |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 8 | f64 | 125 → 71 | 0.741 → 0.676 | 12240 → 12816 |
+| 2 | 8 | c64 | 126 → 72 | 0.829 → 0.731 | 13084 → 13368 |
+| 16 | 8 | f64 | 1422 → 850 | 8.141 → 7.994 | 14882 → 14938 |
+| 16 | 8 | c64 | 1437 → 865 | 9.405 → 8.820 | 15586 → 15328 |
+| 64 | 2 | f64 | 5862 → 3514 | 38.907 → 36.238 | 20236 → 19872 |
+| 64 | 2 | c64 | 5925 → 3577 | 51.491 → 46.568 | 19008 → 18434 |
+| 128 | 2 | f64 | 11782 → 7066 | 133.567 → 117.070 | 55674 → 53712 |
+| 128 | 2 | c64 | 11909 → 7193 | 212.489 → 181.357 | 33260 → 30216 |
+
+For each version, run the example with arguments `dtype n P calls` and
+collect the session count separately.
+
+```sh
+cargo build --locked -p mvmc-gpu --profile test-fast --example tenferro_native_bench
+bench=target/test-fast/examples/tenferro_native_bench
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+/usr/bin/time -f %M taskset -c 8 "$bench" c64 128 2 1
+MVMC_GPU_NATIVE_OPCOUNT=1 taskset -c 8 "$bench" c64 128 2 1
+```
 
 ### 11.6 Validation harness (#424) and the invM convention
 

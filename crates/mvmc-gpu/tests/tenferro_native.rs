@@ -74,6 +74,38 @@ fn native_complex_matches_pfapack() {
 }
 
 #[test]
+fn native_single_plane_preserves_rank_two_cancellation_order() {
+    fn check<T: TestScalar>(z: T) {
+        let four = T::from_pair(4., 0.);
+        let mut a = [T::zero(); 16];
+        for (i, j, value) in [
+            (0, 1, T::one()),
+            (0, 2, T::one()),
+            (0, 3, T::from_pair(-2., 0.)),
+            (1, 2, T::from_pair(2., 0.)),
+            (1, 3, z),
+            (2, 3, four),
+        ] {
+            a[i + 4 * j] = value;
+            a[j + 4 * i] = -value;
+        }
+        // The first pivot gives A01 = (1 + (-2) * (2 / 4)) - 1 * (z / 4).
+        // Grouping the two products first would lose the real part of z / 4.
+        // Pf = -z and A^-1[0, 1] = 4 / z. The powers of two scale exactly.
+        // Allow eight roundings for the complex division and products.
+        let out = pfaffian_inverse_batched(&Backend::TenferroNative, &a, 4, 1, 1).unwrap();
+        assert_eq!(out.status, [PlaneStatus::Ok]);
+        let tol = 8. * f64::EPSILON;
+        assert!((out.pf[0] + z).modulus() <= tol * z.modulus());
+        assert!((out.inv[4] * z - four).modulus() <= tol * 4.);
+    }
+    let tiny = 2_f64.powi(-52);
+    check(tiny);
+    check(Complex64::new(tiny, 0.));
+    check(Complex64::new(tiny, tiny / 2.));
+}
+
+#[test]
 fn native_reports_zero_pivot_and_isolates_planes() {
     let n = 6;
     let mut planes = random_planes::<f64>(n, 4, 5);
@@ -375,6 +407,35 @@ fn upper_input_preserves_failure_statuses_and_empty_batches() {
     }
     check::<f64>();
     check::<Complex64>();
+}
+
+fn check_empty_gather<T: TestScalar>(n: usize) {
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        for (nqp, batch) in [(0, 2), (3, 0), (0, 0)] {
+            let out = pfaffian_inverse_batched::<T>(&backend, &[], n, nqp, batch).unwrap();
+            assert_eq!((out.n, out.nqp, out.batch), (n, nqp, batch));
+            assert!(out.pf.is_empty() && out.inv.is_empty() && out.status.is_empty());
+        }
+        // An empty batch still needs a valid matrix side and an empty input.
+        assert!(matches!(
+            pfaffian_inverse_batched::<T>(&backend, &[], n + 1, 0, 2),
+            Err(mvmc_gpu::Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            pfaffian_inverse_batched(&backend, &[T::one()], n, 3, 0),
+            Err(mvmc_gpu::Error::InvalidShape(_))
+        ));
+    }
+}
+
+#[test]
+fn empty_batches_at_the_real_gather_threshold() {
+    check_empty_gather::<f64>(512);
+}
+
+#[test]
+fn empty_batches_at_the_complex_gather_threshold() {
+    check_empty_gather::<Complex64>(256);
 }
 
 #[test]

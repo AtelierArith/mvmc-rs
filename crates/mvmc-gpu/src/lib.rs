@@ -146,6 +146,7 @@ fn validate(len: usize, n: usize, nqp: usize, batch: usize) -> Result<usize> {
 ///
 /// `planes` is column-major with plane order `p = q + NQP * b`. `n` must be even and `>= 2`.
 /// Like pfapack, the factorization trusts the strict upper triangle of each plane.
+/// If either batch axis is empty, the output retains both dimensions and has no planes.
 ///
 /// # Errors
 ///
@@ -159,6 +160,17 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
     batch: usize,
 ) -> Result<BatchedPfaffian<T>> {
     let count = validate(planes.len(), n, nqp, batch)?;
+    // An empty plane axis has no valid gather window. It also needs no solver scratch.
+    if count == 0 {
+        return Ok(BatchedPfaffian {
+            n,
+            nqp,
+            batch,
+            pf: Vec::new(),
+            inv: Vec::new(),
+            status: Vec::new(),
+        });
+    }
     let (pf, inv, status) = match backend {
         Backend::CpuPfapack => cpu::run(planes, n, count),
         Backend::TenferroNative => tenferro_native::run(planes, n, count)?,
