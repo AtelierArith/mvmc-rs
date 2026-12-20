@@ -37,10 +37,8 @@ pub struct HfState {
     pub g_old: Vec<Complex64>,
     /// Mean-field Hamiltonian.
     pub ham: Vec<Complex64>,
-    /// `R_SLT[2N][Nsize]` (conjugated occupied eigenvectors).
-    pub r_slt: Vec<Complex64>,
-    /// `L_SLT[Nsize][2N]` (occupied eigenvectors).
-    pub l_slt: Vec<Complex64>,
+    /// Occupied eigenvectors U, shaped `[2N, Nsize]` in the eigensolver's gauge.
+    pub occupied: Vec<Complex64>,
     /// Eigenvalues of the last diagonalisation.
     pub eigen_values: Vec<f64>,
     /// Total energy of the last `cal_energy`.
@@ -61,8 +59,7 @@ impl HfState {
             g: vec![zero; n2 * n2],
             g_old: vec![zero; n2 * n2],
             ham: vec![zero; n2 * n2],
-            r_slt: vec![zero; n2 * def.nsize],
-            l_slt: vec![zero; def.nsize * n2],
+            occupied: vec![zero; n2 * def.nsize],
             eigen_values: vec![0.0; n2],
             energy: 0.0,
             rest: 0.0,
@@ -229,8 +226,7 @@ pub fn makeham(def: &UhfDefinition, state: &mut HfState) {
     }
 }
 
-/// `diag()`: diagonalise `Ham` (upper triangle) and store the
-/// occupied eigenvectors as `R_SLT = U^*` and `L_SLT = U^T`.
+/// `diag()`: diagonalise the upper triangle of `Ham` and keep the occupied columns.
 pub fn diag(
     def: &UhfDefinition,
     state: &mut HfState,
@@ -238,18 +234,12 @@ pub fn diag(
 ) -> Result<(), UhfError> {
     let n2 = state.n2;
     let (values, vectors) = linalg::eigh_upper(engine, n2, &state.ham)?;
-    state.eigen_values.copy_from_slice(&values);
-    for k in 0..def.nsize {
-        for l in 0..n2 {
-            let v = vectors[l + n2 * k];
-            state.r_slt[l + n2 * k] = v.conj();
-            state.l_slt[k + def.nsize * l] = v;
-        }
-    }
+    state.eigen_values = values;
+    state.occupied.copy_from_slice(&vectors[..n2 * def.nsize]);
     Ok(())
 }
 
-/// `green()`: `G = R_SLT * L_SLT`, retaining the previous Green function for mixing.
+/// `green()`: `G = conj(U) Uᵀ`, retaining the previous Green function for mixing.
 pub fn green(
     def: &UhfDefinition,
     state: &mut HfState,
@@ -259,8 +249,7 @@ pub fn green(
         engine,
         state.n2,
         def.nsize,
-        &state.r_slt,
-        &state.l_slt,
+        &state.occupied,
         &mut state.g_old,
     )?;
     std::mem::swap(&mut state.g, &mut state.g_old);
@@ -268,7 +257,11 @@ pub fn green(
 }
 
 /// `cal_energy()`: energy, particle number, residual and linear mixing.
-pub fn cal_energy(def: &UhfDefinition, state: &mut HfState) {
+pub fn cal_energy(
+    def: &UhfDefinition,
+    state: &mut HfState,
+    engine: &mut CpuEngine,
+) -> Result<(), UhfError> {
     let ns = def.nsite;
     let n2 = state.n2;
     let site = |s: i32, spin: i32| s as usize + spin as usize * ns;
@@ -352,7 +345,7 @@ pub fn cal_energy(def: &UhfDefinition, state: &mut HfState) {
     state.energy = e_band + e_coulomb_intra + e_coulomb_inter + e_hund;
     state.energy += e_exchange + e_pair_hopping + e_inter_all;
 
-    let mix = def.mix;
+    // Trace and residual use the unmixed Green function in C row order.
     state.rest = 0.0;
     let mut num = 0.0_f64;
     for i in 0..n2 {
@@ -361,9 +354,9 @@ pub fn cal_energy(def: &UhfDefinition, state: &mut HfState) {
             let offset = i + n2 * j;
             let tmp = (state.g_old[offset] - state.g[offset]).norm();
             state.rest += tmp * tmp;
-            state.g[offset] = rc(1.0 - mix, state.g_old[offset]) + rc(mix, state.g[offset]);
         }
     }
     state.num = num;
     state.rest = state.rest.sqrt() / (2.0 * def.nsite as f64 * def.nsite as f64);
+    linalg::mix_green(engine, def.mix, &state.g_old, &mut state.g).map_err(UhfError::GreenMixing)
 }

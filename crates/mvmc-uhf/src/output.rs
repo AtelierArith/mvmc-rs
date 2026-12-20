@@ -159,23 +159,15 @@ fn make_orbital_file(
     };
     let occupied = def.ne.max(0) as usize;
     if mode == OrbitalOutputMode::AntiParallel {
-        // for anti-parallel, re-diagonalise each spin block
-        let block = |row0: usize, col0: usize| -> Vec<Complex64> {
-            let mut m = vec![Complex64::new(0.0, 0.0); ns * ns];
-            for i in 0..ns {
-                for j in 0..ns {
-                    m[i + ns * j] = state.ham[(i + row0) + n2 * (j + col0)];
-                }
-            }
-            m
-        };
-        let (_, slt_u) = linalg::eigh_upper(engine, ns, &block(0, 0))?;
-        let (_, slt_d) = linalg::eigh_upper(engine, ns, &block(ns, ns))?;
+        // The diagonal spin blocks share the full Hamiltonian's column stride.
+        let (_, slt_u) = linalg::eigh_upper_strided(engine, ns, n2, &state.ham)?;
+        let down = &state.ham[ns * (n2 + 1)..];
+        let (_, slt_d) = linalg::eigh_upper_strided(engine, ns, n2, down)?;
         let ap_fij = linalg::orbital_pair_product(engine, ns, occupied, &slt_u, &slt_d)
             .map_err(UhfError::OrbitalPairProduct)?;
         output_anti_parallel(def, &ap_fij, ns, false, rng, base, "fij")?;
     } else {
-        let fij = linalg::antisymmetric_orbital_pair_product(engine, n2, occupied, &state.r_slt)
+        let fij = linalg::antisymmetric_orbital_pair_product(engine, n2, occupied, &state.occupied)
             .map_err(UhfError::OrbitalPairProduct)?;
         if mode == OrbitalOutputMode::AntiParallelAndParallel {
             output_anti_parallel(def, &fij, n2, true, rng, base, "Fij")?;
