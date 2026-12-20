@@ -1263,6 +1263,20 @@ fn resident_opt_ignores_classical_lanczos() {
 }
 
 #[test]
+fn resident_upload_checks_logical_bytes_before_accessing_the_device() {
+    let words = [0u32; 3];
+    assert!(!needs_upload(0, &words[..0]).unwrap());
+    assert!(!needs_upload(4, &words[..0]).unwrap());
+    assert!(needs_upload(12, &words).unwrap());
+    assert!(needs_upload(16, &words).unwrap());
+    // An 11-byte buffer is backed by three i32 words. Padding is not capacity.
+    let error = needs_upload(11, &words).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("device upload exceeds buffer capacity"));
+}
+
+#[test]
 #[ignore = "requires CUDA for tenferro full FP64 uploads"]
 fn full_f64_upload_round_trips_across_raw_scopes() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
@@ -1296,6 +1310,16 @@ fn full_f64_upload_round_trips_across_raw_scopes() {
     // Partial uploads must still use initialized storage, even on pool reuse.
     let mut partial = [f64::NAN; 3];
     with_raw_exec(&mut engine, "test.upload_f64.partial", |exec| {
+        let before = raw_exec_counters();
+        let empty = upload::<u32>(exec, &[])?;
+        assert_eq!(empty.byte_len(), 0);
+        assert_ne!(exec.ptr(&empty)?, 0);
+        let error = upload_into(exec, exec.alloc_bytes(11)?, &[0u32; 3])
+            .expect_err("accepted an upload into padding");
+        assert!(error
+            .to_string()
+            .contains("device upload exceeds buffer capacity"));
+        assert_eq!(raw_exec_counters(), before);
         let data = upload_into(exec, exec.alloc_f64(3)?, &[3.5_f64])?;
         // SAFETY: the allocation covers all three host elements.
         unsafe { exec.download(&mut partial, exec.ptr(&data)?) }

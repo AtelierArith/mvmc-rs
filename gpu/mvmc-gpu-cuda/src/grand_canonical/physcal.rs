@@ -1,6 +1,7 @@
 //! Indexed GC PhysCal. Initialization and per-bin output run
 //! on the host. The optional C tape is a single upload for reference replay.
 use super::{invalid, GcOutput, GeneralGcEndpoints, GeneralGcProposal, GeneralGcWalkers, THREADS};
+use crate::opt::upload;
 use mvmc_core::state::{PhysicalQuantities, SlaterElmFlat, VmcOptimizationState};
 use mvmc_core::InitialDef;
 use mvmc_expert_parsers::{ExpertModeData, Spin};
@@ -869,17 +870,6 @@ impl Plan {
         }
         Ok((values, wc))
     }
-}
-
-pub(super) fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer> {
-    let buffer = exec.alloc_bytes(std::mem::size_of_val(values))?;
-    if !values.is_empty() {
-        // SAFETY: exact-size destination and initialized scalar or array inputs.
-        unsafe {
-            exec.upload(exec.ptr(&buffer)?, values)?;
-        }
-    }
-    Ok(buffer)
 }
 
 /// Run the indexed GC PhysCal bins from one continuous chain. Supported sections are

@@ -375,7 +375,12 @@ fn i(n: usize) -> Arg {
 fn gpu_error(message: impl Into<String>) -> tenferro_tensor::Error {
     tenferro_tensor::Error::unsupported("resident Opt", message.into())
 }
-fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> tenferro_tensor::Result<DeviceBuffer> {
+
+/// Byte-oriented kernel inputs, including short-lived pageable tables.
+pub(crate) fn upload<T: Copy>(
+    exec: &RawExec<'_, '_>,
+    values: &[T],
+) -> tenferro_tensor::Result<DeviceBuffer> {
     upload_into(
         exec,
         exec.alloc_bytes(std::mem::size_of_val(values))?,
@@ -389,17 +394,23 @@ fn upload_f64(exec: &RawExec<'_, '_>, values: &[f64]) -> tenferro_tensor::Result
     upload_into(exec, exec.alloc_f64(values.len())?, values)
 }
 
+fn needs_upload<T>(capacity: usize, values: &[T]) -> tenferro_tensor::Result<bool> {
+    let bytes = std::mem::size_of_val(values);
+    if bytes > capacity {
+        return Err(gpu_error("device upload exceeds buffer capacity"));
+    }
+    Ok(bytes != 0)
+}
+
 fn upload_into<T: Copy>(
     exec: &RawExec<'_, '_>,
     b: DeviceBuffer,
     values: &[T],
 ) -> tenferro_tensor::Result<DeviceBuffer> {
-    if b.byte_len() < std::mem::size_of_val(values) {
-        return Err(gpu_error("device upload exceeds buffer capacity"));
-    }
-    // SAFETY: validated capacity and the scope synchronizes before returning.
-    unsafe {
-        exec.upload(exec.ptr(&b)?, values)?;
+    if needs_upload(b.byte_len(), values)? {
+        // SAFETY: the input fits. RawExec::upload stages pageable sources
+        // before returning, including temporaries created inside this scope.
+        unsafe { exec.upload(exec.ptr(&b)?, values)? };
     }
     Ok(b)
 }

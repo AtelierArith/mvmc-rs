@@ -1,7 +1,6 @@
 //! Resident first-step stabilized GC Lanczos with compact or streamed powers.
 mod rows;
 mod split;
-use super::physcal::upload;
 use crate::stabilized::split::{FitChannel, Worker};
 use mvmc_core::{
     lanczos::{StabilizedFit, StabilizedStatistics},
@@ -434,7 +433,9 @@ impl GcLanczos {
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
                 let module = crate::load_module(exec, &source, KERNELS)?;
-                let model = upload(exec, &self.model)?;
+                // SAFETY: self.model stays immutable through the kernel scope's
+                // terminal synchronization, including on submission errors.
+                let model = unsafe { exec.upload_f64(&self.model)? };
                 let table = exec.alloc_f64(9 * if self.streamed { total } else { states })?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
                 let series = exec.alloc_f64(self.chains * series_stride as usize)?;
@@ -576,11 +577,14 @@ impl GcLanczos {
                 let coefficients = fit.coeff.clone();
                 (Some(fit), coefficients)
             };
+        let coefficient_lanes = crate::interleaved(&coefficients)?;
         let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
             let module = crate::load_module(exec, &source, KERNELS)?;
-            let coeff = upload(exec, &coefficients)?;
+            // SAFETY: the owning coefficients outlive this synchronizing
+            // scope. The kernels read each adjacent pair as one rcx.
+            let coeff = unsafe { exec.upload_f64(coefficient_lanes)? };
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             if !self.streamed {
                 // SAFETY: each thread reads its three powers and error bounds
