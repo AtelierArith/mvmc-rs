@@ -39,7 +39,7 @@ use tenferro_tensor::{
     TypedTensorView, TypedTensorViewMut,
 };
 
-use crate::tenferro_engine::{SerialEngine, StageError};
+use crate::tenferro_engine::{contract_axis, SerialEngine, StageError};
 
 /// A strided view of real values: a real array or the real parts of a complex array.
 #[derive(Clone, Copy)]
@@ -154,15 +154,6 @@ pub struct TenferroStats {
     pub cg_uploads: u64,
 }
 
-fn dot(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
-    DotGeneralConfig {
-        lhs_contracting_dims: [contract_l].into_iter().collect(),
-        rhs_contracting_dims: [contract_r].into_iter().collect(),
-        lhs_batch_dims: [].into_iter().collect(),
-        rhs_batch_dims: [].into_iter().collect(),
-    }
-}
-
 /// Column-major SR product on a derivative store shaped [components, sample columns].
 /// The resident complex solver stacks its real and imaginary sample columns before
 /// constructing this plan. The CPU complex solver conjugates the right operand.
@@ -182,7 +173,7 @@ impl SrProduct {
         Self {
             lhs: shape,
             rhs: shape,
-            dot: dot(1, 1),
+            dot: contract_axis(1, 1),
         }
     }
 
@@ -191,7 +182,7 @@ impl SrProduct {
         Self {
             lhs: [components, columns],
             rhs: [columns, 1],
-            dot: dot(1, 0),
+            dot: contract_axis(1, 0),
         }
     }
 }
@@ -286,7 +277,7 @@ impl TenferroSr {
             engine.dot_general_read_into_accum(
                 lhs,
                 rhs,
-                &dot(1, 1),
+                &contract_axis(1, 1),
                 add,
                 TensorWrite::from_view(TensorViewMut::F64(view)),
             )
@@ -468,14 +459,14 @@ impl TenferroSr {
             engine.dot_general_read_into(
                 xt.into_tensor_read()?,
                 op.as_read(),
-                &dot(0, 0),
+                &contract_axis(0, 0),
                 TensorWrite::from_view(TensorViewMut::F64(y.as_view_mut())),
             )?;
             let out = TypedTensorViewMut::from_col_major(&vector, z)?;
             engine.dot_general_read_into(
                 op.as_read(),
                 y.as_read(),
-                &dot(1, 0),
+                &contract_axis(1, 0),
                 TensorWrite::from_view(TensorViewMut::F64(out)),
             )
         })

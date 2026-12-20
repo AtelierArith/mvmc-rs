@@ -776,8 +776,9 @@ where
         + std::ops::Neg<Output = T>
         + std::ops::Add<Output = T>,
 {
+    use crate::tenferro_engine::contract_axis;
     use tenferro_runtime::CoreOps;
-    use tenferro_tensor::{DotGeneralConfig, TypedTensorView};
+    use tenferro_tensor::TypedTensorView;
 
     let n = msa.len();
     let n2 = 2 * n;
@@ -791,12 +792,7 @@ where
             .exec(|e| {
                 let a = TypedTensorView::from_col_major(&[nsize, nsize], inv)?;
                 let v = TypedTensorView::from_col_major(&[nsize, n], &vectors)?;
-                let transpose_left = DotGeneralConfig {
-                    lhs_contracting_dims: [0].into_iter().collect(),
-                    rhs_contracting_dims: [0].into_iter().collect(),
-                    lhs_batch_dims: Default::default(),
-                    rhs_batch_dims: Default::default(),
-                };
+                let transpose_left = contract_axis(0, 0);
                 // Y = inv^T V. Reuse its selected rows for the lower-left block.
                 let y = a.dot_general(&v, transpose_left.clone(), e)?;
                 let gram = y.dot_general(&v, transpose_left, e)?;

@@ -44,23 +44,15 @@
 use num_complex::Complex64;
 use tenferro_cpu::{CpuEngine, DotLayout, PreparedDot};
 use tenferro_runtime::CoreOps;
-use tenferro_tensor::{DotGeneralConfig, Engine, TypedTensorView};
+use tenferro_tensor::{DotGeneralConfig, Engine, TypedTensor, TypedTensorView};
 
 use crate::c_timer::CTimer;
 use crate::observables;
 use crate::slater_derivative;
 use crate::state::{InvMColMajor, VmcOptimizationState};
-use crate::tenferro_engine::{SerialEngine, StageError};
+use crate::tenferro_engine::{contract_axis, real_part_view, SerialEngine, StageError};
 use crate::threading;
 use mvmc_expert_parsers::ExpertModeData;
-
-/// Borrow the real component of each QP weight without materializing a vector.
-fn real_qp_weights(values: &[Complex64]) -> tenferro_tensor::Result<TypedTensorView<'_, f64>> {
-    let shape = [values.len()];
-    let lanes = TypedTensorView::from_col_major(&shape, values)?.as_real_view()?;
-    // Select lane zero of [component, QP], keeping the QP stride for the dot.
-    TypedTensorView::from_slice(shape, [lanes.strides()[1]], 0, lanes.as_slice()?)
-}
 
 /// Inputs of one saved-sample measurement. The runner's working Slater tables
 /// (already swapped in) hold the sample.
@@ -103,7 +95,7 @@ fn sector_qp_reduction(
     n_sp: usize,
     sectors: usize,
     inv: &InvMColMajor<f64>,
-) -> tenferro_tensor::Result<Vec<f64>> {
+) -> tenferro_tensor::Result<TypedTensor<f64>> {
     let nn = inv.n_size() * inv.n_size();
     let plane_stride = inv.qp_stride();
     let w_shape = [4, n_sp, sectors];
@@ -118,18 +110,7 @@ fn sector_qp_reduction(
         lhs_batch_dims: [2].into_iter().collect(),
         rhs_batch_dims: [2].into_iter().collect(),
     };
-    let a = w_t.dot_general(&inv_t, config, engine)?;
-    Ok(a.host_data()?.to_vec())
-}
-
-/// Contraction of a trailing axis into a leading axis.
-fn contract_into(contract_l: usize, contract_r: usize) -> DotGeneralConfig {
-    DotGeneralConfig {
-        lhs_contracting_dims: [contract_l].into_iter().collect(),
-        rhs_contracting_dims: [contract_r].into_iter().collect(),
-        lhs_batch_dims: [].into_iter().collect(),
-        rhs_batch_dims: [].into_iter().collect(),
-    }
+    w_t.dot_general(&inv_t, config, engine)
 }
 
 /// One inverse and Slater gather panel plus their accumulated products.
@@ -344,7 +325,8 @@ impl TenferroMeasurement {
             input.ele_num,
         )?;
         let new_ip = self.transfer_new_ip(input, &ctx)?;
-        Ok(fold_transfer_energy(energy, input, &ctx, &new_ip))
+        let table = new_ip.as_ref().map(|table| table.host_data()).transpose()?;
+        Ok(fold_transfer_energy(energy, input, &ctx, table))
     }
 
     /// Batched `new_ip` ratio table: for every active transfer term `t`,
@@ -355,10 +337,9 @@ impl TenferroMeasurement {
         &mut self,
         input: &MeasurementInput<'_>,
         ctx: &TransferContext,
-    ) -> Result<Vec<f64>, StageError> {
-        let active = &ctx.active;
-        if active.is_empty() || ctx.n_qp == 0 {
-            return Ok(vec![0.0; active.len()]);
+    ) -> Result<Option<TypedTensor<f64>>, StageError> {
+        if ctx.active.is_empty() || ctx.n_qp == 0 {
+            return Ok(None);
         }
         let n_qp = ctx.n_qp;
         let weights = input
@@ -366,7 +347,7 @@ impl TenferroMeasurement {
             .qp_weights
             .as_ref()
             .expect("n_qp > 0 requires QP weights");
-        let w_t = real_qp_weights(&weights.qp_full_weight[..n_qp])?;
+        let w_t = real_part_view(&[n_qp], &weights.qp_full_weight[..n_qp])?;
         let pf = &input.state.slater_matrix.pf_m_real[..n_qp];
         self.engine.exec_cpu(|engine| {
             let ratio = self.transfer.ratios(engine, input, ctx)?;
@@ -374,8 +355,9 @@ impl TenferroMeasurement {
             // `new_pf = -(ratio * pf)` then `new_ip = sum_qp w * new_pf`: the C grouping,
             // with only the QP summation order left to the tensor reduction.
             let new_pf = ratio.mul(&pf_t, engine)?.neg(engine)?;
-            let new_ip = new_pf.dot_general(&w_t, contract_into(1, 0), engine)?;
-            Ok(new_ip.host_data()?.to_vec())
+            new_pf
+                .dot_general(&w_t, contract_axis(1, 0), engine)
+                .map(Some)
         })
     }
 
@@ -465,6 +447,7 @@ impl TenferroMeasurement {
         let a = self
             .engine
             .exec(|engine| sector_qp_reduction(engine, &w, n_sp, sectors, inv))?;
+        let a = a.host_data()?;
         // `a` is [4, n*n, T] (batch axis last): element (block, k, trans).
         for trans in (0..sectors).filter(|&t| active(t)) {
             for msi in 0..n_size {
@@ -742,13 +725,15 @@ fn fold_transfer_energy(
     mut energy: f64,
     input: &MeasurementInput<'_>,
     ctx: &TransferContext,
-    new_ip: &[f64],
+    new_ip: Option<&[f64]>,
 ) -> f64 {
     for (term, outcome) in input.state.transfer_cache.terms.iter().zip(&ctx.outcomes) {
         let g1 = match *outcome {
             TermOutcome::Immediate(value) => value,
             TermOutcome::Deferred(index) => {
-                ctx.active[index].proj_ratio * new_ip[index] / input.ip.re
+                // A zero-length QP sum contributes zero, even for an active hop.
+                let ratio = new_ip.map_or(0., |table| table[index]);
+                ctx.active[index].proj_ratio * ratio / input.ip.re
             }
         };
         energy -= term.value.re * g1;
@@ -778,7 +763,7 @@ mod layout_tests {
             Complex64::new(-3., 19.),
         ];
         for n in 1..=weights.len() {
-            let view = real_qp_weights(&weights[..n]).unwrap();
+            let view = real_part_view(&[n], &weights[..n]).unwrap();
             assert_eq!(view.shape(), &[n]);
             assert_eq!(view.strides(), &[2]);
             for (q, weight) in weights[..n].iter().enumerate() {
@@ -788,11 +773,62 @@ mod layout_tests {
     }
 
     #[test]
+    fn empty_qp_sum_keeps_the_density_and_discards_the_previous_hop() {
+        use mvmc_expert_parsers::{Spin, TransferTerm};
+
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 2;
+        data.modpara.nelec = 1;
+        for (site1, value) in [(0, 3.0), (1, 2.0)] {
+            data.transfer_terms.push(TransferTerm {
+                site1,
+                spin1: Spin::Up,
+                site2: 0,
+                spin2: Spin::Up,
+                value: Complex64::from(value),
+            });
+        }
+        let mut state = VmcOptimizationState::zeros(2, 1, 0, 0, 1, 1, false, false);
+        observables::refresh_transfer_cache(&data, &mut state);
+        state.slater_matrix.pf_m_real.fill(1.);
+        state.slater_matrix.inv_m_real.as_mut_slice().fill(1.);
+        state.slater_matrix.slater_elm_real.as_mut_slice().fill(1.);
+        let mut measurement = TenferroMeasurement::new();
+        // Density contributes -3. The hop adds -2 * (-2 / 2) when the
+        // single QP has weight one. Only the density survives an empty sum.
+        for (weights, expected) in [(vec![Complex64::ONE], 4.), (vec![], 2.)] {
+            data.qp_weights = Some(mvmc_expert_parsers::types::QuantumProjectionWeights {
+                qp_full_weight: weights,
+                ..Default::default()
+            });
+            let mut input = MeasurementInput {
+                data: &data,
+                state: &mut state,
+                ip: Complex64::from(2.),
+                ele_idx: &[0, 1],
+                ele_cfg: &[0, -1, -1, 0],
+                ele_num: &[1, 0, 0, 1],
+                ele_proj_cnt: &[],
+                ele_spn: &[],
+            };
+            let energy = measurement.fold_transfers(5., &mut input).unwrap();
+            assert!((energy - expected).abs() <= 8. * f64::EPSILON);
+        }
+    }
+
+    #[test]
     fn transfer_panels_keep_qp_last_and_preserve_the_electron_reduction() {
-        let data = ExpertModeData::new();
+        let mut data = ExpertModeData::new();
+        data.qp_weights = Some(mvmc_expert_parsers::types::QuantumProjectionWeights {
+            qp_full_weight: (1..=5)
+                .map(|q| Complex64::new(q as f64, f64::NAN))
+                .collect(),
+            ..Default::default()
+        });
         let mut state = VmcOptimizationState::zeros(17, 16, 0, 0, 5, 1, false, false);
         let matrix = &mut state.slater_matrix;
         let large = 2_f64.powi(60);
+        matrix.pf_m_real.fill(2.);
         matrix.inv_m_real.as_mut_slice().fill(f64::NAN);
         matrix.slater_elm_real.as_mut_slice().fill(f64::NAN);
         for q in 0..5 {
@@ -828,9 +864,18 @@ mod layout_tests {
             ele_proj_cnt: &[],
             ele_spn: &[],
         };
-        let mut engine = CpuEngine::serial();
-        let mut scratch = TransferScratch::default();
-        for (terms, n_qp) in [(3, 5), (3, 5), (4, 4), (1, 1), (5, 4), (2, 1), (1, 2)] {
+        let mut measurement = TenferroMeasurement::new();
+        for (terms, n_qp) in [
+            (3, 5),
+            (0, 5),
+            (3, 0),
+            (3, 5),
+            (4, 4),
+            (1, 1),
+            (5, 4),
+            (2, 1),
+            (1, 2),
+        ] {
             let ctx = TransferContext {
                 n_site: 17,
                 n_elec: 16,
@@ -846,8 +891,15 @@ mod layout_tests {
                     })
                     .collect(),
             };
-            scratch.ratios(&mut engine, &input, &ctx).unwrap();
+            let new_ip = measurement.transfer_new_ip(&input, &ctx).unwrap();
             let count = terms * n_qp;
+            if count == 0 {
+                assert!(new_ip.is_none());
+                continue;
+            }
+            let new_ip = new_ip.unwrap();
+            assert_eq!(new_ip.shape(), &[terms]);
+            let scratch = &measurement.transfer;
             assert_eq!(scratch.offsets.len(), if n_qp == 1 { 0 } else { terms });
             assert_eq!(scratch.inverse.len(), if count == 1 { 32 } else { count });
             assert_eq!(scratch.slater.len(), scratch.inverse.len());
@@ -857,22 +909,26 @@ mod layout_tests {
             // tenferro 0.15 (strided-basic 0.18) combines slots 0 and 16
             // in one lane, so slot 1 survives. The moved slot contributes
             // exactly 2 in both cases. Reordering either path is visible.
-            for q in 0..n_qp {
-                for t in 0..terms {
+            for (t, &projected) in new_ip.host_data().unwrap().iter().enumerate() {
+                let mut sum = 0.;
+                for q in 0..n_qp {
                     let expected = (10 * q + t + 2 + usize::from(count == 1)) as f64;
                     let actual = scratch.ratio[t + terms * q];
                     assert!(
                         (actual - expected).abs() <= f64::EPSILON,
                         "{terms}×{n_qp} ({t},{q}) {actual} vs {expected}"
                     );
+                    sum -= 2. * expected * (q + 1) as f64;
                 }
+                // Small integer weights, products and sums are exactly representable.
+                assert!((projected - sum).abs() <= f64::EPSILON);
             }
         }
     }
 
     /// `[b, s] x [s, m, n] -> [b, m, n]` keeps the free dimensions in order (column-major).
     #[test]
-    fn contract_into_keeps_free_dimension_order() {
+    fn contract_axis_keeps_free_dimension_order() {
         let mut engine = tenferro_cpu::CpuEngine::serial();
         for (b, s, m, n) in [(2usize, 3usize, 5usize, 7usize), (4, 8, 16, 16)] {
             let mut next = lcg(987_654_321);
@@ -881,7 +937,7 @@ mod layout_tests {
             let (ls, rs) = ([b, s], [s, m, n]);
             let l = TypedTensorView::from_col_major(&ls, &lhs).unwrap();
             let r = TypedTensorView::from_col_major(&rs, &rhs).unwrap();
-            let out = l.dot_general(&r, contract_into(1, 0), &mut engine).unwrap();
+            let out = l.dot_general(&r, contract_axis(1, 0), &mut engine).unwrap();
             let out = out.host_data().unwrap();
             assert_eq!(out.len(), b * m * n);
             for nn_ in 0..n {
@@ -917,6 +973,8 @@ mod layout_tests {
                 *x = if k % (nn + 1) == nn { f64::NAN } else { next() };
             }
             let a = sector_qp_reduction(&mut engine, &w, n_sp, sectors, &inv).unwrap();
+            assert_eq!(a.shape(), &[4, nn, sectors]);
+            let a = a.host_data().unwrap();
             let storage = inv.as_slice();
             assert_eq!(a.len(), sectors * 4 * nn);
             for trans in 0..sectors {

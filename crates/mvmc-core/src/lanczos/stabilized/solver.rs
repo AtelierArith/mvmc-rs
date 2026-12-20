@@ -1,10 +1,10 @@
 //! Equilibrated Hermitian generalized eigenproblem (krylov_gevp_solver.c).
 use tenferro_linalg::{EighOptions, LinalgOps, Uplo};
 use tenferro_runtime::CoreOps;
-use tenferro_tensor::{Conj, DotGeneralConfig, DotGeneralOptions, TypedTensorView};
+use tenferro_tensor::{Conj, DotGeneralOptions, DynRank, Host, TypedTensor, TypedTensorView};
 
 use super::{C, EPS};
-use crate::tenferro_engine::SerialEngine;
+use crate::tenferro_engine::{contract_axis, SerialEngine};
 
 pub(super) struct Solution {
     pub coeff: Vec<C>,
@@ -14,33 +14,32 @@ pub(super) struct Solution {
     pub residual: f64,
 }
 
-fn eig(engine: &mut SerialEngine, a: &[C], n: usize) -> Result<(Vec<f64>, Vec<C>), String> {
+type HostTensor<T> = TypedTensor<T, DynRank, Host>;
+
+fn eig(
+    engine: &mut SerialEngine,
+    a: &[C],
+    n: usize,
+) -> Result<(HostTensor<f64>, HostTensor<C>), String> {
     assert!((1..=3).contains(&n) && a.len() == n * n);
     let (values, vectors) = engine
         .exec(|engine| {
             let a = TypedTensorView::from_col_major(&[n, n], a)?;
             let result = a.eigh_with(&EighOptions::default().uplo(Uplo::Upper), engine)?;
             Ok((
-                result.values.host_data()?.to_vec(),
-                result.vectors.host_data()?.to_vec(),
+                result.values.into_host().map_err(|e| e.into_parts().1)?,
+                result.vectors.into_host().map_err(|e| e.into_parts().1)?,
             ))
         })
         .map_err(|error| format!("Lanczos eigensolver failed: {error}"))?;
-    if !values.iter().all(|v| v.is_finite()) {
+    if !values.as_slice().iter().all(|v| v.is_finite()) {
         return Err("Lanczos eigensolver returned nonfinite eigenvalues".into());
     }
     Ok((values, vectors))
 }
+
 fn norm(v: &[C]) -> f64 {
     v.iter().fold(0f64, |s, z| s.hypot(z.norm()))
-}
-fn contract_axis(lhs: usize, rhs: usize) -> DotGeneralConfig {
-    DotGeneralConfig {
-        lhs_contracting_dims: [lhs].into_iter().collect(),
-        rhs_contracting_dims: [rhs].into_iter().collect(),
-        lhs_batch_dims: [].into_iter().collect(),
-        rhs_batch_dims: [].into_iter().collect(),
-    }
 }
 
 pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solution, String> {
@@ -73,12 +72,14 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
         .map(|(k, z)| *z * scale[k % n] * scale[k / n])
         .collect();
     let (ev, u) = eig(engine, &overlap, n)?;
+    let (ev, u) = (ev.as_slice(), u.as_slice());
     let squared: Vec<_> = h2
         .iter()
         .enumerate()
         .map(|(k, z)| *z * scale[k % n] * scale[k / n])
         .collect();
     let (spectrum, _) = eig(engine, &squared, n)?;
+    let spectrum = spectrum.as_slice();
     let magnitude = spectrum.iter().map(|x| x.abs()).fold(0., f64::max);
     if spectrum[0] < -1e-10 * magnitude {
         return Err("indefinite Lanczos Hamiltonian-squared matrix".into());
@@ -105,13 +106,14 @@ pub(super) fn solve(engine: &mut SerialEngine, m: &[C], n: usize) -> Result<Solu
         .map_err(|error| format!("Lanczos subspace projection failed: {error}"))?;
     let projected = projected.host_data().map_err(|error| error.to_string())?;
     let (_, vectors) = eig(engine, projected, rank)?;
+    let vectors = vectors.as_slice();
     // For these tiny vector products, broadcasting and reducing avoids the
     // first-use CPU GEMV setup while keeping the products on the same engine.
     let mut coeff = engine
         .exec(|engine| {
             let ground = TypedTensorView::from_col_major(&[1, rank], &vectors[..rank])?;
             let coeff = basis.mul(&ground, engine)?.reduce_sum(Some(&[1]), engine)?;
-            Ok(coeff.host_data()?.to_vec())
+            coeff.into_host_vec().map_err(|e| e.into_parts().1)
         })
         .map_err(|error| format!("Lanczos backtransform failed: {error}"))?;
     let pivot = (0..n)
