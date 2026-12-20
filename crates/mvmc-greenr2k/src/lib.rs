@@ -919,21 +919,13 @@ fn read_corrfile(
     Ok(cor)
 }
 
-/// Fourier transformation: `cor_k(ik, 6, norb, norb, nwfc)` flattened with `ik` fastest.
-fn fourier_cor(
-    engine: &mut CpuEngine,
-    g: &Geometry,
-    kvec: &[[f64; 3]],
-    nwfc: usize,
-    cor: &Cor,
-) -> tenferro_tensor::Result<Vec<C>> {
+/// Charged phases include the nearest image's twist. Only the path needs the
+/// neutral phases, where the twists cancel in local spin and density operators.
+fn fourier_phases(g: &Geometry, kvec: &[[f64; 3]], mut neutral: Option<&mut [C]>) -> Vec<C> {
     let nk = kvec.len();
     let nr = g.nr;
     let tpi = 2.0 * std::f64::consts::PI;
-    // A single fermion picks up the twist of its nearest image. The phases
-    // cancel within a local spin or density operator, including transverse spin.
     let mut charged = vec![C::ZERO; nk * nr];
-    let mut neutral = vec![C::ZERO; nk * nr];
     for ir in 0..nr {
         for ik in 0..nk {
             let mut single = C::ZERO;
@@ -946,95 +938,146 @@ fn fourier_cor(
                 let theta = -tpi * dot;
                 let twisted = theta + g.phase[ir][ireq];
                 single = single.add(C::new(twisted.cos(), twisted.sin()));
-                pair = pair.add(C::new(theta.cos(), theta.sin()));
+                if neutral.is_some() {
+                    pair = pair.add(C::new(theta.cos(), theta.sin()));
+                }
             }
             charged[ik + nk * ir] = single.unscale(g.nreq[ir] as f64);
-            neutral[ik + nk * ir] = pair.unscale(g.nreq[ir] as f64);
+            if let Some(neutral) = &mut neutral {
+                neutral[ik + nk * ir] = pair.unscale(g.nreq[ir] as f64);
+            }
         }
     }
-    // Columns are grouped by orbital pair and wave function. Borrow two
-    // strided views per group so both products keep the Fortran layout.
-    let groups = g.norb * g.norb * nwfc;
-    let mut cor_k = vec![C::ZERO; nk * 6 * groups];
-    if nk == 0 || groups == 0 {
-        return Ok(cor_k);
-    }
+    charged
+}
+
+/// The path keeps every orbital pair. FermiSurfer reads only the two
+/// charged channels with equal orbital indices.
+fn fourier_cor(
+    engine: &mut CpuEngine,
+    g: &Geometry,
+    kvec: &[[f64; 3]],
+    npath: usize,
+    nwfc: usize,
+    cor: &Cor,
+) -> tenferro_tensor::Result<FourierGrid> {
+    let (path_k, grid_k) = kvec.split_at(npath);
+    let ngrid = grid_k.len();
+    let (nr, norb) = (g.nr, g.norb);
+    let groups = norb * norb * nwfc;
+    let mut path = vec![C::ZERO; npath * 6 * groups];
     let contract = DotGeneralConfig {
         lhs_contracting_dims: [1].into_iter().collect(),
         rhs_contracting_dims: [0].into_iter().collect(),
         lhs_batch_dims: Default::default(),
         rhs_batch_dims: Default::default(),
     };
-    for (first, count, fmat) in [(0, 2, charged), (2, 4, neutral)] {
-        let phase = TypedTensorView::from_col_major(&[nk, nr], &fmat)?;
-        let input = TypedTensorView::from_slice(
-            [nr, count, groups],
-            [1, nr as isize, (6 * nr) as isize],
-            (first * nr) as isize,
-            &cor.data,
-        )?;
-        let out = TypedTensorViewMut::from_slice(
-            [nk, count, groups],
-            [1, nk as isize, (6 * nk) as isize],
-            (first * nk) as isize,
-            &mut cor_k,
-        )?;
-        engine.dot_general_read_into(
-            phase.into_tensor_read()?,
-            input.into_tensor_read()?,
-            &contract,
-            TensorWrite::from_view(TensorViewMut::C64(out)),
-        )?;
-    }
-    // Only local spin and density channels have the extra volume factor.
-    let scale = 1.0 / nr as f64;
-    for group in cor_k.chunks_exact_mut(6 * nk) {
-        for value in &mut group[2 * nk..] {
-            *value *= scale;
+    let mut transform =
+        |phases: &[C], input: TypedTensorView<'_, C>, out: TypedTensorViewMut<'_, C>| {
+            let phase = TypedTensorView::from_col_major(&[out.shape()[0], nr], phases)?;
+            engine.dot_general_read_into(
+                phase.into_tensor_read()?,
+                input.into_tensor_read()?,
+                &contract,
+                TensorWrite::from_view(TensorViewMut::C64(out)),
+            )
+        };
+    if npath != 0 && groups != 0 {
+        let mut neutral = vec![C::ZERO; npath * nr];
+        let charged = fourier_phases(g, path_k, Some(&mut neutral));
+        for (first, count, phases) in [(0, 2, charged), (2, 4, neutral)] {
+            let input = TypedTensorView::from_slice(
+                [nr, count, groups],
+                [1, nr as isize, (6 * nr) as isize],
+                (first * nr) as isize,
+                &cor.data,
+            )?;
+            let out = TypedTensorViewMut::from_slice(
+                [npath, count, groups],
+                [1, npath as isize, (6 * npath) as isize],
+                (first * npath) as isize,
+                &mut path,
+            )?;
+            transform(&phases, input, out)?;
+        }
+        // Normalize neutral channels after the sum, scaling each lane independently.
+        // A complex alpha can mix nonfinite lanes and scale_read_into needs disjoint buffers.
+        let scale = 1.0 / nr as f64;
+        for group in path.chunks_exact_mut(6 * npath) {
+            for value in &mut group[2 * npath..] {
+                *value *= scale;
+            }
         }
     }
-    Ok(cor_k)
+    let mut diagonal = vec![C::ZERO; ngrid * 2 * norb * nwfc];
+    if ngrid != 0 && groups != 0 {
+        let charged = fourier_phases(g, grid_k, None);
+        // In cor(r, channel, j, i, w) a diagonal step advances j and i together.
+        let input = TypedTensorView::from_slice(
+            [nr, 2, norb, nwfc],
+            [
+                1,
+                nr as isize,
+                (6 * nr * (1 + norb)) as isize,
+                (6 * nr * norb * norb) as isize,
+            ],
+            0,
+            &cor.data,
+        )?;
+        let out = TypedTensorViewMut::from_col_major(&[ngrid, 2, norb, nwfc], &mut diagonal)?;
+        transform(&charged, input, out)?;
+    }
+    Ok(FourierGrid {
+        path,
+        diagonal,
+        npath,
+        ngrid,
+        norb,
+    })
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), Error> {
     fs::write(path, text).map_err(|e| Error::Io(format!("cannot write '{}': {e}", path.display())))
 }
 
-/// A column contains the path first, then the FermiSurfer grid. Only
-/// the path enters each TPQ step's or mVMC ensemble's statistics.
-struct FourierGrid<'a> {
-    data: &'a [C],
-    nk: usize,
-    ikk: usize,
+struct FourierGrid {
+    /// Column-major `[path point, 6, j, i, wave function]`.
+    path: Vec<C>,
+    /// Column-major `[grid point, 2, orbital, wave function]`.
+    diagonal: Vec<C>,
+    npath: usize,
+    ngrid: usize,
+    norb: usize,
 }
 
-impl FourierGrid<'_> {
+impl FourierGrid {
+    fn path_stride(&self) -> usize {
+        self.npath * 6 * self.norb * self.norb
+    }
+
+    fn momentum_distribution(&self, ik: usize, orbital: usize, w: usize) -> f64 {
+        let up = ik + self.ngrid * 2 * (orbital + self.norb * w);
+        self.diagonal[up].re + self.diagonal[up + self.ngrid].re
+    }
+
     fn statistics(
         &self,
         engine: &mut CpuEngine,
-        norb: usize,
         samples: std::ops::Range<usize>,
     ) -> Result<(Vec<C>, Vec<C>), Error> {
-        let ncols = 6 * norb * norb;
-        let stride = self.nk * ncols;
+        let stride = self.path_stride();
         let count = samples.len();
-        let step = &self.data[samples.start * stride..samples.end * stride];
+        let step = &self.path[samples.start * stride..samples.end * stride];
         let failure = |e| Error::Other(format!("Ensemble reduction failed: {e}"));
-        let path = TypedTensorView::from_slice(
-            [self.ikk, ncols, count],
-            [1, self.nk as isize, stride as isize],
-            0,
-            step,
-        )
-        .map_err(failure)?;
+        let path = TypedTensorView::from_col_major(&[stride, count], step).map_err(failure)?;
         let sums = engine
-            .reduce_sum_read(path.into_tensor_read().map_err(failure)?, &[2])
+            .reduce_sum_read(path.into_tensor_read().map_err(failure)?, &[1])
             .map_err(failure)?;
         let (_, mut ave) = sums
             .into_vec_col_major::<C>()
             .map_err(|e| Error::Other(format!("Ensemble output failed: {e}")))?;
         let mut err = vec![C::ZERO; ave.len()];
-        if count == 1 {
+        if count == 1 || stride == 0 {
             return Ok((ave, err));
         }
         for value in &mut ave {
@@ -1043,11 +1086,9 @@ impl FourierGrid<'_> {
 
         // The Fortran standard errors accumulate real and imaginary
         // deviations separately in sample order. A complex square mixes them.
-        for (col, values) in step.chunks_exact(self.nk).enumerate() {
-            let start = (col % ncols) * self.ikk;
-            for (ik, &value) in values[..self.ikk].iter().enumerate() {
-                let i = start + ik;
-                let d = value - ave[i];
+        for sample in step.chunks_exact(stride) {
+            for i in 0..stride {
+                let d = sample[i] - ave[i];
                 err[i] += C::new(d.re * d.re, d.im * d.im);
             }
         }
@@ -1064,15 +1105,11 @@ fn output_cor(
     cwd: &Path,
     p: &Params,
     g: &Geometry,
-    grid: FourierGrid<'_>,
+    grid: &FourierGrid,
     con: &mut Console,
 ) -> Result<(), Error> {
-    let FourierGrid {
-        data: cor_k,
-        nk,
-        ikk,
-    } = grid;
-    let norb = g.norb;
+    let ikk = grid.npath;
+    let norb = grid.norb;
     let nwfc = p.filetail.len();
     let nnode = g.nnode;
     // x-position for plotting the band.
@@ -1098,10 +1135,7 @@ fn output_cor(
         }
     }
     xk_label[nnode - 1] = xk[pos];
-    let at = |ik: usize, k: usize, jo: usize, io: usize, w: usize| -> C {
-        cor_k[ik + nk * (k + 6 * (jo + norb * (io + norb * w)))]
-    };
-    //
+    let flat = |ik: usize, k: usize, jo: usize, io: usize| ik + ikk * (k + 6 * (jo + norb * io));
     con.blank()?;
     con.list(|r| {
         r.str("#####  Output Files  #####");
@@ -1123,10 +1157,7 @@ fn output_cor(
         for istep in 1..=nwfc / numave {
             let iwfc1 = numave * (istep - 1);
             let iwfc2 = numave * istep;
-            let (ave, err) = grid.statistics(engine, norb, iwfc1..iwfc2)?;
-            let flat = |ik: usize, k: usize, jo: usize, io: usize| -> usize {
-                ik + ikk * (k + 6 * (jo + norb * io))
-            };
+            let (ave, err) = grid.statistics(engine, iwfc1..iwfc2)?;
             let filename = if p.calctype == 1 {
                 format!(
                     "{}_corr_step{}.dat",
@@ -1201,6 +1232,7 @@ fn output_cor(
     } else {
         // HPhi.
         for iwfc in 0..nwfc {
+            let path = &grid.path[iwfc * grid.path_stride()..];
             let filename = format!("{}_corr{}", p.filehead, p.filetail[iwfc]);
             let mut text = String::from(" # k-length[1]\n");
             let mut ii = 1i64;
@@ -1238,7 +1270,7 @@ fn output_cor(
                 for io in 0..norb {
                     for jo in 0..norb {
                         for k in 0..6 {
-                            let v = at(ik, k, jo, io, iwfc);
+                            let v = path[flat(ik, k, jo, io)];
                             items.push(v.re);
                             items.push(v.im);
                         }
@@ -1300,8 +1332,8 @@ fn output_cor(
             text.push_str(&single(column));
         }
         for iorb in 0..norb {
-            for ik in ikk..nk {
-                let v = at(ik, 0, iorb, iorb, iwfc).re + at(ik, 1, iorb, iorb, iwfc).re;
+            for ik in 0..grid.ngrid {
+                let v = grid.momentum_distribution(ik, iorb, iwfc);
                 let mut rec = ListRecord::new();
                 rec.real(RealKind::Double, v);
                 text.push_str(&rec.finish());
@@ -1309,7 +1341,7 @@ fn output_cor(
             }
         }
         for iorb in 1..=norb {
-            for _ in ikk..nk {
+            for _ in 0..grid.ngrid {
                 text.push_str(&single(&[iorb as f64]));
             }
         }
@@ -1333,14 +1365,9 @@ pub fn run(
     let (kvec, ikk) = set_kpoints(&geo, &mut con)?;
     let (indx, ncor1, ncor2) = read_corrindx(cwd, &params, &geo, &mut con)?;
     let cor = read_corrfile(cwd, &params, &geo, &indx, ncor1, ncor2)?;
-    let cor_k = fourier_cor(&mut engine, &geo, &kvec, params.filetail.len(), &cor)
+    let grid = fourier_cor(&mut engine, &geo, &kvec, ikk, params.filetail.len(), &cor)
         .map_err(|e| Error::Other(format!("Fourier contraction failed: {e}")))?;
-    let grid = FourierGrid {
-        data: &cor_k,
-        nk: kvec.len(),
-        ikk,
-    };
-    output_cor(&mut engine, cwd, &params, &geo, grid, &mut con)?;
+    output_cor(&mut engine, cwd, &params, &geo, &grid, &mut con)?;
     con.blank()?;
     con.list(|r| {
         r.str("#####  Done  #####");
@@ -1357,24 +1384,26 @@ mod tests {
     fn ensemble_statistics_separate_steps_grid_and_components() {
         let mut engine = CpuEngine::serial();
         let center = |i: usize| C::new(5. + i as f64, 3. - i as f64);
-        let mut data = vec![C::new(f64::NAN, f64::NAN); 6 * 24 * 5];
-        // Two steps, three samples each, 24 channels (two orbitals),
-        // two path points and three extra grid points per column.
+        let mut path = vec![C::new(f64::NAN, f64::NAN); 6 * 24 * 2];
+        // Two steps, three samples each, 24 channels (two orbitals) and
+        // two path points. The first step and the grid must never contribute.
         for w in 3..6 {
             for col in 0..24 {
                 for ik in 0..2 {
-                    data[(w * 24 + col) * 5 + ik] =
+                    path[(w * 24 + col) * 2 + ik] =
                         center(col * 2 + ik) + C::new(3., -7.) * (w as f64 - 4.);
                 }
             }
         }
         let grid = FourierGrid {
-            data: &data,
-            nk: 5,
-            ikk: 2,
+            path,
+            diagonal: vec![C::new(f64::NAN, f64::NAN); 6 * 2 * 2 * 3],
+            npath: 2,
+            ngrid: 3,
+            norb: 2,
         };
         for (samples, expected_err) in [(3..6, C::new(3., 7.) / 3_f64.sqrt()), (4..5, C::ZERO)] {
-            let (means, errors) = grid.statistics(&mut engine, 2, samples).unwrap();
+            let (means, errors) = grid.statistics(&mut engine, samples).unwrap();
             assert_eq!((means.len(), errors.len()), (48, 48));
             for i in 0..48 {
                 // Integer sums are exact here. Allow rounding in division,
@@ -1422,8 +1451,7 @@ mod tests {
         assert_eq!(e.to_string(), "singular lattice vectors in geometry file");
     }
 
-    #[test]
-    fn fourier_channels_preserve_orbitals_and_wave_functions() {
+    fn twisted_two_cell_input() -> (Geometry, Cor) {
         // Two cells and an imaginary boundary phase. At k=0 and 1/2
         // the second cell contributes +/-i (charged) or +/-1 (neutral).
         let geo = Geometry {
@@ -1448,14 +1476,23 @@ mod tests {
                 .map(|i| C::new(i as f64 + 1., 3. - i as f64))
                 .collect(),
         };
+        (geo, cor)
+    }
+
+    #[test]
+    fn fourier_channels_preserve_orbitals_and_wave_functions() {
+        let (geo, cor) = twisted_two_cell_input();
         let result = fourier_cor(
             &mut CpuEngine::serial(),
             &geo,
             &[[0.; 3], [0.5, 0., 0.]],
+            2,
             3,
             &cor,
         )
         .unwrap();
+        assert!(result.diagonal.is_empty());
+        assert_eq!(result.path.len(), 2 * 6 * 2 * 2 * 3);
         for (col, &[x, y]) in cor.data.as_chunks::<2>().0.iter().enumerate() {
             for (k, sign) in [1., -1.].into_iter().enumerate() {
                 let expected = if col % 6 < 2 {
@@ -1465,9 +1502,68 @@ mod tests {
                 };
                 // Phase construction and a length-two complex contraction.
                 assert!(
-                    (result[2 * col + k] - expected).norm()
+                    (result.path[2 * col + k] - expected).norm()
                         <= 8. * f64::EPSILON * (x.norm() + y.norm())
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn one_cell_preserves_both_wave_functions_and_each_orbital_diagonal() {
+        let (mut geo, _) = twisted_two_cell_input();
+        geo.nr = 1;
+        geo.norb = 3;
+        geo.nreq.truncate(1);
+        geo.irv.truncate(1);
+        geo.phase.truncate(1);
+        let cor = Cor {
+            nr: 1,
+            norb: 3,
+            data: (0..6 * 3 * 3 * 2)
+                .map(|i| C::new(0.5 + i as f64, 1. - 2. * i as f64))
+                .collect(),
+        };
+        let grid = fourier_cor(&mut CpuEngine::serial(), &geo, &[[0.; 3]; 2], 1, 2, &cor).unwrap();
+        // With one cell at the origin the Fourier phase and normalization are one.
+        assert_eq!(grid.path.len(), cor.data.len());
+        for (&got, &expected) in grid.path.iter().zip(&cor.data) {
+            assert!((got - expected).norm() <= 4. * f64::EPSILON * expected.norm());
+        }
+        assert_eq!(grid.diagonal.len(), 2 * 3 * 2);
+        for (j, &got) in grid.diagonal.iter().enumerate() {
+            let (spin, orb, wave) = (j % 2, j / 2 % 3, j / 6);
+            let expected = cor.data[cor.idx(0, spin, orb, orb, wave)];
+            assert!((got - expected).norm() <= 4. * f64::EPSILON * expected.norm());
+        }
+    }
+
+    #[test]
+    fn fermi_grid_keeps_only_twisted_diagonal_spin_channels() {
+        let (geo, cor) = twisted_two_cell_input();
+        // At grid k = 1/2, 0, 1/4 the twisted second cell contributes
+        // -i, +i, +1. Distinct endpoints catch a reversed or shifted grid.
+        let kvec = [[0.; 3], [0.5, 0., 0.], [0.; 3], [0.25, 0., 0.]];
+        let grid = fourier_cor(&mut CpuEngine::serial(), &geo, &kvec, 1, 3, &cor).unwrap();
+        assert_eq!(grid.path.len(), 6 * 2 * 2 * 3);
+        assert_eq!(grid.diagonal.len(), 3 * 2 * 2 * 3);
+        for w in 0..3 {
+            for orb in 0..2 {
+                for (k, phase) in [-C::I, C::I, C::ONE].into_iter().enumerate() {
+                    let mut sum = 0.;
+                    let mut bound = 0.;
+                    for spin in 0..2 {
+                        let x = cor.data[cor.idx(0, spin, orb, orb, w)];
+                        let y = cor.data[cor.idx(1, spin, orb, orb, w)];
+                        let expected = x + phase * y;
+                        let index = k + 3 * (spin + 2 * (orb + 2 * w));
+                        let atol = 8. * f64::EPSILON * (x.norm() + y.norm());
+                        assert!((grid.diagonal[index] - expected).norm() <= atol);
+                        sum += expected.re;
+                        bound += atol;
+                    }
+                    assert!((grid.momentum_distribution(k, orb, w) - sum).abs() <= 2. * bound);
+                }
             }
         }
     }
