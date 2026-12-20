@@ -1,14 +1,17 @@
 //! First-step Q G Q. Reuse the H² tile for ordered products H G.
 use super::*;
 
+/// First-step corrected Green functions in C operator order.
+/// Real runs also return complex values and write a literal zero imaginary column.
 #[derive(Debug)]
 pub struct CorrectedGreen {
-    pub one: Vec<f64>,
-    pub two: Vec<f64>,
-    pub factored: Vec<f64>,
-    pub one_imag: Vec<f64>,
-    pub two_imag: Vec<f64>,
-    pub factored_imag: Vec<f64>,
+    /// OneBodyG.
+    pub one: Vec<Complex64>,
+    /// Direct TwoBodyG.
+    pub two: Vec<Complex64>,
+    /// Factored TwoBodyGEx.
+    pub factored: Vec<Complex64>,
+    /// Whether the C report includes computed imaginary components.
     pub complex: bool,
 }
 
@@ -19,48 +22,46 @@ impl CorrectedGreen {
         sums: &[f64],
         weight: f64,
         complex: bool,
-    ) -> Self {
-        let moments = first.moments.map(Complex64::from);
-        // Keep the same reciprocal multiplication as the QQQQ moments.
-        let inverse_weight = 1.0 / weight;
-        let mut blocks = sums
-            .chunks_exact(1 + usize::from(complex))
-            .map(|v| Complex64::new(v[0], if complex { v[1] } else { 0. }) * inverse_weight);
-        let mut family = |n| {
-            let qgq = blocks.by_ref().take(4 * n).collect::<Vec<_>>();
-            mvmc_core::io::lanczos_phys_values(&moments, &qgq, n, first.estimate.alpha)
-                .into_iter()
-                .map(|v| (v.re, v.im))
-                .unzip()
-        };
-        let (one, one_imag) = family(ops.n_one);
-        let (two, two_imag) = family(ops.n_two);
-        let (factored, factored_imag) = family(ops.n_ex);
-        Self {
-            one,
-            two,
-            factored,
-            one_imag,
-            two_imag,
-            factored_imag,
-            complex,
+    ) -> Result<Self, String> {
+        if complex {
+            let pairs = crate::complex_pairs(sums).map_err(crate::cuda_error)?;
+            Self::from_blocks(first, ops, pairs.iter().copied(), weight, true)
+        } else {
+            let real = sums.iter().copied().map(Complex64::from);
+            Self::from_blocks(first, ops, real, weight, false)
         }
     }
 
-    /// One-body, direct two-body and factored two-body pairs in C output order.
-    pub fn complex_values(&self) -> [Vec<Complex64>; 3] {
-        [
-            (&self.one, &self.one_imag),
-            (&self.two, &self.two_imag),
-            (&self.factored, &self.factored_imag),
-        ]
-        .map(|(re, im)| {
-            re.iter()
-                .zip(im)
-                .map(|(&r, &i)| Complex64::new(r, i))
-                .collect()
+    fn from_blocks(
+        first: &FirstStep,
+        ops: &Operators,
+        blocks: impl ExactSizeIterator<Item = Complex64>,
+        weight: f64,
+        complex: bool,
+    ) -> Result<Self, String> {
+        if blocks.len() != block_count(ops) {
+            return Err("invalid GPU Lanczos Green block count".into());
+        }
+        let moments = first.moments.map(Complex64::from);
+        // Keep the same reciprocal multiplication as the QQQQ moments.
+        let inverse_weight = 1.0 / weight;
+        let mut blocks = blocks.map(|z| z * inverse_weight);
+        let mut family = |n| {
+            let qgq = blocks.by_ref().take(4 * n).collect::<Vec<_>>();
+            mvmc_core::io::lanczos_phys_values(&moments, &qgq, n, first.estimate.alpha)
+        };
+        Ok(Self {
+            one: family(ops.n_one),
+            two: family(ops.n_two),
+            factored: family(ops.n_ex),
+            complex,
         })
     }
+}
+
+// Operators::checked_entries bounds the number of rows before allocation.
+fn block_count(ops: &Operators) -> usize {
+    4 * (ops.n_one + ops.n_two + ops.n_ex)
 }
 
 pub(super) fn output_size(state: &State, ops: &Operators) -> Result<usize, String> {
@@ -83,7 +84,7 @@ pub(super) fn output_size(state: &State, ops: &Operators) -> Result<usize, Strin
     {
         return Err("invalid Lanczos TwoBodyGEx index".into());
     }
-    Ok(4 * (greens + ops.n_ex) * state.model.lanes())
+    Ok(block_count(ops) * state.model.lanes())
 }
 
 pub(super) struct Device {

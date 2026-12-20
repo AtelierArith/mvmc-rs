@@ -452,6 +452,23 @@ all walkers before evaluating the corrected Green functions. The CPU
 endpoint tests check the right-to-left application of both hops and the
 different conjugation conventions for direct and factored two-body terms.
 
+The Rust result `mvmc_gpu_cuda::physcal::CorrectedGreen` stores `one`,
+`two` and `factored` as `Vec<Complex64>` in operator order (#1420).
+Read `.re` and `.im` on each entry. These fields replace the split
+`Vec<f64>` pairs and the allocating `complex_values()` method. The
+`complex` flag still selects the C report format. Real runs write
+`0.0` in the imaginary column. Ordinary Green results are unchanged.
+
+The host borrows interleaved complex sums with a tenferro 0.15.1 view.
+It multiplies each component by the same reciprocal weight and retains
+the three result vectors returned by the CPU correction. For N total
+entries the writer now borrows 16N bytes of result data, saving a second
+16N-byte copy during reporting. Removing the split also avoids allocating
+16N bytes during correction. For the [complex C fixture](../../tests/fixtures/guide_809/complex/expected)
+with 9 one-body, 11 direct and 7 factored terms, each saving is 432
+bytes. These counts exclude vector metadata, allocator padding and the
+unchanged temporary Q G Q blocks.
+
 Repeat the complex check above with `NLanczosMode 2`. The largest
 absolute difference across the three corrected Green files and both
 bins was below 1.12 × 10⁻¹⁶. In bin two each GPU downloaded 15,404 bytes.

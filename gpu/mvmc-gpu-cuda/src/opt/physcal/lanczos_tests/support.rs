@@ -125,8 +125,7 @@ fn lanczos_support_reports_all_c_outcomes_in_both_modes() {
     }
 }
 
-#[test]
-fn first_step_normalizes_moments_and_corrected_green_with_c_reciprocal() {
+fn alternating_powers() -> FirstStep {
     // Forty equally weighted powers, alternating +1 and -1, give H1=H3=0
     // and H2=H4=1. Both anchors are one in each eight-sample block.
     let mut sums = [0.; lanczos::OUTPUT];
@@ -134,19 +133,28 @@ fn first_step_normalizes_moments_and_corrected_green_with_c_reciprocal() {
         sums[j] = 40.;
     }
     sums[16..26].fill(8.);
-    let first = lanczos::finish(1, SupportMode::Strict, 40, &sums, |_, _| Ok(())).unwrap();
+    lanczos::finish(1, SupportMode::Strict, 40, &sums, |_, _| Ok(())).unwrap()
+}
+
+fn green_operators(n_one: usize, n_two: usize, n_ex: usize) -> Operators {
+    Operators {
+        ops: vec![],
+        n_energy: 0,
+        n_one,
+        n_two,
+        n_body: 0,
+        n_ex,
+    }
+}
+
+#[test]
+fn first_step_normalizes_moments_and_corrected_green_with_c_reciprocal() {
+    let first = alternating_powers();
     let tol = 8. * f64::EPSILON;
     assert!((first.estimate.alpha + 1.).abs() <= tol);
     assert!((first.estimate.energy + 1.).abs() <= tol);
     assert!((first.moments[3] - 1.).abs() <= tol);
-    let ops = Operators {
-        ops: vec![],
-        n_energy: 0,
-        n_one: 1,
-        n_two: 0,
-        n_body: 0,
-        n_ex: 0,
-    };
+    let ops = green_operators(1, 0, 0);
     // In C average.c, 3 * invW cancels (1 * invW + 2 * invW)
     // for invW = 1/40. Dividing the terms separately loses that
     // cancellation. Scale by an exact power of two to expose it.
@@ -155,12 +163,118 @@ fn first_step_normalizes_moments_and_corrected_green_with_c_reciprocal() {
     let real = [3. * scale, scale, 2. * scale, 40.];
     let complex = real.map(|v| [v, -v]);
     for (values, is_complex) in [(&real[..], false), (complex.as_flattened(), true)] {
-        let green = CorrectedGreen::finish(&first, &ops, values, 40., is_complex);
-        assert!((green.one[0] - 0.5).abs() <= tol);
-        if is_complex {
-            assert!((green.one_imag[0] + 0.5).abs() <= tol);
+        let green = CorrectedGreen::finish(&first, &ops, values, 40., is_complex).unwrap();
+        assert_eq!(green.complex, is_complex);
+        assert!(green.two.is_empty() && green.factored.is_empty());
+        assert!((green.one[0].re - 0.5).abs() <= tol);
+        let imag = if is_complex { -0.5 } else { 0. };
+        assert!((green.one[0].im - imag).abs() <= tol);
+    }
+}
+
+#[test]
+fn corrected_green_checks_block_counts_and_keeps_lanes_independent() {
+    let first = alternating_powers();
+    let ops = green_operators(0, 0, 0);
+    for complex in [false, true] {
+        let empty = CorrectedGreen::finish(&first, &ops, &[], 40., complex).unwrap();
+        assert!(empty.one.is_empty() && empty.two.is_empty() && empty.factored.is_empty());
+    }
+    let ops = green_operators(0, 1, 0);
+    for (n, complex) in [(3, false), (5, false), (6, true), (7, true), (10, true)] {
+        assert!(CorrectedGreen::finish(&first, &ops, &[0.; 10][..n], 40., complex).is_err());
+    }
+    // Production rejects nonfinite means before decoding. Exercise the
+    // decoder directly to ensure real scaling never mixes the two lanes.
+    let pairs = [f64::NAN, -0., 0., 0., 0., 0., 0., -0.];
+    let green = CorrectedGreen::finish(&first, &ops, &pairs, 40., true).unwrap();
+    assert!(green.two[0].re.is_nan());
+    assert!(green.two[0].im == 0. && green.two[0].im.is_sign_negative());
+    let pairs = [80., f64::INFINITY, 0., 0., 0., 0., 0., 0.];
+    let green = CorrectedGreen::finish(&first, &ops, &pairs, 40., true).unwrap();
+    assert!((green.two[0].re - 1.).abs() <= 8. * f64::EPSILON);
+    assert!(green.two[0].im.is_infinite() && green.two[0].im.is_sign_positive());
+}
+
+#[test]
+fn corrected_green_reports_all_families_in_c_order() {
+    use crate::opt::tests::close;
+    use mvmc_expert_parsers::{GreenOneTerm, GreenTwoTerm, Spin};
+    let ops = green_operators(2, 1, 1);
+    let one = [Spin::Up, Spin::Down].map(|spin| GreenOneTerm {
+        site1: 0,
+        spin1: spin,
+        site2: 1,
+        spin2: spin,
+    });
+    let two = [GreenTwoTerm {
+        site1: 0,
+        spin1: Spin::Up,
+        site2: 1,
+        spin2: Spin::Up,
+        site3: 2,
+        spin3: Spin::Down,
+        site4: 3,
+        spin4: Spin::Down,
+    }];
+    // Four blocks per family, with two terms per block for OneBodyG.
+    // The alternating powers give (A - (B + C) + D) / 2.
+    let blocks = [
+        [[4., -6.], [-2., 5.], [2., 3.], [3., -6.]],
+        [[-1., 1.], [1., -2.], [5., 2.], [2., 3.]],
+        [[6., 4.], [1., 2.], [3., -2.], [4., 6.]],
+        [[-3., 1.], [2., -2.], [1., 2.], [-4., -5.]],
+    ];
+    let dir = std::env::temp_dir().join(format!("mvmc-corrected-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for complex in [false, true] {
+        let mut first = alternating_powers();
+        let mut sums = vec![f64::NAN]; // Ignore the preceding diagnostic word.
+        for pair in blocks.as_flattened() {
+            sums.extend(pair[..1 + usize::from(complex)].iter().map(|x| x * 40.));
+        }
+        first.corrected =
+            Some(CorrectedGreen::finish(&first, &ops, &sums[1..], 40., complex).unwrap());
+        first.write_report(&dir, "z", &one, &two).unwrap();
+        let im = |x| if complex { x } else { 0. };
+        for (name, expected) in [
+            (
+                "cisajs",
+                &[0., 0., 1., 0., 4., im(-4.), 0., 1., 1., 1., -2., im(8.)][..],
+            ),
+            (
+                "cisajscktalt",
+                &[0., 0., 1., 0., 2., 1., 3., 1., 3., im(5.)],
+            ),
+            ("cisajscktaltex", &[-5., im(-2.)]),
+        ] {
+            let text = fs::read_to_string(dir.join(format!("z_ls_{name}_001.dat"))).unwrap();
+            let actual: Vec<f64> = text
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            // Small integer inputs, one reciprocal multiply and the three-term sum.
+            let tol = 8. * f64::EPSILON;
+            close(name, &actual, expected, tol, tol);
+            if !complex {
+                assert!(text.trim_end().ends_with(" 0.0"));
+            }
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn first_step_reports_insufficient_support_before_solving() {
+    let mut reported = false;
+    let sums = [0.; lanczos::OUTPUT];
+    let error = lanczos::finish(1, SupportMode::Strict, 7, &sums, |_, _| {
+        reported = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(reported);
+    assert!(error.contains("support inconclusive"));
 }
 
 #[test]
@@ -175,6 +289,12 @@ fn first_step_normalizes_before_testing_the_singular_alpha_equation() {
     }
     // The four blocks contain 9, 8, 6 and 0 nonzero powers.
     sums[16..24].copy_from_slice(&[81., 81., 72., 72., 54., 54., 0., 0.]);
-    let error = lanczos::finish(1, SupportMode::Strict, 33, &sums, |_, _| Ok(())).unwrap_err();
+    let mut reported = false;
+    let error = lanczos::finish(1, SupportMode::Strict, 33, &sums, |_, _| {
+        reported = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(reported);
     assert_eq!(error, mvmc_core::io::LANCZOS_ALPHA_FAILURE);
 }
