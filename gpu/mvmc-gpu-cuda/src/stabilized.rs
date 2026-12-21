@@ -99,26 +99,55 @@ pub(crate) fn proposal_schedule(
     Ok((warm, interval))
 }
 
+/// Both final kernels write four header words, then one complex energy per
+/// block. Exclude the unused slots and the trailing effective sample count.
+pub(crate) fn block_energies(
+    result: &[f64],
+    blocks: usize,
+) -> Result<&[num_complex::Complex64], String> {
+    let lanes = result
+        .get(4..FINAL_LEN - 1)
+        .and_then(|tail| tail.get(..blocks.checked_mul(2)?))
+        .ok_or("invalid stabilized block energy range")?;
+    crate::complex_pairs(lanes).map_err(crate::cuda_error)
+}
+
+#[test]
+fn stabilized_block_energies_borrow_only_active_slots() {
+    use num_complex::Complex64 as C;
+    let mut result = [f64::NAN; FINAL_LEN];
+    result[4..8].copy_from_slice(&[1., -2., -3., 4.]);
+    result[FINAL_LEN - 1] = 5.;
+    let values = block_energies(&result, 2).unwrap();
+    assert_eq!(values, &[C::new(1., -2.), C::new(-3., 4.)]);
+    assert_eq!(values.as_ptr(), result[4..].as_ptr().cast::<C>());
+    assert!(block_energies(&result, 0).unwrap().is_empty());
+    assert_eq!(
+        block_energies(&result, MAX_BLOCKS).unwrap().len(),
+        MAX_BLOCKS
+    );
+    assert!(block_energies(&[0.; FINAL_LEN + 2], MAX_BLOCKS + 1).is_err());
+    assert!(block_energies(&result[..7], 2).is_err());
+}
+
 /// Append a contiguous complex [row, column, QP] batch, then its QP weights.
-/// Write directly into the mixed f64 upload, including real-to-complex conversion.
+/// Both Slater tables already have the required column-major order. As in
+/// StabilizedPlanes::element, real restarts use the projected real table.
 pub(crate) fn pack_planes(
     model: &mut Vec<f64>,
-    side: usize,
+    table: &mvmc_core::SlaterMatrixData,
+    all_complex: bool,
     weights: &[num_complex::Complex64],
-    element: impl Fn(usize, usize, usize) -> num_complex::Complex64,
-) {
-    model.reserve(2 * (side * side + 1) * weights.len());
-    for q in 0..weights.len() {
-        for col in 0..side {
-            for row in 0..side {
-                let z = element(q, row, col);
-                model.extend([z.re, z.im]);
-            }
-        }
+) -> Result<(), String> {
+    model.reserve(2 * (table.slater_elm.len() + weights.len()));
+    if all_complex {
+        model.extend_from_slice(crate::interleaved(table.slater_elm.as_slice())?);
+    } else {
+        let real = table.slater_elm_real.as_slice();
+        model.extend(real.iter().flat_map(|&re| [re, 0.]));
     }
-    for w in weights {
-        model.extend([w.re, w.im]);
-    }
+    model.extend_from_slice(crate::interleaved(weights)?);
+    Ok(())
 }
 
 #[test]
@@ -127,10 +156,16 @@ fn stabilized_plane_batch_matches_tenferro_column_major_layout() {
     use tenferro_tensor::TypedTensorView;
     let mut model = vec![-1.];
     let weights = [C::new(21., 22.), C::new(23., 24.)];
-    pack_planes(&mut model, 2, &weights, |q, i, j| {
-        let v = (1 + q * 4 + i * 2 + j) as f64;
-        C::new(v, -v)
-    });
+    let mut table = mvmc_core::SlaterMatrixData::zeros(2, 1, 1, true);
+    for q in 0..2 {
+        for i in 0..2 {
+            for j in 0..2 {
+                let v = (1 + q * 4 + i * 2 + j) as f64;
+                table.slater_elm.set(q, i, j, C::new(v, -v));
+            }
+        }
+    }
+    pack_planes(&mut model, &table, true, &weights).unwrap();
     let batch = TypedTensorView::from_col_major(&[2, 2, 2, 2], &model[1..17]).unwrap();
     // Component, row, column, QP. All sentinels are small exact integers.
     for (q, rows) in [[[1., 2.], [3., 4.]], [[5., 6.], [7., 8.]]]
@@ -145,6 +180,18 @@ fn stabilized_plane_batch_matches_tenferro_column_major_layout() {
         }
     }
     assert_eq!(&model[17..], &[21., 22., 23., 24.]);
+}
+
+#[test]
+fn stabilized_real_planes_use_projected_table_and_zero_imaginary_lanes() {
+    use num_complex::Complex64 as C;
+    let mut table = mvmc_core::SlaterMatrixData::zeros(1, 1, 1, false);
+    table.slater_elm.as_mut_slice().fill(C::new(99., -8.));
+    table.slater_elm_real.set(0, 0, 1, -3.);
+    table.slater_elm_real.set(0, 1, 0, 3.);
+    let mut model = vec![9.];
+    pack_planes(&mut model, &table, false, &[C::ONE]).unwrap();
+    assert_eq!(model, [9., 0., 0., 3., 0., -3., 0., 0., 0., 1., 0.]);
 }
 
 // Cache the usual NVRTC source classes. Above 512 sites size the mask
@@ -519,6 +566,7 @@ impl CanonicalLanczos {
         let basis = independent.then(|| mvmc_core::lanczos::IndependentRows::new(&data));
         let mut packed = vec![0.; keys];
         mvmc_core::qp::init_qp_weight(&mut data);
+        let all_complex = mvmc_core::get_all_complex_flag(&data)?;
         let mut state = VmcOptimizationState::zeros(
             ns,
             ne,
@@ -526,15 +574,18 @@ impl CanonicalLanczos {
             data.count_variational_parameters(),
             nq,
             0,
-            mvmc_core::get_all_complex_flag(&data)?,
+            all_complex,
             false,
         );
         state.validate_declared_mode(&data)?;
         mvmc_core::slater_update::update_slater_elm(&mut data, &mut state);
         let planes = mvmc_core::lanczos::StabilizedPlanes::new(&data, &state)?;
-        pack_planes(&mut packed, 2 * ns, planes.weights(), |q, row, col| {
-            planes.element(q, row, col)
-        });
+        pack_planes(
+            &mut packed,
+            &state.slater_matrix,
+            all_complex,
+            planes.weights(),
+        )?;
         let rows_offset = packed.len();
         let index_offset = if streamed {
             let terms = pack_strings(&data, ns, None, classic.as_ref(), &mut packed)?;
@@ -1060,13 +1111,7 @@ impl CanonicalLanczos {
         if !effective_samples.is_finite() || effective_samples <= 0. {
             return Err("failed stabilized final chain".into());
         }
-        let energies = values[4..4 + 2 * self.blocks]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[re, im]| num_complex::Complex64::new(re, im))
-            .collect::<Vec<_>>();
-        let statistics = fit.statistics(&energies, total)?;
+        let statistics = fit.statistics(block_energies(&values, self.blocks)?, total)?;
         Ok(Some(CanonicalReport {
             chains: self.chains,
             samples: self.samples,

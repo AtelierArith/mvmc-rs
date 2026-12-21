@@ -815,6 +815,61 @@ fn resident_scope_accepts_opttrans_with_complex_or_general_orbitals() {
     }
 }
 
+#[test]
+fn resident_scope_checks_full_and_fixed_qp_lanes_before_cuda() {
+    use num_complex::Complex64 as C;
+    fn table(data: &mut ExpertModeData, fixed: bool) -> &mut Vec<C> {
+        let weights = data.qp_weights.as_mut().unwrap();
+        if fixed {
+            &mut weights.qp_fix_weight
+        } else {
+            &mut weights.qp_full_weight
+        }
+    }
+
+    for (case, complex) in [("run_opt_real", false), ("run_opt_cmp", true)] {
+        let path = repo(&format!("tests/fixtures/opttrans/{case}/namelist.def"));
+        let base = Model::prepare(&path, &cfg()).unwrap();
+        let reject = |data, expected| {
+            let error = Model::from_data(data, base.seed).err().unwrap();
+            assert_eq!(error, expected);
+        };
+        let mut data = base.data.clone();
+        data.slater_params[0].im = f64::NAN;
+        reject(
+            data,
+            if complex {
+                "resident GPU parameters must be finite"
+            } else {
+                "resident GPU parameters must be finite and real"
+            },
+        );
+        for (fixed, nonfinite) in [
+            (false, "nonfinite GPU QP weight"),
+            (true, "nonfinite GPU fixed QP weight"),
+        ] {
+            let mut short = base.data.clone();
+            table(&mut short, fixed).pop();
+            reject(short, "QP weight geometry mismatch");
+            let mut data = base.data.clone();
+            table(&mut data, fixed)[0] = C::new(-3., 4.);
+            let real_error = "complex or nonfinite GPU model coefficient";
+            if complex {
+                let model = Model::from_data(data, base.seed).unwrap();
+                let lanes = if fixed { &model.fix } else { &model.weights };
+                assert_eq!(&lanes[..2], &[-3., 4.]);
+            } else {
+                reject(data, real_error);
+            }
+            for invalid in [C::new(f64::INFINITY, 0.), C::new(1., f64::NAN)] {
+                let mut data = base.data.clone();
+                table(&mut data, fixed)[0] = invalid;
+                reject(data, if complex { nonfinite } else { real_error });
+            }
+        }
+    }
+}
+
 const COMPLEX_ORBITAL: Edit = (
     "orbitalidx.def",
     "ComplexType          0",

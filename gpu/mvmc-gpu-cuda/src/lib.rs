@@ -24,6 +24,42 @@ pub mod versions;
 
 use tenferro_ext::raw_exec::{Fmad, RawExec, RawModule};
 
+/// Borrow the component-first [real, imaginary] lanes of a dense host array.
+fn interleaved(values: &[num_complex::Complex64]) -> Result<&[f64], String> {
+    tenferro_tensor::TypedTensorView::from_col_major(&[values.len()], values)
+        .and_then(|view| view.as_real_view())
+        .and_then(|view| view.as_slice())
+        .map_err(cuda_error)
+}
+
+/// Borrow the complex entries in an interleaved host range. tenferro checks
+/// that the entire backing slice contains a whole number of complex scalars.
+fn complex_pairs(lanes: &[f64]) -> tenferro_tensor::Result<&[num_complex::Complex64]> {
+    tenferro_tensor::TypedTensorView::from_col_major(&[2, lanes.len() / 2], lanes)?
+        .as_complex_view()?
+        .as_slice()
+}
+
+#[test]
+fn complex_pairs_borrow_exact_ranges_in_component_order() {
+    use num_complex::Complex64 as C;
+    let input = [99., 1., -2., -3., -0., f64::INFINITY, f64::NAN, 42.];
+    let lanes = &input[1..7];
+    let pairs = complex_pairs(lanes).unwrap();
+    assert_eq!(pairs.as_ptr(), lanes.as_ptr().cast::<C>());
+    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs[0], C::new(1., -2.));
+    assert_eq!(pairs[1].re, -3.);
+    assert!(pairs[1].im.is_sign_negative() && pairs[1].im == 0.);
+    assert!(pairs[2].re.is_infinite() && pairs[2].im.is_nan());
+    let borrowed = interleaved(pairs).unwrap();
+    assert_eq!(borrowed.as_ptr(), lanes.as_ptr());
+    assert_eq!(borrowed.len(), lanes.len());
+    assert!(complex_pairs(&[]).unwrap().is_empty());
+    assert!(interleaved(&[]).unwrap().is_empty());
+    assert!(complex_pairs(&lanes[..5]).is_err());
+}
+
 /// Keep the allocation size when a split worker returns a string. The device
 /// allocator includes it in the cause, but the pinned host driver error omits it.
 fn cuda_error(error: tenferro_tensor::Error) -> String {

@@ -72,6 +72,30 @@ const DH_CASES: [(&str, &str); 4] = [
 ];
 
 #[test]
+fn resident_real_backflow_checks_both_qp_lanes_before_projection() {
+    let path = fixtures().join("backflow_dh_1117/normal_real.def");
+    let base = Model::prepare_physcal(
+        &path,
+        &OptConfig::default(),
+        Some(&path.with_file_name("normal_real.dat")),
+    )
+    .unwrap();
+    assert!(base.real_backflow());
+    let mut data = base.data;
+    let weights = data.qp_weights.as_mut().unwrap();
+    weights.qp_full_weight[0] = num_complex::Complex64::new(-3., 4.);
+    let projected = Model::from_data(data.clone(), base.seed).unwrap();
+    assert_eq!(&projected.weights[..2], &[-3., 0.]);
+    assert!(projected.weights[1].is_sign_positive());
+    assert!(projected.fix.is_empty());
+    data.qp_weights.as_mut().unwrap().qp_full_weight[0].im = f64::INFINITY;
+    assert_eq!(
+        Model::from_data(data, base.seed).err().as_deref(),
+        Some("nonfinite GPU QP weight")
+    );
+}
+
+#[test]
 fn resident_backflow_places_dh_before_backflow_and_slater() {
     let values = std::fs::read_to_string(fixtures().join("backflow_dh_1117/dh.dat")).unwrap();
     let expected: Vec<f64> = values

@@ -3,6 +3,21 @@ use std::fs;
 use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
 #[test]
+fn twist_means_keep_pair_order_and_apply_the_bin_weight() {
+    let values = twist_means(&[1., -2., -3., 4.], 2.)
+        .unwrap()
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 2);
+    // A single division on each component of these small values.
+    let expected = [Complex64::new(0.5, -1.), Complex64::new(-1.5, 2.)];
+    for (z, expected) in values.into_iter().zip(expected) {
+        assert!((z - expected).norm() <= f64::EPSILON * expected.norm());
+    }
+    assert_eq!(twist_means(&[], 1.).unwrap().count(), 0);
+    assert!(twist_means(&[1.], 1.).is_err());
+}
+
+#[test]
 #[ignore = "requires CUDA; fixed C Twist phases and walker reduction"]
 fn resident_twist_fixed_occupations_match_c_phase() {
     let walkers = 33;

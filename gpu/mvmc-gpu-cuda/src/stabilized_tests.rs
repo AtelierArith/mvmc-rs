@@ -21,19 +21,20 @@ fn stabilized_canonical_scaled_phase() {
     // a zero, a nonfinite pivot, and an ordinary pivot as controls.
     let big = 1.5 * (2. / f64::MIN_POSITIVE);
     let mut model = vec![0.; 4];
-    crate::stabilized::pack_planes(&mut model, 4, &[C::ONE], |_, row, col| {
-        let z = match (row.min(col), row.max(col)) {
-            (0, 2) => C::new(big, -big),
-            (0, 3) => C::new(f64::INFINITY, 1.),
-            (1, 3) => C::new(3., 4.),
-            _ => C::ZERO,
-        };
-        if row > col {
-            -z
-        } else {
-            z
+    let mut table = mvmc_core::SlaterMatrixData::zeros(1, 2, 1, true);
+    let plane = &mut table.slater_elm;
+    for col in 0..4 {
+        for row in 0..4 {
+            let z = match (row.min(col), row.max(col)) {
+                (0, 2) => C::new(big, -big),
+                (0, 3) => C::new(f64::INFINITY, 1.),
+                (1, 3) => C::new(3., 4.),
+                _ => C::ZERO,
+            };
+            plane.set(0, row, col, if row > col { -z } else { z });
         }
-    });
+    }
+    crate::stabilized::pack_planes(&mut model, &table, true, &[C::ONE]).unwrap();
     let source = crate::stabilized::canonical_kernel(2).0;
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut values = [0f64; 4 * 4 * 4];

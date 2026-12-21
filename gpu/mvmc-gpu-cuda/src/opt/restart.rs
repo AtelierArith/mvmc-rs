@@ -4,7 +4,7 @@ use super::{
 };
 use num_complex::Complex64;
 use tenferro_ext::raw_exec::at8;
-use tenferro_tensor::Result as TensorResult;
+use tenferro_tensor::{Result as TensorResult, TypedTensorViewMut};
 
 /// The C restart record and the two extra diagnostics for the final snapshot.
 #[derive(Debug)]
@@ -71,6 +71,26 @@ pub(super) struct Window {
     history: Option<DeviceBuffer>,
 }
 
+/// The history is step-major. In complex mode the download can fill the
+/// final [parameter, step] buffer directly through its [2, parameter, step] view.
+fn download_history(
+    np: usize,
+    steps: usize,
+    complex: bool,
+    download: impl FnOnce(&mut [f64]) -> TensorResult<()>,
+) -> TensorResult<Vec<Complex64>> {
+    if complex {
+        let mut values = vec![Complex64::ZERO; np * steps];
+        let mut view = TypedTensorViewMut::from_col_major(&[np, steps], &mut values)?;
+        download(view.as_real_view_mut()?.host_storage_mut()?)?;
+        Ok(values)
+    } else {
+        let mut values = vec![0.; np * steps];
+        download(&mut values)?;
+        Ok(values.into_iter().map(Complex64::from).collect())
+    }
+}
+
 impl Window {
     pub(super) fn allocate(exec: &RawExec<'_, '_>, model: &Model) -> TensorResult<Option<Self>> {
         if model.restart_steps == 0 {
@@ -98,17 +118,15 @@ impl Window {
             exec.download(&mut fields, exec.ptr(&self.summary)?)?;
         }
         let parameter_history = if let Some(history) = &self.history {
-            let mut values = vec![0.; model.sr_dimension() * model.history_steps];
-            // SAFETY: every step filled its column before the final download.
-            unsafe {
-                exec.download(&mut values, exec.ptr(history)?)?;
-            }
-            Some(
-                values
-                    .chunks_exact(model.lanes())
-                    .map(|p| Complex64::new(p[0], if model.complex { p[1] } else { 0. }))
-                    .collect(),
-            )
+            Some(download_history(
+                model.np,
+                model.history_steps,
+                model.complex,
+                |lanes| {
+                    // SAFETY: every step filled its column of np * model.lanes() entries.
+                    unsafe { exec.download(lanes, exec.ptr(history)?) }
+                },
+            )?)
         } else {
             None
         };
@@ -220,6 +238,27 @@ mod tests {
     };
     use mvmc_core::ExpertInput;
     use std::path::Path;
+
+    #[test]
+    fn restart_history_download_preserves_step_order_and_complex_storage() {
+        let mut destination = std::ptr::null();
+        let history = download_history(2, 2, true, |lanes| {
+            destination = lanes.as_ptr();
+            lanes.copy_from_slice(&[1., -1., 2., -2., 3., -3., 4., -4.]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(destination, history.as_ptr().cast::<f64>());
+        let real = download_history(2, 2, false, |lanes| {
+            lanes.copy_from_slice(&[1., 2., 3., 4.]);
+            Ok(())
+        })
+        .unwrap();
+        for (i, value) in [1., 2., 3., 4.].into_iter().enumerate() {
+            assert_eq!(history[i], Complex64::new(value, -value));
+            assert_eq!(real[i], Complex64::new(value, 0.));
+        }
+    }
 
     #[test]
     fn restart_budget_and_invalid_window_before_cuda() {
