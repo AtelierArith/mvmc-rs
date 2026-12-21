@@ -41,17 +41,17 @@ num-complex = "0.4"
 rand_core = "0.6"
 # One provider for generalized eigenpairs and the shared Pfaffian/inverse.
 colmat = { version = "0.36.0", default-features = false, features = ["std", "linalg"] }
-# Use the same upstream release in the CUDA workspace and tenferro-ext.
-# Mixing registry and Git packages would split tensor and engine types.
-tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false }
-tenferro-runtime = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false }
+# Keep the exact registry version in sync with both CUDA manifests.
+# All engines and their tensor views must share one tenferro-tensor.
+tenferro-tensor = { version = "=0.15.1", default-features = false }
+tenferro-runtime = { version = "=0.15.1", default-features = false }
 # Dtypes actually used: f64 and Complex64 data, Bool masks (mvmc-gpu tenferro_native) and I32
 # status outputs (Pfaffian extension). tenferro compiles no kernel for a dtype left out.
-tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false, features = ["dtype-f64", "dtype-c64", "dtype-bool", "dtype-i32"] }
+tenferro-cpu = { version = "=0.15.1", default-features = false, features = ["dtype-f64", "dtype-c64", "dtype-bool", "dtype-i32"] }
 # SR pathfinder (#421): cholesky / triangular_solve on the CPU engine (faer, as `colmat`, is a
 # non-optional dependency of tenferro-cpu/-linalg 0.15). The stages use the direct `LinalgOps`
 # API, so neither `tenferro-ad` nor the `autodiff` feature is needed (#753).
-tenferro-linalg = { git = "https://github.com/tensor4all/tenferro-rs", tag = "v0.15.0", default-features = false, features = ["dtype-f64", "dtype-c64"] }
+tenferro-linalg = { version = "=0.15.1", default-features = false, features = ["dtype-f64", "dtype-c64"] }
 
 # --- ergonomics ---
 thiserror = "1"

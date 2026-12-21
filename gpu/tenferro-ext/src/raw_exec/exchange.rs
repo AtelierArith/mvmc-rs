@@ -186,6 +186,10 @@ impl Drop for Slot {
 }
 
 /// One side of a bound stream-ordered exchange.
+///
+/// Dropping the link disconnects the peer. Complete the exchange explicitly
+/// to observe errors from either rank before releasing or reusing its slots.
+#[must_use = "call finish or finish_into_endpoint to observe exchange completion"]
 pub struct ExchangeLink<'a, 'r, 's> {
     exec: &'a RawExec<'r, 's>,
     endpoint: Option<DeviceExchange>,

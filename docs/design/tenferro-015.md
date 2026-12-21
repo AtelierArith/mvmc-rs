@@ -1,4 +1,33 @@
-# tenferro 0.14 to 0.15 audit (#1376)
+# tenferro 0.15 API audit
+
+## Published 0.15.1 packages (#1423)
+
+The root workspace, `gpu/mvmc-gpu-cuda` and `gpu/tenferro-ext` pin
+their direct tenferro dependencies to `=0.15.1` from crates.io. The
+[GPU](https://crates.io/crates/tenferro-gpu/0.15.1) and
+[linear algebra](https://crates.io/crates/tenferro-linalg/0.15.1)
+packages are now available alongside the CPU, tensor and runtime crates.
+The CPU, CUDA and `benchmark/pfapack_compare` locks use the same package
+sources and checksums. Upstream publishes the crates independently.
+`tenferro-core-ops`, `tenferro-internal-extension-macros` and
+`cbrng` remain at 0.15.0 in this release. The source of all 14 packages
+matches the [0.15.1 tag](https://github.com/tensor4all/tenferro-rs/tree/v0.15.1).
+
+The [patch comparison](https://github.com/tensor4all/tenferro-rs/compare/v0.15.0...v0.15.1)
+runs from `9ddd2c10` to `4a9a7fdc`. Its API changes affect these decisions.
+
+| Upstream change | mVMC use |
+|---|---|
+| [Pending CUDA transfers](https://github.com/tensor4all/tenferro-rs/pull/3248) | The provider diagnoses discarded transfers and retains storage on errors after enqueue. The two-rank `ExchangeLink` now also diagnoses discarded links. Call `finish` or `finish_into_endpoint` to propagate peer errors. The exchange reuses two pinned slots inside active raw sessions and transfers only the packet range. A pending tensor upload takes ownership of a whole tensor in a separate submission. |
+| [CPU row operations](https://github.com/tensor4all/tenferro-rs/pull/3215) | Softmax, layer normalization and RMS normalization have different denominators from mVMC. `parameter_init.rs` uses a maximum magnitude for the gauge, `average.rs` uses the total sample weight, and the stabilized Lanczos pilot combines maxima and sums across MPI ranks. These calculations retain their original reductions. |
+| [Eager AD recording](https://github.com/tensor4all/tenferro-rs/pull/3236) and [configuration diagnostics](https://github.com/tensor4all/tenferro-rs/pull/3247) | The direct engines do not record an AD tape. The existing tensor view, contraction and solver calls work with the released API. No fallback to the old Git revision is needed. |
+
+The linear algebra implementation is unchanged. CPU rebuilds that need
+both a Pfaffian and an inverse still use colmat 0.36.0
+[`pfaffian_inverse`](faer-pfaffian-migration.md) when the pivot and
+status contracts allow it.
+
+## Original 0.14 to 0.15.0 migration (#1376)
 
 The [release](https://github.com/tensor4all/tenferro-rs/releases/tag/v0.15.0)
 and [source comparison](https://github.com/tensor4all/tenferro-rs/compare/v0.14.0...v0.15.0)
@@ -7,10 +36,10 @@ The annotated 0.14 tag object is `06db5f6a`.
 The [previous audit](tenferro-014.md) records the 0.14 experiments.
 
 The root workspace, `gpu/mvmc-gpu-cuda` including `gpu/tenferro-ext`, and
-`benchmark/pfapack_compare` use the same upstream tag. During the migration
+`benchmark/pfapack_compare` initially used the same upstream tag. During the migration
 the registry offered 0.15.0 for the CPU and tensor crates but only 0.14.0
-for GPU and linalg. All three locks pin the same Git commit so the stages
-share tensor types. They also follow the upstream CPU lock updates to
+for GPU and linalg. All three locks pinned the same Git commit so the stages
+shared tensor types. They also followed the upstream CPU lock updates to
 `tcontract-kernel` 0.18.1 and `t4a-private-gemm-x86` 0.1.33. The isolated
 0.13 reproducer under `benchmark/tenferro_measure_direct/mwe` stays pinned.
 
