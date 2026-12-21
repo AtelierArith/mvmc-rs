@@ -54,6 +54,24 @@ impl TestScalar for Complex64 {
     }
 }
 
+/// Four-by-four plane with Pfaffian `-z` and inverse entry (0,1) equal to
+/// `4 / z`. The first ZSKR2 step must cancel the two unit terms first.
+pub fn cancelling_plane<T: TestScalar>(z: T) -> [T; 16] {
+    let mut a = [T::zero(); 16];
+    for (i, j, value) in [
+        (0, 1, T::one()),
+        (0, 2, T::one()),
+        (0, 3, T::from_pair(-2., 0.)),
+        (1, 2, T::from_pair(2., 0.)),
+        (1, 3, z),
+        (2, 3, T::from_pair(4., 0.)),
+    ] {
+        a[i + 4 * j] = value;
+        a[j + 4 * i] = -value;
+    }
+    a
+}
+
 /// Small LCG, uniform in (-1, 1).
 pub struct Lcg(pub u64);
 

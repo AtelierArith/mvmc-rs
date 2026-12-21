@@ -10,6 +10,7 @@ are unchanged, and no Julia runtime is needed for these C-derived Rust checks.
 
 | Program | What it checks | Reproduction command |
 | --- | --- | --- |
+| [`pfaffian_zskr2/probe.f90`](pfaffian_zskr2/README.md) | Complex PfaPack cancellation and pivot status on two 4 × 4 planes | [Build and run](pfaffian_zskr2/README.md#reproduction) |
 | `projection_count.c` | C count/sign conversion and QP kernels, 10 cases | `python3 scripts/check_projection_count_c_parity.py` |
 | `orbital_order.c` | Filename registry, fixed keyword order and complete AP/P readers, 480 cases | `python3 scripts/check_orbital_order_c_parity.py` |
 | `orbital_contracts.c` | AP/P physical headers, mapping/flag counts and row-order real flags, 92 cases | `python3 scripts/check_orbital_contracts_c_parity.py` |

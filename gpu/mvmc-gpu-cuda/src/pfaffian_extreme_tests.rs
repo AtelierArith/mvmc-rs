@@ -92,6 +92,28 @@ fn check_kernel(kernel: &str, refactor: bool) {
 
 #[test]
 #[ignore = "requires CUDA"]
+fn batched_complex_pivot_survives_cancellation() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let eps = f64::EPSILON;
+    let entries = [Z::new(eps, 0.), Z::new(eps, eps / 2.)];
+    let input: Vec<_> = entries
+        .into_iter()
+        .flat_map(mvmc_gpu::testkit::cancelling_plane)
+        .collect();
+    let (inv, pf, status) = rebuild(&mut engine, "pfinv_c64", Z::as_f64_lanes(&input), 4, 2);
+    assert_eq!(status, [0, 0]);
+    let inv = crate::complex_pairs(&inv).unwrap();
+    let pf = crate::complex_pairs(&pf).unwrap();
+    for (q, z) in entries.into_iter().enumerate() {
+        // Pf = -z. Scale the inverse cofactor by z to check it at unit
+        // scale, allowing eight roundings for the division and products.
+        assert!((pf[q] + z).norm() <= 8. * eps * z.norm());
+        assert!((inv[16 * q + 4] * z - 4.).norm() <= 8. * eps * 4.);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn batched_extreme_2x2_pivots() {
     check_kernel("pfinv_c64", false);
 }

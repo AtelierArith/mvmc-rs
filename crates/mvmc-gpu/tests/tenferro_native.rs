@@ -77,27 +77,18 @@ fn native_complex_matches_pfapack() {
 fn native_single_plane_preserves_rank_two_cancellation_order() {
     fn check<T: TestScalar>(z: T) {
         let four = T::from_pair(4., 0.);
-        let mut a = [T::zero(); 16];
-        for (i, j, value) in [
-            (0, 1, T::one()),
-            (0, 2, T::one()),
-            (0, 3, T::from_pair(-2., 0.)),
-            (1, 2, T::from_pair(2., 0.)),
-            (1, 3, z),
-            (2, 3, four),
-        ] {
-            a[i + 4 * j] = value;
-            a[j + 4 * i] = -value;
-        }
+        let a = cancelling_plane(z);
         // The first pivot gives A01 = (1 + (-2) * (2 / 4)) - 1 * (z / 4).
         // Grouping the two products first would lose the real part of z / 4.
         // Pf = -z and A^-1[0, 1] = 4 / z. The powers of two scale exactly.
         // Allow eight roundings for the complex division and products.
-        let out = pfaffian_inverse_batched(&Backend::TenferroNative, &a, 4, 1, 1).unwrap();
-        assert_eq!(out.status, [PlaneStatus::Ok]);
         let tol = 8. * f64::EPSILON;
-        assert!((out.pf[0] + z).modulus() <= tol * z.modulus());
-        assert!((out.inv[4] * z - four).modulus() <= tol * 4.);
+        for backend in [Backend::TenferroNative, Backend::CpuPfapack] {
+            let out = pfaffian_inverse_batched(&backend, &a, 4, 1, 1).unwrap();
+            assert_eq!(out.status, [PlaneStatus::Ok], "{backend:?}");
+            assert!((out.pf[0] + z).modulus() <= tol * z.modulus());
+            assert!((out.inv[4] * z - four).modulus() <= tol * 4.);
+        }
     }
     let tiny = 2_f64.powi(-52);
     check(tiny);
