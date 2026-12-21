@@ -1,14 +1,14 @@
 //! Grand-canonical projected Pfaffian and orbital log derivatives.
 //! See C v1.5.0 gc_component.c, absolute_pfaffian.c and slater_gc.c.
 use crate::state::SlaterMatrixData;
-use crate::tenferro_engine::SerialEngine;
+use crate::tenferro_engine::{contract_axis, SerialEngine};
 use mvmc_expert_parsers::{types::QuantumProjectionWeights, ExpertModeData};
 use num_complex::Complex64 as C;
 use pfapack::{PivotIndex1Based, SqMat};
 use tenferro_linalg::LinalgOps;
 use tenferro_tensor::{
-    ContractionScalar, DotGeneralConfig, TensorRead, TensorView, TensorViewMut, TensorWrite,
-    TypedTensorView, TypedTensorViewMut,
+    ContractionScalar, TensorRead, TensorView, TensorViewMut, TensorWrite, TypedTensorView,
+    TypedTensorViewMut,
 };
 
 /// gc_exact_sum.c compares integer sums of positive and negative binary64
@@ -321,16 +321,10 @@ fn inverse(
             // Reuse the destroyed Pfaffian factors for A * inv(A), with
             // neither operand conjugated. The caller then writes cofactors.
             let out = TypedTensorViewMut::from_col_major(&[n, n], product)?;
-            let contract = DotGeneralConfig {
-                lhs_contracting_dims: [1].into_iter().collect(),
-                rhs_contracting_dims: [0].into_iter().collect(),
-                lhs_batch_dims: Default::default(),
-                rhs_batch_dims: Default::default(),
-            };
             e.dot_general_read_into(
                 a.into_tensor_read()?,
                 TensorRead::from_view(TensorView::C64(tensor.as_view())),
-                &contract,
+                &contract_axis(1, 0),
                 TensorWrite::from_view(TensorViewMut::C64(out)),
             )?;
             Ok(tensor)

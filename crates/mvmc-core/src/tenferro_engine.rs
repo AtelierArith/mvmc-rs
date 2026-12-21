@@ -1,7 +1,28 @@
-//! The serial tenferro CPU engine that runs the SR and measurement stages.
+//! Shared tensor views and contractions for the serial tenferro CPU engine.
 
+use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
-use tenferro_tensor::Engine;
+use tenferro_tensor::{DotGeneralConfig, Engine, TypedTensorView};
+
+/// Contract one axis of each operand, keeping the remaining axes in order.
+pub(crate) fn contract_axis(lhs: usize, rhs: usize) -> DotGeneralConfig {
+    DotGeneralConfig {
+        lhs_contracting_dims: [lhs].into_iter().collect(),
+        rhs_contracting_dims: [rhs].into_iter().collect(),
+        lhs_batch_dims: Default::default(),
+        rhs_batch_dims: Default::default(),
+    }
+}
+
+/// Borrow the real components of a compact column-major complex array.
+pub(crate) fn real_part_view<'a>(
+    shape: &[usize],
+    values: &'a [Complex64],
+) -> tenferro_tensor::Result<TypedTensorView<'a, f64>> {
+    let lanes = TypedTensorView::from_col_major(shape, values)?.as_real_view()?;
+    // Select lane zero and retain the strides of all original axes.
+    TypedTensorView::from_slice(shape, &lanes.strides()[1..], 0, lanes.as_slice()?)
+}
 
 /// A tenferro stage failed; the message states why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,4 +93,16 @@ fn clear_upper_vector_state() {
 #[target_feature(enable = "avx")]
 unsafe fn zero_upper() {
     std::arch::x86_64::_mm256_zeroupper();
+}
+
+#[test]
+fn real_part_view_preserves_column_major_axes() {
+    let values = [Complex64::new(1., f64::NAN); 6];
+    let view = real_part_view(&[2, 3], &values).unwrap();
+    assert_eq!(view.shape(), &[2, 3]);
+    assert_eq!(view.strides(), &[2, 4]);
+    for (k, z) in values.iter().enumerate() {
+        assert!(std::ptr::eq(view.get(&[k % 2, k / 2]).unwrap(), &z.re));
+    }
+    assert!(real_part_view(&[3, 3], &values).is_err());
 }

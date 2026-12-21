@@ -1,10 +1,10 @@
 //! Slater-parameter derivative scratch and QP-weighted reductions.
 
-use crate::tenferro_engine::{SerialEngine, StageError};
+use crate::tenferro_engine::{contract_axis, SerialEngine, StageError};
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
 use tenferro_tensor::{
-    DotGeneralConfig, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
+    TensorViewMut, TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::c_timer::CTimer;
@@ -151,16 +151,10 @@ impl SlaterDerivativeScratch {
                 let w = TypedTensorView::from_col_major(&[self.n_qp_full], weights)?
                     .into_tensor_read()?;
                 let out = TypedTensorViewMut::from_col_major(&[self.n_slater], weighted)?;
-                let config = DotGeneralConfig {
-                    lhs_contracting_dims: [1].into_iter().collect(),
-                    rhs_contracting_dims: [0].into_iter().collect(),
-                    lhs_batch_dims: Default::default(),
-                    rhs_batch_dims: Default::default(),
-                };
                 e.dot_general_read_into(
                     a,
                     w,
-                    &config,
+                    &contract_axis(1, 0),
                     TensorWrite::from_view(TensorViewMut::C64(out)),
                 )
             })?;
