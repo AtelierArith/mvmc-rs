@@ -6,6 +6,14 @@
 # workspace has its own Cargo.lock and is built only by explicit developer/optional-gate
 # commands (see docs/design/gpu-readiness.md and scripts/run_cuda_gate.sh).
 [workspace]
+members = ["../tenferro-ext"]
+default-members = ["."]
+
+[workspace.dependencies]
+# Keep the exact tenferro versions in sync with the CPU workspace.
+tenferro-gpu = { version = "=0.15.1", features = ["cuda"] }
+tenferro-tensor = { version = "=0.15.1", default-features = false }
+cudarc = { version = "0.19", default-features = false, features = ["driver", "dynamic-loading", "cuda-12080"] }
 
 [package]
 name = "mvmc-gpu-cuda"
@@ -24,19 +32,18 @@ gc-refinement = ["mvmc-core/gc-refinement"]
 mvmc-core = { path = "../../crates/mvmc-core", default-features = false }
 mvmc-expert-parsers = { path = "../../crates/mvmc-expert-parsers" }
 sfmt19937 = { path = "../../crates/sfmt19937" }
-# Keep all tenferro crates aligned with the root workspace and tenferro-ext.
-tenferro-gpu = { version = "=0.15.1", features = ["cuda"] }
+tenferro-gpu = { workspace = true }
 # Adapted vendored copy of AtelierArith/tenferro-decision-rs `tenferro-ext`; only its
 # single-stream raw CUDA execution helper (`with_raw_exec`/`RawExec`) is compiled
 # (issue #547). See gpu/tenferro-ext/README.md.
 tenferro-ext = { path = "../tenferro-ext" }
-tenferro-tensor = { version = "=0.15.1", default-features = false }
+tenferro-tensor = { workspace = true }
 num-complex = "0.4"
 libloading = "0.8"
 
 [dev-dependencies]
 # Direct driver calls are confined to the profiling example and the PCI identity test.
-cudarc = { version = "0.19", default-features = false, features = ["driver", "dynamic-loading", "cuda-12080"] }
+cudarc = { workspace = true }
 # CPU batched Pfaffian reference of the resident interval tests.
 mvmc-gpu = { path = "../../crates/mvmc-gpu" }
 # Public CUDA Cholesky comparison (issue #860).

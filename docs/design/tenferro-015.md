@@ -2,7 +2,7 @@
 
 ## Published 0.15.1 packages (#1423)
 
-The root workspace, `gpu/mvmc-gpu-cuda` and `gpu/tenferro-ext` pin
+The root and [CUDA](../../gpu/mvmc-gpu-cuda/Cargo.toml) workspaces pin
 their direct tenferro dependencies to `=0.15.1` from crates.io. The
 [GPU](https://crates.io/crates/tenferro-gpu/0.15.1) and
 [linear algebra](https://crates.io/crates/tenferro-linalg/0.15.1)
@@ -26,6 +26,29 @@ The linear algebra implementation is unchanged. CPU rebuilds that need
 both a Pfaffian and an inverse still use colmat 0.36.0
 [`pfaffian_inverse`](faer-pfaffian-migration.md) when the pivot and
 status contracts allow it.
+
+### Checking the dependency graphs (#1428)
+
+The [CUDA extension](../../gpu/tenferro-ext/README.md#build-and-test)
+inherits the GPU, tensor and driver dependencies from the CUDA runner's
+workspace. Both use the runner's checked-in lock, even when building
+directly from `gpu/tenferro-ext`. The extension adds the vendor library
+features to the shared CUDA 12.8 driver configuration. The CPU workspace
+and PfaPack benchmark keep their own locks. The 0.13 reproducer retains
+the original dependencies for that experiment.
+
+Run these commands from the repository root to check the resolved tensor
+package in each consumer. The two CUDA commands should report the same
+workspace root and target directory.
+
+```sh
+for manifest in Cargo.toml gpu/mvmc-gpu-cuda/Cargo.toml gpu/tenferro-ext/Cargo.toml \
+    benchmark/pfapack_compare/Cargo.toml
+do
+    cargo metadata --locked --format-version 1 --manifest-path "$manifest" \
+        | jq '{workspace_root, target_directory, tensor: [.packages[] | select(.name == "tenferro-tensor") | .id]}'
+done
+```
 
 ## Original 0.14 to 0.15.0 migration (#1376)
 

@@ -1,5 +1,6 @@
 [package]
 name = "tenferro-ext"
+workspace = "../mvmc-gpu-cuda"
 version = "0.1.0"
 edition = "2021"
 description = "Adapted vendored copy of AtelierArith/tenferro-decision-rs `tenferro-ext` raw CUDA execution helpers"
@@ -11,8 +12,7 @@ publish = false
 # upstream name and license so a future update can be diffed against the source.
 
 [dependencies]
-tenferro-tensor = { version = "=0.15.1", default-features = false }
-tenferro-gpu = { version = "=0.15.1", features = ["cuda"] }
-# Use the same cudarc version as tenferro-gpu for the raw CUDA libraries.
-cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cublas", "cusolver", "curand", "dynamic-loading", "cuda-12080"] }
+tenferro-tensor = { workspace = true }
+tenferro-gpu = { workspace = true }
+cudarc = { workspace = true, features = ["nvrtc", "cublas", "cusolver", "curand"] }
 rayon = "1"
