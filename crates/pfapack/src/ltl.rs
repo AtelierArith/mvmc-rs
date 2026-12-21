@@ -388,16 +388,28 @@ unsafe fn update_upper_rank2_f64_c_order_avx2(
         }
     };
     let base = write_cols.as_mut_ptr();
-    // Columns j and j+1 share each vector load of x and y. Every element still
-    // receives exactly `(a + x*t1) - y*t2` once; the columns are disjoint.
+    // Columns j and j+1 share vector loads when both are active. DSKR2
+    // skips an inactive column even when a previous update left an infinite
+    // x[i] or y[i] above it. Evaluating that product with zero would give NaN.
+    let active = |j| col_k0_data[j] != 0.0 || col_kk0_data[j] != 0.0;
     let mut j = 0;
-    while j + 1 < kk0 {
-        let (a1, a2) = (alpha * *y.add(j), alpha * *x.add(j));
-        let (b1, b2) = (alpha * *y.add(j + 1), alpha * *x.add(j + 1));
-        let (ta1, ta2) = (_mm256_set1_pd(a1), _mm256_set1_pd(a2));
-        let (tb1, tb2) = (_mm256_set1_pd(b1), _mm256_set1_pd(b2));
+    while j < kk0 {
         let col_a = base.add(j * lda);
+        *col_a.add(j) = 0.0;
+        if !active(j) {
+            j += 1;
+            continue;
+        }
+        let (a1, a2) = (alpha * *y.add(j), alpha * *x.add(j));
+        let (ta1, ta2) = (_mm256_set1_pd(a1), _mm256_set1_pd(a2));
+        if j + 1 == kk0 || !active(j + 1) {
+            finish(col_a, 0, j, ta1, ta2);
+            j += 1;
+            continue;
+        }
         let col_b = base.add((j + 1) * lda);
+        let (b1, b2) = (alpha * *y.add(j + 1), alpha * *x.add(j + 1));
+        let (tb1, tb2) = (_mm256_set1_pd(b1), _mm256_set1_pd(b2));
         let mut i = 0;
         while i + 4 <= j {
             let xv = _mm256_loadu_pd(x.add(i));
@@ -417,17 +429,9 @@ unsafe fn update_upper_rank2_f64_c_order_avx2(
             i += 4;
         }
         finish(col_a, i, j, ta1, ta2);
-        *col_a.add(j) = 0.0;
         finish(col_b, i, j + 1, tb1, tb2);
         *col_b.add(j + 1) = 0.0;
         j += 2;
-    }
-    if j < kk0 {
-        let t1 = _mm256_set1_pd(alpha * *y.add(j));
-        let t2 = _mm256_set1_pd(alpha * *x.add(j));
-        let col = base.add(j * lda);
-        finish(col, 0, j, t1, t2);
-        *col.add(j) = 0.0;
     }
 }
 
@@ -437,7 +441,9 @@ unsafe fn update_upper_rank2_f64_c_order_avx2(
 fn update_upper_rank2_f64_c_order(data: &mut [f64], lda: usize, kk0: usize, k0: usize, alpha: f64) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        // A full AVX2 vector needs four entries above the diagonal.
+        // An overflowing reciprocal needs the scalar zero-column check.
+        if kk0 > 4 && alpha.is_finite() && std::arch::is_x86_feature_detected!("avx2") {
             check_update_upper_rank2_args(data, lda, kk0, k0);
             let (w, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
             // SAFETY: AVX2 was detected at runtime; the slices cover `kk0` columns of
@@ -450,7 +456,7 @@ fn update_upper_rank2_f64_c_order(data: &mut [f64], lda: usize, kk0: usize, k0: 
 }
 
 #[inline]
-fn update_upper_rank2_c_order_scalar<T: BlasScalar>(
+fn update_upper_rank2_c_order_scalar<T: BlasScalar + PartialEq>(
     data: &mut [T],
     lda: usize,
     kk0: usize,
@@ -466,6 +472,12 @@ fn update_upper_rank2_c_order_scalar<T: BlasScalar>(
     }
     for j in 1..kk0 {
         let col_j = &mut write_cols[j * lda..][..=j];
+        col_j[j] = T::pfaf_zero();
+        // DSKR2/ZSKR2 skip a zero column before forming either product.
+        // In particular, zero times an overflowing reciprocal is NaN (#1435).
+        if col_kk0_data[j] == T::pfaf_zero() && col_k0_data[j] == T::pfaf_zero() {
+            continue;
+        }
         let temp1 = alpha * col_kk0_data[j];
         let temp2 = alpha * col_k0_data[j];
 
@@ -474,7 +486,6 @@ fn update_upper_rank2_c_order_scalar<T: BlasScalar>(
             // second product. Regrouping can erase a nonzero pivot (#1422).
             col_j[i] = (col_j[i] + col_k0_data[i] * temp1) - col_kk0_data[i] * temp2;
         }
-        col_j[j] = T::pfaf_zero();
     }
 }
 
@@ -553,6 +564,107 @@ mod tests {
             zsktf2_partial(&mut SqMat::new(&mut data, 6), &mut piv),
             Err(1)
         );
+    }
+
+    #[test]
+    fn real_skr2_skips_zero_columns_when_the_reciprocal_overflows() {
+        // Two independent pairs, also padded to an AVX2-sized update.
+        // The last pivot is 2^-1030 and its reciprocal overflows, but the
+        // Pfaffian is exactly 2^-30.
+        for n in [4, 8] {
+            let mut data = vec![0.; n * n];
+            data[n] = 2_f64.powi(1000);
+            for i in (2..n - 2).step_by(2) {
+                data[i + (i + 1) * n] = 1.;
+            }
+            data[n * n - 2] = f64::MIN_POSITIVE / 256.;
+            let mut a = SqMat::new(&mut data, n);
+            let mut pivots = vec![PivotIndex1Based(0); n];
+            sktf2_generic::<_, true>(&mut a, &mut pivots, FactorizationMode::C).unwrap();
+            assert!(pivots
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.0 as usize == i + 1));
+            let pf = utu2pfa_real(&a, &pivots);
+            let expected = 2_f64.powi(-30);
+            assert!(
+                (pf - expected).abs() <= 4. * f64::EPSILON * expected,
+                "n={n}, pf={pf}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_skr2_skips_zero_columns_after_a_finite_input_overflows() {
+        // The last pair changes A06 to H + H/2, outside binary64.
+        // The next pair has a finite reciprocal and X[j] = Y[j] = 0
+        // for j = 1..5. Its unused Y[0] must never enter A01.
+        let h = 1.5 * 2_f64.powi(1023);
+        let mut data = [0.; 100];
+        for (i, j, x) in [
+            (0, 1, 2.),
+            (2, 3, 1.),
+            (4, 5, 1.),
+            (6, 7, 1.),
+            (8, 9, 4.),
+            (0, 9, 2.),
+            (6, 8, h),
+            (0, 6, h),
+        ] {
+            data[i + 10 * j] = x;
+            data[j + 10 * i] = -x;
+        }
+        let mut a = SqMat::new(&mut data, 10);
+        let mut pivots = [PivotIndex1Based(0); 10];
+        sktf2_generic::<_, true>(&mut a, &mut pivots, FactorizationMode::C).unwrap();
+        // Rows 1 and 7 force pairs (0,1) and (6,7). The only matching
+        // has exact dyadic factors 2,1,1,1,4, with no permutation.
+        let pf = utu2pfa_real(&a, &pivots);
+        assert!((pf - 8.).abs() <= 4. * f64::EPSILON * 8., "{pf}");
+    }
+
+    #[test]
+    fn real_skr2_skips_either_column_of_a_pair_and_the_final_column() {
+        // With a finite scale, a skipped column still has to avoid Y[0] * 0.
+        // Keep strict lower entries and the padding of each column untouched.
+        const LD: usize = 11;
+        let mut data = [3.; LD * LD];
+        let x = [1., 0., 1., 0., -0., 1., 0.];
+        let y = [f64::INFINITY, -0., 1., 0., 0., 2., 0.];
+        data[7 * LD..][..7].copy_from_slice(&y);
+        data[8 * LD..][..7].copy_from_slice(&x);
+        update_upper_rank2_f64_c_order(&mut data, LD, 7, 8, 1.);
+        for (j, column) in data.as_chunks::<LD>().0.iter().take(7).enumerate() {
+            assert_eq!(column[j], 0.);
+            assert!(column[j + 1..].iter().all(|&v| v == 3.));
+            if matches!(j, 1 | 3 | 4 | 6) {
+                assert!(column[..j].iter().all(|&v| v == 3.));
+            } else if j > 0 {
+                assert!(column[0].is_infinite() && column[0].is_sign_negative());
+            }
+        }
+        // The active second column in the third pair must still update row 2.
+        assert!((data[5 * LD + 2] - 4.).abs() <= 4. * f64::EPSILON);
+    }
+
+    #[test]
+    fn complex_skr2_skips_zero_columns_when_the_reciprocal_overflows() {
+        for im in [0., 1.] {
+            let mut data = [Complex64::ZERO; 16];
+            data[4] = 2_f64.powi(1000).into();
+            data[14] = Complex64::new(1., im) * (f64::MIN_POSITIVE / 256.);
+            let mut a = SqMat::new(&mut data, 4);
+            let mut pivots = [PivotIndex1Based(0); 4];
+            zsktf2_partial(&mut a, &mut pivots).unwrap();
+            assert_eq!(pivots.map(|p| p.0), [1, 2, 3, 4]);
+            // One exact dyadic product. Bound the error at the final scale.
+            let pf = crate::utu2pfa_complex(&a, &pivots);
+            let expected = Complex64::new(1., im) * 2_f64.powi(-30);
+            assert!(
+                (pf - expected).norm() <= 4. * f64::EPSILON * expected.norm(),
+                "{pf}"
+            );
+        }
     }
 
     /// The paired-column AVX2 rank-2 update applies the scalar `(a + x*t1) - y*t2`
