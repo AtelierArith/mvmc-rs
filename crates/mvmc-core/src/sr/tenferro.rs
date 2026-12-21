@@ -32,11 +32,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use num_complex::Complex64;
+use tenferro_cpu::{DotLayout, PreparedDot};
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
-use tenferro_runtime::CoreOps;
 use tenferro_tensor::{
-    AsView, DotGeneralAccumulation, DotGeneralConfig, TensorRead, TensorView, TensorViewMut,
-    TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
+    AsView, ContractionScalar::F64, DotGeneralAccumulation, DotGeneralConfig, TensorRead,
+    TensorView, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
 };
 
 use crate::tenferro_engine::{contract_axis, SerialEngine, StageError};
@@ -202,22 +202,59 @@ impl SrProduct {
     }
 }
 
+// A run has one sample width. A few plans also avoid rebuilding at every
+// update when independent runs alternate on the same process-wide engine.
+// Each plan retains about 4 KiB on Linux x86_64 (#1417).
+const MAX_SAMPLE_PLANS: usize = 8;
+
+// Keep the complex outer product bounded by 256 KiB or a single column.
+// For smaller samples the view setup costs more than a local loop (#1417).
+const COMPLEX_TILE: usize = 16 * 1024;
+const COMPLEX_AXPBY_MIN: usize = 4 * 1024;
+const COMPLEX_SCALE_MIN: usize = 256;
+
 /// SR stages on tenferro's direct (non-AD) API (issue #753). Every stage borrows the engine
 /// once and runs on borrowed views of the caller's host buffers; only results are copied out of
 /// their tensors.
 pub struct TenferroSr {
     engine: SerialEngine,
+    sample_plans: Vec<([usize; 2], PreparedDot<f64>)>,
     cg: Option<CgOperand>,
     stats: TenferroStats,
 }
 
-/// The process-wide SR stages (one engine, one cached CG operand).
+/// The process-wide SR stages share an engine, sample plans and a CG operand.
 pub(crate) fn shared() -> MutexGuard<'static, TenferroSr> {
     static SHARED: OnceLock<Mutex<TenferroSr>> = OnceLock::new();
     SHARED
         .get_or_init(|| Mutex::new(TenferroSr::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Share w*O between the first moments and the complex outer product.
+/// Scaling real lanes avoids mixing an infinite component into its neighbor.
+pub(crate) fn weight_complex_sample(
+    w: f64,
+    input: &[Complex64],
+    out: &mut [Complex64],
+) -> Result<(), StageError> {
+    assert_eq!(input.len(), out.len());
+    if input.len() < COMPLEX_SCALE_MIN {
+        for (dst, &z) in out.iter_mut().zip(input) {
+            *dst = z * w;
+        }
+        return Ok(());
+    }
+    shared().engine.exec(|engine| {
+        let x = TypedTensorView::from_slice([input.len()], [1], 0, input)?;
+        let mut y = TypedTensorViewMut::from_slice([out.len()], [1], 0, out)?;
+        engine.scale_read_into(
+            F64(w),
+            TensorRead::from_view(TensorView::F64(x.as_real_view()?)),
+            TensorWrite::from_view(TensorViewMut::F64(y.as_real_view_mut()?)),
+        )
+    })
 }
 
 // The solve benchmark (#1402) shows that validating views for 3–4 kernels
@@ -240,8 +277,6 @@ fn vector_write(y: &mut [f64]) -> tenferro_tensor::Result<TensorWrite<'_>> {
 /// One borrowed CG update. Release the shared engine before any product
 /// callbacks, observer calls or collective waits.
 pub(super) fn cg_axpby(alpha: f64, x: &[f64], beta: f64, y: &mut [f64]) -> Result<(), String> {
-    use tenferro_tensor::ContractionScalar::F64;
-
     if y.len() < CG_TENSOR_MIN {
         assert_eq!(x.len(), y.len());
         for (y, &x) in y.iter_mut().zip(x) {
@@ -292,6 +327,7 @@ impl TenferroSr {
     pub fn new() -> Self {
         Self {
             engine: SerialEngine::new(),
+            sample_plans: Vec::new(),
             cg: None,
             stats: TenferroStats::default(),
         }
@@ -337,20 +373,26 @@ impl TenferroSr {
         right: &[f64],
         out: &mut [f64],
     ) -> Result<(), StageError> {
-        self.engine.exec(|engine| {
-            let view = TypedTensorViewMut::from_col_major(&[left.len(), right.len()], out)?;
-            let lhs =
-                TypedTensorView::from_col_major(&[left.len(), 1], left)?.into_tensor_read()?;
-            let rhs =
-                TypedTensorView::from_col_major(&[right.len(), 1], right)?.into_tensor_read()?;
-            let add = DotGeneralAccumulation::add_to(lhs.dtype())?;
-            engine.dot_general_read_into_accum(
-                lhs,
-                rhs,
-                &contract_axis(1, 1),
-                add,
-                TensorWrite::from_view(TensorViewMut::F64(view)),
-            )
+        self.engine.exec_cpu(|engine| {
+            engine.with_exec(|exec| {
+                let shape = [left.len(), right.len()];
+                if let Some((_, plan)) = self.sample_plans.iter().find(|(dims, _)| *dims == shape) {
+                    return plan.execute_in(exec, 1., left, right, 1., out);
+                }
+                let plan = PreparedDot::new(
+                    exec,
+                    DotLayout::col_major(&[left.len(), 1]),
+                    DotLayout::col_major(&[right.len(), 1]),
+                    DotLayout::col_major(&shape),
+                    &contract_axis(1, 1),
+                )?;
+                plan.execute_in(exec, 1., left, right, 1., out)?;
+                if self.sample_plans.len() == MAX_SAMPLE_PLANS {
+                    self.sample_plans.remove(0);
+                }
+                self.sample_plans.push((shape, plan));
+                Ok(())
+            })?
         })
     }
 
@@ -365,14 +407,31 @@ impl TenferroSr {
     ) -> Result<(), StageError> {
         self.engine.exec(|engine| {
             let n = left.len();
-            let lhs = TypedTensorView::from_col_major(&[n, 1], left)?;
-            let columns = (16384 / n).max(1);
+            let columns = (COMPLEX_TILE / n).max(1);
             for (dst, chunk) in out.chunks_mut(columns * n).zip(right.chunks(columns)) {
-                let rhs = TypedTensorView::from_col_major(&[1, chunk.len()], chunk)?;
-                let product = lhs.mul(&rhs, engine)?;
-                for (z, &term) in dst.iter_mut().zip(product.host_data()?) {
-                    *z += term;
+                // Zero strides broadcast each operand over the other axis.
+                let shape = [n, chunk.len()];
+                let lhs = TypedTensorView::from_slice(shape, [1, 0], 0, left)?;
+                let rhs = TypedTensorView::from_slice(shape, [0, 1], 0, chunk)?;
+                let product = engine.mul_read(
+                    TensorRead::from_view(TensorView::C64(lhs)),
+                    TensorRead::from_view(TensorView::C64(rhs)),
+                )?;
+                if dst.len() < COMPLEX_AXPBY_MIN {
+                    for (z, &term) in dst.iter_mut().zip(product.as_slice::<Complex64>()?) {
+                        *z += term;
+                    }
+                    continue;
                 }
+                // Real lanes keep NaN or infinity in one component from
+                // affecting the other through complex multiplication by 1.
+                let mut out = TypedTensorViewMut::from_col_major(product.shape(), dst)?;
+                engine.axpby_read_into_accum(
+                    F64(1.),
+                    TensorRead::from_view(product.as_real_view()?),
+                    F64(1.),
+                    TensorWrite::from_view(TensorViewMut::F64(out.as_real_view_mut()?)),
+                )?;
             }
             Ok(())
         })
