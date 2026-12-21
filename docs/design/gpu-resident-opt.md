@@ -927,7 +927,9 @@ real-path omission in C 1.4.0 is historical.
   the tenferro SR products. After SR the gauge leaves RBM unchanged and
   refreshes both lanes of the device coefficients before rebuilding fields.
 
-The CUDA backend of tenferro 0.15.0 exposes `tanh_read` and `scatter_read`.
+The CUDA backend of tenferro 0.15.1 exposes
+[`tanh_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.1/crates/tenferro-gpu/src/cuda/structural.rs#L7759)
+and [`scatter_read`](https://github.com/tensor4all/tenferro-rs/blob/v0.15.1/crates/tenferro-gpu/src/cuda/structural.rs#L6112).
 The locked `t4a-cuda-kernels` 0.5.1 additive scatter uses atomic additions
 for repeated indices (`cuda/src/gather_scatter.cu`). The resident derivative
 kernel evaluates complex tanh with scaled sinh and cosine terms and

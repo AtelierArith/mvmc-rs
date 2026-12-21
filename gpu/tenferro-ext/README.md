@@ -5,6 +5,23 @@ This crate is a **heavily modified copy** of `tenferro-ext` from
 brought into mvmc-rs to reuse its single-stream raw CUDA execution helper for the
 device-resident interval sampler (issue #547).
 
+## Build and test
+
+This package belongs to the [CUDA workspace](../mvmc-gpu-cuda/Cargo.toml).
+The workspace owns the tenferro and cudarc requirements, `Cargo.lock` and
+`target/`. The CPU workspace remains independent. From the repository root,
+run the extension tests with the same locked dependencies as the runner.
+
+```sh
+cargo nextest run --manifest-path gpu/tenferro-ext/Cargo.toml --locked
+cargo clippy --manifest-path gpu/tenferro-ext/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path gpu/tenferro-ext/Cargo.toml --locked --doc
+```
+
+In `gpu/mvmc-gpu-cuda`, the default package is still `mvmc-gpu-cuda`.
+Use `-p tenferro-ext` for only this package or `--workspace` for both.
+The [CUDA gate](../../scripts/run_cuda_gate.sh) exercises the device tests.
+
 ## Provenance
 
 | field | value |
