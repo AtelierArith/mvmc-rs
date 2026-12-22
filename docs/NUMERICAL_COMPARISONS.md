@@ -784,6 +784,18 @@ Pfaffian does not guarantee a representable inverse. With the connected
 4×4 example, `Pf = 2^-31` and `|inv[2,3]| = 2^1031`. Inverse consumers must
 report failure even when factorization returns INFO=0.
 
+The tensor and CUDA regression (#1441) also tests the two tiny inverse
+entries against their cofactors. A small residual alone can miss their
+loss. With `u = 2^-1074`, set `A01 = 1`, `A02 = (3+2i)u`, `A12 = (1+i)u`,
+`A23 = 2^-1022` and the other upper entries to zero. The exact ratio
+`A12/A02 = (5+i)/13` rounds to `1/2` in unscaled Smith division. The
+CPU uses tenferro's scaled complex division. For overflowing reciprocals
+CUDA first scales both bounded operands by the same power of two. Check
+`inv[0,3] = -(1+i) 2^-52` in inverse units, since multiplying by the
+Pfaffian would round the result to subnormal quanta. Allow eight machine
+epsilons relative for the short division and products, plus eight
+subnormal quanta absolute.
+
 ### Finite complex Pfaffians at the binary64 range boundary (#1381)
 
 After a successful factorization, [C 1.5.0 `matrix.c:97`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/matrix.c#L85-L111)

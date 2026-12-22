@@ -72,6 +72,134 @@ pub fn cancelling_plane<T: TestScalar>(z: T) -> [T; 16] {
     a
 }
 
+/// Mixed batch for the subnormal pivot in tmisawa/Julia-mVMC#147.
+/// Unit spectator pairs connected by single edges preserve the leading
+/// 4×4 Pfaffian and inverse block while avoiding artificial zero pivots.
+pub fn bounded_pivot_planes<T: TestScalar>(n: usize) -> Vec<T> {
+    assert!(n >= 4 && n.is_multiple_of(2));
+    let p = f64::MIN_POSITIVE / 256.;
+    let large = 2_f64.powi(1000);
+    let u = f64::from_bits(1);
+    let mut data = vec![T::zero(); 8 * n * n];
+    for (q, a) in data.chunks_exact_mut(n * n).enumerate() {
+        let mut pair = |i: usize, j: usize, x: T| {
+            a[i + n * j] = x;
+            a[j + n * i] = -x;
+        };
+        for i in 3..n - 1 {
+            pair(
+                i,
+                i + 1,
+                T::from_pair(if i % 2 == 0 { 1. } else { 0.5 }, 0.),
+            );
+        }
+        let real = |x| T::from_pair(x, 0.);
+        let (a01, a02, a12, a13, a23) = match q {
+            0 => (real(1.), real(1.), real(0.5), real(0.), real(1.)),
+            1 => (real(1.), real(p), real(p / 2.), real(0.), real(1.)),
+            2 => continue, // A23 is zero, above an all-zero 4x4 prefix.
+            3 => (real(large), real(large), real(0.), real(p / 2.), real(p)),
+            4 => (real(f64::MAX), real(1.), real(0.), real(0.), real(2.)),
+            5 => (real(-1.), real(p), real(-p), real(0.), real(1.)),
+            // In the complex plane A12/A02 = -i/2, without conjugation.
+            6 => (
+                if T::COMPLEX {
+                    T::from_pair(0., -1.)
+                } else {
+                    real(-1.)
+                },
+                T::from_pair(p, p),
+                T::from_pair(p / 2., -p / 2.),
+                real(0.),
+                real(1.),
+            ),
+            // In the complex plane A12/A02 = (5+i)/13. An unscaled
+            // Smith division rounds to 1/2 and loses the imaginary part.
+            _ => (
+                real(1.),
+                T::from_pair(3. * u, 2. * u),
+                T::from_pair(u, u),
+                real(0.),
+                real(f64::MIN_POSITIVE),
+            ),
+        };
+        for (i, j, x) in [
+            (0, 1, a01),
+            (0, 2, a02),
+            (1, 2, a12),
+            (1, 3, a13),
+            (2, 3, a23),
+        ] {
+            pair(i, j, x);
+        }
+    }
+    data
+}
+
+/// Analytic checks shared by the CPU and resident CUDA tests (#1441).
+pub fn check_bounded_pivots<T: TestScalar>(
+    n: usize,
+    input: &[T],
+    inv: &[T],
+    pf: &[T],
+    status: &[PlaneStatus],
+) {
+    use PlaneStatus::{NonFinite, Ok, ZeroPivot};
+    assert_eq!(
+        status,
+        [
+            Ok,
+            Ok,
+            ZeroPivot { row: 3 },
+            NonFinite,
+            NonFinite,
+            Ok,
+            Ok,
+            Ok
+        ]
+    );
+    for (q, plane) in inv.chunks_exact(n * n).enumerate() {
+        let a = &input[q * n * n..(q + 1) * n * n];
+        // Pf = A01 A23 - A02 A13. Plane 3 has Pf=2^-31 and
+        // |inv[2,3]|=2^1031. Plane 4 overflows the Pfaffian itself.
+        if q == 4 {
+            assert!(!pf[q].modulus().is_finite());
+        } else {
+            let expected = a[n] * a[2 + 3 * n] - a[2 * n] * a[1 + 3 * n];
+            assert!((pf[q] - expected).modulus() <= 8. * f64::EPSILON * expected.modulus());
+        }
+        if status[q] != Ok {
+            assert!(plane.iter().all(|&x| x == T::zero()));
+            continue;
+        }
+        assert!(plane.iter().all(|x| x.modulus().is_finite()));
+        // Bound the residual by eight roundings per row
+        // and check both tiny cofactors on their own scale as well.
+        let residual = identity_residual(a, plane, n);
+        assert!(
+            residual <= 8. * n as f64 * f64::EPSILON,
+            "q={q} residual={residual}"
+        );
+        for (i, cofactor) in [(0, -a[1 + 2 * n]), (1, a[2 * n])] {
+            // Compare the last plane in inverse units. Multiplying back
+            // by its tiny Pfaffian would round away the error of interest.
+            let (actual, expected) = if q == 7 {
+                (
+                    plane[i + 3 * n],
+                    cofactor * T::from_pair(1. / f64::MIN_POSITIVE, 0.),
+                )
+            } else {
+                (plane[i + 3 * n] * pf[q], cofactor)
+            };
+            let err = (actual - expected).modulus();
+            assert!(
+                err <= 8. * (f64::EPSILON * expected.modulus() + f64::from_bits(1)),
+                "q={q} row={i} err={err}"
+            );
+        }
+    }
+}
+
 /// Small LCG, uniform in (-1, 1).
 pub struct Lcg(pub u64);
 

@@ -198,10 +198,11 @@ pub(crate) unsafe fn rc_warp_sum(mut x: Complex) -> Complex {
 }
 
 /// Keep the pivot scores in the input precision, including in shared memory.
-pub(crate) trait PfReal: Copy + PartialOrd {
+pub(crate) trait PfReal: Copy + PartialOrd + Into<f64> {
     const ZERO: Self;
     const BELOW: Self;
     const INFINITY: Self;
+    const MIN_NORMAL: Self;
     fn nan(self) -> bool;
 }
 
@@ -216,6 +217,7 @@ pub(crate) trait PfScalar:
     type Real: PfReal;
     const ZERO: Self;
     const ONE: Self;
+    fn from_real(value: f64) -> Self;
     fn score(self) -> Self::Real;
     fn finite(self) -> bool;
 }
@@ -226,6 +228,7 @@ macro_rules! scalar_types {
             const ZERO: Self = 0.0;
             const BELOW: Self = -1.0;
             const INFINITY: Self = Self::INFINITY;
+            const MIN_NORMAL: Self = Self::MIN_POSITIVE;
             #[inline(always)]
             fn nan(self) -> bool {
                 self.is_nan()
@@ -235,6 +238,10 @@ macro_rules! scalar_types {
             type Real = $real;
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
+            #[inline(always)]
+            fn from_real(value: f64) -> Self {
+                value as $real
+            }
             #[inline(always)]
             fn score(self) -> Self::Real {
                 self.abs()
@@ -248,6 +255,13 @@ macro_rules! scalar_types {
             type Real = $real;
             const ZERO: Self = Self { re: 0.0, im: 0.0 };
             const ONE: Self = Self { re: 1.0, im: 0.0 };
+            #[inline(always)]
+            fn from_real(value: f64) -> Self {
+                Self {
+                    re: value as $real,
+                    im: 0.0,
+                }
+            }
             #[inline(always)]
             fn score(self) -> Self::Real {
                 self.re.abs() + self.im.abs()

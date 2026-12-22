@@ -329,6 +329,93 @@ fn delayed_updates_flush_partial_queues_and_rebuild_boundaries() {
 }
 
 #[test]
+#[ignore = "requires CUDA; inspect the paired factorization before a full retry"]
+fn paired_rebuild_stops_before_scaling_an_overflowing_pivot() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let n = 128;
+    let tiny = f64::MIN_POSITIVE / 256.;
+    // The four warps must agree on the stop condition whether or not a
+    // permutation is required. The second pivot has a pending panel update.
+    let cases = [
+        (n - 1, false, 1.),
+        (n - 1, true, 2.),
+        (n - 1, false, tiny),
+        (n - 1, true, tiny),
+        (n - 3, false, tiny),
+        (n - 3, true, tiny),
+        (n - 1, false, 0.),
+        (n - 1, false, f64::INFINITY),
+    ];
+    let g = IntervalGeometry {
+        walkers: 1,
+        n,
+        ne: n / 2,
+        nsite: n / 2,
+        nqp: cases.len(),
+        ngutz: 0,
+        nproj: 0,
+    };
+    let mut slater = vec![0.; n * n * g.nqp];
+    for (plane, (k, swap, pivot)) in slater.chunks_exact_mut(n * n).zip(cases) {
+        for j in (1..n).step_by(2) {
+            let value = if j == k { pivot } else { 1. };
+            // Exchange k-1 and k-2 in both axes of a block diagonal matrix.
+            let row = j - 1 - usize::from(swap && j == k);
+            let col = j + usize::from(swap && j == k - 2);
+            plane[row + n * col] = value;
+            plane[col + n * row] = -value;
+        }
+    }
+    // Identity configuration. Supply the table directly to the rebuild
+    // path so even an invalid pivot reaches the device factorization.
+    let host = IntervalHost {
+        ele: &(0..n).map(|i| (i % g.ne) as i32).collect::<Vec<_>>(),
+        inv: &[],
+        pf: &[],
+        slater: &slater,
+        weights: &vec![1.; g.nqp],
+        gutz: &[],
+        jast: &[],
+        params: &[],
+    };
+    let sampler = IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, false).unwrap();
+    let live = ResidentInterval::from_sampler(&mut backend, sampler, 1441).unwrap();
+    with_raw_exec(&mut backend, "paired.pivot", |exec| {
+        let module = crate::load_module(exec, INTERVAL_KERNELS)?;
+        let s = &live.sampler;
+        // SAFETY: one walker and one rebuild flag.
+        unsafe { exec.upload(exec.ptr(&s.rebuild)?, &[1i32])? };
+        assert!(live.enqueue_paired_factor(exec, &module, &s.rebuild)?);
+        let mut status = vec![0i32; g.nqp];
+        let mut pf = vec![0f64; g.nqp];
+        let mut scratch = vec![0f64; slater.len()];
+        let mut fallback = [0i32];
+        // SAFETY: one plane per case and one retry flag per walker.
+        unsafe {
+            exec.download(&mut status, exec.ptr(&s.pfinv_st)?)?;
+            exec.download(&mut pf, exec.ptr(&s.pfinv_pf)?)?;
+            exec.download(&mut scratch, exec.ptr(&s.planes)?)?;
+            exec.download(&mut fallback, exec.ptr(&live.fallback)?)?;
+        }
+        assert_eq!(status, [0, 0, -1, -1, -1, -1, 127, 127]);
+        assert_eq!(fallback, [1]);
+        // The two regular products contain only unit factors and one
+        // signed power of two. Failed planes publish the zero sentinel.
+        assert!((pf[0] - 1.).abs() <= f64::EPSILON);
+        assert!((pf[1] + 2.).abs() <= 2. * f64::EPSILON);
+        assert!(pf[2..].iter().all(|&p| p == 0.));
+        for (q, &(k, swap, _)) in cases.iter().enumerate().take(6).skip(2) {
+            let row = k - 1 - usize::from(swap);
+            // The rejected entry must still be the original input label,
+            // before either moving the pivot or consuming it as a factor.
+            assert_eq!(scratch[q * n * n + row + n * k], tiny, "plane {q}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 #[ignore = "requires CUDA; independent CPU factors and inverse residuals"]
 fn paired_rebuild_matches_cpu_and_preserves_failed_or_masked_walkers() {
     use mvmc_gpu::{pfaffian_inverse_batched, testkit::random_planes, Backend};

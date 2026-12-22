@@ -180,6 +180,21 @@ fn zero_and_nan_planes_report_status_and_isolate_failures() {
 }
 
 #[test]
+fn mixed_batch_preserves_bounded_pivot_ratios() {
+    fn check<T: TestScalar>(backend: Backend, n: usize) {
+        let input = bounded_pivot_planes::<T>(n);
+        let out = pfaffian_inverse_batched(&backend, &input, n, input.len() / (n * n), 1).unwrap();
+        check_bounded_pivots(n, &input, &out.inv, &out.pf, &out.status);
+    }
+    for n in [4, 8, 64] {
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            check::<f64>(backend, n);
+            check::<Complex64>(backend, n);
+        }
+    }
+}
+
+#[test]
 fn cpu_pfapack_rejects_overflowing_inverse_with_finite_pfaffian() {
     // Pf = 2^-31, but the reciprocal scale of the paired pivot
     // makes |inv[2,3]| = 2^1031. Preserve Pf and clear the bad plane.
