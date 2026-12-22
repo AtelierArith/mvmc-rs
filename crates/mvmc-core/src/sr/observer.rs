@@ -48,7 +48,8 @@ pub struct DirectSolveObservation {
     pub triangle: char,
     /// Explicit early-return reason; matrix/RHS are absent in that case.
     pub not_solved: Option<NotSolvedReason>,
-    /// Original regularized matrix, column-major. The solve uses UPLO=U.
+    /// Both triangles of the column-major matrix before the solver reuses
+    /// the strict lower triangle. The upper triangle determines the solve.
     pub matrix: Vec<f64>,
     /// Original energy gradient, before it is overwritten by substitution.
     pub rhs: Vec<f64>,
@@ -58,13 +59,13 @@ pub struct DirectSolveObservation {
     pub flags: Vec<i64>,
     /// Original effective input settings.
     pub settings: DirectSolveSettings,
-    /// Actual overwritten RHS before parameter updates, including failure values.
+    /// Solution before parameter updates, or the original RHS on failure.
     pub increment: Vec<f64>,
     /// Original direct-SR solve result, 0 or 1; None only if interrupted by panic.
     pub status: Option<i32>,
-    /// Actual LAPACK statuses, not reinterpreted by the observer.
+    /// LAPACK-style factorization INFO, including the first failing minor.
     pub factor_info: Option<i32>,
-    /// Original substitution INFO, absent if substitution was not reached.
+    /// Substitution INFO, absent if substitution was not reached.
     pub solve_info: Option<i32>,
 }
 

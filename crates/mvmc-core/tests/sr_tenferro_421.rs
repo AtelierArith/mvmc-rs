@@ -127,8 +127,8 @@ fn cholesky_solve_matches_c_order_and_has_small_residual() {
         let rhs = random(n, 77);
         let (mut s0, mut x0) = (s.clone(), rhs.clone());
         c_order_cholesky_solve(&mut s0, &mut x0, n).unwrap();
-        let mut x1 = rhs.clone();
-        tenferro().cholesky_solve(&s, &mut x1, n).unwrap();
+        let (mut s1, mut x1) = (s.clone(), rhs.clone());
+        tenferro().cholesky_solve(&mut s1, &mut x1, n).unwrap();
         let norm = x0.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let bound = 2.0 * 8.0 * n as f64 * EPS * kappa * norm;
         for i in 0..n {
@@ -149,11 +149,50 @@ fn cholesky_solve_matches_c_order_and_has_small_residual() {
 }
 
 #[test]
+fn cholesky_reads_only_the_upper_triangle_like_c_dposv() {
+    fn assert_input_preserved(original: &[f64], work: &[f64], n: usize) {
+        for j in 0..n {
+            let upper = j * n..=j * n + j;
+            assert_eq!(&work[upper.clone()], &original[upper]);
+        }
+        assert_eq!(&work[n * n..], &original[n * n..]);
+    }
+
+    // Column-major. The upper triangle is the identity. Treating the lower
+    // triangle as authoritative would fail at pivot 2 instead (#1429).
+    let s = [1., 2., 0., 1., 17.]; // trailing workspace sentinel
+    let (mut reference, mut work) = (s, s);
+    let mut expected = [1., 1.];
+    let mut actual = expected;
+    c_order_cholesky_solve(&mut reference, &mut expected, 2).unwrap();
+    tenferro()
+        .cholesky_solve(&mut work, &mut actual, 2)
+        .unwrap();
+    assert_input_preserved(&s, &work, 2);
+    numerical_comparison::assert_values_close(actual, expected, EPS, EPS, "identity solve");
+
+    // Conversely, the leading upper block has eigenvalues 3 and -1.
+    let s = [1., 0., 0., 2., 1., 0., 0., 0., 1.];
+    let rhs = [1., 2., 3.];
+    let (mut reference, mut expected) = (s, rhs);
+    let (mut work, mut actual) = (s, rhs);
+    assert!(c_order_cholesky_solve(&mut reference, &mut expected, 3).is_err());
+    assert!(tenferro()
+        .cholesky_solve(&mut work, &mut actual, 3)
+        .is_err());
+    assert_input_preserved(&s, &work, 3);
+    assert_eq!(
+        actual, rhs,
+        "a failed factorization must leave the RHS untouched"
+    );
+}
+
+#[test]
 fn cholesky_nonfinite_result_preserves_rhs_and_subsequent_solves() {
     let mut sr = tenferro();
     // A finite, positive pivot can still overflow in the triangular solve.
     let mut rhs = [f64::MAX, 17.0];
-    assert!(sr.cholesky_solve(&[0.25], &mut rhs, 1).is_err());
+    assert!(sr.cholesky_solve(&mut [0.25], &mut rhs, 1).is_err());
     assert_eq!(rhs, [f64::MAX, 17.0]);
 
     for n in [1, 8, 2, 8] {
@@ -162,7 +201,7 @@ fn cholesky_nonfinite_result_preserves_rhs_and_subsequent_solves() {
             *d = 4.;
         }
         let mut rhs = vec![3.; n + 1];
-        sr.cholesky_solve(&s, &mut rhs, n).unwrap();
+        sr.cholesky_solve(&mut s, &mut rhs, n).unwrap();
         for &v in &rhs[..n] {
             assert!((v - 0.75).abs() <= 2. * EPS);
         }
@@ -173,21 +212,21 @@ fn cholesky_nonfinite_result_preserves_rhs_and_subsequent_solves() {
 #[test]
 fn non_positive_definite_fails_like_c_order() {
     let n = 3;
-    let s = vec![1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0]; // eigenvalue -1
+    let mut s = vec![1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0]; // eigenvalue -1
     let mut x = vec![1.0, 1.0, 1.0];
     assert!(c_order_cholesky_solve(&mut s.clone(), &mut x.clone(), n).is_err());
-    assert!(tenferro().cholesky_solve(&s, &mut x, n).is_err());
+    assert!(tenferro().cholesky_solve(&mut s, &mut x, n).is_err());
 }
 
 #[test]
 fn singular_cholesky_is_reported_instead_of_returning_a_solution() {
-    for matrix in [[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]] {
+    for mut matrix in [[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]] {
         let mut reference_matrix = matrix;
         let mut reference_rhs = [1.0, 1.0];
         let mut tenferro_rhs = [1.0, 1.0];
         assert!(c_order_cholesky_solve(&mut reference_matrix, &mut reference_rhs, 2).is_err());
         assert!(tenferro()
-            .cholesky_solve(&matrix, &mut tenferro_rhs, 2)
+            .cholesky_solve(&mut matrix, &mut tenferro_rhs, 2)
             .is_err());
     }
 }

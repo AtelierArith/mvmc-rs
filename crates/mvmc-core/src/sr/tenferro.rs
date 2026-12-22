@@ -35,8 +35,9 @@ use num_complex::Complex64;
 use tenferro_cpu::{DotLayout, PreparedDot};
 use tenferro_linalg::{LinalgOps, MatOp, TriangularSolveOptions};
 use tenferro_tensor::{
-    AsView, ContractionScalar::F64, DotGeneralAccumulation, DotGeneralConfig, TensorRead,
-    TensorView, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView, TypedTensorViewMut,
+    AsView, ContractionScalar::F64, DotGeneralAccumulation, DotGeneralConfig, StridedSliceSpec,
+    TensorRead, TensorView, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView,
+    TypedTensorViewMut,
 };
 
 use crate::tenferro_engine::{contract_axis, SerialEngine, StageError};
@@ -316,6 +317,14 @@ pub(crate) fn next_operand_version() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+fn mirror_upper(s: &mut [f64], n: usize) {
+    for j in 0..n {
+        for i in j + 1..n {
+            s[i + j * n] = s[j + i * n];
+        }
+    }
+}
+
 impl Default for TenferroSr {
     fn default() -> Self {
         Self::new()
@@ -343,12 +352,12 @@ impl TenferroSr {
     /// Cholesky reports the failure without the index, so the leading blocks are factored
     /// again, by bisection, on the same engine. A block fails when its factorization fails or
     /// gives a nonfinite factor. Only the failure path pays for this.
-    fn first_failing_minor(&mut self, s: &[f64], n: usize) -> i32 {
+    fn first_failing_minor(&mut self, a: &TypedTensorView<'_, f64>) -> i32 {
+        let n = a.shape()[0];
         let mut fails = |k: usize| -> bool {
-            let shape = [k, k];
             let factored = self.engine.exec(|engine| {
-                let a = TypedTensorView::from_slice(shape, [1, n as isize], 0, &s[..n * n])?;
-                let l = a.cholesky(engine)?;
+                let leading = StridedSliceSpec::new(0, Some(k as isize), 1);
+                let l = a.slice_view(&[leading; 2])?.cholesky(engine)?;
                 Ok(l.host_data()?.iter().all(|v| v.is_finite()))
             });
             !matches!(factored, Ok(true))
@@ -460,11 +469,7 @@ impl TenferroSr {
         })?;
         // GEMM does not guarantee exact symmetry; C copies one triangle of the product.
         // Symmetrize the same way so downstream S is exactly symmetric.
-        for j in 0..n {
-            for i in j + 1..n {
-                out[i + j * n] = out[j + i * n];
-            }
-        }
+        mirror_upper(out, n);
         Ok(())
     }
 
@@ -495,18 +500,24 @@ impl TenferroSr {
         })
     }
 
-    /// Solve the symmetric positive-definite system `S x = rhs` in place (`rhs` becomes `x`).
+    /// Solve `S x = rhs` from the upper triangle of the column-major `n × n`
+    /// positive-definite matrix `S`, as in C's `DPOSV('U')`.
     ///
-    /// `Err(())` mirrors C's `info != 0` or a nonfinite solution; `rhs` is then unchanged.
+    /// The upper triangle, including the diagonal, is preserved. The strict
+    /// lower triangle is workspace and may be overwritten even on failure.
+    /// Success replaces `rhs[..n]` with the solution. A failed factorization
+    /// or nonfinite result returns `Err(())` and leaves `rhs` unchanged.
     #[allow(clippy::result_unit_err)] // same contract as LAPACK `info != 0`
-    pub fn cholesky_solve(&mut self, s: &[f64], rhs: &mut [f64], n: usize) -> Result<(), ()> {
+    pub fn cholesky_solve(&mut self, s: &mut [f64], rhs: &mut [f64], n: usize) -> Result<(), ()> {
         if n == 0 {
             return Ok(());
         }
-        let (square, column) = ([n, n], [n, 1]);
+        // tenferro reads the lower triangle for either output factor.
+        // Mirror in place to keep its Cholesky input contiguous (#1429).
+        mirror_upper(s, n);
+        let a = TypedTensorView::from_col_major(&[n, n], &s[..n * n]).map_err(|_| ())?;
         let solved = self.engine.exec(|engine| {
-            let a = TypedTensorView::from_col_major(&square, &s[..n * n])?;
-            let b = TypedTensorView::from_col_major(&column, &rhs[..n])?;
+            let b = TypedTensorView::from_col_major(&[n, 1], &rhs[..n])?;
             // S = L L^T with lower L; solve L y = b, then L^T x = y.
             let l = a.cholesky(engine)?;
             let y = l.triangular_solve(&b, engine)?;
@@ -531,7 +542,7 @@ impl TenferroSr {
             }
             Err(e) => {
                 tracing::debug!("{e}");
-                let info = self.first_failing_minor(s, n);
+                let info = self.first_failing_minor(&a);
                 crate::sr::observer::lapack_status(true, info);
                 Err(())
             }

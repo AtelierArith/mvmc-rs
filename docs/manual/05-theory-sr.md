@@ -95,8 +95,9 @@ are synchronized ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchron
 > - Rust: `stochastic_opt_complex_timed` — `crates/mvmc-core/src/sr.rs:72`
 > - Rust: `direct_step` — `crates/mvmc-core/src/sr.rs:143`
 > - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:26`
-> - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:117`
-> - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:436`
+> - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:118`
+> - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:504`
+> - Like C's `DPOSV('U')`, the solver reads the upper triangle of $S'$. After the observer records both triangles, `cholesky_solve` preserves the upper triangle and uses the strict lower triangle as workspace. A failed solve leaves the right-hand side unchanged.
 > - Rust: `direct_sr_info` — `crates/mvmc-core/src/sr.rs:247`
 > - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:314`
 > - Parity: Both layouts select active components in `direct_step` and assemble $S'$ and $g$ in `assemble_s_g`. The constant occupies one slot in real mode and two in complex mode. The real-mode maximum variance includes the implicit zeros that C supplies for imaginary components. Rust uses tenferro to factor $S'=LL^T$ and perform two triangular solves. A factorization failure leaves parameters unchanged and reports the first failing pivot to the observer. A successful solve produces a direct `zvo_SRinfo.dat` row ([9.4](09-output-files.md#94-solver-information-zvo_srinfodat)).
@@ -132,8 +133,8 @@ buffer is too short. The two spare columns are optional.
 > - Rust: `calculate_oo_store_real` — `crates/mvmc-core/src/observables.rs:315`
 > - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:414`
 > - Rust: `finalize_oo_store_real` — `crates/mvmc-core/src/observables.rs:340`
-> - Rust: `gram_real` — `crates/mvmc-core/src/sr/tenferro.rs:376`
-> - Rust: `gram_complex` — `crates/mvmc-core/src/sr/tenferro.rs:406`
+> - Rust: `gram_real` — `crates/mvmc-core/src/sr/tenferro.rs:444`
+> - Rust: `gram_complex` — `crates/mvmc-core/src/sr/tenferro.rs:470`
 > - Rust: `with_storage` — `crates/mvmc-core/src/state.rs:478`
 > - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:46`
 > - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:63`
@@ -210,9 +211,9 @@ As in C 1.5.0, CG requires `NSplitSize = 1` and a nonnegative `DSROptStepDt`. If
 > - Rust: `apply_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:819`
 > - Rust: `sequential_dot` — `crates/mvmc-core/src/sr/cg.rs:497`
 > - Rust: `SampledSrOperator` — `crates/mvmc-core/src/sr/cg.rs:545`
-> - Rust: `cg_local_product` — `crates/mvmc-core/src/sr/tenferro.rs:476`
-> - Rust: `cg_axpby` — `crates/mvmc-core/src/sr/tenferro.rs:235`
-> - Rust: `cg_divide` — `crates/mvmc-core/src/sr/tenferro.rs:254`
+> - Rust: `cg_local_product` — `crates/mvmc-core/src/sr/tenferro.rs:546`
+> - Rust: `cg_axpby` — `crates/mvmc-core/src/sr/tenferro.rs:273`
+> - Rust: `cg_divide` — `crates/mvmc-core/src/sr/tenferro.rs:290`
 > - Parity: `sequential_dot` sums the inner products in order. Plain CG rounds $\beta$ before multiplying by the previous $\delta$. DiagScale uses the new inner product. Both refresh the residual every 20 iterations. Each rank computes the sample product with two tenferro contractions per part. MPI sums these products before applying the weight, mean and diagonal shift. For vectors of at least 128 components the updates and diagonal preconditioning use tenferro’s `axpby_read_into_accum` and `div_read_into`. Shorter vectors use scalar operations.
 > - Parity: the diagonal shift appears as `z += sdiag[si]*DSROptStaDel*x[si]` (`stcopt_cg_impl.c:662`) rather than a modified matrix; $\langle O\rangle\cdot x$ uses `xdot`. The MPI reduction of the sampled product is performed before the global weight, mean and shift corrections (`apply_with_reducer` docs).
 

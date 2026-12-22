@@ -228,7 +228,7 @@ fn direct_step<const TIMED: bool>(
     timer.stop(56);
     timer.start(57);
     let observation = observer::before_solve(data, &s, &g, &mapping, mode);
-    let result = tenferro::shared().cholesky_solve(&s, &mut g, n);
+    let result = tenferro::shared().cholesky_solve(&mut s, &mut g, n);
     observer::after_solve(observation, &g, &result);
     timer.stop(57);
     timer.stop(51);
@@ -671,9 +671,11 @@ mod tests {
     #[test]
     fn cholesky_solve_matches_direct_inverse() {
         // Symmetric positive-definite 2x2 matrix.
-        let s = vec![4.0, 1.0, 1.0, 3.0]; // column-major
+        let mut s = vec![4.0, 1.0, 1.0, 3.0]; // column-major
         let mut b = vec![5.0, 6.0];
-        tenferro::shared().cholesky_solve(&s, &mut b, 2).unwrap();
+        tenferro::shared()
+            .cholesky_solve(&mut s, &mut b, 2)
+            .unwrap();
         // A * x = [4 1; 1 3] * x = [5; 6] -> x = [9/11; 19/11].
         assert!((b[0] - 9.0 / 11.0).abs() < 1e-12);
         assert!((b[1] - 19.0 / 11.0).abs() < 1e-12);
@@ -683,10 +685,10 @@ mod tests {
     fn non_positive_definite_factorization_preserves_nonzero_rhs() {
         // diag(1,-1): the second leading principal minor is not positive.
         // Independent DPOSV contract: INFO=2, with no substitution of b.
-        let matrix = [1.0, 0.0, 0.0, -1.0];
+        let mut matrix = [1.0, 0.0, 0.0, -1.0];
         let mut rhs = [3.25_f64, -7.5_f64];
         let before = rhs.map(f64::to_bits);
-        let result = tenferro::shared().cholesky_solve(&matrix, &mut rhs, 2);
+        let result = tenferro::shared().cholesky_solve(&mut matrix, &mut rhs, 2);
         assert_eq!(result, Err(()));
         assert_eq!(rhs.map(f64::to_bits), before);
     }

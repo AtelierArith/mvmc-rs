@@ -240,6 +240,45 @@ fn c_factor_failure_bypasses_substitution_and_preserves_parameters() {
 }
 
 #[test]
+fn upper_triangle_failure_reports_the_first_minor_with_the_original_stride() {
+    let mut data = ExpertModeData::new();
+    data.modpara.n_orbital_idx = 3;
+    data.modpara.dsr_opt_red_cut = 0.;
+    data.modpara.dsr_opt_sta_del = 0.;
+    data.modpara.dsr_opt_step_dt = 0.5;
+    data.slater_params = vec![Complex64::ONE; 3];
+    data.optimization_flags = vec![1, 0, 1, 0, 1, 0];
+    let before = data.slater_params.clone();
+    let mut state = VmcOptimizationState::zeros(1, 1, 0, 3, 1, 2, false, false);
+    let sr = &mut state.sr_opt;
+    let ld = sr.sr_opt_size;
+    for i in 1..=3 {
+        sr.sr_opt_oo_real[i * ld + i] = 1.;
+        sr.sr_opt_ho_real[i] = i as f64;
+    }
+    // S[0,1] reads OO[2,1]. Its leading 2×2 block fails when read
+    // with stride 3. A packed stride of 2 would report pivot 3 instead.
+    sr.sr_opt_oo_real[ld + 2] = 2.;
+    let guard = observer::capture().unwrap();
+    assert_eq!(stochastic_opt_real(&mut data, &mut state), 1);
+    assert_eq!(data.slater_params, before);
+    let records = guard.finish();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.triangle, 'U');
+    assert_eq!(record.factor_info, Some(2));
+    assert_eq!(record.solve_info, None);
+    assert_eq!(record.increment, record.rhs);
+    numerical_comparison::assert_values_close(
+        record.matrix.iter().copied(),
+        [1., 0., 0., 2., 1., 0., 0., 0., 1.],
+        f64::EPSILON,
+        f64::EPSILON,
+        "original matrix before the upper factorization",
+    );
+}
+
+#[test]
 fn capture_is_thread_local_and_nested_failure_preserves_outer_scope() {
     let guard = observer::capture().unwrap();
     assert!(observer::capture().is_err());
