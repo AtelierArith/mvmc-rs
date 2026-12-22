@@ -80,6 +80,36 @@ pub fn zsktf2_partial(
     sktf2_generic::<_, true>(a, pivots, FactorizationMode::C)
 }
 
+/// Real Pfaffian from the upper triangle using the unblocked DSKPFA('U', 'P') order.
+/// The partial factors overwrite the upper triangle. Supply one pivot per row.
+/// An odd order or zero paired pivot gives zero. The empty Pfaffian is one.
+pub fn dskpfa_upper(a: &mut SqMat<'_, f64>, pivots: &mut [PivotIndex1Based]) -> f64 {
+    skpfa_upper(a, pivots)
+}
+
+/// Complex counterpart of [`dskpfa_upper`] using ZSKPFA('U', 'P') order.
+pub fn zskpfa_upper(a: &mut SqMat<'_, Complex64>, pivots: &mut [PivotIndex1Based]) -> Complex64 {
+    skpfa_upper(a, pivots)
+}
+
+fn skpfa_upper<T: UpperRank2Kernel>(a: &mut SqMat<'_, T>, pivots: &mut [PivotIndex1Based]) -> T {
+    if !a.n().is_multiple_of(2)
+        || sktf2_generic::<_, true>(a, pivots, FactorizationMode::C).is_err()
+    {
+        return T::pfaf_zero();
+    }
+    // dskpfa.f:170 and zskpfa.f:179 apply the permutation sign immediately
+    // after each paired factor. Only the first row of a pair can be swapped.
+    let mut pf = T::pfaf_one();
+    for i in (0..a.n()).step_by(2) {
+        pf *= a.get(i, i + 1);
+        if pivots[i].0 as usize != i + 1 {
+            pf = -pf;
+        }
+    }
+    pf
+}
+
 fn sktf2_generic<T: UpperRank2Kernel, const PARTIAL: bool>(
     a: &mut SqMat<'_, T>,
     pivots: &mut [PivotIndex1Based],
@@ -495,6 +525,32 @@ mod tests {
     use crate::pfaffian::pfaffian_ltl_real;
     use crate::utu2::utu2pfa_real;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn upper_pfaffian_handles_empty_odd_singular_and_permuted_inputs() {
+        for (n, expected) in [(0, 1_f64), (1, 0.), (2, 0.), (3, 0.), (4, -6.)] {
+            let mut real = vec![0.; n * n];
+            if n == 4 {
+                // Pf = -A02 A13. The first pivot interchanges rows 1 and 2.
+                real[2 * n] = 2.;
+                real[1 + 3 * n] = 3.;
+            }
+            // The caller only needs to supply the upper triangle.
+            for j in 0..n {
+                for i in j + 1..n {
+                    real[i + n * j] = f64::NAN;
+                }
+            }
+            let mut complex: Vec<_> = real.iter().copied().map(Complex64::from).collect();
+            let mut pivots = vec![PivotIndex1Based(0); n];
+            let pf = dskpfa_upper(&mut SqMat::new(&mut real, n), &mut pivots);
+            let z = zskpfa_upper(&mut SqMat::new(&mut complex, n), &mut pivots);
+            // The only nonzero products are small integers.
+            let tol = 4. * f64::EPSILON * expected.abs();
+            assert!((pf - expected).abs() <= tol);
+            assert!((z - expected).norm() <= tol);
+        }
+    }
 
     #[test]
     fn complex_zskr2_preserves_a_small_pivot_after_cancellation() {

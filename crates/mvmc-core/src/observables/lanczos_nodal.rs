@@ -374,39 +374,16 @@ impl NodalContext<'_> {
             )
         };
         let slater = &self.state.slater_matrix;
-        let n_size = 2 * n_elec;
-        let mut pf_new = vec![Complex64::new(0.0, 0.0); n_qp];
-        for qp in 0..n_qp {
-            pf_new[qp] = if real {
-                Complex64::new(
-                    new_pf_child_real(
-                        qp,
-                        &msj,
-                        &new_idx,
-                        n_site,
-                        n_elec,
-                        &slater.slater_elm_real,
-                        slater.inv_m_real.qp_matrix_slice(qp),
-                        slater.pf_m_real[qp],
-                    ),
-                    0.0,
-                )
-            } else {
-                new_pf_child_complex(
-                    qp,
-                    &msj,
-                    n_size,
-                    |slot| {
-                        let spin = new_spins
-                            .as_ref()
-                            .map_or_else(|| slot / n_elec, |s| s[slot] as usize);
-                        new_idx[slot] as usize + spin * n_site
-                    },
-                    &slater.slater_elm,
-                    slater.inv_m.qp_matrix_slice(qp),
-                    slater.pf_m[qp],
-                )
-            };
+        let rs_of = |slot: usize| {
+            let spin = new_spins
+                .as_ref()
+                .map_or_else(|| slot / n_elec, |s| s[slot] as usize);
+            new_idx[slot] as usize + spin * n_site
+        };
+        let mut pivots = vec![pfapack::PivotIndex1Based(0); 2 * n];
+        let mut pf_new = vec![Complex64::ZERO; n_qp];
+        for (qp, pf) in pf_new.iter_mut().enumerate() {
+            *pf = new_pf_child(qp, &msj, rs_of, slater, real, &mut pivots);
         }
         if real {
             let pf_real: Vec<f64> = pf_new.iter().map(|v| v.re).collect();
@@ -821,63 +798,163 @@ where
     mat
 }
 
-/// C `calculateNewPfMN_real_child` followed by `sgn * pfaff * PfM`: the Pfaffian of the
-/// configuration in which the electrons `msa` have hopped (`ele_idx` already holds their new
-/// sites), from the unhopped inverse `inv` (one `InvMColMajor` plane window, read with C's
-/// names `inv[msi * nsize + msj]` as C reads its column-major `InvM`) and Pfaffian `pf_m`.
-///
-/// Assemble the same column-major matrix that C passes to `DSKPFA`. C computes the
-/// lower triangle of this matrix first, so each computed entry is negated for the
-/// corresponding upper-triangle slot so both halves retain their original signs.
-fn new_pf_child_real(
+/// mVMC 1.5.0 calls DSKPFA/ZSKPFA('U','P') on twice the number of hops.
+/// In #1427 colmat's lower-first reduction loses the small real component
+/// even when it reports success. Use PfaPack's paired upper pivots after
+/// the tenferro contractions in `child_matrix`.
+fn new_pf_child(
     qp: usize,
     msa: &[usize],
-    ele_idx: &[i64],
-    n_site: usize,
-    n_elec: usize,
-    slater: &crate::state::SlaterElmFlat<f64>,
-    inv: &[f64],
-    pf_m: f64,
-) -> f64 {
-    let n = msa.len();
-    let n2 = 2 * n;
-    let nsize = 2 * n_elec;
-    let rs_of = |slot: usize| ele_idx[slot] as usize + (slot / n_elec) * n_site;
-    let mut mat = child_matrix(qp, msa, nsize, rs_of, slater, inv);
-    let pfaff = pfapack::pfaffian_ltl_real(&mut pfapack::SqMat::new(&mut mat, n2));
-    let sgn = if (n * (n - 1) / 2).is_multiple_of(2) {
-        1.0
-    } else {
-        -1.0
-    };
-    sgn * pfaff * pf_m
-}
-
-/// Complex counterpart of [`new_pf_child_real`] with the intended `2n` matrix order.
-fn new_pf_child_complex(
-    qp: usize,
-    msa: &[usize],
-    nsize: usize,
     rs_of: impl Fn(usize) -> usize,
-    slater: &crate::state::SlaterElmFlat<Complex64>,
-    inv: &[Complex64],
-    pf_m: Complex64,
+    slater: &crate::state::SlaterMatrixData,
+    real: bool,
+    pivots: &mut [pfapack::PivotIndex1Based],
 ) -> Complex64 {
     let n = msa.len();
-    let n2 = 2 * n;
-    let mut mat = child_matrix(qp, msa, nsize, rs_of, slater, inv);
-    let pfaff = pfapack::pfaffian_ltl_complex(&mut pfapack::SqMat::new(&mut mat, n2));
-    let sgn = if (n * (n - 1) / 2).is_multiple_of(2) {
-        1.0
+    // (-1)^(n*(n-1)/2) has period four.
+    let sign = if n % 4 < 2 { 1. } else { -1. };
+    if real {
+        let inv = &slater.inv_m_real;
+        let mut mat = child_matrix(
+            qp,
+            msa,
+            inv.n_size(),
+            rs_of,
+            &slater.slater_elm_real,
+            inv.qp_matrix_slice(qp),
+        );
+        let pf = pfapack::ltl::dskpfa_upper(&mut pfapack::SqMat::new(&mut mat, 2 * n), pivots);
+        Complex64::new(sign * pf * slater.pf_m_real[qp], 0.)
     } else {
-        -1.0
-    };
-    pfaff * pf_m * sgn
+        let inv = &slater.inv_m;
+        let mut mat = child_matrix(
+            qp,
+            msa,
+            inv.n_size(),
+            rs_of,
+            &slater.slater_elm,
+            inv.qp_matrix_slice(qp),
+        );
+        let pf = pfapack::ltl::zskpfa_upper(&mut pfapack::SqMat::new(&mut mat, 2 * n), pivots);
+        sign * pf * slater.pf_m[qp]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Three distinct moves survive GreenFuncN's one- and two-body reductions.
+    // In spin-orbital order the old occupied rows are [0,1,2,3,6,7,8,9].
+    // The moves take slots [6,0,1] to rows [10,4,5]. Expanding the two
+    // Pfaffians gives -1 and -z, including the sign of the spectator pair.
+    fn check_three_hop_ratio(z: Complex64, complex: bool) {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsite = 6;
+        data.modpara.nelec = 4;
+        data.qp_weights = Some(mvmc_expert_parsers::QuantumProjectionWeights {
+            qp_full_weight: vec![Complex64::ONE],
+            ..Default::default()
+        });
+        let mut state = VmcOptimizationState::zeros(6, 4, 0, 0, 1, 0, complex, false);
+        let table = &mut state.slater_matrix;
+        for (i, j, x) in [
+            (0, 2, Complex64::ONE),
+            (1, 3, Complex64::ONE),
+            (2, 3, (-4.).into()),
+            (6, 7, Complex64::ONE),
+            (8, 9, Complex64::ONE),
+            (4, 2, Complex64::ONE),
+            (4, 3, (-2.).into()),
+            (4, 6, Complex64::ONE),
+            (5, 2, 2.0.into()),
+            (5, 3, z),
+            (5, 7, Complex64::ONE),
+            (10, 9, Complex64::ONE),
+        ] {
+            if complex {
+                table.slater_elm.set(0, i, j, x);
+                table.slater_elm.set(0, j, i, -x);
+            } else {
+                table.slater_elm_real.set(0, i, j, x.re);
+                table.slater_elm_real.set(0, j, i, -x.re);
+            }
+        }
+        let idx = [0, 1, 2, 3, 0, 1, 2, 3];
+        let pool = crate::state::ThreadedPfaPackWorkspace::new(8, 1);
+        let ip = if complex {
+            crate::pfaffian::calc_m_all_complex_c_compat(
+                &idx,
+                &table.slater_elm,
+                &mut table.inv_m,
+                &mut table.pf_m,
+                0,
+                1,
+                6,
+                4,
+                &pool,
+            )
+            .unwrap();
+            table.pf_m[0]
+        } else {
+            crate::pfaffian::calc_m_all_real(
+                &idx,
+                &table.slater_elm_real,
+                &mut table.inv_m_real,
+                &mut table.pf_m_real,
+                0,
+                1,
+                6,
+                4,
+                &pool,
+            )
+            .unwrap();
+            table.pf_m_real[0].into()
+        };
+        assert!((ip + 1.).norm() <= 4. * f64::EPSILON);
+        let context = NodalContext {
+            data: &data,
+            state: &state,
+            ele_idx: &idx,
+            ele_cfg: &[0, 1, 2, 3, -1, -1, 0, 1, 2, 3, -1, -1],
+            ele_num: &[1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0],
+            ele_proj_cnt: &[],
+            ip,
+        };
+        let hops = [[4, 1, 2, 1], [4, 0, 0, 0], [5, 0, 1, 0]];
+        // GreenFuncN returns conj(Pf(new) / Pf(old)). The contractions
+        // and factors here are dyadic. Allow eight roundings on the
+        // scale of the result, so losing either component fails (#1427).
+        let check = |got: Complex64| {
+            assert!(
+                (got - z.conj()).norm() <= 8. * f64::EPSILON * z.norm(),
+                "complex={complex} z={z} got={got}"
+            );
+        };
+        check(context.n_body(&hops, None));
+        if complex {
+            // FSZ stores absolute electron slots in the site table.
+            let fsz = NodalContext {
+                ele_cfg: &[0, 1, 2, 3, -1, -1, 4, 5, 6, 7, -1, -1],
+                ..context
+            };
+            check(fsz.n_body(&hops, Some(&[0, 0, 0, 0, 1, 1, 1, 1])));
+        }
+    }
+
+    #[test]
+    fn three_hop_ratio_preserves_a_cancelling_pivot() {
+        let eps = f64::EPSILON;
+        for (complex, z) in [
+            (false, Complex64::from(eps)),
+            (true, Complex64::from(eps)),
+            (true, Complex64::new(eps, eps / 2.)),
+            (false, Complex64::ZERO),
+            (true, Complex64::ZERO),
+        ] {
+            check_three_hop_ratio(z, complex);
+        }
+    }
 
     /// `calculateNewPfMN` for n = 1 to 4 moved electrons equals the Pfaffian of the moved
     /// configuration recomputed from scratch (issue #481), including the sign
@@ -943,7 +1020,6 @@ mod tests {
         };
         recompute(&mut state.slater_matrix, &base_idx);
         let base = state.slater_matrix.clone();
-        let stride = n_size * n_size + 1;
         // (electron slots that move, moved configuration)
         let cases: Vec<(Vec<usize>, Vec<i64>)> = vec![
             (vec![1], vec![0, 3, 4, 1, 3, 5]),
@@ -955,31 +1031,16 @@ mod tests {
             let mut full = base.clone();
             recompute(&mut full, &moved);
             let n = msa.len();
+            let mut pivots = vec![pfapack::PivotIndex1Based(0); 2 * n];
+            let rs_of = |i: usize| moved[i] as usize + i / n_elec * n_site;
             for qp in 0..n_qp {
-                let child = new_pf_child_real(
-                    qp,
-                    &msa,
-                    &moved,
-                    n_site,
-                    n_elec,
-                    &base.slater_elm_real,
-                    &base.inv_m_real.as_slice()[qp * stride..qp * stride + n_size * n_size],
-                    base.pf_m_real[qp],
-                );
+                let child = new_pf_child(qp, &msa, rs_of, &base, true, &mut pivots).re;
                 let expected = full.pf_m_real[qp];
                 assert!(
                     (child - expected).abs() <= 1e-9 * expected.abs().max(1e-3),
                     "n={n} qp={qp}: child {child} full {expected}"
                 );
-                let child = new_pf_child_complex(
-                    qp,
-                    &msa,
-                    n_size,
-                    |i| moved[i] as usize + i / n_elec * n_site,
-                    &base.slater_elm,
-                    &base.inv_m.as_slice()[qp * stride..qp * stride + n_size * n_size],
-                    base.pf_m[qp],
-                );
+                let child = new_pf_child(qp, &msa, rs_of, &base, false, &mut pivots);
                 let expected = full.pf_m[qp];
                 // Same update and Pfaffian orders as the real case. Complex
                 // off-diagonal phases expose accidental Hermitian products.

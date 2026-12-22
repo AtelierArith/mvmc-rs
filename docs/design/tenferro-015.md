@@ -50,6 +50,22 @@ do
 done
 ```
 
+### Nodal Lanczos and N-body Green functions (#1427)
+
+The CPU child matrix uses two nonconjugating tenferro `dot_general`
+products. Its final Pfaffian follows mVMC 1.5.0's upper-triangle
+`DSKPFA`/`ZSKPFA` in paired mode. tenferro 0.15.1 has no Pfaffian
+operation. On the [three-hop case](../../c_toolbox/lanczos_child/README.md),
+colmat 0.36.0 `pfaffian` reports a zero pivot for real z. For complex
+z it returns success and loses the real part, so retrying only on error
+cannot recover the correct result. The unblocked upper factorization
+retains both components and reuses the pivot buffer across projections.
+
+The forward `pfaffian_ltl_real` and `pfaffian_ltl_complex` routines
+remain comparison methods in PfaPack tests and `benchmark/pfapack_compare`.
+The regression `three_hop_ratio_preserves_a_cancelling_pivot` exercises
+the measured ratio through the real and complex N-body paths.
+
 ## Original 0.14 to 0.15.0 migration (#1376)
 
 The [release](https://github.com/tensor4all/tenferro-rs/releases/tag/v0.15.0)
