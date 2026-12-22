@@ -1011,7 +1011,7 @@ impl Measurement {
                     count as f64
                 },
                 state.model.complex,
-            ));
+            )?);
         }
         Ok((Some(first), None))
     }

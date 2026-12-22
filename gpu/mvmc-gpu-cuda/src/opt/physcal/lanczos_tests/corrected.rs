@@ -191,15 +191,19 @@ fn lanczos_corrected_keeps_windows_resident_and_repeats() {
         let (a, left) = run(backend)?;
         let (b, right) = run(backend)?;
         assert_eq!(a, b);
-        close("repeat one", &left.one, &right.one, 1e-13, 1e-13);
-        close("repeat two", &left.two, &right.two, 1e-13, 1e-13);
-        close(
-            "repeat factored",
-            &left.factored,
-            &right.factored,
-            1e-13,
-            1e-13,
-        );
+        for (label, a, b) in [
+            ("repeat one", &left.one, &right.one),
+            ("repeat two", &left.two, &right.two),
+            ("repeat factored", &left.factored, &right.factored),
+        ] {
+            close(
+                label,
+                crate::interleaved(a)?,
+                crate::interleaved(b)?,
+                1e-13,
+                1e-13,
+            );
+        }
         Ok(())
     })
     .unwrap();
@@ -417,7 +421,7 @@ pub(super) fn check_result(result: PhysCalResult, dir: &Path, base_dir: &Path, g
 }
 
 fn check_outputs(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: bool) {
-    let first = result.lanczos.unwrap();
+    let first = result.lanczos.as_ref().unwrap();
     if guided {
         guide::check_diagnostic(
             first.guide.as_deref().unwrap(),
@@ -427,43 +431,45 @@ fn check_outputs(result: PhysCalResult, dir: &Path, base_dir: &Path, guided: boo
         return;
     }
     assert!(first.guide.is_none());
-    let corrected = first.corrected.unwrap();
-    check_greens(
-        base_dir,
-        "",
-        [
-            (&result.green_one, &result.green_one_imag),
-            (&result.green_two, &result.green_two_imag),
-            (&result.green_two_ex, &result.green_two_ex_imag),
-        ],
-    );
+    let corrected = first.corrected.as_ref().unwrap();
+    check_ordinary_greens(base_dir, &result);
     check_greens(
         dir,
         "ls_",
-        [
-            (&corrected.one, &corrected.one_imag),
-            (&corrected.two, &corrected.two_imag),
-            (&corrected.factored, &corrected.factored_imag),
-        ],
+        [&corrected.one, &corrected.two, &corrected.factored].map(|values| values.iter().copied()),
     );
 }
 
-fn check_greens(dir: &Path, prefix: &str, greens: [(&[f64], &[f64]); 3]) {
-    for ((name, width), (re, im)) in [("cisajs", 6), ("cisajscktalt", 10), ("cisajscktaltex", 2)]
+fn check_ordinary_greens(dir: &Path, result: &PhysCalResult) {
+    let greens = [
+        (&result.green_one, &result.green_one_imag),
+        (&result.green_two, &result.green_two_imag),
+        (&result.green_two_ex, &result.green_two_ex_imag),
+    ]
+    .map(|(re, im)| {
+        assert_eq!(re.len(), im.len());
+        re.iter().zip(im).map(|(&r, &i)| Complex64::new(r, i))
+    });
+    check_greens(dir, "", greens);
+}
+
+fn check_greens(dir: &Path, prefix: &str, greens: [impl ExactSizeIterator<Item = Complex64>; 3]) {
+    for ((name, width), actual) in [("cisajs", 6), ("cisajscktalt", 10), ("cisajscktaltex", 2)]
         .into_iter()
         .zip(greens)
     {
         let data = values(&dir.join(format!("zvo_{prefix}{name}_001.dat")));
-        assert_eq!(data.len(), re.len() * width);
-        assert!(!re.is_empty());
-        assert_eq!(re.len(), im.len());
-        let actual: Vec<_> = re.iter().zip(im).flat_map(|(&r, &i)| [r, i]).collect();
-        let expected: Vec<_> = data
-            .chunks_exact(width)
-            .flat_map(|row| &row[width - 2..])
-            .copied()
-            .collect();
-        close(&format!("{prefix}{name}"), &actual, &expected, 5e-11, 5e-11);
+        assert_eq!(data.len(), actual.len() * width);
+        assert!(!data.is_empty());
+        for (i, (z, row)) in actual.zip(data.chunks_exact(width)).enumerate() {
+            close(
+                &format!("{prefix}{name}[{i}]"),
+                &[z.re, z.im],
+                &row[width - 2..],
+                5e-11,
+                5e-11,
+            );
+        }
     }
 }
 
@@ -572,15 +578,7 @@ fn lanczos_complex_normal_replays_c_samples() {
             } else {
                 assert!(first.corrected.is_none());
                 check_moments(&result, &dir, None);
-                check_greens(
-                    &dir,
-                    "",
-                    [
-                        (&result.green_one, &result.green_one_imag),
-                        (&result.green_two, &result.green_two_imag),
-                        (&result.green_two_ex, &result.green_two_ex_imag),
-                    ],
-                );
+                check_ordinary_greens(&dir, &result);
             }
         }
         Ok(())
@@ -615,7 +613,8 @@ fn lanczos_complex_rbm_corrected_matches_dressed_endpoints() {
         m.lanczos.as_mut().unwrap().tile = 53;
         fsz_reject::replay(backend, &state, &m, &cfg);
         let first = m.result(backend, &state)?.lanczos.unwrap();
-        let actual = first.corrected.unwrap().complex_values();
+        let corrected = first.corrected.unwrap();
+        let actual = [&corrected.one, &corrected.two, &corrected.factored];
         let cpu = ComplexCpu::new(&state.model, &state.model.parameters);
         let d = &cpu.data;
         let psi = |row, k| power(d, &cpu.state, row, k);

@@ -188,7 +188,7 @@ fn lanczos_complex_sector_excludes_forbidden_return_hops() {
             let result = observe(backend, &state, &mut m, &ele)?;
             let greens = result.lanczos.as_ref().unwrap().corrected.as_ref().unwrap();
             assert!(greens.complex);
-            for row in greens.complex_values() {
+            for row in [&greens.one, &greens.two, &greens.factored] {
                 assert!(row.iter().all(|v| v.im.abs() <= f64::EPSILON));
             }
             corrected::check_result(result, &dir, &dir, false);

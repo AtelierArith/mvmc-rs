@@ -54,15 +54,14 @@ impl FirstStep {
             write!(file, "{}  ", format_c_space_e18(z))?;
         }
         if let Some(green) = &self.corrected {
-            let [one, two, factored] = green.complex_values();
             mvmc_core::io::output_lanczos_greens(
                 output,
                 head,
                 self.index,
                 green.complex,
-                (one_terms, &one),
-                (two_terms, &two),
-                &factored,
+                (one_terms, &green.one),
+                (two_terms, &green.two),
+                &green.factored,
             )?;
         }
 
