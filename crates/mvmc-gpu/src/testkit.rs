@@ -132,6 +132,135 @@ pub fn check_rank_two_overflow<T: TestScalar>(
     assert!(inv[n * n..].iter().all(|&v| v == T::zero()));
 }
 
+/// Column-major plane, Pfaffian and true inverse for Julia-mVMC#150.
+/// The first rank-two update on the six core indices forms h + h/2.
+/// Setting connected=false and n=10 gives the original C reproducer.
+pub fn rank_two_growth<T: TestScalar>(
+    n: usize,
+    connected: bool,
+    h: f64,
+    phased: bool,
+) -> (Vec<T>, T, Vec<T>) {
+    rank_two_growth_with_x(n, connected, h, phased, 2.)
+}
+
+/// As [`rank_two_growth`], with A01 = x before the optional phases.
+/// This rescales row and column 1, so only row and column 1 of the
+/// inverse depend on x. Values close to 2^1022 stress both range limits.
+pub fn rank_two_growth_with_x<T: TestScalar>(
+    n: usize,
+    connected: bool,
+    h: f64,
+    phased: bool,
+    x: f64,
+) -> (Vec<T>, T, Vec<T>) {
+    assert!(n >= 6 && n.is_multiple_of(2));
+    let mut a = vec![T::zero(); n * n];
+    let mut inv = a.clone();
+    let mut set = |i, j, x, y| {
+        a[i + j * n] = T::from_pair(x, 0.);
+        a[j + i * n] = T::from_pair(-x, 0.);
+        inv[i + j * n] = T::from_pair(y, 0.);
+        inv[j + i * n] = T::from_pair(-y, 0.);
+    };
+    let p = if connected { 2 } else { n - 4 };
+    let (q, r, s) = (p + 1, p + 2, p + 3);
+    // Rows 1 and q force pairs 01 and pq. The last pair rs gives
+    // Pf = x * 1 * 4. The fourth arguments are the signed cofactors / Pf.
+    set(0, 1, x, -1. / x);
+    set(p, q, 1., -1.);
+    set(r, s, 4., -0.25);
+    set(0, s, 2., 0.);
+    set(p, r, h, 0.);
+    set(0, p, h, 0.);
+    set(1, q, 0., 1.5 * (h / x));
+    set(1, r, 0., -0.5 / x);
+    set(q, s, 0., 0.25 * h);
+    if connected {
+        // Extending the chain by a unit pair copies column s of the
+        // core inverse into every new odd column above the chain.
+        for i in (6..n).step_by(2) {
+            set(i - 1, i, 1., 0.);
+            set(q, i + 1, 0., 0.25 * h);
+            set(r, i + 1, 0., -0.25);
+            for j in (i + 1..n).step_by(2) {
+                set(i, j, if j == i + 1 { 1. } else { 0. }, -1.);
+            }
+        }
+    } else {
+        for i in (2..p).step_by(2) {
+            set(i, i + 1, 1., -1.);
+        }
+    }
+    let mut pf = T::from_pair(4. * x, 0.);
+    if phased && T::COMPLEX {
+        // A -> DAD, inverse -> D^-1 A^-1 D^-1, det(D) = i.
+        let z = T::from_pair(0., 1.);
+        let minus = -T::one();
+        for (i, d, di) in [
+            (0, z, -z),
+            (1, minus, minus),
+            (q, -z, z),
+            (r, minus, minus),
+            (s, z, -z),
+        ] {
+            for j in 0..n {
+                for k in [i + n * j, j + n * i] {
+                    a[k] = a[k] * d;
+                    inv[k] = inv[k] * di;
+                }
+            }
+        }
+        pf = T::from_pair(0., 4. * x);
+    }
+    (a, pf, inv)
+}
+
+/// Check every entry of the true inverse and a finite, componentwise
+/// scaled identity residual for [`rank_two_growth`] (both triangles).
+pub fn check_rank_two_growth<T: TestScalar>(n: usize, a: &[T], inv: &[T], expected: &[T]) {
+    assert_eq!([a.len(), inv.len(), expected.len()], [n * n; 3]);
+    // Each cofactor uses at most three products and one division.
+    // Allow for complex arithmetic and subnormal intermediate pivots.
+    let tol = 16. * f64::EPSILON;
+    for (&x, &y) in inv.iter().zip(expected) {
+        // A01 near the finite limit produces subnormal cofactors.
+        // Keep a rounding unit at that scale and an absolute bound for zeros.
+        let bound = if y == T::zero() {
+            tol
+        } else {
+            16. * (f64::EPSILON * y.modulus() + f64::from_bits(1))
+        };
+        assert!((x - y).modulus() <= bound, "{x:?} vs {y:?}");
+    }
+    // (A/4) B = I/4 avoids forming 2 * (3h/4). Compare the backward
+    // error to the sum of absolute products, including the identity.
+    let quarter = T::from_pair(0.25, 0.);
+    let mut row = Vec::new();
+    for i in 0..n {
+        row.clear();
+        for k in 0..n {
+            let x = a[i + k * n];
+            if x != T::zero() {
+                row.push((k, x * quarter));
+            }
+        }
+        for j in 0..n {
+            let mut residual = if i == j { -quarter } else { T::zero() };
+            let mut scale = residual.modulus();
+            for &(k, x) in &row {
+                let term = x * inv[k + j * n];
+                residual = residual + term;
+                scale += term.modulus();
+            }
+            assert!(
+                scale.is_finite() && residual.modulus() <= tol * scale,
+                "n={n} ({i},{j}) residual={residual:?} scale={scale}"
+            );
+        }
+    }
+}
+
 /// Tridiagonal inputs from Julia-mVMC#148. Reversing the endpoint
 /// scales exchanges the affected forward and backward recurrences.
 pub fn tridiagonal_planes<T: TestScalar>(n: usize) -> Vec<T> {

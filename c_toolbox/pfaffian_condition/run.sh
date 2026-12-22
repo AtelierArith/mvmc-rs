@@ -16,4 +16,4 @@ g++ -DBLAS_EXTERNAL "${flags[@]}" -I"$src/common" -I"$src/common/deps" \
 gfortran "${flags[@]}" -c "$src/common/pfapack_c.f90" "$src/ltl2inv/ilaenv_wrap.f90" \
     "$src/pfapack/fortran"/{d,z}{sktrf,lasktrf,sktf2,skr2,skr2k}.f
 gfortran -Wl,--gc-sections ./*.o -lopenblas -lstdc++ -o probe
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ./probe
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ./probe "${@:2}"

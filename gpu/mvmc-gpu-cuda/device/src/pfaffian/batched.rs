@@ -7,7 +7,10 @@
 //! in the host's pfaffian::launch_geometry.
 
 use super::*;
+use core::ptr::null_mut;
 
+#[path = "growth.rs"]
+mod growth;
 #[path = "probes.rs"]
 pub(crate) mod probes;
 #[path = "wide.rs"]
@@ -197,10 +200,6 @@ impl<T: PfScalar> Plane<T> {
     unsafe fn factor<L: Layout<T>>(self, s: Scratch<T>) -> i32 {
         let pivot = shared!(batch_pivot, i32);
         let Self { a, n, .. } = self;
-        for i in block_range(0, n) {
-            *s.piv.at(i) = i;
-        }
-        sync();
         let mut info = 0;
         for column in (1..n).rev() {
             let k = column - 1;
@@ -256,7 +255,13 @@ impl<T: PfScalar> Plane<T> {
     /// An SKTRF separator can lie between invertible blocks. When INFO
     /// is nonzero, inspect every paired divisor before permitting UTU2INV.
     /// Preserve the difference between a zero pivot and a nonfinite Pfaffian.
-    unsafe fn factor_status(self, piv: *const i32, info: i32) -> i32 {
+    unsafe fn factor_status<const RETRY: bool>(
+        self,
+        piv: *const i32,
+        info: i32,
+        preserved: bool,
+        degree: *mut i32,
+    ) -> i32 {
         let Self { a, n, pf, .. } = self;
         *pf = T::ZERO;
         if info != 0 && (n == 0 || n & 1 != 0) {
@@ -278,6 +283,17 @@ impl<T: PfScalar> Plane<T> {
             product = T::ZERO - product;
         }
         let finite = product.finite();
+        // A scaled Pfaffian can be below the top exponent before restoration.
+        if (preserved || RETRY)
+            && finite
+            && (RETRY || growth::top_exponent(product))
+            && growth::forced_overflow(self.w, n, degree)
+        {
+            if info == 0 {
+                *pf = T::from_real(f64::NAN);
+            }
+            return -1;
+        }
         if finite || info == 0 {
             *pf = product;
         }
@@ -445,19 +461,33 @@ impl<T: PfScalar> Plane<T> {
         }
     }
 
+    /// Return false only for factor growth with the original input in W.
     #[inline(always)]
-    unsafe fn reference<L: Layout<T>>(self) {
+    unsafe fn attempt<L: Layout<T>, const RETRY: bool>(self, forced: *mut i16) -> bool {
         let status = shared!(batch_status, i32);
         let s = L::scratch(self.n);
+        for i in block_range(0, self.n) {
+            *s.piv.at(i) = i;
+        }
+        let preserved = self.preserve_large::<RETRY>();
         let info = self.factor::<L>(s);
         if tid() == 0 {
-            *status = self.factor_status(s.piv, info);
+            *status = self.factor_status::<RETRY>(s.piv, info, preserved, s.idx);
             *self.status = *status;
         }
         sync();
-        if *status != 0 {
+        if preserved && growth::factor_overflow(self.a, self.n) {
+            return false;
+        }
+        let constrain = preserved && *status == 0 && growth::top_exponent(*self.pf);
+        if *status != 0
+            || (constrain && !growth::prepare_rows(self.a, self.w, self.n, null_mut(), forced))
+        {
+            if constrain && tid() == 0 {
+                *self.status = -1;
+            }
             self.clear_inverse();
-            return;
+            return true;
         }
 
         self.triangular_inverse(s.vt);
@@ -489,6 +519,26 @@ impl<T: PfScalar> Plane<T> {
                 n,
             } = self;
             Self::retry_inverse(a, w, out, pf, status, n, s.vt, s.idx, info != 0);
+        }
+        if constrain {
+            self.restore_scale(null_mut(), forced, T::ZERO);
+        }
+        true
+    }
+
+    #[inline(always)]
+    unsafe fn reference<L: Layout<T>>(self) {
+        let forced = shared!(batch_forced, [i16; 1024]).cast::<i16>();
+        if !self.attempt::<L, false>(forced) {
+            let Self {
+                a,
+                w,
+                out,
+                pf,
+                status,
+                n,
+            } = self;
+            growth::retry_growth::<T, L>(a, w, out, pf, status, n, forced);
         }
     }
 }

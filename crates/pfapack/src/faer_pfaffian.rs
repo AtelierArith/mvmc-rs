@@ -12,6 +12,8 @@ use colmat::linalg::pfaffian::{
 use colmat::{MatMut, MatRef, Par};
 use num_complex::Complex64;
 
+use crate::range::{forced_pair_overflow, restore_forced_zeros, ScaleScalar};
+
 pub use colmat::linalg::pfaffian::PfaffianError;
 
 /// Reusable workspace for real matrices of one fixed dimension.
@@ -146,6 +148,14 @@ macro_rules! inverse_workspace {
                 )?;
                 if sensitive_pair(n, a, out, $sensitivity) {
                     return Err(PfaffianError::NumericalFailure);
+                }
+                if pf.has_top_exponent() {
+                    // colmat reads the lower triangle. Recover its skew
+                    // counterpart before checking the near-limit result.
+                    let upper = |i: usize, j: usize| -a[j + i * n];
+                    if forced_pair_overflow(n, upper) || !restore_forced_zeros(n, upper, out) {
+                        return Err(PfaffianError::NumericalFailure);
+                    }
                 }
                 Ok(pf)
             }

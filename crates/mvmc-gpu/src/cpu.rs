@@ -19,9 +19,8 @@ impl<T: PfScalar> PlaneWorkspace<T> {
     }
 }
 
-pub(crate) fn run<T: PfScalar>(planes: &[T], n: usize, count: usize) -> BatchOutput<T> {
+pub(crate) fn run<T: PfScalar>(mut inv: Vec<T>, n: usize, count: usize) -> BatchOutput<T> {
     let nn = n * n;
-    let mut inv = planes.to_vec();
     let mut pf = vec![T::ZERO; count];
     let mut status = vec![PlaneStatus::Ok; count];
     let mut ws = PlaneWorkspace::<T>::new(n);

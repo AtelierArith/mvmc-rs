@@ -46,6 +46,7 @@ pub mod faer_pfaffian;
 pub mod julia_complex;
 pub mod ltl;
 pub mod pfaffian;
+pub mod range;
 pub mod utu2;
 
 pub use ltl::{dsktf2, zsktf2, zsktf2_c_compat, zsktf2_fsz, zsktf2_turbo};

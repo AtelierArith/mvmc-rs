@@ -44,7 +44,7 @@ pub unsafe extern "ptx-kernel" fn pfaffian_panel_probe(
     }
 }
 
-/// One block and one plane. Skip the paired implementation to check
+/// One block per plane. Skip the paired implementation to check
 /// whether it restores the original input before falling back.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn pfinv_reference_f64(
@@ -55,14 +55,7 @@ pub unsafe extern "ptx-kernel" fn pfinv_reference_f64(
     status: *mut i32,
     n: i32,
 ) {
-    let plane = Plane {
-        a,
-        w,
-        out,
-        pf,
-        status,
-        n,
-    };
+    let plane = Plane::at_block(a, w, out, pf, status, n);
     if n >= 64 && n & 1 == 0 {
         plane.reference::<Wide>();
     } else {
@@ -79,15 +72,7 @@ pub unsafe extern "ptx-kernel" fn pfinv_reference_c64(
     status: *mut i32,
     n: i32,
 ) {
-    Plane {
-        a,
-        w,
-        out,
-        pf,
-        status,
-        n,
-    }
-    .reference::<Generic>();
+    Plane::at_block(a, w, out, pf, status, n).reference::<Generic>();
 }
 
 /// One 2x2 or 4x4 plane per walker, with identity electron sites.

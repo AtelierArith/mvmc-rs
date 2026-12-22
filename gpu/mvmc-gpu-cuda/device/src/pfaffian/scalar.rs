@@ -221,6 +221,8 @@ pub(crate) trait PfScalar:
     fn from_real(value: f64) -> Self;
     fn score(self) -> Self::Real;
     fn max_component(self) -> f64;
+    fn axial(self) -> bool;
+    fn lost_component(self, scaled: Self) -> bool;
     fn finite(self) -> bool;
 }
 
@@ -254,6 +256,14 @@ macro_rules! scalar_types {
                 self.abs() as f64
             }
             #[inline(always)]
+            fn axial(self) -> bool {
+                true
+            }
+            #[inline(always)]
+            fn lost_component(self, scaled: Self) -> bool {
+                self != 0.0 && scaled == 0.0
+            }
+            #[inline(always)]
             fn finite(self) -> bool {
                 self.is_finite()
             }
@@ -276,6 +286,14 @@ macro_rules! scalar_types {
             #[inline(always)]
             fn max_component(self) -> f64 {
                 self.re.abs().max(self.im.abs()) as f64
+            }
+            #[inline(always)]
+            fn axial(self) -> bool {
+                self.re == 0.0 || self.im == 0.0
+            }
+            #[inline(always)]
+            fn lost_component(self, scaled: Self) -> bool {
+                self.re.lost_component(scaled.re) || self.im.lost_component(scaled.im)
             }
             #[inline(always)]
             fn finite(self) -> bool {

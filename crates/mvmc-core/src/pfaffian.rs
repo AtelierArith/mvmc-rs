@@ -39,6 +39,7 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use num_complex::Complex64;
+use pfapack::range::{forced_pair_overflow, restore_forced_zeros, ScaleScalar, SkewScale};
 use pfapack::{
     dsktf2, utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real,
     zsktf2_c_compat, zsktf2_fsz, zsktf2_turbo, SqMat,
@@ -831,8 +832,14 @@ fn calc_m_all_fsz(
             parallel,
             |qp, plane, pf, ws| {
                 let _entry = observed.enter_item();
-                assemble_inv_m_fsz(qp, sites, slater, plane, |z| -z)?;
-                invert_complex::<false, true>(qp, plane, n, pf, ws)
+                solve_slater_plane(
+                    qp,
+                    plane,
+                    pf,
+                    n,
+                    |a| assemble_inv_m_fsz(qp, sites, slater, a, |z| -z),
+                    |a, pf| invert_complex::<false, true>(qp, a, n, pf, ws),
+                )
             },
         )?
     };
@@ -917,16 +924,96 @@ fn calc_m_all_plane_real<const NATIVE_STATUS: bool>(
         // A failed provider may have written part of the inverse. Reassemble
         // both halves from the unmodified Slater table before C recovery.
     }
-    let fused_max_abs2 =
-        assemble_inv_m_real_plane(qp, ele_idx, slater_elm, plane, n_site, ne, n_size, n_site2)?;
-    if !NATIVE_STATUS {
-        let max_abs2 = fused_max_abs2.unwrap_or_else(|| max_abs2_real(plane));
-        if max_abs2 < MIN_ABS2 {
-            return Err(CalcMAllError::AllZero { qp });
+    solve_slater_plane(
+        qp,
+        plane,
+        pf_slot,
+        n_size,
+        |a| {
+            let fused =
+                assemble_inv_m_real_plane(qp, ele_idx, slater_elm, a, n_site, ne, n_size, n_site2)?;
+            if !NATIVE_STATUS && fused.unwrap_or_else(|| max_abs2_real(a)) < MIN_ABS2 {
+                return Err(CalcMAllError::AllZero { qp });
+            }
+            Ok(())
+        },
+        |a, pf| invert_real::<false>(qp, a, n_size, pf, ws),
+    )
+}
+
+// The Slater table remains available after destructive factorization.
+// Reassemble only on failure or to certify a near-limit Pfaffian.
+#[inline]
+fn solve_slater_plane<T: ScaleScalar>(
+    qp: usize,
+    plane: &mut [T],
+    pf_slot: &mut T,
+    n: usize,
+    assemble: impl Fn(&mut [T]) -> Result<(), CalcMAllError>,
+    mut invert: impl FnMut(&mut [T], &mut T) -> Result<(), CalcMAllError>,
+) -> Result<(), CalcMAllError> {
+    assemble(plane)?;
+    let original = || {
+        let mut a = vec![T::default(); n * n];
+        assemble(&mut a)?;
+        Ok::<_, CalcMAllError>(a)
+    };
+    let mut solve = |a: &mut [T]| {
+        let mut pf = T::default();
+        invert(a, &mut pf)?;
+        Ok(pf)
+    };
+    let pf = match solve(plane) {
+        Ok(pf) => pf,
+        // Near f64::MAX the final product can overflow even when every
+        // individual paired pivot is finite.
+        Err(error)
+            if matches!(error, CalcMAllError::NonFinitePfaffian { .. })
+                || upper_overflowed(plane, n) =>
+        {
+            retry_growth(plane, n, original()?, |a| solve(a).ok()).ok_or(error)?
+        }
+        Err(error) => return Err(error),
+    };
+    if pf.has_top_exponent() {
+        let a = original()?;
+        let upper = |i, j| a[i + j * n];
+        if forced_pair_overflow(n, upper) || !restore_forced_zeros(n, upper, plane) {
+            return Err(CalcMAllError::NonFinitePfaffian { qp });
         }
     }
+    *pf_slot = pf;
+    Ok(())
+}
 
-    invert_real::<false>(qp, plane, n_size, pf_slot, ws)
+#[cold]
+fn upper_overflowed<T: ScaleScalar>(plane: &[T], n: usize) -> bool {
+    // A zero separator can mask an overflowing rank-two update. Inspect
+    // the factors even on INFO > 0, but never retry a finite singularity.
+    plane.chunks_exact(n).take(n).enumerate().any(|(j, col)| {
+        col[..j]
+            .iter()
+            .any(|x| !x.scale_components().into_iter().all(f64::is_finite))
+    })
+}
+
+// Keep the first failure's INFO and partial writes if the one scaled
+// attempt cannot represent either output. Padding is never overwritten.
+#[cold]
+fn retry_growth<T: ScaleScalar>(
+    plane: &mut [T],
+    n: usize,
+    mut a: Vec<T>,
+    invert: impl FnOnce(&mut [T]) -> Option<T>,
+) -> Option<T> {
+    let scale = SkewScale::from_upper(&a, n)?;
+    if !scale.apply_upper(&mut a) {
+        return None;
+    }
+    let pf = invert(&mut a)?;
+    let pf = scale.restore(pf, &mut a)?;
+    plane[..n * n].copy_from_slice(&a);
+    Some(pf)
 }
 
 // C v1.5.0 matrix.c fullSkewPairedPivots*. Full SKTRF can report a zero
@@ -973,6 +1060,7 @@ fn invert_real<const FSZ: bool>(
     *pf_slot = if FSZ {
         rebuild_real::<true>(plane, n_size, ws)
     } else {
+        ensure_workspace_real(ws, n_size);
         rebuild_real_c::<true>(plane, n_size, ws)
     }
     .map_err(|error| match error {
@@ -995,14 +1083,40 @@ pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
     n_size: usize,
     ws: &mut PfaPackWorkspace,
 ) -> Result<f64, RealRebuildError> {
+    ensure_workspace_real(ws, n_size);
     #[cfg(feature = "faer-pfaffian")]
     if n_size >= REAL_COLMAT_MIN {
-        ensure_workspace_real(ws, n_size);
         if let Some(value) = faer_rebuild_real::<NEGATIVE_INVERSE>(plane, n_size, ws) {
             return Ok(value);
         }
     }
-    rebuild_real_c::<NEGATIVE_INVERSE>(plane, n_size, ws)
+    // The destructive batch has no Slater table to rebuild from. Both it
+    // and the real FSZ shadow have idle colmat scratch for a retry.
+    let len = n_size * n_size;
+    ws.buf_m_real[..len].copy_from_slice(&plane[..len]);
+    let pf = match rebuild_real_c::<NEGATIVE_INVERSE>(plane, n_size, ws) {
+        Ok(pf) => pf,
+        Err(error)
+            if matches!(error, RealRebuildError::NonFinite(pf) if !pf.is_finite())
+                || upper_overflowed(plane, n_size) =>
+        {
+            retry_growth(plane, n_size, ws.buf_m_real[..len].to_vec(), |a| {
+                rebuild_real_c::<NEGATIVE_INVERSE>(a, n_size, ws).ok()
+            })
+            .ok_or(error)?
+        }
+        Err(error) => return Err(error),
+    };
+    if pf.has_top_exponent() {
+        let upper = |i, j| ws.buf_m_real[i + j * n_size];
+        if forced_pair_overflow(n_size, upper) {
+            return Err(RealRebuildError::NonFinite(f64::INFINITY.copysign(pf)));
+        }
+        if !restore_forced_zeros(n_size, upper, plane) {
+            return Err(RealRebuildError::NonFinite(pf));
+        }
+    }
+    Ok(pf)
 }
 
 fn rebuild_real_c<const NEGATIVE_INVERSE: bool>(
@@ -1010,7 +1124,6 @@ fn rebuild_real_c<const NEGATIVE_INVERSE: bool>(
     n_size: usize,
     ws: &mut PfaPackWorkspace,
 ) -> Result<f64, RealRebuildError> {
-    ensure_workspace_real(ws, n_size);
     let mut a = SqMat::new(plane, n_size);
     let pivots = &mut ws.pivots[..n_size];
     recover_separator(dsktf2(&mut a, pivots), &a, |x| x.is_finite() && x != 0.)
@@ -1084,12 +1197,20 @@ fn calc_m_all_plane_complex<const C_COMPAT: bool, const NATIVE_STATUS: bool>(
             }
         }
     }
-    assemble_inv_m_complex_plane(qp, ele_idx, slater_elm, plane, n_site, ne, n_size, n_site2)?;
-    if !NATIVE_STATUS && max_abs2_complex(plane) < MIN_ABS2 {
-        return Err(CalcMAllError::AllZero { qp });
-    }
-
-    invert_complex::<C_COMPAT, false>(qp, plane, n_size, pf_slot, ws)
+    solve_slater_plane(
+        qp,
+        plane,
+        pf_slot,
+        n_size,
+        |a| {
+            assemble_inv_m_complex_plane(qp, ele_idx, slater_elm, a, n_site, ne, n_size, n_site2)?;
+            if !NATIVE_STATUS && max_abs2_complex(a) < MIN_ABS2 {
+                return Err(CalcMAllError::AllZero { qp });
+            }
+            Ok(())
+        },
+        |a, pf| invert_complex::<C_COMPAT, false>(qp, a, n_size, pf, ws),
+    )
 }
 
 fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
