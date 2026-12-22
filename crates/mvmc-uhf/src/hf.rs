@@ -239,10 +239,15 @@ pub fn diag(
             "UHF state dimensions do not match the Hamiltonian or filling".into(),
         ));
     }
-    let (values, vectors) = linalg::eigh_upper(engine, n2, &state.ham)?;
-    state.eigen_values = values;
+    let result = linalg::eigh_upper(engine, n2, &state.ham)?;
+    state.eigen_values.clear();
+    state
+        .eigen_values
+        .extend_from_slice(result.values.as_slice());
     state.occupied.clear();
-    state.occupied.extend_from_slice(&vectors[..n2 * def.nsize]);
+    state
+        .occupied
+        .extend_from_slice(&result.vectors.as_slice()[..n2 * def.nsize]);
     Ok(())
 }
 

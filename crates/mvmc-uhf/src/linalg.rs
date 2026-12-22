@@ -4,13 +4,17 @@
 
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
-use tenferro_linalg::{EighOptions, LinalgOps, Uplo};
+use tenferro_linalg::{Eigh, EighOptions, LinalgOps, Uplo};
 use tenferro_tensor::{
-    AsView, ContractionScalar, DType, DotGeneralAccumulation, DotGeneralConfig, Engine,
-    StridedSliceSpec, TensorDot, TensorViewMut, TensorWrite, TypedTensorView, TypedTensorViewMut,
+    AsView, ContractionScalar, DType, DotGeneralAccumulation, DotGeneralConfig, DynRank, Engine,
+    Host, StridedSliceSpec, TensorDot, TensorViewMut, TensorWrite, TypedTensor, TypedTensorView,
+    TypedTensorViewMut,
 };
 
 use crate::UhfError;
+
+/// Host tensors retain the CPU engine's pool lease until the last use.
+pub type Eigenpairs = Eigh<TypedTensor<Complex64, DynRank, Host>, TypedTensor<f64, DynRank, Host>>;
 
 /// C `ZHEEVall` uses the upper triangle and returns ascending eigenvalues.
 /// The columns of the returned vector matrix use the provider's raw gauge.
@@ -18,7 +22,7 @@ pub fn eigh_upper(
     engine: &mut CpuEngine,
     n: usize,
     a: &[Complex64],
-) -> Result<(Vec<f64>, Vec<Complex64>), UhfError> {
+) -> Result<Eigenpairs, UhfError> {
     eigh_upper_strided(engine, n, n, a)
 }
 
@@ -28,7 +32,7 @@ pub(crate) fn eigh_upper_strided(
     n: usize,
     ld: usize,
     a: &[Complex64],
-) -> Result<(Vec<f64>, Vec<Complex64>), UhfError> {
+) -> Result<Eigenpairs, UhfError> {
     let matrix = TypedTensorView::from_slice([n, n], [1, ld as isize], 0, a)
         .map_err(UhfError::Eigensolve)?;
     for col in 0..n {
@@ -47,15 +51,16 @@ pub(crate) fn eigh_upper_strided(
     let result = matrix
         .eigh_with(&EighOptions::default().uplo(Uplo::Upper), engine)
         .map_err(UhfError::Eigensolve)?;
-    let values = result
-        .values
-        .into_host_vec()
-        .map_err(|failure| UhfError::Eigensolve(failure.into_parts().1))?;
-    let vectors = result
-        .vectors
-        .into_host_vec()
-        .map_err(|failure| UhfError::Eigensolve(failure.into_parts().1))?;
-    Ok((values, vectors))
+    Ok(Eigh {
+        values: result
+            .values
+            .into_host()
+            .map_err(|e| UhfError::Eigensolve(e.into_parts().1))?,
+        vectors: result
+            .vectors
+            .into_host()
+            .map_err(|e| UhfError::Eigensolve(e.into_parts().1))?,
+    })
 }
 
 /// C stores `R_SLT = conj(U)` and `L_SLT = Uᵀ`. Both operands borrow U here.
@@ -248,8 +253,8 @@ mod tests {
         ham[10] = Complex64::new(2.0, f64::NAN);
         ham[14] = Complex64::I;
         ham[15] = 2.0.into();
-        let (ev, _) = eigh_upper_strided(&mut engine, 2, 4, &ham[10..]).unwrap();
-        for (got, want) in ev.iter().zip([1.0, 3.0]) {
+        let ev = eigh_upper_strided(&mut engine, 2, 4, &ham[10..]).unwrap();
+        for (got, want) in ev.values.as_slice().iter().zip([1.0, 3.0]) {
             // Well-separated eigenvalues of a block with norm three.
             assert!((got - want).abs() <= 32.0 * f64::EPSILON);
         }
@@ -258,6 +263,14 @@ mod tests {
             eigh_upper_strided(&mut engine, 2, 4, &ham[10..]),
             Err(UhfError::Eigensolve(_))
         ));
+    }
+
+    #[test]
+    fn empty_upper_block_has_no_eigenpairs() {
+        let mut engine = CpuEngine::serial();
+        let empty = eigh_upper(&mut engine, 0, &[]).unwrap();
+        assert!(empty.values.as_slice().is_empty());
+        assert!(empty.vectors.as_slice().is_empty());
     }
 
     #[test]
@@ -280,11 +293,12 @@ mod tests {
             upper[at] = Complex64::new(f64::NAN, f64::NAN);
         }
         let mut engine = CpuEngine::serial();
-        let (values, vectors) = eigh_upper(&mut engine, 3, &upper).unwrap();
+        let result = eigh_upper(&mut engine, 3, &upper).unwrap();
+        let vectors = result.vectors.as_slice();
         // The entries and eigenvalues have scale <= 2, and the nonzero
         // eigenvalue is separated from the repeated zero by a gap of 2.
         let atol = 64.0 * f64::EPSILON;
-        for (actual, expected) in values.into_iter().zip([0.0, 0.0, 2.0]) {
+        for (actual, expected) in result.values.as_slice().iter().zip([0.0, 0.0, 2.0]) {
             assert!((actual - expected).abs() < atol);
         }
         for col in 0..3 {
