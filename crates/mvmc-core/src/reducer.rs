@@ -38,8 +38,8 @@ pub trait Reducer {
         }
     }
 
-    /// Global synchronization before C's sampled SR-CG product reduction.
-    /// MPI implementations execute this on the initializing main thread.
+    /// Global synchronization. The sampled SR-CG product uses a failure
+    /// agreement at its synchronization point so all ranks can return safely.
     fn barrier(&self) {}
 
     /// Broadcast a complex parameter buffer from `root`.

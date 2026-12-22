@@ -1429,6 +1429,41 @@ fn average_physcal_rank_contributions<R: Reducer + ?Sized>(
     }
 }
 
+/// A writer can fail on the output rank after a successful direct solve.
+/// Include it in the same agreement as a solve failure, before publishing
+/// any rank's updated parameters.
+fn agree_sr_update<R: Reducer + ?Sized>(
+    data: &mut ExpertModeData,
+    before_sr: Option<ExpertModeData>,
+    step: usize,
+    result: Result<i32, String>,
+    output: std::io::Result<()>,
+    reducer: &R,
+) -> Result<i32, String> {
+    let result = result.and_then(|info| {
+        output
+            .map(|()| info)
+            .map_err(|error| format!("SR information write at step {step} failed: {error}"))
+    });
+    let mut failure = [i64::from(!matches!(result, Ok(0)))];
+    reducer.allreduce_sum_i64(&mut failure);
+    if failure[0] == 0 {
+        return result;
+    }
+    if let Some(previous) = before_sr {
+        *data = previous;
+    }
+    let info = result?;
+    let method = if data.modpara.nsrcg != 0 {
+        "CG"
+    } else {
+        "direct"
+    };
+    Err(format!(
+        "vmc_para_opt: {method} SR failed at step {step} (local status {info}); parameters were not updated"
+    ))
+}
+
 /// Optional controls for the direct optimization loop.
 #[derive(Default)]
 pub struct OptimizationOptions<'a> {
@@ -1706,28 +1741,13 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
                 &mut direct_sr_info,
             ))
         };
-        if let (Some(files), Some(row)) = (run_files.as_mut(), direct_sr_info.as_ref()) {
-            files
-                .write_sr_info(row)
-                .map_err(|error| error.to_string())?;
-        }
-        let sr_error = sr_result.as_ref().err().cloned();
-        let info = sr_result.unwrap_or(1);
+        let sr_output = match (run_files.as_mut(), direct_sr_info.as_ref()) {
+            (Some(files), Some(row)) => files.write_sr_info(row),
+            _ => Ok(()),
+        };
         timer.stop(5);
-        let mut sr_failure = [i64::from(sr_error.is_some() || info != 0)];
-        reducer.allreduce_sum_i64(&mut sr_failure);
-        if sr_failure[0] != 0 {
-            if let Some(before_sr) = before_sr {
-                *data = before_sr;
-            }
-            timer.stop(2);
-            return Err(sr_error.unwrap_or_else(|| {
-                format!(
-                    "vmc_para_opt: {} SR failed at step {step} (local status {info}); parameters were not updated",
-                    if data.modpara.nsrcg != 0 { "CG" } else { "direct" }
-                )
-            }));
-        }
+        let info = agree_sr_update(data, before_sr, step, sr_result, sr_output, reducer)
+            .inspect_err(|_| timer.stop(2))?;
 
         // 7. Sync modified parameters.
         timer.start(23);

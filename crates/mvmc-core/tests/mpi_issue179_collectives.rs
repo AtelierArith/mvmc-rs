@@ -1,4 +1,69 @@
 //! Optional live MPI protocol checks, independent of the numerical runner.
+
+/// A failed local sample contraction must release even peers with no samples.
+#[cfg(feature = "mpi")]
+#[test]
+#[ignore = "launch this exact test with mpirun -n 2 or -n 4 and a timeout"]
+fn rank_local_cg_error_keeps_the_global_communicator_usable() {
+    use mvmc_core::{
+        mpi::MpiContext,
+        reducer::Reducer,
+        sr::cg::{CgVariant, SampledSrOperator},
+        StageError,
+    };
+
+    let world = MpiContext::initialize().unwrap();
+    let ranks = world.world_size();
+    assert!(matches!(ranks, 2 | 4));
+    let group = world.split_groups(2).unwrap();
+    let owner = world.rank() == ranks - 1;
+    // One sample e_0 on the last rank. The first nonzero search direction
+    // exercises the injected error after DiagScale's initial zero product.
+    for reducer in [&world as &dyn Reducer, &group as &dyn Reducer] {
+        for variant in [CgVariant::Plain, CgVariant::DiagScale] {
+            let mut op = SampledSrOperator::new(128, usize::from(owner), false);
+            if owner {
+                op.real_samples[0] = 1.;
+            }
+            op.diagonal.fill(1.);
+            let mut rhs = [0.; 128];
+            rhs[0] = 1.;
+            let result = op.solve_with_product(
+                variant,
+                &mut |_, x, z| {
+                    assert!(owner);
+                    if x[0] != 0. {
+                        return Err(StageError("local sample error".into()));
+                    }
+                    z.fill(0.);
+                    Ok(())
+                },
+                &rhs,
+                1.,
+                0.,
+                1e-12,
+                3,
+                reducer,
+            );
+            let error = result.expect_err("all ranks must report the failure");
+            if owner {
+                assert_eq!(error, "local sample error");
+            } else {
+                assert!(error.contains("another MPI rank"), "{error}");
+            }
+            // Exercise the ordinary tenferro path on the very same communicator.
+            let solved = op
+                .solve_variant_with_reducer(variant, &rhs, 1., 0., 1e-12, 3, reducer)
+                .unwrap();
+            assert_eq!(solved.status, 1);
+            for (&x, expected) in solved.solution.iter().zip(rhs) {
+                // Unit sample and RHS, one step with unit coefficients.
+                assert!((x - expected).abs() <= f64::EPSILON);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "mpi")]
 fn check_complex_collectives(
     comm: &dyn mvmc_core::reducer::Reducer,
