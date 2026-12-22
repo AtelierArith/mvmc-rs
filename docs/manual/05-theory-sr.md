@@ -98,7 +98,8 @@ are synchronized ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchron
 > - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:118`
 > - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:504`
 > - Like C's `DPOSV('U')`, the solver reads the upper triangle of $S'$. After the observer records both triangles, `cholesky_solve` preserves the upper triangle and uses the strict lower triangle as workspace. A failed solve leaves the right-hand side unchanged.
-> - Rust: `direct_sr_info` — `crates/mvmc-core/src/sr.rs:247`
+> - Rust: `select_components` — `crates/mvmc-core/src/sr.rs:150`
+> - Rust: `record_solution` — `crates/mvmc-core/src/sr.rs:297`
 > - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:314`
 > - Parity: Both layouts select active components in `direct_step` and assemble $S'$ and $g$ in `assemble_s_g`. The constant occupies one slot in real mode and two in complex mode. The real-mode maximum variance includes the implicit zeros that C supplies for imaginary components. Rust uses tenferro to factor $S'=LL^T$ and perform two triangular solves. A factorization failure leaves parameters unchanged and reports the first failing pivot to the observer. A successful solve produces a direct `zvo_SRinfo.dat` row ([9.4](09-output-files.md#94-solver-information-zvo_srinfodat)).
 

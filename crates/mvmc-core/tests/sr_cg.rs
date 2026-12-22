@@ -665,6 +665,72 @@ fn rescale_smat_reparametrizes_the_slater_block_without_changing_the_update() {
 }
 
 #[test]
+fn fixed_late_nan_preserves_the_direct_and_sampled_variance_cut() {
+    use mvmc_core::{sr, ExpertModeData, VmcOptimizationState};
+    use num_complex::Complex64 as C;
+
+    // stcopt.c:97-126 and stcopt_cg_impl.c:145-176 (C 1.5.0) keep the
+    // first maximum, 1, so the NaN in the fixed last parameter cannot
+    // reinstate the second parameter. Poison its unused derivative too.
+    for (complex, sampled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut data = ExpertModeData::new();
+        data.modpara.n_orbital_idx = 3;
+        data.modpara.nvmc_sample = 2;
+        data.modpara.nsrcg = i64::from(sampled);
+        data.modpara.dsr_opt_red_cut = 0.5;
+        data.modpara.dsr_opt_sta_del = 0.;
+        data.modpara.dsr_opt_step_dt = 0.5;
+        data.slater_params = vec![C::ZERO; 3];
+        data.optimization_flags = vec![1, 0, 1, 0, 0, 0];
+        data.complex_flags = vec![i64::from(complex); 3];
+        let mut state = VmcOptimizationState::zeros(1, 1, 0, 3, 1, 2, complex, false);
+        state.energy.wc = C::from(2.);
+        let sr = &mut state.sr_opt;
+        let width = if complex { 2 } else { 1 };
+        let size = width * sr.sr_opt_size;
+        if sampled {
+            sr.sr_opt_oo.truncate(4 * sr.sr_opt_size);
+            sr.sr_opt_oo_real.truncate(2 * sr.sr_opt_size);
+        }
+        for (p, variance) in [1., 0.125, f64::NAN].into_iter().enumerate() {
+            let i = width * (p + 1);
+            let index = if sampled { size + i } else { i * size + i };
+            let derivative = if p == 0 { 1. } else { f64::NAN };
+            if complex {
+                sr.sr_opt_oo[index] = C::from(variance);
+                sr.sr_opt_ho[i] = C::from(derivative);
+            } else {
+                sr.sr_opt_oo_real[index] = variance;
+                sr.sr_opt_ho_real[i] = derivative;
+            }
+        }
+        if complex {
+            sr.sr_opt_o_store[width] = C::from(1.);
+            sr.sr_opt_o_store[size + width] = C::from(-1.);
+        } else {
+            sr.sr_opt_o_store_real[width] = 1.;
+            sr.sr_opt_o_store_real[size + width] = -1.;
+        }
+        let status = if sampled {
+            sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap()
+        } else if complex {
+            sr::stochastic_opt_complex(&mut data, &mut state)
+        } else {
+            sr::stochastic_opt_real(&mut data, &mut state)
+        };
+        assert_eq!(status, 0);
+        // Only S = 1 and g = -1 remain. The scalar solve is well conditioned.
+        numerical_comparison::assert_values_close(
+            data.slater_params.iter().flat_map(|z| [z.re, z.im]),
+            [-1., 0., 0., 0., 0., 0.],
+            16. * f64::EPSILON,
+            16. * f64::EPSILON,
+            "C-ordered variance cut",
+        );
+    }
+}
+
+#[test]
 fn missing_sampled_second_moment_is_zero_at_the_cut() {
     let (mut data, mut state) = two_parameter_case([1., 1., 4.]);
     data.modpara.dsr_opt_red_cut = 0.1;
@@ -672,18 +738,27 @@ fn missing_sampled_second_moment_is_zero_at_the_cut() {
     // subtracting the mean squared. Its derivative must never be read.
     state.sr_opt.sr_opt_oo_real.truncate(5);
     state.sr_opt.sr_opt_ho_real.truncate(2);
-    assert_eq!(
-        mvmc_core::sr::cg::stochastic_opt_cg(&mut data, &state, None).unwrap(),
-        0
-    );
-    // Only S = 2/3 and g = 1/6 remain. This scalar solve is well-conditioned.
-    numerical_comparison::assert_values_close(
-        [data.gutzwiller_terms[0].value.re, data.slater_params[0].re],
-        [0.75, 10.],
-        16. * f64::EPSILON,
-        16. * f64::EPSILON,
-        "short sampled OO",
-    );
+    // S_Slater = 0 - 2² gives s = sqrt((2/3) / 4). The Slater parameter
+    // is divided by s before the cut, even when the solve omits it.
+    for (rescale, scale) in [(true, (1. / 6_f64).sqrt()), (false, 1.)] {
+        let mut params = data.clone();
+        params.modpara.rescale_smat = rescale;
+        assert_eq!(
+            mvmc_core::sr::cg::stochastic_opt_cg(&mut params, &state, None).unwrap(),
+            0
+        );
+        // Only S = 2/3 and g = 1/6 remain. This scalar solve is well-conditioned.
+        numerical_comparison::assert_values_close(
+            [
+                params.gutzwiller_terms[0].value.re,
+                params.slater_params[0].re,
+            ],
+            [0.75, 10. / scale],
+            16. * f64::EPSILON,
+            16. * f64::EPSILON,
+            "short sampled OO",
+        );
+    }
 }
 
 #[test]
@@ -734,6 +809,23 @@ fn complex_cg_rescales_only_the_slater_moments_and_preserves_input() {
             "complex Slater scaling and component mask",
         );
     }
+
+    // Omit the last imaginary-component moment and its derivative. As in
+    // the real case, the variance is then -4 and the Slater scale is 1/√6.
+    state.sr_opt.sr_opt_oo.truncate(11);
+    state.sr_opt.sr_opt_ho.truncate(5);
+    data.modpara.dsr_opt_red_cut = 0.1;
+    data.modpara.rescale_smat = true;
+    assert_eq!(stochastic_opt_cg(&mut data, &state, None).unwrap(), 0);
+    let g = data.gutzwiller_terms[0].value;
+    let slater = data.slater_params[0];
+    numerical_comparison::assert_values_close(
+        [g.re, g.im, slater.re, slater.im],
+        [0.75, 0., 10. * 6_f64.sqrt(), 0.],
+        16. * f64::EPSILON,
+        16. * f64::EPSILON,
+        "short complex sampled OO",
+    );
 }
 
 #[test]

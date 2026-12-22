@@ -18,7 +18,7 @@ use num_complex::Complex64;
 
 use crate::c_timer::CTimer;
 use crate::output_files::SrInfoRow;
-use crate::state::{SROptData, VmcOptimizationState};
+use crate::state::{SROptData, SrStorage, VmcOptimizationState};
 use tenferro::RealView;
 
 /// Select the actual component flag, as C's stcOptInit does. OptTrans weights
@@ -143,6 +143,73 @@ impl SrMode {
     }
 }
 
+/// C stcopt.c:97-126 and stcopt_cg_impl.c:145-176 (1.5.0). Both solvers
+/// use the first variance to seed the extrema, even when that slot is fixed.
+/// A NaN there disables the cut, whereas a later NaN changes neither extremum.
+/// tenferro's min/max reductions propagate a NaN at any position.
+fn select_components(
+    data: &ExpertModeData,
+    mode: SrMode,
+    storage: SrStorage,
+    diagonal: &[f64],
+) -> (Vec<usize>, SrInfoRow) {
+    let implicit_imag = mode == SrMode::Real && storage == SrStorage::Direct;
+    let mut maximum = diagonal[0];
+    let mut minimum = diagonal[0];
+    let mut observe = |value| {
+        if value > maximum {
+            maximum = value;
+        }
+        if value < minimum {
+            minimum = value;
+        }
+    };
+    // Direct real SR interleaves zeros. Only the first can change an extremum.
+    if implicit_imag {
+        observe(0.0);
+    }
+    for &value in &diagonal[1..] {
+        observe(value);
+    }
+
+    let threshold = maximum * data.modpara.dsr_opt_red_cut;
+    let (mut opt_num, mut cut_num) = (0, 0);
+    let mut active = |component, variance| {
+        if !component_is_optimized(data, component) {
+            opt_num += 1;
+            false
+        } else if variance < threshold {
+            cut_num += 1;
+            false
+        } else {
+            true
+        }
+    };
+    let mut mapping = Vec::new();
+    for (index, &variance) in diagonal.iter().enumerate() {
+        let component = mode.component(index);
+        if active(component, variance) {
+            mapping.push(index);
+        }
+        if implicit_imag {
+            // Count the imaginary flag and cut without adding an absent derivative.
+            active(component + 1, 0.0);
+        }
+    }
+    let info = SrInfoRow {
+        n_para: (diagonal.len() / mode.width()) as i64,
+        n_smat: mapping.len() as i64,
+        opt_num,
+        cut_num,
+        s_diag_max: maximum,
+        s_diag_min: minimum,
+        r_max: 0.0,
+        i_max: -1,
+        cg_info: (storage == SrStorage::Sampled).then_some(0),
+    };
+    (mapping, info)
+}
+
 fn direct_step<const TIMED: bool>(
     data: &mut ExpertModeData,
     state: &VmcOptimizationState,
@@ -182,25 +249,7 @@ fn direct_step<const TIMED: bool>(
         let idx = pi + offset;
         *variance = oo.at(idx * ld + idx) - oo.at(idx).powi(2);
     });
-    // Real storage omits imaginary components whose zero variances participate in the cut.
-    let initial = if mode == SrMode::Real {
-        0.0
-    } else {
-        f64::NEG_INFINITY
-    };
-    let max = if diagonal.iter().any(|x| x.is_nan()) {
-        f64::NAN
-    } else {
-        diagonal.iter().copied().fold(initial, f64::max)
-    };
-    let cut = max * data.modpara.dsr_opt_red_cut;
-    let mut mapping = Vec::new();
-    for (index, &variance) in diagonal.iter().enumerate() {
-        if !component_is_optimized(data, mode.component(index)) || variance < cut {
-            continue;
-        }
-        mapping.push(index);
-    }
+    let (mapping, mut info) = select_components(data, mode, SrStorage::Direct, &diagonal);
     timer.stop(50);
     let n = mapping.len();
     if n == 0 {
@@ -235,71 +284,29 @@ fn direct_step<const TIMED: bool>(
     if result.is_err() {
         return 1;
     }
-    *sr_info = Some(direct_sr_info(data, mode, &diagonal, &mapping, &g));
+    record_solution(&mut info, mode, &mapping, &g);
+    *sr_info = Some(info);
     timer.start(52);
     mode.apply_update(data, &mapping, &g);
     timer.stop(52);
     0
 }
 
-/// C's search for the element of largest magnitude (strict `<` keeps the first).
-fn largest_magnitude(solution: &[f64]) -> (f64, usize) {
+/// C retains the first signed value of largest magnitude. Direct SR reports
+/// alternating component indices, CG reports indices in its stored array.
+fn record_solution(info: &mut SrInfoRow, mode: SrMode, mapping: &[usize], solution: &[f64]) {
     let mut imax = 0;
-    for i in 0..solution.len() {
+    for i in 1..solution.len() {
         if solution[imax].abs() < solution[i].abs() {
             imax = i;
         }
     }
-    (solution[imax], imax)
-}
-
-/// C reports each real and imaginary component, including the implicit zeros
-/// in a real solve. Preserve the strict comparisons and the first maximum.
-fn direct_sr_info(
-    data: &ExpertModeData,
-    mode: SrMode,
-    diagonal: &[f64],
-    mapping: &[usize],
-    solution: &[f64],
-) -> SrInfoRow {
-    let n_para = diagonal.len() / mode.width();
-    let variance = |component: usize| match mode {
-        SrMode::Real if component % 2 == 1 => 0.0,
-        SrMode::Real => diagonal[component / 2],
-        SrMode::Complex => diagonal[component],
+    info.r_max = solution[imax];
+    let index = mapping[imax];
+    info.i_max = match info.cg_info {
+        Some(_) => index as i64,
+        None => mode.component(index) as i64,
     };
-    let mut s_max = diagonal[0];
-    let mut s_min = diagonal[0];
-    for pi in 1..2 * n_para {
-        let v = variance(pi);
-        if v > s_max {
-            s_max = v;
-        }
-        if v < s_min {
-            s_min = v;
-        }
-    }
-    let cut = s_max * data.modpara.dsr_opt_red_cut;
-    let (mut opt_num, mut cut_num) = (0, 0);
-    for pi in 0..2 * n_para {
-        if !component_is_optimized(data, pi) {
-            opt_num += 1;
-        } else if variance(pi) < cut {
-            cut_num += 1;
-        }
-    }
-    let (r_max, imax) = largest_magnitude(solution);
-    SrInfoRow {
-        n_para: n_para as i64,
-        n_smat: mapping.len() as i64,
-        opt_num,
-        cut_num,
-        s_diag_max: s_max,
-        s_diag_min: s_min,
-        r_max,
-        i_max: mode.component(mapping[imax]) as i64,
-        cg_info: None,
-    }
 }
 
 #[cfg(test)]
@@ -419,7 +426,10 @@ mod tests {
         let mut data = ExpertModeData::new();
         data.modpara.dsr_opt_red_cut = 0.5;
         data.optimization_flags = vec![0, 1, 1, 0, 1, 1];
-        let row = direct_sr_info(&data, SrMode::Real, &[2., 5., 5.], &[1, 2], &[-3., 3.]);
+        let (mapping, mut row) =
+            select_components(&data, SrMode::Real, SrStorage::Direct, &[2., 5., 5.]);
+        assert_eq!(mapping, [1, 2]);
+        record_solution(&mut row, SrMode::Real, &mapping, &[-3., 3.]);
         assert_eq!(
             (row.n_para, row.n_smat, row.opt_num, row.cut_num),
             (3, 2, 2, 2)
@@ -428,17 +438,70 @@ mod tests {
         assert!((row.r_max + 3.).abs() <= f64::EPSILON);
         assert!(row.s_diag_min.abs() <= f64::EPSILON);
         assert!((row.s_diag_max - 5.).abs() <= f64::EPSILON);
+
+        let (mapping, mut row) =
+            select_components(&data, SrMode::Real, SrStorage::Sampled, &[2., 5., 5.]);
+        assert_eq!(mapping, [1, 2]);
+        record_solution(&mut row, SrMode::Real, &mapping, &[-3., 3.]);
+        assert_eq!((row.n_smat, row.opt_num, row.cut_num), (2, 1, 0));
+        assert_eq!(row.i_max, 1);
+        assert!((row.r_max + 3.).abs() <= f64::EPSILON);
+        assert!((row.s_diag_min - 2.).abs() <= f64::EPSILON);
     }
 
     #[test]
-    fn direct_info_keeps_c_comparison_order_for_nan() {
-        let data = ExpertModeData::new();
-        let info = |diagonal: &[f64]| direct_sr_info(&data, SrMode::Complex, diagonal, &[0], &[1.]);
-        let first = info(&[f64::NAN, 2.]);
-        assert!(first.s_diag_min.is_nan() && first.s_diag_max.is_nan());
-        let later = info(&[2., f64::NAN]);
-        assert!((later.s_diag_min - 2.).abs() <= f64::EPSILON);
-        assert!((later.s_diag_max - 2.).abs() <= f64::EPSILON);
+    fn variance_cut_and_diagnostics_follow_c_component_order() {
+        let mut data = ExpertModeData::new();
+        data.modpara.dsr_opt_red_cut = 0.5;
+        for storage in [SrStorage::Direct, SrStorage::Sampled] {
+            let (fixed, min) = match storage {
+                SrStorage::Direct => (4, 0.),
+                SrStorage::Sampled => (1, 0.125),
+            };
+            // A fixed first NaN keeps the threshold NaN, so even 1/8 survives.
+            data.optimization_flags = vec![0, 0, 1, 0, 1, 0];
+            let (real, row) =
+                select_components(&data, SrMode::Real, storage, &[f64::NAN, 0.125, 1.]);
+            assert_eq!(real, [1, 2]);
+            assert_eq!((row.n_smat, row.opt_num, row.cut_num), (2, fixed, 0));
+            assert!(row.s_diag_min.is_nan() && row.s_diag_max.is_nan());
+            let (complex, row) = select_components(
+                &data,
+                SrMode::Complex,
+                storage,
+                &[f64::NAN, 0., 0.125, 0., 1., 0.],
+            );
+            assert_eq!(complex, [2, 4]);
+            assert!(row.s_diag_min.is_nan() && row.s_diag_max.is_nan());
+            assert_eq!((row.n_smat, row.opt_num, row.cut_num), (2, 4, 0));
+
+            // A fixed maximum still sets the threshold. Equality survives.
+            let (real, row) = select_components(&data, SrMode::Real, storage, &[2., 1., -1.]);
+            assert_eq!(real, [1]);
+            assert_eq!((row.n_smat, row.opt_num, row.cut_num), (1, fixed, 1));
+            assert!((row.s_diag_min + 1.).abs() <= f64::EPSILON);
+            assert!((row.s_diag_max - 2.).abs() <= f64::EPSILON);
+
+            // A later fixed NaN leaves the extrema and threshold finite.
+            data.optimization_flags = vec![1, 0, 1, 0, 0, 0];
+            let (real, row) =
+                select_components(&data, SrMode::Real, storage, &[1., 0.125, f64::NAN]);
+            assert_eq!(real, [0]);
+            assert_eq!((row.n_smat, row.opt_num, row.cut_num), (1, fixed, 1));
+            assert!((row.s_diag_min - min).abs() <= f64::EPSILON);
+            assert!((row.s_diag_max - 1.).abs() <= f64::EPSILON);
+            data.optimization_flags[1] = 1;
+            let (complex, row) = select_components(
+                &data,
+                SrMode::Complex,
+                storage,
+                &[1., 0.5, 0.125, -1., f64::NAN, 0.],
+            );
+            assert_eq!(complex, [0, 1]);
+            assert_eq!((row.n_smat, row.opt_num, row.cut_num), (2, 3, 1));
+            assert!((row.s_diag_min + 1.).abs() <= f64::EPSILON);
+            assert!((row.s_diag_max - 1.).abs() <= f64::EPSILON);
+        }
     }
 
     #[test]

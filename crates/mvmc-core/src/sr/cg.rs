@@ -1,8 +1,8 @@
 //! Sampled SR-CG: the C 1.4.0 `StochasticOptCG` step and its CG solvers.
 
 use super::tenferro::{cg_axpby, cg_divide};
-use super::SrMode;
-use crate::output_files::{RunFiles, SrInfoRow};
+use super::{record_solution, select_components, SrMode, SrStorage};
+use crate::output_files::RunFiles;
 use crate::{reducer::Reducer, ExpertModeData, VmcOptimizationState};
 use std::io;
 use std::{cell::RefCell, rc::Rc};
@@ -233,8 +233,18 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
     // CG needs only the leading means and second moments, even when OO has
     // enough space for the full direct solver matrix.
     let (oo, ho) = mode.moments(&state.sr_opt);
-    let mut variance: Vec<f64> = (offset..offset + full)
-        .map(|idx| oo.get(size + idx).unwrap_or(0.0) - oo.get(idx).unwrap_or(0.0).powi(2))
+    // A caller-supplied second column can be short. Preserve zero fill
+    // when recomputing the Slater variance after rescaling.
+    let moments = |pi: usize| {
+        let idx = pi + offset;
+        (
+            oo.get(idx).unwrap_or(0.0),
+            oo.get(size + idx).unwrap_or(0.0),
+        )
+    };
+    let mut variance: Vec<f64> = (0..full)
+        .map(moments)
+        .map(|(mean, second)| second - mean.powi(2))
         .collect();
     // stcopt_cg.c:58-65 rescales the moments, derivatives, stored samples
     // and Slater parameters. Keep the averaged inputs borrowed and unmodified.
@@ -245,50 +255,19 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
     };
     if let Some(r) = &rescale {
         for pi in r.components.clone() {
-            let idx = pi + offset;
+            let (mean, second) = moments(pi);
             // Rescale before subtracting the squared mean, as in C.
-            let mean = oo.at(idx) * r.o_ratio;
-            variance[pi] = oo.at(size + idx) * r.oo_ratio - mean.powi(2);
+            variance[pi] = second * r.oo_ratio - (mean * r.o_ratio).powi(2);
         }
         for value in &mut data.slater_params {
             *value /= r.o_ratio;
         }
     }
-    let (maximum, minimum) = if variance.iter().any(|v| v.is_nan()) {
-        (f64::NAN, f64::NAN)
-    } else {
-        (
-            variance.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            variance.iter().copied().fold(f64::INFINITY, f64::min),
-        )
-    };
-    let threshold = maximum * data.modpara.dsr_opt_red_cut;
-    let mut mapping = Vec::new();
-    let mut opt_cut = 0;
-    let mut diag_cut = 0;
-    for (pi, &v) in variance.iter().enumerate() {
-        if !super::component_is_optimized(data, mode.component(pi)) {
-            opt_cut += 1;
-        } else if v < threshold {
-            diag_cut += 1;
-        } else {
-            mapping.push(pi);
-        }
-    }
+    let (mapping, mut sr_info) = select_components(data, mode, SrStorage::Sampled, &variance);
     // C 1.5.0 skips the collective solver when every component is fixed or cut.
-    let sr_info = SrInfoRow {
-        n_para: n_para as i64,
-        n_smat: mapping.len() as i64,
-        opt_num: opt_cut,
-        cut_num: diag_cut,
-        s_diag_max: maximum,
-        s_diag_min: minimum,
-        r_max: 0.0,
-        i_max: -1,
-        cg_info: Some(0),
-    };
     if mapping.is_empty() {
         if root && !*warned_no_active {
+            let (opt_cut, diag_cut) = (sr_info.opt_num, sr_info.cut_num);
             eprintln!(
                 "warning: SR-CG has no active variational parameter ({opt_cut} of {full} \
                  parameter slots fixed by OptFlag, {diag_cut} removed by DSROptRedCut); \
@@ -463,13 +442,9 @@ pub(crate) fn stochastic_opt_cg_step<R: Reducer + ?Sized>(
         }
     }
     if let Some(files) = files {
-        let (r_max, imax) = super::largest_magnitude(&result.solution);
-        files.write_sr_info(&SrInfoRow {
-            r_max,
-            i_max: mapping[imax] as i64,
-            cg_info: Some(info),
-            ..sr_info
-        })?;
+        sr_info.cg_info = Some(info);
+        record_solution(&mut sr_info, mode, &mapping, &result.solution);
+        files.write_sr_info(&sr_info)?;
     }
     // stcopt_cg_impl.c:291-310: a non-finite increment skips the update and
     // returns 1 (the run then stops), or aborts with NSRCGAbortOnFail.

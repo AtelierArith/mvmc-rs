@@ -96,7 +96,8 @@ $$
 > - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:118`
 > - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:504`
 > - C の `DPOSV('U')` と同じく、求解には $S'$ の上三角を使います。オブザーバーが両三角を記録した後、`cholesky_solve` は対角を含む上三角を保持し、対角より下の部分を作業領域に使います。求解に失敗した場合、右辺は変わりません。
-> - Rust: `direct_sr_info` — `crates/mvmc-core/src/sr.rs:247`
+> - Rust: `select_components` — `crates/mvmc-core/src/sr.rs:150`
+> - Rust: `record_solution` — `crates/mvmc-core/src/sr.rs:297`
 > - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:314`
 > - 整合性: 実数と複素数で共通の `direct_step` が最適化対象を選び、`assemble_s_g` が $S'$ と $g$ を組み立てます。先頭の定数成分を実数では1個、複素数では2個飛ばします。実数モードの最大分散には、C が虚部に埋めるゼロも含めます。tenferro で $S'=LL^T$ と分解し、2回の三角求解を行います。分解が失敗すると、オブザーバーに最初の失敗位置を記録し、パラメータを維持します。求解に成功すると、直接法の行を `zvo_SRinfo.dat` に出力します（[9.4](09-output-files.md#94-ソルバー情報-zvo_srinfodat)）。
 
