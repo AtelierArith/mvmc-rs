@@ -269,20 +269,55 @@ impl IntervalSampler {
         let inv_len = w * slots.inv;
         let pf_len = w * slots.pf;
         with_raw_exec(backend, "mvmc.interval.prepare", |exec| {
-            // Both RawExec allocation helpers use tenferro 0.15 alloc_output,
-            // which zero-fills on this stream even when reusing device memory.
-            // Counters and any tables awaiting a rebuild start at zero.
             let ele = exec.alloc_bytes(w * slots.ele * 4)?;
             let occ = exec.alloc_bytes(w * slots.occ * 4)?;
-            let inv = exec.alloc_f64(inv_len)?;
-            let pf = exec.alloc_f64(pf_len)?;
+            // SAFETY: validate_host checked the electron and occupancy extents.
+            unsafe {
+                exec.upload(exec.ptr(&ele)?, host.ele)?;
+                exec.upload(exec.ptr(&occ)?, &occ_host)?;
+            }
+            // Every supplied table fills its entire tensor. upload_f64 owns
+            // the source through completion, including the temporary logs.
+            let (inv, pf, logip) = if source.supplied() {
+                let logs: Vec<_> = host
+                    .pf
+                    .chunks_exact(geom.nqp)
+                    .map(|pf| f64_log_ip(pf, host.weights))
+                    .collect();
+                (
+                    exec.upload_f64(host.inv)?,
+                    exec.upload_f64(host.pf)?,
+                    exec.upload_f64(&logs)?,
+                )
+            } else {
+                // Tables awaiting a device rebuild start at zero, even when
+                // tenferro reuses a previous allocation.
+                (
+                    exec.alloc_f64(inv_len)?,
+                    exec.alloc_f64(pf_len)?,
+                    exec.alloc_f64(w)?,
+                )
+            };
             let aw = exec.alloc_bytes(w * 4)?;
-            let logip = exec.alloc_f64(w)?;
-            let slater = exec.alloc_f64(layout.slater.max(1))?;
-            let weights = exec.alloc_f64(layout.weights)?;
+            // Empty BackFlow Slater and projection inputs keep a full
+            // logical FP64 sentinel, including its zero initialization.
+            let upload_or_sentinel = |values: &[f64]| {
+                if values.is_empty() {
+                    exec.alloc_f64(1)
+                } else {
+                    exec.upload_f64(values)
+                }
+            };
+            let slater = upload_or_sentinel(host.slater)?;
+            let weights = exec.upload_f64(host.weights)?;
             let gutz = exec.alloc_bytes(geom.nsite * 4)?;
             let jast = exec.alloc_bytes(layout.jast * 4)?;
-            let params = exec.alloc_f64(geom.nproj.max(1))?;
+            // SAFETY: validate_host checked both projection maps.
+            unsafe {
+                exec.upload(exec.ptr(&gutz)?, host.gutz)?;
+                exec.upload(exec.ptr(&jast)?, host.jast)?;
+            }
+            let params = upload_or_sentinel(host.params)?;
             let tape = exec.alloc_bytes((layout.tape_words * 4).max(1))?;
             let hop_off = exec.alloc_bytes(w * 4)?;
             let hops_done = exec.alloc_bytes(w * 4)?;
@@ -294,26 +329,6 @@ impl IntervalSampler {
             let pfinv_out = exec.alloc_f64(inv_len)?;
             let pfinv_pf = exec.alloc_f64(pf_len)?;
             let pfinv_st = exec.alloc_bytes(layout.planes * 4)?;
-            // SAFETY: validate_host checked all uploaded slices against this layout.
-            unsafe {
-                exec.upload(exec.ptr(&ele)?, host.ele)?;
-                exec.upload(exec.ptr(&occ)?, &occ_host)?;
-                if source.supplied() {
-                    let logip_host: Vec<_> = host
-                        .pf
-                        .chunks_exact(geom.nqp)
-                        .map(|pf| f64_log_ip(pf, host.weights))
-                        .collect();
-                    exec.upload(exec.ptr(&inv)?, host.inv)?;
-                    exec.upload(exec.ptr(&pf)?, host.pf)?;
-                    exec.upload(exec.ptr(&logip)?, &logip_host)?;
-                }
-                exec.upload(exec.ptr(&slater)?, host.slater)?;
-                exec.upload(exec.ptr(&weights)?, host.weights)?;
-                exec.upload(exec.ptr(&gutz)?, host.gutz)?;
-                exec.upload(exec.ptr(&jast)?, host.jast)?;
-                exec.upload(exec.ptr(&params)?, host.params)?;
-            }
             Ok(Self {
                 geom,
                 slots,
