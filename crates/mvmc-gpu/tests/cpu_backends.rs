@@ -180,6 +180,29 @@ fn zero_and_nan_planes_report_status_and_isolate_failures() {
 }
 
 #[test]
+fn cpu_pfapack_rejects_overflowing_inverse_with_finite_pfaffian() {
+    // Pf = 2^-31, but the reciprocal scale of the paired pivot
+    // makes |inv[2,3]| = 2^1031. Preserve Pf and clear the bad plane.
+    let p = f64::MIN_POSITIVE / 256.;
+    let large = 2_f64.powi(1000);
+    let mut a = [0.; 16];
+    for (i, j, value) in [(0, 1, large), (0, 2, large), (1, 3, p / 2.), (2, 3, p)] {
+        a[i + j * 4] = value;
+        a[j + i * 4] = -value;
+    }
+    let real = pfaffian_inverse_batched(&Backend::CpuPfapack, &a, 4, 1, 1).unwrap();
+    let z = a.map(Complex64::from);
+    let complex = pfaffian_inverse_batched(&Backend::CpuPfapack, &z, 4, 1, 1).unwrap();
+    assert_eq!(real.status, [PlaneStatus::NonFinite]);
+    assert_eq!(complex.status, [PlaneStatus::NonFinite]);
+    let expected = 2_f64.powi(-31);
+    assert!((real.pf[0] - expected).abs() <= 4. * f64::EPSILON * expected);
+    assert!((complex.pf[0] - expected).norm() <= 4. * f64::EPSILON * expected);
+    assert!(real.inv.iter().all(|&x| x == 0.));
+    assert!(complex.inv.iter().all(|&z| z == Complex64::ZERO));
+}
+
+#[test]
 fn invalid_shapes_are_typed_errors() {
     let data = vec![0.0f64; 16];
     assert!(matches!(

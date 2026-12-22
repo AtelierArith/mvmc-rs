@@ -90,7 +90,7 @@ pub enum CalcMAllError {
         /// 1-based pivot row.
         info: usize,
     },
-    /// The Pfaffian or a recovered inverse entry was `NaN` or `±∞`.
+    /// The Pfaffian or an inverse entry was `NaN` or `±∞`.
     NonFinitePfaffian {
         /// QP plane that hit the error.
         qp: usize,
@@ -117,7 +117,7 @@ impl core::fmt::Display for CalcMAllError {
                 "calc_m_all: LTL zero pivot at qp={qp}, info={info} (1-based)"
             ),
             CalcMAllError::NonFinitePfaffian { qp } => {
-                write!(f, "calc_m_all: non-finite Pfaffian at qp={qp}")
+                write!(f, "calc_m_all: non-finite Pfaffian or inverse at qp={qp}")
             }
         }
     }
@@ -199,11 +199,10 @@ pub(crate) fn calc_m_all_real_native_info(
 
 /// C `CalculateMAll_real` INFO of a full rebuild of the sampler repair (#743).
 ///
-/// The planes are computed as [`calc_m_all_real`] computes them, but without its
-/// all-zero guard, which C does not have, and the status is C's: the pivot of a failed
-/// factorization or `qp - qp_start + 1` for a non-finite Pfaffian, of the lowest failing
-/// QP. The parallel path publishes nothing when a plane fails, the serial path the planes
-/// before it; the repair stops the run on any failure.
+/// This follows [`calc_m_all_real`] without its all-zero guard. The lowest failing
+/// QP supplies the pivot of a failed factorization or `qp - qp_start + 1` for
+/// a non-finite Pfaffian or inverse. On failure the parallel path publishes
+/// nothing and the serial path publishes preceding planes. The repair stops.
 pub(crate) fn calc_m_all_real_repair_info(
     ele_idx: &[i64],
     slater_elm: &SlaterElmFlat<f64>,
@@ -242,8 +241,8 @@ pub(crate) fn calc_m_all_real_repair_info(
 /// C `calculateMAll_child_real` of one component `qp` of the owned range
 /// `[qp_start, qp_end)`: rebuilds inverse plane `qp` and writes its Pfaffian into `pf`,
 /// leaving every other plane, the pad slots and `pf` itself (on failure) unchanged.
-/// Returns C's status: the pivot of a failed factorization, or `qp - qp_start + 1` for a
-/// non-finite Pfaffian.
+/// Returns the pivot of a failed factorization or `qp - qp_start + 1` for a
+/// non-finite Pfaffian or inverse.
 pub(crate) fn calc_m_all_real_component_info(
     ele_idx: &[i64],
     slater_elm: &SlaterElmFlat<f64>,
@@ -526,7 +525,7 @@ pub(crate) fn calc_m_all_complex_production(
 /// Native normal-complex validation status, without a Julia-only norm cutoff.
 ///
 /// INFO is the factorization's code, or owned-range-relative QP+1 for a
-/// nonfinite Pfaffian. Invalid Rust/input preconditions remain typed errors.
+/// nonfinite Pfaffian or inverse. Invalid Rust/input preconditions remain typed errors.
 /// This does not promise C's timing-dependent choice among concurrent errors.
 /// Validation uses the scalar QP path so failed calls retain the same ordered
 /// partial publication as C with OMP_NUM_THREADS=1, not all-chunk rollback.
@@ -936,23 +935,31 @@ fn recover_separator<T: Copy>(
     status: Result<(), usize>,
     a: &SqMat<'_, T>,
     usable: impl Fn(T) -> bool,
-) -> Result<bool, usize> {
-    status.map(|_| false).or_else(|info| {
+) -> Result<(), usize> {
+    status.or_else(|info| {
         let n = a.n();
         if n > 0 && n.is_multiple_of(2) && (0..n).step_by(2).all(|i| usable(a.get(i, i + 1))) {
-            Ok(true)
+            Ok(())
         } else {
             Err(info)
         }
     })
 }
 
-fn factor_real(
-    a: &mut SqMat<'_, f64>,
-    pivots: &mut [pfapack::PivotIndex1Based],
-) -> Result<(f64, bool), usize> {
-    let recovered = recover_separator(dsktf2(a, pivots), a, |x| x.is_finite() && x != 0.0)?;
-    Ok((utu2pfa_real(a, pivots), recovered))
+// A finite Pfaffian can accompany an overflowing inverse even with INFO=0
+// (#1438). Check each entry during the sampler's final sign change.
+fn finalize_inverse<T: Copy + std::ops::Neg<Output = T>, const NEGATIVE: bool>(
+    plane: &mut [T],
+    finite: impl Fn(T) -> bool,
+) -> bool {
+    let mut valid = true;
+    for x in plane {
+        if NEGATIVE {
+            *x = -*x;
+        }
+        valid &= finite(*x);
+    }
+    valid
 }
 
 fn invert_real<const FSZ: bool>(
@@ -1003,30 +1010,18 @@ fn rebuild_real_c<const NEGATIVE_INVERSE: bool>(
     ws: &mut PfaPackWorkspace,
 ) -> Result<f64, RealRebuildError> {
     ensure_workspace_real(ws, n_size);
-    let (pf_value, recovered) =
-        factor_real(&mut SqMat::new(plane, n_size), &mut ws.pivots[..n_size])
-            .map_err(RealRebuildError::ZeroPivot)?;
+    let mut a = SqMat::new(plane, n_size);
+    let pivots = &mut ws.pivots[..n_size];
+    recover_separator(dsktf2(&mut a, pivots), &a, |x| x.is_finite() && x != 0.)
+        .map_err(RealRebuildError::ZeroPivot)?;
+    let pf_value = utu2pfa_real(&a, pivots);
     if !pf_value.is_finite() {
         return Err(RealRebuildError::NonFinite(pf_value));
     }
 
-    {
-        let mut a = SqMat::new(&mut *plane, n_size);
-        let mut m_work = SqMat::new(&mut ws.m_work_real[..n_size * n_size], n_size);
-        utu2inv_real(
-            &mut a,
-            &ws.pivots[..n_size],
-            &mut ws.v_t_real[..n_size - 1],
-            &mut m_work,
-        );
-    }
-
-    if NEGATIVE_INVERSE {
-        for x in plane.iter_mut() {
-            *x = -*x;
-        }
-    }
-    if recovered && !plane.iter().all(|x| x.is_finite()) {
+    let mut m_work = SqMat::new(&mut ws.m_work_real[..n_size * n_size], n_size);
+    utu2inv_real(&mut a, pivots, &mut ws.v_t_real[..n_size - 1], &mut m_work);
+    if !finalize_inverse::<_, NEGATIVE_INVERSE>(plane, f64::is_finite) {
         return Err(RealRebuildError::NonFinite(pf_value));
     }
     Ok(pf_value)
@@ -1111,7 +1106,7 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
             return Ok(());
         }
     }
-    let (pf_value, recovered) = {
+    let pf_value = {
         let mut a = SqMat::new(&mut *plane, n_size);
         let result = if FSZ {
             zsktf2(&mut a, &mut ws.pivots[..n_size])
@@ -1120,9 +1115,9 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
         } else {
             zsktf2_turbo(&mut a, &mut ws.pivots[..n_size])
         };
-        let recovered = recover_separator(result, &a, |x| x.is_finite() && x != Complex64::ZERO)
+        recover_separator(result, &a, |x| x.is_finite() && x != Complex64::ZERO)
             .map_err(|info| CalcMAllError::ZeroPivot { qp, info })?;
-        (utu2pfa_complex(&a, &ws.pivots[..n_size]), recovered)
+        utu2pfa_complex(&a, &ws.pivots[..n_size])
     };
     // C matrix.c adds the two components on the ordinary path. That sum
     // can overflow even when both components and the inverse are finite (#1381).
@@ -1143,10 +1138,7 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
     }
 
     // `M_ZSCAL(&nsq, &minus_one, invM, &one)` -- final sign flip.
-    for z in plane.iter_mut() {
-        *z = -*z;
-    }
-    if recovered && !plane.iter().all(|x| x.is_finite()) {
+    if !finalize_inverse::<_, true>(plane, Complex64::is_finite) {
         return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
     *pf_slot = pf_value;
@@ -1509,6 +1501,65 @@ fn ensure_workspace_complex(ws: &mut PfaPackWorkspace, n_size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_pivot_checks_the_inverse_even_with_zero_info() {
+        // In both cases the full factorization has INFO=0. When p is
+        // paired, Pf=2^-31 but |inv[2,3]|=2^1031 cannot fit in f64.
+        // As a separator it needs the same bounded division, with Pf=1
+        // and a finite inverse. Check both signs and publication rules.
+        let p = f64::MIN_POSITIVE / 256.;
+        let large = 2_f64.powi(1000);
+        let mut ws = PfaPackWorkspace::new(4, PfaPackMode::Both);
+        for paired in [false, true] {
+            let mut input = [0.; 16];
+            let entries = if paired {
+                [(0, 1, large), (0, 2, large), (1, 3, p / 2.), (2, 3, p)]
+            } else {
+                [(0, 1, 1.), (0, 2, p), (1, 2, p / 2.), (2, 3, 1.)]
+            };
+            for (i, j, value) in entries {
+                input[i + j * 4] = value;
+                input[j + i * 4] = -value;
+            }
+            let expected = if paired {
+                Err(CalcMAllError::NonFinitePfaffian { qp: 3 })
+            } else {
+                Ok(())
+            };
+            let published = if paired { -42. } else { 1. };
+            let mut real = input;
+            let mut pf = -42.;
+            assert_eq!(
+                invert_real::<false>(3, &mut real, 4, &mut pf, &mut ws),
+                expected
+            );
+            assert!((pf - published).abs() <= 4. * f64::EPSILON);
+            for fsz in [false, true] {
+                let mut z = input.map(Complex64::from);
+                let mut pf = Complex64::from(-42.);
+                let status = if fsz {
+                    invert_complex::<false, true>(3, &mut z, 4, &mut pf, &mut ws)
+                } else {
+                    invert_complex::<true, false>(3, &mut z, 4, &mut pf, &mut ws)
+                };
+                assert_eq!(status, expected);
+                assert!((pf - published).norm() <= 4. * f64::EPSILON);
+            }
+            let batch = crate::batched_pfaffian::pfaffian_inverse_in_place(&mut input, 4, 1);
+            use crate::batched_pfaffian::PlaneOutcome;
+            if paired {
+                assert_eq!(batch.outcome, [PlaneOutcome::NonFinite]);
+                let value = 2_f64.powi(-31);
+                assert!((batch.pf[0] - value).abs() <= 4. * f64::EPSILON * value);
+                assert!(input.iter().all(|&x| x == 0.));
+            } else {
+                assert_eq!(batch.outcome, [PlaneOutcome::Ok]);
+                assert!((input[4] + 1.).abs() <= 4. * f64::EPSILON);
+                assert!((real[4] - 1.).abs() <= 4. * f64::EPSILON);
+            }
+        }
+    }
 
     #[test]
     fn full_skew_checks_every_paired_pivot_after_a_zero_separator() {

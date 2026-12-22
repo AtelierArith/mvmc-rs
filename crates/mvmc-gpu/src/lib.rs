@@ -9,7 +9,7 @@
 //!   see the sign flip in `mvmc_core::pfaffian::calc_m_all_child_real`, which is applied by
 //!   the caller and not here),
 //! * `status[p]`: [`PlaneStatus`], with the pfapack semantics (`dsktf2`/`zsktf2` `INFO > 0`
-//!   is [`PlaneStatus::ZeroPivot`], a non-finite Pfaffian is [`PlaneStatus::NonFinite`]).
+//!   is [`PlaneStatus::ZeroPivot`], a non-finite Pfaffian or inverse is [`PlaneStatus::NonFinite`]).
 //!
 //! For `status != Ok` the inverse plane is zero-filled; a zero-pivot plane reports `pf = 0`
 //! (pfapack's `pfaffian_ltl` contract) and a non-finite plane reports the computed value.
@@ -38,14 +38,14 @@ pub use scalar::PfScalar;
 /// Per-plane outcome, mirroring pfapack and `CalcMAllError`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaneStatus {
-    /// Factorization succeeded and the Pfaffian is finite.
+    /// Factorization succeeded and the Pfaffian and inverse are finite.
     Ok,
     /// `dsktf2`/`zsktf2` found an exactly zero pivot column (`INFO > 0`, 1-based row).
     ZeroPivot {
         /// The 1-based row reported by pfapack (the first zero column met, scanning from `n`).
         row: usize,
     },
-    /// The Pfaffian is not finite.
+    /// The Pfaffian or an inverse entry is not finite.
     NonFinite,
 }
 
@@ -171,10 +171,18 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             status: Vec::new(),
         });
     }
-    let (pf, inv, status) = match backend {
+    let (pf, mut inv, mut status) = match backend {
         Backend::CpuPfapack => cpu::run(planes, n, count),
         Backend::TenferroNative => tenferro_native::run(planes, n, count)?,
     };
+    // A bounded pivot can recover a finite Pfaffian even when its
+    // inverse exceeds the representable range (#1438).
+    for (plane, outcome) in inv.chunks_exact_mut(n * n).zip(&mut status) {
+        if *outcome == PlaneStatus::Ok && !plane.iter().all(|x| x.finite()) {
+            *outcome = PlaneStatus::NonFinite;
+            plane.fill(T::zero_value());
+        }
+    }
     Ok(BatchedPfaffian {
         n,
         nqp,

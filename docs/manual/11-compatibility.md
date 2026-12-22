@@ -130,6 +130,8 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 
 22. **Complex Pfaffians near the floating-point limit** (#1381). C 1.5.0 can reject a successful factorization when the sum of the real and imaginary parts overflows. Rust checks each component separately in both normal and FSZ rebuilds. A NaN or infinity in either component still causes failure. [Julia-mVMC#145](https://github.com/tmisawa/Julia-mVMC/issues/145)
 
+23. **Overflowing pivot reciprocals** (#1438). A C 1.5.0 three-move update can return NaN for a finite Pfaffian. Rust's upper-triangle PfaPack path divides the pivot column directly when the reciprocal overflows. An unrepresentable inverse still causes failure when requested. [Julia-mVMC#147](https://github.com/tmisawa/Julia-mVMC/issues/147)
+
 ## 11.6 What this manual did not verify
 
 MPI execution (no launcher was available), macOS behaviour, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,
