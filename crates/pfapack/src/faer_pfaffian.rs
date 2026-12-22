@@ -70,11 +70,38 @@ impl ComplexPfaffianWorkspace {
     }
 }
 
+// For one skew pair, |Aij (A^-1)ji| is the relative sensitivity of Pf(A)
+// to that entry. After O(n) elimination steps a single term at 1/(n eps)
+// can amplify rounding to order one, even when colmat returns finite values.
+// Fall back to the C order in that regime (#1437). Unlike a global norm
+// product, this leaves independent pairs with widely different scales alone.
+fn sensitive_pair<T: Copy>(
+    n: usize,
+    lower: &[T],
+    inverse: &[T],
+    sensitivity: impl Fn(T, T) -> f64,
+) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let limit = 1.0 / (n as f64 * f64::EPSILON);
+    lower
+        .chunks_exact(n)
+        .zip(inverse.chunks_exact(n))
+        .enumerate()
+        .any(|(j, (a, b))| {
+            a[j + 1..]
+                .iter()
+                .zip(&b[j + 1..])
+                .any(|(&x, &y)| sensitivity(x, y) >= limit)
+        })
+}
+
 // The provider retains paired factors and uses its triangular inverse/GEMM.
 // One reusable scratch allocation covers the complete rebuild; no second
 // factorization, inverse skew projection or team construction is needed.
 macro_rules! inverse_workspace {
-    ($name:ident, $scalar:ty) => {
+    ($name:ident, $scalar:ty, $sensitivity:expr) => {
         /// Reusable sequential colmat workspace for a Pfaffian and true inverse.
         ///
         /// Pfaffian and inverse share a panelized skew factorization.
@@ -101,6 +128,8 @@ macro_rules! inverse_workspace {
             /// Compute Pf(A) and A^-1 from the strict lower triangle.
             /// Both buffers are compact column-major with n*n entries.
             /// The input is preserved. The output is unspecified on error.
+            /// A pair sensitive to order-one roundoff returns `NumericalFailure`
+            /// so the sampler can recover in the C upper-triangle order.
             pub fn compute(
                 &mut self,
                 a: &[$scalar],
@@ -109,12 +138,16 @@ macro_rules! inverse_workspace {
                 let n = self.n;
                 assert_eq!(a.len(), n * n);
                 assert_eq!(out.len(), n * n);
-                pfaffian_inverse(
+                let pf = pfaffian_inverse(
                     MatRef::from_column_major_slice(a, n, n),
                     MatMut::from_column_major_slice_mut(out, n, n),
                     Par::Seq,
                     MemStack::new(&mut self.memory),
-                )
+                )?;
+                if sensitive_pair(n, a, out, $sensitivity) {
+                    return Err(PfaffianError::NumericalFailure);
+                }
+                Ok(pf)
             }
 
             /// Return Pf(A) and replace A with A^-1, negated for the sampler.
@@ -192,8 +225,18 @@ macro_rules! inverse_workspace {
     };
 }
 
-inverse_workspace!(RealPfaffianInverseWorkspace, f64);
-inverse_workspace!(ComplexPfaffianInverseWorkspace, Complex64);
+inverse_workspace!(RealPfaffianInverseWorkspace, f64, |x: f64, y: f64| (x * y)
+    .abs());
+inverse_workspace!(
+    ComplexPfaffianInverseWorkspace,
+    Complex64,
+    |x: Complex64, y: Complex64| {
+        // |x| <= sqrt(2) max(|Re x|, |Im x|). Scale after multiplying since
+        // either individual modulus may exceed f64::MAX even on a unit pair.
+        let scale = |z: Complex64| z.re.abs().max(z.im.abs());
+        2.0 * (scale(x) * scale(y))
+    }
+);
 
 #[cfg(test)]
 mod tests {

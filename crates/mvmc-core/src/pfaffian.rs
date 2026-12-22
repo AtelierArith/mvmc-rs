@@ -1672,6 +1672,93 @@ mod tests {
         }
     }
 
+    // Expanding along row zero leaves Pf = (1*4 - 1*z - 2*2) = -z.
+    // Independent unit pairs take the matrix across both provider cutovers.
+    // See c_toolbox/pfaffian_condition for the independent C check.
+    fn cancelling_pairs<T: From<f64>>(n: usize, z: T) -> impl Iterator<Item = (usize, usize, T)> {
+        [
+            (0, 3, 1.0.into()),
+            (1, 2, 1.0.into()),
+            (1, 4, 1.0.into()),
+            (1, 5, (-2.0).into()),
+            (2, 4, 2.0.into()),
+            (2, 5, z),
+            (4, 5, 4.0.into()),
+        ]
+        .into_iter()
+        .chain((6..n).step_by(2).map(|i| (i, i + 1, 1.0.into())))
+    }
+
+    #[test]
+    fn real_rebuild_recovers_a_finite_inaccurate_pivot_before_publication() {
+        // Lower panel order rounds (2 + z/2) - 2 up by one third.
+        let z = 6.0 * f64::EPSILON;
+        for n in [6, 128, 130] {
+            let mut ws = PfaPackWorkspace::new(n, PfaPackMode::Both);
+            let mut plane = vec![0.; n * n];
+            for (i, j, x) in cancelling_pairs(n, z) {
+                plane[i + j * n] = x;
+                plane[j + i * n] = -x;
+            }
+            #[cfg(feature = "faer-pfaffian")]
+            if n >= REAL_COLMAT_MIN {
+                let input = plane.clone();
+                assert!(faer_rebuild_real::<true>(&mut plane, n, &mut ws).is_none());
+                assert_eq!(plane, input);
+            }
+            let Ok(pf) = rebuild_real::<true>(&mut plane, n, &mut ws) else {
+                panic!("real rebuild rejected an invertible {n} by {n} matrix");
+            };
+            // The upper update cancels exactly. The inverse needs one division.
+            let tol = 8.0 * f64::EPSILON;
+            assert!((pf + z).abs() <= tol * z);
+            assert!((plane[1 + 2 * n] * z + 4.0).abs() <= tol * 4.0);
+        }
+    }
+
+    #[test]
+    fn normal_and_fsz_recover_finite_but_inaccurate_combined_pfaffians() {
+        // Lower panel order loses Re(z) in (2 + z/2) - 2.
+        let z = Complex64::new(f64::EPSILON, 0.5 * f64::EPSILON);
+        for n in [6, 64, 66, 128] {
+            let ne = n / 2;
+            let sites: Vec<_> = (0..n).map(|i| (i % ne) as i64).collect();
+            let spins: Vec<_> = (0..n).map(|i| (i / ne) as i64).collect();
+            let mut slater = SlaterElmFlat::zeros(1, ne);
+            for (i, j, edge) in cancelling_pairs(n, z) {
+                slater.set(0, i, j, edge);
+                slater.set(0, j, i, -edge);
+            }
+            for fsz in [false, true] {
+                let pool = ThreadedPfaPackWorkspace::new(n, 1);
+                let mut inv = InvMColMajor::zeros(1, ne);
+                let mut pf = [Complex64::ZERO];
+                if fsz {
+                    calc_m_all_fsz_complex(
+                        &sites, &spins, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                    )
+                    .unwrap();
+                } else {
+                    let info = calc_m_all_complex_native_info(
+                        &sites, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                    )
+                    .unwrap();
+                    assert_eq!(info, 0);
+                }
+                // The first pivot update cancels exactly in upper order.
+                // Scale each inverse check by z to avoid a large absolute bound.
+                let tol = 8.0 * f64::EPSILON;
+                assert!(
+                    (pf[0] + z).norm() <= tol * z.norm(),
+                    "n={n}, fsz={fsz}, pf={pf:?}"
+                );
+                assert!((inv.get(0, 1, 2) * z + 4.0).norm() <= tol * 4.0);
+                assert!((inv.get(0, 2, 1) * z - 4.0).norm() <= tol * 4.0);
+                assert!((inv.get(0, 0, 3) - 1.0).norm() <= tol);
+            }
+        }
+    }
+
     #[test]
     fn normal_and_fsz_accept_finite_pfaffians_with_overflowing_component_sum() {
         // Independent skew pairs give Pf = (1 + i) * 2^1023, either in one
