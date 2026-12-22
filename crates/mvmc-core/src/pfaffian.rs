@@ -42,7 +42,6 @@ use pfapack::{
     dsktf2, utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real,
     zsktf2, zsktf2_c_compat, zsktf2_turbo, SqMat,
 };
-use rayon::prelude::*;
 
 use crate::state::{
     InvMColMajor, PfaPackMode, PfaPackWorkspace, SlaterElmFlat, SlaterMatrixData,
@@ -54,6 +53,9 @@ use crate::state::{
 /// `max_abs2 < 1e-14^2` guard in `calculate_m_all_child_fcmp!`.
 const MIN_ABS2: f64 = 1.0e-28;
 
+/// Number of spin-adjusted Slater indices that fit in the local gather buffer.
+const INLINE_SITES: usize = 256;
+
 /// Per-QP outcome surfaced by [`calc_m_all_real`] / [`calc_m_all_complex`].
 ///
 /// The Julia kernels return a single `Int` info code; we keep the same
@@ -61,16 +63,16 @@ const MIN_ABS2: f64 = 1.0e-28;
 /// have to memorise the numeric meaning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalcMAllError {
-    /// Checked native-normal input/storage precondition, not numeric INFO.
+    /// Checked input/storage precondition, not numeric INFO.
     InputShape {
         /// Invalid shape or range description.
         reason: &'static str,
     },
-    /// `ele_idx` produced an `rsi` (or `rsj`) outside `[0, 2*n_site)`.
+    /// An invalid site or spin was used to construct `rsi` or `rsj`.
     SiteOutOfRange {
         /// QP plane that hit the error.
         qp: usize,
-        /// Offending `rsi` / `rsj` site index.
+        /// Spin-adjusted site index, saturated on overflow for FSZ.
         site: i64,
     },
     /// Reconstructed `inv_m` was numerically zero before LTL
@@ -99,7 +101,7 @@ impl core::fmt::Display for CalcMAllError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CalcMAllError::InputShape { reason } => {
-                write!(f, "calc_m_all: invalid native-normal shape: {reason}")
+                write!(f, "calc_m_all: invalid input shape: {reason}")
             }
             CalcMAllError::SiteOutOfRange { qp, site } => {
                 write!(
@@ -339,93 +341,128 @@ fn calc_m_all_real_with_status<const NATIVE_STATUS: bool, const PARALLEL: bool>(
 
     run_staged_planes(
         &STAGE_REAL,
-        inv_m,
-        pf_m,
-        qp_start,
-        qp_end,
+        qp_start..qp_end,
         n_size * n_size,
         pool,
-        &observed,
+        true,
         |qp, plane, pf_slot, ws| {
+            let _entry = observed.enter_item();
             calc_m_all_plane_real::<NATIVE_STATUS>(
                 qp, ele_idx, slater_elm, plane, pf_slot, n_site, n_elec, ws,
             )
         },
-    )
+    )?
+    .publish(inv_m, pf_m);
+    Ok(())
 }
+
+type PlaneCache<T> = std::cell::RefCell<(Vec<T>, Vec<T>)>;
 
 thread_local! {
-    /// Reusable staging planes of the parallel real kernel (grown once, never shrunk).
-    static STAGE_REAL: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Reusable staging planes of the parallel complex kernel.
-    static STAGE_COMPLEX: std::cell::RefCell<Vec<Complex64>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static STAGE_REAL: PlaneCache<f64> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static STAGE_COMPLEX: PlaneCache<Complex64> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// Parallel QP kernel with the worker-local publication boundary of the serial-vs-pooled
-/// contract: every plane is computed into a staging window (one producer per plane, disjoint
-/// windows, no per-region allocation: the staging buffer is reused across calls), and the
-/// staged planes and Pfaffians are copied into `inv_m` / `pf_m` only if every plane succeeded
-/// (`threaded_issue182` pins that a failing parallel region leaves the table untouched).
-#[allow(clippy::too_many_arguments)]
+/// Compact, unpublished results for one QP range, with no inverse padding.
+/// Real FSZ can hold the complex stage until the real shadow has also succeeded.
+struct StagedPlanes<T: 'static> {
+    cache: &'static std::thread::LocalKey<PlaneCache<T>>,
+    matrices: Vec<T>,
+    pfaffians: Vec<T>,
+    start: usize,
+    plane_len: usize,
+    parallel: bool,
+}
+
+impl<T> Drop for StagedPlanes<T> {
+    fn drop(&mut self) {
+        // Reuse both allocations even if this stage or a later one failed.
+        self.cache.set((
+            std::mem::take(&mut self.matrices),
+            std::mem::take(&mut self.pfaffians),
+        ));
+    }
+}
+
+impl<T: tenferro_tensor::TensorScalar> StagedPlanes<T> {
+    fn publish(self, inv_m: &mut InvMColMajor<T>, pf_m: &mut [T]) {
+        let start = self.start;
+        let count = self.pfaffians.len();
+        pf_m[start..start + count].copy_from_slice(&self.pfaffians);
+        let stride = inv_m.qp_stride();
+        let len = self.plane_len;
+        debug_assert_eq!(len + 1, stride);
+        let table = &mut inv_m.as_mut_slice()[start * stride..(start + count) * stride];
+        let copy_plane = |j: usize, window: &mut [T]| {
+            window[..len].copy_from_slice(&self.matrices[j * len..(j + 1) * len]);
+        };
+        if self.parallel {
+            // Keep the compute partition so each worker publishes its own planes.
+            crate::threading::par_chunks_mut(table, stride, copy_plane);
+        } else {
+            for (j, window) in table.chunks_mut(stride).enumerate() {
+                copy_plane(j, window);
+            }
+        }
+    }
+}
+
+/// Compute into disjoint, range-local windows. The kernel receives the global
+/// QP index for Slater reads and diagnostics. Only the caller publishes results.
 fn run_staged_planes<T>(
-    stage: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>,
-    inv_m: &mut InvMColMajor<T>,
-    pf_m: &mut [T],
-    qp_start: usize,
-    qp_end: usize,
+    cache: &'static std::thread::LocalKey<PlaneCache<T>>,
+    range: std::ops::Range<usize>,
     plane_len: usize,
     pool: &ThreadedPfaPackWorkspace,
-    observed: &crate::threading::KernelObservation,
+    parallel: bool,
     kernel: impl Fn(usize, &mut [T], &mut T, &mut PfaPackWorkspace) -> Result<(), CalcMAllError> + Sync,
-) -> Result<(), CalcMAllError>
+) -> Result<StagedPlanes<T>, CalcMAllError>
 where
-    T: tenferro_tensor::TensorScalar + Default + Copy + Send,
+    T: tenferro_tensor::TensorScalar + Default,
 {
-    let count = qp_end - qp_start;
-    pool.ensure_capacity(crate::threading::inner_worker_count(count));
-    let mut staging = stage.take();
-    if staging.len() < count * plane_len {
-        staging.resize(count * plane_len, T::default());
-    }
-    let mut pf_stage = vec![T::default(); count];
-    let results: Vec<Result<(), CalcMAllError>> = {
-        let items: Vec<std::sync::Mutex<(&mut [T], &mut T)>> = staging[..count * plane_len]
-            .chunks_mut(plane_len)
-            .zip(pf_stage.iter_mut())
-            .map(std::sync::Mutex::new)
-            .collect();
-        crate::threading::static_blocks(count, |first, last| {
+    let count = range.len();
+    let start = range.start;
+    let (mut matrices, mut pfaffians) = cache.take();
+    matrices.resize(count * plane_len, T::default());
+    pfaffians.resize(count, T::default());
+    let mut stage = StagedPlanes {
+        cache,
+        matrices,
+        pfaffians,
+        start,
+        plane_len,
+        parallel,
+    };
+    let planes = stage
+        .matrices
+        .chunks_exact_mut(plane_len)
+        .zip(&mut stage.pfaffians);
+    if parallel {
+        pool.ensure_capacity(crate::threading::inner_worker_count(count));
+        let items: Vec<_> = planes.map(std::sync::Mutex::new).collect();
+        let results = crate::threading::static_blocks(count, |first, last| {
             let mut ws = pool.take();
             let result = (first..last).try_for_each(|j| {
-                let _entry = observed.enter_item();
                 let mut guard = items[j].lock().unwrap();
                 let (plane, pf_slot) = &mut *guard;
-                kernel(qp_start + j, plane, pf_slot, &mut ws)
+                kernel(start + j, plane, pf_slot, &mut ws)
             });
             pool.release(ws);
             result
-        })
-    };
-    // Blocks are ordered and contiguous, so the first failing block holds the lowest failing
-    // QP, the error the serial loop reports.
-    let outcome: Result<(), CalcMAllError> = results.into_iter().collect();
-    if outcome.is_ok() {
-        pf_m[qp_start..qp_end].copy_from_slice(&pf_stage);
-        // Publish with the compute partition, so each worker copies the planes it just
-        // produced (still in its cache) and the next per-QP region finds them there.
-        // `InvMColMajor` stores each `n_size^2` plane followed by one pad slot.
-        let stride = inv_m.qp_stride();
-        debug_assert_eq!(plane_len + 1, stride);
-        let table = &mut inv_m.as_mut_slice()[qp_start * stride..];
-        let table_len = (count * stride).min(table.len());
-        let staged = &staging[..count * plane_len];
-        crate::threading::par_chunks_mut(&mut table[..table_len], stride, |j, window| {
-            window[..plane_len].copy_from_slice(&staged[j * plane_len..(j + 1) * plane_len]);
         });
+        // Blocks are ordered and contiguous. Select the lowest failing QP
+        // after every worker has returned its workspace.
+        results.into_iter().collect::<Result<(), _>>()?;
+    } else {
+        let mut ws = pool.take();
+        let result = range
+            .zip(planes)
+            .try_for_each(|(qp, (plane, pf_slot))| kernel(qp, plane, pf_slot, &mut ws));
+        pool.release(ws);
+        result?;
     }
-    stage.set(staging);
-    outcome
+    Ok(stage)
 }
 
 /// Complex `calculate_m_all` over the half-open QP range `[qp_start, qp_end)`.
@@ -635,25 +672,27 @@ fn calc_m_all_complex_with_kernel<const C_COMPAT: bool, const NATIVE_STATUS: boo
 
     run_staged_planes(
         &STAGE_COMPLEX,
-        inv_m,
-        pf_m,
-        qp_start,
-        qp_end,
+        qp_start..qp_end,
         n_size * n_size,
         pool,
-        &observed,
+        true,
         |qp, plane, pf_slot, ws| {
+            let _entry = observed.enter_item();
             calc_m_all_plane_complex::<C_COMPAT, NATIVE_STATUS>(
                 qp, ele_idx, slater_elm, plane, pf_slot, n_site, n_elec, ws,
             )
         },
-    )
+    )?
+    .publish(inv_m, pf_m);
+    Ok(())
 }
 
 /// Complex FSZ `calculate_m_all_fsz!` over `[qp_start, qp_end)`.
 ///
 /// Unlike [`calc_m_all_complex`], electron spin is read from `ele_spn[mi]`
-/// instead of deriving it from `mi / n_elec`.
+/// instead of deriving it from `mi / n_elec`. Invalid QP ranges or mismatched
+/// matrix and electron dimensions return [`CalcMAllError::InputShape`] before
+/// changing either output.
 pub fn calc_m_all_fsz_complex(
     ele_idx: &[i64],
     ele_spn: &[i64],
@@ -666,100 +705,18 @@ pub fn calc_m_all_fsz_complex(
     n_elec: usize,
     pool: &ThreadedPfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
-    let n_size = 2 * n_elec;
-    debug_assert!(qp_start <= qp_end);
-    debug_assert!(qp_end <= slater_elm.n_qp_full());
-    debug_assert!(qp_end <= inv_m.n_qp_full());
-    debug_assert!(pf_m.len() >= qp_end);
-    debug_assert_eq!(ele_idx.len(), n_size);
-    debug_assert_eq!(ele_spn.len(), n_size);
-    debug_assert_eq!(inv_m.n_size(), n_size);
-    debug_assert_eq!(slater_elm.n_site2(), 2 * n_site);
-
-    // Julia computes into workspace planes, then publishes the entire range
-    // only after every Pfaffian is finite. Failed initialization retries must
-    // not publish a partly calculated inverse or Pfaffian table.
-    if qp_start == qp_end {
-        return Ok(());
-    }
-    let mut inv_temp = InvMColMajor::zeros(qp_end, n_elec);
-    let mut pf_temp = vec![Complex64::default(); qp_end];
-    let parallel =
-        crate::threading::inner_parallel_work_cold(qp_end - qp_start, pfaffian_qp_cost_ns(n_size));
-    let _scope = crate::threading::profile_scope(parallel, qp_end - qp_start);
-    let observed = crate::threading::observe_kernel(crate::threading::ObservedWork::Qp, parallel);
-    if parallel {
-        let workers = crate::threading::inner_worker_count(qp_end - qp_start);
-        pool.ensure_capacity(workers);
-        let chunk = (qp_end - qp_start).div_ceil(workers);
-        let ranges: Vec<_> = (qp_start..qp_end)
-            .step_by(chunk)
-            .map(|start| (start, (start + chunk).min(qp_end)))
-            .collect();
-        let chunks: Vec<Result<_, CalcMAllError>> = crate::threading::install_inner(|| {
-            ranges
-                .into_par_iter()
-                .map(|(start, end)| {
-                    let mut ws = pool.take();
-                    let mut inverse = InvMColMajor::zeros(end, n_elec);
-                    let mut pf = vec![Complex64::default(); end];
-                    let result = (start..end).try_for_each(|qp| {
-                        let _entry = observed.enter_item();
-                        calc_m_all_child_fsz_complex(
-                            qp,
-                            ele_idx,
-                            ele_spn,
-                            slater_elm,
-                            &mut inverse,
-                            &mut pf[qp],
-                            n_site,
-                            n_elec,
-                            &mut ws,
-                        )
-                    });
-                    pool.release(ws);
-                    result.map(|()| (start, end, inverse, pf))
-                })
-                .collect()
-        });
-        // Collect every chunk in indexed order before selecting the first
-        // error serially. Rayon Result collection alone can choose any error.
-        let chunks: Result<Vec<_>, CalcMAllError> = chunks.into_iter().collect();
-        // Nothing is published if any worker fails.
-        for (start, end, inverse, pf) in chunks? {
-            pf_temp[start..end].copy_from_slice(&pf[start..end]);
-            for qp in start..end {
-                inv_temp
-                    .qp_matrix_slice_mut(qp)
-                    .copy_from_slice(inverse.qp_matrix_slice(qp));
-            }
-        }
-    } else {
-        let mut ws = pool.take();
-        let result = (qp_start..qp_end).try_for_each(|qp| {
-            let _entry = observed.enter_item();
-            calc_m_all_child_fsz_complex(
-                qp,
-                ele_idx,
-                ele_spn,
-                slater_elm,
-                &mut inv_temp,
-                &mut pf_temp[qp],
-                n_site,
-                n_elec,
-                &mut ws,
-            )
-        });
-        pool.release(ws);
-        result?;
-    }
-    for qp in qp_start..qp_end {
-        inv_m
-            .qp_matrix_slice_mut(qp)
-            .copy_from_slice(inv_temp.qp_matrix_slice(qp));
-        pf_m[qp] = pf_temp[qp];
-    }
-    Ok(())
+    calc_m_all_fsz(
+        ele_idx,
+        ele_spn,
+        slater_elm,
+        inv_m,
+        pf_m,
+        None,
+        qp_start..qp_end,
+        n_site,
+        n_elec,
+        pool,
+    )
 }
 
 /// Real FSZ `CalculateMAll_fsz_real` over `[qp_start, qp_end)`.
@@ -786,123 +743,117 @@ pub fn calc_m_all_fsz_real(
     n_elec: usize,
     pool: &ThreadedPfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
-    assert!(qp_start <= qp_end && qp_end <= matrix.pf_m_real.len());
-    assert!(qp_end <= matrix.inv_m_real.n_qp_full());
-    assert_eq!(matrix.inv_m_real.n_size(), 2 * n_elec);
-    let stride = matrix.inv_m.qp_stride();
-    let backup_pf = matrix.pf_m[qp_start..qp_end].to_vec();
-    let backup_inv = matrix.inv_m.as_slice()[qp_start * stride..qp_end * stride].to_vec();
-    calc_m_all_fsz_complex(
+    calc_m_all_fsz(
         ele_idx,
         ele_spn,
         &matrix.slater_elm,
         &mut matrix.inv_m,
         &mut matrix.pf_m,
-        qp_start,
-        qp_end,
+        Some((&mut matrix.inv_m_real, &mut matrix.pf_m_real)),
+        qp_start..qp_end,
         n_site,
         n_elec,
         pool,
-    )?;
-    let real = if qp_start == qp_end {
-        Ok(None)
-    } else {
-        calc_m_all_fsz_real_kernel(
-            ele_idx,
-            ele_spn,
-            &matrix.slater_elm,
-            qp_start,
-            qp_end,
-            n_site,
-            n_elec,
-            pool,
-        )
-        .map(Some)
-    };
-    let (inv_temp, pf_temp) = match real {
-        Ok(Some(published)) => published,
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            matrix.pf_m[qp_start..qp_end].copy_from_slice(&backup_pf);
-            matrix.inv_m.as_mut_slice()[qp_start * stride..qp_end * stride]
-                .copy_from_slice(&backup_inv);
-            return Err(error);
-        }
-    };
-    for qp in qp_start..qp_end {
-        matrix.pf_m_real[qp] = pf_temp[qp];
-        matrix
-            .inv_m_real
-            .qp_matrix_slice_mut(qp)
-            .copy_from_slice(inv_temp.qp_matrix_slice(qp));
-    }
-    Ok(())
+    )
 }
 
-/// Serial C real-FSZ kernel into temporaries; nothing is published on failure.
-fn calc_m_all_fsz_real_kernel(
+fn calc_m_all_fsz(
     ele_idx: &[i64],
     ele_spn: &[i64],
-    slater_elm: &SlaterElmFlat<Complex64>,
-    qp_start: usize,
-    qp_end: usize,
+    slater: &SlaterElmFlat<Complex64>,
+    inv_m: &mut InvMColMajor<Complex64>,
+    pf_m: &mut [Complex64],
+    real: Option<(&mut InvMColMajor<f64>, &mut [f64])>,
+    range: std::ops::Range<usize>,
     n_site: usize,
     n_elec: usize,
     pool: &ThreadedPfaPackWorkspace,
-) -> Result<(InvMColMajor<f64>, Vec<f64>), CalcMAllError> {
-    let mut inv_temp = InvMColMajor::<f64>::zeros(qp_end, n_elec);
-    let mut pf_temp = vec![0.0; qp_end];
-    let mut ws = pool.take();
-    let result = (qp_start..qp_end).try_for_each(|qp| {
-        calc_m_all_child_fsz_real(
-            qp,
-            ele_idx,
-            ele_spn,
-            slater_elm,
-            &mut inv_temp,
-            &mut pf_temp[qp],
-            n_site,
-            n_elec,
-            &mut ws,
-        )
-    });
-    pool.release(ws);
-    result.map(|()| (inv_temp, pf_temp))
-}
-
-/// `calculateMAll_child_fsz_real` (`matrix.c:223-278`) on `creal(SlaterElm)`.
-fn calc_m_all_child_fsz_real(
-    qp: usize,
-    ele_idx: &[i64],
-    ele_spn: &[i64],
-    slater_elm: &SlaterElmFlat<Complex64>,
-    inv_m: &mut InvMColMajor<f64>,
-    pf_slot: &mut f64,
-    n_site: usize,
-    n_elec: usize,
-    ws: &mut PfaPackWorkspace,
 ) -> Result<(), CalcMAllError> {
-    let n_size = 2 * n_elec;
-    let n_site2 = 2 * n_site;
-    for msi in 0..n_size {
-        let rsi = ele_idx[msi] + ele_spn[msi] * (n_site as i64);
-        if rsi < 0 || rsi >= n_site2 as i64 {
-            return Err(CalcMAllError::SiteOutOfRange { qp, site: rsi });
-        }
-        for msj in 0..n_size {
-            let rsj = ele_idx[msj] + ele_spn[msj] * (n_site as i64);
-            if rsj < 0 || rsj >= n_site2 as i64 {
-                return Err(CalcMAllError::SiteOutOfRange { qp, site: rsj });
-            }
-            inv_m.set(
-                qp,
-                msj,
-                msi,
-                -slater_elm.get(qp, rsi as usize, rsj as usize).re,
-            );
-        }
+    // Validate both destinations before computing either stage. An oversized
+    // inverse would accept a partial plane, and a short complex output could
+    // fail after publishing the real shadow.
+    if range.start > range.end
+        || range.end > slater.n_qp_full()
+        || range.end > inv_m.n_qp_full()
+        || range.end > pf_m.len()
+        || real
+            .as_ref()
+            .is_some_and(|(inv, pf)| range.end > inv.n_qp_full() || range.end > pf.len())
+    {
+        return Err(CalcMAllError::InputShape {
+            reason: "FSZ QP range",
+        });
     }
-    invert_real::<true>(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
+    if range.is_empty() {
+        return Ok(());
+    }
+    // C 1.5.0 readdef.c:1507 rejects Ne=0 in canonical calculations.
+    // The FSZ child would pass LDA=0 to SKTRF for a nonempty QP range.
+    if n_elec == 0 {
+        return Err(CalcMAllError::InputShape {
+            reason: "FSZ requires at least one electron pair",
+        });
+    }
+    let n = inv_m.n_size();
+    if n_elec.checked_mul(2) != Some(n)
+        || n_site.checked_mul(2) != Some(slater.n_site2())
+        || ele_idx.len() != n
+        || ele_spn.len() != n
+        || real.as_ref().is_some_and(|(inv, _)| inv.n_size() != n)
+    {
+        return Err(CalcMAllError::InputShape {
+            reason: "FSZ electron/spin/slater/inverse dimensions",
+        });
+    }
+
+    // The spin-selected indices are shared by all QPs and both scalar types.
+    // Report bad sites inside the observed kernel at the original global QP.
+    let mut local = [0; INLINE_SITES];
+    let mut large;
+    let indices = if n <= INLINE_SITES {
+        &mut local[..n]
+    } else {
+        large = vec![0; n];
+        &mut large[..]
+    };
+    let sites = fsz_sites(ele_idx, ele_spn, n_site, indices);
+    let complex = {
+        let parallel =
+            crate::threading::inner_parallel_work_cold(range.len(), pfaffian_qp_cost_ns(n));
+        let _scope = crate::threading::profile_scope(parallel, range.len());
+        let observed =
+            crate::threading::observe_kernel(crate::threading::ObservedWork::Qp, parallel);
+        run_staged_planes(
+            &STAGE_COMPLEX,
+            range.clone(),
+            n * n,
+            pool,
+            parallel,
+            |qp, plane, pf, ws| {
+                let _entry = observed.enter_item();
+                assemble_inv_m_fsz(qp, sites, slater, plane, |z| -z)?;
+                invert_complex::<false, true>(qp, plane, n, pf, ws)
+            },
+        )?
+    };
+    if let Some((inv_real, pf_real)) = real {
+        // C's real shadow is serial and does not count as another observed QP
+        // region. Nothing has been published if either stage fails.
+        let shadow = run_staged_planes(
+            &STAGE_REAL,
+            range,
+            n * n,
+            pool,
+            false,
+            |qp, plane, pf, ws| {
+                assemble_inv_m_fsz(qp, sites, slater, plane, |z| -z.re)?;
+                invert_real::<true>(qp, plane, n, pf, ws)
+            },
+        )?;
+        shadow.publish(inv_real, pf_real);
+    }
+    complex.publish(inv_m, pf_m);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,26 +1153,6 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
     Ok(())
 }
 
-fn calc_m_all_child_fsz_complex(
-    qp: usize,
-    ele_idx: &[i64],
-    ele_spn: &[i64],
-    slater_elm: &SlaterElmFlat<Complex64>,
-    inv_m: &mut InvMColMajor<Complex64>,
-    pf_slot: &mut Complex64,
-    n_site: usize,
-    n_elec: usize,
-    ws: &mut PfaPackWorkspace,
-) -> Result<(), CalcMAllError> {
-    let n_size = 2 * n_elec;
-    let n_site2 = 2 * n_site;
-
-    assemble_inv_m_fsz_complex(
-        qp, ele_idx, ele_spn, slater_elm, inv_m, n_size, n_site, n_site2,
-    )?;
-    invert_complex::<false, true>(qp, inv_m.qp_matrix_slice_mut(qp), n_size, pf_slot, ws)
-}
-
 // Julia's FSZ native C++ inverse uses the platform complex division runtime.
 // GNU/Linux uses libgcc's Smith ratio; macOS ARM uses compiler-rt's FMA
 // quotient. Intel macOS retains its archived arithmetic for ordinary divisors.
@@ -1277,9 +1208,8 @@ pub(crate) fn assemble_inv_m_real_plane(
     // every index is in range the plane is the same; otherwise fall through to the
     // incremental loop below, which reports the first bad site after the same partial
     // writes as before.
-    const FAST_MAX: usize = 256;
-    if n_size <= FAST_MAX && ele_idx.len() >= n_size {
-        let mut cols = [0usize; FAST_MAX];
+    if n_size <= INLINE_SITES && ele_idx.len() >= n_size {
+        let mut cols = [0usize; INLINE_SITES];
         let mut valid = true;
         for msi in 0..n_size {
             let rsi = ele_idx[msi] + ((msi / ne) as i64) * (n_site as i64);
@@ -1372,32 +1302,40 @@ fn assemble_inv_m_complex_plane(
     Ok(())
 }
 
-fn assemble_inv_m_fsz_complex(
-    qp: usize,
+fn fsz_sites<'a>(
     ele_idx: &[i64],
     ele_spn: &[i64],
-    slater_elm: &SlaterElmFlat<Complex64>,
-    inv_m: &mut InvMColMajor<Complex64>,
-    n_size: usize,
     n_site: usize,
-    n_site2: usize,
-) -> Result<(), CalcMAllError> {
-    for msi in 0..n_size {
-        let ri = ele_idx[msi];
-        let si = ele_spn[msi];
-        let rsi = ri + si * (n_site as i64);
-        if rsi < 0 || rsi >= n_site2 as i64 {
-            return Err(CalcMAllError::SiteOutOfRange { qp, site: rsi });
+    sites: &'a mut [usize],
+) -> Result<&'a [usize], i64> {
+    for (i, index) in sites.iter_mut().enumerate() {
+        let (site, spin) = (ele_idx[i], ele_spn[i]);
+        // Check each coordinate before flattening. For example (-1, 1)
+        // would otherwise select a valid site of the opposite spin.
+        if !(0..n_site as i64).contains(&site) || !matches!(spin, 0 | 1) {
+            let packed = i128::from(site) + i128::from(spin) * n_site as i128;
+            return Err(packed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
         }
-        for msj in 0..n_size {
-            let rj = ele_idx[msj];
-            let sj = ele_spn[msj];
-            let rsj = rj + sj * (n_site as i64);
-            if rsj < 0 || rsj >= n_site2 as i64 {
-                return Err(CalcMAllError::SiteOutOfRange { qp, site: rsj });
-            }
-            let value = slater_elm.get(qp, rsi as usize, rsj as usize);
-            inv_m.set(qp, msj, msi, -value);
+        *index = site as usize + spin as usize * n_site;
+    }
+    Ok(sites)
+}
+
+/// FSZ uses the same spin-selected Slater entries for both stages. The
+/// stored plane is column-major with M[msj,msi] = -Slater[rsi,rsj].
+fn assemble_inv_m_fsz<T>(
+    qp: usize,
+    sites: Result<&[usize], i64>,
+    slater: &SlaterElmFlat<Complex64>,
+    plane: &mut [T],
+    project: impl Fn(Complex64) -> T,
+) -> Result<(), CalcMAllError> {
+    let sites = sites.map_err(|site| CalcMAllError::SiteOutOfRange { qp, site })?;
+    let stride = slater.n_site2();
+    let slater = slater.qp_slice(qp);
+    for (&rsi, column) in sites.iter().zip(plane.chunks_exact_mut(sites.len())) {
+        for (&rsj, value) in sites.iter().zip(column) {
+            *value = project(slater[rsi + stride * rsj]);
         }
     }
     Ok(())
