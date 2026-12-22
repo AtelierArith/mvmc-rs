@@ -1429,12 +1429,11 @@ fn average_physcal_rank_contributions<R: Reducer + ?Sized>(
     }
 }
 
-/// A writer can fail on the output rank after a successful direct solve.
-/// Include it in the same agreement as a solve failure, before publishing
-/// any rank's updated parameters.
+/// The output rank can fail to write or flush a row after a successful
+/// solve. Agree before any rank publishes the update.
 fn agree_sr_update<R: Reducer + ?Sized>(
     data: &mut ExpertModeData,
-    before_sr: Option<ExpertModeData>,
+    before_sr: Option<Vec<Complex64>>,
     step: usize,
     result: Result<i32, String>,
     output: std::io::Result<()>,
@@ -1451,7 +1450,9 @@ fn agree_sr_update<R: Reducer + ?Sized>(
         return result;
     }
     if let Some(previous) = before_sr {
-        *data = previous;
+        crate::sync::unpack_variational_parameters(data, &previous);
+        // The SR update may already have refreshed OptTrans weights.
+        crate::qp::update_qp_weight_for(data);
     }
     let info = result?;
     let method = if data.modpara.nsrcg != 0 {
@@ -1462,6 +1463,19 @@ fn agree_sr_update<R: Reducer + ?Sized>(
     Err(format!(
         "vmc_para_opt: {method} SR failed at step {step} (local status {info}); parameters were not updated"
     ))
+}
+
+/// Close even after an earlier output error and keep the first diagnostic.
+/// Peers own no files but must agree before proceeding to the run summary.
+fn finish_para_opt_output<R: Reducer + ?Sized>(
+    output: Result<(), String>,
+    files: Option<crate::output_files::RunFiles>,
+    reducer: &R,
+) -> Result<(), String> {
+    let close = files.map_or(Ok(()), |files| {
+        files.close().map_err(|error| error.to_string())
+    });
+    collective_result(output.and(close), reducer, "final output")
 }
 
 /// Optional controls for the direct optimization loop.
@@ -1525,7 +1539,12 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
                 )
             })
             .and_then(|()| state.validate_declared_mode(data))
-            .and_then(|()| get_all_complex_flag(data)),
+            .and_then(|()| {
+                // A rank rejecting its interval must not leave peers entering the sampler.
+                crate::output_files::checked_flush_interval(options.file_flush_interval)
+                    .map_err(|error| error.to_string())?;
+                get_all_complex_flag(data)
+            }),
         reducer,
         "optimization validation",
     )?;
@@ -1546,12 +1565,6 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     // within comm_child1; partitioning this count changes the RNG trajectory.
     // C InitFile: rank 0 creates the `_time_`/`_SRinfo` files before the loop.
     // A creation failure is reported through the first output agreement.
-    if options
-        .file_flush_interval
-        .is_some_and(|interval| interval < 1)
-    {
-        return Err("FileFlushInterval should be natural number".into());
-    }
     let mut io_error: Option<String> = None;
     if reducer.is_output_root() {
         if let Some(dir) = output_dir {
@@ -1684,16 +1697,22 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         crate::sr::observer::normalized(step, state, all_complex);
         // 5. Output.
         timer.start(22);
-        let output_error = if reducer.is_output_root() {
-            output_data(data, state, step, output_dir, options.binary_output)
-                .err()
-                .map(|error| error.to_string())
-                .or_else(|| io_error.take())
-        } else {
-            None
-        };
-        if reducer.any_failure(output_error.is_some()) {
-            return Err(output_error
+        if reducer.is_output_root() {
+            if let Err(error) = output_data(data, state, step, output_dir, options.binary_output) {
+                io_error.get_or_insert_with(|| error.to_string());
+            }
+            // A sampling-only run returns before the normal CloseFile. The
+            // time record and SR header can still be buffered at this point.
+            if options.skip_sr {
+                if let Err(error) = run_files.take().map_or(Ok(()), |files| files.close()) {
+                    io_error.get_or_insert_with(|| {
+                        format!("closing sampling output at step {step} failed: {error}")
+                    });
+                }
+            }
+        }
+        if reducer.any_failure(io_error.is_some()) {
+            return Err(io_error
                 .unwrap_or_else(|| format!("output step {step} failed on another MPI rank")));
         }
         timer.stop(22);
@@ -1713,9 +1732,10 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
 
         // 6. SR update.
         timer.start(5);
-        // SR kernels apply their update locally. Restore successful ranks too
-        // when a peer fails, before synchronization can publish that update.
-        let before_sr = (reducer.reduction_size() > 1).then(|| data.clone());
+        // SR applies its update locally. Even a single writer needs a
+        // rollback point. A packed parameter vector covers the SR changes.
+        let before_sr = (run_files.is_some() || reducer.reduction_size() > 1)
+            .then(|| crate::sync::pack_variational_parameters(data));
         let mut direct_sr_info = None;
         let sr_result = if data.modpara.nsrcg != 0 {
             crate::sr::cg::stochastic_opt_cg_step(
@@ -1746,6 +1766,12 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
             _ => Ok(()),
         };
         timer.stop(5);
+        // CG writes its own row. In either mode a buffered write may first
+        // fail at C's scheduled FlushFile(step), including step zero.
+        let sr_output = match (run_files.as_mut(), &sr_result, sr_output) {
+            (Some(files), Ok(0), Ok(())) => files.flush_file(step as i64),
+            (_, _, output) => output,
+        };
         let info = agree_sr_update(data, before_sr, step, sr_result, sr_output, reducer)
             .inspect_err(|_| timer.stop(2))?;
 
@@ -1755,12 +1781,6 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         timer.stop(23);
         if step >= window_start {
             store_opt_data(data, state, step - window_start);
-        }
-        // C FlushFile(step) closes each VMCParaOpt iteration.
-        if let Some(files) = run_files.as_mut() {
-            if let Err(error) = files.flush_file(step as i64) {
-                io_error.get_or_insert(error.to_string());
-            }
         }
         let callback_result = options.callback.as_mut().map_or(Ok(()), |callback| {
             callback(step, data, state.energy.etot, info)
@@ -1777,23 +1797,14 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
             io_error.get_or_insert(error.to_string());
         }
     }
-    let output_error = if reducer.is_output_root() {
-        output_opt_data(data, state, output_dir)
-            .err()
-            .map(|error| error.to_string())
-            .or_else(|| io_error.take())
+    let output = if reducer.is_output_root() {
+        io_error
+            .map_or(Ok(()), Err)
+            .and(output_opt_data(data, state, output_dir).map_err(|error| error.to_string()))
     } else {
-        None
+        Ok(())
     };
-    if reducer.any_failure(output_error.is_some()) {
-        return Err(
-            output_error.unwrap_or_else(|| "final output failed on another MPI rank".into())
-        );
-    }
-    // C CloseFile after the optimization returns.
-    if let Some(files) = run_files.take() {
-        files.close().map_err(|error| error.to_string())?;
-    }
+    finish_para_opt_output(output, run_files, reducer)?;
     timer.stop(2);
     Ok(())
 }
@@ -2237,6 +2248,9 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
 
 #[cfg(test)]
 mod mpi_tests;
+
+#[cfg(test)]
+mod sr_output_tests;
 
 fn read_run_summary(data: &ExpertModeData, output_dir: &Path) -> Result<RunSummary, String> {
     let nsteps = data.modpara.nsr_opt_itr_step as usize;

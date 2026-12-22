@@ -26,8 +26,16 @@ fn direct_sr_output_error_restores_the_writer_and_successful_peers() {
         };
         let mut data = ExpertModeData::new();
         data.slater_params = vec![Complex64::new(1., 0.)];
-        let before = data.clone();
+        data.opt_trans = vec![Complex64::new(2., 0.)];
+        data.qp_weights = Some(mvmc_expert_parsers::QuantumProjectionWeights {
+            qp_fix_weight: vec![Complex64::new(0.5, 0.)],
+            ..Default::default()
+        });
+        crate::qp::update_qp_weight_for(&mut data);
+        let before = crate::sync::pack_variational_parameters(&data);
         data.slater_params[0].re = 3.;
+        data.opt_trans[0].re = 4.;
+        crate::qp::update_qp_weight_for(&mut data);
         let output = if writer {
             Err(std::io::Error::other("writer full"))
         } else {
@@ -36,6 +44,10 @@ fn direct_sr_output_error_restores_the_writer_and_successful_peers() {
         let error = agree_sr_update(&mut data, Some(before), 4, Ok(0), output, &rank).unwrap_err();
         assert_eq!(rank.calls.get(), 1);
         assert_eq!(data.slater_params, [Complex64::new(1., 0.)]);
+        assert_eq!(data.opt_trans, [Complex64::new(2., 0.)]);
+        // One product of the restored OptTrans value and fixed weight.
+        let weight = data.qp_weights.unwrap().qp_full_weight[0];
+        assert!((weight - Complex64::new(1., 0.)).norm() <= f64::EPSILON);
         assert!(error.contains("step 4"));
         assert_eq!(error.contains("writer full"), writer);
     }
