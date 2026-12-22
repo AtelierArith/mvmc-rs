@@ -34,6 +34,43 @@ On Linux x86_64, Xeon E5-2699 v3, gfortran 13.3.0, OpenBLAS 0.3.26,
 both builds of both releases returned INFO=0 and `Pf = -z` for every
 entry point. The full factorizations kept pivot indices 1, 2, 3, 4.
 
+## Zero update columns (#1435)
+
+[`zero_columns.f90`](zero_columns.f90) checks two independent pairs.
+Their only nonzero upper entries are `A(1,2) = 2^1000` and
+`A(3,4) = z * 2^-1030`. The last pivot's reciprocal overflows.
+Both `dskr2.f` and `zskr2.f` skip the update at line 168 when both
+source entries are zero, preserving the finite Pfaffian `z * 2^-30`.
+The check covers the Pfaffian alone. The inverse exceeds binary64 range.
+
+The real 10 × 10 case also exercises a finite reciprocal after an
+intermediate overflow. In zero-based indices, the paired upper entries
+are 2, 1, 1, 1, 4. The other nonzero entries are A09 = 2 and
+A06 = A68 = H, with H = 1.5 × 2^1023. Rows 1 and 7 force the matching
+and the exact Pfaffian is 8. The first update forms H + H/2 in A06.
+The next paired pivot is 1. All columns with both coefficients zero
+must skip the product of this infinite entry with zero. This check
+exercises the partial factorization used by DSKPFA. Both releases at
+both optimization levels below returned INFO=0 and a Pfaffian of 8.
+
+Set `ref` to the mVMC 1.5.0 checkout and run from the repository root.
+
+```bash
+src="$ref/src/pfapack/fortran"
+files=("$src"/{d,z}{skpfa,sktrf,lasktrf,sktf2,skr2,skr2k,sktrd,lasktrd,sktd2,skmv}.f)
+sha256sum "${files[@]}"
+out=$(mktemp -d)
+for opt in 0 2; do
+    gfortran -O"$opt" -ffp-contract=off c_toolbox/pfaffian_zskr2/zero_columns.f90 \
+        "${files[@]}" -lopenblas -o "$out/probe" || exit 1
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$out/probe" || exit 1
+done
+```
+
+On the same Linux host with gfortran 13.3.0 and OpenBLAS 0.3.26,
+both builds returned INFO=0 and the expected Pfaffian for `DSKPFA`
+with `z = 1` and `ZSKPFA` with `z = 1` and `z = 1+i`.
+
 ## Sources
 
 Both mVMC 1.4.0 (`e83aa6cb1e37bfc4876848787ed2f61721a7e972`) and
@@ -42,6 +79,16 @@ Both mVMC 1.4.0 (`e83aa6cb1e37bfc4876848787ed2f61721a7e972`) and
 match both trees. Each source is compiled in full.
 
 ```text
+77c6fe01d770d0243f8b6f5ae3c09fd4e78049e7c45198a1c39144e03f7fa50d  dskpfa.f
+aeda208bcacdbda11ee2a184a840ee3719e576607a0a5bc25d04ff20e96aa5c9  dsktrf.f
+513b02cee54cfaf9ec9ad1c979407c9727458069f8a91ba500f6a0fae0643771  dlasktrf.f
+ea1591aa942377add5cd42597c282d1f282700251fa4b825f026cad1c6c2f65b  dsktf2.f
+57bf85cfabc22055af6c95d5765200ef5c27c9b5dff074da264fc76bbf3a56f2  dskr2.f
+48b4e55e1722d979349763ac711975082fc0006907105f30df95bf649bb1964a  dskr2k.f
+e664bc876845b65f95ff047f8d1b2b35242e454eb9599620818748646c7b825e  dsktrd.f
+d5ebbd2b6b0e9a0461430c38b69fe173fc0ca4b6659771a9acb0d37dfc2e7c66  dlasktrd.f
+fca5aa917296a7e6d6c6fa408382d71e9b6b231595e907a5fc99b0e44748064f  dsktd2.f
+e853ddfe185ca2dba83b4cb356828a07db2fa41353871d4f28022106ec134dc2  dskmv.f
 dea3eda5fad9689609c20f27452e9260427a7efaacccae95d937c617a383016a  zskpfa.f
 6335d352b368f9561b9f75114df2e78dd8be4c7c6beda597dc024efec2349b0c  zsktrf.f
 302b5f52686846ad90338abf2630b7207309ce1a28d30c55dad13af88e2b76fc  zlasktrf.f
