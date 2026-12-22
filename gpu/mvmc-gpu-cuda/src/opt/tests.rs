@@ -1033,7 +1033,7 @@ pub(super) fn sr_backward_error(
 #[test]
 #[ignore = "requires CUDA; compares the same tenferro SR product on CPU and CUDA"]
 fn resident_sr_products_match_cpu_without_intermediate_transfers() {
-    use mvmc_core::sr::tenferro::{SrProduct, TenferroSr};
+    use mvmc_core::sr::tenferro::TenferroSr;
     let derivatives = [1_f64, 2., 3., -1., 0., 4.];
     let energy = [2_f64, -1., 3.];
     let mut cpu = [0.; 4];
@@ -1049,8 +1049,7 @@ fn resident_sr_products_match_cpu_without_intermediate_transfers() {
         let g = exec.alloc_f64(gram.len())?;
         let h = exec.alloc_f64(ho.len())?;
         let before = raw_exec_counters();
-        sr_product(exec, SrProduct::gram(2, 3), &o, &o, &g)?;
-        sr_product(exec, SrProduct::energy(2, 3), &o, &e, &h)?;
+        DirectSr::new(2, 1, 3).raw(exec, [&o, &e], [&g, &h])?;
         assert_eq!(raw_exec_counters(), before);
         // SAFETY: both downloads have matching FP64 allocations and finish before drop.
         unsafe {

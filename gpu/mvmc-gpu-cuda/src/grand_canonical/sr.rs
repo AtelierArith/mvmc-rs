@@ -10,16 +10,13 @@ use super::{
 };
 use crate::opt;
 use mvmc_core::output_files::{create_sr_info, format_sr_info_row, SrInfoRow};
-use mvmc_core::sr::tenferro::SrProduct;
 use mvmc_core::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;
 use num_complex::Complex64;
 use std::io::Write;
 use std::path::Path;
 use tenferro_ext::raw_exec::raw_exec_counters;
-use tenferro_ext::raw_exec::{
-    dot_general_f64_into, with_kernel_exec, with_raw_exec, Arg, DeviceBuffer, RawExec,
-};
+use tenferro_ext::raw_exec::{with_kernel_exec, with_raw_exec, Arg, DeviceBuffer, RawExec};
 use tenferro_gpu::cuda::CudaEngine;
 use tenferro_tensor::Result;
 
@@ -215,20 +212,14 @@ impl Dense {
     }
 
     fn products(&mut self, backend: &mut CudaEngine) -> Result<()> {
-        let gram = SrProduct::gram(self.dim, 2 * self.samples);
-        let ho = SrProduct::energy(self.dim, 2 * self.samples);
-        let d = &self.derivatives;
-        let result = dot_general_f64_into(backend, d, d, &gram.dot, &mut self.gram)
-            .and_then(|_| dot_general_f64_into(backend, d, &self.energy, &ho.dot, &mut self.ho));
-        match result {
-            Err(e) if opt::tensor_product_unavailable(&e) => {
-                with_raw_exec(backend, "gc.sr.products", |exec| {
-                    opt::sr_product(exec, gram, d, d, &self.gram)?;
-                    opt::sr_product(exec, ho, d, &self.energy, &self.ho)
-                })
-            }
-            other => other,
+        let products = opt::DirectSr::new(self.dim, 2, self.samples);
+        let inputs = [&self.derivatives, &self.energy];
+        if !products.tensor(backend, inputs, [&mut self.gram, &mut self.ho])? {
+            with_raw_exec(backend, "gc.sr.products", |exec| {
+                products.raw(exec, inputs, [&self.gram, &self.ho])
+            })?;
         }
+        Ok(())
     }
 
     fn solve(
