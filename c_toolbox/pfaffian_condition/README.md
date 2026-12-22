@@ -1,4 +1,4 @@
-# Full skew rebuild near cancellation
+# Full skew rebuild near cancellation and overflow
 
 This standalone check exercises the C 1.5.0 real and complex full factorization,
 Pfaffian and inverse helpers. Cargo does not use this directory. No MPI or
@@ -13,6 +13,7 @@ OpenBLAS development package. Run from the workspace root.
 git clone --depth 1 --branch v1.5.0 https://github.com/issp-center-dev/mVMC.git /tmp/mVMC-1.5.0
 git -C /tmp/mVMC-1.5.0 submodule update --init -- src/pfapack
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 > /tmp/condition.txt
+bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --growth
 ```
 
 The driver verifies SHA-256 digests of the upstream sources in `SHA256SUMS`.
@@ -48,3 +49,27 @@ This backward-error check supplements the direct Pfaffian and cofactor checks.
 
 All 200 checks passed on Linux x86_64 with GCC, G++ and gfortran 13.3.0,
 `-O2 -fno-fast-math -ffp-contract=off` and OpenBLAS 0.3.26 with one thread.
+
+## Growth in an intermediate entry (#1451)
+
+The `--growth` mode runs the same upstream helpers on the 10×10 input
+from [Julia-mVMC#150](https://github.com/tmisawa/Julia-mVMC/issues/150).
+The nonzero strict upper entries are `A01=2`, `A23=A45=A67=1`, `A89=4`,
+`A09=2` and `A06=A68=h`. Row 1 forces the first pair and row 7 forces
+the pair (6, 7). The unique matching gives Pfaffian 8. The probe checks
+all 100 entries of the negative inverse using the signed cofactors in
+the report. Kind 0 is real, kind 1 uses complex arithmetic on real inputs
+and kind 2 multiplies row and column 0 by i, giving Pfaffian 8i.
+
+Run each input both directly and with rows and columns 0 and 6 halved.
+For the latter, multiply the resulting Pfaffian by four and apply the
+same row and column factors to the returned inverse. Allow 16 binary64
+epsilons times the larger of 1 and the magnitude of each expected entry
+for the short products and complex divisions. Only the unscaled extreme
+case may return a failure code. A successful return must pass the
+analytical checks in every case.
+
+On the same Linux toolchain, both forms passed for `h=1` and `h=2^1023`.
+With `h=1.5 × 2^1023`, the unscaled full update forms `h + h/2`. The
+real helper returned 5 and both complex cases returned 6. All three
+scaled solves gave the predicted Pfaffian and inverse.

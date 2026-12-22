@@ -796,6 +796,66 @@ Pfaffian would round the result to subnormal quanta. Allow eight machine
 epsilons relative for the short division and products, plus eight
 subnormal quanta absolute.
 
+### Growth in a full skew update (#1451)
+
+In the [C 1.5.0 reproducer](https://github.com/tmisawa/Julia-mVMC/issues/150),
+the partial factorization returns 8. The full factorization first forms
+`h + 2(h/4)` with `h = 1.5 × 2^1023`. This exceeds binary64 range and
+leaves nine nonfinite strict upper entries. The inverse exists and its
+largest entry in magnitude is `3h/4`. Check the analytical values directly.
+The failure code from this input cannot serve as a singularity reference.
+
+The connected six-row version isolates that update from zero separators.
+Use zero-based indices, fill the lower triangle by skew symmetry, and set
+all unlisted entries to zero.
+
+| Matrix | Strict upper entries |
+|---|---|
+| A | `A01=2, A23=1, A45=4, A05=2, A24=h, A02=h` |
+| A⁻¹ | `B01=−1/2, B13=3h/4, B14=−1/4, B23=−1, B35=h/4, B45=−1/4` |
+
+Rows 1 and 3 force the first two pairs, giving `Pf(A) = 2 × 1 × 4 = 8`.
+The sampler stores the negative inverse. A diagonal change of phase
+multiplies the Pfaffian by the product of the phases and divides each
+inverse entry by its two phases. No complex conjugation enters the skew
+factorization. For a residual check use `(A/4) B = I/4` so the verification
+itself can represent the cancelling terms.
+
+For a diagonal matrix D whose entries are one or one half, the identities
+`Pf(DAD) = det(D) Pf(A)` and `A⁻¹ = D (DAD)⁻¹ D` give a way to bound the
+intermediate. Choose the smaller index of each large strict upper entry
+and halve its row and column once. Here the indices are 0 and 2, giving
+Pfaffian 2 on the scaled input. Scaling both endpoints of every large
+entry would also halve index 4 and reduce the available range for the
+inverse. Require reversible input scaling and check the restored values
+for overflow and loss of nonzero components. Keep
+the ordinary computation and its tolerances for the controls `h = 1` and
+`h = 2^1023`. The standalone PfaPack comparison retains its zero-column
+diagnostic for disconnected blocks. The production sampler checks the
+paired pivots before accepting an invertible block separation.
+
+During recovery, use structural zeros certified by the original matrix.
+If row i has only one nonzero Aij, the identity AB = I implies
+`Aij Bjk = 0` for every k other than i. Skew symmetry also forces Bkj
+to vanish. Reject a nonfinite inverse before applying these identities.
+Two such rows with the same partner imply singularity. This rule uses
+the input sparsity exactly. For example, let `x = A01` be 16 binary64
+values below `2^1022` in the six-row example. A rounding error of
+`2^-55` at B05 would contribute about `3.12 × 10^290` to element (1,5)
+of (A/4)B. Row 1 forces B05 to be zero regardless of the magnitude of x.
+
+The [full helper can also report success at an exact overflow](https://github.com/tmisawa/Julia-mVMC/issues/151).
+For `h = 2^1023` the unique matching gives `Pf(A) = 4x`. Choosing
+`x = 2^1022` gives `2^1024`, while the preceding binary64 input gives
+exactly `f64::MAX`. An approximate result in the top binary exponent
+can trigger a check for forced pairs. If removing rows with a single
+partner exhausts the entire matrix, multiply the forced magnitudes
+conceptually. For nonzero normal real or purely imaginary pairs, adding
+their binary exponents gives a lower bound on the exponent of the
+nonzero component. A bound of at least 1024 proves overflow. In other
+cases this test is inconclusive. No cutoff on a rounded Pfaffian alone
+can distinguish these two inputs.
+
 ### Finite complex Pfaffians at the binary64 range boundary (#1381)
 
 After a successful factorization, [C 1.5.0 `matrix.c:97`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/matrix.c#L85-L111)

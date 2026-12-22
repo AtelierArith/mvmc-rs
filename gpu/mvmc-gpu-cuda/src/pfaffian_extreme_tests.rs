@@ -1,5 +1,5 @@
 //! Finite complex pivots can overflow both the IZAMAX score and Smith's denominator.
-use super::{cuda_devices, rebuild, with_raw_exec, CudaEngine, PfScalar};
+use super::{cuda_devices, rebuild, with_raw_exec, CudaEngine, PfScalar, TestScalar};
 use crate::interval::{
     IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure, ResidentInterval,
     INTERVAL_KERNELS,
@@ -181,12 +181,12 @@ fn pivot_overflow_preserves_first_izamax_tie_across_warps() {
 }
 
 // Identity configuration so the occupied skew planes match the input exactly.
-fn prepare(
+pub(super) fn prepare<T: TestScalar>(
     engine: &mut CudaEngine,
     walkers: usize,
     n: usize,
-    planes: &[Z],
-    weights: &[Z],
+    planes: &[T],
+    weights: &[T],
 ) -> ResidentInterval {
     let g = IntervalGeometry {
         walkers,
@@ -204,13 +204,13 @@ fn prepare(
             .collect::<Vec<_>>(),
         inv: &[],
         pf: &[],
-        slater: Z::as_f64_lanes(planes),
-        weights: Z::as_f64_lanes(weights),
+        slater: T::as_f64_lanes(planes),
+        weights: T::as_f64_lanes(weights),
         gutz: &vec![-1; g.nsite],
         jast: &vec![-1; g.nsite * g.nsite],
         params: &[],
     };
-    let sampler = IntervalSampler::prepare_for_rebuild(engine, g, &host, 0, true).unwrap();
+    let sampler = IntervalSampler::prepare_for_rebuild(engine, g, &host, 0, T::COMPLEX).unwrap();
     ResidentInterval::from_sampler(engine, sampler, 79).unwrap()
 }
 
@@ -296,10 +296,20 @@ fn resident_rebuild_extreme_2x2_pivots() {
 #[test]
 #[ignore = "requires CUDA for ordinary complex rebuild measurements"]
 fn ordinary_complex_rebuild_traffic_and_latency() {
+    measure_rebuild::<Z>("complex");
+}
+
+#[test]
+#[ignore = "requires CUDA for ordinary real rebuild measurements"]
+fn ordinary_real_rebuild_traffic_and_latency() {
+    measure_rebuild::<f64>("real");
+}
+
+fn measure_rebuild<T: TestScalar>(kind: &str) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for (n, iterations) in [(16, 100), (64, 40), (128, 12)] {
-        let planes = super::random_planes::<Z>(n, 2, 771 + n as u64);
-        let resident = prepare(&mut engine, 64, n, &planes, &[Z::ONE, Z::ZERO]);
+        let planes = super::random_planes::<T>(n, 2, 771 + n as u64);
+        let resident = prepare(&mut engine, 64, n, &planes, &[T::one(), T::zero()]);
         with_raw_exec(&mut engine, "pfaffian.rebuild.measure", |exec| {
             let module = crate::load_module(exec, INTERVAL_KERNELS)?;
             // SAFETY: request all 64 walkers, then read the single sticky status.
@@ -327,7 +337,7 @@ fn ordinary_complex_rebuild_traffic_and_latency() {
                 }
             }
             measurements.sort_by(f64::total_cmp);
-            eprintln!("complex rebuild n={n} median_us={:.2}", measurements[4]);
+            eprintln!("{kind} rebuild n={n} median_us={:.2}", measurements[4]);
             Ok(())
         })
         .unwrap();

@@ -522,11 +522,11 @@ fn solve<T: PfScalar>(
 }
 
 pub(crate) fn run<T: PfScalar>(
-    planes: &[T],
+    planes: Vec<T>,
     n: usize,
     count: usize,
 ) -> crate::Result<BatchOutput<T>> {
-    let input = Tensor::from_vec_col_major([n, n, count], planes.to_vec()).map_err(backend_err)?;
+    let input = Tensor::from_vec_col_major([n, n, count], planes).map_err(backend_err)?;
     let mut backend = CpuEngine::serial();
     let (pf, inv, status) = solve::<T>(&mut backend, n, count, input).map_err(backend_err)?;
     let (_, pf) = pf.into_vec_col_major::<T>().map_err(backend_err)?;

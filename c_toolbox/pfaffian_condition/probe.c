@@ -1,4 +1,4 @@
-// Independent kernel probe for #1437. See README.md for the extraction.
+// Independent kernel probes for #1437 and #1451. See README.md for the extraction.
 #include <complex.h>
 #include <float.h>
 #include <math.h>
@@ -19,6 +19,23 @@ static void set_pair(int n, int i, int j, double complex x) {
     input[j + i * n] = -x;
 }
 
+static int solve(int n, int kind, double complex *pf) {
+    int status;
+    if (kind == 0) {
+        for (int i = 0; i < n * n; ++i)
+            real_mat[i] = creal(input[i]);
+        double r = NAN;
+        status = fullSkewPfaffianInverseReal(n, real_mat, n, piv, real_work, real_buf, &r, -100);
+        *pf = r;
+        for (int i = 0; i < n * n; ++i)
+            mat[i] = real_mat[i];
+    } else {
+        memcpy(mat, input, n * n * sizeof(*mat));
+        status = fullSkewPfaffianInverseComplex(n, mat, n, piv, work, buf, pf, -100);
+    }
+    return status;
+}
+
 static int probe(int n, int kind, double t) {
     const double complex z = CMPLX(t, kind == 2 ? 0.5 * t : 0.0);
     memset(input, 0, n * n * sizeof(*input));
@@ -31,21 +48,8 @@ static int probe(int n, int kind, double t) {
     set_pair(n, 4, 5, 4);
     for (int i = 6; i < n; i += 2)
         set_pair(n, i, i + 1, 1);
-
     double complex pf = CMPLX(NAN, NAN);
-    int status;
-    if (kind == 0) {
-        for (int i = 0; i < n * n; ++i)
-            real_mat[i] = creal(input[i]);
-        double r = NAN;
-        status = fullSkewPfaffianInverseReal(n, real_mat, n, piv, real_work, real_buf, &r, -100);
-        pf = r;
-        for (int i = 0; i < n * n; ++i)
-            mat[i] = real_mat[i];
-    } else {
-        memcpy(mat, input, n * n * sizeof(*mat));
-        status = fullSkewPfaffianInverseComplex(n, mat, n, piv, work, buf, &pf, -100);
-    }
+    const int status = solve(n, kind, &pf);
 
     // The C routines publish -A^-1 in column-major order. Accumulate I + A*mat
     // in wider precision and also check two cofactors independent of the residual.
@@ -71,7 +75,63 @@ static int probe(int n, int kind, double t) {
              && cabs(mat[3 * n] - 1) <= tol && residual <= 4 * n * peak * tol);
 }
 
-int main(void) {
+// Julia-mVMC#150. B is the negative inverse expected in column-major storage.
+// The optional phase multiplies row and column 0 by i, so Pf becomes 8i.
+static int growth(int kind, double h, int scaled) {
+    enum { N = 10 };
+    const double complex phase = kind == 2 ? I : 1.;
+    const double d = scaled ? 0.5 : 1.;
+    const double complex expected[N * N] = {
+        [0 + 1 * N] = 0.5 / phase, [1 + 7 * N] = -0.75 * h,
+        [1 + 8 * N] = 0.25, [7 + 9 * N] = -0.25 * h,
+        [2 + 3 * N] = 1., [4 + 5 * N] = 1., [6 + 7 * N] = 1., [8 + 9 * N] = 0.25
+    };
+    memset(input, 0, sizeof(expected));
+    set_pair(N, 0, 1, 2. * phase);
+    set_pair(N, 2, 3, 1.);
+    set_pair(N, 4, 5, 1.);
+    set_pair(N, 6, 7, 1.);
+    set_pair(N, 8, 9, 4.);
+    set_pair(N, 0, 9, 2. * phase);
+    set_pair(N, 6, 8, h);
+    set_pair(N, 0, 6, h * phase);
+
+    // C = D A D. A06 is scaled twice and A68 once.
+    double scale[N];
+    for (int i = 0; i < N; ++i) scale[i] = (i == 0 || i == 6) ? d : 1.;
+    for (int j = 0; j < N; ++j) for (int i = 0; i < N; ++i)
+        input[i + j * N] *= scale[i] * scale[j];
+    double complex pf = CMPLX(NAN, NAN);
+    const int status = solve(N, kind, &pf);
+    printf("kind=%d h=%a scaled=%d status=%d", kind, h, scaled, status);
+    if (status) {
+        putchar('\n');
+        // Record the upstream failure on the original extreme input.
+        return scaled || h != 0x1.8p1023;
+    }
+    pf /= d * d;
+    const double tol = 16 * DBL_EPSILON;
+    int valid = cabs(pf - 8. * phase) <= 8 * tol;
+    for (int j = 0; j < N; ++j) for (int i = 0; i < N; ++i) {
+        const double complex b = expected[i + j * N] - expected[j + i * N];
+        const double complex got = mat[i + j * N] * (scale[i] * scale[j]);
+        valid &= cabs(got - b) <= tol * fmax(1., cabs(b));
+    }
+    printf(" pf=(%g,%g) cofactors=%s\n", creal(pf), cimag(pf), valid ? "ok" : "failed");
+    return !valid;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--growth") == 0) {
+        const double values[] = {1., 0x1p1023, 0x1.8p1023};
+        int failed = 0;
+        for (int kind = 0; kind < 3; ++kind)
+            for (int i = 0; i < 3; ++i)
+                for (int scaled = 0; scaled <= 1; ++scaled)
+                    failed += growth(kind, values[i], scaled);
+        return failed != 0;
+    }
+    if (argc != 1) return 2;
     const int sizes[] = {6, 62, 64, 66, 126, 128, 130, 256};
     const int powers[] = {4, 30, 45, 50, 51, 52, 53, 55};
     int failed = 0, count = 0;

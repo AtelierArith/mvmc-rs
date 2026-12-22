@@ -12,7 +12,13 @@ pub(crate) mod private {
 
     /// Sealed implementation surface of [`PfScalar`](super::PfScalar).
     pub trait Impl:
-        Copy + Send + Sync + PartialEq + std::fmt::Debug + tenferro_tensor::TensorScalar + 'static
+        pfapack::range::ScaleScalar
+        + Send
+        + Sync
+        + PartialEq
+        + std::fmt::Debug
+        + tenferro_tensor::TensorScalar
+        + 'static
     {
         const ZERO: Self;
         const ONE: Self;

@@ -13,11 +13,16 @@
 //!
 //! For `status != Ok` the inverse plane is zero-filled; a zero-pivot plane reports `pf = 0`
 //! (pfapack's `pfaffian_ltl` contract) and a non-finite plane reports the computed value.
+//! When a rank-two update overflows, the same backend can retry that plane with
+//! reversible diagonal scaling. The first zero separator still counts as a zero pivot.
+//! If the scaled inverse overflows, a recovered finite Pfaffian is returned
+//! with [`PlaneStatus::NonFinite`] and a zero-filled inverse.
+//! Near the range limit, rows with one nonzero enforce exact inverse zeros.
+//! A finite approximation to a provably overflowing Pfaffian is reported as NaN.
 //!
 //! Backends ([`Backend`]):
 //!
-//! * [`Backend::CpuPfapack`]: a loop over `pfapack` per plane. This is the reference; the
-//!   results are bit-identical to calling pfapack directly. The CUDA kernel of the standalone
+//! * [`Backend::CpuPfapack`]: a loop over `pfapack` per plane. The CUDA kernel of the standalone
 //!   workspace `gpu/mvmc-gpu-cuda` is validated against it.
 //! * [`Backend::TenferroNative`]: the same algorithm expressed as batched tenferro tensor
 //!   operations on `CpuEngine` (reference for a device-portable formulation).
@@ -121,6 +126,77 @@ impl<T> BatchedPfaffian<T> {
 /// `(pf, inv, status)` of a batch, plane order `p = q + NQP * b`.
 pub type BatchOutput<T> = (Vec<T>, Vec<T>, Vec<PlaneStatus>);
 
+// One forced product may reach 2^1024 even when the rounded Pfaffian
+// lands just below it. Inspect the original strict upper triangle.
+fn exceeds_range<T: PfScalar>(pf: T, input: &[T], n: usize) -> bool {
+    // A later complex product can turn an infinite component into NaN.
+    (pf.has_top_exponent() || !pf.finite())
+        && pfapack::range::forced_pair_overflow(n, |i, j| input[i + j * n])
+}
+
+impl Backend {
+    fn run<T: PfScalar>(&self, planes: Vec<T>, n: usize, count: usize) -> Result<BatchOutput<T>> {
+        match self {
+            Self::CpuPfapack => Ok(cpu::run(planes, n, count)),
+            Self::TenferroNative => tenferro_native::run(planes, n, count),
+        }
+    }
+
+    // Reuse the selected backend on just the failed plane.
+    #[cold]
+    fn retry_growth<T: PfScalar>(
+        &self,
+        input: &[T],
+        n: usize,
+        pf: &mut T,
+        inv: &mut [T],
+        status: &mut PlaneStatus,
+    ) -> Result<()> {
+        let Some(scale) = pfapack::range::SkewScale::from_upper(input, n) else {
+            return Ok(());
+        };
+        let mut scaled = input.to_vec();
+        if !scale.apply_upper(&mut scaled) {
+            return Ok(());
+        }
+        let (values, mut inverse, outcomes) = self.run(scaled, n, 1)?;
+        match outcomes[0] {
+            PlaneStatus::Ok if *status == PlaneStatus::NonFinite => {
+                // Both backends report finite Pf(C) independently of C⁻¹.
+                // An overflow in C⁻¹ can propagate as NaN. Keep the original
+                // failure if a finite C⁻¹ loses a component on restoration.
+                let nonfinite_inverse = inverse.iter().any(|x| !x.finite());
+                let restored = if nonfinite_inverse {
+                    scale.restore_pfaffian(values[0])
+                } else {
+                    scale.restore(values[0], &mut inverse)
+                };
+                if let Some(value) = restored.filter(|&x| !exceeds_range(x, input, n)) {
+                    if !pf.finite() {
+                        *pf = value;
+                    }
+                    if !nonfinite_inverse {
+                        inv.copy_from_slice(&inverse);
+                        *status = PlaneStatus::Ok;
+                    }
+                }
+            }
+            // An overflowing intermediate can obscure a block separator
+            // or create a spurious paired zero before it. Preserve the
+            // original diagnostic for an unrepresentable inverse (#1438).
+            PlaneStatus::ZeroPivot { row }
+                if row.is_multiple_of(2)
+                    && (!pf.finite() || matches!(*status, PlaneStatus::ZeroPivot { .. })) =>
+            {
+                *pf = T::ZERO;
+                *status = outcomes[0];
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn validate(len: usize, n: usize, nqp: usize, batch: usize) -> Result<usize> {
     if n < 2 || !n.is_multiple_of(2) {
         return Err(Error::InvalidShape(format!(
@@ -171,17 +247,36 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             status: Vec::new(),
         });
     }
-    let (pf, mut inv, mut status) = match backend {
-        Backend::CpuPfapack => cpu::run(planes, n, count),
-        Backend::TenferroNative => tenferro_native::run(planes, n, count)?,
-    };
+    let (mut pf, mut inv, mut status) = backend.run(planes.to_vec(), n, count)?;
     // A bounded pivot can recover a finite Pfaffian even when its
     // inverse exceeds the representable range (#1438).
-    for (plane, outcome) in inv.chunks_exact_mut(n * n).zip(&mut status) {
-        if *outcome == PlaneStatus::Ok && !plane.iter().all(|x| x.finite()) {
+    for (i, (plane, outcome)) in inv.chunks_exact_mut(n * n).zip(&mut status).enumerate() {
+        let input = &planes[i * n * n..][..n * n];
+        if exceeds_range(pf[i], input, n) {
+            // The overflow is genuine. A different pivot order on retry
+            // could otherwise obscure it behind a zero separator.
+            if pf[i].finite() {
+                pf[i] = T::from_parts(f64::NAN, f64::NAN);
+            }
+            *outcome = PlaneStatus::NonFinite;
+            plane.fill(T::zero_value());
+            continue;
+        }
+        if *outcome == PlaneStatus::Ok {
+            // A direct solve can also leave roundoff in a forced zero.
+            // A single large entry would amplify it in A * inv (#1451).
+            let valid = if pf[i].has_top_exponent() {
+                pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], plane)
+            } else {
+                plane.iter().all(|x| x.finite())
+            };
+            if valid {
+                continue;
+            }
             *outcome = PlaneStatus::NonFinite;
             plane.fill(T::zero_value());
         }
+        backend.retry_growth(input, n, &mut pf[i], plane, outcome)?;
     }
     Ok(BatchedPfaffian {
         n,

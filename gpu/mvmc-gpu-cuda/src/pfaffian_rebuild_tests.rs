@@ -9,6 +9,8 @@ use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 #[path = "pfaffian_extreme_tests.rs"]
 mod extreme;
+#[path = "pfaffian_growth_tests.rs"]
+mod growth;
 
 #[test]
 fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {
@@ -16,7 +18,13 @@ fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {
         for lanes in [1, 2] {
             let (nt, shared) = super::launch_geometry(n, 8, lanes);
             assert_eq!(nt % 32, 0);
-            assert!(shared <= 48 * 1024, "n={n} lanes={lanes} shared={shared}");
+            // Include the static retry row bits, singleton partners and
+            // room for the existing pivot/product reduction variables.
+            let reserved = 32 * 4 + 2 * super::MAX_N + 1024;
+            assert!(
+                shared as usize + reserved <= 48 * 1024,
+                "n={n} lanes={lanes} shared={shared}"
+            );
             if n >= 64 {
                 assert!(shared as usize >= 20 * n * lanes + 4 * n);
             }
@@ -45,6 +53,13 @@ fn rebuild(
             vec![0i32; count],
         );
         let (nt, shared) = super::launch_geometry(n, 8, lanes);
+        let nt = if kernel == "pfinv_f64_wide" {
+            // The optimized real path has 32 warp slots independent of nt.
+            assert!(lanes == 1 && n >= 128 && n.is_multiple_of(2));
+            1024
+        } else {
+            nt
+        };
         unsafe {
             exec.upload(exec.ptr(&a)?, input)?;
             exec.launch(
