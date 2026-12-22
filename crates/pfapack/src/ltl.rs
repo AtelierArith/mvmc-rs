@@ -25,13 +25,13 @@ use crate::backend::{self, BlasScalar};
 use crate::mat::SqMat;
 use crate::PivotIndex1Based;
 
-// C and Scaled both use the upstream DSKR2/ZSKR2 order. Scaled uses
-// the scaled complex reciprocal and ordinary column scaling. Turbo keeps
-// the explicit fused Julia update used by its own callers.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// All modes except Turbo use the upstream DSKR2/ZSKR2 order. Scaled and
+// Fsz both use ordinary column scaling, with different complex reciprocals.
+#[derive(Clone, Copy)]
 enum FactorizationMode {
     C,
     Scaled,
+    Fsz(fn(Complex64, Complex64) -> Complex64),
     Turbo,
 }
 
@@ -48,6 +48,17 @@ pub fn dsktf2(a: &mut SqMat<'_, f64>, pivots: &mut [PivotIndex1Based]) -> Result
 /// Complex LTL decomposition with a scaled reciprocal and C ZSKR2 updates.
 pub fn zsktf2(a: &mut SqMat<'_, Complex64>, pivots: &mut [PivotIndex1Based]) -> Result<(), usize> {
     sktf2_generic::<_, false>(a, pivots, FactorizationMode::Scaled)
+}
+
+/// FSZ ZSKTF2 with the same platform quotient as [`crate::utu2inv_complex_fsz`].
+/// Use ordinary ZSCAL products and retain scaled division when the squared
+/// pivot norm leaves the normal range.
+pub fn zsktf2_fsz(
+    a: &mut SqMat<'_, Complex64>,
+    pivots: &mut [PivotIndex1Based],
+    divide: fn(Complex64, Complex64) -> Complex64,
+) -> Result<(), usize> {
+    sktf2_generic::<_, false>(a, pivots, FactorizationMode::Fsz(divide))
 }
 
 /// Complex LTL decomposition matching Julia's StructArray/@turbo production path.
@@ -293,9 +304,12 @@ impl UpperRank2Kernel for Complex64 {
         self.re.abs() + self.im.abs()
     }
     fn ltl_alpha(pivot: Self, mode: FactorizationMode) -> Self {
-        if mode != FactorizationMode::Scaled {
-            let denom = pivot.re * pivot.re + pivot.im * pivot.im;
+        if !matches!(mode, FactorizationMode::Scaled) {
+            let denom = pivot.norm_sqr();
             if denom.is_normal() {
+                if let FactorizationMode::Fsz(divide) = mode {
+                    return divide(Self::ONE, pivot);
+                }
                 return Self::new(pivot.re / denom, -pivot.im / denom);
             }
         }
@@ -310,7 +324,7 @@ impl UpperRank2Kernel for Complex64 {
         alpha: Self,
         mode: FactorizationMode,
     ) {
-        if mode != FactorizationMode::Turbo {
+        if !matches!(mode, FactorizationMode::Turbo) {
             update_upper_rank2_c_order_scalar(data, lda, kk0, k0, alpha);
             return;
         }
@@ -341,7 +355,7 @@ impl UpperRank2Kernel for Complex64 {
         }
     }
     fn scale_column(data: &mut [Self], alpha: Self, mode: FactorizationMode) {
-        if mode == FactorizationMode::Scaled {
+        if matches!(mode, FactorizationMode::Scaled | FactorizationMode::Fsz(_)) {
             backend::scal_strided::<Self>(data, data.len(), alpha);
             return;
         }
@@ -862,7 +876,12 @@ mod tests {
         assert!((pf - expected).norm() <= 4. * f64::EPSILON * expected.norm());
         assert!((a.get(1, 3) - ratio).norm() <= f64::EPSILON);
 
-        for factor in [zsktf2_c_compat, zsktf2, zsktf2_turbo] {
+        // The squared norms here underflow at the first pivot and overflow
+        // at the next. Both must bypass the ordinary FSZ quotient.
+        let fsz = |a: &mut SqMat<'_, Complex64>, pivots: &mut [PivotIndex1Based]| {
+            zsktf2_fsz(a, pivots, |_, _| panic!("unexpected platform division"))
+        };
+        for factor in [zsktf2_c_compat, zsktf2, zsktf2_turbo, fsz] {
             let mut full = data;
             let mut a = SqMat::new(&mut full, 4);
             factor(&mut a, &mut pivots).unwrap();

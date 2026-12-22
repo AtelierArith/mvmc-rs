@@ -71,6 +71,33 @@ On the same Linux host with gfortran 13.3.0 and OpenBLAS 0.3.26,
 both builds returned INFO=0 and the expected Pfaffian for `DSKPFA`
 with `z = 1` and `ZSKPFA` with `z = 1` and `z = 1+i`.
 
+## FSZ reciprocal (#1445)
+
+[`fsz_divide.f90`](fsz_divide.f90) isolates the first nonempty
+`ZSKTF2` update on an upper triangle with `A(1,2) = delta - 1`,
+`A(1,4) = 1` and `A(2,3) = A(3,4) = p`. Here `delta = 2^-24`.
+The scaled unit entry records the reciprocal and the Pfaffian is
+`delta * p`. Run from the repository root for either release.
+
+```bash
+src="$ref/src/pfapack/fortran"
+out=$(mktemp -d)
+for opt in 0 2; do
+    gfortran -O"$opt" -ffp-contract=off c_toolbox/pfaffian_zskr2/fsz_divide.f90 \
+        "$src"/{zsktf2,zskr2}.f -lopenblas -o "$out/probe" || exit 1
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$out/probe" || exit 1
+done
+```
+
+Both builds of both releases on the GNU/Linux host above gave
+`0.161984783004028104 - 0.0560864554368138840i` for the reciprocal
+of the first recorded FSZ pivot. The second case, `p = 5 + 19i`,
+gave `Pf = delta * p`. With the scaled Julia quotient the first
+update leaves an imaginary term of `-2^-55` in `A(1,2)`. This
+amplifies the relative error in both the Pfaffian and the inverse
+cofactor to about `2^-31`. The Rust regression checks the analytical
+result on GNU/Linux. Other platforms use their own division runtimes.
+
 ## Sources
 
 Both mVMC 1.4.0 (`e83aa6cb1e37bfc4876848787ed2f61721a7e972`) and

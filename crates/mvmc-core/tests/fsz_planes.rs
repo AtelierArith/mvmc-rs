@@ -8,6 +8,45 @@ const SITES: [i64; 2] = [2, 0];
 const SPINS: [i64; 2] = [1, 0];
 const SENTINEL: C = C::new(-19., 2.);
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn fsz_platform_reciprocal_preserves_the_small_paired_factor() {
+    // The GNU ZSKTF2 probe in c_toolbox/pfaffian_zskr2 gives (1/p)*p = 1
+    // for p=5+19i. A different quotient leaves an imaginary term of -2^-55
+    // after cancellation, corrupting both Pf and the inverse (#1445).
+    let p = C::new(5., 19.);
+    let delta = 2_f64.powi(-24);
+    let mut m = SlaterMatrixData::zeros(1, 2, 2, true);
+    for (i, j, z) in [
+        (0, 1, C::from(delta - 1.)),
+        (0, 3, C::ONE),
+        (1, 2, p),
+        (2, 3, p),
+    ] {
+        m.slater_elm.set(0, i, j, z);
+        m.slater_elm.set(0, j, i, -z);
+    }
+    calc_m_all_fsz_complex(
+        &[0, 1, 0, 1],
+        &[0, 0, 1, 1],
+        &m.slater_elm,
+        &mut m.inv_m,
+        &mut m.pf_m,
+        0,
+        1,
+        2,
+        2,
+        &ThreadedPfaPackWorkspace::new(4, 1),
+    )
+    .unwrap();
+    // Pf = (delta-1)p + p. After the exact first cancellation allow
+    // eight roundings for the final product and signed inverse cofactor.
+    let expected = p * delta;
+    let tol = 8. * f64::EPSILON;
+    assert!((m.pf_m[0] - expected).norm() <= tol * expected.norm());
+    assert!((m.inv_m.get(0, 0, 1) * delta - 1.).norm() <= tol);
+}
+
 fn set_pair(m: &mut SlaterMatrixData, qp: usize, v: C) {
     // Spins select 5 and 0, in that order. The upper entry of M is v.
     m.slater_elm.set(qp, 5, 0, v);
