@@ -40,6 +40,7 @@ use crate::sync::sync_modified_parameter as sync_modified;
 use crate::sync::sync_modified_parameter_local as sync_modified_parameter;
 
 mod lanczos_accounting;
+mod optimization_callback;
 
 /// The production real, non-FSZ normal-mode sampler of one chain (`VMCMakeSample`): the C-order
 /// driver [`vmc_make_sample_real_repair_timed`](crate::sampling::driver::vmc_make_sample_real_repair_timed),
@@ -346,6 +347,10 @@ fn observe_physcal_green(data: &ExpertModeData, state: &VmcOptimizationState, us
 
 /// Per-step callback; errors propagate to the caller like Julia exceptions.
 /// Arguments are zero-based step, post-sync parameters, measured energy and status.
+/// On distributed runs, apply identical coefficient updates to all ranks
+/// sampling the same chain. The runner does not broadcast callback edits.
+/// Changes to sampling and SR controls, optimization flags or component
+/// layout are reported to every rank before the next step.
 pub type StepCallback<'a> =
     dyn FnMut(usize, &mut ExpertModeData, Complex64, i32) -> Result<(), String> + 'a;
 
@@ -1558,6 +1563,29 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     state.opt_data.clear();
     let n_para = data.count_variational_parameters();
     data.ensure_optimization_flags(n_para);
+    // Only ranks running user code need a snapshot. Every rank still joins
+    // the same agreement, including the sampling-only path.
+    let distributed_callback =
+        options.callback.is_some() && (reducer.world_size() > 1 || reducer.reduction_size() > 1);
+    let mut check_changes = None;
+    let mut finish_step =
+        |step, data: &mut ExpertModeData, state: &VmcOptimizationState, status| {
+            let result = options.callback.as_mut().map_or(Ok(()), |callback| {
+                if distributed_callback && check_changes.is_none() {
+                    check_changes = Some(optimization_callback::guard(data));
+                }
+                callback(step, data, state.energy.etot, status)?;
+                if let Some(check) = &check_changes {
+                    check(data)?;
+                }
+                Ok(())
+            });
+            collective_result(
+                result.and_then(|()| state.validate_declared_mode(data)),
+                reducer,
+                "optimization callback/declaration",
+            )
+        };
     let i_flg_general = data.i_flg_orbital_general;
     let use_fsz = i_flg_general != 0;
     // C VMCMakeSample(comm_child1) generates NVMCSample saved configurations
@@ -1719,15 +1747,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
 
         if options.skip_sr {
             timer.stop(2);
-            let callback_result = options.callback.as_mut().map_or(Ok(()), |callback| {
-                callback(step, data, state.energy.etot, 0)
-            });
-            collective_result(
-                callback_result.and_then(|()| state.validate_declared_mode(data)),
-                reducer,
-                "optimization callback/declaration",
-            )?;
-            return Ok(());
+            return finish_step(step, data, state, 0);
         }
 
         // 6. SR update.
@@ -1782,14 +1802,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
         if step >= window_start {
             store_opt_data(data, state, step - window_start);
         }
-        let callback_result = options.callback.as_mut().map_or(Ok(()), |callback| {
-            callback(step, data, state.energy.etot, info)
-        });
-        collective_result(
-            callback_result.and_then(|()| state.validate_declared_mode(data)),
-            reducer,
-            "optimization callback/declaration",
-        )?;
+        finish_step(step, data, state, info)?;
     }
 
     if let Some(files) = run_files.as_mut() {

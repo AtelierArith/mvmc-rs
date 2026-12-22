@@ -370,3 +370,88 @@ fn negative_clock_and_asymmetric_runner_failures() {
     };
     collective_result(cleanup, &world, "live test cleanup").unwrap();
 }
+
+/// Changing one rank's active set can skip a CG broadcast. Changing the
+/// localized sites can split a shared chain's sampling reductions even
+/// before direct SR. Use a bounded launcher for both cases.
+#[test]
+#[ignore = "requires an explicit 2/4-rank MPI launch with a timeout"]
+fn cg_callback_rejects_rank_local_active_set_changes() {
+    use super::callback_tests;
+
+    let world = crate::mpi::MpiContext::initialize().unwrap();
+    assert!(matches!(world.world_size(), 2 | 4));
+    let data = callback_tests::cg_callback_input();
+    // First prove all ranks broadcast a nonempty search vector at step 1.
+    callback_tests::check_cg_callback_products(&data, &world, false);
+    check_callback_rejection(
+        &world,
+        data,
+        Sfmt19937Rng::new(11272 + world.rank() as u32),
+        |data| data.optimization_flags.fill(0),
+        "optimization_flags",
+    );
+
+    let group = world.split_groups(2).unwrap();
+    let (data, rng) = callback_tests::kondo_callback_input();
+    check_callback_rejection(
+        &group,
+        data,
+        rng,
+        callback_tests::move_local_spin,
+        "LocSpin",
+    );
+}
+
+fn check_callback_rejection(
+    reducer: &impl Reducer,
+    mut data: ExpertModeData,
+    mut rng: Sfmt19937Rng,
+    change: fn(&mut ExpertModeData),
+    expected_error: &str,
+) {
+    let mut state = state_from_data(&data).unwrap();
+    let last_rank = reducer.world_rank() + 1 == reducer.reduction_size();
+    let calls = Cell::new(0);
+    let mut mutate = |step, data: &mut ExpertModeData, _: Complex64, _: i32| {
+        calls.set(calls.get() + 1);
+        if step == 0 {
+            change(data);
+        }
+        Ok(())
+    };
+    let callback: Option<&mut StepCallback<'_>> = if last_rank { Some(&mut mutate) } else { None };
+    let output = fresh_output_directory().unwrap();
+    let result = vmc_para_opt(
+        &mut data,
+        &mut state,
+        &mut rng,
+        Some(&output),
+        reducer,
+        OptimizationOptions {
+            callback,
+            ..Default::default()
+        },
+    );
+    // Use the same communicator again before any rank asserts locally.
+    let mut totals = [i64::from(result.is_err()), calls.get()];
+    reducer.allreduce_sum_i64(&mut totals);
+    if reducer.is_output_root() {
+        assert_eq!(
+            fs::read_to_string(output.join("zvo_out_001.dat"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!output.join("zqp_opt.dat").exists());
+    }
+    fs::remove_dir_all(output).unwrap();
+    assert_eq!(totals, [reducer.reduction_size() as i64, 1]);
+    assert_eq!(calls.get(), i64::from(last_rank));
+    let error = result.unwrap_err();
+    assert!(error.contains("callback"), "{error}");
+    if last_rank {
+        assert!(error.contains(expected_error), "{error}");
+    }
+}
