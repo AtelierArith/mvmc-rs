@@ -98,11 +98,19 @@ impl<T: PfScalar> Layout<T> for Generic {
             if i == j {
                 *a.at(j + j * n) = T::ZERO;
             } else if i < j {
-                // Keep (c + x*t1) - y*t2 in the reference order.
-                let t1 = alpha * *y.at(j);
+                // If the unbounded Y coefficient overflows, use the
+                // pivot-bounded alpha*X on the left only for this term.
+                let yj = *y.at(j);
+                let xi = *x.at(i);
+                let t1 = alpha * yj;
                 let t2 = alpha * *x.at(j);
+                let (left, right) = if t1.finite() {
+                    (xi, t1)
+                } else {
+                    (alpha * xi, yj)
+                };
                 let c = a.at(i + j * n);
-                *c = (*c + *x.at(i) * t1) - *y.at(i) * t2;
+                *c = (*c + left * right) - *y.at(i) * t2;
             }
         }
         sync();
@@ -309,20 +317,64 @@ impl<T: PfScalar> Plane<T> {
         sync();
     }
 
+    /// Preserve the multiply, add/subtract and divide order. Only the
+    /// exceptional retry scales a numerator that exceeded the scalar range.
+    /// The scale leaves room for two real products and the right-hand side.
+    #[inline(always)]
+    fn solve_step<const RETRY: bool, const SUBTRACT: bool>(
+        rhs: T,
+        previous: T,
+        edge: T,
+        divisor: T,
+    ) -> T {
+        let add = |x: T, y: T| if SUBTRACT { x - y } else { x + y };
+        let numerator = add(rhs, previous * edge);
+        if RETRY
+            && !numerator.finite()
+            && previous.finite()
+            && edge.finite()
+            && rhs.finite()
+            && divisor.finite()
+        {
+            // Normal binary64 components have frexp exponent E - 1022.
+            // Clamping smaller exponents cannot affect max(2, ...), even
+            // with the largest edge. Avoid a recursive frexp on the GPU.
+            let exponent = |v: T| (v.max_component().to_bits() >> 52) as i32 - 1022;
+            let ep = exponent(previous);
+            let ee = exponent(edge);
+            let shift = max(2, ep + ee + 3 - T::Real::MAX_EXPONENT);
+            let scale = T::from_real(ldexp(1.0, -shift));
+            add(rhs * scale, (previous * scale) * edge) / (divisor * scale)
+        } else {
+            numerator / divisor
+        }
+    }
+
     /// Skew-tridiagonal solve C = T^-1 M, overwriting A one column at a time.
-    unsafe fn solve(self, vt: *const T) {
+    #[inline(always)]
+    unsafe fn solve<const RETRY: bool>(self, vt: *const T) {
         let Self { a, w, n, .. } = self;
         for j in block_range(0, n) {
             let b = w.at(j * n);
             let c = a.at(j * n);
             *c.at(1) = *b / -*vt;
             for i in (2..n).step_by(2) {
-                *c.at(i + 1) = (*b.at(i) - *c.at(i - 1) * *vt.at(i - 1)) / -*vt.at(i);
+                *c.at(i + 1) = Self::solve_step::<RETRY, true>(
+                    *b.at(i),
+                    *c.at(i - 1),
+                    *vt.at(i - 1),
+                    -*vt.at(i),
+                );
             }
             *c.at(n - 2) = *b.at(n - 1) / *vt.at(n - 2);
             let mut i = n - 3;
             while i >= 1 {
-                *c.at(i - 1) = (*b.at(i) + *c.at(i + 1) * *vt.at(i)) / *vt.at(i - 1);
+                *c.at(i - 1) = Self::solve_step::<RETRY, false>(
+                    *b.at(i),
+                    *c.at(i + 1),
+                    *vt.at(i),
+                    *vt.at(i - 1),
+                );
                 i -= 2;
             }
         }
@@ -353,18 +405,42 @@ impl<T: PfScalar> Plane<T> {
         }
     }
 
-    /// Even normal pivot reciprocals can overflow in the tridiagonal solve.
-    /// The vote orders all stores before a failed inverse is cleared.
+    /// Reuse M, the tridiagonal and permutation after a failed block vote.
+    /// Retry the full product, including for a failed tiled product.
     /// Only C 1.5 separator recovery also clears the Pfaffian.
-    #[inline(always)]
-    unsafe fn finish_inverse(self, separator: bool, bad: bool) {
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn retry_inverse(
+        a: *mut T,
+        w: *mut T,
+        out: *mut T,
+        pf: *mut T,
+        status: *mut i32,
+        n: i32,
+        vt: *const T,
+        idx: *const i32,
+        separator: bool,
+    ) {
+        // Keep these ABI arguments scalar. Passing the whole plane to a
+        // non-inlined device function forces a per-thread local allocation.
+        let plane = Self {
+            a,
+            w,
+            out,
+            pf,
+            status,
+            n,
+        };
+        plane.solve::<true>(vt);
+        sync();
+        let bad = plane.full_product(idx);
         if sync_or(bad) {
-            self.clear_inverse();
+            plane.clear_inverse();
             if tid() == 0 {
                 if separator {
-                    *self.pf = T::ZERO;
+                    *pf = T::ZERO;
                 }
-                *self.status = -1;
+                *status = -1;
             }
         }
     }
@@ -385,7 +461,7 @@ impl<T: PfScalar> Plane<T> {
         }
 
         self.triangular_inverse(s.vt);
-        self.solve(s.vt);
+        self.solve::<false>(s.vt);
         // Compose pivots in ascending order while the other lanes finish C.
         if tid() == 0 {
             for i in 0..self.n {
@@ -403,7 +479,17 @@ impl<T: PfScalar> Plane<T> {
         }
         sync();
         let bad = L::product(self, s);
-        self.finish_inverse(info != 0, bad);
+        if sync_or(bad) {
+            let Self {
+                a,
+                w,
+                out,
+                pf,
+                status,
+                n,
+            } = self;
+            Self::retry_inverse(a, w, out, pf, status, n, s.vt, s.idx, info != 0);
+        }
     }
 }
 

@@ -206,8 +206,8 @@ fn sktf2_generic<T: UpperRank2Kernel, const PARTIAL: bool>(
             let alpha = T::ltl_alpha(pivot, mode);
             let col_k0 = k0 * lda;
             let data = a.as_mut_slice();
-            // A reciprocal can only overflow for a subnormal pivot.
-            // The search already excluded an exactly zero column.
+            // Only a reciprocal overflow affects all columns. A finite
+            // reciprocal can still overflow on an individual Y entry.
             if colmax < f64::MIN_POSITIVE && !alpha.finite() {
                 update_bounded_pivot(data, lda, kk0, k0, pivot, mode);
             } else {
@@ -244,7 +244,6 @@ fn update_bounded_pivot<T: UpperRank2Kernel>(
 
 trait UpperRank2Kernel: BlasScalar {
     fn pivot_score(self) -> f64;
-    fn finite(self) -> bool;
     fn ltl_alpha(pivot: Self, mode: FactorizationMode) -> Self;
     fn update_rank2(
         data: &mut [Self],
@@ -260,9 +259,6 @@ trait UpperRank2Kernel: BlasScalar {
 impl UpperRank2Kernel for f64 {
     fn pivot_score(self) -> f64 {
         self.abs()
-    }
-    fn finite(self) -> bool {
-        self.is_finite()
     }
     fn ltl_alpha(pivot: Self, _mode: FactorizationMode) -> Self {
         1.0 / pivot
@@ -296,9 +292,6 @@ impl UpperRank2Kernel for Complex64 {
         // BLAS IZAMAX uses the one-norm, keeping the first tie.
         self.re.abs() + self.im.abs()
     }
-    fn finite(self) -> bool {
-        self.is_finite()
-    }
     fn ltl_alpha(pivot: Self, mode: FactorizationMode) -> Self {
         if mode != FactorizationMode::Scaled {
             let denom = pivot.re * pivot.re + pivot.im * pivot.im;
@@ -322,10 +315,14 @@ impl UpperRank2Kernel for Complex64 {
             return;
         }
         for j in 0..kk0 {
-            let t1 = alpha * data[j + kk0 * lda];
+            let yj = data[j + kk0 * lda];
+            let t1 = alpha * yj;
+            let bounded = !t1.is_finite();
+            let t1 = if bounded { yj } else { t1 };
             let t2 = alpha * data[j + k0 * lda];
             for i in 0..j {
                 let x = data[i + k0 * lda];
+                let x = if bounded { alpha * x } else { x };
                 let y = data[i + kk0 * lda];
                 let old = data[i + j * lda];
                 // LoopVectorization fuses from the right-hand products through
@@ -507,10 +504,14 @@ fn update_upper_rank2_f64_c_order(data: &mut [f64], lda: usize, kk0: usize, k0: 
         if kk0 > 4 && alpha.is_finite() && std::arch::is_x86_feature_detected!("avx2") {
             check_update_upper_rank2_args(data, lda, kk0, k0);
             let (w, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
-            // SAFETY: AVX2 was detected at runtime; the slices cover `kk0` columns of
-            // `lda` entries and the two source columns (checked by the callee).
-            unsafe { update_upper_rank2_f64_c_order_avx2(w, y, x, lda, kk0, alpha) };
-            return;
+            // An overflowing Y coefficient needs the scalar column repair.
+            // Y[0] never contributes to the strict upper triangle.
+            if alpha.abs() <= 1. || y[1..kk0].iter().all(|&v| (alpha * v).is_finite()) {
+                // SAFETY: AVX2 was detected at runtime; the slices cover `kk0` columns of
+                // `lda` entries and the two source columns (checked by the callee).
+                unsafe { update_upper_rank2_f64_c_order_avx2(w, y, x, lda, kk0, alpha) };
+                return;
+            }
         }
     }
     update_upper_rank2_c_order_scalar(data, lda, kk0, k0, alpha);
@@ -542,6 +543,15 @@ fn update_upper_rank2_c_order_scalar<T: BlasScalar + PartialEq>(
         let temp1 = alpha * col_kk0_data[j];
         let temp2 = alpha * col_k0_data[j];
 
+        // Move the scale to X only for this column. Reassociating
+        // finite products in a neighboring column can erase its pivot.
+        if !temp1.finite() {
+            for i in 0..j {
+                let first = (alpha * col_k0_data[i]) * col_kk0_data[j];
+                col_j[i] = (col_j[i] + first) - col_kk0_data[i] * temp2;
+            }
+            continue;
+        }
         for i in 0..j {
             // dskr2.f and zskr2.f round the sum before subtracting the
             // second product. Regrouping can erase a nonzero pivot (#1422).
@@ -783,6 +793,30 @@ mod tests {
             let pf = utu2pfa_real(&a, &pivots);
             assert!((pf - expected).abs() <= 4. * f64::EPSILON * expected);
         }
+    }
+
+    #[test]
+    fn finite_reciprocal_with_overflowing_adjacent_column_keeps_the_pivot_ratio() {
+        // alpha = 2 is unexceptional but alpha * A12 overflows. A03/A23
+        // is exactly 1/2, or i/2 in the complex case. Check the two-term
+        // Pfaffian A01*A23 + A03*A12 without relying on zero multipliers.
+        let y = 2_f64.powi(1023);
+        let mut real = [0.; 16];
+        real[4] = y / 2.;
+        real[9] = y;
+        real[12] = 0.25;
+        real[14] = 0.5;
+        let mut z = real.map(Complex64::from);
+        z[9].im = -y / 2.;
+        z[12] = Complex64::new(0., 0.25);
+        let mut pivots = [PivotIndex1Based(0); 4];
+        let pf = dskpfa_upper(&mut SqMat::new(&mut real, 4), &mut pivots);
+        let zpf = zskpfa_upper(&mut SqMat::new(&mut z, 4), &mut pivots);
+        let tolerance = 4. * f64::EPSILON;
+        assert!((pf / y - 0.5).abs() <= tolerance);
+        assert!((real[12] - 0.5).abs() <= tolerance);
+        assert!((zpf / y - Complex64::new(0.375, 0.25)).norm() <= tolerance);
+        assert!((z[12] - Complex64::new(0., 0.5)).norm() <= tolerance);
     }
 
     #[test]

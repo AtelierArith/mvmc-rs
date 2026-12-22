@@ -24,6 +24,8 @@ pub trait BlasScalar:
     + crate::pfaffian::PfafOne
     + BlasKernels
 {
+    /// Check individual components without squaring or summing them.
+    fn finite(self) -> bool;
     fn fsz_trtri(a: &mut [Self], lda: usize, n: usize) {
         trtri_uu_inplace(a, lda, 0, 1, n);
     }
@@ -53,6 +55,9 @@ pub trait BlasScalar:
 }
 
 impl BlasScalar for f64 {
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
     fn solve_sktd_c_real(vt: &[Self], b: &[Self], c: &mut [Self], n: usize) {
         crate::utu2::solve_sktd_c_real_f64(vt, b, c, n);
     }
@@ -64,6 +69,9 @@ impl BlasScalar for f64 {
     }
 }
 impl BlasScalar for Complex64 {
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
     fn julia_inv(self) -> Self {
         crate::julia_complex::reciprocal(self)
     }

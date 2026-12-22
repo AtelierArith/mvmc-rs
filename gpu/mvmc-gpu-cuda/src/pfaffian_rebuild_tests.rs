@@ -159,22 +159,53 @@ fn tridiagonal<T: TestScalar>(n: usize, a: f64, b: T, d: f64) -> Vec<T> {
 fn paired_inverse_overflow_restores_reference_input() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let n = 64;
-    // Every exact inverse entry is finite. The paired factor -b/a and the
-    // reference solve's intermediate b*(1/a) both overflow before division
-    // by d. Preserve the original finite Pf, but never publish a NaN inverse.
-    let real = tridiagonal(n, 1e-308, 2., 1e308);
-    let complex = tridiagonal(n, 1e-308, Complex64::new(2., 0.), 1e308);
-    for (kernel, input, lanes) in [
-        ("pfinv_reference_f64", real.as_slice(), 1),
-        ("pfinv_f64", real.as_slice(), 1),
-        ("pfinv_reference_c64", Complex64::as_f64_lanes(&complex), 2),
-        ("pfinv_c64", Complex64::as_f64_lanes(&complex), 2),
+    // The first input overflows both the paired factor -b/a and the
+    // forward solve's b*(1/a). The second overflows b*(1/d) in the
+    // opposite direction despite all pivots being normal.
+    for (a, b, d) in [
+        (1e-308, 2., 1e308),
+        (2_f64.powi(1020), 1024., 2_f64.powi(-1020)),
     ] {
-        let (inv, pf, status) = rebuild(&mut engine, kernel, input, n, lanes);
-        assert_eq!(status, [-1], "{kernel}");
-        assert!((pf[0] - 1.).abs() <= 1e-13, "{kernel}");
-        assert!(pf[1..].iter().all(|&x| x.abs() <= 1e-13), "{kernel}");
-        assert!(inv.iter().all(|&x| x == 0.), "{kernel}");
+        let real = tridiagonal(n, a, b, d);
+        let complex = tridiagonal(n, a, Complex64::new(b, 0.), d);
+        for (kernel, input, lanes) in [
+            ("pfinv_reference_f64", real.as_slice(), 1),
+            ("pfinv_f64", real.as_slice(), 1),
+            ("pfinv_reference_c64", Complex64::as_f64_lanes(&complex), 2),
+            ("pfinv_c64", Complex64::as_f64_lanes(&complex), 2),
+        ] {
+            let (inv, pf, status) = rebuild(&mut engine, kernel, input, n, lanes);
+            assert_eq!(status, [0], "{kernel} a={a}");
+            assert!((pf[0] - a * d).abs() <= 1e-13, "{kernel}");
+            assert!(pf[1..].iter().all(|&x| x.abs() <= 1e-13), "{kernel}");
+            // Form the finite Pf first. The exact odd-column cofactors
+            // repeat beyond the 4x4 prefix because every later edge is 1.
+            for (k, entry) in inv.chunks_exact(lanes).enumerate() {
+                let (i, j) = (k % n, k / n);
+                let (r, c) = (i.min(j), i.max(j));
+                let upper = if !r.is_multiple_of(2) || c.is_multiple_of(2) {
+                    0.
+                } else {
+                    match (r, c) {
+                        (0, 1) => -1. / a,
+                        (0, _) => -b / (a * d),
+                        (2, _) => -1. / d,
+                        _ => -1.,
+                    }
+                };
+                let expected = if i < j { upper } else { -upper };
+                // Keep the original relative bound, including on the tiny
+                // pair. Only subnormal rounding is allowed at zero.
+                let tol = 1e-13 * expected.abs() + 8. * f64::from_bits(1);
+                assert!(
+                    (entry[0] - expected).abs() <= tol,
+                    "{kernel} a={a} ({i},{j})"
+                );
+                assert!(entry[1..]
+                    .iter()
+                    .all(|&x| x.abs() <= 8. * f64::from_bits(1)));
+            }
+        }
     }
 }
 
@@ -229,32 +260,81 @@ fn full_panel_rebuilds_match_cpu_and_inverse_residuals() {
     check::<Complex64>(&mut engine, "pfinv_c64");
 }
 
+fn analytical_batch<T: TestScalar>(
+    engine: &mut CudaEngine,
+    n: usize,
+    input: &[T],
+    view: fn(&[f64]) -> &[T],
+    check: impl FnOnce(usize, &[T], &[T], &[T], &[PlaneStatus]),
+) {
+    let kernel = if T::COMPLEX { "pfinv_c64" } else { "pfinv_f64" };
+    let (inv, pf, st) = rebuild(engine, kernel, T::as_f64_lanes(input), n, T::lanes());
+    let statuses: Vec<_> = st.into_iter().map(PlaneStatus::from_code).collect();
+    check(n, input, view(&inv), view(&pf), &statuses);
+}
+
 #[test]
 #[ignore = "requires CUDA"]
 fn mixed_batch_preserves_bounded_pivot_ratios() {
     use mvmc_gpu::testkit::{bounded_pivot_planes, check_bounded_pivots};
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for n in [4, 64, 128, 130] {
-        let input = bounded_pivot_planes::<f64>(n);
-        let (inv, pf, st) = rebuild(&mut engine, "pfinv_f64", &input, n, 1);
-        let statuses: Vec<_> = st.into_iter().map(PlaneStatus::from_code).collect();
-        check_bounded_pivots(n, &input, &inv, &pf, &statuses);
-
-        let input = bounded_pivot_planes::<Complex64>(n);
-        let (inv, pf, st) = rebuild(
+        analytical_batch(
             &mut engine,
-            "pfinv_c64",
-            Complex64::as_f64_lanes(&input),
             n,
-            2,
+            &bounded_pivot_planes(n),
+            |x| x,
+            check_bounded_pivots,
         );
-        let statuses: Vec<_> = st.into_iter().map(PlaneStatus::from_code).collect();
-        check_bounded_pivots(
+        analytical_batch(
+            &mut engine,
             n,
-            &input,
-            crate::complex_pairs(&inv).unwrap(),
-            crate::complex_pairs(&pf).unwrap(),
-            &statuses,
+            &bounded_pivot_planes(n),
+            |x| crate::complex_pairs(x).unwrap(),
+            check_bounded_pivots,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA; preserve finite columns when another rank-two coefficient overflows"]
+fn rank_two_overflow_preserves_independent_cancellations() {
+    use mvmc_gpu::testkit::{check_rank_two_overflow, rank_two_overflow_planes};
+    fn check_columns<T: TestScalar>(engine: &mut CudaEngine, n: usize, view: fn(&[f64]) -> &[T]) {
+        analytical_batch(
+            engine,
+            n,
+            &rank_two_overflow_planes(n),
+            view,
+            |n, _, inv, pf, status| check_rank_two_overflow(n, inv, pf, status),
+        );
+    }
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [4, 6] {
+        check_columns(&mut engine, n, |x| x);
+        check_columns(&mut engine, n, |x| crate::complex_pairs(x).unwrap());
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA; forward and reverse tridiagonal numerator overflow"]
+fn mixed_batch_recovers_representable_tridiagonal_inverses() {
+    use mvmc_gpu::testkit::{check_tridiagonal_inverses, tridiagonal_planes};
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [4, 64, 128, 130] {
+        analytical_batch(
+            &mut engine,
+            n,
+            &tridiagonal_planes(n),
+            |x| x,
+            check_tridiagonal_inverses,
+        );
+        analytical_batch(
+            &mut engine,
+            n,
+            &tridiagonal_planes(n),
+            |x| crate::complex_pairs(x).unwrap(),
+            check_tridiagonal_inverses,
         );
     }
 }
