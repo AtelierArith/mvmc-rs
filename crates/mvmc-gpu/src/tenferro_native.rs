@@ -261,9 +261,25 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             let a4 = if kk >= 1 {
                 let tau = self.sl(&a2, &[kk, k0, 0], &[kk + 1, k0 + 1, p])?;
                 let tau = self.rs(tau, &[p])?;
-                let alpha = self.div(&one, &tau)?;
-                let x = self.sl(&a2, &[0, k0, 0], &[kk, k0 + 1, p])?;
+                let mut alpha = self.div(&one, &tau)?;
+                let mut x = self.sl(&a2, &[0, k0, 0], &[kk, k0 + 1, p])?;
                 let y = self.sl(&a2, &[0, kk, 0], &[kk, kk + 1, p])?;
+                // CpuEngine already owns the reduced maxima on the host.
+                // Borrow them so ordinary batches issue no extra operations.
+                if colmax.as_slice::<f64>()?.iter().any(|v| v.is_subnormal()) {
+                    // A finite nonzero pivot can have an overflowing reciprocal.
+                    // Select just these planes and store X/tau, whose magnitude
+                    // is bounded by pivoting. The skew update then uses alpha=1.
+                    let min = Tensor::full(DType::F64, [], f64::MIN_POSITIVE)?;
+                    let finite = self.is_finite(&alpha)?;
+                    let candidate = self.select(&is_zero, &min, &colmax)?;
+                    let candidate = self.select(&finite, &min, &candidate)?;
+                    let direct = self.cmp(&candidate, &min, CompareDir::Lt)?;
+                    let divisor = self.select(&direct, &tau, &one)?;
+                    let ratio = self.div(&x, &divisor)?;
+                    x = self.select(&direct, &ratio, &x)?;
+                    alpha = self.select(&direct, &one, &alpha)?;
+                }
                 // Scale each column, then expose the products as rows.
                 let t1 = self.mul(&alpha, &y)?;
                 let t2 = self.mul(&alpha, &x)?;

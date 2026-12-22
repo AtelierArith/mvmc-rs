@@ -43,7 +43,8 @@ trait Layout<T: PfScalar> {
     /// Only lane zero consumes the returned row.
     unsafe fn reduce(s: Scratch<T>, score: T::Real, row: i32) -> i32;
     unsafe fn update(plane: Plane<T>, s: Scratch<T>, k: i32, alpha: T);
-    unsafe fn product(plane: Plane<T>, s: Scratch<T>);
+    /// Return this lane's nonfinite flag while writing the product.
+    unsafe fn product(plane: Plane<T>, s: Scratch<T>) -> bool;
 }
 
 struct Generic;
@@ -112,8 +113,8 @@ impl<T: PfScalar> Layout<T> for Generic {
     }
 
     #[inline(always)]
-    unsafe fn product(plane: Plane<T>, s: Scratch<T>) {
-        plane.full_product(s.idx);
+    unsafe fn product(plane: Plane<T>, s: Scratch<T>) -> bool {
+        plane.full_product(s.idx)
     }
 }
 
@@ -161,6 +162,27 @@ impl<T: PfScalar> Plane<T> {
             *a.at(p + j * n) = -*a.at(p + j * n);
         }
         sync();
+    }
+
+    /// A subnormal pivot can overflow its reciprocal even though pivot
+    /// selection bounds X/p. In that case normalize X directly (#1441).
+    /// An exact common power of two keeps even the smallest components
+    /// normal through Smith division. The pivot is uniform across the block.
+    #[inline(always)]
+    unsafe fn column_scale(x: *mut T, k: i32) -> T {
+        let pivot = *x.at(k);
+        let alpha = T::ONE / pivot;
+        if pivot.score() < T::Real::MIN_NORMAL && !alpha.finite() {
+            let scale = T::from_real(1.0 / T::Real::MIN_NORMAL.into());
+            let denominator = pivot * scale;
+            for i in block_range(0, k) {
+                *x.at(i) = (*x.at(i) * scale) / denominator;
+            }
+            sync();
+            T::ONE
+        } else {
+            alpha
+        }
     }
 
     /// Descending SKTF2. The first zero column gives the 1-based INFO row.
@@ -215,7 +237,7 @@ impl<T: PfScalar> Plane<T> {
                 self.permute_upper(k, p);
             }
             if k >= 1 {
-                let alpha = T::ONE / *x.at(k);
+                let alpha = Self::column_scale(x, k);
                 L::update(self, s, k, alpha);
             }
         }
@@ -308,8 +330,9 @@ impl<T: PfScalar> Plane<T> {
 
     /// M^T C with the pivot sequence applied to both output indices.
     #[inline(always)]
-    unsafe fn full_product(self, idx: *const i32) {
+    unsafe fn full_product(self, idx: *const i32) -> bool {
         let Self { a, w, out, n, .. } = self;
+        let mut bad = false;
         for (i, r, c) in plane_cells(n) {
             let ir = *idx.at(r);
             let ic = *idx.at(c);
@@ -317,8 +340,10 @@ impl<T: PfScalar> Plane<T> {
             for k in 0..=ir {
                 acc = acc + *w.at(k + ir * n) * *a.at(k + ic * n);
             }
+            bad |= !acc.finite();
             *out.at(i) = acc;
         }
+        bad
     }
 
     #[inline(always)]
@@ -328,18 +353,17 @@ impl<T: PfScalar> Plane<T> {
         }
     }
 
-    /// Only a plane recovered through a zero separator has this additional
-    /// C 1.5 check. Its inverse may overflow despite finite paired divisors.
+    /// Even normal pivot reciprocals can overflow in the tridiagonal solve.
+    /// The vote orders all stores before a failed inverse is cleared.
+    /// Only C 1.5 separator recovery also clears the Pfaffian.
     #[inline(always)]
-    unsafe fn validate_recovered(self) {
-        let mut bad = false;
-        for e in block_range(0, self.n * self.n) {
-            bad |= !(*self.out.at(e)).finite();
-        }
+    unsafe fn finish_inverse(self, separator: bool, bad: bool) {
         if sync_or(bad) {
             self.clear_inverse();
             if tid() == 0 {
-                *self.pf = T::ZERO;
+                if separator {
+                    *self.pf = T::ZERO;
+                }
                 *self.status = -1;
             }
         }
@@ -378,13 +402,8 @@ impl<T: PfScalar> Plane<T> {
             }
         }
         sync();
-        L::product(self, s);
-        if info != 0 || (L::TILED && self.n & 63 == 0) {
-            sync();
-        }
-        if info != 0 {
-            self.validate_recovered();
-        }
+        let bad = L::product(self, s);
+        self.finish_inverse(info != 0, bad);
     }
 }
 

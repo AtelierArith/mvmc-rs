@@ -205,6 +205,14 @@ pub unsafe extern "ptx-kernel" fn interval_paired_factor(
                 *pivot = kp;
                 if vmax == 0.0 || !vmax.is_finite() {
                     *bad = k;
+                } else {
+                    // The swap moves this value to (kk, k) without changing
+                    // its sign. Publish both failures at the same barrier.
+                    // If kp == kk there is no intervening swap barrier.
+                    *alpha = 1.0 / *a.cell(kp, k);
+                    if !(*alpha).is_finite() {
+                        *bad = -1;
+                    }
                 }
             }
         }
@@ -221,9 +229,6 @@ pub unsafe extern "ptx-kernel" fn interval_paired_factor(
             for i in block_items(kk) {
                 *a.cell(i, kk) = a.entry(i, kk, raw, pending);
             }
-        }
-        if tid() == 0 {
-            *alpha = 1.0 / *a.cell(kk, k);
         }
         sync();
         let v = raw.at(pending * 4 * n);

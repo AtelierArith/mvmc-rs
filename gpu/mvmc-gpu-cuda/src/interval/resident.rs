@@ -942,18 +942,17 @@ impl ResidentInterval {
         self.commit_real(exec, module)
     }
 
-    /// Factor the requested walkers in scratch without modifying the chain.
-    pub(crate) fn enqueue_real_factor(
+    /// Try the paired factorization and flag walkers needing a full retry.
+    fn enqueue_paired_factor(
         &self,
         exec: &RawExec<'_, '_>,
         module: &RawModule,
         rebuild: &DeviceBuffer,
-    ) -> tenferro_tensor::Result<()> {
+    ) -> tenferro_tensor::Result<bool> {
         let s = &self.sampler;
         let g = s.geom;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
-        let (nt, shared) = crate::pfaffian::launch_geometry(g.n, 8, 1);
         // SAFETY: all buffers and dimensions are owned/validated by this ensemble.
         unsafe {
             // The panel, diagonal and permutations share at most 48 KiB. Smaller
@@ -999,6 +998,26 @@ impl ResidentInterval {
                     ],
                 )?;
             }
+            Ok(paired)
+        }
+    }
+
+    /// Factor the requested walkers in scratch without modifying the chain.
+    pub(crate) fn enqueue_real_factor(
+        &self,
+        exec: &RawExec<'_, '_>,
+        module: &RawModule,
+        rebuild: &DeviceBuffer,
+    ) -> tenferro_tensor::Result<()> {
+        let paired = self.enqueue_paired_factor(exec, module, rebuild)?;
+        let s = &self.sampler;
+        let g = s.geom;
+        let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
+        let i = |n: usize| Arg::I(n as i32);
+        let (nt, shared) = crate::pfaffian::launch_geometry(g.n, 8, 1);
+        // SAFETY: both rebuild masks hold one flag per walker. The same
+        // scratch is reused in stream order after the paired attempt.
+        unsafe {
             exec.launch(
                 module.function("interval_resident_factor")?,
                 ((g.walkers * g.nqp) as u32, 1, 1),

@@ -137,126 +137,87 @@ fn check<T: PfScalar + TestScalar>(engine: &mut CudaEngine, kernel: &str) {
     }
 }
 
+// Nonzero connecting edges avoid a zero separator in the full LTL path.
+// Pf = a*d, inv[0,3] = -b/(a*d). Extra unit edges preserve both values.
+fn tridiagonal<T: TestScalar>(n: usize, a: f64, b: T, d: f64) -> Vec<T> {
+    let mut input = vec![T::zero(); n * n];
+    for i in 0..n - 1 {
+        let edge = match i {
+            0 => T::from_pair(a, 0.),
+            1 => b,
+            2 => T::from_pair(d, 0.),
+            _ => T::one(),
+        };
+        input[i + (i + 1) * n] = edge;
+        input[i + 1 + i * n] = -edge;
+    }
+    input
+}
+
 #[test]
 #[ignore = "requires CUDA; restore original input after paired inverse overflow"]
 fn paired_inverse_overflow_restores_reference_input() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let n = 64;
-    // A tridiagonal prefix with a=1e-308, b=2, d=1e308:
-    // Pf=a*d ~= 1; inv01=-1/a, inv03=-b/(a*d), inv23=-1/d.
-    // Every exact inverse entry is finite, but the lower paired L entry
-    // -b/a overflows. The reference also has arithmetic-generated NaNs at
-    // this scale; preserve its INFO/Pf and output classification rather than
-    // claiming stronger extreme-scale accuracy than the retained contract.
-    // Unit connecting edges retain the full C tridiagonal INFO contract;
-    // disconnected 2x2 blocks can report zero intermediate pivot columns.
-    for lanes in [1, 2] {
-        let mut input = vec![0.0f64; n * n * lanes];
-        let mut expected = vec![0.0f64; n * n * lanes];
-        for i in (0..n).step_by(2) {
-            let value = if i == 0 {
-                1e-308
-            } else if i == 2 {
-                1e308
+    // Every exact inverse entry is finite. The paired factor -b/a and the
+    // reference solve's intermediate b*(1/a) both overflow before division
+    // by d. Preserve the original finite Pf, but never publish a NaN inverse.
+    let real = tridiagonal(n, 1e-308, 2., 1e308);
+    let complex = tridiagonal(n, 1e-308, Complex64::new(2., 0.), 1e308);
+    for (kernel, input, lanes) in [
+        ("pfinv_reference_f64", real.as_slice(), 1),
+        ("pfinv_f64", real.as_slice(), 1),
+        ("pfinv_reference_c64", Complex64::as_f64_lanes(&complex), 2),
+        ("pfinv_c64", Complex64::as_f64_lanes(&complex), 2),
+    ] {
+        let (inv, pf, status) = rebuild(&mut engine, kernel, input, n, lanes);
+        assert_eq!(status, [-1], "{kernel}");
+        assert!((pf[0] - 1.).abs() <= 1e-13, "{kernel}");
+        assert!(pf[1..].iter().all(|&x| x.abs() <= 1e-13), "{kernel}");
+        assert!(inv.iter().all(|&x| x == 0.), "{kernel}");
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA; normal pivots can yield an unrepresentable inverse"]
+fn inverse_overflow_with_finite_reciprocals_is_local_to_one_plane() {
+    fn check_batch<T: TestScalar>(engine: &mut CudaEngine, kernel: &str, n: usize) {
+        // Every pivot and reciprocal is normal. The common Pf is 2^-1000.
+        // The inverse entry (0,3) has magnitude 2^1023 and 2^1030 respectively.
+        // Exercise an overflowing imaginary component with a purely imaginary b.
+        let t = 2_f64.powi(-500);
+        let edge = |x| {
+            if T::COMPLEX {
+                T::from_pair(0., x)
             } else {
-                1.0
-            };
-            input[(i + (i + 1) * n) * lanes] = value;
-            input[(i + 1 + i * n) * lanes] = -value;
-        }
-        for i in (1..n - 1).step_by(2) {
-            let edge = if i == 1 { 2.0 } else { 1.0 };
-            input[(i + (i + 1) * n) * lanes] = edge;
-            input[(i + 1 + i * n) * lanes] = -edge;
-        }
-        // Closed-form tridiagonal inverse: only even-row/odd-column
-        // upper entries are nonzero. Form ratios before products to avoid
-        // overflow in the independent expected-value calculation itself.
-        for i in (0..n).step_by(2) {
-            let mut value = -1.0 / input[(i + (i + 1) * n) * lanes];
-            for j in ((i + 1)..n).step_by(2) {
-                if j > i + 1 {
-                    value *= input[(j - 2 + (j - 1) * n) * lanes] / input[(j - 1 + j * n) * lanes];
-                }
-                expected[(i + j * n) * lanes] = value;
-                expected[(j + i * n) * lanes] = -value;
+                T::from_pair(x, 0.)
             }
+        };
+        let mut input = tridiagonal(n, t, edge(2_f64.powi(23)), t);
+        input.extend(tridiagonal(n, t, edge(2_f64.powi(30)), t));
+        let lanes = T::lanes();
+        let (inv, pf, status) = rebuild(engine, kernel, T::as_f64_lanes(&input), n, lanes);
+        assert_eq!(status, [0, -1], "{kernel} n={n}");
+        // Unit spectator pairs add only exact products. Allow a few roundings
+        // at the scale of the tiny Pf and the large but finite cofactor ratio.
+        let tol = 8. * f64::EPSILON;
+        for value in pf.chunks_exact(lanes) {
+            assert!((value[0] / (t * t) - 1.).abs() <= tol, "{kernel} n={n}");
+            assert!(value[1..].iter().all(|&x| x.abs() <= tol * (t * t)));
         }
-        let mut reference_output = None;
-        for reference in [true, false] {
-            let kernel = match (lanes, reference) {
-                (1, true) => "pfinv_reference_f64",
-                (1, false) => "pfinv_f64",
-                (_, true) => "pfinv_reference_c64",
-                (_, false) => "pfinv_c64",
-            };
-            let (actual, pf, status) =
-                with_raw_exec(&mut engine, "pfaffian.scaled.probe", |exec| {
-                    let module = crate::load_module(
-                        exec,
-                        &[
-                            "pfinv_f64",
-                            "pfinv_c64",
-                            "pfinv_reference_f64",
-                            "pfinv_reference_c64",
-                        ],
-                    )?;
-                    let a = exec.alloc_f64(input.len())?;
-                    let w = exec.alloc_f64(input.len())?;
-                    let out = exec.alloc_f64(input.len())?;
-                    let pf = exec.alloc_f64(lanes)?;
-                    let status = exec.alloc_bytes(4)?;
-                    let mut host = (vec![0.0f64; input.len()], vec![0.0f64; lanes], vec![0i32]);
-                    let (nt, shared) = super::launch_geometry(n, 8, lanes);
-                    unsafe {
-                        exec.upload(exec.ptr(&a)?, &input)?;
-                        exec.launch(
-                            module.function(kernel)?,
-                            (1, 1, 1),
-                            nt,
-                            shared,
-                            &[
-                                Arg::P(exec.ptr(&a)?),
-                                Arg::P(exec.ptr(&w)?),
-                                Arg::P(exec.ptr(&out)?),
-                                Arg::P(exec.ptr(&pf)?),
-                                Arg::P(exec.ptr(&status)?),
-                                Arg::I(n as i32),
-                            ],
-                        )?;
-                        exec.download(&mut host.0, exec.ptr(&out)?)?;
-                        exec.download(&mut host.1, exec.ptr(&pf)?)?;
-                        exec.download(&mut host.2, exec.ptr(&status)?)?;
-                    }
-                    Ok(host)
-                })
-                .unwrap();
-            assert_eq!(
-                status,
-                [0],
-                "lanes={lanes} reference={reference}: preserve C-order INFO"
-            );
-            assert!((pf[0] - 1.0).abs() <= 1e-13);
-            if reference {
-                reference_output = Some(actual);
-                continue;
-            }
-            let baseline = reference_output.as_ref().unwrap();
-            for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
-                if baseline[i].is_nan() {
-                    assert!(a.is_nan(), "lanes={lanes} NaN class {i}");
-                    continue;
-                }
-                if baseline[i].is_infinite() {
-                    assert_eq!(a, baseline[i], "infinity sign {i}");
-                    continue;
-                }
-                assert!(
-                    a.is_finite() && (a - e).abs() <= 1e-13 * e.abs().max(1.0),
-                    "lanes={lanes} inverse[{i}] {a} vs {e}"
-                );
-            }
-        }
+        let (good, failed) = inv.split_at(n * n * lanes);
+        assert!(good.iter().all(|x| x.is_finite()), "{kernel} n={n}");
+        assert!(failed.iter().all(|&x| x == 0.), "{kernel} n={n}");
+        let expected = -2_f64.powi(1023);
+        let ij = 3 * n * lanes + lanes - 1;
+        let ji = 3 * lanes + lanes - 1;
+        assert!((good[ij] / expected - 1.).abs() <= tol, "{kernel} n={n}");
+        assert!((good[ji] / expected + 1.).abs() <= tol, "{kernel} n={n}");
+    }
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [4, 64, 128, 130] {
+        check_batch::<f64>(&mut engine, "pfinv_f64", n);
+        check_batch::<Complex64>(&mut engine, "pfinv_c64", n);
     }
 }
 
@@ -266,6 +227,36 @@ fn full_panel_rebuilds_match_cpu_and_inverse_residuals() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     check::<f64>(&mut engine, "pfinv_f64");
     check::<Complex64>(&mut engine, "pfinv_c64");
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn mixed_batch_preserves_bounded_pivot_ratios() {
+    use mvmc_gpu::testkit::{bounded_pivot_planes, check_bounded_pivots};
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [4, 64, 128, 130] {
+        let input = bounded_pivot_planes::<f64>(n);
+        let (inv, pf, st) = rebuild(&mut engine, "pfinv_f64", &input, n, 1);
+        let statuses: Vec<_> = st.into_iter().map(PlaneStatus::from_code).collect();
+        check_bounded_pivots(n, &input, &inv, &pf, &statuses);
+
+        let input = bounded_pivot_planes::<Complex64>(n);
+        let (inv, pf, st) = rebuild(
+            &mut engine,
+            "pfinv_c64",
+            Complex64::as_f64_lanes(&input),
+            n,
+            2,
+        );
+        let statuses: Vec<_> = st.into_iter().map(PlaneStatus::from_code).collect();
+        check_bounded_pivots(
+            n,
+            &input,
+            crate::complex_pairs(&inv).unwrap(),
+            crate::complex_pairs(&pf).unwrap(),
+            &statuses,
+        );
+    }
 }
 
 #[test]

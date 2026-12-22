@@ -103,11 +103,11 @@ impl Layout<f64> for Wide {
     }
 
     #[inline(always)]
-    unsafe fn product(plane: Plane<f64>, s: Scratch<f64>) {
+    unsafe fn product(plane: Plane<f64>, s: Scratch<f64>) -> bool {
         if plane.n & 63 == 0 {
-            tiled_product(plane, s.piv);
+            tiled_product(plane, s.piv)
         } else {
-            plane.full_product(s.idx);
+            plane.full_product(s.idx)
         }
     }
 }
@@ -133,8 +133,9 @@ unsafe fn load_columns(src: *const f64, n: i32) -> [[f64; 2]; 4] {
 /// tile contains a 16x16 grid of 4x4 register tiles. The k loop ends at
 /// the end of the macro row. The extra terms there are zeros in M.
 #[inline(always)]
-unsafe fn tiled_product(plane: Plane<f64>, inv: *const i32) {
+unsafe fn tiled_product(plane: Plane<f64>, inv: *const i32) -> bool {
     let Plane { a, w, out, n, .. } = plane;
+    let mut bad = false;
     let tiles = n >> 6;
     for ma in 0..tiles {
         let kmax = (ma + 1) * 64;
@@ -161,21 +162,32 @@ unsafe fn tiled_product(plane: Plane<f64>, inv: *const i32) {
                         }
                     }
                 }
-                for (q, column) in g.iter().enumerate() {
-                    let j = j0 + q as i32;
-                    let c = *inv.at(j);
-                    for (p, &value) in column.iter().enumerate() {
-                        let i = i0 + p as i32;
-                        if i <= j {
-                            let r = *inv.at(i);
-                            *out.at(r + c * n) = value;
-                            if i < j {
-                                *out.at(c + r * n) = 0.0 - value;
-                            }
-                        }
-                    }
-                }
+                // Explicit columns keep the 4x4 tile in registers even
+                // when the compiler declines to unroll a nested scatter.
+                bad |= scatter(out, inv, n, i0, j0, g[0]);
+                bad |= scatter(out, inv, n, i0, j0 + 1, g[1]);
+                bad |= scatter(out, inv, n, i0, j0 + 2, g[2]);
+                bad |= scatter(out, inv, n, i0, j0 + 3, g[3]);
             }
         }
     }
+    bad
+}
+
+#[inline(always)]
+unsafe fn scatter(out: *mut f64, inv: *const i32, n: i32, i0: i32, j: i32, col: [f64; 4]) -> bool {
+    let c = *inv.at(j);
+    let mut bad = false;
+    for (p, value) in col.into_iter().enumerate() {
+        let i = i0 + p as i32;
+        if i <= j {
+            let r = *inv.at(i);
+            bad |= !value.is_finite();
+            *out.at(r + c * n) = value;
+            if i < j {
+                *out.at(c + r * n) = 0.0 - value;
+            }
+        }
+    }
+    bad
 }
