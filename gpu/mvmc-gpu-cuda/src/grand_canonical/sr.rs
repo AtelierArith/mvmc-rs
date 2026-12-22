@@ -3,12 +3,8 @@
 mod split;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod split_tests;
-use super::{
-    invalid,
-    physcal::{upload, Plan},
-    GcOutput, GcSampling,
-};
-use crate::opt;
+use super::{invalid, physcal::Plan, GcOutput, GcSampling};
+use crate::opt::{self, upload};
 use mvmc_core::output_files::{create_sr_info, format_sr_info_row, SrInfoRow};
 use mvmc_core::state::VmcOptimizationState;
 use mvmc_expert_parsers::ExpertModeData;

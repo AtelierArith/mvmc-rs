@@ -1,5 +1,5 @@
 use super::*;
-use crate::numerical_comparison;
+use crate::{numerical_comparison, opt::upload};
 use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
@@ -48,13 +48,6 @@ fn array<T: std::str::FromStr, const N: usize>(
     fields: &mut std::str::SplitAsciiWhitespace<'_>,
 ) -> [T; N] {
     std::array::from_fn(|_| fields.next().unwrap().parse().ok().unwrap())
-}
-
-fn upload<T: Copy>(exec: &RawExec<'_, '_>, values: &[T]) -> Result<DeviceBuffer> {
-    let buffer = exec.alloc_bytes(std::mem::size_of_val(values))?;
-    // SAFETY: exact-size allocation and the raw scope retains the destination.
-    unsafe { exec.upload(exec.ptr(&buffer)?, values)? };
-    Ok(buffer)
 }
 
 pub(super) fn download<T: Copy + Default>(
