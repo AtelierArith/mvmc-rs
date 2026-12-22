@@ -122,7 +122,7 @@ pub struct ResidentInterval {
     pub(crate) rng: DeviceRng,
     pub(crate) error: DeviceBuffer,
     total_accepts: DeviceBuffer,
-    fallback: DeviceBuffer,
+    pub(crate) fallback: DeviceBuffer,
     delayed: DeviceBuffer,
     /// Per-(walker, QP) validity, i32 0/1 (#573). Invalid planes carry no
     /// usable inverse; their walker uses full-Pfaffian fallbacks.

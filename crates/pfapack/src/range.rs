@@ -1,4 +1,4 @@
-//! Binary diagonal scaling for a failed skew factorization.
+//! Exact inverse zeros and binary scaling for skew factorizations.
 //!
 //! A full rank-two update may need an entry larger than the output type
 //! even when both Pf(A) and A⁻¹ are representable. Try this transformation
@@ -15,6 +15,10 @@ pub trait ScaleScalar:
     #[doc(hidden)]
     fn scale_components(self) -> [f64; 2];
 
+    /// Clear a forced zero, preserving either sign of any already-zero component.
+    #[doc(hidden)]
+    fn clear_roundoff(&mut self);
+
     /// A component of a finite result lies in the largest binary exponent.
     /// This only selects candidates for an exact check, never rejects one.
     #[inline]
@@ -25,14 +29,29 @@ pub trait ScaleScalar:
 }
 
 impl ScaleScalar for f64 {
+    #[inline]
     fn scale_components(self) -> [f64; 2] {
         [self, 0.]
+    }
+
+    #[inline]
+    fn clear_roundoff(&mut self) {
+        if *self != 0. {
+            *self = 0.;
+        }
     }
 }
 
 impl ScaleScalar for Complex64 {
+    #[inline]
     fn scale_components(self) -> [f64; 2] {
         [self.re, self.im]
+    }
+
+    #[inline]
+    fn clear_roundoff(&mut self) {
+        self.re.clear_roundoff();
+        self.im.clear_roundoff();
     }
 }
 
@@ -94,80 +113,177 @@ pub fn forced_pair_overflow<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usiz
     exponent >= 1024
 }
 
-// A single nonzero Aij forces row j of the inverse to vanish off i.
-fn inverse_support<T: ScaleScalar>(
+// Stop at the second nonzero. A dense plane takes at most 2n upper reads.
+#[inline]
+fn visit_singletons<T: ScaleScalar>(
     n: usize,
     upper: impl Fn(usize, usize) -> T,
-) -> Option<Vec<Option<usize>>> {
-    let mut only_column = vec![None; n];
-    for i in 0..n {
-        let mut neighbors =
-            (0..n).filter(|&j| i != j && upper(i.min(j), i.max(j)).scale_components() != [0., 0.]);
-        let j = neighbors.next()?;
-        if neighbors.next().is_none() {
-            if only_column[j].is_some() {
-                // Two rows supported on the same single column are dependent.
-                return None;
-            }
-            only_column[j] = Some(i);
-        }
-    }
-    Some(only_column)
-}
-
-fn clear_forced_zeros<T: ScaleScalar>(only_column: &[Option<usize>], inv: &mut [T]) -> bool {
-    if !inv
-        .iter()
-        .all(|x| x.scale_components().into_iter().all(f64::is_finite))
-    {
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    if n < 2 || !n.is_multiple_of(2) || n.checked_mul(n).is_none() {
         return false;
     }
-    let n = only_column.len();
-    for (i, &allowed) in only_column.iter().enumerate() {
-        let Some(k) = allowed else { continue };
-        // If row k has only Aki, (AB)kj = Aki Bij = 0 for j ≠ k.
-        // Skew symmetry forces the transposed zero too. Even a tiny
-        // roundoff here can yield an enormous residual (#1451).
-        for j in 0..n {
-            if j != k {
-                inv[i + j * n] = T::default();
-                inv[j + i * n] = T::default();
+    // Reuse each adjacent edge as the next row's first candidate.
+    // Only the endpoints of a dense matrix or chain need more reads.
+    let mut left = false;
+    'rows: for i in 0..n {
+        let mut first = if left { i - 1 } else { n };
+        left = i + 1 < n && upper(i, i + 1).scale_components() != [0., 0.];
+        if left {
+            if first != n {
+                continue;
             }
+            first = i + 1;
+        }
+        for j in 0..i.saturating_sub(1) {
+            if upper(j, i).scale_components() != [0., 0.] {
+                if first != n {
+                    continue 'rows;
+                }
+                first = j;
+            }
+        }
+        for j in i + 2..n {
+            if upper(i, j).scale_components() != [0., 0.] {
+                if first != n {
+                    continue 'rows;
+                }
+                first = j;
+            }
+        }
+        if first == n || !visit(first, i) {
+            return false;
         }
     }
     true
 }
 
-/// Restore exact zeros in a finite, compact column-major inverse for
-/// a [top-exponent](ScaleScalar::has_top_exponent) Pfaffian. Skip the
-/// correction unless the strict upper input contains a large component.
-/// Return false for malformed shapes, nonfinite input or failed correction.
-#[cold]
+#[inline]
+fn restore_row<T: ScaleScalar>(inverse: &mut [T], n: usize, i: usize, k: usize) {
+    // If row k has only Aki, (AB)kj = Aki Bij = 0 for j ≠ k.
+    // Skew symmetry forces the transposed zero too. Even a tiny
+    // roundoff here can yield an enormous residual (#1454).
+    for j in 0..n {
+        if j != k {
+            inverse[i + j * n].clear_roundoff();
+            inverse[j + i * n].clear_roundoff();
+        }
+    }
+}
+
+/// Exact inverse zeros implied by the nonzero pattern of a skew matrix.
+///
+/// Capture the strict upper pattern before an in-place solve. Apply the
+/// constraints only after the solver's own failure and finite-result checks.
+pub struct InverseSupport {
+    n: usize,
+    // An empty vector means no off-diagonal corrections. Otherwise n marks free rows.
+    only_column: Vec<usize>,
+}
+
+impl InverseSupport {
+    /// Read at most two neighbors per row and allocate only for a
+    /// singleton. Return None for malformed dimensions, an empty row,
+    /// or two singleton rows supported on the same column. The solver
+    /// remains responsible for checking input finiteness and diagnosing
+    /// singularity.
+    #[inline]
+    pub fn from_upper<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usize) -> T) -> Option<Self> {
+        let mut only_column = Vec::new();
+        visit_singletons(n, upper, |j, i| {
+            if n == 2 {
+                return true;
+            }
+            if only_column.is_empty() {
+                only_column.resize(n, n);
+            }
+            if only_column[j] != n {
+                return false;
+            }
+            only_column[j] = i;
+            true
+        })
+        .then_some(Self { n, only_column })
+    }
+
+    /// Restore both triangles of a compact column-major inverse whose
+    /// components the caller has **already** checked for finiteness.
+    /// Return false if the destination is too short. Either sign of the
+    /// inverse is supported and trailing padding is untouched.
+    #[inline]
+    pub fn restore_finite<T: ScaleScalar>(&self, inverse: &mut [T]) -> bool {
+        let n = self.n;
+        if inverse.len() < n * n {
+            return false;
+        }
+        if n == 2 {
+            inverse[0].clear_roundoff();
+            inverse[3].clear_roundoff();
+        }
+        for (i, &k) in self.only_column.iter().enumerate() {
+            if k != n {
+                restore_row(inverse, n, i, k);
+            }
+        }
+        true
+    }
+
+    /// Validate the inverse before removing any structural zeros.
+    pub fn restore<T: ScaleScalar>(&self, inverse: &mut [T]) -> bool {
+        let Some(plane) = inverse.get_mut(..self.n * self.n) else {
+            return false;
+        };
+        plane
+            .iter()
+            .all(|x| x.scale_components().into_iter().all(f64::is_finite))
+            && self.restore_finite(plane)
+    }
+
+    /// Apply the constraints of an available strict upper input after
+    /// checking every inverse component for finiteness in the solver.
+    /// Discard the work buffer on failure.
+    #[inline]
+    pub fn restore_finite_from_upper<T: ScaleScalar>(
+        n: usize,
+        upper: impl Fn(usize, usize) -> T,
+        inverse: &mut [T],
+    ) -> bool {
+        if n > u128::BITS as usize {
+            return Self::from_upper(n, upper).is_some_and(|s| s.restore_finite(inverse));
+        }
+        if inverse.len() < n * n {
+            return false;
+        }
+        // Mark dependent singleton columns in one machine-independent
+        // bitset. No storage for the individual rows is needed here.
+        let mut seen = 0u128;
+        visit_singletons(n, upper, |j, i| {
+            let bit = 1u128 << j;
+            if seen & bit != 0 {
+                return false;
+            }
+            seen |= bit;
+            restore_row(inverse, n, j, i);
+            true
+        })
+    }
+}
+
+/// Restore exact zeros of a successful solve using its original strict
+/// upper triangle. Reject a nonfinite inverse before changing either half.
+/// Discard the work buffer on failure.
 pub fn restore_forced_zeros<T: ScaleScalar>(
     n: usize,
     upper: impl Fn(usize, usize) -> T,
     inverse: &mut [T],
 ) -> bool {
-    if n < 2 || !n.is_multiple_of(2) || n.checked_mul(n).is_none_or(|len| len > inverse.len()) {
+    let Some(plane) = n.checked_mul(n).and_then(|len| inverse.get_mut(..len)) else {
         return false;
-    }
-    let mut large = false;
-    for j in 0..n {
-        for i in 0..j {
-            let [re, im] = upper(i, j).scale_components();
-            if !re.is_finite() || !im.is_finite() {
-                return false;
-            }
-            large |= re.abs().max(im.abs()) >= f64::MAX / 4.;
-        }
-    }
-    let inverse = &mut inverse[..n * n];
-    if !large {
-        return inverse
-            .iter()
-            .all(|x| x.scale_components().into_iter().all(f64::is_finite));
-    }
-    inverse_support(n, upper).is_some_and(|only| clear_forced_zeros(&only, inverse))
+    };
+    plane
+        .iter()
+        .all(|x| x.scale_components().into_iter().all(f64::is_finite))
+        && InverseSupport::restore_finite_from_upper(n, upper, plane)
 }
 
 /// Per-row factors of a diagonal congruence C = D A D.
@@ -176,7 +292,7 @@ pub fn restore_forced_zeros<T: ScaleScalar>(
 /// rescaling could overflow a large inverse entry on unrelated rows.
 pub struct SkewScale {
     factors: Vec<f64>,
-    only_column: Vec<Option<usize>>,
+    support: InverseSupport,
 }
 
 impl SkewScale {
@@ -206,11 +322,8 @@ impl SkewScale {
             }
         }
         let factors = factors?;
-        let only_column = inverse_support(n, |i, j| a[i + j * n])?;
-        Some(Self {
-            factors,
-            only_column,
-        })
+        let support = InverseSupport::from_upper(n, |i, j| a[i + j * n])?;
+        Some(Self { factors, support })
     }
 
     /// Form both triangles of C from the strict upper entries of A.
@@ -269,7 +382,7 @@ impl SkewScale {
         let n = self.factors.len();
         let inv = inv.get_mut(..n * n)?;
         let pf = self.restore_pfaffian(pf)?;
-        if !clear_forced_zeros(&self.only_column, inv) {
+        if !self.support.restore(inv) {
             return None;
         }
         for (col, &dj) in inv.chunks_exact_mut(n).zip(&self.factors) {
@@ -294,8 +407,107 @@ impl SkewScale {
 #[cfg(test)]
 mod tests {
     use super::{
-        forced_pair_overflow, restore_forced_zeros, Complex64 as C, ScaleScalar, SkewScale,
+        forced_pair_overflow, restore_forced_zeros, Complex64 as C, InverseSupport, ScaleScalar,
+        SkewScale,
     };
+
+    #[test]
+    fn dense_support_stops_after_two_entries_per_row_without_allocating() {
+        for n in [2, 4, 128] {
+            let reads = std::cell::Cell::new(0);
+            let support = InverseSupport::from_upper(n, |i, j| {
+                assert!(i < j && j < n);
+                reads.set(reads.get() + 1);
+                C::new(0., f64::from_bits(1))
+            })
+            .unwrap();
+            assert!(reads.get() <= 2 * n);
+            assert_eq!(support.only_column.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn a_chain_reads_each_adjacent_edge_once_and_only_scans_the_endpoints() {
+        let n = 32;
+        let reads = std::cell::Cell::new(0);
+        let adjacent = std::cell::Cell::new(0);
+        let support = InverseSupport::from_upper(n, |i, j| {
+            assert!(i < j && j < n);
+            reads.set(reads.get() + 1);
+            if j == i + 1 {
+                adjacent.set(adjacent.get() + 1);
+                1.
+            } else {
+                0.
+            }
+        })
+        .unwrap();
+        assert_eq!(adjacent.get(), n - 1);
+        assert!(reads.get() < 3 * n);
+        assert_eq!(support.only_column[1], 0);
+        assert_eq!(support.only_column[n - 2], n - 1);
+    }
+
+    #[test]
+    fn preserve_existing_signed_zeros_and_reject_empty_or_dependent_support() {
+        assert!(InverseSupport::from_upper(0, |_, _| 0.).is_none());
+        let mut tiny = [-0., -1., 1., -0.];
+        let support = InverseSupport::from_upper(2, |_, _| 1.).unwrap();
+        assert!(support.restore_finite(&mut tiny));
+        assert!(restore_forced_zeros(2, |_, _| 1., &mut tiny));
+        assert!(tiny[0].is_sign_negative() && tiny[3].is_sign_negative());
+        for n in [4, 128, 130] {
+            let mut inverse = vec![C::new(-0., -0.); n * n];
+            let paired = |i: usize, j| C::from(f64::from(i.is_multiple_of(2) && j == i + 1));
+            assert!(restore_forced_zeros(n, paired, &mut inverse));
+            assert!(inverse
+                .iter()
+                .all(|x| x.re.is_sign_negative() && x.im.is_sign_negative()));
+            let dependent = |i, _| C::from(f64::from(i == 0));
+            assert!(!restore_forced_zeros(n, dependent, &mut inverse));
+        }
+    }
+
+    #[test]
+    fn clear_only_the_nonzero_component_of_a_forced_complex_zero() {
+        let upper = |i, j| C::from(f64::from(matches!((i, j), (0, 1) | (2, 3))));
+        let mut inverse = [C::ZERO; 16];
+        inverse[6] = C::new(-0., f64::EPSILON);
+        inverse[9] = C::new(-f64::EPSILON, -0.);
+        let mut saved = inverse;
+        assert!(restore_forced_zeros(4, upper, &mut inverse));
+        assert!(InverseSupport::from_upper(4, upper)
+            .unwrap()
+            .restore(&mut saved));
+        for plane in [inverse, saved] {
+            assert!(plane[6] == C::ZERO && plane[9] == C::ZERO);
+            assert!(plane[6].re.is_sign_negative() && plane[6].im.is_sign_positive());
+            assert!(plane[9].re.is_sign_positive() && plane[9].im.is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn direct_support_keeps_a_tiny_second_neighbor_and_checks_before_writing() {
+        // A01 = A23 = 1, A12 = t implies B03 = -t, while B12 = B21 = 0.
+        let t = C::new(0., 2f64.powi(-500));
+        let upper = |i, j| match (i, j) {
+            (0, 1) | (2, 3) => C::ONE,
+            (1, 2) => t,
+            _ => C::ZERO,
+        };
+        let mut inv = [C::ZERO; 17];
+        inv[12] = -t;
+        inv[3] = t;
+        inv[9] = t;
+        inv[6] = C::new(f64::NAN, 0.);
+        inv[16] = inv[6];
+        assert!(!restore_forced_zeros(4, upper, &mut inv));
+        assert!(inv[6].re.is_nan() && inv[9] == t);
+        inv[6] = -t;
+        assert!(restore_forced_zeros(4, upper, &mut inv));
+        assert!(inv[6] == C::ZERO && inv[9] == C::ZERO);
+        assert!(inv[12] == -t && inv[3] == t && inv[16].re.is_nan());
+    }
 
     #[test]
     fn only_reject_provable_overflow_of_a_forced_product() {

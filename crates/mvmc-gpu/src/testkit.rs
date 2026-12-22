@@ -154,6 +154,23 @@ pub fn rank_two_growth_with_x<T: TestScalar>(
     phased: bool,
     x: f64,
 ) -> (Vec<T>, T, Vec<T>) {
+    growth_case(n, connected, h, phased, x, 0.)
+}
+
+/// The connected growth case with a second, tiny nonzero in row 1.
+/// Before phasing, A15 = 2^-512 and B04 = 2^-515 for B = A⁻¹.
+pub fn small_nonzero_inverse<T: TestScalar>(n: usize, phased: bool) -> (Vec<T>, T, Vec<T>) {
+    growth_case(n, true, 1., phased, 2., 2_f64.powi(-512))
+}
+
+fn growth_case<T: TestScalar>(
+    n: usize,
+    connected: bool,
+    h: f64,
+    phased: bool,
+    x: f64,
+    y: f64,
+) -> (Vec<T>, T, Vec<T>) {
     assert!(n >= 6 && n.is_multiple_of(2));
     let mut a = vec![T::zero(); n * n];
     let mut inv = a.clone();
@@ -165,7 +182,7 @@ pub fn rank_two_growth_with_x<T: TestScalar>(
     };
     let p = if connected { 2 } else { n - 4 };
     let (q, r, s) = (p + 1, p + 2, p + 3);
-    // Rows 1 and q force pairs 01 and pq. The last pair rs gives
+    // Row q forces pq, which in turn forces rs and 01, giving
     // Pf = x * 1 * 4. The fourth arguments are the signed cofactors / Pf.
     set(0, 1, x, -1. / x);
     set(p, q, 1., -1.);
@@ -176,6 +193,15 @@ pub fn rank_two_growth_with_x<T: TestScalar>(
     set(1, q, 0., 1.5 * (h / x));
     set(1, r, 0., -0.5 / x);
     set(q, s, 0., 0.25 * h);
+    if y != 0. {
+        // A1s changes three cofactors. Pf stays 4x since pairing
+        // 1 with s would leave r without a partner after pq.
+        let b = 0.25 * (y / x);
+        set(1, s, y, 0.);
+        set(0, q, 0., -h * b);
+        set(0, r, 0., b);
+        set(q, r, 0., h * b);
+    }
     if connected {
         // Extending the chain by a unit pair copies column s of the
         // core inverse into every new odd column above the chain.

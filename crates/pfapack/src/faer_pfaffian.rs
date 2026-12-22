@@ -12,7 +12,7 @@ use colmat::linalg::pfaffian::{
 use colmat::{MatMut, MatRef, Par};
 use num_complex::Complex64;
 
-use crate::range::{forced_pair_overflow, restore_forced_zeros, ScaleScalar};
+use crate::range::{forced_pair_overflow, InverseSupport, ScaleScalar};
 
 pub use colmat::linalg::pfaffian::PfaffianError;
 
@@ -149,13 +149,13 @@ macro_rules! inverse_workspace {
                 if sensitive_pair(n, a, out, $sensitivity) {
                     return Err(PfaffianError::NumericalFailure);
                 }
-                if pf.has_top_exponent() {
-                    // colmat reads the lower triangle. Recover its skew
-                    // counterpart before checking the near-limit result.
-                    let upper = |i: usize, j: usize| -a[j + i * n];
-                    if forced_pair_overflow(n, upper) || !restore_forced_zeros(n, upper, out) {
-                        return Err(PfaffianError::NumericalFailure);
-                    }
+                // colmat validates the inverse and reads the lower
+                // triangle. Use its skew counterpart for exact zeros.
+                let upper = |i: usize, j: usize| -a[j + i * n];
+                if (pf.has_top_exponent() && forced_pair_overflow(n, upper))
+                    || (n != 0 && !InverseSupport::restore_finite_from_upper(n, upper, out))
+                {
+                    return Err(PfaffianError::NumericalFailure);
                 }
                 Ok(pf)
             }

@@ -39,7 +39,7 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use num_complex::Complex64;
-use pfapack::range::{forced_pair_overflow, restore_forced_zeros, ScaleScalar, SkewScale};
+use pfapack::range::{forced_pair_overflow, InverseSupport, ScaleScalar, SkewScale};
 use pfapack::{
     dsktf2, utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real,
     zsktf2_c_compat, zsktf2_fsz, zsktf2_turbo, SqMat,
@@ -953,6 +953,9 @@ fn solve_slater_plane<T: ScaleScalar>(
     mut invert: impl FnMut(&mut [T], &mut T) -> Result<(), CalcMAllError>,
 ) -> Result<(), CalcMAllError> {
     assemble(plane)?;
+    // The upper solve destroys its input. Capture only exact constraints
+    // and let the solver report its own INFO before acting on them.
+    let support = InverseSupport::from_upper(n, |i, j| plane[i + j * n]);
     let original = || {
         let mut a = vec![T::default(); n * n];
         assemble(&mut a)?;
@@ -977,10 +980,12 @@ fn solve_slater_plane<T: ScaleScalar>(
     };
     if pf.has_top_exponent() {
         let a = original()?;
-        let upper = |i, j| a[i + j * n];
-        if forced_pair_overflow(n, upper) || !restore_forced_zeros(n, upper, plane) {
+        if forced_pair_overflow(n, |i, j| a[i + j * n]) {
             return Err(CalcMAllError::NonFinitePfaffian { qp });
         }
+    }
+    if !support.is_some_and(|s| s.restore_finite(plane)) {
+        return Err(CalcMAllError::NonFinitePfaffian { qp });
     }
     *pf_slot = pf;
     Ok(())
@@ -1107,14 +1112,12 @@ pub(crate) fn rebuild_real<const NEGATIVE_INVERSE: bool>(
         }
         Err(error) => return Err(error),
     };
-    if pf.has_top_exponent() {
-        let upper = |i, j| ws.buf_m_real[i + j * n_size];
-        if forced_pair_overflow(n_size, upper) {
-            return Err(RealRebuildError::NonFinite(f64::INFINITY.copysign(pf)));
-        }
-        if !restore_forced_zeros(n_size, upper, plane) {
-            return Err(RealRebuildError::NonFinite(pf));
-        }
+    let upper = |i, j| ws.buf_m_real[i + j * n_size];
+    if pf.has_top_exponent() && forced_pair_overflow(n_size, upper) {
+        return Err(RealRebuildError::NonFinite(f64::INFINITY.copysign(pf)));
+    }
+    if !InverseSupport::restore_finite_from_upper(n_size, upper, plane) {
+        return Err(RealRebuildError::NonFinite(pf));
     }
     Ok(pf)
 }

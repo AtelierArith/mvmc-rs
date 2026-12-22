@@ -1,4 +1,4 @@
-//! Finite cofactors despite growth beyond f64 in the full rank-two update.
+//! Finite cofactors and exact inverse zeros in direct and scaled solves.
 //! The 10x10 block case is the C reproducer in tmisawa/Julia-mVMC#150.
 //! Removing the two isolated unit pairs leaves a connected six-site test.
 use mvmc_core::batched_pfaffian::{pfaffian_inverse_in_place, PlaneOutcome};
@@ -229,6 +229,46 @@ fn sampler_and_fsz_recover_the_full_update_across_provider_boundaries() {
             if n >= 10 {
                 Example::new(n, h, false).exercise();
             }
+        }
+    }
+}
+
+#[test]
+fn singleton_rows_force_zeros_on_both_sides_of_direct_inverses() {
+    // tmisawa/Julia-mVMC#152. At e=64 and 512 an unconstrained solve
+    // returned B05 = -2^-55 but B50 = 0. Row 1 has only column 0, so
+    // (AB)15 = -A01 * B05 can have a relative residual of one.
+    for (n, connected) in [
+        (6, true),
+        (10, false),
+        (64, true),
+        (128, true),
+        (130, false),
+    ] {
+        let examples = [1, 64, 512, 1022].map(|e| {
+            let edge = 2f64.powi(e);
+            Example::new(n, 1.5 * edge, connected).with_first(f64::from_bits(edge.to_bits() - 16))
+        });
+        let mut batch = examples[0].upper();
+        batch.extend(vec![0.; n * n]);
+        batch.extend(examples[1].upper());
+        let mut invalid = examples[2].upper();
+        invalid[n] = f64::INFINITY;
+        batch.extend(invalid);
+        batch.extend(examples[2].upper());
+        batch.extend(examples[3].upper());
+        let out = pfaffian_inverse_in_place(&mut batch, n, 6);
+        assert!(matches!(out.outcome[1], PlaneOutcome::ZeroPivot { .. }));
+        assert_ne!(out.outcome[3], PlaneOutcome::Ok);
+        for p in [1, 3] {
+            assert!(batch[p * n * n..(p + 1) * n * n].iter().all(|&x| x == 0.));
+        }
+        for (p, input) in [0, 2, 4, 5].into_iter().zip(&examples) {
+            assert_eq!(out.outcome[p], PlaneOutcome::Ok, "n={n} plane={p}");
+            input.check(C::ONE, out.pf[p].into(), |i, j| {
+                batch[p * n * n + i + j * n].into()
+            });
+            input.exercise();
         }
     }
 }

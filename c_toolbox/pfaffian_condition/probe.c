@@ -1,4 +1,4 @@
-// Independent kernel probes for #1437 and #1451. See README.md for the extraction.
+// Independent kernel probes for #1437, #1451 and #1454. See README.md for the extraction.
 #include <complex.h>
 #include <float.h>
 #include <math.h>
@@ -121,7 +121,45 @@ static int growth(int kind, double h, int scaled) {
     return !valid;
 }
 
+// Record both inverse triangles from the unmodified helpers. A single term
+// contributes to (AB)15. There is no cancellation in this residual.
+static int support(int kind, int e) {
+    enum { N = 6 };
+    const double complex phase = kind == 2 ? I : 1.;
+    const double x = ldexp(0x1.ffffffffffff0p-1, e);
+    const double h = ldexp(1.5, e);
+    memset(input, 0, N * N * sizeof(input[0]));
+    set_pair(N, 0, 1, x * phase);
+    set_pair(N, 2, 3, 1.);
+    set_pair(N, 4, 5, 4.);
+    set_pair(N, 0, 5, 2. * phase);
+    set_pair(N, 2, 4, h);
+    set_pair(N, 0, 2, h * phase);
+
+    double complex pf = CMPLX(NAN, NAN);
+    const int status = solve(N, kind, &pf);
+    if (status) {
+        fprintf(stderr, "kind=%d e=%d status=%d\n", kind, e, status);
+        return 1;
+    }
+    const double b05 = cabs(mat[5 * N]), b50 = cabs(mat[5]);
+    const double residual = x * b05;
+    printf("kind=%d e=%d pf=(%a,%a) |B05|=%a |B50|=%a |(AB)15|=%g\n",
+           kind, e, creal(pf), cimag(pf), b05, b50, residual);
+    // A corrected implementation may give zero. Do not require the C defect.
+    return !isfinite(b50) || !isfinite(residual) ||
+           !(cabs(pf - (4. * x) * phase) <= (16. * DBL_EPSILON) * (4. * x));
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--support") == 0) {
+        const int powers[] = {1, 64, 512, 1022};
+        int failed = 0;
+        for (int kind = 0; kind < 3; ++kind)
+            for (size_t i = 0; i < sizeof(powers) / sizeof(*powers); ++i)
+                failed += support(kind, powers[i]);
+        return failed != 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--growth") == 0) {
         const double values[] = {1., 0x1p1023, 0x1.8p1023};
         int failed = 0;

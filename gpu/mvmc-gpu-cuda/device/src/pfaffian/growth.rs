@@ -109,67 +109,64 @@ unsafe fn multiplier<T: PfScalar>(rows: *const i32, i: i32, j: i32) -> T {
     })
 }
 
-/// With rows null, keep the existing factors and record only proven
-/// zeros of the inverse. A direct solve near the overflow limit can
-/// amplify roundoff at the same locations as a scaled retry.
+/// Fold both checks into the pivot initialization barrier. Only an
+/// exceptional double-precision input needs a copy in W.
 #[inline(never)]
-pub(super) unsafe fn prepare_rows<T: PfScalar>(
-    a: *mut T,
-    w: *const T,
+pub(super) unsafe fn prepare_input<T: PfScalar>(
+    a: *const T,
+    w: *mut T,
     n: i32,
-    rows: *mut i32,
     forced: *mut i16,
-) -> bool {
-    // The pivot search is done. Borrow the tridiagonal workspace until
-    // the solve starts, then keep the forced indices in static memory.
-    let claimed = dynamic_shared::<i32>();
-    for i in block_range(0, (n + 31) / 32) {
-        *claimed.at(i) = 0;
-        if !rows.is_null() {
-            *rows.at(i) = 0;
+) -> Support {
+    let mut preserve = false;
+    let mut j = 1 + (tid() >> 5);
+    while j < n {
+        let mut i = tid() & 31;
+        while i < j {
+            preserve |= large(*a.at(i + j * n));
+            i += 32;
+        }
+        j += block_dim() >> 5;
+    }
+    let shape = support::inspect(
+        |i, j| *a.at(i + j * n),
+        n,
+        forced,
+        dynamic_shared(),
+        preserve,
+    );
+    if shape != Support::Constrained || !sync_or(preserve) {
+        return shape;
+    }
+    for (index, i, j) in plane_cells(n) {
+        if i < j {
+            *w.at(index) = *a.at(index);
         }
     }
-    for i in block_range(0, n) {
-        *forced.at(i) = -1;
+    sync();
+    Support::Preserved
+}
+
+#[inline(never)]
+unsafe fn scale_upper<T: PfScalar>(a: *mut T, w: *const T, n: i32, rows: *mut i32) -> bool {
+    for i in block_range(0, (n + 31) / 32) {
+        *rows.at(i) = 0;
     }
     sync();
     let mut bad = false;
     for i in block_range(0, n) {
         let mut needs_shift = false;
-        let mut degree = 0;
-        let mut partner = 0;
-        for j in 0..n {
-            if i == j {
-                continue;
-            }
-            let x = edge(w, n, i, j);
+        for j in i + 1..n {
+            let x = *w.at(i + j * n);
             bad |= !x.finite();
-            needs_shift |= i < j && large(x);
-            if x.max_component() != 0.0 {
-                degree += 1;
-                partner = j;
-            }
+            needs_shift |= large(x);
         }
-        bad |= degree == 0;
-        if !rows.is_null() && needs_shift {
+        if needs_shift {
             atomic_or(rows.at(i >> 5), bit(i));
-        }
-        if degree == 1 {
-            // A[i,p] B[p,:] = e_i^T. Two distinct rows claiming the same
-            // sole neighbor prove that A is singular.
-            let mask = bit(partner);
-            if atomic_or(claimed.at(partner >> 5), mask) & mask != 0 {
-                bad = true;
-            } else {
-                *forced.at(partner) = i as i16;
-            }
         }
     }
     if sync_or(bad) {
         return false;
-    }
-    if rows.is_null() {
-        return true;
     }
     for (index, i, j) in plane_cells(n) {
         if i >= j {
@@ -186,37 +183,6 @@ pub(super) unsafe fn prepare_rows<T: PfScalar>(
 }
 
 impl<T: PfScalar> Plane<T> {
-    /// Fold the initial range check into the pivot initialization barrier.
-    /// Only exceptional double-precision planes need a copy in W.
-    #[inline(always)]
-    pub(super) unsafe fn preserve_large<const RETRY: bool>(self) -> bool {
-        if T::Real::MAX_EXPONENT != f64::MAX_EXP || RETRY {
-            sync();
-            return false;
-        }
-        let Self { a, w, n, .. } = self;
-        let mut preserve = false;
-        let mut j = 1 + (tid() >> 5);
-        while j < n {
-            let mut i = tid() & 31;
-            while i < j {
-                preserve |= large(*a.at(i + j * n));
-                i += 32;
-            }
-            j += block_dim() >> 5;
-        }
-        if !sync_or(preserve) || n < 4 || n & 1 != 0 {
-            return false;
-        }
-        for (index, i, j) in plane_cells(n) {
-            if i < j {
-                *w.at(index) = *a.at(index);
-            }
-        }
-        sync();
-        true
-    }
-
     /// Pf(A) = Pf(C)/det(D), A^-1 = D C^-1 D. Accumulate on the
     /// Pfaffian since 1/det(D) need not fit by itself.
     #[inline(always)]
@@ -227,7 +193,7 @@ impl<T: PfScalar> Plane<T> {
         } = self;
         let solved = *status == 0;
         let mut bad = false;
-        if !rows.is_null() && tid() == 0 {
+        if tid() == 0 {
             let mut value = *pf;
             for i in 0..n {
                 if halved(rows, i) {
@@ -239,26 +205,18 @@ impl<T: PfScalar> Plane<T> {
         }
         for (index, i, j) in plane_cells(n) {
             let x = *out.at(index);
-            let fi = i32::from(*forced.at(i));
-            let fj = i32::from(*forced.at(j));
-            if solved && x.finite() && ((fi >= 0 && fi != j) || (fj >= 0 && fj != i)) {
+            if solved && x.finite() && support::forced_zero(forced, i, j) {
                 *out.at(index) = T::ZERO;
                 continue;
             }
-            if rows.is_null() {
-                bad |= !x.finite();
-            } else {
-                let y = x * multiplier::<T>(rows, i, j);
-                bad |= !y.finite() || x.lost_component(y);
-                *out.at(index) = y;
-            }
+            let y = x * multiplier::<T>(rows, i, j);
+            bad |= !y.finite() || x.lost_component(y);
+            *out.at(index) = y;
         }
         if sync_or(bad) {
             if tid() == 0 {
                 *status = -1;
-                if !rows.is_null() {
-                    *pf = failed_pf;
-                }
+                *pf = failed_pf;
             }
             self.clear_inverse();
         }
@@ -285,7 +243,7 @@ pub(super) unsafe fn retry_growth<T: PfScalar, L: Layout<T>>(
         n,
     };
     let failed_pf = *pf;
-    if !prepare_rows(a, w, n, rows, forced) {
+    if !scale_upper(a, w, n, rows) {
         // Keep the original pivot or range diagnostic.
         if tid() == 0 && *status == 0 {
             *status = -1;

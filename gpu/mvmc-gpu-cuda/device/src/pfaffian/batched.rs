@@ -7,7 +7,7 @@
 //! in the host's pfaffian::launch_geometry.
 
 use super::*;
-use core::ptr::null_mut;
+use support::Support;
 
 #[path = "growth.rs"]
 mod growth;
@@ -469,7 +469,14 @@ impl<T: PfScalar> Plane<T> {
         for i in block_range(0, self.n) {
             *s.piv.at(i) = i;
         }
-        let preserved = self.preserve_large::<RETRY>();
+        let input =
+            if RETRY || T::Real::MAX_EXPONENT != f64::MAX_EXP || self.n < 4 || self.n & 1 != 0 {
+                sync();
+                Support::Dense
+            } else {
+                growth::prepare_input(self.a, self.w, self.n, forced)
+            };
+        let preserved = input == Support::Preserved;
         let info = self.factor::<L>(s);
         if tid() == 0 {
             *status = self.factor_status::<RETRY>(s.piv, info, preserved, s.idx);
@@ -479,11 +486,8 @@ impl<T: PfScalar> Plane<T> {
         if preserved && growth::factor_overflow(self.a, self.n) {
             return false;
         }
-        let constrain = preserved && *status == 0 && growth::top_exponent(*self.pf);
-        if *status != 0
-            || (constrain && !growth::prepare_rows(self.a, self.w, self.n, null_mut(), forced))
-        {
-            if constrain && tid() == 0 {
+        if *status != 0 || input == Support::Singular {
+            if *status == 0 && tid() == 0 {
                 *self.status = -1;
             }
             self.clear_inverse();
@@ -520,8 +524,9 @@ impl<T: PfScalar> Plane<T> {
             } = self;
             Self::retry_inverse(a, w, out, pf, status, n, s.vt, s.idx, info != 0);
         }
-        if constrain {
-            self.restore_scale(null_mut(), forced, T::ZERO);
+        if input != Support::Dense {
+            sync();
+            support::clear_forced(self.out, self.n, forced);
         }
         true
     }
@@ -560,7 +565,10 @@ impl<T: ResidentScalar> Plane<T> {
         sync();
         let pf =
             resident_panel_pfaffian::<T, true>(a, n, tau, u, out, diagonal, permutation, status);
-        if *status != 0 || !pf.finite() || !resident_panel_inverse(a, out, diagonal, permutation, n)
+        if *status != 0
+            || !pf.finite()
+            || !resident_panel_inverse(a, out, diagonal, permutation, n)
+            || !pfinv_finish_panel(move |i, j| *w.at(i + j * n), out, n)
         {
             for i in block_range(0, n * n) {
                 *a.at(i) = *w.at(i);
