@@ -20,11 +20,12 @@
 //!    "store column-major" comment in `calculate_m_all.jl`).
 //! 2. Bail with [`CalcMAllError::AllZero`] if the assembled matrix is
 //!    numerically zero (matches upstream's `max_abs2 < 1e-28` guard).
-//! 3. LTL-decompose via [`pfapack::dsktf2`] / [`pfapack::zsktf2`].
+//! 3. LTL-decompose via [`pfapack::dsktf2`], [`pfapack::zsktf2_c_compat`],
+//!    [`pfapack::zsktf2_turbo`] or [`pfapack::zsktf2_fsz`].
 //! 4. Pull the Pfaffian out with [`pfapack::utu2pfa_real`] /
 //!    [`pfapack::utu2pfa_complex`].
 //! 5. Solve the inverse with [`pfapack::utu2inv_real`] /
-//!    [`pfapack::utu2inv_complex`].
+//!    [`pfapack::utu2inv_complex`] or [`pfapack::utu2inv_complex_fsz`].
 //! 6. Apply the `rmul!(inv_m, -1.0)` sign flip (`M_DSCAL` / `M_ZSCAL`
 //!    in the C reference).
 //!
@@ -40,7 +41,7 @@
 use num_complex::Complex64;
 use pfapack::{
     dsktf2, utu2inv_complex, utu2inv_complex_fsz, utu2inv_real, utu2pfa_complex, utu2pfa_real,
-    zsktf2, zsktf2_c_compat, zsktf2_turbo, SqMat,
+    zsktf2_c_compat, zsktf2_fsz, zsktf2_turbo, SqMat,
 };
 
 use crate::state::{
@@ -1109,7 +1110,7 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
     let pf_value = {
         let mut a = SqMat::new(&mut *plane, n_size);
         let result = if FSZ {
-            zsktf2(&mut a, &mut ws.pivots[..n_size])
+            zsktf2_fsz(&mut a, &mut ws.pivots[..n_size], fsz_divide)
         } else if C_COMPAT {
             zsktf2_c_compat(&mut a, &mut ws.pivots[..n_size])
         } else {
@@ -1131,7 +1132,7 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
         let pivots = &ws.pivots[..n_size];
         let v_t = &mut ws.v_t_complex[..n_size - 1];
         if FSZ {
-            utu2inv_complex_fsz(&mut a, pivots, v_t, &mut m_work, fsz_inverse_divide);
+            utu2inv_complex_fsz(&mut a, pivots, v_t, &mut m_work, fsz_divide);
         } else {
             utu2inv_complex(&mut a, pivots, v_t, &mut m_work);
         }
@@ -1145,10 +1146,10 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
     Ok(())
 }
 
-// Julia's FSZ native C++ inverse uses the platform complex division runtime.
+// FSZ ZSKTF2 and the tridiagonal inverse share the platform quotient.
 // GNU/Linux uses libgcc's Smith ratio; macOS ARM uses compiler-rt's FMA
 // quotient. Intel macOS retains its archived arithmetic for ordinary divisors.
-fn fsz_inverse_divide(a: Complex64, b: Complex64) -> Complex64 {
+fn fsz_divide(a: Complex64, b: Complex64) -> Complex64 {
     // On other platforms the unscaled quotient would turn 1/b into zero
     // when only the squared norm of a finite divisor overflows.
     if cfg!(any(
