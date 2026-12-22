@@ -61,6 +61,37 @@ pub(super) fn download<T: Copy + Default>(
 }
 
 #[test]
+#[ignore = "requires CUDA; complete GC coefficient and parameter uploads"]
+fn gc_complete_upload_owns_coefficients_and_supports_empty_inputs() {
+    use num_complex::Complex64;
+    use tenferro_ext::raw_exec::RawExecCounters;
+
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut backend, "test.gc.complex_upload", |exec| {
+        let before = raw_exec_counters();
+        let empty = upload_complex(exec, &[])?;
+        assert_eq!(empty.byte_len(), 0);
+        assert_ne!(exec.ptr(&empty)?, 0);
+        let mut host = vec![Complex64::new(1., -2.), Complex64::new(3., -4.)];
+        let actual = upload_complex(exec, &host)?;
+        host.fill(Complex64::ZERO);
+        drop(host);
+        assert_eq!(actual.byte_len(), 4 * size_of::<f64>());
+        assert_eq!(
+            raw_exec_counters() - before,
+            RawExecCounters {
+                upload_calls: 1,
+                upload_bytes: 32,
+                ..Default::default()
+            }
+        );
+        assert_eq!(download::<f64>(exec, &actual)?, [1., -2., 3., -4.]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 #[ignore = "requires CUDA; compares variable-sector proposals and commits with C mVMC 1.5.0"]
 fn fixed_general_proposals_and_commits_match_c() {
     let cases = fixture();

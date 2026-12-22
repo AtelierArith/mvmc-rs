@@ -504,7 +504,7 @@ impl Plan {
             fixed_endpoints: None,
             starts: upload(exec, &sectors.iter().map(|&n| n as i32).collect::<Vec<_>>())?,
             ops: upload(exec, &self.ops)?,
-            coefficients: upload(exec, &self.coefficients)?,
+            coefficients: super::upload_complex(exec, &self.coefficients)?,
         })
     }
 
@@ -988,6 +988,29 @@ fn gc_initial_overlays_preserve_rng_and_validate_required_files() {
         .load_parameters(&mut changed, &overlay_list, missing)
         .is_err());
     assert!(plan.load_parameters(&mut changed, &list, restart).is_err());
+}
+
+#[test]
+fn gc_complex_lanes_follow_operator_and_parameter_order() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/gc_811/general/namelist.def");
+    let mut data =
+        mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(&file, false).unwrap();
+    // The first off-diagonal hopping pair follows four site interactions
+    // and two diagonal transfers. GC uses the negative transfer coefficient.
+    data.transfer_terms[2].value = Complex64::new(1., 0.5);
+    data.transfer_terms[3].value = Complex64::new(1., -0.5);
+    let plan = Plan::new(&data, GcSampling::CReplay).unwrap();
+    let coefficients = crate::interleaved(&plan.coefficients).unwrap();
+    assert_eq!(&coefficients[12..16], &[-1., -0.5, -1., 0.5]);
+
+    plan.initialize(&mut data, &file, InitialDef::Auto).unwrap();
+    data.slater_params[0] = Complex64::new(-3., 4.);
+    data.slater_params[1] = Complex64::new(5., -6.);
+    let packed = mvmc_core::pack_parameters(&data).unwrap();
+    let lanes = crate::interleaved(&packed).unwrap();
+    let first = 2 * data.projection_layout().n_proj;
+    assert_eq!(&lanes[first..first + 4], &[-3., 4., 5., -6.]);
 }
 
 #[test]

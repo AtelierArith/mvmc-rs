@@ -40,6 +40,15 @@ fn invalid(message: &str) -> Error {
     Error::unsupported("general-orbital grand-canonical walkers", message)
 }
 
+/// GC kernels read adjacent real and imaginary lanes of each coefficient.
+fn upload_complex(
+    exec: &RawExec<'_, '_>,
+    values: &[num_complex::Complex64],
+) -> Result<DeviceBuffer> {
+    let lanes = crate::interleaved(values).map_err(|message| invalid(&message))?;
+    exec.upload_f64(lanes)
+}
+
 impl GeneralGcWalkers {
     /// Upload initial even-sector configurations. Each row lists the occupied
     /// spin-orbitals in Pfaffian order, with spin-up before spin-down in the

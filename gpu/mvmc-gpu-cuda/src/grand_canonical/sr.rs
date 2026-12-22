@@ -124,7 +124,7 @@ impl Dense {
             samples,
             dim,
             index: upload(exec, &index)?,
-            scale: upload(exec, &scale)?,
+            scale: exec.upload_f64(&scale)?,
             derivatives: exec.alloc_f64_tensor(&[dim, 2 * samples])?,
             energy: exec.alloc_f64_tensor(&[2 * samples, 1])?,
             gram: exec.alloc_f64_tensor(&[dim, dim])?,
@@ -240,7 +240,7 @@ impl Dense {
         if values.len() * 2 != n {
             return Err(invalid("GC parameter dimension mismatch"));
         }
-        let params = upload(exec, &values)?;
+        let params = super::upload_complex(exec, &values)?;
         let [_, total] = self.weight_args(exec)?;
         let variance = exec.alloc_f64(n)?;
         let cutoff = exec.alloc_f64(1)?;
