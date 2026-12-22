@@ -647,18 +647,20 @@ fn load_case(root: &Path, list: &str, force_stream: bool) -> GcLanczos {
 #[ignore = "requires CUDA"]
 fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    for ns in [32usize, 256, 257, 512, 513] {
+    for ns in [32usize, 256, 257, 512, 513, 1024, 1025, 4096, 4097, 16_383] {
         let words = ns.div_ceil(32);
         let mut keys = [
             (0..words)
-                .map(|w| (1u64 << 63) | (1 << w))
+                .map(|w| (1u64 << 63) | (1 << (w % 63)))
                 .collect::<Vec<_>>(),
             vec![u64::MAX; words],
         ];
-        // Only two bits are valid in the partial last word.
-        if ns == 257 || ns == 513 {
-            keys[0][words - 1] = 0b11;
-            keys[1][words - 1] = 0b11;
+        // Fill every valid bit of a partial last word in both keys.
+        let tail = 2 * ns % 64;
+        if tail != 0 {
+            for key in &mut keys {
+                key[words - 1] = (1u64 << tail) - 1;
+            }
         }
         let rng = [0xfff8_0000_0000_0001, 12345u64];
         let end = 37 + 2 * ns + 1 + 16 * 3;

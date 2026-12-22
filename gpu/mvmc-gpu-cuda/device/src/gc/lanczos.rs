@@ -319,7 +319,7 @@ macro_rules! measure_entry {
                 resume,
                 pilot_only,
             };
-            if sync_or(bad) || !dispatch_bits!($wide, ns, measure, &chain, states) {
+            if sync_or(bad) || !with_chain_words!($wide, ns, |W| measure::<W>(&chain, states)) {
                 failed(output, blocks, nblocks, pilot_only);
                 return;
             }

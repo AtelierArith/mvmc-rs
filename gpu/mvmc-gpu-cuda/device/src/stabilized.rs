@@ -38,6 +38,7 @@ mod probes;
 mod reduce;
 mod streamed;
 mod traversal;
+mod width;
 
 pub(crate) use amplitudes::*;
 pub(crate) use bits::*;
@@ -48,3 +49,4 @@ pub(crate) use moments::*;
 pub(crate) use potential::*;
 pub(crate) use reduce::*;
 use traversal::*;
+pub(crate) use width::with_chain_words;

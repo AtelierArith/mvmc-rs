@@ -172,6 +172,28 @@ pub(crate) fn shared_sites(sites: i32) -> i32 {
 // larger occupation buffers off the stack of the common entry points.
 pub(crate) const SMALL_CHAIN_SITES: usize = 16 * u64::BITS as usize / 2;
 
+#[cfg(test)]
+#[path = "../device/src/stabilized/width.rs"]
+mod width;
+
+#[test]
+fn streamed_occupation_width_covers_both_spin_ranges_and_cache_padding() {
+    for sites in 1..=MAX_SITES as usize {
+        let words = width::with_chain_words!(sites > SMALL_CHAIN_SITES, sites, |W| W);
+        let packed = (2 * sites).div_ceil(u64::BITS as usize);
+        let cache = if sites <= SMALL_CHAIN_SITES {
+            packed.next_power_of_two()
+        } else {
+            packed
+        };
+        assert!(words >= cache, "{sites} sites, {words} words");
+        if sites > SMALL_CHAIN_SITES {
+            assert!(words < 4 * packed, "{sites} sites, {words} words");
+        }
+    }
+    assert_eq!(width::with_chain_words!(true, 513, |W| W), 32);
+}
+
 fn streamed_entry(sites: usize, independent: bool) -> &'static str {
     match (sites > SMALL_CHAIN_SITES, independent) {
         (false, false) => "streamed_stabilized",

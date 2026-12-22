@@ -98,15 +98,7 @@ macro_rules! streamed_entry {
                 first_bin,
                 end_bin,
             };
-            // A separate entry keeps the stack for >512 sites out of
-            // ordinary chain launches. The host chooses it by site count.
-            if $wide {
-                chain.run::<512, $independent>();
-            } else if ns <= 32 {
-                chain.run::<1, $independent>();
-            } else {
-                chain.run::<16, $independent>();
-            }
+            with_chain_words!($wide, ns, |W| chain.run::<W, $independent>());
         }
     };
 }
