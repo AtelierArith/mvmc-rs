@@ -1,7 +1,8 @@
-//! Intermediate growth in a full skew factorization (#1451).
+//! Intermediate growth and forced zeros in a full skew solve (#1451, #1454).
 
 use mvmc_gpu::testkit::{
-    check_rank_two_growth, rank_two_growth, rank_two_growth_with_x, TestScalar,
+    check_rank_two_growth, rank_two_growth, rank_two_growth_with_x, small_nonzero_inverse,
+    TestScalar,
 };
 use mvmc_gpu::{pfaffian_inverse_batched, Backend, PlaneStatus};
 use num_complex::Complex64;
@@ -151,6 +152,57 @@ fn direct_inverse_keeps_zeros_forced_by_a_single_large_entry() {
             check_large_first_pair::<Complex64>(n, h, 16., false);
             check_large_first_pair::<Complex64>(n, h, 16., true);
         }
+    }
+}
+
+#[test]
+fn direct_inverse_obeys_singleton_rows_at_ordinary_exponents() {
+    fn check<T: TestScalar>(n: usize, phased: bool) {
+        let mut cases = Vec::new();
+        for e in [1, 64, 512, 1022] {
+            // Julia-mVMC#152. Row 1 has only A10. A single rounding
+            // error in B05 would make (AB)15 nonzero at any exponent.
+            let base = 2_f64.powi(e);
+            let x = base * (1. - 8. * f64::EPSILON);
+            cases.push(rank_two_growth_with_x::<T>(n, true, 1.5 * base, phased, x));
+        }
+        // A second nonzero A15 leaves B04 and B40 tiny but nonzero.
+        cases.push(small_nonzero_inverse::<T>(n, phased));
+        let nn = n * n;
+        let mut input = Vec::with_capacity(6 * nn);
+        for (a, _, _) in &cases {
+            input.extend_from_slice(a);
+        }
+        input.resize(6 * nn, T::zero());
+        // Neither support nor the first zero pivot depends on these entries.
+        for plane in input.chunks_exact_mut(nn) {
+            for (j, col) in plane.chunks_exact_mut(n).enumerate() {
+                col[j..].fill(T::from_pair(f64::NAN, f64::NAN));
+            }
+        }
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, &input, n, 2, 3).unwrap();
+            let mut status = [PlaneStatus::Ok; 6];
+            status[5] = PlaneStatus::ZeroPivot { row: n - 1 };
+            assert_eq!(out.status, status, "{backend:?} n={n} phased={phased}");
+            for (i, (a, pf, inv)) in cases.iter().enumerate() {
+                // Allow pivot products and the phase rotation to round.
+                assert!((out.pf[i] - *pf).modulus() <= 16. * f64::EPSILON * pf.modulus());
+                let got = &out.inv[i * nn..][..nn];
+                check_rank_two_growth(n, a, got, inv);
+                if i < 4 {
+                    // The singleton rule sets both triangles to exact zero.
+                    assert!(got[5 * n] == T::zero() && got[5] == T::zero());
+                }
+            }
+            assert_eq!(out.pf[5], T::zero());
+            assert!(out.inv[5 * nn..].iter().all(|x| *x == T::zero()));
+        }
+    }
+    for n in [6, 64, 130] {
+        check::<f64>(n, false);
+        check::<Complex64>(n, false);
+        check::<Complex64>(n, true);
     }
 }
 

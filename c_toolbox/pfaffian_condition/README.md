@@ -14,6 +14,7 @@ git clone --depth 1 --branch v1.5.0 https://github.com/issp-center-dev/mVMC.git 
 git -C /tmp/mVMC-1.5.0 submodule update --init -- src/pfapack
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 > /tmp/condition.txt
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --growth
+bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --support
 ```
 
 The driver verifies SHA-256 digests of the upstream sources in `SHA256SUMS`.
@@ -73,3 +74,20 @@ On the same Linux toolchain, both forms passed for `h=1` and `h=2^1023`.
 With `h=1.5 × 2^1023`, the unscaled full update forms `h + h/2`. The
 real helper returned 5 and both complex cases returned 6. All three
 scaled solves gave the predicted Pfaffian and inverse.
+
+## Structural zeros on a direct solve (#1454)
+
+The `--support` mode reproduces [Julia-mVMC#152](https://github.com/tmisawa/Julia-mVMC/issues/152)
+using the same unmodified full helpers. Let `x = (1 − 2^-49) × 2^e` and
+`h = 1.5 × 2^e`. At each exponent, use the six-dimensional example in
+[the numerical policy](../../docs/NUMERICAL_COMPARISONS.md#inverse-entries-forced-to-zero-1454).
+The phase in kind 2 multiplies row and column 0 by i. The Pfaffian is
+4x in kinds 0 and 1 and 4ix in kind 2. Row 1 forces both B05 and B50 to
+be zero for either sign of the inverse.
+
+The output includes the two magnitudes and the single-product residual
+`|(AB)15| = x |B05|`. A successful invocation checks the helper return
+code, the Pfaffian against the forced product within 16 binary64 epsilons
+and the finiteness of the diagnostics. It records the residual separately
+so a corrected provider can produce zero. Normal Rust tests use the exact
+zeros and analytical cofactors.

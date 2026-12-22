@@ -177,10 +177,15 @@ pub unsafe extern "ptx-kernel" fn interval_paired_factor(
     let bad = shared!(paired_failure, i32);
     let alpha = shared!(paired_alpha, f64);
     let mut sign = 1.0;
-    for (k, row, col) in plane_cells(n) {
+    // Retain the device table as the original input for the support
+    // check. The factorization can overwrite both scratch matrices.
+    let input = |row, col| {
         let ri = spin_site(e, row, ne, nsite);
         let rj = spin_site(e, col, ne, nsite);
-        *a.values.at(k) = slater(table, q, ri, rj, 2 * nsite);
+        slater(table, q, ri, rj, 2 * nsite)
+    };
+    for (k, row, col) in plane_cells(n) {
+        *a.values.at(k) = input(row, col);
     }
     for i in block_items(n) {
         *piv.at(i) = i;
@@ -296,7 +301,7 @@ pub unsafe extern "ptx-kernel" fn interval_paired_factor(
         *out.at(k) = value;
         invalid |= !value.is_finite();
     }
-    let failed = sync_or(invalid);
+    let failed = sync_or(invalid) || !pfinv_finish_panel(input, out, n);
     if tid() == 0 {
         *status.at(plane) = if failed { -1 } else { 0 };
     }

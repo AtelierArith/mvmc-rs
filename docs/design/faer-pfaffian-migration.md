@@ -22,7 +22,7 @@ factorization.
 0.36.0 release adds `pfaffian_inverse_scratch` and `pfaffian_inverse`
 ([colmat-rs#389](https://github.com/tensor4all/colmat-rs/issues/389)).
 A single pivoted reduction serves the Pfaffian and triangular inverse.
-The 0.15.0 tenferro CPU and linalg crates depend on this provider but expose
+The 0.15.1 tenferro CPU and linalg crates depend on this provider but expose
 no Pfaffian operation. A generic inverse or solve would factor the matrix
 again and would provide neither the Pfaffian sign nor C pivot information.
 The public colmat API keeps the paired factors private, so it cannot replace
@@ -43,6 +43,14 @@ colmat. Its true inverse directly gives the sampler's stored -A^-1, and
 `(-1)^(n/2)` corrects the Pfaffian. Ignored lower/diagonal entries need not be
 skew. All provider failures restore the original matrix and take the C-order
 path, preserving its INFO and partial-storage contracts.
+
+After a finite solve, a row with just one nonzero entry fixes a row and
+column of the inverse [by the identity product](../NUMERICAL_COMPARISONS.md#inverse-entries-forced-to-zero-1454).
+Read that constraint from the original matrix. The colmat adapter uses its
+strict lower triangle, and the CPU and tenferro batch providers use the
+strict upper triangle of the caller's input. In-place sampler solves save
+the constraints before factorization. The check ends on the second
+nonzero in each row and needs no second factorization or residual product.
 
 The nonsingular block/full-factor INFO defect is an explicit exception under
 the existing clear-C-defect policy, supported by the independent native probe
@@ -85,8 +93,13 @@ Pfaffians select panels at n>=64. Standalone real proposal/observable matrices
 retain the old loop: dense random kernel gains did not translate to a physical
 L128 improvement. Controlled measurements and reverted experiments are retained.
 
-There are no added device allocations, launches, host transfers or explicit
-synchronizations. Complex shared storage is 44n bytes, within 48 KiB at n<=1024.
+The same constraint check uses the saved plane for a panel solve and
+the original Slater table for the real paired path. The generic CUDA
+factorization records the partners before overwriting its input. Each
+block coordinates the corrections in shared memory. No additional
+device allocation, launch, host transfer or stream synchronization is
+needed. Complex panel storage is 44n dynamic shared bytes, within 48 KiB
+at n<=1024.
 
 ## Evidence and remaining gates
 

@@ -209,6 +209,7 @@ pub(crate) trait PfReal: Copy + PartialOrd + Into<f64> {
 
 pub(crate) trait PfScalar:
     Copy
+    + PartialEq
     + Add<Output = Self>
     + Sub<Output = Self>
     + Mul<Output = Self>
@@ -223,6 +224,7 @@ pub(crate) trait PfScalar:
     fn max_component(self) -> f64;
     fn axial(self) -> bool;
     fn lost_component(self, scaled: Self) -> bool;
+    fn clear_residue(self) -> Self;
     fn finite(self) -> bool;
 }
 
@@ -264,6 +266,14 @@ macro_rules! scalar_types {
                 self != 0.0 && scaled == 0.0
             }
             #[inline(always)]
+            fn clear_residue(self) -> Self {
+                if self == 0.0 {
+                    self
+                } else {
+                    0.0
+                }
+            }
+            #[inline(always)]
             fn finite(self) -> bool {
                 self.is_finite()
             }
@@ -294,6 +304,13 @@ macro_rules! scalar_types {
             #[inline(always)]
             fn lost_component(self, scaled: Self) -> bool {
                 self.re.lost_component(scaled.re) || self.im.lost_component(scaled.im)
+            }
+            #[inline(always)]
+            fn clear_residue(self) -> Self {
+                Self {
+                    re: self.re.clear_residue(),
+                    im: self.im.clear_residue(),
+                }
             }
             #[inline(always)]
             fn finite(self) -> bool {

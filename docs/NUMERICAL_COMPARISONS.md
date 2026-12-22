@@ -856,6 +856,36 @@ nonzero component. A bound of at least 1024 proves overflow. In other
 cases this test is inconclusive. No cutoff on a rounded Pfaffian alone
 can distinguish these two inputs.
 
+### Inverse entries forced to zero (#1454)
+
+The same singleton-row identity applies after a direct, successful solve
+at any scale. To reproduce [Julia-mVMC#152](https://github.com/tmisawa/Julia-mVMC/issues/152),
+use the six-row matrix from #1451, replace A01 by
+`x = (1 − 2^-49) × 2^e` and set `h = 1.5 × 2^e`. Its only nonzero
+strict upper entries are `A01=x, A23=1, A45=4, A05=2, A24=h, A02=h`.
+The matching forces `Pf(A) = 4x`. In row 1, A10 is the only nonzero.
+Thus `(AB)15 = −x B05` and both B05 and B50 must vanish.
+
+The [standalone C probe](../c_toolbox/pfaffian_condition/README.md#structural-zeros-on-a-direct-solve-1454)
+returned success with `|B05| = 2^-55` and B50 zero for all three scalar
+and phase choices. These matrices are ill-conditioned. A small normwise
+error can coexist with a large error in one equation.
+
+| e | Absolute residual in (1,5) |
+|---:|---:|
+| 1 | 5.55 × 10^-17 |
+| 64 | 512 |
+| 512 | 3.72 × 10^137 |
+| 1022 | 1.25 × 10^291 |
+
+The ratio `|(AB)15| / (|A||B|)15` is one whenever the returned B05 is
+nonzero. Use the original strict upper entries to detect exactly one
+partner. Retain the solver's pivot and nonfinite checks before setting the
+proven zeros in both triangles. Keep the remaining inverse entries,
+including subnormals. Test a second nonzero in the input row to ensure
+that small genuine cofactors survive. The identity holds for either
+sign of the inverse and for complex skew symmetry without conjugation.
+
 ### Finite complex Pfaffians at the binary64 range boundary (#1381)
 
 After a successful factorization, [C 1.5.0 `matrix.c:97`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/matrix.c#L85-L111)

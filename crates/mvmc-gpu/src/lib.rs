@@ -17,7 +17,7 @@
 //! reversible diagonal scaling. The first zero separator still counts as a zero pivot.
 //! If the scaled inverse overflows, a recovered finite Pfaffian is returned
 //! with [`PlaneStatus::NonFinite`] and a zero-filled inverse.
-//! Near the range limit, rows with one nonzero enforce exact inverse zeros.
+//! A row with one nonzero enforces exact zeros in both inverse triangles.
 //! A finite approximation to a provably overflowing Pfaffian is reported as NaN.
 //!
 //! Backends ([`Backend`]):
@@ -263,14 +263,9 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             continue;
         }
         if *outcome == PlaneStatus::Ok {
-            // A direct solve can also leave roundoff in a forced zero.
-            // A single large entry would amplify it in A * inv (#1451).
-            let valid = if pf[i].has_top_exponent() {
-                pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], plane)
-            } else {
-                plane.iter().all(|x| x.finite())
-            };
-            if valid {
+            // Roundoff in a forced zero can spoil A * inv even when
+            // every intermediate is far below overflow (#1454).
+            if pfapack::range::restore_forced_zeros(n, |r, c| input[r + c * n], plane) {
                 continue;
             }
             *outcome = PlaneStatus::NonFinite;

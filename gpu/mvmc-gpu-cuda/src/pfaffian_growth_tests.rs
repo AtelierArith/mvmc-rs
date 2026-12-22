@@ -1,11 +1,33 @@
-//! Full-skew growth in Julia-mVMC#150, including the n=10 C reproducer.
+//! Full-skew growth in Julia-mVMC#150 and structural zeros in #152.
 use super::{cuda_devices, extreme::prepare, rebuild, with_raw_exec, CudaEngine, TestScalar};
 use crate::interval::INTERVAL_KERNELS;
-use mvmc_gpu::testkit::{check_rank_two_growth, rank_two_growth, rank_two_growth_with_x};
+use mvmc_gpu::testkit::{
+    check_rank_two_growth, rank_two_growth, rank_two_growth_with_x, small_nonzero_inverse,
+};
 use num_complex::Complex64;
 use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
 const H: f64 = 2. / f64::MIN_POSITIVE; // 2^1023
+type Case<T> = (Vec<T>, T, Vec<T>);
+
+fn direct_case<T: TestScalar>(n: usize, phased: bool, exponent: i32) -> Case<T> {
+    let scale = 2_f64.powi(exponent);
+    let x = f64::from_bits(scale.to_bits() - 16);
+    rank_two_growth_with_x(n, true, 1.5 * scale, phased, x)
+}
+
+fn direct_cases<T: TestScalar>(n: usize, phased: bool) -> Vec<Case<T>> {
+    // Julia-mVMC#152. Row 1 forces B05 = B50 = 0, even far from
+    // overflow. The panel also loses this zero at x=2 and h=3H/4.
+    let mut cases = vec![rank_two_growth(n, true, 0.75 * H, phased)];
+    for e in [1, 64, 512, 1022] {
+        cases.push(direct_case(n, phased, e));
+    }
+    // A second nonzero, A15=2^-512, makes |B04|=2^-515. The cofactor
+    // bound must reject treating this row as a singleton.
+    cases.push(small_nonzero_inverse(n, phased));
+    cases
+}
 
 fn check_pf<T: TestScalar>(actual: T, expected: T) {
     // Products of three non-unit pivots, allowing for complex arithmetic.
@@ -18,7 +40,10 @@ fn check_batch<T: TestScalar>(
     kernel: &str,
     view: fn(&[f64]) -> &[T],
 ) {
-    let mut good = Vec::new();
+    let mut good = direct_cases::<T>(n, false);
+    if T::COMPLEX {
+        good.extend(direct_cases(n, true));
+    }
     for connected in [false, true] {
         for h in [1., H, 1.5 * H] {
             good.push(rank_two_growth::<T>(n, connected, h, false));
@@ -32,8 +57,13 @@ fn check_batch<T: TestScalar>(
     let limit = H / 2.;
     // h=3H/4 already gives a finite factorization, yet B05 may retain
     // roundoff of order epsilon before a product of order 2^1022.
-    for h in [0.75 * H, H, 1.5 * H] {
-        for ulps in [1, 2, 16] {
+    // direct_cases covers the 16-ULP case at 3H/4.
+    for (h, offsets) in [
+        (0.75 * H, &[1, 2][..]),
+        (H, &[1, 2, 16]),
+        (1.5 * H, &[1, 2, 16]),
+    ] {
+        for ulps in offsets {
             let x = f64::from_bits(limit.to_bits() - ulps);
             good.push(rank_two_growth_with_x(n, true, h, true, x));
             if T::COMPLEX {
@@ -125,6 +155,30 @@ fn check_batch<T: TestScalar>(
 }
 
 #[test]
+#[ignore = "requires CUDA to inspect signed zeros from the paired panel"]
+fn rank_two_growth_keeps_mirrored_panel_zero_signs() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let n = 64;
+    for (kernel, lanes) in [("pfinv_f64", 1), ("pfinv_c64", 2)] {
+        let mut input = vec![0.; n * n * lanes];
+        for i in (0..n).step_by(2) {
+            input[lanes * (i + (i + 1) * n)] = 1.;
+            input[lanes * (i + 1 + i * n)] = -1.;
+        }
+        let (inverse, _, status) = rebuild(&mut engine, kernel, &input, n, lanes);
+        assert_eq!(status, [0]);
+        // The panel publishes a single triangle and negates its mirror.
+        // The off-block pair is exactly zero even before the correction.
+        for lane in 0..lanes {
+            let a = inverse[lanes * 2 + lane];
+            let b = inverse[lanes * 2 * n + lane];
+            assert!(a == 0. && b == 0.);
+            assert_ne!(a.is_sign_negative(), b.is_sign_negative(), "{kernel}");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA for generic, panel and wide blocks"]
 fn rank_two_growth_preserves_cofactors_and_plane_status() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
@@ -142,30 +196,33 @@ fn rank_two_growth_preserves_cofactors_and_plane_status() {
     }
 }
 
-fn check_resident<T: TestScalar>(engine: &mut CudaEngine, n: usize) {
-    let cases = [
-        rank_two_growth::<T>(n, false, 1.5 * H, false),
-        rank_two_growth(n, true, 1.5 * H, true),
-        rank_two_growth(n, true, 1., false),
-    ];
+fn check_resident<T: TestScalar>(
+    engine: &mut CudaEngine,
+    n: usize,
+    cases: &[Case<T>],
+    check_paired: bool,
+) {
     let planes = cases
         .iter()
         .flat_map(|(a, _, _)| a.iter().copied())
         .collect::<Vec<_>>();
-    let resident = prepare(engine, 1, n, &planes, &[T::one(), T::zero(), T::zero()]);
+    let mut weights = vec![T::zero(); cases.len()];
+    weights[0] = T::one();
+    let resident = prepare(engine, 1, n, &planes, &weights);
     with_raw_exec(engine, "pfaffian.rebuild.growth", |exec| {
         let module = crate::load_module(exec, INTERVAL_KERNELS)?;
         let s = &resident.sampler;
-        // SAFETY: one walker, three planes in the sampler's scalar format.
+        // SAFETY: one walker, one rebuild flag.
         unsafe { exec.upload(exec.ptr(&s.rebuild)?, &[1i32])? };
         let before = raw_exec_counters();
         resident.enqueue_rebuild(exec, &module)?;
         assert_eq!(raw_exec_counters() - before, RawExecCounters::default());
         let mut error = [0i32];
-        let mut status = [-1i32; 3];
-        let mut valid = [0i32; 3];
+        let mut status = vec![-1i32; cases.len()];
+        let mut valid = vec![0i32; cases.len()];
         let mut inv = vec![T::zero(); planes.len()];
-        let mut pf = [T::zero(); 3];
+        let mut pf = vec![T::zero(); cases.len()];
+        let mut fallback = [-1i32];
         // SAFETY: status, masks, inverses and Pfaffians have the prepared extents.
         unsafe {
             exec.download(&mut error, exec.ptr(&resident.error)?)?;
@@ -173,10 +230,16 @@ fn check_resident<T: TestScalar>(engine: &mut CudaEngine, n: usize) {
             exec.download(&mut valid, exec.ptr(&resident.valid)?)?;
             exec.download(&mut inv, exec.ptr(&s.inv)?)?;
             exec.download(&mut pf, exec.ptr(&s.pf)?)?;
+            if check_paired {
+                exec.download(&mut fallback, exec.ptr(&resident.fallback)?)?;
+            }
         }
         assert_eq!(error, [0]);
-        assert_eq!(status, [0; 3]);
-        assert_eq!(valid, [1; 3]);
+        assert_eq!(status, vec![0; cases.len()]);
+        assert_eq!(valid, vec![1; cases.len()]);
+        if check_paired {
+            assert_eq!(fallback, [0], "n={n}: paired result must be used directly");
+        }
         for x in &mut inv {
             *x = -*x; // The sampler publishes -A^-1.
         }
@@ -189,12 +252,45 @@ fn check_resident<T: TestScalar>(engine: &mut CudaEngine, n: usize) {
     .unwrap();
 }
 
+fn check_growth<T: TestScalar>(engine: &mut CudaEngine, n: usize) {
+    let cases = [
+        rank_two_growth::<T>(n, false, 1.5 * H, false),
+        rank_two_growth(n, true, 1.5 * H, true),
+        rank_two_growth(n, true, 1., false),
+    ];
+    check_resident(engine, n, &cases, false);
+}
+
 #[test]
 #[ignore = "requires CUDA including the resident real paired fallback"]
 fn resident_rank_two_growth_preserves_sampler_sign_without_transfers() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for n in [10, 64, 128, 130] {
-        check_resident::<f64>(&mut engine, n);
-        check_resident::<Complex64>(&mut engine, n);
+        check_growth::<f64>(&mut engine, n);
+        check_growth::<Complex64>(&mut engine, n);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA including the direct resident paired factorization"]
+fn resident_rank_two_growth_corrects_only_structural_zeros_without_retry() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [6, 64, 128, 130] {
+        let mut real = direct_cases::<f64>(n, false);
+        // The Julia paired order exposes the residue after exchanging
+        // slots 2 and 5. The permutation flips Pf and permutes both axes
+        // of the inverse. Include this case without a failed sibling.
+        let (mut a, pf, mut inv) = direct_case::<f64>(n, false, 64);
+        for plane in [&mut a, &mut inv] {
+            for i in 0..n {
+                plane.swap(2 + n * i, 5 + n * i);
+            }
+            for i in 0..n {
+                plane.swap(i + 2 * n, i + 5 * n);
+            }
+        }
+        real.push((a, -pf, inv));
+        check_resident(&mut engine, n, &real, n >= 128);
+        check_resident(&mut engine, n, &direct_cases::<Complex64>(n, true), false);
     }
 }

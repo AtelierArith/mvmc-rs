@@ -49,7 +49,8 @@ fn main() {
          --target nvptx64-nvidia-cuda`."
     );
     let mut image = fs::read_to_string(ptx).expect("reading Rust device assembly");
-    set_launch_bounds(&mut image, "interval_paired_factor", 128, 2);
+    // Keep room for five resident blocks at n = 128 on sm_86.
+    set_launch_bounds(&mut image, "interval_paired_factor", 128, 5);
     set_launch_bounds(&mut image, "pfinv_f64", 256, 2);
     set_launch_bounds(&mut image, "pfinv_f64_wide", 1024, 1);
     fs::write(out.join("mvmc.ptx"), image).expect("writing the bounded device image");

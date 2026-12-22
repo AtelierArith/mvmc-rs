@@ -139,6 +139,14 @@ fn exercise(x: f64, y: f64, t: f64, expected: Result<(), CalcMAllError>) {
 }
 
 #[test]
+fn a_tiny_second_neighbor_preserves_its_nonzero_inverse_cofactor() {
+    // A12 = y prevents row 1 from forcing B03 to zero. For A01 = A23
+    // = 1 this representable cofactor, including its imaginary part, is y
+    // in the sampler's negated inverse.
+    exercise(1., 2f64.powi(-500), 1., Ok(()));
+}
+
+#[test]
 fn forward_numerator_overflows_but_the_inverse_fits() {
     exercise(f64::MIN_POSITIVE, 8., 2_f64.powi(1022), Ok(()));
 }
