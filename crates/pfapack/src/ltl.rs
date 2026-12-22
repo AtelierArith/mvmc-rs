@@ -204,11 +204,16 @@ fn sktf2_generic<T: UpperRank2Kernel, const PARTIAL: bool>(
         if kk0 >= 1 {
             let pivot = a.get(kk0, k0);
             let alpha = T::ltl_alpha(pivot, mode);
-            // PfaPack stores the factors only in the upper triangle.
-            T::update_rank2(a.as_mut_slice(), lda, kk0, k0, alpha, mode);
-
             let col_k0 = k0 * lda;
-            T::scale_column(&mut a.as_mut_slice()[col_k0..col_k0 + kk0], alpha, mode);
+            let data = a.as_mut_slice();
+            // A reciprocal can only overflow for a subnormal pivot.
+            // The search already excluded an exactly zero column.
+            if colmax < f64::MIN_POSITIVE && !alpha.finite() {
+                update_bounded_pivot(data, lda, kk0, k0, pivot, mode);
+            } else {
+                T::update_rank2(data, lda, kk0, k0, alpha, mode);
+                T::scale_column(&mut data[col_k0..col_k0 + kk0], alpha, mode);
+            }
         }
     }
 
@@ -218,8 +223,28 @@ fn sktf2_generic<T: UpperRank2Kernel, const PARTIAL: bool>(
     }
 }
 
+// A finite pivot can have an overflowing reciprocal (#1438).
+// Pivoting bounds X/p, so store those factors first and use
+// (X/p) Yᵀ − Y (X/p)ᵀ without ever scaling Y by 1/p.
+#[cold]
+fn update_bounded_pivot<T: UpperRank2Kernel>(
+    data: &mut [T],
+    lda: usize,
+    kk0: usize,
+    k0: usize,
+    pivot: T,
+    mode: FactorizationMode,
+) {
+    let start = k0 * lda;
+    for x in &mut data[start..start + kk0] {
+        *x = x.julia_div(pivot);
+    }
+    T::update_rank2(data, lda, kk0, k0, T::pfaf_one(), mode);
+}
+
 trait UpperRank2Kernel: BlasScalar {
     fn pivot_score(self) -> f64;
+    fn finite(self) -> bool;
     fn ltl_alpha(pivot: Self, mode: FactorizationMode) -> Self;
     fn update_rank2(
         data: &mut [Self],
@@ -235,6 +260,9 @@ trait UpperRank2Kernel: BlasScalar {
 impl UpperRank2Kernel for f64 {
     fn pivot_score(self) -> f64 {
         self.abs()
+    }
+    fn finite(self) -> bool {
+        self.is_finite()
     }
     fn ltl_alpha(pivot: Self, _mode: FactorizationMode) -> Self {
         1.0 / pivot
@@ -267,6 +295,9 @@ impl UpperRank2Kernel for Complex64 {
     fn pivot_score(self) -> f64 {
         // BLAS IZAMAX uses the one-norm, keeping the first tie.
         self.re.abs() + self.im.abs()
+    }
+    fn finite(self) -> bool {
+        self.is_finite()
     }
     fn ltl_alpha(pivot: Self, mode: FactorizationMode) -> Self {
         if mode != FactorizationMode::Scaled {
@@ -472,7 +503,7 @@ fn update_upper_rank2_f64_c_order(data: &mut [f64], lda: usize, kk0: usize, k0: 
     #[cfg(target_arch = "x86_64")]
     {
         // A full AVX2 vector needs four entries above the diagonal.
-        // An overflowing reciprocal needs the scalar zero-column check.
+        // Nonfinite coefficients need the scalar zero-column check (#1435).
         if kk0 > 4 && alpha.is_finite() && std::arch::is_x86_feature_detected!("avx2") {
             check_update_upper_rank2_args(data, lda, kk0, k0);
             let (w, y, x) = split_update_upper_rank2_cols(data, lda, kk0, k0);
@@ -720,6 +751,90 @@ mod tests {
                 (pf - expected).norm() <= 4. * f64::EPSILON * expected.norm(),
                 "{pf}"
             );
+        }
+    }
+
+    #[test]
+    fn real_bounded_pivot_stores_the_ratio_and_preserves_full_status() {
+        // Pf = A01*A23 - A02*A13. The separated case is the 4x4 core of
+        // tmisawa/Julia-mVMC#147. Connecting A02 also forces a swap in
+        // the next (unpaired) column of the full factorization.
+        let large = 2_f64.powi(1000);
+        let p = f64::MIN_POSITIVE / 256.;
+        for (a02, expected, status, row) in [
+            (0., 2_f64.powi(-30), Err(2), 1),
+            (large, 2_f64.powi(-31), Ok(()), 0),
+        ] {
+            let mut data = [0.; 16];
+            data[4] = large;
+            data[8] = a02;
+            data[13] = p / 2.;
+            data[14] = p;
+            let mut pivots = [PivotIndex1Based(0); 4];
+            let mut partial = data;
+            let mut a = SqMat::new(&mut partial, 4);
+            let pf = dskpfa_upper(&mut a, &mut pivots);
+            assert!((pf - expected).abs() <= 4. * f64::EPSILON * expected);
+            assert!((a.get(1, 3) - 0.5).abs() <= f64::EPSILON);
+
+            let mut a = SqMat::new(&mut data, 4);
+            assert_eq!(dsktf2(&mut a, &mut pivots), status);
+            assert!((a.get(row, 3) - 0.5).abs() <= f64::EPSILON);
+            let pf = utu2pfa_real(&a, &pivots);
+            assert!((pf - expected).abs() <= 4. * f64::EPSILON * expected);
+        }
+    }
+
+    #[test]
+    fn bounded_pivot_preserves_a_singular_or_nonfinite_result() {
+        // The bounded update exactly cancels A01 = A02 * (A13/A23).
+        let p = f64::MIN_POSITIVE / 256.;
+        let mut data = [0.; 16];
+        data[4] = 2_f64.powi(1000);
+        data[8] = data[4] * 2.;
+        data[13] = p / 2.;
+        data[14] = p;
+        let mut pivots = [PivotIndex1Based(0); 4];
+        let mut real = data;
+        let mut z = data.map(Complex64::from);
+        assert_eq!(dsktf2(&mut SqMat::new(&mut real, 4), &mut pivots), Err(1));
+        assert_eq!(
+            zsktf2_partial(&mut SqMat::new(&mut z, 4), &mut pivots),
+            Err(1)
+        );
+
+        data[4] = f64::NAN;
+        let mut z = data.map(Complex64::from);
+        assert!(!dskpfa_upper(&mut SqMat::new(&mut data, 4), &mut pivots).is_finite());
+        assert!(!zskpfa_upper(&mut SqMat::new(&mut z, 4), &mut pivots).is_finite());
+    }
+
+    #[test]
+    fn complex_bounded_pivot_divides_without_conjugating() {
+        // A13/A23 = (1-i)/(2+2i) = -i/2. The two-term expansion
+        // gives Pf = (1/2 + 3i/2) * 2^-30. Allow four roundings.
+        let p = f64::MIN_POSITIVE / 256.;
+        let mut data = [Complex64::ZERO; 16];
+        data[4] = 2_f64.powi(1000).into();
+        data[8] = data[4];
+        data[13] = Complex64::new(p / 2., -p / 2.);
+        data[14] = Complex64::new(p, p);
+        let ratio = Complex64::new(0., -0.5);
+        let expected = Complex64::new(0.5, 1.5) * 2_f64.powi(-30);
+        let mut pivots = [PivotIndex1Based(0); 4];
+        let mut partial = data;
+        let mut a = SqMat::new(&mut partial, 4);
+        let pf = zskpfa_upper(&mut a, &mut pivots);
+        assert!((pf - expected).norm() <= 4. * f64::EPSILON * expected.norm());
+        assert!((a.get(1, 3) - ratio).norm() <= f64::EPSILON);
+
+        for factor in [zsktf2_c_compat, zsktf2, zsktf2_turbo] {
+            let mut full = data;
+            let mut a = SqMat::new(&mut full, 4);
+            factor(&mut a, &mut pivots).unwrap();
+            assert!((a.get(0, 3) - ratio).norm() <= f64::EPSILON);
+            let pf = crate::utu2pfa_complex(&a, &pivots);
+            assert!((pf - expected).norm() <= 4. * f64::EPSILON * expected.norm());
         }
     }
 

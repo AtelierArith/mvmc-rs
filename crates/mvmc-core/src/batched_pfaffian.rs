@@ -17,7 +17,7 @@ pub enum PlaneOutcome {
         /// 1-based row.
         row: usize,
     },
-    /// The Pfaffian or a recovered inverse entry is not finite.
+    /// The Pfaffian or an inverse entry is not finite.
     NonFinite,
 }
 

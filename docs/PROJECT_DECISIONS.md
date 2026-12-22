@@ -261,6 +261,7 @@ Recorded instances:
 
 | C defect | mvmc-rs | Upstream report | Rust behaviour |
 |---|---|---|---|
+| C 1.5.0 three-move Pfaffian updates can produce NaN when a finite pivot has an overflowing reciprocal (`dsktf2.f:249`, `zsktf2.f:250`) | #1438 | [Julia-mVMC#147](https://github.com/tmisawa/Julia-mVMC/issues/147) | Divide the pivot column directly in that case, use its bounded ratios in the skew update and verify the inverse when requested. |
 | C 1.5.0 rejects a finite complex Pfaffian when the sum of its components overflows (`matrix.c:97`, INFO=0) | #1381 | [Julia-mVMC#145](https://github.com/tmisawa/Julia-mVMC/issues/145) | Check each component, as in C's recovery path. Both components and the modulus can be finite even when their sum overflows. |
 | C 1.5.0 `calHCACA1` uses pre-move RBM counters in the moved Hamiltonian (`lslocgrn.c:736`) | #1039 | [Julia-mVMC#132](https://github.com/tmisawa/Julia-mVMC/issues/132) | Use the moved fields, consistent with `calHCA1` and full endpoint sums. |
 | C 1.5.0 `RBMDiff` uses an unset index when the charge hidden bias is omitted (`rbm.c:343–377`) | #1045 | [Julia-mVMC#134](https://github.com/tmisawa/Julia-mVMC/issues/134) | CPU and GPU accumulate only defined terms. |

@@ -846,9 +846,13 @@ mod tests {
 
     // Three distinct moves survive GreenFuncN's one- and two-body reductions.
     // In spin-orbital order the old occupied rows are [0,1,2,3,6,7,8,9].
-    // The moves take slots [6,0,1] to rows [10,4,5]. Expanding the two
-    // Pfaffians gives -1 and -z, including the sign of the spectator pair.
-    fn check_three_hop_ratio(z: Complex64, complex: bool) {
+    // The moves take slots [6,0,1] to rows [10,4,5]. The initial Pfaffian
+    // is -1, including the sign of the spectator pair.
+    fn check_three_hop_ratio(
+        complex: bool,
+        pairs: &[(usize, usize, Complex64)],
+        expected: Complex64,
+    ) {
         let mut data = ExpertModeData::new();
         data.modpara.nsite = 6;
         data.modpara.nelec = 4;
@@ -861,17 +865,14 @@ mod tests {
         for (i, j, x) in [
             (0, 2, Complex64::ONE),
             (1, 3, Complex64::ONE),
-            (2, 3, (-4.).into()),
             (6, 7, Complex64::ONE),
             (8, 9, Complex64::ONE),
-            (4, 2, Complex64::ONE),
-            (4, 3, (-2.).into()),
-            (4, 6, Complex64::ONE),
-            (5, 2, 2.0.into()),
-            (5, 3, z),
             (5, 7, Complex64::ONE),
             (10, 9, Complex64::ONE),
-        ] {
+        ]
+        .into_iter()
+        .chain(pairs.iter().copied())
+        {
             if complex {
                 table.slater_elm.set(0, i, j, x);
                 table.slater_elm.set(0, j, i, -x);
@@ -927,8 +928,8 @@ mod tests {
         // scale of the result, so losing either component fails (#1427).
         let check = |got: Complex64| {
             assert!(
-                (got - z.conj()).norm() <= 8. * f64::EPSILON * z.norm(),
-                "complex={complex} z={z} got={got}"
+                (got - expected).norm() <= 8. * f64::EPSILON * expected.norm(),
+                "complex={complex} expected={expected} got={got}"
             );
         };
         check(context.n_body(&hops, None));
@@ -952,7 +953,35 @@ mod tests {
             (false, Complex64::ZERO),
             (true, Complex64::ZERO),
         ] {
-            check_three_hop_ratio(z, complex);
+            // The moved Pfaffian is -z.
+            let pairs = [
+                (2, 3, (-4.).into()),
+                (4, 2, Complex64::ONE),
+                (4, 3, (-2.).into()),
+                (4, 6, Complex64::ONE),
+                (5, 2, 2.0.into()),
+                (5, 3, z),
+            ];
+            check_three_hop_ratio(complex, &pairs, z.conj());
+        }
+    }
+
+    #[test]
+    fn three_hop_ratio_survives_an_overflowing_pivot_reciprocal() {
+        // tmisawa/Julia-mVMC#147. The nonzero upper entries of the child
+        // are A03=1, A12=2^1000, A25=z and A45=2^-1030. Expanding the
+        // spectator pair gives 2^-30 independently of z. The three-hop
+        // sign and the old Pfaffian cancel, then GreenFuncN divides by -1.
+        let pivot = f64::MIN_POSITIVE / 256.;
+        for z in [0., pivot / 2.] {
+            let pairs = [
+                (2, 3, (-pivot).into()),
+                (4, 6, 2_f64.powi(1000).into()),
+                (5, 3, z.into()),
+            ];
+            for complex in [false, true] {
+                check_three_hop_ratio(complex, &pairs, (-2_f64.powi(-30)).into());
+            }
         }
     }
 

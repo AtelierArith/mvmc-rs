@@ -767,6 +767,23 @@ see the 16 failures again. The optional `BLAS matrix` workflow (`workflow_dispat
 suite on macOS ARM64 with Homebrew OpenBLAS (native kernel, pinned and default threads) and on
 Linux with the native kernel.
 
+### Finite pivots with overflowing reciprocals (#1438)
+
+The [mVMC 1.5.0 three-move example](https://github.com/tmisawa/Julia-mVMC/issues/147)
+has a child Pfaffian of `2^-30` in both the zero-column control and the
+nonzero-column case. Only the latter gives NaN in C. Exclude that NaN and
+its consequences from parity checks. The [analytic expansion](../c_toolbox/lanczos_child/README.md)
+also fixes the sign of the Green function ratio at `-2^-30`.
+
+For a finite nonzero pivot `p` whose reciprocal overflows, store the
+bounded ratios `X/p` and update by `(X/p) Yᵀ − Y (X/p)ᵀ`. The complex
+update uses transpose without conjugation. Representable reciprocals keep
+the C ordering. The dyadic regressions allow four machine epsilons relative
+for the two-term Pfaffian and eight for the Green function ratio. A finite
+Pfaffian does not guarantee a representable inverse. With the connected
+4×4 example, `Pf = 2^-31` and `|inv[2,3]| = 2^1031`. Inverse consumers must
+report failure even when factorization returns INFO=0.
+
 ### Finite complex Pfaffians at the binary64 range boundary (#1381)
 
 After a successful factorization, [C 1.5.0 `matrix.c:97`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/matrix.c#L85-L111)

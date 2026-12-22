@@ -68,3 +68,27 @@ On Linux x86_64, Xeon E5-2699 v3, GCC and GNU Fortran 13.3.0, OpenBLAS
 | 2⁻⁵² | −2⁻⁵² | −2⁻⁵² |
 | 2⁻⁵² + i·2⁻⁵³ | −2⁻⁵² | −2⁻⁵² − i·2⁻⁵³ |
 | 0 | 0 | 0 |
+
+## Overflowing reciprocal in the nonzero-column case (#1438)
+
+The [standalone reproducer](https://github.com/tmisawa/Julia-mVMC/issues/147)
+uses the same occupied rows and moves as above. The nonzero upper entries
+are now `A03 = 1`, `A12 = 2^1000`, `A45 = 2^-1030` and optionally
+`A25 = 2^-1031`. Expanding (0,3) gives the same `2^-30` with or without
+the last entry. The three-hop sign and the initial Pfaffian are both −1.
+The child returns `2^-30` and the Green function ratio is `-2^-30`.
+
+In mVMC 1.5.0, `dsktf2.f:249` and `zsktf2.f:250` use a reciprocal that
+overflows. DSKR2 and ZSKR2 skip a zero column at line 168, so the control
+succeeds. With the optional entry all three C children return NaN at
+`-O0` and `-O2` on the Linux host above. The Rust test
+`three_hop_ratio_survives_an_overflowing_pivot_reciprocal` checks the
+analytic ratio for real, complex and FSZ calls without invoking the probe.
+
+The full-factorization control in `bounded_pivot_checks_the_inverse_even_with_zero_info`
+uses `A01 = A23 = 1`, `A02 = p` and `A12 = p/2` with `p = 2^-1030`.
+The unpaired pivot swaps rows 0 and 1. Its stored factor is `(p/2)/p = 1/2`
+and the signed Pfaffian is 1. Both C routines give INFO=0 and the correct
+Pfaffian, but the stored factor is nonfinite. Rust also checks a paired
+pivot with `A01 = A02 = 2^1000`, `A13 = p/2` and `A23 = p`. Its Pfaffian
+is `2^-31`, yet the inverse entry of magnitude `A01/Pf = 2^1031` overflows.
