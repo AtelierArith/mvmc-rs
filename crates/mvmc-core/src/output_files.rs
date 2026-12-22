@@ -207,6 +207,18 @@ pub fn c_ctime_now() -> String {
     )
 }
 
+/// Check C's `-F` option without opening a file, including on non-output ranks.
+pub(crate) fn checked_flush_interval(interval: Option<i64>) -> io::Result<i64> {
+    let interval = interval.unwrap_or(1);
+    if interval < 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FileFlushInterval should be natural number",
+        ));
+    }
+    Ok(interval)
+}
+
 /// Open run-log files of one rank-0 process (C `FileTime` and `FileSRinfo`).
 pub struct RunFiles {
     time: BufWriter<File>,
@@ -226,13 +238,7 @@ impl RunFiles {
         kind: RunKind,
         flush_interval: Option<i64>,
     ) -> io::Result<Self> {
-        let flush_interval = flush_interval.unwrap_or(1);
-        if flush_interval < 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "FileFlushInterval should be natural number",
-            ));
-        }
+        let flush_interval = checked_flush_interval(flush_interval)?;
         std::fs::create_dir_all(dir)?;
         let head = if data.modpara.c_data_file_head.is_empty() {
             "zvo"
