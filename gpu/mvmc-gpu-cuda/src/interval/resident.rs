@@ -267,10 +267,14 @@ impl ResidentInterval {
         hops: usize,
         seed: u64,
     ) -> Result<Self, String> {
-        validate(geom, host, hops)?;
-        let capacity = tape_hops(geom.walkers, hops, 5)?;
-        let mut sampler = IntervalSampler::prepare(backend, geom, host, capacity, 0.0)?;
-        sampler.total_hops = hops;
+        let sampler = IntervalSampler::prepare_buffers(
+            backend,
+            geom,
+            host,
+            hops,
+            0.0,
+            super::InitialTables::Resident,
+        )?;
         Self::from_sampler(backend, sampler, seed)
     }
 
@@ -1147,64 +1151,12 @@ fn launch_geometry(g: IntervalGeometry) -> (u32, usize, u32) {
     }
 }
 
-fn validate(g: IntervalGeometry, h: &IntervalHost<'_>, hops: usize) -> Result<(), String> {
-    let fail = || "invalid resident interval dimensions or initial state".to_string();
-    if g.walkers == 0
-        || g.ne == 0
-        || g.nqp == 0
-        || g.nqp > 48 * 1024 / 8
-        || g.ne > g.nsite
-        || Some(g.n) != g.ne.checked_mul(2)
-        || g.ngutz > g.nproj
-        || g.n > crate::pfaffian::MAX_N
-        || g.nsite > (i32::MAX as usize / 2)
-        || [g.walkers, g.n, g.nsite, g.nqp, g.nproj, hops]
-            .iter()
-            .any(|&v| v > i32::MAX as usize)
-    {
-        return Err(fail());
-    }
-    let product = |dims: &[usize]| {
-        dims.iter()
-            .try_fold(1usize, |a, &b| a.checked_mul(b))
-            .ok_or_else(fail)
-    };
-    let wn = product(&[g.walkers, g.n])?;
-    let wq = product(&[g.walkers, g.nqp])?;
-    let inverse = product(&[wq, g.n, g.n])?;
-    let slater = product(&[g.nqp, 2, g.nsite, 2, g.nsite])?;
-    if g.shared_bytes() > 48 * 1024 || launch_geometry(g).2 > 48 * 1024 {
+pub(super) fn validate_initial_state(
+    g: IntervalGeometry,
+    h: &IntervalHost<'_>,
+) -> Result<(), String> {
+    if launch_geometry(g).2 > 48 * 1024 {
         return Err("resident interval exceeds the CUDA shared-memory limit".into());
-    }
-    for len in [inverse, slater] {
-        product(&[len, 8])?;
-    }
-    if wq > i32::MAX as usize
-        || h.ele.len() != wn
-        || h.inv.len() != inverse
-        || h.pf.len() != wq
-        || h.slater.len() != slater
-        || h.weights.len() != g.nqp
-        || h.gutz.len() != g.nsite
-        || h.jast.len() != product(&[g.nsite, g.nsite])?
-        || h.params.len() < g.nproj
-        || h.params.len() > g.nproj.max(1)
-        || h.gutz.iter().any(|&v| v < -1 || v >= g.ngutz as i32)
-        || h.jast
-            .iter()
-            .enumerate()
-            .any(|(i, &v)| !(i == 0 && v == -2) && (v < -1 || v >= (g.nproj - g.ngutz) as i32))
-    {
-        return Err(fail());
-    }
-    for spin in h.ele.chunks_exact(g.ne) {
-        let mut seen = vec![false; g.nsite];
-        for &site in spin {
-            if site < 0 || site as usize >= g.nsite || seen[site as usize] {
-                return Err(fail());
-            }
-            seen[site as usize] = true;
-        }
     }
     if h.inv
         .iter()

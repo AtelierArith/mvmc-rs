@@ -128,11 +128,16 @@ fn interval_preparation_traffic_and_latency() {
             slater: &vec![1.; 32 * 32 * 32 * lanes],
             weights: &vec![1.; 32 * lanes],
             gutz: &[0; 16],
-            jast: &[1; 256],
+            jast: &[0; 256], // one Jastrow class after the Gutzwiller block
             params: &[0.5, 0.5],
         };
         let mut prepare = || {
-            IntervalSampler::prepare_buffers(&mut b, geom, &host, 64, 0., upload, complex).unwrap()
+            if upload {
+                IntervalSampler::prepare(&mut b, geom, &host, 64, 0.)
+            } else {
+                IntervalSampler::prepare_for_rebuild(&mut b, geom, &host, 64, complex)
+            }
+            .unwrap()
         };
         for _ in 0..20 {
             drop(prepare());
@@ -153,4 +158,296 @@ fn interval_preparation_traffic_and_latency() {
             timings[50], traffic
         );
     }
+}
+
+fn bounds_fixture() -> (IntervalGeometry, IntervalHost<'static>) {
+    let g = IntervalGeometry {
+        walkers: 2,
+        n: 2,
+        ne: 1,
+        nsite: 2,
+        nqp: 1,
+        ngutz: 1,
+        nproj: 2,
+    };
+    let h = IntervalHost {
+        ele: &[0, 0, 1, 1],
+        inv: &[2.; 8],
+        pf: &[3., 5.],
+        slater: &[1.; 16],
+        weights: &[1.],
+        gutz: &[0, -1],
+        jast: &[-2, 0, -1, -1],
+        params: &[0.5, 0.25],
+    };
+    (g, h)
+}
+
+#[test]
+fn interval_layout_checks_cuda_indices_byte_extents_and_offsets() {
+    let (g, _) = bounds_fixture();
+    let source = InitialTables::Supplied;
+    let max = i32::MAX as usize;
+    for invalid in [
+        IntervalGeometry { walkers: 0, ..g },
+        IntervalGeometry {
+            ne: usize::MAX,
+            ..g
+        },
+        IntervalGeometry { n: 4, ..g },
+        IntervalGeometry {
+            nsite: usize::MAX,
+            ..g
+        },
+        IntervalGeometry { nsite: 46341, ..g },
+        IntervalGeometry { nqp: 0, ..g },
+        IntervalGeometry {
+            walkers: max,
+            nqp: 2,
+            ..g
+        },
+        IntervalGeometry { ngutz: 3, ..g },
+    ] {
+        assert!(
+            invalid.checked_layout(1, source, false).is_err(),
+            "{invalid:?}"
+        );
+    }
+    assert!(g.checked_layout(max + 1, source, false).is_err());
+    // The word count fits in isize on 64-bit but its byte extent does not.
+    let large = IntervalGeometry {
+        walkers: 300_000_000,
+        ..g
+    };
+    assert!(large.checked_layout(max, source, false).is_err());
+    // Resident storage is capped to one complete hop for this geometry.
+    assert_eq!(
+        large
+            .checked_layout(max, InitialTables::Resident, false)
+            .unwrap()
+            .tape_words,
+        large.walkers * 5
+    );
+    let layout = g.checked_layout(1, source, false).unwrap();
+    assert_eq!(layout.tape_words, 10);
+    assert!(layout.slots.offsets(g.walkers).is_err());
+    assert!(layout.slots.offsets(usize::MAX).is_err());
+    let last = layout.slots.offsets(1).unwrap();
+    assert_eq!(
+        (last.ele, last.occ, last.inv, last.pf, last.aw, last.logip),
+        (8, 16, 32, 8, 4, 8)
+    );
+    assert!(layout.slots.check_tables(1, &[1.; 5], &[1.]).is_err());
+    assert!(layout.slots.check_tables(1, &[1.; 4], &[]).is_err());
+    assert!(check_prefix("tape", &[0u32; 6], 20).is_err());
+    assert!(check_prefix("tape", &[0u32], 1).is_err());
+    check_prefix("tape", &[0u32; 5], 20).unwrap();
+    check_prefix::<u32>("tape", &[], 1).unwrap();
+}
+
+#[test]
+fn interval_host_checks_every_uploaded_slice_and_spin_occupancy() {
+    let (g, h) = bounds_fixture();
+    for source in [InitialTables::Supplied, InitialTables::Resident] {
+        let layout = g.checked_layout(1, source, false).unwrap();
+        let validate = |host: &IntervalHost<'_>| layout.validate_host(g, host, source);
+        assert_eq!(validate(&h).unwrap(), [1, 0, 1, 0, 0, 1, 0, 1]);
+        for invalid in [
+            IntervalHost {
+                ele: &[0, 0, 1],
+                ..h
+            },
+            IntervalHost {
+                ele: &[0, 0, -1, 1],
+                ..h
+            },
+            IntervalHost {
+                ele: &[0, 2, 1, 1],
+                ..h
+            },
+            IntervalHost { inv: &[0.; 9], ..h },
+            IntervalHost { pf: &[1.], ..h },
+            IntervalHost { slater: &[], ..h },
+            IntervalHost {
+                weights: &[1.; 2],
+                ..h
+            },
+            IntervalHost { gutz: &[], ..h },
+            IntervalHost { gutz: &[0, 1], ..h },
+            IntervalHost {
+                jast: &[-1; 5],
+                ..h
+            },
+            IntervalHost {
+                jast: &[-1, -2, 0, 0],
+                ..h
+            },
+            IntervalHost {
+                jast: &[-2, 1, 0, 0],
+                ..h
+            },
+            IntervalHost {
+                params: &[1.; 3],
+                ..h
+            },
+            IntervalHost { params: &[1.], ..h },
+        ] {
+            assert!(validate(&invalid).is_err());
+        }
+    }
+    let g = IntervalGeometry { n: 4, ne: 2, ..g };
+    assert!(g.occupancy(&[0, 1, 1, 1], 1).is_err());
+    assert_eq!(g.occupancy(&[0, 1, 1, 0], 1).unwrap(), [1; 4]);
+}
+
+#[test]
+fn interval_rebuild_checks_complex_lanes_and_accepts_backflow_and_empty_inputs() {
+    let (g, h) = bounds_fixture();
+    let g = IntervalGeometry {
+        ngutz: 0,
+        nproj: 0,
+        ..g
+    };
+    let h = IntervalHost {
+        inv: &[],
+        pf: &[],
+        slater: &[0.; 32],
+        weights: &[1., 0.],
+        gutz: &[],
+        jast: &[],
+        params: &[],
+        ..h
+    };
+    let source = InitialTables::Rebuild { complex: true };
+    let layout = g.checked_layout(0, source, false).unwrap();
+    assert_eq!(
+        (layout.slater, layout.weights, layout.tape_words),
+        (32, 2, 0)
+    );
+    let last = layout.slots.offsets(1).unwrap();
+    assert_eq!((last.inv, last.pf), (64, 16));
+    layout.validate_host(g, &h, source).unwrap();
+    for invalid in [
+        IntervalHost {
+            slater: &[0.; 16],
+            ..h
+        },
+        IntervalHost {
+            weights: &[1.],
+            ..h
+        },
+        IntervalHost {
+            params: &[0.; 2],
+            ..h
+        },
+    ] {
+        assert!(layout.validate_host(g, &invalid, source).is_err());
+    }
+    let bf = g.checked_layout(0, source, true).unwrap();
+    assert_eq!(bf.slater, 0);
+    bf.validate_host(
+        g,
+        &IntervalHost {
+            slater: &[],
+            params: &[0.],
+            ..h
+        },
+        source,
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn interval_bounds_reject_inputs_before_submitting_any_transfers() {
+    let b = &mut CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (g, h) = bounds_fixture();
+    let s = IntervalSampler::prepare(b, g, &h, 1, 0.).unwrap();
+    let start = raw_exec_counters();
+    let bad = IntervalHost { inv: &[0.; 9], ..h };
+    assert!(IntervalSampler::prepare(b, g, &bad, 1, 0.).is_err());
+    assert!(ResidentInterval::prepare(b, g, &bad, 1, 79).is_err());
+    assert!(IntervalSampler::prepare_for_rebuild(b, g, &h, 1, true).is_err());
+    assert!(s.upload_tape(b, &[0; 11]).is_err());
+    assert!(s.upload_tables(b, &[0.; 9], &[], &[], &[]).is_err());
+    assert!(s.upload_tables(b, h.inv, &[0.; 3], &[], &[]).is_err());
+    assert!(s.upload_tables(b, h.inv, h.pf, &[0; 3], &[]).is_err());
+    assert!(s.upload_tables(b, h.inv, h.pf, &[0; 2], &[0.; 3]).is_err());
+    for w in [g.walkers, usize::MAX] {
+        assert!(s.download_ele(b, w).is_err());
+        assert!(s.download_pf(b, w).is_err());
+        assert!(s.download_walker(b, w).is_err());
+        assert!(s
+            .upload_walker(b, w, &[0, 0], &[1.; 4], &[1.], 0, 0.)
+            .is_err());
+    }
+    assert!(s
+        .upload_walker(b, 0, &[0, 0], &[1.; 5], &[1.], 0, 0.)
+        .is_err());
+    assert!(s
+        .upload_walker(b, 0, &[0, 0], &[1.; 4], &[1.; 2], 0, 0.)
+        .is_err());
+    assert!(s
+        .upload_walker(b, 0, &[0, 2], &[1.; 4], &[1.], 0, 0.)
+        .is_err());
+    assert_eq!(raw_exec_counters(), start);
+
+    let start = raw_exec_counters();
+    s.upload_tape(b, &[7; 5]).unwrap();
+    s.upload_tables(b, &[], &[8.], &[9], &[]).unwrap();
+    let traffic = raw_exec_counters() - start;
+    assert_eq!((traffic.upload_calls, traffic.upload_bytes), (3, 32));
+    assert_eq!((traffic.scopes, traffic.synchronizations), (2, 2));
+    let out = s.download_all(b).unwrap();
+    assert_eq!(out.aw, [9, 0]);
+    assert_eq!(out.pf, [8., 5.]); // exact copies from the two uploads
+    with_raw_exec(b, "test.interval.prefix", |exec| {
+        let mut tape = [0u32; 10];
+        // SAFETY: the fixture has two walkers and a five-word hop each.
+        unsafe { exec.download(&mut tape, exec.ptr(&s.tape)?)? };
+        assert_eq!(tape, [7, 7, 7, 7, 7, 0, 0, 0, 0, 0]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn interval_complex_walker_transfer_preserves_the_first_slot() {
+    let b = &mut CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (g, h) = bounds_fixture();
+    let h = IntervalHost {
+        weights: &[1., 0.],
+        slater: &[1.; 32],
+        ..h
+    };
+    let s = IntervalSampler::prepare_for_rebuild(b, g, &h, 0, true).unwrap();
+    let start = raw_exec_counters();
+    assert!(s.upload_tape(b, &[1]).is_err());
+    assert_eq!(raw_exec_counters(), start);
+    s.upload_walker(b, 1, &[1, 0], &[7.; 8], &[5., -3.], 4, -2.)
+        .unwrap();
+    let (ele, pf, aw, logip) = s.download_walker(b, 1).unwrap();
+    let traffic = raw_exec_counters() - start;
+    // Exact host payloads, with no floating-point arithmetic.
+    assert_eq!(ele, [1, 0]);
+    assert_eq!(pf, [5., -3.]);
+    assert_eq!((aw, logip), (4, -2.));
+    assert_eq!((traffic.upload_calls, traffic.upload_bytes), (6, 116));
+    assert_eq!((traffic.download_calls, traffic.download_bytes), (4, 36));
+    assert_eq!((traffic.scopes, traffic.synchronizations), (2, 6));
+    assert_eq!(s.download_pf(b, 1).unwrap(), pf);
+    let out = s.download_all(b).unwrap();
+    assert_eq!(out.ele, [0, 0, 1, 0]);
+    assert_eq!(out.pf, [0., 0., 5., -3.]);
+    assert_eq!(out.aw, [0, 4]);
+    with_raw_exec(b, "test.interval.complex_slots", |exec| {
+        let mut inv = [0f64; 16];
+        // SAFETY: two interleaved 2×2 inverse matrices.
+        unsafe { exec.download(&mut inv, exec.ptr(&s.inv)?)? };
+        assert_eq!(inv[..8], [0.; 8]);
+        assert_eq!(inv[8..], [7.; 8]);
+        Ok(())
+    })
+    .unwrap();
 }
