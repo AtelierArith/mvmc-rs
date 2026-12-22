@@ -1,5 +1,6 @@
 //! Sampled SR-CG: the C 1.4.0 `StochasticOptCG` step and its CG solvers.
 
+use super::tenferro::{cg_axpby, cg_divide};
 use crate::output_files::{RunFiles, SrInfoRow};
 use crate::{reducer::Reducer, ExpertModeData, VmcOptimizationState};
 use std::io;
@@ -581,6 +582,28 @@ const CG_TINY: f64 = 1.0e-20;
 /// C `precon_diag_eps` of the DiagScale preconditioner (stcopt_cg_impl.c:363).
 const PRECON_DIAG_EPS: f64 = 1.0e-12;
 
+#[cfg(test)]
+mod vector_tests;
+
+/// C stcopt_cg_impl.c:383-389,450-456. The shifted diagonal is constant
+/// throughout one solve. Clamp after scaling, preserving C's `dq < 0` test.
+fn prepare_diagonal(diagonal: &[f64], shift: f64) -> Vec<f64> {
+    let factor = 1.0 + shift;
+    diagonal
+        .iter()
+        .map(|&v| {
+            let dq = factor * v;
+            if dq.is_finite() && dq.abs() >= PRECON_DIAG_EPS {
+                dq
+            } else if dq < 0.0 {
+                -PRECON_DIAG_EPS
+            } else {
+                PRECON_DIAG_EPS
+            }
+        })
+        .collect()
+}
+
 impl SampledSrOperator {
     /// Solve with C 1.4.0 `StochasticOptCG_Main`: residual-norm stop test,
     /// 20-iteration residual refresh and the breakdown/non-convergence status.
@@ -670,51 +693,27 @@ impl SampledSrOperator {
         let n = self.components;
         assert_eq!(gradient.len(), n);
         let version = crate::sr::tenferro::next_operand_version();
-        let diag_scale = variant == CgVariant::DiagScale;
         // stcopt_cg_impl.c:492 evaluates these four factors left to right.
         let threshold = tolerance * tolerance * n as f64 * n as f64;
-        // :362 precon_factor and the clamped preconditioner (:383-389, :450-456).
-        let precon_factor = 1.0 + shift;
-        let diagonal = self.diagonal.clone();
-        let precondition = move |i: usize, r: f64| {
-            let mut dq = precon_factor * diagonal[i];
-            if !dq.is_finite() || dq.abs() < PRECON_DIAG_EPS {
-                dq = if dq < 0.0 {
-                    -PRECON_DIAG_EPS
-                } else {
-                    PRECON_DIAG_EPS
-                };
-            }
-            r / dq
+        let preconditioner =
+            (variant == CgVariant::DiagScale).then(|| prepare_diagonal(&self.diagonal, shift));
+        let mut apply = |z: &mut [f64], x: &mut [f64]| {
+            self.apply_with_product(local_product, version, z, x, inv_weight, shift, reducer)
         };
         let mut solution = vec![0.0; n];
-        let mut residual = gradient.to_vec();
         let mut product = vec![0.0; n];
-        let mut direction;
-        let mut delta;
-        if diag_scale {
-            // r = g - S x, d = M^-1 r, delta = r.d.
-            self.apply_with_product(
-                local_product,
-                version,
-                &mut residual,
-                &mut solution,
-                inv_weight,
-                shift,
-                reducer,
-            )?;
-            crate::threading::for_each_mut(&mut residual, 2, |i, value| {
-                *value = gradient[i] - *value
-            });
-            direction = vec![0.0; n];
-            crate::threading::for_each_mut(&mut direction, 2, |i, value| {
-                *value = precondition(i, residual[i])
-            });
-            delta = sequential_dot(&residual, &direction);
+        let (mut residual, mut direction) = if let Some(diagonal) = &preconditioner {
+            // r = g - S x, d = M^-1 r. C applies S even for the initial x = 0.
+            let mut r = vec![0.0; n];
+            let mut d = vec![0.0; n];
+            apply(&mut r, &mut solution)?;
+            cg_axpby(1.0, gradient, -1.0, &mut r)?;
+            cg_divide(&r, diagonal, &mut d)?;
+            (r, d)
         } else {
-            direction = gradient.to_vec();
-            delta = sequential_dot(&residual, &residual);
-        }
+            (gradient.to_vec(), gradient.to_vec())
+        };
+        let mut delta = sequential_dot(&residual, &direction);
         observe(|observer| {
             observer.iteration(CgIterationView {
                 iteration: 0,
@@ -749,15 +748,7 @@ impl SampledSrOperator {
                 break;
             }
             // q = S d.
-            self.apply_with_product(
-                local_product,
-                version,
-                &mut product,
-                &mut direction,
-                inv_weight,
-                shift,
-                reducer,
-            )?;
+            apply(&mut product, &mut direction)?;
             let dq = sequential_dot(&direction, &product);
             if !dq.is_finite() || dq.abs() < CG_TINY {
                 return finish(solution, failed, iter, residual, direction);
@@ -766,37 +757,21 @@ impl SampledSrOperator {
             if !alpha.is_finite() {
                 return finish(solution, failed, iter, residual, direction);
             }
-            // stcopt_cg_impl.c:545 `omp parallel for`: elementwise, one producer per entry.
-            crate::threading::for_each_mut(&mut solution, 2, |i, value| {
-                *value += alpha * direction[i]
-            });
+            cg_axpby(alpha, &direction, 1.0, &mut solution)?;
             if (iter + 1) % 20 == 0 {
-                self.apply_with_product(
-                    local_product,
-                    version,
-                    &mut residual,
-                    &mut solution,
-                    inv_weight,
-                    shift,
-                    reducer,
-                )?;
-                crate::threading::for_each_mut(&mut residual, 2, |i, value| {
-                    *value = gradient[i] - *value
-                });
+                apply(&mut residual, &mut solution)?;
+                cg_axpby(1.0, gradient, -1.0, &mut residual)?;
             } else {
-                crate::threading::for_each_mut(&mut residual, 2, |i, value| {
-                    *value -= alpha * product[i]
-                });
+                cg_axpby(-alpha, &product, 1.0, &mut residual)?;
             }
-            let delta_new = if diag_scale {
+            let update = if let Some(diagonal) = &preconditioner {
                 // q is reused for M^-1 r.
-                crate::threading::for_each_mut(&mut product, 2, |i, value| {
-                    *value = precondition(i, residual[i])
-                });
-                sequential_dot(&residual, &product)
+                cg_divide(&residual, diagonal, &mut product)?;
+                &product
             } else {
-                sequential_dot(&residual, &residual)
+                &residual
             };
+            let delta_new = sequential_dot(&residual, update);
             if !delta_new.is_finite() || delta.abs() < CG_TINY {
                 return finish(solution, failed, iter, residual, direction);
             }
@@ -804,20 +779,14 @@ impl SampledSrOperator {
             if !beta.is_finite() {
                 return finish(solution, failed, iter, residual, direction);
             }
-            if diag_scale {
+            if preconditioner.is_some() {
                 delta = delta_new;
-                crate::threading::for_each_mut(&mut direction, 2, |i, value| {
-                    *value = product[i] + beta * *value
-                });
             } else {
-                // C:575 keeps delta = beta*delta (mathematically delta_new) to
-                // preserve the legacy rounding; assigning delta_new would change
-                // later alpha/stop decisions.
-                delta *= beta; // IEEE multiplication commutes: C `beta*delta`
-                crate::threading::for_each_mut(&mut direction, 2, |i, value| {
-                    *value = residual[i] + beta * *value
-                });
+                // C:575 keeps beta*delta to preserve the rounding of later
+                // alpha and stop decisions in plain CG.
+                delta *= beta;
             }
+            cg_axpby(1.0, update, beta, &mut direction)?;
             iter += 1;
             observe(|observer| {
                 observer.iteration(CgIterationView {
