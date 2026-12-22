@@ -145,6 +145,9 @@ fn rc_smith_result(mut x: Complex, mut y: Complex, u: f64, v: f64) -> Complex {
 
 #[inline(always)]
 pub(crate) fn rc_div(a: Complex, b: Complex) -> Complex {
+    if b.tiny() && tiny::near_limit(a) {
+        return tiny::quotient(a, b);
+    }
     if b.re.abs() >= b.im.abs() {
         let r = b.im / b.re;
         rc_smith_result(a, rc_scale(rc(a.im, a.re), r), b.re, b.im * r)
@@ -210,6 +213,8 @@ pub(crate) trait PfReal: Copy + PartialOrd + Into<f64> {
 pub(crate) trait PfScalar:
     Copy
     + PartialEq
+    + Pivot
+    + PivotProduct
     + Add<Output = Self>
     + Sub<Output = Self>
     + Mul<Output = Self>
@@ -223,6 +228,8 @@ pub(crate) trait PfScalar:
     fn score(self) -> Self::Real;
     fn max_component(self) -> f64;
     fn axial(self) -> bool;
+    fn quarter_turns(self) -> i32;
+    fn from_axis(value: f64, imaginary: bool) -> Self;
     fn lost_component(self, scaled: Self) -> bool;
     fn clear_residue(self) -> Self;
     fn finite(self) -> bool;
@@ -260,6 +267,18 @@ macro_rules! scalar_types {
             #[inline(always)]
             fn axial(self) -> bool {
                 true
+            }
+            #[inline(always)]
+            fn quarter_turns(self) -> i32 {
+                if self < 0.0 {
+                    2
+                } else {
+                    0
+                }
+            }
+            #[inline(always)]
+            fn from_axis(value: f64, _imaginary: bool) -> Self {
+                value as $real
             }
             #[inline(always)]
             fn lost_component(self, scaled: Self) -> bool {
@@ -302,6 +321,25 @@ macro_rules! scalar_types {
                 self.re == 0.0 || self.im == 0.0
             }
             #[inline(always)]
+            fn quarter_turns(self) -> i32 {
+                if self.re == 0.0 {
+                    1 + self.im.quarter_turns()
+                } else {
+                    self.re.quarter_turns()
+                }
+            }
+            #[inline(always)]
+            fn from_axis(value: f64, imaginary: bool) -> Self {
+                if imaginary {
+                    Self {
+                        re: 0.0,
+                        im: value as $real,
+                    }
+                } else {
+                    Self::from_real(value)
+                }
+            }
+            #[inline(always)]
             fn lost_component(self, scaled: Self) -> bool {
                 self.re.lost_component(scaled.re) || self.im.lost_component(scaled.im)
             }
@@ -327,7 +365,20 @@ pub(crate) trait ResidentScalar: PfScalar<Real = f64> {
     const NAN: Self;
     const COMPLEX: bool;
     fn half(self) -> Self;
+    fn skew_inverse(self, transpose: Self) -> Self;
     unsafe fn phase(self, log_scale: *mut f64) -> Self;
+}
+
+/// The components are finite. When only their difference overflows,
+/// halve each input before subtracting (opposite values of 2^1023).
+#[inline(always)]
+fn skew_component(x: f64, y: f64) -> f64 {
+    let d = x - y;
+    if d.is_infinite() {
+        -(x * 0.5 - y * 0.5)
+    } else {
+        -(d * 0.5)
+    }
 }
 
 impl ResidentScalar for f64 {
@@ -336,6 +387,10 @@ impl ResidentScalar for f64 {
     #[inline(always)]
     fn half(self) -> Self {
         0.5 * self
+    }
+    #[inline(always)]
+    fn skew_inverse(self, transpose: Self) -> Self {
+        skew_component(self, transpose)
     }
     #[inline(always)]
     unsafe fn phase(self, _: *mut f64) -> Self {
@@ -349,6 +404,13 @@ impl ResidentScalar for Complex {
     #[inline(always)]
     fn half(self) -> Self {
         rc_scale(self, 0.5)
+    }
+    #[inline(always)]
+    fn skew_inverse(self, transpose: Self) -> Self {
+        rc(
+            skew_component(self.re, transpose.re),
+            skew_component(self.im, transpose.im),
+        )
     }
 
     #[inline(always)]

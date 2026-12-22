@@ -287,7 +287,7 @@ impl<T: PfScalar> Plane<T> {
         if (preserved || RETRY)
             && finite
             && (RETRY || growth::top_exponent(product))
-            && growth::forced_overflow(self.w, n, degree)
+            && product::forced_overflow(self.w, n, degree)
         {
             if info == 0 {
                 *pf = T::from_real(f64::NAN);
@@ -342,9 +342,15 @@ impl<T: PfScalar> Plane<T> {
         previous: T,
         edge: T,
         divisor: T,
+        previous_numerator: &mut T,
+        previous_pivot: T,
     ) -> T {
         let add = |x: T, y: T| if SUBTRACT { x - y } else { x + y };
-        let numerator = add(rhs, previous * edge);
+        let numerator = add(
+            rhs,
+            previous.pivot_product(edge, *previous_numerator, previous_pivot),
+        );
+        *previous_numerator = numerator;
         if RETRY
             && !numerator.finite()
             && previous.finite()
@@ -373,16 +379,20 @@ impl<T: PfScalar> Plane<T> {
         for j in block_range(0, n) {
             let b = w.at(j * n);
             let c = a.at(j * n);
-            *c.at(1) = *b / -*vt;
+            let mut numerator = *b;
+            *c.at(1) = numerator / -*vt;
             for i in (2..n).step_by(2) {
                 *c.at(i + 1) = Self::solve_step::<RETRY, true>(
                     *b.at(i),
                     *c.at(i - 1),
                     *vt.at(i - 1),
                     -*vt.at(i),
+                    &mut numerator,
+                    -*vt.at(i - 2),
                 );
             }
-            *c.at(n - 2) = *b.at(n - 1) / *vt.at(n - 2);
+            numerator = *b.at(n - 1);
+            *c.at(n - 2) = numerator / *vt.at(n - 2);
             let mut i = n - 3;
             while i >= 1 {
                 *c.at(i - 1) = Self::solve_step::<RETRY, false>(
@@ -390,6 +400,8 @@ impl<T: PfScalar> Plane<T> {
                     *c.at(i + 1),
                     *vt.at(i),
                     *vt.at(i - 1),
+                    &mut numerator,
+                    *vt.at(i + 1),
                 );
                 i -= 2;
             }
@@ -559,10 +571,20 @@ impl<T: ResidentScalar> Plane<T> {
         let diagonal = u.at(n);
         let permutation = diagonal.at(n / 2).cast::<i32>();
         let status = shared!(panel_status, i32);
+        let mut tiny = false;
         for i in block_range(0, n * n) {
-            *w.at(i) = *a.at(i);
+            let value = *a.at(i);
+            *w.at(i) = value;
+            tiny |= value.tiny();
         }
-        sync();
+        // Preserve a tiny divisor through the next tridiagonal product.
+        if T::COMPLEX {
+            if sync_or(tiny) {
+                return false;
+            }
+        } else {
+            sync();
+        }
         let pf =
             resident_panel_pfaffian::<T, true>(a, n, tau, u, out, diagonal, permutation, status);
         if *status != 0

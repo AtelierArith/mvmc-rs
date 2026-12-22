@@ -6,8 +6,12 @@
 
 use crate::*;
 
+mod product;
 mod scalar;
+mod tiny;
+use product::{PfScale, PivotProduct};
 pub(crate) use scalar::*;
+use tiny::Pivot;
 
 mod dense;
 mod panel;

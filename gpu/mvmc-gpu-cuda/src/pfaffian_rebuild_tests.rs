@@ -11,6 +11,8 @@ use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 mod extreme;
 #[path = "pfaffian_growth_tests.rs"]
 mod growth;
+#[path = "pfaffian_refactor_tests.rs"]
+mod refactor_range;
 
 #[test]
 fn full_rebuild_geometry_keeps_panel_and_reference_within_shared_limit() {

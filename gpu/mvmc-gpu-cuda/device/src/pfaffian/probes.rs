@@ -154,3 +154,102 @@ pub unsafe extern "ptx-kernel" fn resident_dense_probe(
         null(),
     );
 }
+
+/// Match FSZ Lanczos scratch with site labels followed by two vectors.
+/// The real repair probe reserves an additional mask after those vectors.
+/// The extra valid slot records the block-wide refactor result.
+#[inline(always)]
+#[expect(clippy::too_many_arguments)]
+unsafe fn refactor_probe<T: ResidentScalar>(
+    table: *const T,
+    inv: *mut T,
+    pf: *mut T,
+    valid: *mut i32,
+    fac: *mut T,
+    work: *mut T,
+    n: i32,
+    count: i32,
+    mode: i32,
+    exchange: i32,
+) {
+    let walker = i64::from(bid());
+    let nn = i64::from(n) * i64::from(n);
+    let base = walker * i64::from(count);
+    let inv = inv.at(base * nn);
+    let pf = pf.at(base);
+    let valid = valid.at(base + walker);
+    let fac = fac.at(walker * nn);
+    let work = work.at(walker * nn);
+    let rs = dynamic_shared::<i32>();
+    let vec = rs.at(n).cast::<T>();
+    for i in block_range(0, n) {
+        *rs.at(i) = if exchange != 0 && (i == 1 || i == 2) {
+            3 - i
+        } else {
+            i
+        };
+    }
+    let mut mask = null();
+    if !T::COMPLEX {
+        let slots = vec.at(2 * n).cast::<f64>();
+        for q in block_range(0, count) {
+            *slots.at(q) = if mode != 3 && q & 1 == 0 { 1.0 } else { 0.0 };
+        }
+        if mode != 0 {
+            mask = slots;
+        }
+    }
+    sync();
+    if mode == 2 {
+        for q in 0..count {
+            resident_gather(fac, rs, n, -1, -1, table, q, n);
+            let p = resident_block_pfaffian(fac, n, vec, vec.at(n));
+            if tid() == 0 {
+                *pf.at(q) = p;
+            }
+        }
+        return;
+    }
+    let all =
+        resident_refactor_walker(inv, pf, valid, rs, table, n, count, n, fac, work, vec, mask);
+    let agreed = if !T::COMPLEX && mode == 3 {
+        i32::from(sync_and(all != 0))
+    } else {
+        all
+    };
+    if tid() == 0 {
+        *valid.at(count) = agreed;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn refactor_probe_f64(
+    table: *const f64,
+    inv: *mut f64,
+    pf: *mut f64,
+    valid: *mut i32,
+    fac: *mut f64,
+    work: *mut f64,
+    n: i32,
+    count: i32,
+    mode: i32,
+    exchange: i32,
+) {
+    refactor_probe(table, inv, pf, valid, fac, work, n, count, mode, exchange);
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn refactor_probe_c64(
+    table: *const Complex,
+    inv: *mut Complex,
+    pf: *mut Complex,
+    valid: *mut i32,
+    fac: *mut Complex,
+    work: *mut Complex,
+    n: i32,
+    count: i32,
+    mode: i32,
+    exchange: i32,
+) {
+    refactor_probe(table, inv, pf, valid, fac, work, n, count, mode, exchange);
+}
