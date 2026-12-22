@@ -123,6 +123,7 @@ unsafe fn unblocked<T: ResidentScalar>(
     log_scale: *mut f64,
 ) -> T {
     let product = shared!(dense_product, Complex).cast::<T>();
+    let mut scale = PfScale::default();
     if tid() == 0 {
         *product = T::ONE;
         if !log_scale.is_null() {
@@ -130,6 +131,13 @@ unsafe fn unblocked<T: ResidentScalar>(
         }
     }
     sync();
+    // A log/phase solve permits an unrepresentable magnitude and can
+    // alias its vectors with A itself. Never borrow its scratch here.
+    if log_scale.is_null() {
+        if let Some(exact) = product::extreme(a, n, u) {
+            return exact;
+        }
+    }
     for k in (0..n - 1).step_by(2) {
         let pivot_row = resident_block_argmax(a.at(k * n), k + 1, n);
         if pivot_row < 0 {
@@ -140,12 +148,11 @@ unsafe fn unblocked<T: ResidentScalar>(
         }
         let pivot = *a.at(k + (k + 1) * n);
         if tid() == 0 {
-            let factor = if log_scale.is_null() {
-                pivot
+            *product = if log_scale.is_null() {
+                (*product).pf_product(pivot, &mut scale, k + 2 == n)
             } else {
-                pivot.phase(log_scale)
+                *product * pivot.phase(log_scale)
             };
-            *product = *product * factor;
         }
         for c in block_range(k + 2, n) {
             *tau.at(c) = *a.at(k + c * n) / pivot;
@@ -204,7 +211,9 @@ pub(crate) unsafe fn resident_block_pfaffian<T: ResidentScalar>(
 pub(crate) use resident_block_pfaffian as rc_block_pfaffian;
 
 /// Gauss–Jordan inverse with partial pivoting. A is destroyed and Y
-/// receives A^-1, using col as a snapshot for each column elimination.
+/// receives A^-1. The first n entries of col hold a snapshot for each
+/// column elimination. The complex paired fallback can use all 2n entries.
+#[inline(always)]
 pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
     a: *mut T,
     y: *mut T,
@@ -212,10 +221,23 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
     col: *mut T,
 ) -> i32 {
     let factor = shared!(dense_inverse_scale, Complex).cast::<T>();
+    let mut tiny = false;
     for (i, r, c) in plane_cells(n) {
         *y.at(i) = if r == c { T::ONE } else { T::ZERO };
+        if T::COMPLEX {
+            tiny |= (*a.at(i)).tiny();
+        }
     }
-    sync();
+    if T::COMPLEX {
+        // Gauss–Jordan can form a rounded subnormal z/p, then invert it.
+        // Reuse the paired solver on the original matrix for direct p/z.
+        // This vote also publishes the identity to the whole block.
+        if sync_or(tiny) {
+            return panel::paired_inverse_direct(a, y, n, col);
+        }
+    } else {
+        sync();
+    }
     for k in 0..n {
         let p = resident_block_argmax(a.at(k * n), k, n);
         if p < 0 {
@@ -257,31 +279,77 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
 }
 pub(crate) use resident_block_inverse as rc_block_inverse;
 
-/// Publish invM = -A^-1 by skew averaging the two entries (Julia
-/// cuda_sampling_update.jl:38–60). The block votes on the rounded values.
+/// BackFlow publishes to a detached candidate with no site table.
+#[inline(always)]
 pub(crate) unsafe fn resident_publish_inverse<T: ResidentScalar>(
     inv: *mut T,
     y: *const T,
     n: i32,
 ) -> i32 {
-    let mut bad = false;
-    for (i, r, c) in plane_cells(n) {
-        let x = if r == c {
-            T::ZERO
-        } else {
-            (*y.at(i) - *y.at(c + r * n)).half()
-        };
-        bad |= !x.finite();
-        *inv.at(i) = -x;
-    }
-    i32::from(!sync_or(bad))
+    publish_inverse(inv, y, n, null_mut(), null(), null(), 0, 0)
 }
 pub(crate) use resident_publish_inverse as rc_publish_inverse;
+
+/// Publish invM = -A^-1 by skew averaging (Julia cuda_sampling_update.jl).
+/// A nonfinite Gauss–Jordan result, even on the diagonal, must leave all
+/// of the old inverse untouched. Reuse the two idle column vectors for
+/// support, keeping both the site table and any real repair mask intact.
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+unsafe fn publish_inverse<T: ResidentScalar>(
+    inv: *mut T,
+    y: *const T,
+    n: i32,
+    vec: *mut T,
+    slater: *const T,
+    rs: *const i32,
+    q: i32,
+    n2: i32,
+) -> i32 {
+    let mut bad = false;
+    for i in block_range(0, n * n) {
+        bad |= !(*y.at(i)).finite();
+    }
+    if sync_or(bad) {
+        return 0;
+    }
+    let scratch = vec.cast::<i16>();
+    let forced = if vec.is_null() {
+        null_mut()
+    } else {
+        scratch.at(n)
+    };
+    let shape = if !vec.is_null() && n >= 4 {
+        // Same indexing as resident_gather. The sign cannot change support.
+        let side = i64::from(n2);
+        let input = |i: i32, j: i32| {
+            let r = i64::from(*rs.at(i));
+            let c = i64::from(*rs.at(j));
+            *slater.at(c + side * (r + side * i64::from(q)))
+        };
+        support::inspect(input, n, forced, scratch, false)
+    } else {
+        support::Support::Dense
+    };
+    if shape == support::Support::Singular {
+        return 0;
+    }
+    for (i, r, c) in plane_cells(n) {
+        let mut x = (*y.at(i)).skew_inverse(*y.at(c + r * n));
+        if shape == support::Support::Constrained && support::forced_zero(forced, r, c) {
+            x = x.clear_residue();
+        }
+        *inv.at(i) = x;
+    }
+    sync();
+    1
+}
 
 /// Rebuild each selected plane. A zero/nonfinite Pfaffian or a failed
 /// pivot leaves the old inverse untouched, and disables inverse updates
 /// until the full walker is valid. A skipped plane retains all its state.
 #[expect(clippy::too_many_arguments)]
+#[inline(always)]
 pub(crate) unsafe fn resident_refactor_walker<T: ResidentScalar>(
     inv: *mut T,
     pf: *mut T,
@@ -309,10 +377,15 @@ pub(crate) unsafe fn resident_refactor_walker<T: ResidentScalar>(
             ok = resident_block_inverse(fac, work, n, vec);
         }
         if ok != 0 {
-            ok = resident_publish_inverse(
+            ok = publish_inverse(
                 inv.at(i64::from(q) * i64::from(n) * i64::from(n)),
                 work,
                 n,
+                vec,
+                slater,
+                rs,
+                q,
+                n2,
             );
         }
         if tid() == 0 {

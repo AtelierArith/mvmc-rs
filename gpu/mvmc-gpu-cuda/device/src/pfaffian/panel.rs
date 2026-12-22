@@ -38,6 +38,7 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
 ) -> T {
     // ResidentScalar is either one double or two adjacent doubles.
     let product = shared!(panel_product, Complex).cast::<T>();
+    let mut scale = PfScale::default();
     if tid() == 0 {
         *product = T::ONE;
         if FACTOR {
@@ -55,6 +56,11 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
     sync();
     if n & 1 != 0 {
         return T::ZERO;
+    }
+    if !FACTOR {
+        if let Some(exact) = product::extreme(a, n, u) {
+            return exact;
+        }
     }
 
     const PANEL: i32 = 8;
@@ -84,9 +90,12 @@ pub(crate) unsafe fn resident_panel_pfaffian<T: ResidentScalar, const FACTOR: bo
             }
             let d = *a.at(k + 1 + k * n);
             if tid() == 0 {
-                *product = *product * -d;
                 if FACTOR {
+                    // Combined solves retain their checked reference fallback.
+                    *product = *product * -d;
                     *diagonal.at(k / 2) = d;
+                } else {
+                    *product = (*product).pf_product(-d, &mut scale, k + 2 == n);
                 }
             }
             for r in block_range(k + 2, n) {
@@ -132,11 +141,41 @@ pub(crate) unsafe fn resident_panel_inverse<T: ResidentScalar>(
     permutation: *const i32,
     n: i32,
 ) -> bool {
+    panel_inverse::<T, false>(a, out, diagonal, permutation, n)
+}
+
+/// The last column of L has no strict lower entries, so it holds tau
+/// through the factorization. Two vectors of n complex values suffice for
+/// u, the paired pivots, permutation and status (28n+4 bytes for n>=2).
+/// Use this only on the complex path, with the original A still available.
+#[inline(never)]
+pub(super) unsafe fn paired_inverse_direct<T: ResidentScalar>(
+    a: *mut T,
+    y: *mut T,
+    n: i32,
+    vec: *mut T,
+) -> i32 {
+    let tau = y.at((n - 1) * n);
+    let diagonal = vec.at(n);
+    let permutation = diagonal.at(n / 2).cast::<i32>();
+    let status = permutation.at(n);
+    resident_panel_pfaffian::<T, true>(a, n, tau, vec, y, diagonal, permutation, status);
+    i32::from(*status == 0 && panel_inverse::<T, true>(a, y, diagonal, permutation, n))
+}
+
+unsafe fn panel_inverse<T: ResidentScalar, const DIRECT: bool>(
+    a: *mut T,
+    out: *mut T,
+    diagonal: *mut T,
+    permutation: *const i32,
+    n: i32,
+) -> bool {
     let mut bad = false;
     for i in block_range(0, n / 2) {
-        let d = T::ONE / *diagonal.at(i);
-        *diagonal.at(i) = d;
-        bad |= !d.finite();
+        if !DIRECT {
+            *diagonal.at(i) = T::ONE / *diagonal.at(i);
+        }
+        bad |= !(*diagonal.at(i)).finite();
     }
     // Skipping products with structural zeros is valid only for finite L.
     // Recover through the reference path on a nonfinite factor.
@@ -163,7 +202,8 @@ pub(crate) unsafe fn resident_panel_inverse<T: ResidentScalar>(
         }
         sync();
     }
-    // B^T D^-1 B. Pair products avoid materializing D^-1 B.
+    // B^T D^-1 B. Divide directly when rounding a reciprocal before
+    // multiplication could change the overflow decision.
     for j in block_range(0, n) {
         let d = *permutation.at(j);
         *out.at(d + d * n) = T::ZERO;
@@ -176,7 +216,8 @@ pub(crate) unsafe fn resident_panel_inverse<T: ResidentScalar>(
         for k in ((row & !1)..n).step_by(2) {
             let delta = *a.at(row + k * n) * *a.at(col + (k + 1) * n)
                 - *a.at(row + (k + 1) * n) * *a.at(col + k * n);
-            value = value + delta * *diagonal.at(k / 2);
+            let d = *diagonal.at(k / 2);
+            value = value + if DIRECT { delta / d } else { delta * d };
         }
         bad |= !value.finite();
         let r = *permutation.at(row);

@@ -8,9 +8,9 @@ use num_complex::Complex64;
 use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
 const H: f64 = 2. / f64::MIN_POSITIVE; // 2^1023
-type Case<T> = (Vec<T>, T, Vec<T>);
+pub(super) type Case<T> = (Vec<T>, T, Vec<T>);
 
-fn direct_case<T: TestScalar>(n: usize, phased: bool, exponent: i32) -> Case<T> {
+pub(super) fn direct_case<T: TestScalar>(n: usize, phased: bool, exponent: i32) -> Case<T> {
     let scale = 2_f64.powi(exponent);
     let x = f64::from_bits(scale.to_bits() - 16);
     rank_two_growth_with_x(n, true, 1.5 * scale, phased, x)
@@ -29,7 +29,7 @@ fn direct_cases<T: TestScalar>(n: usize, phased: bool) -> Vec<Case<T>> {
     cases
 }
 
-fn check_pf<T: TestScalar>(actual: T, expected: T) {
+pub(super) fn check_pf<T: TestScalar>(actual: T, expected: T) {
     // Products of three non-unit pivots, allowing for complex arithmetic.
     assert!((actual - expected).modulus() <= 16. * f64::EPSILON * expected.modulus());
 }

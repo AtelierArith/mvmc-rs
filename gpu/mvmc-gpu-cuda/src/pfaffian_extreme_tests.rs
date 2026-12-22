@@ -125,6 +125,119 @@ fn sampling_refactor_extreme_2x2_pivots() {
 }
 
 #[test]
+#[ignore = "requires CUDA to check the subnormal Smith denominator"]
+fn subnormal_complex_reciprocals_straddle_the_overflow_boundary() {
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    // Re(1/z) = 2^1024 / (1 + (y/x)^2). At y/x = 2^-27 this rounds
+    // to infinity. Increasing y by one subnormal quantum gives MAX.
+    // At y/x = 2^-26 it gives the next value below MAX, although
+    // y * (y/x) = 2^-1076 rounds to zero in an unscaled division.
+    let x = f64::MIN_POSITIVE / 4.;
+    let edge = x * 2_f64.powi(-27);
+    for rotate in [false, true] {
+        let pivot = |y: f64| if rotate { Z::new(-y, x) } else { Z::new(x, y) };
+        let entries = [2. * edge, edge.next_up(), edge, 0.].map(pivot);
+        let input: Vec<_> = entries.into_iter().flat_map(plane).collect();
+        for (kernel, ok, bad, sign) in [("refactor_small", 1, 0, -1.), ("pfinv_c64", 0, -1, 1.)] {
+            let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&input), 2, 2);
+            assert_eq!(status, [ok, ok, bad, bad], "{kernel} rotate={rotate}");
+            let inv = crate::complex_pairs(&inv).unwrap();
+            let pf = crate::complex_pairs(&pf).unwrap();
+            for (q, z) in entries.into_iter().enumerate() {
+                assert!((pf[q] - z).norm() <= f64::from_bits(1), "{kernel} q={q}");
+                if q < 2 {
+                    for reciprocal in [inv[4 * q + 1], -inv[4 * q + 2]] {
+                        // Multiplication by z tests both signed components at unit scale.
+                        let residual = (z * reciprocal * sign - Z::ONE).norm();
+                        assert!(residual <= 8. * f64::EPSILON, "{kernel} q={q} {residual:e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA for both sweeps of the complex tridiagonal solve"]
+fn subnormal_pivot_handles_imaginary_and_mixed_numerators() {
+    // The upper tridiagonal z,p,1 has Pf=z, B10=1/z and B30=p/z.
+    // Reversing it moves 1/z to B32. The last two grids straddle the
+    // rounding threshold derived in docs/NUMERICAL_COMPARISONS.md (#1458).
+    let x = f64::MIN_POSITIVE / 4.;
+    let z = Z::new(x, (x * 2_f64.powi(-27)).next_up());
+    let d = 2_f64.powi(-29);
+    let edge = f64::from_bits(0x3cdf_ffff_dfe0_0040);
+    let w = Z::new(
+        f64::from_bits(0x000d_1425_b80e_b980),
+        f64::from_bits(0x0000_0f9b_ef77_2450),
+    );
+    let a = f64::from_bits(0x400a_284b_701d_7300);
+    let b = f64::from_bits(0x3f8f_37de_ee48_4854);
+    let cases = [
+        (z, Z::ONE, true),
+        (z, Z::I, true),
+        (z, -Z::I, true),
+        (z, Z::new(1., -d), true),
+        (z, Z::new(d, 1.), true),
+        (z, Z::new(1., d), false),
+        (z, Z::new(-d, 1.), false),
+        (z, Z::new(1., edge.next_down()), true),
+        (z, Z::new(1., edge), false),
+        (w, Z::new(a, b), true),
+        (w, Z::new(a, b.next_up()), false),
+    ];
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for reverse in [false, true] {
+        let mut input = vec![Z::ZERO; 16 * cases.len()];
+        for (plane, (pivot, p, _)) in input.as_chunks_mut::<16>().0.iter_mut().zip(cases) {
+            let mut edges = [pivot, p, Z::ONE];
+            if reverse {
+                edges.reverse();
+            }
+            for (i, v) in edges.into_iter().enumerate() {
+                plane[i + (i + 1) * 4] = v;
+                plane[i + 1 + i * 4] = -v;
+            }
+        }
+        for (kernel, ok, bad, sign) in [
+            ("pfinv_c64", 0, -1, 1.),
+            ("pfinv_reference_c64", 0, -1, 1.),
+            ("refactor_small", 1, 0, -1.),
+        ] {
+            let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&input), 4, 2);
+            let inv = crate::complex_pairs(&inv).unwrap();
+            let pf = crate::complex_pairs(&pf).unwrap();
+            let expected = cases.map(|(_, _, finite)| if finite { ok } else { bad });
+            assert_eq!(status, expected, "{kernel} reverse={reverse}");
+            for (q, (pivot, p, finite)) in cases.into_iter().enumerate() {
+                assert!(
+                    (pf[q] - pivot).norm() <= f64::from_bits(1),
+                    "{kernel} q={q}"
+                );
+                if !finite {
+                    continue;
+                }
+                let v = &inv[q * 16..(q + 1) * 16];
+                let j = if reverse { 10 } else { 0 };
+                // The relative scale covers a quotient and the product back.
+                for (r, target) in [
+                    (v[j + 1], Z::ONE),
+                    (-v[j + 4], Z::ONE),
+                    (v[3], p),
+                    (-v[12], p),
+                ] {
+                    let residual = (pivot * r * sign - target).norm();
+                    assert!(
+                        residual <= 8. * f64::EPSILON * target.norm(),
+                        "{kernel} q={q} reverse={reverse} residual={residual:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn finite_4x4_quotient_with_overflowing_smith_numerator() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();

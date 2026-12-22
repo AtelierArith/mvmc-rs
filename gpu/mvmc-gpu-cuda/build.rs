@@ -50,9 +50,13 @@ fn main() {
     );
     let mut image = fs::read_to_string(ptx).expect("reading Rust device assembly");
     // Keep room for five resident blocks at n = 128 on sm_86.
-    set_launch_bounds(&mut image, "interval_paired_factor", 128, 5);
-    set_launch_bounds(&mut image, "pfinv_f64", 256, 2);
-    set_launch_bounds(&mut image, "pfinv_f64_wide", 1024, 1);
+    set_launch_bounds(&mut image, "interval_paired_factor", 128, Some(5));
+    set_launch_bounds(&mut image, "pfinv_f64", 256, Some(2));
+    set_launch_bounds(&mut image, "pfinv_f64_wide", 1024, Some(1));
+    // Budget the checked minor products for the actual Opt and PhysCal
+    // launches. Only the cofactor kernel needs a minimum block count.
+    set_launch_bounds(&mut image, "opt_cofactors", 256, Some(6));
+    set_launch_bounds(&mut image, "opt_complex_fsz_lanczos_candidates", 256, None);
     fs::write(out.join("mvmc.ptx"), image).expect("writing the bounded device image");
 }
 
@@ -60,7 +64,7 @@ fn main() {
 /// budget. Preserve the original launch limits for the NVIDIA JIT. In
 /// particular, a 1024-thread block needs at most 64 registers per thread
 /// on the RTX 3060. Fail at build time if rustc changes the declaration.
-fn set_launch_bounds(image: &mut String, name: &str, threads: u32, blocks: u32) {
+fn set_launch_bounds(image: &mut String, name: &str, threads: u32, blocks: Option<u32>) {
     let declaration = format!(".entry {name}(");
     let start = image
         .find(&declaration)
@@ -73,6 +77,9 @@ fn set_launch_bounds(image: &mut String, name: &str, threads: u32, blocks: u32) 
         params.trim_end().ends_with(')') && !params.contains(';'),
         "unexpected PTX declaration for {name}"
     );
-    let metadata = format!(".maxntid {threads}, 1, 1\n.minnctapersm {blocks}\n");
+    let mut metadata = format!(".maxntid {threads}, 1, 1\n");
+    if let Some(blocks) = blocks {
+        metadata.push_str(&format!(".minnctapersm {blocks}\n"));
+    }
     image.insert_str(start + params.len(), &metadata);
 }

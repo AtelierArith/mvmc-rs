@@ -886,6 +886,54 @@ including subnormals. Test a second nonzero in the input row to ensure
 that small genuine cofactors survive. The identity holds for either
 sign of the inverse and for complex skew symmetry without conjugation.
 
+### Resident sampler refactorization (#1455)
+
+The CUDA sampler can rebuild an invalid plane inside a thread block. On
+the matrix from #1454 with `e = 512`, the first two pivots have magnitudes
+near `1.5 × 2^512` and `2^512`. Their product overflows even though the
+final Pfaffian `4x` and the inverse are finite. Check the ordinary and
+panel implementations against the unique matching and analytic cofactors.
+An exchange of rows and the corresponding columns reverses the sign.
+Multiplying a row and its column by `i` rotates the Pfaffian by the same
+factor and divides the corresponding inverse entries by `i`.
+
+Keep the normal pivot order. When the product leaves the normal range,
+carry binary exponents separately for the real and imaginary components
+until the final multiplication. A shared exponent could erase a small
+component. The factorization and log-magnitude paths keep their own
+representations. In the forced matching test from #1451, if the sum of
+the lower exponents is exactly 1023 and at most one axial magnitude is
+not a power of two, the remaining fraction and matching phase determine
+the result exactly. Check both the largest finite value and true overflow.
+
+There is a separate range limit when publishing `invM = −A⁻¹`. A two-site
+skew pivot of `2^-1023` has a finite reciprocal. Subtracting opposite
+entries of magnitude `2^1023` overflows before the skew average. Halve
+the operands first only when the subtraction of finite entries overflows.
+Validate the whole inverse before publishing, apply the singleton rule
+from #1454 using the original Slater entries, and leave masked planes
+and failed inverse storage untouched. The FSZ candidate tests check the
+actual projected pivot after normalization.
+
+The two-component case from #1458 also occurs in the CUDA direct and
+repair solvers. For a subnormal pivot with two nonzero components, even
+the Smith denominator can lose the term that determines whether the
+quotient is finite. Use the same numerator bounds and power-of-two
+scaling as the host checks in #1458 below. Recover product residuals
+with explicit fused operations and keep the low parts of both the
+numerator and the squared norm. At the final rounding boundary, compare
+the signed products with the midpoint using a short expansion. When
+the solve would first round a signed reciprocal and then multiply by
+an edge, evaluate the combined quotient on the affected lanes.
+
+For a 4×4 skew tridiagonal with upper entries `z,p,1`, the unique
+matching gives `Pf = z` and the inverse satisfies `B10 = 1/z` and
+`B30 = p/z`. Reverse the three entries to check both sweeps. Exercise
+real, imaginary and mixed numerators and adjacent binary64 inputs on
+either side of overflow. Check the individual statuses and multiply
+back by the pivot. The eight-epsilon relative bound covers division
+and the complex product. The sampler stores the opposite inverse sign.
+
 ### Finite complex Pfaffians at the binary64 range boundary (#1381)
 
 After a successful factorization, [C 1.5.0 `matrix.c:97`](https://github.com/issp-center-dev/mVMC/blob/fbe4d1daeb152874e498d52a53259f3c6c0b290c/src/mVMC/matrix.c#L85-L111)

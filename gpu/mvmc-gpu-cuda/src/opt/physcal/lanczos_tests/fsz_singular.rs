@@ -73,6 +73,9 @@ fn check_candidates(complex: bool) {
         // its up-down matrix entry. Both initial entries are equal. The
         // 0 -> 1 up-spin hop selects orbital 9 (1,0) and its translate
         // 15 (2,1). The only second hop returns to the original state.
+        // Slater normalization multiplies these orbitals by four. Taking
+        // the antisymmetric difference doubles them again, giving 2^-1023.
+        let tiny_orbital = f64::MIN_POSITIVE / 16.;
         for (a, b, reject) in [
             (0., 1., true),
             (1., 0., true),
@@ -82,6 +85,9 @@ fn check_candidates(complex: bool) {
             (0., 1e-12, false),
             // A small but nonzero plane remains invertible.
             (1e-14, 1., false),
+            // The two opposite inverse entries fit. Their unscaled
+            // difference would overflow during candidate publication.
+            (tiny_orbital, 1., false),
         ] {
             let mut parameters = String::from("0 0 0\n0 0 0\n-1 0 0\n");
             for i in 0..28 {
@@ -102,6 +108,19 @@ fn check_candidates(complex: bool) {
             let (state, m) = corrected::prepare(backend, &path, restart, 1, 1)?;
             assert_eq!(state.model.complex, complex);
             assert_eq!((state.model.ne, state.model.nq), (1, 2));
+            if a == tiny_orbital {
+                let width = 2 * state.model.ns;
+                let lanes = state.model.lanes();
+                let first = with_raw_exec(backend, "fsz.singular.pivot", |exec| {
+                    download::<f64>(exec, &state.resident.sampler.slater, width * width * lanes)
+                })
+                .unwrap();
+                let index = (1 + width * state.model.ns) * lanes + usize::from(complex);
+                // Check the actual first projection, including parsing,
+                // normalization and the device's orbital mapping.
+                let scaled = first[index].abs() * (2. / f64::MIN_POSITIVE);
+                assert!((scaled - 1.).abs() <= 2. * f64::EPSILON, "{scaled:e}");
+            }
             upload_saved_samples(backend, &state, &[0, 4]);
             with_raw_exec(backend, "fsz.singular.observe", |exec| {
                 m.observe(exec, &state, 0)
