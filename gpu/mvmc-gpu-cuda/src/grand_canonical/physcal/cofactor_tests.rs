@@ -111,7 +111,6 @@ fn gc_inverse_cofactors_match_signed_minors() {
                 launch(false)?;
                 exec.download(&mut expected, exec.ptr(&work)?)?;
             }
-            exec.synchronize()?;
             assert_eq!(ok[0], i32::from(pivot.is_none()), "n={n} pivot={pivot:?}");
             if pivot.is_some() {
                 assert!(expected[n * (n / 2)].norm() >= 0.5);

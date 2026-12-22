@@ -224,6 +224,28 @@ fn f64_log_ip(pf: &[f64], weights: &[f64]) -> f64 {
     (ip.abs() + 1e-100).ln()
 }
 
+fn rebuild_indices(walkers: &[usize], capacity: usize) -> Result<Vec<i32>, String> {
+    if walkers.len() > capacity {
+        return Err("interval rebuild exceeds walker capacity".into());
+    }
+    let mut indices = Vec::with_capacity(walkers.len());
+    for &w in walkers {
+        if w >= capacity || w > i32::MAX as usize {
+            return Err(format!("interval rebuild walker {w} is out of range"));
+        }
+        indices.push(w as i32);
+    }
+    // One commit block writes each walker. The usual increasing list needs
+    // no extra allocation. Keep other valid lists in the caller's order.
+    if !indices.is_sorted_by(|a, b| a < b) {
+        let mut seen = std::collections::HashSet::with_capacity(indices.len());
+        if indices.iter().any(|&w| !seen.insert(w)) {
+            return Err("duplicate walker in interval rebuild".into());
+        }
+    }
+    Ok(indices)
+}
+
 fn occupancy(ele: &[i32], geom: &IntervalGeometry) -> Vec<i32> {
     let mut occ = vec![0i32; geom.walkers * 2 * geom.nsite];
     for w in 0..geom.walkers {
@@ -511,6 +533,7 @@ impl IntervalSampler {
 
     /// Rebuild the inverse/Pfaffian of the listed walkers on the device (assemble + batched
     /// Pfaffian + commit) and reset their accepted-move windows.
+    /// Walker indices must be distinct and in range, in any order.
     pub fn rebuild<B: Engine + ?Sized>(
         &self,
         backend: &mut B,
@@ -535,9 +558,12 @@ impl IntervalSampler {
             return Ok(true);
         }
         let g = self.geom;
-        let items = walkers.len();
-        let planes = items * g.nqp;
-        let rec: Vec<i32> = walkers.iter().map(|&w| w as i32).collect();
+        let rec = rebuild_indices(walkers, g.walkers)?;
+        let items = rec.len();
+        let planes = items
+            .checked_mul(g.nqp)
+            .filter(|&n| (1..=i32::MAX as usize).contains(&n))
+            .ok_or("invalid interval rebuild plane count")?;
         let (nt, shared) = crate::pfaffian::launch_geometry(g.n, 8, 1);
         with_raw_exec(backend, "mvmc.interval.rebuild", |exec| {
             let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
@@ -586,11 +612,12 @@ impl IntervalSampler {
                 )?;
             }
             let mut statuses = vec![0i32; planes];
-            // SAFETY: pfinv_st holds at least the requested plane count.
+            // Session::download_tensor would read the full walker capacity.
+            // SAFETY: pfinv_st holds all walkers. download waits for this
+            // batch's status prefix before we decide whether to commit.
             unsafe {
                 exec.download(&mut statuses, exec.ptr(&self.pfinv_st)?)?;
             }
-            exec.synchronize()?;
             if statuses.iter().any(|&info| info != 0) {
                 if std::env::var_os("MVMC_INTERVAL_TIMING").is_some() {
                     eprintln!(
@@ -762,6 +789,7 @@ impl IntervalSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
     use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
     #[test]
@@ -813,79 +841,127 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn failed_rebuild_preserves_all_resident_tables() {
-        let devices = cuda_devices().unwrap();
-        let mut backend = CudaEngine::open(devices[0].id()).unwrap();
+    fn rebuild_indices_preserve_order_and_require_distinct_in_range_walkers() {
+        assert_eq!(rebuild_indices(&[0, 1, 2], 3).unwrap(), [0, 1, 2]);
+        assert_eq!(rebuild_indices(&[2, 0], 3).unwrap(), [2, 0]);
+        assert!(rebuild_indices(&[2, 0, 2], 3).is_err());
+        assert!(rebuild_indices(&[0, 0], 2).is_err());
+        assert!(rebuild_indices(&[0, 1], 1).is_err());
+        assert!(rebuild_indices(&[3], 3).is_err());
+        assert!(rebuild_indices(&[i32::MAX as usize + 1], usize::MAX).is_err());
+    }
+
+    fn rebuild_fixture(backend: &mut CudaEngine) -> IntervalSampler {
         let geom = IntervalGeometry {
             walkers: 2,
             n: 2,
             ne: 1,
             nsite: 2,
-            nqp: 1,
+            nqp: 2,
             ngutz: 0,
             nproj: 0,
         };
-        // Walker 0 selects a nonsingular plane; walker 1 selects a zero plane.
-        // Resident sentinels deliberately distinguish the old and attempted new state.
-        let mut slater = vec![0.0; 16];
-        slater[8] = 2.0;
-        slater[2] = -2.0;
-        let inv = vec![11.0; 8];
+        // Walker 1 selects spin-sites (0, 2) with pivots 2 and 4.
+        // Walker 0 selects (1, 3) with a singular second plane.
+        let mut slater = [0.; 32];
+        for (plane, pivot) in slater.as_chunks_mut::<16>().0.iter_mut().zip([2., 4.]) {
+            plane[8] = pivot;
+            plane[2] = -pivot;
+        }
+        slater[13] = 6.;
+        slater[7] = -6.;
         let host = IntervalHost {
-            ele: &[0, 0, 1, 1],
-            inv: &inv,
-            pf: &[3.0, 5.0],
+            ele: &[1, 1, 0, 0],
+            inv: &[11.; 16],
+            pf: &[3., 5., 7., 9.],
             slater: &slater,
-            weights: &[1.0],
+            weights: &[1., 1.],
             gutz: &[-1; 2],
             jast: &[-1; 4],
             params: &[0.0],
         };
-        let sampler = {
-            let s: &mut CudaEngine = &mut backend;
-            IntervalSampler::prepare(s, geom, &host, 1, 0.0)
-        }
+        let sampler = IntervalSampler::prepare(backend, geom, &host, 1, 0.).unwrap();
+        with_raw_exec(backend, "test.set_windows", |exec| {
+            // SAFETY: the two walkers each have one i32 window.
+            unsafe { exec.upload(exec.ptr(&sampler.aw)?, &[7i32, 9]) }
+        })
         .unwrap();
-        {
-            let s: &mut CudaEngine = &mut backend;
-            {
-                with_raw_exec(s, "test.set_windows", |exec| unsafe {
-                    exec.upload(exec.ptr(&sampler.aw)?, &[7i32, 9])
-                })
+        sampler
+    }
+
+    fn read_inverse(backend: &mut CudaEngine, sampler: &IntervalSampler) -> [f64; 16] {
+        let mut inverse = [0.; 16];
+        with_raw_exec(backend, "test.inverse", |exec| {
+            // SAFETY: two walkers with two 2x2 planes each.
+            unsafe { exec.download(&mut inverse, exec.ptr(&sampler.inv)?) }
+        })
+        .unwrap();
+        inverse
+    }
+
+    fn rebuild_traffic(walkers: u64) -> RawExecCounters {
+        RawExecCounters {
+            upload_calls: 1,
+            upload_bytes: walkers * 4,
+            download_calls: 1,
+            download_bytes: walkers * 2 * 4,
+            synchronizations: 2, // status download and final raw scope wait
+            scopes: 1,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn partial_rebuild_waits_for_status_and_commits_only_requested_walkers() {
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let sampler = rebuild_fixture(&mut backend);
+        let before = sampler.download_all(&mut backend).unwrap();
+        let start = raw_exec_counters();
+        sampler.rebuild(&mut backend, &[]).unwrap();
+        assert!(sampler.rebuild(&mut backend, &[1, 1]).is_err());
+        assert!(sampler.rebuild(&mut backend, &[2]).is_err());
+        assert!(sampler.rebuild(&mut backend, &[0, 1, 0]).is_err());
+        assert_eq!(raw_exec_counters(), start);
+
+        sampler.rebuild(&mut backend, &[1]).unwrap();
+        assert_eq!(raw_exec_counters() - start, rebuild_traffic(1));
+        let after = sampler.download_all(&mut backend).unwrap();
+        let inverse = read_inverse(&mut backend, &sampler);
+        assert_eq!(after.ele, before.ele);
+        assert_eq!(after.aw, [7, 0]);
+        // Walker 0 retains the input sentinels verbatim.
+        assert_eq!(after.pf[..2], before.pf[..2]);
+        assert_eq!(after.logip[0], before.logip[0]);
+        assert_eq!(inverse[..8], [11.; 8]);
+        // Each 2x2 plane with upper pivot p has Pf = p and resident
+        // inverse -A^-1. Powers of two make these divisions exact.
+        for (q, p) in [2_f64, 4.].into_iter().enumerate() {
+            assert!((after.pf[2 + q] - p).abs() <= f64::EPSILON);
+            let offset = 8 + 4 * q;
+            for (i, expected) in [0., -1. / p, 1. / p, 0.].into_iter().enumerate() {
+                assert!((inverse[offset + i] - expected).abs() <= f64::EPSILON);
             }
         }
-        .unwrap();
-        let before = {
-            let s: &mut CudaEngine = &mut backend;
-            sampler.download_all(s)
-        }
-        .unwrap();
-        let error = {
-            let s: &mut CudaEngine = &mut backend;
-            sampler.rebuild(s, &[0, 1])
-        }
-        .unwrap_err();
+        // The weighted sum is exactly six. Allow CUDA and host log rounding.
+        assert!((after.logip[1] - 6_f64.ln()).abs() <= 4. * f64::EPSILON);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn failed_rebuild_preserves_all_resident_tables() {
+        let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        let sampler = rebuild_fixture(&mut backend);
+        let before = sampler.download_all(&mut backend).unwrap();
+        let start = raw_exec_counters();
+        // Only the last of four requested planes fails.
+        let error = sampler.rebuild(&mut backend, &[1, 0]).unwrap_err();
+        assert_eq!(raw_exec_counters() - start, rebuild_traffic(2));
         assert!(error.contains("singular or nonfinite"), "{error}");
-        let after = {
-            let s: &mut CudaEngine = &mut backend;
-            sampler.download_all(s)
-        }
-        .unwrap();
+        let after = sampler.download_all(&mut backend).unwrap();
         assert_eq!(after.ele, before.ele);
         assert_eq!(after.pf, before.pf); // exact unchanged-buffer identity
         assert_eq!(after.aw, before.aw);
         assert_eq!(after.logip, before.logip);
-        let mut inverse_after = vec![0.0f64; 8];
-        {
-            let s: &mut CudaEngine = &mut backend;
-            {
-                with_raw_exec(s, "test.inverse", |exec| unsafe {
-                    exec.download(&mut inverse_after, exec.ptr(&sampler.inv)?)
-                })
-            }
-        }
-        .unwrap();
-        assert_eq!(inverse_after, inv);
+        assert_eq!(read_inverse(&mut backend, &sampler), [11.; 16]);
     }
 }
