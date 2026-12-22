@@ -871,6 +871,17 @@ pub struct SlaterMatrixData {
 }
 
 impl SlaterMatrixData {
+    /// Refresh every matching Slater entry with a single mutable table borrow
+    /// and one skew cache invalidation (#550). A serial tenferro copy would
+    /// bypass the Rayon partition and per-entry observation contract (#184).
+    #[track_caller]
+    pub(crate) fn refresh_real_slater(&mut self) {
+        crate::threading::copy_complex_realpart(
+            self.slater_elm_real.as_mut_slice(),
+            self.slater_elm.as_slice(),
+        );
+    }
+
     /// Restore the tables that Pfaffian recomputation and local-energy evaluation overwrite
     /// (`inv_m`, `pf_m`, `inv_m_real`, `pf_m_real`) from `original`, reusing the allocations.
     /// The Slater elements are never written by those evaluations, so they are not copied:
@@ -1409,6 +1420,33 @@ impl VmcOptimizationState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_slater_refresh_invalidates_skew_and_preserves_unmatched_planes() {
+        let mut matrix = SlaterMatrixData::zeros(1, 1, 1, false);
+        matrix.slater_elm_real = SlaterElmFlat::zeros(2, 1);
+        let tail = [0., -9., 9., 0.];
+        matrix
+            .slater_elm_real
+            .qp_slice_mut(1)
+            .copy_from_slice(&tail);
+        assert!(matrix.slater_elm_real.skew_for_proposals());
+
+        matrix.slater_elm.set(0, 0, 0, Complex64::new(-0., 1.));
+        matrix.slater_elm.set(0, 0, 1, Complex64::new(3., 7.));
+        let observer = crate::threading::start_observation();
+        matrix.refresh_real_slater();
+        let counts = observer.finish();
+        assert_eq!(counts.serial_entry_items + counts.parallel_entry_items, 4);
+        assert!(matrix.slater_elm_real.get(0, 0, 0).is_sign_negative());
+        assert_eq!(matrix.slater_elm_real.get(0, 0, 1), 3.);
+        assert!(!matrix.slater_elm_real.skew_for_proposals());
+
+        matrix.slater_elm.set(0, 1, 0, Complex64::new(-3., 2.));
+        matrix.refresh_real_slater();
+        assert!(matrix.slater_elm_real.skew_for_proposals());
+        assert_eq!(matrix.slater_elm_real.qp_slice(1), tail);
+    }
 
     #[test]
     fn slater_elm_flat_column_major_indexing() {

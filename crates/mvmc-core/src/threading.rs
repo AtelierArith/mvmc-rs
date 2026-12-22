@@ -797,27 +797,42 @@ pub fn for_each_mut<T: Send>(
     cost_ns: usize,
     operation: impl Fn(usize, &mut T) + Send + Sync,
 ) {
+    for_each_entry_block(items, cost_ns, |start, chunk| {
+        for (j, value) in chunk.iter_mut().enumerate() {
+            operation(start + j, value);
+        }
+    });
+}
+
+/// Visit a contiguous block per worker. During observation, enter each item
+/// separately so the counters and thread-local bindings cover the actual work.
+#[track_caller]
+fn for_each_entry_block<T: Send>(
+    items: &mut [T],
+    cost_ns: usize,
+    operation: impl Fn(usize, &mut [T]) + Send + Sync,
+) {
     let parallel = inner_parallel_work(items.len(), cost_ns);
     let _scope = ProfileScope::start(parallel, items.len());
     let observed = observe_kernel(ObservedWork::Entry, parallel);
-    let operation = |i: usize, value: &mut T| {
-        let _entry = observed.enter_item();
-        operation(i, value);
+    let visit = |start: usize, chunk: &mut [T]| {
+        if observed.counters.is_none() {
+            operation(start, chunk);
+        } else {
+            for (j, value) in chunk.iter_mut().enumerate() {
+                let _entry = observed.enter_item();
+                operation(start + j, std::slice::from_mut(value));
+            }
+        }
     };
     if parallel {
         let (blocks, len) = partition(items.len());
         let chunks: Vec<Mutex<&mut [T]>> = items.chunks_mut(len).map(Mutex::new).collect();
         fork(blocks, |block| {
-            let mut chunk = chunks[block].lock().unwrap();
-            for (j, value) in chunk.iter_mut().enumerate() {
-                operation(block * len + j, value);
-            }
+            visit(block * len, &mut chunks[block].lock().unwrap());
         });
     } else {
-        items
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, value)| operation(i, value));
+        visit(0, items);
     }
 }
 
@@ -1171,8 +1186,10 @@ pub fn copy_real_to_complex(dst: &mut [Complex64], src: &[f64]) {
 #[track_caller]
 pub fn copy_complex_realpart(dst: &mut [f64], src: &[Complex64]) {
     let n = dst.len().min(src.len());
-    for_each_mut(&mut dst[..n], ELEMENT_COST_NS, |i, value| {
-        *value = src[i].re
+    for_each_entry_block(&mut dst[..n], ELEMENT_COST_NS, |start, chunk| {
+        for (dst, z) in chunk.iter_mut().zip(&src[start..]) {
+            *dst = z.re;
+        }
     });
 }
 

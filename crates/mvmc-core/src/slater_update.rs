@@ -112,15 +112,7 @@ pub fn update_slater_elm(data: &mut ExpertModeData, state: &mut VmcOptimizationS
         },
     );
 
-    // Real shadow buffer: refresh the per-QP real plane from the
-    // freshly-updated complex master so the real-mode sampler sees a
-    // consistent view.
-    let source = state.slater_matrix.slater_elm.as_slice();
-    crate::threading::for_each_mut(
-        state.slater_matrix.slater_elm_real.as_mut_slice(),
-        crate::threading::ELEMENT_COST_NS,
-        |k, value| *value = source[k].re,
-    );
+    state.slater_matrix.refresh_real_slater();
 }
 
 /// `update_slater_elm_fsz!(data, state)` for pure General and AP+P orbitals.

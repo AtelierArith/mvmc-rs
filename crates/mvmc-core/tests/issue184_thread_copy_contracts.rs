@@ -87,6 +87,10 @@ fn copy_contract_child() {
     observed_copy(128, || copy_complex_realpart(&mut long_real, &complex));
     assert_eq!(long_real[..128], real_dst);
     assert_eq!(long_real[128..], [99.0; 4]);
+    // Without an observer the copy consumes a whole worker block at once.
+    let mut unobserved = vec![99.0; 132];
+    copy_complex_realpart(&mut unobserved, &complex);
+    assert_eq!(unobserved, long_real);
     observed_copy(0, || copy_real_to_complex(&mut long, &[]));
     assert_eq!(long[128..], [sentinel; 4]);
 }
