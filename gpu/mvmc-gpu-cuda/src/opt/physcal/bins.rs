@@ -97,6 +97,36 @@ pub fn run_gpu_phys_cal_bins(
     })
 }
 
+// Indexed bins put four scalar statistics between the operator rows
+// and the interleaved Twist pairs.
+struct BinSums<'a> {
+    rows: &'a [f64],
+    moments: &'a [f64; 4],
+    twist: &'a [f64],
+}
+
+fn split_bin(output: &[f64], row_len: usize, twist_offset: usize) -> Result<BinSums<'_>, String> {
+    let invalid = "invalid GPU PhysCal bin length";
+    let (values, twist) = output.split_at_checked(twist_offset).ok_or(invalid)?;
+    let (rows, moments) = values
+        .split_last_chunk::<4>()
+        .filter(|(rows, _)| rows.len() == row_len)
+        .ok_or(invalid)?;
+    let divisor = moments[1];
+    if divisor <= 0.
+        || output
+            .iter()
+            .any(|x| !x.is_finite() || !(x / divisor).is_finite())
+    {
+        return Err("GPU PhysCal requires finite means and positive bin weight".into());
+    }
+    Ok(BinSums {
+        rows,
+        moments,
+        twist,
+    })
+}
+
 impl Measurement {
     fn run_bin<B: Engine + ?Sized>(
         &self,
@@ -217,20 +247,16 @@ impl Measurement {
         state: &State,
         report: &mut VmcOptimizationState,
     ) -> Result<(), String> {
-        let lanes = state.model.lanes();
-        let (values, twist) = output.split_at(self.twist_offset);
-        let (rows, moments) = values.split_at(self.operators.rows() * lanes);
+        let row_len = self.operators.rows() * state.model.lanes();
+        let BinSums {
+            rows,
+            moments,
+            twist,
+        } = split_bin(output, row_len, self.twist_offset)?;
         let divisor = moments[1];
-        if divisor <= 0.
-            || output
-                .iter()
-                .any(|x| !x.is_finite() || !(x / divisor).is_finite())
-        {
-            return Err("GPU PhysCal requires finite means and positive bin weight".into());
-        }
-        let mut entries = rows
-            .chunks_exact(lanes)
-            .map(|row| Complex64::new(row[0], row.get(1).copied().unwrap_or_default()) / divisor);
+        let mut entries =
+            row_means(rows, divisor, state.model.complex).map_err(crate::cuda_error)?;
+        let means = row_means(twist, divisor, true).map_err(crate::cuda_error)?;
         report.energy.etot = entries.next().expect("energy row");
         report.energy.etot2 = (moments[0] / divisor).into();
         report.energy.sztot = (moments[2] / divisor).into();
@@ -258,11 +284,44 @@ impl Measurement {
         {
             *dst = z;
         }
-        let means = twist_means(twist, divisor).map_err(crate::cuda_error)?;
         for (dst, z) in phys.phys_twist.iter_mut().zip(means) {
             *dst = z;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn indexed_bins_keep_real_and_complex_rows_separate_from_moments_and_twist() {
+    for (complex, raw) in [(false, &[2., -6.][..]), (true, &[2., 4., -6., 8.][..])] {
+        let moments = [10., 2., 14., 16.];
+        let output = [raw, &moments, &[18., -20.]].concat();
+        let offset = raw.len() + 4;
+        let bin = split_bin(&output, raw.len(), offset).unwrap();
+        assert_eq!(bin.moments, &moments);
+        let entries = row_means(bin.rows, bin.moments[1], complex)
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        let scale = f64::from(complex);
+        // One real division per component, including the complex Twist
+        // value which follows the four scalar statistics in both layouts.
+        for (z, expected) in entries.into_iter().zip([
+            Complex64::new(1., 2. * scale),
+            Complex64::new(-3., 4. * scale),
+        ]) {
+            assert!((z - expected).norm() <= f64::EPSILON * expected.norm());
+        }
+        let z = row_means(bin.twist, bin.moments[1], true)
+            .unwrap()
+            .next()
+            .unwrap();
+        assert!((z - Complex64::new(9., -10.)).norm() <= 16. * f64::EPSILON);
+        assert!(split_bin(&output, raw.len(), offset - 1).is_err());
+        assert!(split_bin(&output[..offset - 1], raw.len(), offset).is_err());
+    }
+    for weight in [0., -1., f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+        assert!(split_bin(&[1., 2., weight, 4., 5.], 1, 5).is_err());
     }
 }
 

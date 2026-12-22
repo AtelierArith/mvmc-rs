@@ -4,7 +4,7 @@ use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
 #[test]
 fn twist_means_keep_pair_order_and_apply_the_bin_weight() {
-    let values = twist_means(&[1., -2., -3., 4.], 2.)
+    let values = row_means(&[1., -2., -3., 4.], 2., true)
         .unwrap()
         .collect::<Vec<_>>();
     assert_eq!(values.len(), 2);
@@ -13,8 +13,8 @@ fn twist_means_keep_pair_order_and_apply_the_bin_weight() {
     for (z, expected) in values.into_iter().zip(expected) {
         assert!((z - expected).norm() <= f64::EPSILON * expected.norm());
     }
-    assert_eq!(twist_means(&[], 1.).unwrap().count(), 0);
-    assert!(twist_means(&[1.], 1.).is_err());
+    assert_eq!(row_means(&[], 1., true).unwrap().count(), 0);
+    assert!(row_means(&[1.], 1., true).is_err());
 }
 
 #[test]
