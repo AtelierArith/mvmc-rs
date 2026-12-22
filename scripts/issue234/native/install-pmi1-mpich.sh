@@ -38,11 +38,23 @@ timeout -k 10s 120s curl -fsSL --max-time 110 \
 printf '%s  %s\n' "$digest" "$source_root/mpich.tar.gz" | sha256sum -c - > "$proof/release.sha.log"
 tar xzf "$source_root/mpich.tar.gz" -C "$source_root"
 cd "$source_root/mpich-$version"
+# Fingerprint the real compilers above. Only the scalar CI build opts into
+# ccache, and the installed wrapper and startup probe use the original PATH.
+compiler_path=$PATH
+if [[ ${MVMC_MPICH_CCACHE:-0} == 1 ]]; then
+ cache_tool=$(readlink -f "$(command -v ccache)")
+ sha256sum "$cache_tool" >> "$proof/tools.sha256"
+ export PATH="/usr/lib/ccache:$PATH"
+ for name in gcc g++; do
+  test "$(readlink -f "$(command -v "$name")")" = "$cache_tool"
+ done
+fi
 printf '%q ' ./configure "--prefix=$prefix" --with-device=ch4:ucx --with-ucx=/usr --with-pm=hydra --with-pmi=pmi1 --without-pmix > "$proof/configure.argv"
 CC=gcc CXX=g++ FC=gfortran timeout -k 30s 600s ./configure "--prefix=$prefix" \
  --with-device=ch4:ucx --with-ucx=/usr --with-pm=hydra --with-pmi=pmi1 --without-pmix > "$proof/configure.log" 2>&1
 timeout -k 30s 1800s make -j"$build_jobs" > "$proof/make.log" 2>&1
 timeout -k 30s 300s make -j"$build_jobs" install > "$proof/install.log" 2>&1
+export PATH="$compiler_path"
 cp config.log "$proof/config.log"
 "$prefix/bin/mpichversion" > "$proof/mpichversion.txt"
 grep -q -- '--with-pmi=pmi1' "$proof/mpichversion.txt"
