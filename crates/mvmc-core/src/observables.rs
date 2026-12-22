@@ -245,6 +245,26 @@ pub fn set_projection_diff(sr_opt_o: &mut [Complex64], ele_proj_cnt: &[i64], n_p
     }
 }
 
+thread_local! {
+    static REAL_OPERAND: std::cell::Cell<Vec<f64>> = const { std::cell::Cell::new(Vec::new()) };
+    static COMPLEX_OPERANDS: std::cell::Cell<Vec<Complex64>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+// Do not hold the process-wide SR engine lock across a Rayon region. Taking
+// the vector also lets a nested call on this thread borrow its own operands.
+fn with_sample_buffer<T: Default + Copy + 'static>(
+    cache: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>,
+    len: usize,
+    fill_and_use: impl FnOnce(&mut [T]),
+) {
+    let mut buffer = cache.take();
+    if buffer.len() < len {
+        buffer.resize(len, T::default());
+    }
+    fill_and_use(&mut buffer[..len]);
+    cache.set(buffer);
+}
+
 /// Real-mode `calculate_oo_real!(sr_opt_oo_real, sr_opt_ho_real, o, w, e, sr_opt_size)`.
 pub fn calculate_oo_real(
     sr_opt_oo: &mut [f64],
@@ -257,11 +277,13 @@ pub fn calculate_oo_real(
     let we = w * e;
     let lda = sr_opt_size;
     if lda > 0 {
-        let mut left = vec![0.; lda];
-        crate::threading::for_each_mut(&mut left, 1, |i, v| *v = w * sr_opt_o[i]);
-        crate::sr::tenferro::shared()
-            .add_real_sample(&left, &sr_opt_o[..lda], &mut sr_opt_oo[..lda * lda])
-            .expect("real SR outer product failed");
+        with_sample_buffer(&REAL_OPERAND, lda, |left| {
+            // The real weighting and HO loops are independent observed regions.
+            crate::threading::for_each_mut(left, 1, |i, v| *v = w * sr_opt_o[i]);
+            crate::sr::tenferro::shared()
+                .add_real_sample(left, &sr_opt_o[..lda], &mut sr_opt_oo[..lda * lda])
+                .expect("real SR outer product failed");
+        });
     }
     crate::threading::for_each_mut(&mut sr_opt_ho[..sr_opt_size], 2, |i, ho| {
         *ho += we * sr_opt_o[i]
@@ -277,27 +299,37 @@ pub fn calculate_oo(
     e: Complex64,
     sr_opt_size: usize,
 ) {
-    let size_2 = 2 * sr_opt_size;
-    crate::threading::for_each_pair_mut(
-        &mut sr_opt_oo[..size_2],
-        &mut sr_opt_ho[..size_2],
-        4,
-        |j, oo, ho| {
-            let tmp = sr_opt_o[j] * w;
-            *oo += tmp;
-            *ho += e * tmp;
-        },
-    );
-    if size_2 > 2 {
-        // vmccal.c:833 scales O[j] before the product. Applying w to the
-        // finished outer product instead can underflow or overflow.
-        let left: Vec<_> = sr_opt_o[..size_2].iter().map(|&z| z * w).collect();
-        let mut right = vec![Complex64::default(); size_2 - 2];
-        crate::threading::for_each_mut(&mut right, 1, |i, v| *v = sr_opt_o[i + 2].conj());
-        crate::sr::tenferro::shared()
-            .add_complex_sample(&left, &right, &mut sr_opt_oo[2 * size_2..size_2 * size_2])
-            .expect("complex SR outer product failed");
+    let n = 2 * sr_opt_size;
+    if n == 0 {
+        return;
     }
+    let (first, rest) = sr_opt_oo.split_at_mut(n);
+    let mut first_moments = |left: &[Complex64]| {
+        crate::threading::for_each_pair_mut(first, &mut sr_opt_ho[..n], 4, |j, oo, ho| {
+            *oo += left[j];
+            *ho += e * left[j];
+        });
+    };
+    if n == 2 {
+        // No variational parameters, so there is no outer product to form.
+        return first_moments(&[sr_opt_o[0] * w, sr_opt_o[1] * w]);
+    }
+    with_sample_buffer(&COMPLEX_OPERANDS, n + (n - 2), |buffer| {
+        let (left, right) = buffer.split_at_mut(n);
+        // vmccal.c (1.4.0:814 and 1.5.0:1187) weights O[j] before each
+        // product. Scaling the completed matrix can underflow or overflow.
+        crate::sr::tenferro::weight_complex_sample(w, &sr_opt_o[..n], left)
+            .expect("complex SR sample scaling failed");
+        first_moments(left);
+        // Keep the observed region over columns 2..n. A serial conj_read_into
+        // would bypass the worker partition and its entry counts (#182).
+        crate::threading::for_each_mut(right, 1, |i, v| *v = sr_opt_o[i + 2].conj());
+        // The first column holds O. Skip the reserved second column and
+        // update exactly n - 2 columns, preserving any trailing storage.
+        crate::sr::tenferro::shared()
+            .add_complex_sample(left, right, &mut rest[n..n * (n - 1)])
+            .expect("complex SR outer product failed");
+    });
 }
 
 /// Active sample window and SR-CG finalization mode.
