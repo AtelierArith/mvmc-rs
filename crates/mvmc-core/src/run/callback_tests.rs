@@ -428,6 +428,166 @@ fn sampling_only_stops_after_one_output_and_before_sr_or_final_parameters() {
 }
 
 #[test]
+fn distributed_callback_keeps_component_boundaries_and_cg_controls_fixed() {
+    let mut data = ExpertModeData::new();
+    data.modpara.nsrcg = 1;
+    data.modpara.n_orbital_idx = 2;
+    data.slater_params = vec![Complex64::ONE; 2];
+    data.n_gutzwiller_idx = 2;
+    data.n_jastrow_idx = 1;
+    data.ensure_optimization_flags(data.count_variational_parameters());
+    let check = optimization_callback::guard(&data);
+    data.slater_params[0].re += 0.25;
+    data.modpara.nsr_opt_itr_smp = 100;
+    check(&data).unwrap();
+
+    let mut other = data.clone();
+    other.optimization_flags.fill(0);
+    assert!(check(&other).unwrap_err().contains("optimization_flags"));
+    let mut other = data.clone();
+    other.update_weights = Some([0.5, 0.25, 0.25]);
+    assert!(check(&other).unwrap_err().contains("controls"));
+    let mutations: [fn(&mut mvmc_expert_parsers::ModParaParameters); 12] = [
+        |p| p.nsrcg = 0,
+        |p| p.nstore_o += 1,
+        |p| p.nsr_opt_cg_max_iter += 1,
+        |p| p.nsrcg_fallback = !p.nsrcg_fallback,
+        |p| p.nsrcg_abort_on_fail = !p.nsrcg_abort_on_fail,
+        |p| p.use_diag_scale = !p.use_diag_scale,
+        |p| p.rescale_smat = !p.rescale_smat,
+        |p| p.dsr_opt_red_cut += 0.25,
+        |p| p.dsr_opt_cg_tol += 0.25,
+        |p| p.dsr_opt_step_dt += 0.25,
+        |p| p.dsr_opt_sta_del += 0.25,
+        |p| p.nvmc_sample += 1,
+    ];
+    for change in mutations {
+        let mut other = data.clone();
+        change(&mut other.modpara);
+        assert!(check(&other).unwrap_err().contains("controls"));
+    }
+    let mut other = data.clone();
+    other.n_gutzwiller_idx -= 1;
+    other.n_jastrow_idx += 1;
+    assert_eq!(
+        other.count_variational_parameters(),
+        data.count_variational_parameters()
+    );
+    assert!(check(&other).unwrap_err().contains("component layout"));
+    let mut other = data.clone();
+    other.slater_params.pop();
+    assert!(check(&other).unwrap_err().contains("component layout"));
+    data.rbm_section_widths = [usize::MAX; 9];
+    assert!(check(&data).unwrap_err().contains("component layout"));
+}
+
+pub(super) fn kondo_callback_input() -> (ExpertModeData, Sfmt19937Rng) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stdface/KondoChain/expected/namelist.def");
+    let mut data = parse_expert_mode_files(path).unwrap();
+    data.modpara.nsplit_size = 2;
+    data.modpara.nsr_opt_itr_step = 2;
+    data.modpara.nsr_opt_itr_smp = 1;
+    data.modpara.nvmc_sample = 8;
+    let mut rng = Sfmt19937Rng::new(2);
+    init_parameter(&mut data, &mut rng).unwrap();
+    sync_modified_parameter(&mut data, true);
+    init_qp_weight(&mut data);
+    assert_eq!(data.locspin_terms[0].spin_value, 1);
+    assert_eq!(data.locspin_terms[4].spin_value, 0);
+    (data, rng)
+}
+
+pub(super) fn move_local_spin(data: &mut ExpertModeData) {
+    // The counts and the parameter layout stay the same, but the set of
+    // eligible hopping sites and the sequence of comm1 sums can change.
+    data.locspin_terms[0].spin_value = 0;
+    data.locspin_terms[4].spin_value = 1;
+}
+
+#[test]
+fn distributed_callback_keeps_kondo_localized_sites_fixed() {
+    let (mut data, _) = kondo_callback_input();
+    let check = optimization_callback::guard(&data);
+    check(&data).unwrap();
+    move_local_spin(&mut data);
+    assert!(check(&data).unwrap_err().contains("LocSpin"));
+}
+
+#[test]
+fn sampling_only_callback_uses_existing_agreement_for_either_distributed_size() {
+    use std::cell::Cell;
+    struct Peer {
+        world: usize,
+        reductions: usize,
+        agreements: Cell<usize>,
+    }
+    impl Reducer for Peer {
+        fn world_size(&self) -> usize {
+            self.world
+        }
+        fn reduction_size(&self) -> usize {
+            self.reductions
+        }
+        fn sampling_max_info(&self, info: i32) -> Result<i32, String> {
+            Ok(info)
+        }
+        fn allreduce_sum_f64(&self, _: &mut [f64]) {}
+        fn allreduce_sum_c64(&self, _: &mut [Complex64]) {}
+        fn allreduce_sum_i64(&self, _: &mut [i64]) {}
+        fn any_failure(&self, failed: bool) -> bool {
+            self.agreements.set(self.agreements.get() + 1);
+            failed
+        }
+    }
+    let (mut initial, _, initial_rng) = prepared(1);
+    initial.modpara.nvmc_sample = 3;
+    initial.modpara.nsrcg = 0;
+    for (world, reductions) in [(1, 1), (2, 1), (1, 2)] {
+        let run = |mutate| {
+            let reducer = Peer {
+                world,
+                reductions,
+                agreements: Cell::new(0),
+            };
+            let mut data = initial.clone();
+            let mut state = state_from_data(&data).unwrap();
+            let mut rng = initial_rng.clone();
+            let mut callback = |step, data: &mut ExpertModeData, _, status| {
+                assert_eq!((step, status), (0, 0));
+                data.modpara.nsrcg = 1;
+                Ok(())
+            };
+            let output = fresh_output_directory().unwrap();
+            let result = vmc_para_opt(
+                &mut data,
+                &mut state,
+                &mut rng,
+                Some(&output),
+                &reducer,
+                OptimizationOptions {
+                    callback: if mutate { Some(&mut callback) } else { None },
+                    skip_sr: true,
+                    ..Default::default()
+                },
+            );
+            fs::remove_dir_all(output).unwrap();
+            (result, reducer.agreements.get(), rng.state_snapshot())
+        };
+        let (baseline, agreements, rng) = run(false);
+        baseline.unwrap();
+        let (result, actual_agreements, actual_rng) = run(true);
+        assert_eq!(actual_agreements, agreements);
+        assert_eq!(actual_rng, rng);
+        if world == 1 && reductions == 1 {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().contains("controls"));
+        }
+    }
+}
+
+#[test]
 fn callback_errors_propagate_and_failed_sr_does_not_call_callback() {
     let (mut data, mut state, mut rng) = prepared(3);
     let dir = fresh_output_directory().unwrap();
@@ -992,6 +1152,84 @@ fn optimization_measurement_observer_rejects_nesting_and_cleans_up_unwind() {
     })
     .is_err());
     assert!(OPTIMIZATION_MEASUREMENT_OBSERVER.with(|slot| slot.borrow().is_none()));
+}
+
+pub(super) fn cg_callback_input() -> ExpertModeData {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/physcal_181/heisenberg_chain_real");
+    let mut data = parse_expert_mode_files(root.join("inputs/namelist.def")).unwrap();
+    read_opt_para_file(&mut data, root.join("zqp_opt.dat")).unwrap();
+    data.namelist.retain(|(kind, _)| kind != "TwoBodyGEx");
+    data.green_two_ex_terms.clear();
+    data.modpara.vmc_calc_mode = 0;
+    data.modpara.nsr_opt_itr_step = 2;
+    data.modpara.nsr_opt_itr_smp = 1;
+    data.modpara.nvmc_sample = 8;
+    data.modpara.nvmc_warmup = 1;
+    data.modpara.nvmc_interval = 1;
+    data.modpara.nsrcg = 1;
+    // This converged state can stop plain CG before its first product.
+    // DiagScale computes g - S x even at x = 0 for every nonempty active set.
+    data.modpara.use_diag_scale = true;
+    data.modpara.nsrcg_abort_on_fail = false;
+    init_qp_weight(&mut data);
+    data
+}
+
+/// Check the real broadcast boundary on both steps with the same seed as
+/// the rank-local mutation test. Only the serial control may clear flags.
+pub(super) fn check_cg_callback_products(
+    input: &ExpertModeData,
+    reducer: &impl Reducer,
+    clear_flags: bool,
+) {
+    use crate::sr::cg::{install_cg_observer, CgObserver, CgProductPhase};
+    use std::{cell::Cell, rc::Rc};
+    struct Broadcast(Cell<bool>);
+    impl CgObserver for Broadcast {
+        fn product(&self, phase: CgProductPhase, search: &[f64], _: &[f64]) {
+            if phase == CgProductPhase::RootSearch && !search.is_empty() {
+                self.0.set(true);
+            }
+        }
+    }
+    let observer = Rc::new(Broadcast(Cell::new(false)));
+    let _guard = install_cg_observer(observer.clone()).unwrap();
+    let mut products = Vec::new();
+    let mut callback = |step, data: &mut ExpertModeData, _, _| {
+        products.push(observer.0.replace(false));
+        if clear_flags && step == 0 {
+            data.optimization_flags.fill(0);
+        }
+        Ok(())
+    };
+    let mut data = input.clone();
+    let mut state = state_from_data(&data).unwrap();
+    let mut rng = Sfmt19937Rng::new(11272 + reducer.rank() as u32);
+    let output = fresh_output_directory().unwrap();
+    let result = vmc_para_opt(
+        &mut data,
+        &mut state,
+        &mut rng,
+        Some(&output),
+        reducer,
+        OptimizationOptions {
+            callback: Some(&mut callback),
+            ..Default::default()
+        },
+    );
+    fs::remove_dir_all(output).unwrap();
+    assert!(
+        !reducer.any_failure(result.is_err() || products != [true, !clear_flags]),
+        "CG product observations {products:?} with result {result:?}"
+    );
+}
+
+#[test]
+fn clearing_serial_callback_flags_skips_cg_broadcasts_on_the_next_step() {
+    let data = cg_callback_input();
+    check_cg_callback_products(&data, &SingleProcessReducer, false);
+    check_cg_callback_products(&data, &SingleProcessReducer, true);
 }
 
 #[test]
