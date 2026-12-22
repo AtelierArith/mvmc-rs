@@ -35,7 +35,7 @@ use crate::measurement_batch::SlotStatus;
 use crate::observables::clear_phys_quantity;
 use crate::reducer::{Reducer, ReducerAsDyn, SingleProcessReducer};
 use crate::slater_update::{update_slater_elm, update_slater_elm_fsz};
-use crate::state::{ThreadedPfaPackWorkspace, VmcOptimizationState};
+use crate::state::{SROptData, SrStorage, ThreadedPfaPackWorkspace, VmcOptimizationState};
 use crate::sync::sync_modified_parameter as sync_modified;
 use crate::sync::sync_modified_parameter_local as sync_modified_parameter;
 
@@ -1069,7 +1069,7 @@ pub fn vmc_phys_cal_in_place_timed<const TIMED: bool, R: Reducer + ReducerAsDyn 
                     .lanczos_accounting
                     .finish(reducer, !use_fsz)?;
             }
-            reduce_accumulators(state, reducer, all_complex);
+            reduce_accumulators(state, reducer, all_complex, SrStorage::Direct);
             weight_average_we(state);
             if data.modpara.lanczos_guide_eps > 0.0
                 || checked_lanczos
@@ -1625,7 +1625,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
 
         timer.stop(4);
         timer.start(21);
-        reduce_accumulators(state, reducer, all_complex);
+        reduce_accumulators(state, reducer, all_complex, SrStorage::for_run(data));
         timer.start_diag(960, timer.diagnostics.weightavg);
         // 4. Weighted averages + counter reduction.
         timer.start_diag(962, timer.diagnostics.weightavg);
@@ -2162,6 +2162,7 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
     state: &mut VmcOptimizationState,
     reducer: &R,
     all_complex: bool,
+    storage: SrStorage,
 ) {
     let mut energy = [
         state.energy.wc,
@@ -2187,12 +2188,15 @@ fn reduce_accumulators<R: Reducer + ?Sized>(
 
     // vmcmain.c selects exactly one WeightAverageSROpt branch by AllComplexFlag.
     // Allocated inactive shadow buffers must not introduce extra collectives.
+    let sr = &mut state.sr_opt;
     if all_complex {
-        reducer.allreduce_sum_c64(&mut state.sr_opt.sr_opt_oo);
-        reducer.allreduce_sum_c64(&mut state.sr_opt.sr_opt_ho);
+        let count = storage.oo_len(2 * sr.sr_opt_size);
+        reducer.allreduce_sum_c64(&mut sr.sr_opt_oo[..count]);
+        reducer.allreduce_sum_c64(&mut sr.sr_opt_ho);
     } else {
-        reducer.allreduce_sum_f64(&mut state.sr_opt.sr_opt_oo_real);
-        reducer.allreduce_sum_f64(&mut state.sr_opt.sr_opt_ho_real);
+        let count = storage.oo_len(sr.sr_opt_size);
+        reducer.allreduce_sum_f64(&mut sr.sr_opt_oo_real[..count]);
+        reducer.allreduce_sum_f64(&mut sr.sr_opt_ho_real);
     }
     if let Some(phys) = state.phys_quantities.as_mut() {
         reducer.allreduce_sum_c64(&mut phys.phys_cis_ajs);
@@ -2416,11 +2420,17 @@ pub(crate) fn state_from_data(data: &ExpertModeData) -> Result<VmcOptimizationSt
     let n_qp_full = n_sp * n_mp * n_opt;
     let n_vmc_sample = data.modpara.nvmc_sample.max(0) as usize;
     let all_complex = get_all_complex_flag(data)?;
-    let mut state = VmcOptimizationState::zeros(
+    let sr_opt = SROptData::with_storage(
+        n_para + 1,
+        n_vmc_sample,
+        all_complex,
+        SrStorage::for_run(data),
+    );
+    let mut state = VmcOptimizationState::with_sr_data(
         n_site,
         n_elec,
         n_proj,
-        n_para,
+        sr_opt,
         n_qp_full,
         n_vmc_sample,
         all_complex,
@@ -2530,9 +2540,13 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
     let fsz_lanczos = use_fsz && checked_lanczos;
     let mut accounting = crate::state::LanczosAccounting::default();
     let rank = reducer.rank();
-    // C setmemory.c:428: SROptO storage exists iff NSRCG == 1 || NStoreO != 0.
-    // NSRCG >= 2 with NStore == 0 is rejected by validation (undefined in C).
-    let use_store = data.modpara.nstore_o != 0 || data.modpara.nsrcg == 1;
+    // C 1.5.0 setmemory.c:607–609. The parser normalizes file NSRCG=2 to
+    // sampled CG with diagonal scaling before the runner allocates its state.
+    let sampled_cg = SrStorage::for_run(data) == SrStorage::Sampled;
+    let use_store = data.modpara.nstore_o != 0 || sampled_cg;
+    if !sampled_cg && data.modpara.vmc_calc_mode == 0 {
+        state.sr_opt.ensure_direct_moments();
+    }
     // develop vmccal.c:1008-1014 clears the support rows of the bin (#743).
     if let Some(phys) = state.phys_quantities.as_mut() {
         phys.lanczos_support.clear();
@@ -3335,7 +3349,7 @@ fn accumulate_observables_local<const TIMED: bool, R: Reducer + ?Sized>(
         timer.start(45);
         let options = crate::observables::StoreFinalization {
             sample_start: 0,
-            diagonal_only: data.modpara.nsrcg != 0,
+            diagonal_only: sampled_cg,
             reweight: data.modpara.reweight == 1,
         };
         if all_complex {

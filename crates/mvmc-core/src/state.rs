@@ -395,6 +395,33 @@ impl EnergyData {
 // Stochastic-reconfiguration buffers
 // ---------------------------------------------------------------------------
 
+/// OO layout for allocation and MPI. Ranks can supply different capacity
+/// workspaces, but must reduce the same number of moments for the same solve.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SrStorage {
+    Direct,
+    Sampled,
+}
+
+impl SrStorage {
+    pub(crate) fn for_run(data: &mvmc_expert_parsers::ExpertModeData) -> Self {
+        if data.modpara.vmc_calc_mode == 0 && data.modpara.nsrcg != 0 {
+            Self::Sampled
+        } else {
+            Self::Direct
+        }
+    }
+
+    /// C 1.5.0 setmemory.c:583–609 uses just two OO columns for sampled CG.
+    /// HO and the current derivative have separate buffers here.
+    pub(crate) fn oo_len(self, d: usize) -> usize {
+        match self {
+            Self::Direct => d * (d + 2),
+            Self::Sampled => 2 * d,
+        }
+    }
+}
+
 /// Stochastic-reconfiguration optimisation buffers (`SROptData`).
 ///
 /// `sr_opt_size = 1 + n_para` (matches upstream). The complex blocks
@@ -407,7 +434,8 @@ pub struct SROptData {
     pub sr_opt_size: usize,
 
     // Complex SR buffers (always allocated; serve as scratch in real mode).
-    /// `<O† O>` matrix (length `2*sr_opt_size * (2*sr_opt_size + 2)`).
+    /// Direct `<O† O>` matrix with two spare columns, or two sampled columns
+    /// (mean and second moment). Each column has length `2 * sr_opt_size`.
     pub sr_opt_oo: Vec<Complex64>,
     /// `<H O>` vector (length `2*sr_opt_size`).
     pub sr_opt_ho: Vec<Complex64>,
@@ -417,7 +445,7 @@ pub struct SROptData {
     pub sr_opt_o_store: Vec<Complex64>,
 
     // Real SR buffers (empty when `all_complex == true`).
-    /// Real `<O† O>` (length `sr_opt_size * (sr_opt_size + 2)`).
+    /// Real `<O† O>` in the same layout, with column length `sr_opt_size`.
     pub sr_opt_oo_real: Vec<f64>,
     /// Real `<H O>` (length `sr_opt_size`).
     pub sr_opt_ho_real: Vec<f64>,
@@ -428,17 +456,39 @@ pub struct SROptData {
 }
 
 impl SROptData {
-    /// Allocate matching upstream `SROptData(sr_opt_size, n_vmc_sample, all_complex)`.
+    /// General-purpose workspace with the full direct-solver matrix.
     pub fn zeros(sr_opt_size: usize, n_vmc_sample: usize, all_complex: bool) -> Self {
-        let cplx_oo_len = 2 * sr_opt_size * (2 * sr_opt_size + 2);
+        Self::with_storage(sr_opt_size, n_vmc_sample, all_complex, SrStorage::Direct)
+    }
+
+    /// A caller can remeasure a saved CG chain with the direct solver.
+    /// Grow the moments before creating any worker-local copies of this state.
+    pub(crate) fn ensure_direct_moments(&mut self) {
+        let d = self.sr_opt_size;
+        let complex_len = SrStorage::Direct.oo_len(2 * d);
+        if self.sr_opt_oo.len() < complex_len {
+            self.sr_opt_oo.resize(complex_len, Complex64::ZERO);
+        }
+        let real_len = SrStorage::Direct.oo_len(d);
+        if !self.sr_opt_oo_real.is_empty() && self.sr_opt_oo_real.len() < real_len {
+            self.sr_opt_oo_real.resize(real_len, 0.0);
+        }
+    }
+
+    pub(crate) fn with_storage(
+        sr_opt_size: usize,
+        n_vmc_sample: usize,
+        all_complex: bool,
+        storage: SrStorage,
+    ) -> Self {
         let cplx_vec_len = 2 * sr_opt_size;
-        let cplx_store_len = 2 * sr_opt_size * n_vmc_sample;
+        let cplx_store_len = cplx_vec_len * n_vmc_sample;
 
         let (oo_real, ho_real, o_real, o_store_real) = if all_complex {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             (
-                vec![0.0; sr_opt_size * (sr_opt_size + 2)],
+                vec![0.0; storage.oo_len(sr_opt_size)],
                 vec![0.0; sr_opt_size],
                 vec![0.0; sr_opt_size],
                 vec![0.0; sr_opt_size * n_vmc_sample],
@@ -447,7 +497,7 @@ impl SROptData {
 
         Self {
             sr_opt_size,
-            sr_opt_oo: vec![Complex64::new(0.0, 0.0); cplx_oo_len],
+            sr_opt_oo: vec![Complex64::new(0.0, 0.0); storage.oo_len(cplx_vec_len)],
             sr_opt_ho: vec![Complex64::new(0.0, 0.0); cplx_vec_len],
             sr_opt_o: vec![Complex64::new(0.0, 0.0); cplx_vec_len],
             sr_opt_o_store: vec![Complex64::new(0.0, 0.0); cplx_store_len],
@@ -1303,6 +1353,31 @@ impl VmcOptimizationState {
         all_complex: bool,
         use_fsz: bool,
     ) -> Self {
+        Self::with_sr_data(
+            n_site,
+            n_elec,
+            n_proj,
+            SROptData::zeros(1 + n_para, n_vmc_sample, all_complex),
+            n_qp_full,
+            n_vmc_sample,
+            all_complex,
+            use_fsz,
+        )
+    }
+
+    /// Construct the runner around its selected moments without first allocating
+    /// the direct solver's quadratic workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_sr_data(
+        n_site: usize,
+        n_elec: usize,
+        n_proj: usize,
+        sr_opt: SROptData,
+        n_qp_full: usize,
+        n_vmc_sample: usize,
+        all_complex: bool,
+        use_fsz: bool,
+    ) -> Self {
         let n_size = 2 * n_elec;
         Self {
             all_complex,
@@ -1315,7 +1390,7 @@ impl VmcOptimizationState {
                 n_proj,
                 use_fsz,
             ),
-            sr_opt: SROptData::zeros(1 + n_para, n_vmc_sample, all_complex),
+            sr_opt,
             opt_data: Vec::new(),
             workspace: SamplingWorkspace::zeros(n_size, n_qp_full, n_proj, n_site),
             phys_quantities: None,

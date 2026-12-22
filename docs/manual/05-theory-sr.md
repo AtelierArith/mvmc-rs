@@ -103,14 +103,21 @@ are synchronized ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchron
 
 ## 5.3 Accumulating $\mathrm{OO}$ and $\mathrm{HO}$; the `NStore` option
 
-For `NSRCG = 0` and `NStore = 0` each sample performs a rank-1 update of the full
-matrix: `calculateOO` (complex, explicit loops) or `calculateOO_real` (`DGER`),
-$\mathrm{OO}\mathrel{+}=w\,O\,O^{\dagger}$ and $\mathrm{HO}\mathrel{+}=wE_{\rm loc}O$ (cost $O(N_p^2)$ per sample).
-With `NStore = 1` (the default) or `NSRCG = 1` the scaled samples $\sqrt wO_s$ are stored
-(`SROptO_Store`) and the matrix is formed once after the sampling loop by a
-matrix–matrix product (`calculateOO_Store`, `calculateOO_Store_real`); this costs
-$O(N_pN_{\rm smp})$ extra memory but is much faster, and is required by the CG solver. Across MPI ranks the accumulators
-are summed and divided by the total weight $W$ (`WeightAverageSROpt`).
+Direct SR (`NSRCG = 0`) either adds $wO O^\dagger$ per sample (`NStore = 0`) or stores
+$\sqrt{w_s}O_s$ and forms a Gram matrix with tenferro once per step (`NStore = 1`).
+Both paths add $wE_{\rm loc}O$ to $\mathrm{HO}$.
+
+CG (`NSRCG = 1` or `2`) always stores samples for its matrix–vector products, regardless of `NStore`.
+Let $d=N_{\rm para}+1$ for real parameters and $d=2(N_{\rm para}+1)$ for complex parameters.
+Each rank keeps two columns of $\mathrm{OO}$, containing $\sum_s w_s O_{is}$ and $\sum_s w_s|O_{is}|^2$.
+MPI sums these columns and $\mathrm{HO}$, a total of $3d$ real or complex values, before normalization
+by the global weight $W$. The sample store takes a separate $O(dN_{\rm smp})$ allocation.
+
+When switching from CG to direct SR, remeasure the samples to obtain the
+cross moments. The Rust functions `stochastic_opt_real` and
+`stochastic_opt_complex` require $d^2$ entries in $\mathrm{OO}$ and $d$
+in $\mathrm{HO}$. They return `1` without updating parameters if either
+buffer is too short. The two spare columns are optional.
 
 > **Implementation**
 > - C: `calculateOO` — `extern/mVMC-1.4.0/src/mVMC/vmccal.c:814`
@@ -119,15 +126,19 @@ are summed and divided by the total weight $W$ (`WeightAverageSROpt`).
 > - C: `calculateOO_Store_real` — `extern/mVMC-1.4.0/src/mVMC/vmccal.c:669`
 > - C: `WeightAverageSROpt` — `extern/mVMC-1.4.0/src/mVMC/average.c:78`
 > - C: `WeightAverageSROpt_real` — `extern/mVMC-1.4.0/src/mVMC/average.c:115`
-> - Rust: `calculate_oo` — `crates/mvmc-core/src/observables.rs:250`
-> - Rust: `calculate_oo_real` — `crates/mvmc-core/src/observables.rs:219`
-> - Rust: `calculate_oo_store` — `crates/mvmc-core/src/observables.rs:368`
-> - Rust: `calculate_oo_store_real` — `crates/mvmc-core/src/observables.rs:297`
-> - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:394`
-> - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:31`
-> - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:50`
-> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:1821`
-> - Parity: C scales stored samples by `sqrt(w)` (`SROptO_Store[...] = sqrtw*SROptO[...]`, `vmccal.c:250,257`); the Gram product is formed once per step. For the real stored matrix Rust follows Julia's SYRK dispatch and upper-triangle copy; the complex stored product preserves a sequential sample sum (`sr_store_gram_julia`, `observables.rs:497`; tests `stored_direct_sr_gram_matches_sampled_julia_values`, `real_gram_matches_julia_generic_and_syrk_dispatch_boundary`). These floating-point summation orders differ between BLAS providers and are compared with tolerances. Only the active branch (real or complex) is reduced over MPI, exactly as `vmcmain.c` selects one `WeightAverageSROpt` branch.
+> - Rust: `calculate_oo` — `crates/mvmc-core/src/observables.rs:272`
+> - Rust: `calculate_oo_real` — `crates/mvmc-core/src/observables.rs:249`
+> - Rust: `calculate_oo_store` — `crates/mvmc-core/src/observables.rs:388`
+> - Rust: `calculate_oo_store_real` — `crates/mvmc-core/src/observables.rs:315`
+> - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:414`
+> - Rust: `finalize_oo_store_real` — `crates/mvmc-core/src/observables.rs:340`
+> - Rust: `gram_real` — `crates/mvmc-core/src/sr/tenferro.rs:376`
+> - Rust: `gram_complex` — `crates/mvmc-core/src/sr/tenferro.rs:406`
+> - Rust: `with_storage` — `crates/mvmc-core/src/state.rs:478`
+> - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:46`
+> - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:63`
+> - Rust: `reduce_accumulators` — `crates/mvmc-core/src/run.rs:2161`
+> - Parity: CG allocates linear moment storage following C 1.5.0 `setmemory.c` and `average.c`. For reweighting, the first moment uses the extra factor $\sqrt{w_s}$ from the stored constant component. Skipped samples retain zero columns.
 
 ## 5.4 Conjugate-gradient solver (`NSRCG = 1`)
 

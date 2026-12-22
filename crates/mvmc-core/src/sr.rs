@@ -33,8 +33,9 @@ pub fn component_is_optimized(data: &ExpertModeData, component: usize) -> bool {
 /// The complex branch lives in [`stochastic_opt_complex`] and shares
 /// the same `S`-matrix / `g`-vector construction logic.
 ///
-/// Returns `0` on success and `1` if the solve fails or an update is nonfinite
-/// (matches the upstream `info` convention).
+/// Returns `0` on success and `1` for incomplete moments, a failed solve or a
+/// nonfinite update. Remeasure with direct SR after a sampled CG run to fill
+/// the square OO matrix. The two spare workspace columns are optional.
 pub fn stochastic_opt_real(data: &mut ExpertModeData, state: &mut VmcOptimizationState) -> i32 {
     stochastic_opt_real_timed(data, state, &mut CTimer::<false>::new())
 }
@@ -64,6 +65,8 @@ pub fn stochastic_opt_real_with_sr_info_timed<const TIMED: bool>(
 /// Complex-mode SR step. The `O† O` matrix lives in
 /// `sr_opt_oo` with logical leading dimension `2 * sr_opt_size`; the
 /// system is assembled from the real parts of both component derivatives.
+/// Incomplete OO or HO storage returns `1` before any parameter update,
+/// as in [`stochastic_opt_real`].
 pub fn stochastic_opt_complex(data: &mut ExpertModeData, state: &mut VmcOptimizationState) -> i32 {
     stochastic_opt_complex_timed(data, state, &mut CTimer::<false>::new())
 }
@@ -152,24 +155,32 @@ fn direct_step<const TIMED: bool>(
         observer::not_solved(data, requested, observer::NotSolvedReason::NoParameters);
         return 0;
     }
-    data.ensure_optimization_flags(n_para);
     // A real caller can also provide moments in the complex workspace.
     let mode = match requested {
         SrMode::Real if state.sr_opt.sr_opt_oo_real.is_empty() => SrMode::Complex,
         _ => requested,
     };
     let offset = mode.width();
-    let ld = offset * state.sr_opt.sr_opt_size;
+    let Some(ld) = offset.checked_mul(state.sr_opt.sr_opt_size) else {
+        return 1;
+    };
     let (oo, ho) = mode.moments(&state.sr_opt);
+    // A compact CG state only holds two columns. Reject missing cross
+    // moments before the variance cut can silently hide them (#1410).
+    if state.sr_opt.sr_opt_size <= n_para
+        || ho.len() < ld
+        || ld.checked_mul(ld).is_none_or(|size| oo.len() < size)
+    {
+        return 1;
+    }
+    data.ensure_optimization_flags(n_para);
 
     timer.start(50);
     // C stcopt.c:83 assigns one iteration to each stored component.
     let mut diagonal = vec![0.0; offset * n_para];
     crate::threading::for_each_mut(&mut diagonal, 3, |pi, variance| {
         let idx = pi + offset;
-        if let (Some(second), Some(mean)) = (oo.get(idx * ld + idx), oo.get(idx)) {
-            *variance = second - mean.powi(2);
-        }
+        *variance = oo.at(idx * ld + idx) - oo.at(idx).powi(2);
     });
     // Real storage omits imaginary components whose zero variances participate in the cut.
     let initial = if mode == SrMode::Real {

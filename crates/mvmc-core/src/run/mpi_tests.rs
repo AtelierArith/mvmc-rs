@@ -92,7 +92,7 @@ fn sample_parallel_reduction_sums_energy_and_sr_buffers() {
     physical.phys_twist.push(twist);
     state.phys_quantities = Some(physical);
     let reducer = ScalingReducer { world: 2, rank: 1 };
-    reduce_accumulators(&mut state, &reducer, true);
+    reduce_accumulators(&mut state, &reducer, true, SrStorage::Direct);
     let reduced = state.phys_quantities.as_ref().unwrap().phys_twist[0];
     assert!((reduced - 2.0 * twist).norm() <= f64::EPSILON);
     average_physcal_rank_contributions(&mut state, &reducer);
@@ -122,14 +122,14 @@ fn accumulator_reduction_selects_only_active_sr_branch_in_exact_order() {
         }
     }
     for all_complex in [false, true] {
-        let mut state = VmcOptimizationState::zeros(2, 2, 0, 1, 1, 2, true, false);
+        let mut state = VmcOptimizationState::zeros(2, 2, 0, 1, 1, 2, all_complex, false);
         state.sr_opt.sr_opt_oo.fill(Complex64::new(3.0, -4.0));
         state.sr_opt.sr_opt_ho.fill(Complex64::new(-5.0, 6.0));
         state.sr_opt.sr_opt_oo_real.fill(7.0);
         state.sr_opt.sr_opt_ho_real.fill(-8.0);
         let before = state.sr_opt.clone();
         let reducer = RecordingReducer::default();
-        reduce_accumulators(&mut state, &reducer, all_complex);
+        reduce_accumulators(&mut state, &reducer, all_complex, SrStorage::Direct);
         let expected = if all_complex {
             assert_eq!(state.sr_opt.sr_opt_oo_real, before.sr_opt_oo_real);
             assert_eq!(state.sr_opt.sr_opt_ho_real, before.sr_opt_ho_real);
@@ -148,5 +148,33 @@ fn accumulator_reduction_selects_only_active_sr_branch_in_exact_order() {
             ]
         };
         assert_eq!(*reducer.0.borrow(), expected);
+    }
+
+    // C 1.5.0 average.c:215–220,252–257 reduces 3*d values. Rust keeps
+    // the two columns of OO and one of HO in separate collectives.
+    for complex in [false, true] {
+        let mut data = ExpertModeData::new();
+        data.modpara.nsrcg = 1;
+        data.modpara.vmc_calc_mode = 0;
+        data.modpara.n_orbital_idx = 31;
+        data.complex_flags = vec![i64::from(complex)];
+        let (kind, d) = if complex {
+            ("complex", 64)
+        } else {
+            ("real", 32)
+        };
+        let mut state = state_from_data(&data).unwrap();
+        // MPI counts must agree even if a peer supplied a general-purpose state.
+        for full in [false, true] {
+            if full {
+                state.sr_opt = SROptData::zeros(32, 2, complex);
+            }
+            let reducer = RecordingReducer::default();
+            reduce_accumulators(&mut state, &reducer, complex, SrStorage::for_run(&data));
+            assert_eq!(
+                reducer.0.into_inner(),
+                [("complex", 5), (kind, 2 * d), (kind, d)]
+            );
+        }
     }
 }

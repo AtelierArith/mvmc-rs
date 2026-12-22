@@ -39,6 +39,73 @@ fn solve(complex: bool, data: &mut ExpertModeData, state: &mut VmcOptimizationSt
 }
 
 #[test]
+fn direct_sr_rejects_incomplete_moments_before_observation_or_mutation() {
+    // Include the real entry point selecting its available complex workspace.
+    for (complex, request_complex) in [(false, false), (true, true), (true, false)] {
+        let ld = if complex { 6 } else { 3 };
+        for (size, matrix, vector) in [
+            (3, ld * ld - 1, ld),
+            (3, ld * ld, ld - 1),
+            (2, ld * ld, ld), // Missing a declared parameter.
+            (usize::MAX, ld * ld, ld),
+        ] {
+            let (mut data, mut state) = problem(complex, false);
+            let sr = &mut state.sr_opt;
+            sr.sr_opt_size = size;
+            if complex {
+                sr.sr_opt_oo.truncate(matrix);
+                sr.sr_opt_ho.truncate(vector);
+            } else {
+                sr.sr_opt_oo_real.truncate(matrix);
+                sr.sr_opt_ho_real.truncate(vector);
+            }
+            data.optimization_flags.clear();
+            let before = data.slater_params.clone();
+            let guard = observer::capture().unwrap();
+            assert_eq!(solve(request_complex, &mut data, &mut state), 1);
+            assert!(guard.finish().is_empty());
+            assert_eq!(data.slater_params, before);
+            assert!(data.optimization_flags.is_empty());
+        }
+    }
+}
+
+#[test]
+fn direct_sr_accepts_a_complete_square_without_spare_columns() {
+    for complex in [false, true] {
+        let (mut data, mut state) = problem(complex, false);
+        let sr = &mut state.sr_opt;
+        let n = sr.sr_opt_size;
+        if complex {
+            sr.sr_opt_oo.truncate(4 * n * n);
+        } else {
+            sr.sr_opt_oo_real.truncate(n * n);
+        }
+        assert_eq!(solve(complex, &mut data, &mut state), 0);
+        // S=diag(2,3), g=(-1,-2). Each final parameter includes a
+        // square root, two substitutions and an addition to ten.
+        for (actual, expected) in data.slater_params.iter().zip([9.5, 10. - 2. / 3.]) {
+            assert!((*actual - expected).norm() <= 8. * f64::EPSILON * expected);
+        }
+    }
+}
+
+#[test]
+fn two_columns_suffice_for_one_real_parameter() {
+    let (mut data, mut state) = problem(false, false);
+    data.modpara.n_orbital_idx = 1;
+    data.slater_params.truncate(1);
+    data.optimization_flags.truncate(2);
+    let sr = &mut state.sr_opt;
+    sr.sr_opt_size = 2;
+    sr.sr_opt_oo_real = vec![1., 0., 0., 2.];
+    sr.sr_opt_ho_real = vec![0., 1.];
+    assert_eq!(stochastic_opt_real(&mut data, &mut state), 0);
+    // S=2 and g=-1. The final value includes two substitutions.
+    assert!((data.slater_params[0] - 9.5).norm() <= 8. * f64::EPSILON * 9.5);
+}
+
+#[test]
 fn real_entry_point_falls_back_to_the_available_complex_moments() {
     let (mut data, mut state) = problem(true, false);
     let guard = observer::capture().unwrap();

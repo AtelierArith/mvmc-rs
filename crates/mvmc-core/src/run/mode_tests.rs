@@ -82,6 +82,93 @@ fn data() -> ExpertModeData {
     data
 }
 
+fn reject_unmeasured_direct_switch(complex: bool) {
+    let mut data = data();
+    data.modpara.vmc_calc_mode = 0;
+    data.modpara.nsrcg = 1;
+    data.modpara.dsr_opt_red_cut = 0.;
+    data.modpara.n_orbital_idx = if complex { 1 } else { 2 };
+    data.orbital_terms[0].is_complex = complex;
+    data.slater_params
+        .resize(data.modpara.n_orbital_idx as usize, Complex64::ONE);
+    let mut state = state_from_data(&data).unwrap();
+    let moments = state.sr_opt.clone();
+    let parameters = data.slater_params.clone();
+    let flags = data.optimization_flags.clone();
+
+    // Changing the solver alone cannot recover the missing cross moments.
+    data.modpara.nsrcg = 0;
+    let solve = if complex {
+        crate::sr::stochastic_opt_complex
+    } else {
+        crate::sr::stochastic_opt_real
+    };
+    assert_eq!(solve(&mut data, &mut state), 1);
+    assert_eq!(data.slater_params, parameters);
+    assert_eq!(data.optimization_flags, flags);
+    assert_eq!(state.sr_opt, moments);
+}
+
+#[test]
+fn real_direct_sr_rejects_compact_cg_moments() {
+    reject_unmeasured_direct_switch(false);
+}
+
+#[test]
+fn complex_direct_sr_rejects_compact_cg_moments() {
+    reject_unmeasured_direct_switch(true);
+}
+
+#[test]
+fn sampled_runner_allocates_two_moment_columns_including_worker_scratch() {
+    use crate::sr::accumulator::SrAccumulator;
+
+    for complex in [false, true] {
+        for (mode, nsrcg, nstore, sampled) in [
+            (0, 0, 0, false),
+            (0, 0, 1, false),
+            (0, 1, 0, true),
+            (0, 1, 1, true),
+            (1, 1, 1, false),
+        ] {
+            let mut data = data();
+            data.modpara.vmc_calc_mode = mode;
+            data.modpara.nsrcg = nsrcg;
+            data.modpara.nstore_o = nstore;
+            data.modpara.n_orbital_idx = 127;
+            data.modpara.nvmc_sample = 3;
+            data.orbital_terms[0].is_complex = complex;
+            let sr = state_from_data(&data).unwrap().sr_opt;
+            let local = SrAccumulator::zeros_like(&sr);
+            // Direct OO keeps two spare columns. CG only needs the two
+            // moment columns even for the complex scratch of a real run.
+            for b in [&sr, &local.buffers] {
+                let d = 128;
+                assert_eq!(b.sr_opt_size, d);
+                assert_eq!(
+                    b.sr_opt_oo.len(),
+                    if sampled { 4 * d } else { 2 * d * (2 * d + 2) }
+                );
+                assert_eq!(b.sr_opt_ho.len(), 2 * d);
+                assert_eq!(b.sr_opt_o.len(), 2 * d);
+                assert_eq!(b.sr_opt_o_store.len(), 6 * d);
+                let width = if complex { 0 } else { d };
+                assert_eq!(
+                    b.sr_opt_oo_real.len(),
+                    if sampled {
+                        2 * width
+                    } else {
+                        width * (width + 2)
+                    }
+                );
+                assert_eq!(b.sr_opt_ho_real.len(), width);
+                assert_eq!(b.sr_opt_o_real.len(), width);
+                assert_eq!(b.sr_opt_o_store_real.len(), 3 * width);
+            }
+        }
+    }
+}
+
 #[test]
 fn sampler_and_measurement_exchange_padded_planes_without_reordering() {
     // Only literal storage and copies are compared exactly (#190, #754).
