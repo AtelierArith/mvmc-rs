@@ -52,6 +52,16 @@ fixed job count, so ordinary Cargo builds also use available CPUs.
 The CI job-local MPI installer uses the same resolver and records the chosen
 jobs, resolver source hash and CPU-counting tool hashes in its provider receipt.
 
+The Linux all-features job in `ci.yml` uses a separate 300 MB ccache directory
+for MPICH C and C++ objects. Only a successful main job can populate the cache.
+It keys entries by architecture, compiler and UCX versions, compiler front ends,
+the installer and the build budget resolver. Every run still verifies the pinned
+source, configures and installs a fresh prefix, checks the compiler and provider
+files and runs the two- and four-rank startup probes. The installer restores the
+original compiler path before compiling the probe. Cargo uses its usual Rust
+toolchain. The optional evidence jobs and local builds keep their existing
+uncached MPICH recipe.
+
 For a common budget across Cargo, make, CMake and Julia package precompilation,
 run build commands through the build-only wrapper:
 
