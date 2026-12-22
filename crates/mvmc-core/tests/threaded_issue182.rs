@@ -18,7 +18,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Barrier;
 
-use mvmc_core::sr::observer::{DirectMode, DirectSolveObservation, NormalizedObservation};
+use mvmc_core::sr::observer::{DirectSolveObservation, NormalizedObservation};
+use mvmc_core::sr::SrMode;
 use mvmc_core::threading::{
     inner_parallel_enabled, inner_thread_config, inner_worker_count, install, start_observation,
 };
@@ -1211,8 +1212,8 @@ fn check_hubbard_direct_step(
     moments: &NormalizedObservation,
     solve: &DirectSolveObservation,
 ) -> Option<i32> {
-    assert_eq!(moments.mode, DirectMode::Real);
-    assert_eq!(solve.mode, DirectMode::Real);
+    assert_eq!(moments.mode, SrMode::Real);
+    assert_eq!(solve.mode, SrMode::Real);
     assert_eq!(solve.not_solved, None);
     assert_eq!(solve.flags, data.optimization_flags);
     assert_eq!(solve.triangle, 'U');

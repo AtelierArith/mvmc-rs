@@ -5,14 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Storage path used by the original direct solver.
-pub enum DirectMode {
-    /// Dedicated real SR moment buffers.
-    Real,
-    /// Complex SR moment buffers, represented as real/imaginary components.
-    Complex,
-}
+use super::SrMode;
 
 /// Original early-return branch, not an invented solve of an empty matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +41,7 @@ pub struct DirectSolveSettings {
 /// Owned pre-factorization system and actual original solve result.
 pub struct DirectSolveObservation {
     /// Real or complex moment-storage path.
-    pub mode: DirectMode,
+    pub mode: SrMode,
     /// Active square matrix dimension.
     pub dimension: usize,
     /// Authoritative original LAPACK triangle, always 'U'.
@@ -81,7 +74,7 @@ pub struct NormalizedObservation {
     /// Zero-based optimization step.
     pub step: usize,
     /// Active moment-buffer branch.
-    pub mode: DirectMode,
+    pub mode: SrMode,
     /// Actual weight and normalized energy moments.
     pub energy: Vec<num_complex::Complex64>,
     /// Active complex moment buffers; empty in real mode.
@@ -186,9 +179,9 @@ pub(crate) fn normalized(
         records.push(NormalizedObservation {
             step,
             mode: if all_complex {
-                DirectMode::Complex
+                SrMode::Complex
             } else {
-                DirectMode::Real
+                SrMode::Real
             },
             energy: vec![
                 state.energy.wc,
@@ -227,7 +220,7 @@ pub(super) fn before_solve(
     matrix: &[f64],
     rhs: &[f64],
     mapping: &[usize],
-    mode: DirectMode,
+    mode: SrMode,
 ) -> Option<usize> {
     if !ENABLED.with(Cell::get) {
         return None;
@@ -243,16 +236,7 @@ pub(super) fn before_solve(
             not_solved: None,
             matrix: matrix.to_vec(),
             rhs: rhs.to_vec(),
-            active_indices: mapping
-                .iter()
-                .map(|&index| {
-                    if mode == DirectMode::Real {
-                        2 * index
-                    } else {
-                        index
-                    }
-                })
-                .collect(),
+            active_indices: mapping.iter().map(|&index| mode.component(index)).collect(),
             flags: data.optimization_flags.clone(),
             settings: DirectSolveSettings {
                 input_seed: data.modpara.rnd_seed,
@@ -274,7 +258,7 @@ pub(super) fn before_solve(
 }
 
 #[inline]
-pub(super) fn not_solved(data: &ExpertModeData, mode: DirectMode, reason: NotSolvedReason) {
+pub(super) fn not_solved(data: &ExpertModeData, mode: SrMode, reason: NotSolvedReason) {
     let Some(index) = before_solve(data, &[], &[], &[], mode) else {
         return;
     };
@@ -373,7 +357,7 @@ mod tests {
         let records = guard.take_normalized();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].step, 0);
-        assert_eq!(records[0].mode, DirectMode::Real);
+        assert_eq!(records[0].mode, SrMode::Real);
         assert_eq!(records[0].oo_real, state.sr_opt.sr_opt_oo_real);
         assert!(records[0].oo.is_empty());
         assert!(guard.take_normalized().is_empty());
@@ -441,7 +425,7 @@ mod tests {
         let mut guard = capture_with_normalized().unwrap();
         normalized(1, &complex, true);
         let records = guard.take_normalized();
-        assert_eq!(records[0].mode, DirectMode::Complex);
+        assert_eq!(records[0].mode, SrMode::Complex);
         assert_eq!(records[0].oo, complex.sr_opt.sr_opt_oo);
         assert!(records[0].oo_real.is_empty());
         guard.finish();
@@ -454,7 +438,7 @@ mod tests {
         // Enabled real-index conversion would overflow; disabled hooks must
         // return before inspecting indices or creating any snapshot payload.
         assert_eq!(
-            before_solve(&data, &[], &[], &[usize::MAX], DirectMode::Real),
+            before_solve(&data, &[], &[], &[usize::MAX], SrMode::Real),
             None
         );
         lapack_status(true, 0);

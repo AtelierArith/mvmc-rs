@@ -91,14 +91,15 @@ are synchronized ([3.7](03-theory-wavefunction.md#37-initial-values-and-synchron
 > - C: `StochasticOpt` (cut, diag shift via `stcOptInit`, solve, update) — `extern/mVMC-1.4.0/src/mVMC/stcopt.c:33`
 > - C: `stcOptInit` (builds $S$ and $g$) — `extern/mVMC-1.4.0/src/mVMC/stcopt_dposv.c:53`
 > - C: `stcOptMain` (LAPACK `dposv`) — `extern/mVMC-1.4.0/src/mVMC/stcopt_dposv.c:33`
-> - Rust: `stochastic_opt_real_timed` — `crates/mvmc-core/src/sr.rs:44`
-> - Rust: `stochastic_opt_complex_timed` — `crates/mvmc-core/src/sr.rs:147`
-> - Rust: `assemble_s_g` (S and g assembly, real and complex layouts) — `crates/mvmc-core/src/sr/tenferro.rs:108`
-> - Rust: `collect_active_real` — `crates/mvmc-core/src/sr.rs:340`
-> - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:27`
-> - Rust: `cholesky_solve` (`TenferroSr`, LAPACK INFO on failure) — `crates/mvmc-core/src/sr/tenferro.rs:317`
-> - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:418`
-> - Parity: `S[idx] = OO[(pi+2)*(2*size)+(pj+2)].re - OO[pi+2].re*OO[pj+2].re` and `S[ii] *= 1+DSROptStaDel` (`stcopt_dposv.c:69-74`); `g[si] = -DSROptStepDt*2.0*(HO[pi+2].re - HO[0].re*OO[pi+2].re)` (`stcopt_dposv.c:81`) — Rust `build_s_g_complex` evaluates the same expressions in the same order (real mode uses index offset 1 instead of 2). In real mode C embeds the real matrices into the complex layout with zero imaginary entries, so $S_{\max}$ includes the zero imaginary variances; Rust's `collect_active_real` folds from `0.0` for the same reason. Rust solves with LAPACK `dpotrf_`/`dpotrs_` (Cholesky of the upper triangle, declared in `sr.rs:45-52`), C with `dposv('U')`. A non-positive-definite $S$ rejects the update in Rust (`cholesky_solve` returns `Err`) and C returns the `dposv` `info`. The $\texttt{zvo\_SRinfo.dat}$ line that C writes for the direct solver (`stcopt.c:157`) is **not** written by Rust ([9](09-output-files.md)).
+> - Rust: `stochastic_opt_real_timed` — `crates/mvmc-core/src/sr.rs:43`
+> - Rust: `stochastic_opt_complex_timed` — `crates/mvmc-core/src/sr.rs:72`
+> - Rust: `direct_step` — `crates/mvmc-core/src/sr.rs:143`
+> - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:26`
+> - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:117`
+> - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:436`
+> - Rust: `direct_sr_info` — `crates/mvmc-core/src/sr.rs:247`
+> - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:314`
+> - Parity: Both layouts select active components in `direct_step` and assemble $S'$ and $g$ in `assemble_s_g`. The constant occupies one slot in real mode and two in complex mode. The real-mode maximum variance includes the implicit zeros that C supplies for imaginary components. Rust uses tenferro to factor $S'=LL^T$ and perform two triangular solves. A factorization failure leaves parameters unchanged and reports the first failing pivot to the observer. A successful solve produces a direct `zvo_SRinfo.dat` row ([9.4](09-output-files.md#94-solver-information-zvo_srinfodat)).
 
 ## 5.3 Accumulating $\mathrm{OO}$ and $\mathrm{HO}$; the `NStore` option
 
@@ -137,7 +138,7 @@ $$
 S'x=\frac1W\sum_s O^{(s)}\big(O^{(s)T}x\big)\;-\;\langle O\rangle\,\big(\langle O\rangle\!\cdot\!x\big)\;+\;\texttt{DSROptStaDel}\;\mathrm{diag}(S)\,x ,
 $$
 
-(in complex mode the sample matrix has separate real and imaginary parts, giving two `dgemv` pairs; the vector has $2N_{\rm para}$ real entries).
+In complex mode the sample product is applied separately to the real and imaginary parts. Before the cut the vector has $2N_{\rm para}$ real entries.
 It solves $S'x=g$ with the standard CG recurrence
 
 $$
@@ -183,10 +184,7 @@ parameters.
 
 The cut and the force are identical to the direct solver ([5.2](#52-the-sr-equations)); the diagonal elements used for the
 cut are $\mathrm{OO}_{aa}-\mathrm{OO}_{0a}^2$. The CG status (the iteration count, or the negative failure code) is printed as the last column of `zvo_SRinfo.dat`.
-Only `NSplitSize = 1` is supported for CG in Rust (grouped CG is undefined in C) ([7.5](07-input-files.md#75-supported-and-rejected-inputs)).
-SR-CG cannot be combined with a negative `DSROptStepDt` (diagonalization mode); the input is rejected, as C 1.4.0 aborts.
-With an empty active set ($n_S=0$) C 1.4.0 reports $-(0+1)$, aborts by default and reads `r[0]` out of bounds;
-Rust skips the step as an exact no-op ([11.3](11-compatibility.md#113-known-differences-from-the-c-reference)).
+As in C 1.5.0, CG requires `NSplitSize = 1` and a nonnegative `DSROptStepDt`. If the active set is empty ($n_S=0$), all ranks skip the solve and update. The runner warns once and writes a maximum increment of 0, index −1 and status 0 to `zvo_SRinfo.dat`.
 
 > **Implementation**
 > - C: `StochasticOptCG` (wrapper selecting real/complex) — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg.c:56`
@@ -196,12 +194,15 @@ Rust skips the step as an exact no-op ([11.3](11-compatibility.md#113-known-diff
 > - C: `fn_operate_by_S` — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:598`
 > - C: `fn_StochasticOptCG_Init` — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:670`
 > - C: `fn_Rescale4SRCG` — `extern/mVMC-1.4.0/src/mVMC/stcopt_cg_impl.c:772`
-> - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:201`
-> - Rust: `solve_variant_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:623`
-> - Rust: `apply_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:897`
-> - Rust: `sequential_dot` — `crates/mvmc-core/src/sr/cg.rs:492`
-> - Rust: `SampledSrOperator` — `crates/mvmc-core/src/sr/cg.rs:538`
-> - Parity: this is where operation order matters most. C computes `cg_thresh = DSROptCGTol*DSROptCGTol * (double)nSmat * (double)nSmat` (`stcopt_cg_impl.c:492`), and the recurrence `beta = xdot(r,r)/delta; delta = beta*delta;` — the old $\delta$ is *not* replaced by $r\!\cdot\!r$ (`stcopt_cg_impl.c:565-575`). Rust reproduces both (`crates/mvmc-core/src/sr/cg.rs:346`, `crates/mvmc-core/src/sr/cg.rs:387`: "C:336 rounds the quotient and then multiplies it by the old norm"). The dot products are sequential (`sequential_dot`) rather than BLAS `ddot`, and the products use the same `dgemv` pairs as C, which is why CG is sensitive to FMA and reduction order; truncated CG results therefore use a tolerance gate, not bit parity.
+> - Rust: `stochastic_opt_cg_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:199`
+> - Rust: `solve_variant_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:631`
+> - Rust: `apply_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:819`
+> - Rust: `sequential_dot` — `crates/mvmc-core/src/sr/cg.rs:497`
+> - Rust: `SampledSrOperator` — `crates/mvmc-core/src/sr/cg.rs:545`
+> - Rust: `cg_local_product` — `crates/mvmc-core/src/sr/tenferro.rs:476`
+> - Rust: `cg_axpby` — `crates/mvmc-core/src/sr/tenferro.rs:235`
+> - Rust: `cg_divide` — `crates/mvmc-core/src/sr/tenferro.rs:254`
+> - Parity: `sequential_dot` sums the inner products in order. Plain CG rounds $\beta$ before multiplying by the previous $\delta$. DiagScale uses the new inner product. Both refresh the residual every 20 iterations. Each rank computes the sample product with two tenferro contractions per part. MPI sums these products before applying the weight, mean and diagonal shift. For vectors of at least 128 components the updates and diagonal preconditioning use tenferro’s `axpby_read_into_accum` and `div_read_into`. Shorter vectors use scalar operations.
 > - Parity: the diagonal shift appears as `z += sdiag[si]*DSROptStaDel*x[si]` (`stcopt_cg_impl.c:662`) rather than a modified matrix; $\langle O\rangle\cdot x$ uses `xdot`. The MPI reduction of the sampled product is performed before the global weight, mean and shift corrections (`apply_with_reducer` docs).
 
 ## 5.5 The optimization loop and the final averaging window
