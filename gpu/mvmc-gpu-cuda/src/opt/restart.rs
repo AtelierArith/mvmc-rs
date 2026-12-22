@@ -233,8 +233,8 @@ impl State {
 mod tests {
     use super::*;
     use crate::opt::{
-        complex_tests, cuda_devices, scope_tests, tests::close, upload_f64, with_raw_exec,
-        CudaEngine, KERNELS, SOURCE,
+        complex_tests, cuda_devices, scope_tests, tests::close, with_raw_exec, CudaEngine, KERNELS,
+        SOURCE,
     };
     use mvmc_core::ExpertInput;
     use std::path::Path;
@@ -282,11 +282,11 @@ mod tests {
         let mut row = [0.; 4];
         with_raw_exec(&mut engine, "test.restart.energy", |exec| {
             let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-            let output = upload_f64(exec, &row)?;
+            let output = exec.upload_f64(&row)?;
             // Energies 1+2i and 3-4i, with one rejected sample.
-            let energy = upload_f64(exec, &[1., 3., f64::NAN, -2., 4., f64::NAN])?;
-            let weights = upload_f64(exec, &[1., 3., 0.])?;
-            let total = upload_f64(exec, &[4.])?;
+            let energy = exec.upload_f64(&[1., 3., f64::NAN, -2., 4., f64::NAN])?;
+            let weights = exec.upload_f64(&[1., 3., 0.])?;
+            let total = exec.upload_f64(&[4.])?;
             // SAFETY: three complex samples in two contiguous lanes, one row.
             unsafe {
                 exec.launch(

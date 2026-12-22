@@ -1534,7 +1534,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                 let search = upload_into(exec, exec.alloc_f64_tensor(&[np, 1])?, &vector)?;
                 let y = exec.alloc_f64_tensor(&[rows, 1])?;
                 let z = exec.alloc_f64_tensor(&[np, 1])?;
-                let st = upload_f64(exec, &[0.0, 0.0, 0.0, 0.0, 1.0 / walks as f64])?;
+                let st = exec.upload_f64(&[0.0, 0.0, 0.0, 0.0, 1.0 / walks as f64])?;
                 Ok((
                     o,
                     search,
@@ -1543,8 +1543,8 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
                     upload(exec, &active)?,
                     st,
                     upload(exec, &[0i32; 8])?,
-                    upload_f64(exec, &mean)?,
-                    upload_f64(exec, &diagonal)?,
+                    exec.upload_f64(&mean)?,
+                    exec.upload_f64(&diagonal)?,
                 ))
             })
             .unwrap();

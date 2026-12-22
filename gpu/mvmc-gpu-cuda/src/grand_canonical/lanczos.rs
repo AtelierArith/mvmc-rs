@@ -433,9 +433,7 @@ impl GcLanczos {
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
                 let module = crate::load_module(exec, &source, KERNELS)?;
-                // SAFETY: self.model stays immutable through the kernel scope's
-                // terminal synchronization, including on submission errors.
-                let model = unsafe { exec.upload_f64(&self.model)? };
+                let model = exec.upload_f64(&self.model)?;
                 let table = exec.alloc_f64(9 * if self.streamed { total } else { states })?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
                 let series = exec.alloc_f64(self.chains * series_stride as usize)?;
@@ -582,9 +580,8 @@ impl GcLanczos {
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
             let module = crate::load_module(exec, &source, KERNELS)?;
-            // SAFETY: the owning coefficients outlive this synchronizing
-            // scope. The kernels read each adjacent pair as one rcx.
-            let coeff = unsafe { exec.upload_f64(coefficient_lanes)? };
+            // The kernels read each adjacent pair as one rcx.
+            let coeff = exec.upload_f64(coefficient_lanes)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             if !self.streamed {
                 // SAFETY: each thread reads its three powers and error bounds

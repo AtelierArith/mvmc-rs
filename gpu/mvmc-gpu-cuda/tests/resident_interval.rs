@@ -3,7 +3,10 @@
 use mvmc_core::pfaffian::calc_m_all_real;
 use mvmc_core::state::{InvMColMajor, SlaterElmFlat, ThreadedPfaPackWorkspace};
 use mvmc_gpu_cuda::interval::{IntervalGeometry, IntervalHost, IntervalSampler, ResidentInterval};
-use tenferro_ext::raw_exec::{raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceRng, Fmad};
+use tenferro_ext::raw_exec::{
+    enqueue_raw_exec, raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceRng, Fmad, RawExec,
+    RawExecCounters,
+};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 use tenferro_tensor::ErrorKind;
 
@@ -187,6 +190,271 @@ fn refused_resident_allocations_preserve_tenferro_errors() {
     })
     .unwrap();
     assert_eq!(actual, [0.0; 2]);
+}
+
+#[test]
+#[ignore = "requires CUDA stream capture"]
+fn full_f64_upload_rejects_graph_capture_before_allocating() {
+    use cudarc::driver::{
+        result::{graph, stream},
+        sys::CUstreamCaptureMode,
+    };
+
+    let mut engine = backend();
+    let before = engine.runtime().stats().unwrap().retirement;
+    let errors = with_kernel_exec(&mut engine, "upload.capture.f64", |exec| {
+        let stream = exec.stream_handle() as _;
+        let counters = raw_exec_counters();
+        // SAFETY: capture is confined to this thread and scope. Drop even an
+        // unexpected allocation inside capture. Never execute the graph.
+        let errors = unsafe {
+            stream::begin_capture(
+                stream,
+                CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+            .unwrap();
+            let errors = [&[][..], &[1.0][..]]
+                .map(|values| exec.upload_f64(values).err().map(|error| error.kind()));
+            graph::destroy(stream::end_capture(stream).unwrap()).unwrap();
+            errors
+        };
+        assert_eq!(raw_exec_counters(), counters);
+        Ok(errors)
+    })
+    .unwrap();
+    let after = engine.runtime().stats().unwrap().retirement;
+    // Even the empty sentinel would record an allocation and a zero fill.
+    // A rejected nonempty upload must leave no allocation in the graph either.
+    let allocations = after.allocations - before.allocations;
+    let zero_fills = after.zero_fills - before.zero_fills;
+    assert_eq!(
+        (errors, allocations, zero_fills),
+        ([Some(ErrorKind::Unsupported); 2], 0, 0)
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA stream capture"]
+fn raw_upload_rejects_graph_capture_before_submitting_host_pointers() {
+    use cudarc::driver::{
+        result::{graph, stream},
+        sys::CUstreamCaptureMode,
+    };
+
+    let mut engine = backend();
+    with_kernel_exec(&mut engine, "upload.capture", |exec| {
+        let buffer = exec.alloc_bytes(8)?;
+        let ptr = exec.ptr(&buffer)?;
+        let stream = exec.stream_handle() as _;
+        let before = raw_exec_counters();
+        // SAFETY: capture is local to this thread on the active stream.
+        // End it and destroy the unexecuted graph before checking the results.
+        let (empty, rejected) = unsafe {
+            stream::begin_capture(
+                stream,
+                CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+            .unwrap();
+            let empty = exec.upload::<u64>(ptr, &[]);
+            let rejected = exec.upload(ptr, &[1u64]);
+            graph::destroy(stream::end_capture(stream).unwrap()).unwrap();
+            (empty, rejected)
+        };
+        empty?;
+        assert_eq!(rejected.unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(raw_exec_counters(), before);
+        // SAFETY: the resident allocation holds one u64 through completion.
+        unsafe { exec.upload(ptr, &[2u64])? };
+        let mut out = [0u64];
+        // SAFETY: the destination holds the single element being read.
+        unsafe { exec.download(&mut out, ptr)? };
+        assert_eq!(out, [2]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA for short-lived raw upload sources"]
+fn raw_upload_consumes_host_input_before_return_even_on_early_exit() {
+    let mut engine = backend();
+    // A non-power-of-two region also exercises writes at an interior address.
+    const N: usize = 131_073;
+    const BYTES: usize = N * size_of::<u32>();
+    let buffer = with_kernel_exec(&mut engine, "upload.alloc", |exec| {
+        exec.alloc_bytes(2 * BYTES)
+    })
+    .unwrap();
+    // Use distinct values so the second scope cannot pass on stale data.
+    for (wait, first) in [(true, 11u32), (false, 51)] {
+        let before = raw_exec_counters();
+        let write = |exec: &mut RawExec<'_, '_>| -> tenferro_tensor::Result<()> {
+            let dst = exec.ptr(&buffer)?;
+            let mut words = vec![first; N];
+            // SAFETY: each write covers one half of the resident allocation.
+            // The host words are ready before each call and can be reused on return.
+            unsafe {
+                exec.upload(dst, &words)?;
+                words.fill(first + 1);
+                exec.upload(dst + BYTES as u64, &words)?;
+                words.fill(first + 2);
+                exec.upload(dst + BYTES as u64, &words)?;
+                words.fill(first + 3);
+                exec.upload(dst, &words[..0])?;
+            }
+            drop(std::hint::black_box(words));
+            Err(tenferro_tensor::Error::runtime_state(
+                "upload.write",
+                "intentional early exit",
+            ))
+        };
+        let result = if wait {
+            with_kernel_exec(&mut engine, "upload.write", write)
+        } else {
+            // SAFETY: the buffer and engine survive through the following
+            // same-stream read and synchronization even on submission error.
+            unsafe { enqueue_raw_exec(&mut engine, "upload.enqueue", write) }
+        };
+        let sent = raw_exec_counters() - before;
+        let mut out = vec![0u32; 2 * N];
+        with_kernel_exec(&mut engine, "upload.read", |exec| {
+            // SAFETY: the output holds both adjacent regions.
+            unsafe { exec.download(&mut out, exec.ptr(&buffer)?) }
+        })
+        .unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("intentional early exit"),
+            "{error}"
+        );
+        assert!(out[..N].iter().all(|&word| word == first));
+        assert!(out[N..].iter().all(|&word| word == first + 2));
+        assert_eq!(
+            sent,
+            RawExecCounters {
+                upload_calls: 3,
+                upload_bytes: (3 * BYTES) as u64,
+                scopes: 1,
+                synchronizations: u64::from(wait),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            raw_exec_counters() - before,
+            RawExecCounters {
+                download_calls: 1,
+                download_bytes: (2 * BYTES) as u64,
+                scopes: 2,
+                synchronizations: sent.synchronizations + 2,
+                ..sent
+            }
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA for repeated waiting FP64 uploads"]
+fn raw_upload_retains_distinct_fp64_sources_across_waiting_scopes() {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    // Split the first MiB at an odd element offset. The first 17 writes
+    // occupy exactly 16 MiB, then one more crosses that staging boundary.
+    const N: usize = 131_072;
+    let mut lengths = [N; 18];
+    lengths[0] = N / 2 - 1;
+    lengths[1] = N / 2 + 1;
+    lengths[17] = 8193;
+    let bytes = (lengths.iter().sum::<usize>() * size_of::<f64>()) as u64;
+    let calls = lengths.len() as u64;
+    let mut engine = backend();
+    // Warm twice, exit early, unwind the owner of the host slice, clear
+    // the engine cache, then exercise a cold submission again.
+    for round in 0..6 {
+        let value =
+            |slot: usize, index: usize| (1 + (round * lengths.len() + slot) * N + index) as f64;
+        let mut buffers = Vec::with_capacity(lengths.len());
+        let before = raw_exec_counters();
+        let sent = with_kernel_exec(&mut engine, "upload.reuse", |exec| {
+            // An unwind escaping the raw scope poisons the provider runtime.
+            // Catch only the deliberate one, after it has dropped the source.
+            struct DropSource;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut host = vec![0.; N];
+                for (slot, &len) in lengths.iter().enumerate() {
+                    for (i, x) in host[..len].iter_mut().enumerate() {
+                        *x = value(slot, i);
+                    }
+                    buffers.push(exec.upload_f64(&host[..len])?);
+                    host[..len].fill(-1.);
+                    std::hint::black_box(&host[..len]);
+                }
+                if round == 2 {
+                    return Err(tenferro_tensor::Error::runtime_state(
+                        "upload.reuse",
+                        "intentional early exit",
+                    ));
+                }
+                if round == 3 {
+                    resume_unwind(Box::new(DropSource));
+                }
+                Ok(())
+            }));
+            match result {
+                Ok(status) => status,
+                Err(payload) if payload.is::<DropSource>() => Ok(()),
+                Err(payload) => resume_unwind(payload),
+            }
+        });
+        if round == 2 {
+            assert!(sent
+                .unwrap_err()
+                .to_string()
+                .contains("intentional early exit"));
+        } else {
+            sent.unwrap();
+        }
+        let writes = RawExecCounters {
+            upload_calls: calls,
+            upload_bytes: bytes,
+            synchronizations: 1,
+            scopes: 1,
+            ..Default::default()
+        };
+        assert_eq!(raw_exec_counters() - before, writes);
+        if round == 4 {
+            engine.clear_vendor_resources();
+            assert_eq!(engine.vendor_resource_stats().entries, 0);
+        }
+        assert_eq!(buffers.len(), lengths.len());
+        with_kernel_exec(&mut engine, "upload.reuse.read", |exec| {
+            let mut out = vec![0.; N];
+            for (slot, (buffer, &len)) in buffers.iter().zip(&lengths).enumerate() {
+                assert_eq!(buffer.byte_len(), len * size_of::<f64>());
+                // SAFETY: the full FP64 allocation remains live through download.
+                unsafe { exec.download(&mut out[..len], exec.ptr(buffer)?)? };
+                // These are exact integer payloads copied without arithmetic.
+                assert!(
+                    out[..len]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &x)| x == value(slot, i)),
+                    "round={round} slot={slot}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            raw_exec_counters() - before,
+            RawExecCounters {
+                download_calls: calls,
+                download_bytes: bytes,
+                synchronizations: calls + 2,
+                scopes: 2,
+                ..writes
+            }
+        );
+    }
 }
 
 #[test]

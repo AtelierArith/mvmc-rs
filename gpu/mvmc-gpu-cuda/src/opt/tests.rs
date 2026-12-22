@@ -1,5 +1,5 @@
 use super::*;
-use tenferro_ext::raw_exec::raw_exec_counters;
+use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 
 fn l128_input() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1284,16 +1284,21 @@ fn full_f64_upload_round_trips_across_raw_scopes() {
         let input: Vec<_> = (0..n).map(|i| (f64::from(i) - 11.) / 64.).collect();
         let before = raw_exec_counters();
         let data = with_raw_exec(&mut engine, "test.upload_f64.write", |exec| {
-            // SAFETY: input remains borrowed until the scope synchronizes.
-            unsafe { exec.upload_f64(&input) }
+            exec.upload_f64(&input)
         })
         .unwrap();
         let traffic = raw_exec_counters() - before;
         assert_eq!(data.byte_len(), std::mem::size_of_val(input.as_slice()));
-        assert_eq!(traffic.upload_calls, u64::from(n != 0));
-        assert_eq!(traffic.upload_bytes, data.byte_len() as u64);
-        assert_eq!(traffic.download_calls, 0);
-        assert_eq!(traffic.synchronizations, 1);
+        assert_eq!(
+            traffic,
+            RawExecCounters {
+                upload_calls: u64::from(n != 0),
+                upload_bytes: data.byte_len() as u64,
+                synchronizations: 1,
+                scopes: 1,
+                ..Default::default()
+            }
+        );
 
         let mut output = vec![f64::NAN; input.len()];
         with_raw_exec(&mut engine, "test.upload_f64.read", |exec| {
@@ -1303,6 +1308,16 @@ fn full_f64_upload_round_trips_across_raw_scopes() {
             unsafe { exec.download(&mut output, ptr) }
         })
         .unwrap();
+        assert_eq!(
+            raw_exec_counters() - before,
+            RawExecCounters {
+                download_calls: u64::from(n != 0),
+                download_bytes: data.byte_len() as u64,
+                synchronizations: 3,
+                scopes: 2,
+                ..traffic
+            }
+        );
         // No arithmetic occurs during either copy.
         close("FP64 round trip", &output, &input, 0., 0.);
     }
@@ -1346,8 +1361,7 @@ fn full_f64_upload_setup_timing() {
                         let data = if mode == 0 {
                             upload_into(exec, exec.alloc_f64(n)?, &input)?
                         } else {
-                            // SAFETY: input outlives every timed scope.
-                            unsafe { exec.upload_f64(&input)? }
+                            exec.upload_f64(&input)?
                         };
                         std::hint::black_box(data);
                     }
@@ -1356,9 +1370,16 @@ fn full_f64_upload_setup_timing() {
                 .unwrap();
                 let elapsed = start.elapsed();
                 let traffic = raw_exec_counters() - before;
-                assert_eq!(traffic.upload_calls, 16);
-                assert_eq!(traffic.upload_bytes, (16 * n * 8) as u64);
-                assert_eq!(traffic.synchronizations, 1);
+                assert_eq!(
+                    traffic,
+                    RawExecCounters {
+                        upload_calls: 16,
+                        upload_bytes: (16 * n * 8) as u64,
+                        synchronizations: 1,
+                        scopes: 1,
+                        ..Default::default()
+                    }
+                );
                 if round > 0 {
                     batches[mode].push(elapsed);
                 }

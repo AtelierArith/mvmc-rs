@@ -34,6 +34,7 @@ mod rng;
 pub use rng::DeviceRng;
 mod f64_linalg;
 mod status;
+mod upload;
 
 /// Traffic issued through `RawExec` on the calling host thread. These counters do
 /// not include transfers or implicit barriers inside CUDA libraries or the provider.
@@ -274,6 +275,7 @@ pub struct RawExec<'r, 's> {
     // Session::module mutates the scope's retirement keepalives. Restrict
     // that borrow to acquisition so callers can use multiple modules together.
     raw: RefCell<&'r mut Session<'s>>,
+    uploads: upload::HostUploads,
     modules: RefCell<Vec<StaticModule<'s>>>,
     identity: CudaRuntimeIdentity,
     context: driver_sys::CUcontext,
@@ -284,6 +286,8 @@ pub struct RawExec<'r, 's> {
 
 impl<'r, 's> RawExec<'r, 's> {
     /// CUDA stream handle, valid only inside this raw scope.
+    /// Raw sessions require exclusive use of the stream. In particular,
+    /// never start concurrent graph capture through an exported handle.
     pub fn stream_handle(&self) -> u64 {
         self.stream
     }
@@ -308,10 +312,10 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Create a dense FP64 buffer from a complete host slice. Only publish the
     /// tensor after the stream has accepted a write covering every element.
-    ///
-    /// # Safety
-    /// Keep the source alive and unchanged until the upload completes.
-    pub unsafe fn upload_f64(&self, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
+    /// The host slice can be reused as soon as this call returns. Reject
+    /// stream capture before allocating, even for the empty sentinel.
+    pub fn upload_f64(&self, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
+        let stream = self.upload_stream()?;
         if values.is_empty() {
             // The logical length is zero, but kernels still get a non-null
             // initialized sentinel. No host transfer is needed.
@@ -321,12 +325,12 @@ impl<'r, 's> RawExec<'r, 's> {
             .raw
             .borrow()
             .alloc_output_uninit::<f64>(&[values.len()])?;
-        // SAFETY: source lifetime is guaranteed by the caller. The allocation
-        // has exactly values.len() FP64 elements. The copy and all subsequent
+        // SAFETY: the allocation has exactly values.len() FP64 elements.
+        // The source is ready to read. The copy and all subsequent
         // uses are ordered on this session's stream. On submission failure
         // the uninitialized output is dropped without exposing its storage.
         let storage = unsafe {
-            self.upload(output.raw_ptr() as DevPtr, values)?;
+            self.submit_upload(output.raw_ptr() as DevPtr, values, stream)?;
             output.assume_init()?
         };
         Ok(DeviceBuffer {
@@ -467,26 +471,6 @@ impl<'r, 's> RawExec<'r, 's> {
         }
     }
 
-    /// Copy host data to `dst` in stream order. Pageable sources are staged
-    /// by the driver before this returns, so `data` may be dropped after.
-    ///
-    /// # Safety
-    ///
-    /// `dst` must have room for `data`.
-    pub unsafe fn upload<T: Copy>(&self, dst: DevPtr, data: &[T]) -> tenferro_tensor::Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: forwarded caller contract.
-        unsafe { driver::memcpy_htod_async(dst, data, self.stream as driver_sys::CUstream) }
-            .map_err(|error| driver_error("tenferro-ext::raw_exec::upload", error, None))?;
-        count(|c| {
-            c.upload_calls += 1;
-            c.upload_bytes += std::mem::size_of_val(data) as u64;
-        });
-        Ok(())
-    }
-
     /// Copy `src` into `out` after all enqueued work and wait for it.
     ///
     /// # Safety
@@ -561,17 +545,19 @@ impl<'r, 's> RawExec<'r, 's> {
     /// Block until every enqueued operation has completed.
     pub fn synchronize(&self) -> tenferro_tensor::Result<()> {
         count(|c| c.synchronizations += 1);
-        self.raw.borrow().synchronize()
+        self.raw.borrow().synchronize()?;
+        self.uploads.completed();
+        Ok(())
     }
 }
 
 /// Run `f` in one raw scope on the session's CUDA stream (see the module
 /// docs). Errors when the session is not a CUDA session.
 ///
-/// `f` must leave no work in flight that references memory it does not own
-/// past its return: end with [`RawExec::download`] or
-/// [`RawExec::synchronize`] (this function synchronizes again on success and
-/// on error, so retained buffers may be dropped by the caller afterwards).
+/// The scope attempts a final stream wait on success and error. A submission
+/// error takes precedence if both steps fail. Keep all queued operands alive
+/// through completion. [`RawExec::upload`] finishes reading its host inputs
+/// during the call, independently of that final wait.
 pub fn with_raw_exec<B, R>(
     session: &mut B,
     label: &'static str,
@@ -602,8 +588,8 @@ where
 /// The caller must retain every allocation used by queued operations until
 /// the same stream completes, including on error. Tenferro retains loaded
 /// modules through retirement. Keep the engine's vendor resources until
-/// queued BLAS and solver calls finish. Do not enqueue operations that depend on
-/// temporary host memory.
+/// queued BLAS and solver calls finish. [`RawExec::upload`] finishes reading
+/// the host source before it returns, even in this non-waiting scope.
 pub unsafe fn enqueue_raw_exec<B, R>(
     session: &mut B,
     label: &'static str,
@@ -672,6 +658,7 @@ where
             })?;
             let mut exec = RawExec {
                 raw: RefCell::new(raw),
+                uploads: Default::default(),
                 modules: RefCell::new(Vec::new()),
                 identity,
                 context,
@@ -681,14 +668,12 @@ where
             };
             count(|c| c.scopes += 1);
             let result = f(&mut exec);
-            if !wait {
-                return result;
-            }
-            let synced = exec.synchronize();
-            match result {
-                Ok(value) => synced.map(|()| value),
-                Err(error) => Err(error),
-            }
+            let completed = if wait {
+                exec.synchronize()
+            } else {
+                exec.defer_uploads()
+            };
+            result.and_then(|value| completed.map(|()| value))
         })
     })
     .ok_or_else(|| backend(label, "CUDA execution session required"))?
@@ -788,8 +773,7 @@ impl ArenaBuilder {
     pub fn upload(self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<DeviceBuffer> {
         let buffer = exec.alloc(self.data.len())?;
         let ptr = exec.ptr(&buffer)?;
-        // SAFETY: the buffer holds exactly `data.len()` floats; pageable
-        // uploads are staged before returning, so `data` may be dropped.
+        // SAFETY: the buffer holds exactly `data.len()` ready host floats.
         unsafe { exec.upload(ptr, &self.data)? };
         exec.synchronize()?;
         Ok(buffer)

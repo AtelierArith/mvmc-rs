@@ -534,8 +534,7 @@ impl Measurement {
             let twist = if let Some((indices, phases)) = &twist_tables {
                 Some(TwistBuffers {
                     indices: upload(exec, indices)?,
-                    // SAFETY: twist_tables lives across the synchronizing scope.
-                    phases: unsafe { exec.upload_f64(phases)? },
+                    phases: exec.upload_f64(phases)?,
                     count: twist_count,
                 })
             } else {

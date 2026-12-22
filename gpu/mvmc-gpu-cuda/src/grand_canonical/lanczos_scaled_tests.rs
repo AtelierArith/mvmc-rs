@@ -85,8 +85,7 @@ fn check_scaled_phase(case: &str) {
         let mut result = [0f64; 3];
         with_kernel_exec(&mut engine, "gc.pl.scaled_phase", |exec| {
             let module = crate::load_module(exec, &source, KERNELS)?;
-            // SAFETY: the immutable model outlives this synchronizing scope.
-            let packed = unsafe { exec.upload_f64(&model.model)? };
+            let packed = exec.upload_f64(&model.model)?;
             let table = exec.alloc_f64(9 * states)?;
             let errors = exec.alloc_f64(3 * states)?;
             let before = raw_exec_counters();

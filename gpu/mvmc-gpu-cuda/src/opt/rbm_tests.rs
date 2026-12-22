@@ -956,7 +956,7 @@ fn resident_rbm_repeated_sites_use_one_hop() {
                 for (dst, &src) in a.chunks_exact_mut(lanes).zip(x) {
                     dst[0] = src;
                 }
-                upload_f64(exec, &a)
+                exec.upload_f64(&a)
             };
             // Up at 0,3 and down at 1,2. Site 1 contributes zero charge.
             // Adding or subtracting its coupling in a spurious intermediate
@@ -982,8 +982,8 @@ fn resident_rbm_repeated_sites_use_one_hop() {
             wt[2 * lanes] = 2f64.powi(54);
             wt[3 * lanes] = 0.25;
             wt[4 * lanes] = 0.5;
-            let weights = upload_f64(exec, &wt)?;
-            let theta = upload_f64(exec, &wt[..lanes])?;
+            let weights = exec.upload_f64(&wt)?;
+            let theta = exec.upload_f64(&wt[..lanes])?;
             // Pairing submatrix for the occupied slots is I₂, hence
             // Pf([0,I;-I,0])=-1 and inverse [0,-I;I,0].
             let mut slater = [0.; 64];
