@@ -1,6 +1,6 @@
 //! CUDA initialization and transfer checks for the interval sampler (#1162).
 use super::*;
-use tenferro_ext::raw_exec::raw_exec_counters;
+use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 #[test]
@@ -49,6 +49,7 @@ fn fresh_interval_buffers_use_zeroed_storage_and_only_upload_supplied_tables() {
         };
         assert_eq!((traffic.upload_calls, traffic.upload_bytes), expected);
         assert_eq!((traffic.download_calls, traffic.synchronizations), (0, 1));
+        assert_eq!(traffic.scopes, 1);
         with_raw_exec(&mut backend, "test.interval.initial", |exec| {
             // SAFETY: two i32s per counter, table sizes in FP64 lanes.
             unsafe {
@@ -268,6 +269,7 @@ fn interval_host_checks_every_uploaded_slice_and_spin_occupancy() {
             IntervalHost { inv: &[0.; 9], ..h },
             IntervalHost { pf: &[1.], ..h },
             IntervalHost { slater: &[], ..h },
+            IntervalHost { weights: &[], ..h },
             IntervalHost {
                 weights: &[1.; 2],
                 ..h
@@ -291,6 +293,7 @@ fn interval_host_checks_every_uploaded_slice_and_spin_occupancy() {
                 ..h
             },
             IntervalHost { params: &[1.], ..h },
+            IntervalHost { params: &[], ..h },
         ] {
             assert!(validate(&invalid).is_err());
         }
@@ -355,6 +358,73 @@ fn interval_rebuild_checks_complex_lanes_and_accepts_backflow_and_empty_inputs()
         source,
     )
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA; exact FP64 lanes and initialized interval sentinels"]
+fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let (g, h) = bounds_fixture();
+    let g = IntervalGeometry {
+        ngutz: 0,
+        nproj: 0,
+        ..g
+    };
+    let table = std::array::from_fn::<_, 32, _>(|i| i as f64 - 16.);
+    for complex in [false, true] {
+        let lanes = 1 + usize::from(complex);
+        // An omitted parameter table and a supplied one-element placeholder
+        // have the same logical device length, but only the latter transfers.
+        for (slater, params) in [
+            (&table[..16 * lanes], &[][..]),
+            (&[][..], &[3.5][..]),
+            (&[][..], &[][..]),
+        ] {
+            let host = IntervalHost {
+                ele: h.ele,
+                inv: &[],
+                pf: &[],
+                slater,
+                weights: &[2., -3.][..lanes],
+                gutz: &[],
+                jast: &[],
+                params,
+            };
+            let before = raw_exec_counters();
+            let s =
+                IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, complex).unwrap();
+            // Four electron slots and eight occupancy words contribute
+            // 48 bytes. Only the nonempty FP64 inputs add transfers.
+            assert_eq!(
+                raw_exec_counters() - before,
+                RawExecCounters {
+                    upload_calls: 3 + u64::from(!slater.is_empty()) + u64::from(!params.is_empty()),
+                    upload_bytes: 48 + 8 * (slater.len() + lanes + params.len()) as u64,
+                    scopes: 1,
+                    synchronizations: 1,
+                    ..Default::default()
+                }
+            );
+            with_raw_exec(&mut backend, "test.interval.inputs", |exec| {
+                for (buffer, input) in [
+                    (&s.slater, slater),
+                    (&s.weights, host.weights),
+                    (&s.params, params),
+                ] {
+                    let expected = if input.is_empty() { &[0.][..] } else { input };
+                    assert_eq!(buffer.byte_len(), std::mem::size_of_val(expected));
+                    let ptr = exec.ptr(buffer)?;
+                    assert_ne!(ptr, 0);
+                    let mut actual = vec![f64::NAN; expected.len()];
+                    // SAFETY: the exact FP64 extent was checked above.
+                    unsafe { exec.download(&mut actual, ptr)? };
+                    assert_eq!(actual, expected); // copies and zero-filled storage
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
 }
 
 #[test]
