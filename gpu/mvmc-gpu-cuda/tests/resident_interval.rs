@@ -464,26 +464,33 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     let mut owner = CudaEngine::open(device).unwrap();
     let mut foreign = CudaEngine::open(device).unwrap();
     let before = owner.runtime().stats().unwrap().live_allocations;
-    let (mut rng, mut tape, values) = with_raw_exec(&mut owner, "tensor.alloc", |exec| {
-        Ok((
-            DeviceRng::new(exec, 42)?,
-            exec.alloc_bytes(17)?,
-            exec.alloc_f64(2)?,
-        ))
-    })
-    .unwrap();
+    let (mut rng, mut tape, values, shaped, sentinel) =
+        with_raw_exec(&mut owner, "tensor.alloc", |exec| {
+            Ok((
+                DeviceRng::new(exec, 42)?,
+                exec.alloc_bytes(17)?,
+                exec.alloc_f64(2)?,
+                exec.alloc_f64_tensor(&[2, 1])?,
+                exec.alloc(0)?,
+            ))
+        })
+        .unwrap();
     assert_eq!(
         owner.runtime().stats().unwrap().live_allocations,
-        before + 2
+        before + 4
     );
     assert_eq!(tape.byte_len(), 17);
+    assert_eq!(shaped.byte_len(), values.byte_len());
+    assert!(sentinel.is_empty());
 
     with_raw_exec(&mut foreign, "tensor.foreign", |exec| {
         let mut foreign_tape = exec.alloc_bytes(16)?;
-        assert_eq!(
-            exec.ptr(&values).unwrap_err().kind(),
-            ErrorKind::RuntimeState
-        );
+        for buffer in [&values, &shaped, &tape, &sentinel] {
+            assert_eq!(
+                exec.ptr(buffer).unwrap_err().kind(),
+                ErrorKind::RuntimeState
+            );
+        }
         assert!(rng.fill_u32(exec, &mut tape, 4).is_err());
         assert!(rng.fill_u32(exec, &mut foreign_tape, 4).is_err());
         Ok(())
@@ -491,6 +498,8 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     .unwrap();
 
     with_raw_exec(&mut owner, "tensor.write", |exec| {
+        assert_ne!(exec.ptr(&sentinel)?, 0);
+        assert_ne!(exec.ptr(&shaped)?, exec.ptr(&values)?);
         rng.fill_u32(exec, &mut tape, 4)?;
         // SAFETY: the allocation has two f64 elements; the raw scope synchronizes.
         unsafe { exec.upload(exec.ptr(&values)?, &[0.5_f64, -1.25]) }
@@ -508,7 +517,7 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     .unwrap();
     assert_eq!(actual, [0.5, -1.25]);
     assert!(words.iter().any(|&word| word != 0));
-    drop((values, tape));
+    drop((values, tape, shaped, sentinel));
     assert_eq!(owner.runtime().stats().unwrap().live_allocations, before);
 
     const SOURCE: &str = r#"extern "C" __global__ void retain_test_module() {}"#;

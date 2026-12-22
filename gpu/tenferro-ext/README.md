@@ -84,10 +84,12 @@ The [CUDA gate](../../scripts/run_cuda_gate.sh) exercises the device tests.
   readback after clearing the cache.
 * SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
   fallback handles unsupported or unavailable contraction backends.
-* `DeviceBuffer` — tenferro-owned resident tensors with a logical byte length for
-  the raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
-  Each session validates the tensor allocation before passing its address to a
-  kernel. Tenferro orders deallocation on the same stream.
+* `DeviceBuffer` stores a tenferro `Tensor` and a logical byte length for the
+  raw kernel ABI. Opaque bytes and cuRAND UInt32 words use aligned i32 backing.
+  `RawExec::ptr` borrows the typed storage for validation in the current session.
+  Only an explicit FP64 shape can be a contraction operand. Passing the owned
+  tensor as the destination lets CUDA write the product directly into it.
+  Tenferro orders deallocation on the same stream.
 * `ArenaBuilder` — aligned host staging for resident weight uploads.
 * `DeviceRng` — one cuRAND library generator per owner, retaining its CUDA context
   and generating UInt32 tapes on the captured stream without host staging (#560).
