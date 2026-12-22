@@ -292,6 +292,11 @@ where
         + PfafOne
         + BlasScalar,
 {
+    // Only a pivot with two subnormal components needs a correction
+    // before the product rounds a true overflow down to MAX (#1458).
+    if T::has_tiny_pivot(vt) {
+        return solve_sktd_direct(vt, b, c, T::pivot_quotient);
+    }
     forward_julia_style(vt, b, c);
     backward_julia_style(vt, b, c);
 }
@@ -376,21 +381,24 @@ fn solve_sktd_direct<T: BlasScalar>(
 ) {
     let n = b.n();
     for j in 0..n {
-        c.set(1, j, divide(b.get(0, j), -vt[0]));
+        // Retain the preceding numerator for a signed unit over a
+        // subnormal pivot. Its rounded reciprocal can overflow on
+        // multiplication where the direct quotient remains finite.
+        let mut numerator = b.get(0, j);
+        c.set(1, j, divide(numerator, -vt[0]));
         for i in (2..n).step_by(2) {
-            c.set(
-                i + 1,
-                j,
-                divide(b.get(i, j) - c.get(i - 1, j) * vt[i - 1], -vt[i]),
-            );
+            let product = c
+                .get(i - 1, j)
+                .pivot_product(numerator, -vt[i - 2], vt[i - 1]);
+            numerator = b.get(i, j) - product;
+            c.set(i + 1, j, divide(numerator, -vt[i]));
         }
-        c.set(n - 2, j, divide(b.get(n - 1, j), vt[n - 2]));
+        numerator = b.get(n - 1, j);
+        c.set(n - 2, j, divide(numerator, vt[n - 2]));
         for i in (1..n - 2).rev().step_by(2) {
-            c.set(
-                i - 1,
-                j,
-                divide(b.get(i, j) + c.get(i + 1, j) * vt[i], vt[i - 1]),
-            );
+            let product = c.get(i + 1, j).pivot_product(numerator, vt[i + 1], vt[i]);
+            numerator = b.get(i, j) + product;
+            c.set(i - 1, j, divide(numerator, vt[i - 1]));
         }
     }
 }

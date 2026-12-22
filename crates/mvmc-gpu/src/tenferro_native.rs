@@ -29,6 +29,8 @@
 
 use std::marker::PhantomData;
 
+use num_complex::Complex64;
+use pfapack::julia_complex::{subnormal_quotient, subnormal_unit_divisor};
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{Diag, LinalgOps, TriangularSolveOptions, Uplo};
 use tenferro_runtime::CoreOps;
@@ -40,6 +42,10 @@ use tenferro_tensor::{
 use crate::{BatchOutput, Error, PfScalar, PlaneStatus};
 
 type R<X> = tenferro_tensor::Result<X>;
+
+// Only the signed-unit entries of a row over a subnormal pivot need
+// their exact divisor for the next row. Ordinary batches allocate nothing.
+type TinyReciprocals = Vec<(usize, Complex64)>;
 
 struct Ops<'a, T: PfScalar> {
     sess: &'a mut dyn Engine,
@@ -343,6 +349,39 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     // ----- stage 3: inverse ----------------------------------------------------------------
 
+    // Keep the tenferro row division. Its scaled Smith numerator or
+    // denominator can still lose the last finite quotient (#1458).
+    fn divide_row(
+        &mut self,
+        rhs: &Tensor,
+        pivot: &Tensor,
+        tiny: &mut TinyReciprocals,
+    ) -> R<Tensor> {
+        tiny.clear();
+        let mut result = self.div(rhs, pivot)?;
+        if T::IS_COMPLEX {
+            for (q, &z) in pivot.as_slice::<Complex64>()?.iter().enumerate() {
+                if z.re.is_subnormal() && z.im.is_subnormal() {
+                    // [1, n, P] column-major rows are contiguous within a plane.
+                    let span = q * self.n..(q + 1) * self.n;
+                    let src = &rhs.as_slice::<Complex64>()?[span.clone()];
+                    let dst = &mut result.as_slice_mut::<Complex64>()?[span];
+                    for (j, (&a, b)) in src.iter().zip(dst).enumerate() {
+                        if let Some(value) = subnormal_quotient(a, z) {
+                            *b = value;
+                            if let Some(w) =
+                                subnormal_unit_divisor(a, z).filter(|_| value.is_finite())
+                            {
+                                tiny.push((q * self.n + j, w));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// One row of the skew-tridiagonal solve, across all columns and planes.
     fn solve_row(
         &mut self,
@@ -351,10 +390,20 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         edge: &Tensor,
         pivot: &Tensor,
         combine: fn(&mut Self, &Tensor, &Tensor) -> R<Tensor>,
+        tiny: &mut TinyReciprocals,
     ) -> R<Tensor> {
-        let product = self.mul(previous, edge)?;
+        let mut product = self.mul(previous, edge)?;
+        if !tiny.is_empty() {
+            let edges = edge.as_slice::<Complex64>()?;
+            let values = product.as_slice_mut::<Complex64>()?;
+            for &(i, divisor) in tiny.iter() {
+                if let Some(value) = subnormal_quotient(edges[i / self.n], divisor) {
+                    values[i] = value;
+                }
+            }
+        }
         let numerator = combine(self, b, &product)?;
-        let result = self.div(&numerator, pivot)?;
+        let result = self.divide_row(&numerator, pivot, tiny)?;
         if numerator.as_slice::<T>()?.iter().all(|v| v.finite()) {
             return Ok(result);
         }
@@ -393,22 +442,30 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let row = |ops: &mut Self, i: usize| ops.sl(&mm, &[i, 0, 0], &[i + 1, n, p]);
         let mut rows: Vec<Option<Tensor>> = (0..n).map(|_| None).collect();
         let b0 = row(self, 0)?;
+        let mut tiny = TinyReciprocals::new();
         // Forward denominators are the unnegated superdiagonal entries.
-        rows[1] = Some(self.div(&b0, &entries[0])?);
+        rows[1] = Some(self.divide_row(&b0, &entries[0], &mut tiny)?);
         for i in (2..n).step_by(2) {
             let bi = row(self, i)?;
             let previous = rows[i - 1].as_ref().expect("odd row computed");
-            rows[i + 1] =
-                Some(self.solve_row(&bi, previous, &vt[i - 1], &entries[i], Self::sub)?);
+            rows[i + 1] = Some(self.solve_row(
+                &bi,
+                previous,
+                &vt[i - 1],
+                &entries[i],
+                Self::sub,
+                &mut tiny,
+            )?);
         }
         let bl = row(self, n - 1)?;
-        rows[n - 2] = Some(self.div(&bl, &vt[n - 2])?);
+        rows[n - 2] = Some(self.divide_row(&bl, &vt[n - 2], &mut tiny)?);
         let mut i = n as isize - 3;
         while i >= 1 {
             let iu = i as usize;
             let bi = row(self, iu)?;
             let previous = rows[iu + 1].as_ref().expect("even row computed");
-            rows[iu - 1] = Some(self.solve_row(&bi, previous, &vt[iu], &vt[iu - 1], Self::add)?);
+            rows[iu - 1] =
+                Some(self.solve_row(&bi, previous, &vt[iu], &vt[iu - 1], Self::add, &mut tiny)?);
             i -= 2;
         }
         let refs: Vec<&Tensor> = rows

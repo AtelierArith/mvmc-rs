@@ -924,3 +924,87 @@ failure and subsequent chain from direct comparison. Check the report
 against the equivalent compact or clean C control, and the raw term count
 against the original C coefficient pass. The near cases retain the C
 failure and RNG checks. No magnitude threshold defines an exact zero.
+
+### Subnormal complex pivot reciprocals (#1458)
+
+For the 2×2 skew matrix with upper entry `z = x + i y`, the Pfaffian
+equals `z` and the sampler stores `1/z` in the same position of
+`−A⁻¹`. Take `x = 2^-1024`. The real part of the reciprocal is
+`2^1024 / (1 + (y/x)^2)`. The binary64 overflow midpoint is
+`2^1024 (1 − 2^-54)`. At `y = 2^-1051` the real part lies just above
+that midpoint. Adding a single subnormal step `2^-1074` to `y`
+moves it below the midpoint, where it rounds to the largest finite
+binary64 number. Rounding the denominator first can lose that step.
+
+The [C 1.5.0 reproducer](https://github.com/tmisawa/Julia-mVMC/issues/153)
+on Linux x86_64 with GCC 13.3 and OpenBLAS 0.3.26 returned INFO=0 and
+the correct Pfaffian in both cases. At the finite neighbor, a binary128
+reference rounded to `(0x1.fffffffffffffp+1023, −0x1.000002p+997)`.
+The first division in `ltl2inv/invert.tcc:18` returned infinity in the
+real component. The triangular product then yielded NaNs, which
+`matrix.c:101–111` did not reject with INFO=0. At `y = 2^-1050`
+the C result agreed with the finite reference.
+
+Exclude the erroneous inverse and its success status from C parity.
+For pivots with two nonzero subnormal components, multiply both by
+`2^1022` and keep the rounding residuals of the squared norm, the
+numerator dot products and the two divisions before rescaling.
+Test the signed inverse products
+against one within eight epsilons at unit scale. Test true overflow
+separately, including the real-axis control. Keep the original
+factorization, Pfaffian and error conventions.
+
+The opposite rounding error occurs in colmat 0.36.0. In units of
+`2^-1074`, take `X = 1110136026483235`, `Y = 132287760220397` and
+`z = X − i Y` in those units. Write `S = X² + Y²` and `M = max(X, Y)`.
+The larger reciprocal component rounds to infinity exactly when
+`S ≤ (M << 50) + (S >> 54)` using integer shifts. The reported
+component was finite at this input. Increasing `Y` by one gives a
+truly finite answer. Test both sides including the exchange of axes.
+
+On the CPU, retain colmat's `pfaffian_inverse` and tenferro's tensor
+division. For a row whose only nonzero entry is `A[i,j]`, the identity
+`(A B)[i,i] = 1` fixes `B[j,i] = 1/A[i,j]`. Check this reciprocal
+before accepting the inverse when both components of the pivot are
+subnormal. A second neighbor removes that constraint. A rejected
+colmat result leaves the original upper triangle available to the
+scalar solver.
+
+For a 4×4 skew tridiagonal matrix with upper entries `z, p, 1`, the
+inverse has `B[1,0] = 1/z` and `B[3,0] = p/z`. At the finite neighbor
+above, both `p = i` and `p = −i` have finite quotients. For
+`p = 1 ± i d`, `d = 2^-29` and `r = y/x`, the dominant component is
+`2^1024 (1 ± dr) / (1 + r²)`. The plus sign crosses the overflow
+midpoint. Multiplying by the rounded reciprocal can hide this overflow,
+while a rounded Smith denominator can reject the finite minus case.
+The same test applies after rotation by `i`.
+
+An integer comparison identifies the last finite numerator independently.
+Write `z = (X + iY) 2^-1074`, `p = (a + ib) / D`, with integer
+`X, Y, a, b` and `D > 0`. Let `N = max(|aX+bY|, |bX−aY|)`.
+The largest quotient component rounds to a finite number exactly when
+`N × 2^104 < D (X² + Y²) (2^54 − 1)`. With `X = 2^50`, `Y = 2^23 + 1`
+and real numerator component one, the first overflowing positive
+imaginary component has binary64 bits `0x3cdfffffdfe00040`. Its
+immediate predecessor still gives a finite quotient. At the two
+rounded candidates adjacent to the overflow midpoint, compare the
+scaled products with an exact floating-point expansion. A tie rounds
+to infinity.
+
+Correct the scalar, FSZ and tenferro row quotients only for such
+two-component subnormal divisors and finite numerators with maximum
+absolute component in `[2^-54, 8]`. Outside that interval the quotient
+is either safely below overflow or necessarily overflows in at least
+one component. Preserve the original arithmetic there.
+
+In the opposite tridiagonal sweep, a division by a pivot can precede
+multiplication by the edge `p`. When that division has a signed real
+or imaginary unit numerator `u` and a finite result, carry the exact
+divisor `z/u` forward by one row. Use the same correction for
+`p/(z/u)` as for the direct quotient. This avoids both an overflowing
+`(1/z) × p` and cancellation in the small component. The regression
+uses binary64 bits `(000d1425b80eb980, 00000f9bef772450)` for `z`
+and `(400a284b701d7300, 3f8f37deee484854)` for `p`. The integer test
+above accepts this pair and rejects the next larger imaginary numerator.
+For the accepted pair, the imaginary component is
+`(bX − aY) × 2^1074 / (D (X² + Y²)) ≈ −2.1405828022694762 × 10^294`.

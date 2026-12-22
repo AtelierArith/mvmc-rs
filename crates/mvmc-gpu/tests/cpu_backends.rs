@@ -232,6 +232,154 @@ fn mixed_batch_preserves_bounded_pivot_ratios() {
 }
 
 #[test]
+fn subnormal_reciprocal_distinguishes_finite_neighbors_in_mixed_batches() {
+    use Complex64 as Z;
+    // Every other pivot is one. The first and last pairs exercise
+    // opposite directions of the skew-tridiagonal recurrence.
+    let x = f64::MIN_POSITIVE / 4.;
+    let edge = x * 2_f64.powi(-27);
+    let pivots = [
+        Z::new(x, edge.next_up()),
+        Z::new(-edge, x),
+        Z::new(edge.next_up(), -x),
+        Z::new(-x, edge),
+        Z::new(x, 2. * edge),
+        Z::ONE,
+    ];
+    for (n, k) in [(2, 0), (6, 0), (6, 2), (64, 62)] {
+        let mut a = vec![Z::ZERO; n * n * pivots.len()];
+        for (plane, z) in a.chunks_exact_mut(n * n).zip(pivots) {
+            for i in 0..n - 1 {
+                let value = if i == k {
+                    z
+                } else if i % 2 == 0 {
+                    Z::ONE
+                } else {
+                    Z::from(0.5)
+                };
+                plane[i + (i + 1) * n] = value;
+                plane[i + 1 + i * n] = -value;
+            }
+        }
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, &a, n, 3, 2).unwrap();
+            for (q, (&z, inv)) in pivots.iter().zip(out.inv.chunks_exact(n * n)).enumerate() {
+                let tag = (backend, n, k, q);
+                let bound = 4. * f64::EPSILON * z.norm().max(f64::MIN_POSITIVE);
+                assert!((out.pf[q] - z).norm() <= bound, "{tag:?}");
+                if q == 1 || q == 3 {
+                    assert_eq!(out.status[q], PlaneStatus::NonFinite, "{tag:?}");
+                    assert!(inv.iter().all(|&v| v == Z::ZERO));
+                } else {
+                    assert_eq!(out.status[q], PlaneStatus::Ok, "{tag:?}");
+                    assert!(inv.iter().all(|v| v.is_finite()));
+                    for r in [inv[k + 1 + n * k], -inv[k + n * (k + 1)]] {
+                        // The two signed diagonal products of A A^-1.
+                        assert!((z * r - Z::ONE).norm() <= 8. * f64::EPSILON, "{tag:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_pivot_distinguishes_mixed_quotient_overflow_in_both_backends() {
+    use Complex64 as Z;
+    // For upper tridiagonal entries z,p,1 the inverse has B10=1/z,
+    // B30=p/z. With r=Im(z)/Re(z), the dominant component for p=1±id
+    // is 2^1024 (1±dr)/(1+r²). Only the plus sign rounds to infinity.
+    let x = f64::MIN_POSITIVE / 4.;
+    let z = Z::new(x, (x * 2_f64.powi(-27)).next_up());
+    let d = 2_f64.powi(-29);
+    let edge = f64::from_bits(0x3cdf_ffff_dfe0_0040);
+    let cases = [
+        (Z::I, true),
+        (Z::new(1., d), false),
+        (Z::new(d, 1.), true),
+        (-Z::I, true),
+        (Z::new(-d, 1.), false),
+        (Z::new(1., -d), true),
+        (Z::new(1., edge.next_down()), true),
+        (Z::new(1., edge), false),
+    ];
+    let mut input = vec![Z::ZERO; 16 * cases.len()];
+    for (plane, (p, _)) in input.as_chunks_mut::<16>().0.iter_mut().zip(cases) {
+        for (i, v) in [z, p, Z::ONE].into_iter().enumerate() {
+            plane[i + (i + 1) * 4] = v;
+            plane[i + 1 + i * 4] = -v;
+        }
+    }
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        let out = pfaffian_inverse_batched(&backend, &input, 4, 4, 2).unwrap();
+        for (q, (p, ok)) in cases.into_iter().enumerate() {
+            let b = &out.inv[q * 16..(q + 1) * 16];
+            assert!((out.pf[q] - z).norm() <= f64::from_bits(1));
+            if ok {
+                assert_eq!(out.status[q], PlaneStatus::Ok, "{backend:?} p={p:?}");
+                // Multiply back at unit scale to test both signs of each quotient.
+                for (r, want) in [(b[1], Z::ONE), (-b[4], Z::ONE), (b[3], p), (-b[12], p)] {
+                    assert!(
+                        (z * r - want).norm() <= 8. * f64::EPSILON,
+                        "{backend:?} p={p:?}"
+                    );
+                }
+            } else {
+                assert_eq!(out.status[q], PlaneStatus::NonFinite, "{backend:?} p={p:?}");
+                assert!(b.iter().all(|&v| v == Z::ZERO));
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_pivot_keeps_the_reciprocal_product_in_both_triangles() {
+    use Complex64 as Z;
+    // The integer comparison in NUMERICAL_COMPARISONS gives consecutive
+    // finite and overflowing quotients. Rounding 1/z first makes (1/z)*p
+    // overflow for both. Reverse the three entries to exercise both sweeps.
+    let z = Z::new(
+        f64::from_bits(0x000d_1425_b80e_b980),
+        f64::from_bits(0x0000_0f9b_ef77_2450),
+    );
+    let a = f64::from_bits(0x400a_284b_701d_7300);
+    let b = f64::from_bits(0x3f8f_37de_ee48_4854);
+    let p = Z::new(a, b);
+    let overflow = Z::new(a, b.next_up());
+    let cases = [
+        [z, p, Z::ONE],
+        [z, overflow, Z::ONE],
+        [Z::ONE, p, z],
+        [Z::ONE, overflow, z],
+    ];
+    let mut input = [Z::ZERO; 64];
+    for (plane, entries) in input.as_chunks_mut::<16>().0.iter_mut().zip(cases) {
+        for (i, v) in entries.into_iter().enumerate() {
+            plane[i + (i + 1) * 4] = v;
+            plane[i + 1 + i * 4] = -v;
+        }
+    }
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        let out = pfaffian_inverse_batched(&backend, &input, 4, 2, 2).unwrap();
+        for (q, inv) in out.inv.as_chunks::<16>().0.iter().enumerate() {
+            assert!((out.pf[q] - z).norm() <= f64::from_bits(1));
+            if q % 2 == 0 {
+                assert_eq!(out.status[q], PlaneStatus::Ok, "{backend:?} q={q}");
+                // The small component is a cancellation. Test it independently
+                // against (Im(p)*X - Re(p)*Y) * 2^1074 / (X² + Y²).
+                let expected = -2.1405828022694762e294;
+                for r in [inv[3], -inv[12]] {
+                    assert!((z * r - p).norm() <= 8. * f64::EPSILON * p.norm());
+                    assert!((r.im - expected).abs() <= 8. * f64::EPSILON * expected.abs());
+                }
+            } else {
+                assert_eq!(out.status[q], PlaneStatus::NonFinite, "{backend:?} q={q}");
+            }
+        }
+    }
+}
+
+#[test]
 fn cpu_pfapack_rejects_overflowing_inverse_with_finite_pfaffian() {
     // Pf = 2^-31, but the reciprocal scale of the paired pivot
     // makes |inv[2,3]| = 2^1031. Preserve Pf and clear the bad plane.

@@ -6,8 +6,9 @@ Monte Carlo steps run here.
 
 ## Reproduction
 
-Use Linux with Bash, Git, GNU coreutils, GCC, G++, gfortran and the LP64
-OpenBLAS development package. Run from the workspace root.
+Use Linux with Bash, Git, GNU coreutils, GCC with `__float128` support,
+G++, gfortran and the LP64 OpenBLAS development package. Run from the
+workspace root.
 
 ```sh
 git clone --depth 1 --branch v1.5.0 https://github.com/issp-center-dev/mVMC.git /tmp/mVMC-1.5.0
@@ -15,6 +16,7 @@ git -C /tmp/mVMC-1.5.0 submodule update --init -- src/pfapack
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 > /tmp/condition.txt
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --growth
 bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --support
+bash c_toolbox/pfaffian_condition/run.sh /tmp/mVMC-1.5.0 --reciprocal
 ```
 
 The driver verifies SHA-256 digests of the upstream sources in `SHA256SUMS`.
@@ -91,3 +93,29 @@ code, the Pfaffian against the forced product within 16 binary64 epsilons
 and the finiteness of the diagnostics. It records the residual separately
 so a corrected provider can produce zero. Normal Rust tests use the exact
 zeros and analytical cofactors.
+
+## Subnormal complex reciprocals (#1458)
+
+`--reciprocal` reproduces [Julia-mVMC#153](https://github.com/tmisawa/Julia-mVMC/issues/153)
+on a 2×2 skew matrix with upper entry `z = x + i y`, `x = 2^-1024`.
+`rot=1` replaces z by i z. The Pfaffian equals z and the stored negative
+inverse has `B01 = 1/z`. The probe computes `expected` in binary128 and
+rounds each component to binary64. `finite` and `valid_out` indicate
+whether both components of the reference and returned B01 respectively
+are finite. `status` is the upstream helper's return code.
+
+On the Linux toolchain above, all ten rows returned status 0 and the
+correct Pfaffian at both `-O2` and `-O0`. Both orientations gave these
+results.
+
+| y | finite | valid_out | Interpretation |
+|---|---:|---:|---|
+| `2^-1049`, `2^-1050` | 1 | 1 | Finite controls |
+| `2^-1051 + 2^-1074` | 1 | 0 | The largest component fits, but C returned NaNs |
+| `2^-1051`, 0 | 0 | 0 | True overflow, also returned as NaNs |
+
+The probe permits the reported failure at the affected neighbor and
+also accepts a corrected result. It checks the Pfaffian within one
+subnormal step on success and checks finite signed products `z B01`
+and `−z B10` against one within eight binary64 epsilons. A true
+overflow must give an error status or a nonfinite B01.

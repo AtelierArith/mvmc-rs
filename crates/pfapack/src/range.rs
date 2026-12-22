@@ -118,44 +118,64 @@ pub fn forced_pair_overflow<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usiz
 fn visit_singletons<T: ScaleScalar>(
     n: usize,
     upper: impl Fn(usize, usize) -> T,
-    mut visit: impl FnMut(usize, usize) -> bool,
+    mut visit: impl FnMut(usize, usize, [f64; 2]) -> bool,
 ) -> bool {
     if n < 2 || !n.is_multiple_of(2) || n.checked_mul(n).is_none() {
         return false;
     }
     // Reuse each adjacent edge as the next row's first candidate.
     // Only the endpoints of a dense matrix or chain need more reads.
-    let mut left = false;
+    let mut left = [0., 0.];
     'rows: for i in 0..n {
-        let mut first = if left { i - 1 } else { n };
-        left = i + 1 < n && upper(i, i + 1).scale_components() != [0., 0.];
-        if left {
+        let mut edge = left;
+        let mut first = if left != [0., 0.] { i - 1 } else { n };
+        left = if i + 1 < n {
+            upper(i, i + 1).scale_components()
+        } else {
+            [0., 0.]
+        };
+        if left != [0., 0.] {
             if first != n {
                 continue;
             }
             first = i + 1;
+            edge = left;
         }
         for j in 0..i.saturating_sub(1) {
-            if upper(j, i).scale_components() != [0., 0.] {
+            let value = upper(j, i).scale_components();
+            if value != [0., 0.] {
                 if first != n {
                     continue 'rows;
                 }
                 first = j;
+                edge = value;
             }
         }
         for j in i + 2..n {
-            if upper(i, j).scale_components() != [0., 0.] {
+            let value = upper(i, j).scale_components();
+            if value != [0., 0.] {
                 if first != n {
                     continue 'rows;
                 }
                 first = j;
+                edge = value;
             }
         }
-        if first == n || !visit(first, i) {
+        if first == n || !visit(first, i, edge) {
             return false;
         }
     }
     true
+}
+
+// (AB)ii = 1 forces B[first,i] = 1/A[i,first]. A rounded norm can
+// make colmat report MAX on a true overflow (#1458). Delay rejection
+// until publishing the inverse so a scaled retry can still recover Pf(A).
+#[inline]
+fn reciprocal_overflows([re, im]: [f64; 2]) -> bool {
+    re.is_subnormal()
+        && im.is_subnormal()
+        && !crate::julia_complex::reciprocal(Complex64::new(re, im)).is_finite()
 }
 
 #[inline]
@@ -177,6 +197,7 @@ fn restore_row<T: ScaleScalar>(inverse: &mut [T], n: usize, i: usize, k: usize) 
 /// constraints only after the solver's own failure and finite-result checks.
 pub struct InverseSupport {
     n: usize,
+    overflow: bool,
     // An empty vector means no off-diagonal corrections. Otherwise n marks free rows.
     only_column: Vec<usize>,
 }
@@ -190,7 +211,9 @@ impl InverseSupport {
     #[inline]
     pub fn from_upper<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usize) -> T) -> Option<Self> {
         let mut only_column = Vec::new();
-        visit_singletons(n, upper, |j, i| {
+        let mut overflow = false;
+        visit_singletons(n, upper, |j, i, edge| {
+            overflow |= reciprocal_overflows(edge);
             if n == 2 {
                 return true;
             }
@@ -203,17 +226,22 @@ impl InverseSupport {
             only_column[j] = i;
             true
         })
-        .then_some(Self { n, only_column })
+        .then_some(Self {
+            n,
+            overflow,
+            only_column,
+        })
     }
 
     /// Restore both triangles of a compact column-major inverse whose
     /// components the caller has **already** checked for finiteness.
-    /// Return false if the destination is too short. Either sign of the
+    /// Return false for a short destination or an overflowing forced
+    /// reciprocal with two subnormal components. Either sign of the
     /// inverse is supported and trailing padding is untouched.
     #[inline]
     pub fn restore_finite<T: ScaleScalar>(&self, inverse: &mut [T]) -> bool {
         let n = self.n;
-        if inverse.len() < n * n {
+        if self.overflow || inverse.len() < n * n {
             return false;
         }
         if n == 2 {
@@ -257,9 +285,9 @@ impl InverseSupport {
         // Mark dependent singleton columns in one machine-independent
         // bitset. No storage for the individual rows is needed here.
         let mut seen = 0u128;
-        visit_singletons(n, upper, |j, i| {
+        visit_singletons(n, upper, |j, i, edge| {
             let bit = 1u128 << j;
-            if seen & bit != 0 {
+            if seen & bit != 0 || reciprocal_overflows(edge) {
                 return false;
             }
             seen |= bit;
@@ -484,6 +512,28 @@ mod tests {
             assert!(plane[6].re.is_sign_negative() && plane[6].im.is_sign_positive());
             assert!(plane[9].re.is_sign_positive() && plane[9].im.is_sign_negative());
         }
+    }
+
+    #[test]
+    fn overflow_of_a_singleton_reciprocal_rejects_only_the_inverse() {
+        let x = f64::MIN_POSITIVE / 4.;
+        let z = C::new(x, x * 2_f64.powi(-27));
+        // Separate tiny and near-limit blocks. A rank-two retry
+        // can still recover Pf(A) when 1/z itself rounds to infinity.
+        let mut a = [C::ZERO; 16];
+        a[4] = z;
+        a[14] = C::from(2_f64.powi(1023));
+        let scale = SkewScale::from_upper(&a, 4).unwrap();
+        let pf = z * (a[14].re / 2.);
+        let expected = C::new(0.5, 2_f64.powi(-28));
+        assert!((scale.restore_pfaffian(pf).unwrap() - expected).norm() <= f64::EPSILON);
+        let mut finite = [C::ONE; 16];
+        assert!(scale.restore(pf, &mut finite).is_none());
+        assert!(!restore_forced_zeros(4, |i, j| a[i + j * 4], &mut finite));
+        // A second neighbor for both endpoints removes the proof.
+        a[8] = C::ONE;
+        a[13] = C::ONE;
+        assert!(restore_forced_zeros(4, |i, j| a[i + j * 4], &mut finite));
     }
 
     #[test]
