@@ -46,19 +46,3 @@ fn row_offset(walker: usize, width: i32) -> usize {
 fn plane_offset(walker: usize, width: i32) -> usize {
     walker * width as usize * (width as usize + 2)
 }
-
-/// Public kernel signatures are the same for all widths. The host
-/// chooses the wide entry above 512 sites, so its per-thread storage
-/// does not determine the stack size of smaller launches.
-macro_rules! dispatch_bits {
-    ($wide:literal, $ns:expr, $f:ident, $($arg:expr),* $(,)?) => {
-        if $wide {
-            $f::<512>($($arg),*)
-        } else if $ns <= 32 {
-            $f::<1>($($arg),*)
-        } else {
-            $f::<16>($($arg),*)
-        }
-    };
-}
-pub(super) use dispatch_bits;

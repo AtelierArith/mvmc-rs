@@ -268,7 +268,7 @@ macro_rules! final_chain_entry {
                     resume,
                     refined: Bare::new(rc(refined_re, refined_im), refined_log),
                 };
-                let average = dispatch_bits!($wide, ns, final_chain, &chain);
+                let average = with_chain_words!($wide, ns, |W| final_chain::<W>(&chain));
                 if tid() == 0 {
                     *mean = average;
                 }
