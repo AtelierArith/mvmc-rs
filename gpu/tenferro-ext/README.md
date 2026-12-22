@@ -37,8 +37,8 @@ The [CUDA gate](../../scripts/run_cuda_gate.sh) exercises the device tests.
 
 * `with_raw_exec(session, label, |exec| ...)` — runs a whole workload inside one
   `CudaEngine::with_raw` scope on tenferro's captured stream.
-* `RawExec` — `module()` and `launch(function, grid, block, shared, args)`
-  adapt the [raw module API introduced in tenferro 0.14](https://github.com/tensor4all/tenferro-rs/pull/3037).
+* `RawExec` loads Rust-generated PTX with cudarc's driver API.
+  `launch(function, grid, block, shared, args)` uses the session's stream.
   `copy_device` and `synchronize` delegate to the same session. The adapter
   also exposes `alloc`, `ptr`, `upload`, `download` and `zero`.
 * Since #1376, raw scopes, allocation and pointer validation propagate the
@@ -113,14 +113,13 @@ scope and `device.rs`) are not vendored; see the origin commit above.
 * Raw buffer pointers are checked against the captured runtime. The RNG is
   movable between host threads and requires exclusive generation and reseed access
   on its originating runtime.
-* Since #1049, tenferro owns the NVRTC artifact and loaded-module caches.
-  `Session::module` derives the target from the device. The previous local
-  `TENFERRO_CUDA_ARCH` override no longer applies. Production modules pass
-  `--std=c++14` and `fmad: false` to preserve the numerical contract (#763).
-  A handle lives within one raw scope. `ModuleHandle::launch` uses that
-  scope's stream and tenferro retains the module until its launches retire.
-  The interval tests check separate caches for different runtime owners
-  and contraction modes.
+* Since #1463, application kernels are compiled by Rust's NVPTX backend.
+  The PTX records the target architecture and rounding choices. The device
+  code uses explicit fused multiply-add for the operations that require it.
+  tenferro-gpu 0.15.1's `Session::module` accepts CUDA source and internally
+  invokes NVRTC. It has no input for an existing Rust PTX image. The adapter
+  therefore uses `cuModuleLoadData` and `cuLaunchKernel` within tenferro's
+  raw session. Tenferro's own GPU operations may still require NVRTC.
 * Since #1217, tenferro `Session::resource` stores the cuBLAS and
   cuSOLVER handles separately per engine. Both bind to the current stream.
   Kernel-only scopes skip cuBLAS, and cuSOLVER is created on the first
@@ -138,28 +137,43 @@ scope and `device.rs`) are not vendored; see the origin commit above.
 
 Keep this file in sync when updating the copy.
 
-## Reproducing module cache checks (#1053)
+## Rust PTX lifetime and cache checks (#1463)
 
-From `gpu/mvmc-gpu-cuda` with CUDA and NVRTC available, run
+`module(ptx, names)` and `static_module(ptx, names)` share loaded images
+by exact PTX contents. A handle exposes only the requested entry points and
+cannot escape its session. Repeated static requests with identical exports
+in a scope reuse the same handle. The cache is a tenferro
+`Session::resource` owned by one engine. Each distinct image remains
+resident until the engine drops or calls `clear_vendor_resources()`.
+Production uses a fixed set of images. A caller submitting many distinct
+dynamic images should clear resources between completed workloads.
+
+`module_cache_stats()` reports successful driver loads, image hits, resident
+images and resolved functions. Reusing the same static handle bypasses the
+image lookup. Clearing resources resets these counts. The driver controls
+PTX compilation and its own disk cache. Tenferro's NVRTC artifact counters
+do not include the application's PTX. `Function::attributes()` reads the
+loaded function's static shared bytes, maximum dynamic shared bytes, block
+size limit, registers per thread and local bytes via `cuFuncGetAttribute`.
+
+Waiting scopes finish all kernels before returning. For an enqueue-only
+scope with outstanding kernels, the engine records a reusable CUDA event
+after the last submission on the same stream. Later submissions can proceed
+without a host wait. Cache destruction enters the owning context, waits for
+the last recorded event and unloads the images. If context activation or
+completion cannot be established, the driver handles are left allocated.
+CUDA graph capture is unsupported.
+
+The explicit device check compiles a tiny Rust probe in memory using
+`rustup run "$MVMC_GPU_TOOLCHAIN" rustc` (default from [the device toolchain pin](../rust-device-toolchain)) with
+the `nvptx64-nvidia-cuda` target installed. It exercises the five argument
+types, a zero-argument kernel, export isolation, resource queries and
+cross-thread clearing immediately after two nonblocking scopes.
 
 ```sh
-cargo nextest run --locked --run-ignored only -E 'test(fmad_tests) | test(resident_tensor_buffers)'
+CUDA_VISIBLE_DEVICES=0 cargo nextest run --manifest-path gpu/tenferro-ext/Cargo.toml \
+  --locked --run-ignored only --test ptx_runtime --test-threads 1 --retries 0
 ```
-
-The subprocess test runs the small FMA probe using the production loader.
-Each child requests it in two raw scopes from distinct strings with equal bytes.
-Both disk and memory hits count toward `artifact_cache_hits()`. Compare the
-counter changes for each scope separately.
-
-| Request | Compile attempts | Artifact hits | Module loads |
-| --- | ---: | ---: | ---: |
-| First process with an empty temporary directory | 1 | 0 | 1 |
-| New process with that directory | 0 | 1 | 1 |
-| Each new process with `TENFERRO_CUDA_ARTIFACT_CACHE=none` | 1 | 0 | 1 |
-| Second scope in any of those processes | 0 | 1 | 0 |
-
-The other tests cover the full interval, optimization and measurement modules,
-the FMA-enabled control and cache separation across runtime owners.
 
 ## Full FP64 upload measurements (#1257)
 

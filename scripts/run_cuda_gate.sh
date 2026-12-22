@@ -10,6 +10,7 @@
 #
 # Usage:
 #   scripts/run_cuda_gate.sh [native|docker] [extra cargo-test args]
+#   Install the GPU compiler and target first (gpu/mvmc-gpu-cuda/README.md).
 #
 #   native  Build and run on this host (needs the CUDA toolkit libraries: cuBLAS, cuSOLVER,
 #           cuRAND, NVRTC, plus the driver's libcuda) on LD_LIBRARY_PATH.
@@ -21,8 +22,8 @@
 # test log is written to $MVMC_RS_CUDA_GATE_OUT (default:
 # gpu/mvmc-gpu-cuda/results/cuda-gate.log).
 #
-# Not run by default CI: hosted runners have no GPU, so the optional-gates `cuda` job is
-# NotRun unless dispatched on a self-hosted GPU runner.
+# Hosted CI checks the Rust build and launch signatures. This hardware
+# gate runs separately on a GPU runner.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,7 +46,7 @@ case "$mode" in
   docker)
     image="${MVMC_RS_CUDA_IMAGE:-tenferro-benchmark-cuda:full-verify-20260822}"
     docker run --rm --user "$(id -u):$(id -g)" --gpus all \
-      -e HOME="$HOME" \
+      -e HOME="$HOME" -e MVMC_GPU_TOOLCHAIN \
       -e CARGO_TARGET_DIR=/work/gpu/mvmc-gpu-cuda/target \
       -v "$HOME/.rustup:$HOME/.rustup" -v "$HOME/.cargo:$HOME/.cargo" \
       -v "$root:/work" -w /work "$image" \

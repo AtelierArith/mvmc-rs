@@ -160,7 +160,7 @@ fn split_endpoint_pairs_keep_each_walkers_planes_together() {
         let matrix = exec.alloc_f64(2 * host.len())?;
         let scratch = exec.alloc_f64(2 * 2 * 4 * (4 + 2))?;
         let packet = exec.alloc_f64(2 * expected.len())?;
-        let module = crate::load_module(exec, SOURCE, &["gc_split_planes"])?;
+        let module = crate::load_module(exec, &["gc_split_planes"])?;
         let p = |b| exec.ptr(b).map(Arg::P);
         // SAFETY: each walker has four orbitals, one complex 4x4 scratch
         // plane plus two vectors and two complex entries per projection.

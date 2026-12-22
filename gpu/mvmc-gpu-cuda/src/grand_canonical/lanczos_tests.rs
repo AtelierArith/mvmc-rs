@@ -648,7 +648,6 @@ fn load_case(root: &Path, list: &str, force_stream: bool) -> GcLanczos {
 fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for ns in [32usize, 256, 257, 512, 513] {
-        let (source, _) = crate::stabilized::stabilized_kernel!(ns, gc_source);
         let words = ns.div_ceil(32);
         let mut keys = [
             (0..words)
@@ -681,7 +680,7 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
             checkpoint[end] = f64::from_bits(1);
             let mut trace = vec![0u64; 2 * (words + 2)];
             with_kernel_exec(&mut engine, "gc.pl.resume_test", |exec| {
-                let module = crate::load_module(exec, &source, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 let model = upload(exec, &[-2., 0.])?;
                 let series = exec.alloc_f64(1)?;
                 let output = upload(exec, &checkpoint)?;
@@ -691,7 +690,7 @@ fn stabilized_gc_full_word_resume_keeps_all_occupation_and_rng_bits() {
                 // errors and coefficients are unused until the next proposal.
                 unsafe {
                     exec.launch(
-                        module.function("gc_pl_final")?,
+                        module.function(final_entry(ns))?,
                         (1, 1, 1),
                         if ns > 256 { 256 } else { 32 },
                         0,

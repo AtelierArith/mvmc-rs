@@ -299,7 +299,7 @@ fn resident_physcal_complex_rbm_full_endpoints() {
         ops.extend(payload);
         let mut actual = [0.0; 6];
         with_raw_exec(backend, "complex.rbm.endpoints", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             state.prepare_observation(exec, &module, false)?;
             let mask = state.buffers.ratio_planes.as_ref().unwrap();
             let operators = upload(exec, &ops)?;
@@ -675,7 +675,7 @@ fn resident_nbody_matches_saved_c_samples() {
             state.initialize(backend)?;
             let measurement = Measurement::prepare(backend, operators, &state, true)?;
             with_raw_exec(backend, "nbody.saved", |exec| {
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 let s = &state.resident.sampler;
                 // SAFETY: the lengths above match the full walker allocation.
                 unsafe {
@@ -859,7 +859,7 @@ fn resident_backflow_opttrans_measures_saved_c_samples() {
         state.initialize(backend)?;
         let measurement = Measurement::prepare(backend, operators, &state, false)?;
         with_raw_exec(backend, "backflow.opttrans.c_samples", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let sampler = &state.resident.sampler;
             // SAFETY: the fixture contains complete electron and occupation tables.
             unsafe {

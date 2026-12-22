@@ -6,7 +6,7 @@
 //! `calc_m_all_real`, `calculate_local_energy`, `slater_elm_diff` and
 //! `sync_modified_parameter_local` (C `parameter.c`). The supplied-tape
 //! trajectory is replayed on the host with the GPU tape contract
-//! (`interval_kernels.cu`) and full CPU Pfaffians. Integers (counters,
+//! (`device/src/interval/proposal.rs`) and full CPU Pfaffians. Integers (counters,
 //! configurations, acceptance counts) are exact; FP64 bounds are stated at
 //! each assertion.
 use super::tests::{close, sr_backward_error};
@@ -423,7 +423,7 @@ struct Measured {
 
 fn measure(backend: &mut CudaEngine, state: &State) -> Measured {
     with_raw_exec(backend, "dh.measure", |exec| {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         state.observe(exec, &module)?;
         let w = state.resident.sampler.geom.walkers;
         let m = &state.model;
@@ -595,7 +595,7 @@ fn assert_opt_stages_input(
     // One SR update plus the C DH gauge, against the C-order sync.
     let (before, update, after, energy, derivatives) =
         with_raw_exec(backend, "dh.update", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let m = &state.model;
             let w = state.resident.sampler.geom.walkers;
             state.observe(exec, &module)?;

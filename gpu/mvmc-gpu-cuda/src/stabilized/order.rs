@@ -12,32 +12,6 @@ mod fixture;
 #[ignore = "requires CUDA, ordered classic destination probe"]
 fn stabilized_streamed_destinations_match_c() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let source = canonical_kernel(66).0.into_owned()
-        + r#"
-extern "C" __global__ void destinations(const double* p, double* out, int ns) {
-  CanonicalBits x = {};
-  for (int i = 0; i < 2*ns; ++i) if (p[i]) x.flip(i);
-  p += 2*ns;
-  const int n = int(*p++);
-  double projection, diagonal;
-  streamed_potential_words(p + 6*n, ns, x.word, projection, diagonal);
-  int count = 0;
-  for (int i = 0; i < n; ++i, p += 6) {
-    CanonicalBits y = x;
-    rcx w = rc(diagonal, 0.);
-    if (p[0] && !streamed_term(p, y, w)) continue;
-    if (rc_zero(w)) continue;
-    double* row = out + 1 + 8*count++;
-    for (int j = 0; j < 3; ++j) {
-      row[2*j] = unsigned(y.word[j]);
-      row[2*j+1] = unsigned(y.word[j] >> 32);
-    }
-    row[6] = w.re;
-    row[7] = w.im;
-  }
-  out[0] = count;
-}
-"#;
     for (data, key, expected) in fixture::cases() {
         let ns = data.modpara.nsite as usize;
         assert!(ns <= 66);
@@ -49,7 +23,7 @@ extern "C" __global__ void destinations(const double* p, double* out, int ns) {
         potential::pack(&data, &mut packed, ClassicDiagonal::new(&data).terms()).unwrap();
         let mut actual = vec![0.; 1 + 8 * count];
         with_raw_exec(&mut engine, "stabilized.order", |exec| {
-            let module = crate::load_module(exec, &source, &["destinations"])?;
+            let module = crate::load_module(exec, &["destinations"])?;
             let input = exec.alloc_f64(packed.len())?;
             let output = exec.alloc_f64(actual.len())?;
             // SAFETY: a single thread emits the count and at most one

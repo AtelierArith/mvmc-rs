@@ -65,57 +65,8 @@ fn stabilized_gc_streamed_rows_follow_cpu_visitor() {
     use tenferro_ext::raw_exec::{with_raw_exec, Arg};
     use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
-    const SOURCE: &str = concat!(
-        include_str!("../../pfaffian_panel.cuh"),
-        "\n",
-        include_str!("../../resident_complex.cuh"),
-        "\n",
-        include_str!("../../stabilized_potential.cuh"),
-        "\n",
-        "\nconstexpr int gc_side = 134;\n",
-        include_str!("../../stabilized_occupation.cuh"),
-        "\n",
-        include_str!("../lanczos_rows.cuh"),
-        r#"
-extern "C" __global__ void probe_gc_rows(const double* p, double* output) {
-  unsigned key = threadIdx.x;
-  double* row = output + 54*key;
-  GcRow g(p, 4, GcMask{{key}});
-  row[0] = g.projection;
-  row[1] = g.forbidden;
-  GcMask y;
-  rcx z;
-  int count = 0;
-  while (g.next(y,z)) {
-    if (count == 17) { row[2] = -1.; return; }
-    row[3+3*count] = y.word[0];
-    row[4+3*count] = z.re;
-    row[5+3*count] = z.im;
-    ++count;
-  }
-  row[2] = count;
-}
-extern "C" __global__ void probe_wide(const double* p, double* output) {
-  GcRow g(p, 67, GcMask{{2,33,16}});
-  GcMask y;
-  rcx z;
-  int n = 0;
-  while (g.next(y,z)) {
-    if (n == 15) { output[0] = -1.; return; }
-    double* entry = output + 1 + 8*n++;
-    for (int w = 0; w < 3; ++w) {
-      entry[2*w] = unsigned(y.word[w]);
-      entry[2*w+1] = unsigned(y.word[w] >> 32);
-    }
-    entry[6] = z.re;
-    entry[7] = z.im;
-  }
-  output[0] = n;
-}
-"#
-    );
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    check_wide_order(&mut engine, SOURCE);
+    check_wide_order(&mut engine);
     for general in [true, false] {
         let mut data = ExpertModeData::new();
         data.modpara.nsite = 4;
@@ -181,7 +132,7 @@ extern "C" __global__ void probe_wide(const double* p, double* output) {
         pack(&data, &state, &mut packed).unwrap();
         let mut actual = vec![0f64; 256 * 54];
         with_raw_exec(&mut engine, "gc.lanczos.rows", |exec| {
-            let module = crate::load_module(exec, SOURCE, &["probe_gc_rows"])?;
+            let module = crate::load_module(exec, &["probe_gc_rows"])?;
             let input = exec.alloc_f64(packed.len())?;
             let output = exec.alloc_f64(actual.len())?;
             // SAFETY: one disjoint 54-double row per thread, including at
@@ -236,7 +187,7 @@ extern "C" __global__ void probe_wide(const double* p, double* output) {
 }
 
 #[cfg(test)]
-fn check_wide_order(engine: &mut tenferro_gpu::cuda::CudaEngine, source: &str) {
+fn check_wide_order(engine: &mut tenferro_gpu::cuda::CudaEngine) {
     use mvmc_expert_parsers::{Spin, TransferTerm};
     use tenferro_ext::raw_exec::{with_raw_exec, Arg};
     let text = include_str!("../../../../../tests/fixtures/krylov_1140/order.tsv");
@@ -270,7 +221,7 @@ fn check_wide_order(engine: &mut tenferro_gpu::cuda::CudaEngine, source: &str) {
     pack(&data, &state, &mut packed).unwrap();
     let mut actual = [0.; 121];
     with_raw_exec(engine, "gc.lanczos.wide_order", |exec| {
-        let module = crate::load_module(exec, source, &["probe_wide"])?;
+        let module = crate::load_module(exec, &["probe_wide"])?;
         let input = exec.alloc_f64(packed.len())?;
         let output = exec.alloc_f64(actual.len())?;
         // SAFETY: one thread writes the count and at most 15 eight-double records.

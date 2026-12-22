@@ -1,7 +1,7 @@
 //! Device-resident SR-CG (`NSRCG != 0`, #670, #694): C `StochasticOptCG`
 //! (`stcopt_cg_impl.c`) on the resident derivative matrix, without host round
 //! trips: plain and DiagScale CG (`useDiagScale`, `NSRCG 2`), the
-//! `NSRCGFallback` rerun and `RescaleSmat`. See `cg.cu` for the kernels and
+//! `NSRCGFallback` rerun and `RescaleSmat`. See `device/src/opt/cg.rs` for the kernels and
 //! their C source lines.
 //!
 //! The device decides the C stopping rule. The host enqueues an upper bound of
@@ -43,7 +43,7 @@ pub(super) struct CgBuffers {
 }
 
 const BLOCK: u32 = 1024;
-// cg.cu uses the same marker. iteration_limit excludes this value.
+// device/src/opt/cg.rs uses the same marker. iteration_limit excludes this value.
 pub(super) const NO_ACTIVE: i32 = i32::MAX;
 
 /// Enqueued iteration bound: C's `max_iter` when given, else the full component count.

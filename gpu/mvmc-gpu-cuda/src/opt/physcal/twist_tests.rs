@@ -30,7 +30,7 @@ fn resident_twist_fixed_occupations_match_c_phase() {
             let phases = exec.upload_f64(&[0.75, 0.0, 0.25, 0.5, -0.25, 0.25, 0.75, 0.0])?;
             let means = exec.alloc_f64(4)?;
             let status = exec.alloc_bytes(4)?;
-            let module = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+            let module = crate::load_module(exec, PHYS_KERNELS)?;
             let p = |buffer| exec.ptr(buffer).map(Arg::P);
             // SAFETY: 33 contiguous four-slot walkers and two four-row operators.
             unsafe {

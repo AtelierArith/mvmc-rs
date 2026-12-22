@@ -46,7 +46,7 @@ mod scope_tests;
 mod tests;
 use crate::interval::{
     IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure, ResidentInterval,
-    INTERVAL_KERNELS, INTERVAL_MODULE,
+    INTERVAL_KERNELS,
 };
 use model::Model;
 use mvmc_core::sr::tenferro::SrProduct;
@@ -61,43 +61,6 @@ use tenferro_gpu::cuda::raw::with_cuda_engine;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 use tenferro_tensor::{Engine, Tensor, TensorDot, TensorRead, TensorWrite};
 
-pub(crate) const SOURCE: &str = concat!(
-    include_str!("resident_guide.cuh"),
-    "\n",
-    include_str!("resident_status.cuh"),
-    "\n",
-    include_str!("fmad_probe.cuh"),
-    "\n",
-    include_str!("pfaffian_panel.cuh"),
-    "\n",
-    include_str!("resident_dense.cuh"),
-    "\n",
-    include_str!("resident_dh.cuh"),
-    "\n",
-    include_str!("resident_rbm.cuh"),
-    "\n",
-    include_str!("resident_complex.cuh"),
-    "\n",
-    include_str!("resident_rbm_complex.cuh"),
-    "\n",
-    include_str!("resident_backflow.cuh"),
-    "\n",
-    include_str!("opt/sector.cuh"),
-    "\n",
-    include_str!("opt/nbody.cuh"),
-    "\n",
-    include_str!("opt/kernels.cu"),
-    "\n",
-    include_str!("opt/restart.cu"),
-    "\n",
-    include_str!("opt/fsz_lanczos.cu"),
-    "\n",
-    include_str!("opt/complex.cu"),
-    "\n",
-    include_str!("opt/reweight.cu"),
-    "\n",
-    include_str!("opt/cg.cu")
-);
 pub(crate) const KERNELS: &[&str] = &[
     "opt_fill",
     "opt_merge_error",
@@ -668,7 +631,7 @@ impl State {
             && tenferro_products_available(backend).map_err(|error| error.to_string())?;
         let buffers = with_raw_exec(backend, "mvmc.opt.prepare", |exec| {
             // SR runs on C's 2*NPara real components in complex mode, on the
-            // stacked [Re O; Im O] derivative rows (opt/complex.cu).
+            // stacked [Re O; Im O] derivative rows (device/src/opt/complex.rs).
             let np = sr;
             let alloc_i32 = |count: usize| exec.alloc_bytes((count * 4).max(1));
             let sr_np = if derivatives { np } else { 0 };
@@ -901,7 +864,7 @@ impl State {
     fn initialize<B: Engine + ?Sized>(&mut self, backend: &mut B) -> Result<(), String> {
         let w = self.resident.sampler.geom.walkers;
         with_raw_exec(backend, "mvmc.opt.initial_model", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             self.slater(exec, &module)?;
             unsafe {
                 exec.launch(
@@ -920,8 +883,8 @@ impl State {
         .map_err(|e| e.to_string())?;
         for _ in 0..100 {
             let remaining = with_raw_exec(backend, "mvmc.opt.initialize", |exec| {
-                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
-                let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
+                let interval = crate::load_module(exec, INTERVAL_KERNELS)?;
                 let m = &self.model;
                 let words = w * (2 * m.ne + 2 * m.ns + 16);
                 self.resident
@@ -1029,7 +992,7 @@ impl State {
             if remaining == 0 {
                 if self.model.repair.enabled {
                     with_raw_exec(backend, "mvmc.repair.initialize", |exec| {
-                        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                        let module = crate::load_module(exec, KERNELS)?;
                         self.rebuild_all(exec, &module)
                     })
                     .map_err(|e| e.to_string())?;
@@ -1387,7 +1350,7 @@ impl State {
             let g = sampler.geom;
             // The committed refresh leaves the same detached factor buffers.
             if !refresh {
-                let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let interval = crate::load_module(exec, INTERVAL_KERNELS)?;
                 if self.model.complex {
                     self.resident
                         .enqueue_complex_factor(exec, &interval, &reweight.rebuild_all)?;
@@ -1645,7 +1608,7 @@ impl State {
     }
 
     /// Complex derivatives and local energies (C SlaterElmDiff_fcmp,
-    /// CalculateHamiltonian) into the stacked SR rows of `opt/complex.cu`.
+    /// CalculateHamiltonian) into the stacked SR rows of `device/src/opt/complex.rs`.
     fn observe_complex(
         &self,
         exec: &RawExec<'_, '_>,
@@ -2013,7 +1976,7 @@ impl State {
                 &[Arg::P(exec.ptr(&s.rebuild)?), i(1), i(w)],
             )?;
         }
-        let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let interval = crate::load_module(exec, INTERVAL_KERNELS)?;
         self.resident.enqueue_rebuild(exec, &interval)
     }
 
@@ -2042,7 +2005,7 @@ impl State {
         // One raw scope for the complete warmup/optimization series. No intermediate
         // host reads, transfers, or per-step stream synchronization.
         with_raw_exec(backend, "mvmc.opt.run", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             self.resident.enqueue_random(exec, self.warmup)?;
             for step in 0..self.steps {
                 self.sample_step(exec, &module)?;
@@ -2095,7 +2058,7 @@ impl State {
                 // The terminal sync below also executes after a submission error.
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.observe", |exec| {
-                        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                        let module = crate::load_module(exec, KERNELS)?;
                         if step == 0 {
                             self.resident.enqueue_random(exec, self.warmup)?;
                         }
@@ -2108,7 +2071,7 @@ impl State {
                 // SAFETY: same resident owners and terminal sync as above.
                 unsafe {
                     enqueue_raw_exec(backend, "mvmc.opt.update", |exec| {
-                        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                        let module = crate::load_module(exec, KERNELS)?;
                         self.finish_direct(exec, &module, step)
                     })?;
                 }

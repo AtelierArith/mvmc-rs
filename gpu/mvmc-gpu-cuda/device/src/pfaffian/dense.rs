@@ -1,0 +1,358 @@
+//! Dense helpers for singular projection planes (#573).
+//!
+//! As in Julia-mVMC 7314015, a walker with an invalid plane uses full
+//! Pfaffians for proposals and observables, a rebuild inside the hop kernel,
+//! and exact (n-2)-minors for derivatives. A block works in the walker's
+//! global scratch and two vectors of length n. A fully valid walker keeps
+//! its separate inverse update path.
+
+use super::*;
+use core::ptr::{null, null_mut};
+
+/// Gather a skew plane, optionally omitting two electron slots (-1 keeps
+/// the slot). The gathered sign and transpose match interval_resident_factor.
+#[expect(clippy::too_many_arguments)]
+pub(crate) unsafe fn resident_gather<T: ResidentScalar>(
+    a: *mut T,
+    rs: *const i32,
+    n: i32,
+    skip_a: i32,
+    skip_b: i32,
+    slater: *const T,
+    q: i32,
+    n2: i32,
+) -> i32 {
+    let m = n - i32::from(skip_a >= 0) - i32::from(skip_b >= 0);
+    let slot = |mut i: i32| {
+        i += i32::from(skip_a >= 0 && i >= skip_a);
+        i += i32::from(skip_b >= 0 && i >= skip_b);
+        i
+    };
+    let side = i64::from(n2);
+    for (index, row, col) in plane_cells(m) {
+        let r = i64::from(*rs.at(slot(row)));
+        let c = i64::from(*rs.at(slot(col)));
+        *a.at(index) = -*slater.at(c + side * (r + i64::from(q) * side));
+    }
+    sync();
+    m
+}
+pub(crate) use resident_gather as rc_gather;
+
+/// Warp reduction in the same order for both rounds of the block argmax.
+#[inline(always)]
+pub(super) unsafe fn warp_argmax(mut best: f64, mut index: i32) -> (f64, i32) {
+    for lane in 0..5 {
+        let d = 16 >> lane;
+        let other = shfl_down(best, d);
+        let at = shfl_down(index, d);
+        if other > best || (other == best && at < index) {
+            best = other;
+            index = at;
+        }
+    }
+    (best, index)
+}
+
+/// First maximum over begin..end. Each block contains whole warps.
+/// Return -1 on an all-zero column and -2 on a nonfinite component.
+pub(crate) unsafe fn resident_block_argmax<T: ResidentScalar>(
+    x: *const T,
+    begin: i32,
+    end: i32,
+) -> i32 {
+    let values = shared!(pivot_values, [f64; 32]).cast::<f64>();
+    let indices = shared!(pivot_indices, [i32; 32]).cast::<i32>();
+    let lane = tid() & 31;
+    let warp = tid() >> 5;
+    let warps = block_dim() >> 5;
+    let mut best = -1.0;
+    let mut index = end;
+    let mut nonfinite = false;
+    for i in block_range(begin, end) {
+        let z = *x.at(i);
+        // A finite pair can have an infinite IZAMAX score. Retain its
+        // score and resolve ties by index, checking components separately.
+        let score = z.score();
+        nonfinite |= !z.finite();
+        if score > best {
+            best = score;
+            index = i;
+        }
+    }
+    let (best, index) = warp_argmax(best, index);
+    if lane == 0 {
+        *values.at(warp) = best;
+        *indices.at(warp) = index;
+    }
+    let nonfinite = sync_or(nonfinite);
+    if warp == 0 {
+        let (best, index) = if lane < warps {
+            (*values.at(lane), *indices.at(lane))
+        } else {
+            (-1.0, end)
+        };
+        let (best, index) = warp_argmax(best, index);
+        if lane == 0 {
+            *indices = if nonfinite {
+                -2
+            } else if best > 0.0 {
+                index
+            } else {
+                -1
+            };
+        }
+    }
+    sync();
+    let result = *indices;
+    sync();
+    result
+}
+pub(crate) use resident_block_argmax as rc_block_argmax;
+
+/// Skew Parlett–Reid elimination (PFAPACK pfaffian_LTL). Destroys A.
+/// The two products in the rank-two update round separately to preserve
+/// skew symmetry. A non-null scale requests the phase and log magnitude.
+/// The stabilized path may reuse the first two eliminated columns for
+/// tau and u, so these three pointers are not exclusive Rust references.
+unsafe fn unblocked<T: ResidentScalar>(
+    a: *mut T,
+    n: i32,
+    tau: *mut T,
+    u: *mut T,
+    log_scale: *mut f64,
+) -> T {
+    let product = shared!(dense_product, Complex).cast::<T>();
+    if tid() == 0 {
+        *product = T::ONE;
+        if !log_scale.is_null() {
+            *log_scale = 0.0;
+        }
+    }
+    sync();
+    for k in (0..n - 1).step_by(2) {
+        let pivot_row = resident_block_argmax(a.at(k * n), k + 1, n);
+        if pivot_row < 0 {
+            return if pivot_row == -1 { T::ZERO } else { T::NAN };
+        }
+        if pivot_row != k + 1 {
+            swap_pair::<T, false>(a, n, k, pivot_row, null_mut(), null_mut(), product);
+        }
+        let pivot = *a.at(k + (k + 1) * n);
+        if tid() == 0 {
+            let factor = if log_scale.is_null() {
+                pivot
+            } else {
+                pivot.phase(log_scale)
+            };
+            *product = *product * factor;
+        }
+        for c in block_range(k + 2, n) {
+            *tau.at(c) = *a.at(k + c * n) / pivot;
+            *u.at(c) = *a.at(c + (k + 1) * n);
+        }
+        sync();
+        let width = n - k - 2;
+        for (_, row, col) in plane_cells(width) {
+            let r = k + 2 + row;
+            let c = k + 2 + col;
+            let delta = *tau.at(r) * *u.at(c) - *u.at(r) * *tau.at(c);
+            *a.at(r + c * n) = *a.at(r + c * n) + delta;
+        }
+        sync();
+    }
+    let result = *product;
+    sync();
+    result
+}
+
+#[inline(always)]
+pub(crate) unsafe fn rc_block_pfaffian_unblocked(
+    a: *mut Complex,
+    n: i32,
+    tau: *mut Complex,
+    u: *mut Complex,
+    log_scale: *mut f64,
+) -> Complex {
+    unblocked(a, n, tau, u, log_scale)
+}
+
+/// Structured real proposal matrices favor unblocked elimination (L128
+/// Opt regressed by 7% with the panel). Complex planes use panels from n=64.
+/// The separate batched full inverse selects panels independently.
+pub(crate) unsafe fn resident_block_pfaffian<T: ResidentScalar>(
+    a: *mut T,
+    n: i32,
+    tau: *mut T,
+    u: *mut T,
+) -> T {
+    if T::COMPLEX && n >= 64 {
+        resident_panel_pfaffian::<T, false>(
+            a,
+            n,
+            tau,
+            u,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    } else {
+        unblocked(a, n, tau, u, null_mut())
+    }
+}
+pub(crate) use resident_block_pfaffian as rc_block_pfaffian;
+
+/// Gauss–Jordan inverse with partial pivoting. A is destroyed and Y
+/// receives A^-1, using col as a snapshot for each column elimination.
+pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
+    a: *mut T,
+    y: *mut T,
+    n: i32,
+    col: *mut T,
+) -> i32 {
+    let factor = shared!(dense_inverse_scale, Complex).cast::<T>();
+    for (i, r, c) in plane_cells(n) {
+        *y.at(i) = if r == c { T::ONE } else { T::ZERO };
+    }
+    sync();
+    for k in 0..n {
+        let p = resident_block_argmax(a.at(k * n), k, n);
+        if p < 0 {
+            return 0;
+        }
+        if p != k {
+            for c in block_range(0, n) {
+                swap_cell(a.at(k + c * n), a.at(p + c * n));
+                swap_cell(y.at(k + c * n), y.at(p + c * n));
+            }
+            sync();
+        }
+        if tid() == 0 {
+            *factor = T::ONE / *a.at(k + k * n);
+        }
+        sync();
+        let scale = *factor;
+        for c in block_range(0, n) {
+            *a.at(k + c * n) = *a.at(k + c * n) * scale;
+            *y.at(k + c * n) = *y.at(k + c * n) * scale;
+        }
+        sync();
+        for r in block_range(0, n) {
+            *col.at(r) = *a.at(r + k * n);
+        }
+        sync();
+        for (i, r, c) in plane_cells(n) {
+            if r != k {
+                let x = *col.at(r);
+                if c >= k {
+                    *a.at(i) = *a.at(i) - x * *a.at(k + c * n);
+                }
+                *y.at(i) = *y.at(i) - x * *y.at(k + c * n);
+            }
+        }
+        sync();
+    }
+    1
+}
+pub(crate) use resident_block_inverse as rc_block_inverse;
+
+/// Publish invM = -A^-1 by skew averaging the two entries (Julia
+/// cuda_sampling_update.jl:38–60). The block votes on the rounded values.
+pub(crate) unsafe fn resident_publish_inverse<T: ResidentScalar>(
+    inv: *mut T,
+    y: *const T,
+    n: i32,
+) -> i32 {
+    let mut bad = false;
+    for (i, r, c) in plane_cells(n) {
+        let x = if r == c {
+            T::ZERO
+        } else {
+            (*y.at(i) - *y.at(c + r * n)).half()
+        };
+        bad |= !x.finite();
+        *inv.at(i) = -x;
+    }
+    i32::from(!sync_or(bad))
+}
+pub(crate) use resident_publish_inverse as rc_publish_inverse;
+
+/// Rebuild each selected plane. A zero/nonfinite Pfaffian or a failed
+/// pivot leaves the old inverse untouched, and disables inverse updates
+/// until the full walker is valid. A skipped plane retains all its state.
+#[expect(clippy::too_many_arguments)]
+pub(crate) unsafe fn resident_refactor_walker<T: ResidentScalar>(
+    inv: *mut T,
+    pf: *mut T,
+    valid: *mut i32,
+    rs: *const i32,
+    slater: *const T,
+    n: i32,
+    nqp: i32,
+    n2: i32,
+    fac: *mut T,
+    work: *mut T,
+    vec: *mut T,
+    mask: *const f64,
+) -> i32 {
+    let mut all = 1;
+    for q in 0..nqp {
+        if !mask.is_null() && *mask.at(q) == 0.0 {
+            continue;
+        }
+        resident_gather(fac, rs, n, -1, -1, slater, q, n2);
+        let p = resident_block_pfaffian(fac, n, vec, vec.at(n));
+        let mut ok = i32::from(p.finite() && p.score() != 0.0);
+        if ok != 0 {
+            resident_gather(fac, rs, n, -1, -1, slater, q, n2);
+            ok = resident_block_inverse(fac, work, n, vec);
+        }
+        if ok != 0 {
+            ok = resident_publish_inverse(
+                inv.at(i64::from(q) * i64::from(n) * i64::from(n)),
+                work,
+                n,
+            );
+        }
+        if tid() == 0 {
+            *pf.at(q) = p;
+            *valid.at(q) = ok;
+        }
+        all &= ok;
+        sync();
+    }
+    sync();
+    all
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments)]
+pub(crate) unsafe fn rc_refactor_walker(
+    inv: *mut Complex,
+    pf: *mut Complex,
+    valid: *mut i32,
+    rs: *const i32,
+    slater: *const Complex,
+    n: i32,
+    nqp: i32,
+    n2: i32,
+    fac: *mut Complex,
+    work: *mut Complex,
+    vec: *mut Complex,
+) -> i32 {
+    resident_refactor_walker(
+        inv,
+        pf,
+        valid,
+        rs,
+        slater,
+        n,
+        nqp,
+        n2,
+        fac,
+        work,
+        vec,
+        null(),
+    )
+}

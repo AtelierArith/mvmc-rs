@@ -1,0 +1,24 @@
+# Device-only workspace. The host workspace stays on stable Rust.
+[workspace]
+
+[package]
+name = "mvmc-device"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+libm = { version = "=0.2.16", default-features = false }
+
+# Link the Rust math library into a single GPU module before emitting PTX.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

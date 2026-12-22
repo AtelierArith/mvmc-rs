@@ -125,7 +125,7 @@ fn solve_once(backend: &mut CudaEngine, state: &mut State, edit: Option<Edit<'_>
     let np = state.model.sr_dimension();
     let w = state.model.lanes() * state.samples;
     with_raw_exec(backend, "cg.solve", |exec| {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         state.sample_step(exec, &module)?;
         let m = &state.model;
         if let Some(edit) = edit {
@@ -1281,7 +1281,7 @@ fn resident_cg_failed_solve_aborts_by_default() {
         state.initialize(backend).unwrap();
         let np = state.model.np;
         let (before, after, ist, srinfo) = with_raw_exec(backend, "cg.nan", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             state.observe(exec, &module)?;
             let before = download::<f64>(exec, &state.buffers.parameters, np)?;
             // A NaN local energy gives a NaN gradient and a nonfinite initial delta.
@@ -1588,7 +1588,7 @@ fn resident_cg_tensor_product_active_and_stopped_costs() {
             .unwrap();
             let elapsed = bench(&mut engine, &mut |engine| {
                 with_raw_exec(engine, "mvmc.cg.products.raw", |exec| {
-                    let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                    let module = crate::load_module(exec, KERNELS)?;
                     let p = |buffer: &DeviceBuffer| exec.ptr(buffer).map(Arg::P);
                     // SAFETY: the pointers live through the batch; the first kernel's
                     // y and coefficient writes precede the second kernel on the stream.

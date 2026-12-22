@@ -1,0 +1,51 @@
+name: Rust GPU build
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'gpu/**'
+      - '.github/workflows/rust-device.yml'
+      - 'scripts/run_cuda_gate.sh'
+  push:
+    branches: [main]
+    paths:
+      - 'gpu/**'
+      - '.github/workflows/rust-device.yml'
+      - 'scripts/run_cuda_gate.sh'
+permissions:
+  contents: read
+jobs:
+  rust-device:
+    name: Compile Rust NVPTX and verify host launches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          arch: X64
+          platform: linux-x86_64
+          cache-key: rust-device
+          tools: nextest
+      - name: Install the pinned device compiler alongside stable Rust
+        run: |
+          toolchain=$(cat gpu/rust-device-toolchain)
+          rustup toolchain install "$toolchain" --profile minimal \
+            --component rust-src,clippy --target nvptx64-nvidia-cuda
+          rustc +"$toolchain" -vV
+      - name: Check the device crate
+        working-directory: gpu/mvmc-gpu-cuda
+        run: |
+          cargo fmt --manifest-path device/Cargo.toml --check
+          cargo +"$(cat ../rust-device-toolchain)" clippy --manifest-path device/Cargo.toml \
+            --locked --release -Zbuild-std=core --target nvptx64-nvidia-cuda -- -D warnings
+      - name: Check the standalone host workspace and generated kernel signatures
+        working-directory: gpu/mvmc-gpu-cuda
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo nextest run --locked --workspace --all-features --no-fail-fast --retries 0 --no-tests fail
+          cargo test --locked --workspace --all-features --doc
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps

@@ -12,45 +12,29 @@ use std::path::Path;
 use tenferro_ext::raw_exec::{with_kernel_exec, Arg, DeviceBuffer};
 use tenferro_gpu::cuda::CudaEngine;
 
-macro_rules! gc_source {
-    ($sites:literal, $shared:literal) => {
-        concat!(
-            "constexpr int gc_side = 2 * ",
-            $sites,
-            "; constexpr int gc_shared = 2 * ",
-            $shared,
-            ";\n",
-            include_str!("../pfaffian_panel.cuh"),
-            "\n",
-            include_str!("../resident_complex.cuh"),
-            "\n",
-            include_str!("../stabilized_chain.cuh"),
-            "\n",
-            include_str!("../stabilized_moments.cuh"),
-            "\n",
-            include_str!("../stabilized_potential.cuh"),
-            "\n",
-            include_str!("../stabilized_occupation.cuh"),
-            "\n",
-            include_str!("lanczos_rows.cuh"),
-            "\n",
-            include_str!("../stabilized_reduce.cuh"),
-            "\n",
-            include_str!("lanczos_reduce.cuh"),
-            "\n",
-            include_str!("../stabilized_ess.cuh"),
-            "\n",
-            include_str!("../stabilized_pfaffian.cuh"),
-            "\n",
-            include_str!("lanczos.cu")
-        )
-    };
+fn measure_entry(sites: usize) -> &'static str {
+    if sites > crate::stabilized::SMALL_CHAIN_SITES {
+        "gc_pl_measure_wide"
+    } else {
+        "gc_pl_measure"
+    }
 }
+
+fn final_entry(sites: usize) -> &'static str {
+    if sites > crate::stabilized::SMALL_CHAIN_SITES {
+        "gc_pl_final_wide"
+    } else {
+        "gc_pl_final"
+    }
+}
+
 const KERNELS: &[&str] = &[
     "gc_pl_base",
     "gc_pl_powers",
     "gc_pl_measure",
     "gc_pl_final",
+    "gc_pl_measure_wide",
+    "gc_pl_final_wide",
     "gc_pl_fit",
     "combine_stabilized_pilot",
     "reduce_stabilized",
@@ -391,7 +375,7 @@ impl GcLanczos {
         // A GC chain can reach full occupation, independent of the initial
         // sector. Reuse one device matrix after the sample series for
         // endpoints beyond the static shared-memory limit.
-        let (source, shared_sites) = crate::stabilized::stabilized_kernel!(self.sites, gc_source);
+        let shared_sites = crate::stabilized::shared_sites(self.sites as i32) as usize;
         let scratch = if self.sites > shared_sites {
             2 * (2 * self.sites).pow(2)
         } else {
@@ -432,7 +416,7 @@ impl GcLanczos {
         ];
         let (model, table, errors, series, output, debug) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
-                let module = crate::load_module(exec, &source, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 let model = exec.upload_f64(&self.model)?;
                 let table = exec.alloc_f64(9 * if self.streamed { total } else { states })?;
                 let errors = exec.alloc_f64(if self.streamed { 1 } else { 3 * states })?;
@@ -502,7 +486,13 @@ impl GcLanczos {
                     // a stream-ordered reduction makes the common scales visible.
                     if self.chains > 1 {
                         args.push(Arg::I(1));
-                        exec.launch(module.function("gc_pl_measure")?, grid, threads, 0, &args)?;
+                        exec.launch(
+                            module.function(measure_entry(self.sites))?,
+                            grid,
+                            threads,
+                            0,
+                            &args,
+                        )?;
                         args.pop();
                         if let Some(r) = &mut rank {
                             r.rows(exec, &output, self.chains, output_stride, true)?;
@@ -522,7 +512,13 @@ impl GcLanczos {
                         )?;
                     }
                     args.push(Arg::I(0));
-                    exec.launch(module.function("gc_pl_measure")?, grid, threads, 0, &args)?;
+                    exec.launch(
+                        module.function(measure_entry(self.sites))?,
+                        grid,
+                        threads,
+                        0,
+                        &args,
+                    )?;
                     if let Some(r) = &mut rank {
                         r.worker.exchange(
                             exec,
@@ -579,7 +575,7 @@ impl GcLanczos {
         let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
-            let module = crate::load_module(exec, &source, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             // The kernels read each adjacent pair as one rcx.
             let coeff = exec.upload_f64(coefficient_lanes)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
@@ -630,7 +626,7 @@ impl GcLanczos {
                 // tail. Only the report prefix crosses the device boundary.
                 unsafe {
                     exec.launch(
-                        module.function("gc_pl_final")?,
+                        module.function(final_entry(self.sites))?,
                         if refinements == 0 {
                             (chains.len() as u32, 1, 1)
                         } else {

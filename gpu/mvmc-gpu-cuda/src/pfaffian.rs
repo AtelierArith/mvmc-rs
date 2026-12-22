@@ -1,7 +1,6 @@
-//! Launch geometry of the batched Pfaffian kernels of `pfaffian_batched.cu` (issue #423).
+//! Launch geometry of the Rust batched Pfaffian kernels (issue #423).
 //!
-//! The kernels are compiled into the resident interval module (see [`crate::interval`]); this
-//! module only exposes the matrix-size limit and the per-plane block geometry shared by
+//! This module exposes the matrix-size limit and per-plane block geometry shared by
 //! [`crate::interval`] and [`crate::opt`].
 
 /// Largest supported matrix side (dynamic shared memory holds `O(n)` per block).
@@ -15,7 +14,7 @@ mod rebuild_tests;
 /// `elem_bytes`/`lanes` (2 for `Complex64`, 1 for the real kernels).
 ///
 /// `pfinv_f64` (real double, even `n >= 64`) reserves the specialized reference path of
-/// `pfaffian_batched.cu`: `xs, ys, t1s, t2s` (4n doubles) plus a 32-entry reduction scratch, a
+/// `device/src/pfaffian/batched.rs`: `xs, ys, t1s, t2s` (4n doubles) plus a 32-entry reduction scratch, a
 /// 32-entry value scratch, `piv` and `idx` (n ints each) = `40 n + 384` bytes, and it is
 /// measured fastest with 256 threads for `n >= 128`. All other kernels keep the original
 /// layout (`n * elem * lanes + nt * elem + nt * 4 + n * 8` bytes) and thread rule. Both are
@@ -50,32 +49,6 @@ mod tests {
     use tenferro_ext::raw_exec::{with_raw_exec, Arg};
     use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
-    const PROBE: &str = concat!(
-        include_str!("pfaffian_panel.cuh"),
-        "\n",
-        include_str!("resident_dense.cuh"),
-        "\n",
-        include_str!("resident_complex.cuh"),
-        r#"
-extern "C" __global__ void pfaffian_panel_probe(const double* input, double* work,
-    double* output, int n, int lanes) {
-  extern __shared__ char scratch[];
-  const size_t base = (size_t)blockIdx.x*n*n*lanes;
-  for (int i=threadIdx.x;i<n*n*lanes;i+=blockDim.x) work[base+i]=input[base+i];
-  __syncthreads();
-  if (lanes==1) {
-    double* tau=reinterpret_cast<double*>(scratch);
-    const double value=resident_panel_pfaffian<ResidentRealPfOps>(work+base,n,tau,tau+n);
-    if (threadIdx.x==0) output[blockIdx.x]=value;
-  } else {
-    rcx* tau=reinterpret_cast<rcx*>(scratch);
-    const rcx value=resident_panel_pfaffian<ResidentComplexPfOps>(reinterpret_cast<rcx*>(work+base),n,tau,tau+n);
-    if (threadIdx.x==0) reinterpret_cast<rcx*>(output)[blockIdx.x]=value;
-  }
-}
-"#
-    );
-
     fn check<T: PfScalar + mvmc_gpu::testkit::TestScalar>(engine: &mut CudaEngine) {
         for n in [2, 6, 24, 26, 64, 128, 130, 256] {
             let count = 4;
@@ -85,7 +58,7 @@ extern "C" __global__ void pfaffian_panel_probe(const double* input, double* wor
             let lanes = T::lanes();
             let input = T::as_f64_lanes(&input);
             let actual = with_raw_exec(engine, "pfaffian.panel.probe", |exec| {
-                let module = crate::load_module(exec, PROBE, &["pfaffian_panel_probe"])?;
+                let module = crate::load_module(exec, &["pfaffian_panel_probe"])?;
                 let data = exec.alloc_f64(input.len())?;
                 let work = exec.alloc_f64(input.len())?;
                 let out = exec.alloc_f64(count * lanes)?;

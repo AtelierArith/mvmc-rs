@@ -110,7 +110,7 @@ pub(super) fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [
     );
     for step in 0..STEPS {
         let (energy, weights) = with_raw_exec(&mut engine, "split.complex.reference", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             if step == 0 {
                 state.resident.enqueue_random(exec, state.warmup)?;
             }
@@ -129,7 +129,7 @@ pub(super) fn reference(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, [
         .unwrap();
         state.tensor_products(&mut engine).unwrap();
         let params = with_raw_exec(&mut engine, "split.complex.post_gauge", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             state.finish_direct(exec, &module, step)?;
             download::<f64>(exec, &state.buffers.parameters, lanes * state.model.np)
         })

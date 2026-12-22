@@ -185,7 +185,7 @@ impl WeightedRows {
         measurement: &Measurement,
         window: usize,
     ) -> tenferro_tensor::Result<()> {
-        let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let module = crate::load_module(exec, PHYS_KERNELS)?;
         let s = &state.resident.sampler;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         // SAFETY: walker vectors and plane tables match s.geom. The final
@@ -315,8 +315,8 @@ impl Device {
         measurement: &Measurement,
         window: usize,
     ) -> tenferro_tensor::Result<()> {
-        let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
-        let operators = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, PHYS_KERNELS)?;
+        let operators = crate::load_module(exec, KERNELS)?;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let w = state.resident.sampler.geom.walkers;
         let data = &state.model.data;

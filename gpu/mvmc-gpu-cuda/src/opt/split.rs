@@ -192,7 +192,7 @@ impl Worker {
             proposals.finish()?;
             columns.finish()?;
             if self.rank == 0 {
-                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 // All windows and both ranks now share one physical sample order.
                 live.finish_all_weights(exec, &module, true)?;
                 live.capture_energy(exec, &module, step)?;
@@ -210,7 +210,7 @@ impl Worker {
     ) -> TensorResult<ExchangeMetrics> {
         with_raw_exec(engine, "mvmc.opt.split.update", |exec| {
             if self.rank == 0 {
-                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 self.live.finish_direct(exec, &module, step)?;
             }
             self.broadcast.send(exec, &self.live, parameters)

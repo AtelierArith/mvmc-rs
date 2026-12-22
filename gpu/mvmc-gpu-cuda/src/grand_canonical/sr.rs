@@ -164,7 +164,7 @@ impl Dense {
     }
 
     pub(super) fn means(&self, exec: &RawExec<'_, '_>, error: &DeviceBuffer) -> Result<()> {
-        let module = crate::load_module(exec, opt::SOURCE, opt::KERNELS)?;
+        let module = crate::load_module(exec, opt::KERNELS)?;
         let p = |x| exec.ptr(x).map(Arg::P);
         let [weights, total] = self.weight_args(exec)?;
         let np = Arg::I(self.dim as i32);
@@ -226,7 +226,7 @@ impl Dense {
     ) -> Result<(Vec<Complex64>, Option<SrInfoRow>)> {
         let n = self.dim;
         let mp = &data.modpara;
-        let module = crate::load_module(exec, opt::SOURCE, opt::KERNELS)?;
+        let module = crate::load_module(exec, opt::KERNELS)?;
         let p = |x| exec.ptr(x).map(Arg::P);
         let np = Arg::I(n as i32);
         let count = Arg::I(self.samples as i32);

@@ -203,7 +203,7 @@ fn replay(
             .unwrap();
         }
         with_raw_exec(&mut engine, "split.baseline", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             live.direct_means(exec, &module)
         })
         .unwrap();
@@ -349,7 +349,7 @@ fn replay(
         assert_eq!(worker.update(&mut engine, link, 0).unwrap().exchanges, 1);
     } else {
         with_raw_exec(&mut engine, "split.single.solve", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             worker.live.finish_direct(exec, &module, 0)
         })
         .unwrap();
@@ -678,7 +678,7 @@ fn sticky(path: std::path::PathBuf) {
             Worker::new(&mut engine, model.clone(), &cfg, rank, cfg.walkers.unwrap()).unwrap();
         if rank == 1 {
             with_raw_exec(&mut engine, "split.inject", |exec| {
-                // SAFETY: one i32, matching RESIDENT_ENERGY in resident_status.cuh.
+                // SAFETY: one i32, matching RESIDENT_ENERGY in device/src/status.rs.
                 unsafe { exec.upload(exec.ptr(&worker.live.resident.error)?, &[2i32]) }
             })
             .unwrap();

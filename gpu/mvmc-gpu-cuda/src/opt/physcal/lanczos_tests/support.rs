@@ -4,7 +4,7 @@ use super::*;
 fn accumulate(engine: &mut CudaEngine, powers: &[f64]) -> Vec<f64> {
     let walkers = powers.len() / 2;
     with_raw_exec(engine, "lanczos.support", |exec| {
-        let module = crate::load_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let module = crate::load_module(exec, PHYS_KERNELS)?;
         let input = exec.alloc_f64(powers.len())?;
         let output = exec.alloc_f64(lanczos::OUTPUT)?;
         let error = exec.alloc_bytes(4)?;

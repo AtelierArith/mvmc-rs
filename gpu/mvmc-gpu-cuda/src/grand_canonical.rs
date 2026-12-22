@@ -21,7 +21,6 @@ pub struct GcOutput<'a> {
     pub binary: bool,
 }
 
-const SOURCE: &str = include_str!("grand_canonical.cu");
 const KERNELS: &[&str] = &["gc_general_propose", "gc_general_commit"];
 const THREADS: u32 = 128;
 
@@ -136,7 +135,7 @@ impl GeneralGcWalkers {
     }
 
     fn enqueue_proposal(&self, exec: &RawExec<'_, '_>, tape: &DeviceBuffer) -> Result<()> {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         let p = |buffer| exec.ptr(buffer).map(Arg::P);
         // SAFETY: owned buffers match the checked dimensions and exact tape size.
         unsafe {
@@ -185,7 +184,7 @@ impl GeneralGcProposal<'_> {
     /// The f64 endpoint rows contain old log magnitude and phase, new log
     /// magnitude and phase, and the log projection ratio.
     pub fn commit(self, exec: &RawExec<'_, '_>, endpoints: &DeviceBuffer) -> Result<()> {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         self.commit_with(exec, endpoints, module.function(KERNELS[1])?)
     }
 

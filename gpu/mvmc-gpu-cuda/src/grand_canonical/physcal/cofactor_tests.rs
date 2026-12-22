@@ -1,30 +1,8 @@
 //! Compare the paired GC derivative path with explicit two-label deletions.
-use super::{upload, with_kernel_exec, Arg, CudaEngine, SOURCE, THREADS};
+use super::{upload, with_kernel_exec, Arg, CudaEngine, THREADS};
 use num_complex::Complex64 as C;
 use std::time::Instant;
 use tenferro_gpu::cuda::cuda_devices;
-
-const PROBE: &str = r#"
-extern "C" __global__ void gc_cofactor_probe(const rcx* x, const int* labels, rcx* a, rcx* work,
-    int* status, int n, int paired) {
-  if (paired) {
-    rc_gather(a, labels, n, -1, -1, x, 0, n);
-    const bool ok = gc_inverse_cofactors(a, work, n, x, labels, 0, n);
-    if (threadIdx.x == 0) *status = ok;
-    return;
-  }
-  const int m = n - 2;
-  rcx* vec = a + n*n;
-  for (int i = 0; i < n; ++i) {
-    for (int j = i+1; j < n; ++j) {
-      rc_gather(a, labels, n, i, j, x, 0, n);
-      const rcx pf = rc_block_pfaffian(a, m, vec, vec + m);
-      if (threadIdx.x == 0) work[i + j*n] = ((i+j)&1) ? pf : rc_neg(pf);
-      __syncthreads();
-    }
-  }
-}
-"#;
 
 // Large entries pair opposite halves and force pivot permutations. The small
 // dense perturbation has row sum < 0.12 for n <= 32. Isolate the first pair
@@ -51,13 +29,12 @@ fn plane(n: usize, isolated: Option<f64>) -> Vec<C> {
 }
 
 #[test]
-#[ignore = "requires CUDA and NVRTC"]
+#[ignore = "requires CUDA"]
 fn gc_inverse_cofactors_match_signed_minors() {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let source = format!("{SOURCE}\n{PROBE}");
     with_kernel_exec(&mut engine, "test.gc.cofactors", |exec| {
-        let kernel = "gc_cofactor_probe";
-        let module = crate::load_module(exec, &source, &[kernel])?;
+        const KERNEL: &str = "gc_cofactor_probe";
+        let module = crate::load_module(exec, &[KERNEL])?;
         for (n, pivot) in [
             (8, None),
             (10, None),
@@ -83,7 +60,7 @@ fn gc_inverse_cofactors_match_signed_minors() {
                 // inputs are square even planes, and the status is one i32.
                 unsafe {
                     exec.launch(
-                        module.function(kernel)?,
+                        module.function(KERNEL)?,
                         (1, 1, 1),
                         THREADS,
                         0,

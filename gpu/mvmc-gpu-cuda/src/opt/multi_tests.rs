@@ -43,7 +43,7 @@ fn check_windows(path: &Path) {
     let mut energy = vec![0.; lanes * samples];
     let mut deriv = vec![0.; lanes * samples * width];
     with_raw_exec(&mut engine, "multi.reference", |exec| {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         single.resident.enqueue_random(exec, single.warmup)?;
         for window in 0..windows {
             single.resident.enqueue_random(exec, single.interval)?;

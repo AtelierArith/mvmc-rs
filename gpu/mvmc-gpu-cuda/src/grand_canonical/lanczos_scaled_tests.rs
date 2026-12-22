@@ -81,10 +81,9 @@ fn check_scaled_phase(case: &str) {
         let model = input_with_pivot(case, z);
         let log_projection = check_input(&model, case, z);
         let states = 1 << (2 * model.sites);
-        let (source, _) = crate::stabilized::stabilized_kernel!(model.sites, gc_source);
         let mut result = [0f64; 3];
         with_kernel_exec(&mut engine, "gc.pl.scaled_phase", |exec| {
-            let module = crate::load_module(exec, &source, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let packed = exec.upload_f64(&model.model)?;
             let table = exec.alloc_f64(9 * states)?;
             let errors = exec.alloc_f64(3 * states)?;

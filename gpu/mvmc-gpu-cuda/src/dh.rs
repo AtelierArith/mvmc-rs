@@ -1,4 +1,4 @@
-//! Shared host packing for resident_dh_index in resident_dh.cuh.
+//! Shared host packing for resident_dh_index in device/src/resident/occupation.rs.
 use mvmc_core::ExpertModeData;
 
 pub(crate) fn tables(data: &ExpertModeData, ns: usize) -> Result<Vec<i32>, String> {

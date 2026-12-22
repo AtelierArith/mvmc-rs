@@ -499,6 +499,23 @@ single tenferro release for the workspace, CUDA adapter and active
 Pfaffian benchmark. Preserve the reference generators, operation order
 and device ownership when selecting an API.
 
+## Rust on the GPU (2026-12-22, #1463)
+
+The owner requires Rust for mvmc-rs application code, including sampler,
+optimization, measurement and linear algebra kernels executed on a GPU.
+CUDA C++ remains useful for independent experiments and measurements.
+Keep that code out of builds, tests and runtime kernel generation.
+
+Build the [device crate](../gpu/mvmc-gpu-cuda/README.md) with Rust's
+NVPTX backend. The optional host workspace uses stable Rust and tenferro
+0.15.1 for tensor storage, contractions, device selection, sessions and
+stream ownership. The driver accepts Rust PTX on that stream through the
+adapter in `gpu/tenferro-ext`. The public tenferro module interface
+compiles source with NVRTC and has no entry for an existing PTX program.
+Use the public interface when it supports that operation. Runtime
+dependencies such as MPI, the device driver, cuRAND and the math libraries
+used by tenferro remain external providers.
+
 ## Pfaffian backend direction (2026-11-11)
 
 The owner requests adopting tensor4all/faer's accelerated Pfaffian calculation
