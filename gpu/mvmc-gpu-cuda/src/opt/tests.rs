@@ -1054,9 +1054,8 @@ fn resident_sr_products_match_cpu_without_intermediate_transfers() {
         // SAFETY: both downloads have matching FP64 allocations and finish before drop.
         unsafe {
             exec.download(&mut gram, exec.ptr(&g)?)?;
-            exec.download(&mut ho, exec.ptr(&h)?)?;
+            exec.download(&mut ho, exec.ptr(&h)?)
         }
-        exec.synchronize()
     })
     .unwrap();
     // Three products per entry, absolute product sum at most 21.
