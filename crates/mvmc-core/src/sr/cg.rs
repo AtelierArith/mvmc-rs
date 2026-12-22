@@ -1,8 +1,9 @@
 //! Sampled SR-CG: the C 1.4.0 `StochasticOptCG` step and its CG solvers.
 
-use super::tenferro::{cg_axpby, cg_divide};
+use super::tenferro::{cg_axpby, cg_divide, CG_TENSOR_MIN};
 use super::{record_solution, select_components, SrMode, SrStorage};
 use crate::output_files::RunFiles;
+use crate::run::collective_result;
 use crate::{reducer::Reducer, ExpertModeData, VmcOptimizationState};
 use std::io;
 use std::{cell::RefCell, rc::Rc};
@@ -558,6 +559,55 @@ fn prepare_diagonal(diagonal: &[f64], shift: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Agree once per group of fallible vector operations, before the next
+/// broadcast or stop decision. The short slice loops cannot return an error.
+fn vector_result<T, R: Reducer + ?Sized>(
+    n: usize,
+    result: Result<T, String>,
+    reducer: &R,
+) -> Result<T, String> {
+    if n >= CG_TENSOR_MIN && reducer.reduction_size() > 1 {
+        collective_result(result, reducer, "SR-CG vector update")
+    } else {
+        result
+    }
+}
+
+/// Update d and return the next delta. A numerical breakdown (None) keeps
+/// the C solver status, distinct from a local execution error.
+fn update_direction(
+    preconditioner: Option<&[f64]>,
+    residual: &[f64],
+    product: &mut [f64],
+    direction: &mut [f64],
+    delta: f64,
+) -> Result<Option<f64>, String> {
+    let update = if let Some(diagonal) = preconditioner {
+        // q is reused for M^-1 r.
+        cg_divide(residual, diagonal, product)?;
+        &*product
+    } else {
+        residual
+    };
+    let delta_new = sequential_dot(residual, update);
+    if !delta_new.is_finite() || delta.abs() < CG_TINY {
+        return Ok(None);
+    }
+    let beta = delta_new / delta;
+    if !beta.is_finite() {
+        return Ok(None);
+    }
+    // C:575 keeps beta*delta to preserve the rounding of later
+    // alpha and stop decisions in plain CG.
+    let next = if preconditioner.is_some() {
+        delta_new
+    } else {
+        delta * beta
+    };
+    cg_axpby(1.0, update, beta, direction)?;
+    Ok(Some(next))
+}
+
 impl SampledSrOperator {
     /// Solve with C 1.4.0 `StochasticOptCG_Main`: residual-norm stop test,
     /// 20-iteration residual refresh and the breakdown/non-convergence status.
@@ -661,8 +711,9 @@ impl SampledSrOperator {
             let mut r = vec![0.0; n];
             let mut d = vec![0.0; n];
             apply(&mut r, &mut solution)?;
-            cg_axpby(1.0, gradient, -1.0, &mut r)?;
-            cg_divide(&r, diagonal, &mut d)?;
+            let initial = cg_axpby(1.0, gradient, -1.0, &mut r)
+                .and_then(|()| cg_divide(&r, diagonal, &mut d));
+            vector_result(n, initial, reducer)?;
             (r, d)
         } else {
             (gradient.to_vec(), gradient.to_vec())
@@ -711,36 +762,27 @@ impl SampledSrOperator {
             if !alpha.is_finite() {
                 return finish(solution, failed, iter, residual, direction);
             }
-            cg_axpby(alpha, &direction, 1.0, &mut solution)?;
-            if (iter + 1) % 20 == 0 {
+            let solution_update = cg_axpby(alpha, &direction, 1.0, &mut solution);
+            let residual_update = if (iter + 1) % 20 == 0 {
+                vector_result(n, solution_update, reducer)?;
                 apply(&mut residual, &mut solution)?;
-                cg_axpby(1.0, gradient, -1.0, &mut residual)?;
+                cg_axpby(1.0, gradient, -1.0, &mut residual)
             } else {
-                cg_axpby(-alpha, &product, 1.0, &mut residual)?;
-            }
-            let update = if let Some(diagonal) = &preconditioner {
-                // q is reused for M^-1 r.
-                cg_divide(&residual, diagonal, &mut product)?;
-                &product
-            } else {
-                &residual
+                solution_update.and_then(|()| cg_axpby(-alpha, &product, 1.0, &mut residual))
             };
-            let delta_new = sequential_dot(&residual, update);
-            if !delta_new.is_finite() || delta.abs() < CG_TINY {
+            let next = residual_update.and_then(|()| {
+                update_direction(
+                    preconditioner.as_deref(),
+                    &residual,
+                    &mut product,
+                    &mut direction,
+                    delta,
+                )
+            });
+            let Some(next_delta) = vector_result(n, next, reducer)? else {
                 return finish(solution, failed, iter, residual, direction);
-            }
-            let beta = delta_new / delta;
-            if !beta.is_finite() {
-                return finish(solution, failed, iter, residual, direction);
-            }
-            if preconditioner.is_some() {
-                delta = delta_new;
-            } else {
-                // C:575 keeps beta*delta to preserve the rounding of later
-                // alpha and stop decisions in plain CG.
-                delta *= beta;
-            }
-            cg_axpby(1.0, update, beta, &mut direction)?;
+            };
+            delta = next_delta;
             iter += 1;
             observe(|observer| {
                 observer.iteration(CgIterationView {
@@ -837,8 +879,9 @@ impl SampledSrOperator {
         }
         reducer.broadcast_f64(0, x)?;
         observe(|observer| observer.product(CgProductPhase::RootSearch, x, &[]));
-        if self.samples == 0 {
+        let local = if self.samples == 0 {
             z.fill(0.0);
+            Ok(())
         } else {
             product(
                 &crate::sr::tenferro::CgSamples {
@@ -851,10 +894,18 @@ impl SampledSrOperator {
                 x,
                 z,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+        };
+        if local.is_ok() {
+            observe(|observer| observer.product(CgProductPhase::Local, x, z));
         }
-        observe(|observer| observer.product(CgProductPhase::Local, x, z));
-        reducer.barrier();
+        // The global status reduction also supplies the synchronization
+        // before C's raw product sum. Ranks with no samples participate too.
+        if reducer.reduction_size() > 1 {
+            collective_result(local, reducer, "SR-CG sampled product")?;
+        } else {
+            local?;
+        }
         reducer.allreduce_sum_f64(z);
         observe(|observer| observer.product(CgProductPhase::Global, x, z));
         let coef = sequential_dot(&self.mean, x);
@@ -874,6 +925,68 @@ mod collective_tests {
     use std::cell::RefCell;
 
     struct UnimplementedMultiRank;
+
+    #[test]
+    fn wide_vector_failure_stops_peers_before_the_next_broadcast() {
+        use std::cell::Cell;
+
+        struct PeerFailure {
+            fail_at: usize,
+            broadcasts: Cell<usize>,
+            agreements: Cell<usize>,
+        }
+        impl Reducer for PeerFailure {
+            fn world_size(&self) -> usize {
+                2
+            }
+            fn broadcast_f64(&self, _: usize, _: &mut [f64]) -> Result<(), String> {
+                self.broadcasts.set(self.broadcasts.get() + 1);
+                Ok(())
+            }
+            fn allreduce_sum_i64(&self, status: &mut [i64]) {
+                assert_eq!(status, [0]);
+                self.agreements.set(self.agreements.get() + 1);
+                status[0] = i64::from(self.agreements.get() == self.fail_at);
+            }
+            fn allreduce_sum_f64(&self, _: &mut [f64]) {}
+            fn allreduce_sum_c64(&self, _: &mut [num_complex::Complex64]) {
+                panic!("unexpected complex reduction");
+            }
+        }
+        // Each regular iteration has one product and one vector agreement.
+        // Iteration 20 requires another product to refresh the residual.
+        for (variant, fail_at, broadcasts) in [
+            (CgVariant::DiagScale, 2, 1),
+            (CgVariant::Plain, 2, 1),
+            (CgVariant::Plain, 40, 20),
+            (CgVariant::Plain, 42, 21),
+        ] {
+            let reducer = PeerFailure {
+                fail_at,
+                broadcasts: Cell::new(0),
+                agreements: Cell::new(0),
+            };
+            let mut op = SampledSrOperator::new(CG_TENSOR_MIN, 0, false);
+            for (i, value) in op.diagonal.iter_mut().enumerate() {
+                *value = (i + 1) as f64;
+            }
+            let result = op.solve_variant_with_reducer(
+                variant,
+                &[1.; CG_TENSOR_MIN],
+                1.,
+                1.,
+                0.,
+                25,
+                &reducer,
+            );
+            assert_eq!(
+                result.err().as_deref(),
+                Some("SR-CG vector update failed on another MPI rank")
+            );
+            assert_eq!(reducer.agreements.get(), fail_at);
+            assert_eq!(reducer.broadcasts.get(), broadcasts);
+        }
+    }
 
     impl Reducer for UnimplementedMultiRank {
         fn world_size(&self) -> usize {
@@ -1000,6 +1113,10 @@ mod collective_tests {
     }
 
     impl Reducer for RemoteSamples {
+        fn world_size(&self) -> usize {
+            2
+        }
+
         fn broadcast_f64(&self, root: usize, values: &mut [f64]) -> Result<(), String> {
             assert_eq!(root, 0);
             self.events.borrow_mut().push("root search vector");
@@ -1007,10 +1124,6 @@ mod collective_tests {
                 *value = root_value;
             }
             Ok(())
-        }
-
-        fn barrier(&self) {
-            self.events.borrow_mut().push("global barrier");
         }
 
         fn allreduce_sum_f64(&self, values: &mut [f64]) {
@@ -1025,8 +1138,9 @@ mod collective_tests {
             panic!("CG sampled product is real");
         }
 
-        fn allreduce_sum_i64(&self, _: &mut [i64]) {
-            panic!("unexpected counter reduction");
+        fn allreduce_sum_i64(&self, values: &mut [i64]) {
+            assert_eq!(values, [0]);
+            self.events.borrow_mut().push("global product status");
         }
     }
 
@@ -1055,7 +1169,7 @@ mod collective_tests {
             *reducer.events.borrow(),
             [
                 "root search vector",
-                "global barrier",
+                "global product status",
                 "raw sampled product"
             ]
         );

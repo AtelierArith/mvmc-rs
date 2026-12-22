@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn direct_sr_output_error_restores_the_writer_and_successful_peers() {
+    struct Rank {
+        writer: bool,
+        calls: std::cell::Cell<usize>,
+    }
+    impl Reducer for Rank {
+        fn allreduce_sum_i64(&self, flags: &mut [i64]) {
+            self.calls.set(self.calls.get() + 1);
+            assert_eq!(flags, [i64::from(self.writer)]);
+            flags[0] = 1;
+        }
+        fn allreduce_sum_f64(&self, _: &mut [f64]) {
+            panic!("unexpected real reduction");
+        }
+        fn allreduce_sum_c64(&self, _: &mut [Complex64]) {
+            panic!("unexpected complex reduction");
+        }
+    }
+    for writer in [true, false] {
+        let rank = Rank {
+            writer,
+            calls: 0.into(),
+        };
+        let mut data = ExpertModeData::new();
+        data.slater_params = vec![Complex64::new(1., 0.)];
+        let before = data.clone();
+        data.slater_params[0].re = 3.;
+        let output = if writer {
+            Err(std::io::Error::other("writer full"))
+        } else {
+            Ok(())
+        };
+        let error = agree_sr_update(&mut data, Some(before), 4, Ok(0), output, &rank).unwrap_err();
+        assert_eq!(rank.calls.get(), 1);
+        assert_eq!(data.slater_params, [Complex64::new(1., 0.)]);
+        assert!(error.contains("step 4"));
+        assert_eq!(error.contains("writer full"), writer);
+    }
+}
+
+#[test]
 fn failed_options_agree_once_per_group_and_reach_the_multidef_job() {
     #[derive(Default)]
     struct Agreements(std::cell::RefCell<Vec<bool>>);
