@@ -52,6 +52,16 @@ pub trait BlasScalar:
     fn julia_inv(self) -> Self;
     /// Division using the Julia scalar operation.
     fn julia_div(self, rhs: Self) -> Self;
+    /// A rounded reciprocal can hide overflow in a subsequent complex product.
+    fn has_tiny_pivot(_vt: &[Self]) -> bool {
+        false
+    }
+    fn pivot_quotient(self, rhs: Self) -> Self {
+        self * rhs.julia_inv()
+    }
+    fn pivot_product(self, _numerator: Self, _pivot: Self, edge: Self) -> Self {
+        self * edge
+    }
 }
 
 impl BlasScalar for f64 {
@@ -77,6 +87,22 @@ impl BlasScalar for Complex64 {
     }
     fn julia_div(self, rhs: Self) -> Self {
         crate::julia_complex::divide(self, rhs)
+    }
+    fn has_tiny_pivot(vt: &[Self]) -> bool {
+        vt.iter()
+            .step_by(2)
+            .any(|v| v.re.is_subnormal() && v.im.is_subnormal())
+    }
+    fn pivot_quotient(self, rhs: Self) -> Self {
+        crate::julia_complex::subnormal_quotient(self, rhs)
+            .unwrap_or_else(|| self * rhs.julia_inv())
+    }
+    fn pivot_product(self, numerator: Self, pivot: Self, edge: Self) -> Self {
+        use crate::julia_complex::{subnormal_quotient, subnormal_unit_divisor};
+        subnormal_unit_divisor(numerator, pivot)
+            .filter(|_| self.is_finite())
+            .and_then(|w| subnormal_quotient(edge, w))
+            .unwrap_or_else(|| self * edge)
     }
 }
 

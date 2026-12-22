@@ -132,6 +132,8 @@ Items noticed while writing this manual, to be handled by separate issues. "Obse
 
 23. **Overflowing pivot reciprocals** (#1438). A C 1.5.0 three-move update can return NaN for a finite Pfaffian. Rust's upper-triangle PfaPack path divides the pivot column directly when the reciprocal overflows. An unrepresentable inverse still causes failure when requested. [Julia-mVMC#147](https://github.com/tmisawa/Julia-mVMC/issues/147)
 
+24. **Subnormal complex reciprocals** (#1458). C 1.5.0 can report success with NaNs in the inverse even when both components of a complex pivot's reciprocal fit. The CPU solver retains the rounding error of the scaled squared norm to distinguish the largest finite reciprocal from overflow. [Julia-mVMC#153](https://github.com/tmisawa/Julia-mVMC/issues/153)
+
 ## 11.6 What this manual did not verify
 
 MPI execution (no launcher was available), macOS behaviour, the example programs under `crates/mvmc-cli/examples`, OptTrans (`-o`) runs,

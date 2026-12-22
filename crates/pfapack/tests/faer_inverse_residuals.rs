@@ -1,6 +1,78 @@
 #![cfg(feature = "faer-backend")]
 use num_complex::Complex64;
 use pfapack::faer_pfaffian::{ComplexPfaffianInverseWorkspace, RealPfaffianInverseWorkspace};
+
+#[test]
+fn colmat_must_not_publish_a_rounded_finite_inverse_on_true_overflow() {
+    // Work in units of 2^-1074. The larger component overflows iff
+    // x * 2^50 >= (x² + y²) * (1 - 2^-54). Compare integers exactly.
+    let x = 1_110_136_026_483_235_u128;
+    let mut provider = ComplexPfaffianInverseWorkspace::new(2);
+    for y in [132_287_760_220_397_u128, 132_287_760_220_398] {
+        let norm = x * x + y * y;
+        let finite = norm - (norm >> 54) > x << 50;
+        let (x, y) = (f64::from_bits(x as u64), f64::from_bits(y as u64));
+        for z in [Complex64::new(x, -y), Complex64::new(y, -x)] {
+            let mut a = [Complex64::ZERO, Complex64::ZERO, z, Complex64::ZERO];
+            let input = a;
+            let mut lower = [Complex64::ZERO; 4];
+            let mut work = lower;
+            let result = provider.rebuild_upper::<false>(&mut a, &mut lower, &mut work, |_| true);
+            if finite {
+                assert!((result.unwrap() - z).norm() <= f64::from_bits(1));
+                assert!((z * a[1] - Complex64::ONE).norm() <= 8. * f64::EPSILON);
+            } else {
+                assert!(result.is_err(), "z={z:?}");
+                assert_eq!(a, input);
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_reciprocal_can_recover_from_the_original_upper_triangle() {
+    use pfapack::faer_pfaffian::PfaffianError;
+    use pfapack::{utu2inv_complex, utu2pfa_complex, zsktf2_c_compat, PivotIndex1Based, SqMat};
+
+    let x = f64::MIN_POSITIVE / 4.;
+    let z = Complex64::new(x, (x * 2_f64.powi(-27)).next_up());
+    for n in [2, 64, 130] {
+        let mut a = vec![Complex64::ZERO; n * n];
+        for i in 0..n - 1 {
+            a[i + (i + 1) * n] = if i == 0 { z } else { Complex64::ONE };
+        }
+        let input = a.clone();
+        let mut lower = vec![Complex64::ZERO; n * n];
+        let mut work = lower.clone();
+        let mut provider = ComplexPfaffianInverseWorkspace::new(n);
+        let pf = match provider.rebuild_upper::<false>(&mut a, &mut lower, &mut work, |_| true) {
+            Ok(pf) => pf,
+            Err(PfaffianError::NonFiniteInverse | PfaffianError::NumericalFailure) => {
+                // colmat 0.36 can round the reciprocal to infinity. The
+                // sampler must still own an untouched C-order fallback.
+                assert_eq!(a, input);
+                let mut mat = SqMat::new(&mut a, n);
+                let mut piv = vec![PivotIndex1Based(0); n];
+                zsktf2_c_compat(&mut mat, &mut piv).unwrap();
+                let pf = utu2pfa_complex(&mat, &piv);
+                utu2inv_complex(
+                    &mut mat,
+                    &piv,
+                    &mut lower[..n - 1],
+                    &mut SqMat::new(&mut work, n),
+                );
+                pf
+            }
+            Err(e) => panic!("unexpected colmat error: {e:?}"),
+        };
+        assert!((pf - z).norm() <= f64::from_bits(1));
+        assert!(a.iter().all(|v| v.is_finite()));
+        for r in [a[1], -a[n]] {
+            assert!((z * r - Complex64::ONE).norm() <= 8. * f64::EPSILON);
+        }
+    }
+}
+
 #[test]
 fn permuted_pairs_have_small_backward_error_across_panels() {
     for n in [4, 8, 26, 64, 130] {

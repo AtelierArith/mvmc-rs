@@ -1274,6 +1274,11 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
 // GNU/Linux uses libgcc's Smith ratio; macOS ARM uses compiler-rt's FMA
 // quotient. Intel macOS retains its archived arithmetic for ordinary divisors.
 fn fsz_divide(a: Complex64, b: Complex64) -> Complex64 {
+    // Both the platform numerator and norm can lose the last finite
+    // quotient or conceal a true overflow for a subnormal pivot.
+    if let Some(q) = pfapack::julia_complex::subnormal_quotient(a, b) {
+        return q;
+    }
     // On other platforms the unscaled quotient would turn 1/b into zero
     // when only the squared norm of a finite divisor overflows.
     if cfg!(any(
@@ -1626,6 +1631,99 @@ fn ensure_workspace_complex(ws: &mut PfaPackWorkspace, n_size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subnormal_reciprocal_boundary_in_normal_and_fsz_rebuilds() {
+        // Julia-mVMC#153. Padding with unit pairs also exercises the
+        // colmat numerical-failure fallback in builds with faer-pfaffian.
+        let x = f64::MIN_POSITIVE / 4.;
+        let edge = x * 2_f64.powi(-27);
+        for n in [2, 4, 64, 130] {
+            let ne = n / 2;
+            let sites: Vec<_> = (0..n).map(|i| (i % ne) as i64).collect();
+            let spins: Vec<_> = (0..n).map(|i| (i / ne) as i64).collect();
+            let pool = ThreadedPfaPackWorkspace::new(n, 1);
+            let mut slater = SlaterElmFlat::zeros(1, ne);
+            for i in 1..n - 1 {
+                let v = Complex64::from(if i % 2 == 0 { 1. } else { 0.5 });
+                slater.set(0, i, i + 1, v);
+                slater.set(0, i + 1, i, -v);
+            }
+            // Also check the pair for which colmat can round a true
+            // overflow down to MAX. The exact test uses subnormal units.
+            let a = f64::from_bits(1_110_136_026_483_235);
+            let b = f64::from_bits(132_287_760_220_397);
+            let mut cases = vec![
+                (Complex64::new(-edge.next_up(), x), None, true),
+                (Complex64::new(-edge, x), None, false),
+                (Complex64::new(b, -a), None, false),
+                (Complex64::new(b.next_up(), -a), None, true),
+            ];
+            if n == 4 {
+                // Upper entries z,p,1 give invM[0,3] = p/z. Both signs
+                // of the small imaginary part round differently at MAX.
+                let z = Complex64::new(x, edge.next_up());
+                let d = 2_f64.powi(-29);
+                cases.extend([
+                    (z, Some(Complex64::I), true),
+                    (z, Some(-Complex64::I), true),
+                    (z, Some(Complex64::new(1., -d)), true),
+                    (z, Some(Complex64::new(1., d)), false),
+                ]);
+                // The opposite sweep forms (1/z)*p. A rounded reciprocal
+                // would also reject the first of these adjacent numerators.
+                let z = Complex64::new(
+                    f64::from_bits(0x000d_1425_b80e_b980),
+                    f64::from_bits(0x0000_0f9b_ef77_2450),
+                );
+                let a = f64::from_bits(0x400a_284b_701d_7300);
+                let b = f64::from_bits(0x3f8f_37de_ee48_4854);
+                cases.extend([
+                    (z, Some(Complex64::new(a, b)), true),
+                    (z, Some(Complex64::new(a, b.next_up())), false),
+                ]);
+            }
+            for (z, p, ok) in cases {
+                let numerator = p.unwrap_or(Complex64::ONE);
+                assert_eq!(fsz_divide(numerator, z).is_finite(), ok);
+                slater.set(0, 0, 1, z);
+                slater.set(0, 1, 0, -z);
+                if let Some(p) = p {
+                    slater.set(0, 1, 2, p);
+                    slater.set(0, 2, 1, -p);
+                }
+                for fsz in [false, true] {
+                    let mut inv = InvMColMajor::zeros(1, ne);
+                    let mut pf = [Complex64::ZERO];
+                    if fsz {
+                        let result = calc_m_all_fsz_complex(
+                            &sites, &spins, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                        );
+                        let error = CalcMAllError::NonFinitePfaffian { qp: 0 };
+                        assert_eq!(result, if ok { Ok(()) } else { Err(error) }, "n={n}");
+                    } else {
+                        let info = calc_m_all_complex_native_info(
+                            &sites, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                        )
+                        .unwrap();
+                        assert_eq!(info, i32::from(!ok), "n={n}");
+                    }
+                    if ok {
+                        assert!((pf[0] - z).norm() <= f64::from_bits(1));
+                        // invM stores -A^-1. Test both signs at unit scale.
+                        for r in [inv.get(0, 0, 1), -inv.get(0, 1, 0)] {
+                            assert!((z * r - Complex64::ONE).norm() <= 8. * f64::EPSILON);
+                        }
+                        if let Some(p) = p {
+                            for r in [inv.get(0, 0, 3), -inv.get(0, 3, 0)] {
+                                assert!((z * r - p).norm() <= 8. * f64::EPSILON);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bounded_pivot_checks_the_inverse_even_with_zero_info() {

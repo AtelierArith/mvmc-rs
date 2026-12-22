@@ -1,4 +1,4 @@
-// Independent kernel probes for #1437, #1451 and #1454. See README.md for the extraction.
+// Independent kernel probes for #1437, #1451, #1454 and #1458. See README.md for the extraction.
 #include <complex.h>
 #include <float.h>
 #include <math.h>
@@ -151,7 +151,40 @@ static int support(int kind, int e) {
            !(cabs(pf - (4. * x) * phase) <= (16. * DBL_EPSILON) * (4. * x));
 }
 
+// Julia-mVMC#153. Pf = z and B01 = 1/z. Round only the final binary128
+// quotients to binary64. Extended precision can miss the overflow midpoint.
+static int reciprocal(int rot, double y) {
+    const double x = 0x1p-1024;
+    const double complex z = rot ? CMPLX(-y, x) : CMPLX(x, y);
+    memset(input, 0, 4 * sizeof(input[0]));
+    set_pair(2, 0, 1, z);
+    double complex pf = CMPLX(NAN, NAN);
+    const int status = solve(2, 1, &pf);
+    const __float128 den = (__float128)x * x + (__float128)y * y;
+    const double re = (__float128)creal(z) / den, im = -(__float128)cimag(z) / den;
+    const int expected = isfinite(re) && isfinite(im);
+    const int actual = isfinite(creal(mat[2])) && isfinite(cimag(mat[2]));
+    printf("rot=%d y=%a status=%d pf=(%a,%a) expected=(%a,%a) B01=(%a,%a) "
+           "finite=%d valid_out=%d\n", rot, y, status, creal(pf), cimag(pf),
+           re, im, creal(mat[2]), cimag(mat[2]), expected, actual);
+    if (status) return expected;
+    if (!(cabs(pf - z) <= DBL_TRUE_MIN)) return 1;
+    // Permit the known nonfinite result only at the affected finite neighbor.
+    if (!actual) return expected && y != nextafter(0x1p-1051, 1.);
+    const double tol = 8 * DBL_EPSILON;
+    return !expected || !(cabs(z * mat[2] - 1.) <= tol && cabs(z * mat[1] + 1.) <= tol);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--reciprocal") == 0) {
+        const double edge = 0x1p-1051;
+        const double values[] = {4 * edge, 2 * edge, nextafter(edge, 1.), edge, 0.};
+        int failed = 0;
+        for (int rot = 0; rot < 2; ++rot)
+            for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i)
+                failed += reciprocal(rot, values[i]);
+        return failed != 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--support") == 0) {
         const int powers[] = {1, 64, 512, 1022};
         int failed = 0;
