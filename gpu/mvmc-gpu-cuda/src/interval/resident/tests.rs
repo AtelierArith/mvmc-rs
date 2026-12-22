@@ -1745,11 +1745,7 @@ fn lanczos_repair_growth_and_zero_recovery() {
             ],
             "{name}"
         );
-        assert_eq!(
-            occ.to_vec(),
-            crate::interval::walker_occupancy(&result.ele, &g),
-            "{name}"
-        );
+        assert_eq!(occ.to_vec(), g.occupancy(&result.ele, 1).unwrap(), "{name}");
         assert_eq!(
             history[6..].iter().map(|x| *x as u64).collect::<Vec<_>>(),
             [mask, 0],

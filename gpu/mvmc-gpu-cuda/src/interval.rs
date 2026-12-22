@@ -19,6 +19,8 @@
 use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer};
 use tenferro_tensor::Engine;
 
+mod layout;
+use layout::{check_prefix, InitialTables, WalkerLayout};
 #[cfg(test)]
 mod prepare_tests;
 pub(crate) mod resident;
@@ -186,6 +188,7 @@ pub struct IntervalResults {
 /// Resident device state of one interval series.
 pub struct IntervalSampler {
     pub(crate) geom: IntervalGeometry,
+    slots: WalkerLayout,
     /// Complex normal-orbital tables (#678): `inv`, `pf`, `slater`, `weights`
     /// and the factorization scratch hold interleaved (re, im) FP64 pairs.
     pub(crate) complex: bool,
@@ -246,31 +249,6 @@ fn rebuild_indices(walkers: &[usize], capacity: usize) -> Result<Vec<i32>, Strin
     Ok(indices)
 }
 
-fn occupancy(ele: &[i32], geom: &IntervalGeometry) -> Vec<i32> {
-    let mut occ = vec![0i32; geom.walkers * 2 * geom.nsite];
-    for w in 0..geom.walkers {
-        for spin in 0..2usize {
-            for j in 0..geom.ne {
-                let site = ele[w * geom.n + j + spin * geom.ne] as usize;
-                occ[w * 2 * geom.nsite + site + spin * geom.nsite] = 1;
-            }
-        }
-    }
-    occ
-}
-
-/// Occupancy (`ele_num`, `[site] up then [site] down`) of one walker's configuration.
-fn walker_occupancy(ele: &[i32], geom: &IntervalGeometry) -> Vec<i32> {
-    let mut occ = vec![0i32; 2 * geom.nsite];
-    for spin in 0..2usize {
-        for j in 0..geom.ne {
-            let site = ele[j + spin * geom.ne] as usize;
-            occ[site + spin * geom.nsite] = 1;
-        }
-    }
-    occ
-}
-
 impl IntervalSampler {
     /// Allocate the resident buffers and upload `host`. `total_hops` is the tape length in hops
     /// per walker (uploaded with [`Self::upload_tape`]); `exchange_fraction` is the Julia GPU
@@ -290,8 +268,7 @@ impl IntervalSampler {
             host,
             total_hops,
             exchange_fraction,
-            true,
-            false,
+            InitialTables::Supplied,
         )
     }
 
@@ -305,7 +282,14 @@ impl IntervalSampler {
         total_hops: usize,
         complex: bool,
     ) -> Result<Self, String> {
-        Self::prepare_buffers(backend, geom, host, total_hops, 0.0, false, complex)
+        Self::prepare_buffers(
+            backend,
+            geom,
+            host,
+            total_hops,
+            0.0,
+            InitialTables::Rebuild { complex },
+        )
     }
 
     fn prepare_buffers<B: Engine + ?Sized>(
@@ -314,8 +298,7 @@ impl IntervalSampler {
         host: &IntervalHost<'_>,
         total_hops: usize,
         exchange_fraction: f64,
-        upload_tables: bool,
-        complex: bool,
+        source: InitialTables,
     ) -> Result<Self, String> {
         if exchange_fraction != 0.0 {
             return Err(
@@ -323,54 +306,47 @@ impl IntervalSampler {
                     .to_string(),
             );
         }
-        if complex && upload_tables {
-            return Err("complex interval tables are factored on the device".into());
-        }
-        let (w, n, nsite, nqp) = (geom.walkers, geom.n, geom.nsite, geom.nqp);
-        // FP64 values per table scalar.
-        let lanes = 1 + usize::from(complex);
-        let n2 = geom.n2();
-        let nplanes = w * nqp;
-        let occ_host = occupancy(host.ele, &geom);
+        let layout = geom.checked_layout(total_hops, source, host.slater.is_empty())?;
+        let occ_host = layout.validate_host(geom, host, source)?;
+        let slots = layout.slots;
+        let w = geom.walkers;
+        let inv_len = w * slots.inv;
+        let pf_len = w * slots.pf;
         with_raw_exec(backend, "mvmc.interval.prepare", |exec| {
             // Both RawExec allocation helpers use tenferro 0.15 alloc_output,
             // which zero-fills on this stream even when reusing device memory.
             // Counters and any tables awaiting a rebuild start at zero.
-            let ele = exec.alloc_bytes(w * n * 4)?;
-            let occ = exec.alloc_bytes(w * 2 * nsite * 4)?;
-            let inv = exec.alloc_f64(w * nqp * n * n * lanes)?;
-            let pf = exec.alloc_f64(w * nqp * lanes)?;
+            let ele = exec.alloc_bytes(w * slots.ele * 4)?;
+            let occ = exec.alloc_bytes(w * slots.occ * 4)?;
+            let inv = exec.alloc_f64(inv_len)?;
+            let pf = exec.alloc_f64(pf_len)?;
             let aw = exec.alloc_bytes(w * 4)?;
             let logip = exec.alloc_f64(w)?;
-            // BackFlow builds occupied blocks from the live parameters and
-            // never reads a configuration-independent Slater table.
-            let slater = exec.alloc_f64(if !upload_tables && host.slater.is_empty() {
-                1
-            } else {
-                nqp * n2 * n2 * lanes
-            })?;
-            let weights = exec.alloc_f64(nqp * lanes)?;
-            let gutz = exec.alloc_bytes(nsite.max(1) * 4)?;
-            let jast = exec.alloc_bytes((nsite * nsite).max(1) * 4)?;
+            let slater = exec.alloc_f64(layout.slater.max(1))?;
+            let weights = exec.alloc_f64(layout.weights)?;
+            let gutz = exec.alloc_bytes(geom.nsite * 4)?;
+            let jast = exec.alloc_bytes(layout.jast * 4)?;
             let params = exec.alloc_f64(geom.nproj.max(1))?;
-            let tape = exec.alloc_bytes((w * total_hops * 5 * 4).max(1))?;
-            let hop_off = exec.alloc_bytes(w.max(1) * 4)?;
-            let hops_done = exec.alloc_bytes(w.max(1) * 4)?;
-            let rebuild = exec.alloc_bytes(w.max(1) * 4)?;
-            let accepts = exec.alloc_bytes(w.max(1) * 4)?;
-            let rec_walker = exec.alloc_bytes(w.max(1) * 4)?;
-            let planes_nn = nplanes.max(1) * n * n;
-            let plane_buf = exec.alloc_f64(planes_nn * lanes)?;
-            let pfinv_w = exec.alloc_f64(planes_nn * lanes)?;
-            let pfinv_out = exec.alloc_f64(planes_nn * lanes)?;
-            let pfinv_pf = exec.alloc_f64(nplanes.max(1) * lanes)?;
-            let pfinv_st = exec.alloc_bytes(nplanes.max(1) * 4)?;
+            let tape = exec.alloc_bytes((layout.tape_words * 4).max(1))?;
+            let hop_off = exec.alloc_bytes(w * 4)?;
+            let hops_done = exec.alloc_bytes(w * 4)?;
+            let rebuild = exec.alloc_bytes(w * 4)?;
+            let accepts = exec.alloc_bytes(w * 4)?;
+            let rec_walker = exec.alloc_bytes(w * 4)?;
+            let plane_buf = exec.alloc_f64(inv_len)?;
+            let pfinv_w = exec.alloc_f64(inv_len)?;
+            let pfinv_out = exec.alloc_f64(inv_len)?;
+            let pfinv_pf = exec.alloc_f64(pf_len)?;
+            let pfinv_st = exec.alloc_bytes(layout.planes * 4)?;
+            // SAFETY: validate_host checked all uploaded slices against this layout.
             unsafe {
                 exec.upload(exec.ptr(&ele)?, host.ele)?;
                 exec.upload(exec.ptr(&occ)?, &occ_host)?;
-                if upload_tables {
-                    let logip_host: Vec<_> = (0..w)
-                        .map(|k| f64_log_ip(&host.pf[k * nqp..(k + 1) * nqp], host.weights))
+                if source.supplied() {
+                    let logip_host: Vec<_> = host
+                        .pf
+                        .chunks_exact(geom.nqp)
+                        .map(|pf| f64_log_ip(pf, host.weights))
                         .collect();
                     exec.upload(exec.ptr(&inv)?, host.inv)?;
                     exec.upload(exec.ptr(&pf)?, host.pf)?;
@@ -384,7 +360,8 @@ impl IntervalSampler {
             }
             Ok(Self {
                 geom,
-                complex,
+                slots,
+                complex: source.complex(),
                 total_hops,
                 exchange_fraction,
                 ele,
@@ -422,12 +399,16 @@ impl IntervalSampler {
     /// Upload a `u32` tape of `walkers * total_hops * 5` words in the Julia GPU layout
     /// `[word][walker][step]` (word-fastest, then walker, then step; linear index
     /// `5*(walker + walkers*step) + word`). The same tape can be handed to Julia's
-    /// `gpu_sample!(s; tape=...)` for a shared-tape parity check.
+    /// `gpu_sample!(s; tape=...)` for a shared-tape parity check. A shorter slice
+    /// replaces just that prefix and leaves the remaining words untouched.
     pub fn upload_tape<B: Engine + ?Sized>(
         &self,
         backend: &mut B,
         tape: &[u32],
     ) -> Result<(), String> {
+        check_prefix("tape", tape, self.tape.byte_len())?;
+        // SAFETY: the prefix fits the logical allocation. A zero-hop tape's
+        // one-byte sentinel cannot accommodate even one u32.
         with_raw_exec(backend, "mvmc.interval.tape", |exec| unsafe {
             exec.upload(exec.ptr(&self.tape)?, tape)
         })
@@ -445,6 +426,7 @@ impl IntervalSampler {
 
     /// Re-upload the inverse/Pfaffian state (a host-rebuild fallback or a benchmark reset):
     /// the tables, the accepted-move window (`aw`) and the cached `log|inner product|`.
+    /// Each slice may replace a prefix of the corresponding resident array.
     pub fn upload_tables<B: Engine + ?Sized>(
         &self,
         backend: &mut B,
@@ -453,7 +435,12 @@ impl IntervalSampler {
         aw: &[i32],
         logip: &[f64],
     ) -> Result<(), String> {
+        check_prefix("inverse", inv, self.inv.byte_len())?;
+        check_prefix("Pfaffian", pf, self.pf.byte_len())?;
+        check_prefix("window", aw, self.aw.byte_len())?;
+        check_prefix("log amplitude", logip, self.logip.byte_len())?;
         with_raw_exec(backend, "mvmc.interval.tables", |exec| {
+            // SAFETY: all four prefixes fit in their logical buffers.
             unsafe {
                 exec.upload(exec.ptr(&self.inv)?, inv)?;
                 exec.upload(exec.ptr(&self.pf)?, pf)?;
@@ -667,12 +654,12 @@ impl IntervalSampler {
         backend: &mut B,
         w: usize,
     ) -> Result<Vec<i32>, String> {
-        let g = self.geom;
-        let mut out = vec![0i32; g.n];
+        let offset = self.slots.offsets(w)?;
+        let mut out = vec![0i32; self.slots.ele];
         with_raw_exec(backend, "mvmc.interval.ele", |exec| {
             let ptr = exec.ptr(&self.ele)?;
             // SAFETY: `ele` holds `walkers * n` i32.
-            unsafe { exec.download(&mut out, ptr + (w * g.n * 4) as u64)? };
+            unsafe { exec.download(&mut out, ptr + offset.ele)? };
             Ok(())
         })
         .map_err(|e| e.to_string())?;
@@ -685,12 +672,12 @@ impl IntervalSampler {
         backend: &mut B,
         w: usize,
     ) -> Result<Vec<f64>, String> {
-        let g = self.geom;
-        let mut out = vec![0f64; g.nqp];
+        let offset = self.slots.offsets(w)?;
+        let mut out = vec![0f64; self.slots.pf];
         with_raw_exec(backend, "mvmc.interval.pf", |exec| {
             let ptr = exec.ptr(&self.pf)?;
-            // SAFETY: `pf` holds `walkers * nqp` f64.
-            unsafe { exec.download(&mut out, ptr + (w * g.nqp * 8) as u64)? };
+            // SAFETY: `pf` holds one real or interleaved complex column per walker.
+            unsafe { exec.download(&mut out, ptr + offset.pf)? };
             Ok(())
         })
         .map_err(|e| e.to_string())?;
@@ -700,7 +687,8 @@ impl IntervalSampler {
     /// Upload walker `w`'s resident sampling state into its own slot: configuration, the
     /// occupancy derived from it, inverse, Pfaffians, accepted-move window and cached
     /// `log|IP|`. Used by a group coordinator to stage each walker before a batched interval
-    /// run; `inv` is the walker's `nqp*n*n` inverse and `pf` its `nqp` Pfaffians.
+    /// run. The inverse and Pfaffian slices must hold exactly `nqp*n*n` and
+    /// `nqp` values respectively (two FP64 lanes per complex value).
     #[allow(clippy::too_many_arguments)]
     pub fn upload_walker<B: Engine + ?Sized>(
         &self,
@@ -712,21 +700,19 @@ impl IntervalSampler {
         aw: i32,
         logip: f64,
     ) -> Result<(), String> {
-        let g = self.geom;
-        let occ = walker_occupancy(ele, &g);
+        let offset = self.slots.offsets(w)?;
+        self.slots.check_tables(1, inv, pf)?;
+        let occ = self.geom.occupancy(ele, 1)?;
         with_raw_exec(backend, "mvmc.interval.upload_walker", |exec| {
             // SAFETY: every pointer is offset into a buffer sized for `walkers` slots and the
             // slice lengths match one slot; the scope synchronizes before returning.
             unsafe {
-                exec.upload(exec.ptr(&self.ele)? + (w * g.n * 4) as u64, ele)?;
-                exec.upload(exec.ptr(&self.occ)? + (w * 2 * g.nsite * 4) as u64, &occ)?;
-                exec.upload(
-                    exec.ptr(&self.inv)? + (w * g.nqp * g.n * g.n * 8) as u64,
-                    inv,
-                )?;
-                exec.upload(exec.ptr(&self.pf)? + (w * g.nqp * 8) as u64, pf)?;
-                exec.upload(exec.ptr(&self.aw)? + (w * 4) as u64, &[aw])?;
-                exec.upload(exec.ptr(&self.logip)? + (w * 8) as u64, &[logip])?;
+                exec.upload(exec.ptr(&self.ele)? + offset.ele, ele)?;
+                exec.upload(exec.ptr(&self.occ)? + offset.occ, &occ)?;
+                exec.upload(exec.ptr(&self.inv)? + offset.inv, inv)?;
+                exec.upload(exec.ptr(&self.pf)? + offset.pf, pf)?;
+                exec.upload(exec.ptr(&self.aw)? + offset.aw, &[aw])?;
+                exec.upload(exec.ptr(&self.logip)? + offset.logip, &[logip])?;
             }
             Ok(())
         })
@@ -740,8 +726,8 @@ impl IntervalSampler {
     ) -> Result<IntervalResults, String> {
         let g = self.geom;
         let mut out = IntervalResults {
-            ele: vec![0; g.walkers * g.n],
-            pf: vec![0.0; g.walkers * g.nqp * (1 + usize::from(self.complex))],
+            ele: vec![0; g.walkers * self.slots.ele],
+            pf: vec![0.0; g.walkers * self.slots.pf],
             aw: vec![0; g.walkers],
             logip: vec![0.0; g.walkers],
         };
@@ -766,18 +752,18 @@ impl IntervalSampler {
         backend: &mut B,
         w: usize,
     ) -> Result<(Vec<i32>, Vec<f64>, i32, f64), String> {
-        let g = self.geom;
-        let mut ele = vec![0i32; g.n];
-        let mut pf = vec![0f64; g.nqp];
+        let offset = self.slots.offsets(w)?;
+        let mut ele = vec![0i32; self.slots.ele];
+        let mut pf = vec![0f64; self.slots.pf];
         let mut aw = vec![0i32; 1];
         let mut logip = vec![0f64; 1];
         with_raw_exec(backend, "mvmc.interval.download_walker", |exec| {
             // SAFETY: offsets index one walker slot of each resident buffer.
             unsafe {
-                exec.download(&mut ele, exec.ptr(&self.ele)? + (w * g.n * 4) as u64)?;
-                exec.download(&mut pf, exec.ptr(&self.pf)? + (w * g.nqp * 8) as u64)?;
-                exec.download(&mut aw, exec.ptr(&self.aw)? + (w * 4) as u64)?;
-                exec.download(&mut logip, exec.ptr(&self.logip)? + (w * 8) as u64)?;
+                exec.download(&mut ele, exec.ptr(&self.ele)? + offset.ele)?;
+                exec.download(&mut pf, exec.ptr(&self.pf)? + offset.pf)?;
+                exec.download(&mut aw, exec.ptr(&self.aw)? + offset.aw)?;
+                exec.download(&mut logip, exec.ptr(&self.logip)? + offset.logip)?;
             }
             Ok(())
         })
