@@ -109,13 +109,23 @@ pub struct EnergyWindow {
     pub energy_second_moment: f64,
 }
 
-fn twist_means(
-    lanes: &[f64],
+/// Operator rows have one or two lanes. Twist rows always have two.
+fn row_means(
+    rows: &[f64],
     divisor: f64,
+    complex: bool,
 ) -> tenferro_tensor::Result<impl Iterator<Item = Complex64> + '_> {
-    Ok(crate::complex_pairs(lanes)?
+    let (real, pairs) = if complex {
+        (&[][..], crate::complex_pairs(rows)?)
+    } else {
+        (rows, &[][..])
+    };
+    Ok(real
         .iter()
-        .map(move |&z| z / divisor))
+        .copied()
+        .map(Complex64::from)
+        .chain(pairs.iter().copied())
+        .map(move |z| z / divisor))
 }
 
 /// One window's Green-function means, in parsed operator order.
@@ -790,7 +800,7 @@ impl Measurement {
             } else {
                 total_weight
             };
-            let twist = twist_means(twist, divisor)?.collect();
+            let twist = row_means(twist, divisor, true)?.collect();
             for mean in means.iter_mut() {
                 *mean /= divisor;
             }
