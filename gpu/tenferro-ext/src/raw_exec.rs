@@ -25,7 +25,7 @@ use cudarc::driver::{result as driver, sys as driver_sys};
 use tenferro_gpu::cuda::raw::{with_cuda_engine, ModuleHandle, ModuleOptions, Session};
 use tenferro_gpu::cuda::{CudaRuntime, CudaRuntimeIdentity};
 use tenferro_tensor::{
-    DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorWrite, TypedTensor,
+    DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorScalar, TensorWrite, TypedTensor,
 };
 
 mod exchange;
@@ -115,36 +115,43 @@ fn driver_error(
 
 /// Resident tensor storage with the logical byte length seen by kernels.
 pub struct DeviceBuffer {
-    storage: BufferStorage,
+    storage: Tensor,
     bytes: usize,
-}
-
-enum BufferStorage {
-    F32(TypedTensor<f32>),
-    F64(TypedTensor<f64>),
-    F64Tensor(Tensor),
-    I32(TypedTensor<i32>),
+    // Only explicit contraction shapes describe the logical operand. A raw
+    // allocation may include padding or a sentinel even when it stores f64.
+    shaped: bool,
 }
 
 impl DeviceBuffer {
-    fn f64_tensor(&self) -> tenferro_tensor::Result<&Tensor> {
-        match &self.storage {
-            BufferStorage::F64Tensor(tensor) => Ok(tensor),
-            _ => Err(backend(
-                "DeviceBuffer::f64_tensor",
-                "FP64 resident tensor required",
-            )),
+    fn raw<T: TensorScalar>(storage: TypedTensor<T>, bytes: usize) -> Self {
+        Self {
+            storage: Tensor::from_typed(storage),
+            bytes,
+            shaped: false,
         }
     }
 
+    fn shaped_f64(storage: TypedTensor<f64>) -> Self {
+        Self {
+            bytes: size_of::<f64>() * storage.n_elements(),
+            storage: Tensor::from_typed(storage),
+            shaped: true,
+        }
+    }
+
+    fn f64_tensor(&self) -> tenferro_tensor::Result<&Tensor> {
+        self.shaped
+            .then_some(&self.storage)
+            .ok_or_else(|| backend("DeviceBuffer::f64_tensor", "FP64 resident tensor required"))
+    }
+
     fn f64_tensor_mut(&mut self) -> tenferro_tensor::Result<&mut Tensor> {
-        match &mut self.storage {
-            BufferStorage::F64Tensor(tensor) => Ok(tensor),
-            _ => Err(backend(
+        self.shaped.then_some(&mut self.storage).ok_or_else(|| {
+            backend(
                 "DeviceBuffer::f64_tensor_mut",
                 "FP64 resident tensor required",
-            )),
-        }
+            )
+        })
     }
 
     /// Number of f32 elements.
@@ -168,6 +175,51 @@ impl std::fmt::Debug for DeviceBuffer {
         f.debug_struct("DeviceBuffer")
             .field("bytes", &self.bytes)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn raw_lengths_exclude_padding_and_sentinels() {
+        // Host tensors exercise the same consuming constructors without CUDA.
+        let words = TypedTensor::from_vec_col_major(vec![2], vec![0_i32; 2]).unwrap();
+        let bytes = DeviceBuffer::raw(words, 5);
+        assert_eq!(bytes.byte_len(), 5);
+        assert_eq!(bytes.len(), 1);
+        assert_eq!(bytes.storage.as_typed::<i32>().unwrap().shape(), &[2]);
+        let sentinel = TypedTensor::from_vec_col_major(vec![1], vec![0_f32]).unwrap();
+        let sentinel = DeviceBuffer::raw(sentinel, 0);
+        assert!(sentinel.is_empty());
+        assert_eq!(sentinel.storage.as_typed::<f32>().unwrap().shape(), &[1]);
+        for mut buffer in [bytes, sentinel] {
+            assert!(buffer.f64_tensor().is_err());
+            assert!(buffer.f64_tensor_mut().is_err());
+        }
+    }
+
+    #[test]
+    fn only_explicit_shapes_are_contraction_operands() {
+        let vector = || TypedTensor::from_vec_col_major(vec![1], vec![0_f64]).unwrap();
+        for bytes in [0, size_of::<f64>()] {
+            let mut raw = DeviceBuffer::raw(vector(), bytes);
+            assert_eq!(raw.byte_len(), bytes);
+            assert!(raw.f64_tensor().is_err());
+            assert!(raw.f64_tensor_mut().is_err());
+        }
+        let mut shaped = DeviceBuffer::shaped_f64(vector());
+        assert_eq!(shaped.f64_tensor().unwrap().shape(), &[1]);
+        assert_eq!(shaped.f64_tensor_mut().unwrap().shape(), &[1]);
+        let data = vec![0_f64; 6];
+        let original = data.as_ptr();
+        let matrix = TypedTensor::from_vec_col_major(vec![2, 3], data).unwrap();
+        let shaped = DeviceBuffer::shaped_f64(matrix);
+        assert_eq!(shaped.byte_len(), 6 * size_of::<f64>());
+        let tensor = shaped.f64_tensor().unwrap();
+        assert_eq!(tensor.shape(), &[2, 3]);
+        assert_eq!(tensor.as_slice::<f64>().unwrap().as_ptr(), original);
     }
 }
 
@@ -295,19 +347,13 @@ impl<'r, 's> RawExec<'r, 's> {
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self.raw.borrow().alloc_output::<f32>(&[floats.max(1)])?;
-        Ok(DeviceBuffer {
-            storage: BufferStorage::F32(storage),
-            bytes: 4 * floats,
-        })
+        Ok(DeviceBuffer::raw(storage, size_of::<f32>() * floats))
     }
 
     /// Allocate a zero-filled dense f64 buffer.
     pub fn alloc_f64(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self.raw.borrow().alloc_output::<f64>(&[n.max(1)])?;
-        Ok(DeviceBuffer {
-            storage: BufferStorage::F64(storage),
-            bytes: 8 * n,
-        })
+        Ok(DeviceBuffer::raw(storage, size_of::<f64>() * n))
     }
 
     /// Create a dense FP64 buffer from a complete host slice. Only publish the
@@ -333,18 +379,12 @@ impl<'r, 's> RawExec<'r, 's> {
             self.submit_upload(output.raw_ptr() as DevPtr, values, stream)?;
             output.assume_init()?
         };
-        Ok(DeviceBuffer {
-            storage: BufferStorage::F64(storage),
-            bytes: std::mem::size_of_val(values),
-        })
+        Ok(DeviceBuffer::raw(storage, std::mem::size_of_val(values)))
     }
 
     pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self.raw.borrow().alloc_output::<f64>(shape)?;
-        Ok(DeviceBuffer {
-            bytes: 8 * shape.iter().product::<usize>(),
-            storage: BufferStorage::F64Tensor(Tensor::from_typed(storage)),
-        })
+        Ok(DeviceBuffer::shaped_f64(storage))
     }
 
     /// Allocate zero-filled storage for a byte-oriented kernel argument.
@@ -358,22 +398,21 @@ impl<'r, 's> RawExec<'r, 's> {
             .raw
             .borrow()
             .alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])?;
-        Ok(DeviceBuffer {
-            storage: BufferStorage::I32(storage),
-            bytes: nbytes,
-        })
+        Ok(DeviceBuffer::raw(storage, nbytes))
     }
 
     /// The device address of `buffer`, valid for use on this scope's stream.
     pub fn ptr(&self, buffer: &DeviceBuffer) -> tenferro_tensor::Result<DevPtr> {
         let raw = self.raw.borrow();
-        let pointer = match &buffer.storage {
-            BufferStorage::F32(tensor) => raw.tensor_mut(tensor)?.raw_ptr(),
-            BufferStorage::F64(tensor) => raw.tensor_mut(tensor)?.raw_ptr(),
-            BufferStorage::F64Tensor(tensor) => raw
-                .tensor_mut(tensor.as_typed::<f64>().expect("FP64 storage"))?
-                .raw_ptr(),
-            BufferStorage::I32(tensor) => raw.tensor_mut(tensor)?.raw_ptr(),
+        let storage = &buffer.storage;
+        let pointer = if let Some(tensor) = storage.as_typed::<f64>() {
+            raw.tensor_mut(tensor)?.raw_ptr()
+        } else if let Some(tensor) = storage.as_typed::<f32>() {
+            raw.tensor_mut(tensor)?.raw_ptr()
+        } else if let Some(tensor) = storage.as_typed::<i32>() {
+            raw.tensor_mut(tensor)?.raw_ptr()
+        } else {
+            return Err(backend("RawExec::ptr", "unsupported resident tensor dtype"));
         };
         Ok(pointer as DevPtr)
     }
@@ -611,6 +650,7 @@ pub fn dot_general_f64_into<B: Engine + ?Sized>(
 ) -> tenferro_tensor::Result<()> {
     let lhs = TensorRead::Tensor(lhs.f64_tensor()?);
     let rhs = TensorRead::Tensor(rhs.f64_tensor()?);
+    // A view destination would stage a full product and copy it back on CUDA.
     let out = TensorWrite::Tensor(out.f64_tensor_mut()?);
     with_cuda_engine(session, |cuda| {
         cuda.dot_general_read_into(lhs, rhs, dot, out)
