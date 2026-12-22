@@ -388,12 +388,6 @@ pub(crate) fn upload<T: Copy>(
     )
 }
 
-// Some tests construct short-lived pageable inputs inside the raw closure.
-#[cfg(test)]
-fn upload_f64(exec: &RawExec<'_, '_>, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
-    upload_into(exec, exec.alloc_f64(values.len())?, values)
-}
-
 fn needs_upload<T>(capacity: usize, values: &[T]) -> tenferro_tensor::Result<bool> {
     let bytes = std::mem::size_of_val(values);
     if bytes > capacity {
@@ -408,8 +402,7 @@ fn upload_into<T: Copy>(
     values: &[T],
 ) -> tenferro_tensor::Result<DeviceBuffer> {
     if needs_upload(b.byte_len(), values)? {
-        // SAFETY: the input fits. RawExec::upload stages pageable sources
-        // before returning, including temporaries created inside this scope.
+        // SAFETY: the host input is ready and fits the resident buffer.
         unsafe { exec.upload(exec.ptr(&b)?, values)? };
     }
     Ok(b)
@@ -696,29 +689,25 @@ impl State {
             } else {
                 0
             };
-            // SAFETY: all fields borrow the immutable model through the end
-            // of this synchronizing raw scope, including on submission errors.
-            let upload_field =
-                |field: fn(&Model) -> &[f64]| unsafe { exec.upload_f64(field(&model)) };
             Ok(Buffers {
-                parameters: std::sync::Arc::new(upload_field(|m| &m.parameters)?),
+                parameters: std::sync::Arc::new(exec.upload_f64(&model.parameters)?),
                 flags: upload(exec, &model.flags)?,
                 pa: upload(exec, &model.pa)?,
                 pb: upload(exec, &model.pb)?,
                 sa: upload(exec, &model.sa)?,
                 sb: upload(exec, &model.sb)?,
-                cs: upload_field(|m| &m.cs)?,
-                cc: upload_field(|m| &m.cc)?,
-                ss: upload_field(|m| &m.ss)?,
+                cs: exec.upload_f64(&model.cs)?,
+                cc: exec.upload_f64(&model.cc)?,
+                ss: exec.upload_f64(&model.ss)?,
                 columns: upload(exec, &model.columns)?,
                 xyz: upload(exec, &model.coordinates)?,
-                coefficients: upload_field(|m| &m.coefficients)?,
+                coefficients: exec.upload_f64(&model.coefficients)?,
                 operators: upload(
                     exec,
                     &[model.operators.as_slice(), model.nbody.as_slice()].concat(),
                 )?,
-                energies: upload_field(|m| &m.energies)?,
-                fix: upload_field(|m| &m.fix)?,
+                energies: exec.upload_f64(&model.energies)?,
+                fix: exec.upload_f64(&model.fix)?,
                 lookup: alloc_i32(w * 2 * model.ns)?,
                 counts: alloc_i32(w * geom.nproj)?,
                 ratio_planes: (model.nq > 1 && model.backflow.is_empty())

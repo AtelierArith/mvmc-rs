@@ -53,11 +53,35 @@ The [CUDA gate](../../scripts/run_cuda_gate.sh) exercises the device tests.
   `ErrorKind::OutOfMemory` and `requested_bytes() == None` because those
   libraries omit the allocation size. Other status failures have
   `ErrorKind::RuntimeState`.
+* `RawExec::upload` copies an immediately readable host slice into owned
+  storage before writing a resident range on the session stream. The
+  caller can overwrite or drop the slice on return, including on error.
+  After a successful stream wait, tenferro's `Session::resource` store
+  can reuse up to 16 completed host buffers per engine. Each retained
+  allocation has a capacity between 1 KiB and 1 MiB, so the cache holds
+  at most 16 MiB of payload. Outstanding transfers can require additional
+  space. Clearing vendor resources discards the cached allocations.
+  A non-waiting scope
+  schedules one [host function](https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__EXEC.html)
+  for all its outstanding uploads. That callback only frees ordinary
+  host memory. It never returns buffers to the engine cache.
+  Stream capture is unsupported because a graph could replay a copy
+  after the source has been released. If the driver cannot establish
+  completion or run the release, those sources stay allocated.
+* tenferro 0.15.1 `upload_pending` submits a separate tensor transfer
+  outside a raw session. `Session::upload_bytes` allocates new scratch.
+  Neither API writes directly to a range of an existing tensor in the
+  active session. Two-rank exchange keeps its event-ordered pinned copies
+  because the peer can still be filling their source when they are queued.
 * `RawExec::upload_f64` uses tenferro's `alloc_output_uninit` for a
   complete FP64 transfer and calls `assume_init` only after the copy is
-  enqueued on the owning stream. The caller keeps the host slice alive
-  and unchanged through stream completion. Empty inputs retain the
-  zero-filled sentinel. Use `alloc_f64` for partial writes and scratch.
+  enqueued on the owning stream. Empty inputs retain the zero-filled
+  sentinel. Both paths reject graph capture before allocating. A captured
+  zero fill alone cannot initialize a sentinel for use outside the graph.
+  Use `alloc_f64` for partial writes and scratch.
+  The CUDA test `raw_upload_retains_distinct_fp64_sources_across_waiting_scopes`
+  checks immediate source reuse, early errors, source destruction and
+  readback after clearing the cache.
 * SR contractions use tenferro via `dot_general_f64_into`. The FP64 cuBLAS
   fallback handles unsupported or unavailable contraction backends.
 * `DeviceBuffer` — tenferro-owned resident tensors with a logical byte length for
@@ -157,3 +181,19 @@ the following batch times in microseconds, rounded to one decimal place.
 
 Transfer counts and bytes are unchanged. The timings cover allocation,
 upload and synchronization only. They exclude sampling and optimization.
+
+## Host input lifetime (#1425)
+
+From `gpu/mvmc-gpu-cuda` run the following checks on an idle device.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 cargo nextest run --locked --features two-gpu-tests \
+  --lib --test resident_interval --run-ignored only \
+  -E 'test(raw_upload_consumes_host_input) | test(full_f64_upload_round_trips)' \
+  --test-threads 1 --retries 0
+```
+
+The raw upload test overwrites the source after each call and drops it
+before an early return. It checks consecutive writes to the same range
+in both waiting and enqueue-only scopes. The FP64 test covers empty,
+complete and partial uploads. Both check explicit transfer counters.

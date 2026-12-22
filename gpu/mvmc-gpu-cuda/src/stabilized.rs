@@ -815,8 +815,7 @@ impl CanonicalLanczos {
         let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, &source, KERNELS)?;
-                // SAFETY: the packed model outlives this synchronizing scope.
-                let model = unsafe { exec.upload_f64(&self.packed)? };
+                let model = exec.upload_f64(&self.packed)?;
                 let powers = exec.alloc_f64(power_len)?;
                 let series = exec.alloc_f64(series_len)?;
                 // Occupation words, SplitMix state and draw count.
