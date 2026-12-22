@@ -1,6 +1,6 @@
 //! Checked extents for the raw CUDA interval ABI. All lengths count scalar
 //! lanes, including the real and imaginary parts of complex tables.
-use super::{resident, IntervalGeometry, IntervalHost};
+use super::{resident, HopLaunch, IntervalGeometry, IntervalHost};
 use std::alloc::Layout;
 use tenferro_tensor::col_major_strides;
 
@@ -8,7 +8,7 @@ use tenferro_tensor::col_major_strides;
 pub(super) enum InitialTables {
     Supplied,
     Resident,
-    Rebuild { complex: bool },
+    Rebuild { complex: bool, split: bool },
 }
 
 impl InitialTables {
@@ -17,11 +17,12 @@ impl InitialTables {
     }
 
     pub(super) fn complex(self) -> bool {
-        matches!(self, Self::Rebuild { complex: true })
+        matches!(self, Self::Rebuild { complex: true, .. })
     }
 }
 
 pub(super) struct IntervalLayout {
+    pub hop: HopLaunch,
     pub slots: WalkerLayout,
     pub planes: usize,
     pub slater: usize,
@@ -124,7 +125,6 @@ impl IntervalGeometry {
         if g.walkers == 0
             || g.ne == 0
             || g.nqp == 0
-            || g.nqp > 48 * 1024 / 8
             || g.ne > g.nsite
             || Some(g.n) != g.ne.checked_mul(2)
             || g.ngutz > g.nproj
@@ -145,14 +145,11 @@ impl IntervalGeometry {
             .checked_mul(g.nqp)
             .filter(|&n| n <= max)
             .ok_or("interval plane count exceeds CUDA grid range")?;
-        let shared = if source.complex() {
-            resident::complex_shared_bytes(g)
-        } else {
-            g.shared_bytes()
+        let hop = match source {
+            InitialTables::Supplied => g.legacy_launch()?,
+            InitialTables::Resident => g.resident_launch(false, false)?,
+            InitialTables::Rebuild { complex, split } => g.resident_launch(complex, split)?,
         };
-        if shared > 48 * 1024 {
-            return Err("interval exceeds the CUDA shared-memory limit".into());
-        }
 
         let lanes = 1 + usize::from(source.complex());
         let weights = g.nqp * lanes;
@@ -177,6 +174,7 @@ impl IntervalGeometry {
         };
         let tape_words = stride::<u32>(&[5, g.walkers, capacity, 1])?;
         Ok(IntervalLayout {
+            hop,
             slots,
             planes,
             slater,

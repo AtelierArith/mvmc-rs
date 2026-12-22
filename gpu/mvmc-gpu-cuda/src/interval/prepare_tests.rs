@@ -36,7 +36,7 @@ fn fresh_interval_buffers_use_zeroed_storage_and_only_upload_supplied_tables() {
         let s = if supplied {
             IntervalSampler::prepare(&mut backend, geom, &host, 1, 0.)
         } else {
-            IntervalSampler::prepare_for_rebuild(&mut backend, geom, &host, 1, complex)
+            IntervalSampler::prepare_for_rebuild(&mut backend, geom, &host, 1, complex, false)
         }
         .unwrap();
         let traffic = raw_exec_counters() - before;
@@ -136,7 +136,7 @@ fn interval_preparation_traffic_and_latency() {
             if upload {
                 IntervalSampler::prepare(&mut b, geom, &host, 64, 0.)
             } else {
-                IntervalSampler::prepare_for_rebuild(&mut b, geom, &host, 64, complex)
+                IntervalSampler::prepare_for_rebuild(&mut b, geom, &host, 64, complex, false)
             }
             .unwrap()
         };
@@ -321,7 +321,10 @@ fn interval_rebuild_checks_complex_lanes_and_accepts_backflow_and_empty_inputs()
         params: &[],
         ..h
     };
-    let source = InitialTables::Rebuild { complex: true };
+    let source = InitialTables::Rebuild {
+        complex: true,
+        split: false,
+    };
     let layout = g.checked_layout(0, source, false).unwrap();
     assert_eq!(
         (layout.slater, layout.weights, layout.tape_words),
@@ -391,8 +394,8 @@ fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
                 params,
             };
             let before = raw_exec_counters();
-            let s =
-                IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, complex).unwrap();
+            let s = IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, complex, false)
+                .unwrap();
             // Four electron slots and eight occupancy words contribute
             // 48 bytes. Only the nonempty FP64 inputs add transfers.
             assert_eq!(
@@ -437,7 +440,7 @@ fn interval_bounds_reject_inputs_before_submitting_any_transfers() {
     let bad = IntervalHost { inv: &[0.; 9], ..h };
     assert!(IntervalSampler::prepare(b, g, &bad, 1, 0.).is_err());
     assert!(ResidentInterval::prepare(b, g, &bad, 1, 79).is_err());
-    assert!(IntervalSampler::prepare_for_rebuild(b, g, &h, 1, true).is_err());
+    assert!(IntervalSampler::prepare_for_rebuild(b, g, &h, 1, true, false).is_err());
     assert!(s.upload_tape(b, &[0; 11]).is_err());
     assert!(s.upload_tables(b, &[0.; 9], &[], &[], &[]).is_err());
     assert!(s.upload_tables(b, h.inv, &[0.; 3], &[], &[]).is_err());
@@ -491,7 +494,7 @@ fn interval_complex_walker_transfer_preserves_the_first_slot() {
         slater: &[1.; 32],
         ..h
     };
-    let s = IntervalSampler::prepare_for_rebuild(b, g, &h, 0, true).unwrap();
+    let s = IntervalSampler::prepare_for_rebuild(b, g, &h, 0, true, false).unwrap();
     let start = raw_exec_counters();
     assert!(s.upload_tape(b, &[1]).is_err());
     assert_eq!(raw_exec_counters(), start);

@@ -511,16 +511,7 @@ impl State {
             ngutz: model.ng,
             nproj: model.nproj,
         };
-        let shared = if model.complex {
-            crate::interval::resident::complex_shared_bytes(geom)
-        } else {
-            geom.shared_bytes()
-        };
-        if shared > 48 * 1024 {
-            return Err(format!(
-                "GPU sampler shared memory ({shared} bytes) exceeds 49152 bytes"
-            ));
-        }
+        geom.resident_launch(model.complex, model.data.modpara.nsplit_size == 2)?;
         Ok((geom, samples, interval, warmup))
     }
 
@@ -594,8 +585,14 @@ impl State {
         } else {
             0
         };
-        let mut sampler =
-            IntervalSampler::prepare_for_rebuild(backend, geom, &host, capacity, model.complex)?;
+        let mut sampler = IntervalSampler::prepare_for_rebuild(
+            backend,
+            geom,
+            &host,
+            capacity,
+            model.complex,
+            model.data.modpara.nsplit_size == 2,
+        )?;
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
         // BackFlow only logs measurement drift, never sampler repair events.

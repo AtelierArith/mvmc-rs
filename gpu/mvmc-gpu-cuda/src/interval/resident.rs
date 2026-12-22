@@ -4,6 +4,8 @@ use super::{IntervalGeometry, IntervalHost, IntervalResults, IntervalSampler, IN
 use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer, DeviceRng, RawExec, RawModule};
 use tenferro_tensor::Engine;
 
+#[cfg(test)]
+mod shared_limit;
 mod split;
 #[path = "../../device/src/status.rs"]
 mod status;
@@ -628,7 +630,6 @@ impl ResidentInterval {
         if s.complex {
             return self.enqueue_complex_hops(exec, &module, hops, rounds, reset_accepts, None);
         }
-        let (threads, groups, shared) = launch_geometry(g);
         // SAFETY: dimensions validated at construction, buffers remain resident
         // through all launches; one stream orders every producer and consumer.
         unsafe {
@@ -638,10 +639,10 @@ impl ResidentInterval {
             }
             for _ in 0..rounds {
                 exec.launch(
-                    module.function("interval_resident_hop")?,
+                    module.function(s.hop.kernel(false))?,
                     (g.walkers as u32, 1, 1),
-                    threads,
-                    shared,
+                    s.hop.threads,
+                    s.hop.dynamic,
                     &[
                         p(&s.ele)?,
                         p(&s.occ)?,
@@ -661,7 +662,7 @@ impl ResidentInterval {
                         i(g.ne),
                         i(g.nsite),
                         i(g.nqp),
-                        i(groups),
+                        i(s.hop.groups),
                         i(g.ngutz),
                         i(g.nproj),
                         p(&s.hops_done)?,
@@ -740,12 +741,7 @@ impl ResidentInterval {
         let [bf_data, bf_params] = self.backflow_args(exec)?;
         let [rbm, rbmw, theta, nneuron] = self.rbm_args(exec)?;
         let backflow = self.backflow.is_some();
-        let kernel = match (part.is_some(), complex_warp_updates(g)) {
-            (true, true) => "interval_complex_split_hop_warp",
-            (true, false) => "interval_complex_split_hop",
-            (false, true) => "interval_complex_hop_warp",
-            (false, false) => "interval_complex_hop",
-        };
+        let kernel = s.hop.kernel(part.is_some());
         let (tape, candidates, begin, end, consume) = match &part {
             Some(hop) => (
                 Arg::P(hop.tape),
@@ -757,7 +753,7 @@ impl ResidentInterval {
             None => (p(self.tape().0)?, Arg::P(0), i(0), i(g.nqp), i(0)),
         };
         // SAFETY: as enqueue_hops; the complex tables were allocated with two
-        // FP64 lanes, and complex_shared_bytes was checked at setup. Split
+        // FP64 lanes, and launch memory was checked at setup. Split
         // launches use one validated packet and its own offset into the tape.
         unsafe {
             if part.is_none() {
@@ -826,8 +822,8 @@ impl ResidentInterval {
                 exec.launch(
                     module.function(kernel)?,
                     (g.walkers as u32, 1, 1),
-                    COMPLEX_THREADS,
-                    complex_shared_bytes(g),
+                    s.hop.threads,
+                    s.hop.dynamic,
                     args,
                 )?;
                 if !backflow && part.as_ref().is_none_or(|hop| hop.consume) {
@@ -1128,55 +1124,10 @@ impl ResidentInterval {
     }
 }
 
-/// Threads per block of the complex sampler (four warps).
-pub(crate) const COMPLEX_THREADS: u32 = 128;
-
-fn complex_update_shared_bytes(g: IntervalGeometry, groups: usize) -> usize {
-    ((g.n + 1) & !1) * 4 + (g.nqp + 3 * groups * g.n) * 16 + 8 * 4
-}
-
-fn complex_warp_updates(g: IntervalGeometry) -> bool {
-    // On sm_86 the baseline kernel is register-limited to three blocks/SM.
-    // A 32 KiB dynamic budget fits those blocks in its 100 KiB shared store,
-    // leaves room for static scratch, and preserves the old large-QP route.
-    (64..=128).contains(&g.n)
-        && g.nqp >= COMPLEX_THREADS as usize / 32
-        && complex_update_shared_bytes(g, COMPLEX_THREADS as usize / 32) <= 32 * 1024
-}
-
-/// Dynamic shared bytes of `interval_complex_hop`: aligned n ints, nqp complex
-/// candidate Pfaffians, 3n complex vectors per update group and 8 ints.
-pub(crate) fn complex_shared_bytes(g: IntervalGeometry) -> u32 {
-    let groups = if complex_warp_updates(g) {
-        COMPLEX_THREADS as usize / 32
-    } else {
-        1
-    };
-    complex_update_shared_bytes(g, groups) as u32
-}
-
-// Four warps balance QP cooperation with the number of resident walker blocks.
-// The ratio scratch is reused by updates; the four queued sites follow mvw[8].
-fn launch_geometry(g: IntervalGeometry) -> (u32, usize, u32) {
-    let threads = g.block().min(128);
-    let mut groups = g.qp_groups().min(threads as usize / 32);
-    loop {
-        let scratch = (threads as usize / 32).min(g.nqp).max(4 * groups) * g.n;
-        let shared = ((g.n + 1) & !1) * 4 + (g.nqp + 1 + scratch + groups) * 8 + 12 * 4;
-        if shared <= 48 * 1024 || groups == 1 {
-            return (threads, groups, shared as u32);
-        }
-        groups /= 2;
-    }
-}
-
 pub(super) fn validate_initial_state(
     g: IntervalGeometry,
     h: &IntervalHost<'_>,
 ) -> Result<(), String> {
-    if launch_geometry(g).2 > 48 * 1024 {
-        return Err("resident interval exceeds the CUDA shared-memory limit".into());
-    }
     if h.inv
         .iter()
         .chain(h.slater)

@@ -56,7 +56,7 @@ fn split_candidates_store_plane_then_walker_within_each_rank() {
             params: &[],
         };
         let sampler =
-            IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 1, complex).unwrap();
+            IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 1, complex, true).unwrap();
         let mut live = ResidentInterval::from_sampler(&mut backend, sampler, 754).unwrap();
         live.delayed_updates = false;
         with_raw_exec(&mut backend, "split.packet.layout", |exec| {
@@ -131,11 +131,14 @@ fn resident_geometry_fits_shared_memory_and_whole_warp_groups() {
                 ngutz: 0,
                 nproj: 0,
             };
-            if g.shared_bytes() <= 48 * 1024 {
-                let (threads, groups, shared) = launch_geometry(g);
-                assert!(shared <= 48 * 1024, "n={n} nqp={nqp}");
-                assert_eq!(threads as usize % (32 * groups), 0);
-                assert!(groups <= nqp);
+            let launch = g.resident_launch(false, false).unwrap();
+            assert!(launch.dynamic <= 48 * 1024, "n={n} nqp={nqp}");
+            assert_eq!(launch.threads as usize % (32 * launch.groups), 0);
+            assert!(launch.groups <= nqp);
+            if let Ok(legacy) = g.legacy_launch() {
+                assert!(legacy.dynamic <= 48 * 1024);
+                assert_eq!(legacy.threads as usize % (32 * legacy.groups), 0);
+                assert!(legacy.groups <= nqp);
             }
         }
     }
@@ -162,14 +165,15 @@ fn complex_update_groups_fit_shared_memory_at_dispatch_boundaries() {
             ngutz: 0,
             nproj: 0,
         };
-        assert!(complex_shared_bytes(g) <= 48 * 1024, "n={n} nqp={nqp}");
+        let launch = g.resident_launch(true, false).unwrap();
+        assert!(launch.dynamic <= 48 * 1024, "n={n} nqp={nqp}");
         // One vector triplet per active warp at L128; oversized QP metadata
         // falls back to the original single triplet without rejecting input.
         if n == 128 && nqp == 16 {
-            assert_eq!(complex_shared_bytes(g), 512 + (16 + 12 * 128) * 16 + 32);
+            assert_eq!(launch.dynamic, 512 + (16 + 12 * 128) * 16 + 32);
         }
         if nqp == 500 {
-            assert_eq!(complex_shared_bytes(g), 512 + (500 + 3 * 128) * 16 + 32);
+            assert_eq!(launch.dynamic, 512 + (500 + 3 * 128) * 16 + 32);
         }
     }
 }
@@ -378,7 +382,8 @@ fn paired_rebuild_stops_before_scaling_an_overflowing_pivot() {
         jast: &[],
         params: &[],
     };
-    let sampler = IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, false).unwrap();
+    let sampler =
+        IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, false, false).unwrap();
     let live = ResidentInterval::from_sampler(&mut backend, sampler, 1441).unwrap();
     with_raw_exec(&mut backend, "paired.pivot", |exec| {
         let module = crate::load_module(exec, INTERVAL_KERNELS)?;
@@ -1879,8 +1884,8 @@ fn check_multiwarp_exchange(kondo: bool) {
         ngutz: 0,
         nproj: 0,
     };
-    let (threads, groups, _) = launch_geometry(g);
-    assert!(threads as usize / groups > 32);
+    let launch = g.resident_launch(false, false).unwrap();
+    assert!(launch.threads as usize / launch.groups > 32);
     let slater = random_planes::<f64>(2 * ns, 2, 747);
     let mut cfg: Vec<_> = (0..n as i32).collect();
     let factor = |a: &[f64]| pfaffian_inverse_batched(&Backend::CpuPfapack, a, n, 2, 1).unwrap();

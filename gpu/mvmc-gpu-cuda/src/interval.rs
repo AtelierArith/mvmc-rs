@@ -19,7 +19,9 @@
 use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer};
 use tenferro_tensor::Engine;
 
+mod launch;
 mod layout;
+use launch::HopLaunch;
 use layout::{check_prefix, InitialTables, WalkerLayout};
 #[cfg(test)]
 mod prepare_tests;
@@ -73,33 +75,6 @@ impl IntervalGeometry {
         2 * self.nsite
     }
 
-    /// Dynamic shared-memory bytes of one interval block.
-    pub fn shared_bytes(&self) -> u32 {
-        let rs = ((self.n + 1) & !1) * 4;
-        // Ratio scratch is reused by the update after the acceptance barrier.
-        // Exchanges use four vectors plus one scalar per QP group (#739).
-        let scratch = (self.block() as usize / 32)
-            .min(self.nqp)
-            .max(4 * self.qp_groups())
-            * self.n;
-        let doubles = (self.nqp + 1 + scratch + self.qp_groups()) * 8;
-        (rs + doubles + 12 * 4) as u32
-    }
-
-    /// Independent QP updates per block, each using a whole number of warps.
-    /// Tile the scratch to stay within CUDA's default 48 KiB shared-memory limit.
-    pub fn qp_groups(&self) -> usize {
-        let fixed = ((self.n + 1) & !1) * 4 + (self.nqp + 1) * 8 + 8 * 4;
-        let mut groups = 1;
-        while groups * 2 <= self.nqp
-            && groups * 2 <= self.block() as usize / 32
-            && fixed + 4 * groups * 2 * self.n * 8 <= 48 * 1024
-        {
-            groups *= 2;
-        }
-        groups
-    }
-
     /// Threads per block, covering rows and allowing a warp per QP, `[32, 256]`.
     pub fn block(&self) -> u32 {
         self.n
@@ -145,6 +120,7 @@ pub struct IntervalResults {
 pub struct IntervalSampler {
     pub(crate) geom: IntervalGeometry,
     slots: WalkerLayout,
+    hop: HopLaunch,
     /// Complex normal-orbital tables (#678): `inv`, `pf`, `slater`, `weights`
     /// and the factorization scratch hold interleaved (re, im) FP64 pairs.
     pub(crate) complex: bool,
@@ -237,6 +213,7 @@ impl IntervalSampler {
         host: &IntervalHost<'_>,
         total_hops: usize,
         complex: bool,
+        split: bool,
     ) -> Result<Self, String> {
         Self::prepare_buffers(
             backend,
@@ -244,7 +221,7 @@ impl IntervalSampler {
             host,
             total_hops,
             0.0,
-            InitialTables::Rebuild { complex },
+            InitialTables::Rebuild { complex, split },
         )
     }
 
@@ -269,6 +246,12 @@ impl IntervalSampler {
         let inv_len = w * slots.inv;
         let pf_len = w * slots.pf;
         with_raw_exec(backend, "mvmc.interval.prepare", |exec| {
+            // The module belongs to this tenferro engine. Query it in the
+            // existing setup scope, before allocating or uploading any state.
+            let module = crate::load_module(exec, INTERVAL_KERNELS)?;
+            let hop = layout
+                .hop
+                .for_device(geom, |name| module.function(name)?.attributes())?;
             let ele = exec.alloc_bytes(w * slots.ele * 4)?;
             let occ = exec.alloc_bytes(w * slots.occ * 4)?;
             // SAFETY: validate_host checked the electron and occupancy extents.
@@ -332,6 +315,7 @@ impl IntervalSampler {
             Ok(Self {
                 geom,
                 slots,
+                hop,
                 complex: source.complex(),
                 total_hops,
                 exchange_fraction,
@@ -451,7 +435,7 @@ impl IntervalSampler {
                 i(g.ne),
                 i(g.nsite),
                 i(g.nqp),
-                i(g.qp_groups()),
+                i(self.hop.groups),
                 i(g.ngutz),
                 i(g.nproj),
                 Arg::D(self.exchange_fraction),
@@ -465,8 +449,8 @@ impl IntervalSampler {
                 exec.launch(
                     f,
                     (g.walkers as u32, 1, 1),
-                    g.block(),
-                    g.shared_bytes(),
+                    self.hop.threads,
+                    self.hop.dynamic,
                     &args,
                 )?;
             }
