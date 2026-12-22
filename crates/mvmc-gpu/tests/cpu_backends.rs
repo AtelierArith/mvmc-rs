@@ -179,6 +179,43 @@ fn zero_and_nan_planes_report_status_and_isolate_failures() {
     }
 }
 
+fn check_tridiagonal_overflow(backend: Backend) {
+    fn check<T: TestScalar>(backend: Backend, n: usize) {
+        let input = tridiagonal_planes::<T>(n);
+        let out = pfaffian_inverse_batched(&backend, &input, n, input.len() / (n * n), 1).unwrap();
+        check_tridiagonal_inverses(n, &input, &out.inv, &out.pf, &out.status);
+    }
+    for n in [4, 8, 64, 128, 130] {
+        check::<f64>(backend, n);
+        check::<Complex64>(backend, n);
+    }
+}
+
+#[test]
+fn tridiagonal_overflow_tensor_distinguishes_intermediates_from_the_inverse() {
+    check_tridiagonal_overflow(Backend::TenferroNative);
+}
+
+#[test]
+fn tridiagonal_overflow_pfapack_distinguishes_intermediates_from_the_inverse() {
+    check_tridiagonal_overflow(Backend::CpuPfapack);
+}
+
+#[test]
+fn an_overflowing_rank_two_coefficient_preserves_other_columns() {
+    fn check<T: TestScalar>(backend: Backend, n: usize) {
+        let input = rank_two_overflow_planes::<T>(n);
+        let out = pfaffian_inverse_batched(&backend, &input, n, 2, 1).unwrap();
+        check_rank_two_overflow(n, &out.inv, &out.pf, &out.status);
+    }
+    for n in [4, 6] {
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            check::<f64>(backend, n);
+            check::<Complex64>(backend, n);
+        }
+    }
+}
+
 #[test]
 fn mixed_batch_preserves_bounded_pivot_ratios() {
     fn check<T: TestScalar>(backend: Backend, n: usize) {

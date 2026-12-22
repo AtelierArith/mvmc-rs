@@ -57,6 +57,23 @@ fn real_rank2_c_order_preserves_storage() {
 }
 
 #[test]
+fn real_rank2_repairs_only_the_overflowing_coefficient_at_simd_width() {
+    // At the AVX2 dispatch width the final column needs (alpha*X)*Y.
+    // The finite column must keep X*(alpha*Y), or its residual 16 is lost.
+    let (kk, k, lda) = (6, 7, 10);
+    let mut a = [0.; 80];
+    let big = 2_f64.powi(1023);
+    a[lda] = -13. * 2_f64.powi(53) + 16.;
+    a[kk * lda + 1] = 23. * 2_f64.powi(53);
+    a[kk * lda + 5] = big;
+    a[k * lda] = 13. / 128.;
+    update_upper_rank2_f64_c_order(&mut a, lda, kk, k, 128. / 23.);
+    // The cancellation is exact. Allow three roundings in the bounded ratio.
+    assert!((a[lda] - 16.).abs() <= f64::EPSILON * 16.);
+    assert!((a[5 * lda] / big - 13. / 23.).abs() <= 3. * f64::EPSILON);
+}
+
+#[test]
 fn real_factor_hand_dyadic_first_pivot_has_strict_margin() {
     // Upper last column magnitudes 1,2,4: maximum at row2, margin2.
     // This witnesses a fixed discrete search, not a generic portable tie gate.

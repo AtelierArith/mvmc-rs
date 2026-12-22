@@ -180,7 +180,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         Ok(sums)
     }
 
-    /// Finite-value predicate of a `[P]` `T` tensor, as bool `[P]`.
+    /// Componentwise finiteness, preserving the shape of the input.
     fn is_finite(&mut self, t: &Tensor) -> R<Tensor> {
         // Match the batched Rust device solver. Each finite component
         // subtracts to zero, while NaN and either infinity yield NaN.
@@ -261,40 +261,40 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             let a4 = if kk >= 1 {
                 let tau = self.sl(&a2, &[kk, k0, 0], &[kk + 1, k0 + 1, p])?;
                 let tau = self.rs(tau, &[p])?;
-                let mut alpha = self.div(&one, &tau)?;
-                let mut x = self.sl(&a2, &[0, k0, 0], &[kk, k0 + 1, p])?;
+                let alpha = self.div(&one, &tau)?;
+                let x = self.sl(&a2, &[0, k0, 0], &[kk, k0 + 1, p])?;
                 let y = self.sl(&a2, &[0, kk, 0], &[kk, kk + 1, p])?;
-                // CpuEngine already owns the reduced maxima on the host.
-                // Borrow them so ordinary batches issue no extra operations.
-                if colmax.as_slice::<f64>()?.iter().any(|v| v.is_subnormal()) {
-                    // A finite nonzero pivot can have an overflowing reciprocal.
-                    // Select just these planes and store X/tau, whose magnitude
-                    // is bounded by pivoting. The skew update then uses alpha=1.
-                    let min = Tensor::full(DType::F64, [], f64::MIN_POSITIVE)?;
-                    let finite = self.is_finite(&alpha)?;
-                    let candidate = self.select(&is_zero, &min, &colmax)?;
-                    let candidate = self.select(&finite, &min, &candidate)?;
-                    let direct = self.cmp(&candidate, &min, CompareDir::Lt)?;
-                    let divisor = self.select(&direct, &tau, &one)?;
-                    let ratio = self.div(&x, &divisor)?;
-                    x = self.select(&direct, &ratio, &x)?;
-                    alpha = self.select(&direct, &one, &alpha)?;
-                }
-                // Scale each column, then expose the products as rows.
                 let t1 = self.mul(&alpha, &y)?;
-                let t2 = self.mul(&alpha, &x)?;
+                let mut t2 = self.mul(&alpha, &x)?;
+                let overflow = t1.as_slice::<T>()?.iter().any(|v| !v.finite());
+                if overflow && alpha.as_slice::<T>()?.iter().any(|v| !v.finite()) {
+                    // An overflowing reciprocal affects every column. X/tau
+                    // is bounded by pivoting. Freeze zero pivots below.
+                    let finite = self.is_finite(&alpha)?;
+                    let divisor = self.select(&is_zero, &one, &tau)?;
+                    let ratio = self.div(&x, &divisor)?;
+                    t2 = self.select(&finite, &t2, &ratio)?;
+                }
                 let t1j = self.rs(t1, &[kk, p])?;
                 let t2j = self.rs(t2, &[kk, p])?;
                 let blk = self.sl(&a2, &[0, 0, 0], &[kk, kk, p])?;
-                let xt = self.mul(&x, &t1j)?;
+                let mut xt = self.mul(&x, &t1j)?;
                 let yt = self.mul(&y, &t2j)?;
+                let xs = self.rs(t2j, &[kk, 1, p])?;
+                if overflow {
+                    // Keep X_i * (alpha * Y_j) in every finite column.
+                    // Moving alpha to X_i for the entire plane can erase a
+                    // pivot even when only the unused Y_0 overflows (#1444).
+                    let finite = self.is_finite(&t1j)?;
+                    let yj = self.rs(y, &[kk, p])?;
+                    let bounded = self.mul(&xs, &yj)?;
+                    xt = self.select(&finite, &xt, &bounded)?;
+                }
                 let acc = self.add(&blk, &xt)?;
                 let u = self.sub(&acc, &yt)?;
 
                 let unew = self.skew_from_upper(&u)?;
                 let a3 = self.update(&a2, &unew, [0, 0, 0])?;
-                // Multipliers: column k0, rows 0..kk scaled by alpha.
-                let xs = self.mul(&x, &alpha)?;
                 self.update(&a3, &xs, [0, k0 as i64, 0])?
             } else {
                 a2
@@ -343,6 +343,32 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     // ----- stage 3: inverse ----------------------------------------------------------------
 
+    /// One row of the skew-tridiagonal solve, across all columns and planes.
+    fn solve_row(
+        &mut self,
+        b: &Tensor,
+        previous: &Tensor,
+        edge: &Tensor,
+        pivot: &Tensor,
+        combine: fn(&mut Self, &Tensor, &Tensor) -> R<Tensor>,
+    ) -> R<Tensor> {
+        let product = self.mul(previous, edge)?;
+        let numerator = combine(self, b, &product)?;
+        let result = self.div(&numerator, pivot)?;
+        if numerator.as_slice::<T>()?.iter().all(|v| v.finite()) {
+            return Ok(result);
+        }
+        // A product can overflow before division by a large pivot (#1444).
+        // Factor out the divisor only for those entries. A genuinely
+        // unrepresentable inverse still fails at the batch boundary.
+        let finite = self.is_finite(&numerator)?;
+        let rhs = self.div(b, pivot)?;
+        let ratio = self.div(edge, pivot)?;
+        let correction = self.mul(previous, &ratio)?;
+        let recovered = combine(self, &rhs, &correction)?;
+        self.select(&finite, &result, &recovered)
+    }
+
     fn inverse(&mut self, s: &Tensor, entries: &[Tensor], pivs: &[Tensor]) -> R<Tensor> {
         let (n, p) = (self.n, self.p);
         let m = n - 1;
@@ -371,9 +397,9 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         rows[1] = Some(self.div(&b0, &entries[0])?);
         for i in (2..n).step_by(2) {
             let bi = row(self, i)?;
-            let pv = self.mul(rows[i - 1].as_ref().expect("odd row computed"), &vt[i - 1])?;
-            let num = self.sub(&bi, &pv)?;
-            rows[i + 1] = Some(self.div(&num, &entries[i])?);
+            let previous = rows[i - 1].as_ref().expect("odd row computed");
+            rows[i + 1] =
+                Some(self.solve_row(&bi, previous, &vt[i - 1], &entries[i], Self::sub)?);
         }
         let bl = row(self, n - 1)?;
         rows[n - 2] = Some(self.div(&bl, &vt[n - 2])?);
@@ -381,9 +407,8 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         while i >= 1 {
             let iu = i as usize;
             let bi = row(self, iu)?;
-            let pv = self.mul(rows[iu + 1].as_ref().expect("even row computed"), &vt[iu])?;
-            let num = self.add(&bi, &pv)?;
-            rows[iu - 1] = Some(self.div(&num, &vt[iu - 1])?);
+            let previous = rows[iu + 1].as_ref().expect("even row computed");
+            rows[iu - 1] = Some(self.solve_row(&bi, previous, &vt[iu], &vt[iu - 1], Self::add)?);
             i -= 2;
         }
         let refs: Vec<&Tensor> = rows

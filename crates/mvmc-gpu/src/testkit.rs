@@ -72,6 +72,147 @@ pub fn cancelling_plane<T: TestScalar>(z: T) -> [T; 16] {
     a
 }
 
+/// Nonsingular and singular planes with one overflowing rank-two
+/// coefficient. The first pivot is p. The product x * ((1/p) * y)
+/// equals 13 * 2^53, but (x/p) * y rounds down by 16. Only the
+/// coefficient of big overflows. It is unused in the 4x4 upper triangle
+/// and contributes to a different column in the 6x6 case.
+pub fn rank_two_overflow_planes<T: TestScalar>(n: usize) -> Vec<T> {
+    assert!(matches!(n, 4 | 6));
+    let p = 23. / 128.;
+    let x = 13. / 128.;
+    let y = 23. * 2_f64.powi(53);
+    let big = 2_f64.powi(1023);
+    let mut planes = vec![T::zero(); 2 * n * n];
+    for (plane, delta) in planes.chunks_exact_mut(n * n).zip([16., 0.]) {
+        let mut set = |i, j, value| {
+            let a = T::from_pair(value, 0.);
+            plane[i + n * j] = a;
+            plane[j + n * i] = -a;
+        };
+        set(0, 1, -13. * 2_f64.powi(53) + delta);
+        set(0, n - 1, x);
+        set(1, n - 2, y);
+        set(n - 2, n - 1, p);
+        if n == 4 {
+            set(0, 2, big);
+        } else {
+            set(0, 3, -(x / p) * big);
+            set(2, 3, 2_f64.powi(1000));
+            set(3, 4, big);
+        }
+    }
+    planes
+}
+
+/// Expanding along row 2 in the 6x6 case leaves one extra pair.
+/// Pf = pair * (A01 * p + x * y) = pair * delta * p.
+pub fn check_rank_two_overflow<T: TestScalar>(
+    n: usize,
+    inv: &[T],
+    pf: &[T],
+    status: &[PlaneStatus],
+) {
+    assert!(matches!(n, 4 | 6));
+    let pair = if n == 4 { 1. } else { 2_f64.powi(1000) };
+    assert_eq!(
+        status,
+        [PlaneStatus::Ok, PlaneStatus::ZeroPivot { row: 1 }],
+        "n={n}"
+    );
+    assert_eq!(inv.len(), 2 * n * n);
+    assert_eq!(pf.len(), 2);
+    // The cancellation is exact. Allow rounding for the pivot products
+    // and the cofactor inv[1,0] = pair * p / Pf.
+    let tol = 8. * f64::EPSILON;
+    let expected = 2.875 * pair;
+    assert!((pf[0] - T::from_pair(expected, 0.)).modulus() <= tol * expected);
+    assert!((inv[1] - T::from_pair(1. / 16., 0.)).modulus() <= tol / 16.);
+    assert_eq!(pf[1], T::zero());
+    assert!(inv[n * n..].iter().all(|&v| v == T::zero()));
+}
+
+/// Tridiagonal inputs from Julia-mVMC#148. Reversing the endpoint
+/// scales exchanges the affected forward and backward recurrences.
+pub fn tridiagonal_planes<T: TestScalar>(n: usize) -> Vec<T> {
+    assert!(n >= 4 && n.is_multiple_of(2));
+    let small = f64::MIN_POSITIVE;
+    let large = small.recip();
+    let p = 2_f64.powi(-500);
+    let triples = [
+        (1., 8., 1.),
+        (small, 8., large),
+        (large, 8., small),
+        (2_f64.powi(-1020), 1024., 2_f64.powi(1020)),
+        (2_f64.powi(1020), 1024., 2_f64.powi(-1020)),
+        (p, 2_f64.powi(30), p),
+    ];
+    let mut data = vec![T::zero(); triples.len() * n * n];
+    for (a, (x, y, t)) in data.chunks_exact_mut(n * n).zip(triples) {
+        for i in 0..n - 1 {
+            let value = match i {
+                0 => T::from_pair(x, 0.),
+                1 => T::from_pair(y, 0.5 * y),
+                2 => T::from_pair(t, 0.),
+                _ => T::one(),
+            };
+            a[i + (i + 1) * n] = value;
+            a[(i + 1) + i * n] = -value;
+        }
+    }
+    data
+}
+
+/// Closed-form entries avoid overflowing either side of a residual check
+/// for the largest off-diagonal products. The inverse here is A^-1.
+pub fn check_tridiagonal_inverses<T: TestScalar>(
+    n: usize,
+    input: &[T],
+    inv: &[T],
+    pf: &[T],
+    status: &[PlaneStatus],
+) {
+    use PlaneStatus::{NonFinite, Ok};
+    assert_eq!(status, [Ok, Ok, Ok, Ok, Ok, NonFinite], "n={n}");
+    assert_eq!(inv.len(), 6 * n * n);
+    assert_eq!(pf.len(), 6);
+    for (q, plane) in inv.chunks_exact(n * n).enumerate() {
+        let a = &input[q * n * n..(q + 1) * n * n];
+        let (x, y, t) = (a[n], a[1 + 2 * n], a[2 + 3 * n]);
+        let expected_pf = x * t;
+        assert!((pf[q] - expected_pf).modulus() <= 8. * f64::EPSILON * expected_pf.modulus());
+        if status[q] == NonFinite {
+            // |A^-1[0,3]| >= 2^1030. The failed plane still has finite Pf.
+            assert!(plane.iter().all(|&v| v == T::zero()));
+            continue;
+        }
+        // For xt = 1 the first pairs have inverses t and x. Every later
+        // edge is a unit, so each upper cofactor repeats along the odd columns.
+        let upper = |i: usize, j: usize| {
+            if !i.is_multiple_of(2) || j.is_multiple_of(2) {
+                return T::zero();
+            }
+            match (i, j) {
+                (0, 1) => -t,
+                (0, _) => -y,
+                (2, _) => -x,
+                _ => -T::one(),
+            }
+        };
+        for (k, &actual) in plane.iter().enumerate() {
+            let (i, j) = (k % n, k / n);
+            let expected = if i < j { upper(i, j) } else { -upper(j, i) };
+            // The nonzero entries use at most two divisions and a complex
+            // product. Allow for final subnormal rounding in the small pair.
+            let tol = 8. * (f64::EPSILON * expected.modulus() + f64::from_bits(1));
+            assert!(
+                (actual - expected).modulus() <= tol,
+                "n={n}, q={q}, ({i},{j}): got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+}
+
 /// Mixed batch for the subnormal pivot in tmisawa/Julia-mVMC#147.
 /// Unit spectator pairs connected by single edges preserve the leading
 /// 4×4 Pfaffian and inverse block while avoiding artificial zero pivots.

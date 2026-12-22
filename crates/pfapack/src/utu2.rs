@@ -395,6 +395,40 @@ fn solve_sktd_direct<T: BlasScalar>(
     }
 }
 
+// A nonfinite numerator can be followed by a perfectly representable
+// quotient (#1444). Keep the original solve for every finite entry. After
+// repairing an overflow, also recompute the entries it contaminated.
+#[cold]
+fn recover_sktd_column<T: BlasScalar>(vt: &[T], b: &[T], c: &mut [T]) {
+    let n = c.len();
+    let step = |rhs: T, previous: T, edge: T, pivot: T| {
+        let numerator = rhs + previous * edge;
+        if numerator.finite() {
+            numerator.julia_div(pivot)
+        } else {
+            // Divide before multiplying. An unrepresentable quotient
+            // still propagates to the caller's inverse finiteness check.
+            rhs.julia_div(pivot) + previous.julia_div(pivot) * edge
+        }
+    };
+    if !c[1].finite() {
+        c[1] = b[0].julia_div(-vt[0]);
+    }
+    for i in (2..n).step_by(2) {
+        if !c[i + 1].finite() {
+            c[i + 1] = step(b[i], c[i - 1], -vt[i - 1], -vt[i]);
+        }
+    }
+    if !c[n - 2].finite() {
+        c[n - 2] = b[n - 1].julia_div(vt[n - 2]);
+    }
+    for i in (1..n - 2).rev().step_by(2) {
+        if !c[i - 1].finite() {
+            c[i - 1] = step(b[i], c[i + 1], vt[i], vt[i - 1]);
+        }
+    }
+}
+
 fn utu2inv_generic<T>(
     a: &mut SqMat<'_, T>,
     pivots: &[PivotIndex1Based],
@@ -472,6 +506,19 @@ fn utu2inv_generic<T>(
         T::solve_sktd_c_real(vt, m.as_slice(), a.as_mut_slice(), n);
     } else {
         solve_sktd::<T>(vt, m, a);
+    }
+
+    // Nonfinite values propagate to the end of their recurrence, even
+    // through a zero edge. Check only the two endpoints of each column
+    // before the triangular product can spread them to other entries.
+    for (b, c) in m
+        .as_slice()
+        .chunks_exact(n)
+        .zip(a.as_mut_slice().chunks_exact_mut(n))
+    {
+        if !c[0].finite() || !c[n - 1].finite() {
+            recover_sktd_column(vt, b, c);
+        }
     }
 
     let panel_trmmt = should_use_panel_trmmt(n);
@@ -784,6 +831,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn complex_tridiagonal_recovery_propagates_across_nonzero_edges() {
+        // An already tridiagonal factor with U = I isolates the solve.
+        // A01*A23 = 1 in either order. The inverse has A^-1[3,0] = y
+        // and A^-1[5,0] = 2y. The second entry needs the recovered first.
+        let small = Complex64::new(0., f64::MIN_POSITIVE);
+        let large = Complex64::new(0., -2_f64.powi(1022));
+        let y = Complex64::new(8., -4.);
+        let pivots = [1, 2, 3, 4, 5, 6].map(PivotIndex1Based);
+        for (x, t) in [(small, large), (large, small)] {
+            let mut data = [Complex64::ZERO; 36];
+            let mut a = SqMat::new(&mut data, 6);
+            for (i, v) in [x, y, t, 2.0.into(), Complex64::ONE]
+                .into_iter()
+                .enumerate()
+            {
+                a.set(i, i + 1, v);
+            }
+            utu2inv_complex(
+                &mut a,
+                &pivots,
+                &mut [Complex64::ZERO; 5],
+                &mut SqMat::new(&mut [Complex64::ZERO; 36], 6),
+            );
+            assert!(a.as_slice().iter().all(|z| z.is_finite()));
+            // All factors are dyadic, with at most three recurrence steps.
+            for (i, expected) in [(3, y), (5, 2. * y)] {
+                let tol = 8. * f64::EPSILON * expected.norm();
+                assert!((a.get(i, 0) - expected).norm() <= tol);
+                assert!((a.get(0, i) + expected).norm() <= tol);
+            }
+        }
+    }
+
     #[test]
     fn real_c_order_tridiagonal_solve_matches_direct_reference_bitwise() {
         // Four-column interleaving, remainder columns and the generic slice

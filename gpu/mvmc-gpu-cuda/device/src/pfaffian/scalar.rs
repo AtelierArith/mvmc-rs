@@ -203,6 +203,7 @@ pub(crate) trait PfReal: Copy + PartialOrd + Into<f64> {
     const BELOW: Self;
     const INFINITY: Self;
     const MIN_NORMAL: Self;
+    const MAX_EXPONENT: i32;
     fn nan(self) -> bool;
 }
 
@@ -219,6 +220,7 @@ pub(crate) trait PfScalar:
     const ONE: Self;
     fn from_real(value: f64) -> Self;
     fn score(self) -> Self::Real;
+    fn max_component(self) -> f64;
     fn finite(self) -> bool;
 }
 
@@ -229,6 +231,7 @@ macro_rules! scalar_types {
             const BELOW: Self = -1.0;
             const INFINITY: Self = Self::INFINITY;
             const MIN_NORMAL: Self = Self::MIN_POSITIVE;
+            const MAX_EXPONENT: i32 = Self::MAX_EXP;
             #[inline(always)]
             fn nan(self) -> bool {
                 self.is_nan()
@@ -245,6 +248,10 @@ macro_rules! scalar_types {
             #[inline(always)]
             fn score(self) -> Self::Real {
                 self.abs()
+            }
+            #[inline(always)]
+            fn max_component(self) -> f64 {
+                self.abs() as f64
             }
             #[inline(always)]
             fn finite(self) -> bool {
@@ -267,8 +274,12 @@ macro_rules! scalar_types {
                 self.re.abs() + self.im.abs()
             }
             #[inline(always)]
+            fn max_component(self) -> f64 {
+                self.re.abs().max(self.im.abs()) as f64
+            }
+            #[inline(always)]
             fn finite(self) -> bool {
-                self.re.is_finite() && self.im.is_finite()
+                self.re.is_finite() & self.im.is_finite()
             }
         }
     };

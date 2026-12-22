@@ -79,19 +79,26 @@ impl Layout<f64> for Wide {
         let mut j = tid() >> 5;
         let lane_pair = 2 * (tid() & 31);
         while j < k {
+            // The warp shares j. A staged alpha*X can replace X when the
+            // other coefficient alpha*Y overflows (#1444).
             let t1 = *t1s.at(j);
+            let (left, t1) = if t1.is_finite() {
+                (xs, t1)
+            } else {
+                (t2s, *ys.at(j))
+            };
             let t2 = *t2s.at(j);
             for base in (0..j).step_by(64) {
                 let i = base + lane_pair;
                 let cell = a.at(i + j * n);
                 if i + 1 < j {
-                    let x = *xs.at(i).cast::<Pair>();
+                    let x = *left.at(i).cast::<Pair>();
                     let y = *ys.at(i).cast::<Pair>();
                     let v = *cell.cast::<Pair>();
                     *cell.cast::<Pair>() =
                         Pair((v.0 + x.0 * t1) - y.0 * t2, (v.1 + x.1 * t1) - y.1 * t2);
                 } else if i < j {
-                    *cell = (*cell + *xs.at(i) * t1) - *ys.at(i) * t2;
+                    *cell = (*cell + *left.at(i) * t1) - *ys.at(i) * t2;
                 }
             }
             j += block_dim() >> 5;
@@ -153,12 +160,11 @@ unsafe fn tiled_product(plane: Plane<f64>, inv: *const i32) -> bool {
                 let mut g = [[0.0; 4]; 4];
                 for k in (0..kmax).step_by(2) {
                     let left = load_columns(wi.at(k), n);
-                    let right = load_columns(cj.at(k), n);
-                    for s in 0..2 {
+                    for (q, column) in g.iter_mut().enumerate() {
+                        let right = load_pair(cj.at(k + q as i32 * n));
                         for p in 0..4 {
-                            for q in 0..4 {
-                                g[q][p] += left[p][s] * right[q][s];
-                            }
+                            column[p] += left[p][0] * right[0];
+                            column[p] += left[p][1] * right[1];
                         }
                     }
                 }
