@@ -271,7 +271,7 @@ fn three_sample_c_systems_fail_at_the_third_pivot() {
         .unwrap();
         let (_, dump) = operands(cell);
         let real = |name: &str| dump[name].iter().map(|v| v.0).collect::<Vec<_>>();
-        let (active, matrix, rhs) = direct_sr::real_system(&data, &real("oo"), &real("ho"));
+        let (active, mut matrix, rhs) = direct_sr::real_system(&data, &real("oo"), &real("ho"));
         assert_eq!(active, components, "{id}");
         assert_eq!(
             direct_sr::nonpositive_minor(&matrix, active.len()),
@@ -281,7 +281,7 @@ fn three_sample_c_systems_fail_at_the_third_pivot() {
         let mut update = rhs.clone();
         assert!(
             mvmc_core::sr::tenferro::TenferroSr::new()
-                .cholesky_solve(&matrix, &mut update, active.len())
+                .cholesky_solve(&mut matrix, &mut update, active.len())
                 .is_err(),
             "{id}"
         );

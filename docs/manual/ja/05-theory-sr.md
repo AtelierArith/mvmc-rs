@@ -93,8 +93,9 @@ $$
 > - Rust: `stochastic_opt_complex_timed` — `crates/mvmc-core/src/sr.rs:72`
 > - Rust: `direct_step` — `crates/mvmc-core/src/sr.rs:143`
 > - Rust: `component_is_optimized` — `crates/mvmc-core/src/sr.rs:26`
-> - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:117`
-> - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:436`
+> - Rust: `assemble_s_g` — `crates/mvmc-core/src/sr/tenferro.rs:118`
+> - Rust: `cholesky_solve` — `crates/mvmc-core/src/sr/tenferro.rs:504`
+> - C の `DPOSV('U')` と同じく、求解には $S'$ の上三角を使います。オブザーバーが両三角を記録した後、`cholesky_solve` は対角を含む上三角を保持し、対角より下の部分を作業領域に使います。求解に失敗した場合、右辺は変わりません。
 > - Rust: `direct_sr_info` — `crates/mvmc-core/src/sr.rs:247`
 > - Rust: `update_parameter_value` — `crates/mvmc-core/src/sr.rs:314`
 > - 整合性: 実数と複素数で共通の `direct_step` が最適化対象を選び、`assemble_s_g` が $S'$ と $g$ を組み立てます。先頭の定数成分を実数では1個、複素数では2個飛ばします。実数モードの最大分散には、C が虚部に埋めるゼロも含めます。tenferro で $S'=LL^T$ と分解し、2回の三角求解を行います。分解が失敗すると、オブザーバーに最初の失敗位置を記録し、パラメータを維持します。求解に成功すると、直接法の行を `zvo_SRinfo.dat` に出力します（[9.4](09-output-files.md#94-ソルバー情報-zvo_srinfodat)）。
@@ -129,8 +130,8 @@ $\mathrm{OO}$ に $d^2$ 個、$\mathrm{HO}$ に $d$ 個の要素を必要とし�
 > - Rust: `calculate_oo_store_real` — `crates/mvmc-core/src/observables.rs:315`
 > - Rust: `finalize_oo_store` — `crates/mvmc-core/src/observables.rs:414`
 > - Rust: `finalize_oo_store_real` — `crates/mvmc-core/src/observables.rs:340`
-> - Rust: `gram_real` — `crates/mvmc-core/src/sr/tenferro.rs:376`
-> - Rust: `gram_complex` — `crates/mvmc-core/src/sr/tenferro.rs:406`
+> - Rust: `gram_real` — `crates/mvmc-core/src/sr/tenferro.rs:444`
+> - Rust: `gram_complex` — `crates/mvmc-core/src/sr/tenferro.rs:470`
 > - Rust: `with_storage` — `crates/mvmc-core/src/state.rs:478`
 > - Rust: `weight_average_sr_opt` — `crates/mvmc-core/src/average.rs:46`
 > - Rust: `weight_average_sr_opt_real` — `crates/mvmc-core/src/average.rs:63`
@@ -200,9 +201,9 @@ C 1.5.0 と同様、CG には `NSplitSize = 1` と非負の `DSROptStepDt` が�
 > - Rust: `apply_with_reducer` — `crates/mvmc-core/src/sr/cg.rs:819`
 > - Rust: `sequential_dot` — `crates/mvmc-core/src/sr/cg.rs:497`
 > - Rust: `SampledSrOperator` — `crates/mvmc-core/src/sr/cg.rs:545`
-> - Rust: `cg_local_product` — `crates/mvmc-core/src/sr/tenferro.rs:476`
-> - Rust: `cg_axpby` — `crates/mvmc-core/src/sr/tenferro.rs:235`
-> - Rust: `cg_divide` — `crates/mvmc-core/src/sr/tenferro.rs:254`
+> - Rust: `cg_local_product` — `crates/mvmc-core/src/sr/tenferro.rs:546`
+> - Rust: `cg_axpby` — `crates/mvmc-core/src/sr/tenferro.rs:273`
+> - Rust: `cg_divide` — `crates/mvmc-core/src/sr/tenferro.rs:290`
 > - 整合性: 内積は `sequential_dot` で順に加算します。通常の CG は $\beta$ の丸め後に $\delta$ を掛け、DiagScale は新しい内積を使います。20反復ごとに残差を再計算します。各ランクで tenferro の2段の縮約によりサンプル積を求め、MPI で合算した後、重み、平均、対角シフトを反映します。ベクトル更新と対角前処理は128成分以上で tenferro の `axpby_read_into_accum` と `div_read_into` を使います。短いベクトルにはスカラー演算を使います。
 > - 整合性: 対角シフトは、行列を修正するのではなく `z += sdiag[si]*DSROptStaDel*x[si]`(`stcopt_cg_impl.c:662`)として現れます。$\langle O\rangle\cdot x$ には `xdot` を使います。サンプル積の MPI 縮約は、大域的な重み、平均、シフトの補正より前に行われます(`apply_with_reducer` のドキュメント)。
 

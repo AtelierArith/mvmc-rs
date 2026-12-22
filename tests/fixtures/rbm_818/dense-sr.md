@@ -162,9 +162,9 @@ cat >rins <<'END_R'
         let txt=std::fs::read_to_string(std::path::Path::new(&std::env::var("PROBE").unwrap()).join("cdat")).unwrap();
         let c:Vec<f64>=txt.split_whitespace().map(|x|x.parse::<f64>().unwrap()).collect();
         let cstart=c.len()-2*n_smat-n_smat*n_smat;
-        let cs=&c[cstart..cstart+n_smat*n_smat];
+        let mut cs=c[cstart..cstart+n_smat*n_smat].to_vec();
         let mut cg=c[(c.len()-2*n_smat)..(c.len()-n_smat)].to_vec();
-        tenferro::shared().cholesky_solve(cs,&mut cg,n_smat).unwrap();
+        tenferro::shared().cholesky_solve(&mut cs,&mut cg,n_smat).unwrap();
 END_R
 src="$R/crates/mvmc-core/src"
 sed -i '107r rins

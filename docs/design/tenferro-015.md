@@ -27,6 +27,22 @@ both a Pfaffian and an inverse still use colmat 0.36.0
 [`pfaffian_inverse`](faer-pfaffian-migration.md) when the pivot and
 status contracts allow it.
 
+### Direct SR and the upper triangle (#1429)
+
+C mVMC 1.5.0 uses `DPOSV('U')`. The two triangles of the assembled
+matrix can differ by roundoff after weighted sample accumulation. Near a
+zero pivot, choosing the other triangle can change whether the solve succeeds.
+The tenferro 0.15.1 CPU Cholesky kernel reads the lower triangle for either
+factor orientation.
+
+[`TenferroSr::cholesky_solve`](../../crates/mvmc-core/src/sr/tenferro.rs)
+takes a mutable column-major matrix. After the observer records the original
+matrix, the solver copies the upper triangle into the strict lower triangle
+to keep the input contiguous. The upper triangle and diagonal remain intact.
+On failure, `first_failing_minor` checks leading blocks of the same matrix
+with `slice_view`, preserving the original column stride. A failed solve
+leaves the right-hand side unchanged.
+
 ### Checking the dependency graphs (#1428)
 
 The [CUDA extension](../../gpu/tenferro-ext/README.md#build-and-test)
