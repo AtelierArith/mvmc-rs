@@ -305,7 +305,10 @@ workers and separately supports an explicit item threshold for pooled runs.
 Run the explicit core and CLI MPI regression matrix inside the container with
 `scripts/run_explicit_mpi_gates.sh /tmp/new-scratch-dir`. The script discovers
 its selected ignored tests and executable paths with nextest and `jq`. Set
-`MPIEXEC` to select the launcher for both sets of tests. Each line in
+`MPIEXEC` to select the launcher. Three core library tests cover rank-local
+failures during initialization, SR output and optimization callbacks. The
+script checks the exact names and runs each in a fresh process at 2 and
+4 ranks. It excludes ignored child processes used by other tests. Each line in
 `cells.txt` should end in `rc=0`. Run the matrix after changing validation,
 initialization, run-log output files or the grouped (`NSplitSize`) paths.
 

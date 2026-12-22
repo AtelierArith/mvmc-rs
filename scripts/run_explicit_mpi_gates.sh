@@ -65,7 +65,7 @@ for name in "${core_suites[@]}" "${cli_suites[@]}"; do
   test_targets+=(--test "$name")
 done
 
-if ! cargo nextest list --locked -p mvmc-core -p mvmc-cli --features mpi \
+if ! cargo nextest list --locked -p mvmc-core -p mvmc-cli --features mpi --lib \
   --cargo-profile "$profile" "${test_targets[@]}" --run-ignored only --message-format json \
   > "$out/inventory.json" 2> "$out/build.log"; then
   cat "$out/build.log" >&2
@@ -74,9 +74,9 @@ fi
 
 declare -A binaries ignored_tests
 load_suite() {
-  local package=$1 name=$2 entry bin digest
-  entry=$(jq -er --arg package "$package" --arg name "$name" '
-    [."rust-suites"[] | select(."package-name" == $package and ."binary-name" == $name and .kind == "test")]
+  local package=$1 name=$2 kind=${3:-test} entry bin digest
+  entry=$(jq -er --arg package "$package" --arg name "$name" --arg kind "$kind" '
+    [."rust-suites"[] | select(."package-name" == $package and ."binary-name" == $name and .kind == $kind)]
     | if length != 1 then error("missing or ambiguous test binary: " + $package + "::" + $name)
       else .[0] end
     | [(.testcases // {}) | to_entries[] | select(.value.ignored) | .key] as $tests
@@ -93,7 +93,23 @@ load_suite() {
 for name in "${core_suites[@]}"; do load_suite mvmc-core "$name"; done
 for name in "${cli_suites[@]}"; do load_suite mvmc-cli "$name"; done
 
-# run <binary-name> <ranks> <extra env...>: every ignored test of the selected suite.
+# The library also contains ignored helper processes with a different launch
+# contract. Require each live protocol test by name before running any ranks.
+load_suite mvmc-core mvmc_core lib
+protocol_tests=(
+  run::mpi_runtime_tests::negative_clock_and_asymmetric_runner_failures
+  run::sr_output_tests::buffered_sr_errors_agree_before_reusing_the_communicator
+  run::mpi_runtime_tests::cg_callback_rejects_rank_local_active_set_changes
+)
+for test_name in "${protocol_tests[@]}"; do
+  if ! grep -Fxq "$test_name" <<< "${ignored_tests[mvmc_core]}"; then
+    echo "missing ignored MPI test: $test_name" >&2
+    exit 2
+  fi
+done
+ignored_tests[mvmc_core]=$(printf '%s\n' "${protocol_tests[@]}")
+
+# run <binary-name> <ranks> <extra env...>: each selected test in a fresh process.
 run() {
   local name=$1 n=$2
   shift 2
@@ -118,6 +134,7 @@ run() {
 }
 
 for n in 2 4; do
+  run mvmc_core "$n"
   for name in "${rank_suites[@]}"; do
     run "$name" "$n"
   done
