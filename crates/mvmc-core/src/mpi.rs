@@ -7,26 +7,54 @@
 
 use num_complex::Complex64;
 
+use ::mpi::collective::SystemOperation;
 use ::mpi::topology::Color;
 use ::mpi::traits::*;
 
 use crate::parallel::{assign_group, GroupAssignment, LaunchContext};
-use crate::reducer::Reducer;
+use crate::reducer::{Reducer, STATISTICAL_COUNTERS};
 
 /// Keep every MPI collective below implementation-specific message-count
 /// limits.  Julia reduces its large observable buffers in bounded chunks; the
 /// same boundary is required for QQQQ/Green buffers on larger systems.
 const MPI_REDUCTION_CHUNK_LEN: usize = 1 << 20;
 
-fn allreduce_f64(
+// Keep the same byte limit for f64, i64 and native MPI double complex.
+// C safempi_fcmp.c also communicates each complex pair as a single element.
+const fn chunk_len<T>() -> usize {
+    MPI_REDUCTION_CHUNK_LEN * std::mem::size_of::<f64>() / std::mem::size_of::<T>()
+}
+
+fn allreduce_chunks<T: Equivalence + Copy + Default>(
     comm: &::mpi::topology::SimpleCommunicator,
-    values: &mut [f64],
-    op: ::mpi::collective::SystemOperation,
+    values: &mut [T],
+    op: SystemOperation,
 ) {
-    for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-        let mut reduced = vec![0.; chunk.len()];
-        comm.all_reduce_into(&*chunk, &mut reduced, op);
-        chunk.copy_from_slice(&reduced);
+    // Counters, five energy moments and scalar sampling ratios fit on the stack.
+    // Larger reductions reuse one bounded receive buffer, including the tail.
+    let mut small = [T::default(); STATISTICAL_COUNTERS];
+    let mut heap;
+    let scratch = if values.len() <= small.len() {
+        &mut small[..]
+    } else {
+        heap = vec![T::default(); values.len().min(chunk_len::<T>())];
+        &mut heap[..]
+    };
+    for chunk in values.chunks_mut(chunk_len::<T>()) {
+        let reduced = &mut scratch[..chunk.len()];
+        comm.all_reduce_into(&*chunk, reduced, op);
+        chunk.copy_from_slice(reduced);
+    }
+}
+
+fn broadcast_complex(
+    comm: &::mpi::topology::SimpleCommunicator,
+    root: usize,
+    values: &mut [Complex64],
+) {
+    let root = comm.process_at_rank(i32::try_from(root).expect("MPI root rank is too large"));
+    for chunk in values.chunks_mut(chunk_len::<Complex64>()) {
+        root.broadcast_into(chunk);
     }
 }
 
@@ -279,11 +307,8 @@ impl Reducer for MpiContext {
             return Ok(info);
         }
         let mut result = 0_i32;
-        self.world.all_reduce_into(
-            &info,
-            &mut result,
-            ::mpi::collective::SystemOperation::max(),
-        );
+        self.world
+            .all_reduce_into(&info, &mut result, SystemOperation::max());
         Ok(result)
     }
 
@@ -309,61 +334,24 @@ impl Reducer for MpiContext {
     }
 
     fn broadcast_c64(&self, root: usize, values: &mut [Complex64]) {
-        let root = i32::try_from(root).expect("MPI root rank is too large");
-        let mut real: Vec<_> = values.iter().map(|value| value.re).collect();
-        let mut imag: Vec<_> = values.iter().map(|value| value.im).collect();
-        self.world.process_at_rank(root).broadcast_into(&mut real);
-        self.world.process_at_rank(root).broadcast_into(&mut imag);
-        for (value, (real, imag)) in values.iter_mut().zip(real.into_iter().zip(imag)) {
-            *value = Complex64::new(real, imag);
-        }
+        broadcast_complex(&self.world, root, values);
     }
 
     fn allreduce_max_f64(&self, values: &mut [f64]) -> Result<(), String> {
-        allreduce_f64(
-            &self.world,
-            values,
-            ::mpi::collective::SystemOperation::max(),
-        );
+        allreduce_chunks(&self.world, values, SystemOperation::max());
         Ok(())
     }
 
     fn allreduce_sum_f64(&self, values: &mut [f64]) {
-        allreduce_f64(
-            &self.world,
-            values,
-            ::mpi::collective::SystemOperation::sum(),
-        );
+        allreduce_chunks(&self.world, values, SystemOperation::sum());
     }
 
     fn allreduce_sum_c64(&self, values: &mut [Complex64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let real: Vec<_> = chunk.iter().map(|value| value.re).collect();
-            let imag: Vec<_> = chunk.iter().map(|value| value.im).collect();
-            let mut reduced_real = vec![0.0; chunk.len()];
-            let mut reduced_imag = vec![0.0; chunk.len()];
-            self.world
-                .all_reduce_into(&real, &mut reduced_real, SystemOperation::sum());
-            self.world
-                .all_reduce_into(&imag, &mut reduced_imag, SystemOperation::sum());
-            for (value, (real, imag)) in chunk
-                .iter_mut()
-                .zip(reduced_real.into_iter().zip(reduced_imag))
-            {
-                *value = Complex64::new(real, imag);
-            }
-        }
+        allreduce_chunks(&self.world, values, SystemOperation::sum());
     }
 
     fn allreduce_sum_i64(&self, values: &mut [i64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let mut reduced = vec![0_i64; chunk.len()];
-            self.world
-                .all_reduce_into(&*chunk, &mut reduced, SystemOperation::sum());
-            chunk.copy_from_slice(&reduced);
-        }
+        allreduce_chunks(&self.world, values, SystemOperation::sum());
     }
 
     fn world_size(&self) -> usize {
@@ -398,11 +386,8 @@ impl Reducer for MpiGroupContext {
             return Ok(info);
         }
         let mut result = 0_i32;
-        self.communicator.all_reduce_into(
-            &info,
-            &mut result,
-            ::mpi::collective::SystemOperation::max(),
-        );
+        self.communicator
+            .all_reduce_into(&info, &mut result, SystemOperation::max());
         Ok(result)
     }
 
@@ -421,7 +406,6 @@ impl Reducer for MpiGroupContext {
     }
 
     fn sampling_any_failure(&self, failed: bool) -> bool {
-        use ::mpi::collective::SystemOperation;
         let flag = i32::from(failed);
         let mut result = 0_i32;
         self.communicator
@@ -434,39 +418,26 @@ impl Reducer for MpiGroupContext {
     }
 
     fn sampling_sum_f64(&self, values: &mut [f64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let mut reduced = vec![0.0; chunk.len()];
-            self.communicator
-                .all_reduce_into(&*chunk, &mut reduced, SystemOperation::sum());
-            chunk.copy_from_slice(&reduced);
-        }
+        allreduce_chunks(&self.communicator, values, SystemOperation::sum());
     }
 
     fn sampling_sum_c64(&self, values: &mut [Complex64]) {
-        let mut real: Vec<_> = values.iter().map(|x| x.re).collect();
-        let mut imag: Vec<_> = values.iter().map(|x| x.im).collect();
-        self.sampling_sum_f64(&mut real);
-        self.sampling_sum_f64(&mut imag);
-        for (value, (re, im)) in values.iter_mut().zip(real.into_iter().zip(imag)) {
-            *value = Complex64::new(re, im);
-        }
+        allreduce_chunks(&self.communicator, values, SystemOperation::sum());
     }
 
     fn reduce_counters(&self, counters: &mut [i64]) {
-        use ::mpi::collective::SystemOperation;
-        let n = counters.len().min(6);
+        let n = counters.len().min(STATISTICAL_COUNTERS);
         if n == 0 {
             return;
         }
-        let mut reduced = vec![0_i64; n];
+        let mut reduced = [0_i64; STATISTICAL_COUNTERS];
         self.cross_communicator.all_reduce_into(
             &counters[..n],
-            &mut reduced,
+            &mut reduced[..n],
             SystemOperation::sum(),
         );
         if self.cross_communicator.rank() == 0 {
-            counters[..n].copy_from_slice(&reduced);
+            counters[..n].copy_from_slice(&reduced[..n]);
         }
     }
 
@@ -492,71 +463,24 @@ impl Reducer for MpiGroupContext {
     }
 
     fn broadcast_c64(&self, root: usize, values: &mut [Complex64]) {
-        let root = i32::try_from(root).expect("MPI global root rank is too large");
-        let mut real: Vec<_> = values.iter().map(|value| value.re).collect();
-        let mut imag: Vec<_> = values.iter().map(|value| value.im).collect();
-        self.global_communicator
-            .process_at_rank(root)
-            .broadcast_into(&mut real);
-        self.global_communicator
-            .process_at_rank(root)
-            .broadcast_into(&mut imag);
-        for (value, (real, imag)) in values.iter_mut().zip(real.into_iter().zip(imag)) {
-            *value = Complex64::new(real, imag);
-        }
+        broadcast_complex(&self.global_communicator, root, values);
     }
 
     fn allreduce_max_f64(&self, values: &mut [f64]) -> Result<(), String> {
-        allreduce_f64(
-            &self.global_communicator,
-            values,
-            ::mpi::collective::SystemOperation::max(),
-        );
+        allreduce_chunks(&self.global_communicator, values, SystemOperation::max());
         Ok(())
     }
 
     fn allreduce_sum_f64(&self, values: &mut [f64]) {
-        allreduce_f64(
-            &self.global_communicator,
-            values,
-            ::mpi::collective::SystemOperation::sum(),
-        );
+        allreduce_chunks(&self.global_communicator, values, SystemOperation::sum());
     }
 
     fn allreduce_sum_c64(&self, values: &mut [Complex64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let real: Vec<_> = chunk.iter().map(|value| value.re).collect();
-            let imag: Vec<_> = chunk.iter().map(|value| value.im).collect();
-            let mut reduced_real = vec![0.0; chunk.len()];
-            let mut reduced_imag = vec![0.0; chunk.len()];
-            self.global_communicator.all_reduce_into(
-                &real,
-                &mut reduced_real,
-                SystemOperation::sum(),
-            );
-            self.global_communicator.all_reduce_into(
-                &imag,
-                &mut reduced_imag,
-                SystemOperation::sum(),
-            );
-            for (value, (real, imag)) in chunk
-                .iter_mut()
-                .zip(reduced_real.into_iter().zip(reduced_imag))
-            {
-                *value = Complex64::new(real, imag);
-            }
-        }
+        allreduce_chunks(&self.global_communicator, values, SystemOperation::sum());
     }
 
     fn allreduce_sum_i64(&self, values: &mut [i64]) {
-        use ::mpi::collective::SystemOperation;
-        for chunk in values.chunks_mut(MPI_REDUCTION_CHUNK_LEN) {
-            let mut reduced = vec![0_i64; chunk.len()];
-            self.global_communicator
-                .all_reduce_into(&*chunk, &mut reduced, SystemOperation::sum());
-            chunk.copy_from_slice(&reduced);
-        }
+        allreduce_chunks(&self.global_communicator, values, SystemOperation::sum());
     }
 
     fn world_size(&self) -> usize {

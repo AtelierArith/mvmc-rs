@@ -31,7 +31,7 @@ qd = { version = "0.8", default-features = false }
 tracing = { workspace = true }
 rayon = { workspace = true }
 spindle = "=0.2.6"
-mpi = { workspace = true, optional = true }
+mpi = { workspace = true, optional = true, features = ["complex"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

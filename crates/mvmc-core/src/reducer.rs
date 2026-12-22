@@ -15,6 +15,9 @@
 
 use num_complex::Complex64;
 
+/// ReduceCounter sums only the six statistics before the logical fields.
+pub(crate) const STATISTICAL_COUNTERS: usize = 6;
+
 /// All-reduce trait. The single-process implementation is a no-op;
 /// the MPI implementation (Phase 7) will call `MPI_Allreduce(MPI_SUM)`.
 pub trait Reducer {
@@ -114,11 +117,12 @@ pub trait Reducer {
     /// C ReduceCounter: six statistical entries, comm2, root-only writeback.
     /// Logical/configuration fields (including burn status) are not summed.
     fn reduce_counters(&self, counters: &mut [i64]) {
-        let n = counters.len().min(6);
-        let mut reduced = counters[..n].to_vec();
-        self.allreduce_sum_i64(&mut reduced);
+        let n = counters.len().min(STATISTICAL_COUNTERS);
+        let mut reduced = [0; STATISTICAL_COUNTERS];
+        reduced[..n].copy_from_slice(&counters[..n]);
+        self.allreduce_sum_i64(&mut reduced[..n]);
         if self.rank() == 0 {
-            counters[..n].copy_from_slice(&reduced);
+            counters[..n].copy_from_slice(&reduced[..n]);
         }
     }
 
