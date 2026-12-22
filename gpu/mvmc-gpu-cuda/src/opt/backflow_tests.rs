@@ -267,7 +267,7 @@ fn resident_backflow_normal_and_general_match_cpu() {
         let m = &state.model;
         let (update, energy, derivatives, after, cutoff) =
             with_raw_exec(&mut backend, "backflow.sr", |exec| {
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 state.observe(exec, &module)?;
                 let energy = download::<f64>(exec, &state.buffers.local_energy, 2 * walkers)?;
                 let derivatives =

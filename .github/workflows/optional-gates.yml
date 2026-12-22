@@ -31,7 +31,7 @@ name: Explicit bounded optional gates
         type: boolean
       cuda_gate:
         description: >-
-          Run the optional CUDA gate (issue #420: tenferro CUDA dot_general/Cholesky vs the CPU
+          Run the Rust resident Opt, PhysCal and sampling gate (including comparison with the CPU
           reference, with device/driver/CUDA/cuBLAS/cuSOLVER versions) on a self-hosted GPU
           runner. Outside the bounded-family ledger: its own job status is the verdict (NotRun
           when not selected; fails closed when no device is present). Use family=none to
@@ -273,6 +273,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
+      - name: Install the device compiler alongside stable Rust
+        run: |
+          rustup toolchain install "$(cat gpu/rust-device-toolchain)" --profile minimal \
+            --component rust-src --target nvptx64-nvidia-cuda
       - name: Run the CUDA gate natively (CUDA toolkit libraries and driver required)
         run: scripts/run_cuda_gate.sh native
       - name: Report status (not run / no device is not Pass)

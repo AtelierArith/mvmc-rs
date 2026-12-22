@@ -87,7 +87,7 @@ impl RawExec<'_, '_> {
     }
 
     fn solver(&self) -> tenferro_tensor::Result<Arc<Solver>> {
-        let solver = Arc::clone(&*self.raw.borrow().resource(|| {
+        let solver = Arc::clone(&*self.raw.resource(|| {
             let handle = solver::dn_create().map_err(status::solver("cusolverDnCreate"))?;
             Ok(Arc::new(Solver {
                 handle,

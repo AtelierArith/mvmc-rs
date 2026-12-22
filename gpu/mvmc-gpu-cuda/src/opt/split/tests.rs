@@ -560,7 +560,7 @@ pub(super) fn observe_window(
     if live.buffers.reweight.is_some() {
         // Single-device reweighting already factors in detached scratch.
         // Use the native window offsets, preserving the sampled log overlap.
-        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         live.sample_start = start;
         let result = live.observe(exec, &module);
         live.sample_start = 0;
@@ -601,7 +601,7 @@ pub(super) fn observe_window(
         }
     }
     copy(&detached.buffers.parameters, &live.buffers.parameters, 0)?;
-    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+    let module = crate::load_module(exec, KERNELS)?;
     detached.slater(exec, &module)?;
     detached.rebuild_all(exec, &module)?;
     detached.observe(exec, &module)?;
@@ -681,7 +681,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
     for step in 0..STEPS {
         let (labels, device, theta, weights) =
             with_raw_exec(&mut engine, "split.opt.reference.observe", |exec| {
-                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 if step == 0 {
                     state.resident.enqueue_random(exec, state.warmup)?;
                 }
@@ -740,7 +740,7 @@ fn single(path: &Path, cfg: &OptConfig) -> (OptResult, Vec<f64>, f64) {
         );
         state.tensor_products(&mut engine).unwrap();
         parameters = with_raw_exec(&mut engine, "split.opt.reference.update", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             state.finish_direct(exec, &module, step)?;
             download::<f64>(exec, &state.buffers.parameters, state.model.np)
         })
@@ -1194,7 +1194,7 @@ fn two_gpu_pair_refactor_trajectory() {
         for (idx, s) in states.iter_mut().enumerate() {
             obs.push(
                 with_raw_exec(&mut engine, "test.pair.observe", |exec| {
-                    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                    let module = crate::load_module(exec, KERNELS)?;
                     if step == 0 {
                         s.resident.enqueue_random(exec, s.warmup)?;
                     }
@@ -1229,7 +1229,7 @@ fn two_gpu_pair_refactor_trajectory() {
             );
             s.tensor_products(&mut engine).unwrap();
             with_raw_exec(&mut engine, "test.pair.update", |exec| {
-                let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 s.finish_direct(exec, &module, step)
             })
             .unwrap();

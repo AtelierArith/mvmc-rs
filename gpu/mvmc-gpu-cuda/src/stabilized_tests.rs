@@ -35,11 +35,10 @@ fn stabilized_canonical_scaled_phase() {
         }
     }
     crate::stabilized::pack_planes(&mut model, &table, true, &[C::ONE]).unwrap();
-    let source = crate::stabilized::canonical_kernel(2).0;
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut values = [0f64; 4 * 4 * 4];
     with_raw_exec(&mut engine, "stabilized.scaled_phase", |exec| {
-        let module = crate::load_module(exec, &source, &["stabilized_base"])?;
+        let module = crate::load_module(exec, &["stabilized_base"])?;
         let table = exec.alloc_f64(values.len())?;
         // SAFETY: two masks per spin on two sites give four keys. Every key
         // initializes four powers, each containing phase, log and log error.
@@ -92,11 +91,6 @@ fn stabilized_canonical_scaled_phase() {
     }
 }
 
-const SOURCE: &str = concat!(
-    include_str!("stabilized_chain.cuh"),
-    "\n",
-    include_str!("stabilized_replay.cu")
-);
 const SAMPLES: usize = 512;
 
 fn weights() -> Vec<f64> {
@@ -138,14 +132,14 @@ fn stabilized_canonical_chains_replay_c() {
         unsafe {
             exec.upload(exec.ptr(&input)?, &weights)?;
         }
-        super::load_module(exec, SOURCE, &["replay_stabilized"])?;
+        super::load_module(exec, &["replay_stabilized"])?;
         Ok((input, output))
     })
     .unwrap();
     let before = raw_exec_counters();
     let start = std::time::Instant::now();
     with_raw_exec(&mut engine, "stabilized.replay", |exec| {
-        let module = super::load_module(exec, SOURCE, &["replay_stabilized"])?;
+        let module = super::load_module(exec, &["replay_stabilized"])?;
         // SAFETY: one thread reads three 256-entry tables and writes 512 triples.
         unsafe {
             exec.launch(
@@ -1426,35 +1420,13 @@ fn stabilized_canonical_wide_schedule_accepts_long_intervals() {
 #[test]
 #[ignore = "requires CUDA"]
 fn stabilized_wide_schedule_transitions_on_device() {
-    let source = concat!(
-        include_str!("stabilized_chain.cuh"),
-        r#"
-extern "C" __global__ void schedule_test(unsigned long long warm, unsigned long long interval,
-                                        unsigned long long* out) {
-  StabilizedSchedule s(warm, interval);
-  s.advance();
-  out[0] = s.remaining;
-  out[1] = s.sample == -1 && !s.measure();
-  s.remaining = 1;
-  out[2] = !s.measure();
-  s.advance();
-  out[3] = s.remaining;
-  out[4] = s.sample == 0 && !s.measure();
-  s.remaining = 1;
-  out[5] = s.measure();
-  s.advance();
-  out[6] = s.remaining;
-  out[7] = s.sample;
-}
-"#
-    );
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let warm = 4 * (i32::MAX as u64).pow(2);
     let interval = 4 * i32::MAX as u64;
     let mut result = [0u64; 8];
     with_raw_exec(&mut engine, "stabilized.schedule", |exec| {
         let output = exec.alloc_bytes(8 * 8)?;
-        let module = super::load_module(exec, source, &["schedule_test"])?;
+        let module = super::load_module(exec, &["schedule_test"])?;
         // SAFETY: one lane writes the eight allocated words.
         unsafe {
             exec.launch(
@@ -1576,24 +1548,9 @@ fn stabilized_final_status_matches_c_controls() {
         .iter()
         .flat_map(|r| r[1..4].iter().map(|v| v.parse::<f64>().unwrap()))
         .collect();
-    let source = crate::stabilized::canonical_kernel(4).0.into_owned()
-        + r#"
-extern "C" __global__ void final_status(double* rows) {
-    double* row = rows + 3*threadIdx.x;
-    KrylovValue v[3];
-    for (int i=0;i<3;++i) v[i] = {rc(row[i] == 0. ? 0. : copysign(1.,row[i]),0.),log(fabs(row[i])),log(0.)};
-    const rcx coeff[] = {rc(1.,0.),rc(-1.,0.)};
-    const double scale[] = {0.,0.};
-    KrylovValue p = canonical_combine(v,coeff,scale,2);
-    KrylovValue h = canonical_combine(v+1,coeff,scale,2);
-    row[0] = rc_zero(p.phase) ? (isfinite(p.log_error) ? 2 : 1) : 0;
-    row[1] = rc_zero(h.phase) ? (isfinite(h.log_error) ? 2 : 1) : 0;
-    row[2] = isnan(canonical_density(p,h)) ? 5 : 0;
-}
-"#;
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     with_raw_exec(&mut engine, "stabilized.controls", |exec| {
-        let module = crate::load_module(exec, &source, &["final_status"])?;
+        let module = crate::load_module(exec, &["final_status"])?;
         let data = exec.alloc_f64(values.len())?;
         let p = exec.ptr(&data)?;
         // SAFETY: each thread replaces one row of three doubles.

@@ -12,43 +12,6 @@ use mvmc_core::{ExpertModeData, VmcOptimizationState};
 use tenferro_ext::raw_exec::{with_raw_exec, Arg};
 use tenferro_gpu::cuda::CudaEngine;
 
-macro_rules! canonical_source {
-    ($sites:expr, $shared:expr) => {
-        concat!(
-            "constexpr int canonical_side = 2 * ",
-            $sites,
-            "; constexpr int canonical_shared = 2 * ",
-            $shared,
-            ";\n",
-            include_str!("pfaffian_panel.cuh"),
-            "\n",
-            include_str!("resident_complex.cuh"),
-            "\n",
-            include_str!("stabilized_chain.cuh"),
-            "\n",
-            "#define CANONICAL_BOUNDS 1\n",
-            include_str!("stabilized_moments.cuh"),
-            "\n",
-            include_str!("stabilized_bounds.cuh"),
-            "\n",
-            include_str!("stabilized_occupation.cuh"),
-            "\n",
-            include_str!("stabilized_pfaffian.cuh"),
-            "\n",
-            include_str!("stabilized_amplitudes.cu"),
-            "\n",
-            include_str!("stabilized_reduce.cuh"),
-            "\n",
-            include_str!("stabilized_ess.cuh"),
-            "\n",
-            include_str!("stabilized_measure.cu"),
-            "\n",
-            include_str!("stabilized_potential.cuh"),
-            "\n",
-            include_str!("stabilized_streamed.cu")
-        )
-    };
-}
 // A single packed complex Slater plane has 2 * (2 * sites)^2 doubles.
 // Keep its dimensions within the signed 32-bit CUDA indexing contract.
 pub(crate) const MAX_SITES: i64 = (i32::MAX as i64 / 8).isqrt();
@@ -194,42 +157,39 @@ fn stabilized_real_planes_use_projected_table_and_zero_imaginary_lanes() {
     assert_eq!(model, [9., 0., 0., 3., 0., -3., 0., 0., 0., 1., 0.]);
 }
 
-// Cache the usual NVRTC source classes. Above 512 sites size the mask
-// and orbital lists for the actual input, retaining the 24x24 shared
-// matrix and the 32 KiB cap on the two Pfaffian vectors.
-macro_rules! stabilized_kernel {
-    ($sites:expr, $source:ident) => {{
-        use std::borrow::Cow;
-        let sites = $sites;
-        match sites {
-            1..=16 => (Cow::Borrowed($source!(16, 16)), 16),
-            17..=24 => (Cow::Borrowed($source!(24, 24)), 24),
-            25..=32 => (Cow::Borrowed($source!(32, 24)), 24),
-            33..=64 => (Cow::Borrowed($source!(64, 24)), 24),
-            65..=128 => (Cow::Borrowed($source!(128, 24)), 24),
-            129..=256 => (Cow::Borrowed($source!(256, 20)), 20),
-            257..=512 => (Cow::Borrowed($source!(512, 12)), 12),
-            _ => (
-                Cow::Owned(format!(
-                    "constexpr int stabilized_sites = {sites};\n{}",
-                    $source!("stabilized_sites", 12)
-                )),
-                12,
-            ),
-        }
-    }};
+/// Largest particle count per spin whose skew plane fits the device's
+/// shared scratch. Larger sectors reserve a global matrix per block.
+pub(crate) fn shared_sites(sites: i32) -> i32 {
+    match sites {
+        1..=16 => 16,
+        17..=128 => 24,
+        129..=256 => 20,
+        _ => 12,
+    }
 }
-pub(crate) use stabilized_kernel;
 
-pub(crate) fn canonical_kernel(sites: i32) -> (std::borrow::Cow<'static, str>, i32) {
-    stabilized_kernel!(sites, canonical_source)
+// Sixteen u64 words hold both spin ranges through 512 sites. Keep the
+// larger occupation buffers off the stack of the common entry points.
+pub(crate) const SMALL_CHAIN_SITES: usize = 16 * u64::BITS as usize / 2;
+
+fn streamed_entry(sites: usize, independent: bool) -> &'static str {
+    match (sites > SMALL_CHAIN_SITES, independent) {
+        (false, false) => "streamed_stabilized",
+        (false, true) => "streamed_stabilized_independent",
+        (true, false) => "streamed_stabilized_wide",
+        (true, true) => "streamed_stabilized_independent_wide",
+    }
 }
+
 const KERNELS: &[&str] = &[
     "stabilized_base",
     "stabilized_powers",
     "measure_stabilized",
     "final_stabilized",
     "streamed_stabilized",
+    "streamed_stabilized_independent",
+    "streamed_stabilized_wide",
+    "streamed_stabilized_independent_wide",
     "combine_stabilized_pilot",
     "reduce_stabilized",
 ];
@@ -737,13 +697,8 @@ impl CanonicalLanczos {
         };
         let seed = self.bins.execution_seed(index)?;
         let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
-        // Compile the larger shared matrix only for sectors that use it.
-        let (mut source, shared_ne) = canonical_kernel(self.ns);
-        if self.streamed && self.independent {
-            source
-                .to_mut()
-                .insert_str(0, "#define MVMC_INDEPENDENT_CHAIN\n");
-        }
+        let shared_ne = shared_sites(self.ns);
+        let streamed = streamed_entry(self.ns as usize, self.independent);
         let total = self.chains * self.samples;
         let trace_len = 2 * total * self.trace_width();
         let grid = (self.chains as u32, 1, 1);
@@ -814,7 +769,7 @@ impl CanonicalLanczos {
             };
         let (powers, trace, output, coeff, series, model) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
-                let module = super::load_module(exec, &source, KERNELS)?;
+                let module = super::load_module(exec, KERNELS)?;
                 let model = exec.upload_f64(&self.packed)?;
                 let powers = exec.alloc_f64(power_len)?;
                 let series = exec.alloc_f64(series_len)?;
@@ -879,7 +834,7 @@ impl CanonicalLanczos {
                     for pilot in (0..=i32::from(separate_pilot)).rev() {
                         if self.streamed {
                             exec.launch(
-                                module.function("streamed_stabilized")?,
+                                module.function(streamed)?,
                                 grid,
                                 streamed_threads,
                                 0,
@@ -993,7 +948,7 @@ impl CanonicalLanczos {
             };
         let mut values = [0.; FINAL_LEN];
         with_raw_exec(engine, "stabilized.final", |exec| {
-            let module = super::load_module(exec, &source, KERNELS)?;
+            let module = super::load_module(exec, KERNELS)?;
             // SAFETY: the d fitted coefficients and held pilot scales
             // produce up to 16 complex energies and an effective sample count.
             // Each trace row has the occupation words, RNG state and draw count.
@@ -1006,7 +961,7 @@ impl CanonicalLanczos {
                     .unwrap_or(0);
                 if self.streamed {
                     exec.launch(
-                        module.function("streamed_stabilized")?,
+                        module.function(streamed)?,
                         grid,
                         streamed_threads,
                         0,
@@ -1190,33 +1145,10 @@ fn stabilized_ess_uses_the_chain_mean_beyond_the_first_warp() {
     use tenferro_gpu::cuda::cuda_devices;
 
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
-    let source = canonical_kernel(65).0.into_owned()
-        + r#"
-extern "C" __global__ void ramp_ess(double* result) {
-  __shared__ double series[128];
-  if (blockIdx.x == 1) {
-    if (threadIdx.x < 64) series[threadIdx.x] = -1.7;
-    __syncthreads();
-    stabilized_ess(64, series, -1.7000000000000017, result + 37);
-    return;
-  }
-  if (blockIdx.x == 2) {
-    constexpr double eps = 2.220446049250313e-16;
-    if (threadIdx.x < 8) series[threadIdx.x] = threadIdx.x < 4 ? -eps : eps;
-    __syncthreads();
-    stabilized_ess(8, series, 0., result + 74);
-    return;
-  }
-  if (threadIdx.x < 128) series[threadIdx.x] = threadIdx.x + 1;
-  __syncthreads();
-  const double mean = streamed_broadcast(threadIdx.x ? 0. : 64.5);
-  stabilized_ess(128, series, mean, result);
-}
-"#;
     let mut result = [0.0_f64; 3 * 37];
     with_raw_exec(&mut engine, "stabilized.ramp", |exec| {
         let output = exec.alloc_f64(result.len())?;
-        let module = super::load_module(exec, &source, &["ramp_ess"])?;
+        let module = super::load_module(exec, &["ramp_ess"])?;
         // SAFETY: Each block writes slot 36 of its own 37-value report.
         unsafe {
             exec.launch(
@@ -1259,37 +1191,13 @@ fn dense_endpoint(sites: usize) {
     // The larger test forces swaps and nonzero trailing updates on
     // 512 four-by-four blocks, each with Pf = 2*1 - 1*2 + 4*2 = 8.
     let side = 2 * sites;
-    let source = canonical_kernel(sites as i32).0.into_owned()
-        + r#"
-extern "C" __global__ void dense_endpoint(rcx* plane, rcx* scratch, double* result) {
-  CanonicalBits bits = {};
-  constexpr int side = canonical_side;
-  for (int i = 0; i < side; ++i) if (i % (side/2)) bits.flip(i);
-  for (int p = threadIdx.x; p < side*side; p += blockDim.x) {
-    const int i = p % side, j = p / side;
-    const int a = bits.below(i), b = bits.below(j);
-    const int block[] = {0,2,1,4, -2,0,2,2, -1,-2,0,1, -4,-2,-1,0};
-    const double v = side == 1024 ? (a/2 == b/2 ? 8.*(b-a) : 0.)
-                                  : (a/4 == b/4 ? block[4*(a%4)+b%4] : 0.);
-    plane[p] = rc(v, 0.);
-  }
-  if (!threadIdx.x) plane[side*side] = rc(1., 0.);
-  __syncthreads();
-  const KrylovValue v = canonical_base(reinterpret_cast<double*>(plane), 1, side/2, bits, scratch);
-  if (!threadIdx.x) {
-    result[0] = v.phase.re;
-    result[1] = v.phase.im;
-    result[2] = v.log_abs;
-  }
-}
-"#;
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     let mut result = [0.0_f64; 3];
     with_raw_exec(&mut engine, "stabilized.dense_endpoint", |exec| {
         let plane = exec.alloc_f64(2 * (side * side + 1))?;
         let scratch = exec.alloc_f64(2 * (side - 2).pow(2))?;
         let output = exec.alloc_f64(result.len())?;
-        let module = super::load_module(exec, &source, &["dense_endpoint"])?;
+        let module = super::load_module(exec, &["dense_endpoint"])?;
         // SAFETY: One block initializes the full plane and weight, uses a
         // (side-2)-square complex scratch matrix and writes three real outputs.
         unsafe {
@@ -1302,6 +1210,7 @@ extern "C" __global__ void dense_endpoint(rcx* plane, rcx* scratch, double* resu
                     Arg::P(exec.ptr(&plane)?),
                     Arg::P(exec.ptr(&scratch)?),
                     Arg::P(exec.ptr(&output)?),
+                    Arg::I(sites as i32),
                 ],
             )?;
             exec.download(&mut result, exec.ptr(&output)?)

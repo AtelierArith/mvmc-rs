@@ -80,7 +80,7 @@ fn two_gpu_lanczos_backflow_counts_nodal_rebuilds_across_windows() {
             let measure = |gpu: &mut CudaEngine, worker: &Worker, link: DeviceExchange| {
                 with_raw_exec(gpu, "split.bf.reject", |exec| {
                     let ele = exec.ptr(&worker.live.resident.sampler.ele)?;
-                    let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+                    let module = crate::load_module(exec, KERNELS)?;
                     for (t, window) in rows.chunks_exact(walkers).enumerate() {
                         // SAFETY: four electron labels per walker. The
                         // Lanczos boundary refreshes both states.

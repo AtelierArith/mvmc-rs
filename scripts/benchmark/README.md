@@ -35,7 +35,8 @@ are keyed by source and image ID and verify the executable hash before reuse.
   image. The first full sweep needs at least 16 allowed physical cores; on a
   smaller machine select `--threads` explicitly. Allowed core IDs are discovered
   from Linux topology and affinity, rather than assuming CPU 0 is available.
-- GPU: NVIDIA driver, `nvidia-smi`, a supported CUDA GPU and compatible CUDA 12
+- GPU: [Rust device compiler](../../gpu/mvmc-gpu-cuda/README.md),
+  NVIDIA driver, `nvidia-smi`, a supported CUDA GPU and compatible CUDA 12
   runtime/NVRTC/cuBLAS/cuSOLVER/cuRAND libraries for the Rust CUDA 12.8 build.
   Native libraries may already be on `LD_LIBRARY_PATH` or in `/usr/local/cuda`.
   The script also discovers installed CUDA 12 Julia artifacts via Julia's actual

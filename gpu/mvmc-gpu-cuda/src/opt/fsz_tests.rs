@@ -9,7 +9,7 @@
 //! `slater_elm_diff_fsz` (SlaterElmDiff_fsz) and
 //! `sync_modified_parameter_local` (SyncModifiedParameter). The supplied-tape
 //! trajectory is replayed on the host with the FSZ tape contract of
-//! `interval_kernels.cu`, C `UpdateProjCnt_fsz`/`LogProjRatio` and full CPU
+//! `device/src/interval/proposal.rs`, C `UpdateProjCnt_fsz`/`LogProjRatio` and full CPU
 //! FSZ Pfaffians of every candidate. Integers (configurations, spins,
 //! acceptance counts, counters) are exact; FP64 bounds are stated at each
 //! assertion.
@@ -441,7 +441,7 @@ struct Measured {
 
 fn measure(backend: &mut CudaEngine, state: &State) -> Measured {
     with_raw_exec(backend, "fsz.measure", |exec| {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         state.observe(exec, &module)?;
         let w = state.resident.sampler.geom.walkers;
         let m = &state.model;
@@ -607,7 +607,7 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     // parameters.
     let (before, update, after, energy, derivatives) =
         with_raw_exec(backend, "fsz.update", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let m = &state.model;
             let w = state.resident.sampler.geom.walkers;
             state.observe(exec, &module)?;

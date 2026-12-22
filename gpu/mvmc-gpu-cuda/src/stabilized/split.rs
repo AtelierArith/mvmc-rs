@@ -125,9 +125,8 @@ impl CanonicalLanczos {
                         )
                         .map(|_| ());
                 }
-                let (source, _) = canonical_kernel(self.ns);
                 with_raw_exec(&mut engine, "stabilized.peer", |exec| {
-                    let module = crate::load_module(exec, &source, KERNELS)?;
+                    let module = crate::load_module(exec, KERNELS)?;
                     let model = exec.upload_f64(&self.packed)?;
                     let powers = exec.alloc_f64(self.keys * 16)?;
                     self.build_table(exec, &module, &model, &powers, Some((1, peer)))

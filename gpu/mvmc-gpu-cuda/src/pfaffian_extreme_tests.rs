@@ -2,7 +2,7 @@
 use super::{cuda_devices, rebuild, with_raw_exec, CudaEngine, PfScalar};
 use crate::interval::{
     IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure, ResidentInterval,
-    INTERVAL_KERNELS, INTERVAL_MODULE,
+    INTERVAL_KERNELS,
 };
 use num_complex::Complex64 as Z;
 use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
@@ -224,7 +224,7 @@ fn resident_rebuild_extreme_2x2_pivots() {
     let mut weights = vec![Z::ZERO; nqp];
     let resident = prepare(&mut engine, 1, 2, &planes, &weights);
     with_raw_exec(&mut engine, "pfaffian.rebuild.resident_extreme", |exec| {
-        let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let module = crate::load_module(exec, INTERVAL_KERNELS)?;
         let s = &resident.sampler;
         let mut error = [0i32];
         let mut status = vec![0i32; nqp];
@@ -301,7 +301,7 @@ fn ordinary_complex_rebuild_traffic_and_latency() {
         let planes = super::random_planes::<Z>(n, 2, 771 + n as u64);
         let resident = prepare(&mut engine, 64, n, &planes, &[Z::ONE, Z::ZERO]);
         with_raw_exec(&mut engine, "pfaffian.rebuild.measure", |exec| {
-            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_KERNELS)?;
             // SAFETY: request all 64 walkers, then read the single sticky status.
             unsafe {
                 exec.upload(exec.ptr(&resident.sampler.rebuild)?, &[1i32; 64])?;

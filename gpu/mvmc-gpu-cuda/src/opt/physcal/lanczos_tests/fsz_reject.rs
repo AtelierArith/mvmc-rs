@@ -22,8 +22,8 @@ pub(super) fn replay(backend: &mut CudaEngine, state: &State, m: &Measurement, e
     .unwrap();
     let before = raw_exec_counters();
     with_raw_exec(backend, "fsz.reject.replay", |exec| {
-        let interval = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
-        let ops = crate::load_module(exec, SOURCE, KERNELS)?;
+        let interval = crate::load_module(exec, INTERVAL_KERNELS)?;
+        let ops = crate::load_module(exec, KERNELS)?;
         let bytes = w * sampler.geom.n * size_of::<i32>();
         for window in 0..state.steps {
             // SAFETY: the saved bin contains exactly one labelled configuration

@@ -1,13 +1,13 @@
 //! Single-owner walker ensemble: device RNG and rebuild control, no host walker teams.
 
-use super::{
-    IntervalGeometry, IntervalHost, IntervalResults, IntervalSampler, INTERVAL_KERNELS,
-    INTERVAL_MODULE,
-};
+use super::{IntervalGeometry, IntervalHost, IntervalResults, IntervalSampler, INTERVAL_KERNELS};
 use tenferro_ext::raw_exec::{with_raw_exec, Arg, DeviceBuffer, DeviceRng, RawExec, RawModule};
 use tenferro_tensor::Engine;
 
 mod split;
+#[path = "../../device/src/status.rs"]
+mod status;
+use status::*;
 
 #[cfg(test)]
 mod tests;
@@ -38,24 +38,24 @@ pub enum ResidentFailure {
     CgFailed,
     /// A real BackFlow FSZ Lanczos vector exceeded the C imaginary tolerance.
     BackflowImaginary,
-    /// A status word outside `resident_status.cuh`.
+    /// A status word outside the shared status table.
     Unknown(i32),
 }
 
 impl ResidentFailure {
-    /// Decode the device word; `None` means success. Values match `resident_status.cuh`.
+    /// Decode the device word; `None` means success.
     pub fn from_status(code: i32) -> Option<Self> {
         Some(match code {
             0 => return None,
-            1 => Self::Rebuild,
-            2 => Self::Energy,
-            3 => Self::Sr,
-            4 => Self::Parameters,
-            5 => Self::Schedule,
-            6 => Self::Derivatives,
-            7 => Self::Cg,
-            8 => Self::CgFailed,
-            9 => Self::BackflowImaginary,
+            RESIDENT_REBUILD => Self::Rebuild,
+            RESIDENT_ENERGY => Self::Energy,
+            RESIDENT_SR => Self::Sr,
+            RESIDENT_PARAMETERS => Self::Parameters,
+            RESIDENT_SCHEDULE => Self::Schedule,
+            RESIDENT_DERIVATIVES => Self::Derivatives,
+            RESIDENT_CG => Self::Cg,
+            RESIDENT_CG_FAILED => Self::CgFailed,
+            RESIDENT_BF_IMAG => Self::BackflowImaginary,
             other => Self::Unknown(other),
         })
     }
@@ -64,15 +64,15 @@ impl ResidentFailure {
     pub fn code(self) -> Option<i32> {
         match self {
             Self::Initialization => None,
-            Self::Rebuild => Some(1),
-            Self::Energy => Some(2),
-            Self::Sr => Some(3),
-            Self::Parameters => Some(4),
-            Self::Schedule => Some(5),
-            Self::Derivatives => Some(6),
-            Self::Cg => Some(7),
-            Self::CgFailed => Some(8),
-            Self::BackflowImaginary => Some(9),
+            Self::Rebuild => Some(RESIDENT_REBUILD),
+            Self::Energy => Some(RESIDENT_ENERGY),
+            Self::Sr => Some(RESIDENT_SR),
+            Self::Parameters => Some(RESIDENT_PARAMETERS),
+            Self::Schedule => Some(RESIDENT_SCHEDULE),
+            Self::Derivatives => Some(RESIDENT_DERIVATIVES),
+            Self::Cg => Some(RESIDENT_CG),
+            Self::CgFailed => Some(RESIDENT_CG_FAILED),
+            Self::BackflowImaginary => Some(RESIDENT_BF_IMAG),
             Self::Unknown(code) => Some(code),
         }
     }
@@ -153,7 +153,7 @@ pub struct ResidentInterval {
     pub(crate) weighted_moves: i32,
 }
 
-/// Device RBM state of one ensemble (`resident_rbm.cuh`). The tables and the
+/// Device RBM state of one ensemble (`device/src/resident/rbm.rs`). The tables and the
 /// neuron count are immutable; `weights` mirrors the RBM block of the
 /// parameter vector (refreshed by the Opt gauge), and `theta[w][h]` is each
 /// walker's hidden field (C `rbmCnt[NRBM_PhysLayerIdx + h]`), rebuilt from the
@@ -206,7 +206,7 @@ pub(crate) fn projected_width(
         .ok_or_else(|| "projected GPU tape width overflow".to_string())
 }
 
-/// Validate the `resident_rbm.cuh` table layout before any device allocation
+/// Validate the `device/src/resident/rbm.rs` table layout before any device allocation
 /// (#701). Segments, as `opt::model::rbm_tables` builds them:
 /// `[0, 4*nsite)` physical-layer coefficient indices (charge, spin, general),
 /// `[4*nsite, 4*nsite+h)` family tags (0 charge, 1 spin, 2 general),
@@ -385,7 +385,7 @@ impl ResidentInterval {
     }
 
     /// Select the FSZ walker contract (#714): slots hold `rs = site +
-    /// spin*nsite` and the proposals follow `interval_kernels.cu`'s FSZ words.
+    /// spin*nsite` and the proposals follow `device/src/interval/proposal.rs`'s FSZ words.
     /// `spin_free` is C's `2Sz = -1`; `flip_fraction` the local-spin-flip
     /// probability. No device state is involved.
     pub(crate) fn set_fsz(
@@ -618,7 +618,7 @@ impl ResidentInterval {
     ) -> tenferro_tensor::Result<()> {
         let s = &self.sampler;
         let g = s.geom;
-        let module = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let module = crate::load_module(exec, INTERVAL_KERNELS)?;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         let i = |n: usize| Arg::I(n as i32);
         // Starting window <= nsite. The first rebuild may be after one hop;

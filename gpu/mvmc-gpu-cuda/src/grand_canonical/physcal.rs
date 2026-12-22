@@ -19,25 +19,6 @@ pub(super) mod split;
 #[cfg(all(test, feature = "two-gpu-tests"))]
 mod split_records;
 
-const SOURCE: &str = concat!(
-    include_str!("../pfaffian_panel.cuh"),
-    "\n",
-    include_str!("../resident_complex.cuh"),
-    "\n",
-    include_str!("../grand_canonical.cu"),
-    "\n",
-    include_str!("../resident_dh.cuh"),
-    "\n",
-    include_str!("../split_planes.cuh"),
-    "\n",
-    include_str!("endpoints.cu"),
-    "\n",
-    include_str!("sampling.cu"),
-    "\n",
-    include_str!("sr.cu"),
-    "\n",
-    include_str!("physcal.cu"),
-);
 const KERNELS: &[&str] = &[
     "gc_start",
     "gc_check",
@@ -600,7 +581,7 @@ impl Plan {
         let sums = exec.alloc_f64(total)?;
         let result = exec.alloc_f64(fields + 1)?;
         let error = exec.alloc_bytes(4)?;
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         let ptr = |buffer: &DeviceBuffer| exec.ptr(buffer).map(Arg::P);
         let grid = ((count as u32).div_ceil(THREADS), 1, 1);
         let walkers = Arg::I(count as i32);

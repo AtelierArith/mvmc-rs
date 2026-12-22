@@ -40,7 +40,7 @@ pub(super) struct Model {
     pub nrbm: usize,
     /// Device fields for mapped families in charge, spin, general order.
     pub nneuron: usize,
-    /// Device RBM index tables (`resident_rbm.cuh`); empty without RBM.
+    /// Device RBM index tables (`device/src/resident/rbm.rs`); empty without RBM.
     pub rbm: Vec<i32>,
     pub backflow: Vec<i32>,
     /// OptTrans sectors (C `NOptTrans`), the last parameter block (#674).
@@ -982,7 +982,7 @@ impl Model {
     }
 }
 
-/// Device RBM tables in the layout of `resident_rbm.cuh`, and the neuron count.
+/// Device RBM tables in the layout of `device/src/resident/rbm.rs`, and the neuron count.
 ///
 /// Indices are relative to the RBM block (C `RBM = Para + NProj`), in C
 /// section order: physical layers (charge, spin, general), hidden layers, then

@@ -182,7 +182,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
 
     /// Finite-value predicate of a `[P]` `T` tensor, as bool `[P]`.
     fn is_finite(&mut self, t: &Tensor) -> R<Tensor> {
-        // Match Tr::finite in pfaffian_batched.cu. Each finite component
+        // Match the batched Rust device solver. Each finite component
         // subtracts to zero, while NaN and either infinity yield NaN.
         // A complex modulus can overflow even when both components fit.
         let diff = self.sub(t, t)?;

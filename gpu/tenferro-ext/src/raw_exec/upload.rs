@@ -115,12 +115,7 @@ impl RawExec<'_, '_> {
         if CACHEABLE.contains(&mem::size_of_val(data)) && self.uploads.pool.get().is_none() {
             // Borrow the tenferro cache only for acquisition. Vendor calls in
             // the same scope may need other resources before the next wait.
-            let pool = Arc::clone(
-                &*self
-                    .raw
-                    .borrow()
-                    .resource(|| Ok(Arc::<Completed>::default()))?,
-            );
+            let pool = Arc::clone(&*self.raw.resource(|| Ok(Arc::<Completed>::default()))?);
             let _ = self.uploads.pool.set(pool);
         }
         self.uploads.submit(data, |owned| {
@@ -161,13 +156,6 @@ impl RawExec<'_, '_> {
         // this stream and takes sole ownership of the host allocations.
         unsafe { driver::stream::launch_host_function(stream, release, data.cast()) }
             .map_err(|error| driver_error("cuLaunchHostFunc", error, None))
-    }
-}
-
-impl Drop for RawExec<'_, '_> {
-    fn drop(&mut self) {
-        // Normally empty after synchronization or a successful handoff.
-        let _ = self.defer_uploads();
     }
 }
 

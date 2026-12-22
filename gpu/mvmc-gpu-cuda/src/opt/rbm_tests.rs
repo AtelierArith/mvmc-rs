@@ -330,7 +330,7 @@ struct Measured {
 
 fn measure(backend: &mut CudaEngine, state: &State) -> Measured {
     with_raw_exec(backend, "rbm.measure", |exec| {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         state.observe(exec, &module)?;
         let w = state.resident.sampler.geom.walkers;
         let m = &state.model;
@@ -618,7 +618,7 @@ fn check_opt_model(name: &str, steps: usize, config: OptConfig, model: Model) {
     // rebuilt hidden fields against MakeRBMCnt with the new coefficients.
     let (before, update, after, energy, derivatives) =
         with_raw_exec(backend, "rbm.update", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let m = &state.model;
             let w = state.resident.sampler.geom.walkers;
             state.observe(exec, &module)?;
@@ -949,7 +949,7 @@ fn resident_rbm_repeated_sites_use_one_hop() {
         let bias = Complex64::new(1., if complex { 0.25 } else { 0. });
         let lanes = if complex { 2 } else { 1 };
         let (values, field) = with_raw_exec(&mut backend, "rbm.repeated", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             let scalar = |x: &[f64]| {
                 let mut a = vec![0.; x.len() * lanes];

@@ -104,7 +104,7 @@ fn resident_backflow_reweighted_sr_and_physcal_match_cpu() {
                     assert!((cached - injected).abs() <= f64::EPSILON);
                 }
                 if window + 1 == state.steps {
-                    let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                    let module = crate::load_module(exec, KERNELS)?;
                     state.observe(exec, &module)?;
                     state.direct_means(exec, &module)?;
                     state.direct_raw_products(exec)?;
@@ -325,7 +325,7 @@ fn resident_multi_window_reweight_normalizes_once() {
                 unsafe {
                     exec.upload(exec.ptr(&state.resident.sampler.logip)?, &logs)?;
                 }
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 state.observe(exec, &module)
             })
             .map_err(|e| e.to_string())?;
@@ -333,7 +333,7 @@ fn resident_multi_window_reweight_normalizes_once() {
         }
         let width = state.model.sr_dimension();
         let (got, total, rhs) = with_raw_exec(backend, "multi.fit", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             state.direct_means(exec, &module)?;
             state.direct_raw_products(exec)?;
             state.solve_direct(exec, &module, 0)?;
@@ -496,7 +496,7 @@ fn resident_reweight_detached_measurement_matches_cpu() {
                 unsafe {
                     exec.upload(exec.ptr(&s.logip)?, &logs)?;
                 }
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 state.observe(exec, &module)?;
                 let b = &state.buffers;
                 let rw = b.reweight.as_ref().unwrap();

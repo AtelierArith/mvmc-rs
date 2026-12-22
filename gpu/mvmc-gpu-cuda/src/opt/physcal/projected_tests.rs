@@ -53,9 +53,9 @@ pub(super) fn upload_saved_samples(backend: &mut CudaEngine, state: &State, samp
             exec.upload(exec.ptr(&sampler.ele)?, samples)?;
             exec.upload(exec.ptr(&sampler.rebuild)?, &vec![1i32; walkers])?;
         }
-        let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let module = crate::load_module(exec, INTERVAL_KERNELS)?;
         state.resident.enqueue_rebuild(exec, &module)?;
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         state.counts(exec, &module)
     })
     .unwrap();

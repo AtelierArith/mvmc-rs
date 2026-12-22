@@ -38,6 +38,10 @@ Install a stable Rust toolchain and Cargo Nextest. The optional MPI feature
 requires MPI and libclang. Live C and Julia comparisons have their own
 [native dependencies](docs/DEVELOPMENT.md#reference-runner-setup-julia-and-c).
 
+The optional [resident GPU runners](gpu/mvmc-gpu-cuda/README.md) use a
+separate workspace. Their Rust device code requires the pinned nightly
+compiler and `rust-src`. The host toolchain remains stable.
+
 Normal Rust tests use committed fixtures. For live comparisons against Julia or C,
 initialize the reference implementations under `extern/` after cloning (or clone with `--recursive`).
 

@@ -82,7 +82,7 @@ fn lanczos_backflow_nonunit_weights_preserve_c_block_sums() {
                 })
                 .collect();
             with_raw_exec(backend, "bf.reweight.inject", |exec| {
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 // SAFETY: two complete electron rows and one sampled log per walker.
                 unsafe {
                     exec.upload(exec.ptr(&sampler.ele)?, pair)?;
@@ -138,7 +138,7 @@ fn lanczos_backflow_drift_uses_sampled_logs_without_reweighting() {
             .collect();
         let sampler = &state.resident.sampler;
         with_raw_exec(backend, "bf.drift.inject", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             // SAFETY: one complete configuration and log per walker.
             unsafe {
                 exec.upload(exec.ptr(&sampler.ele)?, &ele)?;

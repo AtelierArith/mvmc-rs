@@ -84,7 +84,7 @@ impl ResidentInterval {
                 "invalid owned planes, tape offset or candidate buffer",
             ));
         }
-        let module = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+        let module = crate::load_module(exec, INTERVAL_KERNELS)?;
         let tape = exec.ptr(self.tape().0)? + (offset * stride * size_of::<u32>()) as u64;
         if s.complex {
             return self.enqueue_complex_hops(

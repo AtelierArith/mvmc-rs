@@ -9,17 +9,6 @@ use tenferro_tensor::Result;
 mod split;
 pub(super) use split::Split;
 
-const SOURCE: &str = concat!(
-    include_str!("../pfaffian_panel.cuh"),
-    "\n",
-    include_str!("../resident_complex.cuh"),
-    "\n",
-    include_str!("../resident_dh.cuh"),
-    "\n",
-    include_str!("../split_planes.cuh"),
-    "\n",
-    include_str!("endpoints.cu"),
-);
 pub(super) const KERNEL: &str = "gc_general_endpoints";
 
 /// Fixed pairing planes and per-walker endpoint scratch. Rebuild
@@ -184,7 +173,7 @@ impl GeneralGcEndpoints {
         let indices = exec.alloc_bytes(std::mem::size_of_val(terms.as_slice()))?;
         let parameters = exec.alloc_f64(params.len())?;
         // SAFETY: each destination has the exact host table size. Complex64
-        // is a repr(C) pair of f64 values, matching rcx in resident_complex.cuh.
+        // is a repr(C) pair of f64 values, matching Complex in device/src/pfaffian/scalar.rs.
         unsafe {
             exec.upload(exec.ptr(&device_weights)?, weights)?;
             exec.upload(exec.ptr(&matrix)?, slater.as_slice())?;
@@ -228,7 +217,7 @@ impl GeneralGcProposal<'_> {
         exec: &RawExec<'_, '_>,
         model: &mut GeneralGcEndpoints,
     ) -> Result<()> {
-        let module = crate::load_module(exec, SOURCE, &[KERNEL])?;
+        let module = crate::load_module(exec, &[KERNEL])?;
         self.evaluate_with(exec, model, module.function(KERNEL)?)?;
         self.commit(exec, model.values())
     }

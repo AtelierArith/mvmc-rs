@@ -304,7 +304,7 @@ fn assert_opt_stages_input(name: &str, steps_per_site: usize, path: &std::path::
     assert_stage(name, "final", &mut cpu, &state, backend);
     let (before, update, after, energy, derivatives) =
         with_raw_exec(backend, "fsz.complex.update", |exec| {
-            let module = crate::load_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let m = &state.model;
             let w = state.resident.sampler.geom.walkers;
             state.observe(exec, &module)?;

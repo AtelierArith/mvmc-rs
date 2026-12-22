@@ -45,7 +45,7 @@ impl Shard {
             },
         )?;
         with_raw_exec(engine, "mvmc.physcal.split.slater", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             state.slater(exec, &module)
         })
         .map_err(|error| error.to_string())?;
@@ -85,7 +85,7 @@ impl Shard {
             return Err(gpu_error("split PhysCal sampler geometry mismatch"));
         }
         let means = &self.measurement.means;
-        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         // Snapshot before the scheduled spin-projection or SpinJastrow refresh.
         // Propagate a failed live refresh even on the final window of the bin.
         self.state.copy_sampled_logs(exec, live, self.first)?;
@@ -154,7 +154,7 @@ impl Shard {
             let range = |r: usize| (offset + r) * 8..(offset + r + 1) * 8;
             let mut link = endpoint.bind(exec, range(rank), range(1 - rank))?;
             link.exchange(&self.measurement.means)?;
-            let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+            let module = crate::load_module(exec, PHYS_KERNELS)?;
             // SAFETY: the exchange initialized both slots on this stream.
             // Rows hold three complex powers per local walker and window.
             unsafe {
@@ -187,7 +187,7 @@ impl Shard {
         let range = |r: usize| r * bytes..(r + 1) * bytes;
         let mut link = endpoint.bind(exec, range(rank), range(1 - rank))?;
         link.exchange(counts)?;
-        let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let module = crate::load_module(exec, PHYS_KERNELS)?;
         // SAFETY: both count ranges are populated on this stream. The local
         // row buffer covers all windows, and the full sample count fits i32.
         unsafe {

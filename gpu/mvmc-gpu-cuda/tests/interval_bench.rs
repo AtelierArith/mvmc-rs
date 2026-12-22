@@ -130,7 +130,7 @@ fn interval_walker_sweep_l128() {
             sampler.upload_tape(s, &tape)
         }
         .expect("upload tape");
-        // Warm up (NVRTC compile) with a short run, then measure a single fresh run: the
+        // Warm up the driver JIT with a short run, then measure a single fresh run: the
         // accepted-move window (`aw`) persists on the device, so a stale window would break
         // the next run immediately.
         let _ = {
@@ -282,7 +282,7 @@ fn interval_full_run_l128() {
         .map(|_| rng.next_u32())
         .collect();
 
-    // Warm-up sampler: compiles the NVRTC module and runs the loop once (untimed).
+    // Warm-up sampler: loads the Rust device module and runs the loop once (untimed).
     {
         let sampler = {
             let s: &mut CudaEngine = &mut backend;

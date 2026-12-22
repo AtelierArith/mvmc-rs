@@ -75,7 +75,7 @@ impl Broadcast {
         }
         link.exchange(&self.packet)?;
 
-        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         // SAFETY: the exchange orders the remote word and parameter writes
         // before these reads. opt_merge_error uses a sticky atomicCAS.
         // Validated projection lengths skip the zero-length sentinel.

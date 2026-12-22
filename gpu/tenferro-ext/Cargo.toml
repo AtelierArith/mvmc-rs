@@ -8,11 +8,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 # This is a heavily modified vendored copy (see README.md for provenance). Only the
-# `raw_exec` single-stream NVRTC execution helper is vendored. The package keeps the
+# `raw_exec` single-stream CUDA execution helper is vendored. The package keeps the
 # upstream name and license so a future update can be diffed against the source.
 
 [dependencies]
 tenferro-tensor = { workspace = true }
 tenferro-gpu = { workspace = true }
-cudarc = { workspace = true, features = ["nvrtc", "cublas", "cusolver", "curand"] }
+cudarc = { workspace = true, features = ["cublas", "cusolver", "curand"] }
 rayon = "1"

@@ -1,0 +1,518 @@
+//! One block per dense skew plane. The reference path follows PFAPACK's
+//! upper SKTF2, UTU2PFA and UTU2INV. Paired panel failures return to that
+//! path using the original input preserved in W.
+//!
+//! Host launches supply even sides 2..=1024. A, W and OUT hold distinct
+//! n-by-n column-major planes. Dynamic shared memory matches the formulas
+//! in the host's pfaffian::launch_geometry.
+
+use super::*;
+
+#[path = "probes.rs"]
+pub(crate) mod probes;
+#[path = "wide.rs"]
+mod wide;
+use wide::Wide;
+
+/// A block's disjoint portion of the batch.
+#[derive(Clone, Copy)]
+pub(super) struct Plane<T> {
+    a: *mut T,
+    w: *mut T,
+    out: *mut T,
+    pf: *mut T,
+    status: *mut i32,
+    n: i32,
+}
+
+/// Vectors reused across the three phases. Large real planes use extra
+/// column staging and only one reduction value per warp.
+#[derive(Clone, Copy)]
+struct Scratch<T: PfScalar> {
+    vt: *mut T,
+    scores: *mut T::Real,
+    rows: *mut i32,
+    idx: *mut i32,
+    piv: *mut i32,
+}
+
+trait Layout<T: PfScalar> {
+    const TILED: bool = false;
+    unsafe fn scratch(n: i32) -> Scratch<T>;
+
+    /// Only lane zero consumes the returned row.
+    unsafe fn reduce(s: Scratch<T>, score: T::Real, row: i32) -> i32;
+    unsafe fn update(plane: Plane<T>, s: Scratch<T>, k: i32, alpha: T);
+    unsafe fn product(plane: Plane<T>, s: Scratch<T>);
+}
+
+struct Generic;
+
+impl<T: PfScalar> Layout<T> for Generic {
+    #[inline(always)]
+    unsafe fn scratch(n: i32) -> Scratch<T> {
+        let vt = dynamic_shared::<T>();
+        let scores = vt.at(n).cast::<T::Real>();
+        let rows = scores.at(block_dim()).cast::<i32>();
+        let idx = rows.at(block_dim());
+        let piv = idx.at(n);
+        Scratch {
+            vt,
+            scores,
+            rows,
+            idx,
+            piv,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn reduce(s: Scratch<T>, mut score: T::Real, mut row: i32) -> i32 {
+        *s.scores.at(tid()) = score;
+        *s.rows.at(tid()) = row;
+        sync();
+        let mut d = block_dim() >> 1;
+        while d > 0 {
+            if tid() < d {
+                let other = *s.scores.at(tid() + d);
+                let at = *s.rows.at(tid() + d);
+                if other > score || (other == score && at < row) {
+                    score = other;
+                    row = at;
+                    *s.scores.at(tid()) = score;
+                    *s.rows.at(tid()) = row;
+                }
+            }
+            sync();
+            d >>= 1;
+        }
+        row
+    }
+
+    #[inline(always)]
+    unsafe fn update(plane: Plane<T>, _: Scratch<T>, k: i32, alpha: T) {
+        let Plane { a, n, .. } = plane;
+        let x = a.at((k + 1) * n);
+        let y = a.at(k * n);
+        for (_, i, j) in plane_cells(k) {
+            if i == j {
+                *a.at(j + j * n) = T::ZERO;
+            } else if i < j {
+                // Keep (c + x*t1) - y*t2 in the reference order.
+                let t1 = alpha * *y.at(j);
+                let t2 = alpha * *x.at(j);
+                let c = a.at(i + j * n);
+                *c = (*c + *x.at(i) * t1) - *y.at(i) * t2;
+            }
+        }
+        sync();
+        for i in block_range(0, k) {
+            *x.at(i) = *x.at(i) * alpha;
+        }
+        sync();
+    }
+
+    #[inline(always)]
+    unsafe fn product(plane: Plane<T>, s: Scratch<T>) {
+        plane.full_product(s.idx);
+    }
+}
+
+impl<T: PfScalar> Plane<T> {
+    #[inline(always)]
+    unsafe fn at_block(
+        a: *mut T,
+        w: *mut T,
+        out: *mut T,
+        pf: *mut T,
+        st: *mut i32,
+        n: i32,
+    ) -> Self {
+        let p = bid();
+        let base = i64::from(p) * i64::from(n) * i64::from(n);
+        Self {
+            a: a.at(base),
+            w: w.at(base),
+            out: out.at(base),
+            pf: pf.at(p),
+            status: st.at(p),
+            n,
+        }
+    }
+
+    /// The upper triangle stores the whole skew matrix. Crossing the
+    /// diagonal during a row/column swap reverses the signs of those edges.
+    #[inline(always)]
+    unsafe fn permute_upper(self, k: i32, p: i32) {
+        let Self { a, n, .. } = self;
+        for j in block_range(0, p) {
+            swap_cell(a.at(j + k * n), a.at(j + p * n));
+        }
+        for j in block_range(p + 1, k) {
+            swap_cell(a.at(j + k * n), a.at(p + j * n));
+        }
+        for j in block_range(k + 1, n) {
+            swap_cell(a.at(k + j * n), a.at(p + j * n));
+        }
+        sync();
+        for j in block_range(p, k) {
+            *a.at(j + k * n) = -*a.at(j + k * n);
+        }
+        for j in block_range(p + 1, k) {
+            *a.at(p + j * n) = -*a.at(p + j * n);
+        }
+        sync();
+    }
+
+    /// Descending SKTF2. The first zero column gives the 1-based INFO row.
+    unsafe fn factor<L: Layout<T>>(self, s: Scratch<T>) -> i32 {
+        let pivot = shared!(batch_pivot, i32);
+        let Self { a, n, .. } = self;
+        for i in block_range(0, n) {
+            *s.piv.at(i) = i;
+        }
+        sync();
+        let mut info = 0;
+        for column in (1..n).rev() {
+            let k = column - 1;
+            let x = a.at(column * n);
+            let mut best = T::Real::BELOW;
+            let mut row = i32::MAX;
+            for j in block_range(0, column) {
+                // The serial scan starts at row zero. Its NaN wins, but a
+                // later NaN never replaces the maximum.
+                let mut v = (*x.at(j)).score();
+                if v.nan() {
+                    v = if j == 0 {
+                        T::Real::INFINITY
+                    } else {
+                        T::Real::BELOW
+                    };
+                }
+                if v > best || (v == best && j < row) {
+                    best = v;
+                    row = j;
+                }
+            }
+            let selected = L::reduce(s, best, row);
+            if tid() == 0 {
+                let p = min(selected, k);
+                if (*x.at(p)).score() == T::Real::ZERO {
+                    *pivot = -1;
+                } else {
+                    *s.piv.at(k) = p;
+                    *pivot = p;
+                }
+            }
+            sync();
+            let p = *pivot;
+            if p < 0 {
+                if info == 0 {
+                    info = column;
+                }
+                continue;
+            }
+            if p != k {
+                self.permute_upper(k, p);
+            }
+            if k >= 1 {
+                let alpha = T::ONE / *x.at(k);
+                L::update(self, s, k, alpha);
+            }
+        }
+        sync();
+        info
+    }
+
+    /// An SKTRF separator can lie between invertible blocks. When INFO
+    /// is nonzero, inspect every paired divisor before permitting UTU2INV.
+    /// Preserve the difference between a zero pivot and a nonfinite Pfaffian.
+    unsafe fn factor_status(self, piv: *const i32, info: i32) -> i32 {
+        let Self { a, n, pf, .. } = self;
+        *pf = T::ZERO;
+        if info != 0 && (n == 0 || n & 1 != 0) {
+            return info;
+        }
+        let mut product = T::ONE;
+        for i in (0..n - 1).step_by(2) {
+            let d = *a.at(i + (i + 1) * n);
+            if info != 0 && (!d.finite() || d.score() == T::Real::ZERO) {
+                return info;
+            }
+            product = product * d;
+        }
+        let mut odd = false;
+        for i in 0..n {
+            odd ^= *piv.at(i) != i;
+        }
+        if odd {
+            product = T::ZERO - product;
+        }
+        let finite = product.finite();
+        if finite || info == 0 {
+            *pf = product;
+        }
+        if finite {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// W = M holds S^-1 in its leading block, with S[i,k] = A[i,k+1]
+    /// above its unit diagonal. The last column is e_(n-1). One thread
+    /// performs each back substitution in ascending dot-product order.
+    unsafe fn triangular_inverse(self, vt: *mut T) {
+        let Self { a, w, n, .. } = self;
+        for i in block_range(0, n * n) {
+            *w.at(i) = T::ZERO;
+        }
+        sync();
+        for col in block_range(0, n - 1) {
+            let xc = w.at(col * n);
+            *xc.at(col) = T::ONE;
+            for i in (0..col).rev() {
+                let mut acc = T::ZERO;
+                for k in i + 1..=col {
+                    acc = acc + *a.at(i + (k + 1) * n) * *xc.at(k);
+                }
+                *xc.at(i) = T::ZERO - acc;
+            }
+        }
+        if tid() == 0 {
+            *w.at(n * n - 1) = T::ONE;
+        }
+        for i in block_range(0, n - 1) {
+            *vt.at(i) = -*a.at(i + (i + 1) * n);
+        }
+        sync();
+    }
+
+    /// Skew-tridiagonal solve C = T^-1 M, overwriting A one column at a time.
+    unsafe fn solve(self, vt: *const T) {
+        let Self { a, w, n, .. } = self;
+        for j in block_range(0, n) {
+            let b = w.at(j * n);
+            let c = a.at(j * n);
+            *c.at(1) = *b / -*vt;
+            for i in (2..n).step_by(2) {
+                *c.at(i + 1) = (*b.at(i) - *c.at(i - 1) * *vt.at(i - 1)) / -*vt.at(i);
+            }
+            *c.at(n - 2) = *b.at(n - 1) / *vt.at(n - 2);
+            let mut i = n - 3;
+            while i >= 1 {
+                *c.at(i - 1) = (*b.at(i) + *c.at(i + 1) * *vt.at(i)) / *vt.at(i - 1);
+                i -= 2;
+            }
+        }
+    }
+
+    /// M^T C with the pivot sequence applied to both output indices.
+    #[inline(always)]
+    unsafe fn full_product(self, idx: *const i32) {
+        let Self { a, w, out, n, .. } = self;
+        for (i, r, c) in plane_cells(n) {
+            let ir = *idx.at(r);
+            let ic = *idx.at(c);
+            let mut acc = T::ZERO;
+            for k in 0..=ir {
+                acc = acc + *w.at(k + ir * n) * *a.at(k + ic * n);
+            }
+            *out.at(i) = acc;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn clear_inverse(self) {
+        for e in block_range(0, self.n * self.n) {
+            *self.out.at(e) = T::ZERO;
+        }
+    }
+
+    /// Only a plane recovered through a zero separator has this additional
+    /// C 1.5 check. Its inverse may overflow despite finite paired divisors.
+    #[inline(always)]
+    unsafe fn validate_recovered(self) {
+        let mut bad = false;
+        for e in block_range(0, self.n * self.n) {
+            bad |= !(*self.out.at(e)).finite();
+        }
+        if sync_or(bad) {
+            self.clear_inverse();
+            if tid() == 0 {
+                *self.pf = T::ZERO;
+                *self.status = -1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn reference<L: Layout<T>>(self) {
+        let status = shared!(batch_status, i32);
+        let s = L::scratch(self.n);
+        let info = self.factor::<L>(s);
+        if tid() == 0 {
+            *status = self.factor_status(s.piv, info);
+            *self.status = *status;
+        }
+        sync();
+        if *status != 0 {
+            self.clear_inverse();
+            return;
+        }
+
+        self.triangular_inverse(s.vt);
+        self.solve(s.vt);
+        // Compose pivots in ascending order while the other lanes finish C.
+        if tid() == 0 {
+            for i in 0..self.n {
+                *s.idx.at(i) = i;
+            }
+            for j in 0..self.n {
+                swap_cell(s.idx.at(j), s.idx.at(*s.piv.at(j)));
+            }
+            if L::TILED && self.n & 63 == 0 {
+                // Reuse the completed pivot list for the inverse permutation.
+                for r in 0..self.n {
+                    *s.piv.at(*s.idx.at(r)) = r;
+                }
+            }
+        }
+        sync();
+        L::product(self, s);
+        if info != 0 || (L::TILED && self.n & 63 == 0) {
+            sync();
+        }
+        if info != 0 {
+            self.validate_recovered();
+        }
+    }
+}
+
+impl<T: ResidentScalar> Plane<T> {
+    /// The paired path consumes A and produces the factors directly in
+    /// OUT. Preserve the input in W for the reference failure/status path.
+    #[inline(always)]
+    unsafe fn panel(self) -> bool {
+        let Self { a, w, out, n, .. } = self;
+        let tau = dynamic_shared::<T>();
+        let u = tau.at(n);
+        let diagonal = u.at(n);
+        let permutation = diagonal.at(n / 2).cast::<i32>();
+        let status = shared!(panel_status, i32);
+        for i in block_range(0, n * n) {
+            *w.at(i) = *a.at(i);
+        }
+        sync();
+        let pf =
+            resident_panel_pfaffian::<T, true>(a, n, tau, u, out, diagonal, permutation, status);
+        if *status != 0 || !pf.finite() || !resident_panel_inverse(a, out, diagonal, permutation, n)
+        {
+            for i in block_range(0, n * n) {
+                *a.at(i) = *w.at(i);
+            }
+            sync();
+            return false;
+        }
+        if tid() == 0 {
+            *self.pf = pf;
+            *self.status = 0;
+        }
+        true
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn body_f64(
+    a: *mut f64,
+    w: *mut f64,
+    out: *mut f64,
+    pf: *mut f64,
+    st: *mut i32,
+    n: i32,
+) {
+    let plane = Plane::at_block(a, w, out, pf, st, n);
+    if n < 64 || n & 1 != 0 {
+        plane.reference::<Generic>();
+    } else if n >= 128 || !plane.panel() {
+        // The resident Julia paired kernel uses this independent C-order
+        // factorization as its cancellation fallback for large real planes.
+        plane.reference::<Wide>();
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn body_c64(
+    a: *mut Complex,
+    w: *mut Complex,
+    out: *mut Complex,
+    pf: *mut Complex,
+    st: *mut i32,
+    n: i32,
+) {
+    let plane = Plane::at_block(a, w, out, pf, st, n);
+    if n < 64 || n & 1 != 0 || !plane.panel() {
+        plane.reference::<Generic>();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn pfinv_f64(
+    a: *mut f64,
+    w: *mut f64,
+    out: *mut f64,
+    pf: *mut f64,
+    st: *mut i32,
+    n: i32,
+) {
+    body_f64(a, w, out, pf, st, n);
+}
+
+/// The 1024-thread launch covers small batches that otherwise underuse the
+/// device (#517). It shares the same per-element arithmetic and storage.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn pfinv_f64_wide(
+    a: *mut f64,
+    w: *mut f64,
+    out: *mut f64,
+    pf: *mut f64,
+    st: *mut i32,
+    n: i32,
+) {
+    body_f64(a, w, out, pf, st, n);
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn pfinv_c64(
+    a: *mut Complex,
+    w: *mut Complex,
+    out: *mut Complex,
+    pf: *mut Complex,
+    st: *mut i32,
+    n: i32,
+) {
+    body_c64(a, w, out, pf, st, n);
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn pfinv_f32(
+    a: *mut f32,
+    w: *mut f32,
+    out: *mut f32,
+    pf: *mut f32,
+    st: *mut i32,
+    n: i32,
+) {
+    Plane::at_block(a, w, out, pf, st, n).reference::<Generic>();
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn pfinv_c32(
+    a: *mut Complex<f32>,
+    w: *mut Complex<f32>,
+    out: *mut Complex<f32>,
+    pf: *mut Complex<f32>,
+    st: *mut i32,
+    n: i32,
+) {
+    Plane::at_block(a, w, out, pf, st, n).reference::<Generic>();
+}

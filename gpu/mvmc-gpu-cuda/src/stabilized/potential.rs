@@ -107,20 +107,6 @@ fn check_potential(ns: usize) {
     use num_complex::Complex64 as C;
     use tenferro_ext::raw_exec::{with_raw_exec, Arg};
     use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
-    const SOURCE: &str = concat!(
-        include_str!("../stabilized_potential.cuh"),
-        r#"
-extern "C" __global__ void probe(const double* p, double* y, int ns, int offset) {
-  int key = threadIdx.x;
-  unsigned long long bits[3] = {};
-  for (int i = 0; i < 2*ns; ++i) {
-    if ((key >> (4*(i/ns)+(i%ns)%4)) & 1) bits[i/64] |= 1ULL << (i%64);
-  }
-  streamed_potential_words(p, ns, bits, y[4*key], y[4*key+1]);
-  streamed_potential_words(p+offset, ns, bits, y[4*key+2], y[4*key+3]);
-}
-"#
-    );
     let mut data = ExpertModeData::new();
     data.modpara.nsite = ns as i64;
     data.gutzwiller_idx = (0..ns).map(|i| (i % 2) as i64).collect();
@@ -207,7 +193,7 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
     pack(&data, &mut packed, diagonal.terms()).unwrap();
     let mut actual = [0f64; 1024];
     with_raw_exec(&mut engine, "stabilized.potential", |exec| {
-        let module = crate::load_module(exec, SOURCE, &["probe"])?;
+        let module = crate::load_module(exec, &["potential_probe"])?;
         let input = exec.alloc_f64(packed.len())?;
         let output = exec.alloc_f64(actual.len())?;
         // SAFETY: 256 threads write two disjoint pairs each. Transfers span
@@ -215,7 +201,7 @@ extern "C" __global__ void probe(const double* p, double* y, int ns, int offset)
         unsafe {
             exec.upload(exec.ptr(&input)?, &packed)?;
             exec.launch(
-                module.function("probe")?,
+                module.function("potential_probe")?,
                 (1, 1, 1),
                 256,
                 0,

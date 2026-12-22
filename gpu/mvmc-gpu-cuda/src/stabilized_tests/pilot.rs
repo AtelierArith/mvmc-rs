@@ -6,25 +6,6 @@ use super::*;
 fn stabilized_multichain_pilot_matches_c() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/krylov_1183/pilot.tsv");
-    let source = crate::stabilized::canonical_kernel(4).0.into_owned()
-        + r#"
-extern "C" __global__ void pilot_probe(const double* logs, int count, int powers, double* out) {
-  const int chain = blockIdx.x;
-  double* row = out + 9*chain;
-  KrylovPilot pilot = {};
-  for (int i = 0; i < count; ++i) {
-    const double log2abs = logs[chain*count+i];
-    if (isfinite(log2abs)) pilot.add({rc(1.,0.), 0.5*log2abs});
-  }
-  row[3] = 11.; // GC particle count
-  row[8] = 17.; // following output
-  for (int k = 0; k < powers; ++k) {
-    // Guard against overlap across powers and contamination of an empty sum.
-    if (k == 1) KrylovPilot{}.save(row, k);
-    else pilot.save(row, k);
-  }
-}
-"#;
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for line in std::fs::read_to_string(path).unwrap().lines() {
         let mut f = line.split_whitespace();
@@ -37,11 +18,8 @@ extern "C" __global__ void pilot_probe(const double* logs, int count, int powers
         for powers in [3, 4] {
             let mut actual = vec![0.; 9 * chains];
             with_raw_exec(&mut engine, "stabilized.pilot_probe", |exec| {
-                let module = crate::load_module(
-                    exec,
-                    &source,
-                    &["pilot_probe", "combine_stabilized_pilot"],
-                )?;
+                let module =
+                    crate::load_module(exec, &["pilot_probe", "combine_stabilized_pilot"])?;
                 let x = exec.alloc_f64(logs.len())?;
                 let out = exec.alloc_f64(actual.len())?;
                 // SAFETY: one block per chain reads a contiguous row. The

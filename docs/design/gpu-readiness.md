@@ -1,5 +1,9 @@
 # GPU readiness: routing tensor-shaped operations through tenferro-rs
 
+For the current [Rust GPU implementation and build](../../gpu/mvmc-gpu-cuda/README.md),
+see #1463. References here to application CUDA C++ kernels, source bundles
+and NVRTC options describe measurements made before the Rust device port.
+
 2026-10-13 update: [GPU-resident Opt](gpu-resident-opt.md) implements the
 Julia-compatible GPU ensemble lifecycle authorized in `AGENTS.md` (#560).
 Its [L128 E2E report](../../benchmark/host_gpu_comparison/results/L128-opt-resident-20261013/README.md)

@@ -60,27 +60,6 @@ mod weighted_tests;
 #[cfg(test)]
 mod window_tests;
 
-pub(crate) const PHYS_SOURCE: &str = concat!(
-    include_str!("../resident_status.cuh"),
-    "\n",
-    include_str!("../fmad_probe.cuh"),
-    "\n",
-    include_str!("../pfaffian_panel.cuh"),
-    "\n",
-    include_str!("../resident_complex.cuh"),
-    "\n",
-    include_str!("physcal.cu"),
-    "\n",
-    include_str!("sector.cuh"),
-    "\n",
-    include_str!("physcal/lanczos.cu"),
-    "\n",
-    include_str!("physcal/third_power.cu"),
-    "\n",
-    include_str!("physcal/second_moments.cu"),
-    "\n",
-    include_str!("physcal/corrected.cu")
-);
 pub(crate) const PHYS_KERNELS: &[&str] = &[
     "physcal_bf_drift",
     "ls_green_begin",
@@ -583,7 +562,7 @@ impl Measurement {
         window: usize,
     ) -> tenferro_tensor::Result<()> {
         debug_assert!(window < state.steps);
-        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         // C VMCMainCal refactors sampled positions before measuring. A
         // carried plane can dominate the spin-projected overlap after
         // rank updates (#746). Refresh on device, as for SpinJastrow
@@ -671,7 +650,7 @@ impl Measurement {
         }
         // SAFETY: all dimensions were checked before allocation.
         unsafe {
-            let reduce = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+            let reduce = crate::load_module(exec, PHYS_KERNELS)?;
             exec.launch(
                 reduce.function(if state.model.complex {
                     "physcal_reduce_c"

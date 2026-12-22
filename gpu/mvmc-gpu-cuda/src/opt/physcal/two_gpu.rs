@@ -115,7 +115,7 @@ fn batch(engine: &mut CudaEngine, path: &Path, labels: &[i32], qp: Range<usize>)
     let mut state = State::prepare_with_derivatives(engine, m, &config, false).unwrap();
     state.resident.delayed_updates = false;
     with_raw_exec(engine, "partition.slater", |exec| {
-        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         // SAFETY: resident.error is one i32. No random initialization or proposal occurs.
         unsafe {
             exec.zero_bytes(exec.ptr(&state.resident.error)?, 4)?;

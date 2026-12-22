@@ -112,7 +112,7 @@ impl Shard {
             return Err(gpu_error("split Opt observation geometry mismatch"));
         }
 
-        let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         let b = &shard.buffers;
         let status = exec.ptr(&shard.resident.error)?;
         let error = exec.ptr(&live.resident.error)?;

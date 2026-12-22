@@ -364,7 +364,7 @@ fn lanczos_second_triangle_returns_through_two_exact_nodes() {
                 params[lanes*(state.model.data.slater_offset()+5*site)] = 1.;
             }
             with_raw_exec(backend, "ls2.onsite.pairing", |exec| {
-                let module = crate::load_module(exec, SOURCE, KERNELS)?;
+                let module = crate::load_module(exec, KERNELS)?;
                 // SAFETY: one complete parameter vector in the model's scalar layout.
                 unsafe {exec.upload(exec.ptr(&state.buffers.parameters)?, &params)?;}
                 state.slater(exec, &module)

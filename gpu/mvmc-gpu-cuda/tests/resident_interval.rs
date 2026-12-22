@@ -4,7 +4,7 @@ use mvmc_core::pfaffian::calc_m_all_real;
 use mvmc_core::state::{InvMColMajor, SlaterElmFlat, ThreadedPfaPackWorkspace};
 use mvmc_gpu_cuda::interval::{IntervalGeometry, IntervalHost, IntervalSampler, ResidentInterval};
 use tenferro_ext::raw_exec::{
-    enqueue_raw_exec, raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceRng, Fmad, RawExec,
+    enqueue_raw_exec, raw_exec_counters, with_kernel_exec, with_raw_exec, DeviceRng, RawExec,
     RawExecCounters,
 };
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
@@ -520,28 +520,29 @@ fn resident_tensor_buffers_preserve_scope_and_runtime_ownership() {
     drop((values, tape, shaped, sentinel));
     assert_eq!(owner.runtime().stats().unwrap().live_allocations, before);
 
-    const SOURCE: &str = r#"extern "C" __global__ void retain_test_module() {}"#;
-    // Handles cannot escape a session. After dropping the first handle,
-    // a new scope on the same runtime reuses the loaded module. A second
-    // engine loads its own module even if it shares a disk artifact.
-    let load = |engine: &mut CudaEngine, fmad| {
+    // A fresh export list in a second scope must reuse the engine's
+    // image. A different image or a second engine needs its own load.
+    let load = |engine: &mut CudaEngine, image: &str| {
         with_raw_exec(engine, "module.alloc", |exec| {
-            let module = exec.module(SOURCE, &["retain_test_module"], fmad)?;
+            let module = exec.module(image, &["retain_test_module"])?;
             assert!(module.function("missing").is_err());
             // SAFETY: the kernel accepts no arguments and touches no memory.
-            unsafe { exec.launch(module.function("retain_test_module")?, (1, 1, 1), 1, 0, &[]) }
+            unsafe {
+                exec.launch(module.function("retain_test_module")?, (1, 1, 1), 1, 0, &[])?;
+            }
+            exec.module_cache_stats()
         })
-        .unwrap();
+        .unwrap()
     };
-    let before = owner.runtime().module_loads();
-    load(&mut owner, Fmad::Disabled);
-    load(&mut owner, Fmad::Disabled);
-    assert_eq!(owner.runtime().module_loads(), before + 1);
-    load(&mut owner, Fmad::Enabled);
-    assert_eq!(owner.runtime().module_loads(), before + 2);
-    let other = foreign.runtime().module_loads();
-    load(&mut foreign, Fmad::Disabled);
-    assert_eq!(foreign.runtime().module_loads(), other + 1);
+    let a = load(&mut owner, DEVICE_PTX);
+    assert_eq!(a.loads, 1);
+    let b = load(&mut owner, DEVICE_PTX);
+    assert_eq!(b.loads, 1);
+    assert_eq!(b.hits, a.hits + 1);
+    assert_eq!(load(&mut owner, ptx_test_support::rust_ptx()).loads, 2);
+    let other = load(&mut foreign, DEVICE_PTX);
+    assert_eq!(other.loads, 1);
+    assert_eq!(other.hits, 0);
 }
 
 #[test]
@@ -1155,28 +1156,32 @@ fn resident_l128_sampling_transfer_benchmark() {
     }
 }
 
+static DEVICE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mvmc.ptx"));
+
+#[path = "../../ptx_test_support.rs"]
+mod ptx_test_support;
+
 #[test]
 #[ignore = "requires CUDA"]
-fn static_modules_preserve_source_exports_and_fmad_within_a_scope() {
+fn static_modules_preserve_image_and_exports_within_a_scope() {
     use std::rc::Rc;
-    const BOTH: &str = r#"
-        extern "C" __global__ void first() {}
-        extern "C" __global__ void second() {}
-    "#;
-    const FIRST: &str = r#"extern "C" __global__ void first() {}"#;
     let mut engine = backend();
     with_raw_exec(&mut engine, "modules.static", |exec| {
-        let a = exec.static_module(BOTH, &["first"], Fmad::Disabled)?;
-        let again = exec.static_module(BOTH, &["first"], Fmad::Disabled)?;
+        let a = exec.static_module(DEVICE_PTX, &["fmad_probe"])?;
+        let again = exec.static_module(DEVICE_PTX, &["fmad_probe"])?;
         assert!(Rc::ptr_eq(&a, &again));
-        let b = exec.static_module(BOTH, &["second"], Fmad::Disabled)?;
-        b.function("second")?;
-        assert!(a.function("second").is_err());
-        let c = exec.static_module(FIRST, &["first"], Fmad::Disabled)?;
-        let d = exec.static_module(BOTH, &["first"], Fmad::Enabled)?;
+        let b = exec.static_module(DEVICE_PTX, &["fused_probe"])?;
+        b.function("fused_probe")?;
+        assert!(a.function("fused_probe").is_err());
+        let c = exec.static_module(ptx_test_support::rust_ptx(), &["fmad_probe"])?;
+        let d = exec.static_module(DEVICE_PTX, &["fmad_probe", "fused_probe"])?;
         for other in [b, c, d] {
             assert!(!Rc::ptr_eq(&a, &other));
         }
+        let stats = exec.module_cache_stats()?;
+        assert_eq!(stats.loads, 2);
+        assert_eq!(stats.hits, 2);
+        assert_eq!(stats.functions, 3);
         Ok(())
     })
     .unwrap();

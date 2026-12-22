@@ -87,7 +87,7 @@ pub(super) fn gather(
         let error = download::<i32>(exec, &live.resident.error, 1)?;
         assert_eq!(error, [0], "premature zero-weight error");
         if worker.rank == 0 {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             live.finish_all_weights(exec, &module, true)?;
             let weighted = live.buffers.reweight.as_ref().unwrap();
             let actual = download::<f64>(exec, &weighted.weights, live.samples)?;

@@ -66,7 +66,7 @@ impl Source {
         let s = &state.resident.sampler;
         let saved = match self {
             Self::Detached(mask) => {
-                let interval = crate::resident_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+                let interval = crate::load_module(exec, INTERVAL_KERNELS)?;
                 state
                     .resident
                     .enqueue_complex_factor(exec, &interval, mask)?;
@@ -75,7 +75,7 @@ impl Source {
             Self::Reweight => &s.logip,
             Self::Lanczos(log) => log,
         };
-        let module = crate::resident_module(exec, PHYS_SOURCE, PHYS_KERNELS)?;
+        let module = crate::load_module(exec, PHYS_KERNELS)?;
         let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
         // SAFETY: all three paths have completed factorization for each
         // walker-plane on this stream. Read scratch before Lanczos reuses it.
@@ -110,7 +110,7 @@ impl Measurement {
         state: &State,
     ) -> tenferro_tensor::Result<()> {
         let history = state.resident.history.as_ref().expect("logged sampler");
-        // SAFETY: resident_repair.cuh reserves the first eight words for counters.
+        // SAFETY: device/src/interval/repair.rs reserves the first eight words for counters.
         unsafe { exec.zero_bytes(exec.ptr(history)?, size_of::<[u64; 8]>()) }
     }
 

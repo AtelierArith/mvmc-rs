@@ -1,7 +1,7 @@
 //! Device-resident interval sampler runner (issue #547).
 //!
-//! Drives the raw CUDA `k_interval_hop` kernel through the vendored
-//! [`tenferro_ext::raw_exec`] helper: one `with_raw_exec` scope compiles (once) and launches
+//! Drives the Rust `k_interval_hop` kernel through
+//! [`tenferro_ext::raw_exec`]. One `with_raw_exec` scope resolves and launches
 //! the kernel on tenferro's captured stream against resident [`DeviceBuffer`]s, so a whole
 //! interval round runs on the device with a single host synchronization.
 //!
@@ -11,7 +11,7 @@
 //! launch ([`IntervalSampler::rebuild`]) and relaunches. The recomputation stays on the device,
 //! which is what makes walker batching pay: a single block is latency-bound.
 //!
-//! The kernel's proposal/acceptance contract is in `interval_kernels.cu`. This legacy
+//! The kernel's proposal/acceptance contract is in `device/src/interval`. This legacy
 //! host-driven entry represents only the real, non-FSZ, ordinary-hopping mode without
 //! local spins; local spins and exchanges exist on the resident entry
 //! ([`ResidentInterval`]).
@@ -26,51 +26,7 @@ mod prepare_tests;
 pub(crate) mod resident;
 pub use resident::{ResidentFailure, ResidentInterval};
 
-/// The NVRTC module: the batched Pfaffian (`pfinv_f64`), the interval kernel and the rebuild
-/// helpers, compiled once per process/thread.
-pub const INTERVAL_MODULE: &str = concat!(
-    include_str!("resident_guide.cuh"),
-    "\n",
-    include_str!("resident_status.cuh"),
-    "\n",
-    include_str!("fmad_probe.cuh"),
-    "\n",
-    include_str!("pfaffian_panel.cuh"),
-    "\n",
-    include_str!("resident_dense.cuh"),
-    "\n",
-    include_str!("resident_dh.cuh"),
-    "\n",
-    include_str!("resident_rbm.cuh"),
-    "\n",
-    include_str!("resident_complex.cuh"),
-    "\n",
-    include_str!("resident_rbm_complex.cuh"),
-    "\n",
-    include_str!("resident_backflow.cuh"),
-    "\n",
-    include_str!("pfaffian_inverse_panel.cuh"),
-    "\n",
-    include_str!("pfaffian_batched.cu"),
-    "\n",
-    include_str!("interval_delayed.cu"),
-    "\n",
-    include_str!("resident_repair.cuh"),
-    "\n",
-    include_str!("split_planes.cuh"),
-    "\n",
-    include_str!("interval_kernels.cu"),
-    "\n",
-    include_str!("interval_rebuild.cu"),
-    "\n",
-    include_str!("interval_resident.cu"),
-    "\n",
-    include_str!("interval_paired.cu"),
-    "\n",
-    include_str!("interval_complex.cu"),
-);
-
-/// Kernels loaded from [`INTERVAL_MODULE`].
+/// Entry points required for sampling and rebuilding the walker ensemble.
 pub const INTERVAL_KERNELS: &[&str] = &[
     "k_interval_hop",
     "interval_assemble",
@@ -457,7 +413,7 @@ impl IntervalSampler {
     pub fn run<B: Engine + ?Sized>(&self, backend: &mut B) -> Result<Vec<(i32, i32, i32)>, String> {
         let g = self.geom;
         with_raw_exec(backend, "mvmc.interval.run", |exec| {
-            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_KERNELS)?;
             let f = module.function("k_interval_hop")?;
             let i = |v: usize| Arg::I(v as i32);
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
@@ -553,7 +509,7 @@ impl IntervalSampler {
             .ok_or("invalid interval rebuild plane count")?;
         let (nt, shared) = crate::pfaffian::launch_geometry(g.n, 8, 1);
         with_raw_exec(backend, "mvmc.interval.rebuild", |exec| {
-            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_KERNELS)?;
             let i = |v: usize| Arg::I(v as i32);
             let p = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             // SAFETY: `rec_walker` holds `items` i32.
@@ -789,7 +745,7 @@ mod tests {
         table[21] = -0.;
         let mut actual = [0f64; 8];
         with_raw_exec(&mut backend, "interval.assemble.layout", |exec| {
-            let module = crate::load_module(exec, INTERVAL_MODULE, INTERVAL_KERNELS)?;
+            let module = crate::load_module(exec, INTERVAL_KERNELS)?;
             let walker = exec.alloc_bytes(4)?;
             let ele = exec.alloc_bytes(8)?;
             let planes = exec.alloc_f64(8)?;

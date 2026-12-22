@@ -1,6 +1,6 @@
 //! Single-stream CUDA execution for device-resident workloads (`cuda` feature).
 //!
-//! [`with_raw_exec`] opens a tenferro raw session. The session enqueues NVRTC
+//! [`with_raw_exec`] opens a tenferro raw session. The session enqueues Rust PTX
 //! kernels, cuBLAS calls, and copies on the engine's stream. The helper waits
 //! for the stream before returning.
 //!
@@ -12,17 +12,17 @@
 //! Tenferro orders deallocation after work on the same stream. Addresses are passed
 //! to kernels as 64-bit scalars, which is ABI-identical to a pointer parameter.
 //!
-//! Tenferro caches compiled modules on the owning runtime and retains each
-//! launch through retirement on the raw stream. The engine also owns the
-//! cuBLAS and cuSOLVER handles through tenferro's vendor resource store.
+//! [`RawExec::module`] loads PTX directly through the CUDA driver. The engine's
+//! tenferro [`Session::resource`] store retains the images and the cuBLAS and
+//! cuSOLVER handles across scopes. For enqueue-only scopes, a reusable stream
+//! event protects kernel execution through engine teardown or resource clearing.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use cudarc::cublas::{result as cublas, sys as cublas_sys};
 use cudarc::driver::{result as driver, sys as driver_sys};
-use tenferro_gpu::cuda::raw::{with_cuda_engine, ModuleHandle, ModuleOptions, Session};
+use tenferro_gpu::cuda::raw::{with_cuda_engine, Session};
 use tenferro_gpu::cuda::{CudaRuntime, CudaRuntimeIdentity};
 use tenferro_tensor::{
     DotGeneralConfig, Engine, Tensor, TensorDot, TensorRead, TensorScalar, TensorWrite, TypedTensor,
@@ -30,6 +30,8 @@ use tenferro_tensor::{
 
 mod exchange;
 pub use exchange::{DeviceExchange, ExchangeLink, ExchangeMetrics};
+mod ptx;
+pub use ptx::{Function, FunctionAttributes, ModuleCacheStats, RawModule};
 mod rng;
 pub use rng::DeviceRng;
 mod f64_linalg;
@@ -223,38 +225,6 @@ mod buffer_tests {
     }
 }
 
-/// Whether NVRTC may contract a separately written `a * b + c` into one fused
-/// multiply-add. Explicit `fma()` calls always fuse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fmad {
-    /// `--fmad=false`: every written product and sum is rounded separately, so
-    /// the result depends only on the operation order in the source.
-    Disabled,
-    /// NVRTC's default: the compiler may fuse products and sums.
-    Enabled,
-}
-
-/// A tenferro module tied to the raw CUDA session that loaded it.
-pub struct RawModule<'s> {
-    handle: ModuleHandle<'s>,
-    runtime: CudaRuntimeIdentity,
-}
-
-/// A named kernel borrowed from a live module.
-#[derive(Clone, Copy)]
-pub struct Function<'m, 's> {
-    module: &'m RawModule<'s>,
-    name: &'m str,
-}
-
-impl<'s> RawModule<'s> {
-    /// Resolve a function and retain its module borrow through the launch.
-    pub fn function<'m>(&'m self, name: &'m str) -> tenferro_tensor::Result<Function<'m, 's>> {
-        self.handle.function(name)?;
-        Ok(Function { module: self, name })
-    }
-}
-
 // The engine can migrate to another worker. Retain the runtime itself
 // because its stream and context must still exist when the engine drops
 // its vendor resources or explicitly clears them.
@@ -313,22 +283,12 @@ pub enum Arg {
     D(f64),
 }
 
-// Keep only session handles, never compiled artifacts or cross-session
-// pointers. The CUDA runtime owns the artifact and loaded-module caches.
-struct StaticModule<'s> {
-    source: &'static str,
-    kernels: &'static [&'static str],
-    fmad: Fmad,
-    module: Rc<RawModule<'s>>,
-}
-
 /// The execution context of one raw scope (see the module docs).
 pub struct RawExec<'r, 's> {
-    // Session::module mutates the scope's retirement keepalives. Restrict
-    // that borrow to acquisition so callers can use multiple modules together.
-    raw: RefCell<&'r mut Session<'s>>,
+    raw: &'r Session<'s>,
     uploads: upload::HostUploads,
-    modules: RefCell<Vec<StaticModule<'s>>>,
+    modules: RefCell<Vec<ptx::StaticModule<'s>>>,
+    pending_kernels: Cell<bool>,
     identity: CudaRuntimeIdentity,
     context: driver_sys::CUcontext,
     stream: u64,
@@ -346,13 +306,13 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self.raw.borrow().alloc_output::<f32>(&[floats.max(1)])?;
+        let storage = self.raw.alloc_output::<f32>(&[floats.max(1)])?;
         Ok(DeviceBuffer::raw(storage, size_of::<f32>() * floats))
     }
 
     /// Allocate a zero-filled dense f64 buffer.
     pub fn alloc_f64(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self.raw.borrow().alloc_output::<f64>(&[n.max(1)])?;
+        let storage = self.raw.alloc_output::<f64>(&[n.max(1)])?;
         Ok(DeviceBuffer::raw(storage, size_of::<f64>() * n))
     }
 
@@ -367,10 +327,7 @@ impl<'r, 's> RawExec<'r, 's> {
             // initialized sentinel. No host transfer is needed.
             return self.alloc_f64(0);
         }
-        let output = self
-            .raw
-            .borrow()
-            .alloc_output_uninit::<f64>(&[values.len()])?;
+        let output = self.raw.alloc_output_uninit::<f64>(&[values.len()])?;
         // SAFETY: the allocation has exactly values.len() FP64 elements.
         // The source is ready to read. The copy and all subsequent
         // uses are ordered on this session's stream. On submission failure
@@ -383,7 +340,7 @@ impl<'r, 's> RawExec<'r, 's> {
     }
 
     pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self.raw.borrow().alloc_output::<f64>(shape)?;
+        let storage = self.raw.alloc_output::<f64>(shape)?;
         Ok(DeviceBuffer::shaped_f64(storage))
     }
 
@@ -394,16 +351,13 @@ impl<'r, 's> RawExec<'r, 's> {
     /// numeric conversion. Round up the allocation while reporting only its
     /// logical size. A zero-length argument still gets a non-null sentinel.
     pub fn alloc_bytes(&self, nbytes: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self
-            .raw
-            .borrow()
-            .alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])?;
+        let storage = self.raw.alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])?;
         Ok(DeviceBuffer::raw(storage, nbytes))
     }
 
     /// The device address of `buffer`, valid for use on this scope's stream.
     pub fn ptr(&self, buffer: &DeviceBuffer) -> tenferro_tensor::Result<DevPtr> {
-        let raw = self.raw.borrow();
+        let raw = self.raw;
         let storage = &buffer.storage;
         let pointer = if let Some(tensor) = storage.as_typed::<f64>() {
             raw.tensor_mut(tensor)?.raw_ptr()
@@ -415,99 +369,6 @@ impl<'r, 's> RawExec<'r, 's> {
             return Err(backend("RawExec::ptr", "unsupported resident tensor dtype"));
         };
         Ok(pointer as DevPtr)
-    }
-
-    /// Use the session's architecture, artifact cache and loaded-module cache.
-    /// NVRTC must preserve the caller's choice of contraction policy.
-    pub fn module(
-        &self,
-        source: &str,
-        kernels: &[&str],
-        fmad: Fmad,
-    ) -> tenferro_tensor::Result<RawModule<'s>> {
-        let options = ModuleOptions {
-            fmad: fmad == Fmad::Enabled,
-            max_registers: None,
-            extra_options: vec!["--std=c++14".into()],
-        };
-        let handle = self.raw.borrow_mut().module(source, kernels, &options)?;
-        Ok(RawModule {
-            handle,
-            runtime: self.identity.clone(),
-        })
-    }
-
-    /// Share a fixed kernel bundle across iterations in this raw scope.
-    /// Each call to Session::module retains a resource until retirement,
-    /// even for runtime cache hits. Long streams need one such record per
-    /// bundle. Dynamic sources can still use [Self::module].
-    pub fn static_module(
-        &self,
-        source: &'static str,
-        kernels: &'static [&'static str],
-        fmad: Fmad,
-    ) -> tenferro_tensor::Result<Rc<RawModule<'s>>> {
-        let mut modules = self.modules.borrow_mut();
-        if let Some(entry) = modules.iter().find(|entry| {
-            entry.fmad == fmad
-                && (std::ptr::eq(entry.source, source) || entry.source == source)
-                && (std::ptr::eq(entry.kernels, kernels) || entry.kernels == kernels)
-        }) {
-            return Ok(Rc::clone(&entry.module));
-        }
-        let module = Rc::new(self.module(source, kernels, fmad)?);
-        modules.push(StaticModule {
-            source,
-            kernels,
-            fmad,
-            module: Rc::clone(&module),
-        });
-        Ok(module)
-    }
-
-    /// Enqueue `function` with grid/block geometry and dynamic shared memory.
-    ///
-    /// # Safety
-    ///
-    /// `args` must match the kernel's parameter list, and every address must
-    /// stay valid (and in range for the launch) until the scope synchronizes.
-    pub unsafe fn launch(
-        &self,
-        function: Function<'_, '_>,
-        grid: (u32, u32, u32),
-        block: u32,
-        shared: u32,
-        args: &[Arg],
-    ) -> tenferro_tensor::Result<()> {
-        if block == 0 || block > 1024 || grid.0 > i32::MAX as u32 {
-            return Err(backend("raw_exec::launch", "invalid CUDA launch geometry"));
-        }
-        if function.module.runtime != self.identity {
-            return Err(backend(
-                "raw_exec::launch",
-                "kernel belongs to a different CUDA runtime",
-            ));
-        }
-        let mut params: Vec<*mut std::ffi::c_void> = args
-            .iter()
-            .map(|arg| match arg {
-                Arg::P(v) => (v as *const u64).cast_mut().cast(),
-                Arg::I(v) => (v as *const i32).cast_mut().cast(),
-                Arg::L(v) => (v as *const i64).cast_mut().cast(),
-                Arg::F(v) => (v as *const f32).cast_mut().cast(),
-                Arg::D(v) => (v as *const f64).cast_mut().cast(),
-            })
-            .collect();
-        // SAFETY: forwarded ABI and lifetime contract; CUDA copies parameters on enqueue.
-        unsafe {
-            function.module.handle.launch(
-                function.name,
-                (grid.0.max(1), grid.1.max(1), grid.2.max(1)),
-                (block, 1, 1),
-                shared,
-                &mut params,
-            )
-        }
     }
 
     /// Copy `src` into `out` after all enqueued work and wait for it.
@@ -572,7 +433,7 @@ impl<'r, 's> RawExec<'r, 's> {
         }
         // SAFETY: the caller supplies live addresses on this session's stream.
         unsafe {
-            self.raw.borrow().copy_bytes(
+            self.raw.copy_bytes(
                 dst as *mut std::ffi::c_void,
                 src as *const std::ffi::c_void,
                 nbytes,
@@ -584,9 +445,19 @@ impl<'r, 's> RawExec<'r, 's> {
     /// Block until every enqueued operation has completed.
     pub fn synchronize(&self) -> tenferro_tensor::Result<()> {
         count(|c| c.synchronizations += 1);
-        self.raw.borrow().synchronize()?;
+        self.raw.synchronize()?;
         self.uploads.completed();
+        self.pending_kernels.set(false);
         Ok(())
+    }
+}
+
+impl Drop for RawExec<'_, '_> {
+    fn drop(&mut self) {
+        // Normally empty after the wait or successful async handoff. Protect
+        // queued work even if the submitting closure unwinds.
+        let _ = self.defer_uploads();
+        let _ = self.defer_kernels();
     }
 }
 
@@ -625,9 +496,10 @@ where
 ///
 /// # Safety
 /// The caller must retain every allocation used by queued operations until
-/// the same stream completes, including on error. Tenferro retains loaded
-/// modules through retirement. Keep the engine's vendor resources until
-/// queued BLAS and solver calls finish. [`RawExec::upload`] finishes reading
+/// the same stream completes, including on error. The engine retains the PTX
+/// modules until the submitted kernels have completed. Keep the engine's
+/// vendor resources until queued BLAS and solver calls finish.
+/// [`RawExec::upload`] finishes reading
 /// the host source before it returns, even in this non-waiting scope.
 pub unsafe fn enqueue_raw_exec<B, R>(
     session: &mut B,
@@ -697,9 +569,10 @@ where
                 driver_error("tenferro-ext::raw_exec::cuCtxGetCurrent", error, None)
             })?;
             let mut exec = RawExec {
-                raw: RefCell::new(raw),
+                raw,
                 uploads: Default::default(),
                 modules: RefCell::new(Vec::new()),
+                pending_kernels: Cell::new(false),
                 identity,
                 context,
                 runtime: &runtime,
@@ -711,7 +584,7 @@ where
             let completed = if wait {
                 exec.synchronize()
             } else {
-                exec.defer_uploads()
+                exec.defer_uploads().and_then(|()| exec.defer_kernels())
             };
             result.and_then(|value| completed.map(|()| value))
         })

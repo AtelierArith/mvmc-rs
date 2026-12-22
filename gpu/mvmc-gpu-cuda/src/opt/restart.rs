@@ -234,7 +234,6 @@ mod tests {
     use super::*;
     use crate::opt::{
         complex_tests, cuda_devices, scope_tests, tests::close, with_raw_exec, CudaEngine, KERNELS,
-        SOURCE,
     };
     use mvmc_core::ExpertInput;
     use std::path::Path;
@@ -281,7 +280,7 @@ mod tests {
         let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
         let mut row = [0.; 4];
         with_raw_exec(&mut engine, "test.restart.energy", |exec| {
-            let module = crate::resident_module(exec, SOURCE, KERNELS)?;
+            let module = crate::load_module(exec, KERNELS)?;
             let output = exec.upload_f64(&row)?;
             // Energies 1+2i and 3-4i, with one rejected sample.
             let energy = exec.upload_f64(&[1., 3., f64::NAN, -2., 4., f64::NAN])?;

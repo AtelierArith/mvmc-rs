@@ -57,7 +57,7 @@ fn check_gauge(complex: bool) {
     // The second amplitude has the smallest representable magnitude.
     let least = extreme(2. * f64::MIN_POSITIVE * f64::EPSILON);
     with_raw_exec(&mut engine, "opt.gauge.range", |exec| {
-        let module = crate::load_module(exec, SOURCE, KERNELS)?;
+        let module = crate::load_module(exec, KERNELS)?;
         let b = &state.buffers;
         for (s, t, increment) in [
             (control, control, f64::INFINITY),
