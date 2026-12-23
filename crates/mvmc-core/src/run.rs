@@ -13,7 +13,7 @@
 
 #[cfg(test)]
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use mvmc_expert_parsers::parse_expert_mode_files;
@@ -76,12 +76,35 @@ pub(crate) fn collective_result<T, R: Reducer + ?Sized>(
     reducer: &R,
     operation: &str,
 ) -> Result<T, String> {
-    if reducer.any_failure(result.is_err()) {
+    let failed = reducer.any_failure(result.is_err());
+    agreed_result(result, failed, operation)
+}
+
+fn agreed_result<T>(result: Result<T, String>, failed: bool, operation: &str) -> Result<T, String> {
+    if failed {
         return Err(result
             .err()
             .unwrap_or_else(|| format!("{operation} failed on another MPI rank")));
     }
     result
+}
+
+/// Include a branch choice in the existing error agreement. The two counts
+/// (yes, no) span the full reduction communicator, including all sampling groups.
+fn collective_choice<T, R: Reducer + ?Sized>(
+    result: Result<T, String>,
+    choice: bool,
+    reducer: &R,
+    operation: &str,
+) -> Result<(T, [i64; 2]), String> {
+    let mut status = [
+        i64::from(result.is_err()),
+        i64::from(choice),
+        i64::from(!choice),
+    ];
+    reducer.allreduce_sum_i64(&mut status);
+    let [failed, yes, no] = status;
+    Ok((agreed_result(result, failed != 0, operation)?, [yes, no]))
 }
 
 /// C-compatible parser default when `RndSeed` is omitted. Zero is a
@@ -1489,6 +1512,7 @@ pub struct OptimizationOptions<'a> {
     /// Called after successful SR and synchronization, or after sampling-only output.
     pub callback: Option<&'a mut StepCallback<'a>>,
     /// Stop after the first sample/output step, before SR, sync and final output.
+    /// Every rank of an optimization run must choose the same value.
     pub skip_sr: bool,
     /// C `NFileFlushInterval` (`-F`, default 1): flush the `_time_` and
     /// `_SRinfo` files when `step % interval == 0`. Values below 1 are rejected.
@@ -1533,7 +1557,7 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
     mut options: OptimizationOptions<'_>,
     timer: &mut CTimer<TIMED>,
 ) -> Result<(), String> {
-    let all_complex = collective_result(
+    let (all_complex, [skip, run]) = collective_choice(
         crate::validation::validate_sr_controls(&data.modpara)
             .and_then(|()| crate::validation::validate_reducer_rank(data, reducer))
             .and_then(|()| crate::validation::validate_para_opt(data))
@@ -1550,9 +1574,13 @@ pub fn vmc_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>
                     .map_err(|error| error.to_string())?;
                 get_all_complex_flag(data)
             }),
+        options.skip_sr,
         reducer,
         "optimization validation",
     )?;
+    if skip != 0 && run != 0 {
+        return Err("skip_sr must be the same on every optimization rank".into());
+    }
     warn_twist_lattice_dimensions(data, reducer);
     let mut run_files: Option<crate::output_files::RunFiles> = None;
     let n_steps = data.modpara.nsr_opt_itr_step.max(0) as usize;
@@ -1873,8 +1901,9 @@ pub struct RunConfig {
     pub mode: String,
     /// Final averaging window; None preserves NSROptItrSmp from modpara.def.
     pub nsmp: Option<i64>,
-    /// Output directory; None creates a fresh directory in the system temp area.
-    /// Explicit paths may be rank-local. Only the output root reads output files.
+    /// Explicit paths may be rank-local. A rank that leaves this unset uses the
+    /// output root's directory. If unset there, the root creates a fresh temporary
+    /// directory. Only the output root reads output files.
     pub output_dir: Option<std::path::PathBuf>,
     /// Explicit seed override.
     pub seed: Option<i64>,
@@ -2097,48 +2126,7 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
         reducer,
         "optimization state construction",
     )?;
-    let output_result = (|| {
-        let output_dir = match config.output_dir {
-            Some(path) => {
-                std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-                path
-            }
-            None => {
-                let path = if reducer.is_output_root() {
-                    fresh_output_directory().and_then(|path| {
-                        path.into_os_string()
-                            .into_string()
-                            .map(Some)
-                            .map_err(|_| "generated output path is not UTF-8".into())
-                    })
-                } else {
-                    Ok(None)
-                };
-                let path = collective_result(path, reducer, "default output directory")?;
-                let mut bytes: Vec<i64> = path
-                    .as_ref()
-                    .map_or_else(Vec::new, |path| path.bytes().map(i64::from).collect());
-                let mut length = [bytes.len() as i64];
-                collective_result(
-                    reducer.broadcast_i64(0, &mut length),
-                    reducer,
-                    "output path length broadcast",
-                )?;
-                bytes.resize(length[0] as usize, 0);
-                collective_result(
-                    reducer.broadcast_i64(0, &mut bytes),
-                    reducer,
-                    "output path broadcast",
-                )?;
-                let path = String::from_utf8(bytes.into_iter().map(|value| value as u8).collect())
-                    .map(std::path::PathBuf::from)
-                    .map_err(|error| error.to_string());
-                collective_result(path, reducer, "output path decode")?
-            }
-        };
-        Ok(output_dir)
-    })();
-    let output_dir = collective_result(output_result, reducer, "optimization output directory")?;
+    let output_dir = optimization_output_directory(config.output_dir, reducer)?;
     vmc_para_opt_timed(
         &mut data,
         &mut state,
@@ -2170,8 +2158,7 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
             // Julia's non-output ranks return metadata without file readback.
             Ok(RunSummary {
                 status: 0,
-                output_dir: std::fs::canonicalize(&output_dir)
-                    .map_err(|error| error.to_string())?,
+                output_dir,
                 zvo_first_n: Vec::new(),
                 ctest_values: Vec::new(),
                 final_energy_per_site: f64::NAN,
@@ -2182,6 +2169,74 @@ fn run_para_opt_timed<const TIMED: bool, R: Reducer + ReducerAsDyn + ?Sized>(
     })();
     let summary = collective_result(final_result, reducer, "optimization final output/summary")?;
     Ok((summary, state, rng))
+}
+
+fn optimization_output_directory<R: Reducer + ?Sized>(
+    path: Option<PathBuf>,
+    reducer: &R,
+) -> Result<PathBuf, String> {
+    let root = reducer.is_output_root();
+    let needs_path = !root && path.is_none();
+    // Resolve each directory on the rank that owns it. A peer using the
+    // root's path may have a different working directory or filesystem.
+    let local = (|| {
+        let path = match path {
+            Some(path) => {
+                std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+                path
+            }
+            None if root => fresh_output_directory()?,
+            None => return Ok(None),
+        };
+        std::fs::canonicalize(path)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    })();
+    let (local, [requests, _]) =
+        collective_choice(local, needs_path, reducer, "optimization output directory")?;
+    if requests == 0 {
+        return local.ok_or_else(|| "missing local output directory".into());
+    }
+
+    // A single request requires the whole communicator to join both broadcasts.
+    // Explicit paths stay local, even when other ranks use the root's path.
+    let mut bytes = Vec::new();
+    if let Some(path) = local.as_ref().filter(|_| root) {
+        bytes.extend(
+            path.as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .copied()
+                .map(i64::from),
+        );
+    }
+    let mut length = [bytes.len() as i64];
+    collective_result(
+        reducer.broadcast_i64(0, &mut length),
+        reducer,
+        "output path length broadcast",
+    )?;
+    bytes.resize(length[0] as usize, 0);
+    collective_result(
+        reducer.broadcast_i64(0, &mut bytes),
+        reducer,
+        "output path broadcast",
+    )?;
+    let bytes = bytes.into_iter().map(|value| value as u8).collect();
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    };
+    #[cfg(not(unix))]
+    let shared = collective_result(
+        String::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|error| error.to_string()),
+        reducer,
+        "output path decode",
+    )?;
+    Ok(local.unwrap_or(shared))
 }
 
 fn fresh_output_directory() -> Result<std::path::PathBuf, String> {
@@ -2302,7 +2357,7 @@ fn read_run_summary(data: &ExpertModeData, output_dir: &Path) -> Result<RunSumma
         .collect();
     Ok(RunSummary {
         status: 0,
-        output_dir: std::fs::canonicalize(output_dir).map_err(|error| error.to_string())?,
+        output_dir: output_dir.to_path_buf(),
         zvo_first_n,
         ctest_values,
         final_energy_per_site: rows[nsteps - 1][0] / data.modpara.nsite as f64,

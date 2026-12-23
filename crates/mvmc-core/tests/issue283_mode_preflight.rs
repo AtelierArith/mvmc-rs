@@ -1,6 +1,6 @@
 //! Declaration errors are preflight failures, not numerical/model evidence.
-//! Ordinary peer controls simulate only error agreement. The separately
-//! ignored MPI control requires exactly two actual ranks and is NOT RUN.
+//! Ordinary peer controls simulate agreement on validation and skip_sr.
+//! The ignored MPI control requires exactly two actual ranks.
 
 use mvmc_core::{
     vmc_para_opt, vmc_phys_cal_in_place, ExpertModeData, OptimizationOptions, Reducer,
@@ -86,6 +86,7 @@ fn rejected_without_mutation(
 struct PeerPreflight {
     rank: usize,
     peer_failed: bool,
+    peer_skips_sr: bool,
     calls: RefCell<Vec<bool>>,
 }
 
@@ -96,8 +97,16 @@ impl Reducer for PeerPreflight {
     fn allreduce_sum_c64(&self, _: &mut [Complex64]) {
         panic!("numerical reduction reached after preflight failure");
     }
-    fn allreduce_sum_i64(&self, _: &mut [i64]) {
-        panic!("unexpected integer reduction outside the explicit preflight control");
+    fn allreduce_sum_i64(&self, status: &mut [i64]) {
+        // The optimizer votes on its branch in the same validation exchange.
+        let [failed, skip, run] = status else {
+            panic!("unexpected integer reduction outside the explicit preflight control");
+        };
+        assert_eq!((*skip, *run), (0, 1));
+        self.calls.borrow_mut().push(*failed != 0);
+        *failed += i64::from(self.peer_failed);
+        *skip += i64::from(self.peer_skips_sr);
+        *run += i64::from(!self.peer_skips_sr);
     }
     fn rank(&self) -> usize {
         self.rank
@@ -124,6 +133,7 @@ fn local_and_peer_invalid_metadata_reach_the_same_first_collective_without_mutat
                 let reducer = PeerPreflight {
                     rank,
                     peer_failed: !faulty,
+                    peer_skips_sr: false,
                     calls: RefCell::new(Vec::new()),
                 };
                 let error = rejected_without_mutation(data, false, physcal, &reducer);
@@ -146,6 +156,7 @@ fn local_and_peer_state_mismatch_reach_the_same_collective_without_mutation() {
             let reducer = PeerPreflight {
                 rank,
                 peer_failed: !faulty,
+                peer_skips_sr: false,
                 calls: RefCell::new(Vec::new()),
             };
             let error = rejected_without_mutation(loaded(), faulty, false, &reducer);
@@ -155,6 +166,28 @@ fn local_and_peer_state_mismatch_reach_the_same_collective_without_mutation() {
             } else {
                 assert!(error.contains("failed on another MPI rank"));
             }
+        }
+    }
+}
+
+#[test]
+fn skip_sr_conflict_uses_one_preflight_and_preserves_validation_errors() {
+    for peer_failed in [false, true] {
+        let reducer = PeerPreflight {
+            rank: 0,
+            peer_failed,
+            peer_skips_sr: true,
+            calls: RefCell::new(Vec::new()),
+        };
+        let error = rejected_without_mutation(loaded(), false, false, &reducer);
+        assert_eq!(*reducer.calls.borrow(), [false]);
+        if peer_failed {
+            assert!(
+                error.contains("optimization validation failed on another MPI rank"),
+                "{error}"
+            );
+        } else {
+            assert!(error.contains("skip_sr"), "{error}");
         }
     }
 }

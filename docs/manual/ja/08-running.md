@@ -218,16 +218,22 @@ sz 保存・FSZ/一般軌道・任意の `NQPFull` での PhysCal と最適化�
 
 ### 各ランクの書き出し内容
 
-すべての出力ファイルは**ワールドランク 0 のみ**が書き出します(`Reducer::is_output_root`, `crates/mvmc-core/src/reducer.rs:134`。グループ化されたコミュニケータでは
-グループ 0 のローカルランク 0 で、同じプロセスです)。他のランクは計算とリダクションには参加しますが、書き出しは行いません。明示的な `--out-dir` は
-ルートだけがアクセスするため、ランクごとにローカルでもかまいません(`RunConfig` のドキュメント, `run.rs:1516`)。コンソール出力とタイマーファイルも同様です。
-失敗は集団的に合意されるため、いずれかのランクが失敗すると、ハングせずにすべてのランクが停止します。
+最適化結果とタイマーファイルは出力担当のルートが書き出します。単一の MPI 計算では
+**ワールドランク 0**（グループ分割時はグループ 0 のローカルランク 0）が担当します。他のランクもリダクションに参加します。
+
+Rust API ではランクごとに `RunConfig::output_dir` を指定でき、各ランクが指定先のディレクトリを作成します。
+パスを省略したランクは実行結果のサマリーでルートの絶対パスを受け取ります。ルートも省略した場合は、
+ルートが一時ディレクトリを作成します。最適化関数を直接呼ぶ場合、コールバックはランクごとに設定できます。
+`OptimizationOptions::skip_sr` は全ランクで揃えてください。不一致があるとサンプリング前に全ランクが停止します。
 
 > **実装**
 > - C: `main` (communicator split, `init_gen_rand(RndSeed+group1)`) — `extern/mVMC-1.4.0/src/mVMC/vmcmain.c:46`
 > - C: `SplitLoop` — `extern/mVMC-1.4.0/src/mVMC/splitloop.c:31`
 > - Rust: `MpiContext::split_groups` — `crates/mvmc-core/src/mpi.rs:154`
 > - Rust: `MpiContext::initialize` — `crates/mvmc-core/src/mpi.rs:70`
+> - Rust: `Reducer::is_output_root` — `crates/mvmc-core/src/reducer.rs:168`
+> - Rust: `RunConfig` — `crates/mvmc-core/src/run.rs:1897`
+> - Rust: `OptimizationOptions` — `crates/mvmc-core/src/run.rs:1511`
 > - Rust: `assign_group` — `crates/mvmc-core/src/parallel.rs:67`
 > - Rust: `partition_range` — `crates/mvmc-core/src/parallel.rs:88`
 > - Rust: `validate_sr_controls` — `crates/mvmc-core/src/validation.rs:11`
