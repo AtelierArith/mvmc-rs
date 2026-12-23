@@ -227,6 +227,14 @@ pub(in super::super) unsafe fn capture<T: PfScalar>(a: *const T, n: i32, dst: *m
         && sync_or(tid() == 0 && Matrix { a, n }.exterior(dst).is_some())
 }
 
+/// Real and complex paths in the same precision must round the same
+/// scalar quotient. Apply the axial phase only after that decision.
+#[inline(always)]
+fn rounded<T: PfScalar>(x: f64, exp: i32, phase: i32, a: f64, tie: i32) -> T {
+    let v = magnitude::<T::Real>(x, exp, a, tie);
+    T::from_axis(if phase & 2 != 0 { -v } else { v }, phase & 1 != 0)
+}
+
 /// For subnormals compare the scaled numerator directly with h(1+a)
 /// at the adjacent half-integer h. Near a tie u-h is exact (Sterbenz)
 /// and the FMA retains the sign. If |a|<2^(-p-2), the only close
@@ -234,8 +242,8 @@ pub(in super::super) unsafe fn capture<T: PfScalar>(a: *const T, n: i32, dst: *m
 /// h<2^(p-1), so a nonzero relative gap exceeds 2^(-3p-4). The
 /// smaller cross term only needs its sign on an exact tie.
 #[inline(never)]
-fn rounded<T: PfScalar>(x: f64, exp: i32, phase: i32, a: f64, tie: i32) -> T {
-    let (least, limit) = if T::Real::MAX_EXPONENT == f64::MAX_EXP {
+fn magnitude<R: PfReal>(x: f64, exp: i32, a: f64, tie: i32) -> f64 {
+    let (least, limit) = if R::MAX_EXPONENT == f64::MAX_EXP {
         (-1074, 1u64 << 52)
     } else {
         (-149, 1u64 << 23)
@@ -245,7 +253,7 @@ fn rounded<T: PfScalar>(x: f64, exp: i32, phase: i32, a: f64, tie: i32) -> T {
     let quotient = frac / d;
     let refined = quotient + fma(-quotient, a, frac - quotient) / d;
     let mut v = ldexp(refined, shift + exp);
-    if v <= T::Real::MIN_NORMAL.into() && (a != 0. || tie != 0) {
+    if v <= R::MIN_NORMAL.into() && (a != 0. || tie != 0) {
         let u = ldexp(x, exp - least);
         let base = min(ldexp(refined, shift + exp - least) as u64, limit - 1);
         let h = base as f64 + 0.5;
@@ -262,7 +270,7 @@ fn rounded<T: PfScalar>(x: f64, exp: i32, phase: i32, a: f64, tie: i32) -> T {
         let up = rem > 0. || (rem == 0. && (tie > 0 || (tie == 0 && base & 1 != 0)));
         v = ldexp((base + u64::from(up)) as f64, least);
     }
-    T::from_axis(if phase & 2 != 0 { -v } else { v }, phase & 1 != 0)
+    v
 }
 
 /// Deleting an odd exterior vertex with one pivot vertex forces G.
