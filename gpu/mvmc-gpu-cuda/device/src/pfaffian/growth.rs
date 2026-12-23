@@ -55,6 +55,7 @@ pub(super) unsafe fn prepare_input<T: PfScalar>(
     w: *mut T,
     n: i32,
     forced: *mut i16,
+    exact_ratios: bool,
 ) -> Support {
     let mut preserve = false;
     let mut wide = false;
@@ -85,6 +86,9 @@ pub(super) unsafe fn prepare_input<T: PfScalar>(
     let growth = double && sync_or(preserve);
     let mut balanced = false;
     if !growth {
+        if double && exact_ratios && isolated::binary_tail(a, n) {
+            return shape;
+        }
         let (order, scaled) = equilibrate::ordered::<T, false>(a, w, n);
         if order == panel::Order::ScaledRows && equilibrate::cycle::capture(a, n, w.cast()) {
             return Support::Cycle;
@@ -196,6 +200,7 @@ impl<T: PfScalar> Plane<T> {
 }
 
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 pub(super) unsafe fn retry_growth<T: PfScalar, L: Layout<T>>(
     a: *mut T,
     w: *mut T,
@@ -204,6 +209,8 @@ pub(super) unsafe fn retry_growth<T: PfScalar, L: Layout<T>>(
     status: *mut i32,
     n: i32,
     forced: *mut i16,
+    overflow: bool,
+    chain: isolated::Minor,
 ) {
     let rows = shared!(batch_scaled, [i32; 32]).cast::<i32>();
     let plane = Plane {
@@ -223,6 +230,6 @@ pub(super) unsafe fn retry_growth<T: PfScalar, L: Layout<T>>(
         plane.clear_inverse();
         return;
     }
-    plane.attempt::<L, true>(forced);
+    plane.attempt::<L, true>(forced, overflow, chain);
     plane.restore_scale(rows, forced, failed_pf);
 }

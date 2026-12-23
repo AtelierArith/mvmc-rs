@@ -134,6 +134,7 @@ fn sensitive_pair<T: ScaleScalar>(
     lower: &[T],
     inverse: &[T],
     sensitivity: impl Fn(T, T) -> f64,
+    mut isolated: impl FnMut(usize, usize) -> bool,
 ) -> bool {
     if n == 0 {
         return false;
@@ -146,15 +147,111 @@ fn sensitive_pair<T: ScaleScalar>(
         .zip(inverse.chunks_exact(n))
         .enumerate()
         .any(|(j, (a, b))| {
-            a[j + 1..].iter().zip(&b[j + 1..]).any(|(&x, &y)| {
-                // An edge divided by two pivots can reach MAX even
-                // when no single input has an extreme exponent.
-                extreme |= crate::range::extreme(x);
-                large_inverse |= y.has_top_exponent();
-                sensitivity(x, y) >= limit
-            })
+            a[j + 1..]
+                .iter()
+                .zip(&b[j + 1..])
+                .enumerate()
+                .any(|(offset, (&x, &y))| {
+                    // Reuse the strict-lower sensitivity pass. An edge
+                    // divided by two pivots can reach MAX even when no
+                    // single input has an extreme exponent.
+                    extreme |= crate::range::extreme(x);
+                    large_inverse |= y.has_top_exponent();
+                    let score = sensitivity(x, y);
+                    score >= limit || (score > 1. && isolated(j, j + 1 + offset))
+                })
         });
     sensitive || (extreme || large_inverse) && panel_ratio_at_risk(n, lower, large_inverse)
+}
+
+// A lower panel can amplify rounding in a reciprocal even when
+// |Aij Bij| is far below the order-one threshold (#1521). Only
+// inspect an complex axial X whose pair can amplify a perturbation.
+// Other matrices need no extra pass over the input or allocation.
+#[inline]
+fn isolated_cancellation(
+    n: usize,
+    a: &[Complex64],
+    inverse: &[Complex64],
+    s: usize,
+    column: usize,
+    off_band: &mut Option<bool>,
+) -> bool {
+    if n < 4 || !crate::ltl::ratios::axis(a[column + s * n]) {
+        return false;
+    }
+    // An adjacent X can participate only if another edge leaves the
+    // tridiagonal band. Check once, since every independent pair can
+    // otherwise trigger a separate search on an axial chain.
+    if s + 1 == column
+        && !*off_band.get_or_insert_with(|| {
+            a.chunks_exact(n)
+                .take(n - 2)
+                .enumerate()
+                .any(|(i, col)| col[i + 2..].iter().any(|&v| v != Complex64::ZERO))
+        })
+    {
+        return false;
+    }
+    // A permutation can move the exact ratio to either end of X.
+    complex_cancellation(n, a, inverse, s, column) || complex_cancellation(n, a, inverse, column, s)
+}
+
+#[cold]
+fn complex_cancellation(
+    n: usize,
+    a: &[Complex64],
+    inverse: &[Complex64],
+    s: usize,
+    j: usize,
+) -> bool {
+    let entry = |m: &[Complex64], i: usize, j: usize| {
+        if i < j {
+            -m[j + i * n]
+        } else {
+            m[i + j * n]
+        }
+    };
+    let x = entry(a, s, j);
+    let size = |z: Complex64| z.re.abs().max(z.im.abs());
+    let at_risk = |r, k| {
+        let p = entry(a, k, j);
+        if p == Complex64::ZERO
+            || !p.is_finite()
+            || (entry(a, s, k) != Complex64::ZERO && entry(a, r, j) != Complex64::ZERO)
+        {
+            return false;
+        }
+        let c = entry(a, s, r);
+        let y = entry(a, r, k);
+        if c == Complex64::ZERO || y == Complex64::ZERO {
+            return false;
+        }
+        // If these are the only contributions to (AB)ss and (AB)ks,
+        // B_rs = 1 / (C + X Y/P). Other couplings can make the check
+        // inconclusive. Only the upper solver decides pivot status.
+        let Some(d) = crate::ltl::ratios::panel_remainder(c, x, y, p) else {
+            return false;
+        };
+        size(d) < size(c).min(size(d - c))
+            && (d * entry(inverse, r, s) - 1.).norm() > 8. * f64::EPSILON
+    };
+    // Inspect the adjacent pivot of the upper sweep or its reversal.
+    if s + 1 < j && (0..j - 1).any(|r| r != s && at_risk(r, j - 1))
+        || j + 1 < s && (j + 2..n).any(|r| r != s && at_risk(r, j + 1))
+    {
+        return true;
+    }
+    // In a sparse plane the opposite pivot may be elsewhere, even
+    // when X itself is adjacent. A two-neighbor row with one optional
+    // attachment permits a linear search with no additional scratch.
+    let mut neighbors = (0..n).filter(|&r| r != s && r != j && entry(a, s, r) != Complex64::ZERO);
+    let candidates = [neighbors.next(), neighbors.next()];
+    neighbors.next().is_none()
+        && candidates
+            .into_iter()
+            .flatten()
+            .any(|r| (0..n).any(|k| k != s && k != j && k != r && at_risk(r, k)))
 }
 
 // colmat retains its L factors privately. A tiny ratio to a preceding
@@ -232,7 +329,7 @@ fn panel_ratio_at_risk<T: ScaleScalar>(n: usize, lower: &[T], large_inverse: boo
 // One reusable scratch allocation covers the complete rebuild; no second
 // factorization, inverse skew projection or team construction is needed.
 macro_rules! inverse_workspace {
-    ($name:ident, $scalar:ty, $sensitivity:expr) => {
+    ($name:ident, $scalar:ty, $sensitivity:expr, $isolated:expr) => {
         /// Reusable sequential colmat workspace for a Pfaffian and true inverse.
         ///
         /// Pfaffian and inverse share a panelized skew factorization.
@@ -259,9 +356,18 @@ macro_rules! inverse_workspace {
             /// Compute Pf(A) and A^-1 from the strict lower triangle.
             /// Both buffers are compact column-major with n*n entries.
             /// The input is preserved. The output is unspecified on error.
-            /// A pair sensitive to order-one roundoff returns `NumericalFailure`
-            /// so the sampler can recover in the C upper-triangle order.
+            /// A pair sensitive to order-one roundoff or a verified
+            /// isolated cancellation returns `NumericalFailure` so the
+            /// sampler can recover in the C upper-triangle order.
             pub fn compute(
+                &mut self,
+                a: &[$scalar],
+                out: &mut [$scalar],
+            ) -> Result<$scalar, PfaffianError> {
+                self.compute_inner::<true>(a, out)
+            }
+
+            fn compute_inner<const C_ORDER: bool>(
                 &mut self,
                 a: &[$scalar],
                 out: &mut [$scalar],
@@ -273,7 +379,7 @@ macro_rules! inverse_workspace {
                 if let Some((scale, balanced)) =
                     crate::range::SkewScale::balance_upper::<_, true>(n, upper)
                 {
-                    if let Ok(pf) = self.compute_unscaled(&balanced, out) {
+                    if let Ok(pf) = self.compute_unscaled::<C_ORDER>(&balanced, out) {
                         if let Some(value) = scale.restore(pf, out) {
                             if (!value.has_top_exponent() || !forced_pair_overflow(n, upper))
                                 && scale.verify_raised_columns(upper, out)
@@ -283,10 +389,10 @@ macro_rules! inverse_workspace {
                         }
                     }
                 }
-                self.compute_unscaled(a, out)
+                self.compute_unscaled::<C_ORDER>(a, out)
             }
 
-            fn compute_unscaled(
+            fn compute_unscaled<const C_ORDER: bool>(
                 &mut self,
                 a: &[$scalar],
                 out: &mut [$scalar],
@@ -298,14 +404,16 @@ macro_rules! inverse_workspace {
                     Par::Seq,
                     MemStack::new(&mut self.memory),
                 )?;
-                if sensitive_pair(n, a, out, $sensitivity) {
+                let mut off_band: Option<bool> = None;
+                let isolated = |i, j| C_ORDER && ($isolated)(n, a, &*out, i, j, &mut off_band);
+                if sensitive_pair(n, a, out, $sensitivity, isolated) {
                     return Err(PfaffianError::NumericalFailure);
                 }
                 // colmat validates the inverse and reads the lower
                 // triangle. Use its skew counterpart for exact zeros.
                 let upper = |i: usize, j: usize| -a[j + i * n];
                 if (pf.has_top_exponent() && forced_pair_overflow(n, upper))
-                    || (n != 0 && !InverseSupport::restore_finite_from_upper(n, upper, out))
+                    || (n != 0 && !InverseSupport::restore_finite_from_upper(n, upper, out, false))
                 {
                     return Err(PfaffianError::NumericalFailure);
                 }
@@ -387,8 +495,12 @@ macro_rules! inverse_workspace {
     };
 }
 
-inverse_workspace!(RealPfaffianInverseWorkspace, f64, |x: f64, y: f64| (x * y)
-    .abs());
+inverse_workspace!(
+    RealPfaffianInverseWorkspace,
+    f64,
+    |x: f64, y: f64| (x * y).abs(),
+    |_, _, _, _, _, _| false
+);
 inverse_workspace!(
     ComplexPfaffianInverseWorkspace,
     Complex64,
@@ -397,12 +509,76 @@ inverse_workspace!(
         // either individual modulus may exceed f64::MAX even on a unit pair.
         let scale = |z: Complex64| z.re.abs().max(z.im.abs());
         2.0 * (scale(x) * scale(y))
-    }
+    },
+    isolated_cancellation
 );
+
+impl ComplexPfaffianInverseWorkspace {
+    /// Match the opt-in Turbo arithmetic. Its upper factorization does
+    /// not use the exact isolated ratios, so keep the panel result when
+    /// only that alternative would justify a retry.
+    pub fn compute_for_turbo(
+        &mut self,
+        a: &[Complex64],
+        out: &mut [Complex64],
+    ) -> Result<Complex64, PfaffianError> {
+        self.compute_inner::<false>(a, out)
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turbo_keeps_the_lower_panel_when_c_order_retries() {
+        use num_complex::Complex64 as Z;
+        let n = 64;
+        let mut lower = vec![Z::ZERO; n * n];
+        for j in 0..n {
+            lower[j * n..=j * n + j].fill(Z::new(f64::NAN, f64::NAN));
+        }
+        for j in (4..n).step_by(2) {
+            lower[j + 1 + j * n] = -Z::ONE;
+        }
+        let mut work = ComplexPfaffianInverseWorkspace::new(n);
+        let mut inv = vec![Z::ZERO; n * n];
+        let d = -2_f64.powi(-24);
+        let p = Z::new(5., 19.);
+        lower[3 + 2 * n] = -p;
+        lower[3] = -Z::ONE;
+        for s in [1., 2.] {
+            lower[1] = Z::from(s - d);
+            lower[2 + n] = -s * p;
+            // With h=-d/s, the original lower panel rounds 1/(1+h)
+            // to 1-h+h². Preserve its documented h² term (#1475).
+            let panel = work.compute_for_turbo(&lower, &mut inv).unwrap();
+            let bound = 8. * f64::EPSILON + (d / s).powi(2);
+            assert!((panel - p * d).norm() <= bound * (p * d).norm());
+            assert!((inv[n] * d + 1.).norm() <= bound);
+            assert!((panel * inv[n] + p).norm() <= 8. * f64::EPSILON * p.norm());
+        }
+
+        // A shrinking local sum alone is insufficient. The positive
+        // real neighbor already meets the cofactor bound in colmat.
+        lower[1] = Z::from(1. + d);
+        lower[2 + n] = -p;
+        let pf = work.compute(&lower, &mut inv).unwrap();
+        assert!((pf + p * d).norm() <= 8. * f64::EPSILON * (p * d).norm());
+        assert!((inv[n] * d - 1.).norm() <= 8. * f64::EPSILON);
+
+        let q = Z::new(1., 4.);
+        lower[1] = q - d;
+        lower[2 + n] = -Z::new(-71., 39.);
+        assert!(work.compute_for_turbo(&lower, &mut inv).is_ok());
+        assert!(matches!(
+            work.compute(&lower, &mut inv),
+            Err(PfaffianError::NumericalFailure)
+        ));
+        // No exact quotient after one lane moves by one representable step.
+        lower[2 + n].re = 71_f64.next_up();
+        assert!(work.compute(&lower, &mut inv).is_ok());
+    }
 
     #[test]
     fn real_and_complex_inverse_residuals_across_panel_boundaries() {

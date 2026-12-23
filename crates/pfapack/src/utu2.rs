@@ -495,9 +495,29 @@ fn shifted_step<T: BlasScalar>(
     pivot: T,
     divide: fn(T, T) -> T,
 ) -> Option<T> {
-    if lanes_below(previous, f64::MIN_POSITIVE)
-        && prev_num.scale_components() != [0., 0.]
-        && lanes_below(prev_num, 8.)
+    if !lanes_below(previous, f64::MIN_POSITIVE) || prev_num.scale_components() == [0., 0.] {
+        return None;
+    }
+    // A large edge can restore a quotient that rounded all the way
+    // to zero. For a zero RHS, multiply the original numerator first.
+    if rhs.scale_components() == [0., 0.]
+        && exceeds_one(edge)
+        && prev_div.finite()
+        && !prev_div.can_amplify()
+        && prev_div.scale_components() != [0., 0.]
+    {
+        let product = prev_num * edge;
+        if product.finite() && !lanes_below(product, f64::MIN_POSITIVE) {
+            let raised = divide(product, prev_div);
+            if raised.finite() {
+                let next = divide(raised, pivot);
+                if next.finite() {
+                    return Some(next);
+                }
+            }
+        }
+    }
+    if lanes_below(prev_num, 8.)
         && lanes_below(rhs, 8.)
         // A small preceding pivot may already have recovered this
         // value from a rounded numerator (#1467). Only retry a
@@ -819,7 +839,10 @@ fn utu2inv_generic<T>(
     // the AVX2 path. A rounded product can become a normal value again
     // after division, so neither finiteness nor the final range suffices.
     let mut terms = Vec::new();
-    if n >= 4 && vt.iter().step_by(2).any(|x| x.can_amplify()) {
+    let amplified_edge = n >= 4
+        && vt.iter().step_by(2).copied().any(very_large)
+        && vt.iter().skip(1).step_by(2).copied().any(exceeds_one);
+    if n >= 4 && (amplified_edge || vt.iter().step_by(2).any(|x| x.can_amplify())) {
         let tiny_edge = vt
             .iter()
             .skip(1)
@@ -831,7 +854,7 @@ fn utu2inv_generic<T>(
                 .iter()
                 .fold(false, |found, &x| found | crate::range::tiny_factor(x))
         };
-        if tiny_edge || tiny_entry() {
+        if amplified_edge || tiny_edge || tiny_entry() {
             let divide = fsz.unwrap_or(if c_real {
                 T::julia_div
             } else {

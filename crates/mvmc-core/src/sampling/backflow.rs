@@ -395,9 +395,70 @@ fn backflow_log_acceptance_matches_c_boundaries() {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/support/backflow_weak_trial.rs"]
+mod weak_trial;
+
+#[cfg(test)]
 mod transaction_tests {
     use super::*;
     use Evaluation::*;
+
+    #[test]
+    fn backflow_two_sector_first_hop_rejects_the_c_order_weak_trial() {
+        use weak_trial::{two_sectors, H, HOP, NEW, OLD};
+
+        let data = two_sectors();
+        crate::validation::validate_phys_cal(&data).unwrap();
+        assert_eq!(backflow::trial_mode(&data), Skew);
+        let overlap = |idx: &[i64], num: &[i64], mode, expected: f64| {
+            let ip = backflow::occupied_range(&data, idx, num, false, mode, 0..2, None).unwrap();
+            // The skew overlap is one ulp of the individual sector terms.
+            // A relative bound on the remainder distinguishes it from zero.
+            assert!(
+                (ip - expected).norm() <= 8. * f64::EPSILON * expected.abs(),
+                "{mode:?}: {ip}"
+            );
+        };
+        overlap(&OLD, &[1, 1, 0, 0, 1, 0, 1, 0], Prepare, -2. * H);
+        let num = [1, 1, 0, 0, 0, 0, 1, 1];
+        // Upper ZSKPFA leaves -2h(3+h) in sector zero. With +6h the
+        // trial ratio squared is h². A premature LU would instead give 9/4.
+        overlap(&NEW, &num, Skew, -2. * H * H);
+        overlap(&NEW, &num, Prepare, 3. * H);
+
+        // Fixed-file PhysCal initializes a clone before placing the electrons.
+        let mut rng = sfmt19937::Sfmt19937Rng::new(data.modpara.rnd_seed as u32);
+        mvmc_expert_parsers::utils::parameter_init::init_parameter(&mut data.clone(), &mut rng)
+            .unwrap();
+        assert_eq!(rng.words_consumed(), 16);
+        let mut state = crate::run::state_from_data(&data).unwrap();
+        trace::start();
+        let result = sample(&data, &mut state, &mut rng, &crate::SingleProcessReducer);
+        let events = trace::finish();
+        let stats = result.unwrap();
+        let words: Vec<_> = events
+            .iter()
+            .filter(|e| e[0] == 9)
+            .map(|e| e[1] as u32)
+            .collect();
+        assert_eq!(
+            words.first_chunk::<4>().unwrap().map(|x| i64::from(x % 4)),
+            OLD
+        );
+        assert_eq!(&words[4..8], &HOP);
+        assert_eq!(
+            events.iter().find(|e| e[0] == 1).unwrap(),
+            &[1, 1, 0, 3, 1, 0]
+        );
+        // A full NVMCInterval=1 includes three further rejected proposals.
+        assert_eq!((stats.accepted, stats.saved), (0, 1));
+        assert_eq!(&state.electron_config.counter[..2], &[4, 0]);
+        assert_eq!(state.electron_config.ele_idx, OLD);
+        assert_eq!(rng.words_consumed(), 40);
+        let mut next = [0];
+        rng.dump_rand32(&mut next);
+        assert_eq!(next, [4_137_087_003]);
+    }
 
     #[test]
     fn prepared_log_reverses_a_near_node_decision_with_the_original_draw() {

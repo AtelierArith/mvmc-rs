@@ -1,7 +1,8 @@
 //! Complex quotients near the upper limit of binary64 (#1455, #1458, #1514).
 //!
 //! An edge can amplify a normal pivot's reciprocal to the same boundary
-//! as a subnormal pivot. Retain product residuals only near that boundary.
+//! as a subnormal pivot. Product residuals also certify a cancelling
+//! two-product numerator in an isolated rank-two update (#1521).
 
 use super::*;
 
@@ -31,12 +32,12 @@ impl Pivot for Complex<f32> {
     fn pivot_product(
         self,
         edge: Self,
-        _unit: Self,
-        _pivot: Self,
+        unit: Self,
+        pivot: Self,
         rhs: Self,
         next: Self,
     ) -> (Self, Option<Self>) {
-        let p = self * edge;
+        let p = amplified_product(self, edge, unit, pivot, rhs);
         let corrected = if at_product_limit(p, rhs, next) {
             let widen = |z: Self| rc(f64::from(z.re), f64::from(z.im));
             wide_product::<true>(widen(self), widen(edge), widen(next)).map(|z| Self {
@@ -68,7 +69,7 @@ impl Pivot for Complex {
         rhs: Self,
         next: Self,
     ) -> (Self, Option<Self>) {
-        let p = self * edge;
+        let p = amplified_product(self, edge, unit, pivot, rhs);
         // A normal denominator near the quotient limit implies
         // |edge/pivot|_inf >= 2^1021. Allow three more exponent bits
         // for the reciprocal, rotation and final power-of-two divisor.
@@ -84,6 +85,32 @@ impl Pivot for Complex {
             boundary_product(self, edge, unit, pivot, rhs, next)
         }
     }
+}
+
+/// The previous quotient can underflow before a large edge restores
+/// it to normal range. Keep the original numerator through the adjacent
+/// solve step. For a zero RHS the multiplication can precede division.
+#[inline(always)]
+fn amplified_product<T: PfScalar>(previous: T, edge: T, unit: T, pivot: T, rhs: T) -> T {
+    let min_normal = T::Real::MIN_NORMAL.into();
+    if !unit.is_zero()
+        && previous.max_component() < min_normal
+        && rhs.is_zero()
+        && edge.max_component() > 1.
+    {
+        let numerator = unit * edge;
+        if numerator.finite()
+            && numerator.max_component() >= min_normal
+            && pivot.finite()
+            && !pivot.is_zero()
+        {
+            let restored = numerator / pivot;
+            if restored.finite() {
+                return restored;
+            }
+        }
+    }
+    previous * edge
 }
 
 #[inline(never)]
@@ -191,6 +218,61 @@ fn two_sum(a: f64, b: f64) -> Sum {
         value,
         error: (a - (value - r)) + (b - r),
     }
+}
+
+/// Exact component of A B + X Y. Reject a lost bit anywhere in
+/// the residual, including the final correction. Separate arguments
+/// avoid placing a variable-indexed array in CUDA local memory.
+#[inline(never)]
+fn exact_four(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Option<f64> {
+    let combine = |a, b| {
+        let s = two_sum(a, b);
+        (s.error == 0.).then_some(s.value)
+    };
+    let mut value = 0.;
+    let mut tail = 0.;
+    let mut add = |(u, v): (f64, f64)| {
+        if u == 0. || v == 0. {
+            return Some(());
+        }
+        let p = u * v;
+        if !p.is_finite() || p == 0. {
+            return None;
+        }
+        let error = fma(u, v, -p);
+        // The bottom bit of a 106-bit product can fall below a
+        // subnormal. Raising even the smallest nonzero rounded product
+        // by 106 bits makes its residual representable. Reject a lost
+        // bit instead of mistaking underflow for exact cancellation.
+        if p.abs() < f64::MIN_POSITIVE * (1_u64 << (f64::MANTISSA_DIGITS + 1)) as f64 {
+            const LIFT: f64 = (1_u128 << (2 * f64::MANTISSA_DIGITS)) as f64;
+            if error * LIFT != fma(u * LIFT, v, -p * LIFT) {
+                return None;
+            }
+        }
+        let sum = two_sum(value, p);
+        tail = combine(tail, error)?;
+        tail = combine(tail, sum.error)?;
+        value = sum.value;
+        Some(())
+    };
+    add(a)?;
+    add(b)?;
+    add(c)?;
+    add(d)?;
+    combine(value, tail)
+}
+
+#[inline(always)]
+pub(super) fn exact_pair(a: Complex, b: Complex, x: Complex, y: Complex) -> Option<Complex> {
+    let re = exact_four((a.re, b.re), (-a.im, b.im), (x.re, y.re), (-x.im, y.im))?;
+    let im = exact_four((a.re, b.im), (a.im, b.re), (x.re, y.im), (x.im, y.re))?;
+    Some(rc(re, im))
+}
+
+#[inline(always)]
+pub(super) fn exact_dot(a: Complex, b: Complex) -> Option<f64> {
+    exact_four((a.re, b.re), (a.im, b.im), (0., 0.), (0., 0.))
 }
 
 #[inline(always)]

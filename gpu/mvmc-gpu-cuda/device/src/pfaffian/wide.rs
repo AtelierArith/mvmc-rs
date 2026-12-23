@@ -58,8 +58,9 @@ impl Layout<f64> for Wide {
     }
 
     #[inline(always)]
-    unsafe fn update(plane: Plane<f64>, s: Scratch<f64>, k: i32, alpha: f64) {
+    unsafe fn update(plane: Plane<f64>, s: Scratch<f64>, k: i32, reciprocal: Option<f64>) {
         let Plane { a, n, .. } = plane;
+        let alpha = reciprocal.unwrap_or(1.);
         let xs = s.vt;
         let ys = xs.at(n);
         let t1s = ys.at(n);

@@ -138,6 +138,19 @@ The antiperiodic BackFlow fixture covers the signed bond and translation
 maps together for four translated sectors. The wider resident translation
 sign audit is tracked in [#730](https://github.com/AtelierArith/mvmc-rs/issues/730).
 
+A [two-sector test](../tests/support/backflow_weak_trial.rs) isolates
+the effect of pivot order on one acceptance decision. With SFMT seed
+252758, words 20 through 23 select the electron, spin, destination and
+draw. The resident test replays them in a five-word packet with the
+unused fourth word set to zero. Write `h = ulp(3) = 2⁻⁵¹`. The starting
+overlap is `−6h + 4h = −2h`. On the CPU the upper skew trial gives
+`−2h(3+h) + 6h = −2h²`. Its squared ratio `h²` rejects the hop at
+the supplied draw of about 0.69244. The resident lower-first trial
+gives `−3h + 6h = 3h`. Its squared ratio is 9/4 and the hop is
+accepted. Using the prepared LU value for the first CPU test would
+also accept the hop. Preserve both trial orders and check the first
+decision before comparing any later configurations.
+
 Run the device tests on a CUDA host with
 
 ```sh

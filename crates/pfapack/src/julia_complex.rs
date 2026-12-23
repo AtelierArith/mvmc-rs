@@ -136,7 +136,7 @@ pub fn binary_step(divisor: Complex64, edge: Complex64, pivot: Complex64) -> Opt
     range_quotient(ratio, divisor)
 }
 
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let sum = a + b;
     let r = sum - a;
     (sum, (a - (sum - r)) + (b - r))

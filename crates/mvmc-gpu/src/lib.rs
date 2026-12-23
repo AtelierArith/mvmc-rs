@@ -290,7 +290,19 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             status: Vec::new(),
         });
     }
-    let (mut pf, mut inv, mut status) = backend.run(planes.to_vec(), n, count)?;
+    let mut data = planes.to_vec();
+    let mut bridges = Vec::new();
+    if T::IS_COMPLEX {
+        for (i, a) in data.chunks_exact_mut(n * n).enumerate() {
+            if let Some(scale) = pfapack::range::BridgeScale::lift(n, a) {
+                bridges.push((i, scale));
+            }
+        }
+    }
+    let (mut pf, mut inv, mut status) = backend.run(data, n, count)?;
+    for (i, scale) in bridges {
+        scale.restore(&mut inv[i * n * n..][..n * n]);
+    }
     // A bounded pivot can recover a finite Pfaffian even when its
     // inverse exceeds the representable range (#1438).
     for (i, (plane, outcome)) in inv.chunks_exact_mut(n * n).zip(&mut status).enumerate() {
@@ -324,6 +336,19 @@ pub fn pfaffian_inverse_batched<T: PfScalar>(
             }
         }
         backend.retry_growth(input, n, &mut pf[i], plane, outcome)?;
+        if T::IS_COMPLEX
+            && (*outcome == PlaneStatus::NonFinite
+                || matches!(*outcome, PlaneStatus::ZeroPivot { row } if row % 2 == 1))
+        {
+            if let Some(value) =
+                pfapack::range::InverseSupport::from_upper(n, |r, c| input[r + c * n])
+                    .and_then(|s| s.overflowing_inverse_pfaffian())
+            {
+                *outcome = PlaneStatus::NonFinite;
+                pf[i] = T::from_parts(value.re, value.im);
+                plane.fill(T::ZERO);
+            }
+        }
     }
     Ok(BatchedPfaffian {
         n,

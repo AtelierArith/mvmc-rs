@@ -20,6 +20,19 @@ pub(super) fn tiny_edge<T: PfScalar>(x: T) -> bool {
     y > 0.0 && y < small::<T>()
 }
 
+/// A finite reciprocal does not guarantee that C P + X Y retains
+/// a one-ulp perturbation. Raise both sides of X/P by the same power
+/// of two. Even the smallest subnormal becomes normal, and neither
+/// scaled component can reach one.
+#[inline(always)]
+pub(super) fn raise_tiny_pair<T: PfScalar>(x: T, p: T) -> Option<(T, T)> {
+    if !tiny_edge(x) || !tiny_edge(p) {
+        return None;
+    }
+    let scale = T::from_real(1.0 / small::<T>());
+    Some((x * scale, p * scale))
+}
+
 // Up to 1024 rows. Low raises a row and high shrinks it. Membership
 // in both is reserved for the double raise beside a large leaf.
 // Store the signed shifts in the temporary seed bitset. The batched

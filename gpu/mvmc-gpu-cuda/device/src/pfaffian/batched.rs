@@ -11,6 +11,9 @@ use support::Support;
 
 #[path = "growth.rs"]
 mod growth;
+#[path = "isolated.rs"]
+mod isolated;
+pub(super) use isolated::{cancelling_pfaffian, sensitive_inverse};
 #[path = "probes.rs"]
 pub(crate) mod probes;
 #[path = "wide.rs"]
@@ -41,18 +44,54 @@ struct Scratch<T: PfScalar> {
 
 trait Layout<T: PfScalar> {
     const TILED: bool = false;
+    const EXACT_RATIOS: bool = false;
     unsafe fn scratch(n: i32) -> Scratch<T>;
 
     /// Only lane zero consumes the returned row.
     unsafe fn reduce(s: Scratch<T>, score: T::Real, row: i32) -> i32;
-    unsafe fn update(plane: Plane<T>, s: Scratch<T>, k: i32, alpha: T);
+    unsafe fn update(plane: Plane<T>, s: Scratch<T>, k: i32, reciprocal: Option<T>);
     /// Return this lane's nonfinite flag while writing the product.
     unsafe fn product(plane: Plane<T>, s: Scratch<T>) -> bool;
 }
 
 struct Generic<const EXACT_RATIOS: bool = false>;
 
+struct Attempt {
+    retry: bool,
+    reflected: bool,
+}
+
+#[inline(always)]
+fn isolated_update<T: PfScalar>(c: T, p: T, x: T, y: T, first: bool, add: T, sub: T) -> T {
+    let (term, other) = if first { (add, sub) } else { (sub, add) };
+    let ordinary = (c + add) - sub;
+    if !term.finite() {
+        return ordinary;
+    }
+    let binary = x.binary_axis();
+    if let Some(q) = y.isolated_ratio(p, binary) {
+        let exact = x * q;
+        if q.product_in_range(exact) {
+            return if first {
+                (c + exact) - sub
+            } else {
+                (c + add) - exact
+            };
+        }
+    } else if other.is_zero()
+        && (x.axial() || c.axial() || y.axial() || p.axial())
+        && ordinary.max_component() < c.max_component().min(term.max_component())
+    {
+        let (x, p) = equilibrate::raise_tiny_pair(x, p).unwrap_or((x, p));
+        return c
+            .reflected_update(if first { x } else { -x }, y, p)
+            .unwrap_or(ordinary);
+    }
+    ordinary
+}
+
 impl<T: PfScalar, const EXACT_RATIOS: bool> Layout<T> for Generic<EXACT_RATIOS> {
+    const EXACT_RATIOS: bool = EXACT_RATIOS;
     #[inline(always)]
     unsafe fn scratch(n: i32) -> Scratch<T> {
         let vt = dynamic_shared::<T>();
@@ -93,8 +132,9 @@ impl<T: PfScalar, const EXACT_RATIOS: bool> Layout<T> for Generic<EXACT_RATIOS> 
     }
 
     #[inline(always)]
-    unsafe fn update(plane: Plane<T>, _: Scratch<T>, k: i32, alpha: T) {
+    unsafe fn update(plane: Plane<T>, s: Scratch<T>, k: i32, reciprocal: Option<T>) {
         let Plane { a, n, .. } = plane;
+        let alpha = reciprocal.unwrap_or(T::ONE);
         let x = a.at((k + 1) * n);
         let y = a.at(k * n);
         for (_, i, j) in plane_cells(k) {
@@ -109,30 +149,32 @@ impl<T: PfScalar, const EXACT_RATIOS: bool> Layout<T> for Generic<EXACT_RATIOS> 
                 let yi = *y.at(i);
                 let t1 = alpha * yj;
                 let t2 = alpha * xj;
-                let mut add = if t1.finite() {
+                let add = if t1.finite() {
                     xi * t1
                 } else {
                     (alpha * xi) * yj
                 };
-                let mut sub = yi * t2;
+                let sub = yi * t2;
+                let c = a.at(i + j * n);
                 // A zero in either vector may leave one ratio isolated.
                 // If both terms contribute they can cancel each other's
                 // rounding, even beside a repaired cell (#1478).
                 if EXACT_RATIOS {
                     let first = !(xi.is_zero() || yj.is_zero());
                     let second = !(xj.is_zero() || yi.is_zero());
-                    if first != second {
+                    // Match pfapack::ltl::update_columns (#1444). When Y/p
+                    // overflows, preserve the rounded cancellation against
+                    // (X/p)*Y. A tiny pivot can instead lose X itself.
+                    if first != second && (t1.finite() || equilibrate::tiny_edge(*x.at(k))) {
+                        // A directly normalized X is already X/p. Certify the
+                        // original ratio with the saved numerator and pivot.
+                        let raw = if reciprocal.is_some() { x } else { s.vt };
+                        let factor = *raw.at(if first { i } else { j });
                         let value = if first { yj } else { yi };
-                        if let Some(scale) = value.axis_ratio(*x.at(k)) {
-                            if first && add.finite() {
-                                add = xi * scale;
-                            } else if second && sub.finite() {
-                                sub = xj * scale;
-                            }
-                        }
+                        *c = isolated_update(*c, *raw.at(k), factor, value, first, add, sub);
+                        continue;
                     }
                 }
-                let c = a.at(i + j * n);
                 *c = (*c + add) - sub;
             }
         }
@@ -196,34 +238,40 @@ impl<T: PfScalar> Plane<T> {
     }
 
     /// A subnormal pivot can overflow its reciprocal even though pivot
-    /// selection bounds X/p. In that case normalize X directly (#1441).
+    /// selection bounds X/p. Normalize X directly and return None in that case.
     /// An exact common power of two keeps even the smallest components
     /// normal through Smith division. The pivot is uniform across the block.
     #[inline(always)]
-    unsafe fn column_scale(x: *mut T, k: i32) -> T {
+    unsafe fn column_scale<L: Layout<T>>(x: *mut T, k: i32, s: Scratch<T>) -> Option<T> {
         let pivot = *x.at(k);
         let alpha = T::ONE / pivot;
         if pivot.score() < T::Real::MIN_NORMAL && !alpha.finite() {
             let scale = T::from_real(1.0 / T::Real::MIN_NORMAL.into());
             let denominator = pivot * scale;
+            // The tridiagonal scratch is free until the solve. Keep the
+            // same exact shift on both sides of X/p for isolated updates.
+            if L::EXACT_RATIOS && tid() == 0 {
+                *s.vt.at(k) = denominator;
+            }
             for i in block_range(0, k) {
-                *x.at(i) = (*x.at(i) * scale) / denominator;
+                let numerator = *x.at(i) * scale;
+                if L::EXACT_RATIOS {
+                    *s.vt.at(i) = numerator;
+                }
+                *x.at(i) = numerator / denominator;
             }
             sync();
-            T::ONE
+            None
         } else {
-            alpha
+            Some(alpha)
         }
     }
 
     /// Descending SKTF2. The first zero column gives the 1-based INFO row.
     unsafe fn factor<L: Layout<T>>(self, s: Scratch<T>) -> i32 {
         let pivot = shared!(batch_pivot, i32);
-        let Self { a, n, .. } = self;
-        let mut info = 0;
-        for column in (1..n).rev() {
+        self.factor_with::<L>(s, |x, column| {
             let k = column - 1;
-            let x = a.at(column * n);
             let mut best = T::Real::BELOW;
             let mut row = i32::MAX;
             for j in block_range(0, column) {
@@ -253,7 +301,26 @@ impl<T: PfScalar> Plane<T> {
                 }
             }
             sync();
-            let p = *pivot;
+            Some(*pivot)
+        })
+    }
+
+    /// A selector returning `None` aborts the factorization. `Some(-1)`
+    /// records a zero column, which may still separate invertible blocks.
+    #[inline(always)]
+    unsafe fn factor_with<L: Layout<T>>(
+        self,
+        s: Scratch<T>,
+        select: impl Fn(*mut T, i32) -> Option<i32>,
+    ) -> i32 {
+        let Self { a, n, .. } = self;
+        let mut info = 0;
+        for column in (1..n).rev() {
+            let k = column - 1;
+            let x = a.at(column * n);
+            let Some(p) = select(x, column) else {
+                return -2;
+            };
             if p < 0 {
                 if info == 0 {
                     info = column;
@@ -264,8 +331,8 @@ impl<T: PfScalar> Plane<T> {
                 self.permute_upper(k, p);
             }
             if k >= 1 {
-                let alpha = Self::column_scale(x, k);
-                L::update(self, s, k, alpha);
+                let reciprocal = Self::column_scale::<L>(x, k, s);
+                L::update(self, s, k, reciprocal);
             }
         }
         sync();
@@ -436,19 +503,36 @@ impl<T: PfScalar> Plane<T> {
     /// M^T C with the pivot sequence applied to both output indices.
     #[inline(always)]
     unsafe fn full_product(self, idx: *const i32) -> bool {
-        let Self { a, w, out, n, .. } = self;
+        let Self { out, n, .. } = self;
         let mut bad = false;
         for (i, r, c) in plane_cells(n) {
             let ir = *idx.at(r);
             let ic = *idx.at(c);
-            let mut acc = T::ZERO;
-            for k in 0..=ir {
-                acc = acc + *w.at(k + ir * n) * *a.at(k + ic * n);
-            }
+            let acc = self.inverse_entry(ir, ic);
             bad |= !acc.finite();
             *out.at(i) = acc;
         }
         bad
+    }
+
+    #[inline(always)]
+    unsafe fn inverse_entry(self, row: i32, col: i32) -> T {
+        let Self { a, w, n, .. } = self;
+        let mut acc = T::ZERO;
+        for k in 0..=row {
+            acc = acc + *w.at(k + row * n) * *a.at(k + col * n);
+        }
+        acc
+    }
+
+    #[inline(always)]
+    unsafe fn compose(self, s: Scratch<T>) {
+        for i in 0..self.n {
+            *s.idx.at(i) = i;
+        }
+        for j in 0..self.n {
+            swap_cell(s.idx.at(j), s.idx.at(*s.piv.at(j)));
+        }
     }
 
     #[inline(always)]
@@ -498,42 +582,89 @@ impl<T: PfScalar> Plane<T> {
         }
     }
 
-    /// Return false to retry factor growth or a failed alternate ordering
-    /// from the original upper triangle retained in W.
+    /// A retry needs the upper triangle in W. Restore the caller's order
+    /// only after all growth, support and scaling recovery has finished.
     #[inline(always)]
-    unsafe fn attempt<L: Layout<T>, const RETRY: bool>(self, forced: *mut i16) -> bool {
+    unsafe fn attempt<L: Layout<T>, const RETRY: bool>(
+        self,
+        forced: *mut i16,
+        overflow: bool,
+        chain: isolated::Minor,
+    ) -> Attempt {
         let status = shared!(batch_status, i32);
         let s = L::scratch(self.n);
         for i in block_range(0, self.n) {
             *s.piv.at(i) = i;
         }
-        let input = if RETRY || self.n < 4 || self.n & 1 != 0 {
+        let singular_chain = chain.range == IsolatedRange::Singular;
+        let mut reflected = !RETRY
+            && L::EXACT_RATIOS
+            && !singular_chain
+            && chain.end == 0
+            && (chain != isolated::Minor::default()
+                || isolated::sensitive::<T, false>(self.a, self.n, self.n - 4, true));
+        if reflected {
+            self.reflect_upper(true);
+        }
+        let mut input = if RETRY || singular_chain || self.n < 4 || self.n & 1 != 0 {
             sync();
             Support::Dense
         } else {
-            growth::prepare_input(self.a, self.w, self.n, forced)
+            growth::prepare_input(self.a, self.w, self.n, forced, L::EXACT_RATIOS)
         };
+        let info = loop {
+            let info = self.factor::<L>(s);
+            if !reflected || info == 0 {
+                break info;
+            }
+            // A zero column reports its position in the original order.
+            // Repeat with the original, unscaled upper triangle.
+            for i in block_range(0, self.n) {
+                *s.piv.at(i) = i;
+            }
+            self.reflect_upper(false);
+            reflected = false;
+            input = Support::Dense;
+        };
+        // A cut made to isolate a quartet is not an input
+        // separator. Keep the finite Pfaffian on either overflow path.
+        let separator = info != 0 && chain.end == 0;
         let reversed = matches!(input, Support::Reversed | Support::BalancedReversed);
         let balanced = matches!(input, Support::Balanced | Support::BalancedReversed);
         let preserved = T::Real::MAX_EXPONENT == f64::MAX_EXP
             && matches!(input, Support::Preserved | Support::Reversed);
-        let info = self.factor::<L>(s);
         if tid() == 0 {
-            *status = self.factor_status::<RETRY>(s.piv, info, preserved, s.idx);
+            *status = if singular_chain {
+                *self.pf = T::ZERO;
+                isolated::singular_column(s.piv, self.n, chain)
+            } else {
+                self.factor_status::<RETRY>(s.piv, info, preserved, s.idx)
+            };
             *self.status = *status;
         }
         sync();
         if (preserved && reversed && *status != 0)
             || (preserved && growth::factor_overflow(self.a, self.n))
         {
-            return false;
+            return Attempt {
+                retry: true,
+                reflected,
+            };
         }
-        if *status != 0 || input == Support::Singular {
+        if *status != 0 || input == Support::Singular || overflow {
             if *status == 0 && tid() == 0 {
+                // Match retry_inverse. Only separator recovery clears
+                // a finite Pfaffian on an unrepresentable inverse.
+                if overflow && separator {
+                    *self.pf = T::ZERO;
+                }
                 *self.status = -1;
             }
             self.clear_inverse();
-            return true;
+            return Attempt {
+                retry: false,
+                reflected: false,
+            };
         }
 
         // Keep INFO and the factorization's zero/nonfinite checks.
@@ -543,7 +674,10 @@ impl<T: PfScalar> Plane<T> {
                 if tid() == 0 {
                     *self.pf = pf;
                 }
-                return true;
+                return Attempt {
+                    retry: false,
+                    reflected,
+                };
             }
             // An early range check may skip the solve's final vote.
             // Finish reading the descriptor before W is cleared.
@@ -553,12 +687,7 @@ impl<T: PfScalar> Plane<T> {
         self.solve::<false>(s.vt);
         // Compose pivots in ascending order while the other lanes finish C.
         if tid() == 0 {
-            for i in 0..self.n {
-                *s.idx.at(i) = i;
-            }
-            for j in 0..self.n {
-                swap_cell(s.idx.at(j), s.idx.at(*s.piv.at(j)));
-            }
+            self.compose(s);
             if L::TILED && self.n & 63 == 0 {
                 // Reuse the completed pivot list for the inverse permutation.
                 for r in 0..self.n {
@@ -577,7 +706,7 @@ impl<T: PfScalar> Plane<T> {
                 status,
                 n,
             } = self;
-            Self::retry_inverse(a, w, out, pf, status, n, s.vt, s.idx, info != 0);
+            Self::retry_inverse(a, w, out, pf, status, n, s.vt, s.idx, separator);
         }
         if reversed {
             sync();
@@ -596,13 +725,44 @@ impl<T: PfScalar> Plane<T> {
             }
             self.clear_inverse();
         }
-        true
+        Attempt {
+            retry: false,
+            reflected,
+        }
     }
 
     #[inline(always)]
     unsafe fn reference<L: Layout<T>>(self) {
+        if let Some((pf, info)) = leaf::solve(self.a, self.out, self.n) {
+            if tid() == 0 {
+                *self.pf = pf;
+                *self.status = info;
+            }
+            if info != 0 {
+                self.clear_inverse();
+            }
+            return;
+        }
         let forced = shared!(batch_forced, [i16; 1024]).cast::<i16>();
-        if !self.attempt::<L, false>(forced) {
+        let minors = if L::EXACT_RATIOS {
+            isolated::zero_minors(self.a, self.n)
+        } else {
+            [isolated::Minor::default(); 2]
+        };
+        let overflow = minors[0].range == IsolatedRange::Overflow
+            || minors[1].range == IsolatedRange::Overflow;
+        let chain = isolated::paths(self.a, self.n, minors);
+        if let Some(pf) = isolated::overflow_pf(self.a, self.n, chain) {
+            if tid() == 0 {
+                *self.pf = pf;
+                *self.status = -1;
+            }
+            self.clear_inverse();
+            return;
+        }
+        let links = isolated::detach(self.a, self.n, chain);
+        let result = self.attempt::<L, false>(forced, overflow, chain);
+        if result.retry {
             let Self {
                 a,
                 w,
@@ -611,7 +771,18 @@ impl<T: PfScalar> Plane<T> {
                 status,
                 n,
             } = self;
-            growth::retry_growth::<T, L>(a, w, out, pf, status, n, forced);
+            growth::retry_growth::<T, L>(a, w, out, pf, status, n, forced, overflow, chain);
+        }
+        if result.reflected {
+            sync();
+            panel::reverse(self.out, self.n);
+        }
+        isolated::clear_minors(self.out, self.n, minors);
+        if chain.end != 0 && !isolated::reconnect(self.out, self.n, chain.end, links) {
+            if tid() == 0 {
+                *self.status = -1;
+            }
+            self.clear_inverse();
         }
     }
 }
@@ -619,29 +790,34 @@ impl<T: PfScalar> Plane<T> {
 impl<T: ResidentScalar> Plane<T> {
     /// Paired elimination starts at the opposite end. A rounded panel
     /// multiplier can destroy an exact cancellation or its tiny remainder.
-    /// Prefer the upper solve when an exact real or imaginary ratio
+    /// Prefer the upper solve when a proven isolated ratio
     /// makes an update smaller than both operands, or its terms are
     /// identical. The resulting pivot alone decides INFO.
     #[inline(always)]
-    unsafe fn axis_cancellation(self, yr: T, r: i32, k: i32) -> bool {
+    unsafe fn ratio_cancellation(self, yr: T, r: i32, k: i32) -> bool {
         let Self { a, n, .. } = self;
         if k < 2 || r >= k || k + 1 >= n || yr == T::ZERO {
             return false;
         }
         let x = a.at((k + 1) * n);
-        let Some(ratio) = yr.axis_ratio(*x.at(k)) else {
+        let Some(ratio) = yr.isolated_ratio(*x.at(k), true) else {
             return false;
         };
         let xr = *x.at(r);
         for s in 0..k {
             let xs = *x.at(s);
-            if r == s || xs == T::ZERO {
+            // We proposed both axial and complex ratios above. For the
+            // latter, check the binary scale on each candidate factor.
+            if r == s || xs == T::ZERO || (!ratio.axial() && !xs.binary_axis()) {
                 continue;
             }
             let c = *a.at(r.min(s) + r.max(s) * n);
             let ys = *a.at(s + k * n);
             if xr == T::ZERO || ys == T::ZERO {
                 let term = xs * ratio;
+                if !ratio.product_in_range(term) {
+                    continue;
+                }
                 let residual = if s < r { c + term } else { c - term };
                 if residual.max_component() < c.max_component().min(term.max_component()) {
                     return true;
@@ -691,8 +867,11 @@ impl<T: ResidentScalar> Plane<T> {
                     return false;
                 }
                 if sync_or(distant) {
+                    if isolated::zero_minors(a, n) != [isolated::Minor::default(); 2] {
+                        return false;
+                    }
                     let upper =
-                        plane_cells(n).any(|(i, j, k)| self.axis_cancellation(*a.at(i), j, k));
+                        plane_cells(n).any(|(i, j, k)| self.ratio_cancellation(*a.at(i), j, k));
                     if sync_or(upper) {
                         return false;
                     }

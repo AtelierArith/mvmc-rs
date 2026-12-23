@@ -218,17 +218,20 @@ impl<'a, T: PfScalar> Ops<'a, T> {
     }
 
     // Keep the tenferro broadcast products. Which term vanishes can
-    // differ even between two entries in the same column (#1478).
-    fn repair_isolated_products(
+    // differ even between two entries in the same column. Share the
+    // per-entry exactness proof with the scalar path (#1478, #1521).
+    fn repair_isolated_terms(
         k: usize,
         x: &Tensor,
         y: &Tensor,
         pivot: &Tensor,
-        add: &mut Tensor,
-        sub: &mut Tensor,
+        scaled_y: Option<&Tensor>,
+        [block, add, sub]: [&mut Tensor; 3],
+        pending: &mut Vec<(usize, pfapack::ltl::PairedEntry)>,
     ) -> R<()> {
         let x = x.as_slice::<Complex64>()?;
         let y = y.as_slice::<Complex64>()?;
+        let scaled_y = scaled_y.map(|v| v.as_slice::<Complex64>()).transpose()?;
         for (q, &p) in pivot.as_slice::<Complex64>()?.iter().enumerate() {
             let col = q * k..(q + 1) * k;
             let Some(ratios) = pfapack::ltl::IsolatedRank2::new(&x[col.clone()], &y[col], p) else {
@@ -237,12 +240,19 @@ impl<'a, T: PfScalar> Ops<'a, T> {
             // Shape [k, k, P], with the row index contiguous. The lower
             // triangle is reconstructed after the sum and subtraction.
             let plane = q * k * k..(q + 1) * k * k;
+            let c = &mut block.as_slice_mut::<Complex64>()?[plane.clone()];
+            if let Some(entry) = ratios.paired_entry(|i, j| c[i + j * k]) {
+                pending.push((q, entry));
+            }
             let a = &mut add.as_slice_mut::<Complex64>()?[plane.clone()];
             let b = &mut sub.as_slice_mut::<Complex64>()?[plane];
             for j in 1..k {
+                if scaled_y.is_some_and(|v| !v[q * k + j].is_finite()) && !ratios.tiny_pivot() {
+                    continue;
+                }
                 for i in 0..j {
                     let t = i + j * k;
-                    (a[t], b[t]) = ratios.products(i, j, a[t], b[t]);
+                    (c[t], a[t], b[t]) = ratios.terms(i, j, c[t], a[t], b[t]);
                 }
             }
         }
@@ -265,6 +275,17 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let mut info = Tensor::zeros(DType::F64, [p])?;
         let mut pivs: Vec<Option<Tensor>> = (0..n).map(|_| None).collect();
         pivs[n - 1] = Some(Tensor::full(DType::F64, [p], (n - 1) as f64)?);
+        let mut pending = Vec::new();
+        let mut coupled = Vec::new();
+        if n == 6 {
+            for (q, plane) in a.as_slice::<T>()?.as_chunks::<36>().0.iter().enumerate() {
+                if let Some(proof) =
+                    pfapack::ltl::CoupledMinors::from_upper(|i, j| plane[i + 6 * j])
+                {
+                    coupled.push((q, proof));
+                }
+            }
+        }
 
         for k0 in (1..n).rev() {
             let kk = k0 - 1;
@@ -308,7 +329,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 let tau = self.rs(tau, &[p])?;
                 let alpha = self.div(&one, &tau)?;
                 let x = self.sl(&a2, &[0, k0, 0], &[kk, k0 + 1, p])?;
-                let y = self.sl(&a2, &[0, kk, 0], &[kk, kk + 1, p])?;
+                let mut y = self.sl(&a2, &[0, kk, 0], &[kk, kk + 1, p])?;
                 let t1 = self.mul(&alpha, &y)?;
                 let mut t2 = self.mul(&alpha, &x)?;
                 let overflow = t1.as_slice::<T>()?.iter().any(|v| !v.finite());
@@ -322,24 +343,55 @@ impl<'a, T: PfScalar> Ops<'a, T> {
                 }
                 let t1j = self.rs(t1, &[kk, p])?;
                 let t2j = self.rs(t2, &[kk, p])?;
-                let blk = self.sl(&a2, &[0, 0, 0], &[kk, kk, p])?;
+                let mut blk = self.sl(&a2, &[0, 0, 0], &[kk, kk, p])?;
                 let mut xt = self.mul(&x, &t1j)?;
                 let mut yt = self.mul(&y, &t2j)?;
-                if T::IS_COMPLEX && kk > 1 {
-                    Self::repair_isolated_products(kk, &x, &y, &tau, &mut xt, &mut yt)?;
-                }
                 let xs = self.rs(t2j, &[kk, 1, p])?;
                 if overflow {
                     // Keep X_i * (alpha * Y_j) in every finite column.
                     // Moving alpha to X_i for the entire plane can erase a
                     // pivot even when only the unused Y_0 overflows (#1444).
                     let finite = self.is_finite(&t1j)?;
-                    let yj = self.rs(y, &[kk, p])?;
-                    let bounded = self.mul(&xs, &yj)?;
+                    y = self.rs(y, &[kk, p])?;
+                    let bounded = self.mul(&xs, &y)?;
                     xt = self.select(&finite, &xt, &bounded)?;
                 }
+                // Check the *finite* bounded products against the original
+                // X,Y,tau. A rounded X/tau alone cannot prove cancellation.
+                if T::IS_COMPLEX && kk > 1 {
+                    Self::repair_isolated_terms(
+                        kk,
+                        &x,
+                        &y,
+                        &tau,
+                        overflow.then_some(&t1j),
+                        [&mut blk, &mut xt, &mut yt],
+                        &mut pending,
+                    )?;
+                }
                 let acc = self.add(&blk, &xt)?;
-                let u = self.sub(&acc, &yt)?;
+                let mut u = self.sub(&acc, &yt)?;
+                if kk.is_multiple_of(2) && !pending.is_empty() {
+                    let data = u.as_slice_mut::<Complex64>()?;
+                    let rows = kp.as_slice::<f64>()?;
+                    for (q, entry) in pending.drain(..) {
+                        entry.restore(rows[q] as usize, &mut data[q * kk * kk..], kk);
+                    }
+                }
+                if kk >= 2 && !coupled.is_empty() {
+                    let data = u.as_slice_mut::<T>()?;
+                    let rows = kp.as_slice::<f64>()?;
+                    let pivots = tau.as_slice::<T>()?;
+                    for (q, proof) in &mut coupled {
+                        proof.restore(
+                            kk,
+                            rows[*q] as usize,
+                            pivots[*q],
+                            &mut data[*q * kk * kk..],
+                            kk,
+                        );
+                    }
+                }
 
                 let unew = self.skew_from_upper(&u)?;
                 let a3 = self.update(&a2, &unew, [0, 0, 0])?;
@@ -551,7 +603,7 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         // Reuse the tensor division and its storage. Unlike overflow, a
         // rounded-away product can leave a completely finite row (#1467).
         let divisors = pivot.as_slice::<T>()?;
-        if !divisors.iter().any(|d| d.can_amplify()) {
+        if tiny.is_empty() && !divisors.iter().any(|d| d.can_amplify()) {
             return Ok(result);
         }
         let edges = edge.as_slice::<T>()?;

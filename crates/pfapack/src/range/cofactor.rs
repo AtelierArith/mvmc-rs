@@ -15,6 +15,137 @@ pub(super) enum Evidence {
     Unknown,
 }
 
+// Remove each degree-one row and its forced partner. Only that partner
+// couples to the residual block, so its skew Schur update is zero.
+// None means every active vertex was paired.
+pub(super) fn residual<T: ScaleScalar>(
+    n: usize,
+    upper: impl Fn(usize, usize) -> T,
+    mut visit: impl FnMut(T, bool, usize, usize),
+) -> Option<Vec<bool>> {
+    let mut live = vec![true; n];
+    let complete = visit_forced_edges(n, upper, false, |x, odd, _, i, j| {
+        visit(x, odd, i, j);
+        live[i] = false;
+        live[j] = false;
+        true
+    });
+    (!complete).then_some(live)
+}
+
+pub(super) fn edge<T: ScaleScalar>(
+    upper: &impl Fn(usize, usize) -> T,
+    i: usize,
+    j: usize,
+) -> Complex64 {
+    let [a, b] = upper(i.min(j), i.max(j)).scale_components();
+    if i < j {
+        Complex64::new(a, b)
+    } else {
+        Complex64::new(-a, -b)
+    }
+}
+
+pub(super) fn overflows(d: Complex64, values: impl IntoIterator<Item = Complex64>) -> bool {
+    d != Complex64::ZERO
+        && values
+            .into_iter()
+            .any(|v| !crate::julia_complex::divide(v, d).is_finite())
+}
+
+const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
+// A four-cycle with one very small edge in each matching can lose
+// its determinant before division. Even when Pf rounds to zero we can
+// distinguish this from exact singularity using the scaled cofactors.
+#[cold]
+pub(super) fn cycle_overflow<T: ScaleScalar>(
+    upper: &impl Fn(usize, usize) -> T,
+) -> Option<Complex64> {
+    let entries = EDGES.map(|(i, j)| edge(upper, i, j));
+    let [a, b, c, d, e, f] = entries;
+    let z = Complex64::ZERO;
+    use crate::ltl::ratios::raised_numerator;
+    let pf = if a == z && f == z {
+        raised_numerator(c, -b, e, d)?
+    } else if b == z && e == z {
+        raised_numerator(a, c, d, f)?
+    } else if c == z && d == z {
+        raised_numerator(a, -b, e, f)?
+    } else {
+        return None;
+    };
+    let small = f64::MIN_POSITIVE.sqrt();
+    let up = small.recip();
+    let cofactors = entries
+        .into_iter()
+        .map(|v| v * up)
+        .filter(|v| v.is_finite());
+    overflows(pf, cofactors).then(|| pf * small)
+}
+
+pub(super) fn quartet<T: ScaleScalar>(
+    upper: &impl Fn(usize, usize) -> T,
+    rows: [usize; 4],
+) -> Option<([Complex64; 6], Complex64)> {
+    use crate::ltl::ratios::numerator;
+    let entries = EDGES.map(|(r, s)| edge(upper, rows[r], rows[s]));
+    let [a, b, c, d, e, f] = entries;
+    let z = Complex64::ZERO;
+    // Pf = af - be + cd. One missing edge leaves two products.
+    if entries.iter().any(|x| !x.is_finite()) || entries.iter().filter(|&&x| x == z).count() != 1 {
+        return None;
+    }
+    let pf = if a == z || f == z {
+        numerator(c, -b, e, d)?
+    } else if b == z || e == z {
+        numerator(a, c, d, f)?
+    } else {
+        numerator(a, -b, e, f)?
+    };
+    Some((entries, pf))
+}
+
+// A failed inverse can still have a representable, subnormal Pfaffian.
+// The caller has removed only forced units, each contributing a
+// sign or a quarter-turn. Return an exact residual determinant only
+// when it proves a true inverse overflow.
+pub(super) fn overflow_pf<T: ScaleScalar>(
+    upper: &impl Fn(usize, usize) -> T,
+    mut rows: impl Iterator<Item = usize>,
+    last: Option<usize>,
+) -> Option<Complex64> {
+    let rest = [rows.next()?, rows.next()?, rows.next()?, rows.next()?];
+    if rows.next().is_some() {
+        return None;
+    }
+    let (values, d) = quartet(upper, rest)?;
+    if !overflows(d, values) {
+        // If the last forced pair has a single connection t to row h,
+        // AB = I fixes its cross entries to t times row h up to a unit.
+        // Their cofactors are complementary edges not incident on h.
+        let j = last?;
+        let links = rest.map(|r| edge(upper, j, r));
+        let mut linked = (0..4).filter(|&i| links[i] != Complex64::ZERO);
+        let h = linked.next()?;
+        let t = links[h];
+        if linked.next().is_some()
+            || !crate::ltl::ratios::binary_axis(t)
+            || t.re.abs().max(t.im.abs()) <= 1.
+        {
+            return None;
+        }
+        let cross = EDGES
+            .into_iter()
+            .zip(values)
+            .filter_map(|((r, s), v)| (r != h && s != h && (t * v).is_finite()).then_some(t * v));
+        if !overflows(d, cross) {
+            return None;
+        }
+    }
+    Some(d)
+}
+
 // After removing forced pairs, an empty row or two rows related by
 // an exact quarter turn prove singularity of the remaining minor.
 // All comparisons here are input component copies and sign flips.
@@ -22,25 +153,16 @@ pub(super) fn inspect<T: ScaleScalar>(
     n: usize,
     upper: impl Fn(usize, usize) -> T + Copy,
 ) -> Evidence {
-    let mut live = vec![true; n];
     let mut e = 0;
-    if visit_forced_edges(n, upper, false, |x, _, _, i, j| {
-        e += exponent(x);
-        live[i] = false;
-        live[j] = false;
-        true
-    }) {
+    let Some(live) = residual(n, upper, |x, _, _, _| e += exponent(x)) else {
         return Evidence::Product(e);
-    }
+    };
     let row = |i, j| {
-        if i < j {
-            upper(i, j)
-        } else if i == j {
-            T::default()
+        if i == j {
+            [0.; 2]
         } else {
-            -upper(j, i)
+            edge(&upper, i, j).scale_components()
         }
-        .scale_components()
     };
     let rows = || (0..n).filter(|&i| live[i]);
     for i in rows() {

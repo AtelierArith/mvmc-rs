@@ -74,6 +74,7 @@ pub(crate) unsafe fn swap_cell<T: Copy>(x: *mut T, y: *mut T) {
 }
 
 mod batched;
+mod leaf;
 mod support;
 pub(crate) use batched::{body_c64, body_f64};
 pub(crate) use support::pfinv_finish_panel;

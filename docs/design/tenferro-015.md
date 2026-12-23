@@ -289,6 +289,28 @@ remain comparison methods in PfaPack tests and `benchmark/pfapack_compare`.
 The regression `three_hop_ratio_preserves_a_cancelling_pivot` exercises
 the measured ratio through the real and complex N-body paths.
 
+### Cancellation in the Pfaffian update (#1515, #1521)
+
+The [batched CPU path](../../crates/mvmc-gpu/src/tenferro_native.rs)
+keeps division, broadcast products, finite-column selection, addition
+and subtraction in tenferro. It borrows the contiguous complex lanes
+of the current tensors for the same
+[isolated-term check](../../crates/pfapack/src/ltl/ratios.rs) as
+scalar PfaPack. The inputs to that check include the original pivot
+and both unscaled columns. Once a ratio has rounded to zero, its
+product alone cannot distinguish a singular plane from a finite
+update or an out-of-range inverse. A zero in a column is necessary
+for this correction. Ordinary dense columns need no entrywise checks.
+
+The [combined CPU solver](../../crates/pfapack/src/faer_pfaffian.rs)
+continues to call colmat's `pfaffian_inverse`. The sampler retains the
+input for an upper-triangle retry when the panel result fails a
+sensitive local check. The
+[regression tests](../../crates/mvmc-gpu/tests/unit_pivot_ratio.rs)
+exercise both CPU providers against analytic deletion minors. See the
+[numerical policy](../NUMERICAL_COMPARISONS.md) for the pivot,
+scaling and trial acceptance controls on the CPU and GPU.
+
 ### CPU Green and Lanczos rows (#1528)
 
 The [row updates](../../crates/mvmc-core/src/observables/rows.rs) borrow
