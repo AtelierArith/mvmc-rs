@@ -353,7 +353,7 @@ fn fp32_rebuild_rounds_cycle_midpoints_and_their_neighbors() {
     ];
     for (kernel, lanes, phase) in [("pfinv_f32", 1, Z::ONE), ("pfinv_c32", 2, Z::I)] {
         let mut a = vec![Z::ZERO; 36 * cases.len()];
-        for (plane, &(u, z, g, row, h, _)) in a.chunks_exact_mut(36).zip(&cases) {
+        for (plane, &(u, z, g, row, h, _)) in a.as_chunks_mut::<36>().0.iter_mut().zip(&cases) {
             skew(plane, 6, 0, 1, phase);
             skew(plane, 6, 0, 5, phase * u);
             skew(plane, 6, 1, 2, Z::from(g));
