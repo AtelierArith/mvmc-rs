@@ -40,12 +40,14 @@ pub use fsz_green::{green_func2_fsz, green_func2_fsz_complex, green_func2_fsz_re
 mod fsz_measurements;
 mod green_measurements;
 mod lanczos_nodal;
+mod rows;
 mod third_power;
 pub use fsz_measurements::{
     calculate_green_func_fsz, calculate_green_func_fsz_timed, weight_average_green_func_fsz,
 };
 pub(crate) use green_measurements::ordinary_green_values;
 pub(crate) use lanczos_nodal::NodalContext;
+pub(crate) use rows::{accumulate_row, store_and_accumulate_row};
 
 /// C GreenFunc1/2 apply the rightmost hop first to a copy of the saved fields.
 fn with_rbm_hops(

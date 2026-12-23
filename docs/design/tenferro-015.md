@@ -289,6 +289,61 @@ remain comparison methods in PfaPack tests and `benchmark/pfapack_compare`.
 The regression `three_hop_ratio_preserves_a_cancelling_pivot` exercises
 the measured ratio through the real and complex N-body paths.
 
+### CPU Green and Lanczos rows (#1528)
+
+The [row updates](../../crates/mvmc-core/src/observables/rows.rs) borrow
+the complex source and sum as pairs of real lanes. The shared serial engine
+runs `axpby_read_into_accum` with FP64 coefficients `weight` and `1`.
+This keeps the two components independent when either is infinite. Even
+a zero weight must multiply the input, since `0 × Inf` gives NaN.
+The lock covers a single row update. Green functions, factored products,
+sample order, worker scheduling and the FSZ timer boundaries are unchanged.
+
+One-body and direct Green rows save the latest unweighted sample and
+accumulate the weighted row. Starting at **2,048 complex entries** the
+code uses a slice copy followed by tenferro. Shorter rows use one indexed
+loop. N-body and the three Lanczos sums update the common prefix without
+a local copy. These use tenferro from **32,768 complex entries**. The
+release build still paid 6.7–8.3% for those two isolated additions at that
+width. The threshold keeps tenferro on large rows while avoiding the
+33–41% overhead measured at 8,192 entries.
+
+The table gives median paired time ratios (tenferro / scalar) on
+Linux x86_64, Xeon E5-2699 v3, rustc 1.99.1, tenferro-cpu 0.15.1.
+Each cell lists `test-fast` then `release` (thin LTO). The scalar
+controls are the loops at `ca852f41` over slices. Save and weighted use
+`w = 0.75`. Unit adds the input directly. The tenferro measurements
+include view setup and the engine lock, plus a slice copy for Save.
+Pin one thread to CPU 12, alternate the order for 31 pairs, and warm
+each variant eight times before timing
+`(1_048_576 / n).clamp(8, 8192)` calls on reused arrays. Use input
+`((i % 11) / 8 − 7/8, (i % 19) / 16 − 1/2)` in binary64 and start
+the total at zero.
+
+| Complex entries | Save | Weighted | Unit |
+|---:|---:|---:|---:|
+| 36 | 19.20 / 30.74 | 23.00 / 36.54 | 29.37 / 54.09 |
+| 1,536 | 0.96 / 1.02 | 1.20 / 2.10 | 1.52 / 2.23 |
+| 2,048 | 0.87 / 0.93 | 1.08 / 1.86 | 1.33 / 1.94 |
+| 4,096 | 0.73 / 0.81 | 0.86 / 1.48 | 1.05 / 1.57 |
+| 8,192 | 0.70 / 0.71 | 0.79 / 1.33 | 0.95 / 1.41 |
+| 16,384 | 0.70 / 0.84 | 0.73 / 1.11 | 0.82 / 1.13 |
+| 32,768 | 0.66 / 0.83 | 0.66 / 1.07 | 0.76 / 1.08 |
+| 65,536 | 0.65 / 0.83 | 0.72 / 1.05 | 0.74 / 1.06 |
+| 2,097,152 | 0.77 / 0.90 | 0.82 / 1.01 | 0.87 / 1.02 |
+
+A separate `test-fast` comparison timed `vmc_phys_cal` with seed 1
+and one inner thread on CPU 10. Use the three `two-samples/heisenberg_chain_*`
+fixtures under `tests/fixtures/physcal_181` and `hubbard_all_terms_lanczos2`.
+For two wider cases add 32,768 N-body rows `[[i % 6, 0, i % 6, 0]]`
+to the real and FSZ fixtures, with one bin and eight samples. Alternate
+the baseline and candidate processes for 24 pairs, discarding the first
+of three calls per case in each process. Median paired ratios for real,
+complex, FSZ, Lanczos, wide real and wide FSZ were 1.007, 1.009, 1.000,
+1.005, 1.007 and 1.004. Shared-host variability exceeds these differences.
+The next SFMT word matched for all 288 pairs. The independent FSZ C test
+checks local values, ordered sums and worker counts at widths 64 and 4,098.
+
 ## Original 0.14 to 0.15.0 migration (#1376)
 
 The [release](https://github.com/tensor4all/tenferro-rs/releases/tag/v0.15.0)
