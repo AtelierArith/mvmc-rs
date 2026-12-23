@@ -1,4 +1,5 @@
 use super::*;
+use crate::interval::InitialSlater;
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 
 #[test]
@@ -55,8 +56,16 @@ fn split_candidates_store_plane_then_walker_within_each_rank() {
             jast: &[-1; 9],
             params: &[],
         };
-        let sampler =
-            IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 1, complex, true).unwrap();
+        let sampler = IntervalSampler::prepare_for_rebuild(
+            &mut backend,
+            g,
+            &host,
+            1,
+            complex,
+            true,
+            InitialSlater::Host,
+        )
+        .unwrap();
         let mut live = ResidentInterval::from_sampler(&mut backend, sampler, 754).unwrap();
         live.delayed_updates = false;
         with_raw_exec(&mut backend, "split.packet.layout", |exec| {
@@ -382,8 +391,16 @@ fn paired_rebuild_stops_before_scaling_an_overflowing_pivot() {
         jast: &[],
         params: &[],
     };
-    let sampler =
-        IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, false, false).unwrap();
+    let sampler = IntervalSampler::prepare_for_rebuild(
+        &mut backend,
+        g,
+        &host,
+        0,
+        false,
+        false,
+        InitialSlater::Host,
+    )
+    .unwrap();
     let live = ResidentInterval::from_sampler(&mut backend, sampler, 1441).unwrap();
     with_raw_exec(&mut backend, "paired.pivot", |exec| {
         let module = crate::load_module(exec, INTERVAL_KERNELS)?;

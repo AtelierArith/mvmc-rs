@@ -136,6 +136,15 @@ calls `assume_init` after successful submission. Omitted maps, counters and
 partially written scratch start zeroed at their full sizes. The i32 helpers
 reject stream capture before allocating or copying.
 
+The initial Slater table has three sources (#1507). A caller-supplied
+table must fill the entire checked layout and uses `upload_f64`. Resident
+Opt builds a dense table on the device before sampling. It requests
+`alloc_f64` at the same checked size and starts with zeros, saving one
+upload of `8 × nqp × (2 × nsite)² × lanes` bytes per setup. The lane count
+is one for real values and two for complex values. BackFlow constructs
+occupied blocks directly and keeps one zeroed FP64 element. Both device
+paths reject a nonempty host table before starting a transfer.
+
 For owned results, `Session::download_tensor` checks the allocation domain
 and `into_host_vec` returns the compact host vector. A host-driven round
 reads progress, rebuild flags and acceptance counts in order, with three
@@ -165,9 +174,11 @@ tape and identical host-driven and resident acceptance counts.
 for gpu in 0 1
 do
     CUDA_VISIBLE_DEVICES=$gpu cargo nextest run --locked --all-features \
-      --run-ignored only --test-threads 1 --retries 0 --success-output immediate \
+      --run-ignored all --test-threads 1 --retries 0 --success-output immediate \
       -E 'test(full_i32_interval_transfer_traffic_and_latency) |
           test(interval_pf_download_traffic_and_latency) |
+          test(interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels) |
+          test(interval_rebuild_checks_complex_lanes_and_accepts_backflow_and_empty_inputs) |
           test(interval_preparation_traffic_and_latency) |
           test(interval_shared_tape_matches_julia_gpu) |
           test(resident_schedule_matches_host_control_for_mixed_walkers_and_full_filling) |
