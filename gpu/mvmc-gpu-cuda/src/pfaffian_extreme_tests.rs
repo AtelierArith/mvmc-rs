@@ -1,8 +1,8 @@
 //! Finite complex pivots can overflow both the IZAMAX score and Smith's denominator.
 use super::{cuda_devices, rebuild, with_raw_exec, CudaEngine, PfScalar, TestScalar};
 use crate::interval::{
-    IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure, ResidentInterval,
-    INTERVAL_KERNELS,
+    InitialSlater, IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure,
+    ResidentInterval, INTERVAL_KERNELS,
 };
 use num_complex::Complex64 as Z;
 use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
@@ -323,8 +323,16 @@ pub(super) fn prepare<T: TestScalar>(
         jast: &vec![-1; g.nsite * g.nsite],
         params: &[],
     };
-    let sampler =
-        IntervalSampler::prepare_for_rebuild(engine, g, &host, 0, T::COMPLEX, false).unwrap();
+    let sampler = IntervalSampler::prepare_for_rebuild(
+        engine,
+        g,
+        &host,
+        0,
+        T::COMPLEX,
+        false,
+        InitialSlater::Host,
+    )
+    .unwrap();
     ResidentInterval::from_sampler(engine, sampler, 79).unwrap()
 }
 

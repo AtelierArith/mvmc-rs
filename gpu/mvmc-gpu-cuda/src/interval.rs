@@ -28,6 +28,16 @@ mod prepare_tests;
 pub(crate) mod resident;
 pub use resident::{ResidentFailure, ResidentInterval};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitialSlater {
+    /// Upload a complete table from the host.
+    Host,
+    /// Opt constructs the dense table on the device before its first use.
+    ZeroedDense,
+    /// Occupied blocks are built directly. Keep only a one-lane sentinel.
+    Backflow,
+}
+
 /// Entry points required for sampling and rebuilding the walker ensemble.
 pub const INTERVAL_KERNELS: &[&str] = &[
     "k_interval_hop",
@@ -205,8 +215,8 @@ impl IntervalSampler {
     }
 
     /// Allocate an initial configuration whose tables will be factored on the device.
-    /// `complex` selects interleaved complex tables (`host.slater` and
-    /// `host.weights` then hold (re, im) pairs).
+    /// `complex` selects interleaved complex tables and weights.
+    /// `ZeroedDense` requires an empty host table and allocates the full device extent.
     pub(crate) fn prepare_for_rebuild<B: Engine + ?Sized>(
         backend: &mut B,
         geom: IntervalGeometry,
@@ -214,6 +224,7 @@ impl IntervalSampler {
         total_hops: usize,
         complex: bool,
         split: bool,
+        slater: InitialSlater,
     ) -> Result<Self, String> {
         Self::prepare_buffers(
             backend,
@@ -221,7 +232,11 @@ impl IntervalSampler {
             host,
             total_hops,
             0.0,
-            InitialTables::Rebuild { complex, split },
+            InitialTables::Rebuild {
+                complex,
+                split,
+                slater,
+            },
         )
     }
 
@@ -239,7 +254,7 @@ impl IntervalSampler {
                     .to_string(),
             );
         }
-        let layout = geom.checked_layout(total_hops, source, host.slater.is_empty())?;
+        let layout = geom.checked_layout(total_hops, source)?;
         let occ_host = layout.validate_host(geom, host, source)?;
         let slots = layout.slots;
         let w = geom.walkers;
@@ -252,6 +267,20 @@ impl IntervalSampler {
             let hop = layout
                 .hop
                 .for_device(geom, |name| module.function(name)?.attributes())?;
+            // Queue independent scratch initialization before staging host
+            // inputs so the stream can clear large planes during those copies.
+            // Unsigned RNG words and the one-byte empty tape are opaque.
+            let tape = exec.alloc_bytes((layout.tape_words * 4).max(1))?;
+            let hop_off = exec.alloc_i32(w)?;
+            let hops_done = exec.alloc_i32(w)?;
+            let rebuild = exec.alloc_i32(w)?;
+            let accepts = exec.alloc_i32(w)?;
+            let rec_walker = exec.alloc_i32(w)?;
+            let plane_buf = exec.alloc_f64(inv_len)?;
+            let pfinv_w = exec.alloc_f64(inv_len)?;
+            let pfinv_out = exec.alloc_f64(inv_len)?;
+            let pfinv_pf = exec.alloc_f64(pf_len)?;
+            let pfinv_st = exec.alloc_i32(layout.planes)?;
             let ele = exec.upload_i32(host.ele)?;
             let occ = exec.upload_i32(&occ_host)?;
             // Every supplied table fills its entire tensor. upload_f64 owns
@@ -277,16 +306,11 @@ impl IntervalSampler {
                 )
             };
             let aw = exec.alloc_i32(w)?;
-            // Empty BackFlow Slater and projection inputs keep a full
-            // logical FP64 sentinel, including its zero initialization.
-            let upload_or_sentinel = |values: &[f64]| {
-                if values.is_empty() {
-                    exec.alloc_f64(1)
-                } else {
-                    exec.upload_f64(values)
-                }
+            let slater = match source.slater() {
+                InitialSlater::Host => exec.upload_f64(host.slater)?,
+                InitialSlater::ZeroedDense => exec.alloc_f64(layout.slater)?,
+                InitialSlater::Backflow => exec.alloc_f64(1)?,
             };
-            let slater = upload_or_sentinel(host.slater)?;
             let weights = exec.upload_f64(host.weights)?;
             // validate_host guarantees complete maps when supplied. An omitted
             // map keeps its entire zero-filled site or site-pair allocation.
@@ -299,19 +323,11 @@ impl IntervalSampler {
             };
             let gutz = projection_map(host.gutz, geom.nsite)?;
             let jast = projection_map(host.jast, layout.jast)?;
-            let params = upload_or_sentinel(host.params)?;
-            // Unsigned RNG words and the one-byte empty tape are opaque.
-            let tape = exec.alloc_bytes((layout.tape_words * 4).max(1))?;
-            let hop_off = exec.alloc_i32(w)?;
-            let hops_done = exec.alloc_i32(w)?;
-            let rebuild = exec.alloc_i32(w)?;
-            let accepts = exec.alloc_i32(w)?;
-            let rec_walker = exec.alloc_i32(w)?;
-            let plane_buf = exec.alloc_f64(inv_len)?;
-            let pfinv_w = exec.alloc_f64(inv_len)?;
-            let pfinv_out = exec.alloc_f64(inv_len)?;
-            let pfinv_pf = exec.alloc_f64(pf_len)?;
-            let pfinv_st = exec.alloc_i32(layout.planes)?;
+            let params = if host.params.is_empty() {
+                exec.alloc_f64(1)?
+            } else {
+                exec.upload_f64(host.params)?
+            };
             Ok(Self {
                 geom,
                 slots,

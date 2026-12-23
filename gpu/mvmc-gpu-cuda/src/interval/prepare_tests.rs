@@ -36,7 +36,15 @@ fn fresh_interval_buffers_use_zeroed_storage_and_only_upload_supplied_tables() {
         let s = if supplied {
             IntervalSampler::prepare(&mut backend, geom, &host, 1, 0.)
         } else {
-            IntervalSampler::prepare_for_rebuild(&mut backend, geom, &host, 1, complex, false)
+            IntervalSampler::prepare_for_rebuild(
+                &mut backend,
+                geom,
+                &host,
+                1,
+                complex,
+                false,
+                InitialSlater::Host,
+            )
         }
         .unwrap();
         let traffic = raw_exec_counters() - before;
@@ -202,7 +210,15 @@ fn interval_preparation_traffic_and_latency() {
             if upload {
                 IntervalSampler::prepare(&mut b, geom, &host, 64, 0.)
             } else {
-                IntervalSampler::prepare_for_rebuild(&mut b, geom, &host, 64, complex, false)
+                IntervalSampler::prepare_for_rebuild(
+                    &mut b,
+                    geom,
+                    &host,
+                    64,
+                    complex,
+                    false,
+                    InitialSlater::Host,
+                )
             }
             .unwrap()
         };
@@ -275,27 +291,24 @@ fn interval_layout_checks_cuda_indices_byte_extents_and_offsets() {
         },
         IntervalGeometry { ngutz: 3, ..g },
     ] {
-        assert!(
-            invalid.checked_layout(1, source, false).is_err(),
-            "{invalid:?}"
-        );
+        assert!(invalid.checked_layout(1, source).is_err(), "{invalid:?}");
     }
-    assert!(g.checked_layout(max + 1, source, false).is_err());
+    assert!(g.checked_layout(max + 1, source).is_err());
     // The word count fits in isize on 64-bit but its byte extent does not.
     let large = IntervalGeometry {
         walkers: 300_000_000,
         ..g
     };
-    assert!(large.checked_layout(max, source, false).is_err());
+    assert!(large.checked_layout(max, source).is_err());
     // Resident storage is capped to one complete hop for this geometry.
     assert_eq!(
         large
-            .checked_layout(max, InitialTables::Resident, false)
+            .checked_layout(max, InitialTables::Resident)
             .unwrap()
             .tape_words,
         large.walkers * 5
     );
-    let layout = g.checked_layout(1, source, false).unwrap();
+    let layout = g.checked_layout(1, source).unwrap();
     assert_eq!(layout.tape_words, 10);
     assert!(layout.slots.offsets(g.walkers).is_err());
     assert!(layout.slots.offsets(usize::MAX).is_err());
@@ -316,7 +329,7 @@ fn interval_layout_checks_cuda_indices_byte_extents_and_offsets() {
 fn interval_host_checks_every_uploaded_slice_and_spin_occupancy() {
     let (g, h) = bounds_fixture();
     for source in [InitialTables::Supplied, InitialTables::Resident] {
-        let layout = g.checked_layout(1, source, false).unwrap();
+        let layout = g.checked_layout(1, source).unwrap();
         let validate = |host: &IntervalHost<'_>| layout.validate_host(g, host, source);
         assert_eq!(validate(&h).unwrap(), [1, 0, 1, 0, 0, 1, 0, 1]);
         for invalid in [
@@ -388,10 +401,11 @@ fn interval_rebuild_checks_complex_lanes_and_accepts_backflow_and_empty_inputs()
         ..h
     };
     let source = InitialTables::Rebuild {
+        slater: InitialSlater::Host,
         complex: true,
         split: false,
     };
-    let layout = g.checked_layout(0, source, false).unwrap();
+    let layout = g.checked_layout(0, source).unwrap();
     assert_eq!(
         (layout.slater, layout.weights, layout.tape_words),
         (32, 2, 0)
@@ -415,18 +429,26 @@ fn interval_rebuild_checks_complex_lanes_and_accepts_backflow_and_empty_inputs()
     ] {
         assert!(layout.validate_host(g, &invalid, source).is_err());
     }
-    let bf = g.checked_layout(0, source, true).unwrap();
-    assert_eq!(bf.slater, 0);
-    bf.validate_host(
-        g,
-        &IntervalHost {
-            slater: &[],
-            params: &[0.],
-            ..h
-        },
-        source,
-    )
-    .unwrap();
+    let empty = IntervalHost {
+        slater: &[],
+        params: &[0.],
+        ..h
+    };
+    assert!(layout.validate_host(g, &empty, source).is_err());
+    for (slater, len) in [
+        (InitialSlater::Backflow, 0),
+        (InitialSlater::ZeroedDense, 32),
+    ] {
+        let source = InitialTables::Rebuild {
+            complex: true,
+            split: false,
+            slater,
+        };
+        let layout = g.checked_layout(0, source).unwrap();
+        assert_eq!(layout.slater, len);
+        layout.validate_host(g, &empty, source).unwrap();
+        assert!(layout.validate_host(g, &h, source).is_err());
+    }
 }
 
 #[test]
@@ -444,10 +466,22 @@ fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
         let lanes = 1 + usize::from(complex);
         // An omitted parameter table and a supplied one-element placeholder
         // have the same logical device length, but only the latter transfers.
-        for (slater, params) in [
-            (&table[..16 * lanes], &[][..]),
-            (&[][..], &[3.5][..]),
-            (&[][..], &[][..]),
+        let zeros = [0.; 32];
+        for (init, slater, params, expected_table) in [
+            (
+                InitialSlater::Host,
+                &table[..16 * lanes],
+                &[][..],
+                &table[..16 * lanes],
+            ),
+            (
+                InitialSlater::ZeroedDense,
+                &[][..],
+                &[][..],
+                &zeros[..16 * lanes],
+            ),
+            (InitialSlater::Backflow, &[][..], &[3.5][..], &zeros[..1]),
+            (InitialSlater::Backflow, &[][..], &[][..], &zeros[..1]),
         ] {
             let host = IntervalHost {
                 ele: h.ele,
@@ -460,8 +494,16 @@ fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
                 params,
             };
             let before = raw_exec_counters();
-            let s = IntervalSampler::prepare_for_rebuild(&mut backend, g, &host, 0, complex, false)
-                .unwrap();
+            let s = IntervalSampler::prepare_for_rebuild(
+                &mut backend,
+                g,
+                &host,
+                0,
+                complex,
+                false,
+                init,
+            )
+            .unwrap();
             // Four electron slots and eight occupancy words contribute
             // 48 bytes. Only the nonempty FP64 inputs add transfers.
             assert_eq!(
@@ -478,7 +520,7 @@ fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
                 assert_eq!(exec.download_i32(&s.gutz, g.nsite)?, [0; 2]);
                 assert_eq!(exec.download_i32(&s.jast, g.nsite * g.nsite)?, [0; 4]);
                 for (buffer, input) in [
-                    (&s.slater, slater),
+                    (&s.slater, expected_table),
                     (&s.weights, host.weights),
                     (&s.params, params),
                 ] {
@@ -486,9 +528,7 @@ fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
                     assert_eq!(buffer.byte_len(), std::mem::size_of_val(expected));
                     let ptr = exec.ptr(buffer)?;
                     assert_ne!(ptr, 0);
-                    let mut actual = vec![f64::NAN; expected.len()];
-                    // SAFETY: the exact FP64 extent was checked above.
-                    unsafe { exec.download(&mut actual, ptr)? };
+                    let actual = exec.download_f64(buffer, expected.len())?;
                     assert_eq!(actual, expected); // copies and zero-filled storage
                 }
                 Ok(())
@@ -508,7 +548,10 @@ fn interval_bounds_reject_inputs_before_submitting_any_transfers() {
     let bad = IntervalHost { inv: &[0.; 9], ..h };
     assert!(IntervalSampler::prepare(b, g, &bad, 1, 0.).is_err());
     assert!(ResidentInterval::prepare(b, g, &bad, 1, 79).is_err());
-    assert!(IntervalSampler::prepare_for_rebuild(b, g, &h, 1, true, false).is_err());
+    assert!(
+        IntervalSampler::prepare_for_rebuild(b, g, &h, 1, true, false, InitialSlater::Host)
+            .is_err()
+    );
     assert!(s.upload_tape(b, &[0; 11]).is_err());
     assert!(s.upload_tables(b, &[0.; 9], &[], &[], &[]).is_err());
     assert!(s.upload_tables(b, h.inv, &[0.; 3], &[], &[]).is_err());
@@ -585,9 +628,16 @@ fn interval_pf_download_traffic_and_latency() {
                 weights: &[1.; 2 * NQP][..n],
                 ..h
             };
-            let s =
-                IntervalSampler::prepare_for_rebuild(&mut engine, geom, &host, 0, complex, false)
-                    .unwrap();
+            let s = IntervalSampler::prepare_for_rebuild(
+                &mut engine,
+                geom,
+                &host,
+                0,
+                complex,
+                false,
+                InitialSlater::Host,
+            )
+            .unwrap();
             assert_eq!(s.pf.byte_len(), walkers * bytes);
             let w = walkers - 1;
             s.upload_walker(&mut engine, w, &[1, 0], &[7.; 8 * NQP][..4 * n], pf, 0, 0.)
@@ -661,7 +711,8 @@ fn interval_complex_walker_transfer_preserves_the_first_slot() {
         slater: &[1.; 32],
         ..h
     };
-    let s = IntervalSampler::prepare_for_rebuild(b, g, &h, 0, true, false).unwrap();
+    let s = IntervalSampler::prepare_for_rebuild(b, g, &h, 0, true, false, InitialSlater::Host)
+        .unwrap();
     let start = raw_exec_counters();
     assert!(s.upload_tape(b, &[1]).is_err());
     assert_eq!(raw_exec_counters(), start);

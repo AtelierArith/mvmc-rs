@@ -47,8 +47,8 @@ mod scope_tests;
 #[cfg(test)]
 mod tests;
 use crate::interval::{
-    IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure, ResidentInterval,
-    INTERVAL_KERNELS,
+    InitialSlater, IntervalGeometry, IntervalHost, IntervalSampler, ResidentFailure,
+    ResidentInterval, INTERVAL_KERNELS,
 };
 use model::Model;
 use mvmc_core::sr::tenferro::SrProduct;
@@ -600,16 +600,16 @@ impl State {
         )?;
         let placeholder: Vec<i32> = (0..w * n).map(|a| (a % model.ne) as i32).collect();
         let slater = if model.backflow.is_empty() {
-            vec![0.; model.nq * 4 * model.ns * model.ns * lanes]
+            InitialSlater::ZeroedDense
         } else {
-            Vec::new()
+            InitialSlater::Backflow
         };
         let projection = model.projection();
         let host = IntervalHost {
             ele: &placeholder,
             inv: &[],
             pf: &[],
-            slater: &slater,
+            slater: &[],
             weights: &model.weights,
             gutz: &model.gutz,
             jast: &model.jast,
@@ -629,6 +629,7 @@ impl State {
             capacity,
             model.complex,
             split_hops,
+            slater,
         )?;
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;

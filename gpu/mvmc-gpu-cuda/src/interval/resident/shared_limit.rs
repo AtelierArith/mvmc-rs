@@ -1,6 +1,6 @@
 //! Shared-memory boundaries of the actual legacy and resident dispatches (#1457).
 use super::*;
-use crate::interval::{HopLaunch, InitialTables};
+use crate::interval::{HopLaunch, InitialSlater, InitialTables};
 use crate::numerical_comparison::assert_values_close;
 use tenferro_ext::raw_exec::{raw_exec_counters, FunctionAttributes, RawExecCounters};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
@@ -30,7 +30,7 @@ fn attributes(fixed: u32) -> FunctionAttributes {
 }
 
 fn replay(g: IntervalGeometry, source: InitialTables) -> Result<HopLaunch, String> {
-    g.checked_layout(1, source, false)?
+    g.checked_layout(1, source)?
         .hop
         .for_device(g, |name| {
             Ok(attributes(match name {
@@ -62,6 +62,7 @@ fn real_groups_shrink_only_when_the_total_exceeds_48_kib() {
             let launch = replay(
                 geometry(n, q),
                 InitialTables::Rebuild {
+                    slater: InitialSlater::Host,
                     complex: false,
                     split,
                 },
@@ -92,7 +93,7 @@ fn real_groups_shrink_only_when_the_total_exceeds_48_kib() {
     // shape. The four-warp resident launch can.
     let g = geometry(1024, 8);
     assert!(g.legacy_launch().is_err());
-    g.checked_layout(1, InitialTables::Resident, false).unwrap();
+    g.checked_layout(1, InitialTables::Resident).unwrap();
 }
 
 #[test]
@@ -102,6 +103,7 @@ fn complex_group_thresholds_and_split_static_bytes_are_distinct() {
             let launch = replay(
                 geometry(64, q),
                 InitialTables::Rebuild {
+                    slater: InitialSlater::Host,
                     complex: true,
                     split,
                 },
@@ -112,6 +114,7 @@ fn complex_group_thresholds_and_split_static_bytes_are_distinct() {
         let last = if split { 3026 } else { 3027 };
         let fixed = if split { 496 } else { 480 };
         let source = InitialTables::Rebuild {
+            slater: InitialSlater::Host,
             complex: true,
             split,
         };
@@ -141,6 +144,7 @@ fn one_group_overflow_rejects_the_launch_before_table_preparation() {
             936,
             1,
             InitialTables::Rebuild {
+                slater: InitialSlater::Host,
                 complex: true,
                 split: false,
             },
@@ -150,6 +154,7 @@ fn one_group_overflow_rejects_the_launch_before_table_preparation() {
             2,
             3033,
             InitialTables::Rebuild {
+                slater: InitialSlater::Host,
                 complex: true,
                 split: true,
             },
@@ -162,7 +167,7 @@ fn one_group_overflow_rejects_the_launch_before_table_preparation() {
     // A QP table larger than the entire budget must report the limiting
     // resource before attempting to materialize any walker buffers.
     let err = geometry(2, 6145)
-        .checked_layout(1, InitialTables::Resident, false)
+        .checked_layout(1, InitialTables::Resident)
         .err()
         .unwrap();
     assert!(
@@ -398,8 +403,16 @@ fn check_hop(
         let mut live = if matches!(source, InitialTables::Resident) {
             ResidentInterval::prepare(engine, g, &host, 1, SEED).unwrap()
         } else {
-            let s =
-                IntervalSampler::prepare_for_rebuild(engine, g, &host, 1, complex, split).unwrap();
+            let s = IntervalSampler::prepare_for_rebuild(
+                engine,
+                g,
+                &host,
+                1,
+                complex,
+                split,
+                InitialSlater::Host,
+            )
+            .unwrap();
             s.upload_tables(engine, host.inv, host.pf, &[0], &[(nqp as f64).ln()])
                 .unwrap();
             ResidentInterval::from_sampler(engine, s, SEED).unwrap()
@@ -521,12 +534,14 @@ fn split_and_complex_hops_publish_the_analytic_state() {
     real_boundaries(
         &mut engine,
         InitialTables::Rebuild {
+            slater: InitialSlater::Host,
             complex: false,
             split: true,
         },
     );
     for split in [false, true] {
         let source = InitialTables::Rebuild {
+            slater: InitialSlater::Host,
             complex: true,
             split,
         };

@@ -1,6 +1,6 @@
 //! Checked extents for the raw CUDA interval ABI. All lengths count scalar
 //! lanes, including the real and imaginary parts of complex tables.
-use super::{resident, HopLaunch, IntervalGeometry, IntervalHost};
+use super::{resident, HopLaunch, InitialSlater, IntervalGeometry, IntervalHost};
 use std::alloc::Layout;
 use tenferro_tensor::col_major_strides;
 
@@ -8,7 +8,11 @@ use tenferro_tensor::col_major_strides;
 pub(super) enum InitialTables {
     Supplied,
     Resident,
-    Rebuild { complex: bool, split: bool },
+    Rebuild {
+        complex: bool,
+        split: bool,
+        slater: InitialSlater,
+    },
 }
 
 impl InitialTables {
@@ -18,6 +22,13 @@ impl InitialTables {
 
     pub(super) fn complex(self) -> bool {
         matches!(self, Self::Rebuild { complex: true, .. })
+    }
+
+    pub(super) fn slater(self) -> InitialSlater {
+        match self {
+            Self::Rebuild { slater, .. } => slater,
+            Self::Supplied | Self::Resident => InitialSlater::Host,
+        }
     }
 }
 
@@ -118,7 +129,6 @@ impl IntervalGeometry {
         self,
         hops: usize,
         source: InitialTables,
-        backflow: bool,
     ) -> Result<IntervalLayout, String> {
         let g = self;
         let max = i32::MAX as usize;
@@ -148,7 +158,7 @@ impl IntervalGeometry {
         let hop = match source {
             InitialTables::Supplied => g.legacy_launch()?,
             InitialTables::Resident => g.resident_launch(false, false)?,
-            InitialTables::Rebuild { complex, split } => g.resident_launch(complex, split)?,
+            InitialTables::Rebuild { complex, split, .. } => g.resident_launch(complex, split)?,
         };
 
         let lanes = 1 + usize::from(source.complex());
@@ -162,7 +172,7 @@ impl IntervalGeometry {
         };
         // BackFlow builds occupied blocks from live parameters, without a
         // configuration-independent Slater table.
-        let slater = if backflow && !source.supplied() {
+        let slater = if source.slater() == InitialSlater::Backflow {
             0
         } else {
             stride::<f64>(&[lanes, g.n2(), g.n2(), g.nqp, 1])?
@@ -218,7 +228,12 @@ impl IntervalLayout {
         if source.supplied() {
             self.slots.check_tables(g.walkers, h.inv, h.pf)?;
         }
-        exact("Slater", h.slater.len(), self.slater)?;
+        let host_slater = if source.slater() == InitialSlater::Host {
+            self.slater
+        } else {
+            0
+        };
+        exact("Slater", h.slater.len(), host_slater)?;
         exact("weights", h.weights.len(), self.weights)?;
         // The resident API requires both maps. Other paths may omit unused
         // maps, in which case the corresponding device arrays remain zeroed.
