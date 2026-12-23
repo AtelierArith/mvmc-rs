@@ -61,7 +61,7 @@ mod tape_tests;
 mod tests;
 
 fn validate(model: &Model, config: &OptConfig) -> Result<usize, String> {
-    State::checked_geometry(model, config)?;
+    State::checked_geometry(model, config, true)?;
     let walkers = partition::validate(model, config)?;
     if model.data.modpara.lanczos_mode != 0
         && walkers

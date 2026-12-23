@@ -451,6 +451,7 @@ impl State {
     fn checked_geometry(
         model: &Model,
         config: &OptConfig,
+        split_hops: bool,
     ) -> Result<(IntervalGeometry, usize, usize, usize), String> {
         if config.nsteps == 0 {
             return Err("resident GPU walkers and step count must be positive".into());
@@ -511,7 +512,7 @@ impl State {
             ngutz: model.ng,
             nproj: model.nproj,
         };
-        geom.resident_launch(model.complex, model.data.modpara.nsplit_size == 2)?;
+        geom.resident_launch(model.complex, split_hops)?;
         Ok((geom, samples, interval, warmup))
     }
 
@@ -539,8 +540,9 @@ impl State {
         config: &OptConfig,
         run: memory::Run,
     ) -> Result<Self, String> {
-        let derivatives = matches!(run, memory::Run::Opt);
-        let (geom, samples, interval, warmup) = Self::checked_geometry(&model, config)?;
+        let derivatives = run.derivatives();
+        let split_hops = run.split_hops();
+        let (geom, samples, interval, warmup) = Self::checked_geometry(&model, config, split_hops)?;
         let w = geom.walkers;
         let n = geom.n;
         let lanes = model.lanes();
@@ -591,7 +593,7 @@ impl State {
             &host,
             capacity,
             model.complex,
-            model.data.modpara.nsplit_size == 2,
+            split_hops,
         )?;
         sampler.total_hops = hops;
         let mut resident = ResidentInterval::from_sampler(backend, sampler, model.seed)?;
