@@ -58,7 +58,28 @@ The CUDA dependency tree (`tenferro-gpu` with `cuda`, cudarc and the vendored `g
 
 CPU and CUDA direct SR share the Gram product layout (`SrProduct::gram`). The CPU uses tenferro `dot_general` and conjugates the right operand for complex samples. CUDA stacks real and imaginary sample columns. A runtime probe calls tenferro `dot_general_read_into` (#882). When available, this path computes the Gram and energy products. The tested cuTENSOR installation enabled it. With the CUDA toolkit alone, the runner used cuBLAS on the same stream. Both paths keep the operands and results on the device. The upper-triangle solve uses cuSOLVER. GPU CG uses separate kernels that honor the device stop flag.
 
-- Build **from `gpu/mvmc-gpu-cuda`** (`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`).
+Run the following from the repository root. Stable Rust builds the host program.
+The [GPU build](../../gpu/mvmc-gpu-cuda/README.md) uses a pinned nightly compiler
+and `rust-src` to build `core` and the Rust kernels for NVPTX. The installation
+also supplies Clippy for device checks. Building needs no GPU or CUDA Toolkit.
+
+```bash
+toolchain=$(cat gpu/rust-device-toolchain)
+rustup toolchain install "$toolchain" --profile minimal \
+  --component rust-src,clippy --target nvptx64-nvidia-cuda
+cargo build --release --locked --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --bin mvmc-cuda
+```
+
+The default output is `gpu/mvmc-gpu-cuda/target/release/mvmc-cuda`. It embeds
+the generated PTX, so the execution host does not need Rust. Some GPU tests
+compile separate Rust probes at run time and need the toolchain above.
+
+For the resident runners, expose the NVIDIA driver (`libcuda` on Linux) and
+the cuBLAS, cuSOLVER and cuRAND shared libraries. The driver compiles the
+embedded PTX on first use. Provide NVRTC for tenferro operations that compile
+their own kernels. cuTENSOR is optional. Set `TENFERRO_CUTENSOR_PATH` to the
+library file if it is outside the normal search path.
+
 - **`mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]`** runs the resident optimizer and writes C-layout final parameters (`zqp_opt.dat`), per-step energy (`zvo_out.dat`), CG information (`zvo_SRinfo.dat`) and resolved settings (`sampling.txt`). See [resident Opt CLI](../design/gpu-resident-opt.md#command-line-optimization).
 - **`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]`** writes overall means, `energy_windows.dat`, the energy second moment and `sampling.txt`. Optional Green histories use `(window, operator, real, imaginary)` rows. See [window statistics](../design/gpu-resident-physcal.md#windows-and-second-moments-729). Both resident commands require a new output directory; the CPU runner is `mvmc`.
 - For **canonical and grand-canonical stabilized Power-Lanczos** (`NLanczosMode=1`, `NLanczosEstimatorMode=1`), the default is one chain per stage on one GPU. Choose at most one of the following options.
@@ -68,7 +89,6 @@ CPU and CUDA direct SR share the Gram product layout (`SrProduct::gram`). The CP
 
   Each chain contributes `NVMCSample` samples per bin to the common coefficient fit and the same number to the final estimate. Both examples therefore use `2 × NVMCSample` samples per stage. Each bin produces one `HEAD_pl_out_NNN.dat`. Grand-canonical runs also write particle statistics to `HEAD_gc_pl_number_NNN.dat`. Omit `--walkers`, `--green-windows` and `--gc-c-replay`.
 - The library calls and benchmark workers `examples/resident_opt_worker.rs` and `examples/resident_physcal_worker.rs` retain their timing scope ([gpu-resident-opt.md](../design/gpu-resident-opt.md), [gpu-resident-physcal.md](../design/gpu-resident-physcal.md)).
-- Requirements for a CUDA run: a CUDA driver (`libcuda`) and the CUDA libraries NVRTC, cuBLAS, cuSOLVER and cuRAND at run time (loaded with `dlopen`; no toolkit is needed to *build*). The standalone workspace sets `debug = 0` because linking tenferro can exhaust a hosted runner's disk.
 
 ### The CUDA gate (native or docker)
 

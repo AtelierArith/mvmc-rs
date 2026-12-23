@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      - name: Check Rust application sources and device images
+        run: bash scripts/check_rust_sources.sh
       - name: Validate build-only parallelism and shell syntax
         run: |
           for script in .devcontainer/*.sh; do bash -n "$script"; done

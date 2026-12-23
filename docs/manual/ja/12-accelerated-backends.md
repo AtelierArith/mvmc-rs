@@ -58,7 +58,31 @@ CUDA の依存ツリー(`cuda` 付きの `tenferro-gpu`、cudarc、取り込ん�
 
 CPU と CUDA の直接法 SR は Gram 積の配置 (`SrProduct::gram`) を共有します。CPU は tenferro の `dot_general` を使い、複素数では右辺の共役を取ります。CUDA は実部と虚部をサンプル列として並べます。起動時に tenferro の `dot_general_read_into` を試し、利用できれば Gram 積とエネルギー積に使います (#882)。検証環境では cuTENSOR を導入するとこの経路が有効になり、CUDA Toolkit のみでは同じストリーム上の cuBLAS を使いました。どちらも入力と結果を GPU 上に保持します。上三角行列を使う求解には cuSOLVER を、GPU の CG にはデバイス上の停止フラグを参照する専用カーネルを使います。
 
-- **`gpu/mvmc-gpu-cuda` から**ビルドします(`cargo build --release --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml ...`)。
+リポジトリのルートで次のコマンドを実行します。ホスト側は stable Rust でビルドします。
+[GPU 側のビルド](../../../gpu/mvmc-gpu-cuda/README.md)では、指定の nightly コンパイラと
+`rust-src` を使って `core` と Rust カーネルを NVPTX 向けにコンパイルします。
+デバイスコードの検査用に Clippy も導入します。ビルドに GPU や CUDA Toolkit は不要です。
+
+```bash
+toolchain=$(cat gpu/rust-device-toolchain)
+rustup toolchain install "$toolchain" --profile minimal \
+  --component rust-src,clippy --target nvptx64-nvidia-cuda
+cargo build --release --locked --manifest-path gpu/mvmc-gpu-cuda/Cargo.toml --bin mvmc-cuda
+```
+
+既定の出力先は `gpu/mvmc-gpu-cuda/target/release/mvmc-cuda` です。
+生成した PTX を実行ファイルに埋め込むため、実行先に Rust は不要です。
+一部の GPU テストでは検査用の Rust コードを実行時にコンパイルするため、
+上記のツールチェインが必要です。
+
+常駐ランナーの実行時には、NVIDIA ドライバ（Linux では `libcuda`）と
+cuBLAS、cuSOLVER、cuRAND の共有ライブラリを読み込めるようにしてください。
+ドライバが初回実行時に埋め込み PTX をコンパイルします。
+tenferro が独自のカーネルをコンパイルする演算には NVRTC も必要です。
+cuTENSOR は任意です。通常の検索パスにない場合は `TENFERRO_CUTENSOR_PATH` に
+ライブラリファイルのパスを指定します。
+
+- **`mvmc-cuda resident-opt NAMELIST NEW_OUTPUT_DIR [INITPARA] [OPTIONS]`** は常駐最適化を行い、最終パラメータ（`zqp_opt.dat`）、ステップごとのエネルギー（`zvo_out.dat`）、CG 情報（`zvo_SRinfo.dat`）、実行設定（`sampling.txt`）を新しいディレクトリに出力します。[常駐最適化の CLI](../../design/gpu-resident-opt.md#command-line-optimization) も参照してください。
 - **`mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR [--green-windows]`** は通常の物理量計算で全体平均、`energy_windows.dat`、エネルギーの二次モーメント、`sampling.txt` を書き出します。出力には新しいディレクトリを指定します。CPU ランナーは `mvmc` です。
 - **カノニカル・グランドカノニカルの安定化 Power-Lanczos**（`NLanczosMode=1`、`NLanczosEstimatorMode=1`）では、既定で 1 枚の GPU 上で各段階に 1 本のチェーンを使います。チェーン数を変更する場合は、次のいずれか一方を指定します。
   - `mvmc-cuda resident-physcal NAMELIST PARAMS NEW_OUTPUT_DIR --chains 2` はチェーン数を直接 2 本に設定します。
@@ -67,7 +91,6 @@ CPU と CUDA の直接法 SR は Gram 積の配置 (`SrProduct::gram`) を共有
 
   各チェーンはビンごとに係数決定と最終評価の各段階で `NVMCSample` 個ずつサンプルを採取します。どちらの例でも計 `2 × NVMCSample` 個から共通の係数を求め、さらに同数のサンプルで最終評価を行います。ビンごとに `HEAD_pl_out_NNN.dat` を 1 ファイル出力します。グランドカノニカルでは粒子数の統計量も `HEAD_gc_pl_number_NNN.dat` に出力します。`--walkers`、`--green-windows`、`--gc-c-replay` は併用できません。
 - 常駐最適化はライブラリ呼び出し `mvmc_gpu_cuda::opt::run_gpu_para_opt_from_namelist` です。ベンチマークでは `examples/resident_opt_worker.rs` と `examples/resident_physcal_worker.rs` が 2 つのランナーを駆動します([gpu-resident-opt.md](../../design/gpu-resident-opt.md)、[gpu-resident-physcal.md](../../design/gpu-resident-physcal.md))。
-- CUDA 実行の要件: CUDA ドライバ(`libcuda`)と、実行時の NVRTC、cuBLAS、cuSOLVER、cuRAND(`dlopen` で読み込まれ、*ビルド*にはツールキット不要)。tenferro のリンクはホステッドランナーのディスクを使い切ることがあるため、単体ワークスペースは `debug = 0` にしています。
 
 ### CUDA ゲート(native または docker)
 

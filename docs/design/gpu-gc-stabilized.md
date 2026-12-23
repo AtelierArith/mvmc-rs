@@ -64,7 +64,7 @@ has 2L+1 slots, including zero-count odd sectors.
 
 ## Calculation
 
-The [CUDA code](../../gpu/mvmc-gpu-cuda/src/grand_canonical/lanczos.cu)
+The [Rust power-Lanczos kernel](../../gpu/mvmc-gpu-cuda/device/src/gc/krylov.rs)
 uses the shared resident complex Pfaffian elimination. Its optional
 log-scale mode normalizes each pivot before multiplying phases. Reversing
 the occupied axes accounts for the sign of the negated skew block.
@@ -101,7 +101,7 @@ There is no per-hop host transfer.
 
 ### Pivot phase at the binary64 limit (#1391)
 
-The [shared CUDA routine](../../gpu/mvmc-gpu-cuda/src/resident_complex.cuh)
+The [shared pivot phase routine](../../gpu/mvmc-gpu-cuda/device/src/pfaffian/scalar.rs)
 normalizes each nonzero pivot before updating the Pfaffian phase. If the
 components are finite but their norm overflows, it halves both components,
 computes the phase at that scale and adds log(2) to the log magnitude.

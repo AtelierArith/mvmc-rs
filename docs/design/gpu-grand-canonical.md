@@ -122,8 +122,8 @@ Rebuild the endpoint object when changing parameters. Chain each
 The endpoint values and decisions remain available on device. The caller
 must handle a negative decision before relying on the resulting chain.
 
-The [endpoint kernel](../../gpu/mvmc-gpu-cuda/src/grand_canonical/endpoints.cu)
-reuses the resident complex CUDA gather and pivoted Pfaffian helpers.
+The [endpoint kernel](../../gpu/mvmc-gpu-cuda/device/src/gc/endpoints.rs)
+reuses the resident complex gather and pivoted Pfaffian helpers.
 The gather reads minus the transpose of the skew table, so the Pfaffian
 already has the sign of the orbital pairing. The empty Pfaffian is one.
 Each walker reuses one scratch plane for both endpoints and all translations.
@@ -209,7 +209,7 @@ NGCInitNelec, defaulting to Nsite and rounding down to even. The replay
 option uploads one SFMT tape after parameter initialization for the
 single-chain C reference.
 
-[Initialization and sampling](../../gpu/mvmc-gpu-cuda/src/grand_canonical/sampling.cu)
+[Initialization and sampling](../../gpu/mvmc-gpu-cuda/device/src/gc/sampling.rs)
 run on device. The CPU and GPU use the same ordered list of admissible
 initial sectors and exact spin-symmetry check. Each sector has up to 100
 attempts, or one for vacuum and full filling. An explicit sector is binding.
