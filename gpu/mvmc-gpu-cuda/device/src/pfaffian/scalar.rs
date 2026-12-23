@@ -231,6 +231,14 @@ pub(crate) trait PfScalar:
     fn axial(self) -> bool;
     fn quarter_turns(self) -> i32;
     fn from_axis(value: f64, imaginary: bool) -> Self;
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == Self::ZERO
+    }
+    #[inline(always)]
+    fn axis_ratio(self, _pivot: Self) -> Option<Self> {
+        None
+    }
     fn lost_component(self, scaled: Self) -> bool;
     fn clear_residue(self) -> Self;
     fn finite(self) -> bool;
@@ -316,6 +324,60 @@ macro_rules! scalar_types {
             #[inline(always)]
             fn score(self) -> Self::Real {
                 self.re.abs() + self.im.abs()
+            }
+            #[inline(always)]
+            fn is_zero(self) -> bool {
+                // Ignore only the sign bits. Preserve subnormals and NaNs
+                // while keeping the inner update off the FP64 compare units.
+                (self.re.to_bits() | self.im.to_bits()) << 1 == 0
+            }
+            #[inline(always)]
+            fn axis_ratio(self, pivot: Self) -> Option<Self> {
+                // The projected ratio is only a candidate. Both original
+                // lanes must match exactly. Leave extreme pivots on the
+                // scaled path. See pfapack::ltl::IsolatedRank2.
+                let num = self.re.abs().max(self.im.abs());
+                if !num.is_normal() || !(pivot.re * pivot.re + pivot.im * pivot.im).is_normal() {
+                    return None;
+                }
+                let scale = num / pivot.re.abs().max(pivot.im.abs());
+                if !scale.is_normal() {
+                    return None;
+                }
+                let q = Self {
+                    re: pivot.re * scale,
+                    im: pivot.im * scale,
+                };
+                let rotated = Self {
+                    re: -q.im,
+                    im: q.re,
+                };
+                let axis = if self == q {
+                    Self::from_real(scale as f64)
+                } else if self == -q {
+                    Self::from_real(-scale as f64)
+                } else if self == rotated {
+                    Self::from_axis(scale as f64, true)
+                } else if self == -rotated {
+                    Self::from_axis(-scale as f64, true)
+                } else {
+                    return None;
+                };
+                // Require a reversible binary shift or a vanishing fused
+                // residual where the least possible bit stays in range.
+                let digits = <$real>::MANTISSA_DIGITS;
+                if scale.to_bits().trailing_zeros() >= digits - 1 {
+                    let reversible =
+                        scale >= 1. || (q.re / scale == pivot.re && q.im / scale == pivot.im);
+                    return reversible.then_some(axis);
+                }
+                let exact = |lane: $real, rounded: $real| {
+                    lane == 0.
+                        || (rounded.abs()
+                            >= <$real>::MIN_POSITIVE * (1_u64 << (digits + 1)) as $real
+                            && core::intrinsics::fma(lane, scale, -rounded) == 0.)
+                };
+                (exact(pivot.re, q.re) && exact(pivot.im, q.im)).then_some(axis)
             }
             #[inline(always)]
             fn max_component(self) -> f64 {

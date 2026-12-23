@@ -178,7 +178,7 @@ pub unsafe extern "ptx-kernel" fn interval_complex_factor(
         };
     }
     sync();
-    body_c64(matrix, work, output, factors, status, n);
+    body_c64::<false>(matrix, work, output, factors, status, n);
 }
 
 /// Julia's cuda_batched_inverse.jl validity contract. An invalid plane

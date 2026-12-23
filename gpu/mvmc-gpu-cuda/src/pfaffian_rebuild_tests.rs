@@ -13,6 +13,8 @@ mod extreme;
 mod growth;
 #[path = "pfaffian_product_tests.rs"]
 mod products;
+#[path = "pfaffian_ratio_tests.rs"]
+mod ratios;
 #[path = "pfaffian_refactor_tests.rs"]
 mod refactor_range;
 
