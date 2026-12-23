@@ -164,6 +164,12 @@ resident until the engine drops or calls `clear_vendor_resources()`.
 Production uses a fixed set of images. A caller submitting many distinct
 dynamic images should clear resources between completed workloads.
 
+Opening a nested session on a different device temporarily changes the
+current CUDA context. An outer session returns `RuntimeState` if asked to
+load an image, resolve a new symbol or query function attributes while
+that other context is current (#1477). Return to the owner before launching
+its kernels. Cached handles and launches need no extra driver queries.
+
 `module_cache_stats()` reports successful driver loads, image hits, resident
 images and resolved functions. Reusing the same static handle bypasses the
 image lookup. Clearing resources resets these counts. The driver controls

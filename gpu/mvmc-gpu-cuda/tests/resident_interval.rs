@@ -1325,6 +1325,75 @@ static DEVICE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mvmc.ptx"));
 #[path = "../../ptx_test_support.rs"]
 mod ptx_test_support;
 
+#[cfg(feature = "two-gpu-tests")]
+#[test]
+#[ignore = "requires two CUDA devices with distinct primary contexts"]
+fn two_gpu_nested_ptx_lookups_preserve_the_owner_context() {
+    use tenferro_ext::raw_exec::ModuleCacheStats;
+
+    let devices = cuda_devices().unwrap();
+    let ptx = ptx_test_support::rust_ptx();
+    let mut failures = Vec::new();
+    // Different runtimes on the same device share its primary context.
+    for (a, b) in [(0, 0), (0, 1), (1, 0)] {
+        let mut owner = CudaEngine::open(devices[a].id()).unwrap();
+        let mut nested = CudaEngine::open(devices[b].id()).unwrap();
+        let expected = (a != b).then_some(ErrorKind::RuntimeState);
+        let before = raw_exec_counters();
+        let (error, cache) = with_kernel_exec(&mut owner, "ptx.outer", |outer| {
+            with_kernel_exec(&mut nested, "ptx.inner", |inner| {
+                let cold = outer.module(ptx, &["retain_test_module"]);
+                assert_eq!(inner.module_cache_stats()?, ModuleCacheStats::default());
+                Ok((cold.err().map(|e| e.kind()), outer.module_cache_stats()?))
+            })
+        })
+        .unwrap();
+        let count = u64::from(a == b);
+        if error != expected || cache.loads != count {
+            // Report both device orders without launching a misbound function.
+            failures.push((a, b, error, cache));
+            continue;
+        }
+        assert_eq!(cache.modules, count as usize);
+        assert_eq!(cache.functions, count as usize);
+        assert_eq!(cache.hits, 0);
+
+        with_kernel_exec(&mut owner, "ptx.owner", |outer| {
+            let module = outer.static_module(ptx, &["retain_test_module"])?;
+            let function = module.function("retain_test_module")?;
+            with_kernel_exec(&mut nested, "ptx.lookup", |_| {
+                // An existing image still needs the owner for a new symbol.
+                let lookup = outer.module(ptx, &["fmad_probe"]);
+                assert_eq!(lookup.err().map(|e| e.kind()), expected);
+                assert_eq!(function.attributes().err().map(|e| e.kind()), expected);
+                Ok(())
+            })?;
+            assert_eq!(outer.module_cache_stats()?.functions, 1 + count as usize);
+            with_kernel_exec(&mut nested, "ptx.empty", |_| Ok(()))?;
+            outer.module(ptx, &["fmad_probe"])?;
+            let stats = outer.module_cache_stats()?;
+            assert_eq!((stats.loads, stats.modules, stats.functions), (1, 1, 2));
+            assert!(stats.hits > 0);
+            assert!(function.attributes()?.max_threads_per_block > 0);
+            // SAFETY: the restored owner launches a no-argument, no-access kernel.
+            unsafe { outer.launch(function, (1, 1, 1), 1, 0, &[]) }
+        })
+        .unwrap();
+        assert_eq!(
+            raw_exec_counters() - before,
+            RawExecCounters {
+                scopes: 5,
+                synchronizations: 5,
+                ..Default::default()
+            }
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "unexpected cold PTX loads {failures:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires CUDA"]
 fn static_modules_preserve_image_and_exports_within_a_scope() {
