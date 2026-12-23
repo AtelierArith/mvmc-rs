@@ -153,7 +153,6 @@ fn two_gpu_gc_chain_trace_and_nonunit_weights() {
 
 #[cfg(all(test, feature = "two-gpu-tests"))]
 fn check_trace(sampling: GcSampling) {
-    use crate::grand_canonical::tests::download;
     use crate::numerical_comparison::assert_close;
     use tenferro_gpu::cuda::CudaDeviceId;
     let [left, right] = crate::opt::matching_devices(0).unwrap();
@@ -200,16 +199,16 @@ fn check_trace(sampling: GcSampling) {
                     bin != 0,
                     None,
                     |exec, walkers, cursors, m| {
-                        let decision = download::<i32>(exec, walkers.decisions())?[0];
-                        let labels = download::<i32>(exec, walkers.current())?;
+                        let decision = exec.download_i32(walkers.decisions(), walkers.count())?[0];
+                        let labels = walkers.download_current(exec)?;
                         trace.push((
                             labels[..=labels[0] as usize].to_vec(),
                             labels[9..].to_vec(),
                             decision,
-                            download::<i32>(exec, cursors)?[0],
+                            exec.download_i32(cursors, walkers.count())?[0],
                         ));
                         if row < 32 {
-                            let mut logs = download::<f64>(exec, m.values())?;
+                            let mut logs = exec.download_f64(m.values(), 5 * walkers.count())?;
                             logs[2 * decision as usize] -= std::f64::consts::LN_2;
                             // SAFETY: upload the same five fields just downloaded.
                             unsafe {

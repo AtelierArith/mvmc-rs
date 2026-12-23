@@ -224,6 +224,24 @@ sampling and the complete PhysCal call. For the result boundary, use
 `resident_cg_failed_solve_aborts_by_default` to check calls, bytes, waits
 and the solver codes on both success and failure.
 
+### Grand-canonical proposals and replay cursors (#1527)
+
+[GeneralGcWalkers](../../gpu/mvmc-gpu-cuda/src/grand_canonical.rs) keeps
+the committed and proposed configurations in the same typed i32 layout.
+Each walker has one particle count, an ordered list and an occupancy
+table, each of the latter two as wide as the spin-orbital space.
+A proposal also holds three i32 move words and two FP64 probabilities.
+Commit writes one signed decision per walker. The sampled chain keeps
+one i32 tape cursor per walker.
+
+These full vectors use the tenferro session for allocation and inspection.
+Allocation preserves the zero fill and the stream that orders it before
+the first proposal. Random words stay in opaque u32 storage. The sampler
+only reads the leading aggregate restart flag, so that read retains its
+four-byte destination. The C fixed-move test reads all six result vectors
+including both snapshots of the committed configuration. The production
+move and commit issue no host transfers or waits.
+
 ### Stabilized Lanczos transfers (#1512)
 
 The [canonical](../../gpu/mvmc-gpu-cuda/src/stabilized.rs) and

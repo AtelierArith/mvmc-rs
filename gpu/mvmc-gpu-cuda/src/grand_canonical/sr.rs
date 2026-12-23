@@ -566,7 +566,6 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA for the uploaded GC derivative maps"]
     fn gc_dense_sr_maps_use_column_major_orbital_planes() {
-        use super::super::tests::download;
         use crate::numerical_comparison::assert_close;
         let file = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/gc_811/s1/namelist_opt.def");
@@ -580,7 +579,7 @@ mod tests {
             let sr = Dense::new(exec, &data, 1)?;
             Ok((
                 exec.download_i32(&sr.index, 8 * 8 * 16)?,
-                download::<f64>(exec, &sr.scale)?,
+                exec.download_f64(&sr.scale, 8 * 8 * 16)?,
             ))
         })
         .unwrap();
@@ -694,7 +693,6 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA, weighted GC dense SR on a fixed C replay tape"]
     fn gc_reweight_dense_sr_matches_c_for_uniform_rescaling() {
-        use super::super::tests::download;
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gc_811/general");
         let mut data = mvmc_expert_parsers::parse_expert_mode_files_with_opt_trans(
@@ -723,8 +721,8 @@ mod tests {
                 &mut chain,
                 false,
                 Some(&sr),
-                |exec, _, _, m| {
-                    let mut logs = download::<f64>(exec, m.values())?;
+                |exec, walkers, _, m| {
+                    let mut logs = exec.download_f64(m.values(), 5 * walkers.count())?;
                     // Multiply all weights by four. Normalized SR must give the
                     // original C update, including the diagonal variance cutoff.
                     logs[0] -= std::f64::consts::LN_2;
