@@ -251,14 +251,13 @@ fn rounded<T: PfScalar>(x: f64, exp: i32, phase: i32, a: f64, tie: i32) -> T {
         let h = base as f64 + 0.5;
         // Because 1+a is in [1/2, 2], u outside [h/2, 2h] settles
         // the sign. Inside that interval Sterbenz's lemma makes u-h
-        // exact. At u=h use the sign of -a directly because (-h)*a
-        // can underflow even when a is nonzero.
-        let rem = if u == h {
-            -a
-        } else if u < h * 0.5 || u > h * 2. {
+        // exact. Compare twice the gap so 2h is an exact odd integer
+        // at least one. This keeps the sign even at u=h=1/2 with a
+        // minimum subnormal correction, without a separate tie path.
+        let rem = if u < h * 0.5 || u > h * 2. {
             u - h
         } else {
-            fma(-h, a, u - h)
+            fma(-2. * h, a, 2. * (u - h))
         };
         let up = rem > 0. || (rem == 0. && (tie > 0 || (tie == 0 && base & 1 != 0)));
         v = ldexp((base + u64::from(up)) as f64, least);
