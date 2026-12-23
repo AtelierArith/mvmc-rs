@@ -11,6 +11,8 @@ use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 mod extreme;
 #[path = "pfaffian_growth_tests.rs"]
 mod growth;
+#[path = "pfaffian_product_tests.rs"]
+mod products;
 #[path = "pfaffian_refactor_tests.rs"]
 mod refactor_range;
 

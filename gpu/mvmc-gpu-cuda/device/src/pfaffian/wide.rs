@@ -184,7 +184,7 @@ unsafe fn tiled_product(plane: Plane<f64>, inv: *const i32) -> bool {
 unsafe fn scatter(out: *mut f64, inv: *const i32, n: i32, i0: i32, j: i32, col: [f64; 4]) -> bool {
     let c = *inv.at(j);
     let mut bad = false;
-    for (p, value) in col.into_iter().enumerate() {
+    for (p, &value) in col.iter().enumerate() {
         let i = i0 + p as i32;
         if i <= j {
             let r = *inv.at(i);

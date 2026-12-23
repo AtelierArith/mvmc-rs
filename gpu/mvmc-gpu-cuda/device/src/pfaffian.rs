@@ -69,7 +69,7 @@ pub(crate) fn plane_cells(side: i32) -> impl Iterator<Item = (i32, i32, i32)> {
 #[inline(always)]
 pub(crate) unsafe fn swap_cell<T: Copy>(x: *mut T, y: *mut T) {
     // The pivot may already be in place. The two pointers can coincide.
-    core::ptr::swap(x, y);
+    (*x, *y) = (*y, *x);
 }
 
 mod batched;
