@@ -237,6 +237,121 @@ fn general_model(
 }
 
 #[test]
+#[ignore = "requires CUDA for complete GC endpoint table uploads"]
+fn gc_endpoint_tables_outlive_their_host_inputs() {
+    use num_complex::Complex64 as C;
+    use std::mem::size_of_val;
+    use tenferro_ext::raw_exec::RawExecCounters;
+
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    with_raw_exec(&mut backend, "test.gc.endpoint_tables", |exec| {
+        let state = GeneralGcWalkers::new(exec, 4, &[&[], &[0, 1]])?;
+        for projected in [false, true] {
+            let (mut data, mut slater, _) = general_model(&model_path(projected));
+            if !projected {
+                data.n_gutzwiller_idx = 0;
+                data.gutzwiller_terms.clear();
+                data.n_jastrow_idx = 0;
+                data.jastrow_terms.clear();
+            }
+            let before = raw_exec_counters();
+            // Reject each invalid table before submitting the first copy.
+            data.qp_weights.as_mut().unwrap().qp_full_weight[0] = C::from(f64::NAN);
+            assert!(GeneralGcEndpoints::new(exec, &state, &data, &slater).is_err());
+            data.qp_weights.as_mut().unwrap().qp_full_weight[0] = C::new(2., -3.);
+            slater.as_mut_slice()[1] = C::from(f64::INFINITY);
+            assert!(GeneralGcEndpoints::new(exec, &state, &data, &slater).is_err());
+            slater.as_mut_slice()[1] = C::new(-4., 5.);
+            if projected {
+                data.gutzwiller_terms[0].value = C::from(f64::NAN);
+                assert!(GeneralGcEndpoints::new(exec, &state, &data, &slater).is_err());
+                data.gutzwiller_terms[0].value = C::from(0.25);
+            }
+            assert_eq!(raw_exec_counters() - before, RawExecCounters::default());
+            let model = GeneralGcEndpoints::new(exec, &state, &data, &slater)?;
+            let expected: Vec<_> = data.projection_parameters().iter().map(|x| x.re).collect();
+            assert_eq!(expected.is_empty(), !projected);
+            let weights = &data.qp_weights.as_ref().unwrap().qp_full_weight;
+            let bytes = size_of_val(weights.as_slice())
+                + size_of_val(slater.as_slice())
+                + size_of_val(expected.as_slice())
+                + model.terms.byte_len();
+            assert_eq!(
+                raw_exec_counters() - before,
+                RawExecCounters {
+                    upload_calls: if projected { 4 } else { 3 },
+                    upload_bytes: bytes as u64,
+                    ..Default::default()
+                }
+            );
+            // The temporary real parameter vector is already gone. Invalidate
+            // the other sources before the first wait and verify raw copies.
+            let weights = weights.clone();
+            let matrix = slater.as_slice().to_vec();
+            data.qp_weights
+                .as_mut()
+                .unwrap()
+                .qp_full_weight
+                .fill(C::ZERO);
+            slater.as_mut_slice().fill(C::ZERO);
+            assert_eq!(download::<C>(exec, &model.weights)?, weights);
+            assert_eq!(download::<C>(exec, &model.slater)?, matrix);
+            assert_ne!(exec.ptr(&model.parameters)?, 0);
+            assert_eq!(download::<f64>(exec, &model.parameters)?, expected);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA to measure GC endpoint preparation"]
+fn gc_endpoint_preparation_traffic_and_latency() {
+    let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    // The fixture names distinguish one plane (general) from four (projected).
+    // Both have projection coefficients. The empty table is tested separately.
+    for projected in [false, true] {
+        let (data, mut slater, _) = general_model(&model_path(projected));
+        if projected {
+            slater.as_mut_slice()[1].im = 0.25;
+        } else {
+            for z in slater.as_mut_slice() {
+                z.im = 0.;
+            }
+        }
+        for walkers in [1, 64] {
+            let state = with_raw_exec(&mut backend, "test.gc.setup", |exec| {
+                GeneralGcWalkers::new(exec, 4, &vec![&[][..]; walkers])
+            })
+            .unwrap();
+            let mut timings = Vec::new();
+            let mut first = None;
+            for pass in 0..121 {
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                let model = with_raw_exec(&mut backend, "test.gc.prepare", |exec| {
+                    GeneralGcEndpoints::new(exec, &state, &data, &slater)
+                })
+                .unwrap();
+                let elapsed = start.elapsed().as_nanos();
+                let traffic = raw_exec_counters() - before;
+                assert_eq!(first.get_or_insert(traffic), &traffic);
+                drop(model);
+                if pass >= 20 {
+                    timings.push(elapsed);
+                }
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "gc.endpoint.prepare projected={projected} walkers={walkers} median_ns={} {:?}",
+                timings[50],
+                first.unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA; C v1.5.0 #811 general APBC chain, endpoint and decision replay"]
 fn general_gc_device_endpoints_reproduce_saved_c_chain() {
     check_saved_chain(&model_path(false), [222, 948]);
