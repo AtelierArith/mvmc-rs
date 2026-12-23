@@ -9,7 +9,7 @@ mod spin20;
 mod wide;
 use super::stabilized::{CanonicalLanczos, CanonicalReport, Diagnostics};
 use num_complex::Complex64 as C;
-use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg};
+use tenferro_ext::raw_exec::{raw_exec_counters, with_raw_exec, Arg, RawExecCounters};
 use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
 pub(crate) use wide::cyclic_input;
 
@@ -563,6 +563,32 @@ fn validates_four_site_input() {
     data.modpara.nvmc_sample = 257;
     assert!(CanonicalLanczos::prepare(data).is_err());
 }
+
+// Diagnostics add all trace rows and the first power table only. No other
+// chain's moment matrices, power columns or endpoint scratch should cross.
+fn check_diagnostic_traffic(
+    traffic: RawExecCounters,
+    model: &CanonicalLanczos,
+    report: &CanonicalReport,
+    d: usize,
+) {
+    assert_eq!(
+        (
+            traffic.upload_calls,
+            traffic.download_calls,
+            traffic.synchronizations,
+            traffic.scopes
+        ),
+        (2, 4, 6, 2)
+    );
+    let moments = 3 * d * d * report.blocks;
+    let trace_words = 2 * report.chains * report.samples * model.trace_width();
+    assert_eq!(
+        traffic.download_bytes,
+        (16 * moments + 8 * (37 + trace_words + 16 * model.keys)) as u64
+    );
+}
+
 #[test]
 #[ignore = "CUDA, scaled canonical Power-Lanczos fit and final chain"]
 fn stabilized_moments_match_c() {
@@ -573,7 +599,9 @@ fn stabilized_moments_match_c() {
         let model = CanonicalLanczos::prepare(data).unwrap();
         let mut diag = Diagnostics::default();
         for _ in 0..2 {
+            let before = raw_exec_counters();
             let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+            check_diagnostic_traffic(raw_exec_counters() - before, &model, &report, case.d);
             for k in 0..=case.d {
                 let logs = case
                     .expected_powers

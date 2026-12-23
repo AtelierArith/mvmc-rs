@@ -235,7 +235,10 @@ fn check_multichain(pair: bool) {
                     )
                     .unwrap()
             } else {
-                model.execute(&mut engine, None, Some(&mut diag)).unwrap()
+                let before = raw_exec_counters();
+                let report = model.execute(&mut engine, None, Some(&mut diag)).unwrap();
+                check_diagnostic_traffic(raw_exec_counters() - before, &model, &report, d);
+                report
             };
             assert_eq!(diag.trace.len(), trace.len());
             for (i, (actual, want)) in diag
