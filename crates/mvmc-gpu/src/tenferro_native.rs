@@ -30,7 +30,7 @@
 use std::marker::PhantomData;
 
 use num_complex::Complex64;
-use pfapack::julia_complex::{subnormal_quotient, subnormal_unit_divisor};
+use pfapack::julia_complex::{binary_step, needs_range_check, range_quotient, unit_divisor};
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::{Diag, LinalgOps, TriangularSolveOptions, Uplo};
 use tenferro_runtime::CoreOps;
@@ -43,9 +43,14 @@ use crate::{BatchOutput, Error, PfScalar, PlaneStatus};
 
 type R<X> = tenferro_tensor::Result<X>;
 
-// Only the signed-unit entries of a row over a subnormal pivot need
-// their exact divisor for the next row. Ordinary batches allocate nothing.
-type TinyReciprocals = Vec<(usize, Complex64)>;
+// Preserve an exact divisor for the next row's signed-unit products
+// only at risk of overflow. Ordinary batches allocate nothing here.
+#[derive(Default)]
+struct RowDivisions {
+    max_edge: f64,
+    large_products: bool,
+    units: Vec<(usize, Complex64)>,
+}
 
 struct Ops<'a, T: PfScalar> {
     sess: &'a mut dyn Engine,
@@ -398,25 +403,25 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         &mut self,
         rhs: &Tensor,
         pivot: &Tensor,
-        tiny: &mut TinyReciprocals,
+        divisions: &mut RowDivisions,
     ) -> R<Tensor> {
-        tiny.clear();
+        divisions.units.clear();
         let mut result = self.div(rhs, pivot)?;
         if T::IS_COMPLEX {
             for (q, &z) in pivot.as_slice::<Complex64>()?.iter().enumerate() {
-                if z.re.is_subnormal() && z.im.is_subnormal() {
+                if needs_range_check(z, divisions.max_edge) {
                     // [1, n, P] column-major rows are contiguous within a plane.
                     let span = q * self.n..(q + 1) * self.n;
                     let src = &rhs.as_slice::<Complex64>()?[span.clone()];
                     let dst = &mut result.as_slice_mut::<Complex64>()?[span];
                     for (j, (&a, b)) in src.iter().zip(dst).enumerate() {
-                        if let Some(value) = subnormal_quotient(a, z) {
+                        if let Some(value) = range_quotient(a, z) {
                             *b = value;
-                            if let Some(w) =
-                                subnormal_unit_divisor(a, z).filter(|_| value.is_finite())
-                            {
-                                tiny.push((q * self.n + j, w));
-                            }
+                        }
+                        // Even a well-scaled 1/z can round before the next
+                        // multiplication by a much larger edge (#1514).
+                        if let Some(w) = unit_divisor(a, z).filter(|_| b.is_finite()) {
+                            divisions.units.push((q * self.n + j, w));
                         }
                     }
                 }
@@ -432,34 +437,94 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         previous: &Tensor,
         edge: &Tensor,
         pivot: &Tensor,
-        tiny: &mut TinyReciprocals,
+        divisions: &mut RowDivisions,
     ) -> R<Tensor> {
         let mut product = self.mul(previous, edge)?;
-        if !tiny.is_empty() {
+        let mut scaled = Vec::new();
+        if !divisions.units.is_empty() {
             let edges = edge.as_slice::<Complex64>()?;
+            let pivots = pivot.as_slice::<Complex64>()?;
+            let rhs = b.as_slice::<Complex64>()?;
             let values = product.as_slice_mut::<Complex64>()?;
-            for &(i, divisor) in tiny.iter() {
-                if let Some(value) = subnormal_quotient(edges[i / self.n], divisor) {
+            for &(i, divisor) in &divisions.units {
+                let q = i / self.n;
+                if rhs[i] == Complex64::ZERO {
+                    if let Some(value) = binary_step(divisor, edges[q], pivots[q]) {
+                        scaled.push((i, if FORWARD { -value } else { value }));
+                    }
+                }
+                if let Some(value) = range_quotient(edges[q], divisor) {
                     values[i] = value;
                 }
             }
         }
         let combine = if FORWARD { Self::sub } else { Self::add };
         let numerator = combine(self, b, &product)?;
-        let result = self.divide_row(&numerator, pivot, tiny)?;
-        let mut result = if numerator.as_slice::<T>()?.iter().all(|v| v.finite()) {
+        let finite = numerator.as_slice::<T>()?.iter().all(|v| v.finite());
+        // divide_row reuses the signed-unit list. Protect the preceding
+        // row's exact quotient against a rounded retry.
+        let check_products = T::IS_COMPLEX && (!finite || divisions.large_products);
+        let protected = if check_products {
+            std::mem::take(&mut divisions.units)
+        } else {
+            Vec::new()
+        };
+        let result = self.divide_row(&numerator, pivot, divisions)?;
+        let mut result = if finite {
             result
         } else {
             // A product can overflow before division by a large pivot (#1444).
             // Factor out the divisor only for those entries. A genuinely
             // unrepresentable inverse still fails at the batch boundary.
-            let finite = self.is_finite(&numerator)?;
+            let mut keep = self.is_finite(&numerator)?;
+            if T::IS_COMPLEX {
+                // Dividing first by a signed unit cannot recover range.
+                // Avoid replaying the rounded reciprocal here (#1514).
+                let rhs = b.as_slice::<T>()?;
+                let pivots = pivot.as_slice::<T>()?;
+                for (i, value) in keep.as_slice_mut::<bool>()?.iter_mut().enumerate() {
+                    if !*value && rhs[i] == T::ZERO && pivots[i / self.n].is_axis_unit() {
+                        *value = true;
+                    }
+                }
+            }
             let rhs = self.div(b, pivot)?;
             let ratio = self.div(edge, pivot)?;
             let correction = self.mul(previous, &ratio)?;
             let recovered = combine(self, &rhs, &correction)?;
-            self.select(&finite, &result, &recovered)?
+            self.select(&keep, &result, &recovered)?
         };
+        // Both tensor orders can lose a component of a complex sum.
+        // Check only failed entries and those in the largest exponent.
+        if check_products {
+            let prev = previous.as_slice::<T>()?;
+            let edges = edge.as_slice::<T>()?;
+            let pivots = pivot.as_slice::<T>()?;
+            let rhs = b.as_slice::<T>()?;
+            let num = numerator.as_slice::<T>()?;
+            for (i, out) in result.as_slice_mut::<T>()?.iter_mut().enumerate() {
+                if (!num[i].finite() || !out.finite() || out.has_top_exponent())
+                    && rhs[i] == T::ZERO
+                    && protected.binary_search_by_key(&i, |&(j, _)| j).is_err()
+                {
+                    let q = i / self.n;
+                    let e = if FORWARD { -edges[q] } else { edges[q] };
+                    if let Some(v) =
+                        pfapack::range::recover_tridiagonal_product(prev[i], e, pivots[q])
+                    {
+                        *out = v;
+                    }
+                }
+            }
+        }
+        // Reapply the directly evaluated quotient after the ordinary
+        // tenferro division and any overflow recovery (#1444, #1514).
+        if !scaled.is_empty() {
+            let values = result.as_slice_mut::<Complex64>()?;
+            for (i, value) in scaled {
+                values[i] = value;
+            }
+        }
         // Reuse the tensor division and its storage. Unlike overflow, a
         // rounded-away product can leave a completely finite row (#1467).
         let divisors = pivot.as_slice::<T>()?;
@@ -512,24 +577,51 @@ impl<'a, T: PfScalar> Ops<'a, T> {
         let row = |ops: &mut Self, i: usize| ops.sl(&mm, &[i, 0, 0], &[i + 1, n, p]);
         let mut rows: Vec<Option<Tensor>> = (0..n).map(|_| None).collect();
         let b0 = row(self, 0)?;
-        let mut tiny = TinyReciprocals::new();
+        let mut divisions = RowDivisions::default();
+        if T::IS_COMPLEX {
+            // The reverse sweep can apply an axis pivot before the
+            // complex one. Bound both edge and edge/pivot in one pass.
+            let mut min_axis = 1_f64;
+            for (i, edge) in entries.iter().enumerate() {
+                for z in edge.as_slice::<Complex64>()? {
+                    let peak = z.re.abs().max(z.im.abs());
+                    if i % 2 == 1 {
+                        divisions.max_edge = divisions.max_edge.max(peak);
+                    } else if peak != 0. && (z.re == 0. || z.im == 0.) {
+                        min_axis = min_axis.min(peak);
+                    }
+                }
+            }
+            divisions.large_products = n >= 6 && divisions.max_edge >= 2_f64.powi(511);
+            divisions.max_edge /= min_axis;
+        }
         // Forward denominators are the unnegated superdiagonal entries.
-        rows[1] = Some(self.divide_row(&b0, &entries[0], &mut tiny)?);
+        rows[1] = Some(self.divide_row(&b0, &entries[0], &mut divisions)?);
         for i in (2..n).step_by(2) {
             let bi = row(self, i)?;
             let previous = rows[i - 1].as_ref().expect("odd row computed");
-            rows[i + 1] =
-                Some(self.solve_row::<true>(&bi, previous, &vt[i - 1], &entries[i], &mut tiny)?);
+            rows[i + 1] = Some(self.solve_row::<true>(
+                &bi,
+                previous,
+                &vt[i - 1],
+                &entries[i],
+                &mut divisions,
+            )?);
         }
         let bl = row(self, n - 1)?;
-        rows[n - 2] = Some(self.divide_row(&bl, &vt[n - 2], &mut tiny)?);
+        rows[n - 2] = Some(self.divide_row(&bl, &vt[n - 2], &mut divisions)?);
         let mut i = n as isize - 3;
         while i >= 1 {
             let iu = i as usize;
             let bi = row(self, iu)?;
             let previous = rows[iu + 1].as_ref().expect("even row computed");
-            rows[iu - 1] =
-                Some(self.solve_row::<false>(&bi, previous, &vt[iu], &vt[iu - 1], &mut tiny)?);
+            rows[iu - 1] = Some(self.solve_row::<false>(
+                &bi,
+                previous,
+                &vt[iu],
+                &vt[iu - 1],
+                &mut divisions,
+            )?);
             i -= 2;
         }
         let refs: Vec<&Tensor> = rows

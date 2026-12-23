@@ -10,8 +10,8 @@ use num_complex::Complex64;
 
 mod product;
 mod tridiagonal;
-pub use product::PivotProducts;
 pub(crate) use product::PivotScale;
+pub use product::{recover_tridiagonal_product, PivotProducts};
 #[cfg(feature = "faer-backend")]
 pub(crate) use tridiagonal::extreme;
 pub(crate) use tridiagonal::{repair_step, tiny_factor};
@@ -40,12 +40,29 @@ pub trait ScaleScalar:
         x.abs() < 1. && y.abs() < 1. && (x != 0. || y != 0.)
     }
 
+    /// Division by a signed real or imaginary unit can only permute
+    /// components and their signs. It cannot recover an overflow.
+    #[inline]
+    fn is_axis_unit(self) -> bool {
+        let [x, y] = self.scale_components();
+        (x.abs() == 1. && y == 0.) || (x == 0. && y.abs() == 1.)
+    }
+
     /// A component of a finite result lies in the largest binary exponent.
     /// This only selects candidates for an exact check, never rejects one.
     #[inline]
     fn has_top_exponent(self) -> bool {
         let [re, im] = self.scale_components();
         re.abs() > f64::MAX / 2. || im.abs() > f64::MAX / 2.
+    }
+
+    /// Two mixed factors below 2^511 cannot produce a real term at
+    /// the overflow boundary, or a sum in the largest binary exponent.
+    #[inline]
+    fn large_product_factor(self) -> bool {
+        const LARGE: f64 = f64::from_bits((1023 + 511) << 52);
+        let [re, im] = self.scale_components();
+        (re.abs() >= LARGE || im.abs() >= LARGE) && re != 0. && im != 0.
     }
 }
 

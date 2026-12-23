@@ -70,6 +70,54 @@ fn colmat_must_not_publish_a_rounded_finite_inverse_on_true_overflow() {
 }
 
 #[test]
+fn a_second_pivot_can_push_an_ordinary_panel_ratio_over_the_limit() {
+    use Complex64 as Z;
+    // Each nonzero component lies between 2^-511 and 2^511, but
+    // B30 = p/(w*t) has real part 2^1024. Colmat can return MAX.
+    let x = 2_f64.powi(-340);
+    let w = Z::new(x, x / 4.);
+    let p = Z::new(4.25 - 2_f64.powi(-28), 2_f64.powi(-26)) * 2_f64.powi(298);
+    let t = Z::from(2_f64.powi(-384));
+    for n in [4, 64, 128] {
+        let mut provider = ComplexPfaffianInverseWorkspace::new(n);
+        let mut lower = vec![Z::ZERO; n * n];
+        let mut work = lower.clone();
+        for edges in [[w, p, t], [t, p, w]] {
+            let mut a = vec![Z::ZERO; n * n];
+            for i in 0..n - 1 {
+                a[i + (i + 1) * n] = edges.get(i).copied().unwrap_or(Z::ONE);
+            }
+            let input = a.clone();
+            let result = provider.rebuild_upper::<false>(&mut a, &mut lower, &mut work, |_| true);
+            assert!(result.is_err(), "n={n} edges={edges:?}");
+            assert_eq!(a, input);
+        }
+    }
+}
+
+#[test]
+fn a_finite_panel_product_can_lose_a_nonzero_imaginary_component() {
+    use Complex64 as Z;
+    let h = 2_f64.powi(512);
+    let p = h * Z::new(1., 1. + f64::EPSILON);
+    let q = -h * Z::new(1., 1. - f64::EPSILON);
+    // B50 = (p*q)/(4i) = -2^1023 + i·2^918. The rounded panel
+    // multiplication can lose the imaginary part entirely.
+    let mut a = [Z::ZERO; 36];
+    let edges = [4. * Z::I, q, Z::ONE, p, Z::ONE];
+    for (i, edge) in edges.into_iter().enumerate() {
+        a[i + (i + 1) * 6] = edge;
+    }
+    let input = a;
+    let mut lower = [Z::ZERO; 36];
+    let mut work = lower;
+    let mut panel = ComplexPfaffianInverseWorkspace::new(6);
+    let result = panel.rebuild_upper::<false>(&mut a, &mut lower, &mut work, |_| true);
+    assert!(result.is_err());
+    assert_eq!(a, input);
+}
+
+#[test]
 fn subnormal_reciprocal_can_recover_from_the_original_upper_triangle() {
     use pfapack::faer_pfaffian::PfaffianError;
     use pfapack::{utu2inv_complex, utu2pfa_complex, zsktf2_c_compat, PivotIndex1Based, SqMat};

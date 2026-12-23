@@ -230,6 +230,82 @@ pub(super) fn extreme<T: PfScalar>(v: T) -> bool {
     v.max_component() >= ldexp(1.0, 511) || v.nonzero_below(ldexp(1.0, -511))
 }
 
+/// A complex solve can amplify p by two reciprocals. If each lane
+/// lies in [2^-340, 2^340), even the two-term numerator of (p/t)/w
+/// stays below the binary64 overflow boundary. The real solver only
+/// needs the two-factor screen above.
+#[inline(always)]
+pub(super) fn inverse_risk<T: ResidentScalar>(value: T) -> bool {
+    if T::COMPLEX {
+        value.max_component() >= ldexp(1.0, 340) || value.nonzero_below(ldexp(1.0, -340))
+    } else {
+        extreme(value)
+    }
+}
+
+/// A reciprocal followed by multiplication can give the wrong result
+/// on either side of the overflow boundary (#1514). Screen only after
+/// the caller finds an extreme exponent and use the original rows.
+#[inline(never)]
+pub(super) unsafe fn amplified<T: ResidentScalar, const BATCH: bool>(a: *const T, n: i32) -> Order {
+    let mut front = false;
+    let mut back = false;
+    for i in block_range(0, n) {
+        let mut peak = T::ZERO;
+        let mut column = i;
+        for j in 0..n {
+            if i != j {
+                let value = product::edge(a, n, i, j);
+                if value.max_component() > peak.max_component() {
+                    peak = value;
+                    column = j;
+                }
+            }
+        }
+        // Either p/w or (p/t)/w may reach the midpoint. Bound
+        // the latter with the smallest adjacent axial divisor t.
+        // Two connected complex factors can lose one component of
+        // the product even when the panel returns finite entries.
+        // Request an upper solve only for a connected large edge.
+        let mixed = BATCH && n >= 6 && !peak.axial() && peak.max_component() >= ldexp(1., 511);
+        let mut scale = 1.;
+        for k in 0..n {
+            if k != column && k != i {
+                let t = product::edge(a, n, column, k);
+                if mixed && t != T::ZERO {
+                    front = true;
+                    break;
+                }
+                if t.axial() && t != T::ZERO {
+                    scale = fmin(scale, t.max_component());
+                }
+            }
+        }
+        for j in 0..n {
+            if j == i || column == i {
+                continue;
+            }
+            let d = product::edge(a, n, i, j);
+            if d.axial() {
+                continue;
+            }
+            if peak.max_component() / scale >= d.max_component() * ldexp(1., 1023) {
+                // Process the real scale first. The final paired solve
+                // then divides the scaled edge directly by the pivot.
+                front |= j > column;
+                back |= j < column;
+            }
+        }
+    }
+    if sync_or(front) {
+        Order::FromStart
+    } else if sync_or(back) {
+        Order::FromEnd
+    } else {
+        Order::Unchanged
+    }
+}
+
 /// A large axial pivot can map one component of another edge to the
 /// subnormal range before a later pivot would magnify it. Eliminate the
 /// smaller edge first by factoring from the appropriate end (#1467).

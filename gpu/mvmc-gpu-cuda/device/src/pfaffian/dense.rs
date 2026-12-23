@@ -227,7 +227,7 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
         *y.at(i) = if r == c { T::ONE } else { T::ZERO };
         let entry = *a.at(i);
         tiny |= entry.tiny();
-        extreme |= panel::extreme(entry);
+        extreme |= panel::inverse_risk(entry);
     }
     if sync_or(tiny || extreme) {
         // Gauss–Jordan can form a rounded subnormal z/p, then invert it.
@@ -236,7 +236,14 @@ pub(crate) unsafe fn resident_block_inverse<T: ResidentScalar>(
         if T::COMPLEX && sync_or(tiny) {
             return panel::paired_inverse_direct(a, y, n, col);
         }
-        let order = panel::direct_order(a, n);
+        let mut order = if T::COMPLEX {
+            panel::amplified::<T, false>(a, n)
+        } else {
+            panel::Order::Unchanged
+        };
+        if order == panel::Order::Unchanged {
+            order = panel::direct_order(a, n);
+        }
         if order != panel::Order::Unchanged {
             let reverse = order == panel::Order::FromEnd;
             if reverse {
