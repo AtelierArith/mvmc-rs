@@ -1,4 +1,4 @@
-// Independent kernel probes for #1437, #1451, #1454 and #1458. See README.md for the extraction.
+// Independent kernel probes for #1437, #1451, #1454, #1458 and #1475. See README.md.
 #include <complex.h>
 #include <float.h>
 #include <math.h>
@@ -175,7 +175,35 @@ static int reciprocal(int rot, double y) {
     return !expected || !(cabs(z * mat[2] - 1.) <= tol && cabs(z * mat[1] + 1.) <= tol);
 }
 
+// Normal complex reciprocal in the first ZSKTF2 update (#1475).
+static int quotient(int n, double delta) {
+    const double complex p = 5. + 19. * I;
+    memset(input, 0, n * n * sizeof(*input));
+    set_pair(n, 0, 1, delta - 1.);
+    set_pair(n, 0, 3, 1.);
+    set_pair(n, 1, 2, p);
+    set_pair(n, 2, 3, p);
+    for (int i = 4; i < n; i += 2) set_pair(n, i, i + 1, 1.);
+    double complex pf = -37.;
+    const int status = solve(n, 2, &pf);
+    printf("n=%d delta=%a status=%d Pf=(%a,%a) B01=(%a,%a)\n",
+           n, delta, status, creal(pf), cimag(pf), creal(mat[n]), cimag(mat[n]));
+    if (delta == 0.) return status != (n == 4 ? 1 : n - 2) || pf != -37.;
+    const double tol = 8 * DBL_EPSILON;
+    return status != 0 || !(cabs(pf - delta * p) <= tol * cabs(delta * p))
+           || !(cabs(mat[n] * delta - 1.) <= tol);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--quotient") == 0) {
+        const int sizes[] = {4, 6, 64, 128, 130};
+        int failed = 0;
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
+            failed += quotient(sizes[i], 0.);
+            failed += quotient(sizes[i], 0x1p-24);
+        }
+        return failed != 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--reciprocal") == 0) {
         const double edge = 0x1p-1051;
         const double values[] = {4 * edge, 2 * edge, nextafter(edge, 1.), edge, 0.};

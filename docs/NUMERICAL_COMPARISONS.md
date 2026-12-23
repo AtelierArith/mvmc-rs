@@ -796,6 +796,68 @@ Pfaffian would round the result to subnormal quanta. Allow eight machine
 epsilons relative for the short division and products, plus eight
 subnormal quanta absolute.
 
+### Normal complex upper pivots (#1475)
+
+For the C-compatible full and paired CPU factorizations, follow the
+[GNU Fortran ZSKTF2 quotient](../c_toolbox/pfaffian_zskr2/README.md#normal-complex-pivot-1475)
+when the squared pivot norm is normal. Keep the scaled fallback outside
+that range. This choice applies to the full sampler recovery and the
+partial factorizations used by nodal, backflow, grand-canonical and
+stabilized amplitudes. The ordinary colmat `pfaffian_inverse` dispatch,
+the separate full FSZ quotient, tensor division and GPU kernels are unchanged.
+
+Set A01 = δ−1, A03 = 1 and A12 = A23 = p = 5+19i in the strict upper
+triangle of an otherwise zero four-row skew matrix. The first numerical
+difference is the real part of 1/p, before the rank-two update. The
+squared-modulus expression makes the new A01 equal to δ−i·2⁻⁵⁵.
+For δ = 0 this changes a zero pivot into a false success. Require the
+[full solver's INFO](../c_toolbox/pfaffian_condition/README.md#normal-complex-reciprocal-1475)
+and a zero [three-hop amplitude](../c_toolbox/lanczos_child/README.md#normal-complex-pivot-1475).
+At δ = 2⁻²⁴ the old relative error in the Pfaffian is 2⁻³¹. With
+the reference cancellation exact, allow eight binary64 epsilons relative
+for the final Pfaffian δp, scaled inverse cofactor δB01 = 1 and
+conjugated Green function ratio. Compare RNG and decisions separately
+up to any change of control path.
+
+The quotient alone cannot establish singularity. With A12 = A23 =
+p = 1+12i or 1+15i, the [C 1.5.0 FSZ
+reproducer](https://github.com/tmisawa/Julia-mVMC/issues/157)
+gives A01 = δ−i·2⁻⁵⁶ after elimination. C accepts the singular
+matrix at δ = 0 and rejects the invertible matrix at δ = i·2⁻⁵⁶.
+Exchanging the real and imaginary parts of p reverses the sign.
+The null vector at δ = 0 follows from A(e₁+e₃) = δe₀. Both
+signs of the tiny perturbation matter, so a fixed cutoff would be incorrect.
+
+For an individual update Aij ← (Aij + Xi·Yj/p) − Yi·Xj/p, use a
+provably exact real or imaginary ratio Yj/p when Yi or Xj is zero.
+Apply the same rule to Yi/p when Xi or Yj is zero. For example,
+A01 = 1+δ, A02 = p, A13 = 1, A23 = p interchanges the roles of the
+terms. Its Pfaffian is δp. A rounded reciprocal can now erase
+δ = −i·2⁻⁵⁶. A nonzero Xj can also occur in an entry with Yi = 0.
+Keep both original products when both contribute, including in the
+same column as an isolated update.
+
+Use the original lanes to prove that the ratio is exact. A binary
+shift must be reversible. For other scales, a fused product residual
+must vanish in each lane, and the low bit of the exact product must be
+in range. A one-step difference in an input is significant. The
+independent ZSKTF2 control A12 = −71+39i, A01 = δ−(1+4i) at
+p = 5+19i exercises the ordinary quotient with a non-axis ratio.
+The original A12 = 2p and A01 = δ−2 control also has Pf = δp.
+
+For the additional negative real control δ = −2⁻²⁴, the lower
+panel in colmat 0.36.0 chooses the leading pair of magnitude
+s + 2⁻²⁴, with s = 1 or 2. Put h = 2⁻²⁴/s. Rounding 1/(1+h)
+to binary64 gives 1−h+h² for these two dyadic h. Subtracting from
+one and multiplying by 1+h then gives h(1−h²). Thus this first
+reciprocal alone contributes a relative h² in the Pfaffian and,
+to first order, the inverse. At orders 64 and 128 the measured
+relative Pfaffian errors were 16 and about 4.2 machine epsilons
+for s = 1 and 2 respectively. Include that h² term only on the
+negative real control for the combined solver. The cofactor
+Pf·B01 = p retains the original eight-epsilon bound for every
+configuration, as do the zero and nearby imaginary pivot checks.
+
 ### Growth in a full skew update (#1451)
 
 In the [C 1.5.0 reproducer](https://github.com/tmisawa/Julia-mVMC/issues/150),

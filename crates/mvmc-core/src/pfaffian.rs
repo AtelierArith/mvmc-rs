@@ -1655,6 +1655,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normal_complex_platform_pivot_preserves_the_singular_boundary() {
+        // The GNU ZSKTF2 probe in c_toolbox/pfaffian_zskr2 cancels
+        // both numerators exactly. With twice the pivot, the
+        // squared-modulus reciprocal leaves -i*2^-54.
+        for scale in [1., 2.] {
+            check_complex_boundary(Complex64::new(5., 19.), scale, 2_f64.powi(-24).into());
+        }
+    }
+
+    #[test]
+    fn normal_complex_exact_unit_ratio_keeps_tiny_imaginary_pivots() {
+        // Here even the GNU quotient leaves a spurious imaginary pivot.
+        // The same error can erase a true pivot of the opposite sign.
+        let tiny = Complex64::new(0., 2_f64.powi(-56));
+        for p in [Complex64::new(1., 12.), Complex64::new(1., 15.)] {
+            for scale in [1., 2.] {
+                check_complex_boundary(p, scale, tiny * scale);
+                check_complex_boundary(Complex64::new(p.im, p.re), scale, -tiny * scale);
+            }
+        }
+    }
+
+    fn check_complex_boundary(p: Complex64, scale: f64, perturbation: Complex64) {
+        for n in [4, 64, 128] {
+            let ne = n / 2;
+            let sites: Vec<_> = (0..n).map(|i| (i % ne) as i64).collect();
+            let pool = ThreadedPfaPackWorkspace::new(n, 1);
+            let mut slater = SlaterElmFlat::zeros(1, ne);
+            let mut inv = InvMColMajor::zeros(1, ne);
+            for delta in [Complex64::ZERO, perturbation, -perturbation] {
+                for (i, j, value) in [
+                    (0, 1, delta - scale),
+                    (0, 3, Complex64::ONE),
+                    (1, 2, p * scale),
+                    (2, 3, p),
+                ]
+                .into_iter()
+                .chain((4..n).step_by(2).map(|i| (i, i + 1, Complex64::ONE)))
+                {
+                    slater.set(0, i, j, value);
+                    slater.set(0, j, i, -value);
+                }
+                let mut pf = [p];
+                let status = calc_m_all_complex_production(
+                    &sites, &slater, &mut inv, &mut pf, 0, 1, ne, ne, &pool,
+                );
+                if delta == Complex64::ZERO {
+                    // With padding, the first zero is a block separator.
+                    let info = if n == 4 { 1 } else { n - 2 };
+                    assert_eq!(
+                        status,
+                        Err(CalcMAllError::ZeroPivot { qp: 0, info }),
+                        "n={n}, p={p}, scale={scale}"
+                    );
+                    assert_eq!(pf, [p]);
+                } else {
+                    status.unwrap_or_else(|e| panic!("n={n}, p={p}, delta={delta}: {e:?}"));
+                    // Pf = delta*p, (-A^-1)[0,1] = 1/delta. Allow eight
+                    // roundings after the exact first cancellation.
+                    let expected = p * delta;
+                    let tol = 8. * f64::EPSILON;
+                    // The negative real neighbor makes |A01| > 1. The
+                    // lower panel then eliminates this pair first. For
+                    // h = -delta/scale the rounded 1/(1+h) is 1-h+h²,
+                    // so the small difference 1-1/(1+h) inherits h²
+                    // relative error after rescaling. See #1475.
+                    #[cfg(feature = "faer-pfaffian")]
+                    let panel_error = if n >= COMPLEX_COLMAT_MIN && delta.re < 0. {
+                        (delta.re / scale).powi(2)
+                    } else {
+                        0.
+                    };
+                    #[cfg(not(feature = "faer-pfaffian"))]
+                    let panel_error = 0.;
+                    assert!(
+                        (pf[0] - expected).norm() <= (tol + panel_error) * expected.norm(),
+                        "n={n}, p={p}, delta={delta}: {pf:?}"
+                    );
+                    let b01 = inv.get(0, 0, 1);
+                    assert!((b01 * delta - 1.).norm() <= tol + panel_error, "n={n}");
+                    // The cofactor does not depend on delta or pivot order.
+                    assert!((pf[0] * b01 - p).norm() <= tol * p.norm(), "n={n}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn subnormal_reciprocal_boundary_in_normal_and_fsz_rebuilds() {
         // Julia-mVMC#153. Padding with unit pairs also exercises the
         // colmat numerical-failure fallback in builds with faer-pfaffian.
