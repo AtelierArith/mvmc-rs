@@ -5,12 +5,14 @@
 mod order;
 pub(crate) mod potential;
 pub(crate) mod split;
+pub(crate) mod transfer;
 use std::path::Path;
 
 use mvmc_core::lanczos::{StabilizedFit, StabilizedStatistics};
 use mvmc_core::{ExpertModeData, VmcOptimizationState};
 use tenferro_ext::raw_exec::{with_raw_exec, Arg};
 use tenferro_gpu::cuda::CudaEngine;
+use transfer::{coefficient_lanes, MomentBlocks};
 
 // A single packed complex Slater plane has 2 * (2 * sites)^2 doubles.
 // Keep its dimensions within the signed 32-bit CUDA indexing contract.
@@ -718,7 +720,6 @@ impl CanonicalLanczos {
             0..self.chains
         };
         let seed = self.bins.execution_seed(index)?;
-        let mut matrices = vec![num_complex::Complex64::ZERO; self.blocks * 3 * self.d * self.d];
         let shared_ne = shared_sites(self.ns);
         let streamed = streamed_entry(self.ns as usize, self.independent);
         let total = self.chains * self.samples;
@@ -746,7 +747,7 @@ impl CanonicalLanczos {
         } else {
             total + self.chains * 3 * self.keys
         };
-        let matrix_len = 2 * matrices.len();
+        let matrix_len = 2 * self.blocks * 3 * self.d * self.d;
         let reduction = |ptr, length, final_phase| {
             [
                 Arg::P(ptr),
@@ -789,7 +790,7 @@ impl CanonicalLanczos {
                     Arg::I(block_range.end as i32),
                 ]
             };
-        let (powers, trace, output, coeff, series, model) =
+        let (powers, trace, output, series, model, matrices) =
             with_raw_exec(engine, "stabilized.measure", |exec| {
                 let module = super::load_module(exec, KERNELS)?;
                 let model = exec.upload_f64(&self.packed)?;
@@ -810,7 +811,6 @@ impl CanonicalLanczos {
                     .transpose()?;
                 let output = exec.alloc_f64(FINAL_LEN * self.chains)?;
                 let blocks = exec.alloc_f64(matrix_len * self.chains)?;
-                let coeff = exec.alloc_f64(2 * self.d)?;
                 // SAFETY: one warp per occupation key, then one thread per sparse row.
                 // All keys have four (complex phase, log magnitude) triples.
                 // Only the balanced keys participate. The block output holds
@@ -936,30 +936,30 @@ impl CanonicalLanczos {
                             },
                         )?;
                     }
-                    if !peer {
-                        if self.chains > 1 {
-                            exec.launch(
-                                module.function("reduce_stabilized")?,
-                                (1, 1, 1),
-                                256,
-                                0,
-                                &reduction(exec.ptr(&blocks)?, matrix_len as i32, 0),
-                            )?;
-                        }
-                        exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                    if !peer && self.chains > 1 {
+                        exec.launch(
+                            module.function("reduce_stabilized")?,
+                            (1, 1, 1),
+                            256,
+                            0,
+                            &reduction(exec.ptr(&blocks)?, matrix_len as i32, 0),
+                        )?;
                     }
                 }
-                Ok((powers, trace, output, coeff, series, model))
+                // SAFETY: blocks is a zeroed FP64 tensor with one complete row per chain.
+                let matrices = unsafe { MomentBlocks::read(exec, &blocks, matrix_len, peer)? };
+                Ok((powers, trace, output, series, model, matrices))
             })
             .map_err(crate::cuda_error)?;
         let (fit, coefficients) =
             if let Some(FitChannel::Peer(rx)) = worker.as_ref().map(|w| &w.side) {
                 (None, rx.recv().map_err(|_| "stabilized root fit failed")?)
             } else {
+                let values = matrices.values().map_err(crate::cuda_error)?;
                 let fit = if self.independent {
-                    StabilizedFit::from_independent_blocks(&matrices)?
+                    StabilizedFit::from_independent_blocks(values)?
                 } else {
-                    StabilizedFit::from_blocks(self.d, &matrices)?
+                    StabilizedFit::from_blocks(self.d, values)?
                 };
                 if let Some(FitChannel::Root(tx)) = worker.as_ref().map(|w| &w.side) {
                     tx.send(fit.coeff.clone())
@@ -968,14 +968,15 @@ impl CanonicalLanczos {
                 let coefficients = fit.coeff.clone();
                 (Some(fit), coefficients)
             };
+        let lanes = coefficient_lanes(&coefficients, self.d)?;
         let mut values = [0.; FINAL_LEN];
         with_raw_exec(engine, "stabilized.final", |exec| {
             let module = super::load_module(exec, KERNELS)?;
+            let coeff = exec.upload_f64(lanes)?;
             // SAFETY: the d fitted coefficients and held pilot scales
             // produce up to 16 complex energies and an effective sample count.
             // Each trace row has the occupation words, RNG state and draw count.
             unsafe {
-                exec.upload(exec.ptr(&coeff)?, &coefficients)?;
                 let trace_ptr = trace
                     .as_ref()
                     .map(|b| exec.ptr(b))
@@ -1057,9 +1058,9 @@ impl CanonicalLanczos {
                         energy.resize(self.samples, 0.);
                         exec.download(energy, exec.ptr(&series)?)?;
                     }
-                    let mut bounded = vec![0.; self.keys * 16];
                     exec.download(&mut diag.trace, exec.ptr(trace)?)?;
-                    exec.download(&mut bounded, exec.ptr(&powers)?)?;
+                    // Each key has four initialized FP64 records before any scratch.
+                    let bounded = transfer::read_powers(exec, &powers, self.keys * 16)?;
                     diag.powers = bounded
                         .as_chunks::<4>()
                         .0
@@ -1068,7 +1069,7 @@ impl CanonicalLanczos {
                         .copied()
                         .collect();
                     diag.scales = values[..self.d + 1].to_vec();
-                    diag.matrices = matrices;
+                    diag.matrices = matrices.into_diagnostics()?;
                 }
             }
             Ok(())

@@ -224,6 +224,37 @@ sampling and the complete PhysCal call. For the result boundary, use
 `resident_cg_failed_solve_aborts_by_default` to check calls, bytes, waits
 and the solver codes on both success and failure.
 
+### Stabilized Lanczos transfers (#1512)
+
+The [canonical](../../gpu/mvmc-gpu-cuda/src/stabilized.rs) and
+[grand-canonical](../../gpu/mvmc-gpu-cuda/src/grand_canonical/lanczos.rs)
+drivers share [moment and coefficient transfers](../../gpu/mvmc-gpu-cuda/src/stabilized/transfer.rs).
+The pilot runs without a coefficient buffer. After the host fit or peer
+handoff, each final pass checks the dimension and uploads the borrowed
+real view of the complex coefficients with `upload_f64`. The two- and
+three-component fits transfer 32 and 48 bytes respectively.
+
+On the root, one chain fills the entire FP64 moment tensor, even when
+two devices split the blocks. The host fit borrows a complex view of
+the lanes returned by `Session::download_tensor`. Only optional diagnostics
+need a separate complex vector. Multiple chains reduce into the first row.
+The host reads that prefix directly into the complex vector, keeping
+the same allocation for diagnostics. The peer skips the read.
+For dimension `d`, either path downloads `3 × d²` complex values per block.
+
+Canonical diagnostics read 16 FP64 words per key through the same session
+API when the powers fill the allocation. Extra chains and endpoint scratch
+stay on device. Trace words, fixed-size reports and the GC refinement
+mailbox keep their original destinations and ranges.
+
+On one GPU, `stabilized_moments_match_c` and
+`stabilized_multichain_matches_c_mpi` check the C fixtures and transfer
+counts. Without diagnostics the canonical driver makes two uploads,
+two downloads and four waits. Adding trace and power diagnostics adds
+two downloads and two waits. For split devices, run
+`two_gpu_stabilized_single_chain_and_indexed_bins` and
+`two_gpu_stabilized_gc_indexed_bins_and_traffic` with `two-gpu-tests`.
+
 ### Nodal Lanczos and N-body Green functions (#1427)
 
 The CPU child matrix uses two nonconjugating tenferro `dot_general`

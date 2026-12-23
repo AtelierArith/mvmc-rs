@@ -2,6 +2,7 @@
 mod rows;
 mod split;
 use crate::stabilized::split::{FitChannel, Worker};
+use crate::stabilized::transfer::{coefficient_lanes, MomentBlocks};
 use mvmc_core::{
     lanczos::{StabilizedFit, StabilizedStatistics},
     ExpertInput, ExpertModeData, VmcOptimizationState,
@@ -365,7 +366,7 @@ impl GcLanczos {
             0..self.blocks
         };
         let seed = self.bins.execution_seed(index)?;
-        let mut matrices = vec![C::ZERO; self.blocks * 12];
+        let matrix_len = 2 * self.blocks * 12;
         // One block cooperates on each requested endpoint in streamed mode.
         let states = if self.streamed {
             self.samples
@@ -414,7 +415,7 @@ impl GcLanczos {
             Arg::I((total / self.blocks) as i32),
             Arg::L(seed as i64),
         ];
-        let (model, table, errors, series, output, debug) =
+        let (model, table, errors, series, output, debug, matrices) =
             with_kernel_exec(engine, "gc.pl.measure", |exec| {
                 let module = crate::load_module(exec, KERNELS)?;
                 let model = exec.upload_f64(&self.model)?;
@@ -426,7 +427,7 @@ impl GcLanczos {
                     .is_some()
                     .then(|| exec.alloc_bytes(trace_len * 8))
                     .transpose()?;
-                let blocks = exec.alloc_f64(self.chains * 2 * matrices.len())?;
+                let blocks = exec.alloc_f64(self.chains * matrix_len)?;
                 let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
                 let base = [
                     ptr(&model)?,
@@ -527,26 +528,25 @@ impl GcLanczos {
                             if shared { self.blocks } else { self.chains },
                         )?;
                     }
-                    if !peer {
-                        if self.chains > 1 {
-                            exec.launch(
-                                module.function("reduce_stabilized")?,
-                                (1, 1, 1),
-                                256,
-                                0,
-                                &[
-                                    ptr(&blocks)?,
-                                    Arg::I(self.chains as i32),
-                                    Arg::I((2 * matrices.len()) as i32),
-                                    Arg::I(0),
-                                    Arg::I(0),
-                                ],
-                            )?;
-                        }
-                        exec.download(&mut matrices, exec.ptr(&blocks)?)?;
+                    if !peer && self.chains > 1 {
+                        exec.launch(
+                            module.function("reduce_stabilized")?,
+                            (1, 1, 1),
+                            256,
+                            0,
+                            &[
+                                ptr(&blocks)?,
+                                Arg::I(self.chains as i32),
+                                Arg::I(matrix_len as i32),
+                                Arg::I(0),
+                                Arg::I(0),
+                            ],
+                        )?;
                     }
                 }
-                Ok((model, table, errors, series, output, debug))
+                // SAFETY: blocks is a zeroed FP64 tensor with one complete row per chain.
+                let matrices = unsafe { MomentBlocks::read(exec, &blocks, matrix_len, peer)? };
+                Ok((model, table, errors, series, output, debug, matrices))
             })
             .map_err(crate::cuda_error)?;
         // One replicated chain splits the ordered moment blocks. Only the
@@ -561,23 +561,24 @@ impl GcLanczos {
             if let Some(FitChannel::Peer(rx)) = rank.as_ref().map(|r| &r.worker.side) {
                 (None, rx.recv().map_err(|_| "GC root fit failed")?)
             } else {
-                if matrices.iter().any(|z| !z.is_finite()) {
+                let values = matrices.values().map_err(crate::cuda_error)?;
+                if values.iter().any(|z| !z.is_finite()) {
                     return Err("nonfinite GC amplitude or exhausted spin sectors".into());
                 }
-                let fit = StabilizedFit::from_blocks(2, &matrices)?;
+                let fit = StabilizedFit::from_blocks(2, values)?;
                 if let Some(FitChannel::Root(tx)) = rank.as_ref().map(|r| &r.worker.side) {
                     tx.send(fit.coeff.clone()).map_err(|_| "GC peer closed")?;
                 }
                 let coefficients = fit.coeff.clone();
                 (Some(fit), coefficients)
             };
-        let coefficient_lanes = crate::interleaved(&coefficients)?;
+        let lanes = coefficient_lanes(&coefficients, 2)?;
         let mut result = vec![0f64; output_len];
         let mut refinements = 0;
         with_kernel_exec(engine, "gc.pl.final", |exec| {
             let module = crate::load_module(exec, KERNELS)?;
             // The kernels read each adjacent pair as one rcx.
-            let coeff = exec.upload_f64(coefficient_lanes)?;
+            let coeff = exec.upload_f64(lanes)?;
             let ptr = |b: &DeviceBuffer| exec.ptr(b).map(Arg::P);
             if !self.streamed {
                 // SAFETY: each thread reads its three powers and error bounds
@@ -727,7 +728,7 @@ impl GcLanczos {
                 {
                     dst.trace.resize(trace_len, 0);
                     dst.scales.copy_from_slice(&result[..3]);
-                    dst.matrices = matrices;
+                    dst.matrices = matrices.into_diagnostics()?;
                     exec.download(&mut dst.trace, exec.ptr(buffer)?)?;
                 }
             }
