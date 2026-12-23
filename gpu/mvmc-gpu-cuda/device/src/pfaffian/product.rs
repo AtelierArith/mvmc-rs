@@ -34,7 +34,7 @@ impl PivotProduct for Complex<f32> {}
 /// Decompose a finite component into a signed fraction and a power of two.
 /// Normalize a subnormal once, avoiding a recursive frexp call on device.
 #[inline(always)]
-fn split(mut x: f64) -> (f64, i32) {
+pub(super) fn split(mut x: f64) -> (f64, i32) {
     if x == 0.0 {
         return (x, 0);
     }

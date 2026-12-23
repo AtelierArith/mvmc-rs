@@ -145,7 +145,7 @@ fn rc_smith_result(mut x: Complex, mut y: Complex, u: f64, v: f64) -> Complex {
 
 #[inline(always)]
 pub(crate) fn rc_div(a: Complex, b: Complex) -> Complex {
-    if b.tiny() && tiny::near_limit(a) {
+    if tiny::near_limit(a, b) {
         return tiny::quotient(a, b);
     }
     if b.re.abs() >= b.im.abs() {

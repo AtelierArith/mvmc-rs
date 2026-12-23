@@ -1,8 +1,7 @@
-//! Complex quotients near the upper limit of binary64 (#1455, #1458).
+//! Complex quotients near the upper limit of binary64 (#1455, #1458, #1514).
 //!
-//! With two subnormal components in the divisor, rounding either the
-//! squared norm or a reciprocal first can change a finite quotient into
-//! infinity or vice versa. Use exact residuals only on this rare path.
+//! An edge can amplify a normal pivot's reciprocal to the same boundary
+//! as a subnormal pivot. Retain product residuals only near that boundary.
 
 use super::*;
 
@@ -13,14 +12,43 @@ pub(crate) trait Pivot: Sized + core::ops::Mul<Output = Self> {
     }
 
     #[inline(always)]
-    fn pivot_product(self, edge: Self, _unit: Self, _pivot: Self) -> Self {
-        self * edge
+    fn pivot_product(
+        self,
+        edge: Self,
+        _unit: Self,
+        _pivot: Self,
+        _rhs: Self,
+        _next: Self,
+    ) -> (Self, Option<Self>) {
+        (self * edge, None)
     }
 }
 
 impl Pivot for f32 {}
 impl Pivot for f64 {}
-impl Pivot for Complex<f32> {}
+impl Pivot for Complex<f32> {
+    #[inline(always)]
+    fn pivot_product(
+        self,
+        edge: Self,
+        _unit: Self,
+        _pivot: Self,
+        rhs: Self,
+        next: Self,
+    ) -> (Self, Option<Self>) {
+        let p = self * edge;
+        let corrected = if at_product_limit(p, rhs, next) {
+            let widen = |z: Self| rc(f64::from(z.re), f64::from(z.im));
+            wide_product::<true>(widen(self), widen(edge), widen(next)).map(|z| Self {
+                re: z.re as f32,
+                im: z.im as f32,
+            })
+        } else {
+            None
+        };
+        (p, corrected)
+    }
+}
 
 impl Pivot for Complex {
     #[inline(always)]
@@ -32,26 +60,121 @@ impl Pivot for Complex {
     }
 
     #[inline(always)]
-    fn pivot_product(self, edge: Self, unit: Self, pivot: Self) -> Self {
-        // Recover edge / (pivot / unit) instead of rounding twice when
-        // the previous solve numerator was a signed unit.
-        if pivot.tiny() && self.finite() && near_limit(edge) {
-            if unit.re.abs() == 1.0 && unit.im == 0.0 {
-                return edge / rc(pivot.re * unit.re, pivot.im * unit.re);
-            }
-            if unit.re == 0.0 && unit.im.abs() == 1.0 {
-                return edge / rc(pivot.im * unit.im, -pivot.re * unit.im);
-            }
+    fn pivot_product(
+        self,
+        edge: Self,
+        unit: Self,
+        pivot: Self,
+        rhs: Self,
+        next: Self,
+    ) -> (Self, Option<Self>) {
+        let p = self * edge;
+        // A normal denominator near the quotient limit implies
+        // |edge/pivot|_inf >= 2^1021. Allow three more exponent bits
+        // for the reciprocal, rotation and final power-of-two divisor.
+        // Neither NaNs nor tiny pivots use this short circuit.
+        const LIMIT: f64 = f64::from_bits((1023 + 1018) << 52);
+        let threshold = LIMIT * next.max_component().min(1.);
+        if p.re.abs() < threshold
+            && p.im.abs() < threshold
+            && pivot.max_component() >= f64::MIN_POSITIVE
+        {
+            (p, None)
+        } else {
+            boundary_product(self, edge, unit, pivot, rhs, next)
         }
-        self * edge
+    }
+}
+
+#[inline(never)]
+fn boundary_product(
+    previous: Complex,
+    edge: Complex,
+    unit: Complex,
+    pivot: Complex,
+    rhs: Complex,
+    next: Complex,
+) -> (Complex, Option<Complex>) {
+    // For a signed unit numerator, pivot / unit is exact. Carry
+    // the *unrounded* divisor through the adjacent solve step.
+    if !pivot.axial() && unit.axial() && unit.max_component() == 1. && previous.finite() {
+        let d = if unit.im == 0. {
+            rc(pivot.re * unit.re, pivot.im * unit.re)
+        } else {
+            rc(pivot.im * unit.im, -pivot.re * unit.im)
+        };
+        let combined = if rc_zero(rhs)
+            && next.axial()
+            && next.max_component() != 1.
+            && d.max_component() >= f64::MIN_POSITIVE
+        {
+            binary_step(edge, next, d)
+        } else {
+            None
+        };
+        let product = if near_limit(edge, d) {
+            let q = quotient(edge, d);
+            // The corrected quotient establishes true overflow when
+            // only a unit rotation remains. Replaying a *rounded*
+            // reciprocal in this case could turn failure into success.
+            // An ordinary product can overflow just one of its four
+            // multiplications and must still be eligible for retry.
+            if !q.finite() && rc_zero(rhs) && next.axial() && next.max_component() == 1. {
+                return (q, Some(q / next));
+            }
+            q
+        } else {
+            previous * edge
+        };
+        return (product, combined);
+    }
+    let p = previous * edge;
+    let corrected = if at_product_limit(p, rhs, next) {
+        wide_product::<false>(previous, edge, next)
+    } else {
+        None
+    };
+    (p, corrected)
+}
+
+#[inline(always)]
+fn power(x: f64) -> bool {
+    product::split(x).0 == 0.5
+}
+
+/// Divide the edge by an axial power of two before taking the complex
+/// quotient. Require an exact round trip of both lanes. This avoids a
+/// rounded intermediate reciprocal and a spurious intermediate overflow.
+#[inline(never)]
+fn binary_step(edge: Complex, next: Complex, divisor: Complex) -> Option<Complex> {
+    if !power(next.max_component()) {
+        return None;
+    }
+    let q = if next.im == 0. {
+        rc(edge.re / next.re, edge.im / next.re)
+    } else {
+        rc(edge.im / next.im, -edge.re / next.im)
+    };
+    if near_limit(q, divisor) && q * next == edge {
+        Some(quotient(q, divisor))
+    } else {
+        None
     }
 }
 
 #[inline(always)]
-pub(super) fn near_limit(a: Complex) -> bool {
-    // Below 2^-54 overflow is impossible. Above 8 at least one component
-    // must overflow. Check both components before taking their maximum.
-    a.re.abs() <= 8.0 && a.im.abs() <= 8.0 && a.max_component() >= f64::EPSILON * 0.25
+pub(super) fn near_limit(a: Complex, b: Complex) -> bool {
+    // The larger exponent can be found without comparing FP64 values.
+    // Include subnormal divisors in the independent low-end test.
+    let exponent = |x: f64| ((x.to_bits() >> 52) as i32) & 2047;
+    let rank = |z: Complex| max(exponent(z.re), exponent(z.im));
+    let cd = rank(b);
+    let near = if cd == 0 {
+        (f64::EPSILON * 0.25..=8.).contains(&a.max_component())
+    } else {
+        (1023..=1025).contains(&(rank(a) - cd))
+    };
+    near && !b.axial() && a.finite() && b.finite()
 }
 
 #[derive(Clone, Copy)]
@@ -82,13 +205,12 @@ fn dot(a: f64, b: f64, x: f64, y: f64) -> Sum {
 }
 
 #[inline(always)]
-fn sticky(v: f64) -> f64 {
-    // The larger coefficient is at least 2^-54 and x,y are multiples of
-    // 2^-52. Its product is a multiple of 2^-158. The threshold is a
-    // multiple of 2^-156. Below 2^-160 only the sign can break a tie.
-    let floor = ldexp(1.0, -160);
-    if v != 0.0 && v.abs() < floor {
-        copysign(floor, v)
+fn sticky(v: f64, scale: f64) -> f64 {
+    // The retained x,y are multiples of 2^-162. The threshold is a
+    // multiple of 2^-376. Below 2^-384 only the sign can break a tie,
+    // even if scaling the small numerator component rounds it to zero.
+    if v != 0.0 {
+        copysign((v * scale).abs().max(f64::from_bits((1023 - 384) << 52)), v)
     } else {
         v
     }
@@ -98,16 +220,33 @@ fn sticky(v: f64) -> f64 {
 /// Accumulate six pairs of product and residual as a nonoverlapping
 /// expansion. Only the largest nonzero component decides its sign.
 #[inline(never)]
-fn rounds_to_infinity(a: f64, b: f64, x: f64, y: f64) -> bool {
+fn rounds_to_infinity(a: f64, b: f64, x: f64, y: f64, scale: f64) -> bool {
+    // If one normalized component is below 2^-110, the other lies in
+    // [1,2) in magnitude. Its product with (4 - 2^-52) differs from any
+    // binary64 numerator by at least 2^-104, exceeding the dropped term.
+    let significant = |v: f64| {
+        if v.abs() < f64::from_bits((1023 - 110) << 52) {
+            0.0
+        } else {
+            v
+        }
+    };
+    let (x, y) = (significant(x), significant(y));
+    reaches_limit::<6>([
+        (sticky(a, scale), x),
+        (sticky(b, scale), y),
+        (-4. * x, x),
+        (-4. * y, y),
+        (f64::EPSILON * x, x),
+        (f64::EPSILON * y, y),
+    ])
+}
+
+/// Exact sign of up to six signed products, including a last-bit tie.
+#[inline(never)]
+fn reaches_limit<const N: usize>(terms: [(f64, f64); N]) -> bool {
     let mut expansion = [0.0; 12];
-    for i in 0..6 {
-        let v = if i & 1 == 0 { x } else { y };
-        let u = match i {
-            0 => sticky(a),
-            1 => sticky(b),
-            2 | 3 => -4.0 * v,
-            _ => f64::EPSILON * v,
-        };
+    for (i, (u, v)) in terms.into_iter().enumerate() {
         let product = u * v;
         for j in 0..2 {
             let mut term = if j == 0 { fma(u, v, -product) } else { product };
@@ -129,28 +268,97 @@ fn rounds_to_infinity(a: f64, b: f64, x: f64, y: f64) -> bool {
 }
 
 #[inline(always)]
-fn component(a: f64, b: f64, x: f64, y: f64, norm: Sum) -> f64 {
-    let sum = dot(a, b, x, y);
+fn component(a: f64, b: f64, x: f64, y: f64, norm: Sum, scale: f64) -> f64 {
+    // Keep a small quotient component alive through the dot product
+    // even when the other component is at the overflow midpoint.
+    const PAD: f64 = f64::from_bits((1023 + 256) << 52);
+    let sum = dot(a * (scale * PAD), b * (scale * PAD), x, y);
     let q = sum.value / norm.value;
     let corrected =
         q + (fma(-q, norm.value, sum.value) + (sum.error - q * norm.error)) / norm.value;
-    if corrected.abs() == 4.0 || corrected.abs() == 4.0_f64.next_down() {
+    if corrected.abs() == 4.0 * PAD || corrected.abs() == 4.0_f64.next_down() * PAD {
         let sign = copysign(1.0, corrected);
-        let overflow = rounds_to_infinity(a * sign, b * sign, x, y);
+        let overflow = rounds_to_infinity(a * sign, b * sign, x, y, scale);
         copysign(if overflow { f64::INFINITY } else { f64::MAX }, corrected)
     } else {
-        corrected / f64::MIN_POSITIVE
+        corrected * ((1.0 / f64::MIN_POSITIVE) / PAD)
     }
 }
 
 #[inline(never)]
 pub(super) fn quotient(a: Complex, b: Complex) -> Complex {
-    let scale = 1.0 / f64::MIN_POSITIVE;
-    let x = b.re * scale;
-    let y = b.im * scale;
+    // near_limit bounds the biased exponent of the divisor by 1023.
+    // Keep the original 2^1022 normalization for two subnormals.
+    let exponent = b.max_component().to_bits() >> 52;
+    let scale = f64::from_bits((1024 - exponent.max(1)) << 52);
+    let normalize = scale / f64::MIN_POSITIVE;
+    let x = b.re * normalize;
+    let y = b.im * normalize;
     let norm = dot(x, y, x, y);
     rc(
-        component(a.re, a.im, x, y, norm),
-        component(a.im, -a.re, x, y, norm),
+        component(a.re, a.im, x, y, norm, scale),
+        component(a.im, -a.re, x, y, norm, scale),
     )
+}
+
+/// Even if the *result* of multiplying complex numbers fits, an
+/// individual real product can overflow. Also inspect the last binade
+/// in case a rounded product has just missed true overflow.
+#[inline(always)]
+fn at_product_limit<T: PfScalar>(p: T, rhs: T, next: T) -> bool {
+    let limit = f64::from_bits(((T::Real::MAX_EXPONENT + 1021) as u64) << 52);
+    (!p.finite() || p.max_component() >= limit * next.max_component().min(1.))
+        && rhs == T::ZERO
+        && next.axial()
+}
+
+#[inline(never)]
+fn wide_product<const SINGLE: bool>(p: Complex, q: Complex, t: Complex) -> Option<Complex> {
+    if !power(t.max_component()) || !p.finite() || !q.finite() || p.axial() || q.axial() {
+        return None;
+    }
+    let shift = product::split(t.max_component()).1 - 1;
+    let re = product_component::<SINGLE>(p.re, -p.im, q.re, q.im, shift);
+    let im = product_component::<SINGLE>(p.re, p.im, q.im, q.re, shift);
+    Some(match t.quarter_turns() {
+        0 => rc(re, im),
+        1 => rc(im, -re),
+        2 => rc(-re, -im),
+        _ => rc(-im, re),
+    })
+}
+
+/// (a*x+b*y) / 2^shift, with a separate scale for each component.
+/// The two products of normalized nonzero lanes each carry at most
+/// 106 bits. Beyond 128 bits of separation only the sign of the
+/// smaller product can affect a rounding tie.
+#[inline(never)]
+fn product_component<const SINGLE: bool>(a: f64, b: f64, x: f64, y: f64, shift: i32) -> f64 {
+    let (a, ea) = product::split(a);
+    let (b, eb) = product::split(b);
+    let (x, ex) = product::split(x);
+    let (y, ey) = product::split(y);
+    let e = max(ea + ex, eb + ey);
+    let a = ldexp(a, max(-128, ea + ex - e));
+    let b = ldexp(b, max(-128, eb + ey - e));
+    let sum = dot(a, b, x, y);
+    let e = e - shift;
+    let value = ldexp(sum.value + sum.error, e);
+    let (top, precision, largest) = if SINGLE {
+        (f32::MAX_EXP, 24, f64::from(f32::MAX))
+    } else {
+        (f64::MAX_EXP, 53, f64::MAX)
+    };
+    if value.abs() < largest || e > top + 110 {
+        return value;
+    }
+    let sign = copysign(1., value);
+    let bound = ldexp(1., top - e);
+    let overflow = reaches_limit::<4>([
+        (a * sign, x),
+        (b * sign, y),
+        (-bound, 1.),
+        (ldexp(bound, -precision - 1), 1.),
+    ]);
+    copysign(if overflow { f64::INFINITY } else { largest }, value)
 }

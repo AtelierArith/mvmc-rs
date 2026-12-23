@@ -140,19 +140,21 @@ fn sensitive_pair<T: ScaleScalar>(
     }
     let limit = 1.0 / (n as f64 * f64::EPSILON);
     let mut extreme = false;
+    let mut large_inverse = false;
     let sensitive = lower
         .chunks_exact(n)
         .zip(inverse.chunks_exact(n))
         .enumerate()
         .any(|(j, (a, b))| {
             a[j + 1..].iter().zip(&b[j + 1..]).any(|(&x, &y)| {
-                // A ratio of two components in this range cannot
-                // underflow. Reuse the strict-lower sensitivity pass.
+                // An edge divided by two pivots can reach MAX even
+                // when no single input has an extreme exponent.
                 extreme |= crate::range::extreme(x);
+                large_inverse |= y.has_top_exponent();
                 sensitivity(x, y) >= limit
             })
         });
-    sensitive || extreme && tiny_panel_multiplier(n, lower)
+    sensitive || (extreme || large_inverse) && panel_ratio_at_risk(n, lower, large_inverse)
 }
 
 // colmat retains its L factors privately. A tiny ratio to a preceding
@@ -160,10 +162,11 @@ fn sensitive_pair<T: ScaleScalar>(
 // (#1467). Leave the input untouched for the upper-order recovery.
 // Opposite scales on independent pairs do not form a multiplier.
 #[cold]
-fn tiny_panel_multiplier<T: ScaleScalar>(n: usize, lower: &[T]) -> bool {
+fn panel_ratio_at_risk<T: ScaleScalar>(n: usize, lower: &[T], large_inverse: bool) -> bool {
     let edge = |i: usize, j: usize| lower[i.max(j) + n * i.min(j)].scale_components();
     for i in 0..n {
         let mut largest = 0_f64;
+        let mut smallest_complex = f64::INFINITY;
         let mut partner = 0;
         for j in 0..n {
             if i == j {
@@ -185,9 +188,40 @@ fn tiny_panel_multiplier<T: ScaleScalar>(n: usize, lower: &[T]) -> bool {
                     return true;
                 }
             }
-            if re.abs().max(im.abs()) > largest {
-                largest = re.abs().max(im.abs());
+            let size = re.abs().max(im.abs());
+            if re != 0. && im != 0. {
+                smallest_complex = smallest_complex.min(size);
+            }
+            if size > largest {
+                largest = size;
                 partner = j;
+            }
+        }
+        // A reciprocal product can round a true overflow down to MAX
+        // (#1514). For upper entries w,p,t either sweep can form p/t
+        // before dividing by w. Only a connected scale can amplify p.
+        if large_inverse && smallest_complex.is_finite() {
+            let mut scale = 1_f64;
+            let mixed_factor =
+                n >= 6 && lower[i.max(partner) + n * i.min(partner)].large_product_factor();
+            for k in 0..n {
+                if k != i && k != partner {
+                    let [x, y] = edge(partner, k);
+                    let size = x.abs().max(y.abs());
+                    // A large complex multiplier can cancel one lane
+                    // even when the other is finite. Leave independent
+                    // pairs alone and recover only on a connected edge.
+                    if mixed_factor && size != 0. {
+                        return true;
+                    }
+                    if (x == 0. || y == 0.) && size > 0. {
+                        scale = scale.min(size);
+                    }
+                }
+            }
+            let bound = largest / scale;
+            if bound > 1. && smallest_complex < bound * f64::MIN_POSITIVE {
+                return true;
             }
         }
     }

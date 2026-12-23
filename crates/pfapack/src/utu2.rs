@@ -278,8 +278,8 @@ where
     }
 }
 
-// Keep the original reciprocal multiplication order unless a
-// two-component subnormal pivot requires direct division.
+// Keep the original reciprocal multiplication order outside the
+// complex quotient overflow window.
 pub(crate) fn solve_sktd<T>(vt: &[T], b: &SqMat<'_, T>, c: &mut SqMat<'_, T>)
 where
     T: Copy
@@ -291,9 +291,9 @@ where
         + PfafOne
         + BlasScalar,
 {
-    // Only a pivot with two subnormal components needs a correction
-    // before the product rounds a true overflow down to MAX (#1458).
-    if T::has_tiny_pivot(vt) {
+    // A normal pivot next to a sufficiently large edge can reach
+    // the same boundary as a subnormal pivot (#1458, #1514).
+    if T::needs_range_solve(vt) {
         return solve_sktd_direct(vt, b, c, T::pivot_quotient);
     }
     forward_julia_style(vt, b, c);
@@ -398,7 +398,7 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
 ) {
     let n = b.len();
     // Keep the preceding numerator to avoid multiplying a rounded
-    // reciprocal of a two-component subnormal pivot (#1458).
+    // reciprocal at the overflow boundary (#1458, #1514).
     let mut numerator = b[0];
     let mut changed = !REPLAY;
     if changed {
@@ -406,9 +406,11 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
     }
     for i in (2..n).step_by(2) {
         let previous = c[i - 1];
-        numerator = b[i] - previous.pivot_product(numerator, -vt[i - 2], vt[i - 1]);
+        let (product, exact) =
+            previous.pivot_product(numerator, -vt[i - 2], vt[i - 1], b[i], -vt[i]);
+        numerator = b[i] - product;
         if changed {
-            c[i + 1] = divide(numerator, -vt[i]);
+            c[i + 1] = exact.map_or_else(|| divide(numerator, -vt[i]), |x| -x);
         }
         if REPLAY {
             changed |= crate::range::repair_step(
@@ -428,9 +430,10 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
     }
     for i in (1..n - 2).rev().step_by(2) {
         let previous = c[i + 1];
-        numerator = b[i] + previous.pivot_product(numerator, vt[i + 1], vt[i]);
+        let (product, exact) = previous.pivot_product(numerator, vt[i + 1], vt[i], b[i], vt[i - 1]);
+        numerator = b[i] + product;
         if changed {
-            c[i - 1] = divide(numerator, vt[i - 1]);
+            c[i - 1] = exact.unwrap_or_else(|| divide(numerator, vt[i - 1]));
         }
         if REPLAY {
             changed |= crate::range::repair_step(
@@ -445,37 +448,70 @@ fn solve_column<T: BlasScalar, const REPLAY: bool>(
     }
 }
 
-// A nonfinite numerator can be followed by a perfectly representable
-// quotient (#1444). Keep the original solve for every finite entry. After
-// repairing an overflow, also recompute the entries it contaminated.
+// A nonfinite numerator can have a representable quotient (#1444),
+// and a finite product at the top exponent can lose its smaller
+// component (#1514). Replay only affected entries and their dependents.
 #[cold]
 fn recover_sktd_column<T: BlasScalar>(vt: &[T], b: &[T], c: &mut [T]) {
     let n = c.len();
-    let step = |rhs: T, previous: T, edge: T, pivot: T| {
+    let retry = |old: T, changed: bool, prev_num: T, rhs: T, previous: T, edge: T, pivot: T| {
+        let zero_rhs = rhs.scale_components() == [0., 0.];
+        // Replaying a corrected reciprocal could turn a true overflow
+        // back into MAX before panel skew restoration.
+        if zero_rhs && !prev_num.is_axis_unit() && (!old.finite() || old.has_top_exponent()) {
+            if let Some(value) = crate::range::recover_tridiagonal_product(previous, edge, pivot) {
+                return value;
+            }
+        }
+        if !changed && (old.finite() || zero_rhs && pivot.is_axis_unit()) {
+            return old;
+        }
         let numerator = rhs + previous * edge;
         if numerator.finite() {
             numerator.julia_div(pivot)
         } else {
-            // Divide before multiplying. An unrepresentable quotient
-            // still propagates to the caller's inverse finiteness check.
+            // Divide first, preserving genuinely overflowing results.
             rhs.julia_div(pivot) + previous.julia_div(pivot) * edge
         }
     };
-    if !c[1].finite() {
+    let mut numerator = b[0];
+    let mut changed = !c[1].finite();
+    if changed {
         c[1] = b[0].julia_div(-vt[0]);
     }
     for i in (2..n).step_by(2) {
-        if !c[i + 1].finite() {
-            c[i + 1] = step(b[i], c[i - 1], -vt[i - 1], -vt[i]);
+        let previous = c[i - 1];
+        let (product, exact) =
+            previous.pivot_product(numerator, -vt[i - 2], vt[i - 1], b[i], -vt[i]);
+        let old = c[i + 1];
+        if changed || !old.finite() || old.has_top_exponent() {
+            let edge = -vt[i - 1];
+            let value = exact.map_or_else(
+                || retry(old, changed, numerator, b[i], previous, edge, -vt[i]),
+                |x| -x,
+            );
+            c[i + 1] = value;
+            changed = !old.finite() || old.scale_components() != value.scale_components();
         }
+        numerator = b[i] - product;
     }
-    if !c[n - 2].finite() {
+    numerator = b[n - 1];
+    changed = !c[n - 2].finite();
+    if changed {
         c[n - 2] = b[n - 1].julia_div(vt[n - 2]);
     }
     for i in (1..n - 2).rev().step_by(2) {
-        if !c[i - 1].finite() {
-            c[i - 1] = step(b[i], c[i + 1], vt[i], vt[i - 1]);
+        let previous = c[i + 1];
+        let (product, exact) = previous.pivot_product(numerator, vt[i + 1], vt[i], b[i], vt[i - 1]);
+        let old = c[i - 1];
+        if changed || !old.finite() || old.has_top_exponent() {
+            let value = exact.unwrap_or_else(|| {
+                retry(old, changed, numerator, b[i], previous, vt[i], vt[i - 1])
+            });
+            c[i - 1] = value;
+            changed = !old.finite() || old.scale_components() != value.scale_components();
         }
+        numerator = b[i] + product;
     }
 }
 
@@ -592,13 +628,23 @@ fn utu2inv_generic<T>(
     }
 
     // Nonfinite values propagate to the end of the recurrence,
-    // even through a zero edge (#1444).
+    // even through a zero edge (#1444). Check interior entries also
+    // when a large complex edge could hide cancellation (#1514).
+    let large_products = n >= 6
+        && vt
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .any(|z| z.large_product_factor());
     for (b, c) in m
         .as_slice()
         .chunks_exact(n)
         .zip(a.as_mut_slice().chunks_exact_mut(n))
     {
-        if !c[0].finite() || !c[n - 1].finite() {
+        if !c[0].finite()
+            || !c[n - 1].finite()
+            || large_products && c.iter().any(|z| z.has_top_exponent())
+        {
             recover_sktd_column(vt, b, c);
         }
     }

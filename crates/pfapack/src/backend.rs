@@ -54,14 +54,24 @@ pub trait BlasScalar:
     /// Division using the Julia scalar operation.
     fn julia_div(self, rhs: Self) -> Self;
     /// A rounded reciprocal can hide overflow in a subsequent complex product.
-    fn has_tiny_pivot(_vt: &[Self]) -> bool {
+    fn needs_range_solve(_vt: &[Self]) -> bool {
         false
     }
     fn pivot_quotient(self, rhs: Self) -> Self {
         self * rhs.julia_inv()
     }
-    fn pivot_product(self, _numerator: Self, _pivot: Self, edge: Self) -> Self {
-        self * edge
+    /// Return the product with the edge. When the next RHS is zero,
+    /// also return the product divided by the next pivot if that ratio
+    /// needs a direct evaluation to preserve the overflow boundary.
+    fn pivot_product(
+        self,
+        _numerator: Self,
+        _pivot: Self,
+        edge: Self,
+        _rhs: Self,
+        _next: Self,
+    ) -> (Self, Option<Self>) {
+        (self * edge, None)
     }
 }
 
@@ -89,21 +99,48 @@ impl BlasScalar for Complex64 {
     fn julia_div(self, rhs: Self) -> Self {
         crate::julia_complex::divide(self, rhs)
     }
-    fn has_tiny_pivot(vt: &[Self]) -> bool {
+    fn needs_range_solve(vt: &[Self]) -> bool {
+        // Either sweep may apply an axis pivot before the complex one.
+        // Include the amplified edge in the bound for the direct solve.
+        let mut max_edge = 0_f64;
+        let mut min_axis = 1_f64;
+        for (i, &z) in vt.iter().enumerate() {
+            let peak = z.re.abs().max(z.im.abs());
+            if i % 2 == 1 {
+                max_edge = max_edge.max(peak);
+            } else if peak != 0. && (z.re == 0. || z.im == 0.) {
+                min_axis = min_axis.min(peak);
+            }
+        }
+        let max_edge = max_edge / min_axis;
         vt.iter()
             .step_by(2)
-            .any(|v| v.re.is_subnormal() && v.im.is_subnormal())
+            .any(|&w| crate::julia_complex::needs_range_check(w, max_edge))
     }
     fn pivot_quotient(self, rhs: Self) -> Self {
-        crate::julia_complex::subnormal_quotient(self, rhs)
-            .unwrap_or_else(|| self * rhs.julia_inv())
+        crate::julia_complex::range_quotient(self, rhs).unwrap_or_else(|| self * rhs.julia_inv())
     }
-    fn pivot_product(self, numerator: Self, pivot: Self, edge: Self) -> Self {
-        use crate::julia_complex::{subnormal_quotient, subnormal_unit_divisor};
-        subnormal_unit_divisor(numerator, pivot)
-            .filter(|_| self.is_finite())
-            .and_then(|w| subnormal_quotient(edge, w))
-            .unwrap_or_else(|| self * edge)
+    fn pivot_product(
+        self,
+        numerator: Self,
+        pivot: Self,
+        edge: Self,
+        rhs: Self,
+        next: Self,
+    ) -> (Self, Option<Self>) {
+        use crate::julia_complex::{binary_step, range_quotient, unit_divisor};
+        let Some(w) = unit_divisor(numerator, pivot).filter(|_| self.is_finite()) else {
+            return (self * edge, None);
+        };
+        let quotient = if rhs == Self::ZERO {
+            binary_step(w, edge, next)
+        } else {
+            None
+        };
+        (
+            range_quotient(edge, w).unwrap_or_else(|| self * edge),
+            quotient,
+        )
     }
 }
 

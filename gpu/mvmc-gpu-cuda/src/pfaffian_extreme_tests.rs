@@ -186,17 +186,206 @@ fn subnormal_pivot_handles_imaginary_and_mixed_numerators() {
         (w, Z::new(a, b), true),
         (w, Z::new(a, b.next_up()), false),
     ];
+    check_tridiagonal_quotients(4, &cases, 1.);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn normal_pivot_keeps_the_last_finite_amplified_quotient() {
+    // For x=2^e and p=2^(e+1024), Re(p/(x+iy))/2^1024 is
+    // 1/(1+(y/x)^2). At y/x=2^-27 it is just above 1-2^-54,
+    // the overflow threshold. One step up in y puts it below.
+    let mut cases = Vec::new();
+    for e in [-1022, -1021, -996, -512, -2] {
+        let x = 2_f64.powi(e);
+        let p = Z::from(2_f64.powi(e + 1024));
+        let mid = x * 2_f64.powi(-27);
+        for phase in [Z::ONE, -Z::ONE, Z::I, -Z::I] {
+            for y in [mid.next_down(), mid, mid.next_up(), mid.next_up().next_up()] {
+                cases.push((Z::new(x, y) * phase, p, y > mid));
+            }
+        }
+    }
+    // B30 = (p*t)/(w*t) = p/w. For a binary scale t, either
+    // rounding 1/w first or overflowing p*t/w can give a wrong status.
+    for shift in [-8, -2, -1, 0, 1, 4] {
+        let scale = 2_f64.powi(shift);
+        let valid: Vec<_> = cases
+            .iter()
+            .copied()
+            .filter(|&(_, p, _)| (p * scale).is_finite())
+            .collect();
+        for n in [4, 64] {
+            check_tridiagonal_quotients(n, &valid, scale);
+        }
+    }
+    // An axial unit is insufficient to expose rounding on the
+    // opposite side. Here p/w is exactly 2^1024 in its real part,
+    // and its immediate predecessor is finite.
+    let x = f64::MIN_POSITIVE;
+    let w = Z::new(x, x / 4.);
+    let p = Z::new(17. / 4. - 2_f64.powi(-28), 2_f64.powi(-26));
+    for n in [4, 64] {
+        check_tridiagonal_quotients(
+            n,
+            &[(w, p, false), (w, Z::new(p.re.next_down(), p.im), true)],
+            1.,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn three_normal_edges_can_reach_the_overflow_boundary() {
+    // All lanes lie strictly between 2^-511 and 2^511 in magnitude.
+    // Looking only at p/w misses the extra amplification from 1/t.
+    let x = 2_f64.powi(-340);
+    let mid = x * 2_f64.powi(-27);
+    let q = Z::from(2_f64.powi(684));
+    let p = Z::new(17. / 4. - 2_f64.powi(-28), 2_f64.powi(-26)) * 2_f64.powi(682);
+    let w = Z::new(x, x / 4.);
+    for n in [4, 64] {
+        check_tridiagonal_quotients(
+            n,
+            &[
+                (Z::new(x, mid), q, false),
+                (Z::new(x, mid.next_up()), q, true),
+                (w, p, false),
+                (w, Z::new(p.re.next_down(), p.im), true),
+            ],
+            2_f64.powi(-384),
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn unit_pivot_retries_a_product_with_an_overflowing_real_term() {
+    // Pf = 1, B50 = z^2. At z = 2^512 (1+i/4), the first
+    // multiplication overflows but both final components fit. At
+    // twice the imaginary part Im(B50) reaches 2^1024 exactly.
+    let h = 2_f64.powi(512);
+    let z = Z::new(h, h / 4.);
+    let b = Z::new(1.875 * H, H);
+    // Re(p*q)/2^1024 = 1 - 2^-54 ± 2^-600. Only the
+    // sign of the very small product distinguishes the two sides.
+    let d = 2_f64.powi(-27);
+    let y = h * 2_f64.powi(-300);
+    let p = Z::new(h * (1. + d), y);
+    let q = Z::new(h * (1. - d), y);
+    // Dividing by 2^18 after multiplying two numbers on the scale
+    // of 2^520 gives a real part -2^(1040-18)*eps^2 = -2^918.
+    let a = 2_f64.powi(520);
+    let rows = [
+        (z, z, 1., Some(b)),
+        (-Z::I * z, -Z::I * z, 1., Some(-b)),
+        (Z::new(h, h / 2.), Z::new(h, h / 2.), 1., None),
+        (p, q, 1., Some(Z::new(f64::MAX, 2_f64.powi(725)))),
+        (p, q.conj(), 1., None),
+        (
+            Z::new(a, a * (1. + f64::EPSILON)),
+            -Z::new(a, a * (1. - f64::EPSILON)),
+            2_f64.powi(18),
+            Some(Z::new(-2_f64.powi(918), -H)),
+        ),
+    ];
+    let mut input = Vec::new();
+    for (p, q, t, _) in rows {
+        let mut plane = [Z::ZERO; 36];
+        for (i, v) in [Z::ONE, p, Z::ONE, q, Z::from(t)].into_iter().enumerate() {
+            plane[i + (i + 1) * 6] = v;
+            plane[i + 1 + i * 6] = -v;
+        }
+        input.extend(plane);
+    }
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for kernel in ["pfinv_c64", "pfinv_reference_c64"] {
+        let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&input), 6, 2);
+        let (planes, tail) = crate::complex_pairs(&inv).unwrap().as_chunks::<36>();
+        assert!(tail.is_empty());
+        let pf = crate::complex_pairs(&pf).unwrap();
+        assert_eq!(
+            (planes.len(), pf.len(), status.len()),
+            (rows.len(), rows.len(), rows.len())
+        );
+        for (i, (_, _, t, expected)) in rows.into_iter().enumerate() {
+            assert!((pf[i] - t).norm() <= 4. * f64::EPSILON * t);
+            let plane = &planes[i];
+            let Some(expected) = expected else {
+                assert_eq!(status[i], -1, "{kernel} plane {i}");
+                assert!(plane.iter().all(|&v| v == Z::ZERO));
+                continue;
+            };
+            assert_eq!(status[i], 0, "{kernel} plane {i}");
+            for got in [plane[5], -plane[30]] {
+                for (v, w) in [(got.re, expected.re), (got.im, expected.im)] {
+                    assert!(
+                        (v - w).abs() <= 8. * f64::EPSILON * w.abs(),
+                        "{kernel} {i} {got:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn paired_panel_preserves_the_smaller_product_component() {
+    // The opposite order, an imaginary power-of-two pivot and a
+    // connected unit tail test the panel path. With t = 4i,
+    // B50 = pq/t = -2^1023 + i*2^918, even though the two products
+    // that determine its imaginary part round to the same value.
+    let h = 2_f64.powi(512);
+    let p = Z::new(h, h * (1. + f64::EPSILON));
+    let q = -Z::new(h, h * (1. - f64::EPSILON));
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    for n in [64, 128] {
+        let mut a = vec![Z::ZERO; n * n];
+        let edges = [Z::I * 4., q, Z::ONE, p, Z::ONE];
+        for i in 0..n - 1 {
+            let edge = edges.get(i).copied().unwrap_or(Z::ONE);
+            a[i + (i + 1) * n] = edge;
+            a[i + 1 + i * n] = -edge;
+        }
+        for kernel in ["pfinv_c64", "pfinv_reference_c64"] {
+            let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&a), n, 2);
+            assert_eq!(status, [0], "{kernel} n={n}");
+            assert!(
+                (crate::complex_pairs(&pf).unwrap()[0] - 4. * Z::I).norm() <= 32. * f64::EPSILON
+            );
+            let inv = crate::complex_pairs(&inv).unwrap();
+            for got in [inv[5], -inv[5 * n]] {
+                assert!(
+                    (got.re / H + 1.).abs() <= 8. * f64::EPSILON,
+                    "{kernel} n={n} {got:?}"
+                );
+                assert!(
+                    (got.im / 2_f64.powi(918) - 1.).abs() <= 8. * f64::EPSILON,
+                    "{kernel} n={n} {got:?}"
+                );
+            }
+        }
+    }
+}
+
+fn check_tridiagonal_quotients(n: usize, cases: &[(Z, Z, bool)], scale: f64) {
     let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
     for reverse in [false, true] {
-        let mut input = vec![Z::ZERO; 16 * cases.len()];
-        for (plane, (pivot, p, _)) in input.as_chunks_mut::<16>().0.iter_mut().zip(cases) {
-            let mut edges = [pivot, p, Z::ONE];
+        let mut input = vec![Z::ZERO; n * n * cases.len()];
+        for (plane, (pivot, p, _)) in input.chunks_exact_mut(n * n).zip(cases.iter().copied()) {
+            let mut edges = [pivot, p * scale, Z::from(scale)];
             if reverse {
                 edges.reverse();
             }
             for (i, v) in edges.into_iter().enumerate() {
-                plane[i + (i + 1) * 4] = v;
-                plane[i + 1 + i * 4] = -v;
+                plane[i + (i + 1) * n] = v;
+                plane[i + 1 + i * n] = -v;
+            }
+            // Extra unit pairs preserve the leading inverse block.
+            for i in 3..n - 1 {
+                plane[i + (i + 1) * n] = Z::ONE;
+                plane[i + 1 + i * n] = -Z::ONE;
             }
         }
         for (kernel, ok, bad, sign) in [
@@ -204,32 +393,44 @@ fn subnormal_pivot_handles_imaginary_and_mixed_numerators() {
             ("pfinv_reference_c64", 0, -1, 1.),
             ("refactor_small", 1, 0, -1.),
         ] {
-            let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&input), 4, 2);
+            if kernel == "refactor_small" && n != 4 {
+                continue;
+            }
+            let (inv, pf, status) = rebuild(&mut engine, kernel, Z::as_f64_lanes(&input), n, 2);
             let inv = crate::complex_pairs(&inv).unwrap();
             let pf = crate::complex_pairs(&pf).unwrap();
-            let expected = cases.map(|(_, _, finite)| if finite { ok } else { bad });
-            assert_eq!(status, expected, "{kernel} reverse={reverse}");
-            for (q, (pivot, p, finite)) in cases.into_iter().enumerate() {
+            let expected: Vec<_> = cases
+                .iter()
+                .map(|&(_, _, finite)| if finite { ok } else { bad })
+                .collect();
+            assert_eq!(
+                status, expected,
+                "{kernel} n={n} scale={scale} reverse={reverse}"
+            );
+            for (q, (pivot, p, finite)) in cases.iter().copied().enumerate() {
                 assert!(
-                    (pf[q] - pivot).norm() <= f64::from_bits(1),
+                    (pf[q] - pivot * scale).norm() <= f64::from_bits(1),
                     "{kernel} q={q}"
                 );
+                let v = &inv[q * n * n..(q + 1) * n * n];
                 if !finite {
+                    if kernel != "refactor_small" {
+                        assert!(v.iter().all(|z| *z == Z::ZERO));
+                    }
                     continue;
                 }
-                let v = &inv[q * 16..(q + 1) * 16];
-                let j = if reverse { 10 } else { 0 };
+                let j = if reverse { 2 + 2 * n } else { 0 };
                 // The relative scale covers a quotient and the product back.
                 for (r, target) in [
                     (v[j + 1], Z::ONE),
-                    (-v[j + 4], Z::ONE),
+                    (-v[j + n], Z::ONE),
                     (v[3], p),
-                    (-v[12], p),
+                    (-v[3 * n], p),
                 ] {
                     let residual = (pivot * r * sign - target).norm();
                     assert!(
                         residual <= 8. * f64::EPSILON * target.norm(),
-                        "{kernel} q={q} reverse={reverse} residual={residual:e}"
+                        "{kernel} q={q} n={n} scale={scale} reverse={reverse} residual={residual:e}"
                     );
                 }
             }

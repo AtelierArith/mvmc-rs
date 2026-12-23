@@ -333,6 +333,298 @@ fn subnormal_pivot_distinguishes_mixed_quotient_overflow_in_both_backends() {
 }
 
 #[test]
+fn normal_pivot_keeps_the_last_finite_quotient_in_both_triangles() {
+    use Complex64 as Z;
+    // p/x = 2^1024. Re(p/w) = 2^1024/(1+(y/x)^2) rounds to infinity
+    // at y/x = 2^-27 and below. One step above, it rounds to MAX.
+    // A reversal interchanges direct division and the reciprocal product.
+    for exponent in [-1022, -1021, -996, -995, -994, -700, -512, -50, -2, -1] {
+        let x = 2_f64.powi(exponent);
+        let p = 2_f64.powi(exponent + 1024);
+        let edge = x * 2_f64.powi(-27);
+        let w = Z::new(x, edge.next_up());
+        let mut cases = vec![
+            (w, Z::from(p), Z::ONE, true),
+            (Z::new(x, edge), Z::from(p), Z::ONE, false),
+            (-w, Z::from(p), Z::ONE, true),
+            (Z::new(edge.next_down(), -x), Z::new(0., p), Z::ONE, false),
+            (Z::new(-w.im, x), Z::new(0., p), Z::ONE, true),
+            (w, Z::new(0., -p), Z::ONE, true),
+        ];
+        // With edges w, p*t, t the Pfaffian is w*t and B30 stays p/w.
+        // Include non-unit scales where p*t is representable.
+        for k in [-20, -8, -2, -1, 1, 2, 8, 20] {
+            if exponent + k >= 0 {
+                continue;
+            }
+            let scale = 2_f64.powi(k);
+            for t in [Z::from(scale), Z::new(0., -scale)] {
+                for y in [edge.next_down(), edge, edge.next_up()] {
+                    cases.push((Z::new(x, y), Z::from(p), t, y > edge));
+                }
+            }
+        }
+        let mut input = vec![Z::ZERO; 16 * 2 * cases.len()];
+        for (q, plane) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let (z, value, t, _) = cases[q / 2];
+            let mut edges = [z, value * t, t];
+            if q % 2 == 1 {
+                edges.reverse();
+            }
+            for (i, v) in edges.into_iter().enumerate() {
+                plane[i + (i + 1) * 4] = v;
+                plane[i + 1 + i * 4] = -v;
+            }
+        }
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, &input, 4, cases.len(), 2).unwrap();
+            for (q, inv) in out.inv.as_chunks::<16>().0.iter().enumerate() {
+                let (z, value, t, finite) = cases[q / 2];
+                let tag = (backend, exponent, q, t);
+                let want = z * t;
+                assert!(
+                    (out.pf[q] - want).norm()
+                        <= (f64::EPSILON * want.norm()).max(f64::from_bits(1)),
+                    "{tag:?}"
+                );
+                if !finite {
+                    assert_eq!(out.status[q], PlaneStatus::NonFinite, "{tag:?}");
+                    assert!(inv.iter().all(|&v| v == Z::ZERO));
+                    continue;
+                }
+                assert_eq!(out.status[q], PlaneStatus::Ok, "{tag:?}");
+                for b in [inv[3], -inv[12]] {
+                    let peak = b.re.abs().max(b.im.abs());
+                    let minor = b.re.abs().min(b.im.abs());
+                    let want = f64::MAX * (w.im / x);
+                    assert!(
+                        (peak - f64::MAX).abs() <= f64::EPSILON * f64::MAX,
+                        "{tag:?}"
+                    );
+                    assert!((minor - want).abs() <= 8. * f64::EPSILON * want, "{tag:?}");
+                    assert!((z * b - value).norm() <= 8. * f64::EPSILON * p, "{tag:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn normal_pivot_rejects_true_overflow_before_panel_skew_restoration() {
+    use Complex64 as Z;
+    // Re(p/(w*t)) = (17/4)/(17/16) * 2^1022 = 2^1024 exactly.
+    // Rounding 1/w first gives MAX and hides the overflow at n>64,
+    // where the upper triangle replaces the lower one. Redistribute
+    // the same ratio across three ordinary exponents as well.
+    for (n, e, k) in [
+        (4, -1022, 0),
+        (66, -1022, 0),
+        (4, -340, -384),
+        (66, -340, -384),
+    ] {
+        let x = 2_f64.powi(e);
+        let w = Z::new(x, x / 4.);
+        let t = 2_f64.powi(k);
+        let p = Z::new(4.25 - 2_f64.powi(-28), 2_f64.powi(-26)) * 2_f64.powi(1022 + e + k);
+        let mut input = vec![Z::ZERO; 2 * n * n];
+        for (q, plane) in input.chunks_exact_mut(n * n).enumerate() {
+            let edge = if q == 0 {
+                p
+            } else {
+                Z::new(p.re.next_down(), p.im)
+            };
+            for i in 0..n - 1 {
+                let z = match i {
+                    0 => Z::from(t),
+                    1 => edge,
+                    2 => w,
+                    _ if i % 2 == 0 => Z::ONE,
+                    _ => Z::from(0.5),
+                };
+                plane[i + (i + 1) * n] = z;
+                plane[i + 1 + i * n] = -z;
+            }
+        }
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, &input, n, 2, 1).unwrap();
+            assert_eq!(
+                out.status,
+                [PlaneStatus::NonFinite, PlaneStatus::Ok],
+                "{backend:?} n={n} e={e} k={k}"
+            );
+            assert!(out.inv[..n * n].iter().all(|&v| v == Z::ZERO));
+            let b = &out.inv[n * n..];
+            for v in [b[3], -b[3 * n]] {
+                let a = Z::new(p.re.next_down(), p.im);
+                assert!((v * w * t - a).norm() <= 8. * f64::EPSILON * a.norm());
+            }
+        }
+    }
+}
+
+#[test]
+fn complex_product_overflow_in_the_tridiagonal_solve_preserves_finite_sums() {
+    use Complex64 as Z;
+    // With edges 1, z, 1, r*z*t, t we have Pf=t and B50=r*z².
+    // For z=h(1+i·2^-d), h² overflows before subtracting the other
+    // real term. The imaginary part really overflows at d=1 and the
+    // real part is the exact overflow midpoint at d=27.
+    let h = 2_f64.powi(512);
+    let cases = [
+        (2, Z::ONE, Z::ONE),
+        (1, Z::ONE, Z::ONE),
+        (2, Z::I, Z::ONE),
+        (26, -Z::I, -Z::I),
+        (27, Z::ONE, Z::ONE),
+        (2, -Z::ONE, Z::from(2.)),
+        (2, Z::ONE, Z::from(0.5)),
+        (1, Z::ONE, Z::from(2.)),
+    ];
+    for n in [6, 64, 128] {
+        let mut input = vec![Z::ZERO; cases.len() * n * n];
+        for (plane, (d, r, t)) in input.chunks_exact_mut(n * n).zip(cases) {
+            let z = Z::new(h, h * 2_f64.powi(-d));
+            let edges = [Z::ONE, z, Z::ONE, r * z * t, t];
+            for i in 0..n - 1 {
+                let v = edges.get(i).copied().unwrap_or_else(|| {
+                    if i % 2 == 0 {
+                        Z::ONE
+                    } else {
+                        Z::from(0.5)
+                    }
+                });
+                plane[i + (i + 1) * n] = v;
+                plane[i + 1 + i * n] = -v;
+            }
+        }
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, &input, n, cases.len(), 1).unwrap();
+            for (q, (d, r, t)) in cases.into_iter().enumerate() {
+                let tag = (backend, n, d, r, t);
+                let inv = &out.inv[q * n * n..(q + 1) * n * n];
+                assert!(
+                    (out.pf[q] - t).norm() <= 4. * f64::EPSILON * t.norm(),
+                    "{tag:?}"
+                );
+                if d == 1 || d == 27 {
+                    assert_eq!(out.status[q], PlaneStatus::NonFinite, "{tag:?}");
+                    assert!(inv.iter().all(|&v| v == Z::ZERO));
+                    continue;
+                }
+                assert_eq!(out.status[q], PlaneStatus::Ok, "{tag:?}");
+                let y = 2_f64.powi(-d);
+                let w = Z::new(1., y);
+                let square = r * Z::new(2. - 2. * y * y, 4. * y);
+                // Scale first so both components can be checked independently.
+                for (i, j, scale, expected) in [
+                    (3, 0, h, w),
+                    (5, 2, h, r * w),
+                    (5, 0, 2_f64.powi(1023), square),
+                ] {
+                    for v in [inv[i + n * j], -inv[j + n * i]] {
+                        let err = v / scale - expected;
+                        assert!(
+                            err.re.abs() <= 8. * f64::EPSILON * expected.re.abs(),
+                            "{tag:?}"
+                        );
+                        assert!(
+                            err.im.abs() <= 8. * f64::EPSILON * expected.im.abs(),
+                            "{tag:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tridiagonal_product_resolves_the_overflow_midpoint_before_rounding() {
+    use Complex64 as Z;
+    let h = 2_f64.powi(512);
+    let y = 2_f64.powi(-27);
+    let u = 2_f64.powi(-300);
+    let p = Z::new(1. + f64::EPSILON, y);
+    let tie = Z::new(1. + y, u);
+    // B50/h² is the product of these two normalized factors.
+    // Rounding the first real term before subtracting the second
+    // reverses both of the first two decisions.
+    let cases = [
+        // Real parts 1 - 2^-105 and 1 - 2^-54 - 2^-104.
+        (p, Z::new(1_f64.next_down(), 2. * y), false),
+        (p, Z::new(1. - f64::EPSILON, y), true),
+        // A contribution of ±2^-600 decides an exact midpoint.
+        (tie, Z::new(1. - y, u), true),
+        (tie, Z::new(1. - y, -u), false),
+    ];
+    let mut input = [Z::ZERO; 36 * 4];
+    for (a, (p, q, _)) in input.as_chunks_mut::<36>().0.iter_mut().zip(cases) {
+        let edges = [Z::ONE, h * p, Z::ONE, h * q, Z::ONE];
+        for (i, v) in edges.into_iter().enumerate() {
+            a[i + (i + 1) * 6] = v;
+            a[i + 1 + i * 6] = -v;
+        }
+    }
+    for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+        let out = pfaffian_inverse_batched(&backend, &input, 6, 2, 2).unwrap();
+        for (q, (_, _, finite)) in cases.into_iter().enumerate() {
+            let inv = &out.inv[q * 36..(q + 1) * 36];
+            if finite {
+                assert_eq!(out.status[q], PlaneStatus::Ok, "{backend:?} q={q}");
+                for v in [inv[5], -inv[30]] {
+                    assert!((v.re - f64::MAX).abs() <= f64::EPSILON * f64::MAX);
+                }
+            } else {
+                assert_eq!(out.status[q], PlaneStatus::NonFinite, "{backend:?} q={q}");
+                assert!(inv.iter().all(|&v| v == Z::ZERO));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finite_tridiagonal_product_preserves_the_smaller_component() {
+    use Complex64 as Z;
+    // B50 = -(eps² + 2i) * 2^1022. Both real products round to
+    // the same value after division by t. Test both sweeps and make
+    // the next entry depend on the recovered smaller component.
+    for e in [512, 520] {
+        let h = 2_f64.powi(e);
+        let p = h * Z::new(1., 1. + f64::EPSILON);
+        let q = -h * Z::new(1., 1. - f64::EPSILON);
+        let t = Z::from(2_f64.powi(2 * e - 1022));
+        let n = 66;
+        let mut input = vec![Z::ZERO; 2 * n * n];
+        for (plane, edges) in input
+            .chunks_exact_mut(n * n)
+            .zip([[Z::ONE, p, Z::ONE, q, t], [t, q, Z::ONE, p, Z::ONE]])
+        {
+            for i in 0..n - 1 {
+                let v = edges.get(i).copied().unwrap_or(Z::ONE);
+                plane[i + (i + 1) * n] = v;
+                plane[i + 1 + i * n] = -v;
+            }
+        }
+        for backend in [Backend::CpuPfapack, Backend::TenferroNative] {
+            let out = pfaffian_inverse_batched(&backend, &input, n, 2, 1).unwrap();
+            assert_eq!(out.status, [PlaneStatus::Ok; 2]);
+            for inv in out.inv.chunks_exact(n * n) {
+                for i in [5, 7, n - 1] {
+                    for v in [inv[i], -inv[i * n]] {
+                        let tol = 8. * f64::EPSILON;
+                        assert!(
+                            (v.re / 2_f64.powi(918) + 1.).abs() <= tol,
+                            "{backend:?} {e} {i} {v}"
+                        );
+                        assert!((v.im / 2_f64.powi(1023) + 1.).abs() <= tol);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn subnormal_pivot_keeps_the_reciprocal_product_in_both_triangles() {
     use Complex64 as Z;
     // The integer comparison in NUMERICAL_COMPARISONS gives consecutive

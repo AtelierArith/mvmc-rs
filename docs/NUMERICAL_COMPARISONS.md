@@ -1208,3 +1208,41 @@ and `(400a284b701d7300, 3f8f37deee484854)` for `p`. The integer test
 above accepts this pair and rejects the next larger imaginary numerator.
 For the accepted pair, the imaginary component is
 `(bX − aY) × 2^1074 / (D (X² + Y²)) ≈ −2.1405828022694762 × 10^294`.
+
+### Amplified complex products and normal pivots (#1514)
+
+For an order-four skew matrix with adjacent upper entries `w,p,t`,
+the Pfaffian is `wt` and the inverse has `B30 = p/(wt)`. With
+`w = x + iy`, `x = 2^-1022`, `p = 4` and `t = 1`, the real part
+of B30 in units of 2¹⁰²⁴ is `1/(1+(y/x)²)`. At `y/x = 2^-27`
+this is just above the overflow midpoint `1 - 2^-54`. Advancing
+y by one binary64 value gives the largest finite answer. The same
+boundary occurs at `x = 2^-340`, `p = 2^300` and `t = 2^-384`.
+Looking for a subnormal divisor alone misses both examples.
+
+A tridiagonal solve may round `1/w` first and then multiply by p.
+Keep the previous signed unit numerator and pivot available. When the
+right-hand side vanishes and t is an axial power of two, division of
+both lanes of p by t may be exact. Verify the round trip before using
+the scaled numerator. Near overflow compare the original products
+and their residuals to the midpoint. A rounded reciprocal can put
+the answer on either side of that boundary.
+
+For six adjacent sites with upper entries `1,p,1,q,t`, B50 is
+`pq/t`. An individual real multiplication can overflow or the
+difference of two real products can lose a finite component. In
+the [C reproducer](https://github.com/tmisawa/Julia-mVMC/issues/148#issuecomment-7970241088)
+the Pfaffian and factorization status are correct even when both
+triangles contain NaNs. Check the two components separately. For
+`p = 2^520 (1+i(1+2^-52))`, `q = -2^520 (1+i(1-2^-52))` and
+`t = 2^18` the expected answer is `-2^918 - i 2^1023`.
+A norm relative to the dominant component would accept zero in
+the real lane.
+
+Retain the ordinary tenferro tensor steps and colmat combined inverse.
+Use the upper solve when a connected complex product or reciprocal
+can hide a range error in a panel. Exercise the reverse order and
+a connected even tail. Check the standalone device result against
+the mathematical inverse and the resident result against its negative.
+A true range failure clears the standalone inverse. A failed resident
+refactor must leave its previous published result intact.

@@ -1,4 +1,4 @@
-//! Carry only a paired product's exceptional exponents (#1462).
+//! Carry exceptional exponents in paired and tridiagonal products (#1462, #1514).
 //! The ordinary product, sign and ordering belong to the calling solver.
 
 use super::ScaleScalar;
@@ -51,6 +51,37 @@ impl PivotScale {
         let i = align(term(a, d, re), term(b, c, im), &mut self.im, last);
         T::from_parts(r, i)
     }
+}
+
+/// Retry a zero-RHS tridiagonal entry `previous * edge / pivot` after
+/// an overflow or at the largest exponent. A term such as `a*c` can
+/// overflow before subtracting `b*d`, or rounding the two separately
+/// can erase the smaller lane. A binary axis pivot shifts the exponent
+/// and permutes the signs and lanes. Return true overflow as infinity.
+/// An exact quotient from the previous signed unit must take precedence.
+#[cold]
+pub fn recover_tridiagonal_product<T: ScaleScalar>(previous: T, edge: T, pivot: T) -> Option<T> {
+    let [a, b] = previous.scale_components();
+    let [c, d] = edge.scale_components();
+    if !(previous.large_product_factor() || edge.large_product_factor())
+        || ![a, b, c, d].into_iter().all(|v| v != 0. && v.is_finite())
+    {
+        return None;
+    }
+    let [x, y] = pivot.scale_components();
+    let (value, exponent) = libm::frexp(if x == 0. { y } else { x });
+    if (x != 0. && y != 0.) || value.abs() != 0.5 {
+        return None;
+    }
+    let power = 1 - exponent;
+    let r = crate::julia_complex::binary_dot(a, -b, c, d, power);
+    let i = crate::julia_complex::binary_dot(a, b, d, c, power);
+    let q = if x == 0. {
+        T::from_parts(i, -r)
+    } else {
+        T::from_parts(r, i)
+    };
+    Some(if value < 0. { -q } else { q })
 }
 
 pub(super) fn term(x: f64, y: f64, scale: i64) -> (f64, i64) {

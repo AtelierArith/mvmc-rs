@@ -369,11 +369,13 @@ impl<T: PfScalar> Plane<T> {
         previous_pivot: T,
     ) -> T {
         let add = |x: T, y: T| if SUBTRACT { x - y } else { x + y };
-        let numerator = add(
-            rhs,
-            previous.pivot_product(edge, *previous_numerator, previous_pivot),
-        );
+        let (product, combined) =
+            previous.pivot_product(edge, *previous_numerator, previous_pivot, rhs, divisor);
+        let numerator = add(rhs, product);
         *previous_numerator = numerator;
+        if let Some(q) = combined {
+            return if SUBTRACT { -q } else { q };
+        }
         if RETRY
             && !numerator.finite()
             && previous.finite()
@@ -638,10 +640,12 @@ impl<T: ResidentScalar> Plane<T> {
         let mut tiny = false;
         let mut zero = false;
         let mut distant = false;
+        let mut extreme = false;
         for (i, j, k) in plane_cells(n) {
             let value = *a.at(i);
             *w.at(i) = value;
             tiny |= value.tiny();
+            extreme |= panel::inverse_risk(value);
             if EXACT_RATIOS {
                 zero |= j < k && value == T::ZERO;
                 distant |= j + 1 < k && value != T::ZERO;
@@ -651,9 +655,13 @@ impl<T: ResidentScalar> Plane<T> {
         // first superdiagonal. The subtractive term can have both
         // nonzero factors on the second superdiagonal.
         if T::COMPLEX {
-            if sync_or(tiny | zero) {
+            if sync_or(tiny | zero | extreme) {
+                if sync_or(extreme) && panel::amplified::<T, true>(a, n) != panel::Order::Unchanged
+                {
+                    return false;
+                }
                 // Preserve a tiny divisor through the next tridiagonal product.
-                if !EXACT_RATIOS || sync_or(tiny) {
+                if sync_or(tiny) {
                     return false;
                 }
                 if sync_or(distant) {

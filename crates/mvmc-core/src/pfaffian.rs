@@ -1297,8 +1297,8 @@ fn invert_complex<const C_COMPAT: bool, const FSZ: bool>(
 // quotient. Intel macOS retains its archived arithmetic for ordinary divisors.
 fn fsz_divide(a: Complex64, b: Complex64) -> Complex64 {
     // Both the platform numerator and norm can lose the last finite
-    // quotient or conceal a true overflow for a subnormal pivot.
-    if let Some(q) = pfapack::julia_complex::subnormal_quotient(a, b) {
+    // quotient or conceal a true overflow for a complex pivot.
+    if let Some(q) = pfapack::julia_complex::range_quotient(a, b) {
         return q;
     }
     // On other platforms the unscaled quotient would turn 1/b into zero
@@ -1764,10 +1764,10 @@ mod tests {
             let a = f64::from_bits(1_110_136_026_483_235);
             let b = f64::from_bits(132_287_760_220_397);
             let mut cases = vec![
-                (Complex64::new(-edge.next_up(), x), None, true),
-                (Complex64::new(-edge, x), None, false),
-                (Complex64::new(b, -a), None, false),
-                (Complex64::new(b.next_up(), -a), None, true),
+                (Complex64::new(-edge.next_up(), x), None, true, 1.),
+                (Complex64::new(-edge, x), None, false, 1.),
+                (Complex64::new(b, -a), None, false, 1.),
+                (Complex64::new(b.next_up(), -a), None, true, 1.),
             ];
             if n == 4 {
                 // Upper entries z,p,1 give invM[0,3] = p/z. Both signs
@@ -1775,10 +1775,10 @@ mod tests {
                 let z = Complex64::new(x, edge.next_up());
                 let d = 2_f64.powi(-29);
                 cases.extend([
-                    (z, Some(Complex64::I), true),
-                    (z, Some(-Complex64::I), true),
-                    (z, Some(Complex64::new(1., -d)), true),
-                    (z, Some(Complex64::new(1., d)), false),
+                    (z, Some(Complex64::I), true, 1.),
+                    (z, Some(-Complex64::I), true, 1.),
+                    (z, Some(Complex64::new(1., -d)), true, 1.),
+                    (z, Some(Complex64::new(1., d)), false, 1.),
                 ]);
                 // The opposite sweep forms (1/z)*p. A rounded reciprocal
                 // would also reject the first of these adjacent numerators.
@@ -1789,18 +1789,41 @@ mod tests {
                 let a = f64::from_bits(0x400a_284b_701d_7300);
                 let b = f64::from_bits(0x3f8f_37de_ee48_4854);
                 cases.extend([
-                    (z, Some(Complex64::new(a, b)), true),
-                    (z, Some(Complex64::new(a, b.next_up())), false),
+                    (z, Some(Complex64::new(a, b)), true, 1.),
+                    (z, Some(Complex64::new(a, b.next_up())), false, 1.),
                 ]);
             }
-            for (z, p, ok) in cases {
+            if n >= 4 {
+                // The same overflow boundary with a normal pivot (#1514).
+                // With upper entries z,p*t,t the desired ratio stays p/z.
+                let x = f64::MIN_POSITIVE;
+                let y = x * 2_f64.powi(-27);
+                let p = Some(Complex64::from(4.));
+                for t in [0.25, 1., 2.] {
+                    cases.extend([
+                        (Complex64::new(x, y.next_up()), p, true, t),
+                        (Complex64::new(x, y), p, false, t),
+                    ]);
+                }
+                // Re(p / w) = (17/4)/(17/16)/x = 2^1024. The panel
+                // provider can instead return MAX without an error.
+                let w = Complex64::new(x, x / 4.);
+                let p = Complex64::new(4.25 - 2_f64.powi(-28), 2_f64.powi(-26));
+                cases.extend([
+                    (w, Some(p), false, 1.),
+                    (w, Some(Complex64::new(p.re.next_down(), p.im)), true, 1.),
+                ]);
+            }
+            for (z, p, ok, t) in cases {
                 let numerator = p.unwrap_or(Complex64::ONE);
                 assert_eq!(fsz_divide(numerator, z).is_finite(), ok);
                 slater.set(0, 0, 1, z);
                 slater.set(0, 1, 0, -z);
                 if let Some(p) = p {
-                    slater.set(0, 1, 2, p);
-                    slater.set(0, 2, 1, -p);
+                    slater.set(0, 1, 2, p * t);
+                    slater.set(0, 2, 1, -p * t);
+                    slater.set(0, 2, 3, Complex64::from(t));
+                    slater.set(0, 3, 2, Complex64::from(-t));
                 }
                 for fsz in [false, true] {
                     let mut inv = InvMColMajor::zeros(1, ne);
@@ -1819,7 +1842,7 @@ mod tests {
                         assert_eq!(info, i32::from(!ok), "n={n}");
                     }
                     if ok {
-                        assert!((pf[0] - z).norm() <= f64::from_bits(1));
+                        assert!((pf[0] - z * t).norm() <= f64::from_bits(1));
                         // invM stores -A^-1. Test both signs at unit scale.
                         for r in [inv.get(0, 0, 1), -inv.get(0, 1, 0)] {
                             assert!((z * r - Complex64::ONE).norm() <= 8. * f64::EPSILON);
