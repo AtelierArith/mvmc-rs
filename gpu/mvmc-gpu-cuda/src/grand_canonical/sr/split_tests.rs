@@ -141,7 +141,6 @@ fn two_gpu_gc_sr_weighted_columns_and_continuing_tapes() {
 }
 
 fn columns(sampling: GcSampling) {
-    use super::super::tests::download;
     use tenferro_ext::raw_exec::DeviceExchange;
     use tenferro_gpu::cuda::CudaDeviceId;
     let list = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -184,15 +183,15 @@ fn columns(sampling: GcSampling) {
                     step != 0,
                     Some(&sr),
                     |exec, walkers, cursors, m| {
-                        let decision = download::<i32>(exec, walkers.decisions())?[0];
-                        let labels = download::<i32>(exec, walkers.current())?;
+                        let decision = exec.download_i32(walkers.decisions(), walkers.count())?[0];
+                        let labels = walkers.download_current(exec)?;
                         trace.push((
                             labels[..=labels[0] as usize].to_vec(),
                             decision,
-                            download::<i32>(exec, cursors)?[0],
+                            exec.download_i32(cursors, walkers.count())?[0],
                         ));
                         if row < 32 {
-                            let mut logs = download::<f64>(exec, m.values())?;
+                            let mut logs = exec.download_f64(m.values(), 5 * walkers.count())?;
                             logs[2 * decision as usize] -= std::f64::consts::LN_2;
                             // SAFETY: round-trip the allocation just read.
                             unsafe {
@@ -228,8 +227,13 @@ fn columns(sampling: GcSampling) {
                 sr.center(&mut backend, 160.).unwrap();
             }
             with_kernel_exec(&mut backend, "gc.sr.trace.rows", |exec| {
-                for buf in [&sr.derivatives, &sr.energy, &sr.mean] {
-                    columns.extend(download::<f64>(exec, buf)?);
+                let width = 2 * sr.samples;
+                for (buf, len) in [
+                    (&sr.derivatives, sr.dim * width),
+                    (&sr.energy, width),
+                    (&sr.mean, sr.dim + 1),
+                ] {
+                    columns.extend(exec.download_f64(buf, len)?);
                 }
                 Ok(())
             })

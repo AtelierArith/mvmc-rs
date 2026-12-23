@@ -132,7 +132,6 @@ impl<'a, 'r, 's> Split<'a, 'r, 's> {
 #[test]
 #[ignore = "requires CUDA for the GC endpoint packet before reduction"]
 fn split_endpoint_pairs_keep_each_walkers_planes_together() {
-    use crate::grand_canonical::tests::download;
     use crate::numerical_comparison::assert_close;
     use tenferro_ext::raw_exec::with_raw_exec;
     use tenferro_gpu::cuda::{cuda_devices, CudaEngine};
@@ -186,7 +185,8 @@ fn split_endpoint_pairs_keep_each_walkers_planes_together() {
                 )?;
             }
         }
-        let values = download::<Complex64>(exec, &packet)?;
+        let lanes = exec.download_f64(&packet, 2 * expected.len())?;
+        let values = crate::complex_pairs(&lanes)?;
         // A single complex pivot with unit initial product.
         for (actual, target) in values.iter().zip(expected) {
             assert_close(

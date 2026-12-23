@@ -50,14 +50,23 @@ fn array<T: std::str::FromStr, const N: usize>(
     std::array::from_fn(|_| fields.next().unwrap().parse().ok().unwrap())
 }
 
-pub(super) fn download<T: Copy + Default>(
-    exec: &RawExec<'_, '_>,
-    buffer: &DeviceBuffer,
-) -> Result<Vec<T>> {
-    let mut values = vec![T::default(); buffer.byte_len() / size_of::<T>()];
-    // SAFETY: download consumes the exact allocation and completes before use.
-    unsafe { exec.download(&mut values, exec.ptr(buffer)?)? };
-    Ok(values)
+impl GeneralGcWalkers {
+    pub(super) fn count(&self) -> usize {
+        self.walkers as usize
+    }
+
+    pub(super) fn download_current(&self, exec: &RawExec<'_, '_>) -> Result<Vec<i32>> {
+        let stride = 1 + 2 * self.orbitals as usize;
+        exec.download_i32(self.current(), stride * self.count())
+    }
+}
+
+fn download_tape(exec: &RawExec<'_, '_>, buffer: &DeviceBuffer) -> Result<Vec<u32>> {
+    // XORWOW tapes store opaque u32 words. The session has no u32 tensor.
+    let mut words = vec![0; buffer.byte_len() / size_of::<u32>()];
+    // SAFETY: the destination covers the whole initialized tape and the copy waits.
+    unsafe { exec.download(&mut words, exec.ptr(buffer)?)? };
+    Ok(words)
 }
 
 #[test]
@@ -84,7 +93,7 @@ fn gc_complete_upload_owns_coefficients_and_supports_empty_inputs() {
                 ..Default::default()
             }
         );
-        assert_eq!(download::<f64>(exec, &actual)?, [1., -2., 3., -4.]);
+        assert_eq!(exec.download_f64(&actual, 4)?, [1., -2., 3., -4.]);
         Ok(())
     })
     .unwrap();
@@ -115,16 +124,30 @@ fn fixed_general_proposals_and_commits_match_c() {
         );
         let words = upload(exec, &words)?;
         let endpoints = upload(exec, &endpoints)?;
+        let reads = raw_exec_counters();
         let original = exec.download_i32(state.current(), cells)?;
         let proposal = state.propose_with_tape(exec, &words)?;
-        let candidates = download::<i32>(exec, proposal.candidate())?;
-        let moves = download::<i32>(exec, proposal.moves())?;
-        let probabilities = download::<f64>(exec, proposal.probabilities())?;
+        let candidates = exec.download_i32(proposal.candidate(), cells)?;
+        let moves = exec.download_i32(proposal.moves(), 3 * cases.len())?;
+        let probabilities = exec.download_f64(proposal.probabilities(), 2 * cases.len())?;
         let before = raw_exec_counters();
         proposal.commit(exec, &endpoints)?;
         assert_eq!(raw_exec_counters(), before);
-        let committed = download::<i32>(exec, state.current())?;
-        let decisions = download::<i32>(exec, state.decisions())?;
+        let committed = exec.download_i32(state.current(), cells)?;
+        let decisions = exec.download_i32(state.decisions(), cases.len())?;
+        // Three configurations, one move triple, one decision and two f64s
+        // per walker. The proposal and commit stay on the device.
+        let ints = 3 * cells + 4 * cases.len();
+        let bytes = ints * size_of::<i32>() + 2 * cases.len() * size_of::<f64>();
+        assert_eq!(
+            raw_exec_counters() - reads,
+            RawExecCounters {
+                download_calls: 6,
+                download_bytes: bytes as u64,
+                synchronizations: 6,
+                ..Default::default()
+            }
+        );
         for (w, case) in cases.iter().enumerate() {
             let row = w * STRIDE..(w + 1) * STRIDE;
             assert_eq!(moves[3 * w..3 * (w + 1)], case.moves);
@@ -172,8 +195,11 @@ fn general_gc_replay_preserves_xorwow_and_particle_moments() {
                 .propose_with_tape(exec, &exact_tape)?
                 .commit(exec, &endpoints)?;
             assert_eq!(raw_exec_counters(), before);
-            let current = download::<i32>(exec, random.current())?;
-            assert_eq!(current, download::<i32>(exec, replay.current())?);
+            let current = exec.download_i32(random.current(), STRIDE * WALKERS)?;
+            assert_eq!(
+                current,
+                exec.download_i32(replay.current(), STRIDE * WALKERS)?
+            );
             for row in current.as_chunks::<STRIDE>().0 {
                 let n = row[0];
                 assert!((0..=ORBITALS as i32).contains(&n) && n % 2 == 0);
@@ -185,8 +211,8 @@ fn general_gc_replay_preserves_xorwow_and_particle_moments() {
         first_rng.fill_u32(exec, &mut random.tape, 16)?;
         replay_rng.fill_u32(exec, &mut exact_tape, 16)?;
         assert_eq!(
-            download::<u32>(exec, &random.tape)?[..16],
-            download::<u32>(exec, &exact_tape)?[..16],
+            download_tape(exec, &random.tape)?[..16],
+            download_tape(exec, &exact_tape)?[..16],
         );
         assert!(particles[0] > 0 && particles[1] > particles[0]);
         Ok(())
@@ -293,7 +319,7 @@ fn gc_endpoint_tables_outlive_their_host_inputs() {
                 }
             );
             // The temporary real parameter vector is already gone. Invalidate
-            // the other sources before the first wait and verify raw copies.
+            // the other sources before the first wait and check the complete tensors.
             let weights = weights.clone();
             let matrix = slater.as_slice().to_vec();
             data.qp_weights
@@ -302,8 +328,10 @@ fn gc_endpoint_tables_outlive_their_host_inputs() {
                 .qp_full_weight
                 .fill(C::ZERO);
             slater.as_mut_slice().fill(C::ZERO);
-            assert_eq!(download::<C>(exec, &model.weights)?, weights);
-            assert_eq!(download::<C>(exec, &model.slater)?, matrix);
+            let w = exec.download_f64(&model.weights, 2 * weights.len())?;
+            let a = exec.download_f64(&model.slater, 2 * matrix.len())?;
+            assert_eq!(crate::complex_pairs(&w)?, weights);
+            assert_eq!(crate::complex_pairs(&a)?, matrix);
             // Even a projection-free endpoint includes the three DH
             // descriptor words after the projection triples.
             let layout = data.projection_layout();
@@ -319,7 +347,15 @@ fn gc_endpoint_tables_outlive_their_host_inputs() {
                 ]
             );
             assert_ne!(exec.ptr(&model.parameters)?, 0);
-            assert_eq!(download::<f64>(exec, &model.parameters)?, expected);
+            if expected.is_empty() {
+                assert_eq!(model.parameters.byte_len(), 0);
+                assert!(exec.download_f64(&model.parameters, 0).is_err());
+            } else {
+                assert_eq!(
+                    exec.download_f64(&model.parameters, expected.len())?,
+                    expected
+                );
+            }
         }
         Ok(())
     })
@@ -403,12 +439,12 @@ fn check_saved_chain(root: &std::path::Path, expected_moments: [i32; 2]) {
                     .propose_with_tape(exec, &tape)?
                     .evaluate_and_commit(exec, &mut model)?;
                 assert_eq!(raw_exec_counters(), before);
-                assert!(download::<i32>(exec, state.decisions())?[0] >= 0);
+                assert!(exec.download_i32(state.decisions(), 1)?[0] >= 0);
             }
             if sweep < 8 {
                 continue;
             }
-            let row = download::<i32>(exec, state.current())?;
+            let row = state.download_current(exec)?;
             let mut sections = rows.next().unwrap().split('|');
             let mut record = sections.next().unwrap().split_ascii_whitespace();
             assert_eq!(record.next().unwrap().parse::<usize>().unwrap(), sweep - 8);
@@ -506,7 +542,7 @@ fn general_gc_endpoint_phases_and_zero_decisions() {
         state
             .propose_with_tape(exec, &tape)?
             .evaluate_and_commit(exec, &mut model)?;
-        let values = download::<f64>(exec, model.values())?;
+        let values = exec.download_f64(model.values(), 5 * 5)?;
         let rows = values.as_chunks::<5>().0;
         let near = |a: f64, b: f64| {
             assert!(
@@ -530,7 +566,7 @@ fn general_gc_endpoint_phases_and_zero_decisions() {
         near(rows[4][2], 0.);
         // Removing two up electrons from the full shell also loses a doublon.
         near(rows[4][4], -0.5 - 0.25 + 0.125);
-        assert_eq!(download::<i32>(exec, state.decisions())?, [1, 1, 0, -1, 1]);
+        assert_eq!(exec.download_i32(state.decisions(), 5)?, [1, 1, 0, -1, 1]);
         let mut other = GeneralGcWalkers::new(exec, 4, &[&[]])?;
         let words = upload(exec, &[0u32; 4])?;
         assert!(other
@@ -574,9 +610,10 @@ fn general_gc_resident_endpoint_window() {
                 start.elapsed(),
                 raw_exec_counters() - before
             );
-            let final_state = download::<i32>(exec, state.current())?;
+            let final_state = state.download_current(exec)?;
             assert!(final_state.as_chunks::<17>().0.iter().any(|row| row[0] > 0));
-            assert!(download::<i32>(exec, state.decisions())?
+            assert!(exec
+                .download_i32(state.decisions(), WALKERS)?
                 .iter()
                 .all(|&v| v >= 0));
             if let Some(prior) = previous.replace(final_state.clone()) {
@@ -716,11 +753,11 @@ fn general_gc_masks_vacuum_and_full_shell_even_when_float_sum_is_nonzero() {
         state
             .propose_with_tape(exec, &tape)?
             .evaluate_and_commit(exec, &mut model)?;
-        let rows = download::<f64>(exec, model.values())?;
+        let rows = exec.download_f64(model.values(), 5 * 2)?;
         for row in rows.as_chunks::<5>().0 {
             assert_eq!(row[0], f64::NEG_INFINITY);
         }
-        assert_eq!(download::<i32>(exec, state.decisions())?, [-1, -1]);
+        assert_eq!(exec.download_i32(state.decisions(), 2)?, [-1, -1]);
         Ok(())
     })
     .unwrap();
@@ -777,7 +814,7 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
                 &state.slater_matrix.slater_elm,
                 Some(&mut tape),
                 |exec, walkers, cursors| {
-                    let row = download::<i32>(exec, walkers.current())?;
+                    let row = walkers.download_current(exec)?;
                     let mut parts = rows.next().unwrap().split('|');
                     let mut labels = parts
                         .next()
@@ -794,7 +831,7 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
                     );
                     let mut mask = parts.nth(1).unwrap().split_ascii_whitespace();
                     assert_eq!(row[9..], array::<i32, 8>(&mut mask), "{case} sweep {sweep}");
-                    cursor = download::<i32>(exec, cursors)?[0];
+                    cursor = exec.download_i32(cursors, walkers.count())?[0];
                     sweep += 1;
                     Ok(())
                 },
@@ -859,8 +896,8 @@ fn grand_canonical_ap_labels_occupations_and_cursors_match_c() {
                     None,
                     |exec, walkers, cursors| {
                         trace.push((
-                            download::<i32>(exec, walkers.current())?,
-                            download::<i32>(exec, cursors)?,
+                            walkers.download_current(exec)?,
+                            exec.download_i32(cursors, walkers.count())?,
                         ));
                         Ok(())
                     },

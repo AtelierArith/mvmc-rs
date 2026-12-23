@@ -95,10 +95,10 @@ impl GeneralGcWalkers {
             orbitals,
             walkers,
             current,
-            candidate: exec.alloc_bytes(cells * size_of::<i32>())?,
-            moves: exec.alloc_bytes(rows.len() * 3 * size_of::<i32>())?,
+            candidate: exec.alloc_i32(cells)?,
+            moves: exec.alloc_i32(rows.len() * 3)?,
             probabilities: exec.alloc_f64(rows.len() * 2)?,
-            decisions: exec.alloc_bytes(rows.len() * size_of::<i32>())?,
+            decisions: exec.alloc_i32(rows.len())?,
             tape: exec.alloc_bytes(rows.len() * 4 * size_of::<u32>())?,
         })
     }

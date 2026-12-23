@@ -479,7 +479,7 @@ impl Plan {
         )?;
         let words = self.preflight(data, tape, sectors.len(), free)?;
         let state = GeneralGcWalkers::new(exec, self.sites, &vec![&[][..]; count])?;
-        let cursors = exec.alloc_bytes(4 * count)?;
+        let cursors = exec.alloc_i32(count)?;
         // SFMT replay preserves every unused word between updates. The GPU
         // generator advances continuously and refills one bounded slab per step.
         let (tape, rng) = if let Some(sfmt) = replay {
@@ -1096,7 +1096,6 @@ fn general_gc_physcal_rejects_unsupported_inputs() {
 #[test]
 #[ignore = "requires CUDA, reinitialize a node alongside a valid restored row"]
 fn gc_restore_mixed_rows_follow_c_tape() {
-    use super::tests::download;
     use tenferro_gpu::cuda::cuda_devices;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
@@ -1132,7 +1131,7 @@ fn gc_restore_mixed_rows_follow_c_tape() {
                     .flat_map(|_| [tape.gen_rand32(); 2])
                     .collect();
                 chain.tape = upload(exec, &words)?;
-                chain.cursors = upload(exec, &[0i32; 2])?;
+                chain.cursors = exec.upload_i32(&[0; 2])?;
                 if unchanged {
                     chain.burn_hash = mvmc_core::gc::burn_hash(&data);
                 }
@@ -1146,8 +1145,8 @@ fn gc_restore_mixed_rows_follow_c_tape() {
                     None,
                     |exec, walkers, cursors, _| {
                         out.push((
-                            download::<i32>(exec, walkers.current())?,
-                            download::<i32>(exec, cursors)?,
+                            walkers.download_current(exec)?,
+                            exec.download_i32(cursors, walkers.count())?,
                         ));
                         Ok(())
                     },
@@ -1202,7 +1201,6 @@ fn gc_restore_mixed_rows_follow_c_tape() {
 #[test]
 #[ignore = "requires CUDA, restored S=1 leaves the initial sector after a pure-triplet update"]
 fn gc_restore_triplet_uses_nearest_permitted_sector() {
-    use super::tests::download;
     use tenferro_gpu::cuda::cuda_devices;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let input = root.join("gc_811/s1");
@@ -1224,7 +1222,7 @@ fn gc_restore_triplet_uses_nearest_permitted_sector() {
     with_kernel_exec(&mut backend, "test.gc.triplet", |exec| {
         let mut chain = plan.chain(exec, free, &data, Some(&mut rng))?;
         chain.state = GeneralGcWalkers::new(exec, 4, &[&[0, 1, 4, 6]])?;
-        chain.cursors = upload(exec, &[0i32])?;
+        chain.cursors = exec.upload_i32(&[0])?;
         chain.burn_hash = mvmc_core::gc::burn_hash(&data);
         assert!(
             mvmc_core::initial_params::read_initial_def(&mut data, path.join("initial.def"))
@@ -1241,7 +1239,7 @@ fn gc_restore_triplet_uses_nearest_permitted_sector() {
             true,
             None,
             |exec, walkers, _, _| {
-                let row = download::<i32>(exec, walkers.current())?;
+                let row = walkers.download_current(exec)?;
                 let n = row[0] as usize;
                 let labels: Vec<_> = rows
                     .next()
@@ -1280,7 +1278,6 @@ fn gc_twist_requires_coordinates_and_ordinary_physcal() {
 #[test]
 #[ignore = "requires CUDA, GC committed endpoints and nonunit weights"]
 fn gc_reweight_preserves_rng_and_weights_all_observables() {
-    use super::tests::download;
     use tenferro_gpu::cuda::cuda_devices;
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let mut backend = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
@@ -1320,15 +1317,15 @@ fn gc_reweight_preserves_rng_and_weights_all_observables() {
                     false,
                     None,
                     |exec, walkers, cursors, m| {
-                        let decision = download::<i32>(exec, walkers.decisions())?[0];
+                        let decision = exec.download_i32(walkers.decisions(), walkers.count())?[0];
                         trace.push((
-                            download::<i32>(exec, walkers.current())?,
+                            walkers.download_current(exec)?,
                             decision,
-                            download::<i32>(exec, cursors)?[0],
+                            exec.download_i32(cursors, walkers.count())?[0],
                         ));
                         if trace.len() <= 32 && shift != 0. {
                             // Change only the committed endpoint after the decision.
-                            let mut logs = download::<f64>(exec, m.values())?;
+                            let mut logs = exec.download_f64(m.values(), 5 * walkers.count())?;
                             logs[2 * decision as usize] -= shift;
                             // SAFETY: write back the exact endpoint allocation.
                             unsafe { exec.upload(exec.ptr(m.values())?, &logs)? };
