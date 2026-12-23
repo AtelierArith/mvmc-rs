@@ -334,8 +334,16 @@ impl<'a, T: PfScalar> Ops<'a, T> {
     fn pfaffian(&mut self, entries: &[Tensor], pivs: &[Tensor]) -> R<Tensor> {
         let p = self.p;
         let mut pf = Tensor::ones(T::dtype(), [p])?;
-        for e in entries.iter().step_by(2) {
-            pf = self.mul(&pf, e)?;
+        let mut scales = pfapack::range::PivotProducts::default();
+        for (i, e) in entries.iter().enumerate().step_by(2) {
+            let mut next = self.mul(&pf, e)?;
+            scales.correct_row(
+                pf.as_slice::<T>()?,
+                e.as_slice::<T>()?,
+                next.as_slice_mut::<T>()?,
+                i + 1 == entries.len(),
+            );
+            pf = next;
         }
         let mut sign = Tensor::ones(T::dtype(), [p])?;
         for (k, piv) in pivs.iter().enumerate() {

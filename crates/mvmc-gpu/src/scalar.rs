@@ -32,7 +32,6 @@ pub(crate) mod private {
             n: usize,
             ws: &mut PlaneWorkspace<Self>,
         ) -> (Self, PlaneStatus);
-        fn from_parts(re: f64, im: f64) -> Self;
         fn re(self) -> f64;
         fn im(self) -> f64;
     }
@@ -79,9 +78,6 @@ impl Impl for f64 {
         let mut m = SqMat::new(&mut ws.m, n);
         pfapack::utu2inv_real(&mut sm, &ws.pivots, &mut ws.vt, &mut m);
         (value, PlaneStatus::Ok)
-    }
-    fn from_parts(re: f64, _im: f64) -> Self {
-        re
     }
     fn re(self) -> f64 {
         self
@@ -136,9 +132,6 @@ impl Impl for Complex64 {
         let mut m = SqMat::new(&mut ws.m, n);
         pfapack::utu2inv_complex(&mut sm, &ws.pivots, &mut ws.vt, &mut m);
         (value, PlaneStatus::Ok)
-    }
-    fn from_parts(re: f64, im: f64) -> Self {
-        Complex64::new(re, im)
     }
     fn re(self) -> f64 {
         self.re

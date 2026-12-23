@@ -12,7 +12,11 @@ use colmat::linalg::pfaffian::{
 use colmat::{MatMut, MatRef, Par};
 use num_complex::Complex64;
 
-use crate::range::{forced_pair_overflow, InverseSupport, ScaleScalar};
+use crate::backend::BlasScalar;
+use crate::range::{
+    forced_pair_overflow, visit_forced_pairs, visit_singletons, InverseSupport, PivotScale,
+    ScaleScalar,
+};
 
 pub use colmat::linalg::pfaffian::PfaffianError;
 
@@ -36,11 +40,12 @@ impl RealPfaffianWorkspace {
     /// Panics if `a.len()` is not the square of the workspace dimension.
     pub fn compute(&mut self, a: &[f64]) -> Result<f64, PfaffianError> {
         assert_eq!(a.len(), self.n * self.n);
-        pfaffian(
+        let value = pfaffian(
             MatRef::from_column_major_slice(a, self.n, self.n),
             Par::Seq,
             MemStack::new(&mut self.memory),
-        )
+        )?;
+        checked_product(self.n, a, value)
     }
 }
 
@@ -64,12 +69,59 @@ impl ComplexPfaffianWorkspace {
     /// Panics if `a.len()` is not the square of the workspace dimension.
     pub fn compute(&mut self, a: &[Complex64]) -> Result<Complex64, PfaffianError> {
         assert_eq!(a.len(), self.n * self.n);
-        pfaffian(
+        let value = pfaffian(
             MatRef::from_column_major_slice(a, self.n, self.n),
             Par::Seq,
             MemStack::new(&mut self.memory),
-        )
+        )?;
+        checked_product(self.n, a, value)
     }
+}
+
+// colmat 0.36 reduces pivots in a private SIMD tree. A nonzero
+// subnormal intermediate can lose significant bits before a later
+// multiplication restores the range (#1462). Check only products
+// certified by the sparsity pattern. A dense plane needs at most
+// two reads per row to rule out such a matching, with no allocation.
+fn checked_product<T: BlasScalar>(n: usize, lower: &[T], value: T) -> Result<T, PfaffianError> {
+    let upper = |i: usize, j: usize| -lower[j + i * n];
+    if n < 6 || visit_singletons(n, upper, |_, _, _| false) {
+        return Ok(value);
+    }
+    // A monomial contains at most n/2 nonzero components. If even
+    // repeating the smallest one cannot enter the subnormal range,
+    // skip allocating and eliminating the graph of a sparse input.
+    let bound = libm::scalbn(1., (i64::from(f64::MIN_EXP - 1) / (n / 2) as i64) as i32);
+    let tiny = |lane: f64| lane != 0. && lane.abs() < bound;
+    if !lower.chunks_exact(n).enumerate().any(|(j, col)| {
+        col[j + 1..]
+            .iter()
+            .any(|x| x.scale_components().into_iter().any(tiny))
+    }) {
+        return Ok(value);
+    }
+    let mut minimum = 0i64;
+    let mut product = T::pfaf_one();
+    let mut scale = PivotScale::default();
+    let complete = visit_forced_pairs(n, upper, false, |x, odd, last| {
+        // Bound monomial exponents using only the forced factors.
+        let mut exponent = 0;
+        for lane in x.scale_components() {
+            if lane != 0. {
+                exponent = exponent.min(i64::from(libm::ilogb(lane)));
+            }
+        }
+        minimum += exponent;
+        product = scale.multiply(product, if odd { -x } else { x }, last);
+        true
+    });
+    if !complete || minimum >= i64::from(f64::MIN_EXP - 1) {
+        return Ok(value);
+    }
+    if !product.finite() || product.scale_components() == [0., 0.] {
+        return Err(PfaffianError::NumericalFailure);
+    }
+    Ok(product)
 }
 
 // For one skew pair, |Aij (A^-1)ji| is the relative sensitivity of Pf(A)
@@ -157,7 +209,7 @@ macro_rules! inverse_workspace {
                 {
                     return Err(PfaffianError::NumericalFailure);
                 }
-                Ok(pf)
+                checked_product(n, a, pf)
             }
 
             /// Return Pf(A) and replace A with A^-1, negated for the sampler.

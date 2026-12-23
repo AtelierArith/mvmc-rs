@@ -7,6 +7,10 @@
 
 use num_complex::Complex64;
 
+mod product;
+pub use product::PivotProducts;
+pub(crate) use product::PivotScale;
+
 /// Scalars supported by the skew range retry.
 pub trait ScaleScalar:
     Copy + Default + std::ops::Neg<Output = Self> + std::ops::Mul<f64, Output = Self>
@@ -14,6 +18,10 @@ pub trait ScaleScalar:
     /// Real and imaginary components, with a zero imaginary part for real matrices.
     #[doc(hidden)]
     fn scale_components(self) -> [f64; 2];
+
+    /// Restore a scalar from independently scaled components.
+    #[doc(hidden)]
+    fn from_parts(re: f64, im: f64) -> Self;
 
     /// Clear a forced zero, preserving either sign of any already-zero component.
     #[doc(hidden)]
@@ -35,6 +43,11 @@ impl ScaleScalar for f64 {
     }
 
     #[inline]
+    fn from_parts(re: f64, _: f64) -> Self {
+        re
+    }
+
+    #[inline]
     fn clear_roundoff(&mut self) {
         if *self != 0. {
             *self = 0.;
@@ -46,6 +59,11 @@ impl ScaleScalar for Complex64 {
     #[inline]
     fn scale_components(self) -> [f64; 2] {
         [self.re, self.im]
+    }
+
+    #[inline]
+    fn from_parts(re: f64, im: f64) -> Self {
+        Self::new(re, im)
     }
 
     #[inline]
@@ -68,12 +86,34 @@ impl ScaleScalar for Complex64 {
 /// strict upper entries `(i,j)` with `i < j`, ignoring sign.
 #[cold]
 pub fn forced_pair_overflow<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usize) -> T) -> bool {
-    let edge = |i: usize, j: usize| upper(i.min(j), i.max(j)).scale_components();
+    let mut exponent = 0i64;
+    visit_forced_pairs(n, upper, true, |value, _, _| {
+        let [re, im] = value.scale_components();
+        let x = re.abs().max(im.abs());
+        if (re != 0. && im != 0.) || !x.is_normal() {
+            return false;
+        }
+        exponent += (x.to_bits() >> 52) as i64 - 1023;
+        true
+    }) && exponent >= 1024
+}
+
+// A successful visit proves that the matching is unique. Supply each
+// strict upper entry, its permutation parity, and whether it ends the
+// product. An unfinished visit proves nothing about the Pfaffian.
+#[cold]
+pub(crate) fn visit_forced_pairs<T: ScaleScalar>(
+    n: usize,
+    upper: impl Fn(usize, usize) -> T,
+    require_large: bool,
+    mut visit: impl FnMut(T, bool, bool) -> bool,
+) -> bool {
+    let edge = |i: usize, j: usize| upper(i.min(j), i.max(j));
     let mut degree = vec![0usize; n];
     let mut large = false;
     for j in 0..n {
         for i in 0..j {
-            let [re, im] = edge(i, j);
+            let [re, im] = edge(i, j).scale_components();
             if !re.is_finite() || !im.is_finite() {
                 return false;
             }
@@ -84,38 +124,41 @@ pub fn forced_pair_overflow<T: ScaleScalar>(n: usize, upper: impl Fn(usize, usiz
             }
         }
     }
-    if !large || !n.is_multiple_of(2) {
+    if (require_large && !large) || !n.is_multiple_of(2) {
         return false;
     }
-    let mut exponent = 0i64;
-    for _ in 0..n / 2 {
+    for k in 0..n / 2 {
         let Some(i) = degree.iter().position(|&d| d == 1) else {
             return false;
         };
-        let Some(j) = (0..n).find(|&j| i != j && degree[j] != 0 && edge(i, j) != [0., 0.]) else {
+        let Some(j) =
+            (0..n).find(|&j| i != j && degree[j] != 0 && edge(i, j).scale_components() != [0., 0.])
+        else {
             return false;
         };
-        let [re, im] = edge(i, j);
-        let x = re.abs().max(im.abs());
-        if (re != 0. && im != 0.) || !x.is_normal() {
+        // Bring the two endpoints together in the remaining order.
+        let crossings = degree[i.min(j) + 1..i.max(j)]
+            .iter()
+            .filter(|&&d| d != 0)
+            .count();
+        if !visit(edge(i, j), crossings % 2 != 0, k + 1 == n / 2) {
             return false;
         }
-        exponent += (x.to_bits() >> 52) as i64 - 1023;
         degree[i] = 0;
         degree[j] = 0;
         // i had no other neighbor. Remove the edges incident to j.
         for (k, d) in degree.iter_mut().enumerate() {
-            if *d > 0 && edge(j, k) != [0., 0.] {
+            if *d > 0 && edge(j, k).scale_components() != [0., 0.] {
                 *d -= 1;
             }
         }
     }
-    exponent >= 1024
+    true
 }
 
 // Stop at the second nonzero. A dense plane takes at most 2n upper reads.
 #[inline]
-fn visit_singletons<T: ScaleScalar>(
+pub(crate) fn visit_singletons<T: ScaleScalar>(
     n: usize,
     upper: impl Fn(usize, usize) -> T,
     mut visit: impl FnMut(usize, usize, [f64; 2]) -> bool,

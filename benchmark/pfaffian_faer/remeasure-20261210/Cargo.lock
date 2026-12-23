@@ -378,6 +378,7 @@ name = "pfapack"
 version = "0.0.0"
 dependencies = [
  "colmat 0.36.0",
+ "libm",
  "num-complex",
 ]
 
