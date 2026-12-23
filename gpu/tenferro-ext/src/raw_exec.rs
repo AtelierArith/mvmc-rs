@@ -40,6 +40,7 @@ mod status;
 mod upload;
 
 const DOWNLOAD_F64: &str = "RawExec::download_f64";
+const DOWNLOAD_I32: &str = "RawExec::download_i32";
 
 /// Traffic issued through `RawExec` on the calling host thread. These counters do
 /// not include transfers or implicit barriers inside CUDA libraries or the provider.
@@ -142,17 +143,33 @@ fn require_current(owner: driver_sys::CUcontext, op: &'static str) -> tenferro_t
 pub struct DeviceBuffer {
     storage: Tensor,
     bytes: usize,
-    // Only explicit contraction shapes describe the logical operand. A raw
-    // allocation may include padding or a sentinel even when it stores f64.
-    shaped: bool,
+    layout: BufferLayout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferLayout {
+    // The i32 backing is only for alignment. Raw payloads can include
+    // uninitialized padding, even when their byte count is a multiple of four.
+    Bytes,
+    Vector,
+    // Only an explicitly shaped FP64 buffer is a contraction operand.
+    Contraction,
 }
 
 impl DeviceBuffer {
-    fn raw<T: TensorScalar>(storage: TypedTensor<T>, bytes: usize) -> Self {
+    fn vector<T: TensorScalar>(storage: TypedTensor<T>, bytes: usize) -> Self {
         Self {
             storage: Tensor::from_typed(storage),
             bytes,
-            shaped: false,
+            layout: BufferLayout::Vector,
+        }
+    }
+
+    fn bytes(storage: TypedTensor<i32>, bytes: usize) -> Self {
+        Self {
+            storage: Tensor::from_typed(storage),
+            bytes,
+            layout: BufferLayout::Bytes,
         }
     }
 
@@ -160,41 +177,56 @@ impl DeviceBuffer {
         Self {
             bytes: size_of::<f64>() * storage.n_elements(),
             storage: Tensor::from_typed(storage),
-            shaped: true,
+            layout: BufferLayout::Contraction,
         }
     }
 
     fn f64_tensor(&self) -> tenferro_tensor::Result<&Tensor> {
-        self.shaped
+        (self.layout == BufferLayout::Contraction)
             .then_some(&self.storage)
             .ok_or_else(|| backend("DeviceBuffer::f64_tensor", "FP64 resident tensor required"))
     }
 
     fn f64_tensor_mut(&mut self) -> tenferro_tensor::Result<&mut Tensor> {
-        self.shaped.then_some(&mut self.storage).ok_or_else(|| {
-            backend(
-                "DeviceBuffer::f64_tensor_mut",
-                "FP64 resident tensor required",
-            )
-        })
+        (self.layout == BufferLayout::Contraction)
+            .then_some(&mut self.storage)
+            .ok_or_else(|| {
+                backend(
+                    "DeviceBuffer::f64_tensor_mut",
+                    "FP64 resident tensor required",
+                )
+            })
     }
 
-    // A complete download needs no contraction shape. Both the backing
-    // tensor and the logical payload must cover exactly the requested data.
-    fn full_f64(&self, len: usize) -> tenferro_tensor::Result<&TypedTensor<f64>> {
-        let tensor = self.storage.as_typed::<f64>().ok_or_else(|| {
-            Error::invalid_argument(DOWNLOAD_F64, "buffer", "FP64 storage required")
-        })?;
+    // Owned TypedTensor storage is compact column-major. Only initialized
+    // numerical allocations can be exported, never an aligned byte buffer.
+    fn full<T: TensorScalar>(
+        &self,
+        len: usize,
+        op: &'static str,
+    ) -> tenferro_tensor::Result<&TypedTensor<T>> {
+        let tensor = self
+            .storage
+            .as_typed::<T>()
+            .filter(|_| self.layout != BufferLayout::Bytes)
+            .ok_or_else(|| {
+                Error::invalid_argument(
+                    op,
+                    "buffer",
+                    format!("typed {:?} storage required", T::dtype()),
+                )
+            })?;
         if len == 0
             || tensor.n_elements() != len
-            || len.checked_mul(size_of::<f64>()) != Some(self.bytes)
+            || len.checked_mul(size_of::<T>()) != Some(self.bytes)
         {
             return Err(Error::invalid_argument(
-                DOWNLOAD_F64,
+                op,
                 "len",
                 format!(
-                    "requested {len} FP64 elements, need a full nonempty result \
+                    "requested {len} {:?} elements, need a full nonempty result \
                      ({} elements, {} logical bytes)",
+                    T::dtype(),
                     tensor.n_elements(),
                     self.bytes,
                 ),
@@ -235,12 +267,12 @@ mod buffer_tests {
     fn raw_lengths_exclude_padding_and_sentinels() {
         // Host tensors exercise the same consuming constructors without CUDA.
         let words = TypedTensor::from_vec_col_major(vec![2], vec![0_i32; 2]).unwrap();
-        let bytes = DeviceBuffer::raw(words, 5);
+        let bytes = DeviceBuffer::bytes(words, 5);
         assert_eq!(bytes.byte_len(), 5);
         assert_eq!(bytes.len(), 1);
         assert_eq!(bytes.storage.as_typed::<i32>().unwrap().shape(), &[2]);
         let sentinel = TypedTensor::from_vec_col_major(vec![1], vec![0_f32]).unwrap();
-        let sentinel = DeviceBuffer::raw(sentinel, 0);
+        let sentinel = DeviceBuffer::vector(sentinel, 0);
         assert!(sentinel.is_empty());
         assert_eq!(sentinel.storage.as_typed::<f32>().unwrap().shape(), &[1]);
         for mut buffer in [bytes, sentinel] {
@@ -252,35 +284,58 @@ mod buffer_tests {
     #[test]
     fn full_f64_results_check_logical_and_physical_extents_before_transfer() {
         let storage = || TypedTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap();
-        let exact = DeviceBuffer::raw(storage(), 16);
-        assert_eq!(exact.full_f64(2).unwrap().shape(), &[2]);
+        let exact = DeviceBuffer::vector(storage(), 16);
+        assert_eq!(exact.full::<f64>(2, DOWNLOAD_F64).unwrap().shape(), &[2]);
         assert!(exact.f64_tensor().is_err());
         for len in [0, 1, 3, usize::MAX] {
-            assert!(exact.full_f64(len).is_err());
+            assert!(exact.full::<f64>(len, DOWNLOAD_F64).is_err());
         }
-        let padded = DeviceBuffer::raw(storage(), 8);
-        assert!(padded.full_f64(1).is_err());
-        assert!(padded.full_f64(2).is_err());
-        let sentinel = DeviceBuffer::raw(
+        let padded = DeviceBuffer::vector(storage(), 8);
+        assert!(padded.full::<f64>(1, DOWNLOAD_F64).is_err());
+        assert!(padded.full::<f64>(2, DOWNLOAD_F64).is_err());
+        let sentinel = DeviceBuffer::vector(
             TypedTensor::from_vec_col_major([1], vec![0_f64]).unwrap(),
             0,
         );
-        assert!(sentinel.full_f64(0).is_err());
-        assert!(sentinel.full_f64(1).is_err());
+        assert!(sentinel.full::<f64>(0, DOWNLOAD_F64).is_err());
+        assert!(sentinel.full::<f64>(1, DOWNLOAD_F64).is_err());
         let empty = DeviceBuffer::shaped_f64(TypedTensor::from_vec_col_major([0], vec![]).unwrap());
-        assert!(empty.full_f64(0).is_err());
-        let other = DeviceBuffer::raw(
+        assert!(empty.full::<f64>(0, DOWNLOAD_F64).is_err());
+        let other = DeviceBuffer::vector(
             TypedTensor::from_vec_col_major([2], vec![0_f32; 2]).unwrap(),
             8,
         );
-        assert!(other.full_f64(1).is_err());
+        assert!(other.full::<f64>(1, DOWNLOAD_F64).is_err());
+    }
+
+    #[test]
+    fn full_i32_results_require_complete_typed_values_even_for_word_aligned_bytes() {
+        let words = || TypedTensor::from_vec_col_major([2], vec![i32::MIN, i32::MAX]).unwrap();
+        let exact = DeviceBuffer::vector(words(), 8);
+        assert_eq!(exact.full::<i32>(2, DOWNLOAD_I32).unwrap().shape(), &[2]);
+        for len in [0, 1, 3, usize::MAX] {
+            assert!(exact.full::<i32>(len, DOWNLOAD_I32).is_err());
+        }
+        let sentinel = TypedTensor::from_vec_col_major([1], vec![0_i32]).unwrap();
+        let floats = TypedTensor::from_vec_col_major([2], vec![0_f32; 2]).unwrap();
+        for buffer in [
+            DeviceBuffer::bytes(words(), 8),
+            DeviceBuffer::bytes(words(), 5),
+            DeviceBuffer::vector(words(), 4),
+            DeviceBuffer::vector(sentinel, 0),
+            DeviceBuffer::vector(floats, 8),
+        ] {
+            for len in [0, 1, 2] {
+                assert!(buffer.full::<i32>(len, DOWNLOAD_I32).is_err());
+            }
+        }
     }
 
     #[test]
     fn only_explicit_shapes_are_contraction_operands() {
         let vector = || TypedTensor::from_vec_col_major(vec![1], vec![0_f64]).unwrap();
         for bytes in [0, size_of::<f64>()] {
-            let mut raw = DeviceBuffer::raw(vector(), bytes);
+            let mut raw = DeviceBuffer::vector(vector(), bytes);
             assert_eq!(raw.byte_len(), bytes);
             assert!(raw.f64_tensor().is_err());
             assert!(raw.f64_tensor_mut().is_err());
@@ -293,7 +348,10 @@ mod buffer_tests {
         let matrix = TypedTensor::from_vec_col_major(vec![2, 3], data).unwrap();
         let shaped = DeviceBuffer::shaped_f64(matrix);
         assert_eq!(shaped.byte_len(), 6 * size_of::<f64>());
-        assert_eq!(shaped.full_f64(6).unwrap().shape(), &[2, 3]);
+        assert_eq!(
+            shaped.full::<f64>(6, DOWNLOAD_F64).unwrap().shape(),
+            &[2, 3]
+        );
         let tensor = shaped.f64_tensor().unwrap();
         assert_eq!(tensor.shape(), &[2, 3]);
         assert_eq!(tensor.as_slice::<f64>().unwrap().as_ptr(), original);
@@ -389,7 +447,7 @@ impl<'r, 's> RawExec<'r, 's> {
         if status != driver_sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
             return Err(Error::unsupported(
                 op,
-                "host transfers cannot be captured in a CUDA graph",
+                "operation cannot be captured in a CUDA graph",
             ));
         }
         Ok(stream)
@@ -397,14 +455,25 @@ impl<'r, 's> RawExec<'r, 's> {
 
     /// Allocate a zero-filled dense f32 buffer.
     pub fn alloc(&self, floats: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self.raw.alloc_output::<f32>(&[floats.max(1)])?;
-        Ok(DeviceBuffer::raw(storage, size_of::<f32>() * floats))
+        self.alloc_vector::<f32>(floats)
     }
 
     /// Allocate a zero-filled dense f64 buffer.
     pub fn alloc_f64(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
-        let storage = self.raw.alloc_output::<f64>(&[n.max(1)])?;
-        Ok(DeviceBuffer::raw(storage, size_of::<f64>() * n))
+        self.alloc_vector::<f64>(n)
+    }
+
+    /// Allocate an initialized i32 vector. Use [`Self::alloc_bytes`] for
+    /// opaque data such as RNG tapes and structs containing padding.
+    pub fn alloc_i32(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
+        // A captured zero fill would leave the vector uninitialized until replay.
+        self.transfer_stream("RawExec::alloc_i32")?;
+        self.alloc_vector::<i32>(n)
+    }
+
+    fn alloc_vector<T: TensorScalar>(&self, n: usize) -> tenferro_tensor::Result<DeviceBuffer> {
+        let storage = self.raw.alloc_output::<T>(&[n.max(1)])?;
+        Ok(DeviceBuffer::vector(storage, size_of::<T>() * n))
     }
 
     /// Create a dense FP64 buffer from a complete host slice. Only publish the
@@ -412,22 +481,35 @@ impl<'r, 's> RawExec<'r, 's> {
     /// The host slice can be reused as soon as this call returns. Reject
     /// stream capture before allocating, even for the empty sentinel.
     pub fn upload_f64(&self, values: &[f64]) -> tenferro_tensor::Result<DeviceBuffer> {
+        self.upload_vector(values)
+    }
+
+    /// Create a dense i32 vector from a full host slice with the same source
+    /// lifetime and stream capture rules as [`Self::upload_f64`].
+    pub fn upload_i32(&self, values: &[i32]) -> tenferro_tensor::Result<DeviceBuffer> {
+        self.upload_vector(values)
+    }
+
+    fn upload_vector<T: TensorScalar>(
+        &self,
+        values: &[T],
+    ) -> tenferro_tensor::Result<DeviceBuffer> {
         let stream = self.transfer_stream(upload::OP)?;
         if values.is_empty() {
             // The logical length is zero, but kernels still get a non-null
             // initialized sentinel. No host transfer is needed.
-            return self.alloc_f64(0);
+            return self.alloc_vector::<T>(0);
         }
-        let output = self.raw.alloc_output_uninit::<f64>(&[values.len()])?;
-        // SAFETY: the allocation has exactly values.len() FP64 elements.
-        // The source is ready to read. The copy and all subsequent
+        let output = self.raw.alloc_output_uninit::<T>(&[values.len()])?;
+        // SAFETY: values supplies one initialized scalar for each element
+        // of the exact-sized output allocation. The copy and all subsequent
         // uses are ordered on this session's stream. On submission failure
         // the uninitialized output is dropped without exposing its storage.
         let storage = unsafe {
             self.submit_upload(output.raw_ptr() as DevPtr, values, stream)?;
             output.assume_init()?
         };
-        Ok(DeviceBuffer::raw(storage, std::mem::size_of_val(values)))
+        Ok(DeviceBuffer::vector(storage, std::mem::size_of_val(values)))
     }
 
     pub fn alloc_f64_tensor(&self, shape: &[usize]) -> tenferro_tensor::Result<DeviceBuffer> {
@@ -443,10 +525,12 @@ impl<'r, 's> RawExec<'r, 's> {
     /// logical size. A zero-length argument still gets a non-null sentinel.
     pub fn alloc_bytes(&self, nbytes: usize) -> tenferro_tensor::Result<DeviceBuffer> {
         let storage = self.raw.alloc_output::<i32>(&[nbytes.div_ceil(4).max(1)])?;
-        Ok(DeviceBuffer::raw(storage, nbytes))
+        Ok(DeviceBuffer::bytes(storage, nbytes))
     }
 
     /// The device address of `buffer`, valid for use on this scope's stream.
+    /// Writes through this pointer must preserve initialization of numerical
+    /// tensors. Use [`Self::alloc_bytes`] for structs with padding or raw bytes.
     pub fn ptr(&self, buffer: &DeviceBuffer) -> tenferro_tensor::Result<DevPtr> {
         let raw = self.raw;
         let storage = &buffer.storage;
@@ -472,9 +556,29 @@ impl<'r, 's> RawExec<'r, 's> {
         buffer: &DeviceBuffer,
         len: usize,
     ) -> tenferro_tensor::Result<Vec<f64>> {
-        let source = buffer.full_f64(len)?;
-        self.transfer_stream(DOWNLOAD_F64)?;
-        let tensor = self.raw.download_tensor(source, DOWNLOAD_F64)?;
+        self.download_full(buffer, len, DOWNLOAD_F64)
+    }
+
+    /// Read a complete nonempty i32 vector from [`Self::alloc_i32`] or
+    /// [`Self::upload_i32`]. Reject raw byte storage even for aligned lengths.
+    /// Synchronization and capture restrictions match [`Self::download_f64`].
+    pub fn download_i32(
+        &self,
+        buffer: &DeviceBuffer,
+        len: usize,
+    ) -> tenferro_tensor::Result<Vec<i32>> {
+        self.download_full(buffer, len, DOWNLOAD_I32)
+    }
+
+    fn download_full<T: TensorScalar>(
+        &self,
+        buffer: &DeviceBuffer,
+        len: usize,
+        op: &'static str,
+    ) -> tenferro_tensor::Result<Vec<T>> {
+        let source = buffer.full::<T>(len, op)?;
+        self.transfer_stream(op)?;
+        let tensor = self.raw.download_tensor(source, op)?;
         count(|c| {
             c.download_calls += 1;
             c.download_bytes += buffer.byte_len() as u64;

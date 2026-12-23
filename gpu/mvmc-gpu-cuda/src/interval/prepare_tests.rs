@@ -29,7 +29,7 @@ fn fresh_interval_buffers_use_zeroed_storage_and_only_upload_supplied_tables() {
             slater: &[1.; 32][..16 * lanes],
             weights: &[1., 0.][..lanes],
             gutz: &[0; 2],
-            jast: &[-1; 4],
+            jast: &[-2, -1, -1, -1],
             params: &[0.5],
         };
         let before = raw_exec_counters();
@@ -51,13 +51,15 @@ fn fresh_interval_buffers_use_zeroed_storage_and_only_upload_supplied_tables() {
         assert_eq!((traffic.download_calls, traffic.synchronizations), (0, 1));
         assert_eq!(traffic.scopes, 1);
         with_raw_exec(&mut backend, "test.interval.initial", |exec| {
-            // SAFETY: two i32s per counter, table sizes in FP64 lanes.
+            assert_eq!(exec.download_i32(&s.ele, 4)?, host.ele);
+            assert_eq!(exec.download_i32(&s.occ, 8)?, [1, 0, 1, 0, 0, 1, 0, 1]);
+            assert_eq!(exec.download_i32(&s.gutz, 2)?, host.gutz);
+            assert_eq!(exec.download_i32(&s.jast, 4)?, host.jast);
+            for b in [&s.aw, &s.hop_off, &s.hops_done, &s.rebuild, &s.accepts] {
+                assert_eq!(exec.download_i32(b, 2)?, [0; 2]);
+            }
+            // SAFETY: table sizes in FP64 lanes, dirty writes in bytes.
             unsafe {
-                for b in [&s.aw, &s.hop_off, &s.hops_done, &s.rebuild, &s.accepts] {
-                    let mut values = [-1i32; 2];
-                    exec.download(&mut values, exec.ptr(b)?)?;
-                    assert_eq!(values, [0; 2]);
-                }
                 let logs = [3f64.ln(), 5f64.ln()];
                 for (b, values) in [(&s.inv, host.inv), (&s.pf, host.pf), (&s.logip, &logs[..])] {
                     if supplied {
@@ -105,6 +107,70 @@ fn fresh_interval_buffers_use_zeroed_storage_and_only_upload_supplied_tables() {
     }
     // Address reuse is a runtime policy, independent of zero-fill semantics.
     eprintln!("interval preparation reused {reused} previously dirtied addresses");
+}
+
+#[test]
+#[ignore = "requires CUDA for paired interval integer transfers"]
+fn full_i32_interval_transfer_traffic_and_latency() {
+    use tenferro_ext::raw_exec::with_kernel_exec;
+
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    // One walker, a 64-walker counter vector and 64 columns of 128 electrons.
+    for n in [1, 64, 64 * 128] {
+        let input: Vec<i32> = (0..n).map(|i| i as i32 - 2).collect();
+        let bytes = std::mem::size_of_val(input.as_slice());
+        let round_trip = |engine: &mut CudaEngine, typed: bool| {
+            with_kernel_exec(engine, "interval.integer_round_trip", |exec| {
+                if typed {
+                    let buffer = exec.upload_i32(&input)?;
+                    return exec.download_i32(&buffer, n);
+                }
+                let buffer = exec.alloc_bytes(bytes)?;
+                let ptr = exec.ptr(&buffer)?;
+                let mut output = vec![0i32; n];
+                // SAFETY: both i32 vectors cover exactly the allocated bytes.
+                unsafe {
+                    exec.upload(ptr, &input)?;
+                    exec.download(&mut output, ptr)?;
+                }
+                Ok(output)
+            })
+            .unwrap()
+        };
+        engine.runtime().clear_pinned_staging();
+        for typed in [false, true] {
+            assert_eq!(round_trip(&mut engine, typed), input);
+        }
+        let pinned = engine.runtime().pinned_staging_stats();
+        assert_eq!(pinned.retained_bytes, bytes);
+        const REPS: u64 = 16;
+        let expected = RawExecCounters {
+            scopes: REPS,
+            upload_calls: REPS,
+            upload_bytes: REPS * bytes as u64,
+            download_calls: REPS,
+            download_bytes: REPS * bytes as u64,
+            synchronizations: 2 * REPS,
+        };
+        let mut timings = [Vec::new(), Vec::new()];
+        for pair in 0..12 {
+            for mode in [pair % 2, 1 - pair % 2] {
+                let before = raw_exec_counters();
+                let start = std::time::Instant::now();
+                for _ in 0..REPS {
+                    std::hint::black_box(round_trip(&mut engine, mode == 1));
+                }
+                timings[mode].push(start.elapsed().as_nanos() / u128::from(REPS));
+                assert_eq!(raw_exec_counters() - before, expected);
+            }
+        }
+        assert_eq!(
+            engine.runtime().pinned_staging_allocations(),
+            pinned.allocations
+        );
+        let [raw, typed] = timings;
+        eprintln!("interval.i32 n={n} raw_ns={raw:?} typed_ns={typed:?} reps={REPS} {expected:?}");
+    }
 }
 
 #[test]
@@ -409,6 +475,8 @@ fn interval_preparation_keeps_full_fp64_inputs_and_empty_sentinels() {
                 }
             );
             with_raw_exec(&mut backend, "test.interval.inputs", |exec| {
+                assert_eq!(exec.download_i32(&s.gutz, g.nsite)?, [0; 2]);
+                assert_eq!(exec.download_i32(&s.jast, g.nsite * g.nsite)?, [0; 4]);
                 for (buffer, input) in [
                     (&s.slater, slater),
                     (&s.weights, host.weights),
