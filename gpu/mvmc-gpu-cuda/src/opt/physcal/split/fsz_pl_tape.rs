@@ -100,9 +100,8 @@ pub(super) fn single(
             })
             .unwrap();
         }
-        let mut values = vec![0.; m.output_len];
-        with_raw_exec(engine, "fsz.pl.read", |exec| {
-            m.download_measurement(exec, &state, &mut values)
+        let (values, _) = with_raw_exec(engine, "fsz.pl.read", |exec| {
+            m.download_measurement(exec, &state)
         })
         .unwrap();
         // Same two-hop endpoint tolerance as the normal-orbital replay.

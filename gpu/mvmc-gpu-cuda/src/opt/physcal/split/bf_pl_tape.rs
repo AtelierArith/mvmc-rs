@@ -93,9 +93,8 @@ pub(super) fn single(
             })
             .unwrap();
         }
-        let mut values = vec![0.; m.output_len];
-        with_raw_exec(engine, "bf.pl.read", |exec| {
-            m.download_measurement(exec, &state, &mut values)
+        let (values, _) = with_raw_exec(engine, "bf.pl.read", |exec| {
+            m.download_measurement(exec, &state)
         })
         .unwrap();
         let ls = &values[m.lanczos_offset..];

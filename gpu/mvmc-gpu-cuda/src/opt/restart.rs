@@ -71,23 +71,40 @@ pub(super) struct Window {
     history: Option<DeviceBuffer>,
 }
 
-/// The history is step-major. In complex mode the download can fill the
-/// final [parameter, step] buffer directly through its [2, parameter, step] view.
+fn real_history(values: Vec<f64>) -> Vec<Complex64> {
+    values.into_iter().map(Complex64::from).collect()
+}
+
+/// Fill the final [parameter, step] buffer through its [2, parameter, step] view.
+fn download_complex_history(
+    np: usize,
+    steps: usize,
+    download: impl FnOnce(&mut [f64]) -> TensorResult<()>,
+) -> TensorResult<Vec<Complex64>> {
+    let mut values = vec![Complex64::ZERO; np * steps];
+    let mut view = TypedTensorViewMut::from_col_major(&[np, steps], &mut values)?;
+    download(view.as_real_view_mut()?.host_storage_mut()?)?;
+    Ok(values)
+}
+
 fn download_history(
+    exec: &RawExec<'_, '_>,
+    history: &DeviceBuffer,
     np: usize,
     steps: usize,
     complex: bool,
-    download: impl FnOnce(&mut [f64]) -> TensorResult<()>,
 ) -> TensorResult<Vec<Complex64>> {
     if complex {
-        let mut values = vec![Complex64::ZERO; np * steps];
-        let mut view = TypedTensorViewMut::from_col_major(&[np, steps], &mut values)?;
-        download(view.as_real_view_mut()?.host_storage_mut()?)?;
-        Ok(values)
+        download_complex_history(np, steps, |lanes| {
+            if history.byte_len() != std::mem::size_of_val(lanes) {
+                return Err(super::gpu_error("invalid complex parameter history length"));
+            }
+            // SAFETY: the initialized pre-update columns span exactly this view.
+            unsafe { exec.download(lanes, exec.ptr(history)?) }
+        })
     } else {
-        let mut values = vec![0.; np * steps];
-        download(&mut values)?;
-        Ok(values.into_iter().map(Complex64::from).collect())
+        // The whole [np, steps] tensor is in step-major order on the host.
+        exec.download_f64(history, np * steps).map(real_history)
     }
 }
 
@@ -116,13 +133,11 @@ impl Window {
         let fields = exec.download_f64(&self.summary, len + 2)?;
         let parameter_history = if let Some(history) = &self.history {
             Some(download_history(
+                exec,
+                history,
                 model.np,
                 model.history_steps,
                 model.complex,
-                |lanes| {
-                    // SAFETY: every step filled its column of np * model.lanes() entries.
-                    unsafe { exec.download(lanes, exec.ptr(history)?) }
-                },
             )?)
         } else {
             None
@@ -238,22 +253,60 @@ mod tests {
     #[test]
     fn restart_history_download_preserves_step_order_and_complex_storage() {
         let mut destination = std::ptr::null();
-        let history = download_history(2, 2, true, |lanes| {
+        let history = download_complex_history(2, 2, |lanes| {
             destination = lanes.as_ptr();
             lanes.copy_from_slice(&[1., -1., 2., -2., 3., -3., 4., -4.]);
             Ok(())
         })
         .unwrap();
         assert_eq!(destination, history.as_ptr().cast::<f64>());
-        let real = download_history(2, 2, false, |lanes| {
-            lanes.copy_from_slice(&[1., 2., 3., 4.]);
-            Ok(())
-        })
-        .unwrap();
+        let real = real_history(vec![1., 2., 3., 4.]);
         for (i, value) in [1., 2., 3., 4.].into_iter().enumerate() {
             assert_eq!(history[i], Complex64::new(value, -value));
             assert_eq!(real[i], Complex64::new(value, 0.));
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn resident_opt_restart_history_downloads_one_complete_tensor() {
+        use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
+
+        let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+        with_raw_exec(&mut engine, "test.restart.history", |exec| {
+            for complex in [false, true] {
+                let values = if complex {
+                    &[1., -1., 2., -2., 3., -3., 4., -4., 5., -5., 6., -6.][..]
+                } else {
+                    &[1., 2., 3., 4., 5., 6.][..]
+                };
+                let bytes = std::mem::size_of_val(values);
+                let source = exec.upload_f64(values)?;
+                let history = exec.alloc_f64_tensor(&[values.len() / 3, 3])?;
+                // SAFETY: both buffers span the same six real or complex values.
+                unsafe { exec.copy_device(exec.ptr(&history)?, exec.ptr(&source)?, bytes)? };
+                let before = raw_exec_counters();
+                assert!(download_history(exec, &history, 2, 2, complex).is_err());
+                assert_eq!(before, raw_exec_counters());
+                let actual = download_history(exec, &history, 2, 3, complex)?;
+                assert_eq!(
+                    raw_exec_counters() - before,
+                    RawExecCounters {
+                        download_calls: 1,
+                        download_bytes: bytes as u64,
+                        synchronizations: 1,
+                        ..Default::default()
+                    }
+                );
+                assert_eq!(actual.len(), 6);
+                for (index, value) in actual.into_iter().enumerate() {
+                    let re = (index + 1) as f64;
+                    assert_eq!(value, Complex64::new(re, if complex { -re } else { 0. }));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -355,6 +408,7 @@ mod tests {
                 )
                 .unwrap();
                 let restart = result.restart.unwrap();
+                assert!(restart.parameter_history.is_none());
                 assert_eq!(restart.steps, nsteps.min(2));
                 let e = result.energies[nsteps - 1];
                 let im = restart.final_energy_imag;

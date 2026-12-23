@@ -330,6 +330,69 @@ fn physcal_windows_complex_match_cpu_and_overall_means() {
 }
 
 #[test]
+#[ignore = "requires CUDA; empty operator sentinels and PhysCal status before results"]
+fn physcal_empty_operators_download_energy_or_only_failed_status() {
+    use tenferro_ext::raw_exec::{raw_exec_counters, RawExecCounters};
+
+    let cfg = sampling();
+    let mut data = Model::prepare_physcal(&real_input(), &cfg, None)
+        .unwrap()
+        .data;
+    data.coulomb_intra_terms.clear();
+    data.transfer_terms.clear();
+    data.green_one_terms.clear();
+    data.green_two_terms.clear();
+    data.green_two_ex_terms.clear();
+    let model = Model::from_data(data, 79).unwrap();
+    let ops = Operators::prepare(&model).unwrap();
+    let mut engine = CudaEngine::open(cuda_devices().unwrap()[0].id()).unwrap();
+    let mut state = State::prepare_with_derivatives(&mut engine, model, &cfg, false).unwrap();
+    state.resident.delayed_updates = false;
+    state.initialize(&mut engine).unwrap();
+    let mut m = Measurement::prepare(&mut engine, ops, &state, true).unwrap();
+    assert!(m.ops.is_empty() && m.values.is_empty());
+    // The only output is one real energy and three fields per window.
+    assert_eq!(m.output_len, 1 + 3 * state.steps);
+    m.run(&mut engine, &mut state).unwrap();
+    let before = raw_exec_counters();
+    let result = m.result(&mut engine, &state).unwrap();
+    assert_eq!(
+        raw_exec_counters() - before,
+        RawExecCounters {
+            scopes: 1,
+            download_calls: 2,
+            download_bytes: 4 + 8 * m.output_len as u64,
+            synchronizations: 3,
+            ..Default::default()
+        }
+    );
+    // The Hamiltonian is empty, so both moments are sums of zeros.
+    assert!(result.energy.abs() <= f64::EPSILON);
+    assert!(result.energy_second_moment.abs() <= f64::EPSILON);
+    assert_eq!(result.energy_windows.len(), state.steps);
+
+    with_raw_exec(&mut engine, "test.physcal.status", |exec| {
+        let code = [ResidentFailure::Energy.code().unwrap()];
+        // SAFETY: overwrite the resident sampler's single i32 status.
+        unsafe { exec.upload(exec.ptr(&state.resident.error)?, &code) }
+    })
+    .unwrap();
+    let before = raw_exec_counters();
+    let error = m.result(&mut engine, &state).unwrap_err();
+    assert!(error.contains("nonfinite local energy"), "{error}");
+    assert_eq!(
+        raw_exec_counters() - before,
+        RawExecCounters {
+            scopes: 1,
+            download_calls: 1,
+            download_bytes: 4,
+            synchronizations: 2,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 #[ignore = "requires CUDA; nonzero exact eigenvalue of the fixed-particle-number operator"]
 fn physcal_window_variance_vanishes_for_number_eigenstate() {
     use mvmc_expert_parsers::types::{Spin, TransferTerm};

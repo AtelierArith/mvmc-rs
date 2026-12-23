@@ -216,9 +216,7 @@ impl Shard {
 
     /// Terminal bin boundary. Only a status word and packed means leave the device.
     pub(super) fn download(&self, exec: &RawExec<'_, '_>) -> tenferro_tensor::Result<Vec<f64>> {
-        let mut values = vec![0.; self.measurement.output_len];
-        self.measurement
-            .download_measurement(exec, &self.state, &mut values)?;
+        let (values, _) = self.measurement.download_measurement(exec, &self.state)?;
         // The C rejection limit is collective. An empty shard can still
         // contribute to a valid bin on the other device.
         self.measurement.validate_finite(&self.state, &values)?;

@@ -112,9 +112,7 @@ fn injected(
             }
         }
         if let Some(m) = single {
-            let mut result = vec![0.; m.output_len];
-            m.download_measurement(exec, live, &mut result)?;
-            Ok(result)
+            m.download_measurement(exec, live).map(|(values, _)| values)
         } else {
             worker.shard.download(exec)
         }

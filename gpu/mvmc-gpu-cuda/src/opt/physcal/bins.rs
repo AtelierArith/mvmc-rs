@@ -135,8 +135,7 @@ impl Measurement {
         first: bool,
     ) -> Result<(Vec<f64>, Option<DriftReport>), String> {
         debug_assert!(self.output == Output::IndexedBin);
-        let mut output = vec![0.; self.means.byte_len() / size_of::<f64>()];
-        let drift = with_raw_exec(engine, "mvmc.physcal.bin", |exec| {
+        with_raw_exec(engine, "mvmc.physcal.bin", |exec| {
             let base = exec.ptr(&self.means)?;
             // SAFETY: reset the packed accumulators, including any drift tail.
             unsafe {
@@ -151,10 +150,9 @@ impl Measurement {
                 state.resident.enqueue_random(exec, state.interval)?;
                 self.observe(exec, state, window)?;
             }
-            self.download_measurement(exec, state, &mut output)
+            self.download_measurement(exec, state)
         })
-        .map_err(|e| e.to_string())?;
-        Ok((output, drift))
+        .map_err(|e| e.to_string())
     }
 
     pub(super) fn write_bin(
@@ -427,6 +425,8 @@ fn indexed_drift_preserves_sampler_and_transfer_counts() {
                     let (rows, drift) = measure.run_bin(engine, &mut state, bin == 0)?;
                     let traffic = raw_exec_counters() - before;
                     assert_eq!((traffic.upload_calls, traffic.download_calls), (0, 2));
+                    assert_eq!(traffic.synchronizations, 3);
+                    assert_eq!(rows.len(), measure.output_len);
                     assert_eq!(
                         traffic.download_bytes,
                         4 + 8 * measure.output_len as u64 + if logging { 64 } else { 0 }

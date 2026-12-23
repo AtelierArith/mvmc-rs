@@ -763,13 +763,13 @@ impl Measurement {
         drift_report: impl FnOnce(DriftReport),
         on_alpha_failure: impl FnOnce(PhysCalResult),
     ) -> Result<PhysCalResult, String> {
-        let mut output = vec![0.0f64; self.means.byte_len() / size_of::<f64>()];
         let mut drift = None;
         let guided = state.resident.guide_scale > 0.;
         let checked_rows = self.checks_rows(state);
         let measured = with_raw_exec(backend, "mvmc.physcal.result", |exec| {
             let lanes = state.model.lanes();
-            drift = self.download_measurement(exec, state, &mut output)?;
+            let (mut output, diagnostics) = self.download_measurement(exec, state)?;
+            drift = diagnostics;
             let (summary, counters) = match drift {
                 Some(DriftReport::Sampler(counts)) => (None, Some(counts)),
                 Some(DriftReport::Backflow(row)) => (Some(row), None),
@@ -856,12 +856,13 @@ impl Measurement {
                     twist,
                 },
                 total_weight,
+                output,
             ))
         });
         if let Some(report) = drift {
             drift_report(report);
         }
-        let (mut result, weight) = measured.map_err(|e| e.to_string())?;
+        let (mut result, weight, output) = measured.map_err(|e| e.to_string())?;
         match self.finish_lanczos(
             state,
             state.model.data.modpara.n_data_idx_start,
